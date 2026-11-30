@@ -727,7 +727,6 @@ enum ContiguousTarget {
 /// element width it answers questions with, the chunk index it writes
 /// through, and the open it holds.
 pub(crate) struct DatasetHandleParts {
-    pub(crate) shape: Vec<usize>,
     pub(crate) element_size: usize,
     /// `None` for storage that is not chunked.
     pub(crate) chunk_index: Option<ChunkIndexKind>,
@@ -6694,7 +6693,6 @@ impl Hdf5Writer {
         let ds = self.ds(index);
         let g = ds.lock();
         Ok(DatasetHandleParts {
-            shape: g.dataspace.dims.iter().map(|&d| d as usize).collect(),
             element_size: g.datatype.element_size() as usize,
             chunk_index: g.chunk_index_kind(),
             open,

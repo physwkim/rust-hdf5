@@ -938,7 +938,6 @@ impl<T: H5Type> DatasetBuilder<T> {
                 file_inner: clone_inner(&self.file_inner),
                 info: DatasetInfo::Writer {
                     index,
-                    shape: Vec::new(),
                     element_size,
                     chunk_index: None,
                     is_null: true,
@@ -1007,7 +1006,6 @@ impl<T: H5Type> DatasetBuilder<T> {
                 file_inner: clone_inner(&self.file_inner),
                 info: DatasetInfo::Writer {
                     index,
-                    shape,
                     element_size,
                     chunk_index: None,
                     is_null: false,
@@ -1066,7 +1064,6 @@ impl<T: H5Type> DatasetBuilder<T> {
                 file_inner: clone_inner(&self.file_inner),
                 info: DatasetInfo::Writer {
                     index,
-                    shape,
                     element_size,
                     chunk_index: None,
                     is_null: false,
@@ -1285,7 +1282,6 @@ impl<T: H5Type> DatasetBuilder<T> {
                 file_inner: clone_inner(&self.file_inner),
                 info: DatasetInfo::Writer {
                     index,
-                    shape,
                     element_size,
                     chunk_index: Some(kind),
                     is_null: false,
@@ -1357,7 +1353,6 @@ impl<T: H5Type> DatasetBuilder<T> {
                 file_inner: clone_inner(&self.file_inner),
                 info: DatasetInfo::Writer {
                     index,
-                    shape,
                     element_size,
                     chunk_index: None,
                     is_null: false,
@@ -1379,8 +1374,6 @@ enum DatasetInfo {
     Writer {
         /// Index into the writer's dataset list.
         index: usize,
-        /// Shape (current dimensions).
-        shape: Vec<usize>,
         /// Size of one element in bytes.
         element_size: usize,
         /// Which chunk index this dataset uses, `None` when its storage is
@@ -2033,7 +2026,6 @@ impl H5Dataset {
             file_inner,
             info: DatasetInfo::Writer {
                 index,
-                shape: parts.shape,
                 element_size: parts.element_size,
                 chunk_index: parts.chunk_index,
                 is_null: parts.is_null,
@@ -2068,17 +2060,21 @@ impl H5Dataset {
     /// Return the dataset dimensions.
     pub fn shape(&self) -> Vec<usize> {
         match &self.info {
-            DatasetInfo::Writer { shape, .. } => shape.clone(),
+            DatasetInfo::Writer { index, .. } => match &*borrow_inner(&self.file_inner) {
+                H5FileInner::Writer(writer) => writer
+                    .dataset_dims(*index)
+                    .iter()
+                    .map(|&d| d as usize)
+                    .collect(),
+                _ => Vec::new(),
+            },
             DatasetInfo::Reader { shape, .. } => shape.clone(),
         }
     }
 
     /// Return the number of dimensions (rank) of the dataset.
     pub fn ndims(&self) -> usize {
-        match &self.info {
-            DatasetInfo::Writer { shape, .. } => shape.len(),
-            DatasetInfo::Reader { shape, .. } => shape.len(),
-        }
+        self.shape().len()
     }
 
     /// Return the total number of elements in the dataset.
@@ -2090,10 +2086,7 @@ impl H5Dataset {
         if self.is_null() {
             return 0;
         }
-        match &self.info {
-            DatasetInfo::Writer { shape, .. } => shape.iter().product(),
-            DatasetInfo::Reader { shape, .. } => shape.iter().product(),
-        }
+        self.shape().iter().product()
     }
 
     /// Return the size of one element in bytes.
@@ -2484,7 +2477,6 @@ impl H5Dataset {
         match &self.info {
             DatasetInfo::Writer {
                 index,
-                shape,
                 element_size,
                 chunk_index,
                 is_null,
@@ -2495,7 +2487,7 @@ impl H5Dataset {
                         "cannot write to a NULL dataspace dataset".into(),
                     ));
                 }
-                let total_elements: usize = shape.iter().product();
+                let total_elements: usize = self.shape().iter().product();
                 if data.len() != total_elements {
                     return Err(Hdf5Error::InvalidState(format!(
                         "data length {} does not match dataset size {}",
@@ -2597,7 +2589,6 @@ impl H5Dataset {
         match &self.info {
             DatasetInfo::Writer {
                 index,
-                shape,
                 element_size,
                 chunk_index,
                 is_null,
@@ -2608,7 +2599,7 @@ impl H5Dataset {
                         "cannot write to a NULL dataspace dataset".into(),
                     ));
                 }
-                let expected: usize = shape.iter().product::<usize>() * *element_size;
+                let expected: usize = self.shape().iter().product::<usize>() * *element_size;
                 if bytes.len() != expected {
                     return Err(Hdf5Error::InvalidState(format!(
                         "raw byte length {} does not match dataset size {} \

@@ -501,6 +501,44 @@ fn a_reopened_null_dataset_is_null() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[test]
+fn every_handle_reports_the_current_shape() {
+    let dir = tmp_dir("shape");
+    let path = dir.join("f.h5");
+    let file = H5File::create(&path).unwrap();
+    let grown = file
+        .new_dataset::<i32>()
+        .shape([0, 3])
+        .chunk(&[2, 3])
+        .max_shape(&[None, None])
+        .create("grown")
+        .unwrap();
+    let other = file.dataset("grown").unwrap();
+    grown.append(&seq(9, 0)).unwrap();
+    for ds in [&grown, &other] {
+        assert_eq!(ds.shape(), [3, 3]);
+        assert_eq!(ds.total_elements(), 9);
+    }
+    other.extend(&[5, 3]).unwrap();
+    for ds in [&grown, &other] {
+        assert_eq!(ds.shape(), [5, 3]);
+        assert_eq!(ds.ndims(), 2);
+        assert_eq!(ds.total_elements(), 15);
+    }
+    grown.write_raw(&seq(15, 0)).unwrap();
+    drop((grown, other));
+    file.close().unwrap();
+    assert_eq!(
+        H5File::open(&path)
+            .unwrap()
+            .dataset("grown")
+            .unwrap()
+            .shape(),
+        [5, 3]
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// One thread appends while others read the same dataset and another one: a
 /// read sees a whole number of appends, each in order, never a torn one.
 #[cfg(feature = "threadsafe")]
