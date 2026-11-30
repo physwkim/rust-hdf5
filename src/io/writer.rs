@@ -75,7 +75,9 @@ use crate::format::storage_kind::AttributeStorage;
 use crate::io::allocator::{FileAllocator, FreeBlock};
 use crate::io::file_handle::FileHandle;
 use crate::io::hyperslab::{for_each_contiguous_run, for_each_dual_run};
-use crate::io::reader::{DatasetMessages, Hdf5Reader, LiveFile, ObjectAttributes, Unstamped};
+use crate::io::reader::{
+    DatasetMessages, Hdf5Reader, LiveFile, ObjectAttributes, ReferenceStamps, Stamps,
+};
 use crate::io::symbol_table_io::{free_stab, write_stab, Stab, StabExtents, StabLink, StabTarget};
 use crate::io::{FileMeta, IoResult};
 
@@ -8854,35 +8856,39 @@ impl Hdf5Writer {
                     )
                 })?,
             };
-            // The element image is the dataset's own datatype's business: the
-            // pre-1.12 and 1.12 forms differ in width and in layout, and the
-            // dataset says which it holds.
-            let (kind, width) = {
-                let ds = self.ds(*dataset);
-                let m = ds.lock();
-                let DatatypeMessage::Reference { kind, size } = &m.datatype else {
-                    return Err(crate::io::IoError::InvalidState(format!(
-                        "dataset '{}' is no longer a reference dataset",
-                        m.name
-                    )));
-                };
-                (*kind, *size as usize)
-            };
-            let image = match kind {
-                ReferenceKind::Object1 => ReferenceElementImage::Legacy(addr),
-                ReferenceKind::Object2 => ReferenceElementImage::Inline(addr),
-                other => {
-                    return Err(crate::io::IoError::InvalidState(format!(
-                        "dataset {dataset} now holds {other:?} elements, not object references"
-                    )))
-                }
-            };
-            let image = encode_reference_element(&image, width, &self.ctx)?;
+            let image = self.object_reference_image(*dataset, addr)?;
             let data_addr = self.local_element_block(*dataset, "object references")?;
-            let at = data_addr + element * width as u64;
+            let at = data_addr + element * image.len() as u64;
             self.handle.write_at(at, &image)?;
         }
         Ok(())
+    }
+
+    /// The element of dataset `dataset` naming the object whose header is at
+    /// `addr`, in the form the dataset's datatype holds: the pre-1.12 and 1.12
+    /// forms differ in width and in layout.
+    fn object_reference_image(&self, dataset: usize, addr: u64) -> IoResult<Vec<u8>> {
+        let (kind, width) = {
+            let ds = self.ds(dataset);
+            let m = ds.lock();
+            let DatatypeMessage::Reference { kind, size } = &m.datatype else {
+                return Err(crate::io::IoError::InvalidState(format!(
+                    "dataset '{}' is no longer a reference dataset",
+                    m.name
+                )));
+            };
+            (*kind, *size as usize)
+        };
+        let image = match kind {
+            ReferenceKind::Object1 => ReferenceElementImage::Legacy(addr),
+            ReferenceKind::Object2 => ReferenceElementImage::Inline(addr),
+            other => {
+                return Err(crate::io::IoError::InvalidState(format!(
+                    "dataset {dataset} now holds {other:?} elements, not object references"
+                )))
+            }
+        };
+        Ok(encode_reference_element(&image, width, &self.ctx)?)
     }
 
     /// Store region references over `targets` into the elements of dataset
@@ -17461,7 +17467,7 @@ impl Hdf5Writer {
             meta,
             superblock_version: self.superblock_version_for(0),
             object_paths: self.written_object_paths(),
-            unstamped: self.unstamped_references(),
+            stamps: self.live_reference_stamps(),
         };
         let (reader, _open) = Hdf5Reader::live_view(view, file, datasets, &name, access)?;
         let _heap = self.cwfs.lock();
@@ -17591,26 +17597,74 @@ impl Hdf5Writer {
         paths
     }
 
-    fn unstamped_references(&self) -> Unstamped {
-        let holders: std::collections::BTreeSet<usize> = self
+    /// What close will stamp into this session's reference values, said in
+    /// the addresses their targets have on disk now.
+    fn live_reference_stamps(&self) -> ReferenceStamps {
+        fn record(entry: &mut Stamps, target: &str, stamp: IoResult<Option<(u64, Vec<u8>)>>) {
+            let Ok(patches) = entry else { return };
+            match stamp {
+                Ok(Some(patch)) => patches.push(patch),
+                Ok(None) => {
+                    *entry = Err(format!(
+                        "it holds a reference to {target}, an object this write session \
+                         created, whose address is written when the file is closed"
+                    ))
+                }
+                Err(e) => *entry = Err(e.to_string()),
+            }
+        }
+
+        let objects: Vec<(usize, u64, String)> = self
             .pending_object_references
             .lock()
             .iter()
-            .map(|r| r.dataset)
+            .map(|p| (p.dataset, p.element, p.target.clone()))
             .collect();
-        let heap = self
+        let mut stamps = ReferenceStamps::default();
+        for (dataset, element, target) in objects {
+            let stamp = self.written_header_address(&target).and_then(|addr| {
+                addr.map(|addr| {
+                    let image = self.object_reference_image(dataset, addr)?;
+                    Ok((element * image.len() as u64, image))
+                })
+                .transpose()
+            });
+            let name = self.ds(dataset).lock().name.clone();
+            record(
+                stamps.datasets.entry(name).or_insert(Ok(Vec::new())),
+                &target,
+                stamp,
+            );
+        }
+
+        let heap: Vec<(u64, u16, usize, PendingHeapTarget)> = self
             .pending_heap_references
             .lock()
             .iter()
-            .map(|r| (r.collection, r.index))
+            .map(|p| (p.collection, p.index, p.token_offset, p.target.clone()))
             .collect();
-        Unstamped {
-            datasets: holders
-                .into_iter()
-                .map(|i| self.ds(i).lock().name.clone())
-                .collect(),
-            heap,
+        let sa = self.ctx.sizeof_addr as usize;
+        for (collection, index, token_offset, target) in heap {
+            let (path, addr) = match &target {
+                PendingHeapTarget::Dataset(path) => (
+                    path,
+                    self.region_reference_target(path)
+                        .map(|ds| self.ds(ds).lock().obj_header_written_addr),
+                ),
+                PendingHeapTarget::Object(path) => (path, self.written_header_address(path)),
+            };
+            let stamp = addr
+                .map(|addr| addr.map(|a| (token_offset as u64, a.to_le_bytes()[..sa].to_vec())));
+            record(
+                stamps
+                    .heap
+                    .entry((collection, index))
+                    .or_insert(Ok(Vec::new())),
+                path,
+                stamp,
+            );
         }
+        stamps
     }
 
     /// Finalize and close the file.

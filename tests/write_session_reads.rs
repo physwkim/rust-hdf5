@@ -437,10 +437,9 @@ fn strings_and_attributes_read_back_in_the_session() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// A reference value is readable once its target's address is in the file:
-/// written by an earlier session, or an attribute naming an object whose
-/// header is on disk. A dataset's reference elements are stamped only at
-/// close, so this session's own refuse until then.
+/// A reference value is readable once its target's header is in the file,
+/// whether the value is an attribute, a dataset element or a heap object; one
+/// naming an object this session created refuses until close.
 #[test]
 fn references_resolve_only_once_their_addresses_are_on_disk() {
     let dir = tmp_dir("refs");
@@ -522,10 +521,39 @@ fn references_resolve_only_once_their_addresses_are_on_disk() {
         .create("refs2")
         .unwrap();
     refs2.write_object_references(&["/target"]).unwrap();
-    assert!(refs2.read_references().is_err());
+    assert_eq!(refs2.read_references().unwrap()[0].path(), Some("/target"));
     assert_eq!(refs.read_references().unwrap()[0].path(), Some("/target"));
+    let mixed = file
+        .new_dataset::<u64>()
+        .object_references()
+        .shape([2])
+        .create("mixed")
+        .unwrap();
+    mixed
+        .write_object_references(&["/target", "/fresh"])
+        .unwrap();
+    assert!(mixed.read_references().is_err());
+    let region = |name: &str, target: &str| {
+        let ds = file
+            .new_dataset::<u64>()
+            .region_references()
+            .shape([1])
+            .create(name)
+            .unwrap();
+        ds.write_region_references(&[(target, Selection::All)])
+            .unwrap();
+        ds
+    };
+    let old_region = region("old_region", "/target");
+    let new_region = region("new_region", "/fresh");
+    assert_eq!(
+        old_region.read_references().unwrap()[0].path(),
+        Some("/target")
+    );
+    assert!(new_region.read_references().is_err());
 
-    drop((refs, target, fresh, on_disk, refs2));
+    drop((refs, target, fresh, on_disk, refs2, mixed));
+    drop((old_region, new_region));
     file.close().unwrap();
     let file = H5File::open(&path).unwrap();
     assert_eq!(
@@ -538,10 +566,21 @@ fn references_resolve_only_once_their_addresses_are_on_disk() {
             .path(),
         Some("/fresh")
     );
+    let paths = |name: &str| -> Vec<Option<String>> {
+        file.dataset(name)
+            .unwrap()
+            .read_references()
+            .unwrap()
+            .iter()
+            .map(|r| r.path().map(str::to_string))
+            .collect()
+    };
+    assert_eq!(paths("refs2"), [Some("/target".to_string())]);
     assert_eq!(
-        file.dataset("refs2").unwrap().read_references().unwrap()[0].path(),
-        Some("/target")
+        paths("mixed"),
+        [Some("/target".to_string()), Some("/fresh".to_string())]
     );
+    assert_eq!(paths("new_region"), [Some("/fresh".to_string())]);
     drop(file);
     std::fs::remove_dir_all(&dir).ok();
 }

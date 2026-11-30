@@ -1607,17 +1607,20 @@ pub struct Hdf5Reader {
     /// else writes it, so a SWMR [`refresh`](Self::refresh) re-resolves under
     /// the same properties rather than reverting to the defaults.
     dataset_access: std::collections::BTreeMap<String, AccessInForce>,
-    unstamped: Unstamped,
+    stamps: ReferenceStamps,
 }
 
-/// Reference values whose target addresses a write session stamps in only at
-/// close; until then their bytes are zeros, which would read as a null
-/// reference.
+/// The bytes a write session stamps into its reference values at close, each
+/// as an offset into the value and what goes there; `Err` says why a value
+/// cannot be read yet. Until close the file holds zeros there, which would
+/// read as a null reference.
+pub(crate) type Stamps = Result<Vec<(u64, Vec<u8>)>, String>;
+
 #[derive(Default)]
-pub(crate) struct Unstamped {
-    /// Paths, no leading `/`.
-    pub(crate) datasets: std::collections::BTreeSet<String>,
-    pub(crate) heap: std::collections::HashSet<(u64, u16)>,
+pub(crate) struct ReferenceStamps {
+    /// Keyed by path, no leading `/`.
+    pub(crate) datasets: std::collections::BTreeMap<String, Stamps>,
+    pub(crate) heap: std::collections::HashMap<(u64, u16), Stamps>,
 }
 
 pub(crate) struct LiveFile {
@@ -1628,7 +1631,7 @@ pub(crate) struct LiveFile {
     pub(crate) meta: FileMeta,
     pub(crate) superblock_version: u8,
     pub(crate) object_paths: std::collections::HashMap<u64, String>,
-    pub(crate) unstamped: Unstamped,
+    pub(crate) stamps: ReferenceStamps,
 }
 
 /// A live open on a dataset.
@@ -3230,7 +3233,7 @@ impl Hdf5Reader {
             dataset_access: Default::default(),
             vds_resolved: Default::default(),
             source_dir: file.source_dir,
-            unstamped: file.unstamped,
+            stamps: file.stamps,
         };
         VirtualResolveDepth::enter(|| reader.resolve_virtual_extents()).transpose()?;
         let open = reader.apply_dataset_access(name, access)?;
@@ -3302,7 +3305,7 @@ impl Hdf5Reader {
             vds_resolved: Default::default(),
             // Overwritten by `open_with_locking` once this returns.
             source_dir: PathBuf::new(),
-            unstamped: Unstamped::default(),
+            stamps: ReferenceStamps::default(),
         })
     }
 
@@ -3391,7 +3394,7 @@ impl Hdf5Reader {
             vds_resolved: Default::default(),
             // Overwritten by `open_with_locking` once this returns.
             source_dir: PathBuf::new(),
-            unstamped: Unstamped::default(),
+            stamps: ReferenceStamps::default(),
         })
     }
 
@@ -5086,15 +5089,15 @@ impl Hdf5Reader {
 
     /// Read a reference dataset's elements, resolved to the objects they name.
     pub fn read_references(&self, name: &str) -> IoResult<Vec<Reference>> {
-        if self.unstamped.datasets.contains(&self.canonical_path(name)) {
-            return Err(unstamped_error());
-        }
         let datatype = self
             .dataset_info(name)
             .ok_or_else(|| crate::io::IoError::NotFound(name.to_string()))?
             .datatype
             .clone();
-        let raw = self.read_dataset_raw(name)?;
+        let mut raw = self.read_dataset_raw(name)?;
+        if let Some(stamps) = self.stamps.datasets.get(&self.canonical_path(name)) {
+            stamp(&mut raw, stamps)?;
+        }
         self.decode_references(&datatype, &raw)
     }
 
@@ -5243,16 +5246,22 @@ impl Hdf5Reader {
         index: u32,
         heaps: &'h mut std::collections::HashMap<u64, GlobalHeapCollection>,
     ) -> IoResult<&'h [u8]> {
-        if let std::collections::hash_map::Entry::Vacant(slot) = heaps.entry(collection) {
-            slot.insert(self.read_heap_collection(collection)?);
-        }
         let idx = u16::try_from(index).map_err(|_| {
             crate::io::IoError::InvalidState(format!(
                 "global heap object index {index} does not fit the 16-bit on-disk field"
             ))
         })?;
-        if self.unstamped.heap.contains(&(collection, idx)) {
-            return Err(unstamped_error());
+        if let std::collections::hash_map::Entry::Vacant(slot) = heaps.entry(collection) {
+            let mut gcol = self.read_heap_collection(collection)?;
+            for obj in &mut gcol.objects {
+                if let Some(stamps @ Ok(_)) = self.stamps.heap.get(&(collection, obj.index)) {
+                    stamp(&mut obj.data, stamps)?;
+                }
+            }
+            slot.insert(gcol);
+        }
+        if let Some(Err(reason)) = self.stamps.heap.get(&(collection, idx)) {
+            return Err(crate::io::IoError::InvalidState(reason.clone()));
         }
         heaps[&collection].get_object(idx).ok_or_else(|| {
             crate::io::IoError::InvalidState(format!(
@@ -7045,12 +7054,23 @@ impl ObjectAttributes {
     }
 }
 
-fn unstamped_error() -> crate::io::IoError {
-    crate::io::IoError::InvalidState(
-        "this reference was written in the current write session, and the address \
-         of the object it names is written when the file is closed"
-            .into(),
-    )
+fn stamp(bytes: &mut [u8], stamps: &Stamps) -> IoResult<()> {
+    let patches = stamps
+        .as_ref()
+        .map_err(|reason| crate::io::IoError::InvalidState(reason.clone()))?;
+    let held = bytes.len();
+    for (at, image) in patches {
+        usize::try_from(*at)
+            .ok()
+            .and_then(|at| bytes.get_mut(at..at.checked_add(image.len())?))
+            .ok_or_else(|| {
+                crate::io::IoError::InvalidState(format!(
+                    "a reference stamp at byte {at} is past the {held} bytes it belongs to"
+                ))
+            })?
+            .copy_from_slice(image);
+    }
+    Ok(())
 }
 
 /// The one wording for "this object's attributes are not all here".
