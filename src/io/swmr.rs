@@ -1456,4 +1456,42 @@ mod swmr_hardlink_tests {
             r.group_paths()
         );
     }
+
+    /// `start_swmr` stamps the references written before it, so a read in
+    /// the SWMR window resolves them.
+    #[test]
+    fn references_written_before_start_swmr_read_during_it() {
+        use crate::dataset::DatasetAccess;
+        use crate::format::selection::Selection;
+        let dir = TmpDir::new("refs");
+        let path = dir.file();
+        let mut w = SwmrWriter::create(&path).unwrap();
+        w.create_streaming_dataset("frames", DatatypeMessage::u8_type(), &[2, 2])
+            .unwrap();
+        let writer = w.writer_mut();
+        let ctx = *writer.ctx();
+        let refs = writer
+            .create_dataset("refs", DatatypeMessage::object_reference(&ctx), &[1])
+            .unwrap();
+        writer
+            .write_object_references(refs, 0, &["/frames"])
+            .unwrap();
+        let regions = writer
+            .create_dataset("regions", DatatypeMessage::region_reference(&ctx), &[1])
+            .unwrap();
+        writer
+            .write_region_references(regions, 0, &[("/frames", Selection::All)])
+            .unwrap();
+        w.start_swmr().unwrap();
+        for index in [refs, regions] {
+            let read = w
+                .writer_mut()
+                .read_live(index, &DatasetAccess::default(), |r, n| {
+                    r.read_references(n)
+                })
+                .unwrap();
+            assert_eq!(read[0].path(), Some("/frames"));
+        }
+        w.close().unwrap();
+    }
 }
