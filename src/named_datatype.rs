@@ -28,8 +28,10 @@ pub struct H5NamedDatatype {
 }
 
 impl H5NamedDatatype {
-    pub(crate) fn new_reader(file_inner: SharedInner, name: String) -> Self {
-        Self { file_inner, name }
+    pub(crate) fn open(file_inner: SharedInner, name: String) -> Result<Self> {
+        let handle = Self { file_inner, name };
+        handle.with_reader(|reader, name| Ok(reader.named_datatype_info(name).map(drop)?))?;
+        Ok(handle)
     }
 
     /// The path this datatype was opened by.
@@ -74,9 +76,10 @@ impl H5NamedDatatype {
         let inner = borrow_inner(&self.file_inner);
         match &*inner {
             H5FileInner::Reader(reader) => f(reader, &self.name),
-            H5FileInner::Writer(_) => Err(Hdf5Error::InvalidState(
-                "committed datatypes are readable only in read mode".into(),
-            )),
+            H5FileInner::Writer(writer) => writer.read_live_object(
+                crate::io::writer::LiveObject::NamedDatatype(&self.name),
+                |reader| f(reader, &self.name),
+            ),
             H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".into())),
         }
     }

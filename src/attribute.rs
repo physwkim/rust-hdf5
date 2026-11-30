@@ -22,7 +22,6 @@ use crate::format::messages::attribute::AttributeMessage;
 use crate::format::messages::datatype::DatatypeMessage;
 use crate::format::reference::Reference;
 
-use crate::dataset::DatasetAccess;
 use crate::error::{Hdf5Error, Result};
 use crate::file::{borrow_inner, borrow_inner_mut, clone_inner, H5FileInner, SharedInner};
 use crate::types::VarLenUnicode;
@@ -381,11 +380,10 @@ impl H5Attribute {
         let inner = borrow_inner(&self.file_inner);
         match &*inner {
             H5FileInner::Reader(reader) => Ok(reader.attr_string_value(attr)?),
-            H5FileInner::Writer(writer) => writer.read_live(
-                self.session_dataset()?,
-                &DatasetAccess::new(),
-                |reader, _| Ok(reader.attr_string_value(attr)?),
-            ),
+            H5FileInner::Writer(writer) => writer
+                .read_live_object(crate::io::writer::LiveObject::File, |reader| {
+                    Ok(reader.attr_string_value(attr)?)
+                }),
             H5FileInner::Closed => {
                 // No reader available, so a variable-length value cannot be
                 // resolved through the heap — but a fixed-length one is right
@@ -447,11 +445,10 @@ impl H5Attribute {
         let inner = borrow_inner(&self.file_inner);
         match &*inner {
             H5FileInner::Reader(reader) => Ok(reader.attr_references(attr)?),
-            H5FileInner::Writer(writer) => writer.read_live(
-                self.session_dataset()?,
-                &DatasetAccess::new(),
-                |reader, _| Ok(reader.attr_references(attr)?),
-            ),
+            H5FileInner::Writer(writer) => writer
+                .read_live_object(crate::io::writer::LiveObject::File, |reader| {
+                    Ok(reader.attr_references(attr)?)
+                }),
             H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".into())),
         }
     }
@@ -574,8 +571,6 @@ mod tests {
         assert!(attr.write_string("x").is_err());
         assert!(attr.write_string_array(&["x"]).is_err());
         assert!(attr.write_object_references(&["/"]).is_err());
-        assert!(attr.read_string().is_err());
-        assert!(attr.read_references().is_err());
         drop(attr);
         file.close().unwrap();
         std::fs::remove_file(&path).ok();

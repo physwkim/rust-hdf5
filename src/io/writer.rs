@@ -71,12 +71,13 @@ use crate::format::superblock::*;
 use crate::format::{FormatContext, LibverBound, ObjectFormat, UNDEF_ADDR};
 
 use crate::format::selection::check_hyperslab;
-use crate::format::storage_kind::AttributeStorage;
+use crate::format::storage_kind::{AttributeStorage, LinkStorage};
 use crate::io::allocator::{FileAllocator, FreeBlock};
 use crate::io::file_handle::FileHandle;
 use crate::io::hyperslab::{for_each_contiguous_run, for_each_dual_run};
 use crate::io::reader::{
-    DatasetMessages, Hdf5Reader, LiveFile, ObjectAttributes, ReferenceStamps, Stamps,
+    CommittedDatatypeInfo, DatasetMessages, Hdf5Reader, LiveFile, LiveObjects, ObjectAttributes,
+    ReferenceStamps, Stamps,
 };
 use crate::io::symbol_table_io::{free_stab, write_stab, Stab, StabExtents, StabLink, StabTarget};
 use crate::io::{FileMeta, IoResult};
@@ -1567,6 +1568,15 @@ pub enum AttrTarget<'a> {
     Group(&'a str),
     /// A dataset's attributes, by writer index.
     Dataset(usize),
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum LiveObject<'a> {
+    /// Nothing: an attribute value needs only the heap and reference targets.
+    File,
+    /// A group by tree path; `/` is the root group.
+    Group(&'a str),
+    NamedDatatype(&'a str),
 }
 
 /// One chunk's bytes on the way to the file, and who filtered them.
@@ -8788,19 +8798,7 @@ impl Hdf5Writer {
     fn attr_scope(&self, target: AttrTarget<'_>) -> IoResult<AttrScope> {
         match target {
             AttrTarget::Root => Ok(AttrScope::Root),
-            AttrTarget::Group(path) => {
-                let path = self.canonical_group_path(path);
-                self.group_refs()
-                    .iter()
-                    .position(|g| {
-                        let gg = g.lock();
-                        gg.name == path && !gg.deleted
-                    })
-                    .map(AttrScope::Group)
-                    .ok_or_else(|| {
-                        crate::io::IoError::NotFound(format!("group '{path}' not found"))
-                    })
-            }
+            AttrTarget::Group(path) => self.group_index(path).map(AttrScope::Group),
             AttrTarget::Dataset(index) => {
                 let count = self.dataset_count();
                 if index >= count {
@@ -8811,6 +8809,17 @@ impl Hdf5Writer {
                 Ok(AttrScope::Dataset(index))
             }
         }
+    }
+
+    fn group_index(&self, path: &str) -> IoResult<usize> {
+        let path = self.canonical_group_path(path);
+        self.group_refs()
+            .iter()
+            .position(|g| {
+                let gg = g.lock();
+                gg.name == path && !gg.deleted
+            })
+            .ok_or_else(|| crate::io::IoError::NotFound(format!("group '{path}' not found")))
     }
 
     /// Drop the reference value recorded for `scope`'s attribute `name`.
@@ -17467,7 +17476,61 @@ impl Hdf5Writer {
             m.name.clone()
         };
 
-        let file = LiveFile {
+        let file = self.live_file(meta, LiveObjects::default());
+        let mut reader = Hdf5Reader::live_view(view, file, datasets)?;
+        let _open = reader.apply_dataset_access(&name, access)?;
+        let _heap = self.cwfs.lock();
+        read(&reader, &name)
+    }
+
+    /// [`read_live`](Self::read_live) for what is not a dataset: the view
+    /// holds no dataset, and of the groups and committed datatypes only
+    /// `object`.
+    pub(crate) fn read_live_object<R, E: From<crate::io::IoError>>(
+        &self,
+        object: LiveObject<'_>,
+        read: impl FnOnce(&Hdf5Reader) -> Result<R, E>,
+    ) -> Result<R, E> {
+        let meta = self.stab_meta();
+        let mut view = self
+            .handle
+            .read_only_view(self.allocator.eof())
+            .map_err(crate::io::IoError::from)?;
+        let mut objects = LiveObjects::default();
+        match object {
+            LiveObject::File => {}
+            LiveObject::Group("/") => {
+                objects.root_attributes = self.live_object_attributes(AttrScope::Root)?;
+                objects.root_link_storage =
+                    self.live_link_storage(LinkScope::Root, self.root_track_order.links);
+            }
+            LiveObject::Group(path) => {
+                let gi = self.group_index(path)?;
+                let links = self.grp(gi).lock().track_order.links;
+                let key = path.trim_start_matches('/').to_string();
+                objects.group_attributes.insert(
+                    key.clone(),
+                    self.live_object_attributes(AttrScope::Group(gi))?,
+                );
+                objects
+                    .group_link_storage
+                    .insert(key, self.live_link_storage(LinkScope::Group(gi), links));
+            }
+            LiveObject::NamedDatatype(path) => {
+                let key = path.trim_start_matches('/');
+                if let Some(info) = self.live_named_datatype(key, &mut view, &meta)? {
+                    objects.datatypes.insert(key.to_string(), info);
+                }
+            }
+        }
+        let file = self.live_file(meta, objects);
+        let reader = Hdf5Reader::live_view(view, file, Vec::new())?;
+        let _heap = self.cwfs.lock();
+        read(&reader)
+    }
+
+    fn live_file(&self, meta: FileMeta, objects: LiveObjects) -> LiveFile {
+        LiveFile {
             path: self.path.clone(),
             source_dir: self.source_dir.clone(),
             locking: self.handle.lock_policy(),
@@ -17475,10 +17538,82 @@ impl Hdf5Writer {
             superblock_version: self.superblock_version_for(0),
             object_paths: self.written_object_paths(),
             stamps: self.live_reference_stamps(),
+            objects,
+        }
+    }
+
+    /// What close will write for `scope`'s attributes, decided by the same
+    /// predicates its header emission asks.
+    fn live_object_attributes(&self, scope: AttrScope) -> IoResult<ObjectAttributes> {
+        let attributes = self.live_attributes(scope)?;
+        let storage = if self.attributes_need_dense(&attributes, self.attr_scope_format(scope)) {
+            AttributeStorage::Dense
+        } else {
+            AttributeStorage::Compact
         };
-        let (reader, _open) = Hdf5Reader::live_view(view, file, datasets, &name, access)?;
-        let _heap = self.cwfs.lock();
-        read(&reader, &name)
+        Ok(ObjectAttributes::from_entries(
+            attributes,
+            self.scope_attr_order(scope),
+            storage,
+        ))
+    }
+
+    /// The storage [`emit_links`](Self::emit_links) will give `scope`.
+    fn live_link_storage(
+        &self,
+        scope: LinkScope,
+        order: CreationOrder,
+    ) -> (LinkStorage, CreationOrder) {
+        if self.uses_symbol_table(scope, order) {
+            return (LinkStorage::SymbolTable, CreationOrder::Untracked);
+        }
+        let storage = if self.links_need_dense(&self.group_links(scope, order)) {
+            LinkStorage::Dense
+        } else {
+            LinkStorage::Compact
+        };
+        (storage, order)
+    }
+
+    /// A type this session committed is read from the header close will
+    /// write for it; one a reopen carried is read from its header on disk.
+    fn live_named_datatype(
+        &self,
+        path: &str,
+        view: &mut FileHandle,
+        meta: &FileMeta,
+    ) -> IoResult<Option<CommittedDatatypeInfo>> {
+        let path = self.canonical_dataset_path(path);
+        let committed = self
+            .committed_datatypes_vec()
+            .iter()
+            .position(|c| c.name == path && self.parent_alive(c.parent));
+        if let Some(i) = committed {
+            let header = self.build_committed_datatype_header(
+                i,
+                self.committed_datatype_refcount(i),
+                self.committed_datatype_header_format(),
+            );
+            return Ok(Some(Hdf5Reader::committed_datatype(view, &header, meta)));
+        }
+        let preserved =
+            self.preserved_links
+                .lock()
+                .iter()
+                .find_map(|l| match (l.kind, &l.link.target) {
+                    (PreservedKind::NamedDatatype, LinkTarget::Hard { address })
+                        if self.parent_alive(l.parent)
+                            && self.preserved_link_full_path(l) == path =>
+                    {
+                        Some(*address)
+                    }
+                    _ => None,
+                });
+        let Some(address) = preserved else {
+            return Ok(None);
+        };
+        let header = crate::io::object_header_io::read_object_header_full(view, meta, address)?;
+        Ok(Some(Hdf5Reader::committed_datatype(view, &header, meta)))
     }
 
     /// Each message goes through its header encoding and back, so a read here
@@ -17532,7 +17667,6 @@ impl Hdf5Writer {
             ),
             None => None,
         };
-        let track = m.track_attr_order;
         let messages = DatasetMessages {
             name: m.name.clone(),
             object_header_address: m.obj_header_written_addr.unwrap_or(UNDEF_ADDR),
@@ -17545,28 +17679,12 @@ impl Hdf5Writer {
             attributes: ObjectAttributes::default(),
         };
         drop(m);
-        if let Some(attributes) = attributes {
-            return Ok(DatasetMessages {
-                attributes,
-                ..messages
-            });
-        }
-        let attributes = self.live_attributes(AttrScope::Dataset(index))?;
-        let header = self.header_format(TrackOrder {
-            links: CreationOrder::default(),
-            attrs: track,
-        });
-        let storage = if self.attributes_need_dense(&attributes, header) {
-            AttributeStorage::Dense
-        } else {
-            AttributeStorage::Compact
+        let attributes = match attributes {
+            Some(attributes) => attributes,
+            None => self.live_object_attributes(AttrScope::Dataset(index))?,
         };
         Ok(DatasetMessages {
-            attributes: ObjectAttributes::from_entries(
-                attributes,
-                self.header_attr_order(track),
-                storage,
-            ),
+            attributes,
             ..messages
         })
     }

@@ -1632,6 +1632,17 @@ pub(crate) struct LiveFile {
     pub(crate) superblock_version: u8,
     pub(crate) object_paths: std::collections::HashMap<u64, String>,
     pub(crate) stamps: ReferenceStamps,
+    pub(crate) objects: LiveObjects,
+}
+
+/// Keyed as the reader's own catalogs are: path, no leading `/`.
+#[derive(Default)]
+pub(crate) struct LiveObjects {
+    pub(crate) root_attributes: ObjectAttributes,
+    pub(crate) root_link_storage: (LinkStorage, CreationOrder),
+    pub(crate) group_attributes: std::collections::HashMap<String, ObjectAttributes>,
+    pub(crate) group_link_storage: std::collections::HashMap<String, (LinkStorage, CreationOrder)>,
+    pub(crate) datatypes: std::collections::BTreeMap<String, CommittedDatatypeInfo>,
 }
 
 /// A live open on a dataset.
@@ -3188,14 +3199,11 @@ impl Hdf5Reader {
         Ok(reader)
     }
 
-    /// The returned token keeps the dataset at `name` open under `access`.
     pub(crate) fn live_view(
         mut handle: FileHandle,
         file: LiveFile,
         datasets: Vec<DatasetMessages>,
-        name: &str,
-        access: &DatasetAccess,
-    ) -> IoResult<(Self, Option<DatasetOpenToken>)> {
+    ) -> IoResult<Self> {
         let ctx = file.meta.ctx;
         let mut readable = Vec::with_capacity(datasets.len());
         let mut unreadable = std::collections::BTreeMap::new();
@@ -3217,14 +3225,14 @@ impl Hdf5Reader {
             object_paths: file.object_paths,
             datasets: DatasetTable::new(readable),
             unreadable,
-            root_attributes: ObjectAttributes::default(),
-            root_link_storage: Default::default(),
-            group_attributes: Default::default(),
-            group_link_storage: Default::default(),
+            root_attributes: file.objects.root_attributes,
+            root_link_storage: file.objects.root_link_storage,
+            group_attributes: file.objects.group_attributes,
+            group_link_storage: file.objects.group_link_storage,
             group_paths: Default::default(),
             group_aliases: Default::default(),
             links: Default::default(),
-            datatypes: Default::default(),
+            datatypes: file.objects.datatypes,
             path: file.path,
             locking: file.locking,
             elink_prefix: None,
@@ -3236,8 +3244,7 @@ impl Hdf5Reader {
             stamps: file.stamps,
         };
         VirtualResolveDepth::enter(|| reader.resolve_virtual_extents()).transpose()?;
-        let open = reader.apply_dataset_access(name, access)?;
-        Ok((reader, open))
+        Ok(reader)
     }
 
     /// Open a file with v2/v3 superblock (existing code path).
@@ -3674,7 +3681,7 @@ impl Hdf5Reader {
     /// A committed datatype's own message holds the type itself, but the
     /// format does not forbid it being a reference in turn, so it goes
     /// through the same resolver every other datatype message does.
-    fn committed_datatype(
+    pub(crate) fn committed_datatype(
         handle: &mut FileHandle,
         header: &ObjectHeader,
         meta: &FileMeta,
@@ -5606,7 +5613,7 @@ impl Hdf5Reader {
     /// Returns the token that keeps the open alive; the caller hands it to
     /// the dataset handle it builds. A name no dataset in this file answers
     /// to takes nothing and returns `None`.
-    fn apply_dataset_access(
+    pub(crate) fn apply_dataset_access(
         &mut self,
         name: &str,
         access: &DatasetAccess,

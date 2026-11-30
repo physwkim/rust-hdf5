@@ -627,39 +627,23 @@ impl H5File {
 
     /// Return the names of file-level (root group) attributes.
     pub fn attr_names(&self) -> Result<Vec<String>> {
-        let inner = borrow_inner(&self.inner);
-        match &*inner {
-            H5FileInner::Reader(reader) => Ok(reader.root_attr_names()?),
-            _ => Ok(vec![]),
-        }
+        self.root_group().attr_names()
     }
 
     /// Why the file-level attribute `name` cannot be read, or `None` when it
     /// can be. See [`H5Dataset::attr_unreadable_reason`](crate::H5Dataset::attr_unreadable_reason).
     pub fn attr_unreadable_reason(&self, name: &str) -> Result<Option<String>> {
-        let inner = borrow_inner(&self.inner);
-        match &*inner {
-            H5FileInner::Reader(reader) => {
-                Ok(reader.root_attr_unreadable_reason(name).map(str::to_string))
-            }
-            _ => Err(Hdf5Error::InvalidState("not in read mode".into())),
-        }
+        self.root_group().attr_unreadable_reason(name)
     }
 
     /// Why the file-level attribute *set* cannot be listed, or `None` when it
     /// can be. See
     /// [`H5Dataset::attrs_unreadable_reason`](crate::H5Dataset::attrs_unreadable_reason).
     pub fn attrs_unreadable_reason(&self) -> Result<Option<String>> {
-        let inner = borrow_inner(&self.inner);
-        match &*inner {
-            H5FileInner::Reader(reader) => {
-                Ok(reader.root_attrs_unreadable_reason().map(str::to_string))
-            }
-            _ => Err(Hdf5Error::InvalidState("not in read mode".into())),
-        }
+        self.root_group().attrs_unreadable_reason()
     }
 
-    /// Open a file-level (root group) attribute by name (read mode), the
+    /// Open a file-level (root group) attribute by name, the
     /// counterpart of [`H5Dataset::attr`](crate::H5Dataset::attr): the
     /// handle reads a numeric, array or string value through
     /// [`H5Attribute`](crate::attribute::H5Attribute).
@@ -669,14 +653,7 @@ impl H5File {
 
     /// Read a file-level string attribute.
     pub fn attr_string(&self, name: &str) -> Result<String> {
-        let inner = borrow_inner(&self.inner);
-        match &*inner {
-            H5FileInner::Reader(reader) => {
-                let attr = reader.root_attr(name)?.clone();
-                Ok(reader.attr_string_value(&attr)?)
-            }
-            _ => Err(Hdf5Error::InvalidState("not in read mode".into())),
-        }
+        self.root_group().attr_string(name)
     }
 
     /// The file-level metadata carried by the superblock extension: the
@@ -1223,7 +1200,7 @@ impl H5File {
         }
     }
 
-    /// Open a committed (named) datatype by path (read mode).
+    /// Open a committed (named) datatype by path.
     ///
     /// The handle opens whenever the object is there; a type this crate
     /// cannot decode reports why from
@@ -1234,21 +1211,7 @@ impl H5File {
     ///
     /// [`Hdf5Error::NotFound`] when no committed datatype is at that path.
     pub fn named_datatype(&self, path: &str) -> Result<crate::H5NamedDatatype> {
-        let inner = borrow_inner(&self.inner);
-        match &*inner {
-            H5FileInner::Reader(reader) => {
-                reader.named_datatype_info(path)?;
-                drop(inner);
-                Ok(crate::H5NamedDatatype::new_reader(
-                    clone_inner(&self.inner),
-                    path.to_string(),
-                ))
-            }
-            H5FileInner::Writer(_) => Err(Hdf5Error::InvalidState(
-                "committed datatypes are readable only in read mode".to_string(),
-            )),
-            H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".to_string())),
-        }
+        crate::H5NamedDatatype::open(clone_inner(&self.inner), path.to_string())
     }
 
     /// Explicitly close the file. For a writer, this finalizes the file

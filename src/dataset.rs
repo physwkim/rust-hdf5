@@ -6698,7 +6698,7 @@ mod tests {
             let file = H5File::create(&path).unwrap();
             let grp = file.create_group("g").unwrap();
             grp.set_attr_numeric("n", &1u32).unwrap();
-            assert!(grp.attr("n").is_err());
+            assert_eq!(grp.attr("n").unwrap().read_numeric::<u32>().unwrap(), 1);
             assert!(file.attr("n").is_err());
         }
         std::fs::remove_file(&path).ok();

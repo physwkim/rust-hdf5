@@ -697,6 +697,128 @@ fn attribute_order_is_what_close_will_write() {
     }
 }
 
+fn group_snapshot(group: &rust_hdf5::H5Group) -> String {
+    let names = group.attr_names().unwrap();
+    let values: Vec<String> = names
+        .iter()
+        .map(|n| {
+            let attr = group.attr(n).unwrap();
+            match attr.read_string() {
+                Ok(s) => format!("{n}={s:?}"),
+                Err(_) => format!("{n}={:?}", attr.read_raw().unwrap()),
+            }
+        })
+        .collect();
+    format!(
+        "{} {names:?} {:?} {:?} {} {:?} {:?} {values:?}",
+        group.name(),
+        group.attr_creation_order().unwrap(),
+        group.attr_storage().unwrap(),
+        group.header_attr_count().unwrap(),
+        group.link_creation_order().unwrap(),
+        group.link_storage().unwrap(),
+    )
+}
+
+fn object_snapshots(file: &H5File, groups: &[&str], types: &[&str]) -> Vec<String> {
+    let root = file.root_group();
+    let mut out = vec![
+        group_snapshot(&root),
+        format!("{:?}", file.attr_names().unwrap()),
+    ];
+    for name in groups {
+        out.push(group_snapshot(&root.group(name).unwrap()));
+    }
+    for name in types {
+        let t = file.named_datatype(name).unwrap();
+        out.push(format!(
+            "{name} {:?} {:?} {}",
+            t.datatype().unwrap(),
+            t.attr_names().unwrap(),
+            t.header_attr_count().unwrap()
+        ));
+    }
+    out
+}
+
+#[test]
+fn group_and_named_type_reads_are_what_close_will_write() {
+    use rust_hdf5::{DatatypeMessage, LibverBound, LinkStorage};
+    let groups = ["g", "g/sub", "o"];
+    let types = ["t", "g/u"];
+    for (tag, libver) in [("default", None), ("earliest", Some(LibverBound::Earliest))] {
+        let dir = tmp_dir(&format!("group_reads_{tag}"));
+        let path = dir.join("f.h5");
+        let mut options = H5File::options();
+        if let Some(libver) = libver {
+            options = options.libver(libver);
+        }
+        let file = options.create(&path).unwrap();
+        file.set_attr_string("title", "run").unwrap();
+        file.set_attr_numeric("n", &3i32).unwrap();
+        let g = file.create_group("g").unwrap();
+        for i in 0..10 {
+            g.set_attr_numeric(&format!("a{i}"), &i).unwrap();
+            g.create_group(&format!("c{i}")).unwrap();
+        }
+        g.set_attr_string("NX_class", "NXentry").unwrap();
+        g.create_group("sub")
+            .unwrap()
+            .set_attr_numeric("x", &1.5f64)
+            .unwrap();
+        g.commit_datatype("u", DatatypeMessage::f64_type()).unwrap();
+        file.commit_datatype("t", DatatypeMessage::i32_type())
+            .unwrap();
+        if libver.is_none() {
+            file.set_track_order(true).unwrap();
+        }
+        let o = file.create_group("o").unwrap();
+        o.set_attr_numeric("b", &2i32).unwrap();
+        o.set_attr_numeric("a", &1i32).unwrap();
+        o.create_group("z").unwrap();
+        drop((g, o));
+
+        let live = object_snapshots(&file, &groups, &types);
+        let g = file.root_group().group("g").unwrap();
+        let expected = match libver {
+            None => LinkStorage::Dense,
+            Some(_) => LinkStorage::SymbolTable,
+        };
+        assert_eq!(g.link_storage().unwrap(), expected, "{tag}");
+        drop(g);
+        file.close().unwrap();
+        let closed = object_snapshots(&H5File::open(&path).unwrap(), &groups, &types);
+        assert_eq!(live, closed, "{tag}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[test]
+fn a_reopened_file_reads_its_groups_and_named_types_in_the_session() {
+    use rust_hdf5::DatatypeMessage;
+    let dir = tmp_dir("reopened_objects");
+    let path = dir.join("f.h5");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/named_type_refs.h5"),
+        &path,
+    )
+    .unwrap();
+    let file = H5File::open_rw(&path).unwrap();
+    assert!(matches!(
+        file.named_datatype("t").unwrap().datatype().unwrap(),
+        DatatypeMessage::FixedPoint { size: 4, .. }
+    ));
+    file.set_attr_string("note", "reopened").unwrap();
+    file.commit_datatype("u", DatatypeMessage::f32_type())
+        .unwrap();
+    assert!(file.named_datatype("missing").is_err());
+    let live = object_snapshots(&file, &[], &["t", "u"]);
+    file.close().unwrap();
+    let closed = object_snapshots(&H5File::open(&path).unwrap(), &[], &["t", "u"]);
+    assert_eq!(live, closed);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn a_reopened_null_dataset_is_null() {
     let dir = tmp_dir("null");
