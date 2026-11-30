@@ -669,8 +669,8 @@ impl H5File {
 
     /// Read a file-level string attribute.
     pub fn attr_string(&self, name: &str) -> Result<String> {
-        let mut inner = borrow_inner_mut(&self.inner);
-        match &mut *inner {
+        let inner = borrow_inner(&self.inner);
+        match &*inner {
             H5FileInner::Reader(reader) => {
                 let attr = reader.root_attr(name)?.clone();
                 Ok(reader.attr_string_value(&attr)?)
@@ -1089,8 +1089,8 @@ impl H5File {
     /// (H5Dint.c:1533-1545), and so does this.
     pub fn dataset_with(&self, name: &str, access: DatasetAccess) -> Result<H5Dataset> {
         access.validate()?;
-        // Mutable: a name that crosses an external link opens the file that
-        // link names, and the reader caches that handle for the next one.
+        // Exclusive: an open puts its access properties in force on the
+        // dataset, which every later read of it is resolved under.
         let mut inner = borrow_inner_mut(&self.inner);
         match &mut *inner {
             H5FileInner::Reader(reader) => {
@@ -1231,10 +1231,8 @@ impl H5File {
     ///
     /// [`Hdf5Error::NotFound`] when no committed datatype is at that path.
     pub fn named_datatype(&self, path: &str) -> Result<crate::H5NamedDatatype> {
-        // Mutable: a path that crosses an external link opens the file that
-        // link names, and the reader caches that handle for the next one.
-        let mut inner = borrow_inner_mut(&self.inner);
-        match &mut *inner {
+        let inner = borrow_inner(&self.inner);
+        match &*inner {
             H5FileInner::Reader(reader) => {
                 reader.named_datatype_info(path)?;
                 drop(inner);

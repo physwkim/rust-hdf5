@@ -721,8 +721,8 @@ impl H5Group {
         } else {
             format!("{}/{}", self.name.trim_start_matches('/'), name)
         };
-        let mut inner = borrow_inner_mut(&self.file_inner);
-        match &mut *inner {
+        let inner = borrow_inner(&self.file_inner);
+        match &*inner {
             H5FileInner::Reader(reader) => {
                 reader.named_datatype_info(&full_name)?;
                 drop(inner);
@@ -771,8 +771,8 @@ impl H5Group {
         } else {
             format!("{}/{}", self.name.trim_start_matches('/'), name)
         };
-        let mut inner = borrow_inner_mut(&self.file_inner);
-        match &mut *inner {
+        let inner = borrow_inner(&self.file_inner);
+        match &*inner {
             H5FileInner::Reader(reader) => reader
                 .link_class(&full_name)
                 .cloned()
@@ -812,8 +812,8 @@ impl H5Group {
         } else {
             format!("{}/{}", self.name.trim_start_matches('/'), name)
         };
-        let mut inner = borrow_inner_mut(&self.file_inner);
-        match &mut *inner {
+        let inner = borrow_inner(&self.file_inner);
+        match &*inner {
             H5FileInner::Reader(reader) => {
                 Ok(reader.unreadable_reason(&full_name).map(str::to_string))
             }
@@ -1027,8 +1027,8 @@ impl H5Group {
 
     /// List this group's attribute names (read mode).
     pub fn attr_names(&self) -> Result<Vec<String>> {
-        let mut inner = borrow_inner_mut(&self.file_inner);
-        match &mut *inner {
+        let inner = borrow_inner(&self.file_inner);
+        match &*inner {
             H5FileInner::Reader(reader) => {
                 if self.name == "/" {
                     Ok(reader.root_attr_names()?)
@@ -1184,7 +1184,7 @@ impl H5Group {
     /// header.
     fn attr_message(
         &self,
-        reader: &mut crate::io::reader::Hdf5Reader,
+        reader: &crate::io::reader::Hdf5Reader,
         name: &str,
     ) -> Result<AttributeMessage> {
         Ok(if self.name == "/" {
@@ -1200,8 +1200,8 @@ impl H5Group {
     /// handle reads a numeric, array or string value through
     /// [`H5Attribute`](crate::attribute::H5Attribute).
     pub fn attr(&self, name: &str) -> Result<crate::attribute::H5Attribute> {
-        let mut inner = borrow_inner_mut(&self.file_inner);
-        match &mut *inner {
+        let inner = borrow_inner(&self.file_inner);
+        match &*inner {
             H5FileInner::Reader(reader) => {
                 let attr = self.attr_message(reader, name)?;
                 Ok(crate::attribute::H5Attribute::new_reader(
@@ -1217,8 +1217,8 @@ impl H5Group {
 
     /// Read one of this group's attributes as a string (read mode).
     pub fn attr_string(&self, name: &str) -> Result<String> {
-        let mut inner = borrow_inner_mut(&self.file_inner);
-        match &mut *inner {
+        let inner = borrow_inner(&self.file_inner);
+        match &*inner {
             H5FileInner::Reader(reader) => {
                 let attr = self.attr_message(reader, name)?;
                 Ok(reader.attr_string_value(&attr)?)

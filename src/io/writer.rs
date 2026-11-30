@@ -18835,7 +18835,7 @@ mod tests {
         assert_eq!(&sizes[1..], &vec![sizes[0]; 7][..], "sizes: {sizes:?}");
 
         // The reused blocks still form a valid file holding the last value.
-        let mut reader = Hdf5Reader::open(&path).unwrap();
+        let reader = Hdf5Reader::open(&path).unwrap();
         assert_eq!(
             reader.read_vlen_strings("notes").unwrap(),
             vec![payload_b.clone()]
@@ -18877,7 +18877,6 @@ mod tests {
         // The reused blocks still hold the last value.
         let reader = Hdf5Reader::open(&path).unwrap();
         let attr = reader.root_attr("note").unwrap().clone();
-        let mut reader = reader;
         assert_eq!(reader.attr_string_value(&attr).unwrap(), payload_a);
 
         std::fs::remove_file(&path).ok();
@@ -18926,7 +18925,6 @@ mod tests {
 
         let reader = Hdf5Reader::open(&path_a).unwrap();
         let y = reader.root_attr("y").unwrap().clone();
-        let mut reader = reader;
         assert_eq!(reader.attr_string_value(&y).unwrap(), payload);
 
         std::fs::remove_file(&path_a).ok();
@@ -18973,7 +18971,7 @@ mod tests {
         assert_eq!(&sizes[1..], &vec![sizes[0]; 5][..], "sizes: {sizes:?}");
 
         // The reused header blocks still form a valid file.
-        let mut reader = Hdf5Reader::open(&path).unwrap();
+        let reader = Hdf5Reader::open(&path).unwrap();
         let raw = reader.read_dataset_raw("g/data").unwrap();
         let values: Vec<i32> = raw
             .chunks(4)
@@ -19012,7 +19010,7 @@ mod tests {
         writer.close().unwrap();
 
         // Read back
-        let mut reader = Hdf5Reader::open(&path).unwrap();
+        let reader = Hdf5Reader::open(&path).unwrap();
         assert_eq!(reader.dataset_names(), vec!["data"]);
         assert_eq!(reader.dataset_shape("data").unwrap(), vec![4]);
         let readback = reader.read_dataset_raw("data").unwrap();
@@ -19047,7 +19045,7 @@ mod tests {
 
         writer.close().unwrap();
 
-        let mut reader = Hdf5Reader::open(&path).unwrap();
+        let reader = Hdf5Reader::open(&path).unwrap();
         let names = reader.dataset_names();
         assert!(names.contains(&"ints"));
         assert!(names.contains(&"floats"));
@@ -19101,7 +19099,7 @@ mod tests {
         writer.close().unwrap();
 
         // Read back
-        let mut reader = Hdf5Reader::open(&path).unwrap();
+        let reader = Hdf5Reader::open(&path).unwrap();
         assert_eq!(reader.dataset_names(), vec!["data"]);
         assert_eq!(reader.dataset_shape("data").unwrap(), vec![3, 4]);
 
@@ -19144,7 +19142,7 @@ mod tests {
         writer.close().unwrap();
 
         // Read back
-        let mut reader = Hdf5Reader::open(&path).unwrap();
+        let reader = Hdf5Reader::open(&path).unwrap();
         assert_eq!(reader.dataset_shape("frames").unwrap(), vec![10, 2]);
 
         let raw = reader.read_dataset_raw("frames").unwrap();
@@ -19206,7 +19204,7 @@ mod tests {
         writer.close().unwrap();
 
         // Read back
-        let mut reader = Hdf5Reader::open(&path).unwrap();
+        let reader = Hdf5Reader::open(&path).unwrap();
         assert_eq!(reader.dataset_names(), vec!["grid"]);
         assert_eq!(reader.dataset_shape("grid").unwrap(), vec![4, 6]);
 
@@ -19370,7 +19368,7 @@ mod tests {
         }
         writer.close().unwrap();
 
-        let mut reader = Hdf5Reader::open(&path).unwrap();
+        let reader = Hdf5Reader::open(&path).unwrap();
         assert_eq!(reader.dataset_shape("paged").unwrap(), vec![n as u64]);
         let raw = reader.read_dataset_raw("paged").unwrap();
         let values: Vec<i32> = raw
@@ -19425,7 +19423,7 @@ mod tests {
 
         writer.close().unwrap();
 
-        let mut reader = Hdf5Reader::open(&path).unwrap();
+        let reader = Hdf5Reader::open(&path).unwrap();
         assert_eq!(reader.dataset_shape("grid").unwrap(), vec![4, 6]);
         let raw = reader.read_dataset_raw("grid").unwrap();
         let values: Vec<i32> = raw
@@ -19467,7 +19465,7 @@ mod tests {
         }
         writer.close().unwrap();
 
-        let mut reader = Hdf5Reader::open(&path).unwrap();
+        let reader = Hdf5Reader::open(&path).unwrap();
         assert_eq!(reader.dataset_shape("paged").unwrap(), vec![n as u64]);
         let raw = reader.read_dataset_raw("paged").unwrap();
         let values: Vec<i32> = raw
@@ -19604,7 +19602,7 @@ mod tests {
         writer.close().unwrap();
 
         // Read back
-        let mut reader = Hdf5Reader::open(&path).unwrap();
+        let reader = Hdf5Reader::open(&path).unwrap();
         assert_eq!(reader.dataset_names(), vec!["data"]);
         assert_eq!(reader.dataset_shape("data").unwrap(), vec![4, 6]);
 
@@ -19829,7 +19827,7 @@ mod tests {
 
         writer.extend_dataset(idx, &[200, 2]).unwrap();
         writer.close().unwrap();
-        let mut reader = Hdf5Reader::open(&path).unwrap();
+        let reader = Hdf5Reader::open(&path).unwrap();
         let values: Vec<f64> = reader
             .read_dataset_raw("data")
             .unwrap()
@@ -19905,7 +19903,7 @@ mod tests {
             writer.close().unwrap();
         }
 
-        let mut reader = Hdf5Reader::open(&path).unwrap();
+        let reader = Hdf5Reader::open(&path).unwrap();
         let raw = reader.read_dataset_raw("data").unwrap();
         let values: Vec<f64> = raw
             .chunks(8)
@@ -20049,7 +20047,7 @@ mod tests {
         writer.close().unwrap();
 
         // Read back
-        let mut reader = Hdf5Reader::open(&path).unwrap();
+        let reader = Hdf5Reader::open(&path).unwrap();
         assert_eq!(reader.dataset_shape("data").unwrap(), vec![8, 4]);
         let raw = reader.read_dataset_raw("data").unwrap();
         let values: Vec<i32> = raw
@@ -20097,7 +20095,7 @@ mod tests {
         swmr.close().unwrap();
 
         // Read back
-        let mut reader = Hdf5Reader::open(&path).unwrap();
+        let reader = Hdf5Reader::open(&path).unwrap();
         assert_eq!(reader.dataset_shape("detector").unwrap(), vec![5, 4, 4]);
 
         let raw = reader.read_dataset_raw("detector").unwrap();
@@ -20149,7 +20147,7 @@ mod tests {
         assert_eq!(swmr.writer_mut().allocator.free_blocks(), vec![]);
         swmr.close().unwrap();
 
-        let mut reader = Hdf5Reader::open(&path).unwrap();
+        let reader = Hdf5Reader::open(&path).unwrap();
         assert_eq!(reader.dataset_shape("frames").unwrap(), vec![4096, 5]);
         let raw = reader.read_dataset_raw("frames").unwrap();
         assert!(raw.chunks(5).enumerate().all(|(i, f)| f == [i as u8; 5]));
@@ -20231,7 +20229,7 @@ mod tests {
         writer.extend_dataset(idx, &[chunks[2] + 1, 1]).unwrap();
         writer.close().unwrap();
 
-        let mut reader = Hdf5Reader::open(&path).unwrap();
+        let reader = Hdf5Reader::open(&path).unwrap();
         let raw = reader.read_dataset_raw("frames").unwrap();
         for (i, &chunk) in chunks.iter().enumerate() {
             assert_eq!(raw[chunk as usize], i as u8 + 1, "chunk {chunk}");
@@ -20292,7 +20290,7 @@ mod tests {
         swmr.flush().unwrap();
         swmr.close().unwrap();
 
-        let mut reader = Hdf5Reader::open(&path).unwrap();
+        let reader = Hdf5Reader::open(&path).unwrap();
         assert_eq!(reader.dataset_shape("det").unwrap(), vec![3, 4, 4]);
         let raw = reader.read_dataset_raw("det").unwrap();
         let values: Vec<u16> = raw
@@ -20372,7 +20370,7 @@ mod tests {
         swmr.flush().unwrap();
         swmr.close().unwrap();
 
-        let mut reader = Hdf5Reader::open(&path).unwrap();
+        let reader = Hdf5Reader::open(&path).unwrap();
         // The partial last band must not over-extend the frame count.
         assert_eq!(reader.dataset_shape("det").unwrap(), vec![10, 3, 3]);
         let raw = reader.read_dataset_raw("det").unwrap();
@@ -20421,7 +20419,7 @@ mod tests {
         swmr.flush().unwrap();
         swmr.close().unwrap();
 
-        let mut reader = Hdf5Reader::open(&path).unwrap();
+        let reader = Hdf5Reader::open(&path).unwrap();
         assert_eq!(reader.dataset_shape("det").unwrap(), vec![5, 4, 4]);
         let raw = reader.read_dataset_raw("det").unwrap();
         let values: Vec<u16> = raw
@@ -20472,7 +20470,7 @@ mod tests {
         swmr.flush().unwrap();
         swmr.close().unwrap();
 
-        let mut reader = Hdf5Reader::open(&path).unwrap();
+        let reader = Hdf5Reader::open(&path).unwrap();
         assert_eq!(reader.dataset_shape("detector").unwrap(), vec![40, 8]);
         let raw = reader.read_dataset_raw("detector").unwrap();
         let values: Vec<i32> = raw
@@ -20520,7 +20518,7 @@ mod tests {
         writer.close().unwrap();
 
         // Read back
-        let mut reader = Hdf5Reader::open(&path).unwrap();
+        let reader = Hdf5Reader::open(&path).unwrap();
         let names = reader.dataset_names();
         assert!(names.contains(&"root_data"), "names: {:?}", names);
         assert!(names.contains(&"group1/data"), "names: {:?}", names);
@@ -20671,7 +20669,7 @@ mod tests {
         writer.extend_dataset(idx, &[2, 2]).unwrap();
         writer.close().unwrap();
 
-        let mut reader = Hdf5Reader::open(&path).unwrap();
+        let reader = Hdf5Reader::open(&path).unwrap();
         assert_eq!(reader.dataset_shape("data").unwrap(), vec![2, 2]);
         let raw = reader.read_dataset_raw("data").unwrap();
         let values: Vec<i32> = raw
@@ -20808,7 +20806,7 @@ mod tests {
         writer.extend_dataset(bt5, &[4, 6]).unwrap();
         writer.close().unwrap();
 
-        let mut reader = Hdf5Reader::open(&path).unwrap();
+        let reader = Hdf5Reader::open(&path).unwrap();
         for name in ["fa5", "bt5"] {
             let raw = reader.read_dataset_raw(name).unwrap();
             let values: Vec<i32> = raw
@@ -20871,7 +20869,7 @@ mod tests {
         assert_eq!(writer.ds(0).lock().layout_version, 5);
         writer.close().unwrap();
 
-        let mut reader = Hdf5Reader::open(&path).unwrap();
+        let reader = Hdf5Reader::open(&path).unwrap();
         let raw = reader.read_dataset_raw("d").unwrap();
         let values: Vec<i32> = raw
             .chunks(4)

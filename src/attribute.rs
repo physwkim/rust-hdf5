@@ -355,8 +355,8 @@ impl H5Attribute {
         let attr = self.read_attr.as_ref().ok_or_else(|| {
             Hdf5Error::InvalidState("attribute has no read data (write-mode handle?)".into())
         })?;
-        let mut inner = borrow_inner_mut(&self.file_inner);
-        match &mut *inner {
+        let inner = borrow_inner(&self.file_inner);
+        match &*inner {
             H5FileInner::Reader(reader) => Ok(reader.attr_string_value(attr)?),
             _ => {
                 // No reader available, so a variable-length value cannot be
@@ -416,8 +416,8 @@ impl H5Attribute {
         let attr = self.read_attr.as_ref().ok_or_else(|| {
             Hdf5Error::InvalidState("attribute has no read data (write-mode handle?)".into())
         })?;
-        let mut inner = borrow_inner_mut(&self.file_inner);
-        match &mut *inner {
+        let inner = borrow_inner(&self.file_inner);
+        match &*inner {
             H5FileInner::Reader(reader) => Ok(reader.attr_references(attr)?),
             // References name file addresses, so resolving them needs the
             // reader's view of the file.

@@ -8,9 +8,7 @@ use std::borrow::Cow;
 
 use crate::attribute::AttrBuilder;
 use crate::error::{Hdf5Error, Result};
-use crate::file::{
-    borrow_inner, borrow_inner_mut, clone_inner, same_inner, H5FileInner, SharedInner,
-};
+use crate::file::{borrow_inner, clone_inner, same_inner, H5FileInner, SharedInner};
 use crate::format::messages::datatype::{ByteOrder, DatatypeMessage};
 use crate::format::messages::filter::Filter;
 use crate::format::messages::virtual_mapping::VirtualMapping;
@@ -2090,8 +2088,8 @@ impl H5Dataset {
         match &self.info {
             DatasetInfo::Writer { is_null, .. } => *is_null,
             DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
+                let inner = borrow_inner(&self.file_inner);
+                match &*inner {
                     H5FileInner::Reader(reader) => reader
                         .dataset_info(name)
                         .map(|info| info.dataspace.is_null())
@@ -2135,8 +2133,8 @@ impl H5Dataset {
     pub fn datatype(&self) -> Result<DatatypeMessage> {
         match &self.info {
             DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
+                let inner = borrow_inner(&self.file_inner);
+                match &*inner {
                     H5FileInner::Reader(reader) => reader
                         .dataset_info(name)
                         .map(|info| info.datatype.clone())
@@ -2154,8 +2152,8 @@ impl H5Dataset {
     pub fn chunk_dims(&self) -> Option<Vec<usize>> {
         match &self.info {
             DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                if let H5FileInner::Reader(reader) = &mut *inner {
+                let inner = borrow_inner(&self.file_inner);
+                if let H5FileInner::Reader(reader) = &*inner {
                     if let Some(info) = reader.dataset_info(name) {
                         use crate::format::messages::data_layout::DataLayoutMessage;
                         let chunk_dims = match &info.layout {
@@ -2185,8 +2183,8 @@ impl H5Dataset {
         match &self.info {
             DatasetInfo::Writer { chunk_index, .. } => chunk_index.is_some(),
             DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
+                let inner = borrow_inner(&self.file_inner);
+                match &*inner {
                     H5FileInner::Reader(reader) => {
                         if let Some(info) = reader.dataset_info(name) {
                             use crate::format::messages::data_layout::DataLayoutMessage;
@@ -2214,8 +2212,8 @@ impl H5Dataset {
     pub fn storage_layout(&self) -> Result<StorageLayout> {
         match &self.info {
             DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
+                let inner = borrow_inner(&self.file_inner);
+                match &*inner {
                     H5FileInner::Reader(reader) => {
                         use crate::format::messages::data_layout::DataLayoutMessage;
                         reader
@@ -2248,8 +2246,8 @@ impl H5Dataset {
     pub fn chunk_index(&self) -> Result<Option<ChunkIndex>> {
         match &self.info {
             DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
+                let inner = borrow_inner(&self.file_inner);
+                match &*inner {
                     H5FileInner::Reader(reader) => {
                         use crate::format::messages::data_layout::{
                             ChunkIndexType, DataLayoutMessage,
@@ -2293,8 +2291,8 @@ impl H5Dataset {
     pub fn filters(&self) -> Result<Vec<Filter>> {
         match &self.info {
             DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
+                let inner = borrow_inner(&self.file_inner);
+                match &*inner {
                     H5FileInner::Reader(reader) => reader
                         .dataset_info(name)
                         .map(|info| {
@@ -2322,8 +2320,8 @@ impl H5Dataset {
     pub fn fill_value(&self) -> Result<FillValue> {
         match &self.info {
             DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
+                let inner = borrow_inner(&self.file_inner);
+                match &*inner {
                     H5FileInner::Reader(reader) => reader
                         .dataset_info(name)
                         .map(|info| match info.fill_defined {
@@ -2353,8 +2351,8 @@ impl H5Dataset {
     pub fn fill_time(&self) -> Result<FillTime> {
         match &self.info {
             DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
+                let inner = borrow_inner(&self.file_inner);
+                match &*inner {
                     H5FileInner::Reader(reader) => reader
                         .dataset_info(name)
                         .map(|info| match info.fill_write_time {
@@ -2382,8 +2380,8 @@ impl H5Dataset {
     pub fn alloc_time(&self) -> Result<AllocTime> {
         match &self.info {
             DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
+                let inner = borrow_inner(&self.file_inner);
+                match &*inner {
                     H5FileInner::Reader(reader) => reader
                         .dataset_info(name)
                         .map(|info| match info.alloc_time {
@@ -2412,8 +2410,8 @@ impl H5Dataset {
     pub fn external_files(&self) -> Result<Vec<ExternalFileSegment>> {
         match &self.info {
             DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
+                let inner = borrow_inner(&self.file_inner);
+                match &*inner {
                     H5FileInner::Reader(reader) => reader
                         .dataset_info(name)
                         .map(|info| info.external_files.clone())
@@ -2439,8 +2437,8 @@ impl H5Dataset {
     pub fn max_shape(&self) -> Result<Vec<Option<usize>>> {
         match &self.info {
             DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
+                let inner = borrow_inner(&self.file_inner);
+                match &*inner {
                     H5FileInner::Reader(reader) => reader
                         .dataset_info(name)
                         .map(|info| match &info.dataspace.max_dims {
@@ -2476,8 +2474,8 @@ impl H5Dataset {
     pub fn virtual_mappings(&self) -> Result<Vec<VirtualMapping>> {
         match &self.info {
             DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
+                let inner = borrow_inner(&self.file_inner);
+                match &*inner {
                     H5FileInner::Reader(reader) => reader
                         .dataset_info(name)
                         .map(|info| {
@@ -2500,8 +2498,8 @@ impl H5Dataset {
     pub fn attr_names(&self) -> Result<Vec<String>> {
         match &self.info {
             DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
+                let inner = borrow_inner(&self.file_inner);
+                match &*inner {
                     H5FileInner::Reader(reader) => Ok(reader.dataset_attr_names(name)?),
                     _ => Err(Hdf5Error::InvalidState("file is not in read mode".into())),
                 }
@@ -2522,8 +2520,8 @@ impl H5Dataset {
     pub fn attr_unreadable_reason(&self, attr_name: &str) -> Result<Option<String>> {
         match &self.info {
             DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
+                let inner = borrow_inner(&self.file_inner);
+                match &*inner {
                     H5FileInner::Reader(reader) => Ok(reader
                         .dataset_attr_unreadable_reason(name, attr_name)
                         .map(str::to_string)),
@@ -2548,8 +2546,8 @@ impl H5Dataset {
     pub fn attrs_unreadable_reason(&self) -> Result<Option<String>> {
         match &self.info {
             DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
+                let inner = borrow_inner(&self.file_inner);
+                match &*inner {
                     H5FileInner::Reader(reader) => Ok(reader
                         .dataset_attrs_unreadable_reason(name)
                         .map(str::to_string)),
@@ -2568,8 +2566,8 @@ impl H5Dataset {
     pub fn attr_storage(&self) -> Result<AttributeStorage> {
         match &self.info {
             DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
+                let inner = borrow_inner(&self.file_inner);
+                match &*inner {
                     H5FileInner::Reader(reader) => Ok(reader.dataset_attr_storage(name)?),
                     _ => Err(Hdf5Error::InvalidState("file is not in read mode".into())),
                 }
@@ -2585,8 +2583,8 @@ impl H5Dataset {
     pub fn header_attr_count(&self) -> Result<u64> {
         match &self.info {
             DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
+                let inner = borrow_inner(&self.file_inner);
+                match &*inner {
                     H5FileInner::Reader(reader) => Ok(reader.dataset_header_attr_count(name)?),
                     _ => Err(Hdf5Error::InvalidState("file is not in read mode".into())),
                 }
@@ -2601,8 +2599,8 @@ impl H5Dataset {
     pub fn attr(&self, attr_name: &str) -> Result<crate::attribute::H5Attribute> {
         match &self.info {
             DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
+                let inner = borrow_inner(&self.file_inner);
+                match &*inner {
                     H5FileInner::Reader(reader) => {
                         let attr_msg = reader.dataset_attr(name, attr_name)?.clone();
                         Ok(crate::attribute::H5Attribute::new_reader(
@@ -3750,8 +3748,8 @@ impl H5Dataset {
                 let dims: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
                 check_hyperslab(&dims, &starts_u64, &counts_u64)?;
                 let count = element_count(&counts_u64)?;
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                let H5FileInner::Reader(reader) = &mut *inner else {
+                let inner = borrow_inner(&self.file_inner);
+                let H5FileInner::Reader(reader) = &*inner else {
                     return Err(Hdf5Error::InvalidState("file is not in read mode".into()));
                 };
                 // The selection lands in the vector this returns, so its bytes
@@ -3822,8 +3820,8 @@ impl H5Dataset {
                     .map(|(&c, &b)| c.saturating_mul(b))
                     .collect();
                 let n = element_count(&selected)?;
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                let H5FileInner::Reader(reader) = &mut *inner else {
+                let inner = borrow_inner(&self.file_inner);
+                let H5FileInner::Reader(reader) = &*inner else {
                     return Err(Hdf5Error::InvalidState("file is not in read mode".into()));
                 };
                 read_image_into_new(n, |image| {
@@ -3876,8 +3874,8 @@ impl H5Dataset {
                     .map(|p| p.iter().map(|&c| c as u64).collect())
                     .collect();
 
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                let H5FileInner::Reader(reader) = &mut *inner else {
+                let inner = borrow_inner(&self.file_inner);
+                let H5FileInner::Reader(reader) = &*inner else {
                     return Err(Hdf5Error::InvalidState("file is not in read mode".into()));
                 };
                 read_image_into_new(points_u64.len(), |image| {
@@ -3916,8 +3914,8 @@ impl H5Dataset {
         match &self.info {
             DatasetInfo::Reader { name, .. } => {
                 let coords_u64: Vec<u64> = chunk_coords.iter().map(|&c| c as u64).collect();
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
+                let inner = borrow_inner(&self.file_inner);
+                match &*inner {
                     H5FileInner::Reader(reader) => Ok(reader.read_chunk_raw_at(name, &coords_u64)?),
                     _ => Err(Hdf5Error::InvalidState("file is not in read mode".into())),
                 }
@@ -4049,8 +4047,8 @@ impl H5Dataset {
     pub fn read_vlen_strings(&self) -> Result<Vec<String>> {
         match &self.info {
             DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
+                let inner = borrow_inner(&self.file_inner);
+                match &*inner {
                     H5FileInner::Reader(reader) => Ok(reader.read_vlen_strings(name)?),
                     _ => Err(Hdf5Error::InvalidState("file is not in read mode".into())),
                 }
@@ -4070,8 +4068,8 @@ impl H5Dataset {
     pub fn read_vlen_bytes(&self) -> Result<Vec<Vec<u8>>> {
         match &self.info {
             DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
+                let inner = borrow_inner(&self.file_inner);
+                match &*inner {
                     H5FileInner::Reader(reader) => Ok(reader.read_vlen_bytes(name)?),
                     _ => Err(Hdf5Error::InvalidState("file is not in read mode".into())),
                 }
@@ -4321,8 +4319,8 @@ impl H5Dataset {
     pub fn read_references(&self) -> Result<Vec<Reference>> {
         match &self.info {
             DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
+                let inner = borrow_inner(&self.file_inner);
+                match &*inner {
                     H5FileInner::Reader(reader) => Ok(reader.read_references(name)?),
                     _ => Err(Hdf5Error::InvalidState("file is not in read mode".into())),
                 }
@@ -4433,8 +4431,8 @@ impl H5Dataset {
                 }
 
                 let datatype = self.datatype()?;
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                let H5FileInner::Reader(reader) = &mut *inner else {
+                let inner = borrow_inner(&self.file_inner);
+                let H5FileInner::Reader(reader) = &*inner else {
                     return Err(Hdf5Error::InvalidState("file is not in read mode".into()));
                 };
                 let total = reader.dataset_raw_size(name)? as usize;
@@ -4565,8 +4563,8 @@ impl H5Dataset {
                 "cannot read from a dataset in write mode".into(),
             ));
         };
-        let mut inner = borrow_inner_mut(&self.file_inner);
-        let H5FileInner::Reader(reader) = &mut *inner else {
+        let inner = borrow_inner(&self.file_inner);
+        let H5FileInner::Reader(reader) = &*inner else {
             return Err(Hdf5Error::InvalidState("file is not in read mode".into()));
         };
         let src = reader.dataset_view_source(name)?;
@@ -4582,8 +4580,8 @@ impl H5Dataset {
     pub fn read_raw_bytes(&self) -> Result<Vec<u8>> {
         match &self.info {
             DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
+                let inner = borrow_inner(&self.file_inner);
+                match &*inner {
                     H5FileInner::Reader(reader) => Ok(reader.read_dataset_raw(name)?),
                     _ => Err(Hdf5Error::InvalidState("file is not in read mode".into())),
                 }
@@ -4620,8 +4618,8 @@ impl H5Dataset {
     pub fn read_numeric_as<T: ReadNumeric>(&self) -> Result<Vec<T>> {
         match &self.info {
             DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                let H5FileInner::Reader(reader) = &mut *inner else {
+                let inner = borrow_inner(&self.file_inner);
+                let H5FileInner::Reader(reader) = &*inner else {
                     return Err(Hdf5Error::InvalidState("file is not in read mode".into()));
                 };
                 let info = reader
@@ -4654,8 +4652,8 @@ impl H5Dataset {
             DatasetInfo::Reader { name, shape, .. } => {
                 let starts_u64: Vec<u64> = starts.iter().map(|&s| s as u64).collect();
                 let counts_u64: Vec<u64> = counts.iter().map(|&c| c as u64).collect();
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                let H5FileInner::Reader(reader) = &mut *inner else {
+                let inner = borrow_inner(&self.file_inner);
+                let H5FileInner::Reader(reader) = &*inner else {
                     return Err(Hdf5Error::InvalidState("file is not in read mode".into()));
                 };
                 let info = reader
@@ -4732,8 +4730,8 @@ impl H5Dataset {
                     std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, byte_len)
                 };
                 {
-                    let mut inner = borrow_inner_mut(&self.file_inner);
-                    match &mut *inner {
+                    let inner = borrow_inner(&self.file_inner);
+                    match &*inner {
                         H5FileInner::Reader(reader) => reader.read_dataset_raw_into(name, bytes)?,
                         _ => {
                             return Err(Hdf5Error::InvalidState("file is not in read mode".into()))
@@ -4793,8 +4791,8 @@ impl H5Dataset {
                     std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, byte_len)
                 };
                 {
-                    let mut inner = borrow_inner_mut(&self.file_inner);
-                    match &mut *inner {
+                    let inner = borrow_inner(&self.file_inner);
+                    match &*inner {
                         H5FileInner::Reader(reader) => {
                             reader.read_slice_into(name, &starts_u64, &counts_u64, bytes)?
                         }
@@ -9882,7 +9880,7 @@ mod tests {
     /// storage that happens to hold the same bytes.
     fn compact_image(path: &std::path::Path, name: &str) -> Option<Vec<u8>> {
         use crate::format::messages::data_layout::DataLayoutMessage;
-        let mut reader = crate::io::reader::Hdf5Reader::open(path).unwrap();
+        let reader = crate::io::reader::Hdf5Reader::open(path).unwrap();
         match &reader.dataset_info(name).unwrap().layout {
             DataLayoutMessage::Compact { data } => Some(data.clone()),
             other => panic!("{name}: expected a compact layout, got {other:?}"),
@@ -10108,7 +10106,7 @@ mod tests {
         path: &std::path::Path,
         name: &str,
     ) -> crate::format::messages::filter::FilterPipeline {
-        let mut reader = crate::io::reader::Hdf5Reader::open(path).unwrap();
+        let reader = crate::io::reader::Hdf5Reader::open(path).unwrap();
         reader
             .dataset_info(name)
             .unwrap()
@@ -11179,5 +11177,78 @@ mod tests {
         assert_eq!(mappings[0].source_dset_name, "src");
         assert_eq!(mappings[0].source_selection, Selection::All);
         assert_eq!(mappings[0].virtual_selection, Selection::All);
+    }
+}
+
+/// Reads take the file's lock shared.
+#[cfg(all(test, feature = "threadsafe"))]
+mod shared_read {
+    use crate::{H5File, Selection};
+
+    /// A read runs to completion while another thread holds the file's lock
+    /// shared, where a read that needed it exclusively would wait for that
+    /// thread. Covers a chunked read, a slice, and a virtual dataset's first
+    /// read, which opens its source file.
+    #[test]
+    fn a_read_runs_while_another_thread_holds_the_file_shared() {
+        let dir =
+            std::env::temp_dir().join(format!("hdf5_dataset_shared_read_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data: Vec<i32> = (0..64).collect();
+        {
+            let file = H5File::create(dir.join("src.h5")).unwrap();
+            file.new_dataset::<i32>()
+                .shape([64usize])
+                .create("data")
+                .unwrap()
+                .write_raw(&data)
+                .unwrap();
+            file.close().unwrap();
+        }
+        let path = dir.join("main.h5");
+        {
+            let file = H5File::create(&path).unwrap();
+            file.new_dataset::<i32>()
+                .shape([64usize])
+                .chunk(&[8])
+                .create("c")
+                .unwrap()
+                .write_raw(&data)
+                .unwrap();
+            file.new_dataset::<i32>()
+                .shape([64usize])
+                .virtual_mapping(Selection::All, "src.h5", "data", Selection::All)
+                .create("v")
+                .unwrap();
+            file.close().unwrap();
+        }
+
+        let file = H5File::open(&path).unwrap();
+        let c = file.dataset("c").unwrap();
+        let v = file.dataset("v").unwrap();
+        let held = crate::file::borrow_inner(&file.inner);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let got = (|| {
+                Ok::<_, crate::Hdf5Error>((
+                    c.read_raw::<i32>()?,
+                    c.read_slice::<i32>(&[10], &[4])?,
+                    v.read_raw::<i32>()?,
+                ))
+            })();
+            tx.send(got).unwrap();
+            // Dropping `c` and `v` takes the lock exclusively, after `held`.
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(60));
+        drop(held);
+        reader.join().unwrap();
+        let (whole, slice, virt) = got
+            .expect("the read waited on a lock another thread held shared")
+            .unwrap();
+        assert_eq!(whole, data);
+        assert_eq!(slice, vec![10, 11, 12, 13]);
+        assert_eq!(virt, data);
+        drop(file);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -1109,7 +1109,7 @@ mod swmr_hardlink_tests {
             w.append_frame(idx, &[1u8, 2, 3, 4]).unwrap();
             w.close().unwrap();
         }
-        let mut r = Hdf5Reader::open(&path).unwrap();
+        let r = Hdf5Reader::open(&path).unwrap();
         let names: Vec<String> = r.dataset_names().iter().map(|s| s.to_string()).collect();
         assert!(
             names.iter().any(|n| n == "alias"),
@@ -1154,7 +1154,7 @@ mod swmr_hardlink_tests {
 
             w.flush().unwrap();
             assert_eq!(w.band_buffers[&idx].frames.len(), 1);
-            let mut r = Hdf5Reader::open_swmr_with_locking(
+            let r = Hdf5Reader::open_swmr_with_locking(
                 &path,
                 crate::io::locking::FileLocking::Disabled,
             )
@@ -1168,7 +1168,7 @@ mod swmr_hardlink_tests {
             assert!(w.band_buffers[&idx].frames.is_empty());
             w.close().unwrap();
         }
-        let mut r = Hdf5Reader::open(&path).unwrap();
+        let r = Hdf5Reader::open(&path).unwrap();
         assert_eq!(r.read_dataset_raw("frames").unwrap(), frames(6));
     }
 
@@ -1196,7 +1196,7 @@ mod swmr_hardlink_tests {
                 w.append_frame(single, &v.to_le_bytes()).unwrap();
             }
             w.flush().unwrap();
-            let mut r = Hdf5Reader::open_swmr_with_locking(
+            let r = Hdf5Reader::open_swmr_with_locking(
                 &path,
                 crate::io::locking::FileLocking::Disabled,
             )
@@ -1211,7 +1211,7 @@ mod swmr_hardlink_tests {
             }
             w.close().unwrap();
         }
-        let mut r = Hdf5Reader::open(&path).unwrap();
+        let r = Hdf5Reader::open(&path).unwrap();
         for name in ["banded", "single"] {
             assert_eq!(r.dataset_shape(name).unwrap(), vec![5]);
             assert_eq!(r.read_dataset_raw(name).unwrap(), bytes(5));
@@ -1288,7 +1288,7 @@ mod swmr_hardlink_tests {
             // cannot rewrite in place") and left the file SWMR-dirty.
             w.close().unwrap();
         }
-        let mut r = Hdf5Reader::open(&path).unwrap();
+        let r = Hdf5Reader::open(&path).unwrap();
         let names: Vec<String> = r.dataset_names().iter().map(|s| s.to_string()).collect();
         assert!(
             names.iter().any(|n| n == "alias"),
@@ -1348,7 +1348,7 @@ mod swmr_hardlink_tests {
         );
 
         w.close().unwrap();
-        let mut r = Hdf5Reader::open(&path).unwrap();
+        let r = Hdf5Reader::open(&path).unwrap();
         let names: Vec<String> = r.dataset_names().iter().map(|s| s.to_string()).collect();
         assert_eq!(names, vec!["frames".to_string()]);
         assert_eq!(r.read_dataset_raw("frames").unwrap(), vec![1u8, 2, 3, 4]);
