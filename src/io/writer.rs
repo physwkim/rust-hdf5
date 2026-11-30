@@ -1134,8 +1134,18 @@ impl DatasetInfo {
         }
     }
 
-    /// Whether this session wrote chunk data or changed the extent, so the
-    /// dataset's index structures have to be re-flushed.
+    /// Whether the file is behind this dataset's chunk index, or `None` when
+    /// it has no index of its own to write.
+    fn index_unflushed(&self) -> Option<bool> {
+        self.chunked
+            .as_ref()
+            .map(|c| c.unflushed)
+            .or(self.fixed_array.as_ref().map(|f| f.unflushed))
+            .or(self.btree_v2.as_ref().map(|b| b.unflushed))
+            .or(self.btree_v1.as_ref().map(|b| b.unflushed))
+    }
+
+    /// Whether this session wrote chunk data or changed the extent.
     fn storage_dirty(&self) -> bool {
         self.chunked.as_ref().is_some_and(|c| c.chunks_written > 0)
             || self
@@ -1334,6 +1344,8 @@ pub struct ChunkedDatasetInfo {
     pub ea_iblk: ExtensibleArrayIndexBlock,
     /// Number of chunks written so far.
     pub chunks_written: u64,
+    /// Set by every index change; cleared only by [`Hdf5Writer::flush_dataset_synced`].
+    pub unflushed: bool,
     /// Filtered index block (for compressed datasets).
     pub filt_iblk: Option<FilteredIndexBlock>,
     /// chunk_size_len for filtered entries.
@@ -2014,6 +2026,8 @@ pub struct FixedArrayDatasetInfo {
     pub fa_dblk: FixedArrayDataBlock,
     /// Number of chunks written so far.
     pub chunks_written: u64,
+    /// Set by every index change; cleared only by [`Hdf5Writer::flush_dataset_synced`].
+    pub unflushed: bool,
 }
 
 /// Runtime metadata for an implicitly indexed chunked dataset — the index
@@ -2117,6 +2131,8 @@ pub struct BtreeV1DatasetInfo {
     pub root_addr: u64,
     /// Number of chunks written so far.
     pub chunks_written: u64,
+    /// Set by every index change; cleared only by [`Hdf5Writer::flush_dataset_synced`].
+    pub unflushed: bool,
 }
 
 impl BtreeV1DatasetInfo {
@@ -2184,6 +2200,8 @@ pub struct Bt2DatasetInfo {
     pub index: Bt2ChunkIndex,
     /// Number of chunks written so far.
     pub chunks_written: u64,
+    /// Set by every index change; cleared only by [`Hdf5Writer::flush_dataset_synced`].
+    pub unflushed: bool,
 }
 
 /// Metadata for a group being written.
@@ -3227,6 +3245,7 @@ fn rebuild_dataset(
                 node_addrs,
                 root_addr: *b_tree_address,
                 chunks_written: 0,
+                unflushed: false,
             });
         }
         DataLayoutMessage::ChunkedV4 {
@@ -3338,6 +3357,7 @@ fn rebuild_dataset(
                         ea_header,
                         ea_iblk,
                         chunks_written: 0,
+                        unflushed: false,
                         filt_iblk,
                         chunk_size_len,
                         ea_cache: EaCache::default(),
@@ -3388,6 +3408,7 @@ fn rebuild_dataset(
                         // Chunks written this session, matching the
                         // EA reconstruction above.
                         chunks_written: 0,
+                        unflushed: false,
                     });
                 }
             } else if *index_type == crate::format::messages::data_layout::ChunkIndexType::BTreeV2 {
@@ -3502,6 +3523,7 @@ fn rebuild_dataset(
                         nodes,
                         index,
                         chunks_written: 0,
+                        unflushed: false,
                     });
                 }
             } else if *index_type == crate::format::messages::data_layout::ChunkIndexType::Implicit
@@ -11406,6 +11428,7 @@ impl Hdf5Writer {
                     ea_header,
                     ea_iblk,
                     chunks_written: 0,
+                    unflushed: true,
                     filt_iblk: None,
                     chunk_size_len: 0,
                     ea_cache: EaCache::default(),
@@ -12099,6 +12122,7 @@ impl Hdf5Writer {
         }
         let element_size = m.datatype.element_size() as u64;
         let c = m.chunked.as_mut().unwrap();
+        c.unflushed = true;
         let k = EaCodec::new(c, element_size)?;
         match self.ea_slot(c, &k, chunk_idx, true)? {
             EaSlot::Index(elem) => {
@@ -13752,6 +13776,7 @@ impl Hdf5Writer {
                     ea_header,
                     ea_iblk,
                     chunks_written: 0,
+                    unflushed: true,
                     filt_iblk: Some(filt_iblk),
                     chunk_size_len,
                     ea_cache: EaCache::default(),
@@ -14999,6 +15024,7 @@ impl Hdf5Writer {
         self.handle.write_at(address, final_bytes)?;
 
         let bt1 = m.btree_v1.as_mut().unwrap();
+        bt1.unflushed = true;
         let record = BtreeV1ChunkRecord {
             scaled: chunk_coords.to_vec(),
             address,
@@ -15350,6 +15376,7 @@ impl Hdf5Writer {
                     fa_header,
                     fa_dblk,
                     chunks_written: 0,
+                    unflushed: true,
                 }),
                 append: None,
             },
@@ -15724,6 +15751,7 @@ impl Hdf5Writer {
                     node_addrs: Vec::new(),
                     root_addr: UNDEF_ADDR,
                     chunks_written: 0,
+                    unflushed: true,
                 }),
                 append: None,
             },
@@ -15877,6 +15905,7 @@ impl Hdf5Writer {
                     nodes: Vec::new(),
                     index: bt2_index,
                     chunks_written: 0,
+                    unflushed: true,
                 }),
                 append: None,
             },
@@ -15997,6 +16026,7 @@ impl Hdf5Writer {
                     ea_header,
                     ea_iblk,
                     chunks_written: 0,
+                    unflushed: true,
                     filt_iblk: Some(filt_iblk),
                     chunk_size_len,
                     ea_cache: EaCache::default(),
@@ -16135,6 +16165,7 @@ impl Hdf5Writer {
         // Update the fixed array data block. The slot is read before the bytes
         // are placed so a rewrite can stay where it is (see `place_chunk`).
         let fa = m.fixed_array.as_mut().unwrap();
+        fa.unflushed = true;
         let lidx = linear_idx as usize;
         if is_filtered {
             // Filtered FA: store address + stored size + filter mask. A
@@ -16479,6 +16510,7 @@ impl Hdf5Writer {
         self.handle.write_at(chunk_addr, final_bytes)?;
 
         let bt2 = m.btree_v2.as_mut().unwrap();
+        bt2.unflushed = true;
         if bt2.index.filtered {
             bt2.index
                 .insert_filtered(chunk_coords.to_vec(), chunk_addr, stored_len, filter_mask);
@@ -16854,6 +16886,7 @@ impl Hdf5Writer {
         let pipeline = m.filter_pipeline.clone();
         let chunk_bytes = geo.chunk_bytes();
         let c = m.chunked.as_mut().unwrap();
+        c.unflushed = true;
         let k = EaCodec::new(c, geo.element_size)?;
         let max_idx = c.ea_header.max_idx_set;
         let mut straddlers = Vec::new();
@@ -16973,6 +17006,7 @@ impl Hdf5Writer {
         let mut straddlers = Vec::new();
         let mut dead_refs = Vec::new();
         let fa = m.fixed_array.as_mut().unwrap();
+        fa.unflushed = true;
         let nslots = if is_filtered {
             fa.fa_dblk.filtered_elements.len()
         } else {
@@ -17075,6 +17109,7 @@ impl Hdf5Writer {
         let mut straddlers = Vec::new();
         let mut dead_refs = Vec::new();
         let bt2 = m.btree_v2.as_mut().unwrap();
+        bt2.unflushed = true;
         if bt2.index.filtered {
             let records = std::mem::take(&mut bt2.index.filtered_records);
             let mut kept = Vec::with_capacity(records.len());
@@ -17153,6 +17188,7 @@ impl Hdf5Writer {
         let mut straddlers = Vec::new();
         let mut dead_refs = Vec::new();
         let bt1 = m.btree_v1.as_mut().unwrap();
+        bt1.unflushed = true;
         let records = std::mem::take(&mut bt1.records);
         let mut kept = Vec::with_capacity(records.len());
         for r in records {
@@ -17204,6 +17240,16 @@ impl Hdf5Writer {
         // `self.allocator` below touch disjoint fields.
         let ds = self.ds(index);
         let mut m = ds.lock();
+        match m.index_unflushed() {
+            None => return Ok(()),
+            Some(false) => {
+                if sync {
+                    self.handle.sync_data()?;
+                }
+                return Ok(());
+            }
+            Some(true) => {}
+        }
 
         // EA-indexed dataset
         if let Some(ref mut chunked) = m.chunked {
@@ -17221,6 +17267,7 @@ impl Hdf5Writer {
             }
             let hdr_encoded = chunked.ea_header.encode(&self.ctx);
             self.handle.write_at(chunked.ea_header_addr, &hdr_encoded)?;
+            chunked.unflushed = false;
             if sync {
                 self.handle.sync_data()?;
             }
@@ -17233,6 +17280,7 @@ impl Hdf5Writer {
             self.handle.write_at(fa.fa_dblk_addr, &dblk_encoded)?;
             let hdr_encoded = fa.fa_header.encode(&self.ctx);
             self.handle.write_at(fa.fa_header_addr, &hdr_encoded)?;
+            m.fixed_array.as_mut().unwrap().unflushed = false;
             if sync {
                 self.handle.sync_data()?;
             }
@@ -17281,7 +17329,9 @@ impl Hdf5Writer {
                         .free(addr, node_size, FreeSpaceClass::Metadata);
                 }
             }
-            m.btree_v2.as_mut().unwrap().nodes = placed.nodes;
+            let bt2 = m.btree_v2.as_mut().unwrap();
+            bt2.nodes = placed.nodes;
+            bt2.unflushed = false;
 
             if sync {
                 self.handle.sync_data()?;
@@ -17320,6 +17370,7 @@ impl Hdf5Writer {
             let bt1 = m.btree_v1.as_mut().unwrap();
             bt1.node_addrs = node_addrs;
             bt1.root_addr = root_addr;
+            bt1.unflushed = false;
 
             if sync {
                 self.handle.sync_data()?;
@@ -17360,9 +17411,7 @@ impl Hdf5Writer {
             .collect();
         for &i in &members {
             self.flush_append_buffer(i)?;
-            if self.ds(i).lock().storage_dirty() {
-                self.flush_dataset_synced(i, false)?;
-            }
+            self.flush_dataset_synced(i, false)?;
         }
         let meta = self.stab_meta();
         let mut view = self
@@ -17946,23 +17995,17 @@ impl Hdf5Writer {
         // handles datasets whose header was written by `finalize_for_swmr`
         // (`obj_header_written_addr.is_some()`).
 
-        // 0. Flush chunked dataset index structures (only modified datasets).
+        // 0. Flush changed chunk indexes. A clean one is not synced on its
+        // own: the closing `sync_all` covers it.
         for i in 0..self.dataset_count() {
             let ds = self.ds(i);
-            {
+            let unflushed = {
                 let m = ds.lock();
-                if m.deleted {
-                    continue;
-                }
-                if m.obj_header_written_addr.is_some() && !m.storage_dirty() {
-                    continue;
-                }
-                let is_indexed = m.is_chunked();
-                if !is_indexed {
-                    continue;
-                }
+                !m.deleted && m.index_unflushed() == Some(true)
+            };
+            if unflushed {
+                self.flush_dataset_synced(i, sync)?;
             }
-            self.flush_dataset_synced(i, sync)?;
         }
 
         // 1. Plan. Which datasets get a header (deleted datasets get none —
@@ -18622,6 +18665,70 @@ mod tests {
                 .free_blocks()
                 .iter()
                 .any(|&(a, len)| addr >= a && addr < a.saturating_add(len))
+    }
+
+    #[test]
+    fn a_live_read_writes_only_an_index_that_changed() {
+        let path = temp_path("live_index_once");
+        let writer = Hdf5Writer::create(&path).unwrap();
+        let dt = DatatypeMessage::i32_type();
+        let row = |v: i32| -> Vec<u8> { [v; 4].iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let unlimited = [u64::MAX, 4];
+        let datasets = [
+            (
+                "ea",
+                writer
+                    .create_chunked_dataset("ea", dt.clone(), &[2, 4], &unlimited, &[1, 4])
+                    .unwrap(),
+            ),
+            (
+                "fa",
+                writer
+                    .create_fixed_array_dataset("fa", dt.clone(), &[2, 4], &[1, 4])
+                    .unwrap(),
+            ),
+            (
+                "bt2",
+                writer
+                    .create_btree_v2_dataset("bt2", dt.clone(), &[2, 4], &[u64::MAX; 2], &[1, 4])
+                    .unwrap(),
+            ),
+            (
+                "bt1",
+                writer
+                    .create_btree_v1_dataset("bt1", dt.clone(), &[2, 4], &unlimited, &[1, 4], None)
+                    .unwrap(),
+            ),
+        ];
+        for (name, idx) in datasets {
+            let read = || {
+                writer
+                    .read_live(idx, &DatasetAccess::default(), |r, n| r.read_dataset_raw(n))
+                    .unwrap()
+            };
+            writer.write_chunk_at_coords(idx, &[0, 0], &row(1)).unwrap();
+            assert_eq!(read(), [row(1), row(0)].concat(), "{name}");
+            let before = writer.handle.writes();
+            assert_eq!(read(), [row(1), row(0)].concat(), "{name}");
+            assert_eq!(
+                writer.handle.writes(),
+                before,
+                "{name}: the repeat read wrote"
+            );
+
+            writer.write_chunk_at_coords(idx, &[1, 0], &row(2)).unwrap();
+            assert_eq!(read(), [row(1), row(2)].concat(), "{name}");
+            writer.set_dataset_extent(idx, &[1, 4]).unwrap();
+            assert_eq!(read(), row(1), "{name}");
+            writer.set_dataset_extent(idx, &[2, 4]).unwrap();
+            assert_eq!(
+                read(),
+                [row(1), row(0)].concat(),
+                "{name}: the shrink was lost"
+            );
+        }
+        writer.close().unwrap();
+        std::fs::remove_file(&path).ok();
     }
 
     /// A group past the link phase change keeps its links in a fractal heap
@@ -20093,15 +20200,13 @@ mod tests {
         assert_eq!(grown.len(), 3, "expected two leaves and a root");
 
         // Back to 84 records: one leaf, which differs from both old leaves.
-        writer
-            .ds(idx)
-            .lock()
-            .btree_v2
-            .as_mut()
-            .unwrap()
-            .index
-            .records
-            .truncate(84);
+        {
+            let ds = writer.ds(idx);
+            let mut m = ds.lock();
+            let bt2 = m.btree_v2.as_mut().unwrap();
+            bt2.index.records.truncate(84);
+            bt2.unflushed = true;
+        }
         writer.flush_dataset(idx).unwrap();
         let shrunk = btree_v2_node_addrs(&writer, idx);
         assert_eq!(shrunk.len(), 1, "expected a single leaf");

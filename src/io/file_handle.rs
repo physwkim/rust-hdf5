@@ -89,6 +89,8 @@ pub struct FileHandle {
     /// whose checksum fails before giving up: libhdf5's
     /// `H5Pset_metadata_read_attempts`, 1 unless the file is read under SWMR.
     read_attempts: NonZeroU32,
+    #[cfg(test)]
+    writes: std::sync::atomic::AtomicU64,
 }
 
 /// Where a [`FileHandle`]'s bytes come from — the one place that decides, so
@@ -579,7 +581,14 @@ impl FileHandle {
             lock_held,
             base: 0,
             read_attempts: NonZeroU32::MIN,
+            #[cfg(test)]
+            writes: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn writes(&self) -> u64 {
+        self.writes.load(Ordering::Relaxed)
     }
 
     /// Holds no lock of its own (this handle's outlives it) and reads by
@@ -844,6 +853,8 @@ impl FileHandle {
     /// file's seek cursor, so distinct, non-overlapping offsets are safe to
     /// write concurrently. Takes `&self` for exactly that reason.
     pub fn write_at(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        #[cfg(test)]
+        self.writes.fetch_add(1, Ordering::Relaxed);
         if !self.writable {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
