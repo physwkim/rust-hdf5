@@ -2419,15 +2419,11 @@ impl H5Dataset {
     /// attr.write_scalar(&VarLenUnicode("meters".to_string())).unwrap();
     /// ```
     pub fn new_attr<T: 'static>(&self) -> AttrBuilder<'_, T> {
-        let ds_index = match &self.info {
-            DatasetInfo::Writer { index, .. } => *index,
-            DatasetInfo::Reader { .. } => {
-                // Reader mode: we'll return a builder that will error on create.
-                // Using usize::MAX as sentinel.
-                usize::MAX
-            }
+        let dataset = match &self.info {
+            DatasetInfo::Writer { index, .. } => Some(*index),
+            DatasetInfo::Reader { .. } => None,
         };
-        AttrBuilder::new(&self.file_inner, ds_index)
+        AttrBuilder::new(&self.file_inner, dataset)
     }
 
     /// Add a scalar attribute to this dataset whose datatype and raw value the
