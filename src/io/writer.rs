@@ -8301,6 +8301,22 @@ impl Hdf5Writer {
             .count() as u32
     }
 
+    /// The on-disk header address close keeps for dataset `index`, or `None`
+    /// when close writes it a new header.
+    ///
+    /// A shared-message table laid out afresh reassigns every heap ID, so no
+    /// existing header can keep its bytes then.
+    fn kept_dataset_header(&self, index: usize) -> Option<u64> {
+        if self.rebuilds_shared_messages() {
+            return None;
+        }
+        let nlink = self.object_link_count(HardLinkTarget::Dataset(index));
+        let ds = self.ds(index);
+        let m = ds.lock();
+        m.obj_header_written_addr
+            .filter(|_| !m.deleted && !m.header_stale_with(nlink))
+    }
+
     /// The object a path names, or `None` when nothing in the file does.
     ///
     /// `path` is the trimmed, hard-link-canonical form (no leading or
@@ -17338,17 +17354,25 @@ impl Hdf5Writer {
         let cells: Vec<DatasetRef> = members.iter().map(|&i| self.ds(i)).collect();
         let _ops: Vec<_> = cells.iter().map(|cell| cell.op.lock()).collect();
 
-        let mut datasets = Vec::with_capacity(members.len());
+        let members: Vec<usize> = members
+            .into_iter()
+            .filter(|&i| !self.ds(i).lock().deleted)
+            .collect();
         for &i in &members {
-            if self.ds(i).lock().deleted {
-                continue;
-            }
             self.flush_append_buffer(i)?;
             if self.ds(i).lock().storage_dirty() {
                 self.flush_dataset_synced(i, false)?;
             }
-            datasets.push(self.live_dataset_messages(i)?);
         }
+        let meta = self.stab_meta();
+        let mut view = self
+            .handle
+            .read_only_view()
+            .map_err(crate::io::IoError::from)?;
+        let datasets = members
+            .iter()
+            .map(|&i| self.live_dataset_messages(i, &mut view, &meta))
+            .collect::<IoResult<Vec<_>>>()?;
         let name = {
             let ds = self.ds(index);
             let m = ds.lock();
@@ -17362,15 +17386,11 @@ impl Hdf5Writer {
             path: self.path.clone(),
             source_dir: self.source_dir.clone(),
             locking: self.handle.lock_policy(),
-            meta: self.stab_meta(),
+            meta,
             superblock_version: self.superblock_version_for(0),
             object_paths: self.written_object_paths(),
             unstamped: self.unstamped_references(),
         };
-        let view = self
-            .handle
-            .read_only_view()
-            .map_err(crate::io::IoError::from)?;
         let (reader, _open) = Hdf5Reader::live_view(view, file, datasets, &name, access)?;
         let _heap = self.cwfs.lock();
         read(&reader, &name)
@@ -17378,8 +17398,22 @@ impl Hdf5Writer {
 
     /// Each message goes through its header encoding and back, so a read here
     /// sees what a reader of the closed file will.
-    fn live_dataset_messages(&self, index: usize) -> IoResult<DatasetMessages> {
-        let attributes = self.live_attributes(AttrScope::Dataset(index))?;
+    fn live_dataset_messages(
+        &self,
+        index: usize,
+        view: &mut FileHandle,
+        meta: &FileMeta,
+    ) -> IoResult<DatasetMessages> {
+        let attributes = match self.kept_dataset_header(index) {
+            Some(addr) => {
+                let header =
+                    crate::io::object_header_io::read_object_header_full(view, meta, addr)?;
+                Some(crate::io::reader::collect_object_attributes(
+                    view, &meta.ctx, &header,
+                ))
+            }
+            None => None,
+        };
         let ds = self.ds(index);
         let m = ds.lock();
         let format = m.read_format.unwrap_or_else(|| self.message_format());
@@ -17426,6 +17460,13 @@ impl Hdf5Writer {
             attributes: ObjectAttributes::default(),
         };
         drop(m);
+        if let Some(attributes) = attributes {
+            return Ok(DatasetMessages {
+                attributes,
+                ..messages
+            });
+        }
+        let attributes = self.live_attributes(AttrScope::Dataset(index))?;
         let header = self.header_format(TrackOrder {
             links: CreationOrder::default(),
             attrs: track,
@@ -17931,30 +17972,14 @@ impl Hdf5Writer {
         // phases supersede is taken here, before the first allocation, so
         // the rewrite lands over it.
         let mut rewritten: Vec<usize> = Vec::new();
-        // A finalize that lays the shared-message table out afresh reassigns
-        // every heap ID in the file, so no existing header can keep its bytes:
-        // the pointers in them name heap objects the new table does not have.
-        let table_replaced = self.rebuilds_shared_messages();
         for i in 0..self.dataset_count() {
-            // Before the slot guard: `object_link_count` re-locks every
-            // dataset and group slot, this one included.
-            let nlink = self.object_link_count(HardLinkTarget::Dataset(i));
-            let ds = self.ds(i);
-            let mut m = ds.lock();
-            if m.deleted {
+            if self.ds(i).lock().deleted {
                 continue;
             }
-            // An existing dataset from append mode keeps its header — and
-            // everything that header names — unless this session changed
-            // what the header says.
-            if let Some(written) = m.obj_header_written_addr {
-                if !table_replaced && !m.header_stale_with(nlink) {
-                    // Keep the original object header address for the root group link.
-                    m.obj_header_addr = written;
-                    continue;
-                }
+            match self.kept_dataset_header(i) {
+                Some(written) => self.ds(i).lock().obj_header_addr = written,
+                None => rewritten.push(i),
             }
-            rewritten.push(i);
         }
         let kept = self.supersede_headers(&rewritten);
 

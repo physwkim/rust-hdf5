@@ -521,6 +521,51 @@ fn references_to_a_named_datatype_resolve_in_the_session() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Close keeps an untouched dataset's header, so the session reports the
+/// storage that header names; one this session changed is laid out anew.
+#[test]
+fn attribute_storage_is_what_close_will_write() {
+    use rust_hdf5::AttributeStorage;
+    let dir = tmp_dir("dense_attrs_kept");
+    let path = dir.join("f.h5");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/dense_attrs_kept.h5"),
+        &path,
+    )
+    .unwrap();
+    let closed = |path: &Path| {
+        H5File::open(path)
+            .unwrap()
+            .dataset("data")
+            .unwrap()
+            .attr_storage()
+            .unwrap()
+    };
+
+    let file = H5File::open_rw(&path).unwrap();
+    let ds = file.dataset("data").unwrap();
+    assert_eq!(ds.attr_storage().unwrap(), AttributeStorage::Dense);
+    assert_eq!(ds.attr_names().unwrap().len(), 7);
+    assert_eq!(ds.attr("a6").unwrap().read_numeric::<i32>().unwrap(), 6);
+    drop(ds);
+    file.close().unwrap();
+    assert_eq!(closed(&path), AttributeStorage::Dense);
+
+    let file = H5File::open_rw(&path).unwrap();
+    let ds = file.dataset("data").unwrap();
+    ds.new_attr::<i32>()
+        .shape(())
+        .create("a7")
+        .unwrap()
+        .write_numeric(&7)
+        .unwrap();
+    let live = ds.attr_storage().unwrap();
+    drop(ds);
+    file.close().unwrap();
+    assert_eq!(live, closed(&path));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn a_reopened_null_dataset_is_null() {
     let dir = tmp_dir("null");
