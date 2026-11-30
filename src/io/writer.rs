@@ -17464,6 +17464,17 @@ impl Hdf5Writer {
                 paths.entry(addr).or_insert_with(|| format!("/{}", m.name));
             }
         }
+        for l in self.preserved_links.lock().iter() {
+            if let (PreservedKind::NamedDatatype, LinkTarget::Hard { address }) =
+                (l.kind, &l.link.target)
+            {
+                if self.parent_alive(l.parent) {
+                    paths
+                        .entry(*address)
+                        .or_insert_with(|| format!("/{}", self.preserved_link_full_path(l)));
+                }
+            }
+        }
         paths
     }
 

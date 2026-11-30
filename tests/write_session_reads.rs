@@ -485,6 +485,43 @@ fn references_resolve_only_once_their_addresses_are_on_disk() {
 }
 
 #[test]
+fn references_to_a_named_datatype_resolve_in_the_session() {
+    let dir = tmp_dir("named_type_refs");
+    let path = dir.join("f.h5");
+    std::fs::copy(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/named_type_refs.h5"),
+        &path,
+    )
+    .unwrap();
+    let paths = |refs: Vec<rust_hdf5::Reference>| {
+        refs.iter()
+            .map(|r| r.path().map(str::to_string))
+            .collect::<Vec<_>>()
+    };
+    let want = vec![
+        Some("/t".to_string()),
+        Some("/data".to_string()),
+        Some("/".to_string()),
+    ];
+
+    let file = H5File::open_rw(&path).unwrap();
+    let attr = file.dataset("data").unwrap().attr("refs").unwrap();
+    assert_eq!(paths(attr.read_references().unwrap()), want);
+    assert_eq!(
+        paths(file.dataset("refs").unwrap().read_references().unwrap()),
+        want[..1]
+    );
+    drop(attr);
+    file.close().unwrap();
+
+    let file = H5File::open(&path).unwrap();
+    let attr = file.dataset("data").unwrap().attr("refs").unwrap();
+    assert_eq!(paths(attr.read_references().unwrap()), want);
+    drop((attr, file));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn a_reopened_null_dataset_is_null() {
     let dir = tmp_dir("null");
     let path = dir.join("f.h5");
