@@ -721,6 +721,8 @@ enum ContiguousTarget {
     /// Nowhere: the dataset is virtual, and every element of it is stored in
     /// whichever source dataset its mappings send that element to.
     Virtual,
+    /// The image its data layout message carries.
+    Compact,
 }
 
 /// What a writer-mode `H5Dataset` handle is built from — the shape and
@@ -1036,9 +1038,8 @@ impl DatasetInfo {
     }
 
     /// Where this dataset's contiguous raw bytes live, or `None` when it has
-    /// no contiguous storage to write into at all — a chunked dataset, a
-    /// compact one (whose bytes *are* the layout message), or one whose block
-    /// was never allocated.
+    /// no contiguous storage to write into at all — a chunked dataset, or one
+    /// whose block was never allocated.
     ///
     /// INVARIANT: every write of a contiguous dataset's raw bytes picks its
     /// destination here and reaches it through
@@ -1056,8 +1057,11 @@ impl DatasetInfo {
     /// destination would take a raw write meant for one chunk and lay it over
     /// the whole grid.
     fn contiguous_target(&self) -> Option<ContiguousTarget> {
-        if self.is_chunked() || self.compact.is_some() {
+        if self.is_chunked() {
             return None;
+        }
+        if self.compact.is_some() {
+            return Some(ContiguousTarget::Compact);
         }
         if self.virtual_storage.is_some() {
             return Some(ContiguousTarget::Virtual);
@@ -1084,7 +1088,7 @@ impl DatasetInfo {
     /// chunk of such a dataset can occupy — the builder refuses external and
     /// virtual storage together with chunked storage, which is why
     /// [`allocated_storage_run`](Self::allocated_storage_run) can name it
-    /// [`ContiguousTarget::Local`] and no chunk write can reach the other two.
+    /// [`ContiguousTarget::Local`] and no chunk write can reach the others.
     fn implicit_grid(&self) -> Option<(u64, u64)> {
         let imp = self.implicit.as_ref()?;
         (imp.data_addr != UNDEF_ADDR).then_some((imp.data_addr, imp.data_size))
@@ -8296,6 +8300,11 @@ impl Hdf5Writer {
                  the source datasets its mappings name",
                 m.name
             ))),
+            Some(ContiguousTarget::Compact) => Err(crate::io::IoError::InvalidState(format!(
+                "{what} are stamped into the dataset's own contiguous block, and \
+                 dataset '{}' has none: its data is stored compactly in its object header",
+                m.name
+            ))),
             None => Err(crate::io::IoError::InvalidState(format!(
                 "{what} are stamped into contiguous storage; create the dataset \
                  without chunking"
@@ -11342,17 +11351,40 @@ impl Hdf5Writer {
     /// relative* byte offset `off`.
     ///
     /// The single owner of a contiguous raw-data write. Which storage that is
-    /// — a block of this file, or the files an External File List names — is
-    /// decided once, by [`DatasetInfo::contiguous_target`], and never at a
-    /// call site.
+    /// — a block of this file, the files an External File List names, or a
+    /// compact image — is decided once, by [`DatasetInfo::contiguous_target`],
+    /// and never at a call site.
+    ///
+    /// A compact target takes the dataset's slot lock, so the caller must not
+    /// hold it.
     fn write_contiguous_bytes(
         &self,
+        index: usize,
         target: &ContiguousTarget,
         off: u64,
         data: &[u8],
     ) -> IoResult<()> {
         match target {
             ContiguousTarget::Local(addr) => Ok(self.handle.write_at(addr + off, data)?),
+            ContiguousTarget::Compact => {
+                let ds = self.ds(index);
+                let mut m = ds.lock();
+                let image = m.compact.as_mut().ok_or_else(|| {
+                    crate::io::IoError::InvalidState("dataset is no longer compact".into())
+                })?;
+                let (at, len) = (off as usize, image.len());
+                image
+                    .get_mut(at..at + data.len())
+                    .ok_or_else(|| {
+                        crate::io::IoError::InvalidState(format!(
+                            "{} bytes at {at} run past the {len}-byte compact image",
+                            data.len()
+                        ))
+                    })?
+                    .copy_from_slice(data);
+                m.header_dirty = true;
+                Ok(())
+            }
             ContiguousTarget::External { files, prefix } => {
                 // The prefix the open settled, not one resolved here:
                 // `H5D__efl_write` joins against `dset->shared->extfile_prefix`
@@ -11373,26 +11405,11 @@ impl Hdf5Writer {
         let ds = self.ds(index);
         let _op = ds.op.lock();
         let target = {
-            let mut g = ds.lock();
+            let g = ds.lock();
             if g.is_chunked() {
                 return Err(crate::io::IoError::InvalidState(
                     "use write_chunk for chunked datasets".into(),
                 ));
-            }
-            // A compact dataset's raw image is its layout message, so the
-            // write lands in the buffer the header is built from rather than
-            // at a file offset, and the header it is built into is now stale.
-            if let Some(image) = g.compact.as_mut() {
-                if data.len() != image.len() {
-                    return Err(crate::io::IoError::InvalidState(format!(
-                        "data size mismatch: expected {} bytes, got {}",
-                        image.len(),
-                        data.len()
-                    )));
-                }
-                image.copy_from_slice(data);
-                g.header_dirty = true;
-                return Ok(());
             }
             let Some(target) = g.contiguous_target() else {
                 return Err(crate::io::IoError::InvalidState(
@@ -11402,16 +11419,19 @@ impl Hdf5Writer {
             // A dataset that stores nothing of its own has no byte count to
             // check a write against — `write_contiguous_bytes` refuses it by
             // name below, which is the answer the caller needs.
-            if target.is_storage() && data.len() as u64 != g.data_size {
+            let size = g
+                .compact
+                .as_ref()
+                .map_or(g.data_size, |image| image.len() as u64);
+            if target.is_storage() && data.len() as u64 != size {
                 return Err(crate::io::IoError::InvalidState(format!(
-                    "data size mismatch: expected {} bytes, got {}",
-                    g.data_size,
+                    "data size mismatch: expected {size} bytes, got {}",
                     data.len()
                 )));
             }
             target
         };
-        self.write_contiguous_bytes(&target, 0, data)
+        self.write_contiguous_bytes(index, &target, 0, data)
     }
 
     /// Write a chunk of data to a chunked dataset.
@@ -12116,7 +12136,7 @@ impl Hdf5Writer {
             counts,
             element_size,
             |dst_off, src_off, len| {
-                self.write_contiguous_bytes(&target, dst_off, &data[src_off..src_off + len])
+                self.write_contiguous_bytes(index, &target, dst_off, &data[src_off..src_off + len])
             },
         )?;
 
@@ -13953,12 +13973,26 @@ impl Hdf5Writer {
             return Ok(out);
         }
 
-        let (is_chunked, data_addr) = {
+        let (is_chunked, data_addr, compact) = {
             let ds = self.ds(ds_index);
             let m = ds.lock();
-            (m.is_chunked(), m.data_addr)
+            let at = start as usize * element_size;
+            let compact = m
+                .compact
+                .as_ref()
+                .map(|image| image.get(at..at + out.len()).map(<[u8]>::to_vec));
+            (m.is_chunked(), m.data_addr, compact)
         };
 
+        if let Some(image) = compact {
+            out = image.ok_or_else(|| {
+                crate::io::IoError::InvalidState(format!(
+                    "elements {start}..{} run past the compact image",
+                    start + count
+                ))
+            })?;
+            return Ok(out);
+        }
         if !is_chunked {
             if data_addr != UNDEF_ADDR {
                 // `read_at_most`, not `read_at`: a contiguous dataset's block is
@@ -14307,7 +14341,7 @@ impl Hdf5Writer {
                         data_size as usize,
                         Some(&bytes),
                     );
-                    self.write_contiguous_bytes(&target, 0, &filled)?;
+                    self.write_contiguous_bytes(ds_index, &target, 0, &filled)?;
                 }
             }
         }
@@ -14923,7 +14957,7 @@ impl Hdf5Writer {
             )));
         }
         let (grid, offset) = self.implicit_chunk_slot(ds_index, &geo, chunk_coords)?;
-        self.write_contiguous_bytes(&ContiguousTarget::Local(grid), offset, data)
+        self.write_contiguous_bytes(ds_index, &ContiguousTarget::Local(grid), offset, data)
     }
 
     /// Snapshot the geometry needed to address a chunked dataset's grid.

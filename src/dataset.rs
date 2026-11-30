@@ -8367,6 +8367,37 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
+    #[test]
+    fn write_vlen_strings_slice_into_a_compact_dataset() {
+        let path = temp_path("vlen_slice_compact");
+        {
+            let writer = crate::io::Hdf5Writer::create(&path).unwrap();
+            writer
+                .create_compact_dataset(
+                    "s",
+                    crate::format::messages::datatype::DatatypeMessage::vlen_string_utf8(),
+                    &[3],
+                )
+                .unwrap();
+            writer.close().unwrap();
+        }
+        {
+            let file = H5File::open_rw(&path).unwrap();
+            let ds = file.dataset("s").unwrap();
+            ds.write_vlen_strings_slice(0, &["a", "b", "c"]).unwrap();
+            ds.write_vlen_strings_slice(1, &["bb"]).unwrap();
+            assert_eq!(ds.read_vlen_strings().unwrap(), ["a", "bb", "c"]);
+            drop(ds);
+            file.close().unwrap();
+        }
+        let file = H5File::open(&path).unwrap();
+        assert_eq!(
+            file.dataset("s").unwrap().read_vlen_strings().unwrap(),
+            ["a", "bb", "c"]
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
     /// The same on an appendable chunked dataset, across a reopen, over a range
     /// that spans a chunk boundary.
     #[test]

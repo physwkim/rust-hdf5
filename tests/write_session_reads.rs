@@ -252,7 +252,7 @@ fn compact_contiguous_and_external_read_back_in_the_session() {
     );
 
     let compact_now = vec![0, -1, -2, 3, 4, 5];
-    compact.write_raw(&compact_now).unwrap();
+    compact.write_slice(&[1], &[2], &[-1, -2]).unwrap();
     assert_eq!(compact.read_raw::<i32>().unwrap(), compact_now);
 
     drop((compact, contig, external));
