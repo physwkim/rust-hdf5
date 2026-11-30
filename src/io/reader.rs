@@ -1035,7 +1035,7 @@ pub struct SuperblockExtension {
 /// the length of one read's lookups, the images per get or keep. A poisoned
 /// lock degrades to "no cache", never a failed read.
 #[derive(Default)]
-struct ChunkIndexCache {
+pub(crate) struct ChunkIndexCache {
     blocks: std::sync::Mutex<BlockCache>,
     images: ChunkImageCache,
 }
@@ -1189,8 +1189,11 @@ impl ChunkImageCacheState {
 /// out the reference: changing what an entry says about the file cannot leave
 /// a stale cache behind it. Rebuilding the table — what a SWMR refresh does —
 /// drops every cache with it.
+/// A chunk-index cache and the index address it was read through.
+pub(crate) type HeldChunkCache = (u64, std::sync::Arc<ChunkIndexCache>);
+
 mod dataset_table {
-    use super::{ChunkIndexCache, DatasetReadInfo};
+    use super::{ChunkIndexCache, DatasetReadInfo, HeldChunkCache};
     use std::sync::{Arc, Mutex};
 
     /// The datasets the discovery walk found, in the order it found them, with
@@ -1214,7 +1217,7 @@ mod dataset_table {
     /// The index address one entry's chunk-index cache was read through, and
     /// the cache. Locked only to fetch or replace the cache, so reads of
     /// different datasets never wait on each other.
-    type ChunkCacheSlot = Mutex<Option<(u64, Arc<ChunkIndexCache>)>>;
+    type ChunkCacheSlot = Mutex<Option<HeldChunkCache>>;
 
     impl DatasetTable {
         pub(super) fn new(list: Vec<DatasetReadInfo>) -> Self {
@@ -1228,6 +1231,25 @@ mod dataset_table {
                 by_name,
                 chunk_cache,
             }
+        }
+
+        pub(super) fn push(
+            &mut self,
+            info: DatasetReadInfo,
+            cache: Option<HeldChunkCache>,
+        ) -> usize {
+            let i = self.list.len();
+            self.by_name.entry(info.name.clone()).or_insert(i);
+            self.list.push(info);
+            self.chunk_cache.push(Mutex::new(cache));
+            i
+        }
+
+        pub(super) fn into_chunk_caches(self) -> Vec<Option<HeldChunkCache>> {
+            self.chunk_cache
+                .into_iter()
+                .map(|slot| slot.into_inner().ok().flatten())
+                .collect()
         }
 
         /// Where the dataset named `name` sits in the list, or `None` when the
@@ -1272,6 +1294,11 @@ mod dataset_table {
                     cache
                 }
             }
+        }
+
+        #[cfg(test)]
+        pub(super) fn held_at(&self, i: usize) -> Option<HeldChunkCache> {
+            self.chunk_cache.get(i)?.lock().ok()?.clone()
         }
 
         /// Entry `i`'s chunk-index cache, if one is held for `index_address`.
@@ -1632,17 +1659,6 @@ pub(crate) struct LiveFile {
     pub(crate) superblock_version: u8,
     pub(crate) object_paths: std::collections::HashMap<u64, String>,
     pub(crate) stamps: ReferenceStamps,
-    pub(crate) objects: LiveObjects,
-}
-
-/// Keyed as the reader's own catalogs are: path, no leading `/`.
-#[derive(Default)]
-pub(crate) struct LiveObjects {
-    pub(crate) root_attributes: ObjectAttributes,
-    pub(crate) root_link_storage: (LinkStorage, CreationOrder),
-    pub(crate) group_attributes: std::collections::HashMap<String, ObjectAttributes>,
-    pub(crate) group_link_storage: std::collections::HashMap<String, (LinkStorage, CreationOrder)>,
-    pub(crate) datatypes: std::collections::BTreeMap<String, CommittedDatatypeInfo>,
 }
 
 /// A live open on a dataset.
@@ -3199,40 +3215,26 @@ impl Hdf5Reader {
         Ok(reader)
     }
 
-    pub(crate) fn live_view(
-        mut handle: FileHandle,
-        file: LiveFile,
-        datasets: Vec<DatasetMessages>,
-    ) -> IoResult<Self> {
-        let ctx = file.meta.ctx;
-        let mut readable = Vec::with_capacity(datasets.len());
-        let mut unreadable = std::collections::BTreeMap::new();
-        for messages in datasets {
-            let path = messages.name.clone();
-            match Self::dataset_read_info(&mut handle, &ctx, messages) {
-                Ok(info) => readable.push(info),
-                Err(why) => {
-                    unreadable.insert(path, why);
-                }
-            }
-        }
-        let mut reader = Self {
+    /// A reader of a write session that holds no object yet; the session
+    /// places each one as a read first needs it.
+    pub(crate) fn live_view(handle: FileHandle, file: LiveFile) -> Self {
+        Self {
             handle,
             meta: file.meta,
             ext: SuperblockExtension::default(),
             _eof: UNDEF_ADDR,
             superblock_version: file.superblock_version,
             object_paths: file.object_paths,
-            datasets: DatasetTable::new(readable),
-            unreadable,
-            root_attributes: file.objects.root_attributes,
-            root_link_storage: file.objects.root_link_storage,
-            group_attributes: file.objects.group_attributes,
-            group_link_storage: file.objects.group_link_storage,
+            datasets: DatasetTable::new(Vec::new()),
+            unreadable: Default::default(),
+            root_attributes: Default::default(),
+            root_link_storage: Default::default(),
+            group_attributes: Default::default(),
+            group_link_storage: Default::default(),
             group_paths: Default::default(),
             group_aliases: Default::default(),
             links: Default::default(),
-            datatypes: file.objects.datatypes,
+            datatypes: Default::default(),
             path: file.path,
             locking: file.locking,
             elink_prefix: None,
@@ -3242,9 +3244,114 @@ impl Hdf5Reader {
             vds_resolved: Default::default(),
             source_dir: file.source_dir,
             stamps: file.stamps,
-        };
-        VirtualResolveDepth::enter(|| reader.resolve_virtual_extents()).transpose()?;
-        Ok(reader)
+        }
+    }
+
+    /// Takes over the files `old` opened and the names it resolved on this
+    /// file's behalf, and returns its chunk-index caches by catalog position.
+    pub(crate) fn carry_from(&mut self, old: Self) -> Vec<Option<HeldChunkCache>> {
+        let Self {
+            handle: _,
+            meta: _,
+            ext: _,
+            _eof: _,
+            superblock_version: _,
+            datasets,
+            unreadable: _,
+            root_attributes: _,
+            root_link_storage: _,
+            group_attributes: _,
+            group_link_storage: _,
+            group_paths: _,
+            group_aliases: _,
+            links: _,
+            path: _,
+            source_dir: _,
+            locking: _,
+            elink_prefix: _,
+            external,
+            vds_resolved,
+            external_resolved,
+            datatypes: _,
+            object_paths: _,
+            dataset_access,
+            stamps: _,
+        } = old;
+        self.external = external;
+        self.vds_resolved = vds_resolved;
+        self.external_resolved = external_resolved;
+        self.dataset_access = dataset_access;
+        datasets.into_chunk_caches()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn held_chunk_cache_at(&self, position: usize) -> Option<HeldChunkCache> {
+        self.datasets.held_at(position)
+    }
+
+    pub(crate) fn live_parts(&mut self) -> (&mut FileHandle, &FileMeta) {
+        (&mut self.handle, &self.meta)
+    }
+
+    /// Returns the dataset's catalog position, `None` when it is unreadable.
+    pub(crate) fn place_dataset(
+        &mut self,
+        messages: DatasetMessages,
+        cache: Option<HeldChunkCache>,
+    ) -> Option<usize> {
+        let path = messages.name.clone();
+        match Self::dataset_read_info(&mut self.handle, &self.meta.ctx, messages) {
+            Ok(mut info) => {
+                if info.virtual_mappings.is_some() {
+                    info.virtual_stored_dims = Some(info.dataspace.dims.clone());
+                }
+                Some(self.datasets.push(info, cache))
+            }
+            Err(why) => {
+                self.unreadable.insert(path, why);
+                None
+            }
+        }
+    }
+
+    /// Resolves the extents of the virtual datasets at `positions` under the
+    /// access in force for each. Their sources must already be placed.
+    pub(crate) fn resolve_placed(&mut self, positions: &[usize]) -> IoResult<()> {
+        VirtualResolveDepth::enter(|| -> IoResult<()> {
+            for &i in positions {
+                if let Some(stored) = self.datasets[i].virtual_stored_dims.clone() {
+                    self.resolve_virtual_extent_of(i, &stored)?;
+                }
+            }
+            Ok(())
+        })
+        .transpose()?;
+        Ok(())
+    }
+
+    pub(crate) fn place_root(
+        &mut self,
+        attributes: ObjectAttributes,
+        link_storage: (LinkStorage, CreationOrder),
+    ) {
+        self.root_attributes = attributes;
+        self.root_link_storage = link_storage;
+    }
+
+    /// `path` as the reader's catalogs key it: no leading `/`.
+    pub(crate) fn place_group(
+        &mut self,
+        path: String,
+        attributes: ObjectAttributes,
+        link_storage: (LinkStorage, CreationOrder),
+    ) {
+        self.group_attributes.insert(path.clone(), attributes);
+        self.group_link_storage.insert(path, link_storage);
+    }
+
+    /// `path` as the reader's catalogs key it: no leading `/`.
+    pub(crate) fn place_datatype(&mut self, path: String, info: CommittedDatatypeInfo) {
+        self.datatypes.insert(path, info);
     }
 
     /// Open a file with v2/v3 superblock (existing code path).

@@ -76,7 +76,7 @@ use crate::io::allocator::{FileAllocator, FreeBlock};
 use crate::io::file_handle::FileHandle;
 use crate::io::hyperslab::{for_each_contiguous_run, for_each_dual_run};
 use crate::io::reader::{
-    CommittedDatatypeInfo, DatasetMessages, Hdf5Reader, LiveFile, LiveObjects, ObjectAttributes,
+    CommittedDatatypeInfo, DatasetMessages, Hdf5Reader, HeldChunkCache, LiveFile, ObjectAttributes,
     ReferenceStamps, Stamps,
 };
 use crate::io::symbol_table_io::{free_stab, write_stab, Stab, StabExtents, StabLink, StabTarget};
@@ -445,40 +445,135 @@ fn decode_fixed_array_dblk(
     Ok(dblk)
 }
 
-/// Interior-mutability cell for per-dataset write state, selected by feature.
-///
-/// This is the §5-B "cfg-selected interior types" from
-/// `docs/threadsafe-fine-grained-locking.md`: the single-threaded build uses a
-/// `RefCell` (zero overhead, no atomics), while the `threadsafe` build uses a
-/// `Mutex` so two threads can write *different* datasets concurrently while the
-/// same dataset's writes serialize. Call sites are identical across both via
-/// [`Slot::lock`].
+/// Interior-mutability cell, selected by feature: a `RefCell` in the
+/// single-threaded build, a `Mutex` under `threadsafe` so two threads can
+/// write *different* datasets concurrently while the same dataset's writes
+/// serialize.
 #[cfg(not(feature = "threadsafe"))]
-pub(crate) struct Slot<T>(std::cell::RefCell<T>);
+pub(crate) struct Lock<T>(std::cell::RefCell<T>);
+#[cfg(not(feature = "threadsafe"))]
+pub(crate) type LockGuard<'a, T> = std::cell::RefMut<'a, T>;
 
 #[cfg(not(feature = "threadsafe"))]
-impl<T> Slot<T> {
+impl<T> Lock<T> {
     pub(crate) fn new(value: T) -> Self {
-        Slot(std::cell::RefCell::new(value))
+        Lock(std::cell::RefCell::new(value))
     }
-    /// Borrow the contents mutably (an uncontended `RefCell` borrow).
-    pub(crate) fn lock(&self) -> std::cell::RefMut<'_, T> {
+    pub(crate) fn lock(&self) -> LockGuard<'_, T> {
         self.0.borrow_mut()
+    }
+    pub(crate) fn get_mut(&mut self) -> &mut T {
+        self.0.get_mut()
     }
 }
 
 #[cfg(feature = "threadsafe")]
-pub(crate) struct Slot<T>(std::sync::Mutex<T>);
+pub(crate) struct Lock<T>(std::sync::Mutex<T>);
+#[cfg(feature = "threadsafe")]
+pub(crate) type LockGuard<'a, T> = std::sync::MutexGuard<'a, T>;
 
 #[cfg(feature = "threadsafe")]
-impl<T> Slot<T> {
+impl<T> Lock<T> {
     pub(crate) fn new(value: T) -> Self {
-        Slot(std::sync::Mutex::new(value))
+        Lock(std::sync::Mutex::new(value))
     }
-    /// Lock the contents. Different datasets hold different slots, so this
-    /// only contends when two threads write the *same* dataset.
-    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, T> {
+    pub(crate) fn lock(&self) -> LockGuard<'_, T> {
         self.0.lock().unwrap()
+    }
+    pub(crate) fn get_mut(&mut self) -> &mut T {
+        self.0.get_mut().unwrap()
+    }
+}
+
+#[cfg(not(feature = "threadsafe"))]
+pub(crate) struct Counter(std::cell::Cell<u64>);
+
+#[cfg(not(feature = "threadsafe"))]
+impl Counter {
+    fn new() -> Self {
+        Counter(std::cell::Cell::new(0))
+    }
+    pub(crate) fn get(&self) -> u64 {
+        self.0.get()
+    }
+    fn bump(&self) {
+        self.0.set(self.0.get() + 1);
+    }
+}
+
+#[cfg(feature = "threadsafe")]
+pub(crate) struct Counter(std::sync::atomic::AtomicU64);
+
+#[cfg(feature = "threadsafe")]
+impl Counter {
+    fn new() -> Self {
+        Counter(std::sync::atomic::AtomicU64::new(0))
+    }
+    pub(crate) fn get(&self) -> u64 {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+    fn bump(&self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// The writer's state generation: every [`Slot`] of one writer shares it,
+/// and a mutable borrow of any of them advances it. A read view built at one
+/// generation is current exactly while the generation has not moved.
+pub(crate) type Epoch = Shared<Counter>;
+
+pub(crate) fn new_epoch() -> Epoch {
+    Shared::new(Counter::new())
+}
+
+/// Writer state behind a [`Lock`] whose every mutable borrow advances the
+/// writer's [`Epoch`]; there is no way to change the contents without it.
+pub(crate) struct Slot<T> {
+    cell: Lock<T>,
+    epoch: Epoch,
+}
+
+impl<T> Slot<T> {
+    pub(crate) fn new(value: T, epoch: &Epoch) -> Self {
+        Slot {
+            cell: Lock::new(value),
+            epoch: epoch.clone(),
+        }
+    }
+    pub(crate) fn lock(&self) -> SlotGuard<'_, T> {
+        SlotGuard {
+            guard: self.cell.lock(),
+            epoch: &self.epoch,
+            version: None,
+            written: false,
+        }
+    }
+}
+
+pub(crate) struct SlotGuard<'a, T> {
+    guard: LockGuard<'a, T>,
+    epoch: &'a Counter,
+    version: Option<&'a Counter>,
+    written: bool,
+}
+
+impl<T> std::ops::Deref for SlotGuard<'_, T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.guard
+    }
+}
+
+impl<T> std::ops::DerefMut for SlotGuard<'_, T> {
+    fn deref_mut(&mut self) -> &mut T {
+        if !self.written {
+            self.written = true;
+            self.epoch.bump();
+            if let Some(version) = self.version {
+                version.bump();
+            }
+        }
+        &mut self.guard
     }
 }
 
@@ -489,10 +584,7 @@ impl<T> Slot<T> {
 /// the canonical (link-resolved) name the creator must store, so the
 /// registry only ever holds tree paths.
 pub(crate) struct CreateGuard<'a> {
-    #[cfg(not(feature = "threadsafe"))]
-    _gate: std::cell::RefMut<'a, ()>,
-    #[cfg(feature = "threadsafe")]
-    _gate: std::sync::MutexGuard<'a, ()>,
+    _gate: LockGuard<'a, ()>,
     /// The dataset name with every group hard link in it resolved.
     pub(crate) name: String,
     /// The group that will hold the new dataset's link, resolved from the
@@ -526,9 +618,10 @@ pub(crate) struct DatasetCell {
     /// re-buffer the tail → extend, or flush-then-overwrite in a slice write
     /// — would interleave with a concurrent same-dataset operation *between*
     /// its acquisitions under `threadsafe`. Public write entries take this
-    /// lock and delegate to `_inner` variants; `_inner` variants and the
-    /// `pub(crate)` write helpers require the caller to hold it (or to hold
-    /// the writer exclusively via `&mut`, as close and the SWMR wrapper do).
+    /// lock through [`Self::write_op`] and delegate to `_inner` variants;
+    /// `_inner` variants and the `pub(crate)` write helpers require the
+    /// caller to hold it (or to hold the writer exclusively via `&mut`, as
+    /// close and the SWMR wrapper do).
     ///
     /// Not reentrant: the single-thread build's `RefCell` panics instantly
     /// on a nested acquisition, so a missed entry/inner split fails loudly
@@ -539,30 +632,48 @@ pub(crate) struct DatasetCell {
     /// [`Hdf5Writer::read_live`], which takes several in index order and
     /// waits on no lock a writer holds while it has them; no op-lock holder
     /// takes `create_lock`, so the order is acyclic.
-    pub(crate) op: Slot<()>,
+    op: Lock<()>,
     info: Slot<DatasetInfo>,
+    /// Advances with every write operation and every mutable borrow of
+    /// `info`: what a read view keeps about this dataset is current while
+    /// this has not moved.
+    version: Counter,
 }
 
 impl DatasetCell {
-    pub(crate) fn new(info: DatasetInfo) -> Self {
+    pub(crate) fn new(info: DatasetInfo, epoch: &Epoch) -> Self {
         DatasetCell {
-            op: Slot::new(()),
-            info: Slot::new(info),
+            op: Lock::new(()),
+            info: Slot::new(info, epoch),
+            version: Counter::new(),
         }
     }
 
-    /// Borrow the metadata slot (a single acquisition; see [`Self::op`] for
-    /// whole-operation serialization).
-    #[cfg(not(feature = "threadsafe"))]
-    pub(crate) fn lock(&self) -> std::cell::RefMut<'_, DatasetInfo> {
-        self.info.lock()
+    /// Borrow the metadata slot (a single acquisition; see
+    /// [`Self::write_op`] for whole-operation serialization).
+    pub(crate) fn lock(&self) -> SlotGuard<'_, DatasetInfo> {
+        let mut guard = self.info.lock();
+        guard.version = Some(&self.version);
+        guard
     }
 
-    /// Lock the metadata slot (a single acquisition; see [`Self::op`] for
-    /// whole-operation serialization).
-    #[cfg(feature = "threadsafe")]
-    pub(crate) fn lock(&self) -> std::sync::MutexGuard<'_, DatasetInfo> {
-        self.info.lock()
+    /// Take the operation lock for a write: the file bytes the operation
+    /// changes may lie outside `info`, so the dataset's version and the
+    /// writer's epoch advance here.
+    pub(crate) fn write_op(&self) -> LockGuard<'_, ()> {
+        let op = self.op.lock();
+        self.version.bump();
+        self.info.epoch.bump();
+        op
+    }
+
+    /// Take the operation lock for a read, which changes nothing.
+    pub(crate) fn read_op(&self) -> LockGuard<'_, ()> {
+        self.op.lock()
+    }
+
+    pub(crate) fn version(&self) -> u64 {
+        self.version.get()
     }
 }
 
@@ -1577,6 +1688,45 @@ pub(crate) enum LiveObject<'a> {
     /// A group by tree path; `/` is the root group.
     Group(&'a str),
     NamedDatatype(&'a str),
+}
+
+#[derive(PartialEq, Eq, Hash)]
+enum LiveObjectKey {
+    Root,
+    /// No leading `/`.
+    Group(String),
+    /// No leading `/`.
+    Datatype(String),
+}
+
+impl LiveObjectKey {
+    fn of(object: &LiveObject<'_>) -> Option<Self> {
+        match *object {
+            LiveObject::File => None,
+            LiveObject::Group("/") => Some(Self::Root),
+            LiveObject::Group(path) => Some(Self::Group(path.trim_start_matches('/').to_string())),
+            LiveObject::NamedDatatype(path) => {
+                Some(Self::Datatype(path.trim_start_matches('/').to_string()))
+            }
+        }
+    }
+}
+
+/// What [`read_live`](Hdf5Writer::read_live) and
+/// [`read_live_object`](Hdf5Writer::read_live_object) read through. It is
+/// built for one epoch and end of file and only added to while both hold:
+/// nothing placed in it can change before the epoch does.
+struct LiveView {
+    reader: Hdf5Reader,
+    epoch: u64,
+    eof: u64,
+    /// Writer dataset index → the version it was placed at and its catalog
+    /// position, `None` when unreadable.
+    datasets: HashMap<usize, (u64, Option<usize>)>,
+    objects: HashSet<LiveObjectKey>,
+    /// Chunk-index caches of the views this one replaced, by writer dataset
+    /// index, each with the version it was read at.
+    spare: HashMap<usize, (u64, HeldChunkCache)>,
 }
 
 /// One chunk's bytes on the way to the file, and who filtered them.
@@ -3795,11 +3945,11 @@ struct SymbolTables {
 impl SymbolTables {
     /// What a file being created starts from: no group found in a symbol table
     /// because none was read, and nothing on disk to free.
-    fn none_found() -> Self {
+    fn none_found(epoch: &Epoch) -> Self {
         Self {
             found: HashSet::new(),
-            superseded: Slot::new(HashMap::new()),
-            written: Slot::new(HashMap::new()),
+            superseded: Slot::new(HashMap::new(), epoch),
+            written: Slot::new(HashMap::new(), epoch),
         }
     }
 }
@@ -4015,14 +4165,14 @@ fn manager_header(sections: &[FreeSection]) -> FreeSpaceHeader {
     }
 }
 
-impl Default for CarriedExtension {
+impl CarriedExtension {
     /// What a file with no extension carries: nothing to free, nothing to
     /// re-emit, and no address until a shared-message table gives it one.
-    fn default() -> Self {
+    fn none(epoch: &Epoch) -> Self {
         Self {
             superseded: Vec::new(),
             carried: Vec::new(),
-            addr: Slot::new(None),
+            addr: Slot::new(None, epoch),
         }
     }
 }
@@ -4171,7 +4321,7 @@ pub struct Hdf5Writer {
     /// Which names the registries above already hold; see [`NameIndex`].
     /// Boxed so this side table costs the writer one pointer: inline, its
     /// map shifted every field after it and cost the attribute path ~5%.
-    name_index: Slot<Box<NameIndex>>,
+    name_index: Lock<Box<NameIndex>>,
     /// Attributes attached to the root group (file-level attributes).
     pub(crate) root_attributes: Slot<Vec<crate::format::messages::attribute::AttributeEntry>>,
     /// Serializes object creation so name-uniqueness check and registry insert
@@ -4186,7 +4336,7 @@ pub struct Hdf5Writer {
     /// it, so writes to existing datasets stay fully concurrent. It is the
     /// outermost lock a create acquires (create_lock → spine → slot), and no
     /// write path takes it, so it cannot deadlock with the registry locks.
-    pub(crate) create_lock: Slot<()>,
+    pub(crate) create_lock: Lock<()>,
     /// The low `H5Pset_libver_bounds` bound the *caller named*, or `None`
     /// when none was: the oldest libhdf5 the objects this writer creates must
     /// stay readable by. It is the one switch the version-bearing messages
@@ -4351,6 +4501,11 @@ pub struct Hdf5Writer {
     /// write is what makes that hold.
     source_dir: PathBuf,
     path: PathBuf,
+    /// The generation every [`Slot`] of this writer advances.
+    epoch: Epoch,
+    /// The view [`read_live`](Self::read_live) reads through, kept while
+    /// nothing it was built from has changed; see [`LiveView`].
+    live: Lock<Option<LiveView>>,
 }
 
 /// A file's shared object header messages, from creation to the table on disk.
@@ -4452,12 +4607,12 @@ enum ShareOwner {
 impl SohmState {
     /// A file's indexes, plus the blocks of the table they were read out of
     /// when the file was reopened (empty when it was created this session).
-    fn new(indexes: Vec<SohmIndexSpec>, superseded: Vec<(u64, u64)>) -> Self {
+    fn new(indexes: Vec<SohmIndexSpec>, superseded: Vec<(u64, u64)>, epoch: &Epoch) -> Self {
         Self {
             indexes,
-            phase: Slot::new(SohmPhase::Idle),
-            table_addr: Slot::new(None),
-            superseded: Slot::new(superseded),
+            phase: Slot::new(SohmPhase::Idle, epoch),
+            table_addr: Slot::new(None, epoch),
+            superseded: Slot::new(superseded, epoch),
         }
     }
 
@@ -5283,50 +5438,51 @@ impl Hdf5Writer {
         let allocator = FileAllocator::with_policy(0, policy);
         allocator.allocate(superblock_size as u64, FreeSpaceClass::Metadata);
 
+        let epoch = new_epoch();
         Ok(Self {
             handle,
             allocator,
             ctx,
-            datasets: Slot::new(Vec::new()),
-            groups: Slot::new(Vec::new()),
-            hard_links: Slot::new(Vec::new()),
-            symbolic_links: Slot::new(Vec::new()),
-            committed_datatypes: Slot::new(Vec::new()),
-            preserved_links: Slot::new(Vec::new()),
-            name_index: Slot::new(Box::new(NameIndex::new())),
-            root_attributes: Slot::new(Vec::new()),
-            create_lock: Slot::new(()),
+            datasets: Slot::new(Vec::new(), &epoch),
+            groups: Slot::new(Vec::new(), &epoch),
+            hard_links: Slot::new(Vec::new(), &epoch),
+            symbolic_links: Slot::new(Vec::new(), &epoch),
+            committed_datatypes: Slot::new(Vec::new(), &epoch),
+            preserved_links: Slot::new(Vec::new(), &epoch),
+            name_index: Lock::new(Box::new(NameIndex::new())),
+            root_attributes: Slot::new(Vec::new(), &epoch),
+            create_lock: Lock::new(()),
             libver,
             closed: false,
             swmr_active: false,
-            cwfs: Slot::new(Vec::new()),
+            cwfs: Slot::new(Vec::new(), &epoch),
             root_group_addr: None,
             superseded_root_header: Vec::new(),
             // A new file starts at the oldest superblock the generation it was
             // created in allows, and finalize raises it if the content needs a
             // newer one.
             superblock_version,
-            dense_attributes: Slot::new(HashMap::new()),
-            swmr_published_attrs: Slot::new(HashMap::new()),
-            dense_links: Slot::new(HashMap::new()),
-            superseded_dense: Slot::new(None),
+            dense_attributes: Slot::new(HashMap::new(), &epoch),
+            swmr_published_attrs: Slot::new(HashMap::new(), &epoch),
+            dense_links: Slot::new(HashMap::new(), &epoch),
+            superseded_dense: Slot::new(None, &epoch),
             track_order: TrackOrder::uniform(track_order),
             track_times,
             root_track_order: TrackOrder::uniform(track_order),
             // The root group is created with the file, so it captures the
             // policy the same instant every other field of it is settled.
             root_times: track_times.then(|| ObjectTimes::created_at(now_seconds())),
-            next_creation_seq: Slot::new(0),
-            pending_object_references: Slot::new(Vec::new()),
-            pending_heap_references: Slot::new(Vec::new()),
-            attribute_references: Slot::new(Vec::new()),
+            next_creation_seq: Slot::new(0, &epoch),
+            pending_object_references: Slot::new(Vec::new(), &epoch),
+            pending_heap_references: Slot::new(Vec::new(), &epoch),
+            attribute_references: Slot::new(Vec::new(), &epoch),
             legacy,
-            symbol_tables: SymbolTables::none_found(),
+            symbol_tables: SymbolTables::none_found(&epoch),
             // A created file has no extension to carry and no ranks but the
             // library defaults: `H5Pset_sym_k`/`H5Pset_istore_k` have no
             // equivalent on this writer's creation path.
             btree: BTreeV1Config::default(),
-            extension: Box::default(),
+            extension: Box::new(CarriedExtension::none(&epoch)),
             // A file created at the library defaults declares no file-space
             // strategy, so it has no message to write and no manager to keep;
             // one created with any other properties owns both.
@@ -5336,10 +5492,17 @@ impl Hdf5Writer {
                     superseded: Vec::new(),
                 })
             }),
-            sohm: (!shared_messages.specs().is_empty())
-                .then(|| Box::new(SohmState::new(shared_messages.specs().to_vec(), Vec::new()))),
+            sohm: (!shared_messages.specs().is_empty()).then(|| {
+                Box::new(SohmState::new(
+                    shared_messages.specs().to_vec(),
+                    Vec::new(),
+                    &epoch,
+                ))
+            }),
             source_dir: source_dir_of(path)?,
             path: path.to_path_buf(),
+            epoch,
+            live: Lock::new(None),
         })
     }
 
@@ -5383,6 +5546,7 @@ impl Hdf5Writer {
     /// libhdf5 2.x appends them. Only a bound the file's format cannot express
     /// at all is refused.
     pub fn set_libver_bound(&mut self, libver: LibverBound) -> IoResult<()> {
+        self.forget_live_view();
         // A classic file cannot honour a newer bound: every encoder in it
         // reads `H5F_LOW_BOUND`, and raising that is what makes libhdf5 write
         // the version-2/3 superblock this file does not have. Refused rather
@@ -5701,6 +5865,7 @@ impl Hdf5Writer {
     /// group is created with the file, so its policy comes from
     /// [`create_with_options`](Self::create_with_options) instead.
     pub fn set_track_order(&mut self, track: bool) {
+        self.forget_live_view();
         self.track_order = TrackOrder::uniform(track);
     }
 
@@ -5721,6 +5886,7 @@ impl Hdf5Writer {
     /// [`set_track_order`](Self::set_track_order) has, and for the same
     /// reason: this is a creation property, not a file-wide setting.
     pub fn set_track_times(&mut self, track: bool) {
+        self.forget_live_view();
         self.track_times = track;
     }
 
@@ -5880,7 +6046,7 @@ impl Hdf5Writer {
         let idx = {
             let mut reg = self.datasets.lock();
             let idx = reg.len();
-            reg.push(Shared::new(DatasetCell::new(info)));
+            reg.push(Shared::new(DatasetCell::new(info, &self.epoch)));
             idx
         };
         self.register_name(&name, NameHit::Dataset(idx));
@@ -5898,7 +6064,7 @@ impl Hdf5Writer {
         let idx = {
             let mut reg = self.groups.lock();
             let idx = reg.len();
-            reg.push(Shared::new(Slot::new(info)));
+            reg.push(Shared::new(Slot::new(info, &self.epoch)));
             idx
         };
         self.register_name(&name, NameHit::Group(idx));
@@ -6010,6 +6176,7 @@ impl Hdf5Writer {
         handle: &mut FileHandle,
         meta: &crate::io::FileMeta,
         ext: &crate::io::reader::SuperblockExtension,
+        epoch: &Epoch,
     ) -> IoResult<Option<Box<SohmState>>> {
         use crate::format::chunk_index::btree_v2::collect_btree_v2_extents;
         use crate::format::fractal_heap::collect_heap_extents;
@@ -6062,7 +6229,7 @@ impl Hdf5Writer {
                 Ok::<_, crate::format::FormatError>(extents)
             })?);
         }
-        Ok(Some(Box::new(SohmState::new(specs, superseded))))
+        Ok(Some(Box::new(SohmState::new(specs, superseded, epoch))))
     }
 
     /// Open an existing HDF5 file for appending with an explicit locking
@@ -6072,6 +6239,7 @@ impl Hdf5Writer {
         locking: crate::io::locking::FileLocking,
     ) -> IoResult<Self> {
         let mut handle = FileHandle::open_readwrite_with_locking(path, locking)?;
+        let epoch = new_epoch();
         // The same `H5FD_locate_signature` search the read path makes, through
         // the same handle mechanism: the offset it finds is the file's base
         // address, so the allocator's end-of-file, every write and the
@@ -6142,7 +6310,7 @@ impl Hdf5Writer {
         // old one's blocks — which is sound exactly while no header keeping
         // its bytes still points into the old heap. The walk below is what
         // settles that.
-        let sohm = Self::reopen_shared_messages(&mut handle, &meta, &ext)?;
+        let sohm = Self::reopen_shared_messages(&mut handle, &meta, &ext, &epoch)?;
 
         // The extension is external truth this close rewrites, so what it held
         // is captured whole here — before anything else reads the file — and
@@ -6150,7 +6318,7 @@ impl Hdf5Writer {
         // rather than from `ext`, which keeps only the messages this crate
         // models.
         let extension = if ext_addr == UNDEF_ADDR || ext_addr == 0 {
-            Box::<CarriedExtension>::default()
+            Box::new(CarriedExtension::none(&epoch))
         } else {
             let (carried, blocks) = crate::io::object_header_io::superblock_extension_messages(
                 &mut handle,
@@ -6160,7 +6328,7 @@ impl Hdf5Writer {
             Box::new(CarriedExtension {
                 superseded: blocks,
                 carried,
-                addr: Slot::new(None),
+                addr: Slot::new(None, &epoch),
             })
         };
 
@@ -6642,8 +6810,8 @@ impl Hdf5Writer {
         }
         let symbol_tables = SymbolTables {
             found: stabs.keys().copied().collect(),
-            superseded: Slot::new(stabs),
-            written: Slot::new(HashMap::new()),
+            superseded: Slot::new(stabs, &epoch),
+            written: Slot::new(HashMap::new(), &epoch),
         };
 
         // The superblock the close re-emits, and the generation every message
@@ -6655,36 +6823,36 @@ impl Hdf5Writer {
         // only the final hand-off needs the `Shared<Slot<_>>` shape.
         let datasets = existing_datasets
             .into_iter()
-            .map(|i| Shared::new(DatasetCell::new(i)))
+            .map(|i| Shared::new(DatasetCell::new(i, &epoch)))
             .collect();
         let groups = groups
             .into_iter()
-            .map(|g| Shared::new(Slot::new(g)))
+            .map(|g| Shared::new(Slot::new(g, &epoch)))
             .collect();
 
         let writer = Self {
             handle,
             allocator,
             ctx,
-            datasets: Slot::new(datasets),
-            groups: Slot::new(groups),
-            hard_links: Slot::new(hard_links),
+            datasets: Slot::new(datasets, &epoch),
+            groups: Slot::new(groups, &epoch),
+            hard_links: Slot::new(hard_links, &epoch),
             // A reopen carries the soft and external links it found as
             // `preserved_links`, byte for byte; this list holds only the ones
             // created in this session.
-            symbolic_links: Slot::new(Vec::new()),
-            committed_datatypes: Slot::new(Vec::new()),
-            preserved_links: Slot::new(preserved_links),
-            name_index: Slot::new(Box::new(NameIndex::new())),
-            root_attributes: Slot::new(root_attributes),
-            create_lock: Slot::new(()),
+            symbolic_links: Slot::new(Vec::new(), &epoch),
+            committed_datatypes: Slot::new(Vec::new(), &epoch),
+            preserved_links: Slot::new(preserved_links, &epoch),
+            name_index: Lock::new(Box::new(NameIndex::new())),
+            root_attributes: Slot::new(root_attributes, &epoch),
+            create_lock: Lock::new(()),
             // A reopen names no bound, so the session appends at the same
             // default a create uses. `set_libver_bound` is where a caller
             // names one, exactly as `H5Fopen` takes a fapl.
             libver: None,
             closed: false,
             swmr_active: false,
-            cwfs: Slot::new(Vec::new()),
+            cwfs: Slot::new(Vec::new(), &epoch),
             root_group_addr: None,
             superseded_root_header: root_header_blocks,
             // The version the file already has, written back unchanged.
@@ -6693,10 +6861,10 @@ impl Hdf5Writer {
             // session are made the way the file already declares.
             root_track_order,
             root_times,
-            dense_attributes: Slot::new(HashMap::new()),
-            swmr_published_attrs: Slot::new(HashMap::new()),
-            dense_links: Slot::new(HashMap::new()),
-            superseded_dense: Slot::new(superseded),
+            dense_attributes: Slot::new(HashMap::new(), &epoch),
+            swmr_published_attrs: Slot::new(HashMap::new(), &epoch),
+            dense_links: Slot::new(HashMap::new(), &epoch),
+            superseded_dense: Slot::new(superseded, &epoch),
             track_order: root_track_order,
             // Not recovered from the file the way the creation-order policy
             // is: a version-1 header leaves no trace of whether the object was
@@ -6704,10 +6872,10 @@ impl Hdf5Writer {
             // back from. An object added to a reopened file gets this writer's
             // own default, the same one a created file starts at.
             track_times: false,
-            next_creation_seq: Slot::new(creation_seq),
-            pending_object_references: Slot::new(Vec::new()),
-            pending_heap_references: Slot::new(Vec::new()),
-            attribute_references: Slot::new(Vec::new()),
+            next_creation_seq: Slot::new(creation_seq, &epoch),
+            pending_object_references: Slot::new(Vec::new(), &epoch),
+            pending_heap_references: Slot::new(Vec::new(), &epoch),
+            attribute_references: Slot::new(Vec::new(), &epoch),
             legacy,
             symbol_tables,
             // The ranks the superblock or its extension declared, which every
@@ -6721,6 +6889,8 @@ impl Hdf5Writer {
             sohm,
             source_dir: source_dir_of(path)?,
             path: path.to_path_buf(),
+            epoch,
+            live: Lock::new(None),
         };
         // The link graph is complete only now, so this is the first point the
         // count each on-disk header was written with can be read off it: in a
@@ -7130,7 +7300,7 @@ impl Hdf5Writer {
         }
         self.purge_dead_links();
         let ds = self.ds(idx);
-        let _op = ds.op.lock();
+        let _op = ds.write_op();
         self.release_dataset_storage(idx)
     }
 
@@ -7254,7 +7424,7 @@ impl Hdf5Writer {
         // already deleted), so nothing is freed twice.
         for di in ds_deleted {
             let ds = self.ds(di);
-            let _op = ds.op.lock();
+            let _op = ds.write_op();
             self.release_dataset_storage(di)?;
         }
         for gi in gs_deleted {
@@ -11554,7 +11724,7 @@ impl Hdf5Writer {
     /// creation time.
     pub fn write_dataset_raw(&self, index: usize, data: &[u8]) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.op.lock();
+        let _op = ds.write_op();
         let target = {
             let g = ds.lock();
             if g.is_chunked() {
@@ -11591,7 +11761,7 @@ impl Hdf5Writer {
     /// `data` must be exactly chunk_size bytes (product of chunk_dims * element_size).
     pub fn write_chunk(&self, index: usize, chunk_idx: u64, data: &[u8]) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.op.lock();
+        let _op = ds.write_op();
         self.flush_append_buffer(index)?;
         self.write_chunk_inner(index, chunk_idx, data)
     }
@@ -12217,7 +12387,7 @@ impl Hdf5Writer {
         data: &[u8],
     ) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.op.lock();
+        let _op = ds.write_op();
         self.write_slice_inner(index, starts, counts, data)
     }
 
@@ -13873,7 +14043,7 @@ impl Hdf5Writer {
         // extend below are separate slot acquisitions that a concurrent
         // same-dataset append must not interleave with.
         let cell = self.ds(ds_index);
-        let _op = cell.op.lock();
+        let _op = cell.write_op();
 
         // The elements about to be written are vlen references; any other
         // element type would be overwritten with them as raw bytes.
@@ -14012,7 +14182,7 @@ impl Hdf5Writer {
         // slice write below must not interleave with a concurrent
         // same-dataset operation.
         let cell = self.ds(ds_index);
-        let _op = cell.op.lock();
+        let _op = cell.write_op();
 
         // Snapshot what the write needs, then drop the guard: `write_slice`
         // below re-locks the same slot.
@@ -14598,7 +14768,15 @@ impl Hdf5Writer {
     /// The caller holds the dataset's op lock or the writer exclusively —
     /// the take and the frame writes are separate acquisitions.
     pub(crate) fn flush_append_buffer(&self, ds_index: usize) -> IoResult<()> {
-        let taken = { self.ds(ds_index).lock().append.take() };
+        let ds = self.ds(ds_index);
+        let taken = {
+            let mut m = ds.lock();
+            if m.append.is_some() {
+                m.append.take()
+            } else {
+                None
+            }
+        };
         match taken {
             Some(b) => self.write_append_frames(ds_index, b.base, b.frames, &b.bytes),
             None => Ok(()),
@@ -16074,7 +16252,7 @@ impl Hdf5Writer {
         data: &[u8],
     ) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.op.lock();
+        let _op = ds.write_op();
         self.write_chunk_fixed_array_inner(index, chunk_coords, data)
     }
 
@@ -16402,7 +16580,7 @@ impl Hdf5Writer {
         data: &[u8],
     ) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.op.lock();
+        let _op = ds.write_op();
         self.write_chunk_btree_v2_inner(index, chunk_coords, data)
     }
 
@@ -16549,7 +16727,7 @@ impl Hdf5Writer {
     /// `chunks` is a list of (chunk_idx, data) pairs for an EA-indexed dataset.
     pub fn write_chunks_batch(&self, ds_index: usize, chunks: &[(u64, &[u8])]) -> IoResult<()> {
         let ds = self.ds(ds_index);
-        let _op = ds.op.lock();
+        let _op = ds.write_op();
         self.flush_append_buffer(ds_index)?;
         self.write_chunks_batch_inner(ds_index, chunks)
     }
@@ -16663,7 +16841,7 @@ impl Hdf5Writer {
     /// Extend the dimensions of a chunked dataset.
     pub fn extend_dataset(&self, index: usize, new_dims: &[u64]) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.op.lock();
+        let _op = ds.write_op();
         self.extend_dataset_inner(index, new_dims)
     }
 
@@ -16751,7 +16929,7 @@ impl Hdf5Writer {
     /// fill values rather than the stale data.
     pub fn set_dataset_extent(&self, index: usize, new_dims: &[u64]) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.op.lock();
+        let _op = ds.write_op();
         let old_dims = {
             let m = ds.lock();
             if !m.is_chunked() {
@@ -17247,7 +17425,7 @@ impl Hdf5Writer {
     /// durable — the guarantee SWMR readers and standalone callers rely on.
     pub fn flush_dataset(&self, index: usize) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.op.lock();
+        let _op = ds.write_op();
         self.flush_dataset_synced(index, true)
     }
 
@@ -17448,7 +17626,7 @@ impl Hdf5Writer {
             vec![index]
         };
         let cells: Vec<DatasetRef> = members.iter().map(|&i| self.ds(i)).collect();
-        let _ops: Vec<_> = cells.iter().map(|cell| cell.op.lock()).collect();
+        let _ops: Vec<_> = cells.iter().map(|cell| cell.read_op()).collect();
 
         let members: Vec<usize> = members
             .into_iter()
@@ -17458,15 +17636,6 @@ impl Hdf5Writer {
             self.flush_append_buffer(i)?;
             self.flush_dataset_synced(i, false)?;
         }
-        let meta = self.stab_meta();
-        let mut view = self
-            .handle
-            .read_only_view(self.allocator.eof())
-            .map_err(crate::io::IoError::from)?;
-        let datasets = members
-            .iter()
-            .map(|&i| self.live_dataset_messages(i, &mut view, &meta))
-            .collect::<IoResult<Vec<_>>>()?;
         let name = {
             let ds = self.ds(index);
             let m = ds.lock();
@@ -17476,69 +17645,146 @@ impl Hdf5Writer {
             m.name.clone()
         };
 
-        let file = self.live_file(meta, LiveObjects::default());
-        let mut reader = Hdf5Reader::live_view(view, file, datasets)?;
-        let _open = reader.apply_dataset_access(&name, access)?;
-        let _heap = self.cwfs.lock();
-        read(&reader, &name)
+        let mut live = self.live.lock();
+        let view = self.current_live_view(&mut live)?;
+        let open = match self
+            .place_live_datasets(view, &members)
+            .and_then(|()| view.reader.apply_dataset_access(&name, access))
+        {
+            Ok(open) => open,
+            Err(e) => {
+                *live = None;
+                return Err(e.into());
+            }
+        };
+        let result = {
+            let _heap = self.cwfs.lock();
+            read(&view.reader, &name)
+        };
+        drop(open);
+        view.reader.release_closed_virtual_sources();
+        result
     }
 
-    /// [`read_live`](Self::read_live) for what is not a dataset: the view
-    /// holds no dataset, and of the groups and committed datatypes only
-    /// `object`.
+    /// [`read_live`](Self::read_live) for what is not a dataset.
     pub(crate) fn read_live_object<R, E: From<crate::io::IoError>>(
         &self,
         object: LiveObject<'_>,
         read: impl FnOnce(&Hdf5Reader) -> Result<R, E>,
     ) -> Result<R, E> {
-        let meta = self.stab_meta();
-        let mut view = self
+        let mut live = self.live.lock();
+        let view = self.current_live_view(&mut live)?;
+        if let Some(key) = LiveObjectKey::of(&object) {
+            if !view.objects.contains(&key) {
+                self.place_live_object(&mut view.reader, object)?;
+                view.objects.insert(key);
+            }
+        }
+        let _heap = self.cwfs.lock();
+        read(&view.reader)
+    }
+
+    fn forget_live_view(&mut self) {
+        *self.live.get_mut() = None;
+    }
+
+    fn current_live_view<'v>(&self, slot: &'v mut Option<LiveView>) -> IoResult<&'v mut LiveView> {
+        // The view reads through a descriptor of its own, so what this
+        // handle still holds back must go out before every read.
+        self.handle.flush().map_err(crate::io::IoError::from)?;
+        let epoch = self.epoch.get();
+        let eof = self.allocator.eof();
+        if slot
+            .as_ref()
+            .is_some_and(|view| view.epoch == epoch && view.eof == eof)
+        {
+            if let Some(view) = slot {
+                return Ok(view);
+            }
+        }
+        let handle = self
             .handle
-            .read_only_view(self.allocator.eof())
+            .read_only_view(eof)
             .map_err(crate::io::IoError::from)?;
-        let mut objects = LiveObjects::default();
+        let mut reader = Hdf5Reader::live_view(handle, self.live_file());
+        let mut spare = HashMap::new();
+        if let Some(old) = slot.take() {
+            let caches = reader.carry_from(old.reader);
+            spare = old.spare;
+            for (i, (version, position)) in old.datasets {
+                if let Some(cache) = position.and_then(|p| caches[p].clone()) {
+                    spare.insert(i, (version, cache));
+                }
+            }
+            spare.retain(|&i, (version, _)| self.ds(i).version() == *version);
+        }
+        Ok(slot.insert(LiveView {
+            reader,
+            epoch,
+            eof,
+            datasets: HashMap::new(),
+            objects: HashSet::new(),
+            spare,
+        }))
+    }
+
+    fn place_live_datasets(&self, view: &mut LiveView, members: &[usize]) -> IoResult<()> {
+        let mut placed = Vec::new();
+        for &i in members {
+            if view.datasets.contains_key(&i) {
+                continue;
+            }
+            let version = self.ds(i).version();
+            let (handle, meta) = view.reader.live_parts();
+            let messages = self.live_dataset_messages(i, handle, meta)?;
+            let cache = view
+                .spare
+                .remove(&i)
+                .filter(|(held, _)| *held == version)
+                .map(|(_, cache)| cache);
+            let position = view.reader.place_dataset(messages, cache);
+            placed.extend(position);
+            view.datasets.insert(i, (version, position));
+        }
+        view.reader.resolve_placed(&placed)
+    }
+
+    fn place_live_object(&self, reader: &mut Hdf5Reader, object: LiveObject<'_>) -> IoResult<()> {
         match object {
             LiveObject::File => {}
-            LiveObject::Group("/") => {
-                objects.root_attributes = self.live_object_attributes(AttrScope::Root)?;
-                objects.root_link_storage =
-                    self.live_link_storage(LinkScope::Root, self.root_track_order.links);
-            }
+            LiveObject::Group("/") => reader.place_root(
+                self.live_object_attributes(AttrScope::Root)?,
+                self.live_link_storage(LinkScope::Root, self.root_track_order.links),
+            ),
             LiveObject::Group(path) => {
                 let gi = self.group_index(path)?;
                 let links = self.grp(gi).lock().track_order.links;
-                let key = path.trim_start_matches('/').to_string();
-                objects.group_attributes.insert(
-                    key.clone(),
+                reader.place_group(
+                    path.trim_start_matches('/').to_string(),
                     self.live_object_attributes(AttrScope::Group(gi))?,
+                    self.live_link_storage(LinkScope::Group(gi), links),
                 );
-                objects
-                    .group_link_storage
-                    .insert(key, self.live_link_storage(LinkScope::Group(gi), links));
             }
             LiveObject::NamedDatatype(path) => {
                 let key = path.trim_start_matches('/');
-                if let Some(info) = self.live_named_datatype(key, &mut view, &meta)? {
-                    objects.datatypes.insert(key.to_string(), info);
+                let (handle, meta) = reader.live_parts();
+                if let Some(info) = self.live_named_datatype(key, handle, meta)? {
+                    reader.place_datatype(key.to_string(), info);
                 }
             }
         }
-        let file = self.live_file(meta, objects);
-        let reader = Hdf5Reader::live_view(view, file, Vec::new())?;
-        let _heap = self.cwfs.lock();
-        read(&reader)
+        Ok(())
     }
 
-    fn live_file(&self, meta: FileMeta, objects: LiveObjects) -> LiveFile {
+    fn live_file(&self) -> LiveFile {
         LiveFile {
             path: self.path.clone(),
             source_dir: self.source_dir.clone(),
             locking: self.handle.lock_policy(),
-            meta,
+            meta: self.stab_meta(),
             superblock_version: self.superblock_version_for(0),
             object_paths: self.written_object_paths(),
             stamps: self.live_reference_stamps(),
-            objects,
         }
     }
 
@@ -17806,6 +18052,7 @@ impl Hdf5Writer {
     ///
     /// [`SwmrWriter`]: crate::io::swmr::SwmrWriter
     pub(crate) fn close_in_place(&mut self) -> IoResult<()> {
+        self.forget_live_view();
         // Mark closed BEFORE finalizing: finalize writes external truth
         // (object headers + superblock) and must run exactly once. If we
         // finalized first and it failed, the `?` would return with `closed`
@@ -17842,6 +18089,7 @@ impl Hdf5Writer {
 
     /// Provide mutable access to the underlying file handle.
     pub fn handle(&mut self) -> &mut FileHandle {
+        self.forget_live_view();
         &mut self.handle
     }
 
@@ -17952,6 +18200,7 @@ impl Hdf5Writer {
     /// Requires that the root group has already been written (via `finalize`
     /// or `finalize_for_swmr`).
     pub fn write_superblock(&mut self, flags: u8) -> IoResult<()> {
+        self.forget_live_view();
         let root_addr = self
             .root_group_addr
             .ok_or_else(|| crate::io::IoError::InvalidState("root group not yet written".into()))?;
@@ -18031,6 +18280,7 @@ impl Hdf5Writer {
     /// and a header that no longer fits is refused rather than moved, since
     /// a reader holds its address.
     pub fn write_dataset_header_inplace(&mut self, index: usize) -> IoResult<()> {
+        self.forget_live_view();
         // Scope the slot guard: `build_dataset_header` re-locks the same slot.
         let placement = {
             let ds = self.ds(index);
@@ -18079,6 +18329,7 @@ impl Hdf5Writer {
     /// call, SWMR readers can open the file. Subsequent writes use in-place
     /// updates.
     pub fn finalize_for_swmr(&mut self) -> IoResult<()> {
+        self.forget_live_view();
         self.reject_swmr()?;
         // 0. Flush all chunked dataset index structures.
         for i in 0..self.dataset_count() {
@@ -18867,6 +19118,61 @@ mod tests {
                 .free_blocks()
                 .iter()
                 .any(|&(a, len)| addr >= a && addr < a.saturating_add(len))
+    }
+
+    #[test]
+    fn a_live_read_keeps_the_chunk_index_cache_no_write_touched() {
+        let path = temp_path("live_view_kept");
+        let writer = Hdf5Writer::create(&path).unwrap();
+        let dt = DatatypeMessage::i32_type();
+        let row = |v: i32| -> Vec<u8> { [v; 4].iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let kept = writer
+            .create_fixed_array_dataset("kept", dt.clone(), &[2, 4], &[1, 4])
+            .unwrap();
+        let other = writer
+            .create_fixed_array_dataset("other", dt, &[2, 4], &[1, 4])
+            .unwrap();
+        for idx in [kept, other] {
+            writer.write_chunk_at_coords(idx, &[0, 0], &row(1)).unwrap();
+        }
+        let read = |idx| {
+            writer
+                .read_live(idx, &DatasetAccess::default(), |r, n| r.read_dataset_raw(n))
+                .unwrap()
+        };
+        let held = || {
+            let live = writer.live.lock();
+            let view = live.as_ref().unwrap();
+            let position = view.datasets[&kept].1.unwrap();
+            let (_, cache) = view.reader.held_chunk_cache_at(position).unwrap();
+            (view.epoch, cache)
+        };
+
+        assert_eq!(read(kept), [row(1), row(0)].concat());
+        let (epoch, first) = held();
+        assert_eq!(read(kept), [row(1), row(0)].concat());
+        let (again, second) = held();
+        assert_eq!(again, epoch, "a read with nothing to flush moved the epoch");
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+
+        writer
+            .write_chunk_at_coords(other, &[1, 0], &row(2))
+            .unwrap();
+        assert_eq!(read(kept), [row(1), row(0)].concat());
+        let (rebuilt, third) = held();
+        assert_ne!(rebuilt, epoch);
+        assert!(
+            std::sync::Arc::ptr_eq(&first, &third),
+            "a write to another dataset dropped this one's cache"
+        );
+
+        writer
+            .write_chunk_at_coords(kept, &[1, 0], &row(3))
+            .unwrap();
+        assert_eq!(read(kept), [row(1), row(3)].concat());
+        assert_eq!(read(other), [row(1), row(2)].concat());
+        writer.close().unwrap();
+        std::fs::remove_file(&path).ok();
     }
 
     #[test]

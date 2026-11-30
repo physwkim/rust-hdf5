@@ -874,6 +874,141 @@ fn every_handle_reports_the_current_shape() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[test]
+fn each_read_sees_the_writes_before_it() {
+    use rust_hdf5::DatatypeMessage;
+    let dir = tmp_dir("between");
+    let path = dir.join("f.h5");
+    let file = H5File::create(&path).unwrap();
+    let packed = file
+        .new_dataset::<i32>()
+        .shape([8])
+        .chunk(&[4])
+        .deflate(4)
+        .create("packed")
+        .unwrap();
+    let other = file
+        .new_dataset::<i32>()
+        .shape([4])
+        .chunk(&[2])
+        .create("other")
+        .unwrap();
+    let grow = file
+        .new_dataset::<i32>()
+        .shape([0])
+        .chunk(&[1])
+        .max_shape(&[None])
+        .create("grow")
+        .unwrap();
+    packed.write_raw(&[0; 8]).unwrap();
+    other.write_raw(&seq(4, 50)).unwrap();
+    assert_eq!(packed.read_raw::<i32>().unwrap(), [0; 8]);
+    assert_eq!(other.read_raw::<i32>().unwrap(), seq(4, 50));
+
+    let noisy: Vec<i32> = (0..8i32).map(|i| i.wrapping_mul(-0x61c8_8647)).collect();
+    packed.write_raw(&noisy).unwrap();
+    assert_eq!(packed.read_raw::<i32>().unwrap(), noisy);
+    assert_eq!(other.read_raw::<i32>().unwrap(), seq(4, 50));
+    packed.write_slice(&[2], &[2], &[7, 7]).unwrap();
+    let mut packed_now = noisy.clone();
+    packed_now[2..4].copy_from_slice(&[7, 7]);
+    assert_eq!(packed.read_raw::<i32>().unwrap(), packed_now);
+
+    for n in 1..=40 {
+        grow.append(&[n]).unwrap();
+        assert_eq!(grow.read_raw::<i32>().unwrap(), seq(n as usize, 1));
+    }
+    grow.set_extent(&[3]).unwrap();
+    assert_eq!(grow.read_raw::<i32>().unwrap(), [1, 2, 3]);
+    grow.set_extent(&[5]).unwrap();
+    assert_eq!(grow.read_raw::<i32>().unwrap(), [1, 2, 3, 0, 0]);
+
+    let again = file.dataset("packed").unwrap();
+    assert!(again.attr_names().unwrap().is_empty());
+    packed
+        .new_attr::<i32>()
+        .shape(())
+        .create("a")
+        .unwrap()
+        .write_numeric(&9)
+        .unwrap();
+    assert_eq!(again.attr_names().unwrap(), ["a"]);
+    assert_eq!(again.attr("a").unwrap().read_numeric::<i32>().unwrap(), 9);
+
+    assert!(file.dataset("alias").is_err());
+    file.root_group().link("alias", "/packed").unwrap();
+    assert_eq!(
+        file.dataset("alias").unwrap().read_raw::<i32>().unwrap(),
+        packed_now
+    );
+
+    file.delete_dataset("other").unwrap();
+    assert!(other.read_raw::<i32>().is_err());
+    file.new_dataset::<i32>()
+        .shape([3])
+        .create("other")
+        .unwrap()
+        .write_raw(&[-5, -6, -7])
+        .unwrap();
+    assert_eq!(
+        file.dataset("other").unwrap().read_raw::<i32>().unwrap(),
+        [-5, -6, -7]
+    );
+    assert!(other.read_raw::<i32>().is_err());
+
+    let root = file.root_group();
+    let g = root.create_group("g").unwrap();
+    assert!(root.attr_names().unwrap().is_empty());
+    assert!(g.attr_names().unwrap().is_empty());
+    assert!(file.named_datatype("t").is_err());
+    file.set_attr_numeric("n", &1i32).unwrap();
+    g.set_attr_numeric("m", &2i32).unwrap();
+    file.commit_datatype("t", DatatypeMessage::i32_type())
+        .unwrap();
+    assert_eq!(root.attr_names().unwrap(), ["n"]);
+    assert_eq!(g.attr_names().unwrap(), ["m"]);
+    assert!(file.named_datatype("t").is_ok());
+
+    drop((packed, other, grow, again, root, g));
+    file.close().unwrap();
+    assert_closed_reads(
+        &path,
+        &[
+            ("packed", packed_now.clone()),
+            ("alias", packed_now),
+            ("other", vec![-5, -6, -7]),
+            ("grow", vec![1, 2, 3, 0, 0]),
+        ],
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn reads_before_a_creation_policy_change_do_not_outlive_it() {
+    use rust_hdf5::LibverBound;
+    let groups = ["a", "b", "c"];
+    let dir = tmp_dir("policy");
+    let path = dir.join("f.h5");
+    let file = H5File::create(&path).unwrap();
+    file.create_group("a").unwrap().create_group("x").unwrap();
+    object_snapshots(&file, &groups[..1], &[]);
+    file.set_track_order(true).unwrap();
+    let b = file.create_group("b").unwrap();
+    for name in ["z", "y"] {
+        b.create_group(name).unwrap();
+    }
+    object_snapshots(&file, &groups[..2], &[]);
+    file.set_libver_bound(LibverBound::Earliest).unwrap();
+    let c = file.create_group("c").unwrap();
+    c.create_group("w").unwrap();
+    let live = object_snapshots(&file, &groups, &[]);
+    drop((b, c));
+    file.close().unwrap();
+    let closed = object_snapshots(&H5File::open(&path).unwrap(), &groups, &[]);
+    assert_eq!(live, closed);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// One thread appends while others read the same dataset and another one: a
 /// read sees a whole number of appends, each in order, never a torn one.
 #[cfg(feature = "threadsafe")]

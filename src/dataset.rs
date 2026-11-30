@@ -2656,7 +2656,7 @@ impl H5Dataset {
         // writes below must not interleave with a concurrent same-dataset
         // operation.
         let cell = writer.ds(index);
-        let _op = cell.op.lock();
+        let _op = cell.write_op();
         // A buffered append tail would flush over the image at close; hand
         // it to the chunks first, the image below overwrites everything.
         writer.flush_append_buffer(index)?;
@@ -2940,7 +2940,7 @@ impl H5Dataset {
                         // One op: the slot decode and the write see the same
                         // extents.
                         let cell = writer.ds(*index);
-                        let _op = cell.op.lock();
+                        let _op = cell.write_op();
                         writer.flush_append_buffer(*index)?;
                         match kind {
                             // All four address a chunk by its grid
@@ -3027,7 +3027,7 @@ impl H5Dataset {
                         // One op: the slot decode and the write see the same
                         // extents.
                         let cell = writer.ds(*index);
-                        let _op = cell.op.lock();
+                        let _op = cell.write_op();
                         writer.flush_append_buffer(*index)?;
                         if kind == ChunkIndexKind::FixedArray {
                             // Fixed-array dataset: decode the index-grid slot
@@ -3169,7 +3169,7 @@ impl H5Dataset {
                 // and the extend below must not interleave with a concurrent
                 // same-dataset operation.
                 let cell = writer.ds(*index);
-                let _op = cell.op.lock();
+                let _op = cell.write_op();
                 let dims = writer.dataset_dims(*index).to_vec();
                 // Only the indexes that can grow (v2 B-tree, v1 B-tree,
                 // extensible array) move the extent with the chunk: compute
@@ -3321,7 +3321,7 @@ impl H5Dataset {
                 // acquisitions that a concurrent same-dataset append must not
                 // interleave with.
                 let cell = writer.ds(ds_index);
-                let _op = cell.op.lock();
+                let _op = cell.write_op();
 
                 let chunk_dims = writer
                     .dataset_chunk_dims(ds_index)

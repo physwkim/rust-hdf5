@@ -620,7 +620,7 @@ impl SwmrWriter {
             )));
         }
         let ds = self.writer.ds(ds_index);
-        let _op = ds.op.lock();
+        let _op = ds.write_op();
         self.writer
             .write_chunk_at_coords_inner(ds_index, chunk_coords, bytes)
     }
@@ -676,7 +676,7 @@ impl SwmrWriter {
         raw_mask: Option<u32>,
     ) -> IoResult<()> {
         let ds = writer.ds(ds_index);
-        let _op = ds.op.lock();
+        let _op = ds.write_op();
         let fixed_grid = {
             let m = ds.lock();
             match m.fixed_array.as_ref() {
