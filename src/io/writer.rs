@@ -17381,6 +17381,35 @@ impl Hdf5Writer {
         Ok(())
     }
 
+    /// Whether a virtual source of dataset `index` can be this file, so its
+    /// live read has to see every dataset. A printf name counts, since any
+    /// block can name this file, as does any existing search candidate rather
+    /// than only the first: a dataset the view holds needlessly is never read.
+    fn sources_may_be_this_file(&self, index: usize, access: &DatasetAccess) -> bool {
+        let names: Vec<String> = self
+            .ds(index)
+            .lock()
+            .virtual_storage
+            .as_ref()
+            .map(|v| {
+                v.mappings
+                    .iter()
+                    .map(|m| m.source_file_name.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        names.iter().any(|name| match parse_source_name(name) {
+            Ok(parsed) if parsed.nsubs() == 0 => {
+                let name = parsed.build(0);
+                name == "."
+                    || Hdf5Reader::vds_candidates(&self.path, &self.source_dir, access, &name)
+                        .iter()
+                        .any(|p| self.handle.is_open_at(&self.path, p))
+            }
+            _ => true,
+        })
+    }
+
     /// Writes only the members' buffered appends and chunk indexes; object
     /// headers stay unwritten until close. Each member's op lock and the heap
     /// lock are held across `read`: a write can move the index blocks it walks
@@ -17391,13 +17420,7 @@ impl Hdf5Writer {
         access: &DatasetAccess,
         read: impl FnOnce(&Hdf5Reader, &str) -> Result<R, E>,
     ) -> Result<R, E> {
-        let same_file = self
-            .ds(index)
-            .lock()
-            .virtual_storage
-            .as_ref()
-            .is_some_and(|v| v.mappings.iter().any(|m| m.source_file_name == "."));
-        let members: Vec<usize> = if same_file {
+        let members: Vec<usize> = if self.sources_may_be_this_file(index, access) {
             (0..self.dataset_count()).collect()
         } else {
             vec![index]

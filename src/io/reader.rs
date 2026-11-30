@@ -1576,7 +1576,7 @@ pub struct Hdf5Reader {
     /// [`DatasetAccess::virtual_prefix`] is a per-open property, so two
     /// virtual datasets naming one source file name can legitimately reach
     /// two different files.
-    vds_resolved: std::sync::Mutex<std::collections::BTreeMap<(String, String), PathBuf>>,
+    vds_resolved: std::sync::Mutex<std::collections::BTreeMap<(String, String), VdsSource>>,
     /// What each external link's stored file name resolved to, keyed by that
     /// name exactly as the link holds it.
     ///
@@ -1638,6 +1638,12 @@ pub(crate) struct LiveFile {
 /// is answered by the handles themselves — nothing has to tell the reader
 /// when one is dropped, and a handle's drop takes no lock on the file.
 pub(crate) type DatasetOpenToken = std::sync::Arc<()>;
+
+#[derive(Clone)]
+enum VdsSource {
+    ThisFile,
+    Other(PathBuf),
+}
 
 /// What holds a file this reader opened on another file's behalf open, which is the same question as how
 /// long it stays open.
@@ -4322,7 +4328,8 @@ impl Hdf5Reader {
     /// a virtual dataset's source is `H5F_PREFIX_VDS` with
     /// `HDF5_VDS_PREFIX` and `H5Pset_virtual_prefix` (H5Dvirtual.c:877-882).
     fn prefix_open_candidates(
-        &self,
+        path: &Path,
+        source_dir: &Path,
         env_var: &str,
         prop_prefix: Option<&Path>,
         file: &str,
@@ -4349,12 +4356,12 @@ impl Hdf5Reader {
         if let Some(prefix) = prop_prefix {
             candidates.push(prefix.join(base));
         }
-        if let Some(dir) = self.path.parent().filter(|d| !d.as_os_str().is_empty()) {
+        if let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty()) {
             candidates.push(dir.join(base));
         }
         candidates.push(base.to_path_buf());
-        if !self.source_dir.as_os_str().is_empty() {
-            candidates.push(self.source_dir.join(base));
+        if !source_dir.as_os_str().is_empty() {
+            candidates.push(source_dir.join(base));
         }
         candidates
     }
@@ -4377,7 +4384,7 @@ impl Hdf5Reader {
     /// `HDF5_EXT_PREFIX` does not shadow it.
     fn external_candidates(&self, file: &str) -> Vec<PathBuf> {
         let prop = self.elink_prefix.as_deref().map(Path::new);
-        self.prefix_open_candidates("HDF5_EXT_PREFIX", prop, file)
+        Self::prefix_open_candidates(&self.path, &self.source_dir, "HDF5_EXT_PREFIX", prop, file)
     }
 
     /// [`prefix_open_candidates`](Self::prefix_open_candidates) for a
@@ -4386,9 +4393,14 @@ impl Hdf5Reader {
     /// (H5Dint.c:1076-1119): `HDF5_VDS_PREFIX` if the environment names one,
     /// otherwise [`DatasetAccess::virtual_prefix`], either way with
     /// `${ORIGIN}` expanded.
-    fn vds_candidates(&self, access: &DatasetAccess, file: &str) -> Vec<PathBuf> {
-        let prop = resolve_vdsfile_prefix(access.virtual_prefix_value(), &self.source_dir);
-        self.prefix_open_candidates("HDF5_VDS_PREFIX", prop.as_deref(), file)
+    pub(crate) fn vds_candidates(
+        path: &Path,
+        source_dir: &Path,
+        access: &DatasetAccess,
+        file: &str,
+    ) -> Vec<PathBuf> {
+        let prop = resolve_vdsfile_prefix(access.virtual_prefix_value(), source_dir);
+        Self::prefix_open_candidates(path, source_dir, "HDF5_VDS_PREFIX", prop.as_deref(), file)
     }
 
     /// The path one external link's stored file name resolves to.
@@ -4509,7 +4521,14 @@ impl Hdf5Reader {
     /// `None` where the file cannot be opened at all: `H5F_prefix_open_file`
     /// is asked to *try*, and a null source file is "no data there yet",
     /// not a failure.
+    ///
+    /// A name that reaches this file under any name is this reader, as `.`
+    /// is: `H5F_open` hands back the `H5F_shared_t` already open for it
+    /// (`H5F__sfile_search`), so the source sees what this file sees.
     fn vds_source_file(&self, vds: &str, file_name: &str) -> Option<&Hdf5Reader> {
+        if file_name == "." {
+            return Some(self);
+        }
         // A name that has resolved once stays resolved, the same way an
         // external link's does — the handle this reader already holds is the
         // answer, whatever the filesystem does next. A name that has *not*
@@ -4523,18 +4542,26 @@ impl Hdf5Reader {
             Some(resolved) => resolved,
             None => {
                 let access = self.access_in_force(vds);
-                let resolved = self
-                    .vds_candidates(&access, file_name)
+                let path = Self::vds_candidates(&self.path, &self.source_dir, &access, file_name)
                     .into_iter()
                     .find(|p| p.is_file())?;
+                let resolved = if self.handle.is_open_at(&self.path, &path) {
+                    VdsSource::ThisFile
+                } else {
+                    VdsSource::Other(path)
+                };
                 lock_cache(&self.vds_resolved)
                     .entry(key)
                     .or_insert(resolved)
                     .clone()
             }
         };
-        self.cross_file(resolved, CrossFileOwner::virtual_open(vds))
-            .ok()
+        match resolved {
+            VdsSource::ThisFile => Some(self),
+            VdsSource::Other(path) => self
+                .cross_file(path, CrossFileOwner::virtual_open(vds))
+                .ok(),
+        }
     }
 
     /// The reader that owns `name`, the path of `name` inside it, and the last
@@ -5860,11 +5887,7 @@ impl Hdf5Reader {
         access: &DatasetAccess,
     ) -> Option<Vec<u64>> {
         let dset_name = dset_name.trim_start_matches('/');
-        let reader = if file_name == "." {
-            self
-        } else {
-            self.vds_source_file(vds, file_name)?
-        };
+        let reader = self.vds_source_file(vds, file_name)?;
         let view = reader.source_view(dset_name, access).ok()?;
         let info = reader.dataset_info(dset_name)?;
         Some(view.dims(info).to_vec())
@@ -5953,13 +5976,9 @@ impl Hdf5Reader {
             // `H5D__virtual_open_source_dset` opens the source for the read
             // and `H5D__virtual_reset_source_dset` closes it again, so the
             // read holds nothing past the mapping.
-            let src_reader = if mapping.source_file_name == "." {
-                self
-            } else {
-                match self.vds_source_file(&canonical, &mapping.source_file_name) {
-                    Some(reader) => reader,
-                    None => continue,
-                }
+            let Some(src_reader) = self.vds_source_file(&canonical, &mapping.source_file_name)
+            else {
+                continue;
             };
             let src_view = src_reader.source_view(source_name, access)?;
             let Some(src_info) = src_reader.dataset_info(source_name) else {

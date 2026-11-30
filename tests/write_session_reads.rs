@@ -319,6 +319,50 @@ fn virtual_datasets_read_their_sources_in_the_session() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[cfg(unix)]
+fn links_to_main(dir: &Path) -> Vec<String> {
+    std::os::unix::fs::symlink("main.h5", dir.join("alias.h5")).unwrap();
+    std::fs::hard_link(dir.join("main.h5"), dir.join("hard.h5")).unwrap();
+    vec!["alias.h5".to_string(), "hard.h5".to_string()]
+}
+
+#[cfg(not(unix))]
+fn links_to_main(_: &Path) -> Vec<String> {
+    Vec::new()
+}
+
+#[test]
+fn virtual_sources_naming_this_file_read_the_session() {
+    let dir = tmp_dir("vds_self");
+    let path = dir.join("main.h5");
+    let file = H5File::create(&path).unwrap();
+    let local = file
+        .new_dataset::<i32>()
+        .shape([4])
+        .chunk(&[2])
+        .create("local")
+        .unwrap();
+    local.write_raw(&seq(4, 0)).unwrap();
+    let names: Vec<String> = ["main.h5".to_string(), path.display().to_string()]
+        .into_iter()
+        .chain(links_to_main(&dir))
+        .collect();
+    let mut builder = file.new_dataset::<i32>().shape([4 * names.len()]);
+    for (i, name) in names.iter().enumerate() {
+        builder = builder.virtual_mapping(block(4 * i, 4), name, "local", Selection::All);
+    }
+    let vds = builder.create("v").unwrap();
+
+    local.write_slice(&[1], &[2], &[-1, -2]).unwrap();
+    let want: Vec<i32> = names.iter().flat_map(|_| [0, -1, -2, 3]).collect();
+    assert_eq!(vds.read_raw::<i32>().unwrap(), want);
+
+    drop((local, vds));
+    file.close().unwrap();
+    assert_closed_reads(&path, &[("v", want)]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn strings_and_attributes_read_back_in_the_session() {
     let dir = tmp_dir("strings");

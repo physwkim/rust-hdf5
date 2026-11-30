@@ -601,6 +601,32 @@ impl FileHandle {
         Ok(view)
     }
 
+    /// Whether `path` names the file this handle has open. Unix compares
+    /// device and inode, as libhdf5's sec2 driver does (`H5FD__sec2_cmp`), so
+    /// a hard link counts; elsewhere the canonical paths are compared against
+    /// `opened_as`, which a symlink passes and a hard link does not.
+    pub(crate) fn is_open_at(&self, opened_as: &Path, path: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let _ = opened_as;
+            match (self.file.metadata(), std::fs::metadata(path)) {
+                (Ok(open), Ok(named)) => open.dev() == named.dev() && open.ino() == named.ino(),
+                _ => false,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            match (
+                std::fs::canonicalize(opened_as),
+                std::fs::canonicalize(path),
+            ) {
+                (Ok(open), Ok(named)) => open == named,
+                _ => false,
+            }
+        }
+    }
+
     pub(crate) fn lock_policy(&self) -> FileLocking {
         self.lock_policy
     }
