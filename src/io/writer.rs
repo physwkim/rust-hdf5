@@ -10081,20 +10081,25 @@ impl Hdf5Writer {
     /// Info message carries a maximum creation index only when tracked, would
     /// be two bytes shorter than the message the sizing pass measured.
     fn attribute_scopes(&self, datasets: &[usize]) -> Vec<(AttrScope, CreationOrder)> {
-        let order_of = |requested| self.header_attr_order(requested);
-        let mut scopes = vec![(AttrScope::Root, order_of(self.root_track_order.attrs))];
-        for gi in 0..self.group_count() {
-            if self.grp(gi).lock().deleted {
-                continue;
-            }
-            let order = self.grp(gi).lock().track_order.attrs;
-            scopes.push((AttrScope::Group(gi), order_of(order)));
-        }
-        for &i in datasets {
-            let order = self.ds(i).lock().track_attr_order;
-            scopes.push((AttrScope::Dataset(i), order_of(order)));
-        }
+        let mut scopes = vec![AttrScope::Root];
+        scopes.extend(
+            (0..self.group_count())
+                .filter(|&gi| !self.grp(gi).lock().deleted)
+                .map(AttrScope::Group),
+        );
+        scopes.extend(datasets.iter().map(|&i| AttrScope::Dataset(i)));
         scopes
+            .into_iter()
+            .map(|scope| (scope, self.scope_attr_order(scope)))
+            .collect()
+    }
+
+    fn scope_attr_order(&self, scope: AttrScope) -> CreationOrder {
+        self.header_attr_order(match scope {
+            AttrScope::Root => self.root_track_order.attrs,
+            AttrScope::Group(gi) => self.grp(gi).lock().track_order.attrs,
+            AttrScope::Dataset(i) => self.ds(i).lock().track_attr_order,
+        })
     }
 
     /// Lay out and write dense attribute storage for every object that needs
@@ -12428,8 +12433,10 @@ impl Hdf5Writer {
         attr: AttributeMessage,
         origin: AttrOrigin,
     ) -> IoResult<()> {
+        let scope = self.attr_scope(target)?;
+        let tracked = self.scope_attr_order(scope).is_tracked();
         // Whatever this name meant before, it means the incoming message now.
-        self.forget_attribute_reference(self.attr_scope(target)?, &attr.name);
+        self.forget_attribute_reference(scope, &attr.name);
         // No size gate: an attribute whose message is too large for the
         // 16-bit size field an object header message has spills the object's
         // whole attribute set to dense storage at finalize, exactly as
@@ -12447,7 +12454,7 @@ impl Hdf5Writer {
                 // new attribute and post-increments it — but only a create
                 // reaches for it.
                 entry.set_creation_index(match origin {
-                    Created => Some(next_creation_index(attrs)),
+                    Created => tracked.then(|| next_creation_index(attrs)),
                     Rewritten(kept) => kept,
                 });
                 attrs.push(entry);

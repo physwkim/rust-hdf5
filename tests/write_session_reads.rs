@@ -668,6 +668,36 @@ fn attribute_storage_is_what_close_will_write() {
 }
 
 #[test]
+fn attribute_order_is_what_close_will_write() {
+    for track in [false, true] {
+        let dir = tmp_dir(&format!("attr_order_{track}"));
+        let path = dir.join("f.h5");
+        let file = H5File::create(&path).unwrap();
+        file.set_track_order(track).unwrap();
+        let ds = file.new_dataset::<i32>().shape([2]).create("d").unwrap();
+        for name in ["b", "c", "a"] {
+            ds.new_attr::<i32>()
+                .shape(())
+                .create(name)
+                .unwrap()
+                .write_numeric(&1)
+                .unwrap();
+        }
+        let live = ds.attr_names().unwrap();
+        drop(ds);
+        file.close().unwrap();
+        let closed = H5File::open(&path)
+            .unwrap()
+            .dataset("d")
+            .unwrap()
+            .attr_names()
+            .unwrap();
+        assert_eq!(live, closed, "track_order {track}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[test]
 fn a_reopened_null_dataset_is_null() {
     let dir = tmp_dir("null");
     let path = dir.join("f.h5");
