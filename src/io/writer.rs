@@ -17439,7 +17439,7 @@ impl Hdf5Writer {
         let meta = self.stab_meta();
         let mut view = self
             .handle
-            .read_only_view()
+            .read_only_view(self.allocator.eof())
             .map_err(crate::io::IoError::from)?;
         let datasets = members
             .iter()

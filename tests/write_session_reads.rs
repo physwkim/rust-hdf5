@@ -272,6 +272,24 @@ fn compact_contiguous_and_external_read_back_in_the_session() {
 }
 
 #[test]
+fn a_dataset_not_yet_written_reads_as_zeros() {
+    let dir = tmp_dir("unwritten");
+    let path = dir.join("f.h5");
+    let file = H5File::create(&path).unwrap();
+    let ds = file
+        .new_dataset::<i32>()
+        .shape([4])
+        .create("unwritten")
+        .unwrap();
+    assert_eq!(ds.read_raw::<i32>().unwrap(), [0; 4]);
+    assert_eq!(ds.read_slice::<i32>(&[1], &[2]).unwrap(), [0; 2]);
+    drop(ds);
+    file.close().unwrap();
+    assert_closed_reads(&path, &[("unwritten", vec![0; 4])]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn virtual_datasets_read_their_sources_in_the_session() {
     let dir = tmp_dir("vds");
     {

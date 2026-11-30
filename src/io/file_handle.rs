@@ -113,6 +113,10 @@ pub struct FileHandle {
 enum ReadSource {
     /// Positioned reads (`pread`) against the descriptor.
     Pread,
+    /// Positioned reads of a file a writer in this process is still filling:
+    /// what it has allocated up to `eoa` (absolute) and not yet written reads
+    /// as zeros, as `H5FD__sec2_read` reads it (H5FDsec2.c:668).
+    Allocated { eoa: u64 },
     /// A read-only map of the whole file as of the moment it was taken, held
     /// only while the handle holds its shared lock ([`Self::for_read_only`]).
     /// Reads up to [`MAP_MAX_READ`] come out of it; larger ones still go
@@ -273,6 +277,7 @@ impl ReadSource {
             #[cfg(feature = "mmap")]
             ReadSource::Mapped(map) => Ok(map.len() as u64),
             ReadSource::Pread => Ok(file.metadata()?.len()),
+            ReadSource::Allocated { eoa } => Ok(file.metadata()?.len().max(*eoa)),
         }
     }
 
@@ -287,7 +292,12 @@ impl ReadSource {
             return Ok(mapped_range(map, at, len)?.to_vec());
         }
         let mut buf = vec![0u8; len];
-        pread_exact(file, at, &mut buf)?;
+        match self {
+            ReadSource::Allocated { .. } => {
+                pread_upto(file, at, &mut buf)?;
+            }
+            _ => pread_exact(file, at, &mut buf)?,
+        }
         Ok(buf)
     }
 
@@ -300,16 +310,10 @@ impl ReadSource {
             return Ok(mapped_range(map, at, max_len.min(avail))?.to_vec());
         }
         let mut buf = vec![0u8; max_len];
-        let mut total = 0;
-        while total < buf.len() {
-            match pread(file, at + total as u64, &mut buf[total..]) {
-                Ok(0) => break,
-                Ok(n) => total += n,
-                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
+        let total = pread_upto(file, at, &mut buf)?;
+        if !matches!(self, ReadSource::Allocated { .. }) {
+            buf.truncate(total);
         }
-        buf.truncate(total);
         Ok(buf)
     }
 
@@ -329,6 +333,19 @@ impl ReadSource {
             return Ok(());
         }
         let _ = dst;
+        if let ReadSource::Allocated { eoa } = *self {
+            let read = pread_upto(file, at, buf)?;
+            if read < buf.len() {
+                if at.checked_add(buf.len() as u64).is_none_or(|end| end > eoa) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "failed to fill whole buffer",
+                    ));
+                }
+                buf[read..].fill(0);
+            }
+            return Ok(());
+        }
         pread_exact(file, at, buf)
     }
 }
@@ -592,10 +609,15 @@ impl FileHandle {
     }
 
     /// Holds no lock of its own (this handle's outlives it) and reads by
-    /// `pread`, never a map, since the file keeps growing.
-    pub(crate) fn read_only_view(&self) -> std::io::Result<Self> {
+    /// `pread`, never a map, since the file keeps growing. `eoa` is the end of
+    /// the space allocated so far, which reads as zeros where it is not yet
+    /// written.
+    pub(crate) fn read_only_view(&self, eoa: u64) -> std::io::Result<Self> {
         self.flush()?;
         let mut view = Self::new(self.file.try_clone()?, false, self.lock_policy, false);
+        view.source = ReadSource::Allocated {
+            eoa: self.abs(eoa)?,
+        };
         view.base = self.base;
         view.read_attempts = self.read_attempts;
         Ok(view)
@@ -1037,7 +1059,7 @@ impl FileHandle {
     pub fn map_snapshot(&self) -> Option<Arc<LockedMap>> {
         match &self.source {
             ReadSource::Mapped(map) => Some(Arc::clone(map)),
-            ReadSource::Pread => None,
+            ReadSource::Pread | ReadSource::Allocated { .. } => None,
         }
     }
 
@@ -1048,7 +1070,10 @@ impl FileHandle {
     fn is_mapped(&self) -> bool {
         // Written against `Pread` rather than `Mapped` so it reads the same
         // in a build that has no `Mapped` variant to name.
-        !matches!(self.source, ReadSource::Pread)
+        !matches!(
+            self.source,
+            ReadSource::Pread | ReadSource::Allocated { .. }
+        )
     }
 
     /// Translate an HDF5 address into a file offset. Fails rather than wraps
@@ -1199,12 +1224,12 @@ fn pread(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
 }
 
 /// Positioned read of as much of `buf` as the file holds at `offset`, leaving
-/// the bytes past the end of the file untouched.
+/// the bytes past the end of the file untouched; how many it read.
 ///
 /// The accumulator reads a run's gaps back through this before flushing, and a
 /// run may reach past the end of the file — where a plain `pread_exact` would
 /// fail on bytes that a `pwrite` is about to create as a zero-filled hole.
-fn pread_upto(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+fn pread_upto(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut total = 0;
     while total < buf.len() {
         match pread(file, offset + total as u64, &mut buf[total..]) {
@@ -1214,7 +1239,7 @@ fn pread_upto(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
             Err(e) => return Err(e),
         }
     }
-    Ok(())
+    Ok(total)
 }
 
 /// Positioned read of exactly `buf.len()` bytes from `file` at `offset`,
@@ -1730,6 +1755,26 @@ mod read_source_tests {
                 .unwrap();
             assert_eq!(out, want, "read_exact_at_into");
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_view_reads_allocated_unwritten_space_as_zeros_up_to_its_end() {
+        let d = dir("view_eoa");
+        let path = d.join("f.bin");
+        let handle = FileHandle::create(&path).unwrap();
+        handle.write_at(0, &[1, 2, 3, 4]).unwrap();
+        let view = handle.read_only_view(8).unwrap();
+        assert_eq!(view.read_at(0, 8).unwrap(), [1, 2, 3, 4, 0, 0, 0, 0]);
+        assert_eq!(view.read_at_most(2, 64).unwrap(), [3, 4, 0, 0, 0, 0]);
+        let mut buf = [9u8; 6];
+        view.read_exact_at_into(2, &mut buf, ReadDst::Fresh)
+            .unwrap();
+        assert_eq!(buf, [3, 4, 0, 0, 0, 0]);
+        assert!(view.read_at(4, 5).is_err());
+        assert!(view
+            .read_exact_at_into(4, &mut [0; 5], ReadDst::Fresh)
+            .is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 }
