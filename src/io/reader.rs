@@ -266,6 +266,20 @@ pub(crate) struct DatasetViewSource {
     pub dims: Vec<u64>,
 }
 
+pub(crate) struct DatasetMessages {
+    /// Path, no leading `/`.
+    pub(crate) name: String,
+    /// [`UNDEF_ADDR`] while not yet written.
+    pub(crate) object_header_address: u64,
+    pub(crate) datatype: DatatypeMessage,
+    pub(crate) dataspace: DataspaceMessage,
+    pub(crate) layout: DataLayoutMessage,
+    pub(crate) filter_pipeline: Option<FilterPipeline>,
+    pub(crate) fill: FillValueMessage,
+    pub(crate) external_file_list: Option<ExternalFileListMessage>,
+    pub(crate) attributes: ObjectAttributes,
+}
+
 /// Read-side metadata for a single dataset.
 pub struct DatasetReadInfo {
     /// Dataset name (the link name in the root group).
@@ -1593,6 +1607,28 @@ pub struct Hdf5Reader {
     /// else writes it, so a SWMR [`refresh`](Self::refresh) re-resolves under
     /// the same properties rather than reverting to the defaults.
     dataset_access: std::collections::BTreeMap<String, AccessInForce>,
+    unstamped: Unstamped,
+}
+
+/// Reference values whose target addresses a write session stamps in only at
+/// close; until then their bytes are zeros, which would read as a null
+/// reference.
+#[derive(Default)]
+pub(crate) struct Unstamped {
+    /// Paths, no leading `/`.
+    pub(crate) datasets: std::collections::BTreeSet<String>,
+    pub(crate) heap: std::collections::HashSet<(u64, u16)>,
+}
+
+pub(crate) struct LiveFile {
+    pub(crate) path: PathBuf,
+    /// Canonical.
+    pub(crate) source_dir: PathBuf,
+    pub(crate) locking: crate::io::locking::FileLocking,
+    pub(crate) meta: FileMeta,
+    pub(crate) superblock_version: u8,
+    pub(crate) object_paths: std::collections::HashMap<u64, String>,
+    pub(crate) unstamped: Unstamped,
 }
 
 /// A live open on a dataset.
@@ -3143,6 +3179,58 @@ impl Hdf5Reader {
         Ok(reader)
     }
 
+    /// The returned token keeps the dataset at `name` open under `access`.
+    pub(crate) fn live_view(
+        mut handle: FileHandle,
+        file: LiveFile,
+        datasets: Vec<DatasetMessages>,
+        name: &str,
+        access: &DatasetAccess,
+    ) -> IoResult<(Self, Option<DatasetOpenToken>)> {
+        let ctx = file.meta.ctx;
+        let mut readable = Vec::with_capacity(datasets.len());
+        let mut unreadable = std::collections::BTreeMap::new();
+        for messages in datasets {
+            let path = messages.name.clone();
+            match Self::dataset_read_info(&mut handle, &ctx, messages) {
+                Ok(info) => readable.push(info),
+                Err(why) => {
+                    unreadable.insert(path, why);
+                }
+            }
+        }
+        let mut reader = Self {
+            handle,
+            meta: file.meta,
+            ext: SuperblockExtension::default(),
+            _eof: UNDEF_ADDR,
+            superblock_version: file.superblock_version,
+            object_paths: file.object_paths,
+            datasets: DatasetTable::new(readable),
+            unreadable,
+            root_attributes: ObjectAttributes::default(),
+            root_link_storage: Default::default(),
+            group_attributes: Default::default(),
+            group_link_storage: Default::default(),
+            group_paths: Default::default(),
+            group_aliases: Default::default(),
+            links: Default::default(),
+            datatypes: Default::default(),
+            path: file.path,
+            locking: file.locking,
+            elink_prefix: None,
+            external: Default::default(),
+            external_resolved: Default::default(),
+            dataset_access: Default::default(),
+            vds_resolved: Default::default(),
+            source_dir: file.source_dir,
+            unstamped: file.unstamped,
+        };
+        VirtualResolveDepth::enter(|| reader.resolve_virtual_extents()).transpose()?;
+        let open = reader.apply_dataset_access(name, access)?;
+        Ok((reader, open))
+    }
+
     /// Open a file with v2/v3 superblock (existing code path).
     fn open_v2v3(mut handle: FileHandle, origin: Origin) -> IoResult<Self> {
         let sb = load_superblock_v2v3(&handle)?;
@@ -3208,6 +3296,7 @@ impl Hdf5Reader {
             vds_resolved: Default::default(),
             // Overwritten by `open_with_locking` once this returns.
             source_dir: PathBuf::new(),
+            unstamped: Unstamped::default(),
         })
     }
 
@@ -3296,6 +3385,7 @@ impl Hdf5Reader {
             vds_resolved: Default::default(),
             // Overwritten by `open_with_locking` once this returns.
             source_dir: PathBuf::new(),
+            unstamped: Unstamped::default(),
         })
     }
 
@@ -3762,65 +3852,33 @@ impl Hdf5Reader {
         if let Some(why) = blocked {
             return ObjectKind::UnreadableDataset(why);
         }
-        // The storage a dataset names outside its layout message. Both are
-        // resolved before the dataset is registered and both block it when
-        // they do not resolve, for the same reason the decode above does: a
-        // `Virtual` or external-file layout carries no address of its own, so
-        // a dropped mapping reads back as fill with no error at all.
-        let external_files = match external_file_list {
-            Some(efl) => match Self::resolve_external_file_slots(handle, ctx, &efl) {
-                Ok(slots) => slots,
-                Err(e) => {
-                    return ObjectKind::UnreadableDataset(format!(
-                        "its external file list does not resolve: {e}"
-                    ))
-                }
-            },
-            None => Vec::new(),
-        };
-        let virtual_mappings = match &layout {
-            Some(DataLayoutMessage::Virtual {
-                heap_address,
-                heap_index,
-                ..
-            }) if *heap_index != 0 => {
-                match Self::resolve_virtual_mappings(handle, ctx, *heap_address, *heap_index, name)
-                {
-                    Ok(list) => Some(list),
-                    Err(e) => {
-                        return ObjectKind::UnreadableDataset(format!(
-                            "its virtual dataset mapping list does not resolve: {e}"
-                        ))
-                    }
-                }
-            }
-            _ => None,
-        };
         // The attribute set is collected whole, or the object says it could
         // not be: a short list here would be a dataset reporting attributes
         // the file does not agree it has.
         let attributes = collect_object_attributes(handle, ctx, header);
         match (datatype, dataspace, layout) {
-            (Some(dt), Some(ds), Some(dl)) => ObjectKind::Dataset(Box::new(DatasetReadInfo {
-                name: name.to_string(),
-                object_header_address: addr,
-                datatype: dt,
-                dataspace: ds,
-                layout: dl,
-                filter_pipeline,
-                attributes,
-                fill_value,
-                fill_defined,
-                fill_write_time,
-                alloc_time,
-                external_files,
-                virtual_mappings,
-                // Both filled in by `resolve_virtual_extents` once the
-                // reader has the directory source names resolve against; a
-                // catalog on its own cannot open another file.
-                virtual_resolution: None,
-                virtual_stored_dims: None,
-            })),
+            (Some(dt), Some(ds), Some(dl)) => {
+                let messages = DatasetMessages {
+                    name: name.to_string(),
+                    object_header_address: addr,
+                    datatype: dt,
+                    dataspace: ds,
+                    layout: dl,
+                    filter_pipeline,
+                    fill: FillValueMessage {
+                        alloc_time,
+                        fill_write_time,
+                        fill_defined,
+                        fill_value,
+                    },
+                    external_file_list,
+                    attributes,
+                };
+                match Self::dataset_read_info(handle, ctx, messages) {
+                    Ok(info) => ObjectKind::Dataset(Box::new(info)),
+                    Err(why) => ObjectKind::UnreadableDataset(why),
+                }
+            }
             // The three messages are present and none of them reported an
             // error, so this is unreachable; report it as unreadable rather
             // than dropping the name on an invariant this function owns.
@@ -3830,6 +3888,72 @@ impl Hdf5Reader {
                     .into(),
             ),
         }
+    }
+
+    /// The error is why the dataset cannot be read.
+    fn dataset_read_info(
+        handle: &mut FileHandle,
+        ctx: &FormatContext,
+        messages: DatasetMessages,
+    ) -> Result<DatasetReadInfo, String> {
+        let DatasetMessages {
+            name,
+            object_header_address,
+            datatype,
+            dataspace,
+            layout,
+            filter_pipeline,
+            fill,
+            external_file_list,
+            attributes,
+        } = messages;
+        // The storage a dataset names outside its layout message. Both are
+        // resolved before the dataset is registered and both block it when
+        // they do not resolve, for the same reason the decode above does: a
+        // `Virtual` or external-file layout carries no address of its own, so
+        // a dropped mapping reads back as fill with no error at all.
+        let external_files = match external_file_list {
+            Some(efl) => Self::resolve_external_file_slots(handle, ctx, &efl)
+                .map_err(|e| format!("its external file list does not resolve: {e}"))?,
+            None => Vec::new(),
+        };
+        let virtual_mappings = match layout {
+            DataLayoutMessage::Virtual {
+                heap_address,
+                heap_index,
+                ..
+            } if heap_index != 0 => Some(
+                Self::resolve_virtual_mappings(handle, ctx, heap_address, heap_index, &name)
+                    .map_err(|e| {
+                        format!("its virtual dataset mapping list does not resolve: {e}")
+                    })?,
+            ),
+            _ => None,
+        };
+        Ok(DatasetReadInfo {
+            name,
+            object_header_address,
+            datatype,
+            dataspace,
+            layout,
+            filter_pipeline: filter_pipeline.filter(|p| !p.filters.is_empty()),
+            attributes,
+            fill_value: if fill.fill_defined == 2 {
+                fill.fill_value
+            } else {
+                None
+            },
+            fill_defined: fill.fill_defined,
+            fill_write_time: fill.fill_write_time,
+            alloc_time: fill.alloc_time,
+            external_files,
+            virtual_mappings,
+            // Both filled in by `resolve_virtual_extents` once the
+            // reader has the directory source names resolve against; a
+            // catalog on its own cannot open another file.
+            virtual_resolution: None,
+            virtual_stored_dims: None,
+        })
     }
 
     /// Every dataset in the file, by path (no leading `/`).
@@ -4935,6 +5059,9 @@ impl Hdf5Reader {
 
     /// Read a reference dataset's elements, resolved to the objects they name.
     pub fn read_references(&self, name: &str) -> IoResult<Vec<Reference>> {
+        if self.unstamped.datasets.contains(&self.canonical_path(name)) {
+            return Err(unstamped_error());
+        }
         let datatype = self
             .dataset_info(name)
             .ok_or_else(|| crate::io::IoError::NotFound(name.to_string()))?
@@ -5097,6 +5224,9 @@ impl Hdf5Reader {
                 "global heap object index {index} does not fit the 16-bit on-disk field"
             ))
         })?;
+        if self.unstamped.heap.contains(&(collection, idx)) {
+            return Err(unstamped_error());
+        }
         heaps[&collection].get_object(idx).ok_or_else(|| {
             crate::io::IoError::InvalidState(format!(
                 "global heap object {idx} not found in the collection at address {collection:#x}"
@@ -6789,6 +6919,19 @@ pub struct ObjectAttributes {
 }
 
 impl ObjectAttributes {
+    pub(crate) fn from_entries(
+        entries: Vec<AttributeEntry>,
+        creation_order: CreationOrder,
+        storage: AttributeStorage,
+    ) -> Self {
+        Self {
+            entries,
+            incomplete: None,
+            creation_order,
+            storage,
+        }
+    }
+
     /// Record an attribute this collector could name.
     fn push(&mut self, entry: AttributeEntry) {
         self.entries.push(entry);
@@ -6881,6 +7024,14 @@ impl ObjectAttributes {
         }
         Ok(ordered.into_iter().map(|e| e.name().to_string()).collect())
     }
+}
+
+fn unstamped_error() -> crate::io::IoError {
+    crate::io::IoError::InvalidState(
+        "this reference was written in the current write session, and the address \
+         of the object it names is written when the file is closed"
+            .into(),
+    )
 }
 
 /// The one wording for "this object's attributes are not all here".

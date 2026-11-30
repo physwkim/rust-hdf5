@@ -1046,7 +1046,8 @@ impl H5File {
         }
     }
 
-    /// Open an existing dataset by name (read mode).
+    /// Open an existing dataset by name. In write mode the handle both reads
+    /// and writes.
     ///
     /// Uses libhdf5's default dataset-access properties; name others with
     /// [`dataset_with`](Self::dataset_with).
@@ -1108,22 +1109,17 @@ impl H5File {
                     open,
                 ))
             }
-            H5FileInner::Writer(_) => Err(Hdf5Error::InvalidState(
-                "cannot open a dataset by name in write mode; use new_dataset() instead"
-                    .to_string(),
-            )),
+            H5FileInner::Writer(writer) => self.writer_dataset(writer, name, &access),
             H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".to_string())),
         }
     }
 
     /// Reopen an existing dataset by name in write mode.
     ///
-    /// [`dataset`](Self::dataset) only works in read mode; in write mode a
-    /// dataset is normally created via [`new_dataset`](Self::new_dataset).
-    /// This returns a write-mode handle to a dataset created earlier in the
-    /// same session, so you can attach attributes or append chunks to it
-    /// without keeping the original handle around — e.g. to flush cached
-    /// first/last values onto a dataset at file-close time.
+    /// The same handle [`dataset`](Self::dataset) returns in write mode, so
+    /// you can attach attributes or append chunks to it without keeping the
+    /// original handle around — e.g. to flush cached first/last values onto
+    /// a dataset at file-close time.
     ///
     /// # Errors
     ///
@@ -1163,20 +1159,27 @@ impl H5File {
         access.validate()?;
         let inner = borrow_inner(&self.inner);
         match &*inner {
-            H5FileInner::Writer(writer) => {
-                let index = writer.open_dataset_index(name)?;
-                let parts = writer.dataset_handle_parts(index, &access)?;
-                Ok(H5Dataset::new_writer(
-                    clone_inner(&self.inner),
-                    index,
-                    parts,
-                ))
-            }
+            H5FileInner::Writer(writer) => self.writer_dataset(writer, name, &access),
             H5FileInner::Reader(_) => Err(Hdf5Error::InvalidState(
                 "cannot open a dataset_writer in read mode; use dataset() instead".to_string(),
             )),
             H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".to_string())),
         }
+    }
+
+    fn writer_dataset(
+        &self,
+        writer: &crate::io::writer::Hdf5Writer,
+        name: &str,
+        access: &DatasetAccess,
+    ) -> Result<H5Dataset> {
+        let index = writer.open_dataset_index(name)?;
+        let parts = writer.dataset_handle_parts(index, access)?;
+        Ok(H5Dataset::new_writer(
+            clone_inner(&self.inner),
+            index,
+            parts,
+        ))
     }
 
     /// Return the names of all datasets in the root group.
@@ -2204,8 +2207,6 @@ mod integration_tests {
                 // original handle dropped here
             }
 
-            // Reopen by name; dataset() would error in write mode.
-            assert!(file.dataset("image").is_err());
             let ds = file.dataset_writer("image").unwrap();
             assert_eq!(ds.shape(), vec![8]);
             ds.new_attr::<i32>()

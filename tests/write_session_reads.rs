@@ -1,0 +1,554 @@
+//! Reads through a file open for writing see what the session has written,
+//! and the same values a reader of the closed file sees.
+
+use std::path::{Path, PathBuf};
+
+use rust_hdf5::{
+    ChunkIndex, H5Dataset, H5File, Hyperslab, RegularHyperslab, Selection, VarLenUnicode,
+};
+
+fn tmp_dir(tag: &str) -> PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "rust_hdf5_session_read_{tag}_{}_{n}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn block(start: usize, len: usize) -> Selection {
+    Selection::Hyperslab {
+        rank: 1,
+        form: Hyperslab::Regular(RegularHyperslab {
+            start: vec![start as u64],
+            stride: vec![len as u64],
+            count: vec![1],
+            block: vec![len as u64],
+        }),
+    }
+}
+
+fn seq(n: usize, base: i32) -> Vec<i32> {
+    (0..n as i32).map(|i| base + i).collect()
+}
+
+fn assert_closed_reads(path: &Path, live: &[(&str, Vec<i32>)]) {
+    let file = H5File::open(path).unwrap();
+    for (name, want) in live {
+        assert_eq!(
+            &file.dataset(name).unwrap().read_raw::<i32>().unwrap(),
+            want,
+            "{name} after close"
+        );
+    }
+}
+
+#[test]
+fn open_rw_reads_existing_data_and_its_own_writes() {
+    let dir = tmp_dir("rw");
+    let path = dir.join("f.h5");
+    {
+        let file = H5File::create(&path).unwrap();
+        file.new_dataset::<i32>()
+            .shape([8])
+            .create("contig")
+            .unwrap()
+            .write_raw(&seq(8, 0))
+            .unwrap();
+        let ds = file
+            .new_dataset::<i32>()
+            .shape([0])
+            .chunk(&[4])
+            .max_shape(&[None])
+            .create("grow")
+            .unwrap();
+        ds.append(&seq(6, 100)).unwrap();
+        file.close().unwrap();
+    }
+
+    let file = H5File::open_rw(&path).unwrap();
+    let contig = file.dataset("contig").unwrap();
+    let grow = file.dataset("grow").unwrap();
+    assert_eq!(contig.read_raw::<i32>().unwrap(), seq(8, 0));
+    assert_eq!(grow.read_raw::<i32>().unwrap(), seq(6, 100));
+    assert_eq!(
+        contig.datatype().unwrap(),
+        <i32 as rust_hdf5::H5Type>::hdf5_type()
+    );
+    assert_eq!(
+        grow.chunk_index().unwrap(),
+        Some(ChunkIndex::ExtensibleArray)
+    );
+
+    contig.write_slice(&[2], &[3], &[-1, -2, -3]).unwrap();
+    let contig_now = vec![0, 1, -1, -2, -3, 5, 6, 7];
+    assert_eq!(contig.read_raw::<i32>().unwrap(), contig_now);
+
+    grow.append(&seq(5, 106)).unwrap();
+    let grow_now = seq(11, 100);
+    assert_eq!(grow.read_raw::<i32>().unwrap(), grow_now);
+    assert_eq!(grow.read_slice::<i32>(&[5], &[3]).unwrap(), [105, 106, 107]);
+    assert_eq!(grow.max_shape().unwrap(), [None]);
+
+    drop((contig, grow));
+    file.close().unwrap();
+    assert_closed_reads(&path, &[("contig", contig_now), ("grow", grow_now)]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn every_chunk_index_reads_back_in_the_session() {
+    let dir = tmp_dir("index");
+    let path = dir.join("f.h5");
+    let file = H5File::create(&path).unwrap();
+    let make = |name: &str, shape: &[usize], chunk: &[usize], max: Option<&[Option<usize>]>| {
+        let mut b = file.new_dataset::<i32>().shape(shape).chunk(chunk);
+        if let Some(max) = max {
+            b = b.max_shape(max);
+        }
+        b.create(name).unwrap()
+    };
+    let earray = make("earray", &[0], &[4], Some(&[None]));
+    let farray = make("farray", &[16], &[4], None);
+    let btree2 = make("btree2", &[4, 4], &[2, 2], Some(&[None, None]));
+    let single = make("single", &[8], &[8], None);
+    let implicit = file
+        .new_dataset::<i32>()
+        .shape([16])
+        .chunk(&[4])
+        .fill_value(-7)
+        .early_allocation()
+        .create("implicit")
+        .unwrap();
+    #[cfg(feature = "deflate")]
+    let filtered = file
+        .new_dataset::<i32>()
+        .shape([0])
+        .chunk(&[4])
+        .max_shape(&[None])
+        .deflate(4)
+        .create("filtered")
+        .unwrap();
+    file.set_libver_latest(false).unwrap();
+    let btree1 = make("btree1", &[0], &[4], Some(&[None]));
+
+    let kinds: [(&H5Dataset, ChunkIndex); 6] = [
+        (&earray, ChunkIndex::ExtensibleArray),
+        (&farray, ChunkIndex::FixedArray),
+        (&btree2, ChunkIndex::BtreeV2),
+        (&single, ChunkIndex::SingleChunk),
+        (&implicit, ChunkIndex::Implicit),
+        (&btree1, ChunkIndex::BtreeV1),
+    ];
+    for (ds, kind) in kinds {
+        assert_eq!(ds.chunk_index().unwrap(), Some(kind));
+    }
+
+    earray.append(&seq(10, 0)).unwrap();
+    btree1.append(&seq(10, 50)).unwrap();
+    farray.write_raw(&seq(16, 200)).unwrap();
+    single.write_raw(&seq(8, 300)).unwrap();
+    btree2.write_raw(&seq(16, 400)).unwrap();
+    implicit.write_slice(&[4], &[4], &[1, 2, 3, 4]).unwrap();
+    #[cfg(feature = "deflate")]
+    filtered.append(&seq(10, 600)).unwrap();
+
+    assert_eq!(earray.read_raw::<i32>().unwrap(), seq(10, 0));
+    assert_eq!(btree1.read_raw::<i32>().unwrap(), seq(10, 50));
+    assert_eq!(farray.read_raw::<i32>().unwrap(), seq(16, 200));
+    assert_eq!(single.read_raw::<i32>().unwrap(), seq(8, 300));
+    assert_eq!(btree2.read_raw::<i32>().unwrap(), seq(16, 400));
+    let mut implicit_now = vec![-7; 16];
+    implicit_now[4..8].copy_from_slice(&[1, 2, 3, 4]);
+    assert_eq!(implicit.read_raw::<i32>().unwrap(), implicit_now);
+    #[cfg(feature = "deflate")]
+    assert_eq!(filtered.read_raw::<i32>().unwrap(), seq(10, 600));
+
+    // Grow past the extent the handles were created with, then rewrite
+    // across a chunk boundary.
+    earray.append(&seq(3, 10)).unwrap();
+    btree1.append(&seq(3, 60)).unwrap();
+    btree2.extend(&[6, 4]).unwrap();
+    btree2.write_slice(&[4, 0], &[2, 4], &seq(8, 416)).unwrap();
+    farray.write_slice(&[3], &[2], &[-1, -2]).unwrap();
+    #[cfg(feature = "deflate")]
+    filtered.write_slice(&[2], &[4], &[-1, -2, -3, -4]).unwrap();
+
+    let earray_now = seq(13, 0);
+    let btree1_now = seq(13, 50);
+    let btree2_now = seq(24, 400);
+    let mut farray_now = seq(16, 200);
+    farray_now[3..5].copy_from_slice(&[-1, -2]);
+    assert_eq!(earray.read_raw::<i32>().unwrap(), earray_now);
+    assert_eq!(btree1.read_raw::<i32>().unwrap(), btree1_now);
+    assert_eq!(btree2.read_raw::<i32>().unwrap(), btree2_now);
+    assert_eq!(
+        btree2.read_slice::<i32>(&[3, 1], &[2, 2]).unwrap(),
+        [413, 414, 417, 418]
+    );
+    assert_eq!(farray.read_raw::<i32>().unwrap(), farray_now);
+    #[cfg(feature = "deflate")]
+    let filtered_now = {
+        let mut v = seq(10, 600);
+        v[2..6].copy_from_slice(&[-1, -2, -3, -4]);
+        assert_eq!(filtered.read_raw::<i32>().unwrap(), v);
+        v
+    };
+
+    drop((earray, farray, btree2, single, implicit, btree1));
+    #[cfg(feature = "deflate")]
+    drop(filtered);
+    file.close().unwrap();
+    let mut closed = vec![
+        ("earray", earray_now),
+        ("btree1", btree1_now),
+        ("btree2", btree2_now),
+        ("farray", farray_now),
+        ("single", seq(8, 300)),
+        ("implicit", implicit_now),
+    ];
+    #[cfg(feature = "deflate")]
+    closed.push(("filtered", filtered_now));
+    assert_closed_reads(&path, &closed);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn compact_contiguous_and_external_read_back_in_the_session() {
+    let dir = tmp_dir("layouts");
+    let path = dir.join("f.h5");
+    let file = H5File::create(&path).unwrap();
+    let compact = file
+        .new_dataset::<i32>()
+        .shape([6])
+        .compact()
+        .create("compact")
+        .unwrap();
+    let contig = file
+        .new_dataset::<i32>()
+        .shape([6])
+        .create("contig")
+        .unwrap();
+    let external = file
+        .new_dataset::<i32>()
+        .shape([6])
+        .external(&[("raw.bin", 0, 24)])
+        .efile_prefix(dir.display().to_string())
+        .create("external")
+        .unwrap();
+    compact.write_raw(&seq(6, 0)).unwrap();
+    contig.write_raw(&seq(6, 10)).unwrap();
+    external.write_raw(&seq(6, 20)).unwrap();
+
+    assert_eq!(compact.read_raw::<i32>().unwrap(), seq(6, 0));
+    assert_eq!(contig.read_raw::<i32>().unwrap(), seq(6, 10));
+    assert_eq!(external.read_raw::<i32>().unwrap(), seq(6, 20));
+    assert_eq!(
+        external.read_slice::<i32>(&[2], &[3]).unwrap(),
+        [22, 23, 24]
+    );
+
+    let compact_now = vec![0, -1, -2, 3, 4, 5];
+    compact.write_raw(&compact_now).unwrap();
+    assert_eq!(compact.read_raw::<i32>().unwrap(), compact_now);
+
+    drop((compact, contig, external));
+    file.close().unwrap();
+    assert_closed_reads(&path, &[("compact", compact_now), ("contig", seq(6, 10))]);
+    let file = H5File::open(&path).unwrap();
+    let access = rust_hdf5::DatasetAccess::new().efile_prefix(dir.display().to_string());
+    assert_eq!(
+        file.dataset_with("external", access)
+            .unwrap()
+            .read_raw::<i32>()
+            .unwrap(),
+        seq(6, 20)
+    );
+    drop(file);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn virtual_datasets_read_their_sources_in_the_session() {
+    let dir = tmp_dir("vds");
+    {
+        let src = H5File::create(dir.join("src.h5")).unwrap();
+        src.new_dataset::<i32>()
+            .shape([4])
+            .create("data")
+            .unwrap()
+            .write_raw(&seq(4, 100))
+            .unwrap();
+        src.close().unwrap();
+    }
+    let path = dir.join("main.h5");
+    let file = H5File::create(&path).unwrap();
+    let local = file
+        .new_dataset::<i32>()
+        .shape([4])
+        .chunk(&[2])
+        .create("local")
+        .unwrap();
+    local.write_raw(&seq(4, 0)).unwrap();
+    let vds = file
+        .new_dataset::<i32>()
+        .shape([8])
+        .virtual_mapping(block(0, 4), ".", "local", Selection::All)
+        .virtual_mapping(block(4, 4), "src.h5", "data", Selection::All)
+        .create("v")
+        .unwrap();
+
+    let mut want = seq(4, 0);
+    want.extend(seq(4, 100));
+    assert_eq!(vds.read_raw::<i32>().unwrap(), want);
+
+    local.write_slice(&[1], &[2], &[-1, -2]).unwrap();
+    want[1..3].copy_from_slice(&[-1, -2]);
+    assert_eq!(vds.read_raw::<i32>().unwrap(), want);
+    assert_eq!(
+        vds.read_slice::<i32>(&[2], &[4]).unwrap(),
+        [-2, 3, 100, 101]
+    );
+
+    drop((local, vds));
+    file.close().unwrap();
+    assert_closed_reads(&path, &[("v", want)]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn strings_and_attributes_read_back_in_the_session() {
+    let dir = tmp_dir("strings");
+    let path = dir.join("f.h5");
+    {
+        let file = H5File::create(&path).unwrap();
+        let ds = file
+            .write_vlen_strings("names", &["a", "bb", "ccc"])
+            .unwrap();
+        assert_eq!(ds.read_vlen_strings().unwrap(), ["a", "bb", "ccc"]);
+        assert_eq!(ds.read_strings().unwrap(), ["a", "bb", "ccc"]);
+
+        ds.new_attr::<VarLenUnicode>()
+            .shape(())
+            .create("note")
+            .unwrap()
+            .write_string("first")
+            .unwrap();
+        ds.new_attr::<f64>()
+            .shape(())
+            .create("scale")
+            .unwrap()
+            .write_numeric(&2.5)
+            .unwrap();
+        assert_eq!(ds.attr("note").unwrap().read_string().unwrap(), "first");
+        assert_eq!(
+            ds.attr("scale").unwrap().read_numeric::<f64>().unwrap(),
+            2.5
+        );
+        let mut names = ds.attr_names().unwrap();
+        names.sort();
+        assert_eq!(names, ["note", "scale"]);
+        file.close().unwrap();
+    }
+
+    let file = H5File::open_rw(&path).unwrap();
+    let ds = file.dataset("names").unwrap();
+    assert_eq!(ds.attr("note").unwrap().read_string().unwrap(), "first");
+    ds.new_attr::<VarLenUnicode>()
+        .shape(())
+        .create("later")
+        .unwrap()
+        .write_string("second")
+        .unwrap();
+    assert_eq!(ds.attr("later").unwrap().read_string().unwrap(), "second");
+    assert_eq!(ds.read_vlen_strings().unwrap(), ["a", "bb", "ccc"]);
+    drop(ds);
+    file.close().unwrap();
+
+    let file = H5File::open(&path).unwrap();
+    let ds = file.dataset("names").unwrap();
+    assert_eq!(ds.attr("later").unwrap().read_string().unwrap(), "second");
+    drop((ds, file));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A reference value is readable once its target's address is in the file:
+/// written by an earlier session, or an attribute naming an object whose
+/// header is on disk. A dataset's reference elements are stamped only at
+/// close, so this session's own refuse until then.
+#[test]
+fn references_resolve_only_once_their_addresses_are_on_disk() {
+    let dir = tmp_dir("refs");
+    let path = dir.join("f.h5");
+    {
+        let file = H5File::create(&path).unwrap();
+        let target = file
+            .new_dataset::<i32>()
+            .shape([2])
+            .create("target")
+            .unwrap();
+        let refs = file
+            .new_dataset::<u64>()
+            .object_references()
+            .shape([1])
+            .create("refs")
+            .unwrap();
+        refs.write_object_references(&["/target"]).unwrap();
+        assert!(refs.read_references().is_err());
+        target
+            .new_attr::<u64>()
+            .shape(())
+            .create("self")
+            .unwrap()
+            .write_object_references(&["/target"])
+            .unwrap();
+        assert!(target
+            .attr("self")
+            .and_then(|a| a.read_references())
+            .is_err());
+        file.close().unwrap();
+    }
+
+    let file = H5File::open_rw(&path).unwrap();
+    let refs = file.dataset("refs").unwrap();
+    let target = file.dataset("target").unwrap();
+    assert_eq!(refs.read_references().unwrap()[0].path(), Some("/target"));
+    assert_eq!(
+        target.attr("self").unwrap().read_references().unwrap()[0].path(),
+        Some("/target")
+    );
+
+    let fresh = file
+        .new_dataset::<i32>()
+        .shape([2])
+        .create("fresh")
+        .unwrap();
+    let on_disk = file
+        .new_dataset::<i32>()
+        .shape([1])
+        .create("holder")
+        .unwrap();
+    on_disk
+        .new_attr::<u64>()
+        .shape(())
+        .create("old")
+        .unwrap()
+        .write_object_references(&["/target"])
+        .unwrap();
+    on_disk
+        .new_attr::<u64>()
+        .shape(())
+        .create("new")
+        .unwrap()
+        .write_object_references(&["/fresh"])
+        .unwrap();
+    assert_eq!(
+        on_disk.attr("old").unwrap().read_references().unwrap()[0].path(),
+        Some("/target")
+    );
+    assert!(on_disk
+        .attr("new")
+        .and_then(|a| a.read_references())
+        .is_err());
+    let refs2 = file
+        .new_dataset::<u64>()
+        .object_references()
+        .shape([1])
+        .create("refs2")
+        .unwrap();
+    refs2.write_object_references(&["/target"]).unwrap();
+    assert!(refs2.read_references().is_err());
+    assert_eq!(refs.read_references().unwrap()[0].path(), Some("/target"));
+
+    drop((refs, target, fresh, on_disk, refs2));
+    file.close().unwrap();
+    let file = H5File::open(&path).unwrap();
+    assert_eq!(
+        file.dataset("holder")
+            .unwrap()
+            .attr("new")
+            .unwrap()
+            .read_references()
+            .unwrap()[0]
+            .path(),
+        Some("/fresh")
+    );
+    assert_eq!(
+        file.dataset("refs2").unwrap().read_references().unwrap()[0].path(),
+        Some("/target")
+    );
+    drop(file);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_reopened_null_dataset_is_null() {
+    let dir = tmp_dir("null");
+    let path = dir.join("f.h5");
+    {
+        let file = H5File::create(&path).unwrap();
+        file.new_dataset::<i32>().null().create("n").unwrap();
+        file.close().unwrap();
+    }
+    let file = H5File::open_rw(&path).unwrap();
+    let ds = file.dataset("n").unwrap();
+    assert!(ds.is_null());
+    assert_eq!(ds.total_elements(), 0);
+    drop((ds, file));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// One thread appends while others read the same dataset and another one: a
+/// read sees a whole number of appends, each in order, never a torn one.
+#[cfg(feature = "threadsafe")]
+#[test]
+fn reads_alongside_appends_see_whole_appends() {
+    const BATCH: usize = 64;
+    const BATCHES: usize = 200;
+    let dir = tmp_dir("concurrent");
+    let path = dir.join("f.h5");
+    let file = H5File::create(&path).unwrap();
+    let grow = file
+        .new_dataset::<i32>()
+        .shape([0])
+        .chunk(&[100])
+        .max_shape(&[None])
+        .create("grow")
+        .unwrap();
+    let fixed = file
+        .new_dataset::<i32>()
+        .shape([1000])
+        .chunk(&[100])
+        .create("fixed")
+        .unwrap();
+    fixed.write_raw(&seq(1000, 5000)).unwrap();
+
+    std::thread::scope(|s| {
+        s.spawn(|| {
+            for b in 0..BATCHES {
+                grow.append(&seq(BATCH, (b * BATCH) as i32)).unwrap();
+            }
+        });
+        for _ in 0..4 {
+            s.spawn(|| {
+                let mut last = 0;
+                while last < BATCH * BATCHES {
+                    let got = grow.read_raw::<i32>().unwrap();
+                    assert_eq!(got.len() % BATCH, 0, "torn append");
+                    assert!(got.len() >= last, "extent went backwards");
+                    assert!(got.iter().enumerate().all(|(i, &x)| x == i as i32));
+                    last = got.len();
+                    assert_eq!(fixed.read_raw::<i32>().unwrap(), seq(1000, 5000));
+                }
+            });
+        }
+    });
+
+    drop((grow, fixed));
+    file.close().unwrap();
+    assert_closed_reads(&path, &[("grow", seq(BATCH * BATCHES, 0))]);
+    std::fs::remove_dir_all(&dir).ok();
+}

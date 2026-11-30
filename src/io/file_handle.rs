@@ -582,9 +582,23 @@ impl FileHandle {
         }
     }
 
+    /// Holds no lock of its own (this handle's outlives it) and reads by
+    /// `pread`, never a map, since the file keeps growing.
+    pub(crate) fn read_only_view(&self) -> std::io::Result<Self> {
+        self.flush()?;
+        let mut view = Self::new(self.file.try_clone()?, false, self.lock_policy, false);
+        view.base = self.base;
+        view.read_attempts = self.read_attempts;
+        Ok(view)
+    }
+
+    pub(crate) fn lock_policy(&self) -> FileLocking {
+        self.lock_policy
+    }
+
     /// Wrap a file opened read-only. The only constructor that can install a
-    /// map, and the only one that hands `new` a `writable` of `false` — which
-    /// is what makes `Mapped` imply read-only (see [`ReadSource`]).
+    /// map — which is what makes `Mapped` imply read-only (see
+    /// [`ReadSource`]).
     fn new_read_only(file: File, lock_policy: FileLocking, lock_held: bool) -> Self {
         let source = ReadSource::for_read_only(&file, lock_held);
         let mut handle = Self::new(file, false, lock_policy, lock_held);

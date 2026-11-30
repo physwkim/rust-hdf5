@@ -494,6 +494,14 @@ impl AttributeEntry {
         })
     }
 
+    /// `raw` is what a header rewrite puts back.
+    pub(crate) fn unreadable(name: String, raw: Vec<u8>, reason: String) -> Self {
+        Self {
+            body: AttributeBody::Unreadable { name, raw, reason },
+            creation_index: None,
+        }
+    }
+
     /// This entry with `creation_index` attached.
     pub fn with_creation_index(mut self, creation_index: Option<u16>) -> Self {
         self.creation_index = creation_index;

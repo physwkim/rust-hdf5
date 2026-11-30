@@ -22,6 +22,7 @@ use crate::format::messages::attribute::AttributeMessage;
 use crate::format::messages::datatype::DatatypeMessage;
 use crate::format::reference::Reference;
 
+use crate::dataset::DatasetAccess;
 use crate::error::{Hdf5Error, Result};
 use crate::file::{borrow_inner, borrow_inner_mut, clone_inner, H5FileInner, SharedInner};
 use crate::types::VarLenUnicode;
@@ -72,6 +73,17 @@ impl H5Attribute {
             name: attr_msg.name.clone(),
             write_dims: Vec::new(),
             read_attr: Some(attr_msg),
+        }
+    }
+
+    pub(crate) fn new_live(
+        file_inner: SharedInner,
+        ds_index: usize,
+        attr_msg: AttributeMessage,
+    ) -> Self {
+        Self {
+            ds_index,
+            ..Self::new_reader(file_inner, attr_msg)
         }
     }
 
@@ -358,7 +370,12 @@ impl H5Attribute {
         let inner = borrow_inner(&self.file_inner);
         match &*inner {
             H5FileInner::Reader(reader) => Ok(reader.attr_string_value(attr)?),
-            _ => {
+            H5FileInner::Writer(writer) => {
+                writer.read_live(self.ds_index, &DatasetAccess::new(), |reader, _| {
+                    Ok(reader.attr_string_value(attr)?)
+                })
+            }
+            H5FileInner::Closed => {
                 // No reader available, so a variable-length value cannot be
                 // resolved through the heap — but a fixed-length one is right
                 // here, and its padding rule is read the same way it is on the
@@ -419,11 +436,12 @@ impl H5Attribute {
         let inner = borrow_inner(&self.file_inner);
         match &*inner {
             H5FileInner::Reader(reader) => Ok(reader.attr_references(attr)?),
-            // References name file addresses, so resolving them needs the
-            // reader's view of the file.
-            _ => Err(Hdf5Error::InvalidState(
-                "cannot read references from an attribute in write mode".into(),
-            )),
+            H5FileInner::Writer(writer) => {
+                writer.read_live(self.ds_index, &DatasetAccess::new(), |reader, _| {
+                    Ok(reader.attr_references(attr)?)
+                })
+            }
+            H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".into())),
         }
     }
 

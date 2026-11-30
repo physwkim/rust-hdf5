@@ -71,9 +71,11 @@ use crate::format::superblock::*;
 use crate::format::{FormatContext, LibverBound, ObjectFormat, UNDEF_ADDR};
 
 use crate::format::selection::check_hyperslab;
+use crate::format::storage_kind::AttributeStorage;
 use crate::io::allocator::{FileAllocator, FreeBlock};
 use crate::io::file_handle::FileHandle;
 use crate::io::hyperslab::{for_each_contiguous_run, for_each_dual_run};
+use crate::io::reader::{DatasetMessages, Hdf5Reader, LiveFile, ObjectAttributes, Unstamped};
 use crate::io::symbol_table_io::{free_stab, write_stab, Stab, StabExtents, StabLink, StabTarget};
 use crate::io::{FileMeta, IoResult};
 
@@ -530,8 +532,10 @@ pub(crate) struct DatasetCell {
     /// in every test run rather than deadlocking only under `threadsafe`.
     ///
     /// Lock order: `create_lock → op → registry spine → metadata slot`. An
-    /// op lock is never held across another dataset's op lock, and no
-    /// op-lock holder takes `create_lock`, so the order is acyclic.
+    /// op lock is never held across another dataset's op lock, except by
+    /// [`Hdf5Writer::read_live`], which takes several in index order and
+    /// waits on no lock a writer holds while it has them; no op-lock holder
+    /// takes `create_lock`, so the order is acyclic.
     pub(crate) op: Slot<()>,
     info: Slot<DatasetInfo>,
 }
@@ -729,6 +733,8 @@ pub(crate) struct DatasetHandleParts {
     pub(crate) chunk_index: Option<ChunkIndexKind>,
     /// Keeps this open alive; see [`Hdf5Writer::bind_efile_prefix`].
     pub(crate) open: Option<crate::io::reader::DatasetOpenToken>,
+    pub(crate) access: DatasetAccess,
+    pub(crate) is_null: bool,
 }
 
 impl ContiguousTarget {
@@ -1135,6 +1141,132 @@ impl DatasetInfo {
                 .as_ref()
                 .is_some_and(|s| s.chunks_written > 0)
             || self.extent_dirty
+    }
+
+    pub(crate) fn fill_value_message(&self) -> FillValueMessage {
+        // `H5P__init_def_layout` gives each storage class its own default
+        // allocation time: incremental for chunked and for virtual (whose
+        // source datasets are allocated as they are written), early for
+        // compact (the space is the header, so it exists as soon as the
+        // dataset does), late for contiguous. An implicitly indexed dataset is
+        // the one chunked exception, and not by default but by definition:
+        // early allocation is a *condition* of that index
+        // (`H5D__layout_set_latest_indexing`), so a header claiming
+        // incremental would describe a file libhdf5 would never have chosen
+        // this index for. A single-chunk dataset can go either way — unlike
+        // Implicit, early allocation is not one of its selection conditions
+        // — so its `early_alloc` flag (set only for an unfiltered dataset
+        // created that way) is what this checks instead.
+        let alloc_time = if self.compact.is_some()
+            || self.implicit.is_some()
+            || self.single_chunk.as_ref().is_some_and(|s| s.early_alloc)
+        {
+            1 // early
+        } else if self.is_chunked() || self.virtual_storage.is_some() {
+            3 // incremental
+        } else {
+            2 // late
+        };
+        // `H5D__update_oh_info` (H5Dint.c:927-943): a variable-length
+        // datatype with no explicit fill value forces ALLOC regardless of
+        // the declared policy — its heap-reference encoding has no safe
+        // all-zero "no fill" representation, so libhdf5 always writes the
+        // (empty) fill value at allocation for such a dataset. `IFSET` is
+        // the only declared policy this touches: an explicit `ALLOC` is
+        // already what it forces, and upstream rejects `NEVER` for a
+        // VL-typed dataset at `H5Dcreate` outright — this crate's
+        // VL-typed datasets have no builder path to declare `NEVER` in the
+        // first place, so that branch cannot be reached here.
+        let is_vlen = matches!(
+            self.datatype,
+            DatatypeMessage::VarLenString { .. } | DatatypeMessage::VarLenSequence { .. }
+        );
+        let fill_write_time =
+            if is_vlen && self.fill_value.is_none() && self.fill_time == FILL_TIME_IFSET {
+                FILL_TIME_ALLOC
+            } else {
+                self.fill_time
+            };
+        // No fill value of the dataset's own is `fill_defined = 1`, the
+        // implicit default zero fill — under the same per-layout-class
+        // `alloc_time` (`H5P__set_layout`, H5Pdcpl.c:1864-1877), not
+        // `FillValueMessage::default()`'s hardcoded LATE: that was wrong for a
+        // compact (EARLY) or virtual (INCR) dataset with no fill value, only
+        // coincidentally right for contiguous.
+        FillValueMessage {
+            alloc_time,
+            fill_write_time,
+            fill_defined: if self.fill_value.is_some() { 2 } else { 1 },
+            fill_value: self.fill_value.clone(),
+        }
+    }
+
+    pub(crate) fn layout_message(&self) -> DataLayoutMessage {
+        let layout_dims = |chunk_dims: &[u64]| {
+            let mut dims = chunk_dims.to_vec();
+            dims.push(self.datatype.element_size() as u64);
+            dims
+        };
+        if let Some(ref chunked) = self.chunked {
+            DataLayoutMessage::chunked_v4_earray(
+                self.layout_version,
+                layout_dims(&chunked.chunk_dims),
+                chunked.earray_params.clone(),
+                chunked.ea_header_addr,
+            )
+        } else if let Some(ref fa) = self.fixed_array {
+            DataLayoutMessage::chunked_v4_farray(
+                self.layout_version,
+                layout_dims(&fa.chunk_dims),
+                FixedArrayParams::default_params(),
+                fa.fa_header_addr,
+            )
+        } else if let Some(ref bt2) = self.btree_v2 {
+            DataLayoutMessage::chunked_v4_btree_v2(
+                self.layout_version,
+                layout_dims(&bt2.chunk_dims),
+                crate::format::messages::data_layout::Bt2Params {
+                    node_size: bt2.index.node_size,
+                    split_percent: bt2.index.split_percent,
+                    merge_percent: bt2.index.merge_percent,
+                },
+                bt2.bt2_header_addr,
+            )
+        } else if let Some(ref imp) = self.implicit {
+            DataLayoutMessage::chunked_v4_implicit(
+                self.layout_version,
+                layout_dims(&imp.chunk_dims),
+                imp.data_addr,
+            )
+        } else if let Some(ref sc) = self.single_chunk {
+            let dims = layout_dims(&sc.chunk_dims);
+            if self.filter_pipeline.is_some() {
+                DataLayoutMessage::chunked_v4_single_filtered(
+                    dims,
+                    sc.data_addr,
+                    sc.nbytes,
+                    sc.filter_mask,
+                )
+            } else {
+                DataLayoutMessage::chunked_v4_single(dims, sc.data_addr)
+            }
+        } else if let Some(ref bt1) = self.btree_v1 {
+            // The classic index: a version-3 layout message carrying the
+            // address of the tree's root node, which is undefined until a
+            // chunk is written.
+            DataLayoutMessage::chunked_v3_btree_v1(layout_dims(&bt1.chunk_dims), bt1.root_addr)
+        } else if let Some(ref image) = self.compact {
+            DataLayoutMessage::compact(image.clone())
+        } else if let Some(ref virt) = self.virtual_storage {
+            // Version 4 always: the virtual layout class did not exist before
+            // it, so the default virtual layout is created at version 4 and
+            // `H5Pset_virtual` raises any lower one to it (H5Pdcpl.c),
+            // whatever the file's library-version bounds say — which is why a
+            // v0-superblock file can still hold one.
+            DataLayoutMessage::virtual_layout(4, virt.heap_addr, virt.heap_index)
+        } else {
+            DataLayoutMessage::contiguous(self.data_addr, self.data_size)
+        }
     }
 
     /// Whether a reopened dataset's on-disk object header no longer describes
@@ -4129,6 +4261,7 @@ pub struct Hdf5Writer {
     /// at open time rather than reading the process's current directory per
     /// write is what makes that hold.
     source_dir: PathBuf,
+    path: PathBuf,
 }
 
 /// A file's shared object header messages, from creation to the table on disk.
@@ -4692,6 +4825,13 @@ pub(crate) struct AttributeReferenceValue {
     stride: usize,
 }
 
+#[derive(Clone, Copy)]
+enum ReferenceAddresses {
+    /// Zero for an object this finalize has not assigned one yet.
+    Assigned,
+    Written,
+}
+
 /// The attribute naming the scales attached to each axis of a dataset.
 pub(crate) const DIMENSION_LIST: &str = "DIMENSION_LIST";
 /// The attribute naming every (dataset, axis) a dimension scale is attached to.
@@ -5110,6 +5250,7 @@ impl Hdf5Writer {
             sohm: (!shared_messages.specs().is_empty())
                 .then(|| Box::new(SohmState::new(shared_messages.specs().to_vec(), Vec::new()))),
             source_dir: source_dir_of(path)?,
+            path: path.to_path_buf(),
         })
     }
 
@@ -6490,6 +6631,7 @@ impl Hdf5Writer {
             // over them from the whole message set.
             sohm,
             source_dir: source_dir_of(path)?,
+            path: path.to_path_buf(),
         };
         // The link graph is complete only now, so this is the first point the
         // count each on-disk header was written with can be read off it: in a
@@ -6556,6 +6698,8 @@ impl Hdf5Writer {
             element_size: g.datatype.element_size() as usize,
             chunk_index: g.chunk_index_kind(),
             open,
+            access: access.clone(),
+            is_null: g.dataspace.is_null(),
         })
     }
 
@@ -8433,6 +8577,16 @@ impl Hdf5Writer {
         })
     }
 
+    /// `None` for an object created this session: its header is written at
+    /// close.
+    fn written_header_address(&self, path: &str) -> IoResult<Option<u64>> {
+        Ok(match self.object_reference_target(path)? {
+            Some(HardLinkTarget::Dataset(i)) => self.ds(i).lock().obj_header_written_addr,
+            Some(HardLinkTarget::Group(i)) => self.grp(i).lock().obj_header_written_addr,
+            None => self.superseded_root_header.first().map(|&(addr, _)| addr),
+        })
+    }
+
     /// `scope`'s attributes as this finalize will write them: the stored set,
     /// with every object-reference attribute's value said in the object header
     /// addresses assigned so far.
@@ -8451,6 +8605,20 @@ impl Hdf5Writer {
     /// replacement instead of reaching it (see
     /// [`forget_attribute_reference`](Self::forget_attribute_reference)).
     fn object_attributes(&self, scope: AttrScope) -> IoResult<Vec<AttributeEntry>> {
+        self.stamped_attributes(scope, ReferenceAddresses::Assigned)
+    }
+
+    /// A reference attribute naming an object with no header on disk yet is
+    /// unreadable: its zeros would read as a null reference.
+    fn live_attributes(&self, scope: AttrScope) -> IoResult<Vec<AttributeEntry>> {
+        self.stamped_attributes(scope, ReferenceAddresses::Written)
+    }
+
+    fn stamped_attributes(
+        &self,
+        scope: AttrScope,
+        addresses: ReferenceAddresses,
+    ) -> IoResult<Vec<AttributeEntry>> {
         let mut attrs = match scope {
             AttrScope::Root => self.root_attributes.lock().clone(),
             AttrScope::Group(gi) => self.grp(gi).lock().attributes.clone(),
@@ -8473,6 +8641,7 @@ impl Hdf5Writer {
                 continue;
             };
             let mut msg = msg.clone();
+            let mut unwritten = None;
             for (i, target) in targets.iter().enumerate() {
                 let at = i * stride;
                 let held = msg.data.len();
@@ -8481,11 +8650,32 @@ impl Hdf5Writer {
                         "attribute '{name}' holds {held} bytes, too few for reference {i} at {at}"
                     ))
                 })?;
-                slot.copy_from_slice(
-                    &self.object_reference_address(target)?.to_le_bytes()[..width],
-                );
+                let address = match addresses {
+                    ReferenceAddresses::Assigned => self.object_reference_address(target)?,
+                    ReferenceAddresses::Written => match self.written_header_address(target)? {
+                        Some(address) => address,
+                        None => {
+                            unwritten = Some(target);
+                            break;
+                        }
+                    },
+                };
+                slot.copy_from_slice(&address.to_le_bytes()[..width]);
             }
-            attrs[pos] = AttributeEntry::from(msg).with_creation_index(attrs[pos].creation_index());
+            let creation_index = attrs[pos].creation_index();
+            let entry = AttributeEntry::from(msg);
+            attrs[pos] = match unwritten {
+                None => entry,
+                Some(target) => AttributeEntry::unreadable(
+                    name,
+                    self.encode_attribute(&entry),
+                    format!(
+                        "it holds a reference to {target}, an object this write session \
+                         created, whose address is written when the file is closed"
+                    ),
+                ),
+            }
+            .with_creation_index(creation_index);
         }
         Ok(attrs)
     }
@@ -17012,6 +17202,181 @@ impl Hdf5Writer {
         Ok(())
     }
 
+    /// Writes only the members' buffered appends and chunk indexes; object
+    /// headers stay unwritten until close. Each member's op lock and the heap
+    /// lock are held across `read`: a write can move the index blocks it walks
+    /// and a heap insert rewrites its collection in place.
+    pub(crate) fn read_live<R, E: From<crate::io::IoError>>(
+        &self,
+        index: usize,
+        access: &DatasetAccess,
+        read: impl FnOnce(&Hdf5Reader, &str) -> Result<R, E>,
+    ) -> Result<R, E> {
+        let same_file = self
+            .ds(index)
+            .lock()
+            .virtual_storage
+            .as_ref()
+            .is_some_and(|v| v.mappings.iter().any(|m| m.source_file_name == "."));
+        let members: Vec<usize> = if same_file {
+            (0..self.dataset_count()).collect()
+        } else {
+            vec![index]
+        };
+        let cells: Vec<DatasetRef> = members.iter().map(|&i| self.ds(i)).collect();
+        let _ops: Vec<_> = cells.iter().map(|cell| cell.op.lock()).collect();
+
+        let mut datasets = Vec::with_capacity(members.len());
+        for &i in &members {
+            if self.ds(i).lock().deleted {
+                continue;
+            }
+            self.flush_append_buffer(i)?;
+            if self.ds(i).lock().storage_dirty() {
+                self.flush_dataset_synced(i, false)?;
+            }
+            datasets.push(self.live_dataset_messages(i)?);
+        }
+        let name = {
+            let ds = self.ds(index);
+            let m = ds.lock();
+            if m.deleted {
+                return Err(crate::io::IoError::NotFound(m.name.clone()).into());
+            }
+            m.name.clone()
+        };
+
+        let file = LiveFile {
+            path: self.path.clone(),
+            source_dir: self.source_dir.clone(),
+            locking: self.handle.lock_policy(),
+            meta: self.stab_meta(),
+            superblock_version: self.superblock_version_for(0),
+            object_paths: self.written_object_paths(),
+            unstamped: self.unstamped_references(),
+        };
+        let view = self
+            .handle
+            .read_only_view()
+            .map_err(crate::io::IoError::from)?;
+        let (reader, _open) = Hdf5Reader::live_view(view, file, datasets, &name, access)?;
+        let _heap = self.cwfs.lock();
+        read(&reader, &name)
+    }
+
+    /// Each message goes through its header encoding and back, so a read here
+    /// sees what a reader of the closed file will.
+    fn live_dataset_messages(&self, index: usize) -> IoResult<DatasetMessages> {
+        let attributes = self.live_attributes(AttrScope::Dataset(index))?;
+        let ds = self.ds(index);
+        let m = ds.lock();
+        let format = m.read_format.unwrap_or_else(|| self.message_format());
+        let own = |what: &str, e: crate::format::FormatError| {
+            crate::io::IoError::InvalidState(format!(
+                "dataset {:?}: its own {what} message does not decode: {e}",
+                m.name
+            ))
+        };
+        let (dataspace, _) =
+            DataspaceMessage::decode(&m.dataspace.encode_for(&self.ctx, format), &self.ctx)
+                .map_err(|e| own("dataspace", e))?;
+        let (layout, _) =
+            DataLayoutMessage::decode(&m.layout_message().encode(&self.ctx), &self.ctx)
+                .map_err(|e| own("data layout", e))?;
+        let (fill, _) = FillValueMessage::decode(&m.fill_value_message().encode_for(format))
+            .map_err(|e| own("fill value", e))?;
+        let filter_pipeline = match m.filter_pipeline.as_ref() {
+            Some(p) if !p.filters.is_empty() => Some(
+                FilterPipeline::decode(&p.encode_for(format))
+                    .map_err(|e| own("filter pipeline", e))?
+                    .0,
+            ),
+            _ => None,
+        };
+        let external_file_list = match m.external.as_ref() {
+            Some(ext) => Some(
+                ExternalFileListMessage::decode(&ext.message().encode(&self.ctx), &self.ctx)
+                    .map_err(|e| own("external file list", e))?
+                    .0,
+            ),
+            None => None,
+        };
+        let track = m.track_attr_order;
+        let messages = DatasetMessages {
+            name: m.name.clone(),
+            object_header_address: m.obj_header_written_addr.unwrap_or(UNDEF_ADDR),
+            datatype: m.datatype.clone(),
+            dataspace,
+            layout,
+            filter_pipeline,
+            fill,
+            external_file_list,
+            attributes: ObjectAttributes::default(),
+        };
+        drop(m);
+        let header = self.header_format(TrackOrder {
+            links: CreationOrder::default(),
+            attrs: track,
+        });
+        let storage = if self.attributes_need_dense(&attributes, header) {
+            AttributeStorage::Dense
+        } else {
+            AttributeStorage::Compact
+        };
+        Ok(DatasetMessages {
+            attributes: ObjectAttributes::from_entries(
+                attributes,
+                self.header_attr_order(track),
+                storage,
+            ),
+            ..messages
+        })
+    }
+
+    fn written_object_paths(&self) -> HashMap<u64, String> {
+        let mut paths = HashMap::new();
+        if let Some(&(root, _)) = self.superseded_root_header.first() {
+            paths.insert(root, "/".to_string());
+        }
+        for grp in self.group_refs() {
+            let g = grp.lock();
+            if let (false, Some(addr)) = (g.deleted, g.obj_header_written_addr) {
+                paths
+                    .entry(addr)
+                    .or_insert_with(|| format!("/{}", g.name.trim_start_matches('/')));
+            }
+        }
+        for ds in self.dataset_refs() {
+            let m = ds.lock();
+            if let (false, Some(addr)) = (m.deleted, m.obj_header_written_addr) {
+                paths.entry(addr).or_insert_with(|| format!("/{}", m.name));
+            }
+        }
+        paths
+    }
+
+    fn unstamped_references(&self) -> Unstamped {
+        let holders: std::collections::BTreeSet<usize> = self
+            .pending_object_references
+            .lock()
+            .iter()
+            .map(|r| r.dataset)
+            .collect();
+        let heap = self
+            .pending_heap_references
+            .lock()
+            .iter()
+            .map(|r| (r.collection, r.index))
+            .collect();
+        Unstamped {
+            datasets: holders
+                .into_iter()
+                .map(|i| self.ds(i).lock().name.clone())
+                .collect(),
+            heap,
+        }
+    }
+
     /// Finalize and close the file.
     ///
     /// Writes the dataset object headers, root group object header, and
@@ -17769,73 +18134,8 @@ impl Hdf5Writer {
         }
 
         // Fill Value message (type 0x05)
-        let is_chunked = m.is_chunked();
-        // `H5P__init_def_layout` gives each storage class its own default
-        // allocation time: incremental for chunked and for virtual (whose
-        // source datasets are allocated as they are written), early for
-        // compact (the space is the header, so it exists as soon as the
-        // dataset does), late for contiguous. An implicitly indexed dataset is
-        // the one chunked exception, and not by default but by definition:
-        // early allocation is a *condition* of that index
-        // (`H5D__layout_set_latest_indexing`), so a header claiming
-        // incremental would describe a file libhdf5 would never have chosen
-        // this index for. A single-chunk dataset can go either way — unlike
-        // Implicit, early allocation is not one of its selection conditions
-        // — so its `early_alloc` flag (set only for an unfiltered dataset
-        // created that way) is what this checks instead.
-        let alloc_time = if m.compact.is_some()
-            || m.implicit.is_some()
-            || m.single_chunk.as_ref().is_some_and(|s| s.early_alloc)
-        {
-            1 // early
-        } else if is_chunked || m.virtual_storage.is_some() {
-            3 // incremental
-        } else {
-            2 // late
-        };
-        // `H5D__update_oh_info` (H5Dint.c:927-943): a variable-length
-        // datatype with no explicit fill value forces ALLOC regardless of
-        // the declared policy — its heap-reference encoding has no safe
-        // all-zero "no fill" representation, so libhdf5 always writes the
-        // (empty) fill value at allocation for such a dataset. `IFSET` is
-        // the only declared policy this touches: an explicit `ALLOC` is
-        // already what it forces, and upstream rejects `NEVER` for a
-        // VL-typed dataset at `H5Dcreate` outright — this crate's
-        // VL-typed datasets have no builder path to declare `NEVER` in the
-        // first place, so that branch cannot be reached here.
-        let is_vlen = matches!(
-            m.datatype,
-            DatatypeMessage::VarLenString { .. } | DatatypeMessage::VarLenSequence { .. }
-        );
-        let fill_write_time = if is_vlen && m.fill_value.is_none() && m.fill_time == FILL_TIME_IFSET
-        {
-            FILL_TIME_ALLOC
-        } else {
-            m.fill_time
-        };
-        let fv = if let Some(ref bytes) = m.fill_value {
-            // User-defined fill value (fill_defined = 2).
-            FillValueMessage {
-                alloc_time,
-                fill_write_time,
-                fill_defined: 2,
-                fill_value: Some(bytes.clone()),
-            }
-        } else {
-            // No fill value of the dataset's own (fill_defined = 1, the
-            // implicit default zero fill) — `alloc_time` above already
-            // carries the per-layout-class default (`H5P__set_layout`,
-            // H5Pdcpl.c:1864-1877), so this branch must use it too instead
-            // of `FillValueMessage::default()`'s hardcoded LATE: that was
-            // wrong for a compact (EARLY) or virtual (INCR) dataset with no
-            // fill value, only coincidentally right for contiguous.
-            FillValueMessage {
-                alloc_time,
-                fill_write_time,
-                fill_defined: 1, // default value (zeros)
-                fill_value: None,
-            }
-        };
+        let fv = m.fill_value_message();
+        let alloc_time = fv.alloc_time;
         // `H5O_MSG_FLAG_CONSTANT`, as `H5D__update_oh_info` appends it
         // (H5Dint.c:965) — the same flag the datatype message beside it
         // carries (H5Dint.c:961) and the old fill value below (H5Dint.c:981).
@@ -17879,73 +18179,7 @@ impl Hdf5Writer {
         }
 
         // Data Layout message (type 0x08)
-        let layout = if let Some(ref chunked) = m.chunked {
-            let mut layout_dims = chunked.chunk_dims.clone();
-            layout_dims.push(m.datatype.element_size() as u64);
-            DataLayoutMessage::chunked_v4_earray(
-                m.layout_version,
-                layout_dims,
-                chunked.earray_params.clone(),
-                chunked.ea_header_addr,
-            )
-        } else if let Some(ref fa) = m.fixed_array {
-            let mut layout_dims = fa.chunk_dims.clone();
-            layout_dims.push(m.datatype.element_size() as u64);
-            DataLayoutMessage::chunked_v4_farray(
-                m.layout_version,
-                layout_dims,
-                FixedArrayParams::default_params(),
-                fa.fa_header_addr,
-            )
-        } else if let Some(ref bt2) = m.btree_v2 {
-            let mut layout_dims = bt2.chunk_dims.clone();
-            layout_dims.push(m.datatype.element_size() as u64);
-            DataLayoutMessage::chunked_v4_btree_v2(
-                m.layout_version,
-                layout_dims,
-                crate::format::messages::data_layout::Bt2Params {
-                    node_size: bt2.index.node_size,
-                    split_percent: bt2.index.split_percent,
-                    merge_percent: bt2.index.merge_percent,
-                },
-                bt2.bt2_header_addr,
-            )
-        } else if let Some(ref imp) = m.implicit {
-            let mut layout_dims = imp.chunk_dims.clone();
-            layout_dims.push(m.datatype.element_size() as u64);
-            DataLayoutMessage::chunked_v4_implicit(m.layout_version, layout_dims, imp.data_addr)
-        } else if let Some(ref sc) = m.single_chunk {
-            let mut layout_dims = sc.chunk_dims.clone();
-            layout_dims.push(m.datatype.element_size() as u64);
-            if m.filter_pipeline.is_some() {
-                DataLayoutMessage::chunked_v4_single_filtered(
-                    layout_dims,
-                    sc.data_addr,
-                    sc.nbytes,
-                    sc.filter_mask,
-                )
-            } else {
-                DataLayoutMessage::chunked_v4_single(layout_dims, sc.data_addr)
-            }
-        } else if let Some(ref bt1) = m.btree_v1 {
-            // The classic index: a version-3 layout message carrying the
-            // address of the tree's root node, which is undefined until a
-            // chunk is written.
-            let mut layout_dims = bt1.chunk_dims.clone();
-            layout_dims.push(m.datatype.element_size() as u64);
-            DataLayoutMessage::chunked_v3_btree_v1(layout_dims, bt1.root_addr)
-        } else if let Some(ref image) = m.compact {
-            DataLayoutMessage::compact(image.clone())
-        } else if let Some(ref virt) = m.virtual_storage {
-            // Version 4 always: the virtual layout class did not exist before
-            // it, so the default virtual layout is created at version 4 and
-            // `H5Pset_virtual` raises any lower one to it (H5Pdcpl.c),
-            // whatever the file's library-version bounds say — which is why a
-            // v0-superblock file can still hold one.
-            DataLayoutMessage::virtual_layout(4, virt.heap_addr, virt.heap_index)
-        } else {
-            DataLayoutMessage::contiguous(m.data_addr, m.data_size)
-        };
+        let layout = m.layout_message();
         // `H5D__layout_oh_create` (H5Dlayout.c:530-536) marks the layout
         // message constant only where the storage it names is certain to be
         // there already: allocation time is early, the class is not compact,
