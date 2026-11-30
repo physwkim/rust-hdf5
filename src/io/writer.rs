@@ -706,8 +706,7 @@ pub struct VirtualStorage {
 /// Where a contiguous dataset's raw bytes live, read off its registry entry
 /// so the write itself can run with the slot unlocked.
 ///
-/// The one place the local-versus-external-versus-nowhere choice is made; see
-/// [`DatasetInfo::contiguous_target`].
+/// The one place that choice is made; see [`DatasetInfo::contiguous_target`].
 enum ContiguousTarget {
     /// A block in this file, starting at this address.
     Local(u64),
@@ -1037,17 +1036,23 @@ impl DatasetInfo {
         self.chunk_index_kind().is_some()
     }
 
+    fn contiguous_size(&self) -> u64 {
+        self.compact
+            .as_ref()
+            .map_or(self.data_size, |image| image.len() as u64)
+    }
+
     /// Where this dataset's contiguous raw bytes live, or `None` when it has
     /// no contiguous storage to write into at all — a chunked dataset, or one
     /// whose block was never allocated.
     ///
-    /// INVARIANT: every write of a contiguous dataset's raw bytes picks its
-    /// destination here and reaches it through
-    /// [`Hdf5Writer::write_contiguous_bytes`]. A site that read `data_addr`
-    /// itself would write an externally-stored dataset's data into this file
-    /// — at [`UNDEF_ADDR`], the far end of the address space — instead of into
-    /// the files its header names, and would do the same to a virtual one,
-    /// whose bytes are not this file's to write at all.
+    /// INVARIANT: every read and write of a contiguous dataset's raw bytes
+    /// picks its storage here and reaches it through
+    /// [`Hdf5Writer::read_contiguous_bytes`] or
+    /// [`Hdf5Writer::write_contiguous_bytes`]. A site that used `data_addr`
+    /// itself would miss a compact image and an external file list — `data_addr`
+    /// is [`UNDEF_ADDR`] for both — and would write a virtual dataset's bytes,
+    /// which are not this file's to write at all.
     ///
     /// Chunked storage is excluded through
     /// [`chunk_index_kind`](Self::chunk_index_kind) rather than by naming the
@@ -3572,36 +3577,59 @@ fn rebuild_dataset(
     Ok(info)
 }
 
-/// Write `data` at *dataset-relative* byte offset `skip` into an external file
-/// list, walking slots by cumulative declared size exactly like
-/// `H5D__efl_write` (H5Defl.c).
+/// `H5D__efl_read`/`H5D__efl_write`'s slot walk (H5Defl.c) over the
+/// dataset-relative bytes `skip .. skip + len`: `f` gets each slot they touch,
+/// the offset in that slot's file, and the matching range of the caller's
+/// buffer. Running past the list's total declared size is an error, upstream's
+/// "past logical end of file" check.
 ///
-/// Each slot's file is opened create-if-missing and never truncated, so a
-/// write touches only the byte range that slot owns. A write past the *total*
-/// declared size of the list is an error, matching upstream's "write past
-/// logical end of file" check.
-fn write_external_file_bytes(
+/// An `H5O_EFL_UNLIMITED` slot matches every remaining offset (`skip >=
+/// u64::MAX` is never true), so the walk stops there and that slot takes the
+/// whole rest.
+fn for_each_external_span(
     files: &[ExternalFile],
-    extfile_prefix: Option<&Path>,
     mut skip: u64,
-    data: &[u8],
+    len: usize,
+    mut f: impl FnMut(&ExternalFile, u64, std::ops::Range<usize>) -> IoResult<()>,
 ) -> IoResult<()> {
-    // `H5D__efl_write`'s slot walk: an `H5O_EFL_UNLIMITED` slot matches every
-    // remaining offset (`skip >= u64::MAX` is never true), so the search stops
-    // there and the write below takes the whole rest of the data.
     let mut slot_idx = 0usize;
     while slot_idx < files.len() && skip >= files[slot_idx].size {
         skip -= files[slot_idx].size;
         slot_idx += 1;
     }
 
-    let mut written = 0usize;
-    while written < data.len() {
+    let mut done = 0usize;
+    while done < len {
         let Some(slot) = files.get(slot_idx) else {
             return Err(crate::io::IoError::InvalidState(
-                "write past the logical end of the external file list".into(),
+                "past the logical end of the external file list".into(),
             ));
         };
+        let n = (slot.size - skip).min((len - done) as u64) as usize;
+        let at = slot.offset.checked_add(skip).ok_or_else(|| {
+            crate::io::IoError::InvalidState(format!(
+                "external file '{}' slot offset {} overflows {skip} bytes into the slot",
+                slot.name, slot.offset
+            ))
+        })?;
+        f(slot, at, done..done + n)?;
+        done += n;
+        skip = 0;
+        slot_idx += 1;
+    }
+    Ok(())
+}
+
+/// Write `data` at dataset-relative byte offset `skip` into an external file
+/// list. Each slot's file is opened create-if-missing and never truncated, so
+/// a write touches only the byte range that slot owns.
+fn write_external_file_bytes(
+    files: &[ExternalFile],
+    extfile_prefix: Option<&Path>,
+    skip: u64,
+    data: &[u8],
+) -> IoResult<()> {
+    for_each_external_span(files, skip, data.len(), |slot, at, range| {
         let full_path = crate::io::reader::combine_prefixed_path(extfile_prefix, &slot.name);
         let ext_handle = FileHandle::open_or_create_readwrite_with_locking(
             &full_path,
@@ -3613,24 +3641,48 @@ fn write_external_file_bytes(
                 full_path.display()
             ))
         })?;
-        let this_write = (slot.size - skip).min((data.len() - written) as u64) as usize;
-        let at = slot.offset.checked_add(skip).ok_or_else(|| {
-            crate::io::IoError::InvalidState(format!(
-                "external file '{}' slot offset {} overflows {skip} bytes into the slot",
-                slot.name, slot.offset
-            ))
-        })?;
-        ext_handle.write_at(at, &data[written..written + this_write])?;
+        ext_handle.write_at(at, &data[range])?;
         // This handle is dropped at the end of the iteration, and `Drop` can
         // only print a flush failure. Empty the accumulator here instead, so a
         // full disk on an external raw-data file reaches the caller.
         ext_handle.flush()?;
+        Ok(())
+    })
+}
 
-        written += this_write;
-        skip = 0;
-        slot_idx += 1;
-    }
-    Ok(())
+/// Read dataset-relative bytes `skip .. skip + out.len()` of an external file
+/// list. A file that does not exist yet, or ends early, reads as zeros: the
+/// first write is what creates it.
+fn read_external_file_bytes(
+    files: &[ExternalFile],
+    extfile_prefix: Option<&Path>,
+    skip: u64,
+    out: &mut [u8],
+) -> IoResult<()> {
+    for_each_external_span(files, skip, out.len(), |slot, at, range| {
+        let dst = &mut out[range];
+        let full_path = crate::io::reader::combine_prefixed_path(extfile_prefix, &slot.name);
+        let ext_handle = match FileHandle::open_read_with_locking(
+            &full_path,
+            crate::io::locking::FileLocking::Disabled,
+        ) {
+            Ok(h) => h,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                dst.fill(0);
+                return Ok(());
+            }
+            Err(e) => {
+                return Err(crate::io::IoError::InvalidState(format!(
+                    "unable to open external raw data file {}: {e}",
+                    full_path.display()
+                )))
+            }
+        };
+        let got = ext_handle.read_at_most(at, dst.len())?;
+        dst[..got.len()].copy_from_slice(&got);
+        dst[got.len()..].fill(0);
+        Ok(())
+    })
 }
 
 /// The directory the HDF5 file at `path` sits in — libhdf5's `H5F_t::extpath`,
@@ -7360,9 +7412,18 @@ impl Hdf5Writer {
     /// SWMR — the delete entry points refuse first.
     fn release_dataset_storage(&self, index: usize) -> IoResult<()> {
         use crate::format::messages::datatype::DatatypeMessage;
-        let (indexed, ndims, contiguous, is_vlen, attrs, header_blocks, mapping_list) = {
+        let (indexed, ndims, contiguous, vlen_refs, attrs, header_blocks, mapping_list) = {
             let ds = self.ds(index);
             let mut m = ds.lock();
+            let is_vlen = matches!(
+                m.datatype,
+                DatatypeMessage::VarLenString { .. } | DatatypeMessage::VarLenSequence { .. }
+            );
+            let mut vlen_refs = Vec::new();
+            if is_vlen && m.contiguous_target().is_some_and(|t| t.is_storage()) {
+                vlen_refs = vec![0u8; m.contiguous_size() as usize];
+                self.read_contiguous_bytes(&m, 0, &mut vlen_refs)?;
+            }
             // Buffered rows were never written to a chunk; they die with
             // the dataset instead of being flushed at close.
             m.append = None;
@@ -7385,10 +7446,6 @@ impl Hdf5Writer {
                 .virtual_storage
                 .take()
                 .and_then(|v| u16::try_from(v.heap_index).ok().map(|i| (v.heap_addr, i)));
-            let is_vlen = matches!(
-                m.datatype,
-                DatatypeMessage::VarLenString { .. } | DatatypeMessage::VarLenSequence { .. }
-            );
             let attrs = std::mem::take(&mut m.attributes);
             m.obj_header_written_addr = None;
             let header_blocks = std::mem::take(&mut m.obj_header_blocks);
@@ -7396,7 +7453,7 @@ impl Hdf5Writer {
                 indexed,
                 m.dataspace.dims.len(),
                 contiguous,
-                is_vlen,
+                vlen_refs,
                 attrs,
                 header_blocks,
                 mapping_list,
@@ -7405,6 +7462,7 @@ impl Hdf5Writer {
         if let Some((addr, idx)) = mapping_list {
             self.remove_heap_objects([(addr, vec![idx])].into_iter().collect())?;
         }
+        self.release_vlen_references(&vlen_refs)?;
         if indexed {
             // Prune to a zero extent: every stored chunk is entirely beyond
             // it, so the walk frees each chunk block and collects the vlen
@@ -7412,10 +7470,6 @@ impl Hdf5Writer {
             self.prune_chunks_beyond(index, &vec![0; ndims])?;
             self.free_chunk_index(index)?;
         } else if let Some((addr, size)) = contiguous {
-            if is_vlen {
-                let data = self.handle.read_at(addr, size as usize)?;
-                self.release_vlen_references(&data)?;
-            }
             self.allocator.free(addr, size, FreeSpaceClass::RawData);
         }
         for attr in &attrs {
@@ -11347,6 +11401,44 @@ impl Hdf5Writer {
         Ok(idx)
     }
 
+    /// Read a contiguous dataset's raw bytes at dataset-relative offset `off`
+    /// from wherever [`DatasetInfo::contiguous_target`] says they live — the
+    /// read side of [`write_contiguous_bytes`](Self::write_contiguous_bytes).
+    /// Storage nothing has written yet reads as zeros.
+    fn read_contiguous_bytes(&self, m: &DatasetInfo, off: u64, out: &mut [u8]) -> IoResult<()> {
+        match m.contiguous_target() {
+            Some(ContiguousTarget::Local(addr)) => {
+                let got = self.handle.read_at_most(addr + off, out.len())?;
+                out[..got.len()].copy_from_slice(&got);
+                out[got.len()..].fill(0);
+            }
+            Some(ContiguousTarget::External { files, prefix }) => {
+                read_external_file_bytes(&files, prefix.as_deref(), off, out)?;
+            }
+            Some(ContiguousTarget::Compact) => {
+                let image = m.compact.as_deref().unwrap_or_default();
+                let at = off as usize;
+                let src = image.get(at..at + out.len()).ok_or_else(|| {
+                    crate::io::IoError::InvalidState(format!(
+                        "{} bytes at {at} run past the {}-byte compact image",
+                        out.len(),
+                        image.len()
+                    ))
+                })?;
+                out.copy_from_slice(src);
+            }
+            Some(ContiguousTarget::Virtual) => {
+                return Err(crate::io::IoError::InvalidState(format!(
+                    "dataset '{}' is virtual: its elements are stored in the source \
+                     datasets its mappings name",
+                    m.name
+                )))
+            }
+            None => out.fill(0),
+        }
+        Ok(())
+    }
+
     /// Write `data` into a contiguous dataset's raw storage at *dataset-
     /// relative* byte offset `off`.
     ///
@@ -11419,10 +11511,7 @@ impl Hdf5Writer {
             // A dataset that stores nothing of its own has no byte count to
             // check a write against — `write_contiguous_bytes` refuses it by
             // name below, which is the answer the caller needs.
-            let size = g
-                .compact
-                .as_ref()
-                .map_or(g.data_size, |image| image.len() as u64);
+            let size = g.contiguous_size();
             if target.is_storage() && data.len() as u64 != size {
                 return Err(crate::io::IoError::InvalidState(format!(
                     "data size mismatch: expected {size} bytes, got {}",
@@ -13973,37 +14062,13 @@ impl Hdf5Writer {
             return Ok(out);
         }
 
-        let (is_chunked, data_addr, compact) = {
+        {
             let ds = self.ds(ds_index);
             let m = ds.lock();
-            let at = start as usize * element_size;
-            let compact = m
-                .compact
-                .as_ref()
-                .map(|image| image.get(at..at + out.len()).map(<[u8]>::to_vec));
-            (m.is_chunked(), m.data_addr, compact)
-        };
-
-        if let Some(image) = compact {
-            out = image.ok_or_else(|| {
-                crate::io::IoError::InvalidState(format!(
-                    "elements {start}..{} run past the compact image",
-                    start + count
-                ))
-            })?;
-            return Ok(out);
-        }
-        if !is_chunked {
-            if data_addr != UNDEF_ADDR {
-                // `read_at_most`, not `read_at`: a contiguous dataset's block is
-                // reserved when it is created, so the file can still be shorter
-                // than the block until something writes it. What is missing has
-                // never been written, which is the zeros above.
-                let at = data_addr + start * element_size as u64;
-                let got = self.handle.read_at_most(at, out.len())?;
-                out[..got.len()].copy_from_slice(&got);
+            if !m.is_chunked() {
+                self.read_contiguous_bytes(&m, start * element_size as u64, &mut out)?;
+                return Ok(out);
             }
-            return Ok(out);
         }
 
         let geo = self.chunk_geometry(ds_index)?;
@@ -22305,5 +22370,73 @@ mod tests {
         }
         drop(w);
         let _ = std::fs::remove_file(&path);
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    enum VlenStorage {
+        Compact,
+        External,
+    }
+
+    fn create_vlen_strings(w: &Hdf5Writer, storage: VlenStorage, raw: &std::path::Path) -> usize {
+        let dt = DatatypeMessage::vlen_string_utf8();
+        match storage {
+            VlenStorage::Compact => w.create_compact_dataset("s", dt, &[2]).unwrap(),
+            VlenStorage::External => {
+                let name = raw.to_str().unwrap();
+                w.create_external_dataset("s", dt, &[2], None, &[(name, 0, 64)])
+                    .unwrap()
+            }
+        }
+    }
+
+    fn long_string(i: usize) -> String {
+        format!("{i:0>300}")
+    }
+
+    #[test]
+    fn replacing_strings_releases_what_compact_and_external_storage_held() {
+        for storage in [VlenStorage::Compact, VlenStorage::External] {
+            let size_after = |updates: usize| {
+                let path = temp_path(&format!("vlen_replace_{storage:?}_{updates}"));
+                let raw = path.with_extension("raw");
+                let w = Hdf5Writer::create(&path).unwrap();
+                let idx = create_vlen_strings(&w, storage, &raw);
+                for i in 0..updates {
+                    let s = long_string(i);
+                    w.write_vlen_strings_slice(idx, 0, &[&s, &s]).unwrap();
+                }
+                w.close().unwrap();
+                let n = std::fs::metadata(&path).unwrap().len();
+                std::fs::remove_file(&path).ok();
+                std::fs::remove_file(&raw).ok();
+                n
+            };
+            assert_eq!(size_after(40), size_after(3), "{storage:?}");
+        }
+    }
+
+    #[test]
+    fn deleting_a_vlen_dataset_releases_what_compact_and_external_storage_held() {
+        use crate::format::global_heap::{decode_vlen_reference, vlen_reference_size};
+        for storage in [VlenStorage::Compact, VlenStorage::External] {
+            let path = temp_path(&format!("vlen_delete_{storage:?}"));
+            let raw = path.with_extension("raw");
+            let w = Hdf5Writer::create(&path).unwrap();
+            let idx = create_vlen_strings(&w, storage, &raw);
+            w.write_vlen_strings_slice(idx, 0, &["a", "b"]).unwrap();
+            let refs = match storage {
+                VlenStorage::Compact => w.ds(idx).lock().compact.clone().unwrap(),
+                VlenStorage::External => std::fs::read(&raw).unwrap(),
+            };
+            let first = &refs[..vlen_reference_size(&w.ctx)];
+            let (_, collection, _) = decode_vlen_reference(first, &w.ctx).unwrap();
+            assert!(!reclaimed(&w, collection), "{storage:?} before the delete");
+            w.delete_dataset("s").unwrap();
+            assert!(reclaimed(&w, collection), "{storage:?} after the delete");
+            w.close().unwrap();
+            std::fs::remove_file(&path).ok();
+            std::fs::remove_file(&raw).ok();
+        }
     }
 }
