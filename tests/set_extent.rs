@@ -375,6 +375,67 @@ fn set_extent_rejects_exceeding_max() {
     cleanup(&path);
 }
 
+#[test]
+fn widening_a_trailing_dimension_keeps_a_buffered_row() {
+    let path = unique_tmp("widen_buffered");
+    let file = H5File::create(&path).unwrap();
+    let ds = file
+        .new_dataset::<i32>()
+        .shape([0usize, 3])
+        .chunk(&[2, 3])
+        .max_shape(&[None, None])
+        .create("data")
+        .unwrap();
+    ds.append(&(0..9).collect::<Vec<i32>>()).unwrap();
+    ds.extend(&[3, 5]).unwrap();
+    drop(ds);
+    file.close().unwrap();
+
+    let got = H5File::open(&path)
+        .unwrap()
+        .dataset("data")
+        .unwrap()
+        .read_raw::<i32>()
+        .unwrap();
+    assert_eq!(
+        got,
+        [0, 1, 2, 0, 0, 3, 4, 5, 0, 0, 6, 7, 8, 0, 0],
+        "rows keep their elements at the new width"
+    );
+    cleanup(&path);
+}
+
+#[test]
+fn set_extent_shrinks_through_a_buffered_row() {
+    let path = unique_tmp("shrink_buffered");
+    let file = H5File::create(&path).unwrap();
+    let ds = file
+        .new_dataset::<i32>()
+        .shape([0usize, 3])
+        .chunk(&[2, 3])
+        .max_shape(&[None, None])
+        .create("data")
+        .unwrap();
+    ds.append(&(0..9).collect::<Vec<i32>>()).unwrap();
+    ds.set_extent(&[2, 3]).unwrap();
+    ds.set_extent(&[3, 3]).unwrap();
+    drop(ds);
+    file.close().unwrap();
+
+    let got = H5File::open(&path)
+        .unwrap()
+        .dataset("data")
+        .unwrap()
+        .read_raw::<i32>()
+        .unwrap();
+    assert_eq!(
+        got,
+        [0, 1, 2, 3, 4, 5, 0, 0, 0],
+        "the cut row regrows as fill"
+    );
+    cleanup(&path);
+}
+
 // ---- vlen datasets: a shrink must release the stranded heap objects ------
 
 /// Chunk-aligned shrink of a vlen dataset: every pruned chunk's strings are
@@ -392,8 +453,6 @@ fn vlen_shrink_releases_the_pruned_chunks_heap_objects() {
         file.append_vlen_strings("notes", &["keep0", "keep1"])
             .unwrap();
         for i in 0..cycles {
-            // One full chunk per cycle, so nothing stays in the append
-            // buffer (a buffered append blocks `set_extent`).
             file.append_vlen_strings("notes", &[&format!("x{i}"), &format!("y{i}")])
                 .unwrap();
             file.dataset_writer("notes")

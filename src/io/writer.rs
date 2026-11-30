@@ -16499,7 +16499,7 @@ impl Hdf5Writer {
     /// or the writer exclusively.
     pub(crate) fn extend_dataset_inner(&self, index: usize, new_dims: &[u64]) -> IoResult<()> {
         let ds = self.ds(index);
-        let mut m = ds.lock();
+        let m = ds.lock();
         if !m.is_chunked() {
             return Err(crate::io::IoError::InvalidState(
                 "can only extend chunked datasets".into(),
@@ -16538,11 +16538,31 @@ impl Hdf5Writer {
                 _ => {}
             }
         }
+        drop(m);
+        self.flush_append_buffer_for_extent(index, new_dims)?;
+        let mut m = ds.lock();
         if m.dataspace.dims != new_dims {
             m.dataspace.dims = new_dims.to_vec();
             m.extent_dirty = true;
         }
         Ok(())
+    }
+
+    /// The buffered rows are as wide as the extent they were buffered under,
+    /// and a shrink can cut into them.
+    fn flush_append_buffer_for_extent(&self, index: usize, new_dims: &[u64]) -> IoResult<()> {
+        let stranded = {
+            let ds = self.ds(index);
+            let m = ds.lock();
+            m.append.as_ref().is_some_and(|b| {
+                new_dims[1..] != m.dataspace.dims[1..] || new_dims[0] < b.base + b.frames
+            })
+        };
+        if stranded {
+            self.flush_append_buffer(index)
+        } else {
+            Ok(())
+        }
     }
 
     /// Set the logical extent of a chunked dataset, growing **or shrinking**
@@ -16574,15 +16594,6 @@ impl Hdf5Writer {
                     new_dims.len()
                 )));
             }
-            // A shrink can cut into buffered rows, whose recorded base would
-            // then point past the extent; refuse rather than reconcile.
-            if m.append.is_some() {
-                return Err(crate::io::IoError::InvalidState(
-                    "set_extent cannot run while the dataset has buffered appends; \
-                     flush them first"
-                        .into(),
-                ));
-            }
             // An absent maximum shape means the shape is fixed (libhdf5
             // defaults maxdims to dims at creation), so growth is bounded by
             // the extent.
@@ -16609,6 +16620,7 @@ impl Hdf5Writer {
             }
             m.dataspace.dims.clone()
         };
+        self.flush_append_buffer_for_extent(index, new_dims)?;
         // A shrink strands chunks; prune them (and refill the straddlers)
         // *before* the dims update — chunk addressing uses the
         // maximum-extent grid, which the update does not change, and the
