@@ -2945,6 +2945,7 @@ impl H5Dataset {
                         // extents.
                         let cell = writer.ds(*index);
                         let _op = cell.op.lock();
+                        writer.flush_append_buffer(*index)?;
                         match kind {
                             // All four address a chunk by its grid
                             // coordinates, so the linear slot is decoded back
@@ -3031,6 +3032,7 @@ impl H5Dataset {
                         // extents.
                         let cell = writer.ds(*index);
                         let _op = cell.op.lock();
+                        writer.flush_append_buffer(*index)?;
                         if kind == ChunkIndexKind::FixedArray {
                             // Fixed-array dataset: decode the index-grid slot
                             // into row-major grid coordinates.

@@ -11424,6 +11424,7 @@ impl Hdf5Writer {
     pub fn write_chunk(&self, index: usize, chunk_idx: u64, data: &[u8]) -> IoResult<()> {
         let ds = self.ds(index);
         let _op = ds.op.lock();
+        self.flush_append_buffer(index)?;
         self.write_chunk_inner(index, chunk_idx, data)
     }
 
@@ -14985,6 +14986,7 @@ impl Hdf5Writer {
                 "dataset chunk shape has {chunk_rank} dimensions but the dataspace has {rank}"
             )));
         }
+        self.flush_append_buffer(index)?;
         use ChunkBytes::{Prefiltered, Unfiltered};
         match (kind, bytes) {
             (ChunkIndexKind::FixedArray, Unfiltered(data)) => {
@@ -16379,6 +16381,7 @@ impl Hdf5Writer {
     pub fn write_chunks_batch(&self, ds_index: usize, chunks: &[(u64, &[u8])]) -> IoResult<()> {
         let ds = self.ds(ds_index);
         let _op = ds.op.lock();
+        self.flush_append_buffer(ds_index)?;
         self.write_chunks_batch_inner(ds_index, chunks)
     }
 
