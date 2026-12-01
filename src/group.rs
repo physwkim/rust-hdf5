@@ -784,8 +784,17 @@ impl H5Group {
             H5FileInner::Reader(reader) => {
                 Ok(reader.unreadable_reason(&full_name).map(str::to_string))
             }
-            // The writer only holds datasets it built itself.
-            H5FileInner::Writer(_) => Ok(None),
+            H5FileInner::Writer(writer) => {
+                let (parent, leaf) = full_name.rsplit_once('/').unwrap_or(("", &full_name));
+                let listed = writer
+                    .group_listing(parent)
+                    .into_iter()
+                    .any(|(n, kind)| n == leaf && kind == MemberKind::Dataset);
+                Ok(match writer.reject_preserved_object(&full_name) {
+                    Err(crate::io::IoError::Unsupported(why)) if listed => Some(why),
+                    _ => None,
+                })
+            }
             H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".into())),
         }
     }

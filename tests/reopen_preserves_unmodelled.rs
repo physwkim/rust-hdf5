@@ -1650,6 +1650,42 @@ fn group_info_values_survive_a_reopen() {
     }
 }
 
+/// A dataset in VAX byte order and a second link to it, a group whose header
+/// does not read and a second link to it, a group and a dataset each with an
+/// attribute that does not decode, a dataset and a committed type: every way
+/// the reopen keeps an object by its bytes, and two it does not.
+fn kept_objects_fixture(py: &str, libver: &str) -> std::path::PathBuf {
+    let dir = tmp_dir("kept_objects");
+    let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
+    py_run(
+        py,
+        &orig,
+        &work,
+        &format!(
+            "with h5py.File(ORIG, 'w', libver='{libver}') as f:\n\
+             \x20   f['vax'] = np.arange(4, dtype='<f4')\n\
+             \x20   f['vax2'] = f['vax']\n\
+             \x20   f['d'] = np.arange(3, dtype='<i4')\n\
+             \x20   f.create_group('gattr').attrs['zq_bad'] = np.int32(1)\n\
+             \x20   f['dattr'] = np.arange(2, dtype='<i4')\n\
+             \x20   f['dattr'].attrs['zq_bad2'] = np.int32(1)\n\
+             \x20   p = f.create_group('pres')\n\
+             \x20   f['pres2'] = p\n\
+             \x20   f['t'] = np.dtype('<i4')\n\
+             \x20   at = h5py.h5o.get_info(p.id).addr\n\
+             raw = bytearray(open(ORIG, 'rb').read())\n\
+             v = at + (4 if raw[at:at + 4] == b'OHDR' else 0)\n\
+             raw[v] = 9\n\
+             open(ORIG, 'wb').write(raw)\n"
+        ),
+    );
+    retype_floats_as_vax(&orig, 1);
+    break_attribute(&orig, b"zq_bad\0");
+    break_attribute(&orig, b"zq_bad2");
+    std::fs::copy(&orig, &work).unwrap();
+    work
+}
+
 /// A write session lists what the reopen keeps by its bytes where the reader
 /// does: a dataset it cannot decode and an object whose header does not read
 /// among the datasets, a group whose attribute does not decode among the
@@ -1658,31 +1694,7 @@ fn group_info_values_survive_a_reopen() {
 fn a_write_session_lists_objects_kept_by_their_bytes() {
     let Some(py) = python() else { return };
     for libver in ["earliest", "latest"] {
-        let dir = tmp_dir("kept_listing");
-        let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
-        py_run(
-            py,
-            &orig,
-            &work,
-            &format!(
-                "with h5py.File(ORIG, 'w', libver='{libver}') as f:\n\
-                 \x20   f['vax'] = np.arange(4, dtype='<f4')\n\
-                 \x20   f['vax2'] = f['vax']\n\
-                 \x20   f['d'] = np.arange(3, dtype='<i4')\n\
-                 \x20   f.create_group('gattr').attrs['zq_bad'] = np.int32(1)\n\
-                 \x20   p = f.create_group('pres')\n\
-                 \x20   f['pres2'] = p\n\
-                 \x20   f['t'] = np.dtype('<i4')\n\
-                 \x20   at = h5py.h5o.get_info(p.id).addr\n\
-                 raw = bytearray(open(ORIG, 'rb').read())\n\
-                 v = at + (4 if raw[at:at + 4] == b'OHDR' else 0)\n\
-                 raw[v] = 9\n\
-                 open(ORIG, 'wb').write(raw)\n"
-            ),
-        );
-        retype_floats_as_vax(&orig, 1);
-        break_attribute(&orig, b"zq_bad");
-        std::fs::copy(&orig, &work).unwrap();
+        let work = kept_objects_fixture(py, libver);
         let listing = |f: &rust_hdf5::H5File| {
             let root = f.root_group();
             let mut datasets = root.dataset_names().unwrap();
@@ -1699,8 +1711,50 @@ fn a_write_session_lists_objects_kept_by_their_bytes() {
         };
         let read = listing(&rust_hdf5::H5File::open(&work).unwrap());
         assert_eq!(read.1, ["gattr"], "{libver}");
-        assert_eq!(read.2, ["d", "pres", "pres2", "vax", "vax2"], "{libver}");
+        assert_eq!(
+            read.2,
+            ["d", "dattr", "pres", "pres2", "vax", "vax2"],
+            "{libver}"
+        );
         let rw = rust_hdf5::H5File::open_rw(&work).unwrap();
         assert_eq!(listing(&rw), read, "{libver}");
+    }
+}
+
+/// Every dataset a file lists either opens or has a reason it does not, and
+/// opening it fails with that reason, in a write session as in a read.
+#[test]
+fn a_listed_dataset_that_does_not_open_says_why() {
+    let Some(py) = python() else { return };
+    for libver in ["earliest", "latest"] {
+        let work = kept_objects_fixture(py, libver);
+        for rw in [false, true] {
+            let file = if rw {
+                rust_hdf5::H5File::open_rw(&work).unwrap()
+            } else {
+                rust_hdf5::H5File::open(&work).unwrap()
+            };
+            let root = file.root_group();
+            let mut refused = Vec::new();
+            for name in root.dataset_names().unwrap() {
+                let reason = root.unreadable_reason(&name).unwrap();
+                match (file.dataset(&name), &reason) {
+                    (Ok(_), None) => {}
+                    (Err(rust_hdf5::Hdf5Error::Unsupported(e)), Some(why)) => {
+                        assert!(e.contains(why.as_str()), "{libver} rw={rw} {name}: {e}");
+                        refused.push(name);
+                    }
+                    (opened, _) => panic!(
+                        "{libver} rw={rw} {name}: opened {:?}, reason {reason:?}",
+                        opened.err()
+                    ),
+                }
+            }
+            refused.sort();
+            if !rw {
+                assert_eq!(refused, ["pres", "pres2", "vax", "vax2"], "{libver}");
+            }
+            assert_eq!(root.unreadable_reason("gattr").unwrap(), None);
+        }
     }
 }
