@@ -78,8 +78,8 @@ use crate::io::allocator::{FileAllocator, FreeBlock};
 use crate::io::file_handle::FileHandle;
 use crate::io::hyperslab::{for_each_contiguous_run, for_each_dual_run};
 use crate::io::reader::{
-    CommittedDatatypeInfo, DatasetMessages, Hdf5Reader, HeldChunkCache, LiveFile, ObjectAttributes,
-    ReferenceStamps, Stamps,
+    resolve_link_value, CommittedDatatypeInfo, DatasetMessages, Hdf5Reader, HeldChunkCache,
+    LinkClass, LiveFile, ObjectAttributes, ReferenceStamps, Stamps,
 };
 use crate::io::symbol_table_io::{free_stab, write_stab, Stab, StabExtents, StabLink, StabTarget};
 use crate::io::{FileMeta, IoResult};
@@ -4229,6 +4229,29 @@ enum NameHit {
     PreservedLink,
 }
 
+/// What a path reaches once every link on it has been followed.
+enum Reach {
+    /// A tree path in this file, no leading `/`.
+    Here(String),
+    /// The path leaves this file through the external link `link`; `path` is
+    /// the rest of it inside `file`.
+    Away {
+        link: String,
+        file: String,
+        path: String,
+    },
+}
+
+/// What one link on a path continues the traversal from.
+enum LinkStep {
+    /// A hard link to this group: its tree name.
+    Group(usize),
+    /// A soft link: its value, relative to the link's group.
+    Soft(String),
+    /// An external link: a path in another file.
+    External { file: String, path: String },
+}
+
 /// Which names the file model already holds, so creating an object does not
 /// have to walk every registry to find out.
 ///
@@ -5982,19 +6005,13 @@ impl Hdf5Writer {
         datatype: &DatatypeMessage,
     ) -> IoResult<CreateGuard<'_>> {
         let gate = self.create_lock.lock();
-        // A creation path through hard links lands in the link's target
-        // group, as HDF5 traversal does. Canonicalizing here — the one
-        // entry every creator passes — keeps alias forms out of the
-        // registry.
-        let name = self.canonical_dataset_path(name);
         // A path that leaves this file, or that runs into an object the
         // reopen kept verbatim, is refused here rather than at each creator:
         // this is the one gate every creation passes, so a creator added
         // later cannot forget the check. Both run before the parent lookup,
         // which would otherwise report the group such a path names as absent
-        // instead of naming what stops the path. Uniqueness comes first among
-        // them: a name already in the file is taken whatever holds it.
-        self.reject_external_traversal(&name)?;
+        // instead of naming what stops the path.
+        let name = self.resolve_parent(name)?;
         self.ensure_name_free(&name)?;
         self.reject_preserved_object(&name)?;
         let (parent, _leaf) = self.split_parent(&name)?;
@@ -6917,11 +6934,16 @@ impl Hdf5Writer {
     }
 
     /// Find a dataset index by name. Like `H5Dopen`, the name may be any
-    /// link path to the dataset: a user hard link's path — or a path
-    /// whose group components pass through such links — resolves to its
-    /// target.
+    /// path that reaches the dataset through hard or soft links.
     pub fn dataset_index(&self, name: &str) -> Option<usize> {
-        match self.resolve_object(&self.canonical_dataset_path(name)) {
+        match self.traverse(name) {
+            Reach::Here(path) => self.dataset_at(&path),
+            Reach::Away { .. } => None,
+        }
+    }
+
+    fn dataset_at(&self, path: &str) -> Option<usize> {
+        match self.resolve_object(path) {
             Some(HardLinkTarget::Dataset(i)) => Some(i),
             _ => None,
         }
@@ -7254,22 +7276,14 @@ impl Hdf5Writer {
         if self.swmr_active {
             return Err(swmr_delete_error(name));
         }
-        self.reject_external_traversal(name)?;
         // The gate keeps the link list and child lists still while this
         // delete reads and rewrites them (create_lock → op → slot order,
         // the same as every creator).
         let _create = self.create_lock.lock();
-        // `H5Ldelete` resolves the path through links only *up to* the
-        // leaf — the leaf is what gets deleted, so a leaf naming a user
-        // link must stay literal and be unlinked, not its target.
-        let name = match name.rsplit_once('/') {
-            None => name.to_string(),
-            Some((dir, leaf)) => format!(
-                "{}/{leaf}",
-                self.canonical_group_path(&format!("/{dir}"))
-                    .trim_start_matches('/')
-            ),
-        };
+        // An external link as the last component is refused too: this writer
+        // can neither follow one nor remove it.
+        self.resolve_path(name)?;
+        let name = self.resolve_parent(name)?;
         let refs = self.dataset_refs();
         let idx = match self.live_dataset_named(&name) {
             Some(i) => i,
@@ -7324,23 +7338,11 @@ impl Hdf5Writer {
         if self.swmr_active {
             return Err(swmr_delete_error(name));
         }
-        self.reject_external_traversal(name)?;
         // Same gate as `delete_dataset`: the pre-scan below and the
         // promotions must see a still link list and child lists.
         let _create = self.create_lock.lock();
-        let name = if name.starts_with('/') {
-            name.to_string()
-        } else {
-            format!("/{}", name)
-        };
-        // Leaf stays literal, directory resolves through links — the
-        // same `H5Ldelete` rule as `delete_dataset`.
-        let name = match name.rsplit_once('/') {
-            Some((dir, leaf)) if !dir.is_empty() => {
-                format!("{}/{leaf}", self.canonical_group_path(dir))
-            }
-            _ => name,
-        };
+        self.resolve_path(name)?;
+        let name = format!("/{}", self.resolve_parent(name)?);
         let gidx = match self.live_group_named(&name) {
             Some(i) => i,
             None => {
@@ -8038,23 +8040,12 @@ impl Hdf5Writer {
         // Hold the create gate across the uniqueness check and the registry
         // push so the two are atomic (see `create_lock`).
         let _create = self.create_lock.lock();
-        // A parent path through hard links creates in the link's target,
-        // as HDF5 traversal does.
-        let parent_path = self.canonical_group_path(parent_path);
-        let parent_path = parent_path.as_str();
-        let full_name = if parent_path == "/" {
-            format!("/{}", name)
-        } else {
-            format!("{}/{}", parent_path, name)
-        };
-        // Same rule as dataset creation: a path through a carried external
-        // link names a group in the other file, which this writer cannot make.
-        self.reject_external_traversal(&full_name)?;
         // `name` may itself carry path components; resolving the whole thing
         // is what keeps a '/' out of the link this group will be reached by.
-        let (parent_idx, _leaf) = self.split_parent(full_name.trim_start_matches('/'))?;
-
-        self.ensure_name_free(full_name.trim_start_matches('/'))?;
+        let path = self.resolve_parent(&format!("{}/{name}", parent_path.trim_end_matches('/')))?;
+        let (parent_idx, _leaf) = self.split_parent(&path)?;
+        self.ensure_name_free(&path)?;
+        let full_name = format!("/{path}");
 
         let group_idx = self.push_group(GroupInfo {
             name: full_name,
@@ -8084,9 +8075,8 @@ impl Hdf5Writer {
     /// `group_path` is the full path of the group (e.g., "/detector").
     /// `ds_index` is the dataset index returned by `create_dataset`.
     pub fn assign_dataset_to_group(&self, group_path: &str, ds_index: usize) -> IoResult<()> {
-        let group_path = self.canonical_group_path(group_path);
-        let group_path = group_path.as_str();
-        let group_idx = self.live_group_named(group_path).ok_or_else(|| {
+        let group_path = self.resolve_path(group_path)?;
+        let group_idx = self.live_group_named(&group_path).ok_or_else(|| {
             crate::io::IoError::NotFound(format!("group '{}' not found", group_path))
         })?;
         let groups = self.group_refs();
@@ -8123,44 +8113,22 @@ impl Hdf5Writer {
             )));
         }
 
-        // Neither end may sit across a carried external link: the target
-        // would be an object in the other file, and the link itself would be
-        // a name in a group this writer does not own.
-        self.reject_external_traversal(target_path)?;
-        self.reject_external_traversal(&format!(
-            "{}/{link_name}",
-            parent_group_path.trim_end_matches('/')
-        ))?;
-
         // Hold the create gate across the collision check and the hard-link
         // push so the two are atomic (see `create_lock`).
         let _create = self.create_lock.lock();
-        // Both paths resolve through hard links, as HDF5 traversal does.
-        let parent_group_path = self.canonical_group_path(parent_group_path);
-        let parent_group_path = parent_group_path.as_str();
+        // Neither end may sit across an external link: the target would be
+        // an object in the other file, and the link itself would be a name in
+        // a group this writer does not own.
+        let parent = self.link_parent(parent_group_path)?;
 
-        // Resolve the parent group (None == root).
-        let parent = if parent_group_path == "/" {
-            None
-        } else {
-            Some(self.live_group_named(parent_group_path).ok_or_else(|| {
-                crate::io::IoError::NotFound(format!(
-                    "parent group '{parent_group_path}' not found"
-                ))
-            })?)
-        };
-
-        // Resolve the target. Dataset names are stored without a leading
-        // '/', group names with one — compare on the trimmed form. A
-        // trailing '/' is tolerated too.
-        let target_rel = self.canonical_dataset_path(target_path.trim_matches('/'));
-        let target_rel = target_rel.as_str();
+        // A trailing '/' on the target is tolerated.
+        let target_rel = self.resolve_path(target_path.trim_end_matches('/'))?;
         if target_rel.is_empty() {
             return Err(crate::io::IoError::InvalidState(
                 "cannot hard-link the root group".into(),
             ));
         }
-        let target = self.resolve_object(target_rel).ok_or_else(|| {
+        let target = self.resolve_object(&target_rel).ok_or_else(|| {
             crate::io::IoError::NotFound(format!("hard link target '{target_path}' not found"))
         })?;
 
@@ -8175,6 +8143,18 @@ impl Hdf5Writer {
         });
         self.register_name(&self.link_full_path(parent, link_name), NameHit::HardLink);
         Ok(())
+    }
+
+    /// The live group a new link in `parent_group_path` goes into (`None` is
+    /// the root), the path followed through every link on it.
+    fn link_parent(&self, parent_group_path: &str) -> IoResult<Option<usize>> {
+        let path = self.resolve_path(parent_group_path)?;
+        if path.is_empty() {
+            return Ok(None);
+        }
+        self.live_group_named(&path).map(Some).ok_or_else(|| {
+            crate::io::IoError::NotFound(format!("parent group '/{path}' not found"))
+        })
     }
 
     /// Whether a hard link will actually be emitted: both its parent group
@@ -8275,26 +8255,11 @@ impl Hdf5Writer {
             }
             other => other,
         };
-        // The link itself would be a name in a group that lives in another
+        // The link itself may not be a name in a group that lives in another
         // file; its *value* may name anything, including a path this writer
         // cannot follow, because nothing follows it here.
-        self.reject_external_traversal(&format!(
-            "{}/{link_name}",
-            parent_group_path.trim_end_matches('/')
-        ))?;
-
         let _create = self.create_lock.lock();
-        let parent_group_path = self.canonical_group_path(parent_group_path);
-        let parent_group_path = parent_group_path.as_str();
-        let parent = if parent_group_path == "/" {
-            None
-        } else {
-            Some(self.live_group_named(parent_group_path).ok_or_else(|| {
-                crate::io::IoError::NotFound(format!(
-                    "parent group '{parent_group_path}' not found"
-                ))
-            })?)
-        };
+        let parent = self.link_parent(parent_group_path)?;
 
         self.ensure_name_free(&self.link_full_path(parent, link_name))?;
         self.symbolic_links.lock().push(SymbolicLink {
@@ -8378,7 +8343,7 @@ impl Hdf5Writer {
         &self,
         name: &str,
     ) -> IoResult<(usize, DatatypeMessage)> {
-        let name = self.canonical_dataset_path(name.trim_start_matches('/'));
+        let name = self.resolve_path(name)?;
         let i = self.live_datatype_named(&name).ok_or_else(|| {
             crate::io::IoError::NotFound(format!("no committed datatype named '{name}'"))
         })?;
@@ -8438,47 +8403,119 @@ impl Hdf5Writer {
         }
     }
 
-    /// Rewrite a group path that passes through hard links into the tree
-    /// path of the group it reaches — HDF5 traversal, where any link in a
-    /// path component resolves to its target. Group-name form (leading
-    /// `/`). Repeats because a substituted target's subtree can hold
-    /// further links; bounded like libhdf5's link-traversal limit, so a
-    /// link cycle cannot loop forever. A path with no link components
-    /// (including one naming nothing at all) comes back unchanged.
-    pub(crate) fn canonical_group_path(&self, path: &str) -> String {
-        let mut path = path.to_string();
+    /// Follow every link on `path` the way `H5G_traverse` does, the one
+    /// resolver every by-path writer operation goes through. The longest
+    /// prefix that is a group hard link continues from the group's tree name,
+    /// a soft link from its value, and an external link ends the walk outside
+    /// this file. Bounded like the reader's walk, so a link cycle stops. The
+    /// result has no leading `/`; a path naming nothing comes back as written.
+    fn traverse(&self, path: &str) -> Reach {
+        let mut path = path.trim_start_matches('/').to_string();
         for _ in 0..64 {
-            // The longest emitted group-link path that is the whole of
-            // `path` or a '/'-boundary prefix of it.
-            let mut best: Option<(usize, usize)> = None; // (prefix len, target)
-            for l in self.hard_links_vec() {
-                let HardLinkTarget::Group(gi) = l.target else {
-                    continue;
-                };
-                if !self.hard_link_emitted(&l) {
-                    continue;
+            let Some((end, class)) = self.longest_link(&path) else {
+                break;
+            };
+            let (link, rest) = path.split_at(end);
+            let next = match class {
+                LinkStep::Group(gi) => format!("{}{rest}", self.grp(gi).lock().name),
+                LinkStep::Soft(value) => format!("{}{rest}", resolve_link_value(link, &value)),
+                LinkStep::External { file, path: target } => {
+                    return Reach::Away {
+                        link: link.to_string(),
+                        file,
+                        path: format!("{target}{rest}"),
+                    };
                 }
-                let lp = format!("/{}", self.hard_link_full_path(&l));
-                let covers = path == lp || path.starts_with(&format!("{lp}/"));
-                if covers && best.is_none_or(|(len, _)| lp.len() > len) {
-                    best = Some((lp.len(), gi));
-                }
-            }
-            let Some((len, gi)) = best else { break };
-            let target_name = self.grp(gi).lock().name.clone();
-            path = format!("{}{}", target_name, &path[len..]);
+            };
+            path = next.trim_start_matches('/').to_string();
         }
-        path
+        Reach::Here(path)
     }
 
-    /// [`canonical_group_path`](Self::canonical_group_path) in the
-    /// dataset-name form (no leading `/`): the leaf is a dataset, so only
-    /// group links can appear as components and the whole path can go
-    /// through the group rewrite unchanged.
-    fn canonical_dataset_path(&self, name: &str) -> String {
-        self.canonical_group_path(&format!("/{name}"))
-            .trim_start_matches('/')
-            .to_string()
+    /// The longest prefix of `path` (all of it, or up to one of its `/`
+    /// boundaries) that is a link a traversal follows, and what it follows to.
+    fn longest_link(&self, path: &str) -> Option<(usize, LinkStep)> {
+        let mut end = path.len();
+        loop {
+            let candidate = &path[..end];
+            let hits = self.name_hits(candidate);
+            if hits.contains(&NameHit::HardLink) {
+                let group = self.hard_links_vec().iter().find_map(|l| match l.target {
+                    HardLinkTarget::Group(gi)
+                        if self.hard_link_emitted(l)
+                            && self.hard_link_full_path(l) == candidate =>
+                    {
+                        Some(gi)
+                    }
+                    _ => None,
+                });
+                if let Some(gi) = group {
+                    return Some((end, LinkStep::Group(gi)));
+                }
+            }
+            let class = if hits.contains(&NameHit::SymbolicLink) {
+                self.symbolic_links_vec()
+                    .iter()
+                    .find(|l| {
+                        self.symbolic_link_emitted(l)
+                            && self.symbolic_link_full_path(l) == candidate
+                    })
+                    .map(|l| LinkClass::from_target(&l.target))
+            } else {
+                None
+            };
+            let class = class.or_else(|| {
+                hits.contains(&NameHit::PreservedLink)
+                    .then(|| {
+                        self.preserved_link_paths()
+                            .into_iter()
+                            .find_map(|(p, c)| (p == candidate).then_some(c))
+                    })
+                    .flatten()
+            });
+            match class {
+                Some(LinkClass::Soft { path }) => return Some((end, LinkStep::Soft(path))),
+                Some(LinkClass::External { file, path }) => {
+                    return Some((end, LinkStep::External { file, path }))
+                }
+                _ => {}
+            }
+            end = candidate.rfind('/')?;
+        }
+    }
+
+    /// The tree path `path` reaches, no leading `/`, or the refusal for a
+    /// path that leaves this file: the writer models one file and cannot
+    /// read or write the object another file holds.
+    pub(crate) fn resolve_path(&self, path: &str) -> IoResult<String> {
+        match self.traverse(path) {
+            Reach::Here(p) => Ok(p),
+            Reach::Away {
+                link,
+                file,
+                path: target,
+            } => Err(crate::io::IoError::Unsupported(format!(
+                "'{}' resolves through the external link '{link}' to '{target}' in '{file}'; \
+                 this writer does not open the file an external link names",
+                path.trim_start_matches('/')
+            ))),
+        }
+    }
+
+    /// `path` with its group components resolved and its last component kept
+    /// as written, no leading `/`: the last component is the link a create
+    /// or a delete acts on, and `H5Ldelete` never follows it (`H5L__create_real`
+    /// does, but any link it finds there refuses the create, so a name taken
+    /// by a link answers the same).
+    fn resolve_parent(&self, path: &str) -> IoResult<String> {
+        let path = path.trim_start_matches('/');
+        match path.rsplit_once('/') {
+            None => Ok(path.to_string()),
+            Some((dir, leaf)) => match self.resolve_path(dir)?.as_str() {
+                "" => Ok(leaf.to_string()),
+                dir => Ok(format!("{dir}/{leaf}")),
+            },
+        }
     }
 
     /// Total number of hard links resolving to an object: its own tree link
@@ -8833,7 +8870,7 @@ impl Hdf5Writer {
     /// The object an object reference's path names, as a hard-link target;
     /// `None` for the root group, which has no registry slot.
     fn object_reference_target(&self, path: &str) -> IoResult<Option<HardLinkTarget>> {
-        let rel = self.canonical_dataset_path(path.trim_matches('/'));
+        let rel = self.resolve_path(path.trim_end_matches('/'))?;
         if rel.is_empty() {
             return Ok(None);
         }
@@ -8983,9 +9020,9 @@ impl Hdf5Writer {
     }
 
     fn group_index(&self, path: &str) -> IoResult<usize> {
-        let path = self.canonical_group_path(path);
+        let path = self.resolve_path(path)?;
         self.live_group_named(&path)
-            .ok_or_else(|| crate::io::IoError::NotFound(format!("group '{path}' not found")))
+            .ok_or_else(|| crate::io::IoError::NotFound(format!("group '/{path}' not found")))
     }
 
     /// Drop the reference value recorded for `scope`'s attribute `name`.
@@ -9445,34 +9482,6 @@ impl Hdf5Writer {
         }
     }
 
-    /// Refuse a caller path that would have to leave this file through one of
-    /// the external links a reopened file brought in.
-    ///
-    /// The reader follows such a path into the file the link names; the writer
-    /// cannot, because it models one file and would have to write into
-    /// another. Saying which link stops the path — rather than reporting the
-    /// name as absent, or worse, creating a second link of that name beside
-    /// it — is the whole of what write mode does here.
-    pub(crate) fn reject_external_traversal(&self, path: &str) -> IoResult<()> {
-        let path = path.trim_start_matches('/');
-        let crossing = self.preserved_link_paths().into_iter().find(|(p, class)| {
-            matches!(class, crate::io::reader::LinkClass::External { .. })
-                && (path == p || path.starts_with(&format!("{p}/")))
-        });
-        match crossing {
-            None => Ok(()),
-            Some((link, crate::io::reader::LinkClass::External { file, path: target })) => {
-                Err(crate::io::IoError::Unsupported(format!(
-                    "'{path}' resolves through the external link '{link}' to '{target}' in \
-                     '{file}'; this writer carries external links through a rewrite but does \
-                     not open the file they name"
-                )))
-            }
-            // `find` matched on the External arm, so no other class reaches here.
-            Some(_) => Ok(()),
-        }
-    }
-
     /// Resolve `name` to a live dataset index, reporting *why* it does not
     /// resolve rather than collapsing every cause into absence.
     ///
@@ -9481,24 +9490,23 @@ impl Hdf5Writer {
     ///
     /// [`Hdf5Reader::open_dataset_with`]: crate::io::reader::Hdf5Reader::open_dataset_with
     pub(crate) fn open_dataset_index(&self, name: &str) -> IoResult<usize> {
-        self.reject_external_traversal(name)?;
-        self.reject_preserved_object(name)?;
-        self.dataset_index(name)
+        let path = self.resolve_path(name)?;
+        self.reject_preserved_object(&path)?;
+        self.dataset_at(&path)
             .ok_or_else(|| crate::io::IoError::NotFound(name.to_string()))
     }
 
     /// The tree path of the live group `path` names, the group twin of
     /// [`open_dataset_index`](Self::open_dataset_index).
     pub(crate) fn open_group_path(&self, path: &str) -> IoResult<String> {
-        self.reject_external_traversal(path)?;
-        self.reject_preserved_object(path)?;
-        let canonical = self.canonical_group_path(path);
-        if canonical == "/" {
-            return Ok(canonical);
+        let resolved = self.resolve_path(path)?;
+        self.reject_preserved_object(&resolved)?;
+        if resolved.is_empty() {
+            return Ok("/".to_string());
         }
         let gi = self
-            .group_index(&canonical)
-            .map_err(|_| crate::io::IoError::NotFound(path.to_string()))?;
+            .live_group_named(&resolved)
+            .ok_or_else(|| crate::io::IoError::NotFound(path.to_string()))?;
         Ok(self.grp(gi).lock().name.clone())
     }
 
@@ -13412,10 +13420,7 @@ impl Hdf5Writer {
         match target {
             AttrTarget::Root => Ok(f(&mut self.root_attributes.lock())),
             AttrTarget::Group(path) => {
-                let path = self.canonical_group_path(path);
-                let gi = self.live_group_named(&path).ok_or_else(|| {
-                    crate::io::IoError::NotFound(format!("group '{path}' not found"))
-                })?;
+                let gi = self.group_index(path)?;
                 Ok(f(&mut self.grp(gi).lock().attributes))
             }
             AttrTarget::Dataset(index) => {
@@ -17880,7 +17885,7 @@ impl Hdf5Writer {
         view: &mut FileHandle,
         meta: &FileMeta,
     ) -> IoResult<Option<CommittedDatatypeInfo>> {
-        let path = self.canonical_dataset_path(path);
+        let path = self.resolve_path(path)?;
         let committed = self.live_datatype_named(&path);
         if let Some(i) = committed {
             let header = self.build_committed_datatype_header(

@@ -490,7 +490,7 @@ enum Rewrite<'a> {
 /// `H5G_traverse` does: a value starting with `/` is absolute, anything else
 /// is relative to that group. `.` and `..` components fold. The result has no
 /// leading `/`.
-fn resolve_link_value(link_path: &str, value: &str) -> String {
+pub(crate) fn resolve_link_value(link_path: &str, value: &str) -> String {
     let mut components: Vec<&str> = Vec::new();
     if !value.starts_with('/') {
         // The link's own parent group is everything before its last component.
