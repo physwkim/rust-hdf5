@@ -1359,7 +1359,7 @@ impl DatasetInfo {
             DataLayoutMessage::chunked_v4_farray(
                 self.layout_version,
                 layout_dims(&fa.chunk_dims),
-                FixedArrayParams::default_params(),
+                fa.farray_params.clone(),
                 fa.fa_header_addr,
             )
         } else if let Some(ref bt2) = self.btree_v2 {
@@ -2216,6 +2216,9 @@ pub struct FixedArrayDatasetInfo {
     pub fa_header: FixedArrayHeader,
     /// In-memory copy of the FA data block.
     pub fa_dblk: FixedArrayDataBlock,
+    /// The layout message's copy of the creation parameters, which only
+    /// creation reads.
+    pub farray_params: FixedArrayParams,
     /// Number of chunks written so far.
     pub chunks_written: u64,
     /// Set by every index change; cleared only by [`Hdf5Writer::flush_dataset_synced`].
@@ -3441,6 +3444,7 @@ fn rebuild_dataset(
             index_address,
             index_type,
             earray_params,
+            farray_params,
             single_chunk_filter,
             ..
         } => {
@@ -3589,6 +3593,9 @@ fn rebuild_dataset(
                         fa_dblk_addr: fa_header.data_blk_addr,
                         fa_header,
                         fa_dblk,
+                        farray_params: farray_params
+                            .clone()
+                            .unwrap_or_else(FixedArrayParams::default_params),
                         // Chunks written this session, matching the
                         // EA reconstruction above.
                         chunks_written: 0,
@@ -15565,6 +15572,7 @@ impl Hdf5Writer {
                     fa_dblk_addr,
                     fa_header,
                     fa_dblk,
+                    farray_params: FixedArrayParams::default_params(),
                     chunks_written: 0,
                     unflushed: true,
                 }),
