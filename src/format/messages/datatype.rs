@@ -32,6 +32,27 @@ const DT_VERSION_PACKED: u8 = 3;
 /// `H5O__dtype_size` accounts for the same way (H5Odtype.c:1606-1611).
 const V1_COMPOUND_MEMBER_ARRAY_BYTES: usize = 28;
 
+/// The size field of the datatype message `buf` starts with, which a
+/// successful decode of that message has already bounds-checked.
+fn stored_size(buf: &[u8]) -> u32 {
+    u32::from_le_bytes([buf[4], buf[5], buf[6], buf[7]])
+}
+
+/// The bits `pos..pos + len` of a `size`-byte atomic type, refused when empty
+/// or past its end as `H5O__dtype_decode_helper` refuses them.
+fn bit_range(what: &str, size: u32, pos: u16, len: u16) -> FormatResult<std::ops::Range<u64>> {
+    let bits = u64::from(pos)..u64::from(pos) + u64::from(len);
+    if bits.is_empty() {
+        return Err(FormatError::InvalidData(format!("{what} has zero bits")));
+    }
+    if bits.end > u64::from(size) * 8 {
+        return Err(FormatError::InvalidData(format!(
+            "{what} bits {bits:?} run past the {size}-byte type"
+        )));
+    }
+    Ok(bits)
+}
+
 /// A compound member's name, byte offset and version-1 array dimensions, and
 /// where its datatype starts.
 fn decode_member_header(
@@ -73,8 +94,8 @@ fn decode_member_header(
     Ok((name, offset, array_dims, pos))
 }
 
-/// The bytes `[offset, end)` a compound member covers, refused when its type
-/// is zero-sized or it runs past the compound's `size`.
+/// The bytes `[offset, end)` a compound member covers, refused when it runs
+/// past the compound's `size`.
 fn member_span(
     name: &str,
     offset: u32,
@@ -82,11 +103,6 @@ fn member_span(
     array_dims: &[u32],
     size: u32,
 ) -> FormatResult<(u64, u64)> {
-    if stored == 0 {
-        return Err(FormatError::InvalidData(format!(
-            "compound member '{name}' has a zero-sized type"
-        )));
-    }
     let span = array_dims
         .iter()
         .fold(u64::from(stored), |n, &d| n.saturating_mul(u64::from(d)));
@@ -1517,6 +1533,9 @@ impl DatatypeMessage {
         if !(1..=DT_VERSION_LATEST).contains(&version) {
             return Err(FormatError::InvalidVersion(version));
         }
+        if size == 0 {
+            return Err(FormatError::InvalidData("datatype size is zero".into()));
+        }
 
         versions.push(DatatypeNodeVersion {
             depth,
@@ -1543,7 +1562,7 @@ impl DatatypeMessage {
             ),
             CLASS_ENUM => Self::decode_enum(buf, version, flags0, flags1, size, depth, versions),
             CLASS_VLEN => Self::decode_vlen(buf, flags0, flags1, depth, versions),
-            CLASS_ARRAY => Self::decode_array(buf, version, depth, versions),
+            CLASS_ARRAY => Self::decode_array(buf, version, size, depth, versions),
             CLASS_REFERENCE => Self::decode_reference(flags0, size),
             _ => Err(FormatError::UnsupportedFeature(format!(
                 "datatype class {}",
@@ -1564,6 +1583,7 @@ impl DatatypeMessage {
 
         let bit_offset = u16::from_le_bytes([buf[8], buf[9]]);
         let bit_precision = u16::from_le_bytes([buf[10], buf[11]]);
+        bit_range("integer", size, bit_offset, bit_precision)?;
 
         Ok((
             Self::FixedPoint {
@@ -1602,6 +1622,36 @@ impl DatatypeMessage {
         let mantissa_size = buf[15];
         let exponent_bias = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
 
+        if (flags0 >> 4) & 0x03 == 3 {
+            return Err(FormatError::InvalidData(
+                "unknown floating-point normalization".into(),
+            ));
+        }
+        let sign = bit_range("float sign", size, sign_location.into(), 1)?;
+        let exponent = bit_range(
+            "float exponent",
+            size,
+            exponent_location.into(),
+            exponent_size.into(),
+        )?;
+        let mantissa = bit_range(
+            "float mantissa",
+            size,
+            mantissa_location.into(),
+            mantissa_size.into(),
+        )?;
+        for (a, b, what) in [
+            (&sign, &exponent, "sign and exponent"),
+            (&sign, &mantissa, "sign and mantissa"),
+            (&exponent, &mantissa, "exponent and mantissa"),
+        ] {
+            if a.start < b.end && b.start < a.end {
+                return Err(FormatError::InvalidData(format!(
+                    "float {what} bits overlap"
+                )));
+            }
+        }
+
         Ok((
             Self::FloatingPoint {
                 size,
@@ -1629,12 +1679,15 @@ impl DatatypeMessage {
             });
         }
         let byte_order = atomic_byte_order(flags0, false)?;
+        let bit_offset = u16::from_le_bytes([buf[8], buf[9]]);
+        let bit_precision = u16::from_le_bytes([buf[10], buf[11]]);
+        bit_range("bitfield", size, bit_offset, bit_precision)?;
         Ok((
             Self::BitField {
                 size,
                 byte_order,
-                bit_offset: u16::from_le_bytes([buf[8], buf[9]]),
-                bit_precision: u16::from_le_bytes([buf[10], buf[11]]),
+                bit_offset,
+                bit_precision,
             },
             12,
         ))
@@ -1701,8 +1754,7 @@ impl DatatypeMessage {
 
             // Member datatype (recursive)
             let (member_dt, dt_consumed) = Self::decode_inner(&buf[pos..], depth + 1, versions)?;
-            let stored =
-                u32::from_le_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]);
+            let stored = stored_size(&buf[pos..]);
             pos += dt_consumed;
 
             spans.push(member_span(&name, offset, stored, &array_dims, size)?);
@@ -1742,12 +1794,21 @@ impl DatatypeMessage {
 
         // Base datatype
         let (base_dt, base_consumed) = Self::decode_inner(&buf[pos..], depth + 1, versions)?;
+        let stored = stored_size(&buf[pos..]);
+        if stored != size {
+            return Err(FormatError::InvalidData(format!(
+                "enum size {size} does not match its {stored}-byte base type"
+            )));
+        }
         pos += base_consumed;
 
         // Member names (null-terminated, padded to 8-byte boundary for v1)
         let mut names = Vec::with_capacity(num_members);
         for _ in 0..num_members {
             let (name, next) = decode_name_field(buf, pos, version, "enum")?;
+            if name.is_empty() {
+                return Err(FormatError::InvalidData("enum member name is empty".into()));
+            }
             pos = next;
             names.push(name);
         }
@@ -1786,6 +1847,11 @@ impl DatatypeMessage {
         // layout at all: libhdf5 only checks that the parent's version
         // does not exceed this one.
         let vlen_type = flags0 & 0x0F;
+        if vlen_type > 1 {
+            return Err(FormatError::InvalidData(format!(
+                "invalid variable-length type {vlen_type}"
+            )));
+        }
         // Only a string-type vlen carries these: `H5Odtype.c` reads
         // `pad` from bits 4-7 of the first flag byte and `cset` from
         // the low nibble of the second.
@@ -1815,6 +1881,7 @@ impl DatatypeMessage {
     fn decode_array(
         buf: &[u8],
         version: u8,
+        size: u32,
         depth: usize,
         versions: &mut Vec<DatatypeNodeVersion>,
     ) -> FormatResult<(Self, usize)> {
@@ -1867,6 +1934,15 @@ impl DatatypeMessage {
 
         // Base datatype
         let (base_dt, base_consumed) = Self::decode_inner(&buf[pos..], depth + 1, versions)?;
+        let stored = stored_size(&buf[pos..]);
+        let expected = dims
+            .iter()
+            .try_fold(u64::from(stored), |n, &d| n.checked_mul(u64::from(d)));
+        if expected != Some(u64::from(size)) {
+            return Err(FormatError::InvalidData(format!(
+                "array datatype size {size} is not {dims:?} elements of {stored} bytes"
+            )));
+        }
         pos += base_consumed;
 
         Ok((
@@ -1977,13 +2053,13 @@ mod tests {
         // A crafted chain of vlen-of-vlen-of-... datatypes (8 bytes per
         // level) must be rejected by the depth guard, not recurse until the
         // stack overflows. Each level: byte0 = class 9 (vlen) | version 1.
-        let vlen = [(CLASS_VLEN | (1 << 4)), 1, 0, 0, 0, 0, 0, 0].as_slice();
+        let vlen = [(CLASS_VLEN | (1 << 4)), 1, 0, 0, 16, 0, 0, 0].as_slice();
         // A version-3 one-byte compound whose member "a" is at offset 0.
         let compound = [CLASS_COMPOUND | (3 << 4), 1, 0, 0, 1, 0, 0, 0, b'a', 0, 0].as_slice();
         for level in [vlen, compound] {
             let result = DatatypeMessage::decode(&level.repeat(4096), &ctx());
             assert!(
-                matches!(result, Err(FormatError::InvalidData(_))),
+                matches!(&result, Err(FormatError::InvalidData(m)) if m.contains("depth")),
                 "expected depth-limit error, got {result:?}"
             );
         }
@@ -3141,6 +3217,65 @@ mod tests {
                 compound(12, &[("y", 6), ("x", 0), ("z", 3)]),
             ),
             ("same name", compound(8, &[("x", 0), ("x", 4)])),
+        ];
+        let accepted: Vec<&str> = cases
+            .iter()
+            .filter(|(_, bytes)| DatatypeMessage::decode(bytes, &ctx()).is_ok())
+            .map(|(case, _)| *case)
+            .collect();
+        assert!(accepted.is_empty(), "{accepted:?}");
+    }
+
+    /// The atomic fields and parent sizes `H5O__dtype_decode_helper` refuses
+    /// (H5Odtype.c), each patched into an otherwise valid encoding.
+    #[test]
+    fn a_datatype_field_libhdf5_refuses_does_not_decode() {
+        let patched = |dt: DatatypeMessage, at: usize, bytes: &[u8]| {
+            let mut buf = dt.encode(&ctx());
+            assert!(DatatypeMessage::decode(&buf, &ctx()).is_ok());
+            buf[at..at + bytes.len()].copy_from_slice(bytes);
+            buf
+        };
+        let u32_t = DatatypeMessage::u32_type;
+        let f32_t = DatatypeMessage::f32_type;
+        let bitfield = DatatypeMessage::BitField {
+            size: 1,
+            byte_order: ByteOrder::LittleEndian,
+            bit_offset: 0,
+            bit_precision: 8,
+        };
+        let member = |name: &str| EnumMember {
+            name: name.to_string(),
+            value: vec![0],
+        };
+        let enum_t =
+            |name| DatatypeMessage::enumeration(DatatypeMessage::u8_type(), vec![member(name)]);
+        let vlen = DatatypeMessage::VarLenSequence {
+            base: Box::new(DatatypeMessage::u8_type()),
+        };
+        let mut empty_enum_name = enum_t("a").encode(&ctx());
+        let name_at = empty_enum_name.len() - 8 - 1;
+        assert_eq!(empty_enum_name[name_at], b'a');
+        empty_enum_name[name_at] = 0;
+
+        let cases = [
+            ("size zero", patched(u32_t(), 4, &[0, 0, 0, 0])),
+            ("integer precision zero", patched(u32_t(), 10, &[0, 0])),
+            ("integer past the end", patched(u32_t(), 8, &[1, 0])),
+            ("bitfield past the end", patched(bitfield, 8, &[1, 0])),
+            ("float normalization 3", patched(f32_t(), 1, &[0x30])),
+            ("float sign past the end", patched(f32_t(), 2, &[32])),
+            ("float exponent size zero", patched(f32_t(), 13, &[0])),
+            ("float mantissa past the end", patched(f32_t(), 14, &[10])),
+            ("float sign in exponent", patched(f32_t(), 2, &[25])),
+            ("float exponent in mantissa", patched(f32_t(), 12, &[22])),
+            ("enum size", patched(enum_t("a"), 4, &[4])),
+            ("enum empty name", empty_enum_name),
+            ("vlen type 2", patched(vlen, 1, &[2])),
+            (
+                "array size",
+                patched(DatatypeMessage::array(vec![3], u32_t()), 4, &[8]),
+            ),
         ];
         let accepted: Vec<&str> = cases
             .iter()

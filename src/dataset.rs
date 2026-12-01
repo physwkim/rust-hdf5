@@ -8203,12 +8203,12 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
-    /// A file declaring a zero-width fixed string is an error, not the panic
-    /// `chunks_exact(0)` would raise. Nothing in this crate writes one, so the
+    /// A file declaring a zero-width fixed string does not open, as libhdf5
+    /// refuses a zero-sized datatype. Nothing in this crate writes one, so the
     /// test patches the width in the encoded datatype message down to zero and
     /// re-stamps the object header's checksum over the result.
     #[test]
-    fn read_strings_rejects_a_zero_width_fixed_string_dataset() {
+    fn a_zero_width_fixed_string_dataset_does_not_open() {
         use crate::format::checksum::checksum_metadata;
         use crate::format::object_header::OHDR_SIGNATURE;
 
@@ -8257,11 +8257,10 @@ mod tests {
         let file = H5File::open(&path).unwrap();
         let err = file
             .dataset("labels")
-            .unwrap()
-            .read_strings()
-            .unwrap_err()
+            .err()
+            .expect("a zero-sized datatype opened")
             .to_string();
-        assert!(err.contains("zero width"), "got: {err}");
+        assert!(err.contains("datatype size is zero"), "got: {err}");
         std::fs::remove_file(&path).ok();
     }
 
