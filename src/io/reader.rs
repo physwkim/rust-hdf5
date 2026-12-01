@@ -808,6 +808,7 @@ impl<'a> CatalogWalk<'a> {
                 self.catalog.datatypes.insert(full_name, *info);
                 return Ok(());
             }
+            ObjectKind::Unknown => return Ok(()),
             ObjectKind::Group => {}
         }
 
@@ -931,37 +932,48 @@ fn describe_link_storage(
 /// the file did not contain it. Each outcome now has its own name, so no
 /// caller can turn "unreadable" back into "absent".
 enum ObjectKind {
-    /// A dataset: it carries a datatype, a dataspace and a data layout, and
-    /// every message the payload depends on decoded.
+    /// A dataset whose every message the payload depends on decoded.
     Dataset(Box<DatasetReadInfo>),
-    /// A dataset whose payload depends on a message this crate cannot decode.
-    /// The string names what stopped it and reaches the caller of any typed
-    /// access to the name.
+    /// A dataset whose payload depends on a message this crate cannot decode,
+    /// or that has no layout. The string names what stopped it and reaches
+    /// the caller of any typed access to the name.
     UnreadableDataset(String),
-    /// A group: it carries link, link-info, symbol-table or group-info
-    /// storage, or none of the messages that identify anything else.
     Group,
-    /// A committed (named) datatype object: a datatype message with neither
-    /// group storage nor the dataspace/layout pair a dataset needs.
     CommittedDatatype(Box<CommittedDatatypeInfo>),
+    /// An object libhdf5 cannot determine the type of, and so opens as
+    /// nothing; only its link is listed.
+    Unknown,
 }
 
-/// Whether a header's messages say it is a committed (named) datatype: a
-/// datatype message, no group storage, and not the dataspace/layout pair a
-/// dataset needs.
-///
-/// The one authority for that question. [`Hdf5Reader::classify_object`] asks it
-/// of a file being read and `ReopenWalk::plan` of one being appended to, and a
-/// header that is a named datatype to one and an unclassifiable object to the
-/// other is how `named_datatype_names` came to answer differently in the two
-/// modes for the same file.
-pub(crate) fn header_is_committed_datatype(header: &ObjectHeader) -> bool {
-    let present = |t: u16| header.messages.iter().any(|m| m.msg_type == t);
-    let is_group = present(MSG_LINK)
-        || present(MSG_LINK_INFO)
-        || present(MSG_SYMBOL_TABLE)
-        || present(MSG_GROUP_INFO);
-    !is_group && present(MSG_DATATYPE) && !(present(MSG_DATASPACE) && present(MSG_DATA_LAYOUT))
+/// What an object is, decided as `H5O__obj_class_real` decides it: by which
+/// messages its header holds, tried group first, then dataset, then named
+/// datatype. The one authority, for a file being read and one being appended
+/// to alike.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ObjectClass {
+    /// A symbol table or link info message (`H5O__group_isa`), whatever else
+    /// the header holds.
+    Group,
+    /// A datatype and a dataspace message (`H5O__dset_isa`).
+    Dataset,
+    /// A datatype message (`H5O__dtype_isa`).
+    Datatype,
+}
+
+impl ObjectClass {
+    /// `None` is libhdf5's "unable to determine object type".
+    pub(crate) fn of(header: &ObjectHeader) -> Option<Self> {
+        let present = |t: u16| header.messages.iter().any(|m| m.msg_type == t);
+        if present(MSG_SYMBOL_TABLE) || present(MSG_LINK_INFO) {
+            Some(Self::Group)
+        } else if present(MSG_DATATYPE) && present(MSG_DATASPACE) {
+            Some(Self::Dataset)
+        } else if present(MSG_DATATYPE) {
+            Some(Self::Datatype)
+        } else {
+            None
+        }
+    }
 }
 
 /// A committed (named) datatype as read from its own object header.
@@ -4449,11 +4461,9 @@ impl Hdf5Reader {
     /// Classify one object from its (already read) header, and decode the
     /// dataset metadata while doing so.
     ///
-    /// The class comes from which messages are present, never from whether
-    /// they decode: an object holding a datatype, a dataspace and a data
-    /// layout is a dataset even when this crate cannot decode one of them,
-    /// and it says so as [`ObjectKind::UnreadableDataset`] rather than
-    /// vanishing.
+    /// The class comes from which messages are present ([`ObjectClass`]),
+    /// never from whether they decode: a dataset this crate cannot decode
+    /// says so as [`ObjectKind::UnreadableDataset`] rather than vanishing.
     ///
     /// Only the messages the payload depends on can make a dataset
     /// unreadable. A failed *attribute* decode leaves the dataset itself
@@ -4466,23 +4476,15 @@ impl Hdf5Reader {
         addr: u64,
     ) -> ObjectKind {
         let ctx = &meta.ctx;
-        let present = |t: u16| header.messages.iter().any(|m| m.msg_type == t);
-        let is_group = present(MSG_LINK)
-            || present(MSG_LINK_INFO)
-            || present(MSG_SYMBOL_TABLE)
-            || present(MSG_GROUP_INFO);
-        if is_group {
-            return ObjectKind::Group;
-        }
-        if header_is_committed_datatype(header) {
-            return ObjectKind::CommittedDatatype(Box::new(Self::committed_datatype(
-                handle, header, meta,
-            )));
-        }
-        let is_dataset =
-            present(MSG_DATATYPE) && present(MSG_DATASPACE) && present(MSG_DATA_LAYOUT);
-        if !is_dataset {
-            return ObjectKind::Group;
+        match ObjectClass::of(header) {
+            Some(ObjectClass::Dataset) => {}
+            Some(ObjectClass::Group) => return ObjectKind::Group,
+            Some(ObjectClass::Datatype) => {
+                return ObjectKind::CommittedDatatype(Box::new(Self::committed_datatype(
+                    handle, header, meta,
+                )))
+            }
+            None => return ObjectKind::Unknown,
         }
 
         let mut datatype = None;
@@ -4566,6 +4568,9 @@ impl Hdf5Reader {
                 }
                 _ => {}
             }
+        }
+        if layout_bytes.is_none() {
+            block("it has no data layout message".into());
         }
 
         let layout = match (layout_bytes, &dataspace, &datatype) {

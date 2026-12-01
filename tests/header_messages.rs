@@ -1086,3 +1086,125 @@ fn a_rewrite_keeps_the_old_fill_value_message_it_found() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// `retype(path, name, old, new)`: change the type of the first `old` message
+/// in `name`'s version-1 header to `new`, leaving its body as it is.
+const RETYPE: &str = r#"
+def retype(path, name, old, new):
+    with h5py.File(path, 'r') as f:
+        addr = h5py.h5o.get_info(f[name].id).addr
+    b = bytearray(open(path, 'rb').read())
+    ver, _, nmesgs, rc, size = struct.unpack_from('<BBHII', b, addr)
+    assert ver == 1
+    chunks = [(addr + 16, addr + 16 + size)]
+    while chunks:
+        p, end = chunks.pop(0)
+        while p < end:
+            t, sz = struct.unpack_from('<HH', b, p)
+            if t == 0x10:
+                at, length = struct.unpack_from('<QQ', b, p + 8)
+                chunks.append((at, at + length))
+            if t == old:
+                struct.pack_into('<H', b, p, new)
+                open(path, 'wb').write(b)
+                return
+            p += 8 + sz
+    raise SystemExit('no such message')
+"#;
+
+fn h5py_class(interp: &str, path: &std::path::Path, name: &str) -> String {
+    py(
+        interp,
+        &format!(
+            "with h5py.File(r'{p}', 'r') as f:\n\
+             \x20   try:\n\
+             \x20       o = f['{name}']\n\
+             \x20       print(type(o).__name__, sorted(o) if isinstance(o, h5py.Group) else '')\n\
+             \x20   except KeyError as e:\n\
+             \x20       print('unknown' if 'unable to determine object type' in str(e) else e)",
+            p = path.display()
+        ),
+    )
+}
+
+/// `H5O__obj_class_real` tries group first: a dataset header that also holds
+/// a link info message is a group, in a file being read and one being
+/// appended to alike.
+#[test]
+fn a_header_with_group_storage_is_a_group_whatever_else_it_holds() {
+    let Some(interp) = python() else { return };
+    let dir = tmp_dir("hybrid");
+    let path = dir.join("hybrid.h5");
+    py(
+        interp,
+        &format!(
+            "{SPLICE}\n\
+             path = r'{p}'\n\
+             with h5py.File(path, 'w') as f:\n\
+             \x20   f.create_dataset('d', data=[1, 2, 3, 4], dtype='<i4')\n\
+             \x20   f['d'].attrs['pad'] = np.zeros(8)\n\
+             \x20   del f['d'].attrs['pad']\n\
+             # link info version 0, no flags, no heap, no name index\n\
+             splice(path, 'd', 0x02, 0, bytes([0, 0]) + b'\\xff' * 16)\n",
+            p = path.display()
+        ),
+    );
+    assert_eq!(h5py_class(interp, &path, "d"), "Group []");
+    {
+        let file = H5File::open(&path).unwrap();
+        assert!(file.dataset("d").is_err());
+        let root = file.root_group();
+        assert_eq!(root.group_names().unwrap(), ["d"]);
+        assert!(root.dataset_names().unwrap().is_empty());
+        assert!(root.group("d").unwrap().link_names().unwrap().is_empty());
+    }
+    {
+        let file = H5File::open_rw(&path).unwrap();
+        assert!(file.dataset("d").is_err());
+        file.create_group("d/child").unwrap();
+        file.close().unwrap();
+    }
+    assert_eq!(h5py_class(interp, &path, "d"), "Group ['child']");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A header with neither group storage nor a datatype message is an object
+/// libhdf5 cannot determine the type of: its link is listed, it opens as
+/// nothing, and a rewrite of the file keeps it as it was.
+#[test]
+fn a_header_libhdf5_cannot_type_is_listed_but_opens_as_nothing() {
+    let Some(interp) = python() else { return };
+    let dir = tmp_dir("untyped");
+    let path = dir.join("untyped.h5");
+    py(
+        interp,
+        &format!(
+            "{RETYPE}\n\
+             path = r'{p}'\n\
+             with h5py.File(path, 'w') as f:\n\
+             \x20   f.create_group('g').attrs['keep'] = 1\n\
+             retype(path, 'g', 0x11, 0x00)\n",
+            p = path.display()
+        ),
+    );
+    assert_eq!(h5py_class(interp, &path, "g"), "unknown");
+    let check = |file: &H5File| {
+        let root = file.root_group();
+        assert!(root.link_names().unwrap().contains(&"g".to_string()));
+        assert!(!root.group_names().unwrap().contains(&"g".to_string()));
+        assert!(!root.dataset_names().unwrap().contains(&"g".to_string()));
+        assert!(root.group("g").is_err());
+        assert!(file.dataset("g").is_err());
+    };
+    check(&H5File::open(&path).unwrap());
+    {
+        let file = H5File::open_rw(&path).unwrap();
+        check(&file);
+        file.create_group("h").unwrap();
+        file.close().unwrap();
+    }
+    assert_eq!(h5py_class(interp, &path, "g"), "unknown");
+    assert_eq!(h5py_class(interp, &path, "h"), "Group []");
+    check(&H5File::open(&path).unwrap());
+    std::fs::remove_dir_all(&dir).ok();
+}

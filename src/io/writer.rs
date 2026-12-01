@@ -2934,7 +2934,7 @@ pub enum PreservedKind {
     /// target, is what could not be expressed.
     Unclassified,
     /// A committed (named) datatype, by
-    /// [`header_is_committed_datatype`](crate::io::reader::header_is_committed_datatype).
+    /// [`ObjectClass`](crate::io::reader::ObjectClass).
     NamedDatatype,
     /// The root group, which the registry names only from the superblock.
     Root,
@@ -3171,9 +3171,6 @@ impl<'a> ReopenWalk<'a> {
         let mut links = Vec::new();
         let mut group_info = None;
         let mut stab = None;
-        // A datatype, dataspace or layout message says the object is not a
-        // group, whether or not the three a dataset needs are all there.
-        let mut dataset_shaped = false;
 
         for msg in header.read_messages() {
             let consumed = matches!(
@@ -3218,18 +3215,15 @@ impl<'a> ReopenWalk<'a> {
             }
             match msg.msg_type {
                 MSG_DATATYPE => {
-                    dataset_shaped = true;
                     let (dt, _) = consume!(DatatypeMessage::decode(&msg.data, ctx), "datatype");
                     datatype = Some(dt);
                 }
                 MSG_DATASPACE => {
-                    dataset_shaped = true;
                     let version = msg.data.first().copied().unwrap_or(1);
                     let (ds, _) = consume!(DataspaceMessage::decode(&msg.data, ctx), "dataspace");
                     dataspace = Some((ds, version));
                 }
                 MSG_DATA_LAYOUT => {
-                    dataset_shaped = true;
                     layout_bytes = Some(&msg.data[..]);
                 }
                 MSG_FILTER_PIPELINE => {
@@ -3244,7 +3238,6 @@ impl<'a> ReopenWalk<'a> {
                 }
                 MSG_FILL_VALUE_OLD => old_fill = Some(msg),
                 MSG_EXTERNAL_FILE_LIST => {
-                    dataset_shaped = true;
                     let (efl, _) = consume!(
                         ExternalFileListMessage::decode(&msg.data, ctx),
                         "external file list"
@@ -3358,36 +3351,67 @@ impl<'a> ReopenWalk<'a> {
             }
         }
 
-        let layout = match (layout_bytes, &dataspace, &datatype) {
-            (Some(bytes), Some((ds, _)), Some(dt)) => {
-                match DataLayoutMessage::decode_in_dataset(bytes, ctx, ds, dt) {
-                    Ok((dl, _)) => Some(dl),
+        use crate::io::reader::ObjectClass;
+        match (ObjectClass::of(&header), datatype, dataspace, layout_bytes) {
+            (Some(ObjectClass::Group), ..) => {
+                let carried = match carried_messages(
+                    &header,
+                    format,
+                    &[MSG_LINK, MSG_LINK_INFO, MSG_GROUP_INFO, MSG_SYMBOL_TABLE],
+                ) {
+                    Ok(c) => c,
+                    Err(why) => return Ok(ObjectPlan::preserve(why)),
+                };
+                Ok(ObjectPlan::Group {
+                    parts: Box::new(GroupParts {
+                        header_blocks,
+                        attributes,
+                        track_order,
+                        times,
+                        attr_phase_change: header.attr_phase_change,
+                        group_info,
+                        dense: DenseCarry {
+                            attrs: dense_attrs,
+                            links: dense_links,
+                        },
+                        stab,
+                        nlink,
+                        carried,
+                    }),
+                    links,
+                })
+            }
+            (
+                Some(ObjectClass::Dataset),
+                Some(datatype),
+                Some((dataspace, dataspace_version)),
+                Some(layout_bytes),
+            ) => {
+                let layout = match DataLayoutMessage::decode_in_dataset(
+                    layout_bytes,
+                    ctx,
+                    &dataspace,
+                    &datatype,
+                ) {
+                    Ok((dl, _)) => dl,
                     Err(e) => {
                         return Ok(ObjectPlan::preserve(format!(
                             "its data layout message does not decode: {e}"
                         )))
                     }
+                };
+                // libhdf5 refuses a layout that disagrees with its sibling
+                // dataspace and datatype as the dataset opens
+                // (`H5O__layout_decode` for the chunk rank, `H5D__compact_init`
+                // for the compact size); modelled anyway, the disagreement
+                // would be read at the wrong rank or past the compact payload,
+                // so the dataset keeps its bytes, exactly as unreadable as the
+                // file already had it.
+                if let Err(e) = layout.check_against_dataset(&dataspace, &datatype, ctx) {
+                    return Ok(ObjectPlan::preserve(format!(
+                        "its layout doesn't fit its dataspace and datatype: {e}"
+                    )));
                 }
-            }
-            _ => None,
-        };
-
-        // libhdf5 refuses a layout that disagrees with its sibling dataspace
-        // and datatype as the dataset opens (`H5O__layout_decode` for the
-        // chunk rank, `H5D__compact_init` for the compact size); modelled
-        // anyway, the disagreement would be read at the wrong rank or past
-        // the compact payload, so the dataset keeps its bytes, exactly as
-        // unreadable as the file already had it.
-        if let (Some((ds, _)), Some(dt), Some(dl)) = (&dataspace, &datatype, &layout) {
-            if let Err(e) = dl.check_against_dataset(ds, dt, ctx) {
-                return Ok(ObjectPlan::preserve(format!(
-                    "its layout doesn't fit its dataspace and datatype: {e}"
-                )));
-            }
-        }
-
-        match (datatype, dataspace, layout) {
-            (Some(datatype), Some((dataspace, dataspace_version)), Some(layout)) => {
                 let carried = match carried_messages(
                     &header,
                     format,
@@ -3470,13 +3494,10 @@ impl<'a> ReopenWalk<'a> {
                     external,
                 })))
             }
-            // A committed (named) datatype has a datatype message and neither
-            // of the other two; so does a dataset whose header this crate only
-            // half understands. Neither is a group, and modelling either as
-            // one is what rewrote them into empty groups.
-            (Some(datatype), None, None)
-                if crate::io::reader::header_is_committed_datatype(&header) =>
-            {
+            (Some(ObjectClass::Dataset), ..) => Ok(ObjectPlan::preserve(
+                "it is a dataset with no data layout message",
+            )),
+            (Some(ObjectClass::Datatype), Some(datatype), ..) => {
                 match crate::io::object_header_io::read_stored_header(handle, meta, addr) {
                     Ok(stored) => Ok(ObjectPlan::Datatype(Box::new(DatatypeParts {
                         datatype,
@@ -3488,46 +3509,10 @@ impl<'a> ReopenWalk<'a> {
                     }),
                 }
             }
-            _ if crate::io::reader::header_is_committed_datatype(&header) => {
-                Ok(ObjectPlan::Preserve {
-                    why: "it is a committed (named) datatype whose header holds a dataspace \
-                          message besides its type"
-                        .into(),
-                    kind: PreservedKind::NamedDatatype,
-                })
-            }
-            _ if dataset_shaped => Ok(ObjectPlan::preserve(
-                "it carries a datatype, dataspace or layout message but not the three a \
-                 dataset is built from; this writer models only groups and datasets",
+            _ => Ok(ObjectPlan::preserve(
+                "libhdf5 cannot determine its type: it holds no group storage and no datatype \
+                 message",
             )),
-            _ => {
-                let carried = match carried_messages(
-                    &header,
-                    format,
-                    &[MSG_LINK, MSG_LINK_INFO, MSG_GROUP_INFO, MSG_SYMBOL_TABLE],
-                ) {
-                    Ok(c) => c,
-                    Err(why) => return Ok(ObjectPlan::preserve(why)),
-                };
-                Ok(ObjectPlan::Group {
-                    parts: Box::new(GroupParts {
-                        header_blocks,
-                        attributes,
-                        track_order,
-                        times,
-                        attr_phase_change: header.attr_phase_change,
-                        group_info,
-                        dense: DenseCarry {
-                            attrs: dense_attrs,
-                            links: dense_links,
-                        },
-                        stab,
-                        nlink,
-                        carried,
-                    }),
-                    links,
-                })
-            }
         }
     }
 
@@ -7022,9 +7007,8 @@ impl Hdf5Writer {
                         match crate::io::object_header_io::read_stored_header(&handle, &meta, addr)
                         {
                             Ok(stored)
-                                if crate::io::reader::header_is_committed_datatype(
-                                    &stored.header,
-                                ) =>
+                                if crate::io::reader::ObjectClass::of(&stored.header)
+                                    == Some(crate::io::reader::ObjectClass::Datatype) =>
                             {
                                 let parts = DatatypeParts {
                                     datatype: parts.datatype.clone(),
