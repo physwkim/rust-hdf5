@@ -224,6 +224,35 @@ impl FillState {
             Self::Invalid(size) => Err(negative_size(*size)),
         }
     }
+
+    pub(crate) fn into_fill(self) -> FormatResult<Fill> {
+        match self {
+            Self::Undefined => Ok(Fill::Undefined),
+            Self::Default => Ok(Fill::Default),
+            Self::User(value) => Ok(Fill::User(value)),
+            Self::Invalid(size) => Err(negative_size(size)),
+        }
+    }
+}
+
+/// A dataset's fill value as its writer keeps it: a [`FillState`] that holds
+/// a value it can use.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) enum Fill {
+    Undefined,
+    #[default]
+    Default,
+    User(Vec<u8>),
+}
+
+impl Fill {
+    /// One element of the fill; `None` is zeros.
+    pub(crate) fn element(&self) -> Option<&[u8]> {
+        match self {
+            Self::User(value) => Some(value),
+            Self::Undefined | Self::Default => None,
+        }
+    }
 }
 
 pub(crate) fn negative_size(size: i32) -> FormatError {

@@ -42,7 +42,7 @@ use crate::format::messages::dataspace::DataspaceMessage;
 use crate::format::messages::datatype::{ByteOrder, DatatypeMessage, ReferenceKind};
 use crate::format::messages::external_file_list::{ExternalFileListMessage, UNLIMITED};
 use crate::format::messages::fill_value::{
-    DecodedFill, FillValueMessage, FILL_TIME_ALLOC, FILL_TIME_IFSET, FILL_TIME_NEVER,
+    DecodedFill, Fill, FillValueMessage, FILL_TIME_ALLOC, FILL_TIME_IFSET, FILL_TIME_NEVER,
 };
 use crate::format::messages::filter::{self, FilterPipeline};
 use crate::format::messages::group_info::GroupInfoMessage;
@@ -1101,10 +1101,9 @@ pub struct DatasetInfo {
     /// the way libhdf5 captures the DCPL. A dataset holds no links, so only
     /// the attribute half of [`TrackOrder`] applies to it.
     pub track_attr_order: CreationOrder,
-    /// User-defined fill value bytes (exactly one element wide). `None`
-    /// means default zero-fill; `Some` is emitted as a `fill_defined = 2`
-    /// fill-value message in the dataset object header.
-    pub fill_value: Option<Vec<u8>>,
+    /// The fill value; a user-defined one is exactly one element wide.
+    /// `Undefined` only comes from a file libhdf5 wrote.
+    pub fill: Fill,
     /// Fill value write time (`H5Pset_fill_time`'s `H5D_fill_time_t`, one of
     /// [`FILL_TIME_ALLOC`], [`FILL_TIME_NEVER`], [`FILL_TIME_IFSET`]),
     /// emitted verbatim into the fill-value message's write-time field.
@@ -1325,7 +1324,7 @@ impl DatasetInfo {
             DatatypeMessage::VarLenString { .. } | DatatypeMessage::VarLenSequence { .. }
         );
         let fill_write_time =
-            if is_vlen && self.fill_value.is_none() && self.fill_time == FILL_TIME_IFSET {
+            if is_vlen && self.fill == Fill::Default && self.fill_time == FILL_TIME_IFSET {
                 FILL_TIME_ALLOC
             } else {
                 self.fill_time
@@ -1339,8 +1338,12 @@ impl DatasetInfo {
         FillValueMessage {
             alloc_time,
             fill_write_time,
-            fill_defined: if self.fill_value.is_some() { 2 } else { 1 },
-            fill_value: self.fill_value.clone(),
+            fill_defined: match self.fill {
+                Fill::Undefined => 0,
+                Fill::Default => 1,
+                Fill::User(_) => 2,
+            },
+            fill_value: self.fill.element().map(<[u8]>::to_vec),
         }
     }
 
@@ -2750,9 +2753,9 @@ struct DatasetParts {
     read_format: ObjectFormat,
     layout: crate::format::messages::data_layout::DataLayoutMessage,
     filter_pipeline: Option<FilterPipeline>,
-    fill_value: Option<Vec<u8>>,
+    fill: Fill,
     /// The fill-value message's write-time byte, preserved across a
-    /// rewrite the same way `fill_value` is — an appended-to dataset must
+    /// rewrite the same way `fill` is — an appended-to dataset must
     /// keep the policy libhdf5 (or this writer) declared for it, not fall
     /// back to the `H5D_CRT_FILL_TIME_DEF` a fresh dataset gets.
     fill_write_time: u8,
@@ -2910,7 +2913,7 @@ impl<'a> ReopenWalk<'a> {
         let mut dataspace = None;
         let mut layout = None;
         let mut filter_pipeline = None;
-        let mut fill_value = None;
+        let mut fill = Fill::Default;
         // No fill-value message at all is the library default, the same
         // convention the reader-side decode (`Hdf5Reader::dataset_info`)
         // uses for `fill_defined`.
@@ -2998,10 +3001,8 @@ impl<'a> ReopenWalk<'a> {
                     }
                 }
                 MSG_FILL_VALUE => {
-                    let (fv, _) = consume!(FillValueMessage::decode(&msg.data), "fill value");
-                    if fv.fill_defined == 2 {
-                        fill_value = fv.fill_value;
-                    }
+                    let (fv, _) = consume!(DecodedFill::decode(&msg.data), "fill value");
+                    fill = consume!(fv.state.into_fill(), "fill value");
                     fill_write_time = fv.fill_write_time;
                 }
                 MSG_EXTERNAL_FILE_LIST => {
@@ -3169,7 +3170,7 @@ impl<'a> ReopenWalk<'a> {
                     },
                     layout,
                     filter_pipeline,
-                    fill_value,
+                    fill,
                     fill_write_time,
                     attributes,
                     track_order,
@@ -3321,7 +3322,7 @@ fn rebuild_dataset(
         read_format,
         layout: dl,
         filter_pipeline: fp,
-        fill_value,
+        fill,
         fill_write_time,
         attributes: attrs,
         track_order,
@@ -3367,7 +3368,7 @@ fn rebuild_dataset(
         // object; the rebuild sees one dataset at a time.
         creation_seq: 0,
         track_attr_order: track_order.attrs,
-        fill_value,
+        fill,
         fill_time: fill_write_time,
         // Preserve the on-disk layout version so finalize re-encodes
         // what it read: a v5 file reopened and appended to must not be
@@ -3772,7 +3773,7 @@ fn rebuild_dataset(
                     filter_mask,
                     chunks_written: 0,
                     // Whether this was created with early allocation isn't
-                    // recoverable here: `fill_value` above is only the
+                    // recoverable here: `fill` above is only the
                     // decoded fill bytes, not the fill-value message's
                     // `alloc_time` byte the layout was chosen under. A
                     // reopened dataset that later gets a header rewrite
@@ -11093,7 +11094,7 @@ impl Hdf5Writer {
                 nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
-                fill_value: None,
+                fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
                 layout_version: 4,
                 times: self.created_object_times(),
@@ -11288,7 +11289,7 @@ impl Hdf5Writer {
                 nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
-                fill_value: None,
+                fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
                 layout_version: 4,
                 times: self.created_object_times(),
@@ -11388,7 +11389,7 @@ impl Hdf5Writer {
                 nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
-                fill_value: None,
+                fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
                 layout_version: 4,
                 times: self.created_object_times(),
@@ -11458,7 +11459,7 @@ impl Hdf5Writer {
                 nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
-                fill_value: None,
+                fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
                 layout_version: 4,
                 times: self.created_object_times(),
@@ -11510,7 +11511,7 @@ impl Hdf5Writer {
                 nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
-                fill_value: None,
+                fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
                 layout_version: 4,
                 times: self.created_object_times(),
@@ -11609,7 +11610,7 @@ impl Hdf5Writer {
                 nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
-                fill_value: None,
+                fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
                 layout_version,
                 times: self.created_object_times(),
@@ -11699,11 +11700,11 @@ impl Hdf5Writer {
         let fv = m.fill_value_message();
         let fill = !full_overwrite
             && (fv.fill_write_time == FILL_TIME_ALLOC
-                || (fv.fill_write_time == FILL_TIME_IFSET && m.fill_value.is_some()));
+                || (fv.fill_write_time == FILL_TIME_IFSET && matches!(m.fill, Fill::User(_))));
         let addr = if fill {
             let bytes = crate::format::messages::fill_value::tiled_fill(
                 m.data_size as usize,
-                m.fill_value.as_deref(),
+                m.fill.element(),
             );
             self.store_contiguous(&bytes)?
         } else {
@@ -13761,7 +13762,7 @@ impl Hdf5Writer {
                 nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
-                fill_value: None,
+                fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
                 layout_version: 4,
                 times: self.created_object_times(),
@@ -13880,7 +13881,7 @@ impl Hdf5Writer {
                 nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
-                fill_value: None,
+                fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
                 layout_version: 4,
                 times: self.created_object_times(),
@@ -14021,7 +14022,7 @@ impl Hdf5Writer {
                 nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
-                fill_value: None,
+                fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
                 layout_version,
                 times: self.created_object_times(),
@@ -14703,7 +14704,7 @@ impl Hdf5Writer {
             }
         }
 
-        ds.fill_value = Some(bytes);
+        ds.fill = Fill::User(bytes);
         ds.header_dirty = true;
         Ok(())
     }
@@ -14755,8 +14756,7 @@ impl Hdf5Writer {
     pub(crate) fn new_chunk_buffer(&self, ds_index: usize, chunk_bytes: usize) -> Vec<u8> {
         let ds = self.ds(ds_index);
         let m = ds.lock();
-        let fv = m.fill_value.as_deref();
-        crate::format::messages::fill_value::tiled_fill(chunk_bytes, fv)
+        crate::format::messages::fill_value::tiled_fill(chunk_bytes, m.fill.element())
     }
 
     /// The buffer a chunk gets the first time a write touches it — this
@@ -15615,7 +15615,7 @@ impl Hdf5Writer {
                 nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
-                fill_value: None,
+                fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
                 layout_version,
                 times: self.created_object_times(),
@@ -15712,7 +15712,7 @@ impl Hdf5Writer {
                 nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
-                fill_value: None,
+                fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
                 layout_version,
                 times: self.created_object_times(),
@@ -15801,7 +15801,7 @@ impl Hdf5Writer {
                 nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
-                fill_value: None,
+                fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
                 layout_version,
                 times: self.created_object_times(),
@@ -15876,7 +15876,7 @@ impl Hdf5Writer {
                 nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
-                fill_value: None,
+                fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
                 layout_version,
                 times: self.created_object_times(),
@@ -15957,7 +15957,7 @@ impl Hdf5Writer {
                 nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
-                fill_value: None,
+                fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
                 // The version-3 data layout message this index encodes as:
                 // `H5O_LAYOUT_VERSION_DEFAULT`, which is the floor of
@@ -16111,7 +16111,7 @@ impl Hdf5Writer {
                 nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
-                fill_value: None,
+                fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
                 layout_version,
                 times: self.created_object_times(),
@@ -16223,7 +16223,7 @@ impl Hdf5Writer {
                 nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
-                fill_value: None,
+                fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
                 layout_version,
                 times: self.created_object_times(),
@@ -18908,7 +18908,7 @@ impl Hdf5Writer {
         // is the size and the bytes and nothing else: no allocation time, no
         // write time, no defined flag (`H5O__fill_old_encode`, H5Ofill.c:512).
         if matches!(format, ObjectFormat::Legacy) {
-            if let Some(ref bytes) = m.fill_value {
+            if let Fill::User(ref bytes) = m.fill {
                 let mut old = Vec::with_capacity(4 + bytes.len());
                 old.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
                 old.extend_from_slice(bytes);

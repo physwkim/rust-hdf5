@@ -6893,8 +6893,8 @@ mod tests {
             let writer = crate::io::writer::Hdf5Writer::open_append(&path).unwrap();
             let idx = writer.dataset_index("data").unwrap();
             assert_eq!(
-                writer.ds(idx).lock().fill_value,
-                Some(2.5f32.to_le_bytes().to_vec())
+                writer.ds(idx).lock().fill,
+                crate::format::messages::fill_value::Fill::User(2.5f32.to_le_bytes().to_vec())
             );
         }
         // Data still reads back correctly.
@@ -7116,8 +7116,8 @@ mod tests {
             let writer = crate::io::writer::Hdf5Writer::open_append(&path).unwrap();
             let idx = writer.dataset_index("vals").unwrap();
             assert_eq!(
-                writer.ds(idx).lock().fill_value,
-                Some((-7i32).to_le_bytes().to_vec())
+                writer.ds(idx).lock().fill,
+                crate::format::messages::fill_value::Fill::User((-7i32).to_le_bytes().to_vec())
             );
         }
         std::fs::remove_file(&path).ok();
@@ -7156,7 +7156,10 @@ mod tests {
         {
             let writer = crate::io::writer::Hdf5Writer::open_append(&path).unwrap();
             let idx = writer.dataset_index("vals").unwrap();
-            assert_eq!(writer.ds(idx).lock().fill_value, Some(vec![0x0a, 0xbc]));
+            assert_eq!(
+                writer.ds(idx).lock().fill,
+                crate::format::messages::fill_value::Fill::User(vec![0x0a, 0xbc])
+            );
             assert!(writer.dataset_index("short").is_none());
         }
         std::fs::remove_file(&path).ok();
