@@ -34,7 +34,7 @@ use rust_hdf5::format::sohm::{
 };
 use rust_hdf5::format::superblock::{SuperblockV0V1, SuperblockV2V3};
 use rust_hdf5::format::{BlockReader, FormatContext, FormatResult, UNDEF_ADDR};
-use rust_hdf5::{DatatypeMessage, H5File};
+use rust_hdf5::{DatatypeMessage, H5File, LibverBound};
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -508,6 +508,145 @@ fn libhdf5_writes_the_same_single_use_record(record: &[u8]) {
     // but the address, which is where the two layouts part.
     assert_eq!(theirs_record[..9], record[..9]);
     cleanup(&theirs);
+}
+
+/// An attribute shares its dataspace with no header open, so the body goes to
+/// the heap; a dataset offering the same dataspace afterwards finds it there
+/// and stores a pointer rather than a literal first copy.
+#[test]
+fn a_body_an_attribute_sent_to_the_heap_is_a_pointer_in_a_later_header() {
+    let path = unique_tmp("first_copy");
+    {
+        let file = H5File::options()
+            .libver(LibverBound::V18)
+            .shared_messages(&[(type_flag(MSG_DATASPACE).unwrap(), 0)], 50, 40)
+            .create(&path)
+            .unwrap();
+        let x = file
+            .new_dataset::<i32>()
+            .shape([4usize])
+            .create("x")
+            .unwrap();
+        x.write_raw(&[0i32, 1, 2, 3]).unwrap();
+        x.new_attr::<i32>()
+            .shape([3usize])
+            .create("s")
+            .unwrap()
+            .write_array(&[0i32, 1, 2])
+            .unwrap();
+        file.new_dataset::<i32>()
+            .shape([3usize])
+            .create("y")
+            .unwrap()
+            .write_raw(&[0i32, 1, 2])
+            .unwrap();
+        file.close().unwrap();
+    }
+
+    let ours = std::fs::read(&path).unwrap();
+    assert_eq!(
+        dataspace_flags(&ours),
+        [MSG_FLAG_SHAREABLE, MSG_FLAG_SHARED]
+    );
+    let records = list_records(&path);
+    assert!(
+        records
+            .iter()
+            .any(|r| r[0] == SOHM_IN_HEAP && r[5..9] == 2u32.to_le_bytes()),
+        "the heap record is named by the attribute and by y: {records:?}"
+    );
+    let file = H5File::open(&path).unwrap();
+    assert_eq!(
+        file.dataset("y").unwrap().read_raw::<i32>().unwrap(),
+        [0, 1, 2]
+    );
+    drop(file);
+
+    let Some(py) = python() else {
+        cleanup(&path);
+        return;
+    };
+    let theirs = unique_tmp("first_copy_h5py");
+    let script = format!(
+        "import ctypes, glob, os, sys, h5py, numpy as np\n\
+         f = h5py.File(r'{ours}', 'r')\n\
+         assert list(f['x'].attrs['s']) == [0, 1, 2]\n\
+         assert list(f['y'][()]) == [0, 1, 2]\n\
+         f.close()\n\
+         so = sorted(glob.glob(os.path.join(sys.prefix, 'lib', 'libhdf5.so.*'))) or sorted(\n\
+         \x20   glob.glob(os.path.join(os.path.dirname(h5py.__file__), '..', 'h5py.libs', 'libhdf5-*.so*')))\n\
+         if not so:\n\
+         \x20   raise SystemExit(0)\n\
+         h5 = ctypes.CDLL(so[0])\n\
+         h5.H5Pcreate.restype = h5.H5Fcreate.restype = ctypes.c_int64\n\
+         h5.H5Pcreate.argtypes = [ctypes.c_int64]\n\
+         h5.H5Fcreate.argtypes = [ctypes.c_char_p, ctypes.c_uint, ctypes.c_int64, ctypes.c_int64]\n\
+         h5.H5Pset_shared_mesg_nindexes.argtypes = [ctypes.c_int64, ctypes.c_uint]\n\
+         h5.H5Pset_shared_mesg_index.argtypes = [ctypes.c_int64, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]\n\
+         h5.H5Pset_libver_bounds.argtypes = [ctypes.c_int64, ctypes.c_int, ctypes.c_int]\n\
+         h5.H5Pclose.argtypes = h5.H5Fclose.argtypes = [ctypes.c_int64]\n\
+         fcpl = h5.H5Pcreate(ctypes.c_int64.in_dll(h5, 'H5P_CLS_FILE_CREATE_ID_g').value)\n\
+         fapl = h5.H5Pcreate(ctypes.c_int64.in_dll(h5, 'H5P_CLS_FILE_ACCESS_ID_g').value)\n\
+         assert fcpl >= 0 and fapl >= 0\n\
+         assert h5.H5Pset_shared_mesg_nindexes(fcpl, 1) >= 0\n\
+         assert h5.H5Pset_shared_mesg_index(fcpl, 0, 0x0002, 0) >= 0\n\
+         assert h5.H5Pset_libver_bounds(fapl, h5py.h5f.LIBVER_V18, h5py.h5f.LIBVER_LATEST) >= 0\n\
+         fid = h5.H5Fcreate(r'{theirs}'.encode(), 2, fcpl, fapl)\n\
+         assert fid >= 0\n\
+         h5.H5Pclose(fcpl)\n\
+         h5.H5Pclose(fapl)\n\
+         h5.H5Fclose(fid)\n\
+         f = h5py.File(r'{theirs}', 'r+', libver=('v108', 'latest'))\n\
+         x = f.create_dataset('x', data=np.arange(4, dtype='<i4'))\n\
+         x.attrs['s'] = np.arange(3, dtype='<i4')\n\
+         f.create_dataset('y', data=np.arange(3, dtype='<i4'))\n\
+         f.close()\n",
+        ours = path.display(),
+        theirs = theirs.display(),
+    );
+    run(
+        py,
+        &["-c", &script],
+        "libhdf5 attribute-first shared dataspace",
+    );
+    if theirs.exists() {
+        let theirs_bytes = std::fs::read(&theirs).unwrap();
+        assert_eq!(dataspace_flags(&theirs_bytes), dataspace_flags(&ours));
+        assert_eq!(list_records(&theirs), records);
+        cleanup(&theirs);
+    }
+    cleanup(&path);
+}
+
+/// The flags of the dataspace message in `/x` and `/y`.
+fn dataspace_flags(bytes: &[u8]) -> [u8; 2] {
+    let headers = every_header(bytes);
+    ["/x/", "/y/"].map(|name| {
+        let (_, header) = headers.iter().find(|(p, _)| p == name).unwrap();
+        header
+            .messages
+            .iter()
+            .find(|m| m.msg_type == MSG_DATASPACE)
+            .unwrap()
+            .flags
+    })
+}
+
+/// The one list index's records, up to the address or heap ID, sorted.
+fn list_records(path: &PathBuf) -> Vec<Vec<u8>> {
+    let ctx = FormatContext::default_v3();
+    let bytes = std::fs::read(path).unwrap();
+    let table = read_master_table(path);
+    let index = &table.indexes[0];
+    let at = index.index_addr as usize;
+    assert_eq!(&bytes[at..at + 4], &SMLI_SIGNATURE);
+    let mut records: Vec<Vec<u8>> = bytes[at + 4..]
+        .chunks_exact(record_size(&ctx))
+        .take(index.num_messages as usize)
+        .map(|r| r[..9].to_vec())
+        .collect();
+    records.sort();
+    records
 }
 
 /// The shared attribute this crate writes holds pointers to its own datatype

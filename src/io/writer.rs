@@ -4987,31 +4987,31 @@ enum SohmPhase {
     /// Counting the bodies the file will share. Messages still go in
     /// literally, so nothing this pass builds is written.
     Collect(SohmCollector),
-    /// Substituting. A body the collect pass never saw stays literal, which
-    /// is a valid file: the record it would have shared simply keeps a
-    /// reference count one higher than the pointers that reach it.
+    /// Substituting, by the decisions the collect pass made, so what this
+    /// pass builds does not depend on the order it builds it in. A body the
+    /// collect pass never saw stays literal, which is a valid file: the record
+    /// it would have shared simply keeps a reference count one higher than the
+    /// pointers that reach it.
     Resolve {
         /// Heap ID per body, from the table this finalize laid out.
         ids: HashMap<(u16, Vec<u8>), [u8; SOHM_HEAP_ID_LEN]>,
-        /// The first copies this pass has already handed out; see
-        /// [`FirstCopies`].
-        first: FirstCopies,
+        /// The header each first copy stays literal in (`H5SM_IN_OH`).
+        kept: HashMap<(u16, Vec<u8>), u64>,
     },
 }
 
-/// The bodies a pass has already left literal in the header that offered them
-/// first (`H5SM_IN_OH`, H5SM.c:1400-1417).
+/// Every body a pass has offered to an index so far, from any owner: a body
+/// is a first copy only if no offer reached the index before it, and one that
+/// went to the heap from an attribute makes every later header offer a
+/// pointer (H5SM.c:1298-1306).
 ///
-/// INVARIANT: the three passes walk the same object headers in the same order
-/// — [`allocate_object_headers`](Hdf5Writer::allocate_object_headers),
-/// [`prepare_shared_messages`](Hdf5Writer::prepare_shared_messages) and
-/// [`write_object_headers`](Hdf5Writer::write_object_headers) each build every
-/// dataset in `datasets` order, then every group, then the root — so "the
-/// header that offered this body first" is the same header in all three. Each
-/// pass keeps its own set rather than sharing one, so a pass that does not run
-/// cannot leave a stale decision behind for the next one. A divergence would
-/// make a header wider than the block reserved for it, which
-/// [`check_header_size`] refuses rather than writing.
+/// INVARIANT: [`allocate_object_headers`](Hdf5Writer::allocate_object_headers)
+/// and [`prepare_shared_messages`](Hdf5Writer::prepare_shared_messages) make
+/// the same offers in the same order — every dataset in `datasets` order, then
+/// every group, then the root — so the header measured with a first copy is
+/// the header the collect pass records it in. A divergence would make a header
+/// wider than the block reserved for it, which [`check_header_size`] refuses
+/// rather than writing.
 type FirstCopies = std::collections::HashSet<(u16, Vec<u8>)>;
 
 /// The object header a message is being written into — `H5SM_try_share`'s
@@ -11580,7 +11580,7 @@ impl Hdf5Writer {
         match &mut *sohm.phase.lock() {
             SohmPhase::Idle => (flags, body),
             SohmPhase::Predict(first) => {
-                if ohdr.is_some() && first.insert((msg_type, body.clone())) {
+                if first.insert((msg_type, body.clone())) && ohdr.is_some() {
                     return (flags | MSG_FLAG_SHAREABLE, body);
                 }
                 pointer([0u8; SOHM_HEAP_ID_LEN])
@@ -11605,11 +11605,11 @@ impl Hdf5Writer {
                 }
                 pointer([0u8; SOHM_HEAP_ID_LEN])
             }
-            SohmPhase::Resolve { ids, first } => {
-                if ohdr.is_some() && first.insert((msg_type, body.clone())) {
-                    return (flags | MSG_FLAG_SHAREABLE, body);
-                }
+            SohmPhase::Resolve { ids, kept } => {
                 let key = (msg_type, body);
+                if ohdr.is_some() && kept.get(&key) == ohdr.as_ref() {
+                    return (flags | MSG_FLAG_SHAREABLE, key.1);
+                }
                 match ids.get(&key) {
                     Some(&id) => pointer(id),
                     // The collect pass never saw this body — a dataspace a
@@ -11695,6 +11695,12 @@ impl Hdf5Writer {
             ));
         };
 
+        let kept = collector
+            .messages
+            .iter()
+            .flatten()
+            .filter_map(|m| Some(((m.msg_type, m.body.clone()), m.ohdr_addr?)))
+            .collect();
         let indexes: Vec<SohmIndexContent> = sohm
             .indexes
             .iter()
@@ -11722,7 +11728,7 @@ impl Hdf5Writer {
         // table this laid out.
         *sohm.phase.lock() = SohmPhase::Resolve {
             ids: built.heap_ids,
-            first: FirstCopies::default(),
+            kept,
         };
         *sohm.table_addr.lock() = Some(built.table_addr);
         Ok(())
