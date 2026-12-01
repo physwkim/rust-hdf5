@@ -907,11 +907,11 @@ impl DataLayoutMessage {
                                 available: buf.len(),
                             });
                         }
-                        // NOTE: libhdf5 rejects max_dblk_page_nelmts_bits == 0,
-                        // but this crate's own Fixed Array writer currently
-                        // emits 0 (it does not page). Validating it here would
-                        // reject crate-written files; left until the FA writer
-                        // is made libhdf5-conformant.
+                        if buf[pos] == 0 {
+                            return Err(FormatError::InvalidData(
+                                "fixed-array layout parameter is zero".into(),
+                            ));
+                        }
                         farray_params = Some(FixedArrayParams {
                             max_dblk_page_nelmts_bits: buf[pos],
                         });
@@ -928,6 +928,14 @@ impl DataLayoutMessage {
                                 available: buf.len(),
                             });
                         }
+                        let (split_percent, merge_percent) = (buf[pos + 4], buf[pos + 5]);
+                        if !(1..=100).contains(&split_percent)
+                            || !(1..=100).contains(&merge_percent)
+                        {
+                            return Err(FormatError::InvalidData(format!(
+                                "v2 B-tree layout split/merge percent {split_percent}/{merge_percent} is outside 1..=100"
+                            )));
+                        }
                         bt2_params = Some(Bt2Params {
                             node_size: u32::from_le_bytes([
                                 buf[pos],
@@ -935,8 +943,8 @@ impl DataLayoutMessage {
                                 buf[pos + 2],
                                 buf[pos + 3],
                             ]),
-                            split_percent: buf[pos + 4],
-                            merge_percent: buf[pos + 5],
+                            split_percent,
+                            merge_percent,
                         });
                         pos += 6;
                     }
