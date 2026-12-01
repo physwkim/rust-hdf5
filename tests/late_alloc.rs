@@ -64,3 +64,34 @@ fn a_late_allocated_contiguous_dataset_is_placed_on_write() {
     drop(f);
     std::fs::remove_file(&p).ok();
 }
+
+fn assert_unwritten(f: &H5File) {
+    assert_eq!(
+        f.dataset("filled").unwrap().read_raw::<i32>().unwrap(),
+        [7; 4]
+    );
+    assert_eq!(
+        f.dataset("refs").unwrap().read_references().unwrap(),
+        [rust_hdf5::Reference::Null, rust_hdf5::Reference::Null]
+    );
+    let strings = f.dataset("strings").unwrap();
+    assert_eq!(strings.read_vlen_strings().unwrap(), ["", "", ""]);
+    assert_eq!(
+        strings.read_vlen_bytes().unwrap(),
+        [Vec::<u8>::new(), vec![], vec![]]
+    );
+}
+
+#[test]
+fn an_unwritten_dataset_reads_one_fill_value_per_element() {
+    assert_unwritten(&H5File::open(fixture()).unwrap());
+    let p = std::env::temp_dir().join(format!(
+        "rust_hdf5_late_alloc_unwritten_{}.h5",
+        std::process::id()
+    ));
+    std::fs::copy(fixture(), &p).unwrap();
+    let f = H5File::open_rw(&p).unwrap();
+    assert_unwritten(&f);
+    f.close().unwrap();
+    std::fs::remove_file(&p).ok();
+}

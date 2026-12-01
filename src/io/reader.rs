@@ -6849,17 +6849,13 @@ impl Hdf5Reader {
                 read_external_file_bytes(external_files, prefix.as_deref(), 0, &mut buf)?;
                 buf
             }
-            DataLayoutMessage::Contiguous { address, size } => {
-                if *address == UNDEF_ADDR {
-                    return Ok(vec![]);
-                }
+            DataLayoutMessage::Contiguous { address, size } if *address != UNDEF_ADDR => {
                 self.handle.read_at(*address, *size as usize)?
             }
             DataLayoutMessage::Compact { data } => data.clone(),
-            _ => {
-                // For chunked, read the full dataset first
-                self.read_dataset_raw_at(pos)?
-            }
+            // Chunked storage, or a block never written, which reads as the
+            // fill value.
+            _ => self.read_dataset_raw_at(pos)?,
         };
 
         let ref_size = vlen_reference_size(&self.meta.ctx);
