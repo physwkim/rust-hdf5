@@ -13,6 +13,8 @@
 //! reference count is the number of pointers that actually name it, and a
 //! second reopen works on the file the first one wrote.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -555,8 +557,7 @@ fn nested_attribute_census(path: &PathBuf) -> Vec<(u32, Vec<u32>)> {
 
 // ------------------------------------------------------------ libhdf5 tools
 
-/// The same Python-install probe `tests/libver_earliest.rs` uses: the tools
-/// beside it are the ones of the libhdf5 h5py is linked against.
+/// The same Python-install probe `tests/libver_earliest.rs` uses.
 const TEST_PYTHONS: [&str; 2] = [
     "/Users/stevek/mamba/envs/bs2026.1/bin/python",
     "/home/stevek/micromamba/envs/tomo/bin/python",
@@ -600,13 +601,11 @@ fn run(program: impl AsRef<std::ffi::OsStr>, args: &[&str], what: &str) {
 /// answers what the objects are.
 fn libhdf5_reads_back(path: &Path, body: &str) {
     let Some(py) = python() else { return };
-    let dir = std::path::Path::new(py).parent().unwrap();
     let text = path.to_str().unwrap();
     for tool in ["h5dump", "h5clear"] {
-        let exe = dir.join(tool);
-        if !exe.exists() {
+        let Some(exe) = common::h5_tool(py, tool) else {
             continue;
-        }
+        };
         let args = if tool == "h5dump" {
             ["-pBH", text]
         } else {
