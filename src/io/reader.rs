@@ -6531,9 +6531,6 @@ impl Hdf5Reader {
                 continue;
             }
 
-            // `H5D__virtual_open_source_dset` opens the source for the read
-            // and `H5D__virtual_reset_source_dset` closes it again, so the
-            // read holds nothing past the mapping.
             let file_name = mapping.source_file_name.as_str();
             let file = match last_file {
                 Some((last, file)) if last == file_name => file,
