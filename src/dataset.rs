@@ -10212,6 +10212,71 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// `H5D__virtual_open_source_dset` opens a source with `H5D__open_name`,
+    /// which follows the external links on its path the way `H5Dopen` does.
+    /// Measured through h5py against libhdf5 1.14.6, 2.0.0 and 2.2.0: both
+    /// halves below read `0..8`.
+    #[test]
+    fn a_source_named_through_an_external_link_reads_its_target() {
+        use crate::Selection;
+        let dir = std::env::temp_dir().join(format!(
+            "rust_hdf5_vds_elink_source_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data: Vec<i32> = (0..8).collect();
+        {
+            let file = H5File::create(dir.join("third.h5")).unwrap();
+            file.new_dataset::<i32>()
+                .shape([8usize])
+                .create("payload")
+                .unwrap()
+                .write_raw(&data)
+                .unwrap();
+            file.close().unwrap();
+        }
+        {
+            let file = H5File::create(dir.join("src.h5")).unwrap();
+            file.create_external_link("data", "third.h5", "/payload")
+                .unwrap();
+            file.create_soft_link("soft", "/data").unwrap();
+            file.close().unwrap();
+        }
+        let half = |at: u64| Selection::Hyperslab {
+            rank: 1,
+            form: crate::Hyperslab::Regular(crate::RegularHyperslab {
+                start: vec![at],
+                stride: vec![1],
+                count: vec![1],
+                block: vec![8],
+            }),
+        };
+        {
+            let file = H5File::create(dir.join("v.h5")).unwrap();
+            file.new_dataset::<i32>()
+                .shape([16usize])
+                .fill_value(-1i32)
+                .virtual_mapping(half(0), "src.h5", "data", Selection::All)
+                .virtual_mapping(half(8), "src.h5", "soft", Selection::All)
+                .create("v")
+                .unwrap();
+            file.close().unwrap();
+        }
+        let file = H5File::open(dir.join("v.h5")).unwrap();
+        let ds = file.dataset("v").unwrap();
+        assert_eq!(
+            ds.read_raw::<i32>().unwrap(),
+            [&data[..], &data[..]].concat()
+        );
+        assert_eq!(
+            ds.read_slice::<i32>(&[3], &[7]).unwrap(),
+            [3, 4, 5, 6, 7, 0, 1]
+        );
+        drop(file);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// The first open of a virtual dataset fixes its access properties for
     /// every open that overlaps it: only the open that finds no shared info
     /// in `H5FO_opened` runs `H5D__open_oid(dataset, dapl_id)`, and a later

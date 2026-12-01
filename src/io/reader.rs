@@ -470,6 +470,21 @@ pub(crate) fn load_superblock_v2v3(handle: &FileHandle) -> IoResult<SuperblockV2
     handle.load_metadata(|| Ok(SuperblockV2V3::decode(&handle.read_at_most(0, 256)?)?))
 }
 
+/// A virtual dataset's source opened for a read
+/// ([`Hdf5Reader::open_source`]): the reader holding it, its place in that
+/// reader's catalog, and the view it is read through.
+struct OpenSource<'a> {
+    reader: &'a Hdf5Reader,
+    pos: usize,
+    view: ReadView,
+}
+
+impl OpenSource<'_> {
+    fn info(&self) -> &DatasetReadInfo {
+        &self.reader.datasets[self.pos]
+    }
+}
+
 /// What path traversal produced.
 enum Traversal {
     /// A path in this file, after every group hard-link alias and soft link
@@ -6068,8 +6083,8 @@ impl Hdf5Reader {
         }
     }
 
-    /// How a virtual dataset read under `vds_access` reads its source
-    /// `name` in this file.
+    /// How a virtual dataset read under `vds_access` reads its source, the
+    /// dataset at `pos` in this file.
     ///
     /// A source with a live open is read the way that open resolved it, and
     /// must agree with `vds_access` about the external file prefix — the
@@ -6082,13 +6097,14 @@ impl Hdf5Reader {
     fn source_view(
         &self,
         origin: &Self,
-        name: &str,
+        pos: usize,
         vds_access: &DatasetAccess,
     ) -> IoResult<ReadView> {
-        let canonical = self.canonical_path(name);
+        let info = &self.datasets[pos];
+        let canonical = &info.name;
         let live = self
             .dataset_access
-            .get(&canonical)
+            .get(canonical)
             .filter(|e| e.open.strong_count() > 0);
         let access = match live {
             Some(open) => {
@@ -6107,16 +6123,13 @@ impl Hdf5Reader {
             access,
             resolved: None,
         };
-        let Some(info) = self.datasets.get(&canonical) else {
-            return Ok(view);
-        };
-        if view.access == self.access_in_force(&canonical) {
+        if view.access == self.access_in_force(canonical) {
             return Ok(view);
         }
         if let (Some(mappings), Some(stored)) = (&info.virtual_mappings, &info.virtual_stored_dims)
         {
             let resolved = VirtualResolveDepth::enter(|| {
-                self.resolve_one_virtual_extent(origin, &canonical, mappings, stored, &view.access)
+                self.resolve_one_virtual_extent(origin, canonical, mappings, stored, &view.access)
             });
             if let Some(resolved) = resolved {
                 let (resolution, dims) = resolved?;
@@ -6312,11 +6325,41 @@ impl Hdf5Reader {
         dset_name: &str,
         access: &DatasetAccess,
     ) -> Option<Vec<u64>> {
+        let src = self
+            .open_source(origin, vds, file_name, dset_name, access)
+            .ok()??;
+        Some(src.view.dims(src.info()).to_vec())
+    }
+
+    /// Open the source dataset `dset_name` of `file_name` for the virtual
+    /// dataset `vds` the way `H5D__virtual_open_source_dset` does: the name
+    /// is followed through soft and external links like any `H5Dopen`
+    /// (`H5D__open_name`, H5Dvirtual.c:1441). `None` when the file or the
+    /// dataset cannot be opened, which leaves the mapping unread.
+    fn open_source<'a>(
+        &'a self,
+        origin: &'a Self,
+        vds: &str,
+        file_name: &str,
+        dset_name: &str,
+        access: &DatasetAccess,
+    ) -> IoResult<Option<OpenSource<'a>>> {
         let dset_name = dset_name.trim_start_matches('/');
-        let reader = self.vds_source_file(origin, vds, file_name, dset_name)?;
-        let view = reader.source_view(origin, dset_name, access).ok()?;
-        let info = reader.dataset_info(dset_name)?;
-        Some(view.dims(info).to_vec())
+        let Some(file) = self.vds_source_file(origin, vds, file_name, dset_name) else {
+            return Ok(None);
+        };
+        let (reader, path) = match file.traverse(dset_name) {
+            Traversal::Path { path, .. } => (file, path),
+            Traversal::External { .. } => match file.external_owner(dset_name, MAX_EXTERNAL_HOPS) {
+                Ok((owner, path, _)) => (owner, owner.canonical_path(&path)),
+                Err(_) => return Ok(None),
+            },
+        };
+        let Some(pos) = reader.datasets.position(&path) else {
+            return Ok(None);
+        };
+        let view = reader.source_view(origin, pos, access)?;
+        Ok(Some(OpenSource { reader, pos, view }))
     }
 
     /// Fill `out`, shaped like the region `sel.starts`/`sel.counts` of the
@@ -6412,24 +6455,24 @@ impl Hdf5Reader {
                 continue;
             }
 
-            let source_name = mapping.source_dset_name.trim_start_matches('/');
-
             // `H5D__virtual_open_source_dset` opens the source for the read
             // and `H5D__virtual_reset_source_dset` closes it again, so the
             // read holds nothing past the mapping.
-            let Some(src_reader) =
-                self.vds_source_file(origin, &canonical, &mapping.source_file_name, source_name)
+            let Some(src) = self.open_source(
+                origin,
+                &canonical,
+                &mapping.source_file_name,
+                &mapping.source_dset_name,
+                access,
+            )?
             else {
                 continue;
             };
-            let src_view = src_reader.source_view(origin, source_name, access)?;
-            let Some(src_info) = src_reader.dataset_info(source_name) else {
-                continue;
-            };
+            let src_info = src.info();
             let cast = Conversion::between(&src_info.datatype, datatype)?;
             let source_sel = mapping
                 .source_selection
-                .resolve(src_view.dims(src_info))
+                .resolve(src.view.dims(src_info))
                 .map_err(|e| {
                     crate::io::IoError::InvalidState(format!(
                         "dataset {name:?}: virtual mapping's source selection is not \
@@ -6448,13 +6491,14 @@ impl Hdf5Reader {
                 |starts, counts, buf, dst| {
                     let sel = SliceRead {
                         origin,
-                        view: &src_view,
+                        view: &src.view,
                         starts,
                         counts,
                         depth: depth + 1,
                         dst,
                     };
-                    src_reader.read_source_box_into(source_name, &sel, cast, buf)
+                    src.reader
+                        .read_source_box_into(&src_info.name, &sel, cast, buf)
                 },
                 &source_sel,
                 &placements,
