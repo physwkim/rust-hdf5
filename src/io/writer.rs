@@ -1603,17 +1603,10 @@ fn ea_alloc_refused(what: &str, len: usize) -> crate::io::IoError {
 
 impl EaCodec {
     fn new(c: &ChunkedDatasetInfo, element_size: u64) -> IoResult<Self> {
-        let p = &c.earray_params;
         Ok(Self {
-            geo: EaGeometry::new(
-                p.idx_blk_elmts,
-                p.data_blk_min_elmts,
-                p.sup_blk_min_data_ptrs,
-                p.max_nelmts_bits,
-                p.max_dblk_page_nelmts_bits,
-            )?,
+            geo: c.ea_header.geometry()?,
             filtered: c.filt_iblk.is_some(),
-            max_nelmts_bits: p.max_nelmts_bits,
+            max_nelmts_bits: c.ea_header.max_nelmts_bits,
             chunk_size_len: c.chunk_size_len,
             header_addr: c.ea_header_addr,
             chunk_bytes: c.chunk_dims.iter().product::<u64>() * element_size,
@@ -3463,14 +3456,6 @@ fn rebuild_dataset(
                         data_blk_min_elmts: params.data_blk_min_elmts,
                         max_dblk_page_nelmts_bits: params.max_dblk_page_nelmts_bits,
                     };
-                    let ndblk_addrs = compute_ndblk_addrs(ep.sup_blk_min_data_ptrs)?;
-                    let nsblk_addrs = compute_nsblk_addrs(
-                        ep.idx_blk_elmts,
-                        ep.data_blk_min_elmts,
-                        ep.sup_blk_min_data_ptrs,
-                        ep.max_nelmts_bits,
-                    )?;
-
                     // The EA header, then its index block. Filtered
                     // datasets store a `FilteredIndexBlock`; unfiltered
                     // ones a plain `ExtensibleArrayIndexBlock`. Both must
@@ -3480,6 +3465,9 @@ fn rebuild_dataset(
                         handle.load_metadata(|| {
                             let hdr_buf = handle.read_at_most(*index_address, 256)?;
                             let ea_header = ExtensibleArrayHeader::decode(&hdr_buf, ctx)?;
+                            let geo = ea_header.geometry()?;
+                            let (idx_blk_elmts, ndblk_addrs, nsblk_addrs) =
+                                (ea_header.idx_blk_elmts, geo.ndblk_addrs, geo.nsblk_addrs);
 
                             let is_filtered = ea_header.class_id
                                 == crate::format::chunk_index::extensible_array::EA_CLS_FILT_CHUNK;
@@ -3496,7 +3484,7 @@ fn rebuild_dataset(
                             let (ea_iblk, filt_iblk) = if is_filtered {
                                 let placeholder = ExtensibleArrayIndexBlock::new(
                                     *index_address,
-                                    ep.idx_blk_elmts,
+                                    idx_blk_elmts,
                                     ndblk_addrs,
                                     nsblk_addrs,
                                 );
@@ -3505,7 +3493,7 @@ fn rebuild_dataset(
                                     FilteredIndexBlock::decode(
                                         &iblk_buf,
                                         ctx,
-                                        ep.idx_blk_elmts as usize,
+                                        idx_blk_elmts as usize,
                                         ndblk_addrs,
                                         nsblk_addrs,
                                         chunk_size_len,
@@ -3513,7 +3501,7 @@ fn rebuild_dataset(
                                 } else {
                                     FilteredIndexBlock::new(
                                         *index_address,
-                                        ep.idx_blk_elmts,
+                                        idx_blk_elmts,
                                         ndblk_addrs,
                                         nsblk_addrs,
                                     )
@@ -3525,14 +3513,14 @@ fn rebuild_dataset(
                                     ExtensibleArrayIndexBlock::decode(
                                         &iblk_buf,
                                         ctx,
-                                        ep.idx_blk_elmts as usize,
+                                        idx_blk_elmts as usize,
                                         ndblk_addrs,
                                         nsblk_addrs,
                                     )?
                                 } else {
                                     ExtensibleArrayIndexBlock::new(
                                         *index_address,
-                                        ep.idx_blk_elmts,
+                                        idx_blk_elmts,
                                         ndblk_addrs,
                                         nsblk_addrs,
                                     )
@@ -12245,7 +12233,7 @@ impl Hdf5Writer {
     fn flush_ea(&self, c: &mut ChunkedDatasetInfo) -> IoResult<()> {
         self.flush_ea_block(c)?;
         if let Some(h) = c.ea_cache.sblk.as_mut().filter(|h| h.dirty) {
-            let bits = c.earray_params.max_nelmts_bits;
+            let bits = c.ea_header.max_nelmts_bits;
             let image = h.sb.try_encode(&self.ctx, bits).ok_or_else(|| {
                 ea_alloc_refused("super block", h.sb.encoded_size(&self.ctx, bits))
             })?;

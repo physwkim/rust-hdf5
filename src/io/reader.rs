@@ -2675,10 +2675,8 @@ fn chunk_read_job(
             Some(job(len, true, rec.mask))
         }
         IndexKind::FixedArray => Some(job(view.chunk_bytes(), false, rec.mask)),
-        IndexKind::ExtensibleArray(_) if filtered => {
-            in_file.then(|| job(rec.nbytes, false, rec.mask))
-        }
-        IndexKind::ExtensibleArray(_) => Some(job(view.chunk_bytes(), true, 0)),
+        IndexKind::ExtensibleArray if filtered => in_file.then(|| job(rec.nbytes, false, rec.mask)),
+        IndexKind::ExtensibleArray => Some(job(view.chunk_bytes(), true, 0)),
         IndexKind::BTreeV2 => (rec.nbytes != 0).then(|| job(rec.nbytes, false, rec.mask)),
         IndexKind::BTreeV1 => {
             if !filtered && rec.nbytes != 0 && rec.nbytes != view.chunk_bytes() {

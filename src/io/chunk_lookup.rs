@@ -25,9 +25,7 @@ use crate::format::chunk_index::extensible_array::{
 use crate::format::chunk_index::fixed_array::{
     self as fa, FixedArrayDataBlock, FixedArrayHeader, FixedArrayPagedPrefix,
 };
-use crate::format::messages::data_layout::{
-    ChunkIndexType, DataLayoutMessage, EarrayParams, SingleChunkFilter,
-};
+use crate::format::messages::data_layout::{ChunkIndexType, DataLayoutMessage, SingleChunkFilter};
 use crate::format::{FormatContext, FormatResult, UNDEF_ADDR};
 use crate::io::chunk_grid;
 use crate::io::file_handle::FileHandle;
@@ -54,7 +52,7 @@ pub(crate) enum IndexKind {
     SingleChunk(Option<SingleChunkFilter>),
     Implicit,
     FixedArray,
-    ExtensibleArray(EarrayParams),
+    ExtensibleArray,
     BTreeV2,
     BTreeV1,
 }
@@ -98,7 +96,6 @@ impl ChunkIndexView {
             DataLayoutMessage::ChunkedV4 {
                 chunk_dims,
                 index_type,
-                earray_params,
                 single_chunk_filter,
                 index_address,
                 ..
@@ -107,11 +104,7 @@ impl ChunkIndexView {
                     ChunkIndexType::SingleChunk => IndexKind::SingleChunk(*single_chunk_filter),
                     ChunkIndexType::Implicit => IndexKind::Implicit,
                     ChunkIndexType::FixedArray => IndexKind::FixedArray,
-                    ChunkIndexType::ExtensibleArray => IndexKind::ExtensibleArray(
-                        earray_params
-                            .clone()
-                            .ok_or_else(|| IoError::InvalidState("missing earray params".into()))?,
-                    ),
+                    ChunkIndexType::ExtensibleArray => IndexKind::ExtensibleArray,
                     ChunkIndexType::BTreeV2 => IndexKind::BTreeV2,
                 };
                 (kind, *index_address, chunk_dims)
@@ -231,8 +224,8 @@ pub(crate) fn find(
             }))
         }
         IndexKind::FixedArray => find_fixed_array(handle, view, blocks, view.linear(coords)?),
-        IndexKind::ExtensibleArray(params) => {
-            find_extensible_array(handle, view, params, blocks, view.linear(coords)?)
+        IndexKind::ExtensibleArray => {
+            find_extensible_array(handle, view, blocks, view.linear(coords)?)
         }
         IndexKind::BTreeV2 => walk_btree(blocks, |b| find_btree_v2(handle, view, b, coords)),
         IndexKind::BTreeV1 => walk_btree(blocks, |b| find_btree_v1(handle, view, b, coords)),
@@ -487,6 +480,7 @@ fn unfiltered_records(addrs: Vec<u64>, chunk_bytes: u64) -> Vec<ChunkRecord> {
 /// and what its elements' encoding follows from it.
 struct EaInfo {
     geo: EaGeometry,
+    max_nelmts_bits: u8,
     idx_blk_addr: u64,
     filtered: bool,
     size_len: u8,
@@ -504,24 +498,16 @@ struct EaIndexBlock {
 fn find_extensible_array(
     handle: &FileHandle,
     view: &ChunkIndexView,
-    params: &EarrayParams,
     blocks: &mut BlockCache,
     linear: u64,
 ) -> IoResult<Option<ChunkRecord>> {
     let ctx = view.ctx;
     let sa = ctx.sizeof_addr as usize;
-    let max_nelmts_bits = params.max_nelmts_bits;
     let info = memo_slot(&mut blocks.ea_header, || {
         let hdr = read_block(handle, view.addr, 256, |b| {
             ExtensibleArrayHeader::decode(b, &ctx)
         })?;
-        let geo = EaGeometry::new(
-            params.idx_blk_elmts,
-            params.data_blk_min_elmts,
-            params.sup_blk_min_data_ptrs,
-            params.max_nelmts_bits,
-            params.max_dblk_page_nelmts_bits,
-        )?;
+        let geo = hdr.geometry()?;
         let filtered = hdr.class_id == ea::EA_CLS_FILT_CHUNK;
         let size_len = if filtered {
             filtered_size_len(hdr.raw_elmt_size, ctx.sizeof_addr, "extensible array")?
@@ -535,6 +521,7 @@ fn find_extensible_array(
         };
         Ok(EaInfo {
             geo,
+            max_nelmts_bits: hdr.max_nelmts_bits,
             idx_blk_addr: hdr.idx_blk_addr,
             filtered,
             size_len,
@@ -545,6 +532,7 @@ fn find_extensible_array(
         return Ok(None);
     }
     let geo = &info.geo;
+    let max_nelmts_bits = info.max_nelmts_bits;
     let filtered_records = |entries: Vec<ea::FilteredChunkEntry>| -> Vec<ChunkRecord> {
         entries
             .into_iter()

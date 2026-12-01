@@ -214,6 +214,18 @@ impl ExtensibleArrayHeader {
         buf
     }
 
+    /// The geometry of this array, which `H5EA_open` takes from the header,
+    /// never from the layout message that created it.
+    pub(crate) fn geometry(&self) -> FormatResult<EaGeometry> {
+        EaGeometry::new(
+            self.idx_blk_elmts,
+            self.data_blk_min_elmts,
+            self.sup_blk_min_data_ptrs,
+            self.max_nelmts_bits,
+            self.max_dblk_page_nelmts_bits,
+        )
+    }
+
     pub fn decode(buf: &[u8], ctx: &FormatContext) -> FormatResult<Self> {
         let ss = ctx.sizeof_size as usize;
         let sa = ctx.sizeof_addr as usize;
@@ -950,8 +962,8 @@ pub struct EaGeometry {
 impl EaGeometry {
     /// Derive the geometry from the EA creation parameters.
     ///
-    /// All parameters originate from a decoded file (the data-layout
-    /// message), so this validates them and returns a `FormatError` rather
+    /// All parameters originate from a decoded file (the extensible-array
+    /// header), so this validates them and returns a `FormatError` rather
     /// than panicking on malformed or hostile input.
     pub fn new(
         idx_blk_elmts: u8,
