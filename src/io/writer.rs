@@ -96,21 +96,32 @@ use crate::io::{FileMeta, IoResult};
 /// `sizeof_addr + chunk_size_len + 4` (the filtered element: address +
 /// compressed size + filter mask) for a filtered array. libhdf5 carries this
 /// value as `hdr->cparam.raw_elmt_size`, i.e. exactly `hdr.element_size`.
-fn fixed_array_dblk_disk_size(ctx: &FormatContext, hdr: &FixedArrayHeader) -> u64 {
+///
+/// Refused past `isize::MAX`, the largest buffer the whole-block encoding can
+/// allocate.
+fn fixed_array_dblk_disk_size(ctx: &FormatContext, hdr: &FixedArrayHeader) -> IoResult<u64> {
     let elem_size = hdr.element_size as u64;
     let sa = ctx.sizeof_addr as u64;
     let nelmts = hdr.num_elmts;
     // Common metadata prefix: signature(4) + version(1) + client_id(1) + header_addr(sa).
     let meta_prefix = 4 + 1 + 1 + sa;
-    if hdr.is_paged() {
+    let elements = nelmts.checked_mul(elem_size);
+    let size = if hdr.is_paged() {
         let npages = hdr.npages();
         let bitmap_size = npages.div_ceil(8);
         // prefix (incl. its own 4-byte checksum) + elements + per-page checksums.
-        (meta_prefix + bitmap_size + 4) + nelmts * elem_size + npages * 4
+        elements
+            .and_then(|e| e.checked_add(meta_prefix + bitmap_size + 4))
+            .and_then(|n| n.checked_add(npages.checked_mul(4)?))
     } else {
         // prefix + elements + single 4-byte checksum.
-        meta_prefix + nelmts * elem_size + 4
-    }
+        elements.and_then(|e| e.checked_add(meta_prefix + 4))
+    };
+    size.filter(|&n| n <= isize::MAX as u64).ok_or_else(|| {
+        crate::io::IoError::InvalidState(format!(
+            "a fixed array data block of {nelmts} elements of {elem_size} bytes is too large"
+        ))
+    })
 }
 
 /// A walk of a v2 B-tree: the file and node geometry the descent reads
@@ -3572,7 +3583,8 @@ fn rebuild_dataset(
                     if fa_header.data_blk_addr == UNDEF_ADDR || chunk_size_len > 8 {
                         return Ok(None);
                     }
-                    let dblk_size = fixed_array_dblk_disk_size(ctx, &fa_header) as usize;
+                    fa_header.check_fits(ctx, file_size)?;
+                    let dblk_size = fixed_array_dblk_disk_size(ctx, &fa_header)? as usize;
                     let dblk_buf = handle.read_at_most(fa_header.data_blk_addr, dblk_size)?;
                     let fa_dblk =
                         decode_fixed_array_dblk(ctx, &fa_header, &dblk_buf, chunk_size_len)?;
@@ -7913,7 +7925,7 @@ impl Hdf5Writer {
         if let Some(fa) = m.fixed_array.take() {
             self.allocator.free(
                 fa.fa_dblk_addr,
-                fixed_array_dblk_disk_size(&self.ctx, &fa.fa_header),
+                fixed_array_dblk_disk_size(&self.ctx, &fa.fa_header)?,
                 FreeSpaceClass::Metadata,
             );
             self.allocator.free(
@@ -15458,6 +15470,13 @@ impl Hdf5Writer {
         } else {
             FixedArrayHeader::new_for_chunks(&self.ctx, num_chunks)
         };
+        let dblk_size = fixed_array_dblk_disk_size(&self.ctx, &fa_header)?;
+        let mut fa_dblk =
+            FixedArrayDataBlock::try_empty(&fa_header, UNDEF_ADDR).ok_or_else(|| {
+                crate::io::IoError::InvalidState(format!(
+                    "cannot allocate a fixed array index of {num_chunks} chunks"
+                ))
+            })?;
         let hdr_encoded = fa_header.encode(&self.ctx);
         let fa_header_addr = self
             .allocator
@@ -15467,12 +15486,7 @@ impl Hdf5Writer {
         // num_elmts exceeds dblk_page_nelmts; both layouts allocate space
         // for `num_chunks` entries up front, but the paged layout also
         // reserves the page-init bitmap and a per-page checksum.
-        let fa_dblk = if pipeline.is_some() {
-            FixedArrayDataBlock::new_filtered(fa_header_addr, num_chunks as usize)
-        } else {
-            FixedArrayDataBlock::new_unfiltered(fa_header_addr, num_chunks as usize)
-        };
-        let dblk_size = fixed_array_dblk_disk_size(&self.ctx, &fa_header);
+        fa_dblk.header_addr = fa_header_addr;
         let fa_dblk_addr = self.allocator.allocate(dblk_size, FreeSpaceClass::Metadata);
 
         // Update header with data block address
@@ -20256,12 +20270,18 @@ mod tests {
         assert_eq!(hdr.npages(), 3);
         // prefix: 4+1+1+8 + bitmap(1) + cksum(4) = 19
         // elements: 3000 * 8 = 24000 ; per-page cksum: 3 * 4 = 12
-        assert_eq!(fixed_array_dblk_disk_size(&ctx, &hdr), 19 + 24000 + 12);
+        assert_eq!(
+            fixed_array_dblk_disk_size(&ctx, &hdr).unwrap(),
+            19 + 24000 + 12
+        );
 
         // Non-paged: 1000 elements. prefix(14) + 1000*8 + cksum(4).
         let small = FixedArrayHeader::new_for_chunks(&ctx, 1000);
         assert!(!small.is_paged());
-        assert_eq!(fixed_array_dblk_disk_size(&ctx, &small), 14 + 8000 + 4);
+        assert_eq!(
+            fixed_array_dblk_disk_size(&ctx, &small).unwrap(),
+            14 + 8000 + 4
+        );
     }
 
     #[test]
@@ -20280,7 +20300,10 @@ mod tests {
         }
 
         let encoded = encode_fixed_array_dblk(&ctx, &hdr, &dblk);
-        assert_eq!(encoded.len() as u64, fixed_array_dblk_disk_size(&ctx, &hdr));
+        assert_eq!(
+            encoded.len() as u64,
+            fixed_array_dblk_disk_size(&ctx, &hdr).unwrap()
+        );
 
         // Decode the prefix and pages exactly as the reader does.
         let prefix = FixedArrayPagedPrefix::decode(&encoded, &ctx, npages as u64).unwrap();
@@ -20365,7 +20388,10 @@ mod tests {
         }
 
         let encoded = encode_fixed_array_dblk(&ctx, &hdr, &dblk);
-        assert_eq!(encoded.len() as u64, fixed_array_dblk_disk_size(&ctx, &hdr));
+        assert_eq!(
+            encoded.len() as u64,
+            fixed_array_dblk_disk_size(&ctx, &hdr).unwrap()
+        );
         let decoded = decode_fixed_array_dblk(&ctx, &hdr, &encoded, chunk_size_len).unwrap();
         assert_eq!(decoded.filtered_elements, dblk.filtered_elements);
         assert_eq!(decoded.client_id, FA_CLIENT_FILT_CHUNK);
@@ -20519,13 +20545,13 @@ mod tests {
         flat.data_blk_addr = 0x4000;
         assert!(!flat.is_paged());
         assert_eq!(
-            fixed_array_dblk_disk_size(&ctx, &flat),
+            fixed_array_dblk_disk_size(&ctx, &flat).unwrap(),
             (14 + 100 * elem_size + 4) as u64
         );
         let flat_dblk = FixedArrayDataBlock::new_filtered(0x1000, 100);
         assert_eq!(
             encode_fixed_array_dblk(&ctx, &flat, &flat_dblk).len() as u64,
-            fixed_array_dblk_disk_size(&ctx, &flat)
+            fixed_array_dblk_disk_size(&ctx, &flat).unwrap()
         );
 
         // Paged: 2500 chunks => 3 pages. prefix(4+1+1+8+1+4=19)
@@ -20535,7 +20561,7 @@ mod tests {
         assert!(paged.is_paged());
         assert_eq!(paged.npages(), 3);
         assert_eq!(
-            fixed_array_dblk_disk_size(&ctx, &paged),
+            fixed_array_dblk_disk_size(&ctx, &paged).unwrap(),
             (19 + 2500 * elem_size + 12) as u64
         );
         let mut paged_dblk = FixedArrayDataBlock::new_filtered(0x1000, 2500);
@@ -20546,7 +20572,7 @@ mod tests {
         let encoded = encode_fixed_array_dblk(&ctx, &paged, &paged_dblk);
         assert_eq!(
             encoded.len() as u64,
-            fixed_array_dblk_disk_size(&ctx, &paged)
+            fixed_array_dblk_disk_size(&ctx, &paged).unwrap()
         );
 
         // Decode the paged prefix + pages as the reader does.

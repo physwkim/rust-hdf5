@@ -376,19 +376,7 @@ fn find_fixed_array(
         };
         let sa = ctx.sizeof_addr as usize;
         let elem_size = if filtered { sa + size_len + 4 } else { sa };
-        // Everything below is sized from the element count: refuse one whose
-        // elements could not all be in the file before it sizes a read.
-        if hdr.data_blk_addr != UNDEF_ADDR
-            && (hdr.num_elmts)
-                .checked_mul(elem_size as u64)
-                .is_none_or(|bytes| bytes > view.file_size)
-        {
-            return Err(IoError::InvalidState(format!(
-                "fixed array declares {} elements of {elem_size} bytes, more than the \
-                 {}-byte file holds",
-                hdr.num_elmts, view.file_size
-            )));
-        }
+        hdr.check_fits(&ctx, view.file_size)?;
         Ok(FaInfo {
             hdr,
             filtered,

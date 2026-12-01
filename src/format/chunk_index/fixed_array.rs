@@ -110,6 +110,27 @@ impl FixedArrayHeader {
         }
     }
 
+    /// Refuses a header whose elements could not all be in a file of
+    /// `file_size` bytes; everything sized from `num_elmts` is bounded by it.
+    pub(crate) fn check_fits(&self, ctx: &FormatContext, file_size: u64) -> FormatResult<()> {
+        // The stored size strides the block and `sizeof_addr` the decode of
+        // an unfiltered element; a crafted header can make either the larger.
+        let elem_size = self.element_size.max(ctx.sizeof_addr) as u64;
+        if self.data_blk_addr != UNDEF_ADDR
+            && self
+                .num_elmts
+                .checked_mul(elem_size)
+                .is_none_or(|bytes| bytes > file_size)
+        {
+            return Err(FormatError::InvalidData(format!(
+                "fixed array declares {} elements of {elem_size} bytes, more than the \
+                 {file_size}-byte file holds",
+                self.num_elmts
+            )));
+        }
+        Ok(())
+    }
+
     /// Compute the encoded size (for pre-allocation).
     pub fn encoded_size(&self, ctx: &FormatContext) -> usize {
         let ss = ctx.sizeof_size as usize;
@@ -268,6 +289,33 @@ impl FixedArrayDataBlock {
             elements: Vec::new(),
             filtered_elements: vec![default_entry; num_elmts],
         }
+    }
+
+    /// An empty data block for `hdr`'s elements, or `None` where they cannot
+    /// be allocated.
+    pub(crate) fn try_empty(hdr: &FixedArrayHeader, header_addr: u64) -> Option<Self> {
+        let n = usize::try_from(hdr.num_elmts).ok()?;
+        let mut blk = Self {
+            client_id: hdr.client_id,
+            header_addr,
+            elements: Vec::new(),
+            filtered_elements: Vec::new(),
+        };
+        if hdr.client_id == FA_CLIENT_FILT_CHUNK {
+            blk.filtered_elements.try_reserve_exact(n).ok()?;
+            blk.filtered_elements.resize(
+                n,
+                FixedArrayFilteredChunkElement {
+                    address: UNDEF_ADDR,
+                    chunk_size: 0,
+                    filter_mask: 0,
+                },
+            );
+        } else {
+            blk.elements.try_reserve_exact(n).ok()?;
+            blk.elements.resize(n, UNDEF_ADDR);
+        }
+        Some(blk)
     }
 
     /// Compute the encoded size for unfiltered chunks.
