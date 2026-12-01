@@ -267,19 +267,53 @@ pub(crate) struct DecodedFill {
     pub(crate) state: FillState,
 }
 
-impl Default for DecodedFill {
-    /// A dataset with no fill-value message, which reads as a fresh dataset
-    /// creation property list ([`FillValueMessage::default`]).
-    fn default() -> Self {
-        Self {
+impl DecodedFill {
+    /// What `H5D__open_oid` (H5Dint.c:1792-1830) makes of a dataset whose
+    /// header has no fill value message: the old message's value
+    /// (`H5O__fill_old_decode`) allocated late, or no value at the layout's
+    /// default allocation time. A value of size 0 is undefined either way.
+    pub(crate) fn without_message(
+        old: Option<&[u8]>,
+        layout: &super::data_layout::DataLayoutMessage,
+        element_size: u32,
+    ) -> FormatResult<Self> {
+        let Some(buf) = old else {
+            return Ok(Self {
+                alloc_time: layout.default_alloc_time(),
+                fill_write_time: FILL_TIME_IFSET,
+                state: FillState::Undefined,
+            });
+        };
+        let size = buf
+            .get(..4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .ok_or(FormatError::BufferTooShort {
+                needed: 4,
+                available: buf.len(),
+            })?;
+        let state = if size == 0 {
+            FillState::Undefined
+        } else {
+            let value = buf[4..]
+                .get(..size as usize)
+                .ok_or(FormatError::BufferTooShort {
+                    needed: size as usize,
+                    available: buf.len() - 4,
+                })?;
+            if size != element_size {
+                return Err(FormatError::InvalidData(format!(
+                    "old fill value size {size} is not the datatype's {element_size}"
+                )));
+            }
+            FillState::User(value.to_vec())
+        };
+        Ok(Self {
             alloc_time: ALLOC_TIME_LATE,
             fill_write_time: FILL_TIME_IFSET,
-            state: FillState::Default,
-        }
+            state,
+        })
     }
-}
 
-impl DecodedFill {
     /// Decode a fill-value message of version 1, 2, or 3
     /// (`H5O__fill_new_decode`).
     pub(crate) fn decode(buf: &[u8]) -> FormatResult<(Self, usize)> {
@@ -712,5 +746,18 @@ mod tests {
         assert_eq!(buf, vec![0x02, 0x02, 0x01, 0x00]);
         let (back, _) = FillValueMessage::decode(&buf).unwrap();
         assert_eq!(back, FillValueMessage::undefined());
+    }
+
+    #[test]
+    fn an_old_message_of_size_zero_is_undefined_and_a_wrong_size_is_refused() {
+        let layout = super::super::data_layout::DataLayoutMessage::Contiguous {
+            address: crate::format::UNDEF_ADDR,
+            size: 4,
+        };
+        let empty = DecodedFill::without_message(Some(&[0, 0, 0, 0]), &layout, 4).unwrap();
+        assert_eq!(empty.state, FillState::Undefined);
+        assert_eq!(empty.alloc_time, ALLOC_TIME_LATE);
+        assert!(DecodedFill::without_message(Some(&[2, 0, 0, 0, 7, 0]), &layout, 4).is_err());
+        assert!(DecodedFill::without_message(Some(&[4, 0, 0, 0, 7, 0]), &layout, 4).is_err());
     }
 }

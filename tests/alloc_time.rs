@@ -9,7 +9,7 @@
 //! dataset this crate creates). [`H5Dataset::alloc_time`] exists to read that
 //! declared byte back.
 
-use rust_hdf5::{AllocTime, H5File, Selection};
+use rust_hdf5::{AllocTime, FillValue, H5File, Selection};
 
 fn tmp(name: &str) -> std::path::PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -352,6 +352,105 @@ fn a_header_rewrite_keeps_a_libhdf5_dataset_s_declared_alloc_time() {
          \x20   assert layout(WORK, name) == layout(ORIG, name), name\n\
          \x20   with h5py.File(WORK, 'r') as f, h5py.File(ORIG, 'r') as o:\n\
          \x20       assert (f[name][...] == o[name][...]).all(), name\n\
+         \x20       assert f[name].attrs['note'] == 2.5, name\n",
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A header without the fill value message: `H5D__open_oid` reads the old
+/// message's value allocated late, or no value at the layout's default time.
+#[test]
+fn a_dataset_without_a_fill_value_message_opens_as_libhdf5_opens_it() {
+    let Some(py) = python() else { return };
+    let dir = tmp("no_fill_msg").with_extension("");
+    std::fs::create_dir_all(&dir).unwrap();
+    py_run(
+        &py,
+        &dir,
+        "from h5py import h5d, h5p, h5s, h5t\n\
+         import shutil\n\
+         with h5py.File(ORIG, 'w', libver='earliest') as f:\n\
+         \x20   f.create_dataset('contig', data=np.arange(4, dtype='<i4'))\n\
+         \x20   dcpl = h5p.create(h5p.DATASET_CREATE)\n\
+         \x20   dcpl.set_layout(h5d.COMPACT)\n\
+         \x20   h5d.create(f.id, b'compact', h5t.STD_I32LE, h5s.create_simple((4,)), dcpl=dcpl)\n\
+         \x20   f.create_dataset('chunked', shape=(4,), chunks=(2,), dtype='<i4')\n\
+         \x20   f.create_dataset('contig_old', shape=(4,), dtype='<i4', fillvalue=7)\n\
+         \x20   f.create_dataset('chunked_old', shape=(4,), chunks=(2,), dtype='<i4', fillvalue=7)\n\
+         \x20   addrs = [h5py.h5o.get_info(f[n].id).addr for n in f]\n\
+         data = bytearray(open(ORIG, 'rb').read())\n\
+         for addr in addrs:\n\
+         \x20   assert data[addr] == 1\n\
+         \x20   p = addr + 16\n\
+         \x20   for _ in range(int.from_bytes(data[addr + 2:addr + 4], 'little')):\n\
+         \x20       size = int.from_bytes(data[p + 2:p + 4], 'little')\n\
+         \x20       if data[p:p + 2] == b'\\x05\\x00':\n\
+         \x20           data[p:p + 2] = b'\\x00\\x00'\n\
+         \x20       p += 8 + size\n\
+         open(ORIG, 'wb').write(data)\n\
+         shutil.copy(ORIG, WORK)\n",
+    );
+
+    let f = H5File::open(dir.join("orig.h5")).unwrap();
+    for (name, alloc, fill) in [
+        ("contig", AllocTime::Late, FillValue::Undefined),
+        ("compact", AllocTime::Early, FillValue::Undefined),
+        ("chunked", AllocTime::Incr, FillValue::Undefined),
+        (
+            "contig_old",
+            AllocTime::Late,
+            FillValue::UserDefined(7i32.to_le_bytes().to_vec()),
+        ),
+        (
+            "chunked_old",
+            AllocTime::Late,
+            FillValue::UserDefined(7i32.to_le_bytes().to_vec()),
+        ),
+    ] {
+        let d = f.dataset(name).unwrap();
+        assert_eq!(d.alloc_time().unwrap(), alloc, "{name}");
+        assert_eq!(d.fill_value().unwrap(), fill, "{name}");
+    }
+    let read = |n: &str| f.dataset(n).unwrap().read_raw::<i32>();
+    assert_eq!(read("contig").unwrap(), [0, 1, 2, 3]);
+    assert_eq!(read("compact").unwrap(), [0; 4]);
+    assert!(read("chunked").is_err());
+    assert_eq!(read("contig_old").unwrap(), [7; 4]);
+    assert_eq!(read("chunked_old").unwrap(), [7; 4]);
+    drop(f);
+
+    let f = H5File::open_rw(dir.join("work.h5")).unwrap();
+    for name in ["contig", "compact", "chunked", "contig_old", "chunked_old"] {
+        f.dataset(name)
+            .unwrap()
+            .new_attr::<f64>()
+            .shape(())
+            .create("note")
+            .unwrap()
+            .write_numeric(&2.5)
+            .unwrap();
+    }
+    f.close().unwrap();
+
+    py_run(
+        &py,
+        &dir,
+        "def props(path, name):\n\
+         \x20   with h5py.File(path, 'r') as f:\n\
+         \x20       d = f[name]\n\
+         \x20       pl = d.id.get_create_plist()\n\
+         \x20       fill = np.zeros(1, d.dtype)\n\
+         \x20       if pl.fill_value_defined():\n\
+         \x20           pl.get_fill_value(fill)\n\
+         \x20       try:\n\
+         \x20           data = d[...].tolist()\n\
+         \x20       except OSError:\n\
+         \x20           data = None\n\
+         \x20       return (pl.get_alloc_time(), pl.get_fill_time(), \
+         pl.fill_value_defined(), fill.tolist(), data)\n\
+         for name in ['contig', 'compact', 'chunked', 'contig_old', 'chunked_old']:\n\
+         \x20   assert props(WORK, name) == props(ORIG, name), (name, props(WORK, name), props(ORIG, name))\n\
+         \x20   with h5py.File(WORK, 'r') as f:\n\
          \x20       assert f[name].attrs['note'] == 2.5, name\n",
     );
     std::fs::remove_dir_all(&dir).ok();

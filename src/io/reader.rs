@@ -303,21 +303,20 @@ pub struct DatasetReadInfo {
     pub filter_pipeline: Option<FilterPipeline>,
     /// Attributes attached to this dataset.
     pub attributes: ObjectAttributes,
-    /// What unallocated chunks and unwritten regions read back as. A dataset
-    /// with no fill-value message at all reads as [`FillState::Default`],
-    /// matching a fresh dataset creation property list.
+    /// What unallocated chunks and unwritten regions read back as. Without
+    /// a fill-value message it is the old message's value, or
+    /// [`FillState::Undefined`].
     pub fill: FillState,
     /// The fill-value message's write-time byte (`H5D_fill_time_t`): 0 =
     /// `H5D_FILL_TIME_ALLOC`, 1 = `H5D_FILL_TIME_NEVER`, 2 =
     /// `H5D_FILL_TIME_IFSET`. A dataset with no fill-value message at all
-    /// reads as 2, `H5D_CRT_FILL_TIME_DEF` — the same "no message" default
-    /// [`fill`](Self::fill) uses.
+    /// reads as 2, `H5D_CRT_FILL_TIME_DEF`.
     pub fill_write_time: u8,
     /// The fill-value message's space-allocation-time byte
     /// (`H5D_alloc_time_t`): 1 = `H5D_ALLOC_TIME_EARLY`, 2 =
-    /// `H5D_ALLOC_TIME_LATE`, 3 = `H5D_ALLOC_TIME_INCR`. A dataset with no
-    /// fill-value message at all reads as `ALLOC_TIME_LATE`, matching
-    /// [`DecodedFill::default`]'s "no message" convention.
+    /// `H5D_ALLOC_TIME_LATE`, 3 = `H5D_ALLOC_TIME_INCR`. Without a fill-value
+    /// message it is LATE when the old message is there and the layout's
+    /// default when it is not.
     pub alloc_time: u8,
     /// External raw-data segments (H5O_EFL_ID). Non-empty only when this
     /// dataset's storage is an External Data Files list instead of a
@@ -4407,9 +4406,8 @@ impl Hdf5Reader {
         let mut dataspace = None;
         let mut layout = None;
         let mut filter_pipeline = None;
-        // No message at all is the library default: a dataset that never got
-        // one written reads back exactly as if it had.
-        let mut fill = DecodedFill::default();
+        let mut fill = None;
+        let mut old_fill = None;
         // The first message that did not decode, kept verbatim: it is the
         // answer a caller gets when it asks for this dataset.
         let mut blocked: Option<String> = None;
@@ -4469,9 +4467,10 @@ impl Hdf5Reader {
                     Err(e) => block(format!("its filter pipeline message does not decode: {e}")),
                 },
                 MSG_FILL_VALUE => match DecodedFill::decode(&msg.data) {
-                    Ok((fv, _)) => fill = fv,
+                    Ok((fv, _)) => fill = Some(fv),
                     Err(e) => block(format!("its fill value message does not decode: {e}")),
                 },
+                MSG_FILL_VALUE_OLD => old_fill = Some(&msg.data[..]),
                 MSG_EXTERNAL_FILE_LIST => {
                     // Unlike a layout message, this one *is* the storage: a
                     // dataset with an external file list has no data address
@@ -4510,6 +4509,20 @@ impl Hdf5Reader {
         let attributes = collect_object_attributes(handle, ctx, header);
         match (datatype, dataspace, layout) {
             (Some(dt), Some(ds), Some(dl)) => {
+                let fill = match fill {
+                    Some(fill) => fill,
+                    None => {
+                        match DecodedFill::without_message(old_fill, &dl, dt.element_size_ctx(ctx))
+                        {
+                            Ok(fill) => fill,
+                            Err(e) => {
+                                return ObjectKind::UnreadableDataset(format!(
+                                    "its old fill value message does not decode: {e}"
+                                ))
+                            }
+                        }
+                    }
+                };
                 let messages = DatasetMessages {
                     name: name.to_string(),
                     object_header_address: addr,

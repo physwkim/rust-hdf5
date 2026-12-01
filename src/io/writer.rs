@@ -3015,12 +3015,8 @@ impl<'a> ReopenWalk<'a> {
         let mut dataspace = None;
         let mut layout = None;
         let mut filter_pipeline = None;
-        let mut fill = Fill::Default;
-        // No fill-value message at all is the library default, the same
-        // convention the reader-side decode (`Hdf5Reader::dataset_info`)
-        // uses for `fill_defined`.
-        let mut fill_write_time: u8 = FILL_TIME_IFSET;
-        let mut alloc_time = None;
+        let mut fill = None;
+        let mut old_fill = None;
         let mut external = None;
         let mut links = Vec::new();
         let mut stab = None;
@@ -3105,10 +3101,9 @@ impl<'a> ReopenWalk<'a> {
                 }
                 MSG_FILL_VALUE => {
                     let (fv, _) = consume!(DecodedFill::decode(&msg.data), "fill value");
-                    fill = consume!(fv.state.into_fill(), "fill value");
-                    fill_write_time = fv.fill_write_time;
-                    alloc_time = Some(fv.alloc_time);
+                    fill = Some(fv);
                 }
+                MSG_FILL_VALUE_OLD => old_fill = Some(msg),
                 MSG_EXTERNAL_FILE_LIST => {
                     dataset_shaped = true;
                     let (efl, _) = consume!(
@@ -3238,6 +3233,37 @@ impl<'a> ReopenWalk<'a> {
 
         match (datatype, dataspace, layout) {
             (Some(datatype), Some((dataspace, dataspace_version)), Some(layout)) => {
+                let decoded = match fill {
+                    Some(fv) => fv,
+                    None if old_fill.is_some_and(|m| m.flags & MSG_FLAG_SHARED != 0) => {
+                        return Ok(ObjectPlan::preserve(
+                            "its old fill value message is a shared-message reference, which \
+                             this writer does not resolve",
+                        ))
+                    }
+                    None => match DecodedFill::without_message(
+                        old_fill.map(|m| &m.data[..]),
+                        &layout,
+                        datatype.element_size_ctx(ctx),
+                    ) {
+                        Ok(fv) => fv,
+                        Err(e) => {
+                            return Ok(ObjectPlan::preserve(format!(
+                                "its old fill value message does not decode: {e}"
+                            )))
+                        }
+                    },
+                };
+                let fill_write_time = decoded.fill_write_time;
+                let alloc_time = Some(decoded.alloc_time);
+                let fill = match decoded.state.into_fill() {
+                    Ok(fill) => fill,
+                    Err(e) => {
+                        return Ok(ObjectPlan::preserve(format!(
+                            "its fill value message does not decode: {e}"
+                        )))
+                    }
+                };
                 // Asked of the raw chain, not of `header`: the read above has
                 // already put the named type's message in place of the pointer.
                 let committed_type = match crate::io::object_header_io::committed_datatype_address(
