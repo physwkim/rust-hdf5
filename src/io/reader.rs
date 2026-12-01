@@ -5223,10 +5223,7 @@ impl Hdf5Reader {
             .ok_or_else(|| crate::io::IoError::NotFound(name.to_string()))?
             .datatype
             .clone();
-        let mut raw = self.read_dataset_raw(name)?;
-        if let Some(stamps) = self.stamps.datasets.get(&self.canonical_path(name)) {
-            stamp(&mut raw, stamps)?;
-        }
+        let raw = self.read_dataset_raw(name)?;
         self.decode_references(&datatype, &raw)
     }
 
@@ -5478,6 +5475,11 @@ impl Hdf5Reader {
             DataLayoutMessage::Contiguous { address, .. } if *address == UNDEF_ADDR => {
                 ViewStorage::Unallocated
             }
+            DataLayoutMessage::Contiguous { .. } if self.dataset_stamps(name).is_some() => {
+                ViewStorage::Elsewhere(
+                    "its reference values reach the file only when the write session closes",
+                )
+            }
             DataLayoutMessage::Contiguous { address, .. } => {
                 let offset = address.checked_add(base).ok_or_else(|| {
                     crate::io::IoError::InvalidState(format!(
@@ -5557,6 +5559,39 @@ impl Hdf5Reader {
         Ok(())
     }
 
+    /// What a write session stamps into `name`'s elements at close, if
+    /// anything.
+    fn dataset_stamps(&self, name: &str) -> Option<&Stamps> {
+        if self.stamps.datasets.is_empty() {
+            return None;
+        }
+        self.stamps.datasets.get(&self.canonical_path(name))
+    }
+
+    /// Read `out.len()` bytes from `src_off` into the dataset's own
+    /// contiguous block at `base`, with `stamps` laid over them.
+    fn read_contiguous_run(
+        &self,
+        name: &str,
+        base: u64,
+        src_off: u64,
+        out: &mut [u8],
+        dst: ReadDst,
+        stamps: Option<&Stamps>,
+    ) -> IoResult<()> {
+        let at = base.checked_add(src_off).ok_or_else(|| {
+            crate::io::IoError::InvalidState(format!(
+                "dataset '{name}' claims raw data at {base}, which overflows {src_off} bytes \
+                 into the selection"
+            ))
+        })?;
+        self.handle.read_exact_at_into(at, out, dst)?;
+        match stamps {
+            Some(stamps) => stamp_run(out, src_off, stamps),
+            None => Ok(()),
+        }
+    }
+
     /// Fill `out` with the full raw dataset image, before the post-filter
     /// datatype conversion. The single owner of read-destination semantics for
     /// full reads: it fully defines every byte of `out` (reading allocated data
@@ -5594,8 +5629,14 @@ impl Hdf5Reader {
                     // Never-written contiguous data reads back as the fill value.
                     fill_tiled_into(out, fill_value.as_deref());
                 } else {
-                    // Read exactly the logical image straight into `out`.
-                    self.handle.read_exact_at_into(*address, out, dst)?;
+                    self.read_contiguous_run(
+                        name,
+                        *address,
+                        0,
+                        out,
+                        dst,
+                        self.dataset_stamps(name),
+                    )?;
                 }
             }
             DataLayoutMessage::Compact { data } => {
@@ -6688,25 +6729,21 @@ impl Hdf5Reader {
                     // per-`nx`-row reads. The 1-D case folds to a single run.
                     // The runs cover the whole selection, so every byte of `out`
                     // is written.
-                    let base = *address;
+                    let stamps = self.dataset_stamps(name);
                     for_each_contiguous_run(
                         &dims,
                         starts,
                         counts,
                         element_size,
                         |src_off, out_off, len| {
-                            // `base` is the file's claim; a sum that wraps
-                            // would land on unrelated bytes, so it is an
-                            // error, not an offset.
-                            let at = base.checked_add(src_off).ok_or_else(|| {
-                                crate::io::IoError::InvalidState(format!(
-                                    "dataset '{name}' claims raw data at {base}, which \
-                                     overflows {src_off} bytes into the selection"
-                                ))
-                            })?;
-                            self.handle
-                                .read_exact_at_into(at, &mut out[out_off..out_off + len], dst)
-                                .map_err(Into::into)
+                            self.read_contiguous_run(
+                                name,
+                                *address,
+                                src_off,
+                                &mut out[out_off..out_off + len],
+                                dst,
+                                stamps,
+                            )
                         },
                     )?;
                 }
@@ -7198,6 +7235,24 @@ fn stamp(bytes: &mut [u8], stamps: &Stamps) -> IoResult<()> {
                 ))
             })?
             .copy_from_slice(image);
+    }
+    Ok(())
+}
+
+/// Lay the part of each stamp that falls in `run`, which holds the image's
+/// bytes from `src_off`, over it.
+fn stamp_run(run: &mut [u8], src_off: u64, stamps: &Stamps) -> IoResult<()> {
+    let patches = stamps
+        .as_ref()
+        .map_err(|reason| crate::io::IoError::InvalidState(reason.clone()))?;
+    let end = src_off + run.len() as u64;
+    for (at, image) in patches {
+        let from = (*at).max(src_off);
+        let to = (*at + image.len() as u64).min(end);
+        if from < to {
+            run[(from - src_off) as usize..(to - src_off) as usize]
+                .copy_from_slice(&image[(from - at) as usize..(to - at) as usize]);
+        }
     }
     Ok(())
 }

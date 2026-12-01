@@ -589,6 +589,26 @@ fn references_resolve_only_once_their_addresses_are_on_disk() {
         .write_object_references(&["/target", "/fresh"])
         .unwrap();
     assert!(mixed.read_references().is_err());
+    // The raw element is the address the reference resolves through, so a
+    // read of the bytes sees what the resolved read saw, by any selection.
+    let addr = refs.read_raw::<u64>().unwrap();
+    assert_ne!(addr, [0]);
+    assert_eq!(refs2.read_raw::<u64>().unwrap(), addr);
+    assert_eq!(refs2.read_raw_bytes().unwrap(), addr[0].to_le_bytes());
+    let three = file
+        .new_dataset::<u64>()
+        .object_references()
+        .shape([3])
+        .create("three")
+        .unwrap();
+    three
+        .write_object_references(&["/target", "/target", "/target"])
+        .unwrap();
+    assert_eq!(three.read_slice::<u64>(&[1], &[2]).unwrap(), [addr[0]; 2]);
+    assert_eq!(three.read_points::<u64>(&[vec![2]]).unwrap(), addr);
+    assert!(mixed.read_raw::<u64>().is_err());
+    #[cfg(feature = "mmap")]
+    assert!(three.read_mapped::<u64>().is_err());
     let region = |name: &str, target: &str| {
         let ds = file
             .new_dataset::<u64>()
@@ -608,7 +628,7 @@ fn references_resolve_only_once_their_addresses_are_on_disk() {
     );
     assert!(new_region.read_references().is_err());
 
-    drop((refs, target, fresh, on_disk, refs2, mixed));
+    drop((refs, target, fresh, on_disk, refs2, mixed, three));
     drop((old_region, new_region));
     file.close().unwrap();
     let file = H5File::open(&path).unwrap();
