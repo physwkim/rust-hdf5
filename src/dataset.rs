@@ -1668,9 +1668,8 @@ pub enum StorageLayout {
     Virtual,
 }
 
-/// The chunk index structure a chunked dataset uses on disk (read mode
-/// only) — which of libhdf5's chunk-lookup structures the layout message
-/// names.
+/// The chunk index structure a chunked dataset uses on disk — which of
+/// libhdf5's chunk-lookup structures the layout message names.
 ///
 /// `BtreeV1` belongs to the version-3 chunked layout message (the only
 /// index a file whose superblock predates version 2 can carry); the other
@@ -2256,8 +2255,8 @@ impl H5Dataset {
         })
     }
 
-    /// Return when this dataset's raw-data storage is allocated (read mode
-    /// only) — `H5Pget_alloc_time`.
+    /// Return when this dataset's raw-data storage is allocated —
+    /// `H5Pget_alloc_time`.
     ///
     /// # Errors
     ///
@@ -2270,9 +2269,9 @@ impl H5Dataset {
         })
     }
 
-    /// Return this dataset's external raw-data file segments (read mode
-    /// only), in the order the dataset's logical byte range concatenates
-    /// them. Empty for a dataset whose data lives in this file.
+    /// Return this dataset's external raw-data file segments, in the order
+    /// the dataset's logical byte range concatenates them. Empty for a
+    /// dataset whose data lives in this file.
     ///
     /// # Errors
     ///
