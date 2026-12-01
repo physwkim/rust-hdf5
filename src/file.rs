@@ -708,10 +708,11 @@ impl H5File {
     /// with, read back from the header that answers it.
     ///
     /// A version-2 header says so with `H5O_HDR_STORE_TIMES` and the four
-    /// times behind it; a version-1 dataset says so by carrying an
-    /// `H5O_MTIME_NEW` message. A version-1 group or committed datatype says
-    /// nothing either way — it has nowhere to record a time — so this is
-    /// `false` for one however it was created. Read mode only.
+    /// times behind it; a version-1 header by carrying an `H5O_MTIME_NEW`
+    /// message, or the `H5O_MTIME` date string written before 1.6. libhdf5
+    /// creates that message only for a dataset, so this is `false` for a
+    /// version-1 group or committed datatype it created however it was
+    /// created. Read mode only.
     pub fn object_records_times(&self, path: &str) -> Result<bool> {
         let mut inner = borrow_inner_mut(&self.inner);
         match &mut *inner {

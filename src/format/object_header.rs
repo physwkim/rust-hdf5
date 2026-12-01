@@ -127,6 +127,37 @@ impl ObjectTimes {
     }
 }
 
+/// Which message a version-1 header keeps its one time in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MtimeForm {
+    /// `H5O_MTIME` (0x0E), the date string written before 1.6.
+    Old,
+    /// `H5O_MTIME_NEW` (0x12).
+    New,
+}
+
+/// The times an object keeps, in the form a (re)write has to put them back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeaderTimes {
+    Untracked,
+    /// Tracked with no version-1 message: a version-2 header keeps them in its
+    /// prefix, and a version-1 header gets an `H5O_MTIME_NEW` message only
+    /// from a forced `H5O_touch_oh`.
+    Tracked(ObjectTimes),
+    /// A version-1 header's own time message, which `H5O_touch_oh` updates in
+    /// the form it has whatever `force` says (H5Oint.c:1320-1345).
+    Message(MtimeForm, ObjectTimes),
+}
+
+impl HeaderTimes {
+    pub(crate) fn values(self) -> Option<ObjectTimes> {
+        match self {
+            Self::Untracked => None,
+            Self::Tracked(t) | Self::Message(_, t) => Some(t),
+        }
+    }
+}
+
 /// How an object header's messages divide between chunk 0 and one
 /// continuation chunk, produced by [`ObjectHeader::plan_chunks`] and consumed
 /// by [`ObjectHeader::encode_chunked`].
@@ -185,7 +216,8 @@ impl ObjectHeader {
     /// One answer for both versions, which store a different number of times
     /// in different places: version 2 keeps all four in the prefix under
     /// `H5O_HDR_STORE_TIMES`, and version 1 keeps at most one, in an
-    /// `H5O_MTIME_NEW` message. `None` means the object was created with
+    /// `H5O_MTIME_NEW` message or the `H5O_MTIME` date string before it.
+    /// `None` means the object was created with
     /// `H5Pset_obj_track_times(false)` — or is a version-1 group or committed
     /// datatype, whose header has nowhere to record a time even while the
     /// property is on, since only `H5D__update_oh_info` calls `H5O_touch_oh`
@@ -197,14 +229,31 @@ impl ObjectHeader {
     /// — so the other three are there to keep one struct across both versions
     /// rather than to claim the file said anything about them.
     pub fn recorded_times(&self) -> Option<ObjectTimes> {
+        self.header_times().ok().and_then(HeaderTimes::values)
+    }
+
+    /// [`recorded_times`](Self::recorded_times) with the form a version-1
+    /// header keeps them in. That header's first time message of either form
+    /// is the one `H5O_touch_oh` updates.
+    pub(crate) fn header_times(&self) -> FormatResult<HeaderTimes> {
+        use crate::format::messages::mod_time::{ModificationTime, OldModificationTime};
+        use crate::format::messages::{MSG_MOD_TIME, MSG_MOD_TIME_OLD};
         if let Some(times) = self.times {
-            return Some(times);
+            return Ok(HeaderTimes::Tracked(times));
         }
-        self.messages
+        let Some(m) = self
+            .messages
             .iter()
-            .find(|m| m.msg_type == crate::format::messages::MSG_MOD_TIME)
-            .and_then(|m| crate::format::messages::mod_time::ModificationTime::decode(&m.data).ok())
-            .map(|t| ObjectTimes::created_at(t.0))
+            .find(|m| matches!(m.msg_type, MSG_MOD_TIME | MSG_MOD_TIME_OLD))
+        else {
+            return Ok(HeaderTimes::Untracked);
+        };
+        let (form, secs) = if m.msg_type == MSG_MOD_TIME_OLD {
+            (MtimeForm::Old, OldModificationTime::decode(&m.data)?.0)
+        } else {
+            (MtimeForm::New, ModificationTime::decode(&m.data)?.0)
+        };
+        Ok(HeaderTimes::Message(form, ObjectTimes::created_at(secs)))
     }
 
     /// Append a message to the object header.

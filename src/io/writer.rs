@@ -49,7 +49,7 @@ use crate::format::messages::filter::{self, FilterPipeline};
 use crate::format::messages::group_info::GroupInfoMessage;
 use crate::format::messages::link::{CharacterSet, LinkMessage, LinkTarget};
 use crate::format::messages::link_info::LinkInfoMessage;
-use crate::format::messages::mod_time::ModificationTime;
+use crate::format::messages::mod_time::{ModificationTime, OldModificationTime};
 use crate::format::messages::superblock_ext::{
     FileSpaceInfoMessage, FileSpaceStrategy, SharedMessageTableMessage,
     DEFAULT_FILE_SPACE_PAGE_SIZE, FS_ADDR_COUNT_V1, PAGE_SIZE_MAX, PAGE_SIZE_MIN,
@@ -58,7 +58,9 @@ use crate::format::messages::virtual_mapping::{
     parse_source_name, VirtualMapping, VirtualMappingList,
 };
 use crate::format::messages::*;
-use crate::format::object_header::{ObjectHeader, ObjectTimes, MAX_MESSAGE_SIZE};
+use crate::format::object_header::{
+    HeaderTimes, MtimeForm, ObjectHeader, ObjectTimes, MAX_MESSAGE_SIZE,
+};
 use crate::format::reference::{
     encode_reference_element, encode_revised_blob, ReferenceElementImage, ReferenceTarget,
     REVISED_BLOB_TOKEN_OFFSET,
@@ -1106,17 +1108,9 @@ pub struct DatasetInfo {
     /// preserved from the file on reopen, and emitted verbatim at finalize.
     /// Contiguous datasets ignore it.
     pub layout_version: u8,
-    /// The times this object tracks: `Some` exactly when it was created with
-    /// `H5Pset_obj_track_times(true)`, `None` when it was not.
-    ///
-    /// One meaning on both header versions, which store them differently and
-    /// store different amounts of them: a version-2 header keeps all four in
-    /// its prefix, and a version-1 dataset keeps one, in an `H5O_MTIME_NEW`
-    /// message. [`touch_oh`] is the single place that turns this into either
-    /// of those, so the four fields are here whichever version the object
-    /// has, exactly as `H5O_t` carries `atime`/`mtime`/`ctime`/`btime` for a
-    /// version-1 header it never serialises them from.
-    pub times: Option<ObjectTimes>,
+    /// The times this object tracks, which [`touch_oh`] alone turns into
+    /// whatever its header version stores.
+    pub times: HeaderTimes,
 }
 
 impl DatasetInfo {
@@ -1908,37 +1902,46 @@ fn recover_track_order(
 /// header has none, and only `H5D__update_oh_info` passes it true
 /// (H5Dint.c:1022-1026). Every other caller passes false and so creates no
 /// message at all, which is why a version-1 group or committed datatype
-/// records no time even when it is tracking them. A version-2 header keeps all
-/// four times in its prefix whatever `force` says.
-fn touch_oh(
-    header: &mut ObjectHeader,
-    format: ObjectFormat,
-    times: Option<ObjectTimes>,
-    force: bool,
-) {
-    let Some(times) = touched_times(times) else {
-        return;
+/// records no time even when it is tracking them. A message the header
+/// already has is updated in its own form whatever `force` says, and a
+/// version-2 header keeps all four times in its prefix.
+///
+/// Every header this writer emits is one it is writing now, which is what
+/// `H5O_touch_oh` is called for; whether the object tracks times at all
+/// belongs to its creation property list, and a rewrite is not a creation.
+fn touch_oh(header: &mut ObjectHeader, format: ObjectFormat, times: HeaderTimes, force: bool) {
+    let now = now_seconds();
+    let form = match (format, times) {
+        (_, HeaderTimes::Untracked) => return,
+        (ObjectFormat::Modern, HeaderTimes::Tracked(t) | HeaderTimes::Message(_, t)) => {
+            header.times = Some(t.touched(now));
+            return;
+        }
+        (ObjectFormat::Legacy, HeaderTimes::Message(form, _)) => form,
+        (ObjectFormat::Legacy, HeaderTimes::Tracked(_)) if force => MtimeForm::New,
+        (ObjectFormat::Legacy, HeaderTimes::Tracked(_)) => return,
     };
-    match format {
-        ObjectFormat::Modern => header.times = Some(times),
-        ObjectFormat::Legacy if force => header.add_message(
-            crate::format::messages::MSG_MOD_TIME,
-            0x00,
-            ModificationTime(times.change).encode(),
+    let (msg_type, data) = match form {
+        MtimeForm::Old => (
+            crate::format::messages::MSG_MOD_TIME_OLD,
+            OldModificationTime(now).encode(),
         ),
-        ObjectFormat::Legacy => {}
-    }
+        MtimeForm::New => (
+            crate::format::messages::MSG_MOD_TIME,
+            ModificationTime(now).encode(),
+        ),
+    };
+    header.add_message(msg_type, 0x00, data);
 }
 
-/// The times a header being (re)written carries, given what the object had.
-///
-/// Every object header this writer emits is one it is writing *now*, which is
-/// what `H5O_touch_oh` is called for: an object that stores times gets its
-/// access and change time moved to now, and one that does not store them stays
-/// that way — the flag belongs to the object's creation property list, and a
-/// rewrite is not a creation.
-fn touched_times(times: Option<ObjectTimes>) -> Option<ObjectTimes> {
-    times.map(|t| t.touched(now_seconds()))
+/// What an object created now with `track_times` records: all four times set
+/// to now, as `H5O_apply_ohdr` initialises them (H5Oint.c:411-414).
+fn created_times(track_times: bool) -> HeaderTimes {
+    if track_times {
+        HeaderTimes::Tracked(ObjectTimes::created_at(now_seconds()))
+    } else {
+        HeaderTimes::Untracked
+    }
 }
 
 /// Seconds since the epoch, as an object header stores them (`H5_now`).
@@ -2425,11 +2428,8 @@ pub struct GroupInfo {
     /// finalize: a later change of policy must not rewrite an object already
     /// made.
     pub track_order: TrackOrder,
-    /// The times this group tracks, on the same terms as
-    /// [`DatasetInfo::times`]. A version-1 group header records none of them:
-    /// nothing calls `H5O_touch_oh` with `force` for a group, so the message a
-    /// version-1 dataset gets is never created for one.
-    pub times: Option<ObjectTimes>,
+    /// On the same terms as [`DatasetInfo::times`].
+    pub times: HeaderTimes,
 }
 
 /// One object's creation-order policy, with the two subsystems libhdf5 keeps
@@ -2532,10 +2532,8 @@ pub struct CommittedDatatype {
     pub datatype: DatatypeMessage,
     /// When the link naming it was created; see [`GroupInfo::creation_seq`].
     pub creation_seq: u64,
-    /// The times it tracks, on the same terms as [`DatasetInfo::times`]. A
-    /// version-1 committed datatype header records none of them, for the same
-    /// reason a version-1 group's does not.
-    pub times: Option<ObjectTimes>,
+    /// On the same terms as [`DatasetInfo::times`].
+    pub times: HeaderTimes,
     /// File offset of its object header (set during finalize).
     pub obj_header_addr: u64,
 }
@@ -2884,8 +2882,8 @@ struct DatasetParts {
     track_order: TrackOrder,
     /// The times the on-disk header records, for the same reason: whether an
     /// object tracks them is settled when it is created, not when it is
-    /// rewritten. Recovered by [`ObjectHeader::recorded_times`].
-    times: Option<ObjectTimes>,
+    /// rewritten.
+    times: HeaderTimes,
     /// The dense storage the rewrite supersedes and must free.
     dense: DenseCarry,
     /// The External File List the header carries, with each slot's name
@@ -2906,7 +2904,7 @@ struct GroupParts {
     attributes: Vec<AttributeEntry>,
     links: Vec<(crate::format::messages::link::LinkMessage, Vec<u8>)>,
     track_order: TrackOrder,
-    times: Option<ObjectTimes>,
+    times: HeaderTimes,
     dense: DenseCarry,
     /// The symbol-table storage a classic group's header names — the blocks
     /// the rewrite supersedes. `None` for a link-message group, which has
@@ -2936,7 +2934,7 @@ enum CollectedObject {
         header_blocks: crate::io::object_header_io::HeaderBlocks,
         attributes: Vec<AttributeEntry>,
         track_order: TrackOrder,
-        times: Option<ObjectTimes>,
+        times: HeaderTimes,
         dense: DenseCarry,
         stab: Option<StabExtents>,
     },
@@ -3007,7 +3005,15 @@ impl<'a> ReopenWalk<'a> {
         // from the whole chain: all three are properties of the object, not of
         // any one message the loop below happens to reach.
         let track_order = recover_track_order(&header, ctx);
-        let times = header.recorded_times();
+        let times = match header.header_times() {
+            Ok(t) => t,
+            Err(e) => {
+                return Ok(ObjectPlan::preserve(format!(
+                    "its modification time message does not decode: {e}"
+                )))
+            }
+        };
+        let mut time_message_seen = false;
         let (dense_attrs, dense_links) = superseded_dense(&header, ctx);
 
         // Attributes come from the reader's collector rather than from the
@@ -3080,17 +3086,15 @@ impl<'a> ReopenWalk<'a> {
                 };
             }
             match msg.msg_type {
-                // The pre-1.6 modification time, a formatted date string
-                // (`H5O_MTIME`, type 0x0E). `recorded_times` reads only the
-                // modern form, and a rewrite emits only that, so an object
-                // carrying this one would come back out with the time it
-                // recorded gone. Keeping its bytes is the same answer an
-                // undecodable message already gets.
-                crate::format::messages::MSG_MOD_TIME_OLD => {
-                    return Ok(ObjectPlan::preserve(
-                        "it carries a pre-1.6 modification time message, which this writer \
-                         reads but does not write",
-                    ))
+                crate::format::messages::MSG_MOD_TIME_OLD
+                | crate::format::messages::MSG_MOD_TIME => {
+                    if time_message_seen {
+                        return Ok(ObjectPlan::preserve(
+                            "it carries two modification time messages, and a rewrite emits \
+                             only the one `H5O_touch_oh` updates",
+                        ));
+                    }
+                    time_message_seen = true;
                 }
                 MSG_DATATYPE => {
                     dataset_shaped = true;
@@ -4643,9 +4647,8 @@ pub struct Hdf5Writer {
     /// from the header already on disk.
     root_track_order: TrackOrder,
     /// The root group's stored times, on the same terms as
-    /// [`GroupInfo::times`]: whatever a reopened file's root header had, and
-    /// `None` for a file this writer created.
-    root_times: Option<ObjectTimes>,
+    /// [`GroupInfo::times`].
+    root_times: HeaderTimes,
     /// Hands out the creation sequence numbers that order a group's links.
     next_creation_seq: Slot<u64>,
     /// Object-reference elements waiting for their target's object header
@@ -5677,7 +5680,7 @@ impl Hdf5Writer {
             root_track_order: TrackOrder::uniform(track_order),
             // The root group is created with the file, so it captures the
             // policy the same instant every other field of it is settled.
-            root_times: track_times.then(|| ObjectTimes::created_at(now_seconds())),
+            root_times: created_times(track_times),
             next_creation_seq: Slot::new(0, &epoch),
             pending_object_references: Slot::new(Vec::new(), &epoch),
             pending_heap_references: Slot::new(Vec::new(), &epoch),
@@ -6100,17 +6103,14 @@ impl Hdf5Writer {
         self.track_times = track;
     }
 
-    /// The times an object created right now records — all four set to the
-    /// current time, as `H5O_apply_ohdr` initialises them (H5Oint.c:411-414),
-    /// or `None` when this session is not tracking times.
+    /// The times an object created right now records.
     ///
     /// INVARIANT: every object this writer registers takes its `times` from
     /// here. The policy belongs to the creation property list, so reading
     /// [`track_times`](Self::track_times) at any later moment — a finalize, a
     /// header rewrite — would stamp a policy the object was not made under.
-    fn created_object_times(&self) -> Option<ObjectTimes> {
-        self.track_times
-            .then(|| ObjectTimes::created_at(now_seconds()))
+    fn created_object_times(&self) -> HeaderTimes {
+        created_times(self.track_times)
     }
 
     /// Layout message version for a new chunked dataset on one of the v1.10
@@ -6710,7 +6710,7 @@ impl Hdf5Writer {
             crate::io::object_header_io::HeaderBlocks,
             Vec<AttributeEntry>,
             TrackOrder,
-            Option<ObjectTimes>,
+            HeaderTimes,
         );
         let mut group_headers: std::collections::HashMap<String, GroupHeaderInfo> =
             Default::default();
@@ -6823,7 +6823,13 @@ impl Hdf5Writer {
                 let gidx = groups.len();
                 let (obj_header_written_addr, obj_header_blocks, attributes, track_order, times) =
                     group_headers.remove(path.trim_start_matches('/')).map_or(
-                        (None, Vec::new(), Vec::new(), TrackOrder::default(), None),
+                        (
+                            None,
+                            Vec::new(),
+                            Vec::new(),
+                            TrackOrder::default(),
+                            HeaderTimes::Untracked,
+                        ),
                         |(addr, blocks, attrs, track, times)| {
                             (Some(addr), blocks, attrs, track, times)
                         },
@@ -23571,6 +23577,47 @@ mod tests {
             w.close().unwrap();
             std::fs::remove_file(&path).ok();
             std::fs::remove_file(&raw).ok();
+        }
+    }
+
+    /// `H5O_touch_oh` (H5Oint.c:1303-1382): a version-1 header's own message
+    /// is updated in its form whatever `force` says, and only `force` creates
+    /// one.
+    #[test]
+    fn touch_oh_writes_what_h5o_touch_oh_writes() {
+        use crate::format::messages::{MSG_MOD_TIME, MSG_MOD_TIME_OLD};
+        let t = ObjectTimes::created_at(1);
+        let touched = |format, times, force| {
+            let mut header = ObjectHeader::new();
+            touch_oh(&mut header, format, times, force);
+            let types: Vec<u8> = header.messages.iter().map(|m| m.msg_type).collect();
+            (types, header.times.is_some())
+        };
+        use HeaderTimes::{Message, Tracked, Untracked};
+        use ObjectFormat::{Legacy, Modern};
+        for (format, times, force, expect) in [
+            (Legacy, Untracked, true, (vec![], false)),
+            (Legacy, Tracked(t), false, (vec![], false)),
+            (Legacy, Tracked(t), true, (vec![MSG_MOD_TIME], false)),
+            (
+                Legacy,
+                Message(MtimeForm::New, t),
+                false,
+                (vec![MSG_MOD_TIME], false),
+            ),
+            (
+                Legacy,
+                Message(MtimeForm::Old, t),
+                true,
+                (vec![MSG_MOD_TIME_OLD], false),
+            ),
+            (Modern, Tracked(t), false, (vec![], true)),
+        ] {
+            assert_eq!(
+                touched(format, times, force),
+                expect,
+                "{format:?} {times:?} {force}"
+            );
         }
     }
 }

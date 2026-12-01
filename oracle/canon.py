@@ -708,9 +708,10 @@ def hdrtimes_str(obj_id, filename):
     whichever place the version keeps them. A version-2 header stores four
     of them in its prefix under `H5O_HDR_STORE_TIMES`, which `h5debug`
     prints as `Timestamps` (H5Odbg.c:304); a version-1 header has an
-    `mtime_new` message or nothing at all, because `H5O_touch_oh` only
-    creates that message when a caller forces it and `H5D__update_oh_info`
-    is the one caller that does (H5Oint.c:1273-1310, H5Dint.c:1022-1026).
+    `mtime_new` message, a pre-1.6 `mtime` one, or nothing at all, because
+    `H5O_touch_oh` only creates a message when a caller forces it and
+    `H5D__update_oh_info` is the one caller that does (H5Oint.c:1273-1310,
+    H5Dint.c:1022-1026).
     """
     addr = h5o.get_info(obj_id).addr
     out = _h5debug_header(filename, addr)
@@ -718,7 +719,7 @@ def hdrtimes_str(obj_id, filename):
     if stamps:
         return "yes" if stamps.group(1) == "Enabled" else "no"
     names = (_H5DEBUG_MSG_NAME_RE.search(b) for b in _h5debug_messages(filename, addr))
-    return "yes" if any(n and n.group(1) == "mtime_new" for n in names) else "no"
+    return "yes" if any(n and n.group(1) in ("mtime", "mtime_new") for n in names) else "no"
 
 
 # `H5O__dtype_debug`'s class strings (H5Odtype.c:1959-2010) mapped to the one
