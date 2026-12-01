@@ -3505,10 +3505,8 @@ impl H5Dataset {
         let starts_u64: Vec<u64> = starts.iter().map(|&s| s as u64).collect();
         let counts_u64: Vec<u64> = counts.iter().map(|&c| c as u64).collect();
         self.read_with(|reader, name| {
-            let info = reader
-                .dataset_info(name)
-                .ok_or_else(|| Hdf5Error::NotFound(name.to_string()))?;
-            let datatype = info.datatype.clone();
+            let (owner, pos) = reader.locate(name)?;
+            let info = owner.dataset_at(pos);
             // Bounds before sizing: the destination is allocated here,
             // ahead of the reader's own check, so a selection the extent
             // does not admit must be refused before its size is computed.
@@ -3518,14 +3516,8 @@ impl H5Dataset {
             // are touched once instead of being read into a byte buffer and
             // copied into a second one of the same size.
             read_image_into_new(count, |image| {
-                reader.read_slice_into_dst(
-                    name,
-                    &starts_u64,
-                    &counts_u64,
-                    image,
-                    ReadDst::Fresh,
-                )?;
-                to_host_byte_order(image, &datatype, T::element_size())
+                owner.read_slice_into_at(pos, &starts_u64, &counts_u64, image, ReadDst::Fresh)?;
+                to_host_byte_order(image, &info.datatype, T::element_size())
             })
         })
     }
@@ -3575,21 +3567,17 @@ impl H5Dataset {
             .collect();
         let n = element_count(&selected)?;
         self.read_with(|reader, name| {
-            let datatype = reader
-                .dataset_info(name)
-                .ok_or_else(|| Hdf5Error::NotFound(name.to_string()))?
-                .datatype
-                .clone();
+            let (owner, pos) = reader.locate(name)?;
             read_image_into_new(n, |image| {
-                reader.read_hyperslab_into(
-                    name,
+                owner.read_hyperslab_into_at(
+                    pos,
                     &start_u64,
                     &stride_u64,
                     &count_u64,
                     &block_u64,
                     image,
                 )?;
-                to_host_byte_order(image, &datatype, T::element_size())
+                to_host_byte_order(image, &owner.dataset_at(pos).datatype, T::element_size())
             })
         })
     }
@@ -3622,14 +3610,10 @@ impl H5Dataset {
             .map(|p| p.iter().map(|&c| c as u64).collect())
             .collect();
         self.read_with(|reader, name| {
-            let datatype = reader
-                .dataset_info(name)
-                .ok_or_else(|| Hdf5Error::NotFound(name.to_string()))?
-                .datatype
-                .clone();
+            let (owner, pos) = reader.locate(name)?;
             read_image_into_new(points_u64.len(), |image| {
-                reader.read_points_into(name, &points_u64, image, ReadDst::Fresh)?;
-                to_host_byte_order(image, &datatype, T::element_size())
+                owner.read_points_into_at(pos, &points_u64, image, ReadDst::Fresh)?;
+                to_host_byte_order(image, &owner.dataset_at(pos).datatype, T::element_size())
             })
         })
     }
@@ -4068,14 +4052,10 @@ impl H5Dataset {
     /// rules that turn them into a `String` are the same.
     fn read_strings_inner(&self, lossy: bool) -> Result<Vec<String>> {
         self.read_with(|reader, name| {
-            let datatype = reader
-                .dataset_info(name)
-                .ok_or_else(|| Hdf5Error::NotFound(name.to_string()))?
-                .datatype
-                .clone();
-            match datatype {
-                DatatypeMessage::VarLenString { charset, .. } => reader
-                    .read_vlen_bytes(name)?
+            let (owner, pos) = reader.locate(name)?;
+            match owner.dataset_at(pos).datatype.clone() {
+                DatatypeMessage::VarLenString { charset, .. } => owner
+                    .read_vlen_objects_at(pos)?
                     .iter()
                     .enumerate()
                     .map(|(i, bytes)| decode_string(bytes, charset, lossy, i))
@@ -4094,7 +4074,7 @@ impl H5Dataset {
                     }
                     // `read_dataset_raw` returns `product(dims) * width` bytes,
                     // so `chunks_exact` leaves no remainder.
-                    let raw = reader.read_dataset_raw(name)?;
+                    let raw = owner.read_dataset_raw_at(pos)?;
                     raw.chunks_exact(width)
                         .enumerate()
                         .map(|(i, elem)| {
@@ -4129,12 +4109,9 @@ impl H5Dataset {
             )));
         }
         self.read_with(|reader, name| {
-            let datatype = reader
-                .dataset_info(name)
-                .ok_or_else(|| Hdf5Error::NotFound(name.to_string()))?
-                .datatype
-                .clone();
-            let total = reader.dataset_raw_size(name)? as usize;
+            let (owner, pos) = reader.locate(name)?;
+            let datatype = &owner.dataset_at(pos).datatype;
+            let total = Hdf5Reader::raw_size_of(owner.dataset_at(pos)) as usize;
             if !total.is_multiple_of(T::element_size()) {
                 return Err(Hdf5Error::TypeMismatch(format!(
                     "raw data size {total} is not a multiple of element size {}",
@@ -4146,8 +4123,8 @@ impl H5Dataset {
             // bytes are touched once rather than being zeroed, read, and
             // then copied into a second buffer of the same size.
             read_image_into_new(total / T::element_size(), |image| {
-                reader.read_dataset_raw_into_dst(name, image, ReadDst::Fresh)?;
-                to_host_byte_order(image, &datatype, T::element_size())
+                owner.read_dataset_raw_into_at(pos, image, ReadDst::Fresh)?;
+                to_host_byte_order(image, datatype, T::element_size())
             })
         })
     }
@@ -4294,13 +4271,12 @@ impl H5Dataset {
     /// ```
     pub fn read_numeric_as<T: ReadNumeric>(&self) -> Result<Vec<T>> {
         self.read_with(|reader, name| {
-            let info = reader
-                .dataset_info(name)
-                .ok_or_else(|| Hdf5Error::NotFound(name.to_string()))?;
+            let (owner, pos) = reader.locate(name)?;
+            let info = owner.dataset_at(pos);
             let kind = numeric::classify(&info.datatype)?;
-            let bytes = reader.dataset_raw_size(name)? as usize;
+            let bytes = Hdf5Reader::raw_size_of(info) as usize;
             numeric::read(kind, bytes, |image| {
-                Ok(reader.read_dataset_raw_into_dst(name, image, ReadDst::Fresh)?)
+                Ok(owner.read_dataset_raw_into_at(pos, image, ReadDst::Fresh)?)
             })
         })
     }
@@ -4319,9 +4295,8 @@ impl H5Dataset {
         let starts_u64: Vec<u64> = starts.iter().map(|&s| s as u64).collect();
         let counts_u64: Vec<u64> = counts.iter().map(|&c| c as u64).collect();
         self.read_with(|reader, name| {
-            let info = reader
-                .dataset_info(name)
-                .ok_or_else(|| Hdf5Error::NotFound(name.to_string()))?;
+            let (owner, pos) = reader.locate(name)?;
+            let info = owner.dataset_at(pos);
             let kind = numeric::classify(&info.datatype)?;
             // bounds before sizing, as in `read_slice`
             check_hyperslab(&info.dataspace.dims, &starts_u64, &counts_u64)?;
@@ -4333,8 +4308,8 @@ impl H5Dataset {
                     ))
                 })?;
             numeric::read(kind, bytes, |image| {
-                Ok(reader.read_slice_into_dst(
-                    name,
+                Ok(owner.read_slice_into_at(
+                    pos,
                     &starts_u64,
                     &counts_u64,
                     image,
@@ -4383,13 +4358,9 @@ impl H5Dataset {
         let bytes =
             unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, byte_len) };
         self.read_with(|reader, name| {
-            let datatype = reader
-                .dataset_info(name)
-                .ok_or_else(|| Hdf5Error::NotFound(name.to_string()))?
-                .datatype
-                .clone();
-            reader.read_dataset_raw_into(name, bytes)?;
-            to_host_byte_order(bytes, &datatype, T::element_size())
+            let (owner, pos) = reader.locate(name)?;
+            owner.read_dataset_raw_into_at(pos, bytes, ReadDst::Reused)?;
+            to_host_byte_order(bytes, &owner.dataset_at(pos).datatype, T::element_size())
         })
     }
 
@@ -4433,13 +4404,9 @@ impl H5Dataset {
         let bytes =
             unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, byte_len) };
         self.read_with(|reader, name| {
-            let datatype = reader
-                .dataset_info(name)
-                .ok_or_else(|| Hdf5Error::NotFound(name.to_string()))?
-                .datatype
-                .clone();
-            reader.read_slice_into(name, &starts_u64, &counts_u64, bytes)?;
-            to_host_byte_order(bytes, &datatype, T::element_size())
+            let (owner, pos) = reader.locate(name)?;
+            owner.read_slice_into_at(pos, &starts_u64, &counts_u64, bytes, ReadDst::Reused)?;
+            to_host_byte_order(bytes, &owner.dataset_at(pos).datatype, T::element_size())
         })
     }
 }

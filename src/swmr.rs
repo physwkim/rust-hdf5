@@ -10,6 +10,7 @@ use crate::format::messages::attribute::AttributeMessage;
 use crate::format::messages::datatype::DatatypeMessage;
 use crate::format::messages::filter::Filter;
 use crate::io::locking::FileLocking;
+use crate::io::reader::DatasetReadInfo;
 use crate::io::Hdf5Reader;
 use crate::io::SwmrWriter as IoSwmrWriter;
 
@@ -1004,10 +1005,11 @@ impl SwmrFileReader {
     /// [`dataset_element_size`](Self::dataset_element_size) to size-check a
     /// type at runtime.
     pub fn read_dataset<T: H5Type>(&mut self, name: &str) -> Result<Vec<T>> {
-        self.check_element_width::<T>(name)?;
-        let datatype = self.dataset_datatype(name)?;
+        let (owner, pos) = self.reader.locate(name)?;
+        let info = owner.dataset_at(pos);
+        check_element_width::<T>(info)?;
         let es = T::element_size();
-        let total = self.reader.dataset_raw_size(name)? as usize;
+        let total = Hdf5Reader::raw_size_of(info) as usize;
         if es == 0 || !total.is_multiple_of(es) {
             return Err(crate::error::Hdf5Error::TypeMismatch(format!(
                 "raw data size {total} is not a multiple of element size {es}"
@@ -1016,12 +1018,8 @@ impl SwmrFileReader {
         // As the non-SWMR full read: the image lands in the vector this
         // returns rather than in a byte buffer copied into it afterwards.
         crate::io::reader::read_image_into_new(total / es, |image| {
-            self.reader.read_dataset_raw_into_dst(
-                name,
-                image,
-                crate::io::file_handle::ReadDst::Fresh,
-            )?;
-            crate::dataset::to_host_byte_order(image, &datatype, es)
+            owner.read_dataset_raw_into_at(pos, image, crate::io::file_handle::ReadDst::Fresh)?;
+            crate::dataset::to_host_byte_order(image, &info.datatype, es)
         })
     }
 
@@ -1085,24 +1083,10 @@ impl SwmrFileReader {
         starts: &[u64],
         counts: &[u64],
     ) -> Result<Vec<T>> {
-        self.check_element_width::<T>(name)?;
-        let datatype = self.dataset_datatype(name)?;
-        bytes_to_typed(self.reader.read_slice(name, starts, counts)?, &datatype)
-    }
-
-    /// The width gate for the typed reads: without it, reinterpreting the
-    /// raw bytes splits or merges elements — an f64 dataset read as `i32`
-    /// passed the divisibility check and silently returned twice as many
-    /// garbage values.
-    fn check_element_width<T: H5Type>(&mut self, name: &str) -> Result<()> {
-        let stored = self.dataset_element_size(name)?;
-        if T::element_size() != stored {
-            return Err(crate::error::Hdf5Error::TypeMismatch(format!(
-                "read type has element size {} but dataset has element size {stored}",
-                T::element_size(),
-            )));
-        }
-        Ok(())
+        let (owner, pos) = self.reader.locate(name)?;
+        let info = owner.dataset_at(pos);
+        check_element_width::<T>(info)?;
+        bytes_to_typed(owner.read_slice_at(pos, starts, counts)?, &info.datatype)
     }
 
     /// Read a variable-length string dataset.
@@ -1116,15 +1100,6 @@ impl SwmrFileReader {
         self.reader
             .dataset_info(name)
             .map(|i| i.datatype.element_size() as usize)
-            .ok_or_else(|| crate::error::Hdf5Error::NotFound(name.to_string()))
-    }
-
-    /// The stored datatype of a dataset, which the typed reads need to put
-    /// the element image into host byte order.
-    fn dataset_datatype(&mut self, name: &str) -> Result<DatatypeMessage> {
-        self.reader
-            .dataset_info(name)
-            .map(|i| i.datatype.clone())
             .ok_or_else(|| crate::error::Hdf5Error::NotFound(name.to_string()))
     }
 
@@ -1182,6 +1157,20 @@ fn group_attr_target(group_path: &str) -> crate::io::writer::AttrTarget<'_> {
     } else {
         crate::io::writer::AttrTarget::Group(group_path)
     }
+}
+
+/// The width gate for the typed reads: without it, reinterpreting the raw
+/// bytes splits or merges elements — an f64 dataset read as `i32` passed the
+/// divisibility check and silently returned twice as many garbage values.
+fn check_element_width<T: H5Type>(info: &DatasetReadInfo) -> Result<()> {
+    let stored = info.datatype.element_size() as usize;
+    if T::element_size() != stored {
+        return Err(crate::error::Hdf5Error::TypeMismatch(format!(
+            "read type has element size {} but dataset has element size {stored}",
+            T::element_size(),
+        )));
+    }
+    Ok(())
 }
 
 /// Reinterpret a raw byte buffer as a typed vector. The buffer length must
