@@ -591,3 +591,114 @@ fn a_shared_virtual_source_waits_for_the_last_of_its_readers() {
     drop(reader);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A file holding the 4-element dataset `data`.
+fn four_element_source(label: &str) -> PathBuf {
+    let src = unique_tmp(label);
+    enabled()
+        .create(&src)
+        .unwrap()
+        .new_dataset::<i32>()
+        .shape([4usize])
+        .create("data")
+        .unwrap()
+        .write_raw(&[1i32, 2, 3, 4])
+        .unwrap();
+    src
+}
+
+fn add_virtual_of(file: &H5File, src: &std::path::Path) {
+    file.new_dataset::<i32>()
+        .shape([4usize])
+        .fill_value(-1i32)
+        .virtual_mapping(
+            rust_hdf5::Selection::All,
+            src.to_str().unwrap(),
+            "data",
+            rust_hdf5::Selection::All,
+        )
+        .create("v")
+        .unwrap();
+}
+
+/// The SWMR reader's `read_dataset` opens, reads and closes, as
+/// `H5Dopen`/`H5Dread`/`H5Dclose` do, so the source goes with the read.
+#[test]
+fn a_virtual_read_with_no_handle_releases_its_source() {
+    let src = four_element_source("vds_swmr_source");
+    let vds = src.parent().unwrap().join("vds_swmr_holder.h5");
+    let file = enabled().create(&vds).unwrap();
+    add_virtual_of(&file, &src);
+    file.close().unwrap();
+
+    let mut reader = SwmrFileReader::open_with_locking(&vds, FileLocking::Enabled).unwrap();
+    assert_eq!(reader.read_dataset::<i32>("v").unwrap(), vec![1, 2, 3, 4]);
+    assert!(
+        enabled().open_rw(&src).is_ok(),
+        "expected the read to release the source it opened"
+    );
+    drop(reader);
+    let _ = std::fs::remove_dir_all(src.parent().unwrap());
+}
+
+/// Whether another open holds a lock on `path`, asked once: `open_rw`
+/// retries a conflict for about 100 ms, long enough for a lock released
+/// late to read as released on time.
+#[cfg(all(feature = "threadsafe", feature = "deflate"))]
+fn locked(path: &std::path::Path) -> bool {
+    std::fs::File::open(path).unwrap().try_lock().is_err()
+}
+
+/// The last handle's drop releases the source while another thread is in
+/// the middle of a read of the same file.
+#[cfg(all(feature = "threadsafe", feature = "deflate"))]
+#[test]
+fn a_virtual_source_is_released_while_another_thread_reads_the_file() {
+    let src = four_element_source("vds_busy_source");
+    let file = enabled()
+        .create(src.parent().unwrap().join("vds_busy_holder.h5"))
+        .unwrap();
+    add_virtual_of(&file, &src);
+    let busy = file
+        .new_dataset::<i32>()
+        .shape([1usize << 20])
+        .chunk(&[1 << 10])
+        .deflate(9)
+        .create("busy")
+        .unwrap();
+    busy.write_raw(
+        &(0..1 << 20)
+            .map(|i: i32| i.wrapping_mul(-1_640_531_535))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    busy.read_raw::<i32>().unwrap();
+    let v = file.dataset("v").unwrap();
+    assert_eq!(v.read_raw::<i32>().unwrap(), vec![1, 2, 3, 4]);
+
+    let started = std::sync::Barrier::new(2);
+    let checked = std::sync::atomic::AtomicBool::new(false);
+    let outcome = std::thread::scope(|s| {
+        s.spawn(|| {
+            started.wait();
+            while !checked.load(Ordering::Relaxed) {
+                busy.read_raw::<i32>().unwrap();
+            }
+        });
+        started.wait();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        let held = locked(&src);
+        drop(v);
+        let released = !locked(&src);
+        checked.store(true, Ordering::Relaxed);
+        (held, released)
+    });
+    assert_eq!(
+        outcome,
+        (true, true),
+        "expected the source held until the last handle, then released by it during the other read"
+    );
+    drop(busy);
+    drop(file);
+    let _ = std::fs::remove_dir_all(src.parent().unwrap());
+}

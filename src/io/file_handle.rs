@@ -88,7 +88,7 @@ pub struct FileHandle {
     /// How many times [`load_metadata`](Self::load_metadata) runs a load
     /// whose checksum fails before giving up: libhdf5's
     /// `H5Pset_metadata_read_attempts`, 1 unless the file is read under SWMR.
-    read_attempts: NonZeroU32,
+    read_attempts: std::sync::atomic::AtomicU32,
     #[cfg(test)]
     writes: std::sync::atomic::AtomicU64,
 }
@@ -597,7 +597,7 @@ impl FileHandle {
             lock_policy,
             lock_held,
             base: 0,
-            read_attempts: NonZeroU32::MIN,
+            read_attempts: NonZeroU32::MIN.get().into(),
             #[cfg(test)]
             writes: std::sync::atomic::AtomicU64::new(0),
         }
@@ -619,7 +619,7 @@ impl FileHandle {
             eoa: self.abs(eoa)?,
         };
         view.base = self.base;
-        view.read_attempts = self.read_attempts;
+        view.set_metadata_read_attempts(self.metadata_read_attempts());
         Ok(view)
     }
 
@@ -758,13 +758,13 @@ impl FileHandle {
 
     /// How many times a metadata load whose checksum fails is attempted.
     pub fn metadata_read_attempts(&self) -> NonZeroU32 {
-        self.read_attempts
+        NonZeroU32::new(self.read_attempts.load(Ordering::Relaxed)).unwrap_or(NonZeroU32::MIN)
     }
 
     /// Set how many times a metadata load whose checksum fails is attempted
     /// (`H5Pset_metadata_read_attempts`).
-    pub fn set_metadata_read_attempts(&mut self, attempts: NonZeroU32) {
-        self.read_attempts = attempts;
+    pub fn set_metadata_read_attempts(&self, attempts: NonZeroU32) {
+        self.read_attempts.store(attempts.get(), Ordering::Relaxed);
     }
 
     /// Set this handle up for SWMR writing, the way `H5F__start_swmr_write`
@@ -784,7 +784,7 @@ impl FileHandle {
     pub fn start_swmr_write(&mut self) -> std::io::Result<()> {
         self.flush()?;
         self.accumulate = false;
-        self.read_attempts = crate::io::reader::SWMR_METADATA_READ_ATTEMPTS;
+        self.set_metadata_read_attempts(crate::io::reader::SWMR_METADATA_READ_ATTEMPTS);
         Ok(())
     }
 
@@ -819,7 +819,10 @@ impl FileHandle {
         let mut attempt = 1;
         loop {
             match load() {
-                Err(e) if e.is_checksum_mismatch() && attempt < self.read_attempts.get() => {
+                Err(e)
+                    if e.is_checksum_mismatch()
+                        && attempt < self.metadata_read_attempts().get() =>
+                {
                     std::thread::sleep(std::time::Duration::from_nanos(sleep_ns));
                     sleep_ns = (sleep_ns * 2).min(MAX_RETRY_SLEEP_NS);
                     attempt += 1;
@@ -1795,7 +1798,7 @@ mod load_metadata_tests {
             std::process::id()
         ));
         std::fs::write(&path, [0u8; 8]).unwrap();
-        let mut h = FileHandle::open_read_with_locking(&path, FileLocking::Disabled).unwrap();
+        let h = FileHandle::open_read_with_locking(&path, FileLocking::Disabled).unwrap();
         let _ = std::fs::remove_file(&path);
         h.set_metadata_read_attempts(NonZeroU32::new(attempts).unwrap());
         h

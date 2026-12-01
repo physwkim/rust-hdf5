@@ -1414,38 +1414,6 @@ pub struct H5Dataset {
     _open: Option<crate::io::reader::DatasetOpenToken>,
 }
 
-impl Drop for H5Dataset {
-    /// Closing a virtual dataset's last handle closes the source files that
-    /// open was holding, which is what `H5D__virtual_reset_layout` does at
-    /// the last `H5Dclose` (H5Dvirtual.c:709-710, closing each
-    /// `source_dset->dset` at :955 and with it the file that dataset kept
-    /// open). Nothing else in this crate can end a virtual open, so this is
-    /// where the reader is told.
-    ///
-    /// The token is dropped *before* the reader is asked, so the reader's
-    /// `Weak` already reads dead for the handle going away here.
-    fn drop(&mut self) {
-        let Some(open) = self._open.take() else {
-            return;
-        };
-        drop(open);
-        if matches!(self.info, DatasetInfo::Writer { .. }) {
-            if let Some(inner) = crate::file::try_borrow_inner(&self.file_inner) {
-                if let crate::file::H5FileInner::Writer(writer) = &*inner {
-                    writer.release_closed_virtual_sources();
-                }
-            }
-            return;
-        }
-        let Some(mut inner) = crate::file::try_borrow_inner_mut(&self.file_inner) else {
-            return;
-        };
-        if let crate::file::H5FileInner::Reader(reader) = &mut *inner {
-            reader.release_closed_virtual_sources();
-        }
-    }
-}
-
 /// The byte order this build reads and writes natively.
 pub(crate) const HOST_BYTE_ORDER: ByteOrder = if cfg!(target_endian = "big") {
     ByteOrder::BigEndian

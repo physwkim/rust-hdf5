@@ -470,9 +470,6 @@ impl<T> Lock<T> {
     pub(crate) fn lock(&self) -> LockGuard<'_, T> {
         self.0.borrow_mut()
     }
-    pub(crate) fn try_lock(&self) -> Option<LockGuard<'_, T>> {
-        self.0.try_borrow_mut().ok()
-    }
     pub(crate) fn get_mut(&mut self) -> &mut T {
         self.0.get_mut()
     }
@@ -490,9 +487,6 @@ impl<T> Lock<T> {
     }
     pub(crate) fn lock(&self) -> LockGuard<'_, T> {
         self.0.lock().unwrap()
-    }
-    pub(crate) fn try_lock(&self) -> Option<LockGuard<'_, T>> {
-        self.0.try_lock().ok()
     }
     pub(crate) fn get_mut(&mut self) -> &mut T {
         self.0.get_mut().unwrap()
@@ -17712,23 +17706,11 @@ impl Hdf5Writer {
                         m.extent_dirty = true;
                     }
                 }
-                view.reader.release_closed_virtual_sources();
                 return result;
             }
             // Extents were resolved without them.
             *live = None;
             members = self.live_read_members(members.iter().copied().chain(back));
-        }
-    }
-
-    /// Closes the source files no open virtual dataset holds any more. A
-    /// view busy with a read is skipped: that read releases them when it
-    /// ends.
-    pub(crate) fn release_closed_virtual_sources(&self) {
-        if let Some(mut live) = self.live.try_lock() {
-            if let Some(view) = live.as_mut() {
-                view.reader.release_closed_virtual_sources();
-            }
         }
     }
 

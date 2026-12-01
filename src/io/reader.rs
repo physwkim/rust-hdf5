@@ -1386,44 +1386,57 @@ mod dataset_table {
 
 use dataset_table::DatasetTable;
 
-/// The files one reader opened on another file's behalf, and the one place
-/// they live.
+/// The files one reader opened on another file's behalf, keyed by the
+/// resolved path that opened them, so N names for one file share one open
+/// handle, as `H5F_open` hands back the `H5F_shared_t` a path already open
+/// has (H5Fint.c:1906-1918).
 ///
-/// A read holds the reader shared, yet may be the first to cross into a file
-/// and must hand back borrows from it, so a file is opened into a cell that
-/// is never emptied or moved while anything can borrow it: cells live in
-/// chunks that are allocated once and never reallocated, and only
-/// [`CrossFiles::release`], which takes the store exclusively, empties one.
-/// The index from path to cell is behind a lock held across the open, so two
-/// reads crossing into one file open it once.
+/// What keeps a file open is what named it. libhdf5 caches none of these
+/// files past the open that needed them: the default external file cache is
+/// *disabled* — `H5F_ACS_EFC_SIZE_DEF` is 0 (H5Pfapl.c:191) and `H5F_open`
+/// builds no cache below that (H5Fint.c:1217-1218) — so the `H5F_efc_close`
+/// both kinds of crossing end with (H5Lexternal.c:241, H5Dvirtual.c:927)
+/// falls straight through to `H5F_try_close` (H5Fefc.c:420-426), and what is
+/// left holding the file is whatever object the crossing opened inside it.
 mod cross_files {
-    use super::{Claim, CrossFileOwner, Hdf5Reader};
+    use super::Hdf5Reader;
     use crate::io::IoResult;
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
-    use std::sync::{Mutex, MutexGuard, OnceLock};
+    use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 
     /// Cells in chunk `k` are `FIRST << k`; [`CHUNKS`] chunks hold more
     /// files than a process can have open.
     const FIRST: usize = 8;
     const CHUNKS: usize = 32;
 
-    type Cell = OnceLock<Box<Hdf5Reader>>;
+    type Cell = OnceLock<Arc<Hdf5Reader>>;
 
     #[derive(Default)]
     pub(in crate::io::reader) struct CrossFiles {
+        /// The files [`held`](Self::held) for this reader's life. A read holds
+        /// the reader shared, yet may be the first to cross into a file and
+        /// must hand back borrows from it, so each is put in a cell that is
+        /// never emptied or moved: chunks are allocated once and never
+        /// reallocated.
         chunks: [OnceLock<Box<[Cell]>>; CHUNKS],
+        /// Held across an open, so two reads crossing into one file open it
+        /// once.
         index: Mutex<Index>,
     }
 
     #[derive(Default)]
     struct Index {
-        /// Resolved path → cell, and what keeps the file open.
-        entries: BTreeMap<PathBuf, (usize, CrossFileOwner)>,
-        /// Cells [`CrossFiles::release`] emptied, for the next open.
-        free: Vec<usize>,
-        /// The first cell never used.
+        entries: BTreeMap<PathBuf, Entry>,
         next: usize,
+        /// The entry count at which closed [`Entry::Shared`] files are next
+        /// dropped from the index.
+        prune_at: usize,
+    }
+
+    enum Entry {
+        Held(usize),
+        Shared(Weak<Hdf5Reader>),
     }
 
     /// The chunk cell `slot` sits in, and its place there.
@@ -1440,118 +1453,118 @@ mod cross_files {
             self.index.lock().unwrap_or_else(|e| e.into_inner())
         }
 
-        fn index_mut(&mut self) -> &mut Index {
-            self.index.get_mut().unwrap_or_else(|e| e.into_inner())
-        }
-
         fn cell(&self, slot: usize) -> &Cell {
             let (k, i) = locate(slot);
             &self.chunks[k].get_or_init(|| (0..FIRST << k).map(|_| Cell::new()).collect())[i]
         }
 
-        fn cell_mut(&mut self, slot: usize) -> Option<&mut Cell> {
-            let (k, i) = locate(slot);
-            self.chunks[k].get_mut()?.get_mut(i)
+        fn filled(&self, slot: usize) -> IoResult<&Arc<Hdf5Reader>> {
+            self.cell(slot).get().ok_or_else(|| {
+                crate::io::IoError::InvalidState(format!(
+                    "cross-file cell {slot} does not hold the reader its index names"
+                ))
+            })
         }
 
-        /// The reader held for `path`, widened to `owner` as well, or one
-        /// `open` makes for it.
-        pub(super) fn get_or_open(
+        /// The file at `path`, held until this reader drops; `open` makes it
+        /// when no one has it open.
+        ///
+        /// An external link's target is held by the object the traversal
+        /// opened in it (`H5O_open_name`, H5Lexternal.c:225), and an external
+        /// reference's by `H5R__reopen_file`'s file handle; this crate's
+        /// equivalent of those objects is the reader itself, which holds the
+        /// target's whole catalog and answers every later name from it.
+        ///
+        /// This is a **deliberate difference from libhdf5**, not a match.
+        /// Measured against 1.14.6 by watching `/proc/self/fd`: a link
+        /// target's descriptor appears at the traversal, survives while any
+        /// object opened through the link is open, and goes at that object's
+        /// close — and a traversal that keeps no object (`f["ext/data"][...]`,
+        /// a listing, an `H5Lget_info`) leaves nothing open at all.
+        ///
+        /// Matching it would mean this crate re-walked a target file's whole
+        /// catalog on every name that crosses the link, because a reader —
+        /// not a per-object handle — is what it opens a target *as*. The
+        /// delta is a descriptor-and-lock window with no effect on any byte
+        /// read or written, so the reader's lifetime stands.
+        pub(super) fn held(
             &self,
             path: &Path,
-            owner: Claim,
             open: impl FnOnce(&Path) -> IoResult<Hdf5Reader>,
         ) -> IoResult<&Hdf5Reader> {
-            let slot = self.slot_for(path, owner, open)?;
-            self.filled(slot)
+            let mut index = self.index();
+            let shared = match index.entries.get(path) {
+                Some(Entry::Held(slot)) => return self.filled(*slot).map(|r| &**r),
+                Some(Entry::Shared(file)) => file.upgrade(),
+                None => None,
+            };
+            let reader = match shared {
+                Some(reader) => reader,
+                None => Arc::new(open(path)?),
+            };
+            let slot = index.next;
+            if self.cell(slot).set(reader).is_err() {
+                return Err(crate::io::IoError::InvalidState(format!(
+                    "cross-file cell {slot} is filled before its first use"
+                )));
+            }
+            index.next += 1;
+            index.entries.insert(path.to_path_buf(), Entry::Held(slot));
+            self.filled(slot).map(|r| &**r)
         }
 
-        /// [`get_or_open`](Self::get_or_open) for a caller holding the store
-        /// exclusively, which gets the reader exclusively.
-        pub(super) fn get_or_open_mut(
-            &mut self,
-            path: &Path,
-            owner: Claim,
-            open: impl FnOnce(&Path) -> IoResult<Hdf5Reader>,
-        ) -> IoResult<&mut Hdf5Reader> {
-            let slot = self.slot_for(path, owner, open)?;
-            self.cell_mut(slot)
-                .and_then(|c| c.get_mut())
-                .map(|r| &mut **r)
-                .ok_or_else(|| Self::lost(slot))
-        }
-
-        /// The cell holding `path`'s reader, filed there by `open` under the
-        /// index lock when none is.
-        fn slot_for(
+        /// The file at `path` for the open of a virtual dataset naming it as
+        /// a source, which holds it: the file closes when the last open
+        /// holding it does, unless this reader [`held`](Self::held) it.
+        ///
+        /// `H5D__virtual_open_source_dset` leaves the source *dataset* open
+        /// in the virtual dataset's shared layout (H5Dvirtual.c:901-902), and
+        /// that is what keeps the source file open; `H5D__virtual_reset_layout`
+        /// closes it at the last `H5Dclose` of the virtual dataset
+        /// (H5Dvirtual.c:709-710 via `H5D__virtual_reset_source_dset`, :955).
+        /// Measured against libhdf5 1.14.6 by watching `/proc/self/fd`: the
+        /// source appears at the read that needs it, survives a second
+        /// virtual dataset naming the same file until *both* are closed, and
+        /// goes at the last `H5Dclose` — not at `H5Fclose`.
+        pub(super) fn shared(
             &self,
             path: &Path,
-            owner: Claim,
             open: impl FnOnce(&Path) -> IoResult<Hdf5Reader>,
-        ) -> IoResult<usize> {
+        ) -> IoResult<Arc<Hdf5Reader>> {
             let mut index = self.index();
-            if let Some((slot, held)) = index.entries.get_mut(path) {
-                held.widen(owner);
-                return Ok(*slot);
+            match index.entries.get(path) {
+                Some(Entry::Held(slot)) => return self.filled(*slot).cloned(),
+                Some(Entry::Shared(file)) => {
+                    if let Some(file) = file.upgrade() {
+                        return Ok(file);
+                    }
+                }
+                None => {}
             }
-            let reader = open(path)?;
-            let slot = index.free.pop().unwrap_or_else(|| {
-                index.next += 1;
-                index.next - 1
-            });
-            if self.cell(slot).set(Box::new(reader)).is_err() {
-                return Err(Self::lost(slot));
+            let file = Arc::new(open(path)?);
+            if index.entries.len() >= index.prune_at {
+                index
+                    .entries
+                    .retain(|_, e| !matches!(e, Entry::Shared(f) if f.strong_count() == 0));
+                index.prune_at = (2 * index.entries.len()).max(FIRST);
             }
             index
                 .entries
-                .insert(path.to_path_buf(), (slot, CrossFileOwner::from(owner)));
-            Ok(slot)
+                .insert(path.to_path_buf(), Entry::Shared(Arc::downgrade(&file)));
+            Ok(file)
         }
 
-        fn filled(&self, slot: usize) -> IoResult<&Hdf5Reader> {
-            self.cell(slot)
-                .get()
-                .map(|r| &**r)
-                .ok_or_else(|| Self::lost(slot))
-        }
-
-        fn lost(slot: usize) -> crate::io::IoError {
-            crate::io::IoError::InvalidState(format!(
-                "cross-file cell {slot} does not hold the reader its index names"
-            ))
-        }
-
-        /// Close every file whose owner `keep` refuses.
-        pub(super) fn release(&mut self, mut keep: impl FnMut(&CrossFileOwner) -> bool) {
-            let index = self.index_mut();
-            let dead: Vec<PathBuf> = index
+        /// Every file open through this store.
+        pub(super) fn readers(&self) -> Vec<Arc<Hdf5Reader>> {
+            let index = self.index();
+            index
                 .entries
-                .iter()
-                .filter(|(_, (_, owner))| !keep(owner))
-                .map(|(p, _)| p.clone())
-                .collect();
-            let mut slots = Vec::with_capacity(dead.len());
-            for path in dead {
-                if let Some((slot, _)) = index.entries.remove(&path) {
-                    slots.push(slot);
-                }
-            }
-            for slot in slots {
-                if let Some(cell) = self.cell_mut(slot) {
-                    cell.take();
-                }
-                self.index_mut().free.push(slot);
-            }
-        }
-
-        /// Every reader held, exclusively.
-        pub(super) fn readers_mut(&mut self) -> impl Iterator<Item = &mut Hdf5Reader> {
-            self.chunks
-                .iter_mut()
-                .filter_map(|c| c.get_mut())
-                .flat_map(|c| c.iter_mut())
-                .filter_map(|c| c.get_mut())
-                .map(|r| &mut **r)
+                .values()
+                .filter_map(|e| match e {
+                    Entry::Held(slot) => self.cell(*slot).get().cloned(),
+                    Entry::Shared(file) => file.upgrade(),
+                })
+                .collect()
         }
     }
 
@@ -1650,10 +1663,9 @@ pub struct Hdf5Reader {
     /// hands back the `H5F_shared_t` a path already open has rather than a
     /// second one (H5Fint.c:1906-1918).
     ///
-    /// How long an entry lives is its [`CrossFileOwner`]'s business, and
-    /// differs by what named it. A target's own external links are cached in
-    /// that target's map, so the first reader in a chain transitively holds
-    /// the whole chain open.
+    /// How long an entry lives differs by what named it ([`CrossFiles`]). A
+    /// target's own external links are cached in that target's map, so the
+    /// first reader in a chain transitively holds the whole chain open.
     external: CrossFiles,
     /// What each external link's stored file name resolved to, keyed by that
     /// name exactly as the link holds it.
@@ -1743,11 +1755,6 @@ impl OpenRegistry {
         opens.get(&key)?.upgrade()
     }
 
-    fn is_open(&self, key: DatasetKey) -> bool {
-        let opens = self.0.read().unwrap_or_else(|e| e.into_inner());
-        opens.get(&key).is_some_and(|o| o.strong_count() > 0)
-    }
-
     /// The live open of `key`, or a new one under `access` put in force.
     fn join_or_register(&self, key: DatasetKey, access: &DatasetAccess) -> DatasetOpenToken {
         if let Some(open) = self.live(key) {
@@ -1812,7 +1819,8 @@ pub(crate) struct DatasetOpen {
     /// The file each source file name of the dataset's mappings resolved
     /// to. A name that did not resolve is not kept, and is searched again on
     /// the next read, as `H5D__virtual_open_source_dset` runs again for a
-    /// source still unopened (H5Dvirtual.c:1421-1423, :2558-2561).
+    /// source still unopened (H5Dvirtual.c:1421-1423, :2558-2561). A file
+    /// opened here stays open until this open closes.
     sources: std::sync::Mutex<std::collections::BTreeMap<String, VdsSource>>,
     /// The opens of the source datasets this open has read, by address:
     /// `source_dset->dset` holds each until this one closes
@@ -1920,87 +1928,24 @@ impl OpenExtent {
 #[derive(Clone)]
 enum VdsSource {
     ThisFile,
-    Other(std::sync::Arc<Path>),
+    /// The file once opened, which the open holds until it closes.
+    Other(std::sync::Arc<Path>, Option<std::sync::Arc<Hdf5Reader>>),
 }
 
-/// What holds a file this reader opened on another file's behalf open, which is the same question as how
-/// long it stays open.
-///
-/// libhdf5 asks it the same way and gets two different answers, because
-/// nothing caches these files across the open that needed them: the default
-/// external file cache is *disabled* — `H5F_ACS_EFC_SIZE_DEF` is 0
-/// (H5Pfapl.c:191) and `H5F_open` builds no cache below that
-/// (H5Fint.c:1217-1218) — so the `H5F_efc_close` both kinds of crossing end
-/// with (H5Lexternal.c:241, H5Dvirtual.c:927) falls straight through to
-/// `H5F_try_close` (H5Fefc.c:420-426). What is left holding the file is
-/// whatever object the crossing opened inside it.
-enum CrossFileOwner {
-    /// This reader, until it is dropped.
-    ///
-    /// An external link's target is held by the object the traversal opened
-    /// in it (`H5O_open_name`, H5Lexternal.c:225), and an external
-    /// reference's by `H5R__reopen_file`'s file handle; this crate's
-    /// equivalent of those objects is the reader itself, which holds the
-    /// target's whole catalog and answers every later name from it.
-    ///
-    /// This is a **deliberate difference from libhdf5**, not a match.
-    /// Measured against 1.14.6 by watching `/proc/self/fd`: a link target's
-    /// descriptor appears at the traversal, survives while any object opened
-    /// through the link is open, and goes at that object's close — and a
-    /// traversal that keeps no object (`f["ext/data"][...]`, a listing, an
-    /// `H5Lget_info`) leaves nothing open at all. It is *not* cached past
-    /// that: see this enum's own note on the disabled default EFC.
-    ///
-    /// Matching it would mean this crate re-walked a target file's whole
-    /// catalog on every name that crosses the link, because a reader — not
-    /// a per-object handle — is what it opens a target *as*. The delta is a
-    /// descriptor-and-lock window with no effect on any byte read or
-    /// written, so the reader's lifetime stands and the window is documented
-    /// here rather than paid for with that redesign.
-    Reader,
-    /// The virtual datasets of *this* reader that named this file as a
-    /// source. Dropped once none of them has a live open.
-    ///
-    /// `H5D__virtual_open_source_dset` leaves the source *dataset* open in
-    /// the virtual dataset's shared layout (H5Dvirtual.c:901-902), and that
-    /// is what keeps the source file open; `H5D__virtual_reset_layout` closes
-    /// it at the last `H5Dclose` of the virtual dataset (H5Dvirtual.c:709-710
-    /// via `H5D__virtual_reset_source_dset`, :955). Measured against
-    /// libhdf5 1.14.6 by watching `/proc/self/fd`: the source appears at the
-    /// read that needs it, survives a second virtual dataset naming the same
-    /// file until *both* are closed, and goes at the last `H5Dclose` — not at
-    /// `H5Fclose`.
-    VirtualOpens(std::collections::BTreeSet<DatasetKey>),
+/// A virtual dataset's source file: a reader of the read itself, or one the
+/// virtual dataset's open holds.
+enum SourceFile<'a> {
+    Here(&'a Hdf5Reader),
+    Held(std::sync::Arc<Hdf5Reader>),
 }
 
-impl CrossFileOwner {
-    /// Record that `also` now names this file too, keeping whichever
-    /// ownership outlives the other. [`Reader`](Self::Reader) outlives every
-    /// virtual open, so once a file is held that way it stays held.
-    fn widen(&mut self, also: Claim) {
-        match (&mut *self, also) {
-            (CrossFileOwner::Reader, _) => {}
-            (slot, Claim::Reader) => *slot = CrossFileOwner::Reader,
-            (CrossFileOwner::VirtualOpens(have), Claim::VirtualOpen(vds)) => {
-                have.insert(vds);
-            }
-        }
-    }
-}
+impl std::ops::Deref for SourceFile<'_> {
+    type Target = Hdf5Reader;
 
-/// The [`CrossFileOwner`] one crossing asks for: the reader itself, or a
-/// virtual dataset of it.
-#[derive(Clone, Copy)]
-enum Claim {
-    Reader,
-    VirtualOpen(DatasetKey),
-}
-
-impl From<Claim> for CrossFileOwner {
-    fn from(claim: Claim) -> Self {
-        match claim {
-            Claim::Reader => CrossFileOwner::Reader,
-            Claim::VirtualOpen(vds) => CrossFileOwner::VirtualOpens(std::iter::once(vds).collect()),
+    fn deref(&self) -> &Hdf5Reader {
+        match self {
+            SourceFile::Here(file) => file,
+            SourceFile::Held(file) => file,
         }
     }
 }
@@ -4999,15 +4944,7 @@ impl Hdf5Reader {
     /// previous link to the same resolved path already opened.
     fn external_target(&self, link: &str, file: &str) -> IoResult<&Hdf5Reader> {
         let resolved = self.external_target_path(link, file)?;
-        self.cross_file(&resolved, Claim::Reader)
-    }
-
-    /// [`external_target`](Self::external_target), exclusively.
-    fn external_target_mut(&mut self, link: &str, file: &str) -> IoResult<&mut Hdf5Reader> {
-        let resolved = self.external_target_path(link, file)?;
-        let open = self.cross_file_opener();
-        self.external
-            .get_or_open_mut(&resolved, Claim::Reader, open)
+        self.cross_file(&resolved)
     }
 
     /// Open `resolved`, or hand back the handle a previous crossing to the
@@ -5021,13 +4958,11 @@ impl Hdf5Reader {
     /// virtual source each run `H5F_prefix_open_file`'s search order under
     /// their own prefix, a reference has no search order at all.
     ///
-    /// `owner` says how long the handle stays open. One path can be reached
-    /// by both kinds of crossing, and the wider ownership wins: a file an
-    /// external link holds for this reader's life does not start expiring
-    /// with a virtual dataset that also names it.
-    fn cross_file(&self, resolved: &Path, owner: Claim) -> IoResult<&Hdf5Reader> {
-        self.external
-            .get_or_open(resolved, owner, self.cross_file_opener())
+    /// This is the crossing that holds the file for this reader's life
+    /// ([`CrossFiles::held`]); a virtual source is held by its open instead
+    /// ([`vds_source_file`](Self::vds_source_file)).
+    fn cross_file(&self, resolved: &Path) -> IoResult<&Hdf5Reader> {
+        self.external.held(resolved, self.cross_file_opener())
     }
 
     /// How a file this reader crosses into is opened: under the opener's
@@ -5044,24 +4979,6 @@ impl Hdf5Reader {
         }
     }
 
-    /// Close every cross-file handle whose last owning virtual-dataset open
-    /// has gone, which is where `H5D__virtual_reset_layout` closes the source
-    /// datasets holding libhdf5's (H5Dvirtual.c:709-710).
-    ///
-    /// The single releaser of a [`CrossFileOwner::VirtualOpens`] entry —
-    /// nothing else removes one, so a source cannot be closed while a handle
-    /// on the virtual dataset that named it is still alive. Its two callers
-    /// are the two moments the owning set can be empty: a handle's drop, and
-    /// an extent resolution run with no handle open at all (this crate
-    /// resolves at `H5Fopen`, where libhdf5 has nothing to resolve yet).
-    pub(crate) fn release_closed_virtual_sources(&mut self) {
-        let opens = &self.opens;
-        self.external.release(|owner| match owner {
-            CrossFileOwner::Reader => true,
-            CrossFileOwner::VirtualOpens(vds) => vds.iter().any(|&v| opens.is_open(v)),
-        });
-    }
-
     /// Open the file a virtual mapping's source name points at, or hand back
     /// the handle a previous mapping to the same file already opened.
     ///
@@ -5074,17 +4991,16 @@ impl Hdf5Reader {
     /// verbatim (H5Fint.c:389). That is the same cache and the same call
     /// external links reach, keyed by the name the open used
     /// (H5Fefc.c:245), and it is released back to it with `H5F_efc_close`
-    /// (H5Dvirtual.c:925-927). So a source file is this reader's
-    /// [`cross_file`](Self::cross_file) like any other target: one handle
-    /// per path, under this file's locking policy — measured against
+    /// (H5Dvirtual.c:925-927). So a source file is one of this reader's
+    /// [`CrossFiles`] like any other target: one handle per path, under this
+    /// file's locking policy — measured against
     /// libhdf5 1.14.6, reading a cross-file VDS leaves the source flock'd
     /// under the default `HDF5_USE_FILE_LOCKING` and unlocked under
     /// `HDF5_USE_FILE_LOCKING=FALSE`.
     ///
     /// What it is *not* is a target this reader holds for its own life:
-    /// `vds`, the virtual dataset naming the source, owns the handle, and it
-    /// goes when that dataset's last handle does
-    /// ([`CrossFileOwner::VirtualOpens`]).
+    /// `open` holds it, and it closes when the last open holding it does
+    /// ([`CrossFiles::shared`]).
     ///
     /// `None` where the file cannot be opened at all: `H5F_prefix_open_file`
     /// is asked to *try*, and a null source file is "no data there yet",
@@ -5097,12 +5013,11 @@ impl Hdf5Reader {
     fn vds_source_file<'a>(
         &'a self,
         origin: &'a Self,
-        vds: DatasetKey,
         open: &DatasetOpen,
         file_name: &str,
-    ) -> Option<&'a Hdf5Reader> {
+    ) -> Option<SourceFile<'a>> {
         if file_name == "." {
-            return Some(self);
+            return Some(SourceFile::Here(self));
         }
         let held = lock_cache(&open.sources).get(file_name).cloned();
         let resolved = match held {
@@ -5115,7 +5030,7 @@ impl Hdf5Reader {
                 let resolved = if self.handle.is_open_at(&self.path, &path) {
                     VdsSource::ThisFile
                 } else {
-                    VdsSource::Other(path.into())
+                    VdsSource::Other(path.into(), None)
                 };
                 lock_cache(&open.sources)
                     .entry(file_name.to_string())
@@ -5124,13 +5039,22 @@ impl Hdf5Reader {
             }
         };
         match resolved {
-            VdsSource::ThisFile => Some(self),
-            VdsSource::Other(path)
+            VdsSource::ThisFile => Some(SourceFile::Here(self)),
+            VdsSource::Other(path, _)
                 if !std::ptr::eq(self, origin) && origin.handle.is_open_at(&origin.path, &path) =>
             {
-                Some(origin)
+                Some(SourceFile::Here(origin))
             }
-            VdsSource::Other(path) => self.cross_file(&path, Claim::VirtualOpen(vds)).ok(),
+            VdsSource::Other(_, Some(file)) => Some(SourceFile::Held(file)),
+            VdsSource::Other(path, None) => {
+                let file = self.external.shared(&path, self.cross_file_opener()).ok()?;
+                if let Some(VdsSource::Other(_, held @ None)) =
+                    lock_cache(&open.sources).get_mut(file_name)
+                {
+                    *held = Some(file.clone());
+                }
+                Some(SourceFile::Held(file))
+            }
         }
     }
 
@@ -5168,24 +5092,6 @@ impl Hdf5Reader {
         check_external_hops(name, hops)?;
         let target = self.external_target(&edge.link, &edge.file)?;
         let (owner, path, deeper) = target.external_owner(&edge.path, hops - 1)?;
-        Ok((owner, path, deeper.or(Some(edge))))
-    }
-
-    /// [`external_owner`](Self::external_owner), exclusively: the one
-    /// crossing that changes the reader it lands in is an open, which puts
-    /// its access properties in force there.
-    fn external_owner_mut(
-        &mut self,
-        name: &str,
-        hops: usize,
-    ) -> IoResult<(&mut Self, String, Option<ExternalEdge>)> {
-        let path = name.trim_start_matches('/').to_string();
-        let Some(edge) = self.external_edge(&path) else {
-            return Ok((self, path, None));
-        };
-        check_external_hops(name, hops)?;
-        let target = self.external_target_mut(&edge.link, &edge.file)?;
-        let (owner, path, deeper) = target.external_owner_mut(&edge.path, hops - 1)?;
         Ok((owner, path, deeper.or(Some(edge))))
     }
 
@@ -5236,7 +5142,7 @@ impl Hdf5Reader {
         access: &DatasetAccess,
     ) -> IoResult<(Option<DatasetOpenToken>, &DatasetReadInfo)> {
         if self.external_edge(name).is_some() {
-            let (owner, path, edge) = self.external_owner_mut(name, MAX_EXTERNAL_HOPS)?;
+            let (owner, path, edge) = self.external_owner(name, MAX_EXTERNAL_HOPS)?;
             let open = owner.apply_dataset_access(&path, access)?;
             return match owner.open_dataset_local(&path) {
                 // The name is absent in the target file, which makes the link
@@ -5803,7 +5709,7 @@ impl Hdf5Reader {
         let path = match &file {
             None => self.path_for_object(address).map(str::to_string),
             Some(name) => self
-                .cross_file(Path::new(name), Claim::Reader)
+                .cross_file(Path::new(name))
                 .ok()
                 .and_then(|target| target.path_for_object(address).map(str::to_string)),
         };
@@ -6236,8 +6142,7 @@ impl Hdf5Reader {
         let Some(list) = &info.virtual_mappings else {
             return Ok(OpenExtent::new((Vec::new(), curr.clone())));
         };
-        let (resolution, dims) =
-            self.extent_from_sources(self.datasets.key(pos), open, list, curr)?;
+        let (resolution, dims) = self.extent_from_sources(open, list, curr)?;
         let changed = &dims != curr;
         if let Some(held) = held.filter(|h| !changed && h.resolution == resolution) {
             return Ok(held);
@@ -6257,7 +6162,6 @@ impl Hdf5Reader {
     /// `H5D__virtual_set_extent_unlim`.
     fn extent_from_sources(
         &self,
-        vds: DatasetKey,
         open: &DatasetOpen,
         mappings: &VirtualMappingList,
         curr_dims: &[u64],
@@ -6287,7 +6191,7 @@ impl Hdf5Reader {
             let res = match (unlim_virtual, m.source_selection.unlim_dim()) {
                 (Some(vd), Some(sd)) => {
                     let source_clip = self
-                        .virtual_source_dims(self, vds, m, open)
+                        .virtual_source_dims(self, m, open)
                         .ok()
                         .flatten()
                         .and_then(|d| d.get(sd).copied())
@@ -6312,7 +6216,7 @@ impl Hdf5Reader {
                 // virtual selection come from successively-named source
                 // datasets.
                 (Some(vd), None) => {
-                    let (blocks, present) = self.printf_blocks_present(vds, i, m, open);
+                    let (blocks, present) = self.printf_blocks_present(i, m, open);
                     let virtual_clip = match (blocks, regular_hyperslab(&m.virtual_selection)) {
                         // `H5D__virtual_set_extent_unlim`'s "check for no
                         // datasets" arm, which is 0 under either view.
@@ -6421,7 +6325,7 @@ impl Hdf5Reader {
                 ) {
                     (Some(sr), Some(sd)) => {
                         let source = self
-                            .virtual_source_dims(origin, self.datasets.key(pos), m, open)
+                            .virtual_source_dims(origin, m, open)
                             .ok()
                             .flatten()
                             .and_then(|d| d.get(sd).copied());
@@ -6471,12 +6375,11 @@ impl Hdf5Reader {
     fn virtual_source_dims(
         &self,
         origin: &Self,
-        vds: DatasetKey,
         m: &VirtualMapping,
         open: &DatasetOpen,
     ) -> IoResult<Option<Vec<u64>>> {
         let m = built_names(m, 0)?;
-        Ok(self.source_dims(origin, vds, open, &m.source_file_name, &m.source_dset_name))
+        Ok(self.source_dims(origin, open, &m.source_file_name, &m.source_dset_name))
     }
 
     /// A printf mapping's `first_missing` and the blocks below it that
@@ -6491,7 +6394,6 @@ impl Hdf5Reader {
     /// *previous* `j` plus one.
     fn printf_blocks_present(
         &self,
-        vds: DatasetKey,
         mapping: usize,
         m: &VirtualMapping,
         open: &DatasetOpen,
@@ -6512,13 +6414,7 @@ impl Hdf5Reader {
                     break;
                 };
                 let exists = self
-                    .source_dims(
-                        self,
-                        vds,
-                        open,
-                        &built.source_file_name,
-                        &built.source_dset_name,
-                    )
+                    .source_dims(self, open, &built.source_file_name, &built.source_dset_name)
                     .is_some();
                 if exists {
                     if found.len() <= j as usize {
@@ -6553,13 +6449,12 @@ impl Hdf5Reader {
     fn source_dims(
         &self,
         origin: &Self,
-        vds: DatasetKey,
         open: &DatasetOpen,
         file_name: &str,
         dset_name: &str,
     ) -> Option<Vec<u64>> {
-        let file = self.vds_source_file(origin, vds, open, file_name)?;
-        let src = self.open_source(origin, file, dset_name, open).ok()??;
+        let file = self.vds_source_file(origin, open, file_name)?;
+        let src = self.open_source(origin, &file, dset_name, open).ok()??;
         Some(src.view.dims(src.info()).to_vec())
     }
 
@@ -6659,7 +6554,6 @@ impl Hdf5Reader {
             return Ok(());
         };
         let open = &*view.open;
-        let key = self.datasets.key(pos);
         // Every unlimited mapping is replaced by the concrete one its
         // resolution makes it, so the walk below only ever sees bounded
         // selections.
@@ -6675,7 +6569,7 @@ impl Hdf5Reader {
 
         // Consecutive mappings mostly name one file, and finding it is a
         // lock, a cache probe and a handle lookup per mapping.
-        let mut last_file: Option<(&str, Option<&Hdf5Reader>)> = None;
+        let mut last_file: Option<(&str, Option<SourceFile>)> = None;
         let mut covered = Vec::new();
         for i in plan.meeting(starts, counts) {
             let mapping = &plan.mappings[i];
@@ -6691,15 +6585,13 @@ impl Hdf5Reader {
             }
 
             let file_name = mapping.source_file_name.as_str();
-            let file = match last_file {
-                Some((last, file)) if last == file_name => file,
-                _ => {
-                    let file = self.vds_source_file(origin, key, open, file_name);
-                    last_file = Some((file_name, file));
-                    file
-                }
-            };
-            let Some(file) = file else {
+            if last_file
+                .as_ref()
+                .is_none_or(|(last, _)| *last != file_name)
+            {
+                last_file = Some((file_name, self.vds_source_file(origin, open, file_name)));
+            }
+            let Some(file) = last_file.as_ref().and_then(|(_, file)| file.as_deref()) else {
                 continue;
             };
             let Some(src) = self.open_source(origin, file, &mapping.source_dset_name, open)? else {
@@ -6813,9 +6705,9 @@ impl Hdf5Reader {
     /// A SWMR writer rewrites metadata in place, so a reader can read an
     /// image the writer is part way through; reading it again is what tells
     /// a torn image from a corrupt one.
-    pub fn set_metadata_read_attempts(&mut self, attempts: NonZeroU32) {
+    pub fn set_metadata_read_attempts(&self, attempts: NonZeroU32) {
         self.handle.set_metadata_read_attempts(attempts);
-        for reader in self.external.readers_mut() {
+        for reader in self.external.readers() {
             reader.set_metadata_read_attempts(attempts);
         }
     }
@@ -6889,7 +6781,6 @@ impl Hdf5Reader {
         // the new catalog: `H5D__refresh` reloads the dataset's metadata,
         // and with it the layout that held the extent (H5Dint.c:3981).
         self.opens.reset_resolved();
-        self.release_closed_virtual_sources();
 
         Ok(())
     }
