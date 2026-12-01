@@ -11004,9 +11004,23 @@ impl Hdf5Writer {
     /// an offset the element type does not permit). Nothing else this writer
     /// allocates is aligned, as libhdf5 aligns nothing by default, so a
     /// chunk or metadata block leaves no fragment behind it.
+    ///
+    /// Zero bytes get [`UNDEF_ADDR`]: `H5D__contig_check` refuses to open a
+    /// contiguous dataset whose address is defined over no bytes.
     fn allocate_contiguous(&self, size: u64) -> u64 {
+        if size == 0 {
+            return UNDEF_ADDR;
+        }
         self.allocator
             .allocate_aligned(size, FreeSpaceClass::RawData, 8)
+    }
+
+    fn store_contiguous(&self, raw: &[u8]) -> IoResult<u64> {
+        let addr = self.allocate_contiguous(raw.len() as u64);
+        if addr != UNDEF_ADDR {
+            self.handle.write_at(addr, raw)?;
+        }
+        Ok(addr)
     }
 
     /// Define a new contiguous dataset. Returns the dataset index (used with
@@ -11027,11 +11041,7 @@ impl Hdf5Writer {
         let data_size = byte_len(dims, element_size, "dataset")?;
 
         // Allocate space for the raw data.
-        let data_addr = if data_size > 0 {
-            self.allocate_contiguous(data_size)
-        } else {
-            UNDEF_ADDR
-        };
+        let data_addr = self.allocate_contiguous(data_size);
 
         let idx = self.push_dataset(
             &create,
@@ -13679,9 +13689,7 @@ impl Hdf5Writer {
             ));
         }
 
-        // Allocate and write raw data
-        let data_addr = self.allocate_contiguous(data_size as u64);
-        self.handle.write_at(data_addr, &raw_data)?;
+        let data_addr = self.store_contiguous(&raw_data)?;
 
         let idx = self.push_dataset(
             &create,
@@ -13799,9 +13807,7 @@ impl Hdf5Writer {
             ));
         }
 
-        // Allocate and write raw data.
-        let data_addr = self.allocate_contiguous(data_size as u64);
-        self.handle.write_at(data_addr, &raw_data)?;
+        let data_addr = self.store_contiguous(&raw_data)?;
         let dataspace = crate::format::messages::dataspace::DataspaceMessage::simple(&[num_items]);
 
         let idx = self.push_dataset(

@@ -6779,3 +6779,41 @@ fn zero_extent_readable_by_h5py() {
     );
     std::fs::remove_file(&path).ok();
 }
+
+/// libhdf5 refuses to open a contiguous dataset whose address is defined
+/// over zero bytes ("invalid dataset size, likely file corruption").
+#[test]
+fn empty_vlen_datasets_readable_by_h5py() {
+    let Some(py) = python() else { return };
+    let path = tmp("empty_vlen");
+    {
+        let file = H5File::create(&path).unwrap();
+        file.write_vlen_strings("strings", &[]).unwrap();
+        let none: [&[i32]; 0] = [];
+        file.write_vlen_numeric("numeric", &none).unwrap();
+        let none: [&[u8]; 0] = [];
+        file.write_vlen_bytes("bytes", &none).unwrap();
+        file.close().unwrap();
+    }
+    read_back_with_h5py(
+        py,
+        &path,
+        "for n in ('strings', 'numeric', 'bytes'):\n\
+         \x20   assert f[n].shape == (0,) and len(f[n][()]) == 0, n\n",
+    );
+    let file = H5File::open(&path).unwrap();
+    assert!(file
+        .dataset("strings")
+        .unwrap()
+        .read_vlen_strings()
+        .unwrap()
+        .is_empty());
+    assert!(file
+        .dataset("bytes")
+        .unwrap()
+        .read_vlen_bytes()
+        .unwrap()
+        .is_empty());
+    drop(file);
+    std::fs::remove_file(&path).ok();
+}
