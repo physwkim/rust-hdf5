@@ -243,6 +243,28 @@ impl ObjectHeader {
         }
     }
 
+    /// The messages libhdf5 reads: every link, attribute, NIL and
+    /// continuation message, and of every other type only the first, which is
+    /// where `H5O_msg_read_oh` stops. A later copy is never decoded.
+    pub(crate) fn read_messages(&self) -> impl Iterator<Item = &ObjectHeaderMessage> {
+        self.read_positions().map(|i| &self.messages[i])
+    }
+
+    /// The positions in `messages` of [`read_messages`](Self::read_messages).
+    pub(crate) fn read_positions(&self) -> impl Iterator<Item = usize> + '_ {
+        use crate::format::messages::{
+            MSG_ATTRIBUTE, MSG_LINK, MSG_NULL, MSG_OBJ_HEADER_CONTINUATION,
+        };
+        let mut seen = [false; 256];
+        self.messages.iter().enumerate().filter_map(move |(i, m)| {
+            (matches!(
+                m.msg_type,
+                MSG_NULL | MSG_LINK | MSG_ATTRIBUTE | MSG_OBJ_HEADER_CONTINUATION
+            ) || !std::mem::replace(&mut seen[usize::from(m.msg_type)], true))
+            .then_some(i)
+        })
+    }
+
     /// The times this header records, wherever its version keeps them.
     ///
     /// One answer for both versions, which store a different number of times

@@ -452,16 +452,14 @@ pub(crate) fn committed_datatype_address(
     addr: u64,
 ) -> IoResult<Option<u64>> {
     let (header, _) = read_header_chain(handle, meta, addr)?;
-    for msg in &header.messages {
-        if msg.msg_type != MSG_DATATYPE || msg.flags & MSG_FLAG_SHARED == 0 {
-            continue;
-        }
-        let ptr = SharedMessagePointer::decode(&msg.data, &meta.ctx)?;
-        if ptr.location == SharedLocation::Committed {
-            return Ok(Some(ptr.oh_addr));
-        }
+    let Some(msg) = header.messages.iter().find(|m| m.msg_type == MSG_DATATYPE) else {
+        return Ok(None);
+    };
+    if msg.flags & MSG_FLAG_SHARED == 0 {
+        return Ok(None);
     }
-    Ok(None)
+    let ptr = SharedMessagePointer::decode(&msg.data, &meta.ctx)?;
+    Ok((ptr.location == SharedLocation::Committed).then_some(ptr.oh_addr))
 }
 
 /// The pointer bytes of whichever of an attribute's datatype and dataspace
@@ -499,8 +497,10 @@ fn shared_attribute_fields(body: &[u8]) -> [Option<&[u8]>; 2] {
     fields().unwrap_or([None, None])
 }
 
-/// Replace every stored-shared message body in `header` with the literal
-/// message it points at, and clear the shared flag.
+/// Replace every stored-shared message body in `header` that is read (see
+/// [`ObjectHeader::read_messages`]) with the literal message it points at, and
+/// clear the shared flag. A later copy keeps its pointer, as libhdf5 never
+/// follows it.
 ///
 /// This is `H5O__shared_decode`'s job in libhdf5, where it runs inside each
 /// message class's decode. The port decodes message bodies lazily from raw
@@ -515,7 +515,8 @@ fn resolve_shared_messages(
 ) -> IoResult<()> {
     // Whole-message sharing: the body is a shared pointer.
     let mut resolved: Vec<(usize, Vec<u8>)> = Vec::new();
-    for (i, msg) in header.messages.iter().enumerate() {
+    for i in header.read_positions() {
+        let msg = &header.messages[i];
         if msg.flags & MSG_FLAG_SHARED == 0 {
             continue;
         }

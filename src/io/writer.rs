@@ -3091,7 +3091,6 @@ impl<'a> ReopenWalk<'a> {
             Ok((_, n)) => n,
             Err(e) => return Ok(ObjectPlan::preserve(format!("its link count: {e}"))),
         };
-        let mut time_message_seen = false;
         let (dense_attrs, dense_links) = superseded_dense(&header, ctx);
 
         // Attributes come from the reader's collector rather than from the
@@ -3125,7 +3124,25 @@ impl<'a> ReopenWalk<'a> {
         // group, whether or not the three a dataset needs are all there.
         let mut dataset_shaped = false;
 
-        for msg in &header.messages {
+        let time_messages = header
+            .messages
+            .iter()
+            .filter(|m| {
+                matches!(
+                    m.msg_type,
+                    crate::format::messages::MSG_MOD_TIME_OLD
+                        | crate::format::messages::MSG_MOD_TIME
+                )
+            })
+            .count();
+        if time_messages > 1 {
+            return Ok(ObjectPlan::preserve(
+                "it carries two modification time messages, and a rewrite emits only the one \
+                 `H5O_touch_oh` updates",
+            ));
+        }
+
+        for msg in header.read_messages() {
             let consumed = matches!(
                 msg.msg_type,
                 MSG_DATATYPE
@@ -3166,16 +3183,6 @@ impl<'a> ReopenWalk<'a> {
                 };
             }
             match msg.msg_type {
-                crate::format::messages::MSG_MOD_TIME_OLD
-                | crate::format::messages::MSG_MOD_TIME => {
-                    if time_message_seen {
-                        return Ok(ObjectPlan::preserve(
-                            "it carries two modification time messages, and a rewrite emits \
-                             only the one `H5O_touch_oh` updates",
-                        ));
-                    }
-                    time_message_seen = true;
-                }
                 MSG_DATATYPE => {
                     dataset_shaped = true;
                     let (dt, _) = consume!(DatatypeMessage::decode(&msg.data, ctx), "datatype");
@@ -3271,7 +3278,7 @@ impl<'a> ReopenWalk<'a> {
                         }));
                     }
                 }
-                MSG_GROUP_INFO if group_info.is_none() => {
+                MSG_GROUP_INFO => {
                     let (ginfo, _) = consume!(GroupInfoMessage::decode(&msg.data), "group info");
                     group_info = Some(ginfo);
                 }

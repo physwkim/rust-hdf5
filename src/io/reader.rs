@@ -665,7 +665,7 @@ impl<'a> CatalogWalk<'a> {
         // come back silently short, so both are errors: a listing this
         // reader cannot complete must not present itself as complete.
         let mut links: Vec<LinkMessage> = Vec::new();
-        for msg in &header.messages {
+        for msg in header.read_messages() {
             if msg.msg_type == MSG_LINK {
                 let (link, _) = LinkMessage::decode(&msg.data, self.ctx())?;
                 links.push(link);
@@ -4227,7 +4227,7 @@ impl Hdf5Reader {
         let header = Self::read_object_header_full(handle, meta, addr)?;
         let ctx = &meta.ctx;
         let mut ext = SuperblockExtension::default();
-        for msg in &header.messages {
+        for msg in header.read_messages() {
             match msg.msg_type {
                 MSG_SHARED_MESSAGE_TABLE => {
                     ext.shared_message_table =
@@ -4268,7 +4268,7 @@ impl Hdf5Reader {
     /// Extract the symbol-table message (btree_addr, heap_addr) from an
     /// already-decoded object header.
     fn stab_from_header(header: &ObjectHeader, ctx: &FormatContext) -> (u64, u64) {
-        for msg in &header.messages {
+        for msg in header.read_messages() {
             if msg.msg_type == MSG_SYMBOL_TABLE {
                 let sa = ctx.sizeof_addr as usize;
                 if msg.data.len() >= 2 * sa {
@@ -4459,7 +4459,7 @@ impl Hdf5Reader {
         };
         let mut external_file_list = None;
 
-        for msg in &header.messages {
+        for msg in header.read_messages() {
             // A shared message holds a reference to where its body lives, not
             // the body. Decoding one as a body does not fail loudly — it
             // reads the reference's version byte as the body's — so anything
@@ -7907,7 +7907,7 @@ pub(crate) fn collect_object_attributes(
     // (`H5O_SIZEOF_MSGHDR_OH`), so reading it as an index would report zero
     // for every attribute of an untracked object.
     let tracked = header.has_creation_order();
-    for msg in &header.messages {
+    for msg in header.read_messages() {
         match msg.msg_type {
             MSG_ATTRIBUTE => match AttributeEntry::parse(&msg.data, ctx) {
                 Ok(entry) => {
