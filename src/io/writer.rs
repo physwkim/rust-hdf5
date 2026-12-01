@@ -1718,6 +1718,22 @@ struct LiveView {
 }
 
 /// The links of a write session as its close will write them.
+#[derive(Default)]
+struct LinkCounts {
+    datasets: HashMap<usize, u32>,
+    groups: HashMap<usize, u32>,
+}
+
+impl LinkCounts {
+    fn of(&self, target: HardLinkTarget) -> u32 {
+        let n = match target {
+            HardLinkTarget::Dataset(i) => self.datasets.get(&i),
+            HardLinkTarget::Group(i) => self.groups.get(&i),
+        };
+        n.copied().unwrap_or(0)
+    }
+}
+
 struct LiveLinks {
     /// Each group hard link's path → its group's path.
     group_aliases: std::sync::Arc<HashMap<String, String>>,
@@ -4554,6 +4570,9 @@ pub struct Hdf5Writer {
     /// The links live views resolve names through, with the
     /// [`Self::link_epoch`] they were built at.
     live_links: Lock<Option<(u64, std::sync::Arc<LiveLinks>)>>,
+    /// The hard links into each object from a group that still exists, with
+    /// the [`Self::link_epoch`] they were counted at.
+    link_counts: Lock<Option<(u64, LinkCounts)>>,
     /// The view [`read_live`](Self::read_live) reads through, kept while
     /// nothing it was built from has changed; see [`LiveView`].
     live: Lock<Option<LiveView>>,
@@ -5557,6 +5576,7 @@ impl Hdf5Writer {
             epoch,
             link_epoch,
             live_links: Lock::new(None),
+            link_counts: Lock::new(None),
             live: Lock::new(None),
         })
     }
@@ -6946,6 +6966,7 @@ impl Hdf5Writer {
             epoch,
             link_epoch,
             live_links: Lock::new(None),
+            link_counts: Lock::new(None),
             live: Lock::new(None),
         };
         // The link graph is complete only now, so this is the first point the
@@ -8558,19 +8579,38 @@ impl Hdf5Writer {
     /// Total number of hard links resolving to an object: its own tree link
     /// plus every emitted user-created hard link pointing at it.
     fn object_link_count(&self, target: HardLinkTarget) -> u32 {
-        let same = |a: HardLinkTarget, b: HardLinkTarget| -> bool {
-            matches!(
-                (a, b),
-                (HardLinkTarget::Dataset(x), HardLinkTarget::Dataset(y))
-                    | (HardLinkTarget::Group(x), HardLinkTarget::Group(y))
-                if x == y
-            )
+        let deleted = match target {
+            HardLinkTarget::Dataset(i) => self.ds(i).lock().deleted,
+            HardLinkTarget::Group(i) => self.grp(i).lock().deleted,
         };
-        1 + self
-            .hard_links_vec()
+        if deleted {
+            return 1;
+        }
+        let at = self.link_epoch.get();
+        if let Some((built, counts)) = &*self.link_counts.lock() {
+            if *built == at {
+                return 1 + counts.of(target);
+            }
+        }
+        let links: Vec<(Option<usize>, HardLinkTarget)> = self
+            .hard_links
+            .lock()
             .iter()
-            .filter(|l| self.hard_link_emitted(l) && same(l.target, target))
-            .count() as u32
+            .map(|l| (l.parent, l.target))
+            .collect();
+        let mut counts = LinkCounts::default();
+        for (parent, target) in links {
+            if self.parent_alive(parent) {
+                let n = match target {
+                    HardLinkTarget::Dataset(i) => counts.datasets.entry(i),
+                    HardLinkTarget::Group(i) => counts.groups.entry(i),
+                };
+                *n.or_default() += 1;
+            }
+        }
+        let n = 1 + counts.of(target);
+        *self.link_counts.lock() = Some((at, counts));
+        n
     }
 
     /// The on-disk header address close keeps for dataset `index`, or `None`
@@ -22361,6 +22401,28 @@ mod tests {
             2,
             "finalize wrote two names and the reopen reads two"
         );
+        writer.close().unwrap();
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_link_count_follows_the_links_and_their_groups() {
+        let path = temp_path("link_count_follows");
+        let writer = Hdf5Writer::create(&path).unwrap();
+        let idx = writer
+            .create_dataset("d", DatatypeMessage::i32_type(), &[4])
+            .unwrap();
+        let d = HardLinkTarget::Dataset(idx);
+        writer.create_group("/", "g").unwrap();
+        writer.create_hard_link("/g", "alias", "d").unwrap();
+        assert_eq!(writer.object_link_count(d), 2);
+        writer.delete_group("g").unwrap();
+        assert_eq!(writer.object_link_count(d), 1);
+        writer.create_hard_link("/", "a2", "d").unwrap();
+        assert_eq!(writer.object_link_count(d), 2);
+        writer.close().unwrap();
+        let writer = Hdf5Writer::open_append(&path).unwrap();
+        assert_eq!(writer.ds(0).lock().nlink_written, 2);
         writer.close().unwrap();
         std::fs::remove_file(&path).ok();
     }
