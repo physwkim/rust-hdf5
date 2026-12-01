@@ -2225,6 +2225,53 @@ fn committed_datatypes_read_back_through_h5py() {
     std::fs::remove_file(&path).ok();
 }
 
+/// An object's reference count is its tree link plus each hard link close
+/// writes: a link that was deleted, or that sat in a deleted group, is not
+/// counted, and a reopen counts the links it carried in.
+#[test]
+fn hard_link_reference_counts_read_back_through_h5py() {
+    let Some(py) = python() else { return };
+    let path = tmp("hard_link_rc");
+    {
+        let file = H5File::create(&path).unwrap();
+        file.new_dataset::<i32>()
+            .shape([2])
+            .create("d")
+            .unwrap()
+            .write_raw(&[1, 2])
+            .unwrap();
+        let root = file.root_group();
+        root.link("a1", "/d").unwrap();
+        root.create_group("g").unwrap().link("a2", "/d").unwrap();
+        root.create_group("dead").unwrap().link("a3", "/d").unwrap();
+        root.link("a4", "/d").unwrap();
+        root.link("galias", "/g").unwrap();
+        file.delete_group("dead").unwrap();
+        file.delete_dataset("a4").unwrap();
+        file.close().unwrap();
+    }
+    read_back_with_h5py(
+        py,
+        &path,
+        "assert h5py.h5o.get_info(f['d'].id).rc == 3\n\
+         assert h5py.h5o.get_info(f['g'].id).rc == 2\n\
+         assert sorted(f.keys()) == ['a1', 'd', 'g', 'galias']\n",
+    );
+    {
+        let file = H5File::open_rw(&path).unwrap();
+        file.root_group().link("a5", "/d").unwrap();
+        file.close().unwrap();
+    }
+    read_back_with_h5py(
+        py,
+        &path,
+        "assert h5py.h5o.get_info(f['d'].id).rc == 4\n\
+         assert h5py.h5o.get_info(f['g'].id).rc == 2\n\
+         assert list(f['a5'][:]) == [1, 2]\n",
+    );
+    std::fs::remove_file(&path).ok();
+}
+
 /// A version-3 superblock reopened at `Earliest` gets a version-1 B-tree
 /// chunked dataset appended, the file h5py on libhdf5 2.x leaves behind since
 /// it pins `H5F_LIBVER_EARLIEST` on every open (libhdf5 2.0 no longer raises

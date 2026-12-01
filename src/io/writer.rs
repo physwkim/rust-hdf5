@@ -1724,23 +1724,6 @@ struct LiveView {
     spare: HashMap<usize, (u64, HeldChunkCache)>,
 }
 
-/// The links of a write session as its close will write them.
-#[derive(Default)]
-struct LinkCounts {
-    datasets: HashMap<usize, u32>,
-    groups: HashMap<usize, u32>,
-}
-
-impl LinkCounts {
-    fn of(&self, target: HardLinkTarget) -> u32 {
-        let n = match target {
-            HardLinkTarget::Dataset(i) => self.datasets.get(&i),
-            HardLinkTarget::Group(i) => self.groups.get(&i),
-        };
-        n.copied().unwrap_or(0)
-    }
-}
-
 struct LiveLinks {
     /// Each group hard link's path → its group's path.
     group_aliases: std::sync::Arc<HashMap<String, String>>,
@@ -2494,7 +2477,7 @@ impl TrackOrder {
 }
 
 /// The object a [`HardLink`] resolves to.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum HardLinkTarget {
     /// Index into the writer's `datasets` vec.
     Dataset(usize),
@@ -2628,6 +2611,139 @@ pub struct PreservedLink {
     /// What the object this link names is, when the walk could tell. A
     /// listing asks this; `reason` is prose for the caller that asks why.
     pub kind: PreservedKind,
+}
+
+pub(crate) trait GroupMember {
+    fn parent(&self) -> Option<usize>;
+    fn name(&self) -> &str;
+}
+
+macro_rules! group_member {
+    ($($link:ty),*) => {$(
+        impl GroupMember for $link {
+            fn parent(&self) -> Option<usize> {
+                self.parent
+            }
+            fn name(&self) -> &str {
+                &self.name
+            }
+        }
+    )*};
+}
+group_member!(HardLink, SymbolicLink, PreservedLink);
+
+/// Links by a slot that never moves, so [`NameIndex`] can name one. A
+/// removed link leaves its slot empty.
+pub(crate) struct LinkTable<T> {
+    slots: Vec<Option<T>>,
+    by_parent: HashMap<Option<usize>, Vec<usize>>,
+}
+
+impl<T: GroupMember> LinkTable<T> {
+    pub(crate) fn new() -> Self {
+        LinkTable {
+            slots: Vec::new(),
+            by_parent: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, link: T) -> usize {
+        let slot = self.slots.len();
+        self.by_parent.entry(link.parent()).or_default().push(slot);
+        self.slots.push(Some(link));
+        slot
+    }
+
+    pub(crate) fn get(&self, slot: usize) -> Option<&T> {
+        self.slots.get(slot)?.as_ref()
+    }
+
+    pub(crate) fn remove(&mut self, slot: usize) -> Option<T> {
+        let link = self.slots.get_mut(slot)?.take()?;
+        if let Some(group) = self.by_parent.get_mut(&link.parent()) {
+            group.retain(|&s| s != slot);
+        }
+        Some(link)
+    }
+
+    pub(crate) fn iter(&self) -> impl Iterator<Item = (usize, &T)> {
+        self.slots
+            .iter()
+            .enumerate()
+            .filter_map(|(slot, l)| Some((slot, l.as_ref()?)))
+    }
+
+    pub(crate) fn in_group(&self, parent: Option<usize>) -> impl Iterator<Item = &T> {
+        self.by_parent
+            .get(&parent)
+            .into_iter()
+            .flatten()
+            .filter_map(|&slot| self.get(slot))
+    }
+}
+
+impl<T: GroupMember> FromIterator<T> for LinkTable<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(links: I) -> Self {
+        let mut table = LinkTable::new();
+        for link in links {
+            table.push(link);
+        }
+        table
+    }
+}
+
+pub(crate) struct HardLinks {
+    table: LinkTable<HardLink>,
+    by_target: HashMap<HardLinkTarget, Vec<usize>>,
+}
+
+impl HardLinks {
+    pub(crate) fn new() -> Self {
+        HardLinks {
+            table: LinkTable::new(),
+            by_target: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn push(&mut self, link: HardLink) -> usize {
+        let target = link.target;
+        let slot = self.table.push(link);
+        self.by_target.entry(target).or_default().push(slot);
+        slot
+    }
+
+    pub(crate) fn remove(&mut self, slot: usize) -> Option<HardLink> {
+        let link = self.table.remove(slot)?;
+        if let Some(links) = self.by_target.get_mut(&link.target) {
+            links.retain(|&s| s != slot);
+        }
+        Some(link)
+    }
+
+    pub(crate) fn to(&self, target: HardLinkTarget) -> impl Iterator<Item = (usize, &HardLink)> {
+        self.by_target
+            .get(&target)
+            .into_iter()
+            .flatten()
+            .filter_map(|&slot| Some((slot, self.table.get(slot)?)))
+    }
+}
+
+impl std::ops::Deref for HardLinks {
+    type Target = LinkTable<HardLink>;
+    fn deref(&self) -> &LinkTable<HardLink> {
+        &self.table
+    }
+}
+
+impl FromIterator<HardLink> for HardLinks {
+    fn from_iter<I: IntoIterator<Item = HardLink>>(links: I) -> Self {
+        let mut table = HardLinks::new();
+        for link in links {
+            table.push(link);
+        }
+        table
+    }
 }
 
 /// One link of a group as the close emits it, in both forms the emitters
@@ -4258,9 +4374,9 @@ enum NameHit {
     Dataset(usize),
     Group(usize),
     Datatype(usize),
-    HardLink,
-    SymbolicLink,
-    PreservedLink,
+    HardLink(usize),
+    SymbolicLink(usize),
+    PreservedLink(usize),
 }
 
 /// What a path reaches once every link on it has been followed.
@@ -4361,18 +4477,18 @@ pub struct Hdf5Writer {
     pub(crate) groups: Slot<Vec<GroupRef>>,
     /// User-created hard links (additional names for existing objects),
     /// resolved and emitted during finalize.
-    pub(crate) hard_links: Slot<Vec<HardLink>>,
+    pub(crate) hard_links: Slot<HardLinks>,
     /// User-created soft and external links. Held apart from
     /// [`Self::hard_links`] because they name a path rather than an object:
     /// nothing resolves them, and no object's reference count counts them.
-    pub(crate) symbolic_links: Slot<Vec<SymbolicLink>>,
+    pub(crate) symbolic_links: Slot<LinkTable<SymbolicLink>>,
     /// Datatypes committed this session, each an object of its own; see
     /// [`CommittedDatatype`].
     pub(crate) committed_datatypes: Slot<Vec<CommittedDatatype>>,
     /// Links a reopened file held that this writer cannot express, carried
     /// through every header rewrite by their encoded bytes. Always empty for
     /// a freshly created file; see [`PreservedLink`].
-    pub(crate) preserved_links: Slot<Vec<PreservedLink>>,
+    pub(crate) preserved_links: Slot<LinkTable<PreservedLink>>,
     /// Which names the registries above already hold; see [`NameIndex`].
     /// Boxed so this side table costs the writer one pointer: inline, its
     /// map shifted every field after it and cost the attribute path ~5%.
@@ -4566,9 +4682,6 @@ pub struct Hdf5Writer {
     /// The links live views resolve names through, with the
     /// [`Self::link_epoch`] they were built at.
     live_links: Lock<Option<(u64, std::sync::Arc<LiveLinks>)>>,
-    /// The hard links into each object from a group that still exists, with
-    /// the [`Self::link_epoch`] they were counted at.
-    link_counts: Lock<Option<(u64, LinkCounts)>>,
     /// Advances with every name a create, link or rename adds.
     names: Counter,
     /// The view [`read_live`](Self::read_live) reads through, kept while
@@ -5514,10 +5627,10 @@ impl Hdf5Writer {
             ctx,
             datasets: Slot::new(Vec::new(), &epoch),
             groups: Slot::of_links(Vec::new(), &epoch, &link_epoch),
-            hard_links: Slot::of_links(Vec::new(), &epoch, &link_epoch),
-            symbolic_links: Slot::of_links(Vec::new(), &epoch, &link_epoch),
+            hard_links: Slot::of_links(HardLinks::new(), &epoch, &link_epoch),
+            symbolic_links: Slot::of_links(LinkTable::new(), &epoch, &link_epoch),
             committed_datatypes: Slot::new(Vec::new(), &epoch),
-            preserved_links: Slot::of_links(Vec::new(), &epoch, &link_epoch),
+            preserved_links: Slot::of_links(LinkTable::new(), &epoch, &link_epoch),
             name_index: Lock::new(Box::new(NameIndex::new())),
             root_attributes: Slot::new(Vec::new(), &epoch),
             create_lock: Lock::new(()),
@@ -5574,7 +5687,6 @@ impl Hdf5Writer {
             epoch,
             link_epoch,
             live_links: Lock::new(None),
-            link_counts: Lock::new(None),
             names: Counter::new(),
             live: Lock::new(None),
         })
@@ -6172,12 +6284,104 @@ impl Hdf5Writer {
     }
 
     pub(crate) fn hard_links_vec(&self) -> Vec<HardLink> {
-        self.hard_links.lock().clone()
+        self.hard_links
+            .lock()
+            .iter()
+            .map(|(_, l)| l.clone())
+            .collect()
     }
 
     /// Snapshot the symbolic-link list; see [`Self::hard_links_vec`].
     pub(crate) fn symbolic_links_vec(&self) -> Vec<SymbolicLink> {
-        self.symbolic_links.lock().clone()
+        self.symbolic_links
+            .lock()
+            .iter()
+            .map(|(_, l)| l.clone())
+            .collect()
+    }
+
+    fn hard_links_to(&self, target: HardLinkTarget) -> Vec<(usize, Option<usize>)> {
+        self.hard_links
+            .lock()
+            .to(target)
+            .map(|(slot, l)| (slot, l.parent))
+            .collect()
+    }
+
+    fn hard_link_ends(&self) -> Vec<(usize, Option<usize>, HardLinkTarget)> {
+        self.hard_links
+            .lock()
+            .iter()
+            .map(|(slot, l)| (slot, l.parent, l.target))
+            .collect()
+    }
+
+    /// Building a link's full path locks group slots, so callers build it
+    /// after the table's lock is let go.
+    fn link_paths<T: GroupMember>(
+        &self,
+        table: &LinkTable<T>,
+    ) -> Vec<(usize, Option<usize>, String)> {
+        table
+            .iter()
+            .map(|(slot, l)| (slot, l.parent(), l.name().to_string()))
+            .collect()
+    }
+
+    /// The link among `slots` that close emits at `path`.
+    fn link_at<T: GroupMember>(
+        &self,
+        slots: impl IntoIterator<Item = usize>,
+        path: &str,
+        get: impl Fn(usize) -> Option<T>,
+        emitted: impl Fn(&T) -> bool,
+    ) -> Option<(usize, T)> {
+        slots.into_iter().find_map(|slot| {
+            let link = get(slot)?;
+            (emitted(&link) && self.link_full_path(link.parent(), link.name()) == path)
+                .then_some((slot, link))
+        })
+    }
+
+    fn hard_link_at(&self, hits: &[NameHit], path: &str) -> Option<(usize, HardLink)> {
+        let slots = hits.iter().filter_map(|hit| match *hit {
+            NameHit::HardLink(slot) => Some(slot),
+            _ => None,
+        });
+        self.link_at(
+            slots,
+            path,
+            |slot| self.hard_links.lock().get(slot).cloned(),
+            |l| self.hard_link_emitted(l),
+        )
+    }
+
+    fn symbolic_link_at(&self, hits: &[NameHit], path: &str) -> Option<SymbolicLink> {
+        let slots = hits.iter().filter_map(|hit| match *hit {
+            NameHit::SymbolicLink(slot) => Some(slot),
+            _ => None,
+        });
+        self.link_at(
+            slots,
+            path,
+            |slot| self.symbolic_links.lock().get(slot).cloned(),
+            |l| self.symbolic_link_emitted(l),
+        )
+        .map(|(_, l)| l)
+    }
+
+    fn preserved_link_at(&self, hits: &[NameHit], path: &str) -> Option<PreservedLink> {
+        let slots = hits.iter().filter_map(|hit| match *hit {
+            NameHit::PreservedLink(slot) => Some(slot),
+            _ => None,
+        });
+        self.link_at(
+            slots,
+            path,
+            |slot| self.preserved_links.lock().get(slot).cloned(),
+            |l| self.parent_alive(l.parent),
+        )
+        .map(|(_, l)| l)
     }
 
     /// Open an existing HDF5 file for appending new datasets, using the
@@ -6912,13 +7116,17 @@ impl Hdf5Writer {
             ctx,
             datasets: Slot::new(datasets, &epoch),
             groups: Slot::of_links(groups, &epoch, &link_epoch),
-            hard_links: Slot::of_links(hard_links, &epoch, &link_epoch),
+            hard_links: Slot::of_links(hard_links.into_iter().collect(), &epoch, &link_epoch),
             // A reopen carries the soft and external links it found as
             // `preserved_links`, byte for byte; this list holds only the ones
             // created in this session.
-            symbolic_links: Slot::of_links(Vec::new(), &epoch, &link_epoch),
+            symbolic_links: Slot::of_links(LinkTable::new(), &epoch, &link_epoch),
             committed_datatypes: Slot::new(Vec::new(), &epoch),
-            preserved_links: Slot::of_links(preserved_links, &epoch, &link_epoch),
+            preserved_links: Slot::of_links(
+                preserved_links.into_iter().collect(),
+                &epoch,
+                &link_epoch,
+            ),
             name_index: Lock::new(Box::new(NameIndex::new())),
             root_attributes: Slot::new(root_attributes, &epoch),
             create_lock: Lock::new(()),
@@ -6969,7 +7177,6 @@ impl Hdf5Writer {
             epoch,
             link_epoch,
             live_links: Lock::new(None),
-            link_counts: Lock::new(None),
             names: Counter::new(),
             live: Lock::new(None),
         };
@@ -7124,28 +7331,16 @@ impl Hdf5Writer {
         if self.live_datatype_in(&hits, name).is_some() {
             return Some("committed datatype");
         }
-        if hits.contains(&NameHit::HardLink)
-            && self
-                .hard_links_vec()
-                .iter()
-                .any(|l| self.hard_link_emitted(l) && self.hard_link_full_path(l) == name)
-        {
+        if self.hard_link_at(&hits, name).is_some() {
             return Some("hard link");
         }
-        if hits.contains(&NameHit::SymbolicLink)
-            && self
-                .symbolic_links_vec()
-                .iter()
-                .any(|l| self.symbolic_link_emitted(l) && self.symbolic_link_full_path(l) == name)
-        {
+        if self.symbolic_link_at(&hits, name).is_some() {
             return Some("link");
         }
         // A preserved link occupies its name in the group just as a modelled
         // one does; both are emitted, and two link messages of one name in a
         // group is an invalid file.
-        if hits.contains(&NameHit::PreservedLink)
-            && self.preserved_link_paths().iter().any(|(p, _)| *p == name)
-        {
+        if self.preserved_link_at(&hits, name).is_some() {
             return Some("link");
         }
         None
@@ -7232,18 +7427,26 @@ impl Hdf5Writer {
                 .or_default()
                 .push(NameHit::Datatype(i));
         }
-        for l in self.hard_links_vec().iter() {
-            map.entry(self.hard_link_full_path(l))
+        let hard = self.link_paths(&self.hard_links.lock());
+        let symbolic = self.link_paths(&self.symbolic_links.lock());
+        let preserved = self.link_paths(&self.preserved_links.lock());
+        let links = hard
+            .into_iter()
+            .map(|(slot, parent, name)| (NameHit::HardLink(slot), parent, name))
+            .chain(
+                symbolic
+                    .into_iter()
+                    .map(|(slot, parent, name)| (NameHit::SymbolicLink(slot), parent, name)),
+            )
+            .chain(
+                preserved
+                    .into_iter()
+                    .map(|(slot, parent, name)| (NameHit::PreservedLink(slot), parent, name)),
+            );
+        for (hit, parent, name) in links {
+            map.entry(self.link_full_path(parent, &name))
                 .or_default()
-                .push(NameHit::HardLink);
-        }
-        for l in self.symbolic_links_vec().iter() {
-            map.entry(self.symbolic_link_full_path(l))
-                .or_default()
-                .push(NameHit::SymbolicLink);
-        }
-        for (path, _) in self.preserved_link_paths() {
-            map.entry(path).or_default().push(NameHit::PreservedLink);
+                .push(hit);
         }
         let hits = map.get(name).cloned().unwrap_or_default();
         let mut index = self.name_index.lock();
@@ -7356,25 +7559,27 @@ impl Hdf5Writer {
                 // and deleting a link path unlinks just that link (the
                 // creation collision checks keep the two namespaces
                 // disjoint, so the order of the lookups cannot matter).
-                let link = self.hard_links_vec().iter().position(|l| {
-                    self.hard_link_emitted(l)
-                        && matches!(l.target, HardLinkTarget::Dataset(_))
-                        && self.hard_link_full_path(l) == name
-                });
-                let Some(pos) = link else {
+                let link = self
+                    .hard_link_at(&self.name_hits(&name), &name)
+                    .filter(|(_, l)| matches!(l.target, HardLinkTarget::Dataset(_)));
+                let Some((slot, _)) = link else {
                     return Err(crate::io::IoError::NotFound(name));
                 };
-                self.hard_links.lock().remove(pos);
+                self.hard_links.lock().remove(slot);
                 return Ok(());
             }
         };
         // A surviving hard link keeps the object: promote the first one to
         // the primary name and delete nothing.
-        let promote = self.hard_links_vec().iter().position(|l| {
-            self.hard_link_emitted(l) && matches!(l.target, HardLinkTarget::Dataset(i) if i == idx)
-        });
-        if let Some(pos) = promote {
-            self.promote_dataset_to_link(idx, pos);
+        let promote = self
+            .hard_links_to(HardLinkTarget::Dataset(idx))
+            .into_iter()
+            .find_map(|(slot, parent)| {
+                self.hard_link_alive(parent, HardLinkTarget::Dataset(idx))
+                    .then_some(slot)
+            });
+        if let Some(slot) = promote {
+            self.promote_dataset_to_link(idx, slot);
             return Ok(());
         }
         refs[idx].lock().deleted = true;
@@ -7413,15 +7618,13 @@ impl Hdf5Writer {
                 // Same `H5Ldelete` rule as `delete_dataset`: a path naming
                 // a user hard link to a group unlinks just that link.
                 let trimmed = name.trim_start_matches('/');
-                let link = self.hard_links_vec().iter().position(|l| {
-                    self.hard_link_emitted(l)
-                        && matches!(l.target, HardLinkTarget::Group(_))
-                        && self.hard_link_full_path(l) == trimmed
-                });
-                let Some(pos) = link else {
+                let link = self
+                    .hard_link_at(&self.name_hits(trimmed), trimmed)
+                    .filter(|(_, l)| matches!(l.target, HardLinkTarget::Group(_)));
+                let Some((slot, _)) = link else {
                     return Err(crate::io::IoError::NotFound(name.clone()));
                 };
-                self.hard_links.lock().remove(pos);
+                self.hard_links.lock().remove(slot);
                 return Ok(());
             }
         };
@@ -7446,21 +7649,20 @@ impl Hdf5Writer {
             doomed_gs.clear();
             self.collect_live_subtree(gidx, &mut doomed_ds, &mut doomed_gs);
             let promote = self
-                .hard_links_vec()
-                .iter()
-                .enumerate()
-                .find_map(|(pos, l)| match l.target {
+                .hard_link_ends()
+                .into_iter()
+                .find_map(|(slot, parent, target)| match target {
                     HardLinkTarget::Group(gi)
-                        if self.hard_link_emitted(l)
-                            && outside(l.parent, &doomed_gs)
+                        if self.hard_link_alive(parent, target)
+                            && outside(parent, &doomed_gs)
                             && doomed_gs.contains(&gi) =>
                     {
-                        Some((pos, gi))
+                        Some((slot, gi))
                     }
                     _ => None,
                 });
-            let Some((pos, gi)) = promote else { break };
-            self.promote_group_to_link(gi, pos);
+            let Some((slot, gi)) = promote else { break };
+            self.promote_group_to_link(gi, slot);
             if gi == gidx {
                 return Ok(());
             }
@@ -7468,13 +7670,16 @@ impl Hdf5Writer {
         // A dataset an outside link names survives its container: re-home
         // it under the link now, so the marking pass below never sees it.
         for di in doomed_ds {
-            let promote = self.hard_links_vec().iter().position(|l| {
-                self.hard_link_emitted(l)
-                    && outside(l.parent, &doomed_gs)
-                    && matches!(l.target, HardLinkTarget::Dataset(i) if i == di)
-            });
-            if let Some(pos) = promote {
-                self.promote_dataset_to_link(di, pos);
+            let promote = self
+                .hard_links_to(HardLinkTarget::Dataset(di))
+                .into_iter()
+                .find_map(|(slot, parent)| {
+                    (self.hard_link_alive(parent, HardLinkTarget::Dataset(di))
+                        && outside(parent, &doomed_gs))
+                    .then_some(slot)
+                });
+            if let Some(slot) = promote {
+                self.promote_dataset_to_link(di, slot);
             }
         }
 
@@ -7528,13 +7733,20 @@ impl Hdf5Writer {
         }
     }
 
-    /// Re-home dataset `idx` under the hard link at `pos` in the link
-    /// list — the surviving half of `H5Ldelete`: the link leaves the user
-    /// list and becomes the dataset's primary (tree) name, in the link's
-    /// parent group. Storage is untouched; any further links to the
-    /// dataset stay in the list and keep resolving.
-    fn promote_dataset_to_link(&self, idx: usize, pos: usize) {
-        let link = self.hard_links.lock().remove(pos);
+    fn take_hard_link(&self, slot: usize) -> HardLink {
+        self.hard_links
+            .lock()
+            .remove(slot)
+            .expect("a promoted link stays in its slot under the create gate")
+    }
+
+    /// Re-home dataset `idx` under the hard link in `slot` — the surviving
+    /// half of `H5Ldelete`: the link leaves the user list and becomes the
+    /// dataset's primary (tree) name, in the link's parent group. Storage is
+    /// untouched; any further links to the dataset stay in the list and keep
+    /// resolving.
+    fn promote_dataset_to_link(&self, idx: usize, slot: usize) {
+        let link = self.take_hard_link(slot);
         let new_name = self.hard_link_full_path(&link);
         for grp in self.group_refs() {
             grp.lock().child_datasets.retain(|&di| di != idx);
@@ -7548,11 +7760,11 @@ impl Hdf5Writer {
 
     /// The group counterpart of
     /// [`promote_dataset_to_link`](Self::promote_dataset_to_link): re-home
-    /// group `gidx` under the hard link at `pos`, bringing its whole
+    /// group `gidx` under the hard link in `slot`, bringing its whole
     /// subtree with it. Names are stored as full paths, so every live
     /// descendant is renamed by prefix.
-    fn promote_group_to_link(&self, gidx: usize, pos: usize) {
-        let link = self.hard_links.lock().remove(pos);
+    fn promote_group_to_link(&self, gidx: usize, slot: usize) {
+        let link = self.take_hard_link(slot);
         let new_name = format!("/{}", self.hard_link_full_path(&link));
         let old_name = self.grp(gidx).lock().name.clone();
         for grp in self.group_refs() {
@@ -7614,28 +7826,31 @@ impl Hdf5Writer {
     /// and leave the other holding a name in a group that is gone.
     fn purge_dead_links(&self) {
         let dead: Vec<usize> = self
-            .hard_links_vec()
-            .iter()
-            .enumerate()
-            .filter(|(_, l)| !self.hard_link_emitted(l))
-            .map(|(p, _)| p)
+            .hard_link_ends()
+            .into_iter()
+            .filter(|&(_, parent, target)| !self.hard_link_alive(parent, target))
+            .map(|(slot, ..)| slot)
             .collect();
         let mut links = self.hard_links.lock();
-        for p in dead.into_iter().rev() {
-            links.remove(p);
+        for slot in dead {
+            links.remove(slot);
         }
         drop(links);
 
-        let dead: Vec<usize> = self
-            .symbolic_links_vec()
+        let parents: Vec<(usize, Option<usize>)> = self
+            .symbolic_links
+            .lock()
             .iter()
-            .enumerate()
-            .filter(|(_, l)| !self.symbolic_link_emitted(l))
-            .map(|(p, _)| p)
+            .map(|(slot, l)| (slot, l.parent))
+            .collect();
+        let dead: Vec<usize> = parents
+            .into_iter()
+            .filter(|&(_, parent)| !self.parent_alive(parent))
+            .map(|(slot, _)| slot)
             .collect();
         let mut links = self.symbolic_links.lock();
-        for p in dead.into_iter().rev() {
-            links.remove(p);
+        for slot in dead {
+            links.remove(slot);
         }
     }
 
@@ -8200,13 +8415,16 @@ impl Hdf5Writer {
         // Reject a name already taken in the parent group.
         self.ensure_name_free(&self.link_full_path(parent, link_name))?;
 
-        self.hard_links.lock().push(HardLink {
+        let slot = self.hard_links.lock().push(HardLink {
             parent,
             name: link_name.to_string(),
             target,
             creation_seq: self.take_creation_seq(),
         });
-        self.register_name(&self.link_full_path(parent, link_name), NameHit::HardLink);
+        self.register_name(
+            &self.link_full_path(parent, link_name),
+            NameHit::HardLink(slot),
+        );
         Ok(())
     }
 
@@ -8225,8 +8443,12 @@ impl Hdf5Writer {
     /// Whether a hard link will actually be emitted: both its parent group
     /// and its target object must still be present (not soft-deleted).
     fn hard_link_emitted(&self, link: &HardLink) -> bool {
-        let parent_ok = self.parent_alive(link.parent);
-        let target_ok = match link.target {
+        self.hard_link_alive(link.parent, link.target)
+    }
+
+    fn hard_link_alive(&self, parent: Option<usize>, target: HardLinkTarget) -> bool {
+        let parent_ok = self.parent_alive(parent);
+        let target_ok = match target {
             HardLinkTarget::Dataset(i) => !self.ds(i).lock().deleted,
             HardLinkTarget::Group(i) => !self.grp(i).lock().deleted,
         };
@@ -8327,7 +8549,7 @@ impl Hdf5Writer {
         let parent = self.link_parent(parent_group_path)?;
 
         self.ensure_name_free(&self.link_full_path(parent, link_name))?;
-        self.symbolic_links.lock().push(SymbolicLink {
+        let slot = self.symbolic_links.lock().push(SymbolicLink {
             parent,
             name: link_name.to_string(),
             target,
@@ -8335,7 +8557,7 @@ impl Hdf5Writer {
         });
         self.register_name(
             &self.link_full_path(parent, link_name),
-            NameHit::SymbolicLink,
+            NameHit::SymbolicLink(slot),
         );
         Ok(())
     }
@@ -8504,40 +8726,20 @@ impl Hdf5Writer {
         loop {
             let candidate = &path[..end];
             let hits = self.name_hits(candidate);
-            if hits.contains(&NameHit::HardLink) {
-                let group = self.hard_links_vec().iter().find_map(|l| match l.target {
-                    HardLinkTarget::Group(gi)
-                        if self.hard_link_emitted(l)
-                            && self.hard_link_full_path(l) == candidate =>
-                    {
-                        Some(gi)
-                    }
-                    _ => None,
-                });
-                if let Some(gi) = group {
-                    return Some((end, LinkStep::Group(gi)));
-                }
+            if let Some((
+                _,
+                HardLink {
+                    target: HardLinkTarget::Group(gi),
+                    ..
+                },
+            )) = self.hard_link_at(&hits, candidate)
+            {
+                return Some((end, LinkStep::Group(gi)));
             }
-            let class = if hits.contains(&NameHit::SymbolicLink) {
-                self.symbolic_links_vec()
-                    .iter()
-                    .find(|l| {
-                        self.symbolic_link_emitted(l)
-                            && self.symbolic_link_full_path(l) == candidate
-                    })
-                    .map(|l| LinkClass::from_target(&l.target))
-            } else {
-                None
-            };
-            let class = class.or_else(|| {
-                hits.contains(&NameHit::PreservedLink)
-                    .then(|| {
-                        self.preserved_link_paths()
-                            .into_iter()
-                            .find_map(|(p, c)| (p == candidate).then_some(c))
-                    })
-                    .flatten()
-            });
+            let class = self
+                .symbolic_link_at(&hits, candidate)
+                .map(|l| LinkClass::from_target(&l.target))
+                .or_else(|| self.preserved_link_at(&hits, candidate).map(|l| l.class));
             match class {
                 Some(LinkClass::Soft { path }) => return Some((end, LinkStep::Soft(path))),
                 Some(LinkClass::External { file, path }) => {
@@ -8593,31 +8795,16 @@ impl Hdf5Writer {
         if deleted {
             return 1;
         }
-        let at = self.link_epoch.get();
-        if let Some((built, counts)) = &*self.link_counts.lock() {
-            if *built == at {
-                return 1 + counts.of(target);
-            }
-        }
-        let links: Vec<(Option<usize>, HardLinkTarget)> = self
+        let parents: Vec<Option<usize>> = self
             .hard_links
             .lock()
-            .iter()
-            .map(|l| (l.parent, l.target))
+            .to(target)
+            .map(|(_, l)| l.parent)
             .collect();
-        let mut counts = LinkCounts::default();
-        for (parent, target) in links {
-            if self.parent_alive(parent) {
-                let n = match target {
-                    HardLinkTarget::Dataset(i) => counts.datasets.entry(i),
-                    HardLinkTarget::Group(i) => counts.groups.entry(i),
-                };
-                *n.or_default() += 1;
-            }
-        }
-        let n = 1 + counts.of(target);
-        *self.link_counts.lock() = Some((at, counts));
-        n
+        1 + parents
+            .into_iter()
+            .filter(|&p| self.parent_alive(p))
+            .count() as u32
     }
 
     /// The on-disk header address close keeps for dataset `index`, or `None`
@@ -8653,12 +8840,7 @@ impl Hdf5Writer {
         if let Some(idx) = self.live_group_in(&hits, path) {
             return Some(HardLinkTarget::Group(idx));
         }
-        if !hits.contains(&NameHit::HardLink) {
-            return None;
-        }
-        self.hard_links_vec().iter().find_map(|l| {
-            (self.hard_link_emitted(l) && self.hard_link_full_path(l) == path).then_some(l.target)
-        })
+        self.hard_link_at(&hits, path).map(|(_, l)| l.target)
     }
 
     /// The address of dataset `index`'s own contiguous block, for the two
@@ -9531,8 +9713,9 @@ impl Hdf5Writer {
     /// (`None` == the root group). Called while collecting a group's links,
     /// once every object's header address has been assigned.
     fn push_hard_links(&self, links: &mut Vec<(u64, LinkMessage)>, parent: Option<usize>) {
-        for link in self.hard_links_vec() {
-            if link.parent != parent || !self.hard_link_emitted(&link) {
+        let group: Vec<HardLink> = self.hard_links.lock().in_group(parent).cloned().collect();
+        for link in group {
+            if !self.hard_link_emitted(&link) {
                 continue;
             }
             let addr = match link.target {
@@ -9550,8 +9733,14 @@ impl Hdf5Writer {
     /// an address — but it is collected with the rest so it takes its place in
     /// creation order and counts toward the phase change.
     fn push_symbolic_links(&self, links: &mut Vec<(u64, LinkMessage)>, parent: Option<usize>) {
-        for link in self.symbolic_links_vec() {
-            if link.parent != parent || !self.symbolic_link_emitted(&link) {
+        let group: Vec<SymbolicLink> = self
+            .symbolic_links
+            .lock()
+            .in_group(parent)
+            .cloned()
+            .collect();
+        for link in group {
+            if !self.symbolic_link_emitted(&link) {
                 continue;
             }
             links.push((
@@ -9603,12 +9792,17 @@ impl Hdf5Writer {
     /// object the writer will not touch and a name the file does not have.
     pub(crate) fn reject_preserved_object(&self, path: &str) -> IoResult<()> {
         let path = path.trim_start_matches('/');
-        let objects =
-            self.emitted_preserved_links(|l, full| l.reason.clone().map(|why| (full, why)));
-        match objects
-            .into_iter()
-            .find(|(full, _)| path == full || path.starts_with(&format!("{full}/")))
-        {
+        let held = path
+            .match_indices('/')
+            .map(|(end, _)| &path[..end])
+            .chain([path])
+            .find_map(|link| {
+                let why = self
+                    .preserved_link_at(&self.name_hits(link), link)?
+                    .reason?;
+                Some((link, why))
+            });
+        match held {
             None => Ok(()),
             Some((link, why)) => Err(crate::io::IoError::Unsupported(format!(
                 "'{path}' is, or is inside, the object '{link}', which this file's reopen \
@@ -9656,6 +9850,7 @@ impl Hdf5Writer {
         self.preserved_links
             .lock()
             .iter()
+            .map(|(_, l)| l)
             .filter(|l| self.parent_alive(l.parent))
             .filter_map(|l| pick(l, self.preserved_link_full_path(l)))
             .collect()
@@ -9776,10 +9971,8 @@ impl Hdf5Writer {
             .into_iter()
             .map(|(seq, link)| (seq, link, None))
             .collect();
-        for l in self.preserved_links.lock().iter() {
-            if l.parent == parent {
-                links.push((l.creation_seq, l.link.clone(), Some(l.encoded.clone())));
-            }
+        for l in self.preserved_links.lock().in_group(parent) {
+            links.push((l.creation_seq, l.link.clone(), Some(l.encoded.clone())));
         }
         // Creation order, not order by kind: a run of create_group and
         // create_dataset draws from one counter, so this is the order the
@@ -18043,14 +18236,11 @@ impl Hdf5Writer {
             return Ok(Some(Hdf5Reader::committed_datatype(view, &header, meta)));
         }
         let preserved = self
-            .emitted_preserved_links(|l, full| match (l.kind, &l.link.target) {
-                (PreservedKind::NamedDatatype, LinkTarget::Hard { address }) if full == path => {
-                    Some(*address)
-                }
+            .preserved_link_at(&self.name_hits(&path), &path)
+            .and_then(|l| match (l.kind, l.link.target) {
+                (PreservedKind::NamedDatatype, LinkTarget::Hard { address }) => Some(address),
                 _ => None,
-            })
-            .into_iter()
-            .next();
+            });
         let Some(address) = preserved else {
             return Ok(None);
         };
