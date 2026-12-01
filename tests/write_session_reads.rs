@@ -519,6 +519,57 @@ fn a_source_in_another_file_that_points_back_reads_the_session() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[test]
+fn an_unlimited_source_in_another_file_that_points_back_reads_the_session() {
+    let dir = tmp_dir("vds_back_unlimited");
+    let unlimited = || Selection::Hyperslab {
+        rank: 1,
+        form: Hyperslab::Regular(RegularHyperslab {
+            start: vec![0],
+            stride: vec![1],
+            count: vec![u64::MAX],
+            block: vec![1],
+        }),
+    };
+    {
+        let other = H5File::create(dir.join("other.h5")).unwrap();
+        drop(
+            other
+                .new_dataset::<i32>()
+                .shape([4])
+                .max_shape(&[None])
+                .fill_value(-1)
+                .virtual_mapping(unlimited(), "main.h5", "local", unlimited())
+                .create("back")
+                .unwrap(),
+        );
+        other.close().unwrap();
+    }
+    let path = dir.join("main.h5");
+    let file = H5File::create(&path).unwrap();
+    let local = file
+        .new_dataset::<i32>()
+        .shape([4])
+        .max_shape(&[None])
+        .chunk(&[2])
+        .create("local")
+        .unwrap();
+    local.write_raw(&seq(4, 10)).unwrap();
+    let v = file
+        .new_dataset::<i32>()
+        .shape([4])
+        .virtual_mapping(Selection::All, "other.h5", "back", Selection::All)
+        .create("v")
+        .unwrap();
+    assert_eq!(v.read_raw::<i32>().unwrap(), seq(4, 10));
+    local.write_slice(&[0], &[2], &[-3, -4]).unwrap();
+    assert_eq!(v.read_raw::<i32>().unwrap(), [-3, -4, 12, 13]);
+    drop((local, v));
+    file.close().unwrap();
+    assert_closed_reads(&path, &[("v", vec![-3, -4, 12, 13])]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[cfg(unix)]
 fn links_to_main(dir: &Path) -> Vec<String> {
     std::os::unix::fs::symlink("main.h5", dir.join("alias.h5")).unwrap();

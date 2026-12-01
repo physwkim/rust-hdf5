@@ -1743,15 +1743,42 @@ pub struct Hdf5Reader {
     object_paths: std::collections::HashMap<u64, String>,
     opens: std::sync::Arc<OpenRegistry>,
     stamps: ReferenceStamps,
-    /// A write session's view only: the names of this file's datasets a
-    /// read reached through another file, which the session must have
-    /// placed before that read can be trusted.
-    reached_back: Option<std::sync::Mutex<Vec<String>>>,
-    /// A write session's view only: each dataset of this file whose extent
-    /// a space query changed, with that extent, which the session then
-    /// writes back as `H5D__mark(SPACE)` does under write access
-    /// (H5Dvirtual.c:1689-1693).
-    refreshed: Option<std::sync::Mutex<Vec<RefreshedExtent>>>,
+    /// A write session's view only: what the read under way found out.
+    run: Option<std::sync::Mutex<LiveRun>>,
+}
+
+/// What one read in a write session's view found out, which the session
+/// takes back after the read and keeps only when every dataset the read
+/// reached had been placed: otherwise it reads again with those placed.
+#[derive(Default)]
+pub(crate) struct LiveRun {
+    /// The names of this file's datasets the read reached through another
+    /// file.
+    pub(crate) reached_back: Vec<String>,
+    /// Each dataset of this file whose extent a space query changed, with
+    /// that extent, which the session then writes back as `H5D__mark(SPACE)`
+    /// does under write access (H5Dvirtual.c:1689-1693).
+    pub(crate) refreshed: Vec<RefreshedExtent>,
+    /// The extents the read resolved for the opens it used, which those
+    /// opens come to hold only with the read kept: one resolved while a
+    /// source was not placed would outlive the read the session discards.
+    holds: Vec<(DatasetOpenToken, std::sync::Arc<OpenExtent>, ExtentHold)>,
+}
+
+impl LiveRun {
+    pub(crate) fn hold_extents(self) {
+        for (open, extent, how) in self.holds {
+            open.hold_extent(extent, how);
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum ExtentHold {
+    /// A space query's: it replaces what the open held.
+    Refreshed,
+    /// The first read's: the open keeps the first one made.
+    Initial,
 }
 
 /// The bytes a write session stamps into its reference values at close, each
@@ -1905,6 +1932,16 @@ impl DatasetOpen {
 
     fn extent(&self) -> Option<std::sync::Arc<OpenExtent>> {
         lock_cache(&self.resolved).extent.clone()
+    }
+
+    fn hold_extent(&self, extent: std::sync::Arc<OpenExtent>, how: ExtentHold) {
+        let mut resolved = lock_cache(&self.resolved);
+        match how {
+            ExtentHold::Refreshed => resolved.extent = Some(extent),
+            ExtentHold::Initial => {
+                resolved.extent.get_or_insert(extent);
+            }
+        }
     }
 
     fn holds(&self, open: &DatasetOpenToken) -> bool {
@@ -3731,8 +3768,7 @@ impl Hdf5Reader {
             opens: file.opens,
             source_dir: file.source_dir,
             stamps: file.stamps,
-            reached_back: Some(Default::default()),
-            refreshed: Some(Default::default()),
+            run: Some(Default::default()),
         }
     }
 
@@ -3764,8 +3800,7 @@ impl Hdf5Reader {
             object_paths: _,
             opens: _,
             stamps: _,
-            reached_back: _,
-            refreshed: _,
+            run: _,
         } = old;
         self.external = external;
         self.external_resolved = external_resolved;
@@ -3888,8 +3923,7 @@ impl Hdf5Reader {
             // Overwritten by `open_with_locking` once this returns.
             source_dir: PathBuf::new(),
             stamps: ReferenceStamps::default(),
-            reached_back: None,
-            refreshed: None,
+            run: None,
         })
     }
 
@@ -3978,8 +4012,7 @@ impl Hdf5Reader {
             // Overwritten by `open_with_locking` once this returns.
             source_dir: PathBuf::new(),
             stamps: ReferenceStamps::default(),
-            reached_back: None,
-            refreshed: None,
+            run: None,
         })
     }
 
@@ -5118,20 +5151,28 @@ impl Hdf5Reader {
         }
     }
 
-    /// Takes the extents [`refreshed`](Self::refreshed) gathered.
-    pub(crate) fn take_refreshed(&self) -> Vec<RefreshedExtent> {
-        self.refreshed
+    /// Takes what the read under way found out.
+    pub(crate) fn take_run(&self) -> LiveRun {
+        self.run
             .as_ref()
             .map(|r| std::mem::take(&mut *lock_cache(r)))
             .unwrap_or_default()
     }
 
-    /// Takes the names [`reached_back`](Self::reached_back) gathered.
-    pub(crate) fn take_reached_back(&self) -> Vec<String> {
-        self.reached_back
-            .as_ref()
-            .map(|r| std::mem::take(&mut *lock_cache(r)))
-            .unwrap_or_default()
+    /// Has `open` hold `extent`, which a read in a write session's view
+    /// leaves to the session.
+    fn hold_extent(
+        &self,
+        open: &DatasetOpenToken,
+        extent: &std::sync::Arc<OpenExtent>,
+        how: ExtentHold,
+    ) {
+        match &self.run {
+            Some(run) => lock_cache(run)
+                .holds
+                .push((open.clone(), extent.clone(), how)),
+            None => open.hold_extent(extent.clone(), how),
+        }
     }
 
     /// The reader that owns `name`, the path of `name` inside it, and the last
@@ -6194,7 +6235,7 @@ impl Hdf5Reader {
     fn refresh_extent(
         &self,
         pos: usize,
-        open: &DatasetOpen,
+        open: &DatasetOpenToken,
     ) -> IoResult<std::sync::Arc<OpenExtent>> {
         let info = &self.datasets[pos];
         let held = open.extent();
@@ -6208,12 +6249,14 @@ impl Hdf5Reader {
             return Ok(held);
         }
         if changed {
-            if let Some(refreshed) = &self.refreshed {
-                lock_cache(refreshed).push((info.name.clone(), dims.clone()));
+            if let Some(run) = &self.run {
+                lock_cache(run)
+                    .refreshed
+                    .push((info.name.clone(), dims.clone()));
             }
         }
         let extent = OpenExtent::new((resolution, dims));
-        lock_cache(&open.resolved).extent = Some(extent.clone());
+        self.hold_extent(open, &extent, ExtentHold::Refreshed);
         Ok(extent)
     }
 
@@ -6368,7 +6411,7 @@ impl Hdf5Reader {
         &self,
         origin: &Self,
         pos: usize,
-        open: &DatasetOpen,
+        open: &DatasetOpenToken,
         dims: &[u64],
     ) -> IoResult<std::sync::Arc<OpenExtent>> {
         let info = &self.datasets[pos];
@@ -6422,9 +6465,7 @@ impl Hdf5Reader {
             resolution.push(res);
         }
         let extent = OpenExtent::new((resolution, dims.to_vec()));
-        lock_cache(&open.resolved)
-            .extent
-            .get_or_insert_with(|| extent.clone());
+        origin.hold_extent(open, &extent, ExtentHold::Initial);
         Ok(extent)
     }
 
@@ -6533,8 +6574,8 @@ impl Hdf5Reader {
     ) -> IoResult<Option<OpenSource<'a>>> {
         let dset_name = dset_name.trim_start_matches('/');
         if !std::ptr::eq(self, origin) && std::ptr::eq(file, origin) {
-            if let Some(reached) = &origin.reached_back {
-                lock_cache(reached).push(dset_name.to_string());
+            if let Some(run) = &origin.run {
+                lock_cache(run).reached_back.push(dset_name.to_string());
             }
         }
         let (reader, path) = match file.traverse(dset_name) {
@@ -6619,9 +6660,9 @@ impl Hdf5Reader {
         // selections.
         let plan = match &view.extent {
             Some(extent) => extent.plan(list)?,
-            None if self.datasets.virtual_grows(pos) => {
-                self.initial_extent(origin, pos, open, dims)?.plan(list)?
-            }
+            None if self.datasets.virtual_grows(pos) => self
+                .initial_extent(origin, pos, &view.open, dims)?
+                .plan(list)?,
             None => self
                 .datasets
                 .virtual_plan(pos, || VirtualPlan::new(list, &[], dims))?,

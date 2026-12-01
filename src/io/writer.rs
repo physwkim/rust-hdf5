@@ -17690,9 +17690,9 @@ impl Hdf5Writer {
                 let _heap = self.cwfs.lock();
                 read(&view.reader, &name)
             };
-            let mut back: Vec<usize> = view
-                .reader
-                .take_reached_back()
+            let run = view.reader.take_run();
+            let mut back: Vec<usize> = run
+                .reached_back
                 .iter()
                 .filter_map(|n| self.dataset_index(n))
                 .collect();
@@ -17700,17 +17700,18 @@ impl Hdf5Writer {
             back.dedup();
             if back.iter().all(|j| members.binary_search(j).is_ok()) {
                 *self.ds(index).reached_back.lock() = back;
-                for (name, dims) in view.reader.take_refreshed() {
-                    let Some(j) = self.dataset_index(&name) else {
+                for (name, dims) in &run.refreshed {
+                    let Some(j) = self.dataset_index(name) else {
                         continue;
                     };
                     let ds = self.ds(j);
                     let mut m = ds.lock();
-                    if m.dataspace.dims != dims {
-                        m.dataspace.dims = dims;
+                    if m.dataspace.dims != *dims {
+                        m.dataspace.dims = dims.clone();
                         m.extent_dirty = true;
                     }
                 }
+                run.hold_extents();
                 return result;
             }
             // Extents were resolved without them.
