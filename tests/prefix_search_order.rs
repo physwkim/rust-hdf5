@@ -1108,3 +1108,116 @@ fn a_reopened_external_dataset_is_written_under_the_prefix_its_open_names() {
     std::env::set_current_dir("/").unwrap();
     std::fs::remove_dir_all(&root).ok();
 }
+
+/// What one open of a dataset resolved goes with its last handle
+/// (`H5D__virtual_reset_layout`, H5Dvirtual.c:709-710), so an open after
+/// that searches its sources afresh under its own prefix.
+///
+/// Measured (both references): `v` opened under `far` reads 1; with that
+/// handle closed, an open under `other` reads 7, both from `H5Fopen` and
+/// in the session that created the file.
+#[test]
+fn a_reopened_virtual_dataset_searches_its_sources_afresh() {
+    let _env = env_lock();
+    let root = root("vds_reopen");
+    sources(&root);
+    let vds = virtual_file(&root);
+    let prefix = |sub| DatasetAccess::new().virtual_prefix(dir_str(&root, sub));
+    let first = |ds: rust_hdf5::H5Dataset| ds.read_raw::<i32>().unwrap()[0];
+
+    let file = H5File::open(&vds).unwrap();
+    assert_eq!(first(file.dataset_with("v", prefix("far")).unwrap()), 1);
+    assert_eq!(first(file.dataset_with("v", prefix("other")).unwrap()), 7);
+    drop(file);
+
+    let file = H5File::create(root.join("home").join("session.h5")).unwrap();
+    file.new_dataset::<i32>()
+        .shape([4usize])
+        .fill_value(-1i32)
+        .virtual_mapping(Selection::All, "src.h5", "data", Selection::All)
+        .create("v")
+        .unwrap();
+    assert_eq!(first(file.dataset_with("v", prefix("far")).unwrap()), 1);
+    assert_eq!(first(file.dataset_with("v", prefix("other")).unwrap()), 7);
+    drop(file);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// `home/top.h5` holding `m`, a virtual dataset over the bare `src.h5`
+/// filled with -2, and `v`, a virtual dataset over `m` filled with -1.
+fn nested_file(root: &Path) -> PathBuf {
+    let path = root.join("home").join("top.h5");
+    let file = H5File::create(&path).unwrap();
+    file.new_dataset::<i32>()
+        .shape([4usize])
+        .fill_value(-2i32)
+        .virtual_mapping(Selection::All, "src.h5", "data", Selection::All)
+        .create("m")
+        .unwrap();
+    file.new_dataset::<i32>()
+        .shape([4usize])
+        .fill_value(-1i32)
+        .virtual_mapping(Selection::All, ".", "m", Selection::All)
+        .create("v")
+        .unwrap();
+    file.close().unwrap();
+    path
+}
+
+/// A virtual dataset opens its sources with `H5D__open_name` under its own
+/// dapl (H5Dvirtual.c:901-902), but the virtual prefix reaches a dataset
+/// only from the context of the `H5Dopen` that opened it (H5Dint.c:1080),
+/// so a nested virtual source searches with no prefix. That open stays held
+/// by the outer one, and an `H5Dopen` of the source by name joins it.
+///
+/// Measured (both references): `v` under `far` reads `m`'s fill value -2,
+/// and `m` opened under `far` while `v` is open reads -2 too.
+#[test]
+fn a_nested_virtual_source_takes_no_prefix_from_the_dataset_reading_it() {
+    let _env = env_lock();
+    let root = root("vds_nested_prefix");
+    sources(&root);
+    let file = H5File::open(nested_file(&root)).unwrap();
+    let far = DatasetAccess::new().virtual_prefix(dir_str(&root, "far"));
+
+    let v = file.dataset_with("v", far.clone()).unwrap();
+    assert_eq!(v.read_raw::<i32>().unwrap(), vec![-2; 4]);
+    let m = file.dataset_with("m", far).unwrap();
+    assert_eq!(
+        m.read_raw::<i32>().unwrap(),
+        vec![-2; 4],
+        "an open of `m` joins the one `v` holds"
+    );
+    drop((v, m, file));
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// A virtual dataset reading a source that is already open joins that open
+/// and holds it until the virtual dataset itself closes
+/// (`source_dset->dset`, H5Dvirtual.c:901-902); a closed open is not joined.
+///
+/// Measured (both references): with `m` open under `far`, `v` reads 1, and
+/// still 1 after `m`'s handle closes; `v` reopened reads -2, as does a `v`
+/// opened after `m` was opened under `far` and closed again.
+#[test]
+fn a_virtual_dataset_holds_the_open_of_a_source_it_joined() {
+    let _env = env_lock();
+    let root = root("vds_nested_hold");
+    sources(&root);
+    let file = H5File::open(nested_file(&root)).unwrap();
+    let far = || DatasetAccess::new().virtual_prefix(dir_str(&root, "far"));
+    let first = |ds: &rust_hdf5::H5Dataset| ds.read_raw::<i32>().unwrap()[0];
+
+    let m = file.dataset_with("m", far()).unwrap();
+    let v = file.dataset("v").unwrap();
+    assert_eq!(first(&v), 1);
+    drop(m);
+    assert_eq!(first(&v), 1, "`v` holds the open of `m` it joined");
+    drop(v);
+    assert_eq!(first(&file.dataset("v").unwrap()), -2);
+
+    drop(file.dataset_with("m", far()).unwrap());
+    assert_eq!(first(&file.dataset("v").unwrap()), -2);
+    drop(file);
+    std::fs::remove_dir_all(&root).ok();
+}

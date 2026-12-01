@@ -1936,6 +1936,17 @@ impl DatasetAccess {
         self.efile_prefix.as_deref()
     }
 
+    /// The properties a virtual dataset opens its sources with: its own
+    /// view and printf gap, which `source_dapl` copies (H5Dvirtual.c:2225),
+    /// but not its virtual prefix, which reaches a dataset only from the
+    /// context of the `H5Dopen` that opened it (H5Dint.c:1080).
+    pub(crate) fn for_source(&self) -> Self {
+        Self {
+            virtual_prefix: None,
+            ..self.clone()
+        }
+    }
+
     /// The printf gap `H5D__virtual_set_extent_unlim` actually scans with:
     /// the property under [`VirtualView::LastAvailable`], and 0 under
     /// [`VirtualView::FirstMissing`], because `H5D__virtual_init` only reads
@@ -10340,6 +10351,49 @@ mod tests {
         drop(e);
         drop(file);
         std::fs::remove_file(&path).ok();
+    }
+
+    /// An extent belongs to the open that resolved it and goes with its last
+    /// handle (H5Dvirtual.c:709-710), so the next open scans the printf
+    /// sources afresh. Measured against libhdf5 1.14.6 and 2.0.0 on a
+    /// rank-1 printf mapping of two-element blocks: two sources give four
+    /// elements, and a third added before a reopen gives six.
+    #[test]
+    fn a_reopened_printf_virtual_dataset_finds_a_source_added_while_it_was_closed() {
+        use crate::Selection;
+        let dir = temp_path("vds_printf_reopen").with_extension("d");
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = |k: i32| {
+            let file = H5File::create(dir.join(format!("src_{k}.h5"))).unwrap();
+            file.new_dataset::<i32>()
+                .shape([2usize])
+                .create("data")
+                .unwrap()
+                .write_raw(&[k; 2])
+                .unwrap();
+            file.close().unwrap();
+        };
+        source(0);
+        source(1);
+        let path = dir.join("vds.h5");
+        let file = H5File::create(&path).unwrap();
+        file.new_dataset::<i32>()
+            .shape([1usize, 2])
+            .max_shape(&[None, Some(2)])
+            .fill_value(-7i32)
+            .virtual_mapping(unlimited_rows(), "src_%b.h5", "data", Selection::All)
+            .create("vds")
+            .unwrap();
+        file.close().unwrap();
+
+        let file = H5File::open(&path).unwrap();
+        assert_eq!(file.dataset("vds").unwrap().shape(), vec![2, 2]);
+        source(2);
+        let ds = file.dataset("vds").unwrap();
+        assert_eq!(ds.shape(), vec![3, 2]);
+        assert_eq!(ds.read_raw::<i32>().unwrap(), vec![0, 0, 1, 1, 2, 2]);
+        drop((ds, file));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// `H5D_VDS_FIRST_MISSING` ignores the printf gap: `H5D__virtual_init`

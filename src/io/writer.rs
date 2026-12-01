@@ -771,12 +771,11 @@ pub struct ExternalStorage {
     pub files: Vec<ExternalFile>,
 }
 
-/// The access properties one dataset's handles share — libhdf5's
-/// `dset->shared` as far as a dapl reaches it — and the open that settled
-/// them; see [`Hdf5Writer::open_dataset_access`].
+/// The open one dataset's handles share — libhdf5's `dset->shared` — and
+/// the external file prefix it settled; see
+/// [`Hdf5Writer::open_dataset_access`].
 #[derive(Default)]
 struct OpenAccess {
-    access: DatasetAccess,
     /// `H5D__build_file_prefix`'s expansion, which `H5D__efl_read` and
     /// `H5D__efl_write` both join against (H5Defl.c:315-317, :429-431).
     /// Measured under libhdf5 1.14.6 and 2.0.0: `H5Dcreate2` with a dapl
@@ -784,7 +783,7 @@ struct OpenAccess {
     efile_prefix: Option<PathBuf>,
     /// Dead once no handle holds the open, and at the start of a session:
     /// `H5Fopen` opens no dataset of its own.
-    open: std::sync::Weak<()>,
+    open: std::sync::Weak<crate::io::reader::DatasetOpen>,
 }
 
 impl ExternalStorage {
@@ -7021,9 +7020,8 @@ impl Hdf5Writer {
                  and libhdf5 refuses to join an open that disagrees about one"
             )));
         }
-        let token: crate::io::reader::DatasetOpenToken = std::sync::Arc::new(());
+        let token = crate::io::reader::DatasetOpen::new(access.clone());
         *record = OpenAccess {
-            access: access.clone(),
             efile_prefix: want,
             open: std::sync::Arc::downgrade(&token),
         };
@@ -17628,7 +17626,9 @@ impl Hdf5Writer {
     }
 
     fn this_file_sources(&self, index: usize) -> Vec<usize> {
-        let access = self.ds(index).open.lock().access.clone();
+        let access = (self.ds(index).open.lock().open.upgrade())
+            .map(|open| open.access().clone())
+            .unwrap_or_default();
         let names: Vec<(String, String)> = self
             .ds(index)
             .lock()
@@ -17831,19 +17831,15 @@ impl Hdf5Writer {
             {
                 continue;
             }
-            let (opened, access, open) = {
+            let (opened, open) = {
                 let record = cell.open.lock();
-                (
-                    cell.opened.get(),
-                    record.access.clone(),
-                    record.open.clone(),
-                )
+                (cell.opened.get(), record.open.clone())
             };
             let name = cell.lock().name.clone();
-            let changed = view.reader.place_open(&name, access, open);
+            let position = view.reader.place_open(&name, open);
             if let Some(placed) = view.datasets.get_mut(&i) {
                 placed.opened = opened;
-                resolve.extend(changed);
+                resolve.extend(position);
                 continue;
             }
             let version = cell.version();
