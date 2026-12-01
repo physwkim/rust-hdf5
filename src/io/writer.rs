@@ -2910,6 +2910,8 @@ struct DatasetParts {
     /// put the pointer back rather than inline a copy of the named type and
     /// leave `H5Tcommitted` false.
     committed_type: Option<u64>,
+    /// The hard link count the header stores.
+    nlink: u32,
     dataspace: crate::format::messages::dataspace::DataspaceMessage,
     /// The object format the reopen found this dataset's messages written in,
     /// read from the dataspace message's own version byte.
@@ -2999,6 +3001,7 @@ enum CollectedObject {
         times: HeaderTimes,
         dense: DenseCarry,
         stab: Option<StabExtents>,
+        nlink: u32,
     },
 }
 
@@ -3380,6 +3383,7 @@ impl<'a> ReopenWalk<'a> {
                     header_blocks,
                     datatype,
                     committed_type,
+                    nlink,
                     dataspace,
                     read_format: if dataspace_version <= 1 {
                         ObjectFormat::Legacy
@@ -3526,6 +3530,7 @@ impl<'a> ReopenWalk<'a> {
                             times: parts.times,
                             dense: parts.dense,
                             stab: parts.stab,
+                            nlink: parts.nlink,
                         },
                     ));
                     // Recurse only into a group's header we have not entered
@@ -3562,6 +3567,7 @@ fn rebuild_dataset(
         header_blocks,
         datatype: dt,
         committed_type: _,
+        nlink,
         dataspace: ds,
         read_format,
         layout: dl,
@@ -3602,10 +3608,7 @@ fn rebuild_dataset(
         deleted: false,
         extent_dirty: false,
         header_dirty: false,
-        // Stamped by the caller once the whole link graph is registered: it
-        // is the count of links reaching this object, which one dataset's
-        // parts cannot see.
-        nlink_written: 1,
+        nlink_written: nlink,
         // Stamped by the caller, which knows the order the walk met each
         // object; the rebuild sees one dataset at a time.
         creation_seq: 0,
@@ -4678,6 +4681,9 @@ pub struct Hdf5Writer {
     /// Links to the root inside objects kept by their bytes, which the
     /// preserved-link registry cannot see.
     root_unseen_links: u32,
+    /// The same for every other reopened object: what its stored count holds
+    /// beyond the links the reopen registered.
+    unseen_links: HashMap<HardLinkTarget, u32>,
     /// Where this file's superblock version comes from. The single owner of
     /// the reopen invariant — see [`SuperblockVersion`] and
     /// [`superblock_version_for`](Self::superblock_version_for).
@@ -5764,6 +5770,7 @@ impl Hdf5Writer {
             root_group_addr: None,
             superseded_root_header: Vec::new(),
             root_unseen_links: 0,
+            unseen_links: HashMap::new(),
             // A new file starts at the oldest superblock the generation it was
             // created in allows, and finalize raises it if the content needs a
             // newer one.
@@ -6853,6 +6860,7 @@ impl Hdf5Writer {
         // names: keyed by path here, by registry index once every group has
         // one.
         let mut group_stabs: Vec<(String, StabExtents)> = Vec::new();
+        let mut group_nlink: Vec<(String, u32)> = Vec::new();
         for (entry, object) in link_entries {
             let HardEntry {
                 path: name,
@@ -6867,7 +6875,9 @@ impl Hdf5Writer {
                     times,
                     dense,
                     stab,
+                    nlink,
                 } => {
+                    group_nlink.push((name.clone(), nlink));
                     group_dense.push((name.clone(), dense));
                     if let Some(stab) = stab {
                         group_stabs.push((name.clone(), stab));
@@ -7359,6 +7369,10 @@ impl Hdf5Writer {
                 stabs.insert(LinkScope::Group(gidx), extents);
             }
         }
+        let group_nlink: Vec<(usize, u32)> = group_nlink
+            .into_iter()
+            .filter_map(|(name, n)| group_index_map.get(&format!("/{name}")).map(|&g| (g, n)))
+            .collect();
         let symbol_tables = SymbolTables {
             found: stabs.keys().copied().collect(),
             superseded: Slot::new(stabs, &epoch),
@@ -7381,7 +7395,7 @@ impl Hdf5Writer {
             .map(|g| Shared::new(Slot::of_links(g, &epoch, &link_epoch)))
             .collect();
 
-        let writer = Self {
+        let mut writer = Self {
             handle,
             allocator,
             ctx,
@@ -7411,6 +7425,7 @@ impl Hdf5Writer {
             root_group_addr: None,
             superseded_root_header: root_header_blocks,
             root_unseen_links,
+            unseen_links: HashMap::new(),
             // The version the file already has, written back unchanged.
             superblock_version: SuperblockVersion::Existing(version),
             // The reopened file's own policy, so objects added in this
@@ -7454,13 +7469,27 @@ impl Hdf5Writer {
             live: Lock::new(None),
         };
         // The link graph is complete only now, so this is the first point the
-        // count each on-disk header was written with can be read off it: in a
-        // well-formed file the links the walk found reaching an object *are*
-        // that count, so nothing has to be decoded out of the headers.
-        for i in 0..writer.dataset_count() {
-            let nlink = writer.object_link_count(HardLinkTarget::Dataset(i));
-            writer.ds(i).lock().nlink_written = nlink;
-        }
+        // registered links can be set against each stored count.
+        let stored = (0..writer.dataset_count())
+            .map(|i| {
+                (
+                    HardLinkTarget::Dataset(i),
+                    writer.ds(i).lock().nlink_written,
+                )
+            })
+            .chain(
+                group_nlink
+                    .into_iter()
+                    .map(|(g, n)| (HardLinkTarget::Group(g), n)),
+            )
+            .collect::<Vec<_>>();
+        writer.unseen_links = stored
+            .into_iter()
+            .filter_map(|(target, stored)| {
+                let unseen = stored.saturating_sub(writer.object_link_count(target));
+                (unseen > 0).then_some((target, unseen))
+            })
+            .collect();
         Ok(writer)
     }
 
@@ -9146,10 +9175,12 @@ impl Hdf5Writer {
             .to(target)
             .map(|(_, l)| l.parent)
             .collect();
-        1 + parents
-            .into_iter()
-            .filter(|&p| self.parent_alive(p))
-            .count() as u32
+        let unseen = self.unseen_links.get(&target).copied().unwrap_or(0);
+        1 + unseen
+            + parents
+                .into_iter()
+                .filter(|&p| self.parent_alive(p))
+                .count() as u32
     }
 
     /// The root's count: the superblock, then every link to it, which only a

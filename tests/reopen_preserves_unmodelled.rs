@@ -1137,3 +1137,67 @@ fn a_link_to_the_root_still_names_the_root_after_a_reopen() {
         std::fs::remove_dir_all(&dir).ok();
     }
 }
+
+/// A header's stored count includes links inside groups the reopen keeps by
+/// their bytes. Rewritten from the links it registered, a dataset or group
+/// named from such a group came back counted once, so deleting its other name
+/// would free an object the kept group still names.
+#[test]
+fn links_inside_a_group_kept_by_its_bytes_stay_counted() {
+    let Some(py) = python() else { return };
+    for libver in ["earliest", "latest"] {
+        let dir = tmp_dir("unseen_links");
+        let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
+        // The kept group's header gets a version this crate does not read;
+        // nothing reading `d` or `kid` goes through it.
+        py_run(
+            py,
+            &orig,
+            &work,
+            &format!(
+                "with h5py.File(ORIG, 'w', libver='{libver}') as f:\n\
+                 \x20   f['d'] = np.arange(3, dtype='<i4')\n\
+                 \x20   f.create_group('kid')\n\
+                 \x20   p = f.create_group('pres')\n\
+                 \x20   p['alias'] = f['d']\n\
+                 \x20   p['kid'] = f['kid']\n\
+                 \x20   at = h5py.h5o.get_info(p.id).addr\n\
+                 raw = bytearray(open(ORIG, 'rb').read())\n\
+                 v = at + (4 if raw[at:at + 4] == b'OHDR' else 0)\n\
+                 assert raw[v] in (1, 2), raw[v]\n\
+                 raw[v] = 9\n\
+                 open(ORIG, 'wb').write(raw)\n"
+            ),
+        );
+        std::fs::copy(&orig, &work).unwrap();
+        {
+            let file = rust_hdf5::H5File::open_rw(&work).expect("open_rw");
+            file.dataset("d")
+                .unwrap()
+                .new_attr::<i32>()
+                .shape(())
+                .create("touched")
+                .unwrap()
+                .write_numeric(&5i32)
+                .unwrap();
+            file.root_group()
+                .group("kid")
+                .unwrap()
+                .set_attr_string("touched", "y")
+                .unwrap();
+            file.close().unwrap();
+        }
+        py_run(
+            py,
+            &orig,
+            &work,
+            "with h5py.File(WORK, 'r') as f:\n\
+             \x20   assert f['d'].attrs['touched'] == 5\n\
+             \x20   assert f['kid'].attrs['touched'] == b'y' or f['kid'].attrs['touched'] == 'y'\n\
+             \x20   assert h5py.h5o.get_info(f['d'].id).rc == 2, h5py.h5o.get_info(f['d'].id).rc\n\
+             \x20   assert h5py.h5o.get_info(f['kid'].id).rc == 2, h5py.h5o.get_info(f['kid'].id).rc\n\
+             \x20   assert list(f['d'][...]) == [0, 1, 2]\n",
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
