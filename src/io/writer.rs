@@ -2019,23 +2019,18 @@ fn carried_messages(
 /// and nothing that could be freed twice.
 fn superseded_dense(
     header: &crate::format::object_header::ObjectHeader,
+    format: ObjectFormat,
     ctx: &FormatContext,
 ) -> (Option<AttributeInfoMessage>, Option<LinkInfoMessage>) {
-    let decode = |msg_type: u16| {
-        header
-            .messages
-            .iter()
-            .find(|m| m.msg_type == msg_type)
-            .map(|m| m.data.as_slice())
+    use crate::io::reader::{AttrForm, LinkForm};
+    let attrs = match AttrForm::of(header, format, ctx) {
+        Ok(AttrForm::Dense(info)) => Some(info),
+        _ => None,
     };
-    let attrs = decode(crate::format::messages::MSG_ATTR_INFO)
-        .and_then(|d| AttributeInfoMessage::decode(d, ctx).ok())
-        .map(|(info, _)| info)
-        .filter(|info| info.is_dense());
-    let links = decode(crate::format::messages::MSG_LINK_INFO)
-        .and_then(|d| LinkInfoMessage::decode(d, ctx).ok())
-        .map(|(info, _)| info)
-        .filter(|info| info.is_dense());
+    let links = match LinkForm::of(header, ctx) {
+        Ok(LinkForm::Dense(info)) => Some(info),
+        _ => None,
+    };
     (attrs, links)
 }
 
@@ -3238,7 +3233,7 @@ impl<'a> ReopenWalk<'a> {
                 )))
             }
         };
-        let (dense_attrs, dense_links) = superseded_dense(&header, ctx);
+        let (dense_attrs, dense_links) = superseded_dense(&header, format, ctx);
 
         // Attributes come from the reader's collector rather than from the
         // loop below, so compact, dense and shared attributes all reach the
@@ -3246,7 +3241,7 @@ impl<'a> ReopenWalk<'a> {
         // object whose set did not read whole is preserved: a short set here
         // would be a rewrite deleting the attributes it could not read.
         let attributes = match take_reopened_attributes(
-            crate::io::reader::collect_object_attributes(handle, ctx, &header),
+            crate::io::reader::collect_object_attributes(handle, ctx, &header, format),
             &format!("the object at {addr:#x}"),
         ) {
             Ok(a) => a,
@@ -19014,9 +19009,11 @@ impl Hdf5Writer {
         let path = self.resolve_path(path)?;
         let committed = self.live_datatype_named(&path);
         if let Some(i) = committed {
-            let (header, _) =
+            let (header, format) =
                 self.committed_datatype_header(i, self.committed_datatype_refcount(i));
-            return Ok(Some(Hdf5Reader::committed_datatype(view, &header, meta)));
+            return Ok(Some(Hdf5Reader::committed_datatype(
+                view, &header, format, meta,
+            )));
         }
         let preserved = self
             .preserved_link_at(&self.name_hits(&path), &path)
@@ -19027,8 +19024,11 @@ impl Hdf5Writer {
         let Some(address) = preserved else {
             return Ok(None);
         };
-        let header = crate::io::object_header_io::read_object_header_full(view, meta, address)?;
-        Ok(Some(Hdf5Reader::committed_datatype(view, &header, meta)))
+        let (header, format) =
+            crate::io::object_header_io::read_object_header_full(view, meta, address)?;
+        Ok(Some(Hdf5Reader::committed_datatype(
+            view, &header, format, meta,
+        )))
     }
 
     /// Each message goes through its header encoding and back, so a read here
@@ -19041,10 +19041,10 @@ impl Hdf5Writer {
     ) -> IoResult<DatasetMessages> {
         let attributes = match self.kept_dataset_header(index) {
             Some(addr) => {
-                let header =
+                let (header, format) =
                     crate::io::object_header_io::read_object_header_full(view, meta, addr)?;
                 Some(crate::io::reader::collect_object_attributes(
-                    view, &meta.ctx, &header,
+                    view, &meta.ctx, &header, format,
                 ))
             }
             None => None,

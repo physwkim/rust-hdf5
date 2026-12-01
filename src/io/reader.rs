@@ -53,7 +53,7 @@ use crate::format::superblock::{
     detect_superblock_version, SuperblockV0V1, SuperblockV2V3, SymbolTableCache,
 };
 use crate::format::symbol_table::SymbolTableNode;
-use crate::format::{BlockReader, FormatContext, UNDEF_ADDR};
+use crate::format::{BlockReader, FormatContext, ObjectFormat, UNDEF_ADDR};
 
 use crate::format::selection::check_hyperslab;
 use crate::io::box_tree::{BoxEntry, BoxTree};
@@ -773,16 +773,18 @@ impl<'a> CatalogWalk<'a> {
         // comes of reading it: a header that does not decode (a stale link
         // left by a deletion, say) is reported against this name, never
         // dropped from it.
-        let header = match Hdf5Reader::read_object_header_full(self.handle, self.meta, addr) {
-            Ok(h) => h,
-            Err(e) => {
-                self.catalog
-                    .unreadable
-                    .insert(full_name, format!("its object header does not decode: {e}"));
-                return Ok(());
-            }
-        };
-        match Hdf5Reader::classify_object(self.handle, &header, self.meta, &full_name, addr) {
+        let (header, format) =
+            match Hdf5Reader::read_object_header_full(self.handle, self.meta, addr) {
+                Ok(h) => h,
+                Err(e) => {
+                    self.catalog
+                        .unreadable
+                        .insert(full_name, format!("its object header does not decode: {e}"));
+                    return Ok(());
+                }
+            };
+        match Hdf5Reader::classify_object(self.handle, &header, format, self.meta, &full_name, addr)
+        {
             ObjectKind::Dataset(info) => {
                 self.catalog.datasets.push(*info);
                 return Ok(());
@@ -817,7 +819,7 @@ impl<'a> CatalogWalk<'a> {
         // also carries the header's own creation-order and storage facts,
         // which exist whether or not the group currently has any attributes.
         let ctx = self.meta.ctx;
-        let attrs = collect_object_attributes(self.handle, &ctx, &header);
+        let attrs = collect_object_attributes(self.handle, &ctx, &header, format);
         self.catalog
             .group_attributes
             .insert(full_name.clone(), attrs);
@@ -848,6 +850,37 @@ fn join_path(prefix: &str, name: &str) -> String {
         name.to_string()
     } else {
         format!("{}/{}", prefix, name)
+    }
+}
+
+/// Where an object's attributes are, decided as `H5O__attr_iterate_real`
+/// decides it: in a version-2 header whose attribute info names a heap, that
+/// heap alone; otherwise the attribute messages. A version-1 header's
+/// attribute info is never read.
+pub(crate) enum AttrForm {
+    Dense(AttributeInfoMessage),
+    Compact,
+}
+
+impl AttrForm {
+    pub(crate) fn of(
+        header: &ObjectHeader,
+        format: ObjectFormat,
+        ctx: &FormatContext,
+    ) -> crate::format::FormatResult<Self> {
+        let info = match format {
+            ObjectFormat::Legacy => None,
+            ObjectFormat::Modern => header.messages.iter().find(|m| m.msg_type == MSG_ATTR_INFO),
+        };
+        let Some(m) = info else {
+            return Ok(Self::Compact);
+        };
+        let (info, _) = AttributeInfoMessage::decode(&m.data, ctx)?;
+        Ok(if info.is_dense() {
+            Self::Dense(info)
+        } else {
+            Self::Compact
+        })
     }
 }
 
@@ -4051,7 +4084,7 @@ impl Hdf5Reader {
         )?;
 
         // Read root group object header, following continuation blocks.
-        let root_header =
+        let (root_header, root_format) =
             Self::read_object_header_full(&handle, &meta, sb.root_group_object_header_address)?;
 
         // Walk the root group to discover datasets, group attributes, and
@@ -4066,7 +4099,7 @@ impl Hdf5Reader {
         )?;
 
         // Collect root group attributes
-        let root_attributes = collect_object_attributes(&handle, &ctx, &root_header);
+        let root_attributes = collect_object_attributes(&handle, &ctx, &root_header, root_format);
         // A v2/v3 root group is always addressed directly by the superblock,
         // never through a symbol-table scratch-pad.
         let root_link_storage = describe_link_storage(Some(&root_header), &ctx, None);
@@ -4134,17 +4167,18 @@ impl Hdf5Reader {
         let ste_stab = ste.cached_symbol_table();
 
         // Read the root group's object header (following continuations).
-        let root_hdr = Self::read_object_header_full(&handle, &meta, root_obj_addr).ok();
+        let root_read = Self::read_object_header_full(&handle, &meta, root_obj_addr).ok();
+        let root_hdr = root_read.as_ref().map(|(h, _)| h);
 
         // Collect the root group's own attributes.
-        let root_attributes = match root_hdr {
-            Some(ref h) => collect_object_attributes(&handle, &ctx, h),
+        let root_attributes = match root_read {
+            Some((ref h, format)) => collect_object_attributes(&handle, &ctx, h, format),
             None => ObjectAttributes::default(),
         };
         // The root group's own link storage and link creation-order, from
         // the same header-first/scratch-pad-fallback rule the walk below
         // uses to choose how to enumerate it.
-        let root_link_storage = describe_link_storage(root_hdr.as_ref(), &ctx, ste_stab);
+        let root_link_storage = describe_link_storage(root_hdr, &ctx, ste_stab);
 
         // A v0/v1-superblock file whose root group has migrated to link
         // storage (more than ~8 objects, or one link the old format cannot
@@ -4154,8 +4188,7 @@ impl Hdf5Reader {
         // the scratch-pad only as the symbol-table addresses — and only for a
         // symbol-table root group (`H5G_CACHED_STAB`), which is the one cache
         // type those two addresses mean anything for.
-        let catalog =
-            Self::build_catalog(&handle, &meta, root_hdr.as_ref(), root_obj_addr, ste_stab)?;
+        let catalog = Self::build_catalog(&handle, &meta, root_hdr, root_obj_addr, ste_stab)?;
 
         Ok(Self {
             handle,
@@ -4275,7 +4308,7 @@ impl Hdf5Reader {
         meta: &FileMeta,
         addr: u64,
     ) -> IoResult<SuperblockExtension> {
-        let header = Self::read_object_header_full(handle, meta, addr)?;
+        let (header, _) = Self::read_object_header_full(handle, meta, addr)?;
         let ctx = &meta.ctx;
         let mut ext = SuperblockExtension::default();
         for msg in header.read_messages() {
@@ -4420,7 +4453,7 @@ impl Hdf5Reader {
         handle: &FileHandle,
         meta: &FileMeta,
         addr: u64,
-    ) -> IoResult<ObjectHeader> {
+    ) -> IoResult<(ObjectHeader, ObjectFormat)> {
         crate::io::object_header_io::read_object_header_full(handle, meta, addr)
     }
 
@@ -4432,6 +4465,7 @@ impl Hdf5Reader {
     pub(crate) fn committed_datatype(
         handle: &FileHandle,
         header: &ObjectHeader,
+        format: ObjectFormat,
         meta: &FileMeta,
     ) -> CommittedDatatypeInfo {
         let datatype = header
@@ -4448,7 +4482,7 @@ impl Hdf5Reader {
                     }
                 })
             });
-        let attributes = collect_object_attributes(handle, &meta.ctx, header);
+        let attributes = collect_object_attributes(handle, &meta.ctx, header, format);
         CommittedDatatypeInfo {
             datatype,
             attributes,
@@ -4468,6 +4502,7 @@ impl Hdf5Reader {
     fn classify_object(
         handle: &FileHandle,
         header: &ObjectHeader,
+        format: ObjectFormat,
         meta: &FileMeta,
         name: &str,
         addr: u64,
@@ -4478,7 +4513,7 @@ impl Hdf5Reader {
             Some(ObjectClass::Group) => return ObjectKind::Group,
             Some(ObjectClass::Datatype) => {
                 return ObjectKind::CommittedDatatype(Box::new(Self::committed_datatype(
-                    handle, header, meta,
+                    handle, header, format, meta,
                 )))
             }
             None => return ObjectKind::Unknown,
@@ -4601,7 +4636,7 @@ impl Hdf5Reader {
         // The attribute set is collected whole, or the object says it could
         // not be: a short list here would be a dataset reporting attributes
         // the file does not agree it has.
-        let attributes = collect_object_attributes(handle, ctx, header);
+        let attributes = collect_object_attributes(handle, ctx, header, format);
         match (datatype, dataspace, layout) {
             (Some(dt), Some(ds), Some(dl)) => {
                 let fill = match fill {
@@ -7029,7 +7064,7 @@ impl Hdf5Reader {
         )?;
 
         // Re-read root group object header, following continuation blocks.
-        let root_header = Self::read_object_header_full(
+        let (root_header, _) = Self::read_object_header_full(
             &self.handle,
             &meta,
             sb.root_group_object_header_address,
@@ -7845,15 +7880,8 @@ impl ObjectAttributes {
     /// reports it — the object header's count, not necessarily the same
     /// enumeration path as [`ordered_names`](Self::ordered_names).
     ///
-    /// `H5O__attr_count_real` derives this from the attribute info message
-    /// when the header carries one (the dense name-index record count, or
-    /// the compact message count `H5O__attr_open_by_idx` already counted
-    /// while building it) and from the raw attribute-message envelope count
-    /// otherwise. Both reduce to the number of attributes this collector
-    /// successfully names: a conformant writer creates the info message
-    /// exactly when it has attributes to report through it, so a whole set's
-    /// length already equals what libhdf5's header-count algorithm answers,
-    /// without replaying its v1-header/v2-header branch here.
+    /// `H5O__attr_count_real` counts the store [`AttrForm`] picks, the one
+    /// this set was read from, so a whole set's length is that count.
     pub fn header_count(&self, owner: &str) -> IoResult<u64> {
         Ok(self.complete(owner)?.len() as u64)
     }
@@ -7968,6 +7996,7 @@ pub(crate) fn collect_object_attributes(
     handle: &FileHandle,
     ctx: &FormatContext,
     header: &ObjectHeader,
+    format: ObjectFormat,
 ) -> ObjectAttributes {
     let mut attrs = ObjectAttributes {
         creation_order: header.attribute_creation_order(),
@@ -7978,37 +8007,36 @@ pub(crate) fn collect_object_attributes(
     // (`H5O_SIZEOF_MSGHDR_OH`), so reading it as an index would report zero
     // for every attribute of an untracked object.
     let tracked = header.has_creation_order();
-    for msg in header.read_messages() {
-        match msg.msg_type {
-            MSG_ATTRIBUTE => match AttributeEntry::parse(&msg.data, ctx) {
-                Ok(entry) => {
-                    attrs.push(entry.with_creation_index(tracked.then_some(msg.creation_index)))
+    match AttrForm::of(header, format, ctx) {
+        Ok(AttrForm::Dense(info)) => {
+            attrs.storage = AttributeStorage::Dense;
+            let dense = handle.load_metadata(|| {
+                let mut br = HandleBlockReader { handle };
+                crate::format::dense_attr::read_dense_attributes(&info, ctx, &mut br)
+            });
+            match dense {
+                Ok(dense) => attrs.entries.extend(dense),
+                Err(e) => {
+                    attrs.mark_incomplete(format!("dense attribute storage is unreadable: {e}"))
                 }
-                Err(e) => attrs.mark_incomplete(format!("an attribute message is unreadable: {e}")),
-            },
-            MSG_ATTR_INFO => match AttributeInfoMessage::decode(&msg.data, ctx) {
-                Ok((info, _)) => {
-                    attrs.storage = if info.is_dense() {
-                        AttributeStorage::Dense
-                    } else {
-                        AttributeStorage::Compact
-                    };
-                    let dense = handle.load_metadata(|| {
-                        let mut br = HandleBlockReader { handle };
-                        crate::format::dense_attr::read_dense_attributes(&info, ctx, &mut br)
-                    });
-                    match dense {
-                        Ok(dense) => attrs.entries.extend(dense),
-                        Err(e) => attrs
-                            .mark_incomplete(format!("dense attribute storage is unreadable: {e}")),
+            }
+        }
+        Ok(AttrForm::Compact) => {
+            for msg in header.read_messages() {
+                if msg.msg_type != MSG_ATTRIBUTE {
+                    continue;
+                }
+                match AttributeEntry::parse(&msg.data, ctx) {
+                    Ok(entry) => {
+                        attrs.push(entry.with_creation_index(tracked.then_some(msg.creation_index)))
+                    }
+                    Err(e) => {
+                        attrs.mark_incomplete(format!("an attribute message is unreadable: {e}"))
                     }
                 }
-                Err(e) => {
-                    attrs.mark_incomplete(format!("the attribute info message is unreadable: {e}"))
-                }
-            },
-            _ => {}
+            }
         }
+        Err(e) => attrs.mark_incomplete(format!("the attribute info message is unreadable: {e}")),
     }
     attrs
 }
@@ -9109,7 +9137,7 @@ mod tests {
             attr_phase_change: None,
             messages,
         };
-        let attrs = collect_object_attributes(&handle, &ctx, &header);
+        let attrs = collect_object_attributes(&handle, &ctx, &header, ObjectFormat::Modern);
         drop(handle);
         let _ = std::fs::remove_file(&path);
         attrs

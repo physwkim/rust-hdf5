@@ -73,7 +73,7 @@ pub(crate) fn read_object_header_full(
     handle: &FileHandle,
     meta: &FileMeta,
     addr: u64,
-) -> IoResult<ObjectHeader> {
+) -> IoResult<(ObjectHeader, crate::format::ObjectFormat)> {
     read_object_header_at(handle, meta, addr, 0)
 }
 
@@ -94,7 +94,7 @@ pub(crate) fn read_object_header_with_blocks(
     meta: &FileMeta,
     addr: u64,
 ) -> IoResult<(ObjectHeader, HeaderBlocks)> {
-    let (mut header, blocks) = read_header_chain(handle, meta, addr)?;
+    let (mut header, blocks, _) = read_header_chain(handle, meta, addr)?;
     resolve_shared_messages(handle, meta, &mut header, addr, 0)?;
     Ok((header, blocks))
 }
@@ -110,7 +110,7 @@ pub(crate) fn read_header_message_storage(
     meta: &FileMeta,
     addr: u64,
 ) -> IoResult<Vec<(u16, MessageStorage)>> {
-    let (header, _) = read_header_chain(handle, meta, addr)?;
+    let (header, _, _) = read_header_chain(handle, meta, addr)?;
     let mut out = Vec::new();
     for msg in &header.messages {
         let storage = if msg.stored_shared() {
@@ -142,7 +142,7 @@ pub(crate) fn read_header_message_flags(
     meta: &FileMeta,
     addr: u64,
 ) -> IoResult<Vec<(u16, u8)>> {
-    let (header, _) = read_header_chain(handle, meta, addr)?;
+    let (header, _, _) = read_header_chain(handle, meta, addr)?;
     Ok(header
         .messages
         .iter()
@@ -163,7 +163,7 @@ pub(crate) fn read_header_datatype_versions(
     meta: &FileMeta,
     addr: u64,
 ) -> IoResult<Vec<DatatypeNodeVersion>> {
-    let header = read_object_header_full(handle, meta, addr)?;
+    let (header, _) = read_object_header_full(handle, meta, addr)?;
     let msg = header
         .messages
         .iter()
@@ -224,7 +224,7 @@ pub(crate) fn superblock_extension_messages(
 ) -> IoResult<(Vec<ExtensionMessage>, HeaderBlocks)> {
     use crate::format::messages::MSG_SHARED_MESSAGE_TABLE;
 
-    let (header, blocks) = read_header_chain(handle, meta, addr)?;
+    let (header, blocks, _) = read_header_chain(handle, meta, addr)?;
     let carried = header
         .messages
         .iter()
@@ -250,10 +250,10 @@ fn read_object_header_at(
     meta: &FileMeta,
     addr: u64,
     depth: usize,
-) -> IoResult<ObjectHeader> {
-    let (mut header, _) = read_header_chain(handle, meta, addr)?;
+) -> IoResult<(ObjectHeader, crate::format::ObjectFormat)> {
+    let (mut header, _, format) = read_header_chain(handle, meta, addr)?;
     resolve_shared_messages(handle, meta, &mut header, addr, depth)?;
-    Ok(header)
+    Ok((header, format))
 }
 
 /// Chunk 0 and every continuation block it leads to, flattened into one
@@ -264,7 +264,7 @@ fn read_header_chain(
     handle: &FileHandle,
     meta: &FileMeta,
     addr: u64,
-) -> IoResult<(ObjectHeader, HeaderBlocks)> {
+) -> IoResult<(ObjectHeader, HeaderBlocks, crate::format::ObjectFormat)> {
     // One load: a torn continuation is re-read along with chunk 0, which
     // states its length.
     handle.load_metadata(|| {
@@ -324,7 +324,12 @@ fn read_header_chain(
         if meta.write_intent {
             header.load_for_write()?;
         }
-        Ok((header, blocks))
+        let format = if is_v2 {
+            crate::format::ObjectFormat::Modern
+        } else {
+            crate::format::ObjectFormat::Legacy
+        };
+        Ok((header, blocks, format))
     })
 }
 
@@ -343,7 +348,7 @@ pub(crate) fn read_stored_header(
     meta: &FileMeta,
     addr: u64,
 ) -> IoResult<StoredHeader> {
-    let (header, blocks) = read_header_chain(handle, meta, addr)?;
+    let (header, blocks, _) = read_header_chain(handle, meta, addr)?;
     let (format, nlink) = stored_link_count(handle, &header, addr)?;
     Ok(StoredHeader {
         header,
@@ -416,7 +421,7 @@ pub(crate) fn blocks_shared_message_rebuild(
     meta: &FileMeta,
     addr: u64,
 ) -> IoResult<Option<&'static str>> {
-    let (header, _) = read_header_chain(handle, meta, addr)?;
+    let (header, _, _) = read_header_chain(handle, meta, addr)?;
     let in_heap = |bytes: &[u8]| {
         SharedMessagePointer::decode(bytes, &meta.ctx)
             .is_ok_and(|p| p.location == SharedLocation::Sohm)
@@ -458,7 +463,7 @@ pub(crate) fn committed_datatype_address(
     meta: &FileMeta,
     addr: u64,
 ) -> IoResult<Option<u64>> {
-    let (header, _) = read_header_chain(handle, meta, addr)?;
+    let (header, _, _) = read_header_chain(handle, meta, addr)?;
     let Some(msg) = header.messages.iter().find(|m| m.msg_type == MSG_DATATYPE) else {
         return Ok(None);
     };
@@ -632,7 +637,7 @@ fn resolve_shared_body(
             let found = if ptr.oh_addr == self_addr {
                 pick(siblings)
             } else {
-                let target = read_object_header_at(handle, meta, ptr.oh_addr, depth + 1)?;
+                let (target, _) = read_object_header_at(handle, meta, ptr.oh_addr, depth + 1)?;
                 pick(&target.messages)
             };
             found.ok_or_else(|| {

@@ -1295,3 +1295,166 @@ fn a_group_reads_its_links_from_the_store_its_link_info_names() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// `H5O__attr_iterate_real` reads a version-2 header's attributes from the
+/// heap its attribute info names, when it names one, and from the attribute
+/// messages only otherwise.
+#[test]
+fn a_header_with_dense_attributes_reads_only_its_heap() {
+    let Some(interp) = python() else { return };
+    let dir = tmp_dir("attr_dense_store");
+    let path = dir.join("attr_dense_store.h5");
+    let addr: usize = py(
+        interp,
+        &format!(
+            "with h5py.File(r'{p}', 'w', libver='latest') as f:\n\
+             \x20   g = f.create_group('g')\n\
+             \x20   for i in range(9):\n\
+             \x20       g.attrs['a%d' % i] = i\n\
+             \x20   print(h5py.h5o.get_info(g.id).addr)",
+            p = path.display()
+        ),
+    )
+    .parse()
+    .unwrap();
+    // version 3, a scalar little-endian i32 named 'x' holding 7
+    let mut x = vec![3u8, 0, 2, 0, 12, 0, 4, 0, 0];
+    x.extend_from_slice(b"x\0");
+    x.extend_from_slice(&[0x10, 0x08, 0, 0, 4, 0, 0, 0, 0, 0, 32, 0]);
+    x.extend_from_slice(&[2, 0, 0, 0]);
+    x.extend_from_slice(&7i32.to_le_bytes());
+    let mut bytes = std::fs::read(&path).unwrap();
+    splice_v2(&mut bytes, addr, 0x0C, 0, &x);
+    std::fs::write(&path, &bytes).unwrap();
+    let h5py_view = || {
+        py(
+            interp,
+            &format!(
+                "with h5py.File(r'{}', 'r') as f:\n\
+                 \x20   print(sorted((k, int(v)) for k, v in f['g'].attrs.items()))",
+                path.display()
+            ),
+        )
+    };
+    let own: Vec<String> = (0..9).map(|i| format!("a{i}")).collect();
+    let listed = |extra: &[&str]| {
+        let mut want: Vec<(String, i64)> = (0..9).map(|i| (format!("a{i}"), i)).collect();
+        want.extend(extra.iter().map(|n| (n.to_string(), 1)));
+        want.sort();
+        let items: Vec<String> = want.iter().map(|(n, v)| format!("('{n}', {v})")).collect();
+        format!("[{}]", items.join(", "))
+    };
+    assert_eq!(h5py_view(), listed(&[]));
+    let check = |file: &H5File, extra: &[&str]| {
+        let g = file.root_group().group("g").unwrap();
+        let mut want = own.clone();
+        want.extend(extra.iter().map(|s| s.to_string()));
+        want.sort();
+        let mut names = g.attr_names().unwrap();
+        names.sort();
+        assert_eq!(names, want);
+        assert!(g.attr("x").is_err());
+    };
+    check(&H5File::open(&path).unwrap(), &[]);
+    {
+        let file = H5File::open_rw(&path).unwrap();
+        check(&file, &[]);
+        let g = file.root_group().group("g").unwrap();
+        g.set_attr_numeric("b", &1i32).unwrap();
+        file.close().unwrap();
+    }
+    check(&H5File::open(&path).unwrap(), &["b"]);
+    assert_eq!(h5py_view(), listed(&["b"]));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `H5O__attr_iterate_real` consults attribute info only in a version-2
+/// header: in version 1 the attributes are the attribute messages, whatever
+/// attribute info the header also holds, and the heap that message names is
+/// not this object's to free.
+#[test]
+fn a_version_1_header_never_reads_attribute_info() {
+    let Some(interp) = python() else { return };
+    let dir = tmp_dir("attr_v1_ainfo");
+    let path = dir.join("attr_v1_ainfo.h5");
+    py(
+        interp,
+        &format!(
+            "{SPLICE}\n\
+             path = r'{p}'\n\
+             with h5py.File(path, 'w') as f:\n\
+             \x20   g = f.create_group('g')\n\
+             \x20   g.attrs['keep'] = 1\n\
+             \x20   g.attrs['pad'] = np.zeros(16, 'i4')\n\
+             \x20   del g.attrs['pad']\n\
+             \x20   s = f.create_group('src', track_order=True)\n\
+             \x20   for i in range(9):\n\
+             \x20       s.attrs['s%d' % i] = i\n\
+             \x20   addr = h5py.h5o.get_info(s.id).addr\n\
+             b = open(path, 'rb').read()\n\
+             assert b[addr:addr + 4] == b'OHDR'\n\
+             fl = b[addr + 5]\n\
+             p = addr + 6 + (16 if fl & 0x20 else 0) + (4 if fl & 0x10 else 0)\n\
+             w = 1 << (fl & 3)\n\
+             end = p + w + int.from_bytes(b[p:p + w], 'little')\n\
+             p += w\n\
+             hs = 6 if fl & 4 else 4\n\
+             while b[p] != 0x15:\n\
+             \x20   p += hs + int.from_bytes(b[p + 1:p + 3], 'little')\n\
+             ainfo = b[p + hs:p + hs + int.from_bytes(b[p + 1:p + 3], 'little')]\n\
+             splice(path, 'g', 0x15, 0, ainfo)\n",
+            p = path.display()
+        ),
+    );
+    let h5py_view = || {
+        py(
+            interp,
+            &format!(
+                "with h5py.File(r'{}', 'r') as f:\n\
+                 \x20   print([sorted((k, int(v)) for k, v in f[n].attrs.items()) for n in ['g', 'src']])",
+                path.display()
+            ),
+        )
+    };
+    let src = |extra: &str| {
+        let mut items: Vec<String> = (0..9).map(|i| format!("('s{i}', {i})")).collect();
+        if !extra.is_empty() {
+            items.push(extra.to_string());
+        }
+        items.join(", ")
+    };
+    assert_eq!(h5py_view(), format!("[[('keep', 1)], [{}]]", src("")));
+    let check = |file: &H5File, g_want: &[&str], src_extra: &[&str]| {
+        let root = file.root_group();
+        let mut g = root.group("g").unwrap().attr_names().unwrap();
+        g.sort();
+        assert_eq!(g, g_want);
+        let mut s = root.group("src").unwrap().attr_names().unwrap();
+        s.sort();
+        let mut want: Vec<String> = (0..9).map(|i| format!("s{i}")).collect();
+        want.extend(src_extra.iter().map(|s| s.to_string()));
+        want.sort();
+        assert_eq!(s, want);
+    };
+    check(&H5File::open(&path).unwrap(), &["keep"], &[]);
+    {
+        let file = H5File::open_rw(&path).unwrap();
+        check(&file, &["keep"], &[]);
+        let root = file.root_group();
+        root.group("g")
+            .unwrap()
+            .set_attr_numeric("b", &1i32)
+            .unwrap();
+        root.group("src")
+            .unwrap()
+            .set_attr_numeric("t", &1i32)
+            .unwrap();
+        file.close().unwrap();
+    }
+    check(&H5File::open(&path).unwrap(), &["b", "keep"], &["t"]);
+    assert_eq!(
+        h5py_view(),
+        format!("[[('b', 1), ('keep', 1)], [{}]]", src("('t', 1)"))
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
