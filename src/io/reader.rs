@@ -2203,8 +2203,13 @@ fn built_names(m: &VirtualMapping, blockno: u64) -> IoResult<VirtualMapping> {
 /// selection's bounding box packed in a [`BoxTree`]
 /// (`H5D__virtual_build_tree`, H5Dvirtual.c). A selection with no box of the
 /// dataset's rank (`H5S_SEL_ALL`, `H5S_SEL_NONE`) is met by every read.
+///
+/// A plan is made for one extent, `dims`, and each mapping's virtual
+/// selection is resolved against it the first time a read meets it.
 struct VirtualPlan {
+    dims: Vec<u64>,
     mappings: Vec<VirtualMapping>,
+    resolved: Vec<std::sync::OnceLock<Result<ResolvedSelection, String>>>,
     tree: BoxTree,
     unboxed: Vec<usize>,
 }
@@ -2213,8 +2218,9 @@ impl VirtualPlan {
     fn new(
         list: &VirtualMappingList,
         resolution: &[MappingResolution],
-        rank: usize,
+        dims: &[u64],
     ) -> IoResult<Self> {
+        let rank = dims.len();
         let mappings = concrete_virtual_mappings(list, resolution)?;
         let (mut boxed, mut unboxed) = (Vec::new(), Vec::new());
         for (i, m) in mappings.iter().enumerate() {
@@ -2224,6 +2230,8 @@ impl VirtualPlan {
             }
         }
         Ok(Self {
+            dims: dims.to_vec(),
+            resolved: mappings.iter().map(|_| Default::default()).collect(),
             tree: BoxTree::new(rank, boxed),
             mappings,
             unboxed,
@@ -2233,12 +2241,24 @@ impl VirtualPlan {
     /// The mappings whose virtual selection's bounding box meets the
     /// non-empty region `[starts, starts + counts)`, in mapping order, which
     /// is the order a later mapping overwrites an earlier one in.
-    fn meeting(&self, starts: &[u64], counts: &[u64]) -> impl Iterator<Item = &VirtualMapping> {
+    fn meeting(&self, starts: &[u64], counts: &[u64]) -> impl Iterator<Item = usize> {
         let hi: Vec<u64> = starts.iter().zip(counts).map(|(s, c)| s + c - 1).collect();
         let mut hits = self.unboxed.clone();
         self.tree.search(starts, &hi, &mut hits);
         hits.sort_unstable();
-        hits.into_iter().map(|i| &self.mappings[i])
+        hits.into_iter()
+    }
+
+    fn virtual_selection(&self, i: usize) -> Result<&ResolvedSelection, &str> {
+        self.resolved[i]
+            .get_or_init(|| {
+                self.mappings[i]
+                    .virtual_selection
+                    .resolve(&self.dims)
+                    .map_err(|e| e.to_string())
+            })
+            .as_ref()
+            .map_err(String::as_str)
     }
 }
 
@@ -6424,12 +6444,10 @@ impl Hdf5Reader {
         // resolution makes it, so the walk below only ever sees bounded
         // selections.
         let plan = match &view.resolved {
-            Some((_, resolution)) => {
-                std::sync::Arc::new(VirtualPlan::new(list, resolution, dims.len())?)
-            }
+            Some((_, resolution)) => std::sync::Arc::new(VirtualPlan::new(list, resolution, dims)?),
             None => self.datasets.virtual_plan(pos, || {
                 let resolution = info.virtual_resolution.as_deref().unwrap_or_default();
-                VirtualPlan::new(list, resolution, dims.len())
+                VirtualPlan::new(list, resolution, dims)
             })?,
         };
         // The same properties the extent resolved under reach every source
@@ -6440,14 +6458,15 @@ impl Hdf5Reader {
         // Consecutive mappings mostly name one file, and finding it is a
         // lock, a cache probe and a handle lookup per mapping.
         let mut last_file: Option<(&str, Option<&Hdf5Reader>)> = None;
-        for mapping in plan.meeting(starts, counts) {
-            let virtual_sel = mapping.virtual_selection.resolve(dims).map_err(|e| {
+        for i in plan.meeting(starts, counts) {
+            let mapping = &plan.mappings[i];
+            let virtual_sel = plan.virtual_selection(i).map_err(|e| {
                 crate::io::IoError::InvalidState(format!(
                     "dataset {name:?}: virtual mapping's virtual selection is not \
                      supported: {e}"
                 ))
             })?;
-            let placements = place_in_region(&virtual_sel, dims, starts, counts)?;
+            let placements = place_in_region(virtual_sel, dims, starts, counts)?;
             if placements.is_empty() {
                 continue;
             }
