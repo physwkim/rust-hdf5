@@ -1975,7 +1975,6 @@ fn carried_messages(
     format: ObjectFormat,
     rebuilt: &[u8],
 ) -> Result<Vec<ObjectHeaderMessage>, String> {
-    use crate::format::messages::shared::MSG_FLAG_SHARED;
     use crate::format::messages::{
         MSG_ATTRIBUTE, MSG_ATTR_INFO, MSG_MOD_TIME, MSG_MOD_TIME_OLD, MSG_NULL,
         MSG_OBJ_HEADER_CONTINUATION, MSG_OBJ_REF_COUNT,
@@ -1995,7 +1994,7 @@ fn carried_messages(
         {
             continue;
         }
-        if m.flags & MSG_FLAG_SHARED != 0 {
+        if m.stored_shared() {
             return Err(format!(
                 "its message of type {t:#04x} past the first is a shared-message reference, \
                  which a rewrite cannot carry"
@@ -3100,7 +3099,6 @@ impl<'a> ReopenWalk<'a> {
         use crate::format::messages::dataspace::DataspaceMessage;
         use crate::format::messages::link::{CharacterSet, LinkMessage};
         use crate::format::messages::link_info::LinkInfoMessage;
-        use crate::format::messages::shared::MSG_FLAG_SHARED;
         use crate::format::messages::{
             MSG_ATTRIBUTE, MSG_DATASPACE, MSG_DATATYPE, MSG_DATA_LAYOUT, MSG_EXTERNAL_FILE_LIST,
             MSG_FILL_VALUE, MSG_FILTER_PIPELINE, MSG_GROUP_INFO, MSG_LINK, MSG_LINK_INFO,
@@ -3191,7 +3189,7 @@ impl<'a> ReopenWalk<'a> {
             // reference's version byte reads as a version and a class of its
             // own — so the guard is the only thing between a shared datatype
             // and a rewrite that invents a type for it.
-            if consumed && msg.flags & MSG_FLAG_SHARED != 0 {
+            if consumed && msg.stored_shared() {
                 return Ok(ObjectPlan::preserve(format!(
                     "its message of type {:#04x} is a shared-message reference, which this \
                      writer does not resolve",
@@ -3401,7 +3399,7 @@ impl<'a> ReopenWalk<'a> {
                 };
                 let decoded = match fill {
                     Some(fv) => fv,
-                    None if old_fill.is_some_and(|m| m.flags & MSG_FLAG_SHARED != 0) => {
+                    None if old_fill.is_some_and(|m| m.stored_shared()) => {
                         return Ok(ObjectPlan::preserve(
                             "its old fill value message is a shared-message reference, which \
                              this writer does not resolve",

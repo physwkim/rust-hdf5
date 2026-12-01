@@ -780,27 +780,14 @@ def msg_flags(path, name, t):
     return out
 "#;
 
-/// libhdf5 checks each message's flags as it loads a header
-/// (`H5O__chunk_deserialize`), and a file open for writing adds the rules for
-/// a message it does not know. Each case is read, read in a file open for
-/// writing, and given an attribute, by the crate and by libhdf5.
-#[test]
-fn a_header_loads_by_libhdf5s_message_flag_rules() {
-    let Some(interp) = python() else { return };
-    let dir = tmp_dir("flags");
-    let unknown_v1 = [
-        0x00, 0x01, 0x06, 0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x38, 0x40, 0x80, 0x90,
-    ];
-    let mut cases: Vec<(u8, u16, u8)> = unknown_v1.iter().map(|&fl| (1, 0x7f, fl)).collect();
-    cases.extend([0x08, 0x10, 0x80].map(|fl| (1, 0x09, fl)));
-    cases.push((1, 0x103, 0x80));
-    cases.extend([0x06, 0x08, 0x10, 0x20, 0x30, 0x40, 0x80].map(|fl| (1, 0x0d, fl)));
-    cases.extend([0x06, 0x08, 0x10, 0x80].map(|fl| (2, 0x7f, fl)));
-    cases.push((2, 0x0d, 0x40));
-
+/// Each `(header version, message type, flags)` case spliced into a dataset
+/// `d` of its own file, then read, read in a file open for writing, and given
+/// an attribute, by the crate and by libhdf5: the crate's line and libhdf5's
+/// for each case, each followed by what libhdf5 reads back after the attribute.
+fn flag_cases(interp: &str, dir: &std::path::Path, cases: &[(u8, u16, u8)]) -> Vec<[String; 2]> {
     let base = |&(v, t, fl): &(u8, u16, u8)| dir.join(format!("c{v}_{t:x}_{fl:x}.h5"));
     let mut make = String::from(SPLICE);
-    for case @ &(v, t, fl) in &cases {
+    for case @ &(v, t, fl) in cases {
         let body = if t == 0x0d { "b'note'" } else { "b'carried!'" };
         make += &format!(
             "\nwith h5py.File(r'{p}', 'w'{libver}) as f:\n\
@@ -852,8 +839,11 @@ fn a_header_loads_by_libhdf5s_message_flag_rules() {
         def after(p, t):\n\
         \x20   with h5py.File(p, 'r') as f:\n\
         \x20       a, data = int(f['d'].attrs['a']), f['d'][...].tolist()\n\
-        \x20   return f'{msg_flags(p, \"d\", t)} {a} {data}'\n";
-    for case @ &(v, t, fl) in &cases {
+        \x20       note = f['/'].id.get_comment(b'd')\n\
+        \x20   return f'{msg_flags(p, \"d\", t)} {a} {data} {note}'\n\
+        def show(p, t):\n\
+        \x20   return after(p, t) if attempt(lambda: after(p, t)) == 'ok' else '-'\n";
+    for case @ &(v, t, fl) in cases {
         let at = |copy: &str| base(case).with_extension(copy);
         let r = outcome((|| -> Step {
             H5File::open(at("r"))?.dataset("d")?.read_raw::<i32>()?;
@@ -876,8 +866,8 @@ fn a_header_loads_by_libhdf5s_message_flag_rules() {
         check += &format!(
             "print(f'v{v} {t:#x} {fl:#04x}: ' + ' '.join(attempt(fn) for fn in (\n\
              \x20   lambda: read(r'{lr}', 'r'), lambda: read(r'{lrw}', 'r+'), lambda: modify(r'{lm}'))))\n\
-             print(after(r'{lm}', {t}) if attempt(lambda: after(r'{lm}', {t})) == 'ok' else '-')\n\
-             print(after(r'{m}', {t}) if {ok} else '-')\n",
+             print(show(r'{lm}', {t}))\n\
+             print(show(r'{m}', {t}) if {ok} else '-')\n",
             lr = at("lib_r").display(),
             lrw = at("lib_rw").display(),
             lm = at("lib_mod").display(),
@@ -887,11 +877,61 @@ fn a_header_loads_by_libhdf5s_message_flag_rules() {
     }
     let out = py(interp, &check);
     let lines: Vec<&str> = out.lines().collect();
-    let mut theirs = Vec::new();
-    for (i, line) in ours.iter_mut().enumerate() {
-        theirs.push(format!("{}\n{}", lines[3 * i], lines[3 * i + 1]));
-        *line = format!("{line}\n{}", lines[3 * i + 2]);
-    }
+    ours.into_iter()
+        .enumerate()
+        .map(|(i, line)| {
+            [
+                format!("{line}\n{}", lines[3 * i + 2]),
+                format!("{}\n{}", lines[3 * i], lines[3 * i + 1]),
+            ]
+        })
+        .collect()
+}
+
+/// libhdf5 checks each message's flags as it loads a header
+/// (`H5O__chunk_deserialize`), and a file open for writing adds the rules for
+/// a message it does not know.
+#[test]
+fn a_header_loads_by_libhdf5s_message_flag_rules() {
+    let Some(interp) = python() else { return };
+    let dir = tmp_dir("flags");
+    let unknown_v1 = [
+        0x00, 0x01, 0x06, 0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x38, 0x40, 0x80, 0x90,
+    ];
+    let mut cases: Vec<(u8, u16, u8)> = unknown_v1.iter().map(|&fl| (1, 0x7f, fl)).collect();
+    cases.extend([0x08, 0x10, 0x80].map(|fl| (1, 0x09, fl)));
+    cases.push((1, 0x103, 0x80));
+    cases.extend([0x06, 0x08, 0x10, 0x20, 0x30, 0x40, 0x80].map(|fl| (1, 0x0d, fl)));
+    cases.extend([0x06, 0x08, 0x10, 0x80].map(|fl| (2, 0x7f, fl)));
+    cases.push((2, 0x0d, 0x40));
+    let (ours, theirs): (Vec<_>, Vec<_>) = flag_cases(interp, &dir, &cases)
+        .into_iter()
+        .map(|[o, t]| (o, t))
+        .unzip();
     assert_eq!(ours, theirs);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A message's body is a pointer only in a class libhdf5 can share
+/// (`H5O_msg_is_shared`); an unknown message or an unsharable class flagged
+/// shared holds its body. libhdf5 2.0 refuses the second at load, and the
+/// crate keeps 1.14.6's reading.
+#[test]
+fn only_a_sharable_class_flagged_shared_holds_a_pointer() {
+    let Some(interp) = python() else { return };
+    let dir = tmp_dir("shared_flag");
+    let cases = [(1, 0x7f, 0x02), (2, 0x7f, 0x02), (1, 0x0d, 0x02)];
+    let v2 = py(
+        interp,
+        "print(h5py.version.hdf5_version_tuple >= (2, 0, 0))",
+    ) == "True";
+    for (&case, [ours, theirs]) in cases.iter().zip(flag_cases(interp, &dir, &cases)) {
+        if v2 && case.1 == 0x0d {
+            assert_eq!(theirs, "v1 0xd 0x02: ERR ERR ERR\n-");
+            assert_eq!(ours, "v1 0xd 0x02: ok ok ok\n-");
+        } else {
+            assert_eq!(ours, theirs);
+        }
+    }
     std::fs::remove_dir_all(&dir).ok();
 }

@@ -30,7 +30,7 @@ use crate::format::messages::filter::{self, FilterPipeline};
 use crate::format::messages::link::LinkMessage;
 use crate::format::messages::link::LinkTarget;
 use crate::format::messages::link_info::LinkInfoMessage;
-use crate::format::messages::shared::{MessageStorage, MSG_FLAG_SHARED};
+use crate::format::messages::shared::MessageStorage;
 use crate::format::messages::superblock_ext::{
     BtreeKMessage, DriverInfoMessage, FileSpaceInfoMessage, SharedMessageTableMessage,
 };
@@ -4472,7 +4472,7 @@ impl Hdf5Reader {
             // this crate does not follow is named here instead. A datatype
             // reference is followed; an attribute reference is skipped, since
             // an attribute never blocks the dataset it hangs on.
-            let shared = msg.flags & MSG_FLAG_SHARED != 0;
+            let shared = msg.stored_shared();
             if shared && !matches!(msg.msg_type, MSG_DATATYPE | MSG_ATTRIBUTE) {
                 block(format!(
                     "its message of type {:#04x} is a shared-message reference, which this \

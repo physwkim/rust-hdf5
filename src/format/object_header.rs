@@ -87,6 +87,15 @@ pub struct ObjectHeaderMessage {
     pub data: Vec<u8>,
 }
 
+impl ObjectHeaderMessage {
+    /// Whether the body is a pointer to the message (`H5O_msg_is_shared`):
+    /// only a sharable class's decode follows the shared flag.
+    pub(crate) fn stored_shared(&self) -> bool {
+        self.flags & crate::format::messages::MSG_FLAG_SHARED != 0
+            && sharable_message(u16::from(self.msg_type))
+    }
+}
+
 /// The four times a version-2 object header stores, in the order
 /// `H5O__cache_serialize` writes them: seconds since the epoch, as `H5_now`
 /// produces them.

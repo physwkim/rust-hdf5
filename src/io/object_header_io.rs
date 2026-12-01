@@ -113,7 +113,7 @@ pub(crate) fn read_header_message_storage(
     let (header, _) = read_header_chain(handle, meta, addr)?;
     let mut out = Vec::new();
     for msg in &header.messages {
-        let storage = if msg.flags & MSG_FLAG_SHARED != 0 {
+        let storage = if msg.stored_shared() {
             MessageStorage::Shared(SharedMessagePointer::decode(&msg.data, &meta.ctx)?.location)
         } else if msg.flags & MSG_FLAG_SHAREABLE != 0 {
             MessageStorage::Shareable
@@ -422,7 +422,7 @@ pub(crate) fn blocks_shared_message_rebuild(
             .is_ok_and(|p| p.location == SharedLocation::Sohm)
     };
     for msg in &header.messages {
-        if msg.flags & MSG_FLAG_SHARED != 0 && in_heap(&msg.data) {
+        if msg.stored_shared() && in_heap(&msg.data) {
             return Ok(Some("holds a shared object header message"));
         }
         if msg.msg_type == MSG_ATTRIBUTE
@@ -462,7 +462,7 @@ pub(crate) fn committed_datatype_address(
     let Some(msg) = header.messages.iter().find(|m| m.msg_type == MSG_DATATYPE) else {
         return Ok(None);
     };
-    if msg.flags & MSG_FLAG_SHARED == 0 {
+    if !msg.stored_shared() {
         return Ok(None);
     }
     let ptr = SharedMessagePointer::decode(&msg.data, &meta.ctx)?;
@@ -524,7 +524,7 @@ fn resolve_shared_messages(
     let mut resolved: Vec<(usize, Vec<u8>)> = Vec::new();
     for i in header.read_positions() {
         let msg = &header.messages[i];
-        if msg.flags & MSG_FLAG_SHARED == 0 {
+        if !msg.stored_shared() {
             continue;
         }
         let body = resolve_shared_body(
@@ -626,7 +626,7 @@ fn resolve_shared_body(
         SharedLocation::Committed => {
             let pick = |msgs: &[ObjectHeaderMessage]| {
                 msgs.iter()
-                    .find(|m| m.msg_type == msg_type && m.flags & MSG_FLAG_SHARED == 0)
+                    .find(|m| m.msg_type == msg_type && !m.stored_shared())
                     .map(|m| m.data.clone())
             };
             let found = if ptr.oh_addr == self_addr {
@@ -844,7 +844,7 @@ pub(crate) fn read_datatype_message(
     meta: &FileMeta,
     msg: &ObjectHeaderMessage,
 ) -> IoResult<DatatypeMessage> {
-    if msg.flags & MSG_FLAG_SHARED != 0 {
+    if msg.stored_shared() {
         // Not reachable through `read_object_header_full`; a caller that
         // assembled the message some other way gets told, not mis-decoded.
         let body = resolve_shared_body(handle, meta, msg.msg_type, &msg.data, &[], UNDEF_ADDR, 0)?;
