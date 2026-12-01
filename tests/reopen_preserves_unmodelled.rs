@@ -444,6 +444,70 @@ fn a_chunk_index_that_does_not_read_back_keeps_its_chunks_through_a_reopen() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A virtual dataset whose mapping list does not decode is kept by its bytes:
+/// rewritten from what did decode, it would name no sources at all.
+#[test]
+fn a_mapping_list_that_does_not_read_back_keeps_its_virtual_dataset_through_a_reopen() {
+    let Some(py) = python() else { return };
+    let dir = tmp_dir("bad_mapping_list");
+    let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
+
+    py_run(
+        py,
+        &orig,
+        &work,
+        "with h5py.File(ORIG, 'w', libver='latest') as f:\n\
+         \x20   f['plain'] = np.arange(4, dtype='<i4')\n\
+         \x20   lay = h5py.VirtualLayout(shape=(4,), dtype='<i4')\n\
+         \x20   lay[:] = h5py.VirtualSource('.', 'plain', shape=(4,))\n\
+         \x20   f.create_virtual_dataset('v', lay, fillvalue=-1)\n",
+    );
+    // The collection header and the object's own take 32 bytes; this is the
+    // top byte of the list's entry count.
+    corrupt_block(&orig, b"GCOL", 40);
+    std::fs::copy(&orig, &work).unwrap();
+
+    let file = rust_hdf5::H5File::open_rw(&work).expect("the rest of the file still opens");
+    let why = match file.dataset_writer("v") {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("the writer must not hand out a dataset whose mappings it could not read"),
+    };
+    assert!(
+        why.contains("'v'") && why.contains("mapping list"),
+        "the writer must say which object it kept and why: {why}"
+    );
+    file.new_dataset::<i32>()
+        .shape([2])
+        .create("added")
+        .expect("create")
+        .write_raw(&[7i32, 8])
+        .expect("write");
+    file.close().expect("close");
+
+    py_run(
+        py,
+        &orig,
+        &work,
+        // Opening `v` loads its mapping list, so libhdf5 cannot open it
+        // either: its header is found through the link instead.
+        "def header(path):\n\
+         \x20   with h5py.File(path, 'r') as f:\n\
+         \x20       addr = f.id.links.get_info(b'v').u\n\
+         \x20   data = open(path, 'rb').read()\n\
+         \x20   flags = data[addr + 5]\n\
+         \x20   p = addr + 6 + (16 if flags & 0x20 else 0) + (4 if flags & 0x10 else 0)\n\
+         \x20   n = 1 << (flags & 3)\n\
+         \x20   return addr, data[addr:p + n + int.from_bytes(data[p:p + n], 'little') + 4]\n\
+         with h5py.File(WORK, 'r') as f:\n\
+         \x20   assert sorted(f.keys()) == ['added', 'plain', 'v'], sorted(f.keys())\n\
+         \x20   assert list(f['plain'][...]) == [0, 1, 2, 3]\n\
+         \x20   assert list(f['added'][...]) == [7, 8]\n\
+         assert header(ORIG) == header(WORK), 'v moved or rewritten'\n",
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Rewrite every 4-byte float datatype message in `path` as a version-3
 /// `H5T_ORDER_VAX` float — a real libhdf5 byte order this crate names rather
 /// than decodes, and the only way to get an unmodelled object into a fixture,

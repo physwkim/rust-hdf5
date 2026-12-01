@@ -4581,7 +4581,7 @@ impl Hdf5Reader {
     /// here must not fall back to silently treating the dataset as having
     /// no data: a `Virtual` layout carries no data address of its own, so a
     /// dropped mapping list would read back as all-fill with no error.
-    fn resolve_virtual_mappings(
+    pub(crate) fn resolve_virtual_mappings(
         handle: &FileHandle,
         ctx: &FormatContext,
         heap_address: u64,

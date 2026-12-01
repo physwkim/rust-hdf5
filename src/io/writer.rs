@@ -1389,12 +1389,12 @@ impl DatasetInfo {
         } else if let Some(ref image) = self.compact {
             DataLayoutMessage::compact(image.clone())
         } else if let Some(ref virt) = self.virtual_storage {
-            // Version 4 always: the virtual layout class did not exist before
-            // it, so the default virtual layout is created at version 4 and
-            // `H5Pset_virtual` raises any lower one to it (H5Pdcpl.c),
-            // whatever the file's library-version bounds say — which is why a
-            // v0-superblock file can still hold one.
-            DataLayoutMessage::virtual_layout(4, virt.heap_addr, virt.heap_index)
+            // Created at version 4: the virtual layout class did not exist
+            // before it, so `H5Pset_virtual` raises any lower one to it
+            // (H5Pdcpl.c), whatever the file's library-version bounds say —
+            // which is why a v0-superblock file can still hold one. A
+            // reopened one keeps the version it was read at.
+            DataLayoutMessage::virtual_layout(self.layout_version, virt.heap_addr, virt.heap_index)
         } else {
             DataLayoutMessage::contiguous(self.data_addr, self.data_size)
         }
@@ -3144,18 +3144,6 @@ impl<'a> ReopenWalk<'a> {
         }
 
         match (datatype, dataspace, layout) {
-            // A layout `rebuild_dataset` has no arm for leaves the registry
-            // entry with an undefined data address, and the close then rewrites
-            // the header as a contiguous, unallocated dataset — every element
-            // gone, silently. Only the layouts that rebuild are modelled; the
-            // rest keep their bytes, as an undecodable message already does.
-            // The virtual layout is this.
-            (Some(_), Some(_), Some(layout)) if !layout_rebuilds(&layout) => {
-                Ok(ObjectPlan::preserve(format!(
-                    "its data layout is {}, which this writer reads but does not build",
-                    layout.describe()
-                )))
-            }
             (Some(datatype), Some((dataspace, dataspace_version)), Some(layout)) => {
                 // Asked of the raw chain, not of `header`: the read above has
                 // already put the named type's message in place of the pointer.
@@ -3392,16 +3380,13 @@ fn rebuild_dataset(
             // version-4 gate, and re-encoding it any higher would name an
             // index the message cannot carry.
             DataLayoutMessage::ChunkedV3 { .. } => LAYOUT_VERSION_DEFAULT,
+            DataLayoutMessage::Virtual { version, .. } => *version,
             _ => 4,
         },
         times,
     };
 
     // Reconstruct storage-specific metadata
-    debug_assert!(
-        layout_rebuilds(&dl),
-        "ReopenWalk::plan must preserve a layout this has no arm for"
-    );
     match &dl {
         DataLayoutMessage::Contiguous { address, size } => {
             info.data_addr = *address;
@@ -3796,9 +3781,29 @@ fn rebuild_dataset(
                 });
             }
         }
-        // Unreachable by `layout_rebuilds`, which is the gate
-        // `ReopenWalk::plan` consults before it ever calls this.
-        _ => {}
+        DataLayoutMessage::Virtual {
+            heap_address,
+            heap_index,
+            ..
+        } => {
+            let mappings = if *heap_index == 0 {
+                Vec::new()
+            } else {
+                Hdf5Reader::resolve_virtual_mappings(
+                    handle,
+                    ctx,
+                    *heap_address,
+                    *heap_index,
+                    &info.name,
+                )?
+                .mappings
+            };
+            info.virtual_storage = Some(VirtualStorage {
+                heap_addr: *heap_address,
+                heap_index: *heap_index,
+                mappings,
+            });
+        }
     }
 
     Ok(info)
@@ -3924,22 +3929,6 @@ fn source_dir_of(path: &Path) -> IoResult<PathBuf> {
         .parent()
         .map(Path::to_path_buf)
         .unwrap_or_default())
-}
-
-/// Whether [`rebuild_dataset`] has an arm that reconstructs this layout.
-///
-/// The single list: `ReopenWalk::plan` preserves an object whose layout this
-/// says no to, so a layout added to one side and not the other cannot happen.
-/// Keeping two lists is what would rewrite a modelled dataset as unallocated
-/// contiguous storage, or preserve one the writer can now build.
-fn layout_rebuilds(layout: &DataLayoutMessage) -> bool {
-    matches!(
-        layout,
-        DataLayoutMessage::Contiguous { .. }
-            | DataLayoutMessage::Compact { .. }
-            | DataLayoutMessage::ChunkedV3 { .. }
-            | DataLayoutMessage::ChunkedV4 { .. }
-    )
 }
 
 /// Encode an Object Reference Count message (type 0x16) body: a version
@@ -6535,6 +6524,10 @@ impl Hdf5Writer {
                 CollectedObject::Dataset(parts) => *parts,
             };
             let dense_attrs = parts.dense.attrs.clone();
+            let what = match parts.layout {
+                DataLayoutMessage::Virtual { .. } => "mapping list",
+                _ => "chunk index",
+            };
             match rebuild_dataset(&mut handle, &meta, file_size, name.clone(), obj_addr, parts) {
                 Ok(info) => {
                     if let Some(ainfo) = dense_attrs {
@@ -6544,17 +6537,17 @@ impl Hdf5Writer {
                 }
                 // Kept by its bytes for the same reason a header this walk
                 // could not decode is: the rewrite would otherwise emit an
-                // object whose chunk index no longer names its chunks.
+                // object whose index or mapping list no longer names its data.
                 Err(e) => {
-                    let why = format!("this writer could not rebuild its chunk index: {e}");
+                    let why = format!("this writer could not rebuild its {what}: {e}");
                     unrebuilt.insert(obj_addr, why.clone());
                     preserved.push(PreservedEntry {
                         path: name,
                         class: crate::io::reader::LinkClass::Hard,
                         encoded,
                         reason: Some(why),
-                        // A dataset whose chunk index would not rebuild: the
-                        // walk classified it, and it is not a datatype.
+                        // A dataset whose storage would not rebuild: the walk
+                        // classified it, and it is not a datatype.
                         kind: PreservedKind::Unclassified,
                     });
                 }
@@ -7724,6 +7717,7 @@ impl Hdf5Writer {
             let mapping_list = m
                 .virtual_storage
                 .take()
+                .filter(|v| v.heap_index != 0)
                 .and_then(|v| u16::try_from(v.heap_index).ok().map(|i| (v.heap_addr, i)));
             let attrs = std::mem::take(&mut m.attributes);
             m.obj_header_written_addr = None;
