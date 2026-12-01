@@ -1,0 +1,171 @@
+//! A chunk write skips an optional filter that fails and records the skip in
+//! the chunk's filter mask, as `H5Z_pipeline` (H5Z.c) does; a mandatory one
+//! that fails fails the write. Filter 32013 is registered nowhere, so it
+//! fails on every chunk; fletcher32 after it still runs.
+
+use rust_hdf5::format::messages::filter::{
+    Filter, FilterPipeline, FILTER_FLETCHER32, FLAG_MANDATORY, FLAG_OPTIONAL,
+};
+use rust_hdf5::{ChunkIndex, H5File, LibverBound};
+
+fn tmp(name: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "rust_hdf5_optional_filter_{}_{}.h5",
+        name,
+        std::process::id()
+    ))
+}
+
+fn pipeline(unknown_flags: u16) -> FilterPipeline {
+    FilterPipeline {
+        filters: vec![
+            Filter {
+                id: 32013,
+                flags: unknown_flags,
+                cd_values: vec![],
+            },
+            Filter {
+                id: FILTER_FLETCHER32,
+                flags: FLAG_MANDATORY,
+                cd_values: vec![],
+            },
+        ],
+    }
+}
+
+struct Case {
+    name: &'static str,
+    kind: ChunkIndex,
+    libver: LibverBound,
+    shape: &'static [usize],
+    chunk: &'static [usize],
+    max: &'static [Option<usize>],
+    grid: &'static [&'static [usize]],
+}
+
+const CASES: [Case; 5] = [
+    Case {
+        name: "ea",
+        kind: ChunkIndex::ExtensibleArray,
+        libver: LibverBound::V114,
+        shape: &[16],
+        chunk: &[8],
+        max: &[None],
+        grid: &[&[0], &[1]],
+    },
+    Case {
+        name: "fa",
+        kind: ChunkIndex::FixedArray,
+        libver: LibverBound::V114,
+        shape: &[16],
+        chunk: &[8],
+        max: &[Some(16)],
+        grid: &[&[0], &[1]],
+    },
+    Case {
+        name: "bt2",
+        kind: ChunkIndex::BtreeV2,
+        libver: LibverBound::V114,
+        shape: &[4, 4],
+        chunk: &[2, 4],
+        max: &[None, None],
+        grid: &[&[0, 0], &[1, 0]],
+    },
+    Case {
+        name: "v1",
+        kind: ChunkIndex::BtreeV1,
+        libver: LibverBound::V18,
+        shape: &[16],
+        chunk: &[8],
+        max: &[Some(16)],
+        grid: &[&[0], &[1]],
+    },
+    Case {
+        name: "single",
+        kind: ChunkIndex::SingleChunk,
+        libver: LibverBound::V114,
+        shape: &[16],
+        chunk: &[16],
+        max: &[Some(16)],
+        grid: &[&[0]],
+    },
+];
+
+#[test]
+fn a_failing_optional_filter_is_skipped_on_every_chunk_index() {
+    for case in &CASES {
+        let path = tmp(case.name);
+        let mut values: Vec<i32> = (0..16).collect();
+        {
+            let file = H5File::options().libver(case.libver).create(&path).unwrap();
+            let ds = file
+                .new_dataset::<i32>()
+                .shape(case.shape)
+                .chunk(case.chunk)
+                .max_shape(case.max)
+                .filter_pipeline(pipeline(FLAG_OPTIONAL))
+                .create("d")
+                .unwrap();
+            assert_eq!(ds.chunk_index().unwrap(), Some(case.kind), "{}", case.name);
+            ds.write_raw(&values).unwrap();
+            let start = vec![0; case.shape.len()];
+            let mut count = vec![1; case.shape.len()];
+            count[case.shape.len() - 1] = 2;
+            ds.write_slice(&start, &count, &[-1i32, -2]).unwrap();
+            file.close().unwrap();
+        }
+        values[..2].copy_from_slice(&[-1, -2]);
+        let file = H5File::open(&path).unwrap();
+        let ds = file.dataset("d").unwrap();
+        assert_eq!(ds.read_raw::<i32>().unwrap(), values, "{}", case.name);
+        let chunk_bytes = 4 * case.chunk.iter().product::<usize>();
+        for coords in case.grid {
+            let (raw, mask) = ds.read_chunk_raw_at(coords).unwrap();
+            assert_eq!(mask, 1, "{} chunk {coords:?}", case.name);
+            assert_eq!(raw.len(), chunk_bytes + 4, "{} chunk {coords:?}", case.name);
+        }
+        drop(file);
+        std::fs::remove_file(&path).ok();
+    }
+}
+
+/// The fill chunks early allocation stores go through the same pipeline.
+#[test]
+fn early_allocated_chunks_record_the_skipped_filter() {
+    let path = tmp("early");
+    {
+        let file = H5File::create(&path).unwrap();
+        file.new_dataset::<i32>()
+            .shape([16])
+            .chunk(&[8])
+            .filter_pipeline(pipeline(FLAG_OPTIONAL))
+            .early_allocation()
+            .create("d")
+            .unwrap();
+        file.close().unwrap();
+    }
+    let file = H5File::open(&path).unwrap();
+    let ds = file.dataset("d").unwrap();
+    assert_eq!(ds.read_raw::<i32>().unwrap(), [0; 16]);
+    for c in 0..2 {
+        assert_eq!(ds.read_chunk_raw_at(&[c]).unwrap().1, 1, "chunk {c}");
+    }
+    drop(file);
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
+fn a_failing_mandatory_filter_fails_the_write() {
+    let path = tmp("mandatory");
+    let file = H5File::create(&path).unwrap();
+    let written = file
+        .new_dataset::<i32>()
+        .shape([16])
+        .chunk(&[8])
+        .filter_pipeline(pipeline(FLAG_MANDATORY))
+        .create("d")
+        .and_then(|ds| ds.write_raw(&[0i32; 16]));
+    assert!(written.is_err());
+    drop(file);
+    std::fs::remove_file(&path).ok();
+}

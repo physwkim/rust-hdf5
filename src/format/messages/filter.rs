@@ -1619,19 +1619,14 @@ mod fletcher_simd {
     }
 }
 
-/// Compress multiple chunks in parallel using rayon.
-///
-/// Each chunk is independently compressed through the filter pipeline. A
-/// compression failure on any chunk is propagated (the whole call returns
-/// `Err`), never silently substituted with the raw bytes: a caller that then
-/// records the chunk under `filter_mask = 0` would claim the pipeline ran when
-/// it did not, so the reader would try to reverse-filter raw data and corrupt
-/// it. Serial writes (`apply_filters`) propagate the same way.
+/// [`apply_filters_masked`] over several chunks in parallel using rayon,
+/// each chunk with its own filter mask. A mandatory filter failing on any
+/// chunk fails the whole call.
 #[cfg(feature = "parallel")]
 pub fn apply_filters_parallel(
     pipeline: &FilterPipeline,
     chunks: &[&[u8]],
-) -> FormatResult<Vec<Vec<u8>>> {
+) -> FormatResult<Vec<(Vec<u8>, u32)>> {
     use rayon::prelude::*;
     // Run on rust-hdf5's private half-cores pool, not rayon's global pool; fall
     // back to serial if the pool could not be built.
@@ -1639,12 +1634,12 @@ pub fn apply_filters_parallel(
         Some(pool) => pool.install(|| {
             chunks
                 .par_iter()
-                .map(|chunk| apply_filters(pipeline, chunk))
+                .map(|chunk| apply_filters_masked(pipeline, chunk))
                 .collect()
         }),
         None => chunks
             .iter()
-            .map(|chunk| apply_filters(pipeline, chunk))
+            .map(|chunk| apply_filters_masked(pipeline, chunk))
             .collect(),
     }
 }
@@ -2969,8 +2964,7 @@ impl BloscCodecs {
 ///
 /// The destination has room for the header past the input, so input that
 /// does not compress comes out as a MEMCPYED frame. The C filter offers only
-/// `nbytes` and fails such a chunk instead, for libhdf5 to store unfiltered;
-/// this crate's writers have no optional-filter skip to fall back on.
+/// `nbytes` and fails such a chunk instead, for libhdf5 to store unfiltered.
 #[cfg(feature = "blosc")]
 fn blosc_compress(data: &[u8], filter: &Filter) -> FormatResult<Vec<u8>> {
     let mut out = vec![0u8; data.len() + BLOSC_MAX_OVERHEAD];
@@ -4260,8 +4254,12 @@ mod tests {
             .collect();
 
         let borrowed: Vec<&[u8]> = chunks.iter().map(|c| c.as_slice()).collect();
-        let compressed = apply_filters_parallel(&pipeline, &borrowed).unwrap();
-        assert_eq!(compressed.len(), 8);
+        let (compressed, masks): (Vec<Vec<u8>>, Vec<u32>) =
+            apply_filters_parallel(&pipeline, &borrowed)
+                .unwrap()
+                .into_iter()
+                .unzip();
+        assert_eq!(masks, [0; 8]);
         // Each compressed chunk should be smaller (repeated data compresses well)
         for c in &compressed {
             assert!(c.len() < 1024);
@@ -4274,26 +4272,25 @@ mod tests {
         }
     }
 
-    /// A compress failure on any chunk must propagate out of the parallel
-    /// helpers, never be swallowed into raw bytes. If it were swallowed, a
-    /// caller recording the chunk under filter_mask=0 would claim the pipeline
-    /// ran, and the reader would try to reverse-filter raw data and corrupt it.
-    /// Scale-offset with empty `cd_values` cannot describe a datatype, so
-    /// apply_single_filter errors deterministically (no feature flag needed).
+    /// A mandatory filter that fails on any chunk fails the parallel call; an
+    /// optional one is skipped and named in each chunk's mask. Scale-offset
+    /// with empty `cd_values` cannot describe a datatype, so it fails
+    /// deterministically.
     #[cfg(feature = "parallel")]
     #[test]
-    fn parallel_compress_propagates_filter_error() {
-        let pipeline = FilterPipeline {
+    fn parallel_compress_fails_mandatory_and_skips_optional_filters() {
+        let pipeline = |flags| FilterPipeline {
             filters: vec![Filter {
                 id: FILTER_SCALEOFFSET,
-                flags: 0,
+                flags,
                 cd_values: vec![],
             }],
         };
         let chunks: [&[u8]; 2] = [&[1u8; 64], &[2u8; 64]];
-        assert!(
-            apply_filters_parallel(&pipeline, &chunks).is_err(),
-            "scale-offset compress error must propagate, not be swallowed"
+        assert!(apply_filters_parallel(&pipeline(0), &chunks).is_err());
+        assert_eq!(
+            apply_filters_parallel(&pipeline(FLAG_OPTIONAL), &chunks).unwrap(),
+            [(vec![1u8; 64], 1), (vec![2u8; 64], 1)]
         );
     }
 

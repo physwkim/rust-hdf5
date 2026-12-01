@@ -1739,6 +1739,17 @@ pub(crate) enum ChunkBytes<'a> {
     Prefiltered { data: &'a [u8], filter_mask: u32 },
 }
 
+/// A chunk's stored bytes and filter mask, as `H5Z_pipeline` writes them.
+fn stored_chunk<'a>(
+    pipeline: Option<&FilterPipeline>,
+    data: &'a [u8],
+) -> crate::format::FormatResult<(std::borrow::Cow<'a, [u8]>, u32)> {
+    match pipeline {
+        Some(p) => filter::apply_filters_masked(p, data).map(|(b, m)| (b.into(), m)),
+        None => Ok((data.into(), 0)),
+    }
+}
+
 /// Which chunk index a dataset uses.
 ///
 /// The five above the line are what `H5D__layout_set_latest_indexing`
@@ -13010,17 +13021,8 @@ impl Hdf5Writer {
             )));
         }
 
-        // Apply compression if filter pipeline is set
-        let compressed;
-        let write_data = if let Some(ref pipeline) = pipeline {
-            compressed = filter::apply_filters(pipeline, data)?;
-            &compressed
-        } else {
-            data
-        };
-        // filter_mask = 0: this path runs the whole pipeline, so no filter is
-        // skipped for the chunk.
-        self.record_ea_chunk(index, chunk_idx, write_data, 0)
+        let (stored, filter_mask) = stored_chunk(pipeline.as_ref(), data)?;
+        self.record_ea_chunk(index, chunk_idx, &stored, filter_mask)
     }
 
     /// Decide where a chunk's bytes belong and put them there, returning the
@@ -16305,15 +16307,8 @@ impl Hdf5Writer {
             )));
         }
 
-        let filtered;
-        let stored = match pipeline {
-            Some(ref pl) => {
-                filtered = filter::apply_filters(pl, data)?;
-                &filtered[..]
-            }
-            None => data,
-        };
-        self.record_btree_v1_chunk(ds_index, chunk_coords, stored, 0)
+        let (stored, filter_mask) = stored_chunk(pipeline.as_ref(), data)?;
+        self.record_btree_v1_chunk(ds_index, chunk_coords, &stored, filter_mask)
     }
 
     /// Write a pre-filtered chunk verbatim to a version-1 B-tree dataset,
@@ -17406,16 +17401,8 @@ impl Hdf5Writer {
                 data.len()
             )));
         }
-        let write_data;
-        let data_to_write = if let Some(ref pipeline) = pipeline {
-            write_data = filter::apply_filters(pipeline, data)?;
-            &write_data[..]
-        } else {
-            data
-        };
-        // filter_mask = 0: the whole pipeline ran (or the dataset is
-        // unfiltered), so no filter is skipped for this chunk.
-        self.record_fixed_array_chunk(index, chunk_coords, data_to_write, 0)
+        let (stored, filter_mask) = stored_chunk(pipeline.as_ref(), data)?;
+        self.record_fixed_array_chunk(index, chunk_coords, &stored, filter_mask)
     }
 
     /// Write a pre-filtered chunk verbatim to a fixed-array dataset, recording
@@ -17581,16 +17568,8 @@ impl Hdf5Writer {
             )));
         }
         let pipeline = self.ds(index).lock().filter_pipeline.clone();
-        let write_data;
-        let data_to_write = if let Some(ref pipeline) = pipeline {
-            write_data = filter::apply_filters(pipeline, data)?;
-            &write_data[..]
-        } else {
-            data
-        };
-        // filter_mask = 0: the whole pipeline ran (or the dataset is
-        // unfiltered), so no filter is skipped for this chunk.
-        self.record_single_chunk(index, data_to_write, 0)
+        let (stored, filter_mask) = stored_chunk(pipeline.as_ref(), data)?;
+        self.record_single_chunk(index, &stored, filter_mask)
     }
 
     /// Write a pre-filtered chunk verbatim to a single-chunk dataset,
@@ -17741,18 +17720,8 @@ impl Hdf5Writer {
             )));
         }
 
-        let filtered;
-        let stored = match pipeline {
-            Some(ref pl) => {
-                filtered = filter::apply_filters(pl, data)?;
-                &filtered[..]
-            }
-            None => data,
-        };
-
-        // filter_mask = 0: the whole pipeline ran (or the dataset is
-        // unfiltered), so no filter is skipped.
-        self.record_btree_v2_chunk(index, chunk_coords, stored, 0)
+        let (stored, filter_mask) = stored_chunk(pipeline.as_ref(), data)?;
+        self.record_btree_v2_chunk(index, chunk_coords, &stored, filter_mask)
     }
 
     /// Write a pre-filtered chunk verbatim to a BT2-indexed dataset, recording
@@ -17873,13 +17842,9 @@ impl Hdf5Writer {
             let pipeline = self.ds(ds_index).lock().filter_pipeline.clone();
             if let Some(ref pipeline) = pipeline {
                 let chunk_data: Vec<&[u8]> = chunks.iter().map(|&(_, d)| d).collect();
-                // Propagate a filter error rather than storing raw bytes under a
-                // filter_mask that claims the pipeline ran (see
-                // apply_filters_parallel). Ok reaching here means every chunk
-                // compressed fully, so filter_mask = 0 is truthful.
-                let compressed = filter::apply_filters_parallel(pipeline, &chunk_data)?;
-                for ((idx, _), compressed_data) in chunks.iter().zip(compressed.iter()) {
-                    self.write_compressed_chunk_inner(ds_index, *idx, compressed_data, 0)?;
+                let stored = filter::apply_filters_parallel(pipeline, &chunk_data)?;
+                for ((idx, _), (data, filter_mask)) in chunks.iter().zip(&stored) {
+                    self.write_compressed_chunk_inner(ds_index, *idx, data, *filter_mask)?;
                 }
                 return Ok(());
             }
@@ -17914,13 +17879,9 @@ impl Hdf5Writer {
             let pipeline = self.ds(ds_index).lock().filter_pipeline.clone();
             if let Some(ref pipeline) = pipeline {
                 let chunk_data: Vec<&[u8]> = chunks.iter().map(|&(_, d)| d).collect();
-                // Same single owner as the EA batch: apply_filters_parallel
-                // propagates a filter error instead of storing raw bytes under a
-                // filter_mask that claims the pipeline ran. Ok here means every
-                // chunk compressed fully, so filter_mask = 0 is truthful.
-                let compressed = filter::apply_filters_parallel(pipeline, &chunk_data)?;
-                for ((coords, _), compressed_data) in chunks.iter().zip(compressed.iter()) {
-                    self.record_fixed_array_chunk(ds_index, coords, compressed_data, 0)?;
+                let stored = filter::apply_filters_parallel(pipeline, &chunk_data)?;
+                for ((coords, _), (data, filter_mask)) in chunks.iter().zip(&stored) {
+                    self.record_fixed_array_chunk(ds_index, coords, data, *filter_mask)?;
                 }
                 return Ok(());
             }
@@ -18075,13 +18036,13 @@ impl Hdf5Writer {
         let fill = self.new_write_chunk_buffer(index, chunk_bytes);
         let pipeline = self.ds(index).lock().filter_pipeline.clone();
         let stored = match &pipeline {
-            Some(p) => Some(filter::apply_filters(p, &fill)?),
+            Some(p) => Some(filter::apply_filters_masked(p, &fill)?),
             None => None,
         };
         let bytes = match &stored {
-            Some(data) => ChunkBytes::Prefiltered {
+            Some((data, filter_mask)) => ChunkBytes::Prefiltered {
                 data,
-                filter_mask: 0,
+                filter_mask: *filter_mask,
             },
             None => ChunkBytes::Unfiltered(&fill),
         };
