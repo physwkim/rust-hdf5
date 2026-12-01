@@ -71,7 +71,7 @@ fn image(nbytes: usize) -> Vec<u8> {
     (0..nbytes / 2)
         .flat_map(|i| {
             x = x.wrapping_mul(1_103_515_245).wrapping_add(12345);
-            ((((i / 8) as u32 + (x >> 31)) & 0x0FFF) as u16).to_le_bytes()
+            ((((i / 8) as u32 + u32::from(x >> 28 == 0)) & 0x0FFF) as u16).to_le_bytes()
         })
         .collect()
 }

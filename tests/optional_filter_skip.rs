@@ -4,7 +4,8 @@
 //! fails on every chunk; fletcher32 after it still runs.
 
 use rust_hdf5::format::messages::filter::{
-    Filter, FilterPipeline, FILTER_FLETCHER32, FLAG_MANDATORY, FLAG_OPTIONAL,
+    Filter, FilterPipeline, FILTER_BLOSC, FILTER_FLETCHER32, FILTER_LZF, FILTER_SZIP,
+    FLAG_MANDATORY, FLAG_OPTIONAL,
 };
 use rust_hdf5::{ChunkIndex, H5File, LibverBound};
 
@@ -168,4 +169,61 @@ fn a_failing_mandatory_filter_fails_the_write() {
     assert!(written.is_err());
     drop(file);
     std::fs::remove_file(&path).ok();
+}
+
+/// The lzf, szip and blosc filters offer their compressor only the chunk's
+/// own size, so a chunk that does not shrink fails them; libhdf5 with
+/// hdf5plugin stores it raw under an optional one.
+#[test]
+fn an_optional_compressor_skips_a_chunk_it_cannot_shrink() {
+    let mut x = 0x9E37_79B9u32;
+    let noise: Vec<i32> = (0..2048)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 17;
+            x ^= x << 5;
+            x as i32
+        })
+        .collect();
+    let mut compressors = vec![
+        ("lzf", FILTER_LZF, vec![4, 261, 4096]),
+        ("szip", FILTER_SZIP, vec![169, 8, 32, 1024]),
+    ];
+    if cfg!(feature = "blosc") {
+        compressors.push(("blosc", FILTER_BLOSC, vec![2, 2, 4, 4096, 5, 1, 0]));
+    }
+    for (name, id, cd_values) in compressors {
+        let pipeline = |flags| FilterPipeline {
+            filters: vec![Filter {
+                id,
+                flags,
+                cd_values: cd_values.clone(),
+            }],
+        };
+        for (data, mask) in [(&noise, 1), (&vec![0; 2048], 0)] {
+            let path = tmp(name);
+            let write = |flags| {
+                let file = H5File::create(&path).unwrap();
+                file.new_dataset::<i32>()
+                    .shape([2048])
+                    .chunk(&[1024])
+                    .filter_pipeline(pipeline(flags))
+                    .create("d")
+                    .and_then(|ds| ds.write_raw(data))
+                    .and_then(|()| file.close())
+            };
+            assert_eq!(write(FLAG_MANDATORY).is_ok(), mask == 0, "{name} mandatory");
+            write(FLAG_OPTIONAL).unwrap();
+            let file = H5File::open(&path).unwrap();
+            let ds = file.dataset("d").unwrap();
+            assert_eq!(&ds.read_raw::<i32>().unwrap(), data, "{name}");
+            for c in 0..2 {
+                let (raw, got) = ds.read_chunk_raw_at(&[c]).unwrap();
+                assert_eq!(got, mask, "{name} chunk {c}");
+                assert_eq!(raw.len() < 4096, mask == 0, "{name} chunk {c}");
+            }
+            drop(file);
+            std::fs::remove_file(&path).ok();
+        }
+    }
 }

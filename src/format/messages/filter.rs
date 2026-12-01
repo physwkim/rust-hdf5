@@ -656,7 +656,7 @@ pub fn apply_filters_masked(
 /// written — [`apply_filters`] with the last stage writing where the caller
 /// wants the chunk. Output that does not fit `out` is
 /// [`FormatError::BufferTooShort`], as `blosc_compress_ctx` refuses a short
-/// `destsize`; a blosc frame always fits `data.len()` + 16 bytes.
+/// `destsize`; a blosc frame past `data.len()` fails as in [`apply_filters`].
 pub fn apply_filters_into(
     pipeline: &FilterPipeline,
     data: &[u8],
@@ -676,9 +676,21 @@ pub fn apply_filters_into(
     let data = buf.as_deref().unwrap_or(data);
     #[cfg(feature = "blosc")]
     if last.id == FILTER_BLOSC {
-        return blosc_compress_into(data, last, out);
+        return blosc_filter_compress_into(data, last, out);
     }
     copy_output_into(&apply_single_filter(last, data, Pass::Forward)?, out)
+}
+
+/// Output of a compressor whose C filter offers it only the chunk's own size,
+/// as H5Zszip.c does: a chunk that does not shrink fails.
+fn within_chunk(name: &str, out: Vec<u8>, nbytes: usize) -> FormatResult<Vec<u8>> {
+    if out.len() > nbytes {
+        return Err(FormatError::InvalidData(format!(
+            "{name}: {} bytes do not fit the chunk's {nbytes}",
+            out.len()
+        )));
+    }
+    Ok(out)
 }
 
 /// Copy a stage's whole output into `out`, which must hold it.
@@ -1215,6 +1227,7 @@ fn apply_single_filter(filter: &Filter, data: &[u8], pass: Pass) -> FormatResult
                         options_mask,
                     )
                     .map_err(|e| FormatError::InvalidData(format!("SZIP compress: {}", e)))?;
+                    let compressed = within_chunk("SZIP", compressed, data.len())?;
                     // Prepend the 4-byte LE uncompressed-length header.
                     let mut out = Vec::with_capacity(compressed.len() + 4);
                     out.extend_from_slice(&(data.len() as u32).to_le_bytes());
@@ -1427,7 +1440,7 @@ fn apply_single_filter(filter: &Filter, data: &[u8], pass: Pass) -> FormatResult
         FILTER_LZF => {
             let chunk_size = filter.cd_values.get(2).copied().unwrap_or(0) as usize;
             match pass {
-                Pass::Forward => Ok(lzf_compress(data)),
+                Pass::Forward => within_chunk("LZF", lzf_compress(data), data.len()),
                 Pass::Reverse { limit } => {
                     let out_size = if chunk_size > 0 {
                         chunk_size
@@ -2960,15 +2973,20 @@ impl BloscCodecs {
     }
 }
 
-/// `blosc_compress` for the HDF5 filter's `cd_values` (blosc_filter.c).
-///
-/// The destination has room for the header past the input, so input that
-/// does not compress comes out as a MEMCPYED frame. The C filter offers only
-/// `nbytes` and fails such a chunk instead, for libhdf5 to store unfiltered.
+/// The blosc filter's compress (blosc_filter.c): `blosc_compress_ctx` with
+/// a destination no longer than the chunk, so a frame that does not shrink
+/// it fails the filter, for the pipeline to store an optional blosc's chunk
+/// unfiltered.
+#[cfg(feature = "blosc")]
+fn blosc_filter_compress_into(data: &[u8], filter: &Filter, out: &mut [u8]) -> FormatResult<usize> {
+    let room = out.len().min(data.len());
+    blosc_compress_into(data, filter, &mut out[..room])
+}
+
 #[cfg(feature = "blosc")]
 fn blosc_compress(data: &[u8], filter: &Filter) -> FormatResult<Vec<u8>> {
-    let mut out = vec![0u8; data.len() + BLOSC_MAX_OVERHEAD];
-    let n = blosc_compress_into(data, filter, &mut out)?;
+    let mut out = vec![0u8; data.len()];
+    let n = blosc_filter_compress_into(data, filter, &mut out)?;
     out.truncate(n);
     Ok(out)
 }
@@ -5252,7 +5270,9 @@ mod tests {
     }
 
     /// Every c-blosc frame decodes, whole and into a short window; BloscLZ
-    /// frames, and every MEMCPYED frame, are what this crate writes too.
+    /// frames, and every MEMCPYED frame, are what this crate writes too with
+    /// the generator's `nbytes` + 16 bytes of room. A MEMCPYED frame does not
+    /// shrink the chunk, so the filter fails it.
     #[cfg(feature = "blosc")]
     #[test]
     fn blosc_frames_from_c_blosc_1_12() {
@@ -5287,18 +5307,23 @@ mod tests {
                 "{ctx}"
             );
 
-            let ours = apply_filters(&pipeline, &input).unwrap();
+            let mut room = vec![0u8; nbytes + BLOSC_MAX_OVERHEAD];
+            let n = blosc_compress_into(&input, &pipeline.filters[0], &mut room).unwrap();
+            let ours = &room[..n];
             if compcode == BLOSC_BLOSCLZ || frame[2] & BLOSC_MEMCPYED != 0 {
                 assert_eq!(ours, frame, "{ctx} encode");
             }
-            for f in [frame, &ours[..]] {
+            if frame[2] & BLOSC_MEMCPYED != 0 {
+                assert!(apply_filters(&pipeline, &input).is_err(), "{ctx} filter");
+            }
+            for f in [frame, ours] {
                 assert!(
                     matches!(blosc_frame(f, &cd), Ok(BloscStored::Frame(_))),
                     "{ctx} read as 0.7.8's"
                 );
             }
             assert_eq!(
-                reverse_filters(&pipeline, &ours).unwrap(),
+                reverse_filters(&pipeline, ours).unwrap(),
                 input,
                 "{ctx} ours"
             );
@@ -5349,7 +5374,9 @@ mod tests {
                     flags: 0,
                     cd_values: vec![2, 2, 4, nbytes as u32, 5, 1, compcode],
                 };
-                let ours = blosc_compress(input, &filter).unwrap();
+                let mut room = vec![0u8; nbytes + BLOSC_MAX_OVERHEAD];
+                let len = blosc_compress_into(input, &filter, &mut room).unwrap();
+                let ours = &room[..len];
                 let blocksize = u32::from_le_bytes(ours[8..12].try_into().unwrap()) as usize;
                 let frame = BloscFrame::new(ours[2] & !BLOSC_MEMCPYED, 4, nbytes, blocksize);
                 let mut serial = vec![0u8; nbytes + BLOSC_MAX_OVERHEAD];
@@ -5393,8 +5420,14 @@ mod tests {
             };
             for filters in [vec![blosc.clone()], vec![shuffle.clone(), blosc.clone()]] {
                 let pipeline = FilterPipeline { filters };
-                let want = apply_filters(&pipeline, &input).unwrap();
                 let mut out = vec![0u8; nbytes + 16];
+                let Ok(want) = apply_filters(&pipeline, &input) else {
+                    assert!(
+                        apply_filters_into(&pipeline, &input, &mut out).is_err(),
+                        "cd {cd:?}"
+                    );
+                    continue;
+                };
                 let n = apply_filters_into(&pipeline, &input, &mut out).unwrap();
                 assert_eq!(&out[..n], &want[..], "cd {cd:?}");
                 let mut short = vec![0u8; want.len() - 1];
@@ -5407,19 +5440,16 @@ mod tests {
                 );
             }
         }
-        // Not even the header fits.
+        // A frame that does not shrink the chunk fails, whatever `out` holds.
         let pipeline = FilterPipeline {
             filters: vec![Filter {
                 id: FILTER_BLOSC,
                 flags: 0,
-                cd_values: vec![2, 2, 4, 0, 5, 1, BLOSC_BLOSCLZ],
+                cd_values: vec![2, 2, 4, 4096, 5, 1, BLOSC_BLOSCLZ],
             }],
         };
-        assert!(apply_filters_into(&pipeline, &[], &mut [0u8; 15]).is_err());
-        assert_eq!(
-            apply_filters_into(&pipeline, &[], &mut [0u8; 16]).unwrap(),
-            16
-        );
+        let noise = blosc_fixture_input(1, 4096, 4);
+        assert!(apply_filters_into(&pipeline, &noise, &mut [0u8; 4096 + 16]).is_err());
 
         // A last stage without its own encoder-into is copied in whole.
         let pipeline = FilterPipeline {
