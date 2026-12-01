@@ -4412,6 +4412,56 @@ fn the_libver_bound_picks_the_datatype_message_version() {
     }
 }
 
+/// An attribute in dense storage carries its datatype at the version the
+/// file's bound calls for, as it would in the header.
+#[test]
+fn a_dense_attribute_takes_the_datatype_version_its_file_calls_for() {
+    use rust_hdf5::format::messages::datatype::CompoundMember;
+    use rust_hdf5::format::FormatContext;
+    use rust_hdf5::LibverBound;
+
+    let dt = DatatypeMessage::Compound {
+        size: 4,
+        members: vec![CompoundMember {
+            name: "x".into(),
+            offset: 0,
+            datatype: DatatypeMessage::i32_type(),
+        }],
+    };
+    let path = tmp("dense_attr_dtype_version");
+    let file = H5File::create(&path).unwrap();
+    file.set_libver_bound(LibverBound::V18).unwrap();
+    let ds = file.new_dataset::<i32>().shape([4]).create("d").unwrap();
+    for i in 0..10i32 {
+        ds.set_attr_typed(&format!("a{i}"), dt.clone(), i.to_le_bytes().to_vec())
+            .unwrap();
+    }
+    file.close().unwrap();
+    let file = H5File::open(&path).unwrap();
+    assert_eq!(
+        file.dataset("d").unwrap().attr_storage().unwrap(),
+        rust_hdf5::AttributeStorage::Dense
+    );
+    file.close().unwrap();
+
+    let image = std::fs::read(&path).unwrap();
+    let ctx = FormatContext::default_v3();
+    let occurrences = |needle: &[u8]| image.windows(needle.len()).filter(|w| *w == needle).count();
+    assert_eq!(occurrences(&dt.encode_at(&ctx, LibverBound::V18)), 10);
+    assert_eq!(occurrences(&dt.encode_at(&ctx, LibverBound::Earliest)), 0);
+
+    if let Some(py) = python() {
+        read_back_with_h5py(
+            py,
+            &path,
+            "a = f['d'].attrs\n\
+             assert a.get_id('a7').get_storage_size() == 4\n\
+             assert [int(a[f'a{i}']['x']) for i in range(10)] == list(range(10))\n",
+        );
+    }
+    std::fs::remove_file(&path).ok();
+}
+
 /// A vlen sequence over a base wider than a byte is read back by h5py as the
 /// typed vlen dtype `h5py.vlen_dtype` produces, with the values intact —
 /// which only holds if the `H5T_VLEN` length field counts elements and the

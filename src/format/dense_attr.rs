@@ -180,8 +180,19 @@ pub fn build_dense_attributes(
     order: CreationOrder,
     alloc: &mut dyn FnMut(u64) -> u64,
 ) -> FormatResult<DenseAttributeStorage> {
-    let objects: Vec<Vec<u8>> = attrs.iter().map(|a| a.encode(ctx)).collect();
-    let heap = build_heap(&HeapParams::object_header(), ctx, &objects, alloc)?;
+    let bodies: Vec<Vec<u8>> = attrs.iter().map(|a| a.encode(ctx)).collect();
+    build_dense_attribute_bodies(attrs, &bodies, ctx, order, alloc)
+}
+
+/// [`build_dense_attributes`] storing `bodies[i]` as `attrs[i]`'s message.
+pub(crate) fn build_dense_attribute_bodies(
+    attrs: &[AttributeEntry],
+    bodies: &[Vec<u8>],
+    ctx: &FormatContext,
+    order: CreationOrder,
+    alloc: &mut dyn FnMut(u64) -> u64,
+) -> FormatResult<DenseAttributeStorage> {
+    let heap = build_heap(&HeapParams::object_header(), ctx, bodies, alloc)?;
 
     // `H5A__dense_btree2_name_compare` orders on the hash and breaks ties by
     // strcmp of the name pulled back out of the heap, so a bulk load has to

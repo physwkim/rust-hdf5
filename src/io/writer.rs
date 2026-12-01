@@ -23,7 +23,7 @@ use crate::format::chunk_index::fixed_array::{
     FA_CLIENT_FILT_CHUNK,
 };
 use crate::format::creation_order::CreationOrder;
-use crate::format::dense_attr::build_dense_attributes;
+use crate::format::dense_attr::build_dense_attribute_bodies;
 use crate::format::dense_link::build_dense_links;
 use crate::format::free_space::{
     self, FreeSection, FreeSpaceClass, FreeSpaceHeader, FreeSpaceManager,
@@ -11190,7 +11190,12 @@ impl Hdf5Writer {
     /// bound calls for (`H5A__set_version`, which reads the bound and nothing
     /// about the object the attribute hangs on).
     fn encode_attribute(&self, attr: &AttributeEntry) -> Vec<u8> {
-        attr.encode_for(&self.ctx, self.encoding_libver(), self.message_format())
+        self.encode_attribute_for(attr, self.message_format())
+    }
+
+    /// The same, at the message version a header of `format` calls for.
+    fn encode_attribute_for(&self, attr: &AttributeEntry, format: ObjectFormat) -> Vec<u8> {
+        attr.encode_for(&self.ctx, self.encoding_libver(), format)
     }
 
     /// What a header stores for one attribute: the message flags and the body,
@@ -11223,7 +11228,7 @@ impl Hdf5Writer {
                 owner,
                 MSG_ATTRIBUTE,
                 0x00,
-                attr.encode_for(&self.ctx, libver, format),
+                self.encode_attribute_for(attr, format),
             );
         };
 
@@ -11382,9 +11387,17 @@ impl Hdf5Writer {
             if !self.attributes_need_dense(scope, &attributes, self.attr_scope_format(scope)) {
                 continue;
             }
-            let dense = build_dense_attributes(&attributes, &self.ctx, order, &mut |len| {
-                self.allocator.allocate(len, FreeSpaceClass::Metadata)
-            })?;
+            // `H5A__create` sets the datatype's version from the file's bound
+            // before the attribute is placed, so a dense record holds the same
+            // message the header would.
+            let bodies: Vec<Vec<u8>> = attributes
+                .iter()
+                .map(|a| self.encode_attribute_for(a, ObjectFormat::Modern))
+                .collect();
+            let dense =
+                build_dense_attribute_bodies(&attributes, &bodies, &self.ctx, order, &mut |len| {
+                    self.allocator.allocate(len, FreeSpaceClass::Metadata)
+                })?;
             for block in &dense.blocks {
                 self.handle.write_at(block.addr, &block.image)?;
             }
