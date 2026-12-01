@@ -254,7 +254,34 @@ impl DataspaceMessage {
             _ => return Err(FormatError::InvalidVersion(version)),
         };
         Self::check_rank(buf[1] as usize)?;
-        decode(buf, ctx)
+        let (space, len) = decode(buf, ctx)?;
+        space.check_bounds()?;
+        Ok((space, len))
+    }
+
+    /// What `H5O__sdspace_decode` refuses beyond the rank: dimensions on a
+    /// scalar or null class, and a dimension above its maximum.
+    fn check_bounds(&self) -> FormatResult<()> {
+        if self.class != DataspaceClass::Simple && !self.dims.is_empty() {
+            return Err(FormatError::InvalidData(format!(
+                "a {:?} dataspace has {} dimensions",
+                self.class,
+                self.dims.len()
+            )));
+        }
+        for (i, (d, m)) in self
+            .dims
+            .iter()
+            .zip(self.max_dims.iter().flatten())
+            .enumerate()
+        {
+            if d > m {
+                return Err(FormatError::InvalidData(format!(
+                    "dataspace dimension {i} is {d}, above its maximum {m}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// Decode version 2 dataspace message.
@@ -492,6 +519,38 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_dataspace_libhdf5_refuses_does_not_decode() {
+        let le = |v: u64| v.to_le_bytes();
+        let scalar_with_dims = [&[2u8, 1, 0, DS_TYPE_SCALAR][..], &le(3)].concat();
+        let null_with_dims = [&[2u8, 1, 0, DS_TYPE_NULL][..], &le(3)].concat();
+        let v2_above_max = [
+            &[2u8, 2, 1, DS_TYPE_SIMPLE][..],
+            &le(4),
+            &le(5),
+            &le(4),
+            &le(4),
+        ]
+        .concat();
+        let v1_above_max = [&[1u8, 1, 1, 0, 0, 0, 0, 0][..], &le(5), &le(4)].concat();
+        for (what, buf) in [
+            ("scalar with dimensions", scalar_with_dims),
+            ("null with dimensions", null_with_dims),
+            ("v2 above maximum", v2_above_max),
+            ("v1 above maximum", v1_above_max),
+        ] {
+            assert!(
+                matches!(
+                    DataspaceMessage::decode(&buf, &ctx8()),
+                    Err(FormatError::InvalidData(_))
+                ),
+                "{what}"
+            );
+        }
+        let at_max = [&[2u8, 1, 1, DS_TYPE_SIMPLE][..], &le(4), &le(4)].concat();
+        assert!(DataspaceMessage::decode(&at_max, &ctx8()).is_ok());
     }
 
     #[test]
