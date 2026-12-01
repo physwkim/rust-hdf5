@@ -6020,18 +6020,11 @@ impl Hdf5Writer {
             return Ok((None, leaf.to_string()));
         }
         let abs = format!("/{parent_path}");
-        let groups = self.group_refs();
-        let idx = groups
-            .iter()
-            .position(|g| {
-                let gg = g.lock();
-                gg.name == abs && !gg.deleted
-            })
-            .ok_or_else(|| {
-                crate::io::IoError::NotFound(format!(
-                    "cannot create '{path}': group '{abs}' does not exist"
-                ))
-            })?;
+        let idx = self.live_group_named(&abs).ok_or_else(|| {
+            crate::io::IoError::NotFound(format!(
+                "cannot create '{path}': group '{abs}' does not exist"
+            ))
+        })?;
         Ok((Some(idx), leaf.to_string()))
     }
 
@@ -6918,23 +6911,10 @@ impl Hdf5Writer {
     /// whose group components pass through such links — resolves to its
     /// target.
     pub fn dataset_index(&self, name: &str) -> Option<usize> {
-        let name = self.canonical_dataset_path(name);
-        self.dataset_refs()
-            .iter()
-            .position(|d| {
-                let g = d.lock();
-                g.name == name && !g.deleted
-            })
-            .or_else(|| {
-                self.hard_links_vec().iter().find_map(|l| match l.target {
-                    HardLinkTarget::Dataset(i)
-                        if self.hard_link_emitted(l) && self.hard_link_full_path(l) == name =>
-                    {
-                        Some(i)
-                    }
-                    _ => None,
-                })
-            })
+        match self.resolve_object(&self.canonical_dataset_path(name)) {
+            Some(HardLinkTarget::Dataset(i)) => Some(i),
+            _ => None,
+        }
     }
 
     /// Reconstruct the fields a writer-mode `H5Dataset` handle needs for the
@@ -7049,41 +7029,15 @@ impl Hdf5Writer {
     /// put through the same predicate the full scan used, so a hit left
     /// behind by a delete or a rename answers exactly as an absent one does.
     fn name_holder(&self, name: &str) -> Option<&'static str> {
-        self.build_name_index();
-        let hits: Vec<NameHit> = {
-            let index = self.name_index.lock();
-            index.map.as_ref().and_then(|m| m.get(name))?.clone()
-        };
-        for hit in &hits {
-            if let NameHit::Dataset(i) = *hit {
-                let ds = self.ds(i);
-                let d = ds.lock();
-                if !d.deleted && d.name == name {
-                    return Some("dataset");
-                }
-            }
+        let hits = self.name_hits(name);
+        if self.live_dataset_in(&hits, name).is_some() {
+            return Some("dataset");
         }
-        for hit in &hits {
-            if let NameHit::Group(i) = *hit {
-                let grp = self.grp(i);
-                let g = grp.lock();
-                if !g.deleted && g.name.trim_start_matches('/') == name {
-                    return Some("group");
-                }
-            }
+        if self.live_group_in(&hits, name).is_some() {
+            return Some("group");
         }
-        for hit in &hits {
-            if let NameHit::Datatype(i) = *hit {
-                // The registry lock goes before `parent_alive` takes a group
-                // slot, never across it.
-                let (parent, held) = {
-                    let reg = self.committed_datatypes.lock();
-                    (reg[i].parent, reg[i].name == name)
-                };
-                if held && self.parent_alive(parent) {
-                    return Some("committed datatype");
-                }
-            }
+        if self.live_datatype_in(&hits, name).is_some() {
+            return Some("committed datatype");
         }
         if hits.contains(&NameHit::HardLink)
             && self
@@ -7155,17 +7109,19 @@ impl Hdf5Writer {
         None
     }
 
-    /// Build the name index unless it is already built.
+    /// The entries that may hold `name`, a superset of those that do; the
+    /// lookups below filter it with the predicates the registries define.
     ///
-    /// The walk takes the registry spines and their slots, so it runs with no
-    /// index lock held — the writer never holds one lock across another — and
-    /// the result is kept only if nothing renamed, created or unlinked
-    /// anything while it ran.
-    fn build_name_index(&self) {
+    /// The walk that builds the index takes the registry spines and their
+    /// slots, so it runs with no index lock held — the writer never holds one
+    /// lock across another — and its map is kept only if nothing renamed,
+    /// created or unlinked anything while it ran. A map that is not kept
+    /// still answers this query, as a scan at the same moment would.
+    fn name_hits(&self, name: &str) -> Vec<NameHit> {
         let epoch = {
             let index = self.name_index.lock();
-            if index.map.is_some() {
-                return;
+            if let Some(map) = &index.map {
+                return map.get(name).cloned().unwrap_or_default();
             }
             index.epoch
         };
@@ -7204,10 +7160,66 @@ impl Hdf5Writer {
         for (path, _) in self.preserved_link_paths() {
             map.entry(path).or_default().push(NameHit::PreservedLink);
         }
+        let hits = map.get(name).cloned().unwrap_or_default();
         let mut index = self.name_index.lock();
         if index.map.is_none() && index.epoch == epoch {
             index.map = Some(map);
         }
+        hits
+    }
+
+    /// The live dataset whose own name is `name` (no leading `/`).
+    fn live_dataset_named(&self, name: &str) -> Option<usize> {
+        self.live_dataset_in(&self.name_hits(name), name)
+    }
+
+    /// The live group whose own name is `name`, with or without its
+    /// leading `/`.
+    fn live_group_named(&self, name: &str) -> Option<usize> {
+        let name = name.trim_start_matches('/');
+        self.live_group_in(&self.name_hits(name), name)
+    }
+
+    /// The committed datatype named `name` whose group is still alive.
+    fn live_datatype_named(&self, name: &str) -> Option<usize> {
+        self.live_datatype_in(&self.name_hits(name), name)
+    }
+
+    fn live_dataset_in(&self, hits: &[NameHit], name: &str) -> Option<usize> {
+        hits.iter().find_map(|hit| match *hit {
+            NameHit::Dataset(i) => {
+                let ds = self.ds(i);
+                let d = ds.lock();
+                (!d.deleted && d.name == name).then_some(i)
+            }
+            _ => None,
+        })
+    }
+
+    fn live_group_in(&self, hits: &[NameHit], name: &str) -> Option<usize> {
+        hits.iter().find_map(|hit| match *hit {
+            NameHit::Group(i) => {
+                let grp = self.grp(i);
+                let g = grp.lock();
+                (!g.deleted && g.name.trim_start_matches('/') == name).then_some(i)
+            }
+            _ => None,
+        })
+    }
+
+    fn live_datatype_in(&self, hits: &[NameHit], name: &str) -> Option<usize> {
+        hits.iter().find_map(|hit| match *hit {
+            NameHit::Datatype(i) => {
+                // The registry lock goes before `parent_alive` takes a group
+                // slot, never across it.
+                let (parent, held) = {
+                    let reg = self.committed_datatypes.lock();
+                    (reg[i].parent, reg[i].name == name)
+                };
+                (held && self.parent_alive(parent)).then_some(i)
+            }
+            _ => None,
+        })
     }
 
     /// Record that `hit` now holds `name` — the one way a new name enters the
@@ -7258,10 +7270,7 @@ impl Hdf5Writer {
             ),
         };
         let refs = self.dataset_refs();
-        let idx = match refs.iter().position(|d| {
-            let g = d.lock();
-            g.name == name && !g.deleted
-        }) {
+        let idx = match self.live_dataset_named(&name) {
             Some(i) => i,
             None => {
                 // Not a tree name — the path may name a user hard link,
@@ -7331,11 +7340,7 @@ impl Hdf5Writer {
             }
             _ => name,
         };
-        let groups = self.group_refs();
-        let gidx = match groups.iter().position(|g| {
-            let gg = g.lock();
-            gg.name == name && !gg.deleted
-        }) {
+        let gidx = match self.live_group_named(&name) {
             Some(i) => i,
             None => {
                 // Same `H5Ldelete` rule as `delete_dataset`: a path naming
@@ -7410,9 +7415,9 @@ impl Hdf5Writer {
         let mut gs_deleted = Vec::new();
         self.delete_group_recursive(gidx, &mut ds_deleted, &mut gs_deleted);
         // Remove from parent's child_groups
-        let parent = groups[gidx].lock().parent;
+        let parent = self.grp(gidx).lock().parent;
         if let Some(pidx) = parent {
-            groups[pidx].lock().child_groups.retain(|&gi| gi != gidx);
+            self.grp(pidx).lock().child_groups.retain(|&gi| gi != gidx);
         }
         self.purge_dead_links();
         // Free storage only after the whole subtree is marked: the lists
@@ -8075,16 +8080,10 @@ impl Hdf5Writer {
     pub fn assign_dataset_to_group(&self, group_path: &str, ds_index: usize) -> IoResult<()> {
         let group_path = self.canonical_group_path(group_path);
         let group_path = group_path.as_str();
+        let group_idx = self.live_group_named(group_path).ok_or_else(|| {
+            crate::io::IoError::NotFound(format!("group '{}' not found", group_path))
+        })?;
         let groups = self.group_refs();
-        let group_idx = groups
-            .iter()
-            .position(|g| {
-                let gg = g.lock();
-                gg.name == group_path && !gg.deleted
-            })
-            .ok_or_else(|| {
-                crate::io::IoError::NotFound(format!("group '{}' not found", group_path))
-            })?;
         // A move, not an addition: the create gate has already placed every
         // dataset from the path components of its name, so appending here
         // would leave one dataset linked from two groups at once.
@@ -8138,19 +8137,11 @@ impl Hdf5Writer {
         let parent = if parent_group_path == "/" {
             None
         } else {
-            Some(
-                self.group_refs()
-                    .iter()
-                    .position(|g| {
-                        let gg = g.lock();
-                        gg.name == parent_group_path && !gg.deleted
-                    })
-                    .ok_or_else(|| {
-                        crate::io::IoError::NotFound(format!(
-                            "parent group '{parent_group_path}' not found"
-                        ))
-                    })?,
-            )
+            Some(self.live_group_named(parent_group_path).ok_or_else(|| {
+                crate::io::IoError::NotFound(format!(
+                    "parent group '{parent_group_path}' not found"
+                ))
+            })?)
         };
 
         // Resolve the target. Dataset names are stored without a leading
@@ -8292,19 +8283,11 @@ impl Hdf5Writer {
         let parent = if parent_group_path == "/" {
             None
         } else {
-            Some(
-                self.group_refs()
-                    .iter()
-                    .position(|g| {
-                        let gg = g.lock();
-                        gg.name == parent_group_path && !gg.deleted
-                    })
-                    .ok_or_else(|| {
-                        crate::io::IoError::NotFound(format!(
-                            "parent group '{parent_group_path}' not found"
-                        ))
-                    })?,
-            )
+            Some(self.live_group_named(parent_group_path).ok_or_else(|| {
+                crate::io::IoError::NotFound(format!(
+                    "parent group '{parent_group_path}' not found"
+                ))
+            })?)
         };
 
         self.ensure_name_free(&self.link_full_path(parent, link_name))?;
@@ -8390,13 +8373,10 @@ impl Hdf5Writer {
         name: &str,
     ) -> IoResult<(usize, DatatypeMessage)> {
         let name = self.canonical_dataset_path(name.trim_start_matches('/'));
-        let all = self.committed_datatypes_vec();
-        all.iter()
-            .position(|c| self.parent_alive(c.parent) && c.name == name)
-            .map(|i| (i, all[i].datatype.clone()))
-            .ok_or_else(|| {
-                crate::io::IoError::NotFound(format!("no committed datatype named '{name}'"))
-            })
+        let i = self.live_datatype_named(&name).ok_or_else(|| {
+            crate::io::IoError::NotFound(format!("no committed datatype named '{name}'"))
+        })?;
+        Ok((i, self.committed_datatypes.lock()[i].datatype.clone()))
     }
 
     /// Record that dataset `dataset` stores its datatype as a pointer to the
@@ -8539,17 +8519,15 @@ impl Hdf5Writer {
     /// straight at the object header, as in libhdf5), so the existing link's
     /// target is the answer.
     pub(crate) fn resolve_object(&self, path: &str) -> Option<HardLinkTarget> {
-        if let Some(idx) = self.dataset_refs().iter().position(|d| {
-            let g = d.lock();
-            !g.deleted && g.name.trim_start_matches('/') == path
-        }) {
+        let hits = self.name_hits(path);
+        if let Some(idx) = self.live_dataset_in(&hits, path) {
             return Some(HardLinkTarget::Dataset(idx));
         }
-        if let Some(idx) = self.group_refs().iter().position(|g| {
-            let gg = g.lock();
-            !gg.deleted && gg.name.trim_start_matches('/') == path
-        }) {
+        if let Some(idx) = self.live_group_in(&hits, path) {
             return Some(HardLinkTarget::Group(idx));
+        }
+        if !hits.contains(&NameHit::HardLink) {
+            return None;
         }
         self.hard_links_vec().iter().find_map(|l| {
             (self.hard_link_emitted(l) && self.hard_link_full_path(l) == path).then_some(l.target)
@@ -8989,12 +8967,7 @@ impl Hdf5Writer {
 
     fn group_index(&self, path: &str) -> IoResult<usize> {
         let path = self.canonical_group_path(path);
-        self.group_refs()
-            .iter()
-            .position(|g| {
-                let gg = g.lock();
-                gg.name == path && !gg.deleted
-            })
+        self.live_group_named(&path)
             .ok_or_else(|| crate::io::IoError::NotFound(format!("group '{path}' not found")))
     }
 
@@ -13399,15 +13372,10 @@ impl Hdf5Writer {
             AttrTarget::Root => Ok(f(&mut self.root_attributes.lock())),
             AttrTarget::Group(path) => {
                 let path = self.canonical_group_path(path);
-                for grp in self.group_refs() {
-                    let mut g = grp.lock();
-                    if g.name == path && !g.deleted {
-                        return Ok(f(&mut g.attributes));
-                    }
-                }
-                Err(crate::io::IoError::NotFound(format!(
-                    "group '{path}' not found"
-                )))
+                let gi = self.live_group_named(&path).ok_or_else(|| {
+                    crate::io::IoError::NotFound(format!("group '{path}' not found"))
+                })?;
+                Ok(f(&mut self.grp(gi).lock().attributes))
             }
             AttrTarget::Dataset(index) => {
                 let count = self.dataset_count();
@@ -17892,10 +17860,7 @@ impl Hdf5Writer {
         meta: &FileMeta,
     ) -> IoResult<Option<CommittedDatatypeInfo>> {
         let path = self.canonical_dataset_path(path);
-        let committed = self
-            .committed_datatypes_vec()
-            .iter()
-            .position(|c| c.name == path && self.parent_alive(c.parent));
+        let committed = self.live_datatype_named(&path);
         if let Some(i) = committed {
             let header = self.build_committed_datatype_header(
                 i,
