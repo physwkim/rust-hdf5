@@ -2800,7 +2800,7 @@ enum CollectedObject {
 /// "modelled or preserved" is a property of the walk rather than of whatever
 /// each later stage happened to be able to decode.
 struct ReopenWalk<'a> {
-    handle: &'a mut FileHandle,
+    handle: &'a FileHandle,
     meta: &'a crate::io::FileMeta,
     out: CollectedLinks,
     /// Object headers already descended into, so hard-link cycles end.
@@ -2808,7 +2808,7 @@ struct ReopenWalk<'a> {
 }
 
 impl<'a> ReopenWalk<'a> {
-    fn new(handle: &'a mut FileHandle, meta: &'a crate::io::FileMeta) -> Self {
+    fn new(handle: &'a FileHandle, meta: &'a crate::io::FileMeta) -> Self {
         Self {
             handle,
             meta,
@@ -2828,7 +2828,7 @@ impl<'a> ReopenWalk<'a> {
     /// and an object is modelled only when each message the model consumes
     /// decoded. See [`ObjectPlan`] for why anything else must keep its bytes.
     fn plan(&mut self, addr: u64) -> IoResult<ObjectPlan> {
-        let (handle, meta) = (&mut *self.handle, self.meta);
+        let (handle, meta) = (self.handle, self.meta);
         let ctx = &meta.ctx;
         use crate::format::messages::data_layout::DataLayoutMessage;
         use crate::format::messages::dataspace::DataspaceMessage;
@@ -3277,7 +3277,7 @@ impl<'a> ReopenWalk<'a> {
 /// rewrites what the registry holds, so an index rebuilt from the part of
 /// it that decoded would strand every chunk it could not read.
 fn rebuild_dataset(
-    handle: &mut FileHandle,
+    handle: &FileHandle,
     meta: &FileMeta,
     file_size: u64,
     name: String,
@@ -6141,7 +6141,7 @@ impl Hdf5Writer {
     /// no file-space info message, one that does not persist, and one whose
     /// strategy keeps no managers at all.
     fn reopen_free_space(
-        handle: &mut FileHandle,
+        handle: &FileHandle,
         meta: &crate::io::FileMeta,
         ext: &crate::io::reader::SuperblockExtension,
     ) -> IoResult<ReopenedFreeSpace> {
@@ -6169,7 +6169,7 @@ impl Hdf5Writer {
     }
 
     fn reopen_shared_messages(
-        handle: &mut FileHandle,
+        handle: &FileHandle,
         meta: &crate::io::FileMeta,
         ext: &crate::io::reader::SuperblockExtension,
         epoch: &Epoch,
@@ -6291,10 +6291,7 @@ impl Hdf5Writer {
         // needs the same file-level parameters: a v2/v3 superblock carries no
         // B-tree K values, and only the extension can override the defaults.
         let (meta, ext) = crate::io::reader::Hdf5Reader::read_extension_and_meta(
-            &mut handle,
-            ctx,
-            sb_btree,
-            ext_addr,
+            &handle, ctx, sb_btree, ext_addr,
         )?;
 
         // A file with shared object header messages keeps datatypes,
@@ -6306,7 +6303,7 @@ impl Hdf5Writer {
         // old one's blocks — which is sound exactly while no header keeping
         // its bytes still points into the old heap. The walk below is what
         // settles that.
-        let sohm = Self::reopen_shared_messages(&mut handle, &meta, &ext, &epoch)?;
+        let sohm = Self::reopen_shared_messages(&handle, &meta, &ext, &epoch)?;
 
         // The extension is external truth this close rewrites, so what it held
         // is captured whole here — before anything else reads the file — and
@@ -6317,9 +6314,7 @@ impl Hdf5Writer {
             Box::new(CarriedExtension::none(&epoch))
         } else {
             let (carried, blocks) = crate::io::object_header_io::superblock_extension_messages(
-                &mut handle,
-                &meta,
-                ext_addr,
+                &handle, &meta, ext_addr,
             )?;
             Box::new(CarriedExtension {
                 superseded: blocks,
@@ -6331,14 +6326,14 @@ impl Hdf5Writer {
         // The managers that extension's file-space info message names, read
         // before anything allocates: the sections they hold are file space
         // this session may hand out, and the close rewrites them.
-        let reopened_free_space = Self::reopen_free_space(&mut handle, &meta, &ext)?;
+        let reopened_free_space = Self::reopen_free_space(&handle, &meta, &ext)?;
 
         // Discover links from root group (and subgroups recursively). Every
         // object is classified before it is registered, and the root is the
         // one object with no alternative: its header must be rewritten to
         // hold anything new, so an unmodellable root is refused here rather
         // than rewritten into whatever this writer could read of it.
-        let mut walk = ReopenWalk::new(&mut handle, &meta);
+        let mut walk = ReopenWalk::new(&handle, &meta);
         let root = match walk.plan(root_addr)? {
             ObjectPlan::Group(parts) => parts,
             ObjectPlan::Dataset(_) => {
@@ -6448,7 +6443,7 @@ impl Hdf5Writer {
                 CollectedObject::Dataset(parts) => *parts,
             };
             let dense_attrs = parts.dense.attrs.clone();
-            match rebuild_dataset(&mut handle, &meta, file_size, name.clone(), obj_addr, parts) {
+            match rebuild_dataset(&handle, &meta, file_size, name.clone(), obj_addr, parts) {
                 Ok(info) => {
                     if let Some(ainfo) = dense_attrs {
                         dataset_dense.push((existing_datasets.len(), ainfo));
@@ -6603,9 +6598,7 @@ impl Hdf5Writer {
                     continue;
                 };
                 if let Some(blocks) = crate::io::object_header_io::blocks_shared_message_rebuild(
-                    &mut handle,
-                    &meta,
-                    address,
+                    &handle, &meta, address,
                 )? {
                     let why = entry
                         .reason
@@ -17919,7 +17912,7 @@ impl Hdf5Writer {
     fn live_named_datatype(
         &self,
         path: &str,
-        view: &mut FileHandle,
+        view: &FileHandle,
         meta: &FileMeta,
     ) -> IoResult<Option<CommittedDatatypeInfo>> {
         let path = self.canonical_dataset_path(path);
@@ -17953,7 +17946,7 @@ impl Hdf5Writer {
     fn live_dataset_messages(
         &self,
         index: usize,
-        view: &mut FileHandle,
+        view: &FileHandle,
         meta: &FileMeta,
     ) -> IoResult<DatasetMessages> {
         let attributes = match self.kept_dataset_header(index) {
@@ -23002,7 +22995,7 @@ mod tests {
             w.close().unwrap();
         }
 
-        let mut w = read_only_append(&path);
+        let w = read_only_append(&path);
         let info = w
             .free_space
             .as_deref()
@@ -23017,7 +23010,7 @@ mod tests {
             }
         }
 
-        let found = crate::io::free_space_io::read_managers(&mut w.handle, &w.ctx, &info).unwrap();
+        let found = crate::io::free_space_io::read_managers(&w.handle, &w.ctx, &info).unwrap();
         let inside = |b: &FreeBlock| b.addr >= raw_addr && b.addr + b.len <= raw_addr + raw_len;
         let raw: Vec<&FreeBlock> = found
             .sections
@@ -23061,7 +23054,7 @@ mod tests {
         );
         append_one(&path, "added", false);
 
-        let mut w = read_only_append(&path);
+        let w = read_only_append(&path);
         let info = w
             .free_space
             .as_deref()
@@ -23078,7 +23071,7 @@ mod tests {
             info.fs_addr.iter().any(|&a| a != UNDEF_ADDR),
             "the rewritten file records nothing free"
         );
-        crate::io::free_space_io::read_managers(&mut w.handle, &w.ctx, &info).unwrap();
+        crate::io::free_space_io::read_managers(&w.handle, &w.ctx, &info).unwrap();
         drop(w);
         let _ = std::fs::remove_file(&path);
     }
@@ -23092,7 +23085,7 @@ mod tests {
         let path = fixture_copy("fsm_persist_page.h5", "fsm_paged_pages");
         append_one(&path, "added", false);
 
-        let mut w = read_only_append(&path);
+        let w = read_only_append(&path);
         let info = w
             .free_space
             .as_deref()
@@ -23100,7 +23093,7 @@ mod tests {
             .info
             .clone();
         let page = info.page_size;
-        let found = crate::io::free_space_io::read_managers(&mut w.handle, &w.ctx, &info).unwrap();
+        let found = crate::io::free_space_io::read_managers(&w.handle, &w.ctx, &info).unwrap();
         let mut kind_of_page: std::collections::HashMap<u64, FreeSpaceManager> =
             std::collections::HashMap::new();
         for section in &found.sections {

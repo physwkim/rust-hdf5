@@ -590,7 +590,7 @@ impl Catalog {
 /// it declares, and [`CatalogWalk::child`] is the single place a child is
 /// classified, recorded and descended into.
 struct CatalogWalk<'a> {
-    handle: &'a mut FileHandle,
+    handle: &'a FileHandle,
     meta: &'a FileMeta,
     catalog: Catalog,
     /// Object headers already descended into, keyed to the first path that
@@ -606,7 +606,7 @@ impl<'a> CatalogWalk<'a> {
 
     /// Start a walk at the root group's object header address, seeded so a
     /// hard link cycling back to the root is not descended into again.
-    fn new(handle: &'a mut FileHandle, meta: &'a FileMeta, root_addr: u64) -> Self {
+    fn new(handle: &'a FileHandle, meta: &'a FileMeta, root_addr: u64) -> Self {
         let mut visited = std::collections::HashMap::new();
         visited.insert(root_addr, String::new());
         Self {
@@ -2310,7 +2310,7 @@ fn copy_matched_selections(
 /// which a cap would turn into silent data loss.
 ///
 /// A free function (not a method) so both [`Hdf5Reader::read_heap_collection`]
-/// and the static dataset-open path (which only has a `&mut FileHandle`, not
+/// and the static dataset-open path (which only has a `&FileHandle`, not
 /// a full `&mut Hdf5Reader`) share the one implementation.
 fn read_heap_collection_from(
     handle: &FileHandle,
@@ -3297,8 +3297,8 @@ impl Hdf5Reader {
         self.datasets.held_at(position)
     }
 
-    pub(crate) fn live_parts(&mut self) -> (&mut FileHandle, &FileMeta) {
-        (&mut self.handle, &self.meta)
+    pub(crate) fn live_parts(&self) -> (&FileHandle, &FileMeta) {
+        (&self.handle, &self.meta)
     }
 
     /// Returns the dataset's catalog position, `None` when it is unreadable.
@@ -3308,7 +3308,7 @@ impl Hdf5Reader {
         cache: Option<HeldChunkCache>,
     ) -> Option<usize> {
         let path = messages.name.clone();
-        match Self::dataset_read_info(&mut self.handle, &self.meta.ctx, messages) {
+        match Self::dataset_read_info(&self.handle, &self.meta.ctx, messages) {
             Ok(mut info) => {
                 if info.virtual_mappings.is_some() {
                     info.virtual_stored_dims = Some(info.dataspace.dims.clone());
@@ -3378,7 +3378,7 @@ impl Hdf5Reader {
     }
 
     /// Open a file with v2/v3 superblock (existing code path).
-    fn open_v2v3(mut handle: FileHandle, origin: Origin) -> IoResult<Self> {
+    fn open_v2v3(handle: FileHandle, origin: Origin) -> IoResult<Self> {
         let sb = load_superblock_v2v3(&handle)?;
 
         let ctx = FormatContext {
@@ -3389,7 +3389,7 @@ impl Hdf5Reader {
         // A v2/v3 superblock has no room for the B-tree K values, so they are
         // the library defaults unless the extension carries the K message.
         let (meta, ext) = Self::read_extension_and_meta(
-            &mut handle,
+            &handle,
             ctx,
             BTreeV1Config::default(),
             sb.superblock_extension_address,
@@ -3397,13 +3397,13 @@ impl Hdf5Reader {
 
         // Read root group object header, following continuation blocks.
         let root_header =
-            Self::read_object_header_full(&mut handle, &meta, sb.root_group_object_header_address)?;
+            Self::read_object_header_full(&handle, &meta, sb.root_group_object_header_address)?;
 
         // Walk the root group to discover datasets, group attributes, and
         // every group path that exists, from whichever storage each group's
         // own header declares.
         let catalog = Self::build_catalog(
-            &mut handle,
+            &handle,
             &meta,
             Some(&root_header),
             sb.root_group_object_header_address,
@@ -3411,7 +3411,7 @@ impl Hdf5Reader {
         )?;
 
         // Collect root group attributes
-        let root_attributes = collect_object_attributes(&mut handle, &ctx, &root_header);
+        let root_attributes = collect_object_attributes(&handle, &ctx, &root_header);
         // A v2/v3 root group is always addressed directly by the superblock,
         // never through a symbol-table scratch-pad.
         let root_link_storage = describe_link_storage(Some(&root_header), &ctx, None);
@@ -3448,7 +3448,7 @@ impl Hdf5Reader {
     }
 
     /// Open a file with v0/v1 superblock (legacy format).
-    fn open_v0v1(mut handle: FileHandle, sb_buf: &[u8], origin: Origin) -> IoResult<Self> {
+    fn open_v0v1(handle: FileHandle, sb_buf: &[u8], origin: Origin) -> IoResult<Self> {
         let sb = SuperblockV0V1::decode(sb_buf)?;
 
         let ctx = FormatContext {
@@ -3466,23 +3466,19 @@ impl Hdf5Reader {
                 .indexed_storage_k
                 .unwrap_or(BTreeV1Config::default().chunk_internal_k),
         };
-        let (meta, ext) = Self::read_extension_and_meta(
-            &mut handle,
-            ctx,
-            sb_btree,
-            sb.superblock_extension_address,
-        )?;
+        let (meta, ext) =
+            Self::read_extension_and_meta(&handle, ctx, sb_btree, sb.superblock_extension_address)?;
 
         let ste = &sb.root_symbol_table_entry;
         let root_obj_addr = ste.obj_header_addr;
         let ste_stab = ste.cached_symbol_table();
 
         // Read the root group's object header (following continuations).
-        let root_hdr = Self::read_object_header_full(&mut handle, &meta, root_obj_addr).ok();
+        let root_hdr = Self::read_object_header_full(&handle, &meta, root_obj_addr).ok();
 
         // Collect the root group's own attributes.
         let root_attributes = match root_hdr {
-            Some(ref h) => collect_object_attributes(&mut handle, &ctx, h),
+            Some(ref h) => collect_object_attributes(&handle, &ctx, h),
             None => ObjectAttributes::default(),
         };
         // The root group's own link storage and link creation-order, from
@@ -3498,13 +3494,8 @@ impl Hdf5Reader {
         // the scratch-pad only as the symbol-table addresses — and only for a
         // symbol-table root group (`H5G_CACHED_STAB`), which is the one cache
         // type those two addresses mean anything for.
-        let catalog = Self::build_catalog(
-            &mut handle,
-            &meta,
-            root_hdr.as_ref(),
-            root_obj_addr,
-            ste_stab,
-        )?;
+        let catalog =
+            Self::build_catalog(&handle, &meta, root_hdr.as_ref(), root_obj_addr, ste_stab)?;
 
         Ok(Self {
             handle,
@@ -3544,7 +3535,7 @@ impl Hdf5Reader {
     /// v1-B-tree-"K" message replaces all three ranks when present, exactly as
     /// `H5F__super_read` does after `H5O_msg_read(&ext_loc, H5O_BTREEK_ID)`.
     pub(crate) fn read_extension_and_meta(
-        handle: &mut FileHandle,
+        handle: &FileHandle,
         ctx: FormatContext,
         sb_btree: BTreeV1Config,
         ext_addr: u64,
@@ -3593,7 +3584,7 @@ impl Hdf5Reader {
     /// contains is needed to decode it. This is also how the writer's append
     /// path learns what the file declares before it rewrites anything.
     pub(crate) fn superblock_extension_at(
-        handle: &mut FileHandle,
+        handle: &FileHandle,
         ctx: FormatContext,
         btree: BTreeV1Config,
         ext_addr: u64,
@@ -3616,7 +3607,7 @@ impl Hdf5Reader {
     /// crate does not model is skipped, as an unknown non-critical message is
     /// elsewhere.
     fn read_superblock_extension(
-        handle: &mut FileHandle,
+        handle: &FileHandle,
         meta: &FileMeta,
         addr: u64,
     ) -> IoResult<SuperblockExtension> {
@@ -3681,7 +3672,7 @@ impl Hdf5Reader {
     /// decode; `root_stab` then carries the superblock symbol-table entry's
     /// cached B-tree and local heap, which is enough to list a legacy file.
     fn build_catalog(
-        handle: &mut FileHandle,
+        handle: &FileHandle,
         meta: &FileMeta,
         root_header: Option<&ObjectHeader>,
         root_addr: u64,
@@ -3754,7 +3745,7 @@ impl Hdf5Reader {
 
     /// Recursively walk a B-tree v1 to collect leaf-level SNOD addresses.
     fn collect_snod_addresses(
-        handle: &mut FileHandle,
+        handle: &FileHandle,
         meta: &FileMeta,
         tree_addr: u64,
         depth: usize,
@@ -3801,7 +3792,7 @@ impl Hdf5Reader {
     /// body. One owner for both halves of the crate — see
     /// [`crate::io::object_header_io`].
     fn read_object_header_full(
-        handle: &mut FileHandle,
+        handle: &FileHandle,
         meta: &FileMeta,
         addr: u64,
     ) -> IoResult<ObjectHeader> {
@@ -3814,7 +3805,7 @@ impl Hdf5Reader {
     /// format does not forbid it being a reference in turn, so it goes
     /// through the same resolver every other datatype message does.
     pub(crate) fn committed_datatype(
-        handle: &mut FileHandle,
+        handle: &FileHandle,
         header: &ObjectHeader,
         meta: &FileMeta,
     ) -> CommittedDatatypeInfo {
@@ -3861,7 +3852,7 @@ impl Hdf5Reader {
     /// unreadable. A failed *attribute* decode leaves the dataset itself
     /// readable, so it does not.
     fn classify_object(
-        handle: &mut FileHandle,
+        handle: &FileHandle,
         header: &ObjectHeader,
         meta: &FileMeta,
         name: &str,
@@ -4040,7 +4031,7 @@ impl Hdf5Reader {
 
     /// The error is why the dataset cannot be read.
     fn dataset_read_info(
-        handle: &mut FileHandle,
+        handle: &FileHandle,
         ctx: &FormatContext,
         messages: DatasetMessages,
     ) -> Result<DatasetReadInfo, String> {
@@ -4162,7 +4153,7 @@ impl Hdf5Reader {
     /// string itself lives in a separate on-disk local heap, exactly like a
     /// v0/v1 group's link names — see [`local_heap_get_string`]).
     pub(crate) fn resolve_external_file_slots(
-        handle: &mut FileHandle,
+        handle: &FileHandle,
         ctx: &FormatContext,
         efl: &ExternalFileListMessage,
     ) -> IoResult<Vec<ExternalFileSegment>> {
@@ -4403,11 +4394,11 @@ impl Hdf5Reader {
     /// includes every file written without `persist`. The strategy is not
     /// consulted: a manager's header and section-info blocks have one layout
     /// whichever strategy allocated the space they describe.
-    pub fn tracked_free_space(&mut self) -> IoResult<u64> {
+    pub fn tracked_free_space(&self) -> IoResult<u64> {
         let Some(info) = self.ext.file_space_info.clone() else {
             return Ok(0);
         };
-        crate::io::free_space_io::tracked_free_space(&mut self.handle, &self.meta.ctx, &info)
+        crate::io::free_space_io::tracked_free_space(&self.handle, &self.meta.ctx, &info)
     }
 
     /// Size in bytes of the userblock preceding the superblock: the offset the
@@ -5178,9 +5169,9 @@ impl Hdf5Reader {
     /// header chain: every other read path resolves shared pointers into
     /// bodies and clears the flag on the way through, which is exactly the
     /// evidence wanted here.
-    pub fn object_message_storage(&mut self, path: &str) -> IoResult<Vec<(u8, MessageStorage)>> {
+    pub fn object_message_storage(&self, path: &str) -> IoResult<Vec<(u8, MessageStorage)>> {
         let addr = self.object_header_address(path)?;
-        crate::io::object_header_io::read_header_message_storage(&mut self.handle, &self.meta, addr)
+        crate::io::object_header_io::read_header_message_storage(&self.handle, &self.meta, addr)
     }
 
     /// The flags byte of every message the object header of `path` holds, as
@@ -5191,38 +5182,36 @@ impl Hdf5Reader {
     /// (`H5O__debug_real`, H5Odbg.c:409-455). It says which messages the
     /// library may cache as never-changing and which it refuses to share, and
     /// nothing else in the file records either.
-    pub fn object_message_flags(&mut self, path: &str) -> IoResult<Vec<(u8, u8)>> {
+    pub fn object_message_flags(&self, path: &str) -> IoResult<Vec<(u8, u8)>> {
         let addr = self.object_header_address(path)?;
-        crate::io::object_header_io::read_header_message_flags(&mut self.handle, &self.meta, addr)
+        crate::io::object_header_io::read_header_message_flags(&self.handle, &self.meta, addr)
     }
 
     /// The class and version of every datatype message the object at `path`
     /// carries, outermost first; see
     /// [`DatatypeMessage::decode_versions`](crate::format::messages::datatype::DatatypeMessage::decode_versions).
     pub fn object_datatype_versions(
-        &mut self,
+        &self,
         path: &str,
     ) -> IoResult<Vec<crate::format::messages::datatype::DatatypeNodeVersion>> {
         let addr = self.object_header_address(path)?;
-        crate::io::object_header_io::read_header_datatype_versions(
-            &mut self.handle,
-            &self.meta,
-            addr,
-        )
+        crate::io::object_header_io::read_header_datatype_versions(&self.handle, &self.meta, addr)
     }
 
     /// Whether the object at `path` records its times —
     /// `H5Pget_obj_track_times` on the property list it was created with, read
     /// back from the header that answers it; see
     /// [`ObjectHeader::recorded_times`](crate::format::object_header::ObjectHeader::recorded_times).
-    pub fn object_records_times(&mut self, path: &str) -> IoResult<bool> {
+    pub fn object_records_times(&self, path: &str) -> IoResult<bool> {
         let addr = self.object_header_address(path)?;
-        Ok(crate::io::object_header_io::read_header_recorded_times(
-            &mut self.handle,
-            &self.meta,
-            addr,
-        )?
-        .is_some())
+        Ok(
+            crate::io::object_header_io::read_header_recorded_times(
+                &self.handle,
+                &self.meta,
+                addr,
+            )?
+            .is_some(),
+        )
     }
 
     /// The object header address `path` names.
@@ -6333,7 +6322,7 @@ impl Hdf5Reader {
         // The superblock extension can also have changed under SWMR (a new
         // free-space or shared-message table), so re-read it before the walk.
         let (meta, ext) = Self::read_extension_and_meta(
-            &mut self.handle,
+            &self.handle,
             ctx,
             self.meta.btree,
             sb.superblock_extension_address,
@@ -6341,14 +6330,14 @@ impl Hdf5Reader {
 
         // Re-read root group object header, following continuation blocks.
         let root_header = Self::read_object_header_full(
-            &mut self.handle,
+            &self.handle,
             &meta,
             sb.root_group_object_header_address,
         )?;
 
         // Re-scan datasets, group attributes, group paths, and link records.
         let catalog = Self::build_catalog(
-            &mut self.handle,
+            &self.handle,
             &meta,
             Some(&root_header),
             sb.root_group_object_header_address,
@@ -7345,7 +7334,7 @@ fn incomplete_error(owner: &str, reason: &str) -> crate::io::IoError {
 /// index will not read — marks the whole set incomplete, so the object reports
 /// the failure rather than a short list.
 pub(crate) fn collect_object_attributes(
-    handle: &mut FileHandle,
+    handle: &FileHandle,
     ctx: &FormatContext,
     header: &ObjectHeader,
 ) -> ObjectAttributes {
@@ -8487,7 +8476,7 @@ mod tests {
     ) -> Result<Vec<String>, String> {
         let path = temp_path("collect");
         std::fs::File::create(&path).unwrap();
-        let mut handle = FileHandle::open_read(&path).unwrap();
+        let handle = FileHandle::open_read(&path).unwrap();
         let ctx = FormatContext {
             sizeof_addr: 8,
             sizeof_size: 8,
@@ -8497,7 +8486,7 @@ mod tests {
             times: None,
             messages,
         };
-        let attrs = collect_object_attributes(&mut handle, &ctx, &header);
+        let attrs = collect_object_attributes(&handle, &ctx, &header);
         drop(handle);
         let _ = std::fs::remove_file(&path);
         attrs

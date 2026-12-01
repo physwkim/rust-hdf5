@@ -70,7 +70,7 @@ const MAX_SHARED_DEPTH: usize = 8;
 /// heap or its committed object header and its flag cleared, so no caller can
 /// hand a shared pointer to a message decoder.
 pub(crate) fn read_object_header_full(
-    handle: &mut FileHandle,
+    handle: &FileHandle,
     meta: &FileMeta,
     addr: u64,
 ) -> IoResult<ObjectHeader> {
@@ -90,7 +90,7 @@ pub(crate) type HeaderBlocks = Vec<(u64, u64)>;
 /// first leaves each continuation block behind as space no free-space manager
 /// records and no object claims.
 pub(crate) fn read_object_header_with_blocks(
-    handle: &mut FileHandle,
+    handle: &FileHandle,
     meta: &FileMeta,
     addr: u64,
 ) -> IoResult<(ObjectHeader, HeaderBlocks)> {
@@ -106,7 +106,7 @@ pub(crate) fn read_object_header_with_blocks(
 /// bodies and clears the flag: the flags byte is the observable here, so a
 /// reader that has already resolved the header cannot answer this.
 pub(crate) fn read_header_message_storage(
-    handle: &mut FileHandle,
+    handle: &FileHandle,
     meta: &FileMeta,
     addr: u64,
 ) -> IoResult<Vec<(u8, MessageStorage)>> {
@@ -138,7 +138,7 @@ pub(crate) fn read_header_message_storage(
 /// allocation strategy, so both say what the header was sized at rather than
 /// what it holds.
 pub(crate) fn read_header_message_flags(
-    handle: &mut FileHandle,
+    handle: &FileHandle,
     meta: &FileMeta,
     addr: u64,
 ) -> IoResult<Vec<(u8, u8)>> {
@@ -160,7 +160,7 @@ pub(crate) fn read_header_message_flags(
 /// own, which is what `H5O__shared_debug` makes `h5debug` print too
 /// (H5Oshared.c:682-706).
 pub(crate) fn read_header_datatype_versions(
-    handle: &mut FileHandle,
+    handle: &FileHandle,
     meta: &FileMeta,
     addr: u64,
 ) -> IoResult<Vec<DatatypeNodeVersion>> {
@@ -184,7 +184,7 @@ pub(crate) fn read_header_datatype_versions(
 /// keeps its time in a message, and the resolving read path is one more thing
 /// between the bytes and the answer than this question needs.
 pub(crate) fn read_header_recorded_times(
-    handle: &mut FileHandle,
+    handle: &FileHandle,
     meta: &FileMeta,
     addr: u64,
 ) -> IoResult<Option<crate::format::object_header::ObjectTimes>> {
@@ -216,7 +216,7 @@ pub(crate) struct ExtensionMessage {
 /// the shared-message table, whose storage the caller lays out afresh and
 /// whose address it therefore recomputes.
 pub(crate) fn superblock_extension_messages(
-    handle: &mut FileHandle,
+    handle: &FileHandle,
     meta: &FileMeta,
     addr: u64,
 ) -> IoResult<(Vec<ExtensionMessage>, HeaderBlocks)> {
@@ -244,7 +244,7 @@ pub(crate) fn superblock_extension_messages(
 /// [`read_object_header_full`], with the committed-message indirection depth
 /// already reached.
 fn read_object_header_at(
-    handle: &mut FileHandle,
+    handle: &FileHandle,
     meta: &FileMeta,
     addr: u64,
     depth: usize,
@@ -349,7 +349,7 @@ fn read_header_chain(
 /// The reopen asks this of every object it will keep by its bytes, which is
 /// the one thing a rebuilt shared-message table can break.
 pub(crate) fn blocks_shared_message_rebuild(
-    handle: &mut FileHandle,
+    handle: &FileHandle,
     meta: &FileMeta,
     addr: u64,
 ) -> IoResult<Option<&'static str>> {
@@ -391,7 +391,7 @@ pub(crate) fn blocks_shared_message_rebuild(
 /// therefore asks this of the *raw* chain and re-emits the pointer, so
 /// `H5Tget_class`-level equality and `H5Tcommitted` both survive it.
 pub(crate) fn committed_datatype_address(
-    handle: &mut FileHandle,
+    handle: &FileHandle,
     meta: &FileMeta,
     addr: u64,
 ) -> IoResult<Option<u64>> {
@@ -451,7 +451,7 @@ fn shared_attribute_fields(body: &[u8]) -> [Option<&[u8]>; 2] {
 /// bytes at many call sites, so the substitution happens once here instead:
 /// after this returns, `msg.data` is the message.
 fn resolve_shared_messages(
-    handle: &mut FileHandle,
+    handle: &FileHandle,
     meta: &FileMeta,
     header: &mut ObjectHeader,
     self_addr: u64,
@@ -512,7 +512,7 @@ fn resolve_shared_messages(
 /// committed pointer that names that same header — an attribute whose
 /// datatype is the committed datatype it hangs off.
 fn resolve_shared_body(
-    handle: &mut FileHandle,
+    handle: &FileHandle,
     meta: &FileMeta,
     msg_type: u8,
     ptr_bytes: &[u8],
@@ -597,7 +597,7 @@ fn resolve_shared_body(
 /// alignment applies only to version 1, so a rewritten attribute never needs
 /// padding recomputed.
 fn resolve_shared_attribute_fields(
-    handle: &mut FileHandle,
+    handle: &FileHandle,
     meta: &FileMeta,
     body: &[u8],
     siblings: &[ObjectHeaderMessage],
@@ -626,7 +626,7 @@ fn resolve_shared_attribute_fields(
         }));
     }
 
-    let resolve = |handle: &mut FileHandle, msg_type: u8, range: std::ops::Range<usize>| {
+    let resolve = |handle: &FileHandle, msg_type: u8, range: std::ops::Range<usize>| {
         resolve_shared_body(
             handle,
             meta,
@@ -774,7 +774,7 @@ fn parse_continuation_block(
 /// a datatype would read `H5O_shared_t`'s version byte as a version and class
 /// of its own rather than fail.
 pub(crate) fn read_datatype_message(
-    handle: &mut FileHandle,
+    handle: &FileHandle,
     meta: &FileMeta,
     msg: &ObjectHeaderMessage,
 ) -> IoResult<DatatypeMessage> {
