@@ -520,6 +520,40 @@ fn a_source_in_another_file_that_points_back_reads_the_session() {
 }
 
 #[test]
+fn a_source_named_through_an_external_link_back_reads_the_session() {
+    let dir = tmp_dir("vds_elink_back");
+    {
+        let other = H5File::create(dir.join("other.h5")).unwrap();
+        other
+            .create_external_link("lnk", "main.h5", "/local")
+            .unwrap();
+        other.close().unwrap();
+    }
+    let path = dir.join("main.h5");
+    let file = H5File::create(&path).unwrap();
+    let local = file
+        .new_dataset::<i32>()
+        .shape([4])
+        .chunk(&[2])
+        .create("local")
+        .unwrap();
+    local.write_raw(&seq(4, 10)).unwrap();
+    let v = file
+        .new_dataset::<i32>()
+        .shape([4])
+        .virtual_mapping(Selection::All, "other.h5", "lnk", Selection::All)
+        .create("v")
+        .unwrap();
+    assert_eq!(v.read_raw::<i32>().unwrap(), seq(4, 10));
+    local.write_slice(&[0], &[2], &[-1, -2]).unwrap();
+    assert_eq!(v.read_raw::<i32>().unwrap(), [-1, -2, 12, 13]);
+    drop((local, v));
+    file.close().unwrap();
+    assert_closed_reads(&path, &[("v", vec![-1, -2, 12, 13])]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn an_unlimited_source_in_another_file_that_points_back_reads_the_session() {
     let dir = tmp_dir("vds_back_unlimited");
     let unlimited = || Selection::Hyperslab {

@@ -6728,11 +6728,6 @@ impl Hdf5Reader {
         outer: &DatasetOpen,
     ) -> IoResult<Option<OpenSource<'a>>> {
         let dset_name = dset_name.trim_start_matches('/');
-        if std::ptr::eq(file, origin) {
-            if let Some(run) = &origin.run {
-                lock_cache(run).reached_sources.push(dset_name.to_string());
-            }
-        }
         let (reader, path) = match file.traverse(dset_name) {
             Traversal::Path { path, .. } => (file, path),
             Traversal::External { .. } => {
@@ -6742,6 +6737,11 @@ impl Hdf5Reader {
                 }
             }
         };
+        if std::ptr::eq(reader, origin) {
+            if let Some(run) = &origin.run {
+                lock_cache(run).reached_sources.push(path.clone());
+            }
+        }
         let Some(pos) = reader.datasets.position(&path) else {
             return Ok(None);
         };
