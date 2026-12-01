@@ -2256,9 +2256,8 @@ impl VirtualPlan {
     /// non-empty region `[starts, starts + counts)`, in mapping order, which
     /// is the order a later mapping overwrites an earlier one in.
     fn meeting(&self, starts: &[u64], counts: &[u64]) -> impl Iterator<Item = usize> {
-        let hi: Vec<u64> = starts.iter().zip(counts).map(|(s, c)| s + c - 1).collect();
         let mut hits = self.unboxed.clone();
-        self.tree.search(starts, &hi, &mut hits);
+        self.tree.search(starts, counts, &mut hits);
         hits.sort_unstable();
         hits.into_iter()
     }

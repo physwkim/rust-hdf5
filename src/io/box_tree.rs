@@ -96,27 +96,28 @@ impl BoxTree {
         }
     }
 
-    /// Append to `out` the id of every box meeting the inclusive box
-    /// `lo..=hi`, in no particular order.
-    pub(crate) fn search(&self, lo: &[u64], hi: &[u64], out: &mut Vec<usize>) {
-        if self.nodes.is_empty() {
+    /// Append to `out` the id of every box meeting the region of `counts`
+    /// elements from `starts`, in no particular order.
+    pub(crate) fn search(&self, starts: &[u64], counts: &[u64], out: &mut Vec<usize>) {
+        if !self.nodes.is_empty() {
+            self.visit(0, starts, counts, out);
+        }
+    }
+
+    fn visit(&self, n: usize, starts: &[u64], counts: &[u64], out: &mut Vec<usize>) {
+        let r = self.rank;
+        let meets =
+            |b: &[u64]| (0..r).all(|d| b[d] < starts[d] + counts[d] && b[r + d] >= starts[d]);
+        if !meets(&self.node_bounds[n * 2 * r..(n + 1) * 2 * r]) {
             return;
         }
-        let r = self.rank;
-        let meets = |b: &[u64]| (0..r).all(|d| b[d] <= hi[d] && b[r + d] >= lo[d]);
-        let mut stack = vec![0];
-        while let Some(n) = stack.pop() {
-            if !meets(&self.node_bounds[n * 2 * r..(n + 1) * 2 * r]) {
-                continue;
-            }
-            match self.nodes[n] {
-                Children::Nodes(a, b) => stack.extend(a..b),
-                Children::Boxes(a, b) => out.extend(
-                    (a..b)
-                        .filter(|&i| meets(&self.box_bounds[i * 2 * r..(i + 1) * 2 * r]))
-                        .map(|i| self.ids[i]),
-                ),
-            }
+        match self.nodes[n] {
+            Children::Nodes(a, b) => (a..b).for_each(|c| self.visit(c, starts, counts, out)),
+            Children::Boxes(a, b) => out.extend(
+                (a..b)
+                    .filter(|&i| meets(&self.box_bounds[i * 2 * r..(i + 1) * 2 * r]))
+                    .map(|i| self.ids[i]),
+            ),
         }
     }
 }
@@ -154,8 +155,9 @@ mod tests {
                 for _ in 0..200 {
                     let lo: Vec<u64> = (0..rank).map(|_| next(110)).collect();
                     let hi: Vec<u64> = lo.iter().map(|l| l + next(30)).collect();
+                    let counts: Vec<u64> = lo.iter().zip(&hi).map(|(l, h)| h - l + 1).collect();
                     let mut got = Vec::new();
-                    tree.search(&lo, &hi, &mut got);
+                    tree.search(&lo, &counts, &mut got);
                     got.sort_unstable();
                     let want: Vec<usize> = boxes
                         .iter()
@@ -179,11 +181,11 @@ mod tests {
             ],
         );
         let mut got = Vec::new();
-        tree.search(&[2, 2], &[3, 3], &mut got);
+        tree.search(&[2, 2], &[2, 2], &mut got);
         got.sort_unstable();
         assert_eq!(got, [7, 8]);
         got.clear();
-        tree.search(&[0, 3], &[2, 9], &mut got);
+        tree.search(&[0, 3], &[3, 7], &mut got);
         assert!(got.is_empty());
     }
 }
