@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use rust_hdf5::{H5File, Hdf5Error};
+use rust_hdf5::{H5File, Hdf5Error, Hyperslab, RegularHyperslab, Selection};
 
 fn tmp_path(tag: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -158,4 +158,120 @@ fn a_path_through_an_external_link_is_refused_whoever_made_the_link() {
             .map(drop),
         "reopen create",
     );
+}
+
+const SOURCES: [(&str, &str); 4] = [
+    ("alias", "data"),
+    ("soft", "data"),
+    ("g2/d", "g/d"),
+    ("gs/d", "g/d"),
+];
+
+fn link_sources(path: &std::path::Path) -> H5File {
+    let f = H5File::create(path).unwrap();
+    f.new_dataset::<i32>()
+        .shape([4usize])
+        .create("data")
+        .unwrap()
+        .write_raw(&[1, 2, 3, 4])
+        .unwrap();
+    f.create_group("g")
+        .unwrap()
+        .new_dataset::<i32>()
+        .shape([4usize])
+        .create("d")
+        .unwrap()
+        .write_raw(&[1, 2, 3, 4])
+        .unwrap();
+    f.root_group().link("alias", "/data").unwrap();
+    f.create_soft_link("soft", "/data").unwrap();
+    f.root_group().link("g2", "/g").unwrap();
+    f.create_soft_link("gs", "/g").unwrap();
+    f
+}
+
+fn add_virtual(f: &H5File, source: &str) {
+    f.new_dataset::<i32>()
+        .shape([4usize])
+        .fill_value(-1i32)
+        .virtual_mapping(Selection::All, ".", source, Selection::All)
+        .create("v")
+        .unwrap();
+}
+
+fn read_v(f: &H5File) -> Vec<i32> {
+    f.dataset("v").unwrap().read_raw::<i32>().unwrap()
+}
+
+#[test]
+fn a_write_session_reads_virtual_sources_named_through_links() {
+    for (source, target) in SOURCES {
+        let path = tmp_path("vds_session");
+        let f = link_sources(&path);
+        add_virtual(&f, source);
+        assert_eq!(read_v(&f), [1, 2, 3, 4], "{source}");
+        f.dataset(target).unwrap().write_raw(&[5, 6, 7, 8]).unwrap();
+        assert_eq!(read_v(&f), [5, 6, 7, 8], "{source} after the write");
+    }
+}
+
+#[test]
+fn a_reopened_file_reads_virtual_sources_named_through_its_links() {
+    for (source, target) in SOURCES {
+        let path = tmp_path("vds_reopen");
+        link_sources(&path).close().unwrap();
+        let f = H5File::open_rw(&path).unwrap();
+        add_virtual(&f, source);
+        assert_eq!(read_v(&f), [1, 2, 3, 4], "{source}");
+        f.dataset(target).unwrap().write_raw(&[5, 6, 7, 8]).unwrap();
+        assert_eq!(read_v(&f), [5, 6, 7, 8], "{source} after the write");
+    }
+}
+
+#[test]
+fn a_write_session_reads_through_a_group_s_hard_link_to_itself() {
+    let path = tmp_path("vds_self_link");
+    let f = link_sources(&path);
+    f.root_group()
+        .group("g")
+        .unwrap()
+        .link("self", "/g")
+        .unwrap();
+    add_virtual(&f, "g/self/d");
+    assert_eq!(read_v(&f), [1, 2, 3, 4]);
+}
+
+#[test]
+fn a_write_session_reads_printf_sources_built_through_a_soft_link() {
+    let path = tmp_path("vds_printf");
+    let f = H5File::create(&path).unwrap();
+    let g = f.create_group("g").unwrap();
+    for b in 0..4 {
+        g.new_dataset::<i32>()
+            .shape([2usize])
+            .create(&format!("block{b}"))
+            .unwrap()
+            .write_raw(&[10 * b, 10 * b + 1])
+            .unwrap();
+    }
+    f.create_soft_link("gs", "/g").unwrap();
+    let rows = Selection::Hyperslab {
+        rank: 2,
+        form: Hyperslab::Regular(RegularHyperslab {
+            start: vec![0, 0],
+            stride: vec![1, 1],
+            count: vec![u64::MAX, 1],
+            block: vec![1, 2],
+        }),
+    };
+    f.new_dataset::<i32>()
+        .shape([1usize, 2])
+        .max_shape(&[None, Some(2)])
+        .fill_value(-1i32)
+        .virtual_mapping(rows, ".", "gs/block%b", Selection::All)
+        .create("p")
+        .unwrap();
+    let p = f.dataset("p").unwrap();
+    assert_eq!(p.read_raw::<i32>().unwrap(), [0, 1, 10, 11, 20, 21, 30, 31]);
+    assert_eq!(p.shape(), [4, 2]);
 }

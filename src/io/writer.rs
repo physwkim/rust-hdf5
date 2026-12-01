@@ -539,6 +539,8 @@ pub(crate) fn new_epoch() -> Epoch {
 pub(crate) struct Slot<T> {
     cell: Lock<T>,
     epoch: Epoch,
+    /// A second generation every mutable borrow advances.
+    version: Option<Epoch>,
 }
 
 impl<T> Slot<T> {
@@ -546,13 +548,22 @@ impl<T> Slot<T> {
         Slot {
             cell: Lock::new(value),
             epoch: epoch.clone(),
+            version: None,
+        }
+    }
+    /// State a live view's link catalog is built from.
+    fn of_links(value: T, epoch: &Epoch, links: &Epoch) -> Self {
+        Slot {
+            cell: Lock::new(value),
+            epoch: epoch.clone(),
+            version: Some(links.clone()),
         }
     }
     pub(crate) fn lock(&self) -> SlotGuard<'_, T> {
         SlotGuard {
             guard: self.cell.lock(),
             epoch: &self.epoch,
-            version: None,
+            version: self.version.as_deref(),
             written: false,
         }
     }
@@ -646,9 +657,9 @@ pub(crate) struct DatasetCell {
     /// `info`: what a read view keeps about this dataset is current while
     /// this has not moved.
     version: Counter,
-    /// The datasets the last live read of this one reached through another
-    /// file: where the next read starts, which then checks it.
-    reached_back: Lock<Vec<usize>>,
+    /// The datasets the last live read of this one opened as virtual
+    /// dataset sources: where the next read starts, which then checks it.
+    reached_sources: Lock<Vec<usize>>,
 }
 
 impl DatasetCell {
@@ -657,7 +668,7 @@ impl DatasetCell {
             op: Lock::new(()),
             info: Slot::new(info, epoch),
             version: Counter::new(),
-            reached_back: Lock::new(Vec::new()),
+            reached_sources: Lock::new(Vec::new()),
         }
     }
 
@@ -1696,6 +1707,7 @@ impl LiveObjectKey {
 /// nothing placed in it can change before the epoch does.
 struct LiveView {
     reader: Hdf5Reader,
+    links: std::sync::Arc<LiveLinks>,
     epoch: u64,
     eof: u64,
     datasets: HashMap<usize, PlacedDataset>,
@@ -1703,6 +1715,16 @@ struct LiveView {
     /// Chunk-index caches of the views this one replaced, by writer dataset
     /// index, each with the version it was read at.
     spare: HashMap<usize, (u64, HeldChunkCache)>,
+}
+
+/// The links of a write session as its close will write them.
+struct LiveLinks {
+    /// Each group hard link's path → its group's path.
+    group_aliases: std::sync::Arc<HashMap<String, String>>,
+    /// Each soft, external and carried link by path.
+    links: std::sync::Arc<std::collections::BTreeMap<String, crate::io::reader::LinkClass>>,
+    /// The paths of each dataset's hard links.
+    dataset_aliases: HashMap<usize, Vec<String>>,
 }
 
 struct PlacedDataset {
@@ -4527,6 +4549,11 @@ pub struct Hdf5Writer {
     path: PathBuf,
     /// The generation every [`Slot`] of this writer advances.
     epoch: Epoch,
+    /// The generation the link registries and the groups advance.
+    link_epoch: Epoch,
+    /// The links live views resolve names through, with the
+    /// [`Self::link_epoch`] they were built at.
+    live_links: Lock<Option<(u64, std::sync::Arc<LiveLinks>)>>,
     /// The view [`read_live`](Self::read_live) reads through, kept while
     /// nothing it was built from has changed; see [`LiveView`].
     live: Lock<Option<LiveView>>,
@@ -5463,16 +5490,17 @@ impl Hdf5Writer {
         allocator.allocate(superblock_size as u64, FreeSpaceClass::Metadata);
 
         let epoch = new_epoch();
+        let link_epoch = new_epoch();
         Ok(Self {
             handle,
             allocator,
             ctx,
             datasets: Slot::new(Vec::new(), &epoch),
-            groups: Slot::new(Vec::new(), &epoch),
-            hard_links: Slot::new(Vec::new(), &epoch),
-            symbolic_links: Slot::new(Vec::new(), &epoch),
+            groups: Slot::of_links(Vec::new(), &epoch, &link_epoch),
+            hard_links: Slot::of_links(Vec::new(), &epoch, &link_epoch),
+            symbolic_links: Slot::of_links(Vec::new(), &epoch, &link_epoch),
             committed_datatypes: Slot::new(Vec::new(), &epoch),
-            preserved_links: Slot::new(Vec::new(), &epoch),
+            preserved_links: Slot::of_links(Vec::new(), &epoch, &link_epoch),
             name_index: Lock::new(Box::new(NameIndex::new())),
             root_attributes: Slot::new(Vec::new(), &epoch),
             create_lock: Lock::new(()),
@@ -5527,6 +5555,8 @@ impl Hdf5Writer {
             opens: Default::default(),
             path: path.to_path_buf(),
             epoch,
+            link_epoch,
+            live_links: Lock::new(None),
             live: Lock::new(None),
         })
     }
@@ -6082,7 +6112,11 @@ impl Hdf5Writer {
         let idx = {
             let mut reg = self.groups.lock();
             let idx = reg.len();
-            reg.push(Shared::new(Slot::new(info, &self.epoch)));
+            reg.push(Shared::new(Slot::of_links(
+                info,
+                &self.epoch,
+                &self.link_epoch,
+            )));
             idx
         };
         self.register_name(&name, NameHit::Group(idx));
@@ -6258,6 +6292,7 @@ impl Hdf5Writer {
     ) -> IoResult<Self> {
         let mut handle = FileHandle::open_readwrite_with_locking(path, locking)?;
         let epoch = new_epoch();
+        let link_epoch = new_epoch();
         // The same `H5FD_locate_signature` search the read path makes, through
         // the same handle mechanism: the offset it finds is the file's base
         // address, so the allocator's end-of-file, every write and the
@@ -6845,7 +6880,7 @@ impl Hdf5Writer {
             .collect();
         let groups = groups
             .into_iter()
-            .map(|g| Shared::new(Slot::new(g, &epoch)))
+            .map(|g| Shared::new(Slot::of_links(g, &epoch, &link_epoch)))
             .collect();
 
         let writer = Self {
@@ -6853,14 +6888,14 @@ impl Hdf5Writer {
             allocator,
             ctx,
             datasets: Slot::new(datasets, &epoch),
-            groups: Slot::new(groups, &epoch),
-            hard_links: Slot::new(hard_links, &epoch),
+            groups: Slot::of_links(groups, &epoch, &link_epoch),
+            hard_links: Slot::of_links(hard_links, &epoch, &link_epoch),
             // A reopen carries the soft and external links it found as
             // `preserved_links`, byte for byte; this list holds only the ones
             // created in this session.
-            symbolic_links: Slot::new(Vec::new(), &epoch),
+            symbolic_links: Slot::of_links(Vec::new(), &epoch, &link_epoch),
             committed_datatypes: Slot::new(Vec::new(), &epoch),
-            preserved_links: Slot::new(preserved_links, &epoch),
+            preserved_links: Slot::of_links(preserved_links, &epoch, &link_epoch),
             name_index: Lock::new(Box::new(NameIndex::new())),
             root_attributes: Slot::new(root_attributes, &epoch),
             create_lock: Lock::new(()),
@@ -6909,6 +6944,8 @@ impl Hdf5Writer {
             opens: Default::default(),
             path: path.to_path_buf(),
             epoch,
+            link_epoch,
+            live_links: Lock::new(None),
             live: Lock::new(None),
         };
         // The link graph is complete only now, so this is the first point the
@@ -17572,14 +17609,14 @@ impl Hdf5Writer {
     /// Every dataset a read of `from` reaches in this file: those, and
     /// through each mapping whose source file may be this one, the datasets
     /// its source name builds here, theirs in turn, as well as those the
-    /// last read of each reached through another file. Ascending, the order
-    /// their op locks are taken in.
+    /// last read of each opened as sources. Ascending, the order their op
+    /// locks are taken in.
     fn live_read_members(&self, from: impl IntoIterator<Item = usize>) -> Vec<usize> {
         let mut members = BTreeSet::new();
         let mut pending: Vec<usize> = from.into_iter().collect();
         members.extend(pending.iter().copied());
         while let Some(i) = pending.pop() {
-            let back = self.ds(i).reached_back.lock().clone();
+            let back = self.ds(i).reached_sources.lock().clone();
             for j in self.this_file_sources(i).into_iter().chain(back) {
                 if members.insert(j) {
                     pending.push(j);
@@ -17649,9 +17686,9 @@ impl Hdf5Writer {
     /// lock are held across `read`: a write can move the index blocks it walks
     /// and a heap insert rewrites its collection in place.
     ///
-    /// A read that reached a dataset of this file through another file which
-    /// was not a member is run again with it, since only a read's mappings
-    /// in other files say which those are.
+    /// A read that opened a dataset of this file as a source which was not a
+    /// member is run again with it: only the read finds those that another
+    /// file's mappings name, or a printf name builds through a link.
     pub(crate) fn read_live<R, E: From<crate::io::IoError>>(
         &self,
         index: usize,
@@ -17692,14 +17729,14 @@ impl Hdf5Writer {
             };
             let run = view.reader.take_run();
             let mut back: Vec<usize> = run
-                .reached_back
+                .reached_sources
                 .iter()
                 .filter_map(|n| self.dataset_index(n))
                 .collect();
             back.sort_unstable();
             back.dedup();
             if back.iter().all(|j| members.binary_search(j).is_ok()) {
-                *self.ds(index).reached_back.lock() = back;
+                *self.ds(index).reached_sources.lock() = back;
                 for (name, dims) in &run.refreshed {
                     let Some(j) = self.dataset_index(name) else {
                         continue;
@@ -17760,7 +17797,8 @@ impl Hdf5Writer {
             .handle
             .read_only_view(eof)
             .map_err(crate::io::IoError::from)?;
-        let mut reader = Hdf5Reader::live_view(handle, self.live_file());
+        let links = self.live_links();
+        let mut reader = Hdf5Reader::live_view(handle, self.live_file(&links));
         let mut spare = HashMap::new();
         if let Some(old) = slot.take() {
             let caches = reader.carry_from(old.reader);
@@ -17774,6 +17812,7 @@ impl Hdf5Writer {
         }
         Ok(slot.insert(LiveView {
             reader,
+            links,
             epoch,
             eof,
             datasets: HashMap::new(),
@@ -17799,7 +17838,10 @@ impl Hdf5Writer {
                 .filter(|(held, _)| *held == version)
                 .map(|(_, cache)| cache);
             let key = crate::io::reader::DatasetKey::Session(i);
-            let position = view.reader.place_dataset(key, messages, cache);
+            let aliases = view.links.dataset_aliases.get(&i).cloned();
+            let position =
+                view.reader
+                    .place_dataset(key, messages, cache, aliases.unwrap_or_default());
             view.datasets.insert(i, PlacedDataset { version, position });
         }
         Ok(())
@@ -17832,7 +17874,52 @@ impl Hdf5Writer {
         Ok(())
     }
 
-    fn live_file(&self) -> LiveFile {
+    /// Built again only when the link registries or the groups changed.
+    /// A hard link to a deleted dataset is kept: only a live dataset is
+    /// placed, and the deletion leaves this generation where it was.
+    fn live_links(&self) -> std::sync::Arc<LiveLinks> {
+        let at = self.link_epoch.get();
+        if let Some((built, links)) = &*self.live_links.lock() {
+            if *built == at {
+                return links.clone();
+            }
+        }
+        let mut group_aliases = HashMap::new();
+        let mut dataset_aliases: HashMap<usize, Vec<String>> = HashMap::new();
+        for l in self.hard_links_vec() {
+            if !self.parent_alive(l.parent) {
+                continue;
+            }
+            match l.target {
+                HardLinkTarget::Group(gi) => {
+                    let (deleted, first) = {
+                        let group = self.grp(gi);
+                        let group = group.lock();
+                        (
+                            group.deleted,
+                            group.name.trim_start_matches('/').to_string(),
+                        )
+                    };
+                    if !deleted {
+                        group_aliases.insert(self.hard_link_full_path(&l), first);
+                    }
+                }
+                HardLinkTarget::Dataset(i) => dataset_aliases
+                    .entry(i)
+                    .or_default()
+                    .push(self.hard_link_full_path(&l)),
+            }
+        }
+        let links = std::sync::Arc::new(LiveLinks {
+            group_aliases: std::sync::Arc::new(group_aliases),
+            links: std::sync::Arc::new(self.path_link_classes().into_iter().collect()),
+            dataset_aliases,
+        });
+        *self.live_links.lock() = Some((at, links.clone()));
+        links
+    }
+
+    fn live_file(&self, links: &LiveLinks) -> LiveFile {
         LiveFile {
             path: self.path.clone(),
             source_dir: self.source_dir.clone(),
@@ -17842,6 +17929,8 @@ impl Hdf5Writer {
             object_paths: self.written_object_paths(),
             stamps: self.live_reference_stamps(),
             opens: self.opens.clone(),
+            group_aliases: links.group_aliases.clone(),
+            links: links.links.clone(),
         }
     }
 

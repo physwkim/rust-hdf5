@@ -1225,9 +1225,10 @@ mod dataset_table {
     /// fall out of step with the list it indexes.
     pub(super) struct DatasetTable {
         list: Vec<DatasetReadInfo>,
-        /// Canonical path (no leading `/`) → position in `list`. A name the
-        /// walk recorded twice keeps its first position, which is the entry a
-        /// scan from the front would have found.
+        /// Canonical path (no leading `/`), and in a write session's view each
+        /// other hard link's path, → position in `list`. A name the walk
+        /// recorded twice keeps its first position, which is the entry a scan
+        /// from the front would have found.
         by_name: std::collections::HashMap<String, usize>,
         /// Per entry, the dataset it names. Parallel to `list`.
         keys: Vec<DatasetKey>,
@@ -1270,9 +1271,13 @@ mod dataset_table {
             key: DatasetKey,
             info: DatasetReadInfo,
             cache: Option<HeldChunkCache>,
+            aliases: Vec<String>,
         ) -> usize {
             let i = self.list.len();
             self.by_name.entry(info.name.clone()).or_insert(i);
+            for alias in aliases {
+                self.by_name.entry(alias).or_insert(i);
+            }
             self.list.push(info);
             self.keys.push(key);
             self.derived.push(Derived {
@@ -1686,11 +1691,11 @@ pub struct Hdf5Reader {
     /// descends each header once, so objects under the alias are stored
     /// under the first path; lookups resolve alias prefixes through this
     /// map, as HDF5 path traversal does.
-    group_aliases: std::collections::HashMap<String, String>,
+    group_aliases: std::sync::Arc<std::collections::HashMap<String, String>>,
     /// Every link record in the file, keyed by full path (no leading `/`).
     /// A listing is a listing of links, so this holds soft and external
     /// links as well as the hard links that name the objects above.
-    links: std::collections::BTreeMap<String, LinkClass>,
+    links: std::sync::Arc<std::collections::BTreeMap<String, LinkClass>>,
     /// The path this file was opened with. An external link resolves its
     /// target relative to the directory holding it (libhdf5 keeps the same
     /// thing as `H5F_EXTPATH`), so the reader has to remember where it came
@@ -1752,9 +1757,9 @@ pub struct Hdf5Reader {
 /// reached had been placed: otherwise it reads again with those placed.
 #[derive(Default)]
 pub(crate) struct LiveRun {
-    /// The names of this file's datasets the read reached through another
-    /// file.
-    pub(crate) reached_back: Vec<String>,
+    /// The names of this file's datasets the read opened as virtual dataset
+    /// sources, directly or through another file.
+    pub(crate) reached_sources: Vec<String>,
     /// Each dataset of this file whose extent a space query changed, with
     /// that extent, which the session then writes back as `H5D__mark(SPACE)`
     /// does under write access (H5Dvirtual.c:1689-1693).
@@ -1804,6 +1809,8 @@ pub(crate) struct LiveFile {
     pub(crate) object_paths: std::collections::HashMap<u64, String>,
     pub(crate) stamps: ReferenceStamps,
     pub(crate) opens: std::sync::Arc<OpenRegistry>,
+    pub(crate) group_aliases: std::sync::Arc<std::collections::HashMap<String, String>>,
+    pub(crate) links: std::sync::Arc<std::collections::BTreeMap<String, LinkClass>>,
 }
 
 /// A live open on a dataset.
@@ -3757,8 +3764,8 @@ impl Hdf5Reader {
             group_attributes: Default::default(),
             group_link_storage: Default::default(),
             group_paths: Default::default(),
-            group_aliases: Default::default(),
-            links: Default::default(),
+            group_aliases: file.group_aliases,
+            links: file.links,
             datatypes: Default::default(),
             path: file.path,
             locking: file.locking,
@@ -3817,15 +3824,17 @@ impl Hdf5Reader {
     }
 
     /// Returns the dataset's catalog position, `None` when it is unreadable.
+    /// `aliases` are the paths of the other hard links to it.
     pub(crate) fn place_dataset(
         &mut self,
         key: DatasetKey,
         messages: DatasetMessages,
         cache: Option<HeldChunkCache>,
+        aliases: Vec<String>,
     ) -> Option<usize> {
         let path = messages.name.clone();
         match Self::dataset_read_info(&mut self.handle, &self.meta.ctx, messages) {
-            Ok(info) => Some(self.datasets.push(key, info, cache)),
+            Ok(info) => Some(self.datasets.push(key, info, cache, aliases)),
             Err(why) => {
                 self.unreadable.insert(path, why);
                 None
@@ -3911,8 +3920,8 @@ impl Hdf5Reader {
             group_attributes: catalog.group_attributes,
             group_link_storage: catalog.group_link_storage,
             group_paths: catalog.group_paths,
-            group_aliases: catalog.group_aliases,
-            links: catalog.links,
+            group_aliases: std::sync::Arc::new(catalog.group_aliases),
+            links: std::sync::Arc::new(catalog.links),
             datatypes: catalog.datatypes,
             path: origin.path,
             locking: origin.locking,
@@ -4000,8 +4009,8 @@ impl Hdf5Reader {
             group_attributes: catalog.group_attributes,
             group_link_storage: catalog.group_link_storage,
             group_paths: catalog.group_paths,
-            group_aliases: catalog.group_aliases,
-            links: catalog.links,
+            group_aliases: std::sync::Arc::new(catalog.group_aliases),
+            links: std::sync::Arc::new(catalog.links),
             datatypes: catalog.datatypes,
             path: origin.path,
             locking: origin.locking,
@@ -6573,9 +6582,9 @@ impl Hdf5Reader {
         outer: &DatasetOpen,
     ) -> IoResult<Option<OpenSource<'a>>> {
         let dset_name = dset_name.trim_start_matches('/');
-        if !std::ptr::eq(self, origin) && std::ptr::eq(file, origin) {
+        if std::ptr::eq(file, origin) {
             if let Some(run) = &origin.run {
-                lock_cache(run).reached_back.push(dset_name.to_string());
+                lock_cache(run).reached_sources.push(dset_name.to_string());
             }
         }
         let (reader, path) = match file.traverse(dset_name) {
@@ -6875,8 +6884,8 @@ impl Hdf5Reader {
         self.group_attributes = catalog.group_attributes;
         self.group_link_storage = catalog.group_link_storage;
         self.group_paths = catalog.group_paths;
-        self.group_aliases = catalog.group_aliases;
-        self.links = catalog.links;
+        self.group_aliases = std::sync::Arc::new(catalog.group_aliases);
+        self.links = std::sync::Arc::new(catalog.links);
         self.datatypes = catalog.datatypes;
         // Every open resolves its virtual dataset's extent afresh against
         // the new catalog: `H5D__refresh` reloads the dataset's metadata,
