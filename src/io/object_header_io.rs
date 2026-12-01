@@ -782,7 +782,16 @@ fn parse_continuation_block(
             let msg_type = u16::from(cont_buf[pos]);
             let data_size = u16::from_le_bytes([cont_buf[pos + 1], cont_buf[pos + 2]]) as usize;
             let msg_flags = cont_buf[pos + 3];
-            crate::format::object_header::check_message_flags(msg_type, msg_flags)?;
+            let body = pos + hdr_size;
+            let body = cont_buf[..msgs_end]
+                .get(body..body + data_size)
+                .unwrap_or_default();
+            crate::format::object_header::check_loaded_message(
+                crate::format::ObjectFormat::Modern,
+                msg_type,
+                msg_flags,
+                body,
+            )?;
             let creation_index = if track_creation_order {
                 u16::from_le_bytes([cont_buf[pos + 4], cont_buf[pos + 5]])
             } else {
@@ -809,7 +818,15 @@ fn parse_continuation_block(
             let msg_type = u16::from_le_bytes([cont_buf[pos], cont_buf[pos + 1]]);
             let data_size = u16::from_le_bytes([cont_buf[pos + 2], cont_buf[pos + 3]]) as usize;
             let msg_flags = cont_buf[pos + 4];
-            crate::format::object_header::check_message_flags(msg_type, msg_flags)?;
+            let body = cont_buf
+                .get(pos + 8..pos + 8 + data_size)
+                .unwrap_or_default();
+            crate::format::object_header::check_loaded_message(
+                crate::format::ObjectFormat::Legacy,
+                msg_type,
+                msg_flags,
+                body,
+            )?;
             pos += 8; // type(2) + size(2) + flags(1) + reserved(3)
             if pos + data_size > cont_buf.len() {
                 break;

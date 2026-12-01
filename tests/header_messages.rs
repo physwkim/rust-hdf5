@@ -932,6 +932,21 @@ fn a_version_1_message_type_keeps_its_high_byte() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// libhdf5 decodes a reference count message as it loads the header, and
+/// refuses one in a version-1 header, which keeps its count in the prefix.
+#[test]
+fn a_reference_count_message_loads_only_in_version_2_and_only_if_it_decodes() {
+    let Some(interp) = python() else { return };
+    let dir = tmp_dir("refcount_load");
+    let cases = [(1, 0x16, 0x00), (2, 0x16, 0x00)];
+    let (ours, theirs): (Vec<_>, Vec<_>) = flag_cases(interp, &dir, &cases)
+        .into_iter()
+        .map(|[o, t]| (o, t))
+        .unzip();
+    assert_eq!(ours, theirs);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A message's body is a pointer only in a class libhdf5 can share
 /// (`H5O_msg_is_shared`); an unknown message or an unsharable class flagged
 /// shared holds its body. libhdf5 2.0 refuses the second at load, and the

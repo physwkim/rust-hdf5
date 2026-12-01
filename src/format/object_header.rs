@@ -251,9 +251,15 @@ fn sharable_message(id: u16) -> bool {
     .contains(&id)
 }
 
-/// The checks `H5O__chunk_deserialize` makes on a message's flags whatever
-/// the file is open for; a message that fails one fails its header's load.
-pub(crate) fn check_message_flags(id: u16, flags: u8) -> FormatResult<()> {
+/// The checks `H5O__chunk_deserialize` makes on a message of a version
+/// `format` header whatever the file is open for; a message that fails one
+/// fails its header's load. `body` is what the chunk holds of it.
+pub(crate) fn check_loaded_message(
+    format: ObjectFormat,
+    id: u16,
+    flags: u8,
+    body: &[u8],
+) -> FormatResult<()> {
     use crate::format::messages::*;
     let refuse = |why: &str| {
         Err(FormatError::InvalidData(format!(
@@ -275,6 +281,14 @@ pub(crate) fn check_message_flags(id: u16, flags: u8) -> FormatResult<()> {
         }
     } else if flags & MSG_FLAG_SHAREABLE != 0 && !sharable_message(id) {
         return refuse("message of unshareable class flagged as shareable");
+    }
+    if id == MSG_OBJ_REF_COUNT {
+        if format == ObjectFormat::Legacy {
+            return refuse("object header version does not support reference count message");
+        }
+        if !matches!(body, [0, _, _, _, _, ..]) {
+            return refuse("can't decode refcount");
+        }
     }
     Ok(())
 }
@@ -1034,7 +1048,11 @@ impl ObjectHeader {
             let msg_type = u16::from(buf[pos]);
             let msg_data_size = u16::from_le_bytes([buf[pos + 1], buf[pos + 2]]) as usize;
             let msg_flags = buf[pos + 3];
-            check_message_flags(msg_type, msg_flags)?;
+            let body = pos + msg_header_size;
+            let body = buf[..messages_end]
+                .get(body..body + msg_data_size)
+                .unwrap_or_default();
+            check_loaded_message(ObjectFormat::Modern, msg_type, msg_flags, body)?;
             pos += 4;
 
             let creation_index = if has_creation_order {
@@ -1342,7 +1360,10 @@ impl ObjectHeader {
             let msg_type = u16::from_le_bytes([buf[pos], buf[pos + 1]]);
             let data_size = u16::from_le_bytes([buf[pos + 2], buf[pos + 3]]) as usize;
             let msg_flags = buf[pos + 4];
-            check_message_flags(msg_type, msg_flags)?;
+            let body = buf[..messages_end]
+                .get(pos + 8..pos + 8 + data_size)
+                .unwrap_or_default();
+            check_loaded_message(ObjectFormat::Legacy, msg_type, msg_flags, body)?;
             // bytes pos+5..pos+8 are reserved
             pos += 8;
 
