@@ -240,13 +240,14 @@ impl<T: H5Type> DatasetBuilder<T> {
     /// `alloc_time=h5d.ALLOC_TIME_EARLY`.
     ///
     /// Every chunk exists, holding the fill value, before anything is
-    /// written, so an unwritten chunk costs a read of fill bytes rather than
-    /// a miss. On a fixed-shape unfiltered dataset that is also what lets
-    /// libhdf5 pick its cheapest chunk index — the *implicit* index, which
-    /// is no index at all: the chunks are one contiguous run in grid order
-    /// and a chunk's address is arithmetic. This builder makes the same
-    /// choice under the same conditions, so such a dataset is written with
-    /// no index structure in the file.
+    /// written, and so does each chunk a later extent change adds, so an
+    /// unwritten chunk costs a read of fill bytes rather than a miss. On a
+    /// fixed-shape unfiltered dataset that is also what lets libhdf5 pick
+    /// its cheapest chunk index — the *implicit* index, which is no index at
+    /// all: the chunks are one contiguous run in grid order and a chunk's
+    /// address is arithmetic. This builder makes the same choice under the
+    /// same conditions, so such a dataset is written with no index structure
+    /// in the file.
     ///
     /// Ignored by storage that has no chunk grid to allocate: contiguous,
     /// compact and NULL-dataspace datasets.
@@ -1199,11 +1200,7 @@ impl<T: H5Type> DatasetBuilder<T> {
                             // A fixed shape covered by exactly one chunk:
                             // libhdf5 picks this index ahead of Implicit and
                             // Fixed Array regardless of filter or allocation
-                            // time. Filtered or not, it takes the same
-                            // explicit pipeline the other indexes do; a
-                            // filtered chunk's stored size isn't known ahead
-                            // of its first write, so early allocation only
-                            // ever applies to the unfiltered form.
+                            // time.
                             if wants_filter {
                                 writer.create_single_chunk_dataset_with_pipeline(
                                     &full_name,
@@ -1214,11 +1211,7 @@ impl<T: H5Type> DatasetBuilder<T> {
                                 )?
                             } else {
                                 writer.create_single_chunk_dataset(
-                                    &full_name,
-                                    datatype,
-                                    &dims_u64,
-                                    &chunk_u64,
-                                    self.early_allocation,
+                                    &full_name, datatype, &dims_u64, &chunk_u64,
                                 )?
                             }
                         } else if kind == ChunkIndexKind::FixedArray {
@@ -1257,6 +1250,9 @@ impl<T: H5Type> DatasetBuilder<T> {
                         }
                         if let Some(ref fv) = fill_value {
                             writer.set_dataset_fill_value(idx, fv.clone())?;
+                        }
+                        if self.early_allocation {
+                            writer.allocate_dataset_early(idx)?;
                         }
                         (
                             idx,
@@ -1727,8 +1723,7 @@ impl FillTime {
 /// class (`H5D_ALLOC_TIME_DEFAULT` per layout — compact is `Early`,
 /// chunked and virtual are `Incr`, contiguous is `Late`). The one override
 /// this crate's builder offers is [`DatasetBuilder::early_allocation`],
-/// which a chunked dataset reads back as `Early` where the writer took it
-/// up: an implicit index, or a single unfiltered chunk.
+/// which a chunked dataset reads back as `Early`.
 /// [`H5Dataset::alloc_time`] reads back what the writer declared.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AllocTime {

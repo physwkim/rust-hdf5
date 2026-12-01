@@ -455,3 +455,125 @@ fn a_dataset_without_a_fill_value_message_opens_as_libhdf5_opens_it() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// `early_allocation()` stores every chunk of the extent at create, and the
+/// chunks a later extent adds, for each chunk index; chunks written before
+/// an extent grows are kept.
+#[test]
+fn early_allocation_stores_every_chunk_of_every_index() {
+    use rust_hdf5::LibverBound;
+    let Some(py) = python() else { return };
+    let dir = tmp("early_chunks").with_extension("");
+    std::fs::create_dir_all(&dir).unwrap();
+    {
+        let f = H5File::create(dir.join("rust.h5")).unwrap();
+        let early = |name: &str,
+                     shape: &[usize],
+                     max: Option<&[Option<usize>]>,
+                     chunk: &[usize],
+                     deflate: bool| {
+            let mut b = f
+                .new_dataset::<i32>()
+                .shape(shape)
+                .chunk(chunk)
+                .early_allocation()
+                .fill_value(-3);
+            if let Some(max) = max {
+                b = b.max_shape(max);
+            }
+            if deflate {
+                b = b.deflate(4);
+            }
+            b.create(name).unwrap()
+        };
+        early("implicit", &[6], None, &[2], false);
+        early("fa_z", &[6], None, &[2], true);
+        early("single", &[4], None, &[4], false);
+        early("single_z", &[4], None, &[4], true);
+        early("ea", &[5], Some(&[None]), &[2], false)
+            .extend(&[9])
+            .unwrap();
+        early("ea_z", &[5], Some(&[None]), &[2], true)
+            .extend(&[9])
+            .unwrap();
+        early("bt2", &[3, 3], Some(&[None, None]), &[2, 2], false)
+            .set_extent(&[5, 3])
+            .unwrap();
+        let app = early("ea_app", &[0], Some(&[None]), &[2], false);
+        app.append(&[1i32, 2, 3]).unwrap();
+        app.extend(&[6]).unwrap();
+        let wc = early("ea_wc", &[0], Some(&[None]), &[2], false);
+        wc.write_chunk(0, &[5i32, 6].map(i32::to_le_bytes).concat())
+            .unwrap();
+        wc.extend(&[4]).unwrap();
+        f.close().unwrap();
+
+        let f = H5File::options()
+            .libver(LibverBound::V18)
+            .create(dir.join("v18.h5"))
+            .unwrap();
+        f.new_dataset::<i32>()
+            .shape([5, 4])
+            .max_shape(&[None, Some(4)])
+            .chunk(&[2, 2])
+            .early_allocation()
+            .fill_value(-3)
+            .create("bt1")
+            .unwrap()
+            .extend(&[7, 4])
+            .unwrap();
+        f.close().unwrap();
+    }
+    py_run(
+        &py,
+        &dir,
+        "from h5py import h5d, h5p, h5s, h5t\n\
+         import shutil\n\
+         with h5py.File(ORIG, 'w', libver='latest') as f:\n\
+         \x20   dcpl = h5p.create(h5p.DATASET_CREATE)\n\
+         \x20   dcpl.set_chunk((2,))\n\
+         \x20   dcpl.set_alloc_time(h5d.ALLOC_TIME_EARLY)\n\
+         \x20   dcpl.set_fill_value(np.array(-3, dtype='<i4'))\n\
+         \x20   d = h5d.create(f.id, b'ea', h5t.STD_I32LE, \
+         h5s.create_simple((3,), (h5s.UNLIMITED,)), dcpl=dcpl)\n\
+         \x20   d.write(h5s.ALL, h5s.ALL, np.arange(3, dtype='<i4'))\n\
+         shutil.copy(ORIG, WORK)\n\
+         with h5py.File(ORIG, 'a') as f:\n\
+         \x20   f['ea'].resize((7,))\n",
+    );
+    let f = H5File::open_rw(dir.join("work.h5")).unwrap();
+    f.dataset("ea").unwrap().extend(&[7]).unwrap();
+    f.close().unwrap();
+    let want: [(&str, &str, Vec<i32>, usize); 10] = [
+        ("rust.h5", "implicit", vec![-3; 6], 3),
+        ("rust.h5", "fa_z", vec![-3; 6], 3),
+        ("rust.h5", "single", vec![-3; 4], 1),
+        ("rust.h5", "single_z", vec![-3; 4], 1),
+        ("rust.h5", "ea", vec![-3; 9], 5),
+        ("rust.h5", "ea_z", vec![-3; 9], 5),
+        ("rust.h5", "bt2", vec![-3; 15], 6),
+        ("rust.h5", "ea_app", vec![1, 2, 3, -3, -3, -3], 3),
+        ("rust.h5", "ea_wc", vec![5, 6, -3, -3], 2),
+        ("v18.h5", "bt1", vec![-3; 28], 8),
+    ];
+    let mut check = String::from("from h5py import h5d\n");
+    for (file, name, data, chunks) in &want {
+        let r = H5File::open(dir.join(file)).unwrap();
+        let d = r.dataset(name).unwrap();
+        assert_eq!(d.alloc_time().unwrap(), AllocTime::Early, "{name}");
+        assert_eq!(&d.read_raw::<i32>().unwrap(), data, "{name}");
+        check += &format!(
+            "with h5py.File(r'{}', 'r') as f:\n\
+             \x20   d = f['{name}']\n\
+             \x20   assert d.id.get_create_plist().get_alloc_time() == h5d.ALLOC_TIME_EARLY, '{name}'\n\
+             \x20   assert d.id.get_num_chunks() == {chunks}, ('{name}', d.id.get_num_chunks())\n\
+             \x20   assert d[...].ravel().tolist() == {data:?}, ('{name}', d[...])\n",
+            dir.join(file).display()
+        );
+    }
+    check += "with h5py.File(WORK, 'r') as f, h5py.File(ORIG, 'r') as o:\n\
+              \x20   assert f['ea'].id.get_num_chunks() == o['ea'].id.get_num_chunks() == 4\n\
+              \x20   assert f['ea'][...].tolist() == o['ea'][...].tolist() == [0, 1, 2, -3, -3, -3, -3]\n";
+    py_run(&py, &dir, &check);
+    std::fs::remove_dir_all(&dir).ok();
+}

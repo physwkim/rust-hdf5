@@ -1760,6 +1760,22 @@ pub(crate) enum ChunkIndexKind {
     BtreeV1,
 }
 
+/// Where a chunk's block is stored: its address, stored length and filter
+/// mask.
+#[derive(Clone, Copy)]
+struct ChunkBlock {
+    addr: u64,
+    nbytes: u64,
+    mask: u32,
+}
+
+impl ChunkBlock {
+    /// `None` for an entry that holds no block.
+    fn new((addr, nbytes, mask): (u64, u64, u32)) -> Option<Self> {
+        (addr != UNDEF_ADDR && nbytes != 0).then_some(Self { addr, nbytes, mask })
+    }
+}
+
 /// A chunked dataset's grid geometry, snapshotted out of its slot.
 ///
 /// The single owner of chunk-grid arithmetic: how many chunks span each
@@ -15114,33 +15130,17 @@ impl Hdf5Writer {
         }
     }
 
-    /// Read an already-written chunk's *decompressed* bytes when the chunk
-    /// is allocated and resolvable from the in-memory extensible-array
-    /// index. Handles chunks in the index block, data blocks and their
-    /// pages, filtered and unfiltered.
-    ///
-    /// Returns `Ok(None)` only when the chunk has never been written
-    /// (address `UNDEF`) or the index genuinely does not reach it, which for
-    /// a read-modify-write means the chunk's content is the fill value.
-    pub(crate) fn read_chunk_if_present(
-        &self,
-        ds_index: usize,
-        chunk_idx: u64,
-    ) -> IoResult<Option<Vec<u8>>> {
-        // Hold the slot guard throughout: `chunked` borrows it, while the
-        // `self.handle`/`self.ctx` reads below touch disjoint fields.
+    /// The stored block of extensible-array chunk `chunk_idx`, from the
+    /// index block, a data block or one of its pages, filtered or not.
+    fn locate_ea_chunk(&self, ds_index: usize, chunk_idx: u64) -> IoResult<Option<ChunkBlock>> {
         let ds = self.ds(ds_index);
         let mut m = ds.lock();
         let element_size = m.datatype.element_size() as u64;
-        let pipeline = m.filter_pipeline.clone();
         let Some(chunked) = m.chunked.as_mut() else {
             return Ok(None);
         };
         let k = EaCodec::new(chunked, element_size)?;
-        // The mask is the chunk's filter mask (0 for unfiltered), so a chunk
-        // written via a direct chunk write with a skipped filter is reversed
-        // correctly during read-modify-write.
-        let (addr, nbytes, mask) = match self.ea_slot(chunked, &k, chunk_idx, false)? {
+        let block = match self.ea_slot(chunked, &k, chunk_idx, false)? {
             EaSlot::Index(elem) => {
                 if k.filtered {
                     let e = &chunked.filt_iblk.as_ref().unwrap().elements[elem];
@@ -15160,28 +15160,20 @@ impl Hdf5Writer {
             }
             EaSlot::Absent { .. } => return Ok(None),
         };
-        self.read_chunk_block(pipeline.as_ref(), addr, nbytes, mask, k.chunk_bytes)
+        Ok(ChunkBlock::new(block))
     }
 
-    /// Read one stored chunk block and undo its filters.
-    ///
-    /// `nbytes` is the *stored* length and `mask` the chunk's filter mask, so
-    /// a chunk written by a direct chunk write with a skipped filter is
-    /// reversed correctly. `Ok(None)` means the chunk has no block yet — the
-    /// single place that judgement is made, shared by every chunk index.
-    /// `image_bytes`, the chunk's shape, is what the filters must decode to.
+    /// Read one stored chunk block and undo its filters, under the block's
+    /// own mask so a chunk written by a direct chunk write with a skipped
+    /// filter is reversed correctly. `image_bytes`, the chunk's shape, is
+    /// what the filters must decode to.
     fn read_chunk_block(
         &self,
         pipeline: Option<&FilterPipeline>,
-        addr: u64,
-        nbytes: u64,
-        mask: u32,
+        block: ChunkBlock,
         image_bytes: u64,
-    ) -> IoResult<Option<Vec<u8>>> {
-        if addr == UNDEF_ADDR || nbytes == 0 {
-            return Ok(None);
-        }
-        let raw = self.handle.read_at(addr, nbytes as usize)?;
+    ) -> IoResult<Vec<u8>> {
+        let raw = self.handle.read_at(block.addr, block.nbytes as usize)?;
         match pipeline {
             Some(pl) => {
                 let image = usize::try_from(image_bytes).map_err(|_| {
@@ -15190,10 +15182,10 @@ impl Hdf5Writer {
                     )
                 })?;
                 let mut out = vec![0u8; image];
-                filter::reverse_filters_masked_into(pl, &raw, mask, &mut out)?;
-                Ok(Some(out))
+                filter::reverse_filters_masked_into(pl, &raw, block.mask, &mut out)?;
+                Ok(out)
             }
-            None => Ok(Some(raw)),
+            None => Ok(raw),
         }
     }
 
@@ -15211,44 +15203,54 @@ impl Hdf5Writer {
         chunk_coords: &[u64],
     ) -> IoResult<Option<Vec<u8>>> {
         let geo = self.chunk_geometry(ds_index)?;
+        let Some(b) = self.locate_chunk(ds_index, &geo, chunk_coords)? else {
+            return Ok(None);
+        };
+        let pipeline = self.ds(ds_index).lock().filter_pipeline.clone();
+        self.read_chunk_block(pipeline.as_ref(), b, geo.chunk_bytes())
+            .map(Some)
+    }
+
+    /// The stored block of the chunk at `chunk_coords`, or `None` when the
+    /// index holds none for it.
+    fn locate_chunk(
+        &self,
+        ds_index: usize,
+        geo: &ChunkGeometry,
+        chunk_coords: &[u64],
+    ) -> IoResult<Option<ChunkBlock>> {
         // Only the linearly-addressed indexes compute a slot; a v2 B-tree is
         // keyed by the coordinates themselves (and may hold unlimited inner
         // dimensions, which have no linear slot).
-        match geo.kind {
+        let found = match geo.kind {
             ChunkIndexKind::ExtensibleArray => {
-                let linear = geo.linear_index(chunk_coords)?;
-                self.read_chunk_if_present(ds_index, linear)
+                return self.locate_ea_chunk(ds_index, geo.linear_index(chunk_coords)?);
             }
             ChunkIndexKind::FixedArray => {
-                let linear = geo.linear_index(chunk_coords)?;
+                let lidx = geo.linear_index(chunk_coords)? as usize;
                 let ds = self.ds(ds_index);
                 let m = ds.lock();
-                let pipeline = m.filter_pipeline.clone();
                 let fa = m.fixed_array.as_ref().unwrap();
-                let lidx = linear as usize;
-                let (addr, nbytes, mask) = if pipeline.is_some() {
-                    match fa.fa_dblk.filtered_elements.get(lidx) {
-                        Some(e) => (e.address, e.chunk_size, e.filter_mask),
-                        None => return Ok(None),
-                    }
+                if m.filter_pipeline.is_some() {
+                    fa.fa_dblk
+                        .filtered_elements
+                        .get(lidx)
+                        .map(|e| (e.address, e.chunk_size, e.filter_mask))
                 } else {
-                    match fa.fa_dblk.elements.get(lidx) {
-                        Some(&a) => (a, geo.chunk_bytes(), 0),
-                        None => return Ok(None),
-                    }
-                };
-                drop(m);
-                self.read_chunk_block(pipeline.as_ref(), addr, nbytes, mask, geo.chunk_bytes())
+                    fa.fa_dblk
+                        .elements
+                        .get(lidx)
+                        .map(|&a| (a, geo.chunk_bytes(), 0))
+                }
             }
             ChunkIndexKind::BtreeV2 => {
                 let ds = self.ds(ds_index);
                 let m = ds.lock();
-                let pipeline = m.filter_pipeline.clone();
                 let bt2 = m.btree_v2.as_ref().unwrap();
                 // A filtered index records the stored size and mask per chunk;
                 // an unfiltered one stores whole chunks, so their size is the
                 // chunk shape and no filter ran.
-                let found = if bt2.index.filtered {
+                if bt2.index.filtered {
                     bt2.index
                         .lookup_filtered(chunk_coords)
                         .map(|r| (r.chunk_address, r.chunk_size, r.filter_mask))
@@ -15256,17 +15258,6 @@ impl Hdf5Writer {
                     bt2.index
                         .lookup(chunk_coords)
                         .map(|r| (r.chunk_address, geo.chunk_bytes(), 0))
-                };
-                drop(m);
-                match found {
-                    Some((addr, nbytes, mask)) => self.read_chunk_block(
-                        pipeline.as_ref(),
-                        addr,
-                        nbytes,
-                        mask,
-                        geo.chunk_bytes(),
-                    ),
-                    None => Ok(None),
                 }
             }
             // Every chunk of an implicitly indexed dataset exists from the
@@ -15274,52 +15265,31 @@ impl Hdf5Writer {
             // to give: an untouched chunk reads back as the fill value the
             // create wrote there.
             ChunkIndexKind::Implicit => {
-                let (grid, offset) = self.implicit_chunk_slot(ds_index, &geo, chunk_coords)?;
-                self.read_chunk_block(None, grid + offset, geo.chunk_bytes(), 0, geo.chunk_bytes())
+                let (grid, offset) = self.implicit_chunk_slot(ds_index, geo, chunk_coords)?;
+                Some((grid + offset, geo.chunk_bytes(), 0))
             }
-            // A single-chunk dataset's one chunk is never written until its
-            // first write (unless the dataset was early-allocated and
-            // unfiltered, in which case create already gave it an address) —
-            // unlike Implicit, `UNDEF_ADDR` here is a real "never written".
+            // Unlike Implicit, `UNDEF_ADDR` here is a real "never written".
             ChunkIndexKind::SingleChunk => {
                 let ds = self.ds(ds_index);
                 let m = ds.lock();
-                let pipeline = m.filter_pipeline.clone();
                 let sc = m.single_chunk.as_ref().unwrap();
-                if sc.data_addr == UNDEF_ADDR {
-                    return Ok(None);
-                }
-                let (addr, nbytes, mask) = if pipeline.is_some() {
-                    (sc.data_addr, sc.nbytes, sc.filter_mask)
+                if m.filter_pipeline.is_some() {
+                    Some((sc.data_addr, sc.nbytes, sc.filter_mask))
                 } else {
-                    (sc.data_addr, geo.chunk_bytes(), 0)
-                };
-                drop(m);
-                self.read_chunk_block(pipeline.as_ref(), addr, nbytes, mask, geo.chunk_bytes())
+                    Some((sc.data_addr, geo.chunk_bytes(), 0))
+                }
             }
             ChunkIndexKind::BtreeV1 => {
                 let ds = self.ds(ds_index);
                 let m = ds.lock();
-                let pipeline = m.filter_pipeline.clone();
                 let bt1 = m.btree_v1.as_ref().unwrap();
-                let found = bt1
-                    .position(chunk_coords)
+                bt1.position(chunk_coords)
                     .ok()
                     .map(|i| &bt1.records[i])
-                    .map(|r| (r.address, r.nbytes as u64, r.filter_mask));
-                drop(m);
-                match found {
-                    Some((addr, nbytes, mask)) => self.read_chunk_block(
-                        pipeline.as_ref(),
-                        addr,
-                        nbytes,
-                        mask,
-                        geo.chunk_bytes(),
-                    ),
-                    None => Ok(None),
-                }
+                    .map(|r| (r.address, r.nbytes as u64, r.filter_mask))
             }
-        }
+        };
+        Ok(found.and_then(ChunkBlock::new))
     }
 
     /// The slot one chunk of an implicitly indexed dataset occupies: the
@@ -15633,6 +15603,19 @@ impl Hdf5Writer {
             )));
         }
         self.flush_append_buffer(index)?;
+        self.index_chunk(index, kind, coords, bytes)
+    }
+
+    /// Store one chunk through index `kind`, past the checks and the append
+    /// buffer [`write_chunk_at_coords_inner`](Self::write_chunk_at_coords_inner)
+    /// puts in front of it.
+    fn index_chunk(
+        &self,
+        index: usize,
+        kind: ChunkIndexKind,
+        coords: &[u64],
+        bytes: ChunkBytes<'_>,
+    ) -> IoResult<()> {
         use ChunkBytes::{Prefiltered, Unfiltered};
         match (kind, bytes) {
             (ChunkIndexKind::FixedArray, Unfiltered(data)) => {
@@ -15988,20 +15971,12 @@ impl Hdf5Writer {
     /// (`H5Dsingle.c`). libhdf5 selects this index ahead of both Implicit and
     /// Fixed Array whenever the shape qualifies, filtered or not, early
     /// allocation or not (`H5D__layout_set_latest_indexing`).
-    ///
-    /// `early_alloc` mirrors [`create_implicit_dataset`](Self::create_implicit_dataset):
-    /// when true, the chunk's storage is allocated and filled with the fill
-    /// value immediately, matching an early-allocated unfiltered dataset
-    /// whose one chunk covers the whole shape. When false, the chunk has no
-    /// address until its first write, the same as an unfiltered Fixed Array
-    /// element.
     pub fn create_single_chunk_dataset(
         &self,
         name: &str,
         datatype: DatatypeMessage,
         dims: &[u64],
         chunk_dims: &[u64],
-        early_alloc: bool,
     ) -> IoResult<usize> {
         let dataspace = DataspaceMessage::extent(dims, None)?;
         let create = self.begin_create(name, &datatype)?;
@@ -16009,21 +15984,6 @@ impl Hdf5Writer {
         let data_size =
             validate_chunk_geometry(dims, dims, chunk_dims, datatype.element_size() as u64)?;
         let layout_version = self.chunk_layout_version(false, data_size);
-
-        let data_addr = if early_alloc {
-            // Same reasoning as `create_implicit_dataset`: the fill-value
-            // bytes are written now, not merely reserved, because the
-            // file's end-of-file address is what libhdf5 checks a file's
-            // completeness against.
-            let addr = self.allocator.allocate(data_size, FreeSpaceClass::RawData);
-            self.handle.write_at(
-                addr,
-                &crate::format::messages::fill_value::tiled_fill(data_size as usize, None),
-            )?;
-            addr
-        } else {
-            UNDEF_ADDR
-        };
 
         let idx = self.push_dataset(
             &create,
@@ -16051,7 +16011,7 @@ impl Hdf5Writer {
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
-                alloc_time: early_alloc.then_some(ALLOC_TIME_EARLY),
+                alloc_time: None,
                 layout_version,
                 times: self.created_object_times(),
                 chunked: None,
@@ -16060,9 +16020,9 @@ impl Hdf5Writer {
                 implicit: None,
                 single_chunk: Some(SingleChunkDatasetInfo {
                     chunk_dims: chunk_dims.to_vec(),
-                    data_addr,
+                    data_addr: UNDEF_ADDR,
                     data_size,
-                    nbytes: if early_alloc { data_size } else { 0 },
+                    nbytes: 0,
                     filter_mask: 0,
                     chunks_written: 0,
                 }),
@@ -16079,12 +16039,6 @@ impl Hdf5Writer {
     /// (`H5O_LAYOUT_CHUNK_SINGLE_INDEX_WITH_FILTER`, H5Dsingle.c). The
     /// chunk's stored size and filter mask are recorded inline in the
     /// layout message once the chunk is written.
-    ///
-    /// Like `create_fixed_array_dataset_with_pipeline`,
-    /// there is nothing to allocate ahead of that first write — a filtered
-    /// chunk's stored length isn't known until it is compressed — so this
-    /// dataset is always incrementally allocated regardless of the caller's
-    /// requested allocation time.
     pub fn create_single_chunk_dataset_with_pipeline(
         &self,
         name: &str,
@@ -17161,10 +17115,104 @@ impl Hdf5Writer {
         }
         drop(m);
         self.flush_append_buffer_for_extent(index, new_dims)?;
+        self.move_extent(index, new_dims)
+    }
+
+    /// Set the extent the checks before it allowed, and store the chunks it
+    /// newly covers when the dataset allocates early (`H5D__set_extent`,
+    /// H5Dint.c:3216).
+    fn move_extent(&self, index: usize, new_dims: &[u64]) -> IoResult<()> {
+        let ds = self.ds(index);
         let mut m = ds.lock();
-        if m.dataspace.dims != new_dims {
-            m.dataspace.dims = new_dims.to_vec();
-            m.extent_dirty = true;
+        if m.dataspace.dims == new_dims {
+            return Ok(());
+        }
+        let old_dims = std::mem::replace(&mut m.dataspace.dims, new_dims.to_vec());
+        m.extent_dirty = true;
+        let early = m.alloc_time == Some(ALLOC_TIME_EARLY);
+        drop(m);
+        if early {
+            self.allocate_chunks(index, &old_dims)?;
+        }
+        Ok(())
+    }
+
+    /// Declare dataset `index` early-allocated and store every chunk of its
+    /// extent, as `H5D__alloc_storage` does at create for
+    /// `H5D_ALLOC_TIME_EARLY`. The chunks hold the fill value, so this comes
+    /// after the fill value and fill time are set.
+    pub(crate) fn allocate_dataset_early(&self, index: usize) -> IoResult<()> {
+        let ds = self.ds(index);
+        let _op = ds.write_op();
+        let rank = {
+            let mut m = ds.lock();
+            if !m.is_chunked() {
+                return Err(crate::io::IoError::InvalidState(
+                    "only a chunked dataset allocates its chunks early".into(),
+                ));
+            }
+            m.alloc_time = Some(ALLOC_TIME_EARLY);
+            m.header_dirty = true;
+            m.dataspace.dims.len()
+        };
+        self.allocate_chunks(index, &vec![0; rank])
+    }
+
+    /// `H5D__chunk_allocate` (H5Dchunk.c:5904): store each chunk of the
+    /// extent past `old_dims` that the index does not hold, holding the fill
+    /// value, filtered once for all of them. Chunks written ahead of the
+    /// extent are kept. The caller holds the dataset's op lock or the writer
+    /// exclusively.
+    fn allocate_chunks(&self, index: usize, old_dims: &[u64]) -> IoResult<()> {
+        let geo = self.chunk_geometry(index)?;
+        if geo.kind == ChunkIndexKind::Implicit || geo.dims.contains(&0) {
+            return Ok(());
+        }
+        let chunk_bytes = usize::try_from(geo.chunk_bytes()).map_err(|_| {
+            crate::io::IoError::InvalidState("chunk size is not addressable".into())
+        })?;
+        let fill = self.new_write_chunk_buffer(index, chunk_bytes);
+        let pipeline = self.ds(index).lock().filter_pipeline.clone();
+        let stored = match &pipeline {
+            Some(p) => Some(filter::apply_filters(p, &fill)?),
+            None => None,
+        };
+        let bytes = match &stored {
+            Some(data) => ChunkBytes::Prefiltered {
+                data,
+                filter_mask: 0,
+            },
+            None => ChunkBytes::Unfiltered(&fill),
+        };
+        let span = |dims: &[u64]| -> Vec<u64> {
+            dims.iter()
+                .zip(&geo.chunk_dims)
+                .map(|(d, c)| d.div_ceil(*c))
+                .collect()
+        };
+        let (grid, old) = (span(&geo.dims), span(old_dims));
+        let rank = grid.len();
+        // Dimension by dimension, the chunks past the old extent in that
+        // dimension and inside it in every earlier one, so none is visited
+        // twice and none inside the old extent is visited at all.
+        let mut hi = grid.clone();
+        for op in 0..rank {
+            let mut lo = vec![0; rank];
+            lo[op] = old[op];
+            if lo.iter().zip(&hi).all(|(l, h)| l < h) {
+                let mut c = lo.clone();
+                loop {
+                    if self.locate_chunk(index, &geo, &c)?.is_none() {
+                        self.index_chunk(index, geo.kind, &c, bytes)?;
+                    }
+                    let Some(d) = (0..rank).rev().find(|&d| c[d] + 1 < hi[d]) else {
+                        break;
+                    };
+                    c[d] += 1;
+                    c[d + 1..].copy_from_slice(&lo[d + 1..]);
+                }
+            }
+            hi[op] = old[op].min(grid[op]);
         }
         Ok(())
     }
@@ -17249,12 +17297,7 @@ impl Hdf5Writer {
         if new_dims.iter().zip(&old_dims).any(|(&n, &o)| n < o) {
             self.prune_chunks_beyond(index, new_dims)?;
         }
-        let mut m = ds.lock();
-        if m.dataspace.dims != new_dims {
-            m.dataspace.dims = new_dims.to_vec();
-            m.extent_dirty = true;
-        }
-        Ok(())
+        self.move_extent(index, new_dims)
     }
 
     /// Remove and refill the chunks a shrink to `new_dims` strands — the
@@ -17366,14 +17409,8 @@ impl Hdf5Writer {
         // Collect (when asked) and free the chunk a defined entry names.
         let release = |e: FilteredChunkEntry, dead_refs: &mut Vec<u8>| -> IoResult<()> {
             if collect_refs {
-                if let Some(bytes) = self.read_chunk_block(
-                    pipeline.as_ref(),
-                    e.addr,
-                    e.nbytes,
-                    e.filter_mask,
-                    chunk_bytes,
-                )? {
-                    dead_refs.extend_from_slice(&bytes);
+                if let Some(b) = ChunkBlock::new((e.addr, e.nbytes, e.filter_mask)) {
+                    dead_refs.extend(self.read_chunk_block(pipeline.as_ref(), b, chunk_bytes)?);
                 }
             }
             if !self.swmr_active {
@@ -17501,10 +17538,12 @@ impl Hdf5Writer {
             )?;
             if chunk_outside_extent(&coords, &geo.chunk_dims, new_dims) {
                 if collect_refs {
-                    if let Some(bytes) =
-                        self.read_chunk_block(pipeline.as_ref(), addr, stored, mask, chunk_bytes)?
-                    {
-                        dead_refs.extend_from_slice(&bytes);
+                    if let Some(b) = ChunkBlock::new((addr, stored, mask)) {
+                        dead_refs.extend(self.read_chunk_block(
+                            pipeline.as_ref(),
+                            b,
+                            chunk_bytes,
+                        )?);
                     }
                 }
                 if !self.swmr_active {
@@ -17587,14 +17626,10 @@ impl Hdf5Writer {
             for r in records {
                 if chunk_outside_extent(&r.scaled_offsets, &geo.chunk_dims, new_dims) {
                     if collect_refs {
-                        if let Some(bytes) = self.read_chunk_block(
-                            pipeline.as_ref(),
-                            r.chunk_address,
-                            r.chunk_size,
-                            r.filter_mask,
-                            chunk_bytes,
-                        )? {
-                            dead_refs.extend_from_slice(&bytes);
+                        let block = (r.chunk_address, r.chunk_size, r.filter_mask);
+                        if let Some(b) = ChunkBlock::new(block) {
+                            let bytes = self.read_chunk_block(pipeline.as_ref(), b, chunk_bytes)?;
+                            dead_refs.extend(bytes);
                         }
                     }
                     if !swmr {
@@ -17615,14 +17650,9 @@ impl Hdf5Writer {
             for r in records {
                 if chunk_outside_extent(&r.scaled_offsets, &geo.chunk_dims, new_dims) {
                     if collect_refs {
-                        if let Some(bytes) = self.read_chunk_block(
-                            pipeline.as_ref(),
-                            r.chunk_address,
-                            chunk_bytes,
-                            0,
-                            chunk_bytes,
-                        )? {
-                            dead_refs.extend_from_slice(&bytes);
+                        if let Some(b) = ChunkBlock::new((r.chunk_address, chunk_bytes, 0)) {
+                            let bytes = self.read_chunk_block(pipeline.as_ref(), b, chunk_bytes)?;
+                            dead_refs.extend(bytes);
                         }
                     }
                     if !swmr {
@@ -17665,14 +17695,10 @@ impl Hdf5Writer {
         for r in records {
             if chunk_outside_extent(&r.scaled, &geo.chunk_dims, new_dims) {
                 if collect_refs {
-                    if let Some(bytes) = self.read_chunk_block(
-                        pipeline.as_ref(),
-                        r.address,
-                        r.nbytes as u64,
-                        r.filter_mask,
-                        geo.chunk_bytes(),
-                    )? {
-                        dead_refs.extend_from_slice(&bytes);
+                    if let Some(b) = ChunkBlock::new((r.address, r.nbytes as u64, r.filter_mask)) {
+                        let bytes =
+                            self.read_chunk_block(pipeline.as_ref(), b, geo.chunk_bytes())?;
+                        dead_refs.extend(bytes);
                     }
                 }
                 if !swmr {
