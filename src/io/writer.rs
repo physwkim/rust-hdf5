@@ -2839,9 +2839,6 @@ impl FromIterator<HardLink> for HardLinks {
 pub(crate) struct GroupLink {
     pub(crate) link: LinkMessage,
     pub(crate) encoded: Vec<u8>,
-    /// Carried through by its bytes from a reopen, so it pins the group to
-    /// compact storage.
-    pub(crate) preserved: bool,
 }
 
 /// Every link a reopen walk met, split by what the writer can do with it.
@@ -10757,7 +10754,6 @@ impl Hdf5Writer {
                 if order.is_tracked() {
                     link.creation_order = Some(rank as i64);
                 }
-                let is_preserved = preserved.is_some();
                 let encoded = match preserved {
                     None => link.encode(&self.ctx),
                     Some(mut bytes) => {
@@ -10772,11 +10768,7 @@ impl Hdf5Writer {
                         bytes
                     }
                 };
-                GroupLink {
-                    link,
-                    encoded,
-                    preserved: is_preserved,
-                }
+                GroupLink { link, encoded }
             })
             .collect()
     }
@@ -10794,13 +10786,9 @@ impl Hdf5Writer {
     /// The answer depends only on the link names and kinds, never on the
     /// addresses they point at, which is what lets a group header be sized
     /// before [`prepare_dense_links`](Self::prepare_dense_links) has run.
-    ///
-    /// A link a reopen carried through by its bytes pins the group to compact
-    /// storage: dense storage would have to re-encode each link into the
-    /// heap, which is exactly the byte fidelity preserving them is for.
     fn links_need_dense(&self, scope: LinkScope, links: &[GroupLink]) -> bool {
         let oversized = links.iter().any(|l| l.encoded.len() > MAX_MESSAGE_SIZE);
-        !links.iter().any(|l| l.preserved) && self.links_dense(scope, links.len(), oversized)
+        self.links_dense(scope, links.len(), oversized)
     }
 
     /// Whether libhdf5 holds `count` links in `scope` dense: past
@@ -10951,7 +10939,8 @@ impl Hdf5Writer {
             if self.dense_links.lock().contains_key(&scope) {
                 continue;
             }
-            let messages: Vec<LinkMessage> = links.into_iter().map(|l| l.link).collect();
+            let links: Vec<(LinkMessage, Vec<u8>)> =
+                links.into_iter().map(|l| (l.link, l.encoded)).collect();
             let header = match scope {
                 LinkScope::Root => AttrScope::Root,
                 LinkScope::Group(g) => AttrScope::Group(g),
@@ -10962,7 +10951,7 @@ impl Hdf5Writer {
                 .and_then(|c| c.iter().find(|m| m.msg_type == MSG_FILTER_PIPELINE))
                 .map(|m| HeapFilters::new(m.data.clone()))
                 .transpose()?;
-            let dense = build_dense_links(&messages, filters, &self.ctx, order, &mut |len| {
+            let dense = build_dense_links(&links, filters, &self.ctx, order, &mut |len| {
                 self.allocator.allocate(len, FreeSpaceClass::Metadata)
             })?;
             for block in &dense.blocks {

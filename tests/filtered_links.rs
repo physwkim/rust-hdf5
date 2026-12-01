@@ -176,13 +176,14 @@ fn a_read_write_session_keeps_filtered_groups_readable() {
 }
 
 /// `H5G__dense_create` gives a group's link heap the group's own pipeline,
-/// so the heaps a rewrite rebuilds are filtered by it as libhdf5's were.
+/// so the heaps a rewrite rebuilds are filtered by it as libhdf5's were,
+/// "huge"'s long link included.
 #[test]
 fn a_rewritten_link_heap_is_filtered_by_its_groups_pipeline() {
     let path = fixture_copy("pline");
     add_item_040(&path);
     let bytes = std::fs::read(&path).unwrap();
-    for (name, root_direct) in [("one_block", true), ("rows", false)] {
+    for (name, root_direct) in [("one_block", true), ("rows", false), ("huge", true)] {
         let (heap, pline) = on_disk_link_heap(&bytes, name);
         let mut filters = heap.io_filters.clone().expect(name);
         let root_direct_size = std::mem::take(&mut filters.root_direct_size);

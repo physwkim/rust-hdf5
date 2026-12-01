@@ -127,6 +127,9 @@ pub struct DenseLinkStorage {
 /// running maximum in the `Link Info` message, and `Indexed` additionally
 /// bulk-loads the creation-order B-tree.
 ///
+/// Each link comes with the bytes its heap object holds: the message's
+/// encoding, or the bytes a reopen read it from.
+///
 /// `filters` is the group's own filter pipeline, which `H5G__dense_create`
 /// gives the heap.
 ///
@@ -134,13 +137,14 @@ pub struct DenseLinkStorage {
 /// except that the whole set is known up front, so the index is bulk-loaded
 /// rather than grown by insertion.
 pub fn build_dense_links(
-    links: &[LinkMessage],
+    links: &[(LinkMessage, Vec<u8>)],
     filters: Option<HeapFilters>,
     ctx: &FormatContext,
     order: CreationOrder,
     alloc: &mut dyn FnMut(u64) -> u64,
 ) -> FormatResult<DenseLinkStorage> {
-    let objects: Vec<Vec<u8>> = links.iter().map(|l| l.encode(ctx)).collect();
+    let objects: Vec<Vec<u8>> = links.iter().map(|(_, b)| b.clone()).collect();
+    let links: Vec<&LinkMessage> = links.iter().map(|(l, _)| l).collect();
     let heap = build_heap(&HeapParams::group_links(), filters, ctx, &objects, alloc)?;
 
     // `H5G__dense_btree2_name_compare` orders on the hash and breaks ties by
@@ -298,6 +302,13 @@ mod tests {
         }
     }
 
+    fn encoded(links: &[LinkMessage]) -> Vec<(LinkMessage, Vec<u8>)> {
+        links
+            .iter()
+            .map(|l| (l.clone(), l.encode(&ctx())))
+            .collect()
+    }
+
     /// Lay `links` out untracked, write the result into a fresh image, and
     /// read them back through the dense reader.
     fn round_trip(links: &[LinkMessage]) -> (MemFile, DenseLinkStorage, Vec<LinkMessage>) {
@@ -310,8 +321,10 @@ mod tests {
         order: CreationOrder,
     ) -> (MemFile, DenseLinkStorage, Vec<LinkMessage>) {
         let mut file = MemFile::new();
-        let dense =
-            build_dense_links(links, None, &ctx(), order, &mut |len| file.alloc(len)).unwrap();
+        let dense = build_dense_links(&encoded(links), None, &ctx(), order, &mut |len| {
+            file.alloc(len)
+        })
+        .unwrap();
         for block in &dense.blocks {
             assert_eq!(block.len as usize, block.image.len(), "block len vs image");
             let at = block.addr as usize;
@@ -493,9 +506,13 @@ mod tests {
             .map(|i| LinkMessage::hard(&format!("d{i:02}"), 0x400 + i as u64 * 8))
             .collect();
         let mut file = MemFile::new();
-        let err = build_dense_links(&links, None, &ctx(), CreationOrder::Tracked, &mut |len| {
-            file.alloc(len)
-        })
+        let err = build_dense_links(
+            &encoded(&links),
+            None,
+            &ctx(),
+            CreationOrder::Tracked,
+            &mut |len| file.alloc(len),
+        )
         .unwrap_err();
         assert!(matches!(err, FormatError::InvalidData(_)), "{err:?}");
     }
