@@ -6805,6 +6805,7 @@ impl Hdf5Writer {
             ctx,
             sb_btree,
             ext_addr,
+            true,
         )?;
 
         // A file with shared object header messages keeps datatypes,
@@ -10995,6 +10996,7 @@ impl Hdf5Writer {
             ctx: self.ctx,
             btree: self.btree_v1_config(),
             sohm: None,
+            write_intent: true,
         }
     }
 

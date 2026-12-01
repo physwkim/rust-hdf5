@@ -406,6 +406,7 @@ mod tests {
             ctx: FormatContext::default_v3(),
             btree: BTreeV1Config::default(),
             sohm: None,
+            write_intent: false,
         }
     }
 

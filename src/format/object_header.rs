@@ -222,6 +222,56 @@ pub struct ObjectHeader {
     pub messages: Vec<ObjectHeaderMessage>,
 }
 
+/// Whether libhdf5 has a class for message `id` (`H5O_msg_class_g`); any
+/// other id loads as an unknown message whose body is kept as it is.
+fn known_message(id: u16) -> bool {
+    id < 0x19 && id != 0x09
+}
+
+/// The classes `H5O_SHARE_IS_SHARABLE` marks.
+fn sharable_message(id: u16) -> bool {
+    use crate::format::messages::*;
+    u8::try_from(id).is_ok_and(|id| {
+        [
+            MSG_DATASPACE,
+            MSG_DATATYPE,
+            MSG_FILL_VALUE_OLD,
+            MSG_FILL_VALUE,
+            MSG_FILTER_PIPELINE,
+            MSG_ATTRIBUTE,
+        ]
+        .contains(&id)
+    })
+}
+
+/// The checks `H5O__chunk_deserialize` makes on a message's flags whatever
+/// the file is open for; a message that fails one fails its header's load.
+pub(crate) fn check_message_flags(id: u16, flags: u8) -> FormatResult<()> {
+    use crate::format::messages::*;
+    let refuse = |why: &str| {
+        Err(FormatError::InvalidData(format!(
+            "message {id:#x} with flags {flags:#04x}: {why}"
+        )))
+    };
+    if flags & MSG_FLAG_SHARED != 0 && flags & MSG_FLAG_DONTSHARE != 0 {
+        return refuse("bad flag combination for message");
+    }
+    if flags & MSG_FLAG_WAS_UNKNOWN != 0
+        && (flags & MSG_FLAG_FAIL_IF_UNKNOWN_AND_OPEN_FOR_WRITE != 0
+            || flags & MSG_FLAG_MARK_IF_UNKNOWN == 0)
+    {
+        return refuse("bad flag combination for message");
+    }
+    if !known_message(id) {
+        if flags & MSG_FLAG_FAIL_IF_UNKNOWN_ALWAYS != 0 {
+            return refuse("unknown message with 'fail if unknown' flag found");
+        }
+    } else if flags & MSG_FLAG_SHAREABLE != 0 && !sharable_message(id) {
+        return refuse("message of unshareable class flagged as shareable");
+    }
+    Ok(())
+}
+
 impl ObjectHeader {
     /// Create a new, empty object header with default flags: no timestamps,
     /// no attribute creation order, no non-default thresholds.
@@ -256,6 +306,30 @@ impl ObjectHeader {
             ) || !std::mem::replace(&mut seen[usize::from(m.msg_type)], true))
             .then_some(i)
         })
+    }
+
+    /// What loading this header with the file open for writing does to its
+    /// unknown messages (`H5O__chunk_deserialize`): one flagged
+    /// fail-if-unknown-and-open-for-write fails the load, and one flagged
+    /// mark-if-unknown is marked as loaded by a library that did not know it.
+    pub(crate) fn load_for_write(&mut self) -> FormatResult<()> {
+        use crate::format::messages::*;
+        for m in &mut self.messages {
+            if known_message(u16::from(m.msg_type)) {
+                continue;
+            }
+            if m.flags & MSG_FLAG_FAIL_IF_UNKNOWN_AND_OPEN_FOR_WRITE != 0 {
+                return Err(FormatError::InvalidData(format!(
+                    "message {:#x} with flags {:#04x}: unknown message with \
+                     'fail if unknown' flag found",
+                    m.msg_type, m.flags
+                )));
+            }
+            if m.flags & MSG_FLAG_MARK_IF_UNKNOWN != 0 {
+                m.flags |= MSG_FLAG_WAS_UNKNOWN;
+            }
+        }
+        Ok(())
     }
 
     /// The four times `H5Oget_info` reports for this header, stored in
@@ -946,6 +1020,7 @@ impl ObjectHeader {
             let msg_type = buf[pos];
             let msg_data_size = u16::from_le_bytes([buf[pos + 1], buf[pos + 2]]) as usize;
             let msg_flags = buf[pos + 3];
+            check_message_flags(u16::from(msg_type), msg_flags)?;
             pos += 4;
 
             let creation_index = if has_creation_order {
@@ -1253,6 +1328,7 @@ impl ObjectHeader {
             let msg_type = u16::from_le_bytes([buf[pos], buf[pos + 1]]);
             let data_size = u16::from_le_bytes([buf[pos + 2], buf[pos + 3]]) as usize;
             let msg_flags = buf[pos + 4];
+            check_message_flags(msg_type, msg_flags)?;
             // bytes pos+5..pos+8 are reserved
             pos += 8;
 

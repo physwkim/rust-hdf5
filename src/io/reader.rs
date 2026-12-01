@@ -3999,6 +3999,7 @@ impl Hdf5Reader {
             ctx,
             BTreeV1Config::default(),
             sb.superblock_extension_address,
+            false,
         )?;
 
         // Read root group object header, following continuation blocks.
@@ -4076,6 +4077,7 @@ impl Hdf5Reader {
             ctx,
             sb_btree,
             sb.superblock_extension_address,
+            false,
         )?;
 
         let ste = &sb.root_symbol_table_entry;
@@ -4152,13 +4154,15 @@ impl Hdf5Reader {
         ctx: FormatContext,
         sb_btree: BTreeV1Config,
         ext_addr: u64,
+        write_intent: bool,
     ) -> IoResult<(FileMeta, SuperblockExtension)> {
         let mut meta = FileMeta {
             ctx,
             btree: sb_btree,
             sohm: None,
+            write_intent,
         };
-        let ext = Self::superblock_extension_at(handle, ctx, sb_btree, ext_addr)?;
+        let ext = Self::superblock_extension_at(handle, ctx, sb_btree, ext_addr, write_intent)?;
         if let Some(k) = ext.btree_k {
             meta.btree = BTreeV1Config {
                 sym_leaf_k: k.sym_leaf_k,
@@ -4201,6 +4205,7 @@ impl Hdf5Reader {
         ctx: FormatContext,
         btree: BTreeV1Config,
         ext_addr: u64,
+        write_intent: bool,
     ) -> IoResult<SuperblockExtension> {
         if ext_addr == UNDEF_ADDR || ext_addr == 0 {
             return Ok(SuperblockExtension::default());
@@ -4209,6 +4214,7 @@ impl Hdf5Reader {
             ctx,
             btree,
             sohm: None,
+            write_intent,
         };
         Self::read_superblock_extension(handle, &meta, ext_addr)
     }
@@ -6949,6 +6955,7 @@ impl Hdf5Reader {
             ctx,
             self.meta.btree,
             sb.superblock_extension_address,
+            false,
         )?;
 
         // Re-read root group object header, following continuation blocks.

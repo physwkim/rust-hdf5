@@ -738,3 +738,160 @@ fn a_rewrite_keeps_the_time_messages_of_a_version_2_header() {
     assert_eq!(view(&ours), view(&theirs));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// `msg_flags(path, name, t)`: the flags of every type-`t` message in `name`'s
+/// header, version 1 or 2, continuation chunks included.
+const MSG_FLAGS: &str = r#"
+def msg_flags(path, name, t):
+    with h5py.File(path, 'r') as f:
+        addr = h5py.h5o.get_info(f[name].id).addr
+    b = open(path, 'rb').read()
+    out = []
+    if b[addr:addr + 4] == b'OHDR':
+        hf = b[addr + 5]
+        p = addr + 6 + (16 if hf & 0x20 else 0) + (4 if hf & 0x10 else 0)
+        w = 1 << (hf & 3)
+        size = int.from_bytes(b[p:p + w], 'little')
+        chunks = [(p + w, p + w + size)]
+        hs = 6 if hf & 0x04 else 4
+        while chunks:
+            p, end = chunks.pop(0)
+            while p + hs <= end:
+                tt, sz, fl = b[p], int.from_bytes(b[p + 1:p + 3], 'little'), b[p + 3]
+                if tt == 0x10:
+                    at, length = struct.unpack_from('<QQ', b, p + hs)
+                    chunks.append((at + 4, at + length - 4))
+                if tt == t:
+                    out.append(hex(fl))
+                p += hs + sz
+        return out
+    ver, _, nmesgs, rc, size = struct.unpack_from('<BBHII', b, addr)
+    chunks = [(addr + 16, addr + 16 + size)]
+    while chunks:
+        p, end = chunks.pop(0)
+        while p < end:
+            tt, sz, fl = struct.unpack_from('<HHB', b, p)
+            if tt == 0x10:
+                at, length = struct.unpack_from('<QQ', b, p + 8)
+                chunks.append((at, at + length))
+            if tt == t:
+                out.append(hex(fl))
+            p += 8 + sz
+    return out
+"#;
+
+/// libhdf5 checks each message's flags as it loads a header
+/// (`H5O__chunk_deserialize`), and a file open for writing adds the rules for
+/// a message it does not know. Each case is read, read in a file open for
+/// writing, and given an attribute, by the crate and by libhdf5.
+#[test]
+fn a_header_loads_by_libhdf5s_message_flag_rules() {
+    let Some(interp) = python() else { return };
+    let dir = tmp_dir("flags");
+    let unknown_v1 = [
+        0x00, 0x01, 0x06, 0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x38, 0x40, 0x80, 0x90,
+    ];
+    let mut cases: Vec<(u8, u16, u8)> = unknown_v1.iter().map(|&fl| (1, 0x7f, fl)).collect();
+    cases.extend([0x08, 0x10, 0x80].map(|fl| (1, 0x09, fl)));
+    cases.push((1, 0x103, 0x80));
+    cases.extend([0x06, 0x08, 0x10, 0x20, 0x30, 0x40, 0x80].map(|fl| (1, 0x0d, fl)));
+    cases.extend([0x06, 0x08, 0x10, 0x80].map(|fl| (2, 0x7f, fl)));
+    cases.push((2, 0x0d, 0x40));
+
+    let base = |&(v, t, fl): &(u8, u16, u8)| dir.join(format!("c{v}_{t:x}_{fl:x}.h5"));
+    let mut make = String::from(SPLICE);
+    for case @ &(v, t, fl) in &cases {
+        let body = if t == 0x0d { "b'note'" } else { "b'carried!'" };
+        make += &format!(
+            "\nwith h5py.File(r'{p}', 'w'{libver}) as f:\n\
+             \x20   f.create_dataset('d', data=[1, 2, 3, 4], dtype='<i4')\n\
+             \x20   print(h5py.h5o.get_info(f['d'].id).addr)\n",
+            p = base(case).display(),
+            libver = if v == 2 { ", libver='latest'" } else { "" },
+        );
+        if v == 1 {
+            make += &format!(
+                "splice(r'{}', 'd', {t}, {fl}, {body})\n",
+                base(case).display()
+            );
+        }
+    }
+    let addrs: Vec<usize> = py(interp, &make)
+        .lines()
+        .map(|l| l.parse().unwrap())
+        .collect();
+    for (case @ &(v, t, fl), &addr) in cases.iter().zip(&addrs) {
+        if v == 2 {
+            let mut bytes = std::fs::read(base(case)).unwrap();
+            let body: &[u8] = if t == 0x0d { b"n\0" } else { b"xy" };
+            splice_v2(&mut bytes, addr, t as u8, fl, body);
+            std::fs::write(base(case), &bytes).unwrap();
+        }
+        for copy in ["lib_r", "lib_rw", "lib_mod", "r", "rw", "mod"] {
+            std::fs::copy(base(case), base(case).with_extension(copy)).unwrap();
+        }
+    }
+
+    type Step = Result<(), Box<dyn std::error::Error>>;
+    let outcome = |r: Step| if r.is_ok() { "ok" } else { "ERR" };
+    let mut ours = Vec::new();
+    let mut check = String::from(MSG_FLAGS);
+    check += "\n\
+        def attempt(fn):\n\
+        \x20   try:\n\
+        \x20       fn()\n\
+        \x20       return 'ok'\n\
+        \x20   except Exception:\n\
+        \x20       return 'ERR'\n\
+        def read(p, mode):\n\
+        \x20   with h5py.File(p, mode) as f:\n\
+        \x20       f['d'][...]\n\
+        def modify(p):\n\
+        \x20   with h5py.File(p, 'r+') as f:\n\
+        \x20       f['d'].attrs['a'] = np.uint8(7)\n\
+        def after(p, t):\n\
+        \x20   with h5py.File(p, 'r') as f:\n\
+        \x20       a, data = int(f['d'].attrs['a']), f['d'][...].tolist()\n\
+        \x20   return f'{msg_flags(p, \"d\", t)} {a} {data}'\n";
+    for case @ &(v, t, fl) in &cases {
+        let at = |copy: &str| base(case).with_extension(copy);
+        let r = outcome((|| -> Step {
+            H5File::open(at("r"))?.dataset("d")?.read_raw::<i32>()?;
+            Ok(())
+        })());
+        let rw = outcome((|| -> Step {
+            let file = H5File::open_rw(at("rw"))?;
+            file.dataset("d")?.read_raw::<i32>()?;
+            file.close()?;
+            Ok(())
+        })());
+        let modified = outcome((|| -> Step {
+            let file = H5File::open_rw(at("mod"))?;
+            let a = file.dataset("d")?.new_attr::<u8>().shape(()).create("a")?;
+            a.write_numeric(&7u8)?;
+            file.close()?;
+            Ok(())
+        })());
+        ours.push(format!("v{v} {t:#x} {fl:#04x}: {r} {rw} {modified}"));
+        check += &format!(
+            "print(f'v{v} {t:#x} {fl:#04x}: ' + ' '.join(attempt(fn) for fn in (\n\
+             \x20   lambda: read(r'{lr}', 'r'), lambda: read(r'{lrw}', 'r+'), lambda: modify(r'{lm}'))))\n\
+             print(after(r'{lm}', {t}) if attempt(lambda: after(r'{lm}', {t})) == 'ok' else '-')\n\
+             print(after(r'{m}', {t}) if {ok} else '-')\n",
+            lr = at("lib_r").display(),
+            lrw = at("lib_rw").display(),
+            lm = at("lib_mod").display(),
+            m = at("mod").display(),
+            ok = if modified == "ok" { "True" } else { "False" },
+        );
+    }
+    let out = py(interp, &check);
+    let lines: Vec<&str> = out.lines().collect();
+    let mut theirs = Vec::new();
+    for (i, line) in ours.iter_mut().enumerate() {
+        theirs.push(format!("{}\n{}", lines[3 * i], lines[3 * i + 1]));
+        *line = format!("{line}\n{}", lines[3 * i + 2]);
+    }
+    assert_eq!(ours, theirs);
+    std::fs::remove_dir_all(&dir).ok();
+}

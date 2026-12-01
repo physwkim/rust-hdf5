@@ -64,3 +64,12 @@ pub const MSG_FLAG_SHAREABLE: u8 = 0x40;
 /// message must mark it as one it may have invalidated, so a later reader
 /// knows the object was edited by a library that could not maintain it.
 pub const MSG_FLAG_MARK_IF_UNKNOWN: u8 = 0x10;
+/// `H5O_MSG_FLAG_FAIL_IF_UNKNOWN_AND_OPEN_FOR_WRITE`: a library that does not
+/// know this message may not load its header with the file open for writing.
+pub const MSG_FLAG_FAIL_IF_UNKNOWN_AND_OPEN_FOR_WRITE: u8 = 0x08;
+/// `H5O_MSG_FLAG_WAS_UNKNOWN`: a library that did not know this message
+/// loaded its header with the file open for writing.
+pub const MSG_FLAG_WAS_UNKNOWN: u8 = 0x20;
+/// `H5O_MSG_FLAG_FAIL_IF_UNKNOWN_ALWAYS`: a library that does not know this
+/// message may not load its header.
+pub const MSG_FLAG_FAIL_IF_UNKNOWN_ALWAYS: u8 = 0x80;

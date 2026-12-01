@@ -321,6 +321,9 @@ fn read_header_chain(
             header.messages.extend(new_msgs);
         }
 
+        if meta.write_intent {
+            header.load_for_write()?;
+        }
         Ok((header, blocks))
     })
 }
@@ -779,6 +782,7 @@ fn parse_continuation_block(
             let msg_type = cont_buf[pos];
             let data_size = u16::from_le_bytes([cont_buf[pos + 1], cont_buf[pos + 2]]) as usize;
             let msg_flags = cont_buf[pos + 3];
+            crate::format::object_header::check_message_flags(u16::from(msg_type), msg_flags)?;
             let creation_index = if track_creation_order {
                 u16::from_le_bytes([cont_buf[pos + 4], cont_buf[pos + 5]])
             } else {
@@ -805,6 +809,7 @@ fn parse_continuation_block(
             let msg_type = u16::from_le_bytes([cont_buf[pos], cont_buf[pos + 1]]);
             let data_size = u16::from_le_bytes([cont_buf[pos + 2], cont_buf[pos + 3]]) as usize;
             let msg_flags = cont_buf[pos + 4];
+            crate::format::object_header::check_message_flags(msg_type, msg_flags)?;
             pos += 8; // type(2) + size(2) + flags(1) + reserved(3)
             if pos + data_size > cont_buf.len() {
                 break;
