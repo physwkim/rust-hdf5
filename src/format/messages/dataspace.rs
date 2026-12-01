@@ -117,16 +117,30 @@ impl DataspaceMessage {
     }
 
     /// The extent of a dataset or attribute this crate creates: [`simple`]
-    /// with `max_dims` as its maximum, refused above [`MAX_RANK`]
-    /// dimensions as `H5Screate_simple` refuses it (H5S.c).
+    /// with `max_dims` as its maximum, refused where `H5Screate_simple`
+    /// refuses it (H5S.c): above [`MAX_RANK`] dimensions, an unlimited
+    /// current dimension, or a dimension above its maximum.
     ///
     /// [`simple`]: Self::simple
     pub(crate) fn extent(dims: &[u64], max_dims: Option<&[u64]>) -> FormatResult<Self> {
         Self::check_rank(dims.len())?;
+        if let Some(d) = dims.iter().position(|&d| d == u64::MAX) {
+            return Err(FormatError::InvalidData(format!(
+                "dataspace dimension {d} is unlimited; a current dimension needs a size"
+            )));
+        }
         let mut space = Self::simple(dims);
         if let Some(max) = max_dims.filter(|_| !dims.is_empty()) {
+            if max.len() != dims.len() {
+                return Err(FormatError::InvalidData(format!(
+                    "maximum shape has {} dimensions but the dataspace has {}",
+                    max.len(),
+                    dims.len()
+                )));
+            }
             space.max_dims = Some(max.to_vec());
         }
+        space.check_bounds()?;
         Ok(space)
     }
 
