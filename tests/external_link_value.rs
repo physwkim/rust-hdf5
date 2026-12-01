@@ -3,12 +3,13 @@
 //! upstream 8117f4c75fd, `H5L__extern_traverse` refuse a value that does not
 //! end on a NUL or that ends with the file name, with no object path after
 //! it; taking the bytes that are there instead follows the link to an object
-//! the file never named.
+//! the file never named. `H5O__link_decode` keeps the value as it is, so the
+//! file still opens and lists the link; only following it fails.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rust_hdf5::{H5File, LibverBound};
+use rust_hdf5::{H5File, LibverBound, LinkClass};
 
 fn tmp_dir() -> PathBuf {
     static N: AtomicU64 = AtomicU64::new(0);
@@ -78,6 +79,44 @@ fn read_ext(main: &Path) -> Result<Vec<i32>, String> {
     ds.read_raw::<i32>().map_err(|e| e.to_string())
 }
 
+/// `main` opens, lists `ext` as a link it cannot follow, refuses to follow
+/// it, and keeps its value through a rewrite.
+fn assert_listed_but_refused(main: &Path) {
+    let before = std::fs::read(main).unwrap();
+    let file = H5File::open(main).unwrap();
+    assert_eq!(
+        file.root_group().link_class("ext").unwrap(),
+        LinkClass::UserDefined { link_type: 64 }
+    );
+    assert!(file.dataset("ext").is_err());
+    drop(file);
+    assert!(read_ext(main).is_err());
+
+    let file = H5File::open_rw(main).unwrap();
+    file.new_dataset::<i32>()
+        .shape([1usize])
+        .create("added")
+        .unwrap()
+        .write_raw(&[7])
+        .unwrap();
+    file.close().unwrap();
+    let after = std::fs::read(main).unwrap();
+    let value = |bytes: &[u8]| {
+        let at = bytes.windows(7).position(|w| w == b"tgt.h5\0").unwrap() - 1;
+        bytes[at - 2..at + u16::from_le_bytes([bytes[at - 2], bytes[at - 1]]) as usize].to_vec()
+    };
+    assert_eq!(value(&after), value(&before));
+    let file = H5File::open(main).unwrap();
+    assert_eq!(
+        file.root_group().link_class("ext").unwrap(),
+        LinkClass::UserDefined { link_type: 64 }
+    );
+    assert_eq!(
+        file.dataset("added").unwrap().read_raw::<i32>().unwrap(),
+        [7]
+    );
+}
+
 #[test]
 fn an_intact_external_link_is_followed() {
     let main = linked(VALUE.len() as u16, &[]);
@@ -89,8 +128,7 @@ fn an_intact_external_link_is_followed() {
 #[test]
 fn an_object_path_without_its_nul_is_refused() {
     let main = linked(VALUE.len() as u16, &[(VALUE.len() - 1, b'X')]);
-    let err = read_ext(&main).unwrap_err();
-    assert!(err.contains("not NUL-terminated"), "{err}");
+    assert_listed_but_refused(&main);
     cleanup(&main);
 }
 
@@ -98,7 +136,16 @@ fn an_object_path_without_its_nul_is_refused() {
 #[test]
 fn a_value_with_no_object_path_is_refused() {
     let main = linked(8, &[]);
-    let err = read_ext(&main).unwrap_err();
-    assert!(err.contains("no object path"), "{err}");
+    assert_listed_but_refused(&main);
     cleanup(&main);
+}
+
+/// A version or flag `H5Lunpack_elink_val` does not know.
+#[test]
+fn an_unknown_version_or_flag_is_refused() {
+    for byte in [0x10, 0x01] {
+        let main = linked(VALUE.len() as u16, &[(0, byte)]);
+        assert_listed_but_refused(&main);
+        cleanup(&main);
+    }
 }

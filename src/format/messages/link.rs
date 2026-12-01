@@ -100,9 +100,11 @@ pub enum LinkTarget {
     Soft { target: String },
     /// External link — points to `path` inside the file named `file`.
     External { file: String, path: String },
-    /// Any other user-defined link class (65..=255). libhdf5 needs a
-    /// registered link class to interpret `udata`, so it is kept verbatim:
-    /// the link still has a name and still belongs in a listing.
+    /// A user-defined link whose value is kept verbatim: any class 65..=255,
+    /// which libhdf5 needs a registered link class to interpret, and an
+    /// external link whose value `H5Lunpack_elink_val` refuses, which libhdf5
+    /// also keeps until the link is followed. Either way the link still has a
+    /// name and still belongs in a listing.
     UserDefined { link_type: u8, udata: Vec<u8> },
 }
 
@@ -405,8 +407,15 @@ impl LinkMessage {
                 let udata = &buf[pos..pos + ulen];
                 pos += ulen;
                 if ud == LINK_TYPE_EXTERNAL {
-                    let (file, path) = decode_external_udata(udata)?;
-                    LinkTarget::External { file, path }
+                    // `H5O__link_decode` refuses only a value under 3 bytes.
+                    match decode_external_udata(udata) {
+                        Ok((file, path)) => LinkTarget::External { file, path },
+                        Err(e) if udata.len() < 3 => return Err(e),
+                        Err(_) => LinkTarget::UserDefined {
+                            link_type: ud,
+                            udata: udata.to_vec(),
+                        },
+                    }
                 } else {
                     LinkTarget::UserDefined {
                         link_type: ud,
@@ -735,14 +744,27 @@ mod tests {
     }
 
     #[test]
-    fn decode_external_value_bad_version() {
-        let mut buf = vec![1u8, 0x08, 64, 1, b'e'];
-        let udata = [0x10u8, b'f', 0, b'/', 0];
-        buf.extend_from_slice(&(udata.len() as u16).to_le_bytes());
-        buf.extend_from_slice(&udata);
-        match LinkMessage::decode(&buf, &ctx8()).unwrap_err() {
-            FormatError::InvalidVersion(1) => {}
-            other => panic!("unexpected error: {other:?}"),
+    fn an_external_value_that_does_not_unpack_is_kept_verbatim() {
+        for udata in [
+            &[0x10u8, b'f', 0, b'/', 0][..],
+            &[0x01, b'f', 0, b'/', 0],
+            &[0, b'f', 0, b'/'],
+            &[0, b'f', 0],
+        ] {
+            let mut buf = vec![1u8, 0x08, 64, 1, b'e'];
+            buf.extend_from_slice(&(udata.len() as u16).to_le_bytes());
+            buf.extend_from_slice(udata);
+            assert!(decode_external_udata(udata).is_err());
+            let (link, used) = LinkMessage::decode(&buf, &ctx8()).unwrap();
+            assert_eq!(used, buf.len());
+            assert_eq!(
+                link.target,
+                LinkTarget::UserDefined {
+                    link_type: 64,
+                    udata: udata.to_vec()
+                }
+            );
+            assert_eq!(link.encode(&ctx8()), buf);
         }
     }
 

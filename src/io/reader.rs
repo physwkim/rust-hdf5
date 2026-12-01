@@ -386,8 +386,9 @@ pub enum LinkClass {
     Soft { path: String },
     /// A path inside another file. Listed and reported, but not followed.
     External { file: String, path: String },
-    /// A user-defined link class this reader has no interpreter for; libhdf5
-    /// needs a registered link class for these too.
+    /// A user-defined link this reader cannot follow: a class it has no
+    /// interpreter for (libhdf5 needs a registered link class for these too),
+    /// or an external link (64) whose value does not unpack.
     UserDefined { link_type: u8 },
 }
 
