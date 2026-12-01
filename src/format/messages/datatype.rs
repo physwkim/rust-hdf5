@@ -32,6 +32,31 @@ const DT_VERSION_PACKED: u8 = 3;
 /// `H5O__dtype_size` accounts for the same way (H5Odtype.c:1606-1611).
 const V1_COMPOUND_MEMBER_ARRAY_BYTES: usize = 28;
 
+/// The dimensions a version-1 compound member's `arrayness` bytes give it:
+/// at most four, each positive, as `H5O__dtype_decode_helper` requires before
+/// it makes the member an array of its decoded type (H5Odtype.c).
+fn v1_member_array_dims(arrayness: &[u8], member: &str) -> FormatResult<Vec<u32>> {
+    let ndims = arrayness[0] as usize;
+    if ndims > 4 {
+        return Err(FormatError::InvalidData(format!(
+            "compound member '{member}' declares {ndims} array dimensions, more than 4"
+        )));
+    }
+    let dims: Vec<u32> = arrayness[12..]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .take(ndims)
+        .map(|d| u32::from_le_bytes(*d))
+        .collect();
+    if dims.contains(&0) {
+        return Err(FormatError::InvalidData(format!(
+            "compound member '{member}' has a zero-sized array dimension"
+        )));
+    }
+    Ok(dims)
+}
+
 /// libhdf5 `H5O_DTYPE_VERSION_LATEST`: the highest datatype message version
 /// the format defines (5, the HDF5 2.0 encoding).
 const DT_VERSION_LATEST: u8 = 5;
@@ -1554,27 +1579,35 @@ impl DatatypeMessage {
                     let offset = read_uint_le(&buf[pos..], offset_nbytes);
                     pos += offset_nbytes;
 
-                    if version == DT_VERSION {
-                        // Version 1 also carries the intrinsic 'arrayness' of
-                        // the member, which this encoder writes as zeros.
-                        if pos + V1_COMPOUND_MEMBER_ARRAY_BYTES > buf.len() {
-                            return Err(FormatError::BufferTooShort {
-                                needed: pos + V1_COMPOUND_MEMBER_ARRAY_BYTES,
-                                available: buf.len(),
-                            });
-                        }
-                        pos += V1_COMPOUND_MEMBER_ARRAY_BYTES;
-                    }
+                    let array_dims = if version == DT_VERSION {
+                        let end = pos + V1_COMPOUND_MEMBER_ARRAY_BYTES;
+                        let arrayness = buf.get(pos..end).ok_or(FormatError::BufferTooShort {
+                            needed: end,
+                            available: buf.len(),
+                        })?;
+                        pos = end;
+                        v1_member_array_dims(arrayness, &name)?
+                    } else {
+                        Vec::new()
+                    };
 
                     // Member datatype (recursive)
                     let (member_dt, dt_consumed) =
                         Self::decode_inner(&buf[pos..], depth + 1, versions)?;
                     pos += dt_consumed;
 
+                    let datatype = if array_dims.is_empty() {
+                        member_dt
+                    } else {
+                        Self::Array {
+                            dims: array_dims,
+                            base: Box::new(member_dt),
+                        }
+                    };
                     members.push(CompoundMember {
                         name,
                         offset,
-                        datatype: member_dt,
+                        datatype,
                     });
                 }
 
@@ -2946,6 +2979,54 @@ mod tests {
         let (decoded, consumed) = DatatypeMessage::decode(&v1, &ctx()).unwrap();
         assert_eq!(consumed, v1.len());
         assert_eq!(decoded, msg);
+    }
+
+    /// A version-1 member whose arrayness is not zero is an array of its
+    /// decoded type, as files written before the array class carry it.
+    #[test]
+    fn a_version_1_member_with_arrayness_decodes_as_an_array() {
+        let compound = |x: DatatypeMessage| {
+            DatatypeMessage::compound(
+                28,
+                vec![
+                    CompoundMember {
+                        name: "x".to_string(),
+                        offset: 0,
+                        datatype: x,
+                    },
+                    CompoundMember {
+                        name: "y".to_string(),
+                        offset: 24,
+                        datatype: DatatypeMessage::f32_type(),
+                    },
+                ],
+            )
+        };
+        let mut v1 = compound(DatatypeMessage::f32_type()).encode_at(&ctx(), LibverBound::Earliest);
+        let x_arrayness = 20;
+        let with_dims = |v1: &mut Vec<u8>, dims: &[u32]| {
+            v1[x_arrayness] = dims.len() as u8;
+            for (i, d) in dims.iter().enumerate() {
+                let at = x_arrayness + 12 + 4 * i;
+                v1[at..at + 4].copy_from_slice(&d.to_le_bytes());
+            }
+        };
+
+        with_dims(&mut v1, &[2, 3]);
+        let (decoded, consumed) = DatatypeMessage::decode(&v1, &ctx()).unwrap();
+        assert_eq!(consumed, v1.len());
+        assert_eq!(
+            decoded,
+            compound(DatatypeMessage::array(
+                vec![2, 3],
+                DatatypeMessage::f32_type()
+            ))
+        );
+
+        with_dims(&mut v1, &[2, 0]);
+        assert!(DatatypeMessage::decode(&v1, &ctx()).is_err());
+        v1[x_arrayness] = 5;
+        assert!(DatatypeMessage::decode(&v1, &ctx()).is_err());
     }
 
     /// An array is born at version 2 (H5Tarray.c:169) and never drops to 1, so
