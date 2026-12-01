@@ -1003,11 +1003,11 @@ impl SwmrFileReader {
     /// [`dataset_element_size`](Self::dataset_element_size) to size-check a
     /// type at runtime.
     pub fn read_dataset<T: H5Type>(&mut self, name: &str) -> Result<Vec<T>> {
-        let (owner, pos) = self.reader.locate(name)?;
-        let info = owner.dataset_at(pos);
+        let found = self.reader.locate(name)?;
+        let info = found.info();
         check_element_width::<T>(info)?;
         let es = T::element_size();
-        let view = owner.read_view(pos)?;
+        let view = found.read_view()?;
         let total = Hdf5Reader::raw_size_of(info, view.dims(info)) as usize;
         if es == 0 || !total.is_multiple_of(es) {
             return Err(crate::error::Hdf5Error::TypeMismatch(format!(
@@ -1017,12 +1017,7 @@ impl SwmrFileReader {
         // As the non-SWMR full read: the image lands in the vector this
         // returns rather than in a byte buffer copied into it afterwards.
         crate::io::reader::read_image_into_new(total / es, |image| {
-            owner.read_dataset_raw_into_at(
-                pos,
-                &view,
-                image,
-                crate::io::file_handle::ReadDst::Fresh,
-            )?;
+            found.read_raw_into(&view, image, crate::io::file_handle::ReadDst::Fresh)?;
             crate::dataset::to_host_byte_order(image, &info.datatype, es)
         })
     }
@@ -1087,14 +1082,11 @@ impl SwmrFileReader {
         starts: &[u64],
         counts: &[u64],
     ) -> Result<Vec<T>> {
-        let (owner, pos) = self.reader.locate(name)?;
-        let info = owner.dataset_at(pos);
+        let found = self.reader.locate(name)?;
+        let info = found.info();
         check_element_width::<T>(info)?;
-        let view = owner.read_view(pos)?;
-        bytes_to_typed(
-            owner.read_slice_at(pos, &view, starts, counts)?,
-            &info.datatype,
-        )
+        let view = found.read_view()?;
+        bytes_to_typed(found.read_slice(&view, starts, counts)?, &info.datatype)
     }
 
     /// Read a variable-length string dataset.

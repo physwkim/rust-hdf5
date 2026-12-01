@@ -1000,6 +1000,7 @@ impl CommittedDatatypeInfo {
 /// variable-length or reference value's addresses point into.
 #[derive(Clone, Copy)]
 pub struct FileAttr<'r> {
+    root: &'r Hdf5Reader,
     owner: &'r Hdf5Reader,
     message: &'r AttributeMessage,
 }
@@ -1018,7 +1019,102 @@ impl<'r> FileAttr<'r> {
     /// The value as reference elements.
     pub fn references(self) -> IoResult<Vec<Reference>> {
         self.owner
-            .decode_references(&self.message.datatype, &self.message.data)
+            .decode_references(self.root, &self.message.datatype, &self.message.data)
+    }
+}
+
+/// A dataset [`Hdf5Reader::locate`] found: its place in the file that holds
+/// it, and the reader the lookup began at. Every file a read of it crosses
+/// into is opened through that reader's store, so a file the session reaches
+/// by any route is the one reader `H5F__sfile_search` would share.
+#[derive(Clone, Copy)]
+pub(crate) struct Located<'a> {
+    root: &'a Hdf5Reader,
+    owner: &'a Hdf5Reader,
+    pos: usize,
+}
+
+impl<'a> Located<'a> {
+    pub(crate) fn info(&self) -> &'a DatasetReadInfo {
+        &self.owner.datasets[self.pos]
+    }
+
+    pub(crate) fn read_view(&self) -> IoResult<ReadView> {
+        self.owner.read_view(self.root, self.pos)
+    }
+
+    pub(crate) fn read_raw(&self, view: &ReadView) -> IoResult<Vec<u8>> {
+        self.owner.read_dataset_raw_at(self.root, self.pos, view)
+    }
+
+    pub(crate) fn read_raw_into(
+        &self,
+        view: &ReadView,
+        out: &mut [u8],
+        dst: ReadDst,
+    ) -> IoResult<()> {
+        self.owner
+            .read_dataset_raw_into_at(self.root, self.pos, view, out, dst)
+    }
+
+    pub(crate) fn read_slice(
+        &self,
+        view: &ReadView,
+        starts: &[u64],
+        counts: &[u64],
+    ) -> IoResult<Vec<u8>> {
+        self.owner
+            .read_slice_at(self.root, self.pos, view, starts, counts)
+    }
+
+    pub(crate) fn read_slice_into(
+        &self,
+        view: &ReadView,
+        starts: &[u64],
+        counts: &[u64],
+        out: &mut [u8],
+        dst: ReadDst,
+    ) -> IoResult<()> {
+        let sel = SliceRead {
+            origin: self.root,
+            view,
+            starts,
+            counts,
+            depth: 0,
+            dst,
+        };
+        self.owner.read_slice_into_at(self.pos, &sel, out)
+    }
+
+    pub(crate) fn read_hyperslab_into(
+        &self,
+        view: &ReadView,
+        hyperslab: &RegularHyperslab,
+        out: &mut [u8],
+    ) -> IoResult<()> {
+        self.owner
+            .read_hyperslab_into_at(self.root, self.pos, view, hyperslab, out)
+    }
+
+    pub(crate) fn read_points_into(
+        &self,
+        view: &ReadView,
+        points: &[Vec<u64>],
+        out: &mut [u8],
+        dst: ReadDst,
+    ) -> IoResult<()> {
+        self.owner
+            .read_points_into_at(self.root, self.pos, view, points, out, dst)
+    }
+
+    pub(crate) fn read_vlen_objects(&self, view: &ReadView) -> IoResult<Vec<Vec<u8>>> {
+        self.owner.read_vlen_objects_at(self.root, self.pos, view)
+    }
+
+    fn read_references(&self, view: &ReadView) -> IoResult<Vec<Reference>> {
+        let raw = self.read_raw(view)?;
+        self.owner
+            .decode_references(self.root, &self.info().datatype, &raw)
     }
 }
 
@@ -4751,7 +4847,10 @@ impl Hdf5Reader {
     /// One attribute of the committed datatype at `path`, by name.
     pub fn named_datatype_attr(&self, path: &str, attr_name: &str) -> IoResult<FileAttr<'_>> {
         let (owner, info) = self.named_datatype_at(path)?;
-        Ok(owner.attr_in_file(Self::resolve_attr(info.attributes(), path, attr_name)?))
+        Ok(self.attr_in_file(
+            owner,
+            Self::resolve_attr(info.attributes(), path, attr_name)?,
+        ))
     }
 
     /// The committed datatype object at `path`, after link traversal.
@@ -5058,13 +5157,6 @@ impl Hdf5Reader {
             .clone())
     }
 
-    /// Open one external link's target file, or hand back the handle a
-    /// previous crossing to the same file already opened.
-    fn external_target(&self, link: &str, file: &str) -> IoResult<&Hdf5Reader> {
-        let resolved = self.external_target_path(link, file)?;
-        self.cross_file(&resolved)
-    }
-
     /// Open `resolved`, or hand back the handle a previous crossing to the
     /// same file already opened.
     ///
@@ -5165,7 +5257,10 @@ impl Hdf5Reader {
             }
             VdsSource::Other(_, Some(file)) => Some(SourceFile::Held(file)),
             VdsSource::Other(path, None) => {
-                let file = self.external.shared(&path, self.cross_file_opener()).ok()?;
+                let file = origin
+                    .external
+                    .shared(&path, origin.cross_file_opener())
+                    .ok()?;
                 if let Some(VdsSource::Other(_, held @ None)) =
                     lock_cache(&open.sources).get_mut(file_name)
                 {
@@ -5211,41 +5306,55 @@ impl Hdf5Reader {
         name: &str,
         hops: usize,
     ) -> IoResult<(&Self, String, Option<ExternalEdge>)> {
-        let path = name.trim_start_matches('/').to_string();
-        let Some(edge) = self.external_edge(&path) else {
-            return Ok((self, path, None));
-        };
-        check_external_hops(name, hops)?;
-        let target = self.external_target(&edge.link, &edge.file)?;
-        let (owner, path, deeper) = target.external_owner(&edge.path, hops - 1)?;
-        Ok((owner, path, deeper.or(Some(edge))))
+        self.external_owner_from(self, name, hops)
+    }
+
+    /// [`external_owner`](Self::external_owner) of `name` as `from` resolves
+    /// it, with every file crossed into opened through this reader's store.
+    fn external_owner_from<'a>(
+        &'a self,
+        from: &'a Self,
+        name: &str,
+        mut hops: usize,
+    ) -> IoResult<(&'a Self, String, Option<ExternalEdge>)> {
+        let mut at = from;
+        let mut name = name.to_string();
+        let mut last = None;
+        while let Some(edge) = at.external_edge(&name) {
+            check_external_hops(&name, hops)?;
+            hops -= 1;
+            at = self.cross_file(&at.external_target_path(&edge.link, &edge.file)?)?;
+            name = edge.path.clone();
+            last = Some(edge);
+        }
+        Ok((at, name.trim_start_matches('/').to_string(), last))
     }
 
     /// The reader whose catalog holds the dataset `name` reaches through
     /// group hard links, soft links and external links, and its place there.
-    pub(crate) fn locate(&self, name: &str) -> IoResult<(&Self, usize)> {
-        match self.traverse(name) {
-            Traversal::Path { path, .. } => self
-                .datasets
-                .position(&path)
-                .map(|pos| (self, pos))
-                .ok_or_else(|| crate::io::IoError::NotFound(name.to_string())),
+    pub(crate) fn locate(&self, name: &str) -> IoResult<Located<'_>> {
+        let (owner, path) = match self.traverse(name) {
+            Traversal::Path { path, .. } => (self, path),
             Traversal::External { .. } => {
-                let (owner, path, _) = self.external_owner(name, MAX_EXTERNAL_HOPS)?;
-                owner.locate(&path)
+                let (owner, local, _) = self.external_owner(name, MAX_EXTERNAL_HOPS)?;
+                (owner, owner.canonical_path(&local))
             }
-        }
-    }
-
-    pub(crate) fn dataset_at(&self, pos: usize) -> &DatasetReadInfo {
-        &self.datasets[pos]
+        };
+        owner
+            .datasets
+            .position(&path)
+            .map(|pos| Located {
+                root: self,
+                owner,
+                pos,
+            })
+            .ok_or_else(|| crate::io::IoError::NotFound(name.to_string()))
     }
 
     /// Return metadata for a dataset by name. Like `H5Dopen`, the name may
     /// pass through group hard links, soft links and external links.
     pub fn dataset_info(&self, name: &str) -> Option<&DatasetReadInfo> {
-        let (owner, pos) = self.locate(name).ok()?;
-        Some(owner.dataset_at(pos))
+        Some(self.locate(name).ok()?.info())
     }
 
     /// Open `name` as a dataset the way `H5Dopen2` does, reporting *why* it
@@ -5417,11 +5526,11 @@ impl Hdf5Reader {
 
     /// Return a specific attribute by dataset name and attribute name.
     pub fn dataset_attr(&self, ds_name: &str, attr_name: &str) -> IoResult<FileAttr<'_>> {
-        let (owner, pos) = self
+        let found = self
             .locate(ds_name)
             .map_err(|_| crate::io::IoError::NotFound(ds_name.to_string()))?;
-        let attrs = &owner.dataset_at(pos).attributes;
-        Ok(owner.attr_in_file(Self::resolve_attr(attrs, ds_name, attr_name)?))
+        let attrs = &found.info().attributes;
+        Ok(self.attr_in_file(found.owner, Self::resolve_attr(attrs, ds_name, attr_name)?))
     }
 
     /// Return the names of root-level (file) attributes, undecodable ones
@@ -5432,7 +5541,7 @@ impl Hdf5Reader {
 
     /// Return a root-level attribute by name.
     pub fn root_attr(&self, name: &str) -> IoResult<FileAttr<'_>> {
-        Ok(self.attr_in_file(Self::resolve_attr(&self.root_attributes, "/", name)?))
+        Ok(self.attr_in_file(self, Self::resolve_attr(&self.root_attributes, "/", name)?))
     }
 
     /// The root group's own attribute creation-order policy.
@@ -5539,12 +5648,14 @@ impl Hdf5Reader {
     pub fn group_attr(&self, group_path: &str, name: &str) -> IoResult<FileAttr<'_>> {
         if self.external_edge(group_path).is_some() {
             let (owner, local, _) = self.external_owner(group_path, MAX_EXTERNAL_HOPS)?;
-            if local.is_empty() {
-                return owner.root_attr(name);
-            }
-            return Ok(owner.attr_in_file(owner.group_attr_local(&local, name)?));
+            let message = if local.is_empty() {
+                Self::resolve_attr(&owner.root_attributes, "/", name)?
+            } else {
+                owner.group_attr_local(&local, name)?
+            };
+            return Ok(self.attr_in_file(owner, message));
         }
-        Ok(self.attr_in_file(self.group_attr_local(group_path, name)?))
+        Ok(self.attr_in_file(self, self.group_attr_local(group_path, name)?))
     }
 
     fn group_attr_local(&self, group_path: &str, name: &str) -> IoResult<&AttributeMessage> {
@@ -5583,10 +5694,16 @@ impl Hdf5Reader {
         read_heap_collection_from(&self.handle, &self.meta.ctx, addr)
     }
 
-    /// `message`, read from an object of this reader's own file.
-    pub(crate) fn attr_in_file<'r>(&'r self, message: &'r AttributeMessage) -> FileAttr<'r> {
+    /// `message`, read from an object of `owner`'s file, which this reader
+    /// reached.
+    pub(crate) fn attr_in_file<'r>(
+        &'r self,
+        owner: &'r Self,
+        message: &'r AttributeMessage,
+    ) -> FileAttr<'r> {
         FileAttr {
-            owner: self,
+            root: self,
+            owner,
             message,
         }
     }
@@ -5599,7 +5716,7 @@ impl Hdf5Reader {
         message: &'r AttributeMessage,
     ) -> IoResult<FileAttr<'r>> {
         let (owner, _, _) = self.external_owner(object, MAX_EXTERNAL_HOPS)?;
-        Ok(owner.attr_in_file(message))
+        Ok(self.attr_in_file(owner, message))
     }
 
     fn attr_string_value(&self, attr: &AttributeMessage) -> IoResult<String> {
@@ -5718,19 +5835,15 @@ impl Hdf5Reader {
 
     /// Read a reference dataset's elements, resolved to the objects they name.
     pub fn read_references(&self, name: &str) -> IoResult<Vec<Reference>> {
-        let (owner, pos) = self.locate(name)?;
-        owner.read_references_at(pos, &owner.read_view(pos)?)
-    }
-
-    fn read_references_at(&self, pos: usize, view: &ReadView) -> IoResult<Vec<Reference>> {
-        let raw = self.read_dataset_raw_at(pos, view)?;
-        self.decode_references(&self.dataset_at(pos).datatype, &raw)
+        let found = self.locate(name)?;
+        found.read_references(&found.read_view()?)
     }
 
     /// The single owner of reference decoding for both carriers of reference
     /// elements — dataset payloads and attribute values.
     fn decode_references(
         &self,
+        root: &Self,
         datatype: &DatatypeMessage,
         bytes: &[u8],
     ) -> IoResult<Vec<Reference>> {
@@ -5753,7 +5866,7 @@ impl Hdf5Reader {
         let mut heaps = std::collections::HashMap::new();
         let mut out = Vec::with_capacity(bytes.len() / size);
         for elem in bytes.chunks_exact(size) {
-            out.push(self.decode_reference_element(elem, encoding, &mut heaps)?);
+            out.push(self.decode_reference_element(root, elem, encoding, &mut heaps)?);
         }
         Ok(out)
     }
@@ -5764,6 +5877,7 @@ impl Hdf5Reader {
     /// into, keyed by collection address.
     fn decode_reference_element(
         &self,
+        root: &Self,
         elem: &[u8],
         encoding: ReferenceEncoding,
         heaps: &mut std::collections::HashMap<u64, GlobalHeapCollection>,
@@ -5772,11 +5886,14 @@ impl Hdf5Reader {
             ReferenceEncoding::Old(OldReferenceKind::Object) => {
                 match decode_object_element(elem, &self.meta.ctx)? {
                     None => Ok(Reference::Null),
-                    Some(address) => Ok(self.resolve_reference(DecodedReference {
-                        address,
-                        file: None,
-                        target: ReferenceTarget::Object,
-                    })),
+                    Some(address) => Ok(self.resolve_reference(
+                        root,
+                        DecodedReference {
+                            address,
+                            file: None,
+                            target: ReferenceTarget::Object,
+                        },
+                    )),
                 }
             }
             ReferenceEncoding::Old(OldReferenceKind::DatasetRegion) => {
@@ -5786,11 +5903,14 @@ impl Hdf5Reader {
                 };
                 let obj = self.heap_object(coll_addr, obj_index, heaps)?;
                 let (address, selection) = decode_region_heap_object(obj, &self.meta.ctx)?;
-                Ok(self.resolve_reference(DecodedReference {
-                    address,
-                    file: None,
-                    target: ReferenceTarget::Region(selection),
-                }))
+                Ok(self.resolve_reference(
+                    root,
+                    DecodedReference {
+                        address,
+                        file: None,
+                        target: ReferenceTarget::Region(selection),
+                    },
+                ))
             }
             ReferenceEncoding::Revised => {
                 let (kind, external, body) = match decode_revised_element(elem, &self.meta.ctx)? {
@@ -5809,7 +5929,7 @@ impl Hdf5Reader {
                 };
                 match decode_revised_body(kind, external, &body, &self.meta.ctx)? {
                     None => Ok(Reference::Null),
-                    Some(decoded) => Ok(self.resolve_reference(decoded)),
+                    Some(decoded) => Ok(self.resolve_reference(root, decoded)),
                 }
             }
         }
@@ -5826,7 +5946,7 @@ impl Hdf5Reader {
     /// not there leaves the path unresolved while the reference still names
     /// it, which is `H5Rget_file_name` answering from the reference alone
     /// while `H5Ropen_object` fails (H5R.c:1036-1039).
-    fn resolve_reference(&self, decoded: DecodedReference) -> Reference {
+    fn resolve_reference(&self, root: &Self, decoded: DecodedReference) -> Reference {
         let DecodedReference {
             address,
             file,
@@ -5834,7 +5954,7 @@ impl Hdf5Reader {
         } = decoded;
         let path = match &file {
             None => self.path_for_object(address).map(str::to_string),
-            Some(name) => self
+            Some(name) => root
                 .cross_file(Path::new(name))
                 .ok()
                 .and_then(|target| target.path_for_object(address).map(str::to_string)),
@@ -5895,15 +6015,15 @@ impl Hdf5Reader {
     /// unlimited mapping, the extent its sources give it now, as
     /// `H5Dget_space` resolves it.
     pub fn dataset_shape(&self, name: &str) -> IoResult<Vec<u64>> {
-        let (owner, pos) = self
+        let found = self
             .locate(name)
             .map_err(|_| crate::io::IoError::NotFound(name.to_string()))?;
-        let info = owner.dataset_at(pos);
+        let (owner, pos) = (found.owner, found.pos);
         if !owner.datasets.virtual_grows(pos) {
-            return Ok(owner.read_view(pos)?.dims(info).to_vec());
+            return Ok(found.read_view()?.dims(found.info()).to_vec());
         }
         let open = owner.open_in_force(pos);
-        Ok(owner.refresh_extent(pos, &open)?.dims.clone())
+        Ok(owner.refresh_extent(self, pos, &open)?.dims.clone())
     }
 
     /// Logical byte size of a dataset's full image (`product(dims) *
@@ -5937,10 +6057,10 @@ impl Hdf5Reader {
     /// target's addresses rather than this file's.
     #[cfg(feature = "mmap")]
     pub(crate) fn dataset_view_source(&self, name: &str) -> IoResult<DatasetViewSource> {
-        let (owner, pos) = self.locate(name)?;
+        let found = self.locate(name)?;
+        let (owner, pos, info) = (found.owner, found.pos, found.info());
         let base = owner.handle.base();
         let map = owner.handle.map_snapshot();
-        let info = owner.dataset_at(pos);
         let len = Self::raw_size_of(info, &info.dataspace.dims);
         let storage = match &info.layout {
             // An external file list overrides contiguous storage: the layout
@@ -5987,16 +6107,16 @@ impl Hdf5Reader {
 
     /// Read the raw bytes of a dataset.
     pub fn read_dataset_raw(&self, name: &str) -> IoResult<Vec<u8>> {
-        let (owner, pos) = self.locate(name)?;
-        owner.read_dataset_raw_at(pos, &owner.read_view(pos)?)
+        let found = self.locate(name)?;
+        found.read_raw(&found.read_view()?)
     }
 
     /// [`read_dataset_raw`](Self::read_dataset_raw) of the dataset at `pos`,
-    /// under `view`.
-    pub(crate) fn read_dataset_raw_at(&self, pos: usize, view: &ReadView) -> IoResult<Vec<u8>> {
+    /// under `view`, in a read that began at `origin`.
+    fn read_dataset_raw_at(&self, origin: &Self, pos: usize, view: &ReadView) -> IoResult<Vec<u8>> {
         let (datatype, total) = self.raw_size_and_datatype(pos, view);
         read_image_into_new(total as usize, |data| {
-            self.read_dataset_raw_into_unconverted(pos, view, data, ReadDst::Fresh)?;
+            self.read_dataset_raw_into_unconverted(origin, pos, view, data, ReadDst::Fresh)?;
             Self::apply_post_filter_conversion(data, datatype)
         })
     }
@@ -6010,8 +6130,9 @@ impl Hdf5Reader {
     /// the bytes are read straight into `out`, making it the zero-copy entry
     /// point for reading directly into a pinned/registered host buffer for an
     /// H2D transfer. `dst` is the caller's destination fact ([`ReadDst`]).
-    pub(crate) fn read_dataset_raw_into_at(
+    fn read_dataset_raw_into_at(
         &self,
+        origin: &Self,
         pos: usize,
         view: &ReadView,
         out: &mut [u8],
@@ -6025,7 +6146,7 @@ impl Hdf5Reader {
                 total
             )));
         }
-        self.read_dataset_raw_into_unconverted(pos, view, out, dst)?;
+        self.read_dataset_raw_into_unconverted(origin, pos, view, out, dst)?;
         Self::apply_post_filter_conversion(out, datatype)?;
         Ok(())
     }
@@ -6077,6 +6198,7 @@ impl Hdf5Reader {
     /// whether a mapped contiguous read is priced at the cold or the warm row.
     fn read_dataset_raw_into_unconverted(
         &self,
+        origin: &Self,
         pos: usize,
         view: &ReadView,
         out: &mut [u8],
@@ -6131,7 +6253,7 @@ impl Hdf5Reader {
             DataLayoutMessage::Virtual { .. } => {
                 let dims = view.dims(info);
                 let sel = SliceRead {
-                    origin: self,
+                    origin,
                     view,
                     starts: &vec![0; dims.len()],
                     counts: dims,
@@ -6213,10 +6335,12 @@ impl Hdf5Reader {
     /// nothing holds it open, at the extent that open holds. `H5Dread` does
     /// not resolve a virtual dataset's extent again; an open that holds none
     /// makes the space query h5py makes before its first read.
-    pub(crate) fn read_view(&self, pos: usize) -> IoResult<ReadView> {
+    fn read_view(&self, origin: &Self, pos: usize) -> IoResult<ReadView> {
         let open = self.open_in_force(pos);
         let extent = match open.extent() {
-            None if self.datasets.virtual_grows(pos) => Some(self.refresh_extent(pos, &open)?),
+            None if self.datasets.virtual_grows(pos) => {
+                Some(self.refresh_extent(origin, pos, &open)?)
+            }
             held => held,
         };
         Ok(ReadView { open, extent })
@@ -6259,6 +6383,7 @@ impl Hdf5Reader {
     /// is legal and reads back as the fill value.
     fn refresh_extent(
         &self,
+        origin: &Self,
         pos: usize,
         open: &DatasetOpenToken,
     ) -> IoResult<std::sync::Arc<OpenExtent>> {
@@ -6268,7 +6393,7 @@ impl Hdf5Reader {
         let Some(list) = &info.virtual_mappings else {
             return Ok(OpenExtent::new((Vec::new(), curr.clone())));
         };
-        let (resolution, dims) = self.extent_from_sources(open, list, curr)?;
+        let (resolution, dims) = self.extent_from_sources(origin, open, list, curr)?;
         let changed = &dims != curr;
         if let Some(held) = held.filter(|h| !changed && h.resolution == resolution) {
             return Ok(held);
@@ -6290,6 +6415,7 @@ impl Hdf5Reader {
     /// `H5D__virtual_set_extent_unlim`.
     fn extent_from_sources(
         &self,
+        origin: &Self,
         open: &DatasetOpen,
         mappings: &VirtualMappingList,
         curr_dims: &[u64],
@@ -6319,7 +6445,7 @@ impl Hdf5Reader {
             let res = match (unlim_virtual, m.source_selection.unlim_dim()) {
                 (Some(vd), Some(sd)) => {
                     let source_clip = self
-                        .virtual_source_dims(self, m, open)
+                        .virtual_source_dims(origin, m, open)
                         .ok()
                         .flatten()
                         .and_then(|d| d.get(sd).copied())
@@ -6344,7 +6470,7 @@ impl Hdf5Reader {
                 // virtual selection come from successively-named source
                 // datasets.
                 (Some(vd), None) => {
-                    let (blocks, present) = self.printf_blocks_present(i, m, open);
+                    let (blocks, present) = self.printf_blocks_present(origin, i, m, open);
                     let virtual_clip = match (blocks, regular_hyperslab(&m.virtual_selection)) {
                         // `H5D__virtual_set_extent_unlim`'s "check for no
                         // datasets" arm, which is 0 under either view.
@@ -6520,6 +6646,7 @@ impl Hdf5Reader {
     /// *previous* `j` plus one.
     fn printf_blocks_present(
         &self,
+        origin: &Self,
         mapping: usize,
         m: &VirtualMapping,
         open: &DatasetOpen,
@@ -6540,7 +6667,12 @@ impl Hdf5Reader {
                     break;
                 };
                 let exists = self
-                    .source_dims(self, open, &built.source_file_name, &built.source_dset_name)
+                    .source_dims(
+                        origin,
+                        open,
+                        &built.source_file_name,
+                        &built.source_dset_name,
+                    )
                     .is_some();
                 if exists {
                     if found.len() <= j as usize {
@@ -6605,10 +6737,12 @@ impl Hdf5Reader {
         }
         let (reader, path) = match file.traverse(dset_name) {
             Traversal::Path { path, .. } => (file, path),
-            Traversal::External { .. } => match file.external_owner(dset_name, MAX_EXTERNAL_HOPS) {
-                Ok((owner, path, _)) => (owner, owner.canonical_path(&path)),
-                Err(_) => return Ok(None),
-            },
+            Traversal::External { .. } => {
+                match origin.external_owner_from(file, dset_name, MAX_EXTERNAL_HOPS) {
+                    Ok((owner, path, _)) => (owner, owner.canonical_path(&path)),
+                    Err(_) => return Ok(None),
+                }
+            }
         };
         let Some(pos) = reader.datasets.position(&path) else {
             return Ok(None);
@@ -7034,13 +7168,14 @@ impl Hdf5Reader {
     /// references. Both `read_vlen_strings` (UTF-8 view) and `read_vlen_bytes`
     /// (raw view) layer on top of this.
     fn read_vlen_objects(&self, name: &str) -> IoResult<Vec<Vec<u8>>> {
-        let (owner, pos) = self.locate(name)?;
-        owner.read_vlen_objects_at(pos, &owner.read_view(pos)?)
+        let found = self.locate(name)?;
+        found.read_vlen_objects(&found.read_view()?)
     }
 
     /// [`read_vlen_bytes`](Self::read_vlen_bytes) of the dataset at `pos`.
-    pub(crate) fn read_vlen_objects_at(
+    fn read_vlen_objects_at(
         &self,
+        origin: &Self,
         pos: usize,
         view: &ReadView,
     ) -> IoResult<Vec<Vec<u8>>> {
@@ -7063,7 +7198,7 @@ impl Hdf5Reader {
             DataLayoutMessage::Compact { data } => data.clone(),
             // Chunked storage, or a block never written, which reads as the
             // fill value.
-            _ => self.read_dataset_raw_at(pos, view)?,
+            _ => self.read_dataset_raw_at(origin, pos, view)?,
         };
 
         let ref_size = vlen_reference_size(&self.meta.ctx);
@@ -7135,20 +7270,21 @@ impl Hdf5Reader {
     /// `starts[d]` is the first index along dim d, `counts[d]` is how many.
     /// Returns the selected data in row-major order.
     pub fn read_slice(&self, name: &str, starts: &[u64], counts: &[u64]) -> IoResult<Vec<u8>> {
-        let (owner, pos) = self.locate(name)?;
-        owner.read_slice_at(pos, &owner.read_view(pos)?, starts, counts)
+        let found = self.locate(name)?;
+        found.read_slice(&found.read_view()?, starts, counts)
     }
 
     /// [`read_slice`](Self::read_slice) of the dataset at `pos`.
-    pub(crate) fn read_slice_at(
+    fn read_slice_at(
         &self,
+        origin: &Self,
         pos: usize,
         view: &ReadView,
         starts: &[u64],
         counts: &[u64],
     ) -> IoResult<Vec<u8>> {
         let sel = SliceRead {
-            origin: self,
+            origin,
             view,
             starts,
             counts,
@@ -7172,25 +7308,9 @@ impl Hdf5Reader {
     /// error is returned. The no-allocation counterpart of
     /// [`read_slice`](Self::read_slice) and the zero-copy entry point for
     /// reading a selection directly into a pinned/registered host buffer for an
-    /// H2D transfer. `dst` is the caller's destination fact ([`ReadDst`]).
-    pub(crate) fn read_slice_into_at(
-        &self,
-        pos: usize,
-        view: &ReadView,
-        starts: &[u64],
-        counts: &[u64],
-        out: &mut [u8],
-        dst: ReadDst,
-    ) -> IoResult<()> {
-        let sel = SliceRead {
-            origin: self,
-            view,
-            starts,
-            counts,
-            depth: 0,
-            dst,
-        };
-        let (datatype, out_bytes) = self.slice_size_and_datatype(pos, &sel)?;
+    /// H2D transfer. `sel.dst` is the caller's destination fact ([`ReadDst`]).
+    fn read_slice_into_at(&self, pos: usize, sel: &SliceRead, out: &mut [u8]) -> IoResult<()> {
+        let (datatype, out_bytes) = self.slice_size_and_datatype(pos, sel)?;
         if out.len() as u64 != out_bytes {
             return Err(crate::io::IoError::InvalidState(format!(
                 "read_slice_into: buffer is {} bytes but selection needs {}",
@@ -7198,7 +7318,7 @@ impl Hdf5Reader {
                 out_bytes
             )));
         }
-        self.read_slice_into_unconverted(pos, &sel, out)?;
+        self.read_slice_into_unconverted(pos, sel, out)?;
         Self::apply_post_filter_conversion(out, datatype)?;
         Ok(())
     }
@@ -7379,8 +7499,9 @@ impl Hdf5Reader {
     /// it defines every byte of `out` before returning `Ok`, so a typed caller
     /// reads straight into the vector it keeps rather than into a byte buffer
     /// it then copies.
-    pub(crate) fn read_hyperslab_into_at(
+    fn read_hyperslab_into_at(
         &self,
+        origin: &Self,
         pos: usize,
         view: &ReadView,
         hyperslab: &RegularHyperslab,
@@ -7457,7 +7578,7 @@ impl Hdf5Reader {
         read_placements(
             |starts, counts, buf, dst| {
                 let sel = SliceRead {
-                    origin: self,
+                    origin,
                     view,
                     starts,
                     counts,
@@ -7496,8 +7617,9 @@ impl Hdf5Reader {
     /// `dst` is the caller's destination fact ([`ReadDst`]) for `out` — a
     /// required argument rather than a defaulted wrapper, since unlike the
     /// raw/slice pair this read has no kept-buffer caller to assert it for.
-    pub(crate) fn read_points_into_at(
+    fn read_points_into_at(
         &self,
+        origin: &Self,
         pos: usize,
         view: &ReadView,
         points: &[Vec<u64>],
@@ -7537,7 +7659,7 @@ impl Hdf5Reader {
         }
         for (i, (starts, counts)) in boxes.iter().enumerate() {
             let sel = SliceRead {
-                origin: self,
+                origin,
                 view,
                 starts,
                 counts,
@@ -7576,7 +7698,7 @@ impl Hdf5Reader {
         name: &str,
         chunk_coords: &[u64],
     ) -> IoResult<Option<(Vec<u8>, u32)>> {
-        let (owner, pos) = self.locate(name)?;
+        let Located { owner, pos, .. } = self.locate(name)?;
         let view = owner.chunk_index_view(pos)?.ok_or_else(|| {
             crate::io::IoError::InvalidState(format!("dataset '{name}' is not chunked"))
         })?;
@@ -7981,7 +8103,7 @@ mod tests {
         #[test]
         fn a_read_leaves_the_blocks_it_decoded_for_the_next_read() {
             let (path, r) = chunked_file("index_cache_hit");
-            let pos = r.locate("d").unwrap().1;
+            let pos = r.locate("d").unwrap().pos;
             let addr = index_address(&r, pos);
             assert!(
                 r.datasets.held_chunk_cache(pos, addr).is_none(),
@@ -8010,7 +8132,7 @@ mod tests {
         #[test]
         fn an_index_is_never_served_for_another_address() {
             let (path, r) = chunked_file("index_cache_addr");
-            let pos = r.locate("d").unwrap().1;
+            let pos = r.locate("d").unwrap().pos;
             let addr = index_address(&r, pos);
             r.read_slice("d", &[0], &[4]).unwrap();
 
@@ -8077,7 +8199,7 @@ mod tests {
 
         /// How many images the reader holds for `d`.
         fn held(reader: &Hdf5Reader) -> usize {
-            let pos = reader.locate("d").unwrap().1;
+            let pos = reader.locate("d").unwrap().pos;
             let DataLayoutMessage::ChunkedV4 { index_address, .. } = &reader.datasets[pos].layout
             else {
                 panic!("expected a version-4 chunked layout");

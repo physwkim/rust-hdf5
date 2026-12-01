@@ -397,10 +397,13 @@ impl H5Attribute {
             H5FileInner::Reader(reader) => Ok(reader
                 .attr_on(&opened.object, &opened.message)?
                 .string_value()?),
-            H5FileInner::Writer(writer) => writer
-                .read_live_object(crate::io::writer::LiveObject::File, |reader| {
-                    Ok(reader.attr_in_file(&opened.message).string_value()?)
-                }),
+            H5FileInner::Writer(writer) => {
+                writer.read_live_object(crate::io::writer::LiveObject::File, |reader| {
+                    Ok(reader
+                        .attr_in_file(reader, &opened.message)
+                        .string_value()?)
+                })
+            }
             H5FileInner::Closed => {
                 // No reader available, so a variable-length value cannot be
                 // resolved through the heap — but a fixed-length one is right
@@ -463,7 +466,7 @@ impl H5Attribute {
                 .references()?),
             H5FileInner::Writer(writer) => writer
                 .read_live_object(crate::io::writer::LiveObject::File, |reader| {
-                    Ok(reader.attr_in_file(&opened.message).references()?)
+                    Ok(reader.attr_in_file(reader, &opened.message).references()?)
                 }),
             H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".into())),
         }

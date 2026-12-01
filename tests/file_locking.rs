@@ -800,3 +800,32 @@ fn an_external_link_to_its_own_file_opens_it_once() {
     drop(file);
     let _ = std::fs::remove_dir_all(main.parent().unwrap());
 }
+
+/// A chain of files that leads back to the first one reads it through the
+/// open already there: measured against libhdf5 1.14.6 and 2.0.0, following
+/// `to_b/back` (an external link in `b.h5`) or `to_b/v` (a virtual dataset in
+/// `b.h5` sourced from `a.h5`) from an open `a.h5` adds no descriptor on it.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_chain_back_to_the_first_file_opens_it_once() {
+    let a = four_element_source("chain_back");
+    let dir = a.parent().unwrap();
+    {
+        let b = enabled().create(dir.join("b.h5")).unwrap();
+        b.create_external_link("back", a.file_name().unwrap().to_str().unwrap(), "/data")
+            .unwrap();
+        add_virtual_of(&b, &a);
+        b.close().unwrap();
+        let file = enabled().open_rw(&a).unwrap();
+        file.create_external_link("to_b", "b.h5", "/").unwrap();
+        file.close().unwrap();
+    }
+    for name in ["to_b/back", "to_b/v"] {
+        let file = enabled().open(&a).unwrap();
+        let one_open = descriptors_on(&a);
+        let ds = file.dataset(name).unwrap();
+        assert_eq!(ds.read_raw::<i32>().unwrap(), [1, 2, 3, 4], "{name}");
+        assert_eq!(descriptors_on(&a), one_open, "{name}");
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
