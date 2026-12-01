@@ -334,7 +334,7 @@ fn entry<T: Copy>(entries: &[T], i: u64, what: &str) -> IoResult<T> {
 
 /// Width of the stored-size field of a filtered array element, from the
 /// element's raw size: what is left after the address and the 4-byte mask.
-fn filtered_size_len(raw_elmt_size: u8, sizeof_addr: u8, what: &str) -> IoResult<u8> {
+pub(crate) fn filtered_size_len(raw_elmt_size: u8, sizeof_addr: u8, what: &str) -> IoResult<u8> {
     let len = raw_elmt_size
         .checked_sub(sizeof_addr)
         .and_then(|n| n.checked_sub(4))

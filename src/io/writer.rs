@@ -3480,7 +3480,11 @@ fn rebuild_dataset(
                             let is_filtered = ea_header.class_id
                                 == crate::format::chunk_index::extensible_array::EA_CLS_FILT_CHUNK;
                             let chunk_size_len = if is_filtered {
-                                ea_header.raw_elmt_size - ctx.sizeof_addr - 4
+                                crate::io::chunk_lookup::filtered_size_len(
+                                    ea_header.raw_elmt_size,
+                                    ctx.sizeof_addr,
+                                    "extensible array",
+                                )?
                             } else {
                                 0
                             };
@@ -3570,17 +3574,15 @@ fn rebuild_dataset(
                     let fa_header = FixedArrayHeader::decode(&hdr_buf, ctx)?;
                     let is_filtered = fa_header.client_id == FA_CLIENT_FILT_CHUNK;
                     let chunk_size_len = if is_filtered {
-                        (fa_header.element_size as usize)
-                            .checked_sub(ctx.sizeof_addr as usize + 4)
-                            .ok_or_else(|| {
-                                crate::io::IoError::InvalidState(
-                                    "fixed array filtered element_size too small".into(),
-                                )
-                            })?
+                        crate::io::chunk_lookup::filtered_size_len(
+                            fa_header.element_size,
+                            ctx.sizeof_addr,
+                            "fixed array",
+                        )? as usize
                     } else {
                         0
                     };
-                    if fa_header.data_blk_addr == UNDEF_ADDR || chunk_size_len > 8 {
+                    if fa_header.data_blk_addr == UNDEF_ADDR {
                         return Ok(None);
                     }
                     fa_header.check_fits(ctx, file_size)?;
