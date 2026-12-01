@@ -72,6 +72,7 @@ fn write_chunks_batch() {
 }
 
 #[test]
+#[cfg(feature = "deflate")]
 fn write_chunk_raw() {
     check("raw", true, |ds| {
         ds.write_chunk_raw(1, &chunk_bytes(), 1).unwrap()
@@ -79,6 +80,7 @@ fn write_chunk_raw() {
 }
 
 #[test]
+#[cfg(feature = "deflate")]
 fn write_chunk_raw_at() {
     check("raw_coords", true, |ds| {
         ds.write_chunk_raw_at(&[1, 0], &chunk_bytes(), 1).unwrap()

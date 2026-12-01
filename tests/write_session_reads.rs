@@ -203,16 +203,16 @@ fn every_chunk_index_reads_back_in_the_session() {
     #[cfg(feature = "deflate")]
     drop(filtered);
     file.close().unwrap();
-    let mut closed = vec![
+    let closed = [
         ("earray", earray_now),
         ("btree1", btree1_now),
         ("btree2", btree2_now),
         ("farray", farray_now),
         ("single", seq(8, 300)),
         ("implicit", implicit_now),
+        #[cfg(feature = "deflate")]
+        ("filtered", filtered_now),
     ];
-    #[cfg(feature = "deflate")]
-    closed.push(("filtered", filtered_now));
     assert_closed_reads(&path, &closed);
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1040,13 +1040,10 @@ fn each_read_sees_the_writes_before_it() {
     let dir = tmp_dir("between");
     let path = dir.join("f.h5");
     let file = H5File::create(&path).unwrap();
-    let packed = file
-        .new_dataset::<i32>()
-        .shape([8])
-        .chunk(&[4])
-        .deflate(4)
-        .create("packed")
-        .unwrap();
+    let packed = file.new_dataset::<i32>().shape([8]).chunk(&[4]);
+    #[cfg(feature = "deflate")]
+    let packed = packed.deflate(4);
+    let packed = packed.create("packed").unwrap();
     let other = file
         .new_dataset::<i32>()
         .shape([4])
