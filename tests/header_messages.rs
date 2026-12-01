@@ -1208,3 +1208,90 @@ fn a_header_libhdf5_cannot_type_is_listed_but_opens_as_nothing() {
     check(&H5File::open(&path).unwrap());
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// `H5G__obj_iterate` reads a group's links from one store: the dense heap a
+/// link info message names, else the link messages beside it, and with no
+/// link info message the symbol table. A message of another store is never
+/// read, in a file being read and one being appended to alike.
+#[test]
+fn a_group_reads_its_links_from_the_store_its_link_info_names() {
+    let Some(interp) = python() else { return };
+    let dir = tmp_dir("link_store");
+    let path = dir.join("link_store.h5");
+    py(
+        interp,
+        &format!(
+            "{SPLICE}\n{MESSAGES}\n\
+             path = r'{p}'\n\
+             tracked = h5py.h5p.create(h5py.h5p.GROUP_CREATE)\n\
+             tracked.set_link_creation_order(h5py.h5p.CRT_ORDER_TRACKED)\n\
+             with h5py.File(path, 'w') as f:\n\
+             \x20   f.create_group('old').create_dataset('a', data=[1])\n\
+             \x20   h5py.h5g.create(f.id, b'cmp', gcpl=tracked)\n\
+             \x20   f['cmp'].create_dataset('b', data=[2])\n\
+             \x20   f.create_group('stb').create_dataset('c', data=[3])\n\
+             \x20   h5py.h5g.create(f.id, b'dns', gcpl=tracked)\n\
+             \x20   for i in range(9):\n\
+             \x20       f['dns'].create_dataset('d%d' % i, data=[i])\n\
+             \x20   for g in ['cmp', 'stb', 'dns']:\n\
+             \x20       f[g].attrs['pad'] = np.zeros(8)\n\
+             \x20       f[g].attrs['keep'] = 1\n\
+             \x20       del f[g].attrs['pad']\n\
+             \x20   a = h5py.h5o.get_info(f['old/a'].id).addr\n\
+             stab = [b for t, fl, b in messages(path, 'old') if t == 0x11][0]\n\
+             splice(path, 'cmp', 0x11, 0, stab)\n\
+             # link version 1, a hard link named 'x' to old/a\n\
+             link = bytes([1, 0, 1]) + b'x' + struct.pack('<Q', a)\n\
+             splice(path, 'stb', 0x06, 0, link)\n\
+             splice(path, 'dns', 0x06, 0, link)\n",
+            p = path.display()
+        ),
+    );
+    let dense: Vec<String> = (0..9).map(|i| format!("d{i}")).collect();
+    let h5py_view = || {
+        py(
+            interp,
+            &format!(
+                "with h5py.File(r'{}', 'r') as f:\n\
+                 \x20   print([sorted(f[g]) for g in ['old', 'cmp', 'stb', 'dns']], f['old/a'][...].tolist())",
+                path.display()
+            ),
+        )
+    };
+    let d = dense
+        .iter()
+        .map(|n| format!("'{n}'"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert_eq!(h5py_view(), format!("[['a'], ['b'], ['c'], [{d}]] [1]"));
+    let check = |file: &H5File, extra: &[&str]| {
+        let root = file.root_group();
+        let names = |g: &str, own: Vec<String>| {
+            let mut want = own;
+            want.extend(extra.iter().map(|s| s.to_string()));
+            want.sort();
+            assert_eq!(root.group(g).unwrap().link_names().unwrap(), want, "{g}");
+        };
+        names("cmp", vec!["b".into()]);
+        names("stb", vec!["c".into()]);
+        names("dns", dense.clone());
+        for p in ["cmp/a", "stb/x", "dns/x"] {
+            assert!(file.dataset(p).is_err(), "{p}");
+        }
+    };
+    check(&H5File::open(&path).unwrap(), &[]);
+    {
+        let file = H5File::open_rw(&path).unwrap();
+        check(&file, &[]);
+        for g in ["cmp", "stb", "dns"] {
+            file.create_group(&format!("{g}/n")).unwrap();
+        }
+        file.close().unwrap();
+    }
+    check(&H5File::open(&path).unwrap(), &["n"]);
+    assert_eq!(
+        h5py_view(),
+        format!("[['a'], ['b', 'n'], ['c', 'n'], [{d}, 'n']] [1]")
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

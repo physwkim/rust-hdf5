@@ -635,9 +635,26 @@ impl<'a> CatalogWalk<'a> {
         if depth > Self::MAX_DEPTH {
             return Ok(());
         }
-        let link_storage = header.filter(|h| header_declares_link_storage(h));
-        if let Some(h) = link_storage {
-            return self.links(h, prefix, depth);
+        // A link message that does not decode has no name to report the
+        // failure against, and a link info message that does not decode hides
+        // a whole group's dense storage. Either way the listing would come
+        // back silently short, so both are errors.
+        match header.map(|h| LinkForm::of(h, self.ctx())).transpose()? {
+            Some(LinkForm::Dense(info)) => {
+                let ctx = self.meta.ctx;
+                let links = Hdf5Reader::read_dense_links(self.handle, &ctx, &info)?;
+                return self.links(links, prefix, depth);
+            }
+            Some(LinkForm::Compact(_)) => {
+                let links = header
+                    .into_iter()
+                    .flat_map(|h| h.read_messages())
+                    .filter(|m| m.msg_type == MSG_LINK)
+                    .map(|m| Ok(LinkMessage::decode(&m.data, self.ctx())?.0))
+                    .collect::<IoResult<Vec<_>>>()?;
+                return self.links(links, prefix, depth);
+            }
+            Some(LinkForm::SymbolTable) | None => {}
         }
         // Symbol-table storage: the scratch-pad copy wins when it is set,
         // otherwise the addresses come from the group's own `stab` message.
@@ -653,32 +670,8 @@ impl<'a> CatalogWalk<'a> {
         Ok(())
     }
 
-    /// Enumerate a group that stores its children as `Link` messages.
-    fn links(&mut self, header: &ObjectHeader, prefix: &str, depth: usize) -> IoResult<()> {
-        // Collect every link in this group: inline `Link` messages plus, for
-        // groups using dense storage, links held in a fractal heap referenced
-        // by the `Link Info` message.
-        //
-        // A link message that does not decode has no name to report the
-        // failure against, and a `Link Info` message that does not decode
-        // hides a whole group's dense storage. Either way the listing would
-        // come back silently short, so both are errors: a listing this
-        // reader cannot complete must not present itself as complete.
-        let mut links: Vec<LinkMessage> = Vec::new();
-        for msg in header.read_messages() {
-            if msg.msg_type == MSG_LINK {
-                let (link, _) = LinkMessage::decode(&msg.data, self.ctx())?;
-                links.push(link);
-            } else if msg.msg_type == MSG_LINK_INFO {
-                let (info, _) = LinkInfoMessage::decode(&msg.data, self.ctx())?;
-                if info.fractal_heap_address != UNDEF_ADDR {
-                    let ctx = self.meta.ctx;
-                    let dense = Hdf5Reader::read_dense_links(self.handle, &ctx, &info)?;
-                    links.extend(dense);
-                }
-            }
-        }
-
+    /// Enumerate a group whose children are link messages or dense links.
+    fn links(&mut self, links: Vec<LinkMessage>, prefix: &str, depth: usize) -> IoResult<()> {
         for link in &links {
             let full_name = join_path(prefix, &link.name);
             // Every link is a listing entry whatever it points at; only a
@@ -858,15 +851,32 @@ fn join_path(prefix: &str, name: &str) -> String {
     }
 }
 
-/// Whether an object header declares link-message storage (compact or
-/// dense) rather than the legacy symbol-table format — `Walk::group`'s own
-/// dispatch predicate, factored out so [`describe_link_storage`] answers the
-/// same question by construction rather than by keeping two checks in sync.
-fn header_declares_link_storage(header: &ObjectHeader) -> bool {
-    header
-        .messages
-        .iter()
-        .any(|m| m.msg_type == MSG_LINK || m.msg_type == MSG_LINK_INFO)
+/// Where a group's links are, decided as `H5G__obj_iterate` decides it: from
+/// its link info message alone. A message of another store is never read.
+pub(crate) enum LinkForm {
+    /// The fractal heap the link info names; any link message is not a link.
+    Dense(LinkInfoMessage),
+    /// The link messages beside the link info.
+    Compact(LinkInfoMessage),
+    /// No link info message: the symbol table; any link message is not a link.
+    SymbolTable,
+}
+
+impl LinkForm {
+    pub(crate) fn of(
+        header: &ObjectHeader,
+        ctx: &FormatContext,
+    ) -> crate::format::FormatResult<Self> {
+        let Some(m) = header.messages.iter().find(|m| m.msg_type == MSG_LINK_INFO) else {
+            return Ok(Self::SymbolTable);
+        };
+        let (info, _) = LinkInfoMessage::decode(&m.data, ctx)?;
+        Ok(if info.is_dense() {
+            Self::Dense(info)
+        } else {
+            Self::Compact(info)
+        })
+    }
 }
 
 /// A group's own link storage kind and link creation-order policy — h5py's
@@ -881,26 +891,13 @@ fn describe_link_storage(
     ctx: &FormatContext,
     stab: Option<(u64, u64)>,
 ) -> (LinkStorage, CreationOrder) {
-    if let Some(h) = header.filter(|h| header_declares_link_storage(h)) {
-        // Link-message storage: the `Link Info` message, when present, gives
-        // both facts at once. Its absence means compact and untracked — no
-        // message exists to carry a creation index in.
-        return h
-            .messages
-            .iter()
-            .find(|m| m.msg_type == MSG_LINK_INFO)
-            .and_then(|m| LinkInfoMessage::decode(&m.data, ctx).ok())
-            .map(|(info, _)| {
-                let storage = if info.is_dense() {
-                    LinkStorage::Dense
-                } else {
-                    LinkStorage::Compact
-                };
-                (storage, info.creation_order())
-            })
-            .unwrap_or((LinkStorage::Compact, CreationOrder::Untracked));
+    match header.map(|h| LinkForm::of(h, ctx)) {
+        Some(Ok(LinkForm::Dense(info))) => return (LinkStorage::Dense, info.creation_order()),
+        Some(Ok(LinkForm::Compact(info))) => return (LinkStorage::Compact, info.creation_order()),
+        Some(Err(_)) => return (LinkStorage::Compact, CreationOrder::Untracked),
+        Some(Ok(LinkForm::SymbolTable)) | None => {}
     }
-    // No link-message storage in the header (or no header to check at all):
+    // No link info message in the header (or no header to check at all):
     // symbol-table format when the scratch-pad or the header's own `Symbol
     // Table` message resolves an address pair. Creation order is always
     // untracked here — the pre-1.8 format predates the feature, and 1.8+

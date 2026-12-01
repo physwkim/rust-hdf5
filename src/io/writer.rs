@@ -2906,7 +2906,7 @@ enum ObjectPlan {
     /// on its contents.
     Group {
         parts: Box<GroupParts>,
-        links: Vec<(crate::format::messages::link::LinkMessage, Vec<u8>)>,
+        links: ReopenedLinks,
     },
     /// A committed datatype, carried by its header's messages.
     Datatype(Box<DatatypeParts>),
@@ -3037,6 +3037,9 @@ struct GroupParts {
     carried: Vec<ObjectHeaderMessage>,
 }
 
+/// A reopened group's links, each with the link message bytes it is.
+type ReopenedLinks = Vec<(crate::format::messages::link::LinkMessage, Vec<u8>)>;
+
 /// The dense storage one reopened object's header names, which the rewrite of
 /// that header stops naming and therefore has to free. Both halves are read
 /// back before this is built — a heap that could not be read makes the object
@@ -3078,6 +3081,101 @@ struct ReopenWalk<'a> {
 }
 
 impl<'a> ReopenWalk<'a> {
+    /// The links of a group header, read from the one store [`LinkForm`]
+    /// names, each with the link message bytes it is, and the symbol table
+    /// blocks a rewrite supersedes. `Err` is why the group keeps its bytes.
+    ///
+    /// [`LinkForm`]: crate::io::reader::LinkForm
+    fn group_links(
+        handle: &FileHandle,
+        meta: &crate::io::FileMeta,
+        header: &ObjectHeader,
+    ) -> Result<(ReopenedLinks, Option<StabExtents>), String> {
+        use crate::format::messages::link::{CharacterSet, LinkMessage};
+        use crate::format::messages::{MSG_LINK, MSG_SYMBOL_TABLE};
+        use crate::io::reader::LinkForm;
+        let ctx = &meta.ctx;
+        let form = LinkForm::of(header, ctx)
+            .map_err(|e| format!("its link info message does not decode: {e}"))?;
+        match form {
+            LinkForm::Dense(li) => {
+                // Once a group holds enough links libhdf5 moves them into the
+                // fractal heap this message names and writes no `Link`
+                // messages at all. Reading them back is what makes the
+                // rewrite emit the group with its children; a rewrite from
+                // the header messages alone emitted it empty, orphaning every
+                // object below it.
+                let dense = crate::io::reader::Hdf5Reader::read_dense_links(handle, ctx, &li)
+                    .map_err(|e| format!("its dense link storage does not read: {e}"))?;
+                // Re-encoded rather than carried as bytes: a heap object is
+                // not a header message, so there are no message bytes to
+                // carry. The encoding round-trips through the same decoder
+                // that just read it.
+                Ok((
+                    dense
+                        .into_iter()
+                        .map(|l| {
+                            let bytes = l.encode(ctx);
+                            (l, bytes)
+                        })
+                        .collect(),
+                    None,
+                ))
+            }
+            LinkForm::Compact(_) => {
+                let links = header
+                    .read_messages()
+                    .filter(|m| m.msg_type == MSG_LINK)
+                    .map(|m| {
+                        LinkMessage::decode(&m.data, ctx)
+                            .map(|(l, _)| (l, m.data.clone()))
+                            .map_err(|e| format!("its link message does not decode: {e}"))
+                    })
+                    .collect::<Result<_, _>>()?;
+                Ok((links, None))
+            }
+            LinkForm::SymbolTable => {
+                let Some(msg) = header
+                    .read_messages()
+                    .find(|m| m.msg_type == MSG_SYMBOL_TABLE)
+                else {
+                    return Ok((Vec::new(), None));
+                };
+                // A classic group keeps no link message at all: its links are
+                // symbol table entries in the B-tree this message names.
+                // Turning each into the link message it stands for is what
+                // lets the rest of the reopen — the walk, the registry, the
+                // preserve path — work on one link model whichever form the
+                // group is in.
+                let s = Stab::decode(&msg.data, ctx).ok_or(
+                    "its symbol table message is shorter than the two addresses it must carry",
+                )?;
+                let contents = crate::io::symbol_table_io::read_stab(handle, meta, s)
+                    .map_err(|e| format!("its symbol table does not read: {e}"))?;
+                let links = contents
+                    .links
+                    .into_iter()
+                    .map(|l| {
+                        let msg = match l.target {
+                            StabTarget::Hard { addr, .. } => LinkMessage::hard(&l.name, addr),
+                            StabTarget::Soft { value } => LinkMessage::soft(&l.name, &value),
+                        };
+                        // An entry carries no character set field, so the link
+                        // it stands for has the file default whatever its name
+                        // looks like (`H5G__ent_to_link`, H5Gent.c:372).
+                        // Deriving one from the name would take a group
+                        // libhdf5 wrote with a high-byte ASCII name out of its
+                        // symbol table on the rewrite.
+                        let msg = msg.with_cset(CharacterSet::Ascii);
+                        let bytes = msg.encode(ctx);
+                        (msg, bytes)
+                    })
+                    .collect();
+                Ok((links, Some(contents.extents)))
+            }
+        }
+    }
+
     fn new(handle: &'a FileHandle, meta: &'a crate::io::FileMeta, root: u64) -> Self {
         Self {
             handle,
@@ -3103,8 +3201,6 @@ impl<'a> ReopenWalk<'a> {
         let ctx = &meta.ctx;
         use crate::format::messages::data_layout::DataLayoutMessage;
         use crate::format::messages::dataspace::DataspaceMessage;
-        use crate::format::messages::link::{CharacterSet, LinkMessage};
-        use crate::format::messages::link_info::LinkInfoMessage;
         use crate::format::messages::{
             MSG_ATTRIBUTE, MSG_DATASPACE, MSG_DATATYPE, MSG_DATA_LAYOUT, MSG_EXTERNAL_FILE_LIST,
             MSG_FILL_VALUE, MSG_FILTER_PIPELINE, MSG_GROUP_INFO, MSG_LINK, MSG_LINK_INFO,
@@ -3168,9 +3264,7 @@ impl<'a> ReopenWalk<'a> {
         let mut fill = None;
         let mut old_fill = None;
         let mut external = None;
-        let mut links = Vec::new();
         let mut group_info = None;
-        let mut stab = None;
 
         for msg in header.read_messages() {
             let consumed = matches!(
@@ -3272,80 +3366,9 @@ impl<'a> ReopenWalk<'a> {
                             .collect(),
                     });
                 }
-                MSG_LINK => {
-                    let (l, _) = consume!(LinkMessage::decode(&msg.data, ctx), "link");
-                    links.push((l, msg.data.clone()));
-                }
-                MSG_LINK_INFO => {
-                    let (li, _) = consume!(LinkInfoMessage::decode(&msg.data, ctx), "link info");
-                    // Once a group holds enough links libhdf5 moves them into
-                    // the fractal heap this message names and writes no `Link`
-                    // messages at all. Reading them back is what makes the
-                    // rewrite emit the group with its children; a rewrite from
-                    // the header messages alone emitted it empty, orphaning
-                    // every object below it.
-                    if li.fractal_heap_address != UNDEF_ADDR {
-                        let dense =
-                            match crate::io::reader::Hdf5Reader::read_dense_links(handle, ctx, &li)
-                            {
-                                Ok(l) => l,
-                                Err(e) => {
-                                    return Ok(ObjectPlan::preserve(format!(
-                                        "its dense link storage does not read: {e}"
-                                    )))
-                                }
-                            };
-                        // Re-encoded rather than carried as bytes: a heap
-                        // object is not a header message, so there are no
-                        // message bytes to carry. The encoding round-trips
-                        // through the same decoder that just read it.
-                        links.extend(dense.into_iter().map(|l| {
-                            let bytes = l.encode(ctx);
-                            (l, bytes)
-                        }));
-                    }
-                }
                 MSG_GROUP_INFO => {
                     let (ginfo, _) = consume!(GroupInfoMessage::decode(&msg.data), "group info");
                     group_info = Some(ginfo);
-                }
-                MSG_SYMBOL_TABLE => {
-                    // A classic group keeps no link message at all: its links
-                    // are symbol table entries in the B-tree this message
-                    // names. Turning each into the link message it stands for
-                    // is what lets the rest of the reopen — the walk, the
-                    // registry, the preserve path — work on one link model
-                    // whichever form the group is in.
-                    let Some(s) = Stab::decode(&msg.data, ctx) else {
-                        return Ok(ObjectPlan::preserve(
-                            "its symbol table message is shorter than the two addresses it \
-                             must carry",
-                        ));
-                    };
-                    let contents = match crate::io::symbol_table_io::read_stab(handle, meta, s) {
-                        Ok(c) => c,
-                        Err(e) => {
-                            return Ok(ObjectPlan::preserve(format!(
-                                "its symbol table does not read: {e}"
-                            )))
-                        }
-                    };
-                    stab = Some(contents.extents);
-                    links.extend(contents.links.into_iter().map(|l| {
-                        let msg = match l.target {
-                            StabTarget::Hard { addr, .. } => LinkMessage::hard(&l.name, addr),
-                            StabTarget::Soft { value } => LinkMessage::soft(&l.name, &value),
-                        };
-                        // An entry carries no character set field, so the link
-                        // it stands for has the file default whatever its name
-                        // looks like (`H5G__ent_to_link`, H5Gent.c:372).
-                        // Deriving one from the name would take a group
-                        // libhdf5 wrote with a high-byte ASCII name out of its
-                        // symbol table on the rewrite.
-                        let msg = msg.with_cset(CharacterSet::Ascii);
-                        let bytes = msg.encode(ctx);
-                        (msg, bytes)
-                    }));
                 }
                 _ => {}
             }
@@ -3354,6 +3377,10 @@ impl<'a> ReopenWalk<'a> {
         use crate::io::reader::ObjectClass;
         match (ObjectClass::of(&header), datatype, dataspace, layout_bytes) {
             (Some(ObjectClass::Group), ..) => {
+                let (links, stab) = match Self::group_links(handle, meta, &header) {
+                    Ok(found) => found,
+                    Err(why) => return Ok(ObjectPlan::preserve(why)),
+                };
                 let carried = match carried_messages(
                     &header,
                     format,
