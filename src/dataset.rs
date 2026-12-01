@@ -237,7 +237,7 @@ impl<T: H5Type> DatasetBuilder<T> {
         self
     }
 
-    /// Allocate the whole of a chunked dataset's storage at create —
+    /// Allocate the whole of a dataset's storage at create —
     /// `H5Pset_alloc_time(dcpl, H5D_ALLOC_TIME_EARLY)`, h5py's
     /// `alloc_time=h5d.ALLOC_TIME_EARLY`.
     ///
@@ -251,8 +251,9 @@ impl<T: H5Type> DatasetBuilder<T> {
     /// same conditions, so such a dataset is written with no index structure
     /// in the file.
     ///
-    /// Ignored by storage that has no chunk grid to allocate: contiguous,
-    /// compact and NULL-dataspace datasets.
+    /// A contiguous dataset's block is likewise placed and filled at create
+    /// rather than at its first write. Compact storage is always allocated
+    /// at create, and a NULL dataspace has nothing to allocate.
     ///
     /// ```no_run
     /// # use rust_hdf5::H5File;
@@ -1338,6 +1339,9 @@ impl<T: H5Type> DatasetBuilder<T> {
                         }
                         if let Some(ref fv) = fill_value {
                             writer.set_dataset_fill_value(idx, fv.clone())?;
+                        }
+                        if self.early_allocation {
+                            writer.allocate_dataset_early(idx)?;
                         }
                         (idx, parts)
                     }

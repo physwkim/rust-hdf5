@@ -12340,8 +12340,8 @@ impl Hdf5Writer {
     /// Define a new contiguous dataset. Returns the dataset index (used with
     /// `write_dataset_raw`).
     ///
-    /// The raw-data region is allocated immediately so that
-    /// `write_dataset_raw` can be called at any time before `close()`.
+    /// Its block is placed at the first write, as `H5D_ALLOC_TIME_LATE`
+    /// places it, or at once by [`allocate_dataset_early`](Self::allocate_dataset_early).
     pub fn create_dataset(
         &self,
         name: &str,
@@ -12354,9 +12354,6 @@ impl Hdf5Writer {
         let element_size = datatype.element_size() as u64;
         let data_size = byte_len(dims, element_size, "dataset")?;
 
-        // Allocate space for the raw data.
-        let data_addr = self.allocate_contiguous(data_size);
-
         let idx = self.push_dataset(
             &create,
             DatasetInfo {
@@ -12368,7 +12365,7 @@ impl Hdf5Writer {
                 dataspace,
                 reopened: None,
                 obj_header_addr: 0, // set during finalize
-                data_addr,
+                data_addr: UNDEF_ADDR,
                 data_size,
                 compact: None,
                 chunked: None,
@@ -15963,7 +15960,7 @@ impl Hdf5Writer {
         // An implicitly indexed dataset is filled here too, and for the same
         // reason: that index has no per-chunk fill path because it has no
         // per-chunk anything — its whole chunk grid is one run of space,
-        // allocated and filled at create like a contiguous block. So the test
+        // allocated and filled at create. So the test
         // is not "is it chunked" but "does something else fill its chunks".
         let fills_per_chunk = ds
             .chunk_index_kind()
@@ -18125,22 +18122,21 @@ impl Hdf5Writer {
         Ok(())
     }
 
-    /// Declare dataset `index` early-allocated and store every chunk of its
-    /// extent, as `H5D__alloc_storage` does at create for
-    /// `H5D_ALLOC_TIME_EARLY`. The chunks hold the fill value, so this comes
-    /// after the fill value and fill time are set.
+    /// Declare dataset `index` early-allocated and store its contiguous block
+    /// or every chunk of its extent, as `H5D__alloc_storage` does at create
+    /// for `H5D_ALLOC_TIME_EARLY`. The storage holds the fill value, so this
+    /// comes after the fill value and fill time are set.
     pub(crate) fn allocate_dataset_early(&self, index: usize) -> IoResult<()> {
         let ds = self.ds(index);
         let _op = ds.write_op();
         let rank = {
             let mut m = ds.lock();
-            if !m.is_chunked() {
-                return Err(crate::io::IoError::InvalidState(
-                    "only a chunked dataset allocates its chunks early".into(),
-                ));
-            }
             m.alloc_time = Some(ALLOC_TIME_EARLY);
             m.header_dirty = true;
+            if let Some(target) = m.contiguous_target() {
+                self.place_contiguous(&mut m, target, false)?;
+                return Ok(());
+            }
             m.dataspace.dims.len()
         };
         self.allocate_chunks(index, &vec![0; rank])
