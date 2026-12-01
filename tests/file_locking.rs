@@ -591,3 +591,53 @@ fn a_shared_virtual_source_waits_for_the_last_of_its_readers() {
     drop(reader);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A file holding the 4-element dataset `data`.
+#[cfg(target_os = "linux")]
+fn four_element_source(label: &str) -> PathBuf {
+    let src = unique_tmp(label);
+    enabled()
+        .create(&src)
+        .unwrap()
+        .new_dataset::<i32>()
+        .shape([4usize])
+        .create("data")
+        .unwrap()
+        .write_raw(&[1i32, 2, 3, 4])
+        .unwrap();
+    src
+}
+
+/// Descriptors this process holds open on `path`'s file.
+#[cfg(target_os = "linux")]
+fn descriptors_on(path: &std::path::Path) -> usize {
+    use std::os::unix::fs::MetadataExt;
+    let want = std::fs::metadata(path).unwrap();
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|e| std::fs::metadata(e.ok()?.path()).ok())
+        .filter(|m| m.dev() == want.dev() && m.ino() == want.ino())
+        .count()
+}
+
+/// An open holds one descriptor on its file, as libhdf5's sec2 driver does,
+/// whether it reads through a map or reads back what a write session wrote.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_open_holds_one_descriptor() {
+    let src = four_element_source("one_descriptor");
+    {
+        let file = enabled().open(&src).unwrap();
+        let ds = file.dataset("data").unwrap();
+        assert_eq!(ds.read_raw::<i32>().unwrap(), [1, 2, 3, 4]);
+        assert_eq!(descriptors_on(&src), 1);
+    }
+    {
+        let file = enabled().open_rw(&src).unwrap();
+        let ds = file.dataset("data").unwrap();
+        assert_eq!(ds.read_raw::<i32>().unwrap(), [1, 2, 3, 4]);
+        assert_eq!(descriptors_on(&src), 1);
+    }
+    assert_eq!(descriptors_on(&src), 0);
+    let _ = std::fs::remove_dir_all(src.parent().unwrap());
+}
