@@ -320,8 +320,10 @@ fn every_group_created_at_earliest_stores_its_links_in_a_symbol_table() {
 #[test]
 fn a_group_holding_an_external_link_converts_to_link_messages() {
     let Some(py) = python() else { return };
-    let path = tmp("external_link");
-    let target = path.with_file_name("external_link_target.h5");
+    let dir = tmp("external_link").with_extension("d");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("f.h5");
+    let target = dir.join("external_link_target.h5");
     let payload = H5File::create(&target).unwrap();
     payload
         .new_dataset::<i32>()
@@ -406,8 +408,7 @@ fn a_group_holding_an_external_link_converts_to_link_messages() {
     names.sort();
     assert_eq!(names, ["ext", "gamma", "shortcut"]);
     drop(reopened);
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(&target);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The other half of `H5G_obj_insert`'s conversion test: a link whose name is
@@ -1392,8 +1393,10 @@ fn a_virtual_dataset_in_a_file_created_at_earliest_raises_only_its_layout_messag
     use rust_hdf5::Selection;
 
     let Some(py) = python() else { return };
-    let path = tmp("virtual");
-    let source = path.with_file_name("virtual_source.h5");
+    let dir = tmp("virtual").with_extension("d");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("f.h5");
+    let source = dir.join("virtual_source.h5");
     let src = earliest(&source);
     src.new_dataset::<i32>()
         .shape([16])
@@ -1456,8 +1459,7 @@ fn a_virtual_dataset_in_a_file_created_at_earliest_raises_only_its_layout_messag
          \x20   assert v == 1, (path, v)\n",
     );
     libhdf5_tools_accept(py, &path);
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(&source);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// SWMR needs a version-3 superblock to record that a writer is attached, and

@@ -394,8 +394,10 @@ fn h5py_reads_a_v18_file_back_at_the_same_bound() {
 fn a_virtual_dataset_at_v18_raises_only_its_own_layout_message() {
     use rust_hdf5::Selection;
 
-    let path = tmp("virtual");
-    let source = path.with_file_name("rust_hdf5_v18_virtual_source.h5");
+    let dir = tmp("virtual").with_extension("d");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("f.h5");
+    let source = dir.join("rust_hdf5_v18_virtual_source.h5");
     let src = v18(&source);
     src.new_dataset::<i32>()
         .shape([16usize])
@@ -459,6 +461,5 @@ fn a_virtual_dataset_at_v18_raises_only_its_own_layout_message() {
         );
         libhdf5_tools_accept(py, &path);
     }
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(&source);
+    let _ = std::fs::remove_dir_all(&dir);
 }
