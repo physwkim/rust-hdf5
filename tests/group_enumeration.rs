@@ -318,3 +318,26 @@ fn write_session_group_opens_only_live_groups() {
     }
     cleanup(&path);
 }
+
+/// A missing group, or a create under one, says what is missing without
+/// calling it a dataset.
+#[test]
+fn a_missing_group_is_not_reported_as_a_missing_dataset() {
+    let path = unique_tmp("missing_group_message");
+    {
+        let file = H5File::create(&path).unwrap();
+        let root = file.root_group();
+        let open = root.group("nope").err().unwrap().to_string();
+        let create = file.create_group("nope/kid").err().unwrap().to_string();
+        for msg in [&open, &create] {
+            assert!(msg.contains("nope"), "{msg}");
+            assert!(!msg.contains("dataset"), "{msg}");
+        }
+        file.close().unwrap();
+    }
+    let file = H5File::open(&path).unwrap();
+    let msg = file.root_group().group("nope").err().unwrap().to_string();
+    assert!(msg.contains("nope") && !msg.contains("dataset"), "{msg}");
+    drop(file);
+    cleanup(&path);
+}
