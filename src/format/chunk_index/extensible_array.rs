@@ -1197,11 +1197,54 @@ impl ExtensibleArraySuperBlock {
         }
     }
 
-    pub fn encode(&self, ctx: &FormatContext, max_nelmts_bits: u8) -> Vec<u8> {
+    /// [`new`](Self::new), or `None` where the allocator cannot hold it.
+    pub(crate) fn try_new(
+        class_id: u8,
+        header_addr: u64,
+        block_offset: u64,
+        ndblks: usize,
+        page_init_len: usize,
+    ) -> Option<Self> {
+        let mut dblk_addrs = Vec::new();
+        dblk_addrs.try_reserve_exact(ndblks).ok()?;
+        let mut page_init = Vec::new();
+        page_init.try_reserve_exact(page_init_len).ok()?;
+        dblk_addrs.resize(ndblks, UNDEF_ADDR);
+        page_init.resize(page_init_len, 0);
+        Some(Self {
+            class_id,
+            header_addr,
+            block_offset,
+            dblk_addrs,
+            page_init,
+        })
+    }
+
+    pub(crate) fn encoded_size(&self, ctx: &FormatContext, max_nelmts_bits: u8) -> usize {
         let sa = ctx.sizeof_addr as usize;
         let bo = ExtensibleArrayDataBlock::block_offset_size(max_nelmts_bits);
-        let size = 4 + 1 + 1 + sa + bo + self.page_init.len() + self.dblk_addrs.len() * sa + 4;
-        let mut buf = Vec::with_capacity(size);
+        4 + 1 + 1 + sa + bo + self.page_init.len() + self.dblk_addrs.len() * sa + 4
+    }
+
+    pub fn encode(&self, ctx: &FormatContext, max_nelmts_bits: u8) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(self.encoded_size(ctx, max_nelmts_bits));
+        self.encode_into(ctx, max_nelmts_bits, &mut buf);
+        buf
+    }
+
+    /// [`encode`](Self::encode), or `None` where the allocator cannot hold
+    /// the image.
+    pub(crate) fn try_encode(&self, ctx: &FormatContext, max_nelmts_bits: u8) -> Option<Vec<u8>> {
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(self.encoded_size(ctx, max_nelmts_bits))
+            .ok()?;
+        self.encode_into(ctx, max_nelmts_bits, &mut buf);
+        Some(buf)
+    }
+
+    fn encode_into(&self, ctx: &FormatContext, max_nelmts_bits: u8, buf: &mut Vec<u8>) {
+        let sa = ctx.sizeof_addr as usize;
+        let bo = ExtensibleArrayDataBlock::block_offset_size(max_nelmts_bits);
         buf.extend_from_slice(&EASB_SIGNATURE);
         buf.push(EA_VERSION);
         buf.push(self.class_id);
@@ -1211,10 +1254,9 @@ impl ExtensibleArraySuperBlock {
         for &a in &self.dblk_addrs {
             buf.extend_from_slice(&a.to_le_bytes()[..sa]);
         }
-        let cksum = checksum_metadata(&buf);
+        let cksum = checksum_metadata(buf);
         buf.extend_from_slice(&cksum.to_le_bytes());
-        debug_assert_eq!(buf.len(), size);
-        buf
+        debug_assert_eq!(buf.len(), self.encoded_size(ctx, max_nelmts_bits));
     }
 
     /// Decode a super block. `page_init_total` is the total size of the

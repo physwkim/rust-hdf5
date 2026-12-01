@@ -1595,6 +1595,12 @@ struct EaCodec {
     chunk_bytes: u64,
 }
 
+fn ea_alloc_refused(what: &str, len: usize) -> crate::io::IoError {
+    crate::io::IoError::InvalidState(format!(
+        "cannot allocate an extensible array {what} of {len} bytes"
+    ))
+}
+
 impl EaCodec {
     fn new(c: &ChunkedDatasetInfo, element_size: u64) -> IoResult<Self> {
         let p = &c.earray_params;
@@ -11898,14 +11904,15 @@ impl Hdf5Writer {
                         // first, reach the file before it is let go.
                         self.flush_ea(c)?;
                         if sblk_addr == UNDEF_ADDR {
-                            let sb = ExtensibleArraySuperBlock::new(
+                            let len = k.geo.sblk_size(u, self.ctx.sizeof_addr, k.max_nelmts_bits);
+                            let sb = ExtensibleArraySuperBlock::try_new(
                                 k.class_id(),
                                 k.header_addr,
                                 sblk_block_offset,
                                 s.ndblks as usize,
                                 k.geo.sblk_page_init_len(u),
-                            );
-                            let len = k.geo.sblk_size(u, self.ctx.sizeof_addr, k.max_nelmts_bits);
+                            )
+                            .ok_or_else(|| ea_alloc_refused("super block", len))?;
                             let addr = self
                                 .allocator
                                 .allocate(len as u64, FreeSpaceClass::Metadata);
@@ -11926,17 +11933,21 @@ impl Hdf5Writer {
                         }
                     }
                 };
-                let mut dblk_addr = held.sb.dblk_addrs[local_dblk];
-                if dblk_addr == UNDEF_ADDR {
-                    if !extend {
-                        c.ea_cache.sblk = Some(held);
-                        return Ok(EaSlot::Absent { end: dblk_end });
+                // Every exit puts the super block back: it may be new, with
+                // only this copy to reach the file.
+                let mut via = |held: &mut HeldSblk| -> IoResult<EaSlot> {
+                    let mut dblk_addr = held.sb.dblk_addrs[local_dblk];
+                    if dblk_addr == UNDEF_ADDR {
+                        if !extend {
+                            return Ok(EaSlot::Absent { end: dblk_end });
+                        }
+                        dblk_addr = self.create_ea_dblk(c, k, u, loc.dblk_block_offset)?;
+                        held.sb.dblk_addrs[local_dblk] = dblk_addr;
+                        held.dirty = true;
                     }
-                    dblk_addr = self.create_ea_dblk(c, k, u, loc.dblk_block_offset)?;
-                    held.sb.dblk_addrs[local_dblk] = dblk_addr;
-                    held.dirty = true;
-                }
-                let slot = if loc.paged {
+                    if !loc.paged {
+                        return Ok(unpaged(dblk_addr));
+                    }
                     // The page-init bitmap is one MSB-first bit string over
                     // the super block's pages, `local_dblk * npages + page`.
                     let page_nelmts = k.geo.dblk_page_nelmts;
@@ -11951,29 +11962,28 @@ impl Hdf5Writer {
                         + page * page_size as u64;
                     if held.sb.page_init[byte] & mask == 0 {
                         if !extend {
-                            c.ea_cache.sblk = Some(held);
                             return Ok(EaSlot::Absent {
                                 end: dblk_start + (page + 1) * page_nelmts,
                             });
                         }
                         // H5EA__dblk_page_create: a page of undefined entries,
                         // and no statistic counts it.
-                        let undef = vec![FilteredChunkEntry::undef(); page_nelmts as usize];
-                        self.hold_new_ea_block(c, k, addr, EaEntryBlock::Page, &undef)?;
+                        let image =
+                            self.new_ea_image(k, EaEntryBlock::Page, page_nelmts as usize)?;
+                        self.hold_new_ea_block(c, addr, image)?;
                         held.sb.page_init[byte] |= mask;
                         held.dirty = true;
                     }
-                    EaSlot::Block {
+                    Ok(EaSlot::Block {
                         addr,
                         block: EaEntryBlock::Page,
                         nelmts: page_nelmts as usize,
                         offset: (loc.offset_in_dblk % page_nelmts) as usize,
-                    }
-                } else {
-                    unpaged(dblk_addr)
+                    })
                 };
+                let slot = via(&mut held);
                 c.ea_cache.sblk = Some(held);
-                Ok(slot)
+                slot
             }
         }
     }
@@ -11996,14 +12006,14 @@ impl Hdf5Writer {
             k.max_nelmts_bits,
             k.raw_elmt_size(self.ctx.sizeof_addr),
         ) as u64;
-        let addr = self.allocator.allocate(size, FreeSpaceClass::Metadata);
         let nelmts = if k.geo.is_sblk_paged(u) {
             0
         } else {
             s.dblk_nelmts as usize
         };
-        let undef = vec![FilteredChunkEntry::undef(); nelmts];
-        self.hold_new_ea_block(c, k, addr, EaEntryBlock::Dblk { block_offset }, &undef)?;
+        let image = self.new_ea_image(k, EaEntryBlock::Dblk { block_offset }, nelmts)?;
+        let addr = self.allocator.allocate(size, FreeSpaceClass::Metadata);
+        self.hold_new_ea_block(c, addr, image)?;
         c.ea_header.num_dblks_created += 1;
         c.ea_header.size_dblks_created += size;
         c.ea_header.num_elmts_realized += s.dblk_nelmts;
@@ -12123,25 +12133,45 @@ impl Hdf5Writer {
         Ok(())
     }
 
-    /// Hold `entries` as the block at `addr`, which the file does not have
+    /// Where entry 0 of a new `nelmts`-entry `block` starts, and its image
+    /// with every entry undefined, refused where the allocator cannot hold
+    /// it. The checksum is left for the flush to compute.
+    fn new_ea_image(
+        &self,
+        k: &EaCodec,
+        block: EaEntryBlock,
+        nelmts: usize,
+    ) -> IoResult<(usize, Vec<u8>)> {
+        let sa = self.ctx.sizeof_addr;
+        let (entries_at, len) = k.extent(block, nelmts, sa);
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(len)
+            .map_err(|_| ea_alloc_refused("data block", len))?;
+        bytes.extend_from_slice(&self.encode_ea_entries(k, block, &[])[..entries_at]);
+        let undef = k.encode_entry(&FilteredChunkEntry::undef(), sa);
+        for _ in 0..nelmts {
+            bytes.extend_from_slice(&undef);
+        }
+        bytes.resize(len, 0);
+        Ok((entries_at, bytes))
+    }
+
+    /// Hold `image` as the block at `addr`, which the file does not have
     /// yet: the block is wholly dirty, and its one write is
     /// [`flush_ea_block`](Self::flush_ea_block)'s.
     fn hold_new_ea_block(
         &self,
         c: &mut ChunkedDatasetInfo,
-        k: &EaCodec,
         addr: u64,
-        block: EaEntryBlock,
-        entries: &[FilteredChunkEntry],
+        (entries_at, bytes): (usize, Vec<u8>),
     ) -> IoResult<()> {
-        let enc = self.encode_ea_entries(k, block, entries);
-        let (entries_at, _) = k.extent(block, entries.len(), self.ctx.sizeof_addr);
         self.flush_ea_block(c)?;
         c.ea_cache.block = Some(EaImage {
             addr,
             entries_at,
-            dirty: Some(0..enc.len()),
-            bytes: enc,
+            dirty: Some(0..bytes.len()),
+            bytes,
         });
         Ok(())
     }
@@ -12216,8 +12246,10 @@ impl Hdf5Writer {
         self.flush_ea_block(c)?;
         if let Some(h) = c.ea_cache.sblk.as_mut().filter(|h| h.dirty) {
             let bits = c.earray_params.max_nelmts_bits;
-            self.handle
-                .write_at(h.addr, &h.sb.encode(&self.ctx, bits))?;
+            let image = h.sb.try_encode(&self.ctx, bits).ok_or_else(|| {
+                ea_alloc_refused("super block", h.sb.encoded_size(&self.ctx, bits))
+            })?;
+            self.handle.write_at(h.addr, &image)?;
             h.dirty = false;
         }
         Ok(())
