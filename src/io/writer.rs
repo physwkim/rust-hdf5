@@ -3,7 +3,7 @@
 //! Produces a valid HDF5 file with superblock v3, a root group object header,
 //! and datasets with contiguous or chunked storage. The output is readable by `h5dump`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::dataset::DatasetAccess;
@@ -17577,13 +17577,26 @@ impl Hdf5Writer {
         Ok(())
     }
 
-    /// Whether a virtual source of dataset `index` can be this file, so its
-    /// live read has to see every dataset. A printf name counts, since any
-    /// block can name this file, as does any existing search candidate rather
-    /// than only the first: a dataset the view holds needlessly is never read.
-    fn sources_may_be_this_file(&self, index: usize) -> bool {
+    /// Every dataset a read of `index` reaches in this file: itself, and
+    /// through each mapping whose source file may be this one, the datasets
+    /// its source name builds here, theirs in turn. Ascending, the order
+    /// their op locks are taken in.
+    fn live_read_members(&self, index: usize) -> Vec<usize> {
+        let mut members = BTreeSet::from([index]);
+        let mut pending = vec![index];
+        while let Some(i) = pending.pop() {
+            for j in self.this_file_sources(i) {
+                if members.insert(j) {
+                    pending.push(j);
+                }
+            }
+        }
+        members.into_iter().collect()
+    }
+
+    fn this_file_sources(&self, index: usize) -> Vec<usize> {
         let access = self.ds(index).open.lock().access.clone();
-        let names: Vec<String> = self
+        let names: Vec<(String, String)> = self
             .ds(index)
             .lock()
             .virtual_storage
@@ -17591,20 +17604,46 @@ impl Hdf5Writer {
             .map(|v| {
                 v.mappings
                     .iter()
-                    .map(|m| m.source_file_name.clone())
+                    .map(|m| (m.source_file_name.clone(), m.source_dset_name.clone()))
                     .collect()
             })
             .unwrap_or_default();
-        names.iter().any(|name| match parse_source_name(name) {
+        let mut found = Vec::new();
+        for (file, dset) in names {
+            if !self.may_be_this_file(&file, &access) {
+                continue;
+            }
+            let Ok(dset) = parse_source_name(dset.trim_start_matches('/')) else {
+                continue;
+            };
+            if dset.nsubs() == 0 {
+                found.extend(self.dataset_index(&dset.build(0)));
+                continue;
+            }
+            for (j, ds) in self.dataset_refs().iter().enumerate() {
+                let d = ds.lock();
+                if !d.deleted && dset.builds(&d.name) {
+                    found.push(j);
+                }
+            }
+        }
+        found
+    }
+
+    /// A printf file name counts, since any block can name this file, as
+    /// does any search candidate rather than only the first: a dataset the
+    /// view holds needlessly is never read.
+    fn may_be_this_file(&self, file: &str, access: &DatasetAccess) -> bool {
+        match parse_source_name(file) {
             Ok(parsed) if parsed.nsubs() == 0 => {
                 let name = parsed.build(0);
                 name == "."
-                    || Hdf5Reader::vds_candidates(&self.path, &self.source_dir, &access, &name)
+                    || Hdf5Reader::vds_candidates(&self.path, &self.source_dir, access, &name)
                         .iter()
                         .any(|p| self.handle.is_open_at(&self.path, p))
             }
             _ => true,
-        })
+        }
     }
 
     /// Writes only the members' buffered appends and chunk indexes; object
@@ -17616,11 +17655,7 @@ impl Hdf5Writer {
         index: usize,
         read: impl FnOnce(&Hdf5Reader, &str) -> Result<R, E>,
     ) -> Result<R, E> {
-        let members: Vec<usize> = if self.sources_may_be_this_file(index) {
-            (0..self.dataset_count()).collect()
-        } else {
-            vec![index]
-        };
+        let members = self.live_read_members(index);
         let cells: Vec<DatasetRef> = members.iter().map(|&i| self.ds(i)).collect();
         let _ops: Vec<_> = cells.iter().map(|cell| cell.read_op()).collect();
 

@@ -407,6 +407,37 @@ fn the_first_open_of_a_virtual_dataset_fixes_its_gap_in_the_session() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[test]
+fn a_virtual_read_sees_the_session_through_nested_sources() {
+    let dir = tmp_dir("vds_nested");
+    let path = dir.join("main.h5");
+    let file = H5File::create(&path).unwrap();
+    let leaf = file
+        .new_dataset::<i32>()
+        .shape([4])
+        .chunk(&[2])
+        .create("leaf")
+        .unwrap();
+    leaf.write_raw(&seq(4, 10)).unwrap();
+    for (name, source) in [("mid", "leaf"), ("top", "mid")] {
+        drop(
+            file.new_dataset::<i32>()
+                .shape([4])
+                .virtual_mapping(Selection::All, ".", source, Selection::All)
+                .create(name)
+                .unwrap(),
+        );
+    }
+    let top = file.dataset("top").unwrap();
+    assert_eq!(top.read_raw::<i32>().unwrap(), seq(4, 10));
+    leaf.write_slice(&[2], &[2], &[-3, -4]).unwrap();
+    assert_eq!(top.read_raw::<i32>().unwrap(), [10, 11, -3, -4]);
+    drop((leaf, top));
+    file.close().unwrap();
+    assert_closed_reads(&path, &[("top", vec![10, 11, -3, -4])]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[cfg(unix)]
 fn links_to_main(dir: &Path) -> Vec<String> {
     std::os::unix::fs::symlink("main.h5", dir.join("alias.h5")).unwrap();

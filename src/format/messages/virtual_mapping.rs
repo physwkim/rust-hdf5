@@ -105,6 +105,20 @@ impl ParsedSourceName {
     pub fn build(&self, blockno: u64) -> String {
         self.segments.join(&blockno.to_string())
     }
+
+    /// Whether `name` is the name some block resolves to.
+    pub fn builds(&self, name: &str) -> bool {
+        let Some(tail) = name.strip_prefix(self.segments[0].as_str()) else {
+            return false;
+        };
+        if self.nsubs() == 0 {
+            return tail.is_empty();
+        }
+        let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+        (1..=digits)
+            .filter_map(|n| tail[..n].parse::<u64>().ok())
+            .any(|blockno| self.build(blockno) == name)
+    }
 }
 
 /// Split a source file or dataset name around its `%b` substitutions —
@@ -621,6 +635,22 @@ mod tests {
         };
         let encoded = list.encode(&ctx4).unwrap();
         assert_eq!(VirtualMappingList::decode(&encoded, &ctx4).unwrap(), list);
+    }
+
+    #[test]
+    fn a_source_name_builds_only_its_own_blocks() {
+        let parsed = parse_source_name("a%b_%b%%").unwrap();
+        assert!(parsed.builds("a12_12%"));
+        assert!(parsed.builds("a0_0%"));
+        assert!(!parsed.builds("a12_13%"));
+        assert!(!parsed.builds("a012_012%"));
+        assert!(!parsed.builds("a_%"));
+        let digit_after = parse_source_name("b%b1").unwrap();
+        assert!(digit_after.builds("b111"));
+        assert!(!digit_after.builds("b1"));
+        let literal = parse_source_name("plain").unwrap();
+        assert!(literal.builds("plain"));
+        assert!(!literal.builds("plain0"));
     }
 
     #[test]
