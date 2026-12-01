@@ -2878,8 +2878,8 @@ pub(crate) enum MemberKind {
     Dataset,
     Group,
     Datatype,
-    /// A soft, external or user-defined link, or a hard link to an object a
-    /// reopen kept by its bytes without telling what it is.
+    /// A soft, external or user-defined link, or a hard link to an object
+    /// whose header names no dataset, group or datatype.
     Other,
 }
 
@@ -2965,25 +2965,40 @@ enum ObjectPlan {
 /// the writer does not decode. This says only what a listing needs.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PreservedKind {
-    /// The walk did not classify it — or the link's own class, not its
-    /// target, is what could not be expressed.
+    /// Not a hard link to a dataset, group or datatype: a soft, external or
+    /// user-defined link, or an object whose header names none of the three.
     Unclassified,
+    /// A dataset, by [`ObjectClass`](crate::io::reader::ObjectClass).
+    Dataset,
+    /// A group, by [`ObjectClass`](crate::io::reader::ObjectClass).
+    Group,
     /// A committed (named) datatype, by
     /// [`ObjectClass`](crate::io::reader::ObjectClass).
     NamedDatatype,
+    /// An object whose header does not read; the reader lists it among the
+    /// datasets, as unreadable.
+    Unreadable,
     /// The root group, which the registry names only from the superblock.
     Root,
 }
 
+impl PreservedKind {
+    fn of(header: &crate::format::object_header::ObjectHeader) -> Self {
+        use crate::io::reader::ObjectClass;
+        match ObjectClass::of(header) {
+            Some(ObjectClass::Dataset) => PreservedKind::Dataset,
+            Some(ObjectClass::Group) => PreservedKind::Group,
+            Some(ObjectClass::Datatype) => PreservedKind::NamedDatatype,
+            None => PreservedKind::Unclassified,
+        }
+    }
+}
+
 impl ObjectPlan {
-    /// An object kept by its bytes, of a kind the walk did not classify.
-    ///
-    /// Every reason that is a *failure* to read reaches this: a message that
-    /// did not decode says nothing about what the object was.
-    fn preserve(why: impl Into<String>) -> Self {
+    fn preserve(kind: PreservedKind, why: impl Into<String>) -> Self {
         ObjectPlan::Preserve {
             why: why.into(),
-            kind: PreservedKind::Unclassified,
+            kind,
         }
     }
 }
@@ -3250,11 +3265,13 @@ impl<'a> ReopenWalk<'a> {
             match crate::io::object_header_io::read_object_header_with_blocks(handle, meta, addr) {
                 Ok(h) => h,
                 Err(e) => {
-                    return Ok(ObjectPlan::preserve(format!(
-                        "its object header chain does not read: {e}"
-                    )))
+                    return Ok(ObjectPlan::preserve(
+                        PreservedKind::Unreadable,
+                        format!("its object header chain does not read: {e}"),
+                    ))
                 }
             };
+        let kind = PreservedKind::of(&header);
 
         // The policy, the times and the storage the header declares, read once
         // from the whole chain: all three are properties of the object, not of
@@ -3263,14 +3280,15 @@ impl<'a> ReopenWalk<'a> {
         let (format, nlink) =
             match crate::io::object_header_io::stored_link_count(handle, &header, addr) {
                 Ok(n) => n,
-                Err(e) => return Ok(ObjectPlan::preserve(format!("its link count: {e}"))),
+                Err(e) => return Ok(ObjectPlan::preserve(kind, format!("its link count: {e}"))),
             };
         let times = match header.header_times(format) {
             Ok(t) => t,
             Err(e) => {
-                return Ok(ObjectPlan::preserve(format!(
-                    "its modification time message does not decode: {e}"
-                )))
+                return Ok(ObjectPlan::preserve(
+                    kind,
+                    format!("its modification time message does not decode: {e}"),
+                ))
             }
         };
         let (dense_attrs, dense_links) = superseded_dense(&header, format, ctx);
@@ -3286,9 +3304,10 @@ impl<'a> ReopenWalk<'a> {
         ) {
             Ok(a) => a,
             Err(e) => {
-                return Ok(ObjectPlan::preserve(format!(
-                    "its attributes do not read back whole: {e}"
-                )))
+                return Ok(ObjectPlan::preserve(
+                    kind,
+                    format!("its attributes do not read back whole: {e}"),
+                ))
             }
         };
 
@@ -3324,21 +3343,24 @@ impl<'a> ReopenWalk<'a> {
             // and a rewrite that invents a type for it. An attribute is
             // resolved by the collector above.
             if consumed && msg.stored_shared() && msg.msg_type != MSG_ATTRIBUTE {
-                return Ok(ObjectPlan::preserve(format!(
-                    "its message of type {:#04x} is a shared-message reference, which this \
+                return Ok(ObjectPlan::preserve(
+                    kind,
+                    format!(
+                        "its message of type {:#04x} is a shared-message reference, which this \
                      writer does not resolve",
-                    msg.msg_type
-                )));
+                        msg.msg_type
+                    ),
+                ));
             }
             macro_rules! consume {
                 ($decode:expr, $what:literal) => {
                     match $decode {
                         Ok(v) => v,
                         Err(e) => {
-                            return Ok(ObjectPlan::preserve(format!(
-                                "its {} message does not decode: {e}",
-                                $what
-                            )))
+                            return Ok(ObjectPlan::preserve(
+                                kind,
+                                format!("its {} message does not decode: {e}", $what),
+                            ))
                         }
                     }
                 };
@@ -3382,9 +3404,10 @@ impl<'a> ReopenWalk<'a> {
                     ) {
                         Ok(r) => r,
                         Err(e) => {
-                            return Ok(ObjectPlan::preserve(format!(
-                                "its external file list names do not read back: {e}"
-                            )))
+                            return Ok(ObjectPlan::preserve(
+                                kind,
+                                format!("its external file list names do not read back: {e}"),
+                            ))
                         }
                     };
                     external = Some(ExternalStorage {
@@ -3415,7 +3438,7 @@ impl<'a> ReopenWalk<'a> {
             (Some(ObjectClass::Group), ..) => {
                 let (links, stab) = match Self::group_links(handle, meta, &header) {
                     Ok(found) => found,
-                    Err(why) => return Ok(ObjectPlan::preserve(why)),
+                    Err(why) => return Ok(ObjectPlan::preserve(kind, why)),
                 };
                 let carried = match carried_messages(
                     &header,
@@ -3423,7 +3446,7 @@ impl<'a> ReopenWalk<'a> {
                     &[MSG_LINK, MSG_LINK_INFO, MSG_GROUP_INFO, MSG_SYMBOL_TABLE],
                 ) {
                     Ok(c) => c,
-                    Err(why) => return Ok(ObjectPlan::preserve(why)),
+                    Err(why) => return Ok(ObjectPlan::preserve(kind, why)),
                 };
                 Ok(ObjectPlan::Group {
                     parts: Box::new(GroupParts {
@@ -3458,9 +3481,10 @@ impl<'a> ReopenWalk<'a> {
                 ) {
                     Ok((dl, _)) => dl,
                     Err(e) => {
-                        return Ok(ObjectPlan::preserve(format!(
-                            "its data layout message does not decode: {e}"
-                        )))
+                        return Ok(ObjectPlan::preserve(
+                            kind,
+                            format!("its data layout message does not decode: {e}"),
+                        ))
                     }
                 };
                 // libhdf5 refuses a layout that disagrees with its sibling
@@ -3471,9 +3495,10 @@ impl<'a> ReopenWalk<'a> {
                 // so the dataset keeps its bytes, exactly as unreadable as the
                 // file already had it.
                 if let Err(e) = layout.check_against_dataset(&dataspace, &datatype, ctx) {
-                    return Ok(ObjectPlan::preserve(format!(
-                        "its layout doesn't fit its dataspace and datatype: {e}"
-                    )));
+                    return Ok(ObjectPlan::preserve(
+                        kind,
+                        format!("its layout doesn't fit its dataspace and datatype: {e}"),
+                    ));
                 }
                 let carried = match carried_messages(
                     &header,
@@ -3489,7 +3514,7 @@ impl<'a> ReopenWalk<'a> {
                     ],
                 ) {
                     Ok(c) => c,
-                    Err(why) => return Ok(ObjectPlan::preserve(why)),
+                    Err(why) => return Ok(ObjectPlan::preserve(kind, why)),
                 };
                 let decoded = match fill {
                     Some(fv) => fv,
@@ -3500,9 +3525,10 @@ impl<'a> ReopenWalk<'a> {
                     ) {
                         Ok(fv) => fv,
                         Err(e) => {
-                            return Ok(ObjectPlan::preserve(format!(
-                                "its old fill value message does not decode: {e}"
-                            )))
+                            return Ok(ObjectPlan::preserve(
+                                kind,
+                                format!("its old fill value message does not decode: {e}"),
+                            ))
                         }
                     },
                 };
@@ -3511,9 +3537,10 @@ impl<'a> ReopenWalk<'a> {
                 let fill = match decoded.state.into_fill() {
                     Ok(fill) => fill,
                     Err(e) => {
-                        return Ok(ObjectPlan::preserve(format!(
-                            "its fill value message does not decode: {e}"
-                        )))
+                        return Ok(ObjectPlan::preserve(
+                            kind,
+                            format!("its fill value message does not decode: {e}"),
+                        ))
                     }
                 };
                 // Asked of the raw chain, not of `header`: the read above has
@@ -3523,9 +3550,10 @@ impl<'a> ReopenWalk<'a> {
                 ) {
                     Ok(c) => c,
                     Err(e) => {
-                        return Ok(ObjectPlan::preserve(format!(
-                            "its shared datatype pointer does not decode: {e}"
-                        )))
+                        return Ok(ObjectPlan::preserve(
+                            kind,
+                            format!("its shared datatype pointer does not decode: {e}"),
+                        ))
                     }
                 };
                 Ok(ObjectPlan::Dataset(Box::new(DatasetParts {
@@ -3558,6 +3586,7 @@ impl<'a> ReopenWalk<'a> {
                 })))
             }
             (Some(ObjectClass::Dataset), ..) => Ok(ObjectPlan::preserve(
+                kind,
                 "it is a dataset with no data layout message",
             )),
             (Some(ObjectClass::Datatype), Some(datatype), ..) => {
@@ -3566,13 +3595,14 @@ impl<'a> ReopenWalk<'a> {
                         datatype,
                         stored,
                     }))),
-                    Err(e) => Ok(ObjectPlan::Preserve {
-                        why: format!("its object header does not read as stored: {e}"),
-                        kind: PreservedKind::NamedDatatype,
-                    }),
+                    Err(e) => Ok(ObjectPlan::preserve(
+                        kind,
+                        format!("its object header does not read as stored: {e}"),
+                    )),
                 }
             }
             _ => Ok(ObjectPlan::preserve(
+                kind,
                 "libhdf5 cannot determine its type: it holds no group storage and no datatype \
                  message",
             )),
@@ -7129,9 +7159,7 @@ impl Hdf5Writer {
                         class: crate::io::reader::LinkClass::Hard,
                         encoded,
                         reason: Some(why),
-                        // A dataset whose storage would not rebuild: the walk
-                        // classified it, and it is not a datatype.
-                        kind: PreservedKind::Unclassified,
+                        kind: PreservedKind::Dataset,
                     });
                 }
             }
@@ -7276,7 +7304,7 @@ impl Hdf5Writer {
                     class: crate::io::reader::LinkClass::Hard,
                     encoded: entry.encoded.clone(),
                     reason: Some(why.clone()),
-                    kind: PreservedKind::Unclassified,
+                    kind: PreservedKind::Dataset,
                 });
                 false
             }
@@ -10809,8 +10837,9 @@ impl Hdf5Writer {
                 link: l.link.clone(),
                 preserved: Some(l.encoded.clone()),
                 kind: match l.kind {
+                    PreservedKind::Dataset | PreservedKind::Unreadable => MemberKind::Dataset,
+                    PreservedKind::Group | PreservedKind::Root => MemberKind::Group,
                     PreservedKind::NamedDatatype => MemberKind::Datatype,
-                    PreservedKind::Root => MemberKind::Group,
                     PreservedKind::Unclassified => MemberKind::Other,
                 },
             });

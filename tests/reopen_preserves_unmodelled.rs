@@ -533,7 +533,13 @@ fn retype_floats_as_vax(path: &std::path::Path, expected: usize) {
         raw[*at] = 0x31;
         raw[*at + 1] |= 0x41;
     }
-    // Every version-2 object header chunk holding an edited byte, re-checksummed.
+    rechecksum_headers(&mut raw, &hits);
+    std::fs::write(path, &raw).unwrap();
+}
+
+/// Every version-2 object header chunk holding a byte at `edited`, given its
+/// checksum again.
+fn rechecksum_headers(raw: &mut [u8], edited: &[usize]) {
     let headers: Vec<usize> = (0..raw.len() - 4)
         .filter(|&i| &raw[i..i + 4] == b"OHDR")
         .collect();
@@ -556,12 +562,24 @@ fn retype_floats_as_vax(path: &std::path::Path, expected: usize) {
         }
         pos += size_len;
         let end = pos + chunk0 as usize;
-        if !hits.iter().any(|&at| (pos..end).contains(&at)) {
+        if !edited.iter().any(|&at| (pos..end).contains(&at)) {
             continue;
         }
         let cksum = rust_hdf5::format::checksum::checksum_metadata(&raw[start..end]);
         raw[end..end + 4].copy_from_slice(&cksum.to_le_bytes());
     }
+}
+
+/// Give the attribute message named `name` a version libhdf5 never wrote, so
+/// it does not decode and the object it hangs on is kept by its bytes.
+fn break_attribute(path: &std::path::Path, name: &[u8]) {
+    let mut raw = std::fs::read(path).unwrap();
+    let pos = raw.windows(name.len()).position(|w| w == name).unwrap();
+    // The name follows 8 bytes of a version-1 message, 9 of a version-3 one.
+    let at = if raw[pos - 8] == 1 { pos - 8 } else { pos - 9 };
+    assert!(matches!(raw[at], 1 | 3), "attribute version {}", raw[at]);
+    raw[at] = 9;
+    rechecksum_headers(&mut raw, &[at]);
     std::fs::write(path, &raw).unwrap();
 }
 
@@ -1629,5 +1647,60 @@ fn group_info_values_survive_a_reopen() {
              \x20   assert len(f['g']) == 14\n",
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// A write session lists what the reopen keeps by its bytes where the reader
+/// does: a dataset it cannot decode and an object whose header does not read
+/// among the datasets, a group whose attribute does not decode among the
+/// groups.
+#[test]
+fn a_write_session_lists_objects_kept_by_their_bytes() {
+    let Some(py) = python() else { return };
+    for libver in ["earliest", "latest"] {
+        let dir = tmp_dir("kept_listing");
+        let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
+        py_run(
+            py,
+            &orig,
+            &work,
+            &format!(
+                "with h5py.File(ORIG, 'w', libver='{libver}') as f:\n\
+                 \x20   f['vax'] = np.arange(4, dtype='<f4')\n\
+                 \x20   f['vax2'] = f['vax']\n\
+                 \x20   f['d'] = np.arange(3, dtype='<i4')\n\
+                 \x20   f.create_group('gattr').attrs['zq_bad'] = np.int32(1)\n\
+                 \x20   p = f.create_group('pres')\n\
+                 \x20   f['pres2'] = p\n\
+                 \x20   f['t'] = np.dtype('<i4')\n\
+                 \x20   at = h5py.h5o.get_info(p.id).addr\n\
+                 raw = bytearray(open(ORIG, 'rb').read())\n\
+                 v = at + (4 if raw[at:at + 4] == b'OHDR' else 0)\n\
+                 raw[v] = 9\n\
+                 open(ORIG, 'wb').write(raw)\n"
+            ),
+        );
+        retype_floats_as_vax(&orig, 1);
+        break_attribute(&orig, b"zq_bad");
+        std::fs::copy(&orig, &work).unwrap();
+        let listing = |f: &rust_hdf5::H5File| {
+            let root = f.root_group();
+            let mut datasets = root.dataset_names().unwrap();
+            datasets.sort();
+            let mut all = f.dataset_names();
+            all.sort();
+            (
+                root.link_names().unwrap(),
+                root.group_names().unwrap(),
+                datasets,
+                root.named_datatype_names().unwrap(),
+                all,
+            )
+        };
+        let read = listing(&rust_hdf5::H5File::open(&work).unwrap());
+        assert_eq!(read.1, ["gattr"], "{libver}");
+        assert_eq!(read.2, ["d", "pres", "pres2", "vax", "vax2"], "{libver}");
+        let rw = rust_hdf5::H5File::open_rw(&work).unwrap();
+        assert_eq!(listing(&rw), read, "{libver}");
     }
 }
