@@ -975,6 +975,21 @@ fn virtual_write_refused() -> crate::io::IoError {
     )
 }
 
+/// What a reopened dataset's header holds that its rewrite writes back as
+/// found. A rewrite re-encodes the whole header — the shared-message table is
+/// laid out whole, so every heap ID moves — while libhdf5 grows a header in
+/// place and leaves every message it did not touch alone.
+#[derive(Debug, Clone)]
+pub struct ReopenedHeader {
+    /// The object format its messages are written in, which governs over the
+    /// one this session's bound would choose, as
+    /// [`uses_symbol_table`](Hdf5Writer::uses_symbol_table) does for a group.
+    pub format: ObjectFormat,
+    /// Its old fill value message (type 0x04), flags and body. libhdf5 writes
+    /// one only as it creates a dataset (`H5D__update_oh_info`).
+    pub fill_old: Option<(u8, Vec<u8>)>,
+}
+
 /// Metadata for a dataset being written.
 ///
 /// The whole struct lives behind a per-dataset [`Slot`] (via [`DatasetRef`]).
@@ -996,19 +1011,9 @@ pub struct DatasetInfo {
     pub committed_type: Option<usize>,
     /// Dataspace (dimensionality).
     pub dataspace: DataspaceMessage,
-    /// The object format the reopen found this dataset's messages written in,
-    /// `None` for a dataset this session created.
-    ///
-    /// A rewrite re-encodes the whole header — the shared-message table is
-    /// laid out whole, so every heap ID moves and every header naming one has
-    /// to be written again. Re-deriving the message format from the reopened
-    /// session's bounds would upgrade messages the file already has, which
-    /// libhdf5 never does: it grows a header in place and leaves every
-    /// message it did not touch alone. The same rule the reopen already
-    /// applies to a group it found in a symbol table
-    /// ([`uses_symbol_table`](Hdf5Writer::uses_symbol_table)) — what the file
-    /// says governs, not what this session's bound would have chosen.
-    pub read_format: Option<ObjectFormat>,
+    /// What the reopen found in this dataset's header, `None` for a dataset
+    /// this session created.
+    pub reopened: Option<ReopenedHeader>,
     /// File offset of the dataset's object header (set during finalize).
     pub obj_header_addr: u64,
     /// File offset of the raw data block (contiguous only).
@@ -2976,6 +2981,7 @@ struct DatasetParts {
     /// messages under a version-2 superblock — which is what
     /// `tests/fixtures/sohm_*.h5` are.
     read_format: ObjectFormat,
+    fill_old: Option<(u8, Vec<u8>)>,
     layout: crate::format::messages::data_layout::DataLayoutMessage,
     filter_pipeline: Option<FilterPipeline>,
     fill: Fill,
@@ -3177,6 +3183,7 @@ impl<'a> ReopenWalk<'a> {
                     | MSG_DATA_LAYOUT
                     | MSG_FILTER_PIPELINE
                     | MSG_FILL_VALUE
+                    | MSG_FILL_VALUE_OLD
                     | MSG_EXTERNAL_FILE_LIST
                     | MSG_ATTRIBUTE
                     | MSG_LINK
@@ -3399,12 +3406,6 @@ impl<'a> ReopenWalk<'a> {
                 };
                 let decoded = match fill {
                     Some(fv) => fv,
-                    None if old_fill.is_some_and(|m| m.stored_shared()) => {
-                        return Ok(ObjectPlan::preserve(
-                            "its old fill value message is a shared-message reference, which \
-                             this writer does not resolve",
-                        ))
-                    }
                     None => match DecodedFill::without_message(
                         old_fill.map(|m| &m.data[..]),
                         &layout,
@@ -3451,6 +3452,7 @@ impl<'a> ReopenWalk<'a> {
                     } else {
                         ObjectFormat::Modern
                     },
+                    fill_old: old_fill.map(|m| (m.flags, m.data.clone())),
                     layout,
                     filter_pipeline,
                     fill,
@@ -3637,6 +3639,7 @@ fn rebuild_dataset(
         nlink,
         dataspace: ds,
         read_format,
+        fill_old,
         layout: dl,
         filter_pipeline: fp,
         fill,
@@ -3655,7 +3658,10 @@ fn rebuild_dataset(
         name,
         datatype: dt,
         committed_type,
-        read_format: Some(read_format),
+        reopened: Some(ReopenedHeader {
+            format: read_format,
+            fill_old,
+        }),
         external,
         virtual_storage: None,
         dataspace: ds,
@@ -12069,7 +12075,7 @@ impl Hdf5Writer {
                 external: None,
                 virtual_storage: None,
                 dataspace,
-                read_format: None,
+                reopened: None,
                 obj_header_addr: 0, // set during finalize
                 data_addr,
                 data_size,
@@ -12262,7 +12268,7 @@ impl Hdf5Writer {
                 external: Some(external),
                 virtual_storage: None,
                 dataspace,
-                read_format: None,
+                reopened: None,
                 obj_header_addr: 0, // set during finalize
                 // No block of this file's own: the layout message declares
                 // contiguous storage at an undefined address, which is what
@@ -12363,7 +12369,7 @@ impl Hdf5Writer {
                     mappings: mappings.to_vec(),
                 }),
                 dataspace,
-                read_format: None,
+                reopened: None,
                 obj_header_addr: 0, // set during finalize
                 // Not a block of this file at all: every element is read out
                 // of a source dataset, so there is nothing here to allocate
@@ -12437,7 +12443,7 @@ impl Hdf5Writer {
                 external: None,
                 virtual_storage: None,
                 dataspace,
-                read_format: None,
+                reopened: None,
                 obj_header_addr: 0, // set during finalize
                 data_addr: UNDEF_ADDR,
                 data_size: 0,
@@ -12490,7 +12496,7 @@ impl Hdf5Writer {
                 external: None,
                 virtual_storage: None,
                 dataspace: DataspaceMessage::null(),
-                read_format: None,
+                reopened: None,
                 obj_header_addr: 0, // set during finalize
                 data_addr: UNDEF_ADDR,
                 data_size: 0,
@@ -12597,7 +12603,7 @@ impl Hdf5Writer {
                 external: None,
                 virtual_storage: None,
                 dataspace,
-                read_format: None,
+                reopened: None,
                 obj_header_addr: 0,
                 data_addr: UNDEF_ADDR,
                 data_size: 0,
@@ -14744,7 +14750,7 @@ impl Hdf5Writer {
                 external: None,
                 virtual_storage: None,
                 dataspace,
-                read_format: None,
+                reopened: None,
                 obj_header_addr: 0,
                 data_addr,
                 data_size: data_size as u64,
@@ -14864,7 +14870,7 @@ impl Hdf5Writer {
                 external: None,
                 virtual_storage: None,
                 dataspace,
-                read_format: None,
+                reopened: None,
                 obj_header_addr: 0,
                 data_addr,
                 data_size: data_size as u64,
@@ -15006,7 +15012,7 @@ impl Hdf5Writer {
                 external: None,
                 virtual_storage: None,
                 dataspace,
-                read_format: None,
+                reopened: None,
                 obj_header_addr: 0,
                 data_addr: UNDEF_ADDR,
                 data_size: 0,
@@ -16567,7 +16573,7 @@ impl Hdf5Writer {
                 external: None,
                 virtual_storage: None,
                 dataspace,
-                read_format: None,
+                reopened: None,
                 obj_header_addr: 0,
                 data_addr: UNDEF_ADDR,
                 data_size: 0,
@@ -16665,7 +16671,7 @@ impl Hdf5Writer {
                 external: None,
                 virtual_storage: None,
                 dataspace,
-                read_format: None,
+                reopened: None,
                 obj_header_addr: 0,
                 data_addr: UNDEF_ADDR,
                 data_size: 0,
@@ -16732,7 +16738,7 @@ impl Hdf5Writer {
                 external: None,
                 virtual_storage: None,
                 dataspace,
-                read_format: None,
+                reopened: None,
                 obj_header_addr: 0,
                 data_addr: UNDEF_ADDR,
                 data_size: 0,
@@ -16801,7 +16807,7 @@ impl Hdf5Writer {
                 external: None,
                 virtual_storage: None,
                 dataspace,
-                read_format: None,
+                reopened: None,
                 obj_header_addr: 0,
                 data_addr: UNDEF_ADDR,
                 data_size: 0,
@@ -16882,7 +16888,7 @@ impl Hdf5Writer {
                 external: None,
                 virtual_storage: None,
                 dataspace,
-                read_format: None,
+                reopened: None,
                 obj_header_addr: 0,
                 data_addr: UNDEF_ADDR,
                 data_size: 0,
@@ -17037,7 +17043,7 @@ impl Hdf5Writer {
                 external: None,
                 virtual_storage: None,
                 dataspace,
-                read_format: None,
+                reopened: None,
                 obj_header_addr: 0,
                 data_addr: UNDEF_ADDR,
                 data_size: 0,
@@ -17150,7 +17156,7 @@ impl Hdf5Writer {
                 external: None,
                 virtual_storage: None,
                 dataspace,
-                read_format: None,
+                reopened: None,
                 obj_header_addr: 0,
                 data_addr: UNDEF_ADDR,
                 data_size: 0,
@@ -19040,7 +19046,10 @@ impl Hdf5Writer {
         };
         let ds = self.ds(index);
         let m = ds.lock();
-        let format = m.read_format.unwrap_or_else(|| self.message_format());
+        let format = m
+            .reopened
+            .as_ref()
+            .map_or_else(|| self.message_format(), |r| r.format);
         let own = |what: &str, e: crate::format::FormatError| {
             crate::io::IoError::InvalidState(format!(
                 "dataset {:?}: its own {what} message does not decode: {e}",
@@ -19918,7 +19927,10 @@ impl Hdf5Writer {
         // the whole header out again whenever the shared-message heap moves,
         // so preserving the encoding is the only way to land on the same
         // bytes.
-        let format = m.read_format.unwrap_or_else(|| self.message_format());
+        let format = m
+            .reopened
+            .as_ref()
+            .map_or_else(|| self.message_format(), |r| r.format);
         let libver = match format {
             ObjectFormat::Legacy => LibverBound::Earliest,
             ObjectFormat::Modern => self.encoding_libver(),
@@ -19964,23 +19976,23 @@ impl Hdf5Writer {
         let (flags, fv_msg) = self.share_message(owner, MSG_FILL_VALUE, MSG_FLAG_CONSTANT, fv_msg);
         header.add_message(MSG_FILL_VALUE, flags, fv_msg);
 
-        // The "fill value (old)" message (type 0x04) beside the new one, for a
-        // user-defined fill value below the v1.8 bound. `H5D__update_oh_info`
-        // (H5Dint.c:1024-1035) appends `H5O_FILL_ID` whenever `fill_prop->buf`
-        // is set and `use_at_least_v18` — `H5F_LOW_BOUND(file) >= V18`, which
-        // here is exactly a non-`Legacy` message format — is false, so that a
-        // reader that predates the new message still finds the value. The body
-        // is the size and the bytes and nothing else: no allocation time, no
-        // write time, no defined flag (`H5O__fill_old_encode`, H5Ofill.c:512).
-        if matches!(format, ObjectFormat::Legacy) {
-            if let Fill::User(ref bytes) = m.fill {
+        // The old fill value message (type 0x04) beside the new one. A dataset
+        // created here gets it for a user-defined value below the v1.8 bound,
+        // which is a `Legacy` message format (`H5D__update_oh_info`,
+        // H5Dint.c:970-981): the size and the bytes (`H5O__fill_old_encode`).
+        let fill_old = match (&m.reopened, &m.fill, format) {
+            (Some(r), _, _) => r.fill_old.clone(),
+            (None, Fill::User(bytes), ObjectFormat::Legacy) => {
                 let mut old = Vec::with_capacity(4 + bytes.len());
                 old.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
                 old.extend_from_slice(bytes);
-                let (flags, old) =
-                    self.share_message(owner, MSG_FILL_VALUE_OLD, MSG_FLAG_CONSTANT, old);
-                header.add_message(MSG_FILL_VALUE_OLD, flags, old);
+                Some((MSG_FLAG_CONSTANT, old))
             }
+            (None, _, _) => None,
+        };
+        if let Some((flags, old)) = fill_old {
+            let (flags, old) = self.share_message(owner, MSG_FILL_VALUE_OLD, flags, old);
+            header.add_message(MSG_FILL_VALUE_OLD, flags, old);
         }
 
         // External Data Files message (type 0x07), before the layout message

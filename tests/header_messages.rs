@@ -970,3 +970,119 @@ fn only_a_sharable_class_flagged_shared_holds_a_pointer() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// The flags and body of each old fill value message (type 0x04) in chunk 0
+/// of `d`'s header.
+fn old_fill_messages(interp: &str, path: &std::path::Path) -> Vec<(u8, Vec<u8>)> {
+    let addr: usize = py(
+        interp,
+        &format!(
+            "with h5py.File(r'{}', 'r') as f:\n\
+             \x20   print(h5py.h5o.get_info(f['d'].id).addr)",
+            path.display()
+        ),
+    )
+    .parse()
+    .unwrap();
+    let (header, _) = chunk0(path, addr);
+    header
+        .messages
+        .iter()
+        .filter(|m| m.msg_type == 0x04)
+        .map(|m| (m.flags, m.data.clone()))
+        .collect()
+}
+
+/// libhdf5 writes an old fill value message only as it creates a dataset
+/// below the 1.8 bound, and leaves one it finds as it is, whatever the
+/// dataset's format or the new message beside it say; a rewrite does the same.
+#[test]
+fn a_rewrite_keeps_the_old_fill_value_message_it_found() {
+    let Some(interp) = python() else { return };
+    let dir = tmp_dir("fill_old");
+    let spliced: (u8, Vec<u8>) = (0, vec![4, 0, 0, 0, 9, 0, 0, 0]);
+    let made_by_libhdf5: (u8, Vec<u8>) = (1, vec![4, 0, 0, 0, 7, 0, 0, 0]);
+    let cases = [
+        ("v2", ", libver='latest'", ", fillvalue=7", Some(&spliced)),
+        ("v1_default", "", "", Some(&spliced)),
+        ("v1_user", "", ", fillvalue=7", None),
+    ];
+    for (case, libver, fill, splice) in cases {
+        let base = dir.join(format!("{case}.h5"));
+        let addr: usize = py(
+            interp,
+            &format!(
+                "{SPLICE}\nwith h5py.File(r'{p}', 'w'{libver}) as f:\n\
+                 \x20   f.create_dataset('d', data=[1, 2, 3, 4], dtype='<i4'{fill})\n\
+                 \x20   print(h5py.h5o.get_info(f['d'].id).addr)",
+                p = base.display()
+            ),
+        )
+        .parse()
+        .unwrap();
+        if let Some((flags, body)) = splice {
+            if libver.is_empty() {
+                py(
+                    interp,
+                    &format!(
+                        "{SPLICE}\nsplice(r'{}', 'd', 4, {flags}, bytes({body:?}))",
+                        base.display()
+                    ),
+                );
+            } else {
+                let mut bytes = std::fs::read(&base).unwrap();
+                splice_v2(&mut bytes, addr, 0x04, *flags, body);
+                std::fs::write(&base, &bytes).unwrap();
+            }
+        }
+        let found = old_fill_messages(interp, &base);
+        let expected = vec![splice.unwrap_or(&made_by_libhdf5).clone()];
+        assert_eq!(found, expected, "{case}: fixture");
+
+        let (theirs, ours) = (base.with_extension("lib"), base.with_extension("ours"));
+        std::fs::copy(&base, &theirs).unwrap();
+        std::fs::copy(&base, &ours).unwrap();
+        py(
+            interp,
+            &format!(
+                "with h5py.File(r'{}', 'r+') as f:\n\
+                 \x20   f['d'].attrs['a'] = np.uint8(7)",
+                theirs.display()
+            ),
+        );
+        {
+            let file = H5File::open_rw(&ours).unwrap();
+            let a = file
+                .dataset("d")
+                .unwrap()
+                .new_attr::<u8>()
+                .shape(())
+                .create("a")
+                .unwrap();
+            a.write_numeric(&7u8).unwrap();
+            file.close().unwrap();
+        }
+        assert_eq!(
+            old_fill_messages(interp, &theirs),
+            expected,
+            "{case}: libhdf5"
+        );
+        assert_eq!(
+            old_fill_messages(interp, &ours),
+            expected,
+            "{case}: rewrite"
+        );
+        let view = |p: &std::path::Path| {
+            py(
+                interp,
+                &format!(
+                    "with h5py.File(r'{}', 'r') as f:\n\
+                     \x20   print(f['d'].fillvalue, f['d'][...].tolist(), int(f['d'].attrs['a']))",
+                    p.display()
+                ),
+            )
+        };
+        assert_eq!(view(&ours), view(&theirs), "{case}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
