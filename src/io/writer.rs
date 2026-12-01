@@ -2100,7 +2100,12 @@ fn refill_chunk_beyond_extent(
 /// rank, no chunk dimension may be zero, and a chunk dimension may not
 /// exceed a fixed maximum dimension — except in a dimension whose current
 /// size is zero, which libhdf5 exempts.
-fn validate_chunk_geometry(dims: &[u64], max_dims: &[u64], chunk_dims: &[u64]) -> IoResult<()> {
+fn validate_chunk_geometry(
+    dims: &[u64],
+    max_dims: &[u64],
+    chunk_dims: &[u64],
+    element_size: u64,
+) -> IoResult<u64> {
     if chunk_dims.is_empty() {
         return Err(crate::io::IoError::InvalidState(
             "chunk dimensionality must be positive".into(),
@@ -2134,7 +2139,20 @@ fn validate_chunk_geometry(dims: &[u64], max_dims: &[u64], chunk_dims: &[u64]) -
             )));
         }
     }
-    Ok(())
+    byte_len(chunk_dims, element_size, "chunk")
+}
+
+/// `element_size` times the element count of `dims`, refused where it
+/// overflows `u64` as `H5D__contig_construct` refuses it ("size of dataset's
+/// storage overflowed").
+pub(crate) fn byte_len(dims: &[u64], element_size: u64, what: &str) -> IoResult<u64> {
+    dims.iter()
+        .try_fold(element_size, |n, &d| n.checked_mul(d))
+        .ok_or_else(|| {
+            crate::io::IoError::InvalidState(format!(
+                "a {what} of {dims:?} elements of {element_size} bytes overflows u64"
+            ))
+        })
 }
 
 /// An extensible-array index requires at most one unlimited dimension —
@@ -10989,13 +11007,8 @@ impl Hdf5Writer {
         let dataspace = DataspaceMessage::extent(dims, None)?;
         let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
-        let total_elements: u64 = if dims.is_empty() {
-            1
-        } else {
-            dims.iter().product()
-        };
         let element_size = datatype.element_size() as u64;
-        let data_size = total_elements * element_size;
+        let data_size = byte_len(dims, element_size, "dataset")?;
 
         // Allocate space for the raw data.
         let data_addr = if data_size > 0 {
@@ -11083,12 +11096,7 @@ impl Hdf5Writer {
         let dataspace = DataspaceMessage::extent(dims, max_dims)?;
         let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
-        let total_elements: u64 = if dims.is_empty() {
-            1
-        } else {
-            dims.iter().product()
-        };
-        let data_size = total_elements * datatype.element_size() as u64;
+        let data_size = byte_len(dims, datatype.element_size() as u64, "dataset")?;
 
         let mut heap = LocalHeapImage::with_empty_string();
         let mut entries = Vec::with_capacity(files.len());
@@ -11361,12 +11369,7 @@ impl Hdf5Writer {
         datatype: DatatypeMessage,
         dims: &[u64],
     ) -> IoResult<usize> {
-        let total_elements: u64 = if dims.is_empty() {
-            1
-        } else {
-            dims.iter().product()
-        };
-        let data_size = total_elements * datatype.element_size() as u64;
+        let data_size = byte_len(dims, datatype.element_size() as u64, "dataset")?;
         if data_size > MAX_COMPACT_DATA as u64 {
             return Err(crate::io::IoError::InvalidState(format!(
                 "compact dataset '{name}' needs {data_size} bytes, above the \
@@ -11488,9 +11491,9 @@ impl Hdf5Writer {
         let dataspace = DataspaceMessage::extent(dims, Some(max_dims))?;
         let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
-        validate_chunk_geometry(dims, max_dims, chunk_dims)?;
+        let chunk_bytes =
+            validate_chunk_geometry(dims, max_dims, chunk_dims, datatype.element_size() as u64)?;
         ensure_at_most_one_unlimited(max_dims)?;
-        let chunk_bytes = chunk_dims.iter().product::<u64>() * datatype.element_size() as u64;
         let layout_version = self.chunk_layout_version(false, chunk_bytes);
         let earray_params = EarrayParams::default_params();
         let ndblk_addrs = compute_ndblk_addrs(earray_params.sup_blk_min_data_ptrs)?;
@@ -13806,7 +13809,13 @@ impl Hdf5Writer {
         let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
         let num_strings = strings.len() as u64;
-        validate_chunk_geometry(&[num_strings], &[num_strings], &[chunk_size as u64])?;
+        let element_size = datatype.element_size_ctx(&self.ctx) as u64;
+        let chunk_bytes = validate_chunk_geometry(
+            &[num_strings],
+            &[num_strings],
+            &[chunk_size as u64],
+            element_size,
+        )?;
 
         // Store the strings as heap objects; the geometry validation above
         // must precede this so a refused call allocates nothing.
@@ -13828,9 +13837,7 @@ impl Hdf5Writer {
         }
 
         // Set up chunked compressed layout
-        let element_size = datatype.element_size_ctx(&self.ctx) as u64;
         let chunk_dims: Vec<u64> = vec![chunk_size as u64];
-        let chunk_bytes = chunk_size as u64 * element_size;
         let layout_version = self.chunk_layout_version(true, chunk_bytes);
         let chunk_size_len = self.chunk_size_len_for(layout_version, chunk_bytes);
 
@@ -15424,7 +15431,8 @@ impl Hdf5Writer {
         let dataspace = DataspaceMessage::extent(dims, Some(max_dims))?;
         let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
-        validate_chunk_geometry(dims, max_dims, chunk_dims)?;
+        let chunk_bytes =
+            validate_chunk_geometry(dims, max_dims, chunk_dims, datatype.element_size() as u64)?;
         if max_dims.contains(&u64::MAX) {
             return Err(crate::io::IoError::InvalidState(
                 "a fixed-array index requires a fixed maximum shape (no unlimited dimension)"
@@ -15438,7 +15446,6 @@ impl Hdf5Writer {
             })?;
         }
 
-        let chunk_bytes: u64 = chunk_dims.iter().product::<u64>() * datatype.element_size() as u64;
         let layout_version = self.chunk_layout_version(pipeline.is_some(), chunk_bytes);
 
         // Create the FA header. For a filtered FA, chunk_size_len is sized
@@ -15556,14 +15563,14 @@ impl Hdf5Writer {
         let dataspace = DataspaceMessage::extent(dims, None)?;
         let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
-        validate_chunk_geometry(dims, dims, chunk_dims)?;
+        let chunk_bytes =
+            validate_chunk_geometry(dims, dims, chunk_dims, datatype.element_size() as u64)?;
         let mut num_chunks: u64 = 1;
         for g in crate::io::chunk_grid::index_grid(dims, None, chunk_dims)? {
             num_chunks = num_chunks.checked_mul(g).ok_or_else(|| {
                 crate::io::IoError::InvalidState("chunk count overflows u64".into())
             })?;
         }
-        let chunk_bytes: u64 = chunk_dims.iter().product::<u64>() * datatype.element_size() as u64;
         let data_size = num_chunks.checked_mul(chunk_bytes).ok_or_else(|| {
             crate::io::IoError::InvalidState("implicit chunk storage overflows u64".into())
         })?;
@@ -15650,8 +15657,8 @@ impl Hdf5Writer {
         let dataspace = DataspaceMessage::extent(dims, None)?;
         let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
-        validate_chunk_geometry(dims, dims, chunk_dims)?;
-        let data_size = chunk_dims.iter().product::<u64>() * datatype.element_size() as u64;
+        let data_size =
+            validate_chunk_geometry(dims, dims, chunk_dims, datatype.element_size() as u64)?;
         let layout_version = self.chunk_layout_version(false, data_size);
 
         let data_addr = if early_alloc {
@@ -15740,8 +15747,8 @@ impl Hdf5Writer {
         let dataspace = DataspaceMessage::extent(dims, None)?;
         let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
-        validate_chunk_geometry(dims, dims, chunk_dims)?;
-        let data_size = chunk_dims.iter().product::<u64>() * datatype.element_size() as u64;
+        let data_size =
+            validate_chunk_geometry(dims, dims, chunk_dims, datatype.element_size() as u64)?;
         let layout_version = self.chunk_layout_version(true, data_size);
 
         let idx = self.push_dataset(
@@ -15816,8 +15823,8 @@ impl Hdf5Writer {
         let dataspace = DataspaceMessage::extent(dims, Some(max_dims))?;
         let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
-        validate_chunk_geometry(dims, max_dims, chunk_dims)?;
-        let chunk_bytes: u64 = chunk_dims.iter().product::<u64>() * datatype.element_size() as u64;
+        let chunk_bytes =
+            validate_chunk_geometry(dims, max_dims, chunk_dims, datatype.element_size() as u64)?;
         if chunk_bytes > u32::MAX as u64 {
             return Err(crate::io::IoError::InvalidState(format!(
                 "a {chunk_bytes}-byte chunk does not fit the 32-bit size field of a \
@@ -15935,9 +15942,9 @@ impl Hdf5Writer {
         let dataspace = DataspaceMessage::extent(dims, Some(max_dims))?;
         let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
-        validate_chunk_geometry(dims, max_dims, chunk_dims)?;
+        let chunk_bytes =
+            validate_chunk_geometry(dims, max_dims, chunk_dims, datatype.element_size() as u64)?;
         let ndims = dims.len();
-        let chunk_bytes: u64 = chunk_dims.iter().product::<u64>() * datatype.element_size() as u64;
         let layout_version = self.chunk_layout_version(pipeline.is_some(), chunk_bytes);
 
         // The filtered record's size field is as wide as libhdf5 will
@@ -16040,10 +16047,9 @@ impl Hdf5Writer {
         let dataspace = DataspaceMessage::extent(dims, Some(max_dims))?;
         let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
-        validate_chunk_geometry(dims, max_dims, chunk_dims)?;
-        ensure_at_most_one_unlimited(max_dims)?;
         let element_size = datatype.element_size() as u64;
-        let chunk_bytes: u64 = chunk_dims.iter().product::<u64>() * element_size;
+        let chunk_bytes = validate_chunk_geometry(dims, max_dims, chunk_dims, element_size)?;
+        ensure_at_most_one_unlimited(max_dims)?;
         let layout_version = self.chunk_layout_version(true, chunk_bytes);
         let chunk_size_len = self.chunk_size_len_for(layout_version, chunk_bytes);
 

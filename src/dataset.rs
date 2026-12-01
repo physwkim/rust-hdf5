@@ -1099,7 +1099,8 @@ impl<T: H5Type> DatasetBuilder<T> {
             // of `H5O_layout_ver_bounds`; the chunk's byte count is the one
             // input from here, a chunk over 4 GiB being the one thing that
             // forces the newer message whatever the bound says.
-            let chunk_bytes = chunk_u64.iter().product::<u64>() * element_size as u64;
+            let chunk_bytes =
+                crate::io::writer::byte_len(&chunk_u64, element_size as u64, "chunk")?;
             let v110_indexing = match &*borrow_inner(&self.file_inner) {
                 H5FileInner::Writer(writer) => writer.uses_v110_chunk_indexing(chunk_bytes),
                 // Neither can create a dataset at all; the creator below
