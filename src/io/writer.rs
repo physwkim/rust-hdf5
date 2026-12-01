@@ -8648,15 +8648,18 @@ impl Hdf5Writer {
                 .iter()
                 .fold(1u64, |a, &d| a.saturating_mul(d))
         };
-        // Refused here as well as at fixup time, so a dataset whose storage
-        // cannot hold stamped elements is reported at the call that chose it.
-        self.local_element_block(index, "object references")?;
         let end = start.saturating_add(paths.len() as u64);
         if end > elements {
             return Err(crate::io::IoError::InvalidState(format!(
                 "elements {start}..{end} are outside the dataset's {elements}"
             )));
         }
+        if paths.is_empty() {
+            return Ok(());
+        }
+        // Refused here as well as at fixup time, so a dataset whose storage
+        // cannot hold stamped elements is reported at the call that chose it.
+        self.local_element_block(index, "object references")?;
         // Resolve now as well as at fixup time, so a path that names nothing
         // is reported at the call that got it wrong.
         for path in paths {
@@ -9127,13 +9130,16 @@ impl Hdf5Writer {
                 .iter()
                 .fold(1u64, |a, &d| a.saturating_mul(d))
         };
-        let data_addr = self.local_element_block(index, "region references")?;
         let end = start.saturating_add(targets.len() as u64);
         if end > elements {
             return Err(crate::io::IoError::InvalidState(format!(
                 "elements {start}..{end} are outside the dataset's {elements}"
             )));
         }
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let data_addr = self.local_element_block(index, "region references")?;
 
         // Build every heap object before inserting any: a path that names no
         // dataset, or a selection its extent does not admit, is reported at the
@@ -9209,13 +9215,16 @@ impl Hdf5Writer {
                 }
             }
         };
-        let data_addr = self.local_element_block(index, "references")?;
         let end = start.saturating_add(targets.len() as u64);
         if end > elements {
             return Err(crate::io::IoError::InvalidState(format!(
                 "elements {start}..{end} are outside the dataset's {elements}"
             )));
         }
+        if targets.is_empty() {
+            return Ok(());
+        }
+        let data_addr = self.local_element_block(index, "references")?;
 
         // Build every blob before inserting any, so a path that names nothing,
         // a selection an extent does not admit or an attribute that does not

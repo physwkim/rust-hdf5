@@ -87,3 +87,42 @@ fn a_zero_extent_dataset_is_created() {
     drop(f);
     std::fs::remove_file(&p).ok();
 }
+
+#[test]
+fn an_empty_reference_batch_into_a_zero_extent_writes_nothing() {
+    let p = temp("refs");
+    let f = H5File::create(&p).unwrap();
+    f.new_dataset::<u8>().shape([1usize]).create("t").unwrap();
+    let obj = f
+        .new_dataset::<u64>()
+        .object_references()
+        .shape([0usize])
+        .create("obj")
+        .unwrap();
+    let region = f
+        .new_dataset::<u64>()
+        .region_references()
+        .shape([0usize])
+        .create("region")
+        .unwrap();
+    let std = f
+        .new_dataset::<u64>()
+        .std_region_references()
+        .shape([0usize])
+        .create("std")
+        .unwrap();
+    obj.write_object_references(&[]).unwrap();
+    region.write_region_references(&[]).unwrap();
+    std.write_std_region_references(&[]).unwrap();
+    std.write_attribute_references(&[]).unwrap();
+    let err = obj.write_object_references(&["/t"]).unwrap_err();
+    assert!(err.to_string().contains("outside the dataset's 0"), "{err}");
+    drop((obj, region, std));
+    f.close().unwrap();
+    let f = H5File::open(&p).unwrap();
+    for name in ["obj", "region", "std"] {
+        assert_eq!(f.dataset(name).unwrap().shape(), [0], "{name}");
+    }
+    drop(f);
+    std::fs::remove_file(&p).ok();
+}
