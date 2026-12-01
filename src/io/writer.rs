@@ -9584,8 +9584,12 @@ impl Hdf5Writer {
                 .find(|m| m.msg_type == msg_type)
                 .map(|m| envelope + m.data.len())
         };
-        let Some(link_info) = sized(MSG_LINK_INFO) else {
+        let Some(linfo) = header.messages.iter().find(|m| m.msg_type == MSG_LINK_INFO) else {
             return usize::MAX;
+        };
+        let corder = match LinkInfoMessage::decode(&linfo.data, &self.ctx) {
+            Ok((info, _)) if info.creation_order().is_tracked() => 8,
+            _ => 0,
         };
         let ginfo = header
             .messages
@@ -9598,9 +9602,15 @@ impl Hdf5Writer {
         let (max_compact, _) = ginfo.phase_change();
         // One estimated hard link, sized as libhdf5 sizes it: an empty name
         // (so a one-byte length field) plus `est_name_len` extra bytes.
-        let link = envelope + 1 + 1 + 1 + usize::from(est_name_len) + self.ctx.sizeof_addr as usize;
+        let link = envelope
+            + 1
+            + 1
+            + corder
+            + 1
+            + usize::from(est_name_len)
+            + self.ctx.sizeof_addr as usize;
         let links = usize::from(est_entries) * link;
-        let mut capacity = link_info + sized(MSG_GROUP_INFO).unwrap_or(0);
+        let mut capacity = envelope + linfo.data.len() + sized(MSG_GROUP_INFO).unwrap_or(0);
         if est_entries <= max_compact && links <= MAX_MESSAGE_SIZE {
             capacity += links;
         }

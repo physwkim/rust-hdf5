@@ -167,6 +167,33 @@ fn a_header_that_fits_its_estimate_stays_one_chunk() {
     cleanup(&path);
 }
 
+/// A group that tracks link creation order estimates each link with its
+/// 8-byte creation order field (`H5G__obj_create_real` sizes the estimate
+/// link with `corder_valid` set), so the links it was sized for still fit
+/// chunk 0, as they do in libhdf5.
+#[test]
+fn a_tracked_group_holding_its_estimated_links_stays_one_chunk() {
+    let path = unique_tmp("tracked_fits");
+    {
+        let file = H5File::options().track_order(true).create(&path).unwrap();
+        for i in 0..4 {
+            file.root_group().create_group(&format!("c{i}")).unwrap();
+        }
+        file.close().unwrap();
+    }
+    let (header, chunks) = root_chunks(&path);
+    assert!(chunks.is_empty(), "{:?}", chunks);
+    assert_eq!(
+        header
+            .messages
+            .iter()
+            .filter(|m| m.msg_type == 0x06)
+            .count(),
+        4
+    );
+    cleanup(&path);
+}
+
 /// A fresh header's chunk-0 size field is as narrow as its area allows, as
 /// `H5O_apply_ohdr` (H5Oint.c) sizes it: one byte for the root group of an
 /// otherwise empty file, two for a dataset whose 300-byte attribute pushes
