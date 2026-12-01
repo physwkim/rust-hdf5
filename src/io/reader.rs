@@ -1954,14 +1954,24 @@ where
 /// — so any region a chunked read leaves untouched reads back as the fill
 /// value rather than stale bytes.
 fn fill_tiled_into(out: &mut [u8], fill_value: Option<&[u8]>) {
-    out.fill(0);
-    if let Some(fv) = fill_value {
-        if !fv.is_empty() && !out.is_empty() {
-            for slot in out.chunks_mut(fv.len()) {
-                let n = slot.len().min(fv.len());
-                slot[..n].copy_from_slice(&fv[..n]);
-            }
-        }
+    const TILE: usize = 1 << 16;
+    let fv = match fill_value {
+        Some(fv) if fv.iter().any(|&b| b != 0) => fv,
+        _ => return out.fill(0),
+    };
+    let len = out.len();
+    let mut done = len.min(fv.len());
+    out[..done].copy_from_slice(&fv[..done]);
+    while done < len && done < TILE {
+        let n = done.min(len - done);
+        out.copy_within(..n, done);
+        done += n;
+    }
+    let tile = done;
+    while done < len {
+        let n = tile.min(len - done);
+        out.copy_within(..n, done);
+        done += n;
     }
 }
 
@@ -7603,6 +7613,36 @@ impl BlockReader for HandleBlockReader<'_> {
 mod tests {
     use super::*;
     use std::io::Write;
+
+    #[test]
+    fn a_tiled_fill_repeats_the_fill_value_and_truncates_the_last_copy() {
+        for fv_len in [1, 3, 4, 12, 70_000] {
+            let fv: Vec<u8> = (0..fv_len).map(|i| (i % 251 + 1) as u8).collect();
+            for len in [
+                0,
+                1,
+                2,
+                fv_len - 1,
+                fv_len,
+                fv_len + 1,
+                65_535,
+                65_536,
+                300_007,
+            ] {
+                let mut out = vec![0xAA; len];
+                fill_tiled_into(&mut out, Some(&fv));
+                assert!(
+                    out.iter().enumerate().all(|(i, &b)| b == fv[i % fv_len]),
+                    "fill value of {fv_len} bytes into {len}"
+                );
+            }
+        }
+        for fv in [None, Some(&[][..]), Some(&[0u8, 0, 0, 0][..])] {
+            let mut out = vec![0xAA; 1000];
+            fill_tiled_into(&mut out, fv);
+            assert!(out.iter().all(|&b| b == 0), "{fv:?}");
+        }
+    }
 
     /// Per-call unique temp path. PID + atomic counter avoids
     /// path collisions across concurrent cargo invocations and
