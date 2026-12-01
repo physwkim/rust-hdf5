@@ -5938,7 +5938,6 @@ impl Hdf5Reader {
                 )?;
             }
             DataLayoutMessage::Virtual { .. } => {
-                fill_tiled_into(out, fill_value.as_deref());
                 let dims = &info.dataspace.dims;
                 let sel = SliceRead {
                     origin: self,
@@ -6409,9 +6408,9 @@ impl Hdf5Reader {
     /// (`H5D__virtual_read`, H5Dvirtual.c), each in the stored image of the
     /// virtual dataset's datatype ([`read_source_box_into`](Self::read_source_box_into)), the
     /// image every other layout's read leaves before the wrappers convert
-    /// it once. `out` must already be pre-filled with the tiled fill
-    /// value — every element no mapping covers is left exactly as the
-    /// caller filled it. Mappings apply in list order, so a later mapping's
+    /// it once. The elements no read mapping places, and only those, are set
+    /// to the fill value afterwards (H5Dvirtual.c:3430-3460). Mappings apply
+    /// in list order, so a later mapping's
     /// bytes win over an earlier one's on overlap, exactly like the C
     /// reader; an unlimited or printf mapping has already been replaced by
     /// the concrete mappings its open-time resolution made it
@@ -6462,9 +6461,9 @@ impl Hdf5Reader {
         let dims = view.dims(info);
         let datatype = &info.datatype;
         let element_size = datatype.element_size() as u64;
+        let fill_value = info.fill_value.as_deref();
         let Some(list) = &info.virtual_mappings else {
-            // No mapping list written yet: every element is unmapped, and
-            // `out` is already the fill value the caller pre-filled it with.
+            fill_tiled_into(out, fill_value);
             return Ok(());
         };
         // Every unlimited mapping is replaced by the concrete one its
@@ -6485,6 +6484,7 @@ impl Hdf5Reader {
         // Consecutive mappings mostly name one file, and finding it is a
         // lock, a cache probe and a handle lookup per mapping.
         let mut last_file: Option<(&str, Option<&Hdf5Reader>)> = None;
+        let mut covered = Vec::new();
         for i in plan.meeting(starts, counts) {
             let mapping = &plan.mappings[i];
             let virtual_sel = plan.virtual_selection(i).map_err(|e| {
@@ -6552,6 +6552,17 @@ impl Hdf5Reader {
                 element_size,
                 out,
             )?;
+            covered.extend(placements.iter().map(|p| (p.to, p.len)));
+        }
+        covered.sort_unstable();
+        let total = counts.iter().product::<u64>();
+        let mut at = 0;
+        for (to, len) in covered.into_iter().chain([(total, 0)]) {
+            if to > at {
+                let bytes = (at * element_size) as usize..(to * element_size) as usize;
+                fill_tiled_into(&mut out[bytes], fill_value);
+            }
+            at = at.max(to + len);
         }
         Ok(())
     }
@@ -7142,7 +7153,6 @@ impl Hdf5Reader {
                 )?;
             }
             DataLayoutMessage::Virtual { .. } => {
-                fill_tiled_into(out, fill_value);
                 self.read_virtual_into(pos, sel, out)?;
             }
         }
