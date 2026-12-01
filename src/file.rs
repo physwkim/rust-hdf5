@@ -752,16 +752,17 @@ impl H5File {
         }
     }
 
-    /// This file's on-disk superblock format version (0-3) — libhdf5's
+    /// This file's superblock format version (0-3) — libhdf5's
     /// `H5F_get_info2`'s `super_version`, read from the file's own header
-    /// rather than derived from any bound a caller asked for.
+    /// rather than derived from any bound a caller asked for. A handle open
+    /// for writing reports the version its close writes, which a v1.10 chunk
+    /// index created this session can raise in a file that named no bound.
     pub fn superblock_version(&self) -> Result<u8> {
         let inner = borrow_inner(&self.inner);
         match &*inner {
             H5FileInner::Reader(reader) => Ok(reader.superblock_version()),
-            _ => Err(Hdf5Error::InvalidState(
-                "superblock_version is only available in read mode".into(),
-            )),
+            H5FileInner::Writer(writer) => Ok(writer.superblock_version_for(0)),
+            H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".into())),
         }
     }
 

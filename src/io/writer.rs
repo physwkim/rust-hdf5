@@ -18550,7 +18550,7 @@ impl Hdf5Writer {
     /// the version it finds and never recomputes one, so the version written
     /// back is the version read, whatever this session appends — see
     /// [`SuperblockVersion`].
-    fn superblock_version_for(&self, flags: u8) -> u8 {
+    pub(crate) fn superblock_version_for(&self, flags: u8) -> u8 {
         let chosen = match self.superblock_version {
             SuperblockVersion::Existing(version) => return version,
             SuperblockVersion::Chosen(version) => version,
