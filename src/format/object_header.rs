@@ -245,7 +245,9 @@ impl ObjectHeader {
 
     /// The messages libhdf5 reads: every link, attribute, NIL and
     /// continuation message, and of every other type only the first, which is
-    /// where `H5O_msg_read_oh` stops. A later copy is never decoded.
+    /// where `H5O_msg_read_oh` stops. A later copy is never decoded, but for
+    /// the reference count, whose last copy loading keeps
+    /// ([`stored_link_count`](crate::io::object_header_io::stored_link_count)).
     pub(crate) fn read_messages(&self) -> impl Iterator<Item = &ObjectHeaderMessage> {
         self.read_positions().map(|i| &self.messages[i])
     }

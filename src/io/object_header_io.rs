@@ -349,7 +349,8 @@ pub(crate) fn read_stored_header(
 
 /// The hard link count `header`, read at `addr`, records: the version-1
 /// prefix field, or a version-2 header's Object Reference Count message,
-/// which `H5O__link_oh` writes only for a count above one.
+/// which `H5O__link_oh` writes only for a count above one. Loading the header
+/// decodes every such message and keeps the last (`H5O__chunk_deserialize`).
 pub(crate) fn stored_link_count(
     handle: &FileHandle,
     header: &ObjectHeader,
@@ -360,13 +361,13 @@ pub(crate) fn stored_link_count(
     use crate::format::ObjectFormat;
     let prefix = handle.read_at(addr, 8)?;
     Ok(if prefix[..4] == OHDR_SIGNATURE {
-        let nlink = match header
+        let mut nlink = 1;
+        for m in header
             .messages
             .iter()
-            .find(|m| m.msg_type == MSG_OBJ_REF_COUNT)
+            .filter(|m| m.msg_type == MSG_OBJ_REF_COUNT)
         {
-            None => 1,
-            Some(m) => match m.data.get(..5) {
+            nlink = match m.data.get(..5) {
                 Some(&[0, a, b, c, d]) => u32::from_le_bytes([a, b, c, d]),
                 _ => {
                     return Err(FormatError::InvalidData(format!(
@@ -375,8 +376,8 @@ pub(crate) fn stored_link_count(
                     ))
                     .into())
                 }
-            },
-        };
+            };
+        }
         (ObjectFormat::Modern, nlink)
     } else {
         let nlink = u32::from_le_bytes([prefix[4], prefix[5], prefix[6], prefix[7]]);

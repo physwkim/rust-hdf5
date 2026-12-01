@@ -457,3 +457,93 @@ fn a_later_shared_copy_keeps_its_object_by_its_bytes() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Put one message into the first NIL message of the version-2 header at
+/// `addr` (chunk 0 only) that has room, and refresh the chunk's checksum.
+fn splice_v2(bytes: &mut [u8], addr: usize, msg_type: u8, flags: u8, body: &[u8]) {
+    assert_eq!(&bytes[addr..addr + 4], b"OHDR");
+    let hflags = bytes[addr + 5];
+    let mut p = addr + 6;
+    if hflags & 0x20 != 0 {
+        p += 16;
+    }
+    if hflags & 0x10 != 0 {
+        p += 4;
+    }
+    let width = 1usize << (hflags & 3);
+    let size = (0..width).fold(0usize, |n, i| n | (usize::from(bytes[p + i]) << (8 * i)));
+    p += width;
+    let end = p + size;
+    let hs = if hflags & 0x04 != 0 { 6 } else { 4 };
+    let need = hs + body.len();
+    while p + hs <= end {
+        let sz = usize::from(u16::from_le_bytes([bytes[p + 1], bytes[p + 2]]));
+        let rest = sz.wrapping_sub(body.len());
+        if bytes[p] == 0 && sz >= body.len() && (rest == 0 || rest >= hs) {
+            bytes[p] = msg_type;
+            bytes[p + 1..p + 3].copy_from_slice(&(body.len() as u16).to_le_bytes());
+            bytes[p + 3] = flags;
+            bytes[p + hs..p + need].copy_from_slice(body);
+            if rest > 0 {
+                let nil = p + need;
+                bytes[nil..nil + hs].fill(0);
+                bytes[nil + 1..nil + 3].copy_from_slice(&((rest - hs) as u16).to_le_bytes());
+                bytes[nil + hs..p + hs + sz].fill(0);
+            }
+            let sum = rust_hdf5::format::checksum::checksum_metadata(&bytes[addr..end]);
+            bytes[end..end + 4].copy_from_slice(&sum.to_le_bytes());
+            return;
+        }
+        p += hs + sz;
+    }
+    panic!("no NIL message with room");
+}
+
+/// libhdf5 decodes every reference count message as it loads a header and
+/// keeps the last; a rewrite keeps the count that one records.
+#[test]
+fn a_rewrite_keeps_the_last_reference_count() {
+    let Some(interp) = python() else { return };
+    let dir = tmp_dir("refcount");
+    let path = dir.join("refcount.h5");
+    let addr: usize = py(
+        interp,
+        &format!(
+            "with h5py.File(r'{p}', 'w', libver='latest') as f:\n\
+             \x20   f.create_dataset('d', data=[1, 2, 3, 4], dtype='<i4')\n\
+             \x20   f['d2'] = f['d']\n\
+             \x20   print(h5py.h5o.get_info(f['d'].id).addr)",
+            p = path.display()
+        ),
+    )
+    .parse()
+    .unwrap();
+    let mut bytes = std::fs::read(&path).unwrap();
+    splice_v2(&mut bytes, addr, 0x16, 0, &[0, 5, 0, 0, 0]);
+    std::fs::write(&path, &bytes).unwrap();
+    let rc = || {
+        py(
+            interp,
+            &format!(
+                "with h5py.File(r'{}', 'r') as f:\n\
+                 \x20   print(h5py.h5o.get_info(f['d'].id).rc, f['d2'][...].tolist())",
+                path.display()
+            ),
+        )
+    };
+    assert_eq!(rc(), "5 [1, 2, 3, 4]");
+    {
+        let file = H5File::open_rw(&path).unwrap();
+        let a = file
+            .dataset("d")
+            .unwrap()
+            .new_attr::<u8>()
+            .shape(())
+            .create("a")
+            .unwrap();
+        a.write_numeric(&7u8).unwrap();
+        file.close().unwrap();
+    }
+    assert_eq!(rc(), "5 [1, 2, 3, 4]");
+    std::fs::remove_dir_all(&dir).ok();
+}
