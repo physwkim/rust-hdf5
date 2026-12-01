@@ -773,7 +773,7 @@ impl H5File {
     /// pointer kind beneath a shared one — the only place a file says whether
     /// a message body is the message or a reference to one held elsewhere.
     /// Read mode only.
-    pub fn object_message_storage(&self, path: &str) -> Result<Vec<(u8, MessageStorage)>> {
+    pub fn object_message_storage(&self, path: &str) -> Result<Vec<(u16, MessageStorage)>> {
         let mut inner = borrow_inner_mut(&self.inner);
         match &mut *inner {
             H5FileInner::Reader(reader) => Ok(reader.object_message_storage(path)?),
@@ -791,7 +791,7 @@ impl H5File {
     /// (`H5O__debug_real`, H5Odbg.c:409-455): which messages the library may
     /// cache as never-changing, which it refuses to move to the shared-message
     /// heap, and which are already there. Read mode only.
-    pub fn object_message_flags(&self, path: &str) -> Result<Vec<(u8, u8)>> {
+    pub fn object_message_flags(&self, path: &str) -> Result<Vec<(u16, u8)>> {
         let mut inner = borrow_inner_mut(&self.inner);
         match &mut *inner {
             H5FileInner::Reader(reader) => Ok(reader.object_message_flags(path)?),

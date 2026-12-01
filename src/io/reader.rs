@@ -956,7 +956,7 @@ enum ObjectKind {
 /// other is how `named_datatype_names` came to answer differently in the two
 /// modes for the same file.
 pub(crate) fn header_is_committed_datatype(header: &ObjectHeader) -> bool {
-    let present = |t: u8| header.messages.iter().any(|m| m.msg_type == t);
+    let present = |t: u16| header.messages.iter().any(|m| m.msg_type == t);
     let is_group = present(MSG_LINK)
         || present(MSG_LINK_INFO)
         || present(MSG_SYMBOL_TABLE)
@@ -4430,7 +4430,7 @@ impl Hdf5Reader {
         addr: u64,
     ) -> ObjectKind {
         let ctx = &meta.ctx;
-        let present = |t: u8| header.messages.iter().any(|m| m.msg_type == t);
+        let present = |t: u16| header.messages.iter().any(|m| m.msg_type == t);
         let is_group = present(MSG_LINK)
             || present(MSG_LINK_INFO)
             || present(MSG_SYMBOL_TABLE)
@@ -5722,7 +5722,7 @@ impl Hdf5Reader {
     /// header chain: every other read path resolves shared pointers into
     /// bodies and clears the flag on the way through, which is exactly the
     /// evidence wanted here.
-    pub fn object_message_storage(&mut self, path: &str) -> IoResult<Vec<(u8, MessageStorage)>> {
+    pub fn object_message_storage(&mut self, path: &str) -> IoResult<Vec<(u16, MessageStorage)>> {
         let addr = self.object_header_address(path)?;
         crate::io::object_header_io::read_header_message_storage(&mut self.handle, &self.meta, addr)
     }
@@ -5735,7 +5735,7 @@ impl Hdf5Reader {
     /// (`H5O__debug_real`, H5Odbg.c:409-455). It says which messages the
     /// library may cache as never-changing and which it refuses to share, and
     /// nothing else in the file records either.
-    pub fn object_message_flags(&mut self, path: &str) -> IoResult<Vec<(u8, u8)>> {
+    pub fn object_message_flags(&mut self, path: &str) -> IoResult<Vec<(u16, u8)>> {
         let addr = self.object_header_address(path)?;
         crate::io::object_header_io::read_header_message_flags(&mut self.handle, &self.meta, addr)
     }
@@ -9048,7 +9048,7 @@ mod tests {
             .map_err(|e| e.to_string())
     }
 
-    fn msg(msg_type: u8, data: Vec<u8>) -> crate::format::object_header::ObjectHeaderMessage {
+    fn msg(msg_type: u16, data: Vec<u8>) -> crate::format::object_header::ObjectHeaderMessage {
         crate::format::object_header::ObjectHeaderMessage {
             msg_type,
             flags: 0,

@@ -1973,7 +1973,7 @@ fn now_seconds() -> u32 {
 fn carried_messages(
     header: &ObjectHeader,
     format: ObjectFormat,
-    rebuilt: &[u8],
+    rebuilt: &[u16],
 ) -> Result<Vec<ObjectHeaderMessage>, String> {
     use crate::format::messages::{
         MSG_ATTRIBUTE, MSG_ATTR_INFO, MSG_MOD_TIME, MSG_MOD_TIME_OLD, MSG_NULL,
@@ -2016,7 +2016,7 @@ fn superseded_dense(
     header: &crate::format::object_header::ObjectHeader,
     ctx: &FormatContext,
 ) -> (Option<AttributeInfoMessage>, Option<LinkInfoMessage>) {
-    let decode = |msg_type: u8| {
+    let decode = |msg_type: u16| {
         header
             .messages
             .iter()
@@ -4976,7 +4976,7 @@ enum SohmPhase {
     /// reference count one higher than the pointers that reach it.
     Resolve {
         /// Heap ID per body, from the table this finalize laid out.
-        ids: HashMap<(u8, Vec<u8>), [u8; SOHM_HEAP_ID_LEN]>,
+        ids: HashMap<(u16, Vec<u8>), [u8; SOHM_HEAP_ID_LEN]>,
         /// The first copies this pass has already handed out; see
         /// [`FirstCopies`].
         first: FirstCopies,
@@ -4996,7 +4996,7 @@ enum SohmPhase {
 /// cannot leave a stale decision behind for the next one. A divergence would
 /// make a header wider than the block reserved for it, which
 /// [`check_header_size`] refuses rather than writing.
-type FirstCopies = std::collections::HashSet<(u8, Vec<u8>)>;
+type FirstCopies = std::collections::HashSet<(u16, Vec<u8>)>;
 
 /// The object header a message is being written into — `H5SM_try_share`'s
 /// `open_oh` argument, which is what decides whether a first copy has a header
@@ -5031,7 +5031,7 @@ impl SohmState {
     /// covers the class, and then only if the message reaches that index's
     /// minimum. A message too small for its index is not offered to another —
     /// `H5SM__get_index` picks by type alone and the size check comes after.
-    fn index_for(&self, msg_type: u8, body_len: usize) -> Option<usize> {
+    fn index_for(&self, msg_type: u16, body_len: usize) -> Option<usize> {
         let flag = type_flag(msg_type)?;
         let (at, spec) = self
             .indexes
@@ -5054,7 +5054,7 @@ impl SohmState {
 
 /// What decides whether two offers are the same shared message: the class,
 /// the bytes, and the messages the bytes will end up pointing at.
-type CollectedKey = (u8, Vec<u8>, Vec<NestedShare>);
+type CollectedKey = (u16, Vec<u8>, Vec<NestedShare>);
 
 /// The shareable message bodies of one collect pass, in first-seen order.
 struct SohmCollector {
@@ -5090,7 +5090,7 @@ impl SohmCollector {
     fn record(
         &mut self,
         index: usize,
-        msg_type: u8,
+        msg_type: u16,
         body: &[u8],
         nested: &[NestedShare],
         ohdr: Option<u64>,
@@ -5127,7 +5127,7 @@ impl SohmCollector {
     /// then calling `H5O__attr_delete` — which decrements exactly the
     /// datatype and dataspace (H5Oattr.c:568-585) — whenever the attribute it
     /// built was not the first copy (H5Oattribute.c:331-366).
-    fn release(&mut self, msg_type: u8, body: &[u8]) {
+    fn release(&mut self, msg_type: u16, body: &[u8]) {
         if let Some(&(at, pos)) = self.seen.get(&(msg_type, body.to_vec(), Vec::new())) {
             let count = &mut self.messages[at][pos].ref_count;
             *count = count.saturating_sub(1);
@@ -9805,7 +9805,7 @@ impl Hdf5Writer {
             return usize::MAX;
         }
         let envelope = header.message_envelope_size();
-        let sized = |msg_type: u8| {
+        let sized = |msg_type: u16| {
             header
                 .messages
                 .iter()
@@ -11423,7 +11423,7 @@ impl Hdf5Writer {
     /// (H5Ofill.c:106 and :130) and the filter pipeline (H5Opline.c:65). The
     /// attribute class does not, which is why an attribute reaches the heap on
     /// its first use.
-    const fn shares_in_ohdr(msg_type: u8) -> bool {
+    const fn shares_in_ohdr(msg_type: u16) -> bool {
         matches!(
             msg_type,
             MSG_DATASPACE
@@ -11452,7 +11452,7 @@ impl Hdf5Writer {
     fn share_message(
         &self,
         owner: ShareOwner,
-        msg_type: u8,
+        msg_type: u16,
         flags: u8,
         body: Vec<u8>,
     ) -> (u8, Vec<u8>) {
@@ -11469,7 +11469,7 @@ impl Hdf5Writer {
     fn share_nesting_message(
         &self,
         owner: ShareOwner,
-        msg_type: u8,
+        msg_type: u16,
         flags: u8,
         body: Vec<u8>,
         nested: Vec<NestedShare>,
@@ -24344,7 +24344,7 @@ mod tests {
         let touched = |format, times, force| {
             let mut header = ObjectHeader::new();
             touch_oh(&mut header, format, times, force);
-            let types: Vec<u8> = header.messages.iter().map(|m| m.msg_type).collect();
+            let types: Vec<u16> = header.messages.iter().map(|m| m.msg_type).collect();
             (types, header.times.is_some())
         };
         use HeaderTimes::{Message, Tracked, Untracked};

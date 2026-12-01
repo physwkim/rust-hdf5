@@ -3,8 +3,8 @@
 
 use rust_hdf5::H5File;
 
-const MSG_MOD_TIME_OLD: u8 = 0x0E;
-const MSG_MOD_TIME: u8 = 0x12;
+const MSG_MOD_TIME_OLD: u16 = 0x0E;
+const MSG_MOD_TIME: u16 = 0x12;
 
 fn fixture(name: &str) -> std::path::PathBuf {
     std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -21,7 +21,7 @@ fn work_copy(name: &str) -> std::path::PathBuf {
     path
 }
 
-fn time_messages(f: &H5File, path: &str) -> Vec<u8> {
+fn time_messages(f: &H5File, path: &str) -> Vec<u16> {
     f.object_message_flags(path)
         .unwrap()
         .into_iter()

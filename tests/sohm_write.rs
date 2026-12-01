@@ -243,7 +243,7 @@ fn census(path: &PathBuf) -> Vec<(Role, u32)> {
 fn target(
     ctx: &FormatContext,
     field: &[u8],
-    msg_type: u8,
+    msg_type: u16,
     table: &SohmMasterTable,
     records: &[(usize, [u8; SOHM_HEAP_ID_LEN], u32, Vec<u8>)],
 ) -> (Vec<u8>, u32) {
@@ -315,7 +315,7 @@ fn attribute_role(
     // A shared field is a pointer to the record holding the message; a
     // literal one is the message. Either way the bytes decode the same, and
     // only a shared one carries a reference count of its own.
-    let field = |range: std::ops::Range<usize>, msg_type: u8, mask: u8| {
+    let field = |range: std::ops::Range<usize>, msg_type: u16, mask: u8| {
         if flags & mask != 0 {
             target(ctx, &body[range], msg_type, table, records)
         } else {
@@ -413,7 +413,11 @@ fn a_body_only_one_object_uses_stays_in_its_header() {
     assert_eq!(&bytes[at..at + 4], &SMLI_SIGNATURE);
     let record = &bytes[at + 4..at + 4 + record_size(&ctx)];
     assert_eq!(record[0], SOHM_IN_OH);
-    assert_eq!(record[6], MSG_DATASPACE, "the class the record names");
+    assert_eq!(
+        u16::from(record[6]),
+        MSG_DATASPACE,
+        "the class the record names"
+    );
     let oh_addr = u64::from_le_bytes(record[9..17].try_into().unwrap());
 
     // The header the record names holds the body itself, marked shareable
@@ -533,7 +537,7 @@ fn the_storage_accessor_answers_what_h5debug_prints_for_the_fixture() {
     use rust_hdf5::format::sohm::SharedLocation;
 
     let file = H5File::open(fixture("sohm_list.h5")).unwrap();
-    let seen: Vec<(&str, Vec<(u8, MessageStorage)>)> =
+    let seen: Vec<(&str, Vec<(u16, MessageStorage)>)> =
         ["/", "/named_i32", "/shared0", "/shared1", "/uses_named"]
             .into_iter()
             .map(|p| (p, file.object_message_storage(p).unwrap()))
@@ -586,7 +590,7 @@ fn the_storage_accessor_answers_what_h5debug_prints_for_the_fixture() {
 fn the_flags_accessor_answers_what_h5debug_prints_for_the_fixture() {
     let file = H5File::open(fixture("sohm_list.h5")).unwrap();
     let paths = ["/", "/named_i32", "/shared0", "/shared1", "/uses_named"];
-    let seen: Vec<(&str, Vec<(u8, u8)>)> = paths
+    let seen: Vec<(&str, Vec<(u16, u8)>)> = paths
         .into_iter()
         .map(|p| (p, file.object_message_flags(p).unwrap()))
         .collect();

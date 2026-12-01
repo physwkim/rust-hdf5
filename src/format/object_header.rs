@@ -41,10 +41,10 @@ pub const OCHK_SIGNATURE: [u8; 4] = *b"OCHK";
 
 /// `H5O_NULL_ID` — the message that covers space a chunk holds but does not
 /// use.
-const MSG_NIL: u8 = 0x00;
+const MSG_NIL: u16 = 0x00;
 
 /// `H5O_CONT_ID` — the message naming a continuation chunk.
-const MSG_CONTINUATION: u8 = 0x10;
+const MSG_CONTINUATION: u16 = 0x10;
 
 /// `H5O_MIN_SIZE` (H5Opkg.h:30): libhdf5 creates no chunk with a smaller
 /// message area, and when no message can make way for a continuation message
@@ -75,7 +75,7 @@ const FLAG_STORE_TIMESTAMPS: u8 = 0x20;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectHeaderMessage {
     /// Message type ID (e.g., 0x01 = Dataspace, 0x03 = Datatype, etc.)
-    pub msg_type: u8,
+    pub msg_type: u16,
     /// Per-message flags (bit 0 = constant, bit 1 = shared, etc.)
     pub flags: u8,
     /// Creation index, written only when the header tracks attribute creation
@@ -92,7 +92,7 @@ impl ObjectHeaderMessage {
     /// only a sharable class's decode follows the shared flag.
     pub(crate) fn stored_shared(&self) -> bool {
         self.flags & crate::format::messages::MSG_FLAG_SHARED != 0
-            && sharable_message(u16::from(self.msg_type))
+            && sharable_message(self.msg_type)
     }
 }
 
@@ -240,17 +240,15 @@ fn known_message(id: u16) -> bool {
 /// The classes `H5O_SHARE_IS_SHARABLE` marks.
 fn sharable_message(id: u16) -> bool {
     use crate::format::messages::*;
-    u8::try_from(id).is_ok_and(|id| {
-        [
-            MSG_DATASPACE,
-            MSG_DATATYPE,
-            MSG_FILL_VALUE_OLD,
-            MSG_FILL_VALUE,
-            MSG_FILTER_PIPELINE,
-            MSG_ATTRIBUTE,
-        ]
-        .contains(&id)
-    })
+    [
+        MSG_DATASPACE,
+        MSG_DATATYPE,
+        MSG_FILL_VALUE_OLD,
+        MSG_FILL_VALUE,
+        MSG_FILTER_PIPELINE,
+        MSG_ATTRIBUTE,
+    ]
+    .contains(&id)
 }
 
 /// The checks `H5O__chunk_deserialize` makes on a message's flags whatever
@@ -307,12 +305,12 @@ impl ObjectHeader {
         use crate::format::messages::{
             MSG_ATTRIBUTE, MSG_LINK, MSG_NULL, MSG_OBJ_HEADER_CONTINUATION,
         };
-        let mut seen = [false; 256];
+        let mut seen = std::collections::HashSet::new();
         self.messages.iter().enumerate().filter_map(move |(i, m)| {
             (matches!(
                 m.msg_type,
                 MSG_NULL | MSG_LINK | MSG_ATTRIBUTE | MSG_OBJ_HEADER_CONTINUATION
-            ) || !std::mem::replace(&mut seen[usize::from(m.msg_type)], true))
+            ) || seen.insert(m.msg_type))
             .then_some(i)
         })
     }
@@ -324,7 +322,7 @@ impl ObjectHeader {
     pub(crate) fn load_for_write(&mut self) -> FormatResult<()> {
         use crate::format::messages::*;
         for m in &mut self.messages {
-            if known_message(u16::from(m.msg_type)) {
+            if known_message(m.msg_type) {
                 continue;
             }
             if m.flags & MSG_FLAG_FAIL_IF_UNKNOWN_AND_OPEN_FOR_WRITE != 0 {
@@ -398,7 +396,7 @@ impl ObjectHeader {
     }
 
     /// Append a message to the object header.
-    pub fn add_message(&mut self, msg_type: u8, flags: u8, data: Vec<u8>) {
+    pub fn add_message(&mut self, msg_type: u16, flags: u8, data: Vec<u8>) {
         self.add_message_indexed(msg_type, flags, data, 0);
     }
 
@@ -409,7 +407,7 @@ impl ObjectHeader {
     /// (`H5O_SIZEOF_MSGHDR_OH`).
     pub fn add_message_indexed(
         &mut self,
-        msg_type: u8,
+        msg_type: u16,
         flags: u8,
         data: Vec<u8>,
         creation_index: u16,
@@ -536,15 +534,22 @@ impl ObjectHeader {
         }
     }
 
-    /// Reject a message whose payload the `u16` size field cannot express.
+    /// Reject a message whose type the version-2 `u8` type field, or whose
+    /// payload the `u16` size field, cannot express.
     ///
     /// Writing such a message would record its length modulo 65536: the reader
     /// would then take the payload's own tail for the next message envelope and
     /// every message after it would decode as garbage. Nothing downstream can
     /// detect that — the checksum is computed over the truncated image and
     /// matches — so the check has to happen before any bytes are produced.
-    fn check_message_sizes(messages: &[ObjectHeaderMessage]) -> FormatResult<()> {
+    fn check_v2_envelopes(messages: &[ObjectHeaderMessage]) -> FormatResult<()> {
         for msg in messages {
+            if u8::try_from(msg.msg_type).is_err() {
+                return Err(FormatError::InvalidData(format!(
+                    "object header message type 0x{:X} does not fit a version-2 header",
+                    msg.msg_type
+                )));
+            }
             if msg.data.len() > MAX_MESSAGE_SIZE {
                 return Err(FormatError::InvalidData(format!(
                     "object header message type 0x{:02X} is {} bytes, over the \
@@ -570,9 +575,9 @@ impl ObjectHeader {
         data_size: usize,
     ) {
         let envelope = self.message_envelope_size();
-        let mut write = |msg_type: u8, flags: u8, creation_index: u16, data: &[u8]| {
-            buf.push(msg_type);
-            // Checked against MAX_MESSAGE_SIZE by `check_message_sizes`.
+        let mut write = |msg_type: u16, flags: u8, creation_index: u16, data: &[u8]| {
+            // Both checked by `check_v2_envelopes`.
+            buf.push(msg_type as u8);
             buf.extend_from_slice(&(data.len() as u16).to_le_bytes());
             buf.push(flags);
             if self.has_creation_order() {
@@ -595,7 +600,7 @@ impl ObjectHeader {
     /// and trailing checksum, with every message in chunk 0.
     ///
     /// Fails when any message payload exceeds [`MAX_MESSAGE_SIZE`] — see
-    /// `check_message_sizes`.
+    /// `check_v2_envelopes`.
     pub fn encode(&self) -> FormatResult<Vec<u8>> {
         let area = self.messages_data_size().max(MIN_CHUNK_AREA);
         self.encode_chunk0(&self.messages, area, self.flags_for_area(area))
@@ -610,7 +615,7 @@ impl ObjectHeader {
         data_size: usize,
         flags: u8,
     ) -> FormatResult<Vec<u8>> {
-        Self::check_message_sizes(messages)?;
+        Self::check_v2_envelopes(messages)?;
         debug_assert!(data_size >= self.messages_size(messages));
         let total = self.prefix_size_under(flags) + data_size + 4; // + checksum
         let mut buf = Vec::with_capacity(total);
@@ -649,7 +654,7 @@ impl ObjectHeader {
     /// `H5O__chunk_serialize` writes one. Sized to fit, so it needs no
     /// padding.
     fn encode_continuation(&self, messages: &[ObjectHeaderMessage]) -> FormatResult<Vec<u8>> {
-        Self::check_message_sizes(messages)?;
+        Self::check_v2_envelopes(messages)?;
         let data_size = self.messages_size(messages);
         let mut buf = Vec::with_capacity(OCHK_SIGNATURE.len() + data_size + 4);
         buf.extend_from_slice(&OCHK_SIGNATURE);
@@ -1026,10 +1031,10 @@ impl ObjectHeader {
                 break;
             }
 
-            let msg_type = buf[pos];
+            let msg_type = u16::from(buf[pos]);
             let msg_data_size = u16::from_le_bytes([buf[pos + 1], buf[pos + 2]]) as usize;
             let msg_flags = buf[pos + 3];
-            check_message_flags(u16::from(msg_type), msg_flags)?;
+            check_message_flags(msg_type, msg_flags)?;
             pos += 4;
 
             let creation_index = if has_creation_order {
@@ -1144,7 +1149,7 @@ impl ObjectHeader {
 
     /// Reject a message whose body, once aligned to eight, the version-1 size
     /// field cannot express — the version-1 counterpart of
-    /// `check_message_sizes`, which the *padded* length is what matters to.
+    /// `check_v2_envelopes`, which the *padded* length is what matters to.
     fn check_v1_message_sizes(messages: &[ObjectHeaderMessage]) -> FormatResult<()> {
         for msg in messages {
             let padded = align_old(msg.data.len());
@@ -1169,7 +1174,7 @@ impl ObjectHeader {
     fn write_messages_v1(buf: &mut Vec<u8>, messages: &[ObjectHeaderMessage]) {
         for msg in messages {
             let padded = align_old(msg.data.len());
-            buf.extend_from_slice(&u16::from(msg.msg_type).to_le_bytes());
+            buf.extend_from_slice(&msg.msg_type.to_le_bytes());
             buf.extend_from_slice(&(padded as u16).to_le_bytes());
             buf.push(msg.flags);
             buf.extend_from_slice(&[0u8; 3]); // reserved
@@ -1229,7 +1234,7 @@ impl ObjectHeader {
 
         Self::write_messages_v1(&mut buf, messages);
         if padded {
-            buf.extend_from_slice(&u16::from(MSG_NIL).to_le_bytes());
+            buf.extend_from_slice(&MSG_NIL.to_le_bytes());
             buf.extend_from_slice(&((spare - V1_MSG_HEADER_SIZE) as u16).to_le_bytes());
             buf.push(0);
             buf.extend_from_slice(&[0u8; 3]);
@@ -1366,7 +1371,7 @@ impl ObjectHeader {
             }
 
             messages.push(ObjectHeaderMessage {
-                msg_type: msg_type as u8,
+                msg_type,
                 flags: msg_flags,
                 // A version-1 message envelope has no creation index.
                 creation_index: 0,
@@ -2006,6 +2011,17 @@ mod tests {
         assert!(msg.contains(&(MAX_MESSAGE_SIZE + 1).to_string()), "{msg}");
     }
 
+    /// A version-2 envelope has one byte for the type, so a type only a
+    /// version-1 header can hold is refused rather than stored as its low byte.
+    #[test]
+    fn a_type_past_one_byte_does_not_encode_in_version_2() {
+        let mut hdr = ObjectHeader::new();
+        hdr.add_message(0x103, 0x00, vec![7; 4]);
+        let err = hdr.encode().expect_err("0x103 must not encode as 0x03");
+        assert!(err.to_string().contains("0x103"), "{err}");
+        assert_eq!(hdr.encode_v1(1).map(|_| ()).ok(), Some(()));
+    }
+
     #[test]
     fn test_default() {
         let hdr = ObjectHeader::default();
@@ -2016,7 +2032,7 @@ mod tests {
     /// A header with three 40-byte messages, for the chunking tests below.
     fn chunked_header() -> ObjectHeader {
         let mut hdr = ObjectHeader::new();
-        for (i, t) in [0x02u8, 0x0A, 0x0C].iter().enumerate() {
+        for (i, t) in [0x02u16, 0x0A, 0x0C].iter().enumerate() {
             hdr.add_message(*t, 0x00, vec![i as u8; 40]);
         }
         hdr
@@ -2098,7 +2114,7 @@ mod tests {
             )
             .unwrap();
         let tail = &chunk0[chunk0.len() - 4 - 8..chunk0.len() - 4];
-        assert_eq!(tail, [MSG_NIL, 4, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(tail, [MSG_NIL as u8, 4, 0, 0, 0, 0, 0, 0]);
 
         // Three bytes over is one short of an envelope, so they stay a gap.
         let (chunk0, _) = hdr

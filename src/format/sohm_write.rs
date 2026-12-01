@@ -58,7 +58,7 @@ pub struct SohmIndexSpec {
 
 /// A message body as an index identifies it: the type it belongs to and the
 /// bytes, which together seed the record's hash.
-pub type SharedKey = (u8, Vec<u8>);
+pub type SharedKey = (u16, Vec<u8>);
 
 /// One place a message body holds another shared message's heap ID.
 ///
@@ -88,7 +88,7 @@ pub struct NestedShare {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharedMessage {
     /// The message type the body belongs to; it seeds the record's hash.
-    pub msg_type: u8,
+    pub msg_type: u16,
     /// The encoded message body, exactly as an unshared header would hold it,
     /// except that any heap ID [`nested`](Self::nested) names is still zero.
     pub body: Vec<u8>,
@@ -140,7 +140,7 @@ pub struct BuiltSharedMessages {
     pub blocks: Vec<HeapBlock>,
     /// The heap ID of every message, keyed by `(msg_type, body)` — the pair
     /// that identifies a record, since the hash is seeded with the type.
-    pub heap_ids: HashMap<(u8, Vec<u8>), [u8; SOHM_HEAP_ID_LEN]>,
+    pub heap_ids: HashMap<(u16, Vec<u8>), [u8; SOHM_HEAP_ID_LEN]>,
 }
 
 /// Lay out every index of a file's shared-message table.
@@ -451,7 +451,7 @@ mod tests {
         }
     }
 
-    fn message(msg_type: u8, seed: u8, len: usize, ref_count: u32) -> SharedMessage {
+    fn message(msg_type: u16, seed: u8, len: usize, ref_count: u32) -> SharedMessage {
         SharedMessage {
             msg_type,
             body: (0..len).map(|i| seed.wrapping_add(i as u8)).collect(),
@@ -504,7 +504,7 @@ mod tests {
                     }
                 } else {
                     SohmRecordLocation::InObjectHeader {
-                        msg_type: r[6],
+                        msg_type: u16::from(r[6]),
                         index: u16::from_le_bytes(r[7..9].try_into().unwrap()),
                         oh_addr: u64::from_le_bytes(r[9..17].try_into().unwrap()),
                     }

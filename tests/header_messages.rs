@@ -724,7 +724,7 @@ fn a_rewrite_keeps_the_time_messages_of_a_version_2_header() {
             let (addr, rest) = line.split_once(' ').unwrap();
             let (header, _) = chunk0(path, addr.parse().unwrap());
             assert!(header.messages.iter().all(|m| m.msg_type != 0x10));
-            let times: Vec<u8> = header
+            let times: Vec<u16> = header
                 .messages
                 .iter()
                 .map(|m| m.msg_type)
@@ -904,6 +904,26 @@ fn a_header_loads_by_libhdf5s_message_flag_rules() {
     cases.extend([0x06, 0x08, 0x10, 0x20, 0x30, 0x40, 0x80].map(|fl| (1, 0x0d, fl)));
     cases.extend([0x06, 0x08, 0x10, 0x80].map(|fl| (2, 0x7f, fl)));
     cases.push((2, 0x0d, 0x40));
+    let (ours, theirs): (Vec<_>, Vec<_>) = flag_cases(interp, &dir, &cases)
+        .into_iter()
+        .map(|[o, t]| (o, t))
+        .unzip();
+    assert_eq!(ours, theirs);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A version-1 message type is two bytes, so a type past 0xff is unknown,
+/// never the class its low byte names.
+#[test]
+fn a_version_1_message_type_keeps_its_high_byte() {
+    let Some(interp) = python() else { return };
+    let dir = tmp_dir("wide_type");
+    let cases = [
+        (1, 0x103, 0x00),
+        (1, 0x103, 0x10),
+        (1, 0x10b, 0x02),
+        (1, 0x110, 0x00),
+    ];
     let (ours, theirs): (Vec<_>, Vec<_>) = flag_cases(interp, &dir, &cases)
         .into_iter()
         .map(|[o, t]| (o, t))

@@ -109,7 +109,7 @@ pub(crate) fn read_header_message_storage(
     handle: &mut FileHandle,
     meta: &FileMeta,
     addr: u64,
-) -> IoResult<Vec<(u8, MessageStorage)>> {
+) -> IoResult<Vec<(u16, MessageStorage)>> {
     let (header, _) = read_header_chain(handle, meta, addr)?;
     let mut out = Vec::new();
     for msg in &header.messages {
@@ -141,7 +141,7 @@ pub(crate) fn read_header_message_flags(
     handle: &mut FileHandle,
     meta: &FileMeta,
     addr: u64,
-) -> IoResult<Vec<(u8, u8)>> {
+) -> IoResult<Vec<(u16, u8)>> {
     let (header, _) = read_header_chain(handle, meta, addr)?;
     Ok(header
         .messages
@@ -201,7 +201,7 @@ pub(crate) fn read_header_tracks_times(
 /// exactly as one it does.
 #[derive(Clone)]
 pub(crate) struct ExtensionMessage {
-    pub msg_type: u8,
+    pub msg_type: u16,
     pub flags: u8,
     pub body: Vec<u8>,
 }
@@ -578,7 +578,7 @@ fn resolve_shared_messages(
 fn resolve_shared_body(
     handle: &mut FileHandle,
     meta: &FileMeta,
-    msg_type: u8,
+    msg_type: u16,
     ptr_bytes: &[u8],
     siblings: &[ObjectHeaderMessage],
     self_addr: u64,
@@ -690,7 +690,7 @@ fn resolve_shared_attribute_fields(
         }));
     }
 
-    let resolve = |handle: &mut FileHandle, msg_type: u8, range: std::ops::Range<usize>| {
+    let resolve = |handle: &mut FileHandle, msg_type: u16, range: std::ops::Range<usize>| {
         resolve_shared_body(
             handle,
             meta,
@@ -779,10 +779,10 @@ fn parse_continuation_block(
                          // v2 message header: type(1) + size(2) + flags(1) [+ crt_order(2)]
         let hdr_size = if track_creation_order { 6 } else { 4 };
         while pos + hdr_size <= msgs_end {
-            let msg_type = cont_buf[pos];
+            let msg_type = u16::from(cont_buf[pos]);
             let data_size = u16::from_le_bytes([cont_buf[pos + 1], cont_buf[pos + 2]]) as usize;
             let msg_flags = cont_buf[pos + 3];
-            crate::format::object_header::check_message_flags(u16::from(msg_type), msg_flags)?;
+            crate::format::object_header::check_message_flags(msg_type, msg_flags)?;
             let creation_index = if track_creation_order {
                 u16::from_le_bytes([cont_buf[pos + 4], cont_buf[pos + 5]])
             } else {
@@ -816,7 +816,7 @@ fn parse_continuation_block(
             }
             if msg_type != 0 {
                 out.push(ObjectHeaderMessage {
-                    msg_type: msg_type as u8,
+                    msg_type,
                     flags: msg_flags,
                     // A version-1 message envelope has no creation index.
                     creation_index: 0,

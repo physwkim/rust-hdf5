@@ -791,7 +791,7 @@ fn crt_order_str(order: CreationOrder) -> &'static str {
 /// (H5Oattr.c:66). Any other class is named by its id, which no writer should
 /// produce — `H5SM__can_share_common` refuses a class without
 /// `H5O_SHARE_IS_SHARABLE` (H5SM.c:895-899).
-fn message_class_name(msg_type: u8) -> String {
+fn message_class_name(msg_type: u16) -> String {
     match msg_type {
         MSG_NULL => "null".into(),
         MSG_DATASPACE => "dataspace".into(),

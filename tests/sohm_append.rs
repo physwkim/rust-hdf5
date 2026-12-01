@@ -151,7 +151,7 @@ enum Record {
     /// `H5SM_IN_OH`: one object uses this body and it is still literal in
     /// that object's header, so the index names the header instead of a heap
     /// object (H5SM.c:1400-1417).
-    Ohdr { msg_type: u8, oh_addr: u64 },
+    Ohdr { msg_type: u16, oh_addr: u64 },
 }
 
 /// Every record of one index, whichever form it is in.
@@ -176,7 +176,7 @@ fn index_records(bytes: &[u8], ctx: &FormatContext, header: &SohmIndexHeader) ->
                 let width = ctx.sizeof_addr as usize;
                 addr[..width].copy_from_slice(&r[9..9 + width]);
                 Record::Ohdr {
-                    msg_type: r[6],
+                    msg_type: u16::from(r[6]),
                     oh_addr: u64::from_le_bytes(addr),
                 }
             }
@@ -230,7 +230,7 @@ fn all_messages(bytes: &[u8], at: usize) -> Vec<ObjectHeaderMessage> {
         );
         let mut pos = 4;
         while pos + hdr_size <= end {
-            let msg_type = block[pos];
+            let msg_type = u16::from(block[pos]);
             let size = u16::from_le_bytes([block[pos + 1], block[pos + 2]]) as usize;
             let flags = block[pos + 3];
             pos += hdr_size;
@@ -355,7 +355,7 @@ fn every_header(bytes: &[u8], ctx: &FormatContext) -> Vec<(String, u64, Vec<Obje
 /// The heap-ID pointer of a shared datatype or dataspace stored *inside* an
 /// attribute body, where the attribute's own flags byte says which is shared
 /// (`H5O_ATTR_FLAG_TYPE_SHARED` / `H5O_ATTR_FLAG_SPACE_SHARED`).
-fn attribute_shared_fields(body: &[u8]) -> Vec<(u8, &[u8])> {
+fn attribute_shared_fields(body: &[u8]) -> Vec<(u16, &[u8])> {
     if body.len() < 9 || !(2..=3).contains(&body[0]) || body[1] & 0x03 == 0 {
         return Vec::new();
     }
@@ -430,7 +430,7 @@ fn reference_counts_match_the_pointers(path: &PathBuf) -> Vec<u32> {
     };
     // The bodies left literal, by the header holding them: a record either
     // names one of these or names a heap object one of these is a use of.
-    let mut literals: Vec<(u64, u8, Vec<u8>)> = Vec::new();
+    let mut literals: Vec<(u64, u16, Vec<u8>)> = Vec::new();
     for (_, addr, messages) in every_header(&bytes, &ctx) {
         for msg in &messages {
             if msg.flags & MSG_FLAG_SHARED != 0 {
@@ -523,7 +523,7 @@ fn nested_attribute_census(path: &PathBuf) -> Vec<(u32, Vec<u32>)> {
             counts.insert((i, id), ref_count);
         }
     }
-    let index_of = |msg_type: u8| {
+    let index_of = |msg_type: u16| {
         let heap = table.heap_addr(msg_type)?;
         table.indexes.iter().position(|h| h.heap_addr == heap)
     };
@@ -879,7 +879,7 @@ fn a_reopened_symbol_table_group_keeps_its_symbol_table() {
         .into_iter()
         .find(|(p, _, _)| p == "/")
         .expect("the root group has a header");
-    let kinds: Vec<u8> = root.iter().map(|m| m.msg_type).collect();
+    let kinds: Vec<u16> = root.iter().map(|m| m.msg_type).collect();
     assert!(
         kinds.contains(&MSG_SYMBOL_TABLE),
         "the root lost its symbol table: {kinds:?}"

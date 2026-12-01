@@ -133,7 +133,7 @@ fn root_messages(
             // Messages up to the checksum; a gap shorter than an envelope ends them.
             let (mut pos, end) = (4, cont_len - 4);
             while pos + envelope <= end {
-                let msg_type = chunk[pos];
+                let msg_type = u16::from(chunk[pos]);
                 let size = u16::from_le_bytes([chunk[pos + 1], chunk[pos + 2]]) as usize;
                 let flags = chunk[pos + 3];
                 let body = pos + envelope;

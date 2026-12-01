@@ -60,7 +60,7 @@ pub const MAX_SOHM_INDEXES: usize = 8;
 /// lookup3 over the *encoded* message body, seeded with the message type id.
 /// Two message classes that happen to encode identically therefore land on
 /// different records, which is what lets one index cover several classes.
-pub fn message_hash(body: &[u8], msg_type: u8) -> u32 {
+pub fn message_hash(body: &[u8], msg_type: u16) -> u32 {
     jenkins_lookup3(body, u32::from(msg_type))
 }
 
@@ -102,7 +102,7 @@ pub enum SohmRecordLocation {
     /// [`MSG_FLAG_SHAREABLE`]: crate::format::messages::MSG_FLAG_SHAREABLE
     InObjectHeader {
         /// Class of the message that holds the body.
-        msg_type: u8,
+        msg_type: u16,
         /// Its creation index within that header, which
         /// `H5O_msg_get_crt_index` reports as 0 for every class carrying
         /// `H5O_SHARE_IN_OHDR` — only the attribute class has a
@@ -134,7 +134,7 @@ impl SohmRecord {
                 buf.extend_from_slice(&self.hash.to_le_bytes());
                 // A reserved byte libhdf5 writes zero and never reads.
                 buf.push(0);
-                buf.push(msg_type);
+                buf.push(msg_type as u8);
                 buf.extend_from_slice(&index.to_le_bytes());
                 buf.extend_from_slice(&oh_addr.to_le_bytes()[..ctx.sizeof_addr as usize]);
             }
@@ -434,7 +434,7 @@ impl SohmMasterTable {
 
     /// Address of the fractal heap holding shared messages of `msg_type`, as
     /// `H5SM_get_fheap_addr` resolves it.
-    pub fn heap_addr(&self, msg_type: u8) -> Option<u64> {
+    pub fn heap_addr(&self, msg_type: u16) -> Option<u64> {
         let flag = type_flag(msg_type)?;
         self.indexes
             .iter()
@@ -446,7 +446,7 @@ impl SohmMasterTable {
 /// The index bit for a message type (`H5SM__type_to_flag`). Only the five
 /// shareable types have one; the old fill-value message shares the new one's
 /// bit, matching upstream.
-pub fn type_flag(msg_type: u8) -> Option<u16> {
+pub fn type_flag(msg_type: u16) -> Option<u16> {
     let id = match msg_type {
         MSG_DATASPACE | MSG_DATATYPE | MSG_FILL_VALUE | MSG_FILTER_PIPELINE | MSG_ATTRIBUTE => {
             msg_type

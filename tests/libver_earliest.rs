@@ -718,7 +718,7 @@ fn classic_layout_message_of(path: &std::path::Path, name: &str) -> (Vec<u8>, Fo
 fn classic_messages_of(
     path: &std::path::Path,
     name: &str,
-) -> (Vec<(u8, u8, Vec<u8>)>, FormatContext) {
+) -> (Vec<(u16, u8, Vec<u8>)>, FormatContext) {
     let bytes = std::fs::read(path).unwrap();
     let sb = SuperblockV0V1::decode(&bytes).unwrap();
     let (addr_size, size_size) = (sb.sizeof_offsets as usize, sb.sizeof_lengths as usize);
@@ -797,7 +797,7 @@ fn root_link_messages(path: &std::path::Path, ctx: &FormatContext) -> Vec<(LinkM
 }
 
 /// The same, for a file whose root group holds link messages.
-fn modern_messages_of(path: &std::path::Path, name: &str) -> Vec<(u8, u8, Vec<u8>)> {
+fn modern_messages_of(path: &std::path::Path, name: &str) -> Vec<(u16, u8, Vec<u8>)> {
     let bytes = std::fs::read(path).unwrap();
     let sb = SuperblockV2V3::decode(&bytes).unwrap();
     let ctx = FormatContext {
@@ -825,7 +825,7 @@ fn modern_messages_of(path: &std::path::Path, name: &str) -> Vec<(u8, u8, Vec<u8
 }
 
 /// The fill-value messages of `name`, in header order.
-fn fill_messages(messages: Vec<(u8, u8, Vec<u8>)>) -> Vec<(u8, u8, Vec<u8>)> {
+fn fill_messages(messages: Vec<(u16, u8, Vec<u8>)>) -> Vec<(u16, u8, Vec<u8>)> {
     messages
         .into_iter()
         .filter(|(msg_type, _, _)| *msg_type == MSG_FILL_VALUE || *msg_type == MSG_FILL_VALUE_OLD)
