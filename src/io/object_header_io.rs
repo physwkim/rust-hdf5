@@ -156,9 +156,8 @@ pub(crate) fn read_header_message_flags(
 ///
 /// Read through [`read_object_header_full`], not the raw chain its two
 /// neighbours above use, precisely because a stored-shared datatype must be
-/// followed: the version that describes the object is the committed type's
-/// own, which is what `H5O__shared_debug` makes `h5debug` print too
-/// (H5Oshared.c:682-706).
+/// followed: the version that describes the object is the one the committed
+/// type's own header carries.
 pub(crate) fn read_header_datatype_versions(
     handle: &mut FileHandle,
     meta: &FileMeta,

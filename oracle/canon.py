@@ -595,6 +595,7 @@ _H5DEBUG_MSG_NAME_RE = re.compile(
 )
 _H5DEBUG_MSG_FLAGS_RE = re.compile(r"Message flags:\s+<([^>]*)>")
 _H5DEBUG_SHARED_TYPE_RE = re.compile(r"Shared Message type:\s+(.+?)\s*$", re.M)
+_H5DEBUG_SHARED_ADDR_RE = re.compile(r"Object address:\s+(\d+)")
 _H5DEBUG_TIMESTAMPS_RE = re.compile(r"^Timestamps:\s+(\w+)", re.M)
 # `H5O__dtype_debug` prints "Type class:", "Size:" and "Version:" for every
 # node of a datatype, in that order and at a deeper indent per level
@@ -766,14 +767,26 @@ def dtypever_str(obj_id, filename):
     too, but a dense attribute's lives in a fractal heap where `h5debug` does
     not reach it, and it comes out of the same encoder at the same bound as
     the message measured here.
+
+    A message stored in a committed type's header is read in that header:
+    `h5debug` reaches it through `H5O_msg_read` (H5Oshared.c:170), which
+    decodes without `H5O_DECODEIO_NOCHANGE` (H5Omessage.c:489), so it would
+    print the upgraded version instead.
     """
-    addr = h5o.get_info(obj_id).addr
+    block = _datatype_block(filename, h5o.get_info(obj_id).addr)
+    where = _H5DEBUG_SHARED_TYPE_RE.search(block) if block else None
+    if where and where.group(1) == "Obj Hdr":
+        addr = int(_H5DEBUG_SHARED_ADDR_RE.search(block).group(1))
+        block = _datatype_block(filename, addr)
+    return _dtype_versions(block) if block else "-"
+
+
+def _datatype_block(filename, addr):
     for block in _h5debug_messages(filename, addr):
         name = _H5DEBUG_MSG_NAME_RE.search(block)
-        if not name or name.group(1) != "datatype":
-            continue
-        return _dtype_versions(block)
-    return "-"
+        if name and name.group(1) == "datatype":
+            return block
+    return None
 
 
 _LAYOUTS = {
