@@ -230,7 +230,7 @@ pub fn plan_heap(
     // The header address comes first: every direct and indirect block names it
     // in its own prefix, so nothing else can be encoded until it is known. Its
     // size does not depend on any of them.
-    let header_addr = alloc(FractalHeapHeader::encoded_size(ctx) as u64);
+    let header_addr = alloc(header.encoded_size(ctx) as u64);
 
     let mut ids: Vec<Vec<u8>> = vec![Vec::new(); lengths.len()];
 

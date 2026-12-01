@@ -77,10 +77,7 @@ pub fn read_dense_links<R: BlockReader>(
         ));
     }
 
-    // The heap header's on-disk size depends only on the address/length
-    // widths, so a generous prefix read covers it.
-    let heap_buf = reader.read_block(linfo.fractal_heap_address, 512)?;
-    let heap = FractalHeapHeader::decode(&heap_buf, ctx)?;
+    let heap = FractalHeapHeader::read(linfo.fractal_heap_address, ctx, reader)?;
     let blocks = collect_managed_blocks(&heap, ctx, reader)?;
 
     let bt2_buf = reader.read_block(linfo.name_btree_address, 256)?;

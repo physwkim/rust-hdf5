@@ -650,12 +650,8 @@ fn resolve_shared_body(
             })?;
             let handle: &FileHandle = handle;
             handle.load_metadata(|| {
-                // The heap header's length depends only on the address/length
-                // widths and the filter pipeline it may carry; a bounded prefix
-                // covers it, as it does for dense link storage.
-                let hdr_buf = handle.read_at_most(heap_addr, 512)?;
-                let fh_header = FractalHeapHeader::decode(&hdr_buf, &meta.ctx)?;
                 let mut br = HandleBlockReader { handle };
+                let fh_header = FractalHeapHeader::read(heap_addr, &meta.ctx, &mut br)?;
                 // The same heap-ID reader dense links and dense attributes use: a
                 // shared message can be managed, tiny or huge exactly as any other
                 // heap object can, and the ID says which.
