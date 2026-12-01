@@ -138,46 +138,6 @@ impl AttributeMessage {
         self.encode_for(ctx, libver, crate::format::ObjectFormat::Modern)
     }
 
-    /// Encode a version-1 attribute message (`H5O__attr_encode`, H5Oattr.c).
-    ///
-    /// Version 1 has no flags byte and no name character set: byte 1 is
-    /// reserved, and the three size fields are followed by the name, the
-    /// datatype and the dataspace each padded out to a multiple of eight
-    /// bytes. The size fields record the *unpadded* lengths, so a decoder that
-    /// forgets the padding walks into the middle of the next field — which is
-    /// why the version is not something a writer may pick freely.
-    fn encode_v1(&self, ctx: &FormatContext, libver: LibverBound) -> Vec<u8> {
-        /// `H5O_ALIGN_OLD`, which version 1 of this message applies to each of
-        /// its three variable-length fields.
-        fn pad_to_8(buf: &mut Vec<u8>) {
-            let padded = (buf.len() + 7) & !7;
-            buf.resize(padded, 0);
-        }
-
-        let encoded_dt = self.datatype.encode_at(ctx, libver);
-        let encoded_ds = self
-            .dataspace
-            .encode_for(ctx, crate::format::ObjectFormat::Legacy);
-        let name_bytes = self.name.as_bytes();
-        let name_size = name_bytes.len() + 1;
-
-        let mut buf = Vec::with_capacity(8 + name_size + encoded_dt.len() + encoded_ds.len() + 24);
-        buf.push(1); // version
-        buf.push(0); // reserved
-        buf.extend_from_slice(&(name_size as u16).to_le_bytes());
-        buf.extend_from_slice(&(encoded_dt.len() as u16).to_le_bytes());
-        buf.extend_from_slice(&(encoded_ds.len() as u16).to_le_bytes());
-        buf.extend_from_slice(name_bytes);
-        buf.push(0);
-        pad_to_8(&mut buf);
-        buf.extend_from_slice(&encoded_dt);
-        pad_to_8(&mut buf);
-        buf.extend_from_slice(&encoded_ds);
-        pad_to_8(&mut buf);
-        buf.extend_from_slice(&self.data);
-        buf
-    }
-
     /// Encode the attribute message at the version a file of this `format`
     /// calls for, with the datatype inside it at `libver`.
     pub fn encode_for(
@@ -186,17 +146,13 @@ impl AttributeMessage {
         libver: LibverBound,
         format: crate::format::ObjectFormat,
     ) -> Vec<u8> {
-        let version = self.version(format, false);
-        if version == 1 {
-            return self.encode_v1(ctx, libver);
-        }
         let encoded_dt = self.datatype.encode_at(ctx, libver);
         let encoded_ds = self.dataspace.encode_for(ctx, format);
-        self.encode_fields_at(version, 0x00, &encoded_dt, &encoded_ds)
+        self.encode_with_fields(format, 0x00, &encoded_dt, &encoded_ds)
             .body
     }
 
-    /// The version-3 body with its datatype and dataspace fields supplied.
+    /// The body with its datatype and dataspace fields supplied.
     ///
     /// `H5O__attr_encode` writes each of the two through its message class's
     /// encoder, which is the *shared* encoder when that piece is a shared
@@ -205,14 +161,50 @@ impl AttributeMessage {
     /// `H5O_ATTR_FLAG_SPACE_SHARED`, H5Oattr.c:358-359). Whichever it is, the
     /// size fields record what is actually stored, so the caller supplies the
     /// bytes and the matching flag bits and this lays the message out around
-    /// them.
+    /// them, at the version `H5A__set_version` gives those flags in a file of
+    /// this `format`.
     pub fn encode_with_fields(
         &self,
+        format: crate::format::ObjectFormat,
         flags: u8,
         datatype: &[u8],
         dataspace: &[u8],
     ) -> EncodedAttribute {
-        self.encode_fields_at(ATTR_VERSION, flags, datatype, dataspace)
+        let version = self.version(format, flags != 0);
+        // Version 1 pads the name, datatype and dataspace to eight bytes each
+        // (`H5O_ALIGN_OLD`), while its size fields keep the unpadded lengths.
+        let pad = |buf: &mut Vec<u8>| {
+            if version == 1 {
+                buf.resize((buf.len() + 7) & !7, 0);
+            }
+        };
+        let name_bytes = self.name.as_bytes();
+        let name_size = name_bytes.len() + 1;
+        let mut buf =
+            Vec::with_capacity(33 + name_size + datatype.len() + dataspace.len() + self.data.len());
+        buf.push(version);
+        buf.push(flags);
+        buf.extend_from_slice(&(name_size as u16).to_le_bytes());
+        buf.extend_from_slice(&(datatype.len() as u16).to_le_bytes());
+        buf.extend_from_slice(&(dataspace.len() as u16).to_le_bytes());
+        if version >= 3 {
+            buf.push(self.cset);
+        }
+        buf.extend_from_slice(name_bytes);
+        buf.push(0x00);
+        pad(&mut buf);
+        let datatype_at = buf.len();
+        buf.extend_from_slice(datatype);
+        pad(&mut buf);
+        let dataspace_at = buf.len();
+        buf.extend_from_slice(dataspace);
+        pad(&mut buf);
+        buf.extend_from_slice(&self.data);
+        EncodedAttribute {
+            body: buf,
+            datatype_at,
+            dataspace_at,
+        }
     }
 
     /// `H5A__set_version`: a name that is not ASCII needs version 3 for its
@@ -233,65 +225,8 @@ impl AttributeMessage {
         pointer: &[u8],
     ) -> Vec<u8> {
         let dataspace = self.dataspace.encode_for(ctx, format);
-        let version = self.version(format, true);
-        self.encode_fields_at(version, ATTR_FLAG_TYPE_SHARED, pointer, &dataspace)
+        self.encode_with_fields(format, ATTR_FLAG_TYPE_SHARED, pointer, &dataspace)
             .body
-    }
-
-    fn encode_fields_at(
-        &self,
-        version: u8,
-        flags: u8,
-        datatype: &[u8],
-        dataspace: &[u8],
-    ) -> EncodedAttribute {
-        // Name with null terminator
-        let name_bytes = self.name.as_bytes();
-        let name_size = name_bytes.len() + 1; // +1 for null terminator
-
-        let header = if version >= 3 { 9 } else { 8 };
-        let total = header + name_size + datatype.len() + dataspace.len() + self.data.len();
-        let mut buf = Vec::with_capacity(total);
-
-        // Byte 0: version
-        buf.push(version);
-
-        // Byte 1: flags — which of the two fields below is a shared pointer.
-        buf.push(flags);
-
-        // Bytes 2-3: name size (u16 LE)
-        buf.extend_from_slice(&(name_size as u16).to_le_bytes());
-
-        // Bytes 4-5: datatype size (u16 LE)
-        buf.extend_from_slice(&(datatype.len() as u16).to_le_bytes());
-
-        // Bytes 6-7: dataspace size (u16 LE)
-        buf.extend_from_slice(&(dataspace.len() as u16).to_le_bytes());
-
-        // Byte 8: name character set encoding
-        if version >= 3 {
-            buf.push(self.cset);
-        }
-
-        // Name (null-terminated)
-        buf.extend_from_slice(name_bytes);
-        buf.push(0x00);
-
-        let datatype_at = buf.len();
-        buf.extend_from_slice(datatype);
-
-        let dataspace_at = buf.len();
-        buf.extend_from_slice(dataspace);
-
-        // Raw data
-        buf.extend_from_slice(&self.data);
-
-        debug_assert_eq!(buf.len(), total);
-        EncodedAttribute {
-            body: buf,
-            datatype_at,
-            dataspace_at,
-        }
     }
 
     /// Decode an attribute message from a byte buffer.

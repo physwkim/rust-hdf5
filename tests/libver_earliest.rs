@@ -1372,6 +1372,142 @@ fn sohm_named(bytes: &[u8], btree_addr: u64, heap_addr: u64, name: &str) -> usiz
         .obj_header_addr as usize
 }
 
+/// The `(version, flags)` of every attribute message named `name` in `bytes`,
+/// wherever it sits: in a header, a dense heap or a shared-message heap.
+fn attribute_versions(bytes: &[u8], name: &str) -> Vec<(u8, u8)> {
+    let needle = [name.as_bytes(), &[0]].concat();
+    (8..bytes.len() - needle.len())
+        .filter(|&at| bytes[at..].starts_with(&needle))
+        .filter_map(|at| {
+            let head = &bytes[at - 8..at];
+            let named = usize::from(u16::from_le_bytes([head[2], head[3]])) == needle.len();
+            (matches!(head[0], 1 | 2) && named).then_some((head[0], head[1]))
+        })
+        .collect()
+}
+
+/// An object tracking attribute creation order has a version-2 header even at
+/// the earliest bound, but its attributes are the version-1 messages the bound
+/// gives, compact or dense: `H5A__set_version` reads the file's bound and
+/// nothing about the header the attribute goes into.
+#[test]
+fn a_creation_order_object_at_earliest_keeps_version_1_attributes() {
+    use rust_hdf5::format::messages::attribute::AttributeMessage;
+    use rust_hdf5::format::messages::datatype::DatatypeMessage;
+    use rust_hdf5::format::ObjectFormat;
+
+    let path = tmp("crt_order_attrs");
+    let file = H5File::options()
+        .libver(LibverBound::Earliest)
+        .track_order(true)
+        .create(&path)
+        .unwrap();
+    for (name, count) in [("compact", 3i32), ("dense", 10)] {
+        let ds = file.new_dataset::<i32>().shape([2]).create(name).unwrap();
+        ds.write_raw(&[0i32, 1]).unwrap();
+        for i in 0..count {
+            ds.new_attr::<i32>()
+                .shape(())
+                .create(&format!("{name}{i}"))
+                .unwrap()
+                .write_numeric(&i)
+                .unwrap();
+        }
+    }
+    file.close().unwrap();
+
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(superblock_version(&path), 0);
+    let ctx = FormatContext::default_v3();
+    for (name, count) in [("compact", 3i32), ("dense", 10)] {
+        for i in 0..count {
+            let attr_name = format!("{name}{i}");
+            let message = AttributeMessage::scalar_numeric(
+                &attr_name,
+                DatatypeMessage::i32_type(),
+                i.to_le_bytes().to_vec(),
+            );
+            let encoded = message.encode_for(&ctx, LibverBound::Earliest, ObjectFormat::Legacy);
+            assert!(
+                bytes.windows(encoded.len()).any(|w| w == encoded),
+                "{attr_name} is not the version-1 message: {:?}",
+                attribute_versions(&bytes, &attr_name)
+            );
+        }
+    }
+
+    if let Some(py) = python() {
+        read_with_h5py(
+            py,
+            &path,
+            "import h5py\n\
+             for n, k in (('compact', 3), ('dense', 10)):\n\
+             \x20   d = f[n]\n\
+             \x20   assert h5py.h5o.get_info(d.id).hdr.version == 2, n\n\
+             \x20   assert list(d.attrs) == ['%s%d' % (n, i) for i in range(k)], list(d.attrs)\n\
+             \x20   assert [int(v) for v in d.attrs.values()] == list(range(k))\n",
+        );
+        libhdf5_tools_accept(py, &path);
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// An attribute whose datatype or dataspace is shared is a version-2 message
+/// at the earliest bound, as in `sohm_list.h5`: version 1 has no flags byte to
+/// say a field is shared, so `H5A__set_version` raises the attribute rather
+/// than leaving the fields unshared. Both header generations take it — the
+/// version-1 headers of an index covering the fields alone, and the version-2
+/// headers an index covering attributes gives every object.
+#[test]
+fn an_attribute_sharing_its_fields_at_earliest_is_version_2() {
+    use rust_hdf5::format::messages::attribute::{ATTR_FLAG_SPACE_SHARED, ATTR_FLAG_TYPE_SHARED};
+    use rust_hdf5::format::messages::{MSG_ATTRIBUTE, MSG_DATASPACE, MSG_DATATYPE};
+    use rust_hdf5::format::sohm::type_flag;
+
+    let fields = type_flag(MSG_DATATYPE).unwrap() | type_flag(MSG_DATASPACE).unwrap();
+    let with_attributes = fields | type_flag(MSG_ATTRIBUTE).unwrap();
+    for (label, types) in [("fields", fields), ("attrs", with_attributes)] {
+        let path = tmp(&format!("shared_fields_{label}"));
+        let file = H5File::options()
+            .libver(LibverBound::Earliest)
+            .shared_messages(&[(types, 0)], 50, 40)
+            .create(&path)
+            .unwrap();
+        for name in ["alpha", "beta"] {
+            let ds = file.new_dataset::<i32>().shape([4]).create(name).unwrap();
+            ds.write_raw(&[1i32, 2, 3, 4]).unwrap();
+            ds.new_attr::<f64>()
+                .shape([3])
+                .create("gain")
+                .unwrap()
+                .write_array(&[0.5f64, 1.5, 2.5])
+                .unwrap();
+        }
+        file.close().unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        let versions = attribute_versions(&bytes, "gain");
+        assert!(!versions.is_empty(), "{label}: no attribute found");
+        assert!(
+            versions
+                .iter()
+                .all(|&v| v == (2, ATTR_FLAG_TYPE_SHARED | ATTR_FLAG_SPACE_SHARED)),
+            "{label}: {versions:?}"
+        );
+
+        if let Some(py) = python() {
+            read_with_h5py(
+                py,
+                &path,
+                "for n in ('alpha', 'beta'):\n\
+                 \x20   assert list(f[n].attrs['gain']) == [0.5, 1.5, 2.5], n\n",
+            );
+            libhdf5_tools_accept(py, &path);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
 /// A virtual dataset raises its own layout message to version 4 and takes
 /// nothing else in the file with it.
 ///

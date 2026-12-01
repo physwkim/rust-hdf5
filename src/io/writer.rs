@@ -11178,7 +11178,8 @@ impl Hdf5Writer {
         // without it: on a version-1 header libhdf5 counts the messages.
         if format == ObjectFormat::Legacy {
             for attr in attributes {
-                header.add_message(MSG_ATTRIBUTE, 0x00, self.encode_attribute(attr));
+                let (flags, body) = self.share_attribute(attr, owner);
+                header.add_message(MSG_ATTRIBUTE, flags, body);
             }
             return;
         }
@@ -11216,7 +11217,7 @@ impl Hdf5Writer {
         // attribute with none belongs to an object that tracks no order, where
         // the field is not encoded at all.
         for attr in attributes {
-            let (flags, body) = self.share_attribute(attr, format, owner);
+            let (flags, body) = self.share_attribute(attr, owner);
             header.add_message_indexed(
                 MSG_ATTRIBUTE,
                 flags,
@@ -11230,11 +11231,7 @@ impl Hdf5Writer {
     /// bound calls for (`H5A__set_version`, which reads the bound and nothing
     /// about the object the attribute hangs on).
     fn encode_attribute(&self, attr: &AttributeEntry) -> Vec<u8> {
-        self.encode_attribute_for(attr, self.message_format())
-    }
-
-    /// The same, at the message version a header of `format` calls for.
-    fn encode_attribute_for(&self, attr: &AttributeEntry, format: ObjectFormat) -> Vec<u8> {
+        let format = self.message_format();
         match (attr.readable(), self.attribute_type_pointer(attr)) {
             (Some(message), Some(pointer)) => {
                 message.encode_named_type(&self.ctx, format, &pointer)
@@ -11269,25 +11266,13 @@ impl Hdf5Writer {
     /// [`share_message`](Self::share_message) like any other, so the pass that
     /// counts references and the pass that substitutes see the same three
     /// messages.
-    fn share_attribute(
-        &self,
-        attr: &AttributeEntry,
-        format: ObjectFormat,
-        owner: ShareOwner,
-    ) -> (u8, Vec<u8>) {
+    fn share_attribute(&self, attr: &AttributeEntry, owner: ShareOwner) -> (u8, Vec<u8>) {
         let libver = self.encoding_libver();
+        let format = self.message_format();
         // Only a readable attribute has pieces to offer: an unreadable one is
-        // the bytes it was read from, put back as they were. Version 1 has no
-        // flags byte to record a shared field in — `H5O__attr_encode` writes a
-        // reserved zero there — so a classic file shares the attribute whole
-        // or not at all.
-        let Some(message) = attr.readable().filter(|_| format.attribute_version() >= 2) else {
-            return self.share_message(
-                owner,
-                MSG_ATTRIBUTE,
-                0x00,
-                self.encode_attribute_for(attr, format),
-            );
+        // the bytes it was read from, put back as they were.
+        let Some(message) = attr.readable() else {
+            return self.share_message(owner, MSG_ATTRIBUTE, 0x00, self.encode_attribute(attr));
         };
 
         let datatype = message.datatype.encode_at(&self.ctx, libver);
@@ -11311,7 +11296,7 @@ impl Hdf5Writer {
         if ds_flags & MSG_FLAG_SHARED != 0 {
             attr_flags |= ATTR_FLAG_SPACE_SHARED;
         }
-        let encoded = message.encode_with_fields(attr_flags, &dt_field, &ds_field);
+        let encoded = message.encode_with_fields(format, attr_flags, &dt_field, &ds_field);
 
         // Each shared field's heap ID sits two bytes into the pointer that
         // replaced it; the body offered below carries whatever
@@ -11453,7 +11438,7 @@ impl Hdf5Writer {
             // message the header would.
             let bodies: Vec<Vec<u8>> = attributes
                 .iter()
-                .map(|a| self.encode_attribute_for(a, ObjectFormat::Modern))
+                .map(|a| self.encode_attribute(a))
                 .collect();
             let dense =
                 build_dense_attribute_bodies(&attributes, &bodies, &self.ctx, order, &mut |len| {
