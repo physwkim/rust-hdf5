@@ -1,6 +1,6 @@
 //! A file open for writing follows links in a path the way libhdf5 does:
 //! hard and soft links, created this session or carried in by a reopen,
-//! lead to their targets, and an external link is refused on every path.
+//! lead to their targets, and an external link leads into its target file.
 
 use std::path::PathBuf;
 
@@ -130,34 +130,41 @@ fn a_create_at_a_link_s_name_is_refused_not_redirected() {
 }
 
 #[test]
-fn a_path_through_an_external_link_is_refused_whoever_made_the_link() {
+fn a_path_through_an_external_link_is_followed_whoever_made_the_link() {
     let path = tmp_path("external");
+    let other = H5File::create(path.with_file_name("other.h5")).unwrap();
+    other.create_group("x").unwrap();
+    other.close().unwrap();
     let f = linked_file(&path);
     f.create_external_link("ext", "other.h5", "/x").unwrap();
-    let unsupported = |r: Result<(), Hdf5Error>, what: &str| match r {
-        Err(Hdf5Error::Unsupported(msg)) => assert!(msg.contains("'ext'"), "{what}: {msg}"),
-        other => panic!("{what}: expected Unsupported, got {other:?}"),
-    };
-    unsupported(f.dataset("ext").map(drop), "session open");
-    unsupported(
-        f.new_dataset::<i32>()
-            .shape([2usize])
-            .create("ext/y")
-            .map(drop),
-        "session create",
+    f.new_dataset::<i32>()
+        .shape([2usize])
+        .create("ext/y")
+        .unwrap()
+        .write_raw(&[1i32, 2])
+        .unwrap();
+    assert_eq!(
+        f.dataset("ext/y").unwrap().read_raw::<i32>().unwrap(),
+        [1, 2]
     );
-    unsupported(f.delete_dataset("ext"), "session delete");
+    match f.delete_dataset("ext") {
+        Err(Hdf5Error::Unsupported(msg)) => assert!(msg.contains("'ext'"), "{msg}"),
+        other => panic!("removing the link itself: expected Unsupported, got {other:?}"),
+    }
     f.close().unwrap();
 
     let f = H5File::open_rw(&path).unwrap();
-    unsupported(f.dataset("ext").map(drop), "reopen open");
-    unsupported(
-        f.new_dataset::<i32>()
-            .shape([2usize])
-            .create("ext/y")
-            .map(drop),
-        "reopen create",
+    assert_eq!(
+        f.dataset("ext/y").unwrap().read_raw::<i32>().unwrap(),
+        [1, 2]
     );
+    f.new_dataset::<i32>()
+        .shape([2usize])
+        .create("ext/z")
+        .unwrap();
+    f.close().unwrap();
+    let other = H5File::open(path.with_file_name("other.h5")).unwrap();
+    assert_eq!(other.dataset_names(), ["x/y", "x/z"]);
 }
 
 const SOURCES: [(&str, &str); 4] = [

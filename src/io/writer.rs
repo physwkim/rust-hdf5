@@ -4408,7 +4408,7 @@ enum NameHit {
 }
 
 /// What a path reaches once every link on it has been followed.
-enum Reach {
+pub(crate) enum Reach {
     /// A tree path in this file, no leading `/`.
     Here(String),
     /// The path leaves this file through the external link `link`; `path` is
@@ -4698,6 +4698,9 @@ pub struct Hdf5Writer {
     /// at open time rather than reading the process's current directory per
     /// write is what makes that hold.
     source_dir: PathBuf,
+    /// `H5Pset_elink_prefix` for every external link this file's paths cross,
+    /// handed on to each file reached that way.
+    elink_prefix: Option<String>,
     /// The open of each dataset, by writer index, which every live view
     /// reads through.
     opens: std::sync::Arc<crate::io::reader::OpenRegistry>,
@@ -5709,6 +5712,7 @@ impl Hdf5Writer {
                 ))
             }),
             source_dir: source_dir_of(path)?,
+            elink_prefix: None,
             opens: Default::default(),
             path: path.to_path_buf(),
             epoch,
@@ -7202,6 +7206,7 @@ impl Hdf5Writer {
             // over them from the whole message set.
             sohm,
             source_dir: source_dir_of(path)?,
+            elink_prefix: None,
             opens: Default::default(),
             path: path.to_path_buf(),
             epoch,
@@ -8726,7 +8731,7 @@ impl Hdf5Writer {
     /// a soft link from its value, and an external link ends the walk outside
     /// this file. Bounded like the reader's walk, so a link cycle stops. The
     /// result has no leading `/`; a path naming nothing comes back as written.
-    fn traverse(&self, path: &str) -> Reach {
+    pub(crate) fn traverse(&self, path: &str) -> Reach {
         let mut path = path.trim_start_matches('/').to_string();
         for _ in 0..64 {
             let Some((end, class)) = self.longest_link(&path) else {
@@ -8737,10 +8742,14 @@ impl Hdf5Writer {
                 LinkStep::Group(gi) => format!("{}{rest}", self.grp(gi).lock().name),
                 LinkStep::Soft(value) => format!("{}{rest}", resolve_link_value(link, &value)),
                 LinkStep::External { file, path: target } => {
+                    let path = match rest {
+                        "" => target,
+                        rest => format!("{}{rest}", target.trim_end_matches('/')),
+                    };
                     return Reach::Away {
                         link: link.to_string(),
                         file,
-                        path: format!("{target}{rest}"),
+                        path,
                     };
                 }
             };
@@ -8782,8 +8791,8 @@ impl Hdf5Writer {
     }
 
     /// The tree path `path` reaches, no leading `/`, or the refusal for a
-    /// path that leaves this file: the writer models one file and cannot
-    /// read or write the object another file holds.
+    /// path that leaves this file: a writer holds one file, and the
+    /// operations that cross into another open it at the file layer first.
     pub(crate) fn resolve_path(&self, path: &str) -> IoResult<String> {
         match self.traverse(path) {
             Reach::Here(p) => Ok(p),
@@ -8792,11 +8801,53 @@ impl Hdf5Writer {
                 file,
                 path: target,
             } => Err(crate::io::IoError::Unsupported(format!(
-                "'{}' resolves through the external link '{link}' to '{target}' in '{file}'; \
-                 this writer does not open the file an external link names",
+                "'{}' resolves through the external link '{link}' to '{target}' in '{file}', \
+                 and this operation does not cross into another file",
                 path.trim_start_matches('/')
             ))),
         }
+    }
+
+    pub(crate) fn set_elink_prefix(&mut self, prefix: Option<String>) {
+        self.elink_prefix = prefix;
+    }
+
+    pub(crate) fn file_id(&self) -> std::io::Result<crate::io::file_handle::FileId> {
+        self.handle.id(&self.path)
+    }
+
+    /// The file the external link `link` names as `file`, found by
+    /// `H5F_prefix_open_file`'s search, and the open that reaches it with
+    /// this file's access properties, as libhdf5 opens a link target with
+    /// the parent's intent and fapl.
+    pub(crate) fn external_target(
+        &self,
+        link: &str,
+        file: &str,
+    ) -> IoResult<(PathBuf, impl FnOnce(&Path) -> IoResult<Hdf5Writer>)> {
+        let candidates = crate::io::reader::Hdf5Reader::prefix_open_candidates(
+            &self.path,
+            &self.source_dir,
+            "HDF5_EXT_PREFIX",
+            self.elink_prefix.as_deref().map(Path::new),
+            file,
+        );
+        let resolved = candidates
+            .iter()
+            .find(|p| p.is_file())
+            .cloned()
+            .ok_or_else(|| crate::io::IoError::ExternalFileNotFound {
+                link: link.to_string(),
+                file: file.to_string(),
+                searched: candidates.iter().map(|p| p.display().to_string()).collect(),
+            })?;
+        let locking = self.handle.lock_policy();
+        let elink_prefix = self.elink_prefix.clone();
+        Ok((resolved, move |path: &Path| {
+            let mut writer = Hdf5Writer::open_append_with_locking(path, locking)?;
+            writer.elink_prefix = elink_prefix;
+            Ok(writer)
+        }))
     }
 
     /// `path` with its group components resolved and its last component kept

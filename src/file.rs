@@ -19,6 +19,7 @@
 use std::path::Path;
 
 use crate::format::messages::superblock_ext::FileSpaceStrategy;
+use crate::io::file_handle::FileId;
 use crate::io::locking::FileLocking;
 use crate::io::reader::SuperblockExtension;
 use crate::io::writer::{FileSpaceConfig, SharedMessageConfig};
@@ -34,45 +35,54 @@ use crate::group::H5Group;
 use crate::types::H5Type;
 
 // ---------------------------------------------------------------------------
-// Thread-safety: choose between Rc<RefCell<>> and Arc<Mutex<>> based on
+// Thread-safety: choose between Rc<RefCell<>> and Arc<RwLock<>> based on
 // the `threadsafe` feature flag.
 // ---------------------------------------------------------------------------
 
 #[cfg(not(feature = "threadsafe"))]
-pub(crate) type SharedInner = std::rc::Rc<std::cell::RefCell<H5FileInner>>;
+mod sync {
+    pub(crate) use std::rc::{Rc as Ptr, Weak};
+    pub(crate) type StateLock<T> = std::cell::RefCell<T>;
+    pub(crate) type SessionLock<T> = std::cell::RefCell<T>;
+
+    pub(crate) fn lock_session<T>(lock: &SessionLock<T>) -> std::cell::RefMut<'_, T> {
+        lock.borrow_mut()
+    }
+}
 
 #[cfg(feature = "threadsafe")]
-pub(crate) type SharedInner = std::sync::Arc<std::sync::RwLock<H5FileInner>>;
+mod sync {
+    pub(crate) use std::sync::{Arc as Ptr, Weak};
+    pub(crate) type StateLock<T> = std::sync::RwLock<T>;
+    pub(crate) type SessionLock<T> = std::sync::Mutex<T>;
+
+    pub(crate) fn lock_session<T>(lock: &SessionLock<T>) -> std::sync::MutexGuard<'_, T> {
+        lock.lock().unwrap()
+    }
+}
+
+pub(crate) type SharedInner = sync::Ptr<FileCell>;
+
+/// The writers one open reached: the file it opened and every file an
+/// external link from it was followed into, each named once by its identity,
+/// as `H5F__sfile_search` finds a file already open.
+type Session = sync::Ptr<sync::SessionLock<Vec<(FileId, sync::Weak<FileCell>)>>>;
+
+pub(crate) struct FileCell {
+    state: sync::StateLock<H5FileInner>,
+    session: Session,
+}
 
 /// Helper to borrow/lock the inner state immutably.
 #[cfg(not(feature = "threadsafe"))]
 pub(crate) fn borrow_inner(inner: &SharedInner) -> std::cell::Ref<'_, H5FileInner> {
-    inner.borrow()
+    inner.state.borrow()
 }
 
 /// Helper to borrow/lock the inner state mutably.
 #[cfg(not(feature = "threadsafe"))]
 pub(crate) fn borrow_inner_mut(inner: &SharedInner) -> std::cell::RefMut<'_, H5FileInner> {
-    inner.borrow_mut()
-}
-
-/// Helper to clone a SharedInner.
-#[cfg(not(feature = "threadsafe"))]
-pub(crate) fn clone_inner(inner: &SharedInner) -> SharedInner {
-    std::rc::Rc::clone(inner)
-}
-
-/// Helper to wrap an H5FileInner in SharedInner.
-#[cfg(not(feature = "threadsafe"))]
-pub(crate) fn new_shared(inner: H5FileInner) -> SharedInner {
-    std::rc::Rc::new(std::cell::RefCell::new(inner))
-}
-
-/// Whether two handles share one file — the same inner state, not merely
-/// equal state.
-#[cfg(not(feature = "threadsafe"))]
-pub(crate) fn same_inner(a: &SharedInner, b: &SharedInner) -> bool {
-    std::rc::Rc::ptr_eq(a, b)
+    inner.state.borrow_mut()
 }
 
 /// Acquire a shared (read) lock on the inner state. The fine-grained writer
@@ -81,7 +91,7 @@ pub(crate) fn same_inner(a: &SharedInner, b: &SharedInner) -> bool {
 /// this read guard and lets writes to different datasets proceed concurrently.
 #[cfg(feature = "threadsafe")]
 pub(crate) fn borrow_inner(inner: &SharedInner) -> std::sync::RwLockReadGuard<'_, H5FileInner> {
-    inner.read().unwrap()
+    inner.state.read().unwrap()
 }
 
 /// Acquire an exclusive (write) lock on the inner state. Required by paths that
@@ -91,24 +101,132 @@ pub(crate) fn borrow_inner(inner: &SharedInner) -> std::sync::RwLockReadGuard<'_
 pub(crate) fn borrow_inner_mut(
     inner: &SharedInner,
 ) -> std::sync::RwLockWriteGuard<'_, H5FileInner> {
-    inner.write().unwrap()
+    inner.state.write().unwrap()
+}
+
+pub(crate) fn clone_inner(inner: &SharedInner) -> SharedInner {
+    sync::Ptr::clone(inner)
 }
 
 /// Whether two handles share one file — the same inner state, not merely
 /// equal state.
-#[cfg(feature = "threadsafe")]
 pub(crate) fn same_inner(a: &SharedInner, b: &SharedInner) -> bool {
-    std::sync::Arc::ptr_eq(a, b)
+    sync::Ptr::ptr_eq(a, b)
 }
 
-#[cfg(feature = "threadsafe")]
-pub(crate) fn clone_inner(inner: &SharedInner) -> SharedInner {
-    std::sync::Arc::clone(inner)
-}
-
-#[cfg(feature = "threadsafe")]
+/// Wrap an opened file as the first file of a new session.
 pub(crate) fn new_shared(inner: H5FileInner) -> SharedInner {
-    std::sync::Arc::new(std::sync::RwLock::new(inner))
+    let session = Session::default();
+    let mut files = sync::lock_session(&session);
+    in_session(inner, &mut files, &session)
+}
+
+fn in_session(
+    inner: H5FileInner,
+    files: &mut Vec<(FileId, sync::Weak<FileCell>)>,
+    session: &Session,
+) -> SharedInner {
+    let id = match &inner {
+        H5FileInner::Writer(writer) => writer.file_id().ok(),
+        _ => None,
+    };
+    let cell = sync::Ptr::new(FileCell {
+        state: sync::StateLock::new(inner),
+        session: sync::Ptr::clone(session),
+    });
+    if let Some(id) = id {
+        files.push((id, sync::Ptr::downgrade(&cell)));
+    }
+    cell
+}
+
+/// The file and path `path` lands on once every external link on it is
+/// followed from `at`, or `None` when it stays in `at`. A file the session
+/// already holds is reused, unflushed changes included; any other opens
+/// read-write with the access properties of the file whose link named it,
+/// and stays open while a handle into it lives.
+fn crossing(at: &SharedInner, path: &str) -> Result<Option<(SharedInner, String)>> {
+    let mut landed: Option<(SharedInner, String)> = None;
+    for hops in (0..=crate::io::reader::MAX_EXTERNAL_HOPS).rev() {
+        let (cell, path) = landed
+            .as_ref()
+            .map_or((at, path), |(cell, path)| (cell, path.as_str()));
+        let (resolved, open, rest) = {
+            let inner = borrow_inner(cell);
+            let H5FileInner::Writer(writer) = &*inner else {
+                break;
+            };
+            let crate::io::writer::Reach::Away {
+                link,
+                file,
+                path: rest,
+            } = writer.traverse(path)
+            else {
+                break;
+            };
+            crate::io::reader::check_external_hops(path, hops)?;
+            let (resolved, open) = writer.external_target(&link, &file)?;
+            (resolved, open, rest)
+        };
+        let next = open_in_session(&cell.session, &resolved, open)?;
+        landed = Some((next, rest));
+    }
+    Ok(landed)
+}
+
+/// The session's open of the file at `resolved`, opening it with `open` when
+/// the session holds none.
+fn open_in_session(
+    session: &Session,
+    resolved: &Path,
+    open: impl FnOnce(&Path) -> crate::io::IoResult<Hdf5Writer>,
+) -> Result<SharedInner> {
+    let mut files = sync::lock_session(session);
+    files.retain(|(_, cell)| cell.strong_count() > 0);
+    if let Ok(id) = FileId::of_path(resolved) {
+        let open = files
+            .iter()
+            .filter(|(held, _)| *held == id)
+            .filter_map(|(_, cell)| cell.upgrade())
+            .find(|cell| matches!(&*borrow_inner(cell), H5FileInner::Writer(_)));
+        if let Some(cell) = open {
+            return Ok(cell);
+        }
+    }
+    let writer = open(resolved)?;
+    Ok(in_session(
+        H5FileInner::Writer(Box::new(writer)),
+        &mut files,
+        session,
+    ))
+}
+
+/// `path` from `at`, moved into the file an external link on it leads to.
+pub(crate) fn route(at: &SharedInner, path: &str) -> Result<(SharedInner, String)> {
+    Ok(crossing(at, path)?.unwrap_or_else(|| (clone_inner(at), path.to_string())))
+}
+
+/// [`route`] for a path whose last component is the link an operation makes
+/// or removes, which no traversal follows: only the group holding it moves.
+pub(crate) fn route_parent(at: &SharedInner, path: &str) -> Result<(SharedInner, String)> {
+    let Some((dir, leaf)) = path.rsplit_once('/') else {
+        return Ok((clone_inner(at), path.to_string()));
+    };
+    Ok(match crossing(at, dir)? {
+        Some((cell, dir)) => (cell, format!("{}/{leaf}", dir.trim_end_matches('/'))),
+        None => (clone_inner(at), path.to_string()),
+    })
+}
+
+fn writer_dataset(
+    cell: &SharedInner,
+    writer: &Hdf5Writer,
+    name: &str,
+    access: &DatasetAccess,
+) -> Result<H5Dataset> {
+    let index = writer.open_dataset_index(name)?;
+    let parts = writer.dataset_handle_parts(index, access)?;
+    Ok(H5Dataset::new_writer(clone_inner(cell), index, parts))
 }
 
 /// The inner state of an HDF5 file, shared with datasets via reference counting.
@@ -837,12 +955,14 @@ impl H5File {
         charset: u8,
     ) -> Result<H5Dataset> {
         let dims: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
-        let inner = borrow_inner(&self.inner);
+        let (cell, path) = route_parent(&self.inner, name)?;
+        let name = path.as_str();
+        let inner = borrow_inner(&cell);
         match &*inner {
             H5FileInner::Writer(writer) => {
                 let idx = writer.create_vlen_string_dataset(name, strings, &dims, charset)?;
                 let parts = writer.dataset_handle_parts(idx, &DatasetAccess::default())?;
-                Ok(H5Dataset::new_writer(clone_inner(&self.inner), idx, parts))
+                Ok(H5Dataset::new_writer(clone_inner(&cell), idx, parts))
             }
             H5FileInner::Reader(_) => {
                 Err(Hdf5Error::InvalidState("cannot write in read mode".into()))
@@ -882,12 +1002,14 @@ impl H5File {
     pub fn write_vlen_numeric<T: H5Type>(&self, name: &str, items: &[&[T]]) -> Result<H5Dataset> {
         let images = crate::dataset::vlen_sequence_images(items)?;
         let images: Vec<&[u8]> = images.iter().map(|c| c.as_ref()).collect();
-        let inner = borrow_inner(&self.inner);
+        let (cell, path) = route_parent(&self.inner, name)?;
+        let name = path.as_str();
+        let inner = borrow_inner(&cell);
         match &*inner {
             H5FileInner::Writer(writer) => {
                 let idx = writer.create_vlen_sequence_dataset(name, T::hdf5_type(), &images)?;
                 let parts = writer.dataset_handle_parts(idx, &DatasetAccess::default())?;
-                Ok(H5Dataset::new_writer(clone_inner(&self.inner), idx, parts))
+                Ok(H5Dataset::new_writer(clone_inner(&cell), idx, parts))
             }
             H5FileInner::Reader(_) => {
                 Err(Hdf5Error::InvalidState("cannot write in read mode".into()))
@@ -909,13 +1031,15 @@ impl H5File {
         chunk_size: usize,
         pipeline: FilterPipeline,
     ) -> Result<H5Dataset> {
-        let inner = borrow_inner(&self.inner);
+        let (cell, path) = route_parent(&self.inner, name)?;
+        let name = path.as_str();
+        let inner = borrow_inner(&cell);
         match &*inner {
             H5FileInner::Writer(writer) => {
                 let idx = writer
                     .create_vlen_string_dataset_compressed(name, strings, chunk_size, pipeline)?;
                 let parts = writer.dataset_handle_parts(idx, &DatasetAccess::default())?;
-                Ok(H5Dataset::new_writer(clone_inner(&self.inner), idx, parts))
+                Ok(H5Dataset::new_writer(clone_inner(&cell), idx, parts))
             }
             H5FileInner::Reader(_) => {
                 Err(Hdf5Error::InvalidState("cannot write in read mode".into()))
@@ -934,13 +1058,15 @@ impl H5File {
         chunk_size: usize,
         pipeline: Option<FilterPipeline>,
     ) -> Result<H5Dataset> {
-        let inner = borrow_inner(&self.inner);
+        let (cell, path) = route_parent(&self.inner, name)?;
+        let name = path.as_str();
+        let inner = borrow_inner(&cell);
         match &*inner {
             H5FileInner::Writer(writer) => {
                 let idx =
                     writer.create_appendable_vlen_string_dataset(name, chunk_size, pipeline)?;
                 let parts = writer.dataset_handle_parts(idx, &DatasetAccess::default())?;
-                Ok(H5Dataset::new_writer(clone_inner(&self.inner), idx, parts))
+                Ok(H5Dataset::new_writer(clone_inner(&cell), idx, parts))
             }
             H5FileInner::Reader(_) => {
                 Err(Hdf5Error::InvalidState("cannot write in read mode".into()))
@@ -951,7 +1077,9 @@ impl H5File {
 
     /// Append variable-length strings to an existing chunked vlen string dataset.
     pub fn append_vlen_strings(&self, name: &str, strings: &[&str]) -> Result<()> {
-        let inner = borrow_inner(&self.inner);
+        let (cell, path) = route(&self.inner, name)?;
+        let name = path.as_str();
+        let inner = borrow_inner(&cell);
         match &*inner {
             H5FileInner::Writer(writer) => {
                 let ds_index = writer.open_dataset_index(name)?;
@@ -974,7 +1102,9 @@ impl H5File {
     /// variable-length values — is freed for reuse by later writes in this
     /// session (the file itself does not shrink).
     pub fn delete_dataset(&self, name: &str) -> Result<()> {
-        let inner = borrow_inner(&self.inner);
+        let (cell, path) = route_parent(&self.inner, name)?;
+        let name = path.as_str();
+        let inner = borrow_inner(&cell);
         match &*inner {
             H5FileInner::Writer(writer) => {
                 writer.delete_dataset(name)?;
@@ -993,7 +1123,9 @@ impl H5File {
     /// and a `name` that is itself a hard link's path removes just that
     /// link.
     pub fn delete_group(&self, name: &str) -> Result<()> {
-        let inner = borrow_inner(&self.inner);
+        let (cell, path) = route_parent(&self.inner, name)?;
+        let name = path.as_str();
+        let inner = borrow_inner(&cell);
         match &*inner {
             H5FileInner::Writer(writer) => {
                 writer.delete_group(name)?;
@@ -1047,9 +1179,11 @@ impl H5File {
     /// (H5Dint.c:1533-1545), and so does this.
     pub fn dataset_with(&self, name: &str, access: DatasetAccess) -> Result<H5Dataset> {
         access.validate()?;
+        let (cell, path) = route(&self.inner, name)?;
+        let name = path.as_str();
         // Exclusive: an open puts its access properties in force on the
         // dataset, which every later read of it is resolved under.
-        let mut inner = borrow_inner_mut(&self.inner);
+        let mut inner = borrow_inner_mut(&cell);
         match &mut *inner {
             H5FileInner::Reader(reader) => {
                 // The reader's open gate reports *why* a name cannot be
@@ -1057,13 +1191,13 @@ impl H5File {
                 // both present in the listing, and neither is an absence.
                 let (open, info) = reader.open_dataset_with(name, &access)?;
                 Ok(H5Dataset::new_reader(
-                    clone_inner(&self.inner),
+                    clone_inner(&cell),
                     name.to_string(),
                     info,
                     open,
                 ))
             }
-            H5FileInner::Writer(writer) => self.writer_dataset(writer, name, &access),
+            H5FileInner::Writer(writer) => writer_dataset(&cell, writer, name, &access),
             H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".to_string())),
         }
     }
@@ -1111,29 +1245,15 @@ impl H5File {
     /// open of this dataset is still holding.
     pub fn dataset_writer_with(&self, name: &str, access: DatasetAccess) -> Result<H5Dataset> {
         access.validate()?;
-        let inner = borrow_inner(&self.inner);
+        let (cell, path) = route(&self.inner, name)?;
+        let inner = borrow_inner(&cell);
         match &*inner {
-            H5FileInner::Writer(writer) => self.writer_dataset(writer, name, &access),
+            H5FileInner::Writer(writer) => writer_dataset(&cell, writer, &path, &access),
             H5FileInner::Reader(_) => Err(Hdf5Error::InvalidState(
                 "cannot open a dataset_writer in read mode; use dataset() instead".to_string(),
             )),
             H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".to_string())),
         }
-    }
-
-    fn writer_dataset(
-        &self,
-        writer: &crate::io::writer::Hdf5Writer,
-        name: &str,
-        access: &DatasetAccess,
-    ) -> Result<H5Dataset> {
-        let index = writer.open_dataset_index(name)?;
-        let parts = writer.dataset_handle_parts(index, access)?;
-        Ok(H5Dataset::new_writer(
-            clone_inner(&self.inner),
-            index,
-            parts,
-        ))
     }
 
     /// Return the names of all datasets in the root group.
@@ -1332,8 +1452,6 @@ impl H5FileOptions {
     /// mode — and, like that one, it propagates down a chain of links, which
     /// is what a lapl does upstream (measured: a two-hop chain resolves its
     /// second hop under the prefix given at the first).
-    ///
-    /// Read-side only: nothing the writer does traverses an external link.
     pub fn elink_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.elink_prefix = Some(prefix.into());
         self
@@ -1638,28 +1756,9 @@ impl H5FileOptions {
         }
     }
 
-    /// The mirror of [`refuse_create_only_options`](Self::refuse_create_only_options)
-    /// for the options only a read-mode open can honour, refused by the two
-    /// openers that produce a writer.
-    ///
-    /// [`elink_prefix`](Self::elink_prefix) is one because nothing on the
-    /// write side traverses an external link, so a file opened for writing
-    /// would silently never use it.
-    fn refuse_read_only_options(&self) -> Result<()> {
-        if self.elink_prefix.is_none() {
-            return Ok(());
-        }
-        Err(Hdf5Error::InvalidState(
-            "these options only take effect when opening a file for reading: \
-             elink_prefix"
-                .to_string(),
-        ))
-    }
-
     /// Create a new HDF5 file at `path` with the configured options.
     pub fn create<P: AsRef<Path>>(self, path: P) -> Result<H5File> {
-        self.refuse_read_only_options()?;
-        let writer = Hdf5Writer::create_with_options(
+        let mut writer = Hdf5Writer::create_with_options(
             path.as_ref(),
             crate::io::writer::FileCreateOptions {
                 locking: self.resolved_locking(),
@@ -1671,6 +1770,7 @@ impl H5FileOptions {
                 file_space: self.resolved_file_space(),
             },
         )?;
+        writer.set_elink_prefix(self.elink_prefix);
         Ok(H5File {
             inner: new_shared(H5FileInner::Writer(Box::new(writer))),
         })
@@ -1689,8 +1789,9 @@ impl H5FileOptions {
     /// Open an existing HDF5 file for read/write with the configured options.
     pub fn open_rw<P: AsRef<Path>>(self, path: P) -> Result<H5File> {
         self.refuse_create_only_options()?;
-        self.refuse_read_only_options()?;
-        let writer = Hdf5Writer::open_append_with_locking(path.as_ref(), self.resolved_locking())?;
+        let mut writer =
+            Hdf5Writer::open_append_with_locking(path.as_ref(), self.resolved_locking())?;
+        writer.set_elink_prefix(self.elink_prefix);
         Ok(H5File {
             inner: new_shared(H5FileInner::Writer(Box::new(writer))),
         })

@@ -429,7 +429,7 @@ struct Origin {
 /// libhdf5's `H5L_NUM_LINKS` (the `H5Pset_nlinks` default). Two files that
 /// link to each other form a cycle whose every hop opens a fresh target, so it
 /// is this count, not target identity, that terminates the walk.
-const MAX_EXTERNAL_HOPS: usize = 16;
+pub(crate) const MAX_EXTERNAL_HOPS: usize = 16;
 
 /// The metadata read attempts a SWMR reader starts with: libhdf5's
 /// `H5F_SWMR_METADATA_READ_ATTEMPTS`, used when `H5Pset_metadata_read_attempts`
@@ -2179,7 +2179,7 @@ fn lock_cache<T>(cache: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 /// Refuse a crossing past the external-link hop budget.
-fn check_external_hops(name: &str, hops: usize) -> IoResult<()> {
+pub(crate) fn check_external_hops(name: &str, hops: usize) -> IoResult<()> {
     if hops == 0 {
         return Err(crate::io::IoError::InvalidState(format!(
             "resolving '{name}' crossed more than {MAX_EXTERNAL_HOPS} external links \
@@ -5055,7 +5055,7 @@ impl Hdf5Reader {
     /// `HDF5_EXT_PREFIX` and `H5Pset_elink_prefix` (H5Lexternal.c:210-215),
     /// a virtual dataset's source is `H5F_PREFIX_VDS` with
     /// `HDF5_VDS_PREFIX` and `H5Pset_virtual_prefix` (H5Dvirtual.c:877-882).
-    fn prefix_open_candidates(
+    pub(crate) fn prefix_open_candidates(
         path: &Path,
         source_dir: &Path,
         env_var: &str,

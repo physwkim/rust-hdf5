@@ -891,11 +891,10 @@ fn an_external_link_cycle_stops_at_the_link_bound() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Write mode carries external links through a rewrite but never follows one:
-/// every write-side path that crosses one is refused by name, and the link
-/// itself survives the session intact.
+/// Write mode follows an external link into its target as libhdf5 `r+` does,
+/// and the link itself survives the session intact.
 #[test]
-fn write_mode_refuses_every_path_through_an_external_link() {
+fn write_mode_writes_through_an_external_link_into_its_target() {
     let _env = env_lock();
     let Some(py) = python() else { return };
     let dir = tmp_dir("extlink_write");
@@ -906,7 +905,9 @@ fn write_mode_refuses_every_path_through_an_external_link() {
         py,
         &target,
         "with h5py.File(PATH, 'w') as f:\n\
-         \x20   f.create_group('g').create_dataset('d', data=np.arange(2, dtype='<i4'))\n",
+         \x20   g = f.create_group('g')\n\
+         \x20   g.create_dataset('d', data=np.arange(2, dtype='<i4'))\n\
+         \x20   g.create_dataset('e', data=np.arange(2, dtype='<i4'))\n",
     );
     h5py_write(
         py,
@@ -916,44 +917,41 @@ fn write_mode_refuses_every_path_through_an_external_link() {
          \x20   f['ext'] = h5py.ExternalLink('target.h5', '/g')\n",
     );
 
-    let refused = |err: Option<Hdf5Error>, what: &str| match err {
-        Some(Hdf5Error::Unsupported(why)) => {
-            assert!(why.contains("external link 'ext'"), "{what}: {why}");
-        }
-        other => panic!("{what} must be refused by name, got {other:?}"),
-    };
-
+    std::env::remove_var("HDF5_EXT_PREFIX");
     {
         let file = H5File::open_rw(&master).unwrap();
-        refused(file.dataset_writer("ext").err(), "reopening the link");
-        refused(
-            file.new_dataset::<i32>()
-                .shape([2usize])
-                .create("ext/new")
-                .err(),
-            "creating through the link",
-        );
-        refused(file.delete_dataset("ext").err(), "deleting the link");
-        refused(
-            file.delete_group("ext/g").err(),
-            "deleting through the link",
-        );
-        refused(
-            file.create_group("ext/sub").err(),
-            "creating a group through the link",
-        );
-        // Something unrelated still writes, and the link rides through it.
+        file.dataset_writer("ext/d")
+            .unwrap()
+            .write_raw(&[5i32, 6])
+            .unwrap();
         file.new_dataset::<i32>()
             .shape([2usize])
-            .create("added")
+            .create("ext/new")
             .unwrap()
             .write_raw(&[7i32, 8])
             .unwrap();
+        file.create_group("ext/sub").unwrap();
+        file.delete_dataset("ext/e").unwrap();
+        match file.delete_dataset("ext").err() {
+            Some(Hdf5Error::Unsupported(why)) => {
+                assert!(why.contains("external link 'ext'"), "{why}");
+            }
+            other => panic!("removing the link itself must be refused by name, got {other:?}"),
+        }
         file.close().unwrap();
     }
 
-    std::env::remove_var("HDF5_EXT_PREFIX");
+    h5py_write(
+        py,
+        &target,
+        "with h5py.File(PATH, 'r') as f:\n\
+         \x20   assert list(f['g/d'][()]) == [5, 6]\n\
+         \x20   assert list(f['g/new'][()]) == [7, 8]\n\
+         \x20   assert isinstance(f['g/sub'], h5py.Group)\n\
+         \x20   assert 'e' not in f['g']\n",
+    );
     let file = H5File::open(&master).unwrap();
+    assert_eq!(file.dataset_names(), ["local"]);
     match file.root_group().link_class("ext").unwrap() {
         LinkClass::External { file, path } => {
             assert_eq!(file, "target.h5");
@@ -964,7 +962,7 @@ fn write_mode_refuses_every_path_through_an_external_link() {
     // And the reader still follows it after the writer touched the file.
     assert_eq!(
         file.dataset("ext/d").unwrap().read_raw::<i32>().unwrap(),
-        vec![0, 1]
+        vec![5, 6]
     );
     drop(file);
 

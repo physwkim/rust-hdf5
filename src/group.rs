@@ -19,7 +19,10 @@
 
 use crate::dataset::{DatasetAccess, DatasetBuilder, H5Dataset};
 use crate::error::{Hdf5Error, Result};
-use crate::file::{borrow_inner, borrow_inner_mut, clone_inner, H5FileInner, SharedInner};
+use crate::file::{
+    borrow_inner, borrow_inner_mut, clone_inner, route, route_parent, same_inner, H5FileInner,
+    SharedInner,
+};
 use crate::format::creation_order::CreationOrder;
 use crate::format::messages::attribute::AttributeMessage;
 use crate::format::messages::filter::FilterPipeline;
@@ -66,11 +69,13 @@ impl H5Group {
         } else {
             format!("{}/{}", self.name, name)
         };
+        let (cell, landed) = route_parent(&self.file_inner, &full_name)?;
+        let full_name = format!("/{}", landed.trim_start_matches('/'));
 
-        let inner = borrow_inner(&self.file_inner);
+        let inner = borrow_inner(&cell);
         match &*inner {
             H5FileInner::Writer(writer) => {
-                writer.create_group(&self.name, name)?;
+                writer.create_group("/", full_name.trim_start_matches('/'))?;
             }
             H5FileInner::Reader(_) => {
                 return Err(Hdf5Error::InvalidState(
@@ -84,7 +89,7 @@ impl H5Group {
         drop(inner);
 
         Ok(H5Group {
-            file_inner: clone_inner(&self.file_inner),
+            file_inner: cell,
             name: full_name,
         })
     }
@@ -109,10 +114,17 @@ impl H5Group {
     /// data.link("data", "/instrument/data").unwrap();
     /// ```
     pub fn link(&self, link_name: &str, target_path: &str) -> Result<()> {
-        let inner = borrow_inner(&self.file_inner);
+        let (cell, parent) = route(&self.file_inner, &self.name)?;
+        let (target_cell, target_path) = route(&self.file_inner, target_path)?;
+        if !same_inner(&cell, &target_cell) {
+            return Err(Hdf5Error::InvalidState(
+                "interfile hard links are not allowed".into(),
+            ));
+        }
+        let inner = borrow_inner(&cell);
         match &*inner {
             H5FileInner::Writer(writer) => {
-                writer.create_hard_link(&self.name, link_name, target_path)?;
+                writer.create_hard_link(&parent, link_name, &target_path)?;
                 Ok(())
             }
             H5FileInner::Reader(_) => Err(Hdf5Error::InvalidState(
@@ -204,7 +216,8 @@ impl H5Group {
         } else {
             format!("{}/{}", self.name.trim_start_matches('/'), name)
         };
-        let inner = borrow_inner(&self.file_inner);
+        let (cell, full_name) = route_parent(&self.file_inner, &full_name)?;
+        let inner = borrow_inner(&cell);
         match &*inner {
             H5FileInner::Writer(writer) => {
                 writer.commit_datatype(&full_name, datatype)?;
@@ -219,10 +232,11 @@ impl H5Group {
 
     /// Both symbolic-link constructors, behind one writer-mode check.
     fn create_symbolic_link(&self, link_name: &str, target: LinkTarget) -> Result<()> {
-        let inner = borrow_inner(&self.file_inner);
+        let (cell, parent) = route(&self.file_inner, &self.name)?;
+        let inner = borrow_inner(&cell);
         match &*inner {
             H5FileInner::Writer(writer) => {
-                writer.create_symbolic_link(&self.name, link_name, target)?;
+                writer.create_symbolic_link(&parent, link_name, target)?;
                 Ok(())
             }
             H5FileInner::Reader(_) => Err(Hdf5Error::InvalidState(
@@ -240,11 +254,12 @@ impl H5Group {
             format!("{}/{}", self.name, name)
         };
 
+        let (cell, full_name) = route(&self.file_inner, &full_name)?;
         // Verify the group exists by consulting the reader's actual group
         // set (derived from link records), not inferred dataset prefixes.
         // This opens empty groups, attribute-only groups, and
         // subgroup-only groups, which have no datasets beneath them.
-        let inner = borrow_inner(&self.file_inner);
+        let inner = borrow_inner(&cell);
         let full_name = match &*inner {
             H5FileInner::Reader(reader) => {
                 let group_path = full_name.trim_start_matches('/');
@@ -278,7 +293,7 @@ impl H5Group {
         drop(inner);
 
         Ok(H5Group {
-            file_inner: clone_inner(&self.file_inner),
+            file_inner: cell,
             name: full_name,
         })
     }
@@ -376,16 +391,13 @@ impl H5Group {
             format!("{}/{}", trimmed, name)
         };
 
-        let inner = borrow_inner(&self.file_inner);
+        let (cell, full_name) = route_parent(&self.file_inner, &full_name)?;
+        let inner = borrow_inner(&cell);
         match &*inner {
             H5FileInner::Writer(writer) => {
                 let idx = writer.create_vlen_string_dataset(&full_name, strings, &dims, charset)?;
                 let parts = writer.dataset_handle_parts(idx, &DatasetAccess::default())?;
-                Ok(H5Dataset::new_writer(
-                    clone_inner(&self.file_inner),
-                    idx,
-                    parts,
-                ))
+                Ok(H5Dataset::new_writer(clone_inner(&cell), idx, parts))
             }
             H5FileInner::Reader(_) => {
                 Err(Hdf5Error::InvalidState("cannot write in read mode".into()))
@@ -421,17 +433,14 @@ impl H5Group {
             format!("{}/{}", trimmed, name)
         };
 
-        let inner = borrow_inner(&self.file_inner);
+        let (cell, full_name) = route_parent(&self.file_inner, &full_name)?;
+        let inner = borrow_inner(&cell);
         match &*inner {
             H5FileInner::Writer(writer) => {
                 let idx =
                     writer.create_vlen_sequence_dataset(&full_name, T::hdf5_type(), &images)?;
                 let parts = writer.dataset_handle_parts(idx, &DatasetAccess::default())?;
-                Ok(H5Dataset::new_writer(
-                    clone_inner(&self.file_inner),
-                    idx,
-                    parts,
-                ))
+                Ok(H5Dataset::new_writer(clone_inner(&cell), idx, parts))
             }
             H5FileInner::Reader(_) => {
                 Err(Hdf5Error::InvalidState("cannot write in read mode".into()))
@@ -458,18 +467,15 @@ impl H5Group {
             format!("{}/{}", trimmed, name)
         };
 
-        let inner = borrow_inner(&self.file_inner);
+        let (cell, full_name) = route_parent(&self.file_inner, &full_name)?;
+        let inner = borrow_inner(&cell);
         match &*inner {
             H5FileInner::Writer(writer) => {
                 let idx = writer.create_vlen_string_dataset_compressed(
                     &full_name, strings, chunk_size, pipeline,
                 )?;
                 let parts = writer.dataset_handle_parts(idx, &DatasetAccess::default())?;
-                Ok(H5Dataset::new_writer(
-                    clone_inner(&self.file_inner),
-                    idx,
-                    parts,
-                ))
+                Ok(H5Dataset::new_writer(clone_inner(&cell), idx, parts))
             }
             H5FileInner::Reader(_) => {
                 Err(Hdf5Error::InvalidState("cannot write in read mode".into()))
@@ -496,17 +502,14 @@ impl H5Group {
             format!("{}/{}", trimmed, name)
         };
 
-        let inner = borrow_inner(&self.file_inner);
+        let (cell, full_name) = route_parent(&self.file_inner, &full_name)?;
+        let inner = borrow_inner(&cell);
         match &*inner {
             H5FileInner::Writer(writer) => {
                 let idx = writer
                     .create_appendable_vlen_string_dataset(&full_name, chunk_size, pipeline)?;
                 let parts = writer.dataset_handle_parts(idx, &DatasetAccess::default())?;
-                Ok(H5Dataset::new_writer(
-                    clone_inner(&self.file_inner),
-                    idx,
-                    parts,
-                ))
+                Ok(H5Dataset::new_writer(clone_inner(&cell), idx, parts))
             }
             H5FileInner::Reader(_) => {
                 Err(Hdf5Error::InvalidState("cannot write in read mode".into()))
@@ -524,7 +527,8 @@ impl H5Group {
             format!("{}/{}", trimmed, name)
         };
 
-        let inner = borrow_inner(&self.file_inner);
+        let (cell, full_name) = route(&self.file_inner, &full_name)?;
+        let inner = borrow_inner(&cell);
         match &*inner {
             H5FileInner::Writer(writer) => {
                 let ds_index = writer.open_dataset_index(&full_name)?;
@@ -561,16 +565,13 @@ impl H5Group {
             format!("{}/{}", trimmed, name)
         };
 
-        let inner = borrow_inner(&self.file_inner);
+        let (cell, full_name) = route(&self.file_inner, &full_name)?;
+        let inner = borrow_inner(&cell);
         match &*inner {
             H5FileInner::Writer(writer) => {
                 let index = writer.open_dataset_index(&full_name)?;
                 let parts = writer.dataset_handle_parts(index, &access)?;
-                Ok(H5Dataset::new_writer(
-                    clone_inner(&self.file_inner),
-                    index,
-                    parts,
-                ))
+                Ok(H5Dataset::new_writer(clone_inner(&cell), index, parts))
             }
             H5FileInner::Reader(_) => Err(Hdf5Error::InvalidState(
                 "cannot open a dataset_writer in read mode; use dataset() instead".into(),
@@ -757,6 +758,12 @@ impl H5Group {
         } else {
             format!("{}/{}", self.name.trim_start_matches('/'), name)
         };
+        let (cell, landed) = route_parent(&self.file_inner, &full_name)?;
+        if !same_inner(&cell, &self.file_inner) {
+            let (dir, leaf) = landed.rsplit_once('/').unwrap_or(("", &landed));
+            return H5Group::new(cell, format!("/{}", dir.trim_start_matches('/')))
+                .link_class(leaf);
+        }
         let inner = borrow_inner(&self.file_inner);
         match &*inner {
             H5FileInner::Reader(reader) => reader

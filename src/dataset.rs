@@ -8,7 +8,9 @@ use std::borrow::Cow;
 
 use crate::attribute::AttrBuilder;
 use crate::error::{Hdf5Error, Result};
-use crate::file::{borrow_inner, clone_inner, same_inner, H5FileInner, SharedInner};
+use crate::file::{
+    borrow_inner, clone_inner, route, route_parent, same_inner, H5FileInner, SharedInner,
+};
 use crate::format::messages::datatype::{ByteOrder, DatatypeMessage};
 use crate::format::messages::fill_value::{negative_size, FillState};
 use crate::format::messages::filter::Filter;
@@ -734,28 +736,48 @@ impl<T: H5Type> DatasetBuilder<T> {
     ///
     /// The name is the link name within the root group (e.g. `"data"` or
     /// `"group1/data"` once nested groups are supported).
-    pub fn create(self, name: &str) -> Result<H5Dataset> {
+    pub fn create(mut self, name: &str) -> Result<H5Dataset> {
         // A committed type is resolved before the dataset exists and recorded
         // after, here rather than in each storage path: every path reaches
         // this one return, so a dataset can never be built on a committed
         // type and then fail to say so — which would silently write the type
         // out in full instead of pointing at the object.
         let committed = self.resolve_committed_type()?;
-        let file_inner = clone_inner(&self.file_inner);
-        let ds = self.create_object(name, committed.as_ref().map(|(_, dt)| dt.clone()))?;
-        if let (Some((share, _)), DatasetInfo::Writer { index, .. }) = (committed, &ds.info) {
-            let inner = borrow_inner(&file_inner);
-            if let H5FileInner::Writer(writer) = &*inner {
-                writer.share_committed_type(*index, share);
+        let (file_inner, landed) = route_parent(&self.file_inner, &self.full_name(name))?;
+        let name = if same_inner(&file_inner, &self.file_inner) {
+            name.to_string()
+        } else {
+            self.file_inner = clone_inner(&file_inner);
+            self.group_path = None;
+            landed
+        };
+        let ds = self.create_object(&name, committed.as_ref().map(|(_, _, dt)| dt.clone()))?;
+        // A type committed in another file is copied, not shared, as libhdf5
+        // does for a dataset an external link puts in another file.
+        if let (Some((type_file, share, _)), DatasetInfo::Writer { index, .. }) =
+            (committed, &ds.info)
+        {
+            if same_inner(&type_file, &file_inner) {
+                let inner = borrow_inner(&file_inner);
+                if let H5FileInner::Writer(writer) = &*inner {
+                    writer.share_committed_type(*index, share);
+                }
             }
         }
         Ok(ds)
     }
 
-    /// The committed datatype this dataset is built on, with the type it
-    /// holds; `None` when [`committed_type`](Self::committed_type) was not
-    /// called.
-    fn resolve_committed_type(&self) -> Result<Option<(usize, DatatypeMessage)>> {
+    fn full_name(&self, name: &str) -> String {
+        match self.group_path.as_deref() {
+            Some(gp) if gp != "/" => format!("{}/{}", gp.trim_start_matches('/'), name),
+            _ => name.to_string(),
+        }
+    }
+
+    /// The committed datatype this dataset is built on — the file holding
+    /// it, its index there and the type it holds; `None` when
+    /// [`committed_type`](Self::committed_type) was not called.
+    fn resolve_committed_type(&self) -> Result<Option<(SharedInner, usize, DatatypeMessage)>> {
         let Some(path) = self.committed_type.as_deref() else {
             return Ok(None);
         };
@@ -769,30 +791,25 @@ impl<T: H5Type> DatasetBuilder<T> {
                 "a dataset cannot be built on a committed datatype and hold references".into(),
             ));
         }
-        let inner = borrow_inner(&self.file_inner);
-        match &*inner {
-            H5FileInner::Writer(writer) => Ok(Some(writer.committed_datatype_for_share(path)?)),
-            H5FileInner::Reader(_) => Err(Hdf5Error::InvalidState(
-                "cannot create a dataset in read mode".into(),
-            )),
-            H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".into())),
-        }
+        let (file, path) = route(&self.file_inner, path)?;
+        let inner = borrow_inner(&file);
+        let (share, datatype) = match &*inner {
+            H5FileInner::Writer(writer) => writer.committed_datatype_for_share(&path)?,
+            H5FileInner::Reader(_) => {
+                return Err(Hdf5Error::InvalidState(
+                    "cannot create a dataset in read mode".into(),
+                ))
+            }
+            H5FileInner::Closed => return Err(Hdf5Error::InvalidState("file is closed".into())),
+        };
+        drop(inner);
+        Ok(Some((file, share, datatype)))
     }
 
     /// Everything [`create`](Self::create) does apart from recording the
     /// committed-type share; `committed` is the type that object holds.
     fn create_object(self, name: &str, committed: Option<DatatypeMessage>) -> Result<H5Dataset> {
-        // Build the full name: if created within a group, prefix with group path
-        let full_name = if let Some(ref gp) = self.group_path {
-            if gp == "/" {
-                name.to_string()
-            } else {
-                let trimmed = gp.trim_start_matches('/');
-                format!("{}/{}", trimmed, name)
-            }
-        } else {
-            name.to_string()
-        };
+        let full_name = self.full_name(name);
 
         let datatype = if let Some(kind) = self.references {
             // The element is measured in file addresses, and only the writer

@@ -461,27 +461,34 @@ fn an_elink_prefix_reaches_the_second_hop_of_a_chain() {
     std::fs::remove_dir_all(&root).ok();
 }
 
-/// The prefix is a read-mode property: nothing on the write side traverses an
-/// external link, so an open that produces a writer refuses it rather than
-/// accepting a setting it would never consult.
+/// libhdf5 opened `r+` searches a link's target the same way, so an open that
+/// produces a writer takes the prefix and follows it.
 #[test]
-fn a_write_mode_open_refuses_an_elink_prefix() {
+fn a_write_mode_open_searches_an_elink_prefix_in_the_same_order() {
     let _env = env_lock();
     let root = root("elink_write");
-    let path = root.join("home").join("w.h5");
-    assert!(H5File::options()
+    sources(&root);
+    let master = linking_file(&root);
+    let reads = |prefix: Option<&str>| {
+        let mut options = H5File::options();
+        if let Some(p) = prefix {
+            options = options.elink_prefix(p);
+        }
+        let file = options.open_rw(&master).unwrap();
+        let data = file.dataset("ext").ok()?.read_raw::<i32>().unwrap();
+        Some(data[0])
+    };
+    assert_eq!(reads(None), None);
+    assert_eq!(reads(Some(&dir_str(&root, "far"))), Some(1));
+    neighbour(&root);
+    assert_eq!(reads(Some(&dir_str(&root, "far"))), Some(1));
+    assert_eq!(reads(None), Some(9));
+    H5File::options()
         .elink_prefix(dir_str(&root, "far"))
-        .create(&path)
-        .is_err());
-    H5File::create(&path).unwrap().close().unwrap();
-    assert!(H5File::options()
-        .elink_prefix(dir_str(&root, "far"))
-        .open_rw(&path)
-        .is_err());
-    assert!(H5File::options()
-        .elink_prefix(dir_str(&root, "far"))
-        .open(&path)
-        .is_ok());
+        .create(root.join("home").join("created.h5"))
+        .unwrap()
+        .close()
+        .unwrap();
     std::fs::remove_dir_all(&root).ok();
 }
 

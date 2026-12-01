@@ -29,6 +29,7 @@ pub struct H5NamedDatatype {
 
 impl H5NamedDatatype {
     pub(crate) fn open(file_inner: SharedInner, name: String) -> Result<Self> {
+        let (file_inner, name) = crate::file::route(&file_inner, &name)?;
         let handle = Self { file_inner, name };
         handle.with_reader(|reader, name| Ok(reader.named_datatype_info(name).map(drop)?))?;
         Ok(handle)
