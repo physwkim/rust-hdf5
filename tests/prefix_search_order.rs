@@ -718,6 +718,53 @@ fn a_second_open_may_not_disagree_about_the_efile_prefix() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// libhdf5 finds an open by object address (`H5FO_opened`, H5Dint.c:1496),
+/// so an open through a hard link joins the open of the dataset it names.
+///
+/// Measured (both references), with `d2` a hard link to `d` and `d` open
+/// under `far`: `d2` under `other` is refused, `d2` under `far` reads 7, and
+/// once both are closed `d2` under `other` reads 9.
+#[test]
+fn a_hard_link_joins_the_open_of_the_dataset_it_names() {
+    let _env = env_lock();
+    let root = root("efile_alias");
+    raw(&root.join("far"), 7);
+    raw(&root.join("other"), 9);
+    let ext = root.join("home").join("ext.h5");
+    {
+        let file = H5File::create(&ext).unwrap();
+        file.new_dataset::<i32>()
+            .shape([4usize])
+            .external(&[("raw.bin", 0, 16)])
+            .create("d")
+            .unwrap();
+        file.root_group().link("d2", "/d").unwrap();
+        file.close().unwrap();
+    }
+    let far = || DatasetAccess::new().efile_prefix(dir_str(&root, "far"));
+    let other = || DatasetAccess::new().efile_prefix(dir_str(&root, "other"));
+
+    let file = H5File::open(&ext).unwrap();
+    let held = file.dataset_with("d", far()).unwrap();
+    assert!(
+        file.dataset_with("d2", other()).is_err(),
+        "the alias joins the open of `d`, which disagrees about the prefix"
+    );
+    let alias = file.dataset_with("d2", far()).unwrap();
+    assert_eq!(alias.read_raw::<i32>().unwrap(), vec![7; 4]);
+
+    drop((held, alias));
+    assert_eq!(
+        file.dataset_with("d2", other())
+            .unwrap()
+            .read_raw::<i32>()
+            .unwrap(),
+        vec![9; 4],
+        "with every handle closed the alias sets its own prefix"
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
 /// An open that differs only in a property `HDF5_EXTFILE_PREFIX` shadows
 /// still agrees, because what `H5D__open_name` compares is the *expanded*
 /// prefix (H5Dint.c:1533-1545) — measured under both references: with the

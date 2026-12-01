@@ -1211,7 +1211,7 @@ impl ChunkImageCacheState {
 pub(crate) type HeldChunkCache = (u64, std::sync::Arc<ChunkIndexCache>);
 
 mod dataset_table {
-    use super::{ChunkIndexCache, DatasetReadInfo, HeldChunkCache, VirtualPlan};
+    use super::{ChunkIndexCache, DatasetKey, DatasetReadInfo, HeldChunkCache, VirtualPlan};
     use crate::io::IoResult;
     use std::sync::{Arc, Mutex};
 
@@ -1229,6 +1229,8 @@ mod dataset_table {
         /// walk recorded twice keeps its first position, which is the entry a
         /// scan from the front would have found.
         by_name: std::collections::HashMap<String, usize>,
+        /// Per entry, the dataset it names. Parallel to `list`.
+        keys: Vec<DatasetKey>,
         /// Per entry, what reads derive from it. Parallel to `list`.
         derived: Vec<Derived>,
     }
@@ -1250,22 +1252,29 @@ mod dataset_table {
             for (i, ds) in list.iter().enumerate() {
                 by_name.entry(ds.name.clone()).or_insert(i);
             }
+            let keys = list
+                .iter()
+                .map(|ds| DatasetKey::Header(ds.object_header_address))
+                .collect();
             let derived = list.iter().map(|_| Derived::default()).collect();
             Self {
                 list,
                 by_name,
+                keys,
                 derived,
             }
         }
 
         pub(super) fn push(
             &mut self,
+            key: DatasetKey,
             info: DatasetReadInfo,
             cache: Option<HeldChunkCache>,
         ) -> usize {
             let i = self.list.len();
             self.by_name.entry(info.name.clone()).or_insert(i);
             self.list.push(info);
+            self.keys.push(key);
             self.derived.push(Derived {
                 chunk_cache: Mutex::new(cache),
                 ..Derived::default()
@@ -1288,6 +1297,10 @@ mod dataset_table {
 
         pub(super) fn get(&self, name: &str) -> Option<&DatasetReadInfo> {
             self.list.get(self.position(name)?)
+        }
+
+        pub(super) fn key(&self, i: usize) -> DatasetKey {
+            self.keys[i]
         }
 
         pub(super) fn iter(&self) -> std::slice::Iter<'_, DatasetReadInfo> {
@@ -1446,7 +1459,7 @@ mod cross_files {
         pub(super) fn get_or_open(
             &self,
             path: &Path,
-            owner: Claim<'_>,
+            owner: Claim,
             open: impl FnOnce(&Path) -> IoResult<Hdf5Reader>,
         ) -> IoResult<&Hdf5Reader> {
             let slot = self.slot_for(path, owner, open)?;
@@ -1458,7 +1471,7 @@ mod cross_files {
         pub(super) fn get_or_open_mut(
             &mut self,
             path: &Path,
-            owner: Claim<'_>,
+            owner: Claim,
             open: impl FnOnce(&Path) -> IoResult<Hdf5Reader>,
         ) -> IoResult<&mut Hdf5Reader> {
             let slot = self.slot_for(path, owner, open)?;
@@ -1473,7 +1486,7 @@ mod cross_files {
         fn slot_for(
             &self,
             path: &Path,
-            owner: Claim<'_>,
+            owner: Claim,
             open: impl FnOnce(&Path) -> IoResult<Hdf5Reader>,
         ) -> IoResult<usize> {
             let mut index = self.index();
@@ -1656,12 +1669,7 @@ pub struct Hdf5Reader {
     /// discovery walk reached plus the root group. This is what turns the
     /// address an object reference stores back into a name.
     object_paths: std::collections::HashMap<u64, String>,
-    /// The live open of each dataset, keyed by canonical path (no leading
-    /// `/`): libhdf5's `H5FO_opened`, which every open of the dataset joins
-    /// while one is alive (H5Dint.c:1496-1500, :1523-1528), so the first
-    /// open's properties and resolution hold for all of them. A dataset with
-    /// no live open is read under [`DatasetAccess::default`].
-    opens: std::sync::RwLock<std::collections::HashMap<String, std::sync::Weak<DatasetOpen>>>,
+    opens: std::sync::Arc<OpenRegistry>,
     stamps: ReferenceStamps,
     /// A write session's view only: the names of this file's datasets a
     /// read reached through another file, which the session must have
@@ -1696,6 +1704,7 @@ pub(crate) struct LiveFile {
     pub(crate) superblock_version: u8,
     pub(crate) object_paths: std::collections::HashMap<u64, String>,
     pub(crate) stamps: ReferenceStamps,
+    pub(crate) opens: std::sync::Arc<OpenRegistry>,
 }
 
 /// A live open on a dataset.
@@ -1705,6 +1714,94 @@ pub(crate) struct LiveFile {
 /// source, holds the strong one: "is this dataset still open" is answered by
 /// the holders themselves, and a handle's drop takes no lock on the file.
 pub(crate) type DatasetOpenToken = std::sync::Arc<DatasetOpen>;
+
+/// Which dataset an open belongs to, whatever name reached it: libhdf5 finds
+/// an open by object address (`H5FO_opened`, H5Dint.c:1496), so a hard link
+/// joins the open of the dataset it names.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Debug)]
+pub(crate) enum DatasetKey {
+    Header(u64),
+    /// The writer's dataset index: in a write session a header may not be
+    /// written yet, and a flush may move it.
+    Session(usize),
+}
+
+/// The live open of each dataset of one file — libhdf5's `H5FO_opened`,
+/// which every open of the dataset joins while one is alive
+/// (H5Dint.c:1496-1500, :1523-1528), so the first open's properties and
+/// resolution hold for all of them. A dataset with no live open is read
+/// under [`DatasetAccess::default`]. A write session and every view it
+/// reads through share one.
+#[derive(Default)]
+pub(crate) struct OpenRegistry(
+    std::sync::RwLock<std::collections::HashMap<DatasetKey, std::sync::Weak<DatasetOpen>>>,
+);
+
+impl OpenRegistry {
+    pub(crate) fn live(&self, key: DatasetKey) -> Option<DatasetOpenToken> {
+        let opens = self.0.read().unwrap_or_else(|e| e.into_inner());
+        opens.get(&key)?.upgrade()
+    }
+
+    fn is_open(&self, key: DatasetKey) -> bool {
+        let opens = self.0.read().unwrap_or_else(|e| e.into_inner());
+        opens.get(&key).is_some_and(|o| o.strong_count() > 0)
+    }
+
+    /// The live open of `key`, or a new one under `access` put in force.
+    fn join_or_register(&self, key: DatasetKey, access: &DatasetAccess) -> DatasetOpenToken {
+        if let Some(open) = self.live(key) {
+            return open;
+        }
+        let mut opens = self.0.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(open) = opens.get(&key).and_then(std::sync::Weak::upgrade) {
+            return open;
+        }
+        let open = DatasetOpen::new(access.clone());
+        opens.insert(key, std::sync::Arc::downgrade(&open));
+        open
+    }
+
+    /// Open the dataset `key` under `access`, or join its live open — which
+    /// first open wins, except that a joining open may not disagree about
+    /// the expanded external file prefix ([`prefix_conflict`]).
+    pub(crate) fn open(
+        &self,
+        key: DatasetKey,
+        access: &DatasetAccess,
+        source_dir: &Path,
+        name: impl FnOnce() -> String,
+    ) -> IoResult<DatasetOpenToken> {
+        let prefix = |a: &DatasetAccess| resolve_extfile_prefix(a.efile_prefix_value(), source_dir);
+        let mut opens = self.0.write().unwrap_or_else(|e| e.into_inner());
+        if let Some(open) = opens.get(&key).and_then(std::sync::Weak::upgrade) {
+            if prefix(&open.access) == prefix(access) {
+                return Ok(open);
+            }
+            drop(opens);
+            return Err(prefix_conflict(&name()));
+        }
+        let open = DatasetOpen::new(access.clone());
+        opens.insert(key, std::sync::Arc::downgrade(&open));
+        Ok(open)
+    }
+
+    fn reset_resolved(&self) {
+        let opens = self.0.read().unwrap_or_else(|e| e.into_inner());
+        for open in opens.values().filter_map(std::sync::Weak::upgrade) {
+            *lock_cache(&open.resolved) = Resolved::default();
+        }
+    }
+}
+
+/// `H5D__open_name` failing an open whose expanded external file prefix
+/// differs from the open it would join (H5Dint.c:1533-1545).
+fn prefix_conflict(name: &str) -> crate::io::IoError {
+    crate::io::IoError::InvalidState(format!(
+        "dataset {name:?} is already open under a different external file prefix, and \
+         libhdf5 refuses to join an open that disagrees about one"
+    ))
+}
 
 /// What one open of a dataset settles and resolves — libhdf5's shared
 /// dataset info, which the last close drops (`H5D__virtual_reset_layout`,
@@ -1861,8 +1958,8 @@ enum CrossFileOwner {
     /// written, so the reader's lifetime stands and the window is documented
     /// here rather than paid for with that redesign.
     Reader,
-    /// The virtual datasets that named this file as a source, by canonical
-    /// path in *this* reader. Dropped once none of them has a live open.
+    /// The virtual datasets of *this* reader that named this file as a
+    /// source. Dropped once none of them has a live open.
     ///
     /// `H5D__virtual_open_source_dset` leaves the source *dataset* open in
     /// the virtual dataset's shared layout (H5Dvirtual.c:901-902), and that
@@ -1873,41 +1970,37 @@ enum CrossFileOwner {
     /// read that needs it, survives a second virtual dataset naming the same
     /// file until *both* are closed, and goes at the last `H5Dclose` — not at
     /// `H5Fclose`.
-    VirtualOpens(std::collections::BTreeSet<String>),
+    VirtualOpens(std::collections::BTreeSet<DatasetKey>),
 }
 
 impl CrossFileOwner {
     /// Record that `also` now names this file too, keeping whichever
     /// ownership outlives the other. [`Reader`](Self::Reader) outlives every
     /// virtual open, so once a file is held that way it stays held.
-    fn widen(&mut self, also: Claim<'_>) {
+    fn widen(&mut self, also: Claim) {
         match (&mut *self, also) {
             (CrossFileOwner::Reader, _) => {}
             (slot, Claim::Reader) => *slot = CrossFileOwner::Reader,
             (CrossFileOwner::VirtualOpens(have), Claim::VirtualOpen(vds)) => {
-                if !have.contains(vds) {
-                    have.insert(vds.to_string());
-                }
+                have.insert(vds);
             }
         }
     }
 }
 
-/// The [`CrossFileOwner`] one crossing asks for: the reader itself, or the
-/// virtual dataset at this canonical path.
+/// The [`CrossFileOwner`] one crossing asks for: the reader itself, or a
+/// virtual dataset of it.
 #[derive(Clone, Copy)]
-enum Claim<'a> {
+enum Claim {
     Reader,
-    VirtualOpen(&'a str),
+    VirtualOpen(DatasetKey),
 }
 
-impl From<Claim<'_>> for CrossFileOwner {
-    fn from(claim: Claim<'_>) -> Self {
+impl From<Claim> for CrossFileOwner {
+    fn from(claim: Claim) -> Self {
         match claim {
             Claim::Reader => CrossFileOwner::Reader,
-            Claim::VirtualOpen(vds) => {
-                CrossFileOwner::VirtualOpens(std::iter::once(vds.to_string()).collect())
-            }
+            Claim::VirtualOpen(vds) => CrossFileOwner::VirtualOpens(std::iter::once(vds).collect()),
         }
     }
 }
@@ -3630,7 +3723,7 @@ impl Hdf5Reader {
             elink_prefix: None,
             external: Default::default(),
             external_resolved: Default::default(),
-            opens: Default::default(),
+            opens: file.opens,
             source_dir: file.source_dir,
             stamps: file.stamps,
             reached_back: Some(Default::default()),
@@ -3664,14 +3757,13 @@ impl Hdf5Reader {
             external_resolved,
             datatypes: _,
             object_paths: _,
-            opens,
+            opens: _,
             stamps: _,
             reached_back: _,
             refreshed: _,
         } = old;
         self.external = external;
         self.external_resolved = external_resolved;
-        self.opens = opens;
         datasets.into_chunk_caches()
     }
 
@@ -3687,28 +3779,18 @@ impl Hdf5Reader {
     /// Returns the dataset's catalog position, `None` when it is unreadable.
     pub(crate) fn place_dataset(
         &mut self,
+        key: DatasetKey,
         messages: DatasetMessages,
         cache: Option<HeldChunkCache>,
     ) -> Option<usize> {
         let path = messages.name.clone();
         match Self::dataset_read_info(&mut self.handle, &self.meta.ctx, messages) {
-            Ok(info) => Some(self.datasets.push(info, cache)),
+            Ok(info) => Some(self.datasets.push(key, info, cache)),
             Err(why) => {
                 self.unreadable.insert(path, why);
                 None
             }
         }
-    }
-
-    /// Puts `open` in force for `name`, as the catalog keys it, and returns
-    /// the dataset's catalog position.
-    pub(crate) fn place_open(
-        &mut self,
-        name: &str,
-        open: std::sync::Weak<DatasetOpen>,
-    ) -> Option<usize> {
-        self.opens_mut().insert(name.to_string(), open);
-        self.datasets.position(name)
     }
 
     pub(crate) fn place_root(
@@ -4943,7 +5025,7 @@ impl Hdf5Reader {
     /// by both kinds of crossing, and the wider ownership wins: a file an
     /// external link holds for this reader's life does not start expiring
     /// with a virtual dataset that also names it.
-    fn cross_file(&self, resolved: &Path, owner: Claim<'_>) -> IoResult<&Hdf5Reader> {
+    fn cross_file(&self, resolved: &Path, owner: Claim) -> IoResult<&Hdf5Reader> {
         self.external
             .get_or_open(resolved, owner, self.cross_file_opener())
     }
@@ -4973,12 +5055,10 @@ impl Hdf5Reader {
     /// an extent resolution run with no handle open at all (this crate
     /// resolves at `H5Fopen`, where libhdf5 has nothing to resolve yet).
     pub(crate) fn release_closed_virtual_sources(&mut self) {
-        let opens = self.opens.get_mut().unwrap_or_else(|e| e.into_inner());
+        let opens = &self.opens;
         self.external.release(|owner| match owner {
             CrossFileOwner::Reader => true,
-            CrossFileOwner::VirtualOpens(vds) => vds
-                .iter()
-                .any(|v| opens.get(v).is_some_and(|o| o.strong_count() > 0)),
+            CrossFileOwner::VirtualOpens(vds) => vds.iter().any(|&v| opens.is_open(v)),
         });
     }
 
@@ -5002,8 +5082,8 @@ impl Hdf5Reader {
     /// `HDF5_USE_FILE_LOCKING=FALSE`.
     ///
     /// What it is *not* is a target this reader holds for its own life:
-    /// `vds` — the canonical path of the virtual dataset naming the source —
-    /// owns the handle, and it goes when that dataset's last handle does
+    /// `vds`, the virtual dataset naming the source, owns the handle, and it
+    /// goes when that dataset's last handle does
     /// ([`CrossFileOwner::VirtualOpens`]).
     ///
     /// `None` where the file cannot be opened at all: `H5F_prefix_open_file`
@@ -5017,7 +5097,7 @@ impl Hdf5Reader {
     fn vds_source_file<'a>(
         &'a self,
         origin: &'a Self,
-        vds: &str,
+        vds: DatasetKey,
         open: &DatasetOpen,
         file_name: &str,
     ) -> Option<&'a Hdf5Reader> {
@@ -5790,7 +5870,7 @@ impl Hdf5Reader {
         if !owner.datasets.virtual_grows(pos) {
             return Ok(owner.read_view(pos)?.dims(info).to_vec());
         }
-        let open = owner.open_in_force(&info.name);
+        let open = owner.open_in_force(pos);
         Ok(owner.refresh_extent(pos, &open)?.dims.clone())
     }
 
@@ -6032,21 +6112,11 @@ impl Hdf5Reader {
         Ok(())
     }
 
-    fn opens_mut(
-        &mut self,
-    ) -> &mut std::collections::HashMap<String, std::sync::Weak<DatasetOpen>> {
-        self.opens.get_mut().unwrap_or_else(|e| e.into_inner())
-    }
-
-    fn live_open(&self, canonical: &str) -> Option<DatasetOpenToken> {
-        let opens = self.opens.read().unwrap_or_else(|e| e.into_inner());
-        opens.get(canonical)?.upgrade()
-    }
-
-    /// The live open of `canonical`, or — when it has none — one for this
-    /// use alone under libhdf5's defaults, which nothing keeps.
-    fn open_in_force(&self, canonical: &str) -> DatasetOpenToken {
-        self.live_open(canonical)
+    /// The live open of the dataset at `pos`, or — when it has none — one
+    /// for this use alone under libhdf5's defaults, which nothing keeps.
+    fn open_in_force(&self, pos: usize) -> DatasetOpenToken {
+        self.opens
+            .live(self.datasets.key(pos))
             .unwrap_or_else(|| DatasetOpen::new(DatasetAccess::default()))
     }
 
@@ -6084,27 +6154,18 @@ impl Hdf5Reader {
     /// the dataset handle it builds. A name no dataset in this file answers
     /// to takes nothing and returns `None`.
     pub(crate) fn apply_dataset_access(
-        &mut self,
+        &self,
         name: &str,
         access: &DatasetAccess,
     ) -> IoResult<Option<DatasetOpenToken>> {
         let canonical = self.canonical_path(name);
-        if self.datasets.position(&canonical).is_none() {
+        let Some(pos) = self.datasets.position(&canonical) else {
             return Ok(None);
-        }
-        if let Some(open) = self.live_open(&canonical) {
-            if self.extfile_prefix_of(&open.access) != self.extfile_prefix_of(access) {
-                return Err(crate::io::IoError::InvalidState(format!(
-                    "dataset {canonical:?} is already open under a different external file \
-                     prefix, and libhdf5 refuses to join an open that disagrees about one"
-                )));
-            }
-            return Ok(Some(open));
-        }
-        let token = DatasetOpen::new(access.clone());
-        self.opens_mut()
-            .insert(canonical, std::sync::Arc::downgrade(&token));
-        Ok(Some(token))
+        };
+        let key = self.datasets.key(pos);
+        self.opens
+            .open(key, access, &self.source_dir, || canonical)
+            .map(Some)
     }
 
     /// The directory an external file list's stored names are joined against
@@ -6121,27 +6182,12 @@ impl Hdf5Reader {
     /// not resolve a virtual dataset's extent again; an open that holds none
     /// makes the space query h5py makes before its first read.
     pub(crate) fn read_view(&self, pos: usize) -> IoResult<ReadView> {
-        let open = self.open_in_force(&self.datasets[pos].name);
+        let open = self.open_in_force(pos);
         let extent = match open.extent() {
             None if self.datasets.virtual_grows(pos) => Some(self.refresh_extent(pos, &open)?),
             held => held,
         };
         Ok(ReadView { open, extent })
-    }
-
-    /// The live open of `canonical`, or a new one under `access` that this
-    /// reader then knows as its live open.
-    fn join_or_register(&self, canonical: &str, access: &DatasetAccess) -> DatasetOpenToken {
-        if let Some(open) = self.live_open(canonical) {
-            return open;
-        }
-        let mut opens = self.opens.write().unwrap_or_else(|e| e.into_inner());
-        if let Some(open) = opens.get(canonical).and_then(std::sync::Weak::upgrade) {
-            return open;
-        }
-        let open = DatasetOpen::new(access.clone());
-        opens.insert(canonical.to_string(), std::sync::Arc::downgrade(&open));
-        open
     }
 
     /// How the virtual dataset open `outer` reads its source, the dataset at
@@ -6157,16 +6203,11 @@ impl Hdf5Reader {
     /// extent: a virtual source has the extent its open last gave it, or the
     /// one its header stores.
     fn source_view(&self, pos: usize, outer: &DatasetOpen) -> IoResult<ReadView> {
-        let canonical = &self.datasets[pos].name;
         let access = outer.access.for_source();
-        let open = self.join_or_register(canonical, &access);
+        let open = self.opens.join_or_register(self.datasets.key(pos), &access);
         if !outer.holds(&open) {
             if self.extfile_prefix_of(&open.access) != self.extfile_prefix_of(&access) {
-                return Err(crate::io::IoError::InvalidState(format!(
-                    "dataset {canonical:?} is already open under a different external \
-                     file prefix, and libhdf5 refuses to join an open that disagrees \
-                     about one"
-                )));
+                return Err(prefix_conflict(&self.datasets[pos].name));
             }
             outer.hold(open.clone());
         }
@@ -6195,7 +6236,8 @@ impl Hdf5Reader {
         let Some(list) = &info.virtual_mappings else {
             return Ok(OpenExtent::new((Vec::new(), curr.clone())));
         };
-        let (resolution, dims) = self.extent_from_sources(&info.name, open, list, curr)?;
+        let (resolution, dims) =
+            self.extent_from_sources(self.datasets.key(pos), open, list, curr)?;
         let changed = &dims != curr;
         if let Some(held) = held.filter(|h| !changed && h.resolution == resolution) {
             return Ok(held);
@@ -6215,7 +6257,7 @@ impl Hdf5Reader {
     /// `H5D__virtual_set_extent_unlim`.
     fn extent_from_sources(
         &self,
-        vds: &str,
+        vds: DatasetKey,
         open: &DatasetOpen,
         mappings: &VirtualMappingList,
         curr_dims: &[u64],
@@ -6379,7 +6421,7 @@ impl Hdf5Reader {
                 ) {
                     (Some(sr), Some(sd)) => {
                         let source = self
-                            .virtual_source_dims(origin, &info.name, m, open)
+                            .virtual_source_dims(origin, self.datasets.key(pos), m, open)
                             .ok()
                             .flatten()
                             .and_then(|d| d.get(sd).copied());
@@ -6429,7 +6471,7 @@ impl Hdf5Reader {
     fn virtual_source_dims(
         &self,
         origin: &Self,
-        vds: &str,
+        vds: DatasetKey,
         m: &VirtualMapping,
         open: &DatasetOpen,
     ) -> IoResult<Option<Vec<u64>>> {
@@ -6449,7 +6491,7 @@ impl Hdf5Reader {
     /// *previous* `j` plus one.
     fn printf_blocks_present(
         &self,
-        vds: &str,
+        vds: DatasetKey,
         mapping: usize,
         m: &VirtualMapping,
         open: &DatasetOpen,
@@ -6511,7 +6553,7 @@ impl Hdf5Reader {
     fn source_dims(
         &self,
         origin: &Self,
-        vds: &str,
+        vds: DatasetKey,
         open: &DatasetOpen,
         file_name: &str,
         dset_name: &str,
@@ -6617,6 +6659,7 @@ impl Hdf5Reader {
             return Ok(());
         };
         let open = &*view.open;
+        let key = self.datasets.key(pos);
         // Every unlimited mapping is replaced by the concrete one its
         // resolution makes it, so the walk below only ever sees bounded
         // selections.
@@ -6651,7 +6694,7 @@ impl Hdf5Reader {
             let file = match last_file {
                 Some((last, file)) if last == file_name => file,
                 _ => {
-                    let file = self.vds_source_file(origin, name, open, file_name);
+                    let file = self.vds_source_file(origin, key, open, file_name);
                     last_file = Some((file_name, file));
                     file
                 }
@@ -6845,13 +6888,7 @@ impl Hdf5Reader {
         // Every open resolves its virtual dataset's extent afresh against
         // the new catalog: `H5D__refresh` reloads the dataset's metadata,
         // and with it the layout that held the extent (H5Dint.c:3981).
-        for open in self
-            .opens_mut()
-            .values()
-            .filter_map(std::sync::Weak::upgrade)
-        {
-            *lock_cache(&open.resolved) = Resolved::default();
-        }
+        self.opens.reset_resolved();
         self.release_closed_virtual_sources();
 
         Ok(())

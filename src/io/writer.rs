@@ -652,11 +652,6 @@ pub(crate) struct DatasetCell {
     /// `info`: what a read view keeps about this dataset is current while
     /// this has not moved.
     version: Counter,
-    /// Outside `info`: an open changes no byte of the file, so it moves
-    /// neither the version nor the epoch.
-    open: Lock<OpenAccess>,
-    /// Advances each time an open settles `open` afresh.
-    opened: Counter,
     /// The datasets the last live read of this one reached through another
     /// file: where the next read starts, which then checks it.
     reached_back: Lock<Vec<usize>>,
@@ -668,8 +663,6 @@ impl DatasetCell {
             op: Lock::new(()),
             info: Slot::new(info, epoch),
             version: Counter::new(),
-            open: Lock::new(OpenAccess::default()),
-            opened: Counter::new(),
             reached_back: Lock::new(Vec::new()),
         }
     }
@@ -699,10 +692,6 @@ impl DatasetCell {
 
     pub(crate) fn version(&self) -> u64 {
         self.version.get()
-    }
-
-    fn efile_prefix(&self) -> Option<PathBuf> {
-        self.open.lock().efile_prefix.clone()
     }
 }
 
@@ -769,21 +758,6 @@ pub struct ExternalStorage {
     /// The files, in the order their regions concatenate into the dataset's
     /// logical byte range.
     pub files: Vec<ExternalFile>,
-}
-
-/// The open one dataset's handles share — libhdf5's `dset->shared` — and
-/// the external file prefix it settled; see
-/// [`Hdf5Writer::open_dataset_access`].
-#[derive(Default)]
-struct OpenAccess {
-    /// `H5D__build_file_prefix`'s expansion, which `H5D__efl_read` and
-    /// `H5D__efl_write` both join against (H5Defl.c:315-317, :429-431).
-    /// Measured under libhdf5 1.14.6 and 2.0.0: `H5Dcreate2` with a dapl
-    /// naming a directory creates the raw data file there at `H5Dwrite`.
-    efile_prefix: Option<PathBuf>,
-    /// Dead once no handle holds the open, and at the start of a session:
-    /// `H5Fopen` opens no dataset of its own.
-    open: std::sync::Weak<crate::io::reader::DatasetOpen>,
 }
 
 impl ExternalStorage {
@@ -1741,8 +1715,6 @@ struct PlacedDataset {
     version: u64,
     /// `None` when unreadable.
     position: Option<usize>,
-    /// The [`DatasetCell::opened`] whose open is in force in the view.
-    opened: u64,
 }
 
 /// One chunk's bytes on the way to the file, and who filtered them.
@@ -4532,6 +4504,9 @@ pub struct Hdf5Writer {
     /// at open time rather than reading the process's current directory per
     /// write is what makes that hold.
     source_dir: PathBuf,
+    /// The open of each dataset, by writer index, which every live view
+    /// reads through.
+    opens: std::sync::Arc<crate::io::reader::OpenRegistry>,
     path: PathBuf,
     /// The generation every [`Slot`] of this writer advances.
     epoch: Epoch,
@@ -5532,6 +5507,7 @@ impl Hdf5Writer {
                 ))
             }),
             source_dir: source_dir_of(path)?,
+            opens: Default::default(),
             path: path.to_path_buf(),
             epoch,
             live: Lock::new(None),
@@ -6919,6 +6895,7 @@ impl Hdf5Writer {
             // over them from the whole message set.
             sohm,
             source_dir: source_dir_of(path)?,
+            opens: Default::default(),
             path: path.to_path_buf(),
             epoch,
             live: Lock::new(None),
@@ -6993,40 +6970,32 @@ impl Hdf5Writer {
     /// shadows every property, so all three expand alike — none of them is.
     /// Dropping every handle releases the answer and the next open settles
     /// it afresh.
-    ///
-    /// INVARIANT: this is the only writer of a dataset's [`OpenAccess`], so
-    /// every external raw-data write joins against a prefix an open settled,
-    /// and every live read resolves under the properties of the open in
-    /// force.
     pub(crate) fn open_dataset_access(
         &self,
         index: usize,
         access: &DatasetAccess,
     ) -> IoResult<crate::io::reader::DatasetOpenToken> {
-        let want = crate::io::reader::resolve_extfile_prefix(
-            access.efile_prefix_value(),
+        self.opens.open(
+            crate::io::reader::DatasetKey::Session(index),
+            access,
             &self.source_dir,
-        );
-        let cell = self.ds(index);
-        let mut record = cell.open.lock();
-        if let Some(open) = record.open.upgrade() {
-            if record.efile_prefix == want {
-                return Ok(open);
-            }
-            drop(record);
-            let name = cell.lock().name.clone();
-            return Err(crate::io::IoError::InvalidState(format!(
-                "dataset {name:?} is already open under a different external file prefix, \
-                 and libhdf5 refuses to join an open that disagrees about one"
-            )));
-        }
-        let token = crate::io::reader::DatasetOpen::new(access.clone());
-        *record = OpenAccess {
-            efile_prefix: want,
-            open: std::sync::Arc::downgrade(&token),
-        };
-        cell.opened.bump();
-        Ok(token)
+            || self.ds(index).lock().name.clone(),
+        )
+    }
+
+    /// The expanded external file prefix of the open in force:
+    /// `H5D__efl_read` and `H5D__efl_write` both join against
+    /// `dset->shared->extfile_prefix` (H5Defl.c:315-317, :429-431), so a
+    /// relative name lands where a later read looks.
+    fn efile_prefix(&self, index: usize) -> Option<PathBuf> {
+        let open = self
+            .opens
+            .live(crate::io::reader::DatasetKey::Session(index));
+        let access = open.as_ref().map(|o| o.access());
+        crate::io::reader::resolve_extfile_prefix(
+            access.and_then(DatasetAccess::efile_prefix_value),
+            &self.source_dir,
+        )
     }
 
     /// Reject a name some other link in the file already occupies.
@@ -11655,7 +11624,7 @@ impl Hdf5Writer {
                 out[got.len()..].fill(0);
             }
             Some(ContiguousTarget::External(files)) => {
-                let prefix = self.ds(index).efile_prefix();
+                let prefix = self.efile_prefix(index);
                 read_external_file_bytes(&files, prefix.as_deref(), off, out)?;
             }
             Some(ContiguousTarget::Compact) => {
@@ -11753,11 +11722,7 @@ impl Hdf5Writer {
                 Ok(())
             }
             ContiguousTarget::External(files) => {
-                // The prefix the open settled, not one resolved here:
-                // `H5D__efl_write` joins against `dset->shared->extfile_prefix`
-                // (H5Defl.c:429-431), the same field `H5D__efl_read` joins
-                // against, so a relative name lands where a later read looks.
-                let prefix = self.ds(index).efile_prefix();
+                let prefix = self.efile_prefix(index);
                 write_external_file_bytes(files, prefix.as_deref(), off, data)
             }
             ContiguousTarget::Virtual => Err(virtual_write_refused()),
@@ -17626,7 +17591,8 @@ impl Hdf5Writer {
     }
 
     fn this_file_sources(&self, index: usize) -> Vec<usize> {
-        let access = (self.ds(index).open.lock().open.upgrade())
+        let access = (self.opens)
+            .live(crate::io::reader::DatasetKey::Session(index))
             .map(|open| open.access().clone())
             .unwrap_or_default();
         let names: Vec<(String, String)> = self
@@ -17833,25 +17799,10 @@ impl Hdf5Writer {
     /// every handle until the last one goes (H5Dvirtual.c:2178-2188).
     fn place_live_datasets(&self, view: &mut LiveView, members: &[usize]) -> IoResult<()> {
         for &i in members {
-            let cell = self.ds(i);
-            if view
-                .datasets
-                .get(&i)
-                .is_some_and(|placed| placed.opened == cell.opened.get())
-            {
+            if view.datasets.contains_key(&i) {
                 continue;
             }
-            let (opened, open) = {
-                let record = cell.open.lock();
-                (cell.opened.get(), record.open.clone())
-            };
-            let name = cell.lock().name.clone();
-            view.reader.place_open(&name, open);
-            if let Some(placed) = view.datasets.get_mut(&i) {
-                placed.opened = opened;
-                continue;
-            }
-            let version = cell.version();
+            let version = self.ds(i).version();
             let (handle, meta) = view.reader.live_parts();
             let messages = self.live_dataset_messages(i, handle, meta)?;
             let cache = view
@@ -17859,15 +17810,9 @@ impl Hdf5Writer {
                 .remove(&i)
                 .filter(|(held, _)| *held == version)
                 .map(|(_, cache)| cache);
-            let position = view.reader.place_dataset(messages, cache);
-            view.datasets.insert(
-                i,
-                PlacedDataset {
-                    version,
-                    position,
-                    opened,
-                },
-            );
+            let key = crate::io::reader::DatasetKey::Session(i);
+            let position = view.reader.place_dataset(key, messages, cache);
+            view.datasets.insert(i, PlacedDataset { version, position });
         }
         Ok(())
     }
@@ -17908,6 +17853,7 @@ impl Hdf5Writer {
             superblock_version: self.superblock_version_for(0),
             object_paths: self.written_object_paths(),
             stamps: self.live_reference_stamps(),
+            opens: self.opens.clone(),
         }
     }
 

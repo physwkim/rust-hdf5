@@ -338,6 +338,48 @@ fn virtual_datasets_read_their_sources_in_the_session() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A virtual dataset holds the open of each source it has read
+/// (H5Dvirtual.c:901-902), and a later open of that source joins it, so it
+/// may not disagree about the external file prefix (H5Dint.c:1533-1545).
+/// Measured under libhdf5 1.14.6 and 2.0.0, read-only and `r+`: with `v`
+/// open and read, opening `x` under a prefix is refused, and allowed once `v`
+/// is closed.
+#[test]
+fn an_open_of_a_source_joins_the_open_a_virtual_dataset_holds_in_the_session() {
+    let dir = tmp_dir("vds_source_join");
+    let file = H5File::create(dir.join("main.h5")).unwrap();
+    file.new_dataset::<i32>()
+        .shape([4])
+        .create("x")
+        .unwrap()
+        .write_raw(&seq(4, 0))
+        .unwrap();
+    drop(
+        file.new_dataset::<i32>()
+            .shape([4])
+            .virtual_mapping(Selection::All, ".", "x", Selection::All)
+            .create("v")
+            .unwrap(),
+    );
+    let far = || DatasetAccess::new().efile_prefix(dir.join("far").display().to_string());
+    let v = file.dataset("v").unwrap();
+    assert_eq!(v.read_raw::<i32>().unwrap(), seq(4, 0));
+    assert!(
+        file.dataset_with("x", far()).is_err(),
+        "`v` holds the open of `x`, which disagrees about the prefix"
+    );
+    drop(v);
+    assert_eq!(
+        file.dataset_with("x", far())
+            .unwrap()
+            .read_raw::<i32>()
+            .unwrap(),
+        seq(4, 0)
+    );
+    file.close().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// The first open's printf gap holds for every handle until the last one
 /// goes (H5Dvirtual.c:2178-2188), whichever handle does the reading.
 #[test]
