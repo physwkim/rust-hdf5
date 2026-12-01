@@ -266,6 +266,10 @@ impl DataLayoutMessage {
     ///   HDFGroup/hdf5#6508, CVE-2026-19025). Left to chunk I/O, disagreeing
     ///   ranks decode the index keys at the wrong rank and the chunk grid
     ///   cannot be indexed.
+    /// - Its element-size dimension must be the datatype's size, its byte
+    ///   size must fit `u64`, and under a version-1 B-tree index it must fit
+    ///   the index's 32-bit record (`H5D__chunk_set_sizes` and
+    ///   `H5D__chunk_init`, H5Dchunk.c in libhdf5 2.0).
     /// - A compact layout's stored bytes must be exactly the extent's
     ///   element count times the stored element size (`H5D__compact_init`,
     ///   H5Dcompact.c:255-269). Left to I/O, a short payload is read past
@@ -287,6 +291,26 @@ impl DataLayoutMessage {
                          plus the element-size dimension must be {}",
                         chunk_dims.len(),
                         rank + 1
+                    )));
+                }
+                let dt_size = datatype.element_size_ctx(ctx) as u64;
+                if chunk_dims[rank] != dt_size {
+                    return Err(FormatError::InvalidData(format!(
+                        "the chunk's element-size dimension is {} but the datatype is \
+                         {dt_size} bytes",
+                        chunk_dims[rank]
+                    )));
+                }
+                let Some(chunk_bytes) = chunk_dims.iter().try_fold(1u64, |n, &d| n.checked_mul(d))
+                else {
+                    return Err(FormatError::InvalidData(format!(
+                        "a chunk of {chunk_dims:?} bytes overflows u64"
+                    )));
+                };
+                if matches!(self, Self::ChunkedV3 { .. }) && chunk_bytes > u32::MAX as u64 {
+                    return Err(FormatError::InvalidData(format!(
+                        "a chunk of {chunk_bytes} bytes is past the 4 GiB a version-1 B-tree \
+                         index records"
                     )));
                 }
                 Ok(())
@@ -1540,6 +1564,41 @@ mod tests {
         assert!(contiguous
             .check_against_dataset(&DataspaceMessage::scalar(), &i32_t, &ctx)
             .is_ok());
+    }
+
+    #[test]
+    fn check_against_dataset_chunk_size_boundaries() {
+        use crate::format::messages::dataspace::DataspaceMessage;
+        use crate::format::messages::datatype::DatatypeMessage;
+        let ctx = FormatContext::default_v3();
+        let u8_t = DatatypeMessage::u8_type();
+        let i32_t = DatatypeMessage::i32_type();
+        let rank1 = DataspaceMessage::simple(&[8]);
+        let check =
+            |l: DataLayoutMessage, dt: &DatatypeMessage| l.check_against_dataset(&rank1, dt, &ctx);
+
+        assert!(check(
+            DataLayoutMessage::chunked_v3_btree_v1(vec![2, 4], 0),
+            &i32_t
+        )
+        .is_ok());
+        for elem in [2, 8] {
+            let l = DataLayoutMessage::chunked_v3_btree_v1(vec![2, elem], 0);
+            assert!(check(l, &i32_t).is_err());
+        }
+
+        let at_4g = vec![u32::MAX as u64, 1];
+        let past_4g = vec![1 << 32, 1];
+        assert!(check(DataLayoutMessage::chunked_v3_btree_v1(at_4g, 0), &u8_t).is_ok());
+        let v3_past = DataLayoutMessage::chunked_v3_btree_v1(past_4g.clone(), 0);
+        assert!(check(v3_past, &u8_t).is_err());
+        let v4_past = DataLayoutMessage::chunked_v4_single(past_4g, 0);
+        assert!(check(v4_past, &u8_t).is_ok());
+
+        let at_u64 = DataLayoutMessage::chunked_v4_single(vec![u64::MAX, 1], 0);
+        assert!(check(at_u64, &u8_t).is_ok());
+        let past_u64 = DataLayoutMessage::chunked_v4_single(vec![u64::MAX / 2 + 1, 4], 0);
+        assert!(check(past_u64, &i32_t).is_err());
     }
 
     /// One case per boundary of the compact size rule: exact passes; one
