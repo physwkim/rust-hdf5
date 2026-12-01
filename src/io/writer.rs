@@ -5970,10 +5970,15 @@ impl Hdf5Writer {
     }
 
     /// Enter the create gate: take `create_lock` and check that `name` is not
-    /// already taken. The returned witness is what [`Self::push_dataset`]
-    /// requires, so the uniqueness check and the registry push are atomic
-    /// (see `create_lock`) at every creator by construction.
-    pub(crate) fn begin_create(&self, name: &str) -> IoResult<CreateGuard<'_>> {
+    /// already taken and `datatype` is one the object can hold. The returned
+    /// witness is what [`Self::push_dataset`] requires, so the uniqueness
+    /// check and the registry push are atomic (see `create_lock`) at every
+    /// creator by construction.
+    pub(crate) fn begin_create(
+        &self,
+        name: &str,
+        datatype: &DatatypeMessage,
+    ) -> IoResult<CreateGuard<'_>> {
         let gate = self.create_lock.lock();
         // A creation path through hard links lands in the link's target
         // group, as HDF5 traversal does. Canonicalizing here — the one
@@ -5991,6 +5996,7 @@ impl Hdf5Writer {
         self.ensure_name_free(&name)?;
         self.reject_preserved_object(&name)?;
         let (parent, _leaf) = self.split_parent(&name)?;
+        datatype.check_writable(&self.ctx, self.encoding_libver())?;
         Ok(CreateGuard {
             _gate: gate,
             name,
@@ -8343,7 +8349,7 @@ impl Hdf5Writer {
     /// name is resolved to a real parent group, refused if taken, and refused
     /// if it would cross a carried external link.
     pub fn commit_datatype(&self, name: &str, datatype: DatatypeMessage) -> IoResult<usize> {
-        let create = self.begin_create(name.trim_start_matches('/'))?;
+        let create = self.begin_create(name.trim_start_matches('/'), &datatype)?;
         let entry = CommittedDatatype {
             name: create.name.clone(),
             parent: create.parent,
@@ -10981,7 +10987,7 @@ impl Hdf5Writer {
         dims: &[u64],
     ) -> IoResult<usize> {
         let dataspace = DataspaceMessage::extent(dims, None)?;
-        let create = self.begin_create(name)?;
+        let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
         let total_elements: u64 = if dims.is_empty() {
             1
@@ -11075,7 +11081,7 @@ impl Hdf5Writer {
             )));
         }
         let dataspace = DataspaceMessage::extent(dims, max_dims)?;
-        let create = self.begin_create(name)?;
+        let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
         let total_elements: u64 = if dims.is_empty() {
             1
@@ -11279,7 +11285,7 @@ impl Hdf5Writer {
         }
 
         let dataspace = DataspaceMessage::extent(dims, max_dims)?;
-        let create = self.begin_create(name)?;
+        let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
 
         // The mapping list is ordinary file metadata, written now: the header
@@ -11370,7 +11376,7 @@ impl Hdf5Writer {
         }
 
         let dataspace = DataspaceMessage::extent(dims, None)?;
-        let create = self.begin_create(name)?;
+        let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
 
         let idx = self.push_dataset(
@@ -11422,7 +11428,7 @@ impl Hdf5Writer {
     /// `data_size` stays 0 permanently, the same terminal state
     /// `create_dataset` already reaches for a zero-length dimension.
     pub fn create_null_dataset(&self, name: &str, datatype: DatatypeMessage) -> IoResult<usize> {
-        let create = self.begin_create(name)?;
+        let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
 
         let idx = self.push_dataset(
@@ -11480,7 +11486,7 @@ impl Hdf5Writer {
         chunk_dims: &[u64],
     ) -> IoResult<usize> {
         let dataspace = DataspaceMessage::extent(dims, Some(max_dims))?;
-        let create = self.begin_create(name)?;
+        let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
         validate_chunk_geometry(dims, max_dims, chunk_dims)?;
         ensure_at_most_one_unlimited(max_dims)?;
@@ -12575,6 +12581,8 @@ impl Hdf5Writer {
         origin: AttrOrigin,
     ) -> IoResult<()> {
         DataspaceMessage::check_rank(attr.dataspace.dims.len())?;
+        attr.datatype
+            .check_writable(&self.ctx, self.encoding_libver())?;
         let scope = self.attr_scope(target)?;
         let tracked = self.scope_attr_order(scope).is_tracked();
         // Whatever this name meant before, it means the incoming message now.
@@ -13585,7 +13593,11 @@ impl Hdf5Writer {
         ensure_vlen_charset(charset, strings)?;
 
         let dataspace = DataspaceMessage::extent(dims, None)?;
-        let create = self.begin_create(name)?;
+        let datatype = DatatypeMessage::VarLenString {
+            padding: 0,
+            charset,
+        };
+        let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
         let num_strings = strings.len() as u64;
 
@@ -13611,12 +13623,6 @@ impl Hdf5Writer {
         // Allocate and write raw data
         let data_addr = self.allocate_contiguous(data_size as u64);
         self.handle.write_at(data_addr, &raw_data)?;
-
-        // Create the dataset with vlen string datatype
-        let datatype = DatatypeMessage::VarLenString {
-            padding: 0,
-            charset,
-        };
 
         let idx = self.push_dataset(
             &create,
@@ -13709,7 +13715,10 @@ impl Hdf5Writer {
             }
         }
 
-        let create = self.begin_create(name)?;
+        let datatype = DatatypeMessage::VarLenSequence {
+            base: Box::new(base),
+        };
+        let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
         let num_items = items.len() as u64;
 
@@ -13734,10 +13743,6 @@ impl Hdf5Writer {
         // Allocate and write raw data.
         let data_addr = self.allocate_contiguous(data_size as u64);
         self.handle.write_at(data_addr, &raw_data)?;
-
-        let datatype = DatatypeMessage::VarLenSequence {
-            base: Box::new(base),
-        };
         let dataspace = crate::format::messages::dataspace::DataspaceMessage::simple(&[num_items]);
 
         let idx = self.push_dataset(
@@ -13797,7 +13802,8 @@ impl Hdf5Writer {
         use crate::format::messages::datatype::DatatypeMessage;
 
         let dataspace = DataspaceMessage::extent(&[strings.len() as u64], None)?;
-        let create = self.begin_create(name)?;
+        let datatype = DatatypeMessage::vlen_string_utf8();
+        let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
         let num_strings = strings.len() as u64;
         validate_chunk_geometry(&[num_strings], &[num_strings], &[chunk_size as u64])?;
@@ -13822,7 +13828,6 @@ impl Hdf5Writer {
         }
 
         // Set up chunked compressed layout
-        let datatype = DatatypeMessage::vlen_string_utf8();
         let element_size = datatype.element_size_ctx(&self.ctx) as u64;
         let chunk_dims: Vec<u64> = vec![chunk_size as u64];
         let chunk_bytes = chunk_size as u64 * element_size;
@@ -15417,7 +15422,7 @@ impl Hdf5Writer {
         pipeline: Option<FilterPipeline>,
     ) -> IoResult<usize> {
         let dataspace = DataspaceMessage::extent(dims, Some(max_dims))?;
-        let create = self.begin_create(name)?;
+        let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
         validate_chunk_geometry(dims, max_dims, chunk_dims)?;
         if max_dims.contains(&u64::MAX) {
@@ -15549,7 +15554,7 @@ impl Hdf5Writer {
         chunk_dims: &[u64],
     ) -> IoResult<usize> {
         let dataspace = DataspaceMessage::extent(dims, None)?;
-        let create = self.begin_create(name)?;
+        let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
         validate_chunk_geometry(dims, dims, chunk_dims)?;
         let mut num_chunks: u64 = 1;
@@ -15643,7 +15648,7 @@ impl Hdf5Writer {
         early_alloc: bool,
     ) -> IoResult<usize> {
         let dataspace = DataspaceMessage::extent(dims, None)?;
-        let create = self.begin_create(name)?;
+        let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
         validate_chunk_geometry(dims, dims, chunk_dims)?;
         let data_size = chunk_dims.iter().product::<u64>() * datatype.element_size() as u64;
@@ -15733,7 +15738,7 @@ impl Hdf5Writer {
         pipeline: FilterPipeline,
     ) -> IoResult<usize> {
         let dataspace = DataspaceMessage::extent(dims, None)?;
-        let create = self.begin_create(name)?;
+        let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
         validate_chunk_geometry(dims, dims, chunk_dims)?;
         let data_size = chunk_dims.iter().product::<u64>() * datatype.element_size() as u64;
@@ -15809,7 +15814,7 @@ impl Hdf5Writer {
         pipeline: Option<FilterPipeline>,
     ) -> IoResult<usize> {
         let dataspace = DataspaceMessage::extent(dims, Some(max_dims))?;
-        let create = self.begin_create(name)?;
+        let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
         validate_chunk_geometry(dims, max_dims, chunk_dims)?;
         let chunk_bytes: u64 = chunk_dims.iter().product::<u64>() * datatype.element_size() as u64;
@@ -15928,7 +15933,7 @@ impl Hdf5Writer {
         use crate::format::chunk_index::btree_v2::Bt2Header;
 
         let dataspace = DataspaceMessage::extent(dims, Some(max_dims))?;
-        let create = self.begin_create(name)?;
+        let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
         validate_chunk_geometry(dims, max_dims, chunk_dims)?;
         let ndims = dims.len();
@@ -16033,7 +16038,7 @@ impl Hdf5Writer {
         pipeline: FilterPipeline,
     ) -> IoResult<usize> {
         let dataspace = DataspaceMessage::extent(dims, Some(max_dims))?;
-        let create = self.begin_create(name)?;
+        let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
         validate_chunk_geometry(dims, max_dims, chunk_dims)?;
         ensure_at_most_one_unlimited(max_dims)?;

@@ -1098,6 +1098,27 @@ impl DatatypeMessage {
         self.encode_at(ctx, LibverBound::Earliest)
     }
 
+    /// Refuses a type this crate would write but not read back, and the enum
+    /// with no members that `H5T_is_sensible` refuses at creation.
+    pub(crate) fn check_writable(
+        &self,
+        ctx: &FormatContext,
+        libver: LibverBound,
+    ) -> FormatResult<()> {
+        if matches!(self, Self::Enum { members, .. } if members.is_empty()) {
+            return Err(FormatError::InvalidData(
+                "enum datatype has no members".into(),
+            ));
+        }
+        let (decoded, _) = Self::decode(&self.encode_at(ctx, libver), ctx)?;
+        if decoded != *self {
+            return Err(FormatError::InvalidData(format!(
+                "datatype {self} does not survive its encoding"
+            )));
+        }
+        Ok(())
+    }
+
     /// Encode into a byte vector for a file whose low libver bound is
     /// `libver`, which decides the message version through
     /// [`Self::message_version`].
