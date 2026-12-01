@@ -1400,6 +1400,7 @@ use dataset_table::DatasetTable;
 /// left holding the file is whatever object the crossing opened inside it.
 mod cross_files {
     use super::Hdf5Reader;
+    use crate::io::file_handle::FileId;
     use crate::io::IoResult;
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
@@ -1425,11 +1426,17 @@ mod cross_files {
         index: Mutex<Index>,
     }
 
+    /// A file reached under several names is one file: `H5F_open` compares
+    /// each file it opens with every file already open
+    /// (`H5F__sfile_search`) and reads through the one it finds.
     #[derive(Default)]
     struct Index {
-        entries: BTreeMap<PathBuf, Entry>,
+        files: BTreeMap<FileId, Entry>,
+        /// The file each path [`held`](CrossFiles::held) was asked for named
+        /// then, so a crossing by a path seen before identifies nothing.
+        named: BTreeMap<PathBuf, Named>,
         next: usize,
-        /// The entry count at which closed [`Entry::Shared`] files are next
+        /// The file count at which closed [`Entry::Shared`] files are next
         /// dropped from the index.
         prune_at: usize,
     }
@@ -1437,6 +1444,17 @@ mod cross_files {
     enum Entry {
         Held(usize),
         Shared(Weak<Hdf5Reader>),
+    }
+
+    #[derive(Clone, Copy)]
+    enum Named {
+        This,
+        Held(usize),
+    }
+
+    enum Found {
+        Held(usize),
+        Open(Arc<Hdf5Reader>),
     }
 
     /// The chunk cell `slot` sits in, and its place there.
@@ -1466,8 +1484,40 @@ mod cross_files {
             })
         }
 
+        fn find(&self, index: &Index, id: &FileId) -> Option<Found> {
+            match index.files.get(id)? {
+                Entry::Held(slot) => Some(Found::Held(*slot)),
+                Entry::Shared(file) => file.upgrade().map(Found::Open),
+            }
+        }
+
+        /// The file `path` names, as one open here already under any name or
+        /// as `open` opens it; `before_open` is what `path` names now.
+        /// `H5F_open` opens first and then compares; this compares first as
+        /// well, so a second name costs no second open.
+        fn identify(
+            &self,
+            index: &Index,
+            before_open: Option<FileId>,
+            path: &Path,
+            open: impl FnOnce(&Path) -> IoResult<Hdf5Reader>,
+        ) -> IoResult<(FileId, Found)> {
+            if let Some(id) = before_open {
+                if let Some(found) = self.find(index, &id) {
+                    return Ok((id, found));
+                }
+            }
+            let file = open(path)?;
+            let id = file.handle.id(&file.path)?;
+            let found = self
+                .find(index, &id)
+                .unwrap_or_else(|| Found::Open(Arc::new(file)));
+            Ok((id, found))
+        }
+
         /// The file at `path`, held until this reader drops; `open` makes it
-        /// when no one has it open.
+        /// when no one has it open, and a name for `this` reader's own file
+        /// is `this`.
         ///
         /// An external link's target is held by the object the traversal
         /// opened in it (`H5O_open_name`, H5Lexternal.c:225), and an external
@@ -1487,30 +1537,45 @@ mod cross_files {
         /// not a per-object handle — is what it opens a target *as*. The
         /// delta is a descriptor-and-lock window with no effect on any byte
         /// read or written, so the reader's lifetime stands.
-        pub(super) fn held(
-            &self,
+        pub(super) fn held<'a>(
+            &'a self,
+            this: &'a Hdf5Reader,
             path: &Path,
             open: impl FnOnce(&Path) -> IoResult<Hdf5Reader>,
-        ) -> IoResult<&Hdf5Reader> {
+        ) -> IoResult<&'a Hdf5Reader> {
             let mut index = self.index();
-            let shared = match index.entries.get(path) {
-                Some(Entry::Held(slot)) => return self.filled(*slot).map(|r| &**r),
-                Some(Entry::Shared(file)) => file.upgrade(),
-                None => None,
+            let named = match index.named.get(path) {
+                Some(named) => *named,
+                None => {
+                    let this_id = this.handle.id(&this.path).ok();
+                    let path_id = FileId::of_path(path).ok();
+                    let named = if path_id.is_some() && path_id == this_id {
+                        Named::This
+                    } else {
+                        match self.identify(&index, path_id, path, open)? {
+                            (id, _) if Some(&id) == this_id.as_ref() => Named::This,
+                            (_, Found::Held(slot)) => Named::Held(slot),
+                            (id, Found::Open(file)) => {
+                                let slot = index.next;
+                                if self.cell(slot).set(file).is_err() {
+                                    return Err(crate::io::IoError::InvalidState(format!(
+                                        "cross-file cell {slot} is filled before its first use"
+                                    )));
+                                }
+                                index.next += 1;
+                                index.files.insert(id, Entry::Held(slot));
+                                Named::Held(slot)
+                            }
+                        }
+                    };
+                    index.named.insert(path.to_path_buf(), named);
+                    named
+                }
             };
-            let reader = match shared {
-                Some(reader) => reader,
-                None => Arc::new(open(path)?),
-            };
-            let slot = index.next;
-            if self.cell(slot).set(reader).is_err() {
-                return Err(crate::io::IoError::InvalidState(format!(
-                    "cross-file cell {slot} is filled before its first use"
-                )));
+            match named {
+                Named::This => Ok(this),
+                Named::Held(slot) => self.filled(slot).map(|r| &**r),
             }
-            index.next += 1;
-            index.entries.insert(path.to_path_buf(), Entry::Held(slot));
-            self.filled(slot).map(|r| &**r)
         }
 
         /// The file at `path` for the open of a virtual dataset naming it as
@@ -1532,25 +1597,20 @@ mod cross_files {
             open: impl FnOnce(&Path) -> IoResult<Hdf5Reader>,
         ) -> IoResult<Arc<Hdf5Reader>> {
             let mut index = self.index();
-            match index.entries.get(path) {
-                Some(Entry::Held(slot)) => return self.filled(*slot).cloned(),
-                Some(Entry::Shared(file)) => {
-                    if let Some(file) = file.upgrade() {
-                        return Ok(file);
-                    }
-                }
-                None => {}
+            if let Some(Named::Held(slot)) = index.named.get(path) {
+                return self.filled(*slot).cloned();
             }
-            let file = Arc::new(open(path)?);
-            if index.entries.len() >= index.prune_at {
+            let (id, file) = match self.identify(&index, FileId::of_path(path).ok(), path, open)? {
+                (_, Found::Held(slot)) => return self.filled(slot).cloned(),
+                (id, Found::Open(file)) => (id, file),
+            };
+            if index.files.len() >= index.prune_at {
                 index
-                    .entries
+                    .files
                     .retain(|_, e| !matches!(e, Entry::Shared(f) if f.strong_count() == 0));
-                index.prune_at = (2 * index.entries.len()).max(FIRST);
+                index.prune_at = (2 * index.files.len()).max(FIRST);
             }
-            index
-                .entries
-                .insert(path.to_path_buf(), Entry::Shared(Arc::downgrade(&file)));
+            index.files.insert(id, Entry::Shared(Arc::downgrade(&file)));
             Ok(file)
         }
 
@@ -1558,7 +1618,7 @@ mod cross_files {
         pub(super) fn readers(&self) -> Vec<Arc<Hdf5Reader>> {
             let index = self.index();
             index
-                .entries
+                .files
                 .values()
                 .filter_map(|e| match e {
                     Entry::Held(slot) => self.cell(*slot).get().cloned(),
@@ -4941,7 +5001,7 @@ impl Hdf5Reader {
     }
 
     /// Open one external link's target file, or hand back the handle a
-    /// previous link to the same resolved path already opened.
+    /// previous crossing to the same file already opened.
     fn external_target(&self, link: &str, file: &str) -> IoResult<&Hdf5Reader> {
         let resolved = self.external_target_path(link, file)?;
         self.cross_file(&resolved)
@@ -4951,9 +5011,9 @@ impl Hdf5Reader {
     /// same file already opened.
     ///
     /// The single owner of every file this reader opens on another file's
-    /// behalf, so a path named by any number of external links, external
-    /// references and virtual-dataset sources is opened once and read
-    /// through one handle. What resolved the name to this path is the
+    /// behalf, so a file named by any number of external links, external
+    /// references and virtual-dataset sources, under any names, is opened
+    /// once and read through one handle. What resolved the name to this path is the
     /// caller's business, and differs by kind: an external link and a
     /// virtual source each run `H5F_prefix_open_file`'s search order under
     /// their own prefix, a reference has no search order at all.
@@ -4962,7 +5022,7 @@ impl Hdf5Reader {
     /// ([`CrossFiles::held`]); a virtual source is held by its open instead
     /// ([`vds_source_file`](Self::vds_source_file)).
     fn cross_file(&self, resolved: &Path) -> IoResult<&Hdf5Reader> {
-        self.external.held(resolved, self.cross_file_opener())
+        self.external.held(self, resolved, self.cross_file_opener())
     }
 
     /// How a file this reader crosses into is opened: under the opener's
@@ -4992,7 +5052,7 @@ impl Hdf5Reader {
     /// external links reach, keyed by the name the open used
     /// (H5Fefc.c:245), and it is released back to it with `H5F_efc_close`
     /// (H5Dvirtual.c:925-927). So a source file is one of this reader's
-    /// [`CrossFiles`] like any other target: one handle per path, under this
+    /// [`CrossFiles`] like any other target: one handle per file, under this
     /// file's locking policy — measured against
     /// libhdf5 1.14.6, reading a cross-file VDS leaves the source flock'd
     /// under the default `HDF5_USE_FILE_LOCKING` and unlocked under

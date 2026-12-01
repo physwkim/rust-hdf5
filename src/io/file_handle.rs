@@ -27,6 +27,42 @@ compile_error!(
      seek-based fallback would race the shared file cursor across threads"
 );
 
+/// What makes two opens one file. Unix compares device and inode, as
+/// libhdf5's sec2 driver does (`H5FD__sec2_cmp`), so a hard link counts;
+/// elsewhere the canonical path, which a symlink shares and a hard link does
+/// not.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) struct FileId {
+    #[cfg(unix)]
+    dev_ino: (u64, u64),
+    #[cfg(not(unix))]
+    canonical: std::path::PathBuf,
+}
+
+impl FileId {
+    /// The file `path` names now.
+    pub(crate) fn of_path(path: &Path) -> std::io::Result<Self> {
+        #[cfg(unix)]
+        {
+            Ok(Self::of(&std::fs::metadata(path)?))
+        }
+        #[cfg(not(unix))]
+        {
+            Ok(Self {
+                canonical: std::fs::canonicalize(path)?,
+            })
+        }
+    }
+
+    #[cfg(unix)]
+    fn of(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt;
+        Self {
+            dev_ino: (meta.dev(), meta.ino()),
+        }
+    }
+}
+
 /// Wraps `std::fs::File` with positioned (pread / pwrite) I/O convenience
 /// methods.
 ///
@@ -623,30 +659,23 @@ impl FileHandle {
         Ok(view)
     }
 
-    /// Whether `path` names the file this handle has open. Unix compares
-    /// device and inode, as libhdf5's sec2 driver does (`H5FD__sec2_cmp`), so
-    /// a hard link counts; elsewhere the canonical paths are compared against
-    /// `opened_as`, which a symlink passes and a hard link does not.
-    pub(crate) fn is_open_at(&self, opened_as: &Path, path: &Path) -> bool {
+    /// The file this handle has open. `opened_as`, the path it was opened
+    /// with, is read only where the metadata carries no identity.
+    pub(crate) fn id(&self, opened_as: &Path) -> std::io::Result<FileId> {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::MetadataExt;
             let _ = opened_as;
-            match (self.file.metadata(), std::fs::metadata(path)) {
-                (Ok(open), Ok(named)) => open.dev() == named.dev() && open.ino() == named.ino(),
-                _ => false,
-            }
+            Ok(FileId::of(&self.file.metadata()?))
         }
         #[cfg(not(unix))]
         {
-            match (
-                std::fs::canonicalize(opened_as),
-                std::fs::canonicalize(path),
-            ) {
-                (Ok(open), Ok(named)) => open == named,
-                _ => false,
-            }
+            FileId::of_path(opened_as)
         }
+    }
+
+    /// Whether `path` names the file this handle has open.
+    pub(crate) fn is_open_at(&self, opened_as: &Path, path: &Path) -> bool {
+        matches!((self.id(opened_as), FileId::of_path(path)), (Ok(open), Ok(named)) if open == named)
     }
 
     pub(crate) fn lock_policy(&self) -> FileLocking {

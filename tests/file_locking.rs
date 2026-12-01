@@ -702,3 +702,101 @@ fn a_virtual_source_is_released_while_another_thread_reads_the_file() {
     drop(file);
     let _ = std::fs::remove_dir_all(src.parent().unwrap());
 }
+
+/// Descriptors this process holds open on `path`'s file.
+#[cfg(target_os = "linux")]
+fn descriptors_on(path: &std::path::Path) -> usize {
+    use std::os::unix::fs::MetadataExt;
+    let want = std::fs::metadata(path).unwrap();
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|e| std::fs::metadata(e.ok()?.path()).ok())
+        .filter(|m| m.dev() == want.dev() && m.ino() == want.ino())
+        .count()
+}
+
+/// A file reached under several names is opened once. `H5F_open` compares a
+/// newly opened file with every file already open (`H5F__sfile_search`), by
+/// device and inode under sec2 (`H5FD__sec2_cmp`), and reads through the one
+/// it finds; measured against libhdf5 1.14.6 and 2.0.0 by watching
+/// `/proc/self/fd`, external links to `src.h5`, `sub/../src.h5`, a symlink
+/// and a hard link to it leave one descriptor on it. An open here can hold
+/// more than one, so the names past the first must add none.
+#[cfg(target_os = "linux")]
+#[test]
+fn a_file_reached_under_several_names_is_opened_once() {
+    use rust_hdf5::Selection;
+    let src = four_element_source("one_file_four_names");
+    let dir = src.parent().unwrap();
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::os::unix::fs::symlink(src.file_name().unwrap(), dir.join("alias.h5")).unwrap();
+    std::fs::hard_link(&src, dir.join("hard.h5")).unwrap();
+    let names = [
+        src.file_name().unwrap().to_str().unwrap().to_string(),
+        format!("sub/../{}", src.file_name().unwrap().to_str().unwrap()),
+        "alias.h5".to_string(),
+        "hard.h5".to_string(),
+    ];
+    let main = dir.join("main.h5");
+    {
+        let file = enabled().create(&main).unwrap();
+        for (i, name) in names.iter().enumerate() {
+            file.create_external_link(&format!("e{i}"), name, "/data")
+                .unwrap();
+            file.new_dataset::<i32>()
+                .shape([4usize])
+                .fill_value(-1i32)
+                .virtual_mapping(
+                    Selection::All,
+                    dir.join(name).to_str().unwrap(),
+                    "data",
+                    Selection::All,
+                )
+                .create(&format!("v{i}"))
+                .unwrap();
+        }
+        file.close().unwrap();
+    }
+
+    let file = enabled().open(&main).unwrap();
+    let mut held = Vec::new();
+    let mut one_open = 0;
+    for i in 0..names.len() {
+        for name in [format!("e{i}"), format!("v{i}")] {
+            let ds = file.dataset(&name).unwrap();
+            assert_eq!(ds.read_raw::<i32>().unwrap(), [1, 2, 3, 4], "{name}");
+            held.push(ds);
+            if one_open == 0 {
+                one_open = descriptors_on(&src);
+            }
+        }
+    }
+    assert!(one_open > 0);
+    assert_eq!(descriptors_on(&src), one_open);
+    drop(held);
+    drop(file);
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// An external link back to its own file reads through the file already
+/// open, which `H5F__sfile_search` finds; libhdf5 1.14.6 and 2.0.0 open no
+/// second descriptor on it.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_external_link_to_its_own_file_opens_it_once() {
+    let main = four_element_source("self_linked");
+    {
+        let file = enabled().open_rw(&main).unwrap();
+        file.create_external_link("self", main.file_name().unwrap().to_str().unwrap(), "/data")
+            .unwrap();
+        file.close().unwrap();
+    }
+    let file = enabled().open(&main).unwrap();
+    let one_open = descriptors_on(&main);
+    let ds = file.dataset("self").unwrap();
+    assert_eq!(ds.read_raw::<i32>().unwrap(), [1, 2, 3, 4]);
+    assert_eq!(descriptors_on(&main), one_open);
+    drop(ds);
+    drop(file);
+    let _ = std::fs::remove_dir_all(main.parent().unwrap());
+}
