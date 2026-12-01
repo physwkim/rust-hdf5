@@ -1711,10 +1711,7 @@ pub(crate) type DatasetOpenToken = std::sync::Arc<DatasetOpen>;
 /// H5Dvirtual.c:709-710), so the next open starts afresh.
 pub(crate) struct DatasetOpen {
     access: DatasetAccess,
-    /// A virtual dataset's extent and clipped mappings under this open:
-    /// `None` until a read or a space query settles them, and changed after
-    /// that only by [`Hdf5Reader::refresh_extent`].
-    extent: std::sync::Mutex<Option<std::sync::Arc<OpenExtent>>>,
+    resolved: std::sync::Mutex<Resolved>,
     /// The file each source file name of the dataset's mappings resolved
     /// to. A name that did not resolve is not kept, and is searched again on
     /// the next read, as `H5D__virtual_open_source_dset` runs again for a
@@ -1731,7 +1728,7 @@ impl DatasetOpen {
     pub(crate) fn new(access: DatasetAccess) -> DatasetOpenToken {
         std::sync::Arc::new(Self {
             access,
-            extent: Default::default(),
+            resolved: Default::default(),
             sources: Default::default(),
             held: Default::default(),
         })
@@ -1742,7 +1739,7 @@ impl DatasetOpen {
     }
 
     fn extent(&self) -> Option<std::sync::Arc<OpenExtent>> {
-        lock_cache(&self.extent).clone()
+        lock_cache(&self.resolved).extent.clone()
     }
 
     fn holds(&self, open: &DatasetOpenToken) -> bool {
@@ -1782,6 +1779,19 @@ impl DatasetOpen {
         }
         false
     }
+}
+
+/// What an open of a virtual dataset has resolved, all of which a refresh
+/// drops together.
+#[derive(Default)]
+struct Resolved {
+    /// `None` until a read or a space query settles it, and changed after
+    /// that only by [`Hdf5Reader::refresh_extent`].
+    extent: Option<std::sync::Arc<OpenExtent>>,
+    /// By mapping index, the blocks of a printf mapping whose source was
+    /// found: upstream's `dset_exists`, which no later search probes again
+    /// (H5Dvirtual.c:1559-1560).
+    printf_found: std::collections::BTreeMap<usize, Vec<bool>>,
 }
 
 /// A virtual dataset's extent, the per-mapping resolutions that give it, and
@@ -5776,7 +5786,12 @@ impl Hdf5Reader {
         let (owner, pos) = self
             .locate(name)
             .map_err(|_| crate::io::IoError::NotFound(name.to_string()))?;
-        Ok(owner.read_view(pos)?.dims(owner.dataset_at(pos)).to_vec())
+        let info = owner.dataset_at(pos);
+        if !owner.datasets.virtual_grows(pos) {
+            return Ok(owner.read_view(pos)?.dims(info).to_vec());
+        }
+        let open = owner.open_in_force(&info.name);
+        Ok(owner.refresh_extent(pos, &open)?.dims.clone())
     }
 
     /// Logical byte size of a dataset's full image (`product(dims) *
@@ -6100,17 +6115,16 @@ impl Hdf5Reader {
         resolve_extfile_prefix(access.efile_prefix_value(), &self.source_dir)
     }
 
-    /// How a read or a space query of the dataset at `pos` that no virtual
-    /// dataset reached is resolved: through its live open, or under
-    /// libhdf5's defaults when nothing holds it open. A virtual dataset with
-    /// an unlimited mapping first takes its extent from its sources, as
-    /// `H5Dget_space` does (`H5D__get_space`, H5Dint.c:3871-3874).
+    /// How a read of the dataset at `pos` that no virtual dataset reached is
+    /// resolved: through its live open, or under libhdf5's defaults when
+    /// nothing holds it open, at the extent that open holds. `H5Dread` does
+    /// not resolve a virtual dataset's extent again; an open that holds none
+    /// makes the space query h5py makes before its first read.
     pub(crate) fn read_view(&self, pos: usize) -> IoResult<ReadView> {
         let open = self.open_in_force(&self.datasets[pos].name);
-        let extent = if self.datasets.virtual_grows(pos) {
-            Some(self.refresh_extent(pos, &open)?)
-        } else {
-            open.extent()
+        let extent = match open.extent() {
+            None if self.datasets.virtual_grows(pos) => Some(self.refresh_extent(pos, &open)?),
+            held => held,
         };
         Ok(ReadView { open, extent })
     }
@@ -6192,7 +6206,7 @@ impl Hdf5Reader {
             }
         }
         let extent = OpenExtent::new((resolution, dims));
-        *lock_cache(&open.extent) = Some(extent.clone());
+        lock_cache(&open.resolved).extent = Some(extent.clone());
         Ok(extent)
     }
 
@@ -6226,7 +6240,7 @@ impl Hdf5Reader {
             }
         };
 
-        for m in &mappings.mappings {
+        for (i, m) in mappings.mappings.iter().enumerate() {
             let unlim_virtual = m.virtual_selection.unlim_dim();
             let res = match (unlim_virtual, m.source_selection.unlim_dim()) {
                 (Some(vd), Some(sd)) => {
@@ -6256,7 +6270,7 @@ impl Hdf5Reader {
                 // virtual selection come from successively-named source
                 // datasets.
                 (Some(vd), None) => {
-                    let (blocks, present) = self.printf_blocks_present(self, vds, m, open);
+                    let (blocks, present) = self.printf_blocks_present(vds, i, m, open);
                     let virtual_clip = match (blocks, regular_hyperslab(&m.virtual_selection)) {
                         // `H5D__virtual_set_extent_unlim`'s "check for no
                         // datasets" arm, which is 0 under either view.
@@ -6402,7 +6416,9 @@ impl Hdf5Reader {
             resolution.push(res);
         }
         let extent = OpenExtent::new((resolution, dims.to_vec()));
-        lock_cache(&open.extent).get_or_insert_with(|| extent.clone());
+        lock_cache(&open.resolved)
+            .extent
+            .get_or_insert_with(|| extent.clone());
         Ok(extent)
     }
 
@@ -6433,33 +6449,59 @@ impl Hdf5Reader {
     /// *previous* `j` plus one.
     fn printf_blocks_present(
         &self,
-        origin: &Self,
         vds: &str,
+        mapping: usize,
         m: &VirtualMapping,
         open: &DatasetOpen,
     ) -> (u64, Vec<u64>) {
         let gap = open.access.effective_printf_gap();
+        let mut found = lock_cache(&open.resolved)
+            .printf_found
+            .get(&mapping)
+            .cloned()
+            .unwrap_or_default();
+        let mut newly_found = false;
         let mut first_missing = 0u64;
         let mut present = Vec::new();
         let mut j = 0u64;
         while j - first_missing <= gap {
-            let Ok(built) = built_names(m, j) else {
-                break;
+            let exists = found.get(j as usize).copied().unwrap_or(false) || {
+                let Ok(built) = built_names(m, j) else {
+                    break;
+                };
+                let exists = self
+                    .source_dims(
+                        self,
+                        vds,
+                        open,
+                        &built.source_file_name,
+                        &built.source_dset_name,
+                    )
+                    .is_some();
+                if exists {
+                    if found.len() <= j as usize {
+                        found.resize(j as usize + 1, false);
+                    }
+                    found[j as usize] = true;
+                    newly_found = true;
+                }
+                exists
             };
-            if self
-                .source_dims(
-                    origin,
-                    vds,
-                    open,
-                    &built.source_file_name,
-                    &built.source_dset_name,
-                )
-                .is_some()
-            {
+            if exists {
                 first_missing = j + 1;
                 present.push(j);
             }
             j += 1;
+        }
+        if newly_found {
+            let mut resolved = lock_cache(&open.resolved);
+            let kept = resolved.printf_found.entry(mapping).or_default();
+            if kept.len() < found.len() {
+                kept.resize(found.len(), false);
+            }
+            for (k, f) in kept.iter_mut().zip(&found) {
+                *k |= *f;
+            }
         }
         (first_missing, present)
     }
@@ -6808,7 +6850,7 @@ impl Hdf5Reader {
             .values()
             .filter_map(std::sync::Weak::upgrade)
         {
-            *lock_cache(&open.extent) = None;
+            *lock_cache(&open.resolved) = Resolved::default();
         }
         self.release_closed_virtual_sources();
 

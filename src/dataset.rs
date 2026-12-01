@@ -10151,10 +10151,11 @@ mod tests {
     /// after `m` and `v` were written. An extent is resolved one level deep,
     /// from what each source's open holds (`H5D__virtual_set_extent_unlim`
     /// reads `source_dset.dset->shared->space`), so `v` keeps `m`'s stored 5
-    /// until `m` is asked for its own; a write session writes what it
-    /// resolved back to the header. Measured against libhdf5 1.14.6 and
-    /// 2.0.0: 5, 7, 7, and `v` reopened alone gives 5 after a read-only
-    /// session and 7 after a read-write one.
+    /// until `m` is asked for its own, and a read keeps the extent the last
+    /// space query gave; a write session writes what it resolved back to the
+    /// header. Measured against libhdf5 1.14.6 and 2.0.0: 5, 7, a read of 5,
+    /// 7, and `v` reopened alone gives 5 after a read-only session and 7
+    /// after a read-write one.
     #[test]
     fn a_virtual_extent_resolves_one_level_deep_and_a_write_session_keeps_it() {
         use crate::format::selection::UNLIMITED;
@@ -10195,7 +10196,9 @@ mod tests {
             assert_eq!(v.read_raw::<i32>().unwrap(), vec![0, 1, 2, 3, 4]);
             let m = file.dataset("m").unwrap();
             assert_eq!(m.shape(), vec![7]);
+            assert_eq!(v.read_raw::<i32>().unwrap(), vec![0, 1, 2, 3, 4]);
             assert_eq!(v.shape(), vec![7]);
+            assert_eq!(v.read_raw::<i32>().unwrap(), (0..7).collect::<Vec<i32>>());
         };
         for (in_session, reopened) in [(false, 5usize), (true, 7)] {
             let path = temp_path(&format!("vds_one_level_{in_session}"));
@@ -10509,6 +10512,48 @@ mod tests {
         assert_eq!(file.dataset("vds").unwrap().shape(), vec![2, 2]);
         source(2);
         let ds = file.dataset("vds").unwrap();
+        assert_eq!(ds.shape(), vec![3, 2]);
+        assert_eq!(ds.read_raw::<i32>().unwrap(), vec![0, 0, 1, 1, 2, 2]);
+        drop((ds, file));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An open keeps the printf sources it found (`dset_exists`,
+    /// H5Dvirtual.c:1559-1560) and still probes past them, so a source added
+    /// while it is held is found by its next space query. Measured against
+    /// libhdf5 1.14.6 and 2.0.0: (2, 2), then (3, 2) reading 0 0 1 1 2 2.
+    #[test]
+    fn a_held_printf_virtual_dataset_finds_a_source_added_while_it_is_open() {
+        use crate::Selection;
+        let dir = temp_path("vds_printf_held").with_extension("d");
+        std::fs::create_dir_all(&dir).unwrap();
+        let source = |k: i32| {
+            let file = H5File::create(dir.join(format!("src_{k}.h5"))).unwrap();
+            file.new_dataset::<i32>()
+                .shape([2usize])
+                .create("data")
+                .unwrap()
+                .write_raw(&[k; 2])
+                .unwrap();
+            file.close().unwrap();
+        };
+        source(0);
+        source(1);
+        let path = dir.join("vds.h5");
+        let file = H5File::create(&path).unwrap();
+        file.new_dataset::<i32>()
+            .shape([1usize, 2])
+            .max_shape(&[None, Some(2)])
+            .fill_value(-7i32)
+            .virtual_mapping(unlimited_rows(), "src_%b.h5", "data", Selection::All)
+            .create("vds")
+            .unwrap();
+        file.close().unwrap();
+
+        let file = H5File::open(&path).unwrap();
+        let ds = file.dataset("vds").unwrap();
+        assert_eq!(ds.shape(), vec![2, 2]);
+        source(2);
         assert_eq!(ds.shape(), vec![3, 2]);
         assert_eq!(ds.read_raw::<i32>().unwrap(), vec![0, 0, 1, 1, 2, 2]);
         drop((ds, file));
