@@ -457,7 +457,7 @@ pub(crate) fn blocks_shared_message_rebuild(
         .iter()
         .filter(|m| m.msg_type == MSG_ATTRIBUTE)
         .map(|m| (m.stored_shared(), m.data.as_slice()))
-        .chain(dense.iter().map(|(stored, _)| (false, stored.as_slice())));
+        .chain(dense.iter().map(|r| (r.shared, r.stored.as_slice())));
     for (shared, stored) in attributes {
         if shared && in_heap(stored) {
             return Ok(Some("holds a shared object header message"));

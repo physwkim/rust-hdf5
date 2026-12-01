@@ -32,11 +32,13 @@ use crate::format::messages::attr_info::{
 };
 use crate::format::messages::attribute::AttributeEntry;
 use crate::format::messages::MSG_FLAG_SHARED;
+use crate::format::sohm::{SharedMessagePointer, SOHM_HEAP_ID_LEN};
 use crate::format::{BlockReader, FormatContext, FormatError, FormatResult, UNDEF_ADDR};
 
 /// Length of the fractal-heap ID embedded in a dense-attribute name record
-/// (`H5O_FHEAP_ID_LEN`).
-const FHEAP_ID_LEN: usize = 8;
+/// (`H5O_FHEAP_ID_LEN`), the same ID a shared record holds for the
+/// shared-message heap.
+const FHEAP_ID_LEN: usize = SOHM_HEAP_ID_LEN;
 
 /// A name-index record: heap ID, message flags, creation order, name hash.
 /// 17 bytes on disk (`H5A__dense_btree2_name_encode`).
@@ -74,17 +76,33 @@ pub fn read_dense_attributes<R: BlockReader>(
 ) -> FormatResult<Vec<AttributeEntry>> {
     read_dense_attribute_records(ainfo, ctx, reader)?
         .into_iter()
-        .map(|(bytes, corder)| Ok(AttributeEntry::parse(&bytes, ctx)?.with_creation_index(corder)))
+        .map(|r| {
+            if r.shared {
+                return Err(FormatError::UnsupportedFeature(
+                    "shared (SOHM) dense attribute without the file's shared message table".into(),
+                ));
+            }
+            Ok(AttributeEntry::parse(&r.stored, ctx)?.with_creation_index(r.corder))
+        })
         .collect()
 }
 
-/// [`read_dense_attributes`] short of decoding: each attribute message as its
-/// heap object holds it, with the creation index its record names.
+/// One dense attribute as its name record stores it, in the form an object
+/// header message takes: the body, or when `shared`, a pointer into the
+/// file's shared-message heap.
+pub(crate) struct DenseAttributeRecord {
+    pub stored: Vec<u8>,
+    pub shared: bool,
+    pub corder: Option<u16>,
+}
+
+/// [`read_dense_attributes`] short of decoding: each attribute message as
+/// stored, with the creation index its record names.
 pub(crate) fn read_dense_attribute_records<R: BlockReader>(
     ainfo: &AttributeInfoMessage,
     ctx: &FormatContext,
     reader: &mut R,
-) -> FormatResult<Vec<(Vec<u8>, Option<u16>)>> {
+) -> FormatResult<Vec<DenseAttributeRecord>> {
     if !ainfo.is_dense() {
         return Ok(Vec::new());
     }
@@ -119,23 +137,29 @@ pub(crate) fn read_dense_attribute_records<R: BlockReader>(
     let rec_size = bt2.record_size as usize;
     let mut attrs = Vec::with_capacity(records.len() / rec_size);
     for rec in records.chunks_exact(rec_size) {
-        // A shared attribute message lives in the file's shared-message heap
-        // rather than this object's; decoding its heap ID against this heap
-        // would read unrelated bytes.
-        if rec[FHEAP_ID_LEN] & MSG_FLAG_SHARED != 0 {
-            return Err(FormatError::UnsupportedFeature(
-                "shared (SOHM) dense attribute".into(),
-            ));
-        }
-        let id = HeapId::parse(&rec[..FHEAP_ID_LEN], &heap, ctx)?;
-        let bytes = read_heap_object(&id, &heap, ctx, &blocks, reader)?;
+        // A shared record's ID names the file's shared-message heap, not this
+        // object's (`H5A__dense_iterate_bt2_cb`).
+        let id: [u8; FHEAP_ID_LEN] = rec[..FHEAP_ID_LEN]
+            .try_into()
+            .expect("record length checked");
+        let shared = rec[FHEAP_ID_LEN] & MSG_FLAG_SHARED != 0;
+        let stored = if shared {
+            SharedMessagePointer::encode_sohm(id)
+        } else {
+            let id = HeapId::parse(&id, &heap, ctx)?;
+            read_heap_object(&id, &heap, ctx, &blocks, reader)?
+        };
         let corder = u32::from_le_bytes([
             rec[FHEAP_ID_LEN + 1],
             rec[FHEAP_ID_LEN + 2],
             rec[FHEAP_ID_LEN + 3],
             rec[FHEAP_ID_LEN + 4],
         ]);
-        attrs.push((bytes, decoded_corder(corder)));
+        attrs.push(DenseAttributeRecord {
+            stored,
+            shared,
+            corder: decoded_corder(corder),
+        });
     }
     Ok(attrs)
 }

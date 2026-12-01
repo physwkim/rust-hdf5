@@ -8039,9 +8039,9 @@ pub(crate) fn collect_object_attributes(
             });
             match dense {
                 Ok(records) => {
-                    for (stored, corder) in records {
-                        match decode(&stored, false) {
-                            Ok(entry) => attrs.push(entry.with_creation_index(corder)),
+                    for r in records {
+                        match decode(&r.stored, r.shared) {
+                            Ok(entry) => attrs.push(entry.with_creation_index(r.corder)),
                             Err(e) => attrs.mark_incomplete(format!(
                                 "an attribute message is unreadable: {e}"
                             )),

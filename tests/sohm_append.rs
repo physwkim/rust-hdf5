@@ -1473,3 +1473,43 @@ fn a_dense_attribute_set_with_shared_fields_reads_and_appends() {
     );
     cleanup(&path);
 }
+
+/// Shared attributes in dense storage, their name records pointing into the
+/// shared-message heap: the append replaces that heap, and every attribute
+/// still reads back beside the new dataset.
+#[test]
+fn a_shared_dense_attribute_set_takes_a_new_dataset() {
+    let path = copy_fixture("sohm_dense_attr.h5", "dense_shared_attr");
+    append_dataset(&path, "z", 7);
+
+    let file = H5File::open(&path).unwrap();
+    for name in ["x", "y"] {
+        let ds = file.dataset(name).unwrap();
+        assert_eq!(ds.read_raw::<i32>().unwrap(), [0, 1, 2, 3], "{name}");
+        let mut attrs = ds.attr_names().unwrap();
+        attrs.sort();
+        assert_eq!(attrs, (0..10).map(|i| format!("a{i}")).collect::<Vec<_>>());
+        for i in 0..10 {
+            let v: Vec<i32> = ds
+                .attr(&format!("a{i}"))
+                .unwrap()
+                .read_numeric_as()
+                .unwrap();
+            assert_eq!(v, [i, 1, 2], "a{i} of {name}");
+        }
+    }
+    let z: Vec<i32> = file.dataset("z").unwrap().read_raw().unwrap();
+    assert_eq!(z, (7..15).collect::<Vec<_>>());
+    drop(file);
+
+    reference_counts_match_the_pointers(&path);
+    libhdf5_reads_back(
+        &path,
+        "assert sorted(f) == ['x', 'y', 'z'], sorted(f)\n\
+         for n in 'xy':\n\
+         \x20   assert sorted(f[n].attrs) == ['a%d' % i for i in range(10)], sorted(f[n].attrs)\n\
+         \x20   assert all(list(f[n].attrs['a%d' % i]) == [i, 1, 2] for i in range(10))\n\
+         assert list(f['z'][()]) == list(range(7, 15))",
+    );
+    cleanup(&path);
+}
