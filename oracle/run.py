@@ -278,12 +278,7 @@ def is_structural(key, field, ref):
         return True
     if "@" not in key:
         return False
-    if field == "shape":
-        return True  # H5Attribute has no shape() at all
-    # A group attribute has no typed handle in read mode, so none of its
-    # fields are observable — a property of the API, not of this file.
-    owner = key.split("@", 1)[0]
-    return ref.get("%s#kind" % owner) == "group"
+    return field == "shape"  # H5Attribute has no shape() at all
 
 
 def compare(ref, probe):

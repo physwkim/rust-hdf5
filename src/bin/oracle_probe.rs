@@ -977,7 +977,7 @@ fn dump_group(d: &mut Dump, file: &H5File, path: &str, group: &H5Group, depth: u
     d.field(path, "shared", || shared_str(file, path));
     d.field(path, "msgflags", || msgflags_str(file, path));
     d.field(path, "hdrtimes", || hdrtimes_str(file, path));
-    dump_group_attrs(d, path, group);
+    dump_object_attrs(d, path, group);
 
     if depth >= MAX_DEPTH {
         d.emit(&format!("{path}#truncated"), "depth");
@@ -1376,9 +1376,9 @@ fn dataset_payload(
     }
 }
 
-/// An object whose attributes are readable through a typed handle. Datasets
-/// and committed datatypes both are, and canon.py dumps their attributes with
-/// one function, so this side does too.
+/// An object whose attributes are readable through a typed handle. Groups,
+/// datasets and committed datatypes all are, and canon.py dumps their
+/// attributes with one function, so this side does too.
 trait AttrSource {
     fn attr_names(&self) -> rust_hdf5::Result<Vec<String>>;
     fn attr(&self, name: &str) -> rust_hdf5::Result<H5Attribute>;
@@ -1402,6 +1402,21 @@ impl AttrSource for H5Dataset {
     }
     fn attr_storage(&self) -> std::result::Result<AttributeStorage, String> {
         H5Dataset::attr_storage(self).map_err(oneline)
+    }
+}
+
+impl AttrSource for H5Group {
+    fn attr_names(&self) -> rust_hdf5::Result<Vec<String>> {
+        H5Group::attr_names(self)
+    }
+    fn attr(&self, name: &str) -> rust_hdf5::Result<H5Attribute> {
+        H5Group::attr(self, name)
+    }
+    fn header_attr_count(&self) -> std::result::Result<u64, String> {
+        H5Group::header_attr_count(self).map_err(oneline)
+    }
+    fn attr_storage(&self) -> std::result::Result<AttributeStorage, String> {
+        H5Group::attr_storage(self).map_err(oneline)
     }
 }
 
@@ -1519,74 +1534,6 @@ fn dump_object_attrs<T: AttrSource>(d: &mut Dump, path: &str, ds: &T) {
                 )),
             }
         });
-    }
-}
-
-/// Group attributes are read-only through `attr_names` / `attr_string`: there
-/// is no `H5Group::attr()` returning a typed handle, so neither the datatype
-/// nor the shape of a group attribute is observable.
-fn dump_group_attrs(d: &mut Dump, path: &str, group: &H5Group) {
-    let names = match guarded(|| group.attr_names()) {
-        Ok(Ok(mut n)) => {
-            n.sort();
-            n
-        }
-        Ok(Err(e)) => {
-            d.emit(
-                &format!("{path}#nattrs"),
-                unsupported("nattrs", &oneline(e)),
-            );
-            return;
-        }
-        Err(p) => {
-            d.emit(
-                &format!("{path}#nattrs"),
-                unsupported("nattrs", &format!("panic: {p}")),
-            );
-            return;
-        }
-    };
-    d.emit(&format!("{path}#nattrs"), names.len().to_string());
-    d.field(path, "nattrs_hdr", || {
-        group
-            .header_attr_count()
-            .map(|n| n.to_string())
-            .map_err(oneline)
-    });
-    d.field(path, "attrstore", || {
-        group
-            .attr_storage()
-            .map(attrstore_str)
-            .map(str::to_string)
-            .map_err(oneline)
-    });
-
-    for name in names {
-        let key = format!("{path}@{name}");
-        d.emit(
-            &format!("{key}#dtype"),
-            unsupported("dtype", "H5Group has no attr() handle in read mode"),
-        );
-        d.emit(
-            &format!("{key}#strpad"),
-            unsupported("strpad", "H5Group has no attr() handle in read mode"),
-        );
-        d.emit(
-            &format!("{key}#shape"),
-            unsupported("shape", "H5Group has no attr() handle in read mode"),
-        );
-        let detail = match guarded(|| group.attr_string(&name)) {
-            Ok(Ok(s)) => format!(
-                "H5Group has no attr() handle; attr_string() gave {}",
-                esc(&s)
-            ),
-            Ok(Err(e)) => format!(
-                "H5Group has no attr() handle; attr_string() failed: {}",
-                oneline(e)
-            ),
-            Err(p) => format!("H5Group has no attr() handle; attr_string() panicked: {p}"),
-        };
-        d.emit(&format!("{key}#value"), unsupported("value", &detail));
     }
 }
 
