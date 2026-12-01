@@ -47,6 +47,7 @@
 //! decoded separately by [`crate::format::messages::virtual_mapping`].
 
 use crate::format::bytes::{read_le_addr as read_addr, read_le_uint as read_size};
+use crate::format::messages::dataspace::MAX_RANK;
 use crate::format::{FormatContext, FormatError, FormatResult, UNDEF_ADDR};
 
 /// Oldest layout message version libhdf5 accepts (`H5O_LAYOUT_VERSION_1`).
@@ -719,6 +720,12 @@ impl DataLayoutMessage {
                 // libhdf5 (H5Olayout.c) requires 2 <= ndims for chunked
                 // storage: the chunk rank plus the trailing element-size
                 // dimension. A zero or one is malformed.
+                if ndims > MAX_RANK + 1 {
+                    return Err(FormatError::InvalidData(format!(
+                        "chunked v3 layout dimensionality {ndims} exceeds {}",
+                        MAX_RANK + 1
+                    )));
+                }
                 if ndims < 2 {
                     return Err(FormatError::InvalidData(format!(
                         "chunked v3 layout dimensionality {ndims} is too small"
@@ -789,6 +796,12 @@ impl DataLayoutMessage {
                 }
                 // Chunked storage carries the chunk rank plus the trailing
                 // element-size dimension, so ndims is at least 2.
+                if ndims > MAX_RANK + 1 {
+                    return Err(FormatError::InvalidData(format!(
+                        "chunked v4 layout dimensionality {ndims} exceeds {}",
+                        MAX_RANK + 1
+                    )));
+                }
                 if ndims < 2 {
                     return Err(FormatError::InvalidData(format!(
                         "chunked v4 layout dimensionality {ndims} is too small"
@@ -1392,6 +1405,25 @@ mod tests {
         let buf = [3u8, 2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
         let err = DataLayoutMessage::decode(&buf, &ctx8()).unwrap_err();
         assert!(matches!(err, FormatError::InvalidData(_)));
+    }
+
+    #[test]
+    fn chunked_layouts_refuse_a_rank_above_32() {
+        for (ndims, ok) in [(33usize, true), (34, false)] {
+            let dims = vec![2u64; ndims];
+            for msg in [
+                DataLayoutMessage::chunked_v3_btree_v1(dims.clone(), 0x800),
+                DataLayoutMessage::chunked_v4_implicit(4, dims.clone(), 0x800),
+            ] {
+                let buf = msg.encode(&ctx8());
+                assert_eq!(
+                    DataLayoutMessage::decode(&buf, &ctx8()).is_ok(),
+                    ok,
+                    "{ndims} dims, layout version {}",
+                    buf[0]
+                );
+            }
+        }
     }
 
     #[test]

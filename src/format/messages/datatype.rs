@@ -6,6 +6,7 @@
 //!   Bytes 4-7: element size (u32 LE)
 //!   Bytes 8+:  class-specific properties
 
+use crate::format::messages::dataspace::MAX_RANK;
 use crate::format::{FormatContext, FormatError, FormatResult, LibverBound};
 
 /// The version `H5T__alloc` stamps on every fresh datatype (H5T.c:4030), and
@@ -1669,6 +1670,11 @@ impl DatatypeMessage {
                 }
                 let ndims = buf[pos] as usize;
                 pos += 1;
+                if ndims > MAX_RANK {
+                    return Err(FormatError::InvalidData(format!(
+                        "array datatype rank {ndims} exceeds {MAX_RANK}"
+                    )));
+                }
 
                 // Versions below 3 have 3 reserved bytes after ndims.
                 if version < DT_VERSION_PACKED {
@@ -2568,6 +2574,19 @@ mod tests {
                 ],
             )
         );
+    }
+
+    #[test]
+    fn decode_refuses_an_array_rank_above_32() {
+        for (rank, ok) in [(32usize, true), (33, false)] {
+            let buf =
+                DatatypeMessage::array(vec![1; rank], DatatypeMessage::i32_type()).encode(&ctx());
+            assert_eq!(
+                DatatypeMessage::decode(&buf, &ctx()).is_ok(),
+                ok,
+                "rank {rank}"
+            );
+        }
     }
 
     /// The v1/v2 name padding may not read past a truncated message.

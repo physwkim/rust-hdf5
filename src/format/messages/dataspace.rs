@@ -12,6 +12,10 @@ use crate::format::bytes::read_le_uint as read_size;
 use crate::format::{FormatContext, FormatError, FormatResult};
 
 const VERSION: u8 = 2;
+
+/// The rank ceiling libhdf5 enforces everywhere a rank is read or set
+/// (`H5S_MAX_RANK`, H5Spublic.h).
+pub(crate) const MAX_RANK: usize = 32;
 const FLAG_MAX_DIMS: u8 = 0x01;
 
 /// Dataspace type field values.
@@ -221,11 +225,18 @@ impl DataspaceMessage {
         }
 
         let version = buf[0];
-        match version {
-            1 => Self::decode_v1(buf, ctx),
-            VERSION => Self::decode_v2(buf, ctx),
-            _ => Err(FormatError::InvalidVersion(version)),
+        let decode = match version {
+            1 => Self::decode_v1,
+            VERSION => Self::decode_v2,
+            _ => return Err(FormatError::InvalidVersion(version)),
+        };
+        let ndims = buf[1] as usize;
+        if ndims > MAX_RANK {
+            return Err(FormatError::InvalidData(format!(
+                "dataspace rank {ndims} exceeds {MAX_RANK}"
+            )));
         }
+        decode(buf, ctx)
     }
 
     /// Decode version 2 dataspace message.
@@ -445,6 +456,24 @@ mod tests {
         let encoded = msg.encode(&ctx8());
         let (decoded, _) = DataspaceMessage::decode(&encoded, &ctx8()).unwrap();
         assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn decode_refuses_a_rank_above_32() {
+        for (rank, ok) in [(32usize, true), (33, false)] {
+            let mut v2 = vec![2u8, rank as u8, 0, DS_TYPE_SIMPLE];
+            v2.resize(4 + rank * 8, 1);
+            let mut v1 = vec![1u8, rank as u8, 0, 0, 0, 0, 0, 0];
+            v1.resize(8 + rank * 8, 1);
+            for buf in [v2, v1] {
+                assert_eq!(
+                    DataspaceMessage::decode(&buf, &ctx8()).is_ok(),
+                    ok,
+                    "rank {rank}, version {}",
+                    buf[0]
+                );
+            }
+        }
     }
 
     #[test]

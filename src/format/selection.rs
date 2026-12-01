@@ -61,6 +61,7 @@
 //! single regular block; see the test
 //! `h5py_single_block_selection_is_version_one`).
 
+use crate::format::messages::dataspace::MAX_RANK;
 use crate::format::{FormatError, FormatResult};
 
 /// Sentinel marking a hyperslab `count` or `block` value as
@@ -83,11 +84,6 @@ const HYPER_REGULAR_FLAG: u8 = 0x01;
 
 const POINT_VERSION_1: u32 = 1;
 const POINT_VERSION_2: u32 = 2;
-
-/// The dataspace rank ceiling libhdf5 enforces (`H5S_MAX_RANK`,
-/// H5Spublic.h). Bounds `rank`-sized allocations before any element count
-/// derived from the file is trusted.
-const MAX_RANK: usize = 32;
 
 /// One block of a hyperslab block-list selection: inclusive
 /// `start..=end` element coordinates, one pair per dimension.
