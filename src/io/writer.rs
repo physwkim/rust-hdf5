@@ -38,7 +38,7 @@ use crate::format::messages::attribute::{
 use crate::format::messages::data_layout::{
     DataLayoutMessage, EarrayParams, FixedArrayParams, LAYOUT_VERSION_DEFAULT,
 };
-use crate::format::messages::dataspace::{DataspaceClass, DataspaceMessage};
+use crate::format::messages::dataspace::DataspaceMessage;
 use crate::format::messages::datatype::{ByteOrder, DatatypeMessage, ReferenceKind};
 use crate::format::messages::external_file_list::{ExternalFileListMessage, UNLIMITED};
 use crate::format::messages::fill_value::{
@@ -10980,6 +10980,7 @@ impl Hdf5Writer {
         datatype: DatatypeMessage,
         dims: &[u64],
     ) -> IoResult<usize> {
+        let dataspace = DataspaceMessage::extent(dims, None)?;
         let create = self.begin_create(name)?;
         let name = create.name.as_str();
         let total_elements: u64 = if dims.is_empty() {
@@ -10995,12 +10996,6 @@ impl Hdf5Writer {
             self.allocate_contiguous(data_size)
         } else {
             UNDEF_ADDR
-        };
-
-        let dataspace = if dims.is_empty() {
-            DataspaceMessage::scalar()
-        } else {
-            DataspaceMessage::simple(dims)
         };
 
         let idx = self.push_dataset(
@@ -11079,6 +11074,7 @@ impl Hdf5Writer {
                  the files it lives in, so at least one is required"
             )));
         }
+        let dataspace = DataspaceMessage::extent(dims, max_dims)?;
         let create = self.begin_create(name)?;
         let name = create.name.as_str();
         let total_elements: u64 = if dims.is_empty() {
@@ -11199,16 +11195,6 @@ impl Hdf5Writer {
             ..external
         };
 
-        let dataspace = if dims.is_empty() {
-            DataspaceMessage::scalar()
-        } else {
-            let mut ds = DataspaceMessage::simple(dims);
-            if max_dims != dims {
-                ds.max_dims = Some(max_dims.to_vec());
-            }
-            ds
-        };
-
         let idx = self.push_dataset(
             &create,
             DatasetInfo {
@@ -11292,6 +11278,7 @@ impl Hdf5Writer {
             check_virtual_mapping(name, m)?;
         }
 
+        let dataspace = DataspaceMessage::extent(dims, max_dims)?;
         let create = self.begin_create(name)?;
         let name = create.name.as_str();
 
@@ -11303,21 +11290,6 @@ impl Hdf5Writer {
         }
         .encode(&self.ctx)?;
         let (heap_addr, heap_index) = self.insert_vlen_objects(&[&block])?[0];
-
-        let dataspace = if dims.is_empty() {
-            DataspaceMessage::scalar()
-        } else {
-            let mut ds = DataspaceMessage::simple(dims);
-            // A caller that named no maximum gets the current dimensions, the
-            // maximum `simple` already filled in: `H5Screate_simple(rank,
-            // dims, NULL)` reaches the encoder with `extent.max` set
-            // (H5S.c:1293-1299), so leaving it absent here would write a
-            // message no upstream API call can produce.
-            if let Some(max) = max_dims {
-                ds.max_dims = Some(max.to_vec());
-            }
-            ds
-        };
 
         let idx = self.push_dataset(
             &create,
@@ -11397,13 +11369,9 @@ impl Hdf5Writer {
             )));
         }
 
+        let dataspace = DataspaceMessage::extent(dims, None)?;
         let create = self.begin_create(name)?;
         let name = create.name.as_str();
-        let dataspace = if dims.is_empty() {
-            DataspaceMessage::scalar()
-        } else {
-            DataspaceMessage::simple(dims)
-        };
 
         let idx = self.push_dataset(
             &create,
@@ -11511,6 +11479,7 @@ impl Hdf5Writer {
         max_dims: &[u64],
         chunk_dims: &[u64],
     ) -> IoResult<usize> {
+        let dataspace = DataspaceMessage::extent(dims, Some(max_dims))?;
         let create = self.begin_create(name)?;
         let name = create.name.as_str();
         validate_chunk_geometry(dims, max_dims, chunk_dims)?;
@@ -11561,15 +11530,6 @@ impl Hdf5Writer {
         let hdr_encoded = ea_header.encode(&self.ctx);
         self.handle.write_at(ea_header_addr, &hdr_encoded)?;
         self.handle.write_at(ea_iblk_addr, &iblk_encoded)?;
-
-        // Build dataspace with max dims
-        let dataspace = DataspaceMessage {
-            // Chunked storage always requires at least one dimension, so
-            // this is never Scalar or Null.
-            class: DataspaceClass::Simple,
-            dims: dims.to_vec(),
-            max_dims: Some(max_dims.to_vec()),
-        };
 
         let idx = self.push_dataset(
             &create,
@@ -12614,6 +12574,7 @@ impl Hdf5Writer {
         attr: AttributeMessage,
         origin: AttrOrigin,
     ) -> IoResult<()> {
+        DataspaceMessage::check_rank(attr.dataspace.dims.len())?;
         let scope = self.attr_scope(target)?;
         let tracked = self.scope_attr_order(scope).is_tracked();
         // Whatever this name meant before, it means the incoming message now.
@@ -12678,8 +12639,9 @@ impl Hdf5Writer {
         values: &[&str],
         dims: &[u64],
     ) -> IoResult<()> {
+        let dataspace = DataspaceMessage::extent(dims, None)?;
         let origin = self.evict_attr(target, name)?;
-        let attr = self.vlen_string_array_attribute(name, values, dims)?;
+        let attr = self.vlen_string_array_attribute(name, values, dataspace)?;
         self.insert_attribute(target, attr, origin)
     }
 
@@ -13622,6 +13584,7 @@ impl Hdf5Writer {
         }
         ensure_vlen_charset(charset, strings)?;
 
+        let dataspace = DataspaceMessage::extent(dims, None)?;
         let create = self.begin_create(name)?;
         let name = create.name.as_str();
         let num_strings = strings.len() as u64;
@@ -13654,7 +13617,6 @@ impl Hdf5Writer {
             padding: 0,
             charset,
         };
-        let dataspace = crate::format::messages::dataspace::DataspaceMessage::simple(dims);
 
         let idx = self.push_dataset(
             &create,
@@ -13834,6 +13796,7 @@ impl Hdf5Writer {
         use crate::format::global_heap::encode_vlen_reference;
         use crate::format::messages::datatype::DatatypeMessage;
 
+        let dataspace = DataspaceMessage::extent(&[strings.len() as u64], None)?;
         let create = self.begin_create(name)?;
         let name = create.name.as_str();
         let num_strings = strings.len() as u64;
@@ -13862,8 +13825,6 @@ impl Hdf5Writer {
         let datatype = DatatypeMessage::vlen_string_utf8();
         let element_size = datatype.element_size_ctx(&self.ctx) as u64;
         let chunk_dims: Vec<u64> = vec![chunk_size as u64];
-        let dims: Vec<u64> = vec![num_strings];
-        let max_dims: Vec<u64> = vec![num_strings];
         let chunk_bytes = chunk_size as u64 * element_size;
         let layout_version = self.chunk_layout_version(true, chunk_bytes);
         let chunk_size_len = self.chunk_size_len_for(layout_version, chunk_bytes);
@@ -13908,14 +13869,6 @@ impl Hdf5Writer {
         let hdr_encoded = ea_header.encode(&self.ctx);
         self.handle.write_at(ea_header_addr, &hdr_encoded)?;
         self.handle.write_at(ea_iblk_addr, &iblk_encoded)?;
-
-        let dataspace = DataspaceMessage {
-            // Chunked storage always requires at least one dimension, so
-            // this is never Scalar or Null.
-            class: DataspaceClass::Simple,
-            dims: dims.to_vec(),
-            max_dims: Some(max_dims.to_vec()),
-        };
 
         let ea_iblk = ExtensibleArrayIndexBlock::new(
             ea_header_addr,
@@ -14537,15 +14490,14 @@ impl Hdf5Writer {
         &self,
         name: &str,
         values: &[&str],
-        shape: &[u64],
+        dataspace: DataspaceMessage,
     ) -> IoResult<AttributeMessage> {
         use crate::format::global_heap::encode_vlen_reference;
-        use crate::format::messages::dataspace::DataspaceMessage;
         use crate::format::messages::datatype::DatatypeMessage;
 
         debug_assert_eq!(
             values.len() as u64,
-            shape.iter().product::<u64>(),
+            dataspace.dims.iter().product::<u64>(),
             "vlen_string_array_attribute values.len() must equal product(shape)"
         );
 
@@ -14564,7 +14516,7 @@ impl Hdf5Writer {
         Ok(AttributeMessage {
             name: name.to_string(),
             datatype: DatatypeMessage::vlen_string_utf8(),
-            dataspace: DataspaceMessage::simple(shape),
+            dataspace,
             data,
         })
     }
@@ -15464,6 +15416,7 @@ impl Hdf5Writer {
         chunk_dims: &[u64],
         pipeline: Option<FilterPipeline>,
     ) -> IoResult<usize> {
+        let dataspace = DataspaceMessage::extent(dims, Some(max_dims))?;
         let create = self.begin_create(name)?;
         let name = create.name.as_str();
         validate_chunk_geometry(dims, max_dims, chunk_dims)?;
@@ -15525,13 +15478,6 @@ impl Hdf5Writer {
         // The maximum is stored even when it equals the dims: it is what
         // `extend_dataset` checks growth against, and the FA capacity above
         // is exactly its chunk grid.
-        let dataspace = DataspaceMessage {
-            // Chunked storage always requires at least one dimension, so
-            // this is never Scalar or Null.
-            class: DataspaceClass::Simple,
-            dims: dims.to_vec(),
-            max_dims: Some(max_dims.to_vec()),
-        };
 
         let idx = self.push_dataset(
             &create,
@@ -15602,6 +15548,7 @@ impl Hdf5Writer {
         dims: &[u64],
         chunk_dims: &[u64],
     ) -> IoResult<usize> {
+        let dataspace = DataspaceMessage::extent(dims, None)?;
         let create = self.begin_create(name)?;
         let name = create.name.as_str();
         validate_chunk_geometry(dims, dims, chunk_dims)?;
@@ -15627,14 +15574,6 @@ impl Hdf5Writer {
             data_addr,
             &crate::format::messages::fill_value::tiled_fill(data_size as usize, None),
         )?;
-
-        let dataspace = DataspaceMessage {
-            // Chunked storage always requires at least one dimension, so
-            // this is never Scalar or Null.
-            class: DataspaceClass::Simple,
-            dims: dims.to_vec(),
-            max_dims: Some(dims.to_vec()),
-        };
 
         let idx = self.push_dataset(
             &create,
@@ -15703,6 +15642,7 @@ impl Hdf5Writer {
         chunk_dims: &[u64],
         early_alloc: bool,
     ) -> IoResult<usize> {
+        let dataspace = DataspaceMessage::extent(dims, None)?;
         let create = self.begin_create(name)?;
         let name = create.name.as_str();
         validate_chunk_geometry(dims, dims, chunk_dims)?;
@@ -15722,14 +15662,6 @@ impl Hdf5Writer {
             addr
         } else {
             UNDEF_ADDR
-        };
-
-        let dataspace = DataspaceMessage {
-            // Chunked storage always requires at least one dimension, so
-            // this is never Scalar or Null.
-            class: DataspaceClass::Simple,
-            dims: dims.to_vec(),
-            max_dims: Some(dims.to_vec()),
         };
 
         let idx = self.push_dataset(
@@ -15800,19 +15732,12 @@ impl Hdf5Writer {
         chunk_dims: &[u64],
         pipeline: FilterPipeline,
     ) -> IoResult<usize> {
+        let dataspace = DataspaceMessage::extent(dims, None)?;
         let create = self.begin_create(name)?;
         let name = create.name.as_str();
         validate_chunk_geometry(dims, dims, chunk_dims)?;
         let data_size = chunk_dims.iter().product::<u64>() * datatype.element_size() as u64;
         let layout_version = self.chunk_layout_version(true, data_size);
-
-        let dataspace = DataspaceMessage {
-            // Chunked storage always requires at least one dimension, so
-            // this is never Scalar or Null.
-            class: DataspaceClass::Simple,
-            dims: dims.to_vec(),
-            max_dims: Some(dims.to_vec()),
-        };
 
         let idx = self.push_dataset(
             &create,
@@ -15883,6 +15808,7 @@ impl Hdf5Writer {
         chunk_dims: &[u64],
         pipeline: Option<FilterPipeline>,
     ) -> IoResult<usize> {
+        let dataspace = DataspaceMessage::extent(dims, Some(max_dims))?;
         let create = self.begin_create(name)?;
         let name = create.name.as_str();
         validate_chunk_geometry(dims, max_dims, chunk_dims)?;
@@ -15893,14 +15819,6 @@ impl Hdf5Writer {
                  version-1 B-tree chunk key"
             )));
         }
-
-        let dataspace = DataspaceMessage {
-            // Chunked storage always requires at least one dimension, so
-            // this is never Scalar or Null.
-            class: DataspaceClass::Simple,
-            dims: dims.to_vec(),
-            max_dims: Some(max_dims.to_vec()),
-        };
 
         let idx = self.push_dataset(
             &create,
@@ -16009,6 +15927,7 @@ impl Hdf5Writer {
     ) -> IoResult<usize> {
         use crate::format::chunk_index::btree_v2::Bt2Header;
 
+        let dataspace = DataspaceMessage::extent(dims, Some(max_dims))?;
         let create = self.begin_create(name)?;
         let name = create.name.as_str();
         validate_chunk_geometry(dims, max_dims, chunk_dims)?;
@@ -16054,14 +15973,6 @@ impl Hdf5Writer {
             .allocator
             .allocate(hdr_encoded.len() as u64, FreeSpaceClass::Metadata);
         self.handle.write_at(bt2_header_addr, &hdr_encoded)?;
-
-        let dataspace = DataspaceMessage {
-            // Chunked storage always requires at least one dimension, so
-            // this is never Scalar or Null.
-            class: DataspaceClass::Simple,
-            dims: dims.to_vec(),
-            max_dims: Some(max_dims.to_vec()),
-        };
 
         let idx = self.push_dataset(
             &create,
@@ -16121,6 +16032,7 @@ impl Hdf5Writer {
         chunk_dims: &[u64],
         pipeline: FilterPipeline,
     ) -> IoResult<usize> {
+        let dataspace = DataspaceMessage::extent(dims, Some(max_dims))?;
         let create = self.begin_create(name)?;
         let name = create.name.as_str();
         validate_chunk_geometry(dims, max_dims, chunk_dims)?;
@@ -16168,13 +16080,6 @@ impl Hdf5Writer {
         self.handle.write_at(ea_header_addr, &hdr_encoded)?;
         self.handle.write_at(ea_iblk_addr, &iblk_encoded)?;
 
-        let dataspace = DataspaceMessage {
-            // Chunked storage always requires at least one dimension, so
-            // this is never Scalar or Null.
-            class: DataspaceClass::Simple,
-            dims: dims.to_vec(),
-            max_dims: Some(max_dims.to_vec()),
-        };
         let ea_iblk = ExtensibleArrayIndexBlock::new(
             ea_header_addr,
             earray_params.idx_blk_elmts,

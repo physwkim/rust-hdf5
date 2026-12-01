@@ -116,6 +116,29 @@ impl DataspaceMessage {
         }
     }
 
+    /// The extent of a dataset or attribute this crate creates: [`simple`]
+    /// with `max_dims` as its maximum, refused above [`MAX_RANK`]
+    /// dimensions as `H5Screate_simple` refuses it (H5S.c).
+    ///
+    /// [`simple`]: Self::simple
+    pub(crate) fn extent(dims: &[u64], max_dims: Option<&[u64]>) -> FormatResult<Self> {
+        Self::check_rank(dims.len())?;
+        let mut space = Self::simple(dims);
+        if let Some(max) = max_dims.filter(|_| !dims.is_empty()) {
+            space.max_dims = Some(max.to_vec());
+        }
+        Ok(space)
+    }
+
+    pub(crate) fn check_rank(ndims: usize) -> FormatResult<()> {
+        if ndims > MAX_RANK {
+            return Err(FormatError::InvalidData(format!(
+                "dataspace rank {ndims} exceeds {MAX_RANK}"
+            )));
+        }
+        Ok(())
+    }
+
     /// `Scalar` at rank 0 (matching upstream, which never writes a
     /// `Simple`-class dataspace with zero dimensions), `Simple` otherwise.
     fn class_for_rank(ndims: usize) -> DataspaceClass {
@@ -230,12 +253,7 @@ impl DataspaceMessage {
             VERSION => Self::decode_v2,
             _ => return Err(FormatError::InvalidVersion(version)),
         };
-        let ndims = buf[1] as usize;
-        if ndims > MAX_RANK {
-            return Err(FormatError::InvalidData(format!(
-                "dataspace rank {ndims} exceeds {MAX_RANK}"
-            )));
-        }
+        Self::check_rank(buf[1] as usize)?;
         decode(buf, ctx)
     }
 
