@@ -547,3 +547,194 @@ fn a_rewrite_keeps_the_last_reference_count() {
     assert_eq!(rc(), "5 [1, 2, 3, 4]");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// `(atime, mtime, ctime, btime)` as `H5Oget_info` reports them for each of
+/// `names`, one line each.
+fn h5o_times(interp: &str, path: &std::path::Path, names: &[&str]) -> String {
+    py(
+        interp,
+        &format!(
+            "with h5py.File(r'{}', 'r') as f:\n\
+             \x20   for n in {names:?}:\n\
+             \x20       i = h5py.h5o.get_info(f[n].id)\n\
+             \x20       print((i.atime, i.mtime, i.ctime, i.btime))",
+            path.display()
+        ),
+    )
+}
+
+/// The header at `addr`, chunk 0 only, and the version it is stored in.
+fn chunk0(
+    path: &std::path::Path,
+    addr: usize,
+) -> (
+    rust_hdf5::format::object_header::ObjectHeader,
+    rust_hdf5::format::ObjectFormat,
+) {
+    use rust_hdf5::format::object_header::ObjectHeader;
+    use rust_hdf5::format::ObjectFormat;
+    let bytes = std::fs::read(path).unwrap();
+    let (header, _) = ObjectHeader::decode_any(&bytes[addr..]).unwrap();
+    let format = if bytes[addr..].starts_with(b"OHDR") {
+        ObjectFormat::Modern
+    } else {
+        ObjectFormat::Legacy
+    };
+    (header, format)
+}
+
+fn recorded_times(path: &std::path::Path, addr: usize) -> [u32; 4] {
+    let (header, format) = chunk0(path, addr);
+    let t = header.recorded_times(format).unwrap();
+    t.map_or([0; 4], |t| [t.access, t.modification, t.change, t.birth])
+}
+
+fn times_line(t: [u32; 4]) -> String {
+    format!("({}, {}, {}, {})", t[0], t[1], t[2], t[3])
+}
+
+const NEW_MTIME: [u8; 8] = [1, 0, 0, 0, 0xe8, 0x03, 0, 0];
+
+/// A version-2 file whose dataset `d` tracks times and `e` does not, each
+/// with an `H5O_MTIME` and then an `H5O_MTIME_NEW` message (time 1000)
+/// spliced into chunk 0; the addresses of `d` and `e`.
+fn v2_with_time_messages(interp: &str, path: &std::path::Path) -> (usize, usize) {
+    let addrs = py(
+        interp,
+        &format!(
+            "with h5py.File(r'{p}', 'w', libver='latest') as f:\n\
+             \x20   for n, track in (('d', True), ('e', False)):\n\
+             \x20       f.create_dataset(n, data=[1, 2, 3, 4], dtype='<i4', track_times=track)\n\
+             \x20       f[n].attrs['pad'] = np.zeros(8)\n\
+             \x20       del f[n].attrs['pad']\n\
+             \x20       print(h5py.h5o.get_info(f[n].id).addr)",
+            p = path.display()
+        ),
+    );
+    let addrs: Vec<usize> = addrs.lines().map(|l| l.parse().unwrap()).collect();
+    let mut bytes = std::fs::read(path).unwrap();
+    for &addr in &addrs {
+        splice_v2(&mut bytes, addr, 0x0e, 0, b"20000102030405\0\0");
+        splice_v2(&mut bytes, addr, 0x12, 0, &NEW_MTIME);
+    }
+    std::fs::write(path, &bytes).unwrap();
+    (addrs[0], addrs[1])
+}
+
+/// Version 1 reports the first `H5O_MTIME` anywhere, else the first
+/// `H5O_MTIME_NEW`; version 2 reports its prefix, and a header without one
+/// does not track times however many time messages it holds.
+#[test]
+fn the_recorded_times_are_the_ones_h5oget_info_reports() {
+    let Some(interp) = python() else { return };
+    let dir = tmp_dir("recorded_times");
+    let v1 = dir.join("v1.h5");
+    let v1_addr: usize = py(
+        interp,
+        &format!(
+            "{SPLICE}\n\
+             path = r'{p}'\n\
+             with h5py.File(path, 'w') as f:\n\
+             \x20   f.create_dataset('d', data=[1, 2, 3, 4], dtype='<i4')\n\
+             splice(path, 'd', 0x12, 0, bytes({NEW_MTIME:?}))\n\
+             splice(path, 'd', 0x0e, 0, b'20000102030405\\0\\0')\n\
+             with h5py.File(path, 'r') as f:\n\
+             \x20   print(h5py.h5o.get_info(f['d'].id).addr)",
+            p = v1.display(),
+        ),
+    )
+    .parse()
+    .unwrap();
+    assert_eq!(
+        times_line(recorded_times(&v1, v1_addr)),
+        h5o_times(interp, &v1, &["d"])
+    );
+
+    let v2 = dir.join("v2.h5");
+    let (d, e) = v2_with_time_messages(interp, &v2);
+    let mut ours = [recorded_times(&v2, d), recorded_times(&v2, e)];
+    // libhdf5 2.0 lets the last time message override the prefix change
+    // time as the header loads; 1.14.6 does not, and neither does the crate.
+    if py(
+        interp,
+        "print(h5py.version.hdf5_version_tuple >= (2, 0, 0))",
+    ) == "True"
+    {
+        ours.iter_mut().for_each(|t| t[2] = 1000);
+    }
+    assert_eq!(
+        ours.map(times_line).join("\n"),
+        h5o_times(interp, &v2, &["d", "e"])
+    );
+    let file = H5File::open(&v2).unwrap();
+    assert!(file.object_records_times("d").unwrap());
+    assert!(!file.object_records_times("e").unwrap());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A version-2 header keeps its times in its prefix, so libhdf5 touches only
+/// the prefix of an object that tracks them and keeps the time messages of
+/// both; a rewrite does the same.
+#[test]
+fn a_rewrite_keeps_the_time_messages_of_a_version_2_header() {
+    let Some(interp) = python() else { return };
+    let dir = tmp_dir("v2_mtime");
+    let ours = dir.join("ours.h5");
+    let theirs = dir.join("theirs.h5");
+    v2_with_time_messages(interp, &ours);
+    std::fs::copy(&ours, &theirs).unwrap();
+    py(
+        interp,
+        &format!(
+            "with h5py.File(r'{}', 'r+') as f:\n\
+             \x20   for n in 'de':\n\
+             \x20       f[n].attrs.create('a', 7, dtype='u1')",
+            theirs.display()
+        ),
+    );
+    {
+        let file = H5File::open_rw(&ours).unwrap();
+        for n in ["d", "e"] {
+            let a = file
+                .dataset(n)
+                .unwrap()
+                .new_attr::<u8>()
+                .shape(())
+                .create("a")
+                .unwrap();
+            a.write_numeric(&7u8).unwrap();
+        }
+        file.close().unwrap();
+    }
+    let view = |path: &std::path::Path| {
+        py(
+            interp,
+            &format!(
+                "with h5py.File(r'{}', 'r') as f:\n\
+                 \x20   for n in 'de':\n\
+                 \x20       c = h5py.h5o.get_info(f[n].id).ctime\n\
+                 \x20       print(h5py.h5o.get_info(f[n].id).addr, n, c if c in (0, 1000) else 'now',\n\
+                 \x20             f[n].id.get_create_plist().get_obj_track_times(),\n\
+                 \x20             int(f[n].attrs['a']), f[n][...].tolist())",
+                path.display()
+            ),
+        )
+        .lines()
+        .map(|line| {
+            let (addr, rest) = line.split_once(' ').unwrap();
+            let (header, _) = chunk0(path, addr.parse().unwrap());
+            assert!(header.messages.iter().all(|m| m.msg_type != 0x10));
+            let times: Vec<u8> = header
+                .messages
+                .iter()
+                .map(|m| m.msg_type)
+                .filter(|t| matches!(t, 0x0e | 0x12))
+                .collect();
+            format!("{rest} {times:?}")
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+    };
+    assert_eq!(view(&ours), view(&theirs));
+    std::fs::remove_dir_all(&dir).ok();
+}

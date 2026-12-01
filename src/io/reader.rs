@@ -5751,16 +5751,10 @@ impl Hdf5Reader {
 
     /// Whether the object at `path` records its times —
     /// `H5Pget_obj_track_times` on the property list it was created with, read
-    /// back from the header that answers it; see
-    /// [`ObjectHeader::recorded_times`](crate::format::object_header::ObjectHeader::recorded_times).
+    /// back from the header that answers it.
     pub fn object_records_times(&mut self, path: &str) -> IoResult<bool> {
         let addr = self.object_header_address(path)?;
-        Ok(crate::io::object_header_io::read_header_recorded_times(
-            &mut self.handle,
-            &self.meta,
-            addr,
-        )?
-        .is_some())
+        crate::io::object_header_io::read_header_tracks_times(&mut self.handle, &self.meta, addr)
     }
 
     /// The object header address `path` names.

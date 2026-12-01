@@ -176,19 +176,22 @@ pub(crate) fn read_header_datatype_versions(
     Ok(DatatypeMessage::decode_versions(&msg.data)?)
 }
 
-/// The times the object header at `addr` records, wherever its version keeps
-/// them — see [`ObjectHeader::recorded_times`].
+/// Whether the object header at `addr` tracks its times, in the place its
+/// version keeps them; see [`ObjectHeader::header_times`].
 ///
 /// Read from the raw chain like its two neighbours above: a version-1 header
 /// keeps its time in a message, and the resolving read path is one more thing
 /// between the bytes and the answer than this question needs.
-pub(crate) fn read_header_recorded_times(
+pub(crate) fn read_header_tracks_times(
     handle: &mut FileHandle,
     meta: &FileMeta,
     addr: u64,
-) -> IoResult<Option<crate::format::object_header::ObjectTimes>> {
-    let (header, _) = read_header_chain(handle, meta, addr)?;
-    Ok(header.recorded_times())
+) -> IoResult<bool> {
+    let stored = read_stored_header(handle, meta, addr)?;
+    Ok(!matches!(
+        stored.header.header_times(stored.format)?,
+        crate::format::object_header::HeaderTimes::Untracked
+    ))
 }
 
 /// One message of a superblock extension, kept as it was read.

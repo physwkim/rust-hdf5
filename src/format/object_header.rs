@@ -176,15 +176,6 @@ pub(crate) enum HeaderTimes {
     Message(MtimeForm, ObjectTimes),
 }
 
-impl HeaderTimes {
-    pub(crate) fn values(self) -> Option<ObjectTimes> {
-        match self {
-            Self::Untracked => None,
-            Self::Tracked(t) | Self::Message(_, t) => Some(t),
-        }
-    }
-}
-
 /// How an object header's messages divide between chunk 0 and one
 /// continuation chunk, produced by [`ObjectHeader::plan_chunks`] and consumed
 /// by [`ObjectHeader::encode_chunked`].
@@ -267,35 +258,46 @@ impl ObjectHeader {
         })
     }
 
-    /// The times this header records, wherever its version keeps them.
+    /// The four times `H5Oget_info` reports for this header, stored in
+    /// `format`; `None` when it stores none and that reports zeros.
     ///
-    /// One answer for both versions, which store a different number of times
-    /// in different places: version 2 keeps all four in the prefix under
-    /// `H5O_HDR_STORE_TIMES`, and version 1 keeps at most one, in an
-    /// `H5O_MTIME_NEW` message or the `H5O_MTIME` date string before it.
-    /// `None` means the object was created with
-    /// `H5Pset_obj_track_times(false)` — or is a version-1 group or committed
-    /// datatype, whose header has nowhere to record a time even while the
-    /// property is on, since only `H5D__update_oh_info` calls `H5O_touch_oh`
-    /// with the `force` that creates the message (H5Dint.c:1022-1026).
-    ///
-    /// The one time a version-1 header stores fills all four fields. Only
-    /// [`ObjectTimes::change`] is written back for that version — it is the
-    /// field `H5O_touch_oh` moves to now on both versions (H5Oint.c:1290-1345)
-    /// — so the other three are there to keep one struct across both versions
-    /// rather than to claim the file said anything about them.
-    pub fn recorded_times(&self) -> Option<ObjectTimes> {
-        self.header_times().ok().and_then(HeaderTimes::values)
-    }
-
-    /// [`recorded_times`](Self::recorded_times) with the form a version-1
-    /// header keeps them in. That header's first time message of either form
-    /// is the one `H5O_touch_oh` updates.
-    pub(crate) fn header_times(&self) -> FormatResult<HeaderTimes> {
+    /// Version 2 reports its prefix. Version 1 has no prefix and reports the
+    /// first `H5O_MTIME` anywhere in the header, else the first
+    /// `H5O_MTIME_NEW`, as the change time and zero for the other three
+    /// (H5Oint.c:2152-2179). libhdf5 2.0 also lets each time message a
+    /// version-2 header holds override the prefix change time as the header
+    /// loads (`H5O__chunk_deserialize`); 1.14 does not, and neither does this.
+    pub fn recorded_times(&self, format: ObjectFormat) -> FormatResult<Option<ObjectTimes>> {
         use crate::format::messages::mod_time::{ModificationTime, OldModificationTime};
         use crate::format::messages::{MSG_MOD_TIME, MSG_MOD_TIME_OLD};
-        if let Some(times) = self.times {
-            return Ok(HeaderTimes::Tracked(times));
+        if format == ObjectFormat::Modern {
+            return Ok(self.times);
+        }
+        let first = |ty| self.messages.iter().find(|m| m.msg_type == ty);
+        let change = match (first(MSG_MOD_TIME_OLD), first(MSG_MOD_TIME)) {
+            (Some(m), _) => OldModificationTime::decode(&m.data)?.0,
+            (None, Some(m)) => ModificationTime::decode(&m.data)?.0,
+            (None, None) => return Ok(None),
+        };
+        Ok(Some(ObjectTimes {
+            access: 0,
+            modification: 0,
+            change,
+            birth: 0,
+        }))
+    }
+
+    /// How this header, stored in `format`, tracks its times, which is what
+    /// `H5O_touch_oh` updates: a version-2 header's prefix, which
+    /// `H5O_HDR_STORE_TIMES` announces whatever messages the header holds, or
+    /// a version-1 header's first time message of either form.
+    pub(crate) fn header_times(&self, format: ObjectFormat) -> FormatResult<HeaderTimes> {
+        use crate::format::messages::mod_time::{ModificationTime, OldModificationTime};
+        use crate::format::messages::{MSG_MOD_TIME, MSG_MOD_TIME_OLD};
+        if format == ObjectFormat::Modern {
+            return Ok(self
+                .times
+                .map_or(HeaderTimes::Untracked, HeaderTimes::Tracked));
         }
         let Some(m) = self
             .messages

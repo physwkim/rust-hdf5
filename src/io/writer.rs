@@ -1963,15 +1963,16 @@ fn now_seconds() -> u32 {
 /// every message it does not touch, comments and types it does not know
 /// included.
 ///
-/// Of a type the rewrite rebuilds (every object's attribute storage, link
-/// count and modification time, and the types in `rebuilt`) only the
-/// rewrite's own copy is written: libhdf5 reads one copy of each, and a
-/// stale one carried beside it could be the one read. A carried message
+/// Of a type the rewrite rebuilds (every object's attribute storage and link
+/// count, a version-1 header's modification time, and the types in
+/// `rebuilt`) only the rewrite's own copy is written: libhdf5 reads one copy
+/// of each, and a stale one carried beside it could be the one read. A carried message
 /// still holding a shared reference (a later copy, which the read does not
 /// resolve) refuses the rewrite: its target is not counted, and a heap one
 /// dangles once the shared-message table is rebuilt.
 fn carried_messages(
     header: &ObjectHeader,
+    format: ObjectFormat,
     rebuilt: &[u8],
 ) -> Result<Vec<ObjectHeaderMessage>, String> {
     use crate::format::messages::shared::MSG_FLAG_SHARED;
@@ -1989,9 +1990,8 @@ fn carried_messages(
                 | MSG_ATTRIBUTE
                 | MSG_ATTR_INFO
                 | MSG_OBJ_REF_COUNT
-                | MSG_MOD_TIME
-                | MSG_MOD_TIME_OLD
-        ) || rebuilt.contains(&t)
+        ) || (format == ObjectFormat::Legacy && matches!(t, MSG_MOD_TIME | MSG_MOD_TIME_OLD))
+            || rebuilt.contains(&t)
         {
             continue;
         }
@@ -3125,17 +3125,18 @@ impl<'a> ReopenWalk<'a> {
         // from the whole chain: all three are properties of the object, not of
         // any one message the loop below happens to reach.
         let track_order = recover_track_order(&header, ctx);
-        let times = match header.header_times() {
+        let (format, nlink) =
+            match crate::io::object_header_io::stored_link_count(handle, &header, addr) {
+                Ok(n) => n,
+                Err(e) => return Ok(ObjectPlan::preserve(format!("its link count: {e}"))),
+            };
+        let times = match header.header_times(format) {
             Ok(t) => t,
             Err(e) => {
                 return Ok(ObjectPlan::preserve(format!(
                     "its modification time message does not decode: {e}"
                 )))
             }
-        };
-        let nlink = match crate::io::object_header_io::stored_link_count(handle, &header, addr) {
-            Ok((_, n)) => n,
-            Err(e) => return Ok(ObjectPlan::preserve(format!("its link count: {e}"))),
         };
         let (dense_attrs, dense_links) = superseded_dense(&header, ctx);
 
@@ -3384,6 +3385,7 @@ impl<'a> ReopenWalk<'a> {
             (Some(datatype), Some((dataspace, dataspace_version)), Some(layout)) => {
                 let carried = match carried_messages(
                     &header,
+                    format,
                     &[
                         MSG_DATATYPE,
                         MSG_DATASPACE,
@@ -3501,6 +3503,7 @@ impl<'a> ReopenWalk<'a> {
             _ => {
                 let carried = match carried_messages(
                     &header,
+                    format,
                     &[MSG_LINK, MSG_LINK_INFO, MSG_GROUP_INFO, MSG_SYMBOL_TABLE],
                 ) {
                     Ok(c) => c,
