@@ -16551,6 +16551,13 @@ impl Hdf5Writer {
             ))
         };
         let stored_size = final_bytes.len() as u64;
+        let ss = u32::from(self.ctx.sizeof_size);
+        if is_filtered && ss < 8 && stored_size >> (8 * ss) != 0 {
+            return Err(crate::io::IoError::InvalidState(format!(
+                "filtered chunk size {stored_size} does not fit in the file's \
+                 {ss}-byte length field of a single-chunk layout"
+            )));
+        }
         let addr = self.place_chunk(old, stored_size);
         self.handle.write_at(addr, final_bytes)?;
 

@@ -25,6 +25,9 @@ use rust_hdf5::H5File;
 const MASK1: &[u8] = include_bytes!("fixtures/single_chunk_deflate_mask1.h5");
 /// `mask == 0`: the single chunk was gzip-compressed normally.
 const MASK0: &[u8] = include_bytes!("fixtures/single_chunk_deflate_mask0.h5");
+/// A file with 2-byte lengths holding an unwritten gzip `u8[300, 300]`
+/// single-chunk dataset `d`.
+const SIZES2: &[u8] = include_bytes!("fixtures/single_chunk_sizeof_size2.h5");
 
 fn write_temp(label: &str, bytes: &[u8]) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -80,6 +83,39 @@ fn single_chunk_filter_mask0_reverses_the_filter() {
         got,
         (0u8..64).collect::<Vec<u8>>(),
         "single chunk with filter_mask=0 must inflate back to the original"
+    );
+    drop(file);
+    cleanup(&path);
+}
+
+/// The stored size of a filtered single chunk sits in a field as wide as the
+/// file's lengths. libhdf5 1.14.6 and 2.0.0 cut a larger size to that width;
+/// develop refuses it (`H5D_CHUNK_ENCODE_SIZE_CHECK`, H5Dchunk.c).
+#[test]
+fn a_filtered_single_chunk_larger_than_the_files_lengths_is_refused() {
+    let path = write_temp("sizes2", SIZES2);
+    let mut x: u64 = 0x9e37_79b9_7f4a_7c15;
+    let noise: Vec<u8> = (0..90_000)
+        .map(|_| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x as u8
+        })
+        .collect();
+    {
+        let file = H5File::open_rw(&path).unwrap();
+        let d = file.dataset_writer("d").unwrap();
+        let err = d.write_raw(&noise).unwrap_err();
+        assert!(err.to_string().contains("does not fit"), "{err}");
+        d.write_raw(&vec![7u8; 90_000]).unwrap();
+        drop(d);
+        file.close().unwrap();
+    }
+    let file = H5File::open(&path).unwrap();
+    assert_eq!(
+        file.dataset("d").unwrap().read_raw::<u8>().unwrap(),
+        vec![7u8; 90_000]
     );
     drop(file);
     cleanup(&path);
