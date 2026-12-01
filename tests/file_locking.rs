@@ -778,6 +778,28 @@ fn a_file_reached_under_several_names_is_opened_once() {
     let _ = std::fs::remove_dir_all(dir);
 }
 
+/// An open holds one descriptor on its file, as libhdf5's sec2 driver does,
+/// whether it reads through a map or reads back what a write session wrote.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_open_holds_one_descriptor() {
+    let src = four_element_source("one_descriptor");
+    {
+        let file = enabled().open(&src).unwrap();
+        let ds = file.dataset("data").unwrap();
+        assert_eq!(ds.read_raw::<i32>().unwrap(), [1, 2, 3, 4]);
+        assert_eq!(descriptors_on(&src), 1);
+    }
+    {
+        let file = enabled().open_rw(&src).unwrap();
+        let ds = file.dataset("data").unwrap();
+        assert_eq!(ds.read_raw::<i32>().unwrap(), [1, 2, 3, 4]);
+        assert_eq!(descriptors_on(&src), 1);
+    }
+    assert_eq!(descriptors_on(&src), 0);
+    let _ = std::fs::remove_dir_all(src.parent().unwrap());
+}
+
 /// An external link back to its own file reads through the file already
 /// open, which `H5F__sfile_search` finds; libhdf5 1.14.6 and 2.0.0 open no
 /// second descriptor on it.

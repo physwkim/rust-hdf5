@@ -2,7 +2,6 @@ use std::fs::{File, OpenOptions};
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(feature = "mmap")]
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -88,7 +87,11 @@ impl FileId {
 /// coalesces them. Until SWMR writing starts: see
 /// [`start_swmr_write`](Self::start_swmr_write).
 pub struct FileHandle {
-    file: File,
+    /// Shared with this handle's map and its [`read_only_view`]s, so an open
+    /// holds one descriptor, as libhdf5's does.
+    ///
+    /// [`read_only_view`]: Self::read_only_view
+    file: Arc<File>,
     /// Where this handle's reads come from. Every read entry point goes
     /// through it; `file` is private, so no caller can reach the descriptor
     /// around it.
@@ -171,21 +174,17 @@ enum ReadSource {
 /// A read-only map of the file together with the shared lock it was taken
 /// under.
 ///
-/// The lock is held on the open file, not on any one descriptor, so a
-/// duplicate of the handle's descriptor keeps it for as long as the
-/// duplicate is open — the contract [`std::fs::File::lock_shared`] states
-/// for every platform: the lock goes when the file is closed along with
-/// every descriptor or handle duplicated from it. Holding one here makes
-/// the map's lifetime the lock's: a share of the map that outlives its
-/// handle — a zero-copy view — still keeps out every writer that honours
-/// locks, and a truncation under the map stays impossible for as long as
-/// the map is reachable. The one way the lock could go first,
+/// The lock goes only when the file is closed, which the handle's descriptor
+/// held here puts off for as long as the map is: a share of the map that
+/// outlives its handle — a zero-copy view — still keeps out every writer that
+/// honours locks, and a truncation under the map stays impossible for as long
+/// as the map is reachable. The one way the lock could go first,
 /// [`FileHandle::release_lock`], refuses read-only handles for this reason.
 #[cfg(feature = "mmap")]
 pub(crate) struct LockedMap {
     map: memmap2::Mmap,
     /// Declared after `map`, so the pages go before the lock does.
-    _lock: File,
+    _lock: Arc<File>,
 }
 
 #[cfg(feature = "mmap")]
@@ -266,10 +265,9 @@ impl ReadSource {
     ///
     /// Mapping failure is not an open failure. An empty file (`mmap` rejects a
     /// zero length), a file longer than the address space holds, a filesystem
-    /// or platform that refuses `mmap`, a descriptor that cannot be
-    /// duplicated to keep the lock — each lands on `Pread`, which every
+    /// or platform that refuses `mmap` — each lands on `Pread`, which every
     /// caller already cannot tell from a map.
-    fn for_read_only(file: &File, lock_held: bool) -> Self {
+    fn for_read_only(file: &Arc<File>, lock_held: bool) -> Self {
         #[cfg(feature = "mmap")]
         {
             let len = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -283,9 +281,9 @@ impl ReadSource {
                 // the mapped bytes as a snapshot: nothing here caches a
                 // borrowed slice, so a concurrent modification can only be
                 // seen or not seen, never half-seen.
-                if let (Ok(lock), Ok(map)) = (file.try_clone(), unsafe { memmap2::Mmap::map(file) })
-                {
-                    return ReadSource::Mapped(Arc::new(LockedMap { map, _lock: lock }));
+                if let Ok(map) = unsafe { memmap2::Mmap::map(&**file) } {
+                    let _lock = Arc::clone(file);
+                    return ReadSource::Mapped(Arc::new(LockedMap { map, _lock }));
                 }
             }
         }
@@ -622,7 +620,7 @@ impl Drop for LoadDepth {
 impl FileHandle {
     /// Wrap an already-opened file. Every constructor goes through here, so
     /// every handle starts with an empty accumulator over its own descriptor.
-    fn new(file: File, writable: bool, lock_policy: FileLocking, lock_held: bool) -> Self {
+    fn new(file: Arc<File>, writable: bool, lock_policy: FileLocking, lock_held: bool) -> Self {
         Self {
             file,
             source: ReadSource::Pread,
@@ -650,7 +648,7 @@ impl FileHandle {
     /// written.
     pub(crate) fn read_only_view(&self, eoa: u64) -> std::io::Result<Self> {
         self.flush()?;
-        let mut view = Self::new(self.file.try_clone()?, false, self.lock_policy, false);
+        let mut view = Self::new(Arc::clone(&self.file), false, self.lock_policy, false);
         view.source = ReadSource::Allocated {
             eoa: self.abs(eoa)?,
         };
@@ -686,6 +684,7 @@ impl FileHandle {
     /// map — which is what makes `Mapped` imply read-only (see
     /// [`ReadSource`]).
     fn new_read_only(file: File, lock_policy: FileLocking, lock_held: bool) -> Self {
+        let file = Arc::new(file);
         let source = ReadSource::for_read_only(&file, lock_held);
         let mut handle = Self::new(file, false, lock_policy, lock_held);
         handle.source = source;
@@ -722,7 +721,7 @@ impl FileHandle {
         if file.metadata()?.len() > 0 {
             file.set_len(0)?;
         }
-        Ok(Self::new(file, true, policy, lock_held))
+        Ok(Self::new(Arc::new(file), true, policy, lock_held))
     }
 
     /// Open a file for read/write access, creating it when it does not exist
@@ -745,7 +744,7 @@ impl FileHandle {
             .truncate(false)
             .open(path)?;
         let lock_held = locking::try_acquire(&file, LockMode::Exclusive, policy)?;
-        Ok(Self::new(file, true, policy, lock_held))
+        Ok(Self::new(Arc::new(file), true, policy, lock_held))
     }
 
     /// Open an existing file for read-only access with the env-var-derived
@@ -770,7 +769,7 @@ impl FileHandle {
     pub fn open_readwrite_with_locking(path: &Path, policy: FileLocking) -> std::io::Result<Self> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
         let lock_held = locking::try_acquire(&file, LockMode::Exclusive, policy)?;
-        Ok(Self::new(file, true, policy, lock_held))
+        Ok(Self::new(Arc::new(file), true, policy, lock_held))
     }
 
     /// Byte offset of the HDF5 address space within the file — the userblock
@@ -906,8 +905,8 @@ impl FileHandle {
     ///
     /// A read-only handle is refused: its shared lock is the map's and every
     /// live share of the map's ([`LockedMap`]), and releasing it here would
-    /// release it for the duplicates too. Nothing needs to attach behind a
-    /// reader in any case; the release is the SWMR writer's downgrade.
+    /// release it under them too. Nothing needs to attach behind a reader in
+    /// any case; the release is the SWMR writer's downgrade.
     pub fn release_lock(&mut self) -> std::io::Result<()> {
         if !self.writable {
             return Err(std::io::Error::new(
