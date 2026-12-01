@@ -3241,7 +3241,7 @@ impl<'a> ReopenWalk<'a> {
         // object whose set did not read whole is preserved: a short set here
         // would be a rewrite deleting the attributes it could not read.
         let attributes = match take_reopened_attributes(
-            crate::io::reader::collect_object_attributes(handle, ctx, &header, format),
+            crate::io::reader::collect_object_attributes(handle, meta, &header, format, addr),
             &format!("the object at {addr:#x}"),
         ) {
             Ok(a) => a,
@@ -3281,8 +3281,9 @@ impl<'a> ReopenWalk<'a> {
             // the body. Decoding those bytes as one does not fail loudly — the
             // reference's version byte reads as a version and a class of its
             // own — so the guard is the only thing between a shared datatype
-            // and a rewrite that invents a type for it.
-            if consumed && msg.stored_shared() {
+            // and a rewrite that invents a type for it. An attribute is
+            // resolved by the collector above.
+            if consumed && msg.stored_shared() && msg.msg_type != MSG_ATTRIBUTE {
                 return Ok(ObjectPlan::preserve(format!(
                     "its message of type {:#04x} is a shared-message reference, which this \
                      writer does not resolve",
@@ -19011,8 +19012,9 @@ impl Hdf5Writer {
         if let Some(i) = committed {
             let (header, format) =
                 self.committed_datatype_header(i, self.committed_datatype_refcount(i));
+            let addr = self.committed_datatypes.lock()[i].addr();
             return Ok(Some(Hdf5Reader::committed_datatype(
-                view, &header, format, meta,
+                view, &header, format, meta, addr,
             )));
         }
         let preserved = self
@@ -19027,7 +19029,7 @@ impl Hdf5Writer {
         let (header, format) =
             crate::io::object_header_io::read_object_header_full(view, meta, address)?;
         Ok(Some(Hdf5Reader::committed_datatype(
-            view, &header, format, meta,
+            view, &header, format, meta, address,
         )))
     }
 
@@ -19044,7 +19046,7 @@ impl Hdf5Writer {
                 let (header, format) =
                     crate::io::object_header_io::read_object_header_full(view, meta, addr)?;
                 Some(crate::io::reader::collect_object_attributes(
-                    view, &meta.ctx, &header, format,
+                    view, meta, &header, format, addr,
                 ))
             }
             None => None,

@@ -72,6 +72,19 @@ pub fn read_dense_attributes<R: BlockReader>(
     ctx: &FormatContext,
     reader: &mut R,
 ) -> FormatResult<Vec<AttributeEntry>> {
+    read_dense_attribute_records(ainfo, ctx, reader)?
+        .into_iter()
+        .map(|(bytes, corder)| Ok(AttributeEntry::parse(&bytes, ctx)?.with_creation_index(corder)))
+        .collect()
+}
+
+/// [`read_dense_attributes`] short of decoding: each attribute message as its
+/// heap object holds it, with the creation index its record names.
+pub(crate) fn read_dense_attribute_records<R: BlockReader>(
+    ainfo: &AttributeInfoMessage,
+    ctx: &FormatContext,
+    reader: &mut R,
+) -> FormatResult<Vec<(Vec<u8>, Option<u16>)>> {
     if !ainfo.is_dense() {
         return Ok(Vec::new());
     }
@@ -122,7 +135,7 @@ pub fn read_dense_attributes<R: BlockReader>(
             rec[FHEAP_ID_LEN + 3],
             rec[FHEAP_ID_LEN + 4],
         ]);
-        attrs.push(AttributeEntry::parse(&bytes, ctx)?.with_creation_index(decoded_corder(corder)));
+        attrs.push((bytes, decoded_corder(corder)));
     }
     Ok(attrs)
 }

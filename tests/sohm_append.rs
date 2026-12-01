@@ -1337,3 +1337,78 @@ fn a_file_without_shared_messages_still_opens_for_appending() {
     drop(file);
     cleanup(&path);
 }
+
+/// A dense attribute whose datatype and dataspace libhdf5 put in the table
+/// holds the two pointers inside its heap record. The set reads, takes an
+/// append, and libhdf5 reads every value back.
+#[test]
+fn a_dense_attribute_set_with_shared_fields_reads_and_appends() {
+    let Some(py) = python() else { return };
+    let path = unique_tmp("dense_shared_fields");
+    let script = format!(
+        "import ctypes, glob, os, sys, h5py, numpy as np\n\
+         so = sorted(glob.glob(os.path.join(sys.prefix, 'lib', 'libhdf5.so.*'))) or sorted(\n\
+         \x20   glob.glob(os.path.join(os.path.dirname(h5py.__file__), '..', 'h5py.libs', 'libhdf5-*.so*')))\n\
+         if not so:\n\
+         \x20   raise SystemExit(0)\n\
+         h5 = ctypes.CDLL(so[0])\n\
+         h5.H5Pcreate.restype = h5.H5Fcreate.restype = ctypes.c_int64\n\
+         h5.H5Pcreate.argtypes = [ctypes.c_int64]\n\
+         h5.H5Fcreate.argtypes = [ctypes.c_char_p, ctypes.c_uint, ctypes.c_int64, ctypes.c_int64]\n\
+         h5.H5Pset_shared_mesg_nindexes.argtypes = [ctypes.c_int64, ctypes.c_uint]\n\
+         h5.H5Pset_shared_mesg_index.argtypes = [ctypes.c_int64, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]\n\
+         h5.H5Pclose.argtypes = h5.H5Fclose.argtypes = [ctypes.c_int64]\n\
+         fcpl = h5.H5Pcreate(ctypes.c_int64.in_dll(h5, 'H5P_CLS_FILE_CREATE_ID_g').value)\n\
+         assert fcpl >= 0\n\
+         assert h5.H5Pset_shared_mesg_nindexes(fcpl, 1) >= 0\n\
+         assert h5.H5Pset_shared_mesg_index(fcpl, 0, 0x0002 | 0x0008, 4) >= 0\n\
+         fid = h5.H5Fcreate(r'{p}'.encode(), 2, fcpl, 0)\n\
+         assert fid >= 0\n\
+         h5.H5Pclose(fcpl)\n\
+         h5.H5Fclose(fid)\n\
+         with h5py.File(r'{p}', 'r+', libver=('latest', 'latest')) as f:\n\
+         \x20   g = f.create_group('g')\n\
+         \x20   for i in range(10):\n\
+         \x20       g.attrs['a%d' % i] = np.arange(4, dtype='<i8') + i\n",
+        p = path.display()
+    );
+    run(
+        py,
+        &["-c", &script],
+        "libhdf5 dense attributes with shared fields",
+    );
+    if !path.exists() {
+        return;
+    }
+    let check = |file: &H5File, extra: &[&str]| {
+        let g = file.root_group().group("g").unwrap();
+        let mut names = g.attr_names().unwrap();
+        names.sort();
+        let mut want: Vec<String> = (0..10).map(|i| format!("a{i}")).collect();
+        want.extend(extra.iter().map(|s| s.to_string()));
+        want.sort();
+        assert_eq!(names, want);
+        let a3: Vec<i64> = g.attr("a3").unwrap().read_numeric_as().unwrap();
+        assert_eq!(a3, [3, 4, 5, 6]);
+    };
+    check(&H5File::open(&path).unwrap(), &[]);
+    {
+        let file = H5File::open_rw(&path).unwrap();
+        check(&file, &[]);
+        file.root_group()
+            .group("g")
+            .unwrap()
+            .set_attr_numeric("b", &1i32)
+            .unwrap();
+        file.close().unwrap();
+    }
+    check(&H5File::open(&path).unwrap(), &["b"]);
+    libhdf5_reads_back(
+        &path,
+        "g = f['g']\n\
+         assert len(g.attrs) == 11, sorted(g.attrs)\n\
+         assert all(list(g.attrs['a%d' % i]) == [i, i + 1, i + 2, i + 3] for i in range(10))\n\
+         assert int(g.attrs['b']) == 1",
+    );
+    cleanup(&path);
+}

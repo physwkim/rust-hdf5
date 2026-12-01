@@ -14,14 +14,17 @@
 //! `H5O_MSG_FLAG_SHARED` bit is set holds a pointer, not a body, and its
 //! first byte is a version a message decoder happily reads as its own. The
 //! substitution therefore happens here too, once, before the header is handed
-//! out: after [`read_object_header_full`] returns, every message body is
-//! literal and every shared flag is clear, so no downstream decoder can be
-//! given a pointer to parse.
+//! out: after [`read_object_header_full`] returns, every message body but an
+//! attribute's is literal and its shared flag is clear, so no downstream
+//! decoder can be given a pointer to parse. An attribute is resolved when its
+//! store is read, by [`decode_attribute`].
 
 use crate::format::fractal_heap::{
     collect_managed_blocks, read_heap_object, FractalHeapHeader, HeapId,
 };
-use crate::format::messages::attribute::{ATTR_FLAG_SPACE_SHARED, ATTR_FLAG_TYPE_SHARED};
+use crate::format::messages::attribute::{
+    AttributeEntry, ATTR_FLAG_SPACE_SHARED, ATTR_FLAG_TYPE_SHARED,
+};
 use crate::format::messages::continuation::ContinuationMessage;
 use crate::format::messages::datatype::{DatatypeMessage, DatatypeNodeVersion};
 use crate::format::messages::shared::{MessageStorage, MSG_FLAG_SHARED};
@@ -65,10 +68,11 @@ const MAX_SHARED_DEPTH: usize = 8;
 ///
 /// Nested continuations are followed; the total block count is bounded.
 ///
-/// Every message of the returned header holds its literal body: a message
-/// stored shared (`H5O_MSG_FLAG_SHARED`) has been resolved through the SOHM
-/// heap or its committed object header and its flag cleared, so no caller can
-/// hand a shared pointer to a message decoder.
+/// Every message of the returned header but an attribute holds its literal
+/// body: a message stored shared (`H5O_MSG_FLAG_SHARED`) has been resolved
+/// through the SOHM heap or its committed object header and its flag cleared,
+/// so no caller can hand a shared pointer to a message decoder. Attributes are
+/// as stored, for [`decode_attribute`].
 pub(crate) fn read_object_header_full(
     handle: &FileHandle,
     meta: &FileMeta,
@@ -517,7 +521,9 @@ fn shared_attribute_fields(body: &[u8]) -> [Option<&[u8]>; 2] {
 /// This is `H5O__shared_decode`'s job in libhdf5, where it runs inside each
 /// message class's decode. The port decodes message bodies lazily from raw
 /// bytes at many call sites, so the substitution happens once here instead:
-/// after this returns, `msg.data` is the message.
+/// after this returns, `msg.data` is the message. Attributes are left as
+/// stored: libhdf5 decodes one only when it is read, so a pointer in one that
+/// does not resolve fails that read and not the object's.
 fn resolve_shared_messages(
     handle: &FileHandle,
     meta: &FileMeta,
@@ -529,7 +535,7 @@ fn resolve_shared_messages(
     let mut resolved: Vec<(usize, Vec<u8>)> = Vec::new();
     for i in header.read_positions() {
         let msg = &header.messages[i];
-        if !msg.stored_shared() {
+        if !msg.stored_shared() || msg.msg_type == MSG_ATTRIBUTE {
             continue;
         }
         let body = resolve_shared_body(
@@ -547,31 +553,32 @@ fn resolve_shared_messages(
         header.messages[i].data = body;
         header.messages[i].flags &= !MSG_FLAG_SHARED;
     }
-
-    // Field-level sharing: an attribute whose embedded datatype or dataspace
-    // is shared carries the pointer inside its own body, flagged in the
-    // attribute's flags byte rather than the message's (`H5O__attr_decode`).
-    let mut rewritten: Vec<(usize, Vec<u8>)> = Vec::new();
-    for (i, msg) in header.messages.iter().enumerate() {
-        if msg.msg_type != MSG_ATTRIBUTE {
-            continue;
-        }
-        if let Some(body) = resolve_shared_attribute_fields(
-            handle,
-            meta,
-            &msg.data,
-            &header.messages,
-            self_addr,
-            depth,
-        )? {
-            rewritten.push((i, body));
-        }
-    }
-    for (i, body) in rewritten {
-        header.messages[i].data = body;
-    }
-
     Ok(())
+}
+
+/// One attribute message as `H5O__attr_decode` reads it, from either store:
+/// the body is followed first when the message is stored shared, then the
+/// datatype and dataspace its own flags byte says are shared.
+///
+/// `siblings` and `self_addr` are the header the attribute belongs to, for a
+/// committed datatype that is that same object.
+pub(crate) fn decode_attribute(
+    handle: &FileHandle,
+    meta: &FileMeta,
+    stored: &[u8],
+    shared: bool,
+    siblings: &[ObjectHeaderMessage],
+    self_addr: u64,
+) -> IoResult<AttributeEntry> {
+    let whole = shared
+        .then(|| resolve_shared_body(handle, meta, MSG_ATTRIBUTE, stored, siblings, self_addr, 0))
+        .transpose()?;
+    let body = whole.as_deref().unwrap_or(stored);
+    let fields = resolve_shared_attribute_fields(handle, meta, body, siblings, self_addr, 0)?;
+    Ok(AttributeEntry::parse(
+        fields.as_deref().unwrap_or(body),
+        &meta.ctx,
+    )?)
 }
 
 /// Resolve one shared pointer of message type `msg_type` into the literal

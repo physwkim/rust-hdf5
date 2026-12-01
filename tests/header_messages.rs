@@ -1458,3 +1458,113 @@ fn a_version_1_header_never_reads_attribute_info() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// `H5O__attr_decode` follows an attribute's shared datatype only when the
+/// attribute is read, so a pointer that does not resolve fails the attribute
+/// listing but not the object: libhdf5 opens the dataset and reads its data.
+#[test]
+fn an_attribute_whose_committed_type_does_not_resolve_fails_only_the_attributes() {
+    let Some(interp) = python() else { return };
+    let dir = tmp_dir("attr_bad_committed");
+    let path = dir.join("attr_bad_committed.h5");
+    let view = py(
+        interp,
+        &format!(
+            "path = r'{p}'\n\
+             with h5py.File(path, 'w') as f:\n\
+             \x20   f['t'] = np.dtype('<i4')\n\
+             \x20   d = f.create_dataset('d', data=np.array([1, 2, 3], '<i4'))\n\
+             \x20   d.attrs.create('a', 5, dtype=f['t'])\n\
+             \x20   d.attrs['b'] = 6\n\
+             \x20   taddr = h5py.h5o.get_info(f['t'].id).addr\n\
+             \x20   daddr = h5py.h5o.get_info(d.id).addr\n\
+             b = bytearray(open(path, 'rb').read())\n\
+             _, _, _, _, size = struct.unpack_from('<BBHII', b, daddr)\n\
+             pos, end, hits = daddr + 16, daddr + 16 + size, []\n\
+             while pos < end:\n\
+             \x20   t, sz = struct.unpack_from('<HH', b, pos)\n\
+             \x20   body = bytes(b[pos + 8:pos + 8 + sz])\n\
+             \x20   if t == 0x0C and body.find(struct.pack('<Q', taddr)) >= 0:\n\
+             \x20       hits.append(pos + 8 + body.find(struct.pack('<Q', taddr)))\n\
+             \x20   pos += 8 + sz\n\
+             assert len(hits) == 1, hits\n\
+             struct.pack_into('<Q', b, hits[0], 8)\n\
+             open(path, 'wb').write(b)\n\
+             with h5py.File(path, 'r') as f:\n\
+             \x20   data = f['d'][...].tolist()\n\
+             \x20   try:\n\
+             \x20       list(f['d'].attrs)\n\
+             \x20       listed = 'listed'\n\
+             \x20   except Exception:\n\
+             \x20       listed = 'fails'\n\
+             \x20   print(data, listed)",
+            p = path.display()
+        ),
+    );
+    assert_eq!(view, "[1, 2, 3] fails");
+    let file = H5File::open(&path).unwrap();
+    let d = file.dataset("d").unwrap();
+    assert_eq!(d.read_raw::<i32>().unwrap(), [1, 2, 3]);
+    let err = d.attr_names().unwrap_err().to_string();
+    assert!(err.contains("cannot be read whole"), "{err}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A dense attribute whose datatype is committed holds a pointer to that
+/// type's header in its heap record, as a compact one does in its message.
+#[test]
+fn a_dense_attribute_reads_its_committed_type() {
+    let Some(interp) = python() else { return };
+    let dir = tmp_dir("attr_dense_committed");
+    let path = dir.join("attr_dense_committed.h5");
+    py(
+        interp,
+        &format!(
+            "with h5py.File(r'{p}', 'w', libver='latest') as f:\n\
+             \x20   f['t'] = np.dtype('<i4')\n\
+             \x20   g = f.create_group('g')\n\
+             \x20   g.attrs.create('a', 5, dtype=f['t'])\n\
+             \x20   for i in range(9):\n\
+             \x20       g.attrs['p%d' % i] = i\n\
+             \x20   assert g.attrs.get_id('a').get_type().committed()",
+            p = path.display()
+        ),
+    );
+    let mut want: Vec<String> = (0..9).map(|i| format!("p{i}")).collect();
+    want.push("a".into());
+    want.sort();
+    let check = |file: &H5File, extra: &[&str]| {
+        let g = file.root_group().group("g").unwrap();
+        let mut names = g.attr_names().unwrap();
+        names.sort();
+        let mut want = want.clone();
+        want.extend(extra.iter().map(|s| s.to_string()));
+        want.sort();
+        assert_eq!(names, want);
+        assert_eq!(g.attr("a").unwrap().read_numeric::<i32>().unwrap(), 5);
+    };
+    check(&H5File::open(&path).unwrap(), &[]);
+    {
+        let file = H5File::open_rw(&path).unwrap();
+        check(&file, &[]);
+        file.root_group()
+            .group("g")
+            .unwrap()
+            .set_attr_numeric("b", &1i32)
+            .unwrap();
+        file.close().unwrap();
+    }
+    check(&H5File::open(&path).unwrap(), &["b"]);
+    assert_eq!(
+        py(
+            interp,
+            &format!(
+                "with h5py.File(r'{}', 'r') as f:\n\
+                 \x20   print(len(f['g'].attrs), int(f['g'].attrs['a']), int(f['g'].attrs['b']))",
+                path.display()
+            ),
+        ),
+        "11 5 1"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

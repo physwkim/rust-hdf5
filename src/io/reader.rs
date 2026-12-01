@@ -818,8 +818,7 @@ impl<'a> CatalogWalk<'a> {
         // Recorded unconditionally, even for a group with none: the entry
         // also carries the header's own creation-order and storage facts,
         // which exist whether or not the group currently has any attributes.
-        let ctx = self.meta.ctx;
-        let attrs = collect_object_attributes(self.handle, &ctx, &header, format);
+        let attrs = collect_object_attributes(self.handle, self.meta, &header, format, addr);
         self.catalog
             .group_attributes
             .insert(full_name.clone(), attrs);
@@ -828,7 +827,7 @@ impl<'a> CatalogWalk<'a> {
         // not it descends any further.
         self.catalog.group_link_storage.insert(
             full_name.clone(),
-            describe_link_storage(Some(&header), &ctx, stab),
+            describe_link_storage(Some(&header), &self.meta.ctx, stab),
         );
 
         // Descend at most once per object header (cycle guard); a second path
@@ -4099,7 +4098,13 @@ impl Hdf5Reader {
         )?;
 
         // Collect root group attributes
-        let root_attributes = collect_object_attributes(&handle, &ctx, &root_header, root_format);
+        let root_attributes = collect_object_attributes(
+            &handle,
+            &meta,
+            &root_header,
+            root_format,
+            sb.root_group_object_header_address,
+        );
         // A v2/v3 root group is always addressed directly by the superblock,
         // never through a symbol-table scratch-pad.
         let root_link_storage = describe_link_storage(Some(&root_header), &ctx, None);
@@ -4172,7 +4177,9 @@ impl Hdf5Reader {
 
         // Collect the root group's own attributes.
         let root_attributes = match root_read {
-            Some((ref h, format)) => collect_object_attributes(&handle, &ctx, h, format),
+            Some((ref h, format)) => {
+                collect_object_attributes(&handle, &meta, h, format, root_obj_addr)
+            }
             None => ObjectAttributes::default(),
         };
         // The root group's own link storage and link creation-order, from
@@ -4467,6 +4474,7 @@ impl Hdf5Reader {
         header: &ObjectHeader,
         format: ObjectFormat,
         meta: &FileMeta,
+        addr: u64,
     ) -> CommittedDatatypeInfo {
         let datatype = header
             .messages
@@ -4482,7 +4490,7 @@ impl Hdf5Reader {
                     }
                 })
             });
-        let attributes = collect_object_attributes(handle, &meta.ctx, header, format);
+        let attributes = collect_object_attributes(handle, meta, header, format, addr);
         CommittedDatatypeInfo {
             datatype,
             attributes,
@@ -4513,7 +4521,7 @@ impl Hdf5Reader {
             Some(ObjectClass::Group) => return ObjectKind::Group,
             Some(ObjectClass::Datatype) => {
                 return ObjectKind::CommittedDatatype(Box::new(Self::committed_datatype(
-                    handle, header, format, meta,
+                    handle, header, format, meta, addr,
                 )))
             }
             None => return ObjectKind::Unknown,
@@ -4636,7 +4644,7 @@ impl Hdf5Reader {
         // The attribute set is collected whole, or the object says it could
         // not be: a short list here would be a dataset reporting attributes
         // the file does not agree it has.
-        let attributes = collect_object_attributes(handle, ctx, header, format);
+        let attributes = collect_object_attributes(handle, meta, header, format, addr);
         match (datatype, dataspace, layout) {
             (Some(dt), Some(ds), Some(dl)) => {
                 let fill = match fill {
@@ -7988,16 +7996,31 @@ fn incomplete_error(owner: &str, reason: &str) -> crate::io::IoError {
 ///
 /// An attribute this crate cannot decode is kept, named, with the reason
 /// attached: a listing that omitted it would report a file that does not
-/// contain it. What cannot be named at all — a damaged attribute message, an
-/// attribute info message that will not decode, a dense set whose heap or name
-/// index will not read — marks the whole set incomplete, so the object reports
-/// the failure rather than a short list.
+/// contain it. What cannot be named at all — a damaged attribute message, a
+/// shared datatype or dataspace that does not resolve, an attribute info
+/// message that will not decode, a dense set whose heap or name index will not
+/// read — marks the whole set incomplete, so the object reports the failure
+/// rather than a short list.
+///
+/// `addr` is the address of `header`.
 pub(crate) fn collect_object_attributes(
     handle: &FileHandle,
-    ctx: &FormatContext,
+    meta: &FileMeta,
     header: &ObjectHeader,
     format: ObjectFormat,
+    addr: u64,
 ) -> ObjectAttributes {
+    let ctx = &meta.ctx;
+    let decode = |stored: &[u8], shared: bool| {
+        crate::io::object_header_io::decode_attribute(
+            handle,
+            meta,
+            stored,
+            shared,
+            &header.messages,
+            addr,
+        )
+    };
     let mut attrs = ObjectAttributes {
         creation_order: header.attribute_creation_order(),
         ..ObjectAttributes::default()
@@ -8012,10 +8035,19 @@ pub(crate) fn collect_object_attributes(
             attrs.storage = AttributeStorage::Dense;
             let dense = handle.load_metadata(|| {
                 let mut br = HandleBlockReader { handle };
-                crate::format::dense_attr::read_dense_attributes(&info, ctx, &mut br)
+                crate::format::dense_attr::read_dense_attribute_records(&info, ctx, &mut br)
             });
             match dense {
-                Ok(dense) => attrs.entries.extend(dense),
+                Ok(records) => {
+                    for (stored, corder) in records {
+                        match decode(&stored, false) {
+                            Ok(entry) => attrs.push(entry.with_creation_index(corder)),
+                            Err(e) => attrs.mark_incomplete(format!(
+                                "an attribute message is unreadable: {e}"
+                            )),
+                        }
+                    }
+                }
                 Err(e) => {
                     attrs.mark_incomplete(format!("dense attribute storage is unreadable: {e}"))
                 }
@@ -8026,7 +8058,7 @@ pub(crate) fn collect_object_attributes(
                 if msg.msg_type != MSG_ATTRIBUTE {
                     continue;
                 }
-                match AttributeEntry::parse(&msg.data, ctx) {
+                match decode(&msg.data, msg.stored_shared()) {
                     Ok(entry) => {
                         attrs.push(entry.with_creation_index(tracked.then_some(msg.creation_index)))
                     }
@@ -9127,9 +9159,14 @@ mod tests {
         let path = temp_path("collect");
         std::fs::File::create(&path).unwrap();
         let handle = FileHandle::open_read(&path).unwrap();
-        let ctx = FormatContext {
-            sizeof_addr: 8,
-            sizeof_size: 8,
+        let meta = FileMeta {
+            ctx: FormatContext {
+                sizeof_addr: 8,
+                sizeof_size: 8,
+            },
+            btree: Default::default(),
+            sohm: None,
+            write_intent: false,
         };
         let header = ObjectHeader {
             flags: 0x02,
@@ -9137,7 +9174,7 @@ mod tests {
             attr_phase_change: None,
             messages,
         };
-        let attrs = collect_object_attributes(&handle, &ctx, &header, ObjectFormat::Modern);
+        let attrs = collect_object_attributes(&handle, &meta, &header, ObjectFormat::Modern, 0);
         drop(handle);
         let _ = std::fs::remove_file(&path);
         attrs
