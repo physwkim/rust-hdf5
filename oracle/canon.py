@@ -311,9 +311,10 @@ def render_ref(ref):
     A raw address would not be comparable between two writers, so the
     canonical form is the target path — plus the selection bounds for a
     region reference, which is what distinguishes two region references into
-    the same dataset.
+    the same dataset. A null reference of either kind is false in h5py and
+    `NULL` in h5dump.
     """
-    if ref is None:
+    if not ref:
         return "objref:null"
     try:
         if isinstance(ref, h5py.RegionReference):
