@@ -2852,6 +2852,37 @@ pub(crate) struct GroupLink {
     pub(crate) encoded: Vec<u8>,
 }
 
+/// One link of a group before close ranks and encodes it.
+struct Member {
+    seq: u64,
+    link: LinkMessage,
+    /// The bytes a reopen read a preserved link from.
+    preserved: Option<Vec<u8>>,
+    kind: MemberKind,
+}
+
+impl Member {
+    fn new(seq: u64, link: LinkMessage, kind: MemberKind) -> Self {
+        Member {
+            seq,
+            link,
+            preserved: None,
+            kind,
+        }
+    }
+}
+
+/// What a group's link names, as far as a listing tells the kinds apart.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MemberKind {
+    Dataset,
+    Group,
+    Datatype,
+    /// A soft, external or user-defined link, or a hard link to an object a
+    /// reopen kept by its bytes without telling what it is.
+    Other,
+}
+
 /// Every link a reopen walk met, split by what the writer can do with it.
 /// A header rewrite emits both halves, so a link in neither half is a link
 /// the close would destroy.
@@ -7667,13 +7698,24 @@ impl Hdf5Writer {
         Ok(writer)
     }
 
-    /// Return the names of all datasets created so far.
+    /// The path of every link to a dataset the close will write, each live
+    /// group's in creation order, the root's first.
     pub fn dataset_names(&self) -> Vec<String> {
-        self.dataset_refs()
-            .iter()
-            .filter_map(|d| {
-                let g = d.lock();
-                (!g.deleted).then(|| g.name.clone())
+        let mut scopes = vec![(String::new(), LinkScope::Root)];
+        for (gi, grp) in self.group_refs().into_iter().enumerate() {
+            let g = grp.lock();
+            if !g.deleted {
+                let prefix = format!("{}/", g.name.trim_start_matches('/'));
+                scopes.push((prefix, LinkScope::Group(gi)));
+            }
+        }
+        scopes
+            .into_iter()
+            .flat_map(|(prefix, scope)| {
+                self.group_members(scope)
+                    .into_iter()
+                    .filter(|m| m.kind == MemberKind::Dataset)
+                    .map(move |m| format!("{prefix}{}", m.link.name))
             })
             .collect()
     }
@@ -9355,10 +9397,14 @@ impl Hdf5Writer {
     /// Only a live group's links are collected, and a live parent is itself a
     /// reference, so every address named here belongs to a header
     /// `write_committed_datatype_headers` wrote.
-    fn push_committed_datatypes(&self, links: &mut Vec<(u64, LinkMessage)>, parent: Option<usize>) {
+    fn push_committed_datatypes(&self, links: &mut Vec<Member>, parent: Option<usize>) {
         for cd in self.committed_datatypes_vec() {
             for link in cd.links.iter().filter(|l| l.parent == parent) {
-                links.push((link.creation_seq, LinkMessage::hard(&link.name, cd.addr())));
+                links.push(Member::new(
+                    link.creation_seq,
+                    LinkMessage::hard(&link.name, cd.addr()),
+                    MemberKind::Datatype,
+                ));
             }
         }
     }
@@ -10478,17 +10524,23 @@ impl Hdf5Writer {
     /// Append every user-created hard link whose parent group is `parent`
     /// (`None` == the root group). Called while collecting a group's links,
     /// once every object's header address has been assigned.
-    fn push_hard_links(&self, links: &mut Vec<(u64, LinkMessage)>, parent: Option<usize>) {
+    fn push_hard_links(&self, links: &mut Vec<Member>, parent: Option<usize>) {
         let group: Vec<HardLink> = self.hard_links.lock().in_group(parent).cloned().collect();
         for link in group {
             if !self.hard_link_emitted(&link) {
                 continue;
             }
-            let addr = match link.target {
-                HardLinkTarget::Dataset(i) => self.ds(i).lock().obj_header_addr,
-                HardLinkTarget::Group(i) => self.grp(i).lock().obj_header_addr,
+            let (addr, kind) = match link.target {
+                HardLinkTarget::Dataset(i) => {
+                    (self.ds(i).lock().obj_header_addr, MemberKind::Dataset)
+                }
+                HardLinkTarget::Group(i) => (self.grp(i).lock().obj_header_addr, MemberKind::Group),
             };
-            links.push((link.creation_seq, LinkMessage::hard(&link.name, addr)));
+            links.push(Member::new(
+                link.creation_seq,
+                LinkMessage::hard(&link.name, addr),
+                kind,
+            ));
         }
     }
 
@@ -10498,7 +10550,7 @@ impl Hdf5Writer {
     /// Nothing here waits on the layout pass — the link's value is a path, not
     /// an address — but it is collected with the rest so it takes its place in
     /// creation order and counts toward the phase change.
-    fn push_symbolic_links(&self, links: &mut Vec<(u64, LinkMessage)>, parent: Option<usize>) {
+    fn push_symbolic_links(&self, links: &mut Vec<Member>, parent: Option<usize>) {
         let group: Vec<SymbolicLink> = self
             .symbolic_links
             .lock()
@@ -10509,7 +10561,7 @@ impl Hdf5Writer {
             if !self.symbolic_link_emitted(&link) {
                 continue;
             }
-            links.push((
+            links.push(Member::new(
                 link.creation_seq,
                 LinkMessage {
                     name: link.name.clone(),
@@ -10517,6 +10569,7 @@ impl Hdf5Writer {
                     creation_order: None,
                     cset: CharacterSet::for_name(&link.name),
                 },
+                MemberKind::Other,
             ));
         }
     }
@@ -10648,18 +10701,18 @@ impl Hdf5Writer {
     }
 
     /// The single owner of "which links does this group hold", in the order
-    /// they were created and, when the file tracks creation order, stamped
-    /// with it.
+    /// they were created.
     ///
     /// Both the compact form (one `MSG_LINK` per link) and the dense form (the
     /// same messages inside a fractal heap) are built from this one list, so
     /// the phase-change decision, the storage it selects and the creation
     /// order recorded in either can never disagree about what the group
-    /// contains. The links a reopen kept by their bytes are in it too: they
-    /// take their rank in the same numbering, or a group that tracks
-    /// creation order would hold two links with one order.
-    fn group_links(&self, scope: LinkScope, order: CreationOrder) -> Vec<GroupLink> {
-        let mut links: Vec<(u64, LinkMessage)> = Vec::new();
+    /// contains; a session's listing is this list too. The links a reopen
+    /// kept by their bytes are in it: they take their rank in the same
+    /// numbering, or a group that tracks creation order would hold two links
+    /// with one order.
+    fn group_members(&self, scope: LinkScope) -> Vec<Member> {
+        let mut links: Vec<Member> = Vec::new();
         match scope {
             LinkScope::Root => {
                 // Datasets that belong to a subgroup are that group's links,
@@ -10684,9 +10737,10 @@ impl Hdf5Writer {
                     // path component, and `H5G_traverse` would split a '/'
                     // in it before `H5L_link` ever saw the name.
                     let leaf_name = m.name.rsplit('/').next().unwrap_or(&m.name);
-                    links.push((
+                    links.push(Member::new(
                         m.creation_seq,
                         LinkMessage::hard(leaf_name, m.obj_header_addr),
+                        MemberKind::Dataset,
                     ));
                 }
                 for grp in self.group_refs() {
@@ -10695,9 +10749,10 @@ impl Hdf5Writer {
                         continue;
                     }
                     let leaf_name = g.name.rsplit('/').next().unwrap_or(&g.name);
-                    links.push((
+                    links.push(Member::new(
                         g.creation_seq,
                         LinkMessage::hard(leaf_name, g.obj_header_addr),
+                        MemberKind::Group,
                     ));
                 }
                 self.push_hard_links(&mut links, None);
@@ -10720,9 +10775,10 @@ impl Hdf5Writer {
                         continue;
                     }
                     let leaf_name = m.name.rsplit('/').next().unwrap_or(&m.name);
-                    links.push((
+                    links.push(Member::new(
                         m.creation_seq,
                         LinkMessage::hard(leaf_name, m.obj_header_addr),
+                        MemberKind::Dataset,
                     ));
                 }
                 for child_idx in child_groups {
@@ -10732,9 +10788,10 @@ impl Hdf5Writer {
                         continue;
                     }
                     let leaf_name = g.name.rsplit('/').next().unwrap_or(&g.name);
-                    links.push((
+                    links.push(Member::new(
                         g.creation_seq,
                         LinkMessage::hard(leaf_name, g.obj_header_addr),
+                        MemberKind::Group,
                     ));
                 }
                 self.push_hard_links(&mut links, Some(group_idx));
@@ -10746,41 +10803,81 @@ impl Hdf5Writer {
             LinkScope::Root => None,
             LinkScope::Group(i) => Some(i),
         };
-        let mut links: Vec<(u64, LinkMessage, Option<Vec<u8>>)> = links
-            .into_iter()
-            .map(|(seq, link)| (seq, link, None))
-            .collect();
         for l in self.preserved_links.lock().in_group(parent) {
-            links.push((l.creation_seq, l.link.clone(), Some(l.encoded.clone())));
+            links.push(Member {
+                seq: l.creation_seq,
+                link: l.link.clone(),
+                preserved: Some(l.encoded.clone()),
+                kind: match l.kind {
+                    PreservedKind::NamedDatatype => MemberKind::Datatype,
+                    PreservedKind::Root => MemberKind::Group,
+                    PreservedKind::Unclassified => MemberKind::Other,
+                },
+            });
         }
         // Creation order, not order by kind: a run of create_group and
         // create_dataset draws from one counter, so this is the order the
         // caller made them in. `H5G_obj_insert` numbers from zero within the
         // group, so the rank here is the link's creation order.
-        links.sort_by_key(|(seq, ..)| *seq);
+        links.sort_by_key(|m| m.seq);
         links
+    }
+
+    /// The links close writes for the group at `path`, by leaf name, with
+    /// what each names: the one listing a session answers with. Empty when
+    /// no live group is there.
+    pub(crate) fn group_listing(&self, path: &str) -> Vec<(String, MemberKind)> {
+        let path = path.trim_matches('/');
+        let scope = if path.is_empty() {
+            LinkScope::Root
+        } else {
+            match self.live_group_named(path) {
+                Some(gi) => LinkScope::Group(gi),
+                None => return Vec::new(),
+            }
+        };
+        self.group_members(scope)
+            .into_iter()
+            .map(|m| (m.link.name, m.kind))
+            .collect()
+    }
+
+    /// The links close writes for `scope`, stamped with their creation order
+    /// when the file tracks it.
+    fn group_links(&self, scope: LinkScope, order: CreationOrder) -> Vec<GroupLink> {
+        self.group_members(scope)
             .into_iter()
             .enumerate()
-            .map(|(rank, (_, mut link, preserved))| {
-                if order.is_tracked() {
-                    link.creation_order = Some(rank as i64);
-                }
-                let encoded = match preserved {
-                    None => link.encode(&self.ctx),
-                    Some(mut bytes) => {
-                        // Only the creation order field changes. Bytes that
-                        // have none in a group that tracks it are not a
-                        // libhdf5 group's; re-encoding is what gives them one.
-                        if let Some(corder) = link.creation_order {
-                            if !LinkMessage::restamp_encoded_creation_order(&mut bytes, corder) {
-                                bytes = link.encode(&self.ctx);
-                            }
-                        }
-                        bytes
+            .map(
+                |(
+                    rank,
+                    Member {
+                        mut link,
+                        preserved,
+                        ..
+                    },
+                )| {
+                    if order.is_tracked() {
+                        link.creation_order = Some(rank as i64);
                     }
-                };
-                GroupLink { link, encoded }
-            })
+                    let encoded = match preserved {
+                        None => link.encode(&self.ctx),
+                        Some(mut bytes) => {
+                            // Only the creation order field changes. Bytes that
+                            // have none in a group that tracks it are not a
+                            // libhdf5 group's; re-encoding is what gives them one.
+                            if let Some(corder) = link.creation_order {
+                                if !LinkMessage::restamp_encoded_creation_order(&mut bytes, corder)
+                                {
+                                    bytes = link.encode(&self.ctx);
+                                }
+                            }
+                            bytes
+                        }
+                    };
+                    GroupLink { link, encoded }
+                },
+            )
             .collect()
     }
 

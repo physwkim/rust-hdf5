@@ -1024,3 +1024,71 @@ fn hard_link_tolerates_trailing_slash() {
 
     cleanup(&path);
 }
+
+/// What a write session lists is what the closed file holds: every hard link
+/// to an object and every empty group, while the file is being created and
+/// in a later append session.
+#[test]
+fn a_write_session_lists_what_the_closed_file_holds() {
+    type Listing = (Vec<String>, Vec<String>, Vec<String>);
+    fn listing(file: &H5File) -> Vec<Listing> {
+        ["/", "e", "g", "g2"]
+            .iter()
+            .map(|&n| {
+                let g = if n == "/" {
+                    file.root_group()
+                } else {
+                    file.root_group().group(n).unwrap()
+                };
+                let mut datasets = g.dataset_names().unwrap();
+                datasets.sort();
+                (g.link_names().unwrap(), g.group_names().unwrap(), datasets)
+            })
+            .collect()
+    }
+    fn all_datasets(file: &H5File) -> Vec<String> {
+        let mut names = file.dataset_names();
+        names.sort();
+        names
+    }
+    let s = |v: &[&str]| v.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    let g: Listing = (s(&["d3", "h"]), s(&["h"]), s(&["d3"]));
+    let expected = vec![
+        (
+            s(&["c", "d", "e", "g", "g2"]),
+            s(&["e", "g", "g2"]),
+            s(&["c", "d"]),
+        ),
+        (vec![], vec![], vec![]),
+        g.clone(),
+        g,
+    ];
+
+    let path = unique_tmp("session_listing");
+    let file = H5File::create(&path).unwrap();
+    file.create_group("e").unwrap();
+    file.create_group("g").unwrap().create_group("h").unwrap();
+    file.new_dataset::<i32>().shape([1]).create("d").unwrap();
+    let root = file.root_group();
+    root.link("c", "/d").unwrap();
+    root.link("g2", "/g").unwrap();
+    root.group("g").unwrap().link("d3", "/d").unwrap();
+    assert_eq!(listing(&file), expected, "creating");
+    assert_eq!(all_datasets(&file), ["c", "d", "g/d3"], "creating");
+    file.close().unwrap();
+
+    let file = H5File::open(&path).unwrap();
+    assert_eq!(listing(&file), expected, "reading");
+    assert_eq!(all_datasets(&file), ["c", "d", "g/d3"], "reading");
+    drop(file);
+
+    let file = H5File::open_rw(&path).unwrap();
+    assert_eq!(listing(&file), expected, "appending");
+    assert_eq!(all_datasets(&file), ["c", "d", "g/d3"], "appending");
+    assert_eq!(
+        file.root_group().link_class("c").unwrap(),
+        rust_hdf5::LinkClass::Hard
+    );
+    drop(file);
+    cleanup(&path);
+}

@@ -29,6 +29,7 @@ use crate::format::messages::filter::FilterPipeline;
 use crate::format::messages::link::LinkTarget;
 use crate::format::storage_kind::{AttributeStorage, LinkStorage};
 use crate::io::reader::LinkClass;
+use crate::io::writer::MemberKind;
 use crate::types::H5Type;
 
 /// A handle to an HDF5 group.
@@ -300,11 +301,13 @@ impl H5Group {
                 .iter()
                 .map(|s| s.to_string())
                 .collect::<Vec<_>>(),
-            H5FileInner::Writer(writer) => writer
-                .dataset_names()
-                .iter()
-                .map(|s| s.to_string())
-                .collect::<Vec<_>>(),
+            H5FileInner::Writer(writer) => {
+                return Ok(writer
+                    .group_listing(&self.name)
+                    .into_iter()
+                    .filter_map(|(name, kind)| (kind == MemberKind::Dataset).then_some(name))
+                    .collect())
+            }
             H5FileInner::Closed => return Ok(vec![]),
         };
 
@@ -607,20 +610,13 @@ impl H5Group {
                     groups.insert(child.to_string());
                 }
             }
-            // Write mode: no link-record store; infer from dataset paths.
             H5FileInner::Writer(writer) => {
-                for name in writer.dataset_names() {
-                    let stripped = if prefix.is_empty() {
-                        name.as_str()
-                    } else if let Some(rest) = name.strip_prefix(&prefix) {
-                        rest
-                    } else {
-                        continue;
-                    };
-                    if let Some(pos) = stripped.find('/') {
-                        groups.insert(stripped[..pos].to_string());
-                    }
-                }
+                groups.extend(
+                    writer
+                        .group_listing(&self.name)
+                        .into_iter()
+                        .filter_map(|(name, kind)| (kind == MemberKind::Group).then_some(name)),
+                );
             }
             H5FileInner::Closed => return Ok(vec![]),
         }
@@ -661,28 +657,12 @@ impl H5Group {
                 }
                 Ok(names.into_iter().collect())
             }
-            // A hard link to one of the writer's own objects is in the object
-            // listings, so those are the union — plus every link that names a
-            // path instead: a soft or external link made this session, or one
-            // a reopened file brought in.
             H5FileInner::Writer(writer) => {
-                let mut names = std::collections::BTreeSet::new();
-                for (path, _) in writer.path_link_classes() {
-                    let stripped = if prefix.is_empty() {
-                        path.as_str()
-                    } else if let Some(rest) = path.strip_prefix(&prefix) {
-                        rest
-                    } else {
-                        continue;
-                    };
-                    if !stripped.is_empty() && !stripped.contains('/') {
-                        names.insert(stripped.to_string());
-                    }
-                }
-                drop(inner);
-                names.extend(self.dataset_names()?);
-                names.extend(self.group_names()?);
-                names.extend(self.named_datatype_names()?);
+                let names: std::collections::BTreeSet<String> = writer
+                    .group_listing(&self.name)
+                    .into_iter()
+                    .map(|(name, _)| name)
+                    .collect();
                 Ok(names.into_iter().collect())
             }
             H5FileInner::Closed => Ok(vec![]),
