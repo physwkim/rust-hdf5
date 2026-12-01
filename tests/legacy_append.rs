@@ -796,7 +796,13 @@ fn raising_the_libver_bound_on_a_classic_file_is_refused() {
 
     let file = H5File::open_rw(&path).unwrap();
     let err = file.set_libver_latest(true).unwrap_err().to_string();
-    assert!(err.contains("H5F_LIBVER_EARLIEST"), "{err}");
+    assert!(
+        err.contains(
+            "it is in the classic (version-0/1 superblock) format, \
+             which libhdf5 writes only at H5F_LIBVER_EARLIEST"
+        ),
+        "{err}"
+    );
     // The bound it already has is not a change, so it is not refused.
     file.set_libver_bound(LibverBound::Earliest).unwrap();
     file.close().unwrap();

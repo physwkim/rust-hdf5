@@ -5770,7 +5770,9 @@ impl Hdf5Writer {
         // than pinned silently, so the caller learns the bound did not take.
         if libver != LibverBound::Earliest && self.is_legacy() {
             return Err(crate::io::IoError::Unsupported(format!(
-                "cannot set the library-version bound to {libver:?} on this file: it is                  in the classic (version-0/1 superblock) format, which libhdf5 writes                  only at H5F_LIBVER_EARLIEST"
+                "cannot set the library-version bound to {libver:?} on this file: it is \
+                 in the classic (version-0/1 superblock) format, which libhdf5 writes \
+                 only at H5F_LIBVER_EARLIEST"
             )));
         }
         self.libver = Some(libver);
