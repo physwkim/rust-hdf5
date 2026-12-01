@@ -1080,3 +1080,60 @@ fn a_kept_link_goes_with_its_deleted_group() {
     drop(file);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The walk never entered the root as a group it had seen, so a link back to
+/// it was registered as a new group holding a copy of the root's links. That
+/// copy took the root's header address and the root moved elsewhere, leaving
+/// the link naming a stale root and the classic file unreadable.
+#[test]
+fn a_link_to_the_root_still_names_the_root_after_a_reopen() {
+    let Some(py) = python() else { return };
+    for libver in ["earliest", "latest"] {
+        let dir = tmp_dir("root_link");
+        let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
+        py_run(
+            py,
+            &orig,
+            &work,
+            &format!(
+                "with h5py.File(ORIG, 'w', libver='{libver}') as f:\n\
+                 \x20   f['d'] = np.arange(3, dtype='<i4')\n\
+                 \x20   g = f.create_group('g')\n\
+                 \x20   g['up'] = f['/']\n"
+            ),
+        );
+        std::fs::copy(&orig, &work).unwrap();
+        {
+            let file = rust_hdf5::H5File::open_rw(&work).expect("open_rw");
+            let up = file.root_group().group("g/up").expect("g/up");
+            assert_eq!(up.dataset_names().unwrap(), vec!["d".to_string()]);
+            file.new_dataset::<i32>()
+                .shape([1])
+                .create("added")
+                .unwrap()
+                .write_raw(&[7i32])
+                .unwrap();
+            file.close().unwrap();
+        }
+        py_run(
+            py,
+            &orig,
+            &work,
+            "def addr(path, name):\n\
+             \x20   with h5py.File(path, 'r') as f:\n\
+             \x20       return h5py.h5o.get_info(f[name].id).addr\n\
+             assert addr(WORK, '/') == addr(ORIG, '/')\n\
+             assert addr(WORK, 'g/up') == addr(WORK, '/')\n\
+             with h5py.File(WORK, 'r') as f:\n\
+             \x20   assert h5py.h5o.get_info(f['/'].id).rc == 2\n\
+             \x20   assert sorted(f['g/up']) == ['added', 'd', 'g'], sorted(f['g/up'])\n\
+             with h5py.File(WORK, 'r+') as f:\n\
+             \x20   del f['g/up']\n\
+             with h5py.File(WORK, 'r') as f:\n\
+             \x20   assert h5py.h5o.get_info(f['/'].id).rc == 1\n\
+             \x20   assert list(f['d'][...]) == [0, 1, 2]\n\
+             \x20   assert list(f['added'][...]) == [7]\n",
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

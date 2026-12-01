@@ -331,20 +331,35 @@ pub(crate) struct StoredHeader {
     pub nlink: u32,
 }
 
-/// Read the object header at `addr` as stored. The count is the version-1
-/// prefix field, or a version-2 header's Object Reference Count message,
-/// which `H5O__link_oh` writes only for a count above one.
+/// Read the object header at `addr` as stored.
 pub(crate) fn read_stored_header(
     handle: &FileHandle,
     meta: &FileMeta,
     addr: u64,
 ) -> IoResult<StoredHeader> {
+    let (header, blocks) = read_header_chain(handle, meta, addr)?;
+    let (format, nlink) = stored_link_count(handle, &header, addr)?;
+    Ok(StoredHeader {
+        header,
+        blocks,
+        format,
+        nlink,
+    })
+}
+
+/// The hard link count `header`, read at `addr`, records: the version-1
+/// prefix field, or a version-2 header's Object Reference Count message,
+/// which `H5O__link_oh` writes only for a count above one.
+pub(crate) fn stored_link_count(
+    handle: &FileHandle,
+    header: &ObjectHeader,
+    addr: u64,
+) -> IoResult<(crate::format::ObjectFormat, u32)> {
     use crate::format::messages::MSG_OBJ_REF_COUNT;
     use crate::format::object_header::OHDR_SIGNATURE;
     use crate::format::ObjectFormat;
-    let (header, blocks) = read_header_chain(handle, meta, addr)?;
     let prefix = handle.read_at(addr, 8)?;
-    let (format, nlink) = if prefix[..4] == OHDR_SIGNATURE {
+    Ok(if prefix[..4] == OHDR_SIGNATURE {
         let nlink = match header
             .messages
             .iter()
@@ -366,12 +381,6 @@ pub(crate) fn read_stored_header(
     } else {
         let nlink = u32::from_le_bytes([prefix[4], prefix[5], prefix[6], prefix[7]]);
         (ObjectFormat::Legacy, nlink)
-    };
-    Ok(StoredHeader {
-        header,
-        blocks,
-        format,
-        nlink,
     })
 }
 

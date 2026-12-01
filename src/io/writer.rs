@@ -2878,6 +2878,8 @@ pub enum PreservedKind {
     /// A committed (named) datatype, by
     /// [`header_is_committed_datatype`](crate::io::reader::header_is_committed_datatype).
     NamedDatatype,
+    /// The root group, which the registry names only from the superblock.
+    Root,
 }
 
 impl ObjectPlan {
@@ -2965,6 +2967,7 @@ struct GroupParts {
     /// table entry into the link message it stands for, so nothing downstream
     /// has to know which of the two forms the group was in.
     stab: Option<StabExtents>,
+    nlink: u32,
 }
 
 /// The dense storage one reopened object's header names, which the rewrite of
@@ -3011,15 +3014,17 @@ struct ReopenWalk<'a> {
     out: CollectedLinks,
     /// Object headers already descended into, so hard-link cycles end.
     visited: std::collections::HashSet<u64>,
+    root: u64,
 }
 
 impl<'a> ReopenWalk<'a> {
-    fn new(handle: &'a mut FileHandle, meta: &'a crate::io::FileMeta) -> Self {
+    fn new(handle: &'a mut FileHandle, meta: &'a crate::io::FileMeta, root: u64) -> Self {
         Self {
             handle,
             meta,
             out: CollectedLinks::default(),
             visited: std::collections::HashSet::new(),
+            root,
         }
     }
 
@@ -3071,6 +3076,10 @@ impl<'a> ReopenWalk<'a> {
                     "its modification time message does not decode: {e}"
                 )))
             }
+        };
+        let nlink = match crate::io::object_header_io::stored_link_count(handle, &header, addr) {
+            Ok((_, n)) => n,
+            Err(e) => return Ok(ObjectPlan::preserve(format!("its link count: {e}"))),
         };
         let mut time_message_seen = false;
         let (dense_attrs, dense_links) = superseded_dense(&header, ctx);
@@ -3433,6 +3442,7 @@ impl<'a> ReopenWalk<'a> {
                     links: dense_links,
                 },
                 stab,
+                nlink,
             })),
         }
     }
@@ -3475,6 +3485,16 @@ impl<'a> ReopenWalk<'a> {
                 });
                 continue;
             };
+            if *address == self.root {
+                self.out.preserved.push(PreservedEntry {
+                    path: full_name,
+                    class: crate::io::reader::LinkClass::Hard,
+                    encoded: encoded.clone(),
+                    reason: Some("it names the root group".into()),
+                    kind: PreservedKind::Root,
+                });
+                continue;
+            }
             let entry = HardEntry {
                 path: full_name.clone(),
                 address: *address,
@@ -4492,8 +4512,8 @@ pub(crate) enum Reach {
 
 /// What one link on a path continues the traversal from.
 enum LinkStep {
-    /// A hard link to this group: its tree name.
-    Group(usize),
+    /// A hard link to a group (`None` = the root group): its tree name.
+    Group(Option<usize>),
     /// A soft link: its value, relative to the link's group.
     Soft(String),
     /// An external link: a path in another file.
@@ -4655,6 +4675,9 @@ pub struct Hdf5Writer {
     /// The on-disk root header block a reopen found, `(addr, len)`, so
     /// finalize can free the block its rewrite supersedes.
     superseded_root_header: crate::io::object_header_io::HeaderBlocks,
+    /// Links to the root inside objects kept by their bytes, which the
+    /// preserved-link registry cannot see.
+    root_unseen_links: u32,
     /// Where this file's superblock version comes from. The single owner of
     /// the reopen invariant — see [`SuperblockVersion`] and
     /// [`superblock_version_for`](Self::superblock_version_for).
@@ -5740,6 +5763,7 @@ impl Hdf5Writer {
             cwfs: Slot::new(Vec::new(), &epoch),
             root_group_addr: None,
             superseded_root_header: Vec::new(),
+            root_unseen_links: 0,
             // A new file starts at the oldest superblock the generation it was
             // created in allows, and finalize raises it if the content needs a
             // newer one.
@@ -6718,7 +6742,7 @@ impl Hdf5Writer {
         // one object with no alternative: its header must be rewritten to
         // hold anything new, so an unmodellable root is refused here rather
         // than rewritten into whatever this writer could read of it.
-        let mut walk = ReopenWalk::new(&mut handle, &meta);
+        let mut walk = ReopenWalk::new(&mut handle, &meta, root_addr);
         let root = match walk.plan(root_addr)? {
             ObjectPlan::Group(parts) => parts,
             ObjectPlan::Dataset(_) => {
@@ -6754,6 +6778,11 @@ impl Hdf5Writer {
         let collected = walk.finish();
         let mut link_entries = collected.hard;
         let mut preserved = collected.preserved;
+        let root_named = preserved
+            .iter()
+            .filter(|e| e.kind == PreservedKind::Root)
+            .count() as u32;
+        let root_unseen_links = root.nlink.saturating_sub(1 + root_named);
         let link_corder = collected.link_corder;
 
         // Committed datatypes are registered before any dataset, so a dataset
@@ -7068,7 +7097,11 @@ impl Hdf5Writer {
         // holds a heap ID or hides a subtree that might.
         if sohm.is_some() {
             for entry in &preserved {
-                if !matches!(entry.class, crate::io::reader::LinkClass::Hard) {
+                // The root's header is rewritten from the registry; only the
+                // link to it keeps its bytes.
+                if !matches!(entry.class, crate::io::reader::LinkClass::Hard)
+                    || entry.kind == PreservedKind::Root
+                {
                     continue;
                 }
                 let Ok((link, _)) = LinkMessage::decode(&entry.encoded, &meta.ctx) else {
@@ -7377,6 +7410,7 @@ impl Hdf5Writer {
             cwfs: Slot::new(Vec::new(), &epoch),
             root_group_addr: None,
             superseded_root_header: root_header_blocks,
+            root_unseen_links,
             // The version the file already has, written back unchanged.
             superblock_version: SuperblockVersion::Existing(version),
             // The reopened file's own policy, so objects added in this
@@ -8961,7 +8995,8 @@ impl Hdf5Writer {
             };
             let (link, rest) = path.split_at(end);
             let next = match class {
-                LinkStep::Group(gi) => format!("{}{rest}", self.grp(gi).lock().name),
+                LinkStep::Group(Some(gi)) => format!("{}{rest}", self.grp(gi).lock().name),
+                LinkStep::Group(None) => rest.to_string(),
                 LinkStep::Soft(value) => format!("{}{rest}", resolve_link_value(link, &value)),
                 LinkStep::External { file, path: target } => {
                     let path = match rest {
@@ -8995,12 +9030,19 @@ impl Hdf5Writer {
                 },
             )) = self.hard_link_at(&hits, candidate)
             {
-                return Some((end, LinkStep::Group(gi)));
+                return Some((end, LinkStep::Group(Some(gi))));
+            }
+            let preserved = self.preserved_link_at(&hits, candidate);
+            if preserved
+                .as_ref()
+                .is_some_and(|l| l.kind == PreservedKind::Root)
+            {
+                return Some((end, LinkStep::Group(None)));
             }
             let class = self
                 .symbolic_link_at(&hits, candidate)
                 .map(|l| LinkClass::from_target(&l.target))
-                .or_else(|| self.preserved_link_at(&hits, candidate).map(|l| l.class));
+                .or_else(|| preserved.map(|l| l.class));
             match class {
                 Some(LinkClass::Soft { path }) => return Some((end, LinkStep::Soft(path))),
                 Some(LinkClass::External { file, path }) => {
@@ -9108,6 +9150,15 @@ impl Hdf5Writer {
             .into_iter()
             .filter(|&p| self.parent_alive(p))
             .count() as u32
+    }
+
+    /// The root's count: the superblock, then every link to it, which only a
+    /// reopen can bring in.
+    fn root_link_count(&self) -> u32 {
+        let linked = self
+            .emitted_preserved_links(|l, _| (l.kind == PreservedKind::Root).then_some(()))
+            .len() as u32;
+        1 + self.root_unseen_links + linked
     }
 
     /// The on-disk header address close keeps for dataset `index`, or `None`
@@ -19398,7 +19449,8 @@ impl Hdf5Writer {
         }
         let header = self.build_root_group_header()?;
         let format = self.header_format(self.root_track_order);
-        self.write_header_in(&header, 1, format, &layout.root, "the root group")
+        let rc = self.root_link_count();
+        self.write_header_in(&header, rc, format, &layout.root, "the root group")
     }
 
     /// Encode `header` into `placement` and write it, after checking each
@@ -19787,14 +19839,16 @@ impl Hdf5Writer {
 
         // Root-level attributes
         let root_attributes = self.object_attributes(AttrScope::Root)?;
+        let format = self.header_format(self.root_track_order);
         self.emit_attributes(
             &mut header,
             AttrScope::Root,
             &root_attributes,
             self.root_track_order.attrs,
-            self.header_format(self.root_track_order),
+            format,
             ShareOwner::Header(self.root_group_addr.unwrap_or(0)),
         );
+        self.emit_refcount(&mut header, self.root_link_count(), format);
 
         Ok(header)
     }
