@@ -46,6 +46,13 @@ const MSG_NIL: u8 = 0x00;
 /// `H5O_CONT_ID` — the message naming a continuation chunk.
 const MSG_CONTINUATION: u8 = 0x10;
 
+/// `H5O_MIN_SIZE` (H5Opkg.h:30): libhdf5 creates no chunk with a smaller
+/// message area, and when no message can make way for a continuation message
+/// it empties the last chunk to hold one (`H5O__alloc_chunk`). A lone chunk 0
+/// smaller than that message is overwritten past its end; a continuation
+/// chunk holds more than the message naming it, so it needs no floor.
+const MIN_CHUNK_AREA: usize = 22;
+
 /// Object header version 2.
 pub const OHDR_VERSION: u8 = 2;
 
@@ -452,8 +459,8 @@ impl ObjectHeader {
     /// Fails when any message payload exceeds [`MAX_MESSAGE_SIZE`] — see
     /// `check_message_sizes`.
     pub fn encode(&self) -> FormatResult<Vec<u8>> {
-        let exact = self.messages_data_size();
-        self.encode_chunk0(&self.messages, exact, self.flags_for_area(exact))
+        let area = self.messages_data_size().max(MIN_CHUNK_AREA);
+        self.encode_chunk0(&self.messages, area, self.flags_for_area(area))
     }
 
     /// Chunk 0 holding `messages`, with a message area of exactly `data_size`
@@ -586,7 +593,7 @@ impl ObjectHeader {
         capacity: usize,
         ctx: &FormatContext,
     ) -> FormatResult<ChunkPlan> {
-        self.plan_under(format, capacity, ctx, None)
+        self.plan_under(format, capacity.max(min_chunk_area(format)), ctx, None)
     }
 
     /// [`plan_chunks`](Self::plan_chunks) with chunk 0 encoded under `flags`
@@ -601,10 +608,11 @@ impl ObjectHeader {
     ) -> FormatResult<ChunkPlan> {
         let exact = self.messages_size_for(format, &self.messages);
         if exact <= capacity {
-            let flags = flags.unwrap_or_else(|| self.flags_for_area(exact));
+            let area = exact.max(min_chunk_area(format));
+            let flags = flags.unwrap_or_else(|| self.flags_for_area(area));
             return Ok(ChunkPlan {
                 split: self.messages.len(),
-                chunk0_size: self.chunk0_overhead(format, flags) + exact,
+                chunk0_size: self.chunk0_overhead(format, flags) + area,
                 continuation_size: 0,
                 flags,
             });
@@ -926,6 +934,14 @@ fn align_old(n: usize) -> usize {
     (n + 7) & !7
 }
 
+/// [`MIN_CHUNK_AREA`] as `H5O_ALIGN_OH` rounds it for a chunk of `format`.
+fn min_chunk_area(format: ObjectFormat) -> usize {
+    match format {
+        ObjectFormat::Legacy => align_old(MIN_CHUNK_AREA),
+        ObjectFormat::Modern => MIN_CHUNK_AREA,
+    }
+}
+
 /// `H5O_SIZEOF_HDR` for version 1 (H5Opkg.h:85): `H5O_ALIGN_OLD(1 + 1 + 2 + 4
 /// + 4)` — the four trailing bytes are the alignment pad, not a field.
 const V1_PREFIX_SIZE: usize = 16;
@@ -1086,7 +1102,8 @@ impl ObjectHeader {
     /// prefix fields — see `check_v1_encodable`.
     pub fn encode_v1(&self, nlink: u32) -> FormatResult<Vec<u8>> {
         let exact = self.messages_size_for(ObjectFormat::Legacy, &self.messages);
-        self.encode_v1_chunk0(&self.messages, exact, nlink, 0)
+        let area = exact.max(min_chunk_area(ObjectFormat::Legacy));
+        self.encode_v1_chunk0(&self.messages, area, nlink, 0)
     }
 
     /// Encode this header in the version `format` calls for.
@@ -1410,7 +1427,8 @@ mod tests_v1 {
         hdr.add_message(0x01, 0x00, vec![1, 2, 3]);
         let encoded = hdr.encode().unwrap();
         let (decoded, _) = ObjectHeader::decode_any(&encoded).unwrap();
-        assert_eq!(decoded.messages.len(), 1);
+        assert_eq!(decoded.messages[0].msg_type, 0x01);
+        assert!(decoded.messages[1..].iter().all(|m| m.msg_type == MSG_NIL));
     }
 
     #[test]
@@ -1444,22 +1462,29 @@ mod tests_v1 {
 mod tests {
     use super::*;
 
+    /// `hdr` without the NIL a header short of `H5O_MIN_SIZE` is padded with.
+    fn unpadded(mut hdr: ObjectHeader) -> ObjectHeader {
+        hdr.messages.retain(|m| m.msg_type != MSG_NIL);
+        hdr
+    }
+
     #[test]
     fn test_empty_header_roundtrip() {
         let hdr = ObjectHeader::new();
         let encoded = hdr.encode().unwrap();
 
-        // OHDR(4) + version(1) + flags(1) + chunk0_size(1) + checksum(4) = 11:
-        // no messages, so the narrowest size field, as `H5O_apply_ohdr`
-        // picks it.
-        assert_eq!(encoded.len(), 11);
+        // OHDR(4) + version(1) + flags(1) + chunk0_size(1) + checksum(4) = 11,
+        // around the minimum area, one NIL, as `H5O_apply_ohdr` sizes it.
+        assert_eq!(encoded.len(), 11 + MIN_CHUNK_AREA);
         assert_eq!(&encoded[..4], b"OHDR");
         assert_eq!(encoded[4], 2); // version
         assert_eq!(encoded[5] & FLAG_SIZE_MASK, 0);
 
         let (decoded, consumed) = ObjectHeader::decode(&encoded).expect("decode failed");
         assert_eq!(consumed, encoded.len());
-        assert_eq!(decoded, hdr);
+        assert_eq!(decoded.messages.len(), 1);
+        assert_eq!(decoded.messages[0].msg_type, MSG_NIL);
+        assert_eq!(unpadded(decoded), hdr);
     }
 
     #[test]
@@ -1470,6 +1495,7 @@ mod tests {
         let encoded = hdr.encode().unwrap();
         let (decoded, consumed) = ObjectHeader::decode(&encoded).expect("decode failed");
         assert_eq!(consumed, encoded.len());
+        let decoded = unpadded(decoded);
         assert_eq!(decoded.messages.len(), 1);
         assert_eq!(decoded.messages[0].msg_type, 0x01);
         assert_eq!(decoded.messages[0].flags, 0x00);
@@ -1486,8 +1512,7 @@ mod tests {
         let encoded = hdr.encode().unwrap();
         let (decoded, consumed) = ObjectHeader::decode(&encoded).expect("decode failed");
         assert_eq!(consumed, encoded.len());
-        assert_eq!(decoded.messages.len(), 3);
-        assert_eq!(decoded, hdr);
+        assert_eq!(unpadded(decoded), hdr);
     }
 
     #[test]
@@ -1591,7 +1616,7 @@ mod tests {
 
         let (decoded, consumed) = ObjectHeader::decode(&with).expect("decode failed");
         assert_eq!(consumed, with.len());
-        assert_eq!(decoded, hdr);
+        assert_eq!(unpadded(decoded), hdr);
     }
 
     /// The flag cannot be set without the times behind it: bit 5 poked into
@@ -1729,7 +1754,7 @@ mod tests {
 
         let (decoded, consumed) = ObjectHeader::decode(&encoded).expect("decode failed");
         assert_eq!(consumed, original_len);
-        assert_eq!(decoded, hdr);
+        assert_eq!(unpadded(decoded), hdr);
     }
 
     #[test]
@@ -1882,15 +1907,54 @@ mod tests {
         assert_eq!(decoded.messages.len(), 2);
     }
 
-    /// A capacity with no room for the message naming the continuation cannot
-    /// be planned: chunk 0 would spill with nothing pointing at the spill.
+    /// A block with no room for the message naming the continuation cannot
+    /// be planned: chunk 0 would spill with nothing pointing at the spill. A
+    /// fresh header never meets this, since its area is at least
+    /// `H5O_MIN_SIZE`; a kept block from an older writer can.
     #[test]
     fn a_capacity_below_the_continuation_message_is_refused() {
         let hdr = chunked_header();
         let err = hdr
-            .plan_chunks(ObjectFormat::Modern, 19, &FormatContext::default_v3())
+            .plan_chunks_in(
+                ObjectFormat::Modern,
+                7 + 19 + 4,
+                &FormatContext::default_v3(),
+            )
             .expect_err("19 bytes cannot hold a 20-byte continuation message");
         assert!(err.to_string().contains("continuation chunk"), "{err}");
+    }
+
+    /// `H5O_MIN_SIZE` is the least message area libhdf5 gives a chunk, and
+    /// it grows a header on that assumption. Short of it, the rest is a NIL
+    /// where its envelope fits and a gap where it does not; at it, nothing.
+    #[test]
+    fn chunk_zero_gets_at_least_the_minimum_area() {
+        let ctx = FormatContext::default_v3();
+        for (body, nil) in [(12usize, Some(2usize)), (15, None), (18, None)] {
+            let mut hdr = ObjectHeader::new();
+            hdr.add_message(0x03, 0x00, vec![1; body]);
+            let plan = hdr
+                .plan_chunks(ObjectFormat::Modern, usize::MAX, &ctx)
+                .unwrap();
+            let (chunk0, _) = hdr
+                .encode_chunked(&plan, ObjectFormat::Modern, &ctx, 0, 1)
+                .unwrap();
+            assert_eq!(usize::from(chunk0[6]), MIN_CHUNK_AREA, "body {body}");
+            let (decoded, _) = ObjectHeader::decode(&chunk0).unwrap();
+            assert_eq!(
+                decoded.messages.get(1).map(|m| m.data.len()),
+                nil,
+                "body {body}"
+            );
+        }
+
+        let mut hdr = ObjectHeader::new();
+        hdr.add_message(0x03, 0x00, vec![1; 8]);
+        let v1 = hdr.encode_v1(1).unwrap();
+        assert_eq!(v1.len(), V1_PREFIX_SIZE + align_old(MIN_CHUNK_AREA));
+        assert_eq!(u16::from_le_bytes([v1[2], v1[3]]), 2, "the NIL is counted");
+        let (decoded, _) = ObjectHeader::decode_v1(&v1).unwrap();
+        assert_eq!(decoded.messages, hdr.messages);
     }
 
     /// The times a version-2 header stores sit in its prefix, ahead of the

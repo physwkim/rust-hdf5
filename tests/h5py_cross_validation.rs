@@ -2385,6 +2385,48 @@ fn a_committed_datatype_takes_the_header_version_its_file_calls_for() {
     }
 }
 
+/// libhdf5 makes room for a first sharer's reference count by moving the
+/// datatype message out of the type's header, which takes a header of at
+/// least `H5O_MIN_SIZE`; one sized to the datatype message alone was written
+/// past its end.
+#[test]
+fn h5py_shares_a_committed_datatype_this_crate_wrote_unshared() {
+    use rust_hdf5::LibverBound;
+    let Some(py) = python() else { return };
+    for bound in [LibverBound::Earliest, LibverBound::V18] {
+        let path = tmp(&format!("committed_unshared_{bound:?}"));
+        {
+            let file = H5File::options().libver(bound).create(&path).unwrap();
+            file.commit_datatype("t", DatatypeMessage::i32_type())
+                .unwrap();
+            file.close().unwrap();
+        }
+        let script = format!(
+            "import h5py, numpy as np\n\
+             with h5py.File(r'{p}', 'r+') as f:\n\
+             \x20   f.create_dataset('d', data=np.arange(2, dtype='<i4'), dtype=f['t'])\n\
+             with h5py.File(r'{p}', 'r') as f:\n\
+             \x20   assert h5py.h5o.get_info(f['t'].id).rc == 2\n\
+             \x20   assert f['d'].id.get_type().committed()\n\
+             \x20   assert f['d'][()].tolist() == [0, 1]\n",
+            p = path.display()
+        );
+        let status = std::process::Command::new(py)
+            .arg("-c")
+            .arg(&script)
+            .status()
+            .expect("failed to spawn python");
+        assert!(status.success(), "{bound:?}: h5py sharing the type");
+        let file = H5File::open(&path).unwrap();
+        assert_eq!(
+            file.dataset("d").unwrap().read_raw::<i32>().unwrap(),
+            vec![0, 1],
+            "{bound:?}"
+        );
+        std::fs::remove_file(&path).ok();
+    }
+}
+
 /// `H5Pset_obj_track_times` decides whether an object records its times, and
 /// the object header version decides where they go — one boundary per pair.
 ///

@@ -970,12 +970,13 @@ fn a_reopened_committed_datatype_counts_its_sharers() {
     }
 }
 
-/// A version-2 header this writer sized for one datatype message has no room
-/// for the reference count a first sharer adds, nor for a continuation
-/// message, so it is written somewhere else — and the link naming the type
-/// and the dataset sharing it both name the new address.
+/// The reference count a first sharer adds does not fit the version-2 header
+/// this writer gave one datatype message, so the header spills into a
+/// continuation chunk. Chunk 0 is never smaller than `H5O_MIN_SIZE`, which
+/// leaves room for the message naming the continuation, so the header keeps
+/// its address as libhdf5 keeps it, and references to it stay good.
 #[test]
-fn a_committed_datatype_that_outgrows_its_header_is_named_where_it_moved() {
+fn a_committed_datatype_its_first_sharer_outgrows_keeps_its_address() {
     let dir = tmp_dir("type_outgrows_header");
     let path = dir.join("f.h5");
     let file = rust_hdf5::H5File::options()
@@ -985,6 +986,19 @@ fn a_committed_datatype_that_outgrows_its_header_is_named_where_it_moved() {
     file.commit_datatype("t", rust_hdf5::DatatypeMessage::i32_type())
         .unwrap();
     file.close().unwrap();
+    let addr = python().map(|py| {
+        let out = std::process::Command::new(py)
+            .arg("-c")
+            .arg(format!(
+                "import h5py\nwith h5py.File(r'{}', 'r') as f:\n    \
+                 print(h5py.h5o.get_info(f['t'].id).addr)",
+                path.display()
+            ))
+            .output()
+            .expect("failed to spawn python");
+        assert!(out.status.success(), "python step failed");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    });
 
     let file = rust_hdf5::H5File::open_rw(&path).unwrap();
     file.new_dataset::<i32>()
@@ -1002,18 +1016,21 @@ fn a_committed_datatype_that_outgrows_its_header_is_named_where_it_moved() {
         [7, 8]
     );
     drop(file);
-    if let Some(py) = python() {
+    if let (Some(py), Some(addr)) = (python(), addr) {
         py_run(
             py,
             &path,
             &path,
-            "with h5py.File(WORK, 'r') as f:\n\
-             \x20   t = h5py.h5o.get_info(f['t'].id)\n\
-             \x20   tid = f['e'].id.get_type()\n\
-             \x20   assert tid.committed()\n\
-             \x20   assert h5py.h5o.get_info(tid).addr == t.addr\n\
-             \x20   assert t.rc == 2, t.rc\n\
-             \x20   assert f['e'][()].tolist() == [7, 8]\n",
+            &format!(
+                "with h5py.File(WORK, 'r') as f:\n\
+                 \x20   t = h5py.h5o.get_info(f['t'].id)\n\
+                 \x20   assert t.addr == {addr}, t.addr\n\
+                 \x20   tid = f['e'].id.get_type()\n\
+                 \x20   assert tid.committed()\n\
+                 \x20   assert h5py.h5o.get_info(tid).addr == t.addr\n\
+                 \x20   assert t.rc == 2, t.rc\n\
+                 \x20   assert f['e'][()].tolist() == [7, 8]\n"
+            ),
         );
     }
     std::fs::remove_dir_all(&dir).ok();
