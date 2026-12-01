@@ -227,7 +227,7 @@ write_group_file(const char *path)
 }
 
 static int
-write_dense_attr_file(const char *path)
+write_dense_attr_file(const char *path, unsigned mesg_types)
 {
     hid_t       fcpl = H5Pcreate(H5P_FILE_CREATE);
     hid_t       fapl = H5Pcreate(H5P_FILE_ACCESS);
@@ -243,8 +243,7 @@ write_dense_attr_file(const char *path)
     CHECK(fcpl);
     CHECK(fapl);
     CHECK(H5Pset_shared_mesg_nindexes(fcpl, 1));
-    CHECK(H5Pset_shared_mesg_index(
-        fcpl, 0, H5O_SHMESG_DTYPE_FLAG | H5O_SHMESG_SDSPACE_FLAG | H5O_SHMESG_ATTR_FLAG, 0));
+    CHECK(H5Pset_shared_mesg_index(fcpl, 0, mesg_types, 0));
     /* Dense attribute storage needs a version-2 object header. */
     CHECK(H5Pset_libver_bounds(fapl, H5F_LIBVER_V18, H5F_LIBVER_LATEST));
 
@@ -318,7 +317,13 @@ main(int argc, char **argv)
     printf("wrote %s\n", path);
 
     snprintf(path, sizeof(path), "%s/sohm_dense_attr.h5", dir);
-    if (write_dense_attr_file(path) < 0)
+    if (write_dense_attr_file(path, H5O_SHMESG_DTYPE_FLAG | H5O_SHMESG_SDSPACE_FLAG | H5O_SHMESG_ATTR_FLAG) <
+        0)
+        return 1;
+    printf("wrote %s\n", path);
+
+    snprintf(path, sizeof(path), "%s/sohm_dense_parts.h5", dir);
+    if (write_dense_attr_file(path, H5O_SHMESG_DTYPE_FLAG | H5O_SHMESG_SDSPACE_FLAG) < 0)
         return 1;
     printf("wrote %s\n", path);
 

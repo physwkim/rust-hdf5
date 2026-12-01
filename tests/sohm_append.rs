@@ -21,7 +21,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use rust_hdf5::format::btree_v1::BTreeV1Config;
 use rust_hdf5::format::chunk_index::btree_v2::{collect_btree_v2_records, Bt2Header};
 use rust_hdf5::format::messages::shared::MSG_FLAG_SHARED;
-use rust_hdf5::format::messages::{MSG_ATTRIBUTE, MSG_DATASPACE, MSG_DATATYPE, MSG_FLAG_SHAREABLE};
+use rust_hdf5::format::messages::{
+    MSG_ATTRIBUTE, MSG_ATTR_INFO, MSG_DATASPACE, MSG_DATATYPE, MSG_FLAG_SHAREABLE,
+};
 use rust_hdf5::format::object_header::{ObjectHeader, ObjectHeaderMessage};
 use rust_hdf5::format::sohm::{
     record_size, type_flag, SharedLocation, SharedMessagePointer, SohmIndexHeader, SohmMasterTable,
@@ -384,6 +386,48 @@ fn attribute_shared_fields(body: &[u8]) -> Vec<(u16, &[u8])> {
     out
 }
 
+/// One record of an object's dense attribute name index.
+enum DenseRecord {
+    /// Flagged `H5O_MSG_FLAG_SHARED`: the ID names the shared-message heap.
+    Shared([u8; SOHM_HEAP_ID_LEN]),
+    /// The attribute message, from the object's own dense heap.
+    Literal(Vec<u8>),
+}
+
+/// Every record of the dense storage an Attribute Info message names; none
+/// for compact storage.
+fn dense_attribute_records(bytes: &[u8], ctx: &FormatContext, ainfo: &[u8]) -> Vec<DenseRecord> {
+    use rust_hdf5::format::fractal_heap::{
+        collect_managed_blocks, read_heap_object, FractalHeapHeader, HeapId,
+    };
+    use rust_hdf5::format::messages::attr_info::AttributeInfoMessage;
+
+    let (ainfo, _) = AttributeInfoMessage::decode(ainfo, ctx).unwrap();
+    if !ainfo.is_dense() {
+        return Vec::new();
+    }
+    let mut reader = Bytes(bytes);
+    let raw = reader.read_block(ainfo.fractal_heap_address, 512).unwrap();
+    let heap = FractalHeapHeader::decode(&raw, ctx).unwrap();
+    let blocks = collect_managed_blocks(&heap, ctx, &mut reader).unwrap();
+    let bt2 = Bt2Header::decode(&bytes[ainfo.name_btree_address as usize..], ctx).unwrap();
+    let records = collect_btree_v2_records(&bt2, ctx, &mut Bytes(bytes)).unwrap();
+    records
+        .chunks_exact(bt2.record_size as usize)
+        .map(|rec| {
+            let id: [u8; SOHM_HEAP_ID_LEN] = rec[..SOHM_HEAP_ID_LEN].try_into().unwrap();
+            if rec[SOHM_HEAP_ID_LEN] & MSG_FLAG_SHARED != 0 {
+                DenseRecord::Shared(id)
+            } else {
+                let parsed = HeapId::parse(&id, &heap, ctx).unwrap();
+                DenseRecord::Literal(
+                    read_heap_object(&parsed, &heap, ctx, &blocks, &mut reader).unwrap(),
+                )
+            }
+        })
+        .collect()
+}
+
 /// The body of every record of one index, by heap ID: what the index's own
 /// fractal heap stores for it.
 fn heap_bodies(
@@ -443,6 +487,18 @@ fn reference_counts_match_the_pointers(path: &PathBuf) -> Vec<u32> {
             if msg.msg_type == MSG_ATTRIBUTE && msg.flags & MSG_FLAG_SHARED == 0 {
                 for (_, raw) in attribute_shared_fields(&msg.data) {
                     count(raw);
+                }
+            }
+            if msg.msg_type == MSG_ATTR_INFO {
+                for record in dense_attribute_records(&bytes, &ctx, &msg.data) {
+                    match record {
+                        DenseRecord::Shared(id) => count(&SharedMessagePointer::encode_sohm(id)),
+                        DenseRecord::Literal(body) => {
+                            for (_, raw) in attribute_shared_fields(&body) {
+                                count(raw);
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1039,6 +1095,61 @@ fn a_third_open_still_appends() {
          a superseded structure is not being freed",
         table_span * 8 + stab_span
     );
+    cleanup(&path);
+}
+
+/// The dense storage an SWMR session published stays as it was published
+/// through the session's close, so the table that close lays out counts none
+/// of its attributes.
+#[test]
+fn a_dense_set_an_swmr_session_published_is_not_counted() {
+    let path = unique_tmp("swmr_dense");
+    {
+        let file = H5File::options()
+            .libver(LibverBound::V110)
+            .shared_messages(
+                &[(
+                    type_flag(MSG_DATATYPE).unwrap()
+                        | type_flag(MSG_DATASPACE).unwrap()
+                        | type_flag(MSG_ATTRIBUTE).unwrap(),
+                    0,
+                )],
+                50,
+                40,
+            )
+            .create(&path)
+            .unwrap();
+        let ds = file
+            .new_dataset::<i32>()
+            .shape([4usize])
+            .create("x")
+            .unwrap();
+        ds.write_raw(&[0i32, 1, 2, 3]).unwrap();
+        for i in 0..10i32 {
+            ds.new_attr::<i32>()
+                .shape([3usize])
+                .create(&format!("a{i}"))
+                .unwrap()
+                .write_array(&[i, 1, 2])
+                .unwrap();
+        }
+        file.close().unwrap();
+    }
+    let mut w = rust_hdf5::swmr::SwmrFileWriter::open_append(&path).unwrap();
+    w.start_swmr().unwrap();
+    w.close().unwrap();
+
+    reference_counts_match_the_pointers(&path);
+    let file = H5File::open(&path).unwrap();
+    let ds = file.dataset("x").unwrap();
+    for i in 0..10i32 {
+        let v: Vec<i32> = ds
+            .attr(&format!("a{i}"))
+            .unwrap()
+            .read_numeric_as()
+            .unwrap();
+        assert_eq!(v, [i, 1, 2], "a{i}");
+    }
     cleanup(&path);
 }
 

@@ -23,7 +23,7 @@ use crate::format::chunk_index::fixed_array::{
     FA_CLIENT_FILT_CHUNK,
 };
 use crate::format::creation_order::CreationOrder;
-use crate::format::dense_attr::build_dense_attribute_bodies;
+use crate::format::dense_attr::{build_dense_attribute_bodies, DenseAttributeBody};
 use crate::format::dense_link::build_dense_links;
 use crate::format::free_space::{
     self, FreeSection, FreeSpaceClass, FreeSpaceHeader, FreeSpaceManager,
@@ -11210,6 +11210,14 @@ impl Hdf5Writer {
         });
         header.add_message(MSG_ATTR_INFO, MSG_FLAG_DONTSHARE, ainfo.encode(&self.ctx));
         if dense {
+            // Offered here, in header order, so the passes that count and
+            // resolve shared bodies see the offers `prepare_dense_attributes`
+            // stores.
+            if !self.keeps_published_dense_attrs(scope, attributes) {
+                for attr in attributes {
+                    self.share_attribute(attr, ShareOwner::Detached);
+                }
+            }
             return;
         }
         // Each attribute states its own creation index — the one it was
@@ -11420,26 +11428,27 @@ impl Hdf5Writer {
             // file on every open/close cycle.
             self.release_superseded_dense_attrs(scope)?;
             let attributes = self.object_attributes(scope)?;
-            // `close` after `start_swmr` finalizes a second time: a set
-            // unchanged since it was published keeps the heap its header
-            // names, and a changed one gets a new heap, the published one
-            // left to the readers that may hold it.
-            if self.dense_attributes.lock().contains_key(&scope)
-                && self.swmr_published_attrs.lock().get(&scope) == Some(&attributes)
-            {
+            if self.keeps_published_dense_attrs(scope, &attributes) {
                 continue;
             }
             self.dense_attributes.lock().remove(&scope);
             if !self.attributes_need_dense(scope, &attributes, self.attr_scope_format(scope)) {
                 continue;
             }
-            // `H5A__create` sets the datatype's version from the file's bound
-            // before the attribute is placed, so a dense record holds the same
-            // message the header would.
-            let bodies: Vec<Vec<u8>> = attributes
-                .iter()
-                .map(|a| self.encode_attribute(a))
-                .collect();
+            // `H5A__dense_insert` offers each attribute with no header open
+            // and stores a shared one by its shared-message heap ID
+            // (H5Adense.c:444-475).
+            let mut bodies = Vec::with_capacity(attributes.len());
+            for a in &attributes {
+                let (flags, body) = self.share_attribute(a, ShareOwner::Detached);
+                bodies.push(if flags & MSG_FLAG_SHARED != 0 {
+                    DenseAttributeBody::Shared(
+                        SharedMessagePointer::decode(&body, &self.ctx)?.heap_id,
+                    )
+                } else {
+                    DenseAttributeBody::Literal(body)
+                });
+            }
             let dense =
                 build_dense_attribute_bodies(&attributes, &bodies, &self.ctx, order, &mut |len| {
                     self.allocator.allocate(len, FreeSpaceClass::Metadata)
@@ -11450,6 +11459,21 @@ impl Hdf5Writer {
             self.dense_attributes.lock().insert(scope, dense.ainfo);
         }
         Ok(())
+    }
+
+    /// Whether `scope` keeps the dense storage an SWMR session published.
+    ///
+    /// `close` after `start_swmr` finalizes a second time: a set unchanged
+    /// since it was published keeps the heap its header names, and a changed
+    /// one gets a new heap, the published one left to the readers that may
+    /// hold it.
+    fn keeps_published_dense_attrs(&self, scope: AttrScope, attributes: &[AttributeEntry]) -> bool {
+        self.dense_attributes.lock().contains_key(&scope)
+            && self
+                .swmr_published_attrs
+                .lock()
+                .get(&scope)
+                .is_some_and(|published| published == attributes)
     }
 
     /// The object header format `scope`'s owner is written at, which is what
@@ -11649,19 +11673,17 @@ impl Hdf5Writer {
     /// this finalize writes would share, put them in their index's heap, and
     /// arm the substitution the header builders then apply.
     ///
-    /// The sole owner of the transition to `Resolve`. It runs last in the
-    /// content phase, after
-    /// [`prepare_dense_attributes`](Self::prepare_dense_attributes),
+    /// The sole owner of the transition to `Resolve`. It runs after
     /// [`prepare_link_storage`](Self::prepare_link_storage) and
     /// [`write_reference_values`](Self::write_reference_values), because a
     /// body is only counted once it is the body the file will hold: an
-    /// attribute that spilled into dense storage is not in a header to be
-    /// shared at all, and one holding an object reference says an object
-    /// header address that exists only after the allocation phase. Counting
-    /// either of them earlier would count a body no header ends up carrying,
-    /// and leave the header that carries the real one literal — which
-    /// [`check_header_size`] would then refuse, the block having been
-    /// reserved at a pointer's width.
+    /// attribute holding an object reference says an object header address
+    /// that exists only after the allocation phase. Counting it earlier would
+    /// count a body no header ends up carrying, and leave the header that
+    /// carries the real one literal — which [`check_header_size`] would then
+    /// refuse, the block having been reserved at a pointer's width. It runs
+    /// before [`prepare_dense_attributes`](Self::prepare_dense_attributes),
+    /// which stores the heap IDs this resolves.
     ///
     /// Once per file: a second finalize (a SWMR session's close) keeps the
     /// table the first one published rather than allocating a second one and
@@ -19757,13 +19779,14 @@ impl Hdf5Writer {
         // object reference among them is a header address; dense links and
         // symbol tables name header addresses; a reference dataset's elements
         // are header addresses. Nothing here is a fixup: each is written once,
-        // with the value the file keeps. The shared-message table comes last:
-        // it counts the bodies the headers will hold, and the three above are
-        // what settle them.
-        self.prepare_dense_attributes(&rewritten)?;
+        // with the value the file keeps. The shared-message table follows the
+        // links and references, whose addresses settle the bodies it counts,
+        // and precedes dense attribute storage, whose records hold its heap
+        // IDs.
         self.prepare_link_storage()?;
         self.write_reference_values()?;
         self.prepare_shared_messages(&rewritten)?;
+        self.prepare_dense_attributes(&rewritten)?;
         self.write_superblock_extension()?;
 
         // 4. Write every object header over the block phase 2 reserved for it.

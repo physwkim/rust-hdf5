@@ -857,6 +857,90 @@ fn the_record_census_matches_libhdf5_for_the_same_construction() {
     cleanup(&path);
 }
 
+/// `gen_sohm.c`'s dense-attribute construction under one index of `types`:
+/// two datasets, each given more attributes than a header holds compact.
+fn write_dense_attr_file(path: &PathBuf, types: u16) {
+    let file = H5File::options()
+        .libver(LibverBound::V18)
+        .shared_messages(&[(types, 0)], 50, 40)
+        .create(path)
+        .unwrap();
+    for name in ["x", "y"] {
+        let ds = file
+            .new_dataset::<i32>()
+            .shape([4usize])
+            .create(name)
+            .unwrap();
+        ds.write_raw(&[0i32, 1, 2, 3]).unwrap();
+        for i in 0..10i32 {
+            ds.new_attr::<i32>()
+                .shape([3usize])
+                .create(&format!("a{i}"))
+                .unwrap()
+                .write_array(&[i, 1, 2])
+                .unwrap();
+        }
+    }
+    file.close().unwrap();
+}
+
+/// Attributes past the compact limit move to dense storage still shared:
+/// `H5A__dense_insert` offers each one to the index with no header open and
+/// stores a heap ID into the shared-message heap in place of the message
+/// (H5Adense.c:437-474), after `H5A__create` has shared its datatype and
+/// dataspace. `sohm_dense_attr.h5` is libhdf5 writing the same construction.
+#[test]
+fn a_dense_attribute_set_shares_as_libhdf5_does() {
+    let path = unique_tmp("dense_attr");
+    write_dense_attr_file(&path, all_three());
+    assert_eq!(census(&path), census(&fixture("sohm_dense_attr.h5")));
+    libhdf5_reads_the_dense_file_as_its_twin(&path, "sohm_dense_attr.h5");
+    cleanup(&path);
+}
+
+/// An index that leaves attributes out still takes the datatype and
+/// dataspace of every dense attribute, whose own body stays in the object's
+/// dense heap holding the two pointers.
+#[test]
+fn a_dense_attribute_outside_the_index_shares_its_datatype_and_dataspace() {
+    let path = unique_tmp("dense_parts");
+    write_dense_attr_file(
+        &path,
+        type_flag(MSG_DATATYPE).unwrap() | type_flag(MSG_DATASPACE).unwrap(),
+    );
+    assert_eq!(census(&path), census(&fixture("sohm_dense_parts.h5")));
+    libhdf5_reads_the_dense_file_as_its_twin(&path, "sohm_dense_parts.h5");
+    cleanup(&path);
+}
+
+fn libhdf5_reads_the_dense_file_as_its_twin(path: &std::path::Path, twin: &str) {
+    let Some(py) = python() else { return };
+    let script = format!(
+        "import h5py\n\
+         f = h5py.File(r'{}', 'r')\n\
+         for name in ('x', 'y'):\n\
+         \x20   d = f[name]\n\
+         \x20   assert list(d[()]) == [0, 1, 2, 3], list(d[()])\n\
+         \x20   assert sorted(d.attrs) == sorted('a%d' % i for i in range(10)), sorted(d.attrs)\n\
+         \x20   for i in range(10):\n\
+         \x20       assert list(d.attrs['a%d' % i]) == [i, 1, 2], (name, i)\n",
+        path.display()
+    );
+    run(py, &["-c", &script], "h5py read-back of the dense file");
+    let h5diff = std::path::Path::new(py).parent().unwrap().join("h5diff");
+    if h5diff.exists() {
+        run(
+            &h5diff,
+            &[
+                "-c",
+                path.to_str().unwrap(),
+                fixture(twin).to_str().unwrap(),
+            ],
+            "h5diff against the libhdf5-written twin",
+        );
+    }
+}
+
 /// The other side of that rule: a datatype no predefined type matches is
 /// shared, because the libhdf5 program writing it would have had to build it
 /// with `H5Tcopy`/`H5Tset_size` and so hands `H5Dcreate2` a mutable type.

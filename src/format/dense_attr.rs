@@ -204,19 +204,52 @@ pub fn build_dense_attributes(
     order: CreationOrder,
     alloc: &mut dyn FnMut(u64) -> u64,
 ) -> FormatResult<DenseAttributeStorage> {
-    let bodies: Vec<Vec<u8>> = attrs.iter().map(|a| a.encode(ctx)).collect();
+    let bodies: Vec<DenseAttributeBody> = attrs
+        .iter()
+        .map(|a| DenseAttributeBody::Literal(a.encode(ctx)))
+        .collect();
     build_dense_attribute_bodies(attrs, &bodies, ctx, order, alloc)
+}
+
+/// Where a dense record finds its attribute's message.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum DenseAttributeBody {
+    /// In the object's own dense heap.
+    Literal(Vec<u8>),
+    /// In the file's shared-message heap, under this heap ID.
+    Shared([u8; FHEAP_ID_LEN]),
 }
 
 /// [`build_dense_attributes`] storing `bodies[i]` as `attrs[i]`'s message.
 pub(crate) fn build_dense_attribute_bodies(
     attrs: &[AttributeEntry],
-    bodies: &[Vec<u8>],
+    bodies: &[DenseAttributeBody],
     ctx: &FormatContext,
     order: CreationOrder,
     alloc: &mut dyn FnMut(u64) -> u64,
 ) -> FormatResult<DenseAttributeStorage> {
-    let heap = build_heap(&HeapParams::object_header(), ctx, bodies, alloc)?;
+    let literals: Vec<Vec<u8>> = bodies
+        .iter()
+        .filter_map(|b| match b {
+            DenseAttributeBody::Literal(body) => Some(body.clone()),
+            DenseAttributeBody::Shared(_) => None,
+        })
+        .collect();
+    let heap = build_heap(&HeapParams::object_header(), ctx, &literals, alloc)?;
+    let mut heap_ids = heap.ids.iter();
+    let stored: Vec<(&[u8], u8)> = bodies
+        .iter()
+        .map(|b| match b {
+            DenseAttributeBody::Literal(_) => (
+                heap_ids
+                    .next()
+                    .expect("one heap ID per literal body")
+                    .as_slice(),
+                0,
+            ),
+            DenseAttributeBody::Shared(id) => (id.as_slice(), MSG_FLAG_SHARED),
+        })
+        .collect();
 
     // `H5A__dense_btree2_name_compare` orders on the hash and breaks ties by
     // strcmp of the name pulled back out of the heap, so a bulk load has to
@@ -242,9 +275,8 @@ pub(crate) fn build_dense_attribute_bodies(
 
     let mut records = Vec::with_capacity(by_name.len() * NAME_RECORD_LEN);
     for &i in &by_name {
-        records.extend_from_slice(&heap.ids[i]);
-        // Nothing here is a shared (SOHM) message.
-        records.push(0);
+        records.extend_from_slice(stored[i].0);
+        records.push(stored[i].1);
         records.extend_from_slice(&corder(i).to_le_bytes());
         records.extend_from_slice(&name_hash(attrs[i].name()).to_le_bytes());
     }
@@ -268,8 +300,8 @@ pub(crate) fn build_dense_attribute_bodies(
         by_corder.sort_by_key(|&i| corder(i));
         let mut records = Vec::with_capacity(attrs.len() * CORDER_RECORD_LEN);
         for &i in &by_corder {
-            records.extend_from_slice(&heap.ids[i]);
-            records.push(0);
+            records.extend_from_slice(stored[i].0);
+            records.push(stored[i].1);
             records.extend_from_slice(&corder(i).to_le_bytes());
         }
         build_index(
