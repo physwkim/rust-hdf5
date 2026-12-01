@@ -24,9 +24,7 @@ use crate::format::messages::data_layout::DataLayoutMessage;
 use crate::format::messages::dataspace::DataspaceMessage;
 use crate::format::messages::datatype::{DatatypeMessage, OldReferenceKind, ReferenceEncoding};
 use crate::format::messages::external_file_list::ExternalFileListMessage;
-use crate::format::messages::fill_value::{
-    try_tiled_fill, FillValueMessage, ALLOC_TIME_LATE, FILL_TIME_IFSET,
-};
+use crate::format::messages::fill_value::{try_tiled_fill, DecodedFill, FillState};
 use crate::format::messages::filter::{self, FilterPipeline};
 use crate::format::messages::link::LinkMessage;
 use crate::format::messages::link::LinkTarget;
@@ -120,7 +118,7 @@ impl<'a> ChunkTarget<'a> {
 struct ChunkReadRequest<'a> {
     pipeline: Option<&'a FilterPipeline>,
     target: ChunkTarget<'a>,
-    fill_value: Option<&'a [u8]>,
+    fill: &'a FillState,
     /// The caller's destination fact ([`ReadDst`]) for the output buffer,
     /// which prices the per-run direct reads that land straight in it.
     /// Whole-chunk reads into a fresh image are unaffected.
@@ -279,7 +277,7 @@ pub(crate) struct DatasetMessages {
     pub(crate) dataspace: DataspaceMessage,
     pub(crate) layout: DataLayoutMessage,
     pub(crate) filter_pipeline: Option<FilterPipeline>,
-    pub(crate) fill: FillValueMessage,
+    pub(crate) fill: DecodedFill,
     pub(crate) external_file_list: Option<ExternalFileListMessage>,
     pub(crate) attributes: ObjectAttributes,
 }
@@ -301,28 +299,21 @@ pub struct DatasetReadInfo {
     pub filter_pipeline: Option<FilterPipeline>,
     /// Attributes attached to this dataset.
     pub attributes: ObjectAttributes,
-    /// User-defined fill value bytes (one element wide), decoded from the
-    /// fill-value message when `fill_defined == 2`. `None` => default
-    /// zero-fill. Applied to unallocated chunks and unwritten regions.
-    pub fill_value: Option<Vec<u8>>,
-    /// The fill-value message's own definedness byte
-    /// (`H5D_fill_value_t`/`H5Pfill_value_defined`): 0 = explicitly
-    /// undefined (no fill is ever performed), 1 = default (zero-fill, no
-    /// value stored), 2 = user-defined (`fill_value` carries the bytes). A
-    /// dataset with no fill-value message at all reads as 1, matching a
-    /// fresh dataset creation property list (`FillValueMessage::default`).
-    pub fill_defined: u8,
+    /// What unallocated chunks and unwritten regions read back as. A dataset
+    /// with no fill-value message at all reads as [`FillState::Default`],
+    /// matching a fresh dataset creation property list.
+    pub fill: FillState,
     /// The fill-value message's write-time byte (`H5D_fill_time_t`): 0 =
     /// `H5D_FILL_TIME_ALLOC`, 1 = `H5D_FILL_TIME_NEVER`, 2 =
     /// `H5D_FILL_TIME_IFSET`. A dataset with no fill-value message at all
     /// reads as 2, `H5D_CRT_FILL_TIME_DEF` — the same "no message" default
-    /// [`fill_defined`](Self::fill_defined) uses.
+    /// [`fill`](Self::fill) uses.
     pub fill_write_time: u8,
     /// The fill-value message's space-allocation-time byte
     /// (`H5D_alloc_time_t`): 1 = `H5D_ALLOC_TIME_EARLY`, 2 =
     /// `H5D_ALLOC_TIME_LATE`, 3 = `H5D_ALLOC_TIME_INCR`. A dataset with no
     /// fill-value message at all reads as `ALLOC_TIME_LATE`, matching
-    /// [`FillValueMessage::default`]'s "no message" convention.
+    /// [`DecodedFill::default`]'s "no message" convention.
     pub alloc_time: u8,
     /// External raw-data segments (H5O_EFL_ID). Non-empty only when this
     /// dataset's storage is an External Data Files list instead of a
@@ -2968,7 +2959,7 @@ fn place_chunk_jobs(
     let ChunkReadRequest {
         pipeline,
         target,
-        fill_value,
+        fill,
         dst,
     } = req;
     let rank = geo.dims.len();
@@ -2980,7 +2971,7 @@ fn place_chunk_jobs(
     // only the runs placement could not honour need filling afterwards.
     let prefilled = planned_coverage(&place, &jobs, coords) != output.len() as u64;
     if prefilled {
-        fill_tiled_into(output, fill_value);
+        fill_tiled_into(output, fill.element()?);
     }
     let mut skipped: Vec<(usize, usize)> = Vec::new();
 
@@ -3064,7 +3055,7 @@ fn place_chunk_jobs(
                 // run — the verdict `copy_chunk_runs` passes on a run reaching
                 // past a short image — so the whole stretch reverts to fill.
                 ChunkDecoded::InPlace { dst, len, bytes } if bytes < len => {
-                    fill_tiled_into(&mut output[dst..dst + len], fill_value)
+                    fill_tiled_into(&mut output[dst..dst + len], fill.element()?)
                 }
                 ChunkDecoded::InPlace { .. } => {}
             }
@@ -3072,7 +3063,7 @@ fn place_chunk_jobs(
     }
     if !prefilled {
         for (dst, len) in skipped {
-            fill_tiled_into(&mut output[dst..dst + len], fill_value);
+            fill_tiled_into(&mut output[dst..dst + len], fill.element()?);
         }
     }
     Ok(())
@@ -4147,14 +4138,9 @@ impl Hdf5Reader {
         let mut dataspace = None;
         let mut layout = None;
         let mut filter_pipeline = None;
-        let mut fill_value = None;
-        // No message at all is the library default: a fresh dataset
-        // creation property list starts fill_defined = 1
-        // (`FillValueMessage::default`), so a dataset that never got one
-        // written reads back exactly as if it had.
-        let mut fill_defined: u8 = 1;
-        let mut fill_write_time: u8 = FILL_TIME_IFSET;
-        let mut alloc_time: u8 = ALLOC_TIME_LATE;
+        // No message at all is the library default: a dataset that never got
+        // one written reads back exactly as if it had.
+        let mut fill = DecodedFill::default();
         // The first message that did not decode, kept verbatim: it is the
         // answer a caller gets when it asks for this dataset.
         let mut blocked: Option<String> = None;
@@ -4213,15 +4199,8 @@ impl Hdf5Reader {
                     }
                     Err(e) => block(format!("its filter pipeline message does not decode: {e}")),
                 },
-                MSG_FILL_VALUE => match FillValueMessage::decode(&msg.data) {
-                    Ok((fv, _)) => {
-                        fill_defined = fv.fill_defined;
-                        fill_write_time = fv.fill_write_time;
-                        alloc_time = fv.alloc_time;
-                        if fv.fill_defined == 2 {
-                            fill_value = fv.fill_value;
-                        }
-                    }
+                MSG_FILL_VALUE => match DecodedFill::decode(&msg.data) {
+                    Ok((fv, _)) => fill = fv,
                     Err(e) => block(format!("its fill value message does not decode: {e}")),
                 },
                 MSG_EXTERNAL_FILE_LIST => {
@@ -4269,12 +4248,7 @@ impl Hdf5Reader {
                     dataspace: ds,
                     layout: dl,
                     filter_pipeline,
-                    fill: FillValueMessage {
-                        alloc_time,
-                        fill_write_time,
-                        fill_defined,
-                        fill_value,
-                    },
+                    fill,
                     external_file_list,
                     attributes,
                 };
@@ -4342,12 +4316,7 @@ impl Hdf5Reader {
             layout,
             filter_pipeline: filter_pipeline.filter(|p| !p.filters.is_empty()),
             attributes,
-            fill_value: if fill.fill_defined == 2 {
-                fill.fill_value
-            } else {
-                None
-            },
-            fill_defined: fill.fill_defined,
+            fill: fill.state,
             fill_write_time: fill.fill_write_time,
             alloc_time: fill.alloc_time,
             external_files,
@@ -5898,7 +5867,7 @@ impl Hdf5Reader {
 
         let layout = &info.layout;
         let pipeline = &info.filter_pipeline;
-        let fill_value = &info.fill_value;
+        let fill = &info.fill;
         let external_files = &info.external_files;
 
         match layout {
@@ -5909,7 +5878,7 @@ impl Hdf5Reader {
             DataLayoutMessage::Contiguous { address, .. } => {
                 if *address == UNDEF_ADDR {
                     // Never-written contiguous data reads back as the fill value.
-                    fill_tiled_into(out, fill_value.as_deref());
+                    fill_tiled_into(out, fill.element()?);
                 } else {
                     self.read_contiguous_run(
                         &info.name,
@@ -5925,7 +5894,7 @@ impl Hdf5Reader {
                 let n = out.len().min(data.len());
                 out[..n].copy_from_slice(&data[..n]);
                 if n < out.len() {
-                    fill_tiled_into(&mut out[n..], fill_value.as_deref());
+                    fill_tiled_into(&mut out[n..], fill.element()?);
                 }
             }
             DataLayoutMessage::ChunkedV3 { .. } | DataLayoutMessage::ChunkedV4 { .. } => {
@@ -5936,7 +5905,7 @@ impl Hdf5Reader {
                     ChunkReadRequest {
                         pipeline: pipeline.as_ref(),
                         target: ChunkTarget::Full,
-                        fill_value: fill_value.as_deref(),
+                        fill,
                         dst,
                     },
                     out,
@@ -6466,9 +6435,9 @@ impl Hdf5Reader {
         let dims = view.dims(info);
         let datatype = &info.datatype;
         let element_size = datatype.element_size() as u64;
-        let fill_value = info.fill_value.as_deref();
+        let fill = &info.fill;
         let Some(list) = &info.virtual_mappings else {
-            fill_tiled_into(out, fill_value);
+            fill_tiled_into(out, fill.element()?);
             return Ok(());
         };
         // Every unlimited mapping is replaced by the concrete one its
@@ -6565,7 +6534,7 @@ impl Hdf5Reader {
         for (to, len) in covered.into_iter().chain([(total, 0)]) {
             if to > at {
                 let bytes = (at * element_size) as usize..(to * element_size) as usize;
-                fill_tiled_into(&mut out[bytes], fill_value);
+                fill_tiled_into(&mut out[bytes], fill.element()?);
             }
             at = at.max(to + len);
         }
@@ -7060,7 +7029,7 @@ impl Hdf5Reader {
         let info = &self.datasets[pos];
         let dims = view.dims(info);
         let element_size = info.datatype.element_size() as u64;
-        let fill_value = info.fill_value.as_deref();
+        let fill = &info.fill;
         let external_files = &info.external_files;
         let ndims = dims.len();
 
@@ -7097,7 +7066,7 @@ impl Hdf5Reader {
             DataLayoutMessage::Contiguous { address, .. } => {
                 if *address == UNDEF_ADDR {
                     // Never-written: the selection reads back as the fill value.
-                    fill_tiled_into(out, fill_value);
+                    fill_tiled_into(out, fill.element()?);
                 } else {
                     // Read each maximal contiguous run straight into `out`.
                     // Trailing full-selected dimensions coalesce, so a slice
@@ -7151,7 +7120,7 @@ impl Hdf5Reader {
                     ChunkReadRequest {
                         pipeline: info.filter_pipeline.as_ref(),
                         target: ChunkTarget::Slice { starts, counts },
-                        fill_value,
+                        fill,
                         dst,
                     },
                     out,
@@ -8174,7 +8143,7 @@ mod tests {
                 ChunkReadRequest {
                     pipeline: None,
                     target: ChunkTarget::Full,
-                    fill_value: Some(&FILL),
+                    fill: &FillState::User(FILL.to_vec()),
                     dst: ReadDst::Fresh,
                 },
                 &geo,
@@ -8278,7 +8247,7 @@ mod tests {
                     ChunkReadRequest {
                         pipeline: None,
                         target: ChunkTarget::Full,
-                        fill_value: Some(&FILL),
+                        fill: &FillState::User(FILL.to_vec()),
                         dst: ReadDst::Fresh,
                     },
                     &geo,

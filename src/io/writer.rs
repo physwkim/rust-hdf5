@@ -42,7 +42,7 @@ use crate::format::messages::dataspace::{DataspaceClass, DataspaceMessage};
 use crate::format::messages::datatype::{ByteOrder, DatatypeMessage, ReferenceKind};
 use crate::format::messages::external_file_list::{ExternalFileListMessage, UNLIMITED};
 use crate::format::messages::fill_value::{
-    FillValueMessage, FILL_TIME_ALLOC, FILL_TIME_IFSET, FILL_TIME_NEVER,
+    DecodedFill, FillValueMessage, FILL_TIME_ALLOC, FILL_TIME_IFSET, FILL_TIME_NEVER,
 };
 use crate::format::messages::filter::{self, FilterPipeline};
 use crate::format::messages::group_info::GroupInfoMessage;
@@ -17985,7 +17985,7 @@ impl Hdf5Writer {
         let (layout, _) =
             DataLayoutMessage::decode(&m.layout_message().encode(&self.ctx), &self.ctx)
                 .map_err(|e| own("data layout", e))?;
-        let (fill, _) = FillValueMessage::decode(&m.fill_value_message().encode_for(format))
+        let (fill, _) = DecodedFill::decode(&m.fill_value_message().encode_for(format))
             .map_err(|e| own("fill value", e))?;
         let filter_pipeline = match m.filter_pipeline.as_ref() {
             Some(p) if !p.filters.is_empty() => Some(

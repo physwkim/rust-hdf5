@@ -10,6 +10,7 @@ use crate::attribute::AttrBuilder;
 use crate::error::{Hdf5Error, Result};
 use crate::file::{borrow_inner, clone_inner, same_inner, H5FileInner, SharedInner};
 use crate::format::messages::datatype::{ByteOrder, DatatypeMessage};
+use crate::format::messages::fill_value::{negative_size, FillState};
 use crate::format::messages::filter::Filter;
 use crate::format::messages::virtual_mapping::VirtualMapping;
 use crate::format::reference::{Reference, ReferenceTarget};
@@ -2233,13 +2234,15 @@ impl H5Dataset {
     ///
     /// # Errors
     ///
-    /// Returns an error if the dataset can no longer be found.
+    /// Returns an error if the dataset can no longer be found, or if its
+    /// fill-value message gives the value a negative size.
     pub fn fill_value(&self) -> Result<FillValue> {
-        self.read_info(|info| match info.fill_defined {
-            0 => FillValue::Undefined,
-            2 => FillValue::UserDefined(info.fill_value.clone().unwrap_or_default()),
-            _ => FillValue::Default,
-        })
+        self.read_info(|info| match &info.fill {
+            FillState::Undefined => Ok(FillValue::Undefined),
+            FillState::Default => Ok(FillValue::Default),
+            FillState::User(value) => Ok(FillValue::UserDefined(value.clone())),
+            FillState::Invalid(size) => Err(negative_size(*size).into()),
+        })?
     }
 
     /// Return when this dataset's fill value is written into allocated
