@@ -2574,6 +2574,17 @@ pub struct SymbolicLink {
     pub creation_seq: u64,
 }
 
+impl SymbolicLink {
+    fn message(&self) -> LinkMessage {
+        LinkMessage {
+            name: self.name.clone(),
+            target: self.target.clone(),
+            creation_order: None,
+            cset: CharacterSet::for_name(&self.name),
+        }
+    }
+}
+
 /// A committed (named) datatype: an object header holding one datatype
 /// message and nothing else, reached by a link like any other object.
 ///
@@ -4345,10 +4356,12 @@ fn encode_refcount(refcount: u32) -> Vec<u8> {
 /// (H5Fsuper.c:1135) — a group the session adds is made as the session's
 /// bound says while the groups already there stay symbol tables.
 struct SymbolTables {
-    /// The scopes the reopen found a Symbol Table message on. Fixed for the
-    /// session: a group already in that storage stays in it, whatever bound
-    /// the objects added beside it are written at.
-    found: HashSet<LinkScope>,
+    /// The scopes whose links are in a symbol table now. A scope enters only
+    /// when its group is made or found in one, and leaves for good when
+    /// [`Hdf5Writer::link_inserted`] sees a link no entry can hold: libhdf5
+    /// converts then and never back, so the form a group is written in
+    /// depends on the links it ever held, not on the ones left at close.
+    held: Slot<HashSet<LinkScope>>,
     /// The symbol-table storage each group's header already names, by the
     /// scope whose rewrite supersedes it.
     ///
@@ -4365,11 +4378,14 @@ struct SymbolTables {
 }
 
 impl SymbolTables {
-    /// What a file being created starts from: no group found in a symbol table
-    /// because none was read, and nothing on disk to free.
-    fn none_found(epoch: &Epoch) -> Self {
+    /// What a file being created starts from: at most the root group, and
+    /// nothing on disk to free.
+    fn created(root_held: bool, epoch: &Epoch) -> Self {
         Self {
-            found: HashSet::new(),
+            held: Slot::new(
+                root_held.then_some(LinkScope::Root).into_iter().collect(),
+                epoch,
+            ),
             superseded: Slot::new(HashMap::new(), epoch),
             written: Slot::new(HashMap::new(), epoch),
         }
@@ -5976,7 +5992,7 @@ impl Hdf5Writer {
             pending_heap_references: Slot::new(Vec::new(), &epoch),
             attribute_references: Slot::new(Vec::new(), &epoch),
             legacy,
-            symbol_tables: SymbolTables::none_found(&epoch),
+            symbol_tables: SymbolTables::created(classic && !track_order, &epoch),
             // A created file has no extension to carry and no ranks but the
             // library defaults: `H5Pset_sym_k`/`H5Pset_istore_k` have no
             // equivalent on this writer's creation path.
@@ -6158,34 +6174,25 @@ impl Hdf5Writer {
     ///
     /// A group the reopen found in a symbol table is not being created, and
     /// `H5G_obj_insert` never moves an existing group to the new format for
-    /// the bound's sake. So [`SymbolTables::found`] answers for it whatever
-    /// generation the rest of this session writes at.
+    /// the bound's sake, nor one already in it back. So what the reopen found
+    /// answers for it whatever generation the rest of this session writes at.
     ///
-    /// The content of the group is the third axis. A symbol table entry has
-    /// three cache types and no room for a fourth, so an external or
-    /// user-defined link cannot go in one; libhdf5 answers by converting that
-    /// one group to link messages the moment such a link is inserted, leaving
-    /// the superblock version, the object header version and every other group
-    /// in the file alone. This writer builds each group's storage once at
-    /// finalize rather than link by link, so the same rule reads as a question
-    /// about the finished set.
-    fn uses_symbol_table(&self, scope: LinkScope, links: CreationOrder) -> bool {
-        (self.legacy.is_some() || self.symbol_tables.found.contains(&scope))
-            && !links.is_tracked()
-            && self.links_fit_symbol_table(scope, links)
+    /// The content of the group is the third axis, and the one thing that
+    /// moves a group after it is made: see [`Self::link_inserted`].
+    fn uses_symbol_table(&self, scope: LinkScope) -> bool {
+        self.symbol_tables.held.lock().contains(&scope)
     }
 
-    /// Whether every link `scope` holds is one a symbol table entry can
-    /// express — `H5G_obj_insert`'s `obj_lnk->cset != H5T_CSET_ASCII ||
-    /// obj_lnk->type > H5L_TYPE_BUILTIN_MAX` test (H5Gobj.c:514), asked of the
-    /// whole set.
-    ///
-    /// A link a reopen carried through verbatim counts too, by its decoded
-    /// form: the entry would have to be built from that.
-    fn links_fit_symbol_table(&self, scope: LinkScope, order: CreationOrder) -> bool {
-        self.group_links(scope, order)
-            .iter()
-            .all(|l| l.link.fits_symbol_table())
+    /// `H5G_obj_insert`'s one conversion (H5Gobj.c:512): a symbol table entry
+    /// has no room for a character set or a link class past soft, so a link
+    /// that needs either moves its group to link messages, for good.
+    fn link_inserted(&self, parent: Option<usize>, link: &LinkMessage) {
+        if !link.fits_symbol_table() {
+            self.symbol_tables
+                .held
+                .lock()
+                .remove(&parent.map_or(LinkScope::Root, LinkScope::Group));
+        }
     }
 
     /// The header format of the registered dataset at `index`.
@@ -6541,7 +6548,7 @@ impl Hdf5Writer {
             reg.push(Shared::new(DatasetCell::new(info, &self.epoch)));
             idx
         };
-        self.register_name(&name, NameHit::Dataset(idx));
+        self.register_name(create.parent, &name, NameHit::Dataset(idx));
         // The spine guard is dropped before the group slot is taken: the lock
         // order is spine -> slot and never the reverse.
         if let Some(pidx) = create.parent {
@@ -6553,6 +6560,8 @@ impl Hdf5Writer {
     /// Push a freshly-built group into the registry and return its index.
     pub(crate) fn push_group(&self, info: GroupInfo) -> usize {
         let name = info.name.trim_start_matches('/').to_string();
+        let parent = info.parent;
+        let symbol_table = self.legacy.is_some() && !info.track_order.links.is_tracked();
         let idx = {
             let mut reg = self.groups.lock();
             let idx = reg.len();
@@ -6563,7 +6572,10 @@ impl Hdf5Writer {
             )));
             idx
         };
-        self.register_name(&name, NameHit::Group(idx));
+        if symbol_table {
+            self.symbol_tables.held.lock().insert(LinkScope::Group(idx));
+        }
+        self.register_name(parent, &name, NameHit::Group(idx));
         idx
     }
 
@@ -7600,7 +7612,7 @@ impl Hdf5Writer {
                 .map(|&g| (AttrScope::Group(g), c))
         }));
         let symbol_tables = SymbolTables {
-            found: stabs.keys().copied().collect(),
+            held: Slot::new(stabs.keys().copied().collect(), &epoch),
             superseded: Slot::new(stabs, &epoch),
             written: Slot::new(HashMap::new(), &epoch),
         };
@@ -8073,9 +8085,23 @@ impl Hdf5Writer {
         })
     }
 
-    /// Record that `hit` now holds `name` — the one way a new name enters the
-    /// index, called from every push that gives a registry entry a name.
-    fn register_name(&self, name: &str, hit: NameHit) {
+    /// Record that `hit` now holds `name`, a link in group `parent` — the one
+    /// way a new name enters the index, called from every push that gives a
+    /// registry entry a name.
+    fn register_name(&self, parent: Option<usize>, name: &str, hit: NameHit) {
+        let leaf = name.rsplit('/').next().unwrap_or(name);
+        let symbolic = match hit {
+            NameHit::SymbolicLink(slot) => self
+                .symbolic_links
+                .lock()
+                .get(slot)
+                .map(SymbolicLink::message),
+            _ => None,
+        };
+        self.link_inserted(
+            parent,
+            &symbolic.unwrap_or_else(|| LinkMessage::hard(leaf, UNDEF_ADDR)),
+        );
         self.name_index.lock().insert(name, hit);
         self.names.bump();
     }
@@ -8461,7 +8487,7 @@ impl Hdf5Writer {
             self.grp(pi).lock().child_datasets.push(idx);
         }
         self.ds(idx).lock().name = new_name.clone();
-        self.register_name(&new_name, NameHit::Dataset(idx));
+        self.register_name(link.parent, &new_name, NameHit::Dataset(idx));
     }
 
     /// The group counterpart of
@@ -9073,6 +9099,9 @@ impl Hdf5Writer {
             g.lock().child_datasets.retain(|&d| d != ds_index);
         }
         groups[group_idx].lock().child_datasets.push(ds_index);
+        let name = self.ds(ds_index).lock().name.clone();
+        let leaf = name.rsplit('/').next().unwrap_or(&name);
+        self.link_inserted(Some(group_idx), &LinkMessage::hard(leaf, UNDEF_ADDR));
         Ok(())
     }
 
@@ -9130,6 +9159,7 @@ impl Hdf5Writer {
             creation_seq: self.take_creation_seq(),
         });
         self.register_name(
+            parent,
             &self.link_full_path(parent, link_name),
             NameHit::HardLink(slot),
         );
@@ -9264,6 +9294,7 @@ impl Hdf5Writer {
             creation_seq: self.take_creation_seq(),
         });
         self.register_name(
+            parent,
             &self.link_full_path(parent, link_name),
             NameHit::SymbolicLink(slot),
         );
@@ -9328,7 +9359,7 @@ impl Hdf5Writer {
             reg.push(entry);
             idx
         };
-        self.register_name(&name, NameHit::Datatype(idx));
+        self.register_name(create.parent, &name, NameHit::Datatype(idx));
         Ok(idx)
     }
 
@@ -10591,12 +10622,7 @@ impl Hdf5Writer {
             }
             links.push(Member::new(
                 link.creation_seq,
-                LinkMessage {
-                    name: link.name.clone(),
-                    target: link.target.clone(),
-                    creation_order: None,
-                    cset: CharacterSet::for_name(&link.name),
-                },
+                link.message(),
                 MemberKind::Other,
             ));
         }
@@ -10970,7 +10996,7 @@ impl Hdf5Writer {
         // Group Info are version-1.8 messages and have no business in a
         // version-1 header — `H5G__stab_valid` reads the Symbol Table message
         // and nothing else.
-        if self.uses_symbol_table(scope, order) {
+        if self.uses_symbol_table(scope) {
             // Sizing runs before the tables are laid out; the message is the
             // same two addresses wide either way, so the placeholder reserves
             // exactly what the real one needs. Same two-pass rule the child
@@ -11073,7 +11099,7 @@ impl Hdf5Writer {
             // A symbol-table group is `prepare_symbol_tables`' business; it
             // has no Link Info message to hold a fractal heap address, and it
             // never had dense storage to release.
-            if deleted || self.uses_symbol_table(LinkScope::Group(gi), order) {
+            if deleted || self.uses_symbol_table(LinkScope::Group(gi)) {
                 continue;
             }
             self.release_superseded_dense_links(LinkScope::Group(gi))?;
@@ -11083,7 +11109,7 @@ impl Hdf5Writer {
             }
         }
         let root_order = self.root_track_order.links;
-        if !self.uses_symbol_table(LinkScope::Root, root_order) {
+        if !self.uses_symbol_table(LinkScope::Root) {
             self.release_superseded_dense_links(LinkScope::Root)?;
             let root_links = self.group_links(LinkScope::Root, root_order);
             if self.links_need_dense(LinkScope::Root, &root_links) {
@@ -11165,7 +11191,7 @@ impl Hdf5Writer {
                 let g = grp.lock();
                 (g.deleted, g.track_order.links, g.parent)
             };
-            if deleted || !self.uses_symbol_table(LinkScope::Group(gi), order) {
+            if deleted || !self.uses_symbol_table(LinkScope::Group(gi)) {
                 continue;
             }
             let mut depth = 1usize;
@@ -11177,7 +11203,7 @@ impl Hdf5Writer {
         }
         scopes.sort_by_key(|&(depth, ..)| std::cmp::Reverse(depth));
         let root_order = self.root_track_order.links;
-        if self.uses_symbol_table(LinkScope::Root, root_order) {
+        if self.uses_symbol_table(LinkScope::Root) {
             scopes.push((0, LinkScope::Root, root_order));
         }
 
@@ -19231,7 +19257,7 @@ impl Hdf5Writer {
         scope: LinkScope,
         order: CreationOrder,
     ) -> (LinkStorage, CreationOrder) {
-        if self.uses_symbol_table(scope, order) {
+        if self.uses_symbol_table(scope) {
             return (LinkStorage::SymbolTable, CreationOrder::Untracked);
         }
         let storage = if self.links_need_dense(scope, &self.group_links(scope, order)) {

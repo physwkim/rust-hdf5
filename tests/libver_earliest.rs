@@ -36,7 +36,7 @@ use rust_hdf5::format::object_header::ObjectHeader;
 use rust_hdf5::format::superblock::{SuperblockV0V1, SuperblockV2V3};
 use rust_hdf5::format::symbol_table::SymbolTableNode;
 use rust_hdf5::format::FormatContext;
-use rust_hdf5::{FillValue, H5File, LibverBound};
+use rust_hdf5::{FillValue, H5File, LibverBound, LinkStorage};
 
 /// Interpreters tried in order when `RUST_HDF5_TEST_PYTHON` is unset,
 /// matching `legacy_append`. `h5dump` and `h5clear` are taken from the same
@@ -509,6 +509,76 @@ fn a_group_holding_a_non_ascii_name_converts_to_link_messages() {
     assert_eq!(names, ["ascii_only", "plain", "그룹", "데이터"]);
     drop(reopened);
     let _ = std::fs::remove_file(&path);
+}
+
+/// `H5G_obj_insert` converts a group out of its symbol table and has no path
+/// back: deleting the link that forced the conversion leaves the group in
+/// link messages, whether the conversion happened in this session or the
+/// group was already converted when the file was reopened.
+#[test]
+fn a_converted_group_stays_in_link_messages_after_the_link_is_deleted() {
+    let path = tmp("converted_stays");
+    let file = earliest(&path);
+    let g = file.create_group("g").unwrap();
+    for name in ["x", "é"] {
+        g.new_dataset::<i32>().shape([1]).create(name).unwrap();
+    }
+    file.close().unwrap();
+    let reopened = path.with_extension("reopened.h5");
+    std::fs::copy(&path, &reopened).unwrap();
+
+    let file = H5File::open_rw(&path).unwrap();
+    file.create_group("h")
+        .unwrap()
+        .new_dataset::<i32>()
+        .shape([1])
+        .create("é")
+        .unwrap();
+    for name in ["g/é", "h/é"] {
+        file.delete_dataset(name).unwrap();
+    }
+    file.close().unwrap();
+    let file = H5File::open_rw(&reopened).unwrap();
+    file.delete_dataset("g/é").unwrap();
+    file.close().unwrap();
+
+    for (p, converted) in [(&path, &["g", "h"][..]), (&reopened, &["g"][..])] {
+        let file = H5File::open(p).unwrap();
+        assert_eq!(
+            file.root_group().link_storage().unwrap(),
+            LinkStorage::SymbolTable
+        );
+        for name in converted {
+            let group = file.root_group().group(name).unwrap();
+            assert_eq!(
+                group.link_storage().unwrap(),
+                LinkStorage::Compact,
+                "{name}"
+            );
+            assert_eq!(
+                group.link_names().unwrap(),
+                ["x"][..(*name == "g") as usize]
+            );
+        }
+        drop(file);
+        if let Some(py) = python() {
+            read_with_h5py(
+                py,
+                p,
+                &format!(
+                    "STAB = 1 << 0x11\n\
+                     def stab(p):\n\
+                     \x20   return bool(h5py.h5o.get_info(f[p].id).hdr.mesg.present & STAB)\n\
+                     assert stab('/')\n\
+                     for g in {converted:?}:\n\
+                     \x20   assert not stab(g), g\n\
+                     assert list(f['g']) == ['x']\n"
+                ),
+            );
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&reopened);
 }
 
 /// A chunked dataset at this bound is indexed by the version-1 B-tree, the
