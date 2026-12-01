@@ -134,6 +134,26 @@ impl ObjectTimes {
     }
 }
 
+/// The attribute storage phase change `H5Pset_attr_phase_change` sets: an
+/// object goes dense when an attribute arrives at `max_compact` attributes,
+/// and back to compact when a removal leaves fewer than `min_dense`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttrPhaseChange {
+    /// `oh->max_compact`.
+    pub max_compact: u16,
+    /// `oh->min_dense`.
+    pub min_dense: u16,
+}
+
+impl AttrPhaseChange {
+    /// `H5O_CRT_ATTR_MAX_COMPACT_DEF` and `H5O_CRT_ATTR_MIN_DENSE_DEF`, what
+    /// a header without bit 4 uses.
+    pub const DEFAULT: Self = Self {
+        max_compact: 8,
+        min_dense: 6,
+    };
+}
+
 /// Which message a version-1 header keeps its one time in.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum MtimeForm {
@@ -189,13 +209,14 @@ pub struct ChunkPlan {
 /// Object Header v2.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectHeader {
-    /// Header flags byte: the optional prefix fields (attribute thresholds)
-    /// and the attribute creation-order policy.
+    /// Header flags byte: the attribute creation-order policy.
     ///
-    /// Two groups of bits are *not* held here, because each describes the
+    /// Three groups of bits are *not* held here, because each describes the
     /// image rather than the header. Bit 5 (`H5O_HDR_STORE_TIMES`) is derived
     /// from [`times`](Self::times) at encode and stripped at decode, so the
-    /// flag and the four values it announces cannot disagree. Bits 0-1, the
+    /// flag and the four values it announces cannot disagree; bit 4
+    /// (`H5O_HDR_ATTR_STORE_PHASE_CHANGE`) is the same for
+    /// [`attr_phase_change`](Self::attr_phase_change). Bits 0-1, the
     /// chunk-0 size field width, are chosen at encode for the size chunk 0
     /// turns out to have — the narrowest field that expresses it, as
     /// `H5O_apply_ohdr` picks it (H5Oint.c:459-464) — and stripped at decode
@@ -203,6 +224,9 @@ pub struct ObjectHeader {
     pub flags: u8,
     /// The stored times, when this object tracks them.
     pub times: Option<ObjectTimes>,
+    /// The attribute phase change the prefix stores; `None` is
+    /// [`AttrPhaseChange::DEFAULT`].
+    pub attr_phase_change: Option<AttrPhaseChange>,
     /// The ordered list of header messages.
     pub messages: Vec<ObjectHeaderMessage>,
 }
@@ -214,6 +238,7 @@ impl ObjectHeader {
         Self {
             flags: 0,
             times: None,
+            attr_phase_change: None,
             messages: Vec::new(),
         }
     }
@@ -318,16 +343,20 @@ impl ObjectHeader {
     }
 
     /// The flags byte as it reaches the file: everything [`flags`](Self::flags)
-    /// holds, with `H5O_HDR_STORE_TIMES` taken from
-    /// [`times`](Self::times) — the one place the two are joined, so a header
-    /// can neither claim times it does not have nor carry times it does not
-    /// declare.
+    /// holds, with `H5O_HDR_STORE_TIMES` taken from [`times`](Self::times)
+    /// and `H5O_HDR_ATTR_STORE_PHASE_CHANGE` from
+    /// [`attr_phase_change`](Self::attr_phase_change) — the one place they are
+    /// joined, so a header can neither claim prefix fields it does not have
+    /// nor carry ones it does not declare.
     fn encoded_flags(&self, flags: u8) -> u8 {
-        let base = flags & !FLAG_STORE_TIMESTAMPS;
-        match self.times {
-            Some(_) => base | FLAG_STORE_TIMESTAMPS,
-            None => base,
+        let mut base = flags & !(FLAG_STORE_TIMESTAMPS | FLAG_NON_DEFAULT_ATTR_THRESHOLDS);
+        if self.times.is_some() {
+            base |= FLAG_STORE_TIMESTAMPS;
         }
+        if self.attr_phase_change.is_some() {
+            base |= FLAG_NON_DEFAULT_ATTR_THRESHOLDS;
+        }
+        base
     }
 
     /// The flags chunk 0 is encoded under when its message area is `area`
@@ -381,7 +410,7 @@ impl ObjectHeader {
         if self.times.is_some() {
             size += 16; // 4 x u32
         }
-        if flags & FLAG_NON_DEFAULT_ATTR_THRESHOLDS != 0 {
+        if self.attr_phase_change.is_some() {
             size += 4; // max_compact(u16) + min_dense(u16)
         }
         size + Self::size_field_width(flags)
@@ -488,11 +517,9 @@ impl ObjectHeader {
             }
         }
 
-        // Optional attr storage thresholds (bit 4) -- write defaults if enabled
-        if flags & FLAG_NON_DEFAULT_ATTR_THRESHOLDS != 0 {
-            // max_compact = 8, min_dense = 6 (HDF5 defaults)
-            buf.extend_from_slice(&8u16.to_le_bytes());
-            buf.extend_from_slice(&6u16.to_le_bytes());
+        if let Some(p) = self.attr_phase_change {
+            buf.extend_from_slice(&p.max_compact.to_le_bytes());
+            buf.extend_from_slice(&p.min_dense.to_le_bytes());
         }
 
         let csb = Self::size_field_width(flags);
@@ -772,10 +799,11 @@ impl ObjectHeader {
             return Err(FormatError::InvalidVersion(version));
         }
 
-        // Bit 5 is stripped here and carried by `times` instead, and bits 0-1
-        // are stripped and carried by the image's own width, so neither can
+        // Bits 4 and 5 are stripped here and carried by the fields they
+        // announce, and bits 0-1 by the image's own width, so none can
         // disagree with what it describes — see [`ObjectHeader::flags`].
-        let flags = buf[5] & !(FLAG_STORE_TIMESTAMPS | FLAG_SIZE_MASK);
+        let flags =
+            buf[5] & !(FLAG_STORE_TIMESTAMPS | FLAG_NON_DEFAULT_ATTR_THRESHOLDS | FLAG_SIZE_MASK);
         let mut pos: usize = 6;
 
         // Optional timestamps (bit 5)
@@ -801,17 +829,30 @@ impl ObjectHeader {
             None
         };
 
-        // Optional attr storage thresholds (bit 4)
-        if flags & FLAG_NON_DEFAULT_ATTR_THRESHOLDS != 0 {
+        let attr_phase_change = if buf[5] & FLAG_NON_DEFAULT_ATTR_THRESHOLDS != 0 {
             if buf.len() < pos + 4 {
                 return Err(FormatError::BufferTooShort {
                     needed: pos + 4,
                     available: buf.len(),
                 });
             }
-            // Skip thresholds for now
+            let p = AttrPhaseChange {
+                max_compact: u16::from_le_bytes([buf[pos], buf[pos + 1]]),
+                min_dense: u16::from_le_bytes([buf[pos + 2], buf[pos + 3]]),
+            };
             pos += 4;
-        }
+            // H5O__prefix_deserialize (H5Ocache.c:1055).
+            if p.max_compact < p.min_dense {
+                return Err(FormatError::InvalidData(format!(
+                    "bad object header attribute phase change values: max_compact {} \
+                     is below min_dense {}",
+                    p.max_compact, p.min_dense
+                )));
+            }
+            Some(p)
+        } else {
+            None
+        };
 
         // Chunk0 data size
         let chunk0_size_bytes = Self::size_field_width(buf[5]);
@@ -911,6 +952,7 @@ impl ObjectHeader {
             ObjectHeader {
                 flags,
                 times,
+                attr_phase_change,
                 messages,
             },
             total_consumed,
@@ -977,6 +1019,13 @@ impl ObjectHeader {
                 "a version-1 object header cannot store access/modification/change/birth \
                  times: they are version-2 prefix fields, and version 1 carries only a \
                  modification time, as an H5O_MTIME_NEW message"
+                    .into(),
+            ));
+        }
+        if self.attr_phase_change.is_some() {
+            return Err(FormatError::InvalidData(
+                "a version-1 object header cannot store attribute phase change values: \
+                 they are a version-2 prefix field"
                     .into(),
             ));
         }
@@ -1220,6 +1269,7 @@ impl ObjectHeader {
                 // A v1 header keeps its modification time in a message
                 // (`H5O_MSG_MTIME`), never in the prefix.
                 times: None,
+                attr_phase_change: None,
                 messages,
             },
             total_consumed,
@@ -1520,6 +1570,7 @@ mod tests {
         let mut hdr = ObjectHeader {
             flags: 0x02 | FLAG_ATTR_CREATION_ORDER_TRACKED,
             times: None,
+            attr_phase_change: None,
             messages: Vec::new(),
         };
         hdr.add_message(0x01, 0x00, vec![0xFF; 8]);
@@ -1619,6 +1670,50 @@ mod tests {
         assert_eq!(unpadded(decoded), hdr);
     }
 
+    #[test]
+    fn attribute_phase_change_round_trips_and_sets_the_flag() {
+        let mut hdr = ObjectHeader::new();
+        hdr.flags |= FLAG_NON_DEFAULT_ATTR_THRESHOLDS;
+        hdr.add_message(0x01, 0x00, vec![1, 2, 3]);
+        let without = hdr.encode().unwrap();
+        assert_eq!(without[5] & FLAG_NON_DEFAULT_ATTR_THRESHOLDS, 0);
+
+        hdr.attr_phase_change = Some(AttrPhaseChange {
+            max_compact: 20,
+            min_dense: 10,
+        });
+        let with = hdr.encode().unwrap();
+        assert_eq!(with.len(), without.len() + 4);
+        assert_eq!(
+            with[5] & FLAG_NON_DEFAULT_ATTR_THRESHOLDS,
+            FLAG_NON_DEFAULT_ATTR_THRESHOLDS
+        );
+        assert_eq!(&with[6..10], &[20, 0, 10, 0]);
+
+        let (decoded, consumed) = ObjectHeader::decode(&with).expect("decode failed");
+        assert_eq!(consumed, with.len());
+        assert_eq!(decoded.attr_phase_change, hdr.attr_phase_change);
+        assert_eq!(decoded.flags & FLAG_NON_DEFAULT_ATTR_THRESHOLDS, 0);
+        assert!(matches!(
+            decoded.encode_v1(1).unwrap_err(),
+            FormatError::InvalidData(_)
+        ));
+    }
+
+    #[test]
+    fn a_max_compact_below_min_dense_does_not_decode() {
+        let mut hdr = ObjectHeader::new();
+        hdr.attr_phase_change = Some(AttrPhaseChange {
+            max_compact: 3,
+            min_dense: 4,
+        });
+        hdr.add_message(0x01, 0x00, vec![1, 2, 3]);
+        assert!(matches!(
+            ObjectHeader::decode(&hdr.encode().unwrap()).unwrap_err(),
+            FormatError::InvalidData(_)
+        ));
+    }
+
     /// The flag cannot be set without the times behind it: bit 5 poked into
     /// `flags` by hand is dropped at encode rather than announcing sixteen
     /// bytes that are not there — the shape that made a rewrite emit zero
@@ -1667,6 +1762,7 @@ mod tests {
         let mut hdr = ObjectHeader {
             flags: 0x00,
             times: None,
+            attr_phase_change: None,
             messages: Vec::new(),
         };
         hdr.add_message(0x01, 0x00, vec![42]);
@@ -1683,6 +1779,7 @@ mod tests {
         let mut hdr = ObjectHeader {
             flags: 0x01,
             times: None,
+            attr_phase_change: None,
             messages: Vec::new(),
         };
         hdr.add_message(0x01, 0x00, vec![1, 2, 3]);
@@ -1699,6 +1796,7 @@ mod tests {
         let mut hdr = ObjectHeader {
             flags: 0x03,
             times: None,
+            attr_phase_change: None,
             messages: Vec::new(),
         };
         hdr.add_message(0x01, 0x00, vec![0xDE, 0xAD]);

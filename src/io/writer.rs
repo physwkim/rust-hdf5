@@ -59,7 +59,7 @@ use crate::format::messages::virtual_mapping::{
 };
 use crate::format::messages::*;
 use crate::format::object_header::{
-    HeaderTimes, MtimeForm, ObjectHeader, ObjectTimes, MAX_MESSAGE_SIZE,
+    AttrPhaseChange, HeaderTimes, MtimeForm, ObjectHeader, ObjectTimes, MAX_MESSAGE_SIZE,
 };
 use crate::format::reference::{
     encode_reference_element, encode_revised_blob, ReferenceElementImage, ReferenceTarget,
@@ -2941,6 +2941,8 @@ struct DatasetParts {
     /// object tracks them is settled when it is created, not when it is
     /// rewritten.
     times: HeaderTimes,
+    /// And the attribute phase change, also a creation property.
+    attr_phase_change: Option<AttrPhaseChange>,
     /// The dense storage the rewrite supersedes and must free.
     dense: DenseCarry,
     /// The External File List the header carries, with each slot's name
@@ -2962,6 +2964,7 @@ struct GroupParts {
     links: Vec<(crate::format::messages::link::LinkMessage, Vec<u8>)>,
     track_order: TrackOrder,
     times: HeaderTimes,
+    attr_phase_change: Option<AttrPhaseChange>,
     dense: DenseCarry,
     /// The symbol-table storage a classic group's header names — the blocks
     /// the rewrite supersedes. `None` for a link-message group, which has
@@ -2999,6 +3002,7 @@ enum CollectedObject {
         attributes: Vec<AttributeEntry>,
         track_order: TrackOrder,
         times: HeaderTimes,
+        attr_phase_change: Option<AttrPhaseChange>,
         dense: DenseCarry,
         stab: Option<StabExtents>,
         nlink: u32,
@@ -3398,6 +3402,7 @@ impl<'a> ReopenWalk<'a> {
                     attributes,
                     track_order,
                     times,
+                    attr_phase_change: header.attr_phase_change,
                     dense: DenseCarry {
                         attrs: dense_attrs,
                         links: dense_links,
@@ -3441,6 +3446,7 @@ impl<'a> ReopenWalk<'a> {
                 links,
                 track_order,
                 times,
+                attr_phase_change: header.attr_phase_change,
                 dense: DenseCarry {
                     attrs: dense_attrs,
                     links: dense_links,
@@ -3528,6 +3534,7 @@ impl<'a> ReopenWalk<'a> {
                             attributes: parts.attributes,
                             track_order: parts.track_order,
                             times: parts.times,
+                            attr_phase_change: parts.attr_phase_change,
                             dense: parts.dense,
                             stab: parts.stab,
                             nlink: parts.nlink,
@@ -3578,6 +3585,7 @@ fn rebuild_dataset(
         attributes: attrs,
         track_order,
         times,
+        attr_phase_change: _,
         dense: _,
         external,
     } = parts;
@@ -4684,6 +4692,9 @@ pub struct Hdf5Writer {
     /// The same for every other reopened object: what its stored count holds
     /// beyond the links the reopen registered.
     unseen_links: HashMap<HardLinkTarget, u32>,
+    /// The attribute phase change each reopened object's header stores; every
+    /// other object has the default.
+    attr_phase_change: HashMap<AttrScope, AttrPhaseChange>,
     /// Where this file's superblock version comes from. The single owner of
     /// the reopen invariant — see [`SuperblockVersion`] and
     /// [`superblock_version_for`](Self::superblock_version_for).
@@ -5584,10 +5595,6 @@ pub(crate) enum LinkScope {
     Group(usize),
 }
 
-/// Attributes an object header keeps before libhdf5 spills the whole set to
-/// dense storage (`H5O_CRT_ATTR_MAX_COMPACT_DEF`).
-const MAX_COMPACT_ATTRS: usize = 8;
-
 /// Links `H5G__obj_create_real` sizes a new group's object header for
 /// (`H5G_CRT_GINFO_EST_NUM_ENTRIES`), and the name length it assumes for each
 /// (`H5G_CRT_GINFO_EST_NAME_LEN`). Together with the link info and group info
@@ -5771,6 +5778,7 @@ impl Hdf5Writer {
             superseded_root_header: Vec::new(),
             root_unseen_links: 0,
             unseen_links: HashMap::new(),
+            attr_phase_change: HashMap::new(),
             // A new file starts at the oldest superblock the generation it was
             // created in allows, and finalize raises it if the content needs a
             // newer one.
@@ -6778,6 +6786,11 @@ impl Hdf5Writer {
         let root_attributes = root.attributes;
         let root_track_order = root.track_order;
         let root_times = root.times;
+        let mut attr_phase_change: HashMap<AttrScope, AttrPhaseChange> = root
+            .attr_phase_change
+            .map(|p| (AttrScope::Root, p))
+            .into_iter()
+            .collect();
         let root_dense = root.dense;
         let root_stab = root.stab;
 
@@ -6861,6 +6874,7 @@ impl Hdf5Writer {
         // one.
         let mut group_stabs: Vec<(String, StabExtents)> = Vec::new();
         let mut group_nlink: Vec<(String, u32)> = Vec::new();
+        let mut group_phase: Vec<(String, AttrPhaseChange)> = Vec::new();
         for (entry, object) in link_entries {
             let HardEntry {
                 path: name,
@@ -6873,11 +6887,13 @@ impl Hdf5Writer {
                     attributes,
                     track_order,
                     times,
+                    attr_phase_change,
                     dense,
                     stab,
                     nlink,
                 } => {
                     group_nlink.push((name.clone(), nlink));
+                    group_phase.extend(attr_phase_change.map(|p| (name.clone(), p)));
                     group_dense.push((name.clone(), dense));
                     if let Some(stab) = stab {
                         group_stabs.push((name.clone(), stab));
@@ -6891,6 +6907,7 @@ impl Hdf5Writer {
                 CollectedObject::Dataset(parts) => *parts,
             };
             let dense_attrs = parts.dense.attrs.clone();
+            let phase = parts.attr_phase_change;
             let what = match parts.layout {
                 DataLayoutMessage::Virtual { .. } => "mapping list",
                 _ => "chunk index",
@@ -6945,6 +6962,9 @@ impl Hdf5Writer {
                 Ok(info) => {
                     if let Some(ainfo) = dense_attrs {
                         dataset_dense.push((existing_datasets.len(), ainfo));
+                    }
+                    if let Some(p) = phase {
+                        attr_phase_change.insert(AttrScope::Dataset(existing_datasets.len()), p);
                     }
                     existing_datasets.push(info);
                 }
@@ -7373,6 +7393,11 @@ impl Hdf5Writer {
             .into_iter()
             .filter_map(|(name, n)| group_index_map.get(&format!("/{name}")).map(|&g| (g, n)))
             .collect();
+        attr_phase_change.extend(group_phase.into_iter().filter_map(|(name, p)| {
+            group_index_map
+                .get(&format!("/{name}"))
+                .map(|&g| (AttrScope::Group(g), p))
+        }));
         let symbol_tables = SymbolTables {
             found: stabs.keys().copied().collect(),
             superseded: Slot::new(stabs, &epoch),
@@ -7426,6 +7451,7 @@ impl Hdf5Writer {
             superseded_root_header: root_header_blocks,
             root_unseen_links,
             unseen_links: HashMap::new(),
+            attr_phase_change,
             // The version the file already has, written back unchanged.
             superblock_version: SuperblockVersion::Existing(version),
             // The reopened file's own policy, so objects added in this
@@ -10799,6 +10825,9 @@ impl Hdf5Writer {
         // message envelope by the creation index below.
         let order = self.header_attr_order(order);
         header.set_attribute_creation_order(order);
+        if format == ObjectFormat::Modern {
+            header.attr_phase_change = self.attr_phase_change.get(&scope).copied();
+        }
         if attributes.is_empty() {
             return;
         }
@@ -10823,7 +10852,7 @@ impl Hdf5Writer {
         // the header written against the storage that replaces it. Same
         // two-pass rule `emit_links` follows for dense links and symbol
         // tables.
-        let dense = self.attributes_need_dense(attributes, format);
+        let dense = self.attributes_need_dense(scope, attributes, format);
         let stored = self.dense_attributes.lock().get(&scope).cloned();
         let ainfo = stored.unwrap_or_else(|| {
             let mut ainfo = AttributeInfoMessage::compact();
@@ -10938,13 +10967,14 @@ impl Hdf5Writer {
         self.share_nesting_message(owner, MSG_ATTRIBUTE, 0x00, encoded.body, nested)
     }
 
-    /// Whether `attributes` must live in dense storage rather than in the
-    /// object header — the `H5O__attr_create` phase-change rule, applied to
-    /// the whole set at once because this writer builds each header from
-    /// scratch rather than inserting one attribute at a time.
+    /// Whether `attributes` must live in dense storage rather than in
+    /// `scope`'s object header — the `H5O__attr_create` phase-change rule,
+    /// applied to the whole set at once because this writer builds each header
+    /// from scratch rather than inserting one attribute at a time.
     ///
-    /// libhdf5 converts when the count *reaches* `max_compact` and another
-    /// attribute arrives, so a set of exactly `max_compact` is still compact;
+    /// libhdf5 converts when the count *reaches* the object's `max_compact`
+    /// and another attribute arrives, so a set of exactly `max_compact` is
+    /// still compact;
     /// and separately when one message would not fit the 16-bit size field an
     /// object header message has.
     ///
@@ -10955,11 +10985,17 @@ impl Hdf5Writer {
     /// change only when the object header version allows it). An attribute
     /// too large for the 16-bit size field is then an error, which
     /// `ObjectHeader::encode_v1` raises, rather than a reason to spill.
-    fn attributes_need_dense(&self, attributes: &[AttributeEntry], format: ObjectFormat) -> bool {
+    fn attributes_need_dense(
+        &self,
+        scope: AttrScope,
+        attributes: &[AttributeEntry],
+        format: ObjectFormat,
+    ) -> bool {
         if format == ObjectFormat::Legacy {
             return false;
         }
-        attributes.len() > MAX_COMPACT_ATTRS
+        let phase = self.attr_phase_change.get(&scope);
+        attributes.len() > usize::from(phase.unwrap_or(&AttrPhaseChange::DEFAULT).max_compact)
             || attributes
                 .iter()
                 .any(|a| self.encode_attribute(a).len() > MAX_MESSAGE_SIZE)
@@ -11041,7 +11077,7 @@ impl Hdf5Writer {
                 continue;
             }
             self.dense_attributes.lock().remove(&scope);
-            if !self.attributes_need_dense(&attributes, self.attr_scope_format(scope)) {
+            if !self.attributes_need_dense(scope, &attributes, self.attr_scope_format(scope)) {
                 continue;
             }
             let dense = build_dense_attributes(&attributes, &self.ctx, order, &mut |len| {
@@ -18631,11 +18667,12 @@ impl Hdf5Writer {
     /// predicates its header emission asks.
     fn live_object_attributes(&self, scope: AttrScope) -> IoResult<ObjectAttributes> {
         let attributes = self.live_attributes(scope)?;
-        let storage = if self.attributes_need_dense(&attributes, self.attr_scope_format(scope)) {
-            AttributeStorage::Dense
-        } else {
-            AttributeStorage::Compact
-        };
+        let storage =
+            if self.attributes_need_dense(scope, &attributes, self.attr_scope_format(scope)) {
+                AttributeStorage::Dense
+            } else {
+                AttributeStorage::Compact
+            };
         Ok(ObjectAttributes::from_entries(
             attributes,
             self.scope_attr_order(scope),
@@ -20225,7 +20262,11 @@ mod tests {
                 .evict_attr(AttrTarget::Root, &format!("a{i:02}"))
                 .unwrap();
         }
-        assert!(!writer.attributes_need_dense(&writer.root_attributes.lock(), ObjectFormat::Modern));
+        assert!(!writer.attributes_need_dense(
+            AttrScope::Root,
+            &writer.root_attributes.lock(),
+            ObjectFormat::Modern
+        ));
 
         writer.prepare_dense_attributes(&[]).unwrap();
         let freed = writer.allocator.free_blocks();

@@ -9081,6 +9081,7 @@ mod tests {
         let header = ObjectHeader {
             flags: 0x02,
             times: None,
+            attr_phase_change: None,
             messages,
         };
         let attrs = collect_object_attributes(&mut handle, &ctx, &header);

@@ -1249,3 +1249,84 @@ fn a_delete_that_would_free_an_object_a_kept_group_links_is_refused() {
         std::fs::remove_dir_all(&dir).ok();
     }
 }
+
+/// `H5Pset_attr_phase_change` values live in the version-2 header prefix.
+/// A rewrite that dropped them put the object back on 8/6: libhdf5 then reads
+/// different values from `get_attr_phase_change`, and the rewrite spilled or
+/// kept attributes by thresholds the object never had.
+#[test]
+fn attribute_phase_change_values_survive_a_reopen() {
+    let Some(py) = python() else { return };
+    for libver in ["earliest", "latest"] {
+        let dir = tmp_dir("attr_phase_change");
+        let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
+        py_run(
+            py,
+            &orig,
+            &work,
+            &format!(
+                "from h5py import h5p, h5f, h5d, h5g, h5t, h5s\n\
+                 fapl = h5p.create(h5p.FILE_ACCESS)\n\
+                 fapl.set_libver_bounds(h5f.LIBVER_{}, h5f.LIBVER_LATEST)\n\
+                 fid = h5f.create(ORIG.encode(), h5f.ACC_TRUNC, fapl=fapl)\n\
+                 dcpl = h5p.create(h5p.DATASET_CREATE)\n\
+                 dcpl.set_attr_phase_change(20, 10)\n\
+                 dcpl.set_attr_creation_order(h5p.CRT_ORDER_TRACKED)\n\
+                 h5d.create(fid, b'd', h5t.STD_I32LE, h5s.create_simple((3,)), dcpl=dcpl).close()\n\
+                 gcpl = h5p.create(h5p.GROUP_CREATE)\n\
+                 gcpl.set_attr_phase_change(0, 0)\n\
+                 gcpl.set_attr_creation_order(h5p.CRT_ORDER_TRACKED)\n\
+                 h5g.create(fid, b'g', gcpl=gcpl).close()\n\
+                 fid.close()\n\
+                 with h5py.File(ORIG, 'r+') as f:\n\
+                 \x20   for i in range(12):\n\
+                 \x20       f['d'].attrs['a%02d' % i] = np.int32(i)\n\
+                 \x20   f['g'].attrs['x'] = np.int32(1)\n\
+                 \x20   f['d'][...] = [0, 1, 2]\n",
+                libver.to_uppercase()
+            ),
+        );
+        std::fs::copy(&orig, &work).unwrap();
+        {
+            let file = rust_hdf5::H5File::open_rw(&work).expect("open_rw");
+            let d = file.dataset("d").unwrap();
+            d.new_attr::<i32>()
+                .shape(())
+                .create("touched")
+                .unwrap()
+                .write_numeric(&5i32)
+                .unwrap();
+            let g = file.root_group().group("g").unwrap();
+            g.set_attr_string("touched", "y").unwrap();
+            assert_eq!(
+                d.attr_storage().unwrap(),
+                rust_hdf5::AttributeStorage::Compact,
+                "{libver}"
+            );
+            assert_eq!(
+                g.attr_storage().unwrap(),
+                rust_hdf5::AttributeStorage::Dense,
+                "{libver}"
+            );
+            file.close().unwrap();
+        }
+        py_run(
+            py,
+            &orig,
+            &work,
+            "with h5py.File(WORK, 'r+') as f:\n\
+             \x20   d, g = f['d'], f['g']\n\
+             \x20   assert d.id.get_create_plist().get_attr_phase_change() == (20, 10)\n\
+             \x20   assert g.id.get_create_plist().get_attr_phase_change() == (0, 0)\n\
+             \x20   assert h5py.h5o.get_info(d.id).meta_size.attr.heap_size == 0\n\
+             \x20   assert h5py.h5o.get_info(g.id).meta_size.attr.heap_size > 0\n\
+             \x20   assert sorted(d.attrs) == ['a%02d' % i for i in range(12)] + ['touched']\n\
+             \x20   assert sorted(g.attrs) == ['touched', 'x']\n\
+             \x20   assert list(d[...]) == [0, 1, 2]\n\
+             \x20   d.attrs['more'] = np.int32(1)\n\
+             with h5py.File(WORK, 'r') as f:\n\
+             \x20   assert len(f['d'].attrs) == 14\n",
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
