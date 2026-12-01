@@ -204,16 +204,39 @@ impl AttributeMessage {
         datatype: &[u8],
         dataspace: &[u8],
     ) -> EncodedAttribute {
+        self.encode_fields_at(ATTR_VERSION, flags, datatype, dataspace)
+    }
+
+    /// `H5A__set_version` raises an attribute with a shared field to version 2.
+    pub(crate) fn encode_named_type(
+        &self,
+        ctx: &FormatContext,
+        format: crate::format::ObjectFormat,
+        pointer: &[u8],
+    ) -> Vec<u8> {
+        let dataspace = self.dataspace.encode_for(ctx, format);
+        let version = format.attribute_version().max(2);
+        self.encode_fields_at(version, ATTR_FLAG_TYPE_SHARED, pointer, &dataspace)
+            .body
+    }
+
+    fn encode_fields_at(
+        &self,
+        version: u8,
+        flags: u8,
+        datatype: &[u8],
+        dataspace: &[u8],
+    ) -> EncodedAttribute {
         // Name with null terminator
         let name_bytes = self.name.as_bytes();
         let name_size = name_bytes.len() + 1; // +1 for null terminator
 
-        // Total: 9 (header) + name_size + datatype_size + dataspace_size + data_size
-        let total = 9 + name_size + datatype.len() + dataspace.len() + self.data.len();
+        let header = if version >= 3 { 9 } else { 8 };
+        let total = header + name_size + datatype.len() + dataspace.len() + self.data.len();
         let mut buf = Vec::with_capacity(total);
 
         // Byte 0: version
-        buf.push(ATTR_VERSION);
+        buf.push(version);
 
         // Byte 1: flags — which of the two fields below is a shared pointer.
         buf.push(flags);
@@ -228,7 +251,9 @@ impl AttributeMessage {
         buf.extend_from_slice(&(dataspace.len() as u16).to_le_bytes());
 
         // Byte 8: name character set encoding (1 = UTF-8)
-        buf.push(0x01);
+        if version >= 3 {
+            buf.push(0x01);
+        }
 
         // Name (null-terminated)
         buf.extend_from_slice(name_bytes);
@@ -455,8 +480,13 @@ pub struct AttributeEntry {
 /// The message an [`AttributeEntry`] carries, decoded or not.
 #[derive(Debug, Clone, PartialEq)]
 enum AttributeBody {
-    /// Decoded, and usable through the typed accessors.
-    Readable(AttributeMessage),
+    /// Decoded, and usable through the typed accessors. `named_type` is the
+    /// header address of the committed datatype the stored type field
+    /// pointed to, as read; the message holds that type's content.
+    Readable {
+        message: AttributeMessage,
+        named_type: Option<u64>,
+    },
     /// Named, with the reason it could not be decoded and the message payload
     /// verbatim — so a header rewrite puts back exactly what it read rather
     /// than dropping what it could not model.
@@ -478,8 +508,21 @@ impl AttributeEntry {
     /// damaged to yield a name at all is an error, because there is then no
     /// name to report.
     pub fn parse(buf: &[u8], ctx: &FormatContext) -> FormatResult<Self> {
+        Self::parse_named(buf, ctx, None)
+    }
+
+    /// [`parse`](Self::parse) for a body whose type field was a pointer to
+    /// the committed datatype at `named_type`, now replaced by its content.
+    pub(crate) fn parse_named(
+        buf: &[u8],
+        ctx: &FormatContext,
+        named_type: Option<u64>,
+    ) -> FormatResult<Self> {
         let body = match AttributeMessage::decode(buf, ctx) {
-            Ok((attr, _)) => AttributeBody::Readable(attr),
+            Ok((message, _)) => AttributeBody::Readable {
+                message,
+                named_type,
+            },
             Err(payload_err) => {
                 let header = AttributeHeader::decode(buf)?;
                 AttributeBody::Unreadable {
@@ -523,7 +566,7 @@ impl AttributeEntry {
     /// The attribute's name, whether or not its payload decoded.
     pub fn name(&self) -> &str {
         match &self.body {
-            AttributeBody::Readable(attr) => &attr.name,
+            AttributeBody::Readable { message, .. } => &message.name,
             AttributeBody::Unreadable { name, .. } => name,
         }
     }
@@ -533,8 +576,15 @@ impl AttributeEntry {
     /// attribute that is neither.
     pub fn decoded(&self) -> Result<&AttributeMessage, &str> {
         match &self.body {
-            AttributeBody::Readable(attr) => Ok(attr),
+            AttributeBody::Readable { message, .. } => Ok(message),
             AttributeBody::Unreadable { reason, .. } => Err(reason),
+        }
+    }
+
+    pub(crate) fn named_type(&self) -> Option<u64> {
+        match &self.body {
+            AttributeBody::Readable { named_type, .. } => *named_type,
+            AttributeBody::Unreadable { .. } => None,
         }
     }
 
@@ -572,7 +622,7 @@ impl AttributeEntry {
         format: crate::format::ObjectFormat,
     ) -> Vec<u8> {
         match &self.body {
-            AttributeBody::Readable(attr) => attr.encode_for(ctx, libver, format),
+            AttributeBody::Readable { message, .. } => message.encode_for(ctx, libver, format),
             AttributeBody::Unreadable { raw, .. } => raw.clone(),
         }
     }
@@ -581,7 +631,10 @@ impl AttributeEntry {
 impl From<AttributeMessage> for AttributeEntry {
     fn from(attr: AttributeMessage) -> Self {
         Self {
-            body: AttributeBody::Readable(attr),
+            body: AttributeBody::Readable {
+                message: attr,
+                named_type: None,
+            },
             creation_index: None,
         }
     }

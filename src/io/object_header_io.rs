@@ -575,10 +575,18 @@ pub(crate) fn decode_attribute(
         .transpose()?;
     let body = whole.as_deref().unwrap_or(stored);
     let fields = resolve_shared_attribute_fields(handle, meta, body, siblings, self_addr, 0)?;
-    Ok(AttributeEntry::parse(
-        fields.as_deref().unwrap_or(body),
-        &meta.ctx,
-    )?)
+    let (body, named_type) = match &fields {
+        Some(f) => (f.body.as_slice(), f.named_type),
+        None => (body, None),
+    };
+    Ok(AttributeEntry::parse_named(body, &meta.ctx, named_type)?)
+}
+
+/// An attribute body with its shared fields replaced by their content.
+struct ResolvedAttributeFields {
+    body: Vec<u8>,
+    /// The committed datatype header the type field pointed to.
+    named_type: Option<u64>,
 }
 
 /// Resolve one shared pointer of message type `msg_type` into the literal
@@ -679,7 +687,7 @@ fn resolve_shared_attribute_fields(
     siblings: &[ObjectHeaderMessage],
     self_addr: u64,
     depth: usize,
-) -> IoResult<Option<Vec<u8>>> {
+) -> IoResult<Option<ResolvedAttributeFields>> {
     if body.len() < 8 || body[0] < 2 {
         return Ok(None);
     }
@@ -713,10 +721,12 @@ fn resolve_shared_attribute_fields(
             depth,
         )
     };
-    let datatype = if flags & ATTR_FLAG_TYPE_SHARED != 0 {
-        resolve(handle, MSG_DATATYPE, name_end..dt_end)?
+    let (datatype, named_type) = if flags & ATTR_FLAG_TYPE_SHARED != 0 {
+        let ptr = SharedMessagePointer::decode(&body[name_end..dt_end], &meta.ctx)?;
+        let named = (ptr.location == SharedLocation::Committed).then_some(ptr.oh_addr);
+        (resolve(handle, MSG_DATATYPE, name_end..dt_end)?, named)
     } else {
-        body[name_end..dt_end].to_vec()
+        (body[name_end..dt_end].to_vec(), None)
     };
     let dataspace = if flags & ATTR_FLAG_SPACE_SHARED != 0 {
         resolve(handle, MSG_DATASPACE, dt_end..ds_end)?
@@ -744,7 +754,10 @@ fn resolve_shared_attribute_fields(
     out.extend_from_slice(&datatype);
     out.extend_from_slice(&dataspace);
     out.extend_from_slice(&body[ds_end..]);
-    Ok(Some(out))
+    Ok(Some(ResolvedAttributeFields {
+        body: out,
+        named_type,
+    }))
 }
 
 /// Parse the messages out of a single object-header continuation block.

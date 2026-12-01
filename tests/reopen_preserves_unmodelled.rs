@@ -970,6 +970,91 @@ fn a_reopened_committed_datatype_counts_its_sharers() {
     }
 }
 
+/// An attribute built on a committed type stores a pointer to it and counts in
+/// its reference count (`H5O__attr_link`), compact or dense, on the root, a
+/// group or a dataset, and for a type no link names. A reopen rewrites every
+/// such attribute still pointing at its type, and dropping the objects that
+/// hold some drops their share of the count.
+#[test]
+fn a_reopened_committed_datatype_counts_the_attributes_built_on_it() {
+    let Some(py) = python() else { return };
+    for libver in ["earliest", "latest"] {
+        let dir = tmp_dir(&format!("type_attr_count_{libver}"));
+        let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
+        py_run(
+            py,
+            &orig,
+            &work,
+            &format!(
+                "with h5py.File(ORIG, 'w', libver=('{libver}', 'latest')) as f:\n\
+                 \x20   f['t'] = np.dtype('<i4')\n\
+                 \x20   t = f['t']\n\
+                 \x20   f.create_dataset('d', data=np.arange(4)).attrs.create('a', [1, 2, 3], dtype=t)\n\
+                 \x20   e = f.create_dataset('e', data=np.arange(4))\n\
+                 \x20   for i in range(10):\n\
+                 \x20       e.attrs.create(f'p{{i}}', i, dtype=t)\n\
+                 \x20   f.create_group('g').attrs.create('ga', 7, dtype=t)\n\
+                 \x20   f.attrs.create('ra', 9, dtype=t)\n\
+                 \x20   f['anon'] = np.dtype('<i2')\n\
+                 \x20   f.attrs.create('an', 5, dtype=f['anon'])\n\
+                 \x20   del f['anon']\n"
+            ),
+        );
+        std::fs::copy(&orig, &work).unwrap();
+
+        let file = rust_hdf5::H5File::open_rw(&work).unwrap();
+        file.dataset("d")
+            .unwrap()
+            .new_attr::<i32>()
+            .shape(())
+            .create("extra")
+            .unwrap()
+            .write_numeric(&1i32)
+            .unwrap();
+        file.close().unwrap();
+
+        py_run(
+            py,
+            &orig,
+            &work,
+            "def attr_types(path):\n\
+             \x20   with h5py.File(path, 'r') as f:\n\
+             \x20       out = {}\n\
+             \x20       for obj, name in [(f['d'], 'a'), (f['e'], 'p3'), (f['g'], 'ga'), (f, 'ra'), (f, 'an')]:\n\
+             \x20           tid = obj.attrs.get_id(name).get_type()\n\
+             \x20           assert tid.committed(), (obj.name, name)\n\
+             \x20           i = h5py.h5o.get_info(tid)\n\
+             \x20           out[name] = (i.addr, i.rc)\n\
+             \x20       return out\n\
+             got, want = attr_types(WORK), attr_types(ORIG)\n\
+             assert got == want, (got, want)\n\
+             assert got['a'][1] == 14 and got['an'][1] == 1, got\n\
+             with h5py.File(WORK, 'r') as f:\n\
+             \x20   assert f['d'].attrs['a'].tolist() == [1, 2, 3]\n\
+             \x20   assert [int(f['e'].attrs[f'p{i}']) for i in range(10)] == list(range(10))\n\
+             \x20   assert int(f['g'].attrs['ga']) == 7 and int(f.attrs['ra']) == 9\n\
+             \x20   assert int(f.attrs['an']) == 5 and int(f['d'].attrs['extra']) == 1\n",
+        );
+
+        let file = rust_hdf5::H5File::open_rw(&work).unwrap();
+        file.delete_dataset("e").unwrap();
+        file.delete_group("g").unwrap();
+        file.close().unwrap();
+
+        py_run(
+            py,
+            &orig,
+            &work,
+            "with h5py.File(WORK, 'r') as f:\n\
+             \x20   assert sorted(f) == ['d', 't'], sorted(f)\n\
+             \x20   assert h5py.h5o.get_info(f['t'].id).rc == 3\n\
+             \x20   assert f['d'].attrs.get_id('a').get_type().committed()\n\
+             \x20   assert h5py.h5o.get_info(f.attrs.get_id('an').get_type()).rc == 1\n",
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
 /// The reference count a first sharer adds does not fit the version-2 header
 /// this writer gave one datatype message, so the header spills into a
 /// continuation chunk. Chunk 0 is never smaller than `H5O_MIN_SIZE`, which

@@ -4700,6 +4700,8 @@ pub struct Hdf5Writer {
     /// Datatypes committed this session, each an object of its own; see
     /// [`CommittedDatatype`].
     pub(crate) committed_datatypes: Slot<Vec<CommittedDatatype>>,
+    /// Reopened committed datatypes by the address an attribute names them by.
+    committed_type_at: HashMap<u64, usize>,
     /// Links a reopened file held that this writer cannot express, carried
     /// through every header rewrite by their encoded bytes. Always empty for
     /// a freshly created file; see [`PreservedLink`].
@@ -5866,6 +5868,7 @@ impl Hdf5Writer {
             hard_links: Slot::of_links(HardLinks::new(), &epoch, &link_epoch),
             symbolic_links: Slot::of_links(LinkTable::new(), &epoch, &link_epoch),
             committed_datatypes: Slot::new(Vec::new(), &epoch),
+            committed_type_at: HashMap::new(),
             preserved_links: Slot::of_links(LinkTable::new(), &epoch, &link_epoch),
             name_index: Lock::new(Box::new(NameIndex::new())),
             root_attributes: Slot::new(Vec::new(), &epoch),
@@ -6921,6 +6924,34 @@ impl Hdf5Writer {
                 }
             }
         }
+        // A type no link the walk followed names is registered unnamed: its
+        // count still has to move with the datasets and attributes sharing it.
+        let mut register_type = |addr: u64, datatype: &DatatypeMessage| {
+            if let Some(&i) = type_at.get(&addr) {
+                return Ok(i);
+            }
+            match crate::io::object_header_io::read_stored_header(&handle, &meta, addr) {
+                Ok(stored)
+                    if crate::io::reader::ObjectClass::of(&stored.header)
+                        == Some(crate::io::reader::ObjectClass::Datatype) =>
+                {
+                    type_at.insert(addr, types.len());
+                    types.push(CommittedDatatype::carried(DatatypeParts {
+                        datatype: datatype.clone(),
+                        stored,
+                    }));
+                    type_paths.push(Vec::new());
+                    Ok(types.len() - 1)
+                }
+                Ok(_) => Err(format!(
+                    "the object its datatype pointer names, at {addr:#x}, is not a committed \
+                     datatype"
+                )),
+                Err(e) => Err(format!(
+                    "the committed datatype its datatype pointer names does not read: {e}"
+                )),
+            }
+        };
         // Objects the loop below could not rebuild, by header address, so the
         // other links to one are preserved with it rather than left pointing
         // at a registry entry that is no longer there.
@@ -7020,39 +7051,10 @@ impl Hdf5Writer {
                 DataLayoutMessage::Virtual { .. } => "mapping list",
                 _ => "chunk index",
             };
-            // A type no link the walk followed names is registered unnamed:
-            // its count still has to move with the datasets sharing it.
-            let committed = match parts.committed_type {
-                None => Ok(None),
-                Some(addr) => match type_at.get(&addr) {
-                    Some(&i) => Ok(Some(i)),
-                    None => {
-                        match crate::io::object_header_io::read_stored_header(&handle, &meta, addr)
-                        {
-                            Ok(stored)
-                                if crate::io::reader::ObjectClass::of(&stored.header)
-                                    == Some(crate::io::reader::ObjectClass::Datatype) =>
-                            {
-                                let parts = DatatypeParts {
-                                    datatype: parts.datatype.clone(),
-                                    stored,
-                                };
-                                type_at.insert(addr, types.len());
-                                types.push(CommittedDatatype::carried(parts));
-                                type_paths.push(Vec::new());
-                                Ok(Some(types.len() - 1))
-                            }
-                            Ok(_) => Err(format!(
-                                "the object its datatype pointer names, at {addr:#x}, is not a \
-                             committed datatype"
-                            )),
-                            Err(e) => Err(format!(
-                            "the committed datatype its datatype pointer names does not read: {e}"
-                        )),
-                        }
-                    }
-                },
-            };
+            let committed = parts
+                .committed_type
+                .map(|addr| register_type(addr, &parts.datatype))
+                .transpose();
             let rebuilt = committed.and_then(|committed| {
                 rebuild_dataset(
                     &handle,
@@ -7092,22 +7094,6 @@ impl Hdf5Writer {
                         kind: PreservedKind::Unclassified,
                     });
                 }
-            }
-        }
-
-        // What a type's stored count holds beyond the links and datasets
-        // registered here: links and sharers inside objects kept by their
-        // bytes, and attributes built on it. Those stay as they are, so they
-        // stay in the count.
-        for (i, t) in types.iter_mut().enumerate() {
-            let shares = existing_datasets
-                .iter()
-                .filter(|d| d.committed_type == Some(i))
-                .count() as u32;
-            let modelled = shares + type_paths[i].len() as u32;
-            let stored = t.written.as_ref().map_or(0, |w| w.nlink);
-            if let TypeHeader::Carried { unseen, .. } = &mut t.source {
-                *unseen = stored.saturating_sub(modelled);
             }
         }
 
@@ -7207,6 +7193,36 @@ impl Hdf5Writer {
             );
             let gidx = group_index_map[&format!("/{}", parent_link_path)];
             groups[gidx].child_datasets.push(di);
+        }
+
+        // An attribute built on a committed type shares it as a dataset does
+        // (`H5O__attr_link`). One whose pointer names no type is written back
+        // literal.
+        let mut attribute_shares: Vec<usize> = Vec::new();
+        for attr in std::iter::once(&root_attributes)
+            .chain(groups.iter().map(|g| &g.attributes))
+            .chain(existing_datasets.iter().map(|d| &d.attributes))
+            .flatten()
+        {
+            if let (Some(addr), Some(message)) = (attr.named_type(), attr.readable()) {
+                attribute_shares.extend(register_type(addr, &message.datatype).ok());
+            }
+        }
+
+        // What a type's stored count holds beyond the links, datasets and
+        // attributes registered here: links and sharers inside objects kept by
+        // their bytes. Those stay as they are, so they stay in the count.
+        for (i, t) in types.iter_mut().enumerate() {
+            let shares = existing_datasets
+                .iter()
+                .filter(|d| d.committed_type == Some(i))
+                .count()
+                + attribute_shares.iter().filter(|&&t| t == i).count();
+            let modelled = shares as u32 + type_paths[i].len() as u32;
+            let stored = t.written.as_ref().map_or(0, |w| w.nlink);
+            if let TypeHeader::Carried { unseen, .. } = &mut t.source {
+                *unseen = stored.saturating_sub(modelled);
+            }
         }
 
         // An object the rebuild above gave up on is preserved by its bytes,
@@ -7549,6 +7565,7 @@ impl Hdf5Writer {
             // created in this session.
             symbolic_links: Slot::of_links(LinkTable::new(), &epoch, &link_epoch),
             committed_datatypes: Slot::new(types, &epoch),
+            committed_type_at: type_at,
             preserved_links: Slot::of_links(
                 preserved_links.into_iter().collect(),
                 &epoch,
@@ -9266,8 +9283,9 @@ impl Hdf5Writer {
     }
 
     /// How many names reach the committed datatype `index`: the links
-    /// naming it, every live dataset that shares it, and what a reopen found
-    /// counted that this writer does not model.
+    /// naming it, every live dataset and attribute that shares it
+    /// (`H5O__attr_link`), and what a reopen found counted that this writer
+    /// does not model.
     ///
     /// `H5O__shared_link_adj` counts a share as a link, which is why a type
     /// h5py commits and then builds one dataset on reports `rc == 2`. Zero
@@ -9287,15 +9305,37 @@ impl Hdf5Writer {
             .into_iter()
             .filter(|&parent| self.parent_alive(parent))
             .count() as u32;
-        let shares = self
+        let attribute_shares = |attrs: &[AttributeEntry]| {
+            attrs
+                .iter()
+                .filter(|a| self.attribute_type(a) == Some(index))
+                .count() as u32
+        };
+        let dataset_shares: u32 = self
             .dataset_refs()
             .iter()
-            .filter(|d| {
+            .map(|d| {
                 let m = d.lock();
-                !m.deleted && m.committed_type == Some(index)
+                if m.deleted {
+                    return 0;
+                }
+                u32::from(m.committed_type == Some(index)) + attribute_shares(&m.attributes)
             })
-            .count() as u32;
-        unseen + linked + shares
+            .sum();
+        let group_shares: u32 = self
+            .group_refs()
+            .iter()
+            .map(|g| {
+                let g = g.lock();
+                if g.deleted {
+                    0
+                } else {
+                    attribute_shares(&g.attributes)
+                }
+            })
+            .sum();
+        let root_shares = attribute_shares(&self.root_attributes.lock());
+        unseen + linked + dataset_shares + group_shares + root_shares
     }
 
     /// Append the link naming each committed datatype whose parent group is
@@ -11195,7 +11235,25 @@ impl Hdf5Writer {
 
     /// The same, at the message version a header of `format` calls for.
     fn encode_attribute_for(&self, attr: &AttributeEntry, format: ObjectFormat) -> Vec<u8> {
-        attr.encode_for(&self.ctx, self.encoding_libver(), format)
+        match (attr.readable(), self.attribute_type_pointer(attr)) {
+            (Some(message), Some(pointer)) => {
+                message.encode_named_type(&self.ctx, format, &pointer)
+            }
+            _ => attr.encode_for(&self.ctx, self.encoding_libver(), format),
+        }
+    }
+
+    /// The registry index of the committed datatype `attr` was read sharing.
+    /// An address no reopened type answers to leaves the attribute literal.
+    fn attribute_type(&self, attr: &AttributeEntry) -> Option<usize> {
+        attr.named_type()
+            .and_then(|addr| self.committed_type_at.get(&addr).copied())
+    }
+
+    fn attribute_type_pointer(&self, attr: &AttributeEntry) -> Option<Vec<u8>> {
+        let index = self.attribute_type(attr)?;
+        let addr = self.committed_datatypes.lock()[index].addr();
+        Some(SharedMessagePointer::encode_committed(addr, &self.ctx))
     }
 
     /// What a header stores for one attribute: the message flags and the body,
@@ -11237,9 +11295,12 @@ impl Hdf5Writer {
         // `H5A__create` passes no open header for either (H5Aint.c:375-377):
         // both live inside the attribute's body, so neither has a header
         // message a `H5SM_IN_OH` record could name and both reach the heap on
-        // first use.
-        let (dt_flags, dt_field) =
-            self.share_message(ShareOwner::Detached, MSG_DATATYPE, 0x00, datatype.clone());
+        // first use. A committed type is never offered (`H5O__dtype_can_share`).
+        let named = self.attribute_type_pointer(attr);
+        let (dt_flags, dt_field) = match named.clone() {
+            Some(pointer) => (MSG_FLAG_SHARED, pointer),
+            None => self.share_message(ShareOwner::Detached, MSG_DATATYPE, 0x00, datatype.clone()),
+        };
         let (ds_flags, ds_field) =
             self.share_message(ShareOwner::Detached, MSG_DATASPACE, 0x00, dataspace.clone());
 
@@ -11257,7 +11318,7 @@ impl Hdf5Writer {
         // `share_message` just produced, which is a zeroed ID in the pass that
         // counts and the real one in the pass that substitutes.
         let mut nested = Vec::new();
-        if attr_flags & ATTR_FLAG_TYPE_SHARED != 0 {
+        if attr_flags & ATTR_FLAG_TYPE_SHARED != 0 && named.is_none() {
             nested.push(NestedShare {
                 heap_id_at: encoded.datatype_at + SOHM_POINTER_HEAP_ID_AT,
                 target: (MSG_DATATYPE, datatype),
@@ -19676,7 +19737,11 @@ impl Hdf5Writer {
             let (deleted, shares_moved) = {
                 let ds = self.ds(i);
                 let m = ds.lock();
-                let moved = m.committed_type.is_some_and(|t| moved_types.contains(&t));
+                let moved = m
+                    .committed_type
+                    .into_iter()
+                    .chain(m.attributes.iter().filter_map(|a| self.attribute_type(a)))
+                    .any(|t| moved_types.contains(&t));
                 (m.deleted, moved)
             };
             if deleted {
