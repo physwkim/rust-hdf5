@@ -3029,7 +3029,7 @@ impl<'a> ReopenWalk<'a> {
 
         let mut datatype = None;
         let mut dataspace = None;
-        let mut layout = None;
+        let mut layout_bytes = None;
         let mut filter_pipeline = None;
         let mut fill = None;
         let mut old_fill = None;
@@ -3105,9 +3105,7 @@ impl<'a> ReopenWalk<'a> {
                 }
                 MSG_DATA_LAYOUT => {
                     dataset_shaped = true;
-                    let (dl, _) =
-                        consume!(DataLayoutMessage::decode(&msg.data, ctx), "data layout");
-                    layout = Some(dl);
+                    layout_bytes = Some(&msg.data[..]);
                 }
                 MSG_FILTER_PIPELINE => {
                     let (p, _) = consume!(FilterPipeline::decode(&msg.data), "filter pipeline");
@@ -3232,6 +3230,20 @@ impl<'a> ReopenWalk<'a> {
                 _ => {}
             }
         }
+
+        let layout = match (layout_bytes, &dataspace, &datatype) {
+            (Some(bytes), Some((ds, _)), Some(dt)) => {
+                match DataLayoutMessage::decode_in_dataset(bytes, ctx, ds, dt) {
+                    Ok((dl, _)) => Some(dl),
+                    Err(e) => {
+                        return Ok(ObjectPlan::preserve(format!(
+                            "its data layout message does not decode: {e}"
+                        )))
+                    }
+                }
+            }
+            _ => None,
+        };
 
         // libhdf5 refuses a layout that disagrees with its sibling dataspace
         // and datatype as the dataset opens (`H5O__layout_decode` for the

@@ -4404,7 +4404,7 @@ impl Hdf5Reader {
 
         let mut datatype = None;
         let mut dataspace = None;
-        let mut layout = None;
+        let mut layout_bytes = None;
         let mut filter_pipeline = None;
         let mut fill = None;
         let mut old_fill = None;
@@ -4449,10 +4449,7 @@ impl Hdf5Reader {
                     Ok((ds, _)) => dataspace = Some(ds),
                     Err(e) => block(format!("its dataspace message does not decode: {e}")),
                 },
-                MSG_DATA_LAYOUT => match DataLayoutMessage::decode(&msg.data, ctx) {
-                    Ok((dl, _)) => layout = Some(dl),
-                    Err(e) => block(format!("its data layout message does not decode: {e}")),
-                },
+                MSG_DATA_LAYOUT => layout_bytes = Some(&msg.data[..]),
                 // A filter pipeline that does not decode would leave the raw
                 // chunk bytes to be handed back as if they were never
                 // filtered, and an undecodable fill value would leave
@@ -4487,6 +4484,19 @@ impl Hdf5Reader {
                 _ => {}
             }
         }
+
+        let layout = match (layout_bytes, &dataspace, &datatype) {
+            (Some(bytes), Some(ds), Some(dt)) => {
+                match DataLayoutMessage::decode_in_dataset(bytes, ctx, ds, dt) {
+                    Ok((dl, _)) => Some(dl),
+                    Err(e) => {
+                        block(format!("its data layout message does not decode: {e}"));
+                        None
+                    }
+                }
+            }
+            _ => None,
+        };
 
         // libhdf5 checks a layout against its sibling dataspace and datatype
         // as the dataset opens (`H5O__layout_decode` for the chunk rank,

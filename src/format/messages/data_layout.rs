@@ -1,5 +1,19 @@
 //! Data layout message (type 0x08) — describes how raw data is stored.
 //!
+//! Binary layout (versions 1 and 2):
+//!   Byte 0: version = 1 or 2
+//!   Byte 1: dimensionality D
+//!   Byte 2: layout class (0=compact, 1=contiguous, 2=chunked)
+//!   Bytes 3-7: reserved
+//!   address(sizeof_addr), contiguous and chunked only
+//!   D 4-byte LE dimension sizes: chunk dims (last is the element size) for
+//!   chunked; ignored otherwise
+//!   compact only: compact_size u32 LE, then compact_size bytes
+//!
+//! A contiguous message records no size: `H5D__contig_init` takes it from the
+//! dataspace and datatype, the dimensions above being 32-bit and so not
+//! trusted, which is why [`DataLayoutMessage::decode`] cannot decode one alone.
+//!
 //! Binary layout (versions 3, 4 and 5):
 //!   Byte 0: version = 3, 4 or 5
 //!   Byte 1: layout class (0=compact, 1=contiguous, 2=chunked)
@@ -51,9 +65,6 @@ use crate::format::messages::dataspace::MAX_RANK;
 use crate::format::{FormatContext, FormatError, FormatResult, UNDEF_ADDR};
 
 /// Oldest layout message version libhdf5 accepts (`H5O_LAYOUT_VERSION_1`).
-/// Versions 1 and 2 put the dimensionality ahead of the storage class and
-/// omit the contiguous data size, which the dataset code has to derive from
-/// the dataspace; this decoder does not model that shape.
 const VERSION_1: u8 = 1;
 const VERSION_2: u8 = 2;
 const VERSION_3: u8 = 3;
@@ -677,7 +688,44 @@ impl DataLayoutMessage {
 
     // ------------------------------------------------------------------ decode
 
+    /// Decode a message on its own, which a version-1 or -2 contiguous one
+    /// cannot be: see [`decode_in_dataset`](Self::decode_in_dataset).
     pub fn decode(buf: &[u8], ctx: &FormatContext) -> FormatResult<(Self, usize)> {
+        Self::decode_with(buf, ctx, |version| {
+            Err(FormatError::UnsupportedFeature(format!(
+                "a version-{version} contiguous layout message apart from its dataset: it \
+                 records no size, which comes from the dataspace and datatype"
+            )))
+        })
+    }
+
+    /// Decode the layout message of a dataset with this dataspace and
+    /// datatype, from which a version-1 or -2 contiguous message takes its
+    /// size (`H5D__contig_init`).
+    pub(crate) fn decode_in_dataset(
+        buf: &[u8],
+        ctx: &FormatContext,
+        dataspace: &crate::format::messages::dataspace::DataspaceMessage,
+        datatype: &crate::format::messages::datatype::DatatypeMessage,
+    ) -> FormatResult<(Self, usize)> {
+        Self::decode_with(buf, ctx, |_| {
+            let dt_size = datatype.element_size_ctx(ctx) as u64;
+            dataspace
+                .element_count()
+                .and_then(|n| n.checked_mul(dt_size))
+                .ok_or_else(|| {
+                    FormatError::InvalidData(
+                        "the size of the dataset's contiguous storage overflows".into(),
+                    )
+                })
+        })
+    }
+
+    fn decode_with(
+        buf: &[u8],
+        ctx: &FormatContext,
+        legacy_contiguous_size: impl FnOnce(u8) -> FormatResult<u64>,
+    ) -> FormatResult<(Self, usize)> {
         if buf.len() < 2 {
             return Err(FormatError::BufferTooShort {
                 needed: 2,
@@ -696,11 +744,7 @@ impl DataLayoutMessage {
         // contiguous dataset in a v1.10 file (layout version 4) came back as
         // `InvalidVersion` and vanished from the catalog.
         match version {
-            VERSION_1 | VERSION_2 => {
-                return Err(FormatError::UnsupportedFeature(format!(
-                    "data layout message version {version}"
-                )))
-            }
+            VERSION_1 | VERSION_2 => return Self::decode_legacy(buf, ctx, legacy_contiguous_size),
             VERSION_3 | VERSION_4 | VERSION_5 => {}
             v => return Err(FormatError::InvalidVersion(v)),
         }
@@ -781,26 +825,7 @@ impl DataLayoutMessage {
                 let b_tree_address = read_addr(&buf[pos..], sa);
                 pos += sa;
 
-                let dim_data_len = ndims * 4;
-                if buf.len() < pos + dim_data_len {
-                    return Err(FormatError::BufferTooShort {
-                        needed: pos + dim_data_len,
-                        available: buf.len(),
-                    });
-                }
-                let mut chunk_dims = Vec::with_capacity(ndims);
-                for _ in 0..ndims {
-                    let d = u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]])
-                        as u64;
-                    if d == 0 {
-                        return Err(FormatError::InvalidData(
-                            "chunked v3 layout has a zero chunk dimension".into(),
-                        ));
-                    }
-                    chunk_dims.push(d);
-                    pos += 4;
-                }
-
+                let chunk_dims = chunk_dims_u32(buf, &mut pos, ndims)?;
                 Ok((
                     Self::ChunkedV3 {
                         chunk_dims,
@@ -1067,9 +1092,108 @@ impl DataLayoutMessage {
             ))),
         }
     }
+
+    /// The pre-version-3 shape (`H5O__layout_decode`, H5Olayout.c:111-215).
+    /// A rewrite encodes the result at version 3, as `H5O__layout_encode`
+    /// does.
+    fn decode_legacy(
+        buf: &[u8],
+        ctx: &FormatContext,
+        contiguous_size: impl FnOnce(u8) -> FormatResult<u64>,
+    ) -> FormatResult<(Self, usize)> {
+        let need = |n: usize| {
+            if buf.len() < n {
+                Err(FormatError::BufferTooShort {
+                    needed: n,
+                    available: buf.len(),
+                })
+            } else {
+                Ok(())
+            }
+        };
+        // version(1) + ndims(1) + class(1) + reserved(5)
+        need(8)?;
+        let version = buf[0];
+        let ndims = buf[1] as usize;
+        let class = buf[2];
+        if ndims == 0 || ndims > MAX_RANK + 1 {
+            return Err(FormatError::InvalidData(format!(
+                "layout dimensionality {ndims} is out of range"
+            )));
+        }
+        let mut pos = 8;
+        let mut address = || {
+            let sa = ctx.sizeof_addr as usize;
+            need(pos + sa)?;
+            let addr = read_addr(&buf[pos..], sa);
+            pos += sa;
+            Ok::<_, FormatError>(addr)
+        };
+        match class {
+            CLASS_CHUNKED => {
+                if ndims < 2 {
+                    return Err(FormatError::InvalidData(format!(
+                        "chunked layout dimensionality {ndims} is too small"
+                    )));
+                }
+                let b_tree_address = address()?;
+                let chunk_dims = chunk_dims_u32(buf, &mut pos, ndims)?;
+                Ok((
+                    Self::ChunkedV3 {
+                        chunk_dims,
+                        b_tree_address,
+                    },
+                    pos,
+                ))
+            }
+            CLASS_CONTIGUOUS => {
+                let address = address()?;
+                need(pos + ndims * 4)?;
+                pos += ndims * 4;
+                let size = contiguous_size(version)?;
+                Ok((Self::Contiguous { address, size }, pos))
+            }
+            CLASS_COMPACT => {
+                need(pos + ndims * 4 + 4)?;
+                pos += ndims * 4;
+                let n = u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]])
+                    as usize;
+                pos += 4;
+                need(pos + n)?;
+                let data = buf[pos..pos + n].to_vec();
+                Ok((Self::Compact { data }, pos + n))
+            }
+            other => Err(FormatError::InvalidData(format!(
+                "layout class {other} in a version-{version} layout message"
+            ))),
+        }
+    }
 }
 
 // ========================================================================= helpers
+
+/// `ndims` 4-byte chunk dimensions at `*pos`, none of them zero.
+fn chunk_dims_u32(buf: &[u8], pos: &mut usize, ndims: usize) -> FormatResult<Vec<u64>> {
+    let end = *pos + ndims * 4;
+    let Some(bytes) = buf.get(*pos..end) else {
+        return Err(FormatError::BufferTooShort {
+            needed: end,
+            available: buf.len(),
+        });
+    };
+    *pos = end;
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|d| match u32::from_le_bytes(*d) {
+            0 => Err(FormatError::InvalidData(
+                "chunked layout has a zero chunk dimension".into(),
+            )),
+            d => Ok(d as u64),
+        })
+        .collect()
+}
 
 /// Compute the minimum number of bytes (1-8) needed to encode `v`.
 fn enc_bytes_for_value(v: u64) -> u8 {
@@ -1085,6 +1209,8 @@ fn enc_bytes_for_value(v: u64) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::messages::dataspace::DataspaceMessage;
+    use crate::format::messages::datatype::DatatypeMessage;
 
     fn ctx8() -> FormatContext {
         FormatContext {
@@ -1172,22 +1298,104 @@ mod tests {
         assert_eq!(decoded, msg);
     }
 
-    /// Versions 1 and 2 are legal layout versions libhdf5 still reads, so
-    /// they are reported as an unsupported feature (which the catalog surfaces
-    /// by name) rather than as a bad version.
+    /// A version-1 or -2 message: version, ndims, class, five reserved bytes,
+    /// then `tail`.
+    fn legacy(version: u8, ndims: u8, class: u8, tail: &[u8]) -> Vec<u8> {
+        let mut buf = vec![version, ndims, class, 0, 0, 0, 0, 0];
+        buf.extend_from_slice(tail);
+        buf
+    }
+
+    fn dims_u32(dims: &[u32]) -> Vec<u8> {
+        dims.iter().flat_map(|d| d.to_le_bytes()).collect()
+    }
+
     #[test]
-    fn decode_legacy_version_is_unsupported_not_invalid() {
+    fn legacy_contiguous_is_sized_from_its_dataset() {
+        let (space, dtype) = (
+            DataspaceMessage::simple(&[3, 5]),
+            DatatypeMessage::i32_type(),
+        );
         for version in [1u8, 2] {
-            let mut buf = vec![version, 1];
-            buf.extend_from_slice(&[0u8; 16]);
-            let err = DataLayoutMessage::decode(&buf, &ctx8()).unwrap_err();
-            match err {
-                FormatError::UnsupportedFeature(ref s) => {
-                    assert!(s.contains(&version.to_string()), "{s}")
-                }
-                other => panic!("unexpected error for version {version}: {other:?}"),
+            let mut tail = 0x800u64.to_le_bytes().to_vec();
+            tail.extend(dims_u32(&[3, 5, 4]));
+            let buf = legacy(version, 3, CLASS_CONTIGUOUS, &tail);
+            match DataLayoutMessage::decode(&buf, &ctx8()).unwrap_err() {
+                FormatError::UnsupportedFeature(s) => assert!(s.contains("no size"), "{s}"),
+                other => panic!("version {version}: {other:?}"),
             }
+            let (msg, used) =
+                DataLayoutMessage::decode_in_dataset(&buf, &ctx8(), &space, &dtype).unwrap();
+            assert_eq!(used, buf.len());
+            assert_eq!(
+                msg,
+                DataLayoutMessage::Contiguous {
+                    address: 0x800,
+                    size: 60
+                }
+            );
         }
+        let huge = DataspaceMessage::simple(&[1 << 62, 4]);
+        let buf = legacy(1, 3, CLASS_CONTIGUOUS, &[0; 20]);
+        assert!(matches!(
+            DataLayoutMessage::decode_in_dataset(&buf, &ctx8(), &huge, &dtype),
+            Err(FormatError::InvalidData(_))
+        ));
+    }
+
+    #[test]
+    fn legacy_chunked_and_compact_decode_alone() {
+        let mut tail = 0x1234u32.to_le_bytes().to_vec();
+        tail.extend(dims_u32(&[2, 4]));
+        let buf = legacy(1, 2, CLASS_CHUNKED, &tail);
+        assert_eq!(
+            DataLayoutMessage::decode(&buf, &ctx4()).unwrap(),
+            (
+                DataLayoutMessage::chunked_v3_btree_v1(vec![2, 4], 0x1234),
+                buf.len()
+            )
+        );
+
+        let mut tail = dims_u32(&[2, 4]);
+        tail.extend(3u32.to_le_bytes());
+        tail.extend([7, 8, 9]);
+        let buf = legacy(2, 2, CLASS_COMPACT, &tail);
+        assert_eq!(
+            DataLayoutMessage::decode(&buf, &ctx8()).unwrap(),
+            (
+                DataLayoutMessage::Compact {
+                    data: vec![7, 8, 9]
+                },
+                buf.len()
+            )
+        );
+    }
+
+    #[test]
+    fn legacy_messages_refuse_what_h5o_layout_decode_refuses() {
+        let tail = [0u8; 32];
+        for (buf, what) in [
+            (legacy(1, 0, CLASS_COMPACT, &tail), "zero ndims"),
+            (
+                legacy(1, MAX_RANK as u8 + 2, CLASS_COMPACT, &tail),
+                "ndims too large",
+            ),
+            (legacy(1, 1, CLASS_CHUNKED, &tail), "chunked rank 1"),
+            (legacy(2, 2, CLASS_VIRTUAL, &tail), "virtual"),
+            (legacy(1, 2, CLASS_CHUNKED, &[0; 16]), "zero chunk dim"),
+        ] {
+            assert!(
+                matches!(
+                    DataLayoutMessage::decode(&buf, &ctx8()),
+                    Err(FormatError::InvalidData(_))
+                ),
+                "{what}"
+            );
+        }
+        assert!(matches!(
+            DataLayoutMessage::decode(&legacy(1, 2, CLASS_COMPACT, &[0; 4]), &ctx8()),
+            Err(FormatError::BufferTooShort { .. })
+        ));
     }
 
     #[test]
