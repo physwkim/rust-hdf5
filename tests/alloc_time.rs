@@ -460,6 +460,7 @@ fn a_dataset_without_a_fill_value_message_opens_as_libhdf5_opens_it() {
 /// chunks a later extent adds, for each chunk index; chunks written before
 /// an extent grows are kept.
 #[test]
+#[cfg(feature = "deflate")]
 fn early_allocation_stores_every_chunk_of_every_index() {
     use rust_hdf5::LibverBound;
     let Some(py) = python() else { return };

@@ -3,6 +3,8 @@
 //! the reader, and a read-write open keeps the dataset by its bytes with the
 //! reader's reason.
 
+#![cfg(feature = "deflate")]
+
 use std::path::PathBuf;
 
 use rust_hdf5::format::checksum::checksum_metadata;

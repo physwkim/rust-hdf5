@@ -10,6 +10,7 @@ fn fixture(name: &str) -> std::path::PathBuf {
         .join(name)
 }
 
+#[cfg(feature = "deflate")]
 fn work_copy(name: &str) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!(
         "rust_hdf5_legacy_layout_{}_{name}",
@@ -31,6 +32,7 @@ fn version_1_contiguous_reads_its_data() {
 }
 
 #[test]
+#[cfg(feature = "deflate")]
 fn version_1_chunked_reads_its_data() {
     let f = H5File::open(fixture("deflate.h5")).unwrap();
     let d = f.dataset("Dataset1").unwrap();
@@ -58,6 +60,7 @@ fn version_2_contiguous_is_sized_from_its_dataspace() {
 }
 
 #[test]
+#[cfg(feature = "deflate")]
 fn a_rewrite_keeps_legacy_datasets_readable() {
     let path = work_copy("btree_idx_1_6.h5");
     {

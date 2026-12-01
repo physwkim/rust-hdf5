@@ -36,6 +36,7 @@ fn write_without_index_block(p: &Path, filtered: bool) {
 }
 
 #[test]
+#[cfg(feature = "deflate")]
 fn the_first_write_creates_the_index_block() {
     for filtered in [false, true] {
         let p = path(&format!("write_{filtered}"));
