@@ -371,13 +371,15 @@ impl DataspaceMessage {
     /// ```text
     /// Byte 0: version = 1
     /// Byte 1: ndims
-    /// Byte 2: flags (bit 0 = max dims present, bit 1 = permutation indices present)
+    /// Byte 2: flags (bit 0 = max dims present)
     /// Byte 3: reserved
     /// Bytes 4-7: reserved (4 bytes)
     /// Then ndims * sizeof_size bytes for current dimensions
     /// Then (if flag bit 0) ndims * sizeof_size bytes for max dimensions
-    /// Then (if flag bit 1) ndims * sizeof_size bytes for permutation indices
     /// ```
+    ///
+    /// Flag bit 1 announced permutation indices that libhdf5 never wrote, and
+    /// `H5O__sdspace_decode` ignores it.
     fn decode_v1(buf: &[u8], ctx: &FormatContext) -> FormatResult<(Self, usize)> {
         if buf.len() < 8 {
             return Err(FormatError::BufferTooShort {
@@ -389,15 +391,11 @@ impl DataspaceMessage {
         let ndims = buf[1] as usize;
         let flags = buf[2];
         let has_max = (flags & FLAG_MAX_DIMS) != 0;
-        let has_perm = (flags & 0x02) != 0;
         let ss = ctx.sizeof_size as usize;
 
         // Header is 8 bytes for v1 (4 fixed + 4 reserved)
         let mut needed = 8 + ndims * ss;
         if has_max {
-            needed += ndims * ss;
-        }
-        if has_perm {
             needed += ndims * ss;
         }
         if buf.len() < needed {
@@ -425,11 +423,6 @@ impl DataspaceMessage {
         } else {
             None
         };
-
-        // Skip permutation indices if present
-        if has_perm {
-            pos += ndims * ss;
-        }
 
         // Version 1 predates the NULL dataspace (added with the version-2
         // message, `H5Osdspace.c`): it carries no type byte, so the class is
@@ -664,6 +657,17 @@ mod tests {
         assert_eq!(consumed, 40); // 8 + 2*8 + 2*8
         assert_eq!(msg.dims, vec![10, 20]);
         assert_eq!(msg.max_dims, Some(vec![u64::MAX, 100]));
+    }
+
+    #[test]
+    fn decode_v1_ignores_the_permutation_flag() {
+        let mut buf = vec![1, 1, 0x03, 0, 0, 0, 0, 0];
+        buf.extend_from_slice(&10u64.to_le_bytes());
+        buf.extend_from_slice(&20u64.to_le_bytes());
+        let (msg, consumed) = DataspaceMessage::decode(&buf, &ctx8()).unwrap();
+        assert_eq!(consumed, 24);
+        assert_eq!(msg.dims, vec![10]);
+        assert_eq!(msg.max_dims, Some(vec![20]));
     }
 
     #[test]
