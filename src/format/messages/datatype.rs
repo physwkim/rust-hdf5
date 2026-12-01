@@ -321,7 +321,9 @@ pub struct DatatypeNodeVersion {
     pub depth: usize,
     /// The class name `class_name` gives, e.g. `compound`.
     pub class: &'static str,
-    /// The version nibble of the message's first byte.
+    /// The version nibble of the message's first byte. The array a version-1
+    /// compound member's dimensions stand for has no byte of its own and is
+    /// version 1, as `h5debug` prints it.
     pub version: u8,
 }
 
@@ -1773,8 +1775,18 @@ impl DatatypeMessage {
             let (name, offset, array_dims);
             (name, offset, array_dims, pos) = decode_member_header(buf, pos, version, size)?;
 
-            // Member datatype (recursive)
-            let (member_dt, dt_consumed) = Self::decode_inner(&buf[pos..], depth + 1, versions)?;
+            let member_depth = if array_dims.is_empty() {
+                depth + 1
+            } else {
+                // H5Odtype.c:562-564: h5debug reports the array this stands for at version 1.
+                versions.push(DatatypeNodeVersion {
+                    depth: depth + 1,
+                    class: class_name(CLASS_ARRAY),
+                    version: 1,
+                });
+                depth + 2
+            };
+            let (member_dt, dt_consumed) = Self::decode_inner(&buf[pos..], member_depth, versions)?;
             let stored = stored_size(&buf[pos..]);
             pos += dt_consumed;
 
