@@ -1377,7 +1377,7 @@ use dataset_table::DatasetTable;
 /// The index from path to cell is behind a lock held across the open, so two
 /// reads crossing into one file open it once.
 mod cross_files {
-    use super::{CrossFileOwner, Hdf5Reader};
+    use super::{Claim, CrossFileOwner, Hdf5Reader};
     use crate::io::IoResult;
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
@@ -1438,8 +1438,8 @@ mod cross_files {
         /// `open` makes for it.
         pub(super) fn get_or_open(
             &self,
-            path: PathBuf,
-            owner: CrossFileOwner,
+            path: &Path,
+            owner: Claim<'_>,
             open: impl FnOnce(&Path) -> IoResult<Hdf5Reader>,
         ) -> IoResult<&Hdf5Reader> {
             let slot = self.slot_for(path, owner, open)?;
@@ -1450,8 +1450,8 @@ mod cross_files {
         /// exclusively, which gets the reader exclusively.
         pub(super) fn get_or_open_mut(
             &mut self,
-            path: PathBuf,
-            owner: CrossFileOwner,
+            path: &Path,
+            owner: Claim<'_>,
             open: impl FnOnce(&Path) -> IoResult<Hdf5Reader>,
         ) -> IoResult<&mut Hdf5Reader> {
             let slot = self.slot_for(path, owner, open)?;
@@ -1465,16 +1465,16 @@ mod cross_files {
         /// index lock when none is.
         fn slot_for(
             &self,
-            path: PathBuf,
-            owner: CrossFileOwner,
+            path: &Path,
+            owner: Claim<'_>,
             open: impl FnOnce(&Path) -> IoResult<Hdf5Reader>,
         ) -> IoResult<usize> {
             let mut index = self.index();
-            if let Some((slot, held)) = index.entries.get_mut(&path) {
+            if let Some((slot, held)) = index.entries.get_mut(path) {
                 held.widen(owner);
                 return Ok(*slot);
             }
-            let reader = open(&path)?;
+            let reader = open(path)?;
             let slot = index.free.pop().unwrap_or_else(|| {
                 index.next += 1;
                 index.next - 1
@@ -1482,7 +1482,9 @@ mod cross_files {
             if self.cell(slot).set(Box::new(reader)).is_err() {
                 return Err(Self::lost(slot));
             }
-            index.entries.insert(path, (slot, owner));
+            index
+                .entries
+                .insert(path.to_path_buf(), (slot, CrossFileOwner::from(owner)));
             Ok(slot)
         }
 
@@ -1643,7 +1645,9 @@ pub struct Hdf5Reader {
     /// [`DatasetAccess::virtual_prefix`] is a per-open property, so two
     /// virtual datasets naming one source file name can legitimately reach
     /// two different files.
-    vds_resolved: std::sync::Mutex<std::collections::BTreeMap<(String, String), VdsSource>>,
+    vds_resolved: std::sync::Mutex<
+        std::collections::BTreeMap<String, std::collections::BTreeMap<String, VdsSource>>,
+    >,
     /// What each external link's stored file name resolved to, keyed by that
     /// name exactly as the link holds it.
     ///
@@ -1716,7 +1720,7 @@ pub(crate) type DatasetOpenToken = std::sync::Arc<()>;
 #[derive(Clone)]
 enum VdsSource {
     ThisFile,
-    Other(PathBuf),
+    Other(std::sync::Arc<Path>),
 }
 
 /// What holds a file this reader opened on another file's behalf open, which is the same question as how
@@ -1773,19 +1777,35 @@ impl CrossFileOwner {
     /// Record that `also` now names this file too, keeping whichever
     /// ownership outlives the other. [`Reader`](Self::Reader) outlives every
     /// virtual open, so once a file is held that way it stays held.
-    fn widen(&mut self, also: CrossFileOwner) {
+    fn widen(&mut self, also: Claim<'_>) {
         match (&mut *self, also) {
             (CrossFileOwner::Reader, _) => {}
-            (slot, CrossFileOwner::Reader) => *slot = CrossFileOwner::Reader,
-            (CrossFileOwner::VirtualOpens(have), CrossFileOwner::VirtualOpens(more)) => {
-                have.extend(more)
+            (slot, Claim::Reader) => *slot = CrossFileOwner::Reader,
+            (CrossFileOwner::VirtualOpens(have), Claim::VirtualOpen(vds)) => {
+                if !have.contains(vds) {
+                    have.insert(vds.to_string());
+                }
             }
         }
     }
+}
 
-    /// The owner of a source file one virtual dataset named.
-    fn virtual_open(vds: &str) -> Self {
-        CrossFileOwner::VirtualOpens(std::iter::once(vds.to_string()).collect())
+/// The [`CrossFileOwner`] one crossing asks for: the reader itself, or the
+/// virtual dataset at this canonical path.
+#[derive(Clone, Copy)]
+enum Claim<'a> {
+    Reader,
+    VirtualOpen(&'a str),
+}
+
+impl From<Claim<'_>> for CrossFileOwner {
+    fn from(claim: Claim<'_>) -> Self {
+        match claim {
+            Claim::Reader => CrossFileOwner::Reader,
+            Claim::VirtualOpen(vds) => {
+                CrossFileOwner::VirtualOpens(std::iter::once(vds.to_string()).collect())
+            }
+        }
     }
 }
 
@@ -4799,7 +4819,7 @@ impl Hdf5Reader {
     /// previous link to the same resolved path already opened.
     fn external_target(&self, link: &str, file: &str) -> IoResult<&Hdf5Reader> {
         let resolved = self.external_target_path(link, file)?;
-        self.cross_file(resolved, CrossFileOwner::Reader)
+        self.cross_file(&resolved, Claim::Reader)
     }
 
     /// [`external_target`](Self::external_target), exclusively.
@@ -4807,7 +4827,7 @@ impl Hdf5Reader {
         let resolved = self.external_target_path(link, file)?;
         let open = self.cross_file_opener();
         self.external
-            .get_or_open_mut(resolved, CrossFileOwner::Reader, open)
+            .get_or_open_mut(&resolved, Claim::Reader, open)
     }
 
     /// Open `resolved`, or hand back the handle a previous crossing to the
@@ -4825,7 +4845,7 @@ impl Hdf5Reader {
     /// by both kinds of crossing, and the wider ownership wins: a file an
     /// external link holds for this reader's life does not start expiring
     /// with a virtual dataset that also names it.
-    fn cross_file(&self, resolved: PathBuf, owner: CrossFileOwner) -> IoResult<&Hdf5Reader> {
+    fn cross_file(&self, resolved: &Path, owner: Claim<'_>) -> IoResult<&Hdf5Reader> {
         self.external
             .get_or_open(resolved, owner, self.cross_file_opener())
     }
@@ -4910,8 +4930,10 @@ impl Hdf5Reader {
         // does too: it re-runs `H5D__virtual_open_source_dset` whenever the
         // source dataset is still unopened (H5Dvirtual.c:1421-1423,
         // :2558-2561).
-        let key = (vds.to_string(), file_name.to_string());
-        let held = lock_cache(&self.vds_resolved).get(&key).cloned();
+        let held = lock_cache(&self.vds_resolved)
+            .get(vds)
+            .and_then(|by_name| by_name.get(file_name))
+            .cloned();
         let resolved = match held {
             Some(resolved) => resolved,
             None => {
@@ -4922,10 +4944,12 @@ impl Hdf5Reader {
                 let resolved = if self.handle.is_open_at(&self.path, &path) {
                     VdsSource::ThisFile
                 } else {
-                    VdsSource::Other(path)
+                    VdsSource::Other(path.into())
                 };
                 lock_cache(&self.vds_resolved)
-                    .entry(key)
+                    .entry(vds.to_string())
+                    .or_default()
+                    .entry(file_name.to_string())
                     .or_insert(resolved)
                     .clone()
             }
@@ -4937,9 +4961,7 @@ impl Hdf5Reader {
             {
                 Some(origin)
             }
-            VdsSource::Other(path) => self
-                .cross_file(path, CrossFileOwner::virtual_open(vds))
-                .ok(),
+            VdsSource::Other(path) => self.cross_file(&path, Claim::VirtualOpen(vds)).ok(),
         }
     }
 
@@ -5588,7 +5610,7 @@ impl Hdf5Reader {
         let path = match &file {
             None => self.path_for_object(address).map(str::to_string),
             Some(name) => self
-                .cross_file(PathBuf::from(name), CrossFileOwner::Reader)
+                .cross_file(Path::new(name), Claim::Reader)
                 .ok()
                 .and_then(|target| target.path_for_object(address).map(str::to_string)),
         };
