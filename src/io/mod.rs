@@ -4,6 +4,7 @@
 //! and SWMR (Single Writer Multiple Reader) protocol support.
 
 pub mod allocator;
+pub(crate) mod box_tree;
 pub(crate) mod chunk_grid;
 pub(crate) mod chunk_lookup;
 pub mod file_handle;

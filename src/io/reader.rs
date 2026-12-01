@@ -57,6 +57,7 @@ use crate::format::symbol_table::SymbolTableNode;
 use crate::format::{BlockReader, FormatContext, UNDEF_ADDR};
 
 use crate::format::selection::check_hyperslab;
+use crate::io::box_tree::{BoxEntry, BoxTree};
 use crate::io::chunk_lookup::{self, BlockCache, ChunkIndexView, ChunkRecord, IndexKind};
 use crate::io::file_handle::{FileHandle, ReadDst};
 use crate::io::hyperslab::{
@@ -1181,22 +1182,25 @@ impl ChunkImageCacheState {
     }
 }
 
-/// The reader's dataset catalog, and the one place a dataset's chunk-index
-/// cache lives.
+/// The reader's dataset catalog, and the one place what reads derive from a
+/// catalog entry lives: its chunk-index cache and its virtual mapping plan.
 ///
-/// A [`ChunkIndexCache`] MUST describe the file exactly as the catalog entry
-/// beside it does, and MUST NOT be handed out for an index address other than
-/// the one it was read through. The fields are private to the module, so an
-/// entry is reachable read-only (`get`, `iter`, `Index`) or through
-/// [`DatasetTable::entry_mut`], which drops that entry's cache before handing
-/// out the reference: changing what an entry says about the file cannot leave
-/// a stale cache behind it. Rebuilding the table — what a SWMR refresh does —
-/// drops every cache with it.
+/// A [`ChunkIndexCache`] or [`VirtualPlan`] MUST describe the file exactly as
+/// the catalog entry beside it does, and a chunk-index cache MUST NOT be
+/// handed out for an index address other than the one it was read through.
+/// The fields are private to the module, so an entry is reachable read-only
+/// (`get`, `iter`, `Index`) or through [`DatasetTable::entry_mut`], which
+/// drops everything derived from that entry before handing out the
+/// reference: changing what an entry says about the file cannot leave a stale
+/// cache behind it. Rebuilding the table — what a SWMR refresh does — drops
+/// every plan with it, and every chunk-index cache the refresh does not carry
+/// over by address.
 /// A chunk-index cache and the index address it was read through.
 pub(crate) type HeldChunkCache = (u64, std::sync::Arc<ChunkIndexCache>);
 
 mod dataset_table {
-    use super::{ChunkIndexCache, DatasetReadInfo, HeldChunkCache};
+    use super::{ChunkIndexCache, DatasetReadInfo, HeldChunkCache, VirtualPlan};
+    use crate::io::IoResult;
     use std::sync::{Arc, Mutex};
 
     /// The datasets the discovery walk found, in the order it found them, with
@@ -1213,14 +1217,19 @@ mod dataset_table {
         /// walk recorded twice keeps its first position, which is the entry a
         /// scan from the front would have found.
         by_name: std::collections::HashMap<String, usize>,
-        /// Per entry, its chunk-index cache. Parallel to `list`.
-        chunk_cache: Vec<ChunkCacheSlot>,
+        /// Per entry, what reads derive from it. Parallel to `list`.
+        derived: Vec<Derived>,
     }
 
-    /// The index address one entry's chunk-index cache was read through, and
-    /// the cache. Locked only to fetch or replace the cache, so reads of
-    /// different datasets never wait on each other.
-    type ChunkCacheSlot = Mutex<Option<HeldChunkCache>>;
+    /// The index address one entry's chunk-index cache was read through and
+    /// the cache, and the entry's virtual mapping plan. Each is locked only
+    /// to fetch or replace it, so reads of different datasets never wait on
+    /// each other.
+    #[derive(Default)]
+    struct Derived {
+        chunk_cache: Mutex<Option<HeldChunkCache>>,
+        virtual_plan: Mutex<Option<Arc<VirtualPlan>>>,
+    }
 
     impl DatasetTable {
         pub(super) fn new(list: Vec<DatasetReadInfo>) -> Self {
@@ -1228,11 +1237,11 @@ mod dataset_table {
             for (i, ds) in list.iter().enumerate() {
                 by_name.entry(ds.name.clone()).or_insert(i);
             }
-            let chunk_cache = list.iter().map(|_| Mutex::new(None)).collect();
+            let derived = list.iter().map(|_| Derived::default()).collect();
             Self {
                 list,
                 by_name,
-                chunk_cache,
+                derived,
             }
         }
 
@@ -1244,14 +1253,17 @@ mod dataset_table {
             let i = self.list.len();
             self.by_name.entry(info.name.clone()).or_insert(i);
             self.list.push(info);
-            self.chunk_cache.push(Mutex::new(cache));
+            self.derived.push(Derived {
+                chunk_cache: Mutex::new(cache),
+                ..Derived::default()
+            });
             i
         }
 
         pub(super) fn into_chunk_caches(self) -> Vec<Option<HeldChunkCache>> {
-            self.chunk_cache
+            self.derived
                 .into_iter()
-                .map(|slot| slot.into_inner().ok().flatten())
+                .map(|d| d.chunk_cache.into_inner().ok().flatten())
                 .collect()
         }
 
@@ -1270,14 +1282,32 @@ mod dataset_table {
         }
 
         /// The entry at `i`, mutably. Whatever the caller changes about it may
-        /// be what the chunk-index cache was read against, so that cache goes
-        /// first: this is the only way to a `&mut DatasetReadInfo`, which is
-        /// what keeps the cache from outliving the entry it describes. A read
-        /// still holding the old cache holds a borrow of the table, so none
-        /// can be running.
+        /// be what its chunk-index cache or virtual mapping plan was derived
+        /// from, so both go first: this is the only way to a
+        /// `&mut DatasetReadInfo`, which is what keeps them from outliving the
+        /// entry they describe. A read still holding either holds a borrow of
+        /// the table, so none can be running.
         pub(super) fn entry_mut(&mut self, i: usize) -> &mut DatasetReadInfo {
-            self.chunk_cache[i] = Mutex::new(None);
+            self.derived[i] = Derived::default();
             &mut self.list[i]
+        }
+
+        /// Entry `i`'s virtual mapping plan, built by `build` when none is
+        /// held. A poisoned slot hands out a plan it does not keep.
+        pub(super) fn virtual_plan(
+            &self,
+            i: usize,
+            build: impl FnOnce() -> IoResult<VirtualPlan>,
+        ) -> IoResult<Arc<VirtualPlan>> {
+            let Ok(mut slot) = self.derived[i].virtual_plan.lock() else {
+                return build().map(Arc::new);
+            };
+            if let Some(plan) = &*slot {
+                return Ok(Arc::clone(plan));
+            }
+            let plan = Arc::new(build()?);
+            *slot = Some(Arc::clone(&plan));
+            Ok(plan)
         }
 
         /// Entry `i`'s chunk-index cache for the index at `index_address`,
@@ -1286,7 +1316,7 @@ mod dataset_table {
         /// was held for the old one goes. A poisoned slot hands out an empty
         /// cache it does not keep.
         pub(super) fn chunk_cache(&self, i: usize, index_address: u64) -> Arc<ChunkIndexCache> {
-            let Ok(mut slot) = self.chunk_cache[i].lock() else {
+            let Ok(mut slot) = self.derived[i].chunk_cache.lock() else {
                 return Arc::default();
             };
             match &*slot {
@@ -1301,7 +1331,7 @@ mod dataset_table {
 
         #[cfg(test)]
         pub(super) fn held_at(&self, i: usize) -> Option<HeldChunkCache> {
-            self.chunk_cache.get(i)?.lock().ok()?.clone()
+            self.derived.get(i)?.chunk_cache.lock().ok()?.clone()
         }
 
         /// Entry `i`'s chunk-index cache, if one is held for `index_address`.
@@ -1311,7 +1341,7 @@ mod dataset_table {
             i: usize,
             index_address: u64,
         ) -> Option<Arc<ChunkIndexCache>> {
-            match &*self.chunk_cache.get(i)?.lock().ok()? {
+            match &*self.derived.get(i)?.chunk_cache.lock().ok()? {
                 Some((addr, cache)) if *addr == index_address => Some(Arc::clone(cache)),
                 _ => None,
             }
@@ -2141,6 +2171,50 @@ fn built_names(m: &VirtualMapping, blockno: u64) -> IoResult<VirtualMapping> {
         source_dset_name: parse_source_name(&m.source_dset_name)?.build(blockno),
         ..m.clone()
     })
+}
+
+/// A virtual dataset's mappings as its reads find them: the concrete
+/// mappings one resolution makes of the stored list, with each virtual
+/// selection's bounding box packed in a [`BoxTree`]
+/// (`H5D__virtual_build_tree`, H5Dvirtual.c). A selection with no box of the
+/// dataset's rank (`H5S_SEL_ALL`, `H5S_SEL_NONE`) is met by every read.
+struct VirtualPlan {
+    mappings: Vec<VirtualMapping>,
+    tree: BoxTree,
+    unboxed: Vec<usize>,
+}
+
+impl VirtualPlan {
+    fn new(
+        list: &VirtualMappingList,
+        resolution: &[MappingResolution],
+        rank: usize,
+    ) -> IoResult<Self> {
+        let mappings = concrete_virtual_mappings(list, resolution)?;
+        let (mut boxed, mut unboxed) = (Vec::new(), Vec::new());
+        for (i, m) in mappings.iter().enumerate() {
+            match m.virtual_selection.bounds() {
+                Some((lo, hi)) if lo.len() == rank => boxed.push(BoxEntry::new(i, lo, hi)),
+                _ => unboxed.push(i),
+            }
+        }
+        Ok(Self {
+            tree: BoxTree::new(rank, boxed),
+            mappings,
+            unboxed,
+        })
+    }
+
+    /// The mappings whose virtual selection's bounding box meets the
+    /// non-empty region `[starts, starts + counts)`, in mapping order, which
+    /// is the order a later mapping overwrites an earlier one in.
+    fn meeting(&self, starts: &[u64], counts: &[u64]) -> impl Iterator<Item = &VirtualMapping> {
+        let hi: Vec<u64> = starts.iter().zip(counts).map(|(s, c)| s + c - 1).collect();
+        let mut hits = self.unboxed.clone();
+        self.tree.search(starts, &hi, &mut hits);
+        hits.sort_unstable();
+        hits.into_iter().map(|i| &self.mappings[i])
+    }
 }
 
 /// Recursion bound for open-time virtual-extent resolution.
@@ -6288,13 +6362,12 @@ impl Hdf5Reader {
         if counts.contains(&0) {
             return Ok(());
         }
-        let info = self
-            .dataset_info(name)
-            .ok_or_else(|| crate::io::IoError::NotFound(name.to_string()))?;
+        let pos = self.dataset_position(name)?;
+        let info = &self.datasets[pos];
         let dims = view.dims(info);
         let datatype = &info.datatype;
         let element_size = datatype.element_size() as u64;
-        let Some(mappings) = &info.virtual_mappings else {
+        let Some(list) = &info.virtual_mappings else {
             // No mapping list written yet: every element is unmapped, and
             // `out` is already the fill value the caller pre-filled it with.
             return Ok(());
@@ -6302,27 +6375,22 @@ impl Hdf5Reader {
         // Every unlimited mapping is replaced by the concrete one its
         // resolution makes it, so the walk below only ever sees bounded
         // selections.
-        let resolution = match &view.resolved {
-            Some((_, resolution)) => resolution.as_slice(),
-            None => info.virtual_resolution.as_deref().unwrap_or_default(),
+        let plan = match &view.resolved {
+            Some((_, resolution)) => {
+                std::sync::Arc::new(VirtualPlan::new(list, resolution, dims.len())?)
+            }
+            None => self.datasets.virtual_plan(pos, || {
+                let resolution = info.virtual_resolution.as_deref().unwrap_or_default();
+                VirtualPlan::new(list, resolution, dims.len())
+            })?,
         };
-        let mappings = concrete_virtual_mappings(mappings, resolution)?;
         // The same properties the extent resolved under reach every source
         // (H5Dvirtual.c:2224-2226, :901-902), so a source that is itself a
         // virtual dataset is read the same way this one is.
         let canonical = self.canonical_path(name);
         let access = &view.access;
 
-        for mapping in &mappings {
-            let meets_region = mapping.virtual_selection.bounds().is_none_or(|(lo, hi)| {
-                lo.iter()
-                    .zip(&hi)
-                    .zip(starts.iter().zip(counts))
-                    .all(|((&l, &h), (&s, &c))| l < s + c && h >= s)
-            });
-            if !meets_region {
-                continue;
-            }
+        for mapping in plan.meeting(starts, counts) {
             let virtual_sel = mapping.virtual_selection.resolve(dims).map_err(|e| {
                 crate::io::IoError::InvalidState(format!(
                     "dataset {name:?}: virtual mapping's virtual selection is not \

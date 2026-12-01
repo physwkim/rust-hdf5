@@ -259,6 +259,63 @@ fn every_region_of_a_mixed_virtual_dataset_reads_what_the_whole_holds() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Mapping `k` of 60 covers `[59 - k, 79 - k)`. libhdf5 leaves overlapping
+/// mappings undefined (H5Dvirtual.c); 1.14.6 lets the later listed one hold
+/// the element, as this crate does, while 2.0.0 at 50 mappings or more
+/// follows its mapping tree and reads 77 of these 79 elements from another.
+#[test]
+fn where_many_mappings_overlap_the_last_listed_holds_the_element() {
+    const N: u64 = 60;
+    const LEN: u64 = 20;
+    let dir = tmp_dir("overlap");
+    let path = dir.join("main.h5");
+    let value = |k: u64, j: u64| (1000 * k + j) as i32;
+    {
+        let file = H5File::create(&path).unwrap();
+        let mut builder = file
+            .new_dataset::<i32>()
+            .shape([(N - 1 + LEN) as usize])
+            .fill_value(-1);
+        for k in 0..N {
+            let data: Vec<i32> = (0..LEN).map(|j| value(k, j)).collect();
+            file.new_dataset::<i32>()
+                .shape([LEN as usize])
+                .create(&format!("s{k}"))
+                .unwrap()
+                .write_raw(&data)
+                .unwrap();
+            builder = builder.virtual_mapping(
+                boxed(&[N - 1 - k], &[LEN]),
+                ".",
+                &format!("s{k}"),
+                Selection::All,
+            );
+        }
+        builder.create("v").unwrap();
+        file.close().unwrap();
+    }
+    let want: Vec<i32> = (0..N - 1 + LEN)
+        .map(|c| {
+            let k = (N - 1).min(N - 1 + LEN - 1 - c);
+            value(k, c + k + 1 - N)
+        })
+        .collect();
+    let file = H5File::open(&path).unwrap();
+    let v = file.dataset("v").unwrap();
+    assert_eq!(v.read_raw::<i32>().unwrap(), want);
+    for start in 0..want.len() {
+        for count in 1..=want.len() - start {
+            assert_eq!(
+                v.read_slice::<i32>(&[start], &[count]).unwrap(),
+                want[start..start + count],
+                "region at {start} of {count}"
+            );
+        }
+    }
+    drop((v, file));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// An unlimited mapping and a printf one are read by region through the
 /// concrete mappings their resolution makes them.
 #[test]
