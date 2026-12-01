@@ -157,7 +157,7 @@ impl H5Attribute {
     /// [`write_string`](Self::write_string) / [`write_array`](Self::write_array).
     pub fn write_string_array(&self, values: &[&str]) -> Result<()> {
         // Product of an empty shape is 1 (a scalar holds one element).
-        let expected: usize = self.write_dims.iter().product();
+        let expected = crate::dataset::element_count(&self.write_dims, "shape")?;
         if values.len() != expected {
             return Err(Hdf5Error::InvalidState(format!(
                 "attribute '{}' shape {:?} needs {} elements, got {}",
@@ -205,7 +205,7 @@ impl H5Attribute {
     /// ```
     pub fn write_object_references(&self, paths: &[&str]) -> Result<()> {
         // Product of an empty shape is 1 (a scalar holds one element).
-        let expected: usize = self.write_dims.iter().product();
+        let expected = crate::dataset::element_count(&self.write_dims, "shape")?;
         if paths.len() != expected {
             return Err(Hdf5Error::InvalidState(format!(
                 "attribute '{}' shape {:?} needs {} references, got {}",
@@ -281,7 +281,7 @@ impl H5Attribute {
     /// ```
     pub fn write_array<T: crate::types::H5Type>(&self, values: &[T]) -> Result<()> {
         // Product of an empty shape is 1 (a scalar holds one element).
-        let expected: usize = self.write_dims.iter().product();
+        let expected = crate::dataset::element_count(&self.write_dims, "shape")?;
         if values.len() != expected {
             return Err(Hdf5Error::InvalidState(format!(
                 "attribute '{}' shape {:?} needs {} elements, got {}",

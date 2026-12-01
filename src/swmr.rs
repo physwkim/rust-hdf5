@@ -556,12 +556,8 @@ impl SwmrFileWriter {
         dims: &[u64],
         data: &[T],
     ) -> Result<usize> {
-        let expected: u64 = if dims.is_empty() {
-            1
-        } else {
-            dims.iter().product()
-        };
-        if data.len() as u64 != expected {
+        let expected = crate::dataset::element_count(dims, "shape")?;
+        if data.len() != expected {
             return Err(crate::error::Hdf5Error::InvalidState(format!(
                 "write_dataset: data has {} elements but shape {dims:?} needs {expected}",
                 data.len()
@@ -590,10 +586,12 @@ impl SwmrFileWriter {
         dims: &[u64],
         data: &[u8],
     ) -> Result<usize> {
-        let expected = dims.iter().product::<u64>() * datatype.element_size() as u64;
-        if data.len() as u64 != expected {
+        let n = crate::dataset::element_count(dims, "shape")?;
+        let size = datatype.element_size() as usize;
+        if n.checked_mul(size) != Some(data.len()) {
             return Err(Hdf5Error::InvalidState(format!(
-                "write_dataset_typed: data has {} bytes but shape {dims:?} needs {expected}",
+                "write_dataset_typed: data has {} bytes but shape {dims:?} needs {n} elements \
+                 of {size} bytes",
                 data.len()
             )));
         }
@@ -1198,8 +1196,8 @@ fn bytes_to_typed<T: H5Type>(mut raw: Vec<u8>, datatype: &DatatypeMessage) -> Re
 /// The array attribute message for `values` of shape `dims`, whose product
 /// must be the value count (an empty shape is a scalar, one value).
 fn array_attr<T: H5Type>(name: &str, dims: &[u64], values: &[T]) -> Result<AttributeMessage> {
-    let expected: u64 = dims.iter().product();
-    if values.len() as u64 != expected {
+    let expected = crate::dataset::element_count(dims, "shape")?;
+    if values.len() != expected {
         return Err(crate::error::Hdf5Error::InvalidState(format!(
             "attribute '{name}': {} values but shape {dims:?} needs {expected}",
             values.len()

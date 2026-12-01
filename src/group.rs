@@ -882,7 +882,7 @@ impl H5Group {
         values: &[T],
         shape: &[usize],
     ) -> Result<()> {
-        let n: usize = shape.iter().product();
+        let n = crate::dataset::element_count(shape, "shape")?;
         if values.len() != n {
             return Err(Hdf5Error::InvalidState(format!(
                 "attribute '{name}' shape {shape:?} needs {n} elements, got {}",
@@ -926,7 +926,7 @@ impl H5Group {
         values: &[&str],
         shape: &[usize],
     ) -> Result<()> {
-        let n: usize = shape.iter().product();
+        let n = crate::dataset::element_count(shape, "shape")?;
         if values.len() != n {
             return Err(Hdf5Error::InvalidState(format!(
                 "attribute '{name}' shape {shape:?} needs {n} elements, got {}",

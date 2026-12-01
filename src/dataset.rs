@@ -1964,16 +1964,16 @@ impl DatasetAccess {
     }
 }
 
-/// Elements a selection of `counts` holds, refusing a product that overflows
-/// `usize` rather than wrapping it into a small allocation.
-fn element_count(counts: &[u64]) -> Result<usize> {
-    counts
-        .iter()
-        .try_fold(1usize, |acc, &c| {
-            usize::try_from(c).ok().and_then(|c| acc.checked_mul(c))
-        })
+/// Elements a `what` of `dims` holds, refusing a count past `usize` rather
+/// than wrapping it into a small one.
+pub(crate) fn element_count<D>(dims: &[D], what: &str) -> Result<usize>
+where
+    D: Copy + TryInto<u64> + std::fmt::Debug,
+{
+    crate::format::messages::dataspace::element_count(dims)
+        .and_then(|n| usize::try_from(n).ok())
         .ok_or_else(|| {
-            Hdf5Error::InvalidState(format!("selection {counts:?} has more elements than usize"))
+            Hdf5Error::InvalidState(format!("a {what} of {dims:?} has more elements than usize"))
         })
 }
 
@@ -3514,7 +3514,7 @@ impl H5Dataset {
             // ahead of the reader's own check, so a selection the extent
             // does not admit must be refused before its size is computed.
             check_hyperslab(&info.dataspace.dims, &starts_u64, &counts_u64)?;
-            let count = element_count(&counts_u64)?;
+            let count = element_count(&counts_u64, "selection")?;
             // The selection lands in the vector this returns, so its bytes
             // are touched once instead of being read into a byte buffer and
             // copied into a second one of the same size.
@@ -3568,7 +3568,7 @@ impl H5Dataset {
             .zip(&block_u64)
             .map(|(&c, &b)| c.saturating_mul(b))
             .collect();
-        let n = element_count(&selected)?;
+        let n = element_count(&selected, "selection")?;
         self.read_with(|reader, name| {
             let (owner, pos) = reader.locate(name)?;
             read_image_into_new(n, |image| {
@@ -3694,7 +3694,7 @@ impl H5Dataset {
                 // selection the extent does not admit is refused for that
                 // reason, not for the size it would have had.
                 check_hyperslab(&writer.dataset_dims(*index), &starts_u64, &counts_u64)?;
-                let expected = element_count(&counts_u64)?;
+                let expected = element_count(&counts_u64, "selection")?;
                 if data.len() != expected {
                     return Err(Hdf5Error::InvalidState(format!(
                         "data length {} does not match slice size {}",
@@ -4303,7 +4303,7 @@ impl H5Dataset {
             let kind = numeric::classify(&info.datatype)?;
             // bounds before sizing, as in `read_slice`
             check_hyperslab(&info.dataspace.dims, &starts_u64, &counts_u64)?;
-            let bytes = element_count(&counts_u64)?
+            let bytes = element_count(&counts_u64, "selection")?
                 .checked_mul(kind.element_size())
                 .ok_or_else(|| {
                     Hdf5Error::InvalidState(format!(

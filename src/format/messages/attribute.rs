@@ -104,8 +104,9 @@ impl AttributeMessage {
         data: Vec<u8>,
     ) -> Self {
         debug_assert_eq!(
-            data.len() as u64,
-            dims.iter().product::<u64>() * datatype.element_size() as u64,
+            Some(data.len() as u64),
+            super::dataspace::element_count(dims)
+                .and_then(|n| n.checked_mul(datatype.element_size() as u64)),
             "array_numeric data length must equal product(dims) * element_size"
         );
         Self {

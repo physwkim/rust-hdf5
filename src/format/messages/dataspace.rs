@@ -65,6 +65,19 @@ pub struct DataspaceMessage {
     pub max_dims: Option<Vec<u64>>,
 }
 
+/// The elements an extent of `dims` holds, `None` past `u64`. A zero
+/// dimension makes it zero whatever the others are.
+pub(crate) fn element_count<D: Copy + TryInto<u64>>(dims: &[D]) -> Option<u64> {
+    let mut n = Some(1u64);
+    for &d in dims {
+        match d.try_into().ok()? {
+            0 => return Some(0),
+            d => n = n.and_then(|n| n.checked_mul(d)),
+        }
+    }
+    n
+}
+
 impl DataspaceMessage {
     // ------------------------------------------------------------------ factories
 
@@ -175,7 +188,7 @@ impl DataspaceMessage {
         match self.class {
             DataspaceClass::Null => Some(0),
             DataspaceClass::Scalar => Some(1),
-            DataspaceClass::Simple => self.dims.iter().try_fold(1u64, |n, &d| n.checked_mul(d)),
+            DataspaceClass::Simple => element_count(&self.dims),
         }
     }
 

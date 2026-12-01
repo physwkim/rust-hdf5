@@ -535,7 +535,7 @@ impl H5File {
         shape: &[usize],
     ) -> Result<()> {
         use crate::format::messages::attribute::AttributeMessage;
-        let n: usize = shape.iter().product();
+        let n = crate::dataset::element_count(shape, "shape")?;
         if values.len() != n {
             return Err(Hdf5Error::InvalidState(format!(
                 "attribute '{name}' shape {shape:?} needs {n} elements, got {}",
@@ -581,7 +581,7 @@ impl H5File {
         values: &[&str],
         shape: &[usize],
     ) -> Result<()> {
-        let n: usize = shape.iter().product();
+        let n = crate::dataset::element_count(shape, "shape")?;
         if values.len() != n {
             return Err(Hdf5Error::InvalidState(format!(
                 "attribute '{name}' shape {shape:?} needs {n} elements, got {}",

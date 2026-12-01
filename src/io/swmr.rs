@@ -501,9 +501,8 @@ impl SwmrWriter {
 
         // `data` must hold exactly one frame.
         let elem_size = self.writer.ds(ds_index).lock().datatype.element_size() as usize;
-        let frame_elems: u64 = dims[1..].iter().product();
-        let expected = frame_elems as usize * elem_size;
-        if data.len() != expected {
+        let expected = crate::io::writer::byte_len(&dims[1..], elem_size as u64, "frame")?;
+        if data.len() as u64 != expected {
             return Err(crate::io::IoError::InvalidState(format!(
                 "append_frame: data is {} bytes, expected {expected} for one frame",
                 data.len()
@@ -715,10 +714,10 @@ impl SwmrWriter {
     fn append_frame_banded(&mut self, ds_index: usize, data: &[u8]) -> IoResult<()> {
         let (frame_bytes, frames_per_chunk) = {
             let bb = &self.band_buffers[&ds_index];
-            let elems: u64 = bb.frame_dims.iter().product();
-            (elems as usize * bb.elem_size, bb.frames_per_chunk)
+            let bytes = crate::io::writer::byte_len(&bb.frame_dims, bb.elem_size as u64, "frame")?;
+            (bytes, bb.frames_per_chunk)
         };
-        if data.len() != frame_bytes {
+        if data.len() as u64 != frame_bytes {
             return Err(crate::io::IoError::InvalidState(format!(
                 "append_frame: data is {} bytes, expected {frame_bytes} for one frame",
                 data.len()

@@ -12718,7 +12718,12 @@ impl Hdf5Writer {
         let scope = self.attr_scope(target)?;
         // An empty `dims` is the scalar shape, whose one element the empty
         // product already reports.
-        let elements: u64 = dims.iter().product();
+        let elements =
+            crate::format::messages::dataspace::element_count(dims).ok_or_else(|| {
+                crate::io::IoError::InvalidState(format!(
+                    "attribute '{name}' shape {dims:?} has more elements than u64"
+                ))
+            })?;
         if elements != paths.len() as u64 {
             return Err(crate::io::IoError::InvalidState(format!(
                 "attribute '{name}' shape {dims:?} needs {elements} references, got {}",
@@ -13627,7 +13632,11 @@ impl Hdf5Writer {
         use crate::format::global_heap::encode_vlen_reference;
         use crate::format::messages::datatype::DatatypeMessage;
 
-        let n: u64 = dims.iter().product();
+        let n = crate::format::messages::dataspace::element_count(dims).ok_or_else(|| {
+            crate::io::IoError::InvalidState(format!(
+                "dataset '{name}' shape {dims:?} has more elements than u64"
+            ))
+        })?;
         if n != strings.len() as u64 {
             return Err(crate::io::IoError::InvalidState(format!(
                 "dataset '{name}' shape {dims:?} needs {n} strings, got {}",
