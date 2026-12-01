@@ -362,7 +362,7 @@ impl Layout {
         // Partition by the same rule as `H5HF_insert`: the size decides, not the
         // caller.
         let (managed, huge): (Vec<usize>, Vec<usize>) =
-            (0..lengths.len()).partition(|&i| (lengths[i] as u64) < params.max_man_size as u64);
+            (0..lengths.len()).partition(|&i| (lengths[i] as u64) <= params.max_man_size as u64);
         let mut layout = Self {
             header: FractalHeapHeader::new(params, filters, ctx),
             lengths: lengths.to_vec(),
@@ -1040,8 +1040,8 @@ mod tests {
 
     #[test]
     fn an_object_too_big_for_a_managed_block_goes_huge() {
-        // At and above `max_man_size` the object leaves the managed blocks.
-        let objects = vec![obj(7, 4096), obj(9, 20), obj(3, 100_000)];
+        // Only past `max_man_size` does an object leave the managed blocks.
+        let objects = vec![obj(7, 4097), obj(9, 4096), obj(3, 100_000)];
         let ctx = ctx();
         let params = HeapParams::object_header();
         let mut file = MemFile::new();
@@ -1055,7 +1055,7 @@ mod tests {
         let heap_buf = file.read_block(built.header_addr, 512).unwrap();
         let header = FractalHeapHeader::decode(&heap_buf, &ctx).unwrap();
         assert_eq!(header.huge_nobjs, 2);
-        assert_eq!(header.huge_size, 4096 + 100_000);
+        assert_eq!(header.huge_size, 4097 + 100_000);
         assert_eq!(header.man_nobjs, 1);
         assert_ne!(header.huge_bt2_addr, UNDEF_ADDR);
         assert!(matches!(

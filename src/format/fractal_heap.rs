@@ -55,8 +55,8 @@ pub struct FractalHeapHeader {
     pub io_filters: Option<HeapFilters>,
     /// Whether direct blocks carry a trailing checksum.
     pub checksum_dblocks: bool,
-    /// Largest object size the managed blocks accept; anything at or above it
-    /// is stored as a "huge" object instead.
+    /// Largest object size the managed blocks accept; anything above it is
+    /// stored as a "huge" object instead.
     pub max_man_size: u32,
     /// Last "huge" object ID handed out; the next one is this plus one
     /// (`H5HF__huge_new_id` pre-increments, so ID 0 is never used).
@@ -559,7 +559,7 @@ pub struct HeapParams {
     pub start_root_rows: u16,
     /// Whether direct blocks carry a checksum.
     pub checksum_dblocks: bool,
-    /// Objects this size or larger bypass the managed blocks.
+    /// Objects larger than this bypass the managed blocks (`H5HF_insert`).
     pub max_man_size: u32,
 }
 
