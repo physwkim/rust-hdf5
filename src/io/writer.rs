@@ -25,6 +25,7 @@ use crate::format::chunk_index::fixed_array::{
 use crate::format::creation_order::CreationOrder;
 use crate::format::dense_attr::{build_dense_attribute_bodies, DenseAttributeBody};
 use crate::format::dense_link::build_dense_links;
+use crate::format::fractal_heap::HeapFilters;
 use crate::format::free_space::{
     self, FreeSection, FreeSpaceClass, FreeSpaceHeader, FreeSpaceManager,
 };
@@ -10951,7 +10952,17 @@ impl Hdf5Writer {
                 continue;
             }
             let messages: Vec<LinkMessage> = links.into_iter().map(|l| l.link).collect();
-            let dense = build_dense_links(&messages, &self.ctx, order, &mut |len| {
+            let header = match scope {
+                LinkScope::Root => AttrScope::Root,
+                LinkScope::Group(g) => AttrScope::Group(g),
+            };
+            let filters = self
+                .carried
+                .get(&header)
+                .and_then(|c| c.iter().find(|m| m.msg_type == MSG_FILTER_PIPELINE))
+                .map(|m| HeapFilters::new(m.data.clone()))
+                .transpose()?;
+            let dense = build_dense_links(&messages, filters, &self.ctx, order, &mut |len| {
                 self.allocator.allocate(len, FreeSpaceClass::Metadata)
             })?;
             for block in &dense.blocks {

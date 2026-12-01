@@ -634,6 +634,24 @@ pub fn apply_filters(pipeline: &FilterPipeline, data: &[u8]) -> FormatResult<Vec
     Ok(buf.unwrap_or_else(|| data.to_vec()))
 }
 
+/// [`apply_filters`] as `H5Z_pipeline` runs it: an optional filter that
+/// fails is skipped, and its bit set in the returned filter mask.
+pub fn apply_filters_masked(
+    pipeline: &FilterPipeline,
+    data: &[u8],
+) -> FormatResult<(Vec<u8>, u32)> {
+    let mut buf: Option<Vec<u8>> = None;
+    let mut mask = 0u32;
+    for (i, filter) in pipeline.filters.iter().enumerate() {
+        match apply_single_filter(filter, buf.as_deref().unwrap_or(data), Pass::Forward) {
+            Ok(out) => buf = Some(out),
+            Err(_) if filter.flags & FLAG_OPTIONAL != 0 && i < 32 => mask |= 1 << i,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((buf.unwrap_or_else(|| data.to_vec()), mask))
+}
+
 /// Apply the filter pipeline straight into `out`, returning the length
 /// written — [`apply_filters`] with the last stage writing where the caller
 /// wants the chunk. Output that does not fit `out` is

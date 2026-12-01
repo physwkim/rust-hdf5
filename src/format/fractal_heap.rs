@@ -21,7 +21,9 @@
 
 use crate::format::bytes::read_le_uint as read_uint;
 use crate::format::checksum::checksum_metadata;
-use crate::format::messages::filter::{reverse_filters_masked_bounded, FilterPipeline};
+use crate::format::messages::filter::{
+    apply_filters_masked, reverse_filters_masked_bounded, FilterPipeline,
+};
 use crate::format::{BlockReader, FormatContext, FormatError, FormatResult, UNDEF_ADDR};
 
 /// Fractal heap header signature.
@@ -144,6 +146,11 @@ impl HeapFilters {
     fn reverse(&self, stored: &[u8], mask: u32, image_len: usize) -> FormatResult<Vec<u8>> {
         reverse_filters_masked_bounded(&self.pipeline, stored, mask, image_len)
     }
+
+    /// The stored form of a block or huge object, and the filters it skipped.
+    pub(crate) fn apply(&self, image: &[u8]) -> FormatResult<(Vec<u8>, u32)> {
+        apply_filters_masked(&self.pipeline, image)
+    }
 }
 
 /// `log2` of a power-of-two value. Returns 0 for inputs that are not a
@@ -235,10 +242,10 @@ impl FractalHeapHeader {
     /// The caller fills in `table_addr`, `curr_root_rows` and the statistics
     /// once it has laid the blocks out — see
     /// [`build_heap`](crate::format::fractal_heap_write::build_heap).
-    pub fn new(params: &HeapParams, ctx: &FormatContext) -> Self {
+    pub fn new(params: &HeapParams, io_filters: Option<HeapFilters>, ctx: &FormatContext) -> Self {
         let mut hdr = Self {
             id_len: params.id_len,
-            io_filters: None,
+            io_filters,
             checksum_dblocks: params.checksum_dblocks,
             max_man_size: params.max_man_size,
             huge_next_id: 0,

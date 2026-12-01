@@ -24,11 +24,13 @@
 //! `H5HFbtree2.c` (`H5HF__huge_bt2_indir_encode`).
 
 use crate::format::checksum::checksum_metadata;
-use crate::format::chunk_index::btree_v2::{Bt2Tree, BT2_SPLIT_PERCENT, BT2_TYPE_FHEAP_HUGE_INDIR};
+use crate::format::chunk_index::btree_v2::{
+    Bt2Tree, BT2_SPLIT_PERCENT, BT2_TYPE_FHEAP_HUGE_FILT_INDIR, BT2_TYPE_FHEAP_HUGE_INDIR,
+};
 use std::collections::HashMap;
 
 use crate::format::fractal_heap::{
-    indirect_nrows, FractalHeapHeader, HeapParams, FHDB_SIGNATURE, FHIB_SIGNATURE,
+    indirect_nrows, FractalHeapHeader, HeapFilters, HeapParams, FHDB_SIGNATURE, FHIB_SIGNATURE,
 };
 use crate::format::{FormatContext, FormatError, FormatResult, UNDEF_ADDR};
 
@@ -75,43 +77,63 @@ pub struct BuiltHeap {
 /// (H5Aint.c:375-377), so the attribute body that goes into the heap already
 /// carries their IDs. A caller reads [`ids`](Self::ids), finishes its objects
 /// against them, and hands the result to [`finish`](Self::finish).
+///
+/// Only an unfiltered heap can be planned: a filtered block is allocated at
+/// the length its bytes compress to.
 pub struct PlannedHeap {
-    header: FractalHeapHeader,
+    layout: Layout,
     ctx: FormatContext,
     header_addr: u64,
-    /// The lengths the layout was computed from; [`finish`](Self::finish)
-    /// refuses objects that no longer match them.
-    lengths: Vec<usize>,
-    ids: Vec<Vec<u8>>,
-    /// Indirect blocks: their content is addresses, not objects.
-    managed_meta: Vec<HeapBlock>,
-    /// The huge-object index, likewise.
-    huge_meta: Vec<HeapBlock>,
-    managed: ManagedPlan,
-    huge: Vec<HugeSlot>,
+    placement: Placement,
 }
 
-/// Where the managed objects go, once their direct blocks are placed.
-struct ManagedPlan {
+/// Where every object goes in heap space, and the header describing it.
+///
+/// Nothing here depends on an object's bytes or on a file address: a managed
+/// heap ID is a heap-space offset and a length, a huge one a counter.
+struct Layout {
+    header: FractalHeapHeader,
+    lengths: Vec<usize>,
+    ids: Vec<Vec<u8>>,
     built: Vec<DirectBlock>,
-    addrs: Vec<u64>,
     /// Object indices, in placement order, each with the direct block it went
     /// into and the offset of its bytes in that block's object area.
     slots: Vec<(usize, usize, usize)>,
     overhead: usize,
+    root: ManagedRoot,
+    /// Huge objects by input index, in heap-ID order.
+    huge: Vec<usize>,
 }
 
-/// One huge object's own allocation.
-struct HugeSlot {
-    addr: u64,
-    len: u64,
-    object: usize,
+/// What the header's doubling-table address names.
+enum ManagedRoot {
+    Empty,
+    Direct,
+    Indirect { rows: usize },
 }
+
+/// Where a layout's blocks went in the file.
+///
+/// The two halves keep their blocks apart because a built heap lists them in
+/// the order libhdf5 writes them: the managed side's indirect blocks, then the
+/// direct blocks, then the huge objects, then the huge index.
+struct Placement {
+    direct: Vec<u64>,
+    huge: Vec<u64>,
+    /// Indirect blocks: their content is addresses, not objects.
+    managed_meta: Vec<HeapBlock>,
+    /// The huge-object index, likewise.
+    huge_meta: Vec<HeapBlock>,
+}
+
+/// A direct block or huge object as stored: its bytes and the filters it
+/// skipped.
+type Stored = (Vec<u8>, u32);
 
 impl PlannedHeap {
     /// One heap ID per object, in the order the lengths were given.
     pub fn ids(&self) -> &[Vec<u8>] {
-        &self.ids
+        &self.layout.ids
     }
 
     /// Address of the heap header — what an `Attribute Info` message or a
@@ -126,80 +148,31 @@ impl PlannedHeap {
     /// already handed out record each object's length, so a different one
     /// would describe bytes that are not there.
     pub fn finish(self, objects: &[Vec<u8>]) -> FormatResult<BuiltHeap> {
-        if objects.len() != self.lengths.len()
-            || objects
-                .iter()
-                .zip(&self.lengths)
-                .any(|(o, &n)| o.len() != n)
+        let lengths = &self.layout.lengths;
+        if objects.len() != lengths.len() || objects.iter().zip(lengths).any(|(o, &n)| o.len() != n)
         {
             return Err(FormatError::InvalidData(
                 "fractal heap objects do not match the lengths their layout was planned from"
                     .into(),
             ));
         }
-        let Self {
-            header,
-            ctx,
-            header_addr,
-            ids,
-            managed_meta,
-            huge_meta,
-            managed,
-            huge,
-            ..
-        } = self;
-
-        let mut blocks = managed_meta;
-        let mut images: Vec<Vec<u8>> = managed
-            .built
+        let direct = self
+            .layout
+            .direct_images(&self.ctx, self.header_addr, objects);
+        let huge = self
+            .layout
+            .huge
             .iter()
-            .map(|b| direct_prefix(&header, &ctx, header_addr, b.block_off, b.size))
+            .map(|&i| objects[i].clone())
             .collect();
-        for &(object, bi, off) in &managed.slots {
-            let start = managed.overhead + off;
-            images[bi][start..start + objects[object].len()].copy_from_slice(&objects[object]);
-        }
-        for (image, b) in images.iter_mut().zip(&managed.built) {
-            finish_direct_block(&header, &ctx, image, b.size as usize);
-        }
-        for (image, (&addr, b)) in images
-            .into_iter()
-            .zip(managed.addrs.iter().zip(&managed.built))
-        {
-            blocks.push(HeapBlock {
-                addr,
-                len: b.size,
-                image,
-            });
-        }
-        for slot in huge {
-            blocks.push(HeapBlock {
-                addr: slot.addr,
-                len: slot.len,
-                image: objects[slot.object].clone(),
-            });
-        }
-        blocks.extend(huge_meta);
-
-        let image = header.encode(&ctx);
-        blocks.insert(
-            0,
-            HeapBlock {
-                addr: header_addr,
-                len: image.len() as u64,
-                image,
-            },
-        );
-
-        Ok(BuiltHeap {
-            header_addr,
-            blocks,
-            ids,
-        })
+        Ok(self
+            .layout
+            .assemble(&self.ctx, self.header_addr, self.placement, direct, huge))
     }
 }
 
-/// Lay `objects` out as a fractal heap.
+/// Lay `objects` out as a fractal heap, run through `filters` when the heap
+/// has a pipeline.
 ///
 /// `alloc` allocates `len` bytes of file space and returns the address; it is
 /// called once per block, header included, and the returned [`BuiltHeap`]
@@ -207,12 +180,38 @@ impl PlannedHeap {
 /// them.
 pub fn build_heap(
     params: &HeapParams,
+    filters: Option<HeapFilters>,
     ctx: &FormatContext,
     objects: &[Vec<u8>],
     alloc: &mut dyn FnMut(u64) -> u64,
 ) -> FormatResult<BuiltHeap> {
     let lengths: Vec<usize> = objects.iter().map(Vec::len).collect();
-    plan_heap(params, ctx, &lengths, alloc)?.finish(objects)
+    let mut layout = Layout::new(params, filters, ctx, &lengths)?;
+    let header_addr = alloc(layout.header.encoded_size(ctx) as u64);
+
+    let store = |image: Vec<u8>| -> FormatResult<Stored> {
+        match &layout.header.io_filters {
+            None => Ok((image, 0)),
+            Some(f) => f.apply(&image),
+        }
+    };
+    let direct = layout
+        .direct_images(ctx, header_addr, objects)
+        .into_iter()
+        .map(store)
+        .collect::<FormatResult<Vec<_>>>()?;
+    let huge = layout
+        .huge
+        .iter()
+        .map(|&i| store(objects[i].clone()))
+        .collect::<FormatResult<Vec<_>>>()?;
+
+    let forms = |s: &[Stored]| -> Vec<(u64, u32)> {
+        s.iter().map(|(b, mask)| (b.len() as u64, *mask)).collect()
+    };
+    let placement = layout.place(ctx, header_addr, &forms(&direct), &forms(&huge), alloc);
+    let bytes = |s: Vec<Stored>| s.into_iter().map(|(b, _)| b).collect();
+    Ok(layout.assemble(ctx, header_addr, placement, bytes(direct), bytes(huge)))
 }
 
 /// Decide where objects of these `lengths` would go, without needing them.
@@ -225,58 +224,30 @@ pub fn plan_heap(
     lengths: &[usize],
     alloc: &mut dyn FnMut(u64) -> u64,
 ) -> FormatResult<PlannedHeap> {
-    let mut header = FractalHeapHeader::new(params, ctx);
-
-    // The header address comes first: every direct and indirect block names it
-    // in its own prefix, so nothing else can be encoded until it is known. Its
-    // size does not depend on any of them.
-    let header_addr = alloc(header.encoded_size(ctx) as u64);
-
-    let mut ids: Vec<Vec<u8>> = vec![Vec::new(); lengths.len()];
-
-    // Partition by the same rule as `H5HF_insert`: the size decides, not the
-    // caller.
-    let managed: Vec<usize> = (0..lengths.len())
-        .filter(|&i| (lengths[i] as u64) < params.max_man_size as u64)
+    let mut layout = Layout::new(params, None, ctx, lengths)?;
+    let header_addr = alloc(layout.header.encoded_size(ctx) as u64);
+    let direct: Vec<(u64, u32)> = layout.built.iter().map(|b| (b.size, 0)).collect();
+    let huge: Vec<(u64, u32)> = layout
+        .huge
+        .iter()
+        .map(|&i| (lengths[i] as u64, 0))
         .collect();
-    let huge: Vec<usize> = (0..lengths.len())
-        .filter(|&i| (lengths[i] as u64) >= params.max_man_size as u64)
-        .collect();
-
-    // The two halves keep their blocks apart because `finish` writes them in
-    // the order libhdf5 does: the managed side's indirect blocks, then the
-    // direct block images, then the huge objects, then the huge index.
-    let mut builder = HeapBuilder {
-        ctx,
-        header_addr,
-        alloc,
-        blocks: Vec::new(),
-    };
-    let managed = builder.plan_managed(&mut header, lengths, &managed, &mut ids)?;
-    let managed_meta = std::mem::take(&mut builder.blocks);
-    let huge = builder.plan_huge(&mut header, lengths, &huge, &mut ids);
-    let huge_meta = builder.blocks;
-
+    let placement = layout.place(ctx, header_addr, &direct, &huge, alloc);
     Ok(PlannedHeap {
-        header,
+        layout,
         ctx: *ctx,
         header_addr,
-        lengths: lengths.to_vec(),
-        ids,
-        managed_meta,
-        huge_meta,
-        managed,
-        huge,
+        placement,
     })
 }
 
-/// The state every heap-layout function writes through: the file context, the
-/// heap header's own address (every block prefix names it), the allocator, and
-/// the metadata blocks accumulated so far. Held together so
-/// [`plan_managed`](Self::plan_managed), [`plan_huge`](Self::plan_huge) and the
-/// recursive [`encode_indirect`](Self::encode_indirect) take only the header
-/// and the lengths being placed — the shared build state stays on `self`, the
-/// way the v2 B-tree record walk holds its constant state.
+/// The state every heap-placement function writes through: the file context,
+/// the heap header's own address (every block prefix names it), the
+/// allocator, and the metadata blocks accumulated so far. Held together so
+/// the recursive [`encode_indirect`](Self::encode_indirect) and
+/// [`place_huge`](Self::place_huge) take only the header and what is being
+/// placed — the shared build state stays on `self`, the way the v2 B-tree
+/// record walk holds its constant state.
 struct HeapBuilder<'a> {
     ctx: &'a FormatContext,
     header_addr: u64,
@@ -381,28 +352,39 @@ fn nth_direct_block(
     None
 }
 
-impl HeapBuilder<'_> {
-    /// Pack the managed objects into direct blocks and record their heap IDs.
-    ///
-    /// Only the lengths are needed: a managed heap ID is the object's
-    /// heap-space offset and its length, and a direct block's address comes
-    /// from `alloc`, so nothing here reads an object's bytes.
-    fn plan_managed(
-        &mut self,
-        header: &mut FractalHeapHeader,
+impl Layout {
+    fn new(
+        params: &HeapParams,
+        filters: Option<HeapFilters>,
+        ctx: &FormatContext,
         lengths: &[usize],
-        managed: &[usize],
-        ids: &mut [Vec<u8>],
-    ) -> FormatResult<ManagedPlan> {
+    ) -> FormatResult<Self> {
+        // Partition by the same rule as `H5HF_insert`: the size decides, not the
+        // caller.
+        let (managed, huge): (Vec<usize>, Vec<usize>) =
+            (0..lengths.len()).partition(|&i| (lengths[i] as u64) < params.max_man_size as u64);
+        let mut layout = Self {
+            header: FractalHeapHeader::new(params, filters, ctx),
+            lengths: lengths.to_vec(),
+            ids: vec![Vec::new(); lengths.len()],
+            built: Vec::new(),
+            slots: Vec::new(),
+            overhead: 0,
+            root: ManagedRoot::Empty,
+            huge,
+        };
+        layout.lay_out_managed(ctx, &managed)?;
+        layout.lay_out_huge();
+        Ok(layout)
+    }
+
+    /// Pack the managed objects into direct blocks and record their heap IDs.
+    fn lay_out_managed(&mut self, ctx: &FormatContext, managed: &[usize]) -> FormatResult<()> {
         if managed.is_empty() {
-            return Ok(ManagedPlan {
-                built: Vec::new(),
-                addrs: Vec::new(),
-                slots: Vec::new(),
-                overhead: 0,
-            });
+            return Ok(());
         }
-        let overhead = direct_overhead(header, self.ctx);
+        let header = &mut self.header;
+        let overhead = direct_overhead(header, ctx);
         let counts = direct_block_counts(header);
         let root_rows = header.row_block_size.len();
         let mut built: Vec<DirectBlock> = Vec::new();
@@ -413,7 +395,7 @@ impl HeapBuilder<'_> {
         let mut cursor = 0usize;
 
         for &i in managed {
-            let len = lengths[i];
+            let len = self.lengths[i];
             loop {
                 let Some((size, block_off)) =
                     nth_direct_block(header, &counts, 0, root_rows, cursor)
@@ -456,49 +438,37 @@ impl HeapBuilder<'_> {
             }
         }
 
-        // Assign addresses in block order, then the heap ID each object's slot
-        // gives it. The bytes go in once the caller has finished them
-        // ([`PlannedHeap::finish`]).
-        let addrs: Vec<u64> = built.iter().map(|b| (self.alloc)(b.size)).collect();
         let mut slots = Vec::with_capacity(managed.len());
         for (&i, &(bi, off)) in managed.iter().zip(&placement) {
-            let start = overhead + off;
             slots.push((i, bi, off));
-            ids[i] = managed_id(
+            self.ids[i] = managed_id(
                 header,
-                built[bi].block_off + start as u64,
-                lengths[i] as u64,
+                built[bi].block_off + (overhead + off) as u64,
+                self.lengths[i] as u64,
             );
         }
 
         let last = built.last().expect("a managed object built a block");
-        let root_is_direct = built.len() == 1 && last.block_off == 0;
-        if root_is_direct {
-            header.table_addr = addrs[0];
+        if built.len() == 1 && last.block_off == 0 {
             header.curr_root_rows = 0;
             header.man_size = header.start_block_size;
             // libhdf5 leaves the iterator at zero while the root is a lone direct
             // block (`H5HF__hdr_reset_iter`), and only starts advancing it once a
             // root indirect block exists.
             header.man_iter_off = 0;
+            self.root = ManagedRoot::Direct;
         } else {
             // The root needs whatever rows it takes to reach the last block used.
             // libhdf5 grows the root by doubling and can end up with more; either
             // is legal, because `curr_root_rows` is what a reader goes by.
             let end = last.block_off + last.size;
-            let nrows = (1..=root_rows)
+            let rows = (1..=root_rows)
                 .find(|&r| row_span(header, r) >= end)
                 .expect("the placement loop never runs past the addressable rows");
-            let block_addrs: HashMap<u64, u64> = built
-                .iter()
-                .zip(&addrs)
-                .map(|(b, &addr)| (b.block_off, addr))
-                .collect();
-            let iblock_addr = self.encode_indirect(header, &block_addrs, 0, nrows);
-            header.table_addr = iblock_addr;
-            header.curr_root_rows = nrows as u16;
-            header.man_size = row_span(header, nrows);
+            header.curr_root_rows = rows as u16;
+            header.man_size = row_span(header, rows);
             header.man_iter_off = end;
+            self.root = ManagedRoot::Indirect { rows };
         }
         header.man_alloc_size = built.iter().map(|b| b.size).sum();
         header.man_nobjs = managed.len() as u64;
@@ -508,41 +478,184 @@ impl HeapBuilder<'_> {
         header.total_man_free = 0;
         header.fs_addr = UNDEF_ADDR;
 
-        Ok(ManagedPlan {
-            built,
-            addrs,
-            slots,
-            overhead,
-        })
+        self.built = built;
+        self.slots = slots;
+        self.overhead = overhead;
+        Ok(())
     }
 
+    /// Give each huge object its heap ID.
+    fn lay_out_huge(&mut self) {
+        let header = &mut self.header;
+        // `H5HF__huge_new_id` pre-increments, so IDs start at 1 and 0 never
+        // appears.
+        for (n, &i) in self.huge.iter().enumerate() {
+            let mut id = Vec::with_capacity(header.id_len as usize);
+            id.push(ID_FLAGS_HUGE);
+            id.extend_from_slice(&(n as u64 + 1).to_le_bytes()[..header.huge_id_size as usize]);
+            id.resize(header.id_len as usize, 0);
+            self.ids[i] = id;
+            header.huge_size += self.lengths[i] as u64;
+        }
+        header.huge_nobjs = self.huge.len() as u64;
+        header.huge_next_id = self.huge.len() as u64;
+    }
+
+    /// Every direct block's unfiltered image, objects in place and checksum
+    /// stamped.
+    fn direct_images(
+        &self,
+        ctx: &FormatContext,
+        header_addr: u64,
+        objects: &[Vec<u8>],
+    ) -> Vec<Vec<u8>> {
+        let mut images: Vec<Vec<u8>> = self
+            .built
+            .iter()
+            .map(|b| direct_prefix(&self.header, ctx, header_addr, b.block_off, b.size))
+            .collect();
+        for &(object, bi, off) in &self.slots {
+            let start = self.overhead + off;
+            images[bi][start..start + objects[object].len()].copy_from_slice(&objects[object]);
+        }
+        for (image, b) in images.iter_mut().zip(&self.built) {
+            finish_direct_block(&self.header, ctx, image, b.size as usize);
+        }
+        images
+    }
+
+    /// Allocate every block at its stored length and fill in what names them:
+    /// the indirect blocks, the huge index, and the header's own addresses.
+    ///
+    /// `direct` and `huge` give each direct block and huge object, in layout
+    /// order, its stored length and filter mask.
+    fn place(
+        &mut self,
+        ctx: &FormatContext,
+        header_addr: u64,
+        direct: &[(u64, u32)],
+        huge: &[(u64, u32)],
+        alloc: &mut dyn FnMut(u64) -> u64,
+    ) -> Placement {
+        let mut builder = HeapBuilder {
+            ctx,
+            header_addr,
+            alloc,
+            blocks: Vec::new(),
+        };
+        let direct_addrs: Vec<u64> = direct
+            .iter()
+            .map(|&(len, _)| (builder.alloc)(len))
+            .collect();
+        match self.root {
+            ManagedRoot::Empty => {}
+            ManagedRoot::Direct => {
+                self.header.table_addr = direct_addrs[0];
+                if let Some(f) = &mut self.header.io_filters {
+                    (f.root_direct_size, f.root_filter_mask) = direct[0];
+                }
+            }
+            ManagedRoot::Indirect { rows } => {
+                let entries: HashMap<u64, DirectEntry> = self
+                    .built
+                    .iter()
+                    .zip(&direct_addrs)
+                    .zip(direct)
+                    .map(|((b, &addr), &(len, mask))| {
+                        (b.block_off, DirectEntry { addr, len, mask })
+                    })
+                    .collect();
+                self.header.table_addr = builder.encode_indirect(&self.header, &entries, 0, rows);
+            }
+        }
+        let managed_meta = std::mem::take(&mut builder.blocks);
+        let huge_addrs = builder.place_huge(&mut self.header, &self.lengths, &self.huge, huge);
+        Placement {
+            direct: direct_addrs,
+            huge: huge_addrs,
+            managed_meta,
+            huge_meta: builder.blocks,
+        }
+    }
+
+    /// The header, then every block in write order, each at the address
+    /// `placement` gave it.
+    fn assemble(
+        self,
+        ctx: &FormatContext,
+        header_addr: u64,
+        placement: Placement,
+        direct: Vec<Vec<u8>>,
+        huge: Vec<Vec<u8>>,
+    ) -> BuiltHeap {
+        let image = self.header.encode(ctx);
+        let mut blocks = vec![HeapBlock {
+            addr: header_addr,
+            len: image.len() as u64,
+            image,
+        }];
+        blocks.extend(placement.managed_meta);
+        for (image, addr) in direct
+            .into_iter()
+            .zip(placement.direct)
+            .chain(huge.into_iter().zip(placement.huge))
+        {
+            blocks.push(HeapBlock {
+                addr,
+                len: image.len() as u64,
+                image,
+            });
+        }
+        blocks.extend(placement.huge_meta);
+        BuiltHeap {
+            header_addr,
+            blocks,
+            ids: self.ids,
+        }
+    }
+}
+
+/// A direct block as its parent indirect block names it.
+#[derive(Clone, Copy)]
+struct DirectEntry {
+    addr: u64,
+    /// Stored length; recorded only by a filtered heap.
+    len: u64,
+    mask: u32,
+}
+
+impl HeapBuilder<'_> {
     /// Encode the indirect block covering `base_off` with `nrows` rows,
     /// appending its image — and those of every child indirect block under
     /// it — to `self.blocks`. Returns its address.
     ///
-    /// A row below `max_direct_rows` names direct blocks, which `block_addrs`
+    /// A row below `max_direct_rows` names direct blocks, which `entries`
     /// already places by heap offset; a row at or above it names child
     /// indirect blocks, each covering that row's block size, which this
     /// builds on the way past. An entry with nothing under it is
     /// `UNDEF_ADDR`, exactly as `H5HF__cache_iblock_serialize` writes an
-    /// unallocated child.
+    /// unallocated child, and in a filtered heap a direct entry also carries
+    /// its block's stored length and filter mask, zero when unallocated.
     ///
-    /// `header` and `block_addrs` are constant for the whole recursion, so
+    /// `header` and `entries` are constant for the whole recursion, so
     /// only `base_off` and `nrows` — what changes per level — are threaded
     /// through; the file context, header address, allocator and output blocks
     /// live on `self`.
     fn encode_indirect(
         &mut self,
         header: &FractalHeapHeader,
-        block_addrs: &HashMap<u64, u64>,
+        entries: &HashMap<u64, DirectEntry>,
         base_off: u64,
         nrows: usize,
     ) -> u64 {
         let sa = self.ctx.sizeof_addr as usize;
+        let ss = self.ctx.sizeof_size as usize;
+        let filtered = header.io_filters.is_some();
         let width = header.table_width as usize;
-        let entries = nrows * width;
-        let mut image =
-            Vec::with_capacity(4 + 1 + sa + header.heap_off_size as usize + entries * sa + 4);
+        let entry_size = sa + if filtered { ss + 4 } else { 0 };
+        let mut image = Vec::with_capacity(
+            4 + 1 + sa + header.heap_off_size as usize + nrows * width * entry_size + 4,
+        );
         image.extend_from_slice(&FHIB_SIGNATURE);
         image.push(0); // version
         image.extend_from_slice(&self.header_addr.to_le_bytes()[..sa]);
@@ -551,15 +664,26 @@ impl HeapBuilder<'_> {
             let size = header.row_block_size[row];
             for col in 0..width {
                 let off = base_off + header.row_block_off[row] + size * col as u64;
-                let addr = if row < header.max_direct_rows as usize {
-                    block_addrs.get(&off).copied().unwrap_or(UNDEF_ADDR)
-                } else if block_addrs
+                if row < header.max_direct_rows as usize {
+                    let e = entries.get(&off).copied().unwrap_or(DirectEntry {
+                        addr: UNDEF_ADDR,
+                        len: 0,
+                        mask: 0,
+                    });
+                    image.extend_from_slice(&e.addr.to_le_bytes()[..sa]);
+                    if filtered {
+                        image.extend_from_slice(&e.len.to_le_bytes()[..ss]);
+                        image.extend_from_slice(&e.mask.to_le_bytes());
+                    }
+                    continue;
+                }
+                let addr = if entries
                     .keys()
                     .any(|&b| b >= off && b < off.saturating_add(size))
                 {
                     self.encode_indirect(
                         header,
-                        block_addrs,
+                        entries,
                         off,
                         indirect_nrows(header, size) as usize,
                     )
@@ -578,53 +702,48 @@ impl HeapBuilder<'_> {
         addr
     }
 
-    /// Give each huge object its own allocation and index them by ID.
-    fn plan_huge(
+    /// Give each huge object its own allocation at its stored length, and
+    /// index them by ID. Returns their addresses.
+    ///
+    /// A filtered heap's records carry the stored length, the filter mask and
+    /// the object's own size (`H5HF_huge_bt2_filt_indir_rec_t`).
+    fn place_huge(
         &mut self,
         header: &mut FractalHeapHeader,
         lengths: &[usize],
         huge: &[usize],
-        ids: &mut [Vec<u8>],
-    ) -> Vec<HugeSlot> {
+        stored: &[(u64, u32)],
+    ) -> Vec<u64> {
         if huge.is_empty() {
             return Vec::new();
         }
         let sa = self.ctx.sizeof_addr as usize;
         let ss = self.ctx.sizeof_size as usize;
-        let record_size = (sa + ss + ss) as u16;
+        let filtered = header.io_filters.is_some();
+        let (tree_type, record_size) = if filtered {
+            (BT2_TYPE_FHEAP_HUGE_FILT_INDIR, sa + ss + 4 + ss + ss)
+        } else {
+            (BT2_TYPE_FHEAP_HUGE_INDIR, sa + ss + ss)
+        };
 
-        // `H5HF__huge_new_id` pre-increments, so IDs start at 1 and 0 never
-        // appears; the B-tree orders records by that ID, which insertion order
-        // already gives.
-        let mut slots = Vec::with_capacity(huge.len());
-        let mut records = Vec::with_capacity(huge.len() * record_size as usize);
-        for (n, &i) in huge.iter().enumerate() {
-            let len = lengths[i] as u64;
+        // The B-tree orders records by ID, which layout order already gives.
+        let mut addrs = Vec::with_capacity(huge.len());
+        let mut records = Vec::with_capacity(huge.len() * record_size);
+        for (n, (&i, &(len, mask))) in huge.iter().zip(stored).enumerate() {
             let addr = (self.alloc)(len);
-            let huge_id = n as u64 + 1;
-            slots.push(HugeSlot {
-                addr,
-                len,
-                object: i,
-            });
+            addrs.push(addr);
             records.extend_from_slice(&addr.to_le_bytes()[..sa]);
             records.extend_from_slice(&len.to_le_bytes()[..ss]);
-            records.extend_from_slice(&huge_id.to_le_bytes()[..ss]);
-
-            let mut id = Vec::with_capacity(header.id_len as usize);
-            id.push(ID_FLAGS_HUGE);
-            id.extend_from_slice(&huge_id.to_le_bytes()[..header.huge_id_size as usize]);
-            id.resize(header.id_len as usize, 0);
-            ids[i] = id;
-
-            header.huge_size += len;
+            if filtered {
+                records.extend_from_slice(&mask.to_le_bytes());
+                records.extend_from_slice(&(lengths[i] as u64).to_le_bytes()[..ss]);
+            }
+            records.extend_from_slice(&(n as u64 + 1).to_le_bytes()[..ss]);
         }
-        header.huge_nobjs = huge.len() as u64;
-        header.huge_next_id = huge.len() as u64;
 
         let tree = Bt2Tree::build(
-            BT2_TYPE_FHEAP_HUGE_INDIR,
-            record_size,
+            tree_type,
+            record_size as u16,
             HUGE_BT2_NODE_SIZE,
             self.ctx.sizeof_addr,
             BT2_SPLIT_PERCENT,
@@ -655,7 +774,7 @@ impl HeapBuilder<'_> {
             image,
         });
         header.huge_bt2_addr = bt2_addr;
-        slots
+        addrs
     }
 }
 
@@ -710,6 +829,9 @@ fn managed_id(header: &FractalHeapHeader, offset: u64, length: u64) -> Vec<u8> {
 mod tests {
     use super::*;
     use crate::format::fractal_heap::{collect_managed_blocks, read_heap_object, HeapId};
+    use crate::format::messages::filter::{
+        Filter, FilterPipeline, FILTER_FLETCHER32, FLAG_OPTIONAL,
+    };
     use crate::format::BlockReader;
 
     /// A file image the builder's blocks are written into, so the reader can
@@ -758,28 +880,58 @@ mod tests {
     /// Build a heap of `objects`, then read every one of them back through
     /// the reader that parses libhdf5's own heaps.
     fn round_trip(objects: &[Vec<u8>]) -> Vec<Vec<u8>> {
+        round_trip_with(&HeapParams::object_header(), None, objects).1
+    }
+
+    /// [`round_trip`] for a heap of `params` filtered through `filters`; also
+    /// returns the header as read back.
+    fn round_trip_with(
+        params: &HeapParams,
+        filters: Option<HeapFilters>,
+        objects: &[Vec<u8>],
+    ) -> (FractalHeapHeader, Vec<Vec<u8>>) {
         let ctx = ctx();
-        let params = HeapParams::object_header();
         let mut file = MemFile::new();
         let built = {
             let mut alloc = |len: u64| file.alloc(len);
-            build_heap(&params, &ctx, objects, &mut alloc).unwrap()
+            build_heap(params, filters, &ctx, objects, &mut alloc).unwrap()
         };
         for block in &built.blocks {
             file.put(block);
         }
 
-        let heap_buf = file.read_block(built.header_addr, 512).unwrap();
-        let header = FractalHeapHeader::decode(&heap_buf, &ctx).unwrap();
+        let header = FractalHeapHeader::read(built.header_addr, &ctx, &mut file).unwrap();
         let blocks = collect_managed_blocks(&header, &ctx, &mut file).unwrap();
-        built
+        let read = built
             .ids
             .iter()
             .map(|id| {
                 let parsed = HeapId::parse(id, &header, &ctx).unwrap();
                 read_heap_object(&parsed, &header, &ctx, &blocks, &mut file).unwrap()
             })
-            .collect()
+            .collect();
+        (header, read)
+    }
+
+    fn filters(pipeline: Vec<Filter>) -> Option<HeapFilters> {
+        Some(HeapFilters::new(FilterPipeline { filters: pipeline }.encode()).unwrap())
+    }
+
+    /// A filter id nothing implements, so applying it always fails.
+    fn unknown(flags: u16) -> Filter {
+        Filter {
+            id: 200,
+            flags,
+            cd_values: Vec::new(),
+        }
+    }
+
+    fn fletcher32() -> Filter {
+        Filter {
+            id: FILTER_FLETCHER32,
+            flags: 0,
+            cd_values: Vec::new(),
+        }
     }
 
     fn obj(seed: u8, len: usize) -> Vec<u8> {
@@ -800,7 +952,7 @@ mod tests {
         let mut file = MemFile::new();
         let built = {
             let mut alloc = |len: u64| file.alloc(len);
-            build_heap(&params, &ctx, &objects, &mut alloc).unwrap()
+            build_heap(&params, None, &ctx, &objects, &mut alloc).unwrap()
         };
         for block in &built.blocks {
             file.put(block);
@@ -824,7 +976,7 @@ mod tests {
         let mut file = MemFile::new();
         let built = {
             let mut alloc = |len: u64| file.alloc(len);
-            build_heap(&params, &ctx, &objects, &mut alloc).unwrap()
+            build_heap(&params, None, &ctx, &objects, &mut alloc).unwrap()
         };
         for block in &built.blocks {
             file.put(block);
@@ -847,7 +999,7 @@ mod tests {
         let mut file = MemFile::new();
         let built = {
             let mut alloc = |len: u64| file.alloc(len);
-            build_heap(&params, &ctx, &objects, &mut alloc).unwrap()
+            build_heap(&params, None, &ctx, &objects, &mut alloc).unwrap()
         };
         for block in &built.blocks {
             file.put(block);
@@ -875,7 +1027,7 @@ mod tests {
         let mut file = MemFile::new();
         let built = {
             let mut alloc = |len: u64| file.alloc(len);
-            build_heap(&params, &ctx, &objects, &mut alloc).unwrap()
+            build_heap(&params, None, &ctx, &objects, &mut alloc).unwrap()
         };
         for block in &built.blocks {
             file.put(block);
@@ -895,7 +1047,7 @@ mod tests {
         let mut file = MemFile::new();
         let built = {
             let mut alloc = |len: u64| file.alloc(len);
-            build_heap(&params, &ctx, &objects, &mut alloc).unwrap()
+            build_heap(&params, None, &ctx, &objects, &mut alloc).unwrap()
         };
         for block in &built.blocks {
             file.put(block);
@@ -941,7 +1093,7 @@ mod tests {
     fn header_round_trips_with_its_derived_widths() {
         let ctx = ctx();
         let params = HeapParams::object_header();
-        let built = FractalHeapHeader::new(&params, &ctx);
+        let built = FractalHeapHeader::new(&params, None, &ctx);
         let decoded = FractalHeapHeader::decode(&built.encode(&ctx), &ctx).unwrap();
         assert_eq!(decoded.heap_off_size, 5);
         assert_eq!(decoded.heap_len_size, 2);
@@ -951,5 +1103,93 @@ mod tests {
         assert_eq!(decoded.row_block_size[..4], [1024, 1024, 2048, 4096]);
         assert_eq!(decoded.row_block_off[..4], [0, 4096, 8192, 16384]);
         assert_eq!(decoded.start_root_rows, params.start_root_rows);
+    }
+
+    #[cfg(feature = "deflate")]
+    fn deflate() -> Option<HeapFilters> {
+        Some(HeapFilters::new(FilterPipeline::deflate(6).encode()).unwrap())
+    }
+
+    /// The root direct block has no parent to record its stored form, so the
+    /// header does (`H5HF_hdr_t::pline_root_direct_size`).
+    #[cfg(feature = "deflate")]
+    #[test]
+    fn a_filtered_root_direct_block_is_stored_compressed() {
+        let params = HeapParams::group_links();
+        let objects: Vec<Vec<u8>> = (0..9).map(|i| obj(i, 30)).collect();
+        let (header, read) = round_trip_with(&params, deflate(), &objects);
+        assert_eq!(read, objects);
+        assert_eq!(header.curr_root_rows, 0);
+        let f = header.io_filters.unwrap();
+        assert!(
+            f.root_direct_size > 0 && f.root_direct_size < params.start_block_size,
+            "{}",
+            f.root_direct_size
+        );
+        assert_eq!(f.root_filter_mask, 0);
+    }
+
+    /// Under a root indirect block each direct entry carries its block's
+    /// stored size and mask, and the header's root fields are zero.
+    #[cfg(feature = "deflate")]
+    #[test]
+    fn filtered_direct_blocks_are_named_with_their_stored_sizes() {
+        let objects: Vec<Vec<u8>> = (0..60).map(|i| obj(i, 100)).collect();
+        let (header, read) = round_trip_with(&HeapParams::group_links(), deflate(), &objects);
+        assert_eq!(read, objects);
+        assert!(header.curr_root_rows >= 2, "{}", header.curr_root_rows);
+        let f = header.io_filters.unwrap();
+        assert_eq!((f.root_direct_size, f.root_filter_mask), (0, 0));
+    }
+
+    /// Child indirect blocks name their direct blocks the same filtered way.
+    #[cfg(feature = "deflate")]
+    #[test]
+    fn filtered_direct_blocks_under_child_indirect_blocks_round_trip() {
+        let objects: Vec<Vec<u8>> = (0..140).map(|i| obj(i as u8, 4000)).collect();
+        let (header, read) = round_trip_with(&HeapParams::group_links(), deflate(), &objects);
+        assert!(header.curr_root_rows as u32 > header.max_direct_rows);
+        assert_eq!(read, objects);
+    }
+
+    /// A filtered huge object is indexed by its stored length and mask, and
+    /// counted in `huge_size` by its own.
+    #[cfg(feature = "deflate")]
+    #[test]
+    fn a_filtered_huge_object_is_stored_compressed() {
+        let objects = vec![obj(1, 20), vec![b'a'; 5000]];
+        let (header, read) = round_trip_with(&HeapParams::group_links(), deflate(), &objects);
+        assert_eq!(read, objects);
+        assert_eq!((header.huge_nobjs, header.huge_size), (1, 5000));
+    }
+
+    /// `H5Z_pipeline` skips an optional filter that fails and records it in
+    /// the block's mask, for the root direct block and a huge object alike.
+    #[test]
+    fn an_optional_filter_that_fails_is_skipped_and_masked() {
+        let objects = vec![obj(1, 20), obj(2, 5000)];
+        let (header, read) = round_trip_with(
+            &HeapParams::group_links(),
+            filters(vec![unknown(FLAG_OPTIONAL), fletcher32()]),
+            &objects,
+        );
+        assert_eq!(read, objects);
+        let f = header.io_filters.unwrap();
+        assert_eq!(f.root_filter_mask, 1);
+        assert_eq!(f.root_direct_size, header.start_block_size + 4);
+    }
+
+    #[test]
+    fn a_mandatory_filter_that_fails_fails_the_heap() {
+        let mut file = MemFile::new();
+        let err = build_heap(
+            &HeapParams::group_links(),
+            filters(vec![unknown(0)]),
+            &ctx(),
+            &[obj(1, 20)],
+            &mut |len| file.alloc(len),
+        )
+        .unwrap_err();
+        assert!(matches!(err, FormatError::UnsupportedFeature(_)), "{err:?}");
     }
 }

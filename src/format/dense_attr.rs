@@ -232,7 +232,7 @@ pub(crate) fn build_dense_attribute_bodies(
             DenseAttributeBody::Shared(_) => None,
         })
         .collect();
-    let heap = build_heap(&HeapParams::object_header(), ctx, &literals, alloc)?;
+    let heap = build_heap(&HeapParams::object_header(), None, ctx, &literals, alloc)?;
     let mut heap_ids = heap.ids.iter();
     let stored: Vec<(&[u8], u8)> = bodies
         .iter()

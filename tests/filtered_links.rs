@@ -9,6 +9,13 @@ mod common;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use rust_hdf5::format::fractal_heap::{FractalHeapHeader, HeapFilters};
+use rust_hdf5::format::messages::link::{LinkMessage, LinkTarget};
+use rust_hdf5::format::messages::link_info::LinkInfoMessage;
+use rust_hdf5::format::messages::{MSG_FILTER_PIPELINE, MSG_LINK, MSG_LINK_INFO};
+use rust_hdf5::format::object_header::ObjectHeader;
+use rust_hdf5::format::superblock::SuperblockV2V3;
+use rust_hdf5::format::{BlockReader, FormatContext, FormatResult};
 use rust_hdf5::{H5File, LinkClass};
 
 const FIXTURE: &[u8] = include_bytes!("fixtures/filtered_links.h5");
@@ -76,22 +83,64 @@ fn links_in_filtered_dense_storage_read() {
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }
 
+fn add_item_040(path: &Path) {
+    let f = H5File::open_rw(path).unwrap();
+    f.root_group()
+        .group("rows")
+        .unwrap()
+        .new_dataset::<i32>()
+        .shape([1])
+        .create("item_040")
+        .unwrap()
+        .write_raw(&[40])
+        .unwrap();
+    f.close().unwrap();
+}
+
+struct Bytes<'a>(&'a [u8]);
+
+impl BlockReader for Bytes<'_> {
+    fn read_block(&mut self, offset: u64, len: usize) -> FormatResult<Vec<u8>> {
+        let start = (offset as usize).min(self.0.len());
+        Ok(self.0[start..(start + len).min(self.0.len())].to_vec())
+    }
+}
+
+/// The link heap of the group at `/name`, and the group's own filter
+/// pipeline message, read straight out of the file's bytes.
+fn on_disk_link_heap(bytes: &[u8], name: &str) -> (FractalHeapHeader, Vec<u8>) {
+    let sb = SuperblockV2V3::decode(bytes).unwrap();
+    let ctx = FormatContext {
+        sizeof_addr: sb.sizeof_offsets,
+        sizeof_size: sb.sizeof_lengths,
+    };
+    let root = ObjectHeader::decode(&bytes[sb.root_group_object_header_address as usize..])
+        .unwrap()
+        .0;
+    let addr = root
+        .messages
+        .iter()
+        .filter(|m| m.msg_type == MSG_LINK)
+        .filter_map(|m| LinkMessage::decode(&m.data, &ctx).ok())
+        .find_map(|(l, _)| match l.target {
+            LinkTarget::Hard { address } if l.name == name => Some(address),
+            _ => None,
+        })
+        .unwrap();
+    let group = ObjectHeader::decode(&bytes[addr as usize..]).unwrap().0;
+    let message = |t| group.messages.iter().find(|m| m.msg_type == t).unwrap();
+    let linfo = LinkInfoMessage::decode(&message(MSG_LINK_INFO).data, &ctx)
+        .unwrap()
+        .0;
+    let heap =
+        FractalHeapHeader::read(linfo.fractal_heap_address, &ctx, &mut Bytes(bytes)).unwrap();
+    (heap, message(MSG_FILTER_PIPELINE).data.clone())
+}
+
 #[test]
 fn a_read_write_session_keeps_filtered_groups_readable() {
     let path = fixture_copy("rw");
-    {
-        let f = H5File::open_rw(&path).unwrap();
-        f.root_group()
-            .group("rows")
-            .unwrap()
-            .new_dataset::<i32>()
-            .shape([1])
-            .create("item_040")
-            .unwrap()
-            .write_raw(&[40])
-            .unwrap();
-        f.close().unwrap();
-    }
+    add_item_040(&path);
     assert_fixture_links(&H5File::open(&path).unwrap(), &items(41));
 
     if let Some(py) = python() {
@@ -122,6 +171,30 @@ fn a_read_write_session_keeps_filtered_groups_readable() {
             "{}",
             String::from_utf8_lossy(&out.stderr)
         );
+    }
+    std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+}
+
+/// `H5G__dense_create` gives a group's link heap the group's own pipeline,
+/// so the heaps a rewrite rebuilds are filtered by it as libhdf5's were.
+#[test]
+fn a_rewritten_link_heap_is_filtered_by_its_groups_pipeline() {
+    let path = fixture_copy("pline");
+    add_item_040(&path);
+    let bytes = std::fs::read(&path).unwrap();
+    for (name, root_direct) in [("one_block", true), ("rows", false)] {
+        let (heap, pline) = on_disk_link_heap(&bytes, name);
+        let mut filters = heap.io_filters.clone().expect(name);
+        let root_direct_size = std::mem::take(&mut filters.root_direct_size);
+        filters.root_filter_mask = 0;
+        assert_eq!(filters, HeapFilters::new(pline).unwrap(), "{name}");
+        assert_eq!(heap.curr_root_rows == 0, root_direct, "{name}");
+        if root_direct {
+            assert!(
+                root_direct_size > 0 && root_direct_size < heap.start_block_size,
+                "{name}: {root_direct_size}"
+            );
+        }
     }
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }

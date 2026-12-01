@@ -23,7 +23,7 @@ use crate::format::chunk_index::btree_v2::{
 };
 use crate::format::creation_order::CreationOrder;
 use crate::format::fractal_heap::{
-    collect_managed_blocks, read_heap_object, FractalHeapHeader, HeapId, HeapParams,
+    collect_managed_blocks, read_heap_object, FractalHeapHeader, HeapFilters, HeapId, HeapParams,
 };
 use crate::format::fractal_heap_write::{build_heap, HeapBlock};
 use crate::format::messages::link::LinkMessage;
@@ -127,17 +127,21 @@ pub struct DenseLinkStorage {
 /// running maximum in the `Link Info` message, and `Indexed` additionally
 /// bulk-loads the creation-order B-tree.
 ///
+/// `filters` is the group's own filter pipeline, which `H5G__dense_create`
+/// gives the heap.
+///
 /// Mirrors `H5G__dense_create` followed by one `H5G__dense_insert` per link,
 /// except that the whole set is known up front, so the index is bulk-loaded
 /// rather than grown by insertion.
 pub fn build_dense_links(
     links: &[LinkMessage],
+    filters: Option<HeapFilters>,
     ctx: &FormatContext,
     order: CreationOrder,
     alloc: &mut dyn FnMut(u64) -> u64,
 ) -> FormatResult<DenseLinkStorage> {
     let objects: Vec<Vec<u8>> = links.iter().map(|l| l.encode(ctx)).collect();
-    let heap = build_heap(&HeapParams::group_links(), ctx, &objects, alloc)?;
+    let heap = build_heap(&HeapParams::group_links(), filters, ctx, &objects, alloc)?;
 
     // `H5G__dense_btree2_name_compare` orders on the hash and breaks ties by
     // strcmp of the name pulled back out of the heap, so a bulk load has to
@@ -306,7 +310,8 @@ mod tests {
         order: CreationOrder,
     ) -> (MemFile, DenseLinkStorage, Vec<LinkMessage>) {
         let mut file = MemFile::new();
-        let dense = build_dense_links(links, &ctx(), order, &mut |len| file.alloc(len)).unwrap();
+        let dense =
+            build_dense_links(links, None, &ctx(), order, &mut |len| file.alloc(len)).unwrap();
         for block in &dense.blocks {
             assert_eq!(block.len as usize, block.image.len(), "block len vs image");
             let at = block.addr as usize;
@@ -488,7 +493,7 @@ mod tests {
             .map(|i| LinkMessage::hard(&format!("d{i:02}"), 0x400 + i as u64 * 8))
             .collect();
         let mut file = MemFile::new();
-        let err = build_dense_links(&links, &ctx(), CreationOrder::Tracked, &mut |len| {
+        let err = build_dense_links(&links, None, &ctx(), CreationOrder::Tracked, &mut |len| {
             file.alloc(len)
         })
         .unwrap_err();
