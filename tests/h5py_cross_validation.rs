@@ -6746,3 +6746,36 @@ fn swmr_attributes_after_start_swmr_read_back_with_h5py() {
     );
     std::fs::remove_file(&path).ok();
 }
+
+/// A dimension of zero makes an empty extent however large the others are;
+/// libhdf5 opens it with no storage.
+#[test]
+fn zero_extent_readable_by_h5py() {
+    let Some(py) = python() else { return };
+    let path = tmp("zero_extent");
+    {
+        const H: usize = 1 << 32;
+        let file = H5File::create(&path).unwrap();
+        file.new_dataset::<u8>()
+            .shape([H, H, 0])
+            .create("contig")
+            .unwrap();
+        file.new_dataset::<u8>()
+            .shape([H, H, 0])
+            .chunk(&[1, 1, 1])
+            .max_shape(&[None, None, None])
+            .create("chunked")
+            .unwrap();
+        file.close().unwrap();
+    }
+    read_back_with_h5py(
+        py,
+        &path,
+        "for n in ('contig', 'chunked'):\n\
+         \x20   d = f[n]\n\
+         \x20   assert d.shape == (2**32, 2**32, 0), (n, d.shape)\n\
+         \x20   assert d[0:2, 0:2, :].shape == (2, 2, 0), n\n\
+         \x20   assert d.id.get_storage_size() == 0, n\n",
+    );
+    std::fs::remove_file(&path).ok();
+}

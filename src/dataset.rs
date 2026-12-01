@@ -2066,11 +2066,14 @@ impl H5Dataset {
     /// 0 for a NULL dataspace ([`is_null`](Self::is_null)) — unlike a scalar,
     /// whose `shape()` is the same empty `Vec` but which holds exactly one
     /// element, so `shape().iter().product()` cannot be used here.
+    /// `usize::MAX` for an extent whose count does not fit `usize`.
     pub fn total_elements(&self) -> usize {
         if self.is_null() {
             return 0;
         }
-        self.shape().iter().product()
+        crate::format::messages::dataspace::element_count(&self.shape())
+            .and_then(|n| usize::try_from(n).ok())
+            .unwrap_or(usize::MAX)
     }
 
     /// Return the size of one element in bytes.
@@ -2471,7 +2474,7 @@ impl H5Dataset {
                         "cannot write to a NULL dataspace dataset".into(),
                     ));
                 }
-                let total_elements: usize = self.shape().iter().product();
+                let total_elements = element_count(&self.shape(), "dataset")?;
                 if data.len() != total_elements {
                     return Err(Hdf5Error::InvalidState(format!(
                         "data length {} does not match dataset size {}",
@@ -2583,10 +2586,10 @@ impl H5Dataset {
                         "cannot write to a NULL dataspace dataset".into(),
                     ));
                 }
-                let expected: usize = self.shape().iter().product::<usize>() * *element_size;
-                if bytes.len() != expected {
+                let expected = element_count(&self.shape(), "dataset")?.checked_mul(*element_size);
+                if Some(bytes.len()) != expected {
                     return Err(Hdf5Error::InvalidState(format!(
-                        "raw byte length {} does not match dataset size {} \
+                        "raw byte length {} does not match dataset size {:?} \
                          (product(shape) * element_size {})",
                         bytes.len(),
                         expected,
@@ -2664,7 +2667,7 @@ impl H5Dataset {
                 0
             };
         }
-        let total_chunks: u64 = grid.iter().product();
+        let total_chunks = element_count(&grid, "chunk grid")? as u64;
 
         // Decode the iteration counter into row-major coordinates over the
         // *current* image's chunk grid. This is only an odometer over the
@@ -3318,8 +3321,8 @@ impl H5Dataset {
                 let dims = writer.dataset_dims(ds_index).to_vec();
 
                 // Frame size = product of dims[1..]
-                let frame_elems: usize = if dims.len() > 1 {
-                    dims[1..].iter().map(|&d| d as usize).product()
+                let frame_elems = if dims.len() > 1 {
+                    element_count(&dims[1..], "frame")?
                 } else {
                     1
                 };
@@ -3343,7 +3346,12 @@ impl H5Dataset {
 
                 // Chunk size along first dimension
                 let chunk_dim0 = chunk_dims[0] as usize;
-                let frame_bytes = frame_elems * es;
+                let frame_bytes = frame_elems.checked_mul(es).ok_or_else(|| {
+                    Hdf5Error::InvalidState(format!(
+                        "a frame of {:?} elements of {es} bytes has more bytes than usize",
+                        &dims[1..]
+                    ))
+                })?;
 
                 let host = unsafe {
                     std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * es)

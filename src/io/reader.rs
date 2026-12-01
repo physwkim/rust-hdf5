@@ -2550,9 +2550,9 @@ fn read_placements(
             }
         }
         let sub: Vec<u64> = lo.iter().zip(&hi).map(|(l, h)| h - l + 1).collect();
-        let span: u64 = sub.iter().product();
+        let span = crate::format::messages::dataspace::element_count(&sub);
         let wanted: u64 = takes.iter().map(|t| t.len).sum();
-        if takes.len() > 1 && span <= 2 * wanted {
+        if let Some(span) = span.filter(|&s| takes.len() > 1 && s <= 2 * wanted) {
             let sub_start: Vec<u64> = box_start.iter().zip(&lo).map(|(s, l)| s + l).collect();
             let mut buf = alloc_tiled_fill(bytes(span), None)?;
             read_source_box(&sub_start, &sub, &mut buf, ReadDst::Fresh)?;

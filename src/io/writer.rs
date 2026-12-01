@@ -2154,8 +2154,8 @@ fn validate_chunk_geometry(
 /// overflows `u64` as `H5D__contig_construct` refuses it ("size of dataset's
 /// storage overflowed").
 pub(crate) fn byte_len(dims: &[u64], element_size: u64, what: &str) -> IoResult<u64> {
-    dims.iter()
-        .try_fold(element_size, |n, &d| n.checked_mul(d))
+    crate::format::messages::dataspace::element_count(dims)
+        .and_then(|n| n.checked_mul(element_size))
         .ok_or_else(|| {
             crate::io::IoError::InvalidState(format!(
                 "a {what} of {dims:?} elements of {element_size} bytes overflows u64"
@@ -11718,6 +11718,9 @@ impl Hdf5Writer {
                     "use write_chunk for chunked datasets".into(),
                 ));
             }
+            if data.is_empty() && g.dataspace.element_count() == Some(0) {
+                return Ok(());
+            }
             let Some(target) = g.contiguous_target() else {
                 return Err(crate::io::IoError::InvalidState(
                     "dataset has no data allocated".into(),
@@ -12429,13 +12432,16 @@ impl Hdf5Writer {
             ));
         }
 
-        let out_elems: u64 = counts.iter().product();
-        if data.len() as u64 != out_elems * element_size {
+        let expected = byte_len(counts, element_size, "selection")?;
+        if data.len() as u64 != expected {
             return Err(crate::io::IoError::InvalidState(format!(
                 "data size mismatch: expected {} bytes, got {}",
-                out_elems * element_size,
+                expected,
                 data.len()
             )));
+        }
+        if expected == 0 {
+            return Ok(());
         }
 
         // `dims` borrows the dataset slot; collect what the writers below need
@@ -14557,8 +14563,8 @@ impl Hdf5Writer {
         use crate::format::messages::datatype::DatatypeMessage;
 
         debug_assert_eq!(
-            values.len() as u64,
-            dataspace.dims.iter().product::<u64>(),
+            Some(values.len() as u64),
+            dataspace.element_count(),
             "vlen_string_array_attribute values.len() must equal product(shape)"
         );
 
@@ -14760,7 +14766,7 @@ impl Hdf5Writer {
         starts[0] = base_frame;
         let mut counts = geo.dims.clone();
         counts[0] = n_frames;
-        let expected = counts.iter().product::<u64>() * geo.element_size;
+        let expected = byte_len(&counts, geo.element_size, "frame block")?;
         if frames.len() as u64 != expected {
             return Err(crate::io::IoError::InvalidState(format!(
                 "{n_frames} frames at rows {base_frame}.. need {expected} bytes, got {}",
@@ -18892,20 +18898,17 @@ impl Hdf5Writer {
         // creation and rewrites the message when the space is allocated, so
         // the flag would be a lie. `H5S_GET_EXTENT_NPOINTS` is zero for a
         // NULL dataspace and for any extent with a zero-length dimension.
-        let npoints: u64 = if m.dataspace.is_null() {
-            0
-        } else {
-            m.dataspace.dims.iter().product()
-        };
+        let npoints = m.dataspace.element_count();
         let filtered = m
             .filter_pipeline
             .as_ref()
             .is_some_and(|p| !p.filters.is_empty());
-        let layout_flags = if alloc_time == 1 && m.compact.is_none() && !filtered && npoints != 0 {
-            MSG_FLAG_CONSTANT
-        } else {
-            0x00
-        };
+        let layout_flags =
+            if alloc_time == 1 && m.compact.is_none() && !filtered && npoints != Some(0) {
+                MSG_FLAG_CONSTANT
+            } else {
+                0x00
+            };
         let layout_msg = layout.encode(&self.ctx);
         header.add_message(MSG_DATA_LAYOUT, layout_flags, layout_msg);
 

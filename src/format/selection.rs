@@ -190,11 +190,11 @@ impl RegularHyperslab {
     /// unlimited selections in one mapping must agree on.
     pub fn num_elem_non_unlim(&self) -> Option<u64> {
         let d = self.unlim_dim()?;
-        (0..self.count.len())
+        let factors: Vec<u64> = (0..self.count.len())
             .filter(|&i| i != d)
-            .try_fold(1u64, |acc, i| {
-                acc.checked_mul(self.count[i])?.checked_mul(self.block[i])
-            })
+            .flat_map(|i| [self.count[i], self.block[i]])
+            .collect();
+        super::messages::dataspace::element_count(&factors)
     }
 
     /// Block `index` of the unlimited dimension on its own, every other
