@@ -5643,11 +5643,9 @@ impl Hdf5Reader {
 
     /// Logical byte size of a dataset's full image (`product(dims) *
     /// element_size`), with the datatype needed for the post-filter conversion.
-    fn raw_size_and_datatype(&self, name: &str) -> IoResult<(DatatypeMessage, u64)> {
-        let info = self
-            .dataset_info_local(name)
-            .ok_or_else(|| crate::io::IoError::NotFound(name.to_string()))?;
-        Ok((info.datatype.clone(), Self::raw_size_of(info)))
+    fn raw_size_and_datatype(&self, pos: usize) -> (&DatatypeMessage, u64) {
+        let info = &self.datasets[pos];
+        (&info.datatype, Self::raw_size_of(info))
     }
 
     /// Logical byte size of `info`'s full image.
@@ -5697,9 +5695,8 @@ impl Hdf5Reader {
         }
         let base = self.handle.base();
         let map = self.handle.map_snapshot();
-        let info = self
-            .dataset_info_local(name)
-            .ok_or_else(|| crate::io::IoError::NotFound(name.to_string()))?;
+        let pos = self.dataset_position(name)?;
+        let info = &self.datasets[pos];
         let len = Self::raw_size_of(info);
         let storage = match &info.layout {
             // An external file list overrides contiguous storage: the layout
@@ -5712,7 +5709,7 @@ impl Hdf5Reader {
             DataLayoutMessage::Contiguous { address, .. } if *address == UNDEF_ADDR => {
                 ViewStorage::Unallocated
             }
-            DataLayoutMessage::Contiguous { .. } if self.dataset_stamps(name).is_some() => {
+            DataLayoutMessage::Contiguous { .. } if self.dataset_stamps(pos).is_some() => {
                 ViewStorage::Elsewhere(
                     "its reference values reach the file only when the write session closes",
                 )
@@ -5750,10 +5747,11 @@ impl Hdf5Reader {
             let (owner, path, _) = self.external_owner(name, MAX_EXTERNAL_HOPS)?;
             return owner.read_dataset_raw(&path);
         }
-        let (datatype, total) = self.raw_size_and_datatype(name)?;
+        let pos = self.dataset_position(name)?;
+        let (datatype, total) = self.raw_size_and_datatype(pos);
         read_image_into_new(total as usize, |data| {
-            self.read_dataset_raw_into_unconverted(name, data, ReadDst::Fresh)?;
-            Self::apply_post_filter_conversion(data, &datatype)
+            self.read_dataset_raw_into_unconverted(pos, data, ReadDst::Fresh)?;
+            Self::apply_post_filter_conversion(data, datatype)
         })
     }
 
@@ -5783,7 +5781,8 @@ impl Hdf5Reader {
             let (owner, path, _) = self.external_owner(name, MAX_EXTERNAL_HOPS)?;
             return owner.read_dataset_raw_into_dst(&path, out, dst);
         }
-        let (datatype, total) = self.raw_size_and_datatype(name)?;
+        let pos = self.dataset_position(name)?;
+        let (datatype, total) = self.raw_size_and_datatype(pos);
         if out.len() as u64 != total {
             return Err(crate::io::IoError::InvalidState(format!(
                 "read_dataset_raw_into: buffer is {} bytes but dataset needs {}",
@@ -5791,18 +5790,18 @@ impl Hdf5Reader {
                 total
             )));
         }
-        self.read_dataset_raw_into_unconverted(name, out, dst)?;
-        Self::apply_post_filter_conversion(out, &datatype)?;
+        self.read_dataset_raw_into_unconverted(pos, out, dst)?;
+        Self::apply_post_filter_conversion(out, datatype)?;
         Ok(())
     }
 
-    /// What a write session stamps into `name`'s elements at close, if
-    /// anything.
-    fn dataset_stamps(&self, name: &str) -> Option<&Stamps> {
+    /// What a write session stamps into the elements of the dataset at
+    /// `pos` at close, if anything.
+    fn dataset_stamps(&self, pos: usize) -> Option<&Stamps> {
         if self.stamps.datasets.is_empty() {
             return None;
         }
-        self.stamps.datasets.get(&self.canonical_path(name))
+        self.stamps.datasets.get(&self.datasets[pos].name)
     }
 
     /// Read `out.len()` bytes from `src_off` into the dataset's own
@@ -5843,13 +5842,11 @@ impl Hdf5Reader {
     /// whether a mapped contiguous read is priced at the cold or the warm row.
     fn read_dataset_raw_into_unconverted(
         &self,
-        name: &str,
+        pos: usize,
         out: &mut [u8],
         dst: ReadDst,
     ) -> IoResult<()> {
-        let info = self
-            .dataset_info_local(name)
-            .ok_or_else(|| crate::io::IoError::NotFound(name.to_string()))?;
+        let info = &self.datasets[pos];
 
         let layout = &info.layout;
         let pipeline = &info.filter_pipeline;
@@ -5858,7 +5855,7 @@ impl Hdf5Reader {
 
         match layout {
             DataLayoutMessage::Contiguous { .. } if !external_files.is_empty() => {
-                let prefix = self.extfile_prefix_of(&self.view_in_force(name).access);
+                let prefix = self.extfile_prefix_of(&self.view_in_force(pos).access);
                 read_external_file_bytes(external_files, prefix.as_deref(), 0, out)?;
             }
             DataLayoutMessage::Contiguous { address, .. } => {
@@ -5867,12 +5864,12 @@ impl Hdf5Reader {
                     fill_tiled_into(out, fill_value.as_deref());
                 } else {
                     self.read_contiguous_run(
-                        name,
+                        &info.name,
                         *address,
                         0,
                         out,
                         dst,
-                        self.dataset_stamps(name),
+                        self.dataset_stamps(pos),
                     )?;
                 }
             }
@@ -5887,7 +5884,7 @@ impl Hdf5Reader {
                 // The chunk read defines every byte of `out`, filling whatever
                 // no chunk covers.
                 self.read_chunked(
-                    name,
+                    pos,
                     ChunkReadRequest {
                         pipeline: pipeline.as_ref(),
                         target: ChunkTarget::Full,
@@ -5902,13 +5899,13 @@ impl Hdf5Reader {
                 let dims = &info.dataspace.dims;
                 let sel = SliceRead {
                     origin: self,
-                    view: &self.view_in_force(name),
+                    view: &self.view_in_force(pos),
                     starts: &vec![0; dims.len()],
                     counts: dims,
                     depth: 0,
                     dst,
                 };
-                self.read_virtual_into(name, &sel, out)?;
+                self.read_virtual_into(pos, &sel, out)?;
             }
         }
         Ok(())
@@ -6071,14 +6068,15 @@ impl Hdf5Reader {
         resolve_extfile_prefix(access.efile_prefix_value(), &self.source_dir)
     }
 
-    /// How a read of `name` that no virtual dataset reached is resolved:
+    /// How a read of the dataset at `pos` that no virtual dataset reached is
+    /// resolved:
     /// under the properties in force for it — the ones the open still holding
     /// it named, not whatever a later caller might have asked for
     /// ([`apply_dataset_access`](Self::apply_dataset_access)) — which its
     /// catalog entry was resolved under.
-    fn view_in_force(&self, name: &str) -> ReadView {
+    fn view_in_force(&self, pos: usize) -> ReadView {
         ReadView {
-            access: self.access_in_force(&self.canonical_path(name)),
+            access: self.access_in_force(&self.datasets[pos].name),
             resolved: None,
         }
     }
@@ -6397,7 +6395,7 @@ impl Hdf5Reader {
     /// itself a virtual dataset, possibly in another file — so a crafted
     /// cyclic mapping chain fails cleanly instead of recursing until the
     /// stack overflows.
-    fn read_virtual_into(&self, name: &str, sel: &SliceRead, out: &mut [u8]) -> IoResult<()> {
+    fn read_virtual_into(&self, pos: usize, sel: &SliceRead, out: &mut [u8]) -> IoResult<()> {
         let &SliceRead {
             origin,
             view,
@@ -6406,6 +6404,8 @@ impl Hdf5Reader {
             depth,
             ..
         } = sel;
+        let info = &self.datasets[pos];
+        let name = &info.name;
         if depth >= MAX_VIRTUAL_DEPTH {
             return Err(crate::io::IoError::InvalidState(format!(
                 "dataset {name:?}: virtual dataset mapping nests {MAX_VIRTUAL_DEPTH} levels \
@@ -6415,8 +6415,6 @@ impl Hdf5Reader {
         if counts.contains(&0) {
             return Ok(());
         }
-        let pos = self.dataset_position(name)?;
-        let info = &self.datasets[pos];
         let dims = view.dims(info);
         let datatype = &info.datatype;
         let element_size = datatype.element_size() as u64;
@@ -6440,7 +6438,6 @@ impl Hdf5Reader {
         // The same properties the extent resolved under reach every source
         // (H5Dvirtual.c:2224-2226, :901-902), so a source that is itself a
         // virtual dataset is read the same way this one is.
-        let canonical = self.canonical_path(name);
         let access = &view.access;
 
         for mapping in plan.meeting(starts, counts) {
@@ -6460,7 +6457,7 @@ impl Hdf5Reader {
             // read holds nothing past the mapping.
             let Some(src) = self.open_source(
                 origin,
-                &canonical,
+                name,
                 &mapping.source_file_name,
                 &mapping.source_dset_name,
                 access,
@@ -6497,8 +6494,7 @@ impl Hdf5Reader {
                         depth: depth + 1,
                         dst,
                     };
-                    src.reader
-                        .read_source_box_into(&src_info.name, &sel, cast, buf)
+                    src.reader.read_source_box_into(src.pos, &sel, cast, buf)
                 },
                 &source_sel,
                 &placements,
@@ -6509,28 +6505,28 @@ impl Hdf5Reader {
         Ok(())
     }
 
-    /// Fill `out` with the box `starts`/`counts` of the virtual source
-    /// `name`, as the stored image of the virtual dataset's datatype: the
+    /// Fill `out` with the box `starts`/`counts` of the virtual source at
+    /// `pos`, as the stored image of the virtual dataset's datatype: the
     /// source's own stored image, converted by `cast` when the source's
     /// datatype is another (`H5D__virtual_read_one` reads every source
     /// through `H5T_convert`).
     fn read_source_box_into(
         &self,
-        name: &str,
+        pos: usize,
         sel: &SliceRead,
         cast: Option<Conversion>,
         out: &mut [u8],
     ) -> IoResult<()> {
         let Some(cast) = cast else {
-            return self.read_slice_into_unconverted(name, sel, out);
+            return self.read_slice_into_unconverted(pos, sel, out);
         };
-        let (_, stored_len) = self.slice_size_and_datatype(name, sel)?;
+        let (_, stored_len) = self.slice_size_and_datatype(pos, sel)?;
         let mut stored = alloc_tiled_fill(stored_len as usize, None)?;
         let sel = SliceRead {
             dst: ReadDst::Fresh,
             ..*sel
         };
-        self.read_slice_into_unconverted(name, &sel, &mut stored)?;
+        self.read_slice_into_unconverted(pos, &sel, &mut stored)?;
         Ok(cast.apply(&stored, out)?)
     }
 
@@ -6657,9 +6653,9 @@ impl Hdf5Reader {
     /// to the target extent. Every byte of it is defined before this returns
     /// `Ok`: what no chunk covers is filled with the tiled fill value by
     /// [`place_chunk_jobs`].
-    fn read_chunked(&self, name: &str, req: ChunkReadRequest, output: &mut [u8]) -> IoResult<()> {
-        let pos = self.dataset_position(name)?;
+    fn read_chunked(&self, pos: usize, req: ChunkReadRequest, output: &mut [u8]) -> IoResult<()> {
         let view = self.chunk_index_view(pos)?.ok_or_else(|| {
+            let name = &self.datasets[pos].name;
             crate::io::IoError::InvalidState(format!("dataset '{name}' is not chunked"))
         })?;
         // The implicit index is only ever chosen for an unfiltered dataset
@@ -6774,16 +6770,15 @@ impl Hdf5Reader {
             let (owner, path, _) = self.external_owner(name, MAX_EXTERNAL_HOPS)?;
             return owner.read_vlen_objects(&path);
         }
-        let info = self
-            .dataset_info_local(name)
-            .ok_or_else(|| crate::io::IoError::NotFound(name.to_string()))?;
+        let pos = self.dataset_position(name)?;
+        let info = &self.datasets[pos];
         let external_files = &info.external_files;
         let total_elements: u64 =
             (info.dataspace.dims.iter()).fold(1u64, |acc, &d| acc.saturating_mul(d));
 
         let raw = match &info.layout {
             DataLayoutMessage::Contiguous { size, .. } if !external_files.is_empty() => {
-                let prefix = self.extfile_prefix_of(&self.view_in_force(name).access);
+                let prefix = self.extfile_prefix_of(&self.view_in_force(pos).access);
                 let mut buf = vec![0u8; *size as usize];
                 read_external_file_bytes(external_files, prefix.as_deref(), 0, &mut buf)?;
                 buf
@@ -6874,7 +6869,8 @@ impl Hdf5Reader {
             let (owner, path, _) = self.external_owner(name, MAX_EXTERNAL_HOPS)?;
             return owner.read_slice(&path, starts, counts);
         }
-        let view = self.view_in_force(name);
+        let pos = self.dataset_position(name)?;
+        let view = self.view_in_force(pos);
         let sel = SliceRead {
             origin: self,
             view: &view,
@@ -6883,12 +6879,12 @@ impl Hdf5Reader {
             depth: 0,
             dst: ReadDst::Fresh,
         };
-        let (datatype, out_bytes) = self.slice_size_and_datatype(name, &sel)?;
+        let (datatype, out_bytes) = self.slice_size_and_datatype(pos, &sel)?;
         // The selection lands in the vector this returns:
         // `read_slice_into_unconverted` defines every byte of the buffer it is
         // handed, so there is nothing to zero first and nothing to copy after.
         read_image_into_new::<u8, _, _>(out_bytes as usize, |image| {
-            self.read_slice_into_unconverted(name, &sel, image)?;
+            self.read_slice_into_unconverted(pos, &sel, image)?;
             Self::apply_post_filter_conversion(image, datatype)
         })
     }
@@ -6926,7 +6922,8 @@ impl Hdf5Reader {
             let (owner, path, _) = self.external_owner(name, MAX_EXTERNAL_HOPS)?;
             return owner.read_slice_into_dst(&path, starts, counts, out, dst);
         }
-        let view = self.view_in_force(name);
+        let pos = self.dataset_position(name)?;
+        let view = self.view_in_force(pos);
         let sel = SliceRead {
             origin: self,
             view: &view,
@@ -6935,7 +6932,7 @@ impl Hdf5Reader {
             depth: 0,
             dst,
         };
-        let (datatype, out_bytes) = self.slice_size_and_datatype(name, &sel)?;
+        let (datatype, out_bytes) = self.slice_size_and_datatype(pos, &sel)?;
         if out.len() as u64 != out_bytes {
             return Err(crate::io::IoError::InvalidState(format!(
                 "read_slice_into: buffer is {} bytes but selection needs {}",
@@ -6943,7 +6940,7 @@ impl Hdf5Reader {
                 out_bytes
             )));
         }
-        self.read_slice_into_unconverted(name, &sel, out)?;
+        self.read_slice_into_unconverted(pos, &sel, out)?;
         Self::apply_post_filter_conversion(out, datatype)?;
         Ok(())
     }
@@ -6952,12 +6949,10 @@ impl Hdf5Reader {
     /// the datatype needed for the post-filter conversion.
     fn slice_size_and_datatype(
         &self,
-        name: &str,
+        pos: usize,
         sel: &SliceRead,
     ) -> IoResult<(&DatatypeMessage, u64)> {
-        let info = self
-            .dataset_info_local(name)
-            .ok_or_else(|| crate::io::IoError::NotFound(name.to_string()))?;
+        let info = &self.datasets[pos];
         // Bounds first: a selection the extent does not admit is refused
         // before its byte size is computed, so an oversized count is reported
         // as such rather than as a failed allocation.
@@ -6984,7 +6979,7 @@ impl Hdf5Reader {
     /// at the cold or the warm row.
     fn read_slice_into_unconverted(
         &self,
-        name: &str,
+        pos: usize,
         sel: &SliceRead,
         out: &mut [u8],
     ) -> IoResult<()> {
@@ -6995,9 +6990,7 @@ impl Hdf5Reader {
             dst,
             ..
         } = sel;
-        let info = self
-            .dataset_info_local(name)
-            .ok_or_else(|| crate::io::IoError::NotFound(name.to_string()))?;
+        let info = &self.datasets[pos];
         let dims = view.dims(info);
         let element_size = info.datatype.element_size() as u64;
         let fill_value = info.fill_value.as_deref();
@@ -7046,7 +7039,7 @@ impl Hdf5Reader {
                     // per-`nx`-row reads. The 1-D case folds to a single run.
                     // The runs cover the whole selection, so every byte of `out`
                     // is written.
-                    let stamps = self.dataset_stamps(name);
+                    let stamps = self.dataset_stamps(pos);
                     for_each_contiguous_run(
                         dims,
                         starts,
@@ -7054,7 +7047,7 @@ impl Hdf5Reader {
                         element_size,
                         |src_off, out_off, len| {
                             self.read_contiguous_run(
-                                name,
+                                &info.name,
                                 *address,
                                 src_off,
                                 &mut out[out_off..out_off + len],
@@ -7087,7 +7080,7 @@ impl Hdf5Reader {
                 // The unconverted read keeps the post-filter conversion to
                 // exactly once, in the wrappers.
                 self.read_chunked(
-                    name,
+                    pos,
                     ChunkReadRequest {
                         pipeline: info.filter_pipeline.as_ref(),
                         target: ChunkTarget::Slice { starts, counts },
@@ -7099,7 +7092,7 @@ impl Hdf5Reader {
             }
             DataLayoutMessage::Virtual { .. } => {
                 fill_tiled_into(out, fill_value);
-                self.read_virtual_into(name, sel, out)?;
+                self.read_virtual_into(pos, sel, out)?;
             }
         }
         Ok(())
@@ -7144,9 +7137,8 @@ impl Hdf5Reader {
             let (owner, path, _) = self.external_owner(name, MAX_EXTERNAL_HOPS)?;
             return owner.read_hyperslab_into(&path, start, stride, count, block, out);
         }
-        let info = self
-            .dataset_info_local(name)
-            .ok_or_else(|| crate::io::IoError::NotFound(name.to_string()))?;
+        let pos = self.dataset_position(name)?;
+        let info = &self.datasets[pos];
         let dims = &info.dataspace.dims;
         let datatype = &info.datatype;
         let element_size = datatype.element_size() as u64;
@@ -7207,7 +7199,7 @@ impl Hdf5Reader {
         // carries no whole-output guarantee of its own: zero first, exactly
         // as the allocating form always did.
         fill_tiled_into(out, None);
-        let view = self.view_in_force(name);
+        let view = self.view_in_force(pos);
         let placements = place_in_region(
             &dst_sel.resolve(&out_dims)?,
             &out_dims,
@@ -7224,7 +7216,7 @@ impl Hdf5Reader {
                     depth: 0,
                     dst,
                 };
-                self.read_slice_into_unconverted(name, &sel, buf)
+                self.read_slice_into_unconverted(pos, &sel, buf)
             },
             &src_sel.resolve(dims)?,
             &placements,
@@ -7267,9 +7259,8 @@ impl Hdf5Reader {
             let (owner, path, _) = self.external_owner(name, MAX_EXTERNAL_HOPS)?;
             return owner.read_points_into(&path, points, out, dst);
         }
-        let info = self
-            .dataset_info_local(name)
-            .ok_or_else(|| crate::io::IoError::NotFound(name.to_string()))?;
+        let pos = self.dataset_position(name)?;
+        let info = &self.datasets[pos];
         let dims = &info.dataspace.dims;
         let datatype = &info.datatype;
         let element_size = datatype.element_size() as u64;
@@ -7300,7 +7291,7 @@ impl Hdf5Reader {
                 points.len() * es
             )));
         }
-        let view = self.view_in_force(name);
+        let view = self.view_in_force(pos);
         for (i, (starts, counts)) in boxes.iter().enumerate() {
             let sel = SliceRead {
                 origin: self,
@@ -7310,7 +7301,7 @@ impl Hdf5Reader {
                 depth: 0,
                 dst,
             };
-            self.read_slice_into_unconverted(name, &sel, &mut out[i * es..(i + 1) * es])?;
+            self.read_slice_into_unconverted(pos, &sel, &mut out[i * es..(i + 1) * es])?;
         }
         Self::apply_post_filter_conversion(out, datatype)
     }
