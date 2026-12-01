@@ -10277,6 +10277,46 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    #[test]
+    fn a_source_rewritten_in_another_shape_reads_in_its_new_shape() {
+        use crate::Selection;
+        let dir = std::env::temp_dir().join(format!(
+            "rust_hdf5_vds_reshaped_source_{}_{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write_source = |shape: [usize; 2], first: i32| {
+            let file = H5File::create(dir.join("src.h5")).unwrap();
+            file.new_dataset::<i32>()
+                .shape(shape)
+                .create("s")
+                .unwrap()
+                .write_raw(&(first..first + 8).collect::<Vec<_>>())
+                .unwrap();
+            file.close().unwrap();
+        };
+        write_source([2, 4], 0);
+        {
+            let file = H5File::create(dir.join("v.h5")).unwrap();
+            file.new_dataset::<i32>()
+                .shape([8usize])
+                .virtual_mapping(Selection::All, "src.h5", "s", Selection::All)
+                .create("v")
+                .unwrap();
+            file.close().unwrap();
+        }
+        let file = H5File::open(dir.join("v.h5")).unwrap();
+        let ds = file.dataset("v").unwrap();
+        assert_eq!(ds.read_raw::<i32>().unwrap(), (0..8).collect::<Vec<_>>());
+        drop(ds);
+        write_source([4, 2], 10);
+        let ds = file.dataset("v").unwrap();
+        assert_eq!(ds.read_raw::<i32>().unwrap(), (10..18).collect::<Vec<_>>());
+        drop((ds, file));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// The first open of a virtual dataset fixes its access properties for
     /// every open that overlaps it: only the open that finds no shared info
     /// in `H5FO_opened` runs `H5D__open_oid(dataset, dapl_id)`, and a later

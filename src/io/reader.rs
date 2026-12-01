@@ -2210,6 +2210,7 @@ struct VirtualPlan {
     dims: Vec<u64>,
     mappings: Vec<VirtualMapping>,
     resolved: Vec<std::sync::OnceLock<Result<ResolvedSelection, String>>>,
+    source_resolved: Vec<std::sync::OnceLock<SourceResolution>>,
     tree: BoxTree,
     unboxed: Vec<usize>,
 }
@@ -2232,6 +2233,7 @@ impl VirtualPlan {
         Ok(Self {
             dims: dims.to_vec(),
             resolved: mappings.iter().map(|_| Default::default()).collect(),
+            source_resolved: mappings.iter().map(|_| Default::default()).collect(),
             tree: BoxTree::new(rank, boxed),
             mappings,
             unboxed,
@@ -2260,7 +2262,32 @@ impl VirtualPlan {
             .as_ref()
             .map_err(String::as_str)
     }
+
+    /// Mapping `i`'s source selection resolved against the source extent
+    /// `dims`; the resolution against the first extent a read saw is kept.
+    fn source_selection(
+        &self,
+        i: usize,
+        dims: &[u64],
+    ) -> Result<std::borrow::Cow<'_, ResolvedSelection>, String> {
+        let resolve = || {
+            self.mappings[i]
+                .source_selection
+                .resolve(dims)
+                .map_err(|e| e.to_string())
+        };
+        let (held_dims, held) = self.source_resolved[i].get_or_init(|| (dims.to_vec(), resolve()));
+        if held_dims == dims {
+            held.as_ref()
+                .map(std::borrow::Cow::Borrowed)
+                .map_err(Clone::clone)
+        } else {
+            resolve().map(std::borrow::Cow::Owned)
+        }
+    }
 }
+
+type SourceResolution = (Vec<u64>, Result<ResolvedSelection, String>);
 
 /// Recursion bound for open-time virtual-extent resolution.
 ///
@@ -6492,9 +6519,8 @@ impl Hdf5Reader {
             };
             let src_info = src.info();
             let cast = Conversion::between(&src_info.datatype, datatype)?;
-            let source_sel = mapping
-                .source_selection
-                .resolve(src.view.dims(src_info))
+            let source_sel = plan
+                .source_selection(i, src.view.dims(src_info))
                 .map_err(|e| {
                     crate::io::IoError::InvalidState(format!(
                         "dataset {name:?}: virtual mapping's source selection is not \
