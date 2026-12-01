@@ -59,7 +59,8 @@ use crate::format::messages::virtual_mapping::{
 };
 use crate::format::messages::*;
 use crate::format::object_header::{
-    AttrPhaseChange, HeaderTimes, MtimeForm, ObjectHeader, ObjectTimes, MAX_MESSAGE_SIZE,
+    AttrPhaseChange, HeaderTimes, MtimeForm, ObjectHeader, ObjectHeaderMessage, ObjectTimes,
+    MAX_MESSAGE_SIZE,
 };
 use crate::format::reference::{
     encode_reference_element, encode_revised_blob, ReferenceElementImage, ReferenceTarget,
@@ -1957,6 +1958,54 @@ fn now_seconds() -> u32 {
         .map_or(0, |d| u32::try_from(d.as_secs()).unwrap_or(u32::MAX))
 }
 
+/// The messages of a reopened header whose type its rewrite does not
+/// rebuild, in header order, to be written back as they are: libhdf5 keeps
+/// every message it does not touch, comments and types it does not know
+/// included.
+///
+/// Of a type the rewrite rebuilds (every object's attribute storage, link
+/// count and modification time, and the types in `rebuilt`) only the
+/// rewrite's own copy is written: libhdf5 reads one copy of each, and a
+/// stale one carried beside it could be the one read. A carried message
+/// still holding a shared reference (a later copy, which the read does not
+/// resolve) refuses the rewrite: its target is not counted, and a heap one
+/// dangles once the shared-message table is rebuilt.
+fn carried_messages(
+    header: &ObjectHeader,
+    rebuilt: &[u8],
+) -> Result<Vec<ObjectHeaderMessage>, String> {
+    use crate::format::messages::shared::MSG_FLAG_SHARED;
+    use crate::format::messages::{
+        MSG_ATTRIBUTE, MSG_ATTR_INFO, MSG_MOD_TIME, MSG_MOD_TIME_OLD, MSG_NULL,
+        MSG_OBJ_HEADER_CONTINUATION, MSG_OBJ_REF_COUNT,
+    };
+    let mut carried = Vec::new();
+    for m in &header.messages {
+        let t = m.msg_type;
+        if matches!(
+            t,
+            MSG_NULL
+                | MSG_OBJ_HEADER_CONTINUATION
+                | MSG_ATTRIBUTE
+                | MSG_ATTR_INFO
+                | MSG_OBJ_REF_COUNT
+                | MSG_MOD_TIME
+                | MSG_MOD_TIME_OLD
+        ) || rebuilt.contains(&t)
+        {
+            continue;
+        }
+        if m.flags & MSG_FLAG_SHARED != 0 {
+            return Err(format!(
+                "its message of type {t:#04x} past the first is a shared-message reference, \
+                 which a rewrite cannot carry"
+            ));
+        }
+        carried.push(m.clone());
+    }
+    Ok(carried)
+}
+
 /// The dense storage an on-disk object header names: the fractal heap and the
 /// indices its `Attribute Info` and `Link Info` messages point at.
 ///
@@ -2848,8 +2897,13 @@ struct PreservedEntry {
 enum ObjectPlan {
     /// A dataset the rewrite can rebuild.
     Dataset(Box<DatasetParts>),
-    /// A group the rewrite can rebuild, and the links it holds.
-    Group(Box<GroupParts>),
+    /// A group the rewrite can rebuild, and the links it holds — decoded
+    /// once, with the bytes they came from, so the walk and the rewrite agree
+    /// on its contents.
+    Group {
+        parts: Box<GroupParts>,
+        links: Vec<(crate::format::messages::link::LinkMessage, Vec<u8>)>,
+    },
     /// A committed datatype, carried by its header's messages.
     Datatype(Box<DatatypeParts>),
     /// An object this writer cannot model, and why. Its header is never
@@ -2945,6 +2999,9 @@ struct DatasetParts {
     attr_phase_change: Option<AttrPhaseChange>,
     /// The dense storage the rewrite supersedes and must free.
     dense: DenseCarry,
+    /// The header messages the rewrite does not rebuild; see
+    /// [`carried_messages`].
+    carried: Vec<ObjectHeaderMessage>,
     /// The External File List the header carries, with each slot's name
     /// already read back out of the local heap the message points at. `None`
     /// for a dataset whose raw data is in this file.
@@ -2956,12 +3013,10 @@ struct DatasetParts {
     external: Option<ExternalStorage>,
 }
 
-/// The same for a group, plus the links it holds — decoded once, with the
-/// bytes they came from, so the walk and the rewrite agree on its contents.
+/// The same for a group, but for its links, which the walk follows.
 struct GroupParts {
     header_blocks: crate::io::object_header_io::HeaderBlocks,
     attributes: Vec<AttributeEntry>,
-    links: Vec<(crate::format::messages::link::LinkMessage, Vec<u8>)>,
     track_order: TrackOrder,
     times: HeaderTimes,
     attr_phase_change: Option<AttrPhaseChange>,
@@ -2969,11 +3024,12 @@ struct GroupParts {
     dense: DenseCarry,
     /// The symbol-table storage a classic group's header names — the blocks
     /// the rewrite supersedes. `None` for a link-message group, which has
-    /// none. Its links are already in `links`: the walk turns each symbol
+    /// none. Its links are already in the plan's: the walk turns each symbol
     /// table entry into the link message it stands for, so nothing downstream
     /// has to know which of the two forms the group was in.
     stab: Option<StabExtents>,
     nlink: u32,
+    carried: Vec<ObjectHeaderMessage>,
 }
 
 /// The dense storage one reopened object's header names, which the rewrite of
@@ -2998,17 +3054,7 @@ struct DatatypeParts {
 /// its own.
 enum CollectedObject {
     Dataset(Box<DatasetParts>),
-    Group {
-        header_blocks: crate::io::object_header_io::HeaderBlocks,
-        attributes: Vec<AttributeEntry>,
-        track_order: TrackOrder,
-        times: HeaderTimes,
-        attr_phase_change: Option<AttrPhaseChange>,
-        group_info: Option<GroupInfoMessage>,
-        dense: DenseCarry,
-        stab: Option<StabExtents>,
-        nlink: u32,
-    },
+    Group(Box<GroupParts>),
 }
 
 /// The reopen's discovery pass: one walk that classifies every object it
@@ -3123,24 +3169,6 @@ impl<'a> ReopenWalk<'a> {
         // A datatype, dataspace or layout message says the object is not a
         // group, whether or not the three a dataset needs are all there.
         let mut dataset_shaped = false;
-
-        let time_messages = header
-            .messages
-            .iter()
-            .filter(|m| {
-                matches!(
-                    m.msg_type,
-                    crate::format::messages::MSG_MOD_TIME_OLD
-                        | crate::format::messages::MSG_MOD_TIME
-                )
-            })
-            .count();
-        if time_messages > 1 {
-            return Ok(ObjectPlan::preserve(
-                "it carries two modification time messages, and a rewrite emits only the one \
-                 `H5O_touch_oh` updates",
-            ));
-        }
 
         for msg in header.read_messages() {
             let consumed = matches!(
@@ -3354,6 +3382,21 @@ impl<'a> ReopenWalk<'a> {
 
         match (datatype, dataspace, layout) {
             (Some(datatype), Some((dataspace, dataspace_version)), Some(layout)) => {
+                let carried = match carried_messages(
+                    &header,
+                    &[
+                        MSG_DATATYPE,
+                        MSG_DATASPACE,
+                        MSG_DATA_LAYOUT,
+                        MSG_FILTER_PIPELINE,
+                        MSG_FILL_VALUE,
+                        MSG_FILL_VALUE_OLD,
+                        MSG_EXTERNAL_FILE_LIST,
+                    ],
+                ) {
+                    Ok(c) => c,
+                    Err(why) => return Ok(ObjectPlan::preserve(why)),
+                };
                 let decoded = match fill {
                     Some(fv) => fv,
                     None if old_fill.is_some_and(|m| m.flags & MSG_FLAG_SHARED != 0) => {
@@ -3421,6 +3464,7 @@ impl<'a> ReopenWalk<'a> {
                         attrs: dense_attrs,
                         links: dense_links,
                     },
+                    carried,
                     external,
                 })))
             }
@@ -3454,21 +3498,33 @@ impl<'a> ReopenWalk<'a> {
                 "it carries a datatype, dataspace or layout message but not the three a \
                  dataset is built from; this writer models only groups and datasets",
             )),
-            _ => Ok(ObjectPlan::Group(Box::new(GroupParts {
-                header_blocks,
-                attributes,
-                links,
-                track_order,
-                times,
-                attr_phase_change: header.attr_phase_change,
-                group_info,
-                dense: DenseCarry {
-                    attrs: dense_attrs,
-                    links: dense_links,
-                },
-                stab,
-                nlink,
-            }))),
+            _ => {
+                let carried = match carried_messages(
+                    &header,
+                    &[MSG_LINK, MSG_LINK_INFO, MSG_GROUP_INFO, MSG_SYMBOL_TABLE],
+                ) {
+                    Ok(c) => c,
+                    Err(why) => return Ok(ObjectPlan::preserve(why)),
+                };
+                Ok(ObjectPlan::Group {
+                    parts: Box::new(GroupParts {
+                        header_blocks,
+                        attributes,
+                        track_order,
+                        times,
+                        attr_phase_change: header.attr_phase_change,
+                        group_info,
+                        dense: DenseCarry {
+                            attrs: dense_attrs,
+                            links: dense_links,
+                        },
+                        stab,
+                        nlink,
+                        carried,
+                    }),
+                    links,
+                })
+            }
         }
     }
 
@@ -3541,25 +3597,12 @@ impl<'a> ReopenWalk<'a> {
                     self.out.hard.push((entry, CollectedObject::Dataset(parts)));
                 }
                 ObjectPlan::Datatype(parts) => self.out.types.push((entry, *parts)),
-                ObjectPlan::Group(parts) => {
-                    self.out.hard.push((
-                        entry,
-                        CollectedObject::Group {
-                            header_blocks: parts.header_blocks,
-                            attributes: parts.attributes,
-                            track_order: parts.track_order,
-                            times: parts.times,
-                            attr_phase_change: parts.attr_phase_change,
-                            group_info: parts.group_info,
-                            dense: parts.dense,
-                            stab: parts.stab,
-                            nlink: parts.nlink,
-                        },
-                    ));
+                ObjectPlan::Group { parts, links } => {
+                    self.out.hard.push((entry, CollectedObject::Group(parts)));
                     // Recurse only into a group's header we have not entered
                     // before — breaks hard-link cycles.
                     if self.visited.insert(*address) {
-                        self.group(&parts.links, &full_name, depth + 1)?;
+                        self.group(&links, &full_name, depth + 1)?;
                     }
                 }
             }
@@ -3603,6 +3646,7 @@ fn rebuild_dataset(
         times,
         attr_phase_change: _,
         dense: _,
+        carried: _,
         external,
     } = parts;
 
@@ -4725,6 +4769,9 @@ pub struct Hdf5Writer {
     /// The Group Info message each reopened group's header stores; every
     /// other group has the default.
     group_info: HashMap<LinkScope, GroupInfoMessage>,
+    /// What each reopened object's header holds that its rewrite does not
+    /// rebuild; see [`carried_messages`].
+    carried: HashMap<AttrScope, Vec<ObjectHeaderMessage>>,
     /// Where this file's superblock version comes from. The single owner of
     /// the reopen invariant — see [`SuperblockVersion`] and
     /// [`superblock_version_for`](Self::superblock_version_for).
@@ -5818,6 +5865,7 @@ impl Hdf5Writer {
             unseen_links: HashMap::new(),
             attr_phase_change: HashMap::new(),
             group_info: HashMap::new(),
+            carried: HashMap::new(),
             // A new file starts at the oldest superblock the generation it was
             // created in allows, and finalize raises it if the content needs a
             // newer one.
@@ -6798,8 +6846,8 @@ impl Hdf5Writer {
         // hold anything new, so an unmodellable root is refused here rather
         // than rewritten into whatever this writer could read of it.
         let mut walk = ReopenWalk::new(&mut handle, &meta, root_addr);
-        let root = match walk.plan(root_addr)? {
-            ObjectPlan::Group(parts) => *parts,
+        let (root, root_links) = match walk.plan(root_addr)? {
+            ObjectPlan::Group { parts, links } => (*parts, links),
             ObjectPlan::Dataset(_) => {
                 return Err(crate::io::IoError::InvalidState(
                     "cannot open this file for appending: its root object is a dataset, \
@@ -6838,8 +6886,9 @@ impl Hdf5Writer {
             .collect();
         let root_dense = root.dense;
         let root_stab = root.stab;
+        let mut carried_by_object = HashMap::from([(AttrScope::Root, root.carried)]);
 
-        walk.group(&root.links, "", 0)?;
+        walk.group(&root_links, "", 0)?;
         let collected = walk.finish();
         let mut link_entries = collected.hard;
         let mut preserved = collected.preserved;
@@ -6921,25 +6970,29 @@ impl Hdf5Writer {
         let mut group_nlink: Vec<(String, u32)> = Vec::new();
         let mut group_phase: Vec<(String, AttrPhaseChange)> = Vec::new();
         let mut group_ginfo: Vec<(String, GroupInfoMessage)> = Vec::new();
+        let mut group_carried: Vec<(String, Vec<ObjectHeaderMessage>)> = Vec::new();
         for (entry, object) in link_entries {
             let HardEntry {
                 path: name,
                 address: obj_addr,
                 encoded,
             } = entry;
-            let parts = match object {
-                CollectedObject::Group {
-                    header_blocks,
-                    attributes,
-                    track_order,
-                    times,
-                    attr_phase_change,
-                    group_info,
-                    dense,
-                    stab,
-                    nlink,
-                } => {
+            let mut parts = match object {
+                CollectedObject::Group(parts) => {
+                    let GroupParts {
+                        header_blocks,
+                        attributes,
+                        track_order,
+                        times,
+                        attr_phase_change,
+                        group_info,
+                        dense,
+                        stab,
+                        nlink,
+                        carried,
+                    } = *parts;
                     group_nlink.push((name.clone(), nlink));
+                    group_carried.push((name.clone(), carried));
                     group_phase.extend(attr_phase_change.map(|p| (name.clone(), p)));
                     group_ginfo.extend(group_info.map(|g| (name.clone(), g)));
                     group_dense.push((name.clone(), dense));
@@ -6956,6 +7009,7 @@ impl Hdf5Writer {
             };
             let dense_attrs = parts.dense.attrs.clone();
             let phase = parts.attr_phase_change;
+            let dataset_carried = std::mem::take(&mut parts.carried);
             let what = match parts.layout {
                 DataLayoutMessage::Virtual { .. } => "mapping list",
                 _ => "chunk index",
@@ -7014,6 +7068,8 @@ impl Hdf5Writer {
                     if let Some(p) = phase {
                         attr_phase_change.insert(AttrScope::Dataset(existing_datasets.len()), p);
                     }
+                    carried_by_object
+                        .insert(AttrScope::Dataset(existing_datasets.len()), dataset_carried);
                     existing_datasets.push(info);
                 }
                 // Kept by its bytes for the same reason a header this walk
@@ -7453,6 +7509,11 @@ impl Hdf5Writer {
                 .get(&format!("/{name}"))
                 .map(|&gidx| (LinkScope::Group(gidx), g))
         }));
+        carried_by_object.extend(group_carried.into_iter().filter_map(|(name, c)| {
+            group_index_map
+                .get(&format!("/{name}"))
+                .map(|&g| (AttrScope::Group(g), c))
+        }));
         let symbol_tables = SymbolTables {
             found: stabs.keys().copied().collect(),
             superseded: Slot::new(stabs, &epoch),
@@ -7508,6 +7569,7 @@ impl Hdf5Writer {
             unseen_links: HashMap::new(),
             attr_phase_change,
             group_info,
+            carried: carried_by_object,
             // The version the file already has, written back unchanged.
             superblock_version: SuperblockVersion::Existing(version),
             // The reopened file's own policy, so objects added in this
@@ -19987,8 +20049,17 @@ impl Hdf5Writer {
         );
 
         self.emit_refcount(&mut header, rc, format);
+        self.emit_carried(&mut header, AttrScope::Dataset(index));
 
         Ok(header)
+    }
+
+    /// Write back what a reopened object's header held that its rewrite
+    /// does not rebuild, after everything it does.
+    fn emit_carried(&self, header: &mut ObjectHeader, scope: AttrScope) {
+        if let Some(carried) = self.carried.get(&scope) {
+            header.messages.extend(carried.iter().cloned());
+        }
     }
 
     /// Write the object header of every committed datatype whose count
@@ -20136,6 +20207,7 @@ impl Hdf5Writer {
             self.object_link_count(HardLinkTarget::Group(group_idx)),
             format,
         );
+        self.emit_carried(&mut header, AttrScope::Group(group_idx));
 
         Ok(header)
     }
@@ -20171,6 +20243,7 @@ impl Hdf5Writer {
             ShareOwner::Header(self.root_group_addr.unwrap_or(0)),
         );
         self.emit_refcount(&mut header, self.root_link_count(), format);
+        self.emit_carried(&mut header, AttrScope::Root);
 
         Ok(header)
     }

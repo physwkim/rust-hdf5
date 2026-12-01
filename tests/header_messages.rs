@@ -1,7 +1,8 @@
 //! libhdf5 reads the first message of each type that holds one value per
-//! object (`H5O_msg_read_oh`) and never decodes a later copy. Each fixture is
-//! an h5py file whose version-1 dataset header gets a second message spliced
-//! into the NIL space libhdf5 left at its end.
+//! object (`H5O_msg_read_oh`) and never decodes a later copy, and keeps every
+//! message it does not touch when it rewrites a header. Each fixture is an
+//! h5py file whose version-1 header gets a message spliced into the NIL space
+//! libhdf5 left at its end.
 
 use rust_hdf5::H5File;
 
@@ -82,6 +83,30 @@ def splice(path, name, msg_type, flags, body):
     raise SystemExit('no NIL message with room')
 "#;
 
+/// `messages(path, name)`: the type, flags and body of every message but NIL
+/// in `name`'s version-1 header, continuation chunks included.
+const MESSAGES: &str = r#"
+def messages(path, name):
+    with h5py.File(path, 'r') as f:
+        addr = h5py.h5o.get_info(f[name].id).addr
+    b = open(path, 'rb').read()
+    ver, _, nmesgs, rc, size = struct.unpack_from('<BBHII', b, addr)
+    assert ver == 1
+    out = []
+    chunks = [(addr + 16, addr + 16 + size)]
+    while chunks:
+        p, end = chunks.pop(0)
+        while p < end:
+            t, sz, fl = struct.unpack_from('<HHB', b, p)
+            if t == 0x10:
+                at, length = struct.unpack_from('<QQ', b, p + 8)
+                chunks.append((at, at + length))
+            if t != 0:
+                out.append((t, fl, bytes(b[p + 8:p + 8 + sz])))
+            p += 8 + sz
+    return out
+"#;
+
 /// A dataset `d` of four `<i4` whose header carries, after its own datatype
 /// message, a second one saying `<i2`.
 fn with_second_datatype(interp: &str, path: &std::path::Path) {
@@ -139,6 +164,17 @@ fn a_rewrite_models_the_first_datatype_message() {
         file.close().unwrap();
     }
     assert_eq!(h5py_view(interp, &path), "<i4 [1, 2, 3, 4]");
+    assert_eq!(
+        py(
+            interp,
+            &format!(
+                "{MESSAGES}\n\
+                 print(sum(t == 0x03 for t, _, _ in messages(r'{}', 'd')))",
+                path.display()
+            )
+        ),
+        "1"
+    );
     let file = H5File::open(&path).unwrap();
     assert_eq!(
         file.dataset("d").unwrap().read_raw::<i32>().unwrap(),
@@ -221,6 +257,203 @@ fn a_rewrite_models_the_first_symbol_table_message() {
     assert_eq!(
         file.root_group().group("g").unwrap().group_names().unwrap(),
         vec!["x".to_string(), "y".to_string()]
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_rewrite_keeps_the_comments_of_the_root_a_group_and_a_dataset() {
+    let Some(interp) = python() else { return };
+    let dir = tmp_dir("comment");
+    let path = dir.join("comment.h5");
+    py(
+        interp,
+        &format!(
+            "with h5py.File(r'{p}', 'w') as f:\n\
+             \x20   f.create_group('g')\n\
+             \x20   f.create_dataset('d', data=[1, 2, 3, 4], dtype='<i4')\n\
+             \x20   f.id.set_comment(b'.', b'root note')\n\
+             \x20   f.id.set_comment(b'g', b'group note')\n\
+             \x20   f.id.set_comment(b'd', b'dataset note')\n",
+            p = path.display()
+        ),
+    );
+    {
+        let file = H5File::open_rw(&path).unwrap();
+        file.create_group("z").unwrap();
+        file.create_group("g/y").unwrap();
+        let a = file
+            .dataset("d")
+            .unwrap()
+            .new_attr::<u8>()
+            .shape(())
+            .create("a")
+            .unwrap();
+        a.write_numeric(&7u8).unwrap();
+        file.close().unwrap();
+    }
+    assert_eq!(
+        py(
+            interp,
+            &format!(
+                "with h5py.File(r'{}', 'r') as f:\n\
+                 \x20   print([f.id.get_comment(n).decode() for n in (b'.', b'g', b'd')],\n\
+                 \x20         sorted(f), sorted(f['g']), int(f['d'].attrs['a']), f['d'][...].tolist())",
+                path.display()
+            )
+        ),
+        "['root note', 'group note', 'dataset note'] ['d', 'g', 'z'] ['y'] 7 [1, 2, 3, 4]"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_rewrite_keeps_a_message_type_libhdf5_does_not_know() {
+    let Some(interp) = python() else { return };
+    let dir = tmp_dir("unknown");
+    let path = dir.join("unknown.h5");
+    py(
+        interp,
+        &format!(
+            "{SPLICE}\n\
+             path = r'{p}'\n\
+             with h5py.File(path, 'w') as f:\n\
+             \x20   f.create_dataset('d', data=[1, 2, 3, 4], dtype='<i4')\n\
+             splice(path, 'd', 0x7f, 0, b'carried!')\n",
+            p = path.display()
+        ),
+    );
+    {
+        let file = H5File::open_rw(&path).unwrap();
+        let a = file
+            .dataset("d")
+            .unwrap()
+            .new_attr::<u8>()
+            .shape(())
+            .create("a")
+            .unwrap();
+        a.write_numeric(&7u8).unwrap();
+        file.close().unwrap();
+    }
+    assert_eq!(
+        py(
+            interp,
+            &format!(
+                "{MESSAGES}\n\
+                 path = r'{p}'\n\
+                 print([(fl, body) for t, fl, body in messages(path, 'd') if t == 0x7f])\n\
+                 with h5py.File(path, 'r') as f:\n\
+                 \x20   print(int(f['d'].attrs['a']), f['d'][...].tolist())",
+                p = path.display()
+            )
+        ),
+        "[(0, b'carried!')]\n7 [1, 2, 3, 4]"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// libhdf5 updates the first time message of either form (`H5O_touch_oh`),
+/// and a version-1 `H5Oget_info` reports an old-form one wherever it sits.
+/// The rewrite writes only its own, so a second, stale one is not left for
+/// libhdf5 to report.
+#[test]
+fn a_rewrite_writes_one_modification_time() {
+    let Some(interp) = python() else { return };
+    let dir = tmp_dir("mtime");
+    let path = dir.join("mtime.h5");
+    py(
+        interp,
+        &format!(
+            "{SPLICE}\n\
+             path = r'{p}'\n\
+             with h5py.File(path, 'w') as f:\n\
+             \x20   f.create_dataset('d', data=[1, 2, 3, 4], dtype='<i4')\n\
+             splice(path, 'd', 0x12, 0, bytes([1, 0, 0, 0]) + struct.pack('<I', 1000))\n\
+             splice(path, 'd', 0x0e, 0, b'19700101000000\\0\\0')\n",
+            p = path.display()
+        ),
+    );
+    {
+        let file = H5File::open_rw(&path).unwrap();
+        let a = file
+            .dataset("d")
+            .unwrap()
+            .new_attr::<u8>()
+            .shape(())
+            .create("a")
+            .unwrap();
+        a.write_numeric(&7u8).unwrap();
+        file.close().unwrap();
+    }
+    assert_eq!(
+        py(
+            interp,
+            &format!(
+                "{MESSAGES}\n\
+                 path = r'{p}'\n\
+                 print([t for t, _, _ in messages(path, 'd') if t in (0x0e, 0x12)])\n\
+                 with h5py.File(path, 'r') as f:\n\
+                 \x20   print(int(f['d'].attrs['a']), h5py.h5o.get_info(f['d'].id).ctime > 1000)",
+                p = path.display()
+            )
+        ),
+        "[18]\n7 True"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A later copy that is still a shared reference names a target nothing
+/// counts it in, so its object is kept by its bytes.
+#[test]
+fn a_later_shared_copy_keeps_its_object_by_its_bytes() {
+    let Some(interp) = python() else { return };
+    let dir = tmp_dir("later_shared");
+    let path = dir.join("later_shared.h5");
+    py(
+        interp,
+        &format!(
+            "{SPLICE}\n\
+             path = r'{p}'\n\
+             with h5py.File(path, 'w') as f:\n\
+             \x20   g = f.create_group('g')\n\
+             \x20   g.create_group('x')\n\
+             \x20   g.attrs['pad'] = np.zeros(8)\n\
+             \x20   g.attrs['keep'] = 1\n\
+             with h5py.File(path, 'r+') as f:\n\
+             \x20   del f['g'].attrs['pad']\n\
+             # deflate at level 6, then a shared reference to a heap message\n\
+             splice(path, 'g', 0x0b, 0, bytes([2, 1]) + struct.pack('<HHHI', 1, 0, 1, 6))\n\
+             splice(path, 'g', 0x0b, 0x02, bytes([3, 1]) + bytes(8))\n",
+            p = path.display()
+        ),
+    );
+    let before = py(
+        interp,
+        &format!("{MESSAGES}\nprint(messages(r'{}', 'g'))", path.display()),
+    );
+    {
+        let file = H5File::open_rw(&path).unwrap();
+        file.create_group("z").unwrap();
+        assert!(file.create_group("g/y").is_err());
+        file.close().unwrap();
+    }
+    assert_eq!(
+        py(
+            interp,
+            &format!("{MESSAGES}\nprint(messages(r'{}', 'g'))", path.display())
+        ),
+        before
+    );
+    assert_eq!(
+        py(
+            interp,
+            &format!(
+                "with h5py.File(r'{}', 'r') as f:\n\
+                 \x20   print(sorted(f), sorted(f['g']), int(f['g'].attrs['keep']))",
+                path.display()
+            )
+        ),
+        "['g', 'z'] ['x'] 1"
     );
     std::fs::remove_dir_all(&dir).ok();
 }
