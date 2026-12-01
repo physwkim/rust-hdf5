@@ -1195,6 +1195,67 @@ fn a_preserved_object_holding_a_heap_pointer_refuses_the_file() {
     cleanup(&path);
 }
 
+/// Dense attribute storage keeps its own copies of what a header would hold:
+/// a record may name the shared-message heap, and an attribute body in the
+/// object's dense heap may hold its datatype and dataspace as heap pointers.
+/// A committed datatype keeps its dense storage across the append, so either
+/// form refuses the file; without the check the append succeeds and libhdf5
+/// then fails to open every attribute of the type.
+#[test]
+fn a_committed_datatype_with_shared_dense_attributes_refuses_the_file() {
+    let Some(py) = python() else { return };
+    for (label, mask) in [("fields", 0x0002 | 0x0008), ("records", 0x1000)] {
+        let path = unique_tmp(&format!("dense_named_{label}"));
+        let script = format!(
+            "import ctypes, glob, os, sys, h5py, numpy as np\n\
+             so = sorted(glob.glob(os.path.join(sys.prefix, 'lib', 'libhdf5.so.*'))) or sorted(\n\
+             \x20   glob.glob(os.path.join(os.path.dirname(h5py.__file__), '..', 'h5py.libs', 'libhdf5-*.so*')))\n\
+             if not so:\n\
+             \x20   raise SystemExit(0)\n\
+             h5 = ctypes.CDLL(so[0])\n\
+             h5.H5Pcreate.restype = h5.H5Fcreate.restype = ctypes.c_int64\n\
+             h5.H5Pcreate.argtypes = [ctypes.c_int64]\n\
+             h5.H5Fcreate.argtypes = [ctypes.c_char_p, ctypes.c_uint, ctypes.c_int64, ctypes.c_int64]\n\
+             h5.H5Pset_shared_mesg_nindexes.argtypes = [ctypes.c_int64, ctypes.c_uint]\n\
+             h5.H5Pset_shared_mesg_index.argtypes = [ctypes.c_int64, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]\n\
+             h5.H5Pclose.argtypes = h5.H5Fclose.argtypes = [ctypes.c_int64]\n\
+             fcpl = h5.H5Pcreate(ctypes.c_int64.in_dll(h5, 'H5P_CLS_FILE_CREATE_ID_g').value)\n\
+             assert fcpl >= 0\n\
+             assert h5.H5Pset_shared_mesg_nindexes(fcpl, 1) >= 0\n\
+             assert h5.H5Pset_shared_mesg_index(fcpl, 0, {mask}, 0) >= 0\n\
+             fid = h5.H5Fcreate(r'{p}'.encode(), 2, fcpl, 0)\n\
+             assert fid >= 0\n\
+             h5.H5Pclose(fcpl)\n\
+             h5.H5Fclose(fid)\n\
+             with h5py.File(r'{p}', 'r+', libver=('latest', 'latest')) as f:\n\
+             \x20   f['t'] = np.dtype('<i4')\n\
+             \x20   for i in range(10):\n\
+             \x20       f['t'].attrs['a%d' % i] = np.array([i, 1, 2], dtype='<i4')\n",
+            p = path.display()
+        );
+        run(
+            py,
+            &["-c", &script],
+            "libhdf5 committed datatype with dense attributes",
+        );
+        if !path.exists() {
+            return;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        let text = match H5File::open_rw(&path) {
+            Ok(_) => panic!("{label}: a committed datatype whose dense attributes share must not open for writing"),
+            Err(e) => e.to_string(),
+        };
+        assert!(text.contains("'t'"), "{label}: {text}");
+        assert_eq!(
+            std::fs::read(&path).unwrap(),
+            bytes,
+            "{label}: a refusal wrote bytes"
+        );
+        cleanup(&path);
+    }
+}
+
 /// The offset in `sohm_group.h5` of the "SNOD" signature belonging to `/g`'s
 /// own Symbol Table Node, and the root group's (lower, since it was written
 /// first). Found with `h5debug`: `/g`'s object header (address from h5py's

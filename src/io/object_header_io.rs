@@ -19,6 +19,7 @@
 //! decoder can be given a pointer to parse. An attribute is resolved when its
 //! store is read, by [`decode_attribute`].
 
+use crate::format::dense_attr::read_dense_attribute_records;
 use crate::format::fractal_heap::{
     collect_managed_blocks, read_heap_object, FractalHeapHeader, HeapId,
 };
@@ -38,6 +39,7 @@ use crate::format::sohm::{SharedLocation, SharedMessagePointer};
 use crate::format::BlockReader;
 use crate::format::{FormatError, UNDEF_ADDR};
 use crate::io::file_handle::FileHandle;
+use crate::io::reader::AttrForm;
 use crate::io::{FileMeta, IoResult};
 
 /// Bound on the number of continuation blocks followed per header.
@@ -410,9 +412,10 @@ pub(crate) fn stored_link_count(
 ///   a whole message replaced by a pointer (`H5O_MSG_FLAG_SHARED`), and the
 ///   datatype or dataspace of an attribute, whose pointer sits inside the
 ///   attribute body and is flagged there instead
-///   (`H5O_ATTR_FLAG_TYPE_SHARED` / `H5O_ATTR_FLAG_SPACE_SHARED`). A pointer
-///   to a *committed* object header is not one of these: it names an object,
-///   not a heap object, and survives the heap being rebuilt.
+///   (`H5O_ATTR_FLAG_TYPE_SHARED` / `H5O_ATTR_FLAG_SPACE_SHARED`). Dense
+///   attribute storage keeps its bytes with the header and holds both forms
+///   too. A pointer to a *committed* object header is not one of these: it
+///   names an object, not a heap object, and survives the heap being rebuilt.
 /// * It names other objects. Everything below a preserved group keeps its
 ///   bytes with it, and this reopen never walked that subtree — the object is
 ///   preserved precisely because the walk could not model it — so nothing here
@@ -425,7 +428,7 @@ pub(crate) fn blocks_shared_message_rebuild(
     meta: &FileMeta,
     addr: u64,
 ) -> IoResult<Option<&'static str>> {
-    let (header, _, _) = read_header_chain(handle, meta, addr)?;
+    let (header, _, format) = read_header_chain(handle, meta, addr)?;
     let in_heap = |bytes: &[u8]| {
         SharedMessagePointer::decode(bytes, &meta.ctx)
             .is_ok_and(|p| p.location == SharedLocation::Sohm)
@@ -434,8 +437,33 @@ pub(crate) fn blocks_shared_message_rebuild(
         if msg.stored_shared() && in_heap(&msg.data) {
             return Ok(Some("holds a shared object header message"));
         }
-        if msg.msg_type == MSG_ATTRIBUTE
-            && shared_attribute_fields(&msg.data)
+        if matches!(msg.msg_type, MSG_LINK | MSG_LINK_INFO | MSG_SYMBOL_TABLE) {
+            return Ok(Some(
+                "names objects of its own, which would keep their bytes with it",
+            ));
+        }
+    }
+    let dense = AttrForm::of(&header, format, &meta.ctx).and_then(|form| match form {
+        AttrForm::Dense(info) => handle.load_metadata(|| {
+            read_dense_attribute_records(&info, &meta.ctx, &mut HandleBlockReader { handle })
+        }),
+        AttrForm::Compact => Ok(Vec::new()),
+    });
+    let Ok(dense) = dense else {
+        return Ok(Some("holds attribute storage this writer cannot read"));
+    };
+    let attributes = header
+        .messages
+        .iter()
+        .filter(|m| m.msg_type == MSG_ATTRIBUTE)
+        .map(|m| (m.stored_shared(), m.data.as_slice()))
+        .chain(dense.iter().map(|(stored, _)| (false, stored.as_slice())));
+    for (shared, stored) in attributes {
+        if shared && in_heap(stored) {
+            return Ok(Some("holds a shared object header message"));
+        }
+        if !shared
+            && shared_attribute_fields(stored)
                 .into_iter()
                 .flatten()
                 .any(in_heap)
@@ -443,11 +471,6 @@ pub(crate) fn blocks_shared_message_rebuild(
             return Ok(Some(
                 "holds an attribute whose datatype or dataspace is a shared object header \
                  message",
-            ));
-        }
-        if matches!(msg.msg_type, MSG_LINK | MSG_LINK_INFO | MSG_SYMBOL_TABLE) {
-            return Ok(Some(
-                "names objects of its own, which would keep their bytes with it",
             ));
         }
     }
