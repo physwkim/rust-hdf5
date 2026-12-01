@@ -31,7 +31,7 @@ use rust_hdf5::format::sohm::{
 };
 use rust_hdf5::format::superblock::SuperblockV2V3;
 use rust_hdf5::format::{BlockReader, FormatContext, FormatResult, LibverBound};
-use rust_hdf5::H5File;
+use rust_hdf5::{AttributeStorage, H5File};
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -1150,6 +1150,78 @@ fn a_dense_set_an_swmr_session_published_is_not_counted() {
             .unwrap();
         assert_eq!(v, [i, 1, 2], "a{i}");
     }
+    cleanup(&path);
+}
+
+/// An SWMR session writes every message literal, so an attribute the index
+/// would hold as a pointer is past a header message's limit there and spills;
+/// close keeps that published storage rather than pulling it back into the
+/// header the readers were not shown.
+#[test]
+fn an_oversized_attribute_an_swmr_session_spilled_stays_dense() {
+    let path = unique_tmp("swmr_oversized");
+    let big: Vec<i32> = (0..20000).collect();
+    {
+        let file = H5File::options()
+            .libver(LibverBound::V110)
+            .shared_messages(
+                &[(
+                    type_flag(MSG_DATATYPE).unwrap()
+                        | type_flag(MSG_DATASPACE).unwrap()
+                        | type_flag(MSG_ATTRIBUTE).unwrap(),
+                    0,
+                )],
+                50,
+                40,
+            )
+            .create(&path)
+            .unwrap();
+        let ds = file
+            .new_dataset::<i32>()
+            .shape([4usize])
+            .create("x")
+            .unwrap();
+        ds.write_raw(&[0i32, 1, 2, 3]).unwrap();
+        ds.new_attr::<i32>()
+            .shape([big.len()])
+            .create("big")
+            .unwrap()
+            .write_array(&big)
+            .unwrap();
+        file.close().unwrap();
+    }
+    assert_eq!(
+        H5File::open(&path)
+            .unwrap()
+            .dataset("x")
+            .unwrap()
+            .attr_storage()
+            .unwrap(),
+        AttributeStorage::Compact
+    );
+    let mut w = rust_hdf5::swmr::SwmrFileWriter::open_append(&path).unwrap();
+    w.start_swmr().unwrap();
+    w.close().unwrap();
+
+    reference_counts_match_the_pointers(&path);
+    let bytes = std::fs::read(&path).unwrap();
+    let ctx = FormatContext::default_v3();
+    for (_, addr, messages) in every_header(&bytes, &ctx) {
+        let dense = messages.iter().any(|m| {
+            m.msg_type == MSG_ATTR_INFO
+                && !dense_attribute_records(&bytes, &ctx, &m.data).is_empty()
+        });
+        let compact = messages.iter().any(|m| m.msg_type == MSG_ATTRIBUTE);
+        assert!(
+            !(dense && compact),
+            "the header at {addr:#x} holds attributes in its dense storage and in itself"
+        );
+    }
+    let file = H5File::open(&path).unwrap();
+    let ds = file.dataset("x").unwrap();
+    assert_eq!(ds.attr_storage().unwrap(), AttributeStorage::Dense);
+    let back: Vec<i32> = ds.attr("big").unwrap().read_numeric_as().unwrap();
+    assert_eq!(back, big);
     cleanup(&path);
 }
 

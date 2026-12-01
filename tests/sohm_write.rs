@@ -21,6 +21,7 @@ use rust_hdf5::format::fractal_heap::{
 };
 use rust_hdf5::format::messages::attribute::{ATTR_FLAG_SPACE_SHARED, ATTR_FLAG_TYPE_SHARED};
 use rust_hdf5::format::messages::dataspace::DataspaceMessage;
+use rust_hdf5::format::messages::datatype::CompoundMember;
 use rust_hdf5::format::messages::{
     MSG_ATTRIBUTE, MSG_ATTR_INFO, MSG_DATASPACE, MSG_DATATYPE, MSG_DATA_LAYOUT, MSG_FILL_VALUE,
     MSG_FLAG_CONSTANT, MSG_FLAG_DONTSHARE, MSG_FLAG_SHAREABLE, MSG_FLAG_SHARED, MSG_OBJ_REF_COUNT,
@@ -34,7 +35,7 @@ use rust_hdf5::format::sohm::{
 };
 use rust_hdf5::format::superblock::{SuperblockV0V1, SuperblockV2V3};
 use rust_hdf5::format::{BlockReader, FormatContext, FormatResult, UNDEF_ADDR};
-use rust_hdf5::{DatatypeMessage, H5File, LibverBound};
+use rust_hdf5::{AttributeStorage, DatatypeMessage, H5File, LibverBound};
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -939,6 +940,140 @@ fn libhdf5_reads_the_dense_file_as_its_twin(path: &std::path::Path, twin: &str) 
             "h5diff against the libhdf5-written twin",
         );
     }
+}
+
+/// `H5O__attr_create` spills an attribute too large for a header message only
+/// when the header would hold it whole: one the attribute index takes is a
+/// pointer there, and one whose datatype the index takes holds that pointer in
+/// place of the type (H5Oattribute.c:254-263).
+#[test]
+fn an_oversized_attribute_spills_by_the_message_its_header_would_hold() {
+    let big: Vec<i32> = (0..20000).collect();
+    let all = all_three();
+    let parts = type_flag(MSG_DATATYPE).unwrap() | type_flag(MSG_DATASPACE).unwrap();
+    for (label, types, shared, storage) in [
+        ("big_shared", all, true, AttributeStorage::Compact),
+        ("big_parts", parts, false, AttributeStorage::Dense),
+    ] {
+        let path = unique_tmp(label);
+        let file = oversized_attr_file(&path, types);
+        let ds = file.dataset("x").unwrap();
+        ds.new_attr::<i32>()
+            .shape([big.len()])
+            .create("big")
+            .unwrap()
+            .write_array(&big)
+            .unwrap();
+        assert_eq!(ds.attr_storage().unwrap(), storage, "{label} before close");
+        file.close().unwrap();
+        assert_oversized_attr(&path, "big", storage, shared, label);
+        let back: Vec<i32> = H5File::open(&path)
+            .unwrap()
+            .dataset("x")
+            .unwrap()
+            .attr("big")
+            .unwrap()
+            .read_numeric_as()
+            .unwrap();
+        assert_eq!(back, big, "{label}");
+        cleanup(&path);
+    }
+
+    let (wide, value) = wide_compound();
+    for (label, types, storage) in [
+        (
+            "wide_type_shared",
+            type_flag(MSG_DATATYPE).unwrap(),
+            AttributeStorage::Compact,
+        ),
+        (
+            "wide_type_literal",
+            type_flag(MSG_DATASPACE).unwrap(),
+            AttributeStorage::Dense,
+        ),
+    ] {
+        let path = unique_tmp(label);
+        let file = oversized_attr_file(&path, types);
+        let ds = file.dataset("x").unwrap();
+        ds.set_attr_typed("wide", wide.clone(), value.clone())
+            .unwrap();
+        assert_eq!(ds.attr_storage().unwrap(), storage, "{label} before close");
+        file.close().unwrap();
+        assert_oversized_attr(&path, "wide", storage, false, label);
+        let back = H5File::open(&path)
+            .unwrap()
+            .dataset("x")
+            .unwrap()
+            .attr("wide")
+            .unwrap()
+            .read_raw()
+            .unwrap();
+        assert_eq!(back, value, "{label}");
+        cleanup(&path);
+    }
+}
+
+fn oversized_attr_file(path: &PathBuf, types: u16) -> H5File {
+    let file = H5File::options()
+        .libver(LibverBound::V18)
+        .shared_messages(&[(types, 0)], 50, 40)
+        .create(path)
+        .unwrap();
+    file.new_dataset::<i32>()
+        .shape([4usize])
+        .create("x")
+        .unwrap()
+        .write_raw(&[0i32, 1, 2, 3])
+        .unwrap();
+    file
+}
+
+/// A scalar compound whose type alone is most of a header message: its
+/// literal attribute message is past the 16-bit limit, and it fits once the
+/// type is a shared-message pointer.
+fn wide_compound() -> (DatatypeMessage, Vec<u8>) {
+    let member = DatatypeMessage::array(vec![25], DatatypeMessage::i32_type());
+    let members: Vec<CompoundMember> = (0..300u32)
+        .map(|m| CompoundMember {
+            name: format!("m{m:03}_{}", "0".repeat(120)),
+            offset: m * 100,
+            datatype: member.clone(),
+        })
+        .collect();
+    let value = (0..30000u32).map(|b| (b % 251) as u8).collect();
+    (DatatypeMessage::compound(30000, members), value)
+}
+
+fn assert_oversized_attr(
+    path: &std::path::Path,
+    name: &str,
+    storage: AttributeStorage,
+    shared: bool,
+    label: &str,
+) {
+    let file = H5File::open(path).unwrap();
+    assert_eq!(
+        file.dataset("x").unwrap().attr_storage().unwrap(),
+        storage,
+        "{label}"
+    );
+    let Some(py) = python() else { return };
+    let script = format!(
+        "import h5py\n\
+         f = h5py.File(r'{}', 'r')\n\
+         hdr = h5py.h5o.get_info(f['x'].id).hdr.mesg\n\
+         got = (bool(hdr.present & (1 << 0x0C)), bool(hdr.shared & (1 << 0x0C)))\n\
+         assert got == ({}, {}), got\n\
+         f['x'].attrs['{name}']\n",
+        path.display(),
+        if storage == AttributeStorage::Compact {
+            "True"
+        } else {
+            "False"
+        },
+        if shared { "True" } else { "False" },
+    );
+    run(py, &["-c", &script], &format!("libhdf5's view of {label}"));
 }
 
 /// The other side of that rule: a datatype no predefined type matches is

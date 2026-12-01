@@ -11193,7 +11193,7 @@ impl Hdf5Writer {
         // the header written against the storage that replaces it. Same
         // two-pass rule `emit_links` follows for dense links and symbol
         // tables.
-        let dense = self.attributes_need_dense(scope, attributes, format);
+        let dense = self.attributes_need_dense(scope, attributes, format, self.shares_messages());
         let stored = self.dense_attributes.lock().get(&scope).cloned();
         let ainfo = stored.unwrap_or_else(|| {
             let mut ainfo = AttributeInfoMessage::compact();
@@ -11275,12 +11275,25 @@ impl Hdf5Writer {
     /// counts references and the pass that substitutes see the same three
     /// messages.
     fn share_attribute(&self, attr: &AttributeEntry, owner: ShareOwner) -> (u8, Vec<u8>) {
+        let (body, nested) = self.attribute_message(attr, &mut |msg_type, body| {
+            self.share_message(ShareOwner::Detached, msg_type, 0x00, body)
+        });
+        self.share_nesting_message(owner, MSG_ATTRIBUTE, 0x00, body, nested)
+    }
+
+    /// `attr`'s message with its datatype and dataspace each replaced by what
+    /// `share` makes of them, and the heap IDs that leaves inside it.
+    fn attribute_message(
+        &self,
+        attr: &AttributeEntry,
+        share: &mut dyn FnMut(u16, Vec<u8>) -> (u8, Vec<u8>),
+    ) -> (Vec<u8>, Vec<NestedShare>) {
         let libver = self.encoding_libver();
         let format = self.message_format();
         // Only a readable attribute has pieces to offer: an unreadable one is
         // the bytes it was read from, put back as they were.
         let Some(message) = attr.readable() else {
-            return self.share_message(owner, MSG_ATTRIBUTE, 0x00, self.encode_attribute(attr));
+            return (self.encode_attribute(attr), Vec::new());
         };
 
         let datatype = message.datatype.encode_at(&self.ctx, libver);
@@ -11292,10 +11305,9 @@ impl Hdf5Writer {
         let named = self.attribute_type_pointer(attr);
         let (dt_flags, dt_field) = match named.clone() {
             Some(pointer) => (MSG_FLAG_SHARED, pointer),
-            None => self.share_message(ShareOwner::Detached, MSG_DATATYPE, 0x00, datatype.clone()),
+            None => share(MSG_DATATYPE, datatype.clone()),
         };
-        let (ds_flags, ds_field) =
-            self.share_message(ShareOwner::Detached, MSG_DATASPACE, 0x00, dataspace.clone());
+        let (ds_flags, ds_field) = share(MSG_DATASPACE, dataspace.clone());
 
         let mut attr_flags = 0u8;
         if dt_flags & MSG_FLAG_SHARED != 0 {
@@ -11323,7 +11335,32 @@ impl Hdf5Writer {
                 target: (MSG_DATASPACE, dataspace),
             });
         }
-        self.share_nesting_message(owner, MSG_ATTRIBUTE, 0x00, encoded.body, nested)
+        (encoded.body, nested)
+    }
+
+    /// The length of the message a header holds for `attr` when the finalize
+    /// writing it shares messages (`shares`) or writes them literal.
+    fn attribute_header_len(&self, attr: &AttributeEntry, shares: bool) -> usize {
+        let sohm = self.sohm.as_deref().filter(|_| shares);
+        let mut share = |msg_type: u16, body: Vec<u8>| match sohm
+            .and_then(|s| s.index_for(msg_type, body.len()))
+        {
+            Some(_) => (
+                MSG_FLAG_SHARED,
+                SharedMessagePointer::encode_sohm([0u8; SOHM_HEAP_ID_LEN]),
+            ),
+            None => (0x00, body),
+        };
+        let (body, _) = self.attribute_message(attr, &mut share);
+        share(MSG_ATTRIBUTE, body).1.len()
+    }
+
+    /// Whether the finalize now running lays out and substitutes a
+    /// shared-message table.
+    fn shares_messages(&self) -> bool {
+        self.sohm
+            .as_deref()
+            .is_some_and(|sohm| !matches!(*sohm.phase.lock(), SohmPhase::Idle))
     }
 
     /// Whether `attributes` must live in dense storage rather than in
@@ -11335,7 +11372,9 @@ impl Hdf5Writer {
     /// and another attribute arrives, so a set of exactly `max_compact` is
     /// still compact;
     /// and separately when one message would not fit the 16-bit size field an
-    /// object header message has.
+    /// object header message has. That message is the one the header would
+    /// hold: a shared attribute is a pointer there, and one whose parts are
+    /// shared holds their pointers (H5Oattribute.c:254-263).
     ///
     /// Never in a classic file. Dense attribute storage is a fractal heap
     /// reached through an Attribute Info message, both introduced in the 1.8
@@ -11349,17 +11388,19 @@ impl Hdf5Writer {
         scope: AttrScope,
         attributes: &[AttributeEntry],
         format: ObjectFormat,
+        shares: bool,
     ) -> bool {
         if format == ObjectFormat::Legacy {
             return false;
         }
         let phase = self.attr_phase_change.get(&scope);
         self.dense_kept_attrs.contains(&scope)
+            || self.keeps_published_dense_attrs(scope, attributes)
             || attributes.len()
                 > usize::from(phase.unwrap_or(&AttrPhaseChange::DEFAULT).max_compact)
             || attributes
                 .iter()
-                .any(|a| self.encode_attribute(a).len() > MAX_MESSAGE_SIZE)
+                .any(|a| self.attribute_header_len(a, shares) > MAX_MESSAGE_SIZE)
     }
 
     /// Every object whose attributes this finalize re-lays-out, with the
@@ -11432,7 +11473,12 @@ impl Hdf5Writer {
                 continue;
             }
             self.dense_attributes.lock().remove(&scope);
-            if !self.attributes_need_dense(scope, &attributes, self.attr_scope_format(scope)) {
+            if !self.attributes_need_dense(
+                scope,
+                &attributes,
+                self.attr_scope_format(scope),
+                self.shares_messages(),
+            ) {
                 continue;
             }
             // `H5A__dense_insert` offers each attribute with no header open
@@ -19059,12 +19105,17 @@ impl Hdf5Writer {
     /// predicates its header emission asks.
     fn live_object_attributes(&self, scope: AttrScope) -> IoResult<ObjectAttributes> {
         let attributes = self.live_attributes(scope)?;
-        let storage =
-            if self.attributes_need_dense(scope, &attributes, self.attr_scope_format(scope)) {
-                AttributeStorage::Dense
-            } else {
-                AttributeStorage::Compact
-            };
+        // Close lays a shared-message table out whenever the file has one.
+        let storage = if self.attributes_need_dense(
+            scope,
+            &attributes,
+            self.attr_scope_format(scope),
+            self.sohm.is_some(),
+        ) {
+            AttributeStorage::Dense
+        } else {
+            AttributeStorage::Compact
+        };
         Ok(ObjectAttributes::from_entries(
             attributes,
             self.scope_attr_order(scope),
