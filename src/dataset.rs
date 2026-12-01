@@ -1376,11 +1376,19 @@ enum DatasetInfo {
     Reader {
         /// The link name of the dataset.
         name: String,
-        /// Shape (current dimensions).
-        shape: Vec<usize>,
+        shape: ReaderShape,
         /// Size of one element in bytes.
         element_size: usize,
     },
+}
+
+/// The extent a read-mode handle reports.
+enum ReaderShape {
+    /// The one its header stores.
+    Stored(Vec<usize>),
+    /// A virtual dataset's, resolved from its sources at every call as
+    /// `H5Dget_space` resolves it; the stored one when that fails.
+    Virtual(Vec<usize>),
 }
 
 // ---------------------------------------------------------------------------
@@ -1794,8 +1802,8 @@ pub enum VirtualView {
 ///
 /// [`virtual_view`](Self::virtual_view) and
 /// [`virtual_printf_gap`](Self::virtual_printf_gap) govern how a virtual
-/// dataset's extent is resolved when it is opened
-/// (`H5D__virtual_set_extent_unlim`, H5Dvirtual.c:1386);
+/// dataset's extent is resolved (`H5D__virtual_set_extent_unlim`,
+/// H5Dvirtual.c:1386);
 /// [`virtual_prefix`](Self::virtual_prefix) and
 /// [`efile_prefix`](Self::efile_prefix) say where the *other files* a
 /// dataset's data lives in are looked for. None of them is stored in the
@@ -1995,16 +2003,21 @@ impl H5Dataset {
     pub(crate) fn new_reader(
         file_inner: SharedInner,
         name: String,
-        shape: Vec<usize>,
-        element_size: usize,
+        info: &DatasetReadInfo,
         open: Option<crate::io::reader::DatasetOpenToken>,
     ) -> Self {
+        let stored = info.dataspace.dims.iter().map(|&d| d as usize).collect();
+        let shape = if info.virtual_mappings.is_some() {
+            ReaderShape::Virtual(stored)
+        } else {
+            ReaderShape::Stored(stored)
+        };
         Self {
             file_inner,
             info: DatasetInfo::Reader {
                 name,
                 shape,
-                element_size,
+                element_size: info.datatype.element_size() as usize,
             },
             _open: open,
         }
@@ -2065,7 +2078,17 @@ impl H5Dataset {
                     .collect(),
                 _ => Vec::new(),
             },
-            DatasetInfo::Reader { shape, .. } => shape.clone(),
+            DatasetInfo::Reader {
+                shape: ReaderShape::Stored(shape),
+                ..
+            } => shape.clone(),
+            DatasetInfo::Reader {
+                shape: ReaderShape::Virtual(stored),
+                ..
+            } => self
+                .read_with(|reader, name| Ok(reader.dataset_shape(name)?))
+                .map(|dims| dims.iter().map(|&d| d as usize).collect())
+                .unwrap_or_else(|_| stored.clone()),
         }
     }
 
@@ -3531,16 +3554,24 @@ impl H5Dataset {
         self.read_with(|reader, name| {
             let (owner, pos) = reader.locate(name)?;
             let info = owner.dataset_at(pos);
+            let view = owner.read_view(pos)?;
             // Bounds before sizing: the destination is allocated here,
             // ahead of the reader's own check, so a selection the extent
             // does not admit must be refused before its size is computed.
-            check_hyperslab(&info.dataspace.dims, &starts_u64, &counts_u64)?;
+            check_hyperslab(view.dims(info), &starts_u64, &counts_u64)?;
             let count = element_count(&counts_u64, "selection")?;
             // The selection lands in the vector this returns, so its bytes
             // are touched once instead of being read into a byte buffer and
             // copied into a second one of the same size.
             read_image_into_new(count, |image| {
-                owner.read_slice_into_at(pos, &starts_u64, &counts_u64, image, ReadDst::Fresh)?;
+                owner.read_slice_into_at(
+                    pos,
+                    &view,
+                    &starts_u64,
+                    &counts_u64,
+                    image,
+                    ReadDst::Fresh,
+                )?;
                 to_host_byte_order(image, &info.datatype, T::element_size())
             })
         })
@@ -3579,28 +3610,26 @@ impl H5Dataset {
                 element_size,
             )));
         }
-        let start_u64: Vec<u64> = start.iter().map(|&s| s as u64).collect();
-        let stride_u64: Vec<u64> = stride.iter().map(|&s| s as u64).collect();
-        let count_u64: Vec<u64> = count.iter().map(|&c| c as u64).collect();
-        let block_u64: Vec<u64> = block.iter().map(|&b| b as u64).collect();
+        let to_u64 = |v: &[usize]| v.iter().map(|&x| x as u64).collect::<Vec<u64>>();
+        let hyperslab = crate::RegularHyperslab {
+            start: to_u64(start),
+            stride: to_u64(stride),
+            count: to_u64(count),
+            block: to_u64(block),
+        };
 
-        let selected: Vec<u64> = count_u64
+        let selected: Vec<u64> = hyperslab
+            .count
             .iter()
-            .zip(&block_u64)
+            .zip(&hyperslab.block)
             .map(|(&c, &b)| c.saturating_mul(b))
             .collect();
         let n = element_count(&selected, "selection")?;
         self.read_with(|reader, name| {
             let (owner, pos) = reader.locate(name)?;
+            let view = owner.read_view(pos)?;
             read_image_into_new(n, |image| {
-                owner.read_hyperslab_into_at(
-                    pos,
-                    &start_u64,
-                    &stride_u64,
-                    &count_u64,
-                    &block_u64,
-                    image,
-                )?;
+                owner.read_hyperslab_into_at(pos, &view, &hyperslab, image)?;
                 to_host_byte_order(image, &owner.dataset_at(pos).datatype, T::element_size())
             })
         })
@@ -3635,8 +3664,9 @@ impl H5Dataset {
             .collect();
         self.read_with(|reader, name| {
             let (owner, pos) = reader.locate(name)?;
+            let view = owner.read_view(pos)?;
             read_image_into_new(points_u64.len(), |image| {
-                owner.read_points_into_at(pos, &points_u64, image, ReadDst::Fresh)?;
+                owner.read_points_into_at(pos, &view, &points_u64, image, ReadDst::Fresh)?;
                 to_host_byte_order(image, &owner.dataset_at(pos).datatype, T::element_size())
             })
         })
@@ -4077,9 +4107,10 @@ impl H5Dataset {
     fn read_strings_inner(&self, lossy: bool) -> Result<Vec<String>> {
         self.read_with(|reader, name| {
             let (owner, pos) = reader.locate(name)?;
+            let view = owner.read_view(pos)?;
             match owner.dataset_at(pos).datatype.clone() {
                 DatatypeMessage::VarLenString { charset, .. } => owner
-                    .read_vlen_objects_at(pos)?
+                    .read_vlen_objects_at(pos, &view)?
                     .iter()
                     .enumerate()
                     .map(|(i, bytes)| decode_string(bytes, charset, lossy, i))
@@ -4098,7 +4129,7 @@ impl H5Dataset {
                     }
                     // `read_dataset_raw` returns `product(dims) * width` bytes,
                     // so `chunks_exact` leaves no remainder.
-                    let raw = owner.read_dataset_raw_at(pos)?;
+                    let raw = owner.read_dataset_raw_at(pos, &view)?;
                     raw.chunks_exact(width)
                         .enumerate()
                         .map(|(i, elem)| {
@@ -4134,8 +4165,10 @@ impl H5Dataset {
         }
         self.read_with(|reader, name| {
             let (owner, pos) = reader.locate(name)?;
-            let datatype = &owner.dataset_at(pos).datatype;
-            let total = Hdf5Reader::raw_size_of(owner.dataset_at(pos)) as usize;
+            let info = owner.dataset_at(pos);
+            let datatype = &info.datatype;
+            let view = owner.read_view(pos)?;
+            let total = Hdf5Reader::raw_size_of(info, view.dims(info)) as usize;
             if !total.is_multiple_of(T::element_size()) {
                 return Err(Hdf5Error::TypeMismatch(format!(
                     "raw data size {total} is not a multiple of element size {}",
@@ -4147,7 +4180,7 @@ impl H5Dataset {
             // bytes are touched once rather than being zeroed, read, and
             // then copied into a second buffer of the same size.
             read_image_into_new(total / T::element_size(), |image| {
-                owner.read_dataset_raw_into_at(pos, image, ReadDst::Fresh)?;
+                owner.read_dataset_raw_into_at(pos, &view, image, ReadDst::Fresh)?;
                 to_host_byte_order(image, datatype, T::element_size())
             })
         })
@@ -4298,9 +4331,10 @@ impl H5Dataset {
             let (owner, pos) = reader.locate(name)?;
             let info = owner.dataset_at(pos);
             let kind = numeric::classify(&info.datatype)?;
-            let bytes = Hdf5Reader::raw_size_of(info) as usize;
+            let view = owner.read_view(pos)?;
+            let bytes = Hdf5Reader::raw_size_of(info, view.dims(info)) as usize;
             numeric::read(kind, bytes, |image| {
-                Ok(owner.read_dataset_raw_into_at(pos, image, ReadDst::Fresh)?)
+                Ok(owner.read_dataset_raw_into_at(pos, &view, image, ReadDst::Fresh)?)
             })
         })
     }
@@ -4322,8 +4356,9 @@ impl H5Dataset {
             let (owner, pos) = reader.locate(name)?;
             let info = owner.dataset_at(pos);
             let kind = numeric::classify(&info.datatype)?;
+            let view = owner.read_view(pos)?;
             // bounds before sizing, as in `read_slice`
-            check_hyperslab(&info.dataspace.dims, &starts_u64, &counts_u64)?;
+            check_hyperslab(view.dims(info), &starts_u64, &counts_u64)?;
             let bytes = element_count(&counts_u64, "selection")?
                 .checked_mul(kind.element_size())
                 .ok_or_else(|| {
@@ -4334,6 +4369,7 @@ impl H5Dataset {
             numeric::read(kind, bytes, |image| {
                 Ok(owner.read_slice_into_at(
                     pos,
+                    &view,
                     &starts_u64,
                     &counts_u64,
                     image,
@@ -4383,7 +4419,7 @@ impl H5Dataset {
             unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, byte_len) };
         self.read_with(|reader, name| {
             let (owner, pos) = reader.locate(name)?;
-            owner.read_dataset_raw_into_at(pos, bytes, ReadDst::Reused)?;
+            owner.read_dataset_raw_into_at(pos, &owner.read_view(pos)?, bytes, ReadDst::Reused)?;
             to_host_byte_order(bytes, &owner.dataset_at(pos).datatype, T::element_size())
         })
     }
@@ -4429,7 +4465,15 @@ impl H5Dataset {
             unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, byte_len) };
         self.read_with(|reader, name| {
             let (owner, pos) = reader.locate(name)?;
-            owner.read_slice_into_at(pos, &starts_u64, &counts_u64, bytes, ReadDst::Reused)?;
+            let view = owner.read_view(pos)?;
+            owner.read_slice_into_at(
+                pos,
+                &view,
+                &starts_u64,
+                &counts_u64,
+                bytes,
+                ReadDst::Reused,
+            )?;
             to_host_byte_order(bytes, &owner.dataset_at(pos).datatype, T::element_size())
         })
     }
@@ -10101,6 +10145,79 @@ mod tests {
         assert_eq!(ds.read_raw::<i32>().unwrap(), (0..10).collect::<Vec<i32>>());
         drop(file);
         std::fs::remove_file(&path).ok();
+    }
+
+    /// `v` over `m` over `s`, all unlimited, with `s` grown from 5 to 7
+    /// after `m` and `v` were written. An extent is resolved one level deep,
+    /// from what each source's open holds (`H5D__virtual_set_extent_unlim`
+    /// reads `source_dset.dset->shared->space`), so `v` keeps `m`'s stored 5
+    /// until `m` is asked for its own; a write session writes what it
+    /// resolved back to the header. Measured against libhdf5 1.14.6 and
+    /// 2.0.0: 5, 7, 7, and `v` reopened alone gives 5 after a read-only
+    /// session and 7 after a read-write one.
+    #[test]
+    fn a_virtual_extent_resolves_one_level_deep_and_a_write_session_keeps_it() {
+        use crate::format::selection::UNLIMITED;
+        use crate::{Hyperslab, RegularHyperslab, Selection};
+        let unlimited = || Selection::Hyperslab {
+            rank: 1,
+            form: Hyperslab::Regular(RegularHyperslab {
+                start: vec![0],
+                stride: vec![1],
+                count: vec![UNLIMITED],
+                block: vec![1],
+            }),
+        };
+        let build = |file: &H5File| {
+            let s = file
+                .new_dataset::<i32>()
+                .shape([5usize])
+                .chunk(&[2])
+                .max_shape(&[None])
+                .create("s")
+                .unwrap();
+            s.write_raw(&[0, 1, 2, 3, 4]).unwrap();
+            for (name, source) in [("m", "s"), ("v", "m")] {
+                file.new_dataset::<i32>()
+                    .shape([5usize])
+                    .max_shape(&[None])
+                    .fill_value(-3i32)
+                    .virtual_mapping(unlimited(), ".", source, unlimited())
+                    .create(name)
+                    .unwrap();
+            }
+            s.set_extent(&[7]).unwrap();
+            s.write_slice(&[5], &[2], &[5, 6]).unwrap();
+        };
+        let query = |file: &H5File| {
+            let v = file.dataset("v").unwrap();
+            assert_eq!(v.shape(), vec![5]);
+            assert_eq!(v.read_raw::<i32>().unwrap(), vec![0, 1, 2, 3, 4]);
+            let m = file.dataset("m").unwrap();
+            assert_eq!(m.shape(), vec![7]);
+            assert_eq!(v.shape(), vec![7]);
+        };
+        for (in_session, reopened) in [(false, 5usize), (true, 7)] {
+            let path = temp_path(&format!("vds_one_level_{in_session}"));
+            let file = H5File::create(&path).unwrap();
+            build(&file);
+            if in_session {
+                query(&file);
+                file.close().unwrap();
+            } else {
+                file.close().unwrap();
+                query(&H5File::open(&path).unwrap());
+            }
+            let file = H5File::open(&path).unwrap();
+            let v = file.dataset("v").unwrap();
+            assert_eq!(
+                v.shape(),
+                vec![reopened],
+                "queried in session: {in_session}"
+            );
+            drop((v, file));
+            std::fs::remove_file(&path).ok();
+        }
     }
 
     /// The blocks-0/1/3 printf file every dataset-access test below reads,

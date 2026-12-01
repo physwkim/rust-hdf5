@@ -1220,3 +1220,57 @@ fn reads_alongside_appends_see_whole_appends() {
     assert_closed_reads(&path, &[("grow", seq(BATCH * BATCHES, 0))]);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// An open of a dataset by name joins the open a virtual dataset holds of it
+/// as a source, so what that open resolves the virtual dataset sees.
+///
+/// Measured (both references), in a file open for writing with `v` over `m`
+/// over the chunked `s`, each mapping unlimited: `v` reads 5 elements;
+/// after `s` grows to 7, `v` still reports 5, `m` opened by name reports 7,
+/// and `v` then reports 7, as does `v` reopened.
+#[test]
+fn an_open_by_name_joins_the_source_open_a_virtual_dataset_holds() {
+    let dir = tmp_dir("vds_join_held");
+    let path = dir.join("main.h5");
+    let unlimited = || Selection::Hyperslab {
+        rank: 1,
+        form: Hyperslab::Regular(RegularHyperslab {
+            start: vec![0],
+            stride: vec![1],
+            count: vec![rust_hdf5::format::selection::UNLIMITED],
+            block: vec![1],
+        }),
+    };
+    let file = H5File::create(&path).unwrap();
+    let s = file
+        .new_dataset::<i32>()
+        .shape([5usize])
+        .chunk(&[2])
+        .max_shape(&[None])
+        .create("s")
+        .unwrap();
+    s.write_raw(&seq(5, 0)).unwrap();
+    for (name, source) in [("m", "s"), ("v", "m")] {
+        drop(
+            file.new_dataset::<i32>()
+                .shape([5usize])
+                .max_shape(&[None])
+                .fill_value(-3i32)
+                .virtual_mapping(unlimited(), ".", source, unlimited())
+                .create(name)
+                .unwrap(),
+        );
+    }
+    let v = file.dataset("v").unwrap();
+    assert_eq!(v.read_raw::<i32>().unwrap(), seq(5, 0));
+    s.set_extent(&[7]).unwrap();
+    s.write_slice(&[5], &[2], &[5, 6]).unwrap();
+    assert_eq!(v.shape(), [5], "`v` after `s` grows");
+    let m = file.dataset("m").unwrap();
+    assert_eq!(m.shape(), [7], "`m` by name");
+    assert_eq!(v.shape(), [7], "`v` after `m` by name");
+    drop((v, m, s));
+    assert_eq!(file.dataset("v").unwrap().shape(), [7], "`v` reopened");
+    file.close().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}

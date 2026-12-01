@@ -1007,7 +1007,8 @@ impl SwmrFileReader {
         let info = owner.dataset_at(pos);
         check_element_width::<T>(info)?;
         let es = T::element_size();
-        let total = Hdf5Reader::raw_size_of(info) as usize;
+        let view = owner.read_view(pos)?;
+        let total = Hdf5Reader::raw_size_of(info, view.dims(info)) as usize;
         if es == 0 || !total.is_multiple_of(es) {
             return Err(crate::error::Hdf5Error::TypeMismatch(format!(
                 "raw data size {total} is not a multiple of element size {es}"
@@ -1016,7 +1017,12 @@ impl SwmrFileReader {
         // As the non-SWMR full read: the image lands in the vector this
         // returns rather than in a byte buffer copied into it afterwards.
         crate::io::reader::read_image_into_new(total / es, |image| {
-            owner.read_dataset_raw_into_at(pos, image, crate::io::file_handle::ReadDst::Fresh)?;
+            owner.read_dataset_raw_into_at(
+                pos,
+                &view,
+                image,
+                crate::io::file_handle::ReadDst::Fresh,
+            )?;
             crate::dataset::to_host_byte_order(image, &info.datatype, es)
         })
     }
@@ -1084,7 +1090,11 @@ impl SwmrFileReader {
         let (owner, pos) = self.reader.locate(name)?;
         let info = owner.dataset_at(pos);
         check_element_width::<T>(info)?;
-        bytes_to_typed(owner.read_slice_at(pos, starts, counts)?, &info.datatype)
+        let view = owner.read_view(pos)?;
+        bytes_to_typed(
+            owner.read_slice_at(pos, &view, starts, counts)?,
+            &info.datatype,
+        )
     }
 
     /// Read a variable-length string dataset.

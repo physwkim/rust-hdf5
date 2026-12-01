@@ -17735,6 +17735,17 @@ impl Hdf5Writer {
             back.dedup();
             if back.iter().all(|j| members.binary_search(j).is_ok()) {
                 *self.ds(index).reached_back.lock() = back;
+                for (name, dims) in view.reader.take_refreshed() {
+                    let Some(j) = self.dataset_index(&name) else {
+                        continue;
+                    };
+                    let ds = self.ds(j);
+                    let mut m = ds.lock();
+                    if m.dataspace.dims != dims {
+                        m.dataspace.dims = dims;
+                        m.extent_dirty = true;
+                    }
+                }
                 view.reader.release_closed_virtual_sources();
                 return result;
             }
@@ -17821,7 +17832,6 @@ impl Hdf5Writer {
     /// force as it now stands: the first open's view and printf gap hold for
     /// every handle until the last one goes (H5Dvirtual.c:2178-2188).
     fn place_live_datasets(&self, view: &mut LiveView, members: &[usize]) -> IoResult<()> {
-        let mut resolve = Vec::new();
         for &i in members {
             let cell = self.ds(i);
             if view
@@ -17836,10 +17846,9 @@ impl Hdf5Writer {
                 (cell.opened.get(), record.open.clone())
             };
             let name = cell.lock().name.clone();
-            let position = view.reader.place_open(&name, open);
+            view.reader.place_open(&name, open);
             if let Some(placed) = view.datasets.get_mut(&i) {
                 placed.opened = opened;
-                resolve.extend(position);
                 continue;
             }
             let version = cell.version();
@@ -17851,7 +17860,6 @@ impl Hdf5Writer {
                 .filter(|(held, _)| *held == version)
                 .map(|(_, cache)| cache);
             let position = view.reader.place_dataset(messages, cache);
-            resolve.extend(position);
             view.datasets.insert(
                 i,
                 PlacedDataset {
@@ -17861,7 +17869,7 @@ impl Hdf5Writer {
                 },
             );
         }
-        view.reader.resolve_placed(&resolve)
+        Ok(())
     }
 
     fn place_live_object(&self, reader: &mut Hdf5Reader, object: LiveObject<'_>) -> IoResult<()> {

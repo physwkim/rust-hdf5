@@ -197,6 +197,22 @@ impl RegularHyperslab {
         super::messages::dataspace::element_count(&factors)
     }
 
+    /// The index of the first block of the unlimited dimension that an
+    /// extent of `clip_size` does not hold whole, and whether that block is
+    /// cut through rather than missing — `H5S_hyper_get_first_inc_block`.
+    pub fn first_inc_block(&self, clip_size: u64) -> (u64, bool) {
+        let Some(d) = self.unlim_dim() else {
+            return (0, false);
+        };
+        let (start, stride, block) = (self.start[d], self.stride[d].max(1), self.block[d]);
+        if start >= clip_size {
+            return (0, false);
+        }
+        let avail = clip_size - start;
+        let index = avail.saturating_add(stride).saturating_sub(block) / stride;
+        (index, stride.saturating_mul(index) < avail)
+    }
+
     /// Block `index` of the unlimited dimension on its own, every other
     /// dimension left as it is — `H5S_hyper_get_unlim_block`, the selection a
     /// printf mapping's `index`-th source dataset fills.
@@ -2608,5 +2624,31 @@ mod tests {
         assert_eq!(third.count, vec![1, 1]);
         assert_eq!(third.block, vec![1, 2]);
         assert_eq!(third.unlim_dim(), None);
+    }
+
+    /// `H5S_hyper_get_first_inc_block`: the first block an extent does not
+    /// hold whole, and whether the extent cuts through it.
+    #[test]
+    fn first_incomplete_block_of_an_extent() {
+        let tiled = RegularHyperslab {
+            start: vec![0],
+            stride: vec![5],
+            count: vec![UNLIMITED],
+            block: vec![5],
+        };
+        assert_eq!(tiled.first_inc_block(10), (2, false));
+        assert_eq!(tiled.first_inc_block(12), (2, true));
+        assert_eq!(tiled.first_inc_block(0), (0, false));
+
+        let gapped = RegularHyperslab {
+            start: vec![2],
+            stride: vec![10],
+            count: vec![UNLIMITED],
+            block: vec![3],
+        };
+        assert_eq!(gapped.first_inc_block(2), (0, false));
+        assert_eq!(gapped.first_inc_block(4), (0, true));
+        assert_eq!(gapped.first_inc_block(15), (2, false));
+        assert_eq!(gapped.first_inc_block(13), (1, true));
     }
 }

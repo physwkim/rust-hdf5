@@ -293,7 +293,9 @@ pub struct DatasetReadInfo {
     pub object_header_address: u64,
     /// Element datatype.
     pub datatype: DatatypeMessage,
-    /// Dataspace (dimensionality).
+    /// Dataspace as its message stores it. A virtual dataset with an
+    /// unlimited mapping takes its current extent from its sources instead:
+    /// see [`Hdf5Reader::dataset_shape`].
     pub dataspace: DataspaceMessage,
     /// Data layout (contiguous, compact, or chunked).
     pub layout: DataLayoutMessage,
@@ -329,50 +331,27 @@ pub struct DatasetReadInfo {
     /// names a mapping list (`heap_index != 0`); `None` for every other
     /// layout, and for a virtual dataset that has no mappings yet.
     pub virtual_mappings: Option<VirtualMappingList>,
-    /// What each mapping in [`virtual_mappings`](Self::virtual_mappings)
-    /// resolved to when the file was opened, in the same order — see
-    /// [`MappingResolution`] and `Hdf5Reader::resolve_virtual_extents`.
-    /// `None` for every non-virtual dataset and for a virtual one with no
-    /// mapping list.
-    pub virtual_resolution: Option<Vec<MappingResolution>>,
-    /// The extent this dataset's dataspace message stores, kept because
-    /// `dataspace.dims` holds the extent the *sources* gave it once
-    /// `resolve_virtual_extents` has run. `H5D__virtual_set_extent_unlim`
-    /// resolves from the space freshly loaded from the object header on
-    /// every `H5Dopen` (H5Dvirtual.c:1386), so a later open under different
-    /// [`DatasetAccess`] must resolve from this, not from its own last
-    /// answer.
-    ///
-    /// `Some` exactly for a virtual dataset whose extent has been resolved;
-    /// `None` for every dataset whose extent is simply its stored one.
-    pub virtual_stored_dims: Option<Vec<u64>>,
 }
 
-/// What one virtual-dataset mapping resolved to at open time —
-/// `H5D__virtual_set_extent_unlim` (H5Dvirtual.c), which libhdf5 runs when
-/// the dataset is opened and which both the dataset's reported extent and
-/// every read of it depend on.
+/// What one virtual-dataset mapping is clipped to under one extent of its
+/// dataset — the clipped selections `H5D__virtual_set_extent_unlim` and
+/// `H5D__virtual_init_all` (H5Dvirtual.c) leave for a read.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MappingResolution {
+pub(crate) enum MappingResolution {
     /// Neither selection grows: the mapping is already concrete, and the
     /// dataset's stored extent is its extent.
     Bounded,
     /// Both selections are unlimited (`unlim_dim_virtual >= 0` and
     /// `unlim_dim_source >= 0`). `virtual_clip` is how far this mapping
-    /// reaches in its unlimited virtual dimension, `source_clip` the source
-    /// dataset's own extent in its unlimited source dimension — the two
-    /// values `H5S_hyper_clip_unlim` clips the mapping's selections to.
+    /// reaches in its unlimited virtual dimension and `source_clip` how far
+    /// it reads in its unlimited source dimension — the two values
+    /// `H5S_hyper_clip_unlim` clips the mapping's selections to.
     Unlimited { virtual_clip: u64, source_clip: u64 },
     /// A printf mapping (unlimited virtual selection, limited source
-    /// selection, `%b` in a source name).
-    ///
-    /// `blocks` is upstream's `first_missing`: the scan stops at the first
-    /// block whose source is absent and then looks
-    /// [`DatasetAccess::virtual_printf_gap`] blocks further, so blocks
-    /// `0..blocks` are the ones the extent covers. `present` lists which of
-    /// them actually have a source — with a non-zero gap the others are
-    /// inside the extent but read as the fill value.
-    Printf { blocks: u64, present: Vec<u64> },
+    /// selection, `%b` in a source name): the blocks a read takes from a
+    /// source. A block inside the extent that is not listed reads as the
+    /// fill value.
+    Printf { present: Vec<u64> },
 }
 
 /// The class of one link record in a group: what `H5Lget_info` reports,
@@ -1128,9 +1107,9 @@ const CHUNK_CACHE_SLOTS: usize = 521;
 ///
 /// MUST NOT outlive the index the images were named by, and is therefore a
 /// field of [`ChunkIndexCache`], beside that index's decoded blocks:
-/// everything that drops them — `DatasetTable::entry_mut`, a change of index
-/// address, and the table rebuild a SWMR refresh does — drops the images
-/// with them. There is no second lifetime to keep in step.
+/// everything that drops them — a change of index address, and the table
+/// rebuild a SWMR refresh does — drops the images with them. There is no
+/// second lifetime to keep in step.
 ///
 /// A read hands over an image only for a chunk it did not consume
 /// ([`ChunkPlacement::leaves_chunk_unconsumed`]), so a whole-dataset read,
@@ -1223,13 +1202,11 @@ impl ChunkImageCacheState {
 /// A [`ChunkIndexCache`] or [`VirtualPlan`] MUST describe the file exactly as
 /// the catalog entry beside it does, and a chunk-index cache MUST NOT be
 /// handed out for an index address other than the one it was read through.
-/// The fields are private to the module, so an entry is reachable read-only
-/// (`get`, `iter`, `Index`) or through [`DatasetTable::entry_mut`], which
-/// drops everything derived from that entry before handing out the
-/// reference: changing what an entry says about the file cannot leave a stale
-/// cache behind it. Rebuilding the table — what a SWMR refresh does — drops
-/// every plan with it, and every chunk-index cache the refresh does not carry
-/// over by address.
+/// The fields are private to the module, so an entry is reachable only
+/// read-only (`get`, `iter`, `Index`): what an entry says about the file
+/// never changes once it is in the table. Rebuilding the table — what a SWMR
+/// refresh does — drops every plan with it, and every chunk-index cache the
+/// refresh does not carry over by address.
 /// A chunk-index cache and the index address it was read through.
 pub(crate) type HeldChunkCache = (u64, std::sync::Arc<ChunkIndexCache>);
 
@@ -1264,6 +1241,7 @@ mod dataset_table {
     struct Derived {
         chunk_cache: Mutex<Option<HeldChunkCache>>,
         virtual_plan: Mutex<Option<Arc<VirtualPlan>>>,
+        virtual_grows: std::sync::OnceLock<bool>,
     }
 
     impl DatasetTable {
@@ -1316,15 +1294,16 @@ mod dataset_table {
             self.list.iter()
         }
 
-        /// The entry at `i`, mutably. Whatever the caller changes about it may
-        /// be what its chunk-index cache or virtual mapping plan was derived
-        /// from, so both go first: this is the only way to a
-        /// `&mut DatasetReadInfo`, which is what keeps them from outliving the
-        /// entry they describe. A read still holding either holds a borrow of
-        /// the table, so none can be running.
-        pub(super) fn entry_mut(&mut self, i: usize) -> &mut DatasetReadInfo {
-            self.derived[i] = Derived::default();
-            &mut self.list[i]
+        /// Whether entry `i` is a virtual dataset with a mapping whose virtual
+        /// selection is unlimited, so that its extent comes from its sources.
+        pub(super) fn virtual_grows(&self, i: usize) -> bool {
+            *self.derived[i].virtual_grows.get_or_init(|| {
+                self.list[i].virtual_mappings.as_ref().is_some_and(|list| {
+                    list.mappings
+                        .iter()
+                        .any(|m| m.virtual_selection.unlim_dim().is_some())
+                })
+            })
         }
 
         /// Entry `i`'s virtual mapping plan, built by `build` when none is
@@ -1688,6 +1667,11 @@ pub struct Hdf5Reader {
     /// read reached through another file, which the session must have
     /// placed before that read can be trusted.
     reached_back: Option<std::sync::Mutex<Vec<String>>>,
+    /// A write session's view only: each dataset of this file whose extent
+    /// a space query changed, with that extent, which the session then
+    /// writes back as `H5D__mark(SPACE)` does under write access
+    /// (H5Dvirtual.c:1689-1693).
+    refreshed: Option<std::sync::Mutex<Vec<RefreshedExtent>>>,
 }
 
 /// The bytes a write session stamps into its reference values at close, each
@@ -1727,7 +1711,9 @@ pub(crate) type DatasetOpenToken = std::sync::Arc<DatasetOpen>;
 /// H5Dvirtual.c:709-710), so the next open starts afresh.
 pub(crate) struct DatasetOpen {
     access: DatasetAccess,
-    /// A virtual dataset's extent as this open last resolved it.
+    /// A virtual dataset's extent and clipped mappings under this open:
+    /// `None` until a read or a space query settles them, and changed after
+    /// that only by [`Hdf5Reader::refresh_extent`].
     extent: std::sync::Mutex<Option<std::sync::Arc<OpenExtent>>>,
     /// The file each source file name of the dataset's mappings resolved
     /// to. A name that did not resolve is not kept, and is searched again on
@@ -2362,6 +2348,11 @@ fn built_names(m: &VirtualMapping, blockno: u64) -> IoResult<VirtualMapping> {
 struct VirtualPlan {
     dims: Vec<u64>,
     mappings: Vec<VirtualMapping>,
+    /// The extent a mapping's virtual selection is resolved against when it
+    /// reaches past `dims`, as a printf block the extent cuts through does:
+    /// `H5D__virtual_pre_io` projects the whole block onto its source and
+    /// reads only what lies inside the extent.
+    covering: Vec<Option<Box<[u64]>>>,
     resolved: Vec<std::sync::OnceLock<Result<ResolvedSelection, String>>>,
     source_resolved: Vec<std::sync::OnceLock<SourceResolution>>,
     tree: BoxTree,
@@ -2377,14 +2368,27 @@ impl VirtualPlan {
         let rank = dims.len();
         let mappings = concrete_virtual_mappings(list, resolution)?;
         let (mut boxed, mut unboxed) = (Vec::new(), Vec::new());
+        let mut covering = Vec::with_capacity(mappings.len());
         for (i, m) in mappings.iter().enumerate() {
             match m.virtual_selection.bounds() {
-                Some((lo, hi)) if lo.len() == rank => boxed.push(BoxEntry::new(i, lo, hi)),
-                _ => unboxed.push(i),
+                Some((lo, hi)) if lo.len() == rank => {
+                    covering.push(hi.iter().zip(dims).any(|(&h, &d)| h >= d).then(|| {
+                        hi.iter()
+                            .zip(dims)
+                            .map(|(&h, &d)| d.max(h.saturating_add(1)))
+                            .collect()
+                    }));
+                    boxed.push(BoxEntry::new(i, lo, hi));
+                }
+                _ => {
+                    covering.push(None);
+                    unboxed.push(i);
+                }
             }
         }
         Ok(Self {
             dims: dims.to_vec(),
+            covering,
             resolved: mappings.iter().map(|_| Default::default()).collect(),
             source_resolved: mappings.iter().map(|_| Default::default()).collect(),
             tree: BoxTree::new(rank, boxed),
@@ -2403,12 +2407,16 @@ impl VirtualPlan {
         hits.into_iter()
     }
 
+    fn virtual_extent(&self, i: usize) -> &[u64] {
+        self.covering[i].as_deref().unwrap_or(&self.dims)
+    }
+
     fn virtual_selection(&self, i: usize) -> Result<&ResolvedSelection, &str> {
         self.resolved[i]
             .get_or_init(|| {
                 self.mappings[i]
                     .virtual_selection
-                    .resolve(&self.dims)
+                    .resolve(self.virtual_extent(i))
                     .map_err(|e| e.to_string())
             })
             .as_ref()
@@ -2441,47 +2449,14 @@ impl VirtualPlan {
 
 type SourceResolution = (Vec<u64>, Result<ResolvedSelection, String>);
 
-/// Recursion bound for open-time virtual-extent resolution.
-///
-/// Resolving a virtual dataset's extent opens the source datasets its
-/// unlimited mappings name, and a source may itself be a virtual dataset in
-/// another file whose own open resolves its own extent. A crafted cyclic
-/// chain would otherwise recurse until the stack overflows, so the nesting is
-/// counted per thread and the resolution is skipped once it reaches
-/// [`MAX_VIRTUAL_DEPTH`] — a dataset that deep keeps its stored extent
-/// instead of taking one from a cycle.
-struct VirtualResolveDepth;
-
-thread_local! {
-    static VIRTUAL_RESOLVE_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
-}
-
-impl VirtualResolveDepth {
-    /// Run `f` one level deeper, or answer `None` without running it once
-    /// the nesting is [`MAX_VIRTUAL_DEPTH`] deep.
-    fn enter<T>(f: impl FnOnce() -> T) -> Option<T> {
-        let depth = VIRTUAL_RESOLVE_DEPTH.with(std::cell::Cell::get);
-        if depth >= MAX_VIRTUAL_DEPTH {
-            return None;
-        }
-        VIRTUAL_RESOLVE_DEPTH.with(|d| d.set(depth + 1));
-        let out = f();
-        VIRTUAL_RESOLVE_DEPTH.with(|d| d.set(depth));
-        Some(out)
-    }
-}
+/// A dataset's name and the extent a space query resolved for it.
+pub(crate) type RefreshedExtent = (String, Vec<u64>);
 
 /// What one read of a dataset is resolved under: the open it is read
-/// through, and — for a virtual dataset that open resolved — the extent and
-/// per-mapping resolutions it gave it.
-///
-/// A read MUST NOT write the catalog: only an open
-/// ([`Hdf5Reader::apply_dataset_access`]) or a SWMR refresh stamps an extent
-/// there, so reads can share the reader. A source a virtual dataset reads
-/// carries its own open's extent here instead.
-struct ReadView {
+/// through, and the extent that open gave a virtual dataset.
+pub(crate) struct ReadView {
     open: DatasetOpenToken,
-    /// `None`: the catalog entry's own extent and resolutions.
+    /// `None`: the extent the catalog entry stores.
     extent: Option<std::sync::Arc<OpenExtent>>,
 }
 
@@ -2491,7 +2466,7 @@ impl ReadView {
     }
 
     /// The extent the read sees, given the dataset's catalog entry.
-    fn dims<'a>(&'a self, info: &'a DatasetReadInfo) -> &'a [u64] {
+    pub(crate) fn dims<'a>(&'a self, info: &'a DatasetReadInfo) -> &'a [u64] {
         self.extent
             .as_ref()
             .map_or(&info.dataspace.dims, |e| &e.dims)
@@ -3617,9 +3592,6 @@ impl Hdf5Reader {
             .parent()
             .map(Path::to_path_buf)
             .unwrap_or_default();
-        // Only now, with `source_dir` set, can a source name be resolved —
-        // and a virtual dataset's extent is not final until they are.
-        VirtualResolveDepth::enter(|| reader.resolve_virtual_extents()).transpose()?;
         Ok(reader)
     }
 
@@ -3652,6 +3624,7 @@ impl Hdf5Reader {
             source_dir: file.source_dir,
             stamps: file.stamps,
             reached_back: Some(Default::default()),
+            refreshed: Some(Default::default()),
         }
     }
 
@@ -3684,6 +3657,7 @@ impl Hdf5Reader {
             opens,
             stamps: _,
             reached_back: _,
+            refreshed: _,
         } = old;
         self.external = external;
         self.external_resolved = external_resolved;
@@ -3708,12 +3682,7 @@ impl Hdf5Reader {
     ) -> Option<usize> {
         let path = messages.name.clone();
         match Self::dataset_read_info(&mut self.handle, &self.meta.ctx, messages) {
-            Ok(mut info) => {
-                if info.virtual_mappings.is_some() {
-                    info.virtual_stored_dims = Some(info.dataspace.dims.clone());
-                }
-                Some(self.datasets.push(info, cache))
-            }
+            Ok(info) => Some(self.datasets.push(info, cache)),
             Err(why) => {
                 self.unreadable.insert(path, why);
                 None
@@ -3730,21 +3699,6 @@ impl Hdf5Reader {
     ) -> Option<usize> {
         self.opens_mut().insert(name.to_string(), open);
         self.datasets.position(name)
-    }
-
-    /// Resolves the extents of the virtual datasets at `positions` under the
-    /// access in force for each. Their sources must already be placed.
-    pub(crate) fn resolve_placed(&mut self, positions: &[usize]) -> IoResult<()> {
-        VirtualResolveDepth::enter(|| -> IoResult<()> {
-            for &i in positions {
-                if let Some(stored) = self.datasets[i].virtual_stored_dims.clone() {
-                    self.resolve_virtual_extent_of(i, &stored)?;
-                }
-            }
-            Ok(())
-        })
-        .transpose()?;
-        Ok(())
     }
 
     pub(crate) fn place_root(
@@ -3838,6 +3792,7 @@ impl Hdf5Reader {
             source_dir: PathBuf::new(),
             stamps: ReferenceStamps::default(),
             reached_back: None,
+            refreshed: None,
         })
     }
 
@@ -3927,6 +3882,7 @@ impl Hdf5Reader {
             source_dir: PathBuf::new(),
             stamps: ReferenceStamps::default(),
             reached_back: None,
+            refreshed: None,
         })
     }
 
@@ -4472,11 +4428,6 @@ impl Hdf5Reader {
             alloc_time: fill.alloc_time,
             external_files,
             virtual_mappings,
-            // Both filled in by `resolve_virtual_extents` once the
-            // reader has the directory source names resolve against; a
-            // catalog on its own cannot open another file.
-            virtual_resolution: None,
-            virtual_stored_dims: None,
         })
     }
 
@@ -5093,6 +5044,14 @@ impl Hdf5Reader {
         }
     }
 
+    /// Takes the extents [`refreshed`](Self::refreshed) gathered.
+    pub(crate) fn take_refreshed(&self) -> Vec<RefreshedExtent> {
+        self.refreshed
+            .as_ref()
+            .map(|r| std::mem::take(&mut *lock_cache(r)))
+            .unwrap_or_default()
+    }
+
     /// Takes the names [`reached_back`](Self::reached_back) gathered.
     pub(crate) fn take_reached_back(&self) -> Vec<String> {
         self.reached_back
@@ -5638,11 +5597,11 @@ impl Hdf5Reader {
     /// Read a reference dataset's elements, resolved to the objects they name.
     pub fn read_references(&self, name: &str) -> IoResult<Vec<Reference>> {
         let (owner, pos) = self.locate(name)?;
-        owner.read_references_at(pos)
+        owner.read_references_at(pos, &owner.read_view(pos)?)
     }
 
-    fn read_references_at(&self, pos: usize) -> IoResult<Vec<Reference>> {
-        let raw = self.read_dataset_raw_at(pos)?;
+    fn read_references_at(&self, pos: usize, view: &ReadView) -> IoResult<Vec<Reference>> {
+        let raw = self.read_dataset_raw_at(pos, view)?;
         self.decode_references(&self.dataset_at(pos).datatype, &raw)
     }
 
@@ -5810,31 +5769,33 @@ impl Hdf5Reader {
         })
     }
 
-    /// Return the dimensions of a dataset.
+    /// Return the dimensions of a dataset — for a virtual dataset with an
+    /// unlimited mapping, the extent its sources give it now, as
+    /// `H5Dget_space` resolves it.
     pub fn dataset_shape(&self, name: &str) -> IoResult<Vec<u64>> {
-        let info = self
-            .dataset_info(name)
-            .ok_or_else(|| crate::io::IoError::NotFound(name.to_string()))?;
-        Ok(info.dataspace.dims.clone())
+        let (owner, pos) = self
+            .locate(name)
+            .map_err(|_| crate::io::IoError::NotFound(name.to_string()))?;
+        Ok(owner.read_view(pos)?.dims(owner.dataset_at(pos)).to_vec())
     }
 
     /// Logical byte size of a dataset's full image (`product(dims) *
     /// element_size`), with the datatype needed for the post-filter conversion.
-    fn raw_size_and_datatype(&self, pos: usize) -> (&DatatypeMessage, u64) {
+    fn raw_size_and_datatype(&self, pos: usize, view: &ReadView) -> (&DatatypeMessage, u64) {
         let info = &self.datasets[pos];
-        (&info.datatype, Self::raw_size_of(info))
+        (&info.datatype, Self::raw_size_of(info, view.dims(info)))
     }
 
-    /// Logical byte size of `info`'s full image.
+    /// Logical byte size of `info`'s full image at the extent `dims`.
     ///
     /// The NULL dataspace (`dataspace.is_null()`) holds zero elements — not
     /// one, the way an empty `dims` would suggest by the same product-of-dims
     /// arithmetic a scalar dataspace uses (`dims` is empty for both).
-    pub(crate) fn raw_size_of(info: &DatasetReadInfo) -> u64 {
+    pub(crate) fn raw_size_of(info: &DatasetReadInfo, dims: &[u64]) -> u64 {
         if info.dataspace.is_null() {
             0
         } else {
-            saturating_byte_len(&info.dataspace.dims, info.datatype.element_size() as u64)
+            saturating_byte_len(dims, info.datatype.element_size() as u64)
         }
     }
 
@@ -5853,7 +5814,7 @@ impl Hdf5Reader {
         let base = owner.handle.base();
         let map = owner.handle.map_snapshot();
         let info = owner.dataset_at(pos);
-        let len = Self::raw_size_of(info);
+        let len = Self::raw_size_of(info, &info.dataspace.dims);
         let storage = match &info.layout {
             // An external file list overrides contiguous storage: the layout
             // still says `Contiguous`, but the bytes are in other files
@@ -5900,14 +5861,15 @@ impl Hdf5Reader {
     /// Read the raw bytes of a dataset.
     pub fn read_dataset_raw(&self, name: &str) -> IoResult<Vec<u8>> {
         let (owner, pos) = self.locate(name)?;
-        owner.read_dataset_raw_at(pos)
+        owner.read_dataset_raw_at(pos, &owner.read_view(pos)?)
     }
 
-    /// [`read_dataset_raw`](Self::read_dataset_raw) of the dataset at `pos`.
-    pub(crate) fn read_dataset_raw_at(&self, pos: usize) -> IoResult<Vec<u8>> {
-        let (datatype, total) = self.raw_size_and_datatype(pos);
+    /// [`read_dataset_raw`](Self::read_dataset_raw) of the dataset at `pos`,
+    /// under `view`.
+    pub(crate) fn read_dataset_raw_at(&self, pos: usize, view: &ReadView) -> IoResult<Vec<u8>> {
+        let (datatype, total) = self.raw_size_and_datatype(pos, view);
         read_image_into_new(total as usize, |data| {
-            self.read_dataset_raw_into_unconverted(pos, data, ReadDst::Fresh)?;
+            self.read_dataset_raw_into_unconverted(pos, view, data, ReadDst::Fresh)?;
             Self::apply_post_filter_conversion(data, datatype)
         })
     }
@@ -5924,10 +5886,11 @@ impl Hdf5Reader {
     pub(crate) fn read_dataset_raw_into_at(
         &self,
         pos: usize,
+        view: &ReadView,
         out: &mut [u8],
         dst: ReadDst,
     ) -> IoResult<()> {
-        let (datatype, total) = self.raw_size_and_datatype(pos);
+        let (datatype, total) = self.raw_size_and_datatype(pos, view);
         if out.len() as u64 != total {
             return Err(crate::io::IoError::InvalidState(format!(
                 "read_dataset_raw_into: buffer is {} bytes but dataset needs {}",
@@ -5935,7 +5898,7 @@ impl Hdf5Reader {
                 total
             )));
         }
-        self.read_dataset_raw_into_unconverted(pos, out, dst)?;
+        self.read_dataset_raw_into_unconverted(pos, view, out, dst)?;
         Self::apply_post_filter_conversion(out, datatype)?;
         Ok(())
     }
@@ -5988,6 +5951,7 @@ impl Hdf5Reader {
     fn read_dataset_raw_into_unconverted(
         &self,
         pos: usize,
+        view: &ReadView,
         out: &mut [u8],
         dst: ReadDst,
     ) -> IoResult<()> {
@@ -6003,7 +5967,7 @@ impl Hdf5Reader {
 
         match layout {
             DataLayoutMessage::Contiguous { .. } if !external_files.is_empty() => {
-                let prefix = self.extfile_prefix_of(self.view_in_force(pos).access());
+                let prefix = self.extfile_prefix_of(view.access());
                 read_external_file_bytes(external_files, prefix.as_deref(), 0, out)?;
             }
             DataLayoutMessage::Contiguous { address, .. } => {
@@ -6038,10 +6002,10 @@ impl Hdf5Reader {
                 )?;
             }
             DataLayoutMessage::Virtual { .. } => {
-                let dims = &info.dataspace.dims;
+                let dims = view.dims(info);
                 let sel = SliceRead {
                     origin: self,
-                    view: &self.view_in_force(pos),
+                    view,
                     starts: &vec![0; dims.len()],
                     counts: dims,
                     depth: 0,
@@ -6051,87 +6015,6 @@ impl Hdf5Reader {
             }
         }
         Ok(())
-    }
-
-    /// Set every virtual dataset's extent from the sources its unlimited
-    /// mappings can reach — `H5D__virtual_set_extent_unlim` (H5Dvirtual.c),
-    /// which libhdf5 runs when it opens such a dataset.
-    ///
-    /// INVARIANT: a virtual dataset's `dataspace.dims` are the extent its
-    /// available sources give it. This is the single owner of that
-    /// resolution: the dims a VDS with an unlimited mapping reports are not
-    /// the ones its dataspace message stores, and every shape query, read and
-    /// slice bound must see the same value, so the resolved extent is stamped
-    /// in once — here, immediately after a catalog is built — rather than
-    /// recomputed per call. The per-mapping clip sizes the extent came from
-    /// are kept beside it in
-    /// [`virtual_resolution`](DatasetReadInfo::virtual_resolution) so a read
-    /// walks exactly the sources the extent was derived from.
-    ///
-    /// A source that cannot be opened contributes a clip size of 0, never an
-    /// error: a virtual dataset whose sources are not written yet is legal,
-    /// and reads back as the fill value (upstream's "clip_size = 0" arm when
-    /// `H5D__virtual_open_source_dset` leaves the dataset closed).
-    ///
-    /// The default view is assumed throughout — `H5D_VDS_LAST_AVAILABLE` is
-    /// `H5D_ACS_VDS_VIEW_DEF`, and `H5Pset_virtual_view` sets a *dataset
-    /// access* property that is never stored in the file, so a reader opening
-    /// a file it did not create always sees the default.
-    fn resolve_virtual_extents(&mut self) -> IoResult<()> {
-        let targets: Vec<usize> = self
-            .datasets
-            .iter()
-            .enumerate()
-            .filter(|(_, d)| d.virtual_mappings.is_some())
-            .map(|(i, _)| i)
-            .collect();
-        for i in targets {
-            // The catalog is freshly built, so `dataspace.dims` is still the
-            // extent the dataspace message stores. Record it before the
-            // resolution replaces it: that is what a later open under other
-            // access properties has to resolve from.
-            let stored = self.datasets[i].dataspace.dims.clone();
-            self.datasets.entry_mut(i).virtual_stored_dims = Some(stored.clone());
-            self.resolve_virtual_extent_of(i, &stored)?;
-        }
-        // This resolution belongs to no dataset open: libhdf5 runs its
-        // equivalent from `H5D__virtual_init` at `H5Dopen` (H5Dvirtual.c:2178),
-        // where the open that asked for it holds the source, while this one
-        // runs at `H5Fopen` and at a SWMR refresh. Whatever it opened is
-        // therefore unowned the moment it is done — and libhdf5 measured on
-        // the same file has no source file open after `H5Fopen` either.
-        self.release_closed_virtual_sources();
-        Ok(())
-    }
-
-    /// Resolve one virtual dataset's extent from its *stored* dims under the
-    /// open in force for it, hand the result to that open, and stamp both
-    /// the extent and the per-mapping resolutions into the catalog.
-    fn resolve_virtual_extent_of(&mut self, i: usize, stored: &[u64]) -> IoResult<()> {
-        let Some(mappings) = self.datasets[i].virtual_mappings.clone() else {
-            return Ok(());
-        };
-        let vds = self.datasets[i].name.clone();
-        let open = self.open_in_force(&vds);
-        let extent =
-            OpenExtent::new(self.resolve_one_virtual_extent(self, &vds, &open, &mappings, stored)?);
-        *lock_cache(&open.extent) = Some(extent.clone());
-        self.stamp_extent(i, &extent);
-        Ok(())
-    }
-
-    /// Copies `extent` into catalog entry `i`, leaving the entry and what is
-    /// derived from it alone when it already holds that extent.
-    fn stamp_extent(&mut self, i: usize, extent: &OpenExtent) {
-        let info = &self.datasets[i];
-        if info.dataspace.dims == extent.dims
-            && info.virtual_resolution.as_ref() == Some(&extent.resolution)
-        {
-            return;
-        }
-        let entry = self.datasets.entry_mut(i);
-        entry.dataspace.dims = extent.dims.clone();
-        entry.virtual_resolution = Some(extent.resolution.clone());
     }
 
     fn opens_mut(
@@ -6152,9 +6035,9 @@ impl Hdf5Reader {
             .unwrap_or_else(|| DatasetOpen::new(DatasetAccess::default()))
     }
 
-    /// Open `name` under `access`: put a new open in force and resolve its
-    /// extent under it, or — when the dataset already has a live open —
-    /// join that open and drop `access` on the floor.
+    /// Open `name` under `access`: put a new open in force, or — when the
+    /// dataset already has a live open — join that open and drop `access` on
+    /// the floor.
     ///
     /// First open wins, which is `H5D_open`'s own rule. Only the open that
     /// finds no shared info for the dataset runs `H5D__open_oid(dataset,
@@ -6191,10 +6074,9 @@ impl Hdf5Reader {
         access: &DatasetAccess,
     ) -> IoResult<Option<DatasetOpenToken>> {
         let canonical = self.canonical_path(name);
-        let Some(i) = self.datasets.position(&canonical) else {
+        if self.datasets.position(&canonical).is_none() {
             return Ok(None);
-        };
-        let stored = self.datasets[i].virtual_stored_dims.clone();
+        }
         if let Some(open) = self.live_open(&canonical) {
             if self.extfile_prefix_of(&open.access) != self.extfile_prefix_of(access) {
                 return Err(crate::io::IoError::InvalidState(format!(
@@ -6202,19 +6084,11 @@ impl Hdf5Reader {
                      prefix, and libhdf5 refuses to join an open that disagrees about one"
                 )));
             }
-            match (open.extent(), stored) {
-                (Some(extent), _) => self.stamp_extent(i, &extent),
-                (None, Some(stored)) => self.resolve_virtual_extent_of(i, &stored)?,
-                (None, None) => {}
-            }
             return Ok(Some(open));
         }
         let token = DatasetOpen::new(access.clone());
         self.opens_mut()
             .insert(canonical, std::sync::Arc::downgrade(&token));
-        if let Some(stored) = stored {
-            self.resolve_virtual_extent_of(i, &stored)?;
-        }
         Ok(Some(token))
     }
 
@@ -6226,13 +6100,19 @@ impl Hdf5Reader {
         resolve_extfile_prefix(access.efile_prefix_value(), &self.source_dir)
     }
 
-    /// How a read of the dataset at `pos` that no virtual dataset reached is
-    /// resolved: through its live open, whose extent its catalog entry holds,
-    /// or under libhdf5's defaults when nothing holds it open.
-    fn view_in_force(&self, pos: usize) -> ReadView {
+    /// How a read or a space query of the dataset at `pos` that no virtual
+    /// dataset reached is resolved: through its live open, or under
+    /// libhdf5's defaults when nothing holds it open. A virtual dataset with
+    /// an unlimited mapping first takes its extent from its sources, as
+    /// `H5Dget_space` does (`H5D__get_space`, H5Dint.c:3871-3874).
+    pub(crate) fn read_view(&self, pos: usize) -> IoResult<ReadView> {
         let open = self.open_in_force(&self.datasets[pos].name);
-        let extent = open.extent();
-        ReadView { open, extent }
+        let extent = if self.datasets.virtual_grows(pos) {
+            Some(self.refresh_extent(pos, &open)?)
+        } else {
+            open.extent()
+        };
+        Ok(ReadView { open, extent })
     }
 
     /// The live open of `canonical`, or a new one under `access` that this
@@ -6259,12 +6139,11 @@ impl Hdf5Reader {
     /// which `outer` then holds. An open `outer` does not hold yet must agree
     /// with it about the external file prefix, the join
     /// [`apply_dataset_access`](Self::apply_dataset_access) refuses otherwise
-    /// (H5Dint.c:1533-1545). A virtual source resolves its extent once per
-    /// open, and keeps its catalog extent past [`MAX_VIRTUAL_DEPTH`] nested
-    /// resolutions.
-    fn source_view(&self, origin: &Self, pos: usize, outer: &DatasetOpen) -> IoResult<ReadView> {
-        let info = &self.datasets[pos];
-        let canonical = &info.name;
+    /// (H5Dint.c:1533-1545). Opening a source settles nothing about its
+    /// extent: a virtual source has the extent its open last gave it, or the
+    /// one its header stores.
+    fn source_view(&self, pos: usize, outer: &DatasetOpen) -> IoResult<ReadView> {
+        let canonical = &self.datasets[pos].name;
         let access = outer.access.for_source();
         let open = self.join_or_register(canonical, &access);
         if !outer.holds(&open) {
@@ -6277,31 +6156,51 @@ impl Hdf5Reader {
             }
             outer.hold(open.clone());
         }
-        let extent = match (
-            open.extent(),
-            &info.virtual_mappings,
-            &info.virtual_stored_dims,
-        ) {
-            (Some(extent), ..) => Some(extent),
-            (None, Some(mappings), Some(stored)) => VirtualResolveDepth::enter(|| {
-                self.resolve_one_virtual_extent(origin, canonical, &open, mappings, stored)
-            })
-            .transpose()?
-            .map(|resolved| {
-                lock_cache(&open.extent)
-                    .get_or_insert_with(|| OpenExtent::new(resolved))
-                    .clone()
-            }),
-            _ => None,
-        };
+        let extent = open.extent();
         Ok(ReadView { open, extent })
     }
 
-    /// [`resolve_virtual_extents`](Self::resolve_virtual_extents) for one
-    /// dataset: the per-mapping resolutions and the extent they imply.
-    fn resolve_one_virtual_extent(
+    /// The extent the virtual dataset at `pos` takes from its sources under
+    /// `open`, which then holds it — `H5D__virtual_set_extent_unlim`
+    /// (H5Dvirtual.c:1386-1854), run on every `H5Dget_space`.
+    ///
+    /// Each source is seen at the extent its own open holds, or the one its
+    /// header stores: this resolves one level, as upstream reads
+    /// `source_dset.dset->shared->space` without asking a virtual source to
+    /// resolve itself. A source that cannot be opened contributes nothing,
+    /// never an error: a virtual dataset whose sources are not written yet
+    /// is legal and reads back as the fill value.
+    fn refresh_extent(
         &self,
-        origin: &Self,
+        pos: usize,
+        open: &DatasetOpen,
+    ) -> IoResult<std::sync::Arc<OpenExtent>> {
+        let info = &self.datasets[pos];
+        let held = open.extent();
+        let curr = held.as_ref().map_or(&info.dataspace.dims, |e| &e.dims);
+        let Some(list) = &info.virtual_mappings else {
+            return Ok(OpenExtent::new((Vec::new(), curr.clone())));
+        };
+        let (resolution, dims) = self.extent_from_sources(&info.name, open, list, curr)?;
+        let changed = &dims != curr;
+        if let Some(held) = held.filter(|h| !changed && h.resolution == resolution) {
+            return Ok(held);
+        }
+        if changed {
+            if let Some(refreshed) = &self.refreshed {
+                lock_cache(refreshed).push((info.name.clone(), dims.clone()));
+            }
+        }
+        let extent = OpenExtent::new((resolution, dims));
+        *lock_cache(&open.extent) = Some(extent.clone());
+        Ok(extent)
+    }
+
+    /// The per-mapping resolutions and the extent they imply, from the
+    /// current extent `curr_dims`: both passes of
+    /// `H5D__virtual_set_extent_unlim`.
+    fn extent_from_sources(
+        &self,
         vds: &str,
         open: &DatasetOpen,
         mappings: &VirtualMappingList,
@@ -6332,7 +6231,7 @@ impl Hdf5Reader {
             let res = match (unlim_virtual, m.source_selection.unlim_dim()) {
                 (Some(vd), Some(sd)) => {
                     let source_clip = self
-                        .virtual_source_dims(origin, vds, m, open)
+                        .virtual_source_dims(self, vds, m, open)
                         .ok()
                         .flatten()
                         .and_then(|d| d.get(sd).copied())
@@ -6341,11 +6240,6 @@ impl Hdf5Reader {
                         regular_hyperslab(&m.virtual_selection),
                         regular_hyperslab(&m.source_selection),
                     ) {
-                        // `H5S_hyper_get_clip_extent_match`: how many slices
-                        // the source supplies, then the virtual extent that
-                        // covers exactly that many. Its `incl_trail`
-                        // argument is `view == H5D_VDS_FIRST_MISSING`
-                        // (H5Dvirtual.c:1447-1451).
                         (Some(v), Some(sr)) => {
                             v.clip_extent(sr.num_slices(source_clip), incl_trail)
                         }
@@ -6362,16 +6256,15 @@ impl Hdf5Reader {
                 // virtual selection come from successively-named source
                 // datasets.
                 (Some(vd), None) => {
-                    let (blocks, present) = self.printf_blocks_present(origin, vds, m, open);
+                    let (blocks, present) = self.printf_blocks_present(self, vds, m, open);
                     let virtual_clip = match (blocks, regular_hyperslab(&m.virtual_selection)) {
                         // `H5D__virtual_set_extent_unlim`'s "check for no
-                        // datasets" arm, which is 0 under either view
-                        // (H5Dvirtual.c:1623-1626).
+                        // datasets" arm, which is 0 under either view.
                         (0, _) | (_, None) => 0,
                         // The extent ends just past the last block that has
                         // a source under `H5D_VDS_LAST_AVAILABLE`, and where
                         // the first missing block starts under
-                        // `H5D_VDS_FIRST_MISSING` (H5Dvirtual.c:1630-1653).
+                        // `H5D_VDS_FIRST_MISSING`.
                         (n, Some(r)) => match access.view() {
                             VirtualView::LastAvailable => {
                                 let last = r.unlim_block(n - 1);
@@ -6381,7 +6274,7 @@ impl Hdf5Reader {
                         },
                     };
                     take_clip(&mut new_dims[vd], virtual_clip);
-                    MappingResolution::Printf { blocks, present }
+                    MappingResolution::Printf { present }
                 }
                 _ => MappingResolution::Bounded,
             };
@@ -6395,13 +6288,122 @@ impl Hdf5Reader {
             resolution.push(res);
         }
 
-        let dims = (0..rank)
+        let dims: Vec<u64> = (0..rank)
             .map(|d| match new_dims[d] {
                 Some(v) => v.max(min_dims[d]),
                 None => curr_dims[d],
             })
             .collect();
+
+        // Under `H5D_VDS_FIRST_MISSING` a mapping reads only up to the
+        // extent the smallest one gave (H5Dvirtual.c:1699-1801). The source
+        // side is clipped to the virtual dimension numbered like the
+        // source's unlimited one, as upstream indexes `new_dims` with
+        // `unlim_dim_source`.
+        if incl_trail {
+            for (m, res) in mappings.mappings.iter().zip(&mut resolution) {
+                let Some(v) = regular_hyperslab(&m.virtual_selection) else {
+                    continue;
+                };
+                let Some(vd) = v.unlim_dim() else {
+                    continue;
+                };
+                match res {
+                    MappingResolution::Unlimited {
+                        virtual_clip,
+                        source_clip,
+                    } => {
+                        let (Some(sr), Some(sd)) = (
+                            regular_hyperslab(&m.source_selection),
+                            m.source_selection.unlim_dim(),
+                        ) else {
+                            continue;
+                        };
+                        let x = dims.get(sd).copied().unwrap_or(dims[vd]);
+                        *virtual_clip = x;
+                        *source_clip = sr.clip_extent(v.num_slices(x), false);
+                    }
+                    MappingResolution::Printf { present } => {
+                        let (n, partial) = v.first_inc_block(dims[vd]);
+                        let end = n + u64::from(partial);
+                        present.retain(|&j| j < end);
+                    }
+                    MappingResolution::Bounded => {}
+                }
+            }
+        }
         Ok((resolution, dims))
+    }
+
+    /// The extent and mappings a read of the virtual dataset at `pos` under
+    /// `open` resolves when no space query has given it one —
+    /// `H5D__virtual_init_all` (H5Dvirtual.c:1869-2114), against the extent
+    /// `dims` the dataset holds. `open` keeps the first one made.
+    ///
+    /// An unlimited mapping is clipped to `dims` where its source reaches
+    /// that far, and to its source's extent where it does not; one whose
+    /// source cannot be opened reads nothing. A printf mapping reads every
+    /// block `dims` reaches, a block it cuts through only up to `dims`.
+    fn initial_extent(
+        &self,
+        origin: &Self,
+        pos: usize,
+        open: &DatasetOpen,
+        dims: &[u64],
+    ) -> IoResult<std::sync::Arc<OpenExtent>> {
+        let info = &self.datasets[pos];
+        let Some(list) = &info.virtual_mappings else {
+            return Ok(OpenExtent::new((Vec::new(), dims.to_vec())));
+        };
+        let mut resolution = Vec::with_capacity(list.mappings.len());
+        for m in &list.mappings {
+            let v = regular_hyperslab(&m.virtual_selection);
+            let res = match (v, v.and_then(RegularHyperslab::unlim_dim)) {
+                (Some(v), Some(vd)) => match (
+                    regular_hyperslab(&m.source_selection),
+                    m.source_selection.unlim_dim(),
+                ) {
+                    (Some(sr), Some(sd)) => {
+                        let source = self
+                            .virtual_source_dims(origin, &info.name, m, open)
+                            .ok()
+                            .flatten()
+                            .and_then(|d| d.get(sd).copied());
+                        match source {
+                            None => MappingResolution::Unlimited {
+                                virtual_clip: 0,
+                                source_clip: 0,
+                            },
+                            Some(have) => {
+                                let want = sr.clip_extent(v.num_slices(dims[vd]), false);
+                                if want <= have {
+                                    MappingResolution::Unlimited {
+                                        virtual_clip: dims[vd],
+                                        source_clip: want,
+                                    }
+                                } else {
+                                    MappingResolution::Unlimited {
+                                        virtual_clip: v.clip_extent(sr.num_slices(have), false),
+                                        source_clip: have,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        let (n, partial) = v.first_inc_block(dims[vd]);
+                        MappingResolution::Printf {
+                            present: (0..n + u64::from(partial)).collect(),
+                        }
+                    }
+                },
+                _ => MappingResolution::Bounded,
+            };
+            resolution.push(res);
+        }
+        let extent = OpenExtent::new((resolution, dims.to_vec()));
+        lock_cache(&open.extent).get_or_insert_with(|| extent.clone());
+        Ok(extent)
     }
 
     /// The extent of the source dataset one mapping names, or `None` when it
@@ -6506,7 +6508,7 @@ impl Hdf5Reader {
         let Some(pos) = reader.datasets.position(&path) else {
             return Ok(None);
         };
-        let view = reader.source_view(origin, pos, outer)?;
+        let view = reader.source_view(pos, outer)?;
         Ok(Some(OpenSource { reader, pos, view }))
     }
 
@@ -6520,9 +6522,8 @@ impl Hdf5Reader {
     /// in list order, so a later mapping's
     /// bytes win over an earlier one's on overlap, exactly like the C
     /// reader; an unlimited or printf mapping has already been replaced by
-    /// the concrete mappings its open-time resolution made it
-    /// (`H5D_VDS_LAST_AVAILABLE`, the default view — see
-    /// [`Hdf5Reader::resolve_virtual_extents`]).
+    /// the concrete mappings its open's extent made it
+    /// ([`Hdf5Reader::refresh_extent`], [`Hdf5Reader::initial_extent`]).
     ///
     /// A mapping whose source cannot be opened — the file is absent, or the
     /// dataset is not in it — contributes nothing and leaves its virtual
@@ -6573,17 +6574,19 @@ impl Hdf5Reader {
             fill_tiled_into(out, fill.element()?);
             return Ok(());
         };
+        let open = &*view.open;
         // Every unlimited mapping is replaced by the concrete one its
         // resolution makes it, so the walk below only ever sees bounded
         // selections.
         let plan = match &view.extent {
             Some(extent) => extent.plan(list)?,
-            None => self.datasets.virtual_plan(pos, || {
-                let resolution = info.virtual_resolution.as_deref().unwrap_or_default();
-                VirtualPlan::new(list, resolution, dims)
-            })?,
+            None if self.datasets.virtual_grows(pos) => {
+                self.initial_extent(origin, pos, open, dims)?.plan(list)?
+            }
+            None => self
+                .datasets
+                .virtual_plan(pos, || VirtualPlan::new(list, &[], dims))?,
         };
-        let open = &*view.open;
 
         // Consecutive mappings mostly name one file, and finding it is a
         // lock, a cache probe and a handle lookup per mapping.
@@ -6597,7 +6600,7 @@ impl Hdf5Reader {
                      supported: {e}"
                 ))
             })?;
-            let placements = place_in_region(virtual_sel, dims, starts, counts)?;
+            let placements = place_in_region(virtual_sel, plan.virtual_extent(i), starts, counts)?;
             if placements.is_empty() {
                 continue;
             }
@@ -6797,10 +6800,17 @@ impl Hdf5Reader {
         self.group_aliases = catalog.group_aliases;
         self.links = catalog.links;
         self.datatypes = catalog.datatypes;
-        // The catalog is freshly built, so every virtual dataset's resolved
-        // extent went with the old one — a SWMR refresh is exactly when a
-        // source may have grown.
-        self.resolve_virtual_extents()?;
+        // Every open resolves its virtual dataset's extent afresh against
+        // the new catalog: `H5D__refresh` reloads the dataset's metadata,
+        // and with it the layout that held the extent (H5Dint.c:3981).
+        for open in self
+            .opens_mut()
+            .values()
+            .filter_map(std::sync::Weak::upgrade)
+        {
+            *lock_cache(&open.extent) = None;
+        }
+        self.release_closed_virtual_sources();
 
         Ok(())
     }
@@ -6929,20 +6939,24 @@ impl Hdf5Reader {
     /// (raw view) layer on top of this.
     fn read_vlen_objects(&self, name: &str) -> IoResult<Vec<Vec<u8>>> {
         let (owner, pos) = self.locate(name)?;
-        owner.read_vlen_objects_at(pos)
+        owner.read_vlen_objects_at(pos, &owner.read_view(pos)?)
     }
 
     /// [`read_vlen_bytes`](Self::read_vlen_bytes) of the dataset at `pos`.
-    pub(crate) fn read_vlen_objects_at(&self, pos: usize) -> IoResult<Vec<Vec<u8>>> {
+    pub(crate) fn read_vlen_objects_at(
+        &self,
+        pos: usize,
+        view: &ReadView,
+    ) -> IoResult<Vec<Vec<u8>>> {
         let info = &self.datasets[pos];
         let name = &info.name;
         let external_files = &info.external_files;
         let total_elements: u64 =
-            (info.dataspace.dims.iter()).fold(1u64, |acc, &d| acc.saturating_mul(d));
+            (view.dims(info).iter()).fold(1u64, |acc, &d| acc.saturating_mul(d));
 
         let raw = match &info.layout {
             DataLayoutMessage::Contiguous { size, .. } if !external_files.is_empty() => {
-                let prefix = self.extfile_prefix_of(self.view_in_force(pos).access());
+                let prefix = self.extfile_prefix_of(view.access());
                 let mut buf = vec![0u8; *size as usize];
                 read_external_file_bytes(external_files, prefix.as_deref(), 0, &mut buf)?;
                 buf
@@ -6953,7 +6967,7 @@ impl Hdf5Reader {
             DataLayoutMessage::Compact { data } => data.clone(),
             // Chunked storage, or a block never written, which reads as the
             // fill value.
-            _ => self.read_dataset_raw_at(pos)?,
+            _ => self.read_dataset_raw_at(pos, view)?,
         };
 
         let ref_size = vlen_reference_size(&self.meta.ctx);
@@ -7026,20 +7040,20 @@ impl Hdf5Reader {
     /// Returns the selected data in row-major order.
     pub fn read_slice(&self, name: &str, starts: &[u64], counts: &[u64]) -> IoResult<Vec<u8>> {
         let (owner, pos) = self.locate(name)?;
-        owner.read_slice_at(pos, starts, counts)
+        owner.read_slice_at(pos, &owner.read_view(pos)?, starts, counts)
     }
 
     /// [`read_slice`](Self::read_slice) of the dataset at `pos`.
     pub(crate) fn read_slice_at(
         &self,
         pos: usize,
+        view: &ReadView,
         starts: &[u64],
         counts: &[u64],
     ) -> IoResult<Vec<u8>> {
-        let view = self.view_in_force(pos);
         let sel = SliceRead {
             origin: self,
-            view: &view,
+            view,
             starts,
             counts,
             depth: 0,
@@ -7066,15 +7080,15 @@ impl Hdf5Reader {
     pub(crate) fn read_slice_into_at(
         &self,
         pos: usize,
+        view: &ReadView,
         starts: &[u64],
         counts: &[u64],
         out: &mut [u8],
         dst: ReadDst,
     ) -> IoResult<()> {
-        let view = self.view_in_force(pos);
         let sel = SliceRead {
             origin: self,
-            view: &view,
+            view,
             starts,
             counts,
             depth: 0,
@@ -7272,14 +7286,18 @@ impl Hdf5Reader {
     pub(crate) fn read_hyperslab_into_at(
         &self,
         pos: usize,
-        start: &[u64],
-        stride: &[u64],
-        count: &[u64],
-        block: &[u64],
+        view: &ReadView,
+        hyperslab: &RegularHyperslab,
         out: &mut [u8],
     ) -> IoResult<()> {
+        let RegularHyperslab {
+            start,
+            stride,
+            count,
+            block,
+        } = hyperslab;
         let info = &self.datasets[pos];
-        let dims = &info.dataspace.dims;
+        let dims = view.dims(info);
         let datatype = &info.datatype;
         let element_size = datatype.element_size() as u64;
         let rank = dims.len();
@@ -7310,12 +7328,7 @@ impl Hdf5Reader {
 
         let src_sel = Selection::Hyperslab {
             rank,
-            form: Hyperslab::Regular(RegularHyperslab {
-                start: start.to_vec(),
-                stride: stride.to_vec(),
-                count: count.to_vec(),
-                block: block.to_vec(),
-            }),
+            form: Hyperslab::Regular(hyperslab.clone()),
         };
         let out_dims: Vec<u64> = (0..rank)
             .map(|d| count[d].saturating_mul(block[d]))
@@ -7339,7 +7352,6 @@ impl Hdf5Reader {
         // carries no whole-output guarantee of its own: zero first, exactly
         // as the allocating form always did.
         fill_tiled_into(out, None);
-        let view = self.view_in_force(pos);
         let placements = place_in_region(
             &dst_sel.resolve(&out_dims)?,
             &out_dims,
@@ -7350,7 +7362,7 @@ impl Hdf5Reader {
             |starts, counts, buf, dst| {
                 let sel = SliceRead {
                     origin: self,
-                    view: &view,
+                    view,
                     starts,
                     counts,
                     depth: 0,
@@ -7391,12 +7403,13 @@ impl Hdf5Reader {
     pub(crate) fn read_points_into_at(
         &self,
         pos: usize,
+        view: &ReadView,
         points: &[Vec<u64>],
         out: &mut [u8],
         dst: ReadDst,
     ) -> IoResult<()> {
         let info = &self.datasets[pos];
-        let dims = &info.dataspace.dims;
+        let dims = view.dims(info);
         let datatype = &info.datatype;
         let element_size = datatype.element_size() as u64;
         let rank = dims.len();
@@ -7426,11 +7439,10 @@ impl Hdf5Reader {
                 points.len() * es
             )));
         }
-        let view = self.view_in_force(pos);
         for (i, (starts, counts)) in boxes.iter().enumerate() {
             let sel = SliceRead {
                 origin: self,
-                view: &view,
+                view,
                 starts,
                 counts,
                 depth: 0,
@@ -7838,10 +7850,8 @@ mod tests {
     /// The chunk-index cache. Blocks decoded from an index MUST describe the
     /// file exactly as the catalog entry beside them does, and MUST NOT be
     /// served for an index address other than the one they were read from.
-    /// `DatasetTable::chunk_cache` is the only way to the cache, and
-    /// `DatasetTable` is what keeps a stale one unreachable: `entry_mut` is
-    /// the one way to a mutable entry and it drops that entry's cache first,
-    /// where the `IndexMut` it replaced would have left it standing.
+    /// `DatasetTable::chunk_cache` is the only way to the cache, and an
+    /// entry never changes once it is in the table.
     mod chunk_index_cache {
         use super::*;
 
@@ -7916,34 +7926,14 @@ mod tests {
             );
             let _ = std::fs::remove_file(&path);
         }
-
-        #[test]
-        fn changing_an_entry_drops_the_index_decoded_against_it() {
-            let (path, mut r) = chunked_file("index_cache_entry_mut");
-            let pos = r.locate("d").unwrap().1;
-            let addr = index_address(&r, pos);
-            r.read_slice("d", &[0], &[4]).unwrap();
-            assert!(r.datasets.held_chunk_cache(pos, addr).is_some());
-
-            // What a caller reaches an entry mutably for — the virtual extent
-            // resolution rewrites `dataspace.dims` — is what the lookups that
-            // decoded the cached blocks were made against.
-            let _ = r.datasets.entry_mut(pos);
-            assert!(
-                r.datasets.held_chunk_cache(pos, addr).is_none(),
-                "a mutable entry left its chunk-index cache behind"
-            );
-            assert_eq!(r.read_slice("d", &[4], &[4]).unwrap(), vec![4u8, 5, 6, 7]);
-            let _ = std::fs::remove_file(&path);
-        }
     }
 
     /// The decompressed-chunk cache. An image MUST be served only for the
     /// stored bytes it was decoded from, MUST be kept only for a chunk the
     /// read left partly unconsumed, and MUST NOT outlive the index that
     /// named its chunk — which it cannot, being a field of that index's
-    /// cache, so the invalidation these tests exercise is the cache's own
-    /// (`entry_mut`, and the table rebuild a SWMR refresh does).
+    /// cache, so the invalidation is the cache's own (the table rebuild a
+    /// SWMR refresh does).
     mod chunk_image_cache {
         use super::*;
 
@@ -8157,23 +8147,6 @@ mod tests {
                 CHUNK_CACHE_BYTES / (chunk * 8),
                 "the cache outgrew its byte budget"
             );
-            let _ = std::fs::remove_file(&path);
-        }
-
-        /// Reaching an entry mutably drops the index decoded against it, and
-        /// the images live in that index — so what a read cached against the
-        /// old entry cannot be served against the new one.
-        #[test]
-        #[cfg(feature = "deflate")]
-        fn changing_an_entry_drops_the_chunk_images() {
-            let path = dataset("images_entry_mut", 4096, 1024, true);
-            let mut r = Hdf5Reader::open(&path).unwrap();
-            r.read_slice("d", &[0], &[256]).unwrap();
-            assert_eq!(held(&r), 1, "the read kept no image to invalidate");
-
-            let pos = r.locate("d").unwrap().1;
-            let _ = r.datasets.entry_mut(pos);
-            assert_eq!(held(&r), 0, "a mutable entry left its chunk images behind");
             let _ = std::fs::remove_file(&path);
         }
 
