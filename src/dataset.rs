@@ -2019,7 +2019,7 @@ impl H5Dataset {
 
     /// `read` runs under the file borrow and, in write mode, the dataset's
     /// op lock: it must not call back into a handle of the same file.
-    fn read_with<R>(&self, read: impl FnOnce(&Hdf5Reader, &str) -> Result<R>) -> Result<R> {
+    fn read_with<R>(&self, mut read: impl FnMut(&Hdf5Reader, &str) -> Result<R>) -> Result<R> {
         let inner = borrow_inner(&self.file_inner);
         match (&*inner, &self.info) {
             (H5FileInner::Reader(reader), DatasetInfo::Reader { name, .. }) => read(reader, name),
@@ -2030,11 +2030,11 @@ impl H5Dataset {
         }
     }
 
-    fn read_info<R>(&self, f: impl FnOnce(&DatasetReadInfo) -> R) -> Result<R> {
+    fn read_info<R>(&self, mut f: impl FnMut(&DatasetReadInfo) -> R) -> Result<R> {
         self.read_with(|reader, name| {
             reader
                 .dataset_info(name)
-                .map(f)
+                .map(&mut f)
                 .ok_or_else(|| Hdf5Error::NotFound(name.to_string()))
         })
     }

@@ -1635,6 +1635,10 @@ pub struct Hdf5Reader {
     /// the same properties rather than reverting to the defaults.
     dataset_access: std::collections::BTreeMap<String, AccessInForce>,
     stamps: ReferenceStamps,
+    /// A write session's view only: the names of this file's datasets a
+    /// read reached through another file, which the session must have
+    /// placed before that read can be trusted.
+    reached_back: Option<std::sync::Mutex<Vec<String>>>,
 }
 
 /// The bytes a write session stamps into its reference values at close, each
@@ -2197,6 +2201,8 @@ impl ReadView {
 /// no virtual dataset reached), and the caller's destination fact.
 #[derive(Clone, Copy)]
 struct SliceRead<'a> {
+    /// The reader the read began at; see [`Hdf5Reader::vds_source_file`].
+    origin: &'a Hdf5Reader,
     view: &'a ReadView,
     starts: &'a [u64],
     counts: &'a [u64],
@@ -3244,6 +3250,7 @@ impl Hdf5Reader {
             vds_resolved: Default::default(),
             source_dir: file.source_dir,
             stamps: file.stamps,
+            reached_back: Some(Default::default()),
         }
     }
 
@@ -3276,6 +3283,7 @@ impl Hdf5Reader {
             object_paths: _,
             dataset_access,
             stamps: _,
+            reached_back: _,
         } = old;
         self.external = external;
         self.vds_resolved = vds_resolved;
@@ -3435,6 +3443,7 @@ impl Hdf5Reader {
             // Overwritten by `open_with_locking` once this returns.
             source_dir: PathBuf::new(),
             stamps: ReferenceStamps::default(),
+            reached_back: None,
         })
     }
 
@@ -3524,6 +3533,7 @@ impl Hdf5Reader {
             // Overwritten by `open_with_locking` once this returns.
             source_dir: PathBuf::new(),
             stamps: ReferenceStamps::default(),
+            reached_back: None,
         })
     }
 
@@ -4656,8 +4666,15 @@ impl Hdf5Reader {
     ///
     /// A name that reaches this file under any name is this reader, as `.`
     /// is: `H5F_open` hands back the `H5F_shared_t` already open for it
-    /// (`H5F__sfile_search`), so the source sees what this file sees.
-    fn vds_source_file(&self, vds: &str, file_name: &str) -> Option<&Hdf5Reader> {
+    /// (`H5F__sfile_search`), so the source sees what this file sees. For the
+    /// same reason one that reaches `origin`'s file is `origin`.
+    fn vds_source_file<'a>(
+        &'a self,
+        origin: &'a Self,
+        vds: &str,
+        file_name: &str,
+        dset_name: &str,
+    ) -> Option<&'a Hdf5Reader> {
         if file_name == "." {
             return Some(self);
         }
@@ -4690,10 +4707,26 @@ impl Hdf5Reader {
         };
         match resolved {
             VdsSource::ThisFile => Some(self),
+            VdsSource::Other(path)
+                if !std::ptr::eq(self, origin) && origin.handle.is_open_at(&origin.path, &path) =>
+            {
+                if let Some(reached) = &origin.reached_back {
+                    lock_cache(reached).push(dset_name.to_string());
+                }
+                Some(origin)
+            }
             VdsSource::Other(path) => self
                 .cross_file(path, CrossFileOwner::virtual_open(vds))
                 .ok(),
         }
+    }
+
+    /// Takes the names [`reached_back`](Self::reached_back) gathered.
+    pub(crate) fn take_reached_back(&self) -> Vec<String> {
+        self.reached_back
+            .as_ref()
+            .map(|r| std::mem::take(&mut *lock_cache(r)))
+            .unwrap_or_default()
     }
 
     /// The reader that owns `name`, the path of `name` inside it, and the last
@@ -5662,7 +5695,7 @@ impl Hdf5Reader {
             }
             DataLayoutMessage::Virtual { .. } => {
                 fill_tiled_into(out, fill_value.as_deref());
-                self.read_virtual_into(name, &self.view_in_force(name), out, 0)?;
+                self.read_virtual_into(self, name, &self.view_in_force(name), out, 0)?;
             }
         }
         Ok(())
@@ -5729,7 +5762,7 @@ impl Hdf5Reader {
         let vds = self.datasets[i].name.clone();
         let access = self.access_in_force(&vds);
         let (resolution, dims) =
-            self.resolve_one_virtual_extent(&vds, &mappings, stored, &access)?;
+            self.resolve_one_virtual_extent(self, &vds, &mappings, stored, &access)?;
         let entry = self.datasets.entry_mut(i);
         entry.dataspace.dims = dims;
         entry.virtual_resolution = Some(resolution);
@@ -5848,7 +5881,12 @@ impl Hdf5Reader {
     /// with (H5Dvirtual.c:901-902); a virtual source whose catalog extent was
     /// resolved under others is resolved afresh for this read, and keeps its
     /// stored extent past [`MAX_VIRTUAL_DEPTH`] nested resolutions.
-    fn source_view(&self, name: &str, vds_access: &DatasetAccess) -> IoResult<ReadView> {
+    fn source_view(
+        &self,
+        origin: &Self,
+        name: &str,
+        vds_access: &DatasetAccess,
+    ) -> IoResult<ReadView> {
         let canonical = self.canonical_path(name);
         let live = self
             .dataset_access
@@ -5880,7 +5918,7 @@ impl Hdf5Reader {
         if let (Some(mappings), Some(stored)) = (&info.virtual_mappings, &info.virtual_stored_dims)
         {
             let resolved = VirtualResolveDepth::enter(|| {
-                self.resolve_one_virtual_extent(&canonical, mappings, stored, &view.access)
+                self.resolve_one_virtual_extent(origin, &canonical, mappings, stored, &view.access)
             });
             if let Some(resolved) = resolved {
                 let (resolution, dims) = resolved?;
@@ -5894,6 +5932,7 @@ impl Hdf5Reader {
     /// dataset: the per-mapping resolutions and the extent they imply.
     fn resolve_one_virtual_extent(
         &self,
+        origin: &Self,
         vds: &str,
         mappings: &VirtualMappingList,
         curr_dims: &[u64],
@@ -5923,7 +5962,7 @@ impl Hdf5Reader {
             let res = match (unlim_virtual, m.source_selection.unlim_dim()) {
                 (Some(vd), Some(sd)) => {
                     let source_clip = self
-                        .virtual_source_dims(vds, m, access)
+                        .virtual_source_dims(origin, vds, m, access)
                         .ok()
                         .flatten()
                         .and_then(|d| d.get(sd).copied())
@@ -5953,7 +5992,7 @@ impl Hdf5Reader {
                 // virtual selection come from successively-named source
                 // datasets.
                 (Some(vd), None) => {
-                    let (blocks, present) = self.printf_blocks_present(vds, m, access);
+                    let (blocks, present) = self.printf_blocks_present(origin, vds, m, access);
                     let virtual_clip = match (blocks, regular_hyperslab(&m.virtual_selection)) {
                         // `H5D__virtual_set_extent_unlim`'s "check for no
                         // datasets" arm, which is 0 under either view
@@ -6001,12 +6040,19 @@ impl Hdf5Reader {
     /// error.
     fn virtual_source_dims(
         &self,
+        origin: &Self,
         vds: &str,
         m: &VirtualMapping,
         access: &DatasetAccess,
     ) -> IoResult<Option<Vec<u64>>> {
         let m = built_names(m, 0)?;
-        Ok(self.source_dims(vds, &m.source_file_name, &m.source_dset_name, access))
+        Ok(self.source_dims(
+            origin,
+            vds,
+            &m.source_file_name,
+            &m.source_dset_name,
+            access,
+        ))
     }
 
     /// A printf mapping's `first_missing` and the blocks below it that
@@ -6021,6 +6067,7 @@ impl Hdf5Reader {
     /// *previous* `j` plus one.
     fn printf_blocks_present(
         &self,
+        origin: &Self,
         vds: &str,
         m: &VirtualMapping,
         access: &DatasetAccess,
@@ -6035,6 +6082,7 @@ impl Hdf5Reader {
             };
             if self
                 .source_dims(
+                    origin,
                     vds,
                     &built.source_file_name,
                     &built.source_dset_name,
@@ -6060,14 +6108,15 @@ impl Hdf5Reader {
     /// printf gap.
     fn source_dims(
         &self,
+        origin: &Self,
         vds: &str,
         file_name: &str,
         dset_name: &str,
         access: &DatasetAccess,
     ) -> Option<Vec<u64>> {
         let dset_name = dset_name.trim_start_matches('/');
-        let reader = self.vds_source_file(vds, file_name)?;
-        let view = reader.source_view(dset_name, access).ok()?;
+        let reader = self.vds_source_file(origin, vds, file_name, dset_name)?;
+        let view = reader.source_view(origin, dset_name, access).ok()?;
         let info = reader.dataset_info(dset_name)?;
         Some(view.dims(info).to_vec())
     }
@@ -6103,6 +6152,7 @@ impl Hdf5Reader {
     /// stack overflows.
     fn read_virtual_into(
         &self,
+        origin: &Self,
         name: &str,
         view: &ReadView,
         out: &mut [u8],
@@ -6155,11 +6205,12 @@ impl Hdf5Reader {
             // `H5D__virtual_open_source_dset` opens the source for the read
             // and `H5D__virtual_reset_source_dset` closes it again, so the
             // read holds nothing past the mapping.
-            let Some(src_reader) = self.vds_source_file(&canonical, &mapping.source_file_name)
+            let Some(src_reader) =
+                self.vds_source_file(origin, &canonical, &mapping.source_file_name, source_name)
             else {
                 continue;
             };
-            let src_view = src_reader.source_view(source_name, access)?;
+            let src_view = src_reader.source_view(origin, source_name, access)?;
             let Some(src_info) = src_reader.dataset_info(source_name) else {
                 continue;
             };
@@ -6178,6 +6229,7 @@ impl Hdf5Reader {
                 // never the virtual dataset's own `out`.
                 |starts, counts, buf| {
                     let sel = SliceRead {
+                        origin,
                         view: &src_view,
                         starts,
                         counts,
@@ -6559,6 +6611,7 @@ impl Hdf5Reader {
         }
         let view = self.view_in_force(name);
         let sel = SliceRead {
+            origin: self,
             view: &view,
             starts,
             counts,
@@ -6610,6 +6663,7 @@ impl Hdf5Reader {
         }
         let view = self.view_in_force(name);
         let sel = SliceRead {
+            origin: self,
             view: &view,
             starts,
             counts,
@@ -6670,6 +6724,7 @@ impl Hdf5Reader {
         out: &mut [u8],
     ) -> IoResult<()> {
         let &SliceRead {
+            origin,
             view,
             starts,
             counts,
@@ -6794,7 +6849,7 @@ impl Hdf5Reader {
                 // of the full image's own.
                 let total = saturating_byte_len(&dims, element_size) as usize;
                 let mut full = alloc_tiled_fill(total, fill_value.as_deref())?;
-                self.read_virtual_into(name, view, &mut full, depth)?;
+                self.read_virtual_into(origin, name, view, &mut full, depth)?;
                 for_each_contiguous_run(
                     &dims,
                     starts,
@@ -6919,6 +6974,7 @@ impl Hdf5Reader {
                 // `buf` is `copy_matched_selections`' fresh per-box buffer,
                 // not the caller's `out`.
                 let sel = SliceRead {
+                    origin: self,
                     view: &view,
                     starts,
                     counts,
@@ -7004,6 +7060,7 @@ impl Hdf5Reader {
         let view = self.view_in_force(name);
         for (i, (starts, counts)) in boxes.iter().enumerate() {
             let sel = SliceRead {
+                origin: self,
                 view: &view,
                 starts,
                 counts,

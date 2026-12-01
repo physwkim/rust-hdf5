@@ -649,6 +649,9 @@ pub(crate) struct DatasetCell {
     open: Lock<OpenAccess>,
     /// Advances each time an open settles `open` afresh.
     opened: Counter,
+    /// The datasets the last live read of this one reached through another
+    /// file: where the next read starts, which then checks it.
+    reached_back: Lock<Vec<usize>>,
 }
 
 impl DatasetCell {
@@ -659,6 +662,7 @@ impl DatasetCell {
             version: Counter::new(),
             open: Lock::new(OpenAccess::default()),
             opened: Counter::new(),
+            reached_back: Lock::new(Vec::new()),
         }
     }
 
@@ -17577,15 +17581,18 @@ impl Hdf5Writer {
         Ok(())
     }
 
-    /// Every dataset a read of `index` reaches in this file: itself, and
+    /// Every dataset a read of `from` reaches in this file: those, and
     /// through each mapping whose source file may be this one, the datasets
-    /// its source name builds here, theirs in turn. Ascending, the order
+    /// its source name builds here, theirs in turn, as well as those the
+    /// last read of each reached through another file. Ascending, the order
     /// their op locks are taken in.
-    fn live_read_members(&self, index: usize) -> Vec<usize> {
-        let mut members = BTreeSet::from([index]);
-        let mut pending = vec![index];
+    fn live_read_members(&self, from: impl IntoIterator<Item = usize>) -> Vec<usize> {
+        let mut members = BTreeSet::new();
+        let mut pending: Vec<usize> = from.into_iter().collect();
+        members.extend(pending.iter().copied());
         while let Some(i) = pending.pop() {
-            for j in self.this_file_sources(i) {
+            let back = self.ds(i).reached_back.lock().clone();
+            for j in self.this_file_sources(i).into_iter().chain(back) {
                 if members.insert(j) {
                     pending.push(j);
                 }
@@ -17650,44 +17657,65 @@ impl Hdf5Writer {
     /// headers stay unwritten until close. Each member's op lock and the heap
     /// lock are held across `read`: a write can move the index blocks it walks
     /// and a heap insert rewrites its collection in place.
+    ///
+    /// A read that reached a dataset of this file through another file which
+    /// was not a member is run again with it, since only a read's mappings
+    /// in other files say which those are.
     pub(crate) fn read_live<R, E: From<crate::io::IoError>>(
         &self,
         index: usize,
-        read: impl FnOnce(&Hdf5Reader, &str) -> Result<R, E>,
+        mut read: impl FnMut(&Hdf5Reader, &str) -> Result<R, E>,
     ) -> Result<R, E> {
-        let members = self.live_read_members(index);
-        let cells: Vec<DatasetRef> = members.iter().map(|&i| self.ds(i)).collect();
-        let _ops: Vec<_> = cells.iter().map(|cell| cell.read_op()).collect();
+        let mut members = self.live_read_members([index]);
+        loop {
+            let cells: Vec<DatasetRef> = members.iter().map(|&i| self.ds(i)).collect();
+            let _ops: Vec<_> = cells.iter().map(|cell| cell.read_op()).collect();
 
-        let members: Vec<usize> = members
-            .into_iter()
-            .filter(|&i| !self.ds(i).lock().deleted)
-            .collect();
-        for &i in &members {
-            self.flush_append_buffer(i)?;
-            self.flush_dataset_synced(i, false)?;
-        }
-        let name = {
-            let ds = self.ds(index);
-            let m = ds.lock();
-            if m.deleted {
-                return Err(crate::io::IoError::NotFound(m.name.clone()).into());
+            let placed: Vec<usize> = members
+                .iter()
+                .copied()
+                .filter(|&i| !self.ds(i).lock().deleted)
+                .collect();
+            for &i in &placed {
+                self.flush_append_buffer(i)?;
+                self.flush_dataset_synced(i, false)?;
             }
-            m.name.clone()
-        };
+            let name = {
+                let ds = self.ds(index);
+                let m = ds.lock();
+                if m.deleted {
+                    return Err(crate::io::IoError::NotFound(m.name.clone()).into());
+                }
+                m.name.clone()
+            };
 
-        let mut live = self.live.lock();
-        let view = self.current_live_view(&mut live)?;
-        if let Err(e) = self.place_live_datasets(view, &members) {
+            let mut live = self.live.lock();
+            let view = self.current_live_view(&mut live)?;
+            if let Err(e) = self.place_live_datasets(view, &placed) {
+                *live = None;
+                return Err(e.into());
+            }
+            let result = {
+                let _heap = self.cwfs.lock();
+                read(&view.reader, &name)
+            };
+            let mut back: Vec<usize> = view
+                .reader
+                .take_reached_back()
+                .iter()
+                .filter_map(|n| self.dataset_index(n))
+                .collect();
+            back.sort_unstable();
+            back.dedup();
+            if back.iter().all(|j| members.binary_search(j).is_ok()) {
+                *self.ds(index).reached_back.lock() = back;
+                view.reader.release_closed_virtual_sources();
+                return result;
+            }
+            // Extents were resolved without them.
             *live = None;
-            return Err(e.into());
+            members = self.live_read_members(members.iter().copied().chain(back));
         }
-        let result = {
-            let _heap = self.cwfs.lock();
-            read(&view.reader, &name)
-        };
-        view.reader.release_closed_virtual_sources();
-        result
     }
 
     /// Closes the source files no open virtual dataset holds any more. A

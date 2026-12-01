@@ -109,6 +109,7 @@ impl fmt::Display for ViewRefusal {
 }
 
 /// The part of a dataset a view was asked for.
+#[derive(Clone, Copy)]
 pub(crate) enum ViewRange<'a> {
     /// Every element, in stored order.
     Whole,

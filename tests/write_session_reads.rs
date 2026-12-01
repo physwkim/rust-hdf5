@@ -438,6 +438,45 @@ fn a_virtual_read_sees_the_session_through_nested_sources() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+#[test]
+fn a_source_in_another_file_that_points_back_reads_the_session() {
+    let dir = tmp_dir("vds_back");
+    {
+        let other = H5File::create(dir.join("other.h5")).unwrap();
+        drop(
+            other
+                .new_dataset::<i32>()
+                .shape([4])
+                .virtual_mapping(Selection::All, "main.h5", "local", Selection::All)
+                .create("back")
+                .unwrap(),
+        );
+        other.close().unwrap();
+    }
+    let path = dir.join("main.h5");
+    let file = H5File::create(&path).unwrap();
+    let local = file
+        .new_dataset::<i32>()
+        .shape([4])
+        .chunk(&[2])
+        .create("local")
+        .unwrap();
+    local.write_raw(&seq(4, 10)).unwrap();
+    let v = file
+        .new_dataset::<i32>()
+        .shape([4])
+        .virtual_mapping(Selection::All, "other.h5", "back", Selection::All)
+        .create("v")
+        .unwrap();
+    assert_eq!(v.read_raw::<i32>().unwrap(), seq(4, 10));
+    local.write_slice(&[0], &[2], &[-1, -2]).unwrap();
+    assert_eq!(v.read_raw::<i32>().unwrap(), [-1, -2, 12, 13]);
+    drop((local, v));
+    file.close().unwrap();
+    assert_closed_reads(&path, &[("v", vec![-1, -2, 12, 13])]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[cfg(unix)]
 fn links_to_main(dir: &Path) -> Vec<String> {
     std::os::unix::fs::symlink("main.h5", dir.join("alias.h5")).unwrap();
