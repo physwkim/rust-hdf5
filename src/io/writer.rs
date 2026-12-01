@@ -11247,9 +11247,8 @@ impl Hdf5Writer {
     /// One link as a symbol table entry.
     ///
     /// The scratch pad caches the target group's B-tree and heap when the
-    /// target is a group this pass has already laid out — what
-    /// `H5G__link_to_ent` does, and what lets `H5G__stab_lookup` walk a path
-    /// without opening each header on the way. For anything else the pad stays
+    /// target is a group this pass has already laid out, as
+    /// `H5G__link_to_ent` does. For anything else the pad stays
     /// `H5G_NOTHING_CACHED`, the value libhdf5 itself writes whenever the
     /// target has no Symbol Table message to read.
     fn stab_link(

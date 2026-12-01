@@ -107,8 +107,7 @@ pub(crate) struct StabContents {
 /// A scratch pad's cached symbol table comes back attached to its link and
 /// goes back out unchanged by [`write_stab`], which is correct for a child the
 /// writer leaves alone. A caller that rewrites a child group's own storage owns
-/// updating that cache — a stale pair there sends `H5G__stab_lookup` at freed
-/// blocks.
+/// updating that cache, so it never disagrees with the group's header.
 pub(crate) fn read_stab(
     handle: &FileHandle,
     meta: &FileMeta,
@@ -675,9 +674,7 @@ mod tests {
         ));
     }
 
-    /// A child group's cached B-tree/heap pair rides through the rebuild — that
-    /// scratch pad is what lets `H5G__stab_lookup` skip reading the child's
-    /// header.
+    /// A child group's cached B-tree/heap pair rides through the rebuild.
     #[test]
     fn a_rebuilt_symbol_table_keeps_a_child_groups_cached_pair() {
         let s = Scratch::new("cached");

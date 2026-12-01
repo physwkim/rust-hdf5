@@ -620,18 +620,7 @@ impl<'a> CatalogWalk<'a> {
 
     /// Enumerate one group's children, choosing the storage from what this
     /// group's own header declares.
-    ///
-    /// `stab` is the symbol-table scratch-pad copy from the entry that named
-    /// this group (the superblock's root entry, or the parent's symbol-table
-    /// entry), which is the only source of those addresses when the header
-    /// itself did not decode. `header` is `None` in exactly that case.
-    fn group(
-        &mut self,
-        header: Option<&ObjectHeader>,
-        prefix: &str,
-        depth: usize,
-        stab: Option<(u64, u64)>,
-    ) -> IoResult<()> {
+    fn group(&mut self, header: &ObjectHeader, prefix: &str, depth: usize) -> IoResult<()> {
         if depth > Self::MAX_DEPTH {
             return Ok(());
         }
@@ -639,31 +628,25 @@ impl<'a> CatalogWalk<'a> {
         // failure against, and a link info message that does not decode hides
         // a whole group's dense storage. Either way the listing would come
         // back silently short, so both are errors.
-        match header.map(|h| LinkForm::of(h, self.ctx())).transpose()? {
-            Some(LinkForm::Dense(info)) => {
+        match LinkForm::of(header, self.ctx())? {
+            LinkForm::Dense(info) => {
                 let ctx = self.meta.ctx;
                 let links = Hdf5Reader::read_dense_links(self.handle, &ctx, &info)?;
                 return self.links(links, prefix, depth);
             }
-            Some(LinkForm::Compact(_)) => {
+            LinkForm::Compact(_) => {
                 let links = header
-                    .into_iter()
-                    .flat_map(|h| h.read_messages())
+                    .read_messages()
                     .filter(|m| m.msg_type == MSG_LINK)
                     .map(|m| Ok(LinkMessage::decode(&m.data, self.ctx())?.0))
                     .collect::<IoResult<Vec<_>>>()?;
                 return self.links(links, prefix, depth);
             }
-            Some(LinkForm::SymbolTable) | None => {}
+            LinkForm::SymbolTable => {}
         }
-        // Symbol-table storage: the scratch-pad copy wins when it is set,
-        // otherwise the addresses come from the group's own `stab` message.
-        let (btree_addr, heap_addr) = match stab {
-            Some(pair) if pair.0 != UNDEF_ADDR && pair.1 != UNDEF_ADDR => pair,
-            _ => header.map_or((UNDEF_ADDR, UNDEF_ADDR), |h| {
-                Hdf5Reader::stab_from_header(h, self.ctx())
-            }),
-        };
+        // The pair a parent's entry caches for this group is never read, as
+        // `H5G__stab_lookup_cb` never reads it.
+        let (btree_addr, heap_addr) = Hdf5Reader::stab_from_header(header, self.ctx());
         if btree_addr != UNDEF_ADDR && heap_addr != UNDEF_ADDR {
             self.btree(btree_addr, heap_addr, prefix, depth)?;
         }
@@ -682,7 +665,7 @@ impl<'a> CatalogWalk<'a> {
             let LinkTarget::Hard { address } = &link.target else {
                 continue;
             };
-            self.child(full_name, *address, depth, None)?;
+            self.child(full_name, *address, depth)?;
         }
         Ok(())
     }
@@ -746,12 +729,7 @@ impl<'a> CatalogWalk<'a> {
                 self.catalog
                     .links
                     .insert(full_name.clone(), LinkClass::Hard);
-                self.child(
-                    full_name,
-                    entry.obj_header_addr,
-                    depth,
-                    entry.cached_symbol_table(),
-                )?;
+                self.child(full_name, entry.obj_header_addr, depth)?;
             }
         }
 
@@ -762,13 +740,7 @@ impl<'a> CatalogWalk<'a> {
     ///
     /// Both storages end here, so a child is classified, catalogued and
     /// cycle-guarded the same way whichever way its name was found.
-    fn child(
-        &mut self,
-        full_name: String,
-        addr: u64,
-        depth: usize,
-        stab: Option<(u64, u64)>,
-    ) -> IoResult<()> {
+    fn child(&mut self, full_name: String, addr: u64, depth: usize) -> IoResult<()> {
         // The entry names an object, so the object is in the listing whatever
         // comes of reading it: a header that does not decode (a stale link
         // left by a deletion, say) is reported against this name, never
@@ -827,7 +799,7 @@ impl<'a> CatalogWalk<'a> {
         // not it descends any further.
         self.catalog.group_link_storage.insert(
             full_name.clone(),
-            describe_link_storage(Some(&header), &self.meta.ctx, stab),
+            describe_link_storage(&header, &self.meta.ctx),
         );
 
         // Descend at most once per object header (cycle guard); a second path
@@ -838,7 +810,7 @@ impl<'a> CatalogWalk<'a> {
             return Ok(());
         }
         self.visited.insert(addr, full_name.clone());
-        self.group(Some(&header), &full_name, depth + 1, stab)
+        self.group(&header, &full_name, depth + 1)
     }
 }
 
@@ -914,39 +886,25 @@ impl LinkForm {
 /// A group's own link storage kind and link creation-order policy — h5py's
 /// `link_storage_str` and `get_link_creation_order()`, computed together
 /// because both read the same `Link Info` message.
-///
-/// `stab` is the symbol-table scratch-pad copy from the entry that named
-/// this group, exactly as [`CatalogWalk::group`] takes it; `header` is
-/// `None` only when the object header itself did not decode.
 fn describe_link_storage(
-    header: Option<&ObjectHeader>,
+    header: &ObjectHeader,
     ctx: &FormatContext,
-    stab: Option<(u64, u64)>,
 ) -> (LinkStorage, CreationOrder) {
-    match header.map(|h| LinkForm::of(h, ctx)) {
-        Some(Ok(LinkForm::Dense(info))) => return (LinkStorage::Dense, info.creation_order()),
-        Some(Ok(LinkForm::Compact(info))) => return (LinkStorage::Compact, info.creation_order()),
-        Some(Err(_)) => return (LinkStorage::Compact, CreationOrder::Untracked),
-        Some(Ok(LinkForm::SymbolTable)) | None => {}
+    match LinkForm::of(header, ctx) {
+        Ok(LinkForm::Dense(info)) => return (LinkStorage::Dense, info.creation_order()),
+        Ok(LinkForm::Compact(info)) => return (LinkStorage::Compact, info.creation_order()),
+        Err(_) => return (LinkStorage::Compact, CreationOrder::Untracked),
+        Ok(LinkForm::SymbolTable) => {}
     }
-    // No link info message in the header (or no header to check at all):
-    // symbol-table format when the scratch-pad or the header's own `Symbol
-    // Table` message resolves an address pair. Creation order is always
-    // untracked here — the pre-1.8 format predates the feature, and 1.8+
-    // never tracks creation order without also converting to link storage.
-    let (btree_addr, heap_addr) = match stab {
-        Some(pair) if pair.0 != UNDEF_ADDR && pair.1 != UNDEF_ADDR => pair,
-        _ => header.map_or((UNDEF_ADDR, UNDEF_ADDR), |h| {
-            Hdf5Reader::stab_from_header(h, ctx)
-        }),
-    };
+    // Creation order is always untracked here — the pre-1.8 format predates
+    // the feature, and 1.8+ never tracks creation order without also
+    // converting to link storage.
+    let (btree_addr, heap_addr) = Hdf5Reader::stab_from_header(header, ctx);
     let storage = if btree_addr != UNDEF_ADDR && heap_addr != UNDEF_ADDR {
         LinkStorage::SymbolTable
     } else {
-        // Neither link-message nor symbol-table storage is declared — an
-        // object header this crate could not fully account for. Nothing in
-        // the 92-case oracle suite reaches this path; it exists so an
-        // unreadable root group still answers rather than panicking.
+        // A root header with neither message; a child with neither is not
+        // classified a group.
         LinkStorage::Compact
     };
     (storage, CreationOrder::Untracked)
@@ -4092,9 +4050,8 @@ impl Hdf5Reader {
         let catalog = Self::build_catalog(
             &handle,
             &meta,
-            Some(&root_header),
+            &root_header,
             sb.root_group_object_header_address,
-            None,
         )?;
 
         // Collect root group attributes
@@ -4105,9 +4062,7 @@ impl Hdf5Reader {
             root_format,
             sb.root_group_object_header_address,
         );
-        // A v2/v3 root group is always addressed directly by the superblock,
-        // never through a symbol-table scratch-pad.
-        let root_link_storage = describe_link_storage(Some(&root_header), &ctx, None);
+        let root_link_storage = describe_link_storage(&root_header, &ctx);
 
         Ok(Self {
             handle,
@@ -4167,35 +4122,16 @@ impl Hdf5Reader {
             false,
         )?;
 
-        let ste = &sb.root_symbol_table_entry;
-        let root_obj_addr = ste.obj_header_addr;
-        let ste_stab = ste.cached_symbol_table();
-
-        // Read the root group's object header (following continuations).
-        let root_read = Self::read_object_header_full(&handle, &meta, root_obj_addr).ok();
-        let root_hdr = root_read.as_ref().map(|(h, _)| h);
-
-        // Collect the root group's own attributes.
-        let root_attributes = match root_read {
-            Some((ref h, format)) => {
-                collect_object_attributes(&handle, &meta, h, format, root_obj_addr)
-            }
-            None => ObjectAttributes::default(),
-        };
-        // The root group's own link storage and link creation-order, from
-        // the same header-first/scratch-pad-fallback rule the walk below
-        // uses to choose how to enumerate it.
-        let root_link_storage = describe_link_storage(root_hdr, &ctx, ste_stab);
-
-        // A v0/v1-superblock file whose root group has migrated to link
-        // storage (more than ~8 objects, or one link the old format cannot
-        // express) carries `Link` / `Link Info` messages in its object
-        // header, and the superblock symbol-table scratch-pad is then stale.
-        // The walk picks the storage from the header for that reason, taking
-        // the scratch-pad only as the symbol-table addresses — and only for a
-        // symbol-table root group (`H5G_CACHED_STAB`), which is the one cache
-        // type those two addresses mean anything for.
-        let catalog = Self::build_catalog(&handle, &meta, root_hdr, root_obj_addr, ste_stab)?;
+        // The root entry's cached symbol table is never read: `H5G_mkroot`
+        // drops it when the header has no `Symbol Table` message, and the
+        // links are read from that message alone.
+        let root_obj_addr = sb.root_symbol_table_entry.obj_header_addr;
+        let (root_header, root_format) =
+            Self::read_object_header_full(&handle, &meta, root_obj_addr)?;
+        let root_attributes =
+            collect_object_attributes(&handle, &meta, &root_header, root_format, root_obj_addr);
+        let root_link_storage = describe_link_storage(&root_header, &ctx);
+        let catalog = Self::build_catalog(&handle, &meta, &root_header, root_obj_addr)?;
 
         Ok(Self {
             handle,
@@ -4371,19 +4307,14 @@ impl Hdf5Reader {
     }
 
     /// Build the file catalog for a whole file, starting at its root group.
-    ///
-    /// `root_header` is `None` only when the root object header did not
-    /// decode; `root_stab` then carries the superblock symbol-table entry's
-    /// cached B-tree and local heap, which is enough to list a legacy file.
     fn build_catalog(
         handle: &FileHandle,
         meta: &FileMeta,
-        root_header: Option<&ObjectHeader>,
+        root_header: &ObjectHeader,
         root_addr: u64,
-        root_stab: Option<(u64, u64)>,
     ) -> IoResult<Catalog> {
         let mut walk = CatalogWalk::new(handle, meta, root_addr);
-        walk.group(root_header, "", 0, root_stab)?;
+        walk.group(root_header, "", 0)?;
         Ok(walk.finish())
     }
 
@@ -7082,15 +7013,10 @@ impl Hdf5Reader {
         let catalog = Self::build_catalog(
             &self.handle,
             &meta,
-            Some(&root_header),
+            &root_header,
             sb.root_group_object_header_address,
-            None,
         )?;
-
-        // Root link storage from the freshly re-read header, the same way
-        // `open_v2v3` derives it at open time — SWMR refresh is v2/v3-only,
-        // so there is no symbol-table scratch-pad to fall back to here either.
-        let root_link_storage = describe_link_storage(Some(&root_header), &meta.ctx, None);
+        let root_link_storage = describe_link_storage(&root_header, &meta.ctx);
 
         self._eof = sb.end_of_file_address;
         self.meta = meta;
