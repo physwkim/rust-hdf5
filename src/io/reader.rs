@@ -53,7 +53,7 @@ use crate::format::superblock::{
     detect_superblock_version, SuperblockV0V1, SuperblockV2V3, SymbolTableCache,
 };
 use crate::format::symbol_table::SymbolTableNode;
-use crate::format::{BlockReader, FormatContext, ObjectFormat, UNDEF_ADDR};
+use crate::format::{BlockReader, FormatContext, ObjectFormat, WalkedBlocks, UNDEF_ADDR};
 
 use crate::format::selection::check_hyperslab;
 use crate::io::box_tree::{BoxEntry, BoxTree};
@@ -690,13 +690,12 @@ impl<'a> CatalogWalk<'a> {
             .read_at(heap_hdr.data_addr, heap_hdr.data_size as usize)?;
 
         // Collect all SNOD addresses by walking the B-tree.
-        let mut snod_tree_visited = std::collections::HashSet::new();
         let snod_addrs = Hdf5Reader::collect_snod_addresses(
             self.handle,
             self.meta,
             btree_addr,
             None,
-            &mut snod_tree_visited,
+            &mut WalkedBlocks::default(),
         )?;
 
         // A symbol-table node is a fixed-size record sized by `sym_leaf_k`,
@@ -4342,7 +4341,7 @@ impl Hdf5Reader {
         meta: &FileMeta,
         tree_addr: u64,
         expected: Option<u8>,
-        visited: &mut std::collections::HashSet<u64>,
+        walked: &mut WalkedBlocks,
     ) -> IoResult<Vec<u64>> {
         let sizeof_addr = meta.ctx.sizeof_addr as usize;
         let sizeof_size = meta.ctx.sizeof_size as usize;
@@ -4358,13 +4357,13 @@ impl Hdf5Reader {
             meta.btree.snode_max_entries(),
         )?;
         check_child_level(node.level, expected)?;
-        // A subtree two parents share is walked once.
-        if !visited.insert(tree_addr) {
-            return Ok(Vec::new());
-        }
+        walked.enter(tree_addr, "symbol table B-tree node")?;
 
         if node.level == 0 {
             // Leaf level: children are SNOD addresses
+            for &snod in &node.children {
+                walked.enter(snod, "symbol table node")?;
+            }
             Ok(node.children.clone())
         } else {
             // Internal level: children are sub-TREE addresses
@@ -4375,7 +4374,7 @@ impl Hdf5Reader {
                     meta,
                     child_addr,
                     Some(node.level - 1),
-                    visited,
+                    walked,
                 )?;
                 addrs.extend(child_addrs);
             }

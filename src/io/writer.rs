@@ -75,7 +75,7 @@ use crate::format::sohm_write::{
     build_shared_messages, NestedShare, SharedMessage, SohmIndexContent, SohmIndexSpec,
 };
 use crate::format::superblock::*;
-use crate::format::{FormatContext, LibverBound, ObjectFormat, UNDEF_ADDR};
+use crate::format::{FormatContext, LibverBound, ObjectFormat, WalkedBlocks, UNDEF_ADDR};
 
 use crate::format::selection::check_hyperslab;
 use crate::format::storage_kind::{AttributeStorage, LinkStorage};
@@ -147,6 +147,7 @@ struct Bt2Walk<'a> {
     geo: &'a crate::format::chunk_index::btree_v2::Bt2Geometry,
     records: Vec<u8>,
     nodes: Vec<crate::format::chunk_index::btree_v2::Bt2NodeBlock>,
+    walked: WalkedBlocks,
 }
 
 impl<'a> Bt2Walk<'a> {
@@ -165,6 +166,7 @@ impl<'a> Bt2Walk<'a> {
             geo,
             records: Vec::new(),
             nodes: Vec::new(),
+            walked: WalkedBlocks::default(),
         }
     }
 
@@ -185,6 +187,7 @@ impl<'a> Bt2Walk<'a> {
     fn descend(&mut self, addr: u64, depth: u16, nrec: u16) -> IoResult<()> {
         use crate::format::chunk_index::btree_v2::{Bt2InternalNode, Bt2LeafNode, Bt2NodeBlock};
 
+        self.walked.enter(addr, "v2 B-tree node")?;
         let buf = self.handle.read_at_most(addr, self.node_size as usize)?;
         if depth == 0 {
             let leaf = Bt2LeafNode::decode(&buf, nrec, self.record_size)?;
@@ -251,6 +254,7 @@ struct BtreeV1Walk<'a> {
     file_size: u64,
     records: Vec<BtreeV1ChunkRecord>,
     node_addrs: Vec<u64>,
+    walked: WalkedBlocks,
 }
 
 impl<'a> BtreeV1Walk<'a> {
@@ -269,6 +273,7 @@ impl<'a> BtreeV1Walk<'a> {
             file_size,
             records: Vec::new(),
             node_addrs: Vec::new(),
+            walked: WalkedBlocks::default(),
         }
     }
 
@@ -291,6 +296,7 @@ impl<'a> BtreeV1Walk<'a> {
         let buf = self.handle.read_at_most(addr, node_size)?;
         let node = ChunkBTreeV1Node::decode(&buf, sa, rank, self.config.chunk_max_entries())?;
         check_child_level(node.level, expected)?;
+        self.walked.enter(addr, "chunk B-tree node")?;
         self.node_addrs.push(addr);
 
         if node.level == 0 {

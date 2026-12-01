@@ -24,7 +24,9 @@ use crate::format::checksum::checksum_metadata;
 use crate::format::messages::filter::{
     apply_filters_masked, reverse_filters_masked_bounded, FilterPipeline,
 };
-use crate::format::{BlockReader, FormatContext, FormatError, FormatResult, UNDEF_ADDR};
+use crate::format::{
+    BlockReader, FormatContext, FormatError, FormatResult, WalkedBlocks, UNDEF_ADDR,
+};
 
 /// Fractal heap header signature.
 pub const FRHP_SIGNATURE: [u8; 4] = *b"FRHP";
@@ -716,6 +718,7 @@ fn walk_doubling_table<R: BlockReader>(
         reader,
         walk: HeapWalk::default(),
         budget: MAX_BLOCKS,
+        walked: WalkedBlocks::default(),
     };
 
     if header.curr_root_rows == 0 {
@@ -744,6 +747,7 @@ struct DoublingTableWalker<'a, R: BlockReader> {
     reader: &'a mut R,
     walk: HeapWalk,
     budget: usize,
+    walked: WalkedBlocks,
 }
 
 /// Walk a fractal heap and return the raw payload bytes of every managed
@@ -1067,6 +1071,7 @@ impl<R: BlockReader> DoublingTableWalker<'_, R> {
         if addr == u64::MAX || nrows == 0 {
             return Ok(());
         }
+        self.walked.enter(addr, "fractal heap indirect block")?;
         if self.budget == 0 {
             return Err(FormatError::InvalidData(
                 "fractal heap block budget exhausted".into(),
@@ -1202,6 +1207,7 @@ impl<R: BlockReader> DoublingTableWalker<'_, R> {
         if addr == UNDEF_ADDR || size == 0 {
             return Ok(());
         }
+        self.walked.enter(addr, "fractal heap direct block")?;
         if self.budget == 0 {
             return Err(FormatError::InvalidData(
                 "fractal heap block budget exhausted".into(),

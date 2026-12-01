@@ -26,7 +26,7 @@ use crate::format::local_heap::{
 };
 use crate::format::superblock::{SymbolTableCache, SymbolTableEntry};
 use crate::format::symbol_table::SymbolTableNode;
-use crate::format::{FormatContext, FormatError, UNDEF_ADDR};
+use crate::format::{FormatContext, FormatError, WalkedBlocks, UNDEF_ADDR};
 use crate::io::allocator::FileAllocator;
 use crate::io::file_handle::FileHandle;
 use crate::io::{FileMeta, IoError, IoResult};
@@ -128,14 +128,14 @@ pub(crate) fn read_stab(
         .push((heap_hdr.data_addr, heap_hdr.data_size));
 
     let snod_size = meta.btree.symbol_table_node_size(sa, ss);
-    let mut visited = std::collections::HashSet::new();
+    let mut walked = WalkedBlocks::default();
     let mut snod_addrs = Vec::new();
     collect_snods(
         handle,
         meta,
         stab.btree_addr,
         None,
-        &mut visited,
+        &mut walked,
         &mut snod_addrs,
         &mut out.extents,
     )?;
@@ -183,7 +183,7 @@ fn collect_snods(
     meta: &FileMeta,
     tree_addr: u64,
     expected: Option<u8>,
-    visited: &mut std::collections::HashSet<u64>,
+    walked: &mut WalkedBlocks,
     out: &mut Vec<u64>,
     extents: &mut StabExtents,
 ) -> IoResult<()> {
@@ -193,12 +193,12 @@ fn collect_snods(
     let buf = handle.read_at_most(tree_addr, node_size)?;
     let node = BTreeV1Node::decode(&buf, sa, ss, meta.btree.snode_max_entries())?;
     check_child_level(node.level, expected)?;
-    // A subtree two parents share is walked once.
-    if !visited.insert(tree_addr) {
-        return Ok(());
-    }
+    walked.enter(tree_addr, "symbol table B-tree node")?;
     extents.blocks.push((tree_addr, node_size as u64));
     if node.level == 0 {
+        for &snod in &node.children {
+            walked.enter(snod, "symbol table node")?;
+        }
         out.extend_from_slice(&node.children);
         return Ok(());
     }
@@ -208,7 +208,7 @@ fn collect_snods(
             meta,
             child,
             Some(node.level - 1),
-            visited,
+            walked,
             out,
             extents,
         )?;

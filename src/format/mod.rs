@@ -269,3 +269,21 @@ impl std::fmt::Display for FormatError {
 impl std::error::Error for FormatError {}
 
 pub type FormatResult<T> = Result<T, FormatError>;
+
+/// The blocks one full walk of an on-disk tree has entered. A block reached
+/// twice is a corrupt file: walked again, it lists its records twice and hands
+/// a rewrite one block for two nodes.
+#[derive(Default)]
+pub(crate) struct WalkedBlocks(std::collections::HashSet<u64>);
+
+impl WalkedBlocks {
+    pub(crate) fn enter(&mut self, addr: u64, what: &str) -> FormatResult<()> {
+        if self.0.insert(addr) {
+            Ok(())
+        } else {
+            Err(FormatError::InvalidData(format!(
+                "{what} at {addr:#x} is reached twice in one walk"
+            )))
+        }
+    }
+}

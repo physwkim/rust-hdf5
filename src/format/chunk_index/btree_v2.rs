@@ -14,7 +14,9 @@
 
 use crate::format::bytes::{read_le_addr as read_addr, read_le_uint as read_size};
 use crate::format::checksum::checksum_metadata;
-use crate::format::{BlockReader, FormatContext, FormatError, FormatResult, UNDEF_ADDR};
+use crate::format::{
+    BlockReader, FormatContext, FormatError, FormatResult, WalkedBlocks, UNDEF_ADDR,
+};
 
 /// Signature for the B-tree v2 header.
 pub const BTHD_SIGNATURE: [u8; 4] = *b"BTHD";
@@ -741,6 +743,7 @@ pub fn walk_btree_v2<R: BlockReader>(
         record_size: header.record_size,
         node_size: header.node_size,
         out: Bt2Walk::default(),
+        walked: WalkedBlocks::default(),
     };
     collector.collect(
         header.root_node_addr,
@@ -761,10 +764,12 @@ struct Bt2Collector<'a, R: BlockReader> {
     record_size: u16,
     node_size: u32,
     out: Bt2Walk,
+    walked: WalkedBlocks,
 }
 
 impl<R: BlockReader> Bt2Collector<'_, R> {
     fn collect(&mut self, addr: u64, depth: u16, nrec: u16) -> FormatResult<()> {
+        self.walked.enter(addr, "v2 B-tree node")?;
         self.out.node_addrs.push(addr);
         let buf = self.reader.read_block(addr, self.node_size as usize)?;
         if depth == 0 {

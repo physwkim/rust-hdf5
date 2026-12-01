@@ -2,7 +2,8 @@
 //! (`H5B_find_helper`, `H5B__iterate_helper`, H5B.c). Every walk of a chunk
 //! index or a symbol table checks it, so a corrupt level byte or a node that
 //! points back at an ancestor fails the walk instead of being read through
-//! or silently cut short.
+//! or silently cut short. A walk of the whole tree also refuses a node two
+//! entries share, the one corruption no level byte shows.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -87,6 +88,24 @@ fn cycle_group_root(path: &Path) {
     });
 }
 
+/// Point child 1 of the node at `node` at child 0's block. `key` is the
+/// node's key size: children sit between keys after the 24-byte header.
+fn share_first_child(bytes: &mut [u8], node: usize, key: usize) -> u64 {
+    let child = |i: usize| node + 24 + key + i * (key + 8);
+    let first = u64::from_le_bytes(bytes[child(0)..child(0) + 8].try_into().unwrap());
+    bytes[child(1)..child(1) + 8].copy_from_slice(&first.to_le_bytes());
+    first
+}
+
+/// A rank-1 chunk key: size, filter mask, and two 8-byte offsets.
+const CHUNK_KEY: usize = 4 + 4 + 2 * 8;
+const GROUP_KEY: usize = 8;
+
+fn assert_reached_twice(err: impl std::fmt::Display) {
+    let text = err.to_string();
+    assert!(text.contains("reached twice"), "{text}");
+}
+
 fn assert_level_error(err: impl std::fmt::Display) {
     let text = err.to_string();
     assert!(text.contains("level"), "{text}");
@@ -144,5 +163,65 @@ fn a_group_reopened_for_writing_refuses_a_node_that_points_at_itself() {
         .and_then(|f| f.root_group().group("g")?.link_names())
         .unwrap_err();
     assert_level_error(err);
+    cleanup(&path);
+}
+
+#[test]
+fn a_chunk_index_reopened_for_writing_refuses_a_node_two_parents_share() {
+    let path = two_level_trees("chunk_shared");
+    let mut held = 0;
+    patch(&path, |b| {
+        let r = root(b, CHUNK_NODE);
+        let leaf = share_first_child(b, r, CHUNK_KEY) as usize;
+        held = u16::from_le_bytes([b[leaf + 6], b[leaf + 7]]) as usize;
+    });
+    // A read follows one path to each chunk, as `H5B_find` does: the chunks
+    // only the replaced child led to read as fill.
+    let file = H5File::open(&path).unwrap();
+    let values = file.dataset("d").unwrap().read_raw::<i8>().unwrap();
+    assert_eq!(values[..held], (0..held as i8).collect::<Vec<_>>());
+    assert_eq!(values[held], 0);
+    drop(file);
+    let err = H5File::open_rw(&path)
+        .and_then(|f| f.dataset_writer("d").map(|_| ()))
+        .unwrap_err();
+    assert_reached_twice(err);
+    cleanup(&path);
+}
+
+#[test]
+fn a_group_listing_refuses_a_subtree_two_parents_share() {
+    let path = two_level_trees("group_shared");
+    patch(&path, |b| {
+        let r = root(b, GROUP_NODE);
+        share_first_child(b, r, GROUP_KEY);
+    });
+    let err = H5File::open(&path)
+        .and_then(|f| f.root_group().group("g")?.link_names())
+        .unwrap_err();
+    assert_reached_twice(err);
+    let err = H5File::open_rw(&path)
+        .and_then(|f| f.root_group().group("g")?.link_names())
+        .unwrap_err();
+    assert_reached_twice(err);
+    cleanup(&path);
+}
+
+#[test]
+fn a_group_listing_refuses_a_symbol_table_node_two_entries_share() {
+    let path = two_level_trees("snod_shared");
+    patch(&path, |b| {
+        let r = root(b, GROUP_NODE);
+        let leaf = u64::from_le_bytes(b[r + 32..r + 40].try_into().unwrap()) as usize;
+        share_first_child(b, leaf, GROUP_KEY);
+    });
+    let err = H5File::open(&path)
+        .and_then(|f| f.root_group().group("g")?.link_names())
+        .unwrap_err();
+    assert_reached_twice(err);
+    let err = H5File::open_rw(&path)
+        .and_then(|f| f.root_group().group("g")?.link_names())
+        .unwrap_err();
+    assert_reached_twice(err);
     cleanup(&path);
 }
