@@ -4760,6 +4760,17 @@ pub struct Hdf5Writer {
     /// that leaves without reaching the allocator is a leaked heap, and one
     /// that reaches it twice hands the same blocks to two objects.
     superseded_dense: Slot<Option<Box<SupersededDense>>>,
+    /// Groups whose links stay dense at a count that alone would not put them
+    /// there: libhdf5 moves dense links back into the header only when a
+    /// delete leaves fewer than `min_dense` (`H5G__obj_remove_update_linfo`).
+    /// Set from the reopened headers, then only by [`unlink`](Self::unlink).
+    dense_kept_links: Slot<HashSet<LinkScope>>,
+    /// The group the last delete was in, counted; see [`LinkTally`].
+    delete_tally: Lock<Option<LinkTally>>,
+    /// Objects whose attributes a reopen found dense. libhdf5 moves them back
+    /// only when a delete leaves fewer than `min_dense`
+    /// (`H5O__attr_remove_update`), and this writer deletes no attribute.
+    dense_kept_attrs: HashSet<AttrScope>,
     /// The creation-order policy in force: whether an object created from
     /// now on records creation order for its links and its attributes. The
     /// h5py `track_order` analogue; see
@@ -5603,6 +5614,17 @@ struct SupersededDense {
     links: HashMap<LinkScope, LinkInfoMessage>,
 }
 
+/// A group's links as a delete needs them, kept for the next delete while
+/// the writer's epoch stays where this one left it, so a run of deletes in
+/// one group counts the group once rather than once per delete.
+struct LinkTally {
+    scope: LinkScope,
+    epoch: u64,
+    count: usize,
+    /// The names of the links too large for a header message.
+    oversized: Vec<String>,
+}
+
 /// Which object's attribute list a prepared dense layout belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum AttrScope {
@@ -5797,6 +5819,9 @@ impl Hdf5Writer {
             swmr_published_attrs: Slot::new(HashMap::new(), &epoch),
             dense_links: Slot::new(HashMap::new(), &epoch),
             superseded_dense: Slot::new(None, &epoch),
+            dense_kept_links: Slot::new(HashSet::new(), &epoch),
+            delete_tally: Lock::new(None),
+            dense_kept_attrs: HashSet::new(),
             track_order: TrackOrder::uniform(track_order),
             track_times,
             root_track_order: TrackOrder::uniform(track_order),
@@ -7389,6 +7414,8 @@ impl Hdf5Writer {
                 .links
                 .extend(dense.links.map(|l| (LinkScope::Group(gidx), l)));
         }
+        let dense_kept_links: HashSet<LinkScope> = superseded.links.keys().copied().collect();
+        let dense_kept_attrs: HashSet<AttrScope> = superseded.attrs.keys().copied().collect();
         let superseded = (!superseded.attrs.is_empty() || !superseded.links.is_empty())
             .then(|| Box::new(superseded));
 
@@ -7484,6 +7511,9 @@ impl Hdf5Writer {
             swmr_published_attrs: Slot::new(HashMap::new(), &epoch),
             dense_links: Slot::new(HashMap::new(), &epoch),
             superseded_dense: Slot::new(superseded, &epoch),
+            dense_kept_links: Slot::new(dense_kept_links, &epoch),
+            delete_tally: Lock::new(None),
+            dense_kept_attrs,
             track_order: root_track_order,
             // Not recovered from the file the way the creation-order policy
             // is: a version-1 header leaves no trace of whether the object was
@@ -7920,11 +7950,9 @@ impl Hdf5Writer {
         self.resolve_path(name)?;
         let name = self.resolve_parent(name)?;
         match self.held_at(&name) {
-            Some(Held::Dataset(idx)) => self.unlink_dataset(idx, &name),
             // A user hard link's path unlinks just that link.
-            Some(Held::HardLink(slot, HardLinkTarget::Dataset(_))) => {
-                self.hard_links.lock().remove(slot);
-                Ok(())
+            Some(held @ (Held::Dataset(_) | Held::HardLink(_, HardLinkTarget::Dataset(_)))) => {
+                self.unlink(&name, held)
             }
             _ => Err(crate::io::IoError::NotFound(name)),
         }
@@ -7951,21 +7979,78 @@ impl Hdf5Writer {
         let _create = self.create_lock.lock();
         let name = self.resolve_parent(name)?;
         match self.held_at(&name) {
-            Some(Held::Dataset(idx)) => self.unlink_dataset(idx, &name),
-            Some(Held::Group(gidx)) => self.unlink_group(gidx, &format!("/{name}")),
-            Some(Held::Datatype(i, at)) => {
+            Some(held) => self.unlink(&name, held),
+            None => Err(crate::io::IoError::NotFound(name)),
+        }
+    }
+
+    /// Remove the link `held` at `name`, the step every delete ends in, and
+    /// settle its group's storage: libhdf5 keeps dense links dense until a
+    /// delete leaves fewer than `min_dense` or none, so what the set is
+    /// after this delete depends on what it was before it.
+    fn unlink(&self, name: &str, held: Held) -> IoResult<()> {
+        let (parent, leaf) = self.split_parent(name)?;
+        let (scope, order) = match parent {
+            None => (LinkScope::Root, self.root_track_order.links),
+            Some(gi) => (LinkScope::Group(gi), self.grp(gi).lock().track_order.links),
+        };
+        let epoch = self.epoch.get();
+        let cached = self.delete_tally.lock().take();
+        let mut tally = match cached {
+            Some(t) if t.scope == scope && t.epoch == epoch => t,
+            _ => {
+                let links = self.group_links(scope, order);
+                LinkTally {
+                    scope,
+                    epoch,
+                    count: links.len(),
+                    oversized: links
+                        .into_iter()
+                        .filter(|l| l.encoded.len() > MAX_MESSAGE_SIZE)
+                        .map(|l| l.link.name)
+                        .collect(),
+                }
+            }
+        };
+        let dense = self.links_dense(scope, tally.count, !tally.oversized.is_empty());
+        self.remove_held(name, held)?;
+        // A delete takes exactly the one link out of its group: a surviving
+        // hard link to the object takes its place in its own group.
+        tally.count -= 1;
+        tally.oversized.retain(|n| *n != leaf);
+        debug_assert_eq!(tally.count, self.group_links(scope, order).len());
+        let (_, min_dense) = self.group_info(scope).phase_change();
+        let keep = dense && tally.count > 0 && tally.count >= usize::from(min_dense);
+        {
+            let mut kept = self.dense_kept_links.lock();
+            if keep {
+                kept.insert(scope);
+            } else {
+                kept.remove(&scope);
+            }
+        }
+        tally.epoch = self.epoch.get();
+        *self.delete_tally.lock() = Some(tally);
+        Ok(())
+    }
+
+    fn remove_held(&self, name: &str, held: Held) -> IoResult<()> {
+        match held {
+            Held::Dataset(idx) => self.unlink_dataset(idx, name),
+            Held::Group(gidx) => self.unlink_group(gidx, &format!("/{name}")),
+            Held::Datatype(i, at) => {
                 self.committed_datatypes.lock()[i].links.remove(at);
                 Ok(())
             }
-            Some(Held::HardLink(slot, _)) => {
+            Held::HardLink(slot, _) => {
                 self.hard_links.lock().remove(slot);
                 Ok(())
             }
-            Some(Held::SymbolicLink(slot)) => {
+            Held::SymbolicLink(slot) => {
                 self.symbolic_links.lock().remove(slot);
                 Ok(())
             }
-            Some(Held::PreservedLink(slot)) => {
+            Held::PreservedLink(slot) => {
                 let link = self.preserved_links.lock().get(slot).cloned();
                 let refused = link.and_then(|l| match l.class {
                     LinkClass::Hard if l.kind != PreservedKind::Root => Some(
@@ -7986,7 +8071,6 @@ impl Hdf5Writer {
                 self.preserved_links.lock().remove(slot);
                 Ok(())
             }
-            None => Err(crate::io::IoError::NotFound(name)),
         }
     }
 
@@ -8040,12 +8124,10 @@ impl Hdf5Writer {
         self.resolve_path(name)?;
         let name = self.resolve_parent(name)?;
         match self.held_at(&name) {
-            Some(Held::Group(gidx)) => self.unlink_group(gidx, &format!("/{name}")),
             // Same `H5Ldelete` rule as `delete_dataset`: a path naming a
             // user hard link to a group unlinks just that link.
-            Some(Held::HardLink(slot, HardLinkTarget::Group(_))) => {
-                self.hard_links.lock().remove(slot);
-                Ok(())
+            Some(held @ (Held::Group(_) | Held::HardLink(_, HardLinkTarget::Group(_)))) => {
+                self.unlink(&name, held)
             }
             _ => Err(crate::io::IoError::NotFound(format!("/{name}"))),
         }
@@ -10588,10 +10670,18 @@ impl Hdf5Writer {
     /// storage: dense storage would have to re-encode each link into the
     /// heap, which is exactly the byte fidelity preserving them is for.
     fn links_need_dense(&self, scope: LinkScope, links: &[GroupLink]) -> bool {
+        let oversized = links.iter().any(|l| l.encoded.len() > MAX_MESSAGE_SIZE);
+        !links.iter().any(|l| l.preserved) && self.links_dense(scope, links.len(), oversized)
+    }
+
+    /// Whether libhdf5 holds `count` links in `scope` dense: past
+    /// `max_compact`, with one too large for a header message, or kept dense
+    /// since a delete that left at least `min_dense`.
+    fn links_dense(&self, scope: LinkScope, count: usize, oversized: bool) -> bool {
         let (max_compact, _) = self.group_info(scope).phase_change();
-        !links.iter().any(|l| l.preserved)
-            && (links.len() > usize::from(max_compact)
-                || links.iter().any(|l| l.encoded.len() > MAX_MESSAGE_SIZE))
+        count > usize::from(max_compact)
+            || oversized
+            || self.dense_kept_links.lock().contains(&scope)
     }
 
     /// The Group Info message `scope`'s header carries.
@@ -11116,7 +11206,9 @@ impl Hdf5Writer {
             return false;
         }
         let phase = self.attr_phase_change.get(&scope);
-        attributes.len() > usize::from(phase.unwrap_or(&AttrPhaseChange::DEFAULT).max_compact)
+        self.dense_kept_attrs.contains(&scope)
+            || attributes.len()
+                > usize::from(phase.unwrap_or(&AttrPhaseChange::DEFAULT).max_compact)
             || attributes
                 .iter()
                 .any(|a| self.encode_attribute(a).len() > MAX_MESSAGE_SIZE)
@@ -20348,64 +20440,55 @@ mod tests {
     }
 
     /// The rewrite frees what it supersedes even when the replacement is not
-    /// dense at all. An attribute set that drops back under `max_compact`
-    /// goes into the object header, so nothing names the old heap any more —
-    /// and a free driven by "the new set needs dense storage" would never
-    /// reach this one.
+    /// dense at all. A reopened group that deletes leave below `min_dense`
+    /// goes back into the object header, so nothing names the old heap any
+    /// more — and a free driven by "the new set needs dense storage" would
+    /// never reach this one.
     #[test]
     fn a_rewrite_that_drops_out_of_dense_storage_still_frees_it() {
-        let path = temp_path("dense_attr_to_compact");
-        let numeric = |name: &str| {
-            AttributeMessage::scalar_numeric(
-                name,
-                DatatypeMessage::i32_type(),
-                7i32.to_le_bytes().to_vec(),
-            )
-        };
+        let path = temp_path("dense_links_to_compact");
 
         let writer = Hdf5Writer::create(&path).unwrap();
+        writer.create_group("/", "run").unwrap();
         for i in 0..12 {
-            writer
-                .add_root_attribute(numeric(&format!("a{i:02}")))
-                .unwrap();
+            writer.create_group("/run", &format!("g{i:02}")).unwrap();
         }
         writer.close().unwrap();
 
         let writer = Hdf5Writer::open_append(&path).unwrap();
-        let ainfo = writer
+        let gidx = (0..writer.group_count())
+            .find(|&g| writer.grp(g).lock().name == "/run")
+            .expect("the reopen registered the group");
+        let scope = LinkScope::Group(gidx);
+        let linfo = writer
             .superseded_dense
             .lock()
             .as_ref()
-            .and_then(|s| s.attrs.get(&AttrScope::Root).cloned())
-            .expect("the reopen recorded the root's dense attribute storage");
-        for i in 0..10 {
-            writer
-                .evict_attr(AttrTarget::Root, &format!("a{i:02}"))
-                .unwrap();
+            .and_then(|s| s.links.get(&scope).cloned())
+            .expect("the reopen recorded the group's dense link storage");
+        for i in 0..7 {
+            writer.delete_link(&format!("run/g{i:02}")).unwrap();
         }
-        assert!(!writer.attributes_need_dense(
-            AttrScope::Root,
-            &writer.root_attributes.lock(),
-            ObjectFormat::Modern
-        ));
+        let order = writer.grp(gidx).lock().track_order.links;
+        assert!(!writer.links_need_dense(scope, &writer.group_links(scope, order)));
 
-        writer.prepare_dense_attributes(&[]).unwrap();
+        writer.prepare_dense_links().unwrap();
         let freed = writer.allocator.free_blocks();
         let covers = |addr: u64| reclaimed(&writer, addr);
         let eof = writer.allocator.eof();
         assert!(
-            covers(ainfo.fractal_heap_address),
+            covers(linfo.fractal_heap_address),
             "heap header: {freed:?}, eof {eof}"
         );
         assert!(
-            covers(ainfo.name_btree_address),
+            covers(linfo.name_btree_address),
             "name index: {freed:?}, eof {eof}"
         );
         assert!(writer
             .superseded_dense
             .lock()
             .as_ref()
-            .is_none_or(|s| s.attrs.is_empty()));
+            .is_none_or(|s| s.links.is_empty()));
 
         writer.close().unwrap();
         std::fs::remove_file(&path).ok();

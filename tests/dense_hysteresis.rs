@@ -1,0 +1,239 @@
+//! libhdf5 moves a group's links, or an object's attributes, out of the
+//! header past `max_compact` but back only when a delete leaves fewer than
+//! `min_dense` (8 and 6 by default). Each case runs one sequence of creates
+//! and deletes here and in h5py, and h5py reports whether each file stores
+//! the set dense (`meta_size.*.heap_size`, nonzero only for a fractal heap).
+
+use rust_hdf5::H5File;
+
+const PINNED_PYTHON: &str = "/home/stevek/micromamba/envs/tomo/bin/python";
+
+fn python() -> Option<&'static str> {
+    static PY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    PY.get_or_init(|| {
+        let candidate = std::env::var("RUST_HDF5_TEST_PYTHON")
+            .or_else(|_| std::env::var("RUST_HDF5_ORACLE_PYTHON"))
+            .unwrap_or_else(|_| PINNED_PYTHON.to_string());
+        if std::path::Path::new(&candidate).exists() {
+            Some(candidate)
+        } else {
+            eprintln!("skipping h5py fixture test: {candidate} not present");
+            None
+        }
+    })
+    .as_deref()
+}
+
+fn tmp_dir(name: &str) -> std::path::PathBuf {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    let dir = std::env::temp_dir().join(format!(
+        "rust_hdf5_dense_hysteresis_{}_{}_{}",
+        name,
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+fn py(py: &str, body: &str) -> String {
+    let out = std::process::Command::new(py)
+        .arg("-c")
+        .arg(format!("import h5py, numpy as np\n{body}\n"))
+        .output()
+        .expect("failed to spawn python");
+    assert!(
+        out.status.success(),
+        "python step failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    String::from_utf8(out.stdout).unwrap().trim().to_string()
+}
+
+/// Whether `g`'s links and its attributes are dense in the file at `path`.
+fn dense(interp: &str, path: &std::path::Path) -> (bool, bool) {
+    let out = py(
+        interp,
+        &format!(
+            "with h5py.File(r'{}', 'r') as f:\n\
+             \x20   m = h5py.h5o.get_info(f['g'].id).meta_size\n\
+             \x20   print(int(m.obj.heap_size > 0), int(m.attr.heap_size > 0))",
+            path.display()
+        ),
+    );
+    let flags: Vec<bool> = out.split(' ').map(|v| v == "1").collect();
+    (flags[0], flags[1])
+}
+
+#[derive(Clone, Copy)]
+enum Op {
+    Add(usize),
+    Del(usize),
+}
+
+fn run_ops(file: &H5File, ops: &[Op]) {
+    for op in ops {
+        match *op {
+            Op::Add(i) => {
+                file.create_group(&format!("g/c{i}")).unwrap();
+            }
+            Op::Del(i) => file.delete_link(&format!("g/c{i}")).unwrap(),
+        }
+    }
+}
+
+fn py_ops(ops: &[Op]) -> String {
+    ops.iter()
+        .map(|op| match *op {
+            Op::Add(i) => format!("    f['g'].create_group('c{i}')\n"),
+            Op::Del(i) => format!("    del f['g']['c{i}']\n"),
+        })
+        .collect()
+}
+
+fn adds(r: std::ops::Range<usize>) -> Vec<Op> {
+    r.map(Op::Add).collect()
+}
+
+fn dels(r: std::ops::Range<usize>) -> Vec<Op> {
+    r.map(Op::Del).collect()
+}
+
+/// One case per boundary of the rule: a delete leaving `max_compact`, leaving
+/// exactly `min_dense`, leaving one fewer, leaving none, and a set that went
+/// back to compact before creates brought it back above `min_dense`.
+#[test]
+fn deleted_links_go_back_to_the_header_only_below_min_dense() {
+    let Some(interp) = python() else { return };
+    let cases: [(&str, Vec<Op>, bool); 5] = [
+        ("left_max_compact", [adds(0..9), dels(0..1)].concat(), true),
+        ("left_min_dense", [adds(0..9), dels(0..3)].concat(), true),
+        ("below_min_dense", [adds(0..9), dels(0..4)].concat(), false),
+        ("left_none", [adds(0..9), dels(0..9)].concat(), false),
+        (
+            "dip_then_rise",
+            [adds(0..9), dels(0..4), adds(9..11)].concat(),
+            false,
+        ),
+    ];
+    for (label, ops, expect) in cases {
+        let dir = tmp_dir(label);
+        let (ours, theirs) = (dir.join("ours.h5"), dir.join("theirs.h5"));
+        {
+            let file = H5File::create(&ours).unwrap();
+            file.create_group("g").unwrap();
+            run_ops(&file, &ops);
+            file.close().unwrap();
+        }
+        py(
+            interp,
+            &format!(
+                "with h5py.File(r'{}', 'w', libver='latest') as f:\n\
+                 \x20   f.create_group('g')\n{}",
+                theirs.display(),
+                py_ops(&ops)
+            ),
+        );
+        assert_eq!(dense(interp, &theirs).0, expect, "{label}: libhdf5");
+        assert_eq!(dense(interp, &ours).0, expect, "{label}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// A group h5py left dense at seven links keeps them dense through a create
+/// and through a delete to `min_dense`, and a delete below it moves them
+/// back, as libhdf5 does on the same file.
+#[test]
+fn a_reopened_dense_group_keeps_its_links_dense_down_to_min_dense() {
+    let Some(interp) = python() else { return };
+    let cases: [(&str, Vec<Op>, bool); 3] = [
+        ("create", adds(9..10), true),
+        ("to_min_dense", dels(2..3), true),
+        ("below_min_dense", dels(2..4), false),
+    ];
+    for (label, ops, expect) in cases {
+        let dir = tmp_dir(label);
+        let (ours, theirs) = (dir.join("ours.h5"), dir.join("theirs.h5"));
+        py(
+            interp,
+            &format!(
+                "with h5py.File(r'{}', 'w', libver='latest') as f:\n\
+                 \x20   g = f.create_group('g')\n\
+                 \x20   for i in range(9): g.create_group(f'c{{i}}')\n\
+                 \x20   for i in range(2): del g[f'c{{i}}']\n",
+                ours.display()
+            ),
+        );
+        assert!(dense(interp, &ours).0, "{label}: fixture");
+        std::fs::copy(&ours, &theirs).unwrap();
+        {
+            let file = H5File::open_rw(&ours).unwrap();
+            run_ops(&file, &ops);
+            file.close().unwrap();
+        }
+        py(
+            interp,
+            &format!(
+                "with h5py.File(r'{}', 'r+') as f:\n{}",
+                theirs.display(),
+                py_ops(&ops)
+            ),
+        );
+        assert_eq!(dense(interp, &theirs).0, expect, "{label}: libhdf5");
+        assert_eq!(dense(interp, &ours).0, expect, "{label}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// Attributes h5py left dense at seven stay dense when one is rewritten and
+/// one added, eight being still within `max_compact`.
+#[test]
+fn a_reopened_dense_attribute_set_stays_dense() {
+    let Some(interp) = python() else { return };
+    let dir = tmp_dir("attrs");
+    let (ours, theirs) = (dir.join("ours.h5"), dir.join("theirs.h5"));
+    py(
+        interp,
+        &format!(
+            "with h5py.File(r'{}', 'w', libver='latest') as f:\n\
+             \x20   g = f.create_group('g')\n\
+             \x20   for i in range(10): g.attrs[f'a{{i}}'] = np.int32(i)\n\
+             \x20   for i in range(3): del g.attrs[f'a{{i}}']\n",
+            ours.display()
+        ),
+    );
+    assert!(dense(interp, &ours).1, "fixture");
+    std::fs::copy(&ours, &theirs).unwrap();
+    {
+        let file = H5File::open_rw(&ours).unwrap();
+        let g = file.root_group().group("g").unwrap();
+        g.set_attr_string("a5", "five").unwrap();
+        g.set_attr_string("new", "y").unwrap();
+        file.close().unwrap();
+    }
+    py(
+        interp,
+        &format!(
+            "with h5py.File(r'{}', 'r+') as f:\n\
+             \x20   f['g'].attrs['a5'] = 'five'\n\
+             \x20   f['g'].attrs['new'] = 'y'\n",
+            theirs.display()
+        ),
+    );
+    assert!(dense(interp, &theirs).1, "libhdf5");
+    assert!(dense(interp, &ours).1);
+    let read = |p: &std::path::Path| {
+        py(
+            interp,
+            &format!(
+                "with h5py.File(r'{}', 'r') as f:\n\
+                 \x20   a = f['g'].attrs\n\
+                 \x20   print(sorted((k, str(a[k])) for k in a))",
+                p.display()
+            ),
+        )
+    };
+    assert_eq!(read(&ours), read(&theirs));
+    std::fs::remove_dir_all(&dir).ok();
+}
