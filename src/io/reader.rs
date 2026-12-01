@@ -9242,6 +9242,7 @@ mod tests {
 
         let attr = |padding: u8, data: &[u8]| AttributeMessage {
             name: "units".to_string(),
+            cset: 0,
             datatype: DatatypeMessage::FixedString {
                 size: data.len() as u32,
                 padding,

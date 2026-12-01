@@ -48,6 +48,9 @@ pub struct EncodedAttribute {
 pub struct AttributeMessage {
     /// Attribute name.
     pub name: String,
+    /// The `H5T_cset_t` of `name`: 0 ASCII, which libhdf5 and h5py give every
+    /// attribute they create, 1 UTF-8. `H5O__attr_decode` takes any value.
+    pub cset: u8,
     /// Datatype of the attribute value.
     pub datatype: DatatypeMessage,
     /// Dataspace (scalar or simple).
@@ -74,6 +77,7 @@ impl AttributeMessage {
 
         Self {
             name: name.to_string(),
+            cset: 0,
             datatype,
             dataspace,
             data,
@@ -84,6 +88,7 @@ impl AttributeMessage {
     pub fn scalar_numeric(name: &str, datatype: DatatypeMessage, data: Vec<u8>) -> Self {
         Self {
             name: name.to_string(),
+            cset: 0,
             datatype,
             dataspace: DataspaceMessage::scalar(),
             data,
@@ -111,6 +116,7 @@ impl AttributeMessage {
         );
         Self {
             name: name.to_string(),
+            cset: 0,
             datatype,
             dataspace: DataspaceMessage::simple(dims),
             data,
@@ -180,12 +186,14 @@ impl AttributeMessage {
         libver: LibverBound,
         format: crate::format::ObjectFormat,
     ) -> Vec<u8> {
-        if format.attribute_version() == 1 {
+        let version = self.version(format, false);
+        if version == 1 {
             return self.encode_v1(ctx, libver);
         }
         let encoded_dt = self.datatype.encode_at(ctx, libver);
         let encoded_ds = self.dataspace.encode_for(ctx, format);
-        self.encode_with_fields(0x00, &encoded_dt, &encoded_ds).body
+        self.encode_fields_at(version, 0x00, &encoded_dt, &encoded_ds)
+            .body
     }
 
     /// The version-3 body with its datatype and dataspace fields supplied.
@@ -207,7 +215,17 @@ impl AttributeMessage {
         self.encode_fields_at(ATTR_VERSION, flags, datatype, dataspace)
     }
 
-    /// `H5A__set_version` raises an attribute with a shared field to version 2.
+    /// `H5A__set_version`: a name that is not ASCII needs version 3 for its
+    /// character set, a shared field version 2 for its flag.
+    fn version(&self, format: crate::format::ObjectFormat, shared: bool) -> u8 {
+        let needed = match (self.cset, shared) {
+            (0, false) => 1,
+            (0, true) => 2,
+            _ => 3,
+        };
+        needed.max(format.attribute_version())
+    }
+
     pub(crate) fn encode_named_type(
         &self,
         ctx: &FormatContext,
@@ -215,7 +233,7 @@ impl AttributeMessage {
         pointer: &[u8],
     ) -> Vec<u8> {
         let dataspace = self.dataspace.encode_for(ctx, format);
-        let version = format.attribute_version().max(2);
+        let version = self.version(format, true);
         self.encode_fields_at(version, ATTR_FLAG_TYPE_SHARED, pointer, &dataspace)
             .body
     }
@@ -250,9 +268,9 @@ impl AttributeMessage {
         // Bytes 6-7: dataspace size (u16 LE)
         buf.extend_from_slice(&(dataspace.len() as u16).to_le_bytes());
 
-        // Byte 8: name character set encoding (1 = UTF-8)
+        // Byte 8: name character set encoding
         if version >= 3 {
-            buf.push(0x01);
+            buf.push(self.cset);
         }
 
         // Name (null-terminated)
@@ -285,6 +303,7 @@ impl AttributeMessage {
     pub fn decode(buf: &[u8], ctx: &FormatContext) -> FormatResult<(Self, usize)> {
         let AttributeHeader {
             name,
+            cset,
             datatype_size,
             dataspace_size,
             align,
@@ -347,6 +366,7 @@ impl AttributeMessage {
         Ok((
             Self {
                 name,
+                cset,
                 datatype,
                 dataspace,
                 data,
@@ -363,6 +383,7 @@ impl AttributeMessage {
 /// nameable — see [`AttributeEntry::parse`].
 struct AttributeHeader {
     name: String,
+    cset: u8,
     datatype_size: usize,
     dataspace_size: usize,
     /// Field alignment: 8 for version 1, 1 for versions 2 and 3.
@@ -435,6 +456,7 @@ impl AttributeHeader {
             pos + name_size
         };
         let name = String::from_utf8_lossy(&buf[pos..name_end]).to_string();
+        let cset = if version >= 3 { buf[8] } else { 0 };
         pos += name_size;
         // v1 alignment
         if align > 1 {
@@ -443,6 +465,7 @@ impl AttributeHeader {
 
         Ok(Self {
             name,
+            cset,
             datatype_size,
             dataspace_size,
             align,
@@ -775,6 +798,32 @@ mod tests {
         assert_eq!(consumed, buf.len());
         assert_eq!(back.name, "ra");
         assert_eq!(back.data, 42i64.to_le_bytes().to_vec());
+    }
+
+    /// The bytes libhdf5 1.14.6 wrote for a UTF-8 named scalar `i32` attribute
+    /// in a superblock-0 file: version 3 with the character set, around a
+    /// version-1 dataspace.
+    #[test]
+    fn a_utf8_name_keeps_version_3_in_a_legacy_header() {
+        let ctx = FormatContext::default_v3();
+        let attr = AttributeMessage {
+            cset: 1,
+            ..AttributeMessage::scalar_numeric("u", DatatypeMessage::i32_type(), vec![7, 0, 0, 0])
+        };
+        let buf = attr.encode_for(
+            &ctx,
+            LibverBound::Earliest,
+            crate::format::ObjectFormat::Legacy,
+        );
+        assert_eq!(
+            buf,
+            vec![
+                0x03, 0x00, 0x02, 0x00, 0x0c, 0x00, 0x08, 0x00, 0x01, 0x75, 0x00, 0x10, 0x08, 0x00,
+                0x00, 0x04, 0x00, 0x00, 0x00, 0x00, 0x00, 0x20, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00,
+                0x00, 0x00, 0x00, 0x07, 0x00, 0x00, 0x00,
+            ]
+        );
+        assert_eq!(AttributeMessage::decode(&buf, &ctx).unwrap().0, attr);
     }
 
     /// A name whose padded length differs from the datatype's, so a decoder

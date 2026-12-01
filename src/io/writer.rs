@@ -14320,6 +14320,7 @@ impl Hdf5Writer {
 
         let attr = AttributeMessage {
             name: DIMENSION_LIST.to_string(),
+            cset: 0,
             datatype: DatatypeMessage::VarLenSequence {
                 base: Box::new(DatatypeMessage::object_reference(&self.ctx)),
             },
@@ -15655,6 +15656,7 @@ impl Hdf5Writer {
         let data = encode_vlen_reference(seq_len, gcol_addr, obj_idx as u32, &self.ctx);
         Ok(AttributeMessage {
             name: name.to_string(),
+            cset: 0,
             datatype: DatatypeMessage::vlen_string_utf8(),
             dataspace: DataspaceMessage::scalar(),
             data,
@@ -15707,6 +15709,7 @@ impl Hdf5Writer {
         }
         Ok(AttributeMessage {
             name: name.to_string(),
+            cset: 0,
             datatype: DatatypeMessage::vlen_string_utf8(),
             dataspace,
             data,

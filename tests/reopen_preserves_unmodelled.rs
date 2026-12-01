@@ -1055,6 +1055,71 @@ fn a_reopened_committed_datatype_counts_the_attributes_built_on_it() {
     }
 }
 
+/// libhdf5 writes a UTF-8 attribute name at message version 3 even in an
+/// earliest-format file, since only version 3 has the character set byte, and
+/// every attribute it creates by default as ASCII.
+#[test]
+fn an_attribute_keeps_its_name_character_set_through_a_reopen() {
+    let Some(py) = python() else { return };
+    for libver in ["earliest", "latest"] {
+        let dir = tmp_dir(&format!("attr_cset_{libver}"));
+        let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
+        py_run(
+            py,
+            &orig,
+            &work,
+            &format!(
+                "import ctypes\n\
+                 lib = next(l.split()[-1] for l in open('/proc/self/maps')\n\
+                 \x20          if '/libhdf5' in l and 'libhdf5_' not in l.split('/')[-1])\n\
+                 h5 = ctypes.CDLL(lib)\n\
+                 i64 = ctypes.c_int64\n\
+                 h5.H5Pcreate.restype = h5.H5Acreate2.restype = i64\n\
+                 h5.H5Pcreate.argtypes = [i64]\n\
+                 h5.H5Pset_char_encoding.argtypes = [i64, ctypes.c_int]\n\
+                 h5.H5Acreate2.argtypes = [i64, ctypes.c_char_p, i64, i64, i64, i64]\n\
+                 h5.H5Awrite.argtypes = [i64, i64, ctypes.c_void_p]\n\
+                 h5.H5Aclose.argtypes = h5.H5Pclose.argtypes = [i64]\n\
+                 with h5py.File(ORIG, 'w', libver=('{libver}', 'latest')) as f:\n\
+                 \x20   d = f.create_dataset('d', data=np.arange(4))\n\
+                 \x20   acpl = h5.H5Pcreate(i64.in_dll(h5, 'H5P_CLS_ATTRIBUTE_CREATE_ID_g').value)\n\
+                 \x20   assert h5.H5Pset_char_encoding(acpl, 1) >= 0\n\
+                 \x20   t = h5py.h5t.NATIVE_INT32\n\
+                 \x20   space = h5py.h5s.create(h5py.h5s.SCALAR)\n\
+                 \x20   aid = h5.H5Acreate2(d.id.id, b'u', t.id, space.id, acpl, 0)\n\
+                 \x20   assert aid >= 0\n\
+                 \x20   assert h5.H5Awrite(aid, t.id, ctypes.byref(ctypes.c_int32(7))) >= 0\n\
+                 \x20   h5.H5Aclose(aid)\n\
+                 \x20   h5.H5Pclose(acpl)\n\
+                 \x20   d.attrs['plain'] = np.int32(3)\n"
+            ),
+        );
+        std::fs::copy(&orig, &work).unwrap();
+
+        let file = rust_hdf5::H5File::open_rw(&work).unwrap();
+        file.dataset("d")
+            .unwrap()
+            .new_attr::<i32>()
+            .shape(())
+            .create("extra")
+            .unwrap()
+            .write_numeric(&1i32)
+            .unwrap();
+        file.close().unwrap();
+
+        py_run(
+            py,
+            &orig,
+            &work,
+            "with h5py.File(WORK, 'r') as f:\n\
+             \x20   d = f['d']\n\
+             \x20   got = {k: (h5py.h5a.get_info(d.id, k.encode()).cset, int(d.attrs[k])) for k in d.attrs}\n\
+             assert got == {'u': (1, 7), 'plain': (0, 3), 'extra': (0, 1)}, got\n",
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
 /// The reference count a first sharer adds does not fit the version-2 header
 /// this writer gave one datatype message, so the header spills into a
 /// continuation chunk. Chunk 0 is never smaller than `H5O_MIN_SIZE`, which
