@@ -8329,13 +8329,9 @@ impl Hdf5Writer {
             .filter(|c| self.parent_alive(c.parent))
             .map(|c| c.name.clone())
             .collect();
-        out.extend(
-            self.preserved_links
-                .lock()
-                .iter()
-                .filter(|l| l.kind == PreservedKind::NamedDatatype)
-                .map(|l| self.preserved_link_full_path(l)),
-        );
+        out.extend(self.emitted_preserved_links(|l, path| {
+            (l.kind == PreservedKind::NamedDatatype).then_some(path)
+        }));
         out
     }
 
@@ -9503,17 +9499,8 @@ impl Hdf5Writer {
     /// object the writer will not touch and a name the file does not have.
     pub(crate) fn reject_preserved_object(&self, path: &str) -> IoResult<()> {
         let path = path.trim_start_matches('/');
-        let objects: Vec<(String, String)> = {
-            let preserved = self.preserved_links.lock();
-            preserved
-                .iter()
-                .filter_map(|l| {
-                    l.reason
-                        .as_ref()
-                        .map(|why| (self.preserved_link_full_path(l), why.clone()))
-                })
-                .collect()
-        };
+        let objects =
+            self.emitted_preserved_links(|l, full| l.reason.clone().map(|why| (full, why)));
         match objects
             .into_iter()
             .find(|(full, _)| path == full || path.starts_with(&format!("{full}/")))
@@ -9552,10 +9539,21 @@ impl Hdf5Writer {
 
     /// Every link this writer is carrying but cannot express, by full path.
     pub(crate) fn preserved_link_paths(&self) -> Vec<(String, crate::io::reader::LinkClass)> {
+        self.emitted_preserved_links(|l, full| Some((full, l.class.clone())))
+    }
+
+    /// `pick` over each carried link the close will write, with its full
+    /// path. A link whose group was deleted leaves the file with that group's
+    /// header, so no answer given by path may still see it.
+    fn emitted_preserved_links<T>(
+        &self,
+        mut pick: impl FnMut(&PreservedLink, String) -> Option<T>,
+    ) -> Vec<T> {
         self.preserved_links
             .lock()
             .iter()
-            .map(|l| (self.preserved_link_full_path(l), l.class.clone()))
+            .filter(|l| self.parent_alive(l.parent))
+            .filter_map(|l| pick(l, self.preserved_link_full_path(l)))
             .collect()
     }
 
@@ -17890,19 +17888,15 @@ impl Hdf5Writer {
             );
             return Ok(Some(Hdf5Reader::committed_datatype(view, &header, meta)));
         }
-        let preserved =
-            self.preserved_links
-                .lock()
-                .iter()
-                .find_map(|l| match (l.kind, &l.link.target) {
-                    (PreservedKind::NamedDatatype, LinkTarget::Hard { address })
-                        if self.parent_alive(l.parent)
-                            && self.preserved_link_full_path(l) == path =>
-                    {
-                        Some(*address)
-                    }
-                    _ => None,
-                });
+        let preserved = self
+            .emitted_preserved_links(|l, full| match (l.kind, &l.link.target) {
+                (PreservedKind::NamedDatatype, LinkTarget::Hard { address }) if full == path => {
+                    Some(*address)
+                }
+                _ => None,
+            })
+            .into_iter()
+            .next();
         let Some(address) = preserved else {
             return Ok(None);
         };
@@ -18002,16 +17996,15 @@ impl Hdf5Writer {
                 paths.entry(addr).or_insert_with(|| format!("/{}", m.name));
             }
         }
-        for l in self.preserved_links.lock().iter() {
-            if let (PreservedKind::NamedDatatype, LinkTarget::Hard { address }) =
-                (l.kind, &l.link.target)
-            {
-                if self.parent_alive(l.parent) {
-                    paths
-                        .entry(*address)
-                        .or_insert_with(|| format!("/{}", self.preserved_link_full_path(l)));
+        for (address, full) in
+            self.emitted_preserved_links(|l, full| match (l.kind, &l.link.target) {
+                (PreservedKind::NamedDatatype, LinkTarget::Hard { address }) => {
+                    Some((*address, full))
                 }
-            }
+                _ => None,
+            })
+        {
+            paths.entry(address).or_insert_with(|| format!("/{full}"));
         }
         paths
     }
