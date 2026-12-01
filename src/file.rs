@@ -17,11 +17,12 @@
 //! ```
 
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::format::messages::superblock_ext::FileSpaceStrategy;
 use crate::io::file_handle::FileId;
 use crate::io::locking::FileLocking;
-use crate::io::reader::SuperblockExtension;
+use crate::io::reader::{ExternalEdge, SuperblockExtension};
 use crate::io::writer::{FileSpaceConfig, SharedMessageConfig};
 use crate::io::{Hdf5Reader, Hdf5Writer};
 
@@ -63,9 +64,10 @@ mod sync {
 
 pub(crate) type SharedInner = sync::Ptr<FileCell>;
 
-/// The writers one open reached: the file it opened and every file an
+/// The files one open reached: the file it opened and every file an
 /// external link from it was followed into, each named once by its identity,
-/// as `H5F__sfile_search` finds a file already open.
+/// as `H5F__sfile_search` finds a file already open. All are opened in the
+/// mode the first one was.
 type Session = sync::Ptr<sync::SessionLock<Vec<(FileId, sync::Weak<FileCell>)>>>;
 
 pub(crate) struct FileCell {
@@ -128,7 +130,8 @@ fn in_session(
 ) -> SharedInner {
     let id = match &inner {
         H5FileInner::Writer(writer) => writer.file_id().ok(),
-        _ => None,
+        H5FileInner::Reader(reader) => reader.file_id().ok(),
+        H5FileInner::Closed => None,
     };
     let cell = sync::Ptr::new(FileCell {
         state: sync::StateLock::new(inner),
@@ -140,47 +143,91 @@ fn in_session(
     cell
 }
 
-/// The file and path `path` lands on once every external link on it is
-/// followed from `at`, or `None` when it stays in `at`. A file the session
-/// already holds is reused, unflushed changes included; any other opens
-/// read-write with the access properties of the file whose link named it,
-/// and stays open while a handle into it lives.
-fn crossing(at: &SharedInner, path: &str) -> Result<Option<(SharedInner, String)>> {
-    let mut landed: Option<(SharedInner, String)> = None;
+/// Where a path lands once every external link on it is followed: the file,
+/// the path inside it, and the last link crossed to get there.
+pub(crate) struct Landing {
+    pub cell: SharedInner,
+    pub path: String,
+    pub edge: Option<ExternalEdge>,
+}
+
+impl Landing {
+    /// `err` from looking `path` up where it landed: an absence there is the
+    /// link that led there dangling, not the caller's path missing.
+    pub(crate) fn absent(&self, err: Hdf5Error) -> Hdf5Error {
+        match (&self.edge, err) {
+            (Some(edge), Hdf5Error::NotFound(_)) => edge.dangling().into(),
+            (_, err) => err,
+        }
+    }
+}
+
+/// How the file an external link names is opened when the session holds
+/// none: a writer opens it read-write under its own access properties, a
+/// reader takes it from its external file cache, which is `None` when the
+/// link names the reader's own file.
+enum Opener {
+    Writer(OpenWriter),
+    Reader(Arc<Hdf5Reader>),
+}
+
+type OpenWriter = Box<dyn FnOnce(&Path) -> crate::io::IoResult<Hdf5Writer>>;
+
+/// [`Landing`] of `path` from `at`, or `None` when it stays in `at`. A file
+/// the session already holds is reused, unflushed changes included; any other
+/// opens in the session's mode and stays open while a handle into it lives.
+fn crossing(at: &SharedInner, path: &str) -> Result<Option<Landing>> {
+    let mut landed: Option<Landing> = None;
     for hops in (0..=crate::io::reader::MAX_EXTERNAL_HOPS).rev() {
         let (cell, path) = landed
             .as_ref()
-            .map_or((at, path), |(cell, path)| (cell, path.as_str()));
-        let (resolved, open, rest) = {
+            .map_or((at, path), |l| (&l.cell, l.path.as_str()));
+        let (resolved, open, edge) = {
             let inner = borrow_inner(cell);
-            let H5FileInner::Writer(writer) = &*inner else {
-                break;
-            };
-            let crate::io::writer::Reach::Away {
-                link,
-                file,
-                path: rest,
-            } = writer.traverse(path)
-            else {
-                break;
-            };
-            crate::io::reader::check_external_hops(path, hops)?;
-            let (resolved, open) = writer.external_target(&link, &file)?;
-            (resolved, open, rest)
+            match &*inner {
+                H5FileInner::Writer(writer) => {
+                    let crate::io::writer::Reach::Away {
+                        link,
+                        file,
+                        path: rest,
+                    } = writer.traverse(path)
+                    else {
+                        break;
+                    };
+                    crate::io::reader::check_external_hops(path, hops)?;
+                    let (resolved, open) = writer.external_target(&link, &file)?;
+                    let edge = ExternalEdge {
+                        link,
+                        file,
+                        path: rest,
+                    };
+                    (resolved, Opener::Writer(Box::new(open)), edge)
+                }
+                H5FileInner::Reader(reader) => {
+                    let Some(edge) = reader.external_edge(path) else {
+                        break;
+                    };
+                    crate::io::reader::check_external_hops(path, hops)?;
+                    let resolved = reader.external_target_path(&edge.link, &edge.file)?;
+                    (resolved, Opener::Reader(Arc::clone(reader)), edge)
+                }
+                H5FileInner::Closed => break,
+            }
         };
-        let next = open_in_session(&cell.session, &resolved, open)?;
-        landed = Some((next, rest));
+        let next = open_in_session(cell, &resolved, open)?;
+        landed = Some(Landing {
+            cell: next,
+            path: edge.path.clone(),
+            edge: Some(edge),
+        });
     }
     Ok(landed)
 }
 
 /// The session's open of the file at `resolved`, opening it with `open` when
 /// the session holds none.
-fn open_in_session(
-    session: &Session,
-    resolved: &Path,
-    open: impl FnOnce(&Path) -> crate::io::IoResult<Hdf5Writer>,
-) -> Result<SharedInner> {
+fn open_in_session(from: &SharedInner, resolved: &Path, open: Opener) -> Result<SharedInner> {
+    let session = &from.session;
     let mut files = sync::lock_session(session);
     files.retain(|(_, cell)| cell.strong_count() > 0);
     if let Ok(id) = FileId::of_path(resolved) {
@@ -188,22 +235,34 @@ fn open_in_session(
             .iter()
             .filter(|(held, _)| *held == id)
             .filter_map(|(_, cell)| cell.upgrade())
-            .find(|cell| matches!(&*borrow_inner(cell), H5FileInner::Writer(_)));
+            .find(|cell| !matches!(&*borrow_inner(cell), H5FileInner::Closed));
         if let Some(cell) = open {
             return Ok(cell);
         }
     }
-    let writer = open(resolved)?;
-    Ok(in_session(
-        H5FileInner::Writer(Box::new(writer)),
-        &mut files,
-        session,
-    ))
+    let inner = match open {
+        Opener::Writer(open) => H5FileInner::Writer(Box::new(open(resolved)?)),
+        Opener::Reader(reader) => match reader.cross_file_shared(resolved)? {
+            Some(target) => H5FileInner::Reader(target),
+            None => return Ok(clone_inner(from)),
+        },
+    };
+    Ok(in_session(inner, &mut files, session))
 }
 
 /// `path` from `at`, moved into the file an external link on it leads to.
 pub(crate) fn route(at: &SharedInner, path: &str) -> Result<(SharedInner, String)> {
-    Ok(crossing(at, path)?.unwrap_or_else(|| (clone_inner(at), path.to_string())))
+    let landing = land(at, path)?;
+    Ok((landing.cell, landing.path))
+}
+
+/// [`route`], keeping the link the path crossed last.
+pub(crate) fn land(at: &SharedInner, path: &str) -> Result<Landing> {
+    Ok(crossing(at, path)?.unwrap_or_else(|| Landing {
+        cell: clone_inner(at),
+        path: path.to_string(),
+        edge: None,
+    }))
 }
 
 /// [`route`] for a path whose last component is the link an operation makes
@@ -213,7 +272,9 @@ pub(crate) fn route_parent(at: &SharedInner, path: &str) -> Result<(SharedInner,
         return Ok((clone_inner(at), path.to_string()));
     };
     Ok(match crossing(at, dir)? {
-        Some((cell, dir)) => (cell, format!("{}/{leaf}", dir.trim_end_matches('/'))),
+        Some(Landing {
+            cell, path: dir, ..
+        }) => (cell, format!("{}/{leaf}", dir.trim_end_matches('/'))),
         None => (clone_inner(at), path.to_string()),
     })
 }
@@ -238,9 +299,10 @@ pub(crate) enum H5FileInner {
     // Boxed: `Hdf5Writer` and `Hdf5Reader` are both far larger than the
     // zero-sized `Closed` sentinel, and inlining either here would size
     // every `H5FileInner` to that variant's footprint regardless of which
-    // mode a given file is actually in.
+    // mode a given file is actually in. A reader is shared because the file
+    // whose external link reached it holds it in its external file cache.
     Writer(Box<Hdf5Writer>),
-    Reader(Box<Hdf5Reader>),
+    Reader(Arc<Hdf5Reader>),
     /// Sentinel value used during `close()` to take ownership of the writer.
     Closed,
 }
@@ -267,7 +329,7 @@ impl H5File {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let reader = Hdf5Reader::open(path.as_ref())?;
         Ok(Self {
-            inner: new_shared(H5FileInner::Reader(Box::new(reader))),
+            inner: new_shared(H5FileInner::Reader(reader.into_shared())),
         })
     }
 
@@ -1198,27 +1260,27 @@ impl H5File {
     /// (H5Dint.c:1533-1545), and so does this.
     pub fn dataset_with(&self, name: &str, access: DatasetAccess) -> Result<H5Dataset> {
         access.validate()?;
-        let (cell, path) = route(&self.inner, name)?;
-        let name = path.as_str();
+        let landing = land(&self.inner, name)?;
+        let (cell, name) = (&landing.cell, landing.path.as_str());
         // Exclusive: an open puts its access properties in force on the
         // dataset, which every later read of it is resolved under.
-        let mut inner = borrow_inner_mut(&cell);
-        match &mut *inner {
+        let mut inner = borrow_inner_mut(cell);
+        let opened = match &mut *inner {
             H5FileInner::Reader(reader) => {
                 // The reader's open gate reports *why* a name cannot be
                 // opened — a dangling soft link and an unsupported object are
                 // both present in the listing, and neither is an absence.
-                let (open, info) = reader.open_dataset_with(name, &access)?;
-                Ok(H5Dataset::new_reader(
-                    clone_inner(&cell),
-                    name.to_string(),
-                    info,
-                    open,
-                ))
+                reader
+                    .open_dataset_with(name, &access)
+                    .map_err(Hdf5Error::from)
+                    .map(|(open, info)| {
+                        H5Dataset::new_reader(clone_inner(cell), name.to_string(), info, open)
+                    })
             }
-            H5FileInner::Writer(writer) => writer_dataset(&cell, writer, name, &access),
+            H5FileInner::Writer(writer) => writer_dataset(cell, writer, name, &access),
             H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".to_string())),
-        }
+        };
+        opened.map_err(|err| landing.absent(err))
     }
 
     /// Reopen an existing dataset by name in write mode.
@@ -1801,7 +1863,7 @@ impl H5FileOptions {
         let mut reader = Hdf5Reader::open_with_locking(path.as_ref(), self.resolved_locking())?;
         reader.set_elink_prefix(self.elink_prefix);
         Ok(H5File {
-            inner: new_shared(H5FileInner::Reader(Box::new(reader))),
+            inner: new_shared(H5FileInner::Reader(reader.into_shared())),
         })
     }
 

@@ -826,6 +826,10 @@ fn a_chain_back_to_the_first_file_opens_it_once() {
         let ds = file.dataset(name).unwrap();
         assert_eq!(ds.read_raw::<i32>().unwrap(), [1, 2, 3, 4], "{name}");
         assert_eq!(descriptors_on(&a), one_open, "{name}");
+        drop(ds);
+        drop(file);
+        assert_eq!(descriptors_on(&a), 0, "{name}");
+        assert_eq!(descriptors_on(&dir.join("b.h5")), 0, "{name}");
     }
     let _ = std::fs::remove_dir_all(dir);
 }

@@ -859,10 +859,13 @@ mod tests {
         // Retake the map, which drops the handle's share of the old one.
         {
             let mut inner = borrow_inner_mut(&file.inner);
-            let H5FileInner::Reader(reader) = &mut *inner else {
+            let H5FileInner::Reader(reader) = std::mem::replace(&mut *inner, H5FileInner::Closed)
+            else {
                 panic!("not a reader");
             };
+            let mut reader = std::sync::Arc::try_unwrap(reader).ok().unwrap();
             reader.refresh().unwrap();
+            *inner = H5FileInner::Reader(reader.into_shared());
         }
 
         // The view still reads its own map...

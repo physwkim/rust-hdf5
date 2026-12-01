@@ -407,7 +407,7 @@ pub(crate) struct ExternalEdge {
 impl ExternalEdge {
     /// The error for "the link resolved to a file, but the object it names is
     /// not in it" — the external counterpart of a dangling soft link.
-    fn dangling(&self) -> crate::io::IoError {
+    pub(crate) fn dangling(&self) -> crate::io::IoError {
         crate::io::IoError::DanglingLink {
             link: self.link.clone(),
             target: format!("{}::{}", self.file, self.path),
@@ -1609,7 +1609,7 @@ mod cross_files {
             let id = file.handle.id(&file.path)?;
             let found = self
                 .find(index, &id)
-                .unwrap_or_else(|| Found::Open(Arc::new(file)));
+                .unwrap_or_else(|| Found::Open(file.into_shared()));
             Ok((id, found))
         }
 
@@ -1641,6 +1641,32 @@ mod cross_files {
             path: &Path,
             open: impl FnOnce(&Path) -> IoResult<Hdf5Reader>,
         ) -> IoResult<&'a Hdf5Reader> {
+            match self.hold(this, path, open)? {
+                Named::This => Ok(this),
+                Named::Held(slot) => self.filled(slot).map(|r| &**r),
+            }
+        }
+
+        /// [`held`](Self::held), as a handle that outlives the borrow; `None`
+        /// when `path` names `this`.
+        pub(super) fn held_shared(
+            &self,
+            this: &Hdf5Reader,
+            path: &Path,
+            open: impl FnOnce(&Path) -> IoResult<Hdf5Reader>,
+        ) -> IoResult<Option<Arc<Hdf5Reader>>> {
+            match self.hold(this, path, open)? {
+                Named::This => Ok(None),
+                Named::Held(slot) => self.filled(slot).cloned().map(Some),
+            }
+        }
+
+        fn hold(
+            &self,
+            this: &Hdf5Reader,
+            path: &Path,
+            open: impl FnOnce(&Path) -> IoResult<Hdf5Reader>,
+        ) -> IoResult<Named> {
             let mut index = self.index();
             let named = match index.named.get(path) {
                 Some(named) => *named,
@@ -1670,10 +1696,7 @@ mod cross_files {
                     named
                 }
             };
-            match named {
-                Named::This => Ok(this),
-                Named::Held(slot) => self.filled(slot).map(|r| &**r),
-            }
+            Ok(named)
         }
 
         /// The file at `path` for the open of a virtual dataset naming it as
@@ -1745,6 +1768,18 @@ mod cross_files {
 }
 
 use cross_files::CrossFiles;
+
+/// The readers one open reached, by file identity: the file it opened and
+/// every file a crossing from it opened. A source a virtual dataset names in
+/// any of them is read through the one already open, as libhdf5's
+/// `H5F__sfile_search` finds it. Held weakly, so a file closes when the last
+/// handle into it goes.
+#[derive(Default)]
+struct Peers(
+    std::sync::Mutex<
+        std::collections::BTreeMap<crate::io::file_handle::FileId, std::sync::Weak<Hdf5Reader>>,
+    >,
+);
 
 /// HDF5 file reader.
 pub struct Hdf5Reader {
@@ -1840,6 +1875,7 @@ pub struct Hdf5Reader {
     /// address an object reference stores back into a name.
     object_paths: std::collections::HashMap<u64, String>,
     opens: std::sync::Arc<OpenRegistry>,
+    peers: std::sync::Arc<Peers>,
     stamps: ReferenceStamps,
     /// A write session's view only: what the read under way found out.
     run: Option<std::sync::Mutex<LiveRun>>,
@@ -3889,6 +3925,7 @@ impl Hdf5Reader {
             external: Default::default(),
             external_resolved: Default::default(),
             opens: file.opens,
+            peers: Default::default(),
             source_dir: file.source_dir,
             stamps: file.stamps,
             run: Some(Default::default()),
@@ -3922,11 +3959,13 @@ impl Hdf5Reader {
             datatypes: _,
             object_paths: _,
             opens: _,
+            peers,
             stamps: _,
             run: _,
         } = old;
         self.external = external;
         self.external_resolved = external_resolved;
+        self.peers = peers;
         datasets.into_chunk_caches()
     }
 
@@ -4046,6 +4085,7 @@ impl Hdf5Reader {
             external: Default::default(),
             external_resolved: Default::default(),
             opens: Default::default(),
+            peers: Default::default(),
             // Overwritten by `open_with_locking` once this returns.
             source_dir: PathBuf::new(),
             stamps: ReferenceStamps::default(),
@@ -4131,6 +4171,7 @@ impl Hdf5Reader {
             external: Default::default(),
             external_resolved: Default::default(),
             opens: Default::default(),
+            peers: Default::default(),
             // Overwritten by `open_with_locking` once this returns.
             source_dir: PathBuf::new(),
             stamps: ReferenceStamps::default(),
@@ -5089,7 +5130,7 @@ impl Hdf5Reader {
     }
 
     /// The path one external link's stored file name resolves to.
-    fn external_target_path(&self, link: &str, file: &str) -> IoResult<PathBuf> {
+    pub(crate) fn external_target_path(&self, link: &str, file: &str) -> IoResult<PathBuf> {
         // The search runs once per link value; after that the answer is what
         // this reader resolved it to, whatever the filesystem does next. Two
         // reads racing to the first search both run it and file one answer.
@@ -5130,6 +5171,20 @@ impl Hdf5Reader {
         self.external.held(self, resolved, self.cross_file_opener())
     }
 
+    /// [`cross_file`](Self::cross_file) as a handle of its own, `None` when
+    /// `resolved` is this file.
+    pub(crate) fn cross_file_shared(
+        &self,
+        resolved: &Path,
+    ) -> IoResult<Option<std::sync::Arc<Hdf5Reader>>> {
+        self.external
+            .held_shared(self, resolved, self.cross_file_opener())
+    }
+
+    pub(crate) fn file_id(&self) -> std::io::Result<crate::io::file_handle::FileId> {
+        self.handle.id(&self.path)
+    }
+
     /// How a file this reader crosses into is opened: under the opener's
     /// access properties, as libhdf5 opens a link target with the parent
     /// file's fapl.
@@ -5137,11 +5192,30 @@ impl Hdf5Reader {
         let locking = self.locking;
         let attempts = self.handle.metadata_read_attempts();
         let elink_prefix = self.elink_prefix.clone();
+        let peers = std::sync::Arc::clone(&self.peers);
         move |path| {
             let mut reader = Hdf5Reader::open_with_attempts(path, locking, attempts)?;
             reader.elink_prefix = elink_prefix;
+            reader.peers = peers;
             Ok(reader)
         }
+    }
+
+    /// This reader as a handle its peers can find it by.
+    pub(crate) fn into_shared(self) -> std::sync::Arc<Self> {
+        let file = std::sync::Arc::new(self);
+        if let Ok(id) = file.handle.id(&file.path) {
+            let mut peers = lock_cache(&file.peers.0);
+            peers.retain(|_, peer| peer.strong_count() > 0);
+            peers.insert(id, std::sync::Arc::downgrade(&file));
+        }
+        file
+    }
+
+    /// The reader of this open's that has `path` open, if one does.
+    fn peer(&self, path: &Path) -> Option<std::sync::Arc<Self>> {
+        let id = crate::io::file_handle::FileId::of_path(path).ok()?;
+        lock_cache(&self.peers.0).get(&id)?.upgrade()
     }
 
     /// Open the file a virtual mapping's source name points at, or hand back
@@ -5212,10 +5286,13 @@ impl Hdf5Reader {
             }
             VdsSource::Other(_, Some(file)) => Some(SourceFile::Held(file)),
             VdsSource::Other(path, None) => {
-                let file = origin
-                    .external
-                    .shared(&path, origin.cross_file_opener())
-                    .ok()?;
+                let file = match origin.peer(&path) {
+                    Some(file) => file,
+                    None => origin
+                        .external
+                        .shared(&path, origin.cross_file_opener())
+                        .ok()?,
+                };
                 if let Some(VdsSource::Other(_, held @ None)) =
                     lock_cache(&open.sources).get_mut(file_name)
                 {
@@ -5327,7 +5404,7 @@ impl Hdf5Reader {
     /// properties this open put in force stay in force exactly that long
     /// ([`apply_dataset_access`](Self::apply_dataset_access)).
     pub fn open_dataset_with(
-        &mut self,
+        &self,
         name: &str,
         access: &DatasetAccess,
     ) -> IoResult<(Option<DatasetOpenToken>, &DatasetReadInfo)> {

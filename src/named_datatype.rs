@@ -23,7 +23,7 @@ use crate::format::messages::datatype::DatatypeMessage;
 /// or [`H5Group::named_datatype`](crate::group::H5Group::named_datatype).
 pub struct H5NamedDatatype {
     file_inner: SharedInner,
-    /// The path this handle was opened by, as the caller wrote it.
+    /// The path this handle was opened by, in the file it landed in.
     name: String,
 }
 

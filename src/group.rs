@@ -20,8 +20,8 @@
 use crate::dataset::{DatasetAccess, DatasetBuilder, H5Dataset};
 use crate::error::{Hdf5Error, Result};
 use crate::file::{
-    borrow_inner, borrow_inner_mut, clone_inner, route, route_parent, same_inner, H5FileInner,
-    SharedInner,
+    borrow_inner, borrow_inner_mut, clone_inner, land, route, route_parent, same_inner,
+    H5FileInner, SharedInner,
 };
 use crate::format::creation_order::CreationOrder;
 use crate::format::messages::attribute::AttributeMessage;
@@ -254,47 +254,40 @@ impl H5Group {
             format!("{}/{}", self.name, name)
         };
 
-        let (cell, full_name) = route(&self.file_inner, &full_name)?;
+        let landing = land(&self.file_inner, &full_name)?;
+        let full_name = landing.path.as_str();
         // Verify the group exists by consulting the reader's actual group
         // set (derived from link records), not inferred dataset prefixes.
         // This opens empty groups, attribute-only groups, and
         // subgroup-only groups, which have no datasets beneath them.
-        let inner = borrow_inner(&cell);
-        let full_name = match &*inner {
+        let inner = borrow_inner(&landing.cell);
+        let opened = match &*inner {
             H5FileInner::Reader(reader) => {
                 let group_path = full_name.trim_start_matches('/');
-                // A group handle lists and reads through the reader it was
-                // made from, and that reader is one file. Opening the target
-                // file directly is the way across; saying so beats handing
-                // back a handle whose listings would all come up empty.
-                if let Some(edge) = reader.external_edge(group_path) {
-                    return Err(Hdf5Error::Unsupported(format!(
-                        "'{}' resolves through the external link '{}' to '{}' in '{}'; \
-                         a group handle does not cross into another file — open '{}' \
-                         and start from there (datasets read through the link)",
-                        full_name, edge.link, edge.path, edge.file, edge.file
-                    )));
+                if reader.has_group(group_path) {
+                    // Store the traversed path, as write mode does below: the
+                    // handle's listings key off it, so a group reached through
+                    // a soft link or a group hard link lists the same children
+                    // as the group it names.
+                    Ok(format!("/{}", reader.canonical_path(group_path)))
+                } else {
+                    Err(Hdf5Error::NotFound(format!("/{group_path}")))
                 }
-                if !reader.has_group(group_path) {
-                    return Err(Hdf5Error::NotFound(full_name));
-                }
-                // Store the traversed path, as write mode does below: the
-                // handle's listings key off it, so a group reached through a
-                // soft link or a group hard link lists the same children as
-                // the group it names.
-                format!("/{}", reader.canonical_path(group_path))
             }
             // In write mode the handle stores the tree path, so a path
             // through hard links resolves once here and every operation
             // made through the handle lands on the link's target.
-            H5FileInner::Writer(writer) => writer.open_group_path(&full_name)?,
-            H5FileInner::Closed => full_name,
+            H5FileInner::Writer(writer) => {
+                writer.open_group_path(full_name).map_err(Hdf5Error::from)
+            }
+            H5FileInner::Closed => Ok(full_name.to_string()),
         };
         drop(inner);
+        let name = opened.map_err(|err| landing.absent(err))?;
 
         Ok(H5Group {
-            file_inner: cell,
-            name: full_name,
+            file_inner: landing.cell,
+            name,
         })
     }
 

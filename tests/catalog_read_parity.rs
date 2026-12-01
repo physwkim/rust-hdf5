@@ -969,11 +969,11 @@ fn write_mode_writes_through_an_external_link_into_its_target() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// A group handle belongs to one file, so a group path that crosses an
-/// external link is refused with the target named — the alternative is a
-/// handle whose every listing comes back empty.
+/// A group opened through an external link lives in the file the link names,
+/// under its name there, as `H5Gopen2` hands back: it lists that file's
+/// children, and a link from it leads on — back into the first file too.
 #[test]
-fn a_group_path_across_an_external_link_is_named_not_empty() {
+fn a_group_across_an_external_link_opens_in_the_target_file() {
     let _env = env_lock();
     let Some(py) = python() else { return };
     let dir = tmp_dir("extlink_group");
@@ -984,25 +984,53 @@ fn a_group_path_across_an_external_link_is_named_not_empty() {
         py,
         &target,
         "with h5py.File(PATH, 'w') as f:\n\
-         \x20   f.create_group('g').create_dataset('d', data=np.arange(2, dtype='<i4'))\n",
+         \x20   g = f.create_group('g')\n\
+         \x20   g.create_dataset('d', data=np.arange(2, dtype='<i4'))\n\
+         \x20   g.create_group('sub')\n\
+         \x20   g.attrs['a'] = np.int32(1)\n\
+         \x20   g['back'] = h5py.ExternalLink('master.h5', '/')\n",
     );
     h5py_write(
         py,
         &master,
         "with h5py.File(PATH, 'w') as f:\n\
-         \x20   f['ext'] = h5py.ExternalLink('target.h5', '/g')\n",
+         \x20   f['ext'] = h5py.ExternalLink('target.h5', '/g')\n\
+         \x20   f['root'] = h5py.ExternalLink('target.h5', '/')\n\
+         \x20   f['missing'] = h5py.ExternalLink('target.h5', '/nope')\n\
+         \x20   f.create_dataset('local', data=np.arange(3, dtype='<i4'))\n",
     );
 
     std::env::remove_var("HDF5_EXT_PREFIX");
     let file = H5File::open(&master).unwrap();
-    match file.root_group().group("ext").err() {
-        Some(Hdf5Error::Unsupported(why)) => {
-            assert!(why.contains("target.h5"), "{why}");
-            assert!(why.contains("does not cross into another file"), "{why}");
+    let root = file.root_group();
+
+    let g = root.group("ext").unwrap();
+    assert_eq!(g.name(), "/g");
+    assert_eq!(g.dataset_names().unwrap(), vec!["d".to_string()]);
+    assert_eq!(g.group_names().unwrap(), vec!["sub".to_string()]);
+    assert_eq!(
+        g.link_names().unwrap(),
+        vec!["back".to_string(), "d".to_string(), "sub".to_string()]
+    );
+    assert_eq!(g.attr_names().unwrap(), vec!["a".to_string()]);
+    assert_eq!(g.group("sub").unwrap().name(), "/g/sub");
+
+    let back = g.group("back").unwrap();
+    assert_eq!(back.name(), "/");
+    assert_eq!(back.dataset_names().unwrap(), vec!["local".to_string()]);
+
+    let target_root = root.group("root").unwrap();
+    assert_eq!(target_root.name(), "/");
+    assert_eq!(target_root.group_names().unwrap(), vec!["g".to_string()]);
+    assert_eq!(root.group("ext/sub").unwrap().name(), "/g/sub");
+
+    match root.group("missing").err() {
+        Some(Hdf5Error::DanglingLink { link, target }) => {
+            assert_eq!(link, "missing");
+            assert_eq!(target, "target.h5::/nope");
         }
-        other => panic!("expected a named refusal, got {other:?}"),
+        other => panic!("expected a dangling link, got {other:?}"),
     }
-    // The dataset under it still opens: the link is followed, the handle is not.
     assert_eq!(
         file.dataset("ext/d").unwrap().read_raw::<i32>().unwrap(),
         vec![0, 1]
