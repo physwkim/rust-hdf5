@@ -1221,3 +1221,47 @@ fn a_virtual_dataset_holds_the_open_of_a_source_it_joined() {
     drop(file);
     std::fs::remove_dir_all(&root).ok();
 }
+
+/// The external file prefix reaches a dataset from the context of the
+/// `H5Dopen` that opened it as well (H5Dint.c:1088), so a source a virtual
+/// dataset opens takes none, and its raw data file is looked for relative to
+/// the current directory.
+///
+/// Measured (both references): `ve`, a virtual dataset over `e`, opened
+/// under an efile prefix naming the directory that holds `e`'s raw data
+/// file, fails its read, while `e` opened under that prefix reads 7.
+#[test]
+fn a_virtual_source_takes_no_efile_prefix_from_the_dataset_reading_it() {
+    let _env = env_lock();
+    let root = root("vds_source_efile");
+    raw(&root.join("far"), 7);
+    std::env::set_current_dir(root.join("cwd")).unwrap();
+    let path = root.join("home").join("top.h5");
+    let file = H5File::create(&path).unwrap();
+    file.new_dataset::<i32>()
+        .shape([4usize])
+        .external(&[("raw.bin", 0, 16)])
+        .create("e")
+        .unwrap();
+    file.new_dataset::<i32>()
+        .shape([4usize])
+        .fill_value(-3i32)
+        .virtual_mapping(Selection::All, ".", "e", Selection::All)
+        .create("ve")
+        .unwrap();
+    file.close().unwrap();
+    let file = H5File::open(&path).unwrap();
+    let far = || DatasetAccess::new().efile_prefix(dir_str(&root, "far"));
+
+    let ve = file.dataset_with("ve", far()).unwrap();
+    assert!(
+        ve.read_raw::<i32>().is_err(),
+        "`e` is opened with no prefix"
+    );
+    drop(ve);
+    let e = file.dataset_with("e", far()).unwrap();
+    assert_eq!(e.read_raw::<i32>().unwrap(), vec![7; 4]);
+    drop((e, file));
+    std::env::set_current_dir("/").unwrap();
+    std::fs::remove_dir_all(&root).ok();
+}

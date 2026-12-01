@@ -1938,12 +1938,14 @@ impl DatasetAccess {
 
     /// The properties a virtual dataset opens its sources with: its own
     /// view and printf gap, which `source_dapl` copies (H5Dvirtual.c:2225),
-    /// but not its virtual prefix, which reaches a dataset only from the
-    /// context of the `H5Dopen` that opened it (H5Dint.c:1080).
+    /// but neither file prefix, which reach a dataset only from the context
+    /// of the `H5Dopen` that opened it (H5Dint.c:1080, :1088).
     pub(crate) fn for_source(&self) -> Self {
         Self {
+            view: self.view,
+            printf_gap: self.printf_gap,
             virtual_prefix: None,
-            ..self.clone()
+            efile_prefix: None,
         }
     }
 
