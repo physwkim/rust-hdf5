@@ -842,6 +842,8 @@ struct SoParams {
     dtype_class: u32,
     /// Element size in bytes; 1, 2, 4 or 8 (`H5Z__scaleoffset_get_type`).
     size: usize,
+    /// The bytes of `d_nelmts` elements.
+    nbytes: usize,
     dtype_sign: u32,
     order: u32,
     fill_defined: bool,
@@ -907,11 +909,16 @@ impl SoParams {
             scale_factor = 0;
         }
 
+        let d_nelmts = cd_values[SO_PARM_NELMTS] as usize;
+        let nbytes = d_nelmts.checked_mul(size).ok_or_else(|| {
+            FormatError::InvalidData("scaleoffset: invalid number of data elements".into())
+        })?;
         Ok(Self {
             scale_factor,
-            d_nelmts: cd_values[SO_PARM_NELMTS] as usize,
+            d_nelmts,
             dtype_class,
             size,
+            nbytes,
             dtype_sign: cd_values[SO_PARM_SIGN],
             order: cd_values[SO_PARM_ORDER],
             fill_defined,
@@ -972,8 +979,7 @@ fn so_unpack<const N: usize>(
 /// The bytes [`reverse_scaleoffset`] decompresses to, or `None` where it
 /// refuses `cd_values`.
 pub(crate) fn scaleoffset_decoded_len(cd_values: &[u32]) -> Option<usize> {
-    let p = SoParams::parse(cd_values).ok()?;
-    p.d_nelmts.checked_mul(p.size)
+    SoParams::parse(cd_values).ok().map(|p| p.nbytes)
 }
 
 /// Reverse the HDF5 scale-offset filter (decompress only).
@@ -982,8 +988,7 @@ pub(crate) fn scaleoffset_decoded_len(cd_values: &[u32]) -> Option<usize> {
 /// the raw element buffer in the dataset datatype's byte order.
 pub fn reverse_scaleoffset(data: &[u8], cd_values: &[u32]) -> FormatResult<Vec<u8>> {
     let p = SoParams::parse(cd_values)?;
-    let (d_nelmts, size, order) = (p.d_nelmts, p.size, p.order);
-    let size_out = d_nelmts * size;
+    let (size_out, size, order) = (p.nbytes, p.size, p.order);
 
     if p.is_noop() {
         // A user-set minimum-bit count equal to full precision makes the
@@ -1019,7 +1024,7 @@ pub fn reverse_scaleoffset(data: &[u8], cd_values: &[u32]) -> FormatResult<Vec<u
 
     // Special case: full precision -> payload copied verbatim.
     if minbits as usize == size * 8 {
-        if data.len() < SO_BUF_OFFSET + size_out {
+        if data.len() - SO_BUF_OFFSET < size_out {
             return Err(FormatError::InvalidData(SO_SHORT.into()));
         }
         return Ok(data[SO_BUF_OFFSET..SO_BUF_OFFSET + size_out].to_vec());
@@ -1053,7 +1058,7 @@ pub fn reverse_scaleoffset(data: &[u8], cd_values: &[u32]) -> FormatResult<Vec<u
 /// one byte more than the packed bits need.
 pub fn forward_scaleoffset(data: &[u8], cd_values: &[u32]) -> FormatResult<Vec<u8>> {
     let p = SoParams::parse(cd_values)?;
-    let nbytes = p.d_nelmts * p.size;
+    let nbytes = p.nbytes;
     if data.len() != nbytes {
         return Err(FormatError::InvalidData(format!(
             "scaleoffset: chunk is {} bytes, but the filter parameters describe {} elements of \
@@ -1085,7 +1090,8 @@ pub fn forward_scaleoffset(data: &[u8], cd_values: &[u32]) -> FormatResult<Vec<u
 
     // `size_out` is what libhdf5 allocates and reports: one byte more than
     // the packed bits occupy, which is what a reader finds stored.
-    let size_out = SO_BUF_OFFSET + nbytes * minbits as usize / (p.size * 8) + 1;
+    let packed = (nbytes as u64 * u64::from(minbits) / (p.size as u64 * 8)) as usize;
+    let size_out = SO_BUF_OFFSET + packed + 1;
     let mut out = vec![0u8; size_out];
     out[..4].copy_from_slice(&minbits.to_le_bytes());
     // libhdf5 stores `sizeof(unsigned long long)` here and the reader takes
