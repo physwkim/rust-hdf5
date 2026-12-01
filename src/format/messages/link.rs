@@ -35,7 +35,7 @@ const LINK_TYPE_HARD: u8 = 0;
 const LINK_TYPE_SOFT: u8 = 1;
 /// `H5L_TYPE_EXTERNAL` — also `H5L_TYPE_UD_MIN`, the bottom of the
 /// user-defined link range (64..=255).
-const LINK_TYPE_EXTERNAL: u8 = 64;
+pub(crate) const LINK_TYPE_EXTERNAL: u8 = 64;
 
 /// Version nibble of the external-link udata (`H5L_EXT_VERSION`).
 const EXT_VERSION: u8 = 0;

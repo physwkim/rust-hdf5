@@ -1135,6 +1135,25 @@ impl H5File {
         }
     }
 
+    /// Delete the link `name`, whatever it is, with libhdf5's `H5Ldelete`
+    /// semantics: a dataset's or group's own name goes as
+    /// [`delete_dataset`](Self::delete_dataset) and
+    /// [`delete_group`](Self::delete_group) take it, and a hard, soft or
+    /// external link, or a committed datatype's name, is removed without
+    /// being followed. A committed datatype stays in the file while a
+    /// dataset shares it.
+    pub fn delete_link(&self, name: &str) -> Result<()> {
+        let (cell, path) = route_parent(&self.inner, name)?;
+        let inner = borrow_inner(&cell);
+        match &*inner {
+            H5FileInner::Writer(writer) => {
+                writer.delete_link(&path)?;
+                Ok(())
+            }
+            _ => Err(Hdf5Error::InvalidState("cannot delete in read mode".into())),
+        }
+    }
+
     /// Open an existing dataset by name. In write mode the handle both reads
     /// and writes.
     ///
