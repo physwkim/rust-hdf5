@@ -4877,7 +4877,6 @@ impl Hdf5Reader {
         origin: &'a Self,
         vds: &str,
         file_name: &str,
-        dset_name: &str,
     ) -> Option<&'a Hdf5Reader> {
         if file_name == "." {
             return Some(self);
@@ -4914,9 +4913,6 @@ impl Hdf5Reader {
             VdsSource::Other(path)
                 if !std::ptr::eq(self, origin) && origin.handle.is_open_at(&origin.path, &path) =>
             {
-                if let Some(reached) = &origin.reached_back {
-                    lock_cache(reached).push(dset_name.to_string());
-                }
                 Some(origin)
             }
             VdsSource::Other(path) => self
@@ -6323,29 +6319,30 @@ impl Hdf5Reader {
         dset_name: &str,
         access: &DatasetAccess,
     ) -> Option<Vec<u64>> {
-        let src = self
-            .open_source(origin, vds, file_name, dset_name, access)
-            .ok()??;
+        let file = self.vds_source_file(origin, vds, file_name)?;
+        let src = self.open_source(origin, file, dset_name, access).ok()??;
         Some(src.view.dims(src.info()).to_vec())
     }
 
-    /// Open the source dataset `dset_name` of `file_name` for the virtual
-    /// dataset `vds` the way `H5D__virtual_open_source_dset` does: the name
-    /// is followed through soft and external links like any `H5Dopen`
-    /// (`H5D__open_name`, H5Dvirtual.c:1441). `None` when the file or the
-    /// dataset cannot be opened, which leaves the mapping unread.
+    /// Open the source dataset `dset_name` in `file`, the source file
+    /// [`vds_source_file`](Self::vds_source_file) found, the way
+    /// `H5D__virtual_open_source_dset` does: the name is followed through
+    /// soft and external links like any `H5Dopen` (`H5D__open_name`,
+    /// H5Dvirtual.c:1441). `None` when the dataset cannot be opened, which
+    /// leaves the mapping unread.
     fn open_source<'a>(
         &'a self,
         origin: &'a Self,
-        vds: &str,
-        file_name: &str,
+        file: &'a Hdf5Reader,
         dset_name: &str,
         access: &DatasetAccess,
     ) -> IoResult<Option<OpenSource<'a>>> {
         let dset_name = dset_name.trim_start_matches('/');
-        let Some(file) = self.vds_source_file(origin, vds, file_name, dset_name) else {
-            return Ok(None);
-        };
+        if !std::ptr::eq(self, origin) && std::ptr::eq(file, origin) {
+            if let Some(reached) = &origin.reached_back {
+                lock_cache(reached).push(dset_name.to_string());
+            }
+        }
         let (reader, path) = match file.traverse(dset_name) {
             Traversal::Path { path, .. } => (file, path),
             Traversal::External { .. } => match file.external_owner(dset_name, MAX_EXTERNAL_HOPS) {
@@ -6440,6 +6437,9 @@ impl Hdf5Reader {
         // virtual dataset is read the same way this one is.
         let access = &view.access;
 
+        // Consecutive mappings mostly name one file, and finding it is a
+        // lock, a cache probe and a handle lookup per mapping.
+        let mut last_file: Option<(&str, Option<&Hdf5Reader>)> = None;
         for mapping in plan.meeting(starts, counts) {
             let virtual_sel = mapping.virtual_selection.resolve(dims).map_err(|e| {
                 crate::io::IoError::InvalidState(format!(
@@ -6455,13 +6455,19 @@ impl Hdf5Reader {
             // `H5D__virtual_open_source_dset` opens the source for the read
             // and `H5D__virtual_reset_source_dset` closes it again, so the
             // read holds nothing past the mapping.
-            let Some(src) = self.open_source(
-                origin,
-                name,
-                &mapping.source_file_name,
-                &mapping.source_dset_name,
-                access,
-            )?
+            let file_name = mapping.source_file_name.as_str();
+            let file = match last_file {
+                Some((last, file)) if last == file_name => file,
+                _ => {
+                    let file = self.vds_source_file(origin, name, file_name);
+                    last_file = Some((file_name, file));
+                    file
+                }
+            };
+            let Some(file) = file else {
+                continue;
+            };
+            let Some(src) = self.open_source(origin, file, &mapping.source_dset_name, access)?
             else {
                 continue;
             };
