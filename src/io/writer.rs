@@ -9479,6 +9479,21 @@ impl Hdf5Writer {
             .ok_or_else(|| crate::io::IoError::NotFound(name.to_string()))
     }
 
+    /// The tree path of the live group `path` names, the group twin of
+    /// [`open_dataset_index`](Self::open_dataset_index).
+    pub(crate) fn open_group_path(&self, path: &str) -> IoResult<String> {
+        self.reject_external_traversal(path)?;
+        self.reject_preserved_object(path)?;
+        let canonical = self.canonical_group_path(path);
+        if canonical == "/" {
+            return Ok(canonical);
+        }
+        let gi = self
+            .group_index(&canonical)
+            .map_err(|_| crate::io::IoError::NotFound(path.to_string()))?;
+        Ok(self.grp(gi).lock().name.clone())
+    }
+
     /// Refuse a caller path that names an object the reopen kept by its bytes
     /// rather than modelling.
     ///

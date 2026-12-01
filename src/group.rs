@@ -272,7 +272,7 @@ impl H5Group {
             // In write mode the handle stores the tree path, so a path
             // through hard links resolves once here and every operation
             // made through the handle lands on the link's target.
-            H5FileInner::Writer(writer) => writer.canonical_group_path(&full_name),
+            H5FileInner::Writer(writer) => writer.open_group_path(&full_name)?,
             H5FileInner::Closed => full_name,
         };
         drop(inner);
