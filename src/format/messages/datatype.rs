@@ -1865,8 +1865,7 @@ impl DatatypeMessage {
         versions: &mut Vec<DatatypeNodeVersion>,
     ) -> FormatResult<(Self, usize)> {
         // Variable-length types carry no version-dependent property
-        // layout at all: libhdf5 only checks that the parent's version
-        // does not exceed this one.
+        // layout at all.
         let vlen_type = flags0 & 0x0F;
         if vlen_type > 1 {
             return Err(FormatError::InvalidData(format!(
@@ -1906,12 +1905,8 @@ impl DatatypeMessage {
         depth: usize,
         versions: &mut Vec<DatatypeNodeVersion>,
     ) -> FormatResult<(Self, usize)> {
-        // "There should be no array datatypes with version < 2"
-        // (`H5Odtype.c`); the separate array class replaced the
-        // intrinsic arrayness of v1 compound members.
-        if version < ARRAY_MIN_VERSION {
-            return Err(FormatError::InvalidVersion(version));
-        }
+        // A version-1 array is read as version 2: `H5O_DTYPE_CHECK_VERSION`
+        // upgrades it unless libhdf5 was built with strict format checks.
         let mut pos = 8;
 
         // ndims: u8
@@ -2576,16 +2571,13 @@ mod tests {
         }
     }
 
-    /// An array datatype below version 2 does not exist in the format.
     #[test]
-    fn decode_rejects_array_version_1() {
+    fn decode_reads_an_array_at_version_1_as_version_2() {
         let msg = DatatypeMessage::array(vec![2], DatatypeMessage::f32_type());
         let v1 = with_version(msg.encode(&ctx()), 1);
-        let err = DatatypeMessage::decode(&v1, &ctx()).unwrap_err();
-        assert!(
-            matches!(err, FormatError::InvalidVersion(1)),
-            "unexpected error: {err:?}"
-        );
+        let (decoded, consumed) = DatatypeMessage::decode(&v1, &ctx()).unwrap();
+        assert_eq!(decoded, msg);
+        assert_eq!(consumed, v1.len());
     }
 
     // ---- byte order ----
