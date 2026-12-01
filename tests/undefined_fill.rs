@@ -40,3 +40,33 @@ fn a_rewrite_keeps_the_fill_value_undefined() {
     drop(f);
     std::fs::remove_file(&p).ok();
 }
+
+fn assert_no_data(f: &H5File) {
+    for name in ["contig", "chunked"] {
+        let d = f.dataset(name).unwrap();
+        let errors = [
+            d.read_raw::<i32>().unwrap_err(),
+            d.read_slice::<i32>(&[1], &[2]).unwrap_err(),
+        ];
+        for err in errors {
+            assert!(
+                err.to_string().contains("no data can be read"),
+                "{name}: {err}"
+            );
+        }
+    }
+    assert_eq!(
+        f.dataset("never").unwrap().read_raw::<i32>().unwrap(),
+        [0; 4]
+    );
+}
+
+#[test]
+fn an_unwritten_dataset_with_no_fill_value_has_no_data() {
+    assert_no_data(&H5File::open(fixture()).unwrap());
+    let p = copy("unwritten");
+    let f = H5File::open_rw(&p).unwrap();
+    assert_no_data(&f);
+    f.close().unwrap();
+    std::fs::remove_file(&p).ok();
+}

@@ -24,7 +24,9 @@ use crate::format::messages::data_layout::DataLayoutMessage;
 use crate::format::messages::dataspace::DataspaceMessage;
 use crate::format::messages::datatype::{DatatypeMessage, OldReferenceKind, ReferenceEncoding};
 use crate::format::messages::external_file_list::ExternalFileListMessage;
-use crate::format::messages::fill_value::{try_tiled_fill, DecodedFill, FillState};
+use crate::format::messages::fill_value::{
+    try_tiled_fill, DecodedFill, FillState, FILL_TIME_NEVER,
+};
 use crate::format::messages::filter::{self, FilterPipeline};
 use crate::format::messages::link::LinkMessage;
 use crate::format::messages::link::LinkTarget;
@@ -1997,6 +1999,37 @@ where
     define(image)?;
     unsafe { out.set_len(count) };
     Ok(out)
+}
+
+/// `H5D__read`'s early exit for a dataset with no storage allocated (no
+/// contiguous block, chunk index or external file list): `out` reads as the
+/// fill value, and `true` says nothing is left to read. A dataset with no
+/// fill value defined and a fill time other than never has no data at all,
+/// and libhdf5 refuses the read.
+fn read_unallocated(info: &DatasetReadInfo, out: &mut [u8]) -> IoResult<bool> {
+    let allocated = match &info.layout {
+        DataLayoutMessage::Contiguous { address, .. } => {
+            *address != UNDEF_ADDR || !info.external_files.is_empty()
+        }
+        DataLayoutMessage::ChunkedV3 { b_tree_address, .. } => *b_tree_address != UNDEF_ADDR,
+        DataLayoutMessage::ChunkedV4 { index_address, .. } => *index_address != UNDEF_ADDR,
+        DataLayoutMessage::Compact { .. } | DataLayoutMessage::Virtual { .. } => true,
+    };
+    if allocated {
+        return Ok(false);
+    }
+    if out.is_empty() {
+        return Ok(true);
+    }
+    if info.fill == FillState::Undefined && info.fill_write_time != FILL_TIME_NEVER {
+        return Err(crate::io::IoError::InvalidState(format!(
+            "dataset '{}' has no storage allocated and no fill value defined, so no data \
+             can be read",
+            info.name
+        )));
+    }
+    fill_tiled_into(out, info.fill.element()?);
+    Ok(true)
 }
 
 /// Fill an existing buffer in place with the dataset's tiled fill value (or
@@ -5892,6 +5925,9 @@ impl Hdf5Reader {
         dst: ReadDst,
     ) -> IoResult<()> {
         let info = &self.datasets[pos];
+        if read_unallocated(info, out)? {
+            return Ok(());
+        }
 
         let layout = &info.layout;
         let pipeline = &info.filter_pipeline;
@@ -5904,19 +5940,14 @@ impl Hdf5Reader {
                 read_external_file_bytes(external_files, prefix.as_deref(), 0, out)?;
             }
             DataLayoutMessage::Contiguous { address, .. } => {
-                if *address == UNDEF_ADDR {
-                    // Never-written contiguous data reads back as the fill value.
-                    fill_tiled_into(out, fill.element()?);
-                } else {
-                    self.read_contiguous_run(
-                        &info.name,
-                        *address,
-                        0,
-                        out,
-                        dst,
-                        self.dataset_stamps(pos),
-                    )?;
-                }
+                self.read_contiguous_run(
+                    &info.name,
+                    *address,
+                    0,
+                    out,
+                    dst,
+                    self.dataset_stamps(pos),
+                )?;
             }
             DataLayoutMessage::Compact { data } => {
                 let n = out.len().min(data.len());
@@ -7053,6 +7084,9 @@ impl Hdf5Reader {
                 "read_slice does not support scalar datasets; use read_dataset_raw".into(),
             ));
         }
+        if read_unallocated(info, out)? {
+            return Ok(());
+        }
 
         match &info.layout {
             DataLayoutMessage::Contiguous { .. } if !external_files.is_empty() => {
@@ -7078,35 +7112,30 @@ impl Hdf5Reader {
                 )?;
             }
             DataLayoutMessage::Contiguous { address, .. } => {
-                if *address == UNDEF_ADDR {
-                    // Never-written: the selection reads back as the fill value.
-                    fill_tiled_into(out, fill.element()?);
-                } else {
-                    // Read each maximal contiguous run straight into `out`.
-                    // Trailing full-selected dimensions coalesce, so a slice
-                    // like `[:, r0:r1, :]` of `[nproj, nz, nx]` becomes `nproj`
-                    // reads of `(r1-r0)*nx` elements instead of `nproj*(r1-r0)`
-                    // per-`nx`-row reads. The 1-D case folds to a single run.
-                    // The runs cover the whole selection, so every byte of `out`
-                    // is written.
-                    let stamps = self.dataset_stamps(pos);
-                    for_each_contiguous_run(
-                        dims,
-                        starts,
-                        counts,
-                        element_size,
-                        |src_off, out_off, len| {
-                            self.read_contiguous_run(
-                                &info.name,
-                                *address,
-                                src_off,
-                                &mut out[out_off..out_off + len],
-                                dst,
-                                stamps,
-                            )
-                        },
-                    )?;
-                }
+                // Read each maximal contiguous run straight into `out`.
+                // Trailing full-selected dimensions coalesce, so a slice
+                // like `[:, r0:r1, :]` of `[nproj, nz, nx]` becomes `nproj`
+                // reads of `(r1-r0)*nx` elements instead of `nproj*(r1-r0)`
+                // per-`nx`-row reads. The 1-D case folds to a single run.
+                // The runs cover the whole selection, so every byte of `out`
+                // is written.
+                let stamps = self.dataset_stamps(pos);
+                for_each_contiguous_run(
+                    dims,
+                    starts,
+                    counts,
+                    element_size,
+                    |src_off, out_off, len| {
+                        self.read_contiguous_run(
+                            &info.name,
+                            *address,
+                            src_off,
+                            &mut out[out_off..out_off + len],
+                            dst,
+                            stamps,
+                        )
+                    },
+                )?;
             }
             DataLayoutMessage::Compact { data } => {
                 // Same coalesced geometry, copying from the in-memory full
