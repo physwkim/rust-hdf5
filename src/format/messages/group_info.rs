@@ -13,6 +13,7 @@ use crate::format::{FormatError, FormatResult};
 const VERSION: u8 = 0;
 const FLAG_PHASE_CHANGE: u8 = 0x01;
 const FLAG_ESTIMATED: u8 = 0x02;
+const ALL_FLAGS: u8 = FLAG_PHASE_CHANGE | FLAG_ESTIMATED;
 
 /// Group info message payload.
 #[derive(Debug, Clone, PartialEq, Default)]
@@ -28,6 +29,28 @@ pub struct GroupInfoMessage {
 }
 
 impl GroupInfoMessage {
+    /// `H5G_CRT_GINFO_MAX_COMPACT` and `H5G_CRT_GINFO_MIN_DENSE`.
+    pub const DEFAULT_PHASE_CHANGE: (u16, u16) = (8, 6);
+    /// `H5G_CRT_GINFO_EST_NUM_ENTRIES` and `H5G_CRT_GINFO_EST_NAME_LEN`.
+    pub const DEFAULT_ESTIMATES: (u16, u16) = (4, 8);
+
+    /// `(max_compact, min_dense)` as libhdf5 reads this message: the defaults
+    /// when the encoding does not store them.
+    pub fn phase_change(&self) -> (u16, u16) {
+        match (self.max_compact, self.min_dense) {
+            (Some(max_compact), Some(min_dense)) => (max_compact, min_dense),
+            _ => Self::DEFAULT_PHASE_CHANGE,
+        }
+    }
+
+    /// `(est_num_entries, est_name_len)` as libhdf5 reads this message.
+    pub fn estimates(&self) -> (u16, u16) {
+        match (self.est_num_entries, self.est_name_len) {
+            (Some(entries), Some(name_len)) => (entries, name_len),
+            _ => Self::DEFAULT_ESTIMATES,
+        }
+    }
+
     /// Group info with phase-change thresholds.
     pub fn with_phase_change(max_compact: u16, min_dense: u16) -> Self {
         Self {
@@ -92,6 +115,11 @@ impl GroupInfoMessage {
         }
 
         let flags = buf[1];
+        if flags & !ALL_FLAGS != 0 {
+            return Err(FormatError::InvalidData(format!(
+                "bad flag value {flags:#04x} for a group info message"
+            )));
+        }
         let mut pos = 2;
 
         let (max_compact, min_dense) = if (flags & FLAG_PHASE_CHANGE) != 0 {
@@ -190,6 +218,29 @@ mod tests {
         let (decoded, consumed) = GroupInfoMessage::decode(&encoded).unwrap();
         assert_eq!(consumed, 10);
         assert_eq!(decoded, msg);
+    }
+
+    #[test]
+    fn unstored_values_read_as_the_defaults() {
+        let msg = GroupInfoMessage::default();
+        assert_eq!(msg.phase_change(), (8, 6));
+        assert_eq!(msg.estimates(), (4, 8));
+        let msg = GroupInfoMessage {
+            max_compact: Some(20),
+            min_dense: Some(10),
+            est_num_entries: Some(30),
+            est_name_len: Some(40),
+        };
+        assert_eq!(msg.phase_change(), (20, 10));
+        assert_eq!(msg.estimates(), (30, 40));
+    }
+
+    #[test]
+    fn an_unknown_flag_does_not_decode() {
+        assert!(matches!(
+            GroupInfoMessage::decode(&[0, 0x04]),
+            Err(FormatError::InvalidData(_))
+        ));
     }
 
     #[test]

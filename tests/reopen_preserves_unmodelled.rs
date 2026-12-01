@@ -1330,3 +1330,98 @@ fn attribute_phase_change_values_survive_a_reopen() {
         std::fs::remove_dir_all(&dir).ok();
     }
 }
+
+/// A group's Group Info message holds its link phase change and its link
+/// estimates. The rewrite emitted a default message in its place, so libhdf5
+/// read 8/6 and 4/8 back, and the rewrite spilled or kept links by thresholds
+/// the group never had. Tracking link creation order is what gives a group
+/// made at the earliest bound a Group Info message at all.
+#[test]
+fn group_info_values_survive_a_reopen() {
+    let Some(py) = python() else { return };
+    for libver in ["earliest", "latest"] {
+        let dir = tmp_dir("group_info");
+        let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
+        py_run(
+            py,
+            &orig,
+            &work,
+            &format!(
+                "import ctypes, glob, os, sys\n\
+                 from h5py import h5p, h5f, h5g\n\
+                 so = sorted(glob.glob(os.path.join(sys.prefix, 'lib', 'libhdf5.so.*'))) or sorted(\n\
+                 \x20   glob.glob(os.path.join(os.path.dirname(h5py.__file__), '..', 'h5py.libs', 'libhdf5-*.so*')))\n\
+                 if not so:\n\
+                 \x20   raise SystemExit(0)\n\
+                 h5 = ctypes.CDLL(so[0])\n\
+                 h5.H5Pset_link_phase_change.argtypes = [ctypes.c_int64, ctypes.c_uint, ctypes.c_uint]\n\
+                 h5.H5Pset_est_link_info.argtypes = [ctypes.c_int64, ctypes.c_uint, ctypes.c_uint]\n\
+                 fapl = h5p.create(h5p.FILE_ACCESS)\n\
+                 fapl.set_libver_bounds(h5f.LIBVER_{}, h5f.LIBVER_LATEST)\n\
+                 fid = h5f.create(ORIG.encode(), h5f.ACC_TRUNC, fapl=fapl)\n\
+                 for name, phase, est in [(b'g', (20, 10), (30, 40)), (b'h', (2, 1), (2, 3))]:\n\
+                 \x20   gcpl = h5p.create(h5p.GROUP_CREATE)\n\
+                 \x20   assert h5.H5Pset_link_phase_change(gcpl.id, *phase) >= 0\n\
+                 \x20   assert h5.H5Pset_est_link_info(gcpl.id, *est) >= 0\n\
+                 \x20   gcpl.set_link_creation_order(h5p.CRT_ORDER_TRACKED)\n\
+                 \x20   h5g.create(fid, name, gcpl=gcpl).close()\n\
+                 fid.close()\n\
+                 with h5py.File(ORIG, 'r+') as f:\n\
+                 \x20   for i in range(12):\n\
+                 \x20       f['g'].create_group('c%02d' % i)\n\
+                 \x20   for i in range(2):\n\
+                 \x20       f['h'].create_group('c%02d' % i)\n",
+                libver.to_uppercase()
+            ),
+        );
+        if !orig.exists() {
+            return;
+        }
+        std::fs::copy(&orig, &work).unwrap();
+        {
+            let file = rust_hdf5::H5File::open_rw(&work).expect("open_rw");
+            let root = file.root_group();
+            let (g, h) = (root.group("g").unwrap(), root.group("h").unwrap());
+            g.create_group("added").unwrap();
+            h.create_group("added").unwrap();
+            assert_eq!(
+                g.link_storage().unwrap(),
+                rust_hdf5::LinkStorage::Compact,
+                "{libver}"
+            );
+            assert_eq!(
+                h.link_storage().unwrap(),
+                rust_hdf5::LinkStorage::Dense,
+                "{libver}"
+            );
+            file.close().unwrap();
+        }
+        py_run(
+            py,
+            &orig,
+            &work,
+            "import ctypes, glob, os, sys\n\
+             so = sorted(glob.glob(os.path.join(sys.prefix, 'lib', 'libhdf5.so.*'))) or sorted(\n\
+             \x20   glob.glob(os.path.join(os.path.dirname(h5py.__file__), '..', 'h5py.libs', 'libhdf5-*.so*')))\n\
+             h5 = ctypes.CDLL(so[0])\n\
+             def ginfo(g):\n\
+             \x20   cp = g.id.get_create_plist()\n\
+             \x20   v = [ctypes.c_uint() for _ in range(4)]\n\
+             \x20   assert h5.H5Pget_link_phase_change(ctypes.c_int64(cp.id), ctypes.byref(v[0]), ctypes.byref(v[1])) >= 0\n\
+             \x20   assert h5.H5Pget_est_link_info(ctypes.c_int64(cp.id), ctypes.byref(v[2]), ctypes.byref(v[3])) >= 0\n\
+             \x20   return tuple(x.value for x in v)\n\
+             with h5py.File(WORK, 'r+') as f:\n\
+             \x20   g, h = f['g'], f['h']\n\
+             \x20   assert ginfo(g) == (20, 10, 30, 40), ginfo(g)\n\
+             \x20   assert ginfo(h) == (2, 1, 2, 3), ginfo(h)\n\
+             \x20   assert h5py.h5o.get_info(g.id).meta_size.obj.heap_size == 0\n\
+             \x20   assert h5py.h5o.get_info(h.id).meta_size.obj.heap_size > 0\n\
+             \x20   assert sorted(g) == sorted(['added'] + ['c%02d' % i for i in range(12)])\n\
+             \x20   assert sorted(h) == ['added', 'c00', 'c01']\n\
+             \x20   g.create_group('more')\n\
+             with h5py.File(WORK, 'r') as f:\n\
+             \x20   assert len(f['g']) == 14\n",
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}

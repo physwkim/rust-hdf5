@@ -2849,7 +2849,7 @@ enum ObjectPlan {
     /// A dataset the rewrite can rebuild.
     Dataset(Box<DatasetParts>),
     /// A group the rewrite can rebuild, and the links it holds.
-    Group(GroupParts),
+    Group(Box<GroupParts>),
     /// A committed datatype, carried by its header's messages.
     Datatype(Box<DatatypeParts>),
     /// An object this writer cannot model, and why. Its header is never
@@ -2965,6 +2965,7 @@ struct GroupParts {
     track_order: TrackOrder,
     times: HeaderTimes,
     attr_phase_change: Option<AttrPhaseChange>,
+    group_info: Option<GroupInfoMessage>,
     dense: DenseCarry,
     /// The symbol-table storage a classic group's header names — the blocks
     /// the rewrite supersedes. `None` for a link-message group, which has
@@ -3003,6 +3004,7 @@ enum CollectedObject {
         track_order: TrackOrder,
         times: HeaderTimes,
         attr_phase_change: Option<AttrPhaseChange>,
+        group_info: Option<GroupInfoMessage>,
         dense: DenseCarry,
         stab: Option<StabExtents>,
         nlink: u32,
@@ -3055,7 +3057,8 @@ impl<'a> ReopenWalk<'a> {
         use crate::format::messages::shared::MSG_FLAG_SHARED;
         use crate::format::messages::{
             MSG_ATTRIBUTE, MSG_DATASPACE, MSG_DATATYPE, MSG_DATA_LAYOUT, MSG_EXTERNAL_FILE_LIST,
-            MSG_FILL_VALUE, MSG_FILTER_PIPELINE, MSG_LINK, MSG_LINK_INFO, MSG_SYMBOL_TABLE,
+            MSG_FILL_VALUE, MSG_FILTER_PIPELINE, MSG_GROUP_INFO, MSG_LINK, MSG_LINK_INFO,
+            MSG_SYMBOL_TABLE,
         };
 
         // The whole chain, messages and blocks alike: a filter pipeline or an
@@ -3116,6 +3119,7 @@ impl<'a> ReopenWalk<'a> {
         let mut old_fill = None;
         let mut external = None;
         let mut links = Vec::new();
+        let mut group_info = None;
         let mut stab = None;
         // A datatype, dataspace or layout message says the object is not a
         // group, whether or not the three a dataset needs are all there.
@@ -3133,6 +3137,7 @@ impl<'a> ReopenWalk<'a> {
                     | MSG_ATTRIBUTE
                     | MSG_LINK
                     | MSG_LINK_INFO
+                    | MSG_GROUP_INFO
                     | MSG_SYMBOL_TABLE
             );
             // A shared message holds a reference to where its body lives, not
@@ -3267,6 +3272,10 @@ impl<'a> ReopenWalk<'a> {
                             (l, bytes)
                         }));
                     }
+                }
+                MSG_GROUP_INFO if group_info.is_none() => {
+                    let (ginfo, _) = consume!(GroupInfoMessage::decode(&msg.data), "group info");
+                    group_info = Some(ginfo);
                 }
                 MSG_SYMBOL_TABLE => {
                     // A classic group keeps no link message at all: its links
@@ -3440,20 +3449,21 @@ impl<'a> ReopenWalk<'a> {
                 "it carries a datatype, dataspace or layout message but not the three a \
                  dataset is built from; this writer models only groups and datasets",
             )),
-            _ => Ok(ObjectPlan::Group(GroupParts {
+            _ => Ok(ObjectPlan::Group(Box::new(GroupParts {
                 header_blocks,
                 attributes,
                 links,
                 track_order,
                 times,
                 attr_phase_change: header.attr_phase_change,
+                group_info,
                 dense: DenseCarry {
                     attrs: dense_attrs,
                     links: dense_links,
                 },
                 stab,
                 nlink,
-            })),
+            }))),
         }
     }
 
@@ -3535,6 +3545,7 @@ impl<'a> ReopenWalk<'a> {
                             track_order: parts.track_order,
                             times: parts.times,
                             attr_phase_change: parts.attr_phase_change,
+                            group_info: parts.group_info,
                             dense: parts.dense,
                             stab: parts.stab,
                             nlink: parts.nlink,
@@ -4695,6 +4706,9 @@ pub struct Hdf5Writer {
     /// The attribute phase change each reopened object's header stores; every
     /// other object has the default.
     attr_phase_change: HashMap<AttrScope, AttrPhaseChange>,
+    /// The Group Info message each reopened group's header stores; every
+    /// other group has the default.
+    group_info: HashMap<LinkScope, GroupInfoMessage>,
     /// Where this file's superblock version comes from. The single owner of
     /// the reopen invariant — see [`SuperblockVersion`] and
     /// [`superblock_version_for`](Self::superblock_version_for).
@@ -5595,15 +5609,6 @@ pub(crate) enum LinkScope {
     Group(usize),
 }
 
-/// Links `H5G__obj_create_real` sizes a new group's object header for
-/// (`H5G_CRT_GINFO_EST_NUM_ENTRIES`), and the name length it assumes for each
-/// (`H5G_CRT_GINFO_EST_NAME_LEN`). Together with the link info and group info
-/// messages they are the whole of chunk 0 — see
-/// [`chunk0_capacity`](Hdf5Writer::chunk0_capacity).
-const EST_LINK_COUNT: usize = 4;
-/// See [`EST_LINK_COUNT`].
-const EST_LINK_NAME_LEN: usize = 8;
-
 /// Messages a shared-message index keeps in list form before it becomes a v2
 /// B-tree (`H5F_CRT_SHMSG_LIST_MAX_DEF`).
 const DEFAULT_SOHM_LIST_MAX: u16 = 50;
@@ -5611,11 +5616,6 @@ const DEFAULT_SOHM_LIST_MAX: u16 = 50;
 /// Messages a shared-message B-tree index drops to before it reverts to a
 /// list (`H5F_CRT_SHMSG_BTREE_MIN_DEF`).
 const DEFAULT_SOHM_BTREE_MIN: u16 = 40;
-
-/// Links a group header keeps before libhdf5 spills the whole set to dense
-/// storage (`H5G_CRT_GINFO_MAX_COMPACT`). This writer emits no phase-change
-/// values in the Group Info message, so the default is what applies.
-const MAX_COMPACT_LINKS: usize = 8;
 
 /// Bytes a compact dataset's raw image may occupy.
 ///
@@ -5779,6 +5779,7 @@ impl Hdf5Writer {
             root_unseen_links: 0,
             unseen_links: HashMap::new(),
             attr_phase_change: HashMap::new(),
+            group_info: HashMap::new(),
             // A new file starts at the oldest superblock the generation it was
             // created in allows, and finalize raises it if the content needs a
             // newer one.
@@ -6759,7 +6760,7 @@ impl Hdf5Writer {
         // than rewritten into whatever this writer could read of it.
         let mut walk = ReopenWalk::new(&mut handle, &meta, root_addr);
         let root = match walk.plan(root_addr)? {
-            ObjectPlan::Group(parts) => parts,
+            ObjectPlan::Group(parts) => *parts,
             ObjectPlan::Dataset(_) => {
                 return Err(crate::io::IoError::InvalidState(
                     "cannot open this file for appending: its root object is a dataset, \
@@ -6789,6 +6790,11 @@ impl Hdf5Writer {
         let mut attr_phase_change: HashMap<AttrScope, AttrPhaseChange> = root
             .attr_phase_change
             .map(|p| (AttrScope::Root, p))
+            .into_iter()
+            .collect();
+        let mut group_info: HashMap<LinkScope, GroupInfoMessage> = root
+            .group_info
+            .map(|g| (LinkScope::Root, g))
             .into_iter()
             .collect();
         let root_dense = root.dense;
@@ -6875,6 +6881,7 @@ impl Hdf5Writer {
         let mut group_stabs: Vec<(String, StabExtents)> = Vec::new();
         let mut group_nlink: Vec<(String, u32)> = Vec::new();
         let mut group_phase: Vec<(String, AttrPhaseChange)> = Vec::new();
+        let mut group_ginfo: Vec<(String, GroupInfoMessage)> = Vec::new();
         for (entry, object) in link_entries {
             let HardEntry {
                 path: name,
@@ -6888,12 +6895,14 @@ impl Hdf5Writer {
                     track_order,
                     times,
                     attr_phase_change,
+                    group_info,
                     dense,
                     stab,
                     nlink,
                 } => {
                     group_nlink.push((name.clone(), nlink));
                     group_phase.extend(attr_phase_change.map(|p| (name.clone(), p)));
+                    group_ginfo.extend(group_info.map(|g| (name.clone(), g)));
                     group_dense.push((name.clone(), dense));
                     if let Some(stab) = stab {
                         group_stabs.push((name.clone(), stab));
@@ -7398,6 +7407,11 @@ impl Hdf5Writer {
                 .get(&format!("/{name}"))
                 .map(|&g| (AttrScope::Group(g), p))
         }));
+        group_info.extend(group_ginfo.into_iter().filter_map(|(name, g)| {
+            group_index_map
+                .get(&format!("/{name}"))
+                .map(|&gidx| (LinkScope::Group(gidx), g))
+        }));
         let symbol_tables = SymbolTables {
             found: stabs.keys().copied().collect(),
             superseded: Slot::new(stabs, &epoch),
@@ -7452,6 +7466,7 @@ impl Hdf5Writer {
             root_unseen_links,
             unseen_links: HashMap::new(),
             attr_phase_change,
+            group_info,
             // The version the file already has, written back unchanged.
             superblock_version: SuperblockVersion::Existing(version),
             // The reopened file's own policy, so objects added in this
@@ -9547,9 +9562,9 @@ impl Hdf5Writer {
     /// this writer's exact fit is the same answer.
     ///
     /// A group is the exception: `H5G__obj_create_real` (H5Gobj.c:219) sizes
-    /// its header for the link info and group info messages plus
-    /// `H5G_CRT_GINFO_EST_NUM_ENTRIES` links of `H5G_CRT_GINFO_EST_NAME_LEN`
-    /// characters, and nothing else — attributes above all — is in that
+    /// its header for the link info and group info messages plus the
+    /// estimated links the group info message stores, when that many would
+    /// still be compact, and nothing else — attributes above all — is in that
     /// estimate. The Link Info message is what identifies one: it is the
     /// message that makes an object a new-format group, and
     /// `H5G__obj_get_linfo` uses it for exactly this question.
@@ -9572,10 +9587,24 @@ impl Hdf5Writer {
         let Some(link_info) = sized(MSG_LINK_INFO) else {
             return usize::MAX;
         };
-        // One estimated hard link: version, flags, a one-byte name length for
-        // a name this short, the name, and the object header address.
-        let link = envelope + 1 + 1 + 1 + EST_LINK_NAME_LEN + self.ctx.sizeof_addr as usize;
-        link_info + sized(MSG_GROUP_INFO).unwrap_or(0) + EST_LINK_COUNT * link
+        let ginfo = header
+            .messages
+            .iter()
+            .find(|m| m.msg_type == MSG_GROUP_INFO)
+            .and_then(|m| GroupInfoMessage::decode(&m.data).ok())
+            .map(|(g, _)| g)
+            .unwrap_or_default();
+        let (est_entries, est_name_len) = ginfo.estimates();
+        let (max_compact, _) = ginfo.phase_change();
+        // One estimated hard link, sized as libhdf5 sizes it: an empty name
+        // (so a one-byte length field) plus `est_name_len` extra bytes.
+        let link = envelope + 1 + 1 + 1 + usize::from(est_name_len) + self.ctx.sizeof_addr as usize;
+        let links = usize::from(est_entries) * link;
+        let mut capacity = link_info + sized(MSG_GROUP_INFO).unwrap_or(0);
+        if est_entries <= max_compact && links <= MAX_MESSAGE_SIZE {
+            capacity += links;
+        }
+        capacity
     }
 
     /// The object an object reference's path names, as a hard-link target;
@@ -10472,10 +10501,16 @@ impl Hdf5Writer {
     /// A link a reopen carried through by its bytes pins the group to compact
     /// storage: dense storage would have to re-encode each link into the
     /// heap, which is exactly the byte fidelity preserving them is for.
-    fn links_need_dense(&self, links: &[GroupLink]) -> bool {
+    fn links_need_dense(&self, scope: LinkScope, links: &[GroupLink]) -> bool {
+        let (max_compact, _) = self.group_info(scope).phase_change();
         !links.iter().any(|l| l.preserved)
-            && (links.len() > MAX_COMPACT_LINKS
+            && (links.len() > usize::from(max_compact)
                 || links.iter().any(|l| l.encoded.len() > MAX_MESSAGE_SIZE))
+    }
+
+    /// The Group Info message `scope`'s header carries.
+    fn group_info(&self, scope: LinkScope) -> GroupInfoMessage {
+        self.group_info.get(&scope).cloned().unwrap_or_default()
     }
 
     /// The single owner of link emission into a group object header: the Link
@@ -10523,7 +10558,7 @@ impl Hdf5Writer {
             header.add_message(MSG_SYMBOL_TABLE, 0x00, stab.encode(&self.ctx));
             return;
         }
-        let dense = self.links_need_dense(links);
+        let dense = self.links_need_dense(scope, links);
         let link_info = self.dense_links.lock().get(&scope).cloned();
         let link_info = link_info.unwrap_or_else(|| {
             let mut info = LinkInfoMessage::compact();
@@ -10554,7 +10589,7 @@ impl Hdf5Writer {
         header.add_message(
             MSG_GROUP_INFO,
             MSG_FLAG_CONSTANT,
-            GroupInfoMessage::default().encode(),
+            self.group_info(scope).encode(),
         );
         if dense {
             return;
@@ -10591,7 +10626,7 @@ impl Hdf5Writer {
             }
             self.release_superseded_dense_links(LinkScope::Group(gi))?;
             let links = self.group_links(LinkScope::Group(gi), order);
-            if self.links_need_dense(&links) {
+            if self.links_need_dense(LinkScope::Group(gi), &links) {
                 scopes.push((LinkScope::Group(gi), links, order));
             }
         }
@@ -10599,7 +10634,7 @@ impl Hdf5Writer {
         if !self.uses_symbol_table(LinkScope::Root, root_order) {
             self.release_superseded_dense_links(LinkScope::Root)?;
             let root_links = self.group_links(LinkScope::Root, root_order);
-            if self.links_need_dense(&root_links) {
+            if self.links_need_dense(LinkScope::Root, &root_links) {
                 scopes.push((LinkScope::Root, root_links, root_order));
             }
         }
@@ -18689,7 +18724,7 @@ impl Hdf5Writer {
         if self.uses_symbol_table(scope, order) {
             return (LinkStorage::SymbolTable, CreationOrder::Untracked);
         }
-        let storage = if self.links_need_dense(&self.group_links(scope, order)) {
+        let storage = if self.links_need_dense(scope, &self.group_links(scope, order)) {
             LinkStorage::Dense
         } else {
             LinkStorage::Compact
