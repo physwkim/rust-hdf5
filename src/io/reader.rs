@@ -981,7 +981,7 @@ pub struct CommittedDatatypeInfo {
     /// names.
     datatype: Result<DatatypeMessage, String>,
     /// Attributes attached to the committed datatype itself.
-    attributes: Vec<AttributeMessage>,
+    attributes: ObjectAttributes,
 }
 
 impl CommittedDatatypeInfo {
@@ -991,7 +991,7 @@ impl CommittedDatatypeInfo {
     }
 
     /// The attributes attached to the committed datatype.
-    pub fn attributes(&self) -> &[AttributeMessage] {
+    pub fn attributes(&self) -> &ObjectAttributes {
         &self.attributes
     }
 }
@@ -4347,16 +4347,7 @@ impl Hdf5Reader {
                     }
                 })
             });
-        let attributes = header
-            .messages
-            .iter()
-            .filter(|m| m.msg_type == MSG_ATTRIBUTE && m.flags & MSG_FLAG_SHARED == 0)
-            .filter_map(|m| {
-                AttributeMessage::decode(&m.data, &meta.ctx)
-                    .ok()
-                    .map(|(a, _)| a)
-            })
-            .collect();
+        let attributes = collect_object_attributes(handle, &meta.ctx, header);
         CommittedDatatypeInfo {
             datatype,
             attributes,
@@ -4742,46 +4733,25 @@ impl Hdf5Reader {
             .map_err(|why| crate::io::IoError::Unsupported(why.to_string()))
     }
 
-    /// The attribute names of the committed datatype at `path`, in name
-    /// order — matching h5py's default iteration for the (usual) case where
-    /// the committed datatype does not track attribute creation order.
-    /// Unlike [`Self::dataset_attr_names`] and its group/root counterparts,
-    /// this path does not carry a per-attribute creation index to prefer
-    /// when the object does track it: committed-datatype attributes are
-    /// collected straight from compact header messages
-    /// ([`Self::committed_datatype`]), without the envelope's creation index
-    /// or dense-storage support the shared `AttributeEntry` collector has.
+    /// The attribute names of the committed datatype at `path` — see
+    /// [`Self::dataset_attr_names`].
     pub fn named_datatype_attr_names(&self, path: &str) -> IoResult<Vec<String>> {
-        let mut names: Vec<String> = self
-            .named_datatype_info(path)?
+        self.named_datatype_info(path)?
             .attributes()
-            .iter()
-            .map(|a| a.name.clone())
-            .collect();
-        names.sort();
-        Ok(names)
+            .ordered_names(path)
     }
 
     /// The committed datatype at `path`'s own object-header attribute count.
-    ///
-    /// Committed-datatype attributes are collected only from compact header
-    /// messages ([`Self::committed_datatype`]) — this crate does not model
-    /// dense attribute storage on a named datatype — so unlike
-    /// [`ObjectAttributes::header_count`] this is simply the count of what
-    /// [`Self::named_datatype_attr_names`] already lists, with no separate
-    /// dense-index path to fall back to.
     pub fn named_datatype_header_attr_count(&self, path: &str) -> IoResult<u64> {
-        Ok(self.named_datatype_info(path)?.attributes().len() as u64)
+        self.named_datatype_info(path)?
+            .attributes()
+            .header_count(path)
     }
 
     /// One attribute of the committed datatype at `path`, by name.
     pub fn named_datatype_attr(&self, path: &str, attr_name: &str) -> IoResult<FileAttr<'_>> {
         let (owner, info) = self.named_datatype_at(path)?;
-        info.attributes()
-            .iter()
-            .find(|a| a.name == attr_name)
-            .map(|a| owner.attr_in_file(a))
-            .ok_or_else(|| crate::io::IoError::NotFound(format!("{path}:{attr_name}")))
+        Ok(owner.attr_in_file(Self::resolve_attr(info.attributes(), path, attr_name)?))
     }
 
     /// The committed datatype object at `path`, after link traversal.
