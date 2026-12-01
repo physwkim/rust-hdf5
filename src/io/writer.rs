@@ -9433,9 +9433,13 @@ impl Hdf5Writer {
             })?;
         let locking = self.handle.lock_policy();
         let elink_prefix = self.elink_prefix.clone();
+        let libver = self.libver;
         Ok((resolved, move |path: &Path| {
             let mut writer = Hdf5Writer::open_append_with_locking(path, locking)?;
             writer.elink_prefix = elink_prefix;
+            // Not `set_libver_bound`: a classic target is not refused a bound
+            // it never asked for; `session_libver` caps it instead.
+            writer.libver = libver;
             Ok(writer)
         }))
     }

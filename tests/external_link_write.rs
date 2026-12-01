@@ -6,7 +6,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rust_hdf5::{DatatypeMessage, FileLocking, H5File, H5FileOptions};
+use rust_hdf5::format::messages::datatype::CompoundMember;
+use rust_hdf5::{DatatypeMessage, FileLocking, H5File, H5FileOptions, LibverBound};
 
 fn enabled() -> H5FileOptions {
     H5File::options().locking(FileLocking::Enabled)
@@ -237,6 +238,38 @@ fn a_committed_type_is_shared_only_within_its_own_file() {
         b.dataset("copied").unwrap().read_raw::<i32>().unwrap(),
         [3, 4]
     );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The target opens under the bound the linking file was given, as
+/// `H5L__extern_traverse` opens it with `H5F_get_access_plist` of the parent.
+#[test]
+fn the_target_opens_under_the_linking_file_s_bound() {
+    let dir = tmp_dir("libver");
+    let a = linked_pair(&dir, &dir, "b.h5");
+    let member = |name: &str, offset| CompoundMember {
+        name: name.into(),
+        offset,
+        datatype: DatatypeMessage::f32_type(),
+    };
+    let compound = DatatypeMessage::Compound {
+        size: 8,
+        members: vec![member("x", 0), member("y", 4)],
+    };
+    {
+        let file = enabled().open_rw(&a).unwrap();
+        file.set_libver_bound(LibverBound::V112).unwrap();
+        file.new_dataset::<u8>()
+            .datatype(compound)
+            .shape([2usize])
+            .create("to_b/c")
+            .unwrap()
+            .write_raw_bytes(&[0u8; 16])
+            .unwrap();
+        file.close().unwrap();
+    }
+    let b = enabled().open(dir.join("b.h5")).unwrap();
+    assert_eq!(b.object_datatype_versions("c").unwrap()[0].version, 4);
     let _ = std::fs::remove_dir_all(dir);
 }
 
