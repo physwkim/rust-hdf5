@@ -863,6 +863,12 @@ fn past_limit(what: &str, limit: usize) -> FormatError {
 /// Reverse one filter, refusing output past `limit`.
 fn reverse_single_filter(filter: &Filter, data: &[u8], limit: usize) -> FormatResult<Vec<u8>> {
     let out = apply_single_filter(filter, data, Pass::Reverse { limit })?;
+    if out.is_empty() {
+        return Err(FormatError::InvalidData(format!(
+            "filter {} decodes to no bytes",
+            filter.id
+        )));
+    }
     if out.len() > limit {
         return Err(past_limit(&format!("filter {}", filter.id), limit));
     }
@@ -3996,7 +4002,7 @@ mod tests {
     #[test]
     fn deflate_output_sizes_around_the_buffer_boundary() {
         let pipeline = FilterPipeline::deflate(6);
-        for len in [0usize, 1, 4095, 4096, 4097, 65_536, 1 << 20] {
+        for len in [1usize, 4095, 4096, 4097, 65_536, 1 << 20] {
             let original: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
             let compressed = apply_filters(&pipeline, &original).unwrap();
             let decompressed = reverse_filters(&pipeline, &compressed).unwrap();

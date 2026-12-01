@@ -146,10 +146,10 @@ fn a_0_7_8_chunk_under_another_header_is_refused() {
     }
 }
 
-/// A frame of no bytes reads as none whatever follows its header, where
+/// A frame of no bytes is refused whatever follows its header, where
 /// c-blosc 1.12 divides by its zero blocksize.
 #[test]
-fn a_frame_of_no_bytes_reads_as_none() {
+fn a_frame_of_no_bytes_is_refused() {
     let pipeline = FilterPipeline {
         filters: vec![Filter {
             id: FILTER_BLOSC,
@@ -160,5 +160,6 @@ fn a_frame_of_no_bytes_reads_as_none() {
     let frame = [
         2u8, 1, 0, 2, 0, 0, 0, 0, 0, 0, 0, 0, 20, 0, 0, 0, 0xAB, 0xCD, 0xEF, 0x01,
     ];
-    assert!(reverse_filters(&pipeline, &frame).unwrap().is_empty());
+    let err = reverse_filters(&pipeline, &frame).unwrap_err().to_string();
+    assert!(err.contains("decodes to no bytes"), "{err}");
 }
