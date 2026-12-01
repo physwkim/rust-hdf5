@@ -660,7 +660,13 @@ pub(crate) struct DatasetCell {
     /// The datasets the last live read of this one opened as virtual
     /// dataset sources: where the next read starts, which then checks it.
     reached_sources: Lock<Vec<usize>>,
+    /// The datasets of this file its mappings name, and when they were found.
+    sources: Lock<Option<(SourcesAt, Vec<usize>)>>,
 }
+
+/// The [`Hdf5Writer::names`] generation and the printf gap a dataset's
+/// sources were found at.
+type SourcesAt = (u64, u64);
 
 impl DatasetCell {
     pub(crate) fn new(info: DatasetInfo, epoch: &Epoch) -> Self {
@@ -669,6 +675,7 @@ impl DatasetCell {
             info: Slot::new(info, epoch),
             version: Counter::new(),
             reached_sources: Lock::new(Vec::new()),
+            sources: Lock::new(None),
         }
     }
 
@@ -4573,6 +4580,8 @@ pub struct Hdf5Writer {
     /// The hard links into each object from a group that still exists, with
     /// the [`Self::link_epoch`] they were counted at.
     link_counts: Lock<Option<(u64, LinkCounts)>>,
+    /// Advances with every name a create, link or rename adds.
+    names: Counter,
     /// The view [`read_live`](Self::read_live) reads through, kept while
     /// nothing it was built from has changed; see [`LiveView`].
     live: Lock<Option<LiveView>>,
@@ -5577,6 +5586,7 @@ impl Hdf5Writer {
             link_epoch,
             live_links: Lock::new(None),
             link_counts: Lock::new(None),
+            names: Counter::new(),
             live: Lock::new(None),
         })
     }
@@ -6967,6 +6977,7 @@ impl Hdf5Writer {
             link_epoch,
             live_links: Lock::new(None),
             link_counts: Lock::new(None),
+            names: Counter::new(),
             live: Lock::new(None),
         };
         // The link graph is complete only now, so this is the first point the
@@ -7307,12 +7318,14 @@ impl Hdf5Writer {
     /// index, called from every push that gives a registry entry a name.
     fn register_name(&self, name: &str, hit: NameHit) {
         self.name_index.lock().insert(name, hit);
+        self.names.bump();
     }
 
     /// Drop the index because something moved names wholesale (a group
     /// rename carries its subtree and every link path under it).
     fn forget_name_index(&self) {
         self.name_index.lock().forget();
+        self.names.bump();
     }
 
     /// Delete a dataset name, with libhdf5's `H5Ldelete` semantics: a name
@@ -17671,6 +17684,13 @@ impl Hdf5Writer {
             .live(crate::io::reader::DatasetKey::Session(index))
             .map(|open| open.access().clone())
             .unwrap_or_default();
+        let gap = access.effective_printf_gap();
+        let at = (self.names.get(), gap);
+        if let Some((built, found)) = &*self.ds(index).sources.lock() {
+            if *built == at {
+                return found.clone();
+            }
+        }
         let names: Vec<(String, String)> = self
             .ds(index)
             .lock()
@@ -17695,13 +17715,16 @@ impl Hdf5Writer {
                 found.extend(self.dataset_index(&dset.build(0)));
                 continue;
             }
-            for (j, ds) in self.dataset_refs().iter().enumerate() {
-                let d = ds.lock();
-                if !d.deleted && dset.builds(&d.name) {
-                    found.push(j);
+            let (mut j, mut first_missing) = (0u64, 0u64);
+            while j - first_missing <= gap {
+                if let Some(i) = self.dataset_index(&dset.build(j)) {
+                    found.push(i);
+                    first_missing = j + 1;
                 }
+                j += 1;
             }
         }
+        *self.ds(index).sources.lock() = Some((at, found.clone()));
         found
     }
 
