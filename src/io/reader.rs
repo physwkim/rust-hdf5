@@ -6629,9 +6629,9 @@ impl Hdf5Reader {
             _ => req,
         };
         let element_size = self.datasets[pos].datatype.element_size() as u64;
-        let dims = self.datasets[pos].dataspace.dims.clone();
+        let dims = &self.datasets[pos].dataspace.dims;
         let geo = ChunkOutputGeometry {
-            dims: &dims,
+            dims,
             chunk_dims: view.chunk_dims(),
             element_size,
         };
@@ -6642,7 +6642,7 @@ impl Hdf5Reader {
         }
 
         let cache = self.datasets.chunk_cache(pos, view.index_address());
-        let ranges = req.target.chunk_ranges(&dims, view.chunk_dims());
+        let ranges = req.target.chunk_ranges(dims, view.chunk_dims());
         let mut jobs = Vec::new();
         let mut coords = Vec::new();
         if ranges.iter().all(|r| !r.is_empty()) {
@@ -6733,16 +6733,15 @@ impl Hdf5Reader {
         let info = self
             .dataset_info_local(name)
             .ok_or_else(|| crate::io::IoError::NotFound(name.to_string()))?;
-        let dims = info.dataspace.dims.clone();
-        let layout = info.layout.clone();
-        let external_files = info.external_files.clone();
-        let total_elements: u64 = dims.iter().fold(1u64, |acc, &d| acc.saturating_mul(d));
+        let external_files = &info.external_files;
+        let total_elements: u64 =
+            (info.dataspace.dims.iter()).fold(1u64, |acc, &d| acc.saturating_mul(d));
 
-        let raw = match &layout {
+        let raw = match &info.layout {
             DataLayoutMessage::Contiguous { size, .. } if !external_files.is_empty() => {
                 let prefix = self.extfile_prefix_of(&self.view_in_force(name).access);
                 let mut buf = vec![0u8; *size as usize];
-                read_external_file_bytes(&external_files, prefix.as_deref(), 0, &mut buf)?;
+                read_external_file_bytes(external_files, prefix.as_deref(), 0, &mut buf)?;
                 buf
             }
             DataLayoutMessage::Contiguous { address, size } => {
@@ -6846,7 +6845,7 @@ impl Hdf5Reader {
         // handed, so there is nothing to zero first and nothing to copy after.
         read_image_into_new::<u8, _, _>(out_bytes as usize, |image| {
             self.read_slice_into_unconverted(name, &sel, image)?;
-            Self::apply_post_filter_conversion(image, &datatype)
+            Self::apply_post_filter_conversion(image, datatype)
         })
     }
 
@@ -6901,7 +6900,7 @@ impl Hdf5Reader {
             )));
         }
         self.read_slice_into_unconverted(name, &sel, out)?;
-        Self::apply_post_filter_conversion(out, &datatype)?;
+        Self::apply_post_filter_conversion(out, datatype)?;
         Ok(())
     }
 
@@ -6911,7 +6910,7 @@ impl Hdf5Reader {
         &self,
         name: &str,
         sel: &SliceRead,
-    ) -> IoResult<(DatatypeMessage, u64)> {
+    ) -> IoResult<(&DatatypeMessage, u64)> {
         let info = self
             .dataset_info_local(name)
             .ok_or_else(|| crate::io::IoError::NotFound(name.to_string()))?;
@@ -6920,7 +6919,7 @@ impl Hdf5Reader {
         // as such rather than as a failed allocation.
         check_hyperslab(sel.view.dims(info), sel.starts, sel.counts)?;
         let out_bytes = saturating_byte_len(sel.counts, info.datatype.element_size() as u64);
-        Ok((info.datatype.clone(), out_bytes))
+        Ok((&info.datatype, out_bytes))
     }
 
     /// Fill `out` with a hyperslab selection, before the post-filter datatype
@@ -6955,22 +6954,20 @@ impl Hdf5Reader {
         let info = self
             .dataset_info_local(name)
             .ok_or_else(|| crate::io::IoError::NotFound(name.to_string()))?;
-        let dims = view.dims(info).to_vec();
+        let dims = view.dims(info);
         let element_size = info.datatype.element_size() as u64;
-        let layout = info.layout.clone();
-        let pipeline = info.filter_pipeline.clone();
-        let fill_value = info.fill_value.clone();
-        let external_files = info.external_files.clone();
+        let fill_value = info.fill_value.as_deref();
+        let external_files = &info.external_files;
         let ndims = dims.len();
 
-        check_hyperslab(&dims, starts, counts)?;
+        check_hyperslab(dims, starts, counts)?;
         if ndims == 0 {
             return Err(crate::io::IoError::InvalidState(
                 "read_slice does not support scalar datasets; use read_dataset_raw".into(),
             ));
         }
 
-        match &layout {
+        match &info.layout {
             DataLayoutMessage::Contiguous { .. } if !external_files.is_empty() => {
                 // Same coalesced run geometry as the normal contiguous case
                 // below, but each run is read through the external file
@@ -6979,13 +6976,13 @@ impl Hdf5Reader {
                 // is exactly what `read_external_file_bytes` walks slots by.
                 let prefix = self.extfile_prefix_of(&view.access);
                 for_each_contiguous_run(
-                    &dims,
+                    dims,
                     starts,
                     counts,
                     element_size,
                     |src_off, out_off, len| {
                         read_external_file_bytes(
-                            &external_files,
+                            external_files,
                             prefix.as_deref(),
                             src_off,
                             &mut out[out_off..out_off + len],
@@ -6996,7 +6993,7 @@ impl Hdf5Reader {
             DataLayoutMessage::Contiguous { address, .. } => {
                 if *address == UNDEF_ADDR {
                     // Never-written: the selection reads back as the fill value.
-                    fill_tiled_into(out, fill_value.as_deref());
+                    fill_tiled_into(out, fill_value);
                 } else {
                     // Read each maximal contiguous run straight into `out`.
                     // Trailing full-selected dimensions coalesce, so a slice
@@ -7007,7 +7004,7 @@ impl Hdf5Reader {
                     // is written.
                     let stamps = self.dataset_stamps(name);
                     for_each_contiguous_run(
-                        &dims,
+                        dims,
                         starts,
                         counts,
                         element_size,
@@ -7028,7 +7025,7 @@ impl Hdf5Reader {
                 // Same coalesced geometry, copying from the in-memory full
                 // dataset instead of reading from the file.
                 for_each_contiguous_run(
-                    &dims,
+                    dims,
                     starts,
                     counts,
                     element_size,
@@ -7048,16 +7045,16 @@ impl Hdf5Reader {
                 self.read_chunked(
                     name,
                     ChunkReadRequest {
-                        pipeline: pipeline.as_ref(),
+                        pipeline: info.filter_pipeline.as_ref(),
                         target: ChunkTarget::Slice { starts, counts },
-                        fill_value: fill_value.as_deref(),
+                        fill_value,
                         dst,
                     },
                     out,
                 )?;
             }
             DataLayoutMessage::Virtual { .. } => {
-                fill_tiled_into(out, fill_value.as_deref());
+                fill_tiled_into(out, fill_value);
                 self.read_virtual_into(name, sel, out)?;
             }
         }
@@ -7106,8 +7103,8 @@ impl Hdf5Reader {
         let info = self
             .dataset_info_local(name)
             .ok_or_else(|| crate::io::IoError::NotFound(name.to_string()))?;
-        let dims = info.dataspace.dims.clone();
-        let datatype = info.datatype.clone();
+        let dims = &info.dataspace.dims;
+        let datatype = &info.datatype;
         let element_size = datatype.element_size() as u64;
         let rank = dims.len();
 
@@ -7185,12 +7182,12 @@ impl Hdf5Reader {
                 };
                 self.read_slice_into_unconverted(name, &sel, buf)
             },
-            &src_sel.resolve(&dims)?,
+            &src_sel.resolve(dims)?,
             &placements,
             element_size,
             out,
         )?;
-        Self::apply_post_filter_conversion(out, &datatype)
+        Self::apply_post_filter_conversion(out, datatype)
     }
 
     /// Read a list of coordinates in one call — h5py fancy indexing with a
@@ -7229,8 +7226,8 @@ impl Hdf5Reader {
         let info = self
             .dataset_info_local(name)
             .ok_or_else(|| crate::io::IoError::NotFound(name.to_string()))?;
-        let dims = info.dataspace.dims.clone();
-        let datatype = info.datatype.clone();
+        let dims = &info.dataspace.dims;
+        let datatype = &info.datatype;
         let element_size = datatype.element_size() as u64;
         let rank = dims.len();
 
@@ -7248,7 +7245,7 @@ impl Hdf5Reader {
             rank,
             points: points.to_vec(),
         });
-        let boxes = sel.to_boxes(&dims)?;
+        let boxes = sel.to_boxes(dims)?;
 
         let es = element_size as usize;
         if out.len() != points.len() * es {
@@ -7271,7 +7268,7 @@ impl Hdf5Reader {
             };
             self.read_slice_into_unconverted(name, &sel, &mut out[i * es..(i + 1) * es])?;
         }
-        Self::apply_post_filter_conversion(out, &datatype)
+        Self::apply_post_filter_conversion(out, datatype)
     }
 
     /// Read one chunk's raw (still-filtered) bytes and its filter mask —
