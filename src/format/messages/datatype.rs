@@ -32,6 +32,94 @@ const DT_VERSION_PACKED: u8 = 3;
 /// `H5O__dtype_size` accounts for the same way (H5Odtype.c:1606-1611).
 const V1_COMPOUND_MEMBER_ARRAY_BYTES: usize = 28;
 
+/// A compound member's name, byte offset and version-1 array dimensions, and
+/// where its datatype starts.
+fn decode_member_header(
+    buf: &[u8],
+    pos: usize,
+    version: u8,
+    size: u32,
+) -> FormatResult<(String, u32, Vec<u32>, usize)> {
+    let (name, mut pos) = decode_name_field(buf, pos, version, "compound")?;
+
+    // Byte offset. Versions 1 and 2 use a fixed 4-byte
+    // offset; version 3 uses limit_enc_size(size) bytes
+    // (H5VM_limit_enc_size / UINT32DECODE_VAR).
+    let offset_nbytes = if version >= DT_VERSION_PACKED {
+        limit_enc_size(size as u64)
+    } else {
+        4
+    };
+    if pos + offset_nbytes > buf.len() {
+        return Err(FormatError::BufferTooShort {
+            needed: pos + offset_nbytes,
+            available: buf.len(),
+        });
+    }
+    let offset = read_uint_le(&buf[pos..], offset_nbytes);
+    pos += offset_nbytes;
+
+    let array_dims = if version == DT_VERSION {
+        let end = pos + V1_COMPOUND_MEMBER_ARRAY_BYTES;
+        let arrayness = buf.get(pos..end).ok_or(FormatError::BufferTooShort {
+            needed: end,
+            available: buf.len(),
+        })?;
+        pos = end;
+        v1_member_array_dims(arrayness, &name)?
+    } else {
+        Vec::new()
+    };
+    Ok((name, offset, array_dims, pos))
+}
+
+/// The bytes `[offset, end)` a compound member covers, refused when its type
+/// is zero-sized or it runs past the compound's `size`.
+fn member_span(
+    name: &str,
+    offset: u32,
+    stored: u32,
+    array_dims: &[u32],
+    size: u32,
+) -> FormatResult<(u64, u64)> {
+    if stored == 0 {
+        return Err(FormatError::InvalidData(format!(
+            "compound member '{name}' has a zero-sized type"
+        )));
+    }
+    let span = array_dims
+        .iter()
+        .fold(u64::from(stored), |n, &d| n.saturating_mul(u64::from(d)));
+    let end = u64::from(offset).saturating_add(span);
+    if end > u64::from(size) {
+        return Err(FormatError::InvalidData(format!(
+            "compound member '{name}' ends at byte {end}, past the {size}-byte compound"
+        )));
+    }
+    Ok((u64::from(offset), end))
+}
+
+/// Refuses members sharing a byte or a name; `spans[i]` is `members[i]`'s.
+fn check_member_layout(members: &[CompoundMember], spans: Vec<(u64, u64)>) -> FormatResult<()> {
+    let mut order: Vec<usize> = (0..members.len()).collect();
+    order.sort_unstable_by_key(|&i| spans[i]);
+    if let Some(w) = order.windows(2).find(|w| spans[w[1]].0 < spans[w[0]].1) {
+        return Err(FormatError::InvalidData(format!(
+            "compound members '{}' and '{}' overlap",
+            members[w[0]].name, members[w[1]].name
+        )));
+    }
+    let mut names: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
+    names.sort_unstable();
+    if let Some(w) = names.windows(2).find(|w| w[0] == w[1]) {
+        return Err(FormatError::InvalidData(format!(
+            "compound member name '{}' appears twice",
+            w[0]
+        )));
+    }
+    Ok(())
+}
+
 /// The dimensions a version-1 compound member's `arrayness` bytes give it:
 /// at most four, each positive, as `H5O__dtype_decode_helper` requires before
 /// it makes the member an array of its decoded type (H5Odtype.c).
@@ -1551,68 +1639,14 @@ impl DatatypeMessage {
                     8,
                 ))
             }
-            CLASS_COMPOUND => {
-                // num_members from flags bytes 1-2 (16-bit LE)
-                let num_members = u16::from_le_bytes([flags0, flags1]) as usize;
-
-                let mut pos = 8; // past the 8-byte header
-
-                let mut members = Vec::with_capacity(num_members);
-                for _ in 0..num_members {
-                    let (name, next) = decode_name_field(buf, pos, version, "compound")?;
-                    pos = next;
-
-                    // Byte offset. Versions 1 and 2 use a fixed 4-byte
-                    // offset; version 3 uses limit_enc_size(size) bytes
-                    // (H5VM_limit_enc_size / UINT32DECODE_VAR).
-                    let offset_nbytes = if version >= DT_VERSION_PACKED {
-                        limit_enc_size(size as u64)
-                    } else {
-                        4
-                    };
-                    if pos + offset_nbytes > buf.len() {
-                        return Err(FormatError::BufferTooShort {
-                            needed: pos + offset_nbytes,
-                            available: buf.len(),
-                        });
-                    }
-                    let offset = read_uint_le(&buf[pos..], offset_nbytes);
-                    pos += offset_nbytes;
-
-                    let array_dims = if version == DT_VERSION {
-                        let end = pos + V1_COMPOUND_MEMBER_ARRAY_BYTES;
-                        let arrayness = buf.get(pos..end).ok_or(FormatError::BufferTooShort {
-                            needed: end,
-                            available: buf.len(),
-                        })?;
-                        pos = end;
-                        v1_member_array_dims(arrayness, &name)?
-                    } else {
-                        Vec::new()
-                    };
-
-                    // Member datatype (recursive)
-                    let (member_dt, dt_consumed) =
-                        Self::decode_inner(&buf[pos..], depth + 1, versions)?;
-                    pos += dt_consumed;
-
-                    let datatype = if array_dims.is_empty() {
-                        member_dt
-                    } else {
-                        Self::Array {
-                            dims: array_dims,
-                            base: Box::new(member_dt),
-                        }
-                    };
-                    members.push(CompoundMember {
-                        name,
-                        offset,
-                        datatype,
-                    });
-                }
-
-                Ok((Self::Compound { size, members }, pos))
-            }
+            CLASS_COMPOUND => Self::decode_compound(
+                buf,
+                version,
+                size,
+                u16::from_le_bytes([flags0, flags1]) as usize,
+                depth,
+                versions,
+            ),
             CLASS_ENUM => {
                 let num_members = u16::from_le_bytes([flags0, flags1]) as usize;
                 let base_size = size;
@@ -1774,6 +1808,57 @@ impl DatatypeMessage {
             ))),
         }
     }
+
+    /// The compound arm of [`decode_inner`](Self::decode_inner), kept out of
+    /// it so every other nesting level's frame does not carry these locals.
+    fn decode_compound(
+        buf: &[u8],
+        version: u8,
+        size: u32,
+        num_members: usize,
+        depth: usize,
+        versions: &mut Vec<DatatypeNodeVersion>,
+    ) -> FormatResult<(Self, usize)> {
+        if num_members == 0 {
+            return Err(FormatError::InvalidData(
+                "compound datatype has no members".into(),
+            ));
+        }
+
+        let mut pos = 8; // past the 8-byte header
+
+        let mut members = Vec::with_capacity(num_members);
+        let mut spans = Vec::with_capacity(num_members);
+        for _ in 0..num_members {
+            let (name, offset, array_dims);
+            (name, offset, array_dims, pos) = decode_member_header(buf, pos, version, size)?;
+
+            // Member datatype (recursive)
+            let (member_dt, dt_consumed) = Self::decode_inner(&buf[pos..], depth + 1, versions)?;
+            let stored =
+                u32::from_le_bytes([buf[pos + 4], buf[pos + 5], buf[pos + 6], buf[pos + 7]]);
+            pos += dt_consumed;
+
+            spans.push(member_span(&name, offset, stored, &array_dims, size)?);
+
+            let datatype = if array_dims.is_empty() {
+                member_dt
+            } else {
+                Self::Array {
+                    dims: array_dims,
+                    base: Box::new(member_dt),
+                }
+            };
+            members.push(CompoundMember {
+                name,
+                offset,
+                datatype,
+            });
+        }
+
+        check_member_layout(&members, spans)?;
+        Ok((Self::Compound { size, members }, pos))
+    }
 }
 
 // ========================================================================= Display
@@ -1852,16 +1937,16 @@ mod tests {
         // A crafted chain of vlen-of-vlen-of-... datatypes (8 bytes per
         // level) must be rejected by the depth guard, not recurse until the
         // stack overflows. Each level: byte0 = class 9 (vlen) | version 1.
-        let levels = 4096;
-        let mut buf = Vec::new();
-        for _ in 0..levels {
-            buf.extend_from_slice(&[(CLASS_VLEN | (1 << 4)), 1, 0, 0, 0, 0, 0, 0]);
+        let vlen = [(CLASS_VLEN | (1 << 4)), 1, 0, 0, 0, 0, 0, 0].as_slice();
+        // A version-3 one-byte compound whose member "a" is at offset 0.
+        let compound = [CLASS_COMPOUND | (3 << 4), 1, 0, 0, 1, 0, 0, 0, b'a', 0, 0].as_slice();
+        for level in [vlen, compound] {
+            let result = DatatypeMessage::decode(&level.repeat(4096), &ctx());
+            assert!(
+                matches!(result, Err(FormatError::InvalidData(_))),
+                "expected depth-limit error, got {result:?}"
+            );
         }
-        let result = DatatypeMessage::decode(&buf, &ctx());
-        assert!(
-            matches!(result, Err(FormatError::InvalidData(_))),
-            "expected depth-limit error, got {result:?}"
-        );
     }
 
     #[test]
@@ -2979,6 +3064,50 @@ mod tests {
         let (decoded, consumed) = DatatypeMessage::decode(&v1, &ctx()).unwrap();
         assert_eq!(consumed, v1.len());
         assert_eq!(decoded, msg);
+    }
+
+    /// The compounds `H5O__dtype_decode_helper` refuses (H5Odtype.c): no
+    /// members, a member of size zero or past the compound's end, two members
+    /// sharing bytes or a name.
+    #[test]
+    fn a_compound_libhdf5_refuses_does_not_decode() {
+        let compound = |size: u32, members: &[(&str, u32)]| {
+            DatatypeMessage::compound(
+                size,
+                members
+                    .iter()
+                    .map(|&(name, offset)| CompoundMember {
+                        name: name.to_string(),
+                        offset,
+                        datatype: DatatypeMessage::f32_type(),
+                    })
+                    .collect(),
+            )
+            .encode_at(&ctx(), LibverBound::V18)
+        };
+        let ok = compound(8, &[("x", 0), ("y", 4)]);
+        assert!(DatatypeMessage::decode(&ok, &ctx()).is_ok());
+
+        let mut zero_sized = ok.clone();
+        // 8 header, then x: "x\0" and a one-byte offset.
+        zero_sized[8 + 2 + 1 + 4..8 + 2 + 1 + 8].fill(0);
+        let cases = [
+            ("no members", compound(8, &[])),
+            ("zero-sized member", zero_sized),
+            ("past the end", compound(8, &[("x", 0), ("y", 6)])),
+            ("overlap", compound(8, &[("x", 0), ("y", 2)])),
+            (
+                "overlap out of order",
+                compound(12, &[("y", 6), ("x", 0), ("z", 3)]),
+            ),
+            ("same name", compound(8, &[("x", 0), ("x", 4)])),
+        ];
+        let accepted: Vec<&str> = cases
+            .iter()
+            .filter(|(_, bytes)| DatatypeMessage::decode(bytes, &ctx()).is_ok())
+            .map(|(case, _)| *case)
+            .collect();
+        assert!(accepted.is_empty(), "{accepted:?}");
     }
 
     /// A version-1 member whose arrayness is not zero is an array of its
