@@ -689,7 +689,7 @@ impl DataLayoutMessage {
     // ------------------------------------------------------------------ decode
 
     /// Decode a message on its own, which a version-1 or -2 contiguous one
-    /// cannot be: see [`decode_in_dataset`](Self::decode_in_dataset).
+    /// cannot be: it takes its size from its dataset's dataspace and datatype.
     pub fn decode(buf: &[u8], ctx: &FormatContext) -> FormatResult<(Self, usize)> {
         Self::decode_with(buf, ctx, |version| {
             Err(FormatError::UnsupportedFeature(format!(
