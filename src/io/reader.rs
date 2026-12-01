@@ -2061,9 +2061,26 @@ fn fill_tiled_into(out: &mut [u8], fill_value: Option<&[u8]>) {
     }
 }
 
+/// `HDF5_EXTFILE_PREFIX` and `HDF5_VDS_PREFIX` as they were the first time a
+/// prefix was resolved. `H5D__init_package` reads both once, when the library
+/// starts, and every `H5D__build_file_prefix` after that uses the copy, so a
+/// variable changed while the process runs is never seen.
+struct PrefixEnv {
+    extfile: Option<String>,
+    vds: Option<String>,
+}
+
+fn prefix_env() -> &'static PrefixEnv {
+    static ENV: std::sync::OnceLock<PrefixEnv> = std::sync::OnceLock::new();
+    ENV.get_or_init(|| PrefixEnv {
+        extfile: std::env::var("HDF5_EXTFILE_PREFIX").ok(),
+        vds: std::env::var("HDF5_VDS_PREFIX").ok(),
+    })
+}
+
 /// Resolve the directory a raw-data file name is joined against, matching
 /// libhdf5's `H5D__build_file_prefix` (H5Dint.c) for the given environment
-/// variable — `HDF5_EXTFILE_PREFIX` for External Data Files
+/// value — `HDF5_EXTFILE_PREFIX` for External Data Files
 /// ([`resolve_extfile_prefix`]), `HDF5_VDS_PREFIX` for Virtual Dataset
 /// sources ([`resolve_vdsfile_prefix`]); both features route through the
 /// same C function, just keyed on a different variable. `prop` is the dapl
@@ -2074,7 +2091,11 @@ fn fill_tiled_into(out: &mut [u8], fill_value: Option<&[u8]>) {
 /// HDF5 file); any other value is used as a literal prefix; unset, empty,
 /// or `"."` means "no prefix" (`H5_combine_path`'s own default), so a
 /// relative name resolves against the process's current directory instead.
-fn resolve_file_prefix(env_var: &str, prop: Option<&str>, source_dir: &Path) -> Option<PathBuf> {
+fn resolve_file_prefix(
+    env: Option<&str>,
+    prop: Option<&str>,
+    source_dir: &Path,
+) -> Option<PathBuf> {
     // `H5D__build_file_prefix` reads the environment variable first and only
     // falls back to the property list when it is unset or empty
     // (H5Dint.c:1077-1082, :1085-1090) — so an environment prefix *shadows*
@@ -2082,8 +2103,7 @@ fn resolve_file_prefix(env_var: &str, prop: Option<&str>, source_dir: &Path) -> 
     // `H5F_prefix_open_file` then tries before this is the raw environment
     // string, split on `:` and unexpanded, which is a different candidate
     // from the expansion built here.
-    let env = std::env::var(env_var).ok().filter(|v| !v.is_empty());
-    let prefix = match env.as_deref() {
+    let prefix = match env.filter(|v| !v.is_empty()) {
         Some(v) => v,
         None => prop.filter(|v| !v.is_empty())?,
     };
@@ -2112,14 +2132,14 @@ fn resolve_file_prefix(env_var: &str, prop: Option<&str>, source_dir: &Path) -> 
 /// (H5Defl.c:315-317, :429-431), which `H5D__build_file_prefix` built once
 /// for the open that created the dataset's shared info.
 pub(crate) fn resolve_extfile_prefix(prop: Option<&str>, source_dir: &Path) -> Option<PathBuf> {
-    resolve_file_prefix("HDF5_EXTFILE_PREFIX", prop, source_dir)
+    resolve_file_prefix(prefix_env().extfile.as_deref(), prop, source_dir)
 }
 
 /// Resolve the directory Virtual Dataset source file names are joined
 /// against — `HDF5_VDS_PREFIX`, or `H5Pset_virtual_prefix` when the
 /// environment names none (see [`resolve_file_prefix`]).
 fn resolve_vdsfile_prefix(prop: Option<&str>, source_dir: &Path) -> Option<PathBuf> {
-    resolve_file_prefix("HDF5_VDS_PREFIX", prop, source_dir)
+    resolve_file_prefix(prefix_env().vds.as_deref(), prop, source_dir)
 }
 
 /// Join a raw-data file `name` against a resolved prefix, matching
@@ -4794,6 +4814,8 @@ impl Hdf5Reader {
         } else {
             raw
         };
+        // Read afresh on every search, as `H5F_prefix_open_file` calls
+        // `getenv` each time (H5Fint.c:894-897), unlike `prefix_env`.
         if let Ok(prefixes) = std::env::var(env_var) {
             candidates.extend(
                 prefixes

@@ -5168,10 +5168,6 @@ fn vds_unlimited_mapping_written_by_rust_read_by_h5py() {
 /// `H5D__virtual_build_source_name`, H5Dvirtual.c). The sources are rank-1
 /// and the virtual selection rank-2, which `H5S_select_shape_same` allows
 /// because the extra leading dimension is flat.
-///
-/// `HDF5_VDS_PREFIX=${ORIGIN}` is what makes the relative pattern resolve
-/// against the VDS file's own directory, the same way the oracle's VDS cases
-/// are run.
 #[test]
 fn vds_printf_source_name_readable_by_rust() {
     let Some(py) = python() else { return };
@@ -5201,7 +5197,6 @@ fn vds_printf_source_name_readable_by_rust() {
              f.create_virtual_dataset('vds', layout)\n"
         ),
     );
-    std::env::set_var("HDF5_VDS_PREFIX", "${ORIGIN}");
     {
         let file = H5File::open(&path).unwrap();
         let ds = file.dataset("vds").unwrap();
@@ -5215,7 +5210,6 @@ fn vds_printf_source_name_readable_by_rust() {
         assert_eq!(mappings.len(), 1);
         assert_eq!(mappings[0].source_file_name, format!("{stem}_b%b.h5"));
     }
-    std::env::remove_var("HDF5_VDS_PREFIX");
     std::fs::remove_file(&path).ok();
     for b in [0usize, 1, 3] {
         std::fs::remove_file(block(b)).ok();

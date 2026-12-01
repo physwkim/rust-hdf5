@@ -159,6 +159,32 @@ fn dir_str(root: &Path, sub: &str) -> String {
     root.join(sub).display().to_string()
 }
 
+/// Runs `body` in a fresh process of this test binary started with `var` set
+/// to `value(root)`, on a `root` the parent made. libhdf5 reads
+/// `HDF5_EXTFILE_PREFIX` and `HDF5_VDS_PREFIX` once, when the library starts
+/// (H5Dint.c:195-196), and so does this crate, so a test cannot set either
+/// for itself.
+fn with_env(test: &str, var: &str, value: impl FnOnce(&Path) -> String, body: impl FnOnce(&Path)) {
+    const ROOT: &str = "RUST_HDF5_PREFIX_TEST_ROOT";
+    if let Some(root) = std::env::var_os(ROOT) {
+        return body(Path::new(&root));
+    }
+    let root = root("child");
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact"])
+        .env(ROOT, &root)
+        .env(var, value(&root))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
 /// `H5Pset_virtual_prefix` is the third step of the search — after the
 /// environment variable and before the virtual file's own directory
 /// (H5Fint.c:889-950).
@@ -213,37 +239,51 @@ fn a_virtual_prefix_is_searched_before_the_virtual_file_s_own_directory() {
 ///
 /// Measured (both references): with `HDF5_VDS_PREFIX` naming a directory that
 /// holds no source and the property naming one that does, the read is the
-/// fill value — the property is not tried. With the variable naming the
-/// directory that has the source, it answers whatever the property says.
+/// fill value — the property is not tried.
 #[test]
 fn the_virtual_prefix_environment_variable_shadows_the_property() {
     let _env = env_lock();
-    let _restore = EnvVarGuard::capture("HDF5_VDS_PREFIX");
-    let root = root("vds_shadow");
-    sources(&root);
-    let vds = virtual_file(&root);
-    let far = DatasetAccess::new().virtual_prefix(dir_str(&root, "far"));
-
-    std::env::set_var("HDF5_VDS_PREFIX", dir_str(&root, "empty"));
-    assert_eq!(
-        vds_reads(&vds, far.clone()),
-        -1,
-        "an environment prefix that resolves nowhere still shadows the property"
+    with_env(
+        "the_virtual_prefix_environment_variable_shadows_the_property",
+        "HDF5_VDS_PREFIX",
+        |root| dir_str(root, "empty"),
+        |root| {
+            sources(root);
+            let vds = virtual_file(root);
+            assert_eq!(
+                vds_reads(
+                    &vds,
+                    DatasetAccess::new().virtual_prefix(dir_str(root, "far"))
+                ),
+                -1,
+                "an environment prefix that resolves nowhere still shadows the property"
+            );
+        },
     );
+}
 
-    std::env::set_var("HDF5_VDS_PREFIX", dir_str(&root, "far"));
-    assert_eq!(
-        vds_reads(
-            &vds,
-            DatasetAccess::new().virtual_prefix(dir_str(&root, "other"))
-        ),
-        1,
-        "the environment variable answers, not the property"
+/// Measured (both references): with `HDF5_VDS_PREFIX` naming the directory
+/// that has the source, it answers whatever the property says.
+#[test]
+fn the_virtual_prefix_environment_variable_answers_instead_of_the_property() {
+    let _env = env_lock();
+    with_env(
+        "the_virtual_prefix_environment_variable_answers_instead_of_the_property",
+        "HDF5_VDS_PREFIX",
+        |root| dir_str(root, "far"),
+        |root| {
+            sources(root);
+            let vds = virtual_file(root);
+            assert_eq!(
+                vds_reads(
+                    &vds,
+                    DatasetAccess::new().virtual_prefix(dir_str(root, "other"))
+                ),
+                1,
+                "the environment variable answers, not the property"
+            );
+        },
     );
-
-    std::env::remove_var("HDF5_VDS_PREFIX");
-    assert_eq!(vds_reads(&vds, far), 1, "unset, the property is reached");
-    std::fs::remove_dir_all(&root).ok();
 }
 
 /// A `${ORIGIN}` at the front of the virtual prefix stands for the directory
@@ -530,37 +570,48 @@ fn an_efile_prefix_is_the_only_place_a_raw_data_file_is_looked_for() {
 #[test]
 fn the_efile_prefix_environment_variable_shadows_the_property() {
     let _env = env_lock();
-    let _restore = EnvVarGuard::capture("HDF5_EXTFILE_PREFIX");
-    let root = root("efile_shadow");
-    raw(&root.join("far"), 1);
-    raw(&root.join("other"), 7);
-    let ext = external_file(&root);
-    let far = DatasetAccess::new().efile_prefix(dir_str(&root, "far"));
-
-    std::env::set_var("HDF5_EXTFILE_PREFIX", dir_str(&root, "empty"));
-    assert_eq!(
-        efl_reads(&ext, far.clone()),
-        None,
-        "an environment prefix that resolves nowhere still shadows the property"
+    with_env(
+        "the_efile_prefix_environment_variable_shadows_the_property",
+        "HDF5_EXTFILE_PREFIX",
+        |root| dir_str(root, "empty"),
+        |root| {
+            raw(&root.join("far"), 1);
+            let ext = external_file(root);
+            assert_eq!(
+                efl_reads(
+                    &ext,
+                    DatasetAccess::new().efile_prefix(dir_str(root, "far"))
+                ),
+                None,
+                "an environment prefix that resolves nowhere still shadows the property"
+            );
+        },
     );
+}
 
-    std::env::set_var("HDF5_EXTFILE_PREFIX", dir_str(&root, "far"));
-    assert_eq!(
-        efl_reads(
-            &ext,
-            DatasetAccess::new().efile_prefix(dir_str(&root, "other"))
-        ),
-        Some(1),
-        "the environment variable answers, not the property"
+/// Measured (both references): with the variable naming the directory that
+/// holds the raw data file, it answers whatever the property says.
+#[test]
+fn the_efile_prefix_environment_variable_answers_instead_of_the_property() {
+    let _env = env_lock();
+    with_env(
+        "the_efile_prefix_environment_variable_answers_instead_of_the_property",
+        "HDF5_EXTFILE_PREFIX",
+        |root| dir_str(root, "far"),
+        |root| {
+            raw(&root.join("far"), 1);
+            raw(&root.join("other"), 7);
+            let ext = external_file(root);
+            assert_eq!(
+                efl_reads(
+                    &ext,
+                    DatasetAccess::new().efile_prefix(dir_str(root, "other"))
+                ),
+                Some(1),
+                "the environment variable answers, not the property"
+            );
+        },
     );
-
-    std::env::remove_var("HDF5_EXTFILE_PREFIX");
-    assert_eq!(
-        efl_reads(&ext, far),
-        Some(1),
-        "unset, the property is reached"
-    );
-    std::fs::remove_dir_all(&root).ok();
 }
 
 /// The other half of what `H5D__build_file_prefix` gives both prefixes: a
@@ -675,30 +726,31 @@ fn a_second_open_may_not_disagree_about_the_efile_prefix() {
 #[test]
 fn the_efile_prefix_join_check_compares_what_the_environment_left() {
     let _env = env_lock();
-    let _restore = EnvVarGuard::capture("HDF5_EXTFILE_PREFIX");
-    let root = root("efile_join_env");
-    raw(&root.join("far"), 1);
-    let ext = external_file(&root);
-
-    std::env::set_var("HDF5_EXTFILE_PREFIX", dir_str(&root, "far"));
-    let file = H5File::open(&ext).unwrap();
-    let held = file
-        .dataset_with(
-            "d",
-            DatasetAccess::new().efile_prefix(dir_str(&root, "other")),
-        )
-        .unwrap();
-    assert_eq!(held.read_raw::<i32>().unwrap(), vec![1; 4]);
-    assert_eq!(
-        file.dataset_with("d", DatasetAccess::new())
-            .unwrap()
-            .read_raw::<i32>()
-            .unwrap(),
-        vec![1; 4],
-        "both opens expand to the environment's prefix, so they agree"
+    with_env(
+        "the_efile_prefix_join_check_compares_what_the_environment_left",
+        "HDF5_EXTFILE_PREFIX",
+        |root| dir_str(root, "far"),
+        |root| {
+            raw(&root.join("far"), 1);
+            let ext = external_file(root);
+            let file = H5File::open(&ext).unwrap();
+            let held = file
+                .dataset_with(
+                    "d",
+                    DatasetAccess::new().efile_prefix(dir_str(root, "other")),
+                )
+                .unwrap();
+            assert_eq!(held.read_raw::<i32>().unwrap(), vec![1; 4]);
+            assert_eq!(
+                file.dataset_with("d", DatasetAccess::new())
+                    .unwrap()
+                    .read_raw::<i32>()
+                    .unwrap(),
+                vec![1; 4],
+                "both opens expand to the environment's prefix, so they agree"
+            );
+        },
     );
-    std::env::remove_var("HDF5_EXTFILE_PREFIX");
-    std::fs::remove_dir_all(&root).ok();
 }
 
 // ---------------------------------------------------------------------------
@@ -802,32 +854,91 @@ fn a_write_does_not_create_the_directory_an_efile_prefix_names() {
 /// (H5Dint.c:1084-1090, reached from :1318 for a create).
 ///
 /// Measured (both references): with the variable naming `other`, a create
-/// through a dapl naming `far` writes to `other`; with it empty the property
-/// is reached again.
+/// through a dapl naming `far` writes to `other`.
 #[test]
 fn the_efile_prefix_environment_variable_shadows_the_property_on_a_write() {
     let _env = env_lock();
-    let _restore = EnvVarGuard::capture("HDF5_EXTFILE_PREFIX");
-    let root = root("efile_write_shadow");
-
-    std::env::set_var("HDF5_EXTFILE_PREFIX", dir_str(&root, "other"));
-    external_file_written(&root, Some(&dir_str(&root, "far")), 7);
-    assert_eq!(written(&root.join("other")), Some(7));
-    assert_eq!(
-        written(&root.join("far")),
-        None,
-        "the property named it, the environment overrode it"
+    with_env(
+        "the_efile_prefix_environment_variable_shadows_the_property_on_a_write",
+        "HDF5_EXTFILE_PREFIX",
+        |root| dir_str(root, "other"),
+        |root| {
+            external_file_written(root, Some(&dir_str(root, "far")), 7);
+            assert_eq!(written(&root.join("other")), Some(7));
+            assert_eq!(
+                written(&root.join("far")),
+                None,
+                "the property named it, the environment overrode it"
+            );
+        },
     );
+}
 
-    std::env::set_var("HDF5_EXTFILE_PREFIX", "");
-    external_file_written(&root, Some(&dir_str(&root, "far")), 1);
+/// Measured (both references): with the variable set but empty, a create
+/// through a dapl naming `far` writes to `far`.
+#[test]
+fn an_empty_efile_prefix_environment_variable_leaves_the_property_on_a_write() {
+    let _env = env_lock();
+    with_env(
+        "an_empty_efile_prefix_environment_variable_leaves_the_property_on_a_write",
+        "HDF5_EXTFILE_PREFIX",
+        |_| String::new(),
+        |root| {
+            external_file_written(root, Some(&dir_str(root, "far")), 1);
+            assert_eq!(
+                written(&root.join("far")),
+                Some(1),
+                "an empty variable is no variable, so the property answers"
+            );
+        },
+    );
+}
+
+/// `H5D__build_file_prefix` uses the copy of `HDF5_EXTFILE_PREFIX` and
+/// `HDF5_VDS_PREFIX` taken when the library started (H5Dint.c:195-196), but
+/// `H5F_prefix_open_file` calls `getenv` on every search (H5Fint.c:894-897),
+/// so a variable set while the process runs reaches only a virtual source's
+/// search.
+///
+/// Measured (both references), neither variable set at start: setting
+/// `HDF5_EXTFILE_PREFIX` to `empty` leaves a property naming `far` reading 1;
+/// setting `HDF5_VDS_PREFIX` to `far` finds the source there with no property,
+/// and setting it to `empty` leaves a property naming `other` reading 7.
+#[test]
+fn a_prefix_variable_set_while_running_reaches_only_the_virtual_search() {
+    let _env = env_lock();
+    let _efile = EnvVarGuard::capture("HDF5_EXTFILE_PREFIX");
+    let _vds = EnvVarGuard::capture("HDF5_VDS_PREFIX");
+    let root = root("env_late");
+    raw(&root.join("far"), 1);
+    sources(&root);
+    let ext = external_file(&root);
+    let vds = virtual_file(&root);
+    let far = DatasetAccess::new().efile_prefix(dir_str(&root, "far"));
+    assert_eq!(efl_reads(&ext, far.clone()), Some(1));
+
+    std::env::set_var("HDF5_EXTFILE_PREFIX", dir_str(&root, "empty"));
     assert_eq!(
-        written(&root.join("far")),
+        efl_reads(&ext, far),
         Some(1),
-        "an empty variable is no variable, so the property answers"
+        "the external file prefix was fixed when the process first used it"
     );
 
-    std::env::remove_var("HDF5_EXTFILE_PREFIX");
+    std::env::set_var("HDF5_VDS_PREFIX", dir_str(&root, "far"));
+    assert_eq!(
+        vds_reads(&vds, DatasetAccess::new()),
+        1,
+        "the virtual source search reads the variable afresh"
+    );
+    std::env::set_var("HDF5_VDS_PREFIX", dir_str(&root, "empty"));
+    assert_eq!(
+        vds_reads(
+            &vds,
+            DatasetAccess::new().virtual_prefix(dir_str(&root, "other"))
+        ),
+        7,
+        "but the prefix it shadows the property with was fixed at first use"
+    );
     std::fs::remove_dir_all(&root).ok();
 }
 
