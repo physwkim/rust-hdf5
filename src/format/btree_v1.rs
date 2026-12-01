@@ -111,6 +111,19 @@ fn btree_node_size(two_k: u16, sizeof_addr: usize, key_size: usize) -> usize {
     8 + 2 * sizeof_addr + two_k * sizeof_addr + (two_k + 1) * key_size
 }
 
+/// Refuse a node whose `level` is not the `expected` one its parent puts it
+/// at, one below the parent's own (`H5B_find_helper`, `H5B__iterate_helper`,
+/// H5B.c); `None` for a root. A walk that holds this is at most 256 nodes
+/// deep and cannot revisit a node on its own path.
+pub fn check_child_level(level: u8, expected: Option<u8>) -> FormatResult<()> {
+    match expected {
+        Some(e) if e != level => Err(FormatError::InvalidData(format!(
+            "B-tree v1 node has level {level} where its parent puts level {e}"
+        ))),
+        _ => Ok(()),
+    }
+}
+
 /// A decoded B-tree v1 node.
 #[derive(Debug, Clone)]
 pub struct BTreeV1Node {

@@ -10,7 +10,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use crate::dataset::{DatasetAccess, VirtualView};
-use crate::format::btree_v1::{BTreeV1Config, BTreeV1Node};
+use crate::format::btree_v1::{check_child_level, BTreeV1Config, BTreeV1Node};
 use crate::format::bytes::read_le_uint as read_uint;
 use crate::format::creation_order::CreationOrder;
 use crate::format::fractal_heap::{self, FractalHeapHeader};
@@ -749,7 +749,7 @@ impl<'a> CatalogWalk<'a> {
             self.handle,
             self.meta,
             btree_addr,
-            0,
+            None,
             &mut snod_tree_visited,
         )?;
 
@@ -4004,22 +4004,17 @@ impl Hdf5Reader {
     }
 
     /// Recursively walk a B-tree v1 to collect leaf-level SNOD addresses.
+    /// `expected` is the node's level as its parent puts it, `None` at the
+    /// root.
     fn collect_snod_addresses(
         handle: &mut FileHandle,
         meta: &FileMeta,
         tree_addr: u64,
-        depth: usize,
+        expected: Option<u8>,
         visited: &mut std::collections::HashSet<u64>,
     ) -> IoResult<Vec<u64>> {
         let sizeof_addr = meta.ctx.sizeof_addr as usize;
         let sizeof_size = meta.ctx.sizeof_size as usize;
-        // A well-formed v1 B-tree's level strictly decreases with depth;
-        // bound the descent so a corrupt/cyclic tree cannot recurse forever.
-        // The `visited` set additionally stops a corrupt tree whose child
-        // points back at an ancestor node from fanning out exponentially.
-        if depth > 256 || !visited.insert(tree_addr) {
-            return Ok(Vec::new());
-        }
         // A v1 B-tree node is a fixed-size record whose length follows from
         // the file's K values; reading exactly that much also bounds what a
         // corrupt address can pull in.
@@ -4031,6 +4026,11 @@ impl Hdf5Reader {
             sizeof_size,
             meta.btree.snode_max_entries(),
         )?;
+        check_child_level(node.level, expected)?;
+        // A subtree two parents share is walked once.
+        if !visited.insert(tree_addr) {
+            return Ok(Vec::new());
+        }
 
         if node.level == 0 {
             // Leaf level: children are SNOD addresses
@@ -4039,8 +4039,13 @@ impl Hdf5Reader {
             // Internal level: children are sub-TREE addresses
             let mut addrs = Vec::new();
             for &child_addr in &node.children {
-                let child_addrs =
-                    Self::collect_snod_addresses(handle, meta, child_addr, depth + 1, visited)?;
+                let child_addrs = Self::collect_snod_addresses(
+                    handle,
+                    meta,
+                    child_addr,
+                    Some(node.level - 1),
+                    visited,
+                )?;
                 addrs.extend(child_addrs);
             }
             Ok(addrs)

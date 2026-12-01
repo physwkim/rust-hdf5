@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
 
-use crate::format::btree_v1::{BTreeV1Config, ChunkBTreeV1Node};
+use crate::format::btree_v1::{check_child_level, BTreeV1Config, ChunkBTreeV1Node};
 use crate::format::chunk_index::btree_v2::{
     Bt2ChunkIndex, Bt2Geometry, Bt2Header, Bt2InternalNode, Bt2LeafNode, BT2_TYPE_CHUNK_UNFILT,
 };
@@ -937,10 +937,6 @@ struct V1Node {
     records: Vec<ChunkRecord>,
 }
 
-/// A v1 node level fits in one byte, so a well-formed tree is at most 256
-/// levels deep; this also stops a cyclic index.
-const V1_MAX_DEPTH: usize = 256;
-
 fn find_btree_v1(
     handle: &FileHandle,
     view: &ChunkIndexView,
@@ -951,7 +947,8 @@ fn find_btree_v1(
     let rank = coords.len();
     let sa = ctx.sizeof_addr as usize;
     let mut addr = view.addr;
-    for _ in 0..=V1_MAX_DEPTH {
+    let mut expected = None;
+    loop {
         if addr == UNDEF_ADDR || addr >= view.file_size {
             return Ok(None);
         }
@@ -984,6 +981,7 @@ fn find_btree_v1(
                 })
             })
         })?;
+        check_child_level(node.level, expected)?;
         // The child to follow is the last whose left key is at or before the
         // target (`H5B_find`); at a leaf that key must be the target itself.
         let key = |i: usize| &node.keys[i * rank..(i + 1) * rank];
@@ -997,11 +995,9 @@ fn find_btree_v1(
         if node.level == 0 {
             return Ok((key(i) == coords).then_some(node.records[i]));
         }
+        expected = Some(node.level - 1);
         addr = node.children[i];
     }
-    Err(IoError::InvalidState(
-        "chunk B-tree v1 exceeds maximum depth".into(),
-    ))
 }
 
 #[cfg(test)]

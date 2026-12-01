@@ -18,7 +18,7 @@
 //! rebuild fills as many SNODs and as many tree levels as the link count
 //! needs, where incremental insertion would have to split to get there.
 
-use crate::format::btree_v1::BTreeV1Node;
+use crate::format::btree_v1::{check_child_level, BTreeV1Node};
 use crate::format::free_space::FreeSpaceClass;
 use crate::format::local_heap::{
     local_heap_get_string, local_heap_header_size, LocalHeapHeader, LocalHeapImage,
@@ -101,10 +101,6 @@ pub(crate) struct StabContents {
     pub extents: StabExtents,
 }
 
-/// Bound on B-tree descent depth, matching the reader's walk: a well-formed
-/// tree's level strictly decreases, so this only ever stops a corrupt one.
-const MAX_BTREE_DEPTH: usize = 256;
-
 /// Read every link a symbol-table group holds, and the blocks its storage
 /// occupies.
 ///
@@ -139,7 +135,7 @@ pub(crate) fn read_stab(
         handle,
         meta,
         stab.btree_addr,
-        0,
+        None,
         &mut visited,
         &mut snod_addrs,
         &mut out.extents,
@@ -182,30 +178,41 @@ pub(crate) fn read_stab(
 }
 
 /// Walk the B-tree, collecting leaf (SNOD) addresses and the tree's own nodes.
+/// `expected` is the node's level as its parent puts it, `None` at the root.
 fn collect_snods(
     handle: &FileHandle,
     meta: &FileMeta,
     tree_addr: u64,
-    depth: usize,
+    expected: Option<u8>,
     visited: &mut std::collections::HashSet<u64>,
     out: &mut Vec<u64>,
     extents: &mut StabExtents,
 ) -> IoResult<()> {
-    if depth > MAX_BTREE_DEPTH || !visited.insert(tree_addr) {
-        return Ok(());
-    }
     let sa = meta.ctx.sizeof_addr as usize;
     let ss = meta.ctx.sizeof_size as usize;
     let node_size = meta.btree.snode_btree_node_size(sa, ss);
     let buf = handle.read_at_most(tree_addr, node_size)?;
     let node = BTreeV1Node::decode(&buf, sa, ss, meta.btree.snode_max_entries())?;
+    check_child_level(node.level, expected)?;
+    // A subtree two parents share is walked once.
+    if !visited.insert(tree_addr) {
+        return Ok(());
+    }
     extents.blocks.push((tree_addr, node_size as u64));
     if node.level == 0 {
         out.extend_from_slice(&node.children);
         return Ok(());
     }
     for &child in &node.children {
-        collect_snods(handle, meta, child, depth + 1, visited, out, extents)?;
+        collect_snods(
+            handle,
+            meta,
+            child,
+            Some(node.level - 1),
+            visited,
+            out,
+            extents,
+        )?;
     }
     Ok(())
 }

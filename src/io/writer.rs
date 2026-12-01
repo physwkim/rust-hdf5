@@ -7,7 +7,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::dataset::DatasetAccess;
-use crate::format::btree_v1::{BTreeV1Config, ChunkBTreeV1Node, ChunkBTreeV1Tree, ChunkKey};
+use crate::format::btree_v1::{
+    check_child_level, BTreeV1Config, ChunkBTreeV1Node, ChunkBTreeV1Tree, ChunkKey,
+};
 use crate::format::chunk_index::btree_v2::Bt2ChunkIndex;
 use crate::format::chunk_index::extensible_array::{
     compute_chunk_size_len, compute_ndblk_addrs, compute_nsblk_addrs, EaDblkPath, EaGeometry,
@@ -261,15 +263,9 @@ impl<'a> BtreeV1Walk<'a> {
     /// order and this descends left to right, which is what
     /// [`BtreeV1DatasetInfo::position`]'s binary search needs. The keys store
     /// element offsets (`scaled * chunk_dim`, `H5D__btree_encode_key`), so the
-    /// grid position this records is the quotient.
-    fn descend(&mut self, addr: u64, depth: u32) -> IoResult<()> {
-        // The same bound the reader's walk uses: a node's level is one byte, so
-        // no honest tree is deeper than that, and a cyclic index stops here.
-        if depth > 256 {
-            return Err(crate::io::IoError::InvalidState(
-                "chunk B-tree v1 exceeds maximum depth".into(),
-            ));
-        }
+    /// grid position this records is the quotient. `expected` is the node's
+    /// level as its parent puts it, `None` at the root.
+    fn descend(&mut self, addr: u64, expected: Option<u8>) -> IoResult<()> {
         if addr == UNDEF_ADDR || addr >= self.file_size {
             return Ok(());
         }
@@ -278,6 +274,7 @@ impl<'a> BtreeV1Walk<'a> {
         let node_size = self.config.chunk_btree_node_size(sa, rank);
         let buf = self.handle.read_at_most(addr, node_size)?;
         let node = ChunkBTreeV1Node::decode(&buf, sa, rank, self.config.chunk_max_entries())?;
+        check_child_level(node.level, expected)?;
         self.node_addrs.push(addr);
 
         if node.level == 0 {
@@ -297,7 +294,7 @@ impl<'a> BtreeV1Walk<'a> {
             }
         } else {
             for &child_addr in &node.children {
-                self.descend(child_addr, depth + 1)?;
+                self.descend(child_addr, Some(node.level - 1))?;
             }
         }
         Ok(())
@@ -3388,7 +3385,7 @@ fn rebuild_dataset(
         } => {
             let real_chunk_dims: Vec<u64> = chunk_dims[..chunk_dims.len() - 1].to_vec();
             let mut walk = BtreeV1Walk::new(handle, ctx, &meta.btree, &real_chunk_dims, file_size);
-            walk.descend(*b_tree_address, 0)?;
+            walk.descend(*b_tree_address, None)?;
             let BtreeV1Walk {
                 records,
                 node_addrs,
