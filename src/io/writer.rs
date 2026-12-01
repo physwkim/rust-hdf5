@@ -1459,8 +1459,6 @@ pub struct ChunkedDatasetInfo {
     pub earray_params: EarrayParams,
     /// File offset of the EA header.
     pub ea_header_addr: u64,
-    /// File offset of the EA index block.
-    pub ea_iblk_addr: u64,
     /// In-memory copy of the EA header (for updating statistics).
     pub ea_header: ExtensibleArrayHeader,
     /// In-memory copy of the EA index block (for unfiltered datasets).
@@ -3543,12 +3541,10 @@ fn rebuild_dataset(
                             ))
                         })?;
 
-                    let ea_iblk_addr = ea_header.idx_blk_addr;
                     info.chunked = Some(ChunkedDatasetInfo {
                         chunk_dims: real_chunk_dims,
                         earray_params: ep,
                         ea_header_addr: *index_address,
-                        ea_iblk_addr,
                         ea_header,
                         ea_iblk,
                         chunks_written: 0,
@@ -7915,8 +7911,13 @@ impl Hdf5Writer {
                     FreeSpaceClass::Metadata,
                 );
             }
-            self.allocator
-                .free(c.ea_iblk_addr, iblk_size, FreeSpaceClass::Metadata);
+            if c.ea_header.idx_blk_addr != UNDEF_ADDR {
+                self.allocator.free(
+                    c.ea_header.idx_blk_addr,
+                    iblk_size,
+                    FreeSpaceClass::Metadata,
+                );
+            }
             self.allocator.free(
                 c.ea_header_addr,
                 c.ea_header.encoded_size(&self.ctx) as u64,
@@ -11591,7 +11592,6 @@ impl Hdf5Writer {
                     chunk_dims: chunk_dims.to_vec(),
                     earray_params,
                     ea_header_addr,
-                    ea_iblk_addr,
                     ea_header,
                     ea_iblk,
                     chunks_written: 0,
@@ -13940,7 +13940,6 @@ impl Hdf5Writer {
                     chunk_dims: chunk_dims.clone(),
                     earray_params,
                     ea_header_addr,
-                    ea_iblk_addr,
                     ea_header,
                     ea_iblk,
                     chunks_written: 0,
@@ -16151,7 +16150,6 @@ impl Hdf5Writer {
                     chunk_dims: chunk_dims.to_vec(),
                     earray_params,
                     ea_header_addr,
-                    ea_iblk_addr,
                     ea_header,
                     ea_iblk,
                     chunks_written: 0,
@@ -17392,15 +17390,19 @@ impl Hdf5Writer {
             // Children before parents: the data block's entries and the
             // super block before the index block that leads a reader to them.
             self.flush_ea(chunked)?;
-            if let Some(ref fiblk) = chunked.filt_iblk {
-                // Filtered EA
-                let iblk_encoded = fiblk.encode(&self.ctx, chunked.chunk_size_len);
-                self.handle.write_at(chunked.ea_iblk_addr, &iblk_encoded)?;
-            } else {
-                // Unfiltered EA
-                let iblk_encoded = chunked.ea_iblk.encode(&self.ctx);
-                self.handle.write_at(chunked.ea_iblk_addr, &iblk_encoded)?;
+            let iblk_encoded = match &chunked.filt_iblk {
+                Some(fiblk) => fiblk.encode(&self.ctx, chunked.chunk_size_len),
+                None => chunked.ea_iblk.encode(&self.ctx),
+            };
+            // A header can come without its index block, which
+            // `H5EA__lookup_elmt` creates on the array's first set.
+            if chunked.ea_header.idx_blk_addr == UNDEF_ADDR {
+                chunked.ea_header.idx_blk_addr = self
+                    .allocator
+                    .allocate(iblk_encoded.len() as u64, FreeSpaceClass::Metadata);
             }
+            self.handle
+                .write_at(chunked.ea_header.idx_blk_addr, &iblk_encoded)?;
             let hdr_encoded = chunked.ea_header.encode(&self.ctx);
             self.handle.write_at(chunked.ea_header_addr, &hdr_encoded)?;
             chunked.unflushed = false;
