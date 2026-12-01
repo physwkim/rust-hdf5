@@ -18,11 +18,11 @@
 //! literal and every shared flag is clear, so no downstream decoder can be
 //! given a pointer to parse.
 
-use crate::format::bytes::read_le_uint as read_uint;
 use crate::format::fractal_heap::{
     collect_managed_blocks, read_heap_object, FractalHeapHeader, HeapId,
 };
 use crate::format::messages::attribute::{ATTR_FLAG_SPACE_SHARED, ATTR_FLAG_TYPE_SHARED};
+use crate::format::messages::continuation::ContinuationMessage;
 use crate::format::messages::datatype::{DatatypeMessage, DatatypeNodeVersion};
 use crate::format::messages::shared::{MessageStorage, MSG_FLAG_SHARED};
 use crate::format::messages::MSG_FLAG_SHAREABLE;
@@ -281,30 +281,25 @@ fn read_header_chain(
         // v2 creation-order tracking is recorded in object-header flag bit 2.
         let track_creation_order = is_v2 && (header.flags & 0x04) != 0;
 
-        let sa = ctx.sizeof_addr as usize;
-        let ss = ctx.sizeof_size as usize;
-
-        // Collect continuation references from a slice of messages.
-        let collect = |msgs: &[ObjectHeaderMessage], out: &mut HeaderBlocks| {
+        let collect = |msgs: &[ObjectHeaderMessage],
+                       out: &mut HeaderBlocks|
+         -> crate::format::FormatResult<()> {
             for msg in msgs {
-                if msg.msg_type == MSG_OBJ_HEADER_CONTINUATION && msg.data.len() >= sa + ss {
-                    let cont_addr = read_uint(&msg.data, sa);
-                    let cont_len = read_uint(&msg.data[sa..], ss);
-                    out.push((cont_addr, cont_len));
+                if msg.msg_type == MSG_OBJ_HEADER_CONTINUATION {
+                    let (cont, _) = ContinuationMessage::decode(&msg.data, ctx)?;
+                    out.push((cont.offset, cont.length));
                 }
             }
+            Ok(())
         };
 
         let mut pending: HeaderBlocks = Vec::new();
-        collect(&header.messages, &mut pending);
+        collect(&header.messages, &mut pending)?;
 
         let mut visited = std::collections::HashSet::new();
         let mut blocks_read = 0usize;
 
         while let Some((cont_addr, cont_len)) = pending.pop() {
-            if cont_addr == UNDEF_ADDR || cont_addr == 0 || cont_len == 0 {
-                continue;
-            }
             if !visited.insert(cont_addr) {
                 continue; // already followed — guard against cycles
             }
@@ -320,7 +315,7 @@ fn read_header_chain(
             blocks.push((cont_addr, cont_len));
             let mut new_msgs = Vec::new();
             parse_continuation_block(&cont_buf, is_v2, track_creation_order, &mut new_msgs)?;
-            collect(&new_msgs, &mut pending);
+            collect(&new_msgs, &mut pending)?;
             header.messages.extend(new_msgs);
         }
 

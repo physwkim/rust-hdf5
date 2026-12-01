@@ -4,8 +4,8 @@
 //!   offset: sizeof_addr bytes (LE) — address of continuation block
 //!   length: sizeof_size bytes (LE) — length of continuation block
 
-use crate::format::bytes::read_le_uint as read_uint;
-use crate::format::{FormatContext, FormatError, FormatResult};
+use crate::format::bytes::{read_le_addr, read_le_uint as read_uint};
+use crate::format::{FormatContext, FormatError, FormatResult, UNDEF_ADDR};
 
 /// Object header continuation message payload.
 #[derive(Debug, Clone, PartialEq)]
@@ -45,8 +45,33 @@ impl ContinuationMessage {
             });
         }
 
-        let offset = read_uint(&buf[0..], sa);
+        let offset = read_le_addr(&buf[0..], sa);
         let length = read_uint(&buf[sa..], ss);
+
+        // `H5O__cont_decode`, plus address 0, which is the superblock's.
+        if length == 0 {
+            return Err(FormatError::InvalidData(
+                "continuation chunk size is 0".into(),
+            ));
+        }
+        if offset == UNDEF_ADDR {
+            return Err(FormatError::InvalidData(
+                "continuation chunk address is undefined".into(),
+            ));
+        }
+        if offset == 0 {
+            return Err(FormatError::InvalidData(
+                "continuation chunk address 0 is the superblock".into(),
+            ));
+        }
+        if offset
+            .checked_add(length)
+            .is_none_or(|end| end == UNDEF_ADDR)
+        {
+            return Err(FormatError::InvalidData(format!(
+                "continuation chunk address {offset:#x} plus size {length} overflows"
+            )));
+        }
 
         Ok((Self { offset, length }, needed))
     }
@@ -92,12 +117,35 @@ mod tests {
         assert_eq!(decoded, msg);
     }
 
+    fn refused(offset: u64, length: u64, ctx: &FormatContext) -> String {
+        let encoded = ContinuationMessage::new(offset, length).encode(ctx);
+        match ContinuationMessage::decode(&encoded, ctx) {
+            Err(FormatError::InvalidData(text)) => text,
+            other => panic!("({offset:#x}, {length}) decoded to {other:?}"),
+        }
+    }
+
     #[test]
-    fn roundtrip_zero() {
-        let msg = ContinuationMessage::new(0, 0);
-        let encoded = msg.encode(&ctx8());
-        let (decoded, _) = ContinuationMessage::decode(&encoded, &ctx8()).unwrap();
-        assert_eq!(decoded, msg);
+    fn a_chunk_of_size_zero_is_refused() {
+        assert!(refused(0x1000, 0, &ctx8()).contains("size is 0"));
+    }
+
+    #[test]
+    fn an_undefined_or_superblock_address_is_refused() {
+        refused(UNDEF_ADDR, 256, &ctx8());
+        refused(0xFFFF_FFFF, 256, &ctx4());
+        refused(0, 256, &ctx8());
+    }
+
+    #[test]
+    fn an_address_plus_size_that_overflows_is_refused() {
+        assert!(refused(0x1000, u64::MAX - 0x10, &ctx8()).contains("overflows"));
+        assert!(refused(0x1000, u64::MAX - 0x1000, &ctx8()).contains("overflows"));
+        ContinuationMessage::decode(
+            &ContinuationMessage::new(0x1000, u64::MAX - 0x1001).encode(&ctx8()),
+            &ctx8(),
+        )
+        .unwrap();
     }
 
     #[test]
