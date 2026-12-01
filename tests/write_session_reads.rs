@@ -376,6 +376,7 @@ fn the_first_open_of_a_virtual_dataset_fixes_its_gap_in_the_session() {
     {
         let a = file.dataset_with("vds", gap(0)).unwrap();
         let b = file.dataset_with("vds", gap(1)).unwrap();
+        assert_eq!((a.shape(), b.shape()), (vec![2, 2], vec![2, 2]));
         assert_eq!(b.read_raw::<i32>().unwrap(), two);
         assert_eq!(a.read_raw::<i32>().unwrap(), two);
         assert_eq!(b.read_raw::<i32>().unwrap(), two);
@@ -383,11 +384,24 @@ fn the_first_open_of_a_virtual_dataset_fixes_its_gap_in_the_session() {
     {
         let c = file.dataset_with("vds", gap(1)).unwrap();
         let d = file.dataset_with("vds", gap(0)).unwrap();
+        assert_eq!((c.shape(), d.shape()), (vec![4, 2], vec![4, 2]));
         assert_eq!(d.read_raw::<i32>().unwrap(), four);
         assert_eq!(c.read_raw::<i32>().unwrap(), four);
     }
     let e = file.dataset_with("vds", gap(0)).unwrap();
+    assert_eq!(e.shape(), [2, 2]);
     assert_eq!(e.read_raw::<i32>().unwrap(), two);
+    file.new_dataset::<i32>()
+        .shape([2usize])
+        .create("block2")
+        .unwrap()
+        .write_raw(&[200, 201])
+        .unwrap();
+    assert_eq!(e.shape(), [4, 2]);
+    assert_eq!(
+        e.read_raw::<i32>().unwrap(),
+        [0, 1, 100, 101, 200, 201, 300, 301]
+    );
     drop(e);
     file.close().unwrap();
     std::fs::remove_dir_all(&dir).ok();

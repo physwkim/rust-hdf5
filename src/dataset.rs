@@ -2044,7 +2044,7 @@ impl H5Dataset {
         match &self.info {
             DatasetInfo::Writer { index, .. } => match &*borrow_inner(&self.file_inner) {
                 H5FileInner::Writer(writer) => writer
-                    .dataset_dims(*index)
+                    .dataset_space_dims(*index)
                     .iter()
                     .map(|&d| d as usize)
                     .collect(),

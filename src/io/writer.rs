@@ -7969,6 +7969,22 @@ impl Hdf5Writer {
         self.ds(index).lock().dataspace.dims.clone()
     }
 
+    /// The extent `H5Dget_space` reports: a virtual dataset's is resolved
+    /// from its sources at the call (H5Dint.c:3871-3874), anything else's is
+    /// the one stored. A resolution that fails reports the stored extent.
+    pub(crate) fn dataset_space_dims(&self, index: usize) -> Vec<u64> {
+        let (is_virtual, dims) = {
+            let ds = self.ds(index);
+            let m = ds.lock();
+            (m.virtual_storage.is_some(), m.dataspace.dims.clone())
+        };
+        if !is_virtual {
+            return dims;
+        }
+        self.read_live(index, |reader, name| reader.dataset_shape(name))
+            .unwrap_or(dims)
+    }
+
     /// Return the maximum extent a dataset declares, per dimension.
     ///
     /// An absent maximum shape means the shape is fixed at its current extent
