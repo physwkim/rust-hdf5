@@ -774,8 +774,8 @@ impl H5File {
     /// a message body is the message or a reference to one held elsewhere.
     /// Read mode only.
     pub fn object_message_storage(&self, path: &str) -> Result<Vec<(u16, MessageStorage)>> {
-        let mut inner = borrow_inner_mut(&self.inner);
-        match &mut *inner {
+        let inner = borrow_inner(&self.inner);
+        match &*inner {
             H5FileInner::Reader(reader) => Ok(reader.object_message_storage(path)?),
             _ => Err(Hdf5Error::InvalidState(
                 "object_message_storage is only available in read mode".into(),
@@ -792,8 +792,8 @@ impl H5File {
     /// cache as never-changing, which it refuses to move to the shared-message
     /// heap, and which are already there. Read mode only.
     pub fn object_message_flags(&self, path: &str) -> Result<Vec<(u16, u8)>> {
-        let mut inner = borrow_inner_mut(&self.inner);
-        match &mut *inner {
+        let inner = borrow_inner(&self.inner);
+        match &*inner {
             H5FileInner::Reader(reader) => Ok(reader.object_message_flags(path)?),
             _ => Err(Hdf5Error::InvalidState(
                 "object_message_flags is only available in read mode".into(),
@@ -812,8 +812,8 @@ impl H5File {
     /// stored-shared datatype is followed to the committed type it names, so
     /// what comes back is the version that actually describes the object.
     pub fn object_datatype_versions(&self, path: &str) -> Result<Vec<DatatypeNodeVersion>> {
-        let mut inner = borrow_inner_mut(&self.inner);
-        match &mut *inner {
+        let inner = borrow_inner(&self.inner);
+        match &*inner {
             H5FileInner::Reader(reader) => Ok(reader.object_datatype_versions(path)?),
             _ => Err(Hdf5Error::InvalidState(
                 "object_datatype_versions is only available in read mode".into(),
@@ -832,8 +832,8 @@ impl H5File {
     /// version-1 group or committed datatype it created however it was
     /// created. Read mode only.
     pub fn object_records_times(&self, path: &str) -> Result<bool> {
-        let mut inner = borrow_inner_mut(&self.inner);
-        match &mut *inner {
+        let inner = borrow_inner(&self.inner);
+        match &*inner {
             H5FileInner::Reader(reader) => Ok(reader.object_records_times(path)?),
             _ => Err(Hdf5Error::InvalidState(
                 "object_records_times is only available in read mode".into(),
@@ -850,8 +850,8 @@ impl H5File {
     /// only: an open writer's freed blocks are not on disk yet, so the two
     /// would be different questions with one name.
     pub fn tracked_free_space(&self) -> Result<u64> {
-        let mut inner = borrow_inner_mut(&self.inner);
-        match &mut *inner {
+        let inner = borrow_inner(&self.inner);
+        match &*inner {
             H5FileInner::Reader(reader) => Ok(reader.tracked_free_space()?),
             _ => Err(Hdf5Error::InvalidState(
                 "tracked_free_space is only available in read mode".into(),
