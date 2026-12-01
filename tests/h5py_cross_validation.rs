@@ -6780,6 +6780,52 @@ fn zero_extent_readable_by_h5py() {
     std::fs::remove_file(&path).ok();
 }
 
+/// A block placed for a dataset libhdf5 left unallocated must be named in its
+/// header, and filled where the write did not reach.
+#[test]
+fn late_allocated_writes_readable_by_h5py() {
+    let Some(py) = python() else { return };
+    let path = tmp("late_alloc");
+    std::fs::copy(
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/late_alloc.h5"),
+        &path,
+    )
+    .unwrap();
+    {
+        let file = H5File::open_rw(&path).unwrap();
+        for name in ["plain", "filled"] {
+            file.dataset(name)
+                .unwrap()
+                .write_slice::<i32>(&[1], &[2], &[5, 6])
+                .unwrap();
+        }
+        file.dataset("whole")
+            .unwrap()
+            .write_raw::<i32>(&[1, 2, 3, 4])
+            .unwrap();
+        file.dataset("refs")
+            .unwrap()
+            .write_object_references(&["/plain"])
+            .unwrap();
+        file.dataset("strings")
+            .unwrap()
+            .write_vlen_strings_slice(1, &["b"])
+            .unwrap();
+        file.close().unwrap();
+    }
+    read_back_with_h5py(
+        py,
+        &path,
+        "assert list(f['plain'][()]) == [0, 5, 6, 0], f['plain'][()]\n\
+         assert list(f['filled'][()]) == [7, 5, 6, 7], f['filled'][()]\n\
+         assert list(f['whole'][()]) == [1, 2, 3, 4], f['whole'][()]\n\
+         assert f[f['refs'][0]].name == '/plain'\n\
+         assert not f['refs'][1]\n\
+         assert list(f['strings'][()]) == [b'', b'b', b''], f['strings'][()]\n",
+    );
+    std::fs::remove_file(&path).ok();
+}
+
 /// libhdf5 refuses to open a contiguous dataset whose address is defined
 /// over zero bytes ("invalid dataset size, likely file corruption").
 #[test]

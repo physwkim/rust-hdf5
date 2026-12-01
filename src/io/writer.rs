@@ -841,6 +841,10 @@ pub struct VirtualStorage {
 enum ContiguousTarget {
     /// A block in this file, starting at this address.
     Local(u64),
+    /// A block in this file not placed yet: libhdf5 allocates contiguous
+    /// storage late, at the first write, and so does
+    /// [`Hdf5Writer::place_contiguous`].
+    Unallocated,
     /// The files an External File List names, in dataset order, each
     /// joined against the prefix the dataset's open settled.
     External(Vec<ExternalFile>),
@@ -1168,9 +1172,8 @@ impl DatasetInfo {
             .map_or(self.data_size, |image| image.len() as u64)
     }
 
-    /// Where this dataset's contiguous raw bytes live, or `None` when it has
-    /// no contiguous storage to write into at all — a chunked dataset, or one
-    /// whose block was never allocated.
+    /// Where this dataset's contiguous raw bytes live, or `None` for a
+    /// chunked dataset.
     ///
     /// INVARIANT: every read and write of a contiguous dataset's raw bytes
     /// picks its storage here and reaches it through
@@ -1199,9 +1202,8 @@ impl DatasetInfo {
         }
         match &self.external {
             Some(ext) => Some(ContiguousTarget::External(ext.files.clone())),
-            None => {
-                (self.data_addr != UNDEF_ADDR).then_some(ContiguousTarget::Local(self.data_addr))
-            }
+            None if self.data_addr == UNDEF_ADDR => Some(ContiguousTarget::Unallocated),
+            None => Some(ContiguousTarget::Local(self.data_addr)),
         }
     }
 
@@ -8585,9 +8587,17 @@ impl Hdf5Writer {
     /// its raw data in files outside this one.
     fn local_element_block(&self, index: usize, what: &str) -> IoResult<u64> {
         let ds = self.ds(index);
-        let m = ds.lock();
-        match m.contiguous_target() {
+        let mut m = ds.lock();
+        let target = m
+            .contiguous_target()
+            .map(|t| self.place_contiguous(&mut m, t, false))
+            .transpose()?;
+        match target {
             Some(ContiguousTarget::Local(addr)) => Ok(addr),
+            Some(ContiguousTarget::Unallocated) => Err(crate::io::IoError::InvalidState(format!(
+                "{what} have no element to go in: dataset '{}' has none",
+                m.name
+            ))),
             Some(ContiguousTarget::External(_)) => Err(crate::io::IoError::InvalidState(format!(
                 "{what} are stamped into the dataset's own contiguous block, and \
                  dataset '{}' has none: its raw data lives in external files",
@@ -11667,9 +11677,41 @@ impl Hdf5Writer {
                     m.name
                 )))
             }
-            None => out.fill(0),
+            Some(ContiguousTarget::Unallocated) | None => out.fill(0),
         }
         Ok(())
+    }
+
+    /// `target`, `m`'s [`DatasetInfo::contiguous_target`], made ready for a
+    /// write: an unallocated block is placed the way `H5D__alloc_storage`
+    /// places it at `H5Dwrite`, filled unless the write covers all of it, and
+    /// the header is rewritten to name it. A block of no bytes stays
+    /// unallocated.
+    fn place_contiguous(
+        &self,
+        m: &mut DatasetInfo,
+        target: ContiguousTarget,
+        full_overwrite: bool,
+    ) -> IoResult<ContiguousTarget> {
+        if !matches!(target, ContiguousTarget::Unallocated) || m.data_size == 0 {
+            return Ok(target);
+        }
+        let fv = m.fill_value_message();
+        let fill = !full_overwrite
+            && (fv.fill_write_time == FILL_TIME_ALLOC
+                || (fv.fill_write_time == FILL_TIME_IFSET && m.fill_value.is_some()));
+        let addr = if fill {
+            let bytes = crate::format::messages::fill_value::tiled_fill(
+                m.data_size as usize,
+                m.fill_value.as_deref(),
+            );
+            self.store_contiguous(&bytes)?
+        } else {
+            self.allocate_contiguous(m.data_size)
+        };
+        m.data_addr = addr;
+        m.header_dirty = true;
+        Ok(ContiguousTarget::Local(addr))
     }
 
     /// Write `data` into a contiguous dataset's raw storage at *dataset-
@@ -11719,6 +11761,11 @@ impl Hdf5Writer {
                 write_external_file_bytes(files, prefix.as_deref(), off, data)
             }
             ContiguousTarget::Virtual => Err(virtual_write_refused()),
+            ContiguousTarget::Unallocated if data.is_empty() => Ok(()),
+            ContiguousTarget::Unallocated => Err(crate::io::IoError::InvalidState(format!(
+                "{} bytes for a dataset whose storage is not allocated",
+                data.len()
+            ))),
         }
     }
 
@@ -11731,20 +11778,15 @@ impl Hdf5Writer {
         let ds = self.ds(index);
         let _op = ds.write_op();
         let target = {
-            let g = ds.lock();
-            if g.is_chunked() {
+            let mut g = ds.lock();
+            let Some(target) = g.contiguous_target() else {
                 return Err(crate::io::IoError::InvalidState(
                     "use write_chunk for chunked datasets".into(),
                 ));
-            }
+            };
             if data.is_empty() && g.dataspace.element_count() == Some(0) {
                 return Ok(());
             }
-            let Some(target) = g.contiguous_target() else {
-                return Err(crate::io::IoError::InvalidState(
-                    "dataset has no data allocated".into(),
-                ));
-            };
             // A dataset that stores nothing of its own has no byte count to
             // check a write against — `write_contiguous_bytes` refuses it by
             // name below, which is the answer the caller needs.
@@ -11755,7 +11797,7 @@ impl Hdf5Writer {
                     data.len()
                 )));
             }
-            target
+            self.place_contiguous(&mut g, target, true)?
         };
         self.write_contiguous_bytes(index, &target, 0, data)
     }
@@ -12435,8 +12477,7 @@ impl Hdf5Writer {
         data: &[u8],
     ) -> IoResult<()> {
         let ds_ref = self.ds(index);
-        let ds = ds_ref.lock();
-        let is_chunked = ds.is_chunked();
+        let mut ds = ds_ref.lock();
 
         let dims = &ds.dataspace.dims;
         let element_size = ds.datatype.element_size() as u64;
@@ -12466,21 +12507,17 @@ impl Hdf5Writer {
         // `dims` borrows the dataset slot; collect what the writers below need
         // so the guard can be dropped before they re-lock it.
         let dims = dims.clone();
-        let target = ds.contiguous_target();
-        drop(ds);
-
-        if is_chunked {
+        let Some(target) = ds.contiguous_target() else {
+            drop(ds);
             // Rows the append buffer holds are not in the chunks yet; writing
             // them there anyway would be undone when the buffer flushes at
             // close. Hand them to the chunks first.
             self.flush_append_buffer_if_intersecting(index, starts[0], starts[0] + counts[0])?;
             return self.write_slice_chunked(index, starts, counts, data);
-        }
-        let Some(target) = target else {
-            return Err(crate::io::IoError::InvalidState(
-                "dataset has no data allocated".into(),
-            ));
         };
+        let full_overwrite = expected == ds.contiguous_size();
+        let target = self.place_contiguous(&mut ds, target, full_overwrite)?;
+        drop(ds);
 
         // Write each maximal contiguous run in one write. Trailing
         // full-selected dimensions coalesce, mirroring the read path: a slice
@@ -14230,25 +14267,16 @@ impl Hdf5Writer {
                     ))
                 }
             };
-            let writable = if m.is_chunked() {
-                Ok(())
-            } else {
-                match m.contiguous_target() {
-                    Some(ContiguousTarget::Virtual) => Err(virtual_write_refused()),
-                    Some(_) => Ok(()),
-                    None => Err(crate::io::IoError::InvalidState(
-                        "dataset has no data allocated".into(),
-                    )),
-                }
+            let writable = match m.contiguous_target() {
+                Some(ContiguousTarget::Virtual) => Err(virtual_write_refused()),
+                _ => Ok(()),
             };
             (charset, m.dataspace.dims.clone(), writable)
         };
 
-        // `write_slice_inner` rejects a dataset with neither chunk machinery
-        // nor allocated data (a reopened dataset whose index was not
-        // reconstructed), and refuses a virtual one outright — those
-        // rejections must come before the heap write below, or every failed
-        // call orphans a 4096-byte collection.
+        // `write_slice_inner` refuses a virtual dataset; that refusal must
+        // come before the heap write below, or every failed call orphans a
+        // 4096-byte collection.
         writable?;
 
         if dims.len() != 1 {
