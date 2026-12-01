@@ -1608,7 +1608,7 @@ pub(crate) fn to_stored_byte_order<'a>(
 /// value.
 ///
 /// The rule itself lives with the datatype message
-/// ([`fixed_string_content`]); this adds the element index a reserved padding
+/// ([`fixed_string_content`](crate::format::messages::datatype::fixed_string_content)); this adds the element index a reserved padding
 /// rule needs to be reported against.
 fn trim_fixed_string(elem: &[u8], padding: u8, index: usize) -> Result<&[u8]> {
     crate::format::messages::datatype::fixed_string_content(elem, padding).ok_or_else(|| {

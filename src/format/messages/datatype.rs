@@ -1512,7 +1512,7 @@ impl DatatypeMessage {
         Ok(versions)
     }
 
-    /// Recursive worker for [`decode`]. `depth` bounds datatype nesting:
+    /// Recursive worker for [`decode`](Self::decode). `depth` bounds datatype nesting:
     /// compound/enum/vlen/array types embed a base datatype recursively, and
     /// a crafted message can nest these deeply enough to exhaust the stack.
     /// libhdf5-written types nest only a handful of levels.

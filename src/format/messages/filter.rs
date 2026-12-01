@@ -2302,7 +2302,7 @@ fn frexp_f64(x: f64) -> (f64, i32) {
 // after the header. The codec of a frame is in its flags, bits 5-7.
 // =========================================================================
 
-/// Blosc compressor codes (cd_values[6]).
+/// Blosc compressor codes (`cd_values[6]`).
 #[cfg(feature = "blosc")]
 const BLOSC_BLOSCLZ: u32 = 0;
 #[cfg(feature = "blosc")]

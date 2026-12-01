@@ -1537,7 +1537,7 @@ impl IntLayout {
     }
 
     /// This layout, if [`decode`](Self::decode) and
-    /// [`encode`](Self::encode) can address it.
+    /// [`store`](Self::store) can address it.
     fn checked(self) -> FormatResult<Self> {
         let Self {
             size,

@@ -2387,11 +2387,12 @@ pub struct Bt2DatasetInfo {
     /// File offset of the BT2 header.
     pub bt2_header_addr: u64,
     /// The node blocks the header on file reaches, with the image each holds,
-    /// in [`Bt2Tree::nodes`] order (the index's
+    /// in [`Bt2Tree::nodes`](crate::format::chunk_index::btree_v2::Bt2Tree::nodes) order (the index's
     /// [`node_size`](Bt2ChunkIndex::node_size) bytes each).
     ///
     /// The single owner of the tree's node blocks. These are never rewritten:
-    /// a flush lays the new tree out over them with [`Bt2Tree::place`], which
+    /// a flush lays the new tree out over them with
+    /// [`Bt2Tree::place`](crate::format::chunk_index::btree_v2::Bt2Tree::place), which
     /// keeps the blocks whose image is unchanged and puts every other node in
     /// a fresh one, writes the header, and only then replaces this list and
     /// releases the blocks the new tree no longer reaches.
@@ -4962,7 +4963,7 @@ impl Default for SharedMessageConfig {
 impl SharedMessageConfig {
     /// One index per `(mesg_types, min_mesg_size)` pair — the arguments
     /// `H5Pset_shared_mesg_index` takes, where `mesg_types` is the bit mask
-    /// [`type_flag`](crate::format::sohm::type_flag) builds — with the
+    /// [`type_flag`] builds — with the
     /// file-wide phase change `H5Pset_shared_mesg_phase_change` sets: above
     /// `list_max` an index is a v2 B-tree, below `btree_min` it is a list
     /// again, and `list_max == 0` makes it a B-tree from its first message.
@@ -9514,10 +9515,10 @@ impl Hdf5Writer {
     /// Resolve `name` to a live dataset index, reporting *why* it does not
     /// resolve rather than collapsing every cause into absence.
     ///
-    /// The write-mode counterpart of [`Hdf5Reader::open_dataset`]: the single
+    /// The write-mode counterpart of [`Hdf5Reader::open_dataset_with`]: the single
     /// gate every by-name dataset lookup in write mode goes through.
     ///
-    /// [`Hdf5Reader::open_dataset`]: crate::io::reader::Hdf5Reader::open_dataset
+    /// [`Hdf5Reader::open_dataset_with`]: crate::io::reader::Hdf5Reader::open_dataset_with
     pub(crate) fn open_dataset_index(&self, name: &str) -> IoResult<usize> {
         self.reject_external_traversal(name)?;
         self.reject_preserved_object(name)?;
@@ -11523,7 +11524,7 @@ impl Hdf5Writer {
 
     /// Define a new chunked dataset with an extensible array index.
     ///
-    /// Returns the dataset index. The dataset starts empty (dims[0] = 0 if
+    /// Returns the dataset index. The dataset starts empty (`dims[0] = 0` if
     /// the first dimension is unlimited). Use `write_chunk` and
     /// `extend_dataset` to add data.
     pub fn create_chunked_dataset(
@@ -11805,8 +11806,8 @@ impl Hdf5Writer {
 
     /// Write a chunk of data to a chunked dataset.
     ///
-    /// `chunk_offset` is the chunk coordinates (e.g., [frame_idx] for a 1D-chunked
-    /// streaming dataset where chunk_dims = [1, H, W]).
+    /// `chunk_offset` is the chunk coordinates (e.g., `[frame_idx]` for a 1D-chunked
+    /// streaming dataset where `chunk_dims = [1, H, W]`).
     /// Only the first (unlimited) dimension index is used for EA indexing.
     ///
     /// `data` must be exactly chunk_size bytes (product of chunk_dims * element_size).
@@ -13623,7 +13624,8 @@ impl Hdf5Writer {
     /// grown size, which writes exactly those two things).
     ///
     /// Extension size is `max(collection_size, shortfall)` — at least a
-    /// doubling — capped so the result stays within [`GCOL_MAX_SIZE`], both
+    /// doubling — capped so the result stays within
+    /// [`GCOL_MAX_SIZE`](crate::format::global_heap::GCOL_MAX_SIZE), both
     /// as upstream computes them. On success the grown entry moves to the
     /// front of the list and the caller's scan re-picks it; the free-space
     /// measurement is taken from the block on disk, not the list's hint, so
@@ -15832,7 +15834,7 @@ impl Hdf5Writer {
     /// chunk's stored size and filter mask are recorded inline in the
     /// layout message once the chunk is written.
     ///
-    /// Like [`create_fixed_array_dataset_with_pipeline`](Self::create_fixed_array_dataset_with_pipeline),
+    /// Like `create_fixed_array_dataset_with_pipeline`,
     /// there is nothing to allocate ahead of that first write — a filtered
     /// chunk's stored length isn't known until it is compressed — so this
     /// dataset is always incrementally allocated regardless of the caller's
@@ -16269,7 +16271,7 @@ impl Hdf5Writer {
         self.write_chunk_fixed_array_inner(index, chunk_coords, data)
     }
 
-    /// [`Self::write_chunk_fixed_array`] body; the caller holds the dataset's
+    /// `write_chunk_fixed_array` body; the caller holds the dataset's
     /// op lock or the writer exclusively.
     pub(crate) fn write_chunk_fixed_array_inner(
         &self,
@@ -16347,8 +16349,8 @@ impl Hdf5Writer {
     /// Place an already-final chunk (`final_bytes` is whatever goes to disk —
     /// filtered if the dataset is filtered, raw otherwise) into a fixed-array
     /// dataset's data block, recording the caller-supplied `filter_mask`.
-    /// Shared by [`write_chunk_fixed_array`](Self::write_chunk_fixed_array)
-    /// and [`write_compressed_chunk_fixed_array`](Self::write_compressed_chunk_fixed_array).
+    /// Shared by [`write_chunk_fixed_array_inner`](Self::write_chunk_fixed_array_inner)
+    /// and [`write_compressed_chunk_fixed_array_inner`](Self::write_compressed_chunk_fixed_array_inner).
     fn record_fixed_array_chunk(
         &self,
         index: usize,
@@ -16604,7 +16606,7 @@ impl Hdf5Writer {
         self.write_chunk_btree_v2_inner(index, chunk_coords, data)
     }
 
-    /// [`Self::write_chunk_btree_v2`] body; the caller holds the dataset's op
+    /// `write_chunk_btree_v2` body; the caller holds the dataset's op
     /// lock or the writer exclusively.
     pub(crate) fn write_chunk_btree_v2_inner(
         &self,
@@ -16681,8 +16683,8 @@ impl Hdf5Writer {
     /// filtered, raw otherwise) in the file and record them in the v2 B-tree,
     /// under the caller-supplied `filter_mask`.
     ///
-    /// Shared by [`write_chunk_btree_v2`](Self::write_chunk_btree_v2) and
-    /// [`write_compressed_chunk_btree_v2`](Self::write_compressed_chunk_btree_v2),
+    /// Shared by [`write_chunk_btree_v2_inner`](Self::write_chunk_btree_v2_inner) and
+    /// [`write_compressed_chunk_btree_v2_inner`](Self::write_compressed_chunk_btree_v2_inner),
     /// so both reach the index through one placement rule.
     fn record_btree_v2_chunk(
         &self,
@@ -16792,7 +16794,7 @@ impl Hdf5Writer {
     /// chunks are addressed by grid coordinates rather than a linear index.
     /// `record_fixed_array_chunk` writes already-compressed bytes verbatim, so
     /// the parallel compressor is the only place a filter runs. Falls back to
-    /// per-chunk [`write_chunk_fixed_array`](Self::write_chunk_fixed_array) when
+    /// per-chunk [`write_chunk_fixed_array_inner`](Self::write_chunk_fixed_array_inner) when
     /// unfiltered or when `parallel` is off.
     ///
     /// The caller holds the dataset's op lock or the writer exclusively.

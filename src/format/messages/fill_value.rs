@@ -177,8 +177,8 @@ impl FillValueMessage {
 
     // ------------------------------------------------------------------ decode
 
-    /// Decode a fill-value message of version 1, 2, or 3. A message whose
-    /// value cannot be used ([`FillState::Invalid`]) is refused.
+    /// Decode a fill-value message of version 1, 2, or 3. A message that
+    /// gives its value a negative size is refused.
     pub fn decode(buf: &[u8]) -> FormatResult<(Self, usize)> {
         let (fill, used) = DecodedFill::decode(buf)?;
         let (fill_defined, fill_value) = match fill.state {

@@ -1893,7 +1893,7 @@ fn saturating_byte_len(dims: &[u64], element_size: u64) -> u64 {
 /// datatype declares.
 ///
 /// The single owner for the attribute side of that rule: both
-/// [`H5Reader::attr_string_value`] and the writer-mode fallback in
+/// [`Hdf5Reader::attr_string_value`] and the writer-mode fallback in
 /// `H5Attribute::read_string` end here, so a space-padded attribute does not
 /// read back with its padding attached on one path and not the other. Bytes
 /// that are not valid UTF-8 become U+FFFD, as they always have on this path.
@@ -5135,7 +5135,7 @@ impl Hdf5Reader {
         self.open_dataset_local(name).map(|info| (open, info))
     }
 
-    /// [`open_dataset`](Self::open_dataset) restricted to this file.
+    /// [`open_dataset_with`](Self::open_dataset_with) restricted to this file.
     fn open_dataset_local(&self, name: &str) -> IoResult<&DatasetReadInfo> {
         let Traversal::Path { path, via } = self.traverse(name) else {
             // `external_owner` only ever returns a reader in which the
@@ -6831,7 +6831,7 @@ impl Hdf5Reader {
     /// in the raw data is a (collection_address, object_index) pair that
     /// points to a string blob in a global heap collection.
     ///
-    /// Returns a Vec<String> with one entry per element.
+    /// Returns a `Vec<String>` with one entry per element.
     pub fn read_vlen_strings(&self, name: &str) -> IoResult<Vec<String>> {
         // A vlen string is a vlen sequence of `u8` reinterpreted as UTF-8.
         // The global-heap walk is identical; decode the raw object bytes.
@@ -6952,7 +6952,7 @@ impl Hdf5Reader {
     /// never filled comes back as the fill value.
     ///
     /// `starts` and `counts` define the N-dimensional selection:
-    /// starts[d] is the first index along dim d, counts[d] is how many.
+    /// `starts[d]` is the first index along dim d, `counts[d]` is how many.
     /// Returns the selected data in row-major order.
     pub fn read_slice(&self, name: &str, starts: &[u64], counts: &[u64]) -> IoResult<Vec<u8>> {
         let (owner, pos) = self.locate(name)?;
@@ -7377,7 +7377,7 @@ impl Hdf5Reader {
     ///
     /// `chunk_coords` is the chunk's position in the chunk grid, one
     /// coordinate per dimension counted in chunks (not elements) — the same
-    /// addressing [`write_chunk_raw_at`](crate::Dataset::write_chunk_raw_at)
+    /// addressing [`write_chunk_raw_at`](crate::dataset::H5Dataset::write_chunk_raw_at)
     /// uses on the write side. The bytes returned are exactly what is
     /// stored on disk: filtered/compressed if the dataset has a filter
     /// pipeline, with no decompression applied — the caller runs the
