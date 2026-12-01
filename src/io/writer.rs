@@ -462,6 +462,9 @@ impl<T> Lock<T> {
     pub(crate) fn lock(&self) -> LockGuard<'_, T> {
         self.0.borrow_mut()
     }
+    pub(crate) fn try_lock(&self) -> Option<LockGuard<'_, T>> {
+        self.0.try_borrow_mut().ok()
+    }
     pub(crate) fn get_mut(&mut self) -> &mut T {
         self.0.get_mut()
     }
@@ -479,6 +482,9 @@ impl<T> Lock<T> {
     }
     pub(crate) fn lock(&self) -> LockGuard<'_, T> {
         self.0.lock().unwrap()
+    }
+    pub(crate) fn try_lock(&self) -> Option<LockGuard<'_, T>> {
+        self.0.try_lock().ok()
     }
     pub(crate) fn get_mut(&mut self) -> &mut T {
         self.0.get_mut().unwrap()
@@ -638,6 +644,11 @@ pub(crate) struct DatasetCell {
     /// `info`: what a read view keeps about this dataset is current while
     /// this has not moved.
     version: Counter,
+    /// Outside `info`: an open changes no byte of the file, so it moves
+    /// neither the version nor the epoch.
+    open: Lock<OpenAccess>,
+    /// Advances each time an open settles `open` afresh.
+    opened: Counter,
 }
 
 impl DatasetCell {
@@ -646,6 +657,8 @@ impl DatasetCell {
             op: Lock::new(()),
             info: Slot::new(info, epoch),
             version: Counter::new(),
+            open: Lock::new(OpenAccess::default()),
+            opened: Counter::new(),
         }
     }
 
@@ -674,6 +687,10 @@ impl DatasetCell {
 
     pub(crate) fn version(&self) -> u64 {
         self.version.get()
+    }
+
+    fn efile_prefix(&self) -> Option<PathBuf> {
+        self.open.lock().efile_prefix.clone()
     }
 }
 
@@ -740,33 +757,21 @@ pub struct ExternalStorage {
     /// The files, in the order their regions concatenate into the dataset's
     /// logical byte range.
     pub files: Vec<ExternalFile>,
-    /// The prefix every one of those names is joined against, and the open
-    /// that settled it. Lives here rather than on [`DatasetInfo`] so a
-    /// dataset with no external storage cannot carry a prefix and a dataset
-    /// with external storage cannot lack one.
-    prefix: EfilePrefix,
 }
 
-/// The expanded external file prefix in force for one dataset, and the open
-/// that decided it — libhdf5's `dset->shared->extfile_prefix`.
-///
-/// `H5D__build_file_prefix` runs it once per open of the shared info, from
-/// the dapl of `H5D__create` (H5Dint.c:1318) or of the `H5D__open` that
-/// found no shared info yet (:1537), and both `H5D__efl_read` and
-/// `H5D__efl_write` then join against that one answer (H5Defl.c:315-317,
-/// :429-431). Measured under libhdf5 1.14.6 and 2.0.0: `H5Dcreate2` with a
-/// dapl naming a directory creates the raw data file there at `H5Dwrite`,
-/// and `HDF5_EXTFILE_PREFIX` shadows that property on the write path exactly
-/// as it does on the read path.
-#[derive(Debug, Clone, Default)]
-struct EfilePrefix {
-    /// The expansion itself; `None` is "no prefix", which leaves a stored
-    /// name to resolve against the process's current directory.
-    expanded: Option<PathBuf>,
-    /// The open that decided [`expanded`](Self::expanded). An expired handle
-    /// means no open is holding the answer any more, so the next one settles
-    /// it afresh — which is the state a dataset this session reopened starts
-    /// in, `H5Fopen` opening no dataset of its own.
+/// The access properties one dataset's handles share — libhdf5's
+/// `dset->shared` as far as a dapl reaches it — and the open that settled
+/// them; see [`Hdf5Writer::open_dataset_access`].
+#[derive(Default)]
+struct OpenAccess {
+    access: DatasetAccess,
+    /// `H5D__build_file_prefix`'s expansion, which `H5D__efl_read` and
+    /// `H5D__efl_write` both join against (H5Defl.c:315-317, :429-431).
+    /// Measured under libhdf5 1.14.6 and 2.0.0: `H5Dcreate2` with a dapl
+    /// naming a directory creates the raw data file there at `H5Dwrite`.
+    efile_prefix: Option<PathBuf>,
+    /// Dead once no handle holds the open, and at the start of a session:
+    /// `H5Fopen` opens no dataset of its own.
     open: std::sync::Weak<()>,
 }
 
@@ -824,13 +829,9 @@ pub struct VirtualStorage {
 enum ContiguousTarget {
     /// A block in this file, starting at this address.
     Local(u64),
-    /// The files an External File List names, in dataset order, and the
-    /// prefix in force for the open doing the writing — carried together
-    /// because a slot name means nothing without it.
-    External {
-        files: Vec<ExternalFile>,
-        prefix: Option<PathBuf>,
-    },
+    /// The files an External File List names, in dataset order, each
+    /// joined against the prefix the dataset's open settled.
+    External(Vec<ExternalFile>),
     /// Nowhere: the dataset is virtual, and every element of it is stored in
     /// whichever source dataset its mappings send that element to.
     Virtual,
@@ -845,9 +846,8 @@ pub(crate) struct DatasetHandleParts {
     pub(crate) element_size: usize,
     /// `None` for storage that is not chunked.
     pub(crate) chunk_index: Option<ChunkIndexKind>,
-    /// Keeps this open alive; see [`Hdf5Writer::bind_efile_prefix`].
-    pub(crate) open: Option<crate::io::reader::DatasetOpenToken>,
-    pub(crate) access: DatasetAccess,
+    /// Keeps this open alive; see [`Hdf5Writer::open_dataset_access`].
+    pub(crate) open: crate::io::reader::DatasetOpenToken,
     pub(crate) is_null: bool,
 }
 
@@ -1186,10 +1186,7 @@ impl DatasetInfo {
             return Some(ContiguousTarget::Virtual);
         }
         match &self.external {
-            Some(ext) => Some(ContiguousTarget::External {
-                files: ext.files.clone(),
-                prefix: ext.prefix.expanded.clone(),
-            }),
+            Some(ext) => Some(ContiguousTarget::External(ext.files.clone())),
             None => {
                 (self.data_addr != UNDEF_ADDR).then_some(ContiguousTarget::Local(self.data_addr))
             }
@@ -1720,13 +1717,19 @@ struct LiveView {
     reader: Hdf5Reader,
     epoch: u64,
     eof: u64,
-    /// Writer dataset index → the version it was placed at and its catalog
-    /// position, `None` when unreadable.
-    datasets: HashMap<usize, (u64, Option<usize>)>,
+    datasets: HashMap<usize, PlacedDataset>,
     objects: HashSet<LiveObjectKey>,
     /// Chunk-index caches of the views this one replaced, by writer dataset
     /// index, each with the version it was read at.
     spare: HashMap<usize, (u64, HeldChunkCache)>,
+}
+
+struct PlacedDataset {
+    version: u64,
+    /// `None` when unreadable.
+    position: Option<usize>,
+    /// The [`DatasetCell::opened`] whose open is in force in the view.
+    opened: u64,
 }
 
 /// One chunk's bytes on the way to the file, and who filtered them.
@@ -2992,10 +2995,6 @@ impl<'a> ReopenWalk<'a> {
                     };
                     external = Some(ExternalStorage {
                         heap_addr: efl.heap_addr,
-                        // `H5Fopen` opens no dataset, so nothing has read a
-                        // dapl for this one yet; the first handle it hands
-                        // out settles the prefix.
-                        prefix: EfilePrefix::default(),
                         files: efl
                             .slots
                             .iter()
@@ -6942,77 +6941,74 @@ impl Hdf5Writer {
     /// dataset at `index`, and open it under `access`. Single owner of this
     /// mapping so `H5File::dataset_writer`, `H5Group::dataset_writer`, and
     /// the vlen-string helpers all agree — including on
-    /// [`bind_efile_prefix`](Self::bind_efile_prefix), which no handle site
-    /// can then forget to run.
+    /// [`open_dataset_access`](Self::open_dataset_access), which no handle
+    /// site can then forget to run.
     pub(crate) fn dataset_handle_parts(
         &self,
         index: usize,
         access: &DatasetAccess,
     ) -> IoResult<DatasetHandleParts> {
-        let open = self.bind_efile_prefix(index, access)?;
+        let open = self.open_dataset_access(index, access)?;
         let ds = self.ds(index);
         let g = ds.lock();
         Ok(DatasetHandleParts {
             element_size: g.datatype.element_size() as usize,
             chunk_index: g.chunk_index_kind(),
             open,
-            access: access.clone(),
             is_null: g.dataspace.is_null(),
         })
     }
 
-    /// Put `access`'s external file prefix in force for the dataset at
-    /// `index`, or join the open that already settled one.
+    /// Open the dataset at `index` under `access`, or join the open that
+    /// already holds it.
     ///
-    /// INVARIANT: every write of an externally stored dataset's raw bytes
-    /// joins its slot names against the prefix an *open* settled, and this is
-    /// the only place that settles one. `write_contiguous_bytes` reads it and
-    /// nothing else writes it, so a write cannot resolve a prefix of its own
-    /// and land bytes where a read under the same properties would not look
-    /// for them.
+    /// First open wins: only the open that finds no shared info reads its
+    /// dapl, and a joining one never looks at its own (H5Dint.c:1496-1529),
+    /// except that it may not disagree about the expanded external file
+    /// prefix (:1533-1545) — a check `H5D__open_name` makes for every
+    /// dataset, not only one stored externally. Measured under libhdf5
+    /// 1.14.6 and 2.0.0, with a dataset created through a dapl naming a
+    /// directory and its handle still alive: a second open naming another
+    /// directory is refused, one naming the same directory joins, one naming
+    /// none is refused too, and with `HDF5_EXTFILE_PREFIX` set — which
+    /// shadows every property, so all three expand alike — none of them is.
+    /// Dropping every handle releases the answer and the next open settles
+    /// it afresh.
     ///
-    /// First open wins, and a joining open may not disagree: `H5D__open_name`
-    /// compares its own expanded prefix against the open dataset's and fails
-    /// when they differ (H5Dint.c:1533-1545). Measured under libhdf5 1.14.6
-    /// and 2.0.0, with a dataset created through a dapl naming a directory
-    /// and its handle still alive: a second open naming another directory is
-    /// refused, one naming the same directory joins, one naming none is
-    /// refused too, and with `HDF5_EXTFILE_PREFIX` set — which shadows every
-    /// property, so all three expand alike — none of them is. Dropping every
-    /// handle releases the answer and the next open settles it afresh, which
-    /// the same measurement confirms.
-    ///
-    /// Returns the token that keeps the open alive, `None` for a dataset
-    /// whose raw data is in this file and which therefore has no prefix to
-    /// agree about.
-    pub(crate) fn bind_efile_prefix(
+    /// INVARIANT: this is the only writer of a dataset's [`OpenAccess`], so
+    /// every external raw-data write joins against a prefix an open settled,
+    /// and every live read resolves under the properties of the open in
+    /// force.
+    pub(crate) fn open_dataset_access(
         &self,
         index: usize,
         access: &DatasetAccess,
-    ) -> IoResult<Option<crate::io::reader::DatasetOpenToken>> {
-        let ds = self.ds(index);
-        let mut g = ds.lock();
-        let source_dir = &self.source_dir;
-        let Some(ext) = g.external.as_mut() else {
-            return Ok(None);
-        };
-        let want =
-            crate::io::reader::resolve_extfile_prefix(access.efile_prefix_value(), source_dir);
-        if let Some(open) = ext.prefix.open.upgrade() {
-            if ext.prefix.expanded != want {
-                let name = g.name.clone();
-                return Err(crate::io::IoError::InvalidState(format!(
-                    "dataset {name:?} is already open under a different external file                      prefix, and libhdf5 refuses to join an open that disagrees about one"
-                )));
+    ) -> IoResult<crate::io::reader::DatasetOpenToken> {
+        let want = crate::io::reader::resolve_extfile_prefix(
+            access.efile_prefix_value(),
+            &self.source_dir,
+        );
+        let cell = self.ds(index);
+        let mut record = cell.open.lock();
+        if let Some(open) = record.open.upgrade() {
+            if record.efile_prefix == want {
+                return Ok(open);
             }
-            return Ok(Some(open));
+            drop(record);
+            let name = cell.lock().name.clone();
+            return Err(crate::io::IoError::InvalidState(format!(
+                "dataset {name:?} is already open under a different external file prefix, \
+                 and libhdf5 refuses to join an open that disagrees about one"
+            )));
         }
         let token: crate::io::reader::DatasetOpenToken = std::sync::Arc::new(());
-        ext.prefix = EfilePrefix {
-            expanded: want,
+        *record = OpenAccess {
+            access: access.clone(),
+            efile_prefix: want,
             open: std::sync::Arc::downgrade(&token),
         };
-        Ok(Some(token))
+        cell.opened.bump();
+        Ok(token)
     }
 
     /// Reject a name some other link in the file already occupies.
@@ -7626,7 +7622,7 @@ impl Hdf5Writer {
             let mut vlen_refs = Vec::new();
             if is_vlen && m.contiguous_target().is_some_and(|t| t.is_storage()) {
                 vlen_refs = vec![0u8; m.contiguous_size() as usize];
-                self.read_contiguous_bytes(&m, 0, &mut vlen_refs)?;
+                self.read_contiguous_bytes(index, &m, 0, &mut vlen_refs)?;
             }
             // Buffered rows were never written to a chunk; they die with
             // the dataset instead of being flushed at close.
@@ -8561,13 +8557,11 @@ impl Hdf5Writer {
         let m = ds.lock();
         match m.contiguous_target() {
             Some(ContiguousTarget::Local(addr)) => Ok(addr),
-            Some(ContiguousTarget::External { .. }) => {
-                Err(crate::io::IoError::InvalidState(format!(
-                    "{what} are stamped into the dataset's own contiguous block, and \
+            Some(ContiguousTarget::External(_)) => Err(crate::io::IoError::InvalidState(format!(
+                "{what} are stamped into the dataset's own contiguous block, and \
                  dataset '{}' has none: its raw data lives in external files",
-                    m.name
-                )))
-            }
+                m.name
+            ))),
             Some(ContiguousTarget::Virtual) => Err(crate::io::IoError::InvalidState(format!(
                 "{what} are stamped into the dataset's own contiguous block, and \
                  dataset '{}' has none: it is virtual, and its elements come from \
@@ -11129,9 +11123,6 @@ impl Hdf5Writer {
             // address; the names' offsets within it are already final.
             heap_addr: UNDEF_ADDR,
             files: entries,
-            // Settled by the open this create hands a handle out for, which
-            // is `H5D__create` reading the dapl at H5Dint.c:1318.
-            prefix: EfilePrefix::default(),
         };
         // `H5D__efl_construct`, over the dataset's *maximum* extent: the
         // slots must reserve at least every byte the dataset could come to
@@ -11634,14 +11625,21 @@ impl Hdf5Writer {
     /// from wherever [`DatasetInfo::contiguous_target`] says they live — the
     /// read side of [`write_contiguous_bytes`](Self::write_contiguous_bytes).
     /// Storage nothing has written yet reads as zeros.
-    fn read_contiguous_bytes(&self, m: &DatasetInfo, off: u64, out: &mut [u8]) -> IoResult<()> {
+    fn read_contiguous_bytes(
+        &self,
+        index: usize,
+        m: &DatasetInfo,
+        off: u64,
+        out: &mut [u8],
+    ) -> IoResult<()> {
         match m.contiguous_target() {
             Some(ContiguousTarget::Local(addr)) => {
                 let got = self.handle.read_at_most(addr + off, out.len())?;
                 out[..got.len()].copy_from_slice(&got);
                 out[got.len()..].fill(0);
             }
-            Some(ContiguousTarget::External { files, prefix }) => {
+            Some(ContiguousTarget::External(files)) => {
+                let prefix = self.ds(index).efile_prefix();
                 read_external_file_bytes(&files, prefix.as_deref(), off, out)?;
             }
             Some(ContiguousTarget::Compact) => {
@@ -11706,11 +11704,12 @@ impl Hdf5Writer {
                 m.header_dirty = true;
                 Ok(())
             }
-            ContiguousTarget::External { files, prefix } => {
+            ContiguousTarget::External(files) => {
                 // The prefix the open settled, not one resolved here:
                 // `H5D__efl_write` joins against `dset->shared->extfile_prefix`
                 // (H5Defl.c:429-431), the same field `H5D__efl_read` joins
                 // against, so a relative name lands where a later read looks.
+                let prefix = self.ds(index).efile_prefix();
                 write_external_file_bytes(files, prefix.as_deref(), off, data)
             }
             ContiguousTarget::Virtual => Err(virtual_write_refused()),
@@ -14299,7 +14298,7 @@ impl Hdf5Writer {
             let ds = self.ds(ds_index);
             let m = ds.lock();
             if !m.is_chunked() {
-                self.read_contiguous_bytes(&m, start * element_size as u64, &mut out)?;
+                self.read_contiguous_bytes(ds_index, &m, start * element_size as u64, &mut out)?;
                 return Ok(out);
             }
         }
@@ -17585,7 +17584,8 @@ impl Hdf5Writer {
     /// live read has to see every dataset. A printf name counts, since any
     /// block can name this file, as does any existing search candidate rather
     /// than only the first: a dataset the view holds needlessly is never read.
-    fn sources_may_be_this_file(&self, index: usize, access: &DatasetAccess) -> bool {
+    fn sources_may_be_this_file(&self, index: usize) -> bool {
+        let access = self.ds(index).open.lock().access.clone();
         let names: Vec<String> = self
             .ds(index)
             .lock()
@@ -17602,7 +17602,7 @@ impl Hdf5Writer {
             Ok(parsed) if parsed.nsubs() == 0 => {
                 let name = parsed.build(0);
                 name == "."
-                    || Hdf5Reader::vds_candidates(&self.path, &self.source_dir, access, &name)
+                    || Hdf5Reader::vds_candidates(&self.path, &self.source_dir, &access, &name)
                         .iter()
                         .any(|p| self.handle.is_open_at(&self.path, p))
             }
@@ -17617,10 +17617,9 @@ impl Hdf5Writer {
     pub(crate) fn read_live<R, E: From<crate::io::IoError>>(
         &self,
         index: usize,
-        access: &DatasetAccess,
         read: impl FnOnce(&Hdf5Reader, &str) -> Result<R, E>,
     ) -> Result<R, E> {
-        let members: Vec<usize> = if self.sources_may_be_this_file(index, access) {
+        let members: Vec<usize> = if self.sources_may_be_this_file(index) {
             (0..self.dataset_count()).collect()
         } else {
             vec![index]
@@ -17647,23 +17646,27 @@ impl Hdf5Writer {
 
         let mut live = self.live.lock();
         let view = self.current_live_view(&mut live)?;
-        let open = match self
-            .place_live_datasets(view, &members)
-            .and_then(|()| view.reader.apply_dataset_access(&name, access))
-        {
-            Ok(open) => open,
-            Err(e) => {
-                *live = None;
-                return Err(e.into());
-            }
-        };
+        if let Err(e) = self.place_live_datasets(view, &members) {
+            *live = None;
+            return Err(e.into());
+        }
         let result = {
             let _heap = self.cwfs.lock();
             read(&view.reader, &name)
         };
-        drop(open);
         view.reader.release_closed_virtual_sources();
         result
+    }
+
+    /// Closes the source files no open virtual dataset holds any more. A
+    /// view busy with a read is skipped: that read releases them when it
+    /// ends.
+    pub(crate) fn release_closed_virtual_sources(&self) {
+        if let Some(mut live) = self.live.try_lock() {
+            if let Some(view) = live.as_mut() {
+                view.reader.release_closed_virtual_sources();
+            }
+        }
     }
 
     /// [`read_live`](Self::read_live) for what is not a dataset.
@@ -17711,9 +17714,9 @@ impl Hdf5Writer {
         if let Some(old) = slot.take() {
             let caches = reader.carry_from(old.reader);
             spare = old.spare;
-            for (i, (version, position)) in old.datasets {
-                if let Some(cache) = position.and_then(|p| caches[p].clone()) {
-                    spare.insert(i, (version, cache));
+            for (i, placed) in old.datasets {
+                if let Some(cache) = placed.position.and_then(|p| caches[p].clone()) {
+                    spare.insert(i, (placed.version, cache));
                 }
             }
             spare.retain(|&i, (version, _)| self.ds(i).version() == *version);
@@ -17728,13 +17731,36 @@ impl Hdf5Writer {
         }))
     }
 
+    /// Places the members the view lacks, and puts each member's open in
+    /// force as it now stands: the first open's view and printf gap hold for
+    /// every handle until the last one goes (H5Dvirtual.c:2178-2188).
     fn place_live_datasets(&self, view: &mut LiveView, members: &[usize]) -> IoResult<()> {
-        let mut placed = Vec::new();
+        let mut resolve = Vec::new();
         for &i in members {
-            if view.datasets.contains_key(&i) {
+            let cell = self.ds(i);
+            if view
+                .datasets
+                .get(&i)
+                .is_some_and(|placed| placed.opened == cell.opened.get())
+            {
                 continue;
             }
-            let version = self.ds(i).version();
+            let (opened, access, open) = {
+                let record = cell.open.lock();
+                (
+                    cell.opened.get(),
+                    record.access.clone(),
+                    record.open.clone(),
+                )
+            };
+            let name = cell.lock().name.clone();
+            let changed = view.reader.place_open(&name, access, open);
+            if let Some(placed) = view.datasets.get_mut(&i) {
+                placed.opened = opened;
+                resolve.extend(changed);
+                continue;
+            }
+            let version = cell.version();
             let (handle, meta) = view.reader.live_parts();
             let messages = self.live_dataset_messages(i, handle, meta)?;
             let cache = view
@@ -17743,10 +17769,17 @@ impl Hdf5Writer {
                 .filter(|(held, _)| *held == version)
                 .map(|(_, cache)| cache);
             let position = view.reader.place_dataset(messages, cache);
-            placed.extend(position);
-            view.datasets.insert(i, (version, position));
+            resolve.extend(position);
+            view.datasets.insert(
+                i,
+                PlacedDataset {
+                    version,
+                    position,
+                    opened,
+                },
+            );
         }
-        view.reader.resolve_placed(&placed)
+        view.reader.resolve_placed(&resolve)
     }
 
     fn place_live_object(&self, reader: &mut Hdf5Reader, object: LiveObject<'_>) -> IoResult<()> {
@@ -19121,6 +19154,35 @@ mod tests {
     }
 
     #[test]
+    fn opening_a_dataset_keeps_the_live_view() {
+        let path = temp_path("live_view_open");
+        let writer = Hdf5Writer::create(&path).unwrap();
+        let idx = writer
+            .create_fixed_array_dataset("d", DatatypeMessage::i32_type(), &[2, 4], &[1, 4])
+            .unwrap();
+        writer
+            .write_chunk_at_coords(idx, &[0, 0], &[0u8; 16])
+            .unwrap();
+        let open_read_drop = || {
+            let parts = writer
+                .dataset_handle_parts(idx, &DatasetAccess::default())
+                .unwrap();
+            writer.read_live(idx, |r, n| r.read_dataset_raw(n)).unwrap();
+            drop(parts);
+            let live = writer.live.lock();
+            let view = live.as_ref().unwrap();
+            let position = view.datasets[&idx].position.unwrap();
+            let (_, cache) = view.reader.held_chunk_cache_at(position).unwrap();
+            (view.epoch, cache)
+        };
+        let (epoch, first) = open_read_drop();
+        let (again, second) = open_read_drop();
+        assert_eq!(again, epoch, "opening a handle moved the epoch");
+        assert!(std::sync::Arc::ptr_eq(&first, &second));
+        writer.close().unwrap();
+    }
+
+    #[test]
     fn a_live_read_keeps_the_chunk_index_cache_no_write_touched() {
         let path = temp_path("live_view_kept");
         let writer = Hdf5Writer::create(&path).unwrap();
@@ -19135,15 +19197,11 @@ mod tests {
         for idx in [kept, other] {
             writer.write_chunk_at_coords(idx, &[0, 0], &row(1)).unwrap();
         }
-        let read = |idx| {
-            writer
-                .read_live(idx, &DatasetAccess::default(), |r, n| r.read_dataset_raw(n))
-                .unwrap()
-        };
+        let read = |idx| writer.read_live(idx, |r, n| r.read_dataset_raw(n)).unwrap();
         let held = || {
             let live = writer.live.lock();
             let view = live.as_ref().unwrap();
-            let position = view.datasets[&kept].1.unwrap();
+            let position = view.datasets[&kept].position.unwrap();
             let (_, cache) = view.reader.held_chunk_cache_at(position).unwrap();
             (view.epoch, cache)
         };
@@ -19209,11 +19267,7 @@ mod tests {
             ),
         ];
         for (name, idx) in datasets {
-            let read = || {
-                writer
-                    .read_live(idx, &DatasetAccess::default(), |r, n| r.read_dataset_raw(n))
-                    .unwrap()
-            };
+            let read = || writer.read_live(idx, |r, n| r.read_dataset_raw(n)).unwrap();
             writer.write_chunk_at_coords(idx, &[0, 0], &row(1)).unwrap();
             assert_eq!(read(), [row(1), row(0)].concat(), "{name}");
             let before = writer.handle.writes();

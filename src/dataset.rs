@@ -911,7 +911,7 @@ impl<T: H5Type> DatasetBuilder<T> {
                 ));
             }
 
-            let index = {
+            let (index, parts) = {
                 let inner = borrow_inner(&self.file_inner);
                 match &*inner {
                     H5FileInner::Writer(writer) => {
@@ -921,7 +921,10 @@ impl<T: H5Type> DatasetBuilder<T> {
                                 writer.assign_dataset_to_group(gp, idx)?;
                             }
                         }
-                        idx
+                        (
+                            idx,
+                            writer.dataset_handle_parts(idx, &DatasetAccess::new())?,
+                        )
                     }
                     H5FileInner::Reader(_) => {
                         return Err(Hdf5Error::InvalidState(
@@ -934,17 +937,11 @@ impl<T: H5Type> DatasetBuilder<T> {
                 }
             };
 
-            return Ok(H5Dataset {
-                file_inner: clone_inner(&self.file_inner),
-                info: DatasetInfo::Writer {
-                    index,
-                    element_size,
-                    chunk_index: None,
-                    is_null: true,
-                    access: DatasetAccess::new(),
-                },
-                _open: None,
-            });
+            return Ok(H5Dataset::new_writer(
+                clone_inner(&self.file_inner),
+                index,
+                parts,
+            ));
         }
 
         let shape = self.shape.ok_or_else(|| {
@@ -976,7 +973,7 @@ impl<T: H5Type> DatasetBuilder<T> {
                 ));
             }
 
-            let index = {
+            let (index, parts) = {
                 let inner = borrow_inner(&self.file_inner);
                 match &*inner {
                     H5FileInner::Writer(writer) => {
@@ -989,7 +986,10 @@ impl<T: H5Type> DatasetBuilder<T> {
                         if let Some(ref fv) = fill_value {
                             writer.set_dataset_fill_value(idx, fv.clone())?;
                         }
-                        idx
+                        (
+                            idx,
+                            writer.dataset_handle_parts(idx, &DatasetAccess::new())?,
+                        )
                     }
                     H5FileInner::Reader(_) => {
                         return Err(Hdf5Error::InvalidState(
@@ -1002,21 +1002,15 @@ impl<T: H5Type> DatasetBuilder<T> {
                 }
             };
 
-            return Ok(H5Dataset {
-                file_inner: clone_inner(&self.file_inner),
-                info: DatasetInfo::Writer {
-                    index,
-                    element_size,
-                    chunk_index: None,
-                    is_null: false,
-                    access: DatasetAccess::new(),
-                },
-                _open: None,
-            });
+            return Ok(H5Dataset::new_writer(
+                clone_inner(&self.file_inner),
+                index,
+                parts,
+            ));
         }
 
         if !self.virtual_mappings.is_empty() {
-            let index = {
+            let (index, parts) = {
                 let inner = borrow_inner(&self.file_inner);
                 match &*inner {
                     H5FileInner::Writer(writer) => {
@@ -1047,7 +1041,10 @@ impl<T: H5Type> DatasetBuilder<T> {
                         if let Some(ref fv) = fill_value {
                             writer.set_dataset_fill_value(idx, fv.clone())?;
                         }
-                        idx
+                        (
+                            idx,
+                            writer.dataset_handle_parts(idx, &DatasetAccess::new())?,
+                        )
                     }
                     H5FileInner::Reader(_) => {
                         return Err(Hdf5Error::InvalidState(
@@ -1060,17 +1057,11 @@ impl<T: H5Type> DatasetBuilder<T> {
                 }
             };
 
-            return Ok(H5Dataset {
-                file_inner: clone_inner(&self.file_inner),
-                info: DatasetInfo::Writer {
-                    index,
-                    element_size,
-                    chunk_index: None,
-                    is_null: false,
-                    access: DatasetAccess::new(),
-                },
-                _open: None,
-            });
+            return Ok(H5Dataset::new_writer(
+                clone_inner(&self.file_inner),
+                index,
+                parts,
+            ));
         }
 
         // A filter pipeline requires chunked storage. When a filter is
@@ -1140,7 +1131,7 @@ impl<T: H5Type> DatasetBuilder<T> {
                 ChunkIndexKind::FixedArray
             };
 
-            let index = {
+            let (index, parts) = {
                 let inner = borrow_inner(&self.file_inner);
                 match &*inner {
                     H5FileInner::Writer(writer) => {
@@ -1265,7 +1256,10 @@ impl<T: H5Type> DatasetBuilder<T> {
                         if let Some(ref fv) = fill_value {
                             writer.set_dataset_fill_value(idx, fv.clone())?;
                         }
-                        idx
+                        (
+                            idx,
+                            writer.dataset_handle_parts(idx, &DatasetAccess::new())?,
+                        )
                     }
                     H5FileInner::Reader(_) => {
                         return Err(Hdf5Error::InvalidState(
@@ -1278,24 +1272,18 @@ impl<T: H5Type> DatasetBuilder<T> {
                 }
             };
 
-            Ok(H5Dataset {
-                file_inner: clone_inner(&self.file_inner),
-                info: DatasetInfo::Writer {
-                    index,
-                    element_size,
-                    chunk_index: Some(kind),
-                    is_null: false,
-                    access: DatasetAccess::new(),
-                },
-                _open: None,
-            })
+            Ok(H5Dataset::new_writer(
+                clone_inner(&self.file_inner),
+                index,
+                parts,
+            ))
         } else {
             // Contiguous dataset (original path)
             let efile_access = match self.efile_prefix.as_deref() {
                 Some(p) => DatasetAccess::new().efile_prefix(p),
                 None => DatasetAccess::new(),
             };
-            let (index, open) = {
+            let (index, parts) = {
                 let inner = borrow_inner(&self.file_inner);
                 match &*inner {
                     H5FileInner::Writer(writer) => {
@@ -1327,7 +1315,7 @@ impl<T: H5Type> DatasetBuilder<T> {
                         // against is settled by the create, as
                         // `H5D__build_file_prefix` settles it for
                         // `H5D__create` (H5Dint.c:1318).
-                        let open = writer.bind_efile_prefix(idx, &efile_access)?;
+                        let parts = writer.dataset_handle_parts(idx, &efile_access)?;
                         // Set before the fill value: NEVER must be in place
                         // before that call decides whether to eager-tile it.
                         if let Some(time) = self.fill_time {
@@ -1336,7 +1324,7 @@ impl<T: H5Type> DatasetBuilder<T> {
                         if let Some(ref fv) = fill_value {
                             writer.set_dataset_fill_value(idx, fv.clone())?;
                         }
-                        (idx, open)
+                        (idx, parts)
                     }
                     H5FileInner::Reader(_) => {
                         return Err(Hdf5Error::InvalidState(
@@ -1349,17 +1337,11 @@ impl<T: H5Type> DatasetBuilder<T> {
                 }
             };
 
-            Ok(H5Dataset {
-                file_inner: clone_inner(&self.file_inner),
-                info: DatasetInfo::Writer {
-                    index,
-                    element_size,
-                    chunk_index: None,
-                    is_null: false,
-                    access: efile_access,
-                },
-                _open: open,
-            })
+            Ok(H5Dataset::new_writer(
+                clone_inner(&self.file_inner),
+                index,
+                parts,
+            ))
         }
     }
 }
@@ -1387,7 +1369,6 @@ enum DatasetInfo {
         /// from a scalar, which holds exactly one). Always `false` when
         /// `chunk_index` is `Some`: a NULL dataspace can never be chunked.
         is_null: bool,
-        access: DatasetAccess,
     },
     /// A dataset opened by name in read mode.
     Reader {
@@ -1415,11 +1396,10 @@ pub struct H5Dataset {
     /// Keeps this dataset's *open* alive for as long as the handle is, so
     /// the reader or the writer can tell whether a later open of the same
     /// name joins this one or starts fresh — libhdf5's `H5FO_opened`
-    /// shared-info count (H5Dint.c:1496-1500). `None` for a dataset with no
-    /// per-open answer to hold: in write mode, one whose raw data is in this
-    /// file rather than in the files an external file list names.
+    /// shared-info count (H5Dint.c:1496-1500). `None` only for a read-mode
+    /// name no dataset in the file answers to.
     ///
-    /// Held, never read: its whole job is to keep the reader's `Weak` on it
+    /// Held, never read: its whole job is to keep the `Weak` on it
     /// upgradable until this handle goes away.
     _open: Option<crate::io::reader::DatasetOpenToken>,
 }
@@ -1433,15 +1413,18 @@ impl Drop for H5Dataset {
     /// where the reader is told.
     ///
     /// The token is dropped *before* the reader is asked, so the reader's
-    /// `Weak` already reads dead for the handle going away here. A write-mode
-    /// handle's token belongs to the writer's own external file prefix, which
-    /// has no source files to close, so it takes no lock either.
+    /// `Weak` already reads dead for the handle going away here.
     fn drop(&mut self) {
         let Some(open) = self._open.take() else {
             return;
         };
         drop(open);
         if matches!(self.info, DatasetInfo::Writer { .. }) {
+            if let Some(inner) = crate::file::try_borrow_inner(&self.file_inner) {
+                if let crate::file::H5FileInner::Writer(writer) = &*inner {
+                    writer.release_closed_virtual_sources();
+                }
+            }
             return;
         }
         let Some(mut inner) = crate::file::try_borrow_inner_mut(&self.file_inner) else {
@@ -2029,9 +2012,8 @@ impl H5Dataset {
                 element_size: parts.element_size,
                 chunk_index: parts.chunk_index,
                 is_null: parts.is_null,
-                access: parts.access,
             },
-            _open: parts.open,
+            _open: Some(parts.open),
         }
     }
 
@@ -2041,8 +2023,8 @@ impl H5Dataset {
         let inner = borrow_inner(&self.file_inner);
         match (&*inner, &self.info) {
             (H5FileInner::Reader(reader), DatasetInfo::Reader { name, .. }) => read(reader, name),
-            (H5FileInner::Writer(writer), DatasetInfo::Writer { index, access, .. }) => {
-                writer.read_live(*index, access, read)
+            (H5FileInner::Writer(writer), DatasetInfo::Writer { index, .. }) => {
+                writer.read_live(*index, read)
             }
             _ => Err(Hdf5Error::InvalidState("file is closed".into())),
         }

@@ -415,6 +415,62 @@ fn a_virtual_source_is_unlocked_by_the_last_dataset_handle() {
     let _ = std::fs::remove_dir_all(src.parent().unwrap());
 }
 
+/// In a write session the source is held the same way: from one read to
+/// the next while a handle on the virtual dataset lives, and released with
+/// the last one.
+#[test]
+fn a_virtual_source_read_in_a_write_session_is_held_by_its_handles() {
+    use rust_hdf5::Selection;
+    let src = unique_tmp("vds_session_source");
+    let vds = src.parent().unwrap().join("vds_session_holder.h5");
+    enabled()
+        .create(&src)
+        .unwrap()
+        .new_dataset::<i32>()
+        .shape([2usize, 4])
+        .create("data")
+        .unwrap()
+        .write_raw(&(0..8i32).collect::<Vec<_>>())
+        .unwrap();
+
+    let want: Vec<i32> = (0..8).collect();
+    let file = enabled().create(&vds).unwrap();
+    let ds = file
+        .new_dataset::<i32>()
+        .shape([2usize, 4])
+        .fill_value(-9i32)
+        .virtual_mapping(
+            Selection::All,
+            src.to_str().unwrap(),
+            "data",
+            Selection::All,
+        )
+        .create("v")
+        .unwrap();
+    assert_eq!(ds.read_raw::<i32>().unwrap(), want);
+    assert!(
+        enabled().open_rw(&src).is_err(),
+        "expected the source to stay open between reads"
+    );
+    assert_eq!(ds.read_raw::<i32>().unwrap(), want);
+
+    drop(ds);
+    assert!(
+        enabled().open_rw(&src).is_ok(),
+        "expected the last handle to release the source"
+    );
+
+    let ds = file.dataset("v").unwrap();
+    assert_eq!(ds.read_raw::<i32>().unwrap(), want);
+    assert!(
+        enabled().open_rw(&src).is_err(),
+        "expected the next read to take the source again"
+    );
+    drop(ds);
+    drop(file);
+    let _ = std::fs::remove_dir_all(src.parent().unwrap());
+}
+
 /// Which virtual dataset closed decides which source is released: two
 /// virtual datasets in one file, one source each. Measured against libhdf5
 /// 1.14.6 — closing the first drops only its own source's descriptor.

@@ -4,7 +4,8 @@
 use std::path::{Path, PathBuf};
 
 use rust_hdf5::{
-    ChunkIndex, H5Dataset, H5File, Hyperslab, RegularHyperslab, Selection, VarLenUnicode,
+    ChunkIndex, DatasetAccess, H5Dataset, H5File, Hyperslab, RegularHyperslab, Selection,
+    VarLenUnicode,
 };
 
 fn tmp_dir(tag: &str) -> PathBuf {
@@ -334,6 +335,61 @@ fn virtual_datasets_read_their_sources_in_the_session() {
     drop((local, vds));
     file.close().unwrap();
     assert_closed_reads(&path, &[("v", want)]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The first open's printf gap holds for every handle until the last one
+/// goes (H5Dvirtual.c:2178-2188), whichever handle does the reading.
+#[test]
+fn the_first_open_of_a_virtual_dataset_fixes_its_gap_in_the_session() {
+    let dir = tmp_dir("vds_gap");
+    let file = H5File::create(dir.join("main.h5")).unwrap();
+    for (b, base) in [(0, 0i32), (1, 100), (3, 300)] {
+        file.new_dataset::<i32>()
+            .shape([2usize])
+            .create(&format!("block{b}"))
+            .unwrap()
+            .write_raw(&[base, base + 1])
+            .unwrap();
+    }
+    let rows = Selection::Hyperslab {
+        rank: 2,
+        form: Hyperslab::Regular(RegularHyperslab {
+            start: vec![0, 0],
+            stride: vec![1, 1],
+            count: vec![u64::MAX, 1],
+            block: vec![1, 2],
+        }),
+    };
+    drop(
+        file.new_dataset::<i32>()
+            .shape([1usize, 2])
+            .max_shape(&[None, Some(2)])
+            .fill_value(-7i32)
+            .virtual_mapping(rows, ".", "block%b", Selection::All)
+            .create("vds")
+            .unwrap(),
+    );
+    let gap = |g: u64| DatasetAccess::new().virtual_printf_gap(g);
+    let two = vec![0, 1, 100, 101];
+    let four = vec![0, 1, 100, 101, -7, -7, 300, 301];
+    {
+        let a = file.dataset_with("vds", gap(0)).unwrap();
+        let b = file.dataset_with("vds", gap(1)).unwrap();
+        assert_eq!(b.read_raw::<i32>().unwrap(), two);
+        assert_eq!(a.read_raw::<i32>().unwrap(), two);
+        assert_eq!(b.read_raw::<i32>().unwrap(), two);
+    }
+    {
+        let c = file.dataset_with("vds", gap(1)).unwrap();
+        let d = file.dataset_with("vds", gap(0)).unwrap();
+        assert_eq!(d.read_raw::<i32>().unwrap(), four);
+        assert_eq!(c.read_raw::<i32>().unwrap(), four);
+    }
+    let e = file.dataset_with("vds", gap(0)).unwrap();
+    assert_eq!(e.read_raw::<i32>().unwrap(), two);
+    drop(e);
+    file.close().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }
 

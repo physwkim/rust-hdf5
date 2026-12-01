@@ -3314,6 +3314,21 @@ impl Hdf5Reader {
         }
     }
 
+    /// Puts the properties of the open `open` holds in force for `name`, as
+    /// the catalog keys it. Returns the dataset's catalog position when that
+    /// changed the properties its extent was resolved under.
+    pub(crate) fn place_open(
+        &mut self,
+        name: &str,
+        access: DatasetAccess,
+        open: std::sync::Weak<()>,
+    ) -> Option<usize> {
+        let changed = self.access_in_force(name) != access;
+        self.dataset_access
+            .insert(name.to_string(), AccessInForce { access, open });
+        self.datasets.position(name).filter(|_| changed)
+    }
+
     /// Resolves the extents of the virtual datasets at `positions` under the
     /// access in force for each. Their sources must already be placed.
     pub(crate) fn resolve_placed(&mut self, positions: &[usize]) -> IoResult<()> {

@@ -1461,7 +1461,6 @@ mod swmr_hardlink_tests {
     /// the SWMR window resolves them.
     #[test]
     fn references_written_before_start_swmr_read_during_it() {
-        use crate::dataset::DatasetAccess;
         use crate::format::selection::Selection;
         let dir = TmpDir::new("refs");
         let path = dir.file();
@@ -1486,9 +1485,7 @@ mod swmr_hardlink_tests {
         for index in [refs, regions] {
             let read = w
                 .writer_mut()
-                .read_live(index, &DatasetAccess::default(), |r, n| {
-                    r.read_references(n)
-                })
+                .read_live(index, |r, n| r.read_references(n))
                 .unwrap();
             assert_eq!(read[0].path(), Some("/frames"));
         }

@@ -69,6 +69,13 @@ pub(crate) fn try_borrow_inner_mut(
     inner.try_borrow_mut().ok()
 }
 
+/// [`borrow_inner`] that gives up instead of waiting or panicking; for
+/// [`H5Dataset`]'s drop, like [`try_borrow_inner_mut`].
+#[cfg(not(feature = "threadsafe"))]
+pub(crate) fn try_borrow_inner(inner: &SharedInner) -> Option<std::cell::Ref<'_, H5FileInner>> {
+    inner.try_borrow().ok()
+}
+
 /// Helper to clone a SharedInner.
 #[cfg(not(feature = "threadsafe"))]
 pub(crate) fn clone_inner(inner: &SharedInner) -> SharedInner {
@@ -114,6 +121,13 @@ pub(crate) fn try_borrow_inner_mut(
     inner: &SharedInner,
 ) -> Option<std::sync::RwLockWriteGuard<'_, H5FileInner>> {
     inner.write().ok()
+}
+
+#[cfg(feature = "threadsafe")]
+pub(crate) fn try_borrow_inner(
+    inner: &SharedInner,
+) -> Option<std::sync::RwLockReadGuard<'_, H5FileInner>> {
+    inner.try_read().ok()
 }
 
 /// Whether two handles share one file — the same inner state, not merely
@@ -1116,11 +1130,11 @@ impl H5File {
     /// (H5Defl.c:429-431), which the open that settled the dataset's shared
     /// info built from its dapl. So this is how a dataset reopened from an
     /// existing file is told where its raw data files are before being
-    /// written to; the other properties decide a *virtual* dataset's extent,
-    /// which this writer never resolves.
+    /// written to; the other properties decide what a read of a *virtual*
+    /// dataset sees.
     ///
-    /// First open wins, and a joining open may not disagree about that
-    /// prefix — see
+    /// First open wins, for every property, and a joining open may not
+    /// disagree about that prefix — see
     /// [`H5File::dataset_with`](Self::dataset_with) for the same rule on the
     /// read side. A dataset this session created settled its prefix from
     /// [`DatasetBuilder::efile_prefix`](crate::dataset::DatasetBuilder::efile_prefix),
