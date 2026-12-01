@@ -10892,6 +10892,28 @@ impl Hdf5Writer {
         }
     }
 
+    /// Run `build` against the metadata allocator, giving back every block it
+    /// took if it fails: a builder can fail after its first allocation (a
+    /// mandatory heap filter that refuses an object), and nothing would name
+    /// those blocks.
+    fn allocate_or_release<T>(
+        &self,
+        build: impl FnOnce(&mut dyn FnMut(u64) -> u64) -> crate::format::FormatResult<T>,
+    ) -> IoResult<T> {
+        let mut taken = Vec::new();
+        let built = build(&mut |len| {
+            let addr = self.allocator.allocate(len, FreeSpaceClass::Metadata);
+            taken.push((addr, len));
+            addr
+        });
+        if built.is_err() {
+            for (addr, len) in taken {
+                self.allocator.free(addr, len, FreeSpaceClass::Metadata);
+            }
+        }
+        Ok(built?)
+    }
+
     /// Lay out and write dense link storage for every group that needs it,
     /// recording the resulting `Link Info` message per group.
     ///
@@ -10951,8 +10973,8 @@ impl Hdf5Writer {
                 .and_then(|c| c.iter().find(|m| m.msg_type == MSG_FILTER_PIPELINE))
                 .map(|m| HeapFilters::new(m.data.clone()))
                 .transpose()?;
-            let dense = build_dense_links(&links, filters, &self.ctx, order, &mut |len| {
-                self.allocator.allocate(len, FreeSpaceClass::Metadata)
+            let dense = self.allocate_or_release(|alloc| {
+                build_dense_links(&links, filters, &self.ctx, order, alloc)
             })?;
             for block in &dense.blocks {
                 self.handle.write_at(block.addr, &block.image)?;
@@ -11495,10 +11517,9 @@ impl Hdf5Writer {
                     DenseAttributeBody::Literal(body)
                 });
             }
-            let dense =
-                build_dense_attribute_bodies(&attributes, &bodies, &self.ctx, order, &mut |len| {
-                    self.allocator.allocate(len, FreeSpaceClass::Metadata)
-                })?;
+            let dense = self.allocate_or_release(|alloc| {
+                build_dense_attribute_bodies(&attributes, &bodies, &self.ctx, order, alloc)
+            })?;
             for block in &dense.blocks {
                 self.handle.write_at(block.addr, &block.image)?;
             }
@@ -11784,9 +11805,8 @@ impl Hdf5Writer {
         for (addr, len) in std::mem::take(&mut *sohm.superseded.lock()) {
             self.allocator.free(addr, len, FreeSpaceClass::Metadata);
         }
-        let built = build_shared_messages(&indexes, &self.ctx, &mut |len| {
-            self.allocator.allocate(len, FreeSpaceClass::Metadata)
-        })?;
+        let built =
+            self.allocate_or_release(|alloc| build_shared_messages(&indexes, &self.ctx, alloc))?;
         for block in &built.blocks {
             self.handle.write_at(block.addr, &block.image)?;
         }
@@ -20749,6 +20769,47 @@ mod tests {
             .is_none_or(|s| s.links.is_empty()));
 
         writer.close().unwrap();
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A link heap whose mandatory filter fails has already taken its header
+    /// block; the failed build gives back everything it took.
+    #[test]
+    fn a_heap_build_that_fails_gives_back_its_space() {
+        let path = temp_path("failed_heap_build");
+        let mut writer = Hdf5Writer::create(&path).unwrap();
+        for i in 0..9 {
+            writer.create_group("/", &format!("g{i}")).unwrap();
+        }
+        let pipeline = FilterPipeline {
+            filters: vec![filter::Filter {
+                id: 200,
+                flags: 0,
+                cd_values: Vec::new(),
+            }],
+        };
+        writer.carried.insert(
+            AttrScope::Root,
+            vec![ObjectHeaderMessage {
+                msg_type: MSG_FILTER_PIPELINE,
+                flags: 0,
+                creation_index: 0,
+                data: pipeline.encode(),
+            }],
+        );
+        let in_use = |w: &Hdf5Writer| -> u64 {
+            w.allocator.eof() - w.allocator.free_blocks().iter().map(|b| b.1).sum::<u64>()
+        };
+        let before = in_use(&writer);
+
+        assert!(writer.prepare_dense_links().is_err());
+        assert_eq!(in_use(&writer), before);
+
+        writer.carried.remove(&AttrScope::Root);
+        writer.close().unwrap();
+        let reader = Hdf5Reader::open(&path).unwrap();
+        assert_eq!(reader.root_link_storage(), LinkStorage::Dense);
+        assert!((0..9).all(|i| reader.group_paths().contains(&format!("g{i}"))));
         std::fs::remove_file(&path).ok();
     }
 
