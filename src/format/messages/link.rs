@@ -474,7 +474,9 @@ fn encode_external_udata(file: &str, path: &str) -> Vec<u8> {
 
 /// Decode the external-link value written by `encode_external_udata`.
 /// libhdf5 rejects a value shorter than 3 bytes, a version above
-/// `H5L_EXT_VERSION`, and any flag bit set (`H5L_EXT_FLAGS_ALL` is 0).
+/// `H5L_EXT_VERSION`, any flag bit set (`H5L_EXT_FLAGS_ALL` is 0), a last
+/// byte that is not NUL, and a file name whose NUL is that last byte
+/// (`H5Lunpack_elink_val`).
 fn decode_external_udata(udata: &[u8]) -> FormatResult<(String, String)> {
     if udata.len() < 3 {
         return Err(FormatError::InvalidData(format!(
@@ -492,15 +494,17 @@ fn decode_external_udata(udata: &[u8]) -> FormatResult<(String, String)> {
             "external link flags {flags:#x} are not recognized"
         )));
     }
-    let body = &udata[1..];
-    let split = body.iter().position(|&b| b == 0).ok_or_else(|| {
-        FormatError::InvalidData("external link file name is not NUL-terminated".into())
-    })?;
-    let file = str_from_utf8(&body[..split], "external link file name")?;
-    let rest = &body[split + 1..];
-    // The object path's own NUL terminator is present in every file libhdf5
-    // writes; tolerate its absence by taking the remainder, as the C traverse
-    // path does once it has the file name.
+    let Some((&0, strings)) = udata[1..].split_last() else {
+        return Err(FormatError::InvalidData(
+            "external link value is not NUL-terminated".into(),
+        ));
+    };
+    let split = strings
+        .iter()
+        .position(|&b| b == 0)
+        .ok_or_else(|| FormatError::InvalidData("external link value has no object path".into()))?;
+    let file = str_from_utf8(&strings[..split], "external link file name")?;
+    let rest = &strings[split + 1..];
     let end = rest.iter().position(|&b| b == 0).unwrap_or(rest.len());
     let path = str_from_utf8(&rest[..end], "external link object path")?;
     Ok((file, path))
@@ -740,6 +744,23 @@ mod tests {
             FormatError::InvalidVersion(1) => {}
             other => panic!("unexpected error: {other:?}"),
         }
+    }
+
+    /// `H5Lunpack_elink_val`'s verdicts on the payloads upstream's
+    /// `external_link_malformed` stores, and on two it does not.
+    #[test]
+    fn decode_external_value_strings() {
+        let refused = |udata: &[u8]| match decode_external_udata(udata).unwrap_err() {
+            FormatError::InvalidData(s) => s,
+            other => panic!("unexpected error: {other:?}"),
+        };
+        assert!(refused(&[0, b'a', b'a']).contains("not NUL-terminated"));
+        assert!(refused(&[0, b'a', 0, b'/']).contains("not NUL-terminated"));
+        assert!(refused(&[0, b'a', 0]).contains("no object path"));
+        assert_eq!(
+            decode_external_udata(&[0, b'a', 0, 0]).unwrap(),
+            ("a".to_string(), String::new())
+        );
     }
 
     #[test]
