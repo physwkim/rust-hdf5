@@ -277,3 +277,42 @@ fn a_kept_link_is_deleted_only_when_its_bytes_are_all_it_holds() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Links libhdf5 deleted from a dense group leave their bytes in the heap;
+/// only the name index says they are gone, so neither a read nor a rewrite
+/// brings them back.
+#[test]
+fn links_libhdf5_deleted_from_dense_storage_stay_deleted() {
+    let Some(py) = python() else { return };
+    let dir = tmp_dir("dense_deleted");
+    let path = dir.join("f.h5");
+    py_run(
+        py,
+        &path,
+        "with h5py.File(FILE, 'w', libver='latest') as f:\n\
+         \x20   g = f.create_group('g')\n\
+         \x20   for i in range(9): g.create_group(f'c{i}')\n\
+         \x20   del g['c0'], g['c1']\n",
+    );
+    let live: Vec<String> = (2..9).map(|i| format!("c{i}")).collect();
+    {
+        let file = H5File::open(&path).unwrap();
+        let g = file.root_group().group("g").unwrap();
+        assert_eq!(g.link_names().unwrap(), live);
+        assert!(g.group("c0").is_err());
+    }
+    {
+        let file = H5File::open_rw(&path).unwrap();
+        file.create_group("g/new").unwrap();
+        file.close().unwrap();
+    }
+    py_run(
+        py,
+        &path,
+        "with h5py.File(FILE, 'r') as f:\n\
+         \x20   names = sorted(f['g'])\n\
+         \x20   assert names == [f'c{i}' for i in range(2, 9)] + ['new'], names\n\
+         \x20   f.visit(lambda n: f[n])\n",
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

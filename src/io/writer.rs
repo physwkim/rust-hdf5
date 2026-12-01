@@ -3251,18 +3251,16 @@ impl<'a> ReopenWalk<'a> {
                     // the header messages alone emitted it empty, orphaning
                     // every object below it.
                     if li.fractal_heap_address != UNDEF_ADDR {
-                        let dense = match crate::io::reader::Hdf5Reader::read_dense_links(
-                            handle,
-                            ctx,
-                            li.fractal_heap_address,
-                        ) {
-                            Ok(l) => l,
-                            Err(e) => {
-                                return Ok(ObjectPlan::preserve(format!(
-                                    "its dense link storage does not read: {e}"
-                                )))
-                            }
-                        };
+                        let dense =
+                            match crate::io::reader::Hdf5Reader::read_dense_links(handle, ctx, &li)
+                            {
+                                Ok(l) => l,
+                                Err(e) => {
+                                    return Ok(ObjectPlan::preserve(format!(
+                                        "its dense link storage does not read: {e}"
+                                    )))
+                                }
+                            };
                         // Re-encoded rather than carried as bytes: a heap
                         // object is not a header message, so there are no
                         // message bytes to carry. The encoding round-trips

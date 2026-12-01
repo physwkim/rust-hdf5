@@ -13,7 +13,6 @@ use crate::dataset::{DatasetAccess, VirtualView};
 use crate::format::btree_v1::{check_child_level, BTreeV1Config, BTreeV1Node};
 use crate::format::bytes::read_le_uint as read_uint;
 use crate::format::creation_order::CreationOrder;
-use crate::format::fractal_heap::{self, FractalHeapHeader};
 use crate::format::global_heap::{
     decode_vlen_reference, vlen_reference_size, GlobalHeapCollection,
 };
@@ -674,8 +673,7 @@ impl<'a> CatalogWalk<'a> {
                 let (info, _) = LinkInfoMessage::decode(&msg.data, self.ctx())?;
                 if info.fractal_heap_address != UNDEF_ADDR {
                     let ctx = self.meta.ctx;
-                    let dense =
-                        Hdf5Reader::read_dense_links(self.handle, &ctx, info.fractal_heap_address)?;
+                    let dense = Hdf5Reader::read_dense_links(self.handle, &ctx, &info)?;
                     links.extend(dense);
                 }
             }
@@ -4298,63 +4296,19 @@ impl Hdf5Reader {
         Ok(walk.finish())
     }
 
-    /// Read every link stored in a group's dense (fractal-heap) link storage.
-    ///
-    /// The `Link Info` message gives the fractal-heap address; each managed
-    /// object in the heap is an encoded `Link` message. Returns the decoded
-    /// links (hard and soft).
+    /// Read every link a group keeps in dense storage, by its name index: the
+    /// heap's blocks still hold the bytes of links deleted since, so only
+    /// the index says which are live.
     pub(crate) fn read_dense_links(
         handle: &FileHandle,
         ctx: &FormatContext,
-        fractal_heap_addr: u64,
+        linfo: &LinkInfoMessage,
     ) -> IoResult<Vec<LinkMessage>> {
         handle.load_metadata(|| {
-            // Read the fractal heap header. Its on-disk size depends only on the
-            // address/length widths, so a generous prefix read covers it.
-            let hdr_buf = handle.read_at_most(fractal_heap_addr, 512)?;
-            let fh_header = FractalHeapHeader::decode(&hdr_buf, ctx)?;
-
-            // Walk the heap's managed blocks; each block hands back a payload
-            // region holding one or more packed encoded `Link` messages.
             let mut br = HandleBlockReader { handle };
-            let payloads = fractal_heap::collect_managed_objects(&fh_header, ctx, &mut br)?;
-
-            let mut links = Vec::new();
-            for payload in payloads {
-                // Decode packed `Link` messages sequentially. Each decode reports
-                // its consumed length; stop at the first byte that is not a valid
-                // link (trailing free space or an unrelated managed object).
-                let mut pos = 0;
-                while pos < payload.len() {
-                    // A v1 link message starts with version byte 1.
-                    if payload[pos] != 1 {
-                        break;
-                    }
-                    match LinkMessage::decode(&payload[pos..], ctx) {
-                        Ok((link, consumed)) if consumed > 0 => {
-                            links.push(link);
-                            pos += consumed;
-                        }
-                        _ => break,
-                    }
-                }
-            }
-
-            // That scan stops at the first byte that does not begin a link, which
-            // is how trailing free space in a direct block ends it — and would
-            // equally swallow a link the scan could not read. The heap header
-            // counts its managed objects, so a short scan is detectable, and a
-            // group listing that is short is the loss this guards against.
-            if links.len() < fh_header.man_nobjs as usize {
-                return Err(crate::io::IoError::InvalidState(format!(
-                    "dense link storage at address {fractal_heap_addr:#x} holds {} managed \
-                     objects but only {} decoded as links",
-                    fh_header.man_nobjs,
-                    links.len()
-                )));
-            }
-
-            Ok(links)
+            Ok(crate::format::dense_link::read_dense_links(
+                linfo, ctx, &mut br,
+            )?)
         })
     }
 
