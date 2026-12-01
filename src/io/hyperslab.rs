@@ -136,9 +136,173 @@ pub(crate) fn for_each_dual_run(
     Ok(())
 }
 
+/// Visit the boxes that tile the stretch of elements `[first, first + len)`
+/// of a row-major array of shape `dims`, in order: at most two per
+/// dimension, each one a stretch of the array itself. `f(start, count)`.
+pub(crate) fn for_each_stretch_box(
+    dims: &[u64],
+    first: u64,
+    len: u64,
+    mut f: impl FnMut(&[u64], &[u64]) -> IoResult<()>,
+) -> IoResult<()> {
+    let rank = dims.len();
+    if len == 0 || dims.contains(&0) {
+        return Ok(());
+    }
+    if rank == 0 {
+        return f(&[], &[]);
+    }
+    let strides = compute_strides(dims, 1);
+    let total = strides[0] * dims[0];
+    let end = first + len;
+    let (mut start, mut count) = (vec![0u64; rank], vec![0u64; rank]);
+    let mut emit = |k: usize, lo: u64, hi: u64| {
+        let mut rem = lo;
+        for d in 0..rank {
+            start[d] = rem / strides[d];
+            rem %= strides[d];
+            count[d] = match d.cmp(&k) {
+                std::cmp::Ordering::Less => 1,
+                std::cmp::Ordering::Equal => (hi - lo) / strides[k],
+                std::cmp::Ordering::Greater => dims[d],
+            };
+        }
+        f(&start, &count)
+    };
+    let mut lo = first;
+    for k in (0..rank).rev() {
+        let next = if k == 0 {
+            total
+        } else {
+            lo.next_multiple_of(strides[k - 1])
+        };
+        let stop = next.min(end - end % strides[k]);
+        if stop > lo {
+            emit(k, lo, stop)?;
+            lo = stop;
+        }
+        if lo < next {
+            break;
+        }
+    }
+    for (k, &stride) in strides.iter().enumerate() {
+        let stop = end - end % stride;
+        if stop > lo {
+            emit(k, lo, stop)?;
+            lo = stop;
+        }
+    }
+    Ok(())
+}
+
+/// The inclusive bounding box `(lo, hi)` of the non-empty stretch of
+/// elements `[first, first + len)` of a row-major array of shape `dims`.
+pub(crate) fn stretch_bounds(dims: &[u64], first: u64, len: u64) -> (Vec<u64>, Vec<u64>) {
+    let strides = compute_strides(dims, 1);
+    let unravel = |mut at: u64| -> Vec<u64> {
+        strides
+            .iter()
+            .map(|&s| {
+                let c = at / s;
+                at %= s;
+                c
+            })
+            .collect()
+    };
+    let (mut lo, mut hi) = (unravel(first), unravel(first + len - 1));
+    if let Some(j) = (0..dims.len()).find(|&d| lo[d] != hi[d]) {
+        for d in j + 1..dims.len() {
+            lo[d] = 0;
+            hi[d] = dims[d] - 1;
+        }
+    }
+    (lo, hi)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stretch_boxes(dims: &[u64], first: u64, len: u64) -> Vec<(Vec<u64>, Vec<u64>)> {
+        let mut boxes = Vec::new();
+        for_each_stretch_box(dims, first, len, |s, c| {
+            boxes.push((s.to_vec(), c.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+        boxes
+    }
+
+    #[test]
+    fn stretch_boxes_tile_every_stretch_in_order() {
+        for dims in [vec![7u64], vec![3, 4], vec![2, 3, 4], vec![3, 1, 2, 3]] {
+            let total: u64 = dims.iter().product();
+            let strides = compute_strides(&dims, 1);
+            for first in 0..total {
+                for len in 1..=total - first {
+                    let mut next = first;
+                    for (start, count) in stretch_boxes(&dims, first, len) {
+                        let mut at = vec![0u64; dims.len()];
+                        let mut lo = u64::MAX;
+                        let mut hi = 0;
+                        loop {
+                            let e: u64 = (0..dims.len())
+                                .map(|d| (start[d] + at[d]) * strides[d])
+                                .sum();
+                            assert_eq!(e, next, "{dims:?} [{first}, +{len})");
+                            next += 1;
+                            lo = lo.min(e);
+                            hi = hi.max(e);
+                            let Some(d) = (0..dims.len()).rev().find(|&d| at[d] + 1 < count[d])
+                            else {
+                                break;
+                            };
+                            at[d] += 1;
+                            at[d + 1..].fill(0);
+                        }
+                        assert!(lo <= hi);
+                    }
+                    assert_eq!(next, first + len, "{dims:?} [{first}, +{len})");
+                    let (lo, hi) = stretch_bounds(&dims, first, len);
+                    let coords = |e: u64| -> Vec<u64> {
+                        strides
+                            .iter()
+                            .zip(&dims)
+                            .map(|(&s, &n)| e / s % n)
+                            .collect()
+                    };
+                    let (mut want_lo, mut want_hi) = (coords(first), coords(first));
+                    for e in first..first + len {
+                        for (d, c) in coords(e).into_iter().enumerate() {
+                            want_lo[d] = want_lo[d].min(c);
+                            want_hi[d] = want_hi[d].max(c);
+                        }
+                    }
+                    assert_eq!((lo, hi), (want_lo, want_hi), "{dims:?} [{first}, +{len})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_stretch_box_count_is_at_most_two_per_dimension() {
+        assert_eq!(
+            stretch_boxes(&[3, 4], 5, 6),
+            [(vec![1, 1], vec![1, 3]), (vec![2, 0], vec![1, 3])]
+        );
+        assert_eq!(
+            stretch_boxes(&[2, 3, 4], 0, 24),
+            [(vec![0, 0, 0], vec![2, 3, 4])]
+        );
+        assert_eq!(
+            stretch_boxes(&[4, 2, 2], 3, 10),
+            [
+                (vec![0, 1, 1], vec![1, 1, 1]),
+                (vec![1, 0, 0], vec![2, 2, 2]),
+                (vec![3, 0, 0], vec![1, 1, 1]),
+            ]
+        );
+    }
 
     /// Collect `(dst_off, src_off, len)` for every run of a dual walk.
     fn dual(

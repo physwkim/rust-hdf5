@@ -59,7 +59,10 @@ use crate::format::{BlockReader, FormatContext, UNDEF_ADDR};
 use crate::format::selection::check_hyperslab;
 use crate::io::chunk_lookup::{self, BlockCache, ChunkIndexView, ChunkRecord, IndexKind};
 use crate::io::file_handle::{FileHandle, ReadDst};
-use crate::io::hyperslab::{compute_strides, for_each_contiguous_run};
+use crate::io::hyperslab::{
+    compute_strides, for_each_contiguous_run, for_each_dual_run, for_each_stretch_box,
+    stretch_bounds,
+};
 use crate::io::locking::FileLocking;
 use crate::io::{FileMeta, IoResult};
 
@@ -2223,80 +2226,182 @@ fn regular_hyperslab(sel: &Selection) -> Option<&RegularHyperslab> {
     }
 }
 
-/// Read `source` (via `read_source_box`, one call per box) and scatter it
-/// into `out` at the elements `target` selects.
+/// `len` consecutive elements of a selection, starting `pos` elements into
+/// the order H5S iterates it in, that land at element `to` of a read's
+/// output.
+#[derive(Clone, Copy)]
+struct Placement {
+    pos: u64,
+    to: u64,
+    len: u64,
+}
+
+/// `len` elements read from element `at` of one source box, landing at
+/// element `to` of a read's output.
+#[derive(Clone, Copy)]
+struct Take {
+    at: u64,
+    to: u64,
+    len: u64,
+}
+
+/// Where the elements `target` selects out of an extent `dims` fall in the
+/// non-empty region `[starts, counts)` of it, as element offsets into a
+/// row-major buffer shaped like `counts`: each selected element inside the
+/// region once, in increasing `pos`, and none outside it —
+/// `H5S_select_project_intersection` of the region onto the read's memory
+/// space (H5Dvirtual.c `H5D__virtual_pre_io`).
+fn place_in_region(
+    target: &ResolvedSelection,
+    dims: &[u64],
+    starts: &[u64],
+    counts: &[u64],
+) -> IoResult<Vec<Placement>> {
+    let mut placed = Vec::new();
+    let mut pos = 0u64;
+    if starts.iter().all(|&s| s == 0) && counts == dims {
+        for r in &target.runs {
+            placed.push(Placement {
+                pos,
+                to: r.offset_in_extent,
+                len: r.len,
+            });
+            pos += r.len;
+        }
+        return Ok(placed);
+    }
+    let strides = compute_strides(dims, 1);
+    let first: u64 = starts.iter().zip(&strides).map(|(s, t)| s * t).sum();
+    let last: u64 = (0..dims.len())
+        .map(|d| (starts[d] + counts[d] - 1) * strides[d])
+        .sum();
+    let rank = dims.len();
+    let (mut at, mut n, mut rel) = (vec![0; rank], vec![0; rank], vec![0; rank]);
+    for r in &target.runs {
+        let run_pos = pos;
+        pos += r.len;
+        if r.offset_in_extent > last || r.offset_in_extent + r.len <= first {
+            continue;
+        }
+        for_each_stretch_box(dims, r.offset_in_extent, r.len, |b_start, b_count| {
+            for d in 0..rank {
+                let lo = b_start[d].max(starts[d]);
+                let hi = (b_start[d] + b_count[d]).min(starts[d] + counts[d]);
+                if hi <= lo {
+                    return Ok(());
+                }
+                (at[d], n[d], rel[d]) = (lo, hi - lo, lo - starts[d]);
+            }
+            for_each_dual_run(counts, &rel, dims, &at, &n, 1, |to, in_extent, len| {
+                placed.push(Placement {
+                    pos: run_pos + (in_extent - r.offset_in_extent),
+                    to,
+                    len: len as u64,
+                });
+                Ok(())
+            })
+        })?;
+    }
+    Ok(placed)
+}
+
+/// Read the elements `placements` take from `source` into `out`, through
+/// `read_source_box(starts, counts, buf, dst)`, which fills `buf` with one
+/// box of the source.
 ///
-/// The two selections are paired element by element in their own linear
+/// The two sides are paired element by element in their own iteration
 /// order — `H5S_select_project_intersection` (H5Sselect.c:2402) walks a VDS
 /// mapping's virtual and source selections with one iterator each and
-/// matches the two streams off one against one. Its only precondition is the
-/// one asserted there and enforced by `H5D_virtual_check_mapping_pre` when
-/// the mapping is written (H5Dvirtual.c:254-257): the two hold the same
-/// number of elements. Ranks may differ, and so may the boxes each side
-/// decomposes into — a source `H5S_SEL_ALL` over a 2x4 dataset legitimately
-/// fills two 1x4 blocks of a virtual dataset.
+/// matches the two streams off one against one, so ranks may differ, and so
+/// may the boxes each side decomposes into: a source `H5S_SEL_ALL` over a
+/// 2x4 dataset legitimately fills two 1x4 blocks of a virtual dataset.
 ///
-/// Each source box is read whole, once, and the runs the pairing places from
-/// it are copied out of that one buffer.
-fn copy_matched_selections(
-    mut read_source_box: impl FnMut(&[u64], &[u64], &mut [u8]) -> IoResult<()>,
+/// A source box is read once, over the bounding box of what is taken from
+/// it, when that is at most twice what is taken; otherwise each taken
+/// stretch is read on its own, straight into `out`, which must already hold
+/// its pages.
+fn read_placements(
+    mut read_source_box: impl FnMut(&[u64], &[u64], &mut [u8], ReadDst) -> IoResult<()>,
     source: &ResolvedSelection,
-    target: &ResolvedSelection,
+    placements: &[Placement],
     element_size: u64,
     out: &mut [u8],
 ) -> IoResult<()> {
-    let (n_source, n_target) = (source.n_elements(), target.n_elements());
-    if n_source != n_target {
-        return Err(crate::io::IoError::InvalidState(format!(
-            "virtual dataset mapping's source selection holds {n_source} elements and its              virtual selection {n_target}, which H5D_virtual_check_mapping_pre refuses"
-        )));
-    }
-    // Pair the two element streams, splitting a run of either side wherever
-    // the other side's run ends first, and file each matched segment under
-    // the source box it must be read out of.
-    let mut per_box: Vec<Vec<(u64, u64, u64)>> = vec![Vec::new(); source.boxes.len()];
-    let (mut si, mut ti) = (0usize, 0usize);
-    let (mut s_done, mut t_done) = (0u64, 0u64);
-    while si < source.runs.len() && ti < target.runs.len() {
-        let (s, t) = (source.runs[si], target.runs[ti]);
-        let len = (s.len - s_done).min(t.len - t_done);
-        per_box[s.box_index].push((s.offset_in_box + s_done, t.offset_in_extent + t_done, len));
-        s_done += len;
-        t_done += len;
-        if s_done == s.len {
-            si += 1;
-            s_done = 0;
-        }
-        if t_done == t.len {
-            ti += 1;
-            t_done = 0;
+    let mut per_box: Vec<Vec<Take>> = vec![Vec::new(); source.boxes.len()];
+    let (mut si, mut run_pos) = (0usize, 0u64);
+    for p in placements {
+        let (mut pos, mut to, mut len) = (p.pos, p.to, p.len);
+        while len > 0 {
+            let r = source.runs.get(si).ok_or_else(|| {
+                crate::io::IoError::InvalidState(
+                    "a selection read places more elements than its source selection holds".into(),
+                )
+            })?;
+            if pos >= run_pos + r.len {
+                run_pos += r.len;
+                si += 1;
+                continue;
+            }
+            let k = pos - run_pos;
+            let n = (r.len - k).min(len);
+            per_box[r.box_index].push(Take {
+                at: r.offset_in_box + k,
+                to,
+                len: n,
+            });
+            (pos, to, len) = (pos + n, to + n, len - n);
         }
     }
 
-    for (segments, (box_start, box_count)) in per_box.iter().zip(&source.boxes) {
-        if segments.is_empty() {
+    let bytes = |n: u64| (n * element_size) as usize;
+    for (takes, (box_start, box_count)) in per_box.iter().zip(&source.boxes) {
+        let Some(t0) = takes.first() else {
             continue;
+        };
+        let (mut lo, mut hi) = stretch_bounds(box_count, t0.at, t0.len);
+        for t in &takes[1..] {
+            let (l, h) = stretch_bounds(box_count, t.at, t.len);
+            for d in 0..lo.len() {
+                lo[d] = lo[d].min(l[d]);
+                hi[d] = hi[d].max(h[d]);
+            }
         }
-        let nbytes = saturating_byte_len(box_count, element_size) as usize;
-        let mut buf = alloc_tiled_fill(nbytes, None)?;
-        read_source_box(box_start, box_count, &mut buf)?;
-        for &(from, to, len) in segments {
-            let (from, to, len) = (
-                (from * element_size) as usize,
-                (to * element_size) as usize,
-                (len * element_size) as usize,
-            );
-            let src = buf.get(from..from + len).ok_or_else(|| {
-                crate::io::IoError::InvalidState(
-                    "virtual dataset mapping's source selection reaches past its source box".into(),
-                )
-            })?;
-            let dst = out.get_mut(to..to + len).ok_or_else(|| {
-                crate::io::IoError::InvalidState(
-                    "virtual dataset mapping's virtual selection reaches past the dataset".into(),
-                )
-            })?;
-            dst.copy_from_slice(src);
+        let sub: Vec<u64> = lo.iter().zip(&hi).map(|(l, h)| h - l + 1).collect();
+        let span: u64 = sub.iter().product();
+        let wanted: u64 = takes.iter().map(|t| t.len).sum();
+        if takes.len() > 1 && span <= 2 * wanted {
+            let sub_start: Vec<u64> = box_start.iter().zip(&lo).map(|(s, l)| s + l).collect();
+            let mut buf = alloc_tiled_fill(bytes(span), None)?;
+            read_source_box(&sub_start, &sub, &mut buf, ReadDst::Fresh)?;
+            let zeros = vec![0u64; sub.len()];
+            let mut rel = Vec::new();
+            for t in takes {
+                let mut to = bytes(t.to);
+                for_each_stretch_box(box_count, t.at, t.len, |s, c| {
+                    rel.clear();
+                    rel.extend(s.iter().zip(&lo).map(|(s, l)| s - l));
+                    for_each_dual_run(&sub, &rel, c, &zeros, c, element_size, |from, dense, n| {
+                        let (from, dense) = (from as usize, to + dense as usize);
+                        out[dense..dense + n].copy_from_slice(&buf[from..from + n]);
+                        Ok(())
+                    })?;
+                    to += bytes(c.iter().product());
+                    Ok(())
+                })?;
+            }
+        } else {
+            let mut abs = Vec::new();
+            for t in takes {
+                let mut to = bytes(t.to);
+                for_each_stretch_box(box_count, t.at, t.len, |s, c| {
+                    abs.clear();
+                    abs.extend(s.iter().zip(box_start).map(|(s, b)| s + b));
+                    let n = bytes(c.iter().product());
+                    read_source_box(&abs, c, &mut out[to..to + n], ReadDst::Reused)?;
+                    to += n;
+                    Ok(())
+                })?;
+            }
         }
     }
     Ok(())
@@ -5695,7 +5800,16 @@ impl Hdf5Reader {
             }
             DataLayoutMessage::Virtual { .. } => {
                 fill_tiled_into(out, fill_value.as_deref());
-                self.read_virtual_into(self, name, &self.view_in_force(name), out, 0)?;
+                let dims = &info.dataspace.dims;
+                let sel = SliceRead {
+                    origin: self,
+                    view: &self.view_in_force(name),
+                    starts: &vec![0; dims.len()],
+                    counts: dims,
+                    depth: 0,
+                    dst,
+                };
+                self.read_virtual_into(name, &sel, out)?;
             }
         }
         Ok(())
@@ -6121,10 +6235,10 @@ impl Hdf5Reader {
         Some(view.dims(info).to_vec())
     }
 
-    /// Fill `out` (shaped like the virtual dataset's own extent) by
-    /// stitching each mapping's source elements in order (`H5D__virtual_read`,
-    /// H5Dvirtual.c), each in the stored image of the virtual dataset's
-    /// datatype ([`read_source_box_into`](Self::read_source_box_into)), the
+    /// Fill `out`, shaped like the region `sel.starts`/`sel.counts` of the
+    /// virtual dataset, with what each mapping places there, in order
+    /// (`H5D__virtual_read`, H5Dvirtual.c), each in the stored image of the
+    /// virtual dataset's datatype ([`read_source_box_into`](Self::read_source_box_into)), the
     /// image every other layout's read leaves before the wrappers convert
     /// it once. `out` must already be pre-filled with the tiled fill
     /// value — every element no mapping covers is left exactly as the
@@ -6146,23 +6260,33 @@ impl Hdf5Reader {
     /// no elements in the projection or the source dataset could not be
     /// opened" (H5Dvirtual.c:2661-2665).
     ///
-    /// `depth` counts virtual-dataset nesting — a mapping whose source is
+    /// A mapping whose virtual selection misses the region is passed over
+    /// without its source being opened, as `H5D__virtual_pre_io` opens a
+    /// source only for a non-empty projection (H5Dvirtual.c:2536-2560); one
+    /// that meets it reads only the part of its source that lands there
+    /// (`H5D__virtual_read_one_src`).
+    ///
+    /// `sel.depth` counts virtual-dataset nesting — a mapping whose source is
     /// itself a virtual dataset, possibly in another file — so a crafted
     /// cyclic mapping chain fails cleanly instead of recursing until the
     /// stack overflows.
-    fn read_virtual_into(
-        &self,
-        origin: &Self,
-        name: &str,
-        view: &ReadView,
-        out: &mut [u8],
-        depth: usize,
-    ) -> IoResult<()> {
+    fn read_virtual_into(&self, name: &str, sel: &SliceRead, out: &mut [u8]) -> IoResult<()> {
+        let &SliceRead {
+            origin,
+            view,
+            starts,
+            counts,
+            depth,
+            ..
+        } = sel;
         if depth >= MAX_VIRTUAL_DEPTH {
             return Err(crate::io::IoError::InvalidState(format!(
                 "dataset {name:?}: virtual dataset mapping nests {MAX_VIRTUAL_DEPTH} levels \
                  deep, aborting (possible cyclic mapping)"
             )));
+        }
+        if counts.contains(&0) {
+            return Ok(());
         }
         let info = self
             .dataset_info(name)
@@ -6190,13 +6314,23 @@ impl Hdf5Reader {
         let access = &view.access;
 
         for mapping in &mappings {
+            let meets_region = mapping.virtual_selection.bounds().is_none_or(|(lo, hi)| {
+                lo.iter()
+                    .zip(&hi)
+                    .zip(starts.iter().zip(counts))
+                    .all(|((&l, &h), (&s, &c))| l < s + c && h >= s)
+            });
+            if !meets_region {
+                continue;
+            }
             let virtual_sel = mapping.virtual_selection.resolve(dims).map_err(|e| {
                 crate::io::IoError::InvalidState(format!(
                     "dataset {name:?}: virtual mapping's virtual selection is not \
                      supported: {e}"
                 ))
             })?;
-            if virtual_sel.runs.is_empty() {
+            let placements = place_in_region(&virtual_sel, dims, starts, counts)?;
+            if placements.is_empty() {
                 continue;
             }
 
@@ -6224,22 +6358,28 @@ impl Hdf5Reader {
                          supported: {e}"
                     ))
                 })?;
-            copy_matched_selections(
-                // `buf` is `copy_matched_selections`' fresh per-box buffer,
-                // never the virtual dataset's own `out`.
-                |starts, counts, buf| {
+            let (n_source, n_target) = (source_sel.n_elements(), virtual_sel.n_elements());
+            if n_source != n_target {
+                return Err(crate::io::IoError::InvalidState(format!(
+                    "virtual dataset mapping's source selection holds {n_source} elements and \
+                     its virtual selection {n_target}, which H5D_virtual_check_mapping_pre \
+                     refuses"
+                )));
+            }
+            read_placements(
+                |starts, counts, buf, dst| {
                     let sel = SliceRead {
                         origin,
                         view: &src_view,
                         starts,
                         counts,
                         depth: depth + 1,
-                        dst: ReadDst::Fresh,
+                        dst,
                     };
                     src_reader.read_source_box_into(source_name, &sel, cast, buf)
                 },
                 &source_sel,
-                &virtual_sel,
+                &placements,
                 element_size,
                 out,
             )?;
@@ -6264,7 +6404,11 @@ impl Hdf5Reader {
         };
         let (_, stored_len) = self.slice_size_and_datatype(name, sel)?;
         let mut stored = alloc_tiled_fill(stored_len as usize, None)?;
-        self.read_slice_into_unconverted(name, sel, &mut stored)?;
+        let sel = SliceRead {
+            dst: ReadDst::Fresh,
+            ..*sel
+        };
+        self.read_slice_into_unconverted(name, &sel, &mut stored)?;
         Ok(cast.apply(&stored, out)?)
     }
 
@@ -6724,12 +6868,11 @@ impl Hdf5Reader {
         out: &mut [u8],
     ) -> IoResult<()> {
         let &SliceRead {
-            origin,
             view,
             starts,
             counts,
-            depth,
             dst,
+            ..
         } = sel;
         let info = self
             .dataset_info_local(name)
@@ -6836,31 +6979,8 @@ impl Hdf5Reader {
                 )?;
             }
             DataLayoutMessage::Virtual { .. } => {
-                // Stitch the full virtual image, then extract the
-                // requested region from it. This reads more than the
-                // selection strictly needs (no per-mapping intersection
-                // against the caller's box), but a virtual dataset's data
-                // is composed from other datasets rather than stored
-                // contiguously, so there is no cheaper selective path
-                // without duplicating `read_virtual_into`'s mapping walk
-                // for a bounded region — correctness, not I/O pruning, is
-                // what a VDS slice read needs here. The extraction below
-                // writes every byte of `out`, so no pre-fill is needed on top
-                // of the full image's own.
-                let total = saturating_byte_len(&dims, element_size) as usize;
-                let mut full = alloc_tiled_fill(total, fill_value.as_deref())?;
-                self.read_virtual_into(origin, name, view, &mut full, depth)?;
-                for_each_contiguous_run(
-                    &dims,
-                    starts,
-                    counts,
-                    element_size,
-                    |src_off, out_off, len| {
-                        let src_off = src_off as usize;
-                        out[out_off..out_off + len].copy_from_slice(&full[src_off..src_off + len]);
-                        Ok(())
-                    },
-                )?;
+                fill_tiled_into(out, fill_value.as_deref());
+                self.read_virtual_into(name, sel, out)?;
             }
         }
         Ok(())
@@ -6880,7 +7000,7 @@ impl Hdf5Reader {
     ///
     /// Built on the same selection-decomposition primitives the virtual
     /// dataset reader uses for its per-mapping scatter
-    /// ([`Selection::resolve`], [`copy_matched_selections`]) rather than a
+    /// ([`Selection::resolve`], [`read_placements`]) rather than a
     /// second box walker: the requested selection and a densely-packed
     /// "output" selection sharing the same `count` hold the same elements in
     /// the same order, so pairing the two element streams places each one
@@ -6963,28 +7083,32 @@ impl Hdf5Reader {
             }),
         };
 
-        // `copy_matched_selections` is shared with the virtual-dataset
-        // scatter, where a target selection may legitimately leave elements
-        // untouched, so it carries no whole-output guarantee of its own: zero
-        // first, exactly as the allocating form always did.
+        // `read_placements` is shared with the virtual-dataset read, where a
+        // target selection may legitimately leave elements untouched, so it
+        // carries no whole-output guarantee of its own: zero first, exactly
+        // as the allocating form always did.
         fill_tiled_into(out, None);
         let view = self.view_in_force(name);
-        copy_matched_selections(
-            |starts, counts, buf| {
-                // `buf` is `copy_matched_selections`' fresh per-box buffer,
-                // not the caller's `out`.
+        let placements = place_in_region(
+            &dst_sel.resolve(&out_dims)?,
+            &out_dims,
+            &vec![0; out_dims.len()],
+            &out_dims,
+        )?;
+        read_placements(
+            |starts, counts, buf, dst| {
                 let sel = SliceRead {
                     origin: self,
                     view: &view,
                     starts,
                     counts,
                     depth: 0,
-                    dst: ReadDst::Fresh,
+                    dst,
                 };
                 self.read_slice_into_unconverted(name, &sel, buf)
             },
             &src_sel.resolve(&dims)?,
-            &dst_sel.resolve(&out_dims)?,
+            &placements,
             element_size,
             out,
         )?;
