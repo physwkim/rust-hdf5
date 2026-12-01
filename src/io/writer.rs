@@ -7890,6 +7890,7 @@ impl Hdf5Writer {
             self.promote_dataset_to_link(idx, slot);
             return Ok(());
         }
+        self.refuse_freeing_unseen([HardLinkTarget::Dataset(idx)], &name)?;
         refs[idx].lock().deleted = true;
         // Remove from parent group's child_datasets
         for grp in self.group_refs() {
@@ -7936,6 +7937,16 @@ impl Hdf5Writer {
                 return Ok(());
             }
         };
+
+        let (mut subtree_ds, mut subtree_gs) = (Vec::new(), Vec::new());
+        self.collect_live_subtree(gidx, &mut subtree_ds, &mut subtree_gs);
+        self.refuse_freeing_unseen(
+            subtree_ds
+                .into_iter()
+                .map(HardLinkTarget::Dataset)
+                .chain(subtree_gs.into_iter().map(HardLinkTarget::Group)),
+            &name,
+        )?;
 
         // A link is "outside" when its parent group does not die with the
         // subtree; only outside links can keep their targets alive.
@@ -8012,6 +8023,29 @@ impl Hdf5Writer {
             self.release_group_storage(gi)?;
         }
         Ok(())
+    }
+
+    /// Refuse a delete that could free an object linked from inside objects
+    /// this writer keeps by their bytes: those links would name freed space.
+    /// A group's whole subtree is asked before anything moves, so an object
+    /// another link would have kept is refused too.
+    fn refuse_freeing_unseen(
+        &self,
+        doomed: impl IntoIterator<Item = HardLinkTarget>,
+        name: &str,
+    ) -> IoResult<()> {
+        let held = doomed
+            .into_iter()
+            .filter(|t| self.unseen_links.contains_key(t))
+            .count();
+        if held == 0 {
+            return Ok(());
+        }
+        Err(crate::io::IoError::Unsupported(format!(
+            "cannot delete '{name}': {held} object(s) it could free are also linked from \
+             inside objects this writer keeps by their bytes, which would be left naming \
+             freed space"
+        )))
     }
 
     /// Collect the live (not soft-deleted) members of `gidx`'s subtree,

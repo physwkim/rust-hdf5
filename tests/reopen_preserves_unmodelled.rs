@@ -1138,6 +1138,34 @@ fn a_link_to_the_root_still_names_the_root_after_a_reopen() {
     }
 }
 
+/// `d` and group `kid`, each also linked from inside `pres`, a group whose
+/// header gets a version this crate does not read, so the reopen keeps it by
+/// its bytes. Nothing reading `d` or `kid` goes through it.
+fn kept_group_fixture(py: &str, dir: &std::path::Path, libver: &str) -> std::path::PathBuf {
+    let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
+    py_run(
+        py,
+        &orig,
+        &work,
+        &format!(
+            "with h5py.File(ORIG, 'w', libver='{libver}') as f:\n\
+             \x20   f['d'] = np.arange(3, dtype='<i4')\n\
+             \x20   f.create_group('kid')\n\
+             \x20   p = f.create_group('pres')\n\
+             \x20   p['alias'] = f['d']\n\
+             \x20   p['kid'] = f['kid']\n\
+             \x20   at = h5py.h5o.get_info(p.id).addr\n\
+             raw = bytearray(open(ORIG, 'rb').read())\n\
+             v = at + (4 if raw[at:at + 4] == b'OHDR' else 0)\n\
+             assert raw[v] in (1, 2), raw[v]\n\
+             raw[v] = 9\n\
+             open(ORIG, 'wb').write(raw)\n"
+        ),
+    );
+    std::fs::copy(&orig, &work).unwrap();
+    work
+}
+
 /// A header's stored count includes links inside groups the reopen keeps by
 /// their bytes. Rewritten from the links it registered, a dataset or group
 /// named from such a group came back counted once, so deleting its other name
@@ -1147,29 +1175,8 @@ fn links_inside_a_group_kept_by_its_bytes_stay_counted() {
     let Some(py) = python() else { return };
     for libver in ["earliest", "latest"] {
         let dir = tmp_dir("unseen_links");
-        let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
-        // The kept group's header gets a version this crate does not read;
-        // nothing reading `d` or `kid` goes through it.
-        py_run(
-            py,
-            &orig,
-            &work,
-            &format!(
-                "with h5py.File(ORIG, 'w', libver='{libver}') as f:\n\
-                 \x20   f['d'] = np.arange(3, dtype='<i4')\n\
-                 \x20   f.create_group('kid')\n\
-                 \x20   p = f.create_group('pres')\n\
-                 \x20   p['alias'] = f['d']\n\
-                 \x20   p['kid'] = f['kid']\n\
-                 \x20   at = h5py.h5o.get_info(p.id).addr\n\
-                 raw = bytearray(open(ORIG, 'rb').read())\n\
-                 v = at + (4 if raw[at:at + 4] == b'OHDR' else 0)\n\
-                 assert raw[v] in (1, 2), raw[v]\n\
-                 raw[v] = 9\n\
-                 open(ORIG, 'wb').write(raw)\n"
-            ),
-        );
-        std::fs::copy(&orig, &work).unwrap();
+        let work = kept_group_fixture(py, &dir, libver);
+        let orig = dir.join("orig.h5");
         {
             let file = rust_hdf5::H5File::open_rw(&work).expect("open_rw");
             file.dataset("d")
@@ -1197,6 +1204,47 @@ fn links_inside_a_group_kept_by_its_bytes_stay_counted() {
              \x20   assert h5py.h5o.get_info(f['d'].id).rc == 2, h5py.h5o.get_info(f['d'].id).rc\n\
              \x20   assert h5py.h5o.get_info(f['kid'].id).rc == 2, h5py.h5o.get_info(f['kid'].id).rc\n\
              \x20   assert list(f['d'][...]) == [0, 1, 2]\n",
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// The same links bound a delete: freeing `d` or `kid` once the last name this
+/// writer sees is gone would leave the kept group's links naming freed space,
+/// so the delete is refused and leaves both untouched. A delete another
+/// registered link survives is still a rename.
+#[test]
+fn a_delete_that_would_free_an_object_a_kept_group_links_is_refused() {
+    let Some(py) = python() else { return };
+    for libver in ["earliest", "latest"] {
+        let dir = tmp_dir("unseen_delete");
+        let work = kept_group_fixture(py, &dir, libver);
+        let orig = dir.join("orig.h5");
+        {
+            let file = rust_hdf5::H5File::open_rw(&work).expect("open_rw");
+            for (what, err) in [
+                ("d", file.delete_dataset("d").err()),
+                ("kid", file.delete_group("kid").err()),
+            ] {
+                let msg = err.unwrap_or_else(|| panic!("deleting {what} must be refused"));
+                assert!(
+                    msg.to_string().contains("keeps by their bytes"),
+                    "{what}: {msg}"
+                );
+            }
+            file.root_group().link("d2", "d").expect("link d2");
+            file.delete_dataset("d").expect("a rename to d2");
+            file.close().unwrap();
+        }
+        py_run(
+            py,
+            &orig,
+            &work,
+            "with h5py.File(WORK, 'r') as f:\n\
+             \x20   assert 'd' not in f\n\
+             \x20   assert list(f['d2'][...]) == [0, 1, 2]\n\
+             \x20   assert h5py.h5o.get_info(f['d2'].id).rc == 2, h5py.h5o.get_info(f['d2'].id).rc\n\
+             \x20   assert h5py.h5o.get_info(f['kid'].id).rc == 2, h5py.h5o.get_info(f['kid'].id).rc\n",
         );
         std::fs::remove_dir_all(&dir).ok();
     }
