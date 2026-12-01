@@ -798,13 +798,9 @@ fn reopen_touch_and_add(work: &std::path::Path) {
     file.close().expect("close");
 }
 
-/// A committed datatype the file already held is kept by its bytes, so it was
-/// in no registry — and `named_datatype_names` reads the registry. A writer
-/// that had just reopened a file full of named types therefore answered `[]`,
-/// while a reader of the same file named them all. The walk knows what the
-/// object is (`header_is_committed_datatype`, the same rule the reader
-/// classifies by); it simply threw the answer away, keeping only the prose
-/// reason it could not model it.
+/// A writer that has just reopened a file names the committed datatypes it
+/// already held, as a reader of the same file does, and a header whose count
+/// did not change keeps its bytes.
 #[test]
 fn a_reopened_committed_datatype_is_named_in_write_mode() {
     let Some(py) = python() else { return };
@@ -887,6 +883,139 @@ fn a_reopened_committed_datatype_is_named_in_write_mode() {
         ),
     );
 
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A dataset sharing a committed type counts in the type's reference count
+/// (`H5O__shared_link_adj`), so a reopen that adds or drops a sharer, or a
+/// group holding a link to the type, moves the count its header holds — in
+/// either header version, for an unnamed type as for a named one.
+#[test]
+fn a_reopened_committed_datatype_counts_its_sharers() {
+    let Some(py) = python() else { return };
+    for libver in ["earliest", "latest"] {
+        let dir = tmp_dir(&format!("type_count_{libver}"));
+        let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
+        py_run(
+            py,
+            &orig,
+            &work,
+            &format!(
+                "with h5py.File(ORIG, 'w', libver=('{libver}', 'latest')) as f:\n\
+                 \x20   f['t'] = np.dtype('<i4')\n\
+                 \x20   f.create_dataset('d', data=np.arange(3, dtype='<i4'), dtype=f['t'])\n\
+                 \x20   f.create_group('g')['u'] = np.dtype('<f8')\n\
+                 \x20   f['g/t2'] = f['t']\n\
+                 \x20   f.create_dataset('v', data=np.ones(2), dtype=f['g/u'])\n\
+                 \x20   f['anon'] = np.dtype('<i2')\n\
+                 \x20   f.create_dataset('a', data=np.arange(2, dtype='<i2'), dtype=f['anon'])\n\
+                 \x20   del f['anon']\n"
+            ),
+        );
+        std::fs::copy(&orig, &work).unwrap();
+
+        let file = rust_hdf5::H5File::open_rw(&work).unwrap();
+        file.new_dataset::<i32>()
+            .committed_type("t")
+            .shape([2])
+            .create("e")
+            .unwrap()
+            .write_raw(&[7i32, 8])
+            .unwrap();
+        file.delete_group("g").unwrap();
+        file.close().unwrap();
+
+        py_run(
+            py,
+            &orig,
+            &work,
+            "def type_info(path, name):\n\
+             \x20   with h5py.File(path, 'r') as f:\n\
+             \x20       tid = f[name].id.get_type()\n\
+             \x20       assert tid.committed(), name\n\
+             \x20       i = h5py.h5o.get_info(tid)\n\
+             \x20       return i.addr, i.rc\n\
+             with h5py.File(WORK, 'r') as f:\n\
+             \x20   assert 'g' not in f\n\
+             \x20   assert f['d'][()].tolist() == [0, 1, 2]\n\
+             \x20   assert f['e'][()].tolist() == [7, 8]\n\
+             \x20   assert f['v'][()].tolist() == [1.0, 1.0]\n\
+             \x20   assert f['a'][()].tolist() == [0, 1]\n\
+             \x20   t = h5py.h5o.get_info(f['t'].id)\n\
+             for name, rc in (('d', 3), ('e', 3), ('v', 1), ('a', 1)):\n\
+             \x20   addr, got = type_info(WORK, name)\n\
+             \x20   assert got == rc, (name, got, rc)\n\
+             for name in ('d', 'v', 'a'):\n\
+             \x20   assert type_info(WORK, name)[0] == type_info(ORIG, name)[0], name\n\
+             assert type_info(WORK, 'e')[0] == t.addr\n",
+        );
+
+        let file = rust_hdf5::H5File::open_rw(&work).unwrap();
+        for name in ["d", "e", "a"] {
+            file.delete_dataset(name).unwrap();
+        }
+        file.close().unwrap();
+
+        py_run(
+            py,
+            &orig,
+            &work,
+            "with h5py.File(WORK, 'r') as f:\n\
+             \x20   assert sorted(f) == ['t', 'v'], sorted(f)\n\
+             \x20   assert h5py.h5o.get_info(f['t'].id).rc == 1\n\
+             \x20   assert h5py.h5o.get_info(f['v'].id.get_type()).rc == 1\n\
+             \x20   assert f['v'][()].tolist() == [1.0, 1.0]\n",
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// A version-2 header this writer sized for one datatype message has no room
+/// for the reference count a first sharer adds, nor for a continuation
+/// message, so it is written somewhere else — and the link naming the type
+/// and the dataset sharing it both name the new address.
+#[test]
+fn a_committed_datatype_that_outgrows_its_header_is_named_where_it_moved() {
+    let dir = tmp_dir("type_outgrows_header");
+    let path = dir.join("f.h5");
+    let file = rust_hdf5::H5File::options()
+        .libver(rust_hdf5::LibverBound::V18)
+        .create(&path)
+        .unwrap();
+    file.commit_datatype("t", rust_hdf5::DatatypeMessage::i32_type())
+        .unwrap();
+    file.close().unwrap();
+
+    let file = rust_hdf5::H5File::open_rw(&path).unwrap();
+    file.new_dataset::<i32>()
+        .committed_type("t")
+        .shape([2])
+        .create("e")
+        .unwrap()
+        .write_raw(&[7i32, 8])
+        .unwrap();
+    file.close().unwrap();
+
+    let file = rust_hdf5::H5File::open(&path).unwrap();
+    assert_eq!(
+        file.dataset("e").unwrap().read_raw::<i32>().unwrap(),
+        [7, 8]
+    );
+    drop(file);
+    if let Some(py) = python() {
+        py_run(
+            py,
+            &path,
+            &path,
+            "with h5py.File(WORK, 'r') as f:\n\
+             \x20   t = h5py.h5o.get_info(f['t'].id)\n\
+             \x20   tid = f['e'].id.get_type()\n\
+             \x20   assert tid.committed()\n\
+             \x20   assert h5py.h5o.get_info(tid).addr == t.addr\n\
+             \x20   assert t.rc == 2, t.rc\n\
+             \x20   assert f['e'][()].tolist() == [7, 8]\n",
+        );
+    }
     std::fs::remove_dir_all(&dir).ok();
 }
 

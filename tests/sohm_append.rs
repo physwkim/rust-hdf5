@@ -1157,10 +1157,11 @@ fn an_extension_message_beside_the_table_survives_the_append() {
     cleanup(&path);
 }
 
-/// A committed datatype is carried by its bytes, so a shared pointer inside
-/// one would still name the old heap after the table is laid out afresh. The
-/// file is refused instead — without the gate the append writes a header whose
-/// attribute points at a heap object that no longer exists.
+/// A committed datatype's header is written back with the messages it was
+/// read with, so a shared pointer inside one would still name the old heap
+/// after the table is laid out afresh. The file is refused instead — without
+/// the gate the append writes a header whose attribute points at a heap
+/// object that no longer exists.
 #[test]
 fn a_preserved_object_holding_a_heap_pointer_refuses_the_file() {
     let bytes = std::fs::read(fixture("sohm_named_attr.h5")).unwrap();
