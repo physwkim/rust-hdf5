@@ -2539,7 +2539,7 @@ pub struct CommittedDatatype {
 /// The hard link that names a committed datatype.
 #[derive(Clone)]
 pub struct DatatypeLink {
-    /// Full path with no leading `/`, the form dataset names take.
+    /// Leaf name of the link within the parent group.
     pub name: String,
     /// Parent group index (`None` = the root group).
     pub parent: Option<usize>,
@@ -2571,8 +2571,9 @@ pub(crate) struct WrittenHeader {
 }
 
 impl CommittedDatatype {
-    /// A type a reopen found, named by the links at `paths`.
-    fn carried(parts: DatatypeParts, paths: Vec<String>) -> Self {
+    /// A type a reopen found, before the links naming it are placed in the
+    /// group registry.
+    fn carried(parts: DatatypeParts) -> Self {
         let DatatypeParts { datatype, stored } = parts;
         let crate::io::object_header_io::StoredHeader {
             mut header,
@@ -2587,14 +2588,7 @@ impl CommittedDatatype {
             )
         });
         Self {
-            links: paths
-                .into_iter()
-                .map(|name| DatatypeLink {
-                    name,
-                    parent: None,
-                    creation_seq: 0,
-                })
-                .collect(),
+            links: Vec::new(),
             datatype,
             source: TypeHeader::Carried {
                 header,
@@ -6766,17 +6760,15 @@ impl Hdf5Writer {
         // sharing one points at its entry, one entry per header however many
         // links name it.
         let mut types: Vec<CommittedDatatype> = Vec::new();
+        let mut type_paths: Vec<Vec<String>> = Vec::new();
         let mut type_at: HashMap<u64, usize> = HashMap::new();
         for (entry, parts) in collected.types {
             match type_at.get(&entry.address) {
-                Some(&i) => types[i].links.push(DatatypeLink {
-                    name: entry.path,
-                    parent: None,
-                    creation_seq: 0,
-                }),
+                Some(&i) => type_paths[i].push(entry.path),
                 None => {
                     type_at.insert(entry.address, types.len());
-                    types.push(CommittedDatatype::carried(parts, vec![entry.path]));
+                    types.push(CommittedDatatype::carried(parts));
+                    type_paths.push(vec![entry.path]);
                 }
             }
         }
@@ -6883,7 +6875,8 @@ impl Hdf5Writer {
                                     stored,
                                 };
                                 type_at.insert(addr, types.len());
-                                types.push(CommittedDatatype::carried(parts, Vec::new()));
+                                types.push(CommittedDatatype::carried(parts));
+                                type_paths.push(Vec::new());
                                 Ok(Some(types.len() - 1))
                             }
                             Ok(_) => Err(format!(
@@ -6943,7 +6936,7 @@ impl Hdf5Writer {
                 .iter()
                 .filter(|d| d.committed_type == Some(i))
                 .count() as u32;
-            let modelled = shares + t.links.len() as u32;
+            let modelled = shares + type_paths[i].len() as u32;
             let stored = t.written.as_ref().map_or(0, |w| w.nlink);
             if let TypeHeader::Carried { unseen, .. } = &mut t.source {
                 *unseen = stored.saturating_sub(modelled);
@@ -7103,17 +7096,16 @@ impl Hdf5Writer {
             }
             // A committed datatype's header is written back from the messages
             // it was read with, so it is asked the same question.
-            for t in &types {
+            for (t, paths) in types.iter().zip(&type_paths) {
                 let address = t.addr();
                 if let Some(blocks) = crate::io::object_header_io::blocks_shared_message_rebuild(
                     &mut handle,
                     &meta,
                     address,
                 )? {
-                    let name = t
-                        .links
+                    let name = paths
                         .first()
-                        .map_or_else(|| format!("{address:#x}"), |l| l.name.clone());
+                        .map_or_else(|| format!("{address:#x}"), Clone::clone);
                     return Err(crate::io::IoError::Unsupported(format!(
                         "cannot open this file for appending: the committed datatype '{name}' \
                          {blocks}, and its header is written back with the messages it has \
@@ -7203,10 +7195,28 @@ impl Hdf5Writer {
             });
         }
 
-        for link in types.iter_mut().flat_map(|t| &mut t.links) {
-            if let Some((dir, _)) = link.name.rsplit_once('/') {
-                ensure_groups_for(dir, &mut groups, &mut group_index_map, &mut group_headers);
-                link.parent = group_index_map.get(&format!("/{dir}")).copied();
+        for (t, paths) in types.iter_mut().zip(type_paths) {
+            for path in paths {
+                let (parent, name) = match path.rsplit_once('/') {
+                    Some((dir, leaf)) => {
+                        ensure_groups_for(
+                            dir,
+                            &mut groups,
+                            &mut group_index_map,
+                            &mut group_headers,
+                        );
+                        (
+                            group_index_map.get(&format!("/{dir}")).copied(),
+                            leaf.to_string(),
+                        )
+                    }
+                    None => (None, path),
+                };
+                t.links.push(DatatypeLink {
+                    name,
+                    parent,
+                    creation_seq: 0,
+                });
             }
         }
 
@@ -7249,7 +7259,7 @@ impl Hdf5Writer {
             l.creation_seq = stamp(&link_path(l.parent, &l.name));
         }
         for link in types.iter_mut().flat_map(|t| &mut t.links) {
-            link.creation_seq = stamp(&link.name);
+            link.creation_seq = stamp(&link_path(link.parent, &link.name));
         }
         for l in &mut preserved_links {
             l.creation_seq = stamp(&link_path(l.parent, &l.name));
@@ -7595,7 +7605,7 @@ impl Hdf5Writer {
             .committed_datatypes_vec()
             .iter()
             .flat_map(|c| &c.links)
-            .any(|l| self.parent_alive(l.parent) && l.name == name)
+            .any(|l| self.parent_alive(l.parent) && self.link_full_path(l.parent, &l.name) == name)
         {
             return Some("committed datatype");
         }
@@ -7654,7 +7664,7 @@ impl Hdf5Writer {
         }
         for (i, c) in self.committed_datatypes_vec().iter().enumerate() {
             for link in &c.links {
-                map.entry(link.name.clone())
+                map.entry(self.link_full_path(link.parent, &link.name))
                     .or_default()
                     .push(NameHit::Datatype(i));
             }
@@ -7730,18 +7740,15 @@ impl Hdf5Writer {
     fn live_datatype_in(&self, hits: &[NameHit], name: &str) -> Option<usize> {
         hits.iter().find_map(|hit| match *hit {
             NameHit::Datatype(i) => {
-                // The registry lock goes before `parent_alive` takes a group
-                // slot, never across it.
-                let parent = {
-                    let reg = self.committed_datatypes.lock();
-                    reg[i]
-                        .links
-                        .iter()
-                        .find(|l| l.name == name)
-                        .map(|l| l.parent)
-                };
-                parent
-                    .is_some_and(|parent| self.parent_alive(parent))
+                // The registry lock goes before a group slot is taken, never
+                // across it.
+                let links = self.committed_datatypes.lock()[i].links.clone();
+                links
+                    .iter()
+                    .any(|l| {
+                        self.link_full_path(l.parent, &l.name) == name
+                            && self.parent_alive(l.parent)
+                    })
                     .then_some(i)
             }
             _ => None,
@@ -8819,7 +8826,7 @@ impl Hdf5Writer {
             .iter()
             .flat_map(|c| c.links.iter())
             .filter(|l| self.parent_alive(l.parent))
-            .map(|l| l.name.clone())
+            .map(|l| self.link_full_path(l.parent, &l.name))
             .collect();
         out.extend(self.emitted_preserved_links(|l, path| {
             (l.kind == PreservedKind::NamedDatatype).then_some(path)
@@ -8837,9 +8844,12 @@ impl Hdf5Writer {
     pub fn commit_datatype(&self, name: &str, datatype: DatatypeMessage) -> IoResult<usize> {
         let create = self.begin_create(name.trim_start_matches('/'), &datatype)?;
         let name = create.name.clone();
+        let leaf = name
+            .rsplit_once('/')
+            .map_or(name.as_str(), |(_, leaf)| leaf);
         let entry = CommittedDatatype {
             links: vec![DatatypeLink {
-                name: create.name,
+                name: leaf.to_string(),
                 parent: create.parent,
                 creation_seq: self.take_creation_seq(),
             }],
@@ -8932,8 +8942,7 @@ impl Hdf5Writer {
     fn push_committed_datatypes(&self, links: &mut Vec<(u64, LinkMessage)>, parent: Option<usize>) {
         for cd in self.committed_datatypes_vec() {
             for link in cd.links.iter().filter(|l| l.parent == parent) {
-                let leaf = link.name.rsplit('/').next().unwrap_or(&link.name);
-                links.push((link.creation_seq, LinkMessage::hard(leaf, cd.addr())));
+                links.push((link.creation_seq, LinkMessage::hard(&link.name, cd.addr())));
             }
         }
     }
@@ -18660,9 +18669,9 @@ impl Hdf5Writer {
                 continue;
             };
             if t.written.is_some() {
-                paths
-                    .entry(t.addr())
-                    .or_insert_with(|| format!("/{}", link.name));
+                paths.entry(t.addr()).or_insert_with(|| {
+                    format!("/{}", self.link_full_path(link.parent, &link.name))
+                });
             }
         }
         for (address, full) in

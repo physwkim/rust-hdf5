@@ -447,6 +447,90 @@ fn delete_group_promotes_the_group_itself() {
     cleanup(&path);
 }
 
+/// A committed datatype in a group renamed by losing its first link is named
+/// under the group's surviving name, in the session and in the file.
+#[test]
+fn delete_group_promotes_a_committed_datatype_with_its_group() {
+    let path = unique_tmp("hl_del_gtype");
+    {
+        let file = H5File::create(&path).unwrap();
+        let root = file.root_group();
+        root.create_group("container").unwrap();
+        file.commit_datatype("container/t", rust_hdf5::DatatypeMessage::i32_type())
+            .unwrap();
+        root.link("keeper", "container").unwrap();
+
+        file.delete_group("container").unwrap();
+        assert_eq!(file.named_datatype_names(), vec!["keeper/t".to_string()]);
+        file.new_dataset::<i32>()
+            .committed_type("keeper/t")
+            .shape([2])
+            .create("d")
+            .unwrap()
+            .write_raw(&[5i32, 6])
+            .unwrap();
+        assert!(file
+            .new_dataset::<i32>()
+            .committed_type("container/t")
+            .shape([2])
+            .create("e")
+            .is_err());
+        file.close().unwrap();
+    }
+
+    let file = H5File::open(&path).unwrap();
+    assert_eq!(file.named_datatype_names(), vec!["keeper/t".to_string()]);
+    assert_eq!(
+        file.dataset("d").unwrap().read_raw::<i32>().unwrap(),
+        [5, 6]
+    );
+    drop(file);
+    cleanup(&path);
+}
+
+/// The same rename on a type a reopen found in the group.
+#[test]
+fn delete_group_promotes_a_reopened_committed_datatype_with_its_group() {
+    let path = unique_tmp("hl_del_gtype_reopen");
+    {
+        let file = H5File::create(&path).unwrap();
+        file.root_group()
+            .create_group("container")
+            .unwrap()
+            .create_group("inner")
+            .unwrap();
+        file.commit_datatype("container/inner/t", rust_hdf5::DatatypeMessage::i32_type())
+            .unwrap();
+        file.close().unwrap();
+    }
+    {
+        let file = H5File::open_rw(&path).unwrap();
+        file.root_group().link("keeper", "container").unwrap();
+        file.delete_group("container").unwrap();
+        assert_eq!(
+            file.named_datatype_names(),
+            vec!["keeper/inner/t".to_string()]
+        );
+        file.new_dataset::<i32>()
+            .committed_type("keeper/inner/t")
+            .shape([1])
+            .create("d")
+            .unwrap()
+            .write_raw(&[9i32])
+            .unwrap();
+        file.close().unwrap();
+    }
+
+    let file = H5File::open(&path).unwrap();
+    assert_eq!(
+        file.named_datatype_names(),
+        vec!["keeper/inner/t".to_string()]
+    );
+    assert_eq!(file.dataset("d").unwrap().read_raw::<i32>().unwrap(), [9]);
+    drop(file);
+    cleanup(&path);
+}
+
 /// `delete_group` re-homes an inner dataset a hard link from outside
 /// still names: the alias survives close, the rest of the subtree is
 /// gone.
