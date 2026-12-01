@@ -1197,13 +1197,22 @@ fn apply_single_filter(filter: &Filter, data: &[u8], pass: Pass) -> FormatResult
                 Ok(out)
             }
             Pass::Reverse { .. } => {
-                // Strip the trailing 4-byte checksum
-                if data.len() < 4 {
+                let Some(body) = data.len().checked_sub(4) else {
                     return Err(FormatError::InvalidData(
                         "fletcher32: data too short for checksum".into(),
                     ));
+                };
+                let (body, trailer) = data.split_at(body);
+                let stored = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+                let sum = fletcher32(body);
+                // Releases before 1.6.3 stored each half of the sum byte-swapped.
+                let swapped = ((sum & 0x00ff_00ff) << 8) | ((sum >> 8) & 0x00ff_00ff);
+                if stored != sum && stored != swapped {
+                    return Err(FormatError::InvalidData(
+                        "data error detected by Fletcher32 checksum".into(),
+                    ));
                 }
-                Ok(data[..data.len() - 4].to_vec())
+                Ok(body.to_vec())
             }
         },
         FILTER_SZIP => {
