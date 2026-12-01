@@ -2375,15 +2375,17 @@ impl H5Dataset {
 
     /// Open an attribute by name.
     pub fn attr(&self, attr_name: &str) -> Result<crate::attribute::H5Attribute> {
-        let msg =
-            self.read_with(|reader, name| Ok(reader.dataset_attr(name, attr_name)?.clone()))?;
+        let (object, msg) = self.read_with(|reader, name| {
+            let msg = reader.dataset_attr(name, attr_name)?.message().clone();
+            Ok((name.to_string(), msg))
+        })?;
         let file_inner = clone_inner(&self.file_inner);
         Ok(match &self.info {
             DatasetInfo::Writer { index, .. } => {
-                crate::attribute::H5Attribute::new_live(file_inner, *index, msg)
+                crate::attribute::H5Attribute::new_live(file_inner, *index, object, msg)
             }
             DatasetInfo::Reader { .. } => {
-                crate::attribute::H5Attribute::new_reader(file_inner, msg)
+                crate::attribute::H5Attribute::new_reader(file_inner, object, msg)
             }
         })
     }

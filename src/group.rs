@@ -1128,18 +1128,18 @@ impl H5Group {
     /// numeric, array or string value through
     /// [`H5Attribute`](crate::attribute::H5Attribute).
     pub fn attr(&self, name: &str) -> Result<crate::attribute::H5Attribute> {
-        let attr = self.read_with(|reader, group| Ok(group_attr(reader, group, name)?.clone()))?;
+        let attr =
+            self.read_with(|reader, group| Ok(group_attr(reader, group, name)?.message().clone()))?;
         Ok(crate::attribute::H5Attribute::new_reader(
             clone_inner(&self.file_inner),
+            self.name.clone(),
             attr,
         ))
     }
 
     /// Read one of this group's attributes as a string.
     pub fn attr_string(&self, name: &str) -> Result<String> {
-        self.read_with(|reader, group| {
-            Ok(reader.attr_string_value(group_attr(reader, group, name)?)?)
-        })
+        self.read_with(|reader, group| Ok(group_attr(reader, group, name)?.string_value()?))
     }
 
     fn read_with<R>(
@@ -1163,7 +1163,7 @@ fn group_attr<'r>(
     reader: &'r crate::io::reader::Hdf5Reader,
     group: Option<&str>,
     name: &str,
-) -> crate::io::IoResult<&'r AttributeMessage> {
+) -> crate::io::IoResult<crate::io::reader::FileAttr<'r>> {
     match group {
         None => reader.root_attr(name),
         Some(path) => reader.group_attr(path, name),

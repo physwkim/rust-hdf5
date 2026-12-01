@@ -19983,8 +19983,8 @@ mod tests {
 
         // The reused blocks still hold the last value.
         let reader = Hdf5Reader::open(&path).unwrap();
-        let attr = reader.root_attr("note").unwrap().clone();
-        assert_eq!(reader.attr_string_value(&attr).unwrap(), payload_a);
+        let attr = reader.root_attr("note").unwrap();
+        assert_eq!(attr.string_value().unwrap(), payload_a);
 
         std::fs::remove_file(&path).ok();
     }
@@ -20031,8 +20031,8 @@ mod tests {
         );
 
         let reader = Hdf5Reader::open(&path_a).unwrap();
-        let y = reader.root_attr("y").unwrap().clone();
-        assert_eq!(reader.attr_string_value(&y).unwrap(), payload);
+        let y = reader.root_attr("y").unwrap();
+        assert_eq!(y.string_value().unwrap(), payload);
 
         std::fs::remove_file(&path_a).ok();
         std::fs::remove_file(&path_b).ok();

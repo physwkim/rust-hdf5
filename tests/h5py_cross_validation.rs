@@ -2476,6 +2476,35 @@ fn committed_datatype_attrs_list_in_name_order() {
     std::fs::remove_file(&path).ok();
 }
 
+/// A committed datatype opened through an external link carries attributes
+/// whose variable-length values live in the linked file's global heap, so a
+/// string read resolves there and not in the file the link is in.
+#[test]
+fn a_committed_datatype_attribute_reads_from_the_file_a_link_reaches() {
+    let Some(py) = python() else { return };
+    let tgt = tmp("named_datatype_attr_tgt");
+    write_with_h5py(
+        py,
+        &tgt,
+        "f['t'] = np.dtype('<i4')\nf['t'].attrs['units'] = 'volts'\n",
+    );
+    let main = tmp("named_datatype_attr_main");
+    write_with_h5py(
+        py,
+        &main,
+        &format!(
+            "f.attrs['units'] = 'local'\nf['ext_t'] = h5py.ExternalLink(r'{}', '/t')\n",
+            tgt.display()
+        ),
+    );
+    let file = H5File::open(&main).unwrap();
+    let attr = file.named_datatype("ext_t").unwrap().attr("units").unwrap();
+    assert_eq!(attr.read_string().unwrap(), "volts");
+    drop(file);
+    std::fs::remove_file(&main).ok();
+    std::fs::remove_file(&tgt).ok();
+}
+
 /// A path-like dataset name resolves through real groups instead of becoming
 /// a link whose name contains a `/`. HDF5 link names are single path
 /// components, so libhdf5's own traversal cannot reconstruct such a name:

@@ -1016,6 +1016,32 @@ impl CommittedDatatypeInfo {
     }
 }
 
+/// An attribute and the reader of the file it was read from, which a
+/// variable-length or reference value's addresses point into.
+#[derive(Clone, Copy)]
+pub struct FileAttr<'r> {
+    owner: &'r Hdf5Reader,
+    message: &'r AttributeMessage,
+}
+
+impl<'r> FileAttr<'r> {
+    pub fn message(self) -> &'r AttributeMessage {
+        self.message
+    }
+
+    /// The value as a string, a variable-length one (h5py's default)
+    /// resolved through the global heap.
+    pub fn string_value(self) -> IoResult<String> {
+        self.owner.attr_string_value(self.message)
+    }
+
+    /// The value as reference elements.
+    pub fn references(self) -> IoResult<Vec<Reference>> {
+        self.owner
+            .decode_references(&self.message.datatype, &self.message.data)
+    }
+}
+
 /// Everything the superblock extension object header contributes to the
 /// file-level view.
 ///
@@ -4508,12 +4534,12 @@ impl Hdf5Reader {
     }
 
     /// One attribute of the committed datatype at `path`, by name.
-    pub fn named_datatype_attr(&self, path: &str, attr_name: &str) -> IoResult<&AttributeMessage> {
-        let owned = attr_name.to_string();
-        self.named_datatype_info(path)?
-            .attributes()
+    pub fn named_datatype_attr(&self, path: &str, attr_name: &str) -> IoResult<FileAttr<'_>> {
+        let (owner, info) = self.named_datatype_at(path)?;
+        info.attributes()
             .iter()
-            .find(|a| a.name == owned)
+            .find(|a| a.name == attr_name)
+            .map(|a| owner.attr_in_file(a))
             .ok_or_else(|| crate::io::IoError::NotFound(format!("{path}:{attr_name}")))
     }
 
@@ -4522,18 +4548,23 @@ impl Hdf5Reader {
     /// The object answers here whether or not its type decodes; the reason it
     /// does not is on [`CommittedDatatypeInfo::datatype`].
     pub fn named_datatype_info(&self, path: &str) -> IoResult<&CommittedDatatypeInfo> {
+        Ok(self.named_datatype_at(path)?.1)
+    }
+
+    fn named_datatype_at(&self, path: &str) -> IoResult<(&Self, &CommittedDatatypeInfo)> {
         if self.external_edge(path).is_some() {
             let (owner, local, _) = self.external_owner(path, MAX_EXTERNAL_HOPS)?;
             let local = owner.canonical_path(&local);
-            return owner
-                .datatypes
-                .get(&local)
-                .ok_or(crate::io::IoError::NotFound(local));
+            return match owner.datatypes.get(&local) {
+                Some(info) => Ok((owner, info)),
+                None => Err(crate::io::IoError::NotFound(local)),
+            };
         }
         let local = self.canonical_path(path);
-        self.datatypes
-            .get(&local)
-            .ok_or(crate::io::IoError::NotFound(local))
+        match self.datatypes.get(&local) {
+            Some(info) => Ok((self, info)),
+            None => Err(crate::io::IoError::NotFound(local)),
+        }
     }
 
     /// The class of the link at `path` (no leading `/`), or `None` when no
@@ -5206,11 +5237,12 @@ impl Hdf5Reader {
     }
 
     /// Return a specific attribute by dataset name and attribute name.
-    pub fn dataset_attr(&self, ds_name: &str, attr_name: &str) -> IoResult<&AttributeMessage> {
-        let info = self
-            .dataset_info(ds_name)
-            .ok_or_else(|| crate::io::IoError::NotFound(ds_name.to_string()))?;
-        Self::resolve_attr(&info.attributes, ds_name, attr_name)
+    pub fn dataset_attr(&self, ds_name: &str, attr_name: &str) -> IoResult<FileAttr<'_>> {
+        let (owner, pos) = self
+            .locate(ds_name)
+            .map_err(|_| crate::io::IoError::NotFound(ds_name.to_string()))?;
+        let attrs = &owner.dataset_at(pos).attributes;
+        Ok(owner.attr_in_file(Self::resolve_attr(attrs, ds_name, attr_name)?))
     }
 
     /// Return the names of root-level (file) attributes, undecodable ones
@@ -5220,8 +5252,8 @@ impl Hdf5Reader {
     }
 
     /// Return a root-level attribute by name.
-    pub fn root_attr(&self, name: &str) -> IoResult<&AttributeMessage> {
-        Self::resolve_attr(&self.root_attributes, "/", name)
+    pub fn root_attr(&self, name: &str) -> IoResult<FileAttr<'_>> {
+        Ok(self.attr_in_file(Self::resolve_attr(&self.root_attributes, "/", name)?))
     }
 
     /// The root group's own attribute creation-order policy.
@@ -5325,15 +5357,15 @@ impl Hdf5Reader {
     }
 
     /// Return a non-root group's attribute by name.
-    pub fn group_attr(&self, group_path: &str, name: &str) -> IoResult<&AttributeMessage> {
+    pub fn group_attr(&self, group_path: &str, name: &str) -> IoResult<FileAttr<'_>> {
         if self.external_edge(group_path).is_some() {
             let (owner, local, _) = self.external_owner(group_path, MAX_EXTERNAL_HOPS)?;
             if local.is_empty() {
                 return owner.root_attr(name);
             }
-            return owner.group_attr_local(&local, name);
+            return Ok(owner.attr_in_file(owner.group_attr_local(&local, name)?));
         }
-        self.group_attr_local(group_path, name)
+        Ok(self.attr_in_file(self.group_attr_local(group_path, name)?))
     }
 
     fn group_attr_local(&self, group_path: &str, name: &str) -> IoResult<&AttributeMessage> {
@@ -5372,10 +5404,26 @@ impl Hdf5Reader {
         read_heap_collection_from(&self.handle, &self.meta.ctx, addr)
     }
 
-    /// Decode an attribute's value as a string, resolving a variable-length
-    /// string attribute through the global heap (h5py writes string
-    /// attributes as variable-length by default).
-    pub fn attr_string_value(&self, attr: &AttributeMessage) -> IoResult<String> {
+    /// `message`, read from an object of this reader's own file.
+    pub(crate) fn attr_in_file<'r>(&'r self, message: &'r AttributeMessage) -> FileAttr<'r> {
+        FileAttr {
+            owner: self,
+            message,
+        }
+    }
+
+    /// `message`, read from the object `object` names, paired with the
+    /// reader of the file an external link along that path lands in.
+    pub(crate) fn attr_on<'r>(
+        &'r self,
+        object: &str,
+        message: &'r AttributeMessage,
+    ) -> IoResult<FileAttr<'r>> {
+        let (owner, _, _) = self.external_owner(object, MAX_EXTERNAL_HOPS)?;
+        Ok(owner.attr_in_file(message))
+    }
+
+    fn attr_string_value(&self, attr: &AttributeMessage) -> IoResult<String> {
         use crate::format::messages::datatype::DatatypeMessage;
         if !matches!(attr.datatype, DatatypeMessage::VarLenString { .. }) {
             return fixed_string_attr_value(attr);
@@ -5492,13 +5540,12 @@ impl Hdf5Reader {
     /// Read a reference dataset's elements, resolved to the objects they name.
     pub fn read_references(&self, name: &str) -> IoResult<Vec<Reference>> {
         let (owner, pos) = self.locate(name)?;
-        let raw = owner.read_dataset_raw_at(pos)?;
-        self.decode_references(&owner.dataset_at(pos).datatype, &raw)
+        owner.read_references_at(pos)
     }
 
-    /// Read an attribute's value as reference elements.
-    pub fn attr_references(&self, attr: &AttributeMessage) -> IoResult<Vec<Reference>> {
-        self.decode_references(&attr.datatype, &attr.data)
+    fn read_references_at(&self, pos: usize) -> IoResult<Vec<Reference>> {
+        let raw = self.read_dataset_raw_at(pos)?;
+        self.decode_references(&self.dataset_at(pos).datatype, &raw)
     }
 
     /// The single owner of reference decoding for both carriers of reference

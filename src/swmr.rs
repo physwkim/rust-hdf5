@@ -1120,8 +1120,7 @@ impl SwmrFileReader {
 
     /// Read a dataset's attribute as a string (e.g. `units`, `NX_class`).
     pub fn dataset_attr_string(&mut self, dataset: &str, attr: &str) -> Result<String> {
-        let a = self.reader.dataset_attr(dataset, attr)?.clone();
-        Ok(self.reader.attr_string_value(&a)?)
+        Ok(self.reader.dataset_attr(dataset, attr)?.string_value()?)
     }
 
     /// Names of the attributes on a group, or on the root group when
@@ -1143,9 +1142,8 @@ impl SwmrFileReader {
         } else {
             self.reader
                 .group_attr(group_path.trim_start_matches('/'), attr)
-        }?
-        .clone();
-        Ok(self.reader.attr_string_value(&a)?)
+        }?;
+        Ok(a.string_value()?)
     }
 }
 

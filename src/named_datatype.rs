@@ -57,9 +57,17 @@ impl H5NamedDatatype {
 
     /// Open one attribute of this committed datatype by name.
     pub fn attr(&self, attr_name: &str) -> Result<H5Attribute> {
-        let msg = self
-            .with_reader(|reader, name| Ok(reader.named_datatype_attr(name, attr_name)?.clone()))?;
-        Ok(H5Attribute::new_reader(clone_inner(&self.file_inner), msg))
+        let msg = self.with_reader(|reader, name| {
+            Ok(reader
+                .named_datatype_attr(name, attr_name)?
+                .message()
+                .clone())
+        })?;
+        Ok(H5Attribute::new_reader(
+            clone_inner(&self.file_inner),
+            self.name.clone(),
+            msg,
+        ))
     }
 
     /// This committed datatype's own object-header attribute count — the
