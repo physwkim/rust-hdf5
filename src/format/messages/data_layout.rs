@@ -256,6 +256,22 @@ pub enum DataLayoutMessage {
 }
 
 impl DataLayoutMessage {
+    /// The allocation time of a dataset that declares none: `H5P__set_layout`
+    /// (H5Pdcpl.c:1865) at create and `H5D__open_oid` (H5Dint.c:1804) at open
+    /// pick it from the storage class alone.
+    pub(crate) fn default_alloc_time(&self) -> u8 {
+        use crate::format::messages::fill_value::{
+            ALLOC_TIME_EARLY, ALLOC_TIME_INCR, ALLOC_TIME_LATE,
+        };
+        match self {
+            Self::Compact { .. } => ALLOC_TIME_EARLY,
+            Self::Contiguous { .. } => ALLOC_TIME_LATE,
+            Self::ChunkedV3 { .. } | Self::ChunkedV4 { .. } | Self::Virtual { .. } => {
+                ALLOC_TIME_INCR
+            }
+        }
+    }
+
     /// The checks libhdf5 makes between a layout and the dataset's sibling
     /// dataspace and datatype messages as the dataset opens, gathered in the
     /// one place the three decode side by side:

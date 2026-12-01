@@ -42,7 +42,8 @@ use crate::format::messages::dataspace::DataspaceMessage;
 use crate::format::messages::datatype::{ByteOrder, DatatypeMessage, ReferenceKind};
 use crate::format::messages::external_file_list::{ExternalFileListMessage, UNLIMITED};
 use crate::format::messages::fill_value::{
-    DecodedFill, Fill, FillValueMessage, FILL_TIME_ALLOC, FILL_TIME_IFSET, FILL_TIME_NEVER,
+    DecodedFill, Fill, FillValueMessage, ALLOC_TIME_EARLY, FILL_TIME_ALLOC, FILL_TIME_IFSET,
+    FILL_TIME_NEVER,
 };
 use crate::format::messages::filter::{self, FilterPipeline};
 use crate::format::messages::group_info::GroupInfoMessage;
@@ -1096,6 +1097,9 @@ pub struct DatasetInfo {
     /// dataset creation property list carries until `set_dataset_fill_time`
     /// says otherwise.
     pub fill_time: u8,
+    /// The allocation time the dataset declares; `None` is its storage
+    /// class's default.
+    pub alloc_time: Option<u8>,
     /// Layout message version for chunked storage: 4, or 5 when the chunk
     /// index encodes stored chunk sizes in a fixed `sizeof_size` field
     /// (libhdf5 2.0). Chosen at create by `Hdf5Writer::chunk_layout_version`,
@@ -1271,29 +1275,9 @@ impl DatasetInfo {
     }
 
     pub(crate) fn fill_value_message(&self) -> FillValueMessage {
-        // `H5P__init_def_layout` gives each storage class its own default
-        // allocation time: incremental for chunked and for virtual (whose
-        // source datasets are allocated as they are written), early for
-        // compact (the space is the header, so it exists as soon as the
-        // dataset does), late for contiguous. An implicitly indexed dataset is
-        // the one chunked exception, and not by default but by definition:
-        // early allocation is a *condition* of that index
-        // (`H5D__layout_set_latest_indexing`), so a header claiming
-        // incremental would describe a file libhdf5 would never have chosen
-        // this index for. A single-chunk dataset can go either way — unlike
-        // Implicit, early allocation is not one of its selection conditions
-        // — so its `early_alloc` flag (set only for an unfiltered dataset
-        // created that way) is what this checks instead.
-        let alloc_time = if self.compact.is_some()
-            || self.implicit.is_some()
-            || self.single_chunk.as_ref().is_some_and(|s| s.early_alloc)
-        {
-            1 // early
-        } else if self.is_chunked() || self.virtual_storage.is_some() {
-            3 // incremental
-        } else {
-            2 // late
-        };
+        let alloc_time = self
+            .alloc_time
+            .unwrap_or_else(|| self.layout_message().default_alloc_time());
         // `H5D__update_oh_info` (H5Dint.c:927-943): a variable-length
         // datatype with no explicit fill value forces ALLOC regardless of
         // the declared policy — its heap-reference encoding has no safe
@@ -2271,16 +2255,6 @@ pub struct SingleChunkDatasetInfo {
     /// Chunks written this session (0 or 1) — `storage_dirty`'s signal that
     /// the layout message's address/size/mask fields must be re-flushed.
     pub chunks_written: u64,
-    /// Whether this dataset was created with early allocation
-    /// (`H5D_ALLOC_TIME_EARLY`) — distinct from `data_addr` being defined,
-    /// which also becomes true the moment an incrementally allocated
-    /// dataset's one chunk is written; `build_dataset_header` needs this to
-    /// tell the two apart when it reports the fill-value message's
-    /// allocation time. Only ever set for an unfiltered dataset: a filtered
-    /// chunk's stored length is not known until it is compressed, so there
-    /// is nothing to allocate ahead of that write regardless of alloc time
-    /// (the same gap `create_fixed_array_dataset_with_pipeline` has).
-    pub early_alloc: bool,
 }
 
 /// One chunk as the version-1 B-tree records it — the key libhdf5 stores
@@ -2886,6 +2860,7 @@ struct DatasetParts {
     /// keep the policy libhdf5 (or this writer) declared for it, not fall
     /// back to the `H5D_CRT_FILL_TIME_DEF` a fresh dataset gets.
     fill_write_time: u8,
+    alloc_time: Option<u8>,
     attributes: Vec<AttributeEntry>,
     /// The creation-order policy the on-disk header declares; a rewrite that
     /// read it from the writer instead would stamp this session's policy onto
@@ -3045,6 +3020,7 @@ impl<'a> ReopenWalk<'a> {
         // convention the reader-side decode (`Hdf5Reader::dataset_info`)
         // uses for `fill_defined`.
         let mut fill_write_time: u8 = FILL_TIME_IFSET;
+        let mut alloc_time = None;
         let mut external = None;
         let mut links = Vec::new();
         let mut stab = None;
@@ -3131,6 +3107,7 @@ impl<'a> ReopenWalk<'a> {
                     let (fv, _) = consume!(DecodedFill::decode(&msg.data), "fill value");
                     fill = consume!(fv.state.into_fill(), "fill value");
                     fill_write_time = fv.fill_write_time;
+                    alloc_time = Some(fv.alloc_time);
                 }
                 MSG_EXTERNAL_FILE_LIST => {
                     dataset_shaped = true;
@@ -3287,6 +3264,7 @@ impl<'a> ReopenWalk<'a> {
                     filter_pipeline,
                     fill,
                     fill_write_time,
+                    alloc_time,
                     attributes,
                     track_order,
                     times,
@@ -3439,6 +3417,7 @@ fn rebuild_dataset(
         filter_pipeline: fp,
         fill,
         fill_write_time,
+        alloc_time,
         attributes: attrs,
         track_order,
         times,
@@ -3485,6 +3464,7 @@ fn rebuild_dataset(
         track_attr_order: track_order.attrs,
         fill,
         fill_time: fill_write_time,
+        alloc_time,
         // Preserve the on-disk layout version so finalize re-encodes
         // what it read: a v5 file reopened and appended to must not be
         // silently downgraded to v4 (the filtered indexes keep their
@@ -3884,16 +3864,6 @@ fn rebuild_dataset(
                     nbytes,
                     filter_mask,
                     chunks_written: 0,
-                    // Whether this was created with early allocation isn't
-                    // recoverable here: `fill` above is only the
-                    // decoded fill bytes, not the fill-value message's
-                    // `alloc_time` byte the layout was chosen under. A
-                    // reopened dataset that later gets a header rewrite
-                    // therefore reports incremental allocation regardless
-                    // of how it was actually created — the same
-                    // imprecision a reopened `fixed_array`/`btree_v2`
-                    // dataset already has, for the same reason.
-                    early_alloc: false,
                 });
             }
         }
@@ -11343,6 +11313,7 @@ impl Hdf5Writer {
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
+                alloc_time: None,
                 layout_version: 4,
                 times: self.created_object_times(),
             },
@@ -11538,6 +11509,7 @@ impl Hdf5Writer {
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
+                alloc_time: None,
                 layout_version: 4,
                 times: self.created_object_times(),
             },
@@ -11638,6 +11610,7 @@ impl Hdf5Writer {
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
+                alloc_time: None,
                 layout_version: 4,
                 times: self.created_object_times(),
             },
@@ -11708,6 +11681,7 @@ impl Hdf5Writer {
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
+                alloc_time: None,
                 layout_version: 4,
                 times: self.created_object_times(),
             },
@@ -11760,6 +11734,7 @@ impl Hdf5Writer {
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
+                alloc_time: None,
                 layout_version: 4,
                 times: self.created_object_times(),
             },
@@ -11859,6 +11834,7 @@ impl Hdf5Writer {
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
+                alloc_time: None,
                 layout_version,
                 times: self.created_object_times(),
                 fixed_array: None,
@@ -14005,6 +13981,7 @@ impl Hdf5Writer {
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
+                alloc_time: None,
                 layout_version: 4,
                 times: self.created_object_times(),
                 chunked: None,
@@ -14124,6 +14101,7 @@ impl Hdf5Writer {
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
+                alloc_time: None,
                 layout_version: 4,
                 times: self.created_object_times(),
                 chunked: None,
@@ -14265,6 +14243,7 @@ impl Hdf5Writer {
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
+                alloc_time: None,
                 layout_version,
                 times: self.created_object_times(),
                 fixed_array: None,
@@ -15858,6 +15837,7 @@ impl Hdf5Writer {
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
+                alloc_time: None,
                 layout_version,
                 times: self.created_object_times(),
                 chunked: None,
@@ -15955,6 +15935,7 @@ impl Hdf5Writer {
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
+                alloc_time: Some(ALLOC_TIME_EARLY),
                 layout_version,
                 times: self.created_object_times(),
                 chunked: None,
@@ -16044,6 +16025,7 @@ impl Hdf5Writer {
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
+                alloc_time: early_alloc.then_some(ALLOC_TIME_EARLY),
                 layout_version,
                 times: self.created_object_times(),
                 chunked: None,
@@ -16057,7 +16039,6 @@ impl Hdf5Writer {
                     nbytes: if early_alloc { data_size } else { 0 },
                     filter_mask: 0,
                     chunks_written: 0,
-                    early_alloc,
                 }),
                 btree_v1: None,
                 append: None,
@@ -16119,6 +16100,7 @@ impl Hdf5Writer {
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
+                alloc_time: None,
                 layout_version,
                 times: self.created_object_times(),
                 chunked: None,
@@ -16132,7 +16114,6 @@ impl Hdf5Writer {
                     nbytes: 0,
                     filter_mask: 0,
                     chunks_written: 0,
-                    early_alloc: false,
                 }),
                 btree_v1: None,
                 append: None,
@@ -16200,6 +16181,7 @@ impl Hdf5Writer {
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
+                alloc_time: None,
                 // The version-3 data layout message this index encodes as:
                 // `H5O_LAYOUT_VERSION_DEFAULT`, which is the floor of
                 // `H5D__chunk_set_info`'s final MAX and the whole of it below
@@ -16354,6 +16336,7 @@ impl Hdf5Writer {
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
+                alloc_time: None,
                 layout_version,
                 times: self.created_object_times(),
                 chunked: None,
@@ -16466,6 +16449,7 @@ impl Hdf5Writer {
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
+                alloc_time: None,
                 layout_version,
                 times: self.created_object_times(),
                 fixed_array: None,

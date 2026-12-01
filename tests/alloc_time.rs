@@ -198,3 +198,161 @@ fn creating_an_external_dataset_with_a_fill_value_writes_no_raw_data_file() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn an_early_single_chunk_dataset_stays_early_across_a_reopen_rewrite() {
+    let path = tmp("single_chunk_reopen");
+    let f = H5File::create(&path).unwrap();
+    f.new_dataset::<i32>()
+        .shape([4])
+        .chunk(&[4])
+        .early_allocation()
+        .create("d")
+        .unwrap();
+    f.close().unwrap();
+
+    let f = H5File::open_rw(&path).unwrap();
+    f.dataset("d")
+        .unwrap()
+        .new_attr::<f64>()
+        .shape(())
+        .create("note")
+        .unwrap()
+        .write_numeric(&2.5)
+        .unwrap();
+    f.close().unwrap();
+
+    let f = H5File::open(&path).unwrap();
+    let d = f.dataset("d").unwrap();
+    assert_eq!(d.alloc_time().unwrap(), AllocTime::Early);
+    assert_eq!(d.attr("note").unwrap().read_numeric::<f64>().unwrap(), 2.5);
+    std::fs::remove_file(&path).ok();
+}
+
+const PINNED_PYTHONS: [&str; 2] = [
+    "/home/stevek/micromamba/envs/h5py316/bin/python",
+    "/home/stevek/micromamba/envs/tomo/bin/python",
+];
+
+fn python() -> Option<String> {
+    let found = std::env::var("RUST_HDF5_TEST_PYTHON").ok().or_else(|| {
+        PINNED_PYTHONS
+            .iter()
+            .find(|p| std::path::Path::new(p).exists())
+            .map(|p| p.to_string())
+    });
+    if found.is_none() {
+        eprintln!("skipping h5py fixture test: no pinned python present");
+    }
+    found
+}
+
+fn py_run(py: &str, dir: &std::path::Path, body: &str) {
+    let script = format!(
+        "import h5py, numpy as np\nORIG = r'{}'\nWORK = r'{}'\n{LAYOUT}{body}\n",
+        dir.join("orig.h5").display(),
+        dir.join("work.h5").display(),
+    );
+    let status = std::process::Command::new(py)
+        .arg("-I")
+        .arg("-c")
+        .arg(&script)
+        .status()
+        .expect("failed to spawn python");
+    assert!(status.success(), "python step failed");
+}
+
+/// The flags and body of an object's layout message, read out of its
+/// version-2 header.
+const LAYOUT: &str = "\
+def layout(path, name):\n\
+\x20   with h5py.File(path, 'r') as f:\n\
+\x20       addr = h5py.h5o.get_info(f[name].id).addr\n\
+\x20   data = open(path, 'rb').read()\n\
+\x20   assert data[addr:addr + 4] == b'OHDR'\n\
+\x20   flags = data[addr + 5]\n\
+\x20   p = addr + 6 + (16 if flags & 0x20 else 0) + (4 if flags & 0x10 else 0)\n\
+\x20   n = 1 << (flags & 3)\n\
+\x20   size = int.from_bytes(data[p:p + n], 'little')\n\
+\x20   chunks = [(p + n, p + n + size)]\n\
+\x20   while chunks:\n\
+\x20       p, end = chunks.pop()\n\
+\x20       while p + 4 <= end:\n\
+\x20           mtype, mflags = data[p], data[p + 3]\n\
+\x20           msize = int.from_bytes(data[p + 1:p + 3], 'little')\n\
+\x20           p += 4 + (2 if flags & 0x04 else 0)\n\
+\x20           if mtype == 8:\n\
+\x20               return mflags, data[p:p + msize]\n\
+\x20           if mtype == 0x10:\n\
+\x20               at = int.from_bytes(data[p:p + 8], 'little')\n\
+\x20               length = int.from_bytes(data[p + 8:p + 16], 'little')\n\
+\x20               chunks.append((at + 4, at + length - 4))\n\
+\x20           p += msize\n\
+\x20   raise AssertionError('no layout message')\n";
+
+/// One dataset per chunk index that does not imply its allocation time, plus
+/// contiguous storage, each declaring a time other than its class default.
+#[test]
+fn a_header_rewrite_keeps_a_libhdf5_dataset_s_declared_alloc_time() {
+    let Some(py) = python() else { return };
+    let dir = tmp("libhdf5").with_extension("");
+    std::fs::create_dir_all(&dir).unwrap();
+    py_run(
+        &py,
+        &dir,
+        "from h5py import h5d, h5p, h5s, h5t\n\
+         import shutil\n\
+         with h5py.File(ORIG, 'w', libver='latest') as f:\n\
+         \x20   def make(name, dims, maxdims=None, chunk=None, deflate=False, \
+         alloc=h5d.ALLOC_TIME_EARLY):\n\
+         \x20       dcpl = h5p.create(h5p.DATASET_CREATE)\n\
+         \x20       if chunk:\n\
+         \x20           dcpl.set_chunk(chunk)\n\
+         \x20       if deflate:\n\
+         \x20           dcpl.set_deflate(4)\n\
+         \x20       dcpl.set_alloc_time(alloc)\n\
+         \x20       d = h5d.create(f.id, name.encode(), h5t.STD_I32LE, \
+         h5s.create_simple(dims, maxdims), dcpl=dcpl)\n\
+         \x20       d.write(h5s.ALL, h5s.ALL, np.arange(int(np.prod(dims)), dtype='<i4').reshape(dims))\n\
+         \x20   make('contig', (8,))\n\
+         \x20   make('single', (8,), chunk=(8,))\n\
+         \x20   make('fa', (8,), chunk=(2,), deflate=True)\n\
+         \x20   make('ea', (8,), (h5s.UNLIMITED,), (2,))\n\
+         \x20   make('bt2', (4, 4), (h5s.UNLIMITED, h5s.UNLIMITED), (2, 2))\n\
+         \x20   make('fa_late', (8,), chunk=(2,), alloc=h5d.ALLOC_TIME_LATE)\n\
+         shutil.copy(ORIG, WORK)\n",
+    );
+
+    let early = ["contig", "single", "fa", "ea", "bt2"];
+    let f = H5File::open_rw(dir.join("work.h5")).unwrap();
+    for (name, want) in early
+        .iter()
+        .map(|&n| (n, AllocTime::Early))
+        .chain([("fa_late", AllocTime::Late)])
+    {
+        let d = f.dataset(name).unwrap();
+        d.new_attr::<f64>()
+            .shape(())
+            .create("note")
+            .unwrap()
+            .write_numeric(&2.5)
+            .unwrap();
+        assert_eq!(d.alloc_time().unwrap(), want, "{name}");
+    }
+    f.close().unwrap();
+
+    py_run(
+        &py,
+        &dir,
+        "def alloc(path, name):\n\
+         \x20   with h5py.File(path, 'r') as f:\n\
+         \x20       return f[name].id.get_create_plist().get_alloc_time()\n\
+         for name in ['contig', 'single', 'fa', 'ea', 'bt2', 'fa_late']:\n\
+         \x20   assert alloc(WORK, name) == alloc(ORIG, name), (name, alloc(WORK, name))\n\
+         \x20   assert layout(WORK, name) == layout(ORIG, name), name\n\
+         \x20   with h5py.File(WORK, 'r') as f, h5py.File(ORIG, 'r') as o:\n\
+         \x20       assert (f[name][...] == o[name][...]).all(), name\n\
+         \x20       assert f[name].attrs['note'] == 2.5, name\n",
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
