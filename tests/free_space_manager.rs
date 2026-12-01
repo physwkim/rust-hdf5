@@ -8,11 +8,14 @@
 //! it, and ask libhdf5 itself — `h5stat -S`, `h5clear -s`, h5py — whether the
 //! account still adds up.
 
+mod common;
+
+use common::h5_tool;
 use rust_hdf5::{FileSpaceStrategy, H5File};
 
 /// Interpreters tried in order when `RUST_HDF5_TEST_PYTHON` is unset, matching
-/// `h5py_cross_validation`. `h5stat` and `h5clear` are taken from the same
-/// directory: they are the tools of the libhdf5 that h5py is linked against.
+/// `h5py_cross_validation`. `h5stat` and `h5clear` come from its install
+/// (`common::h5_tool`).
 const TEST_PYTHONS: [&str; 2] = [
     "/Users/stevek/mamba/envs/bs2026.1/bin/python",
     "/home/stevek/micromamba/envs/tomo/bin/python",
@@ -35,11 +38,6 @@ fn python() -> Option<&'static str> {
         found
     })
     .as_deref()
-}
-
-fn h5_tool(py: &str, name: &str) -> Option<std::path::PathBuf> {
-    let tool = std::path::Path::new(py).parent()?.join(name);
-    tool.exists().then_some(tool)
 }
 
 fn tmp(name: &str) -> std::path::PathBuf {
