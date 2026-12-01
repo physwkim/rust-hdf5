@@ -1250,6 +1250,62 @@ fn a_delete_that_would_free_an_object_a_kept_group_links_is_refused() {
     }
 }
 
+/// Every call that names the kept group `pres`, or a path inside it, says the
+/// group is kept by its bytes. The group and its links are in the file, so
+/// "not found" would send the caller looking for a mistake in the name.
+#[test]
+fn a_path_into_a_kept_group_is_refused_as_kept_not_reported_absent() {
+    let Some(py) = python() else { return };
+    for libver in ["earliest", "latest"] {
+        let dir = tmp_dir("kept_paths");
+        let work = kept_group_fixture(py, &dir, libver);
+        let orig = dir.join("orig.h5");
+        {
+            let file = rust_hdf5::H5File::open_rw(&work).expect("open_rw");
+            let root = file.root_group();
+            let calls = [
+                ("create_group", file.create_group("pres/new").err()),
+                (
+                    "create_dataset",
+                    file.new_dataset::<i32>()
+                        .shape([1])
+                        .create("pres/new")
+                        .err(),
+                ),
+                ("link", root.link("alias2", "pres/alias").err()),
+                ("delete_dataset", file.delete_dataset("pres/alias").err()),
+                ("delete_group", file.delete_group("pres").err()),
+                ("delete_group inside", file.delete_group("pres/kid").err()),
+                ("delete_link", file.delete_link("pres/alias").err()),
+                (
+                    "object reference",
+                    file.set_attr_object_reference("r", "pres/alias").err(),
+                ),
+                ("link_class", root.link_class("pres/alias").err()),
+            ];
+            for (call, err) in calls {
+                let msg = err
+                    .unwrap_or_else(|| panic!("{libver} {call}: must be refused"))
+                    .to_string();
+                assert!(
+                    msg.contains("kept exactly as it found it"),
+                    "{libver} {call}: {msg}"
+                );
+            }
+            file.close().unwrap();
+        }
+        py_run(
+            py,
+            &orig,
+            &work,
+            "with h5py.File(WORK, 'r') as f:\n\
+             \x20   assert sorted(f.keys()) == ['d', 'kid', 'pres'], list(f.keys())\n\
+             \x20   assert 'r' not in f.attrs\n",
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
 /// `H5Pset_attr_phase_change` values live in the version-2 header prefix.
 /// A rewrite that dropped them put the object back on 8/6: libhdf5 then reads
 /// different values from `get_attr_phase_change`, and the rewrite spilled or

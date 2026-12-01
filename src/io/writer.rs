@@ -6396,15 +6396,11 @@ impl Hdf5Writer {
         datatype: &DatatypeMessage,
     ) -> IoResult<CreateGuard<'_>> {
         let gate = self.create_lock.lock();
-        // A path that leaves this file, or that runs into an object the
-        // reopen kept verbatim, is refused here rather than at each creator:
-        // this is the one gate every creation passes, so a creator added
-        // later cannot forget the check. Both run before the parent lookup,
-        // which would otherwise report the group such a path names as absent
-        // instead of naming what stops the path.
+        // A path that leaves this file is refused here rather than at each
+        // creator: this is the one gate every creation passes, so a creator
+        // added later cannot forget the check.
         let name = self.resolve_parent(name)?;
         self.ensure_name_free(&name)?;
-        self.reject_preserved_object(&name)?;
         let (parent, _leaf) = self.split_parent(&name)?;
         datatype.check_writable(&self.ctx, self.encoding_libver())?;
         Ok(CreateGuard {
@@ -6438,9 +6434,9 @@ impl Hdf5Writer {
         }
         let abs = format!("/{parent_path}");
         let idx = self.live_group_named(&abs).ok_or_else(|| {
-            crate::io::IoError::NotFound(format!(
-                "cannot create '{path}': group '{abs}' does not exist"
-            ))
+            self.absent(path, || {
+                format!("cannot create '{path}': group '{abs}' does not exist")
+            })
         })?;
         Ok((Some(idx), leaf.to_string()))
     }
@@ -8025,7 +8021,7 @@ impl Hdf5Writer {
             Some(held @ (Held::Dataset(_) | Held::HardLink(_, HardLinkTarget::Dataset(_)))) => {
                 self.unlink(&name, held)
             }
-            _ => Err(crate::io::IoError::NotFound(name)),
+            _ => Err(self.absent(&name, || name.clone())),
         }
     }
 
@@ -8051,7 +8047,7 @@ impl Hdf5Writer {
         let name = self.resolve_parent(name)?;
         match self.held_at(&name) {
             Some(held) => self.unlink(&name, held),
-            None => Err(crate::io::IoError::NotFound(name)),
+            None => Err(self.absent(&name, || name.clone())),
         }
     }
 
@@ -8200,7 +8196,7 @@ impl Hdf5Writer {
             Some(held @ (Held::Group(_) | Held::HardLink(_, HardLinkTarget::Group(_)))) => {
                 self.unlink(&name, held)
             }
-            _ => Err(crate::io::IoError::NotFound(format!("/{name}"))),
+            _ => Err(self.absent(&name, || format!("/{name}"))),
         }
     }
 
@@ -8968,7 +8964,7 @@ impl Hdf5Writer {
     pub fn assign_dataset_to_group(&self, group_path: &str, ds_index: usize) -> IoResult<()> {
         let group_path = self.resolve_path(group_path)?;
         let group_idx = self.live_group_named(&group_path).ok_or_else(|| {
-            crate::io::IoError::NotFound(format!("group '{}' not found", group_path))
+            self.absent(&group_path, || format!("group '{group_path}' not found"))
         })?;
         let groups = self.group_refs();
         // A move, not an addition: the create gate has already placed every
@@ -9020,7 +9016,9 @@ impl Hdf5Writer {
             ));
         }
         let target = self.resolve_object(&target_rel).ok_or_else(|| {
-            crate::io::IoError::NotFound(format!("hard link target '{target_path}' not found"))
+            self.absent(&target_rel, || {
+                format!("hard link target '{target_path}' not found")
+            })
         })?;
 
         // Reject a name already taken in the parent group.
@@ -9046,9 +9044,9 @@ impl Hdf5Writer {
         if path.is_empty() {
             return Ok(None);
         }
-        self.live_group_named(&path).map(Some).ok_or_else(|| {
-            crate::io::IoError::NotFound(format!("parent group '/{path}' not found"))
-        })
+        self.live_group_named(&path)
+            .map(Some)
+            .ok_or_else(|| self.absent(&path, || format!("parent group '/{path}' not found")))
     }
 
     /// Whether a hard link will actually be emitted: both its parent group
@@ -9247,7 +9245,7 @@ impl Hdf5Writer {
     ) -> IoResult<(usize, DatatypeMessage)> {
         let name = self.resolve_path(name)?;
         let i = self.live_datatype_named(&name).ok_or_else(|| {
-            crate::io::IoError::NotFound(format!("no committed datatype named '{name}'"))
+            self.absent(&name, || format!("no committed datatype named '{name}'"))
         })?;
         Ok((i, self.committed_datatypes.lock()[i].datatype.clone()))
     }
@@ -9854,7 +9852,7 @@ impl Hdf5Writer {
         }
         self.resolve_object(&rel)
             .map(Some)
-            .ok_or_else(|| crate::io::IoError::NotFound(format!("reference target '{path}'")))
+            .ok_or_else(|| self.absent(&rel, || format!("reference target '{path}'")))
     }
 
     /// The object header address an object reference's `path` names, or zero
@@ -10000,7 +9998,7 @@ impl Hdf5Writer {
     fn group_index(&self, path: &str) -> IoResult<usize> {
         let path = self.resolve_path(path)?;
         self.live_group_named(&path)
-            .ok_or_else(|| crate::io::IoError::NotFound(format!("group '/{path}' not found")))
+            .ok_or_else(|| self.absent(&path, || format!("group '/{path}' not found")))
     }
 
     /// Drop the reference value recorded for `scope`'s attribute `name`.
@@ -10476,23 +10474,35 @@ impl Hdf5Writer {
     /// [`Hdf5Reader::open_dataset_with`]: crate::io::reader::Hdf5Reader::open_dataset_with
     pub(crate) fn open_dataset_index(&self, name: &str) -> IoResult<usize> {
         let path = self.resolve_path(name)?;
-        self.reject_preserved_object(&path)?;
         self.dataset_at(&path)
-            .ok_or_else(|| crate::io::IoError::NotFound(name.to_string()))
+            .ok_or_else(|| self.absent(&path, || name.to_string()))
     }
 
     /// The tree path of the live group `path` names, the group twin of
     /// [`open_dataset_index`](Self::open_dataset_index).
     pub(crate) fn open_group_path(&self, path: &str) -> IoResult<String> {
         let resolved = self.resolve_path(path)?;
-        self.reject_preserved_object(&resolved)?;
         if resolved.is_empty() {
             return Ok("/".to_string());
         }
         let gi = self
             .live_group_named(&resolved)
-            .ok_or_else(|| crate::io::IoError::NotFound(path.to_string()))?;
+            .ok_or_else(|| self.absent(&resolved, || path.to_string()))?;
         Ok(self.grp(gi).lock().name.clone())
+    }
+
+    /// The error for a caller path no live object answers: the
+    /// [`reject_preserved_object`](Self::reject_preserved_object) refusal when
+    /// it is, or is inside, an object kept by its bytes, else `not_found`.
+    pub(crate) fn absent(
+        &self,
+        path: &str,
+        not_found: impl FnOnce() -> String,
+    ) -> crate::io::IoError {
+        match self.reject_preserved_object(path) {
+            Err(e) => e,
+            Ok(()) => crate::io::IoError::NotFound(not_found()),
+        }
     }
 
     /// Refuse a caller path that names an object the reopen kept by its bytes

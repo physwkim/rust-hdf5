@@ -779,11 +779,12 @@ impl H5Group {
                     .into_iter()
                     .find(|(p, _)| *p == full_name)
                     .map(|(_, class)| class);
+                let absent = writer.absent(&full_name, || full_name.clone());
                 drop(inner);
                 match by_path {
                     Some(class) => Ok(class),
                     None if self.link_names()?.iter().any(|n| n == name) => Ok(LinkClass::Hard),
-                    None => Err(Hdf5Error::NotFound(full_name)),
+                    None => Err(absent.into()),
                 }
             }
             H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".into())),
