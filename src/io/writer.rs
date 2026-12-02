@@ -88,7 +88,9 @@ use crate::format::storage_kind::{AttributeStorage, LinkStorage};
 use crate::io::allocator::{FileAllocator, FreeBlock};
 use crate::io::chunk_lookup::ChunkRecord;
 use crate::io::file_handle::FileHandle;
-use crate::io::hyperslab::{for_each_contiguous_run, for_each_dual_run};
+use crate::io::hyperslab::{
+    for_each_contiguous_run, for_each_dual_run, for_each_touched_chunk, ChunkPart,
+};
 use crate::io::object_header_io::{message_shares, HeldShare};
 use crate::io::reader::{
     resolve_link_value, CommittedDatatypeInfo, DatasetMessages, Hdf5Reader, HeldChunkCache,
@@ -17480,56 +17482,24 @@ impl Hdf5Writer {
         if counts.contains(&0) {
             return Ok(());
         }
-        let geo = self.chunk_geometry(index)?;
-        let ndims = geo.dims.len();
-        if geo.chunk_dims.len() != ndims {
-            return Err(crate::io::IoError::InvalidState(format!(
-                "dataset chunk shape has {} dimensions but the dataspace has {}",
-                geo.chunk_dims.len(),
-                ndims
-            )));
-        }
-        if geo.chunk_dims.contains(&0) {
-            return Err(crate::io::IoError::InvalidState(
-                "chunk shape has a zero-length dimension".into(),
-            ));
-        }
+        let geo = self.slab_chunk_geometry(index)?;
         let chunk_bytes = crate::format::bytes::to_usize(geo.chunk_bytes()).map_err(|_| {
             crate::io::IoError::InvalidState("chunk too big to fit in size_t".into())
         })?;
 
-        // Grid range the selection touches, inclusive on both ends.
-        let first: Vec<u64> = (0..ndims).map(|d| starts[d] / geo.chunk_dims[d]).collect();
-        let last: Vec<u64> = (0..ndims)
-            .map(|d| (starts[d] + counts[d] - 1) / geo.chunk_dims[d])
-            .collect();
-
-        let mut coords = first.clone();
-        loop {
-            // Intersect the selection with this chunk. `in_chunk` is the
-            // region's origin inside the chunk, `in_data` its origin inside
-            // the caller's counts-shaped buffer, `extent` its size.
-            let mut in_chunk = vec![0u64; ndims];
-            let mut in_data = vec![0u64; ndims];
-            let mut extent = vec![0u64; ndims];
-            let mut covers_whole_chunk = true;
-            for d in 0..ndims {
-                let chunk_origin = coords[d] * geo.chunk_dims[d];
-                let lo = starts[d].max(chunk_origin);
-                let hi = (starts[d] + counts[d]).min(chunk_origin + geo.chunk_dims[d]);
-                in_chunk[d] = lo - chunk_origin;
-                in_data[d] = lo - starts[d];
-                extent[d] = hi - lo;
-                if in_chunk[d] != 0 || extent[d] != geo.chunk_dims[d] {
-                    covers_whole_chunk = false;
-                }
-            }
-
+        for_each_touched_chunk(&geo.chunk_dims, starts, counts, |part| {
+            let ChunkPart {
+                coords,
+                in_chunk,
+                in_data,
+                extent,
+            } = part;
+            let covers_whole_chunk = in_chunk.iter().all(|&o| o == 0) && extent == &geo.chunk_dims;
             let mut buf = if covers_whole_chunk {
                 // Every byte is overwritten below.
                 vec![0u8; chunk_bytes]
             } else {
-                match self.read_chunk_at_coords(index, &coords)? {
+                match self.read_chunk_at_coords(index, coords)? {
                     Some(existing) => {
                         if existing.len() != chunk_bytes {
                             return Err(crate::io::IoError::InvalidState(format!(
@@ -17546,10 +17516,10 @@ impl Hdf5Writer {
 
             for_each_dual_run(
                 &geo.chunk_dims,
-                &in_chunk,
+                in_chunk,
                 counts,
-                &in_data,
-                &extent,
+                in_data,
+                extent,
                 geo.element_size,
                 |dst_off, src_off, len| {
                     let dst = crate::format::bytes::to_usize(dst_off)?;
@@ -17558,22 +17528,27 @@ impl Hdf5Writer {
                     Ok(())
                 },
             )?;
-            self.write_chunk_at_coords(index, &coords, &buf)?;
+            self.write_chunk_at_coords(index, coords, &buf)
+        })
+    }
 
-            // Odometer over the touched grid range.
-            let mut d = ndims;
-            loop {
-                if d == 0 {
-                    return Ok(());
-                }
-                d -= 1;
-                if coords[d] < last[d] {
-                    coords[d] += 1;
-                    break;
-                }
-                coords[d] = first[d];
-            }
+    /// The chunk geometry a hyperslab is walked over, refused when the chunk
+    /// shape does not match the dataspace or has a zero-length dimension.
+    fn slab_chunk_geometry(&self, index: usize) -> IoResult<ChunkGeometry> {
+        let geo = self.chunk_geometry(index)?;
+        if geo.chunk_dims.len() != geo.dims.len() {
+            return Err(crate::io::IoError::InvalidState(format!(
+                "dataset chunk shape has {} dimensions but the dataspace has {}",
+                geo.chunk_dims.len(),
+                geo.dims.len()
+            )));
         }
+        if geo.chunk_dims.contains(&0) {
+            return Err(crate::io::IoError::InvalidState(
+                "chunk shape has a zero-length dimension".into(),
+            ));
+        }
+        Ok(geo)
     }
 
     /// Add an attribute to the root group (file-level attribute), replacing
@@ -19291,11 +19266,30 @@ impl Hdf5Writer {
         start: u64,
         strings: &[&str],
     ) -> IoResult<()> {
+        let rank = self.ds(ds_index).lock().dataspace.dims.len();
+        if rank != 1 {
+            return Err(crate::io::IoError::InvalidState(format!(
+                "write_vlen_strings_slice is only for 1-dimension datasets, this one has {rank}"
+            )));
+        }
+        self.write_vlen_strings_slice_nd(ds_index, &[start], &[strings.len() as u64], strings)
+    }
+
+    /// Replace the elements the hyperslab `starts`/`counts` selects of a
+    /// variable-length string dataset of any rank with `strings`, in
+    /// row-major order, as `H5Dwrite` with a hyperslab file selection does.
+    pub fn write_vlen_strings_slice_nd(
+        &self,
+        ds_index: usize,
+        starts: &[u64],
+        counts: &[u64],
+        strings: &[&str],
+    ) -> IoResult<()> {
         use crate::format::global_heap::{encode_vlen_reference, vlen_reference_size};
         use crate::format::messages::datatype::DatatypeMessage;
 
         // An empty batch is a no-op: nothing to replace, nothing to free.
-        if strings.is_empty() {
+        if strings.is_empty() && counts.contains(&0) {
             return Ok(());
         }
 
@@ -19331,34 +19325,33 @@ impl Hdf5Writer {
         // 4096-byte collection.
         writable?;
 
-        if dims.len() != 1 {
+        check_hyperslab(&dims, starts, counts)?;
+        let selected = crate::format::messages::dataspace::element_count(counts)
+            .and_then(|n| usize::try_from(n).ok());
+        if selected != Some(strings.len()) {
             return Err(crate::io::IoError::InvalidState(format!(
-                "write_vlen_strings_slice is only for 1-dimension datasets, this one has {}",
-                dims.len()
+                "{} strings for a selection of {counts:?} elements",
+                strings.len()
             )));
         }
-        let end = start + strings.len() as u64;
-        if end > dims[0] {
-            return Err(crate::io::IoError::InvalidState(format!(
-                "elements {start}..{end} are outside the dataset's {} elements",
-                dims[0]
-            )));
+        if strings.is_empty() {
+            return Ok(());
         }
         ensure_vlen_charset(charset, strings)?;
 
         let ref_size = vlen_reference_size(&self.ctx);
 
         // Elements the append buffer holds are not in the chunks yet: hand
-        // them to the chunks first so the whole range is on disk and the one
-        // write path below covers it.
-        self.flush_append_buffer_if_intersecting(ds_index, start, end)?;
+        // them to the chunks first so the whole selection is on disk and the
+        // one write path below covers it.
+        self.flush_append_buffer_if_intersecting(ds_index, starts[0], starts[0] + counts[0])?;
 
         // The on-disk references about to be overwritten, read before anything
         // moves. libhdf5 reads the same bytes into the conversion background
         // buffer (`H5D__scatgath_write` gathers the file's current elements
         // when `need_bkg` is set) and hands them to `H5T__vlen_disk_write`,
         // which deletes them before storing the new reference.
-        let superseded = self.current_element_bytes(ds_index, start, end - start, ref_size)?;
+        let superseded = self.current_element_bytes(ds_index, starts, counts, ref_size)?;
 
         // Free the superseded objects *before* allocating the replacement,
         // the order `H5T__vlen_disk_write` uses. The freed block satisfies
@@ -19385,26 +19378,26 @@ impl Hdf5Writer {
             ));
         }
 
-        self.write_slice_inner(ds_index, &[start], &[strings.len() as u64], &refs)?;
+        self.write_slice_inner(ds_index, starts, counts, &refs)?;
 
         Ok(())
     }
 
-    /// The bytes elements `start .. start + count` of a 1-D dataset currently
-    /// hold, whichever layout stores them.
+    /// The bytes the elements the hyperslab `starts`/`counts` selects
+    /// currently hold, in row-major order, whichever layout stores them.
     ///
     /// Elements no write has reached yet read as zeros — for a vlen dataset
     /// that is the nil reference, which names no heap object.
     fn current_element_bytes(
         &self,
         ds_index: usize,
-        start: u64,
-        count: u64,
+        starts: &[u64],
+        counts: &[u64],
         element_size: usize,
     ) -> IoResult<Vec<u8>> {
         use crate::format::bytes::to_usize;
-        let mut out = vec![0u8; to_usize(count)? * element_size];
-        if count == 0 {
+        let mut out = vec![0u8; to_usize(byte_len(counts, element_size as u64, "selection")?)?];
+        if out.is_empty() {
             return Ok(out);
         }
 
@@ -19412,41 +19405,53 @@ impl Hdf5Writer {
             let ds = self.ds(ds_index);
             let m = ds.lock();
             if !m.is_chunked() {
-                self.read_contiguous_bytes(ds_index, &m, start * element_size as u64, &mut out)?;
+                let dims = m.dataspace.dims.clone();
+                for_each_contiguous_run(
+                    &dims,
+                    starts,
+                    counts,
+                    element_size as u64,
+                    |src_off, out_off, len| {
+                        self.read_contiguous_bytes(
+                            ds_index,
+                            &m,
+                            src_off,
+                            &mut out[out_off..out_off + len],
+                        )
+                    },
+                )?;
                 return Ok(out);
             }
         }
 
-        let geo = self.chunk_geometry(ds_index)?;
-        let per_chunk = geo.chunk_dims[0];
-        // Only a corrupt or crafted file declares a zero-length chunk
-        // dimension; the divisions below must reject it the way
-        // `write_slice` does, not panic.
-        if per_chunk == 0 {
-            return Err(crate::io::IoError::InvalidState(
-                "chunk shape has a zero-length dimension".into(),
-            ));
-        }
-        let end = start + count;
-        for c in (start / per_chunk)..=((end - 1) / per_chunk) {
-            let origin = c * per_chunk;
-            let lo = start.max(origin);
-            let hi = end.min(origin + per_chunk);
-            // A chunk with no block yet leaves this span as the zeros above.
-            let Some(chunk) = self.read_chunk_at_coords(ds_index, &[c])? else {
-                continue;
+        let geo = self.slab_chunk_geometry(ds_index)?;
+        for_each_touched_chunk(&geo.chunk_dims, starts, counts, |part| {
+            // A chunk with no block yet leaves its part as the zeros above.
+            let Some(chunk) = self.read_chunk_at_coords(ds_index, &part.coords)? else {
+                return Ok(());
             };
-            let src = to_usize(lo - origin)? * element_size;
-            let dst = to_usize(lo - start)? * element_size;
-            let len = to_usize(hi - lo)? * element_size;
-            if src + len > chunk.len() {
-                return Err(crate::io::IoError::InvalidState(format!(
-                    "chunk {c} is {} bytes, too short for elements {lo}..{hi}",
-                    chunk.len()
-                )));
-            }
-            out[dst..dst + len].copy_from_slice(&chunk[src..src + len]);
-        }
+            for_each_dual_run(
+                &geo.chunk_dims,
+                &part.in_chunk,
+                counts,
+                &part.in_data,
+                &part.extent,
+                element_size as u64,
+                |chunk_off, out_off, len| {
+                    let src = to_usize(chunk_off)?;
+                    let dst = to_usize(out_off)?;
+                    let bytes = chunk.get(src..src + len).ok_or_else(|| {
+                        crate::io::IoError::InvalidState(format!(
+                            "chunk {:?} is {} bytes, too short for the elements it holds",
+                            part.coords,
+                            chunk.len()
+                        ))
+                    })?;
+                    out[dst..dst + len].copy_from_slice(bytes);
+                    Ok(())
+                },
+            )
+        })?;
         Ok(out)
     }
 

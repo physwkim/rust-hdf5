@@ -1768,6 +1768,19 @@ impl<'a> Located<'a> {
         self.owner.read_vlen_objects_at(self.root, self.pos, view)
     }
 
+    /// [`read_vlen_objects`](Self::read_vlen_objects) of the elements a
+    /// hyperslab selects, in row-major order.
+    pub(crate) fn read_vlen_objects_slice(
+        &self,
+        view: &ReadView,
+        starts: &[u64],
+        counts: &[u64],
+    ) -> IoResult<Vec<Vec<u8>>> {
+        let raw = self.read_slice(view, starts, counts)?;
+        let count = raw.len() / vlen_reference_size(&self.owner.meta.ctx).max(1);
+        self.owner.vlen_objects_in(&raw, count, &self.info().name)
+    }
+
     fn read_references(&self, view: &ReadView) -> IoResult<Vec<Reference>> {
         let raw = self.read_raw(view)?;
         self.owner

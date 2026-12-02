@@ -256,6 +256,67 @@ pub(crate) fn stretch_bounds(dims: &[u64], first: u64, len: u64, lo: &mut [u64],
     }
 }
 
+/// One chunk a hyperslab touches, and the part of the selection inside it.
+pub(crate) struct ChunkPart {
+    /// The chunk's coordinates in the chunk grid.
+    pub(crate) coords: Vec<u64>,
+    /// The part's origin inside the chunk.
+    pub(crate) in_chunk: Vec<u64>,
+    /// The part's origin inside the `counts`-shaped selection buffer.
+    pub(crate) in_data: Vec<u64>,
+    /// The part's size.
+    pub(crate) extent: Vec<u64>,
+}
+
+/// Call `f` once per chunk of the grid `chunk_dims` spans that the selection
+/// `starts`/`counts` touches, in row-major grid order. Nothing is called for
+/// an empty selection; `chunk_dims` has the selection's rank and no zero.
+pub(crate) fn for_each_touched_chunk(
+    chunk_dims: &[u64],
+    starts: &[u64],
+    counts: &[u64],
+    mut f: impl FnMut(&ChunkPart) -> IoResult<()>,
+) -> IoResult<()> {
+    let ndims = counts.len();
+    if counts.contains(&0) {
+        return Ok(());
+    }
+    // Grid range the selection touches, inclusive on both ends.
+    let first: Vec<u64> = (0..ndims).map(|d| starts[d] / chunk_dims[d]).collect();
+    let last: Vec<u64> = (0..ndims)
+        .map(|d| (starts[d] + counts[d] - 1) / chunk_dims[d])
+        .collect();
+    let mut part = ChunkPart {
+        coords: first.clone(),
+        in_chunk: vec![0; ndims],
+        in_data: vec![0; ndims],
+        extent: vec![0; ndims],
+    };
+    loop {
+        for d in 0..ndims {
+            let chunk_origin = part.coords[d] * chunk_dims[d];
+            let lo = starts[d].max(chunk_origin);
+            let hi = (starts[d] + counts[d]).min(chunk_origin + chunk_dims[d]);
+            part.in_chunk[d] = lo - chunk_origin;
+            part.in_data[d] = lo - starts[d];
+            part.extent[d] = hi - lo;
+        }
+        f(&part)?;
+        let mut d = ndims;
+        loop {
+            if d == 0 {
+                return Ok(());
+            }
+            d -= 1;
+            if part.coords[d] < last[d] {
+                part.coords[d] += 1;
+                break;
+            }
+            part.coords[d] = first[d];
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

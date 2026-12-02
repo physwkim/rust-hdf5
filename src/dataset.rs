@@ -4006,6 +4006,48 @@ impl H5Dataset {
         }
     }
 
+    /// [`write_vlen_strings_slice`](Self::write_vlen_strings_slice) of a
+    /// dataset of any rank: replace the elements the hyperslab
+    /// `starts`/`counts` selects with `strings`, in row-major order — h5py's
+    /// `ds[a:b, c:d] = values`.
+    ///
+    /// The selection must lie inside the current extent, so a growing
+    /// dataset is [`extend`](Self::extend)ed first and its new slab written
+    /// after. The heap objects of the replaced elements are freed as
+    /// [`write_vlen_strings_slice`](Self::write_vlen_strings_slice) frees
+    /// them, and only the chunks the selection touches are rewritten.
+    ///
+    /// ```no_run
+    /// # use rust_hdf5::H5File;
+    /// let file = H5File::open_rw("labels.h5").unwrap();
+    /// let ds = file.dataset_writer("grid").unwrap(); // shape [4, 6]
+    /// // Python: ds[1:3, 3:5] = [["a", "b"], ["c", "d"]]
+    /// ds.write_vlen_strings_slice_nd(&[1, 3], &[2, 2], &["a", "b", "c", "d"]).unwrap();
+    /// file.close().unwrap();
+    /// ```
+    pub fn write_vlen_strings_slice_nd(
+        &self,
+        starts: &[u64],
+        counts: &[u64],
+        strings: &[&str],
+    ) -> Result<()> {
+        match &self.info {
+            DatasetInfo::Writer { index, .. } => {
+                let inner = borrow_inner(&self.file_inner)?;
+                match &*inner {
+                    H5FileInner::Writer(writer) => {
+                        writer.write_vlen_strings_slice_nd(*index, starts, counts, strings)?;
+                        Ok(())
+                    }
+                    _ => Err(Hdf5Error::InvalidState(
+                        "file is no longer in write mode".into(),
+                    )),
+                }
+            }
+            DatasetInfo::Reader { .. } => Err(self.refuse_write("cannot write in read mode")),
+        }
+    }
+
     /// Read variable-length strings from a dataset.
     ///
     /// This handles h5py-style vlen string datasets that store strings
@@ -4277,7 +4319,24 @@ impl H5Dataset {
     /// let labels = file.dataset("names").unwrap().read_strings().unwrap();
     /// ```
     pub fn read_strings(&self) -> Result<Vec<String>> {
-        self.read_strings_inner(false)
+        self.read_strings_inner(false, None)
+    }
+
+    /// [`read_strings`](Self::read_strings) of the elements a hyperslab
+    /// selects, in row-major order — h5py's `ds.asstr()[a:b, c:d]`.
+    ///
+    /// `starts[d]` is the first index along dimension `d` and `counts[d]`
+    /// how many, as in [`read_slice`](Self::read_slice); only the chunks and
+    /// global heap objects the selection reaches are read.
+    ///
+    /// ```no_run
+    /// # use rust_hdf5::H5File;
+    /// let file = H5File::open("labels.h5").unwrap();
+    /// // Python: ds.asstr()[1:3, 2:5]
+    /// let block = file.dataset("grid").unwrap().read_strings_slice(&[1, 2], &[2, 3]).unwrap();
+    /// ```
+    pub fn read_strings_slice(&self, starts: &[u64], counts: &[u64]) -> Result<Vec<String>> {
+        self.read_strings_inner(false, Some((starts, counts)))
     }
 
     /// [`read_strings`](Self::read_strings), but bytes that do not decode
@@ -4286,19 +4345,38 @@ impl H5Dataset {
     /// Producers do mislabel the character set — a file that declares ASCII
     /// while storing Latin-1 or UTF-8 bytes reads here and not there.
     pub fn read_strings_lossy(&self) -> Result<Vec<String>> {
-        self.read_strings_inner(true)
+        self.read_strings_inner(true, None)
     }
 
-    fn read_strings_inner(&self, lossy: bool) -> Result<Vec<String>> {
+    fn read_strings_inner(
+        &self,
+        lossy: bool,
+        slab: Option<(&[u64], &[u64])>,
+    ) -> Result<Vec<String>> {
         self.read_with(|reader, name| {
             let found = reader.locate(name)?;
             let view = found.read_view()?;
+            if let Some((starts, counts)) = slab {
+                check_hyperslab(view.dims(found.info()), starts, counts)?;
+            }
             decode_strings(
                 &found.info().datatype,
                 lossy,
                 "datasets",
-                || Ok(found.read_vlen_objects(&view)?),
-                || Ok(found.read_raw(&view)?),
+                || {
+                    Ok(match slab {
+                        None => found.read_vlen_objects(&view)?,
+                        Some((starts, counts)) => {
+                            found.read_vlen_objects_slice(&view, starts, counts)?
+                        }
+                    })
+                },
+                || {
+                    Ok(match slab {
+                        None => found.read_raw(&view)?,
+                        Some((starts, counts)) => found.read_slice(&view, starts, counts)?,
+                    })
+                },
             )
         })
     }
@@ -8864,10 +8942,7 @@ mod tests {
                 .write_vlen_strings_slice(1, &["x", "y"])
                 .unwrap_err()
                 .to_string();
-            assert!(
-                err.contains("outside the dataset's 2 elements"),
-                "got: {err}"
-            );
+            assert!(err.contains("exceeds extent 2"), "got: {err}");
             if empty_call {
                 ds.write_vlen_strings_slice(0, &[]).unwrap();
             }
