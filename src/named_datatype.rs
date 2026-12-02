@@ -24,23 +24,40 @@ use crate::format::messages::datatype::DatatypeMessage;
 pub struct H5NamedDatatype {
     file_inner: SharedInner,
     /// The path this handle was opened by, in the file it landed in.
+    path: String,
+    /// The path this handle was opened by, from the root, as `H5Iget_name`
+    /// gives it.
     name: String,
 }
 
 impl H5NamedDatatype {
-    pub(crate) fn open(file_inner: SharedInner, name: String) -> Result<Self> {
-        let (file_inner, name) = crate::file::route(&file_inner, &name)?;
+    /// Opens what `rel`, from the handle named `parent`, leads to; `path` is
+    /// where that is in `file_inner`.
+    pub(crate) fn open(
+        file_inner: SharedInner,
+        path: String,
+        parent: &str,
+        rel: &str,
+    ) -> Result<Self> {
+        let landing = crate::file::land(&file_inner, &path)?;
+        let name = landing.name_from(parent, rel);
+        let (file_inner, path) = (landing.cell, landing.path);
         if let H5FileInner::Writer(writer) = &*borrow_inner(&file_inner) {
-            if writer.is_kept(&name) {
-                writer.open_kept(&name)?;
+            if writer.is_kept(&path) {
+                writer.open_kept(&path)?;
             }
         }
-        let handle = Self { file_inner, name };
+        let handle = Self {
+            file_inner,
+            path,
+            name,
+        };
         handle.with_reader(|reader, name| Ok(reader.named_datatype_info(name).map(drop)?))?;
         Ok(handle)
     }
 
-    /// The path this datatype was opened by.
+    /// The path this datatype was opened by, from the root, as `H5Iget_name`
+    /// gives it.
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -71,7 +88,7 @@ impl H5NamedDatatype {
         })?;
         Ok(H5Attribute::new_reader(
             clone_inner(&self.file_inner),
-            self.name.clone(),
+            self.path.clone(),
             msg,
         ))
     }
@@ -89,13 +106,13 @@ impl H5NamedDatatype {
     ) -> Result<T> {
         let inner = borrow_inner(&self.file_inner);
         match &*inner {
-            H5FileInner::Reader(reader) => f(reader, &self.name),
-            H5FileInner::Writer(writer) if writer.is_kept(&self.name) => {
-                writer.read_kept(&self.name, f)
+            H5FileInner::Reader(reader) => f(reader, &self.path),
+            H5FileInner::Writer(writer) if writer.is_kept(&self.path) => {
+                writer.read_kept(&self.path, f)
             }
             H5FileInner::Writer(writer) => writer.read_live_object(
-                crate::io::writer::LiveObject::NamedDatatype(&self.name),
-                |reader| f(reader, &self.name),
+                crate::io::writer::LiveObject::NamedDatatype(&self.path),
+                |reader| f(reader, &self.path),
             ),
             H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".into())),
         }

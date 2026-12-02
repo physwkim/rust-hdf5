@@ -160,6 +160,28 @@ impl Landing {
             (_, err) => err,
         }
     }
+
+    /// The name libhdf5 gives what `rel` leads to from the handle named
+    /// `parent`: each component appended to that name (`H5G_name_set`,
+    /// H5Gname.c:384 at eeba6ab8), except that crossing an external link
+    /// starts it over at the path in the file it leads to (H5Gtraverse.c:245).
+    pub(crate) fn name_from(&self, parent: &str, rel: &str) -> String {
+        match self.edge {
+            Some(_) => child_name("/", &self.path),
+            None => child_name(parent, rel),
+        }
+    }
+}
+
+fn child_name(parent: &str, rel: &str) -> String {
+    let mut name = if rel.starts_with('/') { "/" } else { parent }.to_string();
+    for component in rel.split('/').filter(|c| !c.is_empty()) {
+        if !name.ends_with('/') {
+            name.push('/');
+        }
+        name.push_str(component);
+    }
+    name
 }
 
 /// How the file an external link names is opened when the session holds
@@ -265,14 +287,31 @@ pub(crate) fn land(at: &SharedInner, path: &str) -> Result<Landing> {
 /// [`route`] for a path whose last component is the link an operation makes
 /// or removes, which no traversal follows: only the group holding it moves.
 pub(crate) fn route_parent(at: &SharedInner, path: &str) -> Result<(SharedInner, String)> {
+    let landing = land_parent(at, path)?;
+    Ok((landing.cell, landing.path))
+}
+
+/// [`route_parent`], keeping the link the path crossed last.
+pub(crate) fn land_parent(at: &SharedInner, path: &str) -> Result<Landing> {
+    let here = || Landing {
+        cell: clone_inner(at),
+        path: path.to_string(),
+        edge: None,
+    };
     let Some((dir, leaf)) = path.rsplit_once('/') else {
-        return Ok((clone_inner(at), path.to_string()));
+        return Ok(here());
     };
     Ok(match crossing(at, dir)? {
         Some(Landing {
-            cell, path: dir, ..
-        }) => (cell, format!("{}/{leaf}", dir.trim_end_matches('/'))),
-        None => (clone_inner(at), path.to_string()),
+            cell,
+            path: dir,
+            edge,
+        }) => Landing {
+            cell,
+            path: format!("{}/{leaf}", dir.trim_end_matches('/')),
+            edge,
+        },
+        None => here(),
     })
 }
 
@@ -1436,7 +1475,7 @@ impl H5File {
     ///
     /// [`Hdf5Error::NotFound`] when no committed datatype is at that path.
     pub fn named_datatype(&self, path: &str) -> Result<crate::H5NamedDatatype> {
-        crate::H5NamedDatatype::open(clone_inner(&self.inner), path.to_string())
+        crate::H5NamedDatatype::open(clone_inner(&self.inner), path.to_string(), "/", path)
     }
 
     /// Explicitly close the file. For a writer, this finalizes the file

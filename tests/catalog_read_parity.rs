@@ -1200,12 +1200,12 @@ fn a_committed_datatype_is_listed_and_opens_as_an_object_of_its_own() {
     // The committed type decodes to what a dataset carrying its own copy of
     // the same type decodes to.
     let t = file.named_datatype("t").unwrap();
-    assert_eq!(t.name(), "t");
+    assert_eq!(t.name(), "/t");
     assert_eq!(
         format!("{:?}", t.datatype().unwrap()),
         format!("{:?}", file.dataset("own").unwrap().datatype().unwrap())
     );
-    assert_eq!(root.named_datatype("t").unwrap().name(), "t");
+    assert_eq!(root.named_datatype("t").unwrap().name(), "/t");
 
     // A name that is not one is an absence, not an empty answer.
     assert!(matches!(

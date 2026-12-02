@@ -132,7 +132,7 @@ fn a_kept_path_to_a_group_the_session_models_opens_the_session_group() {
         in_kept(&ro).link_class("kid").unwrap()
     );
     let kid = in_kept(&rw).group("kid").unwrap();
-    assert_eq!(kid.name(), "/kid");
+    assert_eq!(kid.name(), "/in_kept/kid");
     kid.set_attr_numeric("n", &2i32).unwrap();
     drop(kid);
     rw.close().unwrap();

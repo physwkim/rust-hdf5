@@ -38,17 +38,27 @@ use crate::types::H5Type;
 /// is always available via [`H5File::root_group`](crate::file::H5File::root_group).
 pub struct H5Group {
     file_inner: SharedInner,
-    /// The absolute path of this group (e.g., "/" or "/detector").
+    /// The absolute path of this group (e.g., "/" or "/detector"), which every
+    /// operation through this handle goes by.
+    path: String,
+    /// The path this handle was opened by, from the root, as `H5Iget_name`
+    /// gives it.
     name: String,
 }
 
 impl H5Group {
     /// Create a new group handle.
-    pub(crate) fn new(file_inner: SharedInner, name: String) -> Self {
-        Self { file_inner, name }
+    pub(crate) fn new(file_inner: SharedInner, path: String) -> Self {
+        Self {
+            file_inner,
+            name: path.clone(),
+            path,
+        }
     }
 
-    /// Return the name (path) of this group.
+    /// The path this group was opened by, from the root, as `H5Iget_name`
+    /// gives it: a group reached through a soft link or another hard link
+    /// is named by that path, not by where it leads.
     pub fn name(&self) -> &str {
         &self.name
     }
@@ -58,20 +68,22 @@ impl H5Group {
     /// The dataset will be registered as a child of this group in the
     /// HDF5 file hierarchy.
     pub fn new_dataset<T: H5Type>(&self) -> DatasetBuilder<T> {
-        DatasetBuilder::new_in_group(clone_inner(&self.file_inner), self.name.clone())
+        DatasetBuilder::new_in_group(clone_inner(&self.file_inner), self.path.clone())
     }
 
     /// Create a sub-group within this group.
     ///
     /// Creates a real HDF5 group with its own object header.
     pub fn create_group(&self, name: &str) -> Result<H5Group> {
-        let full_name = if self.name == "/" {
+        let full_name = if self.path == "/" {
             format!("/{}", name)
         } else {
-            format!("{}/{}", self.name, name)
+            format!("{}/{}", self.path, name)
         };
-        let (cell, landed) = route_parent(&self.file_inner, &full_name)?;
-        let full_name = format!("/{}", landed.trim_start_matches('/'));
+        let landing = crate::file::land_parent(&self.file_inner, &full_name)?;
+        let opened_by = landing.name_from(&self.name, name);
+        let cell = landing.cell;
+        let full_name = format!("/{}", landing.path.trim_start_matches('/'));
 
         let inner = borrow_inner(&cell);
         match &*inner {
@@ -91,7 +103,8 @@ impl H5Group {
 
         Ok(H5Group {
             file_inner: cell,
-            name: full_name,
+            path: full_name,
+            name: opened_by,
         })
     }
 
@@ -115,7 +128,7 @@ impl H5Group {
     /// data.link("data", "/instrument/data").unwrap();
     /// ```
     pub fn link(&self, link_name: &str, target_path: &str) -> Result<()> {
-        let (cell, parent) = route(&self.file_inner, &self.name)?;
+        let (cell, parent) = route(&self.file_inner, &self.path)?;
         let (target_cell, target_path) = route(&self.file_inner, target_path)?;
         if !same_inner(&cell, &target_cell) {
             return Err(Hdf5Error::InvalidState(
@@ -212,10 +225,10 @@ impl H5Group {
         name: &str,
         datatype: crate::format::messages::datatype::DatatypeMessage,
     ) -> Result<()> {
-        let full_name = if self.name == "/" {
+        let full_name = if self.path == "/" {
             name.to_string()
         } else {
-            format!("{}/{}", self.name.trim_start_matches('/'), name)
+            format!("{}/{}", self.path.trim_start_matches('/'), name)
         };
         let (cell, full_name) = route_parent(&self.file_inner, &full_name)?;
         let inner = borrow_inner(&cell);
@@ -233,7 +246,7 @@ impl H5Group {
 
     /// Both symbolic-link constructors, behind one writer-mode check.
     fn create_symbolic_link(&self, link_name: &str, target: LinkTarget) -> Result<()> {
-        let (cell, parent) = route(&self.file_inner, &self.name)?;
+        let (cell, parent) = route(&self.file_inner, &self.path)?;
         let inner = borrow_inner(&cell);
         match &*inner {
             H5FileInner::Writer(writer) => {
@@ -249,13 +262,14 @@ impl H5Group {
 
     /// Open an existing sub-group by name (read mode).
     pub fn group(&self, name: &str) -> Result<H5Group> {
-        let full_name = if self.name == "/" {
+        let full_name = if self.path == "/" {
             format!("/{}", name)
         } else {
-            format!("{}/{}", self.name, name)
+            format!("{}/{}", self.path, name)
         };
 
         let landing = land(&self.file_inner, &full_name)?;
+        let opened_by = landing.name_from(&self.name, name);
         let full_name = landing.path.as_str();
         // Verify the group exists by consulting the reader's actual group
         // set (derived from link records), not inferred dataset prefixes.
@@ -287,11 +301,12 @@ impl H5Group {
             H5FileInner::Closed => Ok(full_name.to_string()),
         };
         drop(inner);
-        let name = opened.map_err(|err| landing.absent(err))?;
+        let path = opened.map_err(|err| landing.absent(err))?;
 
         Ok(H5Group {
             file_inner: landing.cell,
-            name,
+            path,
+            name: opened_by,
         })
     }
 
@@ -300,21 +315,21 @@ impl H5Group {
         let inner = borrow_inner(&self.file_inner);
         let all_names = match &*inner {
             H5FileInner::Reader(reader) => {
-                reader.require_listing(&self.name)?;
+                reader.require_listing(&self.path)?;
                 dataset_paths(reader)
             }
-            H5FileInner::Writer(writer) if writer.is_kept(&self.name) => {
-                let paths = writer.read_kept(&self.name, |reader, _| {
-                    reader.require_listing(&self.name)?;
+            H5FileInner::Writer(writer) if writer.is_kept(&self.path) => {
+                let paths = writer.read_kept(&self.path, |reader, _| {
+                    reader.require_listing(&self.path)?;
                     Ok::<_, Hdf5Error>(dataset_paths(reader))
                 })?;
-                writer.record_kept_listing(Some(&self.name));
+                writer.record_kept_listing(Some(&self.path));
                 paths
             }
             H5FileInner::Writer(writer) => {
-                writer.record_listing(Some(&self.name));
+                writer.record_listing(Some(&self.path));
                 return Ok(writer
-                    .group_listing(&self.name)
+                    .group_listing(&self.path)
                     .into_iter()
                     .filter_map(|(name, kind)| (kind == MemberKind::Dataset).then_some(name))
                     .collect());
@@ -322,10 +337,10 @@ impl H5Group {
             H5FileInner::Closed => return Ok(vec![]),
         };
 
-        let prefix = if self.name == "/" {
+        let prefix = if self.path == "/" {
             String::new()
         } else {
-            format!("{}/", self.name.trim_start_matches('/'))
+            format!("{}/", self.path.trim_start_matches('/'))
         };
 
         let mut result = Vec::new();
@@ -391,10 +406,10 @@ impl H5Group {
         charset: u8,
     ) -> Result<H5Dataset> {
         let dims: Vec<u64> = shape.to_vec();
-        let full_name = if self.name == "/" {
+        let full_name = if self.path == "/" {
             name.to_string()
         } else {
-            let trimmed = self.name.trim_start_matches('/');
+            let trimmed = self.path.trim_start_matches('/');
             format!("{}/{}", trimmed, name)
         };
 
@@ -433,10 +448,10 @@ impl H5Group {
     pub fn write_vlen_numeric<T: H5Type>(&self, name: &str, items: &[&[T]]) -> Result<H5Dataset> {
         let images = crate::dataset::vlen_sequence_images(items)?;
         let images: Vec<&[u8]> = images.iter().map(|c| c.as_ref()).collect();
-        let full_name = if self.name == "/" {
+        let full_name = if self.path == "/" {
             name.to_string()
         } else {
-            let trimmed = self.name.trim_start_matches('/');
+            let trimmed = self.path.trim_start_matches('/');
             format!("{}/{}", trimmed, name)
         };
 
@@ -467,10 +482,10 @@ impl H5Group {
         chunk_size: u64,
         pipeline: FilterPipeline,
     ) -> Result<H5Dataset> {
-        let full_name = if self.name == "/" {
+        let full_name = if self.path == "/" {
             name.to_string()
         } else {
-            let trimmed = self.name.trim_start_matches('/');
+            let trimmed = self.path.trim_start_matches('/');
             format!("{}/{}", trimmed, name)
         };
 
@@ -502,10 +517,10 @@ impl H5Group {
         chunk_size: u64,
         pipeline: Option<FilterPipeline>,
     ) -> Result<H5Dataset> {
-        let full_name = if self.name == "/" {
+        let full_name = if self.path == "/" {
             name.to_string()
         } else {
-            let trimmed = self.name.trim_start_matches('/');
+            let trimmed = self.path.trim_start_matches('/');
             format!("{}/{}", trimmed, name)
         };
 
@@ -527,10 +542,10 @@ impl H5Group {
 
     /// Append variable-length strings to an existing chunked vlen string dataset.
     pub fn append_vlen_strings(&self, name: &str, strings: &[&str]) -> Result<()> {
-        let full_name = if self.name == "/" {
+        let full_name = if self.path == "/" {
             name.to_string()
         } else {
-            let trimmed = self.name.trim_start_matches('/');
+            let trimmed = self.path.trim_start_matches('/');
             format!("{}/{}", trimmed, name)
         };
 
@@ -565,10 +580,10 @@ impl H5Group {
     /// — which is where the properties that reach a write are described.
     pub fn dataset_writer_with(&self, name: &str, access: DatasetAccess) -> Result<H5Dataset> {
         access.validate()?;
-        let full_name = if self.name == "/" {
+        let full_name = if self.path == "/" {
             name.to_string()
         } else {
-            let trimmed = self.name.trim_start_matches('/');
+            let trimmed = self.path.trim_start_matches('/');
             format!("{}/{}", trimmed, name)
         };
 
@@ -589,10 +604,10 @@ impl H5Group {
 
     /// List sub-group names that are direct children of this group.
     pub fn group_names(&self) -> Result<Vec<String>> {
-        let prefix = if self.name == "/" {
+        let prefix = if self.path == "/" {
             String::new()
         } else {
-            format!("{}/", self.name.trim_start_matches('/'))
+            format!("{}/", self.path.trim_start_matches('/'))
         };
 
         let mut groups = std::collections::BTreeSet::new();
@@ -624,21 +639,21 @@ impl H5Group {
         let inner = borrow_inner(&self.file_inner);
         match &*inner {
             H5FileInner::Reader(reader) => {
-                reader.require_listing(&self.name)?;
+                reader.require_listing(&self.path)?;
                 groups = children(reader);
             }
-            H5FileInner::Writer(writer) if writer.is_kept(&self.name) => {
-                groups = writer.read_kept(&self.name, |reader, _| {
-                    reader.require_listing(&self.name)?;
+            H5FileInner::Writer(writer) if writer.is_kept(&self.path) => {
+                groups = writer.read_kept(&self.path, |reader, _| {
+                    reader.require_listing(&self.path)?;
                     Ok::<_, Hdf5Error>(children(reader))
                 })?;
-                writer.record_kept_listing(Some(&self.name));
+                writer.record_kept_listing(Some(&self.path));
             }
             H5FileInner::Writer(writer) => {
-                writer.record_listing(Some(&self.name));
+                writer.record_listing(Some(&self.path));
                 groups.extend(
                     writer
-                        .group_listing(&self.name)
+                        .group_listing(&self.path)
                         .into_iter()
                         .filter_map(|(name, kind)| (kind == MemberKind::Group).then_some(name)),
                 );
@@ -658,10 +673,10 @@ impl H5Group {
     /// soft or external link appears here whether or not its target resolves.
     /// Pair it with [`link_class`](Self::link_class) to tell the kinds apart.
     pub fn link_names(&self) -> Result<Vec<String>> {
-        let prefix = if self.name == "/" {
+        let prefix = if self.path == "/" {
             String::new()
         } else {
-            format!("{}/", self.name.trim_start_matches('/'))
+            format!("{}/", self.path.trim_start_matches('/'))
         };
 
         let children = |reader: &crate::io::reader::Hdf5Reader| {
@@ -683,18 +698,18 @@ impl H5Group {
         let inner = borrow_inner(&self.file_inner);
         match &*inner {
             H5FileInner::Reader(reader) => {
-                reader.require_listing(&self.name)?;
+                reader.require_listing(&self.path)?;
                 Ok(children(reader))
             }
-            H5FileInner::Writer(writer) if writer.is_kept(&self.name) => {
-                writer.read_kept(&self.name, |reader, _| {
-                    reader.require_listing(&self.name)?;
+            H5FileInner::Writer(writer) if writer.is_kept(&self.path) => {
+                writer.read_kept(&self.path, |reader, _| {
+                    reader.require_listing(&self.path)?;
                     Ok(children(reader))
                 })
             }
             H5FileInner::Writer(writer) => {
                 let names: std::collections::BTreeSet<String> = writer
-                    .group_listing(&self.name)
+                    .group_listing(&self.path)
                     .into_iter()
                     .map(|(name, _)| name)
                     .collect();
@@ -710,19 +725,19 @@ impl H5Group {
         let inner = borrow_inner(&self.file_inner);
         let all = match &*inner {
             H5FileInner::Reader(reader) => {
-                reader.require_listing(&self.name)?;
+                reader.require_listing(&self.path)?;
                 datatype_paths(reader)
             }
-            H5FileInner::Writer(writer) if writer.is_kept(&self.name) => {
-                let paths = writer.read_kept(&self.name, |reader, _| {
-                    reader.require_listing(&self.name)?;
+            H5FileInner::Writer(writer) if writer.is_kept(&self.path) => {
+                let paths = writer.read_kept(&self.path, |reader, _| {
+                    reader.require_listing(&self.path)?;
                     Ok::<_, Hdf5Error>(datatype_paths(reader))
                 })?;
-                writer.record_kept_listing(Some(&self.name));
+                writer.record_kept_listing(Some(&self.path));
                 paths
             }
             H5FileInner::Writer(writer) => {
-                writer.record_listing(Some(&self.name));
+                writer.record_listing(Some(&self.path));
                 writer.committed_datatype_names()
             }
             H5FileInner::Closed => return Ok(vec![]),
@@ -735,21 +750,21 @@ impl H5Group {
 
     /// Open a committed (named) datatype that is a child of this group.
     pub fn named_datatype(&self, name: &str) -> Result<crate::H5NamedDatatype> {
-        let full_name = if self.name == "/" {
+        let full_name = if self.path == "/" {
             name.to_string()
         } else {
-            format!("{}/{}", self.name.trim_start_matches('/'), name)
+            format!("{}/{}", self.path.trim_start_matches('/'), name)
         };
-        crate::H5NamedDatatype::open(clone_inner(&self.file_inner), full_name)
+        crate::H5NamedDatatype::open(clone_inner(&self.file_inner), full_name, &self.name, name)
     }
 
     /// `path` as a direct child name of this group, or `None` when it is not
     /// one.
     fn direct_child(&self, path: &str) -> Option<String> {
-        let prefix = if self.name == "/" {
+        let prefix = if self.path == "/" {
             String::new()
         } else {
-            format!("{}/", self.name.trim_start_matches('/'))
+            format!("{}/", self.path.trim_start_matches('/'))
         };
         let stripped = if prefix.is_empty() {
             path
@@ -771,10 +786,10 @@ impl H5Group {
     ///
     /// [`Hdf5Error::NotFound`] when this group holds no link of that name.
     pub fn link_class(&self, name: &str) -> Result<LinkClass> {
-        let full_name = if self.name == "/" {
+        let full_name = if self.path == "/" {
             name.to_string()
         } else {
-            format!("{}/{}", self.name.trim_start_matches('/'), name)
+            format!("{}/{}", self.path.trim_start_matches('/'), name)
         };
         let (cell, landed) = route_parent(&self.file_inner, &full_name)?;
         if !same_inner(&cell, &self.file_inner) {
@@ -827,10 +842,10 @@ impl H5Group {
     /// [`H5File::dataset`](crate::H5File::dataset) fails with
     /// [`Hdf5Error::Unsupported`] carrying the same text.
     pub fn unreadable_reason(&self, name: &str) -> Result<Option<String>> {
-        let full_name = if self.name == "/" {
+        let full_name = if self.path == "/" {
             name.to_string()
         } else {
-            format!("{}/{}", self.name.trim_start_matches('/'), name)
+            format!("{}/{}", self.path.trim_start_matches('/'), name)
         };
         let inner = borrow_inner(&self.file_inner);
         match &*inner {
@@ -1030,10 +1045,10 @@ impl H5Group {
     /// The writer-side attribute list this group's attributes live in: the
     /// root group's is the file-level list, any other group's is its own.
     fn attr_target(&self) -> crate::io::writer::AttrTarget<'_> {
-        if self.name == "/" {
+        if self.path == "/" {
             crate::io::writer::AttrTarget::Root
         } else {
-            crate::io::writer::AttrTarget::Group(&self.name)
+            crate::io::writer::AttrTarget::Group(&self.path)
         }
     }
 
@@ -1174,7 +1189,7 @@ impl H5Group {
             self.read_with(|reader, group| Ok(group_attr(reader, group, name)?.message().clone()))?;
         Ok(crate::attribute::H5Attribute::new_reader(
             clone_inner(&self.file_inner),
-            self.name.clone(),
+            self.path.clone(),
             attr,
         ))
     }
@@ -1188,15 +1203,15 @@ impl H5Group {
         &self,
         mut read: impl FnMut(&crate::io::reader::Hdf5Reader, Option<&str>) -> Result<R>,
     ) -> Result<R> {
-        let group = (self.name != "/").then(|| self.name.trim_start_matches('/'));
+        let group = (self.path != "/").then(|| self.path.trim_start_matches('/'));
         let inner = borrow_inner(&self.file_inner);
         match &*inner {
             H5FileInner::Reader(reader) => read(reader, group),
-            H5FileInner::Writer(writer) if writer.is_kept(&self.name) => {
-                writer.read_kept(&self.name, |reader, _| read(reader, group))
+            H5FileInner::Writer(writer) if writer.is_kept(&self.path) => {
+                writer.read_kept(&self.path, |reader, _| read(reader, group))
             }
             H5FileInner::Writer(writer) => writer
-                .read_live_object(crate::io::writer::LiveObject::Group(&self.name), |reader| {
+                .read_live_object(crate::io::writer::LiveObject::Group(&self.path), |reader| {
                     read(reader, group)
                 }),
             H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".into())),
