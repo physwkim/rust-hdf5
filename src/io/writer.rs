@@ -1133,14 +1133,14 @@ pub struct DatasetInfo {
     /// Soft-deleted: excluded from finalize output.
     pub deleted: bool,
     /// The dataspace extent changed this session (`extend_dataset` /
-    /// `set_dataset_extent`). On a reopened dataset the finalize gate
-    /// otherwise infers "modified" from `chunks_written` alone, and a
-    /// session that only changed the extent would keep the old on-disk
-    /// header — silently dropping the new shape.
+    /// `set_dataset_extent`), so a reopened dataset's header must be
+    /// rewritten with the new shape.
     pub extent_dirty: bool,
-    /// Something the object header encodes changed this session without
-    /// touching the dataset's storage — an attribute set or removed, a fill
-    /// value defined. See [`header_stale`](DatasetInfo::header_stale).
+    /// Something the object header encodes changed this session: an
+    /// attribute, the fill value, or where the layout message says the
+    /// storage is, as `H5D__mark` marks it (H5Dint.c:3506 at eeba6ab8). A
+    /// chunk written into an index the file holds is not one. See
+    /// [`header_stale`](DatasetInfo::header_stale).
     pub header_dirty: bool,
     /// The hard link count the on-disk header was written with, so finalize
     /// can tell that this session changed it.
@@ -1379,11 +1379,6 @@ impl DatasetInfo {
             .or(self.btree_v1.as_ref().map(|b| b.unflushed))
     }
 
-    /// Whether this session wrote chunk data or changed the extent.
-    fn storage_dirty(&self) -> bool {
-        self.chunks_stored() || self.extent_dirty
-    }
-
     /// Whether this session stored a chunk through a chunk index.
     fn chunks_stored(&self) -> bool {
         self.chunked
@@ -1537,11 +1532,9 @@ impl DatasetInfo {
     /// INVARIANT: every mutation of something `build_dataset_header` encodes
     /// must show up here. Finalize keeps the original header when this is
     /// false, so a change this misses is not deferred — it is discarded, with
-    /// no error to say so. Attributes were the case that proved it: they are
-    /// invisible to the chunk-write counters, so an attribute set on a
-    /// reopened dataset vanished at close.
+    /// no error to say so.
     fn header_stale(&self) -> bool {
-        self.storage_dirty() || self.header_dirty
+        self.extent_dirty || self.header_dirty
     }
 
     /// The same question for the one thing the dataset itself cannot see: how
@@ -2826,8 +2819,7 @@ pub struct SingleChunkDatasetInfo {
     /// Filter mask recorded for the stored chunk (bit *i* set means filter
     /// *i* was skipped); meaningful only when the dataset is filtered.
     pub filter_mask: u32,
-    /// Chunks written this session (0 or 1) — `storage_dirty`'s signal that
-    /// the layout message's address/size/mask fields must be re-flushed.
+    /// Chunks written this session (0 or 1).
     pub chunks_written: u64,
 }
 
@@ -19729,11 +19721,16 @@ impl Hdf5Writer {
         let addr = self.place_chunk(old, stored_size);
         self.handle.write_at(addr, final_bytes)?;
 
+        let layout = m.layout_message();
         let sc = m.single_chunk.as_mut().unwrap();
         sc.data_addr = addr;
         sc.nbytes = stored_size;
         sc.filter_mask = filter_mask;
         sc.chunks_written = 1;
+        // The layout message holds the chunk: placed anew it marks the
+        // header, rewritten in place it does not (`H5D__single_idx_insert`,
+        // H5Dsingle.c:288-291 at eeba6ab8).
+        m.header_dirty |= m.layout_message() != layout;
         Ok(())
     }
 
@@ -20918,10 +20915,12 @@ impl Hdf5Writer {
             // while the dataset has no chunks — what the version-3 data
             // layout message then carries, exactly as libhdf5 leaves it.
             let root_addr = tree.root_address(&node_addrs);
+            let layout = m.layout_message();
             let bt1 = m.btree_v1.as_mut().unwrap();
             bt1.node_addrs = node_addrs;
             bt1.root_addr = root_addr;
             bt1.unflushed = false;
+            m.header_dirty |= m.layout_message() != layout;
 
             if sync {
                 self.handle.sync_data()?;
