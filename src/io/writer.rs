@@ -984,9 +984,6 @@ pub struct ReopenedHeader {
     /// Its old fill value message (type 0x04), flags and body. libhdf5 writes
     /// one only as it creates a dataset (`H5D__update_oh_info`).
     pub fill_old: Option<(u8, Vec<u8>)>,
-    /// Its layout's `H5O_LAYOUT_CHUNK_DONT_FILTER_PARTIAL_BOUND_CHUNKS`, which
-    /// `H5Pset_chunk_opts` sets at create and this writer never does.
-    pub dont_filter_partial_bound_chunks: bool,
 }
 
 /// Metadata for a dataset being written.
@@ -1114,6 +1111,11 @@ pub struct DatasetInfo {
     /// preserved from the file on reopen, and emitted verbatim at finalize.
     /// Contiguous datasets ignore it.
     pub layout_version: u8,
+    /// `H5Pset_chunk_opts(H5D_CHUNK_DONT_FILTER_PARTIAL_CHUNKS)`: a partial
+    /// edge chunk is stored without the filter pipeline. Set at create by
+    /// `Hdf5Writer::set_dont_filter_partial_chunks`, on reopen from the
+    /// layout's `H5O_LAYOUT_CHUNK_DONT_FILTER_PARTIAL_BOUND_CHUNKS`.
+    pub dont_filter_partial_bound_chunks: bool,
     /// The times this object tracks, which [`touch_oh`] alone turns into
     /// whatever its header version stores.
     pub times: HeaderTimes,
@@ -1166,12 +1168,6 @@ impl DatasetInfo {
         Some(dims)
     }
 
-    fn dont_filter_partial_bound_chunks(&self) -> bool {
-        self.reopened
-            .as_ref()
-            .is_some_and(|r| r.dont_filter_partial_bound_chunks)
-    }
-
     /// The pipeline the chunk at grid `coords` is stored through under the
     /// current extent ([`chunk_grid::chunk_pipeline`]).
     ///
@@ -1184,7 +1180,7 @@ impl DatasetInfo {
     fn chunk_pipeline_at(&self, dims: &[u64], coords: &[u64]) -> Option<&FilterPipeline> {
         crate::io::chunk_grid::chunk_pipeline(
             self.filter_pipeline.as_ref(),
-            self.dont_filter_partial_bound_chunks(),
+            self.dont_filter_partial_bound_chunks,
             dims,
             self.chunk_dims().unwrap_or_default(),
             coords,
@@ -1194,7 +1190,7 @@ impl DatasetInfo {
     /// [`chunk_pipeline`](Self::chunk_pipeline) of the chunk an extensible
     /// array records under index-grid slot `slot`.
     fn slot_pipeline(&self, slot: u64) -> IoResult<Option<&FilterPipeline>> {
-        if !self.dont_filter_partial_bound_chunks() {
+        if !self.dont_filter_partial_bound_chunks {
             return Ok(self.filter_pipeline.as_ref());
         }
         let coords = crate::io::chunk_grid::coords_of(
@@ -1381,7 +1377,7 @@ impl DatasetInfo {
                 chunked.earray_params.clone(),
                 chunked.ea_header_addr,
             )
-            .with_dont_filter_partial_bound_chunks(self.dont_filter_partial_bound_chunks())
+            .with_dont_filter_partial_bound_chunks(self.dont_filter_partial_bound_chunks)
         } else if let Some(ref fa) = self.fixed_array {
             DataLayoutMessage::chunked_v4_farray(
                 self.layout_version,
@@ -1389,7 +1385,7 @@ impl DatasetInfo {
                 fa.farray_params.clone(),
                 fa.fa_header_addr,
             )
-            .with_dont_filter_partial_bound_chunks(self.dont_filter_partial_bound_chunks())
+            .with_dont_filter_partial_bound_chunks(self.dont_filter_partial_bound_chunks)
         } else if let Some(ref bt2) = self.btree_v2 {
             DataLayoutMessage::chunked_v4_btree_v2(
                 self.layout_version,
@@ -1401,14 +1397,14 @@ impl DatasetInfo {
                 },
                 bt2.bt2_header_addr,
             )
-            .with_dont_filter_partial_bound_chunks(self.dont_filter_partial_bound_chunks())
+            .with_dont_filter_partial_bound_chunks(self.dont_filter_partial_bound_chunks)
         } else if let Some(ref imp) = self.implicit {
             DataLayoutMessage::chunked_v4_implicit(
                 self.layout_version,
                 layout_dims(&imp.chunk_dims),
                 imp.data_addr,
             )
-            .with_dont_filter_partial_bound_chunks(self.dont_filter_partial_bound_chunks())
+            .with_dont_filter_partial_bound_chunks(self.dont_filter_partial_bound_chunks)
         } else if let Some(ref sc) = self.single_chunk {
             let dims = layout_dims(&sc.chunk_dims);
             if self.filter_pipeline.is_some() {
@@ -1419,10 +1415,11 @@ impl DatasetInfo {
                     sc.nbytes,
                     sc.filter_mask,
                 )
-                .with_dont_filter_partial_bound_chunks(self.dont_filter_partial_bound_chunks())
+                .with_dont_filter_partial_bound_chunks(self.dont_filter_partial_bound_chunks)
             } else {
+                // `H5D__single_idx_init` clears an unfiltered single chunk's
+                // flags (H5Dsingle.c:135).
                 DataLayoutMessage::chunked_v4_single(self.layout_version, dims, sc.data_addr)
-                    .with_dont_filter_partial_bound_chunks(self.dont_filter_partial_bound_chunks())
             }
         } else if let Some(ref bt1) = self.btree_v1 {
             // The classic index: a version-3 layout message carrying the
@@ -3810,7 +3807,6 @@ fn rebuild_dataset(
         reopened: Some(ReopenedHeader {
             format: read_format,
             fill_old,
-            dont_filter_partial_bound_chunks: dl.dont_filter_partial_bound_chunks(),
         }),
         external,
         virtual_storage: None,
@@ -3845,6 +3841,7 @@ fn rebuild_dataset(
         // what it read: a v5 file reopened and appended to must not be
         // silently downgraded to v4 (the filtered indexes keep their
         // 8-byte size fields, which v4 readers would mis-derive).
+        dont_filter_partial_bound_chunks: dl.dont_filter_partial_bound_chunks(),
         layout_version: match &dl {
             DataLayoutMessage::ChunkedV4 { version, .. } => *version,
             // The classic index has no version above its own: a version-3
@@ -6336,14 +6333,27 @@ impl Hdf5Writer {
     /// The data layout version a chunk of `chunk_bytes` *requires* whatever
     /// the bound says — `version_req` in `H5D__chunk_set_info` (H5Dchunk.c:909).
     ///
-    /// Only one thing raises it: a chunk over 4 GiB does not fit the version-4
-    /// message's 32-bit stored-size field. The floor is the default the
-    /// creation property list carries, `H5O_LAYOUT_VERSION_DEFAULT`
-    /// (H5Oprivate.h:451), which is why a classic file's chunked dataset is a
-    /// version-3 message rather than the version-1 its bound's row names.
-    fn required_chunk_layout_version(chunk_bytes: u64) -> u8 {
+    /// It starts at the version the creation property list carries
+    /// ([`dcpl_layout_version`](Self::dcpl_layout_version), with `chunk_opts`
+    /// for one `H5Pset_chunk_opts` has set), and a chunk over 4 GiB raises it
+    /// to 5: it does not fit the version-4 message's 32-bit stored-size field.
+    fn required_chunk_layout_version(chunk_opts: bool, chunk_bytes: u64) -> u8 {
+        let dcpl = Self::dcpl_layout_version(chunk_opts);
         if chunk_bytes > u32::MAX as u64 {
-            5
+            dcpl.max(5)
+        } else {
+            dcpl
+        }
+    }
+
+    /// The layout version a dataset creation property list carries: the
+    /// default, `H5O_LAYOUT_VERSION_DEFAULT` (H5Oprivate.h:451), which is why a
+    /// classic file's chunked dataset is a version-3 message rather than the
+    /// version-1 its bound's row names; or 4 once `H5Pset_chunk_opts` has set
+    /// a chunk option (H5Pdcpl.c:2646).
+    fn dcpl_layout_version(chunk_opts: bool) -> u8 {
+        if chunk_opts {
+            4
         } else {
             LAYOUT_VERSION_DEFAULT
         }
@@ -6355,14 +6365,16 @@ impl Hdf5Writer {
     ///
     /// The gate `H5D__chunk_set_info` puts in front of the whole
     /// index-selection block (H5Dchunk.c:936): the bound's layout version
-    /// reaches 4, or the chunk requires a version that does. Only inside it
+    /// reaches 4, or the chunk requires a version that does — as one does
+    /// under `chunk_opts`. Only inside it
     /// does the dataspace get to pick between the five; below it the layout
     /// message has no index-type field and the chunks go on the version-1
     /// B-tree. So the format decides before the shape does — a fixed shape
     /// covered by exactly one chunk takes the single-chunk index only on the
     /// near side of this gate.
-    pub(crate) fn uses_v110_chunk_indexing(&self, chunk_bytes: u64) -> bool {
-        self.layout_version_bound() >= 4 || Self::required_chunk_layout_version(chunk_bytes) >= 4
+    pub(crate) fn uses_v110_chunk_indexing(&self, chunk_opts: bool, chunk_bytes: u64) -> bool {
+        self.layout_version_bound() >= 4
+            || Self::required_chunk_layout_version(chunk_opts, chunk_bytes) >= 4
     }
 
     /// Refuse an SWMR session this file's format cannot record.
@@ -6493,7 +6505,7 @@ impl Hdf5Writer {
         // `version_perf`: 4 for the v1.10 indexes as such, 5 when a filter
         // can make a chunk expand past what version 4 can record.
         let preferred = if filtered { 5 } else { 4 };
-        Self::required_chunk_layout_version(chunk_bytes)
+        Self::required_chunk_layout_version(false, chunk_bytes)
             .max(self.layout_version_bound().min(preferred))
             .max(LAYOUT_VERSION_DEFAULT)
     }
@@ -12509,6 +12521,7 @@ impl Hdf5Writer {
                 fill_time: FILL_TIME_IFSET,
                 alloc_time: None,
                 layout_version: 4,
+                dont_filter_partial_bound_chunks: false,
                 times: self.created_object_times(),
             },
         );
@@ -12713,6 +12726,7 @@ impl Hdf5Writer {
                 fill_time: FILL_TIME_IFSET,
                 alloc_time: None,
                 layout_version: 4,
+                dont_filter_partial_bound_chunks: false,
                 times: self.created_object_times(),
             },
         );
@@ -12814,6 +12828,7 @@ impl Hdf5Writer {
                 fill_time: FILL_TIME_IFSET,
                 alloc_time: None,
                 layout_version: 4,
+                dont_filter_partial_bound_chunks: false,
                 times: self.created_object_times(),
             },
         );
@@ -12885,6 +12900,7 @@ impl Hdf5Writer {
                 fill_time: FILL_TIME_IFSET,
                 alloc_time: None,
                 layout_version: 4,
+                dont_filter_partial_bound_chunks: false,
                 times: self.created_object_times(),
             },
         );
@@ -12938,6 +12954,7 @@ impl Hdf5Writer {
                 fill_time: FILL_TIME_IFSET,
                 alloc_time: None,
                 layout_version: 4,
+                dont_filter_partial_bound_chunks: false,
                 times: self.created_object_times(),
             },
         );
@@ -13038,6 +13055,7 @@ impl Hdf5Writer {
                 fill_time: FILL_TIME_IFSET,
                 alloc_time: None,
                 layout_version,
+                dont_filter_partial_bound_chunks: false,
                 times: self.created_object_times(),
                 fixed_array: None,
                 implicit: None,
@@ -15172,6 +15190,7 @@ impl Hdf5Writer {
                 fill_time: FILL_TIME_IFSET,
                 alloc_time: None,
                 layout_version: 4,
+                dont_filter_partial_bound_chunks: false,
                 times: self.created_object_times(),
                 chunked: None,
                 fixed_array: None,
@@ -15292,6 +15311,7 @@ impl Hdf5Writer {
                 fill_time: FILL_TIME_IFSET,
                 alloc_time: None,
                 layout_version: 4,
+                dont_filter_partial_bound_chunks: false,
                 times: self.created_object_times(),
                 chunked: None,
                 fixed_array: None,
@@ -15434,6 +15454,7 @@ impl Hdf5Writer {
                 fill_time: FILL_TIME_IFSET,
                 alloc_time: None,
                 layout_version,
+                dont_filter_partial_bound_chunks: false,
                 times: self.created_object_times(),
                 fixed_array: None,
                 implicit: None,
@@ -16143,6 +16164,21 @@ impl Hdf5Writer {
         Ok(())
     }
 
+    /// `H5Pset_chunk_opts(H5D_CHUNK_DONT_FILTER_PARTIAL_CHUNKS)` for chunked
+    /// dataset `ds_index`, right after its create: the flag, and the layout
+    /// raised to the creation property list's version as
+    /// `H5D__chunk_construct`'s `MAX3` raises it (H5Dchunk.c:1046). The index
+    /// was chosen with that version already ([`uses_v110_chunk_indexing`]).
+    ///
+    /// [`uses_v110_chunk_indexing`]: Self::uses_v110_chunk_indexing
+    pub(crate) fn set_dont_filter_partial_chunks(&self, ds_index: usize) {
+        let ds_ref = self.ds(ds_index);
+        let mut ds = ds_ref.lock();
+        ds.dont_filter_partial_bound_chunks = true;
+        ds.layout_version = ds.layout_version.max(Self::dcpl_layout_version(true));
+        ds.header_dirty = true;
+    }
+
     /// Allocate a `chunk_bytes`-sized buffer pre-filled with dataset
     /// `ds_index`'s fill value (tiled one element wide), or zeros when no
     /// user-defined fill value exists.
@@ -16709,7 +16745,7 @@ impl Hdf5Writer {
             max_dims: m.dataspace.max_dims.clone(),
             chunk_dims,
             element_size: m.datatype.element_size() as u64,
-            skip_partial_edges: m.dont_filter_partial_bound_chunks(),
+            skip_partial_edges: m.dont_filter_partial_bound_chunks,
         })
     }
 
@@ -16988,6 +17024,7 @@ impl Hdf5Writer {
                 fill_time: FILL_TIME_IFSET,
                 alloc_time: None,
                 layout_version,
+                dont_filter_partial_bound_chunks: false,
                 times: self.created_object_times(),
                 chunked: None,
                 btree_v2: None,
@@ -17090,6 +17127,7 @@ impl Hdf5Writer {
                 fill_time: FILL_TIME_IFSET,
                 alloc_time: Some(ALLOC_TIME_EARLY),
                 layout_version,
+                dont_filter_partial_bound_chunks: false,
                 times: self.created_object_times(),
                 chunked: None,
                 btree_v2: None,
@@ -17157,6 +17195,7 @@ impl Hdf5Writer {
                 fill_time: FILL_TIME_IFSET,
                 alloc_time: None,
                 layout_version,
+                dont_filter_partial_bound_chunks: false,
                 times: self.created_object_times(),
                 chunked: None,
                 btree_v2: None,
@@ -17226,6 +17265,7 @@ impl Hdf5Writer {
                 fill_time: FILL_TIME_IFSET,
                 alloc_time: None,
                 layout_version,
+                dont_filter_partial_bound_chunks: false,
                 times: self.created_object_times(),
                 chunked: None,
                 btree_v2: None,
@@ -17312,6 +17352,7 @@ impl Hdf5Writer {
                 // the version-4 gate — a bound whose row is lower does not
                 // push the message down, it only keeps the v1.10 indexes out.
                 layout_version: LAYOUT_VERSION_DEFAULT,
+                dont_filter_partial_bound_chunks: false,
                 times: self.created_object_times(),
                 chunked: None,
                 fixed_array: None,
@@ -17462,6 +17503,7 @@ impl Hdf5Writer {
                 fill_time: FILL_TIME_IFSET,
                 alloc_time: None,
                 layout_version,
+                dont_filter_partial_bound_chunks: false,
                 times: self.created_object_times(),
                 chunked: None,
                 fixed_array: None,
@@ -17575,6 +17617,7 @@ impl Hdf5Writer {
                 fill_time: FILL_TIME_IFSET,
                 alloc_time: None,
                 layout_version,
+                dont_filter_partial_bound_chunks: false,
                 times: self.created_object_times(),
                 fixed_array: None,
                 implicit: None,
@@ -18296,7 +18339,7 @@ impl Hdf5Writer {
         let ds = self.ds(index);
         {
             let m = ds.lock();
-            if m.filter_pipeline.is_none() || !m.dont_filter_partial_bound_chunks() {
+            if m.filter_pipeline.is_none() || !m.dont_filter_partial_bound_chunks {
                 return Ok(());
             }
         }
@@ -24045,11 +24088,19 @@ mod tests {
     #[test]
     fn required_chunk_layout_version_pins_5_past_4_gib() {
         assert_eq!(
-            Hdf5Writer::required_chunk_layout_version(u32::MAX as u64),
+            Hdf5Writer::required_chunk_layout_version(false, u32::MAX as u64),
             LAYOUT_VERSION_DEFAULT
         );
         assert_eq!(
-            Hdf5Writer::required_chunk_layout_version(u32::MAX as u64 + 1),
+            Hdf5Writer::required_chunk_layout_version(false, u32::MAX as u64 + 1),
+            5
+        );
+        assert_eq!(
+            Hdf5Writer::required_chunk_layout_version(true, u32::MAX as u64),
+            4
+        );
+        assert_eq!(
+            Hdf5Writer::required_chunk_layout_version(true, u32::MAX as u64 + 1),
             5
         );
     }
@@ -24070,8 +24121,8 @@ mod tests {
 
         let path = temp_path("uses_v110_default");
         let writer = Hdf5Writer::create(&path).unwrap();
-        assert!(writer.uses_v110_chunk_indexing(small));
-        assert!(writer.uses_v110_chunk_indexing(over_4gib));
+        assert!(writer.uses_v110_chunk_indexing(false, small));
+        assert!(writer.uses_v110_chunk_indexing(false, over_4gib));
         writer.close().unwrap();
         std::fs::remove_file(&path).ok();
 
@@ -24079,11 +24130,11 @@ mod tests {
         let mut writer = Hdf5Writer::create(&path).unwrap();
         writer.set_libver_bound(LibverBound::V18).unwrap();
         assert!(
-            !writer.uses_v110_chunk_indexing(small),
+            !writer.uses_v110_chunk_indexing(false, small),
             "V18's layout row (3) stays below the v1.10 gate for an ordinary chunk"
         );
         assert!(
-            writer.uses_v110_chunk_indexing(over_4gib),
+            writer.uses_v110_chunk_indexing(false, over_4gib),
             "the >4 GiB escape reaches v1.10 indexing despite V18's row"
         );
         writer.close().unwrap();
@@ -24093,12 +24144,16 @@ mod tests {
         let mut writer = Hdf5Writer::create(&path).unwrap();
         writer.set_libver_bound(LibverBound::Earliest).unwrap();
         assert!(
-            !writer.uses_v110_chunk_indexing(small),
+            !writer.uses_v110_chunk_indexing(false, small),
             "Earliest's layout row (1) stays below the v1.10 gate for an ordinary chunk"
         );
         assert!(
-            writer.uses_v110_chunk_indexing(over_4gib),
+            writer.uses_v110_chunk_indexing(false, over_4gib),
             "the >4 GiB escape reaches v1.10 indexing despite Earliest's row"
+        );
+        assert!(
+            writer.uses_v110_chunk_indexing(true, small),
+            "a chunk option's version 4 reaches v1.10 indexing despite Earliest's row"
         );
         writer.close().unwrap();
         std::fs::remove_file(&path).ok();

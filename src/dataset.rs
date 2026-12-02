@@ -48,6 +48,7 @@ pub struct DatasetBuilder<T: H5Type> {
     max_shape: Option<Vec<Option<usize>>>,
     is_compact: bool,
     early_allocation: bool,
+    dont_filter_partial_chunks: bool,
     deflate_level: Option<u32>,
     shuffle: bool,
     custom_pipeline: Option<crate::format::messages::filter::FilterPipeline>,
@@ -111,6 +112,7 @@ impl<T: H5Type> DatasetBuilder<T> {
             max_shape: None,
             is_compact: false,
             early_allocation: false,
+            dont_filter_partial_chunks: false,
             deflate_level: None,
             shuffle: false,
             custom_pipeline: None,
@@ -136,6 +138,7 @@ impl<T: H5Type> DatasetBuilder<T> {
             max_shape: None,
             is_compact: false,
             early_allocation: false,
+            dont_filter_partial_chunks: false,
             deflate_level: None,
             shuffle: false,
             custom_pipeline: None,
@@ -269,6 +272,13 @@ impl<T: H5Type> DatasetBuilder<T> {
     #[must_use]
     pub fn early_allocation(mut self) -> Self {
         self.early_allocation = true;
+        self
+    }
+
+    /// Store partial edge chunks unfiltered (`H5D_CHUNK_DONT_FILTER_PARTIAL_CHUNKS`).
+    #[must_use]
+    pub fn dont_filter_partial_chunks(mut self) -> Self {
+        self.dont_filter_partial_chunks = true;
         self
     }
 
@@ -861,6 +871,15 @@ impl<T: H5Type> DatasetBuilder<T> {
         let wants_filter =
             self.custom_pipeline.is_some() || self.shuffle || self.deflate_level.is_some();
 
+        // `H5Pset_chunk_opts` refuses a layout that is not chunked
+        // (H5Pdcpl.c:2635); a filter is what makes this builder chunk a
+        // dataset whose chunk dimensions are not named.
+        if self.dont_filter_partial_chunks && self.chunk_dims.is_none() && !wants_filter {
+            return Err(Hdf5Error::InvalidState(
+                "dont_filter_partial_chunks needs a chunked layout: name chunk dimensions".into(),
+            ));
+        }
+
         // External storage *is* contiguous storage: the layout message says
         // contiguous with an undefined address, and the External File List
         // beside it says where the bytes really are. Every other storage class
@@ -1121,7 +1140,9 @@ impl<T: H5Type> DatasetBuilder<T> {
             let chunk_bytes =
                 crate::io::writer::byte_len(&chunk_u64, element_size as u64, "chunk")?;
             let v110_indexing = match &*borrow_inner(&self.file_inner) {
-                H5FileInner::Writer(writer) => writer.uses_v110_chunk_indexing(chunk_bytes),
+                H5FileInner::Writer(writer) => {
+                    writer.uses_v110_chunk_indexing(self.dont_filter_partial_chunks, chunk_bytes)
+                }
                 // Neither can create a dataset at all; the creator below
                 // reports which of the two it is.
                 _ => true,
@@ -1261,6 +1282,9 @@ impl<T: H5Type> DatasetBuilder<T> {
                                 &full_name, datatype, &dims_u64, &max_u64, &chunk_u64,
                             )?
                         };
+                        if self.dont_filter_partial_chunks {
+                            writer.set_dont_filter_partial_chunks(idx);
+                        }
                         // Set before the fill value: NEVER must be in place
                         // before that call decides whether to eager-tile it.
                         if let Some(time) = self.fill_time {
