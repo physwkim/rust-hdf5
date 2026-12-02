@@ -306,7 +306,9 @@ fn read_header_chain(
         let mut visited = std::collections::HashSet::new();
         let mut blocks_read = 0usize;
 
-        while let Some((cont_addr, cont_len)) = pending.pop() {
+        let mut next = 0;
+        while let Some(&(cont_addr, cont_len)) = pending.get(next) {
+            next += 1;
             if !visited.insert(cont_addr) {
                 continue; // already followed — guard against cycles
             }
