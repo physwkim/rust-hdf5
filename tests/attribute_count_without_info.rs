@@ -22,7 +22,7 @@ fn a_v2_header_without_attribute_info_counts_no_attributes() {
     assert_eq!(t.header_attr_count().unwrap(), 0);
     assert_eq!(t.attr_names().unwrap(), ["w"]);
 
-    // Read-write, the dataset and the type keep their headers as they are.
+    // Read-write, each keeps its header as it is.
     let path = std::env::temp_dir().join(format!(
         "rust_hdf5_attribute_count_without_info_{}.h5",
         std::process::id()
@@ -30,6 +30,9 @@ fn a_v2_header_without_attribute_info_counts_no_attributes() {
     std::fs::copy(&fixture, &path).unwrap();
     let f = H5File::open_rw(&path).unwrap();
     assert_eq!(f.dataset("d").unwrap().header_attr_count().unwrap(), 0);
+    let g = f.root_group().group("g").unwrap();
+    assert_eq!(g.header_attr_count().unwrap(), 0);
+    assert_eq!(g.attr_names().unwrap(), ["z"]);
     assert_eq!(
         f.named_datatype("t").unwrap().header_attr_count().unwrap(),
         0

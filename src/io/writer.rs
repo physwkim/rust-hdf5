@@ -20123,16 +20123,20 @@ impl Hdf5Writer {
     fn place_live_object(&self, reader: &mut Hdf5Reader, object: LiveObject<'_>) -> IoResult<()> {
         match object {
             LiveObject::File => {}
-            LiveObject::Group("/") => reader.place_root(
-                self.live_object_attributes(AttrScope::Root)?,
-                self.live_link_storage(LinkScope::Root, self.root_track_order.links),
-            ),
+            LiveObject::Group("/") => {
+                let attributes = self.live_group_attributes(reader, LinkScope::Root)?;
+                reader.place_root(
+                    attributes,
+                    self.live_link_storage(LinkScope::Root, self.root_track_order.links),
+                );
+            }
             LiveObject::Group(path) => {
                 let gi = self.group_index(path)?;
                 let links = self.grp(gi).lock().track_order.links;
+                let attributes = self.live_group_attributes(reader, LinkScope::Group(gi))?;
                 reader.place_group(
                     path.trim_start_matches('/').to_string(),
-                    self.live_object_attributes(AttrScope::Group(gi))?,
+                    attributes,
                     self.live_link_storage(LinkScope::Group(gi), links),
                 );
             }
@@ -20205,6 +20209,30 @@ impl Hdf5Writer {
             group_aliases: links.group_aliases.clone(),
             links: links.links.clone(),
         }
+    }
+
+    /// The attributes of the group `scope` names as a read sees them: from
+    /// its header on disk while close leaves that in place, as
+    /// [`live_dataset_messages`](Self::live_dataset_messages) reads a kept
+    /// dataset's, else as close will write them.
+    fn live_group_attributes(
+        &self,
+        reader: &Hdf5Reader,
+        scope: LinkScope,
+    ) -> IoResult<ObjectAttributes> {
+        let addr = self.scope_header_addr(scope);
+        if !self.rebuilds_shared_messages() && self.header_clean(addr) {
+            let (view, meta) = reader.live_parts();
+            let (header, format) =
+                crate::io::object_header_io::read_object_header_full(view, meta, addr)?;
+            return Ok(crate::io::reader::collect_object_attributes(
+                view, meta, &header, format, addr,
+            ));
+        }
+        self.live_object_attributes(match scope {
+            LinkScope::Root => AttrScope::Root,
+            LinkScope::Group(gi) => AttrScope::Group(gi),
+        })
     }
 
     /// What close will write for `scope`'s attributes, decided by the same
