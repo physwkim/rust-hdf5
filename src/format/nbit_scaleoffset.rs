@@ -2085,9 +2085,36 @@ pub(crate) fn native_float(dt: &DatatypeMessage) -> Option<IeeeFormat> {
     (native_float_type(format) == *dt).then_some(format)
 }
 
-/// The element size of two floats that differ in byte order alone, as
-/// `H5T__conv_order` requires of them (H5Tconv.c:300-347 at eeba6ab8).
+/// The element size of two integers or two floats that `H5T__conv_order`
+/// converts by reversing their bytes (H5Tconv.c:300-347 at eeba6ab8): of one
+/// size, at bit offset 0 and in opposite byte orders, floats alike in every
+/// other field. Integers may differ in sign and precision, which the swap
+/// ignores.
 pub(crate) fn byte_swapped(from: &DatatypeMessage, to: &DatatypeMessage) -> Option<usize> {
+    let opposite = |a, b| {
+        matches!(
+            (a, b),
+            (ByteOrder::LittleEndian, ByteOrder::BigEndian)
+                | (ByteOrder::BigEndian, ByteOrder::LittleEndian)
+        )
+    };
+    if let (
+        &DatatypeMessage::FixedPoint {
+            size,
+            byte_order: a,
+            bit_offset: 0,
+            ..
+        },
+        &DatatypeMessage::FixedPoint {
+            size: to_size,
+            byte_order: b,
+            bit_offset: 0,
+            ..
+        },
+    ) = (from, to)
+    {
+        return (size == to_size && opposite(a, b)).then_some(size as usize);
+    }
     let layout = |dt: &DatatypeMessage| match *dt {
         DatatypeMessage::FloatingPoint {
             size,
@@ -2119,12 +2146,7 @@ pub(crate) fn byte_swapped(from: &DatatypeMessage, to: &DatatypeMessage) -> Opti
         _ => None,
     };
     let ((a, from), (b, to)) = (layout(from)?, layout(to)?);
-    let opposite = matches!(
-        (a, b),
-        (ByteOrder::LittleEndian, ByteOrder::BigEndian)
-            | (ByteOrder::BigEndian, ByteOrder::LittleEndian)
-    );
-    (opposite && from == to).then_some(from.0 as usize)
+    (opposite(a, b) && from == to).then_some(from.0 as usize)
 }
 
 /// The layout `H5T__conv_f_f` converts the float `dt` by.
@@ -2213,8 +2235,11 @@ impl Conversion {
     /// two are the same datatype. Only the class pairs libhdf5 registers a
     /// conversion for (H5T.c:1137-1150) convert: an integer, an enum or a
     /// float to an integer or a float, a bit field to a bit field. An enum
-    /// converts to another enum by member name (`H5T__conv_enum`), which is
-    /// not implemented.
+    /// takes its base's path (`H5T__conv_enum_numeric`), and converts to
+    /// another enum by member name (`H5T__conv_enum`), which is not
+    /// implemented. Two integers in opposite byte orders swap
+    /// ([`byte_swapped`]), as `H5T__conv_order`, registered after
+    /// `H5T__conv_i_i` and so tried first (H5T.c:1459, 1470-1471), does.
     pub(crate) fn between(
         from: &DatatypeMessage,
         to: &DatatypeMessage,
@@ -2224,19 +2249,26 @@ impl Conversion {
             return Ok(None);
         }
         match (from, to) {
+            (Enum { base, .. }, FixedPoint { .. } | FloatingPoint { .. }) => {
+                return Self::between(base, to);
+            }
             (FloatingPoint { .. }, FloatingPoint { .. }) => {
                 return Self::floats(from, to).map(Some);
             }
-            (FixedPoint { .. } | Enum { .. }, FloatingPoint { .. })
+            (FixedPoint { .. }, FloatingPoint { .. })
             | (FloatingPoint { .. }, FixedPoint { .. }) => {
                 return Self::int_float(from, to).map(Some);
+            }
+            (FixedPoint { .. }, FixedPoint { .. }) => {
+                if let Some(size) = byte_swapped(from, to) {
+                    return Ok(Some(Self::Swap(size)));
+                }
             }
             _ => {}
         }
         let paired = matches!(
             (from, to),
-            (FixedPoint { .. } | Enum { .. }, FixedPoint { .. })
-                | (BitField { .. }, BitField { .. })
+            (FixedPoint { .. }, FixedPoint { .. }) | (BitField { .. }, BitField { .. })
         );
         let element = |dt: &DatatypeMessage| {
             Element::of(dt)?.filter(|_| paired).ok_or_else(|| {
@@ -2272,10 +2304,9 @@ impl Conversion {
         })
     }
 
-    /// The path `H5T_path_find` takes between an integer, or an enum through
-    /// its base (`H5T__conv_enum_numeric`), and a float: the hard function
-    /// between a native one and a native float other than binary16, and
-    /// `H5T__conv_i_f` or `H5T__conv_f_i` between any other pair
+    /// The path `H5T_path_find` takes between an integer and a float: the
+    /// hard function between a native one and a native float other than
+    /// binary16, and `H5T__conv_i_f` or `H5T__conv_f_i` between any other pair
     /// (H5T.c:1460-1464 at eeba6ab8).
     fn int_float(from: &DatatypeMessage, to: &DatatypeMessage) -> FormatResult<Self> {
         let int = |dt: &DatatypeMessage| {
