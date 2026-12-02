@@ -285,7 +285,8 @@ impl FilterPipeline {
     /// parameters it derives from these after the ones its `H5Pset_*` call
     /// took. Only the first filter of an id changes, as `H5Z_modify`
     /// changes only that one (H5Z.c:1136). Running it again gives the same
-    /// pipeline.
+    /// pipeline. The callbacks see `datatype` as `H5D__init_type` located it
+    /// first (H5Dint.c:584).
     pub(crate) fn set_local(
         &mut self,
         datatype: &crate::format::messages::datatype::DatatypeMessage,
@@ -293,6 +294,7 @@ impl FilterPipeline {
         fill: &crate::format::messages::fill_value::Fill,
     ) -> FormatResult<()> {
         use crate::format::nbit_scaleoffset::{nbit_set_local, scaleoffset_set_local};
+        let datatype = &*datatype.located();
         let npoints = || {
             let n = chunk_dims.iter().product::<u64>();
             u32::try_from(n).map_err(|_| {

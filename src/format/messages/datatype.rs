@@ -1585,6 +1585,43 @@ impl DatatypeMessage {
         }
     }
 
+    /// This type as `H5T_set_loc` leaves it for the file (H5T.c:6905-7016 at
+    /// eeba6ab8): each compound that holds a relocatable type, at any depth,
+    /// has its members sorted by offset (`H5T__sort_value`, H5T.c:6948-6949);
+    /// any other compound keeps its member order.
+    pub(crate) fn located(&self) -> std::borrow::Cow<'_, Self> {
+        use std::borrow::Cow;
+        if !self.is_relocatable() {
+            return Cow::Borrowed(self);
+        }
+        let located = |base: &Self| Box::new(base.located().into_owned());
+        Cow::Owned(match self {
+            Self::Compound { size, members } => {
+                let mut members: Vec<CompoundMember> = members
+                    .iter()
+                    .map(|m| CompoundMember {
+                        name: m.name.clone(),
+                        offset: m.offset,
+                        datatype: m.datatype.located().into_owned(),
+                    })
+                    .collect();
+                members.sort_by_key(|m| m.offset);
+                Self::Compound {
+                    size: *size,
+                    members,
+                }
+            }
+            Self::Array { dims, base } => Self::Array {
+                dims: dims.clone(),
+                base: located(base),
+            },
+            Self::VarLenSequence { base } => Self::VarLenSequence {
+                base: located(base),
+            },
+            _ => return Cow::Borrowed(self),
+        })
+    }
+
     /// Whether a variable-length type, string or sequence, lies anywhere in
     /// the tree: `H5T_detect_class(type, H5T_VLEN, false)` (H5T.c:2927-2987
     /// at eeba6ab8).
@@ -3900,5 +3937,63 @@ mod tests {
                 msg.message_version(LibverBound::Earliest)
             );
         }
+    }
+
+    /// `H5T_set_loc` sorts a compound holding a relocatable type wherever it
+    /// sits — under an array or a sequence too — and leaves the rest.
+    #[test]
+    fn located_sorts_only_compounds_holding_a_relocatable_type() {
+        let member = |name: &str, offset, datatype| CompoundMember {
+            name: name.into(),
+            offset,
+            datatype,
+        };
+        let order = |dt: &DatatypeMessage| match dt {
+            DatatypeMessage::Compound { members, .. } => {
+                members.iter().map(|m| m.name.clone()).collect::<Vec<_>>()
+            }
+            other => panic!("{other} is not a compound"),
+        };
+        let with_vlen = DatatypeMessage::compound(
+            24,
+            vec![
+                member("v", 8, DatatypeMessage::vlen_bytes()),
+                member("a", 0, DatatypeMessage::i32_type()),
+            ],
+        );
+        let plain = DatatypeMessage::compound(
+            8,
+            vec![
+                member("b", 4, DatatypeMessage::i32_type()),
+                member("a", 0, DatatypeMessage::i32_type()),
+            ],
+        );
+        assert_eq!(order(&with_vlen.located()), ["a", "v"]);
+        assert!(matches!(plain.located(), std::borrow::Cow::Borrowed(_)));
+        let array = DatatypeMessage::array(vec![2], with_vlen.clone());
+        let DatatypeMessage::Array { base, .. } = array.located().into_owned() else {
+            unreachable!()
+        };
+        assert_eq!(order(&base), ["a", "v"]);
+        let sequence = DatatypeMessage::VarLenSequence {
+            base: Box::new(with_vlen),
+        };
+        let DatatypeMessage::VarLenSequence { base } = sequence.located().into_owned() else {
+            unreachable!()
+        };
+        assert_eq!(order(&base), ["a", "v"]);
+        let outer = DatatypeMessage::compound(
+            32,
+            vec![
+                member("p", 8, plain.clone()),
+                member("w", 0, DatatypeMessage::vlen_string_utf8()),
+            ],
+        );
+        let located = outer.located();
+        assert_eq!(order(&located), ["w", "p"]);
+        let DatatypeMessage::Compound { members, .. } = &*located else {
+            unreachable!()
+        };
+        assert_eq!(order(&members[1].datatype), ["b", "a"]);
     }
 }

@@ -745,7 +745,9 @@ fn nbit_parms_array(
 }
 
 /// `H5Z__set_parms_compound` (H5Znbit.c:608-739): a variable-length member
-/// is sized by the distance to the next member's offset, or to the end.
+/// is sized by the distance to the next member's offset, or to the end —
+/// the next by offset, since a compound holding one is
+/// [`located`](DatatypeMessage::located).
 fn nbit_parms_compound(
     dt: &DatatypeMessage,
     cd: &mut Vec<u32>,
