@@ -1708,6 +1708,7 @@ fn postdecompress_float<T: SoFloat, const N: usize>(
 //  Datatype conversion (H5T_convert equivalent)
 // ===========================================================================
 
+use crate::format::float_conv::{self, FloatFields};
 use crate::format::messages::datatype::{BitPad, ByteOrder, DatatypeMessage, IeeeFormat};
 
 /// The bit layout of an integer-valued atomic datatype: a fixed-point
@@ -1878,7 +1879,7 @@ impl IntLayout {
 
 /// How a numeric datatype lays out an element's value.
 #[derive(Clone, Copy)]
-enum Element {
+pub(crate) enum Element {
     /// A fixed-point integer, or an enum over one.
     Int(IntLayout),
     /// A bit field.
@@ -2012,12 +2013,44 @@ impl Element {
 
 fn non_ieee_float() -> FormatError {
     FormatError::InvalidData(
-        "datatype conversion: non-standard floating-point bit layout cannot be converted".into(),
+        "datatype conversion: a float wider than 8 bytes, or a VAX one of other than 4 or 8, \
+         cannot be converted"
+            .into(),
     )
 }
 
+/// `dt`'s layout when it is a float no Rust float has, `None` for any other
+/// datatype.
+fn soft_float(dt: &DatatypeMessage) -> FormatResult<Option<(FloatFields, ByteOrder)>> {
+    let DatatypeMessage::FloatingPoint {
+        size, byte_order, ..
+    } = *dt
+    else {
+        return Ok(None);
+    };
+    if dt.ieee_format().is_some() {
+        return Ok(None);
+    }
+    match FloatFields::of(dt) {
+        Some(fields) if byte_order != ByteOrder::Vax || matches!(size, 4 | 8) => {
+            Ok(Some((fields, byte_order)))
+        }
+        _ => Err(non_ieee_float()),
+    }
+}
+
+/// libhdf5's refusal of a normalized `H5T_NORM_MSBSET` value
+/// (H5Tconv_float.c:376-378 at eeba6ab8).
+fn msb_set(index: usize) -> FormatError {
+    FormatError::UnsupportedFeature(format!(
+        "datatype conversion: element {index}: a float whose mantissa sets its leading bit \
+         (H5T_NORM_MSBSET) converts only zeros, subnormals, infinities and NaNs, as libhdf5 \
+         does: normalization method not implemented yet"
+    ))
+}
+
 /// libhdf5's `H5T_convert` of numeric elements from one datatype's stored
-/// image to another's, one element at a time through its value.
+/// image to another's, one element at a time.
 ///
 /// It runs at two points. A read turns the stored image of a dataset's
 /// datatype into the values of it ([`unpack`](Self::unpack), the
@@ -2025,9 +2058,15 @@ fn non_ieee_float() -> FormatError {
 /// stored image into one of its own datatype ([`between`](Self::between))
 /// before the read unpacks it.
 #[derive(Clone, Copy)]
-pub(crate) struct Conversion {
-    from: Element,
-    to: Element,
+pub(crate) enum Conversion {
+    /// Through each element's value.
+    Value { from: Element, to: Element },
+    /// A float to a float, one of them in a layout no Rust float has, bit by
+    /// bit as `H5T__conv_f_f` converts it.
+    Float {
+        from: (FloatFields, ByteOrder),
+        to: (FloatFields, ByteOrder),
+    },
 }
 
 impl Conversion {
@@ -2040,7 +2079,7 @@ impl Conversion {
         match dt {
             DatatypeMessage::FloatingPoint { .. } => Ok(None),
             _ if IntLayout::of(dt).is_some_and(|layout| !layout.is_whole()) => Ok(Element::of(dt)?
-                .map(|from| Self {
+                .map(|from| Self::Value {
                     from,
                     to: from.whole(),
                 })),
@@ -2053,7 +2092,10 @@ impl Conversion {
     /// conversion for (H5T.c:1137-1150) convert: an integer, an enum or a
     /// float to an integer or a float, a bit field to a bit field. An enum
     /// converts to another enum by member name (`H5T__conv_enum`), which is
-    /// not implemented, and binary16 has no encoder here.
+    /// not implemented, and binary16 has no encoder here. A float in a layout
+    /// no Rust float has converts only to and from another float, which is
+    /// what `read_numeric_as` reads it as; libhdf5 also converts one to and
+    /// from an integer (`H5T__conv_f_i`, `H5T__conv_i_f`).
     pub(crate) fn between(
         from: &DatatypeMessage,
         to: &DatatypeMessage,
@@ -2061,6 +2103,22 @@ impl Conversion {
         use DatatypeMessage::{BitField, Enum, FixedPoint, FloatingPoint};
         if from == to {
             return Ok(None);
+        }
+        let (soft_from, soft_to) = (soft_float(from)?, soft_float(to)?);
+        if soft_from.is_some() || soft_to.is_some() {
+            let layout = |dt: &DatatypeMessage, soft: Option<_>| match *dt {
+                FloatingPoint { byte_order, .. } => {
+                    soft.or_else(|| FloatFields::of(dt).map(|fields| (fields, byte_order)))
+                }
+                _ => None,
+            };
+            return match (layout(from, soft_from), layout(to, soft_to)) {
+                (Some(from), Some(to)) => Ok(Some(Self::Float { from, to })),
+                _ => Err(FormatError::UnsupportedFeature(format!(
+                    "datatype conversion: from '{from}' to '{to}': a float in a layout no \
+                     Rust float has converts only to and from another float"
+                ))),
+            };
         }
         let paired = matches!(
             (from, to),
@@ -2076,15 +2134,34 @@ impl Conversion {
                 ))
             })
         };
-        Ok(Some(Self {
+        Ok(Some(Self::Value {
             from: element(from)?,
             to: element(to)?,
         }))
     }
 
+    fn sizes(self) -> (usize, usize) {
+        match self {
+            Self::Value { from, to } => (from.size(), to.size()),
+            Self::Float { from, to } => (from.0.size as usize, to.0.size as usize),
+        }
+    }
+
+    /// The bits of the float element `e` converted, for a [`Float`](Self::Float)
+    /// conversion.
+    fn float_bits(
+        index: usize,
+        e: &[u8],
+        (from, from_order): (FloatFields, ByteOrder),
+        to: &FloatFields,
+    ) -> FormatResult<u64> {
+        float_conv::convert(float_conv::load(e, from_order), &from, to)
+            .ok_or_else(|| msb_set(index))
+    }
+
     /// Convert the elements of `src` into `dst`, which holds as many.
     pub(crate) fn apply(self, src: &[u8], dst: &mut [u8]) -> FormatResult<()> {
-        let (n, m) = (self.from.size(), self.to.size());
+        let (n, m) = self.sizes();
         if !src.len().is_multiple_of(n) || dst.len() != src.len() / n * m {
             return Err(FormatError::InvalidData(format!(
                 "datatype conversion: {} bytes of {n}-byte elements do not fill {} bytes \
@@ -2093,8 +2170,14 @@ impl Conversion {
                 dst.len()
             )));
         }
-        for (s, d) in src.chunks_exact(n).zip(dst.chunks_exact_mut(m)) {
-            self.to.encode(self.from.decode(s), d);
+        let pairs = src.chunks_exact(n).zip(dst.chunks_exact_mut(m));
+        for (index, (s, d)) in pairs.enumerate() {
+            match self {
+                Self::Value { from, to } => to.encode(from.decode(s), d),
+                Self::Float { from, to } => {
+                    float_conv::store(Self::float_bits(index, s, from, &to.0)?, to.1, d)
+                }
+            }
         }
         Ok(())
     }
@@ -2102,16 +2185,22 @@ impl Conversion {
     /// [`apply`](Self::apply) with `buffer` as both, for a conversion
     /// between elements of one size.
     fn apply_in_place(self, buffer: &mut [u8]) -> FormatResult<()> {
-        let n = self.from.size();
-        if self.to.size() != n || !buffer.len().is_multiple_of(n) {
+        let (n, m) = self.sizes();
+        if m != n || !buffer.len().is_multiple_of(n) {
             return Err(FormatError::InvalidData(format!(
                 "datatype conversion: buffer length {} not a multiple of \
                  element size {n}",
                 buffer.len()
             )));
         }
-        for e in buffer.chunks_exact_mut(n) {
-            self.to.encode(self.from.decode(e), e);
+        for (index, e) in buffer.chunks_exact_mut(n).enumerate() {
+            match self {
+                Self::Value { from, to } => to.encode(from.decode(e), e),
+                Self::Float { from, to } => {
+                    let bits = Self::float_bits(index, e, from, &to.0)?;
+                    float_conv::store(bits, to.1, e);
+                }
+            }
         }
         Ok(())
     }
