@@ -1,8 +1,11 @@
-//! A floating-point value from one bit layout to another, as libhdf5's soft
-//! conversion `H5T__conv_f_f_loop` does it (H5Tconv_float.c:113-662 at
-//! eeba6ab8), for the layouts no Rust float shares.
+//! A floating-point value from one bit layout to another, or to and from an
+//! integer, as libhdf5's soft conversions `H5T__conv_f_f_loop`,
+//! `H5T__conv_f_i_loop` and `H5T__conv_i_f_loop` do it (H5Tconv_float.c,
+//! H5Tconv_integer.c at eeba6ab8), for the pairs libhdf5 has no hard
+//! conversion for.
 
 use crate::format::messages::datatype::{BitPad, ByteOrder, DatatypeMessage, FloatNormalization};
+use crate::format::nbit_scaleoffset::IntLayout;
 
 /// A floating-point layout of at most 64 bits, its fields numbered from the
 /// least significant bit of the element's bytes taken little-endian.
@@ -157,6 +160,71 @@ fn inc(v: &mut u64, pos: u32, len: u32) -> bool {
     next == 0
 }
 
+/// `H5T__bit_shift` of the `len` low bits of `v`: toward the most
+/// significant bit by `by`, or the other way when it is negative.
+fn shift(v: u64, by: i64, len: u32) -> u64 {
+    let kept = v & mask(len);
+    let moved = match u32::try_from(by.unsigned_abs()) {
+        Ok(n) if n < len && by >= 0 => (kept << n) & mask(len),
+        Ok(n) if n < len => kept >> n,
+        _ => 0,
+    };
+    moved | (v & !mask(len))
+}
+
+/// The bit number of the most significant set bit of the `len` low bits of
+/// `v`, as `H5T__bit_find` looks for it.
+fn msb(v: u64, len: u32) -> Option<u32> {
+    (v & mask(len)).checked_ilog2()
+}
+
+/// The bits outside the `precision` bits at `offset` of a `size`-byte
+/// element set to its padding (H5Tconv_float.c:572-584, 1319-1330 at
+/// eeba6ab8).
+fn pad(d: &mut u64, size: u32, offset: u32, precision: u32, lsb: BitPad, msb: BitPad) {
+    let fill = |pad: BitPad| match pad {
+        BitPad::Zero => 0,
+        BitPad::One => u64::MAX,
+    };
+    if offset > 0 {
+        set(d, 0, offset, fill(lsb));
+    }
+    let top = offset + precision;
+    if top < size * 8 {
+        set(d, top, size * 8 - top, fill(msb));
+    }
+}
+
+/// What `H5T__conv_float_find_special` (H5Tconv_float.c:679-718 at eeba6ab8)
+/// finds `bits` of layout `src` to be, `None` for a value no special one: an
+/// all-ones exponent is an infinity or a NaN whatever the layout.
+fn special(bits: u64, src: &FloatFields) -> Option<Special> {
+    let mantissa = get(bits, src.mpos, src.msize);
+    let exponent = get(bits, src.epos, src.esize);
+    let exponent_ones = exponent == mask(src.esize);
+    if mantissa == 0 {
+        if exponent == 0 {
+            Some(Special::Zero)
+        } else {
+            exponent_ones.then_some(Special::Infinity)
+        }
+    } else if exponent_ones
+        && src.norm == FloatNormalization::None
+        && get(bits, src.mpos, src.msize - 1) == 0
+    {
+        Some(Special::Infinity)
+    } else {
+        exponent_ones.then_some(Special::Nan)
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Special {
+    Zero,
+    Infinity,
+    Nan,
+}
+
 /// `bits` of layout `src` as layout `dst`, as `H5T__conv_f_f_loop` converts
 /// one element with no exception callback: zeros keep their sign, an all-ones
 /// exponent is an infinity or a NaN whatever the layout, a value too large
@@ -170,18 +238,14 @@ fn inc(v: &mut u64, pos: u32, len: u32) -> bool {
 /// An `MsbSet` destination is written as an `Implied` one, as libhdf5 does.
 pub(crate) fn convert(bits: u64, src: &FloatFields, dst: &FloatFields) -> Option<u64> {
     let mut d = fields(bits, src, dst)?;
-    // H5Tconv_float.c:573-594.
-    let fill = |pad: BitPad| match pad {
-        BitPad::Zero => 0,
-        BitPad::One => u64::MAX,
-    };
-    if dst.offset > 0 {
-        set(&mut d, 0, dst.offset, fill(dst.lsb_pad));
-    }
-    let top = dst.offset + dst.precision;
-    if top < dst.size * 8 {
-        set(&mut d, top, dst.size * 8 - top, fill(dst.msb_pad));
-    }
+    pad(
+        &mut d,
+        dst.size,
+        dst.offset,
+        dst.precision,
+        dst.lsb_pad,
+        dst.msb_pad,
+    );
     Some(d)
 }
 
@@ -192,36 +256,29 @@ fn fields(bits: u64, src: &FloatFields, dst: &FloatFields) -> Option<u64> {
     let expo_max = (1i64 << dst.esize) - 1;
     let sign = get(s, src.sign, 1);
     let mantissa = get(s, src.mpos, src.msize);
-    let exponent = get(s, src.epos, src.esize);
-    let exponent_ones = exponent == mask(src.esize);
     let src_none = src.norm == FloatNormalization::None;
     let dst_none = dst.norm == FloatNormalization::None;
 
-    // H5T__conv_float_find_special (H5Tconv_float.c:679-718), then the
-    // special values (:284-325).
+    // The special values (H5Tconv_float.c:284-325).
     set(&mut d, dst.sign, 1, sign);
-    let infinity = if mantissa == 0 {
-        if exponent == 0 {
+    match special(s, src) {
+        Some(Special::Zero) => return Some(d),
+        Some(Special::Infinity) => {
+            set(&mut d, dst.epos, dst.esize, u64::MAX);
+            if dst_none {
+                set(&mut d, dst.mpos + dst.msize - 1, 1, 1);
+            }
             return Some(d);
         }
-        exponent_ones
-    } else {
-        exponent_ones && src_none && get(s, src.mpos, src.msize - 1) == 0
-    };
-    if infinity {
-        set(&mut d, dst.epos, dst.esize, u64::MAX);
-        if dst_none {
-            set(&mut d, dst.mpos + dst.msize - 1, 1, 1);
+        Some(Special::Nan) => {
+            set(&mut d, dst.epos, dst.esize, u64::MAX);
+            set(&mut d, dst.mpos, dst.msize, u64::MAX);
+            return Some(d);
         }
-        return Some(d);
-    }
-    if exponent_ones {
-        set(&mut d, dst.epos, dst.esize, u64::MAX);
-        set(&mut d, dst.mpos, dst.msize, u64::MAX);
-        return Some(d);
+        None => {}
     }
 
-    let mut expo = exponent as i64;
+    let mut expo = get(s, src.epos, src.esize) as i64;
     let mut denormalized = expo == 0;
     let mut implied = 1u64;
     let mpos = src.mpos;
@@ -318,6 +375,161 @@ fn fields(bits: u64, src: &FloatFields, dst: &FloatFields) -> Option<u64> {
         }
     }
     set(&mut d, dst.epos, dst.esize, expo as u64);
+    Some(d)
+}
+
+/// The element bits of the integer `dst` that `H5T__conv_f_i_loop` makes of
+/// `bits` of layout `src` with no exception callback (H5Tconv_float.c:804-1352
+/// at eeba6ab8): truncated toward zero, a value past either end of `dst` or
+/// an infinity its end, a NaN zero. libhdf5's slips are kept: a negative
+/// value of magnitude below one half, a subnormal included, becomes the
+/// least value of a signed `dst` (:1193, 1248), and negative infinity sets
+/// bit `precision - 1` of the element, not of the value (:1009).
+///
+/// `None` as for [`convert`], for a normalized value of an `MsbSet` source.
+pub(crate) fn to_int(bits: u64, src: &FloatFields, dst: &IntLayout) -> Option<u64> {
+    let (offset, prec) = (dst.offset as u32, dst.precision as u32);
+    let mut d = 0u64;
+    let negative = get(bits, src.sign, 1) == 1;
+    match (special(bits, src), negative) {
+        (Some(Special::Zero | Special::Nan), _) => {}
+        (Some(Special::Infinity), false) => {
+            set(&mut d, offset, prec - u32::from(dst.signed), u64::MAX);
+        }
+        (Some(Special::Infinity), true) => {
+            if dst.signed {
+                set(&mut d, prec - 1, 1, 1);
+            }
+        }
+        (None, _) => truncate(bits, src, dst, negative, &mut d)?,
+    }
+    pad(
+        &mut d,
+        dst.size as u32,
+        offset,
+        prec,
+        dst.lsb_pad,
+        dst.msb_pad,
+    );
+    Some(d)
+}
+
+/// [`to_int`] of a value no special one, into `d`'s significant bits.
+fn truncate(
+    bits: u64,
+    src: &FloatFields,
+    dst: &IntLayout,
+    negative: bool,
+    d: &mut u64,
+) -> Option<()> {
+    let (offset, prec) = (dst.offset as u32, dst.precision as u32);
+    let mut expo = get(bits, src.epos, src.esize) as i64;
+    if expo == 0 || src.norm == FloatNormalization::None {
+        expo -= src.ebias as i64 - 1;
+    } else if src.norm == FloatNormalization::Implied {
+        expo -= src.ebias as i64;
+    } else {
+        return None;
+    }
+    // The working buffer holds the wider of the source and the destination
+    // precision (H5Tconv_float.c:871-874); the implied bit is set even of a
+    // subnormal (:1057-1058).
+    let width = if prec / 8 > src.size {
+        prec.div_ceil(8) * 8
+    } else {
+        src.size * 8
+    };
+    let mut buf = get(bits, src.mpos, src.msize);
+    if src.norm == FloatNormalization::Implied {
+        set(&mut buf, src.msize, 1, 1);
+    }
+    let Some(msb_pos) = msb(buf, src.precision) else {
+        return Some(());
+    };
+    let by = expo - i64::from(src.msize);
+    buf = shift(buf, by, width);
+    let new_msb = i64::from(msb_pos) + by;
+    if new_msb == -1 {
+        return Some(());
+    }
+    let sign_bit = u32::from(dst.signed);
+    match (dst.signed, negative) {
+        (false, true) => {}
+        (_, false) if new_msb >= i64::from(prec - sign_bit) => {
+            set(d, offset, prec - sign_bit, u64::MAX);
+        }
+        (_, false) if new_msb >= 0 => set(d, offset, new_msb as u32 + 1, buf),
+        (_, false) => {}
+        (true, true) => {
+            if (0..i64::from(prec) - 1).contains(&new_msb) {
+                set(d, offset, prec - 1, buf.wrapping_neg());
+            }
+            set(d, offset + prec - 1, 1, 1);
+        }
+    }
+    Some(())
+}
+
+/// The bits of `dst` that `H5T__conv_i_f_loop` makes of the integer element
+/// bits `bits` of layout `src` with no exception callback
+/// (H5Tconv_integer.c:531-916 at eeba6ab8): rounded to nearest even; a value
+/// whose biased exponent passes the all-ones one becomes an infinity, but one
+/// that reaches it exactly keeps its mantissa, a NaN when that is nonzero
+/// (:800-813).
+///
+/// `None` for a nonzero value into an `MsbSet` float, which libhdf5 does not
+/// convert, failing with "normalization method not implemented yet"
+/// (:712).
+pub(crate) fn from_int(bits: u64, src: &IntLayout, dst: &FloatFields) -> Option<u64> {
+    let prec = src.precision as u32;
+    let width = prec.max(dst.msize).div_ceil(8) * 8;
+    let mut d = 0u64;
+    let mut buf = get(bits, src.offset as u32, prec);
+    if src.signed && get(buf, prec - 1, 1) == 1 {
+        // The magnitude: the least value negates to itself
+        // (H5Tconv_integer.c:661-689).
+        buf = buf.wrapping_neg() & mask(prec);
+        set(&mut d, dst.sign, 1, 1);
+    }
+    if let Some(mut first) = msb(buf, prec) {
+        let mut expo = u64::from(first) + dst.ebias;
+        match dst.norm {
+            FloatNormalization::Implied => set(&mut buf, first, 1, 0),
+            FloatNormalization::None => first += 1,
+            FloatNormalization::MsbSet => return None,
+        }
+        if first > dst.msize {
+            let drop = first - dst.msize;
+            let round = get(buf, drop - 1, 1) == 1
+                && (get(buf, 0, drop - 1) != 0 || get(buf, drop, 1) == 1);
+            buf = shift(buf, -i64::from(drop), width);
+            if round {
+                inc(&mut buf, 0, width);
+                if get(buf, dst.msize, 1) == 1 {
+                    if dst.norm == FloatNormalization::None {
+                        buf = shift(buf, -1, width);
+                    }
+                    expo += 1;
+                }
+            }
+        } else {
+            buf = shift(buf, i64::from(dst.msize - first), dst.msize);
+        }
+        if expo > mask(dst.esize) {
+            expo = mask(dst.esize);
+            buf = 0;
+        }
+        set(&mut d, dst.epos, dst.esize, expo);
+        set(&mut d, dst.mpos, dst.msize, buf);
+    }
+    pad(
+        &mut d,
+        dst.size,
+        dst.offset,
+        dst.precision,
+        dst.lsb_pad,
+        dst.msb_pad,
+    );
     Some(d)
 }
 

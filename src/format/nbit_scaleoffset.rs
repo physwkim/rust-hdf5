@@ -1835,16 +1835,30 @@ impl IntLayout {
         }
     }
 
-    /// The value of the element `e`: its significant bits, sign-extended
-    /// from the precision when signed.
-    fn decode(self, e: &[u8]) -> i128 {
+    /// The bits of the element `e`, numbered from the least significant.
+    fn load(self, e: &[u8]) -> u64 {
         let load = |raw: u64, &b: &u8| (raw << 8) | u64::from(b);
-        let raw = match self.byte_order {
+        match self.byte_order {
             ByteOrder::LittleEndian => e.iter().rev().fold(0, load),
             ByteOrder::BigEndian => e.iter().fold(0, load),
             ByteOrder::Vax => unreachable!("IntLayout::of lays out no VAX integer"),
-        };
-        let bits = (raw >> self.offset) & self.mask();
+        }
+    }
+
+    /// The element `e` whose bits are `bits`: the inverse of
+    /// [`load`](Self::load).
+    fn put(self, bits: u64, e: &mut [u8]) {
+        let le = bits.to_le_bytes();
+        e.copy_from_slice(&le[..self.size]);
+        if self.byte_order == ByteOrder::BigEndian {
+            e.reverse();
+        }
+    }
+
+    /// The value of the element `e`: its significant bits, sign-extended
+    /// from the precision when signed.
+    fn decode(self, e: &[u8]) -> i128 {
+        let bits = (self.load(e) >> self.offset) & self.mask();
         let p = self.precision as u32;
         if self.signed && bits >> (p - 1) == 1 {
             i128::from(bits) - (1i128 << p)
@@ -1854,9 +1868,9 @@ impl IntLayout {
     }
 
     /// Store the low `precision` bits of `v` as the significant bits of the
-    /// element `e`, the bits outside them its padding, as `H5T__conv_i_i`,
-    /// `H5T__conv_b_b` and `H5T__conv_f_i` set them (H5Tconv_integer.c:461-477,
-    /// H5Tconv_bitfield.c:199-231, H5Tconv_float.c:1320-1330 at eeba6ab8).
+    /// element `e`, the bits outside them its padding, as `H5T__conv_i_i` and
+    /// `H5T__conv_b_b` set them (H5Tconv_integer.c:461-477,
+    /// H5Tconv_bitfield.c:199-231 at eeba6ab8).
     fn store(self, v: i128, e: &mut [u8]) {
         let mut bits = ((v as u64) & self.mask()) << self.offset;
         let ones = u64::MAX >> (64 - self.size * 8);
@@ -1869,11 +1883,18 @@ impl IntLayout {
                     .checked_shl((self.offset + self.precision) as u32)
                     .unwrap_or(0);
         }
-        let le = bits.to_le_bytes();
-        e.copy_from_slice(&le[..self.size]);
-        if self.byte_order == ByteOrder::BigEndian {
-            e.reverse();
-        }
+        self.put(bits, e);
+    }
+
+    /// One of the native integers libhdf5 has a hard conversion to and from
+    /// each native float for (H5T.c:1711-2028 at eeba6ab8), equal to it in
+    /// every field, as `H5T_cmp` compares them.
+    fn is_native(self) -> bool {
+        self.byte_order == ByteOrder::LittleEndian
+            && matches!(self.size, 1 | 2 | 4 | 8)
+            && self.is_whole()
+            && self.lsb_pad == BitPad::Zero
+            && self.msb_pad == BitPad::Zero
     }
 }
 
@@ -1884,11 +1905,8 @@ pub(crate) enum Element {
     Int(IntLayout),
     /// A bit field.
     Bits(IntLayout),
-    /// IEEE binary16, binary32 or binary64.
-    Float {
-        format: IeeeFormat,
-        byte_order: ByteOrder,
-    },
+    /// The native float of this format, which libhdf5 converts by a C cast.
+    Float(IeeeFormat),
 }
 
 /// An element's value between its decode and its encode: an integer of up to
@@ -1900,23 +1918,17 @@ enum Value {
 }
 
 impl Element {
-    /// `dt`'s layout, or `None` when `dt` is not numeric.
+    /// `dt`'s layout when it is an integer, an enum over one or a bit field,
+    /// `None` otherwise.
     fn of(dt: &DatatypeMessage) -> FormatResult<Option<Self>> {
-        if let Some(layout) = IntLayout::of(dt) {
-            let layout = layout.checked()?;
-            return Ok(Some(match dt {
-                DatatypeMessage::BitField { .. } => Self::Bits(layout),
-                _ => Self::Int(layout),
-            }));
-        }
-        let DatatypeMessage::FloatingPoint { byte_order, .. } = *dt else {
+        let Some(layout) = IntLayout::of(dt) else {
             return Ok(None);
         };
-        let format = match dt.ieee_format() {
-            Some(format @ (IeeeFormat::Binary32 | IeeeFormat::Binary64)) => format,
-            _ => unreachable!("Conversion::between pairs any other float only with a float"),
-        };
-        Ok(Some(Self::Float { format, byte_order }))
+        let layout = layout.checked()?;
+        Ok(Some(match dt {
+            DatatypeMessage::BitField { .. } => Self::Bits(layout),
+            _ => Self::Int(layout),
+        }))
     }
 
     /// This element with its value filling it: what the post-filter
@@ -1932,7 +1944,7 @@ impl Element {
     fn size(self) -> usize {
         match self {
             Self::Int(layout) | Self::Bits(layout) => layout.size,
-            Self::Float { format, .. } => match format {
+            Self::Float(format) => match format {
                 IeeeFormat::Binary16 => 2,
                 IeeeFormat::Binary32 => 4,
                 IeeeFormat::Binary64 => 8,
@@ -1943,12 +1955,9 @@ impl Element {
     fn decode(self, e: &[u8]) -> Value {
         match self {
             Self::Int(layout) | Self::Bits(layout) => Value::Int(layout.decode(e)),
-            Self::Float { format, byte_order } => {
+            Self::Float(format) => {
                 let mut le = [0u8; 8];
                 le[..e.len()].copy_from_slice(e);
-                if byte_order == ByteOrder::BigEndian {
-                    le[..e.len()].reverse();
-                }
                 Value::Float(match format {
                     IeeeFormat::Binary16 => f16_to_f64(u16::from_le_bytes([le[0], le[1]])),
                     IeeeFormat::Binary32 => {
@@ -1962,7 +1971,7 @@ impl Element {
 
     /// Store `v` in the element `e`. An integer out of range clamps to it
     /// (`H5T__conv_i_i`); a float becomes an integer truncated toward zero,
-    /// clamped, NaN as 0 (`H5T__conv_f_i`); a bit field keeps the low bits
+    /// clamped, NaN as 0 (`H5T_CONV_Fx`); a bit field keeps the low bits
     /// it has room for (`H5T__conv_b_b`); an integer or a float becomes a
     /// narrower float rounded once, to nearest even, and one beyond the
     /// largest finite value an infinity (`H5T_CONV_Ff`, H5Tconv_macros.h:620-656
@@ -1978,7 +1987,7 @@ impl Element {
                 layout.store(int.clamp(lo, hi), e);
             }
             Self::Bits(layout) => layout.store(int, e),
-            Self::Float { format, byte_order } => {
+            Self::Float(format) => {
                 let max = match format {
                     IeeeFormat::Binary16 => 65504.0,
                     IeeeFormat::Binary32 => f64::from(f32::MAX),
@@ -1998,9 +2007,6 @@ impl Element {
                 };
                 let le = bits.to_le_bytes();
                 e.copy_from_slice(&le[..e.len()]);
-                if byte_order == ByteOrder::BigEndian {
-                    e.reverse();
-                }
             }
         }
     }
@@ -2059,22 +2065,6 @@ fn non_ieee_float() -> FormatError {
          cannot be converted"
             .into(),
     )
-}
-
-/// `dt`'s layout when it is a float no stable Rust float has, binary16
-/// included, `None` for any other datatype.
-fn soft_float(dt: &DatatypeMessage) -> FormatResult<Option<(FloatFields, ByteOrder)>> {
-    match dt {
-        DatatypeMessage::FloatingPoint { .. }
-            if !matches!(
-                dt.ieee_format(),
-                Some(IeeeFormat::Binary32 | IeeeFormat::Binary64)
-            ) =>
-        {
-            float_layout(dt).map(Some)
-        }
-        _ => Ok(None),
-    }
 }
 
 /// The native float of `format`, little-endian on the little-endian hosts
@@ -2150,12 +2140,22 @@ fn float_layout(dt: &DatatypeMessage) -> FormatResult<(FloatFields, ByteOrder)> 
 }
 
 /// libhdf5's refusal of a normalized `H5T_NORM_MSBSET` value
-/// (H5Tconv_float.c:376-378 at eeba6ab8).
+/// (H5Tconv_float.c:376-378, 1037-1039 at eeba6ab8).
 fn msb_set(index: usize) -> FormatError {
     FormatError::UnsupportedFeature(format!(
         "datatype conversion: element {index}: a float whose mantissa sets its leading bit \
          (H5T_NORM_MSBSET) converts only zeros, subnormals, infinities and NaNs, as libhdf5 \
          does: normalization method not implemented yet"
+    ))
+}
+
+/// libhdf5's refusal of a nonzero integer into an `H5T_NORM_MSBSET` float
+/// (H5Tconv_integer.c:709-712 at eeba6ab8).
+fn msb_set_from_int(index: usize) -> FormatError {
+    FormatError::UnsupportedFeature(format!(
+        "datatype conversion: element {index}: an integer converts to a float whose mantissa \
+         sets its leading bit (H5T_NORM_MSBSET) only when zero, as libhdf5 does: \
+         normalization method not implemented yet"
     ))
 }
 
@@ -2174,6 +2174,16 @@ pub(crate) enum Conversion {
     /// A float to a float, bit by bit as `H5T__conv_f_f` converts it.
     Float {
         from: (FloatFields, ByteOrder),
+        to: (FloatFields, ByteOrder),
+    },
+    /// A float to an integer, bit by bit as `H5T__conv_f_i` converts it.
+    FloatInt {
+        from: (FloatFields, ByteOrder),
+        to: IntLayout,
+    },
+    /// An integer to a float, bit by bit as `H5T__conv_i_f` converts it.
+    IntFloat {
+        from: IntLayout,
         to: (FloatFields, ByteOrder),
     },
     /// An element of this many bytes to the same in the other byte order,
@@ -2204,10 +2214,7 @@ impl Conversion {
     /// conversion for (H5T.c:1137-1150) convert: an integer, an enum or a
     /// float to an integer or a float, a bit field to a bit field. An enum
     /// converts to another enum by member name (`H5T__conv_enum`), which is
-    /// not implemented. A float in a layout no stable Rust float has, binary16
-    /// included, converts only to and from another float, which is
-    /// what `read_numeric_as` reads it as; libhdf5 also converts one to and
-    /// from an integer (`H5T__conv_f_i`, `H5T__conv_i_f`).
+    /// not implemented.
     pub(crate) fn between(
         from: &DatatypeMessage,
         to: &DatatypeMessage,
@@ -2216,21 +2223,20 @@ impl Conversion {
         if from == to {
             return Ok(None);
         }
-        if let (FloatingPoint { .. }, FloatingPoint { .. }) = (from, to) {
-            return Self::floats(from, to).map(Some);
-        }
-        if soft_float(from)?.is_some() || soft_float(to)?.is_some() {
-            return Err(FormatError::UnsupportedFeature(format!(
-                "datatype conversion: from '{from}' to '{to}': a float in a layout no \
-                 stable Rust float has converts only to and from another float"
-            )));
+        match (from, to) {
+            (FloatingPoint { .. }, FloatingPoint { .. }) => {
+                return Self::floats(from, to).map(Some);
+            }
+            (FixedPoint { .. } | Enum { .. }, FloatingPoint { .. })
+            | (FloatingPoint { .. }, FixedPoint { .. }) => {
+                return Self::int_float(from, to).map(Some);
+            }
+            _ => {}
         }
         let paired = matches!(
             (from, to),
-            (
-                FixedPoint { .. } | Enum { .. } | FloatingPoint { .. },
-                FixedPoint { .. } | FloatingPoint { .. }
-            ) | (BitField { .. }, BitField { .. })
+            (FixedPoint { .. } | Enum { .. }, FixedPoint { .. })
+                | (BitField { .. }, BitField { .. })
         );
         let element = |dt: &DatatypeMessage| {
             Element::of(dt)?.filter(|_| paired).ok_or_else(|| {
@@ -2252,13 +2258,9 @@ impl Conversion {
     /// before it (H5T.c:1463-1473), which takes any other pair.
     fn floats(from: &DatatypeMessage, to: &DatatypeMessage) -> FormatResult<Self> {
         if let (Some(from), Some(to)) = (native_float(from), native_float(to)) {
-            let native = |format| Element::Float {
-                format,
-                byte_order: ByteOrder::LittleEndian,
-            };
             return Ok(Self::Value {
-                from: native(from),
-                to: native(to),
+                from: Element::Float(from),
+                to: Element::Float(to),
             });
         }
         if let Some(size) = byte_swapped(from, to) {
@@ -2270,10 +2272,66 @@ impl Conversion {
         })
     }
 
+    /// The path `H5T_path_find` takes between an integer, or an enum through
+    /// its base (`H5T__conv_enum_numeric`), and a float: the hard function
+    /// between a native one and a native float other than binary16, and
+    /// `H5T__conv_i_f` or `H5T__conv_f_i` between any other pair
+    /// (H5T.c:1460-1464 at eeba6ab8).
+    fn int_float(from: &DatatypeMessage, to: &DatatypeMessage) -> FormatResult<Self> {
+        let int = |dt: &DatatypeMessage| {
+            IntLayout::of(dt)
+                .ok_or_else(|| {
+                    FormatError::UnsupportedFeature(format!(
+                        "datatype conversion: no conversion from '{from}' to '{to}'"
+                    ))
+                })?
+                .checked()
+        };
+        let native = |int: IntLayout, float: &DatatypeMessage| match native_float(float)
+            .filter(|_| int.is_native())
+        {
+            Some(IeeeFormat::Binary16) => Err(FormatError::UnsupportedFeature(format!(
+                "datatype conversion: from '{from}' to '{to}': libhdf5 converts between \
+                     a native integer and binary16 by a C cast, which is not implemented"
+            ))),
+            format => Ok(format.map(Element::Float)),
+        };
+        Ok(match to {
+            DatatypeMessage::FloatingPoint { .. } => {
+                let from = int(from)?;
+                match native(from, to)? {
+                    Some(to) => Self::Value {
+                        from: Element::Int(from),
+                        to,
+                    },
+                    None => Self::IntFloat {
+                        from,
+                        to: float_layout(to)?,
+                    },
+                }
+            }
+            _ => {
+                let to = int(to)?;
+                match native(to, from)? {
+                    Some(from) => Self::Value {
+                        from,
+                        to: Element::Int(to),
+                    },
+                    None => Self::FloatInt {
+                        from: float_layout(from)?,
+                        to,
+                    },
+                }
+            }
+        })
+    }
+
     fn sizes(self) -> (usize, usize) {
         match self {
             Self::Value { from, to } => (from.size(), to.size()),
             Self::Float { from, to } => (from.0.size as usize, to.0.size as usize),
+            Self::FloatInt { from, to } => (from.0.size as usize, to.size),
+            Self::IntFloat { from, to } => (from.size, to.0.size as usize),
             Self::Swap(size) => (size, size),
         }
     }
@@ -2290,6 +2348,31 @@ impl Conversion {
             .ok_or_else(|| msb_set(index))
     }
 
+    /// Convert the element `s` into `d`.
+    fn element(self, index: usize, s: &[u8], d: &mut [u8]) -> FormatResult<()> {
+        match self {
+            Self::Value { from, to } => to.encode(from.decode(s), d),
+            Self::Float { from, to } => {
+                float_conv::store(Self::float_bits(index, s, from, &to.0)?, to.1, d)
+            }
+            Self::FloatInt { from, to } => {
+                let bits = float_conv::to_int(float_conv::load(s, from.1), &from.0, &to)
+                    .ok_or_else(|| msb_set(index))?;
+                to.put(bits, d);
+            }
+            Self::IntFloat { from, to } => {
+                let bits = float_conv::from_int(from.load(s), &from, &to.0)
+                    .ok_or_else(|| msb_set_from_int(index))?;
+                float_conv::store(bits, to.1, d);
+            }
+            Self::Swap(_) => {
+                d.copy_from_slice(s);
+                d.reverse();
+            }
+        }
+        Ok(())
+    }
+
     /// Convert the elements of `src` into `dst`, which holds as many.
     pub(crate) fn apply(self, src: &[u8], dst: &mut [u8]) -> FormatResult<()> {
         let (n, m) = self.sizes();
@@ -2303,16 +2386,7 @@ impl Conversion {
         }
         let pairs = src.chunks_exact(n).zip(dst.chunks_exact_mut(m));
         for (index, (s, d)) in pairs.enumerate() {
-            match self {
-                Self::Value { from, to } => to.encode(from.decode(s), d),
-                Self::Float { from, to } => {
-                    float_conv::store(Self::float_bits(index, s, from, &to.0)?, to.1, d)
-                }
-                Self::Swap(_) => {
-                    d.copy_from_slice(s);
-                    d.reverse();
-                }
-            }
+            self.element(index, s, d)?;
         }
         Ok(())
     }
@@ -2328,15 +2402,10 @@ impl Conversion {
                 buffer.len()
             )));
         }
+        let mut s = vec![0; n];
         for (index, e) in buffer.chunks_exact_mut(n).enumerate() {
-            match self {
-                Self::Value { from, to } => to.encode(from.decode(e), e),
-                Self::Float { from, to } => {
-                    let bits = Self::float_bits(index, e, from, &to.0)?;
-                    float_conv::store(bits, to.1, e);
-                }
-                Self::Swap(_) => e.reverse(),
-            }
+            s.copy_from_slice(e);
+            self.element(index, &s, e)?;
         }
         Ok(())
     }
