@@ -116,19 +116,16 @@ fn member_span(
 }
 
 /// Refuses members sharing a byte or a name; `spans[i]` and `names[i]` are
-/// `members[i]`'s, the names as stored, which `H5O__dtype_decode_helper`
+/// member `i`'s, the names as stored, which `H5O__dtype_decode_helper`
 /// compares with `strcmp`.
-fn check_member_layout(
-    members: &[CompoundMember],
-    spans: Vec<(u64, u64)>,
-    names: &[&[u8]],
-) -> FormatResult<()> {
-    let mut order: Vec<usize> = (0..members.len()).collect();
+fn check_member_layout(spans: Vec<(u64, u64)>, names: &[&[u8]]) -> FormatResult<()> {
+    let mut order: Vec<usize> = (0..spans.len()).collect();
     order.sort_unstable_by_key(|&i| spans[i]);
     if let Some(w) = order.windows(2).find(|w| spans[w[1]].0 < spans[w[0]].1) {
         return Err(FormatError::InvalidData(format!(
             "compound members '{}' and '{}' overlap",
-            members[w[0]].name, members[w[1]].name
+            String::from_utf8_lossy(names[w[0]]),
+            String::from_utf8_lossy(names[w[1]])
         )));
     }
     let mut names = names.to_vec();
@@ -254,37 +251,56 @@ pub fn fixed_string_content(elem: &[u8], padding: u8) -> Option<&[u8]> {
     Some(&elem[..end])
 }
 
-/// The byte order an atomic class declares in its bit field.
+/// The byte order an atomic class declares in bit 0 of its bit field: set is
+/// big-endian, clear little-endian (`H5O__dtype_decode_helper`).
+fn atomic_byte_order(flags0: u8) -> ByteOrder {
+    if (flags0 & 0x01) != 0 {
+        ByteOrder::BigEndian
+    } else {
+        ByteOrder::LittleEndian
+    }
+}
+
+/// The byte order of a floating-point message, `None` for `H5T_ORDER_VAX`.
 ///
-/// `H5O__dtype_decode_helper` reads bit 0 for every atomic class — set is
-/// big-endian, clear little-endian. A floating-point message of version 3 or
-/// later also gives bit 6 a meaning: with bit 0 it is `H5T_ORDER_VAX`, and
-/// without it libhdf5 fails the message with "bad byte order for datatype
-/// message". No other class reads bit 6, and neither does a v1/v2 float, so
-/// `reads_vax_bit` says which rule applies.
+/// A float of version 3 or later also gives bit 6 a meaning: with bit 0 it
+/// is VAX, and without it libhdf5 fails the message with "bad byte order for
+/// datatype message". No other class reads bit 6, and neither does a v1/v2
+/// float.
 ///
 /// VAX is a distinct middle-endian layout, not a permutation of the two
 /// orders this crate stores: `H5T_VAX_F8` carries its own exponent bias
 /// (0x401) over otherwise IEEE-shaped fields. Decoding one as little- or
-/// big-endian would hand back numbers the file does not hold, so it is named
-/// and refused instead.
-fn atomic_byte_order(flags0: u8, reads_vax_bit: bool) -> FormatResult<ByteOrder> {
-    let big_endian = (flags0 & 0x01) != 0;
-    if reads_vax_bit && (flags0 & 0x40) != 0 {
-        if !big_endian {
+/// big-endian would hand back numbers the file does not hold, so it is not
+/// modelled.
+fn float_byte_order(flags0: u8, version: u8) -> FormatResult<Option<ByteOrder>> {
+    if version >= 3 && (flags0 & 0x40) != 0 {
+        if (flags0 & 0x01) == 0 {
             return Err(FormatError::InvalidData(
                 "bad byte order for datatype message: bit 6 is set without bit 0".into(),
             ));
         }
-        return Err(FormatError::UnsupportedFeature(
-            "VAX byte order (H5T_ORDER_VAX)".into(),
-        ));
+        return Ok(None);
     }
-    Ok(if big_endian {
-        ByteOrder::BigEndian
-    } else {
-        ByteOrder::LittleEndian
-    })
+    Ok(Some(atomic_byte_order(flags0)))
+}
+
+/// A decoded datatype node, or what this crate does not model in it: a node
+/// is `Unmodelled` when it or any node under it is. Each node runs all its
+/// own checks either way, so only a type libhdf5 decodes is reported as
+/// unsupported rather than invalid.
+enum Node {
+    Modelled(DatatypeMessage),
+    Unmodelled(String),
+}
+
+impl Node {
+    fn map(self, build: impl FnOnce(DatatypeMessage) -> DatatypeMessage) -> Self {
+        match self {
+            Self::Modelled(dt) => Self::Modelled(build(dt)),
+            unmodelled => unmodelled,
+        }
+    }
 }
 
 // Datatype class codes
@@ -1506,7 +1522,7 @@ impl DatatypeMessage {
     /// types' `decode`, several of which do need it; a datatype message is
     /// fully self-describing on disk, so decoding never reads it.
     pub fn decode(buf: &[u8], _ctx: &FormatContext) -> FormatResult<(Self, usize)> {
-        Self::decode_inner(buf, 0, &mut Vec::new())
+        Self::decode_root(buf, &mut Vec::new())
     }
 
     /// The class and version of every datatype message in the tree at `buf`,
@@ -1518,8 +1534,18 @@ impl DatatypeMessage {
     /// "which version does the message in this file claim".
     pub fn decode_versions(buf: &[u8]) -> FormatResult<Vec<DatatypeNodeVersion>> {
         let mut versions = Vec::new();
-        Self::decode_inner(buf, 0, &mut versions)?;
+        Self::decode_root(buf, &mut versions)?;
         Ok(versions)
+    }
+
+    fn decode_root(
+        buf: &[u8],
+        versions: &mut Vec<DatatypeNodeVersion>,
+    ) -> FormatResult<(Self, usize)> {
+        match Self::decode_inner(buf, 0, versions)? {
+            (Node::Modelled(dt), consumed) => Ok((dt, consumed)),
+            (Node::Unmodelled(what), _) => Err(FormatError::UnsupportedFeature(what)),
+        }
     }
 
     /// Recursive worker for [`decode`](Self::decode). `depth` bounds datatype nesting:
@@ -1530,7 +1556,7 @@ impl DatatypeMessage {
         buf: &[u8],
         depth: usize,
         versions: &mut Vec<DatatypeNodeVersion>,
-    ) -> FormatResult<(Self, usize)> {
+    ) -> FormatResult<(Node, usize)> {
         const MAX_DATATYPE_DEPTH: usize = 256;
         if depth > MAX_DATATYPE_DEPTH {
             return Err(FormatError::InvalidData(
@@ -1577,12 +1603,13 @@ impl DatatypeMessage {
         // Each class decodes in its own function: a debug build gives this
         // frame the locals of every arm, and nested types repeat it at each
         // of up to MAX_DATATYPE_DEPTH levels.
+        let modelled = |(dt, consumed)| (Node::Modelled(dt), consumed);
         match class {
-            CLASS_FIXED_POINT => Self::decode_fixed_point(buf, flags0, size),
+            CLASS_FIXED_POINT => Self::decode_fixed_point(buf, flags0, size).map(modelled),
             CLASS_FLOATING_POINT => Self::decode_floating_point(buf, version, flags0, flags1, size),
-            CLASS_BITFIELD => Self::decode_bitfield(buf, flags0, size),
-            CLASS_OPAQUE => Self::decode_opaque(buf, flags0, size),
-            CLASS_STRING => Self::decode_string(flags0, size),
+            CLASS_BITFIELD => Self::decode_bitfield(buf, flags0, size).map(modelled),
+            CLASS_OPAQUE => Self::decode_opaque(buf, flags0, size).map(modelled),
+            CLASS_STRING => Self::decode_string(flags0, size).map(modelled),
             CLASS_COMPOUND => Self::decode_compound(
                 buf,
                 version,
@@ -1594,14 +1621,58 @@ impl DatatypeMessage {
             CLASS_ENUM => Self::decode_enum(buf, version, flags0, flags1, size, depth, versions),
             CLASS_VLEN => Self::decode_vlen(buf, flags0, flags1, depth, versions),
             CLASS_ARRAY => Self::decode_array(buf, version, size, depth, versions),
-            CLASS_REFERENCE => Self::decode_reference(flags0, size),
-            CLASS_TIME | CLASS_COMPLEX => Err(FormatError::UnsupportedFeature(format!(
-                "datatype class {class}"
-            ))),
+            CLASS_REFERENCE => Self::decode_reference(flags0, size).map(modelled),
+            CLASS_TIME => Self::decode_time(buf),
+            CLASS_COMPLEX => Self::decode_complex(buf, [flags0, flags1, buf[3]], depth, versions),
             _ => Err(FormatError::InvalidData(format!(
                 "unknown datatype class found: {class}"
             ))),
         }
+    }
+
+    /// A time type libhdf5 reads, two bytes of precision after the header
+    /// (H5Odtype.c:280-282 at eeba6ab8), is named; this crate does not model
+    /// it.
+    fn decode_time(buf: &[u8]) -> FormatResult<(Node, usize)> {
+        if buf.len() < 10 {
+            return Err(FormatError::BufferTooShort {
+                needed: 10,
+                available: buf.len(),
+            });
+        }
+        Ok((Node::Unmodelled(format!("datatype class {CLASS_TIME}")), 10))
+    }
+
+    /// A complex type 2.0 reads (H5Odtype.c:865-908 at eeba6ab8) is named;
+    /// this crate does not model it. 1.14.6 has no such class and refuses
+    /// every one; this follows 2.0, as accepting version 5 does.
+    fn decode_complex(
+        buf: &[u8],
+        flags: [u8; 3],
+        depth: usize,
+        versions: &mut Vec<DatatypeNodeVersion>,
+    ) -> FormatResult<(Node, usize)> {
+        let flags = u32::from_le_bytes([flags[0], flags[1], flags[2], 0]);
+        if flags & 0x01 == 0 {
+            return Err(FormatError::InvalidData(
+                "heterogeneous complex number datatypes are currently unsupported".into(),
+            ));
+        }
+        if (flags >> 1) & 0x03 != 0 {
+            return Err(FormatError::InvalidData(
+                "only complex number datatypes in rectangular form are currently supported".into(),
+            ));
+        }
+        if flags >> 3 != 0 {
+            return Err(FormatError::InvalidData(
+                "invalid flag bits set for complex number datatype".into(),
+            ));
+        }
+        let (_, base_consumed) = Self::decode_inner(&buf[8..], depth + 1, versions)?;
+        Ok((
+            Node::Unmodelled(format!("datatype class {CLASS_COMPLEX}")),
+            8 + base_consumed,
+        ))
     }
 
     fn decode_fixed_point(buf: &[u8], flags0: u8, size: u32) -> FormatResult<(Self, usize)> {
@@ -1611,7 +1682,7 @@ impl DatatypeMessage {
                 available: buf.len(),
             });
         }
-        let byte_order = atomic_byte_order(flags0, false)?;
+        let byte_order = atomic_byte_order(flags0);
         let signed = (flags0 & 0x08) != 0;
 
         let bit_offset = u16::from_le_bytes([buf[8], buf[9]]);
@@ -1636,15 +1707,14 @@ impl DatatypeMessage {
         flags0: u8,
         flags1: u8,
         size: u32,
-    ) -> FormatResult<(Self, usize)> {
+    ) -> FormatResult<(Node, usize)> {
         if buf.len() < 20 {
             return Err(FormatError::BufferTooShort {
                 needed: 20,
                 available: buf.len(),
             });
         }
-        // Only a v3-or-later float gives bit 6 the VAX meaning.
-        let byte_order = atomic_byte_order(flags0, version >= 3)?;
+        let byte_order = float_byte_order(flags0, version)?;
         let sign_location = flags1;
 
         let bit_offset = u16::from_le_bytes([buf[8], buf[9]]);
@@ -1684,9 +1754,15 @@ impl DatatypeMessage {
                 )));
             }
         }
+        let Some(byte_order) = byte_order else {
+            return Ok((
+                Node::Unmodelled("VAX byte order (H5T_ORDER_VAX)".into()),
+                20,
+            ));
+        };
 
         Ok((
-            Self::FloatingPoint {
+            Node::Modelled(Self::FloatingPoint {
                 size,
                 byte_order,
                 sign_location,
@@ -1697,7 +1773,7 @@ impl DatatypeMessage {
                 mantissa_location,
                 mantissa_size,
                 exponent_bias,
-            },
+            }),
             20,
         ))
     }
@@ -1711,7 +1787,7 @@ impl DatatypeMessage {
                 available: buf.len(),
             });
         }
-        let byte_order = atomic_byte_order(flags0, false)?;
+        let byte_order = atomic_byte_order(flags0);
         let bit_offset = u16::from_le_bytes([buf[8], buf[9]]);
         let bit_precision = u16::from_le_bytes([buf[10], buf[11]]);
         bit_range("bitfield", size, bit_offset, bit_precision)?;
@@ -1770,7 +1846,7 @@ impl DatatypeMessage {
         num_members: usize,
         depth: usize,
         versions: &mut Vec<DatatypeNodeVersion>,
-    ) -> FormatResult<(Self, usize)> {
+    ) -> FormatResult<(Node, usize)> {
         if num_members == 0 {
             return Err(FormatError::InvalidData(
                 "compound datatype has no members".into(),
@@ -1780,6 +1856,7 @@ impl DatatypeMessage {
         let mut pos = 8; // past the 8-byte header
 
         let mut members = Vec::with_capacity(num_members);
+        let mut unmodelled = None;
         let mut spans = Vec::with_capacity(num_members);
         let mut stored_names = Vec::with_capacity(num_members);
         for _ in 0..num_members {
@@ -1808,20 +1885,29 @@ impl DatatypeMessage {
             let datatype = if array_dims.is_empty() {
                 member_dt
             } else {
-                Self::Array {
+                member_dt.map(|base| Self::Array {
                     dims: array_dims,
-                    base: Box::new(member_dt),
-                }
+                    base: Box::new(base),
+                })
             };
-            members.push(CompoundMember {
-                name,
-                offset,
-                datatype,
-            });
+            match datatype {
+                Node::Modelled(datatype) => members.push(CompoundMember {
+                    name,
+                    offset,
+                    datatype,
+                }),
+                Node::Unmodelled(what) => {
+                    unmodelled.get_or_insert(what);
+                }
+            }
         }
 
-        check_member_layout(&members, spans, &stored_names)?;
-        Ok((Self::Compound { size, members }, pos))
+        check_member_layout(spans, &stored_names)?;
+        let compound = match unmodelled {
+            Some(what) => Node::Unmodelled(what),
+            None => Node::Modelled(Self::Compound { size, members }),
+        };
+        Ok((compound, pos))
     }
 
     fn decode_enum(
@@ -1832,7 +1918,7 @@ impl DatatypeMessage {
         size: u32,
         depth: usize,
         versions: &mut Vec<DatatypeNodeVersion>,
-    ) -> FormatResult<(Self, usize)> {
+    ) -> FormatResult<(Node, usize)> {
         let num_members = u16::from_le_bytes([flags0, flags1]) as usize;
         let base_size = size;
 
@@ -1874,10 +1960,10 @@ impl DatatypeMessage {
         }
 
         Ok((
-            Self::Enum {
-                base: Box::new(base_dt),
+            base_dt.map(|base| Self::Enum {
+                base: Box::new(base),
                 members,
-            },
+            }),
             pos,
         ))
     }
@@ -1888,7 +1974,7 @@ impl DatatypeMessage {
         flags1: u8,
         depth: usize,
         versions: &mut Vec<DatatypeNodeVersion>,
-    ) -> FormatResult<(Self, usize)> {
+    ) -> FormatResult<(Node, usize)> {
         // Variable-length types carry no version-dependent property
         // layout at all.
         let vlen_type = flags0 & 0x0F;
@@ -1909,18 +1995,16 @@ impl DatatypeMessage {
         let (base_dt, base_consumed) = Self::decode_inner(&buf[pos..], depth + 1, versions)?;
         pos += base_consumed;
 
-        if vlen_type == 1 {
-            // String type
-            Ok((Self::VarLenString { padding, charset }, pos))
-        } else {
-            // Sequence type: variable-length array of `base_dt`.
-            Ok((
+        let vlen = base_dt.map(|base| {
+            if vlen_type == 1 {
+                Self::VarLenString { padding, charset }
+            } else {
                 Self::VarLenSequence {
-                    base: Box::new(base_dt),
-                },
-                pos,
-            ))
-        }
+                    base: Box::new(base),
+                }
+            }
+        });
+        Ok((vlen, pos))
     }
 
     fn decode_array(
@@ -1929,7 +2013,7 @@ impl DatatypeMessage {
         size: u32,
         depth: usize,
         versions: &mut Vec<DatatypeNodeVersion>,
-    ) -> FormatResult<(Self, usize)> {
+    ) -> FormatResult<(Node, usize)> {
         // A version-1 array is read as version 2: `H5O_DTYPE_CHECK_VERSION`
         // upgrades it unless libhdf5 was built with strict format checks.
         let mut pos = 8;
@@ -1987,10 +2071,10 @@ impl DatatypeMessage {
         pos += base_consumed;
 
         Ok((
-            Self::Array {
+            base_dt.map(|base| Self::Array {
                 dims,
-                base: Box::new(base_dt),
-            },
+                base: Box::new(base),
+            }),
             pos,
         ))
     }
