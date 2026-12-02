@@ -2800,6 +2800,44 @@ fn alloc_tiled_fill(total: usize, fill_value: Option<&[u8]>) -> IoResult<Vec<u8>
     })
 }
 
+/// Refuse a caller's strided hyperslab that `dims` does not admit, ahead of
+/// anything sized from it: `H5Sselect_hyperslab`'s argument checks, then the
+/// read's `H5S_select_valid` over the last element selected
+/// (`H5S__hyper_is_valid`, H5Shyper.c:3300-3328 at eeba6ab8). A zero count or
+/// block selects nothing (H5Shyper.c:10041).
+pub(crate) fn check_hyperslab_read(dims: &[u64], hyperslab: &RegularHyperslab) -> IoResult<()> {
+    let RegularHyperslab {
+        start,
+        stride,
+        count,
+        block,
+    } = hyperslab;
+    let rank = dims.len();
+    if start.len() != rank || stride.len() != rank || count.len() != rank || block.len() != rank {
+        return Err(crate::io::IoError::InvalidState(
+            "start/stride/count/block length must match dataset rank".into(),
+        ));
+    }
+    if stride.contains(&0) {
+        return Err(crate::io::IoError::InvalidState(
+            "hyperslab stride must be nonzero in every dimension".into(),
+        ));
+    }
+    hyperslab.check()?;
+    if count.contains(&0) || block.contains(&0) {
+        return Ok(());
+    }
+    let span: Vec<u64> = (0..rank)
+        .map(|d| {
+            (count[d] - 1)
+                .checked_mul(stride[d])
+                .and_then(|s| s.checked_add(block[d]))
+                .unwrap_or(u64::MAX)
+        })
+        .collect();
+    Ok(check_hyperslab(dims, start, &span)?)
+}
+
 /// Build a `Vec<T>` of `count` elements out of the bytes `define` writes.
 ///
 /// `define` receives the vector's whole byte image — `count *
@@ -8471,30 +8509,14 @@ impl Hdf5Reader {
         hyperslab: &RegularHyperslab,
         out: &mut [u8],
     ) -> IoResult<()> {
-        let RegularHyperslab {
-            start,
-            stride,
-            count,
-            block,
-        } = hyperslab;
+        let RegularHyperslab { count, block, .. } = hyperslab;
         let info = &self.datasets[pos];
         let dims = view.dims(info);
         let datatype = &info.datatype;
         let element_size = datatype.element_size() as u64;
         let rank = dims.len();
 
-        if start.len() != rank || stride.len() != rank || count.len() != rank || block.len() != rank
-        {
-            return Err(crate::io::IoError::InvalidState(
-                "start/stride/count/block length must match dataset rank".into(),
-            ));
-        }
-        if stride.contains(&0) {
-            return Err(crate::io::IoError::InvalidState(
-                "hyperslab stride must be nonzero in every dimension".into(),
-            ));
-        }
-        hyperslab.check()?;
+        check_hyperslab_read(dims, hyperslab)?;
         let out_bytes = saturating_byte_len(
             &(0..rank)
                 .map(|d| count[d].saturating_mul(block[d]))
@@ -8507,21 +8529,9 @@ impl Hdf5Reader {
                 out.len(),
             )));
         }
-        // A zero count or block selects nothing (H5Shyper.c:10041 at
-        // eeba6ab8); otherwise the last element selected must lie inside the
-        // extent (`H5S__hyper_is_valid`, H5Shyper.c:3300-3328).
         if count.contains(&0) || block.contains(&0) {
             return Ok(());
         }
-        let span: Vec<u64> = (0..rank)
-            .map(|d| {
-                (count[d] - 1)
-                    .checked_mul(stride[d])
-                    .and_then(|s| s.checked_add(block[d]))
-                    .unwrap_or(u64::MAX)
-            })
-            .collect();
-        check_hyperslab(dims, start, &span)?;
 
         let src_sel = Selection::Hyperslab {
             rank,

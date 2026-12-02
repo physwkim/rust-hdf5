@@ -285,6 +285,18 @@ impl std::fmt::Display for FormatError {
 
 impl std::error::Error for FormatError {}
 
+impl FormatError {
+    /// The text for a layer refusing its own caller's value: an
+    /// [`InvalidData`](Self::InvalidData) reason without the label that
+    /// blames the file.
+    pub(crate) fn reason(&self) -> String {
+        match self {
+            Self::InvalidData(s) => s.clone(),
+            other => other.to_string(),
+        }
+    }
+}
+
 pub type FormatResult<T> = Result<T, FormatError>;
 
 /// The blocks one full walk of an on-disk tree has entered. A block reached

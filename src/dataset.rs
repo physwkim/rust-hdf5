@@ -21,7 +21,9 @@ use crate::format::selection::check_hyperslab;
 use crate::format::selection::Selection;
 use crate::format::storage_kind::AttributeStorage;
 use crate::io::file_handle::ReadDst;
-use crate::io::reader::{read_image_into_new, DatasetReadInfo, ExternalFileSegment, Hdf5Reader};
+use crate::io::reader::{
+    check_hyperslab_read, read_image_into_new, DatasetReadInfo, ExternalFileSegment, Hdf5Reader,
+};
 use crate::io::writer::{ChunkBytes, ChunkCreateProps, ChunkIndexKind};
 use crate::types::H5Type;
 
@@ -3555,16 +3557,17 @@ impl H5Dataset {
             block: block.to_vec(),
         };
 
-        let selected: Vec<u64> = hyperslab
-            .count
-            .iter()
-            .zip(&hyperslab.block)
-            .map(|(&c, &b)| c.saturating_mul(b))
-            .collect();
-        let n = element_count(&selected, "selection")?;
         self.read_with(|reader, name| {
             let found = reader.locate(name)?;
             let view = found.read_view()?;
+            check_hyperslab_read(view.dims(found.info()), &hyperslab)?;
+            let selected: Vec<u64> = hyperslab
+                .count
+                .iter()
+                .zip(&hyperslab.block)
+                .map(|(&c, &b)| c.saturating_mul(b))
+                .collect();
+            let n = element_count(&selected, "selection")?;
             read_image_into_new(n, |image| {
                 found.read_hyperslab_into(&view, &hyperslab, image)?;
                 to_host_byte_order(image, &found.info().datatype, T::element_size())

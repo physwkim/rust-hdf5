@@ -1025,7 +1025,8 @@ fn check_virtual_mapping(dataset: &str, m: &VirtualMapping) -> IoResult<()> {
         .and_then(|f| Ok(f.nsubs() + parse_source_name(&m.source_dset_name)?.nsubs()))
         .map_err(|e| {
             crate::io::IoError::InvalidState(format!(
-                "virtual dataset '{dataset}' source name: {e}"
+                "virtual dataset '{dataset}' source name: {}",
+                e.reason()
             ))
         })?;
     if unlim_virtual && !unlim_source {
@@ -6442,7 +6443,7 @@ fn validate_region_selection(selection: &Selection, dims: &[u64], path: &str) ->
         crate::io::IoError::InvalidState(format!("region reference over '{path}': {e}"))
     })?;
     let boxes = selection.to_boxes(dims).map_err(|e| {
-        crate::io::IoError::InvalidState(format!("region reference over '{path}': {e}"))
+        crate::io::IoError::InvalidState(format!("region reference over '{path}': {}", e.reason()))
     })?;
     for (start, count) in boxes {
         for (d, (&s, &c)) in start.iter().zip(&count).enumerate() {
