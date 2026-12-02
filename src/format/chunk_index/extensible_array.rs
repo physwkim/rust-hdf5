@@ -125,6 +125,14 @@ pub struct ExtensibleArrayHeader {
 }
 
 impl ExtensibleArrayHeader {
+    /// On-disk length of a header (`H5EA_HEADER_SIZE_FILE`), which depends
+    /// only on the file's address and length widths.
+    pub fn disk_size(ctx: &FormatContext) -> usize {
+        let ss = ctx.sizeof_size as usize;
+        let sa = ctx.sizeof_addr as usize;
+        4 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 6 * ss + sa + 4
+    }
+
     /// Create a new header for unfiltered chunk indexing.
     pub fn new_for_chunks(ctx: &FormatContext) -> Self {
         Self {
@@ -167,16 +175,7 @@ impl ExtensibleArrayHeader {
 
     /// Compute the encoded size (for pre-allocation).
     pub fn encoded_size(&self, ctx: &FormatContext) -> usize {
-        let ss = ctx.sizeof_size as usize;
-        let sa = ctx.sizeof_addr as usize;
-        // signature(4) + version(1) + class_id(1)
-        // + raw_elmt_size(1) + max_nelmts_bits(1) + idx_blk_elmts(1)
-        // + data_blk_min_elmts(1) + sup_blk_min_data_ptrs(1)
-        // + max_dblk_page_nelmts_bits(1)
-        // + 6 * sizeof_size (statistics)
-        // + sizeof_addr (idx_blk_addr)
-        // + checksum(4)
-        4 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 6 * ss + sa + 4
+        Self::disk_size(ctx)
     }
 
     pub fn encode(&self, ctx: &FormatContext) -> Vec<u8> {
@@ -229,7 +228,7 @@ impl ExtensibleArrayHeader {
     pub fn decode(buf: &[u8], ctx: &FormatContext) -> FormatResult<Self> {
         let ss = ctx.sizeof_size as usize;
         let sa = ctx.sizeof_addr as usize;
-        let min_size = 4 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 6 * ss + sa + 4;
+        let min_size = Self::disk_size(ctx);
 
         if buf.len() < min_size {
             return Err(FormatError::BufferTooShort {
@@ -960,6 +959,17 @@ pub struct EaGeometry {
 }
 
 impl EaGeometry {
+    /// On-disk length of the index block (`H5EA_IBLOCK_SIZE`), whose
+    /// elements are `raw_elmt_size` bytes each.
+    pub(crate) fn index_block_size(&self, sizeof_addr: usize, raw_elmt_size: usize) -> usize {
+        4 + 1
+            + 1
+            + sizeof_addr
+            + self.idx_blk_elmts as usize * raw_elmt_size
+            + (self.ndblk_addrs + self.nsblk_addrs) * sizeof_addr
+            + 4
+    }
+
     /// Derive the geometry from the EA creation parameters.
     ///
     /// All parameters originate from a decoded file (the extensible-array

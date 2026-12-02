@@ -165,3 +165,56 @@ fn an_object_header_past_the_end_of_allocation_is_refused_under_swmr_too() {
     }
     std::fs::remove_file(&path).unwrap();
 }
+
+/// Move the one chunked dataset's fixed-array header to 8 bytes before the
+/// end of the file, resealing the object header that holds its address.
+fn with_index_header_at_the_end(mut bytes: Vec<u8>) -> (Vec<u8>, u64) {
+    let find = |b: &[u8], pat: &[u8]| b.windows(pat.len()).position(|w| w == pat);
+    let from = find(&bytes, b"FAHD").unwrap() as u64;
+    let to = bytes.len() as u64 - 8;
+    let mut heads: Vec<usize> = (0..bytes.len() - 4)
+        .filter(|&i| &bytes[i..i + 4] == b"OHDR")
+        .collect();
+    heads.push(bytes.len());
+    for w in heads.windows(2) {
+        let (s, e) = (w[0], w[1]);
+        assert_eq!(
+            checksum_metadata(&bytes[s..e - 4]).to_le_bytes(),
+            bytes[e - 4..e]
+        );
+        if let Some(j) = find(&bytes[s..e], &from.to_le_bytes()) {
+            bytes[s + j..s + j + 8].copy_from_slice(&to.to_le_bytes());
+            let sum = checksum_metadata(&bytes[s..e - 4]);
+            bytes[e - 4..e].copy_from_slice(&sum.to_le_bytes());
+            return (bytes, to);
+        }
+    }
+    panic!("no object header holds the index address");
+}
+
+#[test]
+fn a_chunk_index_header_crossing_the_end_of_allocation_is_refused() {
+    let path = tmp("index");
+    let file = H5File::options().create(&path).unwrap();
+    file.new_dataset::<u8>()
+        .shape([64])
+        .chunk(&[16])
+        .create("k")
+        .unwrap()
+        .write_raw(&[0xC2u8; 64])
+        .unwrap();
+    file.close().unwrap();
+    let (bytes, at) = with_index_header_at_the_end(std::fs::read(&path).unwrap());
+    std::fs::write(&path, &bytes).unwrap();
+    let err = H5File::open(&path)
+        .and_then(|f| f.dataset("k")?.read_raw::<u8>())
+        .err()
+        .unwrap()
+        .to_string();
+    let want = format!(
+        "addr overflow, addr = {at}, size = 28, eoa = {}",
+        bytes.len()
+    );
+    assert!(err.contains(&want), "{err}");
+    std::fs::remove_file(&path).unwrap();
+}

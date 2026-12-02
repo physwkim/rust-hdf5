@@ -51,6 +51,12 @@ pub struct FixedArrayHeader {
 }
 
 impl FixedArrayHeader {
+    /// On-disk length of a header (`H5FA_HEADER_SIZE_FILE`), which depends
+    /// only on the file's address and length widths.
+    pub fn disk_size(ctx: &FormatContext) -> usize {
+        4 + 1 + 1 + 1 + 1 + ctx.sizeof_size as usize + ctx.sizeof_addr as usize + 4
+    }
+
     /// Create a new header for unfiltered chunk indexing.
     pub fn new_for_chunks(ctx: &FormatContext, num_elmts: u64) -> Self {
         Self {
@@ -133,13 +139,7 @@ impl FixedArrayHeader {
 
     /// Compute the encoded size (for pre-allocation).
     pub fn encoded_size(&self, ctx: &FormatContext) -> usize {
-        let ss = ctx.sizeof_size as usize;
-        let sa = ctx.sizeof_addr as usize;
-        // signature(4) + version(1) + client_id(1)
-        // + element_size(1) + max_dblk_page_nelmts_bits(1)
-        // + num_elmts(sizeof_size) + data_blk_addr(sizeof_addr)
-        // + checksum(4)
-        4 + 1 + 1 + 1 + 1 + ss + sa + 4
+        Self::disk_size(ctx)
     }
 
     pub fn encode(&self, ctx: &FormatContext) -> Vec<u8> {
@@ -167,7 +167,7 @@ impl FixedArrayHeader {
     pub fn decode(buf: &[u8], ctx: &FormatContext) -> FormatResult<Self> {
         let ss = ctx.sizeof_size as usize;
         let sa = ctx.sizeof_addr as usize;
-        let min_size = 4 + 1 + 1 + 1 + 1 + ss + sa + 4;
+        let min_size = Self::disk_size(ctx);
 
         if buf.len() < min_size {
             return Err(FormatError::BufferTooShort {

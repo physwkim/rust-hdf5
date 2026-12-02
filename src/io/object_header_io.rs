@@ -36,10 +36,9 @@ use crate::format::messages::{
 };
 use crate::format::object_header::{ObjectHeader, ObjectHeaderMessage};
 use crate::format::sohm::{SharedLocation, SharedMessagePointer};
-use crate::format::BlockReader;
 use crate::format::{FormatError, UNDEF_ADDR};
 use crate::io::file_handle::FileHandle;
-use crate::io::reader::AttrForm;
+use crate::io::reader::{AttrForm, HandleBlockReader};
 use crate::io::{FileMeta, IoResult};
 
 /// Bound on the number of continuation blocks followed per header.
@@ -913,35 +912,4 @@ pub(crate) fn read_datatype_message(
     }
     let (dt, _) = DatatypeMessage::decode(&msg.data, &meta.ctx)?;
     Ok(dt)
-}
-
-/// A [`BlockReader`] over the file handle, for the fractal heaps a shared
-/// message index keeps its bodies in.
-struct HandleBlockReader<'a> {
-    handle: &'a FileHandle,
-}
-
-impl BlockReader for HandleBlockReader<'_> {
-    fn read_block(&mut self, offset: u64, len: usize) -> crate::format::FormatResult<Vec<u8>> {
-        self.handle
-            .read_at(offset, len)
-            .map_err(|e| fractal_heap_read_failed(offset, e))
-    }
-
-    fn load_block(
-        &mut self,
-        offset: u64,
-        initial: usize,
-        final_len: &dyn Fn(&[u8]) -> usize,
-    ) -> crate::format::FormatResult<Vec<u8>> {
-        self.handle
-            .load_speculative(offset, initial, final_len)
-            .map_err(|e| fractal_heap_read_failed(offset, e))
-    }
-}
-
-fn fractal_heap_read_failed(offset: u64, e: std::io::Error) -> FormatError {
-    FormatError::InvalidData(format!(
-        "fractal heap block read failed at {offset:#x}: {e}"
-    ))
 }

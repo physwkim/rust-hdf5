@@ -732,7 +732,7 @@ impl<'a> CatalogWalk<'a> {
         // which the superblock extension may have overridden.
         let snod_size = self.meta.btree.symbol_table_node_size(sa, ss);
         for snod_addr in snod_addrs {
-            let snod_buf = self.handle.read_at_most(snod_addr, snod_size)?;
+            let snod_buf = self.handle.read_at(snod_addr, snod_size)?;
             let snod =
                 SymbolTableNode::decode(&snod_buf, sa, ss, self.meta.btree.sym_leaf_max_entries())?;
 
@@ -4390,7 +4390,7 @@ impl Hdf5Reader {
         // the file's K values; reading exactly that much also bounds what a
         // corrupt address can pull in.
         let node_size = meta.btree.snode_btree_node_size(sizeof_addr, sizeof_size);
-        let buf = handle.read_at_most(tree_addr, node_size)?;
+        let buf = handle.read_at(tree_addr, node_size)?;
         let node = BTreeV1Node::decode(
             &buf,
             sizeof_addr,
@@ -7764,9 +7764,9 @@ impl Hdf5Reader {
 /// Adapts a `FileHandle` to the `BlockReader` trait used by the fractal-heap
 /// walker, so heap blocks can be fetched from the open file.
 ///
-/// The handle is shared, not exclusive: every read goes through
-/// `FileHandle::read_at_most`, which takes `&self`, so the writer can walk a
-/// structure it is about to free while holding only `&self` itself.
+/// The handle is shared, not exclusive: every read takes `&self`, so the
+/// writer can walk a structure it is about to free while holding only
+/// `&self` itself.
 pub(crate) struct HandleBlockReader<'a> {
     pub(crate) handle: &'a FileHandle,
 }
@@ -8043,11 +8043,8 @@ pub(crate) fn collect_object_attributes(
 
 impl BlockReader for HandleBlockReader<'_> {
     fn read_block(&mut self, offset: u64, len: usize) -> crate::format::FormatResult<Vec<u8>> {
-        // `read_at_most`, not `read_at`: a metadata block allocated at the end
-        // of the file can be shorter on disk than its nominal size, and every
-        // decoder re-checks the length it needs.
         self.handle
-            .read_at_most(offset, len)
+            .read_at(offset, len)
             .map_err(|e| metadata_block_read_failed(offset, e))
     }
 
@@ -8677,16 +8674,18 @@ mod tests {
         // B-tree v1 node: after heap data
         let btree_addr = heap_data_addr + heap_data_size as u64;
         // B-tree header: TREE(4) + type(1) + level(1) + entries_used(2) + left(sa) + right(sa)
-        // Plus interleaved keys/children: key[0](ss), child[0](sa), key[1](ss)
-        let btree_size = 4 + 1 + 1 + 2 + 2 * sa + 2 * ss + sa;
+        // Plus interleaved keys/children for the full 2K entries of a node
+        // (K = btree_internal_k = 32), of which only key[0], child[0] and key[1] are used.
+        let btree_size = 4 + 1 + 1 + 2 + 2 * sa + 65 * ss + 64 * sa;
         let btree_size_aligned = (btree_size + 7) & !7;
 
         // SNOD: after B-tree
         let snod_addr = btree_addr + btree_size_aligned as u64;
         // SNOD header: SNOD(4) + version(1) + reserved(1) + num_symbols(2)
-        // + 1 entry: name_offset(ss) + obj_header_addr(sa) + cache_type(4) + reserved(4) + scratch(16)
+        // + 2 * sym_leaf_k entries of name_offset(ss) + obj_header_addr(sa) + cache_type(4)
+        // + reserved(4) + scratch(16), of which only the first is used.
         let entry_size = ss + sa + 4 + 4 + 16;
-        let snod_size = 8 + entry_size;
+        let snod_size = 8 + 2 * 4 * entry_size;
         let snod_size_aligned = (snod_size + 7) & !7;
 
         // Dataset object header (v1): after SNOD

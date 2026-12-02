@@ -174,7 +174,7 @@ pub(crate) fn read_stab(
 
     for snod_addr in snod_addrs {
         out.extents.blocks.push((snod_addr, snod_size as u64));
-        let buf = handle.read_at_most(snod_addr, snod_size)?;
+        let buf = handle.read_at(snod_addr, snod_size)?;
         let snod = SymbolTableNode::decode(&buf, sa, ss, meta.btree.sym_leaf_max_entries())?;
         for entry in &snod.entries {
             let name = local_heap_get_string(&heap_data, entry.name_offset)?;
@@ -222,7 +222,7 @@ fn collect_snods(
     let sa = meta.ctx.sizeof_addr as usize;
     let ss = meta.ctx.sizeof_size as usize;
     let node_size = meta.btree.snode_btree_node_size(sa, ss);
-    let buf = handle.read_at_most(tree_addr, node_size)?;
+    let buf = handle.read_at(tree_addr, node_size)?;
     let node = BTreeV1Node::decode(&buf, sa, ss, meta.btree.snode_max_entries())?;
     check_child_level(node.level, expected)?;
     walked.enter(tree_addr, "symbol table B-tree node")?;

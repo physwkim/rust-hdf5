@@ -115,7 +115,7 @@ pub(crate) fn read_dense_attribute_records<R: BlockReader>(
     let heap = FractalHeapHeader::read(ainfo.fractal_heap_address, ctx, reader)?;
     let blocks = collect_managed_blocks(&heap, ctx, reader)?;
 
-    let bt2_buf = reader.read_block(ainfo.name_btree_address, 256)?;
+    let bt2_buf = reader.read_block(ainfo.name_btree_address, Bt2Header::disk_size(ctx))?;
     let bt2 = Bt2Header::decode(&bt2_buf, ctx)?;
     if bt2.record_type != BT2_TYPE_ATTR_NAME {
         return Err(FormatError::InvalidData(format!(

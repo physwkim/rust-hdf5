@@ -300,14 +300,14 @@ fn memo_slot<V>(slot: &mut Option<Arc<V>>, load: impl FnOnce() -> IoResult<V>) -
     Ok(value)
 }
 
-/// Read up to `len` bytes at `addr` and decode them as one index block.
+/// Read the `len` bytes at `addr` and decode them as one index block.
 fn read_block<T>(
     handle: &FileHandle,
     addr: u64,
     len: usize,
     decode: impl Fn(&[u8]) -> FormatResult<T>,
 ) -> IoResult<T> {
-    let buf = handle.read_at_most(addr, len)?;
+    let buf = handle.read_at(addr, len)?;
     Ok(decode(&buf)?)
 }
 
@@ -358,7 +358,7 @@ fn find_fixed_array(
 ) -> IoResult<Option<ChunkRecord>> {
     let ctx = view.ctx;
     let info = memo_slot(&mut blocks.fa_header, || {
-        let hdr = read_block(handle, view.addr, 256, |b| {
+        let hdr = read_block(handle, view.addr, FixedArrayHeader::disk_size(&ctx), |b| {
             FixedArrayHeader::decode(b, &ctx)
         })?;
         let filtered = hdr.client_id == fa::FA_CLIENT_FILT_CHUNK;
@@ -504,9 +504,12 @@ fn find_extensible_array(
     let ctx = view.ctx;
     let sa = ctx.sizeof_addr as usize;
     let info = memo_slot(&mut blocks.ea_header, || {
-        let hdr = read_block(handle, view.addr, 256, |b| {
-            ExtensibleArrayHeader::decode(b, &ctx)
-        })?;
+        let hdr = read_block(
+            handle,
+            view.addr,
+            ExtensibleArrayHeader::disk_size(&ctx),
+            |b| ExtensibleArrayHeader::decode(b, &ctx),
+        )?;
         let geo = hdr.geometry()?;
         let filtered = hdr.class_id == ea::EA_CLS_FILT_CHUNK;
         let size_len = if filtered {
@@ -545,15 +548,8 @@ fn find_extensible_array(
     };
     let index = memo_slot(&mut blocks.ea_index, || {
         let n = geo.idx_blk_elmts as usize;
-        let len = 4
-            + 1
-            + 1
-            + sa
-            + n * info.raw_elmt_size
-            + geo.ndblk_addrs * sa
-            + geo.nsblk_addrs * sa
-            + 4;
-        let buf = handle.read_at_most(info.idx_blk_addr, len)?;
+        let len = geo.index_block_size(sa, info.raw_elmt_size);
+        let buf = handle.read_at(info.idx_blk_addr, len)?;
         Ok(if info.filtered {
             let b = ea::FilteredIndexBlock::decode(
                 &buf,
@@ -761,7 +757,9 @@ fn find_btree_v2(
     let ctx = view.ctx;
     let rank = coords.len();
     let info = memo_slot(&mut blocks.bt2_header, || {
-        let hdr = read_block(handle, view.addr, 256, |b| Bt2Header::decode(b, &ctx))?;
+        let hdr = read_block(handle, view.addr, Bt2Header::disk_size(&ctx), |b| {
+            Bt2Header::decode(b, &ctx)
+        })?;
         let filtered = hdr.record_type != BT2_TYPE_CHUNK_UNFILT;
         // An unfiltered record is the scaled offsets and the address, nothing
         // else; any other width would misalign every record after the first.

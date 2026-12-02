@@ -145,6 +145,14 @@ pub struct Bt2Header {
 }
 
 impl Bt2Header {
+    /// On-disk length of a header (`H5B2_HEADER_SIZE_FILE`), which depends
+    /// only on the file's address and length widths.
+    pub fn disk_size(ctx: &FormatContext) -> usize {
+        let sa = ctx.sizeof_addr as usize;
+        let ss = ctx.sizeof_size as usize;
+        4 + 1 + 1 + 4 + 2 + 2 + 1 + 1 + sa + 2 + ss + 4
+    }
+
     /// Create a new B-tree v2 header for unfiltered chunk indexing.
     ///
     /// `ndims` is the number of dataset dimensions.
@@ -187,13 +195,7 @@ impl Bt2Header {
 
     /// Compute the encoded size (for pre-allocation).
     pub fn encoded_size(&self, ctx: &FormatContext) -> usize {
-        let sa = ctx.sizeof_addr as usize;
-        let ss = ctx.sizeof_size as usize;
-        // signature(4) + version(1) + type(1) + node_size(4) + record_size(2)
-        // + depth(2) + split_percent(1) + merge_percent(1)
-        // + root_node_addr(sa) + num_records_in_root(2) + total_num_records(ss)
-        // + checksum(4)
-        4 + 1 + 1 + 4 + 2 + 2 + 1 + 1 + sa + 2 + ss + 4
+        Self::disk_size(ctx)
     }
 
     pub fn encode(&self, ctx: &FormatContext) -> Vec<u8> {
@@ -224,7 +226,7 @@ impl Bt2Header {
     pub fn decode(buf: &[u8], ctx: &FormatContext) -> FormatResult<Self> {
         let sa = ctx.sizeof_addr as usize;
         let ss = ctx.sizeof_size as usize;
-        let min_size = 4 + 1 + 1 + 4 + 2 + 2 + 1 + 1 + sa + 2 + ss + 4;
+        let min_size = Self::disk_size(ctx);
 
         if buf.len() < min_size {
             return Err(FormatError::BufferTooShort {
@@ -818,9 +820,7 @@ pub fn collect_btree_v2_extents<R: BlockReader>(
     ctx: &FormatContext,
     reader: &mut R,
 ) -> FormatResult<Vec<(u64, u64)>> {
-    // The header's on-disk size depends only on the address/length widths, so
-    // a generous prefix read covers it.
-    let buf = reader.read_block(header_addr, 256)?;
+    let buf = reader.read_block(header_addr, Bt2Header::disk_size(ctx))?;
     let header = Bt2Header::decode(&buf, ctx)?;
     let walk = walk_btree_v2(&header, ctx, reader)?;
     let mut extents = Vec::with_capacity(walk.node_addrs.len() + 1);

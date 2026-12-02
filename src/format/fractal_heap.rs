@@ -1007,7 +1007,7 @@ fn huge_object_records<R: BlockReader>(
             "fractal heap has a huge object ID but no huge-object B-tree".into(),
         ));
     }
-    let hdr_buf = reader.read_block(header.huge_bt2_addr, 256)?;
+    let hdr_buf = reader.read_block(header.huge_bt2_addr, Bt2Header::disk_size(ctx))?;
     let bt2 = Bt2Header::decode(&hdr_buf, ctx)?;
     let records = collect_btree_v2_records(&bt2, ctx, reader)?;
 

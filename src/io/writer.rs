@@ -188,7 +188,7 @@ impl<'a> Bt2Walk<'a> {
         use crate::format::chunk_index::btree_v2::{Bt2InternalNode, Bt2LeafNode, Bt2NodeBlock};
 
         self.walked.enter(addr, "v2 B-tree node")?;
-        let buf = self.handle.read_at_most(addr, self.node_size as usize)?;
+        let buf = self.handle.read_at(addr, self.node_size as usize)?;
         if depth == 0 {
             let leaf = Bt2LeafNode::decode(&buf, nrec, self.record_size)?;
             self.records.extend_from_slice(&leaf.record_data);
@@ -293,7 +293,7 @@ impl<'a> BtreeV1Walk<'a> {
         let rank = self.chunk_dims.len();
         let sa = self.ctx.sizeof_addr as usize;
         let node_size = self.config.chunk_btree_node_size(sa, rank);
-        let buf = self.handle.read_at_most(addr, node_size)?;
+        let buf = self.handle.read_at(addr, node_size)?;
         let node = ChunkBTreeV1Node::decode(&buf, sa, rank, self.config.chunk_max_entries())?;
         check_child_level(node.level, expected)?;
         self.walked.enter(addr, "chunk B-tree node")?;
@@ -3883,7 +3883,8 @@ fn rebuild_dataset(
                     // (write_chunk consults whichever applies).
                     let (ea_header, chunk_size_len, ea_iblk, filt_iblk) =
                         handle.load_metadata(|| {
-                            let hdr_buf = handle.read_at_most(*index_address, 256)?;
+                            let hdr_buf = handle
+                                .read_at(*index_address, ExtensibleArrayHeader::disk_size(ctx))?;
                             let ea_header = ExtensibleArrayHeader::decode(&hdr_buf, ctx)?;
                             let geo = ea_header.geometry()?;
                             let (idx_blk_elmts, ndblk_addrs, nsblk_addrs) =
@@ -3909,7 +3910,14 @@ fn rebuild_dataset(
                                     nsblk_addrs,
                                 );
                                 let fib = if ea_iblk_addr != UNDEF_ADDR {
-                                    let iblk_buf = handle.read_at_most(ea_iblk_addr, 65536)?;
+                                    let raw = FilteredChunkEntry::raw_size(
+                                        ctx.sizeof_addr,
+                                        chunk_size_len,
+                                    ) as usize;
+                                    let iblk_buf = handle.read_at(
+                                        ea_iblk_addr,
+                                        geo.index_block_size(ctx.sizeof_addr as usize, raw),
+                                    )?;
                                     FilteredIndexBlock::decode(
                                         &iblk_buf,
                                         ctx,
@@ -3929,7 +3937,9 @@ fn rebuild_dataset(
                                 (placeholder, Some(fib))
                             } else {
                                 let eib = if ea_iblk_addr != UNDEF_ADDR {
-                                    let iblk_buf = handle.read_at_most(ea_iblk_addr, 65536)?;
+                                    let sa = ctx.sizeof_addr as usize;
+                                    let iblk_buf = handle
+                                        .read_at(ea_iblk_addr, geo.index_block_size(sa, sa))?;
                                     ExtensibleArrayIndexBlock::decode(
                                         &iblk_buf,
                                         ctx,
@@ -3980,7 +3990,8 @@ fn rebuild_dataset(
                 // reconstruct through the same decode owner; only
                 // pages the bitmap marks initialized are decoded.
                 let loaded = handle.load_metadata(|| {
-                    let hdr_buf = handle.read_at_most(*index_address, 256)?;
+                    let hdr_buf =
+                        handle.read_at(*index_address, FixedArrayHeader::disk_size(ctx))?;
                     let fa_header = FixedArrayHeader::decode(&hdr_buf, ctx)?;
                     let is_filtered = fa_header.client_id == FA_CLIENT_FILT_CHUNK;
                     let chunk_size_len = if is_filtered {
@@ -3997,7 +4008,7 @@ fn rebuild_dataset(
                     }
                     fa_header.check_fits(ctx, file_size)?;
                     let dblk_size = fixed_array_dblk_disk_size(ctx, &fa_header)? as usize;
-                    let dblk_buf = handle.read_at_most(fa_header.data_blk_addr, dblk_size)?;
+                    let dblk_buf = handle.read_at(fa_header.data_blk_addr, dblk_size)?;
                     let fa_dblk =
                         decode_fixed_array_dblk(ctx, &fa_header, &dblk_buf, chunk_size_len)?;
                     Ok::<_, crate::io::IoError>(Some((fa_header, fa_dblk)))
@@ -4036,7 +4047,7 @@ fn rebuild_dataset(
                 // The header and the walk are one load: every node is
                 // placed by the header the walk started from.
                 let loaded = handle.load_metadata(|| {
-                    let hdr_buf = handle.read_at_most(*index_address, 256)?;
+                    let hdr_buf = handle.read_at(*index_address, Bt2Header::disk_size(ctx))?;
                     let bt2_hdr = Bt2Header::decode(&hdr_buf, ctx)?;
                     let is_filt = match bt2_hdr.record_type {
                         BT2_TYPE_CHUNK_UNFILT => Some(false),
