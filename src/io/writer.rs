@@ -34,7 +34,7 @@ use crate::format::free_space::{
 use crate::format::local_heap::{
     local_heap_header_size, LocalHeapHeader, LocalHeapImage, LOCAL_HEAP_FREE_NULL,
 };
-use crate::format::messages::attr_info::AttributeInfoMessage;
+use crate::format::messages::attr_info::{AttributeInfoMessage, MAX_CREATION_ORDER_INDEX};
 use crate::format::messages::attribute::{
     AttributeEntry, AttributeMessage, ATTR_FLAG_SPACE_SHARED, ATTR_FLAG_TYPE_SHARED,
 };
@@ -2137,6 +2137,19 @@ enum AttrChange<'a> {
     /// Gives `name` a value converted into its own type and shape:
     /// `H5O__attr_write`, which changes nothing else.
     Value(&'a str),
+}
+
+/// Whether an object whose attributes track creation order has no index
+/// left for a new one: `H5O__attr_create` refuses it once `max_crt_idx`
+/// stands at `H5O_MAX_CRT_ORDER_IDX` (H5Oattribute.c:287 at eeba6ab8).
+fn creation_index_exhausted(info: Option<&AttrInfo>) -> bool {
+    info.is_some_and(|i| i.max_crt_idx == MAX_CREATION_ORDER_INDEX)
+}
+
+fn creation_index_error(name: &str) -> crate::io::IoError {
+    crate::io::IoError::InvalidState(format!(
+        "attribute '{name}': creation index can't be incremented"
+    ))
 }
 
 /// Take an object's attributes into the append session, or refuse the reopen.
@@ -17620,36 +17633,39 @@ impl Hdf5Writer {
                 // leaves its `crt_idx` alone: the attribute was not created
                 // again, so its creation index does not move.
                 entry.set_creation_index(attrs[pos].creation_index());
-                Some(std::mem::replace(&mut attrs[pos], entry))
-            } else {
-                // `H5O__attr_create` stamps the set's running maximum onto the
-                // new attribute and post-increments it — but only a create
-                // reaches for it.
-                entry.set_creation_index(match origin {
-                    Created => {
-                        let max_compact = self
-                            .attr_phase_change
-                            .lock()
-                            .get(&scope)
-                            .copied()
-                            .unwrap_or(AttrPhaseChange::DEFAULT)
-                            .max_compact;
-                        let mut infos = self.attr_info.lock();
-                        let info = infos.entry(scope).or_default();
-                        info.dense |= info.nattrs == u64::from(max_compact);
-                        info.nattrs += 1;
-                        tracked.then(|| {
-                            let next = info.max_crt_idx;
-                            info.max_crt_idx = next.saturating_add(1);
-                            next
-                        })
-                    }
-                    Rewritten(kept) => kept,
-                });
-                attrs.push(entry);
-                None
+                return Ok(Some(std::mem::replace(&mut attrs[pos], entry)));
             }
-        })?;
+            // `H5O__attr_create` stamps the set's running maximum onto the
+            // new attribute and post-increments it — but only a create
+            // reaches for it.
+            let index = match origin {
+                Created => {
+                    let max_compact = self
+                        .attr_phase_change
+                        .lock()
+                        .get(&scope)
+                        .copied()
+                        .unwrap_or(AttrPhaseChange::DEFAULT)
+                        .max_compact;
+                    let mut infos = self.attr_info.lock();
+                    if tracked && creation_index_exhausted(infos.get(&scope)) {
+                        return Err(creation_index_error(entry.name()));
+                    }
+                    let info = infos.entry(scope).or_default();
+                    info.dense |= info.nattrs == u64::from(max_compact);
+                    info.nattrs += 1;
+                    tracked.then(|| {
+                        let next = info.max_crt_idx;
+                        info.max_crt_idx = next.saturating_add(1);
+                        next
+                    })
+                }
+                Rewritten(kept) => kept,
+            };
+            entry.set_creation_index(index);
+            attrs.push(entry);
+            Ok(None)
+        })??;
         match old {
             Some(old) => self.release_attr_vlen(&old),
             None => Ok(()),
@@ -17755,8 +17771,9 @@ impl Hdf5Writer {
                     })
                 })
                 .and_then(|a| a.replace_value(data))
+                .ok_or(())
         })?
-        .ok_or_else(|| {
+        .map_err(|()| {
             crate::io::IoError::InvalidState(format!(
                 "attribute '{}' is no longer the one its value was converted for",
                 stored.name
@@ -17780,7 +17797,7 @@ impl Hdf5Writer {
         name: &str,
         value: &str,
     ) -> IoResult<()> {
-        let origin = self.evict_attr(
+        let origin = self.evict_for_value(
             target,
             AttrChange::Write(
                 name,
@@ -17802,7 +17819,7 @@ impl Hdf5Writer {
         dims: &[u64],
     ) -> IoResult<()> {
         let dataspace = DataspaceMessage::extent(dims, None)?;
-        let origin = self.evict_attr(
+        let origin = self.evict_for_value(
             target,
             AttrChange::Write(name, &DatatypeMessage::vlen_string_utf8(), &dataspace),
         )?;
@@ -18262,7 +18279,7 @@ impl Hdf5Writer {
             base: Box::new(DatatypeMessage::object_reference(&self.ctx)),
         };
         let dataspace = DataspaceMessage::simple(&[lists.len() as u64]);
-        let origin = self.evict_attr(
+        let origin = self.evict_for_value(
             target,
             AttrChange::Write(DIMENSION_LIST, &datatype, &dataspace),
         )?;
@@ -18521,20 +18538,39 @@ impl Hdf5Writer {
         self.record_attr_lookup(scope, name)?;
         self.refuse_releasing_attribute(scope, name)?;
         self.forget_attribute_reference(scope, name);
-        let old = self.with_attr_list(scope, |attrs| {
-            attrs
-                .iter()
-                .position(|a| a.name() == name)
-                .map(|pos| attrs.remove(pos))
+        let removed = self.with_attr_list(scope, |attrs| {
+            let pos = attrs.iter().position(|a| a.name() == name).ok_or(())?;
+            Ok::<_, ()>(attrs.remove(pos))
         })?;
-        match old {
-            Some(old) => {
-                let origin = Rewritten(old.creation_index());
-                self.release_attr_vlen(&old)?;
-                Ok(origin)
+        let Ok(old) = removed else {
+            return Ok(Created);
+        };
+        let origin = Rewritten(old.creation_index());
+        self.release_attr_vlen(&old)?;
+        Ok(origin)
+    }
+
+    /// [`evict_attr`](Self::evict_attr) for a write that allocates its value
+    /// before inserting it: a create the object has no creation index left
+    /// for is refused here, before anything is allocated.
+    fn evict_for_value(
+        &self,
+        target: AttrTarget<'_>,
+        change: AttrChange<'_>,
+    ) -> IoResult<AttrOrigin> {
+        let origin = self.evict_attr(target, change)?;
+        if let Created = origin {
+            let (AttrChange::Write(name, ..)
+            | AttrChange::Recreate(name)
+            | AttrChange::Value(name)) = change;
+            let scope = self.target_scope(target)?;
+            if self.scope_attr_order(scope).is_tracked()
+                && creation_index_exhausted(self.attr_info.lock().get(&scope))
+            {
+                return Err(creation_index_error(name));
             }
-            None => Ok(Created),
         }
+        Ok(origin)
     }
 
     /// Release the global-heap objects a superseded attribute owned.
@@ -18569,11 +18605,11 @@ impl Hdf5Writer {
     /// Run `f` on the attribute list of `scope`, which
     /// [`attr_scope`](Self::attr_scope) answered — the accessor every
     /// attribute mutation shares.
-    fn with_attr_list<R>(
+    fn with_attr_list<R, E>(
         &self,
         scope: AttrScope,
-        f: impl FnOnce(&mut Vec<AttributeEntry>) -> R,
-    ) -> IoResult<R> {
+        f: impl FnOnce(&mut Vec<AttributeEntry>) -> Result<R, E>,
+    ) -> IoResult<Result<R, E>> {
         // An attribute sharing a committed datatype is a count on its header,
         // so every type whose share count the change moves is marked.
         let shared = |attrs: &[AttributeEntry]| {
@@ -18601,27 +18637,17 @@ impl Hdf5Writer {
             out
         };
         let out = match scope {
-            AttrScope::Root => {
-                self.reattribute(AttrScope::Root);
-                change(self.root_attributes.lock().entries_mut())
-            }
-            AttrScope::Group(gi) => {
-                self.reattribute(AttrScope::Group(gi));
-                change(self.grp(gi).lock().attributes.entries_mut())
-            }
-            AttrScope::Dataset(index) => {
-                self.reattribute(AttrScope::Dataset(index));
-                change(self.ds(index).lock().attributes.entries_mut())
-            }
-            AttrScope::Kept(k) => {
-                self.reattribute(AttrScope::Kept(k));
-                change(&mut self.adopted.lock()[k].attributes)
-            }
+            AttrScope::Root => change(self.root_attributes.lock().entries_mut()),
+            AttrScope::Group(gi) => change(self.grp(gi).lock().attributes.entries_mut()),
+            AttrScope::Dataset(index) => change(self.ds(index).lock().attributes.entries_mut()),
+            AttrScope::Kept(k) => change(&mut self.adopted.lock()[k].attributes),
             AttrScope::Datatype(i) => {
-                self.reattribute(AttrScope::Datatype(i));
                 change(self.committed_datatypes.lock()[i].attributes.entries_mut())
             }
         };
+        if out.is_ok() {
+            self.reattribute(scope);
+        }
         moved.sort_unstable();
         moved.dedup();
         self.dirty_type_headers(moved);
