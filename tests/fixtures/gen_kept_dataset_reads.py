@@ -6,9 +6,14 @@ session's reopen keeps by their bytes, one per reason it keeps one.
     attr_bad, attr_bad_alias : one dataset, two hard links; its attributes
                                "good" (7) and "r" come before "zq_bad",
                                which has version 9
-    in_kept                  : a group whose attribute "zq_gbad" has version
-                               9, holding "d" (int32 0..3), "alias" (a hard
-                               link to "plain") and "soft" (-> /plain)
+    in_kept, in_kept2        : one group, two hard links; its attribute "g"
+                               (3) comes before "zq_gbad", which has version
+                               9; it holds "d" (int32 0..3), "alias" (a hard
+                               link to "plain"), "soft" (-> /plain), "kid" (a
+                               hard link to the group "kid", attribute
+                               "k" = 1), "t" (a committed int16) and "sub" (a
+                               group with attribute "a" = 5 holding "x",
+                               int32 0..2)
     vds_kept                 : virtual, over "plain", with an attribute
                                "zq_vbad" of version 9
     refs                     : object references to attr_bad, in_kept/d and
@@ -79,11 +84,13 @@ def lookup3(key):
 
 def patch(b, at, new, sig):
     """Overwrite b[at:] with `new`, then reseal the checksummed block with
-    signature `sig` that holds it (None for an unchecksummed v1 node)."""
+    signature `sig` that holds it (None for an unchecksummed v1 node; OHDR
+    for any chunk of a version-2 object header, OHDR or OCHK)."""
     if sig is None:
         b[at:at + len(new)] = new
         return
-    start = bytes(b).rfind(sig, 0, at)
+    sigs = [b"OHDR", b"OCHK"] if sig == b"OHDR" else [sig]
+    start = max(bytes(b).rfind(s, 0, at) for s in sigs)
     end = next(e for e in range(at + len(new), start + 65536)
                if struct.unpack("<I", bytes(b[e:e + 4]))[0] == lookup3(bytes(b[start:e])))
     b[at:at + len(new)] = new
@@ -99,20 +106,24 @@ def header_addr(path, name):
 
 
 def v2_messages(b, addr):
-    """(type, body offset, body size) of each message in chunk 0 of the
-    version-2 object header at `addr`."""
+    """(type, body offset, body size) of each message of the version-2
+    object header at `addr`, chunk 0 first, then each continuation chunk."""
     assert b[addr:addr + 4] == b"OHDR" and b[addr + 4] == 2
     flags = b[addr + 5]
     p = addr + 6 + (16 if flags & 0x20 else 0) + (4 if flags & 0x10 else 0)
     n = 1 << (flags & 3)
-    end = p + n + int.from_bytes(b[p:p + n], "little")
-    p += n
+    chunks = [(p + n, p + n + int.from_bytes(b[p:p + n], "little"))]
     out = []
-    while p + 4 <= end:
-        t, size = b[p], int.from_bytes(b[p + 1:p + 3], "little")
-        p += 4 + (2 if flags & 0x04 else 0)
-        out.append((t, p, size))
-        p += size
+    while chunks:
+        p, end = chunks.pop(0)
+        while p + 4 <= end:
+            t, size = b[p], int.from_bytes(b[p + 1:p + 3], "little")
+            p += 4 + (2 if flags & 0x04 else 0)
+            out.append((t, p, size))
+            if t == 0x10:
+                ca, cl = struct.unpack_from("<QQ", b, p)
+                chunks.append((ca + 4, ca + cl - 4))
+            p += size
     return out
 
 
@@ -147,10 +158,18 @@ with h5py.File(LATEST, "w", libver="latest") as f:
     f["attr_bad"].attrs["zq_bad"] = np.int32(1)
     f["attr_bad_alias"] = f["attr_bad"]
     g = f.create_group("in_kept")
+    g.attrs["g"] = np.int32(3)
     g.attrs["zq_gbad"] = np.int32(1)
     g["d"] = np.arange(3, dtype="<i4")
     g["alias"] = f["plain"]
     g["soft"] = h5py.SoftLink("/plain")
+    f.create_group("kid").attrs["k"] = np.int32(1)
+    g["kid"] = f["kid"]
+    g["t"] = np.dtype("<i2")
+    sub = g.create_group("sub")
+    sub.attrs["a"] = np.int32(5)
+    sub["x"] = np.arange(2, dtype="<i4")
+    f["in_kept2"] = g
     f["nlink_bad"] = np.arange(5, dtype="<i4")
     f["nlink_bad2"] = f["nlink_bad"]
     f.create_dataset("ea_bad", data=np.arange(8, dtype="<i4"), maxshape=(None,), chunks=(2,))

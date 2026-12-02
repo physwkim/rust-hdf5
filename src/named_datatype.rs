@@ -30,6 +30,11 @@ pub struct H5NamedDatatype {
 impl H5NamedDatatype {
     pub(crate) fn open(file_inner: SharedInner, name: String) -> Result<Self> {
         let (file_inner, name) = crate::file::route(&file_inner, &name)?;
+        if let H5FileInner::Writer(writer) = &*borrow_inner(&file_inner) {
+            if writer.is_kept(&name) {
+                writer.open_kept(&name)?;
+            }
+        }
         let handle = Self { file_inner, name };
         handle.with_reader(|reader, name| Ok(reader.named_datatype_info(name).map(drop)?))?;
         Ok(handle)
@@ -85,6 +90,9 @@ impl H5NamedDatatype {
         let inner = borrow_inner(&self.file_inner);
         match &*inner {
             H5FileInner::Reader(reader) => f(reader, &self.name),
+            H5FileInner::Writer(writer) if writer.is_kept(&self.name) => {
+                writer.read_kept(&self.name, f)
+            }
             H5FileInner::Writer(writer) => writer.read_live_object(
                 crate::io::writer::LiveObject::NamedDatatype(&self.name),
                 |reader| f(reader, &self.name),

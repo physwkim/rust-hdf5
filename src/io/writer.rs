@@ -11301,13 +11301,68 @@ impl Hdf5Writer {
         let headers = self.read_kept(path, |reader, name| {
             Ok::<_, crate::io::IoError>(reader.headers_on(name))
         })?;
+        self.record_kept_headers(headers);
+        Ok(())
+    }
+
+    /// [`record_listing`](Self::record_listing) inside the groups the reopen
+    /// kept by their bytes: the hard-linked members of the kept group at
+    /// `path`, or of every kept group when `None`.
+    pub(crate) fn record_kept_listing(&self, path: Option<&str>) {
+        if self.kept_roots().is_empty() {
+            return;
+        }
+        let headers = self.read_kept(path.unwrap_or(""), |reader, at| {
+            let group = path.map(|_| reader.canonical_path(at));
+            Ok::<_, crate::io::IoError>(
+                reader
+                    .links()
+                    .iter()
+                    .filter(|(_, class)| matches!(class, LinkClass::Hard))
+                    .filter(|(member, _)| {
+                        let parent = member.rsplit_once('/').map_or("", |(p, _)| p);
+                        match &group {
+                            Some(group) => parent == group,
+                            None => self.kept_link(parent).is_some(),
+                        }
+                    })
+                    .flat_map(|(member, _)| reader.headers_on(member))
+                    .collect::<Vec<_>>(),
+            )
+        });
+        if let Ok(headers) = headers {
+            self.record_kept_headers(headers);
+        }
+    }
+
+    /// Record, of `headers` (each with the path that reaches it), those inside
+    /// objects the reopen kept by their bytes, which close does not move.
+    fn record_kept_headers(&self, headers: Vec<(String, u64)>) {
+        let session = self.written_object_paths();
         for (at, addr) in headers {
-            if self.kept_link(&at).is_some() {
+            if self.kept_link(&at).is_some() && !session.contains_key(&addr) {
                 self.record_loaded_header(addr);
                 self.opened_kept_headers.lock().insert(addr);
             }
         }
-        Ok(())
+    }
+
+    /// What `list` lists inside the groups the reopen kept by their bytes, as
+    /// a read-only open lists it: the kept links themselves the session lists.
+    /// Empty when the session's view cannot be read.
+    pub(crate) fn kept_listing(&self, list: impl Fn(&Hdf5Reader) -> Vec<String>) -> Vec<String> {
+        if self.kept_roots().is_empty() {
+            return Vec::new();
+        }
+        self.read_kept("", |reader, _| {
+            Ok::<_, crate::io::IoError>(
+                list(reader)
+                    .into_iter()
+                    .filter(|n| matches!(self.kept_link(n), Some((link, _)) if link != n))
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .unwrap_or_default()
     }
 
     /// Each link naming an object the reopen kept by its bytes, by full path,

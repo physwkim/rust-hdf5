@@ -942,6 +942,7 @@ impl<'a> CatalogWalk<'a> {
         match Hdf5Reader::classify_object(self.handle, &header, format, self.meta, &full_name, addr)
         {
             ObjectKind::Dataset(info) => {
+                self.alias_if_named(&full_name, addr);
                 self.catalog.datasets.push(*info);
                 return;
             }
@@ -995,6 +996,16 @@ impl<'a> CatalogWalk<'a> {
         }
         self.visited.insert(addr, full_name.clone());
         self.group(&header, &full_name, depth + 1);
+    }
+
+    /// A walk seeded with the datasets a write session names reads those
+    /// through the session's path: only a group is ever named otherwise.
+    fn alias_if_named(&mut self, full_name: &str, addr: u64) {
+        if let Some(first) = self.visited.get(&addr) {
+            self.catalog
+                .group_aliases
+                .insert(full_name.to_string(), first.clone());
+        }
     }
 }
 
@@ -4300,9 +4311,8 @@ impl Hdf5Reader {
     /// Catalogs the objects a write session keeps by their bytes, and what is
     /// below each, by the walk a read-only open catalogs the file with.
     /// `roots` is each kept link's path (no leading `/`) and the header it
-    /// names. What the walk reaches that the session models is not read from
-    /// the file: its path becomes an alias of the session's path for it, and
-    /// the session's path stays what names its header.
+    /// names. A path the walk lists to an object the session models is an
+    /// alias of the session's path for it, which stays what names its header.
     pub(crate) fn place_kept(&mut self, roots: &[(String, u64)]) {
         let mut walk = CatalogWalk {
             handle: &self.handle,
@@ -4323,27 +4333,22 @@ impl Hdf5Reader {
             .iter()
             .find_map(|(&addr, path)| (path == "/").then_some(addr))
             .unwrap_or(UNDEF_ADDR);
-        let kept_paths = catalog.object_paths(root);
-        let aliases = std::sync::Arc::make_mut(&mut self.group_aliases);
-        aliases.extend(catalog.group_aliases);
-        for ds in catalog.datasets {
-            match self.object_paths.get(&ds.object_header_address) {
-                Some(modelled) => {
-                    aliases.insert(ds.name, modelled.trim_start_matches('/').to_string());
-                }
-                None => {
-                    let key = DatasetKey::Header(ds.object_header_address);
-                    self.datasets.push(key, ds, None, Vec::new());
-                }
-            }
-        }
-        for (addr, path) in kept_paths {
+        for (addr, path) in catalog.object_paths(root) {
             if addr != root {
                 self.object_paths.entry(addr).or_insert(path);
             }
         }
+        std::sync::Arc::make_mut(&mut self.group_aliases).extend(catalog.group_aliases);
+        for ds in catalog.datasets {
+            let key = DatasetKey::Header(ds.object_header_address);
+            self.datasets.push(key, ds, None, Vec::new());
+        }
         self.unreadable.extend(catalog.unreadable);
         self.unread.extend(catalog.unread);
+        self.group_attributes.extend(catalog.group_attributes);
+        self.group_link_storage.extend(catalog.group_link_storage);
+        self.group_paths.extend(catalog.group_paths);
+        self.datatypes.extend(catalog.datatypes);
         std::sync::Arc::make_mut(&mut self.links).extend(catalog.links);
     }
 

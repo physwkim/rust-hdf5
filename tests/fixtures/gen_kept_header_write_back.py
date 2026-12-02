@@ -11,9 +11,14 @@ read-write and closed.
                 it, and a null message split in two.
     "kg"        a group kept the same way ("zq_gbad"), its null split.
     "kg/d"      int32[4], its null split; kept by being inside "kg".
+    "kg2"       as "kg", with an attribute "pad2" after "zq_gbad" and "e" in
+                place of "d"; the session opens the group and lists it.
+    "kg2/e"     int32[4], its null split; loaded by that listing.
     "untouched" as "ks"; the session below does not open it.
-  *_libhdf5.h5 : each file after h5py opened "ks" and "kg/d" read-write and
-                 closed it.
+  *_libhdf5.h5 : each file after h5py opened "ks", "kg/d" and "kg2"
+                 read-write, listed "kg2" by kind, and closed it.
+  *_libhdf5_visit.h5 : each file after h5py visited every object of it
+                 read-write (H5Ovisit) and closed it.
 
 Prints, per file, the blocks of every object header, for the test's tables.
 
@@ -142,7 +147,7 @@ def split_null(b, addr):
     reseal(b, chunk, v2)
 
 
-OPENED = ["ks", "kg/d"]
+OPENED = ["ks", "kg/d", "kg2"]
 for libver, out in [("earliest", "kept_header_write_back_v1.h5"),
                     ("latest", "kept_header_write_back_v2.h5")]:
     with h5py.File(out, "w", libver=libver) as f:
@@ -158,11 +163,20 @@ for libver, out in [("earliest", "kept_header_write_back_v1.h5"),
         g.create_dataset("d", data=np.arange(4, dtype="<i4"))
         g["d"].attrs["pad"] = np.arange(16, dtype="<f8")
         del g["d"].attrs["pad"]
+        g2 = f.create_group("kg2")
+        g2.attrs["pad"] = np.arange(16, dtype="<f8")
+        g2.attrs["zq_gbad"] = np.int32(1)
+        g2.attrs["pad2"] = np.int32(0)
+        del g2.attrs["pad"]
+        g2.create_dataset("e", data=np.arange(4, dtype="<i4"))
+        g2["e"].attrs["pad"] = np.arange(16, dtype="<f8")
+        del g2["e"].attrs["pad"]
     with h5py.File(out, "r") as f:
         addrs = {n: h5py.h5g.get_objinfo(f.id, n.encode()).objno[0]
-                 for n in ["ks", "kg", "kg/d", "untouched"]}
+                 for n in ["ks", "kg", "kg/d", "kg2", "kg2/e", "untouched"]}
     b = bytearray(open(out, "rb").read())
-    for name, attr in [("ks", b"zq_bad\0"), ("untouched", b"zq_bad\0"), ("kg", b"zq_gbad\0")]:
+    for name, attr in [("ks", b"zq_bad\0"), ("untouched", b"zq_bad\0"), ("kg", b"zq_gbad\0"),
+                       ("kg2", b"zq_gbad\0")]:
         break_attribute(b, addrs[name], attr)
     for addr in addrs.values():
         split_null(b, addr)
@@ -173,9 +187,17 @@ for libver, out in [("earliest", "kept_header_write_back_v1.h5"),
     with h5py.File(closed, "r+") as f:
         for name in OPENED:
             f[name]
+        for k in f["kg2"]:
+            f["kg2"].get(k, getclass=True)
+    visited = out.replace(".h5", "_libhdf5_visit.h5")
+    shutil.copy(out, visited)
+    with h5py.File(visited, "r+") as f:
+        f.visititems(lambda name, obj: None)
     after = open(closed, "rb").read()
+    after_visit = open(visited, "rb").read()
     print(out)
     for name, addr in addrs.items():
         blocks = [(c[0], c[1]) for c in chunks(b, addr)[0]]
         changed = any(b[a:a + n] != after[a:a + n] for a, n in blocks)
-        print(f"    (\"{name}\", &{blocks}),  # changed: {changed}")
+        visit = any(b[a:a + n] != after_visit[a:a + n] for a, n in blocks)
+        print(f"    (\"{name}\", &{blocks}),  # changed: {changed}, by the visit: {visit}")

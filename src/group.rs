@@ -278,6 +278,9 @@ impl H5Group {
             // In write mode the handle stores the tree path, so a path
             // through hard links resolves once here and every operation
             // made through the handle lands on the link's target.
+            H5FileInner::Writer(writer) if writer.is_kept(full_name) => {
+                kept_group(writer, full_name)
+            }
             H5FileInner::Writer(writer) => {
                 writer.open_group_path(full_name).map_err(Hdf5Error::from)
             }
@@ -298,11 +301,15 @@ impl H5Group {
         let all_names = match &*inner {
             H5FileInner::Reader(reader) => {
                 reader.require_listing(&self.name)?;
-                reader
-                    .dataset_names()
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect::<Vec<_>>()
+                dataset_paths(reader)
+            }
+            H5FileInner::Writer(writer) if writer.is_kept(&self.name) => {
+                let paths = writer.read_kept(&self.name, |reader, _| {
+                    reader.require_listing(&self.name)?;
+                    Ok::<_, Hdf5Error>(dataset_paths(reader))
+                })?;
+                writer.record_kept_listing(Some(&self.name));
+                paths
             }
             H5FileInner::Writer(writer) => {
                 writer.record_listing(Some(&self.name));
@@ -589,31 +596,43 @@ impl H5Group {
         };
 
         let mut groups = std::collections::BTreeSet::new();
+        // Immediate child groups from a reader's actual group set (link
+        // records), so empty / attribute-only / subgroup-only child groups
+        // are included.
+        let children = |reader: &crate::io::reader::Hdf5Reader| {
+            let mut groups = std::collections::BTreeSet::new();
+            for path in reader.group_paths() {
+                let stripped = if prefix.is_empty() {
+                    path.as_str()
+                } else if let Some(rest) = path.strip_prefix(&prefix) {
+                    rest
+                } else {
+                    continue;
+                };
+                if stripped.is_empty() {
+                    continue;
+                }
+                // Immediate child only: take the first path component.
+                let child = match stripped.find('/') {
+                    Some(pos) => &stripped[..pos],
+                    None => stripped,
+                };
+                groups.insert(child.to_string());
+            }
+            groups
+        };
         let inner = borrow_inner(&self.file_inner);
         match &*inner {
-            // Read mode: list immediate child groups from the reader's
-            // actual group set (link records), so empty / attribute-only /
-            // subgroup-only child groups are included.
             H5FileInner::Reader(reader) => {
                 reader.require_listing(&self.name)?;
-                for path in reader.group_paths() {
-                    let stripped = if prefix.is_empty() {
-                        path.as_str()
-                    } else if let Some(rest) = path.strip_prefix(&prefix) {
-                        rest
-                    } else {
-                        continue;
-                    };
-                    if stripped.is_empty() {
-                        continue;
-                    }
-                    // Immediate child only: take the first path component.
-                    let child = match stripped.find('/') {
-                        Some(pos) => &stripped[..pos],
-                        None => stripped,
-                    };
-                    groups.insert(child.to_string());
-                }
+                groups = children(reader);
+            }
+            H5FileInner::Writer(writer) if writer.is_kept(&self.name) => {
+                groups = writer.read_kept(&self.name, |reader, _| {
+                    reader.require_listing(&self.name)?;
+                    Ok::<_, Hdf5Error>(children(reader))
+                })?;
+                writer.record_kept_listing(Some(&self.name));
             }
             H5FileInner::Writer(writer) => {
                 writer.record_listing(Some(&self.name));
@@ -645,24 +664,33 @@ impl H5Group {
             format!("{}/", self.name.trim_start_matches('/'))
         };
 
+        let children = |reader: &crate::io::reader::Hdf5Reader| {
+            let mut names = std::collections::BTreeSet::new();
+            for path in reader.links().keys() {
+                let stripped = if prefix.is_empty() {
+                    path.as_str()
+                } else if let Some(rest) = path.strip_prefix(&prefix) {
+                    rest
+                } else {
+                    continue;
+                };
+                if !stripped.is_empty() && !stripped.contains('/') {
+                    names.insert(stripped.to_string());
+                }
+            }
+            names.into_iter().collect()
+        };
         let inner = borrow_inner(&self.file_inner);
         match &*inner {
             H5FileInner::Reader(reader) => {
                 reader.require_listing(&self.name)?;
-                let mut names = std::collections::BTreeSet::new();
-                for path in reader.links().keys() {
-                    let stripped = if prefix.is_empty() {
-                        path.as_str()
-                    } else if let Some(rest) = path.strip_prefix(&prefix) {
-                        rest
-                    } else {
-                        continue;
-                    };
-                    if !stripped.is_empty() && !stripped.contains('/') {
-                        names.insert(stripped.to_string());
-                    }
-                }
-                Ok(names.into_iter().collect())
+                Ok(children(reader))
+            }
+            H5FileInner::Writer(writer) if writer.is_kept(&self.name) => {
+                writer.read_kept(&self.name, |reader, _| {
+                    reader.require_listing(&self.name)?;
+                    Ok(children(reader))
+                })
             }
             H5FileInner::Writer(writer) => {
                 let names: std::collections::BTreeSet<String> = writer
@@ -683,11 +711,15 @@ impl H5Group {
         let all = match &*inner {
             H5FileInner::Reader(reader) => {
                 reader.require_listing(&self.name)?;
-                reader
-                    .named_datatype_names()
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect::<Vec<_>>()
+                datatype_paths(reader)
+            }
+            H5FileInner::Writer(writer) if writer.is_kept(&self.name) => {
+                let paths = writer.read_kept(&self.name, |reader, _| {
+                    reader.require_listing(&self.name)?;
+                    Ok::<_, Hdf5Error>(datatype_paths(reader))
+                })?;
+                writer.record_kept_listing(Some(&self.name));
+                paths
             }
             H5FileInner::Writer(writer) => {
                 writer.record_listing(Some(&self.name));
@@ -756,6 +788,14 @@ impl H5Group {
                 .link_class(&full_name)?
                 .cloned()
                 .ok_or(Hdf5Error::NotFound(full_name)),
+            H5FileInner::Writer(writer) if writer.is_kept(&full_name) => {
+                writer.read_kept(&full_name, |reader, name| {
+                    reader
+                        .link_class(name)?
+                        .cloned()
+                        .ok_or_else(|| Hdf5Error::NotFound(name.to_string()))
+                })
+            }
             // Anything the writer holds by a path — created here or carried
             // in by a reopen — answers with the class it was made with; every
             // other name it knows reaches an object of its own, so it is hard.
@@ -1152,6 +1192,9 @@ impl H5Group {
         let inner = borrow_inner(&self.file_inner);
         match &*inner {
             H5FileInner::Reader(reader) => read(reader, group),
+            H5FileInner::Writer(writer) if writer.is_kept(&self.name) => {
+                writer.read_kept(&self.name, |reader, _| read(reader, group))
+            }
             H5FileInner::Writer(writer) => writer
                 .read_live_object(crate::io::writer::LiveObject::Group(&self.name), |reader| {
                     read(reader, group)
@@ -1159,6 +1202,48 @@ impl H5Group {
             H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".into())),
         }
     }
+}
+
+/// The handle name for `path`, a path that is, or is inside, an object the
+/// reopen kept by its bytes: the name a read-only open gives the group, or
+/// the session's own group when that is what the path reaches.
+fn kept_group(writer: &crate::io::writer::Hdf5Writer, name: &str) -> Result<String> {
+    let path = writer.read_kept(name, |reader, name| {
+        Ok::<_, Hdf5Error>(reader.canonical_path(name))
+    })?;
+    let absent = || Hdf5Error::NotFound(format!("/{}", name.trim_start_matches('/')));
+    if !writer.is_kept(&path) {
+        return writer
+            .open_group_path(&format!("/{path}"))
+            .map_err(|e| match e {
+                crate::io::IoError::NotFound(_) => absent(),
+                e => e.into(),
+            });
+    }
+    writer.open_kept(&path)?;
+    if writer.read_kept(&path, |reader, path| {
+        Ok::<_, Hdf5Error>(reader.has_group(path))
+    })? {
+        Ok(format!("/{path}"))
+    } else {
+        Err(absent())
+    }
+}
+
+fn dataset_paths(reader: &crate::io::reader::Hdf5Reader) -> Vec<String> {
+    reader
+        .dataset_names()
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+
+fn datatype_paths(reader: &crate::io::reader::Hdf5Reader) -> Vec<String> {
+    reader
+        .named_datatype_names()
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
 }
 
 fn group_attr<'r>(

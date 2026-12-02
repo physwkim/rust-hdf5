@@ -1449,7 +1449,6 @@ fn a_path_into_a_kept_group_is_refused_as_kept_not_reported_absent() {
                     "object reference",
                     file.set_attr_object_reference("r", "pres/alias").err(),
                 ),
-                ("link_class", root.link_class("pres/alias").err()),
             ];
             for (call, err) in calls {
                 let msg = err
@@ -1460,6 +1459,15 @@ fn a_path_into_a_kept_group_is_refused_as_kept_not_reported_absent() {
                     "{libver} {call}: {msg}"
                 );
             }
+            // A read answers as a read-only open does.
+            let ro = rust_hdf5::H5File::open(&orig).unwrap();
+            assert_eq!(
+                root.link_class("pres/alias").map_err(|e| e.to_string()),
+                ro.root_group()
+                    .link_class("pres/alias")
+                    .map_err(|e| e.to_string()),
+                "{libver} link_class"
+            );
             file.close().unwrap();
         }
         py_run(
