@@ -698,11 +698,14 @@ pub(crate) struct DatasetCell {
     reached_sources: Lock<Vec<usize>>,
     /// The datasets of this file its mappings name, and when they were found.
     sources: Lock<Option<(SourcesAt, Vec<usize>)>>,
-    /// Element writes this session into the dataset's one run of storage —
-    /// a contiguous block, a compact image, external files or an implicit
-    /// chunk grid — through [`Hdf5Writer::write_contiguous_bytes`]. The other
-    /// chunk indexes count theirs in `chunks_written`.
-    run_writes: Counter,
+    /// Bumped each time elements land in the dataset's storage, by its
+    /// owners: [`Hdf5Writer::write_contiguous_bytes`] for a contiguous block,
+    /// a compact image, external files or an implicit chunk grid,
+    /// [`Hdf5Writer::place_chunk`] for a chunk of any other index, and
+    /// [`Hdf5Writer::queue_object_references`] for elements finalize stamps.
+    /// A fill tile in the first group is not counted: the fill setter tiles
+    /// it again.
+    stores: Counter,
     /// The filter pipeline as its creator gave it, before `set_local` filled
     /// in the stored one; `None` where `set_local` did not run. A callback
     /// may not take its own output (bitshuffle moves the caller's values up
@@ -726,7 +729,7 @@ impl DatasetCell {
             version: Counter::new(),
             reached_sources: Lock::new(Vec::new()),
             sources: Lock::new(None),
-            run_writes: Counter::new(),
+            stores: Counter::new(),
             requested_pipeline,
         }
     }
@@ -735,7 +738,7 @@ impl DatasetCell {
     /// elements: libhdf5 fixes both at `H5Dcreate`, and the stored chunks were
     /// filled — and a scaleoffset pipeline localized — under the old ones.
     fn refuse_fill_change(&self, m: &DatasetInfo) -> IoResult<()> {
-        if m.reopened.is_some() || m.chunks_stored() || self.run_writes.get() > 0 {
+        if m.reopened.is_some() || self.holds_elements() {
             return Err(crate::io::IoError::InvalidState(format!(
                 "the fill value and fill time of dataset '{}' are fixed: its storage \
                  already holds elements",
@@ -743,6 +746,11 @@ impl DatasetCell {
             )));
         }
         Ok(())
+    }
+
+    /// Whether elements have landed in the dataset's storage this session.
+    pub(crate) fn holds_elements(&self) -> bool {
+        self.stores.get() > 0
     }
 
     /// Borrow the metadata slot (a single acquisition; see
@@ -1371,29 +1379,6 @@ impl DatasetInfo {
                 .as_ref()
                 .map(|b| b.allocated().is_some_and(|b| b.unflushed)))
             .or(self.btree_v1.as_ref().map(|b| b.unflushed))
-    }
-
-    /// Whether this session stored a chunk through a chunk index.
-    fn chunks_stored(&self) -> bool {
-        self.chunked
-            .as_ref()
-            .and_then(IndexState::allocated)
-            .is_some_and(|c| c.chunks_written > 0)
-            || self
-                .fixed_array
-                .as_ref()
-                .and_then(IndexState::allocated)
-                .is_some_and(|f| f.chunks_written > 0)
-            || self
-                .btree_v2
-                .as_ref()
-                .and_then(IndexState::allocated)
-                .is_some_and(|b| b.chunks_written > 0)
-            || self.btree_v1.as_ref().is_some_and(|b| b.chunks_written > 0)
-            || self
-                .single_chunk
-                .as_ref()
-                .is_some_and(|s| s.chunks_written > 0)
     }
 
     pub(crate) fn fill_value_message(&self) -> FillValueMessage {
@@ -11252,15 +11237,35 @@ impl Hdf5Writer {
         for path in paths {
             self.object_reference_target(path)?;
         }
-        let mut pending = self.pending_object_references.lock();
-        for (i, path) in paths.iter().enumerate() {
-            pending.push(PendingObjectReference {
-                dataset: index,
-                element: start + i as u64,
-                target: (*path).to_string(),
-            });
-        }
+        self.queue_object_references(
+            index,
+            paths
+                .iter()
+                .enumerate()
+                .map(|(i, path)| (start + i as u64, (*path).to_string()))
+                .collect(),
+        );
         Ok(())
+    }
+
+    /// Queue object references for finalize to stamp into dataset `index`
+    /// once their targets have header addresses. They are the dataset's
+    /// elements from here on, as a write's are.
+    fn queue_object_references(&self, index: usize, refs: Vec<(u64, String)>) {
+        if refs.is_empty() {
+            return;
+        }
+        self.pending_object_references
+            .lock()
+            .extend(
+                refs.into_iter()
+                    .map(|(element, target)| PendingObjectReference {
+                        dataset: index,
+                        element,
+                        target,
+                    }),
+            );
+        self.ds(index).stores.bump();
     }
 
     /// Record a hard link count of `rc` in `header`, if this file's format
@@ -11742,8 +11747,12 @@ impl Hdf5Writer {
             };
             let image = self.object_reference_image(*dataset, addr)?;
             let data_addr = self.local_element_block(*dataset, "object references")?;
-            let at = data_addr + element * image.len() as u64;
-            self.handle.write_at(at, &image)?;
+            self.write_contiguous_bytes(
+                *dataset,
+                &ContiguousTarget::Local(data_addr),
+                element * image.len() as u64,
+                &image,
+            )?;
         }
         Ok(())
     }
@@ -11842,8 +11851,12 @@ impl Hdf5Writer {
             let mut elem = Vec::with_capacity(width as usize);
             elem.extend_from_slice(&collection.to_le_bytes()[..sa]);
             elem.extend_from_slice(&u32::from(obj_index).to_le_bytes());
-            self.handle
-                .write_at(data_addr + (start + i as u64) * width, &elem)?;
+            self.write_contiguous_bytes(
+                index,
+                &ContiguousTarget::Local(data_addr),
+                (start + i as u64) * width,
+                &elem,
+            )?;
             pending.push(PendingHeapReference {
                 collection,
                 index: obj_index,
@@ -11978,7 +11991,12 @@ impl Hdf5Writer {
                 width as usize,
                 &self.ctx,
             )?;
-            self.handle.write_at(data_addr + element * width, &image)?;
+            self.write_contiguous_bytes(
+                index,
+                &ContiguousTarget::Local(data_addr),
+                element * width,
+                &image,
+            )?;
             pending.push(PendingHeapReference {
                 collection,
                 index: obj_index,
@@ -11988,14 +12006,7 @@ impl Hdf5Writer {
         }
         drop(pending);
 
-        let mut pending = self.pending_object_references.lock();
-        for (element, path) in inline {
-            pending.push(PendingObjectReference {
-                dataset: index,
-                element,
-                target: path,
-            });
-        }
+        self.queue_object_references(index, inline);
         Ok(())
     }
 
@@ -14459,14 +14470,6 @@ impl Hdf5Writer {
         Ok(())
     }
 
-    fn store_contiguous(&self, raw: &[u8]) -> IoResult<u64> {
-        let addr = self.allocate_contiguous(raw.len() as u64);
-        if addr != UNDEF_ADDR {
-            self.handle.write_at(addr, raw)?;
-        }
-        Ok(addr)
-    }
-
     /// Define a new contiguous dataset. Returns the dataset index (used with
     /// `write_dataset_raw`).
     ///
@@ -15159,7 +15162,7 @@ impl Hdf5Writer {
     ) -> IoResult<()> {
         let ds = self.ds(index);
         if target.is_storage() && !data.is_empty() {
-            ds.run_writes.bump();
+            ds.stores.bump();
         }
         match target {
             ContiguousTarget::Local(addr) => Ok(self.handle.write_at(addr + off, data)?),
@@ -15290,7 +15293,8 @@ impl Hdf5Writer {
     /// where it already lives, and only a chunk that no longer fits moves,
     /// releasing its old block. Without this every rewrite would abandon the
     /// old block and grow the file.
-    fn place_chunk(&self, old: Option<(u64, u64)>, new_len: u64) -> u64 {
+    fn place_chunk(&self, ds: &DatasetCell, old: Option<(u64, u64)>, new_len: u64) -> u64 {
+        ds.stores.bump();
         match old {
             // Same stored size: overwrite in place. This is every unfiltered
             // rewrite (the stored size is fixed by the chunk shape) and every
@@ -15820,7 +15824,7 @@ impl Hdf5Writer {
                     if let Some(ref mut fiblk) = c.filt_iblk {
                         let old = fiblk.elements[elem];
                         let chunk_addr =
-                            self.place_chunk(Some((old.addr, old.nbytes)), compressed_size);
+                            self.place_chunk(&ds, Some((old.addr, old.nbytes)), compressed_size);
                         self.handle.write_at(chunk_addr, final_bytes)?;
                         fiblk.elements[elem] = FilteredChunkEntry {
                             addr: chunk_addr,
@@ -15833,7 +15837,7 @@ impl Hdf5Writer {
                     // shape, so a rewrite always fits where it already is.
                     let old = c.ea_iblk.elements[elem];
                     let chunk_addr =
-                        self.place_chunk(Some((old, compressed_size)), compressed_size);
+                        self.place_chunk(&ds, Some((old, compressed_size)), compressed_size);
                     self.handle.write_at(chunk_addr, final_bytes)?;
                     c.ea_iblk.elements[elem] = chunk_addr;
                 }
@@ -15852,7 +15856,8 @@ impl Hdf5Writer {
                 // A block `ea_slot` just created holds only undefined
                 // entries, which read here as "no previous chunk".
                 let old = img.entry(&k, offset, sa);
-                let chunk_addr = self.place_chunk(Some((old.addr, old.nbytes)), compressed_size);
+                let chunk_addr =
+                    self.place_chunk(&ds, Some((old.addr, old.nbytes)), compressed_size);
                 self.handle.write_at(chunk_addr, final_bytes)?;
                 let new = FilteredChunkEntry {
                     addr: chunk_addr,
@@ -17297,8 +17302,6 @@ impl Hdf5Writer {
             ));
         }
 
-        let data_addr = self.store_contiguous(&raw_data)?;
-
         let idx = self.push_dataset(
             &create,
             DatasetInfo {
@@ -17310,7 +17313,7 @@ impl Hdf5Writer {
                 dataspace,
                 reopened: None,
                 obj_header_addr: 0,
-                data_addr,
+                data_addr: UNDEF_ADDR,
                 data_size: data_size as u64,
                 compact: None,
                 attributes: AttributeSet::default(),
@@ -17333,6 +17336,7 @@ impl Hdf5Writer {
                 append: None,
             },
         );
+        self.write_dataset_raw(idx, &raw_data)?;
 
         Ok(idx)
     }
@@ -17413,8 +17417,6 @@ impl Hdf5Writer {
             ));
         }
 
-        let data_addr = self.store_contiguous(&raw_data)?;
-
         let idx = self.push_dataset(
             &create,
             DatasetInfo {
@@ -17426,7 +17428,7 @@ impl Hdf5Writer {
                 dataspace,
                 reopened: None,
                 obj_header_addr: 0,
-                data_addr,
+                data_addr: UNDEF_ADDR,
                 data_size: data_size as u64,
                 compact: None,
                 attributes: AttributeSet::default(),
@@ -17449,6 +17451,7 @@ impl Hdf5Writer {
                 append: None,
             },
         );
+        self.write_dataset_raw(idx, &raw_data)?;
 
         Ok(idx)
     }
@@ -18669,7 +18672,7 @@ impl Hdf5Writer {
         });
         // A rewrite whose stored size is unchanged stays where it is (always
         // so when unfiltered), one that no longer fits moves. See `place_chunk`.
-        let address = self.place_chunk(old, stored_len);
+        let address = self.place_chunk(&ds, old, stored_len);
         self.handle.write_at(address, final_bytes)?;
 
         let bt1 = m.btree_v1.as_mut().unwrap();
@@ -19799,7 +19802,7 @@ impl Hdf5Writer {
             if lidx < fa.fa_dblk.filtered_elements.len() {
                 let old = &fa.fa_dblk.filtered_elements[lidx];
                 let chunk_addr =
-                    self.place_chunk(Some((old.address, old.chunk_size)), stored_size as u64);
+                    self.place_chunk(&ds, Some((old.address, old.chunk_size)), stored_size as u64);
                 self.handle.write_at(chunk_addr, final_bytes)?;
                 fa.fa_dblk.filtered_elements[lidx] = FixedArrayFilteredChunkElement {
                     address: chunk_addr,
@@ -19827,7 +19830,7 @@ impl Hdf5Writer {
                 // a rewrite always fits its old block.
                 let old = fa.fa_dblk.elements[lidx];
                 let len = final_bytes.len() as u64;
-                let chunk_addr = self.place_chunk(Some((old, len)), len);
+                let chunk_addr = self.place_chunk(&ds, Some((old, len)), len);
                 self.handle.write_at(chunk_addr, final_bytes)?;
                 fa.fa_dblk.elements[lidx] = chunk_addr;
                 fa.chunks_written += 1;
@@ -19958,7 +19961,7 @@ impl Hdf5Writer {
                  {ss}-byte length field of a single-chunk layout"
             )));
         }
-        let addr = self.place_chunk(old, stored_size);
+        let addr = self.place_chunk(&ds, old, stored_size);
         self.handle.write_at(addr, final_bytes)?;
 
         let layout = m.layout_message();
@@ -20107,7 +20110,7 @@ impl Hdf5Writer {
                 .lookup(chunk_coords)
                 .map(|r| (r.chunk_address, chunk_bytes))
         };
-        let chunk_addr = self.place_chunk(old, stored_len);
+        let chunk_addr = self.place_chunk(&ds, old, stored_len);
         self.handle.write_at(chunk_addr, final_bytes)?;
 
         bt2.unflushed = true;
@@ -24075,6 +24078,82 @@ mod tests {
             .unwrap();
 
         writer.close().unwrap();
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// Elements fix the fill value wherever they land: placed at create,
+    /// stamped by a reference writer, or stored in a chunk. A fill tile in a
+    /// contiguous block does not, since the fill setter tiles it again.
+    #[test]
+    fn every_element_store_fixes_the_fill_value() {
+        use crate::format::reference::ReferenceTarget;
+        let path = temp_path("fill_fixed_by_every_store");
+        let w = Hdf5Writer::create(&path).unwrap();
+        let i32_type = DatatypeMessage::i32_type;
+        let target = w.create_dataset("target", i32_type(), &[4]).unwrap();
+        let regions = w
+            .create_dataset("regions", DatatypeMessage::region_reference(w.ctx()), &[1])
+            .unwrap();
+        let revised = w
+            .create_dataset(
+                "revised",
+                DatatypeMessage::std_object_reference(w.ctx()),
+                &[1],
+            )
+            .unwrap();
+        let objects = w
+            .create_dataset("objects", DatatypeMessage::object_reference(w.ctx()), &[1])
+            .unwrap();
+        let chunked = w
+            .create_chunked_dataset("chunked", i32_type(), &[0], &[u64::MAX], &[2])
+            .unwrap();
+        let stores = [
+            (
+                "strings",
+                w.create_vlen_string_dataset("strings", &["alpha", "beta"], &[2], 1)
+                    .unwrap(),
+            ),
+            (
+                "seqs",
+                w.create_vlen_sequence_dataset("seqs", DatatypeMessage::u8_type(), &[&[1, 2]])
+                    .unwrap(),
+            ),
+            ("regions", regions),
+            ("revised", revised),
+            ("objects", objects),
+            ("chunked", chunked),
+        ];
+        w.write_region_references(regions, 0, &[("/target", Selection::All)])
+            .unwrap();
+        w.write_revised_references(revised, 0, &[("/target", ReferenceTarget::Object)])
+            .unwrap();
+        w.write_object_references(objects, 0, &["/target"]).unwrap();
+        w.write_chunk(chunked, 0, &[0; 8]).unwrap();
+        for (name, idx) in stores {
+            let size = w.ds(idx).lock().datatype.element_size() as usize;
+            let err = w
+                .set_dataset_fill_value(idx, vec![0; size])
+                .expect_err(name);
+            assert!(
+                err.to_string().contains("already holds elements"),
+                "{name}: {err}"
+            );
+        }
+
+        w.allocate_dataset_early(target).unwrap();
+        w.set_dataset_fill_value(target, 7i32.to_le_bytes().to_vec())
+            .unwrap();
+        w.close().unwrap();
+
+        let file = crate::H5File::open(&path).unwrap();
+        let strings = file
+            .dataset("strings")
+            .unwrap()
+            .read_vlen_strings()
+            .unwrap();
+        assert_eq!(strings, ["alpha", "beta"]);
+        let target = file.dataset("target").unwrap().read_raw::<i32>().unwrap();
+        assert_eq!(target, [7; 4]);
         std::fs::remove_file(&path).ok();
     }
 

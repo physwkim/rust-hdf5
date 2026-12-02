@@ -3,8 +3,8 @@
 //! eeba6ab8), so the stored chunks and the stored fill always agree. A fill
 //! value set once the dataset's storage holds elements is refused, whether
 //! this writer stored them or the file came with them
-//! (`fixtures/gen_fill_value_after_storage.py`, libhdf5 1.14.6 and 2.0), and
-//! libhdf5 reads back the elements as written.
+//! (`fixtures/gen_fill_value_after_storage.py`, libhdf5 1.14.6 and 2.0), or
+//! it placed them at create, and libhdf5 reads back the elements as written.
 
 use rust_hdf5::swmr::SwmrFileWriter;
 use rust_hdf5::{FileLocking, FilterPipeline, H5File, ScaleType};
@@ -111,6 +111,47 @@ fn a_fill_value_after_a_contiguous_write_is_refused() {
     );
     for seen in libhdf5_reads(&path.0, "block") {
         assert_eq!(seen, "[0, 1, 2, 3] 0");
+    }
+}
+
+#[test]
+fn a_fill_value_after_strings_stored_at_create_is_refused() {
+    let path = Scratch::new("strings");
+    let mut w = SwmrFileWriter::create_with_locking(&path.0, FileLocking::Disabled).unwrap();
+    let ds = w.write_string_dataset("s", &["alpha", "beta"]).unwrap();
+    assert_refused(
+        w.set_dataset_fill_value_bytes(ds, &[0; 16]),
+        "fill after strings",
+    );
+    w.close().unwrap();
+
+    let file = H5File::open(&path.0).unwrap();
+    assert_eq!(
+        file.dataset("s").unwrap().read_vlen_strings().unwrap(),
+        ["alpha", "beta"]
+    );
+    let script = "import sys, h5py\n\
+                  with h5py.File(sys.argv[1], 'r') as f:\n\
+                  \x20   print(f['s'][()].tolist())\n";
+    for py in PYTHONS {
+        if !std::path::Path::new(py).exists() {
+            eprintln!("skipping {py}: not present");
+            continue;
+        }
+        let out = std::process::Command::new(py)
+            .args(["-I", "-c", script, path.0.to_str().unwrap()])
+            .output()
+            .expect("failed to spawn python");
+        assert!(
+            out.status.success(),
+            "{py}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout).trim(),
+            "[b'alpha', b'beta']",
+            "{py}"
+        );
     }
 }
 
