@@ -9034,6 +9034,18 @@ impl Hdf5Writer {
             link_orders.insert(scope, group);
         }
         *writer.link_orders.lock() = link_orders;
+        // `H5G_mkroot` loads the root header when the superblock caches its
+        // symbol table (H5Groot.c:213-217 at eeba6ab8).
+        let cached = writer.legacy.as_deref().is_some_and(|legacy| {
+            legacy
+                .superblock
+                .root_symbol_table_entry
+                .cached_symbol_table()
+                .is_some()
+        });
+        if cached {
+            writer.record_loaded_header(root_addr);
+        }
         // The table this reopen lays out afresh reassigns every heap ID a
         // dense attribute record holds.
         // A committed type's hold none: its attributes are offered to no
