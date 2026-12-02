@@ -10617,16 +10617,54 @@ impl Hdf5Writer {
     /// this file, and a user-defined link refuses it. Bounded like the reader's walk, so a link cycle stops. The
     /// result has no leading `/`; a path naming nothing comes back as written.
     pub(crate) fn traverse(&self, path: &str) -> Reach {
+        self.walk(path, |_| {})
+    }
+
+    /// [`traverse`](Self::traverse), counting as loaded the header of each
+    /// group the walk looks a name up in, as `H5G__traverse_real` loads each
+    /// (H5Gtraverse.c:572 at eeba6ab8).
+    pub(crate) fn traverse_loading(&self, path: &str) -> Reach {
+        self.walk(path, |group| {
+            if let Some(gi) = self.live_group_named(group) {
+                let addr = self.grp(gi).lock().obj_header_addr;
+                self.record_loaded_header(addr);
+            }
+        })
+    }
+
+    /// The walk of [`traverse`](Self::traverse), handing `passed` the tree
+    /// path of each group it looks a name up in.
+    fn walk(&self, path: &str, mut passed: impl FnMut(&str)) -> Reach {
+        // `from` ends the tree name of the group the walk goes on from: a
+        // link's target is entered by address, so the groups above that
+        // name are none the walk looked a name up in.
+        let mut passed_on = |path: &str, from: usize| {
+            for (end, _) in path.match_indices('/').filter(|&(end, _)| end >= from) {
+                passed(&path[..end]);
+            }
+        };
         let mut path = path.trim_start_matches('/').to_string();
+        let mut from = 0;
         for _ in 0..64 {
             let Some((end, class)) = self.longest_link(&path) else {
                 break;
             };
             let (link, rest) = path.split_at(end);
-            let next = match class {
-                LinkStep::Group(Some(gi)) => format!("{}{rest}", self.grp(gi).lock().name),
-                LinkStep::Group(None) => rest.to_string(),
-                LinkStep::Soft(value) => format!("{}{rest}", resolve_link_value(link, &value)),
+            passed_on(link, from);
+            let (next, start) = match class {
+                LinkStep::Group(Some(gi)) => {
+                    let group = self.grp(gi).lock().name.trim_start_matches('/').to_string();
+                    (format!("{group}{rest}"), group.len())
+                }
+                LinkStep::Group(None) => (rest.to_string(), 0),
+                // A relative value goes on from the group holding the link.
+                LinkStep::Soft(value) => (
+                    format!("{}{rest}", resolve_link_value(link, &value)),
+                    match value.starts_with('/') {
+                        true => 0,
+                        false => link.rfind('/').unwrap_or(0),
+                    },
+                ),
                 LinkStep::External { file, path: target } => {
                     let path = match rest {
                         "" => target,
@@ -10645,7 +10683,9 @@ impl Hdf5Writer {
                 }
             };
             path = next.trim_start_matches('/').to_string();
+            from = start;
         }
+        passed_on(&path, from);
         Reach::Here(path)
     }
 
@@ -10695,7 +10735,17 @@ impl Hdf5Writer {
     /// path that leaves this file: a writer holds one file, and the
     /// operations that cross into another open it at the file layer first.
     pub(crate) fn resolve_path(&self, path: &str) -> IoResult<String> {
-        match self.traverse(path) {
+        Self::reached(path, self.traverse(path))
+    }
+
+    /// [`resolve_path`](Self::resolve_path) by
+    /// [`traverse_loading`](Self::traverse_loading).
+    pub(crate) fn resolve_path_loading(&self, path: &str) -> IoResult<String> {
+        Self::reached(path, self.traverse_loading(path))
+    }
+
+    fn reached(path: &str, reach: Reach) -> IoResult<String> {
+        match reach {
             Reach::Here(p) => Ok(p),
             Reach::Away {
                 link,
@@ -11824,25 +11874,12 @@ impl Hdf5Writer {
     ///
     /// [`Hdf5Reader::open_dataset_with`]: crate::io::reader::Hdf5Reader::open_dataset_with
     pub(crate) fn open_dataset_index(&self, name: &str) -> IoResult<usize> {
-        let path = self.resolve_path(name)?;
+        let path = self.resolve_path_loading(name)?;
         let index = self
             .dataset_at(&path)
             .ok_or_else(|| self.absent(&path, || name.to_string()))?;
-        self.record_groups_on(&path);
         self.record_dataset_open(index);
         Ok(index)
-    }
-
-    /// Count as loaded the header of each group the lookup of the tree path
-    /// `path` passes through, as `H5G__traverse_real` loads each to look
-    /// the next name up in it.
-    pub(crate) fn record_groups_on(&self, path: &str) {
-        for (end, _) in path.match_indices('/') {
-            if let Some(gi) = self.live_group_named(&path[..end]) {
-                let addr = self.grp(gi).lock().obj_header_addr;
-                self.record_loaded_header(addr);
-            }
-        }
     }
 
     /// Count the header at `addr` as one this session loaded, which close
@@ -11919,14 +11956,13 @@ impl Hdf5Writer {
     /// The tree path of the live group `path` names, the group twin of
     /// [`open_dataset_index`](Self::open_dataset_index).
     pub(crate) fn open_group_path(&self, path: &str) -> IoResult<String> {
-        let resolved = self.resolve_path(path)?;
+        let resolved = self.resolve_path_loading(path)?;
         if resolved.is_empty() {
             return Ok("/".to_string());
         }
         let gi = self
             .live_group_named(&resolved)
             .ok_or_else(|| self.absent(&resolved, || path.to_string()))?;
-        self.record_groups_on(&resolved);
         let g = self.grp(gi);
         let g = g.lock();
         self.record_loaded_header(g.obj_header_addr);
@@ -11998,9 +12034,7 @@ impl Hdf5Writer {
     /// their bytes, which libhdf5 writes back at close when loading them for
     /// writing changed them (H5Ocache.c:1541-1549 at eeba6ab8).
     pub(crate) fn open_kept(&self, path: &str) -> IoResult<()> {
-        if let Reach::Here(tree) = self.traverse(path) {
-            self.record_groups_on(&tree);
-        }
+        self.traverse_loading(path);
         let headers = self.read_kept(path, |reader, name| {
             Ok::<_, crate::io::IoError>(reader.headers_on(name))
         })?;

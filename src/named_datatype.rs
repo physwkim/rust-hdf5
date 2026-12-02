@@ -46,11 +46,9 @@ impl H5NamedDatatype {
         let path = match &*borrow_inner(&file_inner)? {
             H5FileInner::Reader(reader) => reader.canonical_path(&path),
             H5FileInner::Writer(writer) => {
-                let path = writer.resolve_path(&path)?;
+                let path = writer.resolve_path_loading(&path)?;
                 if writer.is_kept(&path) {
                     writer.open_kept(&path)?;
-                } else {
-                    writer.record_groups_on(&path);
                 }
                 path
             }
