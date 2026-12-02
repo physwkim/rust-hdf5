@@ -812,6 +812,26 @@ pub(crate) fn appended_dim0(dim0: u64, rows: u64) -> IoResult<u64> {
     })
 }
 
+/// Refused where `H5D__set_extent` refuses a chunked dataset of rank above
+/// one a new extent (H5Dint.c:3109-3135 at eeba6ab8): along some dimension
+/// the whole chunks it holds, `new / chunk`, reach 2^63. A rank-1 dataset is
+/// not asked, and takes an extent its next open then refuses.
+fn check_scaled_extent(chunk_dims: Option<&[u64]>, new_dims: &[u64]) -> IoResult<()> {
+    let Some(chunk_dims) = chunk_dims.filter(|_| new_dims.len() > 1) else {
+        return Ok(());
+    };
+    for (d, (&n, &c)) in new_dims.iter().zip(chunk_dims).enumerate() {
+        if !crate::format::messages::dataspace::has_power2up(n / c) {
+            return Err(crate::io::IoError::InvalidState(format!(
+                "dimension {d} of {n} holds {} whole chunks of {c}, 2^63 or more: unable to \
+                 get the next power of 2",
+                n / c
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// One file a dataset's raw data lives in, as the writer holds it: the name
 /// the I/O path opens, together with the local-heap offset the External File
 /// List message stores that name as.
@@ -20046,6 +20066,7 @@ impl Hdf5Writer {
                 _ => {}
             }
         }
+        check_scaled_extent(m.chunk_dims(), new_dims)?;
         drop(m);
         self.flush_append_buffer_for_extent(index, new_dims)?;
         self.move_extent(index, new_dims)
@@ -20290,6 +20311,7 @@ impl Hdf5Writer {
                     }
                 }
             }
+            check_scaled_extent(m.chunk_dims(), new_dims)?;
             m.dataspace.dims.clone()
         };
         self.flush_append_buffer_for_extent(index, new_dims)?;

@@ -37,8 +37,12 @@ fn an_append_past_u64_rows_is_refused_and_the_writer_goes_on() {
     assert_eq!(ds.shape().unwrap(), [FAR]);
     f.close().unwrap();
 
+    // Rank one is not asked for a power of 2 as its extent changes, only as
+    // it opens, so the extent stays and the next open refuses it, as
+    // libhdf5's does (H5Dint.c:637-641).
     let f = H5File::open(&path).unwrap();
-    assert_eq!(f.dataset("x").unwrap().shape().unwrap(), [FAR]);
+    let err = f.dataset("x").err().unwrap().to_string();
+    assert!(err.contains("unable to get the next power of 2"), "{err}");
     std::fs::remove_file(&path).ok();
 }
 

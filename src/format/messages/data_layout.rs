@@ -387,6 +387,8 @@ impl DataLayoutMessage {
     }
 
     /// Every check libhdf5 makes on a dataset's layout as the dataset opens:
+    /// its extent as `H5D__open_oid` caches it
+    /// (`DataspaceMessage::check_dataset_extent`),
     /// the chunk rank as the message decodes, then the layout `init` its
     /// I/O goes through. With an external file list that is `H5D__efl_init`
     /// whatever the layout class (H5Dlayout.c:455-468), bounding the extent
@@ -403,6 +405,7 @@ impl DataLayoutMessage {
         external: Option<&ExternalFileListMessage>,
         eoa: u64,
     ) -> FormatResult<()> {
+        dataspace.check_dataset_extent()?;
         if let Some(efl) = external {
             self.check_chunk_rank(dataspace)?;
             let size = storage_size(dataspace, datatype, ctx)?;
