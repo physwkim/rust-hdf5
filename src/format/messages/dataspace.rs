@@ -195,6 +195,21 @@ impl DataspaceMessage {
         }
     }
 
+    /// `H5S_GET_EXTENT_NPOINTS` as `H5O__sdspace_decode` stores it
+    /// (H5Osdspace.c:211-216 at eeba6ab8): [`element_count`], except that a
+    /// product past `u64` wraps as `hsize_t` does. An attribute's data is
+    /// this many elements long.
+    ///
+    /// [`element_count`]: Self::element_count
+    pub(crate) fn extent_npoints(&self) -> u64 {
+        match self.class {
+            DataspaceClass::Null => 0,
+            DataspaceClass::Scalar | DataspaceClass::Simple => {
+                self.dims.iter().fold(1, |n, &d| n.wrapping_mul(d))
+            }
+        }
+    }
+
     // ------------------------------------------------------------------ encode
 
     pub fn encode(&self, ctx: &FormatContext) -> Vec<u8> {

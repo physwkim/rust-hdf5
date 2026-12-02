@@ -10308,10 +10308,7 @@ impl Hdf5Writer {
                     )))
                 }
             }
-            m.dataspace
-                .dims
-                .iter()
-                .fold(1u64, |a, &d| a.saturating_mul(d))
+            m.dataspace.element_count().unwrap_or(u64::MAX)
         };
         let end = start.saturating_add(paths.len() as u64);
         if end > elements {
@@ -10821,10 +10818,7 @@ impl Hdf5Writer {
                     )))
                 }
             }
-            m.dataspace
-                .dims
-                .iter()
-                .fold(1u64, |a, &d| a.saturating_mul(d))
+            m.dataspace.element_count().unwrap_or(u64::MAX)
         };
         let end = start.saturating_add(targets.len() as u64);
         if end > elements {
@@ -10898,10 +10892,7 @@ impl Hdf5Writer {
                     size,
                 } => (
                     *size as u64,
-                    m.dataspace
-                        .dims
-                        .iter()
-                        .fold(1u64, |a, &d| a.saturating_mul(d)),
+                    m.dataspace.element_count().unwrap_or(u64::MAX),
                 ),
                 other => {
                     return Err(crate::io::IoError::InvalidState(format!(

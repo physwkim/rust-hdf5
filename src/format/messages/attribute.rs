@@ -290,18 +290,8 @@ impl AttributeMessage {
         }
 
         // Data: remaining bytes = datatype.element_size() * number_of_elements
-        let num_elements: u64 = if dataspace.dims.is_empty() {
-            1 // scalar
-        } else {
-            // dims are file-derived; saturate so a crafted attribute with
-            // absurd dimensions is rejected by the buffer check below
-            // instead of overflowing.
-            dataspace
-                .dims
-                .iter()
-                .fold(1u64, |acc, &d| acc.saturating_mul(d))
-        };
-        let data_size = num_elements
+        let data_size = dataspace
+            .extent_npoints()
             .saturating_mul(datatype.element_size() as u64)
             .min(usize::MAX as u64) as usize;
         let needed = pos.saturating_add(data_size);
