@@ -99,23 +99,36 @@ impl BoxTree {
     /// Append to `out` the id of every box meeting the region of `counts`
     /// elements from `starts`, in no particular order.
     pub(crate) fn search(&self, starts: &[u64], counts: &[u64], out: &mut Vec<usize>) {
-        if !self.nodes.is_empty() {
+        if !self.nodes.is_empty() && self.meets(&self.node_bounds, 0, starts, counts) {
             self.visit(0, starts, counts, out);
         }
     }
 
-    fn visit(&self, n: usize, starts: &[u64], counts: &[u64], out: &mut Vec<usize>) {
+    /// Whether box `i` of `bounds`, each box its low corner then its high
+    /// one, meets the region of `counts` elements from `starts`.
+    fn meets(&self, bounds: &[u64], i: usize, starts: &[u64], counts: &[u64]) -> bool {
         let r = self.rank;
-        let meets =
-            |b: &[u64]| (0..r).all(|d| b[d] < starts[d] + counts[d] && b[r + d] >= starts[d]);
-        if !meets(&self.node_bounds[n * 2 * r..(n + 1) * 2 * r]) {
-            return;
-        }
+        let (lo, hi) = bounds[i * 2 * r..(i + 1) * 2 * r].split_at(r);
+        lo.iter()
+            .zip(hi)
+            .zip(starts.iter().zip(counts))
+            .all(|((&l, &h), (&s, &c))| l < s + c && h >= s)
+    }
+
+    /// Visit node `n`, which meets the region, descending only into the
+    /// children that meet it too, as `H5RT__search_recurse` does.
+    fn visit(&self, n: usize, starts: &[u64], counts: &[u64], out: &mut Vec<usize>) {
         match self.nodes[n] {
-            Children::Nodes(a, b) => (a..b).for_each(|c| self.visit(c, starts, counts, out)),
+            Children::Nodes(a, b) => {
+                for c in a..b {
+                    if self.meets(&self.node_bounds, c, starts, counts) {
+                        self.visit(c, starts, counts, out);
+                    }
+                }
+            }
             Children::Boxes(a, b) => out.extend(
                 (a..b)
-                    .filter(|&i| meets(&self.box_bounds[i * 2 * r..(i + 1) * 2 * r]))
+                    .filter(|&i| self.meets(&self.box_bounds, i, starts, counts))
                     .map(|i| self.ids[i]),
             ),
         }
