@@ -405,7 +405,9 @@ impl DataLayoutMessage {
         external: Option<&ExternalFileListMessage>,
         eoa: u64,
     ) -> FormatResult<()> {
-        dataspace.check_dataset_extent()?;
+        dataspace
+            .check_dataset_extent()
+            .map_err(FormatError::InvalidData)?;
         if let Some(efl) = external {
             self.check_chunk_rank(dataspace)?;
             let size = storage_size(dataspace, datatype, ctx)?;

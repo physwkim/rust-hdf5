@@ -7,7 +7,7 @@
 //! H5Dint.c:3117-3135). Each refusal is "unable to get the next power of 2".
 
 use rust_hdf5::swmr::SwmrFileWriter;
-use rust_hdf5::H5File;
+use rust_hdf5::{H5File, Selection};
 
 const FIXTURE: &[u8] = include_bytes!("fixtures/extent_power2up.h5");
 const T: u64 = 1 << 63;
@@ -109,4 +109,71 @@ fn a_streaming_extent_of_2_pow_63_frames_is_refused() {
     let ds = f.dataset("f").unwrap();
     assert_eq!(ds.read_raw::<u8>().unwrap(), [1, 2]);
     std::fs::remove_file(&path).ok();
+}
+
+/// Every creator is refused an extent with a dimension of 2^63 or more,
+/// none of its elements included, before it writes anything: the file is
+/// byte for byte the one the same writes make without the refused creates.
+#[test]
+fn a_dataset_of_2_pow_63_rows_is_not_created() {
+    let make = |tag: &str, refuse: bool| {
+        let path = temp(tag);
+        let f = H5File::create(&path).unwrap();
+        if refuse {
+            let u8s = || f.new_dataset::<u8>();
+            refused(u8s().shape([T]).create("contiguous").err().unwrap());
+            refused(u8s().shape([T, 0]).create("empty").err().unwrap());
+            refused(
+                u8s()
+                    .shape([T])
+                    .chunk(&[1 << 20])
+                    .create("c")
+                    .err()
+                    .unwrap(),
+            );
+            refused(
+                u8s()
+                    .shape([2, T])
+                    .chunk(&[2, 2])
+                    .create("c2")
+                    .err()
+                    .unwrap(),
+            );
+            let resizable = u8s().shape([T, 0]).chunk(&[1, 1]).resizable();
+            refused(resizable.create("r").err().unwrap());
+            let early = u8s().shape([T, 0]).chunk(&[1, 1]).early_allocation();
+            refused(early.create("i").err().unwrap());
+            refused(u8s().shape([T, 0]).compact().create("k").err().unwrap());
+            let ext = u8s().shape([T]).external(&[("raw.bin", 0, u64::MAX)]);
+            refused(ext.create("e").err().unwrap());
+            let vds =
+                u8s()
+                    .shape([T])
+                    .virtual_mapping(Selection::All, "src.h5", "s", Selection::All);
+            refused(vds.create("v").err().unwrap());
+            refused(f.write_vlen_strings_nd("s", &[], &[T, 0]).err().unwrap());
+            #[cfg(feature = "deflate")]
+            refused(
+                u8s()
+                    .shape([T, 0])
+                    .chunk(&[1, 1])
+                    .deflate(4)
+                    .create("z")
+                    .err()
+                    .unwrap(),
+            );
+        }
+        f.new_dataset::<u8>().shape([T - 1]).create("edge").unwrap();
+        f.new_dataset::<u8>()
+            .shape([2])
+            .create("n")
+            .unwrap()
+            .write_raw(&[5u8, 6])
+            .unwrap();
+        f.close().unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).ok();
+        bytes
+    };
+    assert_eq!(make("create_refused", true), make("create_none", false));
 }

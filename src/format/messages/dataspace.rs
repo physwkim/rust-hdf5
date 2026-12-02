@@ -177,13 +177,13 @@ impl DataspaceMessage {
     /// Refused where `H5D__cache_dataspace_info` refuses a dataset's extent
     /// as the dataset is created or opened (H5Dint.c:637-641 at eeba6ab8):
     /// a dimension of 2^63 or more, which [`has_power2up`] refuses.
-    pub(crate) fn check_dataset_extent(&self) -> FormatResult<()> {
+    pub(crate) fn check_dataset_extent(&self) -> Result<(), String> {
         match self.dims.iter().position(|&d| !has_power2up(d)) {
-            Some(d) => Err(FormatError::InvalidData(format!(
+            Some(d) => Err(format!(
                 "dimension {d} of its extent is {}, 2^63 or more: unable to get the next \
                  power of 2",
                 self.dims[d]
-            ))),
+            )),
             None => Ok(()),
         }
     }

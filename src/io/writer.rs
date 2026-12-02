@@ -7252,7 +7252,10 @@ impl Hdf5Writer {
     }
 
     /// Enter the create gate: take `create_lock` and check that `name` is not
-    /// already taken and `datatype` is one the object can hold. The returned
+    /// already taken, `datatype` is one the object can hold and a dataset's
+    /// `dataspace` is an extent libhdf5 creates, in `H5D__create`'s order
+    /// (H5Dint.c:1251-1255 at eeba6ab8). `dataspace` is `None` only for a
+    /// named datatype. The returned
     /// witness is what [`Self::push_dataset`] requires, so the uniqueness
     /// check and the registry push are atomic (see `create_lock`) at every
     /// creator by construction.
@@ -7260,6 +7263,7 @@ impl Hdf5Writer {
         &self,
         name: &str,
         datatype: &DatatypeMessage,
+        dataspace: Option<&DataspaceMessage>,
     ) -> IoResult<CreateGuard<'_>> {
         let gate = self.create_lock.lock();
         // A path that leaves this file is refused here rather than at each
@@ -7269,6 +7273,11 @@ impl Hdf5Writer {
         self.ensure_name_free(&name)?;
         let (parent, _leaf) = self.split_parent(&name)?;
         datatype.check_writable(&self.ctx, self.encoding_libver())?;
+        if let Some(space) = dataspace {
+            space.check_dataset_extent().map_err(|why| {
+                crate::io::IoError::InvalidState(format!("cannot create '{name}': {why}"))
+            })?;
+        }
         Ok(CreateGuard {
             _gate: gate,
             name,
@@ -7297,7 +7306,7 @@ impl Hdf5Writer {
                 pipeline.set_local(datatype, chunk_dims, &Fill::Default)?;
             }
         }
-        let mut create = self.begin_create(name, datatype)?;
+        let mut create = self.begin_create(name, datatype, Some(dataspace))?;
         create.requested_pipeline = requested;
         Ok(create)
     }
@@ -10493,7 +10502,7 @@ impl Hdf5Writer {
     /// name is resolved to a real parent group, refused if taken, and refused
     /// if it would cross a carried external link.
     pub fn commit_datatype(&self, name: &str, datatype: DatatypeMessage) -> IoResult<usize> {
-        let create = self.begin_create(name.trim_start_matches('/'), &datatype)?;
+        let create = self.begin_create(name.trim_start_matches('/'), &datatype, None)?;
         let name = create.name.clone();
         let leaf = name
             .rsplit_once('/')
@@ -14180,7 +14189,7 @@ impl Hdf5Writer {
         dims: &[u64],
     ) -> IoResult<usize> {
         let dataspace = DataspaceMessage::extent(dims, None)?;
-        let create = self.begin_create(name, &datatype)?;
+        let create = self.begin_create(name, &datatype, Some(&dataspace))?;
         let name = create.name.as_str();
         let element_size = datatype.element_size() as u64;
         let data_size = byte_len(dims, element_size, "dataset")?;
@@ -14257,7 +14266,7 @@ impl Hdf5Writer {
                  the files it lives in, so at least one is required"
             )));
         }
-        let create = self.begin_create(name, &datatype)?;
+        let create = self.begin_create(name, &datatype, Some(&dataspace))?;
         let name = create.name.as_str();
         let data_size = extent_byte_len(&dataspace, datatype.element_size() as u64)?;
 
@@ -14466,7 +14475,7 @@ impl Hdf5Writer {
             check_virtual_mapping(name, m)?;
         }
 
-        let create = self.begin_create(name, &datatype)?;
+        let create = self.begin_create(name, &datatype, Some(&dataspace))?;
         let name = create.name.as_str();
 
         // The mapping list is ordinary file metadata, written now: the header
@@ -14548,7 +14557,7 @@ impl Hdf5Writer {
             )));
         }
 
-        let create = self.begin_create(name, &datatype)?;
+        let create = self.begin_create(name, &datatype, Some(&dataspace))?;
         let name = create.name.as_str();
 
         let idx = self.push_dataset(
@@ -14597,7 +14606,8 @@ impl Hdf5Writer {
     /// `data_size` stays 0 permanently, the same terminal state
     /// `create_dataset` already reaches for a zero-length dimension.
     pub fn create_null_dataset(&self, name: &str, datatype: DatatypeMessage) -> IoResult<usize> {
-        let create = self.begin_create(name, &datatype)?;
+        let dataspace = DataspaceMessage::null();
+        let create = self.begin_create(name, &datatype, Some(&dataspace))?;
         let name = create.name.as_str();
 
         let idx = self.push_dataset(
@@ -14608,7 +14618,7 @@ impl Hdf5Writer {
                 committed_type: None,
                 external: None,
                 virtual_storage: None,
-                dataspace: DataspaceMessage::null(),
+                dataspace,
                 reopened: None,
                 obj_header_addr: 0, // set during finalize
                 data_addr: UNDEF_ADDR,
@@ -14652,7 +14662,7 @@ impl Hdf5Writer {
         chunk_dims: &[u64],
     ) -> IoResult<usize> {
         let dataspace = DataspaceMessage::extent(dims, Some(max_dims))?;
-        let create = self.begin_create(name, &datatype)?;
+        let create = self.begin_create(name, &datatype, Some(&dataspace))?;
         let name = create.name.as_str();
         let chunk_bytes =
             validate_chunk_geometry(dims, max_dims, chunk_dims, datatype.element_size() as u64)?;
@@ -16935,7 +16945,7 @@ impl Hdf5Writer {
             padding: 0,
             charset,
         };
-        let create = self.begin_create(name, &datatype)?;
+        let create = self.begin_create(name, &datatype, Some(&dataspace))?;
         let name = create.name.as_str();
 
         // Store the strings as heap objects; a batch that fits an earlier
@@ -17050,9 +17060,10 @@ impl Hdf5Writer {
         let datatype = DatatypeMessage::VarLenSequence {
             base: Box::new(base),
         };
-        let create = self.begin_create(name, &datatype)?;
-        let name = create.name.as_str();
         let num_items = items.len() as u64;
+        let dataspace = crate::format::messages::dataspace::DataspaceMessage::simple(&[num_items]);
+        let create = self.begin_create(name, &datatype, Some(&dataspace))?;
+        let name = create.name.as_str();
 
         // Store the sequence images as heap objects, sharing collection
         // blocks as `create_vlen_string_dataset` does.
@@ -17073,7 +17084,6 @@ impl Hdf5Writer {
         }
 
         let data_addr = self.store_contiguous(&raw_data)?;
-        let dataspace = crate::format::messages::dataspace::DataspaceMessage::simple(&[num_items]);
 
         let idx = self.push_dataset(
             &create,
@@ -18821,7 +18831,7 @@ impl Hdf5Writer {
         chunk_dims: &[u64],
     ) -> IoResult<usize> {
         let dataspace = DataspaceMessage::extent(dims, None)?;
-        let create = self.begin_create(name, &datatype)?;
+        let create = self.begin_create(name, &datatype, Some(&dataspace))?;
         let name = create.name.as_str();
         let chunk_bytes =
             validate_chunk_geometry(dims, dims, chunk_dims, datatype.element_size() as u64)?;
@@ -18905,7 +18915,7 @@ impl Hdf5Writer {
         chunk_dims: &[u64],
     ) -> IoResult<usize> {
         let dataspace = DataspaceMessage::extent(dims, None)?;
-        let create = self.begin_create(name, &datatype)?;
+        let create = self.begin_create(name, &datatype, Some(&dataspace))?;
         let name = create.name.as_str();
         let data_size =
             validate_chunk_geometry(dims, dims, chunk_dims, datatype.element_size() as u64)?;
