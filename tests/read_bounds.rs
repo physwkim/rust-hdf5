@@ -174,9 +174,10 @@ fn patch_unique(path: &PathBuf, needle: &[u8], mutate: impl FnOnce(&mut [u8])) {
     std::fs::write(path, &bytes).unwrap();
 }
 
-/// A contiguous layout whose address is a few bytes short of `u64::MAX`:
-/// a run offset past that gap wraps, and the read refuses rather than
-/// serving the bytes at the wrapped offset.
+/// A contiguous layout whose address is a few bytes short of `u64::MAX`
+/// wraps the address space, and the dataset is refused as it opens, as
+/// `H5D__contig_check` refuses it, rather than serving the bytes at the
+/// wrapped offset.
 #[test]
 fn a_contiguous_address_that_wraps_is_refused() {
     let path = unique_tmp("wrap_addr");
@@ -198,15 +199,11 @@ fn a_contiguous_address_that_wraps_is_refused() {
     });
 
     let file = H5File::open(&path).unwrap();
-    let ds = file.dataset("g").unwrap();
-    let err = ds
-        .read_slice::<u8>(&[3, 5], &[1, 1])
-        .expect_err("a wrapping run offset must not read");
-    let msg = format!("{err}");
-    assert!(msg.contains("overflows"), "unexpected error: {msg}");
-    // A run that does not wrap fails on the read itself, never silently.
-    assert!(ds.read_slice::<u8>(&[0, 0], &[1, 1]).is_err());
-    drop(ds);
+    let msg = file.dataset("g").err().unwrap().to_string();
+    assert!(
+        msg.contains("invalid dataset size, likely file corruption"),
+        "unexpected error: {msg}"
+    );
     file.close().unwrap();
 
     cleanup(&path);
@@ -243,8 +240,8 @@ fn refresh_ohdr_checksum(bytes: &mut [u8], at: usize) {
 }
 
 /// A variable-length dataset whose extent claims far more elements than its
-/// reference image holds: the read is bounded by the image, not sized by
-/// the claim.
+/// storage holds is refused as it opens, as `H5D__contig_check` refuses it,
+/// before the claim sizes anything.
 #[test]
 fn a_vlen_extent_past_its_image_does_not_size_the_read() {
     let path = unique_tmp("vlen_extent");
@@ -275,10 +272,11 @@ fn a_vlen_extent_past_its_image_does_not_size_the_read() {
     std::fs::write(&path, &bytes).unwrap();
 
     let file = H5File::open(&path).unwrap();
-    let ds = file.dataset("notes").unwrap();
-    assert_eq!(ds.shape(), vec![1usize << 40]);
-    assert_eq!(ds.read_vlen_strings().unwrap(), strings);
-    drop(ds);
+    let msg = file.dataset("notes").err().unwrap().to_string();
+    assert!(
+        msg.contains("invalid dataset size, likely file corruption"),
+        "unexpected error: {msg}"
+    );
     file.close().unwrap();
 
     cleanup(&path);

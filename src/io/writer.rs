@@ -3507,15 +3507,25 @@ impl<'a> ReopenWalk<'a> {
                 // libhdf5 refuses a layout that disagrees with its sibling
                 // dataspace and datatype as the dataset opens
                 // (`H5O__layout_decode` for the chunk rank, `H5D__compact_init`
-                // for the compact size); modelled anyway, the disagreement
-                // would be read at the wrong rank or past the compact payload,
-                // so the dataset keeps its bytes, exactly as unreadable as the
-                // file already had it.
+                // for the compact size, `H5D__contig_check` for the contiguous
+                // extent); modelled anyway, the disagreement would be read at
+                // the wrong rank or past the stored bytes, so the dataset keeps
+                // its bytes, exactly as unreadable as the file already had it.
                 if let Err(e) = layout.check_against_dataset(&dataspace, &datatype, ctx) {
                     return Ok(ObjectPlan::preserve(
                         kind,
                         format!("its layout doesn't fit its dataspace and datatype: {e}"),
                     ));
+                }
+                if external.is_none() {
+                    let eoa = handle.end_of_allocation()?;
+                    if let Err(e) = layout.check_within_allocation(&dataspace, &datatype, ctx, eoa)
+                    {
+                        return Ok(ObjectPlan::preserve(
+                            kind,
+                            format!("its storage doesn't fit the file: {e}"),
+                        ));
+                    }
                 }
                 let carried = match carried_messages(
                     &header,

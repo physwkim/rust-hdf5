@@ -700,14 +700,15 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// A view of an image past the superblock's end of allocation fails
-    /// exactly as `read_raw` does, as `H5FD_read` fails a read past the EOA.
+    /// A dataset whose image runs past the superblock's end of allocation is
+    /// refused as it opens, as `H5D__contig_check` refuses it, so neither a
+    /// view nor a read of it is handed out.
     ///
     /// Paged again, for the layout rather than the alignment: the raw-data
     /// page is the last thing in the file, so lowering the stored end takes
     /// data bytes out of the allocation and leaves the metadata inside it.
     #[test]
-    fn a_view_past_the_end_of_allocation_fails_as_a_read_does() {
+    fn a_dataset_past_the_end_of_allocation_is_refused_before_a_view() {
         let path = temp_path("past_eoa");
         {
             let file = H5File::options()
@@ -732,10 +733,11 @@ mod tests {
         std::fs::write(&path, &bytes).unwrap();
 
         let file = H5File::open(&path).unwrap();
-        let ds = file.dataset("doubles").unwrap();
-        let read = ds.read_raw::<f64>().unwrap_err().to_string();
-        assert!(read.contains(&format!("size = 512, eoa = {eoa}")), "{read}");
-        assert_eq!(ds.read_mapped::<f64>().err().unwrap().to_string(), read);
+        let err = file.dataset("doubles").err().unwrap().to_string();
+        assert!(
+            err.contains("invalid dataset size, likely file corruption"),
+            "{err}"
+        );
         drop(file);
         let _ = std::fs::remove_file(&path);
     }

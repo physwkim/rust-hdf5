@@ -301,8 +301,11 @@ impl DataLayoutMessage {
     ///   element count times the stored element size (`H5D__compact_init`,
     ///   H5Dcompact.c:255-269). Left to I/O, a short payload is read past
     ///   its end by any selection that reaches the missing elements.
+    /// - A contiguous layout's extent must have a byte size that fits `u64`
+    ///   (`H5D__contig_check`, H5Dcontig.c:384-394; `H5D__efl_init`,
+    ///   H5Defl.c:198-208, when an external file list holds the bytes).
     ///
-    /// Contiguous and virtual layouts have neither and always pass.
+    /// Virtual layouts have none and always pass.
     pub fn check_against_dataset(
         &self,
         dataspace: &crate::format::messages::dataspace::DataspaceMessage,
@@ -343,25 +346,50 @@ impl DataLayoutMessage {
                 Ok(())
             }
             Self::Compact { data } => {
-                let dt_size = datatype.element_size_ctx(ctx) as u64;
-                let nelmts = dataspace.element_count();
-                let Some(expected) = nelmts.and_then(|n| n.checked_mul(dt_size)) else {
-                    return Err(FormatError::InvalidData(
-                        "the size of the dataset's compact storage overflows".into(),
-                    ));
-                };
+                let expected = storage_size(dataspace, datatype, ctx)?;
                 if data.len() as u64 != expected {
                     return Err(FormatError::InvalidData(format!(
                         "compact storage holds {} bytes but the dataset's {} elements of \
-                         {dt_size} bytes need {expected}",
+                         {} bytes need {expected}",
                         data.len(),
-                        nelmts.unwrap_or(0)
+                        dataspace.element_count().unwrap_or(0),
+                        datatype.element_size_ctx(ctx)
                     )));
                 }
                 Ok(())
             }
-            Self::Contiguous { .. } | Self::Virtual { .. } => Ok(()),
+            Self::Contiguous { .. } => storage_size(dataspace, datatype, ctx).map(drop),
+            Self::Virtual { .. } => Ok(()),
         }
+    }
+
+    /// Refuse contiguous storage that wraps the address space or ends past
+    /// `eoa`, the file's relative end of allocation, as `H5D__contig_check`
+    /// does (H5Dcontig.c:396-411). An external file list replaces the check
+    /// (H5Dlayout.c:455-468), so the caller makes it only without one.
+    pub(crate) fn check_within_allocation(
+        &self,
+        dataspace: &crate::format::messages::dataspace::DataspaceMessage,
+        datatype: &crate::format::messages::datatype::DatatypeMessage,
+        ctx: &FormatContext,
+        eoa: u64,
+    ) -> FormatResult<()> {
+        let Self::Contiguous { address, .. } = self else {
+            return Ok(());
+        };
+        if *address == UNDEF_ADDR {
+            return Ok(());
+        }
+        let size = storage_size(dataspace, datatype, ctx)?;
+        if address
+            .checked_add(size)
+            .is_none_or(|end| end <= *address || end > eoa)
+        {
+            return Err(FormatError::InvalidData(
+                "invalid dataset size, likely file corruption".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// The storage class and message version, for a message that has to name
@@ -708,17 +736,7 @@ impl DataLayoutMessage {
         dataspace: &crate::format::messages::dataspace::DataspaceMessage,
         datatype: &crate::format::messages::datatype::DatatypeMessage,
     ) -> FormatResult<(Self, usize)> {
-        Self::decode_with(buf, ctx, |_| {
-            let dt_size = datatype.element_size_ctx(ctx) as u64;
-            dataspace
-                .element_count()
-                .and_then(|n| n.checked_mul(dt_size))
-                .ok_or_else(|| {
-                    FormatError::InvalidData(
-                        "the size of the dataset's contiguous storage overflows".into(),
-                    )
-                })
-        })
+        Self::decode_with(buf, ctx, |_| storage_size(dataspace, datatype, ctx))
     }
 
     fn decode_with(
@@ -1171,6 +1189,19 @@ impl DataLayoutMessage {
 }
 
 // ========================================================================= helpers
+
+/// The bytes the extent's elements fill on disk, refused in the words
+/// `H5D__contig_check`, `H5D__compact_init` and `H5D__efl_init` share.
+fn storage_size(
+    dataspace: &crate::format::messages::dataspace::DataspaceMessage,
+    datatype: &crate::format::messages::datatype::DatatypeMessage,
+    ctx: &FormatContext,
+) -> FormatResult<u64> {
+    dataspace
+        .element_count()
+        .and_then(|n| n.checked_mul(datatype.element_size_ctx(ctx) as u64))
+        .ok_or_else(|| FormatError::InvalidData("size of dataset's storage overflowed".into()))
+}
 
 /// `ndims` 4-byte chunk dimensions at `*pos`, none of them zero.
 fn chunk_dims_u32(buf: &[u8], pos: &mut usize, ndims: usize) -> FormatResult<Vec<u64>> {
@@ -1888,5 +1919,54 @@ mod tests {
         assert!(ok.check_against_dataset(&huge, &i32_t, &ctx).is_err());
         let huge_bytes = DataspaceMessage::simple(&[u64::MAX / 2]);
         assert!(ok.check_against_dataset(&huge_bytes, &i32_t, &ctx).is_err());
+    }
+
+    #[test]
+    fn contiguous_storage_ends_at_the_end_of_allocation() {
+        use crate::format::messages::dataspace::DataspaceMessage;
+        use crate::format::messages::datatype::DatatypeMessage;
+        let ctx = FormatContext::default_v3();
+        let i32_t = DatatypeMessage::i32_type();
+        let d = DataspaceMessage::simple(&[100]);
+        let at = DataLayoutMessage::contiguous(0x800, 400);
+        let refused = |r: FormatResult<()>| matches!(r, Err(FormatError::InvalidData(ref s)) if s == "invalid dataset size, likely file corruption");
+        assert!(at
+            .check_within_allocation(&d, &i32_t, &ctx, 0x800 + 400)
+            .is_ok());
+        assert!(refused(at.check_within_allocation(
+            &d,
+            &i32_t,
+            &ctx,
+            0x800 + 399
+        )));
+        assert!(refused(at.check_within_allocation(
+            &DataspaceMessage::simple(&[0]),
+            &i32_t,
+            &ctx,
+            u64::MAX
+        )));
+        let wraps = DataLayoutMessage::contiguous(u64::MAX - 0xff, 400);
+        assert!(refused(wraps.check_within_allocation(
+            &d,
+            &i32_t,
+            &ctx,
+            u64::MAX
+        )));
+        let unallocated = DataLayoutMessage::contiguous_unallocated(400);
+        assert!(unallocated
+            .check_within_allocation(&d, &i32_t, &ctx, 0)
+            .is_ok());
+        assert!(DataLayoutMessage::compact(vec![0u8; 400])
+            .check_within_allocation(&d, &i32_t, &ctx, 0)
+            .is_ok());
+
+        let huge = DataspaceMessage::simple(&[u64::MAX / 2]);
+        let err = unallocated
+            .check_against_dataset(&huge, &i32_t, &ctx)
+            .unwrap_err();
+        assert!(
+            matches!(err, FormatError::InvalidData(ref s) if s == "size of dataset's storage overflowed"),
+            "{err}"
+        );
     }
 }

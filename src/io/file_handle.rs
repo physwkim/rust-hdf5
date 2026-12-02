@@ -1186,6 +1186,19 @@ impl FileHandle {
         self.alloc = Allocation::Loads(eoa);
     }
 
+    /// The relative address `H5F_get_eoa` reports: the end of allocation
+    /// held, or the file's last byte while none is.
+    pub(crate) fn end_of_allocation(&self) -> std::io::Result<u64> {
+        let eoa = match self.alloc.loads() {
+            Some(eoa) => eoa,
+            None => {
+                self.flush()?;
+                self.source.len(&self.file)?
+            }
+        };
+        Ok(eoa.wrapping_sub(self.base))
+    }
+
     /// The end of allocation a superblock found at this handle's base
     /// records: its `end_of_file_address` moved by however far the
     /// superblock now sits from the `base_address` it records
