@@ -1116,7 +1116,12 @@ impl SwmrFileReader {
     /// As [`H5File::dataset_names`](crate::H5File::dataset_names).
     pub fn group_paths(&self) -> Result<Vec<String>> {
         self.reader.require_visit()?;
-        Ok(self.reader.group_paths().iter().cloned().collect())
+        Ok(self
+            .reader
+            .visit_groups()
+            .into_iter()
+            .map(String::from)
+            .collect())
     }
 
     /// Whether a group exists. A leading `/` is tolerated.

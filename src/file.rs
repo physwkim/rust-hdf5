@@ -1429,13 +1429,7 @@ impl H5File {
                 writer.record_listing(None);
                 writer.record_kept_listing(None);
                 let mut names = writer.dataset_names();
-                names.extend(writer.kept_listing(|reader| {
-                    reader
-                        .dataset_names()
-                        .iter()
-                        .map(|s| s.to_string())
-                        .collect()
-                }));
+                names.extend(writer.kept_listing(crate::io::writer::MemberKind::Dataset));
                 Ok(names)
             }
             H5FileInner::Closed => Ok(Vec::new()),
@@ -1468,13 +1462,7 @@ impl H5File {
                 writer.record_listing(None);
                 writer.record_kept_listing(None);
                 let mut names = writer.committed_datatype_names();
-                names.extend(writer.kept_listing(|reader| {
-                    reader
-                        .named_datatype_names()
-                        .iter()
-                        .map(|s| s.to_string())
-                        .collect()
-                }));
+                names.extend(writer.kept_listing(crate::io::writer::MemberKind::Datatype));
                 Ok(names)
             }
             H5FileInner::Closed => Ok(Vec::new()),

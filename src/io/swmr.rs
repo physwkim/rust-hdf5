@@ -1452,7 +1452,7 @@ mod swmr_hardlink_tests {
         assert!(
             r.has_group("entry").unwrap(),
             "group created after start_swmr missing: {:?}",
-            r.group_paths()
+            r.visit_groups()
         );
     }
 

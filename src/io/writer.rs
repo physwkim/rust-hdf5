@@ -24,7 +24,7 @@ use crate::format::chunk_index::fixed_array::{
 };
 use crate::format::creation_order::CreationOrder;
 use crate::format::dense_attr::{build_dense_attribute_bodies, DenseAttributeBody};
-use crate::format::dense_link::{build_dense_links, name_hash};
+use crate::format::dense_link::build_dense_links;
 use crate::format::fractal_heap::HeapFilters;
 use crate::format::free_space::{
     self, FreeSection, FreeSpaceClass, FreeSpaceHeader, FreeSpaceManager,
@@ -8254,25 +8254,43 @@ impl Hdf5Writer {
         Ok(writer)
     }
 
-    /// The path of every link to a dataset the close will write, each live
-    /// group's in creation order, the root's first.
+    /// The path of every link to a dataset the close will write, in
+    /// [`Self::visit`] order.
     pub fn dataset_names(&self) -> Vec<String> {
-        let mut scopes = vec![(String::new(), LinkScope::Root)];
-        for (gi, grp) in self.group_refs().into_iter().enumerate() {
-            let g = grp.lock();
-            if !g.deleted {
-                let prefix = format!("{}/", g.name.trim_start_matches('/'));
-                scopes.push((prefix, LinkScope::Group(gi)));
+        self.visit_kind(MemberKind::Dataset)
+    }
+
+    /// Every link path the close will write, depth first in each group's
+    /// listing order ([`Self::members_at`]), as `H5Ovisit` with
+    /// `H5_INDEX_CRT_ORDER` walks. A group is entered at the path it was
+    /// made at, not through a hard link to it.
+    fn visit(&self) -> Vec<(String, MemberKind)> {
+        let mut out = Vec::new();
+        let mut stack = vec![(String::new(), self.members_at("").into_iter())];
+        while let Some((prefix, mut members)) = stack.pop() {
+            let Some(m) = members.next() else {
+                continue;
+            };
+            let path = if prefix.is_empty() {
+                m.link.name
+            } else {
+                format!("{prefix}/{}", m.link.name)
+            };
+            stack.push((prefix, members));
+            let below = (m.kind == MemberKind::Group && self.live_group_named(&path).is_some())
+                .then(|| self.members_at(&path).into_iter());
+            out.push((path.clone(), m.kind));
+            if let Some(below) = below {
+                stack.push((path, below));
             }
         }
-        scopes
+        out
+    }
+
+    fn visit_kind(&self, kind: MemberKind) -> Vec<String> {
+        self.visit()
             .into_iter()
-            .flat_map(|(prefix, scope)| {
-                self.group_members(scope)
-                    .into_iter()
-                    .filter(|m| m.kind == MemberKind::Dataset)
-                    .map(move |m| format!("{prefix}{}", m.link.name))
-            })
+            .filter_map(|(path, k)| (k == kind).then_some(path))
             .collect()
     }
 
@@ -9881,23 +9899,13 @@ impl Hdf5Writer {
     }
 
     /// The paths of every committed datatype a name still reaches, in
-    /// creation order. One inside a deleted group is not among them: no link
-    /// to it is emitted, so the file will not hold that name.
+    /// [`Self::visit`] order. One inside a deleted group is not among them:
+    /// no link to it is emitted, so the file will not hold that name.
     ///
     /// A type this writer could not read as stored is kept by its link's
     /// bytes, so those links are listed too.
     pub(crate) fn committed_datatype_names(&self) -> Vec<String> {
-        let mut out: Vec<String> = self
-            .committed_datatypes_vec()
-            .iter()
-            .flat_map(|c| c.links.iter())
-            .filter(|l| self.parent_alive(l.parent))
-            .map(|l| self.link_full_path(l.parent, &l.name))
-            .collect();
-        out.extend(self.emitted_preserved_links(|l, path| {
-            (l.kind == PreservedKind::NamedDatatype).then_some(path)
-        }));
-        out
+        self.visit_kind(MemberKind::Datatype)
     }
 
     /// Commit `datatype` as an object of its own under `name` —
@@ -11413,18 +11421,21 @@ impl Hdf5Writer {
         }
     }
 
-    /// What `list` lists inside the groups the reopen kept by their bytes, as
-    /// a read-only open lists it: the kept links themselves the session lists.
-    /// Empty when the session's view cannot be read.
-    pub(crate) fn kept_listing(&self, list: impl Fn(&Hdf5Reader) -> Vec<String>) -> Vec<String> {
-        if self.kept_roots().is_empty() {
+    /// The objects of `kind` inside the groups the reopen kept by their
+    /// bytes, as a read-only open lists them: the kept links themselves the
+    /// session lists. Empty when the session's view cannot be read.
+    pub(crate) fn kept_listing(&self, kind: MemberKind) -> Vec<String> {
+        let roots = self.kept_roots();
+        if roots.is_empty() {
             return Vec::new();
         }
+        let groups: Vec<&str> = roots.iter().map(|(path, _)| path.as_str()).collect();
         self.read_kept("", |reader, _| {
             Ok::<_, crate::io::IoError>(
-                list(reader)
+                reader
+                    .kind_below(&groups, kind)
                     .into_iter()
-                    .filter(|n| matches!(self.kept_link(n), Some((link, _)) if link != n))
+                    .map(String::from)
                     .collect::<Vec<_>>(),
             )
         })
@@ -11654,14 +11665,8 @@ impl Hdf5Writer {
     }
 
     /// The links of the group at `path`, by leaf name, with what each names:
-    /// the one listing a session answers with. In the order libhdf5's native
-    /// iteration walks them once this session closes, which is the order the
-    /// reader lists them in and `H5G_get_name_by_addr`'s depth-first visit
-    /// meets them in: a compact group's link messages as close writes them
-    /// (`H5G__compact_build_table` keeps header order), a dense group's name
-    /// index by hash then name (`H5G__dense_btree2_name_compare`), a symbol
-    /// table's B-tree by name (`H5G__node_cmp3`). Empty when no live group
-    /// is there.
+    /// the one listing a session answers with, in [`Self::members_at`]
+    /// order. Empty when no live group is there.
     pub(crate) fn group_listing(&self, path: &str) -> Vec<(String, MemberKind)> {
         self.members_at(path)
             .into_iter()
@@ -11710,7 +11715,10 @@ impl Hdf5Writer {
         Ok(())
     }
 
-    /// The members of the live group at `path`, empty when there is none.
+    /// The members of the live group at `path`, empty when there is none,
+    /// in the order the group lists them: creation order where it tracks
+    /// it, by name otherwise (`H5G__link_sort_table`, H5Glink.c:449 at
+    /// eeba6ab8).
     fn members_at(&self, path: &str) -> Vec<Member> {
         let path = path.trim_matches('/');
         let (scope, order) = if path.is_empty() {
@@ -11721,16 +11729,13 @@ impl Hdf5Writer {
                 None => return Vec::new(),
             }
         };
-        let mut links = self.group_members(scope);
-        if self.uses_symbol_table(scope) {
-            links.sort_by(|a, b| a.link.name.as_bytes().cmp(b.link.name.as_bytes()));
-        } else if self.links_need_dense(scope, &self.group_links(scope, order)) {
-            links.sort_by(|a, b| {
-                let (a, b) = (&a.link.name, &b.link.name);
-                (name_hash(a), a.as_bytes()).cmp(&(name_hash(b), b.as_bytes()))
-            });
+        let mut members = self.group_members(scope);
+        if order.is_tracked() {
+            members.sort_by_key(|m| m.seq);
+        } else {
+            members.sort_by(|a, b| a.link.name.cmp(&b.link.name));
         }
-        links
+        members
     }
 
     /// The links close writes for `scope`, stamped with their creation order
@@ -22202,36 +22207,43 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
-    /// The order each storage form's native iteration walks, as libhdf5 1.14.6
-    /// and 2.0 walk these fixtures (`fixtures/gen_stored_link_order.py`,
-    /// `gen_clean_dense_links.py`), with a session's new link after the
-    /// stored ones of a compact group.
+    /// Close writes a compact group's stored links in their stored order and
+    /// a session's new link after them (`fixtures/gen_stored_link_order.py`),
+    /// while each group lists by name, as libhdf5 1.14.6 and 2.0 list these
+    /// untracked groups (`gen_clean_dense_links.py` too).
     #[test]
-    fn group_listing_follows_each_groups_storage() {
+    fn close_keeps_the_stored_order_and_a_listing_goes_by_name() {
         let names = |w: &Hdf5Writer, path: &str| -> Vec<String> {
             w.group_listing(path).into_iter().map(|(n, _)| n).collect()
+        };
+        let stored = |w: &Hdf5Writer, scope: LinkScope| -> Vec<String> {
+            w.group_members(scope)
+                .into_iter()
+                .map(|m| m.link.name)
+                .collect()
         };
         let path = temp_path("native_order_compact");
         std::fs::copy("tests/fixtures/stored_link_order.h5", &path).unwrap();
         let w = Hdf5Writer::open_append(&path).unwrap();
-        assert_eq!(names(&w, "/"), ["zz", "aa", "g", "t", "k"]);
+        assert_eq!(stored(&w, LinkScope::Root), ["zz", "aa", "g", "t", "k"]);
+        assert_eq!(names(&w, "/"), ["aa", "g", "k", "t", "zz"]);
         w.create_dataset("k/dd", DatatypeMessage::i32_type(), &[2])
             .unwrap();
-        assert_eq!(names(&w, "k"), ["zz", "aa", "mm", "hh", "bb", "cc", "dd"]);
+        let k = LinkScope::Group(w.live_group_named("k").unwrap());
+        assert_eq!(stored(&w, k), ["zz", "aa", "mm", "hh", "bb", "cc", "dd"]);
+        assert_eq!(names(&w, "k"), ["aa", "bb", "cc", "dd", "hh", "mm", "zz"]);
         drop(w);
         std::fs::remove_file(&path).ok();
 
         let path = temp_path("native_order_dense");
         std::fs::copy("tests/fixtures/clean_dense_links.h5", &path).unwrap();
         let w = Hdf5Writer::open_append(&path).unwrap();
-        assert_eq!(
-            names(&w, "g"),
-            ["x11", "x07", "x06", "x09", "x02", "x00", "x08", "x03", "x01", "x05", "x10", "x04"]
-        );
-        assert_eq!(
-            names(&w, "/"),
-            ["r6", "r5", "r3", "r9", "r4", "c", "r1", "r2", "t", "r0", "g", "r7", "r8"]
-        );
+        let x: Vec<String> = (0..12).map(|i| format!("x{i:02}")).collect();
+        assert_eq!(names(&w, "g"), x);
+        let mut root = vec!["c".to_string(), "g".to_string()];
+        root.extend((0..10).map(|i| format!("r{i}")));
+        root.push("t".to_string());
+        assert_eq!(names(&w, "/"), root);
         drop(w);
         std::fs::remove_file(&path).ok();
 
@@ -22280,7 +22292,7 @@ mod tests {
         writer.close().unwrap();
         let reader = Hdf5Reader::open(&path).unwrap();
         assert_eq!(reader.root_link_storage(), LinkStorage::Dense);
-        assert!((0..9).all(|i| reader.group_paths().contains(&format!("g{i}"))));
+        assert!((0..9).all(|i| reader.has_group(&format!("g{i}")).unwrap()));
         std::fs::remove_file(&path).ok();
     }
 

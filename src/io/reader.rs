@@ -64,6 +64,7 @@ use crate::io::hyperslab::{
     compute_strides, fill_strides, for_each_contiguous_run, for_each_dual_run,
     for_each_stretch_box, stretch_bounds,
 };
+use crate::io::writer::MemberKind;
 use crate::io::{FileMeta, IoResult};
 
 /// What a chunked read should produce: the whole dataset, or one hyperslab.
@@ -588,6 +589,9 @@ struct Catalog {
     /// The links in `links` whose info does not build
     /// ([`LinkTarget::info_error`]), keyed the same way.
     link_info_errors: std::collections::BTreeMap<String, &'static str>,
+    /// Each group's links by full path, keyed like `unread`, in the order
+    /// the group lists them ([`listing_order`]).
+    members: std::collections::HashMap<String, Vec<String>>,
 }
 
 /// Which of a group's links the walk did not read a lookup still needs, and
@@ -908,6 +912,7 @@ impl<'a> CatalogWalk<'a> {
                                 Err(e) => (hash, Err(e.to_string())),
                             })
                             .collect();
+                        self.list(prefix, &info, &links);
                         let why = records.iter().find_map(|(_, r)| r.as_ref().err().cloned());
                         let why = why.or(node);
                         let index = NameIndex {
@@ -959,16 +964,24 @@ impl<'a> CatalogWalk<'a> {
                     Err(e) => Some(Unread::All(e.to_string())),
                 }
             }
-            Ok(LinkForm::Compact(_)) => header
-                .read_messages()
-                .filter(|m| m.msg_type == MSG_LINK)
-                .find_map(|m| match LinkMessage::decode(&m.data, self.ctx()) {
-                    Ok((link, _)) => {
-                        self.link(link, prefix, depth);
-                        None
+            Ok(LinkForm::Compact(info)) => {
+                let mut links = Vec::new();
+                let mut unread = None;
+                for m in header.read_messages().filter(|m| m.msg_type == MSG_LINK) {
+                    match LinkMessage::decode(&m.data, self.ctx()) {
+                        Ok((link, _)) => links.push(link),
+                        Err(e) => {
+                            unread = Some(Unread::All(e.to_string()));
+                            break;
+                        }
                     }
-                    Err(e) => Some(Unread::All(e.to_string())),
-                }),
+                }
+                self.list(prefix, &info, &links);
+                for link in links {
+                    self.link(link, prefix, depth);
+                }
+                unread
+            }
             Ok(LinkForm::SymbolTable) => {
                 // The pair a parent's entry caches for this group is never
                 // read, as `H5G__stab_lookup_cb` never reads it.
@@ -1003,6 +1016,14 @@ impl<'a> CatalogWalk<'a> {
         if let LinkTarget::Hard { address } = link.target {
             self.child(full_name, address, depth);
         }
+    }
+
+    /// Record the order a group with a link info message lists `links` in.
+    fn list(&mut self, prefix: &str, info: &LinkInfoMessage, links: &[LinkMessage]) {
+        let mut listed: Vec<&LinkMessage> = links.iter().collect();
+        listing_order(&mut listed, info);
+        let paths = listed.iter().map(|l| join_path(prefix, &l.name)).collect();
+        self.catalog.members.insert(prefix.to_string(), paths);
     }
 
     /// Enumerate a group that stores its children in a symbol-table B-tree
@@ -1140,6 +1161,13 @@ impl<'a> CatalogWalk<'a> {
                 continue;
             }
             let full_name = join_path(stab.prefix, name);
+            if value.as_ref().is_none_or(Result::is_ok) {
+                self.catalog
+                    .members
+                    .entry(stab.prefix.to_string())
+                    .or_default()
+                    .push(full_name.clone());
+            }
             match value {
                 Some(Ok(target)) => {
                     self.catalog
@@ -1246,6 +1274,18 @@ impl<'a> CatalogWalk<'a> {
                 .group_aliases
                 .insert(full_name.to_string(), first.clone());
         }
+    }
+}
+
+/// Put a group's links in the order `H5Literate` lists them by the index
+/// h5py picks: creation order where the group tracks it, by name otherwise
+/// (`H5G__link_sort_table`, H5Glink.c:449 at eeba6ab8). A symbol table
+/// lists in B-tree order, which is name order, as walked.
+fn listing_order(links: &mut [&LinkMessage], info: &LinkInfoMessage) {
+    if info.max_creation_order.is_some() {
+        links.sort_by_key(|l| l.creation_order.unwrap_or(0));
+    } else {
+        links.sort_by(|a, b| a.name.cmp(&b.name));
     }
 }
 
@@ -1837,10 +1877,6 @@ mod dataset_table {
             self.keys[i]
         }
 
-        pub(super) fn iter(&self) -> std::slice::Iter<'_, DatasetReadInfo> {
-            self.list.iter()
-        }
-
         /// Whether entry `i` is a virtual dataset with a mapping whose virtual
         /// selection is unlimited, so that its extent comes from its sources.
         pub(super) fn virtual_grows(&self, i: usize) -> bool {
@@ -2267,6 +2303,9 @@ pub struct Hdf5Reader {
     /// and traversal meets them, but their class and their group's listing
     /// fail, as `H5Lget_info` and `H5Literate` do.
     link_info_errors: std::collections::BTreeMap<String, &'static str>,
+    /// Each group's links by full path, keyed like `unread`, in the order
+    /// the group lists them: what every listing is read from.
+    members: std::collections::HashMap<String, Vec<String>>,
     /// The path this file was opened with. An external link resolves its
     /// target relative to the directory holding it (libhdf5 keeps the same
     /// thing as `H5F_EXTPATH`), so the reader has to remember where it came
@@ -4463,6 +4502,7 @@ impl Hdf5Reader {
             links: file.links,
             unread: Default::default(),
             link_info_errors: file.link_info_errors,
+            members: Default::default(),
             datatypes: Default::default(),
             path: file.path,
             locking: file.locking,
@@ -4497,6 +4537,7 @@ impl Hdf5Reader {
             links: _,
             unread: _,
             link_info_errors: _,
+            members: _,
             path: _,
             source_dir: _,
             locking: _,
@@ -4612,6 +4653,7 @@ impl Hdf5Reader {
         self.group_link_storage.extend(catalog.group_link_storage);
         self.group_paths.extend(catalog.group_paths);
         self.datatypes.extend(catalog.datatypes);
+        self.members.extend(catalog.members);
         std::sync::Arc::make_mut(&mut self.links).extend(catalog.links);
     }
 
@@ -4679,6 +4721,7 @@ impl Hdf5Reader {
             links: std::sync::Arc::new(catalog.links),
             unread: catalog.unread,
             link_info_errors: catalog.link_info_errors,
+            members: catalog.members,
             datatypes: catalog.datatypes,
             path: origin.path,
             locking: origin.locking,
@@ -4753,6 +4796,7 @@ impl Hdf5Reader {
             links: std::sync::Arc::new(catalog.links),
             unread: catalog.unread,
             link_info_errors: catalog.link_info_errors,
+            members: catalog.members,
             datatypes: catalog.datatypes,
             path: origin.path,
             locking: origin.locking,
@@ -5348,11 +5392,82 @@ impl Hdf5Reader {
             .collect()
     }
 
-    /// Return the names of all datasets in the root group.
+    /// The path of every link to a dataset, readable or not, in
+    /// [`Self::visit_below`] order.
     pub fn dataset_names(&self) -> Vec<&str> {
-        let mut names: Vec<&str> = self.datasets.iter().map(|d| d.name.as_str()).collect();
-        names.extend(self.unreadable.keys().map(String::as_str));
-        names
+        self.visit_kind(MemberKind::Dataset)
+    }
+
+    /// Every link path below each group of `groups` (no leading `/`) in
+    /// turn, depth first in each group's listing order, as `H5Ovisit` with
+    /// `H5_INDEX_CRT_ORDER` walks: a group that does not track creation order
+    /// is visited by name (H5Gint.c:1104-1117 at eeba6ab8). A group is
+    /// entered at the path the catalog walk took into it.
+    fn visit_below(&self, groups: &[&str]) -> Vec<&str> {
+        let mut out = Vec::new();
+        for group in groups {
+            let mut stack = vec![self.members(group).iter()];
+            while let Some(mut links) = stack.pop() {
+                let Some(path) = links.next() else {
+                    continue;
+                };
+                stack.push(links);
+                out.push(path.as_str());
+                if let Some(below) = self.members.get(path) {
+                    stack.push(below.iter());
+                }
+            }
+        }
+        out
+    }
+
+    fn visit_kind(&self, kind: MemberKind) -> Vec<&str> {
+        self.kind_below(&[""], kind)
+    }
+
+    /// The paths of `kind` that [`Self::visit_below`] meets.
+    pub(crate) fn kind_below(&self, groups: &[&str], kind: MemberKind) -> Vec<&str> {
+        let mut paths = self.visit_below(groups);
+        paths.retain(|p| self.member_kind(p) == kind);
+        paths
+    }
+
+    /// Every group path, aliases included, in [`Self::visit_below`] order.
+    pub(crate) fn visit_groups(&self) -> Vec<&str> {
+        self.visit_kind(MemberKind::Group)
+    }
+
+    /// The links of the group at `group_path` (no leading `/`, after
+    /// traversal), in the order it lists them.
+    fn members(&self, group_path: &str) -> &[String] {
+        self.members.get(group_path).map_or(&[], Vec::as_slice)
+    }
+
+    /// What the link at `path` names, as far as a listing tells the kinds
+    /// apart.
+    fn member_kind(&self, path: &str) -> MemberKind {
+        if self.datasets.position(path).is_some() || self.unreadable.contains_key(path) {
+            MemberKind::Dataset
+        } else if self.group_paths.contains(path) {
+            MemberKind::Group
+        } else if self.datatypes.contains_key(path) {
+            MemberKind::Datatype
+        } else {
+            MemberKind::Other
+        }
+    }
+
+    /// The links of the group at `group_path`, by leaf name, with what each
+    /// names, in the order the group lists them.
+    pub(crate) fn group_listing(&self, group_path: &str) -> Vec<(String, MemberKind)> {
+        let group_path = group_path.trim_matches('/');
+        self.members(group_path)
+            .iter()
+            .map(|path| {
+                let leaf = path[group_path.len()..].trim_start_matches('/');
+                (leaf.to_string(), self.member_kind(path))
+            })
+            .collect()
     }
 
     /// Why the dataset at `path` (no leading `/`) cannot be read, or `None`
@@ -5380,7 +5495,7 @@ impl Hdf5Reader {
     /// nor the group listing — it is a third kind of object, and this is its
     /// listing.
     pub fn named_datatype_names(&self) -> Vec<&str> {
-        self.datatypes.keys().map(String::as_str).collect()
+        self.visit_kind(MemberKind::Datatype)
     }
 
     /// The committed datatype at `path` (no leading `/`), following group hard
@@ -6357,13 +6472,6 @@ impl Hdf5Reader {
             // No entry at all: the walk found nothing to record on this group.
             None => Err(crate::io::IoError::NotFound(format!("{group_path}:{name}"))),
         }
-    }
-
-    /// Return every non-root group path the discovery walk traversed into
-    /// (no leading `/`). Built from actual link records, so empty groups,
-    /// attribute-only groups, and subgroup-only groups are all included.
-    pub fn group_paths(&self) -> &std::collections::BTreeSet<String> {
-        &self.group_paths
     }
 
     /// Report whether a group exists at `group_path` (no leading `/`;
@@ -7780,6 +7888,7 @@ impl Hdf5Reader {
         self.links = std::sync::Arc::new(catalog.links);
         self.unread = catalog.unread;
         self.link_info_errors = catalog.link_info_errors;
+        self.members = catalog.members;
         self.datatypes = catalog.datatypes;
         // Every open resolves its virtual dataset's extent afresh against
         // the new catalog: `H5D__refresh` reloads the dataset's metadata,

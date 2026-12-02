@@ -310,55 +310,45 @@ impl H5Group {
         })
     }
 
-    /// List dataset names that are direct children of this group.
+    /// List dataset names that are direct children of this group, in the
+    /// order [`link_names`](Self::link_names) lists them.
     pub fn dataset_names(&self) -> Result<Vec<String>> {
+        self.listing(Some(MemberKind::Dataset))
+    }
+
+    /// The links of this group that name `kind` (every link for `None`), in
+    /// the order the group lists them: creation order where it tracks it, by
+    /// name otherwise, as h5py iterates a group.
+    fn listing(&self, kind: Option<MemberKind>) -> Result<Vec<String>> {
         let inner = borrow_inner(&self.file_inner);
-        let all_names = match &*inner {
+        let listing = match &*inner {
             H5FileInner::Reader(reader) => {
                 reader.require_listing(&self.path)?;
-                dataset_paths(reader)
+                reader.group_listing(&self.path)
             }
             H5FileInner::Writer(writer) if writer.is_kept(&self.path) => {
-                let paths = writer.read_kept(&self.path, |reader, _| {
+                let listing = writer.read_kept(&self.path, |reader, _| {
                     reader.require_listing(&self.path)?;
-                    Ok::<_, Hdf5Error>(dataset_paths(reader))
+                    Ok::<_, Hdf5Error>(reader.group_listing(&self.path))
                 })?;
-                writer.record_kept_listing(Some(&self.path));
-                paths
+                if kind.is_some() {
+                    writer.record_kept_listing(Some(&self.path));
+                }
+                listing
             }
             H5FileInner::Writer(writer) => {
                 writer.require_listing(&self.path)?;
-                writer.record_listing(Some(&self.path));
-                return Ok(writer
-                    .group_listing(&self.path)
-                    .into_iter()
-                    .filter_map(|(name, kind)| (kind == MemberKind::Dataset).then_some(name))
-                    .collect());
+                if kind.is_some() {
+                    writer.record_listing(Some(&self.path));
+                }
+                writer.group_listing(&self.path)
             }
-            H5FileInner::Closed => return Ok(vec![]),
+            H5FileInner::Closed => Vec::new(),
         };
-
-        let prefix = if self.path == "/" {
-            String::new()
-        } else {
-            format!("{}/", self.path.trim_start_matches('/'))
-        };
-
-        let mut result = Vec::new();
-        for name in &all_names {
-            let stripped = if prefix.is_empty() {
-                name.as_str()
-            } else if let Some(rest) = name.strip_prefix(&prefix) {
-                rest
-            } else {
-                continue;
-            };
-            // Only direct children (no further '/')
-            if !stripped.contains('/') {
-                result.push(stripped.to_string());
-            }
-        }
-        Ok(result)
+        Ok(listing
+            .into_iter()
+            .filter_map(|(name, k)| kind.is_none_or(|kind| k == kind).then_some(name))
+            .collect())
     }
 
     /// Create a variable-length string dataset and write data within this group.
@@ -603,70 +593,15 @@ impl H5Group {
         }
     }
 
-    /// List sub-group names that are direct children of this group.
+    /// List sub-group names that are direct children of this group, in the
+    /// order [`link_names`](Self::link_names) lists them.
     pub fn group_names(&self) -> Result<Vec<String>> {
-        let prefix = if self.path == "/" {
-            String::new()
-        } else {
-            format!("{}/", self.path.trim_start_matches('/'))
-        };
-
-        let mut groups = std::collections::BTreeSet::new();
-        // Immediate child groups from a reader's actual group set (link
-        // records), so empty / attribute-only / subgroup-only child groups
-        // are included.
-        let children = |reader: &crate::io::reader::Hdf5Reader| {
-            let mut groups = std::collections::BTreeSet::new();
-            for path in reader.group_paths() {
-                let stripped = if prefix.is_empty() {
-                    path.as_str()
-                } else if let Some(rest) = path.strip_prefix(&prefix) {
-                    rest
-                } else {
-                    continue;
-                };
-                if stripped.is_empty() {
-                    continue;
-                }
-                // Immediate child only: take the first path component.
-                let child = match stripped.find('/') {
-                    Some(pos) => &stripped[..pos],
-                    None => stripped,
-                };
-                groups.insert(child.to_string());
-            }
-            groups
-        };
-        let inner = borrow_inner(&self.file_inner);
-        match &*inner {
-            H5FileInner::Reader(reader) => {
-                reader.require_listing(&self.path)?;
-                groups = children(reader);
-            }
-            H5FileInner::Writer(writer) if writer.is_kept(&self.path) => {
-                groups = writer.read_kept(&self.path, |reader, _| {
-                    reader.require_listing(&self.path)?;
-                    Ok::<_, Hdf5Error>(children(reader))
-                })?;
-                writer.record_kept_listing(Some(&self.path));
-            }
-            H5FileInner::Writer(writer) => {
-                writer.require_listing(&self.path)?;
-                writer.record_listing(Some(&self.path));
-                groups.extend(
-                    writer
-                        .group_listing(&self.path)
-                        .into_iter()
-                        .filter_map(|(name, kind)| (kind == MemberKind::Group).then_some(name)),
-                );
-            }
-            H5FileInner::Closed => return Ok(vec![]),
-        }
-        Ok(groups.into_iter().collect())
+        self.listing(Some(MemberKind::Group))
     }
 
     /// List every link that is a direct child of this group — hard, soft and
-    /// external alike, in name order.
+    /// external alike, in creation order where the group tracks it and by
+    /// name otherwise, as h5py's `grp.keys()` lists them.
     ///
     /// This is the listing of *links* (`H5Lget_name_by_idx`, h5py's
     /// `grp.keys()`), not of the objects they reach:
@@ -675,81 +610,13 @@ impl H5Group {
     /// soft or external link appears here whether or not its target resolves.
     /// Pair it with [`link_class`](Self::link_class) to tell the kinds apart.
     pub fn link_names(&self) -> Result<Vec<String>> {
-        let prefix = if self.path == "/" {
-            String::new()
-        } else {
-            format!("{}/", self.path.trim_start_matches('/'))
-        };
-
-        let children = |reader: &crate::io::reader::Hdf5Reader| {
-            let mut names = std::collections::BTreeSet::new();
-            for path in reader.links().keys() {
-                let stripped = if prefix.is_empty() {
-                    path.as_str()
-                } else if let Some(rest) = path.strip_prefix(&prefix) {
-                    rest
-                } else {
-                    continue;
-                };
-                if !stripped.is_empty() && !stripped.contains('/') {
-                    names.insert(stripped.to_string());
-                }
-            }
-            names.into_iter().collect()
-        };
-        let inner = borrow_inner(&self.file_inner);
-        match &*inner {
-            H5FileInner::Reader(reader) => {
-                reader.require_listing(&self.path)?;
-                Ok(children(reader))
-            }
-            H5FileInner::Writer(writer) if writer.is_kept(&self.path) => {
-                writer.read_kept(&self.path, |reader, _| {
-                    reader.require_listing(&self.path)?;
-                    Ok(children(reader))
-                })
-            }
-            H5FileInner::Writer(writer) => {
-                writer.require_listing(&self.path)?;
-                let names: std::collections::BTreeSet<String> = writer
-                    .group_listing(&self.path)
-                    .into_iter()
-                    .map(|(name, _)| name)
-                    .collect();
-                Ok(names.into_iter().collect())
-            }
-            H5FileInner::Closed => Ok(vec![]),
-        }
+        self.listing(None)
     }
 
     /// The committed (named) datatypes that are direct children of this
-    /// group, in the order the catalog holds them.
+    /// group, in the order [`link_names`](Self::link_names) lists them.
     pub fn named_datatype_names(&self) -> Result<Vec<String>> {
-        let inner = borrow_inner(&self.file_inner);
-        let all = match &*inner {
-            H5FileInner::Reader(reader) => {
-                reader.require_listing(&self.path)?;
-                datatype_paths(reader)
-            }
-            H5FileInner::Writer(writer) if writer.is_kept(&self.path) => {
-                let paths = writer.read_kept(&self.path, |reader, _| {
-                    reader.require_listing(&self.path)?;
-                    Ok::<_, Hdf5Error>(datatype_paths(reader))
-                })?;
-                writer.record_kept_listing(Some(&self.path));
-                paths
-            }
-            H5FileInner::Writer(writer) => {
-                writer.require_listing(&self.path)?;
-                writer.record_listing(Some(&self.path));
-                writer.committed_datatype_names()
-            }
-            H5FileInner::Closed => return Ok(vec![]),
-        };
-        Ok(all
-            .iter()
-            .filter_map(|path| self.direct_child(path))
-            .collect())
+        self.listing(Some(MemberKind::Datatype))
     }
 
     /// Open a committed (named) datatype that is a child of this group.
@@ -760,26 +627,6 @@ impl H5Group {
             format!("{}/{}", self.path.trim_start_matches('/'), name)
         };
         crate::H5NamedDatatype::open(clone_inner(&self.file_inner), full_name, &self.name, name)
-    }
-
-    /// `path` as a direct child name of this group, or `None` when it is not
-    /// one.
-    fn direct_child(&self, path: &str) -> Option<String> {
-        let prefix = if self.path == "/" {
-            String::new()
-        } else {
-            format!("{}/", self.path.trim_start_matches('/'))
-        };
-        let stripped = if prefix.is_empty() {
-            path
-        } else {
-            path.strip_prefix(&prefix)?
-        };
-        if stripped.is_empty() || stripped.contains('/') {
-            None
-        } else {
-            Some(stripped.to_string())
-        }
     }
 
     /// The class of the link `name` in this group, carrying the value
@@ -1244,22 +1091,6 @@ fn kept_group(writer: &crate::io::writer::Hdf5Writer, name: &str) -> Result<Stri
     } else {
         Err(absent())
     }
-}
-
-fn dataset_paths(reader: &crate::io::reader::Hdf5Reader) -> Vec<String> {
-    reader
-        .dataset_names()
-        .iter()
-        .map(|s| s.to_string())
-        .collect()
-}
-
-fn datatype_paths(reader: &crate::io::reader::Hdf5Reader) -> Vec<String> {
-    reader
-        .named_datatype_names()
-        .iter()
-        .map(|s| s.to_string())
-        .collect()
 }
 
 fn group_attr<'r>(
