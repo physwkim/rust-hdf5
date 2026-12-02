@@ -427,45 +427,65 @@ pub(crate) fn stored_link_count(
     })
 }
 
-/// Why the object at `addr` cannot keep its bytes across a rewrite of the
-/// file's shared-message table, or `None` when it can.
-///
-/// A rewritten table reassigns every heap ID in the file, so an object left
-/// untouched must be one that names no heap object. Two things disqualify it:
-///
-/// * It resolves something through the heap. Both forms libhdf5 stores count —
-///   a whole message replaced by a pointer (`H5O_MSG_FLAG_SHARED`), and the
-///   datatype or dataspace of an attribute, whose pointer sits inside the
-///   attribute body and is flagged there instead
-///   (`H5O_ATTR_FLAG_TYPE_SHARED` / `H5O_ATTR_FLAG_SPACE_SHARED`). Dense
-///   attribute storage keeps its bytes with the header and holds both forms
-///   too. A pointer to a *committed* object header is not one of these: it
-///   names an object, not a heap object, and survives the heap being rebuilt.
-/// * It names other objects. Everything below a preserved group keeps its
-///   bytes with it, and this reopen never walked that subtree — the object is
-///   preserved precisely because the walk could not model it — so nothing here
-///   can say whether anything down there shares.
-///
-/// The reopen asks this of every object it will keep by its bytes, which is
-/// the one thing a rebuilt shared-message table can break.
-pub(crate) fn blocks_shared_message_rebuild(
+/// What the object at `addr` holds of the file's shared-message table.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct SharedMessageUse {
+    /// It holds something an index counts: a pointer into the heap, in either
+    /// form below, or a first copy an index records where it stands
+    /// (`H5O_MSG_FLAG_SHAREABLE`, H5SM.c:1400 at eeba6ab8). A header that
+    /// does stops matching the table it was counted in once it is rewritten
+    /// or freed.
+    pub(crate) holds: bool,
+    /// Why it cannot keep its bytes across a rewrite of the table, or `None`
+    /// when it can.
+    ///
+    /// A rewritten table reassigns every heap ID in the file, so an object
+    /// left untouched must be one that names no heap object. Two things
+    /// disqualify it:
+    ///
+    /// * It resolves something through the heap. Both forms libhdf5 stores
+    ///   count — a whole message replaced by a pointer
+    ///   (`H5O_MSG_FLAG_SHARED`), and the datatype or dataspace of an
+    ///   attribute, whose pointer sits inside the attribute body and is
+    ///   flagged there instead (`H5O_ATTR_FLAG_TYPE_SHARED` /
+    ///   `H5O_ATTR_FLAG_SPACE_SHARED`). Dense attribute storage keeps its
+    ///   bytes with the header and holds both forms too. A pointer to a
+    ///   *committed* object header is not one of these: it names an object,
+    ///   not a heap object, and survives the heap being rebuilt.
+    /// * It names other objects. Everything below a preserved group keeps its
+    ///   bytes with it, and the reopen never walked that subtree — the object
+    ///   is preserved precisely because the walk could not model it — so
+    ///   nothing here can say whether anything down there shares.
+    pub(crate) blocks_rebuild: Option<&'static str>,
+}
+
+/// [`SharedMessageUse`] of the object at `addr`.
+pub(crate) fn shared_message_use(
     handle: &FileHandle,
     meta: &FileMeta,
     addr: u64,
-) -> IoResult<Option<&'static str>> {
+) -> IoResult<SharedMessageUse> {
     let (header, _, format) = read_header_chain(handle, meta, addr)?;
     let in_heap = |bytes: &[u8]| {
         SharedMessagePointer::decode(bytes, &meta.ctx)
             .is_ok_and(|p| p.location == SharedLocation::Sohm)
     };
+    let mut found = SharedMessageUse::default();
+    let blocks = |found: &mut SharedMessageUse, why| {
+        found.holds = true;
+        found.blocks_rebuild.get_or_insert(why);
+    };
     for msg in &header.messages {
         if msg.stored_shared() && in_heap(&msg.data) {
-            return Ok(Some("holds a shared object header message"));
+            blocks(&mut found, "holds a shared object header message");
+        }
+        if msg.flags & MSG_FLAG_SHAREABLE != 0 {
+            found.holds = true;
         }
         if matches!(msg.msg_type, MSG_LINK | MSG_LINK_INFO | MSG_SYMBOL_TABLE) {
-            return Ok(Some(
-                "names objects of its own, which would keep their bytes with it",
-            ));
+            found
+                .blocks_rebuild
+                .get_or_insert("names objects of its own, which would keep their bytes with it");
         }
     }
     let dense = AttrForm::of(&header, format, &meta.ctx).and_then(|form| match form {
@@ -476,7 +496,11 @@ pub(crate) fn blocks_shared_message_rebuild(
         AttrForm::Compact => Ok(Vec::new()),
     });
     let Ok(dense) = dense else {
-        return Ok(Some("holds attribute storage this writer cannot read"));
+        blocks(
+            &mut found,
+            "holds attribute storage this writer cannot read",
+        );
+        return Ok(found);
     };
     let attributes = header
         .messages
@@ -486,7 +510,7 @@ pub(crate) fn blocks_shared_message_rebuild(
         .chain(dense.iter().map(|r| (r.shared, r.stored.as_slice())));
     for (shared, stored) in attributes {
         if shared && in_heap(stored) {
-            return Ok(Some("holds a shared object header message"));
+            blocks(&mut found, "holds a shared object header message");
         }
         if !shared
             && shared_attribute_fields(stored)
@@ -494,13 +518,14 @@ pub(crate) fn blocks_shared_message_rebuild(
                 .flatten()
                 .any(in_heap)
         {
-            return Ok(Some(
+            blocks(
+                &mut found,
                 "holds an attribute whose datatype or dataspace is a shared object header \
                  message",
-            ));
+            );
         }
     }
-    Ok(None)
+    Ok(found)
 }
 
 /// The object header address of the committed (named) datatype the object at

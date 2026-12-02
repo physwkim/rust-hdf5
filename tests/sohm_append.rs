@@ -67,6 +67,28 @@ fn copy_fixture(name: &str, label: &str) -> PathBuf {
     path
 }
 
+/// The file at `path`, holding `bytes`, opens for writing, and a session that
+/// changes no shared message leaves it as it found it, as libhdf5 does. One
+/// that changes one — an attribute on the root, whose body the index takes —
+/// needs the table laid out afresh, which the file refuses at close before
+/// anything is written; the refusal's text is returned.
+fn a_shared_message_change_is_refused(path: &Path, bytes: &[u8]) -> String {
+    H5File::open_rw(path).unwrap().close().unwrap();
+    assert_eq!(
+        std::fs::read(path).unwrap(),
+        bytes,
+        "a session that changed nothing wrote bytes"
+    );
+    let file = H5File::open_rw(path).unwrap();
+    file.root_group().set_attr_numeric("added", &7i32).unwrap();
+    let text = match file.close() {
+        Ok(()) => panic!("the table was laid out afresh"),
+        Err(e) => e.to_string(),
+    };
+    assert_eq!(std::fs::read(path).unwrap(), bytes, "a refusal wrote bytes");
+    text
+}
+
 /// Reopen `path` and add one contiguous dataset called `name`.
 fn append_dataset(path: &PathBuf, name: &str, base: i32) {
     let file = H5File::open_rw(path).unwrap();
@@ -1150,9 +1172,9 @@ fn a_dense_set_an_swmr_session_published_is_not_counted() {
 }
 
 /// An SWMR session writes every message literal, so an attribute the index
-/// would hold as a pointer is past a header message's limit there and spills;
-/// close keeps that published storage rather than pulling it back into the
-/// header the readers were not shown.
+/// would hold as a pointer is past a header message's limit there and spills
+/// once the session changes its header; close keeps that published storage
+/// rather than pulling it back into the header the readers were not shown.
 #[test]
 fn an_oversized_attribute_an_swmr_session_spilled_stays_dense() {
     let path = unique_tmp("swmr_oversized");
@@ -1192,6 +1214,8 @@ fn an_oversized_attribute_an_swmr_session_spilled_stays_dense() {
         AttributeStorage::Compact
     );
     let mut w = rust_hdf5::swmr::SwmrFileWriter::open_append(&path).unwrap();
+    let x = w.dataset_index("x").unwrap().unwrap();
+    w.set_dataset_attr_numeric(x, "small", &1i32).unwrap();
     w.start_swmr().unwrap();
     w.close().unwrap();
 
@@ -1337,7 +1361,7 @@ fn an_extension_message_beside_the_table_survives_the_append() {
 /// the gate the append writes a header whose attribute points at a heap
 /// object that no longer exists.
 #[test]
-fn a_preserved_object_holding_a_heap_pointer_refuses_the_file() {
+fn a_preserved_object_holding_a_heap_pointer_refuses_a_new_table() {
     let bytes = std::fs::read(fixture("sohm_named_attr.h5")).unwrap();
     let path = copy_fixture("sohm_named_attr.h5", "namedattr");
 
@@ -1353,19 +1377,11 @@ fn a_preserved_object_holding_a_heap_pointer_refuses_the_file() {
         assert_eq!(values, vec![0.5, 1.5, 2.5]);
     }
 
-    let text = match H5File::open_rw(&path) {
-        Ok(_) => panic!("a file whose committed datatype shares must not open for writing"),
-        Err(e) => e.to_string(),
-    };
+    let text = a_shared_message_change_is_refused(&path, &bytes);
     assert!(text.contains("named_i32"), "{text}");
     assert!(
         text.contains("holds a shared object header message"),
         "{text}"
-    );
-    assert_eq!(
-        std::fs::read(&path).unwrap(),
-        bytes,
-        "a refusal wrote bytes"
     );
     cleanup(&path);
 }
@@ -1377,7 +1393,7 @@ fn a_preserved_object_holding_a_heap_pointer_refuses_the_file() {
 /// form refuses the file; without the check the append succeeds and libhdf5
 /// then fails to open every attribute of the type.
 #[test]
-fn a_committed_datatype_with_shared_dense_attributes_refuses_the_file() {
+fn a_committed_datatype_with_shared_dense_attributes_refuses_a_new_table() {
     let Some(py) = python() else { return };
     for (label, mask) in [("fields", 0x0002 | 0x0008), ("records", 0x1000)] {
         let path = unique_tmp(&format!("dense_named_{label}"));
@@ -1417,16 +1433,8 @@ fn a_committed_datatype_with_shared_dense_attributes_refuses_the_file() {
             return;
         }
         let bytes = std::fs::read(&path).unwrap();
-        let text = match H5File::open_rw(&path) {
-            Ok(_) => panic!("{label}: a committed datatype whose dense attributes share must not open for writing"),
-            Err(e) => e.to_string(),
-        };
+        let text = a_shared_message_change_is_refused(&path, &bytes);
         assert!(text.contains("'t'"), "{label}: {text}");
-        assert_eq!(
-            std::fs::read(&path).unwrap(),
-            bytes,
-            "{label}: a refusal wrote bytes"
-        );
         cleanup(&path);
     }
 }
@@ -1450,7 +1458,7 @@ const GROUP_SNOD_OFFSET: usize = 5302;
 /// heap addresses — untouched: `read_header_chain` never decodes those
 /// addresses, only the message's type and raw bytes, so it still reports
 /// `/g` as carrying a `MSG_SYMBOL_TABLE` message. That split is exactly what
-/// `blocks_shared_message_rebuild`'s third clause depends on: the object is
+/// `shared_message_use`'s `blocks_rebuild` clause depends on: the object is
 /// still recognizable as a group by message type alone even though nothing
 /// can walk what is underneath it. Both known "SNOD" offsets are checked
 /// before either is touched, rather than trusting the derivation blindly —
@@ -1484,28 +1492,18 @@ fn corrupt_group_snod_signature(path: &Path) {
 /// this is the third, harder-to-reach clause: it is the group's *own*
 /// failure to decode that makes its subtree unwalked in the first place.
 #[test]
-fn a_preserved_group_with_an_unwalked_subtree_refuses_the_file() {
+fn a_preserved_group_with_an_unwalked_subtree_refuses_a_new_table() {
     let path = copy_fixture("sohm_group.h5", "group_snod");
     corrupt_group_snod_signature(&path);
     let bytes = std::fs::read(&path).unwrap();
 
-    let text = match H5File::open_rw(&path) {
-        Ok(_) => {
-            panic!("a file with a group whose symbol table does not read must not open for writing")
-        }
-        Err(e) => e.to_string(),
-    };
+    let text = a_shared_message_change_is_refused(&path, &bytes);
     assert!(text.contains("'g'"), "{text}");
     assert!(
         text.contains("names objects of its own, which would keep their bytes with it"),
         "{text}"
     );
     assert!(text.contains("its symbol table does not read"), "{text}");
-    assert_eq!(
-        std::fs::read(&path).unwrap(),
-        bytes,
-        "a refusal wrote bytes"
-    );
     cleanup(&path);
 }
 

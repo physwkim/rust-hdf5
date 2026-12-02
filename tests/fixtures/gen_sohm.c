@@ -38,7 +38,7 @@
  *                  one link), not the newer Link-message form. Well-formed as
  *                  written; tests/sohm_append.rs corrupts a copy of it at
  *                  test time (flips a byte of that SNOD's 4-byte "SNOD"
- *                  signature) to reach `blocks_shared_message_rebuild`'s
+ *                  signature) to reach `shared_message_use`'s
  *                  "names objects of its own" clause: a *group* this writer
  *                  cannot classify on reopen, kept by its bytes, whose
  *                  unwalked subtree could hide anything.
