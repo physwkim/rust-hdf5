@@ -26,7 +26,8 @@ session's reopen keeps by their bytes, one per reason it keeps one.
                                block checksum no longer matches
     vds_bad                  : virtual, over "plain", with its mapping list's
                                global heap entry count corrupted
-    vax                      : float32 whose datatype says VAX byte order
+    time                     : float32 whose datatype message is retyped as a
+                               32-bit time type
     hdr_bad                  : object header version 9
     plain                    : untouched but for an attribute "rk", an object
                                reference to vds_kept, as attr_bad's "r" is
@@ -177,7 +178,7 @@ with h5py.File(LATEST, "w", libver="latest") as f:
     lay[:] = h5py.VirtualSource(".", "plain", shape=(4,))
     f.create_virtual_dataset("vds_bad", lay, fillvalue=-1)
     f.create_virtual_dataset("vds_kept", lay, fillvalue=-1).attrs["zq_vbad"] = np.int32(1)
-    f["vax"] = np.arange(4, dtype="<f4")
+    f["time"] = np.arange(4, dtype="<f4")
     f["hdr_bad"] = np.arange(2, dtype="<i4")
     f.create_dataset("refs", data=[f["attr_bad"].ref, f["in_kept/d"].ref, f["plain"].ref],
                      dtype=h5py.ref_dtype)
@@ -187,7 +188,7 @@ with h5py.File(LATEST, "w", libver="latest") as f:
     f["unknown_w"].attrs["zq_u"] = np.int32(1)
 
 addr = {n: header_addr(LATEST, n)
-        for n in ["attr_bad", "in_kept", "vds_kept", "unknown_w", "nlink_bad", "vax", "hdr_bad"]}
+        for n in ["attr_bad", "in_kept", "vds_kept", "unknown_w", "nlink_bad", "time", "hdr_bad"]}
 b = bytearray(open(LATEST, "rb").read())
 
 for obj, name in [("attr_bad", b"zq_bad\0"), ("in_kept", b"zq_gbad\0"),
@@ -205,11 +206,11 @@ at = only([at for t, at, _ in v2_messages(b, addr["nlink_bad"]) if t == 0x16])
 assert b[at] == 0 and int.from_bytes(b[at + 1:at + 5], "little") == 2
 patch(b, at, b"\x09", b"OHDR")
 
-# Version 1, class 1 (float), 4 bytes: rewritten as a version-3 float with
-# flag bit 6, which only from version 3 on means VAX order (H5T__decode_helper).
-at = only([at for t, at, _ in v2_messages(b, addr["vax"]) if t == 0x03])
+# Version 1, class 1 (float), 4 bytes: rewritten as a version-1 time type of
+# 32 bits (H5Odtype.c:280-282), the float's other property bytes left unread.
+at = only([at for t, at, _ in v2_messages(b, addr["time"]) if t == 0x03])
 assert b[at] == 0x11 and int.from_bytes(b[at + 4:at + 8], "little") == 4
-patch(b, at, bytes([0x31, b[at + 1] | 0x41]), b"OHDR")
+patch(b, at, bytes([0x12, 0, 0, 0]) + b[at + 4:at + 8] + bytes([32, 0]), b"OHDR")
 
 b[addr["hdr_bad"] + 4] = 9
 

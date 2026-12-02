@@ -3199,16 +3199,17 @@ fn attributes_set_on_a_reopened_dataset_reach_the_file() {
 /// datatype in the message, so it is knowable either way — the listing keeps
 /// it, `attr_unreadable_reason` says what stands in the way, and typed access
 /// fails with the same text.
-/// Rewrite every 4-byte float datatype message in `path` as a version-3
-/// `H5T_ORDER_VAX` float.
+/// Rewrite every 4-byte float datatype message in `path` as a 32-bit
+/// `H5T_TIME` type.
 ///
-/// VAX order is a real libhdf5 type — it decodes the message and reports the
-/// order — that this crate names rather than decodes, and patching is the only
-/// way to get one into a fixture: h5py cannot create one, and every type it
-/// *can* create now decodes. The edit is two bytes wide and changes no length,
-/// so each version-2 object header it lands in keeps its layout and needs only
-/// its checksum recomputed.
-fn retype_floats_as_vax(path: &std::path::Path, expected: usize) {
+/// A time type is a real libhdf5 type — it decodes the message
+/// (H5Odtype.c:280-282 at eeba6ab8) and reports the class — that this crate
+/// names rather than models, and patching is the only way to get one into a
+/// fixture: h5py cannot create one, and every type it *can* create decodes.
+/// The edit changes no length, the float's other property bytes staying
+/// behind the time type's unread, so each version-2 object header it lands in
+/// keeps its layout and needs only its checksum recomputed.
+fn retype_floats_as_time(path: &std::path::Path, expected: usize) {
     let mut raw = std::fs::read(path).unwrap();
     // Version 1, class 1 (float), 4 bytes wide: h5py writes nothing else that
     // starts this way.
@@ -3223,10 +3224,8 @@ fn retype_floats_as_vax(path: &std::path::Path, expected: usize) {
         "fixture must hold exactly {expected} f32 datatype message(s)"
     );
     for at in &hits {
-        // Only a version-3-or-later float gives flag bit 6 the VAX meaning
-        // (`H5T__decode_helper`), so the version moves with it.
-        raw[*at] = 0x31;
-        raw[*at + 1] |= 0x41;
+        raw[*at..*at + 4].copy_from_slice(&[0x12, 0, 0, 0]);
+        raw[*at + 8..*at + 10].copy_from_slice(&[32, 0]);
     }
     // Every version-2 object header chunk holding an edited byte, re-checksummed.
     let headers: Vec<usize> = (0..raw.len() - 4)
@@ -3275,7 +3274,7 @@ fn undecodable_attribute_is_listed_with_a_reason() {
          g.attrs['label'] = 'ok'\n\
          g.attrs.create('gref', np.float32(2.5))\n",
     );
-    retype_floats_as_vax(&path, 2);
+    retype_floats_as_time(&path, 2);
     {
         let file = H5File::open(&path).unwrap();
         let ds = file.dataset("data").unwrap();
@@ -3287,7 +3286,7 @@ fn undecodable_attribute_is_listed_with_a_reason() {
             .attr_unreadable_reason("ref")
             .unwrap()
             .expect("a reference attribute must report why it cannot be read");
-        assert!(why.contains("VAX"), "{why}");
+        assert!(why.contains("datatype class 2"), "{why}");
         assert_eq!(ds.attr_unreadable_reason("gain").unwrap(), None);
 
         // Typed access refuses with the same reason, and the readable
@@ -3296,7 +3295,9 @@ fn undecodable_attribute_is_listed_with_a_reason() {
         // listing but out of reach has one error surface, not two.
         let err = ds.attr("ref").err().expect("attr('ref') must fail");
         match &err {
-            rust_hdf5::Hdf5Error::Unsupported(msg) => assert!(msg.contains("VAX"), "{msg}"),
+            rust_hdf5::Hdf5Error::Unsupported(msg) => {
+                assert!(msg.contains("datatype class 2"), "{msg}")
+            }
             other => panic!("expected an unsupported-feature error, got {other:?}"),
         }
         assert_eq!(ds.attr("gain").unwrap().read_numeric::<i32>().unwrap(), 7);
@@ -3308,7 +3309,7 @@ fn undecodable_attribute_is_listed_with_a_reason() {
         assert!(grp
             .attr_unreadable_reason("gref")
             .unwrap()
-            .is_some_and(|w| w.contains("VAX")));
+            .is_some_and(|w| w.contains("datatype class 2")));
         assert_eq!(grp.attr_unreadable_reason("label").unwrap(), None);
         assert_eq!(grp.attr_string("label").unwrap(), "ok");
 
@@ -3328,8 +3329,8 @@ fn undecodable_attribute_is_listed_with_a_reason() {
             .unwrap();
         file.close().unwrap();
     }
-    // libhdf5 lists the retyped attributes by name and still reports VAX
-    // order: the rewrite put the message bytes back exactly, so the type this
+    // libhdf5 lists the retyped attributes by name and still reports a time
+    // type: the rewrite put the message bytes back exactly, so the type this
     // crate could not decode is the type on disk.
     read_back_with_h5py(
         py,
@@ -3338,10 +3339,10 @@ fn undecodable_attribute_is_listed_with_a_reason() {
          g = f['g']\n\
          assert sorted(g.attrs.keys()) == ['added', 'gref', 'label'], sorted(g.attrs.keys())\n\
          assert g.attrs['label'] == 'ok'\n\
-         assert g.attrs.get_id('gref').get_type().get_order() == h5t.ORDER_VAX\n\
+         assert g.attrs.get_id('gref').get_type().get_class() == h5t.TIME\n\
          d = f['data']\n\
          assert sorted(d.attrs.keys()) == ['gain', 'ref'], sorted(d.attrs.keys())\n\
-         assert d.attrs.get_id('ref').get_type().get_order() == h5t.ORDER_VAX\n",
+         assert d.attrs.get_id('ref').get_type().get_class() == h5t.TIME\n",
     );
     std::fs::remove_file(&path).ok();
 }

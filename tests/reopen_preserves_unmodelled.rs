@@ -89,9 +89,9 @@ fn reopen_and_add(work: &std::path::Path) {
     file.close().expect("close");
 }
 
-/// Four objects this writer models as nothing: a dataset in VAX byte order
-/// (the datatype message decodes to an order this crate does not store), a
-/// dataset with an opaque datatype, a dataset built on a committed type (its
+/// Four objects this writer models as nothing: a dataset of a time type (a
+/// datatype class this crate does not model), a dataset with an opaque
+/// datatype, a dataset built on a committed type (its
 /// datatype message is a *reference*, and decoding those bytes as a type
 /// answers something else), and the committed type itself. All were rewritten
 /// as empty groups, which orphaned their data and destroyed the type.
@@ -109,13 +109,13 @@ fn an_object_the_writer_cannot_model_keeps_its_bytes_through_a_reopen() {
          with h5py.File(ORIG, 'w', libver='latest') as f:\n\
          \x20   f.create_dataset('plain', data=np.arange(4, dtype='<i4'))\n\
          \x20   f.create_dataset('opaque', data=np.arange(4, dtype='u1').view('V4'))\n\
-         \x20   f.create_dataset('vax', data=np.arange(4, dtype='<f4'))\n\
+         \x20   f.create_dataset('time', data=np.arange(4, dtype='<f4'))\n\
          \x20   f['t'] = np.dtype('<i4')\n\
          \x20   sid = h5s.create_simple((4,))\n\
          \x20   dsid = h5d.create(f.id, b'shared', f['t'].id, sid)\n\
          \x20   dsid.write(h5s.ALL, h5s.ALL, np.arange(4, dtype='<i4'))\n",
     );
-    retype_floats_as_vax(&orig, 1);
+    retype_floats_as_time(&orig, 1);
     std::fs::copy(&orig, &work).unwrap();
     reopen_and_add(&work);
 
@@ -127,7 +127,7 @@ fn an_object_the_writer_cannot_model_keeps_its_bytes_through_a_reopen() {
             "{HEADER_IDENTITY}\
              with h5py.File(WORK, 'r') as f:\n\
              \x20   assert sorted(f.keys()) == \
-             ['added', 'opaque', 'plain', 'shared', 't', 'vax'], sorted(f.keys())\n\
+             ['added', 'opaque', 'plain', 'shared', 't', 'time'], sorted(f.keys())\n\
              \x20   assert isinstance(f['opaque'], h5py.Dataset), type(f['opaque'])\n\
              \x20   assert f['opaque'].dtype == np.dtype('V4'), f['opaque'].dtype\n\
              \x20   assert isinstance(f['t'], h5py.Datatype), type(f['t'])\n\
@@ -136,7 +136,7 @@ fn an_object_the_writer_cannot_model_keeps_its_bytes_through_a_reopen() {
              \x20   assert list(f['shared'][...]) == [0, 1, 2, 3], list(f['shared'][...])\n\
              \x20   assert list(f['plain'][...]) == [0, 1, 2, 3]\n\
              \x20   assert list(f['added'][...]) == [7, 8]\n\
-             for name in ('opaque', 't', 'shared', 'vax'):\n\
+             for name in ('opaque', 't', 'shared', 'time'):\n\
              \x20   assert_untouched(name)\n"
         ),
     );
@@ -508,13 +508,14 @@ fn a_mapping_list_that_does_not_read_back_keeps_its_virtual_dataset_through_a_re
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Rewrite every 4-byte float datatype message in `path` as a version-3
-/// `H5T_ORDER_VAX` float — a real libhdf5 byte order this crate names rather
-/// than decodes, and the only way to get an unmodelled object into a fixture,
-/// since h5py cannot write one and every type it *can* write now decodes. The
-/// edit is two bytes wide and changes no length, so each version-2 object
+/// Rewrite every 4-byte float datatype message in `path` as a 32-bit
+/// `H5T_TIME` type — a real libhdf5 class (H5Odtype.c:280-282 at eeba6ab8)
+/// this crate names rather than models, and the only way to get an unmodelled
+/// object into a fixture, since h5py cannot write one and every type it *can*
+/// write decodes. The edit changes no length, the float's other property
+/// bytes staying behind the time type's unread, so each version-2 object
 /// header it lands in keeps its layout and needs only its checksum recomputed.
-fn retype_floats_as_vax(path: &std::path::Path, expected: usize) {
+fn retype_floats_as_time(path: &std::path::Path, expected: usize) {
     let mut raw = std::fs::read(path).unwrap();
     // Version 1, class 1 (float), 4 bytes wide.
     let hits: Vec<usize> = (0..raw.len() - 8)
@@ -528,10 +529,8 @@ fn retype_floats_as_vax(path: &std::path::Path, expected: usize) {
         "fixture must hold exactly {expected} f32 datatype message(s)"
     );
     for at in &hits {
-        // Only a version-3-or-later float gives flag bit 6 the VAX meaning
-        // (`H5T__decode_helper`), so the version moves with it.
-        raw[*at] = 0x31;
-        raw[*at + 1] |= 0x41;
+        raw[*at..*at + 4].copy_from_slice(&[0x12, 0, 0, 0]);
+        raw[*at + 8..*at + 10].copy_from_slice(&[32, 0]);
     }
     rechecksum_headers(&mut raw, &hits);
     std::fs::write(path, &raw).unwrap();
@@ -684,7 +683,7 @@ fn dense_attribute_creation_order_values_survive_a_reopen() {
 /// file, and the preserved one is written back on every rewrite.
 ///
 /// The unmodelled object was opaque, then virtual, until each became
-/// readable; it is now a VAX-order float, which this crate rejects by design.
+/// readable; it is now a time type, a class this crate does not model.
 #[test]
 fn a_preserved_object_is_named_by_the_writer_rather_than_reported_absent() {
     let Some(py) = python() else { return };
@@ -698,7 +697,7 @@ fn a_preserved_object_is_named_by_the_writer_rather_than_reported_absent() {
         "with h5py.File(ORIG, 'w', libver='latest') as f:\n\
          \x20   f.create_dataset('opaque', data=np.arange(4, dtype='<f4'))\n",
     );
-    retype_floats_as_vax(&orig, 1);
+    retype_floats_as_time(&orig, 1);
     std::fs::copy(&orig, &work).unwrap();
 
     let file = rust_hdf5::H5File::open_rw(&work).unwrap();
@@ -1661,7 +1660,7 @@ fn group_info_values_survive_a_reopen() {
     }
 }
 
-/// A dataset in VAX byte order and a second link to it, a group whose header
+/// A dataset of a time type and a second link to it, a group whose header
 /// does not read and a second link to it, a group and a dataset each with an
 /// attribute that does not decode, a dataset and a committed type: every way
 /// the reopen keeps an object by its bytes, and two it does not.
@@ -1674,8 +1673,8 @@ fn kept_objects_fixture(py: &str, libver: &str) -> std::path::PathBuf {
         &work,
         &format!(
             "with h5py.File(ORIG, 'w', libver='{libver}') as f:\n\
-             \x20   f['vax'] = np.arange(4, dtype='<f4')\n\
-             \x20   f['vax2'] = f['vax']\n\
+             \x20   f['time'] = np.arange(4, dtype='<f4')\n\
+             \x20   f['time2'] = f['time']\n\
              \x20   f['d'] = np.arange(3, dtype='<i4')\n\
              \x20   f.create_group('gattr').attrs['zq_bad'] = np.int32(1)\n\
              \x20   f['dattr'] = np.arange(2, dtype='<i4')\n\
@@ -1690,7 +1689,7 @@ fn kept_objects_fixture(py: &str, libver: &str) -> std::path::PathBuf {
              open(ORIG, 'wb').write(raw)\n"
         ),
     );
-    retype_floats_as_vax(&orig, 1);
+    retype_floats_as_time(&orig, 1);
     break_attribute(&orig, b"zq_bad\0");
     break_attribute(&orig, b"zq_bad2");
     std::fs::copy(&orig, &work).unwrap();
@@ -1724,7 +1723,7 @@ fn a_write_session_lists_objects_kept_by_their_bytes() {
         assert_eq!(read.1, ["gattr"], "{libver}");
         assert_eq!(
             read.2,
-            ["d", "dattr", "pres", "pres2", "vax", "vax2"],
+            ["d", "dattr", "pres", "pres2", "time", "time2"],
             "{libver}"
         );
         let rw = rust_hdf5::H5File::open_rw(&work).unwrap();
@@ -1764,7 +1763,7 @@ fn a_listed_dataset_that_does_not_open_says_why() {
             refused.sort();
             assert_eq!(
                 refused,
-                ["pres", "pres2", "vax", "vax2"],
+                ["pres", "pres2", "time", "time2"],
                 "{libver} rw={rw}"
             );
             assert_eq!(root.unreadable_reason("gattr").unwrap(), None);

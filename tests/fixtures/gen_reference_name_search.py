@@ -5,9 +5,9 @@ something it cannot read, one place it can meet it per file. Each file's root
 attribute "refs" holds object references to the objects listed, in order.
 
   reference_name_search_header.h5 (libver latest, compact root):
-    a, g/x, vax, bad, b, g : "vax" a float32 whose datatype says VAX byte
-                             order; "bad" a dataset whose object header has
-                             version 9
+    a, g/x, time, bad, b, g : "time" a float32 whose datatype message is
+                             retyped as a 32-bit time type; "bad" a dataset
+                             whose object header has version 9
   reference_name_search_compact.h5 (libver latest, compact root):
     a, g, g/g1, g/g3, b    : "g" a compact group of g1, g2, g3, its link
                              message for "g2" given version 9
@@ -119,19 +119,20 @@ HUGE = "h" * 4200
 with h5py.File("reference_name_search_header.h5", "w", libver="latest") as f:
     small(f, "a")
     small(f.create_group("g"), "x")
-    f["vax"] = np.arange(4, dtype="<f4")
+    f["time"] = np.arange(4, dtype="<f4")
     small(f, "bad")
     small(f, "b")
-    refs(f, ["a", "g/x", "vax", "bad", "b", "g"])
-    vax, bad = header_addr(f, "vax"), header_addr(f, "bad")
+    refs(f, ["a", "g/x", "time", "bad", "b", "g"])
+    time, bad = header_addr(f, "time"), header_addr(f, "bad")
 b = bytearray(open("reference_name_search_header.h5", "rb").read())
-msgs, end = v2_messages(b, vax)
+msgs, end = v2_messages(b, time)
 at = only([at for t, at, _ in msgs if t == 0x03])
 assert b[at] == 0x11 and int.from_bytes(b[at + 4:at + 8], "little") == 4
-# Version 1 float rewritten as version 3 with flag bit 6, which only from
-# version 3 on means VAX order (H5T__decode_helper).
-b[at:at + 2] = bytes([0x31, b[at + 1] | 0x41])
-reseal(b, vax, end)
+# Version 1 float rewritten as a version-1 time type of 32 bits
+# (H5Odtype.c:280-282), the float's other property bytes left unread.
+b[at:at + 4] = bytes([0x12, 0, 0, 0])
+b[at + 8:at + 10] = bytes([32, 0])
+reseal(b, time, end)
 b[bad + 4] = 9
 open("reference_name_search_header.h5", "wb").write(b)
 

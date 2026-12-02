@@ -48,7 +48,7 @@ const F: &str = FAILED;
 /// crate cannot read.
 #[test]
 fn a_header_that_does_not_load_stops_the_search_past_it() {
-    assert_eq!(names("header"), ["/a", "/g/x", "/vax", "/bad", F, "/g"]);
+    assert_eq!(names("header"), ["/a", "/g/x", "/time", "/bad", F, "/g"]);
 }
 
 /// A compact group's link messages are decoded together before any of them

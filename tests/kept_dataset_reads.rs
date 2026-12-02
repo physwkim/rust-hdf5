@@ -19,7 +19,7 @@ const LATEST_NAMES: &[&str] = &[
     "nlink_bad2",
     "ea_bad",
     "vds_bad",
-    "vax",
+    "time",
     "hdr_bad",
 ];
 
