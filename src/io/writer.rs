@@ -2403,6 +2403,38 @@ fn validate_chunk_geometry(
     byte_len(chunk_dims, element_size, "chunk")
 }
 
+/// `H5Z_ignore_filters`: a scalar or NULL dataspace takes no filter
+/// (H5Z.c:1109 at eeba6ab8), nor, in 1.14.6 and 2.0, a variable-length
+/// type. There an all-optional pipeline is ignored, which this returns as
+/// `true`, and one with a mandatory filter is refused.
+pub(crate) fn filters_ignored(
+    pipeline: &FilterPipeline,
+    space: crate::format::messages::dataspace::DataspaceClass,
+    datatype: &DatatypeMessage,
+) -> IoResult<bool> {
+    use crate::format::messages::dataspace::DataspaceClass;
+    let what = match (space, datatype) {
+        (_, _) if pipeline.filters.is_empty() => return Ok(false),
+        (DataspaceClass::Scalar, _) => "with a scalar dataspace",
+        (DataspaceClass::Null, _) => "with a NULL dataspace",
+        (_, DatatypeMessage::VarLenString { .. } | DatatypeMessage::VarLenSequence { .. }) => {
+            "of a variable-length type"
+        }
+        (DataspaceClass::Simple, _) => return Ok(false),
+    };
+    match pipeline
+        .filters
+        .iter()
+        .find(|f| f.flags & filter::FLAG_OPTIONAL == 0)
+    {
+        Some(f) => Err(crate::io::IoError::InvalidState(format!(
+            "filter {} is mandatory, and a dataset {what} is not suitable for filters",
+            f.id
+        ))),
+        None => Ok(true),
+    }
+}
+
 /// `element_size` times the element count of `dims`, refused where it
 /// overflows `u64` as `H5D__contig_construct` refuses it ("size of dataset's
 /// storage overflowed").
@@ -6754,6 +6786,21 @@ impl Hdf5Writer {
             name,
             parent,
         })
+    }
+
+    /// [`Self::begin_create`] for a creator that stores `pipeline`, which
+    /// [`filters_ignored`] refuses where libhdf5 does.
+    pub(crate) fn begin_filtered_create(
+        &self,
+        name: &str,
+        datatype: &DatatypeMessage,
+        dataspace: &DataspaceMessage,
+        pipeline: Option<&FilterPipeline>,
+    ) -> IoResult<CreateGuard<'_>> {
+        if let Some(pipeline) = pipeline {
+            filters_ignored(pipeline, dataspace.class, datatype)?;
+        }
+        self.begin_create(name, datatype)
     }
 
     /// Split an object path into the group that will hold its link and the
@@ -15623,7 +15670,7 @@ impl Hdf5Writer {
 
         let dataspace = DataspaceMessage::extent(&[strings.len() as u64], None)?;
         let datatype = DatatypeMessage::vlen_string_utf8();
-        let create = self.begin_create(name, &datatype)?;
+        let create = self.begin_filtered_create(name, &datatype, &dataspace, Some(&pipeline))?;
         let name = create.name.as_str();
         let num_strings = strings.len() as u64;
         let element_size = datatype.element_size_ctx(&self.ctx) as u64;
@@ -17160,7 +17207,7 @@ impl Hdf5Writer {
         pipeline: Option<FilterPipeline>,
     ) -> IoResult<usize> {
         let dataspace = DataspaceMessage::extent(dims, Some(max_dims))?;
-        let create = self.begin_create(name, &datatype)?;
+        let create = self.begin_filtered_create(name, &datatype, &dataspace, pipeline.as_ref())?;
         let name = create.name.as_str();
         let chunk_bytes =
             validate_chunk_geometry(dims, max_dims, chunk_dims, datatype.element_size() as u64)?;
@@ -17467,7 +17514,7 @@ impl Hdf5Writer {
         pipeline: FilterPipeline,
     ) -> IoResult<usize> {
         let dataspace = DataspaceMessage::extent(dims, None)?;
-        let create = self.begin_create(name, &datatype)?;
+        let create = self.begin_filtered_create(name, &datatype, &dataspace, Some(&pipeline))?;
         let name = create.name.as_str();
         let data_size =
             validate_chunk_geometry(dims, dims, chunk_dims, datatype.element_size() as u64)?;
@@ -17544,7 +17591,7 @@ impl Hdf5Writer {
         pipeline: Option<FilterPipeline>,
     ) -> IoResult<usize> {
         let dataspace = DataspaceMessage::extent(dims, Some(max_dims))?;
-        let create = self.begin_create(name, &datatype)?;
+        let create = self.begin_filtered_create(name, &datatype, &dataspace, pipeline.as_ref())?;
         let name = create.name.as_str();
         let chunk_bytes =
             validate_chunk_geometry(dims, max_dims, chunk_dims, datatype.element_size() as u64)?;
@@ -17663,7 +17710,7 @@ impl Hdf5Writer {
         pipeline: Option<FilterPipeline>,
     ) -> IoResult<usize> {
         let dataspace = DataspaceMessage::extent(dims, Some(max_dims))?;
-        let create = self.begin_create(name, &datatype)?;
+        let create = self.begin_filtered_create(name, &datatype, &dataspace, pipeline.as_ref())?;
         let name = create.name.as_str();
         let chunk_bytes =
             validate_chunk_geometry(dims, max_dims, chunk_dims, datatype.element_size() as u64)?;
@@ -17845,7 +17892,7 @@ impl Hdf5Writer {
         pipeline: FilterPipeline,
     ) -> IoResult<usize> {
         let dataspace = DataspaceMessage::extent(dims, Some(max_dims))?;
-        let create = self.begin_create(name, &datatype)?;
+        let create = self.begin_filtered_create(name, &datatype, &dataspace, Some(&pipeline))?;
         let name = create.name.as_str();
         let element_size = datatype.element_size() as u64;
         let chunk_bytes = validate_chunk_geometry(dims, max_dims, chunk_dims, element_size)?;

@@ -868,8 +868,46 @@ impl<T: H5Type> DatasetBuilder<T> {
             None => None,
         };
 
-        let wants_filter =
-            self.custom_pipeline.is_some() || self.shuffle || self.deflate_level.is_some();
+        // The requested filter pipeline, if any. Every index builds it from
+        // the same options, so one owner resolves it: a second construction
+        // site is what let a request naming no compressor — shuffle on its
+        // own — fall through to unfiltered storage.
+        let explicit_pipeline = || {
+            use crate::format::messages::filter::FilterPipeline;
+            if let Some(p) = self.custom_pipeline.clone() {
+                return p;
+            }
+            // Shuffle records the width of the element it permutes, which is
+            // the stored one — a `datatype` override moves that away from `T`.
+            let es = element_size as u32;
+            match (self.shuffle, self.deflate_level) {
+                (true, Some(level)) => FilterPipeline::shuffle_deflate(es, level),
+                (true, None) => FilterPipeline::shuffle(es),
+                // deflate_level (checked by wants_filter).
+                (false, level) => FilterPipeline::deflate(level.unwrap()),
+            }
+        };
+        // `H5D__create` asks whether the pipeline holds a filter
+        // (H5Dint.c:1309 at eeba6ab8), not whether one was configured.
+        let wants_filter = self
+            .custom_pipeline
+            .as_ref()
+            .map_or(self.shuffle || self.deflate_level.is_some(), |p| {
+                !p.filters.is_empty()
+            });
+        // Filters that `H5Z_ignore_filters` sets aside (H5Dint.c:1269 at
+        // eeba6ab8) are exempt from the chunked-layout check and stored with
+        // no layout but a chunked one.
+        let space = {
+            use crate::format::messages::dataspace::DataspaceClass;
+            match self.shape.as_deref() {
+                _ if self.is_null => DataspaceClass::Null,
+                Some([]) => DataspaceClass::Scalar,
+                _ => DataspaceClass::Simple,
+            }
+        };
+        let filtered = wants_filter
+            && !crate::io::writer::filters_ignored(&explicit_pipeline(), space, &datatype)?;
 
         // A filter pipeline requires chunked storage. When a filter is
         // requested without explicit chunk dimensions on a dataset that no
@@ -907,7 +945,7 @@ impl<T: H5Type> DatasetBuilder<T> {
         // beside it says where the bytes really are. Every other storage class
         // names bytes of its own, so none of them can also name these.
         if self.external.is_some() {
-            if self.chunk_dims.is_some() || wants_filter || self.is_compact || self.is_null {
+            if self.chunk_dims.is_some() || filtered || self.is_compact || self.is_null {
                 return Err(Hdf5Error::InvalidState(
                     "a dataset whose raw data lives in external files is contiguous, so it \
                      cannot also be chunked, filtered, compact or NULL"
@@ -929,7 +967,7 @@ impl<T: H5Type> DatasetBuilder<T> {
         // writer to stamp into either.
         if !self.virtual_mappings.is_empty() {
             if self.chunk_dims.is_some()
-                || wants_filter
+                || filtered
                 || self.is_compact
                 || self.is_null
                 || self.external.is_some()
@@ -956,9 +994,9 @@ impl<T: H5Type> DatasetBuilder<T> {
             // value to apply to unwritten elements (there are none), matching
             // upstream's rejection of these combinations (`H5Dchunk.c`'s
             // chunked-layout dataspace check).
-            if self.chunk_dims.is_some() || wants_filter || self.is_compact {
+            if self.chunk_dims.is_some() || self.is_compact {
                 return Err(Hdf5Error::InvalidState(
-                    "a NULL dataspace dataset cannot be chunked, filtered or compact".into(),
+                    "a NULL dataspace dataset cannot be chunked or compact".into(),
                 ));
             }
             if fill_value.is_some() {
@@ -1015,7 +1053,7 @@ impl<T: H5Type> DatasetBuilder<T> {
             // filter and no room to grow into: `H5D__compact_construct` refuses
             // a max dimension above the current one, and `H5Pset_layout` and
             // `H5Pset_chunk` overwrite each other rather than combining.
-            if self.chunk_dims.is_some() || wants_filter {
+            if self.chunk_dims.is_some() || filtered {
                 return Err(Hdf5Error::InvalidState(
                     "a compact dataset stores its data in the object header, so it \
                      cannot be chunked or filtered"
@@ -1186,27 +1224,6 @@ impl<T: H5Type> DatasetBuilder<T> {
                 let inner = borrow_inner(&self.file_inner);
                 match &*inner {
                     H5FileInner::Writer(writer) => {
-                        // The requested filter pipeline, if any. Every index
-                        // builds it from the same options, so one owner
-                        // resolves it: a second construction site is what let
-                        // a request naming no compressor — shuffle on its own
-                        // — fall through to unfiltered storage.
-                        let explicit_pipeline = || {
-                            use crate::format::messages::filter::FilterPipeline;
-                            if let Some(p) = self.custom_pipeline.clone() {
-                                return p;
-                            }
-                            // Shuffle records the width of the element it
-                            // permutes, which is the stored one — a `datatype`
-                            // override moves that away from `T`.
-                            let es = element_size as u32;
-                            match (self.shuffle, self.deflate_level) {
-                                (true, Some(level)) => FilterPipeline::shuffle_deflate(es, level),
-                                (true, None) => FilterPipeline::shuffle(es),
-                                // deflate_level (checked by wants_filter).
-                                (false, level) => FilterPipeline::deflate(level.unwrap()),
-                            }
-                        };
                         let idx = if kind == ChunkIndexKind::BtreeV1 {
                             // The classic index, which takes the pipeline the
                             // same way the others do — and is refused with it
