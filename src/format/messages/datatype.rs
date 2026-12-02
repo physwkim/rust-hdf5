@@ -1552,7 +1552,7 @@ impl DatatypeMessage {
     ///
     /// This is a decode outside any object header, which libhdf5 runs with
     /// `H5O_DECODEIO_RFIC_UNUBNT` set (H5Odtype.c:1528-1530 at eeba6ab8); a
-    /// message read out of a header goes through [`Self::decode_in`].
+    /// message read out of a header is checked as that header decides.
     pub fn decode(buf: &[u8], _ctx: &FormatContext) -> FormatResult<(Self, usize)> {
         Self::decode_in(buf, || Ok::<_, FormatError>(true))
     }
