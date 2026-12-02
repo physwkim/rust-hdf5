@@ -48,7 +48,7 @@ fn with_datatype_constructors_store_the_given_type() {
                 "packed",
                 dt.clone(),
                 &[4, 8],
-                FilterPipeline::nbit(&dt, 32),
+                FilterPipeline::nbit(),
             )
             .unwrap();
         let tiled = w
@@ -57,7 +57,7 @@ fn with_datatype_constructors_store_the_given_type() {
                 dt.clone(),
                 &[4, 8],
                 &[2, 8],
-                FilterPipeline::nbit(&dt, 16),
+                FilterPipeline::nbit(),
             )
             .unwrap();
         let banded = w
@@ -66,7 +66,7 @@ fn with_datatype_constructors_store_the_given_type() {
                 dt.clone(),
                 &[4, 8],
                 &[2, 4, 8],
-                FilterPipeline::nbit(&dt, 64),
+                FilterPipeline::nbit(),
             )
             .unwrap();
         let grid = w
@@ -78,7 +78,7 @@ fn with_datatype_constructors_store_the_given_type() {
                 dt.clone(),
                 &[2, 4, 8],
                 &[1, 4, 8],
-                FilterPipeline::nbit(&dt, 32),
+                FilterPipeline::nbit(),
             )
             .unwrap();
         w.start_swmr().unwrap();
@@ -138,7 +138,7 @@ fn fill_value_bytes_follow_the_declared_byte_order() {
                 be.clone(),
                 &[2, 4],
                 &[1, 4],
-                FilterPipeline::nbit(&be, 4),
+                FilterPipeline::nbit(),
             )
             .unwrap();
         let typed = w

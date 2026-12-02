@@ -886,12 +886,9 @@ impl<T: H5Type> DatasetBuilder<T> {
             if let Some(p) = self.custom_pipeline.clone() {
                 return p;
             }
-            // Shuffle records the width of the element it permutes, which is
-            // the stored one — a `datatype` override moves that away from `T`.
-            let es = element_size as u32;
             match (self.shuffle, self.deflate_level) {
-                (true, Some(level)) => FilterPipeline::shuffle_deflate(es, level),
-                (true, None) => FilterPipeline::shuffle(es),
+                (true, Some(level)) => FilterPipeline::shuffle_deflate(level),
+                (true, None) => FilterPipeline::shuffle(),
                 // deflate_level (checked by wants_filter).
                 (false, level) => FilterPipeline::deflate(level.unwrap()),
             }
@@ -917,24 +914,6 @@ impl<T: H5Type> DatasetBuilder<T> {
         };
         let filtered = wants_filter
             && !crate::io::writer::filters_ignored(&explicit_pipeline(), space, &datatype)?;
-        // `H5Z_set_local` gives shuffle the element width (H5Zshuffle.c:80 at
-        // eeba6ab8) only when the filters apply (H5Dint.c:1272-1283); set
-        // aside, the builder's shuffle keeps the no value `H5Pset_shuffle`
-        // stores. A custom pipeline is stored as given, as `H5Pset_filter`'s is.
-        let explicit_pipeline = || {
-            use crate::format::messages::filter::FILTER_SHUFFLE;
-            let mut pipeline = explicit_pipeline();
-            if !filtered && self.custom_pipeline.is_none() {
-                for f in pipeline
-                    .filters
-                    .iter_mut()
-                    .filter(|f| f.id == FILTER_SHUFFLE)
-                {
-                    f.cd_values.clear();
-                }
-            }
-            pipeline
-        };
 
         // A filter pipeline requires chunked storage. When a filter is
         // requested without explicit chunk dimensions on a dataset that no
@@ -9819,7 +9798,9 @@ mod tests {
             file.close().unwrap();
         }
         let pipeline = stored_pipeline(&path, "d");
-        assert_eq!(pipeline, FilterPipeline::shuffle(4));
+        let mut want = FilterPipeline::shuffle();
+        want.filters[0].cd_values = vec![4];
+        assert_eq!(pipeline, want);
         assert_eq!(pipeline.filters[0].id, FILTER_SHUFFLE);
 
         let file = H5File::open(&path).unwrap();
@@ -9853,10 +9834,9 @@ mod tests {
             }
             file.close().unwrap();
         }
-        assert_eq!(
-            stored_pipeline(&path, "split"),
-            crate::format::messages::filter::FilterPipeline::shuffle_deflate(4, 6)
-        );
+        let mut want = crate::format::messages::filter::FilterPipeline::shuffle_deflate(6);
+        want.filters[0].cd_values = vec![4];
+        assert_eq!(stored_pipeline(&path, "split"), want);
         assert_eq!(
             stored_pipeline(&path, "split"),
             stored_pipeline(&path, "combined")
@@ -9896,7 +9876,9 @@ mod tests {
                 .unwrap();
             file.close().unwrap();
         }
-        assert_eq!(stored_pipeline(&path, "d"), FilterPipeline::shuffle(4));
+        let mut want = FilterPipeline::shuffle();
+        want.filters[0].cd_values = vec![4];
+        assert_eq!(stored_pipeline(&path, "d"), want);
 
         let file = H5File::open(&path).unwrap();
         assert_eq!(

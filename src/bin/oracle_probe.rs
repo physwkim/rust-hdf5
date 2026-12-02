@@ -2453,11 +2453,9 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
         "filter_szip_ec" => filtered(path, |b| b.filter_pipeline(szip(141, 8))),
         "filter_szip_nn" => filtered(path, |b| b.filter_pipeline(szip(169, 16))),
         "filter_scaleoffset" => filtered(path, |b| {
-            // `filtered` writes 64 i32 elements in chunks of 16, and the
-            // filter parameters carry that per-chunk element count.
             b.filter_pipeline(
-                FilterPipeline::scaleoffset(&DatatypeMessage::i32_type(), 16, 0)
-                    .expect("i32 is scale-offset filterable"),
+                FilterPipeline::scaleoffset(rust_hdf5::ScaleType::Int, 0)
+                    .expect("a scale factor of 0 is valid"),
             )
         }),
 

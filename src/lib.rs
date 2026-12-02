@@ -119,7 +119,7 @@ pub use error::{Hdf5Error, Result};
 pub use file::{H5File, H5FileOptions};
 pub use format::creation_order::CreationOrder;
 pub use format::messages::datatype::{ByteOrder, DatatypeMessage};
-pub use format::messages::filter::{Filter, FilterPipeline};
+pub use format::messages::filter::{Filter, FilterPipeline, ScaleType};
 pub use format::messages::superblock_ext::{
     BtreeKMessage, DriverInfoMessage, FileSpaceInfoMessage, FileSpaceStrategy,
     SharedMessageTableMessage,

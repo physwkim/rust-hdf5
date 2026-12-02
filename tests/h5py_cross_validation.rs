@@ -4521,7 +4521,7 @@ fn scaleoffset_written_by_rust_read_by_h5py() {
     let path = tmp("scaleoffset_rust_write");
     {
         let file = H5File::create(&path).unwrap();
-        let pipeline = FilterPipeline::scaleoffset(&DatatypeMessage::i32_type(), 16, 0).unwrap();
+        let pipeline = FilterPipeline::scaleoffset(rust_hdf5::ScaleType::Int, 0).unwrap();
         let ds = file
             .new_dataset::<i32>()
             .shape([64u64])
@@ -6136,7 +6136,7 @@ fn fill_value_bytes_on_nbit_type_reads_in_h5py() {
             .shape([8])
             .chunk(&[4])
             .datatype(be12.clone())
-            .filter_pipeline(rust_hdf5::FilterPipeline::nbit(&be12, 4))
+            .filter_pipeline(rust_hdf5::FilterPipeline::nbit())
             .fill_value_bytes(&0x0abcu16.to_ne_bytes())
             .create("vals")
             .unwrap();
@@ -6177,7 +6177,7 @@ fn swmr_with_datatype_nbit_reads_in_h5py() {
                 "frames",
                 u12.clone(),
                 &[2, 3],
-                rust_hdf5::FilterPipeline::nbit(&u12, 6),
+                rust_hdf5::FilterPipeline::nbit(),
             )
             .unwrap();
         w.start_swmr().unwrap();
@@ -6469,7 +6469,7 @@ fn swmr_fill_value_bytes_reads_in_h5py() {
                 be12.clone(),
                 &[2, 3],
                 &[1, 3],
-                rust_hdf5::FilterPipeline::nbit(&be12, 3),
+                rust_hdf5::FilterPipeline::nbit(),
             )
             .unwrap();
         w.set_dataset_fill_value_bytes(ds, &0x0abcu16.to_ne_bytes())

@@ -101,6 +101,21 @@ fn registered_name(id: u16) -> Option<&'static str> {
     }
 }
 
+/// The scale type of [`FilterPipeline::scaleoffset`] —
+/// `H5Z_SO_scale_type_t` (H5Zpublic.h).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScaleType {
+    /// `H5Z_SO_FLOAT_DSCALE`: a float, keeping `scale_factor` decimal digits.
+    FloatDScale = 0,
+    /// `H5Z_SO_FLOAT_ESCALE`: a float scaled by exponent, which the filter
+    /// refuses to run (H5Zscaleoffset.c:1177), so an optional one is
+    /// skipped on every chunk.
+    FloatEScale = 1,
+    /// `H5Z_SO_INT`: an integer, packed to `scale_factor` bits (0: as few
+    /// as each chunk needs).
+    Int = 2,
+}
+
 /// A single filter in the pipeline.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Filter {
@@ -134,7 +149,7 @@ impl FilterPipeline {
         }
     }
 
-    /// Create a pipeline with a single shuffle filter.
+    /// Create a pipeline with a single shuffle filter — `H5Pset_shuffle`.
     ///
     /// Shuffle reorders a chunk's bytes by their position within an element,
     /// gathering each element's first bytes together, then each element's
@@ -143,15 +158,14 @@ impl FilterPipeline {
     /// first stage before a compressor. `H5Pset_shuffle` sets it alone all the
     /// same, and libhdf5 stores the permuted bytes with no filter behind it.
     ///
-    /// `element_size` is the size of each data element in bytes; the filter
-    /// carries it as its one client-data value, since the raw chunk bytes do
-    /// not say where the element boundaries are.
-    pub fn shuffle(element_size: u32) -> Self {
+    /// The filter takes no value here: the element size it carries is the
+    /// dataset's, filled in when the dataset is created.
+    pub fn shuffle() -> Self {
         Self {
             filters: vec![Filter {
                 id: FILTER_SHUFFLE,
                 flags: FLAG_OPTIONAL, // H5Pset_shuffle (H5Pdcpl.c)
-                cd_values: vec![element_size],
+                cd_values: Vec::new(),
             }],
         }
     }
@@ -159,23 +173,11 @@ impl FilterPipeline {
     /// Create a pipeline with shuffle + deflate for better compression.
     ///
     /// Shuffle reorders bytes by position within elements, then deflate
-    /// compresses the shuffled stream. `element_size` is the size of
-    /// each data element in bytes.
-    pub fn shuffle_deflate(element_size: u32, level: u32) -> Self {
-        Self {
-            filters: vec![
-                Filter {
-                    id: FILTER_SHUFFLE,
-                    flags: FLAG_OPTIONAL,
-                    cd_values: vec![element_size],
-                },
-                Filter {
-                    id: FILTER_DEFLATE,
-                    flags: FLAG_OPTIONAL,
-                    cd_values: vec![level],
-                },
-            ],
-        }
+    /// compresses the shuffled stream at `level`.
+    pub fn shuffle_deflate(level: u32) -> Self {
+        let mut pipeline = Self::shuffle();
+        pipeline.filters.extend(Self::deflate(level).filters);
+        pipeline
     }
 
     /// Create a pipeline with a single LZ4 filter (registered filter 32004).
@@ -237,141 +239,87 @@ impl FilterPipeline {
     }
 
     /// Create a pipeline with a single N-bit filter (`H5Z_FILTER_NBIT`, id 5)
-    /// for an atomic numeric datatype.
+    /// — `H5Pset_nbit`.
     ///
-    /// `dt` is the element datatype to pack (typically a reduced-precision
-    /// fixed-point type) and `d_nelmts` is the number of elements per chunk.
-    /// The `cd_values` tree mirrors libhdf5's `H5Z__set_local_nbit` for a
-    /// single atomic datatype:
-    /// `[nparms, need_not_compress, d_nelmts, NBIT_ATOMIC, size, order,
-    /// precision, offset]`. Pair this with
-    /// [`DatasetBuilder::datatype`](crate::dataset::DatasetBuilder::datatype) so the
-    /// stored datatype matches the filter parameters.
-    ///
-    /// Non-atomic datatypes are emitted with `need_not_compress = 1` (a
-    /// pass-through), matching libhdf5's handling of types it does not pack.
-    pub fn nbit(dt: &crate::format::messages::datatype::DatatypeMessage, d_nelmts: usize) -> Self {
-        use crate::format::messages::datatype::{ByteOrder, DatatypeMessage};
-        use crate::format::nbit_scaleoffset::{NBIT_ATOMIC, NBIT_ORDER_BE, NBIT_ORDER_LE};
-
-        let (size, order, precision, offset) = match dt {
-            DatatypeMessage::FixedPoint {
-                size,
-                byte_order,
-                bit_offset,
-                bit_precision,
-                ..
-            }
-            | DatatypeMessage::FloatingPoint {
-                size,
-                byte_order,
-                bit_offset,
-                bit_precision,
-                ..
-            } => {
-                let order = match byte_order {
-                    ByteOrder::LittleEndian => NBIT_ORDER_LE,
-                    ByteOrder::BigEndian => NBIT_ORDER_BE,
-                };
-                (*size, order, *bit_precision as u32, *bit_offset as u32)
-            }
-            // Non-atomic: full footprint, no packing.
-            other => {
-                let size = other.element_size();
-                (size, NBIT_ORDER_LE, size * 8, 0)
-            }
-        };
-
-        // A full-precision atomic (offset 0, precision == size*8) carries no
-        // savings, so libhdf5 flags it pass-through; reduced precision sets
-        // need_not_compress = 0 so the bit packing actually runs.
-        let need_not_compress = u32::from(offset == 0 && precision == size * 8);
-
+    /// The filter takes no value here: its whole parameter tree — the
+    /// elements of a chunk and the size, order, precision and offset of every
+    /// integer and float in the dataset's type — is filled in when the
+    /// dataset is created. Pair this with
+    /// [`DatasetBuilder::datatype`](crate::dataset::DatasetBuilder::datatype)
+    /// for a reduced-precision type, which is what the filter packs.
+    pub fn nbit() -> Self {
         Self {
             filters: vec![Filter {
                 id: FILTER_NBIT,
                 flags: FLAG_OPTIONAL, // H5Pset_nbit (H5Pdcpl.c)
-                // [nparms, need_not_compress, d_nelmts, class, size, order,
-                //  precision, offset] — total 8 (3 base + 5 atomic).
-                cd_values: vec![
-                    8,
-                    need_not_compress,
-                    d_nelmts as u32,
-                    NBIT_ATOMIC,
-                    size,
-                    order,
-                    precision,
-                    offset,
-                ],
+                cd_values: Vec::new(),
             }],
         }
     }
 
     /// Create a pipeline with a single scale-offset filter
-    /// (`H5Z_FILTER_SCALEOFFSET`, id 6) for an atomic numeric datatype.
+    /// (`H5Z_FILTER_SCALEOFFSET`, id 6) — `H5Pset_scaleoffset`.
     ///
-    /// `d_nelmts` is the number of elements per chunk and `scale_factor` is
-    /// what `H5Pset_scaleoffset` takes: for an integer datatype the minimum
-    /// number of bits to store each offset (0 lets the filter work it out per
-    /// chunk), for a floating-point datatype the number of decimal digits to
-    /// keep. The `cd_values` layout mirrors `H5Z__set_local_scaleoffset`,
-    /// which fills all 20 entries; the fill value is left at zero and flagged
-    /// defined, which is what libhdf5 records for a dataset that never set
-    /// one.
-    ///
-    /// Only fixed-point and floating-point datatypes can be scale-offset
-    /// filtered; anything else returns `None`, as `H5Z__set_local_scaleoffset`
-    /// errors on it.
-    pub fn scaleoffset(
-        dt: &crate::format::messages::datatype::DatatypeMessage,
-        d_nelmts: usize,
-        scale_factor: i32,
-    ) -> Option<Self> {
-        use crate::format::messages::datatype::{ByteOrder, DatatypeMessage};
-        use crate::format::nbit_scaleoffset::{
-            SO_CLS_FLOAT, SO_CLS_INTEGER, SO_FLOAT_DSCALE, SO_INT, SO_ORDER_BE, SO_ORDER_LE,
-            SO_SGN_2, SO_SGN_NONE, SO_TOTAL_NPARMS,
-        };
-
-        let (scale_type, class, size, sign, byte_order) = match dt {
-            DatatypeMessage::FixedPoint {
-                size,
-                byte_order,
-                signed,
-                ..
-            } => (
-                SO_INT,
-                SO_CLS_INTEGER,
-                *size,
-                if *signed { SO_SGN_2 } else { SO_SGN_NONE },
-                *byte_order,
-            ),
-            DatatypeMessage::FloatingPoint {
-                size, byte_order, ..
-            } => (SO_FLOAT_DSCALE, SO_CLS_FLOAT, *size, 0, *byte_order),
-            _ => return None,
-        };
-        let order = match byte_order {
-            ByteOrder::LittleEndian => SO_ORDER_LE,
-            ByteOrder::BigEndian => SO_ORDER_BE,
-        };
-
-        let mut cd_values = vec![0u32; SO_TOTAL_NPARMS];
-        cd_values[0] = scale_type;
-        cd_values[1] = scale_factor as u32;
-        cd_values[2] = d_nelmts as u32;
-        cd_values[3] = class;
-        cd_values[4] = size;
-        cd_values[5] = sign;
-        cd_values[6] = order;
-        cd_values[7] = 1; // fill value defined, and it is the zero left below
+    /// For [`ScaleType::Int`] `scale_factor` is the minimum number of bits
+    /// to store each offset (0 lets the filter work it out per chunk); for
+    /// [`ScaleType::FloatDScale`] it is the number of decimal digits to keep.
+    /// The rest of the parameters — the elements of a chunk, the dataset
+    /// type's class, size, sign and order, and its fill value — are filled
+    /// in when the dataset is created, which refuses a type other than an
+    /// integer or a float. A negative `scale_factor` returns `None`, as
+    /// `H5Pset_scaleoffset` refuses it.
+    pub fn scaleoffset(scale_type: ScaleType, scale_factor: i32) -> Option<Self> {
+        let scale_factor = u32::try_from(scale_factor).ok()?;
         Some(Self {
             filters: vec![Filter {
                 id: FILTER_SCALEOFFSET,
                 flags: FLAG_OPTIONAL, // H5Pset_scaleoffset (H5Pdcpl.c)
-                cd_values,
+                cd_values: vec![scale_type as u32, scale_factor],
             }],
         })
+    }
+
+    /// `H5Z_set_local` (H5Z.c:993 at eeba6ab8) for a dataset of `datatype`
+    /// chunked as `chunk_dims` with fill `fill`: each filter libhdf5 gives a
+    /// set_local callback — shuffle, nbit, scaleoffset, szip — gets the
+    /// parameters it derives from these after the ones its `H5Pset_*` call
+    /// took. Only the first filter of an id changes, as `H5Z_modify`
+    /// changes only that one (H5Z.c:1136). Running it again gives the same
+    /// pipeline.
+    pub(crate) fn set_local(
+        &mut self,
+        datatype: &crate::format::messages::datatype::DatatypeMessage,
+        chunk_dims: &[u64],
+        fill: &crate::format::messages::fill_value::Fill,
+    ) -> FormatResult<()> {
+        use crate::format::nbit_scaleoffset::{nbit_set_local, scaleoffset_set_local};
+        let npoints = || {
+            let n = chunk_dims.iter().product::<u64>();
+            u32::try_from(n).map_err(|_| {
+                FormatError::InvalidData(format!("a chunk of {n} elements overflows a parameter"))
+            })
+        };
+        let mut seen = Vec::new();
+        for filter in &mut self.filters {
+            if seen.contains(&filter.id) {
+                continue;
+            }
+            seen.push(filter.id);
+            filter.cd_values = match filter.id {
+                // `H5Z__set_local_shuffle` (H5Zshuffle.c:55-90).
+                FILTER_SHUFFLE => vec![datatype.element_size()],
+                FILTER_NBIT => nbit_set_local(datatype, npoints()?)?,
+                FILTER_SCALEOFFSET => {
+                    scaleoffset_set_local(&filter.cd_values, datatype, npoints()?, fill)?
+                }
+                FILTER_SZIP => {
+                    crate::format::szip::set_local(&filter.cd_values, datatype, chunk_dims)
+                        .map_err(|e| FormatError::InvalidData(format!("SZIP: {e}")))?
+                }
+                _ => continue,
+            };
+        }
+        Ok(())
     }
 
     /// Create an empty pipeline (no filters).
@@ -3686,6 +3634,18 @@ fn blosclz_decompress(input: &[u8], output: &mut [u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::messages::datatype::DatatypeMessage;
+    use crate::format::messages::fill_value::Fill;
+
+    /// `pipeline` as a dataset of `dt` chunked as `chunk` stores it.
+    fn localized(
+        mut pipeline: FilterPipeline,
+        dt: &DatatypeMessage,
+        chunk: &[u64],
+    ) -> FilterPipeline {
+        pipeline.set_local(dt, chunk, &Fill::Default).unwrap();
+        pipeline
+    }
 
     /// Byte-for-byte against what libhdf5 writes. Each expected slice was
     /// read out of a file h5py created with `libver='earliest'` and a chunked
@@ -3714,7 +3674,12 @@ mod tests {
         // shuffle over 4-byte elements: same shape, and libhdf5 records the
         // element width `H5Z__set_local_shuffle` filled in.
         assert_eq!(
-            FilterPipeline::shuffle(4).encode_v1(),
+            localized(
+                FilterPipeline::shuffle(),
+                &DatatypeMessage::i32_type(),
+                &[1]
+            )
+            .encode_v1(),
             b"\x01\x01\x00\x00\x00\x00\x00\x00\
               \x02\x00\x08\x00\x01\x00\x01\x00\
               shuffle\x00\
@@ -3743,7 +3708,12 @@ mod tests {
         // message's, not each filter's, and shuffle precedes deflate the way
         // libhdf5 applies them.
         assert_eq!(
-            FilterPipeline::shuffle_deflate(4, 4).encode_v1(),
+            localized(
+                FilterPipeline::shuffle_deflate(4),
+                &DatatypeMessage::i32_type(),
+                &[1]
+            )
+            .encode_v1(),
             b"\x01\x02\x00\x00\x00\x00\x00\x00\
               \x02\x00\x08\x00\x01\x00\x01\x00\
               shuffle\x00\
@@ -3805,8 +3775,6 @@ mod tests {
     /// ends.
     #[test]
     fn version_1_round_trips_through_the_decoder() {
-        use crate::format::messages::datatype::DatatypeMessage;
-
         let dt = DatatypeMessage::i32_type();
         let single = |id, cd_values| FilterPipeline {
             filters: vec![Filter {
@@ -3818,12 +3786,18 @@ mod tests {
         for pipeline in [
             FilterPipeline::none(),
             FilterPipeline::deflate(6),
-            FilterPipeline::shuffle(4),
-            FilterPipeline::shuffle_deflate(4, 9),
+            FilterPipeline::shuffle(),
+            localized(FilterPipeline::shuffle(), &dt, &[16]),
+            localized(FilterPipeline::shuffle_deflate(9), &dt, &[16]),
             single(FILTER_FLETCHER32, vec![]),
             single(FILTER_SZIP, vec![4, 32, 32, 256]),
-            FilterPipeline::nbit(&dt, 16),
-            FilterPipeline::scaleoffset(&dt, 16, 0).unwrap(),
+            FilterPipeline::nbit(),
+            localized(FilterPipeline::nbit(), &dt, &[16]),
+            localized(
+                FilterPipeline::scaleoffset(ScaleType::Int, 0).unwrap(),
+                &dt,
+                &[16],
+            ),
             FilterPipeline::zstd(3),
             FilterPipeline::bshuf_lz4(4),
         ] {
@@ -4189,7 +4163,11 @@ mod tests {
     #[cfg(feature = "deflate")]
     #[test]
     fn shuffle_deflate_roundtrip() {
-        let pipeline = FilterPipeline::shuffle_deflate(8, 6);
+        let pipeline = localized(
+            FilterPipeline::shuffle_deflate(6),
+            &DatatypeMessage::f64_type(),
+            &[128],
+        );
         // Repeating f64 pattern compresses well with shuffle
         let data: Vec<u8> = (0..1024).map(|i| (i % 256) as u8).collect();
         let compressed = apply_filters(&pipeline, &data).unwrap();
@@ -4720,10 +4698,10 @@ mod tests {
         }
     }
 
-    // --- N-bit filter constructor tests ---
+    // --- N-bit filter set_local tests ---
     #[test]
     fn nbit_atomic_cd_values_layout() {
-        use crate::format::messages::datatype::{ByteOrder, DatatypeMessage};
+        use crate::format::messages::datatype::ByteOrder;
         // 12-bit unsigned packed into a 2-byte fixed-point footprint.
         let dt = DatatypeMessage::FixedPoint {
             size: 2,
@@ -4732,7 +4710,8 @@ mod tests {
             bit_offset: 0,
             bit_precision: 12,
         };
-        let pipeline = FilterPipeline::nbit(&dt, 100);
+        assert!(FilterPipeline::nbit().filters[0].cd_values.is_empty());
+        let pipeline = localized(FilterPipeline::nbit(), &dt, &[10, 10]);
         assert_eq!(pipeline.filters.len(), 1);
         let f = &pipeline.filters[0];
         assert_eq!(f.id, FILTER_NBIT);
@@ -4748,7 +4727,10 @@ mod tests {
             bit_offset: 0,
             bit_precision: 16,
         };
-        assert_eq!(FilterPipeline::nbit(&full, 100).filters[0].cd_values[1], 1);
+        let cd = localized(FilterPipeline::nbit(), &full, &[100]).filters[0]
+            .cd_values
+            .clone();
+        assert_eq!(cd[1], 1);
 
         // Big-endian maps to order code 1.
         let be = DatatypeMessage::FixedPoint {
@@ -4758,12 +4740,15 @@ mod tests {
             bit_offset: 0,
             bit_precision: 12,
         };
-        assert_eq!(FilterPipeline::nbit(&be, 100).filters[0].cd_values[5], 1);
+        let cd = localized(FilterPipeline::nbit(), &be, &[100]).filters[0]
+            .cd_values
+            .clone();
+        assert_eq!(cd[5], 1);
     }
 
     #[test]
     fn nbit_atomic_roundtrip_packs_12bit() {
-        use crate::format::messages::datatype::{ByteOrder, DatatypeMessage};
+        use crate::format::messages::datatype::ByteOrder;
         let n = 64usize;
         let dt = DatatypeMessage::FixedPoint {
             size: 2,
@@ -4772,7 +4757,7 @@ mod tests {
             bit_offset: 0,
             bit_precision: 12,
         };
-        let pipeline = FilterPipeline::nbit(&dt, n);
+        let pipeline = localized(FilterPipeline::nbit(), &dt, &[n as u64]);
         // Values within 12-bit range, stored little-endian as u16.
         let mut data = Vec::with_capacity(n * 2);
         for i in 0..n {
@@ -4793,11 +4778,15 @@ mod tests {
 
     #[test]
     fn scaleoffset_cd_values_layout() {
-        use crate::format::messages::datatype::{ByteOrder, DatatypeMessage};
+        use crate::format::messages::datatype::ByteOrder;
+        let int = |sf| FilterPipeline::scaleoffset(ScaleType::Int, sf).unwrap();
+        assert_eq!(int(0).filters[0].cd_values, [2, 0]);
+        assert!(FilterPipeline::scaleoffset(ScaleType::Int, -1).is_none());
         // int32 LE, library-computed minbits: the layout libhdf5 stores for a
         // dataset created with `H5Pset_scaleoffset(H5Z_SO_INT, 0)`.
         let dt = DatatypeMessage::i32_type();
-        let f = &FilterPipeline::scaleoffset(&dt, 100, 0).unwrap().filters[0];
+        let pipeline = localized(int(0), &dt, &[100]);
+        let f = &pipeline.filters[0];
         assert_eq!(f.id, FILTER_SCALEOFFSET);
         // [scale_type, scale_factor, d_nelmts, class, size, sign, order,
         //  filavail, fill value ...]
@@ -4814,27 +4803,33 @@ mod tests {
             bit_offset: 0,
             bit_precision: 16,
         };
-        let f = &FilterPipeline::scaleoffset(&be, 8, 0).unwrap().filters[0];
+        let pipeline = localized(int(0), &be, &[8]);
+        let f = &pipeline.filters[0];
         assert_eq!((f.cd_values[5], f.cd_values[6]), (0, 1));
 
         // A float carries the D-scale type and the digit count, and no sign.
-        let f = &FilterPipeline::scaleoffset(&DatatypeMessage::f64_type(), 8, 3)
-            .unwrap()
-            .filters[0];
-        assert_eq!(f.cd_values[..8], [0, 3, 8, 1, 8, 0, 0, 1]);
+        let dscale = FilterPipeline::scaleoffset(ScaleType::FloatDScale, 3).unwrap();
+        let pipeline = localized(dscale.clone(), &DatatypeMessage::f64_type(), &[8]);
+        assert_eq!(pipeline.filters[0].cd_values[..8], [0, 3, 8, 1, 8, 0, 0, 1]);
 
-        // Classes the filter cannot describe are refused, as H5Z__set_local
-        // does.
-        assert!(FilterPipeline::scaleoffset(&DatatypeMessage::fixed_string(4), 8, 0).is_none());
+        // Classes the filter cannot describe are refused, as
+        // H5Z__set_local_scaleoffset does.
+        let mut refused = dscale;
+        assert!(refused
+            .set_local(&DatatypeMessage::fixed_string(4), &[8], &Fill::Default)
+            .is_err());
     }
 
     /// The `d_nelmts` a pipeline is built with is what both directions read
     /// the chunk length from, so a pipeline and its chunk must agree.
     #[test]
     fn scaleoffset_pipeline_roundtrips_its_own_chunk() {
-        use crate::format::messages::datatype::DatatypeMessage;
         let n = 40usize;
-        let pipeline = FilterPipeline::scaleoffset(&DatatypeMessage::i32_type(), n, 0).unwrap();
+        let pipeline = localized(
+            FilterPipeline::scaleoffset(ScaleType::Int, 0).unwrap(),
+            &DatatypeMessage::i32_type(),
+            &[n as u64],
+        );
         let data: Vec<u8> = (0..n as i32)
             .flat_map(|i| (-40 + i * 3).to_le_bytes())
             .collect();

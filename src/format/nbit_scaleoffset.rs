@@ -628,6 +628,147 @@ fn nbit_compress_one_compound(
     Ok(())
 }
 
+/// `H5Z__set_local_nbit` (H5Znbit.c:752-909 at eeba6ab8): the whole
+/// parameter tree, from the dataset's type and the `npoints` elements of a
+/// chunk, since `H5Pset_nbit` gives the filter no value of its own. A type
+/// other than integer, float, array or compound gets the header alone.
+pub(crate) fn nbit_set_local(dt: &DatatypeMessage, npoints: u32) -> FormatResult<Vec<u32>> {
+    let mut cd = vec![0, 0, npoints];
+    let mut need_not_compress = true;
+    match dt {
+        DatatypeMessage::FixedPoint { .. } | DatatypeMessage::FloatingPoint { .. } => {
+            nbit_parms_atomic(dt, &mut cd, &mut need_not_compress)?
+        }
+        DatatypeMessage::Array { .. } => nbit_parms_array(dt, &mut cd, &mut need_not_compress)?,
+        DatatypeMessage::Compound { .. } => {
+            nbit_parms_compound(dt, &mut cd, &mut need_not_compress)?
+        }
+        _ => {}
+    }
+    if cd.len() > NBIT_MAX_NPARMS {
+        return Err(FormatError::InvalidData(
+            "datatype needs too many nbit parameters".into(),
+        ));
+    }
+    cd[0] = cd.len() as u32;
+    cd[1] = u32::from(need_not_compress);
+    Ok(cd)
+}
+
+/// `H5Z_NBIT_MAX_NPARMS`.
+const NBIT_MAX_NPARMS: usize = 4096;
+
+/// `H5Z__set_parms_atomic` (H5Znbit.c:419-493).
+fn nbit_parms_atomic(
+    dt: &DatatypeMessage,
+    cd: &mut Vec<u32>,
+    need_not_compress: &mut bool,
+) -> FormatResult<()> {
+    let (size, byte_order, offset, precision) = match dt {
+        DatatypeMessage::FixedPoint {
+            size,
+            byte_order,
+            bit_offset,
+            bit_precision,
+            ..
+        }
+        | DatatypeMessage::FloatingPoint {
+            size,
+            byte_order,
+            bit_offset,
+            bit_precision,
+            ..
+        } => (
+            *size,
+            *byte_order,
+            u32::from(*bit_offset),
+            u32::from(*bit_precision),
+        ),
+        _ => unreachable!("an nbit atomic is an integer or a float"),
+    };
+    let bits = u64::from(size) * 8;
+    if precision == 0 {
+        return Err(FormatError::InvalidData("bad datatype precision".into()));
+    }
+    if u64::from(precision) > bits || u64::from(precision) + u64::from(offset) > bits {
+        return Err(FormatError::InvalidData(
+            "invalid datatype precision/offset".into(),
+        ));
+    }
+    let order = match byte_order {
+        ByteOrder::LittleEndian => NBIT_ORDER_LE,
+        ByteOrder::BigEndian => NBIT_ORDER_BE,
+    };
+    cd.extend([NBIT_ATOMIC, size, order, precision, offset]);
+    if offset != 0 || u64::from(precision) != bits {
+        *need_not_compress = false;
+    }
+    Ok(())
+}
+
+/// `H5Z__set_parms_nooptype` (H5Znbit.c:385-405).
+fn nbit_parms_nooptype(dt: &DatatypeMessage, cd: &mut Vec<u32>) {
+    cd.extend([NBIT_NOOPTYPE, dt.element_size()]);
+}
+
+/// `H5Z__set_parms_array` (H5Znbit.c:507-594): a variable-length base,
+/// string or sequence, is refused.
+fn nbit_parms_array(
+    dt: &DatatypeMessage,
+    cd: &mut Vec<u32>,
+    need_not_compress: &mut bool,
+) -> FormatResult<()> {
+    let DatatypeMessage::Array { base, .. } = dt else {
+        unreachable!("nbit_parms_array takes an array");
+    };
+    cd.extend([NBIT_ARRAY, dt.element_size()]);
+    match base.as_ref() {
+        DatatypeMessage::FixedPoint { .. } | DatatypeMessage::FloatingPoint { .. } => {
+            nbit_parms_atomic(base, cd, need_not_compress)
+        }
+        DatatypeMessage::Array { .. } => nbit_parms_array(base, cd, need_not_compress),
+        DatatypeMessage::Compound { .. } => nbit_parms_compound(base, cd, need_not_compress),
+        DatatypeMessage::VarLenString { .. } | DatatypeMessage::VarLenSequence { .. } => Err(
+            FormatError::InvalidData("datatype not supported by nbit".into()),
+        ),
+        _ => {
+            nbit_parms_nooptype(base, cd);
+            Ok(())
+        }
+    }
+}
+
+/// `H5Z__set_parms_compound` (H5Znbit.c:608-739): a variable-length member
+/// is sized by the distance to the next member's offset, or to the end.
+fn nbit_parms_compound(
+    dt: &DatatypeMessage,
+    cd: &mut Vec<u32>,
+    need_not_compress: &mut bool,
+) -> FormatResult<()> {
+    let DatatypeMessage::Compound { size, members } = dt else {
+        unreachable!("nbit_parms_compound takes a compound");
+    };
+    cd.extend([NBIT_COMPOUND, *size, members.len() as u32]);
+    for (u, m) in members.iter().enumerate() {
+        cd.push(m.offset);
+        match &m.datatype {
+            DatatypeMessage::FixedPoint { .. } | DatatypeMessage::FloatingPoint { .. } => {
+                nbit_parms_atomic(&m.datatype, cd, need_not_compress)?
+            }
+            DatatypeMessage::Array { .. } => nbit_parms_array(&m.datatype, cd, need_not_compress)?,
+            DatatypeMessage::Compound { .. } => {
+                nbit_parms_compound(&m.datatype, cd, need_not_compress)?
+            }
+            DatatypeMessage::VarLenString { .. } | DatatypeMessage::VarLenSequence { .. } => {
+                let next = members.get(u + 1).map_or(*size, |n| n.offset);
+                cd.extend([NBIT_NOOPTYPE, next.wrapping_sub(m.offset)]);
+            }
+            other => nbit_parms_nooptype(other, cd),
+        }
+    }
+    Ok(())
+}
+
 /// The parameters the filter header always occupies: count, no-compression
 /// flag, element count, datatype class and datatype size.
 const NBIT_HEADER_NPARMS: usize = 5;
@@ -797,8 +938,6 @@ pub(crate) const SO_ORDER_LE: u32 = 0;
 const SO_FILL_DEFINED: u32 = 1;
 // Float scale type: 0 = variable-minimum-bits (D-scale); 1 = E-scale (unsupported).
 pub(crate) const SO_FLOAT_DSCALE: u32 = 0;
-/// `H5Z_SO_INT`: the scale type an integer dataset must carry.
-pub(crate) const SO_INT: u32 = 2;
 /// `H5Z_SCALEOFFSET_SGN_NONE`: an unsigned integer.
 pub(crate) const SO_SGN_NONE: u32 = 0;
 /// `H5Z_SCALEOFFSET_SGN_2`: a two's-complement signed integer.
@@ -1046,6 +1185,76 @@ pub fn reverse_scaleoffset(data: &[u8], cd_values: &[u32]) -> FormatResult<Vec<u
     postdecompress(&mut out, &p, minbits, minval);
 
     Ok(out)
+}
+
+/// `H5Z__set_local_scaleoffset` (H5Zscaleoffset.c:922-1084 at eeba6ab8):
+/// after the scale type and factor `H5Pset_scaleoffset` took, the
+/// `npoints` elements of a chunk, the dataset type's class, size, sign and
+/// order, and its fill value as a native-order number in the four-byte
+/// words from index 8, zero-padded.
+pub(crate) fn scaleoffset_set_local(
+    user: &[u32],
+    dt: &DatatypeMessage,
+    npoints: u32,
+    fill: &crate::format::messages::fill_value::Fill,
+) -> FormatResult<Vec<u32>> {
+    use crate::format::messages::fill_value::Fill;
+    let mut cd = vec![0u32; SO_TOTAL_NPARMS];
+    for (c, &u) in cd.iter_mut().zip(user.iter().take(SO_PARM_NELMTS)) {
+        *c = u;
+    }
+    cd[SO_PARM_NELMTS] = npoints;
+    let (class, size, byte_order) = match dt {
+        DatatypeMessage::FixedPoint {
+            size,
+            byte_order,
+            signed,
+            ..
+        } => {
+            cd[SO_PARM_SIGN] = if *signed { SO_SGN_2 } else { SO_SGN_NONE };
+            (SO_CLS_INTEGER, *size, *byte_order)
+        }
+        DatatypeMessage::FloatingPoint {
+            size, byte_order, ..
+        } => (SO_CLS_FLOAT, *size, *byte_order),
+        _ => {
+            return Err(FormatError::InvalidData(
+                "datatype class not supported by scaleoffset".into(),
+            ))
+        }
+    };
+    cd[SO_PARM_CLASS] = class;
+    cd[SO_PARM_SIZE] = size;
+    cd[SO_PARM_ORDER] = match byte_order {
+        ByteOrder::LittleEndian => SO_ORDER_LE,
+        ByteOrder::BigEndian => SO_ORDER_BE,
+    };
+    if matches!(fill, Fill::Undefined) {
+        return Ok(cd);
+    }
+    cd[SO_PARM_FILAVAIL] = SO_FILL_DEFINED;
+    // `H5Z__scaleoffset_get_type`: the C type the fill is read as.
+    let c_type = match class {
+        SO_CLS_INTEGER => matches!(size, 1 | 2 | 4 | 8),
+        _ => matches!(size, 4 | 8),
+    };
+    if !c_type {
+        return Err(FormatError::InvalidData(
+            "cannot use C integer datatype for cast".into(),
+        ));
+    }
+    let mut value = fill
+        .element()
+        .map_or_else(|| vec![0u8; size as usize], <[u8]>::to_vec);
+    if byte_order == ByteOrder::BigEndian {
+        value.reverse();
+    }
+    for (c, word) in cd[SO_PARM_FILVAL..].iter_mut().zip(value.chunks(4)) {
+        let mut le = [0u8; 4];
+        le[..word.len()].copy_from_slice(word);
+        *c = u32::from_le_bytes(le);
+    }
+    Ok(cd)
 }
 
 /// Apply the HDF5 scale-offset filter (compress).
