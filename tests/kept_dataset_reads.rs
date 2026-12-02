@@ -134,14 +134,16 @@ fn a_kept_dataset_is_refused_to_writes_with_why_it_was_kept() {
     );
 }
 
-/// An attribute written through a handle on a kept object, built or opened,
-/// is refused with why the object was kept, and the file keeps what it had.
+/// An attribute written through a handle on a kept object whose own
+/// attribute set does not read, built or opened, is refused, as libhdf5
+/// 1.14.6 and 2.0 refuse it (H5Aint.c:302 at eeba6ab8), and the file keeps
+/// what it had. `tests/kept_attr_writes.rs` writes to the others.
 #[test]
-fn an_attribute_on_a_kept_object_is_refused_with_why_it_was_kept() {
+fn an_attribute_on_a_kept_object_whose_attributes_do_not_read_is_refused() {
     let work = work_copy(LATEST);
     let file = H5File::open_rw(&work).unwrap();
     let mut errs = Vec::new();
-    for name in ["attr_bad", "vds_kept", "in_kept/d"] {
+    for name in ["attr_bad", "vds_kept"] {
         let ds = file.dataset(name).unwrap();
         let attr = ds.new_attr::<i32>().shape(()).create("zz").unwrap();
         errs.push((name, attr.write_numeric(&1i32).unwrap_err()));
@@ -151,19 +153,16 @@ fn an_attribute_on_a_kept_object_is_refused_with_why_it_was_kept() {
         errs.push((name, attr.write_string_array(&["s"]).unwrap_err()));
         errs.push((name, attr.write_object_references(&["/plain"]).unwrap_err()));
     }
-    let group = file.root_group().group("in_kept/sub").unwrap();
-    errs.push((
-        "in_kept/sub",
-        group.attr("a").unwrap().write_numeric(&1i32).unwrap_err(),
-    ));
     let group = file.root_group().group("in_kept").unwrap();
     errs.push((
         "in_kept",
         group.attr("g").unwrap().write_numeric(&1i32).unwrap_err(),
     ));
+    errs.push(("in_kept", group.set_attr_numeric("zz", &1i32).unwrap_err()));
     for (name, err) in errs {
         assert!(
-            err.to_string().contains("kept exactly as it found it"),
+            err.to_string()
+                .contains("its attributes do not read back whole"),
             "{name}: {err}"
         );
     }

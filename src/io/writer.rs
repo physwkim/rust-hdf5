@@ -1847,6 +1847,9 @@ pub enum AttrTarget<'a> {
     Group(&'a str),
     /// A dataset's attributes, by writer index.
     Dataset(usize),
+    /// The attributes of an object the reopen kept by its bytes, or of one
+    /// inside it, by full path.
+    Kept(&'a str),
 }
 
 #[derive(Clone, Copy)]
@@ -2222,6 +2225,60 @@ fn carried_messages(
         carried.push(m.clone());
     }
     Ok(carried)
+}
+
+/// What an object kept by its bytes brings to [`Hdf5Writer::adopt_kept`].
+struct KeptHeaderParts {
+    header: AdoptedHeader,
+    carried: Vec<ObjectHeaderMessage>,
+    phase: Option<AttrPhaseChange>,
+    dense: Option<AttributeInfoMessage>,
+    /// Its `max_crt_idx`; see [`Hdf5Writer::attr_counters`].
+    counter: Option<u16>,
+    /// See [`Hdf5Writer::no_attr_info`].
+    no_attr_info: bool,
+}
+
+/// Read the kept object header at `addr` for adoption, or why it cannot be:
+/// the same reads the reopen takes a modelled object's attributes with,
+/// every message but its attribute storage carried from the raw chain.
+fn kept_header_parts(
+    handle: &FileHandle,
+    meta: &crate::io::FileMeta,
+    addr: u64,
+) -> Result<KeptHeaderParts, String> {
+    use crate::io::object_header_io::{read_object_header_with_blocks, read_stored_header};
+    let unread = |e: crate::io::IoError| format!("its object header does not read: {e}");
+    let stored = read_stored_header(handle, meta, addr).map_err(unread)?;
+    let carried = carried_messages(&stored.header, stored.format, &[])?;
+    let times = stored
+        .header
+        .header_times(stored.format)
+        .map_err(|e| format!("its modification time message does not decode: {e}"))?;
+    let (resolved, _) = read_object_header_with_blocks(handle, meta, addr).map_err(unread)?;
+    let collected =
+        crate::io::reader::collect_object_attributes(handle, meta, &resolved, stored.format, addr);
+    let counts_none = collected.counts_none();
+    let attributes = take_reopened_attributes(collected, &format!("the object at {addr:#x}"))
+        .map_err(|e| format!("its attributes do not read back whole: {e}"))?;
+    let (dense, _) = superseded_dense(&stored.header, stored.format, &meta.ctx);
+    let (_, counter) = stored_counters(&stored.header, stored.format, &meta.ctx);
+    Ok(KeptHeaderParts {
+        counter,
+        no_attr_info: counts_none && !attributes.is_empty(),
+        phase: stored.header.attr_phase_change,
+        header: AdoptedHeader {
+            addr,
+            blocks: stored.blocks,
+            format: stored.format,
+            nlink: stored.nlink,
+            times,
+            attr_order: stored.header.attribute_creation_order(),
+            attributes,
+        },
+        carried,
+        dense,
+    })
 }
 
 /// The dense storage an on-disk object header names: the fractal heap and the
@@ -5279,13 +5336,13 @@ pub struct Hdf5Writer {
     unseen_links: HashMap<HardLinkTarget, u32>,
     /// The attribute phase change each reopened object's header stores; every
     /// other object has the default.
-    attr_phase_change: HashMap<AttrScope, AttrPhaseChange>,
+    attr_phase_change: Lock<HashMap<AttrScope, AttrPhaseChange>>,
     /// The Group Info message each reopened group's header stores; every
     /// other group has the default.
     group_info: HashMap<LinkScope, GroupInfoMessage>,
     /// What each reopened object's header holds that its rewrite does not
     /// rebuild; see [`carried_messages`].
-    carried: HashMap<AttrScope, Vec<ObjectHeaderMessage>>,
+    carried: Lock<HashMap<AttrScope, Vec<ObjectHeaderMessage>>>,
     /// Where this file's superblock version comes from. The single owner of
     /// the reopen invariant — see [`SuperblockVersion`] and
     /// [`superblock_version_for`](Self::superblock_version_for).
@@ -5296,8 +5353,8 @@ pub struct Hdf5Writer {
     /// for the header this finalize writes.
     ///
     /// INVARIANT: an entry exists here only while every block of that
-    /// storage is on disk. Only a reopen and `prepare_dense_attributes` add
-    /// one; [`release_dense_attrs`](Self::release_dense_attrs) removes it,
+    /// storage is on disk. Only a reopen, [`adopt_kept`](Self::adopt_kept)
+    /// and `prepare_dense_attributes` add one; [`release_dense_attrs`](Self::release_dense_attrs) removes it,
     /// freeing its blocks. `emit_attributes` reads it and never builds — a
     /// header is sized and then written by two separate `build_*_header`
     /// calls, so a build that allocated would allocate twice and leave the
@@ -5348,7 +5405,8 @@ pub struct Hdf5Writer {
     /// (H5Oattribute.c:1640 at eeba6ab8). libhdf5 adds the message only when
     /// an attribute is created on the object (`H5O__attr_create`,
     /// H5Oattribute.c:299), so until then a rewrite leaves it out and the
-    /// set stays in the header. Filled by a reopen; only
+    /// set stays in the header. Filled by a reopen and
+    /// [`adopt_kept`](Self::adopt_kept); only
     /// [`insert_attribute`](Self::insert_attribute) removes one.
     no_attr_info: Lock<HashSet<AttrScope>>,
     /// Each group's link creation orders; see [`LinkOrders`]. Filled by a
@@ -5363,7 +5421,10 @@ pub struct Hdf5Writer {
     /// Objects whose attributes a reopen found dense. libhdf5 moves them back
     /// only when a delete leaves fewer than `min_dense`
     /// (`H5O__attr_remove_update`), and this writer deletes no attribute.
-    dense_kept_attrs: HashSet<AttrScope>,
+    dense_kept_attrs: Lock<HashSet<AttrScope>>,
+    /// The objects kept by their bytes whose attributes this session wrote;
+    /// see [`adopt_kept`](Self::adopt_kept).
+    adopted: Slot<Vec<AdoptedHeader>>,
     /// The order the file stores each reopened group's links in, by scope
     /// and link name: the place a link held there. Close writes a group's
     /// links in this order with the session's new links after them, as
@@ -6191,6 +6252,8 @@ struct HeaderLayout {
     groups: Vec<(usize, HeaderPlacement)>,
     /// The root group's placement, when its header is written.
     root: Option<HeaderPlacement>,
+    /// `(adopted index, placement)`, in write order.
+    adopted: Vec<(usize, HeaderPlacement)>,
 }
 
 /// The object headers one finalize writes; every other object keeps the
@@ -6202,6 +6265,23 @@ struct HeaderPlan {
     groups: Vec<usize>,
     /// Whether the root group's.
     root: bool,
+    /// Indices into [`Hdf5Writer::adopted`].
+    adopted: Vec<usize>,
+}
+
+/// An object the reopen kept by its bytes whose attributes this session
+/// writes. Close rebuilds its header over the chunk 0 it has, out of its
+/// other messages as they were read ([`Hdf5Writer::carried`]) and its
+/// attributes, laid out as a modelled object's are.
+struct AdoptedHeader {
+    addr: u64,
+    blocks: crate::io::object_header_io::HeaderBlocks,
+    format: ObjectFormat,
+    nlink: u32,
+    times: HeaderTimes,
+    /// The attribute creation-order policy its header records.
+    attr_order: CreationOrder,
+    attributes: Vec<AttributeEntry>,
 }
 
 /// The chunk-0 blocks existing object headers keep across a rewrite, by
@@ -6218,6 +6298,7 @@ struct KeptChunks {
     groups: std::collections::HashMap<usize, (u64, u64)>,
     root: Option<(u64, u64)>,
     dense_attrs: HashMap<AttrScope, AttributeInfoMessage>,
+    adopted: std::collections::HashMap<usize, (u64, u64)>,
 }
 
 /// Refuse a region-reference selection the target dataset's extent does not
@@ -6263,6 +6344,9 @@ pub(crate) enum AttrScope {
     Root,
     Group(usize),
     Dataset(usize),
+    /// An object the reopen kept by its bytes, by index into
+    /// [`Hdf5Writer::adopted`].
+    Kept(usize),
 }
 
 /// Which group's link list a prepared dense layout belongs to.
@@ -6444,9 +6528,9 @@ impl Hdf5Writer {
             on_disk: Lock::new(HashMap::new()),
             root_unseen_links: 0,
             unseen_links: HashMap::new(),
-            attr_phase_change: HashMap::new(),
+            attr_phase_change: Lock::new(HashMap::new()),
             group_info: HashMap::new(),
-            carried: HashMap::new(),
+            carried: Lock::new(HashMap::new()),
             // A new file starts at the oldest superblock the generation it was
             // created in allows, and finalize raises it if the content needs a
             // newer one.
@@ -6461,7 +6545,8 @@ impl Hdf5Writer {
             no_attr_info: Lock::new(HashSet::new()),
             link_orders: Slot::new(HashMap::new(), &epoch),
             attr_counters: Slot::new(HashMap::new(), &epoch),
-            dense_kept_attrs: HashSet::new(),
+            dense_kept_attrs: Lock::new(HashSet::new()),
+            adopted: Slot::new(Vec::new(), &epoch),
             stored_order: HashMap::new(),
             first_new_seq: 0,
             track_order: TrackOrder::uniform(track_order),
@@ -8296,9 +8381,9 @@ impl Hdf5Writer {
             on_disk: Lock::new(on_disk),
             root_unseen_links,
             unseen_links: HashMap::new(),
-            attr_phase_change,
+            attr_phase_change: Lock::new(attr_phase_change),
             group_info,
-            carried: carried_by_object,
+            carried: Lock::new(carried_by_object),
             // The version the file already has, written back unchanged.
             superblock_version: SuperblockVersion::Existing(version),
             // The reopened file's own policy, so objects added in this
@@ -8315,7 +8400,8 @@ impl Hdf5Writer {
             no_attr_info: Lock::new(no_attr_info_found),
             link_orders: Slot::new(HashMap::new(), &epoch),
             attr_counters: Slot::new(attr_counters, &epoch),
-            dense_kept_attrs,
+            dense_kept_attrs: Lock::new(dense_kept_attrs),
+            adopted: Slot::new(Vec::new(), &epoch),
             track_order: root_track_order,
             // Not recovered from the file the way the creation-order policy
             // is: a version-1 header leaves no trace of whether the object was
@@ -8408,7 +8494,8 @@ impl Hdf5Writer {
         // The table this reopen lays out afresh reassigns every heap ID a
         // dense attribute record holds.
         if writer.rebuilds_shared_messages() {
-            for &scope in &writer.dense_kept_attrs {
+            let scopes: Vec<AttrScope> = writer.dense_kept_attrs.lock().iter().copied().collect();
+            for scope in scopes {
                 writer.reattribute(scope);
             }
         }
@@ -10905,6 +10992,7 @@ impl Hdf5Writer {
             AttrScope::Root => self.root_attributes.lock().clone(),
             AttrScope::Group(gi) => self.grp(gi).lock().attributes.clone(),
             AttrScope::Dataset(i) => self.ds(i).lock().attributes.clone(),
+            AttrScope::Kept(k) => self.adopted.lock()[k].attributes.clone(),
         };
         // Snapshot first: resolving a path locks group and dataset slots.
         let values: Vec<(String, Vec<String>, usize)> = self
@@ -10962,14 +11050,20 @@ impl Hdf5Writer {
         Ok(attrs)
     }
 
-    /// The registry scope `target` names — the same object
+    /// The registry scope `target` names — the object
     /// [`with_attr_list`](Self::with_attr_list) reaches, as the key the
-    /// reference-value registry is indexed by. Refuses what that accessor
-    /// refuses, and for the same reasons.
+    /// reference-value registry is indexed by.
     fn attr_scope(&self, target: AttrTarget<'_>) -> IoResult<AttrScope> {
         match target {
             AttrTarget::Root => Ok(AttrScope::Root),
-            AttrTarget::Group(path) => self.group_index(path).map(AttrScope::Group),
+            AttrTarget::Group(path) => {
+                let path = self.resolve_path(path)?;
+                if self.kept_link(&path).is_some() {
+                    return self.adopt_kept(&path);
+                }
+                self.group_index(&path).map(AttrScope::Group)
+            }
+            AttrTarget::Kept(path) => self.adopt_kept(&self.resolve_path(path)?),
             AttrTarget::Dataset(index) => {
                 let count = self.dataset_count();
                 if index >= count {
@@ -11621,6 +11715,66 @@ impl Hdf5Writer {
         Ok(())
     }
 
+    /// The scope of the object at the tree path `path`, which is, or is
+    /// inside, an object the reopen kept by its bytes. From its first
+    /// attribute write on, close rebuilds its header as a modelled object's,
+    /// every other message carried as it was read. Refused where libhdf5
+    /// refuses the write: its header does not load, or its attribute set
+    /// does not read whole (`H5O__attr_exists`, H5Aint.c:302 at eeba6ab8).
+    fn adopt_kept(&self, path: &str) -> IoResult<AttrScope> {
+        let addr = self.read_kept(path, |reader, name| {
+            let canon = reader.canonical_path(name);
+            reader
+                .headers_on(name)
+                .into_iter()
+                .find_map(|(at, addr)| (at == canon).then_some(addr))
+                .ok_or(crate::io::IoError::NotFound(format!("/{canon}")))
+        })?;
+        if let Some(k) = self.adopted.lock().iter().position(|a| a.addr == addr) {
+            return Ok(AttrScope::Kept(k));
+        }
+        let parts = self
+            .read_kept(path, |reader, _| {
+                let (handle, meta) = reader.live_parts();
+                Ok::<_, crate::io::IoError>(kept_header_parts(handle, meta, addr))
+            })?
+            .map_err(|why| {
+                crate::io::IoError::Unsupported(format!(
+                    "cannot write the attributes of '/{path}': {why}"
+                ))
+            })?;
+        let mut adopted = self.adopted.lock();
+        let scope = AttrScope::Kept(adopted.len());
+        self.carried.lock().insert(scope, parts.carried);
+        if let Some(phase) = parts.phase {
+            self.attr_phase_change.lock().insert(scope, phase);
+        }
+        if let Some(ainfo) = parts.dense {
+            self.dense_kept_attrs.lock().insert(scope);
+            self.dense_attributes.lock().insert(scope, ainfo);
+        }
+        if let Some(counter) = parts.counter {
+            self.attr_counters.lock().insert(scope, counter);
+        }
+        if parts.no_attr_info {
+            self.no_attr_info.lock().insert(scope);
+        }
+        adopted.push(parts.header);
+        Ok(scope)
+    }
+
+    /// Catalogs in `reader` the objects the reopen kept by their bytes, each
+    /// with the attributes this session holds for it once it wrote one.
+    fn place_kept(&self, reader: &mut Hdf5Reader) -> IoResult<()> {
+        reader.place_kept(&self.kept_roots());
+        let count = self.adopted.lock().len();
+        for k in 0..count {
+            let addr = self.adopted.lock()[k].addr;
+            reader.place_kept_attributes(addr, self.live_object_attributes(AttrScope::Kept(k))?);
+        }
+        Ok(())
+    }
+
     /// [`record_listing`](Self::record_listing) inside the groups the reopen
     /// kept by their bytes: the hard-linked members of the kept group at
     /// `path`, or of every kept group when `None`.
@@ -12192,6 +12346,7 @@ impl Hdf5Writer {
             };
             let filters = self
                 .carried
+                .lock()
                 .get(&header)
                 .and_then(|c| c.iter().find(|m| m.msg_type == MSG_FILTER_PIPELINE))
                 .map(|m| HeapFilters::new(m.data.clone()))
@@ -12433,7 +12588,7 @@ impl Hdf5Writer {
         let order = self.header_attr_order(order);
         header.set_attribute_creation_order(order);
         if format == ObjectFormat::Modern {
-            header.attr_phase_change = self.attr_phase_change.get(&scope).copied();
+            header.attr_phase_change = self.attr_phase_change.lock().get(&scope).copied();
         }
         if attributes.is_empty() {
             return;
@@ -12668,11 +12823,10 @@ impl Hdf5Writer {
         if format == ObjectFormat::Legacy || self.no_attr_info.lock().contains(&scope) {
             return false;
         }
-        let phase = self.attr_phase_change.get(&scope);
-        self.dense_kept_attrs.contains(&scope)
+        let phase = self.attr_phase_change.lock().get(&scope).copied();
+        self.dense_kept_attrs.lock().contains(&scope)
             || self.keeps_dense_attrs(scope)
-            || attributes.len()
-                > usize::from(phase.unwrap_or(&AttrPhaseChange::DEFAULT).max_compact)
+            || attributes.len() > usize::from(phase.unwrap_or(AttrPhaseChange::DEFAULT).max_compact)
             || attributes
                 .iter()
                 .any(|a| self.attribute_header_len(a, shares) > MAX_MESSAGE_SIZE)
@@ -12699,6 +12853,7 @@ impl Hdf5Writer {
         let mut scopes: Vec<AttrScope> = plan.root.then_some(AttrScope::Root).into_iter().collect();
         scopes.extend(plan.groups.iter().map(|&gi| AttrScope::Group(gi)));
         scopes.extend(plan.datasets.iter().map(|&i| AttrScope::Dataset(i)));
+        scopes.extend(plan.adopted.iter().map(|&k| AttrScope::Kept(k)));
         scopes
             .into_iter()
             .map(|scope| (scope, self.scope_attr_order(scope)))
@@ -12710,6 +12865,7 @@ impl Hdf5Writer {
             AttrScope::Root => self.root_track_order.attrs,
             AttrScope::Group(gi) => self.grp(gi).lock().track_order.attrs,
             AttrScope::Dataset(i) => self.ds(i).lock().track_attr_order,
+            AttrScope::Kept(k) => self.adopted.lock()[k].attr_order,
         })
     }
 
@@ -12805,6 +12961,7 @@ impl Hdf5Writer {
             AttrScope::Root => self.header_format(self.root_track_order),
             AttrScope::Group(gi) => self.group_header_format(gi),
             AttrScope::Dataset(i) => self.dataset_header_format(i),
+            AttrScope::Kept(k) => self.adopted.lock()[k].format,
         }
     }
 
@@ -13010,7 +13167,7 @@ impl Hdf5Writer {
     /// Once per file: a second finalize (a SWMR session's close) keeps the
     /// table the first one published rather than allocating a second one and
     /// stranding the first.
-    fn prepare_shared_messages(&self, datasets: &[usize]) -> IoResult<()> {
+    fn prepare_shared_messages(&self, plan: &HeaderPlan) -> IoResult<()> {
         let Some(sohm) = self.sohm.as_deref() else {
             return Ok(());
         };
@@ -13021,7 +13178,7 @@ impl Hdf5Writer {
         // Collect: build every header this finalize will write and throw it
         // away, keeping only what its shareable messages were.
         *sohm.phase.lock() = SohmPhase::Collect(SohmCollector::new(sohm.indexes.len()));
-        for &i in datasets {
+        for &i in &plan.datasets {
             self.build_dataset_header(i)?;
         }
         for gi in 0..self.group_count() {
@@ -13031,6 +13188,9 @@ impl Hdf5Writer {
             self.build_group_header(gi)?;
         }
         self.build_root_group_header()?;
+        for &k in &plan.adopted {
+            self.build_adopted_header(k)?;
+        }
         let SohmPhase::Collect(collector) =
             std::mem::replace(&mut *sohm.phase.lock(), SohmPhase::Idle)
         else {
@@ -15849,6 +16009,7 @@ impl Hdf5Writer {
             AttrScope::Root => holds_one(&self.root_attributes.lock()),
             AttrScope::Group(gi) => holds_one(&self.grp(gi).lock().attributes),
             AttrScope::Dataset(i) => holds_one(&self.ds(i).lock().attributes),
+            AttrScope::Kept(k) => holds_one(&self.adopted.lock()[k].attributes),
         };
         if any_named {
             for addr in self.live_object_attributes(scope)?.lookup_named_types(name) {
@@ -15920,25 +16081,22 @@ impl Hdf5Writer {
         target: AttrTarget<'_>,
         f: impl FnOnce(&mut Vec<AttributeEntry>) -> R,
     ) -> IoResult<R> {
-        match target {
-            AttrTarget::Root => {
+        match self.attr_scope(target)? {
+            AttrScope::Root => {
                 self.reattribute(AttrScope::Root);
                 Ok(f(&mut self.root_attributes.lock()))
             }
-            AttrTarget::Group(path) => {
-                let gi = self.group_index(path)?;
+            AttrScope::Group(gi) => {
                 self.reattribute(AttrScope::Group(gi));
                 Ok(f(&mut self.grp(gi).lock().attributes))
             }
-            AttrTarget::Dataset(index) => {
-                let count = self.dataset_count();
-                if index >= count {
-                    return Err(crate::io::IoError::InvalidState(format!(
-                        "dataset index {index} out of range (have {count})"
-                    )));
-                }
+            AttrScope::Dataset(index) => {
                 self.reattribute(AttrScope::Dataset(index));
                 Ok(f(&mut self.ds(index).lock().attributes))
+            }
+            AttrScope::Kept(k) => {
+                self.reattribute(AttrScope::Kept(k));
+                Ok(f(&mut self.adopted.lock()[k].attributes))
             }
         }
     }
@@ -15951,6 +16109,7 @@ impl Hdf5Writer {
             AttrScope::Root => self.dirty_header(self.scope_header_addr(LinkScope::Root)),
             AttrScope::Group(gi) => self.dirty_header(self.scope_header_addr(LinkScope::Group(gi))),
             AttrScope::Dataset(i) => self.ds(i).lock().header_dirty = true,
+            AttrScope::Kept(_) => {}
         }
     }
 
@@ -20374,7 +20533,10 @@ impl Hdf5Writer {
                 return Err(e.into());
             }
             if kept && view.objects.insert(LiveObjectKey::Kept) {
-                view.reader.place_kept(&self.kept_roots());
+                if let Err(e) = self.place_kept(&mut view.reader) {
+                    *live = None;
+                    return Err(e.into());
+                }
             }
             let result = {
                 let _heap = self.cwfs.lock();
@@ -20450,7 +20612,10 @@ impl Hdf5Writer {
                 return result;
             }
             view.objects.insert(LiveObjectKey::Kept);
-            view.reader.place_kept(&self.kept_roots());
+            if let Err(e) = self.place_kept(&mut view.reader) {
+                *live = None;
+                return Err(e.into());
+            }
         }
     }
 
@@ -21413,7 +21578,7 @@ impl Hdf5Writer {
         // IDs.
         self.prepare_link_storage()?;
         self.write_reference_values()?;
-        self.prepare_shared_messages(&plan.datasets)?;
+        self.prepare_shared_messages(&plan)?;
         self.prepare_dense_attributes(&plan, kept.dense_attrs)?;
         self.write_superblock_extension()?;
 
@@ -21447,6 +21612,11 @@ impl Hdf5Writer {
         if !self.opened_headers.get_mut().remove(&addr) {
             return Ok(());
         }
+        // A header close rewrites is not written back first.
+        let adopted = self.adopted.lock().iter().position(|a| a.addr == addr);
+        if adopted.is_some_and(|k| self.reattributed.lock().contains(&AttrScope::Kept(k))) {
+            return Ok(());
+        }
         let meta = self.stab_meta();
         let chunks =
             match crate::io::object_header_io::chunks_dirtied_by_load(&self.handle, &meta, addr) {
@@ -21472,7 +21642,15 @@ impl Hdf5Writer {
             for addr in addrs {
                 self.dirty_header(addr);
             }
+            let count = self.adopted.lock().len();
+            for k in 0..count {
+                self.reattribute(AttrScope::Kept(k));
+            }
         }
+        let count = self.adopted.lock().len();
+        let adopted = (0..count)
+            .filter(|&k| self.reattributed.lock().contains(&AttrScope::Kept(k)))
+            .collect();
         let mut groups = Vec::new();
         for gi in 0..self.group_count() {
             let (deleted, addr) = {
@@ -21498,6 +21676,7 @@ impl Hdf5Writer {
             datasets,
             groups,
             root,
+            adopted,
         })
     }
 
@@ -21592,6 +21771,10 @@ impl Hdf5Writer {
                 kept.root = Some(self.keep_chunk0(header.blocks));
             }
         }
+        for &k in &plan.adopted {
+            let blocks = std::mem::take(&mut self.adopted.lock()[k].blocks);
+            kept.adopted.insert(k, self.keep_chunk0(blocks));
+        }
         // Taken before any header is measured, so a header whose storage is
         // laid out afresh is measured against the placeholder it is written
         // against, never against the storage it stops naming.
@@ -21648,6 +21831,7 @@ impl Hdf5Writer {
             datasets: Vec::with_capacity(plan.datasets.len()),
             groups: Vec::with_capacity(plan.groups.len()),
             root: None,
+            adopted: Vec::with_capacity(plan.adopted.len()),
         };
         for &i in &plan.datasets {
             let header = self.build_dataset_header(i)?;
@@ -21669,6 +21853,22 @@ impl Hdf5Writer {
             let placement = self.place_header(&header, format, kept.root)?;
             self.root_group_addr = Some(placement.addr);
             layout.root = Some(placement);
+        }
+        for &k in &plan.adopted {
+            let header = self.build_adopted_header(k)?;
+            let (addr, format) = {
+                let a = &self.adopted.lock()[k];
+                (a.addr, a.format)
+            };
+            let placement = self.place_header(&header, format, kept.adopted.get(&k).copied())?;
+            // The links naming it are written back as they are.
+            if placement.addr != addr {
+                return Err(crate::io::IoError::InvalidState(format!(
+                    "the header at {addr:#x} of an object kept by its bytes has no room for \
+                     the message naming a continuation"
+                )));
+            }
+            layout.adopted.push((k, placement));
         }
         Ok(layout)
     }
@@ -21700,6 +21900,16 @@ impl Hdf5Writer {
             let format = self.group_header_format(gi);
             let what = format!("group '{}'", self.grp(gi).lock().name);
             self.write_header_in(&header, rc, format, &placement, &what)?;
+        }
+        for &(k, placement) in &layout.adopted {
+            let header = self.build_adopted_header(k)?;
+            let (addr, format, rc) = {
+                let a = &self.adopted.lock()[k];
+                (a.addr, a.format, a.nlink)
+            };
+            let what = format!("the object at {addr:#x}");
+            self.write_header_in(&header, rc, format, &placement, &what)?;
+            self.adopted.lock()[k].blocks = placement.blocks();
         }
         let Some(placement) = layout.root else {
             return Ok(());
@@ -21930,10 +22140,37 @@ impl Hdf5Writer {
         Ok(header)
     }
 
+    /// The object header of the adopted object `k`: what it held but its
+    /// attributes, then those, as [`emit_attributes`](Self::emit_attributes)
+    /// lays out every object's.
+    fn build_adopted_header(&self, k: usize) -> IoResult<ObjectHeader> {
+        let scope = AttrScope::Kept(k);
+        let attributes = self.object_attributes(scope)?;
+        let (addr, format, times, order, rc) = {
+            let a = &self.adopted.lock()[k];
+            (a.addr, a.format, a.times, a.attr_order, a.nlink)
+        };
+        let mut header = ObjectHeader::new();
+        self.emit_carried(&mut header, scope);
+        // `H5O__attr_create` and `H5O__attr_write` touch the header
+        // (H5Oattribute.c:372, :904).
+        touch_oh(&mut header, format, times, false);
+        self.emit_attributes(
+            &mut header,
+            scope,
+            &attributes,
+            order,
+            format,
+            ShareOwner::Header(addr),
+        );
+        self.emit_refcount(&mut header, rc, format);
+        Ok(header)
+    }
+
     /// Write back what a reopened object's header held that its rewrite
     /// does not rebuild, after everything it does.
     fn emit_carried(&self, header: &mut ObjectHeader, scope: AttrScope) {
-        if let Some(carried) = self.carried.get(&scope) {
+        if let Some(carried) = self.carried.lock().get(&scope) {
             header.messages.extend(carried.iter().cloned());
         }
     }
@@ -22514,7 +22751,7 @@ mod tests {
                 cd_values: Vec::new(),
             }],
         };
-        writer.carried.insert(
+        writer.carried.get_mut().insert(
             AttrScope::Root,
             vec![ObjectHeaderMessage {
                 msg_type: MSG_FILTER_PIPELINE,
@@ -22531,7 +22768,7 @@ mod tests {
         assert!(writer.prepare_dense_links().is_err());
         assert_eq!(in_use(&writer), before);
 
-        writer.carried.remove(&AttrScope::Root);
+        writer.carried.get_mut().remove(&AttrScope::Root);
         writer.close().unwrap();
         let reader = Hdf5Reader::open(&path).unwrap();
         assert_eq!(reader.root_link_storage(), LinkStorage::Dense);

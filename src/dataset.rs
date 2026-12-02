@@ -2514,12 +2514,13 @@ impl H5Dataset {
         value: Vec<u8>,
     ) -> Result<()> {
         let attr = crate::attribute::typed_scalar_attr(name, datatype, value)?;
-        let DatasetInfo::Writer { index, .. } = &self.info else {
-            return Err(self.refuse_write("cannot write attributes in read mode"));
+        let target = match &self.info {
+            DatasetInfo::Writer { index, .. } => crate::io::writer::AttrTarget::Dataset(*index),
+            DatasetInfo::Reader { name, .. } => crate::io::writer::AttrTarget::Kept(name),
         };
         match &*borrow_inner(&self.file_inner) {
             H5FileInner::Writer(writer) => {
-                writer.add_dataset_attribute(*index, attr)?;
+                writer.set_attribute(target, attr)?;
                 Ok(())
             }
             H5FileInner::Reader(_) => Err(Hdf5Error::InvalidState(

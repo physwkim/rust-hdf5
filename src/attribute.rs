@@ -118,16 +118,20 @@ impl H5Attribute {
         &self.name
     }
 
-    fn session_dataset(&self, writer: &crate::io::writer::Hdf5Writer) -> Result<usize> {
+    /// The attribute list a write through this handle goes to.
+    fn target(
+        &self,
+        writer: &crate::io::writer::Hdf5Writer,
+    ) -> Result<crate::io::writer::AttrTarget<'_>> {
         match &self.owner {
-            Owner::Dataset(index) => Ok(*index),
-            Owner::Unmodelled(path) => Err(crate::dataset::kept_refusal(writer, path)
-                .unwrap_or_else(|| {
-                    Hdf5Error::InvalidState(format!(
-                        "attribute '{}' belongs to no dataset of this write session",
-                        self.name
-                    ))
-                })),
+            Owner::Dataset(index) => Ok(crate::io::writer::AttrTarget::Dataset(*index)),
+            Owner::Unmodelled(path) if writer.is_kept(path) => {
+                Ok(crate::io::writer::AttrTarget::Kept(path))
+            }
+            Owner::Unmodelled(_) => Err(Hdf5Error::InvalidState(format!(
+                "attribute '{}' belongs to no dataset of this write session",
+                self.name
+            ))),
         }
     }
 
@@ -140,11 +144,7 @@ impl H5Attribute {
         let inner = borrow_inner(&self.file_inner);
         match &*inner {
             H5FileInner::Writer(writer) => {
-                writer.set_vlen_string_attribute(
-                    crate::io::writer::AttrTarget::Dataset(self.session_dataset(writer)?),
-                    &self.name,
-                    &value.0,
-                )?;
+                writer.set_vlen_string_attribute(self.target(writer)?, &self.name, &value.0)?;
                 Ok(())
             }
             H5FileInner::Reader(_) => Err(Hdf5Error::InvalidState(
@@ -183,9 +183,8 @@ impl H5Attribute {
         let mut inner = borrow_inner_mut(&self.file_inner);
         match &mut *inner {
             H5FileInner::Writer(writer) => {
-                let index = self.session_dataset(writer)?;
                 writer.set_vlen_string_array_attribute(
-                    crate::io::writer::AttrTarget::Dataset(index),
+                    self.target(writer)?,
                     &self.name,
                     values,
                     &dims_u64,
@@ -233,7 +232,7 @@ impl H5Attribute {
         match &*inner {
             H5FileInner::Writer(writer) => {
                 writer.set_object_reference_attribute(
-                    crate::io::writer::AttrTarget::Dataset(self.session_dataset(writer)?),
+                    self.target(writer)?,
                     &self.name,
                     paths,
                     &dims_u64,
@@ -265,7 +264,7 @@ impl H5Attribute {
         let inner = borrow_inner(&self.file_inner);
         match &*inner {
             H5FileInner::Writer(writer) => {
-                writer.add_dataset_attribute(self.session_dataset(writer)?, attr_msg)?;
+                writer.set_attribute(self.target(writer)?, attr_msg)?;
                 Ok(())
             }
             H5FileInner::Reader(_) => Err(Hdf5Error::InvalidState(
@@ -318,7 +317,7 @@ impl H5Attribute {
         let inner = borrow_inner(&self.file_inner);
         match &*inner {
             H5FileInner::Writer(writer) => {
-                writer.add_dataset_attribute(self.session_dataset(writer)?, attr_msg)?;
+                writer.set_attribute(self.target(writer)?, attr_msg)?;
                 Ok(())
             }
             H5FileInner::Reader(_) => Err(Hdf5Error::InvalidState(

@@ -1795,7 +1795,9 @@ impl ChunkImageCacheState {
 pub(crate) type HeldChunkCache = (u64, std::sync::Arc<ChunkIndexCache>);
 
 mod dataset_table {
-    use super::{ChunkIndexCache, DatasetKey, DatasetReadInfo, HeldChunkCache, VirtualPlan};
+    use super::{
+        ChunkIndexCache, DatasetKey, DatasetReadInfo, HeldChunkCache, ObjectAttributes, VirtualPlan,
+    };
     use crate::io::IoResult;
     use std::sync::{Arc, Mutex};
 
@@ -1890,6 +1892,11 @@ mod dataset_table {
 
         pub(super) fn key(&self, i: usize) -> DatasetKey {
             self.keys[i]
+        }
+
+        pub(super) fn attributes_mut(&mut self, key: DatasetKey) -> Option<&mut ObjectAttributes> {
+            let i = self.keys.iter().position(|&k| k == key)?;
+            Some(&mut self.list[i].attributes)
         }
 
         /// Whether entry `i` is a virtual dataset with a mapping whose virtual
@@ -4670,6 +4677,20 @@ impl Hdf5Reader {
         self.datatypes.extend(catalog.datatypes);
         self.members.extend(catalog.members);
         std::sync::Arc::make_mut(&mut self.links).extend(catalog.links);
+    }
+
+    /// Gives the object at `addr`, which [`place_kept`](Self::place_kept)
+    /// catalogued, the attribute set a write session holds for it.
+    pub(crate) fn place_kept_attributes(&mut self, addr: u64, attributes: ObjectAttributes) {
+        if let Some(attrs) = self.datasets.attributes_mut(DatasetKey::Header(addr)) {
+            *attrs = attributes;
+        } else if let Some(attrs) = self
+            .object_paths
+            .get(&addr)
+            .and_then(|path| self.group_attributes.get_mut(path.trim_start_matches('/')))
+        {
+            *attrs = attributes;
+        }
     }
 
     /// Open a file with v2/v3 superblock (existing code path).
