@@ -2264,6 +2264,46 @@ mod tests {
         assert!(err.contains("packed stream longer"), "{err}");
     }
 
+    fn so_uint_cd(d_nelmts: u32, size: u32) -> Vec<u32> {
+        let mut cd = vec![0; SO_TOTAL_NPARMS];
+        cd[SO_PARM_SCALETYPE] = crate::format::messages::filter::ScaleType::Int as u32;
+        cd[SO_PARM_NELMTS] = d_nelmts;
+        cd[SO_PARM_CLASS] = SO_CLS_INTEGER;
+        cd[SO_PARM_SIZE] = size;
+        cd[SO_PARM_SIGN] = SO_SGN_NONE;
+        cd[SO_PARM_ORDER] = SO_ORDER_LE;
+        cd
+    }
+
+    /// `u32::MAX` one-byte elements at full precision: the stream ends 4 GiB
+    /// short on every width, though on 32-bit header plus elements is past
+    /// `usize`.
+    #[test]
+    fn a_full_precision_stream_short_of_its_elements_is_refused() {
+        let mut data = vec![0u8; SO_BUF_OFFSET + 4];
+        data[0] = 8;
+        match reverse_scaleoffset(&data, &so_uint_cd(u32::MAX, 1)) {
+            Err(FormatError::InvalidData(why)) => assert_eq!(why, SO_SHORT),
+            other => panic!("{other:?}"),
+        }
+    }
+
+    /// Eight-byte elements at 63 bits whose packed bits pass 2^32: the stored
+    /// size is `H5Z__filter_scaleoffset`'s (H5Zscaleoffset.c:1326 at
+    /// eeba6ab8) on every width, and the stream reads back.
+    #[test]
+    fn a_stream_packing_past_2_pow_32_bits_is_sized_as_libhdf5_sizes_it() {
+        const N: u32 = 8_521_761;
+        let cd = so_uint_cd(N, 8);
+        let mut data = vec![0u8; N as usize * 8];
+        data[8..16].copy_from_slice(&(1u64 << 62).to_le_bytes());
+        let out = forward_scaleoffset(&data, &cd).unwrap();
+        assert_eq!(out[..4], 63u32.to_le_bytes());
+        let packed = u64::from(N) * 8 * 63 / 64;
+        assert_eq!(out.len() as u64, SO_BUF_OFFSET as u64 + packed + 1);
+        assert!(reverse_scaleoffset(&out, &cd).unwrap() == data);
+    }
+
     #[test]
     fn an_element_count_no_machine_can_hold_is_refused() {
         let cd = [8, 0, u32::MAX, NBIT_ATOMIC, u32::MAX, NBIT_ORDER_LE, 1, 0];
