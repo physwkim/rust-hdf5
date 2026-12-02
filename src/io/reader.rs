@@ -8113,6 +8113,10 @@ pub(crate) struct HandleBlockReader<'a> {
 pub struct ObjectAttributes {
     entries: Vec<AttributeEntry>,
     incomplete: Option<Incomplete>,
+    /// A version-2 header with no attribute info message, whose attributes
+    /// `H5O__attr_count_real` counts as none (H5Oattribute.c:1640 at
+    /// eeba6ab8) though they list and open.
+    counts_none: bool,
     /// This object's own attribute creation-order policy, from the header
     /// flag bits `H5Pget_attr_creation_order` reads back
     /// (`attribute_creation_order`) — a structural fact about the header,
@@ -8133,6 +8137,7 @@ impl ObjectAttributes {
         Self {
             entries,
             incomplete: None,
+            counts_none: false,
             creation_order,
             storage,
         }
@@ -8253,6 +8258,9 @@ impl ObjectAttributes {
     /// this set was read from, without decoding a member, so one that did not
     /// decode still counts; only a store that could not be walked has none.
     pub fn header_count(&self, owner: &str) -> IoResult<u64> {
+        if self.counts_none {
+            return Ok(0);
+        }
         let read = self.entries.len() as u64;
         match &self.incomplete {
             None => Ok(read),
@@ -8418,6 +8426,8 @@ pub(crate) fn collect_object_attributes(
     };
     let mut attrs = ObjectAttributes {
         creation_order: header.attribute_creation_order(),
+        counts_none: format == ObjectFormat::Modern
+            && !header.messages.iter().any(|m| m.msg_type == MSG_ATTR_INFO),
         ..ObjectAttributes::default()
     };
     // The message envelope carries a creation index only when the header says
