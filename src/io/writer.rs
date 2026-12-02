@@ -1315,16 +1315,15 @@ impl DatasetInfo {
     /// run is file space this writer allocated, and it is the *only* storage a
     /// chunk of such a dataset can occupy — the builder refuses external and
     /// virtual storage together with chunked storage, which is why
-    /// [`allocated_storage_run`](Self::allocated_storage_run) can name it
-    /// [`ContiguousTarget::Local`] and no chunk write can reach the others.
+    /// [`allocated_storage_run`](Self::allocated_storage_run) can name it by
+    /// its address and no chunk write can reach the others.
     fn implicit_grid(&self) -> Option<(u64, u64)> {
         let imp = self.implicit.as_ref()?;
         (imp.data_addr != UNDEF_ADDR).then_some((imp.data_addr, imp.data_size))
     }
 
-    /// The run of raw storage this writer *allocated* for the dataset — the
-    /// target to initialise it through and its size — or `None` when it
-    /// allocated none.
+    /// The run of raw storage this writer *allocated* for the dataset — its
+    /// address and size — or `None` when it allocated none.
     ///
     /// The two storage forms that are one run of bytes: a contiguous
     /// dataset's data block, and an implicitly indexed dataset's chunk grid.
@@ -1345,13 +1344,13 @@ impl DatasetInfo {
     /// INVARIANT: only storage whose bytes this file owns is initialised as
     /// one run, so the allocate-time fill cannot reach the files an external
     /// file list names or the sources a virtual dataset maps.
-    fn allocated_storage_run(&self) -> Option<(ContiguousTarget, u64)> {
+    fn allocated_storage_run(&self) -> Option<(u64, u64)> {
         match self.implicit_grid() {
-            Some((addr, size)) => Some((ContiguousTarget::Local(addr), size)),
+            Some(run) => Some(run),
             // Not a fallthrough for an unallocated implicit grid:
             // `contiguous_target` answers `None` for every chunked dataset.
             None => match self.contiguous_target() {
-                Some(t @ ContiguousTarget::Local(_)) => Some((t, self.data_size)),
+                Some(ContiguousTarget::Local(addr)) => Some((addr, self.data_size)),
                 _ => None,
             },
         }
@@ -2460,6 +2459,10 @@ struct CwfsEntry {
 
 /// Maximum CWFS entries tracked — libhdf5's `H5HG_NCWFS` (H5HGpkg.h).
 const H5HG_NCWFS: usize = 16;
+
+/// The most bytes one fill write carries: libhdf5's `H5D_TEMP_BUF_SIZE`
+/// (H5Dprivate.h:114 at eeba6ab8), the default `max_temp_buf`.
+const FILL_PIECE_BYTES: usize = 1024 * 1024;
 
 /// Record a collection with `free` bytes in the CWFS list: update its
 /// entry if present, append while the list is short, and otherwise
@@ -13912,6 +13915,26 @@ impl Hdf5Writer {
             .allocate_aligned(size, FreeSpaceClass::RawData, 8)
     }
 
+    /// Write `len` bytes of `element` tiled from `addr` (zeros for `None`),
+    /// as `H5D__contig_fill` does: whole elements, at most
+    /// [`FILL_PIECE_BYTES`] at a time and at least one (H5Dfill.c:434-440 at
+    /// eeba6ab8), so no buffer the size of the run is ever held.
+    fn write_fill_run(&self, addr: u64, len: u64, element: Option<&[u8]>) -> IoResult<()> {
+        let es = element.map_or(1, |e| e.len().max(1));
+        let piece = (FILL_PIECE_BYTES / es).max(1) * es;
+        let buf = crate::format::messages::fill_value::tiled_fill(
+            usize::try_from(len).map_or(piece, |len| len.min(piece)),
+            element,
+        );
+        let mut done = 0u64;
+        while done < len {
+            let n = usize::try_from(len - done).map_or(buf.len(), |rest| rest.min(buf.len()));
+            self.handle.write_at(addr + done, &buf[..n])?;
+            done += n as u64;
+        }
+        Ok(())
+    }
+
     fn store_contiguous(&self, raw: &[u8]) -> IoResult<u64> {
         let addr = self.allocate_contiguous(raw.len() as u64);
         if addr != UNDEF_ADDR {
@@ -14613,15 +14636,10 @@ impl Hdf5Writer {
         let fill = !full_overwrite
             && (fv.fill_write_time == FILL_TIME_ALLOC
                 || (fv.fill_write_time == FILL_TIME_IFSET && matches!(m.fill, Fill::User(_))));
-        let addr = if fill {
-            let bytes = crate::format::messages::fill_value::tiled_fill(
-                crate::format::bytes::to_usize(m.data_size)?,
-                m.fill.element(),
-            );
-            self.store_contiguous(&bytes)?
-        } else {
-            self.allocate_contiguous(m.data_size)
-        };
+        let addr = self.allocate_contiguous(m.data_size);
+        if fill {
+            self.write_fill_run(addr, m.data_size, m.fill.element())?;
+        }
         m.data_addr = addr;
         m.header_dirty = true;
         Ok(ContiguousTarget::Local(addr))
@@ -17601,14 +17619,8 @@ impl Hdf5Writer {
                 // it, outside the element count `write_contiguous_bytes`
                 // keeps.
                 let run = ds.allocated_storage_run();
-                if let Some((ContiguousTarget::Local(addr), data_size)) =
-                    run.filter(|&(_, size)| size > 0)
-                {
-                    let filled = crate::format::messages::fill_value::tiled_fill(
-                        crate::format::bytes::to_usize(data_size)?,
-                        Some(&bytes),
-                    );
-                    self.handle.write_at(addr, &filled)?;
+                if let Some((addr, data_size)) = run.filter(|&(_, size)| size > 0) {
+                    self.write_fill_run(addr, data_size, Some(&bytes))?;
                 }
             }
         }
@@ -18593,13 +18605,7 @@ impl Hdf5Writer {
             UNDEF_ADDR
         } else {
             let data_addr = self.allocator.allocate(data_size, FreeSpaceClass::RawData);
-            self.handle.write_at(
-                data_addr,
-                &crate::format::messages::fill_value::tiled_fill(
-                    crate::format::bytes::to_usize(data_size)?,
-                    None,
-                ),
-            )?;
+            self.write_fill_run(data_addr, data_size, None)?;
             data_addr
         };
 
