@@ -227,7 +227,7 @@ pub trait BlockReader {
     /// only permitted at end of file; every caller re-checks the length it
     /// actually needs, so a short read surfaces as `BufferTooShort` rather
     /// than a misparse.
-    fn read_block(&mut self, offset: u64, len: usize) -> FormatResult<Vec<u8>>;
+    fn read_block(&mut self, offset: u64, len: u64) -> FormatResult<Vec<u8>>;
 
     /// Load the metadata object at `offset` whose size is known only once
     /// some of it is read: up to `initial` bytes, then as many as
@@ -238,9 +238,9 @@ pub trait BlockReader {
         initial: usize,
         final_len: &dyn Fn(&[u8]) -> usize,
     ) -> FormatResult<Vec<u8>> {
-        let image = self.read_block(offset, initial)?;
+        let image = self.read_block(offset, initial as u64)?;
         match final_len(&image) {
-            n if n > image.len() => self.read_block(offset, n),
+            n if n > image.len() => self.read_block(offset, n as u64),
             _ => Ok(image),
         }
     }

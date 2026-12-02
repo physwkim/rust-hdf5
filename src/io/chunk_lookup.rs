@@ -321,10 +321,10 @@ fn memo_slot<V>(slot: &mut Option<Arc<V>>, load: impl FnOnce() -> IoResult<V>) -
 fn read_block<T>(
     handle: &FileHandle,
     addr: u64,
-    len: usize,
+    len: u64,
     decode: impl Fn(&[u8]) -> FormatResult<T>,
 ) -> IoResult<T> {
-    let buf = handle.read_at(addr, len as u64)?;
+    let buf = handle.read_at(addr, len)?;
     Ok(decode(&buf)?)
 }
 
@@ -375,9 +375,12 @@ fn find_fixed_array(
 ) -> IoResult<Option<ChunkRecord>> {
     let ctx = view.ctx;
     let info = memo_slot(&mut blocks.fa_header, || {
-        let hdr = read_block(handle, view.addr, FixedArrayHeader::disk_size(&ctx), |b| {
-            FixedArrayHeader::decode(b, &ctx)
-        })?;
+        let hdr = read_block(
+            handle,
+            view.addr,
+            FixedArrayHeader::disk_size(&ctx) as u64,
+            |b| FixedArrayHeader::decode(b, &ctx),
+        )?;
         let filtered = hdr.client_id == fa::FA_CLIENT_FILT_CHUNK;
         let size_len = if filtered {
             filtered_size_len(hdr.element_size, ctx.sizeof_addr, "fixed array")? as usize
@@ -402,7 +405,7 @@ fn find_fixed_array(
         read_block(
             handle,
             addr,
-            nelmts * info.elem_size + 4,
+            nelmts as u64 * info.elem_size as u64 + 4,
             |b| -> FormatResult<Vec<ChunkRecord>> {
                 Ok(if info.filtered {
                     fa::decode_filtered_page(b, &ctx, nelmts, info.size_len)?
@@ -426,7 +429,7 @@ fn find_fixed_array(
             read_block(
                 handle,
                 hdr.data_blk_addr,
-                4 + 1 + 1 + sa + n * info.elem_size + 4,
+                (4 + 1 + 1 + sa + 4) as u64 + hdr.num_elmts * info.elem_size as u64,
                 |b| -> FormatResult<Vec<ChunkRecord>> {
                     Ok(if info.filtered {
                         FixedArrayDataBlock::decode_filtered(b, &ctx, n, info.size_len)?
@@ -456,7 +459,7 @@ fn find_fixed_array(
     let page_nelmts = hdr.dblk_page_nelmts();
     let prefix = memo_slot(&mut blocks.fa_prefix, || {
         let sa = ctx.sizeof_addr as usize;
-        let len = 4 + 1 + 1 + sa + crate::format::bytes::to_usize(npages)?.div_ceil(8) + 4;
+        let len = (4 + 1 + 1 + sa + 4) as u64 + npages.div_ceil(8);
         read_block(handle, hdr.data_blk_addr, len, |b| {
             FixedArrayPagedPrefix::decode(b, &ctx, npages)
         })
@@ -525,7 +528,7 @@ fn find_extensible_array(
         let hdr = read_block(
             handle,
             view.addr,
-            ExtensibleArrayHeader::disk_size(&ctx),
+            ExtensibleArrayHeader::disk_size(&ctx) as u64,
             |b| ExtensibleArrayHeader::decode(b, &ctx),
         )?;
         let geo = hdr.geometry()?;
@@ -567,7 +570,7 @@ fn find_extensible_array(
     let index = memo_slot(&mut blocks.ea_index, || {
         let n = geo.idx_blk_elmts() as usize;
         let len = geo.index_block_size(sa, info.raw_elmt_size);
-        let buf = handle.read_at(info.idx_blk_addr, len as u64)?;
+        let buf = handle.read_at(info.idx_blk_addr, len)?;
         Ok(if info.filtered {
             let b = ea::FilteredIndexBlock::decode(
                 &buf,
@@ -639,26 +642,26 @@ fn find_extensible_array(
                 return Ok(None);
             }
             let page_init_total = if loc.paged {
-                ndblks_in_sblk * geo.dblk_page_init_size(loc.sblk_idx)
+                ndblks_in_sblk as u64 * geo.dblk_page_init_size(loc.sblk_idx)
             } else {
                 0
             };
             let sb = memo(&mut blocks.ea_super, sblk_addr, || {
-                let len = 4
+                let len = (4
                     + 1
                     + 1
                     + sa
                     + ExtensibleArrayDataBlock::block_offset_size(max_nelmts_bits)
+                    + 4) as u64
                     + page_init_total
-                    + ndblks_in_sblk * sa
-                    + 4;
+                    + ndblks_in_sblk as u64 * sa as u64;
                 read_block(handle, sblk_addr, len, |b| {
                     ExtensibleArraySuperBlock::decode(
                         b,
                         &ctx,
                         max_nelmts_bits,
                         ndblks_in_sblk,
-                        page_init_total,
+                        crate::format::bytes::to_usize(page_init_total)?,
                     )
                 })
             })?;
@@ -681,7 +684,7 @@ fn find_extensible_array(
             read_block(
                 handle,
                 dblk_addr,
-                prefix + n * info.raw_elmt_size,
+                prefix + loc.dblk_nelmts * info.raw_elmt_size as u64,
                 |b| -> FormatResult<Vec<ChunkRecord>> {
                     Ok(if info.filtered {
                         filtered_records(
@@ -723,8 +726,8 @@ fn find_extensible_array(
     }
     let page_size = geo.dblk_page_size(info.raw_elmt_size);
     let page_addr = dblk_addr
-        .saturating_add(prefix as u64)
-        .saturating_add(page.saturating_mul(page_size as u64));
+        .saturating_add(prefix)
+        .saturating_add(page.saturating_mul(page_size));
     let n = page_nelmts as usize;
     let records = memo(&mut blocks.records, (page_addr, n), || {
         read_block(
@@ -780,7 +783,7 @@ fn find_btree_v2(
     let ctx = view.ctx;
     let rank = coords.len();
     let info = memo_slot(&mut blocks.bt2_header, || {
-        let hdr = read_block(handle, view.addr, Bt2Header::disk_size(&ctx), |b| {
+        let hdr = read_block(handle, view.addr, Bt2Header::disk_size(&ctx) as u64, |b| {
             Bt2Header::decode(b, &ctx)
         })?;
         let filtered = hdr.record_type != BT2_TYPE_CHUNK_UNFILT;
@@ -804,7 +807,7 @@ fn find_btree_v2(
     let (mut addr, mut nrec, mut depth) = (hdr.root_node_addr, hdr.num_records_in_root, hdr.depth);
     loop {
         let node = memo(&mut blocks.bt2_nodes, (addr, nrec, depth), || {
-            read_block(handle, addr, hdr.node_size as usize, |b| {
+            read_block(handle, addr, u64::from(hdr.node_size), |b| {
                 let (record_data, children) = if depth == 0 {
                     (
                         Bt2LeafNode::decode(b, nrec, hdr.record_size)?.record_data,
@@ -950,7 +953,7 @@ fn find_btree_v1(
             return Ok(None);
         }
         let node = memo(&mut blocks.v1_nodes, addr, || {
-            let len = view.btree.chunk_btree_node_size(sa, rank);
+            let len = view.btree.chunk_btree_node_size(sa, rank) as u64;
             read_block(handle, addr, len, |b| {
                 let node = ChunkBTreeV1Node::decode(b, sa, rank, view.btree.chunk_max_entries())?;
                 let n = node.children.len();

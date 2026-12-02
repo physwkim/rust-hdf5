@@ -1752,7 +1752,7 @@ struct EaCodec {
     chunk_bytes: u64,
 }
 
-fn ea_alloc_refused(what: &str, len: usize) -> crate::io::IoError {
+fn ea_alloc_refused(what: &str, len: u64) -> crate::io::IoError {
     crate::io::IoError::InvalidState(format!(
         "cannot allocate an extensible array {what} of {len} bytes"
     ))
@@ -1818,17 +1818,25 @@ impl EaCodec {
 
     /// Where entry 0 of a `nelmts`-entry `block` starts, and the block's
     /// whole length, checksum included.
-    fn extent(&self, block: EaEntryBlock, nelmts: usize, sizeof_addr: u8) -> (usize, usize) {
-        let entries = nelmts * self.raw_elmt_size(sizeof_addr);
-        match block {
+    fn extent(
+        &self,
+        block: EaEntryBlock,
+        nelmts: usize,
+        sizeof_addr: u8,
+    ) -> crate::format::FormatResult<(usize, u64)> {
+        let entries = nelmts as u64 * self.raw_elmt_size(sizeof_addr) as u64;
+        Ok(match block {
             // The prefix size counts a checksum, which an unpaged block
             // keeps after its entries.
             EaEntryBlock::Dblk { .. } => {
                 let header = self.geo.dblk_prefix_size(sizeof_addr, self.max_nelmts_bits) - 4;
-                (header, header + entries + 4)
+                (
+                    crate::format::bytes::to_usize(header)?,
+                    header + entries + 4,
+                )
             }
             EaEntryBlock::Page => (0, entries + 4),
-        }
+        })
     }
 }
 
@@ -4139,7 +4147,7 @@ fn rebuild_dataset(
                                     ) as usize;
                                     let iblk_buf = handle.read_at(
                                         ea_iblk_addr,
-                                        geo.index_block_size(ctx.sizeof_addr as usize, raw) as u64,
+                                        geo.index_block_size(ctx.sizeof_addr as usize, raw),
                                     )?;
                                     FilteredIndexBlock::decode(
                                         &iblk_buf,
@@ -4161,10 +4169,8 @@ fn rebuild_dataset(
                             } else {
                                 let eib = if ea_iblk_addr != UNDEF_ADDR {
                                     let sa = ctx.sizeof_addr as usize;
-                                    let iblk_buf = handle.read_at(
-                                        ea_iblk_addr,
-                                        geo.index_block_size(sa, sa) as u64,
-                                    )?;
+                                    let iblk_buf = handle
+                                        .read_at(ea_iblk_addr, geo.index_block_size(sa, sa))?;
                                     ExtensibleArrayIndexBlock::decode(
                                         &iblk_buf,
                                         ctx,
@@ -9116,8 +9122,7 @@ impl Hdf5Writer {
             };
             let k = EaCodec::new(&c, m.datatype.element_size() as u64)?;
             let (sa, bits) = (self.ctx.sizeof_addr, k.max_nelmts_bits);
-            let dblk_size =
-                |u: usize| -> u64 { k.geo.dblk_size(u, sa, bits, k.raw_elmt_size(sa)) as u64 };
+            let dblk_size = |u: usize| -> u64 { k.geo.dblk_size(u, sa, bits, k.raw_elmt_size(sa)) };
             let iblk_size = match &c.filt_iblk {
                 Some(f) => f.encode(&self.ctx, k.chunk_size_len).len() as u64,
                 None => c.ea_iblk.encoded_size(&self.ctx) as u64,
@@ -9162,7 +9167,7 @@ impl Hdf5Writer {
                 }
                 self.allocator.free(
                     sa_addr,
-                    k.geo.sblk_size(u, sa, bits) as u64,
+                    k.geo.sblk_size(u, sa, bits),
                     FreeSpaceClass::Metadata,
                 );
             }
@@ -13676,15 +13681,13 @@ impl Hdf5Writer {
                                 k.header_addr,
                                 sblk_block_offset,
                                 s.ndblks as usize,
-                                k.geo.sblk_page_init_len(u),
+                                crate::format::bytes::to_usize(k.geo.sblk_page_init_len(u))?,
                             )
                             .ok_or_else(|| ea_alloc_refused("super block", len))?;
-                            let addr = self
-                                .allocator
-                                .allocate(len as u64, FreeSpaceClass::Metadata);
+                            let addr = self.allocator.allocate(len, FreeSpaceClass::Metadata);
                             c.iblk_addrs_mut().1[sblk_off] = addr;
                             c.ea_header.num_sblks_created += 1;
-                            c.ea_header.size_sblks_created += len as u64;
+                            c.ea_header.size_sblks_created += len;
                             HeldSblk {
                                 addr,
                                 sb,
@@ -13724,8 +13727,7 @@ impl Hdf5Writer {
                     let addr = dblk_addr
                         + k.geo
                             .dblk_prefix_size(self.ctx.sizeof_addr, k.max_nelmts_bits)
-                            as u64
-                        + page * page_size as u64;
+                        + page * page_size;
                     if held.sb.page_init[byte] & mask == 0 {
                         if !extend {
                             return Ok(EaSlot::Absent {
@@ -13771,7 +13773,7 @@ impl Hdf5Writer {
             self.ctx.sizeof_addr,
             k.max_nelmts_bits,
             k.raw_elmt_size(self.ctx.sizeof_addr),
-        ) as u64;
+        );
         let nelmts = if k.geo.is_sblk_paged(u) {
             0
         } else {
@@ -13796,11 +13798,11 @@ impl Hdf5Writer {
         let len = k.geo.sblk_size(u, self.ctx.sizeof_addr, k.max_nelmts_bits);
         self.handle.load_metadata(|| {
             Ok(ExtensibleArraySuperBlock::decode(
-                &self.handle.read_at(addr, len as u64)?,
+                &self.handle.read_at(addr, len)?,
                 &self.ctx,
                 k.max_nelmts_bits,
                 k.geo.sblk()[u].ndblks as usize,
-                k.geo.sblk_page_init_len(u),
+                crate::format::bytes::to_usize(k.geo.sblk_page_init_len(u))?,
             )?)
         })
     }
@@ -13816,14 +13818,14 @@ impl Hdf5Writer {
         nelmts: usize,
     ) -> IoResult<Vec<FilteredChunkEntry>> {
         let sa = self.ctx.sizeof_addr;
-        let (_, len) = k.extent(block, nelmts, sa);
+        let (_, len) = k.extent(block, nelmts, sa)?;
         if let Some(img) = &c.ea_cache.block {
-            if img.addr == addr && img.bytes.len() == len {
+            if img.addr == addr && img.bytes.len() as u64 == len {
                 return Ok((0..nelmts).map(|i| img.entry(k, i, sa)).collect());
             }
         }
         self.handle.load_metadata(|| {
-            self.decode_ea_entries(k, &self.handle.read_at(addr, len as u64)?, block, nelmts)
+            self.decode_ea_entries(k, &self.handle.read_at(addr, len)?, block, nelmts)
         })
     }
 
@@ -13886,7 +13888,7 @@ impl Hdf5Writer {
         entries: &[FilteredChunkEntry],
     ) -> IoResult<()> {
         let enc = self.encode_ea_entries(k, block, entries);
-        let (entries_at, _) = k.extent(block, entries.len(), self.ctx.sizeof_addr);
+        let (entries_at, _) = k.extent(block, entries.len(), self.ctx.sizeof_addr)?;
         // Before the write, which may be over the held block itself.
         self.flush_ea_block(c)?;
         self.handle.write_at(addr, &enc)?;
@@ -13909,17 +13911,18 @@ impl Hdf5Writer {
         nelmts: usize,
     ) -> IoResult<(usize, Vec<u8>)> {
         let sa = self.ctx.sizeof_addr;
-        let (entries_at, len) = k.extent(block, nelmts, sa);
+        let (entries_at, len) = k.extent(block, nelmts, sa)?;
+        let size = crate::format::bytes::to_usize(len)?;
         let mut bytes = Vec::new();
         bytes
-            .try_reserve_exact(len)
+            .try_reserve_exact(size)
             .map_err(|_| ea_alloc_refused("data block", len))?;
         bytes.extend_from_slice(&self.encode_ea_entries(k, block, &[])[..entries_at]);
         let undef = k.encode_entry(&FilteredChunkEntry::undef(), sa);
         for _ in 0..nelmts {
             bytes.extend_from_slice(&undef);
         }
-        bytes.resize(len, 0);
+        bytes.resize(size, 0);
         Ok((entries_at, bytes))
     }
 
@@ -14013,7 +14016,7 @@ impl Hdf5Writer {
         if let Some(h) = c.ea_cache.sblk.as_mut().filter(|h| h.dirty) {
             let bits = c.ea_header.max_nelmts_bits;
             let image = h.sb.try_encode(&self.ctx, bits).ok_or_else(|| {
-                ea_alloc_refused("super block", h.sb.encoded_size(&self.ctx, bits))
+                ea_alloc_refused("super block", h.sb.encoded_size(&self.ctx, bits) as u64)
             })?;
             self.handle.write_at(h.addr, &image)?;
             h.dirty = false;
@@ -14031,16 +14034,16 @@ impl Hdf5Writer {
         block: EaEntryBlock,
         nelmts: usize,
     ) -> IoResult<&'c mut EaImage> {
-        let (entries_at, len) = k.extent(block, nelmts, self.ctx.sizeof_addr);
+        let (entries_at, len) = k.extent(block, nelmts, self.ctx.sizeof_addr)?;
         let held = c
             .ea_cache
             .block
             .as_ref()
-            .is_some_and(|i| i.addr == addr && i.bytes.len() == len);
+            .is_some_and(|i| i.addr == addr && i.bytes.len() as u64 == len);
         if !held {
             self.flush_ea_block(c)?;
             let bytes = self.handle.load_metadata(|| {
-                let bytes = self.handle.read_at(addr, len as u64)?;
+                let bytes = self.handle.read_at(addr, len)?;
                 self.decode_ea_entries(k, &bytes, block, nelmts)?;
                 Ok::<_, crate::io::IoError>(bytes)
             })?;
@@ -14282,7 +14285,9 @@ impl Hdf5Writer {
                 "chunk shape has a zero-length dimension".into(),
             ));
         }
-        let chunk_bytes = geo.chunk_bytes() as usize;
+        let chunk_bytes = crate::format::bytes::to_usize(geo.chunk_bytes()).map_err(|_| {
+            crate::io::IoError::InvalidState("chunk too big to fit in size_t".into())
+        })?;
 
         // Grid range the selection touches, inclusive on both ends.
         let first: Vec<u64> = (0..ndims).map(|d| starts[d] / geo.chunk_dims[d]).collect();
@@ -18862,7 +18867,9 @@ impl Hdf5Writer {
         }
         // Whole-chunk read-modify-write per straddler: an unfiltered chunk
         // rewrites in place, a filtered one re-places through `place_chunk`.
-        let chunk_bytes = geo.chunk_bytes() as usize;
+        let chunk_bytes = crate::format::bytes::to_usize(geo.chunk_bytes()).map_err(|_| {
+            crate::io::IoError::InvalidState("chunk too big to fit in size_t".into())
+        })?;
         for coords in straddlers {
             let Some(mut data) = self.read_chunk_at_coords(index, &coords)? else {
                 continue;
@@ -22885,10 +22892,10 @@ mod tests {
             fn read_block(
                 &mut self,
                 offset: u64,
-                len: usize,
+                len: u64,
             ) -> crate::format::FormatResult<Vec<u8>> {
                 let start = (offset as usize).min(self.0.len());
-                let end = (start + len).min(self.0.len());
+                let end = (start + len as usize).min(self.0.len());
                 Ok(self.0[start..end].to_vec())
             }
         }
@@ -23328,7 +23335,7 @@ mod tests {
                     let len = k
                         .geo
                         .sblk_size(u, writer.ctx.sizeof_addr, k.max_nelmts_bits);
-                    (sblks[off], len)
+                    (sblks[off], len as usize)
                 });
                 ((img.addr, img.bytes.len()), img.entries_at == 0, sblk)
             };

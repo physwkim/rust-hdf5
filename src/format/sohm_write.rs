@@ -425,7 +425,7 @@ mod tests {
     }
 
     impl BlockReader for MemFile {
-        fn read_block(&mut self, offset: u64, len: usize) -> FormatResult<Vec<u8>> {
+        fn read_block(&mut self, offset: u64, len: u64) -> FormatResult<Vec<u8>> {
             let start = offset as usize;
             if start > self.bytes.len() {
                 return Err(FormatError::BufferTooShort {
@@ -433,7 +433,7 @@ mod tests {
                     available: self.bytes.len(),
                 });
             }
-            let end = (start + len).min(self.bytes.len());
+            let end = (start + len as usize).min(self.bytes.len());
             Ok(self.bytes[start..end].to_vec())
         }
     }
@@ -482,7 +482,10 @@ mod tests {
         let size = record_size(&ctx());
         let raw = if header.index_type == SOHM_INDEX_LIST {
             let buf = file
-                .read_block(header.index_addr, 4 + size * header.num_messages as usize)
+                .read_block(
+                    header.index_addr,
+                    4 + size as u64 * header.num_messages as u64,
+                )
                 .unwrap();
             assert_eq!(&buf[..4], b"SMLI");
             buf[4..].to_vec()
@@ -547,7 +550,10 @@ mod tests {
 
         let table = SohmMasterTable::decode(
             &file
-                .read_block(built.table_addr, SohmMasterTable::encoded_size(&ctx(), 1))
+                .read_block(
+                    built.table_addr,
+                    SohmMasterTable::encoded_size(&ctx(), 1) as u64,
+                )
                 .unwrap(),
             &ctx(),
             1,
@@ -596,7 +602,10 @@ mod tests {
         }]);
         let table = SohmMasterTable::decode(
             &file
-                .read_block(built.table_addr, SohmMasterTable::encoded_size(&ctx(), 1))
+                .read_block(
+                    built.table_addr,
+                    SohmMasterTable::encoded_size(&ctx(), 1) as u64,
+                )
                 .unwrap(),
             &ctx(),
             1,
@@ -641,7 +650,10 @@ mod tests {
         }]);
         let table = SohmMasterTable::decode(
             &file
-                .read_block(built.table_addr, SohmMasterTable::encoded_size(&ctx(), 1))
+                .read_block(
+                    built.table_addr,
+                    SohmMasterTable::encoded_size(&ctx(), 1) as u64,
+                )
                 .unwrap(),
             &ctx(),
             1,
@@ -686,7 +698,10 @@ mod tests {
         ]);
         let table = SohmMasterTable::decode(
             &file
-                .read_block(built.table_addr, SohmMasterTable::encoded_size(&ctx(), 2))
+                .read_block(
+                    built.table_addr,
+                    SohmMasterTable::encoded_size(&ctx(), 2) as u64,
+                )
                 .unwrap(),
             &ctx(),
             2,
@@ -714,7 +729,10 @@ mod tests {
         }]);
         let table = SohmMasterTable::decode(
             &file
-                .read_block(built.table_addr, SohmMasterTable::encoded_size(&ctx(), 1))
+                .read_block(
+                    built.table_addr,
+                    SohmMasterTable::encoded_size(&ctx(), 1) as u64,
+                )
                 .unwrap(),
             &ctx(),
             1,

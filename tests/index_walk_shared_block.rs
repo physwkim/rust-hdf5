@@ -97,9 +97,9 @@ fn share_bt2_child(bytes: &mut [u8], record_type: u8) {
 struct Bytes<'a>(&'a [u8]);
 
 impl BlockReader for Bytes<'_> {
-    fn read_block(&mut self, offset: u64, len: usize) -> FormatResult<Vec<u8>> {
+    fn read_block(&mut self, offset: u64, len: u64) -> FormatResult<Vec<u8>> {
         let at = (offset as usize).min(self.0.len());
-        Ok(self.0[at..(at + len).min(self.0.len())].to_vec())
+        Ok(self.0[at..(at + len as usize).min(self.0.len())].to_vec())
     }
 }
 

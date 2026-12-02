@@ -80,7 +80,7 @@ pub fn read_dense_links<R: BlockReader>(
     let heap = FractalHeapHeader::read(linfo.fractal_heap_address, ctx, reader)?;
     let blocks = collect_managed_blocks(&heap, ctx, reader)?;
 
-    let bt2_buf = reader.read_block(linfo.name_btree_address, Bt2Header::disk_size(ctx))?;
+    let bt2_buf = reader.read_block(linfo.name_btree_address, Bt2Header::disk_size(ctx) as u64)?;
     let bt2 = Bt2Header::decode(&bt2_buf, ctx)?;
     if bt2.record_type != BT2_TYPE_GRP_NAME {
         return Err(FormatError::InvalidData(format!(
@@ -289,7 +289,7 @@ mod tests {
     }
 
     impl BlockReader for MemFile {
-        fn read_block(&mut self, offset: u64, len: usize) -> FormatResult<Vec<u8>> {
+        fn read_block(&mut self, offset: u64, len: u64) -> FormatResult<Vec<u8>> {
             let start = offset as usize;
             if start > self.bytes.len() {
                 return Err(FormatError::BufferTooShort {
@@ -297,7 +297,7 @@ mod tests {
                     available: self.bytes.len(),
                 });
             }
-            let end = (start + len).min(self.bytes.len());
+            let end = (start + len as usize).min(self.bytes.len());
             Ok(self.bytes[start..end].to_vec())
         }
     }

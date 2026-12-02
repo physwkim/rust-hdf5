@@ -857,7 +857,7 @@ mod tests {
     }
 
     impl BlockReader for MemFile {
-        fn read_block(&mut self, offset: u64, len: usize) -> FormatResult<Vec<u8>> {
+        fn read_block(&mut self, offset: u64, len: u64) -> FormatResult<Vec<u8>> {
             let start = offset as usize;
             if start > self.bytes.len() {
                 return Err(FormatError::BufferTooShort {
@@ -865,7 +865,7 @@ mod tests {
                     available: self.bytes.len(),
                 });
             }
-            let end = (start + len).min(self.bytes.len());
+            let end = (start + len as usize).min(self.bytes.len());
             Ok(self.bytes[start..end].to_vec())
         }
     }

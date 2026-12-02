@@ -158,9 +158,9 @@ fn read_root_header(path: &PathBuf) -> ObjectHeader {
 struct Bytes<'a>(&'a [u8]);
 
 impl BlockReader for Bytes<'_> {
-    fn read_block(&mut self, offset: u64, len: usize) -> FormatResult<Vec<u8>> {
+    fn read_block(&mut self, offset: u64, len: u64) -> FormatResult<Vec<u8>> {
         let at = offset as usize;
-        let end = (at + len).min(self.0.len());
+        let end = (at + len as usize).min(self.0.len());
         Ok(self.0[at..end].to_vec())
     }
 }

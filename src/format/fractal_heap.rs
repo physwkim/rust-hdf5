@@ -724,7 +724,7 @@ fn walk_doubling_table<R: BlockReader>(
             .io_filters
             .as_ref()
             .map_or((size, 0), |f| (f.root_direct_size, f.root_filter_mask));
-        walker.read_direct_block(header.table_addr, to_usize(size)?, stored)?;
+        walker.read_direct_block(header.table_addr, size, stored)?;
     } else {
         walker.walk_indirect_block(header.table_addr, header.curr_root_rows as u32, 0)?;
     }
@@ -949,14 +949,8 @@ impl HugeObject {
         header: &FractalHeapHeader,
         reader: &mut R,
     ) -> FormatResult<Vec<u8>> {
-        let to_usize = |n: u64| {
-            usize::try_from(n).map_err(|_| {
-                FormatError::InvalidData("fractal heap huge object length overflows usize".into())
-            })
-        };
-        let length = to_usize(self.length)?;
-        let buf = reader.read_block(self.address, length)?;
-        need(&buf, 0, length)?;
+        let buf = reader.read_block(self.address, self.length)?;
+        need(&buf, 0, to_usize(self.length)?)?;
         let Some(filters) = &header.io_filters else {
             return Ok(buf);
         };
@@ -1007,7 +1001,7 @@ fn huge_object_records<R: BlockReader>(
             "fractal heap has a huge object ID but no huge-object B-tree".into(),
         ));
     }
-    let hdr_buf = reader.read_block(header.huge_bt2_addr, Bt2Header::disk_size(ctx))?;
+    let hdr_buf = reader.read_block(header.huge_bt2_addr, Bt2Header::disk_size(ctx) as u64)?;
     let bt2 = Bt2Header::decode(&hdr_buf, ctx)?;
     let records = collect_btree_v2_records(&bt2, ctx, reader)?;
 
@@ -1080,31 +1074,28 @@ impl<R: BlockReader> DoublingTableWalker<'_, R> {
         let ctx = self.ctx;
         let sa = ctx.sizeof_addr as usize;
         let width = header.table_width as usize;
-        let n_entries = nrows as usize * width;
 
         // Indirect-block size: prefix(sig+ver) + heap_addr + block_off
         //   + per-entry child addresses (+ filter info on direct rows if filtered)
         //   + checksum.
-        let dir_rows = nrows.min(header.max_direct_rows) as usize;
-        let dir_entries = dir_rows * width;
+        let dir_rows = nrows.min(header.max_direct_rows);
+        let dir_entries = u64::from(dir_rows) * u64::from(header.table_width);
         let filtered = header.io_filters.is_some();
         let per_dir_entry = if filtered {
             sa + ctx.sizeof_size as usize + 4
         } else {
             sa
         };
-        let indir_entries = n_entries - dir_entries;
-        let block_len = 4
-            + 1
-            + sa
-            + header.heap_off_size as usize
-            + dir_entries * per_dir_entry
-            + indir_entries * sa
-            + 4;
-        self.walk.extents.push((addr, block_len as u64));
+        let indir_entries = u64::from(nrows - dir_rows) * u64::from(header.table_width);
+        let block_len = (4 + 1 + sa + header.heap_off_size as usize + 4) as u64
+            + dir_entries * per_dir_entry as u64
+            + indir_entries * sa as u64;
+        self.walk.extents.push((addr, block_len));
 
         let buf = self.reader.read_block(addr, block_len)?;
+        let block_len = to_usize(block_len)?;
         need(&buf, 0, block_len)?;
+        let n_entries = to_usize(u64::from(nrows) * u64::from(header.table_width))?;
 
         if buf[0..4] != FHIB_SIGNATURE {
             return Err(FormatError::InvalidSignature);
@@ -1163,7 +1154,7 @@ impl<R: BlockReader> DoublingTableWalker<'_, R> {
                     .get(row)
                     .copied()
                     .unwrap_or(header.start_block_size);
-                self.read_direct_block(child_addr, to_usize(size)?, stored.unwrap_or((size, 0)))?;
+                self.read_direct_block(child_addr, size, stored.unwrap_or((size, 0)))?;
             } else {
                 // Indirect-block child. Its row count is derived from the row's
                 // block size (see H5HFhdr.c / H5HF__dtable_size_to_rows).
@@ -1198,7 +1189,7 @@ impl<R: BlockReader> DoublingTableWalker<'_, R> {
     fn read_direct_block(
         &mut self,
         addr: u64,
-        size: usize,
+        size: u64,
         (len, mask): (u64, u32),
     ) -> FormatResult<()> {
         if addr == UNDEF_ADDR || size == 0 {
@@ -1216,12 +1207,11 @@ impl<R: BlockReader> DoublingTableWalker<'_, R> {
         let ctx = self.ctx;
         let sa = ctx.sizeof_addr as usize;
         self.walk.extents.push((addr, len));
-        let len = usize::try_from(len)
-            .map_err(|_| FormatError::InvalidData("direct block length overflows usize".into()))?;
         let buf = match &header.io_filters {
             Some(filters) => {
                 let raw = self.reader.read_block(addr, len)?;
-                need(&raw, 0, len)?;
+                need(&raw, 0, to_usize(len)?)?;
+                let size = to_usize(size)?;
                 let image = filters.reverse(&raw, mask, size)?;
                 if image.len() != size {
                     return Err(FormatError::InvalidData(format!(

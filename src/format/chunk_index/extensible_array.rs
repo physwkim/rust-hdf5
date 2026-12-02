@@ -965,13 +965,10 @@ pub struct EaGeometry {
 impl EaGeometry {
     /// On-disk length of the index block (`H5EA_IBLOCK_SIZE`), whose
     /// elements are `raw_elmt_size` bytes each.
-    pub(crate) fn index_block_size(&self, sizeof_addr: usize, raw_elmt_size: usize) -> usize {
-        4 + 1
-            + 1
-            + sizeof_addr
-            + self.idx_blk_elmts as usize * raw_elmt_size
-            + (self.ndblk_addrs + self.nsblk_addrs) * sizeof_addr
-            + 4
+    pub(crate) fn index_block_size(&self, sizeof_addr: usize, raw_elmt_size: usize) -> u64 {
+        (4 + 1 + 1 + sizeof_addr + 4) as u64
+            + self.idx_blk_elmts * raw_elmt_size as u64
+            + (self.ndblk_addrs + self.nsblk_addrs) as u64 * sizeof_addr as u64
     }
 
     /// Derive the geometry from the EA creation parameters.
@@ -1107,38 +1104,36 @@ impl EaGeometry {
     }
 
     /// Size of the page-init bitmap for one data block of super block `u`.
-    pub fn dblk_page_init_size(&self, u: usize) -> usize {
-        (self.npages(u) as usize).div_ceil(8)
+    pub fn dblk_page_init_size(&self, u: usize) -> u64 {
+        self.npages(u).div_ceil(8)
     }
 
     /// On-disk size of one data block page (`H5EA_DBLK_PAGE_SIZE`).
-    pub fn dblk_page_size(&self, raw_elmt_size: usize) -> usize {
-        self.dblk_page_nelmts as usize * raw_elmt_size + 4
+    pub fn dblk_page_size(&self, raw_elmt_size: usize) -> u64 {
+        self.dblk_page_nelmts
+            .saturating_mul(raw_elmt_size as u64)
+            .saturating_add(4)
     }
 
     /// On-disk size of a data block prefix (`H5EA_DBLOCK_PREFIX_SIZE`):
     /// magic + version + class + header addr + block offset + checksum.
-    pub fn dblk_prefix_size(&self, sizeof_addr: u8, max_nelmts_bits: u8) -> usize {
+    pub fn dblk_prefix_size(&self, sizeof_addr: u8, max_nelmts_bits: u8) -> u64 {
         let arr_off = ExtensibleArrayDataBlock::block_offset_size(max_nelmts_bits);
-        4 + 1 + 1 + sizeof_addr as usize + arr_off + 4
+        (4 + 1 + 1 + sizeof_addr as usize + arr_off + 4) as u64
     }
 
     /// Size of super block `u`'s page-init bitmaps, all its data blocks'
     /// together; 0 when they are not paged.
-    pub fn sblk_page_init_len(&self, u: usize) -> usize {
-        self.sblk[u].ndblks as usize * self.dblk_page_init_size(u)
+    pub fn sblk_page_init_len(&self, u: usize) -> u64 {
+        self.sblk[u].ndblks * self.dblk_page_init_size(u)
     }
 
     /// On-disk size of super block `u` (`H5EA_SBLOCK_SIZE`).
-    pub fn sblk_size(&self, u: usize, sizeof_addr: u8, max_nelmts_bits: u8) -> usize {
+    pub fn sblk_size(&self, u: usize, sizeof_addr: u8, max_nelmts_bits: u8) -> u64 {
         let arr_off = ExtensibleArrayDataBlock::block_offset_size(max_nelmts_bits);
-        4 + 1
-            + 1
-            + sizeof_addr as usize
-            + arr_off
+        (4 + 1 + 1 + sizeof_addr as usize + arr_off + 4) as u64
             + self.sblk_page_init_len(u)
-            + self.sblk[u].ndblks as usize * sizeof_addr as usize
-            + 4
+            + self.sblk[u].ndblks * u64::from(sizeof_addr)
     }
 
     /// On-disk size of one data block of super block `u` (`H5EA_DBLOCK_SIZE`):
@@ -1150,10 +1145,10 @@ impl EaGeometry {
         sizeof_addr: u8,
         max_nelmts_bits: u8,
         raw_elmt_size: usize,
-    ) -> usize {
+    ) -> u64 {
         self.dblk_prefix_size(sizeof_addr, max_nelmts_bits)
-            + self.sblk[u].dblk_nelmts as usize * raw_elmt_size
-            + self.npages(u) as usize * 4
+            + self.sblk[u].dblk_nelmts * raw_elmt_size as u64
+            + self.npages(u) * 4
     }
 
     /// Locate chunk `idx` within the array.

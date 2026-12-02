@@ -773,7 +773,7 @@ impl<R: BlockReader> Bt2Collector<'_, R> {
     fn collect(&mut self, addr: u64, depth: u16, nrec: u16) -> FormatResult<()> {
         self.walked.enter(addr, "v2 B-tree node")?;
         self.out.node_addrs.push(addr);
-        let buf = self.reader.read_block(addr, self.node_size as usize)?;
+        let buf = self.reader.read_block(addr, u64::from(self.node_size))?;
         if depth == 0 {
             let leaf = Bt2LeafNode::decode(&buf, nrec, self.record_size)?;
             self.out.records.extend_from_slice(&leaf.record_data);
@@ -820,7 +820,7 @@ pub fn collect_btree_v2_extents<R: BlockReader>(
     ctx: &FormatContext,
     reader: &mut R,
 ) -> FormatResult<Vec<(u64, u64)>> {
-    let buf = reader.read_block(header_addr, Bt2Header::disk_size(ctx))?;
+    let buf = reader.read_block(header_addr, Bt2Header::disk_size(ctx) as u64)?;
     let header = Bt2Header::decode(&buf, ctx)?;
     let walk = walk_btree_v2(&header, ctx, reader)?;
     let mut extents = Vec::with_capacity(walk.node_addrs.len() + 1);
@@ -2020,9 +2020,9 @@ mod tests {
     }
 
     impl BlockReader for NodePool {
-        fn read_block(&mut self, offset: u64, len: usize) -> FormatResult<Vec<u8>> {
+        fn read_block(&mut self, offset: u64, len: u64) -> FormatResult<Vec<u8>> {
             let start = (offset - self.base) as usize;
-            let end = (start + len).min(self.image.len());
+            let end = (start + len as usize).min(self.image.len());
             Ok(self.image[start..end].to_vec())
         }
     }

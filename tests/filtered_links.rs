@@ -100,9 +100,9 @@ fn add_item_040(path: &Path) {
 struct Bytes<'a>(&'a [u8]);
 
 impl BlockReader for Bytes<'_> {
-    fn read_block(&mut self, offset: u64, len: usize) -> FormatResult<Vec<u8>> {
+    fn read_block(&mut self, offset: u64, len: u64) -> FormatResult<Vec<u8>> {
         let start = (offset as usize).min(self.0.len());
-        Ok(self.0[start..(start + len).min(self.0.len())].to_vec())
+        Ok(self.0[start..(start + len as usize).min(self.0.len())].to_vec())
     }
 }
 

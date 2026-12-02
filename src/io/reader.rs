@@ -8317,9 +8317,9 @@ pub(crate) fn collect_object_attributes(
 }
 
 impl BlockReader for HandleBlockReader<'_> {
-    fn read_block(&mut self, offset: u64, len: usize) -> crate::format::FormatResult<Vec<u8>> {
+    fn read_block(&mut self, offset: u64, len: u64) -> crate::format::FormatResult<Vec<u8>> {
         self.handle
-            .read_at(offset, len as u64)
+            .read_at(offset, len)
             .map_err(|e| metadata_block_read_failed(offset, e))
     }
 
