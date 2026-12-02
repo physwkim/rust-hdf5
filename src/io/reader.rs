@@ -317,11 +317,11 @@ pub struct DatasetReadInfo {
     /// message it is LATE when the old message is there and the layout's
     /// default when it is not.
     pub alloc_time: u8,
-    /// External raw-data segments (H5O_EFL_ID). Non-empty only when this
-    /// dataset's storage is an External Data Files list instead of a
-    /// normal contiguous block — `layout` still reports `Contiguous` with
-    /// an undefined address in that case (H5Dlayout.c overrides the
-    /// layout's storage ops whenever this message is present).
+    /// External raw-data segments (H5O_EFL_ID). Non-empty, they hold the
+    /// dataset's raw data whatever class `layout` names: `H5D__layout_oh_read`
+    /// sends the dataset's I/O through the list whenever the message is
+    /// present (H5Dlayout.c:455-468), so every read checks them before the
+    /// layout.
     pub external_files: Vec<ExternalFileSegment>,
     /// Virtual dataset source/virtual mappings (H5D_VIRTUAL), resolved from
     /// the global heap object `layout`'s `Virtual` variant points at.
@@ -2387,9 +2387,8 @@ where
 /// and libhdf5 refuses the read.
 fn read_unallocated(info: &DatasetReadInfo, out: &mut [u8]) -> IoResult<bool> {
     let allocated = match &info.layout {
-        DataLayoutMessage::Contiguous { address, .. } => {
-            *address != UNDEF_ADDR || !info.external_files.is_empty()
-        }
+        _ if !info.external_files.is_empty() => true,
+        DataLayoutMessage::Contiguous { address, .. } => *address != UNDEF_ADDR,
         DataLayoutMessage::ChunkedV3 { b_tree_address, .. } => *b_tree_address != UNDEF_ADDR,
         DataLayoutMessage::ChunkedV4 { index_address, .. } => *index_address != UNDEF_ADDR,
         DataLayoutMessage::Compact { .. } | DataLayoutMessage::Virtual { .. } => true,
@@ -4597,24 +4596,19 @@ impl Hdf5Reader {
         };
 
         // libhdf5 checks a layout against its sibling dataspace and datatype
-        // as the dataset opens (`H5O__layout_decode` for the chunk rank,
-        // `H5D__compact_init` for the compact size, `H5D__contig_check` or
-        // `H5D__efl_init` for the storage the extent fills); the messages
-        // decode side by side here, so this is where those checks land.
+        // as the dataset opens; the messages decode side by side here, so
+        // this is where those checks land.
         if let (Some(ds), Some(dt), Some(dl)) = (&dataspace, &datatype, &layout) {
-            if let Err(e) = dl.check_against_dataset(ds, dt, ctx) {
-                block(format!(
-                    "its layout doesn't fit its dataspace and datatype: {e}"
-                ));
-            }
             let fits = match handle.end_of_allocation() {
                 Ok(eoa) => dl
-                    .check_storage(ds, dt, ctx, external_file_list.as_ref(), eoa)
+                    .check_at_open(ds, dt, ctx, external_file_list.as_ref(), eoa)
                     .map_err(|e| e.to_string()),
                 Err(e) => Err(e.to_string()),
             };
             if let Err(e) = fits {
-                block(format!("its storage doesn't hold its extent: {e}"));
+                block(format!(
+                    "its layout doesn't fit its dataspace and datatype: {e}"
+                ));
             }
         }
 
@@ -6114,11 +6108,7 @@ impl Hdf5Reader {
         let map = owner.handle.map_snapshot();
         let len = Self::raw_size_of(info, &info.dataspace.dims);
         let storage = match &info.layout {
-            // An external file list overrides contiguous storage: the layout
-            // still says `Contiguous`, but the bytes are in other files
-            // (H5Dlayout.c swaps the storage ops out whenever the message is
-            // present), so nothing in this map holds them.
-            DataLayoutMessage::Contiguous { .. } if !info.external_files.is_empty() => {
+            _ if !info.external_files.is_empty() => {
                 ViewStorage::Elsewhere("its raw data is in external data files")
             }
             DataLayoutMessage::Contiguous { address, .. } if *address == UNDEF_ADDR => {
@@ -6267,7 +6257,7 @@ impl Hdf5Reader {
         let external_files = &info.external_files;
 
         match layout {
-            DataLayoutMessage::Contiguous { .. } if !external_files.is_empty() => {
+            _ if !external_files.is_empty() => {
                 let prefix = self.extfile_prefix_of(view.access());
                 read_external_file_bytes(external_files, prefix.as_deref(), 0, out)?;
             }
@@ -7237,12 +7227,7 @@ impl Hdf5Reader {
             (view.dims(info).iter()).fold(1u64, |acc, &d| acc.saturating_mul(d));
 
         let raw = match &info.layout {
-            DataLayoutMessage::Contiguous { size, .. } if !external_files.is_empty() => {
-                let prefix = self.extfile_prefix_of(view.access());
-                let mut buf = vec![0u8; *size as usize];
-                read_external_file_bytes(external_files, prefix.as_deref(), 0, &mut buf)?;
-                buf
-            }
+            _ if !external_files.is_empty() => self.read_dataset_raw_at(origin, pos, view)?,
             DataLayoutMessage::Contiguous { address, size } if *address != UNDEF_ADDR => {
                 self.handle.read_at(*address, *size as usize)?
             }
@@ -7437,7 +7422,7 @@ impl Hdf5Reader {
         }
 
         match &info.layout {
-            DataLayoutMessage::Contiguous { .. } if !external_files.is_empty() => {
+            _ if !external_files.is_empty() => {
                 // Same coalesced run geometry as the normal contiguous case
                 // below, but each run is read through the external file
                 // list instead of straight from this file (H5D__efl_read,

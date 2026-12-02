@@ -3493,25 +3493,17 @@ impl<'a> ReopenWalk<'a> {
                     }
                 };
                 // libhdf5 refuses a layout that disagrees with its sibling
-                // dataspace and datatype as the dataset opens
-                // (`H5O__layout_decode` for the chunk rank, `H5D__compact_init`
-                // for the compact size, `H5D__contig_check` or `H5D__efl_init`
-                // for the storage the extent fills); modelled anyway, the disagreement would be read at
-                // the wrong rank or past the stored bytes, so the dataset keeps
-                // its bytes, exactly as unreadable as the file already had it.
-                if let Err(e) = layout.check_against_dataset(&dataspace, &datatype, ctx) {
-                    return Ok(ObjectPlan::preserve(
-                        kind,
-                        format!("its layout doesn't fit its dataspace and datatype: {e}"),
-                    ));
-                }
+                // dataspace and datatype as the dataset opens; modelled
+                // anyway, the disagreement would be read at the wrong rank or
+                // past the stored bytes, so the dataset keeps its bytes,
+                // exactly as unreadable as the file already had it.
                 let eoa = handle.end_of_allocation()?;
                 let efl = external.as_ref().map(ExternalStorage::message);
-                if let Err(e) = layout.check_storage(&dataspace, &datatype, ctx, efl.as_ref(), eoa)
+                if let Err(e) = layout.check_at_open(&dataspace, &datatype, ctx, efl.as_ref(), eoa)
                 {
                     return Ok(ObjectPlan::preserve(
                         kind,
-                        format!("its storage doesn't hold its extent: {e}"),
+                        format!("its layout doesn't fit its dataspace and datatype: {e}"),
                     ));
                 }
                 let carried = match carried_messages(
@@ -7156,6 +7148,15 @@ impl Hdf5Writer {
                 .map(|addr| register_type(addr, &parts.datatype))
                 .transpose();
             let rebuilt = committed.and_then(|committed| {
+                if parts.external.is_some()
+                    && !matches!(parts.layout, DataLayoutMessage::Contiguous { .. })
+                {
+                    return Err(format!(
+                        "its external file list holds the data of a {} layout, and this \
+                         writer keeps external data only for contiguous storage",
+                        parts.layout.describe()
+                    ));
+                }
                 rebuild_dataset(
                     &handle,
                     &meta,

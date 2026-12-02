@@ -285,8 +285,8 @@ impl DataLayoutMessage {
     }
 
     /// The checks libhdf5 makes between a layout and the dataset's sibling
-    /// dataspace and datatype messages as the dataset opens, gathered in the
-    /// one place the three decode side by side:
+    /// dataspace and datatype messages as the dataset opens, when the
+    /// layout's own storage holds its data (no external file list):
     ///
     /// - A chunked layout's stored dimensionality is the chunk rank plus one
     ///   trailing element-size dimension, so it must be exactly one more
@@ -303,8 +303,7 @@ impl DataLayoutMessage {
     ///   H5Dcompact.c:255-269). Left to I/O, a short payload is read past
     ///   its end by any selection that reaches the missing elements.
     /// - A contiguous layout's extent must have a byte size that fits `u64`
-    ///   (`H5D__contig_check`, H5Dcontig.c:384-394; `H5D__efl_init`,
-    ///   H5Defl.c:198-208, when an external file list holds the bytes).
+    ///   (`H5D__contig_check`, H5Dcontig.c:384-394).
     ///
     /// Virtual layouts have none and always pass.
     pub fn check_against_dataset(
@@ -313,17 +312,10 @@ impl DataLayoutMessage {
         datatype: &crate::format::messages::datatype::DatatypeMessage,
         ctx: &FormatContext,
     ) -> FormatResult<()> {
+        self.check_chunk_rank(dataspace)?;
         match self {
             Self::ChunkedV3 { chunk_dims, .. } | Self::ChunkedV4 { chunk_dims, .. } => {
                 let rank = dataspace.dims.len();
-                if chunk_dims.len() != rank + 1 {
-                    return Err(FormatError::InvalidData(format!(
-                        "chunk dimensionality {} over a rank-{rank} dataspace; the chunk rank \
-                         plus the element-size dimension must be {}",
-                        chunk_dims.len(),
-                        rank + 1
-                    )));
-                }
                 let dt_size = datatype.element_size_ctx(ctx) as u64;
                 if chunk_dims[rank] != dt_size {
                     return Err(FormatError::InvalidData(format!(
@@ -364,14 +356,37 @@ impl DataLayoutMessage {
         }
     }
 
-    /// Refuse storage that cannot hold the extent, as the layout `init`
-    /// libhdf5 picks as the dataset opens does. With an external file list
-    /// that is `H5D__efl_init` whatever the layout class (H5Dlayout.c:455-468),
-    /// bounding the extent by the list's total (H5Defl.c:198-215); without
-    /// one, `H5D__contig_check` refuses contiguous storage that wraps the
+    /// The chunk rank against the dataspace's, checked as the layout message
+    /// decodes whatever later holds the data.
+    fn check_chunk_rank(
+        &self,
+        dataspace: &crate::format::messages::dataspace::DataspaceMessage,
+    ) -> FormatResult<()> {
+        let (Self::ChunkedV3 { chunk_dims, .. } | Self::ChunkedV4 { chunk_dims, .. }) = self else {
+            return Ok(());
+        };
+        let rank = dataspace.dims.len();
+        if chunk_dims.len() != rank + 1 {
+            return Err(FormatError::InvalidData(format!(
+                "chunk dimensionality {} over a rank-{rank} dataspace; the chunk rank plus the \
+                 element-size dimension must be {}",
+                chunk_dims.len(),
+                rank + 1
+            )));
+        }
+        Ok(())
+    }
+
+    /// Every check libhdf5 makes on a dataset's layout as the dataset opens:
+    /// the chunk rank as the message decodes, then the layout `init` its
+    /// I/O goes through. With an external file list that is `H5D__efl_init`
+    /// whatever the layout class (H5Dlayout.c:455-468), bounding the extent
+    /// by the list's total (H5Defl.c:198-215), and none of the layout's own;
+    /// without one, [`check_against_dataset`](Self::check_against_dataset),
+    /// and `H5D__contig_check` refusing contiguous storage that wraps the
     /// address space or ends past `eoa`, the file's relative end of
     /// allocation (H5Dcontig.c:396-411).
-    pub(crate) fn check_storage(
+    pub(crate) fn check_at_open(
         &self,
         dataspace: &crate::format::messages::dataspace::DataspaceMessage,
         datatype: &crate::format::messages::datatype::DatatypeMessage,
@@ -380,6 +395,7 @@ impl DataLayoutMessage {
         eoa: u64,
     ) -> FormatResult<()> {
         if let Some(efl) = external {
+            self.check_chunk_rank(dataspace)?;
             let size = storage_size(dataspace, datatype, ctx)?;
             let total = efl.total_size()?;
             if total != UNLIMITED && size > total {
@@ -389,6 +405,7 @@ impl DataLayoutMessage {
             }
             return Ok(());
         }
+        self.check_against_dataset(dataspace, datatype, ctx)?;
         let Self::Contiguous { address, .. } = self else {
             return Ok(());
         };
@@ -1945,7 +1962,7 @@ mod tests {
         let d = DataspaceMessage::simple(&[100]);
         let at = DataLayoutMessage::contiguous(0x800, 400);
         let check = |l: &DataLayoutMessage, d: &DataspaceMessage, eoa| {
-            l.check_storage(d, &i32_t, &ctx, None, eoa)
+            l.check_at_open(d, &i32_t, &ctx, None, eoa)
         };
         let refused = |r: FormatResult<()>| matches!(r, Err(FormatError::InvalidData(ref s)) if s == "invalid dataset size, likely file corruption");
         assert!(check(&at, &d, 0x800 + 400).is_ok());
@@ -1988,7 +2005,7 @@ mod tests {
             }],
         };
         let check =
-            |l: &DataLayoutMessage, size| l.check_storage(&d, &i32_t, &ctx, Some(&list(size)), 0);
+            |l: &DataLayoutMessage, size| l.check_at_open(&d, &i32_t, &ctx, Some(&list(size)), 0);
         let unallocated = DataLayoutMessage::contiguous_unallocated(400);
         assert!(check(&unallocated, 400).is_ok());
         assert!(check(&unallocated, UNLIMITED).is_ok());
@@ -1998,5 +2015,44 @@ mod tests {
                 Err(FormatError::InvalidData(ref s)) if s == "dataspace size exceeds external storage size"
             ));
         }
+    }
+
+    /// An external file list replaces the layout's own `init`, so a compact
+    /// size or chunk element size the layout's storage could not hold
+    /// passes; the chunk rank is checked as the message decodes and still
+    /// fails.
+    #[test]
+    fn external_storage_replaces_the_layout_init() {
+        use crate::format::messages::dataspace::DataspaceMessage;
+        use crate::format::messages::datatype::DatatypeMessage;
+        use crate::format::messages::external_file_list::ExternalFileSlot;
+        let ctx = FormatContext::default_v3();
+        let i32_t = DatatypeMessage::i32_type();
+        let d = DataspaceMessage::simple(&[100]);
+        let efl = ExternalFileListMessage {
+            heap_addr: 0,
+            slots: vec![ExternalFileSlot {
+                name_offset: 8,
+                offset: 0,
+                size: 400,
+            }],
+        };
+        let short = DataLayoutMessage::compact(vec![0u8; 4]);
+        let wrong_elem = DataLayoutMessage::chunked_v3_btree_v1(vec![10, 8], UNDEF_ADDR);
+        let wrong_rank = DataLayoutMessage::chunked_v3_btree_v1(vec![10, 1, 4], UNDEF_ADDR);
+        for l in [&short, &wrong_elem, &wrong_rank] {
+            assert!(l.check_at_open(&d, &i32_t, &ctx, None, 0).is_err());
+        }
+        assert!(short.check_at_open(&d, &i32_t, &ctx, Some(&efl), 0).is_ok());
+        assert!(wrong_elem
+            .check_at_open(&d, &i32_t, &ctx, Some(&efl), 0)
+            .is_ok());
+        let err = wrong_rank
+            .check_at_open(&d, &i32_t, &ctx, Some(&efl), 0)
+            .unwrap_err();
+        assert!(
+            matches!(err, FormatError::InvalidData(ref s) if s.contains("chunk dimensionality 3")),
+            "{err}"
+        );
     }
 }
