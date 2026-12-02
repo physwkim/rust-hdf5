@@ -8394,6 +8394,16 @@ impl ObjectAttributes {
         self.incomplete.as_ref().map(|gap| gap.reason.as_str())
     }
 
+    /// The committed datatypes whose headers a lookup of `name` reads: those
+    /// of the attributes [`Self::lookup`] decodes.
+    pub(crate) fn lookup_named_types(&self, name: &str) -> Vec<u64> {
+        let (_, decoded) = self.lookup(name);
+        decoded
+            .into_iter()
+            .filter_map(AttributeEntry::named_type)
+            .collect()
+    }
+
     /// The attribute `name`, `None` when the set does not hold it, or the
     /// reason the lookup fails: a member it must decode on the way did not
     /// decode, as `H5Aopen_by_name` and `H5Aexists` fail there. With it, the

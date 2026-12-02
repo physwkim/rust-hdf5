@@ -13,7 +13,8 @@ makes libhdf5 load, and so write back at close.
                          split.
     "d_t"                int64[4] of type "t".
     "d_a"                int32[4] with attributes "w", int32, and "x" of
-                         type "t", in that order.
+                         type "t", in that order: creating an attribute
+                         decodes both, writing "w" in place only "w".
     "v"                  virtual int32[4] mapping all of "src".
     "/", "g"             attributes "r" and "y" of type "t".
   header_load_write_back_v{1,2}_libhdf5.h5 : each after h5py visited every
@@ -53,6 +54,11 @@ SESSIONS = {
     "attr_root": (lambda f: f.attrs["r"], ["t"]),
     "attrs_root": (lambda f: list(f.attrs), ["t"]),
     "attr_g": (lambda f: f["g"].attrs["y"], ["t"]),
+    "create_z_d_a": (lambda f: f["d_a"].attrs.create("z", 3, dtype="<i4"), ["t"]),
+    "create_z_root": (lambda f: f.attrs.create("z", 3, dtype="<i4"), ["t"]),
+    "create_z_g": (lambda f: f["g"].attrs.create("z", 3, dtype="<i4"), ["t"]),
+    "write_w_d_a": (lambda f: h5py.h5a.open(f["d_a"].id, b"w").write(np.array(9, dtype="<i4")),
+                    []),
     "open_v": (lambda f: f["v"], []),
     "read_v": (lambda f: f["v"][()], ["src"]),
 }

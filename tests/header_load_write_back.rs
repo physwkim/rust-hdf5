@@ -1,10 +1,11 @@
 //! A read-write session writes back what loading a header changed in it for
 //! every header the libhdf5 equivalent of its calls loads: an object a
 //! listing by kind classifies (H5Oint.c:1608 at eeba6ab8), the committed
-//! datatype of a dataset it opens or of an attribute it decodes
-//! (H5Oshared.c:170), the source a virtual dataset read opens
-//! (H5Dvirtual.c:1439); not one a listing of link names passes. Each patched header here has a null its load merges; the
-//! `_libhdf5` twin is the file after libhdf5 loaded every one of them.
+//! datatype of a dataset it opens or of an attribute it decodes, reading it
+//! or looking a name up to write it (H5Oshared.c:170, H5Aint.c:302), the
+//! source a virtual dataset read opens (H5Dvirtual.c:1439); not one a listing
+//! of link names passes. Each patched header here has a null its load merges;
+//! the `_libhdf5` twin is the file after libhdf5 loaded every one of them.
 
 use std::path::{Path, PathBuf};
 
@@ -32,7 +33,7 @@ const ALL: &[&str] = &["a", "src", "plain", "g/b", "t"];
 
 type Session = fn(&H5File);
 
-const SESSIONS: [(&str, Session, &[&str]); 15] = [
+const SESSIONS: [(&str, Session, &[&str]); 19] = [
     (
         "link names",
         |f| {
@@ -124,6 +125,45 @@ const SESSIONS: [(&str, Session, &[&str]); 15] = [
             f.root_group().group("g").unwrap().attr("y").unwrap();
         },
         &["t"],
+    ),
+    (
+        "d_a create z",
+        |f| {
+            let d = f.dataset("d_a").unwrap();
+            d.new_attr::<i32>()
+                .create("z")
+                .unwrap()
+                .write_numeric(&3)
+                .unwrap();
+        },
+        &["t"],
+    ),
+    (
+        "root create z",
+        |f| {
+            f.set_attr_numeric("z", &3i32).unwrap();
+        },
+        &["t"],
+    ),
+    (
+        "group g create z",
+        |f| {
+            let g = f.root_group().group("g").unwrap();
+            g.set_attr_numeric("z", &3i32).unwrap();
+        },
+        &["t"],
+    ),
+    (
+        "d_a write w",
+        |f| {
+            let d = f.dataset("d_a").unwrap();
+            d.new_attr::<i32>()
+                .create("w")
+                .unwrap()
+                .write_numeric(&9)
+                .unwrap();
+        },
+        &[],
     ),
     (
         "open v",

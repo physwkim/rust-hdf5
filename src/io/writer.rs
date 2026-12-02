@@ -14769,6 +14769,7 @@ impl Hdf5Writer {
         attr.datatype
             .check_writable(&self.ctx, self.encoding_libver())?;
         let scope = self.attr_scope(target)?;
+        self.record_attr_lookup(scope, &attr.name)?;
         let tracked = self.scope_attr_order(scope).is_tracked();
         // Whatever this name meant before, it means the incoming message now.
         self.forget_attribute_reference(scope, &attr.name);
@@ -15464,6 +15465,27 @@ impl Hdf5Writer {
         Ok(())
     }
 
+    /// Count as loaded the committed datatypes libhdf5 reads looking `name`
+    /// up on `scope` to create, write or remove it (`H5O__attr_exists`,
+    /// H5Aint.c:302 at eeba6ab8, decoding each attribute it passes with
+    /// `H5O__shared_read`, H5Oshared.c:170).
+    fn record_attr_lookup(&self, scope: AttrScope, name: &str) -> IoResult<()> {
+        // Most sets hold no committed type; this keeps a write on them from
+        // copying the whole set.
+        let holds_one = |attrs: &[AttributeEntry]| attrs.iter().any(|a| a.named_type().is_some());
+        let any_named = match scope {
+            AttrScope::Root => holds_one(&self.root_attributes.lock()),
+            AttrScope::Group(gi) => holds_one(&self.grp(gi).lock().attributes),
+            AttrScope::Dataset(i) => holds_one(&self.ds(i).lock().attributes),
+        };
+        if any_named {
+            for addr in self.live_object_attributes(scope)?.lookup_named_types(name) {
+                self.record_loaded_header(addr);
+            }
+        }
+        Ok(())
+    }
+
     /// Take the attribute `name` off `target`'s list, releasing its heap
     /// objects. No-op when absent.
     ///
@@ -15471,7 +15493,9 @@ impl Hdf5Writer {
     /// attribute that was there is being rewritten and keeps its creation
     /// index, and one that was not is created.
     fn evict_attr(&self, target: AttrTarget<'_>, name: &str) -> IoResult<AttrOrigin> {
-        self.forget_attribute_reference(self.attr_scope(target)?, name);
+        let scope = self.attr_scope(target)?;
+        self.record_attr_lookup(scope, name)?;
+        self.forget_attribute_reference(scope, name);
         let old = self.with_attr_list(target, |attrs| {
             attrs
                 .iter()
