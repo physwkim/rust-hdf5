@@ -187,3 +187,58 @@ fn a_session_write_to_a_source_reaches_the_next_virtual_read() {
     drop(closed);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Measured with h5py under libhdf5 1.14.6 and 2.0.0: a printf mapping's
+/// source file that appears between two reads of one handle extends the
+/// extent the next space query gives it, and the read after that reads the
+/// new source beside the ones the first read opened.
+#[test]
+fn a_printf_source_file_that_appears_between_reads_is_read_by_the_next() {
+    let dir = tmp_dir("printf");
+    let source = |i: i32| {
+        let f = H5File::create(dir.join(format!("src{i}.h5"))).unwrap();
+        f.new_dataset::<i32>()
+            .shape([2])
+            .create("s")
+            .unwrap()
+            .write_raw(&seq(2, 100 * i))
+            .unwrap();
+        f.close().unwrap();
+    };
+    source(0);
+    {
+        let rows = Selection::Hyperslab {
+            rank: 2,
+            form: Hyperslab::Regular(RegularHyperslab {
+                start: vec![0, 0],
+                stride: vec![1, 1],
+                count: vec![u64::MAX, 1],
+                block: vec![1, 2],
+            }),
+        };
+        let f = H5File::create(dir.join("vds.h5")).unwrap();
+        drop(
+            f.new_dataset::<i32>()
+                .shape([1u64, 2])
+                .max_shape(&[None, Some(2)])
+                .fill_value(-1)
+                .virtual_mapping(rows, "src%b.h5", "s", Selection::All)
+                .create("v")
+                .unwrap(),
+        );
+        f.close().unwrap();
+    }
+
+    let file = H5File::open(dir.join("vds.h5")).unwrap();
+    let v = file.dataset("v").unwrap();
+    let mut want = seq(2, 0);
+    assert_eq!(v.read_raw::<i32>().unwrap(), want);
+    for i in 1..3 {
+        source(i);
+        want.extend(seq(2, 100 * i));
+        assert_eq!(v.shape(), [i as u64 + 1, 2]);
+        assert_eq!(v.read_raw::<i32>().unwrap(), want, "after src{i}.h5");
+    }
+    drop((v, file));
+    std::fs::remove_dir_all(&dir).ok();
+}

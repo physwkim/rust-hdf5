@@ -2371,6 +2371,9 @@ fn prefix_conflict(name: &str) -> crate::io::IoError {
 pub(crate) struct DatasetOpen {
     access: DatasetAccess,
     resolved: std::sync::Mutex<Resolved>,
+    /// The sources the open's reads opened, for the plan they read through:
+    /// a refresh or a new extent makes a new plan, so they need no reset.
+    kept: std::sync::Mutex<Option<std::sync::Arc<KeptSources>>>,
     /// The file each source file name of the dataset's mappings resolved
     /// to. A name that did not resolve is not kept, and is searched again on
     /// the next read, as `H5D__virtual_open_source_dset` runs again for a
@@ -2389,6 +2392,7 @@ impl DatasetOpen {
         std::sync::Arc::new(Self {
             access,
             resolved: Default::default(),
+            kept: Default::default(),
             sources: Default::default(),
             held: Default::default(),
         })
@@ -2415,8 +2419,8 @@ impl DatasetOpen {
     /// What this open keeps of the sources `plan`'s mappings opened, started
     /// empty when what it keeps was opened for another plan.
     fn kept_sources(&self, plan: &std::sync::Arc<VirtualPlan>) -> std::sync::Arc<KeptSources> {
-        let mut resolved = lock_cache(&self.resolved);
-        if let Some(kept) = &resolved.sources {
+        let mut slot = lock_cache(&self.kept);
+        if let Some(kept) = &*slot {
             if std::sync::Arc::ptr_eq(&kept.plan, plan) {
                 return kept.clone();
             }
@@ -2429,7 +2433,7 @@ impl DatasetOpen {
                 .map(|_| std::sync::OnceLock::new())
                 .collect(),
         });
-        resolved.sources = Some(kept.clone());
+        *slot = Some(kept.clone());
         kept
     }
 
@@ -2483,8 +2487,6 @@ struct Resolved {
     /// found: upstream's `dset_exists`, which no later search probes again
     /// (H5Dvirtual.c:1559-1560).
     printf_found: std::collections::BTreeMap<usize, Vec<bool>>,
-    /// The sources the open's reads opened, for the plan they read through.
-    sources: Option<std::sync::Arc<KeptSources>>,
 }
 
 /// The source each mapping of `plan` opened, kept by the open as
