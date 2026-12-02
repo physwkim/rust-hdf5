@@ -7423,10 +7423,11 @@ impl Hdf5Writer {
     }
 
     /// [`Self::begin_create`] for a creator that stores `pipeline`, which
-    /// [`filters_ignored`] refuses where libhdf5 does. Where the filters
+    /// [`filters_ignored`] then refuses where libhdf5 does. Where the filters
     /// apply, their local parameters are filled in for `chunk_dims` and the
-    /// default fill (`H5Z_set_local`, H5Dint.c:1272-1283 at eeba6ab8);
-    /// [`Self::set_dataset_fill_value`] fills them in again for its fill.
+    /// default fill (`H5Z_set_local`, H5Dint.c:1269-1283 at eeba6ab8, after
+    /// the gate's checks); [`Self::set_dataset_fill_value`] fills them in
+    /// again for its fill.
     pub(crate) fn begin_filtered_create(
         &self,
         name: &str,
@@ -7435,15 +7436,13 @@ impl Hdf5Writer {
         chunk_dims: &[u64],
         pipeline: Option<&mut FilterPipeline>,
     ) -> IoResult<CreateGuard<'_>> {
-        let mut requested = None;
+        let mut create = self.begin_create(name, datatype, Some(dataspace))?;
         if let Some(pipeline) = pipeline {
             if !filters_ignored(pipeline, dataspace.class, datatype)? {
-                requested = Some(pipeline.clone());
+                create.requested_pipeline = Some(pipeline.clone());
                 pipeline.set_local(datatype, chunk_dims, &Fill::Default)?;
             }
         }
-        let mut create = self.begin_create(name, datatype, Some(dataspace))?;
-        create.requested_pipeline = requested;
         Ok(create)
     }
 

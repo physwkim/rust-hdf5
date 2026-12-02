@@ -914,8 +914,11 @@ impl<T: H5Type> DatasetBuilder<T> {
                 _ => DataspaceClass::Simple,
             }
         };
-        let filtered = wants_filter
-            && !crate::io::writer::filters_ignored(&explicit_pipeline(), space, &datatype)?;
+        let ignored = match wants_filter {
+            true => crate::io::writer::filters_ignored(&explicit_pipeline(), space, &datatype),
+            false => Ok(false),
+        };
+        let filtered = wants_filter && matches!(ignored, Ok(false));
 
         // A filter pipeline requires chunked storage. When a filter is
         // requested without explicit chunk dimensions on a dataset that no
@@ -1020,6 +1023,26 @@ impl<T: H5Type> DatasetBuilder<T> {
             }
             Ok(DataspaceMessage::extent(&dims_u64, max)?)
         };
+
+        // A filter `H5Z_ignore_filters` refuses is refused after the create
+        // gate's name, datatype and extent checks (H5Dint.c:1269 at eeba6ab8).
+        if let Err(refused) = ignored {
+            match &*borrow_inner(&self.file_inner)? {
+                H5FileInner::Writer(writer) => {
+                    let space = extent(max_extent.as_deref())?;
+                    writer.begin_create(&full_name, &datatype, Some(&space))?;
+                }
+                H5FileInner::Reader(_) => {
+                    return Err(Hdf5Error::InvalidState(
+                        "cannot create a dataset in read mode".into(),
+                    ));
+                }
+                H5FileInner::Closed => {
+                    return Err(Hdf5Error::InvalidState("file is closed".into()));
+                }
+            }
+            return Err(refused.into());
+        }
 
         if self.is_compact {
             // The raw data is the layout message, so there is no chunk grid to
