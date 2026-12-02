@@ -9344,9 +9344,26 @@ impl Hdf5Writer {
                     _ => None,
                 });
             let Some((slot, gi)) = promote else { break };
+            let old_name = (gi != gidx).then(|| {
+                let grp = self.grp(gi);
+                let g = grp.lock();
+                HardLink {
+                    parent: g.parent,
+                    name: g.name.rsplit('/').next().unwrap_or_default().to_string(),
+                    target: HardLinkTarget::Group(gi),
+                    creation_seq: g.creation_seq,
+                }
+            });
             self.promote_group_to_link(gi, slot);
             if gi == gidx {
                 return Ok(());
+            }
+            // The name it leaves is still a link: one inside the subtree dies
+            // with it, but the subtree survives when `gidx` is named again
+            // further on, and then that link stays, as libhdf5 removes only
+            // the one link named (H5L__delete_cb, H5Lint.c:1175 at eeba6ab8).
+            if let Some(link) = old_name {
+                self.hard_links.lock().push(link);
             }
         }
         // A dataset an outside link names survives its container: re-home
