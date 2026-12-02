@@ -3079,6 +3079,8 @@ pub enum HardLinkTarget {
     Dataset(usize),
     /// Index into the writer's `groups` vec.
     Group(usize),
+    /// The root group, which the superblock names.
+    Root,
 }
 
 /// A user-created hard link: an additional name, in some group, for an
@@ -3452,6 +3454,7 @@ enum ObjectKey {
     Dataset(usize),
     Group(usize),
     Datatype(usize),
+    Root,
 }
 
 impl ObjectKey {
@@ -3491,6 +3494,8 @@ struct CollectedLinks {
     /// Links written back unchanged: the class this writer cannot express,
     /// and the hard links whose object it cannot model.
     preserved: Vec<PreservedEntry>,
+    /// Hard links naming the root group.
+    root: Vec<HardEntry>,
     /// The creation order each link carried on disk (`H5O_LINK_STORE_CORDER`),
     /// by full link path without a leading `/`. Present only for groups that
     /// track link creation order, as every NetCDF-4 group does.
@@ -3604,8 +3609,6 @@ pub enum PreservedKind {
     /// a listing that tells each link's kind fails at it, as `H5Ovisit`
     /// does, while its group still lists its name.
     Unreadable,
-    /// The root group, which the registry names only from the superblock.
-    Root,
 }
 
 impl PreservedKind {
@@ -4380,11 +4383,9 @@ impl<'a> ReopenWalk<'a> {
             let link = match stored.clone().utf8() {
                 Ok(link) => link,
                 Err(_) => {
-                    let kind = match stored.hard() == Some(self.root) {
-                        true => PreservedKind::Root,
-                        false => PreservedKind::Unclassified,
-                    };
-                    self.out.preserved.push(preserve(None, kind));
+                    self.out
+                        .preserved
+                        .push(preserve(None, PreservedKind::Unclassified));
                     continue;
                 }
             };
@@ -4403,10 +4404,12 @@ impl<'a> ReopenWalk<'a> {
                 continue;
             };
             if *address == self.root {
-                self.out.preserved.push(preserve(
-                    Some("it names the root group".into()),
-                    PreservedKind::Root,
-                ));
+                self.out.root.push(HardEntry {
+                    path: full_name,
+                    address: *address,
+                    link: link.clone(),
+                    encoded: encoded.clone(),
+                });
                 continue;
             }
             let entry = HardEntry {
@@ -5667,11 +5670,8 @@ pub struct Hdf5Writer {
     /// deferred but lost; [`check_counts_marked`](Self::check_counts_marked)
     /// catches a count change that did.
     on_disk: Lock<HashMap<u64, OnDiskHeader>>,
-    /// Links to the root inside objects kept by their bytes, which the
-    /// preserved-link registry cannot see.
-    root_unseen_links: u32,
-    /// The same for every other reopened object: what its stored count holds
-    /// beyond the links the reopen registered.
+    /// What each reopened object's stored count holds beyond the links the
+    /// reopen registered: links inside objects kept by their bytes.
     unseen_links: HashMap<HardLinkTarget, u32>,
     /// The attribute phase change each reopened object's header stores; every
     /// other object has the default.
@@ -7105,7 +7105,6 @@ impl Hdf5Writer {
             cwfs: Slot::new(Vec::new(), &epoch),
             root_group_addr: None,
             on_disk: Lock::new(HashMap::new()),
-            root_unseen_links: 0,
             unseen_links: HashMap::new(),
             attr_phase_change: Lock::new(HashMap::new()),
             group_info: HashMap::new(),
@@ -7546,6 +7545,7 @@ impl Hdf5Writer {
         match target {
             HardLinkTarget::Dataset(i) => self.ds(i).lock().obj_header_addr,
             HardLinkTarget::Group(gi) => self.grp(gi).lock().obj_header_addr,
+            HardLinkTarget::Root => self.scope_header_addr(LinkScope::Root),
         }
     }
 
@@ -8486,11 +8486,6 @@ impl Hdf5Writer {
         let collected = walk.finish();
         let mut link_entries = collected.hard;
         let mut preserved = collected.preserved;
-        let root_named = preserved
-            .iter()
-            .filter(|e| e.kind == PreservedKind::Root)
-            .count() as u32;
-        let root_unseen_links = root.nlink.saturating_sub(1 + root_named);
         let link_corder = collected.link_corder;
         let link_position = collected.link_position;
 
@@ -8589,6 +8584,7 @@ impl Hdf5Writer {
                 false
             }
         });
+        alias_entries.extend(collected.root);
 
         // The order the walk met each object, kept before the loop below
         // consumes the entries: `ensure_groups_for` needs parents to precede
@@ -8897,12 +8893,13 @@ impl Hdf5Writer {
                 .map(|d| d.obj_header_addr)
                 .chain(groups.iter().map(|g| g.obj_header_addr))
                 .chain(types.iter().map(CommittedDatatype::addr))
+                .chain([root_addr])
                 .collect();
             for entry in &preserved {
                 let Some(address) = entry.link.hard() else {
                     continue;
                 };
-                if entry.kind == PreservedKind::Root || modelled.contains(&address) {
+                if modelled.contains(&address) {
                     continue;
                 }
                 if let Ok(found) =
@@ -8925,7 +8922,9 @@ impl Hdf5Writer {
             ..
         } in alias_entries
         {
-            let target = if let Some(di) = existing_datasets
+            let target = if addr == root_addr {
+                HardLinkTarget::Root
+            } else if let Some(di) = existing_datasets
                 .iter()
                 .position(|d| d.obj_header_addr == addr)
             {
@@ -9220,7 +9219,6 @@ impl Hdf5Writer {
             cwfs: Slot::new(Vec::new(), &epoch),
             root_group_addr: Some(root_addr),
             on_disk: Lock::new(on_disk),
-            root_unseen_links,
             unseen_links: HashMap::new(),
             attr_phase_change: Lock::new(attr_phase_change),
             group_info,
@@ -9292,6 +9290,10 @@ impl Hdf5Writer {
                     writer.grp(g).lock().obj_header_addr,
                 )
             }))
+            .chain([(
+                HardLinkTarget::Root,
+                writer.scope_header_addr(LinkScope::Root),
+            )])
             .filter_map(|(target, addr)| Some((target, writer.on_disk.lock().get(&addr)?.nlink)))
             .collect::<Vec<_>>();
         writer.unseen_links = stored
@@ -9380,11 +9382,10 @@ impl Hdf5Writer {
                 .filter_map(|m| Some((String::from_utf8(m.link.name).ok()?, m.kind, m.object)))
                 .collect()
         };
-        let mut seen: std::collections::HashSet<ObjectKey> = self
-            .root_group_addr
-            .map(ObjectKey::At)
-            .into_iter()
-            .collect();
+        let mut seen = std::collections::HashSet::from([ObjectKey::of(
+            self.scope_header_addr(LinkScope::Root),
+            ObjectKey::Root,
+        )]);
         let mut out = Vec::new();
         let mut stack = vec![(String::new(), session("").into_iter())];
         while let Some((prefix, mut members)) = stack.pop() {
@@ -9456,7 +9457,7 @@ impl Hdf5Writer {
     fn dataset_at(&self, path: &str) -> Option<usize> {
         match self.resolve_object(path) {
             Some(HardLinkTarget::Dataset(i)) => Some(i),
-            _ => None,
+            Some(HardLinkTarget::Group(_) | HardLinkTarget::Root) | None => None,
         }
     }
 
@@ -9838,7 +9839,14 @@ impl Hdf5Writer {
             Some(held @ (Held::Dataset(_) | Held::HardLink(_, HardLinkTarget::Dataset(_)))) => {
                 self.unlink(&name, held)
             }
-            _ => Err(self.absent(&name, || name.clone())),
+            Some(
+                Held::HardLink(_, HardLinkTarget::Group(_) | HardLinkTarget::Root)
+                | Held::Group(_)
+                | Held::Datatype(..)
+                | Held::SymbolicLink(_)
+                | Held::PreservedLink(_),
+            )
+            | None => Err(self.absent(&name, || name.clone())),
         }
     }
 
@@ -9980,7 +9988,7 @@ impl Hdf5Writer {
             Held::PreservedLink(slot) => {
                 let link = self.preserved_links.lock().get(slot).cloned();
                 let refused = link.and_then(|l| match l.link.target {
-                    Ok(LinkTarget::Hard { .. }) if l.kind != PreservedKind::Root => Some(
+                    Ok(LinkTarget::Hard { .. }) => Some(
                         "the object it names is kept by its bytes, so its reference count \
                          cannot be lowered"
                             .to_string(),
@@ -9997,13 +10005,7 @@ impl Hdf5Writer {
                         "cannot delete '/{name}': {why}"
                     )));
                 }
-                if let Some(PreservedLink {
-                    kind: PreservedKind::Root,
-                    ..
-                }) = self.preserved_links.lock().remove(slot)
-                {
-                    self.dirty_header(self.scope_header_addr(LinkScope::Root));
-                }
+                self.preserved_links.lock().remove(slot);
                 Ok(())
             }
         }
@@ -10063,10 +10065,18 @@ impl Hdf5Writer {
         match self.held_at(&name) {
             // Same `H5Ldelete` rule as `delete_dataset`: a path naming a
             // user hard link to a group unlinks just that link.
-            Some(held @ (Held::Group(_) | Held::HardLink(_, HardLinkTarget::Group(_)))) => {
-                self.unlink(&name, held)
-            }
-            _ => Err(self.absent(&name, || format!("/{name}"))),
+            Some(
+                held @ (Held::Group(_)
+                | Held::HardLink(_, HardLinkTarget::Group(_) | HardLinkTarget::Root)),
+            ) => self.unlink(&name, held),
+            Some(
+                Held::HardLink(_, HardLinkTarget::Dataset(_))
+                | Held::Dataset(_)
+                | Held::Datatype(..)
+                | Held::SymbolicLink(_)
+                | Held::PreservedLink(_),
+            )
+            | None => Err(self.absent(&name, || format!("/{name}"))),
         }
     }
 
@@ -10159,7 +10169,9 @@ impl Hdf5Writer {
                     {
                         Some((slot, gi))
                     }
-                    _ => None,
+                    HardLinkTarget::Group(_)
+                    | HardLinkTarget::Dataset(_)
+                    | HardLinkTarget::Root => None,
                 });
             let Some((slot, gi)) = promote else { break };
             let old_name = (gi != gidx).then(|| {
@@ -11114,11 +11126,6 @@ impl Hdf5Writer {
 
         // A trailing '/' on the target is tolerated.
         let target_rel = self.resolve_path(target_path.trim_end_matches('/'))?;
-        if target_rel.is_empty() {
-            return Err(crate::io::IoError::InvalidState(
-                "cannot hard-link the root group".into(),
-            ));
-        }
         let target = self.resolve_object(&target_rel).ok_or_else(|| {
             self.absent(&target_rel, || {
                 format!("hard link target '{target_path}' not found")
@@ -11185,6 +11192,7 @@ impl Hdf5Writer {
         let target_ok = match target {
             HardLinkTarget::Dataset(i) => !self.ds(i).lock().deleted,
             HardLinkTarget::Group(i) => !self.grp(i).lock().deleted,
+            HardLinkTarget::Root => true,
         };
         parent_ok && target_ok
     }
@@ -11605,23 +11613,12 @@ impl Hdf5Writer {
         loop {
             let candidate = &path[..end];
             let hits = self.name_hits(candidate);
-            if let Some((
-                _,
-                HardLink {
-                    target: HardLinkTarget::Group(gi),
-                    ..
-                },
-            )) = self.hard_link_at(&hits, candidate)
-            {
-                return Some((end, LinkStep::Group(Some(gi))));
+            match self.hard_link_at(&hits, candidate).map(|(_, l)| l.target) {
+                Some(HardLinkTarget::Group(gi)) => return Some((end, LinkStep::Group(Some(gi)))),
+                Some(HardLinkTarget::Root) => return Some((end, LinkStep::Group(None))),
+                Some(HardLinkTarget::Dataset(_)) | None => {}
             }
             let preserved = self.preserved_link_at(&hits, candidate).map(|(_, l)| l);
-            if preserved
-                .as_ref()
-                .is_some_and(|l| l.kind == PreservedKind::Root)
-            {
-                return Some((end, LinkStep::Group(None)));
-            }
             let class = match self.symbolic_link_at(&hits, candidate) {
                 Some((_, l)) => Some(LinkClass::from_target(&l.target)),
                 None => match preserved.map(|l| l.link) {
@@ -11741,11 +11738,13 @@ impl Hdf5Writer {
     }
 
     /// Total number of hard links resolving to an object: its own tree link
-    /// plus every emitted user-created hard link pointing at it.
+    /// (the superblock, for the root) plus every emitted user-created hard
+    /// link pointing at it.
     fn object_link_count(&self, target: HardLinkTarget) -> u32 {
         let deleted = match target {
             HardLinkTarget::Dataset(i) => self.ds(i).lock().deleted,
             HardLinkTarget::Group(i) => self.grp(i).lock().deleted,
+            HardLinkTarget::Root => false,
         };
         if deleted {
             return 1;
@@ -11756,21 +11755,24 @@ impl Hdf5Writer {
             .to(target)
             .map(|(_, l)| l.parent)
             .collect();
+        // A link kept by its bytes names the root only by a name this writer
+        // cannot spell; the root is never freed, so it counts while its group
+        // lives instead of joining `unseen_links`.
+        let kept = match target {
+            HardLinkTarget::Root => {
+                let root = self.scope_header_addr(LinkScope::Root);
+                self.emitted_preserved_links(|l, _| (l.link.hard() == Some(root)).then_some(()))
+                    .len() as u32
+            }
+            HardLinkTarget::Dataset(_) | HardLinkTarget::Group(_) => 0,
+        };
         let unseen = self.unseen_links.get(&target).copied().unwrap_or(0);
-        1 + unseen
+        1 + kept
+            + unseen
             + parents
                 .into_iter()
                 .filter(|&p| self.parent_alive(p))
                 .count() as u32
-    }
-
-    /// The root's count: the superblock, then every link to it, which only a
-    /// reopen can bring in.
-    fn root_link_count(&self) -> u32 {
-        let linked = self
-            .emitted_preserved_links(|l, _| (l.kind == PreservedKind::Root).then_some(()))
-            .len() as u32;
-        1 + self.root_unseen_links + linked
     }
 
     /// The on-disk header address close keeps for dataset `index`, or `None`
@@ -11800,6 +11802,9 @@ impl Hdf5Writer {
     /// straight at the object header, as in libhdf5), so the existing link's
     /// target is the answer.
     pub(crate) fn resolve_object(&self, path: &str) -> Option<HardLinkTarget> {
+        if path.is_empty() {
+            return Some(HardLinkTarget::Root);
+        }
         let hits = self.name_hits(path);
         if let Some(idx) = self.live_dataset_in(&hits, path) {
             return Some(HardLinkTarget::Dataset(idx));
@@ -12141,16 +12146,11 @@ impl Hdf5Writer {
         capacity
     }
 
-    /// The object an object reference's path names, as a hard-link target;
-    /// `None` for the root group, which has no registry slot.
-    fn object_reference_target(&self, path: &str) -> IoResult<Option<HardLinkTarget>> {
+    /// The object an object reference's path names, as a hard-link target.
+    fn object_reference_target(&self, path: &str) -> IoResult<HardLinkTarget> {
         crate::path::require_name(path)?;
         let rel = self.resolve_path(path.trim_end_matches('/'))?;
-        if rel.is_empty() {
-            return Ok(None);
-        }
         self.resolve_object(&rel)
-            .map(Some)
             .ok_or_else(|| self.absent(&rel, || format!("reference target '{path}'")))
     }
 
@@ -12165,9 +12165,9 @@ impl Hdf5Writer {
     /// same size as the answer.
     fn object_reference_address(&self, path: &str) -> IoResult<u64> {
         Ok(match self.object_reference_target(path)? {
-            Some(HardLinkTarget::Dataset(i)) => self.ds(i).lock().obj_header_addr,
-            Some(HardLinkTarget::Group(i)) => self.grp(i).lock().obj_header_addr,
-            None => self.root_group_addr.unwrap_or(0),
+            HardLinkTarget::Dataset(i) => self.ds(i).lock().obj_header_addr,
+            HardLinkTarget::Group(i) => self.grp(i).lock().obj_header_addr,
+            HardLinkTarget::Root => self.root_group_addr.unwrap_or(0),
         })
     }
 
@@ -12175,13 +12175,11 @@ impl Hdf5Writer {
     /// close.
     fn written_header_address(&self, path: &str) -> IoResult<Option<u64>> {
         Ok(match self.object_reference_target(path)? {
-            Some(HardLinkTarget::Dataset(i)) => {
-                self.header_on_disk(self.ds(i).lock().obj_header_addr)
-            }
-            Some(HardLinkTarget::Group(i)) => {
+            HardLinkTarget::Dataset(i) => self.header_on_disk(self.ds(i).lock().obj_header_addr),
+            HardLinkTarget::Group(i) => {
                 self.header_on_disk(self.scope_header_addr(LinkScope::Group(i)))
             }
-            None => self.header_on_disk(self.scope_header_addr(LinkScope::Root)),
+            HardLinkTarget::Root => self.header_on_disk(self.scope_header_addr(LinkScope::Root)),
         })
     }
 
@@ -12503,9 +12501,9 @@ impl Hdf5Writer {
             .collect();
         for (dataset, element, target) in &pending {
             let addr = match self.object_reference_target(target)? {
-                Some(HardLinkTarget::Dataset(i)) => self.ds(i).lock().obj_header_addr,
-                Some(HardLinkTarget::Group(i)) => self.grp(i).lock().obj_header_addr,
-                None => self.root_group_addr.ok_or_else(|| {
+                HardLinkTarget::Dataset(i) => self.ds(i).lock().obj_header_addr,
+                HardLinkTarget::Group(i) => self.grp(i).lock().obj_header_addr,
+                HardLinkTarget::Root => self.root_group_addr.ok_or_else(|| {
                     crate::io::IoError::InvalidState(
                         "root group header address is not assigned yet".into(),
                     )
@@ -12718,9 +12716,9 @@ impl Hdf5Writer {
                 ReferenceTarget::Attribute(name) => {
                     crate::path::require_name(name)?;
                     let scope = match self.object_reference_target(path)? {
-                        Some(HardLinkTarget::Dataset(i)) => AttrScope::Dataset(i),
-                        Some(HardLinkTarget::Group(i)) => AttrScope::Group(i),
-                        None => AttrScope::Root,
+                        HardLinkTarget::Dataset(i) => AttrScope::Dataset(i),
+                        HardLinkTarget::Group(i) => AttrScope::Group(i),
+                        HardLinkTarget::Root => AttrScope::Root,
                     };
                     if !self
                         .object_attributes(scope)?
@@ -12799,10 +12797,12 @@ impl Hdf5Writer {
     /// as a reference nothing can dereference.
     fn region_reference_target(&self, path: &str) -> IoResult<usize> {
         match self.object_reference_target(path)? {
-            Some(HardLinkTarget::Dataset(i)) => Ok(i),
-            _ => Err(crate::io::IoError::InvalidState(format!(
-                "region reference target '{path}' is not a dataset"
-            ))),
+            HardLinkTarget::Dataset(i) => Ok(i),
+            HardLinkTarget::Group(_) | HardLinkTarget::Root => {
+                Err(crate::io::IoError::InvalidState(format!(
+                    "region reference target '{path}' is not a dataset"
+                )))
+            }
         }
     }
 
@@ -12911,6 +12911,11 @@ impl Hdf5Writer {
                     self.grp(i).lock().obj_header_addr,
                     MemberKind::Group,
                     ObjectKey::Group(i),
+                ),
+                HardLinkTarget::Root => (
+                    self.scope_header_addr(LinkScope::Root),
+                    MemberKind::Group,
+                    ObjectKey::Root,
                 ),
             };
             links.push(Member::new(
@@ -13354,6 +13359,9 @@ impl Hdf5Writer {
                         .map_or(NameStep::NewGroup(gi), NameStep::At),
                 )
             }
+            Held::HardLink(_, HardLinkTarget::Root) => self
+                .header_on_disk(self.scope_header_addr(LinkScope::Root))
+                .map(NameStep::At),
             Held::Datatype(i, _) => {
                 let addr = self.committed_datatypes.lock()[i].addr();
                 self.header_on_disk(addr).map(NameStep::At)
@@ -13662,9 +13670,7 @@ impl Hdf5Writer {
                 kind: match l.kind {
                     PreservedKind::Dataset => MemberKind::Dataset,
                     PreservedKind::Unreadable => MemberKind::Unloaded,
-                    PreservedKind::Group | PreservedKind::UnlistedGroup | PreservedKind::Root => {
-                        MemberKind::Group
-                    }
+                    PreservedKind::Group | PreservedKind::UnlistedGroup => MemberKind::Group,
                     PreservedKind::NamedDatatype => MemberKind::Datatype,
                     PreservedKind::Unclassified => MemberKind::Other,
                 },
@@ -23215,6 +23221,9 @@ impl Hdf5Writer {
                     .entry(i)
                     .or_default()
                     .push(self.hard_link_full_path(&l)),
+                HardLinkTarget::Root => {
+                    group_aliases.insert(self.hard_link_full_path(&l), String::new());
+                }
             }
         }
         let links = std::sync::Arc::new(LiveLinks {
@@ -24297,7 +24306,7 @@ impl Hdf5Writer {
         }
         let mut objects = vec![(
             self.scope_header_addr(LinkScope::Root),
-            self.root_link_count(),
+            self.object_link_count(HardLinkTarget::Root),
         )];
         for i in 0..self.dataset_count() {
             if !self.ds(i).lock().deleted {
@@ -24568,7 +24577,7 @@ impl Hdf5Writer {
         };
         let header = self.build_root_group_header()?;
         let format = self.root_header_format();
-        let rc = self.root_link_count();
+        let rc = self.object_link_count(HardLinkTarget::Root);
         self.write_header_in(&header, rc, format, &placement, "the root group")
     }
 
@@ -25082,7 +25091,11 @@ impl Hdf5Writer {
             format,
             ShareOwner::Header(self.root_group_addr.unwrap_or(0)),
         );
-        self.emit_refcount(&mut header, self.root_link_count(), format);
+        self.emit_refcount(
+            &mut header,
+            self.object_link_count(HardLinkTarget::Root),
+            format,
+        );
         self.emit_carried(&mut header, AttrScope::Root);
 
         Ok(header)

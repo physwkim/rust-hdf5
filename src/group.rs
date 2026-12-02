@@ -138,7 +138,7 @@ impl H5Group {
         let inner = borrow_inner(&cell)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
-                writer.create_hard_link(&parent, link_name, &target_path)?;
+                writer.create_hard_link(&parent, link_name, &format!("/{target_path}"))?;
                 Ok(())
             }
             H5FileInner::Reader(_) => Err(Hdf5Error::InvalidState(
