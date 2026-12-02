@@ -789,9 +789,15 @@ enum Naming {
 }
 
 /// What the search answers in the file a write session will close: the
-/// path it reaches each object by first, and why it stops, if it does.
+/// path it reaches each object by first, with how many of `loads` precede
+/// it, and why it stops, if it does.
 pub(crate) struct SessionNames {
-    pub(crate) names: std::collections::HashMap<u64, String>,
+    pub(crate) names: std::collections::HashMap<u64, (String, usize)>,
+    /// The headers the search loads, in order: each object it reaches past
+    /// the root, once it has compared its address (H5Gint.c:1072 at
+    /// eeba6ab8), with whether it is inside what the reopen kept by its
+    /// bytes.
+    pub(crate) loads: Vec<(u64, bool)>,
     pub(crate) stop: Option<String>,
 }
 
@@ -2437,6 +2443,9 @@ pub(crate) struct LiveRun {
     /// Whether the read resolved a reference's name before the session gave
     /// the view its names.
     pub(crate) named: bool,
+    /// The headers the name search loaded before the furthest answer the
+    /// read resolved: a prefix of [`SessionNames::loads`].
+    pub(crate) searched: Vec<(u64, bool)>,
     /// The extents the read resolved for the opens it used, which those
     /// opens come to hold only with the read kept: one resolved while a
     /// source was not placed would outlive the read the session discards.
@@ -6664,11 +6673,20 @@ impl Hdf5Reader {
         let stop = match &self.naming {
             Naming::Catalog(stop) => stop,
             Naming::Session(Some(session)) => {
-                return match (session.names.get(&addr), &session.stop) {
-                    (Some(path), _) => TargetPath::Named(path.clone()),
-                    (None, Some(why)) => TargetPath::SearchFailed(why.clone()),
-                    (None, None) => TargetPath::Unnamed,
+                let (answer, loaded) = match (session.names.get(&addr), &session.stop) {
+                    (Some((path, before)), _) => (TargetPath::Named(path.clone()), *before),
+                    (None, Some(why)) => {
+                        (TargetPath::SearchFailed(why.clone()), session.loads.len())
+                    }
+                    (None, None) => (TargetPath::Unnamed, session.loads.len()),
                 };
+                if let Some(run) = &self.run {
+                    let mut run = lock_cache(run);
+                    if let Some(more) = session.loads.get(run.searched.len()..loaded) {
+                        run.searched.extend_from_slice(more);
+                    }
+                }
+                return answer;
             }
             Naming::Session(None) => {
                 if let Some(run) = &self.run {

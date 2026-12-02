@@ -1886,7 +1886,8 @@ enum NameStep {
 
 /// What [`Hdf5Writer::session_names`] has met so far.
 struct NameWalk {
-    names: HashMap<u64, String>,
+    names: HashMap<u64, (String, usize)>,
+    loads: Vec<(u64, bool)>,
     seen: HashSet<NameStep>,
     /// Each header of the file the session models, with its group's index
     /// when it is a group's; `Some(None)` is a dataset or datatype.
@@ -11807,6 +11808,7 @@ impl Hdf5Writer {
     fn session_names(&self, reader: &Hdf5Reader) -> SessionNames {
         let mut walk = NameWalk {
             names: HashMap::new(),
+            loads: Vec::new(),
             seen: HashSet::new(),
             modelled: HashMap::new(),
         };
@@ -11828,12 +11830,13 @@ impl Hdf5Writer {
             }
         }
         if let Some(root) = self.group_on_disk(self.scope_header_addr(LinkScope::Root)) {
-            walk.names.insert(root, "/".to_string());
+            walk.names.insert(root, ("/".to_string(), 0));
             walk.seen.insert(NameStep::At(root));
         }
         let stop = self.name_group(None, "", &mut walk, reader).err();
         SessionNames {
             names: walk.names,
+            loads: walk.loads,
             stop,
         }
     }
@@ -11881,13 +11884,18 @@ impl Hdf5Writer {
         if !walk.seen.insert(NameStep::At(addr)) {
             return Ok(());
         }
-        walk.names.insert(addr, format!("/{at}"));
-        match walk.modelled.get(&addr) {
-            Some(&Some(gi)) => return self.name_group(Some(gi), at, walk, reader),
-            Some(None) => return Ok(()),
-            None => {}
+        walk.names
+            .insert(addr, (format!("/{at}"), walk.loads.len()));
+        if let Some(&group) = walk.modelled.get(&addr) {
+            walk.loads.push((addr, false));
+            return match group {
+                Some(gi) => self.name_group(Some(gi), at, walk, reader),
+                None => Ok(()),
+            };
         }
-        let Some(visit) = reader.search_visit(addr)? else {
+        let visit = reader.search_visit(addr)?;
+        walk.loads.push((addr, true));
+        let Some(visit) = visit else {
             return Ok(());
         };
         for (i, (name, child)) in visit.links.iter().enumerate() {
@@ -11977,8 +11985,29 @@ impl Hdf5Writer {
         let session = self.written_object_paths();
         for (at, addr) in headers {
             if self.kept_link(&at).is_some() && !session.contains_key(&addr) {
+                self.record_kept_header(addr);
+            }
+        }
+    }
+
+    /// [`record_loaded_header`](Self::record_loaded_header) for a header
+    /// inside an object the reopen kept by its bytes, which close writes back
+    /// where it is.
+    fn record_kept_header(&self, addr: u64) {
+        self.record_loaded_header(addr);
+        self.opened_kept_headers.lock().insert(addr);
+    }
+
+    /// Count the headers the read `run` loaded.
+    fn record_run_loads(&self, run: &crate::io::reader::LiveRun) {
+        for &addr in &run.loaded_headers {
+            self.record_loaded_header(addr);
+        }
+        for &(addr, kept) in &run.searched {
+            if kept {
+                self.record_kept_header(addr);
+            } else {
                 self.record_loaded_header(addr);
-                self.opened_kept_headers.lock().insert(addr);
             }
         }
     }
@@ -20738,9 +20767,7 @@ impl Hdf5Writer {
                 read(&view.reader, &name)
             };
             let run = view.reader.take_run();
-            for &addr in &run.loaded_headers {
-                self.record_loaded_header(addr);
-            }
+            self.record_run_loads(&run);
             if self.give_names(view, &run) {
                 continue;
             }
@@ -20802,9 +20829,7 @@ impl Hdf5Writer {
                 read(&view.reader)
             };
             let run = view.reader.take_run();
-            for &addr in &run.loaded_headers {
-                self.record_loaded_header(addr);
-            }
+            self.record_run_loads(&run);
             if self.give_names(view, &run) {
                 continue;
             }
