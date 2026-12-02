@@ -8699,12 +8699,12 @@ mod tests {
 
         // Datatype: for integer types, 12 bytes
         // Use i32: class=0, version=1, size=4, bit_offset=0, bit_precision=32, signed
-        let dt_msg_data_size = 12;
+        let dt_msg_data_size = 16;
         let dt_msg_wire = 8 + dt_msg_data_size;
         let dt_msg_wire_aligned = (dt_msg_wire + 7) & !7;
 
         // Data layout v3 contiguous: version(1) + class(1) + addr(sa) + size(ss)
-        let dl_msg_data_size = 2 + sa + ss;
+        let dl_msg_data_size = (2 + sa + ss + 7) & !7;
         let dl_msg_wire = 8 + dl_msg_data_size;
         let dl_msg_wire_aligned = (dl_msg_wire + 7) & !7;
 

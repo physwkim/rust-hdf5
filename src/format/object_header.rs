@@ -293,6 +293,76 @@ pub(crate) fn check_loaded_message(
     Ok(())
 }
 
+/// The messages of one header chunk's message area, null ones included,
+/// walked with the checks `H5O__chunk_deserialize` makes.
+pub(crate) fn decode_chunk_messages(
+    format: ObjectFormat,
+    track_creation_order: bool,
+    area: &[u8],
+) -> FormatResult<Vec<ObjectHeaderMessage>> {
+    let refuse = |why: &str| Err(FormatError::InvalidData(why.into()));
+    let envelope = match format {
+        ObjectFormat::Legacy => V1_MSG_HEADER_SIZE,
+        ObjectFormat::Modern if track_creation_order => 6,
+        ObjectFormat::Modern => 4,
+    };
+    let mut messages = Vec::new();
+    let mut nulls = 0;
+    let mut pos = 0;
+    while pos < area.len() {
+        let Some(head) = area.get(pos..pos + envelope) else {
+            return refuse("ran off end of input buffer while decoding");
+        };
+        let (msg_type, size, flags, creation_index) = match format {
+            ObjectFormat::Legacy => (
+                u16::from_le_bytes([head[0], head[1]]),
+                usize::from(u16::from_le_bytes([head[2], head[3]])),
+                head[4],
+                0,
+            ),
+            ObjectFormat::Modern => (
+                u16::from(head[0]),
+                usize::from(u16::from_le_bytes([head[1], head[2]])),
+                head[3],
+                if track_creation_order {
+                    u16::from_le_bytes([head[4], head[5]])
+                } else {
+                    0
+                },
+            ),
+        };
+        if format == ObjectFormat::Legacy && size != align_old(size) {
+            return refuse("message not aligned");
+        }
+        let at = pos + envelope;
+        let Some(body) = area.get(at..at + size) else {
+            return refuse("message size exceeds buffer end");
+        };
+        check_loaded_message(format, msg_type, flags, body)?;
+        if msg_type == MSG_NIL {
+            nulls += 1;
+        }
+        messages.push(ObjectHeaderMessage {
+            msg_type,
+            flags,
+            creation_index,
+            data: body.to_vec(),
+        });
+        pos = at + size;
+        let gap = area.len() - pos;
+        if gap > 0 && gap < envelope {
+            if format == ObjectFormat::Legacy {
+                return refuse("gap found in early version of file format");
+            }
+            if nulls != 0 {
+                return refuse("gap in chunk with no null messages");
+            }
+            pos = area.len();
+        }
+    }
+    Ok(messages)
+}
+
 impl ObjectHeader {
     /// Create a new, empty object header with default flags: no timestamps,
     /// no attribute creation order, no non-default thresholds.
@@ -1030,56 +1100,11 @@ impl ObjectHeader {
             });
         }
 
-        // Parse messages
-        let has_creation_order = flags & FLAG_ATTR_CREATION_ORDER_TRACKED != 0;
-        let messages_end = pos + chunk0_data_size;
-        let mut messages = Vec::new();
-
-        while pos < messages_end {
-            // Each message: type(1) + size(2) + flags(1) [+ creation_order(2)]
-            let msg_header_size = if has_creation_order { 6 } else { 4 };
-            if pos + msg_header_size > messages_end {
-                // libhdf5 (H5O__chunk_deserialize) permits a gap smaller than
-                // one message header at the end of a v2 chunk; treat the
-                // remaining bytes as such a gap rather than an error.
-                break;
-            }
-
-            let msg_type = u16::from(buf[pos]);
-            let msg_data_size = u16::from_le_bytes([buf[pos + 1], buf[pos + 2]]) as usize;
-            let msg_flags = buf[pos + 3];
-            let body = pos + msg_header_size;
-            let body = buf[..messages_end]
-                .get(body..body + msg_data_size)
-                .unwrap_or_default();
-            check_loaded_message(ObjectFormat::Modern, msg_type, msg_flags, body)?;
-            pos += 4;
-
-            let creation_index = if has_creation_order {
-                let v = u16::from_le_bytes([buf[pos], buf[pos + 1]]);
-                pos += 2;
-                v
-            } else {
-                0
-            };
-
-            if pos + msg_data_size > messages_end {
-                return Err(FormatError::InvalidData(format!(
-                    "message data ({} bytes) extends past chunk0 boundary",
-                    msg_data_size
-                )));
-            }
-
-            let data = buf[pos..pos + msg_data_size].to_vec();
-            pos += msg_data_size;
-
-            messages.push(ObjectHeaderMessage {
-                msg_type,
-                flags: msg_flags,
-                creation_index,
-                data,
-            });
-        }
+        let messages = decode_chunk_messages(
+            ObjectFormat::Modern,
+            flags & FLAG_ATTR_CREATION_ORDER_TRACKED != 0,
+            &buf[pos..data_end],
+        )?;
 
         Ok((
             ObjectHeader {
@@ -1339,6 +1364,14 @@ impl ObjectHeader {
         let header_data_size = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]) as usize;
         // buf[12..16] = reserved alignment padding
 
+        if (num_messages > 0 && header_data_size < V1_MSG_HEADER_SIZE)
+            || (num_messages == 0 && header_data_size > 0)
+        {
+            return Err(FormatError::InvalidData(
+                "bad object header chunk size".into(),
+            ));
+        }
+
         let total_consumed = 16 + header_data_size;
         if buf.len() < total_consumed {
             return Err(FormatError::BufferTooShort {
@@ -1347,58 +1380,14 @@ impl ObjectHeader {
             });
         }
 
-        let msg_data_start = 16; // offset where message data begins (after 16-byte prefix)
-        let mut pos = msg_data_start;
-        let messages_end = msg_data_start + header_data_size;
-        let mut messages = Vec::with_capacity(num_messages);
-
-        for _ in 0..num_messages {
-            if pos + 8 > messages_end {
-                break; // no more room for a message header
-            }
-
-            let msg_type = u16::from_le_bytes([buf[pos], buf[pos + 1]]);
-            let data_size = u16::from_le_bytes([buf[pos + 2], buf[pos + 3]]) as usize;
-            let msg_flags = buf[pos + 4];
-            let body = buf[..messages_end]
-                .get(pos + 8..pos + 8 + data_size)
-                .unwrap_or_default();
-            check_loaded_message(ObjectFormat::Legacy, msg_type, msg_flags, body)?;
-            // bytes pos+5..pos+8 are reserved
-            pos += 8;
-
-            if pos + data_size > messages_end {
-                return Err(FormatError::InvalidData(format!(
-                    "v1 message data ({} bytes) extends past header boundary",
-                    data_size
-                )));
-            }
-
-            let data = buf[pos..pos + data_size].to_vec();
-            pos += data_size;
-
-            // In v1, messages are padded to 8-byte alignment relative to
-            // the start of the message data region.
-            let rel = pos - msg_data_start;
-            let aligned_rel = (rel + 7) & !7;
-            let aligned_pos = msg_data_start + aligned_rel;
-            if aligned_pos <= messages_end {
-                pos = aligned_pos;
-            }
-
-            // Skip null/padding messages (type 0)
-            if msg_type == 0 {
-                continue;
-            }
-
-            messages.push(ObjectHeaderMessage {
-                msg_type,
-                flags: msg_flags,
-                // A version-1 message envelope has no creation index.
-                creation_index: 0,
-                data,
-            });
+        let mut messages =
+            decode_chunk_messages(ObjectFormat::Legacy, false, &buf[16..total_consumed])?;
+        if messages.len() > num_messages {
+            return Err(FormatError::InvalidData(
+                "bad object header message count".into(),
+            ));
         }
+        messages.retain(|m| m.msg_type != MSG_NIL);
 
         Ok((
             ObjectHeader {
@@ -1437,13 +1426,11 @@ mod tests_v1 {
         let mut msg_data = Vec::new();
         for (msg_type, flags, data) in messages {
             msg_data.extend_from_slice(&msg_type.to_le_bytes());
-            msg_data.extend_from_slice(&(data.len() as u16).to_le_bytes());
+            msg_data.extend_from_slice(&(align_old(data.len()) as u16).to_le_bytes());
             msg_data.push(*flags);
             msg_data.extend_from_slice(&[0u8; 3]); // reserved
             msg_data.extend_from_slice(data);
-            // Pad to 8-byte alignment
-            let aligned = (msg_data.len() + 7) & !7;
-            msg_data.resize(aligned, 0);
+            msg_data.resize(msg_data.len() + align_old(data.len()) - data.len(), 0);
         }
 
         let mut buf = Vec::new();
@@ -1472,7 +1459,7 @@ mod tests_v1 {
         let (hdr, _consumed) = ObjectHeader::decode_v1(&buf).unwrap();
         assert_eq!(hdr.messages.len(), 1);
         assert_eq!(hdr.messages[0].msg_type, 0x03);
-        assert_eq!(hdr.messages[0].data, data);
+        assert_eq!(hdr.messages[0].data, [0xAA, 0xBB, 0xCC, 0, 0, 0, 0, 0]);
     }
 
     #[test]
@@ -1634,6 +1621,97 @@ mod tests_v1 {
             ObjectHeader::decode_v1(&buf).unwrap_err(),
             FormatError::InvalidVersion(5)
         ));
+    }
+
+    fn refused<T: std::fmt::Debug>(result: FormatResult<T>) -> String {
+        match result.unwrap_err() {
+            FormatError::InvalidData(why) => why,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn set_u16(buf: &mut [u8], at: usize, v: u16) {
+        buf[at..at + 2].copy_from_slice(&v.to_le_bytes());
+    }
+
+    #[test]
+    fn a_v1_chunk_is_refused_where_h5o_chunk_deserialize_refuses_it() {
+        let one = build_v1_header(&[(0x03, 0x00, &[1; 8])]);
+        let two = build_v1_header(&[(0x03, 0x00, &[1; 8]), (0x01, 0x00, &[2; 8])]);
+
+        let mut unaligned = one.clone();
+        set_u16(&mut unaligned, 18, 3);
+        assert_eq!(
+            refused(ObjectHeader::decode_v1(&unaligned)),
+            "message not aligned"
+        );
+
+        let mut overrun = one.clone();
+        set_u16(&mut overrun, 18, 16);
+        assert_eq!(
+            refused(ObjectHeader::decode_v1(&overrun)),
+            "message size exceeds buffer end"
+        );
+
+        let mut gap = one.clone();
+        gap[8] += 4;
+        gap.extend_from_slice(&[0; 4]);
+        assert_eq!(
+            refused(ObjectHeader::decode_v1(&gap)),
+            "gap found in early version of file format"
+        );
+
+        let mut uncounted = two.clone();
+        set_u16(&mut uncounted, 2, 1);
+        assert_eq!(
+            refused(ObjectHeader::decode_v1(&uncounted)),
+            "bad object header message count"
+        );
+
+        let mut counted_into_continuations = two;
+        set_u16(&mut counted_into_continuations, 2, 3);
+        assert_eq!(
+            ObjectHeader::decode_v1(&counted_into_continuations)
+                .unwrap()
+                .0
+                .messages
+                .len(),
+            2
+        );
+
+        let mut empty_area = build_v1_header(&[]);
+        set_u16(&mut empty_area, 2, 1);
+        assert_eq!(
+            refused(ObjectHeader::decode_v1(&empty_area)),
+            "bad object header chunk size"
+        );
+        let mut no_count = one;
+        set_u16(&mut no_count, 2, 0);
+        assert_eq!(
+            refused(ObjectHeader::decode_v1(&no_count)),
+            "bad object header chunk size"
+        );
+    }
+
+    #[test]
+    fn a_v2_chunk_tail_is_a_gap_only_in_a_chunk_without_null_messages() {
+        use crate::format::ObjectFormat::Modern;
+        let datatype_then_gap = [0x03, 0, 0, 0, 0xEE, 0xEE];
+        let null_then_gap = [0x00, 0, 0, 0, 0xEE, 0xEE];
+        assert_eq!(
+            decode_chunk_messages(Modern, false, &datatype_then_gap)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            refused(decode_chunk_messages(Modern, false, &null_then_gap)),
+            "gap in chunk with no null messages"
+        );
+        assert_eq!(
+            refused(decode_chunk_messages(Modern, false, &[0x03, 0])),
+            "ran off end of input buffer while decoding"
+        );
     }
 
     #[test]

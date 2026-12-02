@@ -34,7 +34,7 @@ use crate::format::messages::{
     MSG_ATTRIBUTE, MSG_DATASPACE, MSG_DATATYPE, MSG_LINK, MSG_LINK_INFO, MSG_NULL,
     MSG_OBJ_HEADER_CONTINUATION, MSG_SYMBOL_TABLE,
 };
-use crate::format::object_header::{ObjectHeader, ObjectHeaderMessage};
+use crate::format::object_header::{decode_chunk_messages, ObjectHeader, ObjectHeaderMessage};
 use crate::format::sohm::{SharedLocation, SharedMessagePointer};
 use crate::format::{FormatError, UNDEF_ADDR};
 use crate::io::file_handle::FileHandle;
@@ -792,7 +792,7 @@ fn parse_continuation_block(
     track_creation_order: bool,
     out: &mut Vec<ObjectHeaderMessage>,
 ) -> crate::format::FormatResult<()> {
-    if is_v2 {
+    let (format, area) = if is_v2 {
         // "OCHK"(4) signature + messages + checksum(4).
         if cont_buf.len() < 8 {
             return Err(FormatError::BufferTooShort {
@@ -817,75 +817,12 @@ fn parse_continuation_block(
                 computed,
             });
         }
-        let mut pos = 4; // skip "OCHK" signature
-                         // v2 message header: type(1) + size(2) + flags(1) [+ crt_order(2)]
-        let hdr_size = if track_creation_order { 6 } else { 4 };
-        while pos + hdr_size <= msgs_end {
-            let msg_type = u16::from(cont_buf[pos]);
-            let data_size = u16::from_le_bytes([cont_buf[pos + 1], cont_buf[pos + 2]]) as usize;
-            let msg_flags = cont_buf[pos + 3];
-            let body = pos + hdr_size;
-            let body = cont_buf[..msgs_end]
-                .get(body..body + data_size)
-                .unwrap_or_default();
-            crate::format::object_header::check_loaded_message(
-                crate::format::ObjectFormat::Modern,
-                msg_type,
-                msg_flags,
-                body,
-            )?;
-            let creation_index = if track_creation_order {
-                u16::from_le_bytes([cont_buf[pos + 4], cont_buf[pos + 5]])
-            } else {
-                0
-            };
-            pos += hdr_size;
-            if pos + data_size > msgs_end {
-                break;
-            }
-            if msg_type != 0 {
-                out.push(ObjectHeaderMessage {
-                    msg_type,
-                    flags: msg_flags,
-                    creation_index,
-                    data: cont_buf[pos..pos + data_size].to_vec(),
-                });
-            }
-            pos += data_size;
-        }
+        (crate::format::ObjectFormat::Modern, &cont_buf[4..msgs_end])
     } else {
-        // v1 continuation: bare messages, 8-byte aligned, no prefix.
-        let mut pos = 0;
-        while pos + 8 <= cont_buf.len() {
-            let msg_type = u16::from_le_bytes([cont_buf[pos], cont_buf[pos + 1]]);
-            let data_size = u16::from_le_bytes([cont_buf[pos + 2], cont_buf[pos + 3]]) as usize;
-            let msg_flags = cont_buf[pos + 4];
-            let body = cont_buf
-                .get(pos + 8..pos + 8 + data_size)
-                .unwrap_or_default();
-            crate::format::object_header::check_loaded_message(
-                crate::format::ObjectFormat::Legacy,
-                msg_type,
-                msg_flags,
-                body,
-            )?;
-            pos += 8; // type(2) + size(2) + flags(1) + reserved(3)
-            if pos + data_size > cont_buf.len() {
-                break;
-            }
-            if msg_type != 0 {
-                out.push(ObjectHeaderMessage {
-                    msg_type,
-                    flags: msg_flags,
-                    // A version-1 message envelope has no creation index.
-                    creation_index: 0,
-                    data: cont_buf[pos..pos + data_size].to_vec(),
-                });
-            }
-            pos += data_size;
-            pos = (pos + 7) & !7; // v1 8-byte alignment
-        }
-    }
+        (crate::format::ObjectFormat::Legacy, cont_buf)
+    };
+    let messages = decode_chunk_messages(format, track_creation_order, area)?;
+    out.extend(messages.into_iter().filter(|m| m.msg_type != MSG_NULL));
     Ok(())
 }
 
