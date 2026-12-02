@@ -698,6 +698,12 @@ fn nbit_parms_atomic(
     let order = match byte_order {
         ByteOrder::LittleEndian => NBIT_ORDER_LE,
         ByteOrder::BigEndian => NBIT_ORDER_BE,
+        // H5Znbit.c:447-462 at eeba6ab8.
+        ByteOrder::Vax => {
+            return Err(FormatError::InvalidData(
+                "bad datatype endianness order".into(),
+            ))
+        }
     };
     cd.extend([NBIT_ATOMIC, size, order, precision, offset]);
     if offset != 0 || u64::from(precision) != bits {
@@ -1239,6 +1245,12 @@ pub(crate) fn scaleoffset_set_local(
     cd[SO_PARM_ORDER] = match byte_order {
         ByteOrder::LittleEndian => SO_ORDER_LE,
         ByteOrder::BigEndian => SO_ORDER_BE,
+        // H5Z__can_apply_scaleoffset (H5Zscaleoffset.c:781-783 at eeba6ab8).
+        ByteOrder::Vax => {
+            return Err(FormatError::InvalidData(
+                "bad datatype endianness order".into(),
+            ))
+        }
     };
     if matches!(fill, Fill::Undefined) {
         return Ok(cd);
@@ -1721,7 +1733,8 @@ pub(crate) struct IntLayout {
 
 impl IntLayout {
     /// `dt`'s layout, or `None` when `dt` is not a fixed-point integer, a
-    /// bit field or an enum over one.
+    /// bit field or an enum over one, or is one in VAX order, which libhdf5
+    /// can neither encode nor decode for these classes.
     pub(crate) fn of(dt: &DatatypeMessage) -> Option<Self> {
         let (size, byte_order, signed, offset, precision) = match *dt {
             DatatypeMessage::Enum { ref base, .. } => return Self::of(base),
@@ -1740,6 +1753,9 @@ impl IntLayout {
             } => (size, byte_order, false, bit_offset, bit_precision),
             _ => return None,
         };
+        if byte_order == ByteOrder::Vax {
+            return None;
+        }
         Some(Self {
             size: size as usize,
             byte_order,
@@ -1806,6 +1822,7 @@ impl IntLayout {
         let raw = match self.byte_order {
             ByteOrder::LittleEndian => e.iter().rev().fold(0, load),
             ByteOrder::BigEndian => e.iter().fold(0, load),
+            ByteOrder::Vax => unreachable!("IntLayout::of lays out no VAX integer"),
         };
         let bits = (raw >> self.offset) & self.mask();
         let p = self.precision as u32;
@@ -1985,10 +2002,15 @@ pub(crate) struct Conversion {
 impl Conversion {
     /// From the stored image of `dt` to its values, or `None` when the
     /// stored image already is the values: an integer's significant bits
-    /// move to bit 0 and fill the element ([`IntLayout`]). A float other
-    /// than an IEEE 754 interchange format cannot be converted.
+    /// move to bit 0 and fill the element ([`IntLayout`]). A VAX float's
+    /// words are its value; any other float than an IEEE 754 interchange
+    /// format cannot be converted.
     pub(crate) fn unpack(dt: &DatatypeMessage) -> FormatResult<Option<Self>> {
         match dt {
+            DatatypeMessage::FloatingPoint {
+                byte_order: ByteOrder::Vax,
+                ..
+            } => Ok(None),
             DatatypeMessage::FloatingPoint { .. } if !is_standard_ieee_float(dt) => {
                 Err(non_ieee_float())
             }

@@ -1243,6 +1243,8 @@ pub(crate) fn set_local(
     let order_mask = match order {
         Some(ByteOrder::LittleEndian) => SZ_LSB_OPTION_MASK,
         Some(ByteOrder::BigEndian) => SZ_MSB_OPTION_MASK,
+        // H5Z__can_apply_szip (H5Zszip.c:93-96 at eeba6ab8).
+        Some(ByteOrder::Vax) => return Err("invalid datatype endianness order".into()),
         None => return Err("bad datatype endianness order".into()),
     };
     let to_u32 = |v: u64| u32::try_from(v).map_err(|_| format!("{v} does not fit a parameter"));

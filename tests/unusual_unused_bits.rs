@@ -3,7 +3,7 @@
 //! the type in has a checksum (H5Odtype.c:918-928, 1521-1530 at eeba6ab8):
 //! a version-2 header, or for a committed type the type's own header, not the
 //! one pointing at it. A refused attribute stops a lookup that reaches it
-//! ("a" comes first) and the listing; a VAX float so refused is not named.
+//! ("a" comes first) and the listing; a VAX float is refused as any other.
 
 use std::path::Path;
 
@@ -32,7 +32,7 @@ fn unused_bits_are_refused_in_a_header_without_a_checksum() {
                 ("member", Refused),
                 ("attr", AttrsRefused),
                 ("vax_p31", AttrsRefused),
-                ("vax_p32", Attrs { a_opens: false }),
+                ("vax_p32", Attrs { a_opens: true }),
             ],
         ),
         (

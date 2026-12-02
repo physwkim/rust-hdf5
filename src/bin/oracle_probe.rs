@@ -228,6 +228,7 @@ fn order_str(o: &ByteOrder) -> &'static str {
     match o {
         ByteOrder::LittleEndian => "le",
         ByteOrder::BigEndian => "be",
+        ByteOrder::Vax => "vax",
     }
 }
 
@@ -391,6 +392,7 @@ fn enum_value(base: &DatatypeMessage, raw: &[u8]) -> String {
                     *slot = raw[n - 1 - i];
                 }
             }
+            ByteOrder::Vax => unreachable!("a decoded integer is never VAX"),
         }
         if *signed {
             if n == 0 || n >= 16 {

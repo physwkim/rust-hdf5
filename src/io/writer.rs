@@ -15739,7 +15739,7 @@ impl Hdf5Writer {
         }
         let DatatypeMessage::FixedPoint {
             size: 4,
-            byte_order,
+            byte_order: byte_order @ (ByteOrder::LittleEndian | ByteOrder::BigEndian),
             ..
         } = dimension.datatype
         else {
@@ -15774,9 +15774,10 @@ impl Hdf5Writer {
                 }
             };
             let dim: [u8; 4] = at(dimension.offset, 4)?.try_into().expect("4 bytes");
-            let dim = match byte_order {
-                ByteOrder::LittleEndian => u32::from_le_bytes(dim),
-                ByteOrder::BigEndian => u32::from_be_bytes(dim),
+            let dim = if byte_order == ByteOrder::BigEndian {
+                u32::from_be_bytes(dim)
+            } else {
+                u32::from_le_bytes(dim)
             };
             entries.push((path, dim));
         }

@@ -1475,9 +1475,11 @@ pub(crate) const HOST_BYTE_ORDER: ByteOrder = if cfg!(target_endian = "big") {
 };
 
 /// The byte order this build does not read or write natively.
-pub(crate) const FOREIGN_BYTE_ORDER: ByteOrder = match HOST_BYTE_ORDER {
-    ByteOrder::LittleEndian => ByteOrder::BigEndian,
-    ByteOrder::BigEndian => ByteOrder::LittleEndian,
+pub(crate) const FOREIGN_BYTE_ORDER: ByteOrder = if matches!(HOST_BYTE_ORDER, ByteOrder::BigEndian)
+{
+    ByteOrder::LittleEndian
+} else {
+    ByteOrder::BigEndian
 };
 
 /// What a typed access has to do with an element image of a given datatype.
@@ -1487,8 +1489,11 @@ enum ByteOrderAction {
     Keep,
     /// The whole element is one scalar in the foreign order: reverse it.
     SwapElements,
-    /// A composite storing something in the foreign order.
-    Refuse,
+    /// The whole element is a VAX float, whose value no reordering of its
+    /// bytes gives.
+    Vax,
+    /// A composite storing something in this order, the foreign one or VAX.
+    Refuse(ByteOrder),
 }
 
 /// Classify a datatype for a typed access of element width `width`.
@@ -1501,10 +1506,13 @@ enum ByteOrderAction {
 /// rather than silently passed through in the wrong order.
 fn byte_order_action(datatype: &DatatypeMessage, width: usize) -> ByteOrderAction {
     match datatype.scalar_byte_order() {
+        Some(ByteOrder::Vax) => ByteOrderAction::Vax,
         Some(order) if order == FOREIGN_BYTE_ORDER && width > 1 => ByteOrderAction::SwapElements,
         Some(_) => ByteOrderAction::Keep,
-        None if datatype.contains_byte_order(FOREIGN_BYTE_ORDER) => ByteOrderAction::Refuse,
-        None => ByteOrderAction::Keep,
+        None => [FOREIGN_BYTE_ORDER, ByteOrder::Vax]
+            .into_iter()
+            .find(|&order| datatype.contains_byte_order(order))
+            .map_or(ByteOrderAction::Keep, ByteOrderAction::Refuse),
     }
 }
 
@@ -1525,8 +1533,9 @@ pub(crate) fn stored_image_mismatch(
 ) -> Option<&'static str> {
     match byte_order_action(datatype, width) {
         ByteOrderAction::SwapElements => return Some("they are stored in the foreign byte order"),
-        ByteOrderAction::Refuse => {
-            return Some("it is a composite storing members in the foreign byte order")
+        ByteOrderAction::Vax => return Some("they are VAX floats"),
+        ByteOrderAction::Refuse(_) => {
+            return Some("it is a composite storing members in another byte order")
         }
         ByteOrderAction::Keep => {}
     }
@@ -1560,11 +1569,17 @@ pub(crate) fn to_host_byte_order(
                 elem.reverse();
             }
         }
-        ByteOrderAction::Refuse => {
+        ByteOrderAction::Vax => {
             return Err(Hdf5Error::TypeMismatch(format!(
-                "dataset datatype {datatype} stores {FOREIGN_BYTE_ORDER:?} values, which a \
-                 typed read cannot reinterpret element by element; read_raw_bytes() returns \
-                 the image to decode member by member"
+                "dataset datatype {datatype} stores VAX floats, which a typed read cannot \
+                 reinterpret; read_numeric_as() converts them"
+            )))
+        }
+        ByteOrderAction::Refuse(order) => {
+            return Err(Hdf5Error::TypeMismatch(format!(
+                "dataset datatype {datatype} stores {order:?} values, which a typed read \
+                 cannot reinterpret element by element; read_raw_bytes() returns the image to \
+                 decode member by member"
             )))
         }
     }
@@ -1625,10 +1640,14 @@ pub(crate) fn to_stored_byte_order<'a>(
             }
             Ok(std::borrow::Cow::Owned(owned))
         }
-        ByteOrderAction::Refuse => Err(Hdf5Error::TypeMismatch(format!(
-            "dataset datatype {datatype} stores {FOREIGN_BYTE_ORDER:?} values, which a typed \
-             write cannot lay out element by element; write_raw_bytes() takes the image the \
-             caller encodes member by member"
+        ByteOrderAction::Vax => Err(Hdf5Error::TypeMismatch(format!(
+            "dataset datatype {datatype} stores VAX floats, which a typed write does not \
+             convert to; write_raw_bytes() takes the stored words"
+        ))),
+        ByteOrderAction::Refuse(order) => Err(Hdf5Error::TypeMismatch(format!(
+            "dataset datatype {datatype} stores {order:?} values, which a typed write cannot \
+             lay out element by element; write_raw_bytes() takes the image the caller \
+             encodes member by member"
         ))),
     }
 }
@@ -4461,6 +4480,7 @@ pub(crate) mod numeric {
     //! attribute counterpart `H5Attribute::read_numeric_as`).
 
     use crate::error::{Hdf5Error, Result};
+    use crate::format::float_conv::{self, FloatFields};
     use crate::format::messages::datatype::{ByteOrder, DatatypeMessage, IeeeFormat};
     use crate::format::nbit_scaleoffset::IntLayout;
     use crate::io::reader::{read_image_into_new, read_image_into_new_unchecked};
@@ -4476,6 +4496,9 @@ pub(crate) mod numeric {
         F16(ByteOrder),
         F32(ByteOrder),
         F64(ByteOrder),
+        /// A VAX float of 4 or 8 bytes, which reads as an `f32` or `f64` of
+        /// that width does.
+        Vax(FloatFields),
     }
 
     impl SourceKind {
@@ -4485,6 +4508,7 @@ pub(crate) mod numeric {
                 SourceKind::F16(_) => 2,
                 SourceKind::F32(_) => 4,
                 SourceKind::F64(_) => 8,
+                SourceKind::Vax(fields) => fields.size as usize,
             }
         }
     }
@@ -4548,6 +4572,16 @@ pub(crate) mod numeric {
         match *dt {
             DatatypeMessage::FloatingPoint {
                 size,
+                byte_order: ByteOrder::Vax,
+                ..
+            } => match FloatFields::of(dt) {
+                Some(fields) if matches!(size, 4 | 8) => Ok(SourceKind::Vax(fields)),
+                _ => Err(Hdf5Error::TypeMismatch(format!(
+                    "VAX floating-point datatype of {size} bytes is not a width this crate reads",
+                ))),
+            },
+            DatatypeMessage::FloatingPoint {
+                size,
                 byte_order,
                 exponent_size,
                 mantissa_size,
@@ -4603,6 +4637,12 @@ pub(crate) mod numeric {
             }
             SourceKind::F64(order) => {
                 floats::<8, T>(raw, order, &mut out, |b| T::from_f64(f64::from_le_bytes(b)))
+            }
+            SourceKind::Vax(fields) => {
+                for (o, e) in out.iter_mut().zip(raw.chunks_exact(fields.size as usize)) {
+                    *o = T::from_float_bits(float_conv::vax_bits(e), &fields)?;
+                }
+                Ok(())
             }
         }?;
         Ok(out)
@@ -4714,6 +4754,9 @@ pub(crate) mod numeric {
         fn from_u64(v: u64, index: usize) -> Result<Self>;
         fn from_f32(v: f32) -> Result<Self>;
         fn from_f64(v: f64) -> Result<Self>;
+        /// A float of layout `fields` no Rust float shares, its `bits` taken
+        /// little-endian, converted to `Self` as `H5T__conv_f_f` does.
+        fn from_float_bits(bits: u64, fields: &FloatFields) -> Result<Self>;
     }
 
     macro_rules! int_targets {
@@ -4734,6 +4777,9 @@ pub(crate) mod numeric {
                     Err(float_as_int::<$t>())
                 }
                 fn from_f64(_: f64) -> Result<Self> {
+                    Err(float_as_int::<$t>())
+                }
+                fn from_float_bits(_: u64, _: &FloatFields) -> Result<Self> {
                     Err(float_as_int::<$t>())
                 }
             }
@@ -4758,6 +4804,9 @@ pub(crate) mod numeric {
         fn from_f64(_: f64) -> Result<Self> {
             Err(float_as_int::<i128>())
         }
+        fn from_float_bits(_: u64, _: &FloatFields) -> Result<Self> {
+            Err(float_as_int::<i128>())
+        }
     }
 
     impl Sealed for u128 {
@@ -4773,6 +4822,9 @@ pub(crate) mod numeric {
             Err(float_as_int::<u128>())
         }
         fn from_f64(_: f64) -> Result<Self> {
+            Err(float_as_int::<u128>())
+        }
+        fn from_float_bits(_: u64, _: &FloatFields) -> Result<Self> {
             Err(float_as_int::<u128>())
         }
     }
@@ -4803,10 +4855,21 @@ pub(crate) mod numeric {
             Ok(v)
         }
         fn from_f64(_: f64) -> Result<Self> {
-            Err(Hdf5Error::TypeMismatch(
-                "narrowing an f64 dataset to f32 loses precision; read as f64".into(),
-            ))
+            Err(narrowing())
         }
+        fn from_float_bits(bits: u64, fields: &FloatFields) -> Result<Self> {
+            if fields.size != 4 {
+                return Err(narrowing());
+            }
+            let binary32 = float_conv::convert(bits, fields, &FloatFields::BINARY32);
+            Ok(f32::from_bits(binary32 as u32))
+        }
+    }
+
+    fn narrowing() -> Hdf5Error {
+        Hdf5Error::TypeMismatch(
+            "narrowing an f64 dataset to f32 loses precision; read as f64".into(),
+        )
     }
 
     fn int_as_f32() -> Hdf5Error {
@@ -4831,6 +4894,13 @@ pub(crate) mod numeric {
         }
         fn from_f64(v: f64) -> Result<Self> {
             Ok(v)
+        }
+        fn from_float_bits(bits: u64, fields: &FloatFields) -> Result<Self> {
+            Ok(f64::from_bits(float_conv::convert(
+                bits,
+                fields,
+                &FloatFields::BINARY64,
+            )))
         }
     }
 
@@ -8021,13 +8091,9 @@ mod tests {
     /// (its members have their own orders and offsets) and is refused.
     #[test]
     fn to_host_byte_order_converts_scalars_and_refuses_composites() {
-        use crate::dataset::{to_host_byte_order, HOST_BYTE_ORDER};
-        use crate::format::messages::datatype::ByteOrder;
+        use crate::dataset::{to_host_byte_order, FOREIGN_BYTE_ORDER, HOST_BYTE_ORDER};
 
-        let foreign = match HOST_BYTE_ORDER {
-            ByteOrder::LittleEndian => ByteOrder::BigEndian,
-            ByteOrder::BigEndian => ByteOrder::LittleEndian,
-        };
+        let foreign = FOREIGN_BYTE_ORDER;
         let int = |order, size| DatatypeMessage::FixedPoint {
             size,
             byte_order: order,

@@ -6,6 +6,7 @@
 //!   Bytes 4-7: element size (u32 LE)
 //!   Bytes 8+:  class-specific properties
 
+use crate::format::float_conv::FloatFields;
 use crate::format::messages::dataspace::MAX_RANK;
 use crate::format::{FormatContext, FormatError, FormatResult, LibverBound};
 
@@ -24,6 +25,10 @@ const ARRAY_MIN_VERSION: u8 = 2;
 /// compound member offset shrank to `H5VM_limit_enc_size` bytes, and the array
 /// dropped its reserved bytes and dimension permutations (H5Tpkg.h:85-91).
 const DT_VERSION_PACKED: u8 = 3;
+
+/// The version libhdf5 builds its VAX floats at (H5T.c:303, :318 at
+/// eeba6ab8): the first in which bit 6 of a float's bit field means VAX.
+const VAX_FLOAT_VERSION: u8 = 3;
 
 /// The bytes a version-1 compound member spends on the intrinsic 'arrayness'
 /// that the array class replaced: dimensionality (1), reserved (3), dimension
@@ -263,28 +268,22 @@ fn atomic_byte_order(flags0: u8) -> ByteOrder {
     }
 }
 
-/// The byte order of a floating-point message, `None` for `H5T_ORDER_VAX`.
+/// The byte order of a floating-point message.
 ///
 /// A float of version 3 or later also gives bit 6 a meaning: with bit 0 it
 /// is VAX, and without it libhdf5 fails the message with "bad byte order for
-/// datatype message". No other class reads bit 6, and neither does a v1/v2
-/// float.
-///
-/// VAX is a distinct middle-endian layout, not a permutation of the two
-/// orders this crate stores: `H5T_VAX_F8` carries its own exponent bias
-/// (0x401) over otherwise IEEE-shaped fields. Decoding one as little- or
-/// big-endian would hand back numbers the file does not hold, so it is not
-/// modelled.
-fn float_byte_order(flags0: u8, version: u8) -> FormatResult<Option<ByteOrder>> {
-    if version >= 3 && (flags0 & 0x40) != 0 {
+/// datatype message" (H5Odtype.c:193-201 at eeba6ab8). No other class reads
+/// bit 6, and neither does a v1/v2 float.
+fn float_byte_order(flags0: u8, version: u8) -> FormatResult<ByteOrder> {
+    if version >= VAX_FLOAT_VERSION && (flags0 & 0x40) != 0 {
         if (flags0 & 0x01) == 0 {
             return Err(FormatError::InvalidData(
                 "bad byte order for datatype message: bit 6 is set without bit 0".into(),
             ));
         }
-        return Ok(None);
+        return Ok(ByteOrder::Vax);
     }
-    Ok(Some(atomic_byte_order(flags0)))
+    Ok(atomic_byte_order(flags0))
 }
 
 /// A decoded datatype node, or what this crate does not model in it: a node
@@ -907,6 +906,10 @@ const OPAQUE_TAG_MAX: usize = 256;
 pub enum ByteOrder {
     LittleEndian,
     BigEndian,
+    /// `H5T_ORDER_VAX`: 16-bit little-endian words, the most significant
+    /// first. Only a floating-point type has it; libhdf5 encodes no other
+    /// class in it (H5Odtype.c:978-993, :1189-1204 at eeba6ab8).
+    Vax,
 }
 
 /// A member within a compound datatype.
@@ -1391,9 +1394,11 @@ impl DatatypeMessage {
     /// The whole layout is checked — width, bit offset and precision, sign,
     /// exponent and mantissa positions, and the exponent bias — because a
     /// float that differs anywhere cannot be reinterpreted, only converted.
+    /// A VAX-ordered float is none of them, whatever its fields.
     pub fn ieee_format(&self) -> Option<IeeeFormat> {
         let Self::FloatingPoint {
             size,
+            byte_order,
             sign_location,
             bit_offset,
             bit_precision,
@@ -1407,7 +1412,10 @@ impl DatatypeMessage {
         else {
             return None;
         };
-        if *bit_offset != 0 || u32::from(*bit_precision) != size * 8 {
+        if *byte_order == ByteOrder::Vax
+            || *bit_offset != 0
+            || u32::from(*bit_precision) != size * 8
+        {
             return None;
         }
         let layout = (
@@ -1527,6 +1535,18 @@ impl DatatypeMessage {
                 bit_precision,
                 ..
             } => whole_word(*size, *bit_offset, *bit_precision),
+            // H5T_VAX_F{32,64} (H5T.c:1227, :1230 at eeba6ab8).
+            Self::FloatingPoint {
+                byte_order: ByteOrder::Vax,
+                bit_offset: 0,
+                bit_precision,
+                size,
+                ..
+            } => {
+                u32::from(*bit_precision) == size * 8
+                    && FloatFields::of(self)
+                        .is_some_and(|f| f == FloatFields::VAX_F32 || f == FloatFields::VAX_F64)
+            }
             // H5T_IEEE_F{16,32,64}{BE,LE} and H5T_NATIVE_{FLOAT16,FLOAT,DOUBLE}.
             Self::FloatingPoint { .. } => self.ieee_format().is_some(),
             // H5T_C_S1, one ASCII byte padded `H5T_STR_NULLTERM`, and
@@ -1645,10 +1665,9 @@ impl DatatypeMessage {
     /// at 1 (H5T.c:4030), `H5T__array_create` raises an array to 2
     /// (H5Tarray.c:169), `H5T__insert` raises a compound to its newest member
     /// (H5Tcompound.c:458-465), and `H5T_INIT_TYPE_REF_CORE` is born at 4
-    /// (H5T.c:327). The two remaining floors libhdf5 carries — VAX floats at 3
-    /// (H5T.c:205, :220) and complex numbers at 5 (H5Tcomplex.c:142, 2.0 only)
-    /// — need classes this encoder cannot build, so they have nothing to raise
-    /// here.
+    /// (H5T.c:327), as VAX floats are at 3 (H5T.c:303, :318 at eeba6ab8). The
+    /// one remaining floor, complex numbers at 5 (H5Tcomplex.c:142, 2.0 only),
+    /// needs a class this encoder cannot build.
     pub fn message_version(&self, libver: LibverBound) -> u8 {
         let bound = libver.dtype_version();
         match self {
@@ -1661,6 +1680,10 @@ impl DatatypeMessage {
                 .max(ARRAY_MIN_VERSION)
                 .max(base.message_version(libver)),
             Self::VarLenSequence { base } => base.message_version(libver),
+            Self::FloatingPoint {
+                byte_order: ByteOrder::Vax,
+                ..
+            } => VAX_FLOAT_VERSION,
             Self::Reference { kind, .. } => {
                 if kind.is_revised() {
                     REVISED_REFERENCE_MESSAGE_VERSION
@@ -1793,11 +1816,13 @@ impl DatatypeMessage {
                 // byte 0: class | version<<4
                 buf.push(CLASS_FLOATING_POINT | (version << 4));
 
-                // bytes 1-3: class bit-field
-                let mut flags0: u8 = 0;
-                if *byte_order == ByteOrder::BigEndian {
-                    flags0 |= 0x01; // bit 0 of byte order
-                }
+                // bytes 1-3: class bit-field; VAX sets bit 6 beside bit 0
+                // (H5Odtype.c:1050-1061).
+                let mut flags0: u8 = match byte_order {
+                    ByteOrder::LittleEndian => 0,
+                    ByteOrder::BigEndian => 0x01,
+                    ByteOrder::Vax => 0x41,
+                };
                 // bits 4-5: mantissa normalization = 2 (implied leading 1 for IEEE)
                 flags0 |= 0x02 << 4; // IMPLIED = 2
                 buf.push(flags0);
@@ -2029,7 +2054,9 @@ impl DatatypeMessage {
         let modelled = |(dt, consumed)| (Node::Modelled(dt), consumed);
         let node = match class {
             CLASS_FIXED_POINT => Self::decode_fixed_point(buf, flags0, size).map(modelled),
-            CLASS_FLOATING_POINT => Self::decode_floating_point(buf, version, flags0, flags1, size),
+            CLASS_FLOATING_POINT => {
+                Self::decode_floating_point(buf, version, flags0, flags1, size).map(modelled)
+            }
             CLASS_BITFIELD => Self::decode_bitfield(buf, flags0, size).map(modelled),
             CLASS_OPAQUE => Self::decode_opaque(buf, flags0, size).map(modelled),
             CLASS_STRING => Self::decode_string(flags0, size).map(modelled),
@@ -2119,7 +2146,7 @@ impl DatatypeMessage {
         flags0: u8,
         flags1: u8,
         size: u32,
-    ) -> FormatResult<(Node, usize)> {
+    ) -> FormatResult<(Self, usize)> {
         if buf.len() < 20 {
             return Err(FormatError::BufferTooShort {
                 needed: 20,
@@ -2166,15 +2193,8 @@ impl DatatypeMessage {
                 )));
             }
         }
-        let Some(byte_order) = byte_order else {
-            return Ok((
-                Node::Unmodelled("VAX byte order (H5T_ORDER_VAX)".into()),
-                20,
-            ));
-        };
-
         Ok((
-            Node::Modelled(Self::FloatingPoint {
+            Self::FloatingPoint {
                 size,
                 byte_order,
                 sign_location,
@@ -2185,7 +2205,7 @@ impl DatatypeMessage {
                 mantissa_location,
                 mantissa_size,
                 exponent_bias,
-            }),
+            },
             20,
         ))
     }
@@ -2932,22 +2952,50 @@ mod tests {
         0x34, 0x01, 0x04, 0x00, 0x00,
     ];
 
-    /// VAX is a middle-endian layout with its own bias, not a permutation of
-    /// the two orders this crate stores, so it is named and refused instead of
-    /// decoded as the big-endian its bit 0 alone would say.
+    /// VAX is its own byte order, not the big-endian its bit 0 alone would
+    /// say, and it is written back as libhdf5 writes it at every bound: the
+    /// float's version stays 3, the version VAX needs.
     #[test]
-    fn decode_rejects_vax_byte_order() {
-        let err = DatatypeMessage::decode(&VAX_F8_MESSAGE, &ctx()).unwrap_err();
-        assert!(
-            matches!(&err, FormatError::UnsupportedFeature(m) if m.contains("VAX")),
-            "unexpected error: {err:?}"
+    fn vax_byte_order_decodes_and_encodes_as_libhdf5_does() {
+        let (decoded, consumed) = DatatypeMessage::decode(&VAX_F8_MESSAGE, &ctx()).unwrap();
+        assert_eq!(consumed, VAX_F8_MESSAGE.len());
+        assert_eq!(
+            decoded,
+            DatatypeMessage::FloatingPoint {
+                size: 8,
+                byte_order: ByteOrder::Vax,
+                sign_location: 63,
+                bit_offset: 0,
+                bit_precision: 64,
+                exponent_location: 52,
+                exponent_size: 11,
+                mantissa_location: 0,
+                mantissa_size: 52,
+                exponent_bias: 0x401,
+            }
         );
+        assert!(decoded.is_predefined());
+        assert_eq!(decoded.ieee_format(), None);
+        for libver in [
+            LibverBound::Earliest,
+            LibverBound::V18,
+            LibverBound::V110,
+            LibverBound::V112,
+            LibverBound::V114,
+            LibverBound::V200,
+        ] {
+            assert_eq!(
+                decoded.encode_at(&ctx(), libver),
+                VAX_F8_MESSAGE,
+                "{libver:?}"
+            );
+        }
     }
 
     /// A VAX float leaving most of its bits unused is refused where libhdf5
-    /// checks that, so it is named only where libhdf5 reads it.
+    /// checks that, and read where it does not.
     #[test]
-    fn vax_float_with_unusual_unused_bits_is_named_only_where_relaxed() {
+    fn vax_float_with_unusual_unused_bits_is_refused_only_where_checked() {
         let mut msg = VAX_F8_MESSAGE;
         msg[10] = 31;
         let strict = DatatypeMessage::decode_in(&msg, || Ok::<_, FormatError>(false)).unwrap_err();
@@ -2955,11 +3003,8 @@ mod tests {
             matches!(&strict, FormatError::InvalidData(m) if m.contains("unused bits")),
             "{strict:?}"
         );
-        let relaxed = DatatypeMessage::decode(&msg, &ctx()).unwrap_err();
-        assert!(
-            matches!(&relaxed, FormatError::UnsupportedFeature(m) if m.contains("VAX")),
-            "{relaxed:?}"
-        );
+        let (relaxed, _) = DatatypeMessage::decode(&msg, &ctx()).unwrap();
+        assert_eq!(relaxed.scalar_byte_order(), Some(ByteOrder::Vax));
     }
 
     /// Bit 6 is the VAX flag only for a floating-point message of version 3 or

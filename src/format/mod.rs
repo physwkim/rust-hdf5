@@ -11,6 +11,7 @@ pub mod chunk_index;
 pub mod creation_order;
 pub mod dense_attr;
 pub mod dense_link;
+pub(crate) mod float_conv;
 pub mod fractal_heap;
 pub mod fractal_heap_write;
 pub mod free_space;
