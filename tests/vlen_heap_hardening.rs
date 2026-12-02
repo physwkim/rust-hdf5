@@ -228,7 +228,9 @@ fn empty_vlen_creators_write_no_collection() {
                 );
             }
             _ => {
-                assert!(read.attr_names().unwrap().contains(&"v".to_string()));
+                let attr = read.attr("v").unwrap();
+                assert_eq!(attr.shape().unwrap(), [0]);
+                assert_eq!(attr.read_strings().unwrap(), Vec::<String>::new());
             }
         }
         drop(read);

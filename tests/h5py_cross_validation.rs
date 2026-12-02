@@ -351,10 +351,10 @@ fn c_vlen_string_attrs_readable_as_str_by_h5py() {
 /// Array attributes: variable-length string arrays and numeric arrays written
 /// via the public setters must come back through h5py as 1-D arrays — `str`
 /// elements for the vlen-string arrays and a numpy int array for the numeric
-/// ones — on the root group, a sub-group, and a dataset.
+/// ones — on the root group, a sub-group, and a dataset. They must also read
+/// back here, with their shape, without h5py.
 #[test]
 fn arr_string_and_numeric_array_attrs_readable_by_h5py() {
-    let Some(py) = python() else { return };
     let path = tmp("arr_array_attrs");
     {
         let file = H5File::create(&path).unwrap();
@@ -377,8 +377,30 @@ fn arr_string_and_numeric_array_attrs_readable_by_h5py() {
             .unwrap()
             .write_string_array(&["x", "y"])
             .unwrap();
+        ds.new_attr::<VarLenUnicode>()
+            .shape(())
+            .create("title")
+            .unwrap()
+            .write_string("t")
+            .unwrap();
         file.close().unwrap();
     }
+    {
+        let file = H5File::open(&path).unwrap();
+        let names = file.attr("names").unwrap();
+        assert_eq!(names.shape().unwrap(), [3]);
+        assert_eq!(names.read_strings().unwrap(), ["alpha", "beta", "gamma"]);
+        assert_eq!(file.attr("ids").unwrap().shape().unwrap(), [3]);
+        let labels = file.root_group().group("grp").unwrap().attr("labels").unwrap();
+        assert_eq!(labels.read_strings().unwrap(), ["p", "qq"]);
+        let ds = file.dataset("data").unwrap();
+        assert_eq!(ds.attr("tags").unwrap().read_strings().unwrap(), ["x", "y"]);
+        // A scalar has no dimensions, which is what tells it from a 1-element array.
+        let title = ds.attr("title").unwrap();
+        assert_eq!(title.shape().unwrap(), Vec::<usize>::new());
+        assert_eq!(title.read_strings().unwrap(), ["t"]);
+    }
+    let Some(py) = python() else { return };
     read_back_with_h5py(
         py,
         &path,

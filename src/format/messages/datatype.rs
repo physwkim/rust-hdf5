@@ -1233,14 +1233,13 @@ impl DatatypeMessage {
                 // bytes 4-7: element size
                 buf.extend_from_slice(&vlen_size.to_le_bytes());
 
-                // Properties: base type -- 1 byte char (class 3 string, size 1)
-                // This is a minimal fixed-string type with size=1.
-                let base_type = Self::FixedString {
-                    size: 1,
-                    padding: 0,
-                    charset: *charset,
-                };
-                let base_encoded = base_type.encode_at(ctx, libver);
+                // Properties: base type -- `H5T_NATIVE_UCHAR`, the parent
+                // `H5T__set_size` gives a string made variable-length
+                // (H5T.c). A 1-byte fixed string here has no conversion
+                // path in libhdf5, so `H5Aread`/`H5Dread` into a vlen
+                // string memory type fails and h5dump shows
+                // `unknown_one_character_type`.
+                let base_encoded = Self::u8_type().encode_at(ctx, libver);
                 buf.extend_from_slice(&base_encoded);
 
                 buf
@@ -2092,7 +2091,9 @@ mod tests {
     /// the file. The pad is the high nibble of the first flag byte and the
     /// character set the low nibble of the second (`H5Odtype.c`), and the
     /// parent libhdf5 stores is an unsigned 8-bit integer, not a 1-byte
-    /// string — which is why only the decode is asserted against these bytes.
+    /// string. The encoder must produce the same bytes: with any other parent
+    /// libhdf5 finds no conversion to its vlen string memory type, so
+    /// `H5Aread`/`H5Dread` of the value fail.
     #[test]
     fn decode_vlen_string_pad_from_libhdf5() {
         let nullterm: [u8; 20] = [
@@ -2109,6 +2110,7 @@ mod tests {
                 charset: 0,
             }
         );
+        assert_eq!(decoded.encode(&ctx()), nullterm);
 
         // The same type with H5T_STR_NULLPAD and H5T_CSET_UTF8.
         let mut nullpad = nullterm;
@@ -2122,6 +2124,7 @@ mod tests {
                 charset: 1,
             }
         );
+        assert_eq!(decoded.encode(&ctx()), nullpad);
     }
 
     /// The pad survives an encode/decode round trip, which is what lets a

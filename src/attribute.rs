@@ -377,6 +377,41 @@ impl H5Attribute {
         let attr = self.read_attr.as_ref().ok_or_else(|| {
             Hdf5Error::InvalidState("attribute has no read data (write-mode handle?)".into())
         })?;
+        self.string_value(attr)
+    }
+
+    /// The attribute's dimensions; empty for a scalar (read mode only).
+    pub fn shape(&self) -> Result<Vec<usize>> {
+        let attr = self.read_attr.as_ref().ok_or_else(|| {
+            Hdf5Error::InvalidState("attribute has no read data (write-mode handle?)".into())
+        })?;
+        Ok(attr.dataspace.dims.iter().map(|&d| d as usize).collect())
+    }
+
+    /// Read every element of a string attribute (scalar or array, fixed or
+    /// variable length), in row-major order.
+    pub fn read_strings(&self) -> Result<Vec<String>> {
+        let attr = self.read_attr.as_ref().ok_or_else(|| {
+            Hdf5Error::InvalidState("attribute has no read data (write-mode handle?)".into())
+        })?;
+        let n: usize = attr.dataspace.dims.iter().map(|&d| d as usize).product();
+        if n == 0 {
+            return Ok(Vec::new());
+        }
+        let elem = attr.data.len() / n;
+        attr.data
+            .chunks_exact(elem)
+            .map(|bytes| {
+                let one = AttributeMessage {
+                    data: bytes.to_vec(),
+                    ..attr.clone()
+                };
+                self.string_value(&one)
+            })
+            .collect()
+    }
+
+    fn string_value(&self, attr: &AttributeMessage) -> Result<String> {
         let inner = borrow_inner(&self.file_inner);
         match &*inner {
             H5FileInner::Reader(reader) => Ok(reader.attr_string_value(attr)?),
