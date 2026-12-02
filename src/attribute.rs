@@ -76,9 +76,11 @@ pub(crate) enum Owner {
     Dataset(usize),
     /// The group at this path.
     Group(String),
-    /// The object at this path, which no dataset of a write session models: a
-    /// committed type, an object the reopen kept by its bytes, or any object
-    /// of a file open for reading.
+    /// The committed datatype at this path.
+    Datatype(String),
+    /// The object at this path, which no dataset of a write session models:
+    /// an object the reopen kept by its bytes, or any object of a file open
+    /// for reading.
     Unmodelled(String),
 }
 
@@ -113,6 +115,18 @@ impl H5Attribute {
         }
     }
 
+    /// A handle on `attr_msg`, read from the committed datatype at `path`.
+    pub(crate) fn new_datatype(
+        file_inner: SharedInner,
+        path: String,
+        attr_msg: AttributeMessage,
+    ) -> Self {
+        Self {
+            owner: Owner::Datatype(path.clone()),
+            ..Self::new_reader(file_inner, path, attr_msg)
+        }
+    }
+
     pub(crate) fn new_live(
         file_inner: SharedInner,
         ds_index: usize,
@@ -143,6 +157,7 @@ impl H5Attribute {
             Owner::Dataset(index) => Ok(crate::io::writer::AttrTarget::Dataset(*index)),
             Owner::Group(path) if path == "/" => Ok(crate::io::writer::AttrTarget::Root),
             Owner::Group(path) => Ok(crate::io::writer::AttrTarget::Group(path)),
+            Owner::Datatype(path) => Ok(crate::io::writer::AttrTarget::Datatype(path)),
             Owner::Unmodelled(path) if writer.is_kept(path) => {
                 Ok(crate::io::writer::AttrTarget::Kept(path))
             }

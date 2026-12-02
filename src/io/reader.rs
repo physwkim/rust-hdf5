@@ -1604,6 +1604,11 @@ impl CommittedDatatypeInfo {
     pub fn attributes(&self) -> &ObjectAttributes {
         &self.attributes
     }
+
+    /// This type with `attributes` in place of what its header holds.
+    pub(crate) fn with_attributes(self, attributes: ObjectAttributes) -> Self {
+        Self { attributes, ..self }
+    }
 }
 
 /// An attribute and the reader of the file it was read from, which a

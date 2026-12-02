@@ -1870,6 +1870,8 @@ pub enum AttrTarget<'a> {
     /// The attributes of an object the reopen kept by its bytes, or of one
     /// inside it, by full path.
     Kept(&'a str),
+    /// A committed datatype's attributes, by full path.
+    Datatype(&'a str),
 }
 
 #[derive(Clone, Copy)]
@@ -3098,6 +3100,9 @@ pub struct CommittedDatatype {
     pub links: Vec<DatatypeLink>,
     /// The committed type.
     pub datatype: DatatypeMessage,
+    /// Its own attributes, which `H5Acreate` puts on a committed type as on
+    /// any object.
+    pub(crate) attributes: AttributeSet,
     pub(crate) source: TypeHeader,
     /// Where its object header is; see [`addr`](Self::addr).
     pub(crate) header_addr: u64,
@@ -3119,28 +3124,27 @@ pub struct DatatypeLink {
 pub(crate) enum TypeHeader {
     /// Committed in this session: the type and these times.
     Built { times: HeaderTimes },
-    /// Found by a reopen: its header as stored, less the reference count,
-    /// continuations and padding a rewrite lays out again, so that changing
+    /// Found by a reopen: its header as stored, holding the datatype message
+    /// and a version-1 header's modification time; the rest a rewrite lays
+    /// out again or carries (see [`Hdf5Writer::carried`]), so that changing
     /// the count changes nothing else. `unseen` counts the references to it
     /// no registry models, such as links inside groups kept by their bytes.
     Carried {
         header: ObjectHeader,
         format: ObjectFormat,
         unseen: u32,
-        /// Why the attributes `header` carries do not read back whole, if
-        /// they do not.
-        unread: Option<String>,
     },
 }
 
 impl CommittedDatatype {
     /// A type a reopen found, before the links naming it are placed in the
     /// group registry, and the header the file holds for it.
-    fn carried(parts: DatatypeParts) -> (Self, OnDiskHeader) {
+    fn carried(parts: DatatypeParts) -> (Self, OnDiskHeader, TypeAttrStorage) {
         let DatatypeParts {
             datatype,
             stored,
-            unread,
+            attributes,
+            storage,
         } = parts;
         let crate::io::object_header_io::StoredHeader {
             mut header,
@@ -3149,24 +3153,23 @@ impl CommittedDatatype {
             nlink,
         } = stored;
         header.messages.retain(|m| {
-            !matches!(
-                m.msg_type,
-                MSG_NULL | MSG_OBJ_HEADER_CONTINUATION | MSG_OBJ_REF_COUNT
-            )
+            m.msg_type == MSG_DATATYPE
+                || (format == ObjectFormat::Legacy
+                    && matches!(m.msg_type, MSG_MOD_TIME | MSG_MOD_TIME_OLD))
         });
         let header_addr = blocks.first().map_or(0, |&(addr, _)| addr);
         let carried = Self {
             links: Vec::new(),
             datatype,
+            attributes,
             source: TypeHeader::Carried {
                 header,
                 format,
                 unseen: 0,
-                unread,
             },
             header_addr,
         };
-        (carried, OnDiskHeader::clean(blocks, nlink))
+        (carried, OnDiskHeader::clean(blocks, nlink), storage)
     }
 
     /// Its object header's address, or 0 before one is written: the
@@ -3697,11 +3700,22 @@ struct DenseCarry {
 }
 
 /// A committed datatype the reopen found: the type, its header as stored,
-/// and why its attributes do not read back whole, if they do not.
+/// and its attributes, as every object's are taken.
 struct DatatypeParts {
     datatype: DatatypeMessage,
     stored: crate::io::object_header_io::StoredHeader,
-    unread: Option<String>,
+    attributes: AttributeSet,
+    storage: TypeAttrStorage,
+}
+
+/// What a reopened committed type's header brings to the maps an attribute
+/// set's scope keys: the messages its rewrite carries as read, see
+/// [`carried_messages`], and its attribute storage.
+struct TypeAttrStorage {
+    carried: Vec<ObjectHeaderMessage>,
+    dense: Option<AttributeInfoMessage>,
+    attr_info: Option<AttrInfo>,
+    phase: Option<AttrPhaseChange>,
 }
 
 fn unread_attributes(e: impl std::fmt::Display) -> String {
@@ -4247,11 +4261,33 @@ impl<'a> ReopenWalk<'a> {
             )),
             (Some(ObjectClass::Datatype), Some(datatype), ..) => {
                 match crate::io::object_header_io::read_stored_header(handle, meta, addr) {
-                    Ok(stored) => Ok(ObjectPlan::Datatype(Box::new(DatatypeParts {
-                        datatype,
-                        stored,
-                        unread: attributes.unread().map(str::to_string),
-                    }))),
+                    Ok(stored) => {
+                        // Its shared references go back as they were read, as
+                        // the whole header did before its attributes were a
+                        // set: the reopen counts what they name among what it
+                        // does not model, and keeps no type holding a heap one.
+                        let leading = match &attributes {
+                            AttributeSet::Unread { leading, .. } => Some(leading.len()),
+                            _ => None,
+                        };
+                        let carried = carried_messages(
+                            &stored.header,
+                            stored.format,
+                            &[MSG_DATATYPE],
+                            leading,
+                        );
+                        Ok(ObjectPlan::Datatype(Box::new(DatatypeParts {
+                            datatype,
+                            stored,
+                            attributes,
+                            storage: TypeAttrStorage {
+                                carried,
+                                dense: dense_attrs,
+                                attr_info,
+                                phase: header.attr_phase_change,
+                            },
+                        })))
+                    }
                     Err(e) => Ok(ObjectPlan::preserve(
                         kind,
                         format!("its object header does not read as stored: {e}"),
@@ -6519,6 +6555,16 @@ struct HeaderLayout {
     root: Option<HeaderPlacement>,
     /// `(adopted index, placement)`, in write order.
     adopted: Vec<(usize, HeaderPlacement)>,
+    /// `(committed datatype index, placement)`, placed before the rest.
+    types: Vec<(usize, HeaderPlacement)>,
+}
+
+/// The committed datatype headers one finalize placed.
+struct PlacedTypes {
+    /// The types whose header moved off the address the file names.
+    moved: HashSet<usize>,
+    /// `(committed datatype index, placement)` of each header to write.
+    placed: Vec<(usize, HeaderPlacement)>,
 }
 
 /// The object headers one finalize writes; every other object keeps the
@@ -6532,6 +6578,8 @@ struct HeaderPlan {
     root: bool,
     /// Indices into [`Hdf5Writer::adopted`].
     adopted: Vec<usize>,
+    /// Committed datatype registry indices.
+    types: Vec<usize>,
 }
 
 /// An object the reopen kept by its bytes whose attributes this session
@@ -6705,6 +6753,8 @@ pub(crate) enum AttrScope {
     /// An object the reopen kept by its bytes, by index into
     /// [`Hdf5Writer::adopted`].
     Kept(usize),
+    /// A committed datatype, by registry index.
+    Datatype(usize),
 }
 
 /// Which group's link list a prepared dense layout belongs to.
@@ -8132,6 +8182,7 @@ impl Hdf5Writer {
         // sharing one points at its entry, one entry per header however many
         // links name it.
         let mut types: Vec<CommittedDatatype> = Vec::new();
+        let mut type_storage: Vec<TypeAttrStorage> = Vec::new();
         let mut type_headers: HashMap<u64, OnDiskHeader> = HashMap::new();
         let mut type_paths: Vec<Vec<String>> = Vec::new();
         let mut type_at: HashMap<u64, usize> = HashMap::new();
@@ -8140,55 +8191,67 @@ impl Hdf5Writer {
                 Some(&i) => type_paths[i].push(entry.path),
                 None => {
                     type_at.insert(entry.address, types.len());
-                    let (t, held) = CommittedDatatype::carried(parts);
+                    let (t, held, storage) = CommittedDatatype::carried(parts);
                     type_headers.insert(t.addr(), held);
                     types.push(t);
+                    type_storage.push(storage);
                     type_paths.push(vec![entry.path]);
                 }
             }
         }
+        let named_by_types: Vec<u64> = types
+            .iter()
+            .flat_map(|t| t.attributes.modelled())
+            .filter_map(AttributeEntry::named_type)
+            .collect();
         // A type no link the walk followed names is registered unnamed: its
-        // count still has to move with the datasets and attributes sharing it.
-        let mut register_type = |addr: u64, datatype: &DatatypeMessage| {
-            if let Some(&i) = type_at.get(&addr) {
-                return Ok(i);
-            }
-            match crate::io::object_header_io::read_stored_header(&handle, &meta, addr) {
-                Ok(stored)
-                    if crate::io::reader::ObjectClass::of(&stored.header)
-                        == Some(crate::io::reader::ObjectClass::Datatype) =>
-                {
-                    let collected = crate::io::reader::collect_object_attributes(
-                        &handle,
-                        &meta,
-                        &stored.header,
-                        stored.format,
-                        addr,
-                    );
-                    let unread =
-                        take_reopened_attributes(collected, &format!("the object at {addr:#x}"))
-                            .err()
-                            .map(unread_attributes);
-                    type_at.insert(addr, types.len());
-                    let (t, held) = CommittedDatatype::carried(DatatypeParts {
-                        datatype: datatype.clone(),
-                        stored,
-                        unread,
-                    });
-                    type_headers.insert(t.addr(), held);
-                    types.push(t);
-                    type_paths.push(Vec::new());
-                    Ok(types.len() - 1)
+        // count still has to move with the datasets and attributes sharing
+        // it, the attributes of the types registered here included.
+        let shares = sohm.is_some();
+        let mut register_type = |addr: u64| {
+            let mut pending = vec![addr];
+            while let Some(at) = pending.pop() {
+                if type_at.contains_key(&at) {
+                    continue;
                 }
-                Ok(_) => Err(format!(
-                    "the object its datatype pointer names, at {addr:#x}, is not a committed \
-                     datatype"
-                )),
-                Err(e) => Err(format!(
-                    "the committed datatype its datatype pointer names does not read: {e}"
-                )),
+                let parts = match ReopenWalk::new(&handle, &meta, root_addr, shares).plan(at) {
+                    Ok(ObjectPlan::Datatype(parts)) => parts,
+                    Ok(ObjectPlan::Preserve { why, .. }) => {
+                        return Err(format!(
+                            "the committed datatype at {at:#x} cannot be modelled: {why}"
+                        ))
+                    }
+                    Ok(_) => {
+                        return Err(format!(
+                            "the object a datatype pointer names, at {at:#x}, is not a \
+                             committed datatype"
+                        ))
+                    }
+                    Err(e) => {
+                        return Err(format!(
+                            "the committed datatype a datatype pointer names does not read: {e}"
+                        ))
+                    }
+                };
+                type_at.insert(at, types.len());
+                let (t, held, storage) = CommittedDatatype::carried(*parts);
+                pending.extend(
+                    t.attributes
+                        .modelled()
+                        .iter()
+                        .filter_map(AttributeEntry::named_type),
+                );
+                type_headers.insert(t.addr(), held);
+                types.push(t);
+                type_storage.push(storage);
+                type_paths.push(Vec::new());
             }
+            Ok(type_at[&addr])
         };
+        for addr in named_by_types {
+            // One whose pointer names no type is written back literal.
+            register_type(addr).ok();
+        }
         // Objects the loop below could not rebuild, by header address, so the
         // other links to one are preserved with it rather than left pointing
         // at a registry entry that is no longer there.
@@ -8292,10 +8355,7 @@ impl Hdf5Writer {
                 _ => "chunk index",
             };
             let held = OnDiskHeader::clean(std::mem::take(&mut parts.header_blocks), parts.nlink);
-            let committed = parts
-                .committed_type
-                .map(|addr| register_type(addr, &parts.datatype))
-                .transpose();
+            let committed = parts.committed_type.map(&mut register_type).transpose();
             let rebuilt = committed.and_then(|committed| {
                 if parts.external.is_some()
                     && !matches!(parts.layout, DataLayoutMessage::Contiguous { .. })
@@ -8453,16 +8513,21 @@ impl Hdf5Writer {
         // An attribute built on a committed type shares it as a dataset does
         // (`H5O__attr_link`). One whose pointer names no type is written back
         // literal.
-        let mut attribute_shares: Vec<usize> = Vec::new();
-        for attr in std::iter::once(&root_attributes)
+        for addr in std::iter::once(&root_attributes)
             .chain(groups.iter().map(|g| &g.attributes))
             .chain(existing_datasets.iter().map(|d| &d.attributes))
             .flat_map(AttributeSet::modelled)
+            .filter_map(AttributeEntry::named_type)
         {
-            if let (Some(addr), Some(message)) = (attr.named_type(), attr.readable()) {
-                attribute_shares.extend(register_type(addr, &message.datatype).ok());
-            }
+            register_type(addr).ok();
         }
+        let attribute_shares: Vec<usize> = std::iter::once(&root_attributes)
+            .chain(groups.iter().map(|g| &g.attributes))
+            .chain(existing_datasets.iter().map(|d| &d.attributes))
+            .chain(types.iter().map(|t| &t.attributes))
+            .flat_map(AttributeSet::modelled)
+            .filter_map(|a| type_at.get(&a.named_type()?).copied())
+            .collect();
 
         // What a type's stored count holds beyond the links, datasets and
         // attributes registered here: links and sharers inside objects kept by
@@ -8746,6 +8811,13 @@ impl Hdf5Writer {
             attr_infos.extend(dense.attr_info.map(|a| (AttrScope::Group(gidx), a)));
             link_counters.extend(dense.link_counter.map(|c| (LinkScope::Group(gidx), c)));
         }
+        for (i, storage) in type_storage.into_iter().enumerate() {
+            let scope = AttrScope::Datatype(i);
+            dense_attributes.extend(storage.dense.map(|a| (scope, a)));
+            attr_infos.extend(storage.attr_info.map(|a| (scope, a)));
+            attr_phase_change.extend(storage.phase.map(|p| (scope, p)));
+            carried_by_object.insert(scope, storage.carried);
+        }
         let dense_kept_links: HashSet<LinkScope> = dense_links.keys().copied().collect();
         let dense_kept_attrs: HashSet<AttrScope> = dense_attributes.keys().copied().collect();
 
@@ -8955,9 +9027,13 @@ impl Hdf5Writer {
         *writer.link_orders.lock() = link_orders;
         // The table this reopen lays out afresh reassigns every heap ID a
         // dense attribute record holds.
+        // A committed type's hold none: its attributes are offered to no
+        // index, and one holding a heap ID refuses the open above.
         if writer.rebuilds_shared_messages() {
             for &scope in &dense_kept_attrs {
-                writer.reattribute(scope);
+                if !matches!(scope, AttrScope::Datatype(_)) {
+                    writer.reattribute(scope);
+                }
             }
         }
         Ok(writer)
@@ -9888,27 +9964,33 @@ impl Hdf5Writer {
         }
         let count = self.committed_datatypes.lock().len();
         for i in 0..count {
-            let (why, link, addr) = {
-                let reg = self.committed_datatypes.lock();
-                let TypeHeader::Carried {
-                    unread: Some(why), ..
-                } = &reg[i].source
-                else {
-                    continue;
-                };
-                (why.clone(), reg[i].links.first().cloned(), reg[i].addr())
+            let Some(why) = self.committed_datatypes.lock()[i]
+                .attributes
+                .unread()
+                .map(str::to_string)
+            else {
+                continue;
             };
             if self.committed_datatype_refcount(i) > 0
                 && self.committed_datatype_refcount_without(i, release) == 0
             {
-                let path = link.map_or_else(
-                    || format!("the committed datatype at {addr:#x}"),
-                    |l| format!("/{}", self.link_full_path(l.parent, &l.name)),
-                );
-                return refuse(&path, &why);
+                return refuse(&self.committed_datatype_path(i), &why);
             }
         }
         Ok(())
+    }
+
+    /// The path of committed datatype `index`'s first name, or where its
+    /// header is when nothing names it.
+    fn committed_datatype_path(&self, index: usize) -> String {
+        let (link, addr) = {
+            let reg = self.committed_datatypes.lock();
+            (reg[index].links.first().cloned(), reg[index].addr())
+        };
+        link.map_or_else(
+            || format!("the committed datatype at {addr:#x}"),
+            |l| format!("/{}", self.link_full_path(l.parent, &l.name)),
+        )
     }
 
     /// Collect the live (not soft-deleted) members of `gidx`'s subtree,
@@ -10904,6 +10986,7 @@ impl Hdf5Writer {
                 creation_seq: seq,
             }],
             datatype,
+            attributes: AttributeSet::default(),
             source: TypeHeader::Built {
                 times: self.created_object_times(),
             },
@@ -11025,7 +11108,14 @@ impl Hdf5Writer {
             })
             .sum();
         let root_shares = attribute_shares(AttrScope::Root, &self.root_attributes.lock());
-        unseen + linked + dataset_shares + group_shares + root_shares
+        let type_shares: u32 = self
+            .committed_datatypes
+            .lock()
+            .iter()
+            .enumerate()
+            .map(|(t, d)| attribute_shares(AttrScope::Datatype(t), &d.attributes))
+            .sum();
+        unseen + linked + dataset_shares + group_shares + root_shares + type_shares
     }
 
     /// Append the link naming each committed datatype whose parent group is
@@ -11035,7 +11125,7 @@ impl Hdf5Writer {
     ///
     /// Only a live group's links are collected, and a live parent is itself a
     /// reference, so every address named here belongs to a header
-    /// `write_committed_datatype_headers` wrote.
+    /// `place_committed_datatype_headers` placed or kept.
     fn push_committed_datatypes(&self, links: &mut Vec<Member>, parent: Option<usize>) {
         for (i, cd) in self.committed_datatypes_vec().iter().enumerate() {
             for link in cd.links.iter().filter(|l| l.parent == parent) {
@@ -11758,6 +11848,10 @@ impl Hdf5Writer {
             AttrScope::Group(gi) => self.grp(gi).lock().attributes.modelled().to_vec(),
             AttrScope::Dataset(i) => self.ds(i).lock().attributes.modelled().to_vec(),
             AttrScope::Kept(k) => self.adopted.lock()[k].attributes.clone(),
+            AttrScope::Datatype(i) => self.committed_datatypes.lock()[i]
+                .attributes
+                .modelled()
+                .to_vec(),
         };
         // Snapshot first: resolving a path locks group and dataset slots.
         let values: Vec<(String, Vec<String>, usize)> = self
@@ -11892,6 +11986,10 @@ impl Hdf5Writer {
                 let m = ds.lock();
                 takes(&m.attributes, &m.name)
             }
+            AttrScope::Datatype(i) => {
+                let path = self.committed_datatype_path(i);
+                takes(&self.committed_datatypes.lock()[i].attributes, &path)
+            }
             AttrScope::Kept(_) => Ok(scope),
         }
     }
@@ -11907,6 +12005,17 @@ impl Hdf5Writer {
                 self.group_index(&path).map(AttrScope::Group)
             }
             AttrTarget::Kept(path) => self.adopt_kept(&self.resolve_path(path)?),
+            AttrTarget::Datatype(path) => {
+                let path = self.resolve_path(path)?;
+                if self.kept_link(&path).is_some() {
+                    return self.adopt_kept(&path);
+                }
+                self.live_datatype_named(&path)
+                    .map(AttrScope::Datatype)
+                    .ok_or_else(|| {
+                        self.absent(&path, || format!("no committed datatype named '/{path}'"))
+                    })
+            }
             AttrTarget::Dataset(index) => {
                 let count = self.dataset_count();
                 if index >= count {
@@ -13750,7 +13859,7 @@ impl Hdf5Writer {
             Some(info) if format == ObjectFormat::Modern && !self.attributes_carried(scope) => info,
             _ => {
                 for attr in attributes {
-                    let (flags, body) = self.share_attribute(attr, owner);
+                    let (flags, body) = self.scope_attribute(scope, attr, owner);
                     header.add_message_indexed(
                         MSG_ATTRIBUTE,
                         flags,
@@ -13793,7 +13902,7 @@ impl Hdf5Writer {
             // stores.
             if !self.keeps_dense_attrs(scope) {
                 for attr in attributes {
-                    self.share_attribute(attr, ShareOwner::Detached);
+                    self.scope_attribute(scope, attr, ShareOwner::Detached);
                 }
             }
             return;
@@ -13803,7 +13912,7 @@ impl Hdf5Writer {
         // attribute with none belongs to an object that tracks no order, where
         // the field is not encoded at all.
         for attr in attributes {
-            let (flags, body) = self.share_attribute(attr, owner);
+            let (flags, body) = self.scope_attribute(scope, attr, owner);
             header.add_message_indexed(
                 MSG_ATTRIBUTE,
                 flags,
@@ -13852,6 +13961,22 @@ impl Hdf5Writer {
     /// [`share_message`](Self::share_message) like any other, so the pass that
     /// counts references and the pass that substitutes see the same three
     /// messages.
+    /// [`share_attribute`](Self::share_attribute) for an attribute of
+    /// `scope`, except that a committed datatype's are offered to no index:
+    /// its header is measured before the table's layout opens (see
+    /// [`place_committed_datatype_headers`](Self::place_committed_datatype_headers)).
+    fn scope_attribute(
+        &self,
+        scope: AttrScope,
+        attr: &AttributeEntry,
+        owner: ShareOwner,
+    ) -> (u8, Vec<u8>) {
+        match scope {
+            AttrScope::Datatype(_) => (0x00, self.attribute_message(attr, &mut |_, b| (0x00, b)).0),
+            _ => self.share_attribute(attr, owner),
+        }
+    }
+
     fn share_attribute(&self, attr: &AttributeEntry, owner: ShareOwner) -> (u8, Vec<u8>) {
         let (body, nested) = self.attribute_message(attr, &mut |msg_type, body| {
             self.share_message(ShareOwner::Detached, msg_type, 0x00, body)
@@ -13970,6 +14095,7 @@ impl Hdf5Writer {
         let Some(info) = self.attr_info.lock().get(&scope).copied() else {
             return false;
         };
+        let shares = shares && !matches!(scope, AttrScope::Datatype(_));
         info.dense
             || attributes
                 .iter()
@@ -13998,6 +14124,7 @@ impl Hdf5Writer {
         scopes.extend(plan.groups.iter().map(|&gi| AttrScope::Group(gi)));
         scopes.extend(plan.datasets.iter().map(|&i| AttrScope::Dataset(i)));
         scopes.extend(plan.adopted.iter().map(|&k| AttrScope::Kept(k)));
+        scopes.extend(plan.types.iter().map(|&i| AttrScope::Datatype(i)));
         scopes
             .into_iter()
             .map(|scope| (scope, self.scope_attr_order(scope)))
@@ -14010,6 +14137,7 @@ impl Hdf5Writer {
             AttrScope::Group(gi) => self.grp(gi).lock().track_order.attrs,
             AttrScope::Dataset(i) => self.ds(i).lock().track_attr_order,
             AttrScope::Kept(k) => self.adopted.lock()[k].attr_order,
+            AttrScope::Datatype(i) => self.committed_datatype_form(i).1,
         })
     }
 
@@ -14060,7 +14188,7 @@ impl Hdf5Writer {
             // (H5Adense.c:444-475).
             let mut items = Vec::with_capacity(attributes.len());
             for a in &attributes {
-                let (flags, body) = self.share_attribute(a, ShareOwner::Detached);
+                let (flags, body) = self.scope_attribute(scope, a, ShareOwner::Detached);
                 let body = if flags & MSG_FLAG_SHARED != 0 {
                     DenseAttributeBody::Shared(
                         SharedMessagePointer::decode(&body, &self.ctx)?.heap_id,
@@ -14118,6 +14246,7 @@ impl Hdf5Writer {
             AttrScope::Group(gi) => self.group_header_format(gi),
             AttrScope::Dataset(i) => self.dataset_header_format(i),
             AttrScope::Kept(k) => self.adopted.lock()[k].format,
+            AttrScope::Datatype(i) => self.committed_datatype_form(i).0,
         }
     }
 
@@ -17204,6 +17333,9 @@ impl Hdf5Writer {
             AttrScope::Group(gi) => holds_one(self.grp(gi).lock().attributes.modelled()),
             AttrScope::Dataset(i) => holds_one(self.ds(i).lock().attributes.modelled()),
             AttrScope::Kept(k) => holds_one(&self.adopted.lock()[k].attributes),
+            AttrScope::Datatype(i) => {
+                holds_one(self.committed_datatypes.lock()[i].attributes.modelled())
+            }
         };
         if any_named {
             for addr in self.live_object_attributes(scope)?.lookup_named_types(name) {
@@ -17359,6 +17491,10 @@ impl Hdf5Writer {
                 self.reattribute(AttrScope::Kept(k));
                 change(&mut self.adopted.lock()[k].attributes)
             }
+            AttrScope::Datatype(i) => {
+                self.reattribute(AttrScope::Datatype(i));
+                change(self.committed_datatypes.lock()[i].attributes.entries_mut())
+            }
         };
         moved.sort_unstable();
         moved.dedup();
@@ -17374,6 +17510,7 @@ impl Hdf5Writer {
             AttrScope::Root => self.dirty_header(self.scope_header_addr(LinkScope::Root)),
             AttrScope::Group(gi) => self.dirty_header(self.scope_header_addr(LinkScope::Group(gi))),
             AttrScope::Dataset(i) => self.dirty_header(self.ds(i).lock().obj_header_addr),
+            AttrScope::Datatype(i) => self.dirty_type_headers([i]),
             AttrScope::Kept(_) => {}
         }
     }
@@ -21996,6 +22133,13 @@ impl Hdf5Writer {
                 self.header_on_disk(m.obj_header_addr)
                     .filter(|_| m.attributes.carried())
             }
+            AttrScope::Datatype(i) => {
+                let (addr, carried) = {
+                    let reg = self.committed_datatypes.lock();
+                    (reg[i].addr(), reg[i].attributes.carried())
+                };
+                self.header_on_disk(addr).filter(|_| carried)
+            }
             AttrScope::Kept(_) => None,
         }
     }
@@ -22005,6 +22149,7 @@ impl Hdf5Writer {
             AttrScope::Root => self.root_attributes.lock().carried(),
             AttrScope::Group(gi) => self.grp(gi).lock().attributes.carried(),
             AttrScope::Dataset(i) => self.ds(i).lock().attributes.carried(),
+            AttrScope::Datatype(i) => self.committed_datatypes.lock()[i].attributes.carried(),
             AttrScope::Kept(_) => false,
         }
     }
@@ -22014,6 +22159,10 @@ impl Hdf5Writer {
             AttrScope::Root => self.root_attributes.lock().undecoded().to_vec(),
             AttrScope::Group(gi) => self.grp(gi).lock().attributes.undecoded().to_vec(),
             AttrScope::Dataset(i) => self.ds(i).lock().attributes.undecoded().to_vec(),
+            AttrScope::Datatype(i) => self.committed_datatypes.lock()[i]
+                .attributes
+                .undecoded()
+                .to_vec(),
             AttrScope::Kept(_) => Vec::new(),
         }
     }
@@ -22078,13 +22227,21 @@ impl Hdf5Writer {
         let path = self.resolve_path(path)?;
         let committed = self.live_datatype_named(&path);
         if let Some(i) = committed {
+            let scope = AttrScope::Datatype(i);
             let (header, format) =
-                self.committed_datatype_header(i, self.committed_datatype_refcount(i));
+                self.committed_datatype_header(i, self.committed_datatype_refcount(i))?;
             let addr = self.committed_datatypes.lock()[i].addr();
             self.record_loaded_header(addr);
-            return Ok(Some(Hdf5Reader::committed_datatype(
-                view, &header, format, meta, addr,
-            )));
+            let info = Hdf5Reader::committed_datatype(view, &header, format, meta, addr);
+            // A set carried as stored is read from the header holding it; any
+            // other as close lays it out, which its header names only once
+            // dense storage is written.
+            if self.attributes_carried(scope) {
+                return Ok(Some(info));
+            }
+            return Ok(Some(
+                info.with_attributes(self.live_object_attributes(scope)?),
+            ));
         }
         let preserved = self
             .preserved_link_at(&self.name_hits(&path), &path)
@@ -22639,12 +22796,17 @@ impl Hdf5Writer {
         // here, so none is left naming a type that moved; a group naming one
         // is relinked.
         self.check_counts_marked();
-        let moved_types = self.write_committed_datatype_headers()?;
+        let PlacedTypes {
+            moved: moved_types,
+            placed: placed_types,
+        } = self.place_committed_datatype_headers()?;
         self.relink_moved_types(&moved_types);
-        let plan = self.plan_group_headers(live);
+        let mut plan = self.plan_group_headers(live);
+        plan.types = placed_types.iter().map(|&(i, _)| i).collect();
         let kept = self.supersede_headers(&plan);
         self.write_back_loaded_headers()?;
-        let layout = self.allocate_object_headers(&plan, &kept)?;
+        let mut layout = self.allocate_object_headers(&plan, &kept)?;
+        layout.types = placed_types;
 
         // 2. Build content against those addresses.
         self.prepare_dense_attributes(&plan, kept.dense_attrs)?;
@@ -22745,13 +22907,15 @@ impl Hdf5Writer {
         // phases supersede is taken here, before the first allocation, so
         // the rewrite lands over it.
         //
-        // Committed datatype headers go down first and whole: a header of
-        // theirs holds a datatype and a reference count, so it waits on
-        // nothing, while a dataset sharing the type and the group naming it
-        // both store its address. They are written before the shared-message
-        // phase opens, so a committed type reaches the file as itself.
+        // Committed datatype headers are placed first: a dataset sharing the
+        // type and the group naming it both store its address. They are
+        // measured before the shared-message phase opens, so a committed type
+        // and its attributes reach the file as themselves.
         self.check_counts_marked();
-        let moved_types = self.write_committed_datatype_headers()?;
+        let PlacedTypes {
+            moved: moved_types,
+            placed: placed_types,
+        } = self.place_committed_datatype_headers()?;
         self.relink_moved_types(&moved_types);
         let mut rewritten: Vec<usize> = Vec::new();
         for i in 0..self.dataset_count() {
@@ -22781,13 +22945,15 @@ impl Hdf5Writer {
                 rewritten.push(i);
             }
         }
-        let plan = self.plan_group_headers(rewritten);
+        let mut plan = self.plan_group_headers(rewritten);
+        plan.types = placed_types.iter().map(|&(i, _)| i).collect();
         let kept = self.supersede_headers(&plan);
         self.write_back_loaded_headers()?;
 
         // 2. Allocate.
         self.begin_shared_message_layout();
-        let layout = self.allocate_object_headers(&plan, &kept)?;
+        let mut layout = self.allocate_object_headers(&plan, &kept)?;
+        layout.types = placed_types;
 
         // 3. Build content, with every object header's address known. Dense
         // attribute storage holds the attribute messages themselves — an
@@ -22875,8 +23041,8 @@ impl Hdf5Writer {
     ///
     /// A shared-message table laid out afresh reassigns every heap ID, so no
     /// header keeps its bytes then but a committed type's, which
-    /// [`write_committed_datatype_headers`](Self::write_committed_datatype_headers)
-    /// already wrote or kept.
+    /// [`place_committed_datatype_headers`](Self::place_committed_datatype_headers)
+    /// already placed or kept.
     fn plan_group_headers(&mut self, datasets: Vec<usize>) -> HeaderPlan {
         if self.rebuilds_shared_messages() {
             let types: HashSet<u64> = self
@@ -22921,6 +23087,7 @@ impl Hdf5Writer {
             groups,
             root,
             adopted,
+            types: Vec::new(),
         }
     }
 
@@ -23125,6 +23292,7 @@ impl Hdf5Writer {
             groups: Vec::with_capacity(plan.groups.len()),
             root: None,
             adopted: Vec::with_capacity(plan.adopted.len()),
+            types: Vec::new(),
         };
         for &i in &plan.datasets {
             let header = self.build_dataset_header(i)?;
@@ -23177,6 +23345,11 @@ impl Hdf5Writer {
     /// is how a message whose length turns out to depend on an address would
     /// show up.
     fn write_object_headers(&mut self, layout: &HeaderLayout) -> IoResult<()> {
+        for &(i, placement) in &layout.types {
+            let rc = self.committed_datatype_refcount(i);
+            let (header, format) = self.committed_datatype_header(i, rc)?;
+            self.write_header_in(&header, rc, format, &placement, "a committed datatype")?;
+        }
         for &(i, placement) in &layout.datasets {
             let rc = self.object_link_count(HardLinkTarget::Dataset(i));
             let header = self.build_dataset_header(i)?;
@@ -23474,48 +23647,74 @@ impl Hdf5Writer {
         }
     }
 
-    /// Write the object header of every committed datatype whose count
-    /// changed, over the chunk 0 it already has, and return the ones that
-    /// had to move; one nothing reaches any more is released.
+    /// Place the object header of every committed datatype whose count or
+    /// attributes changed over the chunk 0 it already has, and return the
+    /// ones that had to move and each placement; one nothing reaches any
+    /// more is released.
     ///
-    /// Runs before the dataset and group headers because both name these
-    /// addresses — a sharing dataset in its datatype message, the parent
-    /// group in the link — so a kept dataset header naming a moved type is
-    /// rewritten. A header no count change marked keeps its bytes:
-    /// `H5O__link_oh` changes nothing else.
-    fn write_committed_datatype_headers(&mut self) -> IoResult<HashSet<usize>> {
+    /// Runs before the dataset and group headers are planned because both
+    /// name these addresses — a sharing dataset in its datatype message, the
+    /// parent group in the link — so a kept dataset header naming a moved type
+    /// is rewritten, as is a type whose attribute names one. A header no
+    /// change marked keeps its bytes: `H5O__link_oh` changes nothing else.
+    /// [`write_object_headers`](Self::write_object_headers) writes the placed
+    /// ones with the rest, once every address an attribute may name is known.
+    fn place_committed_datatype_headers(&mut self) -> IoResult<PlacedTypes> {
         let mut moved = HashSet::new();
+        let mut placed = Vec::new();
         // The count is bound first: a lock guard in the `for` iterator
         // expression would live for the whole loop body, which locks the same
         // registry again.
         let count = self.committed_datatypes.lock().len();
-        for i in 0..count {
-            let rc = self.committed_datatype_refcount(i);
-            let addr = self.committed_datatypes.lock()[i].addr();
-            if rc != 0 && self.header_clean(addr) {
-                continue;
-            }
-            let held = self.on_disk.get_mut().remove(&addr);
-            if rc == 0 {
-                // Its name's group was deleted and nothing shares it, so
-                // nothing in the file reaches the header.
-                if let (Some(held), false) = (held, self.swmr_active) {
-                    for (addr, len) in held.blocks {
-                        self.allocator.free(addr, len, FreeSpaceClass::Metadata);
-                    }
+        let mut settled = vec![false; count];
+        loop {
+            let moves = moved.len();
+            for i in 0..count {
+                if settled[i] {
+                    continue;
                 }
-                continue;
+                let rc = self.committed_datatype_refcount(i);
+                let (addr, names_moved) = {
+                    let reg = self.committed_datatypes.lock();
+                    let names_moved = reg[i]
+                        .attributes
+                        .modelled()
+                        .iter()
+                        .any(|a| self.attribute_type(a).is_some_and(|t| moved.contains(&t)));
+                    (reg[i].addr(), names_moved)
+                };
+                if names_moved {
+                    self.dirty_header(addr);
+                }
+                if rc != 0 && self.header_clean(addr) {
+                    continue;
+                }
+                settled[i] = true;
+                let held = self.on_disk.get_mut().remove(&addr);
+                if rc == 0 {
+                    // Its name's group was deleted and nothing shares it, so
+                    // nothing in the file reaches the header.
+                    if let (Some(held), false) = (held, self.swmr_active) {
+                        for (addr, len) in held.blocks {
+                            self.allocator.free(addr, len, FreeSpaceClass::Metadata);
+                        }
+                    }
+                    continue;
+                }
+                let kept = held.map(|h| self.keep_chunk0(h.blocks));
+                let (header, format) = self.committed_datatype_header(i, rc)?;
+                let placement = self.place_header(&header, format, kept)?;
+                if kept.is_some_and(|(addr, _)| addr != placement.addr) {
+                    moved.insert(i);
+                }
+                self.committed_datatypes.lock()[i].header_addr = placement.addr;
+                placed.push((i, placement));
             }
-            let kept = held.map(|h| self.keep_chunk0(h.blocks));
-            let (header, format) = self.committed_datatype_header(i, rc);
-            let placement = self.place_header(&header, format, kept)?;
-            self.write_header_in(&header, rc, format, &placement, "a committed datatype")?;
-            if kept.is_some_and(|(addr, _)| addr != placement.addr) {
-                moved.insert(i);
+            if moved.len() == moves {
+                break;
             }
-            self.committed_datatypes.lock()[i].header_addr = placement.addr;
         }
-        Ok(moved)
+        Ok(PlacedTypes { moved, placed })
     }
 
     /// The header format a committed datatype gets.
@@ -23529,46 +23728,83 @@ impl Hdf5Writer {
         self.header_format(TrackOrder::default())
     }
 
+    /// The header format committed datatype `index` is written in and the
+    /// attribute creation-order policy it records: a type a reopen found
+    /// keeps the ones it was read with.
+    fn committed_datatype_form(&self, index: usize) -> (ObjectFormat, CreationOrder) {
+        match &self.committed_datatypes.lock()[index].source {
+            TypeHeader::Built { .. } => (
+                self.committed_datatype_header_format(),
+                CreationOrder::default(),
+            ),
+            TypeHeader::Carried { header, format, .. } => {
+                (*format, header.attribute_creation_order())
+            }
+        }
+    }
+
     /// The object header for committed datatype `index` and the format it is
-    /// written in: the type, and the reference count when more than one name
-    /// reaches it. A type a reopen found keeps the messages and format it was
-    /// read with.
-    fn committed_datatype_header(&self, index: usize, rc: u32) -> (ObjectHeader, ObjectFormat) {
-        let (datatype, source) = {
+    /// written in: the type, its attributes, and the reference count when
+    /// more than one name reaches it. A type a reopen found keeps the
+    /// messages it was read with but its attribute storage.
+    fn committed_datatype_header(
+        &self,
+        index: usize,
+        rc: u32,
+    ) -> IoResult<(ObjectHeader, ObjectFormat)> {
+        let scope = AttrScope::Datatype(index);
+        let attributes = self.object_attributes(scope)?;
+        let (datatype, source, addr) = {
             let reg = self.committed_datatypes.lock();
-            (reg[index].datatype.clone(), reg[index].source.clone())
+            let t = &reg[index];
+            (t.datatype.clone(), t.source.clone(), t.addr())
         };
-        let times = match source {
-            TypeHeader::Built { times } => times,
-            TypeHeader::Carried {
-                mut header, format, ..
-            } => {
-                self.emit_refcount(&mut header, rc, format);
-                return (header, format);
+        let (format, order) = self.committed_datatype_form(index);
+        let mut header = match source {
+            TypeHeader::Built { times } => {
+                let mut header = ObjectHeader::new();
+                // `H5T__commit` marks the message constant and unshareable:
+                // this header is where shared datatype bodies are read *from*,
+                // so its own message must never become a pointer into the
+                // shared-message heap.
+                header.add_message(
+                    MSG_DATATYPE,
+                    MSG_FLAG_CONSTANT | MSG_FLAG_DONTSHARE,
+                    datatype.encode_at(&self.ctx, self.encoding_libver()),
+                );
+                touch_oh(&mut header, format, times, false);
+                header
+            }
+            TypeHeader::Carried { mut header, .. } => {
+                // `H5O__attr_create` and `H5O__attr_write` touch the header
+                // (H5Oattribute.c:372, :904); a count change does not
+                // (`H5O__link_oh`). A time that does not decode stays as read.
+                if self.reattributed.lock().contains(&scope) {
+                    if let Ok(times) = header.header_times(format) {
+                        header
+                            .messages
+                            .retain(|m| !matches!(m.msg_type, MSG_MOD_TIME | MSG_MOD_TIME_OLD));
+                        touch_oh(&mut header, format, times, false);
+                    }
+                }
+                header
             }
         };
-        let format = self.committed_datatype_header_format();
-        let mut header = ObjectHeader::new();
-        // No attributes to emit, so nothing else would apply the file-wide
-        // floor to this header. `store_msg_crt_idx` is a property of the file,
-        // not of the object: every header created under it records creation
-        // indices, a committed datatype's included.
-        header.set_attribute_creation_order(self.header_attr_order(CreationOrder::default()));
-        // `H5T__commit` marks the message constant and unshareable: this
-        // header is where shared datatype bodies are read *from*, so its own
-        // message must never become a pointer into the shared-message heap.
-        header.add_message(
-            MSG_DATATYPE,
-            MSG_FLAG_CONSTANT | MSG_FLAG_DONTSHARE,
-            datatype.encode_at(&self.ctx, self.encoding_libver()),
+        self.emit_attributes(
+            &mut header,
+            scope,
+            &attributes,
+            order,
+            format,
+            ShareOwner::Header(addr),
         );
-        touch_oh(&mut header, format, times, false);
         // Through the same owner as every other object's count: a dataset
         // sharing this type raises it (`H5O__shared_link_adj`, H5Oshared.c:249)
         // just as a second name does, and where that count is recorded is the
         // header version's business, not the caller's.
         self.emit_refcount(&mut header, rc, format);
-        (header, format)
+        self.emit_carried(&mut header, scope);
+        Ok((header, format))
     }
 
     /// Build the object header for a subgroup.

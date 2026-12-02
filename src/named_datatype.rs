@@ -93,7 +93,7 @@ impl H5NamedDatatype {
                 .message()
                 .clone())
         })?;
-        Ok(H5Attribute::new_reader(
+        Ok(H5Attribute::new_datatype(
             clone_inner(&self.file_inner),
             self.path.clone(),
             msg,
