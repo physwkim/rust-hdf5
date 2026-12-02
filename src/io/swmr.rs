@@ -484,6 +484,7 @@ impl SwmrWriter {
         let dims = self.writer.dataset_dims(ds_index);
         // Current frame count (dim 0).
         let frame_idx = dims[0];
+        let frames = crate::io::writer::appended_dim0(frame_idx, 1)?;
 
         // A multi-frame chunk (`chunk[0] > 1`) not tracked in `band_buffers`
         // can only be a dataset reopened via `open_append`: its final partial
@@ -522,7 +523,15 @@ impl SwmrWriter {
             // chunk index is row-major over the whole chunk grid, so the
             // tiles of frame `f` occupy `f * tiles.len() ..`.
             let tiles = split_frame_into_tiles(data, &dims[1..], &chunk_dims[1..], elem_size)?;
-            let base = frame_idx * tiles.len() as u64;
+            let n = tiles.len() as u64;
+            let base = frame_idx
+                .checked_mul(n)
+                .filter(|b| b.checked_add(n.saturating_sub(1)).is_some())
+                .ok_or_else(|| {
+                    crate::io::IoError::InvalidState(format!(
+                        "the {n} chunk tiles of frame {frame_idx} run past a 64-bit chunk index"
+                    ))
+                })?;
             for (i, tile) in tiles.iter().enumerate() {
                 Self::write_stream_chunk(&self.writer, ds_index, base + i as u64, tile, None)?;
             }
@@ -530,7 +539,7 @@ impl SwmrWriter {
 
         // 2. Extend dimensions.
         let mut new_dims = self.writer.ds(ds_index).lock().dataspace.dims.clone();
-        new_dims[0] = frame_idx + 1;
+        new_dims[0] = frames;
         self.writer.extend_dataset(ds_index, &new_dims)?;
 
         Ok(())
@@ -554,6 +563,7 @@ impl SwmrWriter {
         })?;
         let dims = self.writer.dataset_dims(ds_index);
         let frame_idx = dims[0];
+        let frames = crate::io::writer::appended_dim0(frame_idx, 1)?;
         if chunk_dims[0] != 1 || chunk_dims[1..] != dims[1..] {
             return Err(crate::io::IoError::InvalidState(format!(
                 "append_frame_raw: dataset {ds_index} does not store one whole frame per chunk"
@@ -561,7 +571,7 @@ impl SwmrWriter {
         }
         Self::write_stream_chunk(&self.writer, ds_index, frame_idx, data, Some(filter_mask))?;
         let mut new_dims = self.writer.ds(ds_index).lock().dataspace.dims.clone();
-        new_dims[0] = frame_idx + 1;
+        new_dims[0] = frames;
         self.writer.extend_dataset(ds_index, &new_dims)
     }
 
@@ -724,7 +734,7 @@ impl SwmrWriter {
         // frame is buffered: an extent that cannot grow leaves the buffer as
         // it was.
         let mut new_dims = self.writer.ds(ds_index).lock().dataspace.dims.clone();
-        new_dims[0] += 1;
+        new_dims[0] = crate::io::writer::appended_dim0(new_dims[0], 1)?;
         self.writer.extend_dataset(ds_index, &new_dims)?;
         let bb = self
             .band_buffers

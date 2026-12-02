@@ -3431,6 +3431,8 @@ impl H5Dataset {
 
                 let n_new_frames = data.len() / frame_elems;
                 let current_dim0 = dims[0];
+                let logical_dim0 =
+                    crate::io::writer::appended_dim0(current_dim0, n_new_frames as u64)?;
 
                 // Chunk size along first dimension
                 let chunk_dim0 = chunk_dims[0];
@@ -3472,7 +3474,6 @@ impl H5Dataset {
                 // boundary can precede `base_dim0` — a reopened file's
                 // flushed partial chunk leaves the base mid-chunk — in
                 // which case everything is tail.
-                let logical_dim0 = base_dim0 + total_frames as u64;
                 let tail_frames = usize::try_from(logical_dim0 % chunk_dim0)
                     .map_or(total_frames, |r| r.min(total_frames));
                 let write_frames = total_frames - tail_frames;

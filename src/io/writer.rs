@@ -801,6 +801,17 @@ pub struct AppendBuffer {
     pub bytes: Vec<u8>,
 }
 
+/// Dimension 0 once `rows` more are appended to `dim0`, refused when it
+/// passes `hsize_t`, as `H5DOappend` refuses it (H5DO.c:141-144). Every
+/// append asks before it writes, buffers or extends anything.
+pub(crate) fn appended_dim0(dim0: u64, rows: u64) -> IoResult<u64> {
+    dim0.checked_add(rows).ok_or_else(|| {
+        crate::io::IoError::InvalidState(format!(
+            "appending {rows} rows to dimension 0 of {dim0} overflows its size"
+        ))
+    })
+}
+
 /// One file a dataset's raw data lives in, as the writer holds it: the name
 /// the I/O path opens, together with the local-heap offset the External File
 /// List message stores that name as.
@@ -17251,6 +17262,7 @@ impl Hdf5Writer {
             .ok_or_else(|| crate::io::IoError::InvalidState("not a chunked dataset".into()))?
             .to_vec();
         let dims = self.dataset_dims(ds_index).to_vec();
+        let logical_dim0 = appended_dim0(dims[0], strings.len() as u64)?;
 
         // Store the batch's strings as heap objects; a batch that fits an
         // earlier collection's free space shares its block.
@@ -17298,7 +17310,6 @@ impl Hdf5Writer {
         // append (or the flush at close). The boundary can precede
         // `base_dim0` — a reopened file's flushed partial chunk leaves the
         // base mid-chunk — in which case everything is tail.
-        let logical_dim0 = base_dim0 + total_frames as u64;
         let tail_frames = usize::try_from(logical_dim0 % chunk_dim0)
             .map_or(total_frames, |r| r.min(total_frames));
         let write_frames = total_frames - tail_frames;
