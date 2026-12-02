@@ -25,6 +25,7 @@ use crate::format::reference::Reference;
 
 use crate::error::{Hdf5Error, Result};
 use crate::file::{borrow_inner, borrow_inner_mut, clone_inner, H5FileInner, SharedInner};
+use crate::io::writer::AttrValue;
 use crate::types::VarLenUnicode;
 
 /// The scalar attribute message for a caller-supplied datatype and raw value,
@@ -223,7 +224,9 @@ impl H5Attribute {
     ///
     /// For `VarLenUnicode`, this writes a variable-length UTF-8 string
     /// attribute — the string is stored in a global heap and h5py reads it
-    /// back as a Python `str` (matching the `VarLenUnicode` type name).
+    /// back as a Python `str` (matching the `VarLenUnicode` type name). An
+    /// attribute the handle opened keeps its own string type, as
+    /// [`write_string_array`](Self::write_string_array) keeps it.
     pub fn write_scalar(&self, value: &VarLenUnicode) -> Result<()> {
         self.write_string_array(&[&value.0])
     }
@@ -241,6 +244,11 @@ impl H5Attribute {
     /// h5py reads the attribute back as a numpy array of Python `str` with
     /// that shape. The string-array counterpart of
     /// [`write_string`](Self::write_string) / [`write_array`](Self::write_array).
+    ///
+    /// An attribute this handle opened keeps its string type, as `H5Awrite`
+    /// converts into it: a variable-length string takes the values as they
+    /// are, a fixed-length one cuts or pads each as it declares, and ASCII
+    /// strings refuse a value that is not ASCII.
     pub fn write_string_array(&self, values: &[&str]) -> Result<()> {
         let Some(values) = self.values(values, "elements")? else {
             return Ok(());
@@ -248,13 +256,20 @@ impl H5Attribute {
         let mut inner = borrow_inner_mut(&self.file_inner)?;
         match &mut *inner {
             H5FileInner::Writer(writer) => {
-                writer.set_vlen_string_array_attribute(
-                    self.target(writer)?,
-                    &self.name,
-                    values,
-                    &self.dataspace().dims,
-                )?;
-                Ok(())
+                let target = self.target(writer)?;
+                match &self.handle {
+                    Handle::Opened(_) => {
+                        writer.write_attribute_value(target, &self.name, |stored| {
+                            string_value(stored, values)
+                        })
+                    }
+                    Handle::Created(space) => Ok(writer.set_vlen_string_array_attribute(
+                        target,
+                        &self.name,
+                        values,
+                        &space.dims,
+                    )?),
+                }
             }
             H5FileInner::Reader(_) => Err(Hdf5Error::InvalidState(
                 "cannot write attributes in read mode".into(),
@@ -287,13 +302,30 @@ impl H5Attribute {
         let inner = borrow_inner(&self.file_inner)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
-                writer.set_object_reference_attribute(
-                    self.target(writer)?,
-                    &self.name,
-                    paths,
-                    &self.dataspace().dims,
-                )?;
-                Ok(())
+                let target = self.target(writer)?;
+                match &self.handle {
+                    Handle::Opened(_) => {
+                        writer.write_attribute_value(target, &self.name, |stored| {
+                            match stored.datatype {
+                                DatatypeMessage::Reference {
+                                    kind: crate::format::messages::datatype::ReferenceKind::Object1,
+                                    ..
+                                } => Ok(AttrValue::ObjectReferences(paths)),
+                                ref other => Err(Hdf5Error::TypeMismatch(format!(
+                                    "attribute '{}' stores '{other}', which object references do \
+                                 not convert to",
+                                    self.name
+                                ))),
+                            }
+                        })
+                    }
+                    Handle::Created(space) => Ok(writer.set_object_reference_attribute(
+                        target,
+                        &self.name,
+                        paths,
+                        &space.dims,
+                    )?),
+                }
             }
             H5FileInner::Reader(_) => Err(Hdf5Error::InvalidState(
                 "cannot write attributes in read mode".into(),
@@ -320,9 +352,11 @@ impl H5Attribute {
     ///
     /// `values` holds one value per element of the attribute's dataspace
     /// ([`AttrBuilder::shape`] or the attribute's own; a scalar takes one).
-    /// The on-disk datatype is `T::hdf5_type()` — matching the 1-D `int32`
-    /// array attributes AreaDetector writes (e.g. `NDArrayDimOffset`,
-    /// `Binning`, `Reverse`).
+    /// An attribute the handle opened keeps its datatype, a committed one
+    /// included, and each value is converted into it as `H5Awrite` converts
+    /// it (H5Aint.c:864-904 at eeba6ab8); a created one stores
+    /// `T::hdf5_type()` — matching the 1-D `int32` array attributes
+    /// AreaDetector writes (e.g. `NDArrayDimOffset`, `Binning`, `Reverse`).
     ///
     /// ```no_run
     /// # use rust_hdf5::H5File;
@@ -342,19 +376,34 @@ impl H5Attribute {
         // slice borrows `values` only for this call.
         let raw =
             unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, values.len() * es) };
-        let attr_msg = AttributeMessage {
-            name: self.name.clone(),
-            cset: 0,
-            datatype: T::hdf5_type(),
-            dataspace: self.dataspace().clone(),
-            data: raw.to_vec(),
-        };
-
         let inner = borrow_inner(&self.file_inner)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
-                writer.set_attribute(self.target(writer)?, attr_msg)?;
-                Ok(())
+                let target = self.target(writer)?;
+                match &self.handle {
+                    Handle::Opened(_) => {
+                        writer.write_attribute_value(target, &self.name, |stored| {
+                            let image = crate::dataset::converted_image(
+                                &T::hdf5_type(),
+                                raw,
+                                values.len(),
+                                &stored.datatype,
+                                || Ok(stored.data.clone()),
+                            )?;
+                            Ok(AttrValue::Image(image.into_owned()))
+                        })
+                    }
+                    Handle::Created(space) => Ok(writer.set_attribute(
+                        target,
+                        AttributeMessage {
+                            name: self.name.clone(),
+                            cset: 0,
+                            datatype: T::hdf5_type(),
+                            dataspace: space.clone(),
+                            data: raw.to_vec(),
+                        },
+                    )?),
+                }
             }
             H5FileInner::Reader(_) => Err(Hdf5Error::InvalidState(
                 "cannot write attributes in read mode".into(),
@@ -601,6 +650,56 @@ impl H5Attribute {
             Hdf5Error::InvalidState("attribute has no read data (write-mode handle?)".into())
         })
     }
+}
+
+/// The value `values` give an attribute stored as `stored`, written as a
+/// libhdf5 caller writes C strings of the stored character set, which an
+/// ASCII value fits either way: a variable-length string keeps its type,
+/// and a fixed-length one takes each through `H5T__conv_s_s`, cut or padded
+/// as it declares (H5Tconv_string.c:165-245 at eeba6ab8). A value that is
+/// not ASCII for ASCII strings, and any for a type of another class, are
+/// refused.
+fn string_value<'v>(stored: &AttributeMessage, values: &'v [&'v str]) -> Result<AttrValue<'v>> {
+    let refuse = |why: String| {
+        Err(Hdf5Error::TypeMismatch(format!(
+            "attribute '{}' stores '{}', {why}",
+            stored.name, stored.datatype
+        )))
+    };
+    let charset = match stored.datatype {
+        DatatypeMessage::VarLenString { charset, .. }
+        | DatatypeMessage::FixedString { charset, .. } => charset,
+        _ => return refuse("which strings do not convert to".into()),
+    };
+    match charset {
+        0 => {
+            if let Some(value) = values.iter().find(|v| !v.is_ascii()) {
+                return refuse(format!("ASCII, which {value:?} is not"));
+            }
+        }
+        1 => {}
+        _ => return refuse(format!("of character set {charset}, which strings are not")),
+    }
+    if let DatatypeMessage::VarLenString { .. } = stored.datatype {
+        return Ok(AttrValue::VlenStrings(values));
+    }
+    let width = values.iter().map(|v| v.len()).max().unwrap_or(0) + 1;
+    let mut host = vec![0; values.len() * width];
+    for (slot, value) in host.chunks_exact_mut(width).zip(values) {
+        slot[..value.len()].copy_from_slice(value.as_bytes());
+    }
+    let mem = DatatypeMessage::FixedString {
+        size: u32::try_from(width).map_err(|_| {
+            Hdf5Error::InvalidState(format!("a string of {} bytes is too long", width - 1))
+        })?,
+        padding: 0,
+        charset,
+    };
+    let image =
+        crate::dataset::converted_image(&mem, &host, values.len(), &stored.datatype, || {
+            Ok(stored.data.clone())
+        })?;
+    Ok(AttrValue::Image(image.into_owned()))
 }
 
 /// Shapes accepted by [`AttrBuilder::shape`].

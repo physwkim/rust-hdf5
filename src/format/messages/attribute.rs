@@ -573,6 +573,17 @@ impl AttributeEntry {
         self.decoded().ok()
     }
 
+    /// Put `data` in place of a decoded attribute's value, returning the one
+    /// it held; `None`, and nothing changed, for one that did not decode.
+    pub(crate) fn replace_value(&mut self, data: Vec<u8>) -> Option<Vec<u8>> {
+        match &mut self.body {
+            AttributeBody::Readable { message, .. } => {
+                Some(std::mem::replace(&mut message.data, data))
+            }
+            AttributeBody::Unreadable { .. } => None,
+        }
+    }
+
     /// Why this attribute cannot be read, or `None` when it can be.
     pub fn unreadable_reason(&self) -> Option<&str> {
         self.decoded().err()

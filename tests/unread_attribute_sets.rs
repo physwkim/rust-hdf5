@@ -124,9 +124,10 @@ fn an_object_whose_attributes_do_not_read_loses_a_link_but_is_not_freed() {
 /// An attribute ahead of the one that does not decode is written through its
 /// handle, as libhdf5 1.14.6 and 2.0 write it: `H5O__attr_write` decodes the
 /// set in stored order only up to it (H5Oattribute.c:895, H5Omessage.c:1163
-/// at eeba6ab8). A value of another type is a creation, which scans the
-/// whole set, and is refused. libhdf5's h5dump reads the values written and
-/// still fails the undecodable attribute. Fixture from
+/// at eeba6ab8). A value of another type converts into the attribute's
+/// own, as `H5Awrite` converts it, and a string, which no integer converts
+/// from, is refused. libhdf5's h5dump reads the values written and still
+/// fails the undecodable attribute. Fixture from
 /// `fixtures/gen_unread_attribute_writes.py`.
 #[test]
 fn an_attribute_a_lookup_reaches_is_written_through_its_handle() {
@@ -140,7 +141,7 @@ fn an_attribute_a_lookup_reaches_is_written_through_its_handle() {
     group.attr("g").unwrap().write_numeric(&9i32).unwrap();
     assert_eq!(group.attr("g").unwrap().read_numeric::<i32>().unwrap(), 9);
     let ds = f.dataset("attr_bad").unwrap();
-    ds.attr("good").unwrap().write_numeric(&8i32).unwrap();
+    ds.attr("good").unwrap().write_numeric(&8.9f64).unwrap();
     assert_eq!(ds.attr("good").unwrap().read_numeric::<i32>().unwrap(), 8);
     let err = group
         .attr("g")
@@ -148,11 +149,7 @@ fn an_attribute_a_lookup_reaches_is_written_through_its_handle() {
         .write_string("s")
         .unwrap_err()
         .to_string();
-    assert!(err.contains("its own type and shape"), "{err}");
-    assert!(
-        err.contains("its attributes do not read back whole"),
-        "{err}"
-    );
+    assert!(err.contains("which strings do not convert to"), "{err}");
     f.close().unwrap();
 
     let f = H5File::open(&path).unwrap();

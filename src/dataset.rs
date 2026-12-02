@@ -1640,7 +1640,7 @@ enum FillSource<T> {
 /// The one place every typed write — `write_raw`, `write_slice`, `append`,
 /// the builder's [`fill_value`](DatasetBuilder::fill_value) and
 /// [`SwmrFileWriter::set_dataset_fill_value`](crate::swmr::SwmrFileWriter::set_dataset_fill_value)
-/// — turns a `&[T]` into stored bytes.
+/// — turns a `&[T]` into stored bytes, through [`converted_image`].
 ///
 /// `background` gives the stored image the elements replace, which a
 /// compound conversion keeps where the destination has a member `T` lacks:
@@ -1658,14 +1658,29 @@ pub(crate) fn stored_image<'a, T: H5Type>(
     let host = unsafe {
         std::slice::from_raw_parts(values.as_ptr() as *const u8, std::mem::size_of_val(values))
     };
-    let mem = T::hdf5_type();
-    let conversion = Conversion::between(&mem, stored).map_err(|e| {
-        Hdf5Error::TypeMismatch(format!("{e}; write_raw_bytes() takes the stored image"))
-    })?;
+    converted_image(&T::hdf5_type(), host, values.len(), stored, background).map_err(|e| match e {
+        Hdf5Error::TypeMismatch(e) => {
+            Hdf5Error::TypeMismatch(format!("{e}; write_raw_bytes() takes the stored image"))
+        }
+        e => e,
+    })
+}
+
+/// The stored image of `count` elements of `mem`, `host`, written into
+/// `stored`: [`stored_image`] for a memory type no Rust type names.
+pub(crate) fn converted_image<'a>(
+    mem: &DatatypeMessage,
+    host: &'a [u8],
+    count: usize,
+    stored: &DatatypeMessage,
+    background: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<Cow<'a, [u8]>> {
+    let conversion =
+        Conversion::between(mem, stored).map_err(|e| Hdf5Error::TypeMismatch(e.to_string()))?;
     let Some(conversion) = conversion else {
         return Ok(Cow::Borrowed(host));
     };
-    let len = values.len() * stored.element_size() as usize;
+    let len = count * stored.element_size() as usize;
     let mut image = if conversion.writes_whole() {
         vec![0; len]
     } else {

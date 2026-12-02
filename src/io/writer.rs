@@ -2112,6 +2112,18 @@ enum AttrOrigin {
 }
 use AttrOrigin::{Created, Rewritten};
 
+/// A value [`Hdf5Writer::write_attribute_value`] puts in an attribute, in
+/// its stored type.
+pub(crate) enum AttrValue<'a> {
+    /// The value's image.
+    Image(Vec<u8>),
+    /// Strings, each a variable-length string element.
+    VlenStrings(&'a [&'a str]),
+    /// Object references to these paths, each the address finalize gives
+    /// it.
+    ObjectReferences(&'a [&'a str]),
+}
+
 /// What an attribute mutation does to the attribute it names, which
 /// [`Hdf5Writer::attr_scope`] weighs before anything changes.
 #[derive(Clone, Copy)]
@@ -2122,6 +2134,9 @@ enum AttrChange<'a> {
     /// Deletes `name` and creates it anew, as `H5DS` and `H5LT` rewrite
     /// theirs.
     Recreate(&'a str),
+    /// Gives `name` a value converted into its own type and shape:
+    /// `H5O__attr_write`, which changes nothing else.
+    Value(&'a str),
 }
 
 /// Take an object's attributes into the append session, or refuse the reopen.
@@ -12287,7 +12302,9 @@ impl Hdf5Writer {
             nattrs <= u64::from(phase.unwrap_or(AttrPhaseChange::DEFAULT).min_dense)
         };
         let takes = |set: &AttributeSet, path: &str| {
-            let (AttrChange::Write(name, ..) | AttrChange::Recreate(name)) = change;
+            let (AttrChange::Write(name, ..)
+            | AttrChange::Recreate(name)
+            | AttrChange::Value(name)) = change;
             let refuse = |what: String| Err(crate::io::IoError::Unsupported(what));
             let held = match set.lookup(name) {
                 Ok(held) => held,
@@ -12308,6 +12325,7 @@ impl Hdf5Writer {
                 },
                 AttributeSet::Unread { why, .. } => {
                     match (change, held.and_then(AttributeEntry::readable)) {
+                        (AttrChange::Value(_), Some(_)) => Ok(scope),
                         (AttrChange::Write(_, datatype, dataspace), Some(held))
                             if *held.datatype.located() == *datatype
                                 && held.dataspace.class == dataspace.class
@@ -17582,6 +17600,116 @@ impl Hdf5Writer {
         }
     }
 
+    /// Write a value into `target`'s attribute `name` in place, as
+    /// `H5O__attr_write` copies one in (H5Oattribute.c:805-806 at eeba6ab8):
+    /// its datatype, a committed one with its link, its dataspace and its
+    /// creation index stay. `value` converts into the stored message it is
+    /// handed.
+    pub(crate) fn write_attribute_value<'v, E: From<crate::io::IoError>>(
+        &self,
+        target: AttrTarget<'_>,
+        name: &str,
+        value: impl FnOnce(&AttributeMessage) -> Result<AttrValue<'v>, E>,
+    ) -> Result<(), E> {
+        let scope = self.attr_scope(target, Some(AttrChange::Value(name)))?;
+        self.record_attr_lookup(scope, name)?;
+        let stored = self.held_attribute(scope, name)?;
+        let stride = self.ctx.sizeof_addr as usize;
+        let (image, references) = match value(&stored)? {
+            AttrValue::Image(image) => (image, None),
+            AttrValue::VlenStrings(values) => {
+                // `H5T__vlen_disk_write` frees each element's old heap object
+                // before it puts the new one (H5Tvlen.c:870-880 at eeba6ab8);
+                // the attribute holds null references in between.
+                let old =
+                    self.replace_attribute_value(scope, &stored, vec![0; stored.data.len()])?;
+                self.release_attr_vlen(&AttributeEntry::from(AttributeMessage {
+                    data: old,
+                    ..stored.clone()
+                }))?;
+                (self.vlen_string_image(values)?, None)
+            }
+            AttrValue::ObjectReferences(paths) => {
+                for path in paths {
+                    self.object_reference_target(path)?;
+                }
+                (vec![0; paths.len() * stride], Some(paths))
+            }
+        };
+        self.replace_attribute_value(scope, &stored, image)?;
+        if let Some(paths) = references {
+            self.forget_attribute_reference(scope, name);
+            self.attribute_references
+                .lock()
+                .push(AttributeReferenceValue {
+                    scope,
+                    name: name.to_string(),
+                    targets: paths.iter().map(|p| (*p).to_string()).collect(),
+                    stride,
+                });
+        }
+        Ok(())
+    }
+
+    /// A clone of `scope`'s attribute `name`, refused when it is absent or
+    /// does not decode.
+    fn held_attribute(&self, scope: AttrScope, name: &str) -> IoResult<AttributeMessage> {
+        let find = |attrs: &[AttributeEntry]| {
+            attrs
+                .iter()
+                .find(|a| a.name() == name)
+                .map(|a| a.decoded().cloned().map_err(str::to_string))
+        };
+        let found = match scope {
+            AttrScope::Root => find(self.root_attributes.lock().modelled()),
+            AttrScope::Group(gi) => find(self.grp(gi).lock().attributes.modelled()),
+            AttrScope::Dataset(i) => find(self.ds(i).lock().attributes.modelled()),
+            AttrScope::Kept(k) => find(&self.adopted.lock()[k].attributes),
+            AttrScope::Datatype(i) => {
+                find(self.committed_datatypes.lock()[i].attributes.modelled())
+            }
+        };
+        match found {
+            Some(Ok(message)) => Ok(message),
+            Some(Err(why)) => Err(crate::io::IoError::Unsupported(format!(
+                "cannot write attribute '{name}': {why}"
+            ))),
+            None => Err(crate::io::IoError::NotFound(format!(
+                "attribute '{name}' not found"
+            ))),
+        }
+    }
+
+    /// Put `data` in place of the value of `scope`'s attribute `stored`
+    /// names, returning the value it held: one of `stored`'s type and shape,
+    /// which a change since `stored` was read refuses.
+    fn replace_attribute_value(
+        &self,
+        scope: AttrScope,
+        stored: &AttributeMessage,
+        data: Vec<u8>,
+    ) -> IoResult<Vec<u8>> {
+        self.with_attr_list(scope, |attrs| {
+            attrs
+                .iter_mut()
+                .find(|a| a.name() == stored.name)
+                .filter(|a| {
+                    a.readable().is_some_and(|held| {
+                        held.datatype == stored.datatype
+                            && held.dataspace == stored.dataspace
+                            && held.data.len() == data.len()
+                    })
+                })
+                .and_then(|a| a.replace_value(data))
+        })?
+        .ok_or_else(|| {
+            crate::io::IoError::InvalidState(format!(
+                "attribute '{}' is no longer the one its value was converted for",
+                stored.name
+            ))
+        })
+    }
+
     /// Set a variable-length string attribute on `target`, replacing any
     /// same-name attribute.
     ///
@@ -18333,7 +18461,8 @@ impl Hdf5Writer {
     /// index, and one that was not is created.
     fn evict_attr(&self, target: AttrTarget<'_>, change: AttrChange<'_>) -> IoResult<AttrOrigin> {
         let scope = self.attr_scope(target, Some(change))?;
-        let (AttrChange::Write(name, ..) | AttrChange::Recreate(name)) = change;
+        let (AttrChange::Write(name, ..) | AttrChange::Recreate(name) | AttrChange::Value(name)) =
+            change;
         self.record_attr_lookup(scope, name)?;
         self.refuse_releasing_attribute(scope, name)?;
         self.forget_attribute_reference(scope, name);
@@ -19427,7 +19556,6 @@ impl Hdf5Writer {
         values: &[&str],
         dataspace: DataspaceMessage,
     ) -> IoResult<AttributeMessage> {
-        use crate::format::global_heap::encode_vlen_reference;
         use crate::format::messages::datatype::DatatypeMessage;
 
         debug_assert_eq!(
@@ -19435,6 +19563,20 @@ impl Hdf5Writer {
             dataspace.element_count(),
             "vlen_string_array_attribute values.len() must equal product(shape)"
         );
+
+        Ok(AttributeMessage {
+            name: name.to_string(),
+            cset: 0,
+            datatype: DatatypeMessage::vlen_string_utf8(),
+            dataspace,
+            data: self.vlen_string_image(values)?,
+        })
+    }
+
+    /// The image of `values` as variable-length strings: each stored as an
+    /// object of the global heap, and referenced in row-major order.
+    fn vlen_string_image(&self, values: &[&str]) -> IoResult<Vec<u8>> {
+        use crate::format::global_heap::encode_vlen_reference;
 
         let items: Vec<&[u8]> = values.iter().map(|v| v.as_bytes()).collect();
         let placements = self.insert_vlen_objects(&items)?;
@@ -19448,13 +19590,7 @@ impl Hdf5Writer {
                 &self.ctx,
             ));
         }
-        Ok(AttributeMessage {
-            name: name.to_string(),
-            cset: 0,
-            datatype: DatatypeMessage::vlen_string_utf8(),
-            dataspace,
-            data,
-        })
+        Ok(data)
     }
 
     /// Set a user-defined fill value for a dataset.
