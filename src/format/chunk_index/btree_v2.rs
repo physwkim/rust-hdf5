@@ -815,6 +815,31 @@ impl Bt2Nodes {
         self.unread.first()
     }
 
+    /// Where a walk of the tree in order, as `H5B2__iterate_node` makes one
+    /// (H5B2int.c:1669 at eeba6ab8), meets the first node that does not
+    /// read: how many of `records` it passed, and why that node did not.
+    pub fn walk_stop(&self) -> Option<(usize, &str)> {
+        fn stop<'a>(node: &'a Bt2Node, passed: &mut usize) -> Option<&'a str> {
+            let mut children = node.children.iter();
+            for &at in &node.records {
+                if let Some(why) = children.next().and_then(|c| descend(c, passed)) {
+                    return Some(why);
+                }
+                *passed = at + 1;
+            }
+            children.next().and_then(|c| descend(c, passed))
+        }
+        fn descend<'a>(child: &'a Result<Bt2Node, String>, passed: &mut usize) -> Option<&'a str> {
+            match child {
+                Ok(node) => stop(node, passed),
+                Err(why) => Some(why),
+            }
+        }
+        let mut passed = 0;
+        let why = descend(self.root.as_ref()?, &mut passed)?;
+        Some((passed, why))
+    }
+
     /// Whether a node that did not read failed its checksum, which a SWMR
     /// reader reads again (`H5C__load_entry`).
     pub fn checksum_mismatch(&self) -> bool {

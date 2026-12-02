@@ -458,12 +458,23 @@ fn decode_string(r: &mut Cursor<'_>) -> FormatResult<String> {
         .map_err(|_| FormatError::InvalidData("a string in a reference is not UTF-8".into()))
 }
 
+/// What `H5Rget_obj_name` answers for a reference's target: the search
+/// `H5G_get_name_by_addr` makes for its address (H5Gname.c:1085 at eeba6ab8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetPath {
+    /// The first path the search reaches the target by, absolute.
+    Named(String),
+    /// No path reaches it: a reference into a part of the file no link
+    /// leads to, or a stale one left by a deletion.
+    Unnamed,
+    /// The search fails before it reaches the target, with this reason: it
+    /// met an object header or a group's links it cannot read, or the file
+    /// the reference names does not open.
+    SearchFailed(String),
+}
+
 /// One reference element, decoded and resolved against the file it came from.
-///
-/// `path` is the target's absolute path when the file's link structure names
-/// it, and `None` when nothing in the traversed structure points at that
-/// address — a reference into an untraversed part of the file, or a stale one
-/// left by a deletion. The address is reported either way.
+/// The address is reported whatever comes of naming it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reference {
     /// An element naming no object: the undefined address libhdf5 writes for
@@ -475,8 +486,8 @@ pub enum Reference {
         address: u64,
         /// The file the target lives in; see [`Reference::file`].
         file: Option<String>,
-        /// Absolute path of the target.
-        path: Option<String>,
+        /// The path of the target.
+        path: TargetPath,
     },
     /// A dataset plus a selection over it — `H5R_DATASET_REGION1` or
     /// `H5R_DATASET_REGION2`.
@@ -485,8 +496,8 @@ pub enum Reference {
         address: u64,
         /// The file the target dataset lives in; see [`Reference::file`].
         file: Option<String>,
-        /// Absolute path of the target dataset.
-        path: Option<String>,
+        /// The path of the target dataset.
+        path: TargetPath,
         /// The selection the reference carries.
         selection: Selection,
     },
@@ -497,8 +508,8 @@ pub enum Reference {
         address: u64,
         /// The file that object lives in; see [`Reference::file`].
         file: Option<String>,
-        /// Absolute path of that object.
-        path: Option<String>,
+        /// The path of that object.
+        path: TargetPath,
         /// Name of the attribute.
         name: String,
     },
@@ -522,12 +533,22 @@ impl Reference {
         }
     }
 
-    /// The target's absolute path, when the file names it.
+    /// The target's absolute path, when the search for it names it; see
+    /// [`target_path`](Self::target_path) for why it does not.
     pub fn path(&self) -> Option<&str> {
+        match self.target_path()? {
+            TargetPath::Named(path) => Some(path),
+            TargetPath::Unnamed | TargetPath::SearchFailed(_) => None,
+        }
+    }
+
+    /// What the search for the target's path came to, or `None` for a null
+    /// reference.
+    pub fn target_path(&self) -> Option<&TargetPath> {
         match self {
             Self::Null => None,
             Self::Object { path, .. } | Self::Region { path, .. } | Self::Attr { path, .. } => {
-                path.as_deref()
+                Some(path)
             }
         }
     }

@@ -454,8 +454,11 @@ fn renders_as_values(dt: &DatatypeMessage) -> bool {
 /// `h5dump` joins the two. No oracle case can reach it: h5py refuses the
 /// `H5T_STD_REF` datatype an external reference is always stored as.
 fn render_ref(r: &Reference) -> String {
-    fn target(file: &Option<String>, path: &Option<String>, address: u64) -> String {
-        let named = path.clone().unwrap_or_else(|| format!("<{address:#x}>"));
+    fn target(file: &Option<String>, path: &rust_hdf5::TargetPath, address: u64) -> String {
+        let named = match path {
+            rust_hdf5::TargetPath::Named(path) => path.clone(),
+            _ => format!("<{address:#x}>"),
+        };
         match file {
             None => named,
             Some(file) => format!("{file}{named}"),

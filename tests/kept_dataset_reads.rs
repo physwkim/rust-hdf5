@@ -240,8 +240,10 @@ fn a_session_dataset_reads_a_kept_source() {
     file.close().unwrap();
 }
 
-/// A reference to a kept dataset names it as a read-only open names it, and
-/// the name opens it.
+/// A reference to a kept dataset names it by the session's paths, and the
+/// name opens it. libhdf5's search of this file fails at `nlink_bad` before
+/// it reaches either, in a read-only open as in a write session; this crate
+/// follows it in a read-only open only.
 #[test]
 fn a_reference_to_a_kept_dataset_names_it_in_a_write_session() {
     let reads = |f: &H5File| {
@@ -258,14 +260,20 @@ fn a_reference_to_a_kept_dataset_names_it_in_a_write_session() {
             })
             .collect::<Vec<_>>()
     };
-    let ro = H5File::open(LATEST).unwrap();
     let rw = H5File::open_rw(work_copy(LATEST)).unwrap();
-    assert_eq!(reads(&rw), reads(&ro));
+    assert_eq!(
+        reads(&rw),
+        [
+            ("/attr_bad".to_string(), vec![0, 1, 2, 3]),
+            ("/in_kept2/d".to_string(), vec![0, 1, 2]),
+        ]
+    );
     rw.close().unwrap();
 }
 
-/// A reference in an attribute names a kept dataset as a read-only open
-/// names it, whether or not the session's view holds the kept objects yet.
+/// A reference in an attribute names a kept dataset by the session's paths,
+/// whether or not the session's view holds the kept objects yet; see the
+/// test above for libhdf5's search.
 #[test]
 fn a_reference_attribute_to_a_kept_dataset_names_it_in_a_write_session() {
     let named = |f: &H5File, ds: &str, attr: &str| {
@@ -275,11 +283,7 @@ fn a_reference_attribute_to_a_kept_dataset_names_it_in_a_write_session() {
             .map(|r| r.path().map(str::to_string))
             .collect::<Vec<_>>()
     };
-    let ro = H5File::open(LATEST).unwrap();
-    let want = named(&ro, "plain", "rk");
-    assert_eq!(want, [Some("/vds_kept".to_string())]);
-    assert_eq!(named(&ro, "attr_bad", "r"), want);
-
+    let want = [Some("/vds_kept".to_string())];
     let rw = H5File::open_rw(work_copy(LATEST)).unwrap();
     assert_eq!(named(&rw, "plain", "rk"), want);
     let kept = rw.dataset("attr_bad").unwrap().attr("r").unwrap();

@@ -568,20 +568,20 @@ struct Catalog {
     group_link_storage: std::collections::HashMap<String, (LinkStorage, CreationOrder)>,
     /// Every non-root group path the walk traversed into.
     group_paths: std::collections::BTreeSet<String>,
-    /// Group object header address → the first path that reached it (no
-    /// leading `/`), taken from the walk's cycle guard. What turns the
-    /// address an object reference stores back into a name.
-    group_object_paths: std::collections::HashMap<u64, String>,
+    /// Each object header the walk reached, whether or not it reads, with
+    /// the order it first reached it in and the path it did (no leading
+    /// `/`): the order `H5G__visit_cb` compares addresses in, before it
+    /// loads the header (H5Gint.c:1067 at eeba6ab8).
+    reached: std::collections::HashMap<u64, (usize, String)>,
+    /// Where `H5G_visit` fails, as how many objects it reached before, and
+    /// why; see [`CatalogWalk::stop_at`].
+    stop: Option<(usize, String)>,
     /// Group hard-link aliases: alias path → first-walked path.
     group_aliases: std::collections::HashMap<String, String>,
     /// Every link record seen, keyed by its full path (no leading `/`).
     links: std::collections::BTreeMap<String, LinkClass>,
     /// Committed (named) datatype objects, keyed by path.
     datatypes: std::collections::BTreeMap<String, CommittedDatatypeInfo>,
-    /// Committed datatype object header address → its path (no leading `/`).
-    /// The third object kind needs the same address→name entry groups and
-    /// datasets have, or a path that names one resolves to nothing.
-    datatype_object_paths: std::collections::HashMap<u64, String>,
     /// Groups whose links the walk could not read whole, keyed by group path
     /// (no leading `/`, the root `""`). The links it did read are in `links`.
     unread: std::collections::HashMap<String, Unread>,
@@ -738,21 +738,36 @@ impl Catalog {
     /// [`Hdf5Reader::refresh`] rescan both build it here, so a dataset that
     /// appears after open is resolvable exactly as one present at open is.
     fn object_paths(&self, root_addr: u64) -> std::collections::HashMap<u64, String> {
-        let mut paths = std::collections::HashMap::new();
+        let mut paths: std::collections::HashMap<u64, String> = self
+            .reached
+            .iter()
+            .map(|(&addr, (_, path))| (addr, absolute_path(path)))
+            .collect();
         paths.insert(root_addr, "/".to_string());
-        for (addr, path) in &self.group_object_paths {
-            paths.insert(*addr, absolute_path(path));
-        }
-        for ds in &self.datasets {
-            paths
-                .entry(ds.object_header_address)
-                .or_insert_with(|| absolute_path(&ds.name));
-        }
-        for (addr, path) in &self.datatype_object_paths {
-            paths.insert(*addr, absolute_path(path));
-        }
         paths
     }
+
+    /// Where `H5G_get_name_by_addr`'s search of the file fails, or `None`
+    /// when it reaches every object the walk did.
+    fn search_stop(&self) -> Option<SearchStop> {
+        let (at, why) = self.stop.as_ref()?;
+        Some(SearchStop {
+            reached: self
+                .reached
+                .iter()
+                .filter(|(_, (order, _))| order < at)
+                .map(|(&addr, _)| addr)
+                .collect(),
+            why: why.clone(),
+        })
+    }
+}
+
+/// Where the search for an object's name by its address fails: what it
+/// reached first, and why it went no further.
+pub(crate) struct SearchStop {
+    reached: std::collections::HashSet<u64>,
+    why: String,
 }
 
 /// The state one catalog walk threads through every group it visits.
@@ -799,11 +814,40 @@ impl<'a> CatalogWalk<'a> {
     fn new(handle: &'a FileHandle, meta: &'a FileMeta, root_addr: u64) -> Self {
         let mut visited = std::collections::HashMap::new();
         visited.insert(root_addr, String::new());
+        let mut catalog = Catalog::default();
+        // The search names the root before it visits anything (H5Gname.c:1103).
+        catalog.reached.insert(root_addr, (0, String::new()));
         Self {
             handle,
             meta,
-            catalog: Catalog::default(),
+            catalog,
             visited,
+        }
+    }
+
+    /// Records that the walk reached `addr` by `full_name`; whether it had
+    /// not before.
+    fn reach(&mut self, addr: u64, full_name: &str) -> bool {
+        let order = self.catalog.reached.len();
+        match self.catalog.reached.entry(addr) {
+            std::collections::hash_map::Entry::Vacant(e) => {
+                e.insert((order, full_name.to_string()));
+                true
+            }
+            std::collections::hash_map::Entry::Occupied(_) => false,
+        }
+    }
+
+    /// `H5G_visit` fails once it has reached `at` objects, with `why`, unless
+    /// it failed earlier. A group's links that do not read stop it where
+    /// `H5G__obj_iterate` meets them in native order: before the first link
+    /// of a compact group, whose messages it decodes into a table first
+    /// (H5Gcompact.c:376 at eeba6ab8); at the record of a dense group, or
+    /// the node or entry of a symbol table, that does not read
+    /// (H5Gdense.c:957, H5Gnode.c:932).
+    fn stop_at(&mut self, at: usize, why: impl std::fmt::Display) {
+        if self.catalog.stop.as_ref().is_none_or(|(s, _)| at < *s) {
+            self.catalog.stop = Some((at, why.to_string()));
         }
     }
 
@@ -813,8 +857,7 @@ impl<'a> CatalogWalk<'a> {
         &self.meta.ctx
     }
 
-    fn finish(mut self) -> Catalog {
-        self.catalog.group_object_paths = self.visited;
+    fn finish(self) -> Catalog {
         self.catalog
     }
 
@@ -828,6 +871,7 @@ impl<'a> CatalogWalk<'a> {
         if depth > Self::MAX_DEPTH {
             return;
         }
+        let start = self.catalog.reached.len();
         let unread = match LinkForm::of(header, self.ctx()) {
             Err(e) => Some(Unread::All(e.to_string())),
             Ok(LinkForm::Dense(info)) => {
@@ -835,6 +879,10 @@ impl<'a> CatalogWalk<'a> {
                 match Hdf5Reader::read_dense_links(self.handle, &ctx, &info) {
                     Ok(dense) => {
                         let node = dense.index.first_unread().map(|e| e.to_string());
+                        let mut node_stop = dense
+                            .index
+                            .walk_stop()
+                            .map(|(at, why)| (at, why.to_string()));
                         let mut links = Vec::new();
                         let records: Vec<_> = dense
                             .records
@@ -857,17 +905,42 @@ impl<'a> CatalogWalk<'a> {
                         // Only a link its own lookup finds is a link of the
                         // catalog: the bisection can compare a record that
                         // did not read before it reaches the link's own
-                        // (`H5B2__locate_record`).
-                        for link in links {
-                            let hash = crate::format::dense_link::name_hash(&link.name);
-                            if why.is_none()
-                                || matches!(
-                                    index.search(&link.name, hash, String::as_str, |_| {}),
-                                    Ok(Some(_))
-                                )
-                            {
-                                self.link(link, prefix, depth);
+                        // (`H5B2__locate_record`). A visit walks the records
+                        // in order and looks each link up, and the search
+                        // stops at the first that fails either
+                        // (H5Gdense.c:957, H5Gint.c:1053 at eeba6ab8).
+                        let mut links = links.into_iter();
+                        for (i, (_, record)) in index.records.iter().enumerate() {
+                            if let Some((_, why)) = node_stop.take_if(|(at, _)| *at == i) {
+                                self.stop_at(self.catalog.reached.len(), why);
                             }
+                            let link = match record {
+                                Ok(_) => links.next(),
+                                Err(e) => {
+                                    self.stop_at(self.catalog.reached.len(), e);
+                                    None
+                                }
+                            };
+                            let Some(link) = link else {
+                                continue;
+                            };
+                            let hash = crate::format::dense_link::name_hash(&link.name);
+                            if why.is_some() {
+                                let missed =
+                                    match index.search(&link.name, hash, String::as_str, |_| {}) {
+                                        Ok(Some(_)) => None,
+                                        Ok(None) => Some("its own lookup does not find it"),
+                                        Err(e) => Some(e),
+                                    };
+                                if let Some(e) = missed {
+                                    self.stop_at(self.catalog.reached.len(), e);
+                                    continue;
+                                }
+                            }
+                            self.link(link, prefix, depth);
+                        }
+                        if let Some((_, why)) = node_stop {
+                            self.stop_at(self.catalog.reached.len(), why);
                         }
                         why.map(|why| Unread::Index { index, why })
                     }
@@ -896,6 +969,9 @@ impl<'a> CatalogWalk<'a> {
             }
         };
         if let Some(unread) = unread {
+            if let Unread::All(why) = &unread {
+                self.stop_at(start, why);
+            }
             self.catalog.unread.insert(prefix.to_string(), unread);
         }
     }
@@ -969,7 +1045,10 @@ impl<'a> CatalogWalk<'a> {
             let (why, entries) = match read {
                 Ok(None) => continue,
                 Ok(Some(entries)) => (entries.why().unwrap_or_default().to_string(), Some(entries)),
-                Err(e) => (e.to_string(), None),
+                Err(e) => {
+                    self.stop_at(self.catalog.reached.len(), &e);
+                    (e.to_string(), None)
+                }
             };
             let key = |k: usize| -> IoResult<String> {
                 let offset = node.keys.get(k).copied().ok_or_else(|| {
@@ -1026,6 +1105,10 @@ impl<'a> CatalogWalk<'a> {
         };
         let whole = node.why().is_none();
         for (i, (entry, value)) in snod.entries.iter().zip(values).enumerate() {
+            let unconverted = node.unconverted.iter().find(|(u, _)| *u == i);
+            if let Some(why) = node.names[i].as_ref().err().or(unconverted.map(|(_, w)| w)) {
+                self.stop_at(self.catalog.reached.len(), why);
+            }
             let Ok(name) = &node.names[i] else {
                 continue;
             };
@@ -1033,6 +1116,12 @@ impl<'a> CatalogWalk<'a> {
             // with an entry that does not read, every name whose lookup
             // meets it.
             if name.is_empty() || !whole && node.search(name) != Ok(Some(i)) {
+                // A visit looks each hard link up by its name before it
+                // goes on (H5Gint.c:1053 at eeba6ab8).
+                if value.is_none() && !name.is_empty() {
+                    let why = node.search(name).err().or(node.why()).unwrap_or_default();
+                    self.stop_at(self.catalog.reached.len(), why);
+                }
                 continue;
             }
             let full_name = join_path(stab.prefix, name);
@@ -1063,10 +1152,15 @@ impl<'a> CatalogWalk<'a> {
         // comes of reading it: a header that does not decode (a stale link
         // left by a deletion, say) is reported against this name, never
         // dropped from it.
+        let first = self.reach(addr, &full_name);
         let (header, format) =
             match Hdf5Reader::read_object_header_full(self.handle, self.meta, addr) {
                 Ok(h) => h,
                 Err(e) => {
+                    // Named before its header loads (H5Gint.c:1072).
+                    if first {
+                        self.stop_at(self.catalog.reached.len(), &e);
+                    }
                     self.catalog
                         .unreadable
                         .insert(full_name, format!("its object header does not decode: {e}"));
@@ -1088,10 +1182,6 @@ impl<'a> CatalogWalk<'a> {
             // so it must not be recorded as either; the link record above
             // already carries its name.
             ObjectKind::CommittedDatatype(info) => {
-                self.catalog
-                    .datatype_object_paths
-                    .entry(addr)
-                    .or_insert_with(|| full_name.clone());
                 self.catalog.datatypes.insert(full_name, *info);
                 return;
             }
@@ -2208,6 +2298,9 @@ pub struct Hdf5Reader {
     /// discovery walk reached plus the root group. This is what turns the
     /// address an object reference stores back into a name.
     object_paths: std::collections::HashMap<u64, String>,
+    /// Where the search `object_paths` stands for fails; `None` in a write
+    /// session's view.
+    search_stop: Option<SearchStop>,
     opens: std::sync::Arc<OpenRegistry>,
     peers: std::sync::Arc<Peers>,
     stamps: ReferenceStamps,
@@ -4338,6 +4431,7 @@ impl Hdf5Reader {
             intent: ReadIntent::Read,
             superblock_version: file.superblock_version,
             object_paths: file.object_paths,
+            search_stop: None,
             datasets: DatasetTable::new(Vec::new()),
             unreadable: Default::default(),
             root_attributes: Default::default(),
@@ -4389,6 +4483,7 @@ impl Hdf5Reader {
             external_resolved,
             datatypes: _,
             object_paths: _,
+            search_stop: _,
             opens: _,
             peers,
             stamps: _,
@@ -4549,6 +4644,7 @@ impl Hdf5Reader {
             intent: origin.intent,
             superblock_version: sb.version,
             object_paths: catalog.object_paths(sb.root_group_object_header_address),
+            search_stop: catalog.search_stop(),
             datasets: DatasetTable::new(catalog.datasets),
             unreadable: catalog.unreadable,
             root_attributes,
@@ -4621,6 +4717,7 @@ impl Hdf5Reader {
             intent: origin.intent,
             superblock_version: sb.version,
             object_paths: catalog.object_paths(root_obj_addr),
+            search_stop: catalog.search_stop(),
             datasets: DatasetTable::new(catalog.datasets),
             unreadable: catalog.unreadable,
             root_attributes,
@@ -6304,6 +6401,21 @@ impl Hdf5Reader {
         self.object_paths.get(&addr).map(String::as_str)
     }
 
+    /// What `H5G_get_name_by_addr` answers for the object whose header is at
+    /// `addr`: the root by name, anything else by the search, which fails
+    /// for what it would reach only past where it stops.
+    fn target_path(&self, addr: u64) -> crate::format::reference::TargetPath {
+        use crate::format::reference::TargetPath;
+        match (self.path_for_object(addr), &self.search_stop) {
+            (Some("/"), _) => TargetPath::Named("/".to_string()),
+            (_, Some(stop)) if !stop.reached.contains(&addr) => {
+                TargetPath::SearchFailed(stop.why.clone())
+            }
+            (Some(path), _) => TargetPath::Named(path.to_string()),
+            (None, _) => TargetPath::Unnamed,
+        }
+    }
+
     /// How the object header of `path` stores each message it does not hold
     /// privately, as `(message type, storage)` in header order.
     ///
@@ -6487,6 +6599,7 @@ impl Hdf5Reader {
     /// it, which is `H5Rget_file_name` answering from the reference alone
     /// while `H5Ropen_object` fails (H5R.c:1036-1039).
     fn resolve_reference(&self, root: &Self, decoded: DecodedReference) -> Reference {
+        use crate::format::reference::TargetPath;
         let DecodedReference {
             address,
             file,
@@ -6494,16 +6607,18 @@ impl Hdf5Reader {
         } = decoded;
         let path = match &file {
             None => {
-                let path = self.path_for_object(address).map(str::to_string);
-                if let (None, Some(run)) = (&path, &self.run) {
+                let path = self.target_path(address);
+                if let (TargetPath::Unnamed, Some(run)) = (&path, &self.run) {
                     lock_cache(run).unnamed = true;
                 }
                 path
             }
-            Some(name) => root
-                .cross_file(Path::new(name))
-                .ok()
-                .and_then(|target| target.path_for_object(address).map(str::to_string)),
+            // `H5Rget_obj_name` fails when the file does not reopen
+            // (H5R.c:1143 at eeba6ab8).
+            Some(name) => match root.cross_file(Path::new(name)) {
+                Ok(target) => target.target_path(address),
+                Err(e) => TargetPath::SearchFailed(e.to_string()),
+            },
         };
         match target {
             ReferenceTarget::Object => Reference::Object {
@@ -7606,6 +7721,7 @@ impl Hdf5Reader {
         self.meta = meta;
         self.ext = ext;
         self.object_paths = catalog.object_paths(sb.root_group_object_header_address);
+        self.search_stop = catalog.search_stop();
         self.datasets = DatasetTable::new(catalog.datasets);
         self.unreadable = catalog.unreadable;
         self.root_link_storage = root_link_storage;

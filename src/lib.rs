@@ -125,7 +125,7 @@ pub use format::messages::superblock_ext::{
     SharedMessageTableMessage,
 };
 pub use format::messages::virtual_mapping::VirtualMapping;
-pub use format::reference::Reference;
+pub use format::reference::{Reference, TargetPath};
 pub use format::selection::{
     Hyperslab, HyperslabBlock, PointSelection, RegularHyperslab, Selection,
 };

@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use rust_hdf5::swmr::SwmrFileReader;
 use rust_hdf5::types::VarLenUnicode;
-use rust_hdf5::{H5File, Reference};
+use rust_hdf5::{H5File, Reference, TargetPath};
 
 fn tmp_dir() -> PathBuf {
     static N: AtomicU64 = AtomicU64::new(0);
@@ -85,7 +85,7 @@ fn cleanup(main: &Path) {
 }
 
 fn names_payload(refs: &[Reference]) -> bool {
-    matches!(refs, [Reference::Object { path: Some(p), file: None, .. }] if p == "/payload")
+    matches!(refs, [Reference::Object { path: TargetPath::Named(p), file: None, .. }] if p == "/payload")
 }
 
 #[test]
