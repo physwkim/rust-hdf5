@@ -8622,16 +8622,16 @@ impl Hdf5Reader {
         if dims.is_empty() {
             return Err(HyperslabError::Scalar.into());
         }
+        let sel = PointSelection {
+            rank,
+            points: points.to_vec(),
+        };
+        sel.check()?;
         let one = vec![1; rank];
         for p in points {
             check_hyperslab(dims, p, &one)?;
         }
-
-        let sel = Selection::Points(PointSelection {
-            rank,
-            points: points.to_vec(),
-        });
-        let boxes = sel.to_boxes(dims)?;
+        let boxes = Selection::Points(sel).to_boxes(dims)?;
 
         let es = element_size as usize;
         if out.len() != points.len() * es {

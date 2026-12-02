@@ -268,6 +268,18 @@ pub struct PointSelection {
     pub points: Vec<Vec<u64>>,
 }
 
+impl PointSelection {
+    /// Refuse a list of no points, as `H5Sselect_elements` does (H5Spoint.c:2472-2473
+    /// at eeba6ab8). A stored one is not refused: libhdf5 decodes it and reads
+    /// it as empty.
+    pub(crate) fn check(&self) -> Result<(), HyperslabError> {
+        if self.points.is_empty() {
+            return Err(HyperslabError::NoPoints);
+        }
+        Ok(())
+    }
+}
+
 /// One maximal run of consecutive selected elements, as it sits both in the
 /// box it came from and in the full extent that box was resolved against.
 ///
@@ -323,8 +335,8 @@ fn row_major_strides(dims: &[u64]) -> FormatResult<Vec<u64>> {
     Ok(strides)
 }
 
-/// A hyperslab `[starts, counts)` that an extent does not admit, or a
-/// regular hyperslab whose blocks overlap.
+/// A hyperslab `[starts, counts)` that an extent does not admit, a
+/// regular hyperslab whose blocks overlap, or a point list of none.
 ///
 /// One rule for every strideless selection, whoever supplies it — a slice
 /// read or written through the public API, a point read, the boxes of a
@@ -349,6 +361,8 @@ pub(crate) enum HyperslabError {
     },
     /// More than one block, each wider than the stride between them, in `dim`.
     Overlap { dim: usize, stride: u64, block: u64 },
+    /// A point selection that lists no point.
+    NoPoints,
 }
 
 impl std::fmt::Display for HyperslabError {
@@ -373,6 +387,10 @@ impl std::fmt::Display for HyperslabError {
             Self::Overlap { dim, stride, block } => write!(
                 f,
                 "hyperslab blocks overlap in dimension {dim}: stride {stride} is less than block {block}"
+            ),
+            Self::NoPoints => write!(
+                f,
+                "elements not specified: a point selection needs at least one point"
             ),
         }
     }
@@ -526,6 +544,18 @@ pub enum Selection {
 }
 
 impl Selection {
+    /// Refuse a selection libhdf5 would not let a caller build.
+    pub(crate) fn check(&self) -> Result<(), HyperslabError> {
+        match self {
+            Selection::Hyperslab {
+                form: Hyperslab::Regular(r),
+                ..
+            } => r.check(),
+            Selection::Points(p) => p.check(),
+            _ => Ok(()),
+        }
+    }
+
     /// Decode one serialized selection from the front of `buf`.
     ///
     /// Returns the selection and the number of bytes consumed; `buf` may
