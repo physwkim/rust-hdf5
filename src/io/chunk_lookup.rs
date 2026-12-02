@@ -465,7 +465,7 @@ fn find_fixed_array(
         })
     })?;
     let page = linear / page_nelmts;
-    if !prefix.page_initialized(page as usize) {
+    if !prefix.page_initialized(crate::format::bytes::to_usize(page)?) {
         return Ok(None);
     }
     let nelmts = if page + 1 == npages && hdr.num_elmts % page_nelmts != 0 {
@@ -568,7 +568,7 @@ fn find_extensible_array(
             .collect()
     };
     let index = memo_slot(&mut blocks.ea_index, || {
-        let n = geo.idx_blk_elmts() as usize;
+        let n = crate::format::bytes::to_usize(geo.idx_blk_elmts())?;
         let len = geo.index_block_size(sa, info.raw_elmt_size);
         let buf = handle.read_at(info.idx_blk_addr, len)?;
         Ok(if info.filtered {
@@ -679,7 +679,7 @@ fn find_extensible_array(
     let prefix = geo.dblk_prefix_size(ctx.sizeof_addr, max_nelmts_bits);
 
     if !loc.paged {
-        let n = loc.dblk_nelmts as usize;
+        let n = crate::format::bytes::to_usize(loc.dblk_nelmts)?;
         let records = memo(&mut blocks.records, (dblk_addr, n), || {
             read_block(
                 handle,
@@ -728,7 +728,7 @@ fn find_extensible_array(
     let page_addr = dblk_addr
         .saturating_add(prefix)
         .saturating_add(page.saturating_mul(page_size));
-    let n = page_nelmts as usize;
+    let n = crate::format::bytes::to_usize(page_nelmts)?;
     let records = memo(&mut blocks.records, (page_addr, n), || {
         read_block(
             handle,

@@ -429,8 +429,8 @@ fn decode_fixed_array_dblk(
         };
     }
 
-    let npages = hdr.npages() as usize;
-    let dblk_page_nelmts = hdr.dblk_page_nelmts() as usize;
+    let npages = crate::format::bytes::to_usize(hdr.npages())?;
+    let dblk_page_nelmts = crate::format::bytes::to_usize(hdr.dblk_page_nelmts())?;
     let prefix = FixedArrayPagedPrefix::decode(buf, ctx, npages as u64)?;
 
     let mut dblk = if is_filtered {
@@ -2321,18 +2321,19 @@ fn refill_chunk_beyond_extent(
     chunk_dims: &[u64],
     extent: &[u64],
     element_size: usize,
-) -> Vec<u8> {
+) -> IoResult<Vec<u8>> {
+    use crate::format::bytes::to_usize;
     let ndims = chunk_dims.len();
     let keep: Vec<usize> = (0..ndims)
         .map(|d| {
             let origin = coords[d] * chunk_dims[d];
-            chunk_dims[d].min(extent[d].saturating_sub(origin)) as usize
+            to_usize(chunk_dims[d].min(extent[d].saturating_sub(origin)))
         })
-        .collect();
+        .collect::<Result<_, _>>()?;
     // Row-major walk: for every row (all dimensions but the last),
     // overwrite the whole row when its prefix is outside the keep box,
     // else only the row's out-of-extent tail.
-    let row_elems = chunk_dims[ndims - 1] as usize;
+    let row_elems = to_usize(chunk_dims[ndims - 1])?;
     let keep_last = keep[ndims - 1];
     let nrows: u64 = chunk_dims[..ndims - 1].iter().product();
     let mut replaced = Vec::new();
@@ -2342,7 +2343,7 @@ fn refill_chunk_beyond_extent(
         for d in (0..ndims - 1).rev() {
             let c = rem % chunk_dims[d];
             rem /= chunk_dims[d];
-            if c as usize >= keep[d] {
+            if c >= keep[d] as u64 {
                 in_keep = false;
             }
         }
@@ -2350,12 +2351,13 @@ fn refill_chunk_beyond_extent(
         if start == row_elems {
             continue;
         }
-        let a = (r as usize * row_elems + start) * element_size;
-        let b = (r as usize + 1) * row_elems * element_size;
+        let r = to_usize(r)?;
+        let a = (r * row_elems + start) * element_size;
+        let b = (r + 1) * row_elems * element_size;
         replaced.extend_from_slice(&data[a..b]);
         data[a..b].copy_from_slice(&fill[a..b]);
     }
-    replaced
+    Ok(replaced)
 }
 
 /// Validate caller-supplied chunk geometry at dataset definition, the rule
@@ -13510,7 +13512,7 @@ impl Hdf5Writer {
                 obj_header_addr: 0, // set during finalize
                 data_addr: UNDEF_ADDR,
                 data_size: 0,
-                compact: Some(vec![0u8; data_size as usize]),
+                compact: Some(vec![0u8; crate::format::bytes::to_usize(data_size)?]),
                 chunked: None,
                 fixed_array: None,
                 implicit: None,
@@ -13752,7 +13754,7 @@ impl Hdf5Writer {
             }
             Some(ContiguousTarget::Compact) => {
                 let image = m.compact.as_deref().unwrap_or_default();
-                let at = off as usize;
+                let at = crate::format::bytes::to_usize(off)?;
                 let src = image.get(at..at + out.len()).ok_or_else(|| {
                     crate::io::IoError::InvalidState(format!(
                         "{} bytes at {at} run past the {}-byte compact image",
@@ -13831,7 +13833,7 @@ impl Hdf5Writer {
                 let image = m.compact.as_mut().ok_or_else(|| {
                     crate::io::IoError::InvalidState("dataset is no longer compact".into())
                 })?;
-                let (at, len) = (off as usize, image.len());
+                let (at, len) = (crate::format::bytes::to_usize(off)?, image.len());
                 image
                     .get_mut(at..at + data.len())
                     .ok_or_else(|| {
@@ -13993,13 +13995,17 @@ impl Hdf5Writer {
         let s = k.geo.sblk()[u];
         let dblk_start = idx - loc.offset_in_dblk;
         let dblk_end = dblk_start + s.dblk_nelmts;
+        let (dblk_nelmts, dblk_offset) = (
+            crate::format::bytes::to_usize(s.dblk_nelmts)?,
+            crate::format::bytes::to_usize(loc.offset_in_dblk)?,
+        );
         let unpaged = |addr: u64| EaSlot::Block {
             addr,
             block: EaEntryBlock::Dblk {
                 block_offset: loc.dblk_block_offset,
             },
-            nelmts: s.dblk_nelmts as usize,
-            offset: loc.offset_in_dblk as usize,
+            nelmts: dblk_nelmts,
+            offset: dblk_offset,
         };
         match loc.path {
             EaDblkPath::Direct { idx: di } => {
@@ -14047,7 +14053,7 @@ impl Hdf5Writer {
                                 k.class_id(),
                                 k.header_addr,
                                 sblk_block_offset,
-                                s.ndblks as usize,
+                                crate::format::bytes::to_usize(s.ndblks)?,
                                 crate::format::bytes::to_usize(k.geo.sblk_page_init_len(u))?,
                             )
                             .ok_or_else(|| ea_alloc_refused("super block", len))?;
@@ -14089,7 +14095,10 @@ impl Hdf5Writer {
                     let page_nelmts = k.geo.dblk_page_nelmts();
                     let page = loc.offset_in_dblk / page_nelmts;
                     let bit = local_dblk as u64 * k.geo.npages(u) + page;
-                    let (byte, mask) = ((bit / 8) as usize, 0x80u8 >> (bit % 8));
+                    let (byte, mask) = (
+                        crate::format::bytes::to_usize(bit / 8)?,
+                        0x80u8 >> (bit % 8),
+                    );
                     let page_size = k.geo.dblk_page_size(k.raw_elmt_size(self.ctx.sizeof_addr));
                     let addr = dblk_addr
                         + k.geo
@@ -14103,8 +14112,11 @@ impl Hdf5Writer {
                         }
                         // H5EA__dblk_page_create: a page of undefined entries,
                         // and no statistic counts it.
-                        let image =
-                            self.new_ea_image(k, EaEntryBlock::Page, page_nelmts as usize)?;
+                        let image = self.new_ea_image(
+                            k,
+                            EaEntryBlock::Page,
+                            crate::format::bytes::to_usize(page_nelmts)?,
+                        )?;
                         self.hold_new_ea_block(c, addr, image)?;
                         held.sb.page_init[byte] |= mask;
                         held.dirty = true;
@@ -14112,8 +14124,8 @@ impl Hdf5Writer {
                     Ok(EaSlot::Block {
                         addr,
                         block: EaEntryBlock::Page,
-                        nelmts: page_nelmts as usize,
-                        offset: (loc.offset_in_dblk % page_nelmts) as usize,
+                        nelmts: crate::format::bytes::to_usize(page_nelmts)?,
+                        offset: crate::format::bytes::to_usize(loc.offset_in_dblk % page_nelmts)?,
                     })
                 };
                 let slot = via(&mut held);
@@ -14144,7 +14156,7 @@ impl Hdf5Writer {
         let nelmts = if k.geo.is_sblk_paged(u) {
             0
         } else {
-            s.dblk_nelmts as usize
+            crate::format::bytes::to_usize(s.dblk_nelmts)?
         };
         let image = self.new_ea_image(k, EaEntryBlock::Dblk { block_offset }, nelmts)?;
         let addr = self.allocator.allocate(size, FreeSpaceClass::Metadata);
@@ -14168,7 +14180,7 @@ impl Hdf5Writer {
                 &self.handle.read_at(addr, len)?,
                 &self.ctx,
                 k.max_nelmts_bits,
-                k.geo.sblk()[u].ndblks as usize,
+                crate::format::bytes::to_usize(k.geo.sblk()[u].ndblks)?,
                 crate::format::bytes::to_usize(k.geo.sblk_page_init_len(u))?,
             )?)
         })
@@ -14704,8 +14716,8 @@ impl Hdf5Writer {
                 &extent,
                 geo.element_size,
                 |dst_off, src_off, len| {
-                    let dst = dst_off as usize;
-                    let src = src_off as usize;
+                    let dst = crate::format::bytes::to_usize(dst_off)?;
+                    let src = crate::format::bytes::to_usize(src_off)?;
                     buf[dst..dst + len].copy_from_slice(&data[src..src + len]);
                     Ok(())
                 },
@@ -15808,7 +15820,6 @@ impl Hdf5Writer {
         };
         let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
-        let num_strings = strings.len() as u64;
 
         // Store the strings as heap objects; a batch that fits an earlier
         // collection's free space shares its block.
@@ -15817,7 +15828,7 @@ impl Hdf5Writer {
 
         // Build raw data: vlen references
         let ref_size = crate::format::global_heap::vlen_reference_size(&self.ctx);
-        let data_size = (num_strings as usize) * ref_size;
+        let data_size = strings.len() * ref_size;
         let mut raw_data = Vec::with_capacity(data_size);
         for (i, &(gcol_addr, obj_idx)) in placements.iter().enumerate() {
             let seq_len = crate::format::global_heap::vlen_seq_len(strings[i].len())?;
@@ -15937,7 +15948,7 @@ impl Hdf5Writer {
 
         // Build raw data: one vlen reference per item.
         let ref_size = crate::format::global_heap::vlen_reference_size(&self.ctx);
-        let data_size = (num_items as usize) * ref_size;
+        let data_size = items.len() * ref_size;
         let mut raw_data = Vec::with_capacity(data_size);
         for (i, &(gcol_addr, obj_idx)) in placements.iter().enumerate() {
             let seq_len = crate::format::global_heap::vlen_seq_len(items[i].len() / elem_size)?;
@@ -16032,7 +16043,7 @@ impl Hdf5Writer {
 
         // Build raw data: vlen references
         let ref_size = crate::format::global_heap::vlen_reference_size(&self.ctx);
-        let data_size = (num_strings as usize) * ref_size;
+        let data_size = strings.len() * ref_size;
         let mut raw_data = Vec::with_capacity(data_size);
         for (i, &(gcol_addr, obj_idx)) in placements.iter().enumerate() {
             let seq_len = crate::format::global_heap::vlen_seq_len(strings[i].len())?;
@@ -16092,7 +16103,7 @@ impl Hdf5Writer {
         );
 
         // Write chunks of vlen references with compression
-        let chunk_byte_size = chunk_bytes as usize;
+        let chunk_byte_size = crate::format::bytes::to_usize(chunk_bytes)?;
         let num_chunks = raw_data.len().div_ceil(chunk_byte_size);
         for chunk_i in 0..num_chunks {
             let start = chunk_i * chunk_byte_size;
@@ -16204,8 +16215,8 @@ impl Hdf5Writer {
         }
 
         let n_new_frames = strings.len();
-        let current_dim0 = dims[0] as usize;
-        let chunk_dim0 = chunk_dims[0] as usize;
+        let current_dim0 = crate::format::bytes::to_usize(dims[0])?;
+        let chunk_dim0 = crate::format::bytes::to_usize(chunk_dims[0])?;
         let frame_bytes = ref_size;
 
         // Merge the buffer with the new frames when it is the dataset's tail;
@@ -16214,7 +16225,8 @@ impl Hdf5Writer {
         let taken = { self.ds(ds_index).lock().append.take() };
         let (base_dim0, buffered_frames, mut combined) = match taken {
             Some(b) if b.base + b.frames == current_dim0 as u64 => {
-                (b.base as usize, b.frames as usize, b.bytes)
+                let base = crate::format::bytes::to_usize(b.base)?;
+                (base, crate::format::bytes::to_usize(b.frames)?, b.bytes)
             }
             Some(b) => {
                 self.write_append_frames(ds_index, b.base, b.frames, &b.bytes)?;
@@ -16395,7 +16407,8 @@ impl Hdf5Writer {
         count: u64,
         element_size: usize,
     ) -> IoResult<Vec<u8>> {
-        let mut out = vec![0u8; count as usize * element_size];
+        use crate::format::bytes::to_usize;
+        let mut out = vec![0u8; to_usize(count)? * element_size];
         if count == 0 {
             return Ok(out);
         }
@@ -16428,9 +16441,9 @@ impl Hdf5Writer {
             let Some(chunk) = self.read_chunk_at_coords(ds_index, &[c])? else {
                 continue;
             };
-            let src = ((lo - origin) as usize) * element_size;
-            let dst = ((lo - start) as usize) * element_size;
-            let len = ((hi - lo) as usize) * element_size;
+            let src = to_usize(lo - origin)? * element_size;
+            let dst = to_usize(lo - start)? * element_size;
+            let len = to_usize(hi - lo)? * element_size;
             if src + len > chunk.len() {
                 return Err(crate::io::IoError::InvalidState(format!(
                     "chunk {c} is {} bytes, too short for elements {lo}..{hi}",
@@ -17038,7 +17051,7 @@ impl Hdf5Writer {
                 return self.locate_ea_chunk(ds_index, geo.linear_index(chunk_coords)?);
             }
             ChunkIndexKind::FixedArray => {
-                let lidx = geo.linear_index(chunk_coords)? as usize;
+                let lidx = crate::format::bytes::to_usize(geo.linear_index(chunk_coords)?)?;
                 let ds = self.ds(ds_index);
                 let m = ds.lock();
                 let Some(fa) = m.fixed_array.as_ref().and_then(IndexState::allocated) else {
@@ -17736,7 +17749,10 @@ impl Hdf5Writer {
             let data_addr = self.allocator.allocate(data_size, FreeSpaceClass::RawData);
             self.handle.write_at(
                 data_addr,
-                &crate::format::messages::fill_value::tiled_fill(data_size as usize, None),
+                &crate::format::messages::fill_value::tiled_fill(
+                    crate::format::bytes::to_usize(data_size)?,
+                    None,
+                ),
             )?;
             data_addr
         };
@@ -18438,7 +18454,7 @@ impl Hdf5Writer {
         // are placed so a rewrite can stay where it is (see `place_chunk`).
         let fa = self.fa_index(&mut m)?;
         fa.unflushed = true;
-        let lidx = linear_idx as usize;
+        let lidx = crate::format::bytes::to_usize(linear_idx)?;
         if is_filtered {
             // Filtered FA: store address + stored size + filter mask. A
             // non-zero mask bit means "filter i was skipped for this chunk".
@@ -19302,7 +19318,7 @@ impl Hdf5Writer {
                 &geo.chunk_dims,
                 new_dims,
                 geo.element_size as usize,
-            );
+            )?;
             // Release before the write-back: a filtered straddler re-places
             // its block, and freed heap space must be visible to that
             // allocation (free-before-alloc, as everywhere else).
@@ -19416,7 +19432,7 @@ impl Hdf5Writer {
                             }
                             continue;
                         }
-                        let e = &mut entries[(s - first) as usize];
+                        let e = &mut entries[crate::format::bytes::to_usize(s - first)?];
                         if e.addr != UNDEF_ADDR {
                             release(*e, &coords, &mut dead_refs)?;
                             *e = FilteredChunkEntry::undef();

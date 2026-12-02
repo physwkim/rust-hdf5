@@ -760,7 +760,7 @@ impl SwmrWriter {
         if bb.frames.is_empty() {
             return Ok(());
         }
-        let n = bb.frames_per_chunk as usize;
+        let n = crate::format::bytes::to_usize(bb.frames_per_chunk)?;
         let count = bb.frames.len();
         // The extent counts every buffered frame, so the buffer starts at
         // `dim0 - count`, and that is a band boundary (`BandBuffer::frames`).
@@ -771,8 +771,9 @@ impl SwmrWriter {
         let grid: Vec<u64> = (0..k)
             .map(|d| bb.frame_dims[d].div_ceil(bb.tile_dims[d]))
             .collect();
-        let cells = grid.iter().product::<u64>() as usize;
-        let tile_bytes = bb.tile_dims.iter().product::<u64>() as usize * bb.elem_size;
+        let cells = crate::format::bytes::to_usize(grid.iter().product::<u64>())?;
+        let tile_bytes =
+            crate::format::bytes::to_usize(bb.tile_dims.iter().product::<u64>())? * bb.elem_size;
 
         // Split each frame into its tiles once (row-major cell order).
         let per_frame_tiles: Vec<Vec<Vec<u8>>> = bb
@@ -998,6 +999,7 @@ fn split_frame_into_tiles(
     tile_dims: &[u64],
     elem_size: usize,
 ) -> IoResult<Vec<Vec<u8>>> {
+    use crate::format::bytes::to_usize;
     let k = frame_dims.len();
     // A scalar frame has no last axis to run along: it is its own one tile.
     let Some(last) = k.checked_sub(1) else {
@@ -1010,9 +1012,9 @@ fn split_frame_into_tiles(
     let tile_elems: u64 = tile_dims.iter().product();
     // Number of "rows" within a tile: every axis but the last.
     let tile_rows: u64 = tile_dims[..last].iter().product();
-    let run = tile_dims[last] as usize; // contiguous run length along the last axis
+    let run = to_usize(tile_dims[last])?; // contiguous run length along the last axis
 
-    let mut tiles = Vec::with_capacity(n_tiles as usize);
+    let mut tiles = Vec::with_capacity(to_usize(n_tiles)?);
     for t in 0..n_tiles {
         // Grid coordinates of tile `t`.
         let mut tg = vec![0u64; k];
@@ -1021,7 +1023,7 @@ fn split_frame_into_tiles(
             tg[d] = rem % grid[d];
             rem /= grid[d];
         }
-        let mut tile = vec![0u8; tile_elems as usize * elem_size];
+        let mut tile = vec![0u8; to_usize(tile_elems)? * elem_size];
         for row in 0..tile_rows {
             // Within-tile coordinates for axes 0..last.
             let mut src = vec![0u64; k];
@@ -1040,9 +1042,9 @@ fn split_frame_into_tiles(
                 continue;
             }
             src[last] = last_base;
-            let copy = run.min((frame_dims[last] - last_base) as usize);
-            let src_off = lin_offset(&src, frame_dims) as usize * elem_size;
-            let dst_off = row as usize * run * elem_size;
+            let copy = to_usize((frame_dims[last] - last_base).min(tile_dims[last]))?;
+            let src_off = to_usize(lin_offset(&src, frame_dims))? * elem_size;
+            let dst_off = to_usize(row)? * run * elem_size;
             tile[dst_off..dst_off + copy * elem_size]
                 .copy_from_slice(&frame[src_off..src_off + copy * elem_size]);
         }

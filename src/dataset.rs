@@ -2762,7 +2762,7 @@ impl H5Dataset {
                                 &coords,
                                 element_size,
                                 chunk_bytes,
-                            );
+                            )?;
                             &staging[..]
                         }
                     };
@@ -2803,13 +2803,13 @@ impl H5Dataset {
                                     &coords,
                                     element_size,
                                     chunk_bytes,
-                                );
+                                )?;
                                 Cow::Owned(buf)
                             }
                         };
-                        (coords, data)
+                        Ok((coords, data))
                     })
-                    .collect();
+                    .collect::<Result<_>>()?;
                 if kind == ChunkIndexKind::FixedArray {
                     let pairs: Vec<(&[u64], &[u8])> = items
                         .iter()
@@ -2874,7 +2874,8 @@ impl H5Dataset {
         coords: &[u64],
         element_size: usize,
         chunk_bytes: usize,
-    ) {
+    ) -> Result<()> {
+        use crate::format::bytes::to_usize;
         let rank = dims.len();
         if rank == 0 {
             // Scalar dataset: a single element, no chunking dimension.
@@ -2883,7 +2884,7 @@ impl H5Dataset {
             if source.len() >= element_size {
                 out[..element_size].copy_from_slice(&source[..element_size]);
             }
-            return;
+            return Ok(());
         }
 
         // Actual extent of this chunk along each dimension (edge chunks are
@@ -2905,7 +2906,7 @@ impl H5Dataset {
             out.fill(0);
         }
         if extent.contains(&0) {
-            return; // nothing of the dataset falls in this chunk
+            return Ok(()); // nothing of the dataset falls in this chunk
         }
 
         // Row-major strides (in elements) for the source (over `dims`) and the
@@ -2919,7 +2920,7 @@ impl H5Dataset {
 
         // Copy one contiguous run along the last axis per outer multi-index.
         let last = rank - 1;
-        let run = extent[last] as usize * element_size;
+        let run = to_usize(extent[last])? * element_size;
         let outer: u64 = extent[..last].iter().product::<u64>().max(1);
         let mut idx = vec![0u64; rank]; // local indices within the chunk extent
         for _ in 0..outer {
@@ -2930,8 +2931,8 @@ impl H5Dataset {
                 src_off += global * src_stride[d];
                 dst_off += idx[d] * dst_stride[d];
             }
-            let s = src_off as usize * element_size;
-            let dpos = dst_off as usize * element_size;
+            let s = to_usize(src_off)? * element_size;
+            let dpos = to_usize(dst_off)? * element_size;
             out[dpos..dpos + run].copy_from_slice(&source[s..s + run]);
 
             // Advance the multi-index over axes [0..last); the last axis is the
@@ -2946,6 +2947,7 @@ impl H5Dataset {
                 idx[d] = 0;
             }
         }
+        Ok(())
     }
 
     /// Write a single chunk to a chunked dataset.
@@ -3379,10 +3381,10 @@ impl H5Dataset {
                 }
 
                 let n_new_frames = data.len() / frame_elems;
-                let current_dim0 = dims[0] as usize;
+                let current_dim0 = crate::format::bytes::to_usize(dims[0])?;
 
                 // Chunk size along first dimension
-                let chunk_dim0 = chunk_dims[0] as usize;
+                let chunk_dim0 = crate::format::bytes::to_usize(chunk_dims[0])?;
                 let frame_bytes = frame_elems.checked_mul(es).ok_or_else(|| {
                     Hdf5Error::InvalidState(format!(
                         "a frame of {:?} elements of {es} bytes has more bytes than usize",
@@ -3403,7 +3405,8 @@ impl H5Dataset {
                 let taken = { writer.ds(ds_index).lock().append.take() };
                 let (base_dim0, buffered_frames, mut combined) = match taken {
                     Some(b) if b.base + b.frames == current_dim0 as u64 => {
-                        (b.base as usize, b.frames as usize, b.bytes)
+                        let base = crate::format::bytes::to_usize(b.base)?;
+                        (base, crate::format::bytes::to_usize(b.frames)?, b.bytes)
                     }
                     Some(b) => {
                         writer.write_append_frames(ds_index, b.base, b.frames, &b.bytes)?;

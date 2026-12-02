@@ -1041,7 +1041,7 @@ fn regular_hyperslab_to_boxes(r: &RegularHyperslab) -> FormatResult<Vec<(Vec<u64
         )));
     }
 
-    let mut boxes = Vec::with_capacity(total_boxes as usize);
+    let mut boxes = Vec::with_capacity(crate::format::bytes::to_usize(total_boxes)?);
     let mut idx = vec![0u64; rank];
     for _ in 0..total_boxes {
         let start: Vec<u64> = (0..rank)
@@ -1330,7 +1330,7 @@ fn decode_points_body(buf: &[u8]) -> FormatResult<(PointSelection, usize)> {
         });
     }
 
-    let mut points = Vec::with_capacity(num_points as usize);
+    let mut points = Vec::with_capacity(crate::format::bytes::to_usize(num_points)?);
     for _ in 0..num_points {
         let mut coord = Vec::with_capacity(rank);
         for _ in 0..rank {

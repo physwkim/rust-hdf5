@@ -290,10 +290,11 @@ impl AttributeMessage {
         }
 
         // Data: remaining bytes = datatype.element_size() * number_of_elements
-        let data_size = dataspace
-            .extent_npoints()
-            .saturating_mul(datatype.element_size() as u64)
-            .min(usize::MAX as u64) as usize;
+        let data_size = crate::format::bytes::to_usize(
+            dataspace
+                .extent_npoints()
+                .saturating_mul(datatype.element_size() as u64),
+        )?;
         let needed = pos.saturating_add(data_size);
         if buf.len() < needed {
             return Err(FormatError::BufferTooShort {

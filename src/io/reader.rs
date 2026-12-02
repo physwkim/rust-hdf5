@@ -3400,7 +3400,7 @@ fn read_placements(
     }
     takes.sort_by_key(|&(b, _)| b);
 
-    let bytes = |n: u64| (n * element_size) as usize;
+    let bytes = |n: u64| crate::format::bytes::to_usize(n * element_size);
     for group in takes.chunk_by(|a, b| a.0 == b.0) {
         let (box_start, box_count) = &source.boxes[group[0].0];
         let [lo, hi, l, h, sub, sub_start, zeros, rel, abs] = rank_arrays(words, box_count.len());
@@ -3422,31 +3422,32 @@ fn read_placements(
             for (s, (b, l)) in sub_start.iter_mut().zip(box_start.iter().zip(&*lo)) {
                 *s = b + l;
             }
-            let mut buf = alloc_tiled_fill(bytes(span), None)?;
+            let mut buf = alloc_tiled_fill(bytes(span)?, None)?;
             read_source_box(sub_start, sub, &mut buf, ReadDst::Fresh)?;
             for (_, t) in group {
-                let mut to = bytes(t.to);
+                let mut to = bytes(t.to)?;
                 for_each_stretch_box(box_count, t.at, t.len, |s, c| {
                     for (r, (s, l)) in rel.iter_mut().zip(s.iter().zip(&*lo)) {
                         *r = s - l;
                     }
                     for_each_dual_run(sub, rel, c, zeros, c, element_size, |from, dense, n| {
-                        let (from, dense) = (from as usize, to + dense as usize);
+                        let from = crate::format::bytes::to_usize(from)?;
+                        let dense = to + crate::format::bytes::to_usize(dense)?;
                         out[dense..dense + n].copy_from_slice(&buf[from..from + n]);
                         Ok(())
                     })?;
-                    to += bytes(c.iter().product());
+                    to += bytes(c.iter().product())?;
                     Ok(())
                 })?;
             }
         } else {
             for (_, t) in group {
-                let mut to = bytes(t.to);
+                let mut to = bytes(t.to)?;
                 for_each_stretch_box(box_count, t.at, t.len, |s, c| {
                     for (a, (s, b)) in abs.iter_mut().zip(s.iter().zip(box_start)) {
                         *a = s + b;
                     }
-                    let n = bytes(c.iter().product());
+                    let n = bytes(c.iter().product())?;
                     read_source_box(abs, c, &mut out[to..to + n], ReadDst::Reused)?;
                     to += n;
                     Ok(())
@@ -3636,7 +3637,10 @@ fn for_each_chunk_run(
     let chunk_strides = compute_strides(chunk_dims, element_size);
     let out_strides = compute_strides(counts, element_size);
     let last = ndims - 1;
-    let run_bytes = ((hi[last] - lo[last]) * element_size) as usize;
+    // A run past `usize` is past any buffer it could land in; the callers'
+    // bounds checks send it to their not-placed path.
+    let run_bytes =
+        crate::format::bytes::to_usize((hi[last] - lo[last]) * element_size).unwrap_or(usize::MAX);
 
     // Iterate the outer box dimensions [0, last); each position places one
     // contiguous last-axis run.
@@ -3678,8 +3682,9 @@ fn copy_chunk_runs(
     skipped: &mut Vec<(usize, usize)>,
 ) {
     for_each_chunk_run(place, chunk_coords, |src, dst, len| {
-        let (s, d) = (src as usize, dst as usize);
-        if s + len <= chunk_data.len() && d + len <= output.len() {
+        let s = crate::format::bytes::to_usize(src).unwrap_or(usize::MAX);
+        let d = crate::format::bytes::to_usize(dst).unwrap_or(usize::MAX);
+        if s.saturating_add(len) <= chunk_data.len() && d.saturating_add(len) <= output.len() {
             output[d..d + len].copy_from_slice(&chunk_data[s..s + len]);
         } else {
             push_skipped(skipped, output.len(), d, len);
@@ -3733,8 +3738,9 @@ fn read_chunk_runs_into(
     let mut selected = 0u64;
     let out_len = output.len();
     for_each_chunk_run(place, chunk_coords, |src, out_off, len| {
-        let (s, d) = (src as usize, out_off as usize);
-        if s + len > image_len || d + len > out_len {
+        let s = crate::format::bytes::to_usize(src).unwrap_or(usize::MAX);
+        let d = crate::format::bytes::to_usize(out_off).unwrap_or(usize::MAX);
+        if s.saturating_add(len) > image_len || d.saturating_add(len) > out_len {
             push_skipped(skipped, out_len, d, len);
             return;
         }
@@ -7465,7 +7471,8 @@ impl Hdf5Reader {
         let mut at = 0;
         for (to, len) in covered.into_iter().chain([(total, 0)]) {
             if to > at {
-                let bytes = (at * element_size) as usize..(to * element_size) as usize;
+                let bytes = crate::format::bytes::to_usize(at * element_size)?
+                    ..crate::format::bytes::to_usize(to * element_size)?;
                 fill_tiled_into(&mut out[bytes], fill.element()?);
             }
             at = at.max(to + len);
@@ -7761,8 +7768,9 @@ impl Hdf5Reader {
         let info = &self.datasets[pos];
         let name = &info.name;
         let external_files = &info.external_files;
-        let total_elements: u64 =
-            (view.dims(info).iter()).fold(1u64, |acc, &d| acc.saturating_mul(d));
+        let total_elements = crate::format::bytes::to_usize(
+            (view.dims(info).iter()).fold(1u64, |acc, &d| acc.saturating_mul(d)),
+        )?;
 
         let raw = match &info.layout {
             _ if !external_files.is_empty() => self.read_dataset_raw_at(origin, pos, view)?,
@@ -7778,8 +7786,7 @@ impl Hdf5Reader {
         let ref_size = vlen_reference_size(&self.meta.ctx);
         // The extent is the file's claim; the loop below stops at the image
         // it actually read, so the reservation is bounded by that image.
-        let mut items: Vec<Vec<u8>> =
-            Vec::with_capacity((total_elements as usize).min(raw.len() / ref_size));
+        let mut items: Vec<Vec<u8>> = Vec::with_capacity(total_elements.min(raw.len() / ref_size));
 
         // Cache global heap collections to avoid re-reading.
         // Store as (collection, index→offset lookup) for O(1) object access.
@@ -7788,7 +7795,7 @@ impl Hdf5Reader {
             (GlobalHeapCollection, std::collections::HashMap<u16, usize>),
         > = std::collections::HashMap::new();
 
-        for i in 0..total_elements as usize {
+        for i in 0..total_elements {
             let offset = i * ref_size;
             if offset + ref_size > raw.len() {
                 break;
@@ -8011,7 +8018,7 @@ impl Hdf5Reader {
                     counts,
                     element_size,
                     |src_off, out_off, len| {
-                        let src = src_off as usize;
+                        let src = crate::format::bytes::to_usize(src_off)?;
                         out[out_off..out_off + len].copy_from_slice(&data[src..src + len]);
                         Ok(())
                     },
@@ -8663,8 +8670,9 @@ fn stamp_run(run: &mut [u8], src_off: u64, stamps: &Stamps) -> IoResult<()> {
         let from = (*at).max(src_off);
         let to = (*at + image.len() as u64).min(end);
         if from < to {
-            run[(from - src_off) as usize..(to - src_off) as usize]
-                .copy_from_slice(&image[(from - at) as usize..(to - at) as usize]);
+            use crate::format::bytes::to_usize;
+            run[to_usize(from - src_off)?..to_usize(to - src_off)?]
+                .copy_from_slice(&image[to_usize(from - at)?..to_usize(to - at)?]);
         }
     }
     Ok(())

@@ -90,7 +90,7 @@ pub(crate) fn for_each_contiguous_run(
         scratch.words(counts.len()),
         counts,
         element_size,
-        |dst_off, src_off, len| f(dst_off, src_off as usize, len),
+        |dst_off, src_off, len| f(dst_off, crate::format::bytes::to_usize(src_off)?, len),
     )
 }
 
@@ -145,7 +145,7 @@ pub(crate) fn for_each_dual_run(
         m -= 1;
     }
     let run_elems: u64 = counts[m..].iter().product();
-    let run_bytes = (run_elems * element_size) as usize;
+    let run_bytes = crate::format::bytes::to_usize(run_elems * element_size)?;
     // Offset of the run's first element within dims `[m, ndims)` is constant
     // across outer iterations (dim `m` starts at its start coordinate, deeper
     // dims at 0 since a fully-selected dimension must start at 0).

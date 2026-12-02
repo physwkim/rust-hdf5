@@ -1157,7 +1157,9 @@ impl EaGeometry {
     /// panicking on an out-of-bounds super-block index).
     pub fn locate(&self, idx: u64) -> FormatResult<EaLoc> {
         if idx < self.idx_blk_elmts {
-            return Ok(EaLoc::Index { elem: idx as usize });
+            return Ok(EaLoc::Index {
+                elem: to_usize(idx)?,
+            });
         }
         let sblk_idx = self.sblk_index(idx);
         let Some(&s) = self.sblk.get(sblk_idx) else {
@@ -1172,13 +1174,13 @@ impl EaGeometry {
         let path = if sblk_idx < self.iblock_nsblks {
             let global_dblk = s.start_dblk + local_dblk;
             EaDblkPath::Direct {
-                idx: global_dblk as usize,
+                idx: to_usize(global_dblk)?,
             }
         } else {
             EaDblkPath::ViaSblk {
                 sblk_off: sblk_idx - self.iblock_nsblks,
-                local_dblk: local_dblk as usize,
-                ndblks_in_sblk: s.ndblks as usize,
+                local_dblk: to_usize(local_dblk)?,
+                ndblks_in_sblk: to_usize(s.ndblks)?,
                 sblk_block_offset: s.start_idx,
             }
         };
