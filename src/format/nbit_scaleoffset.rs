@@ -1710,7 +1710,7 @@ fn postdecompress_float<T: SoFloat, const N: usize>(
 
 use crate::format::float_conv::{self, FloatFields};
 use crate::format::messages::datatype::{
-    BitPad, ByteOrder, DatatypeMessage, EnumMember, IeeeFormat,
+    BitPad, ByteOrder, CompoundMember, DatatypeMessage, EnumMember, IeeeFormat,
 };
 
 /// The bit layout of an integer-valued atomic datatype: a fixed-point
@@ -2221,15 +2221,55 @@ pub(crate) enum Conversion {
         to: usize,
         values: Vec<(Vec<u8>, Vec<u8>)>,
     },
+    /// A compound to a compound, as `H5T__conv_struct_opt` converts it: each
+    /// source member with a destination member of its name converted into
+    /// that member's place, every other destination byte left as it was
+    /// (the background). When the members one holds are the other's first
+    /// ones, unconverted at the same offsets, it copies the leading `copy`
+    /// bytes instead, the padding among them included.
+    Struct {
+        from: usize,
+        to: usize,
+        members: Vec<StructMember>,
+        copy: Option<usize>,
+    },
+}
+
+/// A source member of a [`Struct`](Conversion::Struct) conversion and the
+/// destination member of its name.
+#[derive(Clone)]
+pub(crate) struct StructMember {
+    from: std::ops::Range<usize>,
+    to: std::ops::Range<usize>,
+    conversion: Option<Conversion>,
 }
 
 /// Whether `H5T_path_find` takes its no-op path from `from` to `to`, which
 /// it does when `H5T_cmp(from, to, true)` is 0 (H5T.c:5794-5797 at
 /// eeba6ab8): an enum matches one with the same base that holds each of its
-/// members, by name and value, in any order (H5T.c:5269-5370); any other
-/// datatype matches only itself.
+/// members, by name and value, in any order (H5T.c:5269-5370); a compound
+/// one of its size whose members match its own by name, offset and type, in
+/// any order (H5T.c:5177-5262); any other datatype matches only itself.
 fn same(from: &DatatypeMessage, to: &DatatypeMessage) -> bool {
     match (from, to) {
+        (
+            DatatypeMessage::Compound {
+                size: from_size,
+                members: from_members,
+            },
+            DatatypeMessage::Compound {
+                size: to_size,
+                members: to_members,
+            },
+        ) => {
+            from_size == to_size
+                && from_members.len() == to_members.len()
+                && from_members.iter().all(|m| {
+                    to_members.iter().any(|n| {
+                        n.name == m.name && n.offset == m.offset && same(&m.datatype, &n.datatype)
+                    })
+                })
+        }
         (
             DatatypeMessage::Enum {
                 base: from_base,
@@ -2274,7 +2314,8 @@ impl Conversion {
     /// libhdf5 takes its no-op path between them ([`same`]). Only the class
     /// pairs libhdf5 registers a conversion for (H5T.c:1137-1150) convert:
     /// an integer, an enum or a float to an integer or a float, a bit field
-    /// to a bit field, an enum to an enum. An enum takes its base's path to
+    /// to a bit field, an enum to an enum, a compound to a compound. An enum
+    /// takes its base's path to
     /// a number (`H5T__conv_enum_numeric`). Two integers in opposite byte
     /// orders swap ([`byte_swapped`]), as `H5T__conv_order`, registered
     /// after `H5T__conv_i_i` and so tried first (H5T.c:1459, 1470-1471),
@@ -2304,6 +2345,22 @@ impl Conversion {
                 return Self::enums(
                     (from_base.element_size() as usize, from_members),
                     (to_base.element_size() as usize, to_members),
+                )
+                .map(Some);
+            }
+            (
+                DatatypeMessage::Compound {
+                    size: from_size,
+                    members: from_members,
+                },
+                DatatypeMessage::Compound {
+                    size: to_size,
+                    members: to_members,
+                },
+            ) => {
+                return Self::structs(
+                    (*from_size as usize, from_members),
+                    (*to_size as usize, to_members),
                 )
                 .map(Some);
             }
@@ -2382,6 +2439,115 @@ impl Conversion {
             to: to_size,
             values,
         })
+    }
+
+    /// `H5T__conv_struct_opt` between compounds of these sizes and members
+    /// (H5Tconv_compound.c:140-362, 686-938 at eeba6ab8). Members pair by
+    /// name, each converted on its own path, and libhdf5 refuses the pair
+    /// when any of them has none. With members in offset order, a source
+    /// whose members are the destination's first ones, or a destination
+    /// whose members are the source's first ones, each at the same offset
+    /// and with no conversion, copies the bytes up to the end of the shorter
+    /// list's last member. A compound of no members is refused, where
+    /// libhdf5 reads before its members.
+    fn structs(
+        (from_size, from): (usize, &[CompoundMember]),
+        (to_size, to): (usize, &[CompoundMember]),
+    ) -> FormatResult<Self> {
+        fn by_offset(
+            members: &[CompoundMember],
+            size: usize,
+        ) -> FormatResult<Vec<(&CompoundMember, std::ops::Range<usize>)>> {
+            if members.is_empty() {
+                return Err(FormatError::UnsupportedFeature(
+                    "datatype conversion: a compound of no members, which libhdf5 converts \
+                     from before its members"
+                        .into(),
+                ));
+            }
+            let mut members = members
+                .iter()
+                .map(|m| {
+                    let at = m.offset as usize;
+                    let range = at..at + m.datatype.element_size() as usize;
+                    if range.end > size {
+                        return Err(FormatError::InvalidData(format!(
+                            "compound member '{}' ends at byte {} of a {size}-byte compound",
+                            m.name, range.end
+                        )));
+                    }
+                    Ok((m, range))
+                })
+                .collect::<FormatResult<Vec<_>>>()?;
+            members.sort_by_key(|(_, range)| range.start);
+            Ok(members)
+        }
+        let (sources, targets) = (by_offset(from, from_size)?, by_offset(to, to_size)?);
+        let mut members = Vec::new();
+        // Per source member: its destination's place and whether the pair
+        // needs no conversion.
+        let mut paired = Vec::with_capacity(sources.len());
+        for (s, from) in &sources {
+            let Some(j) = targets.iter().position(|(t, _)| t.name == s.name) else {
+                paired.push(None);
+                continue;
+            };
+            let (t, to) = &targets[j];
+            let conversion = Self::between(&s.datatype, &t.datatype)?;
+            paired.push(Some((j, conversion.is_none())));
+            members.push(StructMember {
+                from: from.clone(),
+                to: to.clone(),
+                conversion,
+            });
+        }
+        let prefix = |n: usize| {
+            (0..n).all(|i| paired[i] == Some((i, true)) && sources[i].1.start == targets[i].1.start)
+        };
+        let copy = match sources.len().cmp(&targets.len()) {
+            std::cmp::Ordering::Less if prefix(sources.len()) => {
+                Some(sources[sources.len() - 1].1.end)
+            }
+            std::cmp::Ordering::Greater if prefix(targets.len()) => {
+                Some(targets[targets.len() - 1].1.end)
+            }
+            _ => None,
+        };
+        Ok(Self::Struct {
+            from: from_size,
+            to: to_size,
+            members,
+            copy,
+        })
+    }
+
+    /// Whether converting an element writes every byte of the destination's,
+    /// so that the background it held is lost: false only for a compound
+    /// whose members leave some destination byte unwritten.
+    pub(crate) fn writes_whole(&self) -> bool {
+        let Self::Struct {
+            to, members, copy, ..
+        } = self
+        else {
+            return true;
+        };
+        if let Some(copy) = copy {
+            return copy == to;
+        }
+        let mut spans: Vec<&std::ops::Range<usize>> = members
+            .iter()
+            .filter(|m| m.conversion.as_ref().is_none_or(Self::writes_whole))
+            .map(|m| &m.to)
+            .collect();
+        spans.sort_by_key(|span| span.start);
+        let mut end = 0;
+        for span in spans {
+            if span.start > end {
+                return false;
+            }
+            end = end.max(span.end);
+        }
+        end >= *to
     }
 
     /// The path `H5T_path_find` takes between two floats: the hard function
@@ -2465,7 +2631,7 @@ impl Conversion {
             Self::FloatInt { from, to } => (from.0.size as usize, to.size),
             Self::IntFloat { from, to } => (from.size, to.0.size as usize),
             Self::Swap(size) => (size, size),
-            Self::Enum { from, to, .. } => (from, to),
+            Self::Enum { from, to, .. } | Self::Struct { from, to, .. } => (from, to),
         }
     }
 
@@ -2508,11 +2674,25 @@ impl Conversion {
                     Err(_) => d.fill(0xff),
                 }
             }
+            Self::Struct {
+                copy: Some(copy), ..
+            } => d[..copy].copy_from_slice(&s[..copy]),
+            Self::Struct { ref members, .. } => {
+                for m in members {
+                    let (s, d) = (&s[m.from.clone()], &mut d[m.to.clone()]);
+                    match &m.conversion {
+                        Some(conversion) => conversion.element(index, s, d)?,
+                        None => d.copy_from_slice(s),
+                    }
+                }
+            }
         }
         Ok(())
     }
 
-    /// Convert the elements of `src` into `dst`, which holds as many.
+    /// Convert the elements of `src` into `dst`, which holds as many: the
+    /// destination's elements as they are, its background, which a compound
+    /// keeps where it writes no member ([`writes_whole`](Self::writes_whole)).
     pub(crate) fn apply(&self, src: &[u8], dst: &mut [u8]) -> FormatResult<()> {
         let (n, m) = self.sizes();
         if !src.len().is_multiple_of(n) || dst.len() != src.len() / n * m {

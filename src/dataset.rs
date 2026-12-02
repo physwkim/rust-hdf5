@@ -883,9 +883,12 @@ impl<T: H5Type> DatasetBuilder<T> {
         // datatype, known only once the override is resolved, and the
         // builder's calls can arrive in either order.
         let fill_value = match &self.fill_value {
-            Some(FillSource::Value(value)) => {
-                Some(stored_image(std::slice::from_ref(value), &datatype)?.into_owned())
-            }
+            Some(FillSource::Value(value)) => Some(
+                stored_image(std::slice::from_ref(value), &datatype, || {
+                    Ok(vec![0; element_size])
+                })?
+                .into_owned(),
+            ),
             Some(FillSource::Stored(bytes)) if bytes.len() != element_size => {
                 return Err(Hdf5Error::TypeMismatch(format!(
                     "fill value is {} bytes but datatype {datatype} stores {element_size}",
@@ -1573,9 +1576,16 @@ enum FillSource<T> {
 /// the builder's [`fill_value`](DatasetBuilder::fill_value) and
 /// [`SwmrFileWriter::set_dataset_fill_value`](crate::swmr::SwmrFileWriter::set_dataset_fill_value)
 /// — turns a `&[T]` into stored bytes.
+///
+/// `background` gives the stored image the elements replace, which a
+/// compound conversion keeps where the destination has a member `T` lacks:
+/// `H5Dwrite` reads it from the file (H5Dscatgath.c:752-756), and a fill
+/// value converts over zeros (H5Ofill.c:986-988). It is asked for only when
+/// the conversion leaves some byte of an element unwritten.
 pub(crate) fn stored_image<'a, T: H5Type>(
     values: &'a [T],
     stored: &DatatypeMessage,
+    background: impl FnOnce() -> Result<Vec<u8>>,
 ) -> Result<Cow<'a, [u8]>> {
     // Safety: `T: H5Type` is a `Copy` type whose byte image is its value of
     // `T::hdf5_type()`; the extent comes from the slice itself, and the
@@ -1590,7 +1600,18 @@ pub(crate) fn stored_image<'a, T: H5Type>(
     let Some(conversion) = conversion else {
         return Ok(Cow::Borrowed(host));
     };
-    let mut image = vec![0; values.len() * stored.element_size() as usize];
+    let len = values.len() * stored.element_size() as usize;
+    let mut image = if conversion.writes_whole() {
+        vec![0; len]
+    } else {
+        background()?
+    };
+    if image.len() != len {
+        return Err(Hdf5Error::InvalidState(format!(
+            "the {} bytes a typed write replaces are not its {len}",
+            image.len()
+        )));
+    }
     conversion.apply(host, &mut image)?;
     Ok(Cow::Owned(image))
 }
@@ -2642,7 +2663,7 @@ impl H5Dataset {
                         }
                     }
                 };
-                let stored = stored_image(data, &datatype)?;
+                let stored = stored_image(data, &datatype, || self.read_raw_bytes())?;
 
                 if let Some(kind) = *chunk_index {
                     // A chunked dataset has no contiguous data block; scatter
@@ -3482,7 +3503,17 @@ impl H5Dataset {
                 })?;
 
                 let datatype = writer.dataset_datatype(ds_index);
-                let raw = stored_image(data, &datatype)?;
+                // The new frames lie past the extent, where the file holds
+                // the fill value.
+                let raw = stored_image(data, &datatype, || {
+                    let fill = writer
+                        .ds(ds_index)
+                        .lock()
+                        .fill
+                        .element()
+                        .map(<[u8]>::to_vec);
+                    Ok(fill.map_or_else(|| vec![0; data.len() * es], |e| e.repeat(data.len())))
+                })?;
 
                 // Merge the buffer with the new frames when it is the
                 // dataset's tail; a buffer left mid-extent (the extent moved
@@ -3811,7 +3842,11 @@ impl H5Dataset {
                 }
 
                 let datatype = writer.dataset_datatype(*index);
-                let stored = stored_image(data, &datatype)?;
+                let stored = stored_image(data, &datatype, || {
+                    writer.read_live(*index, |reader, name| {
+                        Ok(reader.read_slice(name, &starts_u64, &counts_u64)?)
+                    })
+                })?;
                 writer.write_slice(*index, &starts_u64, &counts_u64, &stored)?;
                 Ok(())
             }

@@ -803,7 +803,12 @@ impl SwmrFileWriter {
     /// conversion to.
     pub fn set_dataset_fill_value<T: H5Type>(&mut self, ds_index: usize, value: &T) -> Result<()> {
         self.store_dataset_fill_value(ds_index, |datatype| {
-            Ok(crate::dataset::stored_image(std::slice::from_ref(value), datatype)?.into_owned())
+            let width = datatype.element_size() as usize;
+            let image =
+                crate::dataset::stored_image(std::slice::from_ref(value), datatype, || {
+                    Ok(vec![0; width])
+                })?;
+            Ok(image.into_owned())
         })
     }
 

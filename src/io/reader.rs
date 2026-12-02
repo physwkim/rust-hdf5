@@ -8313,6 +8313,11 @@ impl Hdf5Reader {
             ..*sel
         };
         self.read_slice_into_unconverted(pos, &sel, &mut stored)?;
+        // A read defines every byte of `out`; what a conversion leaves
+        // unwritten is the zeroed buffer a caller of H5Dread hands it.
+        if !cast.writes_whole() {
+            out.fill(0);
+        }
         Ok(cast.apply(&stored, out)?)
     }
 
