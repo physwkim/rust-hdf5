@@ -87,7 +87,7 @@ use crate::io::reader::{
     resolve_link_value, CommittedDatatypeInfo, DatasetMessages, Hdf5Reader, HeldChunkCache,
     LinkClass, LiveFile, ObjectAttributes, ReferenceStamps, Stamps,
 };
-use crate::io::symbol_table_io::{free_stab, write_stab, Stab, StabExtents, StabLink, StabTarget};
+use crate::io::symbol_table_io::{free_stab, write_stab, Stab, StabContents, StabLink, StabTarget};
 use crate::io::{FileMeta, IoResult};
 
 /// On-disk size in bytes of a fixed-array data block, for the layout (paged or
@@ -3144,12 +3144,12 @@ struct GroupParts {
     attr_phase_change: Option<AttrPhaseChange>,
     group_info: Option<GroupInfoMessage>,
     dense: DenseCarry,
-    /// The symbol-table storage a classic group's header names — the blocks
-    /// the rewrite supersedes. `None` for a link-message group, which has
-    /// none. Its links are already in the plan's: the walk turns each symbol
-    /// table entry into the link message it stands for, so nothing downstream
-    /// has to know which of the two forms the group was in.
-    stab: Option<StabExtents>,
+    /// The symbol table a classic group's header names, with the entries it
+    /// holds and the blocks it occupies. `None` for a link-message group,
+    /// which has none. Its links are already in the plan's: the walk turns
+    /// each symbol table entry into the link message it stands for, so
+    /// nothing downstream has to know which of the two forms the group was in.
+    stab: Option<StabContents>,
     nlink: u32,
     carried: Vec<ObjectHeaderMessage>,
 }
@@ -3207,7 +3207,7 @@ impl<'a> ReopenWalk<'a> {
         handle: &FileHandle,
         meta: &crate::io::FileMeta,
         header: &ObjectHeader,
-    ) -> Result<(ReopenedLinks, Option<StabExtents>), String> {
+    ) -> Result<(ReopenedLinks, Option<StabContents>), String> {
         use crate::format::messages::link::{CharacterSet, LinkMessage};
         use crate::format::messages::{MSG_LINK, MSG_SYMBOL_TABLE};
         use crate::io::reader::LinkForm;
@@ -3271,11 +3271,11 @@ impl<'a> ReopenWalk<'a> {
                     .map_err(|e| format!("its symbol table does not read: {e}"))?;
                 let links = contents
                     .links
-                    .into_iter()
+                    .iter()
                     .map(|l| {
-                        let msg = match l.target {
-                            StabTarget::Hard { addr, .. } => LinkMessage::hard(&l.name, addr),
-                            StabTarget::Soft { value } => LinkMessage::soft(&l.name, &value),
+                        let msg = match &l.target {
+                            StabTarget::Hard { addr, .. } => LinkMessage::hard(&l.name, *addr),
+                            StabTarget::Soft { value } => LinkMessage::soft(&l.name, value),
                         };
                         // An entry carries no character set field, so the link
                         // it stands for has the file default whatever its name
@@ -3288,7 +3288,7 @@ impl<'a> ReopenWalk<'a> {
                         (msg, bytes)
                     })
                     .collect();
-                Ok((links, Some(contents.extents)))
+                Ok((links, Some(contents)))
             }
         }
     }
@@ -4414,12 +4414,12 @@ struct SymbolTables {
     /// converts then and never back, so the form a group is written in
     /// depends on the links it ever held, not on the ones left at close.
     held: Slot<HashSet<LinkScope>>,
-    /// The symbol-table storage each group's header already names, by the
-    /// scope whose rewrite supersedes it.
+    /// The symbol table each group's header already names, by scope, with
+    /// the entries it holds.
     ///
-    /// INVARIANT: every entry is freed exactly once, by
-    /// [`Hdf5Writer::prepare_symbol_tables`], which removes it as it frees.
-    superseded: Slot<HashMap<LinkScope, StabExtents>>,
+    /// INVARIANT: every entry is taken exactly once, by
+    /// [`Hdf5Writer::prepare_symbol_tables`], which keeps it or frees it.
+    found: Slot<HashMap<LinkScope, StabContents>>,
     /// The storage that same pass laid out, read by the header builders.
     ///
     /// INVARIANT: an entry exists here only after every block of that group's
@@ -4438,7 +4438,7 @@ impl SymbolTables {
                 root_held.then_some(LinkScope::Root).into_iter().collect(),
                 epoch,
             ),
-            superseded: Slot::new(HashMap::new(), epoch),
+            found: Slot::new(HashMap::new(), epoch),
             written: Slot::new(HashMap::new(), epoch),
         }
     }
@@ -7169,7 +7169,7 @@ impl Hdf5Writer {
         // The same, for the symbol-table storage a classic group's header
         // names: keyed by path here, by registry index once every group has
         // one.
-        let mut group_stabs: Vec<(String, StabExtents)> = Vec::new();
+        let mut group_stabs: Vec<(String, StabContents)> = Vec::new();
         let mut group_nlink: Vec<(String, u32)> = Vec::new();
         let mut group_phase: Vec<(String, AttrPhaseChange)> = Vec::new();
         let mut group_ginfo: Vec<(String, GroupInfoMessage)> = Vec::new();
@@ -7678,11 +7678,11 @@ impl Hdf5Writer {
         // libhdf5 wrote at a newer bound inside an otherwise classic file — and
         // one that carried it keeps its storage even where the superblock is
         // version 2, which is what a file with shared messages is.
-        let mut stabs: HashMap<LinkScope, StabExtents> = HashMap::new();
+        let mut stabs: HashMap<LinkScope, StabContents> = HashMap::new();
         stabs.extend(root_stab.map(|s| (LinkScope::Root, s)));
-        for (name, extents) in group_stabs {
+        for (name, found) in group_stabs {
             if let Some(&gidx) = group_index_map.get(&format!("/{name}")) {
-                stabs.insert(LinkScope::Group(gidx), extents);
+                stabs.insert(LinkScope::Group(gidx), found);
             }
         }
         let group_nlink: Vec<(usize, u32)> = group_nlink
@@ -7706,7 +7706,7 @@ impl Hdf5Writer {
         }));
         let symbol_tables = SymbolTables {
             held: Slot::new(stabs.keys().copied().collect(), &epoch),
-            superseded: Slot::new(stabs, &epoch),
+            found: Slot::new(stabs, &epoch),
             written: Slot::new(HashMap::new(), &epoch),
         };
 
@@ -11265,8 +11265,9 @@ impl Hdf5Writer {
         self.prepare_symbol_tables()
     }
 
-    /// Lay out and write the symbol table of every classic group, and free the
-    /// storage each rewrite supersedes. A no-op on a link-message file.
+    /// Lay out and write the symbol table of every classic group whose table
+    /// does not already hold its links, and free the storage each rewrite
+    /// supersedes. A no-op on a link-message file.
     ///
     /// The classic counterpart of [`prepare_dense_links`](Self::prepare_dense_links),
     /// and the sole owner of that transition. The same two placement rules
@@ -11282,10 +11283,14 @@ impl Hdf5Writer {
     /// against the root header's Symbol Table message, so a stale pair there
     /// is not a slow lookup but a file `H5Fopen` rejects.
     ///
-    /// Every classic group is rebuilt on every pass — there is no "already
-    /// done" short-circuit like the dense one, because the only way this runs
-    /// twice is a `Drop` retry after a failed `close`, and the entries of the
-    /// first pass name header addresses the second pass has moved. (A SWMR
+    /// A table the file already has stays when it holds exactly the links it
+    /// would be written with, as libhdf5's cache writes no entry nothing
+    /// dirtied (`H5C__flush_single_entry`, H5Centry.c:478-481 at eeba6ab8).
+    /// Every other classic group is rebuilt on every pass — there is no
+    /// "already done" short-circuit like the dense one, because the only way
+    /// this runs twice is a `Drop` retry after a failed `close`, and the
+    /// entries of the first pass name header addresses the second pass has
+    /// moved. (A SWMR
     /// session, the other double-finalize, cannot reach here: SWMR needs a
     /// version-3 superblock, so `start_swmr` refuses a classic file.)
     fn prepare_symbol_tables(&self) -> IoResult<()> {
@@ -11316,17 +11321,23 @@ impl Hdf5Writer {
 
         let meta = self.stab_meta();
         for (_, scope, order) in scopes {
-            // Freed before the replacement is laid out, so a rewrite reuses
-            // the same blocks instead of growing the file on every open/close
-            // cycle — the rule `prepare_dense_links` and the header rewrite
-            // already follow. Removed as it is freed, so no second pass can
-            // free it twice.
-            let superseded = self.symbol_tables.superseded.lock().remove(&scope);
-            if let Some(extents) = superseded {
-                free_stab(&self.allocator, &extents);
-            }
             let links = self.stab_links_for(scope, order)?;
-            let stab = write_stab(&self.handle, &self.allocator, &meta, &links)?;
+            // Removed as it is taken, so no second pass can keep or free it
+            // twice.
+            let found = self.symbol_tables.found.lock().remove(&scope);
+            let stab = match found {
+                Some(found) if found.holds(&links) => found.stab,
+                found => {
+                    // Freed before the replacement is laid out, so a rewrite
+                    // reuses the same blocks instead of growing the file on
+                    // every open/close cycle — the rule `prepare_dense_links`
+                    // and the header rewrite already follow.
+                    if let Some(found) = found {
+                        free_stab(&self.allocator, &found.extents);
+                    }
+                    write_stab(&self.handle, &self.allocator, &meta, &links)?
+                }
+            };
             self.symbol_tables.written.lock().insert(scope, stab);
         }
         Ok(())

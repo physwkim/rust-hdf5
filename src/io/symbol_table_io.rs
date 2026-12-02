@@ -95,10 +95,26 @@ pub(crate) struct StabExtents {
 }
 
 /// One symbol-table group's links, and the storage they came out of.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct StabContents {
+    pub stab: Stab,
     pub links: Vec<StabLink>,
     pub extents: StabExtents,
+}
+
+impl StabContents {
+    /// Whether this table holds exactly `links`, in whatever order: then it
+    /// already is their encoding, as libhdf5 leaves it until
+    /// `H5G__stab_insert` or `H5G__stab_remove` (H5Gstab.c:278, :310 at
+    /// eeba6ab8) changes it.
+    pub(crate) fn holds(&self, links: &[StabLink]) -> bool {
+        fn by_name(links: &[StabLink]) -> Vec<&StabLink> {
+            let mut sorted: Vec<&StabLink> = links.iter().collect();
+            sorted.sort_by(|a, b| a.name.cmp(&b.name));
+            sorted
+        }
+        by_name(&self.links) == by_name(links)
+    }
 }
 
 /// The local heap at `addr` and its data block, loaded as libhdf5 loads
@@ -150,7 +166,11 @@ pub(crate) fn read_stab(
 ) -> IoResult<StabContents> {
     let sa = meta.ctx.sizeof_addr as usize;
     let ss = meta.ctx.sizeof_size as usize;
-    let mut out = StabContents::default();
+    let mut out = StabContents {
+        stab,
+        links: Vec::new(),
+        extents: StabExtents::default(),
+    };
 
     let (heap_hdr, heap_data) = load_local_heap(handle, &meta.ctx, stab.heap_addr)?;
     out.extents
