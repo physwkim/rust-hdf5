@@ -10946,7 +10946,7 @@ mod tests {
             Ok(_) => panic!("an unlimited slot absorbs everything behind it"),
             Err(e) => e.to_string(),
         };
-        assert!(err.contains("only be the last"), "{err}");
+        assert!(err.contains("previous file size is unlimited"), "{err}");
 
         // "unlimited dataspace but finite storage".
         let err = match file

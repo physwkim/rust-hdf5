@@ -12475,27 +12475,34 @@ impl Hdf5Writer {
         let mut heap = LocalHeapImage::with_empty_string();
         let mut entries = Vec::with_capacity(files.len());
         for (i, &(file_name, offset, size)) in files.iter().enumerate() {
-            if file_name.is_empty() {
+            // `H5Pset_external`'s checks as each slot is added
+            // (H5Pdcpl.c:2728-2749): a finite slot's size and every earlier
+            // one must sum strictly upward, so an earlier empty slot fails
+            // like an overflow.
+            let refused = if file_name.is_empty() {
+                Some("no name given")
+            } else if offset > i64::MAX as u64 {
+                Some("negative external file offset")
+            } else if entries
+                .last()
+                .is_some_and(|e: &ExternalFile| e.size == UNLIMITED)
+            {
+                Some("previous file size is unlimited")
+            } else if size != UNLIMITED
+                && entries
+                    .iter()
+                    .try_fold(size, |total, e| {
+                        total.checked_add(e.size).filter(|&t| t > total)
+                    })
+                    .is_none()
+            {
+                Some("total external data size overflowed")
+            } else {
+                None
+            };
+            if let Some(why) = refused {
                 return Err(crate::io::IoError::InvalidState(format!(
-                    "external dataset '{name}' has a slot with an empty file name"
-                )));
-            }
-            // `H5Pset_external` refuses to add a slot behind an unlimited one
-            // ("previous file size is unlimited"): the unlimited slot already
-            // owns every byte from its own start onwards, so nothing after it
-            // could ever be reached.
-            if size == UNLIMITED && i + 1 != files.len() {
-                return Err(crate::io::IoError::InvalidState(format!(
-                    "external dataset '{name}' gives slot {i} ('{file_name}') the unlimited \
-                     size H5O_EFL_UNLIMITED with {} slot(s) behind it; an unlimited slot \
-                     absorbs the rest of the dataset, so it can only be the last",
-                    files.len() - i - 1
-                )));
-            }
-            if offset.checked_add(size).is_none() {
-                return Err(crate::io::IoError::InvalidState(format!(
-                    "external dataset '{name}' slot '{file_name}' spans offset {offset} \
-                     plus {size} bytes, past the end of the 64-bit address space"
+                    "external dataset '{name}' slot {i} ('{file_name}'): {why}"
                 )));
             }
             entries.push(ExternalFile {

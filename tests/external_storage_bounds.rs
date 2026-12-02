@@ -179,10 +179,87 @@ fn a_list_whose_reservations_overflow_is_refused_at_create() {
             .unwrap()
             .to_string();
         assert!(
-            err.contains("total external storage size overflowed"),
+            err.contains("total external data size overflowed"),
             "{label}: {err}"
         );
     }
     file.close().unwrap();
     std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn each_slot_is_checked_as_h5pset_external_adds_it() {
+    let dir = std::env::temp_dir().join(format!(
+        "rust_hdf5_external_storage_bounds_set_external_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("set_external.h5");
+    let a = dir.join("a.raw");
+    let a = a.to_str().unwrap();
+    let file = H5File::create(&path).unwrap();
+    let create = |label: &str, n: usize, slots: &[(&str, u64, u64)]| {
+        file.new_dataset::<u8>()
+            .shape([n])
+            .external(slots)
+            .create(label)
+            .map(drop)
+            .map_err(|e| e.to_string())
+    };
+    let overflowed = "total external data size overflowed";
+    for (label, n, slots, want) in [
+        (
+            "empty_then_finite",
+            100,
+            &[("a", 0, 0), ("b", 0, 100)][..],
+            overflowed,
+        ),
+        (
+            "empty_then_empty",
+            0,
+            &[("a", 0, 0), ("b", 0, 0)][..],
+            overflowed,
+        ),
+        (
+            "negative_offset",
+            100,
+            &[("a", i64::MAX as u64 + 1, 100)][..],
+            "negative external file offset",
+        ),
+    ] {
+        let err = create(label, n, slots).unwrap_err();
+        assert!(err.contains(want), "{label}: {err}");
+    }
+    for (label, slots) in [
+        ("finite_then_empty", &[("a", 0, 100), ("b", 0, 0)][..]),
+        (
+            "empty_then_unlimited",
+            &[("a", 0, 0), ("b", 0, UNLIMITED)][..],
+        ),
+        ("largest_offset", &[("a", i64::MAX as u64, 100)][..]),
+        (
+            "just_short_of_overflow",
+            &[("a", 0, 1 << 63), ("b", 0, (1 << 63) - 1)][..],
+        ),
+    ] {
+        create(label, 100, slots).unwrap_or_else(|e| panic!("{label}: {e}"));
+    }
+    let data: Vec<u8> = (0..100).collect();
+    file.new_dataset::<u8>()
+        .shape([100usize])
+        .external(&[(a, 100, UNLIMITED)])
+        .create("unlimited_at_offset")
+        .unwrap()
+        .write_raw(&data)
+        .unwrap();
+    file.close().unwrap();
+    let back = H5File::open(&path)
+        .unwrap()
+        .dataset("unlimited_at_offset")
+        .unwrap()
+        .read_raw::<u8>()
+        .unwrap();
+    assert_eq!(back, data);
+    assert_eq!(std::fs::read(a).unwrap()[100..], data[..]);
+    std::fs::remove_dir_all(&dir).unwrap();
 }
