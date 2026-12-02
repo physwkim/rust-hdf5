@@ -797,8 +797,14 @@ impl SwmrFileWriter {
     /// belongs to the dataset's creation: it is refused once the dataset's
     /// storage holds elements, or for a dataset [`open_append`](Self::open_append)
     /// found.
+    ///
+    /// `value` is converted into the dataset's datatype as libhdf5 converts a
+    /// fill value (`H5O_fill_convert`), refusing a datatype it has no
+    /// conversion to.
     pub fn set_dataset_fill_value<T: H5Type>(&mut self, ds_index: usize, value: &T) -> Result<()> {
-        self.set_dataset_fill_value_bytes(ds_index, &scalar_to_bytes(value))
+        self.store_dataset_fill_value(ds_index, |datatype| {
+            Ok(crate::dataset::stored_image(std::slice::from_ref(value), datatype)?.into_owned())
+        })
     }
 
     /// [`set_dataset_fill_value`](Self::set_dataset_fill_value) from one
@@ -807,6 +813,25 @@ impl SwmrFileWriter {
     /// `bytes` is the element's host-order image, `datatype.element_size()`
     /// bytes long; it is put in the order the datatype declares.
     pub fn set_dataset_fill_value_bytes(&mut self, ds_index: usize, bytes: &[u8]) -> Result<()> {
+        self.store_dataset_fill_value(ds_index, |datatype| {
+            let width = datatype.element_size() as usize;
+            if bytes.len() != width {
+                return Err(Hdf5Error::TypeMismatch(format!(
+                    "fill value is {} bytes but datatype {datatype} stores {width}",
+                    bytes.len()
+                )));
+            }
+            Ok(crate::dataset::to_stored_byte_order(bytes, datatype, width)?.into_owned())
+        })
+    }
+
+    /// Store as the fill value of dataset `ds_index` the element `image`
+    /// makes in its datatype.
+    fn store_dataset_fill_value(
+        &mut self,
+        ds_index: usize,
+        image: impl FnOnce(&DatatypeMessage) -> Result<Vec<u8>>,
+    ) -> Result<()> {
         let mut op = self.op_mut()?;
         let writer = op.writer_mut();
         if ds_index >= writer.dataset_count() {
@@ -815,15 +840,7 @@ impl SwmrFileWriter {
             )));
         }
         let datatype = writer.ds(ds_index).lock().datatype.clone();
-        let width = datatype.element_size() as usize;
-        if bytes.len() != width {
-            return Err(Hdf5Error::TypeMismatch(format!(
-                "fill value is {} bytes but datatype {datatype} stores {width}",
-                bytes.len()
-            )));
-        }
-        let stored = crate::dataset::to_stored_byte_order(bytes, &datatype, width)?;
-        writer.set_dataset_fill_value(ds_index, stored.into_owned())?;
+        writer.set_dataset_fill_value(ds_index, image(&datatype)?)?;
         Ok(())
     }
 

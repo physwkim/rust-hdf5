@@ -16,6 +16,7 @@ use crate::format::messages::datatype::{ByteOrder, DatatypeMessage};
 use crate::format::messages::fill_value::{negative_size, FillState};
 use crate::format::messages::filter::Filter;
 use crate::format::messages::virtual_mapping::VirtualMapping;
+use crate::format::nbit_scaleoffset::Conversion;
 use crate::format::reference::{Reference, ReferenceTarget};
 use crate::format::selection::check_hyperslab;
 use crate::format::selection::Selection;
@@ -59,7 +60,7 @@ pub struct DatasetBuilder<T: H5Type> {
     /// The `H5Iget_name` of the group handle this builds through, where
     /// `group_path` is where that group is.
     group_name: String,
-    fill_value: Option<Vec<u8>>,
+    fill_value: Option<FillSource<T>>,
     fill_time: Option<FillTime>,
     datatype_override: Option<crate::format::messages::datatype::DatatypeMessage>,
     committed_type: Option<String>,
@@ -367,9 +368,10 @@ impl<T: H5Type> DatasetBuilder<T> {
     /// Rust type parameter `T` ([`H5Type::hdf5_type`]). Use this to store a
     /// different on-disk datatype than the in-memory element type — for
     /// example a reduced-precision fixed-point type that matches an N-bit
-    /// filter (see [`FilterPipeline::nbit`]). The element *byte* size of the
-    /// override must equal `T::element_size()`; the N-bit filter packs the
-    /// significant bits within that fixed footprint.
+    /// filter (see [`FilterPipeline::nbit`]). Typed writes and the
+    /// [`fill_value`](Self::fill_value) convert each `T` into it as
+    /// `H5Dwrite` converts the memory type into the file type, and are
+    /// refused where libhdf5 has no conversion.
     ///
     /// [`H5Type::hdf5_type`]: crate::H5Type::hdf5_type
     /// [`FilterPipeline::nbit`]: crate::FilterPipeline::nbit
@@ -705,14 +707,13 @@ impl<T: H5Type> DatasetBuilder<T> {
     ///     .create("data")
     ///     .unwrap();
     /// ```
+    ///
+    /// [`create`](Self::create) converts `value` into the dataset's datatype
+    /// as libhdf5 converts a fill value (`H5O_fill_convert`), refusing a
+    /// datatype it has no conversion to.
     #[must_use]
     pub fn fill_value(mut self, value: T) -> Self {
-        let es = T::element_size();
-        // Safety: `T: H5Type` is a `Copy` numeric primitive with a
-        // well-defined byte representation; `element_size()` matches
-        // `size_of::<T>()`. The slice borrows `value` only for this call.
-        let raw = unsafe { std::slice::from_raw_parts(&value as *const T as *const u8, es) };
-        self.fill_value = Some(raw.to_vec());
+        self.fill_value = Some(FillSource::Value(value));
         self
     }
 
@@ -722,11 +723,10 @@ impl<T: H5Type> DatasetBuilder<T> {
     ///
     /// `bytes` is the element's host-order image; [`create`](Self::create)
     /// checks its length against the stored datatype's element size and puts
-    /// it in the declared byte order, as [`fill_value`](Self::fill_value)
-    /// does.
+    /// it in the declared byte order.
     #[must_use]
     pub fn fill_value_bytes(mut self, bytes: &[u8]) -> Self {
-        self.fill_value = Some(bytes.to_vec());
+        self.fill_value = Some(FillSource::Stored(bytes.to_vec()));
         self
     }
 
@@ -879,19 +879,22 @@ impl<T: H5Type> DatasetBuilder<T> {
         // allocation, and the `write_raw` length check all agree with the bytes
         // libhdf5/h5py will read.
         let element_size = datatype.element_size() as usize;
-        // `fill_value` took the host image of a `T` (or `fill_value_bytes` one
-        // element of the stored type); the fill-value message
-        // holds one element in the dataset's own datatype, so it is converted
-        // here — the order is only known once the override is resolved, and
-        // the builder's calls can arrive in either order.
-        let fill_value = match self.fill_value.as_deref() {
-            Some(bytes) if bytes.len() != element_size => {
+        // The fill-value message holds one element in the dataset's own
+        // datatype, known only once the override is resolved, and the
+        // builder's calls can arrive in either order.
+        let fill_value = match &self.fill_value {
+            Some(FillSource::Value(value)) => {
+                Some(stored_image(std::slice::from_ref(value), &datatype)?.into_owned())
+            }
+            Some(FillSource::Stored(bytes)) if bytes.len() != element_size => {
                 return Err(Hdf5Error::TypeMismatch(format!(
                     "fill value is {} bytes but datatype {datatype} stores {element_size}",
                     bytes.len()
                 )))
             }
-            Some(bytes) => Some(to_stored_byte_order(bytes, &datatype, element_size)?.into_owned()),
+            Some(FillSource::Stored(bytes)) => {
+                Some(to_stored_byte_order(bytes, &datatype, element_size)?.into_owned())
+            }
             None => None,
         };
         // Refused before the dataset exists, as H5Dcreate refuses it.
@@ -1552,23 +1555,56 @@ pub(crate) fn vlen_sequence_images<'a, T: H5Type>(
         .collect()
 }
 
-/// Put a typed value's host-order image into the order the datatype declares.
+/// What a [`DatasetBuilder`]'s fill value was given as.
+enum FillSource<T> {
+    /// A `T`, converted into the dataset's datatype at create.
+    Value(T),
+    /// One element of the dataset's datatype, in host byte order.
+    Stored(Vec<u8>),
+}
+
+/// The stored image of `values` in the dataset datatype `stored`, as
+/// `H5Dwrite` makes it from a buffer of `T`'s own datatype: the host bytes
+/// themselves when the two are one datatype, each element converted on the
+/// path `H5T_path_find` takes between them otherwise, with its rounding,
+/// clamping and refusals (H5Dio.c:1078-1096 at eeba6ab8).
 ///
-/// The write-side counterpart of [`to_host_byte_order`], and the one place
-/// every path that hands a `&[T]` to the file — `write_raw`, `write_slice`,
-/// `append`, and the builder's fill value — turns those bytes into stored
-/// bytes. A `T` is written from its host image, so a dataset declaring the
-/// foreign order would otherwise hold host bytes under that declaration: a
-/// file that is wrong by its own header.
-///
-/// Borrows when the declared order is the host's, which is every write that
-/// does not set a [`datatype`](DatasetBuilder::datatype) override.
+/// The one place every typed write — `write_raw`, `write_slice`, `append`,
+/// the builder's [`fill_value`](DatasetBuilder::fill_value) and
+/// [`SwmrFileWriter::set_dataset_fill_value`](crate::swmr::SwmrFileWriter::set_dataset_fill_value)
+/// — turns a `&[T]` into stored bytes.
+pub(crate) fn stored_image<'a, T: H5Type>(
+    values: &'a [T],
+    stored: &DatatypeMessage,
+) -> Result<Cow<'a, [u8]>> {
+    // Safety: `T: H5Type` is a `Copy` type whose byte image is its value of
+    // `T::hdf5_type()`; the extent comes from the slice itself, and the
+    // result borrows `values`.
+    let host = unsafe {
+        std::slice::from_raw_parts(values.as_ptr() as *const u8, std::mem::size_of_val(values))
+    };
+    let mem = T::hdf5_type();
+    let conversion = Conversion::between(&mem, stored).map_err(|e| {
+        Hdf5Error::TypeMismatch(format!("{e}; write_raw_bytes() takes the stored image"))
+    })?;
+    let Some(conversion) = conversion else {
+        return Ok(Cow::Borrowed(host));
+    };
+    let mut image = vec![0; values.len() * stored.element_size() as usize];
+    conversion.apply(host, &mut image)?;
+    Ok(Cow::Owned(image))
+}
+
+/// Put a host-order image of the datatype's own elements into the order the
+/// datatype declares: the stored image of the bytes a
+/// [`fill_value_bytes`](DatasetBuilder::fill_value_bytes) gives, or of a
+/// variable-length sequence of `T`.
 ///
 /// A VAX float has no host image, so each element's is taken as the IEEE
 /// float of its width, an `f32` or an `f64`, and converted to the words
 /// libhdf5 1.14.6 stores for it (H5Tconv_float.c:580-594 at hdf5_1.14.6).
 ///
-/// `width` is the element size, already checked equal to `T::element_size()`.
+/// `width` is the element size.
 pub(crate) fn to_stored_byte_order<'a>(
     bytes: &'a [u8],
     datatype: &DatatypeMessage,
@@ -2559,17 +2595,19 @@ impl H5Dataset {
     /// Write a typed slice holding the dataset's whole image.
     ///
     /// The slice length must match the total number of elements declared by
-    /// the dataset shape. The data is reinterpreted as raw bytes and written
-    /// to the file: to the contiguous data block, or — for a chunked dataset —
-    /// scattered across its chunk grid, through the filter pipeline if one is
-    /// set. To write only part of a dataset, use
-    /// [`write_slice`](Self::write_slice).
+    /// the dataset shape. Each `T` is converted into the dataset's datatype as
+    /// `H5Dwrite` converts the memory type into the file type, with libhdf5's
+    /// rounding, clamping and refusals, and the image is written to the file:
+    /// to the contiguous data block, or — for a chunked dataset — scattered
+    /// across its chunk grid, through the filter pipeline if one is set. To
+    /// write only part of a dataset, use [`write_slice`](Self::write_slice).
     ///
     /// # Errors
     ///
     /// Returns an error if:
     /// - The file is in read mode.
     /// - The data length does not match the declared shape.
+    /// - libhdf5 has no conversion from `T` to the dataset's datatype.
     pub fn write_raw<T: H5Type>(&self, data: &[T]) -> Result<()> {
         match &self.info {
             DatasetInfo::Writer {
@@ -2593,21 +2631,6 @@ impl H5Dataset {
                     )));
                 }
 
-                // Verify element size matches
-                if T::element_size() != *element_size {
-                    return Err(Hdf5Error::TypeMismatch(format!(
-                        "write type has element size {} but dataset expects {}",
-                        T::element_size(),
-                        element_size,
-                    )));
-                }
-
-                // Safety: T: Copy + 'static (numeric primitive) with well-defined
-                // byte representation. The resulting slice borrows `data` and
-                // lives only as long as this block.
-                let byte_len = data.len() * T::element_size();
-                let host =
-                    unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, byte_len) };
                 let datatype = {
                     let inner = borrow_inner(&self.file_inner)?;
                     match &*inner {
@@ -2619,7 +2642,7 @@ impl H5Dataset {
                         }
                     }
                 };
-                let stored = to_stored_byte_order(host, &datatype, T::element_size())?;
+                let stored = stored_image(data, &datatype)?;
 
                 if let Some(kind) = *chunk_index {
                     // A chunked dataset has no contiguous data block; scatter
@@ -3368,7 +3391,8 @@ impl H5Dataset {
     /// multiple of `H * W`.
     ///
     /// This method writes the necessary chunks and extends the dataset
-    /// shape automatically.
+    /// shape automatically. Each `T` is converted into the dataset's datatype
+    /// as [`write_raw`](Self::write_raw) converts it.
     ///
     /// ```no_run
     /// # use rust_hdf5::H5File;
@@ -3394,13 +3418,6 @@ impl H5Dataset {
                     return Err(Hdf5Error::InvalidState(
                         "append is only for chunked datasets".into(),
                     ));
-                }
-                if T::element_size() != *element_size {
-                    return Err(Hdf5Error::TypeMismatch(format!(
-                        "append type has element size {} but dataset expects {}",
-                        T::element_size(),
-                        element_size,
-                    )));
                 }
 
                 let ds_index = *index;
@@ -3464,11 +3481,8 @@ impl H5Dataset {
                     ))
                 })?;
 
-                let host = unsafe {
-                    std::slice::from_raw_parts(data.as_ptr() as *const u8, data.len() * es)
-                };
                 let datatype = writer.dataset_datatype(ds_index);
-                let raw = to_stored_byte_order(host, &datatype, es)?;
+                let raw = stored_image(data, &datatype)?;
 
                 // Merge the buffer with the new frames when it is the
                 // dataset's tail; a buffer left mid-extent (the extent moved
@@ -3767,22 +3781,11 @@ impl H5Dataset {
     /// row of an appendable dataset costs the chunks that row crosses rather
     /// than the whole dataset. Elements of a touched chunk that the selection
     /// does not cover keep their stored value, or the dataset's fill value if
-    /// the chunk did not exist yet.
+    /// the chunk did not exist yet. Each `T` is converted into the dataset's
+    /// datatype as [`write_raw`](Self::write_raw) converts it.
     pub fn write_slice<T: H5Type>(&self, starts: &[u64], counts: &[u64], data: &[T]) -> Result<()> {
         match &self.info {
-            DatasetInfo::Writer {
-                index,
-                element_size,
-                ..
-            } => {
-                if T::element_size() != *element_size {
-                    return Err(Hdf5Error::TypeMismatch(format!(
-                        "write type has element size {} but dataset expects {}",
-                        T::element_size(),
-                        element_size,
-                    )));
-                }
-
+            DatasetInfo::Writer { index, .. } => {
                 let starts_u64: Vec<u64> = starts.to_vec();
                 let counts_u64: Vec<u64> = counts.to_vec();
 
@@ -3807,12 +3810,8 @@ impl H5Dataset {
                     )));
                 }
 
-                let byte_len = data.len() * T::element_size();
-                let host =
-                    unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, byte_len) };
-
                 let datatype = writer.dataset_datatype(*index);
-                let stored = to_stored_byte_order(host, &datatype, T::element_size())?;
+                let stored = stored_image(data, &datatype)?;
                 writer.write_slice(*index, &starts_u64, &counts_u64, &stored)?;
                 Ok(())
             }
