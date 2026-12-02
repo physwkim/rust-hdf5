@@ -4285,8 +4285,8 @@ fn write_external_file_bytes(
 }
 
 /// Read dataset-relative bytes `skip .. skip + out.len()` of an external file
-/// list. A file that does not exist yet, or ends early, reads as zeros: the
-/// first write is what creates it.
+/// list as `H5D__efl_read` does: a file that ends early reads as zeros past
+/// its end, and a missing one is refused.
 fn read_external_file_bytes(
     files: &[ExternalFile],
     extfile_prefix: Option<&Path>,
@@ -4296,19 +4296,12 @@ fn read_external_file_bytes(
     for_each_external_span(files, skip, out.len(), |slot, at, range| {
         let dst = &mut out[range];
         let full_path = crate::io::reader::combine_prefixed_path(extfile_prefix, &slot.name);
-        let ext_file = match std::fs::File::open(&full_path) {
-            Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                dst.fill(0);
-                return Ok(());
-            }
-            Err(e) => {
-                return Err(crate::io::IoError::InvalidState(format!(
-                    "unable to open external raw data file {}: {e}",
-                    full_path.display()
-                )))
-            }
-        };
+        let ext_file = std::fs::File::open(&full_path).map_err(|e| {
+            crate::io::IoError::InvalidState(format!(
+                "unable to open external raw data file {}: {e}",
+                full_path.display()
+            ))
+        })?;
         crate::io::reader::read_external_span(ext_file, at, dst)
     })
 }
@@ -8647,7 +8640,15 @@ impl Hdf5Writer {
                 DatatypeMessage::VarLenString { .. } | DatatypeMessage::VarLenSequence { .. }
             );
             let mut vlen_refs = Vec::new();
-            if is_vlen && m.contiguous_target().is_some_and(|t| t.is_storage()) {
+            // Deleting reads no external file, as libhdf5's delete reads none:
+            // what one holds stays referenced, as libhdf5 leaves every vlen
+            // object a deleted dataset referenced.
+            if is_vlen
+                && matches!(
+                    m.contiguous_target(),
+                    Some(ContiguousTarget::Local(_) | ContiguousTarget::Compact)
+                )
+            {
                 vlen_refs = vec![0u8; m.contiguous_size() as usize];
                 self.read_contiguous_bytes(index, &m, 0, &mut vlen_refs)?;
             }
@@ -12972,7 +12973,8 @@ impl Hdf5Writer {
     /// Read a contiguous dataset's raw bytes at dataset-relative offset `off`
     /// from wherever [`DatasetInfo::contiguous_target`] says they live — the
     /// read side of [`write_contiguous_bytes`](Self::write_contiguous_bytes).
-    /// Storage nothing has written yet reads as zeros.
+    /// Storage in this file that nothing has written yet reads as zeros; an
+    /// external file must exist.
     fn read_contiguous_bytes(
         &self,
         index: usize,
@@ -24616,6 +24618,7 @@ mod tests {
         match storage {
             VlenStorage::Compact => w.create_compact_dataset("s", dt, &[2]).unwrap(),
             VlenStorage::External => {
+                std::fs::write(raw, []).unwrap();
                 let name = raw.to_str().unwrap();
                 w.create_external_dataset("s", dt, &[2], None, &[(name, 0, 64)])
                     .unwrap()
@@ -24649,8 +24652,10 @@ mod tests {
         }
     }
 
+    /// libhdf5's delete reads no external file, so what one references
+    /// stays allocated.
     #[test]
-    fn deleting_a_vlen_dataset_releases_what_compact_and_external_storage_held() {
+    fn deleting_a_vlen_dataset_releases_only_what_storage_in_the_file_held() {
         use crate::format::global_heap::{decode_vlen_reference, vlen_reference_size};
         for storage in [VlenStorage::Compact, VlenStorage::External] {
             let path = temp_path(&format!("vlen_delete_{storage:?}"));
@@ -24666,7 +24671,11 @@ mod tests {
             let (_, collection, _) = decode_vlen_reference(first, &w.ctx).unwrap();
             assert!(!reclaimed(&w, collection), "{storage:?} before the delete");
             w.delete_dataset("s").unwrap();
-            assert!(reclaimed(&w, collection), "{storage:?} after the delete");
+            assert_eq!(
+                reclaimed(&w, collection),
+                matches!(storage, VlenStorage::Compact),
+                "{storage:?} after the delete"
+            );
             w.close().unwrap();
             std::fs::remove_file(&path).ok();
             std::fs::remove_file(&raw).ok();
