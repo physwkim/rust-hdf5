@@ -3643,7 +3643,6 @@ struct SliceRead<'a> {
 /// converts each of its sources straight to it (`H5D__virtual_read_one_src`,
 /// H5Dvirtual.c:3298 at eeba6ab8); any other is read as its stored image,
 /// converted when its datatype is another.
-#[derive(Clone, Copy)]
 enum ToMemory<'a> {
     Virtual(&'a DatatypeMessage),
     Stored(Option<Conversion>),
@@ -7464,7 +7463,7 @@ impl Hdf5Reader {
             depth: 0,
             dst: ReadDst::Fresh,
         };
-        self.read_source_box_into(pos, &sel, ToMemory::of(info, mem)?, out)?;
+        self.read_source_box_into(pos, &sel, &ToMemory::of(info, mem)?, out)?;
         Self::apply_post_filter_conversion(out, mem)
     }
 
@@ -8257,7 +8256,7 @@ impl Hdf5Reader {
                         dst,
                     };
                     src.reader
-                        .read_source_box_into(src.pos, &sel, to_memory, buf)
+                        .read_source_box_into(src.pos, &sel, &to_memory, buf)
                 },
                 &source_sel,
                 &placements,
@@ -8294,7 +8293,7 @@ impl Hdf5Reader {
         &self,
         pos: usize,
         sel: &SliceRead,
-        to_memory: ToMemory,
+        to_memory: &ToMemory,
         out: &mut [u8],
     ) -> IoResult<()> {
         let info = &self.datasets[pos];
@@ -8745,7 +8744,7 @@ impl Hdf5Reader {
                 out_bytes
             )));
         }
-        self.read_source_box_into(pos, sel, ToMemory::of(info, mem)?, out)?;
+        self.read_source_box_into(pos, sel, &ToMemory::of(info, mem)?, out)?;
         Self::apply_post_filter_conversion(out, mem)
     }
 

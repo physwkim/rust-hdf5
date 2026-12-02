@@ -1709,7 +1709,9 @@ fn postdecompress_float<T: SoFloat, const N: usize>(
 // ===========================================================================
 
 use crate::format::float_conv::{self, FloatFields};
-use crate::format::messages::datatype::{BitPad, ByteOrder, DatatypeMessage, IeeeFormat};
+use crate::format::messages::datatype::{
+    BitPad, ByteOrder, DatatypeMessage, EnumMember, IeeeFormat,
+};
 
 /// The bit layout of an integer-valued atomic datatype: a fixed-point
 /// integer or a bit field. libhdf5 converts both to a native type by moving
@@ -2189,7 +2191,7 @@ fn msb_set_from_int(index: usize) -> FormatError {
 /// post-filter conversion), and a virtual dataset turns each source's
 /// stored image into one of its own datatype ([`between`](Self::between))
 /// before the read unpacks it.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub(crate) enum Conversion {
     /// Through each element's value.
     Value { from: Element, to: Element },
@@ -2211,6 +2213,43 @@ pub(crate) enum Conversion {
     /// An element of this many bytes to the same in the other byte order,
     /// as `H5T__conv_order` swaps it.
     Swap(usize),
+    /// An enum to an enum, as `H5T__conv_enum` converts it: each source
+    /// member's value beside the destination value it becomes, ordered by
+    /// source value. A value no source member holds becomes all ones.
+    Enum {
+        from: usize,
+        to: usize,
+        values: Vec<(Vec<u8>, Vec<u8>)>,
+    },
+}
+
+/// Whether `H5T_path_find` takes its no-op path from `from` to `to`, which
+/// it does when `H5T_cmp(from, to, true)` is 0 (H5T.c:5794-5797 at
+/// eeba6ab8): an enum matches one with the same base that holds each of its
+/// members, by name and value, in any order (H5T.c:5269-5370); any other
+/// datatype matches only itself.
+fn same(from: &DatatypeMessage, to: &DatatypeMessage) -> bool {
+    match (from, to) {
+        (
+            DatatypeMessage::Enum {
+                base: from_base,
+                members: from_members,
+            },
+            DatatypeMessage::Enum {
+                base: to_base,
+                members: to_members,
+            },
+        ) => {
+            same(from_base, to_base)
+                && from_members.len() <= to_members.len()
+                && from_members.iter().all(|m| {
+                    to_members
+                        .iter()
+                        .any(|n| n.name == m.name && n.value == m.value)
+                })
+        }
+        _ => from == to,
+    }
 }
 
 impl Conversion {
@@ -2231,26 +2270,42 @@ impl Conversion {
         }
     }
 
-    /// From the stored image of `from` to that of `to`, or `None` when the
-    /// two are the same datatype. Only the class pairs libhdf5 registers a
-    /// conversion for (H5T.c:1137-1150) convert: an integer, an enum or a
-    /// float to an integer or a float, a bit field to a bit field. An enum
-    /// takes its base's path (`H5T__conv_enum_numeric`), and converts to
-    /// another enum by member name (`H5T__conv_enum`), which is not
-    /// implemented. Two integers in opposite byte orders swap
-    /// ([`byte_swapped`]), as `H5T__conv_order`, registered after
-    /// `H5T__conv_i_i` and so tried first (H5T.c:1459, 1470-1471), does.
+    /// From the stored image of `from` to that of `to`, or `None` when
+    /// libhdf5 takes its no-op path between them ([`same`]). Only the class
+    /// pairs libhdf5 registers a conversion for (H5T.c:1137-1150) convert:
+    /// an integer, an enum or a float to an integer or a float, a bit field
+    /// to a bit field, an enum to an enum. An enum takes its base's path to
+    /// a number (`H5T__conv_enum_numeric`). Two integers in opposite byte
+    /// orders swap ([`byte_swapped`]), as `H5T__conv_order`, registered
+    /// after `H5T__conv_i_i` and so tried first (H5T.c:1459, 1470-1471),
+    /// does.
     pub(crate) fn between(
         from: &DatatypeMessage,
         to: &DatatypeMessage,
     ) -> FormatResult<Option<Self>> {
         use DatatypeMessage::{BitField, Enum, FixedPoint, FloatingPoint};
-        if from == to {
+        if same(from, to) {
             return Ok(None);
         }
         match (from, to) {
             (Enum { base, .. }, FixedPoint { .. } | FloatingPoint { .. }) => {
                 return Self::between(base, to);
+            }
+            (
+                Enum {
+                    base: from_base,
+                    members: from_members,
+                },
+                Enum {
+                    base: to_base,
+                    members: to_members,
+                },
+            ) => {
+                return Self::enums(
+                    (from_base.element_size() as usize, from_members),
+                    (to_base.element_size() as usize, to_members),
+                )
+                .map(Some);
             }
             (FloatingPoint { .. }, FloatingPoint { .. }) => {
                 return Self::floats(from, to).map(Some);
@@ -2281,6 +2336,52 @@ impl Conversion {
             from: element(from)?,
             to: element(to)?,
         }))
+    }
+
+    /// `H5T__conv_enum` between enums of these sizes and members. It pairs
+    /// the source members with the destination's by their places in name
+    /// order, not by name: its map from source to destination is built
+    /// against the source's own names (H5Tconv_enum.c:114-144 at eeba6ab8,
+    /// alike in 1.14.6 and 2.0), so the `i`th source name in name order
+    /// becomes the `i`th destination name. A source with more members than
+    /// the destination is refused, where libhdf5 reads past the
+    /// destination's values.
+    fn enums(
+        (from_size, from): (usize, &[EnumMember]),
+        (to_size, to): (usize, &[EnumMember]),
+    ) -> FormatResult<Self> {
+        fn by_name(members: &[EnumMember], size: usize) -> FormatResult<Vec<&EnumMember>> {
+            if let Some(m) = members.iter().find(|m| m.value.len() != size) {
+                return Err(FormatError::InvalidData(format!(
+                    "enum member '{}' holds {} bytes in a {size}-byte enum",
+                    m.name,
+                    m.value.len()
+                )));
+            }
+            let mut members: Vec<&EnumMember> = members.iter().collect();
+            members.sort_by(|a, b| a.name.cmp(&b.name));
+            Ok(members)
+        }
+        let (sources, targets) = (by_name(from, from_size)?, by_name(to, to_size)?);
+        if sources.len() > targets.len() {
+            return Err(FormatError::UnsupportedFeature(format!(
+                "datatype conversion: an enum of {} members to one of {}, which libhdf5 \
+                 converts past the destination's members",
+                sources.len(),
+                targets.len()
+            )));
+        }
+        let mut values: Vec<(Vec<u8>, Vec<u8>)> = sources
+            .iter()
+            .zip(&targets)
+            .map(|(s, t)| (s.value.clone(), t.value.clone()))
+            .collect();
+        values.sort();
+        Ok(Self::Enum {
+            from: from_size,
+            to: to_size,
+            values,
+        })
     }
 
     /// The path `H5T_path_find` takes between two floats: the hard function
@@ -2357,13 +2458,14 @@ impl Conversion {
         })
     }
 
-    fn sizes(self) -> (usize, usize) {
-        match self {
+    fn sizes(&self) -> (usize, usize) {
+        match *self {
             Self::Value { from, to } => (from.size(), to.size()),
             Self::Float { from, to } => (from.0.size as usize, to.0.size as usize),
             Self::FloatInt { from, to } => (from.0.size as usize, to.size),
             Self::IntFloat { from, to } => (from.size, to.0.size as usize),
             Self::Swap(size) => (size, size),
+            Self::Enum { from, to, .. } => (from, to),
         }
     }
 
@@ -2380,8 +2482,8 @@ impl Conversion {
     }
 
     /// Convert the element `s` into `d`.
-    fn element(self, index: usize, s: &[u8], d: &mut [u8]) -> FormatResult<()> {
-        match self {
+    fn element(&self, index: usize, s: &[u8], d: &mut [u8]) -> FormatResult<()> {
+        match *self {
             Self::Value { from, to } => to.encode(from.decode(s), d),
             Self::Float { from, to } => {
                 float_conv::store(Self::float_bits(index, s, from, &to.0)?, to.1, d)
@@ -2400,12 +2502,18 @@ impl Conversion {
                 d.copy_from_slice(s);
                 d.reverse();
             }
+            Self::Enum { ref values, .. } => {
+                match values.binary_search_by(|(value, _)| value.as_slice().cmp(s)) {
+                    Ok(i) => d.copy_from_slice(&values[i].1),
+                    Err(_) => d.fill(0xff),
+                }
+            }
         }
         Ok(())
     }
 
     /// Convert the elements of `src` into `dst`, which holds as many.
-    pub(crate) fn apply(self, src: &[u8], dst: &mut [u8]) -> FormatResult<()> {
+    pub(crate) fn apply(&self, src: &[u8], dst: &mut [u8]) -> FormatResult<()> {
         let (n, m) = self.sizes();
         if !src.len().is_multiple_of(n) || dst.len() != src.len() / n * m {
             return Err(FormatError::InvalidData(format!(
@@ -2424,7 +2532,7 @@ impl Conversion {
 
     /// [`apply`](Self::apply) with `buffer` as both, for a conversion
     /// between elements of one size.
-    fn apply_in_place(self, buffer: &mut [u8]) -> FormatResult<()> {
+    fn apply_in_place(&self, buffer: &mut [u8]) -> FormatResult<()> {
         let (n, m) = self.sizes();
         if m != n || !buffer.len().is_multiple_of(n) {
             return Err(FormatError::InvalidData(format!(
@@ -3024,12 +3132,10 @@ mod tests {
             value: vec![value],
         };
         let e0 = DatatypeMessage::enumeration(DatatypeMessage::u8_type(), vec![member(0)]);
-        let e1 = DatatypeMessage::enumeration(DatatypeMessage::u8_type(), vec![member(1)]);
         let i16 = DatatypeMessage::i16_type();
         for (from, to) in [
             (&i16, &bits(2, 0, 16)),
             (&bits(2, 0, 16), &i16),
-            (&e0, &e1),
             (&DatatypeMessage::u8_type(), &e0),
             (&DatatypeMessage::fixed_string(2), &i16),
         ] {
