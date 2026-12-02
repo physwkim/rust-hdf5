@@ -14476,7 +14476,7 @@ impl Hdf5Writer {
         // bytes can.
         if is_filtered {
             let chunk_size_len = c.chunk_size_len as usize;
-            if chunk_size_len < 8 && compressed_size >= (1u64 << (chunk_size_len * 8)) {
+            if !crate::format::bytes::fits_in_bytes(compressed_size, chunk_size_len) {
                 return Err(crate::io::IoError::InvalidState(format!(
                     "filtered chunk size {compressed_size} does not fit in the \
                      {chunk_size_len}-byte extensible-array chunk-size field"
@@ -18477,7 +18477,7 @@ impl Hdf5Writer {
                         "filtered fixed-array element size is too small".into(),
                     )
                 })?;
-            if chunk_size_len < 8 && stored_size >= (1usize << (chunk_size_len * 8)) {
+            if !crate::format::bytes::fits_in_bytes(stored_size as u64, chunk_size_len) {
                 return Err(crate::io::IoError::InvalidState(format!(
                     "compressed chunk size {stored_size} does not fit in the \
                      {chunk_size_len}-byte fixed-array chunk-size field"
@@ -18638,8 +18638,8 @@ impl Hdf5Writer {
             ))
         };
         let stored_size = final_bytes.len() as u64;
-        let ss = u32::from(self.ctx.sizeof_size);
-        if is_filtered && ss < 8 && stored_size >> (8 * ss) != 0 {
+        let ss = usize::from(self.ctx.sizeof_size);
+        if is_filtered && !crate::format::bytes::fits_in_bytes(stored_size, ss) {
             return Err(crate::io::IoError::InvalidState(format!(
                 "filtered chunk size {stored_size} does not fit in the file's \
                  {ss}-byte length field of a single-chunk layout"
@@ -18767,7 +18767,7 @@ impl Hdf5Writer {
         // but a direct write with caller-supplied bytes can.
         if bt2.index.filtered {
             let chunk_size_len = bt2.index.chunk_size_len as usize;
-            if chunk_size_len < 8 && stored_len >= (1u64 << (chunk_size_len * 8)) {
+            if !crate::format::bytes::fits_in_bytes(stored_len, chunk_size_len) {
                 return Err(crate::io::IoError::InvalidState(format!(
                     "filtered chunk size {stored_len} does not fit in the \
                      {chunk_size_len}-byte v2 B-tree chunk-size field"

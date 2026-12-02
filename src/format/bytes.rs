@@ -46,9 +46,32 @@ pub(crate) fn to_usize(value: u64) -> FormatResult<usize> {
         .map_err(|_| FormatError::InvalidData(format!("{value} does not fit in size_t")))
 }
 
+/// Whether `value` fits an `n`-byte unsigned field: every width from 8
+/// bytes up holds any `u64`.
+pub(crate) fn fits_in_bytes(value: u64, n: usize) -> bool {
+    n >= 8 || value >> (8 * n) == 0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_value_fits_a_field_as_wide_as_its_bytes() {
+        for (value, n, fits) in [
+            (0, 0, true),
+            (1, 0, false),
+            (u64::from(u32::MAX), 4, true),
+            (1 << 32, 4, false),
+            (1 << 32, 5, true),
+            (u64::MAX >> 8, 7, true),
+            (u64::MAX, 7, false),
+            (u64::MAX, 8, true),
+            (u64::MAX, 255, true),
+        ] {
+            assert_eq!(fits_in_bytes(value, n), fits, "{value} in {n} bytes");
+        }
+    }
 
     #[test]
     fn uint_basic_widths() {
