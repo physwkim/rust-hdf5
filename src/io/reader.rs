@@ -8761,6 +8761,19 @@ pub struct ObjectAttributes {
     /// attribute info message's heap address (or its absence) — likewise a
     /// structural fact known even when the entries are `incomplete`.
     storage: AttributeStorage,
+    /// The records of a dense set that do not decode, when they are its only
+    /// gap and each has a name hash no other record has: see
+    /// [`undecoded`](Self::undecoded).
+    undecoded: Option<Vec<UndecodedAttribute>>,
+}
+
+/// A dense set's record whose attribute message does not decode, as stored.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct UndecodedAttribute {
+    pub(crate) hash: u32,
+    pub(crate) creation_index: Option<u16>,
+    pub(crate) raw: Vec<u8>,
+    pub(crate) reason: String,
 }
 
 impl ObjectAttributes {
@@ -8776,7 +8789,33 @@ impl ObjectAttributes {
             count: Some(count),
             creation_order,
             storage,
+            undecoded: None,
         }
+    }
+
+    /// This set with `records` in it besides its entries, each failing the
+    /// lookups of its name hash.
+    pub(crate) fn with_undecoded(mut self, records: &[UndecodedAttribute]) -> Self {
+        if let Some(first) = records.first() {
+            self.incomplete = Some(Incomplete {
+                reason: first.reason.clone(),
+                unread: Some(records.len() as u64),
+                reach: Reach::Hashes(records.iter().map(|r| (r.hash, r.reason.clone())).collect()),
+            });
+        }
+        self
+    }
+
+    /// A dense set whose only gap is records whose message does not decode,
+    /// none shared and each under a name hash no other record has: its
+    /// entries and those records. A lookup compares a record by name only
+    /// on a hash match (H5Abtree2.c:232-238 at eeba6ab8), so these fail
+    /// the lookups of their own hash and no other, in any tree that files
+    /// them.
+    pub(crate) fn undecoded(&self) -> Option<(&[AttributeEntry], &[UndecodedAttribute])> {
+        self.undecoded
+            .as_deref()
+            .map(|records| (self.entries.as_slice(), records))
     }
 
     /// Record an attribute this collector could name.
@@ -8858,8 +8897,15 @@ impl ObjectAttributes {
     /// entries the lookup decodes: in a compact set every one up to the one
     /// it stops at, in a dense set those its search compares by name.
     fn lookup(&self, name: &str) -> (Found<'_>, Vec<&AttributeEntry>) {
-        if let Some(Reach::Index(index)) = self.incomplete.as_ref().map(|gap| &gap.reach) {
-            return index.find(name, &self.entries);
+        match self.incomplete.as_ref().map(|gap| &gap.reach) {
+            Some(Reach::Index(index)) => return index.find(name, &self.entries),
+            Some(Reach::Hashes(records)) => {
+                let hash = crate::format::dense_attr::name_hash(name);
+                if let Some((_, why)) = records.iter().find(|(h, _)| *h == hash) {
+                    return (Err(why), Vec::new());
+                }
+            }
+            _ => {}
         }
         let reached = match self.incomplete.as_ref().map(|gap| &gap.reach) {
             Some(Reach::Leading(n)) => &self.entries[..*n],
@@ -8879,7 +8925,14 @@ impl ObjectAttributes {
         };
         let found = match (at, &self.incomplete) {
             (Some(i), _) => Ok(Some(&reached[i])),
-            (None, None) => Ok(None),
+            (
+                None,
+                None
+                | Some(Incomplete {
+                    reach: Reach::Hashes(_),
+                    ..
+                }),
+            ) => Ok(None),
             (None, Some(gap)) => Err(gap.reason.as_str()),
         };
         (found, decoded)
@@ -9012,6 +9065,9 @@ enum Reach {
     Leading(usize),
     /// Those a search of a dense set's name index compares by name.
     Index(NameIndex<usize>),
+    /// All but those whose name hash is one of these records', which do not
+    /// decode: see [`ObjectAttributes::undecoded`].
+    Hashes(Vec<(u32, String)>),
 }
 
 /// A dense store's name index as a lookup searches it: its nodes, and for
@@ -9200,6 +9256,11 @@ pub(crate) fn collect_object_attributes(
                     let node = index
                         .first_unread()
                         .map(|e| format!("an attribute name index node is unreadable: {e}"));
+                    let mut undecoded = Some(Vec::new());
+                    let hashes: Vec<u32> = records
+                        .iter()
+                        .map(|r| r.as_ref().map_or_else(|u| u.hash, |r| r.hash))
+                        .collect();
                     let records = records
                         .into_iter()
                         .map(|r| match r {
@@ -9208,20 +9269,38 @@ pub(crate) fn collect_object_attributes(
                                     attrs.push(entry.with_creation_index(r.corder));
                                     (r.hash, Ok(attrs.entries.len() - 1))
                                 }
-                                Err(e) => (
-                                    r.hash,
-                                    Err(format!("an attribute message is unreadable: {e}")),
-                                ),
+                                Err(e) => {
+                                    let reason = format!("an attribute message is unreadable: {e}");
+                                    let own_hash =
+                                        hashes.iter().filter(|&&h| h == r.hash).count() == 1;
+                                    match &mut undecoded {
+                                        Some(carried) if !r.shared && own_hash => {
+                                            carried.push(UndecodedAttribute {
+                                                hash: r.hash,
+                                                creation_index: r.corder,
+                                                raw: r.stored,
+                                                reason: reason.clone(),
+                                            })
+                                        }
+                                        _ => undecoded = None,
+                                    }
+                                    (r.hash, Err(reason))
+                                }
                             },
-                            Err(u) => (
-                                u.hash,
-                                Err(format!(
-                                    "an attribute's heap object is unreadable: {}",
-                                    u.error
-                                )),
-                            ),
+                            Err(u) => {
+                                undecoded = None;
+                                (
+                                    u.hash,
+                                    Err(format!(
+                                        "an attribute's heap object is unreadable: {}",
+                                        u.error
+                                    )),
+                                )
+                            }
                         })
                         .collect();
+                    let whole = node.is_none() && count == hashes.len() as u64;
+                    attrs.undecoded = undecoded.filter(|r| whole && !r.is_empty());
                     let root = index.root;
                     attrs.mark_unread_index(count, NameIndex { root, records }, node);
                 }

@@ -294,18 +294,11 @@ pub fn build_dense_attributes(
     order: CreationOrder,
     alloc: &mut dyn FnMut(u64) -> u64,
 ) -> FormatResult<DenseAttributeStorage> {
-    let bodies: Vec<DenseAttributeBody> = attrs
+    let items: Vec<DenseAttributeItem<'_>> = attrs
         .iter()
-        .map(|a| DenseAttributeBody::Literal(a.encode(ctx)))
+        .map(|a| DenseAttributeItem::of(a, DenseAttributeBody::Literal(a.encode(ctx))))
         .collect();
-    build_dense_attribute_bodies(
-        attrs,
-        &bodies,
-        ctx,
-        order,
-        next_creation_index(attrs),
-        alloc,
-    )
+    build_dense_attribute_bodies(&items, ctx, order, next_creation_index(attrs), alloc)
 }
 
 /// Where a dense record finds its attribute's message.
@@ -317,29 +310,50 @@ pub(crate) enum DenseAttributeBody {
     Shared([u8; FHEAP_ID_LEN]),
 }
 
-/// [`build_dense_attributes`] storing `bodies[i]` as `attrs[i]`'s message,
-/// with `max_creation_index` the object's running counter when it tracks
-/// creation order.
+/// One record of a dense store: the hash it is filed under, the name that
+/// breaks a tie between equal hashes, its creation index and its message. A
+/// record carried as stored because its message does not decode has no name,
+/// and a hash no other record has.
+pub(crate) struct DenseAttributeItem<'a> {
+    pub hash: u32,
+    pub name: Option<&'a str>,
+    pub creation_index: Option<u16>,
+    pub body: DenseAttributeBody,
+}
+
+impl<'a> DenseAttributeItem<'a> {
+    pub(crate) fn of(attr: &'a AttributeEntry, body: DenseAttributeBody) -> Self {
+        Self {
+            hash: name_hash(attr.name()),
+            name: Some(attr.name()),
+            creation_index: attr.creation_index(),
+            body,
+        }
+    }
+}
+
+/// [`build_dense_attributes`] storing each of `items`, with
+/// `max_creation_index` the object's running counter when it tracks creation
+/// order.
 pub(crate) fn build_dense_attribute_bodies(
-    attrs: &[AttributeEntry],
-    bodies: &[DenseAttributeBody],
+    items: &[DenseAttributeItem<'_>],
     ctx: &FormatContext,
     order: CreationOrder,
     max_creation_index: u16,
     alloc: &mut dyn FnMut(u64) -> u64,
 ) -> FormatResult<DenseAttributeStorage> {
-    let literals: Vec<Vec<u8>> = bodies
+    let literals: Vec<Vec<u8>> = items
         .iter()
-        .filter_map(|b| match b {
+        .filter_map(|item| match &item.body {
             DenseAttributeBody::Literal(body) => Some(body.clone()),
             DenseAttributeBody::Shared(_) => None,
         })
         .collect();
     let heap = build_heap(&HeapParams::object_header(), None, ctx, &literals, alloc)?;
     let mut heap_ids = heap.ids.iter();
-    let stored: Vec<(&[u8], u8)> = bodies
+    let stored: Vec<(&[u8], u8)> = items
         .iter()
-        .map(|b| match b {
+        .map(|item| match &item.body {
             DenseAttributeBody::Literal(_) => (
                 heap_ids
                     .next()
@@ -354,12 +368,8 @@ pub(crate) fn build_dense_attribute_bodies(
     // `H5A__dense_btree2_name_compare` orders on the hash and breaks ties by
     // strcmp of the name pulled back out of the heap, so a bulk load has to
     // sort the same way or a lookup walking the tree misses records.
-    let mut by_name: Vec<usize> = (0..attrs.len()).collect();
-    by_name.sort_by(|&a, &b| {
-        name_hash(attrs[a].name())
-            .cmp(&name_hash(attrs[b].name()))
-            .then_with(|| attrs[a].name().cmp(attrs[b].name()))
-    });
+    let mut by_name: Vec<usize> = (0..items.len()).collect();
+    by_name.sort_by_key(|&i| (items[i].hash, items[i].name));
 
     // Each attribute states its own creation index; nothing here derives one
     // from a position. Without tracking — or for an attribute that carries no
@@ -367,7 +377,7 @@ pub(crate) fn build_dense_attribute_bodies(
     // gets the "no creation index" sentinel `H5O_MAX_CRT_ORDER_IDX` the
     // library writes in that case.
     let corder = |i: usize| -> u32 {
-        match (order.is_tracked(), attrs[i].creation_index()) {
+        match (order.is_tracked(), items[i].creation_index) {
             (true, Some(idx)) => u32::from(idx),
             _ => u32::from(MAX_CREATION_ORDER_INDEX),
         }
@@ -378,7 +388,7 @@ pub(crate) fn build_dense_attribute_bodies(
         records.extend_from_slice(stored[i].0);
         records.push(stored[i].1);
         records.extend_from_slice(&corder(i).to_le_bytes());
-        records.extend_from_slice(&name_hash(attrs[i].name()).to_le_bytes());
+        records.extend_from_slice(&items[i].hash.to_le_bytes());
     }
 
     let mut blocks = heap.blocks;
@@ -396,9 +406,9 @@ pub(crate) fn build_dense_attribute_bodies(
     // index itself — a bulk load in any other order is a tree a lookup walks
     // straight past.
     let corder_bt2_addr = order.is_indexed().then(|| {
-        let mut by_corder: Vec<usize> = (0..attrs.len()).collect();
+        let mut by_corder: Vec<usize> = (0..items.len()).collect();
         by_corder.sort_by_key(|&i| corder(i));
-        let mut records = Vec::with_capacity(attrs.len() * CORDER_RECORD_LEN);
+        let mut records = Vec::with_capacity(items.len() * CORDER_RECORD_LEN);
         for &i in &by_corder {
             records.extend_from_slice(stored[i].0);
             records.push(stored[i].1);

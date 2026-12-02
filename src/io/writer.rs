@@ -23,7 +23,9 @@ use crate::format::chunk_index::fixed_array::{
     FA_CLIENT_FILT_CHUNK,
 };
 use crate::format::creation_order::CreationOrder;
-use crate::format::dense_attr::{build_dense_attribute_bodies, DenseAttributeBody};
+use crate::format::dense_attr::{
+    build_dense_attribute_bodies, DenseAttributeBody, DenseAttributeItem,
+};
 use crate::format::dense_link::{build_counted_dense_links, name_hash};
 use crate::format::fractal_heap::HeapFilters;
 use crate::format::free_space::{
@@ -2300,7 +2302,7 @@ fn modelled_carried_messages(
     attributes: &AttributeSet,
 ) -> Result<Vec<ObjectHeaderMessage>, String> {
     let leading = match attributes {
-        AttributeSet::Read(_) => None,
+        AttributeSet::Read(_) | AttributeSet::Undecoded { .. } => None,
         AttributeSet::Unread { leading, .. } => Some(leading.len()),
     };
     let carried = carried_messages(header, format, rebuilt, leading);
@@ -3853,20 +3855,41 @@ impl<'a> ReopenWalk<'a> {
         let collected =
             crate::io::reader::collect_object_attributes(handle, meta, &header, format, addr);
         let leading = collected.leading().to_vec();
+        // Dense storage this writer cannot read may hold shared-message heap
+        // IDs a rebuilt table would orphan.
+        let undecoded = collected
+            .undecoded()
+            .filter(|_| !self.shares)
+            .map(|(entries, records)| (entries.to_vec(), records.to_vec()));
         let attributes =
             match take_reopened_attributes(collected, &format!("the object at {addr:#x}")) {
                 Ok(a) => AttributeSet::Read(a),
                 Err(e) => {
                     let why = unread_attributes(e);
-                    // Dense storage this writer cannot read may hold
-                    // shared-message heap IDs a rebuilt table would orphan.
-                    if dense_attrs.take().is_some() && self.shares {
-                        return Ok(ObjectPlan::preserve(kind, why));
+                    match undecoded {
+                        Some((mut entries, records)) => {
+                            entries.sort_by_key(|a| a.creation_index());
+                            AttributeSet::Undecoded {
+                                why,
+                                entries,
+                                records,
+                            }
+                        }
+                        None => {
+                            if dense_attrs.take().is_some() && self.shares {
+                                return Ok(ObjectPlan::preserve(kind, why));
+                            }
+                            AttributeSet::Unread { why, leading }
+                        }
                     }
-                    AttributeSet::Unread { why, leading }
                 }
             };
-        let attr_info = AttrInfo::loaded(&header, format, ctx, attributes.modelled().len());
+        let attr_info = AttrInfo::loaded(
+            &header,
+            format,
+            ctx,
+            attributes.modelled().len() + attributes.undecoded().len(),
+        );
 
         let mut datatype = None;
         let mut dataspace = None;
@@ -6506,6 +6529,19 @@ pub enum AttributeSet {
         why: String,
         leading: Vec<AttributeEntry>,
     },
+    /// A dense set whose only gap is `records`, attribute messages that do
+    /// not decode, each under a name hash no other attribute has (see
+    /// `ObjectAttributes::undecoded`). A lookup of another name never reads
+    /// them (H5Abtree2.c:232-238 at eeba6ab8), so `H5Acreate`, `H5Awrite`
+    /// and `H5Adelete` change `entries` as they would a whole set, and the
+    /// rewrite of the storage files `records` as stored. Freeing the object,
+    /// listing the set or leaving dense storage reads every record
+    /// (H5Adense.c:1751, H5Oattribute.c:1316) and fails.
+    Undecoded {
+        why: String,
+        entries: Vec<AttributeEntry>,
+        records: Vec<crate::io::reader::UndecodedAttribute>,
+    },
 }
 
 impl Default for AttributeSet {
@@ -6522,7 +6558,8 @@ impl AttributeSet {
             Self::Read(entries)
             | Self::Unread {
                 leading: entries, ..
-            } => entries,
+            }
+            | Self::Undecoded { entries, .. } => entries,
         }
     }
 
@@ -6531,14 +6568,45 @@ impl AttributeSet {
             Self::Read(entries)
             | Self::Unread {
                 leading: entries, ..
-            } => entries,
+            }
+            | Self::Undecoded { entries, .. } => entries,
         }
     }
 
     fn unread(&self) -> Option<&str> {
         match self {
             Self::Read(_) => None,
-            Self::Unread { why, .. } => Some(why),
+            Self::Unread { why, .. } | Self::Undecoded { why, .. } => Some(why),
+        }
+    }
+
+    /// Whether the set is carried as stored past its leading attributes.
+    fn carried(&self) -> bool {
+        matches!(self, Self::Unread { .. })
+    }
+
+    fn undecoded(&self) -> &[crate::io::reader::UndecodedAttribute] {
+        match self {
+            Self::Undecoded { records, .. } => records,
+            _ => &[],
+        }
+    }
+
+    /// The attribute `name`, `None` when the set does not hold it, or why a
+    /// lookup of it fails: past an unread set's leading attributes, or on a
+    /// record of its name hash that does not decode.
+    fn lookup(&self, name: &str) -> Result<Option<&AttributeEntry>, &str> {
+        let held = self.modelled().iter().find(|a| a.name() == name);
+        match self {
+            Self::Read(_) => Ok(held),
+            Self::Unread { why, .. } => held.map(Some).ok_or(why.as_str()),
+            Self::Undecoded { records, .. } => {
+                let hash = crate::format::dense_attr::name_hash(name);
+                match records.iter().find(|r| r.hash == hash) {
+                    Some(r) => Err(&r.reason),
+                    None => Ok(held),
+                }
+            }
         }
     }
 }
@@ -11659,10 +11727,14 @@ impl Hdf5Writer {
     /// takes. `None` is the insert completing an eviction that `change` was
     /// weighed for.
     ///
-    /// A set that did not read takes only what libhdf5 does to it: a value
-    /// written over an attribute its lookup reaches, of that attribute's own
-    /// type and shape (`H5O__attr_write`, H5Oattribute.c:895 at eeba6ab8). A
-    /// creation scans the whole set (`H5O__attr_exists`, H5Aint.c:302).
+    /// A set that did not read takes only what libhdf5 does to it. Of a
+    /// compact one, a value written over an attribute its lookup reaches, of
+    /// that attribute's own type and shape (`H5O__attr_write`,
+    /// H5Oattribute.c:895 at eeba6ab8); a creation scans the whole set
+    /// (`H5O__attr_exists`, H5Aint.c:302). Of a dense one whose records that
+    /// do not decode have hashes of their own, any change its lookup reaches,
+    /// but a delete that would take the set below `min_dense`, which reads
+    /// every record back into the header (H5Oattribute.c:1311-1317).
     fn attr_scope(
         &self,
         target: AttrTarget<'_>,
@@ -11672,28 +11744,47 @@ impl Hdf5Writer {
         let Some(change) = change else {
             return Ok(scope);
         };
+        let leaves_dense = {
+            let nattrs = self.attr_info.lock().get(&scope).map_or(0, |i| i.nattrs);
+            let phase = self.attr_phase_change.lock().get(&scope).copied();
+            nattrs <= u64::from(phase.unwrap_or(AttrPhaseChange::DEFAULT).min_dense)
+        };
         let takes = |set: &AttributeSet, path: &str| {
-            let Some(why) = set.unread() else {
-                return Ok(scope);
-            };
             let (AttrChange::Write(name, ..) | AttrChange::Recreate(name)) = change;
-            let held = set.modelled().iter().find(|a| a.name() == name);
-            let written = match (change, held.and_then(AttributeEntry::readable)) {
-                (AttrChange::Write(_, datatype, dataspace), Some(held)) => {
-                    held.datatype == *datatype
-                        && held.dataspace.class == dataspace.class
-                        && held.dataspace.dims == dataspace.dims
+            let refuse = |what: String| Err(crate::io::IoError::Unsupported(what));
+            let held = match set.lookup(name) {
+                Ok(held) => held,
+                Err(why) => {
+                    return refuse(format!(
+                        "cannot change attribute '{name}' of '{path}': {why}"
+                    ))
                 }
-                _ => false,
             };
-            Err(crate::io::IoError::Unsupported(match (held, written) {
-                (_, true) => return Ok(scope),
-                (None, _) => format!("cannot change attribute '{name}' of '{path}': {why}"),
-                (Some(_), _) => format!(
-                    "cannot change attribute '{name}' of '{path}' but by a value of its own \
-                     type and shape: {why}"
-                ),
-            }))
+            match set {
+                AttributeSet::Read(_) => Ok(scope),
+                AttributeSet::Undecoded { why, .. } => match change {
+                    AttrChange::Recreate(_) if held.is_some() && leaves_dense => refuse(format!(
+                        "cannot delete attribute '{name}' of '{path}', which takes its set \
+                         below dense storage: {why}"
+                    )),
+                    _ => Ok(scope),
+                },
+                AttributeSet::Unread { why, .. } => {
+                    match (change, held.and_then(AttributeEntry::readable)) {
+                        (AttrChange::Write(_, datatype, dataspace), Some(held))
+                            if held.datatype == *datatype
+                                && held.dataspace.class == dataspace.class
+                                && held.dataspace.dims == dataspace.dims =>
+                        {
+                            Ok(scope)
+                        }
+                        _ => refuse(format!(
+                            "cannot change attribute '{name}' of '{path}' but by a value of \
+                             its own type and shape: {why}"
+                        )),
+                    }
+                }
+            }
         };
         match scope {
             AttrScope::Root => takes(&self.root_attributes.lock(), "/"),
@@ -13488,11 +13579,11 @@ impl Hdf5Writer {
         // `H5O__attr_count_real`, which is why the count still reads correctly
         // without it: on a version-1 header libhdf5 counts the messages. So
         // does a version-2 header that holds none, until an attribute is
-        // created on it (see `attr_info`). A set that did not read carries
+        // created on it (see `attr_info`). A set carried as stored carries
         // its own, with what follows its leading attributes.
         let info = self.attr_info.lock().get(&scope).copied();
         let info = match info {
-            Some(info) if format == ObjectFormat::Modern && !self.attributes_unread(scope) => info,
+            Some(info) if format == ObjectFormat::Modern && !self.attributes_carried(scope) => info,
             _ => {
                 for attr in attributes {
                     let (flags, body) = self.share_attribute(attr, owner);
@@ -13709,7 +13800,7 @@ impl Hdf5Writer {
         format: ObjectFormat,
         shares: bool,
     ) -> bool {
-        if format == ObjectFormat::Legacy || self.attributes_unread(scope) {
+        if format == ObjectFormat::Legacy || self.attributes_carried(scope) {
             return false;
         }
         let Some(info) = self.attr_info.lock().get(&scope).copied() else {
@@ -13803,21 +13894,28 @@ impl Hdf5Writer {
             // `H5A__dense_insert` offers each attribute with no header open
             // and stores a shared one by its shared-message heap ID
             // (H5Adense.c:444-475).
-            let mut bodies = Vec::with_capacity(attributes.len());
+            let mut items = Vec::with_capacity(attributes.len());
             for a in &attributes {
                 let (flags, body) = self.share_attribute(a, ShareOwner::Detached);
-                bodies.push(if flags & MSG_FLAG_SHARED != 0 {
+                let body = if flags & MSG_FLAG_SHARED != 0 {
                     DenseAttributeBody::Shared(
                         SharedMessagePointer::decode(&body, &self.ctx)?.heap_id,
                     )
                 } else {
                     DenseAttributeBody::Literal(body)
-                });
+                };
+                items.push(DenseAttributeItem::of(a, body));
             }
+            let undecoded = self.undecoded_attributes(scope);
+            items.extend(undecoded.iter().map(|r| DenseAttributeItem {
+                hash: r.hash,
+                name: None,
+                creation_index: r.creation_index,
+                body: DenseAttributeBody::Literal(r.raw.clone()),
+            }));
             let dense = self.allocate_or_release(|alloc| {
                 build_dense_attribute_bodies(
-                    &attributes,
-                    &bodies,
+                    &items,
                     &self.ctx,
                     order,
                     self.attr_counter(scope),
@@ -16488,13 +16586,12 @@ impl Hdf5Writer {
         self.dataset_name(index)?;
         let ds = self.ds(index);
         let m = ds.lock();
-        let found = m.attributes.modelled().iter().find(|a| a.name() == name);
-        match (found, m.attributes.unread()) {
-            (None, Some(why)) => Err(crate::io::IoError::Unsupported(format!(
+        match m.attributes.lookup(name) {
+            Err(why) => Err(crate::io::IoError::Unsupported(format!(
                 "cannot look up attribute '{name}' of '{}': {why}",
                 m.name
             ))),
-            (found, _) => Ok(found.cloned()),
+            Ok(found) => Ok(found.cloned()),
         }
     }
 
@@ -21697,14 +21794,14 @@ impl Hdf5Writer {
             LinkScope::Root => AttrScope::Root,
             LinkScope::Group(gi) => AttrScope::Group(gi),
         };
-        let unread = self.unread_attributes_header(attr_scope).is_some();
-        if unread || (!self.rebuilds_shared_messages() && self.header_clean(addr)) {
+        let carried = self.carried_attributes_header(attr_scope).is_some();
+        if carried || (!self.rebuilds_shared_messages() && self.header_clean(addr)) {
             let (view, meta) = reader.live_parts();
             let (header, format) =
                 crate::io::object_header_io::read_object_header_full(view, meta, addr)?;
             let mut attributes =
                 crate::io::reader::collect_object_attributes(view, meta, &header, format, addr);
-            if unread {
+            if carried {
                 attributes.replace_leading(self.live_attributes(attr_scope)?);
             }
             return Ok(attributes);
@@ -21712,35 +21809,44 @@ impl Hdf5Writer {
         self.live_object_attributes(attr_scope)
     }
 
-    /// The header on disk of `scope` when its attribute set did not read:
-    /// close carries that set as stored past its leading attributes, so a
-    /// read answers from there, with those as the session holds them.
-    fn unread_attributes_header(&self, scope: AttrScope) -> Option<u64> {
+    /// The header on disk of `scope` when close carries its attribute set
+    /// as stored past its leading attributes, so a read answers from there,
+    /// with those as the session holds them.
+    fn carried_attributes_header(&self, scope: AttrScope) -> Option<u64> {
         match scope {
             AttrScope::Root => self
-                .attributes_unread(scope)
+                .attributes_carried(scope)
                 .then(|| self.scope_header_addr(LinkScope::Root)),
             AttrScope::Group(gi) => {
                 let grp = self.grp(gi);
                 let g = grp.lock();
-                g.attributes.unread().map(|_| g.obj_header_addr)
+                g.attributes.carried().then_some(g.obj_header_addr)
             }
             AttrScope::Dataset(i) => {
                 let ds = self.ds(i);
                 let m = ds.lock();
                 self.header_on_disk(m.obj_header_addr)
-                    .filter(|_| m.attributes.unread().is_some())
+                    .filter(|_| m.attributes.carried())
             }
             AttrScope::Kept(_) => None,
         }
     }
 
-    fn attributes_unread(&self, scope: AttrScope) -> bool {
+    fn attributes_carried(&self, scope: AttrScope) -> bool {
         match scope {
-            AttrScope::Root => self.root_attributes.lock().unread().is_some(),
-            AttrScope::Group(gi) => self.grp(gi).lock().attributes.unread().is_some(),
-            AttrScope::Dataset(i) => self.ds(i).lock().attributes.unread().is_some(),
+            AttrScope::Root => self.root_attributes.lock().carried(),
+            AttrScope::Group(gi) => self.grp(gi).lock().attributes.carried(),
+            AttrScope::Dataset(i) => self.ds(i).lock().attributes.carried(),
             AttrScope::Kept(_) => false,
+        }
+    }
+
+    fn undecoded_attributes(&self, scope: AttrScope) -> Vec<crate::io::reader::UndecodedAttribute> {
+        match scope {
+            AttrScope::Root => self.root_attributes.lock().undecoded().to_vec(),
+            AttrScope::Group(gi) => self.grp(gi).lock().attributes.undecoded().to_vec(),
+            AttrScope::Dataset(i) => self.ds(i).lock().attributes.undecoded().to_vec(),
+            AttrScope::Kept(_) => Vec::new(),
         }
     }
 
@@ -21765,12 +21871,15 @@ impl Hdf5Writer {
             ObjectFormat::Legacy => attributes.len() as u64,
             ObjectFormat::Modern => self.attr_info.lock().get(&scope).map_or(0, |i| i.nattrs),
         };
-        Ok(ObjectAttributes::from_entries(
-            attributes,
-            self.scope_attr_order(scope),
-            storage,
-            count,
-        ))
+        Ok(
+            ObjectAttributes::from_entries(
+                attributes,
+                self.scope_attr_order(scope),
+                storage,
+                count,
+            )
+            .with_undecoded(&self.undecoded_attributes(scope)),
+        )
     }
 
     /// The storage [`emit_links`](Self::emit_links) will give `scope`.
@@ -21836,14 +21945,14 @@ impl Hdf5Writer {
     ) -> IoResult<DatasetMessages> {
         let on_disk = self
             .kept_dataset_header(index)
-            .or_else(|| self.unread_attributes_header(AttrScope::Dataset(index)));
+            .or_else(|| self.carried_attributes_header(AttrScope::Dataset(index)));
         let attributes = match on_disk {
             Some(addr) => {
                 let (header, format) =
                     crate::io::object_header_io::read_object_header_full(view, meta, addr)?;
                 let mut attributes =
                     crate::io::reader::collect_object_attributes(view, meta, &header, format, addr);
-                if self.attributes_unread(AttrScope::Dataset(index)) {
+                if self.attributes_carried(AttrScope::Dataset(index)) {
                     attributes.replace_leading(self.live_attributes(AttrScope::Dataset(index))?);
                 }
                 Some(attributes)
