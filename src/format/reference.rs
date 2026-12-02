@@ -476,7 +476,8 @@ pub enum TargetPath {
     Unnamed,
     /// The search fails before it reaches the target, with this reason: it
     /// met an object header or a group's links it cannot read, or the file
-    /// the reference names does not open.
+    /// the reference names does not open. Also the answer where the first
+    /// path holds a name that is not UTF-8, which libhdf5 gives as bytes.
     SearchFailed(String),
 }
 

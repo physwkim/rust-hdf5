@@ -28,7 +28,7 @@ use crate::format::messages::fill_value::{
 };
 use crate::format::messages::filter::{self, FilterPipeline};
 use crate::format::messages::link::LinkTarget;
-use crate::format::messages::link::{decode_link, LinkMessage, NotUtf8};
+use crate::format::messages::link::{decode_link, utf8_link, LinkMessage, NotUtf8};
 use crate::format::messages::link_info::LinkInfoMessage;
 use crate::format::messages::shared::MessageStorage;
 use crate::format::messages::superblock_ext::{
@@ -592,11 +592,8 @@ struct Catalog {
     group_link_storage: std::collections::HashMap<String, (LinkStorage, CreationOrder)>,
     /// Every non-root group path the walk traversed into.
     group_paths: std::collections::BTreeSet<String>,
-    /// Each object header the walk reached, whether or not it reads, with
-    /// the order it first reached it in and the path it did (no leading
-    /// `/`): the order `H5G__visit_cb` compares addresses in, before it
-    /// loads the header (H5Gint.c:1067 at eeba6ab8).
-    reached: std::collections::HashMap<u64, (usize, String)>,
+    /// Each object header the search reached, whether or not it reads.
+    reached: std::collections::HashMap<u64, Reached>,
     /// Where `H5G_visit` fails, as how many objects it reached before, and
     /// why; see [`CatalogWalk::stop_at`].
     stop: Option<(usize, String)>,
@@ -617,6 +614,40 @@ struct Catalog {
     /// Each group's links by full path, keyed like `unread`, in the order
     /// the group lists them ([`listing_order`]).
     members: std::collections::HashMap<String, Vec<Listed>>,
+}
+
+/// How the search reached an object: in which order, as `H5G__visit_cb`
+/// compares addresses before it loads the header (H5Gint.c:1067 at
+/// eeba6ab8), and by which paths (no leading `/`).
+struct Reached {
+    order: usize,
+    by: ReachedBy,
+}
+
+enum ReachedBy {
+    /// First by a path of UTF-8 names, which the catalog holds it by.
+    Utf8(String),
+    /// First by a path holding a name that is not UTF-8, which the catalog
+    /// cannot hold, then by the first of UTF-8 names to reach it, if any.
+    NotUtf8(Vec<u8>, Option<String>),
+}
+
+impl Reached {
+    /// The path the catalog holds the object by.
+    fn path(&self) -> Option<&str> {
+        match &self.by {
+            ReachedBy::Utf8(path) | ReachedBy::NotUtf8(_, Some(path)) => Some(path),
+            ReachedBy::NotUtf8(_, None) => None,
+        }
+    }
+
+    /// The path the search reached the object by first.
+    fn first(&self) -> &[u8] {
+        match &self.by {
+            ReachedBy::Utf8(path) => path.as_bytes(),
+            ReachedBy::NotUtf8(path, _) => path,
+        }
+    }
 }
 
 /// Which of a group's links the walk did not read a lookup still needs, and
@@ -657,10 +688,10 @@ impl Unread {
     fn hides(&self, name: &str) -> Option<String> {
         match self {
             Self::All(why) => Some(why.clone()),
-            Self::Stab { tree, .. } => tree.lookup(name).err(),
+            Self::Stab { tree, .. } => tree.lookup(name.as_bytes()).err(),
             Self::Index { index, .. } => index
                 .search(
-                    name,
+                    name.as_bytes(),
                     crate::format::dense_link::name_hash(name),
                     Vec::as_slice,
                     |_| {},
@@ -732,40 +763,58 @@ impl Catalog {
         let mut paths: std::collections::HashMap<u64, String> = self
             .reached
             .iter()
-            .map(|(&addr, (_, path))| (addr, absolute_path(path)))
+            .filter_map(|(&addr, reached)| Some((addr, absolute_path(reached.path()?))))
             .collect();
         paths.insert(root_addr, "/".to_string());
         paths
     }
 
-    /// Where `H5G_get_name_by_addr`'s search of the file fails, or `None`
-    /// when it reaches every object the walk did.
-    fn search_stop(&self) -> Option<SearchStop> {
-        let (at, why) = self.stop.as_ref()?;
-        Some(SearchStop {
-            reached: self
+    /// What `H5G_get_name_by_addr`'s search of the file answers beyond the
+    /// catalog's paths.
+    fn search(&self) -> CatalogSearch {
+        CatalogSearch {
+            not_utf8: self
                 .reached
                 .iter()
-                .filter(|(_, (order, _))| order < at)
-                .map(|(&addr, _)| addr)
+                .filter_map(|(&addr, reached)| match &reached.by {
+                    ReachedBy::NotUtf8(first, _) => Some((addr, [b"/", &first[..]].concat())),
+                    ReachedBy::Utf8(_) => None,
+                })
                 .collect(),
-            why: why.clone(),
-        })
+            stop: self.stop.as_ref().map(|(at, why)| SearchStop {
+                reached: self
+                    .reached
+                    .iter()
+                    .filter(|(_, reached)| reached.order < *at)
+                    .map(|(&addr, _)| addr)
+                    .collect(),
+                why: why.clone(),
+            }),
+        }
     }
 }
 
 /// Where the search for an object's name by its address fails: what it
 /// reached first, and why it went no further.
-pub(crate) struct SearchStop {
+struct SearchStop {
     reached: std::collections::HashSet<u64>,
     why: String,
+}
+
+/// What the search the open walked answers where the catalog's path is not
+/// its answer.
+struct CatalogSearch {
+    /// The objects it reaches first by a path holding a name that is not
+    /// UTF-8, with that path, absolute.
+    not_utf8: std::collections::HashMap<u64, Vec<u8>>,
+    stop: Option<SearchStop>,
 }
 
 /// How `H5G_get_name_by_addr` answers in a file.
 enum Naming {
     /// By the catalog the open walked, which names each object by the first
     /// path it reached it by, the search failing past where it stops.
-    Catalog(Option<SearchStop>),
+    Catalog(CatalogSearch),
     /// By the write session the view is of, whose catalog is no such walk:
     /// the names it gives once a read meets a reference, `None` until then.
     Session(Option<SessionNames>),
@@ -775,7 +824,8 @@ enum Naming {
 /// path it reaches each object by first, with how many of `loads` precede
 /// it, and why it stops, if it does.
 pub(crate) struct SessionNames {
-    pub(crate) names: std::collections::HashMap<u64, (String, usize)>,
+    /// Absolute, as bytes.
+    pub(crate) names: std::collections::HashMap<u64, (Vec<u8>, usize)>,
     /// The headers the search loads, in order: each object it reaches past
     /// the root, once it has compared its address (H5Gint.c:1072 at
     /// eeba6ab8), with whether it is inside what the reopen kept by its
@@ -788,7 +838,7 @@ pub(crate) struct SessionNames {
 /// order `H5G_get_name_by_addr`'s visit takes them, and where among them it
 /// fails: before the link at that position.
 pub(crate) struct GroupVisit {
-    pub(crate) links: Vec<(String, u64)>,
+    pub(crate) links: Vec<(Vec<u8>, u64)>,
     pub(crate) stop: Option<(usize, String)>,
 }
 
@@ -829,7 +879,13 @@ impl<'a> CatalogWalk<'a> {
         visited.insert(root_addr, String::new());
         let mut catalog = Catalog::default();
         // The search names the root before it visits anything (H5Gname.c:1103).
-        catalog.reached.insert(root_addr, (0, String::new()));
+        catalog.reached.insert(
+            root_addr,
+            Reached {
+                order: 0,
+                by: ReachedBy::Utf8(String::new()),
+            },
+        );
         Self {
             handle,
             meta,
@@ -839,16 +895,26 @@ impl<'a> CatalogWalk<'a> {
         }
     }
 
-    /// Records that the walk reached `addr` by `full_name`; whether it had
-    /// not before.
-    fn reach(&mut self, addr: u64, full_name: &str) -> bool {
+    /// Records that the walk reached `addr` by `path`; whether it had not
+    /// before.
+    fn reach(&mut self, addr: u64, path: &[u8]) -> bool {
         let order = self.catalog.reached.len();
+        let utf8 = std::str::from_utf8(path).ok().map(str::to_string);
         match self.catalog.reached.entry(addr) {
             std::collections::hash_map::Entry::Vacant(e) => {
-                e.insert((order, full_name.to_string()));
+                let by = match utf8 {
+                    Some(path) => ReachedBy::Utf8(path),
+                    None => ReachedBy::NotUtf8(path.to_vec(), None),
+                };
+                e.insert(Reached { order, by });
                 true
             }
-            std::collections::hash_map::Entry::Occupied(_) => false,
+            std::collections::hash_map::Entry::Occupied(mut e) => {
+                if let ReachedBy::NotUtf8(_, catalogued @ None) = &mut e.get_mut().by {
+                    *catalogued = utf8;
+                }
+                false
+            }
         }
     }
 
@@ -877,14 +943,14 @@ impl<'a> CatalogWalk<'a> {
 
     /// Record that the group at `prefix` holds `link`, which this crate
     /// cannot name; the walk goes on past it, as libhdf5's does.
-    fn unnamed(&mut self, prefix: &str, link: NotUtf8) {
+    fn unnamed(&mut self, prefix: &str, link: &NotUtf8) {
         let why = link.why();
         let group = self.catalog.unnamed.entry(prefix.to_string()).or_default();
         if group.why.is_empty() {
             group.why.clone_from(&why);
         }
         if let NotUtf8::Value { name, .. } = link {
-            group.names.insert(name, why);
+            group.names.insert(name.clone(), why);
         }
     }
 
@@ -894,10 +960,14 @@ impl<'a> CatalogWalk<'a> {
     /// Storage that does not read fails this group's listing and the lookups
     /// that reach it, recorded in `unread`; it does not fail the walk, as
     /// libhdf5 opens the file and the group without reading it.
-    fn group(&mut self, header: &ObjectHeader, prefix: &str, depth: usize) {
+    ///
+    /// The catalog holds a group only by a path of UTF-8 names; the search
+    /// goes through every group, whatever its path.
+    fn group(&mut self, header: &ObjectHeader, prefix: &[u8], depth: usize) {
         if depth > Self::MAX_DEPTH {
             return;
         }
+        let named = std::str::from_utf8(prefix).ok();
         let start = self.catalog.reached.len();
         let unread = match LinkForm::of(header, self.ctx()) {
             Err(e) => Some(Unread::All(e.to_string())),
@@ -911,30 +981,27 @@ impl<'a> CatalogWalk<'a> {
                             .walk_stop()
                             .map(|(at, why)| (at, why.to_string()));
                         let mut links = Vec::new();
-                        let mut unnamed = Vec::new();
                         let records: Vec<_> = dense
                             .records
                             .into_iter()
                             .map(|(hash, link)| match link {
-                                Ok(Ok(link)) => {
-                                    let name = link.name.clone().into_bytes();
-                                    links.push(Some(link));
-                                    (hash, Ok(name))
-                                }
-                                Ok(Err(link)) => {
-                                    let name = link.name().to_vec();
-                                    links.push(None);
-                                    unnamed.push(link);
+                                Ok(link) => {
+                                    let name = match &link {
+                                        Ok(link) => link.name.clone().into_bytes(),
+                                        Err(link) => link.name().to_vec(),
+                                    };
+                                    links.push(link);
                                     (hash, Ok(name))
                                 }
                                 Err(e) => (hash, Err(e.to_string())),
                             })
                             .collect();
-                        for link in unnamed {
-                            self.unnamed(prefix, link);
+                        if let Some(prefix) = named {
+                            for link in links.iter().filter_map(|l| l.as_ref().err()) {
+                                self.unnamed(prefix, link);
+                            }
+                            self.list(prefix, &info, links.iter().flatten());
                         }
-                        let listed: Vec<LinkMessage> = links.iter().flatten().cloned().collect();
-                        self.list(prefix, &info, &listed);
                         let why = records.iter().find_map(|(_, r)| r.as_ref().err().cloned());
                         let why = why.or(node);
                         let index = NameIndex {
@@ -954,7 +1021,7 @@ impl<'a> CatalogWalk<'a> {
                                 self.stop_at(self.catalog.reached.len(), why);
                             }
                             let link = match record {
-                                Ok(_) => links.next().flatten(),
+                                Ok(_) => links.next(),
                                 Err(e) => {
                                     self.stop_at(self.catalog.reached.len(), e);
                                     None
@@ -963,20 +1030,24 @@ impl<'a> CatalogWalk<'a> {
                             let Some(link) = link else {
                                 continue;
                             };
-                            let hash = crate::format::dense_link::name_hash(&link.name);
+                            let name = match &link {
+                                Ok(link) => link.name.as_bytes(),
+                                Err(link) if link.hard().is_some() => link.name(),
+                                Err(_) => continue,
+                            };
+                            let hash = crate::format::dense_link::name_hash(name);
                             if why.is_some() {
-                                let missed =
-                                    match index.search(&link.name, hash, Vec::as_slice, |_| {}) {
-                                        Ok(Some(_)) => None,
-                                        Ok(None) => Some("its own lookup does not find it"),
-                                        Err(e) => Some(e),
-                                    };
+                                let missed = match index.search(name, hash, Vec::as_slice, |_| {}) {
+                                    Ok(Some(_)) => None,
+                                    Ok(None) => Some("its own lookup does not find it"),
+                                    Err(e) => Some(e),
+                                };
                                 if let Some(e) = missed {
                                     self.stop_at(self.catalog.reached.len(), e);
                                     continue;
                                 }
                             }
-                            self.link(link, prefix, depth);
+                            self.step(prefix, link, depth);
                         }
                         if let Some((_, why)) = node_stop {
                             self.stop_at(self.catalog.reached.len(), why);
@@ -991,17 +1062,21 @@ impl<'a> CatalogWalk<'a> {
                 let mut unread = None;
                 for m in header.read_messages().filter(|m| m.msg_type == MSG_LINK) {
                     match decode_link(&m.data, self.ctx()) {
-                        Ok((Ok(link), _)) => links.push(link),
-                        Ok((Err(link), _)) => self.unnamed(prefix, link),
+                        Ok((link, _)) => links.push(link),
                         Err(e) => {
                             unread = Some(Unread::All(e.to_string()));
                             break;
                         }
                     }
                 }
-                self.list(prefix, &info, &links);
+                if let Some(prefix) = named {
+                    for link in links.iter().filter_map(|l| l.as_ref().err()) {
+                        self.unnamed(prefix, link);
+                    }
+                    self.list(prefix, &info, links.iter().flatten());
+                }
                 for link in links {
-                    self.link(link, prefix, depth);
+                    self.step(prefix, link, depth);
                 }
                 unread
             }
@@ -1020,8 +1095,28 @@ impl<'a> CatalogWalk<'a> {
             if let Unread::All(why) = &unread {
                 self.stop_at(start, why);
             }
-            self.catalog.unread.insert(prefix.to_string(), unread);
+            if let Some(prefix) = named {
+                self.catalog.unread.insert(prefix.to_string(), unread);
+            }
         }
+    }
+
+    /// One link of a group whose children are link messages or dense links:
+    /// catalogued when its path is UTF-8, and a step of the search when it
+    /// is a hard link.
+    fn step(&mut self, prefix: &[u8], link: Result<LinkMessage, NotUtf8>, depth: usize) {
+        let (name, addr) = match (std::str::from_utf8(prefix), link) {
+            (Ok(prefix), Ok(link)) => return self.link(link, prefix, depth),
+            (_, Ok(link)) => match link.target {
+                LinkTarget::Hard { address } => (link.name.into_bytes(), address),
+                _ => return,
+            },
+            (_, Err(link)) => match link.hard() {
+                Some(address) => (link.name().to_vec(), address),
+                None => return,
+            },
+        };
+        self.search_child(join_bytes(prefix, &name), addr, depth);
     }
 
     /// Record one link of a group whose children are link messages or dense
@@ -1042,8 +1137,13 @@ impl<'a> CatalogWalk<'a> {
     }
 
     /// Record the order a group with a link info message lists `links` in.
-    fn list(&mut self, prefix: &str, info: &LinkInfoMessage, links: &[LinkMessage]) {
-        let mut listed: Vec<&LinkMessage> = links.iter().collect();
+    fn list<'l>(
+        &mut self,
+        prefix: &str,
+        info: &LinkInfoMessage,
+        links: impl Iterator<Item = &'l LinkMessage>,
+    ) {
+        let mut listed: Vec<&LinkMessage> = links.collect();
         listing_order(&mut listed, info);
         let listed = listed
             .iter()
@@ -1070,7 +1170,7 @@ impl<'a> CatalogWalk<'a> {
         &mut self,
         btree_addr: u64,
         heap_addr: u64,
-        prefix: &str,
+        prefix: &[u8],
         depth: usize,
     ) -> Option<Unread> {
         let tree =
@@ -1099,37 +1199,42 @@ impl<'a> CatalogWalk<'a> {
                         continue;
                     }
                 };
-                let name = match std::str::from_utf8(name) {
-                    Ok(name) => name,
-                    Err(_) => {
-                        self.unnamed(prefix, NotUtf8::Name(name.to_vec()));
-                        continue;
-                    }
-                };
-                let value = match value {
-                    Some(value) => match std::str::from_utf8(value) {
-                        Ok(value) => Some(value.to_string()),
-                        Err(_) => {
-                            let (name, value) = (name.to_string(), value.to_vec());
-                            self.unnamed(prefix, NotUtf8::Value { name, value });
-                            continue;
+                let hard = value.is_none().then_some(entry.obj_header_addr);
+                let catalogued = match std::str::from_utf8(prefix) {
+                    Ok(prefix) => {
+                        let target = match value {
+                            None => Ok(LinkTarget::Hard {
+                                address: entry.obj_header_addr,
+                            }),
+                            Some(value) => String::from_utf8(value.to_vec())
+                                .map(|target| LinkTarget::Soft { target })
+                                .map_err(std::string::FromUtf8Error::into_bytes),
+                        };
+                        match utf8_link(name.to_vec(), target) {
+                            Ok((name, target)) => {
+                                let full_name = join_path(prefix, &name);
+                                self.catalog
+                                    .members
+                                    .entry(prefix.to_string())
+                                    .or_default()
+                                    .push(Listed {
+                                        path: full_name.clone(),
+                                        object: hard,
+                                    });
+                                Some((full_name, target))
+                            }
+                            Err(link) => {
+                                self.unnamed(prefix, &link);
+                                None
+                            }
                         }
-                    },
-                    None => None,
+                    }
+                    Err(_) => None,
                 };
-                let full_name = join_path(prefix, name);
-                self.catalog
-                    .members
-                    .entry(prefix.to_string())
-                    .or_default()
-                    .push(Listed {
-                        path: full_name.clone(),
-                        object: value.is_none().then_some(entry.obj_header_addr),
-                    });
                 if !tree.finds(leaf, i, name) {
                     // A visit looks each hard link up by its name before it
                     // goes on (H5Gint.c:1053 at eeba6ab8).
-                    if value.is_none() {
+                    if hard.is_some() {
                         let why = tree.lookup(name).err();
                         self.stop_at(
                             self.catalog.reached.len(),
@@ -1138,18 +1243,20 @@ impl<'a> CatalogWalk<'a> {
                     }
                     continue;
                 }
-                match value {
-                    Some(target) => {
+                match (catalogued, hard) {
+                    (Some((full_name, LinkTarget::Soft { target })), _) => {
                         self.catalog
                             .links
                             .insert(full_name, LinkClass::Soft { path: target });
                     }
-                    None => {
+                    (Some((full_name, _)), Some(addr)) => {
                         self.catalog
                             .links
                             .insert(full_name.clone(), LinkClass::Hard);
-                        self.child(full_name, entry.obj_header_addr, depth);
+                        self.child(full_name, addr, depth);
                     }
+                    (None, Some(addr)) => self.search_child(join_bytes(prefix, name), addr, depth),
+                    _ => {}
                 }
             }
         }
@@ -1166,7 +1273,7 @@ impl<'a> CatalogWalk<'a> {
         // comes of reading it: a header that does not decode (a stale link
         // left by a deletion, say) is reported against this name, never
         // dropped from it.
-        let first = self.reach(addr, &full_name);
+        let first = self.reach(addr, full_name.as_bytes());
         if self.shallow {
             return;
         }
@@ -1237,7 +1344,25 @@ impl<'a> CatalogWalk<'a> {
             return;
         }
         self.visited.insert(addr, full_name.clone());
-        self.group(&header, &full_name, depth + 1);
+        self.group(&header, full_name.as_bytes(), depth + 1);
+    }
+
+    /// A step of the search by `path`, which holds a name that is not UTF-8
+    /// and so names nothing in the catalog: the object is reached and, the
+    /// first time, loaded, and a group's links visited, as `H5G__visit_cb`
+    /// does (H5Gint.c:1048-1124 at eeba6ab8).
+    fn search_child(&mut self, path: Vec<u8>, addr: u64, depth: usize) {
+        if !self.reach(addr, &path) || self.shallow {
+            return;
+        }
+        match Hdf5Reader::read_object_header_full(self.handle, self.meta, addr) {
+            Err(e) => self.stop_at(self.catalog.reached.len(), &e),
+            Ok((header, _)) => {
+                if ObjectClass::of(&header) == Some(ObjectClass::Group) {
+                    self.group(&header, &path, depth + 1);
+                }
+            }
+        }
     }
 
     /// A walk seeded with the datasets a write session names reads those
@@ -1281,6 +1406,29 @@ fn join_path(prefix: &str, name: &str) -> String {
         name.to_string()
     } else {
         format!("{}/{}", prefix, name)
+    }
+}
+
+/// What `H5G_get_name_by_addr` answers for an object its search names by
+/// the absolute `path`: libhdf5 gives the bytes, which this crate gives only
+/// when they are UTF-8.
+fn searched_name(path: &[u8]) -> crate::format::reference::TargetPath {
+    use crate::format::reference::TargetPath;
+    match std::str::from_utf8(path) {
+        Ok(path) => TargetPath::Named(path.to_string()),
+        Err(_) => TargetPath::SearchFailed(format!(
+            "the search names it by '{}', which is not UTF-8",
+            path.escape_ascii()
+        )),
+    }
+}
+
+/// [`join_path`] for names that need not be UTF-8.
+fn join_bytes(prefix: &[u8], name: &[u8]) -> Vec<u8> {
+    if prefix.is_empty() {
+        name.to_vec()
+    } else {
+        [prefix, b"/", name].concat()
     }
 }
 
@@ -4786,7 +4934,7 @@ impl Hdf5Reader {
             intent: origin.intent,
             superblock_version: sb.version,
             object_paths: catalog.object_paths(sb.root_group_object_header_address),
-            naming: Naming::Catalog(catalog.search_stop()),
+            naming: Naming::Catalog(catalog.search()),
             datasets: DatasetTable::new(catalog.datasets),
             unreadable: catalog.unreadable,
             unloaded: catalog.unloaded,
@@ -4863,7 +5011,7 @@ impl Hdf5Reader {
             intent: origin.intent,
             superblock_version: sb.version,
             object_paths: catalog.object_paths(root_obj_addr),
-            naming: Naming::Catalog(catalog.search_stop()),
+            naming: Naming::Catalog(catalog.search()),
             datasets: DatasetTable::new(catalog.datasets),
             unreadable: catalog.unreadable,
             unloaded: catalog.unloaded,
@@ -5043,7 +5191,7 @@ impl Hdf5Reader {
         root_addr: u64,
     ) -> Catalog {
         let mut walk = CatalogWalk::new(handle, meta, root_addr);
-        walk.group(root_header, "", 0);
+        walk.group(root_header, b"", 0);
         walk.finish()
     }
 
@@ -6736,10 +6884,10 @@ impl Hdf5Reader {
         Ok(String::from_utf8_lossy(obj).to_string())
     }
 
-    /// The absolute path of the object whose header sits at `addr` — what an
-    /// object reference to it names — or `None` when no group or dataset the
-    /// discovery walk reached lives there (a reference into a file region the
-    /// walk never traversed, or a stale one).
+    /// The absolute path the catalog holds the object whose header sits at
+    /// `addr` by, or `None` when no path of UTF-8 names the discovery walk
+    /// took reaches it (a reference into a file region the walk never
+    /// traversed, or a stale one).
     pub fn path_for_object(&self, addr: u64) -> Option<&str> {
         self.object_paths.get(&addr).map(String::as_str)
     }
@@ -6749,11 +6897,11 @@ impl Hdf5Reader {
     /// for what it would reach only past where it stops.
     fn target_path(&self, addr: u64) -> crate::format::reference::TargetPath {
         use crate::format::reference::TargetPath;
-        let stop = match &self.naming {
-            Naming::Catalog(stop) => stop,
+        let search = match &self.naming {
+            Naming::Catalog(search) => search,
             Naming::Session(Some(session)) => {
                 let (answer, loaded) = match (session.names.get(&addr), &session.stop) {
-                    (Some((path, before)), _) => (TargetPath::Named(path.clone()), *before),
+                    (Some((path, before)), _) => (searched_name(path), *before),
                     (None, Some(why)) => {
                         (TargetPath::SearchFailed(why.clone()), session.loads.len())
                     }
@@ -6774,13 +6922,16 @@ impl Hdf5Reader {
                 return TargetPath::Unnamed;
             }
         };
-        match (self.path_for_object(addr), stop) {
+        match (self.path_for_object(addr), &search.stop) {
             (Some("/"), _) => TargetPath::Named("/".to_string()),
             (_, Some(stop)) if !stop.reached.contains(&addr) => {
                 TargetPath::SearchFailed(stop.why.clone())
             }
-            (Some(path), _) => TargetPath::Named(path.to_string()),
-            (None, _) => TargetPath::Unnamed,
+            (path, _) => match (search.not_utf8.get(&addr), path) {
+                (Some(first), _) => searched_name(first),
+                (None, Some(path)) => TargetPath::Named(path.to_string()),
+                (None, None) => TargetPath::Unnamed,
+            },
         }
     }
 
@@ -6809,12 +6960,12 @@ impl Hdf5Reader {
             visited: Default::default(),
             shallow: true,
         };
-        walk.group(&header, "", 0);
+        walk.group(&header, b"", 0);
         let catalog = walk.finish();
-        let mut links: Vec<(usize, String, u64)> = catalog
+        let mut links: Vec<(usize, Vec<u8>, u64)> = catalog
             .reached
             .into_iter()
-            .map(|(addr, (order, name))| (order, name, addr))
+            .map(|(addr, reached)| (reached.order, reached.first().to_vec(), addr))
             .collect();
         links.sort_unstable_by_key(|&(order, ..)| order);
         Ok(Some(GroupVisit {
@@ -8123,7 +8274,7 @@ impl Hdf5Reader {
         self.meta = meta;
         self.ext = ext;
         self.object_paths = catalog.object_paths(sb.root_group_object_header_address);
-        self.naming = Naming::Catalog(catalog.search_stop());
+        self.naming = Naming::Catalog(catalog.search());
         self.datasets = DatasetTable::new(catalog.datasets);
         self.unreadable = catalog.unreadable;
         self.unloaded = catalog.unloaded;
@@ -9197,7 +9348,7 @@ impl<T> NameIndex<T> {
     /// H5Gbtree2.c:219-240 at eeba6ab8); `compared` meets each one so read.
     fn search<'a>(
         &'a self,
-        name: &str,
+        name: &[u8],
         hash: u32,
         name_of: impl Fn(&'a T) -> &'a [u8],
         mut compared: impl FnMut(&'a T),
@@ -9213,7 +9364,7 @@ impl<T> NameIndex<T> {
                             std::cmp::Ordering::Equal => {
                                 let record = record.as_ref().map_err(String::as_str)?;
                                 compared(record);
-                                Ok(name.as_bytes().cmp(name_of(record)))
+                                Ok(name.cmp(name_of(record)))
                             }
                             other => Ok(other),
                         }
@@ -9236,7 +9387,7 @@ impl NameIndex<usize> {
         let mut decoded = Vec::new();
         let found = self
             .search(
-                name,
+                name.as_bytes(),
                 crate::format::dense_attr::name_hash(name),
                 |&e| entries[e].name().as_bytes(),
                 |&e| decoded.push(&entries[e]),

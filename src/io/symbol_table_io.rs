@@ -196,7 +196,7 @@ pub(crate) fn read_stab(
         for (i, entry) in leaf.entries.iter().enumerate() {
             let (name, value) = entry_link(tree.heap(), entry)?;
             let name = text(name)?;
-            if !tree.finds(leaf, i, &name) {
+            if !tree.finds(leaf, i, name.as_bytes()) {
                 return Err(format!(
                     "a search of its B-tree does not find the link '{name}'"
                 ));
@@ -305,7 +305,7 @@ impl StabTree {
     /// (H5Gstab.c:822-826 at eeba6ab8): down the B-tree as `H5B_find` goes,
     /// then within the symbol-table node it reaches. `None` when it finds
     /// none; why it fails where it reaches a part that does not read.
-    pub(crate) fn lookup(&self, name: &str) -> Result<Option<(&StabLeaf, usize)>, String> {
+    pub(crate) fn lookup(&self, name: &[u8]) -> Result<Option<(&StabLeaf, usize)>, String> {
         let Some(leaf) = self.root.find(&self.heap, name).map_err(str::to_string)? else {
             return Ok(None);
         };
@@ -314,7 +314,7 @@ impl StabTree {
 
     /// Whether a lookup of `name`, the name of `leaf`'s entry `index`, finds
     /// that entry.
-    pub(crate) fn finds(&self, leaf: &StabLeaf, index: usize, name: &str) -> bool {
+    pub(crate) fn finds(&self, leaf: &StabLeaf, index: usize, name: &[u8]) -> bool {
         matches!(self.lookup(name), Ok(Some((at, i))) if std::ptr::eq(at, leaf) && i == index)
     }
 }
@@ -381,7 +381,7 @@ impl StabNode {
     /// `H5B_find_helper` (H5B.c:356-395 at eeba6ab8): the child whose key
     /// range `H5G__node_cmp3` puts `name` in, searched by halves; `None`
     /// when the halving ends on none.
-    fn find<'t>(&'t self, heap: &[u8], name: &str) -> Result<Option<&'t StabLeaf>, &'t str> {
+    fn find<'t>(&'t self, heap: &[u8], name: &[u8]) -> Result<Option<&'t StabLeaf>, &'t str> {
         let (mut lt, mut rt) = (0, self.children.len());
         let (mut idx, mut cmp) = (0, Ordering::Greater);
         while lt < rt && cmp != Ordering::Equal {
@@ -430,7 +430,7 @@ impl StabLeaf {
     /// link the entry it finds stands for ([`entry_link`]): the index it
     /// finds, `None` when it finds none, or why it fails, at an entry whose
     /// name lies past the heap or at an entry found that stands for no link.
-    fn search(&self, heap: &[u8], name: &str) -> Result<Option<usize>, String> {
+    fn search(&self, heap: &[u8], name: &[u8]) -> Result<Option<usize>, String> {
         let (mut lt, mut rt) = (0, self.entries.len());
         while lt < rt {
             let idx = (lt + rt) / 2;
@@ -474,7 +474,7 @@ pub(crate) fn entry_link<'h>(
 /// `Equal` between. A key past the heap does not read
 /// (`H5HL_offset_into`, H5HL.c:391), which `H5B_find_helper` takes as
 /// `Less`.
-fn cmp3(heap: &[u8], lt: u64, name: &str, rt: u64) -> Ordering {
+fn cmp3(heap: &[u8], lt: u64, name: &[u8], rt: u64) -> Ordering {
     match strncmp_at(heap, lt, name) {
         Ok(Ordering::Greater) => match strncmp_at(heap, rt, name) {
             Ok(Ordering::Greater) => Ordering::Greater,
@@ -487,8 +487,7 @@ fn cmp3(heap: &[u8], lt: u64, name: &str, rt: u64) -> Ordering {
 
 /// `strncmp(name, heap + offset, heap.len() - offset)`, or why the offset
 /// does not read.
-fn strncmp_at(heap: &[u8], offset: u64, name: &str) -> FormatResult<Ordering> {
-    let name = name.as_bytes();
+fn strncmp_at(heap: &[u8], offset: u64, name: &[u8]) -> FormatResult<Ordering> {
     for (i, &k) in local_heap_offset_into(heap, offset)?.iter().enumerate() {
         let n = name.get(i).copied().unwrap_or(0);
         if n != k || n == 0 {

@@ -325,7 +325,7 @@ impl LinkMessage {
         let (link, used) = decode_link(buf, ctx)?;
         let link = link.map_err(|e| {
             FormatError::InvalidData(match e {
-                NotUtf8::Name(name) => format!(
+                NotUtf8::Name { name, .. } => format!(
                     "invalid UTF-8 link name: {}",
                     std::str::from_utf8(&name).unwrap_err()
                 ),
@@ -344,15 +344,22 @@ impl LinkMessage {
 /// `H5G__ent_to_link`); this crate names a link only in UTF-8.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum NotUtf8 {
-    Name(Vec<u8>),
-    Value { name: String, value: Vec<u8> },
+    /// With its target, or a soft link's value as bytes.
+    Name {
+        name: Vec<u8>,
+        target: Result<LinkTarget, Vec<u8>>,
+    },
+    Value {
+        name: String,
+        value: Vec<u8>,
+    },
 }
 
 impl NotUtf8 {
     /// Why this crate cannot present the link.
     pub(crate) fn why(&self) -> String {
         match self {
-            Self::Name(name) => format!(
+            Self::Name { name, .. } => format!(
                 "the link '{}' has a name that is not UTF-8",
                 name.escape_ascii()
             ),
@@ -365,8 +372,19 @@ impl NotUtf8 {
     /// The name's bytes, which a lookup compares.
     pub(crate) fn name(&self) -> &[u8] {
         match self {
-            Self::Name(name) => name,
+            Self::Name { name, .. } => name,
             Self::Value { name, .. } => name.as_bytes(),
+        }
+    }
+
+    /// The object header the link names, when it is a hard link.
+    pub(crate) fn hard(&self) -> Option<u64> {
+        match self {
+            Self::Name {
+                target: Ok(LinkTarget::Hard { address }),
+                ..
+            } => Some(*address),
+            _ => None,
         }
     }
 }
@@ -512,20 +530,32 @@ pub(crate) fn decode_link(
         }
     };
 
+    let link = utf8_link(name, target).map(|(name, target)| LinkMessage {
+        name,
+        target,
+        creation_order,
+        cset,
+    });
+    Ok((link, pos))
+}
+
+/// The link named `name` to `target` (a soft link's value as bytes when not
+/// UTF-8), as this crate names links: in UTF-8 only.
+pub(crate) fn utf8_link(
+    name: Vec<u8>,
+    target: Result<LinkTarget, Vec<u8>>,
+) -> Result<(String, LinkTarget), NotUtf8> {
     let name = match String::from_utf8(name) {
         Ok(name) => name,
-        Err(e) => return Ok((Err(NotUtf8::Name(e.into_bytes())), pos)),
+        Err(e) => {
+            let name = e.into_bytes();
+            return Err(NotUtf8::Name { name, target });
+        }
     };
-    let link = match target {
-        Ok(target) => Ok(LinkMessage {
-            name,
-            target,
-            creation_order,
-            cset,
-        }),
+    match target {
+        Ok(target) => Ok((name, target)),
         Err(value) => Err(NotUtf8::Value { name, value }),
-    };
-    Ok((link, pos))
+    }
 }
 
 // ========================================================================= helpers

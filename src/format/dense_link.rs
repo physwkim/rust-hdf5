@@ -47,8 +47,8 @@ const CORDER_RECORD_LEN: usize = 8 + FHEAP_ID_LEN;
 const NAME_BT2_NODE_SIZE: u32 = 512;
 
 /// The hash a link name is indexed under (`H5G__dense_insert`).
-pub fn name_hash(name: &str) -> u32 {
-    checksum_metadata(name.as_bytes())
+pub fn name_hash(name: impl AsRef<[u8]>) -> u32 {
+    checksum_metadata(name.as_ref())
 }
 
 /// The links a group keeps in dense storage, as far as its name index and

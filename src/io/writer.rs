@@ -1904,7 +1904,7 @@ enum NameStep {
 
 /// What [`Hdf5Writer::session_names`] has met so far.
 struct NameWalk {
-    names: HashMap<u64, (String, usize)>,
+    names: HashMap<u64, (Vec<u8>, usize)>,
     loads: Vec<(u64, bool)>,
     seen: HashSet<NameStep>,
     /// Each header of the file the session models, with its group's index
@@ -12612,10 +12612,10 @@ impl Hdf5Writer {
             }
         }
         if let Some(root) = self.header_on_disk(self.scope_header_addr(LinkScope::Root)) {
-            walk.names.insert(root, ("/".to_string(), 0));
+            walk.names.insert(root, (b"/".to_vec(), 0));
             walk.seen.insert(NameStep::At(root));
         }
-        let stop = self.name_group(None, "", &mut walk, reader).err();
+        let stop = self.name_group(None, b"", &mut walk, reader).err();
         SessionNames {
             names: walk.names,
             loads: walk.loads,
@@ -12628,7 +12628,7 @@ impl Hdf5Writer {
     fn name_group(
         &self,
         gi: Option<usize>,
-        prefix: &str,
+        prefix: &[u8],
         walk: &mut NameWalk,
         reader: &Hdf5Reader,
     ) -> Result<(), String> {
@@ -12636,13 +12636,16 @@ impl Hdf5Writer {
             None => String::new(),
             Some(gi) => self.grp(gi).lock().name.trim_start_matches('/').to_string(),
         };
-        let join = |at: &str, name: &str| match at {
-            "" => name.to_string(),
-            at => format!("{at}/{name}"),
-        };
         for name in self.native_listing(&path) {
-            let at = join(prefix, &name);
-            match self.name_step(&join(&path, &name)) {
+            let at = match prefix {
+                b"" => name.as_bytes().to_vec(),
+                at => [at, b"/", name.as_bytes()].concat(),
+            };
+            let held = match path.as_str() {
+                "" => name,
+                at => format!("{at}/{name}"),
+            };
+            match self.name_step(&held) {
                 Some(NameStep::At(addr)) => self.name_object(addr, &at, walk, reader)?,
                 Some(step @ NameStep::NewGroup(gi)) if walk.seen.insert(step) => {
                     self.name_group(Some(gi), &at, walk, reader)?
@@ -12659,7 +12662,7 @@ impl Hdf5Writer {
     fn name_object(
         &self,
         addr: u64,
-        at: &str,
+        at: &[u8],
         walk: &mut NameWalk,
         reader: &Hdf5Reader,
     ) -> Result<(), String> {
@@ -12667,7 +12670,7 @@ impl Hdf5Writer {
             return Ok(());
         }
         walk.names
-            .insert(addr, (format!("/{at}"), walk.loads.len()));
+            .insert(addr, ([b"/", at].concat(), walk.loads.len()));
         if let Some(&group) = walk.modelled.get(&addr) {
             walk.loads.push((addr, false));
             return match group {
@@ -12684,7 +12687,7 @@ impl Hdf5Writer {
             if let Some((_, why)) = visit.stop.as_ref().filter(|(stop, _)| *stop == i) {
                 return Err(why.clone());
             }
-            self.name_object(*child, &format!("{at}/{name}"), walk, reader)?;
+            self.name_object(*child, &[at, b"/", name].concat(), walk, reader)?;
         }
         visit.stop.map_or(Ok(()), |(_, why)| Err(why))
     }
