@@ -73,3 +73,24 @@ fn an_empty_vlen_string_dataset_with_a_four_gib_chunk_is_made() {
     assert_eq!(f.dataset("v").unwrap().shape().unwrap(), [0]);
     std::fs::remove_file(&path).ok();
 }
+
+/// A band chunk past a 32-bit `size_t` cannot be held to be written, so its
+/// write at close is refused, as `H5D__chunk_lock` refuses such a chunk; the
+/// file stays readable. A 64-bit target writes the whole 4 GiB chunk, which a
+/// test cannot afford.
+#[cfg(target_pointer_width = "32")]
+#[test]
+fn a_band_chunk_past_size_t_is_refused_at_close() {
+    let path = temp("band");
+    let mut w = rust_hdf5::swmr::SwmrFileWriter::create(&path).unwrap();
+    let d = w
+        .create_streaming_dataset_chunked::<u8>("c", &[1], &[1 << 32, 1])
+        .unwrap();
+    w.append_frame(d, &[5]).unwrap();
+    let err = w.close().unwrap_err().to_string();
+    assert!(err.contains("does not fit in size_t"), "{err}");
+
+    let f = H5File::open(&path).unwrap();
+    assert_eq!(f.dataset("c").unwrap().shape().unwrap(), [1, 1]);
+    std::fs::remove_file(&path).ok();
+}
