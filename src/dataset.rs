@@ -1027,10 +1027,11 @@ impl<T: H5Type> DatasetBuilder<T> {
                         .into(),
                 ));
             }
-            if self
-                .max_shape
+            let space = extent(max_extent.as_deref())?;
+            if space
+                .max_dims
                 .as_ref()
-                .is_some_and(|max| max.iter().zip(&shape).any(|(m, &d)| *m != Some(d)))
+                .is_some_and(|max| max.iter().zip(&space.dims).any(|(m, d)| m > d))
             {
                 return Err(Hdf5Error::InvalidState(
                     "a compact dataset cannot be extendible: its maximum shape must \
@@ -1043,8 +1044,7 @@ impl<T: H5Type> DatasetBuilder<T> {
                 let inner = borrow_inner(&self.file_inner);
                 match &*inner {
                     H5FileInner::Writer(writer) => {
-                        let idx =
-                            writer.create_compact_dataset(&full_name, datatype, extent(None)?)?;
+                        let idx = writer.create_compact_dataset(&full_name, datatype, space)?;
                         // Set before the fill value: NEVER must be in place
                         // before that call decides whether to eager-tile it.
                         if let Some(time) = self.fill_time {

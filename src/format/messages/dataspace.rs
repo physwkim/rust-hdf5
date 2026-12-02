@@ -143,7 +143,7 @@ impl DataspaceMessage {
             )));
         }
         let mut space = Self::simple(dims);
-        if let Some(max) = max_dims.filter(|_| !dims.is_empty()) {
+        if let Some(max) = max_dims {
             if max.len() != dims.len() {
                 return Err(FormatError::InvalidData(format!(
                     "maximum shape has {} dimensions but the dataspace has {}",
@@ -151,7 +151,10 @@ impl DataspaceMessage {
                     dims.len()
                 )));
             }
-            space.max_dims = Some(max.to_vec());
+            // A scalar keeps no maximum (H5S.c:1274-1278 at eeba6ab8).
+            if !dims.is_empty() {
+                space.max_dims = Some(max.to_vec());
+            }
         }
         space.check_bounds()?;
         Ok(space)
