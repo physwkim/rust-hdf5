@@ -2233,6 +2233,15 @@ pub(crate) enum Conversion {
         members: Vec<StructMember>,
         copy: Option<usize>,
     },
+    /// An array to an array of the same dimensions, as `H5T__conv_array`
+    /// converts it: each of its `count` elements of `from` bytes to one of
+    /// `to` bytes.
+    Array {
+        count: usize,
+        from: usize,
+        to: usize,
+        base: Box<Conversion>,
+    },
 }
 
 /// A source member of a [`Struct`](Conversion::Struct) conversion and the
@@ -2249,9 +2258,21 @@ pub(crate) struct StructMember {
 /// eeba6ab8): an enum matches one with the same base that holds each of its
 /// members, by name and value, in any order (H5T.c:5269-5370); a compound
 /// one of its size whose members match its own by name, offset and type, in
-/// any order (H5T.c:5177-5262); any other datatype matches only itself.
+/// any order (H5T.c:5177-5262); an array one of its dimensions over a base
+/// that matches its own (H5T.c:5429-5446); any other datatype matches only
+/// itself.
 fn same(from: &DatatypeMessage, to: &DatatypeMessage) -> bool {
     match (from, to) {
+        (
+            DatatypeMessage::Array {
+                dims: from_dims,
+                base: from_base,
+            },
+            DatatypeMessage::Array {
+                dims: to_dims,
+                base: to_base,
+            },
+        ) => from_dims == to_dims && same(from_base, to_base),
         (
             DatatypeMessage::Compound {
                 size: from_size,
@@ -2312,10 +2333,10 @@ impl Conversion {
 
     /// From the stored image of `from` to that of `to`, or `None` when
     /// libhdf5 takes its no-op path between them ([`same`]). Only the class
-    /// pairs libhdf5 registers a conversion for (H5T.c:1137-1150) convert:
+    /// pairs libhdf5 registers a conversion for (H5T.c:1459-1482) convert:
     /// an integer, an enum or a float to an integer or a float, a bit field
-    /// to a bit field, an enum to an enum, a compound to a compound. An enum
-    /// takes its base's path to
+    /// to a bit field, an enum to an enum, a compound to a compound, an array
+    /// to an array of its dimensions. An enum takes its base's path to
     /// a number (`H5T__conv_enum_numeric`). Two integers in opposite byte
     /// orders swap ([`byte_swapped`]), as `H5T__conv_order`, registered
     /// after `H5T__conv_i_i` and so tried first (H5T.c:1459, 1470-1471),
@@ -2364,6 +2385,16 @@ impl Conversion {
                 )
                 .map(Some);
             }
+            (
+                DatatypeMessage::Array {
+                    dims: from_dims,
+                    base: from_base,
+                },
+                DatatypeMessage::Array {
+                    dims: to_dims,
+                    base: to_base,
+                },
+            ) => return Self::arrays((from_dims, from_base), (to_dims, to_base)),
             (FloatingPoint { .. }, FloatingPoint { .. }) => {
                 return Self::floats(from, to).map(Some);
             }
@@ -2521,15 +2552,41 @@ impl Conversion {
         })
     }
 
+    /// `H5T__conv_array` between arrays of these dimensions and bases, which
+    /// it refuses unless the dimensions are the same, and converts element by
+    /// element on its bases' path (H5Tconv_array.c:82-108 at eeba6ab8).
+    fn arrays(
+        (from_dims, from_base): (&[u32], &DatatypeMessage),
+        (to_dims, to_base): (&[u32], &DatatypeMessage),
+    ) -> FormatResult<Option<Self>> {
+        if from_dims != to_dims {
+            return Err(FormatError::UnsupportedFeature(format!(
+                "datatype conversion: an array of dimensions {from_dims:?} to one of \
+                 {to_dims:?}, which libhdf5 converts only between the same dimensions"
+            )));
+        }
+        let Some(base) = Self::between(from_base, to_base)? else {
+            return Ok(None);
+        };
+        Ok(Some(Self::Array {
+            count: from_dims.iter().map(|&d| d as usize).product(),
+            from: from_base.element_size() as usize,
+            to: to_base.element_size() as usize,
+            base: Box::new(base),
+        }))
+    }
+
     /// Whether converting an element writes every byte of the destination's,
     /// so that the background it held is lost: false only for a compound
-    /// whose members leave some destination byte unwritten.
+    /// whose members leave some destination byte unwritten, and an array of
+    /// one.
     pub(crate) fn writes_whole(&self) -> bool {
-        let Self::Struct {
-            to, members, copy, ..
-        } = self
-        else {
-            return true;
+        let (to, members, copy) = match self {
+            Self::Struct {
+                to, members, copy, ..
+            } => (to, members, copy),
+            Self::Array { base, .. } => return base.writes_whole(),
+            _ => return true,
         };
         if let Some(copy) = copy {
             return copy == to;
@@ -2632,6 +2689,9 @@ impl Conversion {
             Self::IntFloat { from, to } => (from.size, to.0.size as usize),
             Self::Swap(size) => (size, size),
             Self::Enum { from, to, .. } | Self::Struct { from, to, .. } => (from, to),
+            Self::Array {
+                count, from, to, ..
+            } => (count * from, count * to),
         }
     }
 
@@ -2684,6 +2744,13 @@ impl Conversion {
                         Some(conversion) => conversion.element(index, s, d)?,
                         None => d.copy_from_slice(s),
                     }
+                }
+            }
+            Self::Array {
+                from, to, ref base, ..
+            } => {
+                for (s, d) in s.chunks_exact(from).zip(d.chunks_exact_mut(to)) {
+                    base.element(index, s, d)?;
                 }
             }
         }
