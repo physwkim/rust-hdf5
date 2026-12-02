@@ -204,7 +204,7 @@ fn crossing(at: &SharedInner, path: &str) -> Result<Option<Landing>> {
                     (resolved, Opener::Writer(Box::new(open)), edge)
                 }
                 H5FileInner::Reader(reader) => {
-                    let Some(edge) = reader.external_edge(path) else {
+                    let Some(edge) = reader.external_edge(path)? else {
                         break;
                     };
                     crate::io::reader::check_external_hops(path, hops)?;

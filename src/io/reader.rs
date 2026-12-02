@@ -504,6 +504,10 @@ enum Traversal {
         file: String,
         path: String,
     },
+    /// A component of the path is no link the walk read, in a group whose
+    /// links it could not read whole and whose lookup of that name reaches
+    /// what did not read: the lookup fails, as libhdf5's does.
+    Unread { group: String, why: String },
 }
 
 /// One rewrite a traversal step can apply to the path prefix it matched.
@@ -574,6 +578,64 @@ struct Catalog {
     /// The third object kind needs the same address→name entry groups and
     /// datasets have, or a path that names one resolves to nothing.
     datatype_object_paths: std::collections::HashMap<u64, String>,
+    /// Groups whose links the walk could not read whole, keyed by group path
+    /// (no leading `/`, the root `""`). The links it did read are in `links`.
+    unread: std::collections::HashMap<String, Unread>,
+}
+
+/// Which of a group's links the walk did not read a lookup still needs, and
+/// why they did not read. A name the walk did read is found before this is
+/// asked; libhdf5 opens the group either way and fails only the listing and
+/// the lookups that reach the part that did not read.
+enum Unread {
+    /// Every name: the store could not be entered (`H5G__obj_lookup`,
+    /// H5Gobj.c:1056-1090), or it is compact, whose lookup scans the link
+    /// messages in order and meets the bad one before it can call a later
+    /// name absent (`H5G__compact_lookup`, H5Gcompact.c:443-470).
+    All(String),
+    /// Only the names in these symbol-table B-tree child spans; any other
+    /// name is found or absent as in a whole group.
+    Spans(Vec<UnreadSpan>),
+}
+
+/// A symbol-table B-tree child that did not read: `H5B_find_helper`
+/// descends into it for a name in `(above, upto]` and for no other
+/// (H5B.c:356-395, `H5G__node_cmp3` H5Gnode.c:397-427).
+struct UnreadSpan {
+    above: String,
+    upto: String,
+    why: String,
+}
+
+impl Unread {
+    /// Why the group cannot be listed: the first failure the walk met.
+    fn why(&self) -> &str {
+        match self {
+            Self::All(why) => why,
+            Self::Spans(spans) => &spans[0].why,
+        }
+    }
+
+    /// Why a lookup of `name`, a name the walk did not read, fails; `None`
+    /// when it would not reach the part that did not read.
+    fn hides(&self, name: &str) -> Option<&str> {
+        match self {
+            Self::All(why) => Some(why),
+            Self::Spans(spans) => spans
+                .iter()
+                .find(|s| name > s.above.as_str() && name <= s.upto.as_str())
+                .map(|s| s.why.as_str()),
+        }
+    }
+}
+
+/// The error a listing of, or a lookup in, the group at `group` (no leading
+/// `/`) fails with when its links could not be read whole.
+fn unread_error(group: &str, why: &str) -> crate::io::IoError {
+    crate::io::IoError::Unsupported(format!(
+        "links of '{}' cannot be read whole: {why}",
+        absolute_path(group)
+    ))
 }
 
 impl Catalog {
@@ -623,6 +685,17 @@ struct CatalogWalk<'a> {
     visited: std::collections::HashMap<u64, String>,
 }
 
+/// One symbol-table group a [`CatalogWalk`] is reading: its local heap, its
+/// path and depth, the blocks its B-tree walk has entered, and the spans of
+/// it that did not read.
+struct StabRead<'h> {
+    heap: &'h [u8],
+    prefix: &'h str,
+    depth: usize,
+    walked: WalkedBlocks,
+    spans: Vec<UnreadSpan>,
+}
+
 impl<'a> CatalogWalk<'a> {
     /// Bound group nesting on a hostile or corrupt file.
     const MAX_DEPTH: usize = 256;
@@ -653,114 +726,175 @@ impl<'a> CatalogWalk<'a> {
 
     /// Enumerate one group's children, choosing the storage from what this
     /// group's own header declares.
-    fn group(&mut self, header: &ObjectHeader, prefix: &str, depth: usize) -> IoResult<()> {
+    ///
+    /// Storage that does not read fails this group's listing and the lookups
+    /// that reach it, recorded in `unread`; it does not fail the walk, as
+    /// libhdf5 opens the file and the group without reading it.
+    fn group(&mut self, header: &ObjectHeader, prefix: &str, depth: usize) {
         if depth > Self::MAX_DEPTH {
-            return Ok(());
+            return;
         }
-        // A link message that does not decode has no name to report the
-        // failure against, and a link info message that does not decode hides
-        // a whole group's dense storage. Either way the listing would come
-        // back silently short, so both are errors.
-        match LinkForm::of(header, self.ctx())? {
-            LinkForm::Dense(info) => {
+        let unread = match LinkForm::of(header, self.ctx()) {
+            Err(e) => Some(Unread::All(e.to_string())),
+            Ok(LinkForm::Dense(info)) => {
                 let ctx = self.meta.ctx;
-                let links = Hdf5Reader::read_dense_links(self.handle, &ctx, &info)?;
-                return self.links(links, prefix, depth);
+                match Hdf5Reader::read_dense_links(self.handle, &ctx, &info) {
+                    Ok(links) => {
+                        for link in links {
+                            self.link(link, prefix, depth);
+                        }
+                        None
+                    }
+                    Err(e) => Some(Unread::All(e.to_string())),
+                }
             }
-            LinkForm::Compact(_) => {
-                let links = header
-                    .read_messages()
-                    .filter(|m| m.msg_type == MSG_LINK)
-                    .map(|m| Ok(LinkMessage::decode(&m.data, self.ctx())?.0))
-                    .collect::<IoResult<Vec<_>>>()?;
-                return self.links(links, prefix, depth);
+            Ok(LinkForm::Compact(_)) => header
+                .read_messages()
+                .filter(|m| m.msg_type == MSG_LINK)
+                .find_map(|m| match LinkMessage::decode(&m.data, self.ctx()) {
+                    Ok((link, _)) => {
+                        self.link(link, prefix, depth);
+                        None
+                    }
+                    Err(e) => Some(Unread::All(e.to_string())),
+                }),
+            Ok(LinkForm::SymbolTable) => {
+                // The pair a parent's entry caches for this group is never
+                // read, as `H5G__stab_lookup_cb` never reads it.
+                let (btree_addr, heap_addr) = Hdf5Reader::stab_from_header(header, self.ctx());
+                if btree_addr != UNDEF_ADDR && heap_addr != UNDEF_ADDR {
+                    self.btree(btree_addr, heap_addr, prefix, depth)
+                } else {
+                    None
+                }
             }
-            LinkForm::SymbolTable => {}
+        };
+        if let Some(unread) = unread {
+            self.catalog.unread.insert(prefix.to_string(), unread);
         }
-        // The pair a parent's entry caches for this group is never read, as
-        // `H5G__stab_lookup_cb` never reads it.
-        let (btree_addr, heap_addr) = Hdf5Reader::stab_from_header(header, self.ctx());
-        if btree_addr != UNDEF_ADDR && heap_addr != UNDEF_ADDR {
-            self.btree(btree_addr, heap_addr, prefix, depth)?;
-        }
-        Ok(())
     }
 
-    /// Enumerate a group whose children are link messages or dense links.
-    fn links(&mut self, links: Vec<LinkMessage>, prefix: &str, depth: usize) -> IoResult<()> {
-        for link in &links {
-            let full_name = join_path(prefix, &link.name);
-            // Every link is a listing entry whatever it points at; only a
-            // hard link names an object in this file to descend into.
-            self.catalog
-                .links
-                .insert(full_name.clone(), LinkClass::from_target(&link.target));
-            let LinkTarget::Hard { address } = &link.target else {
-                continue;
-            };
-            self.child(full_name, *address, depth)?;
+    /// Record one link of a group whose children are link messages or dense
+    /// links.
+    fn link(&mut self, link: LinkMessage, prefix: &str, depth: usize) {
+        let full_name = join_path(prefix, &link.name);
+        // Every link is a listing entry whatever it points at; only a hard
+        // link names an object in this file to descend into.
+        self.catalog
+            .links
+            .insert(full_name.clone(), LinkClass::from_target(&link.target));
+        if let LinkTarget::Hard { address } = link.target {
+            self.child(full_name, address, depth);
         }
-        Ok(())
     }
 
     /// Enumerate a group that stores its children in a symbol-table B-tree
-    /// plus local heap.
+    /// plus local heap, returning what of it did not read. A local heap or
+    /// root node that does not read fails every lookup, as
+    /// `H5G__stab_lookup` reads both before anything else
+    /// (H5Gstab.c:790-826).
     fn btree(
         &mut self,
         btree_addr: u64,
         heap_addr: u64,
         prefix: &str,
         depth: usize,
-    ) -> IoResult<()> {
+    ) -> Option<Unread> {
+        let heap =
+            match crate::io::symbol_table_io::load_local_heap(self.handle, self.ctx(), heap_addr) {
+                Ok((_, heap)) => heap,
+                Err(e) => return Some(Unread::All(e.to_string())),
+            };
+        let mut stab = StabRead {
+            heap: &heap,
+            prefix,
+            depth,
+            walked: WalkedBlocks::default(),
+            spans: Vec::new(),
+        };
+        if let Err(e) = self.btree_node(btree_addr, None, &mut stab) {
+            return Some(Unread::All(e.to_string()));
+        }
+        (!stab.spans.is_empty()).then_some(Unread::Spans(stab.spans))
+    }
+
+    /// Read one symbol-table B-tree node and everything below it. A child
+    /// that does not read adds its key span to `stab.spans`; the node itself
+    /// not reading is the caller's to record. `expected` is the node's level
+    /// as its parent puts it, `None` at the root.
+    fn btree_node(&mut self, addr: u64, expected: Option<u8>, stab: &mut StabRead) -> IoResult<()> {
         let sa = self.ctx().sizeof_addr as usize;
         let ss = self.ctx().sizeof_size as usize;
+        // A v1 B-tree node is a fixed-size record whose length follows from
+        // the file's K values; reading exactly that much also bounds what a
+        // corrupt address can pull in.
+        let node_size = self.meta.btree.snode_btree_node_size(sa, ss);
+        let buf = self.handle.read_at(addr, node_size as u64)?;
+        let node = BTreeV1Node::decode(&buf, sa, ss, self.meta.btree.snode_max_entries())?;
+        check_child_level(node.level, expected)?;
+        stab.walked.enter(addr, "symbol table B-tree node")?;
+        for (i, &child) in node.children.iter().enumerate() {
+            let read = if node.level == 0 {
+                self.snod(child, stab)
+            } else {
+                self.btree_node(child, Some(node.level - 1), stab)
+            };
+            if let Err(e) = read {
+                let key = |k: usize| -> IoResult<String> {
+                    let offset = node.keys.get(k).copied().ok_or_else(|| {
+                        crate::format::FormatError::InvalidData(format!(
+                            "symbol table B-tree node at {addr:#x} has no key {k}"
+                        ))
+                    })?;
+                    Ok(local_heap_get_string(stab.heap, offset)?)
+                };
+                let span = UnreadSpan {
+                    above: key(i)?,
+                    upto: key(i + 1)?,
+                    why: e.to_string(),
+                };
+                stab.spans.push(span);
+            }
+        }
+        Ok(())
+    }
 
-        let (_, heap_data) =
-            crate::io::symbol_table_io::load_local_heap(self.handle, self.ctx(), heap_addr)?;
-
-        // Collect all SNOD addresses by walking the B-tree.
-        let snod_addrs = Hdf5Reader::collect_snod_addresses(
-            self.handle,
-            self.meta,
-            btree_addr,
-            None,
-            &mut WalkedBlocks::default(),
-        )?;
-
+    /// Read one symbol-table node (SNOD) and record its entries.
+    fn snod(&mut self, addr: u64, stab: &mut StabRead) -> IoResult<()> {
+        let sa = self.ctx().sizeof_addr as usize;
+        let ss = self.ctx().sizeof_size as usize;
+        stab.walked.enter(addr, "symbol table node")?;
         // A symbol-table node is a fixed-size record sized by `sym_leaf_k`,
         // which the superblock extension may have overridden.
         let snod_size = self.meta.btree.symbol_table_node_size(sa, ss);
-        for snod_addr in snod_addrs {
-            let snod_buf = self.handle.read_at(snod_addr, snod_size as u64)?;
-            let snod =
-                SymbolTableNode::decode(&snod_buf, sa, ss, self.meta.btree.sym_leaf_max_entries())?;
+        let snod_buf = self.handle.read_at(addr, snod_size as u64)?;
+        let snod =
+            SymbolTableNode::decode(&snod_buf, sa, ss, self.meta.btree.sym_leaf_max_entries())?;
 
-            for entry in &snod.entries {
-                let name = local_heap_get_string(&heap_data, entry.name_offset)?;
-                // Skip empty names (root group self-reference).
-                if name.is_empty() {
-                    continue;
-                }
-                let full_name = join_path(prefix, &name);
+        for entry in &snod.entries {
+            let name = local_heap_get_string(stab.heap, entry.name_offset)?;
+            // Skip empty names (root group self-reference).
+            if name.is_empty() {
+                continue;
+            }
+            let full_name = join_path(stab.prefix, &name);
 
-                // A `H5G_CACHED_SLINK` entry is a soft link: it names no
-                // object at all, and its value string lives in this group's
-                // local heap. Record the link and move on — reading its
-                // undefined object-header address is what used to drop it.
-                if let SymbolTableCache::SoftLink { value_offset } = entry.cache {
-                    let target = local_heap_get_string(&heap_data, value_offset as u64)?;
-                    self.catalog
-                        .links
-                        .insert(full_name, LinkClass::Soft { path: target });
-                    continue;
-                }
+            // A `H5G_CACHED_SLINK` entry is a soft link: it names no
+            // object at all, and its value string lives in this group's
+            // local heap. Record the link and move on — reading its
+            // undefined object-header address is what used to drop it.
+            if let SymbolTableCache::SoftLink { value_offset } = entry.cache {
+                let target = local_heap_get_string(stab.heap, value_offset as u64)?;
                 self.catalog
                     .links
-                    .insert(full_name.clone(), LinkClass::Hard);
-                self.child(full_name, entry.obj_header_addr, depth)?;
+                    .insert(full_name, LinkClass::Soft { path: target });
+                continue;
             }
+            self.catalog
+                .links
+                .insert(full_name.clone(), LinkClass::Hard);
+            self.child(full_name, entry.obj_header_addr, stab.depth);
         }
-
         Ok(())
     }
 
@@ -768,7 +902,7 @@ impl<'a> CatalogWalk<'a> {
     ///
     /// Both storages end here, so a child is classified, catalogued and
     /// cycle-guarded the same way whichever way its name was found.
-    fn child(&mut self, full_name: String, addr: u64, depth: usize) -> IoResult<()> {
+    fn child(&mut self, full_name: String, addr: u64, depth: usize) {
         // The entry names an object, so the object is in the listing whatever
         // comes of reading it: a header that does not decode (a stale link
         // left by a deletion, say) is reported against this name, never
@@ -780,18 +914,18 @@ impl<'a> CatalogWalk<'a> {
                     self.catalog
                         .unreadable
                         .insert(full_name, format!("its object header does not decode: {e}"));
-                    return Ok(());
+                    return;
                 }
             };
         match Hdf5Reader::classify_object(self.handle, &header, format, self.meta, &full_name, addr)
         {
             ObjectKind::Dataset(info) => {
                 self.catalog.datasets.push(*info);
-                return Ok(());
+                return;
             }
             ObjectKind::UnreadableDataset(why) => {
                 self.catalog.unreadable.insert(full_name, why);
-                return Ok(());
+                return;
             }
             // A committed (named) datatype is neither a group nor a dataset,
             // so it must not be recorded as either; the link record above
@@ -801,9 +935,9 @@ impl<'a> CatalogWalk<'a> {
                     .datatype_object_paths
                     .insert(addr, full_name.clone());
                 self.catalog.datatypes.insert(full_name, *info);
-                return Ok(());
+                return;
             }
-            ObjectKind::Unknown => return Ok(()),
+            ObjectKind::Unknown => return,
             ObjectKind::Group => {}
         }
 
@@ -835,10 +969,10 @@ impl<'a> CatalogWalk<'a> {
         if let Some(first) = self.visited.get(&addr) {
             let first = first.clone();
             self.catalog.group_aliases.insert(full_name, first);
-            return Ok(());
+            return;
         }
         self.visited.insert(addr, full_name.clone());
-        self.group(&header, &full_name, depth + 1)
+        self.group(&header, &full_name, depth + 1);
     }
 }
 
@@ -1850,6 +1984,10 @@ pub struct Hdf5Reader {
     /// A listing is a listing of links, so this holds soft and external
     /// links as well as the hard links that name the objects above.
     links: std::sync::Arc<std::collections::BTreeMap<String, LinkClass>>,
+    /// Groups whose links the walk could not read whole, keyed by group path
+    /// (no leading `/`, the root `""`): their listing fails, and so does a
+    /// lookup that reaches what did not read ([`Self::traverse`]).
+    unread: std::collections::HashMap<String, Unread>,
     /// The path this file was opened with. An external link resolves its
     /// target relative to the directory holding it (libhdf5 keeps the same
     /// thing as `H5F_EXTPATH`), so the reader has to remember where it came
@@ -3921,6 +4059,7 @@ impl Hdf5Reader {
             group_paths: Default::default(),
             group_aliases: file.group_aliases,
             links: file.links,
+            unread: Default::default(),
             datatypes: Default::default(),
             path: file.path,
             locking: file.locking,
@@ -3953,6 +4092,7 @@ impl Hdf5Reader {
             group_paths: _,
             group_aliases: _,
             links: _,
+            unread: _,
             path: _,
             source_dir: _,
             locking: _,
@@ -4058,7 +4198,7 @@ impl Hdf5Reader {
             &meta,
             &root_header,
             sb.root_group_object_header_address,
-        )?;
+        );
 
         // Collect root group attributes
         let root_attributes = collect_object_attributes(
@@ -4086,6 +4226,7 @@ impl Hdf5Reader {
             group_paths: catalog.group_paths,
             group_aliases: std::sync::Arc::new(catalog.group_aliases),
             links: std::sync::Arc::new(catalog.links),
+            unread: catalog.unread,
             datatypes: catalog.datatypes,
             path: origin.path,
             locking: origin.locking,
@@ -4139,7 +4280,7 @@ impl Hdf5Reader {
         let root_attributes =
             collect_object_attributes(&handle, &meta, &root_header, root_format, root_obj_addr);
         let root_link_storage = describe_link_storage(&root_header, &ctx);
-        let catalog = Self::build_catalog(&handle, &meta, &root_header, root_obj_addr)?;
+        let catalog = Self::build_catalog(&handle, &meta, &root_header, root_obj_addr);
 
         Ok(Self {
             handle,
@@ -4157,6 +4298,7 @@ impl Hdf5Reader {
             group_paths: catalog.group_paths,
             group_aliases: std::sync::Arc::new(catalog.group_aliases),
             links: std::sync::Arc::new(catalog.links),
+            unread: catalog.unread,
             datatypes: catalog.datatypes,
             path: origin.path,
             locking: origin.locking,
@@ -4320,10 +4462,10 @@ impl Hdf5Reader {
         meta: &FileMeta,
         root_header: &ObjectHeader,
         root_addr: u64,
-    ) -> IoResult<Catalog> {
+    ) -> Catalog {
         let mut walk = CatalogWalk::new(handle, meta, root_addr);
-        walk.group(root_header, "", 0)?;
-        Ok(walk.finish())
+        walk.group(root_header, "", 0);
+        walk.finish()
     }
 
     /// Read every link a group keeps in dense storage, by its name index: the
@@ -4340,55 +4482,6 @@ impl Hdf5Reader {
                 linfo, ctx, &mut br,
             )?)
         })
-    }
-
-    /// Recursively walk a B-tree v1 to collect leaf-level SNOD addresses.
-    /// `expected` is the node's level as its parent puts it, `None` at the
-    /// root.
-    fn collect_snod_addresses(
-        handle: &FileHandle,
-        meta: &FileMeta,
-        tree_addr: u64,
-        expected: Option<u8>,
-        walked: &mut WalkedBlocks,
-    ) -> IoResult<Vec<u64>> {
-        let sizeof_addr = meta.ctx.sizeof_addr as usize;
-        let sizeof_size = meta.ctx.sizeof_size as usize;
-        // A v1 B-tree node is a fixed-size record whose length follows from
-        // the file's K values; reading exactly that much also bounds what a
-        // corrupt address can pull in.
-        let node_size = meta.btree.snode_btree_node_size(sizeof_addr, sizeof_size);
-        let buf = handle.read_at(tree_addr, node_size as u64)?;
-        let node = BTreeV1Node::decode(
-            &buf,
-            sizeof_addr,
-            sizeof_size,
-            meta.btree.snode_max_entries(),
-        )?;
-        check_child_level(node.level, expected)?;
-        walked.enter(tree_addr, "symbol table B-tree node")?;
-
-        if node.level == 0 {
-            // Leaf level: children are SNOD addresses
-            for &snod in &node.children {
-                walked.enter(snod, "symbol table node")?;
-            }
-            Ok(node.children.clone())
-        } else {
-            // Internal level: children are sub-TREE addresses
-            let mut addrs = Vec::new();
-            for &child_addr in &node.children {
-                let child_addrs = Self::collect_snod_addresses(
-                    handle,
-                    meta,
-                    child_addr,
-                    Some(node.level - 1),
-                    walked,
-                )?;
-                addrs.extend(child_addrs);
-            }
-            Ok(addrs)
-        }
     }
 
     /// Read the object header at `addr` with every continuation block
@@ -4781,14 +4874,16 @@ impl Hdf5Reader {
 
     /// Why the dataset at `path` (no leading `/`) cannot be read, or `None`
     /// when it can be — or does not exist.
-    pub fn unreadable_reason(&self, path: &str) -> Option<&str> {
-        if self.external_edge(path).is_some() {
-            let (owner, local, _) = self.external_owner(path, MAX_EXTERNAL_HOPS).ok()?;
+    pub fn unreadable_reason(&self, path: &str) -> IoResult<Option<&str>> {
+        if self.external_edge(path)?.is_some() {
+            let Ok((owner, local, _)) = self.external_owner(path, MAX_EXTERNAL_HOPS) else {
+                return Ok(None);
+            };
             let local = owner.canonical_path(&local);
-            return owner.unreadable.get(&local).map(String::as_str);
+            return Ok(owner.unreadable.get(&local).map(String::as_str));
         }
         let path = self.canonical_path(path);
-        self.unreadable.get(&path).map(String::as_str)
+        Ok(self.unreadable.get(&path).map(String::as_str))
     }
 
     /// Every link record in the file, keyed by full path (no leading `/`).
@@ -4850,7 +4945,7 @@ impl Hdf5Reader {
     }
 
     fn named_datatype_at(&self, path: &str) -> IoResult<(&Self, &CommittedDatatypeInfo)> {
-        if self.external_edge(path).is_some() {
+        if self.external_edge(path)?.is_some() {
             let (owner, local, _) = self.external_owner(path, MAX_EXTERNAL_HOPS)?;
             let local = owner.canonical_path(&local);
             return match owner.datatypes.get(&local) {
@@ -4870,18 +4965,20 @@ impl Hdf5Reader {
     /// reached through a group hard link, a soft link or an external link
     /// resolves — an external link's own record is found before the
     /// traversal crosses it, since a name matches its own link exactly.
-    pub fn link_class(&self, path: &str) -> Option<&LinkClass> {
+    pub fn link_class(&self, path: &str) -> IoResult<Option<&LinkClass>> {
         let path = path.trim_start_matches('/');
-        if self.links.contains_key(path) {
-            return self.links.get(path);
+        if let Some(class) = self.links.get(path) {
+            return Ok(Some(class));
         }
-        if self.external_edge(path).is_some() {
-            let (owner, local, _) = self.external_owner(path, MAX_EXTERNAL_HOPS).ok()?;
+        if self.external_edge(path)?.is_some() {
+            let Ok((owner, local, _)) = self.external_owner(path, MAX_EXTERNAL_HOPS) else {
+                return Ok(None);
+            };
             let local = owner.canonical_path(&local);
-            return owner.links.get(&local);
+            return Ok(owner.links.get(&local));
         }
         let path = self.canonical_path(path);
-        self.links.get(&path)
+        Ok(self.links.get(&path))
     }
 
     /// Follow a path (no leading `/`) the way `H5Dopen` / `H5Gopen` do:
@@ -4927,7 +5024,44 @@ impl Hdf5Reader {
                 }
             }
         }
+        if let Some((group, why)) = self.unread_on(&name) {
+            return Traversal::Unread {
+                group: group.to_string(),
+                why: why.to_string(),
+            };
+        }
         Traversal::Path { path: name, via }
+    }
+
+    /// The group whose unread links fail a lookup of `path` (no leading `/`),
+    /// and why: the first component of `path` that is no link the walk read,
+    /// when the group holding it is one whose lookup of that name reaches
+    /// storage that did not read.
+    fn unread_on(&self, path: &str) -> Option<(&str, &str)> {
+        if self.unread.is_empty() || path.is_empty() {
+            return None;
+        }
+        let mut parent = "";
+        for end in path.match_indices('/').map(|(i, _)| i).chain([path.len()]) {
+            let prefix = &path[..end];
+            if !self.links.contains_key(prefix) {
+                let name = prefix[parent.len()..].trim_start_matches('/');
+                let (group, unread) = self.unread.get_key_value(parent)?;
+                return unread.hides(name).map(|why| (group.as_str(), why));
+            }
+            parent = prefix;
+        }
+        None
+    }
+
+    /// Why the group at `group_path` (no leading `/`, after traversal)
+    /// cannot be listed, as an error; `Ok` when its links read whole.
+    pub(crate) fn require_listing(&self, group_path: &str) -> IoResult<()> {
+        let group_path = group_path.trim_start_matches('/');
+        match self.unread.get(group_path) {
+            Some(unread) => Err(unread_error(group_path, unread.why())),
+            None => Ok(()),
+        }
     }
 
     /// The rewrite one traversal step applies to `path`, and the prefix it
@@ -5005,7 +5139,9 @@ impl Hdf5Reader {
     pub fn canonical_path(&self, name: &str) -> String {
         match self.traverse(name) {
             Traversal::Path { path, .. } => path,
-            Traversal::External { .. } => name.trim_start_matches('/').to_string(),
+            Traversal::External { .. } | Traversal::Unread { .. } => {
+                name.trim_start_matches('/').to_string()
+            }
         }
     }
 
@@ -5014,11 +5150,14 @@ impl Hdf5Reader {
     /// This is the one question every path-taking entry point asks before it
     /// looks anything up: a name that crosses an external link is not this
     /// file's to answer, and answering it from this file's catalog anyway is
-    /// how such a name came back as a plain absence.
-    pub(crate) fn external_edge(&self, name: &str) -> Option<ExternalEdge> {
+    /// how such a name came back as a plain absence. A name whose lookup
+    /// reaches a group's links that did not read is no file's to answer,
+    /// and fails.
+    pub(crate) fn external_edge(&self, name: &str) -> IoResult<Option<ExternalEdge>> {
         match self.traverse(name) {
-            Traversal::Path { .. } => None,
-            Traversal::External { link, file, path } => Some(ExternalEdge { link, file, path }),
+            Traversal::Path { .. } => Ok(None),
+            Traversal::External { link, file, path } => Ok(Some(ExternalEdge { link, file, path })),
+            Traversal::Unread { group, why } => Err(unread_error(&group, &why)),
         }
     }
 
@@ -5345,7 +5484,7 @@ impl Hdf5Reader {
         let mut at = from;
         let mut name = name.to_string();
         let mut last = None;
-        while let Some(edge) = at.external_edge(&name) {
+        while let Some(edge) = at.external_edge(&name)? {
             check_external_hops(&name, hops)?;
             hops -= 1;
             at = self.cross_file(&at.external_target_path(&edge.link, &edge.file)?)?;
@@ -5364,6 +5503,7 @@ impl Hdf5Reader {
                 let (owner, local, _) = self.external_owner(name, MAX_EXTERNAL_HOPS)?;
                 (owner, owner.canonical_path(&local))
             }
+            Traversal::Unread { group, why } => return Err(unread_error(&group, &why)),
         };
         owner
             .datasets
@@ -5401,7 +5541,7 @@ impl Hdf5Reader {
         name: &str,
         access: &DatasetAccess,
     ) -> IoResult<(Option<DatasetOpenToken>, &DatasetReadInfo)> {
-        if self.external_edge(name).is_some() {
+        if self.external_edge(name)?.is_some() {
             let (owner, path, edge) = self.external_owner(name, MAX_EXTERNAL_HOPS)?;
             let open = owner.apply_dataset_access(&path, access)?;
             return match owner.open_dataset_local(&path) {
@@ -5420,8 +5560,8 @@ impl Hdf5Reader {
     /// [`open_dataset_with`](Self::open_dataset_with) restricted to this file.
     fn open_dataset_local(&self, name: &str) -> IoResult<&DatasetReadInfo> {
         let Traversal::Path { path, via } = self.traverse(name) else {
-            // `external_owner` only ever returns a reader in which the
-            // remaining path resolves locally, so no caller can land here.
+            // Every caller asked `external_edge` of this reader and this
+            // name first, which answers both other outcomes.
             return Err(crate::io::IoError::NotFound(name.to_string()));
         };
         if let Some(info) = self.datasets.get(&path) {
@@ -5600,7 +5740,7 @@ impl Hdf5Reader {
     /// through group hard links). Undecodable attributes included — see
     /// [`Self::dataset_attr_names`].
     pub fn group_attr_names(&self, group_path: &str) -> IoResult<Vec<String>> {
-        if self.external_edge(group_path).is_some() {
+        if self.external_edge(group_path)?.is_some() {
             let (owner, local, _) = self.external_owner(group_path, MAX_EXTERNAL_HOPS)?;
             // The empty remainder is the target file's root group, whose
             // attributes are not in the per-group map.
@@ -5671,7 +5811,7 @@ impl Hdf5Reader {
 
     /// Return a non-root group's attribute by name.
     pub fn group_attr(&self, group_path: &str, name: &str) -> IoResult<FileAttr<'_>> {
-        if self.external_edge(group_path).is_some() {
+        if self.external_edge(group_path)?.is_some() {
             let (owner, local, _) = self.external_owner(group_path, MAX_EXTERNAL_HOPS)?;
             let message = if local.is_empty() {
                 Self::resolve_attr(&owner.root_attributes, "/", name)?
@@ -5830,7 +5970,7 @@ impl Hdf5Reader {
     /// object header, so a hard link — two names, one header — is only ever
     /// found under whichever name the walk reached first.
     fn object_header_address(&self, path: &str) -> IoResult<u64> {
-        if self.external_edge(path).is_some() {
+        if self.external_edge(path)?.is_some() {
             return Err(crate::io::IoError::NotFound(format!(
                 "{path} is in another file; its header is not this file's to read"
             )));
@@ -6750,6 +6890,7 @@ impl Hdf5Reader {
                     Err(_) => return Ok(None),
                 }
             }
+            Traversal::Unread { .. } => return Ok(None),
         };
         if std::ptr::eq(reader, origin) {
             if let Some(run) = &origin.run {
@@ -7033,7 +7174,7 @@ impl Hdf5Reader {
             &meta,
             &root_header,
             sb.root_group_object_header_address,
-        )?;
+        );
         let root_link_storage = describe_link_storage(&root_header, &meta.ctx);
 
         self.meta = meta;
@@ -7047,6 +7188,7 @@ impl Hdf5Reader {
         self.group_paths = catalog.group_paths;
         self.group_aliases = std::sync::Arc::new(catalog.group_aliases);
         self.links = std::sync::Arc::new(catalog.links);
+        self.unread = catalog.unread;
         self.datatypes = catalog.datatypes;
         // Every open resolves its virtual dataset's extent afresh against
         // the new catalog: `H5D__refresh` reloads the dataset's metadata,

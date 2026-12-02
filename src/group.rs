@@ -296,11 +296,14 @@ impl H5Group {
     pub fn dataset_names(&self) -> Result<Vec<String>> {
         let inner = borrow_inner(&self.file_inner);
         let all_names = match &*inner {
-            H5FileInner::Reader(reader) => reader
-                .dataset_names()
-                .iter()
-                .map(|s| s.to_string())
-                .collect::<Vec<_>>(),
+            H5FileInner::Reader(reader) => {
+                reader.require_listing(&self.name)?;
+                reader
+                    .dataset_names()
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>()
+            }
             H5FileInner::Writer(writer) => {
                 return Ok(writer
                     .group_listing(&self.name)
@@ -591,6 +594,7 @@ impl H5Group {
             // actual group set (link records), so empty / attribute-only /
             // subgroup-only child groups are included.
             H5FileInner::Reader(reader) => {
+                reader.require_listing(&self.name)?;
                 for path in reader.group_paths() {
                     let stripped = if prefix.is_empty() {
                         path.as_str()
@@ -642,6 +646,7 @@ impl H5Group {
         let inner = borrow_inner(&self.file_inner);
         match &*inner {
             H5FileInner::Reader(reader) => {
+                reader.require_listing(&self.name)?;
                 let mut names = std::collections::BTreeSet::new();
                 for path in reader.links().keys() {
                     let stripped = if prefix.is_empty() {
@@ -674,11 +679,14 @@ impl H5Group {
     pub fn named_datatype_names(&self) -> Result<Vec<String>> {
         let inner = borrow_inner(&self.file_inner);
         let all = match &*inner {
-            H5FileInner::Reader(reader) => reader
-                .named_datatype_names()
-                .iter()
-                .map(|s| s.to_string())
-                .collect::<Vec<_>>(),
+            H5FileInner::Reader(reader) => {
+                reader.require_listing(&self.name)?;
+                reader
+                    .named_datatype_names()
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect::<Vec<_>>()
+            }
             H5FileInner::Writer(writer) => writer.committed_datatype_names(),
             H5FileInner::Closed => return Ok(vec![]),
         };
@@ -740,7 +748,7 @@ impl H5Group {
         let inner = borrow_inner(&self.file_inner);
         match &*inner {
             H5FileInner::Reader(reader) => reader
-                .link_class(&full_name)
+                .link_class(&full_name)?
                 .cloned()
                 .ok_or(Hdf5Error::NotFound(full_name)),
             // Anything the writer holds by a path — created here or carried
@@ -782,7 +790,7 @@ impl H5Group {
         let inner = borrow_inner(&self.file_inner);
         match &*inner {
             H5FileInner::Reader(reader) => {
-                Ok(reader.unreadable_reason(&full_name).map(str::to_string))
+                Ok(reader.unreadable_reason(&full_name)?.map(str::to_string))
             }
             H5FileInner::Writer(writer) => {
                 let (parent, leaf) = full_name.rsplit_once('/').unwrap_or(("", &full_name));
