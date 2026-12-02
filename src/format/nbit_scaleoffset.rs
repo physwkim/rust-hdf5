@@ -1708,14 +1708,7 @@ fn postdecompress_float<T: SoFloat, const N: usize>(
 //  Datatype conversion (H5T_convert equivalent)
 // ===========================================================================
 
-use crate::format::messages::datatype::{ByteOrder, DatatypeMessage, IeeeFormat};
-
-/// True if `dt` is a floating-point type whose bit layout is an IEEE 754
-/// interchange format — the only float layouts that can be reinterpreted in
-/// place. [`DatatypeMessage::ieee_format`] is the single owner of that rule.
-fn is_standard_ieee_float(dt: &DatatypeMessage) -> bool {
-    dt.ieee_format().is_some()
-}
+use crate::format::messages::datatype::{BitPad, ByteOrder, DatatypeMessage, IeeeFormat};
 
 /// The bit layout of an integer-valued atomic datatype: a fixed-point
 /// integer or a bit field. libhdf5 converts both to a native type by moving
@@ -1731,6 +1724,8 @@ pub(crate) struct IntLayout {
     pub signed: bool,
     pub offset: usize,
     pub precision: usize,
+    pub lsb_pad: BitPad,
+    pub msb_pad: BitPad,
 }
 
 impl IntLayout {
@@ -1738,7 +1733,7 @@ impl IntLayout {
     /// bit field or an enum over one, or is one in VAX order, which libhdf5
     /// can neither encode nor decode for these classes.
     pub(crate) fn of(dt: &DatatypeMessage) -> Option<Self> {
-        let (size, byte_order, signed, offset, precision) = match *dt {
+        let (size, byte_order, signed, offset, precision, lsb_pad, msb_pad) = match *dt {
             DatatypeMessage::Enum { ref base, .. } => return Self::of(base),
             DatatypeMessage::FixedPoint {
                 size,
@@ -1746,13 +1741,33 @@ impl IntLayout {
                 signed,
                 bit_offset,
                 bit_precision,
-            } => (size, byte_order, signed, bit_offset, bit_precision),
+                lsb_pad,
+                msb_pad,
+            } => (
+                size,
+                byte_order,
+                signed,
+                bit_offset,
+                bit_precision,
+                lsb_pad,
+                msb_pad,
+            ),
             DatatypeMessage::BitField {
                 size,
                 byte_order,
                 bit_offset,
                 bit_precision,
-            } => (size, byte_order, false, bit_offset, bit_precision),
+                lsb_pad,
+                msb_pad,
+            } => (
+                size,
+                byte_order,
+                false,
+                bit_offset,
+                bit_precision,
+                lsb_pad,
+                msb_pad,
+            ),
             _ => return None,
         };
         if byte_order == ByteOrder::Vax {
@@ -1764,6 +1779,8 @@ impl IntLayout {
             signed,
             offset: usize::from(offset),
             precision: usize::from(precision),
+            lsb_pad,
+            msb_pad,
         })
     }
 
@@ -1836,9 +1853,21 @@ impl IntLayout {
     }
 
     /// Store the low `precision` bits of `v` as the significant bits of the
-    /// element `e`, the bits outside them zero.
+    /// element `e`, the bits outside them its padding, as `H5T__conv_i_i`,
+    /// `H5T__conv_b_b` and `H5T__conv_f_i` set them (H5Tconv_integer.c:461-477,
+    /// H5Tconv_bitfield.c:199-231, H5Tconv_float.c:1320-1330 at eeba6ab8).
     fn store(self, v: i128, e: &mut [u8]) {
-        let bits = ((v as u64) & self.mask()) << self.offset;
+        let mut bits = ((v as u64) & self.mask()) << self.offset;
+        let ones = u64::MAX >> (64 - self.size * 8);
+        if self.lsb_pad == BitPad::One {
+            bits |= ones & !(u64::MAX << self.offset);
+        }
+        if self.msb_pad == BitPad::One {
+            bits |= ones
+                & u64::MAX
+                    .checked_shl((self.offset + self.precision) as u32)
+                    .unwrap_or(0);
+        }
         let le = bits.to_le_bytes();
         e.copy_from_slice(&le[..self.size]);
         if self.byte_order == ByteOrder::BigEndian {
@@ -2004,18 +2033,12 @@ pub(crate) struct Conversion {
 impl Conversion {
     /// From the stored image of `dt` to its values, or `None` when the
     /// stored image already is the values: an integer's significant bits
-    /// move to bit 0 and fill the element ([`IntLayout`]). A VAX float's
-    /// words are its value; any other float than an IEEE 754 interchange
-    /// format cannot be converted.
+    /// move to bit 0 and fill the element ([`IntLayout`]). A float's image
+    /// is its value; one in a layout no Rust float has is converted by the
+    /// typed read that asks for a value.
     pub(crate) fn unpack(dt: &DatatypeMessage) -> FormatResult<Option<Self>> {
         match dt {
-            DatatypeMessage::FloatingPoint {
-                byte_order: ByteOrder::Vax,
-                ..
-            } => Ok(None),
-            DatatypeMessage::FloatingPoint { .. } if !is_standard_ieee_float(dt) => {
-                Err(non_ieee_float())
-            }
+            DatatypeMessage::FloatingPoint { .. } => Ok(None),
             _ if IntLayout::of(dt).is_some_and(|layout| !layout.is_whole()) => Ok(Element::of(dt)?
                 .map(|from| Self {
                     from,
@@ -2096,9 +2119,7 @@ impl Conversion {
 
 /// True if the filter-pipeline / on-disk output for `dt` needs a post-filter
 /// datatype conversion before the element values are usable: an integer
-/// whose significant bits do not fill its element, or a float that is not
-/// an IEEE 754 interchange format, for which [`apply_datatype_conversion`]
-/// then returns a clear error rather than silently yielding wrong data.
+/// whose significant bits do not fill its element.
 pub fn datatype_needs_bit_conversion(dt: &DatatypeMessage) -> bool {
     !matches!(Conversion::unpack(dt), Ok(None))
 }
@@ -2108,8 +2129,7 @@ pub fn datatype_needs_bit_conversion(dt: &DatatypeMessage) -> bool {
 /// pipeline. Each integer element whose significant bits do not fill it is
 /// rewritten, in its own byte order, as their value (shifted down by the bit
 /// offset, masked to the precision, sign-extended when signed). It is a
-/// strict no-op for full-width integers, IEEE floats and any other class; a
-/// float with any other bit layout is an error rather than wrong data.
+/// strict no-op for full-width integers, floats and any other class.
 pub fn apply_datatype_conversion(buffer: &mut [u8], dt: &DatatypeMessage) -> FormatResult<()> {
     match Conversion::unpack(dt)? {
         Some(conversion) => conversion.apply_in_place(buffer),
@@ -2123,6 +2143,7 @@ pub fn apply_datatype_conversion(buffer: &mut [u8], dt: &DatatypeMessage) -> For
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::messages::datatype::FloatNormalization;
 
     /// Build an nbit cd_values list for an unsigned little-endian atomic int.
     fn nbit_atomic_cd(d_nelmts: u32, size: u32, precision: u32, offset: u32) -> Vec<u32> {
@@ -2361,6 +2382,8 @@ mod tests {
             signed,
             bit_offset: offset,
             bit_precision: precision,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         }
     }
 
@@ -2436,6 +2459,8 @@ mod tests {
             signed: true,
             bit_offset: 4,
             bit_precision: 8,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         };
         let mut buf = (0x0FD0u16).to_be_bytes().to_vec();
         apply_datatype_conversion(&mut buf, &dt).unwrap();
@@ -2464,6 +2489,8 @@ mod tests {
             byte_order: ByteOrder::LittleEndian,
             bit_offset: offset,
             bit_precision: precision,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         }
     }
 
@@ -2484,8 +2511,8 @@ mod tests {
     }
 
     #[test]
-    fn conversion_rejects_non_standard_float() {
-        // A float with a non-IEEE bit layout must error, not corrupt data.
+    fn conversion_leaves_a_non_standard_float_to_the_typed_read() {
+        // Its image is its value, which a typed read converts or refuses.
         let dt = DatatypeMessage::FloatingPoint {
             size: 4,
             byte_order: ByteOrder::LittleEndian,
@@ -2497,10 +2524,15 @@ mod tests {
             mantissa_location: 0,
             mantissa_size: 22,
             exponent_bias: 127,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
+            internal_pad: BitPad::Zero,
+            normalization: FloatNormalization::Implied,
         };
-        assert!(datatype_needs_bit_conversion(&dt));
-        let mut buf = vec![0u8; 4];
-        assert!(apply_datatype_conversion(&mut buf, &dt).is_err());
+        assert!(!datatype_needs_bit_conversion(&dt));
+        let mut buf = vec![1, 2, 3, 4];
+        apply_datatype_conversion(&mut buf, &dt).unwrap();
+        assert_eq!(buf, [1, 2, 3, 4]);
     }
 
     #[test]

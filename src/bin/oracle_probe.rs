@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use rust_hdf5::format::messages::datatype::{
-    ByteOrder, CompoundMember, DatatypeMessage, EnumMember,
+    BitPad, ByteOrder, CompoundMember, DatatypeMessage, EnumMember, FloatNormalization,
 };
 use rust_hdf5::format::messages::filter::{
     Filter, FilterPipeline, FILTER_BLOSC, FILTER_BSHUF, FILTER_BZIP2, FILTER_DEFLATE,
@@ -268,6 +268,7 @@ fn canon_dtype(dt: &DatatypeMessage) -> String {
             signed,
             bit_offset,
             bit_precision,
+            ..
         } => {
             let mut s = format!(
                 "{}{}{}",
@@ -291,6 +292,7 @@ fn canon_dtype(dt: &DatatypeMessage) -> String {
             mantissa_location,
             mantissa_size,
             exponent_bias,
+            ..
         } => {
             let mut s = format!("f{}{}", size * 8, order_str(byte_order));
             let actual = (
@@ -317,6 +319,7 @@ fn canon_dtype(dt: &DatatypeMessage) -> String {
             byte_order,
             bit_offset,
             bit_precision,
+            ..
         } => {
             let mut s = format!("bits[{size}]{}", order_str(byte_order));
             if *bit_offset != 0 || u32::from(*bit_precision) != size * 8 {
@@ -1614,6 +1617,10 @@ fn f16_dtype() -> DatatypeMessage {
         mantissa_location: 0,
         mantissa_size: 10,
         exponent_bias: 15,
+        lsb_pad: BitPad::Zero,
+        msb_pad: BitPad::Zero,
+        internal_pad: BitPad::Zero,
+        normalization: FloatNormalization::Implied,
     }
 }
 
@@ -1631,6 +1638,8 @@ fn be_of(dt: DatatypeMessage) -> DatatypeMessage {
             signed,
             bit_offset,
             bit_precision,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         },
         DatatypeMessage::FloatingPoint {
             size,
@@ -1654,6 +1663,10 @@ fn be_of(dt: DatatypeMessage) -> DatatypeMessage {
             mantissa_location,
             mantissa_size,
             exponent_bias,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
+            internal_pad: BitPad::Zero,
+            normalization: FloatNormalization::Implied,
         },
         other => other,
     }
@@ -2055,6 +2068,8 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
                     byte_order: ByteOrder::LittleEndian,
                     bit_offset: 0,
                     bit_precision: 8,
+                    lsb_pad: BitPad::Zero,
+                    msb_pad: BitPad::Zero,
                 },
                 &[4],
                 &[0x01, 0x80, 0xFF, 0x00],

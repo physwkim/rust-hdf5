@@ -13,7 +13,9 @@ use std::path::{Path, PathBuf};
 
 use rust_hdf5::format::messages::datatype::DatatypeMessage;
 use rust_hdf5::format::messages::filter::{Filter, FILTER_SZIP, FLAG_OPTIONAL};
-use rust_hdf5::{ByteOrder, FilterPipeline, H5File, LibverBound, ScaleType};
+use rust_hdf5::{
+    BitPad, ByteOrder, FilterPipeline, FloatNormalization, H5File, LibverBound, ScaleType,
+};
 
 const WRITE_FIXTURE: &str = "tests/fixtures/vax_float_write.h5";
 
@@ -50,6 +52,10 @@ fn vax(size: u32) -> DatatypeMessage {
         mantissa_location: 0,
         mantissa_size: msize,
         exponent_bias: ebias,
+        lsb_pad: BitPad::Zero,
+        msb_pad: BitPad::Zero,
+        internal_pad: BitPad::Zero,
+        normalization: FloatNormalization::Implied,
     }
 }
 
@@ -207,12 +213,16 @@ fn no_integer_is_vax_and_filters_naming_an_order_refuse_vax() {
             signed: true,
             bit_offset: 0,
             bit_precision: 32,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         },
         DatatypeMessage::BitField {
             size: 1,
             byte_order: ByteOrder::Vax,
             bit_offset: 0,
             bit_precision: 8,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         },
     ] {
         let made = f

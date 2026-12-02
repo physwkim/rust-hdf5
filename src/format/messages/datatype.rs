@@ -258,6 +258,22 @@ pub fn fixed_string_content(elem: &[u8], padding: u8) -> Option<&[u8]> {
     Some(&elem[..end])
 }
 
+/// The padding a class bit-field bit names (H5Odtype.c:172-173, :203-205,
+/// :304-305 at eeba6ab8).
+fn pad_bit(flags0: u8, bit: u8) -> BitPad {
+    if flags0 & bit != 0 {
+        BitPad::One
+    } else {
+        BitPad::Zero
+    }
+}
+
+/// The class bit-field bits 1 and 2 of an integer, float or bit field
+/// (H5Odtype.c:995-1024 at eeba6ab8).
+fn pad_flags(lsb_pad: BitPad, msb_pad: BitPad) -> u8 {
+    u8::from(lsb_pad == BitPad::One) << 1 | u8::from(msb_pad == BitPad::One) << 2
+}
+
 /// The byte order an atomic class declares in bit 0 of its bit field: set is
 /// big-endian, clear little-endian (`H5O__dtype_decode_helper`).
 fn atomic_byte_order(flags0: u8) -> ByteOrder {
@@ -912,6 +928,31 @@ pub enum ByteOrder {
     Vax,
 }
 
+/// The value of the bits a numeric type does not use: those below its
+/// `bit_offset` and above its precision and, in a float, those between its
+/// fields (`H5T_pad_t`). A conversion into the type sets them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BitPad {
+    /// `H5T_PAD_ZERO`, what every predefined type has.
+    Zero,
+    /// `H5T_PAD_ONE`.
+    One,
+}
+
+/// Where a float's mantissa keeps its leading bit (`H5T_norm_t`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FloatNormalization {
+    /// `H5T_NORM_IMPLIED`: the leading 1 is not stored, as in IEEE 754 and
+    /// every predefined float.
+    Implied,
+    /// `H5T_NORM_MSBSET`: the mantissa's most significant bit is the leading
+    /// 1. libhdf5 converts no normalized value from it.
+    MsbSet,
+    /// `H5T_NORM_NONE`: the leading bit is stored and may be 0, as in the x87
+    /// 80-bit extended float.
+    None,
+}
+
 /// A member within a compound datatype.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompoundMember {
@@ -941,6 +982,10 @@ pub enum DatatypeMessage {
         signed: bool,
         bit_offset: u16,
         bit_precision: u16,
+        /// The bits below `bit_offset`.
+        lsb_pad: BitPad,
+        /// The bits above the precision.
+        msb_pad: BitPad,
     },
     FloatingPoint {
         size: u32,
@@ -953,6 +998,13 @@ pub enum DatatypeMessage {
         mantissa_location: u8,
         mantissa_size: u8,
         exponent_bias: u32,
+        /// The bits below `bit_offset`.
+        lsb_pad: BitPad,
+        /// The bits above the precision.
+        msb_pad: BitPad,
+        /// The bits of the precision that no field holds.
+        internal_pad: BitPad,
+        normalization: FloatNormalization,
     },
     /// Bit field (class 4): `bit_precision` bits starting at `bit_offset`
     /// within a `size`-byte element, stored in `byte_order`.
@@ -968,6 +1020,10 @@ pub enum DatatypeMessage {
         bit_offset: u16,
         /// Number of significant bits.
         bit_precision: u16,
+        /// The bits below `bit_offset`.
+        lsb_pad: BitPad,
+        /// The bits above the precision.
+        msb_pad: BitPad,
     },
     /// Opaque datatype (class 5): `size` uninterpreted bytes plus an ASCII tag
     /// naming the format they are in (`H5Tset_tag`).
@@ -1144,6 +1200,8 @@ impl DatatypeMessage {
             signed: false,
             bit_offset: 0,
             bit_precision: 8,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         }
     }
 
@@ -1154,6 +1212,8 @@ impl DatatypeMessage {
             signed: true,
             bit_offset: 0,
             bit_precision: 8,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         }
     }
 
@@ -1164,6 +1224,8 @@ impl DatatypeMessage {
             signed: false,
             bit_offset: 0,
             bit_precision: 16,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         }
     }
 
@@ -1174,6 +1236,8 @@ impl DatatypeMessage {
             signed: true,
             bit_offset: 0,
             bit_precision: 16,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         }
     }
 
@@ -1184,6 +1248,8 @@ impl DatatypeMessage {
             signed: false,
             bit_offset: 0,
             bit_precision: 32,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         }
     }
 
@@ -1194,6 +1260,8 @@ impl DatatypeMessage {
             signed: true,
             bit_offset: 0,
             bit_precision: 32,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         }
     }
 
@@ -1204,6 +1272,8 @@ impl DatatypeMessage {
             signed: false,
             bit_offset: 0,
             bit_precision: 64,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         }
     }
 
@@ -1214,6 +1284,8 @@ impl DatatypeMessage {
             signed: true,
             bit_offset: 0,
             bit_precision: 64,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         }
     }
 
@@ -1229,6 +1301,10 @@ impl DatatypeMessage {
             mantissa_location: 0,
             mantissa_size: 23,
             exponent_bias: 127,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
+            internal_pad: BitPad::Zero,
+            normalization: FloatNormalization::Implied,
         }
     }
 
@@ -1244,6 +1320,10 @@ impl DatatypeMessage {
             mantissa_location: 0,
             mantissa_size: 52,
             exponent_bias: 1023,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
+            internal_pad: BitPad::Zero,
+            normalization: FloatNormalization::Implied,
         }
     }
 
@@ -1392,9 +1472,10 @@ impl DatatypeMessage {
     /// for a float with any other bit layout (and for every other class).
     ///
     /// The whole layout is checked — width, bit offset and precision, sign,
-    /// exponent and mantissa positions, and the exponent bias — because a
-    /// float that differs anywhere cannot be reinterpreted, only converted.
-    /// A VAX-ordered float is none of them, whatever its fields.
+    /// exponent and mantissa positions, the exponent bias and the implied
+    /// leading bit — because a float that differs anywhere cannot be
+    /// reinterpreted, only converted. A VAX-ordered float is none of them,
+    /// whatever its fields.
     pub fn ieee_format(&self) -> Option<IeeeFormat> {
         let Self::FloatingPoint {
             size,
@@ -1407,12 +1488,14 @@ impl DatatypeMessage {
             mantissa_location,
             mantissa_size,
             exponent_bias,
+            normalization,
             ..
         } = self
         else {
             return None;
         };
         if *byte_order == ByteOrder::Vax
+            || *normalization != FloatNormalization::Implied
             || *bit_offset != 0
             || u32::from(*bit_precision) != size * 8
         {
@@ -1451,6 +1534,10 @@ impl DatatypeMessage {
             mantissa_location: 0,
             mantissa_size: 10,
             exponent_bias: 15,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
+            internal_pad: BitPad::Zero,
+            normalization: FloatNormalization::Implied,
         }
     }
 
@@ -1519,6 +1606,9 @@ impl DatatypeMessage {
         fn whole_word(size: u32, bit_offset: u16, bit_precision: u16) -> bool {
             matches!(size, 1 | 2 | 4 | 8) && bit_offset == 0 && u32::from(bit_precision) == size * 8
         }
+        // Every predefined type pads with zeros; other padding is an
+        // `H5Tset_pad` or `H5Tset_inpad` away.
+        let zero = BitPad::Zero;
         match self {
             // H5T_STD_{I,U}{8,16,32,64}{BE,LE}, and every H5T_NATIVE integer,
             // which `H5T__init_native` builds by copying one of them.
@@ -1526,6 +1616,8 @@ impl DatatypeMessage {
                 size,
                 bit_offset,
                 bit_precision,
+                lsb_pad,
+                msb_pad,
                 ..
             }
             // H5T_STD_B{8,16,32,64}{BE,LE} and H5T_NATIVE_B{8,16,32,64}.
@@ -1533,20 +1625,24 @@ impl DatatypeMessage {
                 size,
                 bit_offset,
                 bit_precision,
+                lsb_pad,
+                msb_pad,
                 ..
-            } => whole_word(*size, *bit_offset, *bit_precision),
+            } => {
+                whole_word(*size, *bit_offset, *bit_precision) && *lsb_pad == zero && *msb_pad == zero
+            }
+            Self::FloatingPoint {
+                lsb_pad,
+                msb_pad,
+                internal_pad,
+                ..
+            } if [*lsb_pad, *msb_pad, *internal_pad] != [zero; 3] => false,
             // H5T_VAX_F{32,64} (H5T.c:1227, :1230 at eeba6ab8).
             Self::FloatingPoint {
                 byte_order: ByteOrder::Vax,
-                bit_offset: 0,
-                bit_precision,
-                size,
                 ..
-            } => {
-                u32::from(*bit_precision) == size * 8
-                    && FloatFields::of(self)
-                        .is_some_and(|f| f == FloatFields::VAX_F32 || f == FloatFields::VAX_F64)
-            }
+            } => FloatFields::of(self)
+                .is_some_and(|f| f == FloatFields::VAX_F32 || f == FloatFields::VAX_F64),
             // H5T_IEEE_F{16,32,64}{BE,LE} and H5T_NATIVE_{FLOAT16,FLOAT,DOUBLE}.
             Self::FloatingPoint { .. } => self.ieee_format().is_some(),
             // H5T_C_S1, one ASCII byte padded `H5T_STR_NULLTERM`, and
@@ -1807,6 +1903,8 @@ impl DatatypeMessage {
                 signed,
                 bit_offset,
                 bit_precision,
+                lsb_pad,
+                msb_pad,
             } => {
                 // Total: 8 header + 4 properties = 12 bytes
                 let mut buf = Vec::with_capacity(12);
@@ -1822,6 +1920,7 @@ impl DatatypeMessage {
                 if *signed {
                     flags0 |= 0x08; // bit 3
                 }
+                flags0 |= pad_flags(*lsb_pad, *msb_pad);
                 buf.push(flags0);
                 buf.push(0); // flags byte 1
                 buf.push(0); // flags byte 2
@@ -1846,6 +1945,10 @@ impl DatatypeMessage {
                 mantissa_location,
                 mantissa_size,
                 exponent_bias,
+                lsb_pad,
+                msb_pad,
+                internal_pad,
+                normalization,
             } => {
                 // Total: 8 header + 12 properties = 20 bytes
                 let mut buf = Vec::with_capacity(20);
@@ -1860,8 +1963,15 @@ impl DatatypeMessage {
                     ByteOrder::BigEndian => 0x01,
                     ByteOrder::Vax => 0x41,
                 };
-                // bits 4-5: mantissa normalization = 2 (implied leading 1 for IEEE)
-                flags0 |= 0x02 << 4; // IMPLIED = 2
+                flags0 |= pad_flags(*lsb_pad, *msb_pad);
+                if *internal_pad == BitPad::One {
+                    flags0 |= 0x08;
+                }
+                flags0 |= match normalization {
+                    FloatNormalization::None => 0,
+                    FloatNormalization::MsbSet => 0x10,
+                    FloatNormalization::Implied => 0x20,
+                };
                 buf.push(flags0);
 
                 // flags byte 1: sign bit position
@@ -1889,11 +1999,13 @@ impl DatatypeMessage {
                 byte_order,
                 bit_offset,
                 bit_precision,
+                lsb_pad,
+                msb_pad,
             } => {
                 // Same shape as a fixed-point type: 8 header + 4 properties.
                 let mut buf = Vec::with_capacity(12);
                 buf.push(CLASS_BITFIELD | (version << 4));
-                let mut flags0: u8 = 0;
+                let mut flags0: u8 = pad_flags(*lsb_pad, *msb_pad);
                 if *byte_order == ByteOrder::BigEndian {
                     flags0 |= 0x01; // bit 0
                 }
@@ -2172,6 +2284,8 @@ impl DatatypeMessage {
                 signed,
                 bit_offset,
                 bit_precision,
+                lsb_pad: pad_bit(flags0, 0x02),
+                msb_pad: pad_bit(flags0, 0x04),
             },
             12,
         ))
@@ -2201,11 +2315,16 @@ impl DatatypeMessage {
         let mantissa_size = buf[15];
         let exponent_bias = u32::from_le_bytes([buf[16], buf[17], buf[18], buf[19]]);
 
-        if (flags0 >> 4) & 0x03 == 3 {
-            return Err(FormatError::InvalidData(
-                "unknown floating-point normalization".into(),
-            ));
-        }
+        let normalization = match (flags0 >> 4) & 0x03 {
+            0 => FloatNormalization::None,
+            1 => FloatNormalization::MsbSet,
+            2 => FloatNormalization::Implied,
+            _ => {
+                return Err(FormatError::InvalidData(
+                    "unknown floating-point normalization".into(),
+                ))
+            }
+        };
         let sign = bit_range("float sign", size, sign_location.into(), 1)?;
         let exponent = bit_range(
             "float exponent",
@@ -2242,6 +2361,10 @@ impl DatatypeMessage {
                 mantissa_location,
                 mantissa_size,
                 exponent_bias,
+                lsb_pad: pad_bit(flags0, 0x02),
+                msb_pad: pad_bit(flags0, 0x04),
+                internal_pad: pad_bit(flags0, 0x08),
+                normalization,
             },
             20,
         ))
@@ -2266,6 +2389,8 @@ impl DatatypeMessage {
                 byte_order,
                 bit_offset,
                 bit_precision,
+                lsb_pad: pad_bit(flags0, 0x02),
+                msb_pad: pad_bit(flags0, 0x04),
             },
             12,
         ))
@@ -2582,6 +2707,8 @@ mod tests {
             signed: true,
             bit_offset: 0,
             bit_precision: 32,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         };
         let (decoded, _) = DatatypeMessage::decode(&msg.encode(&ctx()), &ctx()).unwrap();
         assert_eq!(decoded, msg);
@@ -2600,6 +2727,10 @@ mod tests {
             mantissa_location: 0,
             mantissa_size: 52,
             exponent_bias: 1023,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
+            internal_pad: BitPad::Zero,
+            normalization: FloatNormalization::Implied,
         };
         let (decoded, _) = DatatypeMessage::decode(&msg.encode(&ctx()), &ctx()).unwrap();
         assert_eq!(decoded, msg);
@@ -2894,6 +3025,8 @@ mod tests {
                 byte_order: ByteOrder::LittleEndian,
                 bit_offset: 0,
                 bit_precision: 8,
+                lsb_pad: BitPad::Zero,
+                msb_pad: BitPad::Zero,
             },
             DatatypeMessage::Opaque {
                 size: 4,
@@ -3009,6 +3142,10 @@ mod tests {
                 mantissa_location: 0,
                 mantissa_size: 52,
                 exponent_bias: 0x401,
+                lsb_pad: BitPad::Zero,
+                msb_pad: BitPad::Zero,
+                internal_pad: BitPad::Zero,
+                normalization: FloatNormalization::Implied,
             }
         );
         assert!(decoded.is_predefined());
@@ -3026,6 +3163,59 @@ mod tests {
                 VAX_F8_MESSAGE,
                 "{libver:?}"
             );
+        }
+    }
+
+    /// Padding and normalization, as libhdf5 encodes them for the types of
+    /// `tests/fixtures/gen_float_normalization.py`, survive a decode and an
+    /// encode; no type padded with ones or not implied is predefined.
+    #[test]
+    fn padding_and_normalization_decode_and_encode_as_libhdf5_does() {
+        for (hex, normalization, pad) in [
+            (
+                "11001f000400000000002000170800177f000000",
+                Some(FloatNormalization::None),
+                BitPad::Zero,
+            ),
+            (
+                "11101f000400000000002000170800177f000000",
+                Some(FloatNormalization::MsbSet),
+                BitPad::Zero,
+            ),
+            (
+                "112e1b0004000000040018001308040f7f000000",
+                Some(FloatNormalization::Implied),
+                BitPad::One,
+            ),
+            ("100e00000400000006001400", None, BitPad::One),
+            ("140600000200000003000a00", None, BitPad::One),
+        ] {
+            let bytes: Vec<u8> = (0..hex.len())
+                .step_by(2)
+                .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+                .collect();
+            let (decoded, consumed) = DatatypeMessage::decode(&bytes, &ctx()).unwrap();
+            assert_eq!(consumed, bytes.len(), "{hex}");
+            let (lsb, msb, internal, norm) = match decoded {
+                DatatypeMessage::FloatingPoint {
+                    lsb_pad,
+                    msb_pad,
+                    internal_pad,
+                    normalization,
+                    ..
+                } => (lsb_pad, msb_pad, internal_pad, Some(normalization)),
+                DatatypeMessage::FixedPoint {
+                    lsb_pad, msb_pad, ..
+                }
+                | DatatypeMessage::BitField {
+                    lsb_pad, msb_pad, ..
+                } => (lsb_pad, msb_pad, pad, None),
+                _ => panic!("{hex}: {decoded}"),
+            };
+            assert_eq!((lsb, msb, internal, norm), (pad, pad, pad, normalization));
+            assert_eq!(decoded.encode(&ctx()), bytes, "{hex}");
+            assert!(!decoded.is_predefined(), "{hex}");
+            assert_eq!(decoded.ieee_format(), None, "{hex}");
         }
     }
 
@@ -3064,6 +3254,8 @@ mod tests {
                 byte_order: ByteOrder::BigEndian,
                 bit_offset: 0,
                 bit_precision: 8,
+                lsb_pad: BitPad::Zero,
+                msb_pad: BitPad::Zero,
             },
         ] {
             let mut bytes = msg.encode(&ctx());
@@ -3136,6 +3328,8 @@ mod tests {
                 byte_order: ByteOrder::LittleEndian,
                 bit_offset: 0,
                 bit_precision: 8,
+                lsb_pad: BitPad::Zero,
+                msb_pad: BitPad::Zero,
             }
         );
         assert_eq!(decoded.element_size(), 1);
@@ -3149,6 +3343,8 @@ mod tests {
             byte_order: ByteOrder::BigEndian,
             bit_offset: 3,
             bit_precision: 12,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         };
         let (decoded, consumed) = DatatypeMessage::decode(&msg.encode(&ctx()), &ctx()).unwrap();
         assert_eq!(consumed, 12);
@@ -3696,6 +3892,8 @@ mod tests {
             byte_order: ByteOrder::LittleEndian,
             bit_offset: 0,
             bit_precision: 8,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         };
         let member = |name: &str| EnumMember {
             name: name.to_string(),

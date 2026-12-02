@@ -42,6 +42,10 @@ fn f64_be() -> DatatypeMessage {
         mantissa_location,
         mantissa_size,
         exponent_bias,
+        lsb_pad,
+        msb_pad,
+        internal_pad,
+        normalization,
         ..
     } = DatatypeMessage::f64_type()
     else {
@@ -58,6 +62,10 @@ fn f64_be() -> DatatypeMessage {
         mantissa_location,
         mantissa_size,
         exponent_bias,
+        lsb_pad,
+        msb_pad,
+        internal_pad,
+        normalization,
     }
 }
 

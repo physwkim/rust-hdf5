@@ -7,8 +7,8 @@
 
 use rust_hdf5::types::VarLenUnicode;
 use rust_hdf5::{
-    ByteOrder, DatatypeMessage, H5File, H5FileOptions, Hyperslab, HyperslabBlock, PointSelection,
-    Reference, RegularHyperslab, Selection,
+    BitPad, ByteOrder, DatatypeMessage, H5File, H5FileOptions, Hyperslab, HyperslabBlock,
+    PointSelection, Reference, RegularHyperslab, Selection,
 };
 
 /// Interpreters tried in order when `RUST_HDF5_TEST_PYTHON` is unset. The
@@ -1268,7 +1268,7 @@ fn v4_datatype_message_from_h5py_is_readable() {
 /// the dataset from the catalog entirely.
 #[test]
 fn opaque_and_bitfield_from_h5py_are_readable() {
-    use rust_hdf5::format::messages::datatype::{ByteOrder, DatatypeMessage};
+    use rust_hdf5::format::messages::datatype::{BitPad, ByteOrder, DatatypeMessage};
 
     let Some(py) = python() else { return };
     let path = tmp("opaque_bitfield");
@@ -1313,6 +1313,8 @@ fn opaque_and_bitfield_from_h5py_are_readable() {
             byte_order: ByteOrder::LittleEndian,
             bit_offset: 0,
             bit_precision: 8,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         }
     );
     // A whole-width bit field reads as the unsigned integer of that width.
@@ -3824,6 +3826,8 @@ fn big_endian_datasets_written_by_rust_read_as_values() {
         signed: true,
         bit_offset: 0,
         bit_precision: 32,
+        lsb_pad: BitPad::Zero,
+        msb_pad: BitPad::Zero,
     };
     let values: Vec<i32> = vec![-2, -1, 0, 1, 70000, 2, 3, 4];
     {
@@ -3909,6 +3913,8 @@ fn big_endian_compound_is_refused_by_typed_writes() {
         signed: true,
         bit_offset: 0,
         bit_precision: 32,
+        lsb_pad: BitPad::Zero,
+        msb_pad: BitPad::Zero,
     };
     let file = H5File::create(&path).unwrap();
     let ds = file
@@ -6128,6 +6134,8 @@ fn fill_value_bytes_on_nbit_type_reads_in_h5py() {
         signed: false,
         bit_offset: 0,
         bit_precision: 12,
+        lsb_pad: BitPad::Zero,
+        msb_pad: BitPad::Zero,
     };
     {
         let file = H5File::create(&path).unwrap();
@@ -6169,6 +6177,8 @@ fn swmr_with_datatype_nbit_reads_in_h5py() {
         signed: false,
         bit_offset: 0,
         bit_precision: 12,
+        lsb_pad: BitPad::Zero,
+        msb_pad: BitPad::Zero,
     };
     {
         let mut w = rust_hdf5::swmr::SwmrFileWriter::create(&path).unwrap();
@@ -6260,6 +6270,8 @@ fn swmr_unlimited_grids_read_in_h5py() {
         signed: false,
         bit_offset: 0,
         bit_precision: 16,
+        lsb_pad: BitPad::Zero,
+        msb_pad: BitPad::Zero,
     };
     let chunk = |s: u16| -> Vec<u8> { (0..6u16).flat_map(|i| (i + s).to_le_bytes()).collect() };
     let check = "\
@@ -6318,6 +6330,8 @@ fn swmr_unlimited_compressed_grid_reads_in_h5py() {
                     signed: false,
                     bit_offset: 0,
                     bit_precision: 16,
+                    lsb_pad: BitPad::Zero,
+                    msb_pad: BitPad::Zero,
                 },
                 &[1, 1],
                 &[None, None],
@@ -6361,6 +6375,8 @@ fn swmr_write_slice_patches_shared_chunks_in_h5py() {
         signed: false,
         bit_offset: 0,
         bit_precision: 16,
+        lsb_pad: BitPad::Zero,
+        msb_pad: BitPad::Zero,
     };
     let row = |s: u16| -> Vec<u8> { (0..3u16).flat_map(|i| (i + s).to_le_bytes()).collect() };
     let expect = "[[0, 1, 2], [0, 0, 0], [20, 21, 22], [10, 11, 12]]";
@@ -6460,6 +6476,8 @@ fn swmr_fill_value_bytes_reads_in_h5py() {
         signed: false,
         bit_offset: 0,
         bit_precision: 12,
+        lsb_pad: BitPad::Zero,
+        msb_pad: BitPad::Zero,
     };
     {
         let mut w = rust_hdf5::swmr::SwmrFileWriter::create(&path).unwrap();

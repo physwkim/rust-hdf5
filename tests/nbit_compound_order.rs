@@ -54,6 +54,8 @@ fn i32_bits(precision: u16) -> DatatypeMessage {
         byte_order,
         signed,
         bit_offset,
+        lsb_pad,
+        msb_pad,
         ..
     } = DatatypeMessage::i32_type()
     else {
@@ -65,6 +67,8 @@ fn i32_bits(precision: u16) -> DatatypeMessage {
         signed,
         bit_offset,
         bit_precision: precision,
+        lsb_pad,
+        msb_pad,
     }
 }
 

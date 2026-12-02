@@ -1489,9 +1489,10 @@ enum ByteOrderAction {
     Keep,
     /// The whole element is one scalar in the foreign order: reverse it.
     SwapElements,
-    /// The whole element is a VAX float, whose value no reordering of its
+    /// The whole element is a float in a layout no Rust float has (VAX, a
+    /// stored leading bit, other fields), whose value no reordering of its
     /// bytes gives: a read refuses it, a write converts to it.
-    Vax,
+    SoftFloat,
     /// A composite storing something in this order, the foreign one or VAX.
     Refuse(ByteOrder),
 }
@@ -1505,8 +1506,11 @@ enum ByteOrderAction {
 /// own orders and offsets — so one that touches the foreign order is refused
 /// rather than silently passed through in the wrong order.
 fn byte_order_action(datatype: &DatatypeMessage, width: usize) -> ByteOrderAction {
+    if matches!(datatype, DatatypeMessage::FloatingPoint { .. }) && datatype.ieee_format().is_none()
+    {
+        return ByteOrderAction::SoftFloat;
+    }
     match datatype.scalar_byte_order() {
-        Some(ByteOrder::Vax) => ByteOrderAction::Vax,
         Some(order) if order == FOREIGN_BYTE_ORDER && width > 1 => ByteOrderAction::SwapElements,
         Some(_) => ByteOrderAction::Keep,
         None => [FOREIGN_BYTE_ORDER, ByteOrder::Vax]
@@ -1533,7 +1537,7 @@ pub(crate) fn stored_image_mismatch(
 ) -> Option<&'static str> {
     match byte_order_action(datatype, width) {
         ByteOrderAction::SwapElements => return Some("they are stored in the foreign byte order"),
-        ByteOrderAction::Vax => return Some("they are VAX floats"),
+        ByteOrderAction::SoftFloat => return Some("they are floats in a layout no Rust float has"),
         ByteOrderAction::Refuse(_) => {
             return Some("it is a composite storing members in another byte order")
         }
@@ -1569,10 +1573,10 @@ pub(crate) fn to_host_byte_order(
                 elem.reverse();
             }
         }
-        ByteOrderAction::Vax => {
+        ByteOrderAction::SoftFloat => {
             return Err(Hdf5Error::TypeMismatch(format!(
-                "dataset datatype {datatype} stores VAX floats, which a typed read cannot \
-                 reinterpret; read_numeric_as() converts them"
+                "dataset datatype {datatype} stores floats in a layout no Rust float has, which \
+                 a typed read cannot reinterpret; read_numeric_as() converts them"
             )))
         }
         ByteOrderAction::Refuse(order) => {
@@ -1644,22 +1648,24 @@ pub(crate) fn to_stored_byte_order<'a>(
             }
             Ok(std::borrow::Cow::Owned(owned))
         }
-        ByteOrderAction::Vax => {
+        ByteOrderAction::SoftFloat => {
             use crate::format::float_conv::{self, FloatFields};
+            let unconvertible = || {
+                Hdf5Error::TypeMismatch(format!(
+                    "dataset datatype {datatype} stores {width}-byte floats in a layout no f32 \
+                     or f64 converts to; write_raw_bytes() takes the stored image"
+                ))
+            };
             let source = match width {
                 4 => FloatFields::BINARY32,
                 8 => FloatFields::BINARY64,
-                _ => {
-                    return Err(Hdf5Error::TypeMismatch(format!(
-                        "dataset datatype {datatype} stores VAX floats of {width} bytes, \
-                         which no f32 or f64 converts to; write_raw_bytes() takes the \
-                         stored words"
-                    )))
-                }
+                _ => return Err(unconvertible()),
             };
-            let target = FloatFields::of(datatype).ok_or_else(|| {
-                Hdf5Error::TypeMismatch(format!("dataset datatype {datatype} is not a float"))
-            })?;
+            let (Some(target), Some(order)) =
+                (FloatFields::of(datatype), datatype.scalar_byte_order())
+            else {
+                return Err(unconvertible());
+            };
             let mut owned = vec![0; bytes.len()];
             for (e, host) in owned.chunks_exact_mut(width).zip(bytes.chunks_exact(width)) {
                 let mut image = [0; 8];
@@ -1669,7 +1675,9 @@ pub(crate) fn to_stored_byte_order<'a>(
                 } else {
                     u64::from_ne_bytes(image)
                 };
-                float_conv::store_vax(float_conv::convert(bits, &source, &target), e);
+                let stored =
+                    float_conv::convert(bits, &source, &target).ok_or_else(unconvertible)?;
+                float_conv::store(stored, order, e);
             }
             Ok(std::borrow::Cow::Owned(owned))
         }
@@ -4539,9 +4547,9 @@ pub(crate) mod numeric {
         F16(ByteOrder),
         F32(ByteOrder),
         F64(ByteOrder),
-        /// A VAX float of 4 or 8 bytes, which reads as an `f32` or `f64` of
-        /// that width does.
-        Vax(FloatFields),
+        /// A float in a layout no Rust float has, of at most 8 bytes (a VAX
+        /// one of 4 or 8), converted as `H5T__conv_f_f` converts it.
+        Soft(FloatFields, ByteOrder),
     }
 
     impl SourceKind {
@@ -4551,7 +4559,7 @@ pub(crate) mod numeric {
                 SourceKind::F16(_) => 2,
                 SourceKind::F32(_) => 4,
                 SourceKind::F64(_) => 8,
-                SourceKind::Vax(fields) => fields.size as usize,
+                SourceKind::Soft(fields, _) => fields.size as usize,
             }
         }
     }
@@ -4615,27 +4623,24 @@ pub(crate) mod numeric {
         match *dt {
             DatatypeMessage::FloatingPoint {
                 size,
-                byte_order: ByteOrder::Vax,
-                ..
-            } => match FloatFields::of(dt) {
-                Some(fields) if matches!(size, 4 | 8) => Ok(SourceKind::Vax(fields)),
-                _ => Err(Hdf5Error::TypeMismatch(format!(
-                    "VAX floating-point datatype of {size} bytes is not a width this crate reads",
-                ))),
-            },
-            DatatypeMessage::FloatingPoint {
-                size,
                 byte_order,
                 exponent_size,
                 mantissa_size,
                 ..
-            } => match dt.ieee_format() {
-                Some(IeeeFormat::Binary16) => Ok(SourceKind::F16(byte_order)),
-                Some(IeeeFormat::Binary32) => Ok(SourceKind::F32(byte_order)),
-                Some(IeeeFormat::Binary64) => Ok(SourceKind::F64(byte_order)),
-                None => Err(Hdf5Error::TypeMismatch(format!(
+            } => match (dt.ieee_format(), FloatFields::of(dt)) {
+                (Some(IeeeFormat::Binary16), _) => Ok(SourceKind::F16(byte_order)),
+                (Some(IeeeFormat::Binary32), _) => Ok(SourceKind::F32(byte_order)),
+                (Some(IeeeFormat::Binary64), _) => Ok(SourceKind::F64(byte_order)),
+                (None, Some(_)) if byte_order == ByteOrder::Vax && !matches!(size, 4 | 8) => {
+                    Err(Hdf5Error::TypeMismatch(format!(
+                        "VAX floating-point datatype of {size} bytes is not a width this crate \
+                         reads",
+                    )))
+                }
+                (None, Some(fields)) => Ok(SourceKind::Soft(fields, byte_order)),
+                (None, None) => Err(Hdf5Error::TypeMismatch(format!(
                     "floating-point datatype (size {size}, exponent {exponent_size} bits, \
-                     mantissa {mantissa_size} bits) is not an IEEE 754 interchange format",
+                     mantissa {mantissa_size} bits) is wider than the 8 bytes this crate converts",
                 ))),
             },
             ref other => Err(Hdf5Error::TypeMismatch(format!(
@@ -4681,9 +4686,10 @@ pub(crate) mod numeric {
             SourceKind::F64(order) => {
                 floats::<8, T>(raw, order, &mut out, |b| T::from_f64(f64::from_le_bytes(b)))
             }
-            SourceKind::Vax(fields) => {
-                for (o, e) in out.iter_mut().zip(raw.chunks_exact(fields.size as usize)) {
-                    *o = T::from_float_bits(float_conv::vax_bits(e), &fields)?;
+            SourceKind::Soft(fields, order) => {
+                let chunks = raw.chunks_exact(fields.size as usize);
+                for (index, (o, e)) in out.iter_mut().zip(chunks).enumerate() {
+                    *o = T::from_float_bits(float_conv::load(e, order), &fields, index)?;
                 }
                 Ok(())
             }
@@ -4799,7 +4805,7 @@ pub(crate) mod numeric {
         fn from_f64(v: f64) -> Result<Self>;
         /// A float of layout `fields` no Rust float shares, its `bits` taken
         /// little-endian, converted to `Self` as `H5T__conv_f_f` does.
-        fn from_float_bits(bits: u64, fields: &FloatFields) -> Result<Self>;
+        fn from_float_bits(bits: u64, fields: &FloatFields, index: usize) -> Result<Self>;
     }
 
     macro_rules! int_targets {
@@ -4822,7 +4828,7 @@ pub(crate) mod numeric {
                 fn from_f64(_: f64) -> Result<Self> {
                     Err(float_as_int::<$t>())
                 }
-                fn from_float_bits(_: u64, _: &FloatFields) -> Result<Self> {
+                fn from_float_bits(_: u64, _: &FloatFields, _: usize) -> Result<Self> {
                     Err(float_as_int::<$t>())
                 }
             }
@@ -4847,7 +4853,7 @@ pub(crate) mod numeric {
         fn from_f64(_: f64) -> Result<Self> {
             Err(float_as_int::<i128>())
         }
-        fn from_float_bits(_: u64, _: &FloatFields) -> Result<Self> {
+        fn from_float_bits(_: u64, _: &FloatFields, _: usize) -> Result<Self> {
             Err(float_as_int::<i128>())
         }
     }
@@ -4867,7 +4873,7 @@ pub(crate) mod numeric {
         fn from_f64(_: f64) -> Result<Self> {
             Err(float_as_int::<u128>())
         }
-        fn from_float_bits(_: u64, _: &FloatFields) -> Result<Self> {
+        fn from_float_bits(_: u64, _: &FloatFields, _: usize) -> Result<Self> {
             Err(float_as_int::<u128>())
         }
     }
@@ -4900,13 +4906,24 @@ pub(crate) mod numeric {
         fn from_f64(_: f64) -> Result<Self> {
             Err(narrowing())
         }
-        fn from_float_bits(bits: u64, fields: &FloatFields) -> Result<Self> {
-            if fields.size != 4 {
+        fn from_float_bits(bits: u64, fields: &FloatFields, index: usize) -> Result<Self> {
+            if fields.size > 4 {
                 return Err(narrowing());
             }
-            let binary32 = float_conv::convert(bits, fields, &FloatFields::BINARY32);
+            let binary32 = float_conv::convert(bits, fields, &FloatFields::BINARY32)
+                .ok_or_else(|| msb_set(index))?;
             Ok(f32::from_bits(binary32 as u32))
         }
+    }
+
+    /// libhdf5's refusal of a normalized `H5T_NORM_MSBSET` value
+    /// (H5Tconv_float.c:376-378 at eeba6ab8).
+    fn msb_set(index: usize) -> Hdf5Error {
+        Hdf5Error::TypeMismatch(format!(
+            "element {index}: a float whose mantissa sets its leading bit \
+             (H5T_NORM_MSBSET) converts only zeros, subnormals, infinities and NaNs, as \
+             libhdf5 does: normalization method not implemented yet"
+        ))
     }
 
     fn narrowing() -> Hdf5Error {
@@ -4938,12 +4955,10 @@ pub(crate) mod numeric {
         fn from_f64(v: f64) -> Result<Self> {
             Ok(v)
         }
-        fn from_float_bits(bits: u64, fields: &FloatFields) -> Result<Self> {
-            Ok(f64::from_bits(float_conv::convert(
-                bits,
-                fields,
-                &FloatFields::BINARY64,
-            )))
+        fn from_float_bits(bits: u64, fields: &FloatFields, index: usize) -> Result<Self> {
+            float_conv::convert(bits, fields, &FloatFields::BINARY64)
+                .map(f64::from_bits)
+                .ok_or_else(|| msb_set(index))
         }
     }
 
@@ -5016,19 +5031,21 @@ pub(crate) mod numeric {
             assert_eq!(convert::<f32>(be_kind, &[0x3c, 0x00]).unwrap(), vec![1.0]);
         }
 
-        /// A float whose layout is not an interchange format is refused, not
-        /// reinterpreted.
+        /// A float whose layout is not an interchange format is converted as
+        /// `H5T__conv_f_f` converts it, not reinterpreted.
         #[test]
-        fn non_ieee_float_is_refused() {
+        fn non_ieee_float_is_converted() {
             let mut odd = DatatypeMessage::f32_type();
             if let DatatypeMessage::FloatingPoint { exponent_bias, .. } = &mut odd {
                 *exponent_bias = 63;
             }
             assert!(odd.ieee_format().is_none());
-            let err = classify(&odd).err().expect("non-IEEE float was accepted");
-            assert!(
-                err.to_string().contains("IEEE 754 interchange format"),
-                "unexpected error: {err}"
+            let kind = classify(&odd).unwrap();
+            // Exponent 63 is 2^0 in this layout, and 127 is 2^64.
+            let raw = [0x1F80_0000u32, 0x3F80_0000].map(u32::to_le_bytes).concat();
+            assert_eq!(
+                convert::<f64>(kind, &raw).unwrap(),
+                vec![1.0, 2f64.powi(64)]
             );
         }
     }
@@ -7260,13 +7277,15 @@ mod tests {
 
     #[test]
     fn fill_value_bytes_takes_the_stored_type_in_its_declared_order() {
-        use crate::format::messages::datatype::{ByteOrder, DatatypeMessage};
+        use crate::format::messages::datatype::{BitPad, ByteOrder, DatatypeMessage};
         let be12 = DatatypeMessage::FixedPoint {
             size: 2,
             byte_order: ByteOrder::BigEndian,
             signed: false,
             bit_offset: 0,
             bit_precision: 12,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         };
         let path = temp_path("fill_value_bytes");
         {
@@ -7978,7 +7997,9 @@ mod tests {
 
     // ---- issue #5: runtime-width fixed-string reading ----------------------
 
-    use crate::format::messages::datatype::{CompoundMember, DatatypeMessage};
+    use crate::format::messages::datatype::{
+        BitPad, CompoundMember, DatatypeMessage, FloatNormalization,
+    };
 
     /// Build a 1-D fixed-string dataset of `width` bytes per element from raw
     /// element images, optionally chunked and deflated.
@@ -8143,6 +8164,8 @@ mod tests {
             signed: false,
             bit_offset: 0,
             bit_precision: (size * 8) as u16,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         };
 
         // Foreign order: each element is reversed, elementwise.
@@ -8210,6 +8233,8 @@ mod tests {
             signed: false,
             bit_offset: 0,
             bit_precision: (size * 8) as u16,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         };
 
         // Declared foreign: each element is reversed on the way out.
@@ -9284,6 +9309,8 @@ mod tests {
             signed: true,
             bit_offset: 0,
             bit_precision: 32,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         };
         let mut raw = Vec::new();
         raw.extend_from_slice(&(-2i32).to_be_bytes());
@@ -9305,6 +9332,10 @@ mod tests {
             mantissa_location: 0,
             mantissa_size: 52,
             exponent_bias: 1023,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
+            internal_pad: BitPad::Zero,
+            normalization: FloatNormalization::Implied,
         };
         let raw = (-2.25f64).to_be_bytes();
         let kind = numeric::classify(&dt).unwrap();
@@ -9336,6 +9367,8 @@ mod tests {
                 signed,
                 bit_offset: 0,
                 bit_precision: 8 * size as u16,
+                lsb_pad: BitPad::Zero,
+                msb_pad: BitPad::Zero,
             };
             numeric::classify(&dt).unwrap()
         };

@@ -1,110 +1,127 @@
 //! A floating-point value from one bit layout to another, as libhdf5's soft
 //! conversion `H5T__conv_f_f_loop` does it (H5Tconv_float.c:113-662 at
-//! eeba6ab8), for the layouts no Rust float shares: VAX's.
+//! eeba6ab8), for the layouts no Rust float shares.
 
-use crate::format::messages::datatype::DatatypeMessage;
+use crate::format::messages::datatype::{BitPad, ByteOrder, DatatypeMessage, FloatNormalization};
 
 /// A floating-point layout of at most 64 bits, its fields numbered from the
-/// least significant bit of the element's bytes taken little-endian. The
-/// mantissa's leading bit is implied: the crate keeps no other normalization.
+/// least significant bit of the element's bytes taken little-endian.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FloatFields {
     pub size: u32,
+    pub offset: u32,
+    pub precision: u32,
     pub sign: u32,
     pub epos: u32,
     pub esize: u32,
     pub mpos: u32,
     pub msize: u32,
     pub ebias: u64,
+    pub norm: FloatNormalization,
+    pub lsb_pad: BitPad,
+    pub msb_pad: BitPad,
 }
 
 impl FloatFields {
-    pub(crate) const BINARY32: Self = Self {
-        size: 4,
-        sign: 31,
-        epos: 23,
-        esize: 8,
-        mpos: 0,
-        msize: 23,
-        ebias: 127,
-    };
+    const fn implied(size: u32, esize: u32, msize: u32, ebias: u64) -> Self {
+        Self {
+            size,
+            offset: 0,
+            precision: size * 8,
+            sign: size * 8 - 1,
+            epos: msize,
+            esize,
+            mpos: 0,
+            msize,
+            ebias,
+            norm: FloatNormalization::Implied,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
+        }
+    }
 
-    pub(crate) const BINARY64: Self = Self {
-        size: 8,
-        sign: 63,
-        epos: 52,
-        esize: 11,
-        mpos: 0,
-        msize: 52,
-        ebias: 1023,
-    };
+    pub(crate) const BINARY32: Self = Self::implied(4, 8, 23, 127);
+
+    pub(crate) const BINARY64: Self = Self::implied(8, 11, 52, 1023);
 
     /// `H5T_VAX_F32` (H5T.c:292-304 at eeba6ab8).
-    pub(crate) const VAX_F32: Self = Self {
-        size: 4,
-        sign: 31,
-        epos: 23,
-        esize: 8,
-        mpos: 0,
-        msize: 23,
-        ebias: 0x81,
-    };
+    pub(crate) const VAX_F32: Self = Self::implied(4, 8, 23, 0x81);
 
     /// `H5T_VAX_F64` (H5T.c:307-319 at eeba6ab8).
-    pub(crate) const VAX_F64: Self = Self {
-        size: 8,
-        sign: 63,
-        epos: 52,
-        esize: 11,
-        mpos: 0,
-        msize: 52,
-        ebias: 0x401,
-    };
+    pub(crate) const VAX_F64: Self = Self::implied(8, 11, 52, 0x401);
 
     pub(crate) fn of(dt: &DatatypeMessage) -> Option<Self> {
         match *dt {
             DatatypeMessage::FloatingPoint {
                 size,
+                bit_offset,
+                bit_precision,
                 sign_location,
                 exponent_location,
                 exponent_size,
                 mantissa_location,
                 mantissa_size,
                 exponent_bias,
+                normalization,
+                lsb_pad,
+                msb_pad,
                 ..
             } if size <= 8 => Some(Self {
                 size,
+                offset: bit_offset.into(),
+                precision: bit_precision.into(),
                 sign: sign_location.into(),
                 epos: exponent_location.into(),
                 esize: exponent_size.into(),
                 mpos: mantissa_location.into(),
                 msize: mantissa_size.into(),
                 ebias: exponent_bias.into(),
+                norm: normalization,
+                lsb_pad,
+                msb_pad,
             }),
             _ => None,
         }
     }
 }
 
-/// The value of the stored VAX element `e`, 4 or 8 bytes, as little-endian
-/// bits: its 16-bit words come most significant first
+/// The element `e`, stored in `order`, as little-endian bits. A VAX
+/// element's 16-bit words come most significant first
 /// (H5Tconv_float.c:258-276).
-pub(crate) fn vax_bits(e: &[u8]) -> u64 {
+pub(crate) fn load(e: &[u8], order: ByteOrder) -> u64 {
     let mut le = [0u8; 8];
-    for (i, word) in e.as_chunks::<2>().0.iter().rev().enumerate() {
-        le[2 * i..2 * i + 2].copy_from_slice(word);
+    match order {
+        ByteOrder::LittleEndian => le[..e.len()].copy_from_slice(e),
+        ByteOrder::BigEndian => {
+            le[..e.len()].copy_from_slice(e);
+            le[..e.len()].reverse();
+        }
+        ByteOrder::Vax => {
+            for (i, word) in e.as_chunks::<2>().0.iter().rev().enumerate() {
+                le[2 * i..2 * i + 2].copy_from_slice(word);
+            }
+        }
     }
     u64::from_le_bytes(le)
 }
 
-/// The stored VAX element of `e.len()` bytes whose value is `bits`, taken
-/// little-endian: the inverse of [`vax_bits`], as libhdf5 1.14.6 lays out a
-/// converted value (H5Tconv_float.c:580-594 at hdf5_1.14.6).
-pub(crate) fn store_vax(bits: u64, e: &mut [u8]) {
+/// The element of `e.len()` bytes in `order` whose bits are `bits`: the
+/// inverse of [`load`]. A VAX element is laid out as libhdf5 1.14.6 lays
+/// out a converted value (H5Tconv_float.c:580-594 at hdf5_1.14.6).
+pub(crate) fn store(bits: u64, order: ByteOrder, e: &mut [u8]) {
     let le = bits.to_le_bytes();
-    let words = le[..e.len()].as_chunks::<2>().0.iter().rev();
-    for (to, from) in e.as_chunks_mut::<2>().0.iter_mut().zip(words) {
-        *to = *from;
+    match order {
+        ByteOrder::LittleEndian => e.copy_from_slice(&le[..e.len()]),
+        ByteOrder::BigEndian => {
+            e.copy_from_slice(&le[..e.len()]);
+            e.reverse();
+        }
+        ByteOrder::Vax => {
+            let words = le[..e.len()].as_chunks::<2>().0.iter().rev();
+            for (to, from) in e.as_chunks_mut::<2>().0.iter_mut().zip(words) {
+                *to = *from;
+            }
+        }
     }
 }
 
@@ -142,28 +159,64 @@ fn inc(v: &mut u64, pos: u32, len: u32) -> bool {
 /// one element with no exception callback: zeros keep their sign, an all-ones
 /// exponent is an infinity or a NaN whatever the layout, a value too large
 /// for `dst` becomes an infinity, and one too small its subnormal or zero.
-pub(crate) fn convert(bits: u64, src: &FloatFields, dst: &FloatFields) -> u64 {
+/// The bits of `dst` outside its precision take its padding; those inside it
+/// that no field holds stay zero, which libhdf5 leaves as it found them.
+///
+/// `None` for a value of an `MsbSet` source that has a nonzero exponent and
+/// is no special value: libhdf5 converts none of those, failing with
+/// "normalization method not implemented yet" (H5Tconv_float.c:376-378).
+/// An `MsbSet` destination is written as an `Implied` one, as libhdf5 does.
+pub(crate) fn convert(bits: u64, src: &FloatFields, dst: &FloatFields) -> Option<u64> {
+    let mut d = fields(bits, src, dst)?;
+    // H5Tconv_float.c:573-594.
+    let fill = |pad: BitPad| match pad {
+        BitPad::Zero => 0,
+        BitPad::One => u64::MAX,
+    };
+    if dst.offset > 0 {
+        set(&mut d, 0, dst.offset, fill(dst.lsb_pad));
+    }
+    let top = dst.offset + dst.precision;
+    if top < dst.size * 8 {
+        set(&mut d, top, dst.size * 8 - top, fill(dst.msb_pad));
+    }
+    Some(d)
+}
+
+/// The sign, exponent and mantissa of [`convert`]'s result.
+fn fields(bits: u64, src: &FloatFields, dst: &FloatFields) -> Option<u64> {
     let mut s = bits;
     let mut d = 0u64;
     let expo_max = (1i64 << dst.esize) - 1;
     let sign = get(s, src.sign, 1);
+    let mantissa = get(s, src.mpos, src.msize);
     let exponent = get(s, src.epos, src.esize);
     let exponent_ones = exponent == mask(src.esize);
+    let src_none = src.norm == FloatNormalization::None;
+    let dst_none = dst.norm == FloatNormalization::None;
 
-    // H5T__conv_float_find_special (H5Tconv_float.c:679-718).
+    // H5T__conv_float_find_special (H5Tconv_float.c:679-718), then the
+    // special values (:284-325).
     set(&mut d, dst.sign, 1, sign);
-    if get(s, src.mpos, src.msize) == 0 {
+    let infinity = if mantissa == 0 {
         if exponent == 0 {
-            return d;
+            return Some(d);
         }
-        if exponent_ones {
-            set(&mut d, dst.epos, dst.esize, u64::MAX);
-            return d;
+        exponent_ones
+    } else {
+        exponent_ones && src_none && get(s, src.mpos, src.msize - 1) == 0
+    };
+    if infinity {
+        set(&mut d, dst.epos, dst.esize, u64::MAX);
+        if dst_none {
+            set(&mut d, dst.mpos + dst.msize - 1, 1, 1);
         }
-    } else if exponent_ones {
+        return Some(d);
+    }
+    if exponent_ones {
         set(&mut d, dst.epos, dst.esize, u64::MAX);
         set(&mut d, dst.mpos, dst.msize, u64::MAX);
-        return d;
+        return Some(d);
     }
 
     let mut expo = exponent as i64;
@@ -171,19 +224,31 @@ pub(crate) fn convert(bits: u64, src: &FloatFields, dst: &FloatFields) -> u64 {
     let mut implied = 1u64;
     let mpos = src.mpos;
     let mut mrsh = 0u32;
-    let mut msize = src.msize;
-    if expo == 0 {
-        // The mantissa is not zero, or the value was.
-        let bitno = 63 - get(s, src.mpos, src.msize).leading_zeros();
-        if bitno > 0 {
-            msize = bitno;
-        } else {
-            msize = 1;
-            set(&mut s, src.mpos, 1, 0);
-        }
-        expo -= (src.ebias as i64 - 1) + i64::from(src.msize - bitno);
-    } else {
+    let mut msize = 0u32;
+    if expo == 0 || src_none {
+        // The leading 1 is stored: count the mantissa below it. A NONE
+        // mantissa may hold none, which libhdf5 takes as a bit number of -1.
+        let bitno = match mantissa.checked_ilog2() {
+            Some(0) => {
+                msize = 1;
+                set(&mut s, src.mpos, 1, 0);
+                0
+            }
+            Some(bitno) => {
+                msize = bitno;
+                i64::from(bitno)
+            }
+            None => -1,
+        };
+        expo -= (src.ebias as i64 - 1) + (i64::from(src.msize) - bitno);
+    } else if src.norm == FloatNormalization::Implied {
+        msize = src.msize;
         expo -= src.ebias as i64;
+    } else {
+        return None;
+    }
+    if dst_none {
+        mrsh += 1;
     }
     expo += dst.ebias as i64;
 
@@ -251,7 +316,7 @@ pub(crate) fn convert(bits: u64, src: &FloatFields, dst: &FloatFields) -> u64 {
         }
     }
     set(&mut d, dst.epos, dst.esize, expo as u64);
-    d
+    Some(d)
 }
 
 #[cfg(test)]
@@ -274,7 +339,8 @@ mod tests {
                 u64::from(v.to_bits()),
                 &FloatFields::BINARY32,
                 &FloatFields::BINARY64,
-            );
+            )
+            .unwrap();
             assert_eq!(f64::from_bits(got), f64::from(v), "{v}");
             assert_eq!(f64::from_bits(got).is_sign_negative(), v.is_sign_negative());
         }
@@ -290,13 +356,13 @@ mod tests {
             ),
         ] {
             let mut stored = vec![0; e.len()];
-            store_vax(bits, &mut stored);
+            store(bits, ByteOrder::Vax, &mut stored);
             assert_eq!(stored, e);
         }
-        assert_eq!(vax_bits(&[0x80, 0x40, 0, 0]), 0x4080_0000);
-        assert_eq!(vax_bits(&[0, 0, 0x80, 0x40]), 0x4080);
+        assert_eq!(load(&[0x80, 0x40, 0, 0], ByteOrder::Vax), 0x4080_0000);
+        assert_eq!(load(&[0, 0, 0x80, 0x40], ByteOrder::Vax), 0x4080);
         assert_eq!(
-            vax_bits(&[0x10, 0x40, 0, 0, 0, 0, 0x01, 0x02]),
+            load(&[0x10, 0x40, 0, 0, 0, 0, 0x01, 0x02], ByteOrder::Vax),
             0x4010_0000_0000_0201
         );
     }

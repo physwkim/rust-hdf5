@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rust_hdf5::swmr::SwmrFileWriter;
-use rust_hdf5::{ByteOrder, DatatypeMessage, FileLocking, FilterPipeline, H5File};
+use rust_hdf5::{BitPad, ByteOrder, DatatypeMessage, FileLocking, FilterPipeline, H5File};
 
 fn tmp(label: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -23,6 +23,8 @@ fn u12() -> DatatypeMessage {
         signed: false,
         bit_offset: 0,
         bit_precision: 12,
+        lsb_pad: BitPad::Zero,
+        msb_pad: BitPad::Zero,
     }
 }
 
@@ -129,6 +131,8 @@ fn fill_value_bytes_follow_the_declared_byte_order() {
         signed: false,
         bit_offset: 0,
         bit_precision: 12,
+        lsb_pad: BitPad::Zero,
+        msb_pad: BitPad::Zero,
     };
     {
         let mut w = SwmrFileWriter::create_with_locking(&path, FileLocking::Disabled).unwrap();

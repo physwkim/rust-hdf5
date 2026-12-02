@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 
 use rust_hdf5::format::messages::datatype::{CompoundMember, EnumMember};
-use rust_hdf5::{ByteOrder, DatatypeMessage, H5File};
+use rust_hdf5::{BitPad, ByteOrder, DatatypeMessage, H5File};
 
 fn path(tag: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
@@ -21,6 +21,8 @@ fn zero_precision_u32() -> DatatypeMessage {
         signed: false,
         bit_offset: 0,
         bit_precision: 0,
+        lsb_pad: BitPad::Zero,
+        msb_pad: BitPad::Zero,
     }
 }
 

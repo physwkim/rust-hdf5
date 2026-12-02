@@ -3792,7 +3792,7 @@ fn blosclz_decompress(input: &[u8], output: &mut [u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::format::messages::datatype::DatatypeMessage;
+    use crate::format::messages::datatype::{BitPad, DatatypeMessage};
     use crate::format::messages::fill_value::Fill;
 
     /// `pipeline` as a dataset of `dt` chunked as `chunk` stores it.
@@ -4913,6 +4913,8 @@ mod tests {
             signed: false,
             bit_offset: 0,
             bit_precision: 12,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         };
         assert!(FilterPipeline::nbit().filters[0].cd_values.is_empty());
         let pipeline = localized(FilterPipeline::nbit(), &dt, &[10, 10]);
@@ -4930,6 +4932,8 @@ mod tests {
             signed: false,
             bit_offset: 0,
             bit_precision: 16,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         };
         let cd = localized(FilterPipeline::nbit(), &full, &[100]).filters[0]
             .cd_values
@@ -4943,6 +4947,8 @@ mod tests {
             signed: false,
             bit_offset: 0,
             bit_precision: 12,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         };
         let cd = localized(FilterPipeline::nbit(), &be, &[100]).filters[0]
             .cd_values
@@ -4960,6 +4966,8 @@ mod tests {
             signed: false,
             bit_offset: 0,
             bit_precision: 12,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         };
         let pipeline = localized(FilterPipeline::nbit(), &dt, &[n as u64]);
         // Values within 12-bit range, stored little-endian as u16.
@@ -5006,6 +5014,8 @@ mod tests {
             signed: false,
             bit_offset: 0,
             bit_precision: 16,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         };
         let pipeline = localized(int(0), &be, &[8]);
         let f = &pipeline.filters[0];

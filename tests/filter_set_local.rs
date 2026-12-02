@@ -14,7 +14,7 @@ use rust_hdf5::format::messages::datatype::{
 use rust_hdf5::format::messages::filter::{
     reverse_filters_masked, Filter, FILTER_SZIP, FLAG_OPTIONAL,
 };
-use rust_hdf5::{FilterPipeline, H5File, LibverBound, ScaleType};
+use rust_hdf5::{BitPad, FilterPipeline, FloatNormalization, H5File, LibverBound, ScaleType};
 
 const FIXTURE: &str = "tests/fixtures/filter_set_local.h5";
 const PYTHONS: [&str; 2] = [
@@ -37,6 +37,8 @@ fn int(size: u32, order: ByteOrder, signed: bool, offset: u16, precision: u16) -
         signed,
         bit_offset: offset,
         bit_precision: precision,
+        lsb_pad: BitPad::Zero,
+        msb_pad: BitPad::Zero,
     }
 }
 
@@ -77,6 +79,10 @@ fn be(dt: DatatypeMessage) -> DatatypeMessage {
             mantissa_location,
             mantissa_size,
             exponent_bias,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
+            internal_pad: BitPad::Zero,
+            normalization: FloatNormalization::Implied,
         },
         other => panic!("no big-endian form of {other:?}"),
     }

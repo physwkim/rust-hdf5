@@ -147,7 +147,7 @@ fn string_dataset_writers_declare_their_character_set() {
 /// `u32` must give the stored values, not their byte-reversed images.
 #[test]
 fn big_endian_dataset_reads_as_values() {
-    use rust_hdf5::{ByteOrder, DatatypeMessage, H5File};
+    use rust_hdf5::{BitPad, ByteOrder, DatatypeMessage, H5File};
 
     let path = unique_tmp("big_endian");
     let values: [u32; 4] = [1, 0x0102_0304, 0xdead_beef, u32::MAX];
@@ -161,6 +161,8 @@ fn big_endian_dataset_reads_as_values() {
                 signed: false,
                 bit_offset: 0,
                 bit_precision: 32,
+                lsb_pad: BitPad::Zero,
+                msb_pad: BitPad::Zero,
             })
             .shape([values.len() as u64])
             .create("be")
