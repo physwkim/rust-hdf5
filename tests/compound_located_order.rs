@@ -6,7 +6,9 @@
 //! insertion order. The crate makes the objects of
 //! `fixtures/gen_compound_located_order.py` again and stores the same
 //! datatype messages; it reads both that fixture and its copy holding the
-//! types unsorted in the order libhdf5 1.14.6 and 2.0 report.
+//! types unsorted in the order libhdf5 1.14.6 and 2.0 report, and, opening
+//! that copy to change it, leaves each stored type as stored, as libhdf5,
+//! which never encodes a stored type again, leaves it.
 
 use rust_hdf5::format::messages::datatype::{CompoundMember, DatatypeMessage, ReferenceKind};
 use rust_hdf5::{H5File, LibverBound};
@@ -239,5 +241,89 @@ fn the_crate_reads_a_compound_in_the_order_libhdf5_reports() {
         if seen == 0 {
             assert!(ours.contains("vl a,c,v,b"), "{path}: {ours}");
         }
+    }
+}
+
+/// The changes [`a_reopened_compound_keeps_the_order_it_stores`] makes: an
+/// attribute on "vl", whose type is stored inline, on the root, beside the
+/// attribute "vl", and on "ds_ct", whose type is "ct_vl"; and a dataset of
+/// "ct_vl".
+const CHANGE: &str = r#"
+import sys, h5py, numpy as np
+with h5py.File(sys.argv[1], "r+") as f:
+    for at in [f["vl"], f, f["ds_ct"]]:
+        at.attrs["x"] = np.array([1], "<i8")
+    f.create_dataset("new_ct", shape=(2,), dtype=f["ct_vl"])
+"#;
+
+/// The datatype and attribute messages of each changed object, as hex.
+const CHANGED: &str = r#"
+import sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, "tests/fixtures")
+import h5py
+from layout_messages import messages
+buf = open(sys.argv[1], "rb").read()
+with h5py.File(sys.argv[1], "r") as f:
+    for name in ["vl", "ds_ct", "ct_vl", "new_ct", "."]:
+        for kind, body in messages(buf, h5py.h5o.get_info(f.id, name.encode()).addr):
+            if kind in (0x03, 0x0C):
+                print(name, kind, body.hex())
+"#;
+
+#[test]
+fn a_reopened_compound_keeps_the_order_it_stores() {
+    let copy = |who: &str| {
+        let path = Scratch(std::env::temp_dir().join(format!(
+            "rust_hdf5_compound_located_order_{who}_{}.h5",
+            std::process::id()
+        )));
+        std::fs::copy(UNSORTED, &path.0).unwrap();
+        path
+    };
+    let ours = copy("ours");
+    let file = H5File::open_rw(&ours.0).unwrap();
+    for name in ["vl", "ds_ct"] {
+        file.dataset(name)
+            .unwrap()
+            .new_attr::<i64>()
+            .shape([1u64])
+            .create("x")
+            .unwrap()
+            .write_array(&[1i64])
+            .unwrap();
+    }
+    file.root_group()
+        .set_attr_array_numeric("x", &[1i64])
+        .unwrap();
+    file.new_dataset::<u8>()
+        .committed_type("ct_vl")
+        .shape([2])
+        .create("new_ct")
+        .unwrap();
+    file.close().unwrap();
+    assert_eq!(
+        crate_reports(ours.0.to_str().unwrap(), true),
+        crate_reports(UNSORTED, true)
+    );
+
+    for py in PYTHONS {
+        if !std::path::Path::new(py).exists() {
+            eprintln!("skipping {py}: not present");
+            continue;
+        }
+        let theirs = copy("theirs");
+        let theirs = theirs.0.to_str().unwrap();
+        python(py, CHANGE, &[theirs]);
+        let changed = |path: &str| python(py, CHANGED, &[path]);
+        let stored = python(py, STORED, &[UNSORTED, "vl", "ct_vl"]);
+        for line in stored.lines() {
+            let (name, hex) = line.split_once(' ').unwrap();
+            assert!(
+                changed(theirs).contains(&format!("{name} 3 {hex}")),
+                "{py}: {line}"
+            );
+        }
+        assert_eq!(changed(ours.0.to_str().unwrap()), changed(theirs), "{py}");
     }
 }

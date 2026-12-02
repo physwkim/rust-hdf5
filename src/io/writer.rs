@@ -10889,6 +10889,8 @@ impl Hdf5Writer {
     /// name is resolved to a real parent group, refused if taken, and refused
     /// if it would cross a carried external link.
     pub fn commit_datatype(&self, name: &str, datatype: DatatypeMessage) -> IoResult<usize> {
+        // `H5T__commit` locates the type it stores (H5Tcommit.c:453 at eeba6ab8).
+        let datatype = datatype.into_located();
         let create = self.begin_create(name.trim_start_matches('/'), &datatype, None)?;
         let name = create.name.clone();
         let leaf = name
@@ -11864,7 +11866,7 @@ impl Hdf5Writer {
                 AttributeSet::Unread { why, .. } => {
                     match (change, held.and_then(AttributeEntry::readable)) {
                         (AttrChange::Write(_, datatype, dataspace), Some(held))
-                            if held.datatype == *datatype
+                            if *held.datatype.located() == *datatype
                                 && held.dataspace.class == dataspace.class
                                 && held.dataspace.dims == dataspace.dims =>
                         {
@@ -16439,9 +16441,11 @@ impl Hdf5Writer {
     fn insert_attribute(
         &self,
         target: AttrTarget<'_>,
-        attr: AttributeMessage,
+        mut attr: AttributeMessage,
         origin: AttrOrigin,
     ) -> IoResult<()> {
+        // `H5A__create` locates the type it stores (H5Aint.c:350 at eeba6ab8).
+        attr.datatype = attr.datatype.into_located();
         DataspaceMessage::check_rank(attr.dataspace.dims.len())?;
         attr.dataspace.check_known_class()?;
         attr.datatype

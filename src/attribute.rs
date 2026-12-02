@@ -364,7 +364,7 @@ impl H5Attribute {
         // big-endian or differently-classed attribute as `T` bit-for-bit
         // garbage; a converting read is `read_numeric_as`.
         let expected = T::hdf5_type();
-        if attr.datatype != *expected.located() {
+        if *attr.datatype.located() != *expected.located() {
             return Err(Hdf5Error::TypeMismatch(format!(
                 "attribute datatype '{}' is not the requested type's datatype '{}'; \
                  use read_numeric_as for a converting read or read_raw for the bytes",
@@ -521,9 +521,11 @@ impl H5Attribute {
     /// }
     /// ```
     pub fn datatype(&self) -> Result<DatatypeMessage> {
-        self.message().map(|a| a.datatype.clone()).ok_or_else(|| {
-            Hdf5Error::InvalidState("attribute has no read data (write-mode handle?)".into())
-        })
+        self.message()
+            .map(|a| a.datatype.located().into_owned())
+            .ok_or_else(|| {
+                Hdf5Error::InvalidState("attribute has no read data (write-mode handle?)".into())
+            })
     }
 
     /// The attribute's dimensions, as `H5Sget_simple_extent_dims` gives them

@@ -77,7 +77,7 @@ impl H5NamedDatatype {
     /// whose type this crate cannot decode — the object is still listed and
     /// still opens, because the name is in the file either way.
     pub fn datatype(&self) -> Result<DatatypeMessage> {
-        self.with_reader(|reader, name| Ok(reader.named_datatype(name)?.clone()))
+        self.with_reader(|reader, name| Ok(reader.named_datatype(name)?.located().into_owned()))
     }
 
     /// The names of the attributes attached to this committed datatype.

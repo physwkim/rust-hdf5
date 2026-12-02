@@ -2254,7 +2254,7 @@ impl H5Dataset {
     /// }
     /// ```
     pub fn datatype(&self) -> Result<DatatypeMessage> {
-        self.read_info(|info| info.datatype.clone())
+        self.read_info(|info| info.datatype.located().into_owned())
     }
 
     /// Return the chunk dimensions, if this is a chunked dataset.
