@@ -20,9 +20,7 @@
 //! store is read, by [`decode_attribute`].
 
 use crate::format::dense_attr::read_dense_attribute_records;
-use crate::format::fractal_heap::{
-    collect_managed_blocks, read_heap_object, FractalHeapHeader, HeapId,
-};
+use crate::format::fractal_heap::{collect_readable_blocks, FractalHeapHeader, HeapId};
 use crate::format::messages::attribute::{
     AttributeEntry, ATTR_FLAG_SPACE_SHARED, ATTR_FLAG_TYPE_SHARED,
 };
@@ -37,7 +35,7 @@ use crate::format::messages::{
 use crate::format::object_header::{decode_chunk_messages, ObjectHeader, ObjectHeaderMessage};
 use crate::format::sohm::{SharedLocation, SharedMessagePointer};
 use crate::format::{FormatError, UNDEF_ADDR};
-use crate::io::file_handle::FileHandle;
+use crate::io::file_handle::{FileHandle, LoadError};
 use crate::io::reader::{AttrForm, HandleBlockReader};
 use crate::io::{FileMeta, IoResult};
 
@@ -649,6 +647,25 @@ struct ResolvedAttributeFields {
     named_type: Option<u64>,
 }
 
+/// A shared message's heap read that failed, `torn` when a block of the heap
+/// failed its checksum, which [`FileHandle::load_metadata`] reads again.
+struct SharedLoad {
+    torn: bool,
+    error: FormatError,
+}
+
+impl From<FormatError> for SharedLoad {
+    fn from(error: FormatError) -> Self {
+        Self { torn: false, error }
+    }
+}
+
+impl LoadError for SharedLoad {
+    fn is_checksum_mismatch(&self) -> bool {
+        self.torn || self.error.is_checksum_mismatch()
+    }
+}
+
 /// Resolve one shared pointer of message type `msg_type` into the literal
 /// message body it names (`H5O__shared_read`).
 ///
@@ -686,18 +703,23 @@ fn resolve_shared_body(
                 ))
             })?;
             let handle: &FileHandle = handle;
-            handle.load_metadata(|| {
-                let mut br = HandleBlockReader { handle };
-                let fh_header = FractalHeapHeader::read(heap_addr, &meta.ctx, &mut br)?;
-                // The same heap-ID reader dense links and dense attributes use: a
-                // shared message can be managed, tiny or huge exactly as any other
-                // heap object can, and the ID says which.
-                let id = HeapId::parse(&ptr.heap_id, &fh_header, &meta.ctx)?;
-                let blocks = collect_managed_blocks(&fh_header, &meta.ctx, &mut br)?;
-                Ok(read_heap_object(
-                    &id, &fh_header, &meta.ctx, &blocks, &mut br,
-                )?)
-            })
+            handle
+                .load_metadata(|| {
+                    let mut br = HandleBlockReader { handle };
+                    let fh_header = FractalHeapHeader::read(heap_addr, &meta.ctx, &mut br)?;
+                    // The same heap-ID reader dense links and dense attributes use: a
+                    // shared message can be managed, tiny or huge exactly as any other
+                    // heap object can, and the ID says which.
+                    let id = HeapId::parse(&ptr.heap_id, &fh_header, &meta.ctx)?;
+                    let blocks = collect_readable_blocks(&fh_header, &meta.ctx, &mut br);
+                    blocks
+                        .object(&id, &fh_header, &meta.ctx, &mut br)
+                        .map_err(|error| SharedLoad {
+                            torn: blocks.checksum_mismatch(),
+                            error,
+                        })
+                })
+                .map_err(|e| e.error.into())
         }
         SharedLocation::Committed => {
             let pick = |msgs: &[ObjectHeaderMessage]| {
