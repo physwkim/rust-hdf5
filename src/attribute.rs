@@ -472,6 +472,44 @@ impl H5Attribute {
         })
     }
 
+    /// The attribute's dimensions, as `H5Sget_simple_extent_dims` gives them
+    /// for `H5Aget_space` (H5S.c:958-964 at eeba6ab8): empty for a scalar
+    /// attribute and for one with the NULL dataspace, which
+    /// [`is_null`](Self::is_null) tells apart.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a write-mode handle, which has no dataspace until
+    /// a value is written.
+    ///
+    /// ```no_run
+    /// # use rust_hdf5::H5File;
+    /// let file = H5File::open("data.h5").unwrap();
+    /// let attr = file.dataset("image").unwrap().attr("offsets").unwrap();
+    /// assert_eq!(attr.shape().unwrap(), [3]);
+    /// ```
+    pub fn shape(&self) -> Result<Vec<u64>> {
+        Ok(self.opened_message()?.dataspace.dims.clone())
+    }
+
+    /// Whether the attribute has the NULL dataspace (h5py's `Empty`): no
+    /// elements at all, distinct from a scalar attribute (one element) though
+    /// both have an empty [`shape`](Self::shape).
+    ///
+    /// # Errors
+    ///
+    /// Returns an error for a write-mode handle, as [`shape`](Self::shape)
+    /// does.
+    pub fn is_null(&self) -> Result<bool> {
+        Ok(self.opened_message()?.dataspace.is_null())
+    }
+
+    fn opened_message(&self) -> Result<&AttributeMessage> {
+        self.message().ok_or_else(|| {
+            Hdf5Error::InvalidState("attribute has no read data (write-mode handle?)".into())
+        })
+    }
+
     /// Read a reference attribute's elements, each resolved to the object it
     /// names — the attribute counterpart of
     /// [`H5Dataset::read_references`](crate::dataset::H5Dataset::read_references).
