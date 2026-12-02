@@ -1718,6 +1718,15 @@ impl DatatypeMessage {
         })
     }
 
+    /// [`Self::located`], taking the type.
+    pub(crate) fn into_located(self) -> Self {
+        if self.is_relocatable() {
+            self.located().into_owned()
+        } else {
+            self
+        }
+    }
+
     /// Whether a variable-length type, string or sequence, lies anywhere in
     /// the tree: `H5T_detect_class(type, H5T_VLEN, false)` (H5T.c:2927-2987
     /// at eeba6ab8).
@@ -1847,7 +1856,7 @@ impl DatatypeMessage {
             ));
         }
         let (decoded, _) = Self::decode(&self.encode_at(ctx, libver), ctx)?;
-        if decoded != *self {
+        if decoded != *self.located() {
             return Err(FormatError::InvalidData(format!(
                 "datatype {self} does not survive its encoding"
             )));
@@ -1858,9 +1867,13 @@ impl DatatypeMessage {
     /// Encode into a byte vector for a file whose low libver bound is
     /// `libver`, which decides the message version through
     /// [`Self::message_version`].
+    ///
+    /// The type is written as `H5T_set_loc` leaves it, which libhdf5 runs on
+    /// every type it stores: a dataset's (H5Dint.c:584 at eeba6ab8), an
+    /// attribute's (H5Aint.c:350) and a committed one (H5Tcommit.c:453).
     pub fn encode_at(&self, ctx: &FormatContext, libver: LibverBound) -> Vec<u8> {
         let mut buf = Vec::new();
-        self.encode_into(ctx, libver, &mut buf);
+        self.located().encode_into(ctx, libver, &mut buf);
         buf
     }
 
@@ -2117,6 +2130,10 @@ impl DatatypeMessage {
     /// This is a decode outside any object header, which libhdf5 runs with
     /// `H5O_DECODEIO_RFIC_UNUBNT` set (H5Odtype.c:1528-1530 at eeba6ab8); a
     /// message read out of a header is checked as that header decides.
+    ///
+    /// The type comes back as `H5T_set_loc` leaves it, which libhdf5 runs
+    /// when it opens a dataset's (H5Dint.c:1748), an attribute's
+    /// (H5Oattribute.c:501) and a committed type (H5Tcommit.c:1048).
     pub fn decode(buf: &[u8], _ctx: &FormatContext) -> FormatResult<(Self, usize)> {
         Self::decode_in(buf, || Ok::<_, FormatError>(true))
     }
@@ -2159,7 +2176,7 @@ impl DatatypeMessage {
             }
         }
         match node {
-            Node::Modelled(dt) => Ok((dt, consumed)),
+            Node::Modelled(dt) => Ok((dt.into_located(), consumed)),
             Node::Unmodelled(what) => Err(FormatError::UnsupportedFeature(what).into()),
         }
     }
@@ -4335,5 +4352,25 @@ mod tests {
             unreachable!()
         };
         assert_eq!(order(&members[1].datatype), ["b", "a"]);
+    }
+
+    /// Stored and read as libhdf5 stores and reports it: located.
+    #[test]
+    fn a_compound_holding_a_vlen_is_stored_and_decoded_located() {
+        let member = |name: &str, offset, datatype| CompoundMember {
+            name: name.into(),
+            offset,
+            datatype,
+        };
+        let v = || member("v", 8, DatatypeMessage::vlen_bytes());
+        let a = || member("a", 0, DatatypeMessage::i32_type());
+        let inserted = DatatypeMessage::compound(24, vec![v(), a()]);
+        let sorted = DatatypeMessage::compound(24, vec![a(), v()]);
+        let bytes = inserted.encode(&ctx());
+        assert_eq!(bytes, sorted.encode(&ctx()));
+        assert_eq!(DatatypeMessage::decode(&bytes, &ctx()).unwrap().0, sorted);
+        inserted
+            .check_writable(&ctx(), LibverBound::Earliest)
+            .unwrap();
     }
 }

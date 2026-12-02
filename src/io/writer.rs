@@ -7425,7 +7425,10 @@ impl Hdf5Writer {
     /// in-flight write that already cloned its own [`DatasetRef`] out.
     /// The [`CreateGuard`] proves the caller entered through
     /// [`Self::begin_create`] and still holds the gate.
-    pub(crate) fn push_dataset(&self, create: &CreateGuard<'_>, info: DatasetInfo) -> usize {
+    pub(crate) fn push_dataset(&self, create: &CreateGuard<'_>, mut info: DatasetInfo) -> usize {
+        // The type the dataset holds is the one `H5D__init_type` located
+        // (H5Dint.c:584 at eeba6ab8), as its datatype message stores it.
+        info.datatype = info.datatype.into_located();
         let name = info.name.clone();
         let seq = info.creation_seq;
         let idx = {

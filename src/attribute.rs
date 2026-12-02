@@ -362,7 +362,7 @@ impl H5Attribute {
         // big-endian or differently-classed attribute as `T` bit-for-bit
         // garbage; a converting read is `read_numeric_as`.
         let expected = T::hdf5_type();
-        if attr.datatype != expected {
+        if attr.datatype != *expected.located() {
             return Err(Hdf5Error::TypeMismatch(format!(
                 "attribute datatype '{}' is not the requested type's datatype '{}'; \
                  use read_numeric_as for a converting read or read_raw for the bytes",
