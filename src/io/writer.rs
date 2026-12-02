@@ -801,15 +801,6 @@ impl ExternalStorage {
                 .collect(),
         }
     }
-
-    /// Bytes the slots reserve in total (`H5O_efl_total_size`), saturating
-    /// rather than wrapping so an overflowing list reads as "as large as it
-    /// gets" and passes any size check instead of failing one.
-    fn total_size(&self) -> u64 {
-        self.files
-            .iter()
-            .fold(0u64, |acc, f| acc.saturating_add(f.size))
-    }
 }
 
 /// A dataset whose elements are read out of other datasets — the virtual
@@ -3507,8 +3498,8 @@ impl<'a> ReopenWalk<'a> {
                 // libhdf5 refuses a layout that disagrees with its sibling
                 // dataspace and datatype as the dataset opens
                 // (`H5O__layout_decode` for the chunk rank, `H5D__compact_init`
-                // for the compact size, `H5D__contig_check` for the contiguous
-                // extent); modelled anyway, the disagreement would be read at
+                // for the compact size, `H5D__contig_check` or `H5D__efl_init`
+                // for the storage the extent fills); modelled anyway, the disagreement would be read at
                 // the wrong rank or past the stored bytes, so the dataset keeps
                 // its bytes, exactly as unreadable as the file already had it.
                 if let Err(e) = layout.check_against_dataset(&dataspace, &datatype, ctx) {
@@ -3517,15 +3508,14 @@ impl<'a> ReopenWalk<'a> {
                         format!("its layout doesn't fit its dataspace and datatype: {e}"),
                     ));
                 }
-                if external.is_none() {
-                    let eoa = handle.end_of_allocation()?;
-                    if let Err(e) = layout.check_within_allocation(&dataspace, &datatype, ctx, eoa)
-                    {
-                        return Ok(ObjectPlan::preserve(
-                            kind,
-                            format!("its storage doesn't fit the file: {e}"),
-                        ));
-                    }
+                let eoa = handle.end_of_allocation()?;
+                let efl = external.as_ref().map(ExternalStorage::message);
+                if let Err(e) = layout.check_storage(&dataspace, &datatype, ctx, efl.as_ref(), eoa)
+                {
+                    return Ok(ObjectPlan::preserve(
+                        kind,
+                        format!("its storage doesn't hold its extent: {e}"),
+                    ));
                 }
                 let carried = match carried_messages(
                     &header,
@@ -12543,7 +12533,9 @@ impl Hdf5Writer {
                 )));
             }
         }
-        let reserved = external.total_size();
+        let reserved = external.message().total_size().map_err(|e| {
+            crate::io::IoError::InvalidState(format!("external dataset '{name}': {e}"))
+        })?;
         if max_dims.contains(&u64::MAX) {
             if reserved != UNLIMITED {
                 return Err(crate::io::IoError::InvalidState(format!(

@@ -4599,25 +4599,23 @@ impl Hdf5Reader {
 
         // libhdf5 checks a layout against its sibling dataspace and datatype
         // as the dataset opens (`H5O__layout_decode` for the chunk rank,
-        // `H5D__compact_init` for the compact size, `H5D__contig_check` for
-        // the contiguous extent); the three decode side by side here, so this
-        // is where those checks land.
+        // `H5D__compact_init` for the compact size, `H5D__contig_check` or
+        // `H5D__efl_init` for the storage the extent fills); the messages
+        // decode side by side here, so this is where those checks land.
         if let (Some(ds), Some(dt), Some(dl)) = (&dataspace, &datatype, &layout) {
             if let Err(e) = dl.check_against_dataset(ds, dt, ctx) {
                 block(format!(
                     "its layout doesn't fit its dataspace and datatype: {e}"
                 ));
             }
-            if external_file_list.is_none() {
-                let fits = match handle.end_of_allocation() {
-                    Ok(eoa) => dl
-                        .check_within_allocation(ds, dt, ctx, eoa)
-                        .map_err(|e| e.to_string()),
-                    Err(e) => Err(e.to_string()),
-                };
-                if let Err(e) = fits {
-                    block(format!("its storage doesn't fit the file: {e}"));
-                }
+            let fits = match handle.end_of_allocation() {
+                Ok(eoa) => dl
+                    .check_storage(ds, dt, ctx, external_file_list.as_ref(), eoa)
+                    .map_err(|e| e.to_string()),
+                Err(e) => Err(e.to_string()),
+            };
+            if let Err(e) = fits {
+                block(format!("its storage doesn't hold its extent: {e}"));
             }
         }
 

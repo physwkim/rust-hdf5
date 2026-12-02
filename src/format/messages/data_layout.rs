@@ -62,6 +62,7 @@
 
 use crate::format::bytes::{read_le_addr as read_addr, read_le_uint as read_size};
 use crate::format::messages::dataspace::MAX_RANK;
+use crate::format::messages::external_file_list::{ExternalFileListMessage, UNLIMITED};
 use crate::format::{FormatContext, FormatError, FormatResult, UNDEF_ADDR};
 
 /// Oldest layout message version libhdf5 accepts (`H5O_LAYOUT_VERSION_1`).
@@ -363,17 +364,31 @@ impl DataLayoutMessage {
         }
     }
 
-    /// Refuse contiguous storage that wraps the address space or ends past
-    /// `eoa`, the file's relative end of allocation, as `H5D__contig_check`
-    /// does (H5Dcontig.c:396-411). An external file list replaces the check
-    /// (H5Dlayout.c:455-468), so the caller makes it only without one.
-    pub(crate) fn check_within_allocation(
+    /// Refuse storage that cannot hold the extent, as the layout `init`
+    /// libhdf5 picks as the dataset opens does. With an external file list
+    /// that is `H5D__efl_init` whatever the layout class (H5Dlayout.c:455-468),
+    /// bounding the extent by the list's total (H5Defl.c:198-215); without
+    /// one, `H5D__contig_check` refuses contiguous storage that wraps the
+    /// address space or ends past `eoa`, the file's relative end of
+    /// allocation (H5Dcontig.c:396-411).
+    pub(crate) fn check_storage(
         &self,
         dataspace: &crate::format::messages::dataspace::DataspaceMessage,
         datatype: &crate::format::messages::datatype::DatatypeMessage,
         ctx: &FormatContext,
+        external: Option<&ExternalFileListMessage>,
         eoa: u64,
     ) -> FormatResult<()> {
+        if let Some(efl) = external {
+            let size = storage_size(dataspace, datatype, ctx)?;
+            let total = efl.total_size()?;
+            if total != UNLIMITED && size > total {
+                return Err(FormatError::InvalidData(
+                    "dataspace size exceeds external storage size".into(),
+                ));
+            }
+            return Ok(());
+        }
         let Self::Contiguous { address, .. } = self else {
             return Ok(());
         };
@@ -1929,36 +1944,22 @@ mod tests {
         let i32_t = DatatypeMessage::i32_type();
         let d = DataspaceMessage::simple(&[100]);
         let at = DataLayoutMessage::contiguous(0x800, 400);
+        let check = |l: &DataLayoutMessage, d: &DataspaceMessage, eoa| {
+            l.check_storage(d, &i32_t, &ctx, None, eoa)
+        };
         let refused = |r: FormatResult<()>| matches!(r, Err(FormatError::InvalidData(ref s)) if s == "invalid dataset size, likely file corruption");
-        assert!(at
-            .check_within_allocation(&d, &i32_t, &ctx, 0x800 + 400)
-            .is_ok());
-        assert!(refused(at.check_within_allocation(
-            &d,
-            &i32_t,
-            &ctx,
-            0x800 + 399
-        )));
-        assert!(refused(at.check_within_allocation(
+        assert!(check(&at, &d, 0x800 + 400).is_ok());
+        assert!(refused(check(&at, &d, 0x800 + 399)));
+        assert!(refused(check(
+            &at,
             &DataspaceMessage::simple(&[0]),
-            &i32_t,
-            &ctx,
             u64::MAX
         )));
         let wraps = DataLayoutMessage::contiguous(u64::MAX - 0xff, 400);
-        assert!(refused(wraps.check_within_allocation(
-            &d,
-            &i32_t,
-            &ctx,
-            u64::MAX
-        )));
+        assert!(refused(check(&wraps, &d, u64::MAX)));
         let unallocated = DataLayoutMessage::contiguous_unallocated(400);
-        assert!(unallocated
-            .check_within_allocation(&d, &i32_t, &ctx, 0)
-            .is_ok());
-        assert!(DataLayoutMessage::compact(vec![0u8; 400])
-            .check_within_allocation(&d, &i32_t, &ctx, 0)
-            .is_ok());
+        assert!(check(&unallocated, &d, 0).is_ok());
+        assert!(check(&DataLayoutMessage::compact(vec![0u8; 400]), &d, 0).is_ok());
 
         let huge = DataspaceMessage::simple(&[u64::MAX / 2]);
         let err = unallocated
@@ -1968,5 +1969,34 @@ mod tests {
             matches!(err, FormatError::InvalidData(ref s) if s == "size of dataset's storage overflowed"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn external_storage_holds_the_extent() {
+        use crate::format::messages::dataspace::DataspaceMessage;
+        use crate::format::messages::datatype::DatatypeMessage;
+        use crate::format::messages::external_file_list::ExternalFileSlot;
+        let ctx = FormatContext::default_v3();
+        let i32_t = DatatypeMessage::i32_type();
+        let d = DataspaceMessage::simple(&[100]);
+        let list = |size| ExternalFileListMessage {
+            heap_addr: 0,
+            slots: vec![ExternalFileSlot {
+                name_offset: 8,
+                offset: 0,
+                size,
+            }],
+        };
+        let check =
+            |l: &DataLayoutMessage, size| l.check_storage(&d, &i32_t, &ctx, Some(&list(size)), 0);
+        let unallocated = DataLayoutMessage::contiguous_unallocated(400);
+        assert!(check(&unallocated, 400).is_ok());
+        assert!(check(&unallocated, UNLIMITED).is_ok());
+        for layout in [unallocated, DataLayoutMessage::compact(vec![0u8; 400])] {
+            assert!(matches!(
+                check(&layout, 399),
+                Err(FormatError::InvalidData(ref s)) if s == "dataspace size exceeds external storage size"
+            ));
+        }
     }
 }
