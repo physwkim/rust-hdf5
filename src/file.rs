@@ -371,6 +371,26 @@ pub(crate) fn land_parent(at: &SharedInner, path: &str) -> Result<Landing> {
     })
 }
 
+/// `H5Ldelete` of `name` from the group at `base` in `at`, which every link
+/// delete goes through. An empty name is refused before any lookup, as
+/// `H5VL_setup_name_args` refuses it (H5VLint.c:2753 at eeba6ab8).
+pub(crate) fn delete_link(at: &SharedInner, base: &str, name: &str) -> Result<()> {
+    if name.is_empty() {
+        return Err(Hdf5Error::InvalidState(
+            "a link to delete needs a name".into(),
+        ));
+    }
+    let (cell, path) = route_parent(at, &crate::path::join(base, name))?;
+    let inner = borrow_inner(&cell)?;
+    match &*inner {
+        H5FileInner::Writer(writer) => {
+            writer.delete_link(&path)?;
+            Ok(())
+        }
+        _ => Err(Hdf5Error::InvalidState("cannot delete in read mode".into())),
+    }
+}
+
 fn writer_dataset(
     cell: &SharedInner,
     writer: &Hdf5Writer,
@@ -1354,15 +1374,7 @@ impl H5File {
     /// being followed. A committed datatype stays in the file while a
     /// dataset shares it.
     pub fn delete_link(&self, name: &str) -> Result<()> {
-        let (cell, path) = route_parent(&self.inner, name)?;
-        let inner = borrow_inner(&cell)?;
-        match &*inner {
-            H5FileInner::Writer(writer) => {
-                writer.delete_link(&path)?;
-                Ok(())
-            }
-            _ => Err(Hdf5Error::InvalidState("cannot delete in read mode".into())),
-        }
+        delete_link(&self.inner, "/", name)
     }
 
     /// Open an existing dataset by name. In write mode the handle both reads

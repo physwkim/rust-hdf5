@@ -207,6 +207,15 @@ impl H5Group {
         )
     }
 
+    /// Delete the link `name`, whatever it is, as `H5Ldelete` deletes it from
+    /// a group: [`H5File::delete_link`](crate::H5File::delete_link) with
+    /// `name` taken from this group, or from the root of the file this group
+    /// is in when it starts with `/`. The group reached by a path through a
+    /// soft or external link is the one the link leads to.
+    pub fn delete_link(&self, name: &str) -> Result<()> {
+        crate::file::delete_link(&self.file_inner, &self.path, name)
+    }
+
     /// Commit a datatype in this group under `name` — `H5Tcommit2`, h5py's
     /// `group["name"] = dtype`.
     ///
