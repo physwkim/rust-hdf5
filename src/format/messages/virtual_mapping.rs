@@ -105,6 +105,14 @@ impl VirtualMapping {
                 .collect(),
         )
     }
+
+    /// Whether an extent of `dims` holds this mapping's bounded dimensions,
+    /// the test `H5D_virtual_check_min_dims` makes (H5Dvirtual.c:391-421 at
+    /// eeba6ab8).
+    pub(crate) fn fits(&self, dims: &[u64]) -> bool {
+        self.min_dims()
+            .is_none_or(|min| dims.iter().zip(&min).all(|(d, min)| d >= min))
+    }
 }
 
 /// A source name split around its `printf`-style block substitutions —

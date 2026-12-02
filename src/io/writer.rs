@@ -1090,16 +1090,15 @@ fn check_virtual_mapping(
         );
     }
 
-    if let Some(min_dims) = m.min_dims() {
-        if space.dims.iter().zip(&min_dims).any(|(d, min)| d < min) {
-            return refuse(
-                "virtual dataset dimensions not large enough to contain all limited \
-                 dimensions in all selections",
-            );
-        }
+    if !m.fits(&space.dims) {
+        return refuse(VIRTUAL_MIN_DIMS);
     }
     Ok(())
 }
+
+const VIRTUAL_MIN_DIMS: &str =
+    "virtual dataset dimensions not large enough to contain all limited dimensions in all \
+     selections";
 
 /// `H5S_GET_SELECT_NPOINTS` of `sel` in a dataspace of `extent_npoints`
 /// elements: [`UNLIMITED`](crate::format::selection::UNLIMITED) for an
@@ -22066,7 +22065,9 @@ impl Hdf5Writer {
         }
         let old_dims = std::mem::replace(&mut m.dataspace.dims, new_dims.to_vec());
         self.dirty_header(m.obj_header_addr);
-        let early = m.alloc_time == Some(ALLOC_TIME_EARLY);
+        // `H5D__alloc_storage` allocates nothing for an external or virtual
+        // dataset (H5Dint.c:2326, :2399 at eeba6ab8).
+        let early = m.alloc_time == Some(ALLOC_TIME_EARLY) && m.is_chunked();
         drop(m);
         self.restore_flipped_edge_chunks(index, &old_dims)?;
         if early {
@@ -22241,9 +22242,11 @@ impl Hdf5Writer {
         }
     }
 
-    /// Set the logical extent of a chunked dataset, growing **or shrinking**
-    /// any dimension (unlike [`extend_dataset`](Self::extend_dataset), which
-    /// only grows).
+    /// Set the logical extent of a chunked, external or virtual dataset,
+    /// growing **or shrinking** any dimension (unlike
+    /// [`extend_dataset`](Self::extend_dataset), which only grows). A virtual
+    /// dataset keeps at least the extent its mappings' bounded dimensions
+    /// reach.
     ///
     /// A shrink prunes the stored chunks the way libhdf5's
     /// `H5D__chunk_prune_by_extent` (H5Dchunk.c) does: a chunk entirely
@@ -22256,11 +22259,17 @@ impl Hdf5Writer {
     pub fn set_dataset_extent(&self, index: usize, new_dims: &[u64]) -> IoResult<()> {
         let ds = self.ds(index);
         let _op = ds.write_op();
-        let old_dims = {
+        let (old_dims, chunked) = {
             let m = ds.lock();
-            if !m.is_chunked() {
+            // `H5D__set_extent` (H5Dint.c:3077-3080 at eeba6ab8).
+            if m.compact.is_some() {
                 return Err(crate::io::IoError::InvalidState(
-                    "can only set the extent of chunked datasets".into(),
+                    "dataset has compact storage".into(),
+                ));
+            }
+            if !m.is_chunked() && m.external.is_none() && m.virtual_storage.is_none() {
+                return Err(crate::io::IoError::InvalidState(
+                    "dataset has contiguous storage".into(),
                 ));
             }
             if new_dims.len() != m.dataspace.dims.len() {
@@ -22295,14 +22304,19 @@ impl Hdf5Writer {
                 }
             }
             check_scaled_extent(m.chunk_dims(), new_dims)?;
-            m.dataspace.dims.clone()
+            if let Some(v) = &m.virtual_storage {
+                if !v.mappings.iter().all(|vm| vm.fits(new_dims)) {
+                    return Err(crate::io::IoError::InvalidState(VIRTUAL_MIN_DIMS.into()));
+                }
+            }
+            (m.dataspace.dims.clone(), m.is_chunked())
         };
         self.flush_append_buffer_for_extent(index, new_dims)?;
         // A shrink strands chunks; prune them (and refill the straddlers)
         // *before* the dims update — chunk addressing uses the
         // maximum-extent grid, which the update does not change, and the
         // helpers re-lock the slot themselves.
-        if new_dims.iter().zip(&old_dims).any(|(&n, &o)| n < o) {
+        if chunked && new_dims.iter().zip(&old_dims).any(|(&n, &o)| n < o) {
             self.prune_chunks_beyond(index, new_dims)?;
         }
         self.move_extent(index, new_dims)

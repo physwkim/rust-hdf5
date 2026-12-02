@@ -3710,8 +3710,11 @@ impl H5Dataset {
         }
     }
 
-    /// Set the logical extent of a chunked dataset, growing **or
-    /// shrinking** any dimension.
+    /// Set the logical extent of a chunked, external or virtual dataset,
+    /// growing **or shrinking** any dimension; compact and contiguous
+    /// storage are refused, as libhdf5 refuses them. A virtual dataset
+    /// cannot shrink below the extent its mappings' bounded dimensions
+    /// reach.
     ///
     /// Unlike [`extend`](Self::extend), which only grows, this can reduce a
     /// dimension — for example to correct an over-extended frame count
