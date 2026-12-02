@@ -406,7 +406,7 @@ fn an_external_slot_offset_that_wraps_is_refused() {
 
 /// An external file list slot whose name is the heap's empty string at
 /// offset 0 names no file, and `H5O__efl_decode` refuses it as the dataset
-/// opens ("invalid external file name", H5Oefl.c:153-154) instead of letting
+/// opens ("invalid external file name", H5Oefl.c:157-158) instead of letting
 /// a read look for a file called "".
 #[test]
 fn an_external_slot_with_an_empty_name_is_refused() {

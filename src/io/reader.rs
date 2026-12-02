@@ -5324,7 +5324,7 @@ impl Hdf5Reader {
     /// EFL message points at (H5Oefl.c decodes only the byte offset; the
     /// string itself lives in a separate on-disk local heap, exactly like a
     /// v0/v1 group's link names — see [`local_heap_get_bytes`]). An empty
-    /// name is refused, as `H5O__efl_decode` refuses it (H5Oefl.c:153-154).
+    /// name is refused, as `H5O__efl_decode` refuses it (H5Oefl.c:157-158).
     pub(crate) fn resolve_external_file_slots(
         handle: &FileHandle,
         ctx: &FormatContext,
