@@ -19,6 +19,7 @@
 use std::marker::PhantomData;
 
 use crate::format::messages::attribute::AttributeMessage;
+use crate::format::messages::dataspace::DataspaceMessage;
 use crate::format::messages::datatype::DatatypeMessage;
 use crate::format::reference::Reference;
 
@@ -55,14 +56,19 @@ pub struct H5Attribute {
     file_inner: SharedInner,
     owner: Owner,
     name: String,
-    /// The attribute's dimensions (empty = scalar or NULL): given to
-    /// [`AttrBuilder::shape`] or read from the attribute, and kept, as
-    /// `H5A_get_space` copies the dataspace the attribute was created with
-    /// (H5Aint.c:1013 at eeba6ab8). The array writers write them.
-    dims: Vec<u64>,
-    /// A handle opened on an existing attribute: its decoded message and the
-    /// path of the object it was opened on.
-    read_attr: Option<Opened>,
+    handle: Handle,
+}
+
+/// What a handle stands for. Each has the dataspace `H5A_get_space` copies
+/// (H5Aint.c:1013 at eeba6ab8), which every write writes into.
+enum Handle {
+    /// An attribute opened on an object: its decoded message and the path of
+    /// the object.
+    Opened(Opened),
+    /// The dataspace an [`AttrBuilder`] gave: the file holds the attribute
+    /// once a write creates it, of this dataspace and the value's type,
+    /// replacing one of its name.
+    Created(DataspaceMessage),
 }
 
 struct Opened {
@@ -95,8 +101,7 @@ impl H5Attribute {
             file_inner,
             owner: Owner::Unmodelled(object.clone()),
             name: attr_msg.name.clone(),
-            dims: attr_msg.dataspace.dims.clone(),
-            read_attr: Some(Opened {
+            handle: Handle::Opened(Opened {
                 object,
                 message: attr_msg,
             }),
@@ -140,7 +145,53 @@ impl H5Attribute {
     }
 
     fn message(&self) -> Option<&AttributeMessage> {
-        self.read_attr.as_ref().map(|o| &o.message)
+        self.opened().ok().map(|o| &o.message)
+    }
+
+    fn opened(&self) -> Result<&Opened> {
+        match &self.handle {
+            Handle::Opened(opened) => Ok(opened),
+            Handle::Created(_) => Err(Hdf5Error::InvalidState(
+                "attribute has no read data (write-mode handle?)".into(),
+            )),
+        }
+    }
+
+    fn dataspace(&self) -> &DataspaceMessage {
+        match &self.handle {
+            Handle::Opened(opened) => &opened.message.dataspace,
+            Handle::Created(space) => space,
+        }
+    }
+
+    /// The values a write gives the attribute: one per element of its
+    /// dataspace, as `H5Awrite` takes them (H5Aint.c:853-858 at eeba6ab8).
+    /// One of no elements, as the NULL dataspace has, takes none of what it
+    /// is given: an opened attribute keeps what it has (`None`), and a
+    /// created one is made holding nothing.
+    fn values<'v, V>(&self, given: &'v [V], what: &str) -> Result<Option<&'v [V]>> {
+        let space = self.dataspace();
+        let n = space.element_count().ok_or_else(|| {
+            Hdf5Error::InvalidState(format!(
+                "attribute '{}' shape {:?} has more elements than u64",
+                self.name, space.dims
+            ))
+        })?;
+        if n == 0 {
+            return Ok(match self.handle {
+                Handle::Opened(_) => None,
+                Handle::Created(_) => Some(&given[..0]),
+            });
+        }
+        if n != given.len() as u64 {
+            return Err(Hdf5Error::InvalidState(format!(
+                "attribute '{}' shape {:?} needs {n} {what}, got {}",
+                self.name,
+                space.dims,
+                given.len()
+            )));
+        }
+        Ok(Some(given))
     }
 
     /// Return the attribute name.
@@ -174,17 +225,7 @@ impl H5Attribute {
     /// attribute — the string is stored in a global heap and h5py reads it
     /// back as a Python `str` (matching the `VarLenUnicode` type name).
     pub fn write_scalar(&self, value: &VarLenUnicode) -> Result<()> {
-        let inner = borrow_inner(&self.file_inner)?;
-        match &*inner {
-            H5FileInner::Writer(writer) => {
-                writer.set_vlen_string_attribute(self.target(writer)?, &self.name, &value.0)?;
-                Ok(())
-            }
-            H5FileInner::Reader(_) => Err(Hdf5Error::InvalidState(
-                "cannot write attributes in read mode".into(),
-            )),
-            H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".into())),
-        }
+        self.write_string_array(&[&value.0])
     }
 
     /// Write a string value to the attribute (convenience method).
@@ -194,25 +235,16 @@ impl H5Attribute {
 
     /// Write a variable-length UTF-8 string **array** attribute.
     ///
-    /// The attribute is given its shape via [`AttrBuilder::shape`] (any rank;
-    /// empty = scalar) and `values` must hold exactly the product of those
-    /// dimensions, supplied in row-major order. Every element is stored in one
-    /// shared global heap collection; h5py reads the attribute back as a numpy
-    /// array of Python `str` with that shape. The string-array counterpart of
+    /// `values` holds one element per element of the attribute's dataspace
+    /// ([`AttrBuilder::shape`] or the attribute's own), supplied in row-major
+    /// order. Every element is stored in one shared global heap collection;
+    /// h5py reads the attribute back as a numpy array of Python `str` with
+    /// that shape. The string-array counterpart of
     /// [`write_string`](Self::write_string) / [`write_array`](Self::write_array).
     pub fn write_string_array(&self, values: &[&str]) -> Result<()> {
-        // Product of an empty shape is 1 (a scalar holds one element).
-        let expected = crate::dataset::element_count(&self.dims, "shape")?;
-        if values.len() != expected {
-            return Err(Hdf5Error::InvalidState(format!(
-                "attribute '{}' shape {:?} needs {} elements, got {}",
-                self.name,
-                self.dims,
-                expected,
-                values.len()
-            )));
-        }
-        let dims_u64: Vec<u64> = self.dims.to_vec();
+        let Some(values) = self.values(values, "elements")? else {
+            return Ok(());
+        };
         let mut inner = borrow_inner_mut(&self.file_inner)?;
         match &mut *inner {
             H5FileInner::Writer(writer) => {
@@ -220,7 +252,7 @@ impl H5Attribute {
                     self.target(writer)?,
                     &self.name,
                     values,
-                    &dims_u64,
+                    &self.dataspace().dims,
                 )?;
                 Ok(())
             }
@@ -234,9 +266,9 @@ impl H5Attribute {
     /// Write an object-reference attribute — h5py's
     /// `ds.attrs['source'] = f['/data'].ref`.
     ///
-    /// The attribute is given its shape via [`AttrBuilder::shape`] (empty =
-    /// the scalar shape a single reference takes) and `paths` must hold
-    /// exactly the product of those dimensions, in row-major order. Each path
+    /// `paths` holds one path per element of the attribute's dataspace
+    /// ([`AttrBuilder::shape`] or the attribute's own), in row-major order.
+    /// Each path
     /// names a dataset or a group (`/` is the root group) and must already
     /// exist; what reaches the file is the target's object header address,
     /// which is assigned when the file is finalized.
@@ -249,18 +281,9 @@ impl H5Attribute {
     /// attr.write_object_references(&["/data"]).unwrap();
     /// ```
     pub fn write_object_references(&self, paths: &[&str]) -> Result<()> {
-        // Product of an empty shape is 1 (a scalar holds one element).
-        let expected = crate::dataset::element_count(&self.dims, "shape")?;
-        if paths.len() != expected {
-            return Err(Hdf5Error::InvalidState(format!(
-                "attribute '{}' shape {:?} needs {} references, got {}",
-                self.name,
-                self.dims,
-                expected,
-                paths.len()
-            )));
-        }
-        let dims_u64: Vec<u64> = self.dims.to_vec();
+        let Some(paths) = self.values(paths, "references")? else {
+            return Ok(());
+        };
         let inner = borrow_inner(&self.file_inner)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
@@ -268,7 +291,7 @@ impl H5Attribute {
                     self.target(writer)?,
                     &self.name,
                     paths,
-                    &dims_u64,
+                    &self.dataspace().dims,
                 )?;
                 Ok(())
             }
@@ -290,31 +313,16 @@ impl H5Attribute {
     /// attr.write_numeric(&3.14f64).unwrap();
     /// ```
     pub fn write_numeric<T: crate::types::H5Type>(&self, value: &T) -> Result<()> {
-        let es = T::element_size();
-        let raw = unsafe { std::slice::from_raw_parts(value as *const T as *const u8, es) };
-        let attr_msg = AttributeMessage::scalar_numeric(&self.name, T::hdf5_type(), raw.to_vec());
-
-        let inner = borrow_inner(&self.file_inner)?;
-        match &*inner {
-            H5FileInner::Writer(writer) => {
-                writer.set_attribute(self.target(writer)?, attr_msg)?;
-                Ok(())
-            }
-            H5FileInner::Reader(_) => Err(Hdf5Error::InvalidState(
-                "cannot write attributes in read mode".into(),
-            )),
-            H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".into())),
-        }
+        self.write_array(std::slice::from_ref(value))
     }
 
     /// Write a numeric array attribute.
     ///
-    /// The number of `values` must equal the product of the dimensions set
-    /// via [`AttrBuilder::shape`]; if no shape was set the attribute is a
-    /// scalar and exactly one value is required. The on-disk datatype is
-    /// `T::hdf5_type()` and the dataspace is the simple dataspace described by
-    /// the shape — matching the 1-D `int32` array attributes AreaDetector
-    /// writes (e.g. `NDArrayDimOffset`, `Binning`, `Reverse`).
+    /// `values` holds one value per element of the attribute's dataspace
+    /// ([`AttrBuilder::shape`] or the attribute's own; a scalar takes one).
+    /// The on-disk datatype is `T::hdf5_type()` — matching the 1-D `int32`
+    /// array attributes AreaDetector writes (e.g. `NDArrayDimOffset`,
+    /// `Binning`, `Reverse`).
     ///
     /// ```no_run
     /// # use rust_hdf5::H5File;
@@ -325,27 +333,22 @@ impl H5Attribute {
     /// attr.write_array(&[0i32, 4, 8]).unwrap();
     /// ```
     pub fn write_array<T: crate::types::H5Type>(&self, values: &[T]) -> Result<()> {
-        // Product of an empty shape is 1 (a scalar holds one element).
-        let expected = crate::dataset::element_count(&self.dims, "shape")?;
-        if values.len() != expected {
-            return Err(Hdf5Error::InvalidState(format!(
-                "attribute '{}' shape {:?} needs {} elements, got {}",
-                self.name,
-                self.dims,
-                expected,
-                values.len()
-            )));
-        }
-
+        let Some(values) = self.values(values, "elements")? else {
+            return Ok(());
+        };
         let es = T::element_size();
         // Safety: `T: H5Type` is a `Copy` numeric primitive with a defined
         // byte representation; `element_size()` matches `size_of::<T>()`. The
         // slice borrows `values` only for this call.
         let raw =
             unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, values.len() * es) };
-        let dims_u64: Vec<u64> = self.dims.to_vec();
-        let attr_msg =
-            AttributeMessage::array_numeric(&self.name, T::hdf5_type(), &dims_u64, raw.to_vec());
+        let attr_msg = AttributeMessage {
+            name: self.name.clone(),
+            cset: 0,
+            datatype: T::hdf5_type(),
+            dataspace: self.dataspace().clone(),
+            data: raw.to_vec(),
+        };
 
         let inner = borrow_inner(&self.file_inner)?;
         match &*inner {
@@ -435,9 +438,7 @@ impl H5Attribute {
     /// the global heap. An array attribute is read by
     /// [`read_strings`](Self::read_strings).
     pub fn read_string(&self) -> Result<String> {
-        let opened = self.read_attr.as_ref().ok_or_else(|| {
-            Hdf5Error::InvalidState("attribute has no read data (write-mode handle?)".into())
-        })?;
+        let opened = self.opened()?;
         let inner = borrow_inner(&self.file_inner)?;
         match &*inner {
             H5FileInner::Reader(reader) => Ok(reader
@@ -484,9 +485,7 @@ impl H5Attribute {
     }
 
     fn read_strings_inner(&self, lossy: bool) -> Result<Vec<String>> {
-        let opened = self.read_attr.as_ref().ok_or_else(|| {
-            Hdf5Error::InvalidState("attribute has no read data (write-mode handle?)".into())
-        })?;
+        let opened = self.opened()?;
         crate::dataset::decode_strings(
             &opened.message.datatype,
             lossy,
@@ -558,7 +557,7 @@ impl H5Attribute {
     /// assert_eq!(attr.shape().unwrap(), [3]);
     /// ```
     pub fn shape(&self) -> Result<Vec<u64>> {
-        Ok(self.dims.clone())
+        Ok(self.dataspace().dims.clone())
     }
 
     /// Whether the attribute has the NULL dataspace (h5py's `Empty`): no
@@ -567,7 +566,7 @@ impl H5Attribute {
     ///
     /// A handle from [`AttrBuilder::create`] is never NULL.
     pub fn is_null(&self) -> Result<bool> {
-        Ok(self.message().is_some_and(|m| m.dataspace.is_null()))
+        Ok(self.dataspace().is_null())
     }
 
     /// Read a reference attribute's elements, each resolved to the object it
@@ -582,9 +581,7 @@ impl H5Attribute {
     /// println!("{:?}", target[0].path());
     /// ```
     pub fn read_references(&self) -> Result<Vec<Reference>> {
-        let opened = self.read_attr.as_ref().ok_or_else(|| {
-            Hdf5Error::InvalidState("attribute has no read data (write-mode handle?)".into())
-        })?;
+        let opened = self.opened()?;
         let inner = borrow_inner(&self.file_inner)?;
         match &*inner {
             H5FileInner::Reader(reader) => Ok(reader
@@ -669,10 +666,11 @@ impl<'a, T> AttrBuilder<'a, T> {
     /// Set the attribute shape.
     ///
     /// Use `()` for a scalar attribute, or an array/slice of dimension sizes
-    /// for an array attribute (e.g. `[3]` for a 1-D array of length 3). The
-    /// shape is consumed by [`H5Attribute::write_array`]; the scalar writers
-    /// ([`write_scalar`](H5Attribute::write_scalar),
-    /// [`write_numeric`](H5Attribute::write_numeric)) ignore it.
+    /// for an array attribute (e.g. `[3]` for a 1-D array of length 3). Every
+    /// write through the handle writes this shape, and takes one value per
+    /// element of it: [`write_scalar`](H5Attribute::write_scalar) and
+    /// [`write_numeric`](H5Attribute::write_numeric) one, which a `[3]`
+    /// shape refuses.
     #[must_use]
     pub fn shape<S: AttrShape>(mut self, shape: S) -> Self {
         self.dims = shape.attr_dims();
@@ -689,8 +687,7 @@ impl<'a, T> AttrBuilder<'a, T> {
             file_inner: clone_inner(self.file_inner),
             owner: self.owner,
             name: name.to_string(),
-            dims: self.dims,
-            read_attr: None,
+            handle: Handle::Created(DataspaceMessage::extent(&self.dims, None)?),
         })
     }
 }
