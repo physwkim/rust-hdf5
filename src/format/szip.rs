@@ -1662,12 +1662,13 @@ mod tests {
 
     /// A stream that ends before the declared output is an error at the
     /// point it ends, not zero blocks for as long as the declaration asks:
-    /// an empty stream under a 2^40-sample claim neither reserves for it
-    /// nor loops over it, and a stream cut short reports how far it got.
+    /// an empty stream under a claim of a sixteenth of the address space
+    /// neither reserves for it nor loops over it, and a stream cut short
+    /// reports how far it got.
     #[test]
     fn a_stream_that_ends_early_is_an_error_not_zero_padding() {
         let mask = SZ_NN_OPTION_MASK | SZ_MSB_OPTION_MASK;
-        let err = decompress(&[], 1 << 40, 8, 32, 256, mask).unwrap_err();
+        let err = decompress(&[], usize::MAX >> 4, 8, 32, 256, mask).unwrap_err();
         assert!(
             err.contains("ends after 0 of") || err.contains("cannot reserve"),
             "{err}"

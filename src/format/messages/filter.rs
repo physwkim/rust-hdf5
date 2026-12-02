@@ -4365,8 +4365,9 @@ mod tests {
             lzf_decompress(&[], usize::MAX, usize::MAX).unwrap(),
             Vec::<u8>::new()
         );
-        // One literal byte under a declaration of 2^60 bytes.
-        let out = lzf_decompress(&[0x00, 0x41], 1 << 60, usize::MAX).unwrap();
+        // One literal byte under a declaration of a sixteenth of the address
+        // space.
+        let out = lzf_decompress(&[0x00, 0x41], usize::MAX >> 4, usize::MAX).unwrap();
         assert_eq!(out, b"A");
         assert!(out.capacity() <= 88 * 2);
 

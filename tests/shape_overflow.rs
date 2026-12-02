@@ -7,7 +7,6 @@ use rust_hdf5::swmr::SwmrFileWriter;
 use rust_hdf5::types::H5Type;
 use rust_hdf5::{H5File, Result};
 
-const H: usize = 1 << 32;
 const HU: u64 = 1 << 32;
 
 fn path(tag: &str) -> PathBuf {
@@ -35,50 +34,48 @@ fn an_h5file_shape_past_usize_is_refused() {
     let cases: Vec<(&str, Result<()>)> = vec![
         (
             "file numeric",
-            f.set_attr_array_numeric_nd::<u8>("a", &[], &[H as u64, H as u64]),
+            f.set_attr_array_numeric_nd::<u8>("a", &[], &[HU, HU]),
         ),
         (
             "file string",
-            f.set_attr_string_array_nd("b", &[], &[H as u64, H as u64]),
+            f.set_attr_string_array_nd("b", &[], &[HU, HU]),
         ),
         (
             "group numeric",
-            g.set_attr_array_numeric_nd::<u8>("a", &[], &[H as u64, H as u64]),
+            g.set_attr_array_numeric_nd::<u8>("a", &[], &[HU, HU]),
         ),
         (
             "group string",
-            g.set_attr_string_array_nd("b", &[], &[H as u64, H as u64]),
+            g.set_attr_string_array_nd("b", &[], &[HU, HU]),
         ),
         (
             "attr array",
             ds.new_attr::<u8>()
-                .shape([H as u64, H as u64])
+                .shape([HU, HU])
                 .create("a")
                 .and_then(|a| a.write_array::<u8>(&[])),
         ),
         (
             "attr strings",
             ds.new_attr::<u8>()
-                .shape([H as u64, H as u64])
+                .shape([HU, HU])
                 .create("b")
                 .and_then(|a| a.write_string_array(&[])),
         ),
         (
             "attr references",
             ds.new_attr::<u64>()
-                .shape([H as u64, H as u64])
+                .shape([HU, HU])
                 .create("c")
                 .and_then(|a| a.write_object_references(&[])),
         ),
         (
             "file vlen strings",
-            f.write_vlen_strings_nd("s", &[], &[H as u64, H as u64])
-                .map(|_| ()),
+            f.write_vlen_strings_nd("s", &[], &[HU, HU]).map(|_| ()),
         ),
         (
             "group vlen strings",
-            g.write_vlen_strings_nd("s", &[], &[H as u64, H as u64])
-                .map(|_| ()),
+            g.write_vlen_strings_nd("s", &[], &[HU, HU]).map(|_| ()),
         ),
     ];
     for (tag, r) in cases {

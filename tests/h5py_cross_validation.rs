@@ -6884,14 +6884,14 @@ fn zero_extent_readable_by_h5py() {
     let Some(py) = python() else { return };
     let path = tmp("zero_extent");
     {
-        const H: usize = 1 << 32;
+        const H: u64 = 1 << 32;
         let file = H5File::create(&path).unwrap();
         file.new_dataset::<u8>()
-            .shape([H as u64, H as u64, 0])
+            .shape([H, H, 0])
             .create("contig")
             .unwrap();
         file.new_dataset::<u8>()
-            .shape([H as u64, H as u64, 0])
+            .shape([H, H, 0])
             .chunk(&[1, 1, 1])
             .max_shape(&[None, None, None])
             .create("chunked")
