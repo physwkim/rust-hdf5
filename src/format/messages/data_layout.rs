@@ -88,6 +88,10 @@ pub const LAYOUT_VERSION_DEFAULT: u8 = VERSION_3;
 /// `H5D_CHUNK_DONT_FILTER_PARTIAL_CHUNKS` (H5Pdcpl.c:2639).
 pub const CHUNK_DONT_FILTER_PARTIAL_BOUND_CHUNKS: u8 = 0x01;
 
+/// `H5O_LAYOUT_ALL_CHUNK_FLAGS` (H5Oprivate.h:405): every flag a chunked
+/// layout may carry.
+const CHUNK_ALL_FLAGS: u8 = 0x03;
+
 const CLASS_COMPACT: u8 = 0;
 const CLASS_CONTIGUOUS: u8 = 1;
 const CLASS_CHUNKED: u8 = 2;
@@ -920,6 +924,12 @@ impl DataLayoutMessage {
                 }
                 let flags = buf[pos];
                 pos += 1;
+                if flags & !CHUNK_ALL_FLAGS != 0 {
+                    return Err(FormatError::InvalidData(format!(
+                        "chunked layout flags {flags:#04x} carry a bit outside \
+                         {CHUNK_ALL_FLAGS:#04x}"
+                    )));
+                }
                 let ndims = buf[pos] as usize;
                 pos += 1;
                 let enc_bytes = buf[pos] as usize;
