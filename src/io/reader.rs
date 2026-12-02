@@ -7302,7 +7302,9 @@ impl Hdf5Reader {
                  deep, aborting (possible cyclic mapping)"
             )));
         }
-        if counts.contains(&0) {
+        // No element to read: a zero count, or the NULL dataspace, whose empty
+        // `counts` would otherwise read as a scalar's one element.
+        if counts.contains(&0) || info.dataspace.is_null() {
             return Ok(());
         }
         let dims = view.dims(info);

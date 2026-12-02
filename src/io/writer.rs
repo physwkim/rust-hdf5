@@ -2459,6 +2459,15 @@ pub(crate) fn byte_len(dims: &[u64], element_size: u64, what: &str) -> IoResult<
         })
 }
 
+/// [`byte_len`] of a dataset's whole extent, of which a NULL dataspace holds
+/// no element.
+fn extent_byte_len(dataspace: &DataspaceMessage, element_size: u64) -> IoResult<u64> {
+    if dataspace.is_null() {
+        return Ok(0);
+    }
+    byte_len(&dataspace.dims, element_size, "dataset")
+}
+
 /// An extensible-array index requires at most one unlimited dimension —
 /// `H5D__chunk_construct` (H5Dchunk.c) only selects this index for exactly
 /// one — at any position: `chunk_grid::linear_index` seeds the unlimited
@@ -13137,8 +13146,7 @@ impl Hdf5Writer {
         &self,
         name: &str,
         datatype: DatatypeMessage,
-        dims: &[u64],
-        max_dims: Option<&[u64]>,
+        dataspace: DataspaceMessage,
         files: &[(&str, u64, u64)],
     ) -> IoResult<usize> {
         if files.is_empty() {
@@ -13147,10 +13155,9 @@ impl Hdf5Writer {
                  the files it lives in, so at least one is required"
             )));
         }
-        let dataspace = DataspaceMessage::extent(dims, max_dims)?;
         let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
-        let data_size = byte_len(dims, datatype.element_size() as u64, "dataset")?;
+        let data_size = extent_byte_len(&dataspace, datatype.element_size() as u64)?;
 
         let mut heap = LocalHeapImage::with_empty_string();
         let mut entries = Vec::with_capacity(files.len());
@@ -13202,7 +13209,8 @@ impl Hdf5Writer {
         // slots must reserve at least every byte the dataset could come to
         // hold, and an unlimited extent can only be covered by an unlimited
         // last slot ("unlimited dataspace but finite storage").
-        let max_dims = max_dims.unwrap_or(dims);
+        let dims = dataspace.dims.as_slice();
+        let max_dims = dataspace.max_dims.as_deref().unwrap_or(dims);
         if max_dims.len() != dims.len() {
             return Err(crate::io::IoError::InvalidState(format!(
                 "external dataset '{name}' has {} dimensions but {} maximum ones",
@@ -13230,7 +13238,13 @@ impl Hdf5Writer {
                 )));
             }
         } else {
-            let max_bytes = crate::format::messages::dataspace::element_count(max_dims)
+            // `H5S_get_npoints_max`, which counts none for a NULL dataspace.
+            let max_points = if dataspace.is_null() {
+                Some(0)
+            } else {
+                crate::format::messages::dataspace::element_count(max_dims)
+            };
+            let max_bytes = max_points
                 .and_then(|n| n.checked_mul(datatype.element_size() as u64))
                 .ok_or_else(|| {
                     crate::io::IoError::InvalidState(format!(
@@ -13342,8 +13356,7 @@ impl Hdf5Writer {
         &self,
         name: &str,
         datatype: DatatypeMessage,
-        dims: &[u64],
-        max_dims: Option<&[u64]>,
+        dataspace: DataspaceMessage,
         mappings: &[VirtualMapping],
     ) -> IoResult<usize> {
         if mappings.is_empty() {
@@ -13356,7 +13369,6 @@ impl Hdf5Writer {
             check_virtual_mapping(name, m)?;
         }
 
-        let dataspace = DataspaceMessage::extent(dims, max_dims)?;
         let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
 
@@ -13433,9 +13445,9 @@ impl Hdf5Writer {
         &self,
         name: &str,
         datatype: DatatypeMessage,
-        dims: &[u64],
+        dataspace: DataspaceMessage,
     ) -> IoResult<usize> {
-        let data_size = byte_len(dims, datatype.element_size() as u64, "dataset")?;
+        let data_size = extent_byte_len(&dataspace, datatype.element_size() as u64)?;
         if data_size > MAX_COMPACT_DATA as u64 {
             return Err(crate::io::IoError::InvalidState(format!(
                 "compact dataset '{name}' needs {data_size} bytes, above the \
@@ -13444,7 +13456,6 @@ impl Hdf5Writer {
             )));
         }
 
-        let dataspace = DataspaceMessage::extent(dims, None)?;
         let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
 
@@ -22112,7 +22123,9 @@ mod tests {
 
         let i32t = || DatatypeMessage::i32_type();
         writer.create_dataset("d", i32t(), &[2]).unwrap();
-        writer.create_compact_dataset("c", i32t(), &[2]).unwrap();
+        writer
+            .create_compact_dataset("c", i32t(), DataspaceMessage::simple(&[2]))
+            .unwrap();
         writer.create_group("/", "g").unwrap();
         writer.commit_datatype("t", i32t()).unwrap();
         writer.create_hard_link("/", "h", "d").unwrap();
@@ -22145,7 +22158,7 @@ mod tests {
                 (
                     "compact",
                     writer
-                        .create_compact_dataset(taken, i32t(), &[2])
+                        .create_compact_dataset(taken, i32t(), DataspaceMessage::simple(&[2]))
                         .map(|_| ()),
                 ),
                 (
@@ -25663,11 +25676,13 @@ mod tests {
     fn create_vlen_strings(w: &Hdf5Writer, storage: VlenStorage, raw: &std::path::Path) -> usize {
         let dt = DatatypeMessage::vlen_string_utf8();
         match storage {
-            VlenStorage::Compact => w.create_compact_dataset("s", dt, &[2]).unwrap(),
+            VlenStorage::Compact => w
+                .create_compact_dataset("s", dt, DataspaceMessage::simple(&[2]))
+                .unwrap(),
             VlenStorage::External => {
                 std::fs::write(raw, []).unwrap();
                 let name = raw.to_str().unwrap();
-                w.create_external_dataset("s", dt, &[2], None, &[(name, 0, 64)])
+                w.create_external_dataset("s", dt, DataspaceMessage::simple(&[2]), &[(name, 0, 64)])
                     .unwrap()
             }
         }

@@ -11,6 +11,7 @@ use crate::error::{Hdf5Error, Result};
 use crate::file::{
     borrow_inner, clone_inner, route, route_parent, same_inner, H5FileInner, SharedInner,
 };
+use crate::format::messages::dataspace::DataspaceMessage;
 use crate::format::messages::datatype::{ByteOrder, DatatypeMessage};
 use crate::format::messages::fill_value::{negative_size, FillState};
 use crate::format::messages::filter::Filter;
@@ -178,8 +179,9 @@ impl<T: H5Type> DatasetBuilder<T> {
     /// Distinct from [`scalar`](Self::scalar), which holds exactly one
     /// element. A NULL dataset holds zero bytes of data and cannot be
     /// written to — [`write_raw`](H5Dataset::write_raw) and
-    /// [`write_raw_bytes`](H5Dataset::write_raw_bytes) return an error, and
-    /// it cannot be chunked or filtered, matching h5py's `h5py.Empty`.
+    /// [`write_raw_bytes`](H5Dataset::write_raw_bytes) return an error. It
+    /// takes any storage but chunked, and an optional filter on it is set
+    /// aside, as libhdf5 sets it aside; h5py reads it as `h5py.Empty`.
     #[must_use]
     pub fn null(mut self) -> Self {
         self.is_null = true;
@@ -945,10 +947,10 @@ impl<T: H5Type> DatasetBuilder<T> {
         // beside it says where the bytes really are. Every other storage class
         // names bytes of its own, so none of them can also name these.
         if self.external.is_some() {
-            if self.chunk_dims.is_some() || filtered || self.is_compact || self.is_null {
+            if self.chunk_dims.is_some() || filtered || self.is_compact {
                 return Err(Hdf5Error::InvalidState(
                     "a dataset whose raw data lives in external files is contiguous, so it \
-                     cannot also be chunked, filtered, compact or NULL"
+                     cannot also be chunked, filtered or compact"
                         .into(),
                 ));
             }
@@ -966,16 +968,11 @@ impl<T: H5Type> DatasetBuilder<T> {
         // storage classes that do, and there is no block for a reference
         // writer to stamp into either.
         if !self.virtual_mappings.is_empty() {
-            if self.chunk_dims.is_some()
-                || filtered
-                || self.is_compact
-                || self.is_null
-                || self.external.is_some()
-            {
+            if self.chunk_dims.is_some() || filtered || self.is_compact || self.external.is_some() {
                 return Err(Hdf5Error::InvalidState(
                     "a virtual dataset's elements live in the datasets its mappings name, \
-                     so it cannot also be chunked, filtered, compact, NULL or stored in \
-                     external files"
+                     so it cannot also be chunked, filtered, compact or stored in external \
+                     files"
                         .into(),
                 ));
             }
@@ -990,13 +987,11 @@ impl<T: H5Type> DatasetBuilder<T> {
 
         if self.is_null {
             // A NULL dataspace holds no elements at all: no chunk grid to
-            // scatter into, no raw image to put in an object header, no fill
-            // value to apply to unwritten elements (there are none), matching
-            // upstream's rejection of these combinations (`H5Dchunk.c`'s
-            // chunked-layout dataspace check).
-            if self.chunk_dims.is_some() || self.is_compact {
+            // scatter into (H5Dchunk.c:897-898 at eeba6ab8), and no fill value
+            // to apply to unwritten elements (there are none).
+            if self.chunk_dims.is_some() {
                 return Err(Hdf5Error::InvalidState(
-                    "a NULL dataspace dataset cannot be chunked or compact".into(),
+                    "a NULL dataspace dataset cannot be chunked".into(),
                 ));
             }
             if fill_value.is_some() {
@@ -1009,44 +1004,29 @@ impl<T: H5Type> DatasetBuilder<T> {
                     "a NULL dataspace dataset cannot have a fill time".into(),
                 ));
             }
-
-            let (index, parts) = {
-                let inner = borrow_inner(&self.file_inner);
-                match &*inner {
-                    H5FileInner::Writer(writer) => {
-                        let idx = writer.create_null_dataset(&full_name, datatype)?;
-                        if let Some(ref gp) = self.group_path {
-                            if gp != "/" {
-                                writer.assign_dataset_to_group(gp, idx)?;
-                            }
-                        }
-                        (
-                            idx,
-                            writer.dataset_handle_parts(idx, &DatasetAccess::new())?,
-                        )
-                    }
-                    H5FileInner::Reader(_) => {
-                        return Err(Hdf5Error::InvalidState(
-                            "cannot create a dataset in read mode".into(),
-                        ));
-                    }
-                    H5FileInner::Closed => {
-                        return Err(Hdf5Error::InvalidState("file is closed".into()));
-                    }
-                }
-            };
-
-            return Ok(H5Dataset::new_writer(
-                clone_inner(&self.file_inner),
-                index,
-                parts,
-            ));
         }
 
-        let shape = self.shape.ok_or_else(|| {
-            Hdf5Error::InvalidState("shape must be set before calling create()".into())
-        })?;
+        let shape = match self.shape {
+            _ if self.is_null => Vec::new(),
+            Some(shape) => shape,
+            None => {
+                return Err(Hdf5Error::InvalidState(
+                    "shape must be set before calling create()".into(),
+                ))
+            }
+        };
         let dims_u64: Vec<u64> = shape.to_vec();
+        // The extent every creator but the chunked ones is handed.
+        let max_extent: Option<Vec<u64>> = self
+            .max_shape
+            .as_ref()
+            .map(|max| max.iter().map(|m| m.unwrap_or(u64::MAX)).collect());
+        let extent = |max: Option<&[u64]>| -> Result<DataspaceMessage> {
+            if self.is_null {
+                return Ok(DataspaceMessage::null());
+            }
+            Ok(DataspaceMessage::extent(&dims_u64, max)?)
+        };
 
         if self.is_compact {
             // The raw data is the layout message, so there is no chunk grid to
@@ -1076,7 +1056,8 @@ impl<T: H5Type> DatasetBuilder<T> {
                 let inner = borrow_inner(&self.file_inner);
                 match &*inner {
                     H5FileInner::Writer(writer) => {
-                        let idx = writer.create_compact_dataset(&full_name, datatype, &dims_u64)?;
+                        let idx =
+                            writer.create_compact_dataset(&full_name, datatype, extent(None)?)?;
                         // Set before the fill value: NEVER must be in place
                         // before that call decides whether to eager-tile it.
                         if let Some(time) = self.fill_time {
@@ -1116,15 +1097,7 @@ impl<T: H5Type> DatasetBuilder<T> {
                         let idx = writer.create_virtual_dataset(
                             &full_name,
                             datatype,
-                            &dims_u64,
-                            self.max_shape
-                                .as_ref()
-                                .map(|max| {
-                                    max.iter()
-                                        .map(|m| m.unwrap_or(u64::MAX))
-                                        .collect::<Vec<u64>>()
-                                })
-                                .as_deref(),
+                            extent(max_extent.as_deref())?,
                             &self.virtual_mappings,
                         )?;
                         // The fill value is what a read of an unmapped — or
@@ -1360,17 +1333,12 @@ impl<T: H5Type> DatasetBuilder<T> {
                                 writer.create_external_dataset(
                                     &full_name,
                                     datatype,
-                                    &dims_u64,
-                                    self.max_shape
-                                        .as_ref()
-                                        .map(|max| {
-                                            max.iter()
-                                                .map(|m| m.unwrap_or(u64::MAX))
-                                                .collect::<Vec<u64>>()
-                                        })
-                                        .as_deref(),
+                                    extent(max_extent.as_deref())?,
                                     &slots,
                                 )?
+                            }
+                            None if self.is_null => {
+                                writer.create_null_dataset(&full_name, datatype)?
                             }
                             None => writer.create_dataset(&full_name, datatype, &dims_u64)?,
                         };
@@ -8391,7 +8359,7 @@ mod tests {
                 .create_compact_dataset(
                     "s",
                     crate::format::messages::datatype::DatatypeMessage::vlen_string_utf8(),
-                    &[3],
+                    crate::format::messages::dataspace::DataspaceMessage::simple(&[3]),
                 )
                 .unwrap();
             writer.close().unwrap();
@@ -9761,7 +9729,7 @@ mod tests {
     /// each conflicting option is refused at `create()` rather than silently
     /// overriding the layout the way `H5Pset_chunk` does.
     #[test]
-    fn compact_rejects_chunking_filters_growth_and_a_null_dataspace() {
+    fn compact_rejects_chunking_filters_and_growth() {
         let path = temp_path("compact_rejects");
         let file = H5File::create(&path).unwrap();
         assert!(file
@@ -9791,12 +9759,6 @@ mod tests {
             .compact()
             .max_shape(&[Some(8)])
             .create("d")
-            .is_err());
-        assert!(file
-            .new_dataset::<i32>()
-            .null()
-            .compact()
-            .create("e")
             .is_err());
         file.close().unwrap();
         std::fs::remove_file(&path).ok();
