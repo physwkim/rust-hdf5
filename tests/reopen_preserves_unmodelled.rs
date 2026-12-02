@@ -1682,9 +1682,10 @@ fn group_info_values_survive_a_reopen() {
 }
 
 /// A dataset of a time type and a second link to it, a group whose header
-/// does not read and a second link to it, a group and a dataset each with an
-/// attribute that does not decode, a dataset and a committed type: every way
-/// the reopen keeps an object by its bytes, and two it does not.
+/// does not load and a second link to it, both in "h", a group and a dataset
+/// each with an attribute that does not decode, a dataset and a committed
+/// type: every way the reopen keeps an object by its bytes, and two it does
+/// not.
 fn kept_objects_fixture(py: &str, libver: &str) -> std::path::PathBuf {
     let dir = tmp_dir("kept_objects");
     let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
@@ -1700,8 +1701,8 @@ fn kept_objects_fixture(py: &str, libver: &str) -> std::path::PathBuf {
              \x20   f.create_group('gattr').attrs['zq_bad'] = np.int32(1)\n\
              \x20   f['dattr'] = np.arange(2, dtype='<i4')\n\
              \x20   f['dattr'].attrs['zq_bad2'] = np.int32(1)\n\
-             \x20   p = f.create_group('pres')\n\
-             \x20   f['pres2'] = p\n\
+             \x20   p = f.create_group('h/pres')\n\
+             \x20   f['h/pres2'] = p\n\
              \x20   f['t'] = np.dtype('<i4')\n\
              \x20   at = h5py.h5o.get_info(p.id).addr\n\
              raw = bytearray(open(ORIG, 'rb').read())\n\
@@ -1718,9 +1719,10 @@ fn kept_objects_fixture(py: &str, libver: &str) -> std::path::PathBuf {
 }
 
 /// A write session lists what the reopen keeps by its bytes where the reader
-/// does: a dataset it cannot decode and an object whose header does not read
-/// among the datasets, a group whose attribute does not decode among the
-/// groups.
+/// does: a dataset it cannot decode among the datasets, a group whose
+/// attribute does not decode among the groups, and an object whose header
+/// does not load among the names, while a listing that tells each link's
+/// kind fails at it, as `H5Ovisit` does.
 #[test]
 fn a_write_session_lists_objects_kept_by_their_bytes() {
     let Some(py) = python() else { return };
@@ -1730,30 +1732,31 @@ fn a_write_session_lists_objects_kept_by_their_bytes() {
             let root = f.root_group();
             let mut datasets = root.dataset_names().unwrap();
             datasets.sort();
-            let mut all = f.dataset_names().unwrap();
-            all.sort();
+            let h = root.group("h").unwrap();
             (
                 root.link_names().unwrap(),
                 root.group_names().unwrap(),
                 datasets,
                 root.named_datatype_names().unwrap(),
-                all,
+                h.link_names().unwrap(),
+                h.dataset_names().is_err(),
+                f.dataset_names().is_err(),
             )
         };
         let read = listing(&rust_hdf5::H5File::open(&work).unwrap());
-        assert_eq!(read.1, ["gattr"], "{libver}");
-        assert_eq!(
-            read.2,
-            ["d", "dattr", "pres", "pres2", "time", "time2"],
-            "{libver}"
-        );
+        assert_eq!(read.1, ["gattr", "h"], "{libver}");
+        assert_eq!(read.2, ["d", "dattr", "time", "time2"], "{libver}");
+        assert_eq!(read.4, ["pres", "pres2"], "{libver}");
+        assert!(read.5 && read.6, "{libver}");
         let rw = rust_hdf5::H5File::open_rw(&work).unwrap();
         assert_eq!(listing(&rw), read, "{libver}");
     }
 }
 
 /// Every dataset a file lists either opens or has a reason it does not, and
-/// opening it fails with that reason, in a write session as in a read.
+/// opening it fails with that reason, in a write session as in a read; so
+/// does an object whose header does not load, which no listing of kinds
+/// lists.
 #[test]
 fn a_listed_dataset_that_does_not_open_says_why() {
     let Some(py) = python() else { return };
@@ -1782,11 +1785,17 @@ fn a_listed_dataset_that_does_not_open_says_why() {
                 }
             }
             refused.sort();
-            assert_eq!(
-                refused,
-                ["pres", "pres2", "time", "time2"],
-                "{libver} rw={rw}"
-            );
+            assert_eq!(refused, ["time", "time2"], "{libver} rw={rw}");
+            let h = root.group("h").unwrap();
+            for name in ["pres", "pres2"] {
+                let why = h.unreadable_reason(name).unwrap().unwrap();
+                match file.dataset(&format!("h/{name}")) {
+                    Err(rust_hdf5::Hdf5Error::Unsupported(e)) => {
+                        assert!(e.contains(&why), "{libver} rw={rw} {name}: {e}")
+                    }
+                    other => panic!("{libver} rw={rw} {name}: {:?}", other.err()),
+                }
+            }
             assert_eq!(root.unreadable_reason("gattr").unwrap(), None);
         }
     }

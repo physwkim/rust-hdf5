@@ -3412,6 +3412,9 @@ pub(crate) enum MemberKind {
     /// A soft, external or user-defined link, or a hard link to an object
     /// whose header names no dataset, group or datatype.
     Other,
+    /// A hard link to an object whose header does not load, so what it is
+    /// cannot be told.
+    Unloaded,
 }
 
 /// Every link a reopen walk met, split by what the writer can do with it.
@@ -3512,8 +3515,9 @@ pub enum PreservedKind {
     /// A committed (named) datatype, by
     /// [`ObjectClass`](crate::io::reader::ObjectClass).
     NamedDatatype,
-    /// An object whose header does not read; the reader lists it among the
-    /// datasets, as unreadable.
+    /// An object whose header does not load, so what it is cannot be told:
+    /// a listing that tells each link's kind fails at it, as `H5Ovisit`
+    /// does, while its group still lists its name.
     Unreadable,
     /// The root group, which the registry names only from the superblock.
     Root,
@@ -12972,7 +12976,8 @@ impl Hdf5Writer {
                 link: l.link.clone(),
                 preserved: Some(l.encoded.clone()),
                 kind: match l.kind {
-                    PreservedKind::Dataset | PreservedKind::Unreadable => MemberKind::Dataset,
+                    PreservedKind::Dataset => MemberKind::Dataset,
+                    PreservedKind::Unreadable => MemberKind::Unloaded,
                     PreservedKind::Group | PreservedKind::UnlistedGroup | PreservedKind::Root => {
                         MemberKind::Group
                     }
@@ -13025,12 +13030,30 @@ impl Hdf5Writer {
         }
     }
 
-    /// Fails as `H5Ovisit` over this file fails: at a group holding a link
-    /// whose info does not build ([`Self::require_listing`]), or where the
-    /// visit of the groups the reopen kept by their bytes fails, a group
+    /// Fails as a listing of the group at `path` that tells each link's
+    /// kind fails: where its listing fails ([`Self::require_listing`]), or at
+    /// a link naming an object whose header does not load, which telling
+    /// its kind loads (`H5O_obj_type`, H5Oint.c:1608 at eeba6ab8).
+    pub(crate) fn require_kinds(&self, path: &str) -> IoResult<()> {
+        self.require_listing(path)?;
+        let path = path.trim_matches('/');
+        match self
+            .members_at(path)
+            .into_iter()
+            .find(|m| m.kind == MemberKind::Unloaded)
+        {
+            Some(m) if path.is_empty() => self.reject_preserved_object(&m.link.name),
+            Some(m) => self.reject_preserved_object(&format!("{path}/{}", m.link.name)),
+            None => Ok(()),
+        }
+    }
+
+    /// Fails as `H5Ovisit` over this file fails: at a group whose listing
+    /// that tells each link's kind fails ([`Self::require_kinds`]), or where
+    /// the visit of the groups the reopen kept by their bytes fails, a group
     /// whose links it could not model among them.
     pub(crate) fn require_visit(&self) -> IoResult<()> {
-        self.require_listing("")?;
+        self.require_kinds("")?;
         for grp in self.group_refs() {
             let name = {
                 let g = grp.lock();
@@ -13039,7 +13062,7 @@ impl Hdf5Writer {
                 }
                 g.name.clone()
             };
-            self.require_listing(&name)?;
+            self.require_kinds(&name)?;
         }
         if !self.kept_roots().is_empty() {
             self.read_kept("", |reader, _| reader.require_visit())?;

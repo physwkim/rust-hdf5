@@ -583,6 +583,10 @@ struct Catalog {
     /// datasets — the name is in the file either way — and refuse typed
     /// access with that reason.
     unreadable: std::collections::BTreeMap<String, String>,
+    /// Objects whose header does not load, keyed by path, the value naming
+    /// why. What they are cannot be told, so a listing that tells each
+    /// link's kind fails at them while a listing of names lists them.
+    unloaded: std::collections::BTreeMap<String, String>,
     /// Attributes on non-root groups, keyed by group path.
     group_attributes: std::collections::HashMap<String, ObjectAttributes>,
     /// Link storage kind and link creation-order policy of non-root groups,
@@ -1140,7 +1144,7 @@ impl<'a> CatalogWalk<'a> {
                         self.stop_at(self.catalog.reached.len(), &e);
                     }
                     self.catalog
-                        .unreadable
+                        .unloaded
                         .insert(full_name, format!("its object header does not decode: {e}"));
                     return;
                 }
@@ -2224,6 +2228,9 @@ pub struct Hdf5Reader {
     /// the readable datasets and refuse typed access with that reason: an
     /// object the file contains is never reported as one it does not.
     unreadable: std::collections::BTreeMap<String, String>,
+    /// Objects whose header does not load, keyed by path (no leading `/`);
+    /// see `Catalog::unloaded`.
+    unloaded: std::collections::BTreeMap<String, String>,
     /// Attributes on the root group (file-level attributes).
     root_attributes: ObjectAttributes,
     /// Link storage kind and link creation-order policy of the root group.
@@ -4495,6 +4502,7 @@ impl Hdf5Reader {
             naming: Naming::Session(None),
             datasets: DatasetTable::new(Vec::new()),
             unreadable: Default::default(),
+            unloaded: Default::default(),
             root_attributes: Default::default(),
             root_link_storage: Default::default(),
             group_attributes: Default::default(),
@@ -4530,6 +4538,7 @@ impl Hdf5Reader {
             superblock_version: _,
             datasets,
             unreadable: _,
+            unloaded: _,
             root_attributes: _,
             root_link_storage: _,
             group_attributes: _,
@@ -4650,6 +4659,7 @@ impl Hdf5Reader {
             self.datasets.push(key, ds, None, Vec::new());
         }
         self.unreadable.extend(catalog.unreadable);
+        self.unloaded.extend(catalog.unloaded);
         self.unread.extend(catalog.unread);
         self.link_info_errors.extend(catalog.link_info_errors);
         self.group_attributes.extend(catalog.group_attributes);
@@ -4729,6 +4739,7 @@ impl Hdf5Reader {
             naming: Naming::Catalog(catalog.search_stop()),
             datasets: DatasetTable::new(catalog.datasets),
             unreadable: catalog.unreadable,
+            unloaded: catalog.unloaded,
             root_attributes,
             root_link_storage,
             group_attributes: catalog.group_attributes,
@@ -4804,6 +4815,7 @@ impl Hdf5Reader {
             naming: Naming::Catalog(catalog.search_stop()),
             datasets: DatasetTable::new(catalog.datasets),
             unreadable: catalog.unreadable,
+            unloaded: catalog.unloaded,
             root_attributes,
             root_link_storage,
             group_attributes: catalog.group_attributes,
@@ -5493,7 +5505,9 @@ impl Hdf5Reader {
     /// What the link at `path` names, as far as a listing tells the kinds
     /// apart.
     fn member_kind(&self, path: &str) -> MemberKind {
-        if self.datasets.position(path).is_some() || self.unreadable.contains_key(path) {
+        if self.unloaded.contains_key(path) {
+            MemberKind::Unloaded
+        } else if self.datasets.position(path).is_some() || self.unreadable.contains_key(path) {
             MemberKind::Dataset
         } else if self.group_paths.contains(path) {
             MemberKind::Group
@@ -5525,10 +5539,17 @@ impl Hdf5Reader {
                 return Ok(None);
             };
             let local = owner.canonical_path(&local);
-            return Ok(owner.unreadable.get(&local).map(String::as_str));
+            return Ok(owner.unreadable_at(&local));
         }
-        let path = self.canonical_path(path);
-        Ok(self.unreadable.get(&path).map(String::as_str))
+        Ok(self.unreadable_at(&self.canonical_path(path)))
+    }
+
+    /// Why a read of the object at canonical `path` as a dataset fails.
+    fn unreadable_at(&self, path: &str) -> Option<&str> {
+        self.unreadable
+            .get(path)
+            .or_else(|| self.unloaded.get(path))
+            .map(String::as_str)
     }
 
     /// Every link record in the file, keyed by full path (no leading `/`).
@@ -5711,14 +5732,14 @@ impl Hdf5Reader {
     pub(crate) fn require_visit(&self) -> IoResult<()> {
         let parent = |path: &String| path.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
         let groups = self.unread.keys().cloned();
-        let unfound = self
+        let untold = self
             .members
             .iter()
-            .filter(|(_, links)| links.iter().any(|l| self.unfound(l)))
+            .filter(|(_, links)| links.iter().any(|l| self.untold(l).is_some()))
             .map(|(group, _)| group.clone());
         match groups
             .chain(self.link_info_errors.keys().map(parent))
-            .chain(unfound)
+            .chain(untold)
             .min()
         {
             Some(group) => self.require_kinds(&group),
@@ -5728,17 +5749,19 @@ impl Hdf5Reader {
 
     /// Fails as a listing of the group at `group_path` that tells each
     /// link's kind fails: where its listing fails ([`Self::require_listing`]),
-    /// or at a hard link it lists that a lookup of its name does not find,
-    /// since telling the kind looks the link up (`H5G__visit_cb`,
-    /// H5Gint.c:1043-1047 at eeba6ab8).
+    /// or at a hard link it lists whose kind cannot be told ([`Self::untold`]).
     pub(crate) fn require_kinds(&self, group_path: &str) -> IoResult<()> {
         let group_path = group_path.trim_start_matches('/');
         self.require_listing(group_path)?;
-        match self.members(group_path).iter().find(|l| self.unfound(l)) {
-            Some(link) => Err(unread_error(
+        match self
+            .members(group_path)
+            .iter()
+            .find_map(|l| Some((l, self.untold(l)?)))
+        {
+            Some((link, why)) => Err(unread_error(
                 group_path,
                 &format!(
-                    "the link '{}' it lists is not found by name",
+                    "the link '{}' it lists {why}",
                     link.path[group_path.len()..].trim_start_matches('/')
                 ),
             )),
@@ -5746,10 +5769,17 @@ impl Hdf5Reader {
         }
     }
 
-    /// Whether `link` is a hard link its group lists that a lookup of its
-    /// name does not find.
-    fn unfound(&self, link: &Listed) -> bool {
-        link.object.is_some() && !self.links.contains_key(&link.path)
+    /// Why the kind of `link`, a hard link its group lists, cannot be told:
+    /// telling it looks the link up by name (`H5G__visit_cb`, H5Gint.c:1049
+    /// at eeba6ab8) and loads the header it names (`H5O_obj_type`,
+    /// H5Oint.c:1608 at eeba6ab8).
+    fn untold(&self, link: &Listed) -> Option<String> {
+        link.object?;
+        if !self.links.contains_key(&link.path) {
+            return Some("is not found by name".to_string());
+        }
+        let why = self.unloaded.get(&link.path)?;
+        Some(format!("names an object whose header does not load: {why}"))
     }
 
     /// Why the group at `group_path` (no leading `/`, after traversal)
@@ -6300,6 +6330,11 @@ impl Hdf5Reader {
         if let Some(why) = self.unreadable.get(&path) {
             return Err(crate::io::IoError::Unsupported(format!(
                 "'{name}' is a dataset this crate cannot read: {why}"
+            )));
+        }
+        if let Some(why) = self.unloaded.get(&path) {
+            return Err(crate::io::IoError::Unsupported(format!(
+                "'{name}' cannot be opened: {why}"
             )));
         }
         if let Some(SoftLinkRef { link, target }) = via {
@@ -8024,6 +8059,7 @@ impl Hdf5Reader {
         self.naming = Naming::Catalog(catalog.search_stop());
         self.datasets = DatasetTable::new(catalog.datasets);
         self.unreadable = catalog.unreadable;
+        self.unloaded = catalog.unloaded;
         self.root_link_storage = root_link_storage;
         self.group_attributes = catalog.group_attributes;
         self.group_link_storage = catalog.group_link_storage;

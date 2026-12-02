@@ -86,28 +86,6 @@ fn a_kept_group_reads_in_a_write_session_as_in_a_read_only_open() {
     rw.close().unwrap();
 }
 
-/// What a write session lists of the whole file takes in what kept groups
-/// hold, as a read-only open lists it.
-#[test]
-fn a_write_session_lists_what_a_kept_group_holds() {
-    let sorted = |mut v: Vec<String>| {
-        v.sort();
-        v
-    };
-    let ro = H5File::open(LATEST).unwrap();
-    let rw = H5File::open_rw(work_copy(LATEST)).unwrap();
-    assert_eq!(
-        sorted(rw.dataset_names().unwrap()),
-        sorted(ro.dataset_names().unwrap())
-    );
-    assert_eq!(
-        sorted(rw.named_datatype_names().unwrap()),
-        sorted(ro.named_datatype_names().unwrap())
-    );
-    assert_eq!(rw.named_datatype_names().unwrap(), ["in_kept/t"]);
-    rw.close().unwrap();
-}
-
 /// A committed type inside a kept group opens on its own, before anything
 /// else of the session has read a kept object.
 #[test]

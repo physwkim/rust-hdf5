@@ -341,7 +341,10 @@ impl H5Group {
                 listing
             }
             H5FileInner::Writer(writer) => {
-                writer.require_listing(&self.path)?;
+                match kind {
+                    Some(_) => writer.require_kinds(&self.path)?,
+                    None => writer.require_listing(&self.path)?,
+                }
                 if kind.is_some() {
                     writer.record_listing(Some(&self.path));
                 }
