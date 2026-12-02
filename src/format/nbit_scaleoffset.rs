@@ -1977,8 +1977,8 @@ impl Element {
     /// clamped, NaN as 0 (`H5T_CONV_Fx`); a bit field keeps the low bits
     /// it has room for (`H5T__conv_b_b`); an integer or a float becomes a
     /// narrower float rounded once, to nearest even, and one beyond the
-    /// largest finite value an infinity (`H5T_CONV_Ff`, H5Tconv_macros.h:620-656
-    /// at eeba6ab8).
+    /// largest finite value an infinity (`H5T_CONV_Ff`, `H5T_CONV_Xf`,
+    /// H5Tconv_macros.h:620-656, 924-955 at eeba6ab8).
     fn encode(self, v: Value, e: &mut [u8]) {
         let int = match v {
             Value::Int(i) => i,
@@ -1998,6 +1998,9 @@ impl Element {
                 };
                 let v = match v {
                     Value::Float(f) if f.abs() > max => Value::Float(f64::INFINITY.copysign(f)),
+                    Value::Int(i) if (i as f64).abs() > max => {
+                        Value::Float(f64::INFINITY.copysign(i as f64))
+                    }
                     v => v,
                 };
                 let bits = match (v, format) {
@@ -2655,8 +2658,9 @@ impl Conversion {
     }
 
     /// The path `H5T_path_find` takes between an integer and a float: the
-    /// hard function between a native one and a native float other than
-    /// binary16, and `H5T__conv_i_f` or `H5T__conv_f_i` between any other pair
+    /// hard function between a native one and a native float, binary16
+    /// included where libhdf5 is built with `_Float16` (H5T.c:1718-2028),
+    /// and `H5T__conv_i_f` or `H5T__conv_f_i` between any other pair
     /// (H5T.c:1460-1464 at eeba6ab8).
     fn int_float(from: &DatatypeMessage, to: &DatatypeMessage) -> FormatResult<Self> {
         let int = |dt: &DatatypeMessage| {
@@ -2668,19 +2672,15 @@ impl Conversion {
                 })?
                 .checked()
         };
-        let native = |int: IntLayout, float: &DatatypeMessage| match native_float(float)
-            .filter(|_| int.is_native())
-        {
-            Some(IeeeFormat::Binary16) => Err(FormatError::UnsupportedFeature(format!(
-                "datatype conversion: from '{from}' to '{to}': libhdf5 converts between \
-                     a native integer and binary16 by a C cast, which is not implemented"
-            ))),
-            format => Ok(format.map(Element::Float)),
+        let native = |int: IntLayout, float: &DatatypeMessage| {
+            native_float(float)
+                .filter(|_| int.is_native())
+                .map(Element::Float)
         };
         Ok(match to {
             DatatypeMessage::FloatingPoint { .. } => {
                 let from = int(from)?;
-                match native(from, to)? {
+                match native(from, to) {
                     Some(to) => Self::Value {
                         from: Element::Int(from),
                         to,
@@ -2693,7 +2693,7 @@ impl Conversion {
             }
             _ => {
                 let to = int(to)?;
-                match native(to, from)? {
+                match native(to, from) {
                     Some(from) => Self::Value {
                         from,
                         to: Element::Int(to),
