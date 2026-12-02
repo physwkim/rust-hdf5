@@ -123,8 +123,12 @@ pub(crate) fn for_each_dual_run(
     debug_assert_eq!(dst_starts.len(), ndims);
     debug_assert_eq!(src_dims.len(), ndims);
     debug_assert_eq!(src_starts.len(), ndims);
-    if ndims == 0 || counts.contains(&0) {
+    if counts.contains(&0) {
         return Ok(());
+    }
+    if ndims == 0 {
+        // A rank-0 box is a scalar's one element.
+        return f(0, 0, crate::format::bytes::to_usize(element_size)?);
     }
     let mut scratch = Scratch::new();
     let (dst_strides, rest) = scratch.words(3 * ndims).split_at_mut(ndims);
@@ -407,6 +411,11 @@ mod tests {
     fn empty_selection_visits_no_runs() {
         assert!(dual(&[4, 6], &[0, 0], &[4, 6], &[0, 0], &[0, 6], 4).is_empty());
         assert!(dual(&[4, 6], &[0, 0], &[4, 6], &[0, 0], &[2, 0], 4).is_empty());
+    }
+
+    #[test]
+    fn a_rank_0_box_is_one_element() {
+        assert_eq!(dual(&[], &[], &[], &[], &[], 4), vec![(0, 0, 4)]);
     }
 
     #[test]

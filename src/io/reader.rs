@@ -3237,6 +3237,20 @@ struct Take {
     len: u64,
 }
 
+/// `H5Sselect_hyperslab` takes no scalar extent (H5Shyper.c:10355-10356 at
+/// eeba6ab8), though the box read beneath it reads one: that is how a
+/// virtual dataset reads a scalar source.
+fn refuse_scalar_hyperslab(dims: &[u64]) -> IoResult<()> {
+    if dims.is_empty() {
+        return Err(crate::io::IoError::InvalidState(
+            "a hyperslab cannot select from a scalar dataset; read it whole with \
+             read_dataset_raw"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 /// Where the elements `target` selects out of an extent `dims` fall in the
 /// non-empty region `[starts, counts)` of it, as element offsets into a
 /// row-major buffer shaped like `counts`: each selected element inside the
@@ -7830,6 +7844,7 @@ impl Hdf5Reader {
             depth: 0,
             dst: ReadDst::Fresh,
         };
+        refuse_scalar_hyperslab(view.dims(&self.datasets[pos]))?;
         let (datatype, out_bytes) = self.slice_size_and_datatype(pos, &sel)?;
         // The selection lands in the vector this returns:
         // `read_slice_into_unconverted` defines every byte of the buffer it is
@@ -7849,6 +7864,7 @@ impl Hdf5Reader {
     /// reading a selection directly into a pinned/registered host buffer for an
     /// H2D transfer. `sel.dst` is the caller's destination fact ([`ReadDst`]).
     fn read_slice_into_at(&self, pos: usize, sel: &SliceRead, out: &mut [u8]) -> IoResult<()> {
+        refuse_scalar_hyperslab(sel.view.dims(&self.datasets[pos]))?;
         let (datatype, out_bytes) = self.slice_size_and_datatype(pos, sel)?;
         if out.len() as u64 != out_bytes {
             return Err(crate::io::IoError::InvalidState(format!(
@@ -7912,14 +7928,8 @@ impl Hdf5Reader {
         let element_size = info.datatype.element_size() as u64;
         let fill = &info.fill;
         let external_files = &info.external_files;
-        let ndims = dims.len();
 
         check_hyperslab(dims, starts, counts)?;
-        if ndims == 0 {
-            return Err(crate::io::IoError::InvalidState(
-                "read_slice does not support scalar datasets; use read_dataset_raw".into(),
-            ));
-        }
         if read_unallocated(info, out)? {
             return Ok(());
         }
@@ -8058,6 +8068,7 @@ impl Hdf5Reader {
         let element_size = datatype.element_size() as u64;
         let rank = dims.len();
 
+        refuse_scalar_hyperslab(dims)?;
         if start.len() != rank || stride.len() != rank || count.len() != rank || block.len() != rank
         {
             return Err(crate::io::IoError::InvalidState(
