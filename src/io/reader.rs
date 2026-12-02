@@ -4846,12 +4846,11 @@ impl Hdf5Reader {
             .cloned()
             .ok_or_else(|| "it holds no datatype message".to_string())
             .and_then(|m| {
-                crate::io::object_header_io::read_datatype_message(handle, meta, &m).map_err(|e| {
-                    match e {
+                crate::io::object_header_io::read_datatype_message(handle, meta, &m, addr, format)
+                    .map_err(|e| match e {
                         crate::io::IoError::Unsupported(why) => why,
                         other => format!("its datatype message does not decode: {other}"),
-                    }
-                })
+                    })
             });
         let attributes = collect_object_attributes(handle, meta, header, format, addr);
         CommittedDatatypeInfo {
@@ -4928,7 +4927,9 @@ impl Hdf5Reader {
                 // or sits somewhere this crate does not follow, so its wording
                 // is the reason rather than something to wrap.
                 MSG_DATATYPE => {
-                    match crate::io::object_header_io::read_datatype_message(handle, meta, msg) {
+                    match crate::io::object_header_io::read_datatype_message(
+                        handle, meta, msg, addr, format,
+                    ) {
                         Ok(dt) => datatype = Some(dt),
                         Err(crate::io::IoError::Unsupported(why)) => block(why),
                         Err(e) => block(format!("its datatype message does not decode: {e}")),
@@ -8737,6 +8738,7 @@ pub(crate) fn collect_object_attributes(
             shared,
             &header.messages,
             addr,
+            format,
         )
     };
     let mut attrs = ObjectAttributes {

@@ -3635,7 +3635,12 @@ impl<'a> ReopenWalk<'a> {
             }
             match msg.msg_type {
                 MSG_DATATYPE => {
-                    let (dt, _) = consume!(DatatypeMessage::decode(&msg.data, ctx), "datatype");
+                    let dt = consume!(
+                        crate::io::object_header_io::read_datatype_message(
+                            handle, meta, msg, addr, format
+                        ),
+                        "datatype"
+                    );
                     datatype = Some(dt);
                 }
                 MSG_DATASPACE => {

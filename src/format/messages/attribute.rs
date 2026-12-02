@@ -235,7 +235,20 @@ impl AttributeMessage {
     /// - v1: 8-byte header, each field padded to 8-byte alignment
     /// - v2: 8-byte header, no alignment padding
     /// - v3: 9-byte header (adds charset byte), no alignment padding
+    ///
+    /// Its datatype decodes as one outside an object header does; see
+    /// [`DatatypeMessage::decode`].
     pub fn decode(buf: &[u8], ctx: &FormatContext) -> FormatResult<(Self, usize)> {
+        Self::decode_in(buf, ctx, true)
+    }
+
+    /// [`decode`](Self::decode), its datatype decoded as
+    /// [`DatatypeMessage::decode_in`] does with `relaxed`.
+    pub(crate) fn decode_in(
+        buf: &[u8],
+        ctx: &FormatContext,
+        relaxed: bool,
+    ) -> FormatResult<(Self, usize)> {
         let AttributeHeader {
             name,
             cset,
@@ -269,7 +282,9 @@ impl AttributeMessage {
                 available: buf.len(),
             });
         }
-        let (datatype, _) = DatatypeMessage::decode(&buf[pos..pos + datatype_size], ctx)?;
+        let (datatype, _) = DatatypeMessage::decode_in(&buf[pos..pos + datatype_size], || {
+            Ok::<_, FormatError>(relaxed)
+        })?;
         pos += datatype_size;
         if align > 1 {
             pos = (pos + align - 1) & !(align - 1);
@@ -470,17 +485,19 @@ impl AttributeEntry {
     /// payload libhdf5 refuses is an error, as `H5O__attr_decode` fails the
     /// whole message on it.
     pub fn parse(buf: &[u8], ctx: &FormatContext) -> FormatResult<Self> {
-        Self::parse_named(buf, ctx, None)
+        Self::parse_named(buf, ctx, None, true)
     }
 
     /// [`parse`](Self::parse) for a body whose type field was a pointer to
-    /// the committed datatype at `named_type`, now replaced by its content.
+    /// the committed datatype at `named_type`, now replaced by its content,
+    /// its datatype decoded as [`AttributeMessage::decode_in`] does.
     pub(crate) fn parse_named(
         buf: &[u8],
         ctx: &FormatContext,
         named_type: Option<u64>,
+        relaxed: bool,
     ) -> FormatResult<Self> {
-        let body = match AttributeMessage::decode(buf, ctx) {
+        let body = match AttributeMessage::decode_in(buf, ctx, relaxed) {
             Ok((message, _)) => AttributeBody::Readable {
                 message,
                 named_type,

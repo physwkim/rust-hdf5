@@ -339,6 +339,15 @@ fn class_name(class: u8) -> &'static str {
     }
 }
 
+/// What a decode collects over the whole tree.
+#[derive(Default)]
+struct Walk {
+    versions: Vec<DatatypeNodeVersion>,
+    /// The first numeric node leaving most of its bits unused, which only
+    /// where the bytes came from can say is allowed.
+    unused_bits: Option<String>,
+}
+
 /// One datatype message in an encoded tree: how deep it sits under the
 /// outermost message, its class and the version its own header byte claims.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1540,8 +1549,25 @@ impl DatatypeMessage {
     /// `_ctx` is accepted for signature symmetry with the other message
     /// types' `decode`, several of which do need it; a datatype message is
     /// fully self-describing on disk, so decoding never reads it.
+    ///
+    /// This is a decode outside any object header, which libhdf5 runs with
+    /// `H5O_DECODEIO_RFIC_UNUBNT` set (H5Odtype.c:1528-1530 at eeba6ab8); a
+    /// message read out of a header goes through [`Self::decode_in`].
     pub fn decode(buf: &[u8], _ctx: &FormatContext) -> FormatResult<(Self, usize)> {
-        Self::decode_root(buf, &mut Vec::new())
+        Self::decode_in(buf, || Ok::<_, FormatError>(true))
+    }
+
+    /// [`decode`](Self::decode) for a message read out of an object header.
+    ///
+    /// A numeric type leaving more than half its bytes' bits unused is refused
+    /// unless `relaxed` says libhdf5 relaxes that check for the bytes: they
+    /// were decoded in a header with a checksum (H5Odtype.c:918-928,
+    /// 1521-1530). It is asked only once such a type turns up.
+    pub(crate) fn decode_in<E: From<FormatError>>(
+        buf: &[u8],
+        relaxed: impl FnOnce() -> Result<bool, E>,
+    ) -> Result<(Self, usize), E> {
+        Self::decode_root(buf, &mut Walk::default(), relaxed)
     }
 
     /// The class and version of every datatype message in the tree at `buf`,
@@ -1552,18 +1578,25 @@ impl DatatypeMessage {
     /// the type, not the encoding it arrived in, so this is what answers
     /// "which version does the message in this file claim".
     pub fn decode_versions(buf: &[u8]) -> FormatResult<Vec<DatatypeNodeVersion>> {
-        let mut versions = Vec::new();
-        Self::decode_root(buf, &mut versions)?;
-        Ok(versions)
+        let mut walk = Walk::default();
+        Self::decode_root(buf, &mut walk, || Ok::<_, FormatError>(true))?;
+        Ok(walk.versions)
     }
 
-    fn decode_root(
+    fn decode_root<E: From<FormatError>>(
         buf: &[u8],
-        versions: &mut Vec<DatatypeNodeVersion>,
-    ) -> FormatResult<(Self, usize)> {
-        match Self::decode_inner(buf, 0, versions)? {
-            (Node::Modelled(dt), consumed) => Ok((dt, consumed)),
-            (Node::Unmodelled(what), _) => Err(FormatError::UnsupportedFeature(what)),
+        walk: &mut Walk,
+        relaxed: impl FnOnce() -> Result<bool, E>,
+    ) -> Result<(Self, usize), E> {
+        let (node, consumed) = Self::decode_inner(buf, 0, walk)?;
+        if let Some(what) = walk.unused_bits.take() {
+            if !relaxed()? {
+                return Err(FormatError::InvalidData(what).into());
+            }
+        }
+        match node {
+            Node::Modelled(dt) => Ok((dt, consumed)),
+            Node::Unmodelled(what) => Err(FormatError::UnsupportedFeature(what).into()),
         }
     }
 
@@ -1571,11 +1604,7 @@ impl DatatypeMessage {
     /// compound/enum/vlen/array types embed a base datatype recursively, and
     /// a crafted message can nest these deeply enough to exhaust the stack.
     /// libhdf5-written types nest only a handful of levels.
-    fn decode_inner(
-        buf: &[u8],
-        depth: usize,
-        versions: &mut Vec<DatatypeNodeVersion>,
-    ) -> FormatResult<(Node, usize)> {
+    fn decode_inner(buf: &[u8], depth: usize, walk: &mut Walk) -> FormatResult<(Node, usize)> {
         const MAX_DATATYPE_DEPTH: usize = 256;
         if depth > MAX_DATATYPE_DEPTH {
             return Err(FormatError::InvalidData(
@@ -1613,7 +1642,7 @@ impl DatatypeMessage {
             return Err(FormatError::InvalidData("datatype size is zero".into()));
         }
 
-        versions.push(DatatypeNodeVersion {
+        walk.versions.push(DatatypeNodeVersion {
             depth,
             class: class_name(class),
             version,
@@ -1623,7 +1652,7 @@ impl DatatypeMessage {
         // frame the locals of every arm, and nested types repeat it at each
         // of up to MAX_DATATYPE_DEPTH levels.
         let modelled = |(dt, consumed)| (Node::Modelled(dt), consumed);
-        match class {
+        let node = match class {
             CLASS_FIXED_POINT => Self::decode_fixed_point(buf, flags0, size).map(modelled),
             CLASS_FLOATING_POINT => Self::decode_floating_point(buf, version, flags0, flags1, size),
             CLASS_BITFIELD => Self::decode_bitfield(buf, flags0, size).map(modelled),
@@ -1635,18 +1664,37 @@ impl DatatypeMessage {
                 size,
                 u16::from_le_bytes([flags0, flags1]) as usize,
                 depth,
-                versions,
+                walk,
             ),
-            CLASS_ENUM => Self::decode_enum(buf, version, flags0, flags1, size, depth, versions),
-            CLASS_VLEN => Self::decode_vlen(buf, flags0, flags1, depth, versions),
-            CLASS_ARRAY => Self::decode_array(buf, version, size, depth, versions),
+            CLASS_ENUM => Self::decode_enum(buf, version, flags0, flags1, size, depth, walk),
+            CLASS_VLEN => Self::decode_vlen(buf, flags0, flags1, depth, walk),
+            CLASS_ARRAY => Self::decode_array(buf, version, size, depth, walk),
             CLASS_REFERENCE => Self::decode_reference(flags0, size).map(modelled),
             CLASS_TIME => Self::decode_time(buf),
-            CLASS_COMPLEX => Self::decode_complex(buf, [flags0, flags1, buf[3]], depth, versions),
+            CLASS_COMPLEX => Self::decode_complex(buf, [flags0, flags1, buf[3]], depth, walk),
             _ => Err(FormatError::InvalidData(format!(
                 "unknown datatype class found: {class}"
             ))),
+        }?;
+        // `H5T_is_numeric_with_unusual_unused_bits` (H5T.c:7449-7471): each
+        // class decoded the offset and precision at bytes 8-11.
+        if walk.unused_bits.is_none()
+            && matches!(
+                class,
+                CLASS_FIXED_POINT | CLASS_FLOATING_POINT | CLASS_BITFIELD
+            )
+        {
+            let offset = u64::from(u16::from_le_bytes([buf[8], buf[9]]));
+            let precision = u64::from(u16::from_le_bytes([buf[10], buf[11]]));
+            let bits = u64::from(size) * 8;
+            if size > 1 && precision < bits && bits > 2 * (precision + offset) {
+                walk.unused_bits = Some(format!(
+                    "datatype has unusually large # of unused bits (prec = {precision} bits, \
+                     size = {size} bytes), possibly corrupted file"
+                ));
+            }
         }
+        Ok(node)
     }
 
     /// A time type libhdf5 reads, two bytes of precision after the header
@@ -1669,7 +1717,7 @@ impl DatatypeMessage {
         buf: &[u8],
         flags: [u8; 3],
         depth: usize,
-        versions: &mut Vec<DatatypeNodeVersion>,
+        walk: &mut Walk,
     ) -> FormatResult<(Node, usize)> {
         let flags = u32::from_le_bytes([flags[0], flags[1], flags[2], 0]);
         if flags & 0x01 == 0 {
@@ -1687,7 +1735,7 @@ impl DatatypeMessage {
                 "invalid flag bits set for complex number datatype".into(),
             ));
         }
-        let (_, base_consumed) = Self::decode_inner(&buf[8..], depth + 1, versions)?;
+        let (_, base_consumed) = Self::decode_inner(&buf[8..], depth + 1, walk)?;
         Ok((
             Node::Unmodelled(format!("datatype class {CLASS_COMPLEX}")),
             8 + base_consumed,
@@ -1864,7 +1912,7 @@ impl DatatypeMessage {
         size: u32,
         num_members: usize,
         depth: usize,
-        versions: &mut Vec<DatatypeNodeVersion>,
+        walk: &mut Walk,
     ) -> FormatResult<(Node, usize)> {
         if num_members == 0 {
             return Err(FormatError::InvalidData(
@@ -1888,14 +1936,14 @@ impl DatatypeMessage {
                 depth + 1
             } else {
                 // H5Odtype.c:562-564: h5debug reports the array this stands for at version 1.
-                versions.push(DatatypeNodeVersion {
+                walk.versions.push(DatatypeNodeVersion {
                     depth: depth + 1,
                     class: class_name(CLASS_ARRAY),
                     version: 1,
                 });
                 depth + 2
             };
-            let (member_dt, dt_consumed) = Self::decode_inner(&buf[pos..], member_depth, versions)?;
+            let (member_dt, dt_consumed) = Self::decode_inner(&buf[pos..], member_depth, walk)?;
             let stored = stored_size(&buf[pos..]);
             pos += dt_consumed;
 
@@ -1943,7 +1991,7 @@ impl DatatypeMessage {
         flags1: u8,
         size: u32,
         depth: usize,
-        versions: &mut Vec<DatatypeNodeVersion>,
+        walk: &mut Walk,
     ) -> FormatResult<(Node, usize)> {
         let num_members = u16::from_le_bytes([flags0, flags1]) as usize;
         let base_size = size;
@@ -1951,7 +1999,7 @@ impl DatatypeMessage {
         let mut pos = 8;
 
         // Base datatype
-        let (base_dt, base_consumed) = Self::decode_inner(&buf[pos..], depth + 1, versions)?;
+        let (base_dt, base_consumed) = Self::decode_inner(&buf[pos..], depth + 1, walk)?;
         let stored = stored_size(&buf[pos..]);
         if stored != size {
             return Err(FormatError::InvalidData(format!(
@@ -1993,7 +2041,7 @@ impl DatatypeMessage {
         flags0: u8,
         flags1: u8,
         depth: usize,
-        versions: &mut Vec<DatatypeNodeVersion>,
+        walk: &mut Walk,
     ) -> FormatResult<(Node, usize)> {
         // Variable-length types carry no version-dependent property
         // layout at all.
@@ -2012,7 +2060,7 @@ impl DatatypeMessage {
         let mut pos = 8;
 
         // Properties: base (parent) datatype
-        let (base_dt, base_consumed) = Self::decode_inner(&buf[pos..], depth + 1, versions)?;
+        let (base_dt, base_consumed) = Self::decode_inner(&buf[pos..], depth + 1, walk)?;
         pos += base_consumed;
 
         let vlen = base_dt.map(|base| {
@@ -2032,7 +2080,7 @@ impl DatatypeMessage {
         version: u8,
         size: u32,
         depth: usize,
-        versions: &mut Vec<DatatypeNodeVersion>,
+        walk: &mut Walk,
     ) -> FormatResult<(Node, usize)> {
         // A version-1 array is read as version 2: `H5O_DTYPE_CHECK_VERSION`
         // upgrades it unless libhdf5 was built with strict format checks.
@@ -2078,7 +2126,7 @@ impl DatatypeMessage {
         }
 
         // Base datatype
-        let (base_dt, base_consumed) = Self::decode_inner(&buf[pos..], depth + 1, versions)?;
+        let (base_dt, base_consumed) = Self::decode_inner(&buf[pos..], depth + 1, walk)?;
         let stored = stored_size(&buf[pos..]);
         let expected = dims
             .iter()
@@ -2743,6 +2791,24 @@ mod tests {
         assert!(
             matches!(&err, FormatError::UnsupportedFeature(m) if m.contains("VAX")),
             "unexpected error: {err:?}"
+        );
+    }
+
+    /// A VAX float leaving most of its bits unused is refused where libhdf5
+    /// checks that, so it is named only where libhdf5 reads it.
+    #[test]
+    fn vax_float_with_unusual_unused_bits_is_named_only_where_relaxed() {
+        let mut msg = VAX_F8_MESSAGE;
+        msg[10] = 31;
+        let strict = DatatypeMessage::decode_in(&msg, || Ok::<_, FormatError>(false)).unwrap_err();
+        assert!(
+            matches!(&strict, FormatError::InvalidData(m) if m.contains("unused bits")),
+            "{strict:?}"
+        );
+        let relaxed = DatatypeMessage::decode(&msg, &ctx()).unwrap_err();
+        assert!(
+            matches!(&relaxed, FormatError::UnsupportedFeature(m) if m.contains("VAX")),
+            "{relaxed:?}"
         );
     }
 
