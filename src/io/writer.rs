@@ -3065,6 +3065,9 @@ pub(crate) enum TypeHeader {
         header: ObjectHeader,
         format: ObjectFormat,
         unseen: u32,
+        /// Why the attributes `header` carries do not read back whole, if
+        /// they do not.
+        unread: Option<String>,
     },
 }
 
@@ -3072,7 +3075,11 @@ impl CommittedDatatype {
     /// A type a reopen found, before the links naming it are placed in the
     /// group registry, and the header the file holds for it.
     fn carried(parts: DatatypeParts) -> (Self, OnDiskHeader) {
-        let DatatypeParts { datatype, stored } = parts;
+        let DatatypeParts {
+            datatype,
+            stored,
+            unread,
+        } = parts;
         let crate::io::object_header_io::StoredHeader {
             mut header,
             blocks,
@@ -3093,6 +3100,7 @@ impl CommittedDatatype {
                 header,
                 format,
                 unseen: 0,
+                unread,
             },
             header_addr,
         };
@@ -3576,10 +3584,16 @@ struct DenseCarry {
     link_counter: Option<u64>,
 }
 
-/// A committed datatype the reopen found: the type, and its header as stored.
+/// A committed datatype the reopen found: the type, its header as stored,
+/// and why its attributes do not read back whole, if they do not.
 struct DatatypeParts {
     datatype: DatatypeMessage,
     stored: crate::io::object_header_io::StoredHeader,
+    unread: Option<String>,
+}
+
+fn unread_attributes(e: impl std::fmt::Display) -> String {
+    format!("its attributes do not read back whole: {e}")
 }
 
 /// A modelled object, as the walk hands it to the registry rebuild. A group's
@@ -3784,7 +3798,7 @@ impl<'a> ReopenWalk<'a> {
             match take_reopened_attributes(collected, &format!("the object at {addr:#x}")) {
                 Ok(a) => AttributeSet::Read(a),
                 Err(e) => {
-                    let why = format!("its attributes do not read back whole: {e}");
+                    let why = unread_attributes(e);
                     // Dense storage this writer cannot read may hold
                     // shared-message heap IDs a rebuilt table would orphan.
                     if dense_attrs.take().is_some() && self.shares {
@@ -4096,6 +4110,7 @@ impl<'a> ReopenWalk<'a> {
                     Ok(stored) => Ok(ObjectPlan::Datatype(Box::new(DatatypeParts {
                         datatype,
                         stored,
+                        unread: attributes.unread().map(str::to_string),
                     }))),
                     Err(e) => Ok(ObjectPlan::preserve(
                         kind,
@@ -6447,6 +6462,24 @@ impl AttributeSet {
             Self::Unread(why) => Err(crate::io::IoError::Unsupported(why.clone())),
         }
     }
+
+    fn unread(&self) -> Option<&str> {
+        match self {
+            Self::Read(_) => None,
+            Self::Unread(why) => Some(why),
+        }
+    }
+}
+
+/// What one change lets go of, each a reference a committed type's count
+/// may hold: the datasets and groups it frees, a name of a type, or an
+/// attribute it removes.
+#[derive(Default)]
+struct Release<'a> {
+    datasets: Vec<usize>,
+    groups: Vec<usize>,
+    type_link: Option<(usize, usize)>,
+    attribute: Option<(AttrScope, &'a str)>,
 }
 
 /// Which object's attribute list a prepared dense layout belongs to.
@@ -7841,10 +7874,22 @@ impl Hdf5Writer {
                     if crate::io::reader::ObjectClass::of(&stored.header)
                         == Some(crate::io::reader::ObjectClass::Datatype) =>
                 {
+                    let collected = crate::io::reader::collect_object_attributes(
+                        &handle,
+                        &meta,
+                        &stored.header,
+                        stored.format,
+                        addr,
+                    );
+                    let unread =
+                        take_reopened_attributes(collected, &format!("the object at {addr:#x}"))
+                            .err()
+                            .map(unread_attributes);
                     type_at.insert(addr, types.len());
                     let (t, held) = CommittedDatatype::carried(DatatypeParts {
                         datatype: datatype.clone(),
                         stored,
+                        unread,
                     });
                     type_headers.insert(t.addr(), held);
                     types.push(t);
@@ -9163,6 +9208,8 @@ impl Hdf5Writer {
     /// delete leaves fewer than `min_dense` or none, so what the set is
     /// after this delete depends on what it was before it.
     fn unlink(&self, name: &str, held: Held) -> IoResult<()> {
+        let release = self.released_by(&held);
+        self.refuse_freeing_unread(&release, &format!("delete '/{name}'"))?;
         let (parent, leaf) = self.split_parent(name)?;
         let (scope, order) = match parent {
             None => (LinkScope::Root, self.root_track_order.links),
@@ -9187,7 +9234,7 @@ impl Hdf5Writer {
             }
         };
         let dense = self.links_dense(scope, tally.count, !tally.oversized.is_empty());
-        self.remove_held(name, held)?;
+        self.remove_held(name, held, &release)?;
         self.relink(scope);
         // A delete takes exactly the one link out of its group: a surviving
         // hard link to the object takes its place in its own group.
@@ -9212,10 +9259,43 @@ impl Hdf5Writer {
         Ok(())
     }
 
-    fn remove_held(&self, name: &str, held: Held) -> IoResult<()> {
+    /// What removing the link `held` lets go of: the dataset it names, when
+    /// no other hard link keeps it; the group and what no outside link keeps
+    /// of its subtree; or the name of a committed type.
+    fn released_by(&self, held: &Held) -> Release<'static> {
+        match *held {
+            Held::Dataset(idx) => {
+                let kept = self
+                    .hard_links_to(HardLinkTarget::Dataset(idx))
+                    .into_iter()
+                    .any(|(_, parent)| self.hard_link_alive(parent, HardLinkTarget::Dataset(idx)));
+                Release {
+                    datasets: if kept { Vec::new() } else { vec![idx] },
+                    ..Release::default()
+                }
+            }
+            Held::Group(gidx) => {
+                let (datasets, groups) = self.freed_by_group(gidx);
+                Release {
+                    datasets,
+                    groups,
+                    ..Release::default()
+                }
+            }
+            Held::Datatype(i, at) => Release {
+                type_link: Some((i, at)),
+                ..Release::default()
+            },
+            Held::HardLink(..) | Held::SymbolicLink(_) | Held::PreservedLink(_) => {
+                Release::default()
+            }
+        }
+    }
+
+    fn remove_held(&self, name: &str, held: Held, release: &Release<'_>) -> IoResult<()> {
         match held {
             Held::Dataset(idx) => self.unlink_dataset(idx, name),
-            Held::Group(gidx) => self.unlink_group(gidx, &format!("/{name}")),
+            Held::Group(gidx) => self.unlink_group(gidx, &format!("/{name}"), release),
             Held::Datatype(i, at) => {
                 self.committed_datatypes.lock()[i].links.remove(at);
                 self.dirty_type_headers([i]);
@@ -9279,7 +9359,6 @@ impl Hdf5Writer {
             return Ok(());
         }
         self.refuse_freeing_unseen([HardLinkTarget::Dataset(idx)], name)?;
-        self.refuse_freeing_unread(&[idx], &[], name)?;
         refs[idx].lock().deleted = true;
         // Remove from parent group's child_datasets
         for grp in self.group_refs() {
@@ -9320,29 +9399,20 @@ impl Hdf5Writer {
         }
     }
 
-    /// Unlink group `gidx` by its own name `name` (with its leading `/`):
-    /// see [`delete_group`](Self::delete_group).
-    fn unlink_group(&self, gidx: usize, name: &str) -> IoResult<()> {
-        let (mut subtree_ds, mut subtree_gs) = (Vec::new(), Vec::new());
-        self.collect_live_subtree(gidx, &mut subtree_ds, &mut subtree_gs);
-        self.refuse_freeing_unseen(
-            subtree_ds
-                .into_iter()
-                .map(HardLinkTarget::Dataset)
-                .chain(subtree_gs.into_iter().map(HardLinkTarget::Group)),
-            name,
-        )?;
-
-        // A link is "outside" when its parent group does not die with the
-        // subtree; only outside links can keep their targets alive.
-        fn outside(parent: Option<usize>, doomed_gs: &[usize]) -> bool {
-            match parent {
-                None => true,
-                Some(pi) => !doomed_gs.contains(&pi),
-            }
+    /// A link is "outside" when its parent group does not die with the
+    /// subtree; only outside links can keep their targets alive.
+    fn outside(parent: Option<usize>, doomed_gs: &[usize]) -> bool {
+        match parent {
+            None => true,
+            Some(pi) => !doomed_gs.contains(&pi),
         }
-        // What the promotions below leave to free, worked out before any of
-        // them moves anything, so that a refusal leaves the model as it was.
+    }
+
+    /// What unlinking group `gidx` by its own name frees: the datasets and
+    /// groups of its subtree the promotions in
+    /// [`unlink_group`](Self::unlink_group) leave, worked out before any of
+    /// them moves anything, so that a refusal leaves the model as it was.
+    fn freed_by_group(&self, gidx: usize) -> (Vec<usize>, Vec<usize>) {
         let mut spared: Vec<usize> = Vec::new();
         let (freed_ds, freed_gs) = loop {
             let (mut ds, mut gs) = (Vec::new(), spared.clone());
@@ -9354,7 +9424,7 @@ impl Hdf5Writer {
                 .find_map(|(_, parent, target)| match target {
                     HardLinkTarget::Group(gi)
                         if self.hard_link_alive(parent, target)
-                            && outside(parent, &gs)
+                            && Self::outside(parent, &gs)
                             && gs.contains(&gi) =>
                     {
                         Some(gi)
@@ -9375,11 +9445,26 @@ impl Hdf5Writer {
                     .into_iter()
                     .any(|(_, parent)| {
                         self.hard_link_alive(parent, HardLinkTarget::Dataset(di))
-                            && outside(parent, &freed_gs)
+                            && Self::outside(parent, &freed_gs)
                     })
             })
             .collect();
-        self.refuse_freeing_unread(&freed_ds, &freed_gs, name)?;
+        (freed_ds, freed_gs)
+    }
+
+    /// Unlink group `gidx` by its own name `name` (with its leading `/`):
+    /// see [`delete_group`](Self::delete_group). `release` is what
+    /// [`freed_by_group`](Self::freed_by_group) found it frees.
+    fn unlink_group(&self, gidx: usize, name: &str, release: &Release<'_>) -> IoResult<()> {
+        let (mut subtree_ds, mut subtree_gs) = (Vec::new(), Vec::new());
+        self.collect_live_subtree(gidx, &mut subtree_ds, &mut subtree_gs);
+        self.refuse_freeing_unseen(
+            subtree_ds
+                .into_iter()
+                .map(HardLinkTarget::Dataset)
+                .chain(subtree_gs.into_iter().map(HardLinkTarget::Group)),
+            name,
+        )?;
 
         // A group an outside link names survives, re-homed with its whole
         // subtree under the link. Each promotion moves that subtree out of
@@ -9398,7 +9483,7 @@ impl Hdf5Writer {
                 .find_map(|(slot, parent, target)| match target {
                     HardLinkTarget::Group(gi)
                         if self.hard_link_alive(parent, target)
-                            && outside(parent, &doomed_gs)
+                            && Self::outside(parent, &doomed_gs)
                             && doomed_gs.contains(&gi) =>
                     {
                         Some((slot, gi))
@@ -9436,7 +9521,7 @@ impl Hdf5Writer {
                 .into_iter()
                 .find_map(|(slot, parent)| {
                     (self.hard_link_alive(parent, HardLinkTarget::Dataset(di))
-                        && outside(parent, &doomed_gs))
+                        && Self::outside(parent, &doomed_gs))
                     .then_some(slot)
                 });
             if let Some(slot) = promote {
@@ -9446,7 +9531,7 @@ impl Hdf5Writer {
         debug_assert!({
             let (mut ds, mut gs) = (Vec::new(), Vec::new());
             self.collect_live_subtree(gidx, &mut ds, &mut gs);
-            ds == freed_ds && gs == freed_gs
+            ds == release.datasets && gs == release.groups
         });
 
         let mut ds_deleted = Vec::new();
@@ -9495,40 +9580,56 @@ impl Hdf5Writer {
         )))
     }
 
-    /// Refuse a delete that would free an object whose attributes do not
-    /// read: freeing one decodes each of its messages (`H5O__delete_mesg`,
-    /// H5Omessage.c:1912 at eeba6ab8), and libhdf5 fails there, the link
-    /// still in place.
-    fn refuse_freeing_unread(
-        &self,
-        datasets: &[usize],
-        groups: &[usize],
-        name: &str,
-    ) -> IoResult<()> {
-        let unread = |attributes: &AttributeSet, path: &str| match attributes {
-            AttributeSet::Unread(why) => Some(format!(
-                "cannot delete '{name}': it would free '{path}', and {why}"
-            )),
-            AttributeSet::Read(_) => None,
+    /// Refuse to `what` where it would free an object whose attributes do
+    /// not read: freeing one decodes each of its messages
+    /// (`H5O__delete_mesg`, H5Omessage.c:1912 at eeba6ab8), and libhdf5 fails
+    /// there, the link or attribute still in place. The one check every
+    /// release passes, for each kind of object it frees: the datasets and
+    /// groups it names, and each committed type nothing reaches once it is
+    /// let go of.
+    fn refuse_freeing_unread(&self, release: &Release<'_>, what: &str) -> IoResult<()> {
+        let refuse = |path: &str, why: &str| {
+            Err(crate::io::IoError::Unsupported(format!(
+                "cannot {what}: it would free '{path}', and {why}"
+            )))
         };
-        let refused = datasets
-            .iter()
-            .find_map(|&i| {
-                let ds = self.ds(i);
-                let m = ds.lock();
-                unread(&m.attributes, &m.name)
-            })
-            .or_else(|| {
-                groups.iter().find_map(|&gi| {
-                    let grp = self.grp(gi);
-                    let g = grp.lock();
-                    unread(&g.attributes, &g.name)
-                })
-            });
-        match refused {
-            Some(why) => Err(crate::io::IoError::Unsupported(why)),
-            None => Ok(()),
+        for &i in &release.datasets {
+            let ds = self.ds(i);
+            let m = ds.lock();
+            if let Some(why) = m.attributes.unread() {
+                return refuse(&m.name, why);
+            }
         }
+        for &gi in &release.groups {
+            let grp = self.grp(gi);
+            let g = grp.lock();
+            if let Some(why) = g.attributes.unread() {
+                return refuse(&g.name, why);
+            }
+        }
+        let count = self.committed_datatypes.lock().len();
+        for i in 0..count {
+            let (why, link, addr) = {
+                let reg = self.committed_datatypes.lock();
+                let TypeHeader::Carried {
+                    unread: Some(why), ..
+                } = &reg[i].source
+                else {
+                    continue;
+                };
+                (why.clone(), reg[i].links.first().cloned(), reg[i].addr())
+            };
+            if self.committed_datatype_refcount(i) > 0
+                && self.committed_datatype_refcount_without(i, release) == 0
+            {
+                let path = link.map_or_else(
+                    || format!("the committed datatype at {addr:#x}"),
+                    |l| format!("/{}", self.link_full_path(l.parent, &l.name)),
+                );
+                return refuse(&path, &why);
+            }
+        }
+        Ok(())
     }
 
     /// Collect the live (not soft-deleted) members of `gidx`'s subtree,
@@ -10570,51 +10671,71 @@ impl Hdf5Writer {
     /// means nothing reaches it at all — the group holding its name was
     /// deleted and no dataset shares it — and then it is not written.
     fn committed_datatype_refcount(&self, index: usize) -> u32 {
+        self.committed_datatype_refcount_without(index, &Release::default())
+    }
+
+    /// [`committed_datatype_refcount`](Self::committed_datatype_refcount)
+    /// once `release` is let go of.
+    fn committed_datatype_refcount_without(&self, index: usize, release: &Release<'_>) -> u32 {
         let (parents, unseen) = {
             let reg = self.committed_datatypes.lock();
             let unseen = match reg[index].source {
                 TypeHeader::Carried { unseen, .. } => unseen,
                 TypeHeader::Built { .. } => 0,
             };
-            let parents: Vec<Option<usize>> = reg[index].links.iter().map(|l| l.parent).collect();
+            let parents: Vec<Option<usize>> = reg[index]
+                .links
+                .iter()
+                .enumerate()
+                .filter(|&(at, _)| release.type_link != Some((index, at)))
+                .map(|(_, l)| l.parent)
+                .collect();
             (parents, unseen)
         };
         let linked = parents
             .into_iter()
-            .filter(|&parent| self.parent_alive(parent))
+            .filter(|&parent| {
+                self.parent_alive(parent) && parent.is_none_or(|p| !release.groups.contains(&p))
+            })
             .count() as u32;
         // An unread set's shares stay in `unseen`, as the reopen counted them.
-        let attribute_shares = |attrs: &AttributeSet| {
+        let attribute_shares = |scope: AttrScope, attrs: &AttributeSet| {
             attrs
                 .modelled()
                 .iter()
-                .filter(|a| self.attribute_type(a) == Some(index))
+                .filter(|a| {
+                    release.attribute != Some((scope, a.name()))
+                        && self.attribute_type(a) == Some(index)
+                })
                 .count() as u32
         };
         let dataset_shares: u32 = self
             .dataset_refs()
             .iter()
-            .map(|d| {
+            .enumerate()
+            .map(|(i, d)| {
                 let m = d.lock();
-                if m.deleted {
+                if m.deleted || release.datasets.contains(&i) {
                     return 0;
                 }
-                u32::from(m.committed_type == Some(index)) + attribute_shares(&m.attributes)
+                u32::from(m.committed_type == Some(index))
+                    + attribute_shares(AttrScope::Dataset(i), &m.attributes)
             })
             .sum();
         let group_shares: u32 = self
             .group_refs()
             .iter()
-            .map(|g| {
+            .enumerate()
+            .map(|(gi, g)| {
                 let g = g.lock();
-                if g.deleted {
+                if g.deleted || release.groups.contains(&gi) {
                     0
                 } else {
-                    attribute_shares(&g.attributes)
+                    attribute_shares(AttrScope::Group(gi), &g.attributes)
                 }
             })
             .sum();
-        let root_shares = attribute_shares(&self.root_attributes.lock());
+        let root_shares = attribute_shares(AttrScope::Root, &self.root_attributes.lock());
         unseen + linked + dataset_shares + group_shares + root_shares
     }
 
@@ -15820,6 +15941,7 @@ impl Hdf5Writer {
             .check_writable(&self.ctx, self.encoding_libver())?;
         let scope = self.attr_scope(target)?;
         self.record_attr_lookup(scope, &attr.name)?;
+        self.refuse_releasing_attribute(scope, &attr.name)?;
         let tracked = self.scope_attr_order(scope).is_tracked();
         // Whatever this name meant before, it means the incoming message now.
         self.forget_attribute_reference(scope, &attr.name);
@@ -16584,6 +16706,17 @@ impl Hdf5Writer {
         Ok(())
     }
 
+    /// Refuse to let go of the attribute `name` of `scope` where that frees a
+    /// committed type libhdf5 cannot free, as `H5Adelete` fails there, ahead
+    /// of the `H5Acreate` of a replacement.
+    fn refuse_releasing_attribute(&self, scope: AttrScope, name: &str) -> IoResult<()> {
+        let release = Release {
+            attribute: Some((scope, name)),
+            ..Release::default()
+        };
+        self.refuse_freeing_unread(&release, &format!("remove attribute '{name}'"))
+    }
+
     /// Take the attribute `name` off `target`'s list, releasing its heap
     /// objects. No-op when absent.
     ///
@@ -16593,6 +16726,7 @@ impl Hdf5Writer {
     fn evict_attr(&self, target: AttrTarget<'_>, name: &str) -> IoResult<AttrOrigin> {
         let scope = self.attr_scope(target)?;
         self.record_attr_lookup(scope, name)?;
+        self.refuse_releasing_attribute(scope, name)?;
         self.forget_attribute_reference(scope, name);
         let old = self.with_attr_list(target, |attrs| {
             attrs
