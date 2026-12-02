@@ -8741,10 +8741,11 @@ pub(crate) struct HandleBlockReader<'a> {
 pub struct ObjectAttributes {
     entries: Vec<AttributeEntry>,
     incomplete: Option<Incomplete>,
-    /// A version-2 header with no attribute info message, whose attributes
-    /// `H5O__attr_count_real` counts as none (H5Oattribute.c:1640 at
-    /// eeba6ab8) though they list and open.
-    counts_none: bool,
+    /// The count `H5O__attr_count_real` gives when it is not the number of
+    /// attributes read: none for a version-2 header with no attribute info
+    /// message, whose attributes still list and open (H5Oattribute.c:1640 at
+    /// eeba6ab8), and libhdf5's running `nattrs` in a writer's session.
+    count: Option<u64>,
     /// This object's own attribute creation-order policy, from the header
     /// flag bits `H5Pget_attr_creation_order` reads back
     /// (`attribute_creation_order`) — a structural fact about the header,
@@ -8761,12 +8762,12 @@ impl ObjectAttributes {
         entries: Vec<AttributeEntry>,
         creation_order: CreationOrder,
         storage: AttributeStorage,
-        counts_none: bool,
+        count: u64,
     ) -> Self {
         Self {
             entries,
             incomplete: None,
-            counts_none,
+            count: Some(count),
             creation_order,
             storage,
         }
@@ -8896,12 +8897,6 @@ impl ObjectAttributes {
         self.storage
     }
 
-    /// Whether the header holds no attribute info message where its version
-    /// counts attributes by one.
-    pub(crate) fn counts_none(&self) -> bool {
-        self.counts_none
-    }
-
     /// This object's own attribute count as `H5Oget_info().num_attrs`
     /// reports it — the object header's count, not necessarily the same
     /// enumeration path as [`ordered_names`](Self::ordered_names).
@@ -8910,8 +8905,8 @@ impl ObjectAttributes {
     /// this set was read from, without decoding a member, so one that did not
     /// decode still counts; only a store that could not be walked has none.
     pub fn header_count(&self, owner: &str) -> IoResult<u64> {
-        if self.counts_none {
-            return Ok(0);
+        if let Some(count) = self.count {
+            return Ok(count);
         }
         let read = self.entries.len() as u64;
         match &self.incomplete {
@@ -9143,8 +9138,9 @@ pub(crate) fn collect_object_attributes(
     };
     let mut attrs = ObjectAttributes {
         creation_order: header.attribute_creation_order(),
-        counts_none: format == ObjectFormat::Modern
-            && !header.messages.iter().any(|m| m.msg_type == MSG_ATTR_INFO),
+        count: (format == ObjectFormat::Modern
+            && !header.messages.iter().any(|m| m.msg_type == MSG_ATTR_INFO))
+        .then_some(0),
         ..ObjectAttributes::default()
     };
     // The message envelope carries a creation index only when the header says
