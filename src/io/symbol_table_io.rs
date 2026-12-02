@@ -21,8 +21,8 @@
 use crate::format::btree_v1::{check_child_level, BTreeV1Node};
 use crate::format::free_space::FreeSpaceClass;
 use crate::format::local_heap::{
-    local_heap_get_string, local_heap_header_size, LocalHeapHeader, LocalHeapImage,
-    LOCAL_HEAP_FREE_NULL,
+    check_free_list, local_heap_get_string, local_heap_header_size, LocalHeapHeader,
+    LocalHeapImage, LOCAL_HEAP_FREE_NULL,
 };
 use crate::format::superblock::{SymbolTableCache, SymbolTableEntry};
 use crate::format::symbol_table::SymbolTableNode;
@@ -132,6 +132,7 @@ pub(crate) fn load_local_heap(
         Some(end) => image[prefix..end].to_vec(),
         None => handle.read_at(header.data_addr, header.data_size as usize)?,
     };
+    check_free_list(header.free_list_offset, &data, ss)?;
     Ok((header, data))
 }
 

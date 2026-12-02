@@ -8781,7 +8781,11 @@ mod tests {
         file.push(0); // version
         file.extend_from_slice(&[0u8; 3]); // reserved
         write_le(&mut file, heap_data_size as u64, ss); // data_size
-        write_le(&mut file, u64::MAX, ss); // free_list_offset (none)
+        write_le(
+            &mut file,
+            crate::format::local_heap::LOCAL_HEAP_FREE_NULL,
+            ss,
+        ); // free_list_offset (none)
         write_le(&mut file, heap_data_addr, sa); // data_addr
         while file.len() < (heap_hdr_addr as usize + heap_hdr_size_aligned) {
             file.push(0);
