@@ -3649,6 +3649,15 @@ enum ToMemory<'a> {
 }
 
 impl<'a> ToMemory<'a> {
+    /// Whether the read writes every byte of its destination, rather than
+    /// converting over some that it keeps.
+    fn writes_whole(&self) -> bool {
+        match self {
+            Self::Virtual(mem) => Conversion::writes_whole_into(mem),
+            Self::Stored(cast) => cast.as_ref().is_none_or(Conversion::writes_whole),
+        }
+    }
+
     fn of(info: &DatasetReadInfo, mem: &'a DatatypeMessage) -> IoResult<Self> {
         Ok(match info.layout {
             DataLayoutMessage::Virtual { .. } => Self::Virtual(mem),
@@ -3764,9 +3773,16 @@ fn rank_arrays<const N: usize>(words: &mut Vec<u64>, rank: usize) -> [&mut [u64]
     })
 }
 
-/// Read the elements `placements` take from `source` into `out`, through
-/// `read_source_box(starts, counts, buf, dst)`, which fills `buf` with one
-/// box of the source.
+/// How [`read_placements`] reads one box of its source: `read(starts,
+/// counts, buf, dst)` fills `buf` with it, writing every byte of `buf` when
+/// `whole`, and otherwise converting over the bytes `buf` holds.
+struct SourceRead<F> {
+    read: F,
+    whole: bool,
+}
+
+/// Read the elements `placements` take from `source` into `out`, one box of
+/// it at a time through `source_read`.
 ///
 /// The two sides are paired element by element in their own iteration
 /// order — `H5S_select_project_intersection` (H5Sselect.c:2402) walks a VDS
@@ -3776,11 +3792,12 @@ fn rank_arrays<const N: usize>(words: &mut Vec<u64>, rank: usize) -> [&mut [u64]
 /// 2x4 dataset legitimately fills two 1x4 blocks of a virtual dataset.
 ///
 /// A source box is read once, over the bounding box of what is taken from
-/// it, when that is at most twice what is taken; otherwise each taken
-/// stretch is read on its own, straight into `out`, which must already hold
-/// its pages. `takes` and `words` are scratch.
+/// it, when that is at most twice what is taken and the read is whole;
+/// otherwise each taken stretch is read on its own, straight into `out`,
+/// which must already hold its pages and keeps the bytes such a read leaves.
+/// `takes` and `words` are scratch.
 fn read_placements(
-    mut read_source_box: impl FnMut(&[u64], &[u64], &mut [u8], ReadDst) -> IoResult<()>,
+    source_read: SourceRead<impl FnMut(&[u64], &[u64], &mut [u8], ReadDst) -> IoResult<()>>,
     source: &ResolvedSelection,
     placements: &[Placement],
     element_size: u64,
@@ -3788,6 +3805,10 @@ fn read_placements(
     takes: &mut Vec<(usize, Take)>,
     words: &mut Vec<u64>,
 ) -> IoResult<()> {
+    let SourceRead {
+        read: mut read_source_box,
+        whole,
+    } = source_read;
     takes.clear();
     let (mut si, mut run_pos) = (0usize, 0u64);
     for p in placements {
@@ -3836,7 +3857,7 @@ fn read_placements(
         }
         let span = crate::format::messages::dataspace::element_count(sub);
         let wanted: u64 = group.iter().map(|(_, t)| t.len).sum();
-        if let Some(span) = span.filter(|&s| group.len() > 1 && s <= 2 * wanted) {
+        if let Some(span) = span.filter(|&s| whole && group.len() > 1 && s <= 2 * wanted) {
             for (s, (b, l)) in sub_start.iter_mut().zip(box_start.iter().zip(&*lo)) {
                 *s = b + l;
             }
@@ -8124,7 +8145,7 @@ impl Hdf5Reader {
             starts,
             counts,
             depth,
-            ..
+            dst,
         } = sel;
         let info = &self.datasets[pos];
         let name = &info.name;
@@ -8138,6 +8159,12 @@ impl Hdf5Reader {
         // `counts` would otherwise read as a scalar's one element.
         if counts.contains(&0) || info.dataspace.is_null() {
             return Ok(());
+        }
+        // A source converts over the bytes its place in `out` holds, as
+        // H5Dread converts over the caller's buffer (H5Dscatgath.c:551-553 at
+        // eeba6ab8); a buffer allocated for this read holds none to keep.
+        if dst == ReadDst::Fresh && !Conversion::writes_whole_into(mem) {
+            out.fill(0);
         }
         let dims = view.dims(info);
         let element_size = mem.element_size() as u64;
@@ -8251,17 +8278,20 @@ impl Hdf5Reader {
                 )));
             }
             read_placements(
-                |starts, counts, buf, dst| {
-                    let sel = SliceRead {
-                        origin,
-                        view: &src.view,
-                        starts,
-                        counts,
-                        depth: depth + 1,
-                        dst,
-                    };
-                    src.reader
-                        .read_source_box_into(src.pos, &sel, &to_memory, buf)
+                SourceRead {
+                    read: |starts: &[u64], counts: &[u64], buf: &mut [u8], dst: ReadDst| {
+                        let sel = SliceRead {
+                            origin,
+                            view: &src.view,
+                            starts,
+                            counts,
+                            depth: depth + 1,
+                            dst,
+                        };
+                        src.reader
+                            .read_source_box_into(src.pos, &sel, &to_memory, buf)
+                    },
+                    whole: to_memory.writes_whole(),
                 },
                 &source_sel,
                 &placements,
@@ -8313,16 +8343,14 @@ impl Hdf5Reader {
         check_box(sel.view.dims(info), sel.starts, sel.counts)?;
         let stored_len = saturating_byte_len(sel.counts, info.datatype.element_size() as u64);
         let mut stored = alloc_tiled_fill(crate::format::bytes::to_usize(stored_len)?, None)?;
+        if sel.dst == ReadDst::Fresh && !cast.writes_whole() {
+            out.fill(0);
+        }
         let sel = SliceRead {
             dst: ReadDst::Fresh,
             ..*sel
         };
         self.read_slice_into_unconverted(pos, &sel, &mut stored)?;
-        // A read defines every byte of `out`; what a conversion leaves
-        // unwritten is the zeroed buffer a caller of H5Dread hands it.
-        if !cast.writes_whole() {
-            out.fill(0);
-        }
         Ok(cast.apply(&stored, out)?)
     }
 
@@ -8996,16 +9024,19 @@ impl Hdf5Reader {
             &mut words,
         )?;
         read_placements(
-            |starts, counts, buf, dst| {
-                let sel = SliceRead {
-                    origin,
-                    view,
-                    starts,
-                    counts,
-                    depth: 0,
-                    dst,
-                };
-                self.read_slice_into_unconverted(pos, &sel, buf)
+            SourceRead {
+                read: |starts: &[u64], counts: &[u64], buf: &mut [u8], dst: ReadDst| {
+                    let sel = SliceRead {
+                        origin,
+                        view,
+                        starts,
+                        counts,
+                        depth: 0,
+                        dst,
+                    };
+                    self.read_slice_into_unconverted(pos, &sel, buf)
+                },
+                whole: ToMemory::of(info, datatype)?.writes_whole(),
             },
             &src_sel.resolve(dims)?,
             &placements,
