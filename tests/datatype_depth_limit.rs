@@ -1,7 +1,7 @@
 //! Every recursive operation on a datatype nested as deep as the crate
-//! allows (512 levels), each on a thread with the 2 MiB stack Rust gives a
-//! spawned thread; one level more is refused where a type is decoded, and so
-//! where one is written.
+//! allows (512 levels), each on a thread with a 1 MiB stack, half what Rust
+//! gives a spawned thread; one level more is refused where a type is
+//! decoded, and so where one is written.
 
 use rust_hdf5::format::messages::datatype::{CompoundMember, DatatypeMessage};
 use rust_hdf5::format::{FormatContext, FormatError};
@@ -16,10 +16,10 @@ fn ctx() -> FormatContext {
     }
 }
 
-fn on_2mib<T: Send>(f: impl FnOnce() -> T + Send) -> T {
+fn on_1mib<T: Send>(f: impl FnOnce() -> T + Send) -> T {
     std::thread::scope(|s| {
         std::thread::Builder::new()
-            .stack_size(2 << 20)
+            .stack_size(1 << 20)
             .spawn_scoped(s, f)
             .unwrap()
             .join()
@@ -56,30 +56,30 @@ fn named<T>(r: Result<T, FormatError>) -> bool {
 }
 
 #[test]
-fn every_operation_runs_at_the_depth_limit_on_a_2_mib_thread() {
+fn every_operation_runs_at_the_depth_limit_on_a_1_mib_thread() {
     for kind in ["compound", "array", "vlen"] {
         let dt = nested(kind, LIMIT);
-        let bytes = on_2mib(|| dt.encode(&ctx()));
-        on_2mib(|| dt.encode_at(&ctx(), LibverBound::V18));
-        let (back, used) = on_2mib(|| DatatypeMessage::decode(&bytes, &ctx()).unwrap());
+        let bytes = on_1mib(|| dt.encode(&ctx()));
+        on_1mib(|| dt.encode_at(&ctx(), LibverBound::V18));
+        let (back, used) = on_1mib(|| DatatypeMessage::decode(&bytes, &ctx()).unwrap());
         assert_eq!(used, bytes.len(), "{kind}");
-        let versions = on_2mib(|| DatatypeMessage::decode_versions(&bytes).unwrap());
+        let versions = on_1mib(|| DatatypeMessage::decode_versions(&bytes).unwrap());
         assert_eq!(versions.len(), LIMIT + 1, "{kind}");
-        assert!(on_2mib(|| back == dt), "{kind}");
-        on_2mib(|| format!("{dt}"));
-        on_2mib(|| format!("{dt:?}"));
-        let copy = on_2mib(|| dt.clone());
-        on_2mib(move || drop(copy));
-        assert!(!on_2mib(|| dt.contains_byte_order(ByteOrder::BigEndian)));
-        on_2mib(|| dt.is_relocatable());
-        on_2mib(|| dt.element_size());
-        on_2mib(|| dt.message_version(LibverBound::Earliest));
+        assert!(on_1mib(|| back == dt), "{kind}");
+        on_1mib(|| format!("{dt}"));
+        on_1mib(|| format!("{dt:?}"));
+        let copy = on_1mib(|| dt.clone());
+        on_1mib(move || drop(copy));
+        assert!(!on_1mib(|| dt.contains_byte_order(ByteOrder::BigEndian)));
+        on_1mib(|| dt.is_relocatable());
+        on_1mib(|| dt.element_size());
+        on_1mib(|| dt.message_version(LibverBound::Earliest));
 
         let path = std::env::temp_dir().join(format!(
             "datatype_depth_limit_{kind}_{}.h5",
             std::process::id()
         ));
-        on_2mib(|| {
+        on_1mib(|| {
             let f = H5File::create(&path).unwrap();
             f.commit_datatype("t", dt.clone()).unwrap();
             if kind != "vlen" {
@@ -114,7 +114,7 @@ fn every_operation_runs_at_the_depth_limit_on_a_2_mib_thread() {
 /// A complex type is only read, and named rather than modelled, so a chain
 /// of them decodes to the name at the limit and to the depth error past it.
 #[test]
-fn nested_complex_types_decode_to_the_depth_limit_on_a_2_mib_thread() {
+fn nested_complex_types_decode_to_the_depth_limit_on_a_1_mib_thread() {
     let complex = |depth: usize| {
         let mut out = [0x5B, 0x01, 0, 0, 16, 0, 0, 0].repeat(depth);
         out.extend_from_slice(&[
@@ -123,8 +123,8 @@ fn nested_complex_types_decode_to_the_depth_limit_on_a_2_mib_thread() {
         out
     };
     let at = complex(LIMIT);
-    assert!(on_2mib(|| named(DatatypeMessage::decode(&at, &ctx()))));
-    assert!(on_2mib(|| named(DatatypeMessage::decode_versions(&at))));
+    assert!(on_1mib(|| named(DatatypeMessage::decode(&at, &ctx()))));
+    assert!(on_1mib(|| named(DatatypeMessage::decode_versions(&at))));
     let past = complex(LIMIT + 1);
     assert!(too_deep(DatatypeMessage::decode(&past, &ctx())));
     assert!(too_deep(DatatypeMessage::decode_versions(&past)));

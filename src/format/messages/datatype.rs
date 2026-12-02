@@ -363,10 +363,10 @@ struct Walk {
     unused_bits: Option<String>,
 }
 
-/// The deepest a datatype may nest under the outermost message: the costliest
-/// recursive operation on a type, the derived `Debug` of nested compounds at
-/// 1790 bytes a level in a debug build, fits this many levels in half of the
-/// 2 MiB stack of a spawned thread (`tests/datatype_depth_limit.rs`).
+/// The deepest a datatype may nest under the outermost message: in a debug
+/// build every recursive operation on a type this deep runs on a 1 MiB stack,
+/// half what a spawned thread gets, the costliest, cloning nested compounds,
+/// in 862 KiB (`tests/datatype_depth_limit.rs`).
 const MAX_DATATYPE_DEPTH: usize = 512;
 
 /// A compound's header, returning the width of its members' offsets.
@@ -974,7 +974,7 @@ pub struct EnumMember {
 }
 
 /// HDF5 datatype descriptor.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub enum DatatypeMessage {
     FixedPoint {
         size: u32,
@@ -2493,6 +2493,140 @@ impl DatatypeMessage {
             }
         }
         Ok((Self::Reference { size, kind }, 8))
+    }
+}
+
+// ========================================================================= Debug
+
+/// What `#[derive(Debug)]` prints, written out so that the frame every nesting
+/// level pays for holds only the nested variants' fields: a debug build gives
+/// a derived `fmt` one slot per field of every variant.
+impl std::fmt::Debug for DatatypeMessage {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Compound { size, members } => f
+                .debug_struct("Compound")
+                .field("size", size)
+                .field("members", members)
+                .finish(),
+            Self::Enum { base, members } => f
+                .debug_struct("Enum")
+                .field("base", base)
+                .field("members", members)
+                .finish(),
+            Self::VarLenSequence { base } => f
+                .debug_struct("VarLenSequence")
+                .field("base", base)
+                .finish(),
+            Self::Array { dims, base } => f
+                .debug_struct("Array")
+                .field("dims", dims)
+                .field("base", base)
+                .finish(),
+            leaf => leaf.fmt_leaf(f),
+        }
+    }
+}
+
+impl DatatypeMessage {
+    fn fmt_leaf(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::FixedPoint {
+                size,
+                byte_order,
+                signed,
+                bit_offset,
+                bit_precision,
+                lsb_pad,
+                msb_pad,
+            } => f
+                .debug_struct("FixedPoint")
+                .field("size", size)
+                .field("byte_order", byte_order)
+                .field("signed", signed)
+                .field("bit_offset", bit_offset)
+                .field("bit_precision", bit_precision)
+                .field("lsb_pad", lsb_pad)
+                .field("msb_pad", msb_pad)
+                .finish(),
+            Self::FloatingPoint {
+                size,
+                byte_order,
+                sign_location,
+                bit_offset,
+                bit_precision,
+                exponent_location,
+                exponent_size,
+                mantissa_location,
+                mantissa_size,
+                exponent_bias,
+                lsb_pad,
+                msb_pad,
+                internal_pad,
+                normalization,
+            } => f
+                .debug_struct("FloatingPoint")
+                .field("size", size)
+                .field("byte_order", byte_order)
+                .field("sign_location", sign_location)
+                .field("bit_offset", bit_offset)
+                .field("bit_precision", bit_precision)
+                .field("exponent_location", exponent_location)
+                .field("exponent_size", exponent_size)
+                .field("mantissa_location", mantissa_location)
+                .field("mantissa_size", mantissa_size)
+                .field("exponent_bias", exponent_bias)
+                .field("lsb_pad", lsb_pad)
+                .field("msb_pad", msb_pad)
+                .field("internal_pad", internal_pad)
+                .field("normalization", normalization)
+                .finish(),
+            Self::BitField {
+                size,
+                byte_order,
+                bit_offset,
+                bit_precision,
+                lsb_pad,
+                msb_pad,
+            } => f
+                .debug_struct("BitField")
+                .field("size", size)
+                .field("byte_order", byte_order)
+                .field("bit_offset", bit_offset)
+                .field("bit_precision", bit_precision)
+                .field("lsb_pad", lsb_pad)
+                .field("msb_pad", msb_pad)
+                .finish(),
+            Self::Opaque { size, tag } => f
+                .debug_struct("Opaque")
+                .field("size", size)
+                .field("tag", tag)
+                .finish(),
+            Self::FixedString {
+                size,
+                padding,
+                charset,
+            } => f
+                .debug_struct("FixedString")
+                .field("size", size)
+                .field("padding", padding)
+                .field("charset", charset)
+                .finish(),
+            Self::VarLenString { padding, charset } => f
+                .debug_struct("VarLenString")
+                .field("padding", padding)
+                .field("charset", charset)
+                .finish(),
+            Self::Reference { size, kind } => f
+                .debug_struct("Reference")
+                .field("size", size)
+                .field("kind", kind)
+                .finish(),
+            Self::Compound { .. }
+            | Self::Enum { .. }
+            | Self::VarLenSequence { .. }
+            | Self::Array { .. } => unreachable!("nested types are formatted by Debug::fmt"),
+        }
     }
 }
 
