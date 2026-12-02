@@ -4781,7 +4781,8 @@ impl Hdf5Reader {
     /// Resolve every external-file slot's name through the local heap the
     /// EFL message points at (H5Oefl.c decodes only the byte offset; the
     /// string itself lives in a separate on-disk local heap, exactly like a
-    /// v0/v1 group's link names — see [`local_heap_get_string`]).
+    /// v0/v1 group's link names — see [`local_heap_get_string`]). An empty
+    /// name is refused, as `H5O__efl_decode` refuses it (H5Oefl.c:153-154).
     pub(crate) fn resolve_external_file_slots(
         handle: &FileHandle,
         ctx: &FormatContext,
@@ -4794,6 +4795,11 @@ impl Hdf5Reader {
             .iter()
             .map(|slot| {
                 let name = local_heap_get_string(&heap_data, slot.name_offset)?;
+                if name.is_empty() {
+                    return Err(crate::io::IoError::InvalidState(
+                        "invalid external file name".into(),
+                    ));
+                }
                 Ok(ExternalFileSegment {
                     name,
                     offset: slot.offset,

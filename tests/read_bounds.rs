@@ -397,3 +397,42 @@ fn an_external_slot_offset_that_wraps_is_refused() {
 
     cleanup(&path);
 }
+
+/// An external file list slot whose name is the heap's empty string at
+/// offset 0 names no file, and `H5O__efl_decode` refuses it as the dataset
+/// opens ("invalid external file name", H5Oefl.c:153-154) instead of letting
+/// a read look for a file called "".
+#[test]
+fn an_external_slot_with_an_empty_name_is_refused() {
+    let path = unique_tmp("empty_efl_name");
+    let dir = path.parent().unwrap().to_path_buf();
+    std::fs::write(dir.join("raw.bin"), (0..24u8).collect::<Vec<_>>()).unwrap();
+    {
+        let file = H5File::create(&path).unwrap();
+        file.new_dataset::<u8>()
+            .shape([24usize])
+            .external(&[("raw.bin", 0, 24)])
+            .create("e")
+            .unwrap();
+        file.close().unwrap();
+    }
+    let mut needle = 8u64.to_le_bytes().to_vec();
+    needle.extend_from_slice(&0u64.to_le_bytes());
+    needle.extend_from_slice(&24u64.to_le_bytes());
+    patch_unique(&path, &needle, |m| m[..8].fill(0));
+
+    let file = H5File::open(&path).unwrap();
+    let err = file.dataset("e").err().unwrap().to_string();
+    assert!(err.contains("invalid external file name"), "{err}");
+    file.close().unwrap();
+
+    let file = H5File::open_rw(&path).unwrap();
+    let err = file.dataset_writer("e").err().unwrap().to_string();
+    assert!(
+        err.contains("kept exactly as it found it") && err.contains("invalid external file name"),
+        "{err}"
+    );
+    file.close().unwrap();
+
+    cleanup(&path);
+}
