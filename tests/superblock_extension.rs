@@ -393,6 +393,15 @@ fn a_paged_file_rewrites_its_persisted_free_space_managers() {
     let fs = before.file_space_info.clone().expect("file space info");
     assert_eq!(fs.strategy, FileSpaceStrategy::Page);
     assert!(fs.persist);
+    let managers = |path: &PathBuf, addrs: &[u64]| -> Vec<Vec<u8>> {
+        let bytes = std::fs::read(path).unwrap();
+        addrs
+            .iter()
+            .filter(|&&a| a != u64::MAX)
+            .map(|&a| bytes[a as usize..a as usize + 32].to_vec())
+            .collect()
+    };
+    let managers_before = managers(&path, &fs.fs_addr);
 
     append_dataset(&path, "appended");
 
@@ -406,7 +415,11 @@ fn a_paged_file_rewrites_its_persisted_free_space_managers() {
     assert_eq!(after.threshold, fs.threshold);
     assert_eq!(after.page_size, fs.page_size);
     assert_eq!(after.fs_addr.len(), fs.fs_addr.len());
-    assert_ne!(after.fs_addr, fs.fs_addr, "the managers were not rewritten");
+    assert_ne!(
+        managers(&path, &after.fs_addr),
+        managers_before,
+        "the managers were not rewritten"
+    );
     drop(file);
     if let Some(text) = tool_output("h5dump", &["-pBH", path.to_str().unwrap()]) {
         assert!(

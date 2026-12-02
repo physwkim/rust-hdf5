@@ -83,15 +83,21 @@ pub(crate) struct StabLink {
     pub target: StabTarget,
 }
 
-/// The file blocks one symbol table occupies, so a rewrite can free exactly
-/// what it superseded.
+/// The file blocks one symbol table occupies besides the two its Symbol Table
+/// message names, the B-tree's root node and the heap's prefix: what a rewrite
+/// lands over, or a delete frees.
 ///
 /// Collected while reading rather than re-derived afterwards: the SNOD and
 /// tree-node counts are properties of the tree that was there, and a rewrite
 /// that guessed them would either strand blocks or free blocks it still uses.
 #[derive(Debug, Default, Clone)]
 pub(crate) struct StabExtents {
-    pub blocks: Vec<(u64, u64)>,
+    /// The heap's data block, `(address, size)`.
+    pub heap_data: (u64, u64),
+    /// The B-tree's nodes below its root.
+    pub nodes: Vec<u64>,
+    /// The symbol table nodes, in key order.
+    pub snods: Vec<u64>,
 }
 
 /// One symbol-table group's links, and the storage they came out of.
@@ -103,17 +109,14 @@ pub(crate) struct StabContents {
 }
 
 impl StabContents {
-    /// Whether this table holds exactly `links`, in whatever order: then it
-    /// already is their encoding, as libhdf5 leaves it until
-    /// `H5G__stab_insert` or `H5G__stab_remove` (H5Gstab.c:278, :310 at
-    /// eeba6ab8) changes it.
-    pub(crate) fn holds(&self, links: &[StabLink]) -> bool {
-        fn by_name(links: &[StabLink]) -> Vec<&StabLink> {
-            let mut sorted: Vec<&StabLink> = links.iter().collect();
-            sorted.sort_by(|a, b| a.name.cmp(&b.name));
-            sorted
-        }
-        by_name(&self.links) == by_name(links)
+    /// The cache the entry naming `addr` as `name` holds, when this table has
+    /// one: libhdf5 fills a scratch pad as it inserts the entry
+    /// (`H5G__link_to_ent`) and never revisits it.
+    pub(crate) fn cache_of(&self, name: &str, addr: u64) -> Option<Option<Stab>> {
+        self.links.iter().find_map(|l| match l.target {
+            StabTarget::Hard { addr: at, cached } if l.name == name && at == addr => Some(cached),
+            _ => None,
+        })
     }
 }
 
@@ -173,12 +176,7 @@ pub(crate) fn read_stab(
     };
 
     let (heap_hdr, heap_data) = load_local_heap(handle, &meta.ctx, stab.heap_addr)?;
-    out.extents
-        .blocks
-        .push((stab.heap_addr, local_heap_header_size(sa, ss) as u64));
-    out.extents
-        .blocks
-        .push((heap_hdr.data_addr, heap_hdr.data_size));
+    out.extents.heap_data = (heap_hdr.data_addr, heap_hdr.data_size);
 
     let snod_size = meta.btree.symbol_table_node_size(sa, ss);
     let mut walked = WalkedBlocks::default();
@@ -193,8 +191,7 @@ pub(crate) fn read_stab(
         &mut out.extents,
     )?;
 
-    for snod_addr in snod_addrs {
-        out.extents.blocks.push((snod_addr, snod_size as u64));
+    for &snod_addr in &snod_addrs {
         let buf = handle.read_at(snod_addr, snod_size as u64)?;
         let snod = SymbolTableNode::decode(&buf, sa, ss, meta.btree.sym_leaf_max_entries())?;
         for entry in &snod.entries {
@@ -226,6 +223,7 @@ pub(crate) fn read_stab(
             out.links.push(StabLink { name, target });
         }
     }
+    out.extents.snods = snod_addrs;
     Ok(out)
 }
 
@@ -247,7 +245,9 @@ fn collect_snods(
     let node = BTreeV1Node::decode(&buf, sa, ss, meta.btree.snode_max_entries())?;
     check_child_level(node.level, expected)?;
     walked.enter(tree_addr, "symbol table B-tree node")?;
-    extents.blocks.push((tree_addr, node_size as u64));
+    if expected.is_some() {
+        extents.nodes.push(tree_addr);
+    }
     if node.level == 0 {
         for &snod in &node.children {
             walked.enter(snod, "symbol table node")?;
@@ -269,7 +269,8 @@ fn collect_snods(
     Ok(())
 }
 
-/// Lay out and write a fresh symbol table holding exactly `links`.
+/// Lay out and write a symbol table holding exactly `links`: a fresh one, or
+/// one `over` the table it replaces.
 ///
 /// The order of `links` is the order their names go into the heap — creation
 /// order, as libhdf5's incremental inserts leave it — while the entries
@@ -278,12 +279,21 @@ fn collect_snods(
 /// strings). Duplicate names are refused: two entries of one name is a state
 /// `H5G__node_insert` explicitly errors on, and it would make one of the two
 /// links unreachable.
+///
+/// A replacement keeps the two addresses the Symbol Table message names, as
+/// `H5G__stab_insert` and `H5G__stab_remove` (H5Gstab.c:278, :310 at
+/// eeba6ab8) change a table in place: the root node stays where it is when
+/// the tree grows (`H5B_insert`) and so does the heap's prefix
+/// (`H5HL__dblk_realloc`), so neither the group's header nor an entry caching
+/// the table goes stale. Its other blocks are reused, the allocator making up
+/// the difference either way.
 pub(crate) fn write_stab(
     handle: &FileHandle,
     allocator: &FileAllocator,
     meta: &FileMeta,
     links: &[StabLink],
-) -> IoResult<Stab> {
+    over: Option<&StabContents>,
+) -> IoResult<StabContents> {
     let sa = meta.ctx.sizeof_addr as usize;
     let ss = meta.ctx.sizeof_size as usize;
     let cfg = &meta.btree;
@@ -335,35 +345,53 @@ pub(crate) fn write_stab(
         )));
     }
 
-    // The heap comes first so the tree's keys can name offsets in it.
-    let heap_bytes = heap.as_bytes().to_vec();
-    let heap_hdr_size = local_heap_header_size(sa, ss) as u64;
-    let heap_addr = allocator.allocate(heap_hdr_size, FreeSpaceClass::Metadata);
-    let heap_data_addr = allocator.allocate(heap_bytes.len() as u64, FreeSpaceClass::Metadata);
-    let heap_hdr = LocalHeapHeader {
-        data_size: heap_bytes.len() as u64,
-        // A rebuilt heap holds exactly its objects, so there is no free block
-        // to record; `H5HL_FREE_NULL` is how libhdf5 spells that.
-        free_list_offset: LOCAL_HEAP_FREE_NULL,
-        data_addr: heap_data_addr,
-    };
-
     let snod_size = cfg.symbol_table_node_size(sa, ss);
     let node_size = cfg.snode_btree_node_size(sa, ss);
     let leaf_capacity = cfg.sym_leaf_max_entries() as usize;
     let node_capacity = cfg.snode_max_entries() as usize;
+    let mut blocks = StabBlocks::new(allocator, over);
+
+    // The heap comes first so the tree's keys can name offsets in it.
+    let mut heap_bytes = heap.as_bytes().to_vec();
+    let heap_addr = blocks.heap_prefix(local_heap_header_size(sa, ss) as u64);
+    let (heap_data_addr, heap_data_size) = blocks.heap_data(heap_bytes.len() as u64);
+    // A rebuilt heap holds its objects from the start; whatever its block has
+    // past them is one free block at the end, when it is big enough to be one
+    // (`H5HL_SIZEOF_FREE`), and otherwise space no list names, as libhdf5
+    // leaves a remainder too small to describe.
+    let used = heap_bytes.len() as u64;
+    heap_bytes.resize(crate::format::bytes::to_usize(heap_data_size)?, 0);
+    let free_list_offset = if heap_data_size - used >= 2 * ss as u64 {
+        let at = used as usize;
+        heap_bytes[at..at + ss].copy_from_slice(&LOCAL_HEAP_FREE_NULL.to_le_bytes()[..ss]);
+        heap_bytes[at + ss..at + 2 * ss]
+            .copy_from_slice(&(heap_data_size - used).to_le_bytes()[..ss]);
+        used
+    } else {
+        LOCAL_HEAP_FREE_NULL
+    };
+    let heap_hdr = LocalHeapHeader {
+        data_size: heap_data_size,
+        free_list_offset,
+        data_addr: heap_data_addr,
+    };
 
     // Leaves: entries packed into SNODs, each carrying the heap offset of its
     // last (greatest) name as the right bound of its key range.
     let mut pending: Vec<(u64, Vec<u8>)> = Vec::new();
     let mut level: Vec<(u64, u64)> = Vec::new(); // (address, right-bound key)
+    let mut extents = StabExtents {
+        heap_data: (heap_data_addr, heap_data_size),
+        ..StabExtents::default()
+    };
     for chunk in ordered.chunks(leaf_capacity.max(1)) {
         let node = SymbolTableNode {
             entries: chunk.iter().map(|(_, e)| e.clone()).collect(),
         };
-        let addr = allocator.allocate(snod_size as u64, FreeSpaceClass::Metadata);
+        let addr = blocks.snod(snod_size as u64);
         pending.push((addr, node.encode(snod_size, sa, ss)?));
         level.push((addr, chunk[chunk.len() - 1].1.name_offset));
+        extents.snods.push(addr);
     }
 
     // Tree levels, bottom up. An empty group still gets a root node with no
@@ -380,11 +408,18 @@ pub(crate) fn write_stab(
                 .collect()
         };
         // Every address on this level has to exist before any node on it is
-        // encoded: each node stores both its siblings' addresses.
-        let addrs: Vec<u64> = groups
-            .iter()
-            .map(|_| allocator.allocate(node_size as u64, FreeSpaceClass::Metadata))
-            .collect();
+        // encoded: each node stores both its siblings' addresses. A level of
+        // one node is the root.
+        let addrs: Vec<u64> = if groups.len() == 1 {
+            vec![blocks.root(node_size as u64)]
+        } else {
+            let addrs: Vec<u64> = groups
+                .iter()
+                .map(|_| blocks.node(node_size as u64))
+                .collect();
+            extents.nodes.extend(&addrs);
+            addrs
+        };
         let mut next: Vec<(u64, u64)> = Vec::with_capacity(groups.len());
         for (i, group) in groups.iter().enumerate() {
             // Heap offset 0 is the empty string, which sorts below every link
@@ -420,6 +455,7 @@ pub(crate) fn write_stab(
         level = next;
         tree_level += 1;
     };
+    blocks.release_unused(snod_size as u64, node_size as u64);
 
     handle.write_at(heap_addr, &heap_hdr.encode(sa, ss))?;
     handle.write_at(heap_data_addr, &heap_bytes)?;
@@ -427,19 +463,120 @@ pub(crate) fn write_stab(
         handle.write_at(addr, &bytes)?;
     }
 
-    Ok(Stab {
-        btree_addr: root_addr,
-        heap_addr,
+    Ok(StabContents {
+        stab: Stab {
+            btree_addr: root_addr,
+            heap_addr,
+        },
+        links: links.to_vec(),
+        extents,
     })
 }
 
-/// Return the blocks one superseded symbol table occupied to the allocator.
+/// Where one [`write_stab`] puts each block: in the block of the same kind
+/// the table it replaces held, while there is one, and from the allocator
+/// past that.
+struct StabBlocks<'a> {
+    allocator: &'a FileAllocator,
+    over: Option<(Stab, (u64, u64))>,
+    nodes: std::vec::IntoIter<u64>,
+    snods: std::vec::IntoIter<u64>,
+}
+
+impl<'a> StabBlocks<'a> {
+    fn new(allocator: &'a FileAllocator, over: Option<&StabContents>) -> Self {
+        let (nodes, snods) = over.map_or_else(Default::default, |o| {
+            (o.extents.nodes.clone(), o.extents.snods.clone())
+        });
+        Self {
+            allocator,
+            over: over.map(|o| (o.stab, o.extents.heap_data)),
+            nodes: nodes.into_iter(),
+            snods: snods.into_iter(),
+        }
+    }
+
+    fn fresh(&self, size: u64) -> u64 {
+        self.allocator.allocate(size, FreeSpaceClass::Metadata)
+    }
+
+    fn heap_prefix(&self, size: u64) -> u64 {
+        self.over
+            .map_or_else(|| self.fresh(size), |(s, _)| s.heap_addr)
+    }
+
+    /// The data block for `used` bytes of heap: exactly that many in a fresh
+    /// table. A replacement keeps its block while the objects fit and grows
+    /// it as `H5HL_insert` (H5HL.c:596-645 at eeba6ab8) does, doubling, in
+    /// place when the space after it is free and moved otherwise.
+    fn heap_data(&self, used: u64) -> (u64, u64) {
+        let Some((_, (addr, size))) = self.over else {
+            return (self.fresh(used), used);
+        };
+        if used <= size {
+            return (addr, size);
+        }
+        let mut grown = size;
+        while grown < used {
+            grown += grown.max(used - grown);
+        }
+        if self
+            .allocator
+            .try_extend(addr, size, grown - size, FreeSpaceClass::Metadata)
+        {
+            return (addr, grown);
+        }
+        self.allocator.free(addr, size, FreeSpaceClass::Metadata);
+        (self.fresh(grown), grown)
+    }
+
+    fn root(&self, size: u64) -> u64 {
+        self.over
+            .map_or_else(|| self.fresh(size), |(s, _)| s.btree_addr)
+    }
+
+    fn node(&mut self, size: u64) -> u64 {
+        self.nodes.next().unwrap_or_else(|| self.fresh(size))
+    }
+
+    fn snod(&mut self, size: u64) -> u64 {
+        self.snods.next().unwrap_or_else(|| self.fresh(size))
+    }
+
+    /// Free the replaced table's blocks the new one did not need.
+    fn release_unused(self, snod_size: u64, node_size: u64) {
+        for addr in self.snods {
+            self.allocator
+                .free(addr, snod_size, FreeSpaceClass::Metadata);
+        }
+        for addr in self.nodes {
+            self.allocator
+                .free(addr, node_size, FreeSpaceClass::Metadata);
+        }
+    }
+}
+
+/// Return the blocks a symbol table occupies to the allocator, as
+/// `H5G__stab_delete` frees a deleted group's B-tree and heap.
 ///
 /// Metadata throughout: the version-1 B-tree is `H5FD_MEM_BTREE` and the name
 /// heap `H5FD_MEM_LHEAP` (H5B.c, H5HL.c:123), both of which
 /// `H5FD_FLMAP_DICHOTOMY` sends to `H5FD_MEM_SUPER`.
-pub(crate) fn free_stab(allocator: &FileAllocator, extents: &StabExtents) {
-    for &(addr, len) in &extents.blocks {
+pub(crate) fn free_stab(allocator: &FileAllocator, meta: &FileMeta, table: &StabContents) {
+    let sa = meta.ctx.sizeof_addr as usize;
+    let ss = meta.ctx.sizeof_size as usize;
+    let node_size = meta.btree.snode_btree_node_size(sa, ss) as u64;
+    let snod_size = meta.btree.symbol_table_node_size(sa, ss) as u64;
+    let (data_addr, data_size) = table.extents.heap_data;
+    let blocks = [
+        (table.stab.heap_addr, local_heap_header_size(sa, ss) as u64),
+        (data_addr, data_size),
+        (table.stab.btree_addr, node_size),
+    ]
+    .into_iter()
+    .chain(table.extents.nodes.iter().map(|&a| (a, node_size)))
+    .chain(table.extents.snods.iter().map(|&a| (a, snod_size)));
+    for (addr, len) in blocks {
         if addr != 0 && addr != UNDEF_ADDR && len > 0 {
             allocator.free(addr, len, FreeSpaceClass::Metadata);
         }
@@ -515,7 +652,9 @@ mod tests {
             hard("beta", 0x578),
             hard("gamma", 0x688),
         ];
-        let stab = write_stab(&s.handle, &s.allocator, &meta, &links).unwrap();
+        let stab = write_stab(&s.handle, &s.allocator, &meta, &links, None)
+            .unwrap()
+            .stab;
 
         let node_size = meta.btree.snode_btree_node_size(8, 8);
         let tree = BTreeV1Node::decode(
@@ -579,7 +718,9 @@ mod tests {
             hard("alpha", 0x200),
             hard("mike", 0x300),
         ];
-        let stab = write_stab(&s.handle, &s.allocator, &meta, &links).unwrap();
+        let stab = write_stab(&s.handle, &s.allocator, &meta, &links, None)
+            .unwrap()
+            .stab;
         let read = read_stab(&s.handle, &meta, stab).unwrap();
         assert_eq!(
             read.links
@@ -615,7 +756,9 @@ mod tests {
         let links: Vec<StabLink> = (0..count)
             .map(|i| hard(&format!("obj{i:05}"), 0x1000 + i * 8))
             .collect();
-        let stab = write_stab(&s.handle, &s.allocator, &meta, &links).unwrap();
+        let stab = write_stab(&s.handle, &s.allocator, &meta, &links, None)
+            .unwrap()
+            .stab;
 
         let node_size = meta.btree.snode_btree_node_size(8, 8);
         let root = BTreeV1Node::decode(
@@ -650,7 +793,9 @@ mod tests {
         let links: Vec<StabLink> = (0..count)
             .map(|i| hard(&format!("obj{i:05}"), 0x1000 + i * 8))
             .collect();
-        let stab = write_stab(&s.handle, &s.allocator, &meta, &links).unwrap();
+        let stab = write_stab(&s.handle, &s.allocator, &meta, &links, None)
+            .unwrap()
+            .stab;
 
         let node_size = meta.btree.snode_btree_node_size(8, 8);
         let decode = |addr: u64| {
@@ -694,7 +839,9 @@ mod tests {
                 },
             },
         ];
-        let stab = write_stab(&s.handle, &s.allocator, &meta, &links).unwrap();
+        let stab = write_stab(&s.handle, &s.allocator, &meta, &links, None)
+            .unwrap()
+            .stab;
         let read = read_stab(&s.handle, &meta, stab).unwrap();
         assert_eq!(read.links.len(), 2);
         let soft = read.links.iter().find(|l| l.name == "link").unwrap();
@@ -747,7 +894,9 @@ mod tests {
                 cached: Some(cached),
             },
         }];
-        let stab = write_stab(&s.handle, &s.allocator, &meta, &links).unwrap();
+        let stab = write_stab(&s.handle, &s.allocator, &meta, &links, None)
+            .unwrap()
+            .stab;
         let read = read_stab(&s.handle, &meta, stab).unwrap();
         assert_eq!(
             read.links[0].target,
@@ -765,7 +914,9 @@ mod tests {
     fn an_empty_group_still_gets_a_heap_and_a_btree_root() {
         let s = Scratch::new("empty");
         let meta = meta();
-        let stab = write_stab(&s.handle, &s.allocator, &meta, &[]).unwrap();
+        let stab = write_stab(&s.handle, &s.allocator, &meta, &[], None)
+            .unwrap()
+            .stab;
         let node_size = meta.btree.snode_btree_node_size(8, 8);
         let root = BTreeV1Node::decode(
             &s.handle.read_at(stab.btree_addr, node_size as u64).unwrap(),
@@ -788,34 +939,58 @@ mod tests {
         let s = Scratch::new("dup");
         let meta = meta();
         let links = vec![hard("same", 0x100), hard("same", 0x200)];
-        let err = write_stab(&s.handle, &s.allocator, &meta, &links).unwrap_err();
+        let err = write_stab(&s.handle, &s.allocator, &meta, &links, None).unwrap_err();
         assert!(
             matches!(&err, IoError::InvalidState(m) if m.contains("same")),
             "{err:?}"
         );
     }
 
-    /// A rewrite hands back every block the old table held, so a file that is
-    /// appended to repeatedly reuses that space instead of growing by a whole
-    /// tree each time.
+    /// A rewrite lands over the table it replaces: the two addresses the
+    /// Symbol Table message names stay, a table that shrank leaves the rest of
+    /// its heap block as one free block, and nothing is allocated.
     #[test]
-    fn a_superseded_symbol_table_returns_its_blocks() {
-        let s = Scratch::new("free");
+    fn a_replaced_symbol_table_lands_over_its_own_blocks() {
+        let s = Scratch::new("over");
         let meta = meta();
-        // Two links first, so the rewrite that follows needs blocks of the same
-        // widths and can land in the freed ones.
-        let links = [hard("a", 0x100), hard("b", 0x200)];
-        let first = write_stab(&s.handle, &s.allocator, &meta, &links).unwrap();
+        let links = [hard("a", 0x100), hard("b", 0x200), hard("c", 0x300)];
+        let first = write_stab(&s.handle, &s.allocator, &meta, &links, None)
+            .unwrap()
+            .stab;
         let before = s.allocator.eof();
         let contents = read_stab(&s.handle, &meta, first).unwrap();
-        // heap header, heap data, one tree node, one SNOD.
-        assert_eq!(contents.extents.blocks.len(), 4);
-        free_stab(&s.allocator, &contents.extents);
-        let second = write_stab(&s.handle, &s.allocator, &meta, &links).unwrap();
+        assert_eq!(contents.extents.nodes.len(), 0);
+        assert_eq!(contents.extents.snods.len(), 1);
+        let second = write_stab(&s.handle, &s.allocator, &meta, &links[..2], Some(&contents))
+            .unwrap()
+            .stab;
+        assert_eq!(second, first);
+        assert_eq!(s.allocator.eof(), before, "nothing was allocated");
+        let again = read_stab(&s.handle, &meta, second).unwrap();
+        assert_eq!(again.links, links[..2]);
+        assert_eq!(again.extents.heap_data, contents.extents.heap_data);
+    }
+
+    /// Deleting a group hands back every block its table held, so the space
+    /// is there for the next table of the same widths.
+    #[test]
+    fn a_freed_symbol_table_returns_its_blocks() {
+        let s = Scratch::new("free");
+        let meta = meta();
+        let links = [hard("a", 0x100), hard("b", 0x200)];
+        let first = write_stab(&s.handle, &s.allocator, &meta, &links, None)
+            .unwrap()
+            .stab;
+        let before = s.allocator.eof();
+        let contents = read_stab(&s.handle, &meta, first).unwrap();
+        free_stab(&s.allocator, &meta, &contents);
+        let second = write_stab(&s.handle, &s.allocator, &meta, &links, None)
+            .unwrap()
+            .stab;
         assert_eq!(
             s.allocator.eof(),
             before,
-            "the rewrite reused the freed blocks"
+            "the new table reused the freed blocks"
         );
         assert_eq!(read_stab(&s.handle, &meta, second).unwrap().links.len(), 2);
     }

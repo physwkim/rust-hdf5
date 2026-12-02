@@ -1333,6 +1333,8 @@ mod swmr_hardlink_tests {
         let sentinel = vec![0xABu8; size];
         w.writer_mut().handle().write_at(addr, &sentinel).unwrap();
         w.writer_mut().ds(gone).lock().deleted = true;
+        // The root loses the link, as the delete this stands in for takes it.
+        w.writer_mut().relink(crate::io::writer::LinkScope::Root);
 
         w.flush().unwrap();
 
