@@ -61,8 +61,8 @@ use crate::io::chunk_grid;
 use crate::io::chunk_lookup::{self, BlockCache, ChunkIndexView, IndexKind};
 use crate::io::file_handle::{FileHandle, ReadDst};
 use crate::io::hyperslab::{
-    compute_strides, for_each_contiguous_run, for_each_dual_run, for_each_stretch_box,
-    stretch_bounds,
+    compute_strides, fill_strides, for_each_contiguous_run, for_each_dual_run,
+    for_each_stretch_box, stretch_bounds,
 };
 use crate::io::{FileMeta, IoResult};
 
@@ -3043,14 +3043,17 @@ struct Take {
 /// row-major buffer shaped like `counts`: each selected element inside the
 /// region once, in increasing `pos`, and none outside it —
 /// `H5S_select_project_intersection` of the region onto the read's memory
-/// space (H5Dvirtual.c `H5D__virtual_pre_io`).
+/// space (H5Dvirtual.c `H5D__virtual_pre_io`), into `placed`. `words` is
+/// scratch.
 fn place_in_region(
     target: &ResolvedSelection,
     dims: &[u64],
     starts: &[u64],
     counts: &[u64],
-) -> IoResult<Vec<Placement>> {
-    let mut placed = Vec::new();
+    placed: &mut Vec<Placement>,
+    words: &mut Vec<u64>,
+) -> IoResult<()> {
+    placed.clear();
     let mut pos = 0u64;
     if starts.iter().all(|&s| s == 0) && counts == dims {
         for r in &target.runs {
@@ -3061,15 +3064,15 @@ fn place_in_region(
             });
             pos += r.len;
         }
-        return Ok(placed);
+        return Ok(());
     }
-    let strides = compute_strides(dims, 1);
-    let first: u64 = starts.iter().zip(&strides).map(|(s, t)| s * t).sum();
+    let rank = dims.len();
+    let [strides, at, n, rel] = rank_arrays(words, rank);
+    fill_strides(strides, dims, 1);
+    let first: u64 = starts.iter().zip(&*strides).map(|(s, t)| s * t).sum();
     let last: u64 = (0..dims.len())
         .map(|d| (starts[d] + counts[d] - 1) * strides[d])
         .sum();
-    let rank = dims.len();
-    let (mut at, mut n, mut rel) = (vec![0; rank], vec![0; rank], vec![0; rank]);
     for r in &target.runs {
         let run_pos = pos;
         pos += r.len;
@@ -3085,7 +3088,7 @@ fn place_in_region(
                 }
                 (at[d], n[d], rel[d]) = (lo, hi - lo, lo - starts[d]);
             }
-            for_each_dual_run(counts, &rel, dims, &at, &n, 1, |to, in_extent, len| {
+            for_each_dual_run(counts, rel, dims, at, n, 1, |to, in_extent, len| {
                 placed.push(Placement {
                     pos: run_pos + (in_extent - r.offset_in_extent),
                     to,
@@ -3095,7 +3098,19 @@ fn place_in_region(
             })
         })?;
     }
-    Ok(placed)
+    Ok(())
+}
+
+/// `words`, zeroed, carved into `N` arrays of `rank` words each.
+fn rank_arrays<const N: usize>(words: &mut Vec<u64>, rank: usize) -> [&mut [u64]; N] {
+    words.clear();
+    words.resize(N * rank, 0);
+    let mut rest = words.as_mut_slice();
+    std::array::from_fn(|_| {
+        let (head, tail) = std::mem::take(&mut rest).split_at_mut(rank);
+        rest = tail;
+        head
+    })
 }
 
 /// Read the elements `placements` take from `source` into `out`, through
@@ -3112,15 +3127,17 @@ fn place_in_region(
 /// A source box is read once, over the bounding box of what is taken from
 /// it, when that is at most twice what is taken; otherwise each taken
 /// stretch is read on its own, straight into `out`, which must already hold
-/// its pages.
+/// its pages. `takes` and `words` are scratch.
 fn read_placements(
     mut read_source_box: impl FnMut(&[u64], &[u64], &mut [u8], ReadDst) -> IoResult<()>,
     source: &ResolvedSelection,
     placements: &[Placement],
     element_size: u64,
     out: &mut [u8],
+    takes: &mut Vec<(usize, Take)>,
+    words: &mut Vec<u64>,
 ) -> IoResult<()> {
-    let mut per_box: Vec<Vec<Take>> = vec![Vec::new(); source.boxes.len()];
+    takes.clear();
     let (mut si, mut run_pos) = (0usize, 0u64);
     for p in placements {
         let (mut pos, mut to, mut len) = (p.pos, p.to, p.len);
@@ -3137,43 +3154,50 @@ fn read_placements(
             }
             let k = pos - run_pos;
             let n = (r.len - k).min(len);
-            per_box[r.box_index].push(Take {
-                at: r.offset_in_box + k,
-                to,
-                len: n,
-            });
+            takes.push((
+                r.box_index,
+                Take {
+                    at: r.offset_in_box + k,
+                    to,
+                    len: n,
+                },
+            ));
             (pos, to, len) = (pos + n, to + n, len - n);
         }
     }
+    takes.sort_by_key(|&(b, _)| b);
 
     let bytes = |n: u64| (n * element_size) as usize;
-    for (takes, (box_start, box_count)) in per_box.iter().zip(&source.boxes) {
-        let Some(t0) = takes.first() else {
-            continue;
-        };
-        let (mut lo, mut hi) = stretch_bounds(box_count, t0.at, t0.len);
-        for t in &takes[1..] {
-            let (l, h) = stretch_bounds(box_count, t.at, t.len);
+    for group in takes.chunk_by(|a, b| a.0 == b.0) {
+        let (box_start, box_count) = &source.boxes[group[0].0];
+        let [lo, hi, l, h, sub, sub_start, zeros, rel, abs] = rank_arrays(words, box_count.len());
+        let t0 = group[0].1;
+        stretch_bounds(box_count, t0.at, t0.len, lo, hi);
+        for (_, t) in &group[1..] {
+            stretch_bounds(box_count, t.at, t.len, l, h);
             for d in 0..lo.len() {
                 lo[d] = lo[d].min(l[d]);
                 hi[d] = hi[d].max(h[d]);
             }
         }
-        let sub: Vec<u64> = lo.iter().zip(&hi).map(|(l, h)| h - l + 1).collect();
-        let span = crate::format::messages::dataspace::element_count(&sub);
-        let wanted: u64 = takes.iter().map(|t| t.len).sum();
-        if let Some(span) = span.filter(|&s| takes.len() > 1 && s <= 2 * wanted) {
-            let sub_start: Vec<u64> = box_start.iter().zip(&lo).map(|(s, l)| s + l).collect();
+        for (s, (l, h)) in sub.iter_mut().zip(lo.iter().zip(&*hi)) {
+            *s = h - l + 1;
+        }
+        let span = crate::format::messages::dataspace::element_count(sub);
+        let wanted: u64 = group.iter().map(|(_, t)| t.len).sum();
+        if let Some(span) = span.filter(|&s| group.len() > 1 && s <= 2 * wanted) {
+            for (s, (b, l)) in sub_start.iter_mut().zip(box_start.iter().zip(&*lo)) {
+                *s = b + l;
+            }
             let mut buf = alloc_tiled_fill(bytes(span), None)?;
-            read_source_box(&sub_start, &sub, &mut buf, ReadDst::Fresh)?;
-            let zeros = vec![0u64; sub.len()];
-            let mut rel = Vec::new();
-            for t in takes {
+            read_source_box(sub_start, sub, &mut buf, ReadDst::Fresh)?;
+            for (_, t) in group {
                 let mut to = bytes(t.to);
                 for_each_stretch_box(box_count, t.at, t.len, |s, c| {
-                    rel.clear();
-                    rel.extend(s.iter().zip(&lo).map(|(s, l)| s - l));
-                    for_each_dual_run(&sub, &rel, c, &zeros, c, element_size, |from, dense, n| {
+                    for (r, (s, l)) in rel.iter_mut().zip(s.iter().zip(&*lo)) {
+                        *r = s - l;
+                    }
+                    for_each_dual_run(sub, rel, c, zeros, c, element_size, |from, dense, n| {
                         let (from, dense) = (from as usize, to + dense as usize);
                         out[dense..dense + n].copy_from_slice(&buf[from..from + n]);
                         Ok(())
@@ -3183,14 +3207,14 @@ fn read_placements(
                 })?;
             }
         } else {
-            let mut abs = Vec::new();
-            for t in takes {
+            for (_, t) in group {
                 let mut to = bytes(t.to);
                 for_each_stretch_box(box_count, t.at, t.len, |s, c| {
-                    abs.clear();
-                    abs.extend(s.iter().zip(box_start).map(|(s, b)| s + b));
+                    for (a, (s, b)) in abs.iter_mut().zip(s.iter().zip(box_start)) {
+                        *a = s + b;
+                    }
                     let n = bytes(c.iter().product());
-                    read_source_box(&abs, c, &mut out[to..to + n], ReadDst::Reused)?;
+                    read_source_box(abs, c, &mut out[to..to + n], ReadDst::Reused)?;
                     to += n;
                     Ok(())
                 })?;
@@ -7012,6 +7036,7 @@ impl Hdf5Reader {
         // lock, a cache probe and a handle lookup per mapping.
         let mut last_file: Option<(&str, Option<SourceFile>)> = None;
         let mut covered = Vec::new();
+        let (mut placements, mut takes, mut words) = (Vec::new(), Vec::new(), Vec::new());
         for i in plan.meeting(starts, counts) {
             let mapping = &plan.mappings[i];
             let virtual_sel = plan.virtual_selection(i).map_err(|e| {
@@ -7020,7 +7045,14 @@ impl Hdf5Reader {
                      supported: {e}"
                 ))
             })?;
-            let placements = place_in_region(virtual_sel, plan.virtual_extent(i), starts, counts)?;
+            place_in_region(
+                virtual_sel,
+                plan.virtual_extent(i),
+                starts,
+                counts,
+                &mut placements,
+                &mut words,
+            )?;
             if placements.is_empty() {
                 continue;
             }
@@ -7072,6 +7104,8 @@ impl Hdf5Reader {
                 &placements,
                 element_size,
                 out,
+                &mut takes,
+                &mut words,
             )?;
             covered.extend(placements.iter().map(|p| (p.to, p.len)));
         }
@@ -7756,11 +7790,14 @@ impl Hdf5Reader {
         // carries no whole-output guarantee of its own: zero first, exactly
         // as the allocating form always did.
         fill_tiled_into(out, None);
-        let placements = place_in_region(
+        let (mut placements, mut words) = (Vec::new(), Vec::new());
+        place_in_region(
             &dst_sel.resolve(&out_dims)?,
             &out_dims,
             &vec![0; out_dims.len()],
             &out_dims,
+            &mut placements,
+            &mut words,
         )?;
         read_placements(
             |starts, counts, buf, dst| {
@@ -7778,6 +7815,8 @@ impl Hdf5Reader {
             &placements,
             element_size,
             out,
+            &mut Vec::new(),
+            &mut words,
         )?;
         Self::apply_post_filter_conversion(out, datatype)
     }

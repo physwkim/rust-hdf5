@@ -20,7 +20,7 @@ pub(crate) fn compute_strides(dims: &[u64], element_size: u64) -> Vec<u64> {
 }
 
 /// [`compute_strides`] into `strides`, which is as long as `dims`.
-fn fill_strides(strides: &mut [u64], dims: &[u64], element_size: u64) {
+pub(crate) fn fill_strides(strides: &mut [u64], dims: &[u64], element_size: u64) {
     let mut stride = element_size;
     for (s, &n) in strides.iter_mut().zip(dims).rev() {
         *s = stride;
@@ -229,28 +229,27 @@ pub(crate) fn for_each_stretch_box(
     Ok(())
 }
 
-/// The inclusive bounding box `(lo, hi)` of the non-empty stretch of
-/// elements `[first, first + len)` of a row-major array of shape `dims`.
-pub(crate) fn stretch_bounds(dims: &[u64], first: u64, len: u64) -> (Vec<u64>, Vec<u64>) {
-    let strides = compute_strides(dims, 1);
-    let unravel = |mut at: u64| -> Vec<u64> {
-        strides
-            .iter()
-            .map(|&s| {
-                let c = at / s;
-                at %= s;
-                c
-            })
-            .collect()
+/// The inclusive bounding box `lo..=hi` of the non-empty stretch of
+/// elements `[first, first + len)` of a row-major array of shape `dims`,
+/// written to `lo` and `hi`, each as long as `dims`.
+pub(crate) fn stretch_bounds(dims: &[u64], first: u64, len: u64, lo: &mut [u64], hi: &mut [u64]) {
+    let unravel = |mut at: u64, coords: &mut [u64]| {
+        for d in (1..dims.len()).rev() {
+            coords[d] = at % dims[d];
+            at /= dims[d];
+        }
+        if let Some(c) = coords.first_mut() {
+            *c = at;
+        }
     };
-    let (mut lo, mut hi) = (unravel(first), unravel(first + len - 1));
+    unravel(first, lo);
+    unravel(first + len - 1, hi);
     if let Some(j) = (0..dims.len()).find(|&d| lo[d] != hi[d]) {
         for d in j + 1..dims.len() {
             lo[d] = 0;
             hi[d] = dims[d] - 1;
         }
     }
-    (lo, hi)
 }
 
 #[cfg(test)]
@@ -297,7 +296,8 @@ mod tests {
                         assert!(lo <= hi);
                     }
                     assert_eq!(next, first + len, "{dims:?} [{first}, +{len})");
-                    let (lo, hi) = stretch_bounds(&dims, first, len);
+                    let (mut lo, mut hi) = (vec![0; dims.len()], vec![0; dims.len()]);
+                    stretch_bounds(&dims, first, len, &mut lo, &mut hi);
                     let coords = |e: u64| -> Vec<u64> {
                         strides
                             .iter()
