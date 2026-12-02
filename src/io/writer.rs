@@ -986,6 +986,13 @@ fn check_virtual_mapping(dataset: &str, m: &VirtualMapping) -> IoResult<()> {
                  (\"point selections not currently supported with virtual datasets\")"
             )));
         }
+        if let Some(r) = regular_hyperslab(sel) {
+            r.check().map_err(|e| {
+                crate::io::IoError::InvalidState(format!(
+                    "virtual dataset '{dataset}' {which} selection: {e}"
+                ))
+            })?;
+        }
     }
 
     let unlim_virtual = m.virtual_selection.unlim_dim().is_some();
@@ -6433,6 +6440,11 @@ struct KeptChunks {
 /// regular hyperslab with an unlimited count or block; a region reference has
 /// no growable extent to resolve one against.
 fn validate_region_selection(selection: &Selection, dims: &[u64], path: &str) -> IoResult<()> {
+    if let Some(r) = regular_hyperslab(selection) {
+        r.check().map_err(|e| {
+            crate::io::IoError::InvalidState(format!("region reference over '{path}': {e}"))
+        })?;
+    }
     let boxes = selection.to_boxes(dims).map_err(|e| {
         crate::io::IoError::InvalidState(format!("region reference over '{path}': {e}"))
     })?;

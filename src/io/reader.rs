@@ -8494,6 +8494,7 @@ impl Hdf5Reader {
                 "hyperslab stride must be nonzero in every dimension".into(),
             ));
         }
+        hyperslab.check()?;
         let out_bytes = saturating_byte_len(
             &(0..rank)
                 .map(|d| count[d].saturating_mul(block[d]))

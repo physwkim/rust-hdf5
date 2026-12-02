@@ -104,6 +104,24 @@ pub struct RegularHyperslab {
 }
 
 impl RegularHyperslab {
+    /// Refuse blocks that overlap, as `H5S_select_hyperslab` does for every
+    /// regular hyperslab, a caller's or one a file stores (H5Shyper.c:10036-10038
+    /// at eeba6ab8).
+    pub(crate) fn check(&self) -> Result<(), HyperslabError> {
+        for (dim, ((&stride, &count), &block)) in self
+            .stride
+            .iter()
+            .zip(&self.count)
+            .zip(&self.block)
+            .enumerate()
+        {
+            if count > 1 && stride < block {
+                return Err(HyperslabError::Overlap { dim, stride, block });
+            }
+        }
+        Ok(())
+    }
+
     /// The one dimension whose `count` or `block` is [`UNLIMITED`], or `None`
     /// when the selection is bounded — `H5S_get_select_unlim_dim`, which
     /// returns a single dimension because `H5Sselect_hyperslab` refuses a
@@ -305,12 +323,14 @@ fn row_major_strides(dims: &[u64]) -> FormatResult<Vec<u64>> {
     Ok(strides)
 }
 
-/// A hyperslab `[starts, counts)` that an extent does not admit.
+/// A hyperslab `[starts, counts)` that an extent does not admit, or a
+/// regular hyperslab whose blocks overlap.
 ///
 /// One rule for every strideless selection, whoever supplies it — a slice
 /// read or written through the public API, a point read, the boxes of a
 /// region reference — owned by [`check_box`], and by [`check_hyperslab`]
-/// for a hyperslab a caller selects. Each layer that
+/// for a hyperslab a caller selects; [`RegularHyperslab::check`] owns the
+/// overlap. Each layer that
 /// meets it converts it to its own class: a file's selection is invalid
 /// data, a caller's slice an invalid request. The text is the same either
 /// way.
@@ -327,6 +347,8 @@ pub(crate) enum HyperslabError {
         count: u64,
         extent: u64,
     },
+    /// More than one block, each wider than the stride between them, in `dim`.
+    Overlap { dim: usize, stride: u64, block: u64 },
 }
 
 impl std::fmt::Display for HyperslabError {
@@ -347,6 +369,10 @@ impl std::fmt::Display for HyperslabError {
             } => write!(
                 f,
                 "slice out of bounds in dimension {dim}: start {start} + count {count} exceeds extent {extent}"
+            ),
+            Self::Overlap { dim, stride, block } => write!(
+                f,
+                "hyperslab blocks overlap in dimension {dim}: stride {stride} is less than block {block}"
             ),
         }
     }
@@ -1185,16 +1211,14 @@ fn decode_hyperslab_body(buf: &[u8]) -> FormatResult<(usize, Hyperslab, usize)> 
             block.push(read_dim(&buf[pos..], enc_size));
             pos += enc_size;
         }
-        Ok((
-            rank,
-            Hyperslab::Regular(RegularHyperslab {
-                start,
-                stride,
-                count,
-                block,
-            }),
-            pos,
-        ))
+        let regular = RegularHyperslab {
+            start,
+            stride,
+            count,
+            block,
+        };
+        regular.check()?;
+        Ok((rank, Hyperslab::Regular(regular), pos))
     } else {
         if buf.len() < pos + enc_size {
             return Err(FormatError::BufferTooShort {
