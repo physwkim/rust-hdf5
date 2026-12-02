@@ -376,10 +376,16 @@ fn writer_dataset(
     writer: &Hdf5Writer,
     name: &str,
     access: &DatasetAccess,
+    opened_by: String,
 ) -> Result<H5Dataset> {
     let index = writer.open_dataset_index(name)?;
     let parts = writer.dataset_handle_parts(index, access)?;
-    Ok(H5Dataset::new_writer(clone_inner(cell), index, parts))
+    Ok(H5Dataset::new_writer(
+        clone_inner(cell),
+        index,
+        parts,
+        opened_by,
+    ))
 }
 
 /// A dataset the reopen kept by its bytes opens as a read-only open opens it,
@@ -390,12 +396,13 @@ fn kept_dataset(
     writer: &Hdf5Writer,
     name: &str,
     access: &DatasetAccess,
+    opened_by: String,
 ) -> Result<H5Dataset> {
     let path = writer.read_kept(name, |reader, name| {
         Ok::<_, Hdf5Error>(reader.canonical_path(name))
     })?;
     if !writer.is_kept(&path) {
-        return writer_dataset(cell, writer, &path, access);
+        return writer_dataset(cell, writer, &path, access, opened_by);
     }
     writer.open_kept(name)?;
     writer.read_kept(name, |reader, name| {
@@ -405,6 +412,7 @@ fn kept_dataset(
             name.to_string(),
             info,
             open,
+            opened_by.clone(),
         ))
     })
 }
@@ -1129,14 +1137,21 @@ impl H5File {
         charset: u8,
     ) -> Result<H5Dataset> {
         let dims: Vec<u64> = shape.to_vec();
-        let (cell, path) = route_parent(&self.inner, name)?;
+        let landing = land_parent(&self.inner, name)?;
+        let opened_by = landing.name_from("/", name);
+        let (cell, path) = (landing.cell, landing.path);
         let name = path.as_str();
         let inner = borrow_inner(&cell)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
                 let idx = writer.create_vlen_string_dataset(name, strings, &dims, charset)?;
                 let parts = writer.dataset_handle_parts(idx, &DatasetAccess::default())?;
-                Ok(H5Dataset::new_writer(clone_inner(&cell), idx, parts))
+                Ok(H5Dataset::new_writer(
+                    clone_inner(&cell),
+                    idx,
+                    parts,
+                    opened_by,
+                ))
             }
             H5FileInner::Reader(_) => {
                 Err(Hdf5Error::InvalidState("cannot write in read mode".into()))
@@ -1177,14 +1192,21 @@ impl H5File {
         let images = crate::dataset::vlen_sequence_images(items)?;
         let images: Vec<&[u8]> = images.iter().map(|c| c.as_ref()).collect();
         let datatype = T::hdf5_type();
-        let (cell, path) = route_parent(&self.inner, name)?;
+        let landing = land_parent(&self.inner, name)?;
+        let opened_by = landing.name_from("/", name);
+        let (cell, path) = (landing.cell, landing.path);
         let name = path.as_str();
         let inner = borrow_inner(&cell)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
                 let idx = writer.create_vlen_sequence_dataset(name, datatype, &images)?;
                 let parts = writer.dataset_handle_parts(idx, &DatasetAccess::default())?;
-                Ok(H5Dataset::new_writer(clone_inner(&cell), idx, parts))
+                Ok(H5Dataset::new_writer(
+                    clone_inner(&cell),
+                    idx,
+                    parts,
+                    opened_by,
+                ))
             }
             H5FileInner::Reader(_) => {
                 Err(Hdf5Error::InvalidState("cannot write in read mode".into()))
@@ -1206,7 +1228,9 @@ impl H5File {
         chunk_size: u64,
         pipeline: FilterPipeline,
     ) -> Result<H5Dataset> {
-        let (cell, path) = route_parent(&self.inner, name)?;
+        let landing = land_parent(&self.inner, name)?;
+        let opened_by = landing.name_from("/", name);
+        let (cell, path) = (landing.cell, landing.path);
         let name = path.as_str();
         let inner = borrow_inner(&cell)?;
         match &*inner {
@@ -1214,7 +1238,12 @@ impl H5File {
                 let idx = writer
                     .create_vlen_string_dataset_compressed(name, strings, chunk_size, pipeline)?;
                 let parts = writer.dataset_handle_parts(idx, &DatasetAccess::default())?;
-                Ok(H5Dataset::new_writer(clone_inner(&cell), idx, parts))
+                Ok(H5Dataset::new_writer(
+                    clone_inner(&cell),
+                    idx,
+                    parts,
+                    opened_by,
+                ))
             }
             H5FileInner::Reader(_) => {
                 Err(Hdf5Error::InvalidState("cannot write in read mode".into()))
@@ -1233,7 +1262,9 @@ impl H5File {
         chunk_size: u64,
         pipeline: Option<FilterPipeline>,
     ) -> Result<H5Dataset> {
-        let (cell, path) = route_parent(&self.inner, name)?;
+        let landing = land_parent(&self.inner, name)?;
+        let opened_by = landing.name_from("/", name);
+        let (cell, path) = (landing.cell, landing.path);
         let name = path.as_str();
         let inner = borrow_inner(&cell)?;
         match &*inner {
@@ -1241,7 +1272,12 @@ impl H5File {
                 let idx =
                     writer.create_appendable_vlen_string_dataset(name, chunk_size, pipeline)?;
                 let parts = writer.dataset_handle_parts(idx, &DatasetAccess::default())?;
-                Ok(H5Dataset::new_writer(clone_inner(&cell), idx, parts))
+                Ok(H5Dataset::new_writer(
+                    clone_inner(&cell),
+                    idx,
+                    parts,
+                    opened_by,
+                ))
             }
             H5FileInner::Reader(_) => {
                 Err(Hdf5Error::InvalidState("cannot write in read mode".into()))
@@ -1374,6 +1410,7 @@ impl H5File {
     pub fn dataset_with(&self, name: &str, access: DatasetAccess) -> Result<H5Dataset> {
         access.validate()?;
         let landing = land(&self.inner, name)?;
+        let opened_by = landing.name_from("/", name);
         let (cell, name) = (&landing.cell, landing.path.as_str());
         // Exclusive: an open puts its access properties in force on the
         // dataset, which every later read of it is resolved under.
@@ -1387,13 +1424,19 @@ impl H5File {
                     .open_dataset_with(name, &access)
                     .map_err(Hdf5Error::from)
                     .map(|(open, info)| {
-                        H5Dataset::new_reader(clone_inner(cell), name.to_string(), info, open)
+                        H5Dataset::new_reader(
+                            clone_inner(cell),
+                            name.to_string(),
+                            info,
+                            open,
+                            opened_by,
+                        )
                     })
             }
             H5FileInner::Writer(writer) if writer.is_kept(name) => {
-                kept_dataset(cell, writer, name, &access)
+                kept_dataset(cell, writer, name, &access, opened_by)
             }
-            H5FileInner::Writer(writer) => writer_dataset(cell, writer, name, &access),
+            H5FileInner::Writer(writer) => writer_dataset(cell, writer, name, &access, opened_by),
             H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".to_string())),
         };
         opened.map_err(|err| landing.absent(err))
@@ -1442,10 +1485,12 @@ impl H5File {
     /// open of this dataset is still holding.
     pub fn dataset_writer_with(&self, name: &str, access: DatasetAccess) -> Result<H5Dataset> {
         access.validate()?;
-        let (cell, path) = route(&self.inner, name)?;
+        let landing = land(&self.inner, name)?;
+        let opened_by = landing.name_from("/", name);
+        let (cell, path) = (landing.cell, landing.path);
         let inner = borrow_inner(&cell)?;
         match &*inner {
-            H5FileInner::Writer(writer) => writer_dataset(&cell, writer, &path, &access),
+            H5FileInner::Writer(writer) => writer_dataset(&cell, writer, &path, &access, opened_by),
             H5FileInner::Reader(_) => Err(Hdf5Error::InvalidState(
                 "cannot open a dataset_writer in read mode; use dataset() instead".to_string(),
             )),

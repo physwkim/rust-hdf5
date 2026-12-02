@@ -9,7 +9,7 @@ use std::borrow::Cow;
 use crate::attribute::AttrBuilder;
 use crate::error::{Hdf5Error, Result};
 use crate::file::{
-    borrow_inner, clone_inner, route, route_parent, same_inner, H5FileInner, SharedInner,
+    borrow_inner, clone_inner, land_parent, route, same_inner, H5FileInner, SharedInner,
 };
 use crate::format::messages::dataspace::DataspaceMessage;
 use crate::format::messages::datatype::{ByteOrder, DatatypeMessage};
@@ -56,6 +56,9 @@ pub struct DatasetBuilder<T: H5Type> {
     shuffle: bool,
     custom_pipeline: Option<crate::format::messages::filter::FilterPipeline>,
     group_path: Option<String>,
+    /// The `H5Iget_name` of the group handle this builds through, where
+    /// `group_path` is where that group is.
+    group_name: String,
     fill_value: Option<Vec<u8>>,
     fill_time: Option<FillTime>,
     datatype_override: Option<crate::format::messages::datatype::DatatypeMessage>,
@@ -120,6 +123,7 @@ impl<T: H5Type> DatasetBuilder<T> {
             shuffle: false,
             custom_pipeline: None,
             group_path: None,
+            group_name: "/".to_string(),
             fill_value: None,
             fill_time: None,
             datatype_override: None,
@@ -132,7 +136,11 @@ impl<T: H5Type> DatasetBuilder<T> {
         }
     }
 
-    pub(crate) fn new_in_group(file_inner: SharedInner, group_path: String) -> Self {
+    pub(crate) fn new_in_group(
+        file_inner: SharedInner,
+        group_path: String,
+        group_name: String,
+    ) -> Self {
         Self {
             file_inner,
             shape: None,
@@ -146,6 +154,7 @@ impl<T: H5Type> DatasetBuilder<T> {
             shuffle: false,
             custom_pipeline: None,
             group_path: Some(group_path),
+            group_name,
             fill_value: None,
             fill_time: None,
             datatype_override: None,
@@ -761,7 +770,9 @@ impl<T: H5Type> DatasetBuilder<T> {
         // type and then fail to say so — which would silently write the type
         // out in full instead of pointing at the object.
         let committed = self.resolve_committed_type()?;
-        let (file_inner, landed) = route_parent(&self.file_inner, &self.full_name(name))?;
+        let landing = land_parent(&self.file_inner, &self.full_name(name))?;
+        let opened_by = landing.name_from(&self.group_name, name);
+        let (file_inner, landed) = (landing.cell, landing.path);
         let name = if same_inner(&file_inner, &self.file_inner) {
             name.to_string()
         } else {
@@ -769,7 +780,11 @@ impl<T: H5Type> DatasetBuilder<T> {
             self.group_path = None;
             landed
         };
-        let ds = self.create_object(&name, committed.as_ref().map(|(_, _, dt)| dt.clone()))?;
+        let ds = self.create_object(
+            &name,
+            committed.as_ref().map(|(_, _, dt)| dt.clone()),
+            opened_by,
+        )?;
         // A type committed in another file is copied, not shared, as libhdf5
         // does for a dataset an external link puts in another file.
         if let (Some((type_file, share, _)), DatasetInfo::Writer { index, .. }) =
@@ -826,7 +841,12 @@ impl<T: H5Type> DatasetBuilder<T> {
 
     /// Everything [`create`](Self::create) does apart from recording the
     /// committed-type share; `committed` is the type that object holds.
-    fn create_object(self, name: &str, committed: Option<DatatypeMessage>) -> Result<H5Dataset> {
+    fn create_object(
+        self,
+        name: &str,
+        committed: Option<DatatypeMessage>,
+        opened_by: String,
+    ) -> Result<H5Dataset> {
         let full_name = self.full_name(name);
 
         let datatype = if let Some(kind) = self.references {
@@ -1102,6 +1122,7 @@ impl<T: H5Type> DatasetBuilder<T> {
                 clone_inner(&self.file_inner),
                 index,
                 parts,
+                opened_by,
             ));
         }
 
@@ -1153,6 +1174,7 @@ impl<T: H5Type> DatasetBuilder<T> {
                 clone_inner(&self.file_inner),
                 index,
                 parts,
+                opened_by,
             ));
         }
 
@@ -1216,6 +1238,7 @@ impl<T: H5Type> DatasetBuilder<T> {
                 clone_inner(&self.file_inner),
                 index,
                 parts,
+                opened_by,
             ))
         } else {
             // Contiguous dataset (original path)
@@ -1290,6 +1313,7 @@ impl<T: H5Type> DatasetBuilder<T> {
                 clone_inner(&self.file_inner),
                 index,
                 parts,
+                opened_by,
             ))
         }
     }
@@ -1350,6 +1374,9 @@ enum ReaderShape {
 pub struct H5Dataset {
     file_inner: SharedInner,
     info: DatasetInfo,
+    /// The path this handle was opened by, from the root, as `H5Iget_name`
+    /// gives it.
+    name: String,
     /// Keeps this dataset's *open* alive for as long as the handle is, so
     /// the reader or the writer can tell whether a later open of the same
     /// name joins this one or starts fresh — libhdf5's `H5FO_opened`
@@ -2034,6 +2061,7 @@ impl H5Dataset {
         name: String,
         info: &DatasetReadInfo,
         open: Option<crate::io::reader::DatasetOpenToken>,
+        opened_by: String,
     ) -> Self {
         let stored = info.dataspace.dims.clone();
         let shape = if info.virtual_mappings.is_some() {
@@ -2048,6 +2076,7 @@ impl H5Dataset {
                 shape,
                 element_size: info.datatype.element_size() as usize,
             },
+            name: opened_by,
             _open: open,
         }
     }
@@ -2061,6 +2090,7 @@ impl H5Dataset {
         file_inner: SharedInner,
         index: usize,
         parts: crate::io::writer::DatasetHandleParts,
+        opened_by: String,
     ) -> Self {
         Self {
             file_inner,
@@ -2070,7 +2100,29 @@ impl H5Dataset {
                 chunk_index: parts.chunk_index,
                 is_null: parts.is_null,
             },
+            name: opened_by,
             _open: Some(parts.open),
+        }
+    }
+
+    /// The path this dataset was opened or created by, from the root, as
+    /// `H5Iget_name` gives it: one reached through a soft link or another
+    /// hard link is named by that path, not by where it leads, and one
+    /// reached through an external link by its path in the file it is in.
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    /// The file this dataset is in, as `H5Iget_file_id` gives it: for one
+    /// reached through an external link, the file that link leads to.
+    ///
+    /// The handle shares that file with every other handle on it. Dropping
+    /// it leaves the file open, but [`H5File::close`](crate::H5File::close)
+    /// on it closes the file for all of them, where `H5Fclose` of the id
+    /// `H5Iget_file_id` gives leaves the file open while other ids are.
+    pub fn file(&self) -> crate::H5File {
+        crate::H5File {
+            inner: clone_inner(&self.file_inner),
         }
     }
 
