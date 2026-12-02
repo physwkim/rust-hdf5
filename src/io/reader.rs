@@ -5633,27 +5633,23 @@ impl Hdf5Reader {
     /// Resolve one entry of an attribute list.
     ///
     /// The cases an attribute list can answer are kept apart here rather than
-    /// at each call site: decoded, present but undecodable, absent from a set
-    /// known to be whole, and absent from a set that was never read whole. A
-    /// caller that collapsed any of the middle cases into the last would
-    /// report an attribute the file contains as one it does not.
+    /// at each call site: decoded, present but undecodable, absent, and a
+    /// lookup stopped by a member that did not decode before it got there. A
+    /// caller that collapsed the last case into the one before would report
+    /// an attribute the file may contain as one it does not.
     fn resolve_attr<'a>(
         attrs: &'a ObjectAttributes,
         owner: &str,
         name: &str,
     ) -> IoResult<&'a AttributeMessage> {
-        match attrs.entries.iter().find(|a| a.name() == name) {
-            Some(entry) => entry.decoded().map_err(|reason| {
+        match attrs.lookup(name) {
+            Ok(Some(entry)) => entry.decoded().map_err(|reason| {
                 crate::io::IoError::Unsupported(format!(
                     "attribute '{name}' on '{owner}' cannot be decoded: {reason}"
                 ))
             }),
-            // Not among what was read — but the part that was not read could
-            // hold it, so an incomplete set cannot answer "absent".
-            None => match attrs.unreadable_reason() {
-                Some(reason) => Err(incomplete_error(owner, reason)),
-                None => Err(crate::io::IoError::NotFound(format!("{owner}:{name}"))),
-            },
+            Ok(None) => Err(crate::io::IoError::NotFound(format!("{owner}:{name}"))),
+            Err(reason) => Err(incomplete_error(owner, reason)),
         }
     }
 
@@ -5661,11 +5657,10 @@ impl Hdf5Reader {
     /// can be — or is not there at all, which the accessors above report as
     /// `NotFound`.
     fn attr_reason<'a>(attrs: &'a ObjectAttributes, name: &str) -> Option<&'a str> {
-        attrs
-            .entries
-            .iter()
-            .find(|a| a.name() == name)?
-            .unreadable_reason()
+        match attrs.lookup(name) {
+            Ok(entry) => entry?.unreadable_reason(),
+            Err(reason) => Some(reason),
+        }
     }
 
     /// Why a dataset's attribute cannot be read, or `None` when it can be.
@@ -7975,10 +7970,14 @@ pub(crate) struct HandleBlockReader<'a> {
 /// only way out is [`Self::into_complete`], which refuses. That is what keeps
 /// the writer from rebuilding an object header out of a partial set and
 /// deleting the attributes it never saw.
+///
+/// An incomplete set still answers what libhdf5 answers without decoding the
+/// members that failed: a lookup by name that reaches its answer first, and
+/// the count.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct ObjectAttributes {
     entries: Vec<AttributeEntry>,
-    incomplete: Option<String>,
+    incomplete: Option<Incomplete>,
     /// This object's own attribute creation-order policy, from the header
     /// flag bits `H5Pget_attr_creation_order` reads back
     /// (`attribute_creation_order`) — a structural fact about the header,
@@ -8009,11 +8008,43 @@ impl ObjectAttributes {
         self.entries.push(entry);
     }
 
-    /// Record that part of the set could not be read. The first reason stands:
-    /// it is the one that explains the earliest missing attributes.
-    fn mark_incomplete(&mut self, reason: String) {
-        if self.incomplete.is_none() {
-            self.incomplete = Some(reason);
+    /// Record that the store itself could not be walked: the attribute info
+    /// message, or a dense set's heap or name index. The first reason stands,
+    /// here and in the two below: it explains the earliest missing attributes.
+    fn mark_unwalkable(&mut self, reason: String) {
+        self.incomplete.get_or_insert(Incomplete {
+            reason,
+            unread: None,
+            reach: Reach::Leading(0),
+        });
+    }
+
+    /// Record a compact attribute message that did not decode, after the
+    /// entries pushed so far.
+    fn mark_unread_message(&mut self, reason: String) {
+        let leading = self.entries.len();
+        let gap = self.incomplete.get_or_insert(Incomplete {
+            reason,
+            unread: Some(0),
+            reach: Reach::Leading(leading),
+        });
+        if let Some(n) = &mut gap.unread {
+            *n += 1;
+        }
+    }
+
+    /// Record a dense attribute that did not decode, indexed under `hash`.
+    fn mark_unread_record(&mut self, reason: String, hash: u32) {
+        let gap = self.incomplete.get_or_insert(Incomplete {
+            reason,
+            unread: Some(0),
+            reach: Reach::UnlessHash(Vec::new()),
+        });
+        if let Some(n) = &mut gap.unread {
+            *n += 1;
+        }
+        if let Reach::UnlessHash(hashes) = &mut gap.reach {
+            hashes.push(hash);
         }
     }
 
@@ -8021,7 +8052,31 @@ impl ObjectAttributes {
     /// is whole. Individual entries in a whole set may still be undecodable —
     /// [`AttributeEntry::unreadable_reason`] answers for those.
     pub fn unreadable_reason(&self) -> Option<&str> {
-        self.incomplete.as_deref()
+        self.incomplete.as_ref().map(|gap| gap.reason.as_str())
+    }
+
+    /// The attribute `name`, `None` when the set does not hold it, or the
+    /// reason the lookup fails: a member it must decode on the way did not
+    /// decode, as `H5Aopen_by_name` and `H5Aexists` fail there.
+    fn lookup(&self, name: &str) -> Result<Option<&AttributeEntry>, &str> {
+        let reached = match self.incomplete.as_ref().map(|gap| &gap.reach) {
+            Some(Reach::Leading(n)) => &self.entries[..*n],
+            _ => &self.entries[..],
+        };
+        if let Some(entry) = reached.iter().find(|a| a.name() == name) {
+            return Ok(Some(entry));
+        }
+        match &self.incomplete {
+            None => Ok(None),
+            Some(gap) => match &gap.reach {
+                Reach::UnlessHash(hashes)
+                    if !hashes.contains(&crate::format::dense_attr::name_hash(name)) =>
+                {
+                    Ok(None)
+                }
+                _ => Err(&gap.reason),
+            },
+        }
     }
 
     /// This object's own attribute creation-order policy —
@@ -8047,9 +8102,17 @@ impl ObjectAttributes {
     /// enumeration path as [`ordered_names`](Self::ordered_names).
     ///
     /// `H5O__attr_count_real` counts the store [`AttrForm`] picks, the one
-    /// this set was read from, so a whole set's length is that count.
+    /// this set was read from, without decoding a member, so one that did not
+    /// decode still counts; only a store that could not be walked has none.
     pub fn header_count(&self, owner: &str) -> IoResult<u64> {
-        Ok(self.complete(owner)?.len() as u64)
+        let read = self.entries.len() as u64;
+        match &self.incomplete {
+            None => Ok(read),
+            Some(Incomplete {
+                unread: Some(n), ..
+            }) => Ok(read + n),
+            Some(gap) => Err(incomplete_error(owner, &gap.reason)),
+        }
     }
 
     /// The entries, once the set is known to be whole.
@@ -8060,7 +8123,7 @@ impl ObjectAttributes {
     /// attributes behind it.
     pub(crate) fn into_complete(self, owner: &str) -> IoResult<Vec<AttributeEntry>> {
         match self.incomplete {
-            Some(reason) => Err(incomplete_error(owner, &reason)),
+            Some(gap) => Err(incomplete_error(owner, &gap.reason)),
             None => Ok(self.entries),
         }
     }
@@ -8068,7 +8131,7 @@ impl ObjectAttributes {
     /// The entries, once the set is known to be whole, borrowed.
     fn complete(&self, owner: &str) -> IoResult<&[AttributeEntry]> {
         match &self.incomplete {
-            Some(reason) => Err(incomplete_error(owner, reason)),
+            Some(gap) => Err(incomplete_error(owner, &gap.reason)),
             None => Ok(&self.entries),
         }
     }
@@ -8089,6 +8152,28 @@ impl ObjectAttributes {
         }
         Ok(ordered.into_iter().map(|e| e.name().to_string()).collect())
     }
+}
+
+/// Why an attribute set is not whole, and what it can still answer.
+#[derive(Debug, Clone, PartialEq)]
+struct Incomplete {
+    reason: String,
+    /// How many stored attributes did not decode, or `None` when the store
+    /// could not be walked and their number is unknown too.
+    unread: Option<u64>,
+    reach: Reach,
+}
+
+/// The entries a lookup by name gets to before it decodes a member that fails.
+#[derive(Debug, Clone, PartialEq)]
+enum Reach {
+    /// The first `n`: `H5O__msg_iterate_real` decodes compact messages in
+    /// header order, each ahead of the lookup's callback.
+    Leading(usize),
+    /// All of them, unless the name hashes to one of these: the name index
+    /// decodes only the records whose hash is the one sought
+    /// (`H5A__dense_btree2_name_compare`).
+    UnlessHash(Vec<u32>),
 }
 
 fn stamp(bytes: &mut [u8], stamps: &Stamps) -> IoResult<()> {
@@ -8200,14 +8285,15 @@ pub(crate) fn collect_object_attributes(
                     for r in records {
                         match decode(&r.stored, r.shared) {
                             Ok(entry) => attrs.push(entry.with_creation_index(r.corder)),
-                            Err(e) => attrs.mark_incomplete(format!(
-                                "an attribute message is unreadable: {e}"
-                            )),
+                            Err(e) => attrs.mark_unread_record(
+                                format!("an attribute message is unreadable: {e}"),
+                                r.hash,
+                            ),
                         }
                     }
                 }
                 Err(e) => {
-                    attrs.mark_incomplete(format!("dense attribute storage is unreadable: {e}"))
+                    attrs.mark_unwalkable(format!("dense attribute storage is unreadable: {e}"))
                 }
             }
         }
@@ -8220,13 +8306,12 @@ pub(crate) fn collect_object_attributes(
                     Ok(entry) => {
                         attrs.push(entry.with_creation_index(tracked.then_some(msg.creation_index)))
                     }
-                    Err(e) => {
-                        attrs.mark_incomplete(format!("an attribute message is unreadable: {e}"))
-                    }
+                    Err(e) => attrs
+                        .mark_unread_message(format!("an attribute message is unreadable: {e}")),
                 }
             }
         }
-        Err(e) => attrs.mark_incomplete(format!("the attribute info message is unreadable: {e}")),
+        Err(e) => attrs.mark_unwalkable(format!("the attribute info message is unreadable: {e}")),
     }
     attrs
 }

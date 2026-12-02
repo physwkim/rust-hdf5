@@ -94,6 +94,7 @@ pub(crate) struct DenseAttributeRecord {
     pub stored: Vec<u8>,
     pub shared: bool,
     pub corder: Option<u16>,
+    pub hash: u32,
 }
 
 /// [`read_dense_attributes`] short of decoding: each attribute message as
@@ -152,10 +153,17 @@ pub(crate) fn read_dense_attribute_records<R: BlockReader>(
             rec[FHEAP_ID_LEN + 3],
             rec[FHEAP_ID_LEN + 4],
         ]);
+        let hash = u32::from_le_bytes([
+            rec[FHEAP_ID_LEN + 5],
+            rec[FHEAP_ID_LEN + 6],
+            rec[FHEAP_ID_LEN + 7],
+            rec[FHEAP_ID_LEN + 8],
+        ]);
         attrs.push(DenseAttributeRecord {
             stored,
             shared,
             corder: decoded_corder(corder),
+            hash,
         });
     }
     Ok(attrs)
