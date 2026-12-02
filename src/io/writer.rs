@@ -650,6 +650,9 @@ pub(crate) struct CreateGuard<'a> {
     /// can leave a dataset whose name says one thing and whose parent group
     /// says another.
     pub(crate) parent: Option<usize>,
+    /// The filter pipeline as the creator gave it, where
+    /// [`Hdf5Writer::begin_filtered_create`] filled in its local parameters.
+    requested_pipeline: Option<FilterPipeline>,
 }
 
 /// Reference-counted shared pointer, feature-selected. The single-thread
@@ -705,6 +708,11 @@ pub(crate) struct DatasetCell {
     /// chunk grid — through [`Hdf5Writer::write_contiguous_bytes`]. The other
     /// chunk indexes count theirs in `chunks_written`.
     run_writes: Counter,
+    /// The filter pipeline as its creator gave it, before `set_local` filled
+    /// in the stored one; `None` where `set_local` did not run. A callback
+    /// may not take its own output (bitshuffle moves the caller's values up
+    /// each time), so a fill value set after create localizes this again.
+    requested_pipeline: Option<FilterPipeline>,
 }
 
 /// The [`Hdf5Writer::names`] generation and the printf gap a dataset's
@@ -712,7 +720,11 @@ pub(crate) struct DatasetCell {
 type SourcesAt = (u64, u64);
 
 impl DatasetCell {
-    pub(crate) fn new(info: DatasetInfo, epoch: &Epoch) -> Self {
+    pub(crate) fn new(
+        info: DatasetInfo,
+        epoch: &Epoch,
+        requested_pipeline: Option<FilterPipeline>,
+    ) -> Self {
         DatasetCell {
             op: Lock::new(()),
             info: Slot::new(info, epoch),
@@ -720,6 +732,7 @@ impl DatasetCell {
             reached_sources: Lock::new(Vec::new()),
             sources: Lock::new(None),
             run_writes: Counter::new(),
+            requested_pipeline,
         }
     }
 
@@ -7246,6 +7259,7 @@ impl Hdf5Writer {
             _gate: gate,
             name,
             parent,
+            requested_pipeline: None,
         })
     }
 
@@ -7262,12 +7276,16 @@ impl Hdf5Writer {
         chunk_dims: &[u64],
         pipeline: Option<&mut FilterPipeline>,
     ) -> IoResult<CreateGuard<'_>> {
+        let mut requested = None;
         if let Some(pipeline) = pipeline {
             if !filters_ignored(pipeline, dataspace.class, datatype)? {
+                requested = Some(pipeline.clone());
                 pipeline.set_local(datatype, chunk_dims, &Fill::Default)?;
             }
         }
-        self.begin_create(name, datatype)
+        let mut create = self.begin_create(name, datatype)?;
+        create.requested_pipeline = requested;
+        Ok(create)
     }
 
     /// Split an object path into the group that will hold its link and the
@@ -7312,7 +7330,11 @@ impl Hdf5Writer {
         let idx = {
             let mut reg = self.datasets.lock();
             let idx = reg.len();
-            reg.push(Shared::new(DatasetCell::new(info, &self.epoch)));
+            reg.push(Shared::new(DatasetCell::new(
+                info,
+                &self.epoch,
+                create.requested_pipeline.clone(),
+            )));
             idx
         };
         self.register_name(create.parent, &name, NameHit::Dataset(idx), seq);
@@ -8433,7 +8455,7 @@ impl Hdf5Writer {
         // only the final hand-off needs the `Shared<Slot<_>>` shape.
         let datasets = existing_datasets
             .into_iter()
-            .map(|i| Shared::new(DatasetCell::new(i, &epoch)))
+            .map(|i| Shared::new(DatasetCell::new(i, &epoch, None)))
             .collect();
         let groups = groups
             .into_iter()
@@ -17535,15 +17557,13 @@ impl Hdf5Writer {
         }
         // The fill is a set_local input (scaleoffset stores it), so the
         // pipeline is localized again as if the fill had been set at create.
-        let pipeline = match (&ds.filter_pipeline, ds.chunk_dims()) {
-            (Some(pipeline), Some(chunk_dims))
-                if !filters_ignored(pipeline, ds.dataspace.class, &ds.datatype)? =>
-            {
-                let mut pipeline = pipeline.clone();
+        let pipeline = match (&ds_ref.requested_pipeline, ds.chunk_dims()) {
+            (Some(requested), Some(chunk_dims)) => {
+                let mut pipeline = requested.clone();
                 pipeline.set_local(&ds.datatype, chunk_dims, &Fill::User(bytes.clone()))?;
                 Some(pipeline)
             }
-            (pipeline, _) => pipeline.clone(),
+            _ => ds.filter_pipeline.clone(),
         };
         // For a dataset with no per-chunk fill path the fill-value message
         // only declares fill-on-allocation — tile the fill value across the

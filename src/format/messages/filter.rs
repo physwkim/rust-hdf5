@@ -32,6 +32,7 @@
 //!   [if num_cd_values is odd: 4 bytes padding]
 //! ```
 
+use crate::format::messages::datatype::DatatypeMessage;
 use crate::format::shuffle::{
     bitshuffle_block_into, bitunshuffle_block_into, trans_byte_elem, untrans_byte_elem,
     BitshuffleScratch,
@@ -205,35 +206,30 @@ impl FilterPipeline {
     }
 
     /// Create a pipeline with a single bitshuffle filter (registered filter
-    /// 32008), bit transpose only (no secondary compression).
-    ///
-    /// `element_size` is the size of each data element in bytes. The block
-    /// size is left at the canonical default (`cd_values[3] = 0`). Output is
-    /// byte-for-byte compatible with the canonical bitshuffle HDF5 filter, so
-    /// files written this way are readable by h5py / libhdf5.
-    pub fn bshuf(element_size: u32) -> Self {
+    /// 32008), bit transpose only (no secondary compression): what
+    /// `hdf5plugin.Bitshuffle(cname="none")` appends. The filter's version
+    /// and the element size are filled in when the dataset is created.
+    pub fn bshuf() -> Self {
         Self {
             filters: vec![Filter {
                 id: FILTER_BSHUF,
                 flags: FLAG_OPTIONAL, // dynamically registered filter (H5Pset_filter)
-                // [major, minor, elem_size, block_size, compression]
-                cd_values: vec![0, 0, element_size, 0, 0],
+                // [block_size, compression]
+                cd_values: vec![0, 0],
             }],
         }
     }
 
     /// Create a pipeline with a single bitshuffle filter that applies LZ4
-    /// after the bit transpose (the "BSLZ4" encoding).
-    ///
-    /// `element_size` is the size of each data element in bytes. The block
-    /// size is left at the canonical default. Output is byte-for-byte
-    /// framing-compatible with the canonical bitshuffle HDF5 filter.
-    pub fn bshuf_lz4(element_size: u32) -> Self {
+    /// after the bit transpose (the "BSLZ4" encoding): what
+    /// `hdf5plugin.Bitshuffle()` appends. The filter's version and the
+    /// element size are filled in when the dataset is created.
+    pub fn bshuf_lz4() -> Self {
         Self {
             filters: vec![Filter {
                 id: FILTER_BSHUF,
                 flags: FLAG_OPTIONAL, // dynamically registered filter (H5Pset_filter)
-                cd_values: vec![0, 0, element_size, 0, BSHUF_COMPRESS_LZ4],
+                cd_values: vec![0, BSHUF_COMPRESS_LZ4],
             }],
         }
     }
@@ -280,16 +276,17 @@ impl FilterPipeline {
     }
 
     /// `H5Z_set_local` (H5Z.c:993 at eeba6ab8) for a dataset of `datatype`
-    /// chunked as `chunk_dims` with fill `fill`: each filter libhdf5 gives a
-    /// set_local callback — shuffle, nbit, scaleoffset, szip — gets the
-    /// parameters it derives from these after the ones its `H5Pset_*` call
-    /// took. Only the first filter of an id changes, as `H5Z_modify`
-    /// changes only that one (H5Z.c:1136). Running it again gives the same
-    /// pipeline. The callbacks see `datatype` as `H5D__init_type` located it
-    /// first (H5Dint.c:584).
+    /// chunked as `chunk_dims` with fill `fill`: each filter with a
+    /// set_local callback — shuffle, nbit, scaleoffset, szip, and the
+    /// bitshuffle, blosc, blosc2 and LZF plugins — gets the parameters it
+    /// derives from these after the ones its `H5Pset_*` call took. The
+    /// callback runs once for each filter in the pipeline (H5Z.c:785) and
+    /// changes the first filter of its id, as `H5Z_modify` does
+    /// (H5Z.c:1136). The callbacks see `datatype` as `H5D__init_type`
+    /// located it first (H5Dint.c:584).
     pub(crate) fn set_local(
         &mut self,
-        datatype: &crate::format::messages::datatype::DatatypeMessage,
+        datatype: &DatatypeMessage,
         chunk_dims: &[u64],
         fill: &crate::format::messages::fill_value::Fill,
     ) -> FormatResult<()> {
@@ -301,13 +298,12 @@ impl FilterPipeline {
                 FormatError::InvalidData(format!("a chunk of {n} elements overflows a parameter"))
             })
         };
-        let mut seen = Vec::new();
-        for filter in &mut self.filters {
-            if seen.contains(&filter.id) {
+        for u in 0..self.filters.len() {
+            let id = self.filters[u].id;
+            let Some(filter) = self.filters.iter_mut().find(|f| f.id == id) else {
                 continue;
-            }
-            seen.push(filter.id);
-            filter.cd_values = match filter.id {
+            };
+            filter.cd_values = match id {
                 // `H5Z__set_local_shuffle` (H5Zshuffle.c:55-90).
                 FILTER_SHUFFLE => vec![datatype.element_size()],
                 FILTER_NBIT => nbit_set_local(datatype, npoints()?)?,
@@ -318,6 +314,10 @@ impl FilterPipeline {
                     crate::format::szip::set_local(&filter.cd_values, datatype, chunk_dims)
                         .map_err(|e| FormatError::InvalidData(format!("SZIP: {e}")))?
                 }
+                FILTER_BSHUF => bshuf_set_local(&filter.cd_values, datatype)?,
+                FILTER_BLOSC => blosc_set_local(&filter.cd_values, datatype, chunk_dims)?,
+                FILTER_BLOSC2 => blosc2_set_local(&filter.cd_values, datatype, chunk_dims)?,
+                FILTER_LZF => lzf_set_local(&filter.cd_values, datatype, chunk_dims)?,
                 _ => continue,
             };
         }
@@ -564,6 +564,160 @@ impl FilterPipeline {
 
         Ok((Self { filters }, pos))
     }
+}
+
+/// What a plugin's set_local reads of the pipeline: its `H5Pget_filter_by_id2`
+/// copies at most `room` values into a C array, and more than that hands
+/// `H5Pmodify_filter` values past the array's end.
+fn plugin_options(name: &str, user: &[u32], room: usize) -> FormatResult<Vec<u32>> {
+    if user.len() > room {
+        return Err(plugin_overflow(name, user.len(), room));
+    }
+    Ok(user.to_vec())
+}
+
+fn plugin_overflow(name: &str, n: usize, room: usize) -> FormatError {
+    FormatError::InvalidData(format!(
+        "{name}: {n} parameters, its set_local holds {room}"
+    ))
+}
+
+/// The plugins' `H5Tget_size(type)`, refused when zero.
+fn plugin_type_size(name: &str, datatype: &DatatypeMessage) -> FormatResult<u32> {
+    match datatype.element_size() {
+        0 => Err(FormatError::InvalidData(format!(
+            "{name}: invalid element size"
+        ))),
+        size => Ok(size),
+    }
+}
+
+/// `H5Tget_size` of an array's base type, of any other type itself
+/// (blosc_filter.c:110-119, blosc2_filter.c:136-145).
+fn plugin_base_size(datatype: &DatatypeMessage) -> u32 {
+    match datatype {
+        DatatypeMessage::Array { base, .. } => base.element_size(),
+        other => other.element_size(),
+    }
+}
+
+/// The bytes of a chunk, in the `unsigned int` the plugins compute it in,
+/// which keeps the low 32 bits.
+fn plugin_chunk_bytes(type_size: u32, chunk_dims: &[u64]) -> u32 {
+    let wide = chunk_dims
+        .iter()
+        .fold(u64::from(type_size), |b, &d| b.wrapping_mul(d));
+    wide as u32
+}
+
+/// `bshuf_h5_set_local` (bshuf_h5filter.c:29-95, hdf5plugin v6.0.0): the
+/// version and the element size, then the block size and compression the
+/// caller gave. A compression other than none, LZ4 or Zstandard is
+/// reported there but not refused.
+fn bshuf_set_local(user: &[u32], datatype: &DatatypeMessage) -> FormatResult<Vec<u32>> {
+    // BSHUF_VERSION_MAJOR, BSHUF_VERSION_MINOR (bitshuffle_core.h:50-51).
+    const VERSION: [u32; 2] = [0, 4];
+    let user = plugin_options("bitshuffle", user, 8)?;
+    let elem_size = plugin_type_size("bitshuffle", datatype)?;
+    if let Some(&block_size) = user.first() {
+        if block_size % 8 != 0 {
+            return Err(FormatError::InvalidData(format!(
+                "bitshuffle: invalid block size {block_size}"
+            )));
+        }
+    }
+    Ok(VERSION.into_iter().chain([elem_size]).chain(user).collect())
+}
+
+/// `blosc_set_local` (blosc_filter.c:76-142, hdf5plugin v6.0.0): the filter
+/// and blosc format versions, the type size blosc shuffles by, and the
+/// bytes of a chunk, before the caller's compression options.
+fn blosc_set_local(
+    user: &[u32],
+    datatype: &DatatypeMessage,
+    chunk_dims: &[u64],
+) -> FormatResult<Vec<u32>> {
+    // FILTER_BLOSC_VERSION (blosc_filter.h:12), BLOSC_VERSION_FORMAT
+    // (c-blosc blosc.h:29), BLOSC_MAX_TYPESIZE (blosc.h:43).
+    const VERSION: [u32; 2] = [2, 2];
+    const MAX_TYPESIZE: u32 = 255;
+    let mut values = plugin_options("blosc", user, 8)?;
+    values.resize(values.len().max(4), 0);
+    let type_size = plugin_type_size("blosc", datatype)?;
+    let base_size = match plugin_base_size(datatype) {
+        size if size > MAX_TYPESIZE => 1,
+        size => size,
+    };
+    values[..4].copy_from_slice(&[
+        VERSION[0],
+        VERSION[1],
+        base_size,
+        plugin_chunk_bytes(type_size, chunk_dims),
+    ]);
+    Ok(values)
+}
+
+/// `blosc2_set_local` (blosc2_filter.c:100-183, hdf5plugin v6.0.0): as
+/// blosc, but keeping the caller's slot 1 and a base type size over 255; a
+/// chunk of 2 to `BLOSC2_MAX_DIM` dimensions also gets the default
+/// compression options it lacks and its shape.
+fn blosc2_set_local(
+    user: &[u32],
+    datatype: &DatatypeMessage,
+    chunk_dims: &[u64],
+) -> FormatResult<Vec<u32>> {
+    // FILTER_BLOSC2_VERSION (blosc2_filter.h:11), BLOSC2_MAX_DIM (blosc2.h:93),
+    // DEFAULT_CLEVEL, DEFAULT_SHUFFLE, DEFAULT_COMPCODE (blosc2_filter.c:50-54).
+    const VERSION: u32 = 1;
+    const MAX_DIM: usize = 8;
+    const DEFAULTS: [u32; 3] = [5, 1, 0];
+    let room = 8 + MAX_DIM;
+    let mut values = user[..user.len().min(room)].to_vec();
+    values.resize(room, 0);
+    let mut nelements = user.len().max(4);
+    let type_size = plugin_type_size("blosc2", datatype)?;
+    values[0] = VERSION;
+    values[2] = plugin_base_size(datatype);
+    values[3] = plugin_chunk_bytes(type_size, chunk_dims);
+    let ndim = chunk_dims.len();
+    if 1 < ndim && ndim <= MAX_DIM {
+        for (slot, default) in (4..7).zip(DEFAULTS) {
+            if nelements <= slot {
+                values[slot] = default;
+            }
+        }
+        values[7] = ndim as u32;
+        for (slot, &d) in values[8..].iter_mut().zip(chunk_dims) {
+            *slot = d as u32; // (unsigned int)chunkshape[i]
+        }
+        nelements = 8 + ndim;
+    }
+    if nelements > room {
+        return Err(plugin_overflow("blosc2", nelements, room));
+    }
+    values.truncate(nelements);
+    Ok(values)
+}
+
+/// `lzf_set_local` (lzf_filter.c:122-170, h5py 3.15.1; hdf5plugin v6.0.0
+/// vendors the same callback): the filter and LZF versions where the
+/// caller left them zero, and the bytes of a chunk.
+fn lzf_set_local(
+    user: &[u32],
+    datatype: &DatatypeMessage,
+    chunk_dims: &[u64],
+) -> FormatResult<Vec<u32>> {
+    // H5PY_FILTER_LZF_VERSION (lzf_filter.h:22), LZF_VERSION (lzf.h:49).
+    const VERSION: [u32; 2] = [4, 0x0105];
+    let mut values = plugin_options("LZF", user, 8)?;
+    values.resize(values.len().max(3), 0);
+    for (slot, version) in values.iter_mut().zip(VERSION) {
+        if *slot == 0 {
+            *slot = version;
+        }
+    }
+    values[2] = plugin_chunk_bytes(plugin_type_size("LZF", datatype)?, chunk_dims);
+    Ok(values)
 }
 
 /// Apply filter pipeline to compress raw chunk data.
@@ -3803,7 +3957,7 @@ mod tests {
                 &[16],
             ),
             FilterPipeline::zstd(3),
-            FilterPipeline::bshuf_lz4(4),
+            localized(FilterPipeline::bshuf_lz4(), &dt, &[16]),
         ] {
             let encoded = pipeline.encode_v1();
             assert_eq!(encoded[0], 1, "{pipeline:?}");
@@ -3811,6 +3965,19 @@ mod tests {
             let (decoded, consumed) = FilterPipeline::decode(&encoded).unwrap();
             assert_eq!(consumed, encoded.len(), "{pipeline:?}");
             assert_eq!(decoded, pipeline);
+        }
+    }
+
+    /// What hdf5plugin 6.0.0 stores for `Bitshuffle(cname="none")` and
+    /// `Bitshuffle()` on an i32 dataset (fixtures/gen_plugin_set_local.py).
+    #[test]
+    fn bshuf_pipelines_localize_as_hdf5plugin_stores_them() {
+        let dt = DatatypeMessage::i32_type();
+        for (pipeline, stored) in [
+            (FilterPipeline::bshuf(), [0, 4, 4, 0, 0]),
+            (FilterPipeline::bshuf_lz4(), [0, 4, 4, 0, 2]),
+        ] {
+            assert_eq!(localized(pipeline, &dt, &[16]).filters[0].cd_values, stored);
         }
     }
 
