@@ -291,13 +291,16 @@ impl ResolvedSelection {
 /// Row-major element strides of an extent: `strides[d]` is how far one step
 /// in dimension `d` moves within a densely-packed buffer of shape `dims`.
 fn row_major_strides(dims: &[u64]) -> FormatResult<Vec<u64>> {
+    if super::messages::dataspace::element_count(dims).is_none() {
+        return Err(FormatError::InvalidData(format!(
+            "extent {dims:?} holds more elements than u64 counts"
+        )));
+    }
     let mut strides = vec![1u64; dims.len()];
     for d in (0..dims.len().saturating_sub(1)).rev() {
-        strides[d] = strides[d + 1].checked_mul(dims[d + 1]).ok_or_else(|| {
-            FormatError::InvalidData(format!(
-                "extent {dims:?} holds more elements than u64 counts"
-            ))
-        })?;
+        // Saturates only in an extent a zero dimension leaves without
+        // elements, where no offset is ever taken.
+        strides[d] = strides[d + 1].saturating_mul(dims[d + 1]);
     }
     Ok(strides)
 }

@@ -4211,16 +4211,12 @@ fn rebuild_dataset(
                 // delete free the storage and a write address it — a rebuild
                 // that left this empty would rewrite the dataset as an
                 // unallocated contiguous one, dropping every byte.
-                let mut nchunks: u64 = 1;
-                for g in crate::io::chunk_grid::index_grid(
-                    &info.dataspace.dims,
-                    info.dataspace.max_dims.as_deref(),
-                    &real_chunk_dims,
-                )? {
-                    nchunks = nchunks.checked_mul(g).ok_or_else(|| {
-                        crate::io::IoError::InvalidState("chunk count overflows u64".into())
-                    })?;
-                }
+                let nchunks =
+                    crate::io::chunk_grid::chunk_count(&crate::io::chunk_grid::index_grid(
+                        &info.dataspace.dims,
+                        info.dataspace.max_dims.as_deref(),
+                        &real_chunk_dims,
+                    )?)?;
                 let data_size = nchunks
                     .checked_mul(chunk_dims.iter().product::<u64>())
                     .ok_or_else(|| {
@@ -12637,9 +12633,8 @@ impl Hdf5Writer {
                 )));
             }
         } else {
-            let max_bytes = max_dims
-                .iter()
-                .try_fold(datatype.element_size() as u64, |acc, &d| acc.checked_mul(d))
+            let max_bytes = crate::format::messages::dataspace::element_count(max_dims)
+                .and_then(|n| n.checked_mul(datatype.element_size() as u64))
                 .ok_or_else(|| {
                     crate::io::IoError::InvalidState(format!(
                         "external dataset '{name}' maximum extent times its element size \
@@ -16911,12 +16906,11 @@ impl Hdf5Writer {
                     .into(),
             ));
         }
-        let mut num_chunks: u64 = 1;
-        for g in crate::io::chunk_grid::index_grid(dims, Some(max_dims), chunk_dims)? {
-            num_chunks = num_chunks.checked_mul(g).ok_or_else(|| {
-                crate::io::IoError::InvalidState("chunk count overflows u64".into())
-            })?;
-        }
+        let num_chunks = crate::io::chunk_grid::chunk_count(&crate::io::chunk_grid::index_grid(
+            dims,
+            Some(max_dims),
+            chunk_dims,
+        )?)?;
 
         let layout_version = self.chunk_layout_version(pipeline.is_some(), chunk_bytes);
 
@@ -17041,12 +17035,9 @@ impl Hdf5Writer {
         let name = create.name.as_str();
         let chunk_bytes =
             validate_chunk_geometry(dims, dims, chunk_dims, datatype.element_size() as u64)?;
-        let mut num_chunks: u64 = 1;
-        for g in crate::io::chunk_grid::index_grid(dims, None, chunk_dims)? {
-            num_chunks = num_chunks.checked_mul(g).ok_or_else(|| {
-                crate::io::IoError::InvalidState("chunk count overflows u64".into())
-            })?;
-        }
+        let num_chunks = crate::io::chunk_grid::chunk_count(&crate::io::chunk_grid::index_grid(
+            dims, None, chunk_dims,
+        )?)?;
         let data_size = num_chunks.checked_mul(chunk_bytes).ok_or_else(|| {
             crate::io::IoError::InvalidState("implicit chunk storage overflows u64".into())
         })?;
@@ -17056,12 +17047,19 @@ impl Hdf5Writer {
         // holds the fill value, before any chunk is written. It is written
         // out rather than merely reserved because the file's end-of-file
         // address is what libhdf5 checks a file's completeness against — a
-        // reserved-but-absent tail is a truncated file to it.
-        let data_addr = self.allocator.allocate(data_size, FreeSpaceClass::RawData);
-        self.handle.write_at(
-            data_addr,
-            &crate::format::messages::fill_value::tiled_fill(data_size as usize, None),
-        )?;
+        // reserved-but-absent tail is a truncated file to it. An empty grid
+        // is an extent with no elements, for which `H5D__alloc_storage`
+        // allocates nothing (H5Dint.c:2326 at eeba6ab8).
+        let data_addr = if num_chunks == 0 {
+            UNDEF_ADDR
+        } else {
+            let data_addr = self.allocator.allocate(data_size, FreeSpaceClass::RawData);
+            self.handle.write_at(
+                data_addr,
+                &crate::format::messages::fill_value::tiled_fill(data_size as usize, None),
+            )?;
+            data_addr
+        };
 
         let idx = self.push_dataset(
             &create,
@@ -18796,14 +18794,11 @@ impl Hdf5Writer {
         geo: &ChunkGeometry,
         new_dims: &[u64],
     ) -> IoResult<Vec<Vec<u64>>> {
-        let mut nchunks: u64 = 1;
-        for g in
-            crate::io::chunk_grid::index_grid(&geo.dims, geo.max_dims.as_deref(), &geo.chunk_dims)?
-        {
-            nchunks = nchunks.checked_mul(g).ok_or_else(|| {
-                crate::io::IoError::InvalidState("chunk count overflows u64".into())
-            })?;
-        }
+        let nchunks = crate::io::chunk_grid::chunk_count(&crate::io::chunk_grid::index_grid(
+            &geo.dims,
+            geo.max_dims.as_deref(),
+            &geo.chunk_dims,
+        )?)?;
         let mut straddlers = Vec::new();
         for lidx in 0..nchunks {
             let coords = crate::io::chunk_grid::coords_of(

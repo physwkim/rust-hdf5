@@ -520,13 +520,9 @@ impl SwmrWriter {
             // Sub-frame tiling: split the row-major frame buffer into its
             // chunk tiles and write each as a separate chunk. The linear
             // chunk index is row-major over the whole chunk grid, so the
-            // tiles of frame `f` occupy `f * tiles_per_frame ..` .
-            let mut tiles_per_frame = 1u64;
-            for d in 1..dims.len() {
-                tiles_per_frame *= dims[d].div_ceil(chunk_dims[d].max(1));
-            }
-            let tiles = split_frame_into_tiles(data, &dims[1..], &chunk_dims[1..], elem_size);
-            let base = frame_idx * tiles_per_frame;
+            // tiles of frame `f` occupy `f * tiles.len() ..`.
+            let tiles = split_frame_into_tiles(data, &dims[1..], &chunk_dims[1..], elem_size)?;
+            let base = frame_idx * tiles.len() as u64;
             for (i, tile) in tiles.iter().enumerate() {
                 Self::write_stream_chunk(&self.writer, ds_index, base + i as u64, tile, None)?;
             }
@@ -783,7 +779,7 @@ impl SwmrWriter {
             .frames
             .iter()
             .map(|f| split_frame_into_tiles(f, &bb.frame_dims, &bb.tile_dims, bb.elem_size))
-            .collect();
+            .collect::<IoResult<_>>()?;
 
         let complete = count / n;
         let written = match tail {
@@ -1001,16 +997,16 @@ fn split_frame_into_tiles(
     frame_dims: &[u64],
     tile_dims: &[u64],
     elem_size: usize,
-) -> Vec<Vec<u8>> {
+) -> IoResult<Vec<Vec<u8>>> {
     let k = frame_dims.len();
     // A scalar frame has no last axis to run along: it is its own one tile.
     let Some(last) = k.checked_sub(1) else {
-        return vec![frame.to_vec()];
+        return Ok(vec![frame.to_vec()]);
     };
     let grid: Vec<u64> = (0..k)
         .map(|d| frame_dims[d].div_ceil(tile_dims[d].max(1)))
         .collect();
-    let n_tiles: u64 = grid.iter().product();
+    let n_tiles = crate::io::chunk_grid::chunk_count(&grid)?;
     let tile_elems: u64 = tile_dims.iter().product();
     // Number of "rows" within a tile: every axis but the last.
     let tile_rows: u64 = tile_dims[..last].iter().product();
@@ -1052,7 +1048,7 @@ fn split_frame_into_tiles(
         }
         tiles.push(tile);
     }
-    tiles
+    Ok(tiles)
 }
 
 #[cfg(test)]

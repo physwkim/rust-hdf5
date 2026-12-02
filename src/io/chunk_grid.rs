@@ -68,6 +68,14 @@ pub(crate) fn index_grid(
     Ok(grid)
 }
 
+/// The number of chunks in `grid`: none when any dimension is empty, however
+/// far the others run. `H5D__chunk_set_info_real` (H5Dchunk.c:745-746 at
+/// eeba6ab8) wraps a larger count; this refuses it.
+pub(crate) fn chunk_count(grid: &[u64]) -> IoResult<u64> {
+    crate::format::messages::dataspace::element_count(grid)
+        .ok_or_else(|| IoError::InvalidState(format!("chunk grid {grid:?} overflows u64")))
+}
+
 /// Whether dimension `d`'s maximum extent is unlimited.
 fn is_unlimited(max_dims: Option<&[u64]>, d: usize) -> bool {
     max_dims.is_some_and(|m| m[d] == u64::MAX)
