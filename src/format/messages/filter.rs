@@ -117,6 +117,27 @@ fn registered_name(id: u16) -> Option<&'static str> {
     }
 }
 
+/// The compressor of [`FilterPipeline::blosc`] — hdf5plugin's `Blosc`
+/// `cname` (src/hdf5plugin/_filters.py:188-195, hdf5plugin v6.0.0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BloscCompressor {
+    BloscLz = 0,
+    Lz4 = 1,
+    Lz4Hc = 2,
+    Snappy = 3,
+    Zlib = 4,
+    Zstd = 5,
+}
+
+/// The shuffle of [`FilterPipeline::blosc`] — hdf5plugin's `Blosc`
+/// `shuffle` (src/hdf5plugin/_filters.py:176-182, hdf5plugin v6.0.0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BloscShuffle {
+    None = 0,
+    Byte = 1,
+    Bit = 2,
+}
+
 /// The scale type of [`FilterPipeline::scaleoffset`] —
 /// `H5Z_SO_scale_type_t` (H5Zpublic.h).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,6 +239,22 @@ impl FilterPipeline {
                 cd_values: vec![level],
             }],
         }
+    }
+
+    /// Create a pipeline with a single blosc filter (registered filter 32001):
+    /// what `hdf5plugin.Blosc(cname, clevel, shuffle)` appends through h5py
+    /// (src/hdf5plugin/_filters.py:197-204, hdf5plugin v6.0.0; h5py 3.15.1
+    /// _hl/filters.py:299). The filter and format versions, the type size
+    /// and the chunk's bytes are filled in when the dataset is created.
+    /// `None` for a `level` past 9, which `Blosc` refuses.
+    pub fn blosc(compressor: BloscCompressor, level: u32, shuffle: BloscShuffle) -> Option<Self> {
+        (level <= 9).then(|| Self {
+            filters: vec![Filter {
+                id: FILTER_BLOSC,
+                flags: FLAG_OPTIONAL,
+                cd_values: vec![0, 0, 0, 0, level, shuffle as u32, compressor as u32],
+            }],
+        })
     }
 
     /// Create a pipeline with a single bitshuffle filter (registered filter
