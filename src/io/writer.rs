@@ -5197,17 +5197,27 @@ pub struct Hdf5Writer {
     /// the reopen invariant — see [`SuperblockVersion`] and
     /// [`superblock_version_for`](Self::superblock_version_for).
     superblock_version: SuperblockVersion,
-    /// Objects whose attributes this finalize spilled to dense storage, and
-    /// the `Attribute Info` message naming what was written for each.
+    /// The dense attribute storage each object's header names, by the
+    /// `Attribute Info` message naming it: what a reopen found, or what
+    /// [`prepare_dense_attributes`](Self::prepare_dense_attributes) laid out
+    /// for the header this finalize writes.
     ///
-    /// INVARIANT: an entry exists here only after every block of that
-    /// object's heap and name index is on disk, and only
-    /// [`prepare_dense_attributes`](Self::prepare_dense_attributes) may add
-    /// one. `emit_attributes` reads it and never builds — a header is sized
-    /// and then written by two separate `build_*_header` calls, so a build
-    /// that allocated would allocate twice and leave the sized-for blocks
-    /// stranded.
+    /// INVARIANT: an entry exists here only while every block of that
+    /// storage is on disk. Only a reopen and `prepare_dense_attributes` add
+    /// one; [`release_dense_attrs`](Self::release_dense_attrs) removes it,
+    /// freeing its blocks. `emit_attributes` reads it and never builds — a
+    /// header is sized and then written by two separate `build_*_header`
+    /// calls, so a build that allocated would allocate twice and leave the
+    /// sized-for blocks stranded.
     dense_attributes: Slot<HashMap<AttrScope, AttributeInfoMessage>>,
+    /// The objects whose attribute set changed since the file last held
+    /// their attribute storage. Close lays that storage out afresh and
+    /// leaves every other object's dense storage as the file has it.
+    ///
+    /// Only [`reattribute`](Self::reattribute) adds one;
+    /// [`finalize_for_swmr`](Self::finalize_for_swmr) empties the set once
+    /// the headers it wrote name what it laid out.
+    reattributed: Lock<HashSet<AttrScope>>,
     /// Each object's attribute set as `finalize_for_swmr` published it,
     /// references resolved. A change after `start_swmr` is committed at
     /// close, so until then a header rewrite carries this set, not the
@@ -5233,19 +5243,6 @@ pub struct Hdf5Writer {
     /// [`finalize_for_swmr`](Self::finalize_for_swmr) empties the set once
     /// the headers it wrote name what it laid out.
     relinked: Lock<HashSet<LinkScope>>,
-    /// The dense attribute storage the reopened object headers already name —
-    /// the heaps and indices this session's rewrites and deletes supersede.
-    ///
-    /// `None` for a file this session created: every block such a file will
-    /// hold was allocated here, so there is nothing on disk to supersede and
-    /// nothing to allocate for the bookkeeping either.
-    ///
-    /// INVARIANT: every entry is freed exactly once, by
-    /// [`release_superseded_dense_attrs`](Self::release_superseded_dense_attrs),
-    /// which removes it as it frees. Nothing else may remove one: an entry
-    /// that leaves without reaching the allocator is a leaked heap, and one
-    /// that reaches it twice hands the same blocks to two objects.
-    superseded_dense: Slot<Option<Box<SupersededDense>>>,
     /// Groups whose links stay dense at a count that alone would not put them
     /// there: libhdf5 moves dense links back into the header only when a
     /// delete leaves fewer than `min_dense` (`H5G__obj_remove_update_linfo`).
@@ -6102,12 +6099,15 @@ struct HeaderPlan {
 ///
 /// Filled by [`Hdf5Writer::supersede_headers`] from the registry's
 /// `obj_header_blocks` and [`Hdf5Writer::on_disk`], and consumed by
-/// [`Hdf5Writer::allocate_object_headers`].
+/// [`Hdf5Writer::allocate_object_headers`]. `dense_attrs` is the dense
+/// attribute storage those rewrites replace, which
+/// [`Hdf5Writer::prepare_dense_attributes`] frees.
 #[derive(Default)]
 struct KeptChunks {
     datasets: std::collections::HashMap<usize, (u64, u64)>,
     groups: std::collections::HashMap<usize, (u64, u64)>,
     root: Option<(u64, u64)>,
+    dense_attrs: HashMap<AttrScope, AttributeInfoMessage>,
 }
 
 /// Refuse a region-reference selection the target dataset's extent does not
@@ -6134,13 +6134,6 @@ fn validate_region_selection(selection: &Selection, dims: &[u64], path: &str) ->
         }
     }
     Ok(())
-}
-
-/// The dense attribute storage a reopen found already on disk, by the scope
-/// whose header names it.
-#[derive(Debug, Default)]
-struct SupersededDense {
-    attrs: HashMap<AttrScope, AttributeInfoMessage>,
 }
 
 /// A group's links as a delete needs them, kept for the next delete while
@@ -6349,10 +6342,10 @@ impl Hdf5Writer {
             // newer one.
             superblock_version,
             dense_attributes: Slot::new(HashMap::new(), &epoch),
+            reattributed: Lock::new(HashSet::new()),
             swmr_published_attrs: Slot::new(HashMap::new(), &epoch),
             dense_links: Slot::new(HashMap::new(), &epoch),
             relinked: Lock::new(HashSet::new()),
-            superseded_dense: Slot::new(None, &epoch),
             dense_kept_links: Slot::new(HashSet::new(), &epoch),
             delete_tally: Lock::new(None),
             dense_kept_attrs: HashSet::new(),
@@ -8027,37 +8020,30 @@ impl Hdf5Writer {
         allocator.reset_free_list(&reopened_free_space.sections);
 
         // Now that every object has its registry index, key the dense storage
-        // found on disk by the scope that will supersede it. A group the link
+        // found on disk by the scope whose header names it. A group the link
         // walk saw but never registered is not rewritten either, so leaving it
         // out is what keeps its storage referenced.
-        let mut superseded = SupersededDense {
-            attrs: dataset_dense
-                .into_iter()
-                .map(|(di, ainfo)| (AttrScope::Dataset(di), ainfo))
-                .collect(),
-        };
+        let mut dense_attributes: HashMap<AttrScope, AttributeInfoMessage> = dataset_dense
+            .into_iter()
+            .map(|(di, ainfo)| (AttrScope::Dataset(di), ainfo))
+            .collect();
         let mut dense_links: HashMap<LinkScope, LinkInfoMessage> = HashMap::new();
-        superseded
-            .attrs
-            .extend(root_dense.attrs.map(|a| (AttrScope::Root, a)));
+        dense_attributes.extend(root_dense.attrs.map(|a| (AttrScope::Root, a)));
         dense_links.extend(root_dense.links.map(|l| (LinkScope::Root, l)));
         for (name, dense) in group_dense {
             let Some(&gidx) = group_index_map.get(&format!("/{name}")) else {
                 continue;
             };
-            superseded
-                .attrs
-                .extend(dense.attrs.map(|a| (AttrScope::Group(gidx), a)));
+            dense_attributes.extend(dense.attrs.map(|a| (AttrScope::Group(gidx), a)));
             dense_links.extend(dense.links.map(|l| (LinkScope::Group(gidx), l)));
         }
         let dense_kept_links: HashSet<LinkScope> = dense_links.keys().copied().collect();
-        let dense_kept_attrs: HashSet<AttrScope> = superseded.attrs.keys().copied().collect();
+        let dense_kept_attrs: HashSet<AttrScope> = dense_attributes.keys().copied().collect();
 
         // A group the registry did not take keeps its header, which nothing
         // here will name.
         on_disk.retain(|addr, _| groups.iter().any(|g| g.obj_header_addr == *addr));
         on_disk.insert(root_addr, OnDiskHeader::clean(root_header_blocks));
-        let superseded = (!superseded.attrs.is_empty()).then(|| Box::new(superseded));
 
         // The same keying for the symbol-table storage. Built from the headers
         // alone, not from the superblock version: a group whose header carried
@@ -8156,11 +8142,11 @@ impl Hdf5Writer {
             // session are made the way the file already declares.
             root_track_order,
             root_times,
-            dense_attributes: Slot::new(HashMap::new(), &epoch),
+            dense_attributes: Slot::new(dense_attributes, &epoch),
+            reattributed: Lock::new(HashSet::new()),
             swmr_published_attrs: Slot::new(HashMap::new(), &epoch),
             dense_links: Slot::new(dense_links, &epoch),
             relinked: Lock::new(HashSet::new()),
-            superseded_dense: Slot::new(superseded, &epoch),
             dense_kept_links: Slot::new(dense_kept_links, &epoch),
             delete_tally: Lock::new(None),
             dense_kept_attrs,
@@ -8220,15 +8206,12 @@ impl Hdf5Writer {
                 (unseen > 0).then_some((target, unseen))
             })
             .collect();
-        // The dense attribute storage a header names is rebuilt wherever
-        // close runs, so a group header naming some is rewritten with it.
-        for scope in &writer.dense_kept_attrs {
-            let addr = match *scope {
-                AttrScope::Root => writer.scope_header_addr(LinkScope::Root),
-                AttrScope::Group(gi) => writer.scope_header_addr(LinkScope::Group(gi)),
-                AttrScope::Dataset(_) => continue,
-            };
-            writer.dirty_header(addr);
+        // The table this reopen lays out afresh reassigns every heap ID a
+        // dense attribute record holds.
+        if writer.rebuilds_shared_messages() {
+            for &scope in &writer.dense_kept_attrs {
+                writer.reattribute(scope);
+            }
         }
         Ok(writer)
     }
@@ -9221,7 +9204,7 @@ impl Hdf5Writer {
         for attr in &attrs {
             self.release_attr_vlen(attr)?;
         }
-        self.release_superseded_dense_attrs(AttrScope::Dataset(index))?;
+        self.release_dense_attrs(AttrScope::Dataset(index))?;
         for (addr, size) in header_blocks {
             self.allocator.free(addr, size, FreeSpaceClass::Metadata);
         }
@@ -9241,7 +9224,7 @@ impl Hdf5Writer {
         for attr in &attrs {
             self.release_attr_vlen(attr)?;
         }
-        self.release_superseded_dense_attrs(AttrScope::Group(gidx))?;
+        self.release_dense_attrs(AttrScope::Group(gidx))?;
         self.release_dense_links(LinkScope::Group(gidx))?;
         // `H5G__stab_delete` (H5Gstab.c:417 at eeba6ab8) frees a deleted
         // group's B-tree and heap with its header.
@@ -9260,31 +9243,31 @@ impl Hdf5Writer {
         Ok(())
     }
 
-    /// Free the dense attribute storage a reopened header names, once, when
-    /// this session stops naming it — because the header is being rewritten
-    /// around fresh storage, or because the object was deleted.
+    /// Take the dense attribute storage `scope`'s header names out of
+    /// [`dense_attributes`](Self::dense_attributes) and free its blocks,
+    /// once, when this session stops naming it — because the header is being
+    /// written around fresh storage, or because the object was deleted.
     ///
-    /// The single owner of that transition: nothing else removes an attribute
-    /// entry from [`superseded_dense`](Self::superseded_dense), and this
-    /// removes it as it frees, so no heap is freed twice or left half freed.
-    /// An object whose storage was compact, or whose header this session
-    /// keeps, has no entry and nothing happens.
+    /// The single owner of that transition: nothing else removes an entry
+    /// from `dense_attributes`, and this removes it as it frees, so no heap
+    /// is freed twice or left half freed. An object whose storage is compact
+    /// has no entry and nothing happens.
     ///
-    /// Never under SWMR: a live reader may still be walking the storage the
-    /// published headers name, the same rule the superseded-header and
-    /// relocated-chunk paths follow. The entry stays in place, unfreed.
-    fn release_superseded_dense_attrs(&self, scope: AttrScope) -> IoResult<()> {
+    /// Never freed under SWMR: a live reader may still be walking the
+    /// storage the published headers name, the same rule the
+    /// superseded-header and relocated-chunk paths follow.
+    fn release_dense_attrs(&self, scope: AttrScope) -> IoResult<()> {
+        match self.dense_attributes.lock().remove(&scope) {
+            Some(ainfo) => self.free_dense_attrs(&ainfo),
+            None => Ok(()),
+        }
+    }
+
+    /// Free the blocks of dense attribute storage nothing names any more.
+    fn free_dense_attrs(&self, ainfo: &AttributeInfoMessage) -> IoResult<()> {
         if self.swmr_active {
             return Ok(());
         }
-        let taken = self
-            .superseded_dense
-            .lock()
-            .as_mut()
-            .and_then(|s| s.attrs.remove(&scope));
-        let Some(ainfo) = taken else {
-            return Ok(());
-        };
         self.release_dense_storage(
             ainfo.fractal_heap_address,
             ainfo.name_btree_address,
@@ -9295,8 +9278,8 @@ impl Hdf5Writer {
     /// Take the dense link storage `scope`'s header names out of
     /// [`dense_links`](Self::dense_links) and free its blocks — kept, under
     /// the SWMR rule of
-    /// [`release_superseded_dense_attrs`](Self::release_superseded_dense_attrs),
-    /// while a reader may still follow the published header to them.
+    /// [`release_dense_attrs`](Self::release_dense_attrs), while a reader may
+    /// still follow the published header to them.
     fn release_dense_links(&self, scope: LinkScope) -> IoResult<()> {
         let taken = self.dense_links.lock().remove(&scope);
         let Some(linfo) = taken else {
@@ -12152,7 +12135,7 @@ impl Hdf5Writer {
             // Offered here, in header order, so the passes that count and
             // resolve shared bodies see the offers `prepare_dense_attributes`
             // stores.
-            if !self.keeps_published_dense_attrs(scope, attributes) {
+            if !self.keeps_dense_attrs(scope) {
                 for attr in attributes {
                     self.share_attribute(attr, ShareOwner::Detached);
                 }
@@ -12334,7 +12317,7 @@ impl Hdf5Writer {
         }
         let phase = self.attr_phase_change.get(&scope);
         self.dense_kept_attrs.contains(&scope)
-            || self.keeps_published_dense_attrs(scope, attributes)
+            || self.keeps_dense_attrs(scope)
             || attributes.len()
                 > usize::from(phase.unwrap_or(&AttrPhaseChange::DEFAULT).max_compact)
             || attributes
@@ -12342,8 +12325,8 @@ impl Hdf5Writer {
                 .any(|a| self.attribute_header_len(a, shares) > MAX_MESSAGE_SIZE)
     }
 
-    /// Every object whose attributes this finalize re-lays-out, with the
-    /// creation-order policy each one's storage must follow.
+    /// Every object whose header this finalize writes, with the
+    /// creation-order policy each one's attribute storage must follow.
     ///
     /// `datasets` lists the datasets whose headers this finalize will
     /// actually write. A reopened dataset that took no writes keeps its
@@ -12377,8 +12360,9 @@ impl Hdf5Writer {
         })
     }
 
-    /// Lay out and write dense attribute storage for every object that needs
-    /// it, recording the resulting `Attribute Info` message per object.
+    /// Lay out and write dense attribute storage for every object whose
+    /// attribute set changed and needs it, recording the resulting
+    /// `Attribute Info` message per object.
     ///
     /// The sole owner of that transition. It runs after every object header
     /// has an address — an attribute may hold an object reference, and the
@@ -12393,21 +12377,23 @@ impl Hdf5Writer {
     /// [`attributes_need_dense`](Self::attributes_need_dense) itself, so the
     /// header measured before this ran and the header written after it agree
     /// without either consulting the other.
-    fn prepare_dense_attributes(&self, plan: &HeaderPlan) -> IoResult<()> {
+    fn prepare_dense_attributes(
+        &self,
+        plan: &HeaderPlan,
+        mut superseded: HashMap<AttrScope, AttributeInfoMessage>,
+    ) -> IoResult<()> {
         for (scope, order) in self.attribute_scopes(plan) {
-            // Every scope here has its header rewritten, so the storage a
-            // reopen found on it is superseded whether or not the new set is
-            // dense again — a free driven by "the new set needs a heap" would
-            // never reach an object that dropped back to compact. Freed
+            if self.keeps_dense_attrs(scope) {
+                continue;
+            }
+            // Superseded whether or not the new set is dense again, and freed
             // immediately before its replacement is laid out, so the rewrite
             // lands in the blocks it just gave back instead of growing the
             // file on every open/close cycle.
-            self.release_superseded_dense_attrs(scope)?;
-            let attributes = self.object_attributes(scope)?;
-            if self.keeps_published_dense_attrs(scope, &attributes) {
-                continue;
+            if let Some(ainfo) = superseded.remove(&scope) {
+                self.free_dense_attrs(&ainfo)?;
             }
-            self.dense_attributes.lock().remove(&scope);
+            let attributes = self.object_attributes(scope)?;
             if !self.attributes_need_dense(
                 scope,
                 &attributes,
@@ -12441,19 +12427,15 @@ impl Hdf5Writer {
         Ok(())
     }
 
-    /// Whether `scope` keeps the dense storage an SWMR session published.
+    /// Whether `scope`'s header keeps naming the dense storage the file holds
+    /// for it: its attribute set is the one that storage holds, as
+    /// `H5A__dense_insert` and its kin (H5Adense.c) are what change it.
     ///
-    /// `close` after `start_swmr` finalizes a second time: a set unchanged
-    /// since it was published keeps the heap its header names, and a changed
-    /// one gets a new heap, the published one left to the readers that may
-    /// hold it.
-    fn keeps_published_dense_attrs(&self, scope: AttrScope, attributes: &[AttributeEntry]) -> bool {
-        self.dense_attributes.lock().contains_key(&scope)
-            && self
-                .swmr_published_attrs
-                .lock()
-                .get(&scope)
-                .is_some_and(|published| published == attributes)
+    /// A set changed after `start_swmr` gets new storage at close, the
+    /// published one left to the readers that may hold it.
+    fn keeps_dense_attrs(&self, scope: AttrScope) -> bool {
+        !self.reattributed.lock().contains(&scope)
+            && self.dense_attributes.lock().contains_key(&scope)
     }
 
     /// The object header format `scope`'s owner is written at, which is what
@@ -15567,12 +15549,12 @@ impl Hdf5Writer {
     ) -> IoResult<R> {
         match target {
             AttrTarget::Root => {
-                self.dirty_header(self.scope_header_addr(LinkScope::Root));
+                self.reattribute(AttrScope::Root);
                 Ok(f(&mut self.root_attributes.lock()))
             }
             AttrTarget::Group(path) => {
                 let gi = self.group_index(path)?;
-                self.dirty_header(self.scope_header_addr(LinkScope::Group(gi)));
+                self.reattribute(AttrScope::Group(gi));
                 Ok(f(&mut self.grp(gi).lock().attributes))
             }
             AttrTarget::Dataset(index) => {
@@ -15582,13 +15564,20 @@ impl Hdf5Writer {
                         "dataset index {index} out of range (have {count})"
                     )));
                 }
-                let ds = self.ds(index);
-                let mut m = ds.lock();
-                // Every caller of this mutates the list, and a reopened
-                // dataset's header is rewritten only when it is marked stale.
-                m.header_dirty = true;
-                Ok(f(&mut m.attributes))
+                self.reattribute(AttrScope::Dataset(index));
+                Ok(f(&mut self.ds(index).lock().attributes))
             }
+        }
+    }
+
+    /// Record that `scope`'s attribute set changed: its header is rewritten
+    /// and its attribute storage laid out afresh at close.
+    fn reattribute(&self, scope: AttrScope) {
+        self.reattributed.lock().insert(scope);
+        match scope {
+            AttrScope::Root => self.dirty_header(self.scope_header_addr(LinkScope::Root)),
+            AttrScope::Group(gi) => self.dirty_header(self.scope_header_addr(LinkScope::Group(gi))),
+            AttrScope::Dataset(i) => self.ds(i).lock().header_dirty = true,
         }
     }
 
@@ -20877,7 +20866,7 @@ impl Hdf5Writer {
         let layout = self.allocate_object_headers(&plan, &kept)?;
 
         // 2. Build content against those addresses.
-        self.prepare_dense_attributes(&plan)?;
+        self.prepare_dense_attributes(&plan, kept.dense_attrs)?;
         self.prepare_link_storage()?;
         self.write_reference_values()?;
         for (scope, _) in self.attribute_scopes(&plan) {
@@ -20902,6 +20891,7 @@ impl Hdf5Writer {
             on_disk.insert(placement.addr, OnDiskHeader::clean(placement.blocks()));
         }
         self.relinked.get_mut().clear();
+        self.reattributed.get_mut().clear();
 
         // 4. Write superblock with SWMR flags: the write that lets a reader
         // in, so from it on, writes reach the file in the order issued.
@@ -21048,7 +21038,7 @@ impl Hdf5Writer {
         self.prepare_link_storage()?;
         self.write_reference_values()?;
         self.prepare_shared_messages(&plan.datasets)?;
-        self.prepare_dense_attributes(&plan)?;
+        self.prepare_dense_attributes(&plan, kept.dense_attrs)?;
         self.write_superblock_extension()?;
 
         // 4. Write every object header over the block phase 2 reserved for it.
@@ -21143,8 +21133,38 @@ impl Hdf5Writer {
             .is_some_and(|h| h.state == HeaderState::Clean)
     }
 
-    /// A committed datatype that moved changes every link naming it.
+    /// A committed datatype that moved changes every link and every
+    /// attribute naming it.
     fn relink_moved_types(&self, moved: &HashSet<usize>) {
+        if moved.is_empty() {
+            return;
+        }
+        let names_moved = |attrs: &[AttributeEntry]| {
+            attrs
+                .iter()
+                .any(|a| self.attribute_type(a).is_some_and(|t| moved.contains(&t)))
+        };
+        let mut holders = Vec::new();
+        if names_moved(&self.root_attributes.lock()) {
+            holders.push(AttrScope::Root);
+        }
+        for gi in 0..self.group_count() {
+            let grp = self.grp(gi);
+            let g = grp.lock();
+            if !g.deleted && names_moved(&g.attributes) {
+                holders.push(AttrScope::Group(gi));
+            }
+        }
+        for i in 0..self.dataset_count() {
+            let ds = self.ds(i);
+            let m = ds.lock();
+            if !m.deleted && names_moved(&m.attributes) {
+                holders.push(AttrScope::Dataset(i));
+            }
+        }
+        for scope in holders {
+            self.reattribute(scope);
+        }
         let parents: Vec<Option<usize>> = {
             let types = self.committed_datatypes.lock();
             moved
@@ -21194,6 +21214,16 @@ impl Hdf5Writer {
             let addr = self.scope_header_addr(LinkScope::Root);
             if let Some(header) = self.on_disk.get_mut().remove(&addr) {
                 kept.root = Some(self.keep_chunk0(header.blocks));
+            }
+        }
+        // Taken before any header is measured, so a header whose storage is
+        // laid out afresh is measured against the placeholder it is written
+        // against, never against the storage it stops naming.
+        for (scope, _) in self.attribute_scopes(plan) {
+            if !self.keeps_dense_attrs(scope) {
+                if let Some(ainfo) = self.dense_attributes.lock().remove(&scope) {
+                    kept.dense_attrs.insert(scope, ainfo);
+                }
             }
         }
         kept
@@ -22154,10 +22184,10 @@ mod tests {
             .find(|&g| writer.grp(g).lock().name == "/run")
             .expect("the reopen registered the group");
         let ainfo = writer
-            .superseded_dense
+            .dense_attributes
             .lock()
-            .as_ref()
-            .and_then(|s| s.attrs.get(&AttrScope::Group(gidx)).cloned())
+            .get(&AttrScope::Group(gidx))
+            .cloned()
             .expect("the reopen recorded the group's dense attribute storage");
 
         writer.delete_group("/run").unwrap();
@@ -22172,11 +22202,7 @@ mod tests {
             covers(ainfo.name_btree_address),
             "name index: {freed:?}, eof {eof}"
         );
-        assert!(writer
-            .superseded_dense
-            .lock()
-            .as_ref()
-            .is_none_or(|s| s.attrs.is_empty()));
+        assert!(writer.dense_attributes.lock().is_empty());
 
         writer.close().unwrap();
         std::fs::remove_file(&path).ok();
