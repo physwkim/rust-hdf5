@@ -1340,26 +1340,17 @@ impl DatasetInfo {
         let alloc_time = self
             .alloc_time
             .unwrap_or_else(|| self.layout_message().default_alloc_time());
-        // `H5D__update_oh_info` (H5Dint.c:927-943): a variable-length
-        // datatype with no explicit fill value forces ALLOC regardless of
-        // the declared policy — its heap-reference encoding has no safe
-        // all-zero "no fill" representation, so libhdf5 always writes the
-        // (empty) fill value at allocation for such a dataset. `IFSET` is
-        // the only declared policy this touches: an explicit `ALLOC` is
-        // already what it forces, and upstream rejects `NEVER` for a
-        // VL-typed dataset at `H5Dcreate` outright — this crate's
-        // VL-typed datasets have no builder path to declare `NEVER` in the
-        // first place, so that branch cannot be reached here.
-        let is_vlen = matches!(
-            self.datatype,
-            DatatypeMessage::VarLenString { .. } | DatatypeMessage::VarLenSequence { .. }
-        );
-        let fill_write_time =
-            if is_vlen && self.fill == Fill::Default && self.fill_time == FILL_TIME_IFSET {
-                FILL_TIME_ALLOC
-            } else {
-                self.fill_time
-            };
+        // `H5D__update_oh_info` (H5Dint.c:930-937): a variable-length type
+        // anywhere in the datatype with no fill value of its own turns IFSET
+        // into ALLOC; NEVER never gets here (`check_fill_time`).
+        let fill_write_time = if self.datatype.has_vlen()
+            && self.fill == Fill::Default
+            && self.fill_time == FILL_TIME_IFSET
+        {
+            FILL_TIME_ALLOC
+        } else {
+            self.fill_time
+        };
         // No fill value of the dataset's own is `fill_defined = 1`, the
         // implicit default zero fill — under the same per-layout-class
         // `alloc_time` (`H5P__set_layout`, H5Pdcpl.c:1864-1877), not
@@ -2445,6 +2436,18 @@ pub(crate) fn filters_ignored(
         ))),
         None => Ok(true),
     }
+}
+
+/// Refuse a fill time `datatype` cannot take: NEVER for a type holding a
+/// variable-length type, as `H5D__update_oh_info` does at create
+/// (H5Dint.c:940-943 at eeba6ab8), whatever the dataspace.
+pub(crate) fn check_fill_time(datatype: &DatatypeMessage, time: u8) -> IoResult<()> {
+    if time == FILL_TIME_NEVER && datatype.has_vlen() {
+        return Err(crate::io::IoError::InvalidState(
+            "fill time NEVER is not supported for a variable-length datatype".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// `element_size` times the element count of `dims`, refused where it
@@ -16767,6 +16770,7 @@ impl Hdf5Writer {
         }
         let ds_ref = self.ds(ds_index);
         let mut ds = ds_ref.lock();
+        check_fill_time(&ds.datatype, time)?;
         ds.fill_time = time;
         ds.header_dirty = true;
         Ok(())
@@ -21708,6 +21712,22 @@ mod tests {
             tag,
             n
         ))
+    }
+
+    #[test]
+    fn set_dataset_fill_time_refuses_never_for_a_variable_length_type() {
+        let path = temp_path("vlen_never");
+        let writer = Hdf5Writer::create(&path).unwrap();
+        let vlen = DatatypeMessage::array(vec![2], DatatypeMessage::vlen_string_utf8());
+        let v = writer.create_dataset("v", vlen, &[2]).unwrap();
+        let i = writer
+            .create_dataset("i", DatatypeMessage::i32_type(), &[2])
+            .unwrap();
+        assert!(writer.set_dataset_fill_time(v, FILL_TIME_NEVER).is_err());
+        writer.set_dataset_fill_time(v, FILL_TIME_ALLOC).unwrap();
+        writer.set_dataset_fill_time(i, FILL_TIME_NEVER).unwrap();
+        writer.close().unwrap();
+        let _ = std::fs::remove_file(&path);
     }
 
     /// Whether the block at `addr` is back with the allocator: on its free

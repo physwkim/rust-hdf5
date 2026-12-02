@@ -1030,6 +1030,23 @@ impl DatatypeMessage {
         }
     }
 
+    /// Whether a variable-length type, string or sequence, lies anywhere in
+    /// the tree: `H5T_detect_class(type, H5T_VLEN, false)` (H5T.c:2927-2987
+    /// at eeba6ab8).
+    pub(crate) fn has_vlen(&self) -> bool {
+        match self {
+            Self::VarLenString { .. } | Self::VarLenSequence { .. } => true,
+            Self::Enum { base, .. } | Self::Array { base, .. } => base.has_vlen(),
+            Self::Compound { members, .. } => members.iter().any(|m| m.datatype.has_vlen()),
+            Self::FixedPoint { .. }
+            | Self::FloatingPoint { .. }
+            | Self::BitField { .. }
+            | Self::Opaque { .. }
+            | Self::FixedString { .. }
+            | Self::Reference { .. } => false,
+        }
+    }
+
     /// Returns the element size in bytes.
     ///
     /// For `VarLenString`, this returns the on-disk reference size assuming

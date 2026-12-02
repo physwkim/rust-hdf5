@@ -728,7 +728,9 @@ impl<T: H5Type> DatasetBuilder<T> {
     /// no fill value too: it only stops this writer's own eager tiling of
     /// the value into newly allocated storage, not the default zero-fill
     /// that storage already has, so its only observable effect is on a
-    /// dataset that also calls [`fill_value`](Self::fill_value).
+    /// dataset that also calls [`fill_value`](Self::fill_value). A datatype
+    /// holding a variable-length type refuses [`FillTime::Never`], as
+    /// libhdf5 does.
     ///
     /// ```no_run
     /// # use rust_hdf5::{FillTime, H5File};
@@ -870,6 +872,10 @@ impl<T: H5Type> DatasetBuilder<T> {
             Some(bytes) => Some(to_stored_byte_order(bytes, &datatype, element_size)?.into_owned()),
             None => None,
         };
+        // Refused before the dataset exists, as H5Dcreate refuses it.
+        if let Some(time) = self.fill_time {
+            crate::io::writer::check_fill_time(&datatype, time.wire_byte())?;
+        }
 
         // The requested filter pipeline, if any. Every index builds it from
         // the same options, so one owner resolves it: a second construction
