@@ -1112,7 +1112,7 @@ pub struct DatasetInfo {
     /// Appended frames not yet written to chunks, `None` when empty.
     pub append: Option<AppendBuffer>,
     /// Attributes attached to this dataset.
-    pub attributes: Vec<AttributeEntry>,
+    pub attributes: AttributeSet,
     /// File offset where the dataset object header was written (for SWMR in-place rewrites).
     pub obj_header_written_addr: Option<u64>,
     /// Encoded size of the dataset object header (for verifying in-place rewrites fit).
@@ -2271,14 +2271,16 @@ fn now_seconds() -> u32 {
 /// every message it does not touch, comments and types it does not know
 /// included.
 ///
-/// Of a type the rewrite rebuilds (every object's attribute storage and link
-/// count, a version-1 header's modification time, and the types in
-/// `rebuilt`) only the rewrite's own copy is written: libhdf5 reads one copy
-/// of each, and a stale one carried beside it could be the one read.
+/// Of a type the rewrite rebuilds (the link count, a version-1 header's
+/// modification time, the attribute storage unless the set did not read,
+/// and the types in `rebuilt`) only the rewrite's own copy is written:
+/// libhdf5 reads one copy of each, and a stale one carried beside it could
+/// be the one read.
 fn carried_messages(
     header: &ObjectHeader,
     format: ObjectFormat,
     rebuilt: &[u16],
+    attributes_read: bool,
 ) -> Vec<ObjectHeaderMessage> {
     use crate::format::messages::{
         MSG_ATTRIBUTE, MSG_ATTR_INFO, MSG_MOD_TIME, MSG_MOD_TIME_OLD, MSG_NULL,
@@ -2289,12 +2291,9 @@ fn carried_messages(
         let t = m.msg_type;
         if matches!(
             t,
-            MSG_NULL
-                | MSG_OBJ_HEADER_CONTINUATION
-                | MSG_ATTRIBUTE
-                | MSG_ATTR_INFO
-                | MSG_OBJ_REF_COUNT
-        ) || (format == ObjectFormat::Legacy && matches!(t, MSG_MOD_TIME | MSG_MOD_TIME_OLD))
+            MSG_NULL | MSG_OBJ_HEADER_CONTINUATION | MSG_OBJ_REF_COUNT
+        ) || (attributes_read && matches!(t, MSG_ATTRIBUTE | MSG_ATTR_INFO))
+            || (format == ObjectFormat::Legacy && matches!(t, MSG_MOD_TIME | MSG_MOD_TIME_OLD))
             || rebuilt.contains(&t)
         {
             continue;
@@ -2313,8 +2312,10 @@ fn modelled_carried_messages(
     header: &ObjectHeader,
     format: ObjectFormat,
     rebuilt: &[u16],
+    attributes: &AttributeSet,
 ) -> Result<Vec<ObjectHeaderMessage>, String> {
-    let carried = carried_messages(header, format, rebuilt);
+    let read = matches!(attributes, AttributeSet::Read(_));
+    let carried = carried_messages(header, format, rebuilt, read);
     match carried.iter().find(|m| m.stored_shared()) {
         Some(m) => Err(format!(
             "its message of type {:#04x} past the first is a shared-message reference, \
@@ -2351,7 +2352,7 @@ fn kept_header_parts(
     // Its shared references go back as they were read: the reopen counted
     // the committed types they name among what it does not model, and keeps
     // no header holding a heap one (`blocks_shared_message_rebuild`).
-    let carried = carried_messages(&stored.header, stored.format, &[]);
+    let carried = carried_messages(&stored.header, stored.format, &[], true);
     let times = stored
         .header
         .header_times(stored.format)
@@ -2928,7 +2929,7 @@ pub struct GroupInfo {
     /// Soft-deleted: excluded from finalize output.
     pub deleted: bool,
     /// Attributes attached to this group (e.g. NeXus `NX_class`).
-    pub attributes: Vec<AttributeEntry>,
+    pub attributes: AttributeSet,
     /// When the link naming this group was created, on the writer's single
     /// monotonic sequence. Groups, datasets and hard links share it, so a
     /// parent can order its links the way they were actually made.
@@ -3537,7 +3538,7 @@ struct DatasetParts {
     /// back to the `H5D_CRT_FILL_TIME_DEF` a fresh dataset gets.
     fill_write_time: u8,
     alloc_time: Option<u8>,
-    attributes: Vec<AttributeEntry>,
+    attributes: AttributeSet,
     /// The creation-order policy the on-disk header declares; a rewrite that
     /// read it from the writer instead would stamp this session's policy onto
     /// an object libhdf5 created under another.
@@ -3567,7 +3568,7 @@ struct DatasetParts {
 /// The same for a group, but for its links, which the walk follows.
 struct GroupParts {
     header_blocks: crate::io::object_header_io::HeaderBlocks,
-    attributes: Vec<AttributeEntry>,
+    attributes: AttributeSet,
     track_order: TrackOrder,
     times: HeaderTimes,
     attr_phase_change: Option<AttrPhaseChange>,
@@ -3627,6 +3628,8 @@ enum CollectedObject {
 struct ReopenWalk<'a> {
     handle: &'a FileHandle,
     meta: &'a crate::io::FileMeta,
+    /// Whether the file keeps a shared-message table, which close rebuilds.
+    shares: bool,
     out: CollectedLinks,
     /// Object headers already descended into, so hard-link cycles end.
     visited: std::collections::HashSet<u64>,
@@ -3730,10 +3733,11 @@ impl<'a> ReopenWalk<'a> {
         }
     }
 
-    fn new(handle: &'a FileHandle, meta: &'a crate::io::FileMeta, root: u64) -> Self {
+    fn new(handle: &'a FileHandle, meta: &'a crate::io::FileMeta, root: u64, shares: bool) -> Self {
         Self {
             handle,
             meta,
+            shares,
             out: CollectedLinks::default(),
             visited: std::collections::HashSet::new(),
             root,
@@ -3795,28 +3799,31 @@ impl<'a> ReopenWalk<'a> {
                 ))
             }
         };
-        let (dense_attrs, dense_links) = superseded_dense(&header, format, ctx);
+        let (mut dense_attrs, dense_links) = superseded_dense(&header, format, ctx);
         let (link_counter, attr_counter) = stored_counters(&header, format, ctx);
 
         // Attributes come from the reader's collector rather than from the
         // loop below, so compact, dense and shared attributes all reach the
-        // rewrite by the one path that knows how to read each of them. An
-        // object whose set did not read whole is preserved: a short set here
+        // rewrite by the one path that knows how to read each of them. A set
+        // that did not read whole is carried as stored: a short set here
         // would be a rewrite deleting the attributes it could not read.
         let collected =
             crate::io::reader::collect_object_attributes(handle, meta, &header, format, addr);
         let counts_none = collected.counts_none();
         let attributes =
             match take_reopened_attributes(collected, &format!("the object at {addr:#x}")) {
-                Ok(a) => a,
+                Ok(a) => AttributeSet::Read(a),
                 Err(e) => {
-                    return Ok(ObjectPlan::preserve(
-                        kind,
-                        format!("its attributes do not read back whole: {e}"),
-                    ))
+                    let why = format!("its attributes do not read back whole: {e}");
+                    // Dense storage this writer cannot read may hold
+                    // shared-message heap IDs a rebuilt table would orphan.
+                    if dense_attrs.take().is_some() && self.shares {
+                        return Ok(ObjectPlan::preserve(kind, why));
+                    }
+                    AttributeSet::Unread(why)
                 }
             };
-        let no_attr_info = counts_none && !attributes.is_empty();
+        let no_attr_info = counts_none && !attributes.modelled().is_empty();
 
         let mut datatype = None;
         let mut dataspace = None;
@@ -3962,6 +3969,7 @@ impl<'a> ReopenWalk<'a> {
                     &header,
                     format,
                     &[MSG_LINK, MSG_LINK_INFO, MSG_GROUP_INFO, MSG_SYMBOL_TABLE],
+                    &attributes,
                 ) {
                     Ok(c) => c,
                     Err(why) => return Ok(ObjectPlan::preserve(kind, why)),
@@ -4034,6 +4042,7 @@ impl<'a> ReopenWalk<'a> {
                         MSG_FILL_VALUE_OLD,
                         MSG_EXTERNAL_FILE_LIST,
                     ],
+                    &attributes,
                 ) {
                     Ok(c) => c,
                     Err(why) => return Ok(ObjectPlan::preserve(kind, why)),
@@ -5356,7 +5365,7 @@ pub struct Hdf5Writer {
     /// map shifted every field after it and cost the attribute path ~5%.
     name_index: Lock<Box<NameIndex>>,
     /// Attributes attached to the root group (file-level attributes).
-    pub(crate) root_attributes: Slot<Vec<crate::format::messages::attribute::AttributeEntry>>,
+    pub(crate) root_attributes: Slot<AttributeSet>,
     /// Serializes object creation so name-uniqueness check and registry insert
     /// happen atomically.
     ///
@@ -6446,6 +6455,41 @@ struct LinkTally {
     oversized: Vec<String>,
 }
 
+/// An object's attributes as the session holds them.
+#[derive(Debug, Clone)]
+pub enum AttributeSet {
+    Read(Vec<AttributeEntry>),
+    /// Its stored set does not read back whole, and why. Its messages, and
+    /// the dense storage they name, are carried as stored: libhdf5 cannot
+    /// create an attribute on it (H5Aint.c:302 at eeba6ab8) nor free it
+    /// (`H5O__delete_mesg`, H5Omessage.c:1912).
+    Unread(String),
+}
+
+impl Default for AttributeSet {
+    fn default() -> Self {
+        Self::Read(Vec::new())
+    }
+}
+
+impl AttributeSet {
+    /// The entries the session models: none for an unread set, whose
+    /// messages travel with the header's carried ones.
+    fn modelled(&self) -> &[AttributeEntry] {
+        match self {
+            Self::Read(entries) => entries,
+            Self::Unread(_) => &[],
+        }
+    }
+
+    fn entries_mut(&mut self) -> IoResult<&mut Vec<AttributeEntry>> {
+        match self {
+            Self::Read(entries) => Ok(entries),
+            Self::Unread(why) => Err(crate::io::IoError::Unsupported(why.clone())),
+        }
+    }
+}
+
 /// Which object's attribute list a prepared dense layout belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum AttrScope {
@@ -6624,7 +6668,7 @@ impl Hdf5Writer {
             committed_type_at: HashMap::new(),
             preserved_links: Slot::of_links(LinkTable::new(), &epoch, &link_epoch),
             name_index: Lock::new(Box::new(NameIndex::new())),
-            root_attributes: Slot::new(Vec::new(), &epoch),
+            root_attributes: Slot::new(AttributeSet::default(), &epoch),
             create_lock: Lock::new(()),
             opened_headers: Lock::new(HashSet::new()),
             opened_kept_headers: Lock::new(HashSet::new()),
@@ -7736,7 +7780,7 @@ impl Hdf5Writer {
         // one object with no alternative: its header must be rewritten to
         // hold anything new, so an unmodellable root is refused here rather
         // than rewritten into whatever this writer could read of it.
-        let mut walk = ReopenWalk::new(&handle, &meta, root_addr);
+        let mut walk = ReopenWalk::new(&handle, &meta, root_addr, sohm.is_some());
         let (root, root_links) = match walk.plan(root_addr)? {
             ObjectPlan::Group { parts, links } => (*parts, links),
             ObjectPlan::Dataset(_) => {
@@ -7871,7 +7915,7 @@ impl Hdf5Writer {
         type GroupHeaderInfo = (
             u64,
             crate::io::object_header_io::HeaderBlocks,
-            Vec<AttributeEntry>,
+            AttributeSet,
             TrackOrder,
             HeaderTimes,
         );
@@ -8039,7 +8083,12 @@ impl Hdf5Writer {
                 let gidx = groups.len();
                 let (obj_header_addr, attributes, track_order, times) =
                     group_headers.remove(path.trim_start_matches('/')).map_or(
-                        (0, Vec::new(), TrackOrder::default(), HeaderTimes::Untracked),
+                        (
+                            0,
+                            AttributeSet::default(),
+                            TrackOrder::default(),
+                            HeaderTimes::Untracked,
+                        ),
                         |(addr, _, attrs, track, times)| (addr, attrs, track, times),
                     );
                 groups.push(GroupInfo {
@@ -8100,7 +8149,7 @@ impl Hdf5Writer {
         for attr in std::iter::once(&root_attributes)
             .chain(groups.iter().map(|g| &g.attributes))
             .chain(existing_datasets.iter().map(|d| &d.attributes))
-            .flatten()
+            .flat_map(AttributeSet::modelled)
         {
             if let (Some(addr), Some(message)) = (attr.named_type(), attr.readable()) {
                 attribute_shares.extend(register_type(addr, &message.datatype).ok());
@@ -9258,6 +9307,7 @@ impl Hdf5Writer {
             return Ok(());
         }
         self.refuse_freeing_unseen([HardLinkTarget::Dataset(idx)], name)?;
+        self.refuse_freeing_unread(&[idx], &[], name)?;
         refs[idx].lock().deleted = true;
         // Remove from parent group's child_datasets
         for grp in self.group_refs() {
@@ -9319,6 +9369,46 @@ impl Hdf5Writer {
                 Some(pi) => !doomed_gs.contains(&pi),
             }
         }
+        // What the promotions below leave to free, worked out before any of
+        // them moves anything, so that a refusal leaves the model as it was.
+        let mut spared: Vec<usize> = Vec::new();
+        let (freed_ds, freed_gs) = loop {
+            let (mut ds, mut gs) = (Vec::new(), spared.clone());
+            self.collect_live_subtree(gidx, &mut ds, &mut gs);
+            gs.drain(..spared.len());
+            let promote = self
+                .hard_link_ends()
+                .into_iter()
+                .find_map(|(_, parent, target)| match target {
+                    HardLinkTarget::Group(gi)
+                        if self.hard_link_alive(parent, target)
+                            && outside(parent, &gs)
+                            && gs.contains(&gi) =>
+                    {
+                        Some(gi)
+                    }
+                    _ => None,
+                });
+            match promote {
+                Some(gi) if gi == gidx => break (Vec::new(), Vec::new()),
+                Some(gi) => spared.push(gi),
+                None => break (ds, gs),
+            }
+        };
+        let freed_ds: Vec<usize> = freed_ds
+            .into_iter()
+            .filter(|&di| {
+                !self
+                    .hard_links_to(HardLinkTarget::Dataset(di))
+                    .into_iter()
+                    .any(|(_, parent)| {
+                        self.hard_link_alive(parent, HardLinkTarget::Dataset(di))
+                            && outside(parent, &freed_gs)
+                    })
+            })
+            .collect();
+        self.refuse_freeing_unread(&freed_ds, &freed_gs, name)?;
+
         // A group an outside link names survives, re-homed with its whole
         // subtree under the link. Each promotion moves that subtree out of
         // the doomed set — and can turn a link inside it into an outside
@@ -9381,6 +9471,11 @@ impl Hdf5Writer {
                 self.promote_dataset_to_link(di, slot);
             }
         }
+        debug_assert!({
+            let (mut ds, mut gs) = (Vec::new(), Vec::new());
+            self.collect_live_subtree(gidx, &mut ds, &mut gs);
+            ds == freed_ds && gs == freed_gs
+        });
 
         let mut ds_deleted = Vec::new();
         let mut gs_deleted = Vec::new();
@@ -9426,6 +9521,42 @@ impl Hdf5Writer {
              inside objects this writer keeps by their bytes, which would be left naming \
              freed space"
         )))
+    }
+
+    /// Refuse a delete that would free an object whose attributes do not
+    /// read: freeing one decodes each of its messages (`H5O__delete_mesg`,
+    /// H5Omessage.c:1912 at eeba6ab8), and libhdf5 fails there, the link
+    /// still in place.
+    fn refuse_freeing_unread(
+        &self,
+        datasets: &[usize],
+        groups: &[usize],
+        name: &str,
+    ) -> IoResult<()> {
+        let unread = |attributes: &AttributeSet, path: &str| match attributes {
+            AttributeSet::Unread(why) => Some(format!(
+                "cannot delete '{name}': it would free '{path}', and {why}"
+            )),
+            AttributeSet::Read(_) => None,
+        };
+        let refused = datasets
+            .iter()
+            .find_map(|&i| {
+                let ds = self.ds(i);
+                let m = ds.lock();
+                unread(&m.attributes, &m.name)
+            })
+            .or_else(|| {
+                groups.iter().find_map(|&gi| {
+                    let grp = self.grp(gi);
+                    let g = grp.lock();
+                    unread(&g.attributes, &g.name)
+                })
+            });
+        match refused {
+            Some(why) => Err(crate::io::IoError::Unsupported(why)),
+            None => Ok(()),
+        }
     }
 
     /// Collect the live (not soft-deleted) members of `gidx`'s subtree,
@@ -9706,7 +9837,7 @@ impl Hdf5Writer {
         } else if let Some((addr, size)) = contiguous {
             self.allocator.free(addr, size, FreeSpaceClass::RawData);
         }
-        for attr in &attrs {
+        for attr in attrs.modelled() {
             self.release_attr_vlen(attr)?;
         }
         self.release_dense_attrs(AttrScope::Dataset(index))?;
@@ -9726,7 +9857,7 @@ impl Hdf5Writer {
             let mut g = grp.lock();
             (std::mem::take(&mut g.attributes), g.obj_header_addr)
         };
-        for attr in &attrs {
+        for attr in attrs.modelled() {
             self.release_attr_vlen(attr)?;
         }
         self.release_dense_attrs(AttrScope::Group(gidx))?;
@@ -10096,7 +10227,7 @@ impl Hdf5Writer {
             child_groups: Vec::new(),
             obj_header_addr: 0,
             deleted: false,
-            attributes: Vec::new(),
+            attributes: AttributeSet::default(),
         });
 
         // Register this group as a child of its parent
@@ -10451,8 +10582,10 @@ impl Hdf5Writer {
             .into_iter()
             .filter(|&parent| self.parent_alive(parent))
             .count() as u32;
-        let attribute_shares = |attrs: &[AttributeEntry]| {
+        // An unread set's shares stay in `unseen`, as the reopen counted them.
+        let attribute_shares = |attrs: &AttributeSet| {
             attrs
+                .modelled()
                 .iter()
                 .filter(|a| self.attribute_type(a) == Some(index))
                 .count() as u32
@@ -11126,9 +11259,9 @@ impl Hdf5Writer {
         addresses: ReferenceAddresses,
     ) -> IoResult<Vec<AttributeEntry>> {
         let mut attrs = match scope {
-            AttrScope::Root => self.root_attributes.lock().clone(),
-            AttrScope::Group(gi) => self.grp(gi).lock().attributes.clone(),
-            AttrScope::Dataset(i) => self.ds(i).lock().attributes.clone(),
+            AttrScope::Root => self.root_attributes.lock().modelled().to_vec(),
+            AttrScope::Group(gi) => self.grp(gi).lock().attributes.modelled().to_vec(),
+            AttrScope::Dataset(i) => self.ds(i).lock().attributes.modelled().to_vec(),
             AttrScope::Kept(k) => self.adopted.lock()[k].attributes.clone(),
         };
         // Snapshot first: resolving a path locks group and dataset slots.
@@ -11190,7 +11323,35 @@ impl Hdf5Writer {
     /// The registry scope `target` names — the object
     /// [`with_attr_list`](Self::with_attr_list) reaches, as the key the
     /// reference-value registry is indexed by.
+    /// The scope every attribute mutation changes, refused when its set did
+    /// not read: a creation looks the name up through the whole set
+    /// (`H5O__attr_exists`, H5Aint.c:302 at eeba6ab8), and this writer holds
+    /// such a set only as stored.
     fn attr_scope(&self, target: AttrTarget<'_>) -> IoResult<AttrScope> {
+        let scope = self.target_scope(target)?;
+        let unread = |set: &AttributeSet, path: &str| match set {
+            AttributeSet::Unread(why) => Err(crate::io::IoError::Unsupported(format!(
+                "cannot change the attributes of '{path}': {why}"
+            ))),
+            AttributeSet::Read(_) => Ok(scope),
+        };
+        match scope {
+            AttrScope::Root => unread(&self.root_attributes.lock(), "/"),
+            AttrScope::Group(gi) => {
+                let grp = self.grp(gi);
+                let g = grp.lock();
+                unread(&g.attributes, &g.name)
+            }
+            AttrScope::Dataset(i) => {
+                let ds = self.ds(i);
+                let m = ds.lock();
+                unread(&m.attributes, &m.name)
+            }
+            AttrScope::Kept(_) => Ok(scope),
+        }
+    }
+
+    fn target_scope(&self, target: AttrTarget<'_>) -> IoResult<AttrScope> {
         match target {
             AttrTarget::Root => Ok(AttrScope::Root),
             AttrTarget::Group(path) => {
@@ -14018,7 +14179,7 @@ impl Hdf5Writer {
                 btree_v1: None,
                 btree_v2: None,
                 append: None,
-                attributes: Vec::new(),
+                attributes: AttributeSet::default(),
                 obj_header_written_addr: None,
                 obj_header_blocks: Vec::new(),
                 filter_pipeline: None,
@@ -14228,7 +14389,7 @@ impl Hdf5Writer {
                 single_chunk: None,
                 btree_v1: None,
                 append: None,
-                attributes: Vec::new(),
+                attributes: AttributeSet::default(),
                 obj_header_written_addr: None,
                 obj_header_blocks: Vec::new(),
                 filter_pipeline: None,
@@ -14328,7 +14489,7 @@ impl Hdf5Writer {
                 single_chunk: None,
                 btree_v1: None,
                 append: None,
-                attributes: Vec::new(),
+                attributes: AttributeSet::default(),
                 obj_header_written_addr: None,
                 obj_header_blocks: Vec::new(),
                 filter_pipeline: None,
@@ -14399,7 +14560,7 @@ impl Hdf5Writer {
                 btree_v1: None,
                 btree_v2: None,
                 append: None,
-                attributes: Vec::new(),
+                attributes: AttributeSet::default(),
                 obj_header_written_addr: None,
                 obj_header_blocks: Vec::new(),
                 filter_pipeline: None,
@@ -14453,7 +14614,7 @@ impl Hdf5Writer {
                 btree_v1: None,
                 btree_v2: None,
                 append: None,
-                attributes: Vec::new(),
+                attributes: AttributeSet::default(),
                 obj_header_written_addr: None,
                 obj_header_blocks: Vec::new(),
                 filter_pipeline: None,
@@ -14510,7 +14671,7 @@ impl Hdf5Writer {
                 data_addr: UNDEF_ADDR,
                 data_size: 0,
                 compact: None,
-                attributes: Vec::new(),
+                attributes: AttributeSet::default(),
                 obj_header_written_addr: None,
                 obj_header_blocks: Vec::new(),
                 filter_pipeline: None,
@@ -15926,13 +16087,15 @@ impl Hdf5Writer {
     /// header dirty the way [`with_attr_list`](Self::with_attr_list) must.
     fn dataset_attribute(&self, index: usize, name: &str) -> IoResult<Option<AttributeEntry>> {
         self.dataset_name(index)?;
-        Ok(self
-            .ds(index)
-            .lock()
-            .attributes
-            .iter()
-            .find(|a| a.name() == name)
-            .cloned())
+        let ds = self.ds(index);
+        let m = ds.lock();
+        match &m.attributes {
+            AttributeSet::Read(attrs) => Ok(attrs.iter().find(|a| a.name() == name).cloned()),
+            AttributeSet::Unread(why) => Err(crate::io::IoError::Unsupported(format!(
+                "cannot look up attribute '{name}' of '{}': {why}",
+                m.name
+            ))),
+        }
     }
 
     /// Write the scalar fixed-length string attribute `name` = `value` on
@@ -16369,9 +16532,9 @@ impl Hdf5Writer {
         // copying the whole set.
         let holds_one = |attrs: &[AttributeEntry]| attrs.iter().any(|a| a.named_type().is_some());
         let any_named = match scope {
-            AttrScope::Root => holds_one(&self.root_attributes.lock()),
-            AttrScope::Group(gi) => holds_one(&self.grp(gi).lock().attributes),
-            AttrScope::Dataset(i) => holds_one(&self.ds(i).lock().attributes),
+            AttrScope::Root => holds_one(self.root_attributes.lock().modelled()),
+            AttrScope::Group(gi) => holds_one(self.grp(gi).lock().attributes.modelled()),
+            AttrScope::Dataset(i) => holds_one(self.ds(i).lock().attributes.modelled()),
             AttrScope::Kept(k) => holds_one(&self.adopted.lock()[k].attributes),
         };
         if any_named {
@@ -16447,15 +16610,15 @@ impl Hdf5Writer {
         match self.attr_scope(target)? {
             AttrScope::Root => {
                 self.reattribute(AttrScope::Root);
-                Ok(f(&mut self.root_attributes.lock()))
+                Ok(f(self.root_attributes.lock().entries_mut()?))
             }
             AttrScope::Group(gi) => {
                 self.reattribute(AttrScope::Group(gi));
-                Ok(f(&mut self.grp(gi).lock().attributes))
+                Ok(f(self.grp(gi).lock().attributes.entries_mut()?))
             }
             AttrScope::Dataset(index) => {
                 self.reattribute(AttrScope::Dataset(index));
-                Ok(f(&mut self.ds(index).lock().attributes))
+                Ok(f(self.ds(index).lock().attributes.entries_mut()?))
             }
             AttrScope::Kept(k) => {
                 self.reattribute(AttrScope::Kept(k));
@@ -16751,7 +16914,7 @@ impl Hdf5Writer {
                 data_addr,
                 data_size: data_size as u64,
                 compact: None,
-                attributes: Vec::new(),
+                attributes: AttributeSet::default(),
                 obj_header_written_addr: None,
                 obj_header_blocks: Vec::new(),
                 filter_pipeline: None,
@@ -16872,7 +17035,7 @@ impl Hdf5Writer {
                 data_addr,
                 data_size: data_size as u64,
                 compact: None,
-                attributes: Vec::new(),
+                attributes: AttributeSet::default(),
                 obj_header_written_addr: None,
                 obj_header_blocks: Vec::new(),
                 filter_pipeline: None,
@@ -16968,7 +17131,7 @@ impl Hdf5Writer {
                 data_addr: UNDEF_ADDR,
                 data_size: 0,
                 compact: None,
-                attributes: Vec::new(),
+                attributes: AttributeSet::default(),
                 obj_header_written_addr: None,
                 obj_header_blocks: Vec::new(),
                 filter_pipeline: Some(pipeline),
@@ -18511,7 +18674,7 @@ impl Hdf5Writer {
                 data_addr: UNDEF_ADDR,
                 data_size: 0,
                 compact: None,
-                attributes: Vec::new(),
+                attributes: AttributeSet::default(),
                 obj_header_written_addr: None,
                 obj_header_blocks: Vec::new(),
                 filter_pipeline: pipeline,
@@ -18660,7 +18823,7 @@ impl Hdf5Writer {
                 data_addr: UNDEF_ADDR,
                 data_size: 0,
                 compact: None,
-                attributes: Vec::new(),
+                attributes: AttributeSet::default(),
                 obj_header_written_addr: None,
                 obj_header_blocks: Vec::new(),
                 filter_pipeline: None,
@@ -18728,7 +18891,7 @@ impl Hdf5Writer {
                 data_addr: UNDEF_ADDR,
                 data_size: 0,
                 compact: None,
-                attributes: Vec::new(),
+                attributes: AttributeSet::default(),
                 obj_header_written_addr: None,
                 obj_header_blocks: Vec::new(),
                 filter_pipeline: None,
@@ -18804,7 +18967,7 @@ impl Hdf5Writer {
                 data_addr: UNDEF_ADDR,
                 data_size: 0,
                 compact: None,
-                attributes: Vec::new(),
+                attributes: AttributeSet::default(),
                 obj_header_written_addr: None,
                 obj_header_blocks: Vec::new(),
                 filter_pipeline: Some(pipeline),
@@ -18887,7 +19050,7 @@ impl Hdf5Writer {
                 data_addr: UNDEF_ADDR,
                 data_size: 0,
                 compact: None,
-                attributes: Vec::new(),
+                attributes: AttributeSet::default(),
                 obj_header_written_addr: None,
                 obj_header_blocks: Vec::new(),
                 filter_pipeline: pipeline,
@@ -19008,7 +19171,7 @@ impl Hdf5Writer {
                 data_addr: UNDEF_ADDR,
                 data_size: 0,
                 compact: None,
-                attributes: Vec::new(),
+                attributes: AttributeSet::default(),
                 obj_header_written_addr: None,
                 obj_header_blocks: Vec::new(),
                 filter_pipeline: pipeline,
@@ -19191,7 +19354,7 @@ impl Hdf5Writer {
                 data_addr: UNDEF_ADDR,
                 data_size: 0,
                 compact: None,
-                attributes: Vec::new(),
+                attributes: AttributeSet::default(),
                 obj_header_written_addr: None,
                 obj_header_blocks: Vec::new(),
                 filter_pipeline: Some(pipeline),
@@ -21174,7 +21337,11 @@ impl Hdf5Writer {
         scope: LinkScope,
     ) -> IoResult<ObjectAttributes> {
         let addr = self.scope_header_addr(scope);
-        if !self.rebuilds_shared_messages() && self.header_clean(addr) {
+        let unread = self.unread_attributes_header(match scope {
+            LinkScope::Root => AttrScope::Root,
+            LinkScope::Group(gi) => AttrScope::Group(gi),
+        });
+        if unread.is_some() || (!self.rebuilds_shared_messages() && self.header_clean(addr)) {
             let (view, meta) = reader.live_parts();
             let (header, format) =
                 crate::io::object_header_io::read_object_header_full(view, meta, addr)?;
@@ -21186,6 +21353,27 @@ impl Hdf5Writer {
             LinkScope::Root => AttrScope::Root,
             LinkScope::Group(gi) => AttrScope::Group(gi),
         })
+    }
+
+    /// The header on disk of `scope` when its attribute set did not read:
+    /// close carries that set as stored, so a read answers from there.
+    fn unread_attributes_header(&self, scope: AttrScope) -> Option<u64> {
+        match scope {
+            AttrScope::Root => matches!(*self.root_attributes.lock(), AttributeSet::Unread(_))
+                .then(|| self.scope_header_addr(LinkScope::Root)),
+            AttrScope::Group(gi) => {
+                let grp = self.grp(gi);
+                let g = grp.lock();
+                matches!(g.attributes, AttributeSet::Unread(_)).then_some(g.obj_header_addr)
+            }
+            AttrScope::Dataset(i) => {
+                let ds = self.ds(i);
+                let m = ds.lock();
+                m.obj_header_written_addr
+                    .filter(|_| matches!(m.attributes, AttributeSet::Unread(_)))
+            }
+            AttrScope::Kept(_) => None,
+        }
     }
 
     /// What close will write for `scope`'s attributes, decided by the same
@@ -21272,7 +21460,10 @@ impl Hdf5Writer {
         view: &FileHandle,
         meta: &FileMeta,
     ) -> IoResult<DatasetMessages> {
-        let attributes = match self.kept_dataset_header(index) {
+        let on_disk = self
+            .kept_dataset_header(index)
+            .or_else(|| self.unread_attributes_header(AttrScope::Dataset(index)));
+        let attributes = match on_disk {
             Some(addr) => {
                 let (header, format) =
                     crate::io::object_header_io::read_object_header_full(view, meta, addr)?;
@@ -21920,7 +22111,12 @@ impl Hdf5Writer {
                 let moved = m
                     .committed_type
                     .into_iter()
-                    .chain(m.attributes.iter().filter_map(|a| self.attribute_type(a)))
+                    .chain(
+                        m.attributes
+                            .modelled()
+                            .iter()
+                            .filter_map(|a| self.attribute_type(a)),
+                    )
                     .any(|t| moved_types.contains(&t));
                 (m.deleted, moved)
             };
@@ -22088,20 +22284,20 @@ impl Hdf5Writer {
                 .any(|a| self.attribute_type(a).is_some_and(|t| moved.contains(&t)))
         };
         let mut holders = Vec::new();
-        if names_moved(&self.root_attributes.lock()) {
+        if names_moved(self.root_attributes.lock().modelled()) {
             holders.push(AttrScope::Root);
         }
         for gi in 0..self.group_count() {
             let grp = self.grp(gi);
             let g = grp.lock();
-            if !g.deleted && names_moved(&g.attributes) {
+            if !g.deleted && names_moved(g.attributes.modelled()) {
                 holders.push(AttrScope::Group(gi));
             }
         }
         for i in 0..self.dataset_count() {
             let ds = self.ds(i);
             let m = ds.lock();
-            if !m.deleted && names_moved(&m.attributes) {
+            if !m.deleted && names_moved(m.attributes.modelled()) {
                 holders.push(AttrScope::Dataset(i));
             }
         }
@@ -26015,7 +26211,7 @@ mod tests {
         // header reads back whole.
         let writer = Hdf5Writer::open_append(&path).unwrap();
         assert_eq!(writer.ds(0).lock().obj_header_written_addr, Some(published));
-        assert_eq!(writer.ds(0).lock().attributes.len(), 4);
+        assert_eq!(writer.ds(0).lock().attributes.modelled().len(), 4);
         std::fs::remove_file(&path).ok();
     }
 

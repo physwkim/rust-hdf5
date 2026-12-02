@@ -3355,7 +3355,7 @@ fn undecodable_attribute_is_listed_with_a_reason() {
 /// list: the object then looked like one with no attributes, and the append
 /// path rebuilt its header from that emptiness — deleting on disk the
 /// attributes it had never read. Now the listing carries the failure, and the
-/// reopen keeps the object exactly as it found it.
+/// reopen carries the set as stored.
 #[test]
 fn an_unreadable_dense_attribute_set_is_reported_on_the_object() {
     let Some(py) = python() else { return };
@@ -3427,19 +3427,17 @@ fn an_unreadable_dense_attribute_set_is_reported_on_the_object() {
     }
 
     // The append path rebuilds object headers out of the attributes it read,
-    // so an object whose set it could not read whole is kept exactly as the
-    // file has it: its header is never rewritten, its dense storage never
-    // freed, and every write-side path into it is refused by name. The rest
-    // of the file stays appendable — one damaged object is not a damaged
-    // file.
+    // so an object whose set it could not read whole keeps that set as the
+    // file has it: its attribute messages are carried and its dense storage
+    // never freed. Its links are modelled, so a dataset is created inside it,
+    // as libhdf5 1.14.6 and 2.0 create one.
     let before = std::fs::read(&path).unwrap();
     {
         let file = H5File::open_rw(&path).expect("one unreadable object must not stop the open");
-        let err = match file.new_dataset::<i32>().shape([2u64]).create("g/late") {
-            Ok(_) => panic!("creating inside a preserved object must be refused"),
-            Err(e) => e.to_string(),
-        };
-        assert!(err.contains("kept exactly as it found it"), "{err}");
+        file.new_dataset::<i32>()
+            .shape([2u64])
+            .create("g/late")
+            .expect("a link is added to a group whose attributes do not read");
         file.new_dataset::<i32>()
             .shape([2u64])
             .create("added")
@@ -3463,12 +3461,13 @@ fn an_unreadable_dense_attribute_set_is_reported_on_the_object() {
     let why = grp
         .attrs_unreadable_reason()
         .unwrap()
-        .expect("the preserved object must still name its unreadable set");
+        .expect("the object must still name its unreadable set");
     assert!(why.contains("dense attribute storage"), "{why}");
     assert_eq!(
         file.dataset("added").unwrap().read_raw::<i32>().unwrap(),
         vec![7, 8]
     );
+    assert_eq!(file.dataset("g/late").unwrap().shape().unwrap(), vec![2]);
     file.close().unwrap();
     std::fs::remove_file(&path).ok();
 }

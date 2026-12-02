@@ -115,23 +115,30 @@ fn a_path_through_a_kept_group_whose_links_do_not_read_answers_as_in_a_read_only
 fn a_kept_dataset_is_refused_to_writes_with_why_it_was_kept() {
     let work = work_copy(LATEST);
     let file = H5File::open_rw(&work).unwrap();
-    let ds = file.dataset("attr_bad").unwrap();
-    for err in [
-        ds.write_raw(&[9i32; 4]).unwrap_err(),
-        file.dataset_writer("attr_bad").err().unwrap(),
-    ] {
-        assert!(
-            err.to_string().contains("kept exactly as it found it"),
-            "{err}"
-        );
-    }
-    drop(ds);
+    let err = file.dataset_writer("ea_bad").err().unwrap();
+    assert!(
+        err.to_string().contains("kept exactly as it found it"),
+        "{err}"
+    );
+    file.close().unwrap();
+}
+
+/// A dataset whose attributes do not read is written as libhdf5 1.14.6 and
+/// 2.0 write it: `H5Dwrite` reads none of its attributes.
+#[test]
+fn a_dataset_whose_attributes_do_not_read_is_written() {
+    let work = work_copy(LATEST);
+    let file = H5File::open_rw(&work).unwrap();
+    file.dataset("attr_bad")
+        .unwrap()
+        .write_raw(&[9i32; 4])
+        .unwrap();
     file.close().unwrap();
     let file = H5File::open(&work).unwrap();
-    assert_eq!(
-        file.dataset("attr_bad").unwrap().read_raw::<i32>().unwrap(),
-        [0, 1, 2, 3]
-    );
+    let ds = file.dataset("attr_bad").unwrap();
+    assert_eq!(ds.read_raw::<i32>().unwrap(), [9; 4]);
+    assert_eq!(ds.attr("good").unwrap().read_numeric::<i32>().unwrap(), 7);
+    assert!(ds.attr_names().is_err());
 }
 
 /// An attribute written through a handle on a kept object whose own

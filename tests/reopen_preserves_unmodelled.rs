@@ -266,17 +266,17 @@ fn tracked_creation_order_is_not_dense_storage() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// The root group is the one object with no alternative: every append
-/// rewrites its header, so an unreadable part of it cannot ride along. Any
-/// other object would be kept by its bytes; the root cannot be, so the open
-/// says so and leaves the file alone, rather than rewriting the root from the
-/// part it could read and dropping the rest.
+/// A root group whose attribute set does not read is modelled like any
+/// other object: its links take an append while the set is carried as
+/// stored, and a new attribute on it is refused, as libhdf5 1.14.6 and 2.0
+/// open, append to and refuse it (H5Aint.c:302 at eeba6ab8). A session that
+/// changes nothing leaves the file as it was.
 ///
-/// Dense root attributes on their own no longer force this — the reopen reads
-/// the heap back. What forces it is a heap that will not read, made here by
-/// breaking the name index the attribute info message points at.
+/// What makes the set unreadable is a dense heap whose name index will not
+/// read, made here by breaking the name index the attribute info message
+/// points at.
 #[test]
-fn a_root_group_this_writer_cannot_rewrite_in_full_is_refused_untouched() {
+fn a_root_group_whose_attributes_do_not_read_takes_an_append() {
     let Some(py) = python() else { return };
     let dir = tmp_dir("dense_root_attrs");
     let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
@@ -306,19 +306,40 @@ fn a_root_group_this_writer_cannot_rewrite_in_full_is_refused_untouched() {
     std::fs::write(&orig, &raw).unwrap();
     std::fs::copy(&orig, &work).unwrap();
 
-    let err = rust_hdf5::H5File::open_rw(&work)
-        .err()
-        .expect("must refuse");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("dense attribute storage") && msg.contains("root group"),
-        "the refusal must name what it could not read and why the root forces it: {msg}"
-    );
-
+    rust_hdf5::H5File::open_rw(&work).unwrap().close().unwrap();
     assert_eq!(
         std::fs::read(&orig).unwrap(),
         std::fs::read(&work).unwrap(),
-        "a refused open must not have written anything"
+        "a session that changes nothing must not have written anything"
+    );
+
+    let file = rust_hdf5::H5File::open_rw(&work).unwrap();
+    let err = file
+        .root_group()
+        .set_attr_numeric("new", &1i32)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("dense attribute storage"), "{err}");
+    file.new_dataset::<i32>()
+        .shape([2u64])
+        .create("added")
+        .unwrap()
+        .write_raw(&[7i32, 8])
+        .unwrap();
+    file.close().unwrap();
+
+    py_run(
+        py,
+        &orig,
+        &work,
+        "with h5py.File(WORK, 'r') as f:\n\
+         \x20   assert sorted(f.keys()) == ['added', 'plain'], sorted(f.keys())\n\
+         \x20   assert list(f['added'][...]) == [7, 8]\n\
+         \x20   try:\n\
+         \x20       list(f.attrs)\n\
+         \x20       raise SystemExit('root attributes must still not read')\n\
+         \x20   except Exception:\n\
+         \x20       pass\n",
     );
 
     std::fs::remove_dir_all(&dir).ok();
