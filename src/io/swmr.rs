@@ -119,7 +119,11 @@ impl SwmrWriter {
     /// locate datasets reconstructed by [`Self::open_append`] for
     /// [`append_frame`](Self::append_frame).
     pub fn dataset_index(&self, name: &str) -> IoResult<Option<usize>> {
-        self.writer.dataset_index(name)
+        let index = self.writer.dataset_index(name)?;
+        if let Some(i) = index {
+            self.writer.record_dataset_open(i);
+        }
+        Ok(index)
     }
 
     /// Create a streaming dataset (chunked, unlimited first dim).

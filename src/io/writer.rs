@@ -12651,7 +12651,7 @@ impl Hdf5Writer {
     /// Count dataset `index` as opened: its header, and the header of its
     /// committed datatype, which the open reads its type message through
     /// (`H5O__shared_read`, H5Oshared.c:170 at eeba6ab8).
-    fn record_dataset_open(&self, index: usize) {
+    pub(crate) fn record_dataset_open(&self, index: usize) {
         let (addr, committed) = {
             let ds = self.ds(index);
             let m = ds.lock();
@@ -22808,8 +22808,8 @@ impl Hdf5Writer {
 
     /// Re-write a dataset's object header in place (SWMR update).
     ///
-    /// The header must have been written by `finalize_for_swmr`, and goes
-    /// back over the same blocks: chunk 0 held to its block and the
+    /// The header must be one the file holds once `finalize_for_swmr` ran,
+    /// written there or left in place, and goes back over the same blocks: chunk 0 held to its block and the
     /// continuation chunk, when it has one, to its own. Only the dataspace
     /// dimensions are meant to change — attributes are the published set —
     /// and a header that no longer fits is refused rather than moved, since
@@ -22861,10 +22861,10 @@ impl Hdf5Writer {
 
     /// Perform a full finalize for SWMR mode.
     ///
-    /// This writes all dataset object headers, the root group header, and the
-    /// superblock with SWMR flags, then releases the file lock. After this
-    /// call, SWMR readers can open the file. Subsequent writes use in-place
-    /// updates.
+    /// This writes every object header close would write, writes back what a
+    /// load changed in the rest, and writes the superblock with SWMR flags,
+    /// then releases the file lock. After this call, SWMR readers can open
+    /// the file. Subsequent writes use in-place updates.
     pub fn finalize_for_swmr(&mut self) -> IoResult<()> {
         self.forget_live_view();
         self.reject_swmr()?;
@@ -22880,17 +22880,15 @@ impl Hdf5Writer {
             }
         }
 
-        // 1. Allocate every object header (none for a dataset deleted before
-        // start_swmr — its storage was freed at delete time). Same three
-        // phases as the full finalize, and for the same reason: nothing a
-        // header names can be laid out until every object has an address.
-        let live: Vec<usize> = (0..self.dataset_count())
-            .filter(|&i| !self.ds(i).lock().deleted)
-            .collect();
+        // 1. Allocate every object header the close would write, and write
+        // back the rest that a load changed, as `H5F__start_swmr_write`
+        // flushes (H5Fint.c:3837 at eeba6ab8). Same three phases as the full
+        // finalize, and for the same reason: nothing a header names can be
+        // laid out until every object has an address.
+        //
         // Before any dataset header: a sharing dataset's header names the
-        // committed type's address. Every live dataset header is written
-        // here, so none is left naming a type that moved; a group naming one
-        // is relinked.
+        // committed type's address, so a dataset sharing a type that moved
+        // is rewritten; a group naming one is relinked.
         self.free_unreached_types()?;
         self.check_counts_marked();
         let PlacedTypes {
@@ -22898,7 +22896,7 @@ impl Hdf5Writer {
             placed: placed_types,
         } = self.place_committed_datatype_headers()?;
         self.relink_moved_types(&moved_types);
-        let mut plan = self.plan_group_headers(live);
+        let mut plan = self.plan_group_headers(self.rewritten_datasets(&moved_types));
         plan.types = placed_types.iter().map(|&(i, _)| i).collect();
         let kept = self.supersede_headers(&plan);
         self.write_back_loaded_headers()?;
@@ -22909,7 +22907,18 @@ impl Hdf5Writer {
         self.prepare_dense_attributes(&plan, kept.dense_attrs)?;
         self.prepare_link_storage()?;
         self.write_reference_values()?;
-        for (scope, _) in self.attribute_scopes(&plan) {
+        // Every live dataset's, written here or kept: an append rewrites its
+        // header in place around the set it publishes now.
+        let live = (0..self.dataset_count())
+            .filter(|&i| !self.ds(i).lock().deleted)
+            .map(AttrScope::Dataset);
+        let written: Vec<AttrScope> = self
+            .attribute_scopes(&plan)
+            .into_iter()
+            .map(|(scope, _)| scope)
+            .chain(live)
+            .collect();
+        for scope in written {
             let attributes = self.object_attributes(scope)?;
             self.swmr_published_attrs.lock().insert(scope, attributes);
         }
@@ -23015,34 +23024,7 @@ impl Hdf5Writer {
             placed: placed_types,
         } = self.place_committed_datatype_headers()?;
         self.relink_moved_types(&moved_types);
-        let mut rewritten: Vec<usize> = Vec::new();
-        for i in 0..self.dataset_count() {
-            let (deleted, shares_moved) = {
-                let ds = self.ds(i);
-                let m = ds.lock();
-                let moved = m
-                    .committed_type
-                    .into_iter()
-                    .chain(
-                        m.attributes
-                            .modelled()
-                            .iter()
-                            .filter_map(|a| self.attribute_type(a)),
-                    )
-                    .any(|t| moved_types.contains(&t));
-                (m.deleted, moved)
-            };
-            if deleted {
-                continue;
-            }
-            if self
-                .kept_dataset_header(i)
-                .filter(|_| !shares_moved)
-                .is_none()
-            {
-                rewritten.push(i);
-            }
-        }
+        let rewritten = self.rewritten_datasets(&moved_types);
         let mut plan = self.plan_group_headers(rewritten);
         plan.types = placed_types.iter().map(|&(i, _)| i).collect();
         let kept = self.supersede_headers(&plan);
@@ -23088,6 +23070,42 @@ impl Hdf5Writer {
             self.handle.sync_all()?;
         }
         Ok(())
+    }
+
+    /// The live datasets whose headers this finalize writes: every one
+    /// [`kept_dataset_header`](Self::kept_dataset_header) does not keep, and
+    /// every one sharing a committed type in `moved_types`, whose header
+    /// names the type's old address.
+    fn rewritten_datasets(&self, moved_types: &HashSet<usize>) -> Vec<usize> {
+        let mut rewritten = Vec::new();
+        for i in 0..self.dataset_count() {
+            let (deleted, shares_moved) = {
+                let ds = self.ds(i);
+                let m = ds.lock();
+                let moved = m
+                    .committed_type
+                    .into_iter()
+                    .chain(
+                        m.attributes
+                            .modelled()
+                            .iter()
+                            .filter_map(|a| self.attribute_type(a)),
+                    )
+                    .any(|t| moved_types.contains(&t));
+                (m.deleted, moved)
+            };
+            if deleted {
+                continue;
+            }
+            if self
+                .kept_dataset_header(i)
+                .filter(|_| !shares_moved)
+                .is_none()
+            {
+                rewritten.push(i);
+            }
+        }
+        rewritten
     }
 
     /// Write back the chunks loading changed in every header this session
