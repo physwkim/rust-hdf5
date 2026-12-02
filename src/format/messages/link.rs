@@ -233,105 +233,25 @@ impl LinkMessage {
     // ------------------------------------------------------------------ encode
 
     pub fn encode(&self, ctx: &FormatContext) -> Vec<u8> {
-        let name_bytes = self.name.as_bytes();
-        let name_len = name_bytes.len();
-        let name_len_size = min_bytes_for_value(name_len as u64);
-        let name_len_code = match name_len_size {
-            1 => 0u8,
-            2 => 1,
-            4 => 2,
-            _ => 3, // 8
-        };
-
-        let link_type = match &self.target {
-            LinkTarget::Hard { .. } => LINK_TYPE_HARD,
-            LinkTarget::Soft { .. } => LINK_TYPE_SOFT,
-            LinkTarget::External { .. } => LINK_TYPE_EXTERNAL,
-            LinkTarget::UserDefined { link_type, .. } => *link_type,
-        };
-
-        // Every optional field is present exactly when its value is not the
-        // default one the decoder assumes in its absence — `H5O__link_encode`
-        // sets each flag from that test, so a hard link with an ASCII name
-        // carries neither the type byte nor the character set byte.
-        let mut flags: u8 = name_len_code & FLAG_NAME_LEN_MASK;
-        if link_type != LINK_TYPE_HARD {
-            flags |= FLAG_LINK_TYPE;
-        }
-        if self.cset != CharacterSet::Ascii {
-            flags |= FLAG_CHARSET;
-        }
-        if self.creation_order.is_some() {
-            flags |= FLAG_CREATION_ORDER;
-        }
-
-        let mut buf = Vec::with_capacity(32);
-        buf.push(VERSION);
-        buf.push(flags);
-
-        // link type
-        if flags & FLAG_LINK_TYPE != 0 {
-            buf.push(link_type);
-        }
-
-        // creation order, before the charset byte (`H5O__link_encode`)
-        if let Some(corder) = self.creation_order {
-            buf.extend_from_slice(&corder.to_le_bytes());
-        }
-
-        if flags & FLAG_CHARSET != 0 {
-            buf.push(self.cset.code());
-        }
-
-        // name length
-        match name_len_size {
-            1 => buf.push(name_len as u8),
-            2 => buf.extend_from_slice(&(name_len as u16).to_le_bytes()),
-            4 => buf.extend_from_slice(&(name_len as u32).to_le_bytes()),
-            _ => buf.extend_from_slice(&(name_len as u64).to_le_bytes()),
-        }
-
-        // name
-        buf.extend_from_slice(name_bytes);
-
-        // link info
-        match &self.target {
-            LinkTarget::Hard { address } => {
-                let sa = ctx.sizeof_addr as usize;
-                buf.extend_from_slice(&address.to_le_bytes()[..sa]);
-            }
-            LinkTarget::Soft { target } => {
-                let tbytes = target.as_bytes();
-                buf.extend_from_slice(&(tbytes.len() as u16).to_le_bytes());
-                buf.extend_from_slice(tbytes);
-            }
-            LinkTarget::External { file, path } => {
-                let udata = encode_external_udata(file, path);
-                buf.extend_from_slice(&(udata.len() as u16).to_le_bytes());
-                buf.extend_from_slice(&udata);
-            }
-            LinkTarget::UserDefined { udata, .. } => {
-                buf.extend_from_slice(&(udata.len() as u16).to_le_bytes());
-                buf.extend_from_slice(udata);
-            }
-        }
-
-        buf
+        encode_link(
+            self.name.as_bytes(),
+            Ok(&self.target),
+            self.creation_order,
+            self.cset,
+            ctx,
+        )
     }
 
     // ------------------------------------------------------------------ decode
 
     pub fn decode(buf: &[u8], ctx: &FormatContext) -> FormatResult<(Self, usize)> {
         let (link, used) = decode_link(buf, ctx)?;
-        let link = link.map_err(|e| {
-            FormatError::InvalidData(match e {
-                NotUtf8::Name { name, .. } => format!(
-                    "invalid UTF-8 link name: {}",
-                    std::str::from_utf8(&name).unwrap_err()
-                ),
-                NotUtf8::Value { value, .. } => format!(
+        let link = link.utf8().map_err(|NotUtf8(link)| {
+            FormatError::InvalidData(match (std::str::from_utf8(&link.name), link.target) {
+                (Err(e), _) => format!("invalid UTF-8 link name: {e}"),
+                (Ok(_), target) => format!(
                     "invalid UTF-8 soft link target: {}",
-                    std::str::from_utf8(&value).unwrap_err()
+                    std::str::from_utf8(&target.unwrap_err()).unwrap_err()
                 ),
             })
         })?;
@@ -339,64 +259,143 @@ impl LinkMessage {
     }
 }
 
-/// A link whose name, or soft link value, is not UTF-8. libhdf5 keeps both
-/// as bytes and lists, compares and follows them so (`H5O__link_decode`,
-/// `H5G__ent_to_link`); this crate names a link only in UTF-8.
+/// A link as its group stores it (`H5O_link_t`), its name and a soft link's
+/// value as the bytes they are: libhdf5 lists, compares and follows both so
+/// (`H5O__link_decode`, `H5G__ent_to_link`), while this crate names a link
+/// only in UTF-8 ([`StoredLink::utf8`]).
 #[derive(Debug, Clone, PartialEq)]
-pub(crate) enum NotUtf8 {
-    /// With its target, or a soft link's value as bytes.
-    Name {
-        name: Vec<u8>,
-        target: Result<LinkTarget, Vec<u8>>,
-    },
-    Value {
-        name: String,
-        value: Vec<u8>,
-    },
+pub(crate) struct StoredLink {
+    pub(crate) name: Vec<u8>,
+    /// A soft link's value as its bytes when they are not UTF-8.
+    pub(crate) target: Result<LinkTarget, Vec<u8>>,
+    pub(crate) creation_order: Option<i64>,
+    pub(crate) cset: CharacterSet,
 }
 
-impl NotUtf8 {
-    /// Why this crate cannot present the link.
-    pub(crate) fn why(&self) -> String {
-        match self {
-            Self::Name { name, .. } => format!(
-                "the link '{}' has a name that is not UTF-8",
-                name.escape_ascii()
-            ),
-            Self::Value { name, .. } => {
-                format!("the soft link '{name}' has a value that is not UTF-8")
-            }
+impl StoredLink {
+    /// The link a symbol table entry stands for, which has no creation order
+    /// and the file default character set (`H5G__ent_to_link`, H5Gent.c:372
+    /// at eeba6ab8).
+    pub(crate) fn entry(name: Vec<u8>, target: Result<LinkTarget, Vec<u8>>) -> Self {
+        Self {
+            name,
+            target,
+            creation_order: None,
+            cset: CharacterSet::Ascii,
         }
     }
 
-    /// The name's bytes, which a lookup compares.
-    pub(crate) fn name(&self) -> &[u8] {
-        match self {
-            Self::Name { name, .. } => name,
-            Self::Value { name, .. } => name.as_bytes(),
+    /// The link as this crate names it, when its name and value are UTF-8.
+    pub(crate) fn utf8(self) -> Result<LinkMessage, NotUtf8> {
+        let name = match String::from_utf8(self.name) {
+            Ok(name) => name,
+            Err(e) => {
+                return Err(NotUtf8(Self {
+                    name: e.into_bytes(),
+                    ..self
+                }))
+            }
+        };
+        match self.target {
+            Ok(target) => Ok(LinkMessage {
+                name,
+                target,
+                creation_order: self.creation_order,
+                cset: self.cset,
+            }),
+            Err(value) => Err(NotUtf8(Self {
+                name: name.into_bytes(),
+                target: Err(value),
+                ..self
+            })),
+        }
+    }
+
+    /// Why this crate cannot name the link, when it cannot.
+    pub(crate) fn not_utf8(&self) -> Option<String> {
+        match (std::str::from_utf8(&self.name), &self.target) {
+            (Err(_), _) => Some(format!(
+                "the link '{}' has a name that is not UTF-8",
+                self.name.escape_ascii()
+            )),
+            (Ok(name), Err(_)) => Some(format!(
+                "the soft link '{name}' has a value that is not UTF-8"
+            )),
+            (Ok(_), Ok(_)) => None,
         }
     }
 
     /// The object header the link names, when it is a hard link.
     pub(crate) fn hard(&self) -> Option<u64> {
-        match self {
-            Self::Name {
-                target: Ok(LinkTarget::Hard { address }),
-                ..
-            } => Some(*address),
+        match self.target {
+            Ok(LinkTarget::Hard { address }) => Some(address),
             _ => None,
         }
+    }
+
+    pub(crate) fn encode(&self, ctx: &FormatContext) -> Vec<u8> {
+        encode_link(
+            &self.name,
+            self.target.as_ref().map_err(Vec::as_slice),
+            self.creation_order,
+            self.cset,
+            ctx,
+        )
+    }
+}
+
+impl From<LinkMessage> for StoredLink {
+    fn from(link: LinkMessage) -> Self {
+        Self {
+            name: link.name.into_bytes(),
+            target: Ok(link.target),
+            creation_order: link.creation_order,
+            cset: link.cset,
+        }
+    }
+}
+
+/// A soft link's value as [`StoredLink`] holds it.
+pub(crate) fn soft_target(value: Vec<u8>) -> Result<LinkTarget, Vec<u8>> {
+    String::from_utf8(value)
+        .map(|target| LinkTarget::Soft { target })
+        .map_err(std::string::FromUtf8Error::into_bytes)
+}
+
+/// A link whose name, or soft link value, is not UTF-8, which this crate
+/// cannot name.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct NotUtf8(StoredLink);
+
+impl NotUtf8 {
+    /// Why this crate cannot present the link.
+    pub(crate) fn why(&self) -> String {
+        self.0
+            .not_utf8()
+            .expect("only StoredLink::utf8 makes one, of a link it cannot name")
+    }
+
+    /// The name's bytes, which a lookup compares.
+    pub(crate) fn name(&self) -> &[u8] {
+        &self.0.name
+    }
+
+    /// The object header the link names, when it is a hard link.
+    pub(crate) fn hard(&self) -> Option<u64> {
+        self.0.hard()
+    }
+
+    /// The name of a soft link whose name is UTF-8 and whose value is not,
+    /// which a lookup can reach.
+    pub(crate) fn soft_named(&self) -> Option<&str> {
+        std::str::from_utf8(&self.0.name).ok()
     }
 }
 
 /// Decode a link message as `H5O__link_decode` does, which takes its name
 /// and a soft link's value as bytes and refuses either empty (H5Olink.c:200,
-/// :226 at eeba6ab8): a link this crate cannot name is the inner `Err`, the
-/// message failing to decode the outer one.
-pub(crate) fn decode_link(
-    buf: &[u8],
-    ctx: &FormatContext,
-) -> FormatResult<(Result<LinkMessage, NotUtf8>, usize)> {
+/// :226 at eeba6ab8).
+pub(crate) fn decode_link(buf: &[u8], ctx: &FormatContext) -> FormatResult<(StoredLink, usize)> {
     if buf.len() < 2 {
         return Err(FormatError::BufferTooShort {
             needed: 2,
@@ -490,9 +489,7 @@ pub(crate) fn decode_link(
             check_len(buf, pos, tlen)?;
             let value = buf[pos..pos + tlen].to_vec();
             pos += tlen;
-            String::from_utf8(value)
-                .map(|target| LinkTarget::Soft { target })
-                .map_err(std::string::FromUtf8Error::into_bytes)
+            soft_target(value)
         }
         // User-defined links (64..=255) all carry a u16-prefixed opaque
         // value; only the external-link class is interpreted here. A type
@@ -530,32 +527,110 @@ pub(crate) fn decode_link(
         }
     };
 
-    let link = utf8_link(name, target).map(|(name, target)| LinkMessage {
+    let link = StoredLink {
         name,
         target,
         creation_order,
         cset,
-    });
+    };
     Ok((link, pos))
 }
 
-/// The link named `name` to `target` (a soft link's value as bytes when not
-/// UTF-8), as this crate names links: in UTF-8 only.
-pub(crate) fn utf8_link(
-    name: Vec<u8>,
-    target: Result<LinkTarget, Vec<u8>>,
-) -> Result<(String, LinkTarget), NotUtf8> {
-    let name = match String::from_utf8(name) {
-        Ok(name) => name,
-        Err(e) => {
-            let name = e.into_bytes();
-            return Err(NotUtf8::Name { name, target });
-        }
+/// Encode a link message as `H5O__link_encode` does; `target` is a soft
+/// link's value as bytes when it is not UTF-8.
+fn encode_link(
+    name_bytes: &[u8],
+    target: Result<&LinkTarget, &[u8]>,
+    creation_order: Option<i64>,
+    cset: CharacterSet,
+    ctx: &FormatContext,
+) -> Vec<u8> {
+    let name_len = name_bytes.len();
+    let name_len_size = min_bytes_for_value(name_len as u64);
+    let name_len_code = match name_len_size {
+        1 => 0u8,
+        2 => 1,
+        4 => 2,
+        _ => 3, // 8
     };
-    match target {
-        Ok(target) => Ok((name, target)),
-        Err(value) => Err(NotUtf8::Value { name, value }),
+
+    let link_type = match target {
+        Ok(LinkTarget::Hard { .. }) => LINK_TYPE_HARD,
+        Ok(LinkTarget::Soft { .. }) | Err(_) => LINK_TYPE_SOFT,
+        Ok(LinkTarget::External { .. }) => LINK_TYPE_EXTERNAL,
+        Ok(LinkTarget::UserDefined { link_type, .. }) => *link_type,
+    };
+
+    // Every optional field is present exactly when its value is not the
+    // default one the decoder assumes in its absence — `H5O__link_encode`
+    // sets each flag from that test, so a hard link with an ASCII name
+    // carries neither the type byte nor the character set byte.
+    let mut flags: u8 = name_len_code & FLAG_NAME_LEN_MASK;
+    if link_type != LINK_TYPE_HARD {
+        flags |= FLAG_LINK_TYPE;
     }
+    if cset != CharacterSet::Ascii {
+        flags |= FLAG_CHARSET;
+    }
+    if creation_order.is_some() {
+        flags |= FLAG_CREATION_ORDER;
+    }
+
+    let mut buf = Vec::with_capacity(32);
+    buf.push(VERSION);
+    buf.push(flags);
+
+    // link type
+    if flags & FLAG_LINK_TYPE != 0 {
+        buf.push(link_type);
+    }
+
+    // creation order, before the charset byte (`H5O__link_encode`)
+    if let Some(corder) = creation_order {
+        buf.extend_from_slice(&corder.to_le_bytes());
+    }
+
+    if flags & FLAG_CHARSET != 0 {
+        buf.push(cset.code());
+    }
+
+    // name length
+    match name_len_size {
+        1 => buf.push(name_len as u8),
+        2 => buf.extend_from_slice(&(name_len as u16).to_le_bytes()),
+        4 => buf.extend_from_slice(&(name_len as u32).to_le_bytes()),
+        _ => buf.extend_from_slice(&(name_len as u64).to_le_bytes()),
+    }
+
+    // name
+    buf.extend_from_slice(name_bytes);
+
+    // link info
+    match target {
+        Ok(LinkTarget::Hard { address }) => {
+            let sa = ctx.sizeof_addr as usize;
+            buf.extend_from_slice(&address.to_le_bytes()[..sa]);
+        }
+        Ok(LinkTarget::Soft { target }) => {
+            buf.extend_from_slice(&(target.len() as u16).to_le_bytes());
+            buf.extend_from_slice(target.as_bytes());
+        }
+        Err(value) => {
+            buf.extend_from_slice(&(value.len() as u16).to_le_bytes());
+            buf.extend_from_slice(value);
+        }
+        Ok(LinkTarget::External { file, path }) => {
+            let udata = encode_external_udata(file, path);
+            buf.extend_from_slice(&(udata.len() as u16).to_le_bytes());
+            buf.extend_from_slice(&udata);
+        }
+        Ok(LinkTarget::UserDefined { udata, .. }) => {
+            buf.extend_from_slice(&(udata.len() as u16).to_le_bytes());
+            buf.extend_from_slice(udata);
+        }
+    }
+
+    buf
 }
 
 // ========================================================================= helpers

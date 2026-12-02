@@ -75,13 +75,14 @@ pub(crate) enum StabTarget {
     Hard { addr: u64, cached: Option<Stab> },
     /// A soft link (`H5G_CACHED_SLINK`), whose value string lives in this
     /// group's own local heap rather than in the entry.
-    Soft { value: String },
+    Soft { value: Vec<u8> },
 }
 
-/// One link of a symbol-table group.
+/// One link of a symbol-table group, its name and a soft link's value as
+/// the heap's bytes (`H5G__ent_to_link`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StabLink {
-    pub name: String,
+    pub name: Vec<u8>,
     pub target: StabTarget,
 }
 
@@ -114,7 +115,7 @@ impl StabContents {
     /// The cache the entry naming `addr` as `name` holds, when this table has
     /// one: libhdf5 fills a scratch pad as it inserts the entry
     /// (`H5G__link_to_ent`) and never revisits it.
-    pub(crate) fn cache_of(&self, name: &str, addr: u64) -> Option<Option<Stab>> {
+    pub(crate) fn cache_of(&self, name: &[u8], addr: u64) -> Option<Option<Stab>> {
         self.links.iter().find_map(|l| match l.target {
             StabTarget::Hard { addr: at, cached } if l.name == name && at == addr => Some(cached),
             _ => None,
@@ -178,10 +179,6 @@ pub(crate) fn read_stab(
     if let Some(why) = tree.why() {
         return Err(why);
     }
-    let text = |bytes: &[u8]| {
-        String::from_utf8(bytes.to_vec())
-            .map_err(|e| format!("invalid UTF-8 in local heap string: {e}"))
-    };
     let mut out = StabContents {
         stab,
         links: Vec::new(),
@@ -195,15 +192,15 @@ pub(crate) fn read_stab(
         out.extents.snods.push(leaf.addr);
         for (i, entry) in leaf.entries.iter().enumerate() {
             let (name, value) = entry_link(tree.heap(), entry)?;
-            let name = text(name)?;
-            if !tree.finds(leaf, i, name.as_bytes()) {
+            if !tree.finds(leaf, i, name) {
                 return Err(format!(
-                    "a search of its B-tree does not find the link '{name}'"
+                    "a search of its B-tree does not find the link '{}'",
+                    name.escape_ascii()
                 ));
             }
             let target = match value {
                 Some(value) => StabTarget::Soft {
-                    value: text(value)?,
+                    value: value.to_vec(),
                 },
                 None => StabTarget::Hard {
                     addr: entry.obj_header_addr,
@@ -219,7 +216,10 @@ pub(crate) fn read_stab(
                     },
                 },
             };
-            out.links.push(StabLink { name, target });
+            out.links.push(StabLink {
+                name: name.to_vec(),
+                target,
+            });
         }
     }
     Ok(out)
@@ -528,9 +528,10 @@ pub(crate) fn write_stab(
 
     let mut heap = LocalHeapImage::with_empty_string();
     let mut entries: Vec<SymbolTableEntry> = Vec::with_capacity(links.len());
-    let mut names: Vec<&str> = Vec::with_capacity(links.len());
+    let mut names: Vec<&[u8]> = Vec::with_capacity(links.len());
+    let terminated = |bytes: &[u8]| [bytes, &[0]].concat();
     for link in links {
-        let name_offset = heap.insert_str(&link.name);
+        let name_offset = heap.insert(&terminated(&link.name));
         let (obj_header_addr, cache) = match &link.target {
             StabTarget::Hard { addr, cached } => (
                 *addr,
@@ -543,12 +544,12 @@ pub(crate) fn write_stab(
                 },
             ),
             StabTarget::Soft { value } => {
-                let value_offset = heap.insert_str(value);
+                let value_offset = heap.insert(&terminated(value));
                 let Ok(value_offset) = u32::try_from(value_offset) else {
                     return Err(IoError::Format(FormatError::InvalidData(format!(
                         "the soft link '{}' lands at heap offset {value_offset}, past the \
                          4-byte offset a symbol table entry's scratch pad can hold",
-                        link.name
+                        link.name.escape_ascii()
                     ))));
                 };
                 (UNDEF_ADDR, SymbolTableCache::SoftLink { value_offset })
@@ -564,12 +565,12 @@ pub(crate) fn write_stab(
 
     // Sort by name, carrying each entry with its name. `sort_by` is stable, so
     // a duplicate pair stays adjacent and the check below sees it.
-    let mut ordered: Vec<(&str, SymbolTableEntry)> = names.into_iter().zip(entries).collect();
-    ordered.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+    let mut ordered: Vec<(&[u8], SymbolTableEntry)> = names.into_iter().zip(entries).collect();
+    ordered.sort_by(|a, b| a.0.cmp(b.0));
     if let Some(w) = ordered.windows(2).find(|w| w[0].0 == w[1].0) {
         return Err(IoError::InvalidState(format!(
             "a symbol-table group cannot hold two links named '{}'",
-            w[0].0
+            w[0].0.escape_ascii()
         )));
     }
 
@@ -864,7 +865,7 @@ mod tests {
 
     fn hard(name: &str, addr: u64) -> StabLink {
         StabLink {
-            name: name.to_string(),
+            name: name.as_bytes().to_vec(),
             target: StabTarget::Hard { addr, cached: None },
         }
     }
@@ -954,9 +955,9 @@ mod tests {
         assert_eq!(
             read.links
                 .iter()
-                .map(|l| l.name.as_str())
+                .map(|l| l.name.as_slice())
                 .collect::<Vec<_>>(),
-            vec!["alpha", "mike", "zulu"]
+            vec![&b"alpha"[..], b"mike", b"zulu"]
         );
         // Arrival order in the heap: zulu at 8, alpha at 16, mike at 24.
         let heap_hdr =
@@ -1001,8 +1002,8 @@ mod tests {
 
         let read = read_stab(&s.handle, &meta, stab).unwrap();
         assert_eq!(read.links.len(), count as usize);
-        let mut names: Vec<&str> = read.links.iter().map(|l| l.name.as_str()).collect();
-        let mut expected: Vec<&str> = links.iter().map(|l| l.name.as_str()).collect();
+        let mut names: Vec<&[u8]> = read.links.iter().map(|l| l.name.as_slice()).collect();
+        let mut expected: Vec<&[u8]> = links.iter().map(|l| l.name.as_slice()).collect();
         names.sort_unstable();
         expected.sort_unstable();
         assert_eq!(names, expected);
@@ -1062,9 +1063,9 @@ mod tests {
         let links = vec![
             hard("real", 0x320),
             StabLink {
-                name: "link".to_string(),
+                name: b"link".to_vec(),
                 target: StabTarget::Soft {
-                    value: "/real".to_string(),
+                    value: b"/real".to_vec(),
                 },
             },
         ];
@@ -1073,11 +1074,11 @@ mod tests {
             .stab;
         let read = read_stab(&s.handle, &meta, stab).unwrap();
         assert_eq!(read.links.len(), 2);
-        let soft = read.links.iter().find(|l| l.name == "link").unwrap();
+        let soft = read.links.iter().find(|l| l.name == b"link").unwrap();
         assert_eq!(
             soft.target,
             StabTarget::Soft {
-                value: "/real".to_string()
+                value: b"/real".to_vec()
             }
         );
 
@@ -1117,7 +1118,7 @@ mod tests {
             heap_addr: 0x568,
         };
         let links = vec![StabLink {
-            name: "sub".to_string(),
+            name: b"sub".to_vec(),
             target: StabTarget::Hard {
                 addr: 0x320,
                 cached: Some(cached),

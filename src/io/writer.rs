@@ -50,7 +50,9 @@ use crate::format::messages::fill_value::{
 };
 use crate::format::messages::filter::{self, FilterPipeline};
 use crate::format::messages::group_info::GroupInfoMessage;
-use crate::format::messages::link::{CharacterSet, LinkMessage, LinkTarget, LINK_TYPE_EXTERNAL};
+use crate::format::messages::link::{
+    CharacterSet, LinkMessage, LinkTarget, StoredLink, LINK_TYPE_EXTERNAL,
+};
 use crate::format::messages::link_info::LinkInfoMessage;
 use crate::format::messages::mod_time::{ModificationTime, OldModificationTime};
 use crate::format::messages::superblock_ext::{
@@ -1957,6 +1959,8 @@ struct LiveLinks {
     links: std::sync::Arc<std::collections::BTreeMap<String, crate::io::reader::LinkClass>>,
     /// [`Hdf5Writer::link_info_errors`].
     link_info_errors: std::collections::BTreeMap<String, &'static str>,
+    /// [`Hdf5Writer::unnamed_links`].
+    unnamed: Vec<(String, crate::format::messages::link::NotUtf8)>,
     /// The paths of each dataset's hard links.
     dataset_aliases: HashMap<usize, Vec<String>>,
 }
@@ -3185,19 +3189,18 @@ impl CommittedDatatype {
 /// the reopen could not model: writing the link back unchanged leaves that
 /// object's header exactly where it is, which is the only way the rewrite can
 /// keep what it cannot rebuild.
+///
+/// So is every link whose name, or soft link value, is not UTF-8: a link
+/// this writer cannot name, kept as the bytes libhdf5 lists, compares and
+/// follows (`H5O__link_decode`), its group's listings failing at it.
 #[derive(Clone)]
 pub struct PreservedLink {
     /// Parent group index (`None` = the root group).
     pub parent: Option<usize>,
-    /// Leaf name of the link within the parent group.
-    pub name: String,
-    /// The link's class, decoded once at collection so listings can report
-    /// it. Never the source of what gets written — `encoded` is.
-    pub class: crate::io::reader::LinkClass,
-    /// The decoded message, for the questions the emitters ask of every link
-    /// (does it fit a symbol table entry, what does it name). Never the source
-    /// of what gets written — `encoded` is.
-    pub link: LinkMessage,
+    /// The decoded link, for the questions the emitters and lookups ask of
+    /// every link (its name, does it fit a symbol table entry, what does it
+    /// name). Never the source of what gets written — `encoded` is.
+    pub(crate) link: StoredLink,
     /// The encoded `Link` message body, exactly as read from the file. The
     /// one byte range the rewrite touches is the creation order, which
     /// `group_links` renumbers together with the modelled links.
@@ -3215,7 +3218,7 @@ pub struct PreservedLink {
 
 pub(crate) trait GroupMember {
     fn parent(&self) -> Option<usize>;
-    fn name(&self) -> &str;
+    fn name(&self) -> &[u8];
 }
 
 macro_rules! group_member {
@@ -3224,13 +3227,22 @@ macro_rules! group_member {
             fn parent(&self) -> Option<usize> {
                 self.parent
             }
-            fn name(&self) -> &str {
-                &self.name
+            fn name(&self) -> &[u8] {
+                self.name.as_bytes()
             }
         }
     )*};
 }
-group_member!(HardLink, SymbolicLink, PreservedLink);
+group_member!(HardLink, SymbolicLink);
+
+impl GroupMember for PreservedLink {
+    fn parent(&self) -> Option<usize> {
+        self.parent
+    }
+    fn name(&self) -> &[u8] {
+        &self.link.name
+    }
+}
 
 /// Links by a slot that never moves, so [`NameIndex`] can name one. A
 /// removed link leaves its slot empty.
@@ -3351,14 +3363,14 @@ impl FromIterator<HardLink> for HardLinks {
 /// A modelled link's bytes are its encoding; a preserved link's are the ones
 /// the reopen read, with only the creation order restamped.
 pub(crate) struct GroupLink {
-    pub(crate) link: LinkMessage,
+    pub(crate) link: StoredLink,
     pub(crate) encoded: Vec<u8>,
 }
 
 /// One link of a group before close ranks and encodes it.
 struct Member {
     seq: u64,
-    link: LinkMessage,
+    link: StoredLink,
     /// The bytes a reopen read a preserved link from.
     preserved: Option<Vec<u8>>,
     kind: MemberKind,
@@ -3375,7 +3387,7 @@ impl Member {
         };
         Member {
             seq,
-            link,
+            link: link.into(),
             preserved: None,
             kind,
             object: Some(object),
@@ -3433,10 +3445,10 @@ struct CollectedLinks {
     /// The creation order each link carried on disk (`H5O_LINK_STORE_CORDER`),
     /// by full link path without a leading `/`. Present only for groups that
     /// track link creation order, as every NetCDF-4 group does.
-    link_corder: std::collections::HashMap<String, i64>,
-    /// Each link's place in its group as the file stores it, by full link
-    /// path without a leading `/`.
-    link_position: std::collections::HashMap<String, u64>,
+    link_corder: std::collections::HashMap<Vec<u8>, i64>,
+    /// Each link's place in its group as the file stores it, by the group's
+    /// path without a leading `/`, then the link's name.
+    link_position: std::collections::HashMap<String, HashMap<Vec<u8>, u64>>,
 }
 
 /// One hard link the reopen walk met: what it names, and the exact message
@@ -3453,20 +3465,50 @@ struct HardEntry {
     encoded: Vec<u8>,
 }
 
+impl HardEntry {
+    /// The link kept by its bytes, for `why`.
+    fn preserve(self, why: String, kind: PreservedKind) -> PreservedEntry {
+        PreservedEntry {
+            group: self
+                .path
+                .rsplit_once('/')
+                .map_or("", |(group, _)| group)
+                .to_string(),
+            link: self.link.into(),
+            encoded: self.encoded,
+            reason: Some(why),
+            kind,
+        }
+    }
+}
+
 /// A link the rewrite writes back exactly as it read it.
 struct PreservedEntry {
-    path: String,
-    class: crate::io::reader::LinkClass,
+    /// The path of the group holding it, without a leading `/`.
+    group: String,
     /// The link as the walk read it, which `encoded` need not decode back
     /// to: a symbol table entry's soft link may have an empty value
     /// (`H5G__ent_to_link`), which a link message may not (H5Olink.c:226).
-    link: LinkMessage,
+    link: StoredLink,
     encoded: Vec<u8>,
     /// Why the object it names could not be modelled; `None` when the link's
     /// own class is what this writer cannot express.
     reason: Option<String>,
     /// What the object is, when the walk could tell.
     kind: PreservedKind,
+}
+
+impl PreservedEntry {
+    /// The link's path, without a leading `/`, its name's bytes escaped
+    /// where they are not UTF-8.
+    fn path(&self) -> String {
+        let name = String::from_utf8(self.link.name.clone())
+            .unwrap_or_else(|e| e.as_bytes().escape_ascii().to_string());
+        match self.group.as_str() {
+            "" => name,
+            group => format!("{group}/{name}"),
+        }
+    }
 }
 
 /// What a reopen can do with one object it reached.
@@ -3509,7 +3551,8 @@ enum ObjectPlan {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum PreservedKind {
     /// Not a hard link to a dataset, group or datatype: a soft, external or
-    /// user-defined link, or an object whose header names none of the three.
+    /// user-defined link, an object whose header names none of the three,
+    /// or a link this writer cannot name, whose object the walk leaves be.
     Unclassified,
     /// A dataset, by [`ObjectClass`](crate::io::reader::ObjectClass).
     Dataset,
@@ -3636,7 +3679,7 @@ struct GroupParts {
 }
 
 /// A reopened group's links, each with the link message bytes it is.
-type ReopenedLinks = Vec<(crate::format::messages::link::LinkMessage, Vec<u8>)>;
+type ReopenedLinks = Vec<(StoredLink, Vec<u8>)>;
 
 /// The dense storage one reopened object's header names, which the rewrite of
 /// that header stops naming and therefore has to free. Both halves are read
@@ -3701,7 +3744,7 @@ impl<'a> ReopenWalk<'a> {
         meta: &crate::io::FileMeta,
         header: &ObjectHeader,
     ) -> Result<(ReopenedLinks, Option<StabContents>), String> {
-        use crate::format::messages::link::{CharacterSet, LinkMessage};
+        use crate::format::messages::link::{decode_link, soft_target};
         use crate::format::messages::{MSG_LINK, MSG_SYMBOL_TABLE};
         use crate::io::reader::LinkForm;
         let ctx = &meta.ctx;
@@ -3716,9 +3759,7 @@ impl<'a> ReopenWalk<'a> {
                 // the header messages alone emitted it empty, orphaning every
                 // object below it.
                 let dense = crate::io::reader::Hdf5Reader::read_dense_links(handle, ctx, &li)
-                    .and_then(|dense| {
-                        Ok(crate::format::dense_link::DenseLinks::from(dense).whole()?)
-                    })
+                    .and_then(|dense| Ok(dense.whole()?))
                     .map_err(|e| format!("its dense link storage does not read: {e}"))?;
                 // Re-encoded rather than carried as bytes: a heap object is
                 // not a header message, so there are no message bytes to
@@ -3740,7 +3781,7 @@ impl<'a> ReopenWalk<'a> {
                     .read_messages()
                     .filter(|m| m.msg_type == MSG_LINK)
                     .map(|m| {
-                        LinkMessage::decode(&m.data, ctx)
+                        decode_link(&m.data, ctx)
                             .map(|(l, _)| (l, m.data.clone()))
                             .map_err(|e| format!("its link message does not decode: {e}"))
                     })
@@ -3769,9 +3810,11 @@ impl<'a> ReopenWalk<'a> {
                     .links
                     .iter()
                     .map(|l| {
-                        let msg = match &l.target {
-                            StabTarget::Hard { addr, .. } => LinkMessage::hard(&l.name, *addr),
-                            StabTarget::Soft { value } => LinkMessage::soft(&l.name, value),
+                        let target = match &l.target {
+                            StabTarget::Hard { addr, .. } => {
+                                Ok(LinkTarget::Hard { address: *addr })
+                            }
+                            StabTarget::Soft { value } => soft_target(value.clone()),
                         };
                         // An entry carries no character set field, so the link
                         // it stands for has the file default whatever its name
@@ -3779,9 +3822,9 @@ impl<'a> ReopenWalk<'a> {
                         // Deriving one from the name would take a group
                         // libhdf5 wrote with a high-byte ASCII name out of its
                         // symbol table on the rewrite.
-                        let msg = msg.with_cset(CharacterSet::Ascii);
-                        let bytes = msg.encode(ctx);
-                        (msg, bytes)
+                        let link = StoredLink::entry(l.name.clone(), target);
+                        let bytes = link.encode(ctx);
+                        (link, bytes)
                     })
                     .collect();
                 Ok((links, Some(contents)))
@@ -4227,7 +4270,7 @@ impl<'a> ReopenWalk<'a> {
     /// they name and descending into the groups among them.
     fn group(
         &mut self,
-        links: &[(crate::format::messages::link::LinkMessage, Vec<u8>)],
+        links: &[(StoredLink, Vec<u8>)],
         prefix: &str,
         depth: usize,
     ) -> IoResult<()> {
@@ -4237,43 +4280,60 @@ impl<'a> ReopenWalk<'a> {
         if depth > 256 {
             return Ok(());
         }
-        use crate::format::messages::link::LinkTarget;
-        for (position, (link, encoded)) in links.iter().enumerate() {
+        for (position, (stored, encoded)) in links.iter().enumerate() {
+            self.out
+                .link_position
+                .entry(prefix.to_string())
+                .or_default()
+                .insert(stored.name.clone(), position as u64);
+            if let Some(corder) = stored.creation_order {
+                let path = match prefix {
+                    "" => stored.name.clone(),
+                    prefix => [prefix.as_bytes(), b"/", &stored.name].concat(),
+                };
+                self.out.link_corder.insert(path, corder);
+            }
+            let preserve = |reason: Option<String>, kind| PreservedEntry {
+                group: prefix.to_string(),
+                link: stored.clone(),
+                encoded: encoded.clone(),
+                reason,
+                kind,
+            };
+            // A link this writer cannot name is kept by its bytes, and the
+            // walk follows none: what it names is modelled where a UTF-8
+            // path reaches it, its stored count holding this link beside
+            // the ones registered, and kept as the file has it otherwise.
+            let link = match stored.clone().utf8() {
+                Ok(link) => link,
+                Err(_) => {
+                    let kind = match stored.hard() == Some(self.root) {
+                        true => PreservedKind::Root,
+                        false => PreservedKind::Unclassified,
+                    };
+                    self.out.preserved.push(preserve(None, kind));
+                    continue;
+                }
+            };
             let full_name = if prefix.is_empty() {
                 link.name.clone()
             } else {
                 format!("{}/{}", prefix, link.name)
             };
-            self.out
-                .link_position
-                .insert(full_name.clone(), position as u64);
-
-            if let Some(corder) = link.creation_order {
-                self.out.link_corder.insert(full_name.clone(), corder);
-            }
             // Only a hard link names an object this writer can rebuild. Every
             // other class is kept by its bytes, because a close that emitted
             // only what the registry models would drop it from the file.
             let LinkTarget::Hard { address } = &link.target else {
-                self.out.preserved.push(PreservedEntry {
-                    path: full_name,
-                    class: crate::io::reader::LinkClass::from_target(&link.target),
-                    link: link.clone(),
-                    encoded: encoded.clone(),
-                    reason: None,
-                    kind: PreservedKind::Unclassified,
-                });
+                self.out
+                    .preserved
+                    .push(preserve(None, PreservedKind::Unclassified));
                 continue;
             };
             if *address == self.root {
-                self.out.preserved.push(PreservedEntry {
-                    path: full_name,
-                    class: crate::io::reader::LinkClass::Hard,
-                    link: link.clone(),
-                    encoded: encoded.clone(),
-                    reason: Some("it names the root group".into()),
-                    kind: PreservedKind::Root,
-                });
+                self.out.preserved.push(preserve(
+                    Some("it names the root group".into()),
+                    PreservedKind::Root,
+                ));
                 continue;
             }
             let entry = HardEntry {
@@ -4287,14 +4347,9 @@ impl<'a> ReopenWalk<'a> {
                 // Kept by its bytes, exactly as a link class this writer
                 // cannot express is: writing the link back unchanged is what
                 // leaves the object's header where the file already has it.
-                ObjectPlan::Preserve { why, kind } => self.out.preserved.push(PreservedEntry {
-                    path: full_name,
-                    class: crate::io::reader::LinkClass::Hard,
-                    link: entry.link,
-                    encoded: entry.encoded,
-                    reason: Some(why),
-                    kind,
-                }),
+                ObjectPlan::Preserve { why, kind } => {
+                    self.out.preserved.push(preserve(Some(why), kind))
+                }
                 ObjectPlan::Dataset(parts) => {
                     self.out.hard.push((entry, CollectedObject::Dataset(parts)));
                 }
@@ -5358,6 +5413,9 @@ enum LinkStep {
     External { file: String, path: String },
     /// A user-defined link of this class, which nothing follows.
     UserDefined(u8),
+    /// A soft link whose value is not UTF-8, which this crate cannot follow,
+    /// and why.
+    Unnamed(String),
 }
 
 /// Which names the file model already holds, so creating an object does not
@@ -5623,7 +5681,7 @@ pub struct Hdf5Writer {
     /// and link name: the place a link held there. Close writes a group's
     /// links in this order with the session's new links after them, as
     /// libhdf5 appends a link message to a header that has room for it.
-    stored_order: HashMap<LinkScope, HashMap<String, u64>>,
+    stored_order: HashMap<LinkScope, HashMap<Vec<u8>, u64>>,
     /// The first creation sequence this session hands out: a link at or past
     /// it is new, and takes no place from
     /// [`stored_order`](Self::stored_order) even under a deleted link's name.
@@ -6527,7 +6585,7 @@ struct LinkTally {
     epoch: u64,
     count: usize,
     /// The names of the links too large for a header message.
-    oversized: Vec<String>,
+    oversized: Vec<Vec<u8>>,
 }
 
 /// An object's attributes as the session holds them.
@@ -7700,14 +7758,17 @@ impl Hdf5Writer {
     }
 
     /// Building a link's full path locks group slots, so callers build it
-    /// after the table's lock is let go.
+    /// after the table's lock is let go. A link whose name is not UTF-8 is
+    /// not here: no caller path names it.
     fn link_paths<T: GroupMember>(
         &self,
         table: &LinkTable<T>,
     ) -> Vec<(usize, Option<usize>, String)> {
         table
             .iter()
-            .map(|(slot, l)| (slot, l.parent(), l.name().to_string()))
+            .filter_map(|(slot, l)| {
+                Some((slot, l.parent(), String::from_utf8(l.name().to_vec()).ok()?))
+            })
             .collect()
     }
 
@@ -7721,7 +7782,8 @@ impl Hdf5Writer {
     ) -> Option<(usize, T)> {
         slots.into_iter().find_map(|slot| {
             let link = get(slot)?;
-            (emitted(&link) && self.link_full_path(link.parent(), link.name()) == path)
+            let name = std::str::from_utf8(link.name()).ok()?;
+            (emitted(&link) && self.link_full_path(link.parent(), name) == path)
                 .then_some((slot, link))
         })
     }
@@ -8276,14 +8338,13 @@ impl Hdf5Writer {
                 // object whose index or mapping list no longer names its data.
                 Err(why) => {
                     unrebuilt.insert(obj_addr, why.clone());
-                    preserved.push(PreservedEntry {
+                    let entry = HardEntry {
                         path: name,
-                        class: crate::io::reader::LinkClass::Hard,
+                        address: obj_addr,
                         link,
                         encoded,
-                        reason: Some(why),
-                        kind: PreservedKind::Dataset,
-                    });
+                    };
+                    preserved.push(entry.preserve(why, PreservedKind::Dataset));
                 }
             }
         }
@@ -8425,14 +8486,7 @@ impl Hdf5Writer {
         alias_entries.retain(|entry| match unrebuilt.get(&entry.address) {
             None => true,
             Some(why) => {
-                preserved.push(PreservedEntry {
-                    path: entry.path.clone(),
-                    class: crate::io::reader::LinkClass::Hard,
-                    link: entry.link.clone(),
-                    encoded: entry.encoded.clone(),
-                    reason: Some(why.clone()),
-                    kind: PreservedKind::Dataset,
-                });
+                preserved.push(entry.clone().preserve(why.clone(), PreservedKind::Dataset));
                 false
             }
         });
@@ -8446,17 +8500,22 @@ impl Hdf5Writer {
         // the feature — the file is appendable the moment nothing preserved
         // holds a heap ID or hides a subtree that might.
         if sohm.is_some() {
+            let modelled: std::collections::HashSet<u64> = existing_datasets
+                .iter()
+                .map(|d| d.obj_header_addr)
+                .chain(groups.iter().map(|g| g.obj_header_addr))
+                .chain(types.iter().map(CommittedDatatype::addr))
+                .collect();
             for entry in &preserved {
-                // The root's header is rewritten from the registry; only the
-                // link to it keeps its bytes.
-                if !matches!(entry.class, crate::io::reader::LinkClass::Hard)
-                    || entry.kind == PreservedKind::Root
-                {
-                    continue;
-                }
-                let LinkTarget::Hard { address } = entry.link.target else {
+                // The root's header is rewritten from the registry, and so is
+                // an object a link this writer cannot name reaches beside a
+                // modelled one; only the link to it keeps its bytes.
+                let Some(address) = entry.link.hard() else {
                     continue;
                 };
+                if entry.kind == PreservedKind::Root || modelled.contains(&address) {
+                    continue;
+                }
                 if let Some(blocks) = crate::io::object_header_io::blocks_shared_message_rebuild(
                     &handle, &meta, address,
                 )? {
@@ -8468,7 +8527,7 @@ impl Hdf5Writer {
                         "cannot open this file for appending: '{}' {blocks}, but {why}, so \
                          its header keeps the bytes it has while the append lays the \
                          shared-message table out afresh",
-                        entry.path
+                        entry.path()
                     )));
                 }
             }
@@ -8538,28 +8597,22 @@ impl Hdf5Writer {
         // it in the registry, and the close would drop group and link alike.
         let mut preserved_links: Vec<PreservedLink> = Vec::new();
         for PreservedEntry {
-            path,
-            class,
+            group,
             link,
             encoded,
             reason,
             kind,
         } in preserved
         {
-            let (parent, link_name) = match path.rsplit_once('/') {
-                None => (None, path),
-                Some((dir, leaf)) => {
+            let parent = match group.as_str() {
+                "" => None,
+                dir => {
                     ensure_groups_for(dir, &mut groups, &mut group_index_map, &mut group_headers);
-                    (
-                        group_index_map.get(&format!("/{dir}")).copied(),
-                        leaf.to_string(),
-                    )
+                    group_index_map.get(&format!("/{dir}")).copied()
                 }
             };
             preserved_links.push(PreservedLink {
                 parent,
-                name: link_name,
-                class,
                 link,
                 encoded,
                 reason,
@@ -8608,8 +8661,8 @@ impl Hdf5Writer {
             .filter(|c| *c >= 0)
             .max()
             .map_or(0, |max| max as u64 + 1);
-        let mut stamp = |path: &str| -> u64 {
-            match link_corder.get(path.trim_start_matches('/')) {
+        let mut stamp = |path: &[u8]| -> u64 {
+            match link_corder.get(path.strip_prefix(b"/").unwrap_or(path)) {
                 Some(&corder) if corder >= 0 => corder as u64,
                 _ => {
                     let seq = creation_seq;
@@ -8619,37 +8672,39 @@ impl Hdf5Writer {
             }
         };
         for d in &mut existing_datasets {
-            d.creation_seq = stamp(&d.name);
+            d.creation_seq = stamp(d.name.as_bytes());
         }
         for g in &mut groups {
-            g.creation_seq = stamp(&g.name);
+            g.creation_seq = stamp(g.name.as_bytes());
         }
-        let link_path = |parent: Option<usize>, name: &str| match parent {
-            Some(p) => format!("{}/{}", groups[p].name.trim_start_matches('/'), name),
-            None => name.to_string(),
+        let link_path = |parent: Option<usize>, name: &[u8]| match parent {
+            Some(p) => [
+                groups[p].name.trim_start_matches('/').as_bytes(),
+                b"/",
+                name,
+            ]
+            .concat(),
+            None => name.to_vec(),
         };
         for l in &mut hard_links {
-            l.creation_seq = stamp(&link_path(l.parent, &l.name));
+            l.creation_seq = stamp(&link_path(l.parent, l.name.as_bytes()));
         }
         for link in types.iter_mut().flat_map(|t| &mut t.links) {
-            link.creation_seq = stamp(&link_path(link.parent, &link.name));
+            link.creation_seq = stamp(&link_path(link.parent, link.name.as_bytes()));
         }
         for l in &mut preserved_links {
-            l.creation_seq = stamp(&link_path(l.parent, &l.name));
+            l.creation_seq = stamp(&link_path(l.parent, &l.link.name));
         }
-        let mut stored_order: HashMap<LinkScope, HashMap<String, u64>> = HashMap::new();
-        for (path, position) in link_position {
-            let (scope, leaf) = match path.rsplit_once('/') {
-                Some((dir, leaf)) => match group_index_map.get(&format!("/{dir}")) {
-                    Some(&gi) => (LinkScope::Group(gi), leaf.to_string()),
+        let mut stored_order: HashMap<LinkScope, HashMap<Vec<u8>, u64>> = HashMap::new();
+        for (group, positions) in link_position {
+            let scope = match group.as_str() {
+                "" => LinkScope::Root,
+                dir => match group_index_map.get(&format!("/{dir}")) {
+                    Some(&gi) => LinkScope::Group(gi),
                     None => continue,
                 },
-                None => (LinkScope::Root, path),
             };
-            stored_order
-                .entry(scope)
-                .or_default()
-                .insert(leaf, position);
+            stored_order.entry(scope).or_default().extend(positions);
         }
 
         // The strategy is the file's, not this session's: a paged file
@@ -8886,7 +8941,7 @@ impl Hdf5Writer {
                 of: HashMap::new(),
             };
             for m in members {
-                let corder = match link_corder.get(&format!("{prefix}{}", m.link.name)) {
+                let corder = match link_corder.get(&[prefix.as_bytes(), &m.link.name].concat()) {
                     Some(&c) if c >= 0 => c,
                     _ => {
                         group.next += 1;
@@ -8919,7 +8974,8 @@ impl Hdf5Writer {
     /// ([`Self::members_at`]), as `H5Ovisit` with `H5_INDEX_CRT_ORDER`
     /// visits them (H5Gint.c:1057 at eeba6ab8): a group linked twice is
     /// entered once, and a group the reopen kept by its bytes is listed as
-    /// a read-only open lists it.
+    /// a read-only open lists it. A link this crate cannot name is not
+    /// here, as [`Self::require_visit`] fails at its group first.
     fn visit(&self) -> Vec<(String, MemberKind)> {
         let groups: std::collections::HashMap<ObjectKey, String> = self
             .group_refs()
@@ -8935,7 +8991,7 @@ impl Hdf5Writer {
         let session = |name: &str| -> Vec<(String, MemberKind, Option<ObjectKey>)> {
             self.members_at(name)
                 .into_iter()
-                .map(|m| (m.link.name, m.kind, m.object))
+                .filter_map(|m| Some((String::from_utf8(m.link.name).ok()?, m.kind, m.object)))
                 .collect()
         };
         let mut seen: std::collections::HashSet<ObjectKey> = self
@@ -9460,7 +9516,7 @@ impl Hdf5Writer {
         // A delete takes exactly the one link out of its group: a surviving
         // hard link to the object takes its place in its own group.
         tally.count -= 1;
-        tally.oversized.retain(|n| *n != leaf);
+        tally.oversized.retain(|n| n != leaf.as_bytes());
         debug_assert_eq!(tally.count, self.group_links(scope, order).len());
         if tally.count == 0 {
             self.link_orders.lock().remove(&scope);
@@ -9533,13 +9589,15 @@ impl Hdf5Writer {
             }
             Held::PreservedLink(slot) => {
                 let link = self.preserved_links.lock().get(slot).cloned();
-                let refused = link.and_then(|l| match l.class {
-                    LinkClass::Hard if l.kind != PreservedKind::Root => Some(
+                let refused = link.and_then(|l| match l.link.target {
+                    Ok(LinkTarget::Hard { .. }) if l.kind != PreservedKind::Root => Some(
                         "the object it names is kept by its bytes, so its reference count \
                          cannot be lowered"
                             .to_string(),
                     ),
-                    LinkClass::UserDefined { link_type } if link_type != LINK_TYPE_EXTERNAL => {
+                    Ok(LinkTarget::UserDefined { link_type, .. })
+                        if link_type != LINK_TYPE_EXTERNAL =>
+                    {
                         Some(format!("link class {link_type} is not registered"))
                     }
                     _ => None,
@@ -11060,6 +11118,11 @@ impl Hdf5Writer {
                         link, link_type,
                     ));
                 }
+                LinkStep::Unnamed(why) => {
+                    return Reach::Refused(crate::io::IoError::Unsupported(format!(
+                        "'/{link}' cannot be followed: {why}"
+                    )));
+                }
             };
             path = next.trim_start_matches('/').to_string();
             from = start;
@@ -11092,10 +11155,16 @@ impl Hdf5Writer {
             {
                 return Some((end, LinkStep::Group(None)));
             }
-            let class = self
-                .symbolic_link_at(&hits, candidate)
-                .map(|(_, l)| LinkClass::from_target(&l.target))
-                .or_else(|| preserved.map(|l| l.class));
+            let class = match self.symbolic_link_at(&hits, candidate) {
+                Some((_, l)) => Some(LinkClass::from_target(&l.target)),
+                None => match preserved.map(|l| l.link) {
+                    Some(link) => match &link.target {
+                        Ok(target) => Some(LinkClass::from_target(target)),
+                        Err(_) => return link.not_utf8().map(|why| (end, LinkStep::Unnamed(why))),
+                    },
+                    None => None,
+                },
+            };
             match class {
                 Some(LinkClass::Soft { path }) => return Some((end, LinkStep::Soft(path))),
                 Some(LinkClass::External { file, path }) => {
@@ -12326,7 +12395,7 @@ impl Hdf5Writer {
             }
             links.push(Member {
                 seq: link.creation_seq,
-                link: link.message(),
+                link: link.message().into(),
                 preserved: None,
                 kind: MemberKind::Other,
                 object: None,
@@ -12375,7 +12444,7 @@ impl Hdf5Writer {
                 .preserved_links
                 .lock()
                 .iter()
-                .any(|(_, l)| l.link.target == LinkTarget::Hard { address: addr });
+                .any(|(_, l)| l.link.hard() == Some(addr));
         if kept {
             self.opened_kept_headers.lock().insert(addr);
         }
@@ -12422,7 +12491,7 @@ impl Hdf5Writer {
         };
         for scope in scopes {
             for m in self.group_members(scope) {
-                if let LinkTarget::Hard { address } = m.link.target {
+                if let Some(address) = m.link.hard() {
                     self.record_loaded_header(address);
                 }
             }
@@ -12439,7 +12508,7 @@ impl Hdf5Writer {
             self.live_group_named(parent).map(LinkScope::Group)
         };
         for m in scope.map(|s| self.group_members(s)).unwrap_or_default() {
-            if let (true, LinkTarget::Hard { address }) = (m.link.name == leaf, m.link.target) {
+            if let (true, Some(address)) = (m.link.name == leaf.as_bytes(), m.link.hard()) {
                 self.record_loaded_header(address);
             }
         }
@@ -12636,16 +12705,22 @@ impl Hdf5Writer {
             None => String::new(),
             Some(gi) => self.grp(gi).lock().name.trim_start_matches('/').to_string(),
         };
-        for name in self.native_listing(&path) {
+        for m in self.native_members(&path) {
+            let name = &m.link.name;
             let at = match prefix {
-                b"" => name.as_bytes().to_vec(),
-                at => [at, b"/", name.as_bytes()].concat(),
+                b"" => name.clone(),
+                at => [at, b"/", name].concat(),
             };
-            let held = match path.as_str() {
-                "" => name,
-                at => format!("{at}/{name}"),
+            // A name no registry path holds is a link carried by its bytes,
+            // which `name_step` follows by its own target too.
+            let step = match std::str::from_utf8(name) {
+                Ok(name) => self.name_step(&match path.as_str() {
+                    "" => name.to_string(),
+                    at => format!("{at}/{name}"),
+                }),
+                Err(_) => m.link.hard().map(NameStep::At),
             };
-            match self.name_step(&held) {
+            match step {
                 Some(NameStep::At(addr)) => self.name_object(addr, &at, walk, reader)?,
                 Some(step @ NameStep::NewGroup(gi)) if walk.seen.insert(step) => {
                     self.name_group(Some(gi), &at, walk, reader)?
@@ -12712,10 +12787,13 @@ impl Hdf5Writer {
                 let addr = self.committed_datatypes.lock()[i].addr();
                 self.header_on_disk(addr).map(NameStep::At)
             }
-            Held::PreservedLink(slot) => match self.preserved_links.lock().get(slot)?.link.target {
-                LinkTarget::Hard { address } => Some(NameStep::At(address)),
-                _ => None,
-            },
+            Held::PreservedLink(slot) => self
+                .preserved_links
+                .lock()
+                .get(slot)?
+                .link
+                .hard()
+                .map(NameStep::At),
             Held::SymbolicLink(_) => None,
         }
     }
@@ -12797,8 +12875,8 @@ impl Hdf5Writer {
     /// Each link naming an object the reopen kept by its bytes, by full path,
     /// with the header address it names.
     fn kept_roots(&self) -> Vec<(String, u64)> {
-        self.emitted_preserved_links(|l, full| match (&l.reason, &l.link.target) {
-            (Some(_), LinkTarget::Hard { address }) => Some((full, *address)),
+        self.emitted_preserved_links(|l, full| match (&l.reason, l.link.hard()) {
+            (Some(_), Some(address)) => Some((full?, address)),
             _ => None,
         })
     }
@@ -12846,14 +12924,47 @@ impl Hdf5Writer {
     /// The links this writer carries whose info does not build, by full
     /// path, with why ([`LinkTarget::info_error`]).
     fn link_info_errors(&self) -> std::collections::BTreeMap<String, &'static str> {
-        self.emitted_preserved_links(|l, full| Some((full, l.link.target.info_error()?)))
-            .into_iter()
-            .collect()
+        self.emitted_preserved_links(|l, full| {
+            Some((full?, l.link.target.as_ref().ok()?.info_error()?))
+        })
+        .into_iter()
+        .collect()
+    }
+
+    /// The links of the live groups this crate cannot name, by group path
+    /// without a leading `/`, each group's in native order: what a read in
+    /// the session's view finds of them, as a read-only open's walk does.
+    fn unnamed_links(&self) -> Vec<(String, crate::format::messages::link::NotUtf8)> {
+        let mut groups: Vec<String> =
+            self.emitted_preserved_links(|l, _| match (l.link.not_utf8(), l.parent) {
+                (None, _) => None,
+                (Some(_), None) => Some(String::new()),
+                (Some(_), Some(gi)) => {
+                    Some(self.grp(gi).lock().name.trim_start_matches('/').to_string())
+                }
+            });
+        groups.sort();
+        groups.dedup();
+        let mut out = Vec::new();
+        for group in groups {
+            for m in self.native_members(&group) {
+                if let Err(link) = m.link.utf8() {
+                    out.push((group.clone(), link));
+                }
+            }
+        }
+        out
     }
 
     /// Every link this writer is carrying but cannot express, by full path.
+    /// One this crate cannot name is not here: a lookup of it fails
+    /// ([`Self::unnamed_links`]), and so does a listing of its group
+    /// ([`Self::require_listing`]).
     pub(crate) fn preserved_link_paths(&self) -> Vec<(String, crate::io::reader::LinkClass)> {
-        self.emitted_preserved_links(|l, full| Some((full, l.class.clone())))
+        self.emitted_preserved_links(|l, full| {
+            let target = l.link.target.as_ref().ok()?;
+            Some((full?, crate::io::reader::LinkClass::from_target(target)))
+        })
     }
 
     /// `pick` over each carried link the close will write, with its full
@@ -12861,7 +12972,7 @@ impl Hdf5Writer {
     /// header, so no answer given by path may still see it.
     fn emitted_preserved_links<T>(
         &self,
-        mut pick: impl FnMut(&PreservedLink, String) -> Option<T>,
+        mut pick: impl FnMut(&PreservedLink, Option<String>) -> Option<T>,
     ) -> Vec<T> {
         self.preserved_links
             .lock()
@@ -12873,15 +12984,11 @@ impl Hdf5Writer {
     }
 
     /// The full path of a preserved link: its parent group's path plus its
-    /// leaf name, in the no-leading-`/` form the registry uses.
-    fn preserved_link_full_path(&self, link: &PreservedLink) -> String {
-        match link.parent {
-            None => link.name.clone(),
-            Some(gi) => {
-                let group = self.grp(gi).lock().name.clone();
-                format!("{}/{}", group.trim_start_matches('/'), link.name)
-            }
-        }
+    /// leaf name, in the no-leading-`/` form the registry uses; `None` when
+    /// its name is not UTF-8.
+    fn preserved_link_full_path(&self, link: &PreservedLink) -> Option<String> {
+        let name = std::str::from_utf8(&link.link.name).ok()?;
+        Some(self.link_full_path(link.parent, name))
     }
 
     /// The single owner of "which links does this group hold", in the order
@@ -13006,10 +13113,7 @@ impl Hdf5Writer {
                     PreservedKind::NamedDatatype => MemberKind::Datatype,
                     PreservedKind::Unclassified => MemberKind::Other,
                 },
-                object: match l.link.target {
-                    LinkTarget::Hard { address } => Some(ObjectKey::At(address)),
-                    _ => None,
-                },
+                object: l.link.hard().map(ObjectKey::At),
             });
         }
         // The links the file holds keep their places, and the session's go
@@ -13027,23 +13131,31 @@ impl Hdf5Writer {
 
     /// The links of the group at `path`, by leaf name, with what each names:
     /// the one listing a session answers with, in [`Self::members_at`]
-    /// order. Empty when no live group is there.
+    /// order. Empty when no live group is there. A link this crate cannot
+    /// name is not here, as [`Self::require_listing`] fails at it first.
     pub(crate) fn group_listing(&self, path: &str) -> Vec<(String, MemberKind)> {
         self.members_at(path)
             .into_iter()
-            .map(|m| (m.link.name, m.kind))
+            .filter_map(|m| Some((String::from_utf8(m.link.name).ok()?, m.kind)))
             .collect()
     }
 
-    /// Fails when the group at `path` holds a link whose info does not
+    /// Fails when the group at `path` holds a link this crate cannot name,
+    /// at the first native iteration meets, or one whose info does not
     /// build, as every listing of it does: a listing builds each link's info
     /// (`H5G__iterate_cb`, H5Gint.c:876).
     pub(crate) fn require_listing(&self, path: &str) -> IoResult<()> {
-        let members = self.members_at(path);
-        match members
-            .iter()
-            .find_map(|m| Some((&m.link.name, m.link.target.info_error()?)))
-        {
+        let members = self.native_members(path);
+        if let Some(why) = members.iter().find_map(|m| m.link.not_utf8()) {
+            return Err(crate::io::IoError::Unsupported(format!(
+                "links of '/{}' cannot be listed: {why}",
+                path.trim_matches('/')
+            )));
+        }
+        match members.iter().find_map(|m| {
+            let why = m.link.target.as_ref().ok()?.info_error()?;
+            Some((std::str::from_utf8(&m.link.name).ok()?, why))
+        }) {
             Some((name, why)) => Err(crate::io::reader::link_info_error(
                 &format!("{}/{name}", path.trim_matches('/')),
                 why,
@@ -13060,12 +13172,12 @@ impl Hdf5Writer {
         self.require_listing(path)?;
         let path = path.trim_matches('/');
         match self
-            .members_at(path)
+            .group_listing(path)
             .into_iter()
-            .find(|m| m.kind == MemberKind::Unloaded)
+            .find(|(_, kind)| *kind == MemberKind::Unloaded)
         {
-            Some(m) if path.is_empty() => self.reject_preserved_object(&m.link.name),
-            Some(m) => self.reject_preserved_object(&format!("{path}/{}", m.link.name)),
+            Some((name, _)) if path.is_empty() => self.reject_preserved_object(&name),
+            Some((name, _)) => self.reject_preserved_object(&format!("{path}/{name}")),
             None => Ok(()),
         }
     }
@@ -13115,14 +13227,14 @@ impl Hdf5Writer {
         members
     }
 
-    /// The link names of the live group at `path`, empty when there is none,
+    /// The links of the live group at `path`, empty when there is none,
     /// in the order native iteration walks them once this session closes,
     /// which `H5G_get_name_by_addr`'s visit takes (H5Gname.c:1115 at
     /// eeba6ab8): a compact group's link messages as close writes them
     /// (`H5G__link_sort_table` leaves them, H5Glink.c:472), a dense group's
     /// name index by hash then name (`H5G__dense_btree2_name_compare`), a
     /// symbol table's B-tree by name (`H5G__node_cmp3`).
-    fn native_listing(&self, path: &str) -> Vec<String> {
+    fn native_members(&self, path: &str) -> Vec<Member> {
         let path = path.trim_matches('/');
         let (scope, order) = if path.is_empty() {
             (LinkScope::Root, self.root_track_order.links)
@@ -13134,14 +13246,14 @@ impl Hdf5Writer {
         };
         let mut members = self.group_members(scope);
         if self.uses_symbol_table(scope) {
-            members.sort_by(|a, b| a.link.name.as_bytes().cmp(b.link.name.as_bytes()));
+            members.sort_by(|a, b| a.link.name.cmp(&b.link.name));
         } else if self.links_need_dense(scope, &self.group_links(scope, order)) {
             members.sort_by(|a, b| {
                 let (a, b) = (&a.link.name, &b.link.name);
-                (name_hash(a), a.as_bytes()).cmp(&(name_hash(b), b.as_bytes()))
+                (name_hash(a), a).cmp(&(name_hash(b), b))
             });
         }
-        members.into_iter().map(|m| m.link.name).collect()
+        members
     }
 
     /// The links close writes for `scope`, stamped with the creation order
@@ -13161,7 +13273,11 @@ impl Hdf5Writer {
                  }| {
                     if order.is_tracked() {
                         link.creation_order = orders.and_then(|o| o.of.get(&seq)).copied();
-                        debug_assert!(link.creation_order.is_some(), "{scope:?}: {}", link.name);
+                        debug_assert!(
+                            link.creation_order.is_some(),
+                            "{scope:?}: {}",
+                            link.name.escape_ascii()
+                        );
                     }
                     let encoded = match preserved {
                         None => link.encode(&self.ctx),
@@ -13361,7 +13477,7 @@ impl Hdf5Writer {
             if !self.links_need_dense(scope, &links) {
                 continue;
             }
-            let links: Vec<(LinkMessage, Vec<u8>)> =
+            let links: Vec<(StoredLink, Vec<u8>)> =
                 links.into_iter().map(|l| (l.link, l.encoded)).collect();
             let header = match scope {
                 LinkScope::Root => AttrScope::Root,
@@ -13535,12 +13651,12 @@ impl Hdf5Writer {
     /// target has no Symbol Table message to read.
     fn stab_link(
         &self,
-        link: &LinkMessage,
+        link: &StoredLink,
         groups: &HashMap<u64, LinkScope>,
         found: Option<&StabContents>,
     ) -> IoResult<StabLink> {
         let target = match &link.target {
-            LinkTarget::Hard { address } => {
+            Ok(LinkTarget::Hard { address }) => {
                 let cached = found
                     .and_then(|t| t.cache_of(&link.name, *address))
                     .unwrap_or_else(|| {
@@ -13553,8 +13669,11 @@ impl Hdf5Writer {
                     cached,
                 }
             }
-            LinkTarget::Soft { target } => StabTarget::Soft {
-                value: target.clone(),
+            Ok(LinkTarget::Soft { target }) => StabTarget::Soft {
+                value: target.clone().into_bytes(),
+            },
+            Err(value) => StabTarget::Soft {
+                value: value.clone(),
             },
             // Unreachable by construction: a group holding one of these is
             // not a symbol-table group at all
@@ -13562,12 +13681,12 @@ impl Hdf5Writer {
             // [`Hdf5Writer::uses_symbol_table`] asks), so this pass never
             // visits it. Reported rather than panicked so a future caller
             // that skips that gate learns which link it lost.
-            LinkTarget::External { .. } | LinkTarget::UserDefined { .. } => {
+            Ok(LinkTarget::External { .. } | LinkTarget::UserDefined { .. }) => {
                 return Err(crate::io::IoError::InvalidState(format!(
-                    "cannot store the link {:?} in a symbol table: it holds only \
+                    "cannot store the link '{}' in a symbol table: it holds only \
                      hard and soft links, and this group was not converted to link \
                      messages the way `H5G_obj_insert` converts it",
-                    link.name
+                    link.name.escape_ascii()
                 )))
             }
         };
@@ -21801,6 +21920,7 @@ impl Hdf5Writer {
             group_aliases: std::sync::Arc::new(group_aliases),
             links: std::sync::Arc::new(self.path_link_classes().into_iter().collect()),
             link_info_errors: self.link_info_errors(),
+            unnamed: self.unnamed_links(),
             dataset_aliases,
         });
         *self.live_links.lock() = Some((at, links.clone()));
@@ -21820,6 +21940,7 @@ impl Hdf5Writer {
             group_aliases: links.group_aliases.clone(),
             links: links.links.clone(),
             link_info_errors: links.link_info_errors.clone(),
+            unnamed: links.unnamed.clone(),
         }
     }
 
@@ -21963,8 +22084,8 @@ impl Hdf5Writer {
         }
         let preserved = self
             .preserved_link_at(&self.name_hits(&path), &path)
-            .and_then(|(_, l)| match (l.kind, l.link.target) {
-                (PreservedKind::NamedDatatype, LinkTarget::Hard { address }) => Some(address),
+            .and_then(|(_, l)| match (l.kind, l.link.hard()) {
+                (PreservedKind::NamedDatatype, Some(address)) => Some(address),
                 _ => None,
             });
         let Some(address) = preserved else {
@@ -22090,10 +22211,8 @@ impl Hdf5Writer {
             }
         }
         for (address, full) in
-            self.emitted_preserved_links(|l, full| match (l.kind, &l.link.target) {
-                (PreservedKind::NamedDatatype, LinkTarget::Hard { address }) => {
-                    Some((*address, full))
-                }
+            self.emitted_preserved_links(|l, full| match (l.kind, l.link.hard()) {
+                (PreservedKind::NamedDatatype, Some(address)) => Some((address, full?)),
                 _ => None,
             })
         {
@@ -23922,7 +24041,7 @@ mod tests {
         let stored = |w: &Hdf5Writer, scope: LinkScope| -> Vec<String> {
             w.group_members(scope)
                 .into_iter()
-                .map(|m| m.link.name)
+                .map(|m| String::from_utf8(m.link.name).unwrap())
                 .collect()
         };
         let path = temp_path("native_order_compact");

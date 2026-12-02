@@ -28,7 +28,7 @@ use crate::format::messages::fill_value::{
 };
 use crate::format::messages::filter::{self, FilterPipeline};
 use crate::format::messages::link::LinkTarget;
-use crate::format::messages::link::{decode_link, utf8_link, LinkMessage, NotUtf8};
+use crate::format::messages::link::{decode_link, soft_target, LinkMessage, NotUtf8, StoredLink};
 use crate::format::messages::link_info::LinkInfoMessage;
 use crate::format::messages::shared::MessageStorage;
 use crate::format::messages::superblock_ext::{
@@ -713,6 +713,21 @@ struct Unnamed {
     names: std::collections::BTreeMap<String, String>,
 }
 
+impl Unnamed {
+    /// Record that the group at `prefix` holds `link`, met after those
+    /// recorded before it.
+    fn record(groups: &mut std::collections::HashMap<String, Self>, prefix: &str, link: &NotUtf8) {
+        let why = link.why();
+        let group = groups.entry(prefix.to_string()).or_default();
+        if group.why.is_empty() {
+            group.why.clone_from(&why);
+        }
+        if let Some(name) = link.soft_named() {
+            group.names.insert(name.to_string(), why);
+        }
+    }
+}
+
 /// The error a traversal of the user-defined link `link` (no leading `/`) of
 /// class `link_type` fails with. No handler is registered for any class this
 /// crate holds as [`LinkClass::UserDefined`], so following one fails as
@@ -944,14 +959,7 @@ impl<'a> CatalogWalk<'a> {
     /// Record that the group at `prefix` holds `link`, which this crate
     /// cannot name; the walk goes on past it, as libhdf5's does.
     fn unnamed(&mut self, prefix: &str, link: &NotUtf8) {
-        let why = link.why();
-        let group = self.catalog.unnamed.entry(prefix.to_string()).or_default();
-        if group.why.is_empty() {
-            group.why.clone_from(&why);
-        }
-        if let NotUtf8::Value { name, .. } = link {
-            group.names.insert(name.clone(), why);
-        }
+        Unnamed::record(&mut self.catalog.unnamed, prefix, link);
     }
 
     /// Enumerate one group's children, choosing the storage from what this
@@ -986,11 +994,8 @@ impl<'a> CatalogWalk<'a> {
                             .into_iter()
                             .map(|(hash, link)| match link {
                                 Ok(link) => {
-                                    let name = match &link {
-                                        Ok(link) => link.name.clone().into_bytes(),
-                                        Err(link) => link.name().to_vec(),
-                                    };
-                                    links.push(link);
+                                    let name = link.name.clone();
+                                    links.push(link.utf8());
                                     (hash, Ok(name))
                                 }
                                 Err(e) => (hash, Err(e.to_string())),
@@ -1062,7 +1067,7 @@ impl<'a> CatalogWalk<'a> {
                 let mut unread = None;
                 for m in header.read_messages().filter(|m| m.msg_type == MSG_LINK) {
                     match decode_link(&m.data, self.ctx()) {
-                        Ok((link, _)) => links.push(link),
+                        Ok((link, _)) => links.push(link.utf8()),
                         Err(e) => {
                             unread = Some(Unread::All(e.to_string()));
                             break;
@@ -1206,12 +1211,10 @@ impl<'a> CatalogWalk<'a> {
                             None => Ok(LinkTarget::Hard {
                                 address: entry.obj_header_addr,
                             }),
-                            Some(value) => String::from_utf8(value.to_vec())
-                                .map(|target| LinkTarget::Soft { target })
-                                .map_err(std::string::FromUtf8Error::into_bytes),
+                            Some(value) => soft_target(value.to_vec()),
                         };
-                        match utf8_link(name.to_vec(), target) {
-                            Ok((name, target)) => {
+                        match StoredLink::entry(name.to_vec(), target).utf8() {
+                            Ok(LinkMessage { name, target, .. }) => {
                                 let full_name = join_path(prefix, &name);
                                 self.catalog
                                     .members
@@ -2590,6 +2593,9 @@ pub(crate) struct LiveFile {
     pub(crate) group_aliases: std::sync::Arc<std::collections::HashMap<String, String>>,
     pub(crate) links: std::sync::Arc<std::collections::BTreeMap<String, LinkClass>>,
     pub(crate) link_info_errors: std::collections::BTreeMap<String, &'static str>,
+    /// The links of the session's groups this crate cannot name, by group
+    /// path without a leading `/`, each group's in native order.
+    pub(crate) unnamed: Vec<(String, NotUtf8)>,
 }
 
 /// A live open on a dataset.
@@ -4687,6 +4693,10 @@ impl Hdf5Reader {
     /// A reader of a write session that holds no object yet; the session
     /// places each one as a read first needs it.
     pub(crate) fn live_view(handle: FileHandle, file: LiveFile) -> Self {
+        let mut unnamed = std::collections::HashMap::new();
+        for (group, link) in &file.unnamed {
+            Unnamed::record(&mut unnamed, group, link);
+        }
         Self {
             handle,
             meta: file.meta,
@@ -4706,7 +4716,7 @@ impl Hdf5Reader {
             group_aliases: file.group_aliases,
             links: file.links,
             unread: Default::default(),
-            unnamed: Default::default(),
+            unnamed,
             link_info_errors: file.link_info_errors,
             members: Default::default(),
             datatypes: Default::default(),
@@ -5905,10 +5915,12 @@ impl Hdf5Reader {
         Traversal::Path { path: name, via }
     }
 
-    /// Why a lookup of `path` (no leading `/`) fails at its first component
-    /// that is no link the walk catalogued: the group holding it is one whose
+    /// Why a lookup of `path` (no leading `/`) fails at a component that is
+    /// no link this view catalogued: the group holding it is one whose
     /// lookup of that name reaches storage that did not read, or it is a link
-    /// this crate cannot name.
+    /// this crate cannot name. A write session's view catalogues no hard
+    /// link of the groups the session models, so an uncatalogued component
+    /// is passed, not taken as the end of the path.
     fn unread_on(&self, path: &str) -> Option<crate::io::IoError> {
         if self.unread.is_empty() && self.unnamed.is_empty() || path.is_empty() {
             return None;
@@ -5923,11 +5935,12 @@ impl Hdf5Reader {
                         return Some(unread_error(group, &why));
                     }
                 }
-                let why = self.unnamed.get(parent)?.names.get(name)?;
-                return Some(crate::io::IoError::Unsupported(format!(
-                    "'{}' cannot be followed: {why}",
-                    absolute_path(prefix)
-                )));
+                if let Some(why) = self.unnamed.get(parent).and_then(|u| u.names.get(name)) {
+                    return Some(crate::io::IoError::Unsupported(format!(
+                        "'{}' cannot be followed: {why}",
+                        absolute_path(prefix)
+                    )));
+                }
             }
             parent = prefix;
         }

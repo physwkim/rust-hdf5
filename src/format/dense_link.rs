@@ -26,7 +26,7 @@ use crate::format::fractal_heap::{
     collect_readable_blocks, FractalHeapHeader, HeapFilters, HeapId, HeapParams,
 };
 use crate::format::fractal_heap_write::{build_heap, HeapBlock};
-use crate::format::messages::link::{decode_link, LinkMessage, NotUtf8};
+use crate::format::messages::link::{decode_link, LinkMessage, StoredLink};
 use crate::format::messages::link_info::LinkInfoMessage;
 use crate::format::{BlockReader, FormatContext, FormatError, FormatResult, UNDEF_ADDR};
 
@@ -73,8 +73,9 @@ impl From<DenseLinkRecords> for DenseLinks {
                 .records
                 .into_iter()
                 .map(|(hash, link)| {
-                    let link =
-                        link.and_then(|link| link.map_err(|e| FormatError::InvalidData(e.why())));
+                    let link = link.and_then(|link| {
+                        link.utf8().map_err(|e| FormatError::InvalidData(e.why()))
+                    });
                     (hash, link)
                 })
                 .collect(),
@@ -88,12 +89,18 @@ impl From<DenseLinkRecords> for DenseLinks {
 /// link whose name or soft value is not UTF-8 is a record that read.
 #[derive(Debug, Default)]
 pub(crate) struct DenseLinkRecords {
-    pub(crate) records: Vec<(u32, FormatResult<Result<LinkMessage, NotUtf8>>)>,
+    pub(crate) records: Vec<(u32, FormatResult<StoredLink>)>,
     pub(crate) index: Bt2Nodes,
     torn: bool,
 }
 
 impl DenseLinkRecords {
+    /// Every link, or the first part that did not read.
+    pub(crate) fn whole(self) -> FormatResult<Vec<StoredLink>> {
+        self.index.whole()?;
+        self.records.into_iter().map(|(_, link)| link).collect()
+    }
+
     /// See [`DenseLinks::checksum_mismatch`].
     pub(crate) fn checksum_mismatch(&self) -> bool {
         self.torn || self.index.checksum_mismatch()
@@ -222,14 +229,18 @@ pub fn build_dense_links(
     alloc: &mut dyn FnMut(u64) -> u64,
 ) -> FormatResult<DenseLinkStorage> {
     let count = links.len() as u64;
-    build_counted_dense_links(links, filters, ctx, order, count, alloc)
+    let links: Vec<(StoredLink, Vec<u8>)> = links
+        .iter()
+        .map(|(link, bytes)| (link.clone().into(), bytes.clone()))
+        .collect();
+    build_counted_dense_links(&links, filters, ctx, order, count, alloc)
 }
 
 /// [`build_dense_links`] for a group whose running counter is
 /// `max_creation_order`, which only equals the link count while no link has
 /// been deleted.
 pub(crate) fn build_counted_dense_links(
-    links: &[(LinkMessage, Vec<u8>)],
+    links: &[(StoredLink, Vec<u8>)],
     filters: Option<HeapFilters>,
     ctx: &FormatContext,
     order: CreationOrder,
@@ -237,7 +248,7 @@ pub(crate) fn build_counted_dense_links(
     alloc: &mut dyn FnMut(u64) -> u64,
 ) -> FormatResult<DenseLinkStorage> {
     let objects: Vec<Vec<u8>> = links.iter().map(|(_, b)| b.clone()).collect();
-    let links: Vec<&LinkMessage> = links.iter().map(|(l, _)| l).collect();
+    let links: Vec<&StoredLink> = links.iter().map(|(l, _)| l).collect();
     let heap = build_heap(&HeapParams::group_links(), filters, ctx, &objects, alloc)?;
 
     // `H5G__dense_btree2_name_compare` orders on the hash and breaks ties by
