@@ -97,6 +97,17 @@ pub(crate) fn vax_bits(e: &[u8]) -> u64 {
     u64::from_le_bytes(le)
 }
 
+/// The stored VAX element of `e.len()` bytes whose value is `bits`, taken
+/// little-endian: the inverse of [`vax_bits`], as libhdf5 1.14.6 lays out a
+/// converted value (H5Tconv_float.c:580-594 at hdf5_1.14.6).
+pub(crate) fn store_vax(bits: u64, e: &mut [u8]) {
+    let le = bits.to_le_bytes();
+    let words = le[..e.len()].as_chunks::<2>().0.iter().rev();
+    for (to, from) in e.as_chunks_mut::<2>().0.iter_mut().zip(words) {
+        *to = *from;
+    }
+}
+
 fn mask(len: u32) -> u64 {
     if len >= 64 {
         u64::MAX
@@ -271,6 +282,17 @@ mod tests {
 
     #[test]
     fn vax_words_reverse() {
+        for (bits, e) in [
+            (0x4080_0000, &[0x80, 0x40, 0, 0][..]),
+            (
+                0x4010_0000_0000_0201,
+                &[0x10, 0x40, 0, 0, 0, 0, 0x01, 0x02][..],
+            ),
+        ] {
+            let mut stored = vec![0; e.len()];
+            store_vax(bits, &mut stored);
+            assert_eq!(stored, e);
+        }
         assert_eq!(vax_bits(&[0x80, 0x40, 0, 0]), 0x4080_0000);
         assert_eq!(vax_bits(&[0, 0, 0x80, 0x40]), 0x4080);
         assert_eq!(

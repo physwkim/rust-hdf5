@@ -5,13 +5,17 @@
 //! reorders bytes, is refused. Opened for writing, the file keeps them. A
 //! VAX dataset this crate creates is one libhdf5 1.14.6 and 2.0 read; no
 //! integer is VAX, and nbit, scaleoffset and szip refuse a VAX float as
-//! both refuse it (fixtures/gen_vax_float.py checks they do).
+//! both refuse it (fixtures/gen_vax_float.py checks they do). A typed write
+//! of `f32` or `f64` stores the words libhdf5 1.14.6 converts it to; 2.0
+//! reorders only half of each (fixtures/gen_vax_float_write.py).
 
 use std::path::{Path, PathBuf};
 
 use rust_hdf5::format::messages::datatype::DatatypeMessage;
 use rust_hdf5::format::messages::filter::{Filter, FILTER_SZIP, FLAG_OPTIONAL};
 use rust_hdf5::{ByteOrder, FilterPipeline, H5File, LibverBound, ScaleType};
+
+const WRITE_FIXTURE: &str = "tests/fixtures/vax_float_write.h5";
 
 const PYTHONS: [&str; 2] = [
     "/home/stevek/micromamba/envs/tomo/bin/python",
@@ -247,6 +251,113 @@ fn no_integer_is_vax_and_filters_naming_an_order_refuse_vax() {
             .unwrap()
             .to_string();
         assert!(err.contains(why), "{err}");
+    }
+    drop(f);
+    std::fs::remove_file(&path).unwrap();
+}
+
+/// Each element's `f32` or `f64` converts to the words 1.14.6 stores, through
+/// every typed write path and the builder's fill value, and libhdf5 1.14.6
+/// and 2.0 read them as they read those words.
+#[test]
+fn typed_writes_store_the_words_libhdf5_1_14_6_converts_to() {
+    let fx = H5File::open(Path::new(env!("CARGO_MANIFEST_DIR")).join(WRITE_FIXTURE)).unwrap();
+    let in4 = fx.dataset("in4").unwrap().read_raw::<f32>().unwrap();
+    let in8 = fx.dataset("in8").unwrap().read_raw::<f64>().unwrap();
+    let path = scratch("write");
+    let f = H5File::create(&path).unwrap();
+    let n4 = in4.len() as u64;
+    let n8 = in8.len() as u64;
+    f.new_dataset::<f32>()
+        .datatype(vax(4))
+        .shape([n4])
+        .create("conv4")
+        .unwrap()
+        .write_raw(&in4)
+        .unwrap();
+    let d8 = f
+        .new_dataset::<f64>()
+        .datatype(vax(8))
+        .shape([n8])
+        .create("conv8")
+        .unwrap();
+    d8.write_slice(&[0], &[5], &in8[..5]).unwrap();
+    d8.write_slice(&[5], &[n8 - 5], &in8[5..]).unwrap();
+    let app = f
+        .new_dataset::<f32>()
+        .datatype(vax(4))
+        .shape([0])
+        .chunk(&[1])
+        .max_shape(&[None])
+        .create("app4")
+        .unwrap();
+    app.append(&in4[..3]).unwrap();
+    app.append(&in4[3..]).unwrap();
+    f.new_dataset::<f32>()
+        .datatype(vax(4))
+        .shape([4])
+        .fill_value(1.5)
+        .create("fill4")
+        .unwrap();
+    f.new_dataset::<f64>()
+        .datatype(vax(8))
+        .shape([4])
+        .fill_value(1.5)
+        .create("fill8")
+        .unwrap();
+    let mut vax2 = vax(4);
+    if let DatatypeMessage::FloatingPoint {
+        size,
+        sign_location,
+        bit_precision,
+        exponent_location,
+        exponent_size,
+        mantissa_size,
+        exponent_bias,
+        ..
+    } = &mut vax2
+    {
+        (*size, *sign_location, *bit_precision) = (2, 15, 16);
+        (*exponent_location, *exponent_size, *mantissa_size) = (10, 5, 10);
+        *exponent_bias = 17;
+    }
+    let d2 = f
+        .new_dataset::<u16>()
+        .datatype(vax2)
+        .shape([1])
+        .create("vax2")
+        .unwrap();
+    assert!(d2.write_raw(&[1u16]).is_err());
+    f.close().unwrap();
+
+    let f = H5File::open(&path).unwrap();
+    for (name, like) in [
+        ("conv4", "conv4"),
+        ("conv8", "conv8"),
+        ("app4", "conv4"),
+        ("fill4", "fill4"),
+        ("fill8", "fill8"),
+    ] {
+        let got = f.dataset(name).unwrap().read_raw_bytes().unwrap();
+        let want = fx.dataset(like).unwrap().read_raw_bytes().unwrap();
+        assert_eq!(got, want, "{name}");
+    }
+    for py in PYTHONS {
+        if !Path::new(py).exists() {
+            eprintln!("skipping {py}: not present");
+            continue;
+        }
+        let out = std::process::Command::new(py)
+            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures"))
+            .args(["-I", "gen_vax_float_write.py", "check"])
+            .arg(&path)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{py}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
     }
     drop(f);
     std::fs::remove_file(&path).unwrap();

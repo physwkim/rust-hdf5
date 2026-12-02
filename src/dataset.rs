@@ -1490,7 +1490,7 @@ enum ByteOrderAction {
     /// The whole element is one scalar in the foreign order: reverse it.
     SwapElements,
     /// The whole element is a VAX float, whose value no reordering of its
-    /// bytes gives.
+    /// bytes gives: a read refuses it, a write converts to it.
     Vax,
     /// A composite storing something in this order, the foreign one or VAX.
     Refuse(ByteOrder),
@@ -1625,6 +1625,10 @@ pub(crate) fn vlen_sequence_images<'a, T: H5Type>(
 /// Borrows when the declared order is the host's, which is every write that
 /// does not set a [`datatype`](DatasetBuilder::datatype) override.
 ///
+/// A VAX float has no host image, so each element's is taken as the IEEE
+/// float of its width, an `f32` or an `f64`, and converted to the words
+/// libhdf5 1.14.6 stores for it (H5Tconv_float.c:580-594 at hdf5_1.14.6).
+///
 /// `width` is the element size, already checked equal to `T::element_size()`.
 pub(crate) fn to_stored_byte_order<'a>(
     bytes: &'a [u8],
@@ -1640,10 +1644,35 @@ pub(crate) fn to_stored_byte_order<'a>(
             }
             Ok(std::borrow::Cow::Owned(owned))
         }
-        ByteOrderAction::Vax => Err(Hdf5Error::TypeMismatch(format!(
-            "dataset datatype {datatype} stores VAX floats, which a typed write does not \
-             convert to; write_raw_bytes() takes the stored words"
-        ))),
+        ByteOrderAction::Vax => {
+            use crate::format::float_conv::{self, FloatFields};
+            let source = match width {
+                4 => FloatFields::BINARY32,
+                8 => FloatFields::BINARY64,
+                _ => {
+                    return Err(Hdf5Error::TypeMismatch(format!(
+                        "dataset datatype {datatype} stores VAX floats of {width} bytes, \
+                         which no f32 or f64 converts to; write_raw_bytes() takes the \
+                         stored words"
+                    )))
+                }
+            };
+            let target = FloatFields::of(datatype).ok_or_else(|| {
+                Hdf5Error::TypeMismatch(format!("dataset datatype {datatype} is not a float"))
+            })?;
+            let mut owned = vec![0; bytes.len()];
+            for (e, host) in owned.chunks_exact_mut(width).zip(bytes.chunks_exact(width)) {
+                let mut image = [0; 8];
+                image[..width].copy_from_slice(host);
+                let bits = if width == 4 {
+                    u64::from(u32::from_ne_bytes([image[0], image[1], image[2], image[3]]))
+                } else {
+                    u64::from_ne_bytes(image)
+                };
+                float_conv::store_vax(float_conv::convert(bits, &source, &target), e);
+            }
+            Ok(std::borrow::Cow::Owned(owned))
+        }
         ByteOrderAction::Refuse(order) => Err(Hdf5Error::TypeMismatch(format!(
             "dataset datatype {datatype} stores {order:?} values, which a typed write cannot \
              lay out element by element; write_raw_bytes() takes the image the caller \
