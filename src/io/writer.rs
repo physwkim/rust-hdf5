@@ -11675,8 +11675,21 @@ impl Hdf5Writer {
         let index = self
             .dataset_at(&path)
             .ok_or_else(|| self.absent(&path, || name.to_string()))?;
+        self.record_groups_on(&path);
         self.record_dataset_open(index);
         Ok(index)
+    }
+
+    /// Count as loaded the header of each group the lookup of the tree path
+    /// `path` passes through, as `H5G__traverse_real` loads each to look
+    /// the next name up in it.
+    pub(crate) fn record_groups_on(&self, path: &str) {
+        for (end, _) in path.match_indices('/') {
+            if let Some(gi) = self.live_group_named(&path[..end]) {
+                let addr = self.grp(gi).lock().obj_header_addr;
+                self.record_loaded_header(addr);
+            }
+        }
     }
 
     /// Count the header at `addr` as one this session loaded, which close
@@ -11760,7 +11773,11 @@ impl Hdf5Writer {
         let gi = self
             .live_group_named(&resolved)
             .ok_or_else(|| self.absent(&resolved, || path.to_string()))?;
-        Ok(self.grp(gi).lock().name.clone())
+        self.record_groups_on(&resolved);
+        let g = self.grp(gi);
+        let g = g.lock();
+        self.record_loaded_header(g.obj_header_addr);
+        Ok(g.name.clone())
     }
 
     /// The error for a caller path no live object answers: the
@@ -11828,6 +11845,9 @@ impl Hdf5Writer {
     /// their bytes, which libhdf5 writes back at close when loading them for
     /// writing changed them (H5Ocache.c:1541-1549 at eeba6ab8).
     pub(crate) fn open_kept(&self, path: &str) -> IoResult<()> {
+        if let Reach::Here(tree) = self.traverse(path) {
+            self.record_groups_on(&tree);
+        }
         let headers = self.read_kept(path, |reader, name| {
             Ok::<_, crate::io::IoError>(reader.headers_on(name))
         })?;

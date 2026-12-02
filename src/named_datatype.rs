@@ -49,6 +49,8 @@ impl H5NamedDatatype {
                 let path = writer.resolve_path(&path)?;
                 if writer.is_kept(&path) {
                     writer.open_kept(&path)?;
+                } else {
+                    writer.record_groups_on(&path);
                 }
                 path
             }
