@@ -228,6 +228,22 @@ pub trait BlockReader {
     /// actually needs, so a short read surfaces as `BufferTooShort` rather
     /// than a misparse.
     fn read_block(&mut self, offset: u64, len: usize) -> FormatResult<Vec<u8>>;
+
+    /// Load the metadata object at `offset` whose size is known only once
+    /// some of it is read: up to `initial` bytes, then as many as
+    /// `final_len` says, from those, that it spans.
+    fn load_block(
+        &mut self,
+        offset: u64,
+        initial: usize,
+        final_len: &dyn Fn(&[u8]) -> usize,
+    ) -> FormatResult<Vec<u8>> {
+        let image = self.read_block(offset, initial)?;
+        match final_len(&image) {
+            n if n > image.len() => self.read_block(offset, n),
+            _ => Ok(image),
+        }
+    }
 }
 
 /// Encode/decode error

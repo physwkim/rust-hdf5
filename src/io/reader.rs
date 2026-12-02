@@ -14,9 +14,9 @@ use crate::format::btree_v1::{check_child_level, BTreeV1Config, BTreeV1Node};
 use crate::format::bytes::read_le_uint as read_uint;
 use crate::format::creation_order::CreationOrder;
 use crate::format::global_heap::{
-    decode_vlen_reference, vlen_reference_size, GlobalHeapCollection,
+    decode_vlen_reference, vlen_reference_size, GlobalHeapCollection, GCOL_MIN_SIZE,
 };
-use crate::format::local_heap::{local_heap_get_string, LocalHeapHeader};
+use crate::format::local_heap::local_heap_get_string;
 use crate::format::messages::attr_info::AttributeInfoMessage;
 use crate::format::messages::attribute::{AttributeEntry, AttributeMessage};
 use crate::format::messages::data_layout::DataLayoutMessage;
@@ -439,16 +439,20 @@ impl ReadIntent {
     /// a file shorter than it is refused (`H5F__super_read`,
     /// H5Fsuper.c:560-577), and so is every later read past it (`H5FD_read`,
     /// H5FDint.c:245). A SWMR reader, whose writer may not have flushed that
-    /// far yet, skips the second, and the first too for a version 3
-    /// superblock.
+    /// far yet, holds only its speculative loads to it, and skips the first
+    /// for a version 3 superblock.
     fn bind(self, handle: &mut FileHandle, version: u8, eoa: u64) -> IoResult<()> {
         match self {
             ReadIntent::Read => {
                 handle.check_not_truncated(eoa)?;
-                handle.set_eoa(eoa);
+                handle.hold_reads(eoa);
             }
-            ReadIntent::SwmrRead if version < 3 => handle.check_not_truncated(eoa)?,
-            ReadIntent::SwmrRead => {}
+            ReadIntent::SwmrRead => {
+                if version < 3 {
+                    handle.check_not_truncated(eoa)?;
+                }
+                handle.hold_loads(eoa);
+            }
         }
         Ok(())
     }
@@ -712,12 +716,8 @@ impl<'a> CatalogWalk<'a> {
         let sa = self.ctx().sizeof_addr as usize;
         let ss = self.ctx().sizeof_size as usize;
 
-        // Read the local heap header + data for this group.
-        let heap_hdr_buf = self.handle.read_at_most(heap_addr, 64)?;
-        let heap_hdr = LocalHeapHeader::decode(&heap_hdr_buf, sa, ss)?;
-        let heap_data = self
-            .handle
-            .read_at(heap_hdr.data_addr, heap_hdr.data_size as usize)?;
+        let (_, heap_data) =
+            crate::io::symbol_table_io::load_local_heap(self.handle, self.ctx(), heap_addr)?;
 
         // Collect all SNOD addresses by walking the B-tree.
         let snod_addrs = Hdf5Reader::collect_snod_addresses(
@@ -3019,32 +3019,33 @@ fn read_placements(
 /// crate's writers put a whole write call's strings into one collection,
 /// which a cap would turn into silent data loss.
 ///
-/// A free function (not a method) so both [`Hdf5Reader::read_heap_collection`]
-/// and the static dataset-open path (which only has a `&FileHandle`, not a
-/// full `Hdf5Reader`) share the one implementation.
-fn read_heap_collection_from(
+/// Returns the collection and its declared size. Loaded as libhdf5 loads
+/// one (`H5HG__cache_heap_get_final_load_size`): `H5HG_MINSIZE` bytes, then
+/// the rest of its declared size.
+pub(crate) fn read_heap_collection_from(
     handle: &FileHandle,
     ctx: &FormatContext,
     addr: u64,
-) -> IoResult<GlobalHeapCollection> {
+) -> IoResult<(GlobalHeapCollection, usize)> {
     let ss = ctx.sizeof_size as usize;
     let header_len = 4 + 1 + 3 + ss;
-    let header_buf = handle.read_at_most(addr, header_len)?;
-    if header_buf.len() < header_len || header_buf[0..4] != *b"GCOL" {
+    let image = handle.load_speculative(addr, GCOL_MIN_SIZE, |b| {
+        GlobalHeapCollection::decode_size(b, ctx).unwrap_or(b.len())
+    })?;
+    if image.len() < header_len || image[0..4] != *b"GCOL" {
         return Err(crate::io::IoError::InvalidState(format!(
             "bad global heap collection signature at address {addr:#x}"
         )));
     }
-    let declared = read_uint(&header_buf[8..], ss) as usize;
-    if declared < 4096 {
+    let declared = read_uint(&image[8..], ss) as usize;
+    if declared < GCOL_MIN_SIZE {
         return Err(crate::io::IoError::InvalidState(format!(
             "global heap collection at address {addr:#x} declares size {declared}, \
              below the 4096-byte minimum"
         )));
     }
-    let heap_buf = handle.read_at(addr, declared)?;
-    let (coll, _) = GlobalHeapCollection::decode(&heap_buf, ctx)?;
-    Ok(coll)
+    let (coll, _) = GlobalHeapCollection::decode(&image[..declared], ctx)?;
+    Ok((coll, declared))
 }
 
 /// One chunk's on-disk read request, built by a read path before any I/O.
@@ -4747,7 +4748,7 @@ impl Hdf5Reader {
         // retried, and takes the dataset's context only once it is final.
         handle
             .load_metadata(|| {
-                let coll = read_heap_collection_from(handle, ctx, heap_address)?;
+                let (coll, _) = read_heap_collection_from(handle, ctx, heap_address)?;
                 let obj = coll.get_object(idx).ok_or_else(|| {
                     crate::io::IoError::InvalidState(format!(
                         "dataset {name:?} virtual mapping list object {idx} not found in the \
@@ -4776,11 +4777,8 @@ impl Hdf5Reader {
         ctx: &FormatContext,
         efl: &ExternalFileListMessage,
     ) -> IoResult<Vec<ExternalFileSegment>> {
-        let sa = ctx.sizeof_addr as usize;
-        let ss = ctx.sizeof_size as usize;
-        let heap_hdr_buf = handle.read_at_most(efl.heap_addr, 64)?;
-        let heap_hdr = LocalHeapHeader::decode(&heap_hdr_buf, sa, ss)?;
-        let heap_data = handle.read_at(heap_hdr.data_addr, heap_hdr.data_size as usize)?;
+        let (_, heap_data) =
+            crate::io::symbol_table_io::load_local_heap(handle, ctx, efl.heap_addr)?;
 
         efl.slots
             .iter()
@@ -5739,7 +5737,7 @@ impl Hdf5Reader {
     /// has none, and this crate's writers put a whole write call's strings
     /// into one collection, which a cap would turn into silent data loss.
     fn read_heap_collection(&self, addr: u64) -> IoResult<GlobalHeapCollection> {
-        read_heap_collection_from(&self.handle, &self.meta.ctx, addr)
+        Ok(read_heap_collection_from(&self.handle, &self.meta.ctx, addr)?.0)
     }
 
     /// `message`, read from an object of `owner`'s file, which this reader
@@ -8048,13 +8046,27 @@ impl BlockReader for HandleBlockReader<'_> {
         // `read_at_most`, not `read_at`: a metadata block allocated at the end
         // of the file can be shorter on disk than its nominal size, and every
         // decoder re-checks the length it needs.
-        self.handle.read_at_most(offset, len).map_err(|e| {
-            crate::format::FormatError::InvalidData(format!(
-                "metadata block read failed at {:#x}: {}",
-                offset, e
-            ))
-        })
+        self.handle
+            .read_at_most(offset, len)
+            .map_err(|e| metadata_block_read_failed(offset, e))
     }
+
+    fn load_block(
+        &mut self,
+        offset: u64,
+        initial: usize,
+        final_len: &dyn Fn(&[u8]) -> usize,
+    ) -> crate::format::FormatResult<Vec<u8>> {
+        self.handle
+            .load_speculative(offset, initial, final_len)
+            .map_err(|e| metadata_block_read_failed(offset, e))
+    }
+}
+
+fn metadata_block_read_failed(offset: u64, e: std::io::Error) -> crate::format::FormatError {
+    crate::format::FormatError::InvalidData(format!(
+        "metadata block read failed at {offset:#x}: {e}"
+    ))
 }
 
 #[cfg(test)]
@@ -9250,6 +9262,7 @@ mod tests {
 #[cfg(test)]
 mod h5py_debug_tests {
     use super::*;
+    use crate::format::local_heap::LocalHeapHeader;
 
     #[test]
     fn debug_read_h5py() {

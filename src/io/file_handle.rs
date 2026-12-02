@@ -124,12 +124,7 @@ pub struct FileHandle {
     /// it, which is what `H5FD_set_base_addr` does for the C library's
     /// drivers — no caller can forget to add it.
     base: u64,
-    /// The end of the file's allocated space (absolute), for a handle that
-    /// has one. Read the way libhdf5's sec2 driver reads under its EOA: past
-    /// it every read fails (`H5FD_read`, H5FDint.c:245-260), and short of it
-    /// a read past the file's last byte gets zeros (`H5FD__sec2_read`,
-    /// H5FDsec2.c:668). Without one, reads stop at the file's last byte.
-    eoa: Option<u64>,
+    alloc: Allocation,
     /// How many times [`load_metadata`](Self::load_metadata) runs a load
     /// whose checksum fails before giving up: libhdf5's
     /// `H5Pset_metadata_read_attempts`, 1 unless the file is read under SWMR.
@@ -385,6 +380,36 @@ impl ReadSource {
             return Ok(());
         }
         pread_exact(file, at, buf)
+    }
+}
+
+/// Which reads the end of the file's allocated space (absolute) holds.
+#[derive(Clone, Copy, Debug)]
+enum Allocation {
+    /// None is known: reads stop at the file's last byte.
+    Unbound,
+    /// Every read: past it a read fails (`H5FD_read`, H5FDint.c:245-260),
+    /// and short of it a read past the file's last byte gets zeros
+    /// (`H5FD__sec2_read`, H5FDsec2.c:668).
+    Reads(u64),
+    /// Only a speculative metadata load (`H5C__verify_len_eoa`): a SWMR
+    /// reader's driver holds no read to it (H5FDint.c:245).
+    Loads(u64),
+}
+
+impl Allocation {
+    fn reads(self) -> Option<u64> {
+        match self {
+            Allocation::Reads(eoa) => Some(eoa),
+            Allocation::Unbound | Allocation::Loads(_) => None,
+        }
+    }
+
+    fn loads(self) -> Option<u64> {
+        match self {
+            Allocation::Reads(eoa) | Allocation::Loads(eoa) => Some(eoa),
+            Allocation::Unbound => None,
+        }
     }
 }
 
@@ -648,7 +673,7 @@ impl FileHandle {
             lock_policy,
             lock_held,
             base: 0,
-            eoa: None,
+            alloc: Allocation::Unbound,
             read_attempts: NonZeroU32::MIN.get().into(),
             #[cfg(test)]
             writes: std::sync::atomic::AtomicU64::new(0),
@@ -667,7 +692,7 @@ impl FileHandle {
     pub(crate) fn read_only_view(&self, eoa: u64) -> std::io::Result<Self> {
         self.flush()?;
         let mut view = Self::new(Arc::clone(&self.file), false, self.lock_policy, false);
-        view.eoa = Some(self.abs(eoa)?);
+        view.alloc = Allocation::Reads(self.abs(eoa)?);
         view.base = self.base;
         view.set_metadata_read_attempts(self.metadata_read_attempts());
         Ok(view)
@@ -1011,7 +1036,7 @@ impl FileHandle {
         // end of allocation, or of the file, before allocating, so a corrupt
         // size field cannot drive an unbounded allocation.
         let start = self.abs(offset)?;
-        match self.eoa {
+        match self.alloc.reads() {
             Some(eoa) => within_eoa(start, len as u64, eoa)?,
             None => {
                 let file_len = self.source.len(&self.file)?;
@@ -1024,7 +1049,7 @@ impl FileHandle {
             }
         }
         self.source
-            .read_vec(&self.file, start, len, self.eoa.is_some())
+            .read_vec(&self.file, start, len, self.alloc.reads().is_some())
     }
 
     /// Read exactly `buf.len()` bytes at `offset` directly into `buf`.
@@ -1053,24 +1078,57 @@ impl FileHandle {
     ) -> std::io::Result<()> {
         self.flush()?;
         let at = self.abs(offset)?;
-        if let Some(eoa) = self.eoa {
+        let eoa = self.alloc.reads();
+        if let Some(eoa) = eoa {
             within_eoa(at, buf.len() as u64, eoa)?;
         }
         self.source
-            .read_exact_into(&self.file, at, buf, dst, self.eoa.is_some())
+            .read_exact_into(&self.file, at, buf, dst, eoa.is_some())
     }
 
     /// Read up to `max_len` bytes starting at the given byte offset, as
-    /// many as the end of allocation, or of the file, leaves.
+    /// many as the end of allocation, or of the file, leaves. One that
+    /// starts at or past the end of allocation fails as [`read_at`] does.
     ///
-    /// libhdf5's speculative load (`H5C__verify_len_eoa`, H5Centry.c:970-983):
-    /// cut short at the end of allocation, and refused when it starts at or
-    /// past it, where nothing would be left to read.
+    /// [`read_at`]: Self::read_at
     pub fn read_at_most(&self, offset: u64, max_len: usize) -> std::io::Result<Vec<u8>> {
         self.flush()?;
         let start = self.abs(offset)?;
-        let end = match self.eoa {
-            Some(eoa) if max_len > 0 && start >= eoa => {
+        let eoa = self.alloc.reads();
+        let end = match eoa {
+            Some(eoa) => {
+                if start >= eoa {
+                    within_eoa(start, max_len as u64, eoa)?;
+                }
+                eoa
+            }
+            None => self.source.len(&self.file)?,
+        };
+        let max_len = (max_len as u64).min(end.saturating_sub(start)) as usize;
+        self.source
+            .read_vec_upto(&self.file, start, max_len, eoa.is_some())
+    }
+
+    /// Load the metadata object at `offset` as libhdf5 loads one it cannot
+    /// size before reading it (`H5C__load_entry`, H5Centry.c:1132-1180):
+    /// up to `initial` bytes, then as many as `final_len` reads from those
+    /// say it spans. The image returned holds at least that many.
+    ///
+    /// Held to the end of allocation (`H5C__verify_len_eoa`,
+    /// H5Centry.c:949-988), under SWMR read as well: the first read is cut
+    /// short there and refused when nothing is left of it, and an object
+    /// that runs past it is refused.
+    pub(crate) fn load_speculative(
+        &self,
+        offset: u64,
+        initial: usize,
+        final_len: impl FnOnce(&[u8]) -> usize,
+    ) -> std::io::Result<Vec<u8>> {
+        self.flush()?;
+        let start = self.abs(offset)?;
+        let eoa = self.alloc.loads();
+        let end = match eoa {
+            Some(eoa) if start >= eoa => {
                 let what = if start > eoa {
                     "address of object past end of allocation"
                 } else {
@@ -1084,16 +1142,33 @@ impl FileHandle {
             Some(eoa) => eoa,
             None => self.source.len(&self.file)?,
         };
-        let max_len = (max_len as u64).min(end.saturating_sub(start)) as usize;
-        self.source
-            .read_vec_upto(&self.file, start, max_len, self.eoa.is_some())
+        let len = (initial as u64).min(end.saturating_sub(start)) as usize;
+        let mut image =
+            self.source
+                .read_vec_upto(&self.file, start, len, self.alloc.reads().is_some())?;
+        let actual = final_len(&image);
+        if actual > image.len() {
+            if let Some(eoa) = eoa {
+                if start.checked_add(actual as u64).is_none_or(|e| e > eoa) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!(
+                            "actual len exceeds EOA, addr = {start}, len = {actual}, eoa = {eoa}"
+                        ),
+                    ));
+                }
+            }
+            let rest = self.read_at(offset + image.len() as u64, actual - image.len())?;
+            image.extend_from_slice(&rest);
+        }
+        Ok(image)
     }
 
     /// Refuse a read of `len` bytes at address `offset` that runs past this
     /// handle's end of allocation, as every read through it is refused.
     #[cfg(feature = "mmap")]
     pub(crate) fn check_within_eoa(&self, offset: u64, len: u64) -> std::io::Result<()> {
-        match self.eoa {
+        match self.alloc.reads() {
             Some(eoa) => within_eoa(self.abs(offset)?, len, eoa),
             None => Ok(()),
         }
@@ -1101,8 +1176,14 @@ impl FileHandle {
 
     /// From here on, refuse reads past `eoa` (absolute) and read zeros
     /// between the file's last byte and it.
-    pub(crate) fn set_eoa(&mut self, eoa: u64) {
-        self.eoa = Some(eoa);
+    pub(crate) fn hold_reads(&mut self, eoa: u64) {
+        self.alloc = Allocation::Reads(eoa);
+    }
+
+    /// From here on, refuse speculative loads past `eoa` (absolute), as a
+    /// SWMR reader does, and no other read.
+    pub(crate) fn hold_loads(&mut self, eoa: u64) {
+        self.alloc = Allocation::Loads(eoa);
     }
 
     /// The end of allocation a superblock found at this handle's base
@@ -1227,7 +1308,10 @@ impl FileHandle {
     /// the bytes between as zeros, so for it the file runs that far.
     pub fn file_size(&self) -> std::io::Result<u64> {
         self.flush()?;
-        let len = self.source.len(&self.file)?.max(self.eoa.unwrap_or(0));
+        let len = self
+            .source
+            .len(&self.file)?
+            .max(self.alloc.reads().unwrap_or(0));
         Ok(len.saturating_sub(self.base))
     }
 
@@ -1902,11 +1986,67 @@ mod read_source_tests {
         assert!(view.read_at(8, 0).unwrap().is_empty());
         assert_eq!(
             view.read_at_most(8, 64).unwrap_err().to_string(),
+            "addr overflow, addr = 8, size = 64, eoa = 8"
+        );
+        assert_eq!(
+            view.load_speculative(2, 64, |_| 6).unwrap(),
+            [3, 4, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            view.load_speculative(2, 2, |_| 6).unwrap(),
+            [3, 4, 0, 0, 0, 0]
+        );
+        assert_eq!(
+            view.load_speculative(2, 2, |_| 7).unwrap_err().to_string(),
+            "actual len exceeds EOA, addr = 2, len = 7, eoa = 8"
+        );
+        assert_eq!(
+            view.load_speculative(8, 64, |b| b.len())
+                .unwrap_err()
+                .to_string(),
             "len not positive after adjustment for EOA, addr = 8, eoa = 8"
         );
         assert_eq!(
-            view.read_at_most(9, 64).unwrap_err().to_string(),
+            view.load_speculative(9, 64, |b| b.len())
+                .unwrap_err()
+                .to_string(),
             "address of object past end of allocation, addr = 9, eoa = 8"
+        );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_swmr_reader_holds_only_speculative_loads_to_its_end() {
+        let d = dir("loads_eoa");
+        let path = d.join("f.bin");
+        std::fs::write(&path, [1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+        let mut handle = FileHandle::open_read(&path).unwrap();
+        handle.hold_loads(4);
+        assert_eq!(handle.read_at(2, 6).unwrap(), [3, 4, 5, 6, 7, 8]);
+        assert_eq!(handle.read_at_most(4, 64).unwrap(), [5, 6, 7, 8]);
+        assert_eq!(handle.load_speculative(0, 64, |_| 4).unwrap(), [1, 2, 3, 4]);
+        assert_eq!(
+            handle
+                .load_speculative(0, 64, |_| 5)
+                .unwrap_err()
+                .to_string(),
+            "actual len exceeds EOA, addr = 0, len = 5, eoa = 4"
+        );
+        assert_eq!(
+            handle
+                .load_speculative(4, 64, |b| b.len())
+                .unwrap_err()
+                .to_string(),
+            "len not positive after adjustment for EOA, addr = 4, eoa = 4"
+        );
+        handle.hold_loads(16);
+        assert_eq!(
+            handle.load_speculative(4, 64, |b| b.len()).unwrap(),
+            [5, 6, 7, 8]
+        );
+        assert_eq!(
+            handle.load_speculative(4, 2, |_| 6).unwrap_err().kind(),
+            std::io::ErrorKind::UnexpectedEof
         );
         let _ = std::fs::remove_dir_all(&d);
     }

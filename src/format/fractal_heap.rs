@@ -225,18 +225,15 @@ impl FractalHeapHeader {
         reader: &mut R,
     ) -> FormatResult<Self> {
         let base = Self::base_size(ctx);
-        let buf = reader.read_block(addr, base)?;
-        need(&buf, 0, base)?;
-        match u16::from_le_bytes([buf[7], buf[8]]) {
-            0 => Self::decode(&buf, ctx),
-            filter_len => Self::decode(
-                &reader.read_block(
-                    addr,
-                    base + ctx.sizeof_size as usize + 4 + filter_len as usize,
-                )?,
-                ctx,
-            ),
-        }
+        let filters = ctx.sizeof_size as usize + 4;
+        let buf = reader.load_block(addr, base, &|b| match b.get(7..9) {
+            Some(&[lo, hi]) => match u16::from_le_bytes([lo, hi]) {
+                0 => base,
+                filter_len => base + filters + filter_len as usize,
+            },
+            _ => b.len(),
+        })?;
+        Self::decode(&buf, ctx)
     }
 
     /// An empty heap with the given creation parameters.

@@ -101,6 +101,40 @@ pub(crate) struct StabContents {
     pub extents: StabExtents,
 }
 
+/// The local heap at `addr` and its data block, loaded as libhdf5 loads
+/// one: up to `H5HL_SPEC_READ_SIZE` bytes, then its prefix and, when the
+/// data block follows the prefix, the block as part of the same load
+/// (`H5HL__cache_prefix_get_final_load_size`, H5HLcache.c:354-385).
+pub(crate) fn load_local_heap(
+    handle: &FileHandle,
+    ctx: &FormatContext,
+    addr: u64,
+) -> IoResult<(LocalHeapHeader, Vec<u8>)> {
+    const H5HL_SPEC_READ_SIZE: usize = 512;
+    let sa = ctx.sizeof_addr as usize;
+    let ss = ctx.sizeof_size as usize;
+    let prefix = local_heap_header_size(sa, ss);
+    let joined = |h: &LocalHeapHeader| {
+        (h.data_size > 0 && addr.checked_add(prefix as u64) == Some(h.data_addr))
+            .then(|| usize::try_from(h.data_size).map_or(usize::MAX, |n| prefix.saturating_add(n)))
+    };
+    let image =
+        handle.load_speculative(
+            addr,
+            H5HL_SPEC_READ_SIZE,
+            |b| match LocalHeapHeader::decode(b, sa, ss) {
+                Ok(h) => joined(&h).unwrap_or(prefix),
+                Err(_) => b.len(),
+            },
+        )?;
+    let header = LocalHeapHeader::decode(&image, sa, ss)?;
+    let data = match joined(&header) {
+        Some(end) => image[prefix..end].to_vec(),
+        None => handle.read_at(header.data_addr, header.data_size as usize)?,
+    };
+    Ok((header, data))
+}
+
 /// Read every link a symbol-table group holds, and the blocks its storage
 /// occupies.
 ///
@@ -117,9 +151,7 @@ pub(crate) fn read_stab(
     let ss = meta.ctx.sizeof_size as usize;
     let mut out = StabContents::default();
 
-    let heap_hdr_buf = handle.read_at_most(stab.heap_addr, 64)?;
-    let heap_hdr = LocalHeapHeader::decode(&heap_hdr_buf, sa, ss)?;
-    let heap_data = handle.read_at(heap_hdr.data_addr, heap_hdr.data_size as usize)?;
+    let (heap_hdr, heap_data) = load_local_heap(handle, &meta.ctx, stab.heap_addr)?;
     out.extents
         .blocks
         .push((stab.heap_addr, local_heap_header_size(sa, ss) as u64));

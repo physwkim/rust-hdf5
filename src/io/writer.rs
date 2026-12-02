@@ -10508,8 +10508,6 @@ impl Hdf5Writer {
     /// object's byte count equal to the size the 1.12 element declares, which
     /// `H5VL__native_blob_get` refuses to read past.
     fn write_heap_reference_values(&mut self) -> IoResult<()> {
-        use crate::format::global_heap::GlobalHeapCollection;
-
         // Snapshot rather than drain, for the same reason the object-reference
         // pass does: a SWMR session finalizes twice and the close-time finalize
         // rebuilds every header at a fresh address.
@@ -10541,14 +10539,8 @@ impl Hdf5Writer {
                 .push((*index, *token_offset, addr));
         }
         for (collection, patches) in per_collection {
-            // A collection is at least 4096 bytes (H5HG_MINALLOC) and most are
-            // exactly that, so one read usually covers the whole image.
-            let mut image = self.handle.read_at_most(collection, 4096)?;
-            let declared = GlobalHeapCollection::decode_size(&image, &self.ctx)?;
-            if declared > image.len() {
-                image = self.handle.read_at(collection, declared)?;
-            }
-            let (mut gcol, _) = GlobalHeapCollection::decode(&image[..declared], &self.ctx)?;
+            let (mut gcol, declared) =
+                crate::io::reader::read_heap_collection_from(&self.handle, &self.ctx, collection)?;
             for (index, token_offset, addr) in patches {
                 let token = gcol
                     .objects
@@ -14385,14 +14377,8 @@ impl Hdf5Writer {
     /// The bytes of object `index` in the global heap collection at
     /// `collection` — `H5HG_read`.
     fn read_heap_object(&self, collection: u64, index: u16) -> IoResult<Vec<u8>> {
-        use crate::format::global_heap::GlobalHeapCollection;
-
-        let mut image = self.handle.read_at_most(collection, 4096)?;
-        let declared = GlobalHeapCollection::decode_size(&image, &self.ctx)?;
-        if declared > image.len() {
-            image = self.handle.read_at(collection, declared)?;
-        }
-        let (gcol, _) = GlobalHeapCollection::decode(&image[..declared], &self.ctx)?;
+        let (gcol, _) =
+            crate::io::reader::read_heap_collection_from(&self.handle, &self.ctx, collection)?;
         gcol.get_object(index).map(<[u8]>::to_vec).ok_or_else(|| {
             crate::io::IoError::InvalidState(format!(
                 "global heap collection {collection:#x} has no object {index}"
@@ -15818,15 +15804,8 @@ impl Hdf5Writer {
         let objhdr = GlobalHeapCollection::object_disk_size(&self.ctx, 0);
         let mut cwfs = self.cwfs.lock();
         for (addr, indices) in per_collection {
-            // A collection is at least 4096 bytes (H5HG_MINALLOC) and most are
-            // exactly that, so one read usually covers the whole image; only
-            // an oversized collection needs a second read at its declared size.
-            let mut image = self.handle.read_at_most(addr, 4096)?;
-            let declared = GlobalHeapCollection::decode_size(&image, &self.ctx)?;
-            if declared > image.len() {
-                image = self.handle.read_at(addr, declared)?;
-            }
-            let (mut gcol, _) = GlobalHeapCollection::decode(&image[..declared], &self.ctx)?;
+            let (mut gcol, declared) =
+                crate::io::reader::read_heap_collection_from(&self.handle, &self.ctx, addr)?;
             let mut removed_any = false;
             for idx in indices {
                 removed_any |= gcol.remove_object(idx);
@@ -21259,19 +21238,18 @@ mod tests {
         let path = temp_path("release_full_gcol");
         let writer = Hdf5Writer::create(&path).unwrap();
 
-        // Hand-built full collection: 16-byte header + one 16+8-byte object,
-        // declared size exactly 40, no free-space marker.
+        // Hand-built full collection: 16-byte header + one object filling
+        // the rest of the 4096-byte minimum, no free-space marker.
         let mut img = Vec::new();
         img.extend_from_slice(b"GCOL");
         img.push(1);
         img.extend_from_slice(&[0u8; 3]);
-        img.extend_from_slice(&40u64.to_le_bytes());
+        img.extend_from_slice(&4096u64.to_le_bytes());
         img.extend_from_slice(&1u16.to_le_bytes()); // object index 1
         img.extend_from_slice(&1u16.to_le_bytes()); // ref_count
         img.extend_from_slice(&0u32.to_le_bytes()); // reserved
-        img.extend_from_slice(&8u64.to_le_bytes()); // data size
-        img.extend_from_slice(b"deadbeef");
-        assert_eq!(img.len(), 40);
+        img.extend_from_slice(&4064u64.to_le_bytes()); // data size
+        img.resize(4096, 0xDB);
         let addr = writer
             .allocator
             .allocate(img.len() as u64, FreeSpaceClass::RawData);
@@ -21281,7 +21259,7 @@ mod tests {
         // not hold — a no-op removal.
         let refs = encode_vlen_reference(3, addr, 2, &writer.ctx);
         writer.release_vlen_references(&refs).unwrap();
-        assert_eq!(writer.handle.read_at(addr, 40).unwrap(), img);
+        assert_eq!(writer.handle.read_at(addr, 4096).unwrap(), img);
 
         writer.close().unwrap();
         std::fs::remove_file(&path).ok();

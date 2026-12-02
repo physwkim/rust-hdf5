@@ -275,12 +275,11 @@ fn read_header_chain(
     // states its length.
     handle.load_metadata(|| {
         let ctx = &meta.ctx;
-        let mut buf = handle.read_at_most(addr, HEADER_PROBE)?;
-        if let Err(FormatError::BufferTooShort { needed, .. }) = ObjectHeader::decode_any(&buf) {
-            if needed > buf.len() {
-                buf = handle.read_at_most(addr, needed)?;
-            }
-        }
+        let buf =
+            handle.load_speculative(addr, HEADER_PROBE, |b| match ObjectHeader::decode_any(b) {
+                Err(FormatError::BufferTooShort { needed, .. }) => needed,
+                _ => b.len(),
+            })?;
         let (mut header, chunk0_len) = ObjectHeader::decode_any(&buf)?;
         let mut blocks = vec![(addr, chunk0_len as u64)];
 
@@ -924,10 +923,25 @@ struct HandleBlockReader<'a> {
 
 impl BlockReader for HandleBlockReader<'_> {
     fn read_block(&mut self, offset: u64, len: usize) -> crate::format::FormatResult<Vec<u8>> {
-        self.handle.read_at(offset, len).map_err(|e| {
-            FormatError::InvalidData(format!(
-                "fractal heap block read failed at {offset:#x}: {e}"
-            ))
-        })
+        self.handle
+            .read_at(offset, len)
+            .map_err(|e| fractal_heap_read_failed(offset, e))
     }
+
+    fn load_block(
+        &mut self,
+        offset: u64,
+        initial: usize,
+        final_len: &dyn Fn(&[u8]) -> usize,
+    ) -> crate::format::FormatResult<Vec<u8>> {
+        self.handle
+            .load_speculative(offset, initial, final_len)
+            .map_err(|e| fractal_heap_read_failed(offset, e))
+    }
+}
+
+fn fractal_heap_read_failed(offset: u64, e: std::io::Error) -> FormatError {
+    FormatError::InvalidData(format!(
+        "fractal heap block read failed at {offset:#x}: {e}"
+    ))
 }

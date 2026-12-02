@@ -1,7 +1,9 @@
 //! The superblock's end of allocation binds an open as `H5F__super_read`
 //! binds it (H5Fsuper.c:475-478, :560-577): a file shorter than the stored
 //! end is refused, with the end taken from where the superblock was found,
-//! except under SWMR read of a version-3 superblock.
+//! except under SWMR read of a version-3 superblock. Under every open, a
+//! metadata object loaded before its size is known is held to that end
+//! (`H5C__verify_len_eoa`, H5Centry.c:949-988).
 
 use std::path::{Path, PathBuf};
 
@@ -149,5 +151,17 @@ fn swmr_read_skips_the_check_only_for_a_version_3_superblock() {
     let path = written("raised_v0", &with_stored_eof(fixture, 0, len + 1));
     let want = truncated(len, 0, len + 1);
     assert!(swmr_err(&path).contains(&want), "{}", swmr_err(&path));
+    std::fs::remove_file(&path).unwrap();
+}
+
+#[test]
+fn an_object_header_past_the_end_of_allocation_is_refused_under_swmr_too() {
+    let bytes = created("lowered", H5File::options().libver(LibverBound::V110));
+    let len = bytes.len() as u64;
+    let path = written("lowered", &with_stored_eof(bytes, 0, len - 1));
+    for err in [open_err(&path), swmr_err(&path)] {
+        assert!(err.contains("actual len exceeds EOA"), "{err}");
+        assert!(err.contains(&format!("eoa = {}", len - 1)), "{err}");
+    }
     std::fs::remove_file(&path).unwrap();
 }
