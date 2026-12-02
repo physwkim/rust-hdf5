@@ -1185,6 +1185,39 @@ pub struct ReopenedHeader {
     pub pipeline: Option<Vec<u8>>,
 }
 
+/// What links a dataset or group: whether a path reaches it, whether its
+/// group's header lists it, and whether close writes it at all. libhdf5
+/// keeps an object while its count is above zero and frees it at zero
+/// (`H5O__link_oh`, H5Oint.c:836-852 at eeba6ab8), whatever names it.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Life {
+    /// By its tree name, which a path reaches.
+    Named,
+    /// By its tree name, in a group no path reaches.
+    Hidden,
+    /// Only by links this writer carries but cannot name: one not named in
+    /// UTF-8, or one inside an object kept by its bytes.
+    Unnamed,
+    /// By nothing: its space is freed and close writes none of it.
+    Freed,
+}
+
+impl Life {
+    /// A path reaches it.
+    pub fn named(self) -> bool {
+        self == Self::Named
+    }
+
+    /// Its group holds its tree link.
+    pub fn tree_linked(self) -> bool {
+        matches!(self, Self::Named | Self::Hidden)
+    }
+
+    pub fn freed(self) -> bool {
+        self == Self::Freed
+    }
+}
+
 /// Metadata for a dataset being written.
 ///
 /// The whole struct lives behind a per-dataset [`Slot`] (via [`DatasetRef`]).
@@ -1255,8 +1288,8 @@ pub struct DatasetInfo {
     pub attributes: AttributeSet,
     /// Filter pipeline for compressed chunks.
     pub filter_pipeline: Option<FilterPipeline>,
-    /// Soft-deleted: excluded from finalize output.
-    pub deleted: bool,
+    /// What links it.
+    pub life: Life,
     /// When the link naming this dataset was created; see
     /// [`GroupInfo::creation_seq`].
     pub creation_seq: u64,
@@ -3096,8 +3129,8 @@ pub struct GroupInfo {
     /// the header on disk occupies, and whether close rewrites it, is
     /// [`Hdf5Writer::on_disk`]'s, by this address.
     pub obj_header_addr: u64,
-    /// Soft-deleted: excluded from finalize output.
-    pub deleted: bool,
+    /// What links it.
+    pub life: Life,
     /// Attributes attached to this group (e.g. NeXus `NX_class`).
     pub attributes: AttributeSet,
     /// When the link naming this group was created, on the writer's single
@@ -4593,7 +4626,7 @@ fn rebuild_dataset(
         append: None,
         attributes: attrs,
         filter_pipeline: fp,
-        deleted: false,
+        life: Life::Named,
         // Stamped by the caller, which knows the order the walk met each
         // object; the rebuild sees one dataset at a time.
         creation_seq: 0,
@@ -6996,6 +7029,38 @@ struct Release<'a> {
     attribute: Option<(AttrScope, &'a str)>,
 }
 
+/// What unlinking a group by its own name does; see
+/// [`Hdf5Writer::freed_by_group`].
+#[derive(Default)]
+struct GroupUnlink {
+    /// Each object a link outside the freed groups keeps, in the order it
+    /// leaves them: renamed to the user hard link in the slot, or with none
+    /// taken out of every path.
+    kept: Vec<(Survivor, Option<usize>)>,
+    /// The groups freed with their subtrees: the one unlinked, and each
+    /// group no path names whose last links those subtrees held.
+    roots: Vec<usize>,
+    datasets: Vec<usize>,
+    groups: Vec<usize>,
+}
+
+/// An object an unlink leaves in the file; never the root, which no unlink
+/// frees.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Survivor {
+    Dataset(usize),
+    Group(usize),
+}
+
+impl From<Survivor> for HardLinkTarget {
+    fn from(survivor: Survivor) -> Self {
+        match survivor {
+            Survivor::Dataset(di) => HardLinkTarget::Dataset(di),
+            Survivor::Group(gi) => HardLinkTarget::Group(gi),
+        }
+    }
+}
+
 /// Which object's attribute list a prepared dense layout belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum AttrScope {
@@ -7440,14 +7505,14 @@ impl Hdf5Writer {
         for i in 0..self.dataset_count() {
             let ds = self.ds(i);
             let m = ds.lock();
-            if m.deleted {
+            if m.life.freed() {
                 freed.push(m.obj_header_addr);
             }
         }
         for gi in 0..self.group_count() {
             let g = self.grp(gi);
             let g = g.lock();
-            if g.deleted {
+            if g.life.freed() {
                 freed.push(g.obj_header_addr);
             }
         }
@@ -8260,7 +8325,9 @@ impl Hdf5Writer {
         slots.into_iter().find_map(|slot| {
             let link = get(slot)?;
             let name = std::str::from_utf8(link.name()).ok()?;
-            (emitted(&link) && self.link_full_path(link.parent(), name) == path)
+            (emitted(&link)
+                && self.parent_named(link.parent())
+                && self.link_full_path(link.parent(), name) == path)
                 .then_some((slot, link))
         })
     }
@@ -8872,7 +8939,7 @@ impl Hdf5Writer {
                     child_datasets: Vec::new(),
                     child_groups: Vec::new(),
                     obj_header_addr,
-                    deleted: false,
+                    life: Life::Named,
                     attributes,
                 });
                 if let Some(pidx) = parent {
@@ -8935,15 +9002,20 @@ impl Hdf5Writer {
             .collect();
 
         // What a type's stored count holds beyond the links, datasets and
-        // attributes registered here: links and sharers inside objects kept by
-        // their bytes. Those stay as they are, so they stay in the count.
+        // attributes registered here and the links carried by their bytes:
+        // links and sharers inside objects kept by their bytes. Those stay as
+        // they are, so they stay in the count.
         for (i, t) in types.iter_mut().enumerate() {
             let shares = existing_datasets
                 .iter()
                 .filter(|d| d.committed_type == Some(i))
                 .count()
                 + attribute_shares.iter().filter(|&&t| t == i).count();
-            let modelled = shares as u32 + type_paths[i].len() as u32;
+            let carried = preserved
+                .iter()
+                .filter(|e| e.link.hard() == Some(t.addr()))
+                .count();
+            let modelled = (shares + carried) as u32 + type_paths[i].len() as u32;
             let stored = type_headers.get(&t.addr()).map_or(0, |h| h.nlink);
             if let TypeHeader::Carried { unseen, .. } = &mut t.source {
                 *unseen = stored.saturating_sub(modelled);
@@ -9452,7 +9524,7 @@ impl Hdf5Writer {
             .filter_map(|(gi, grp)| {
                 let g = grp.lock();
                 let key = ObjectKey::of(g.obj_header_addr, ObjectKey::Group(gi));
-                (!g.deleted).then(|| (key, g.name.clone()))
+                g.life.named().then(|| (key, g.name.clone()))
             })
             .collect();
         let mut kept = self.kept_listings();
@@ -9685,13 +9757,13 @@ impl Hdf5Writer {
     fn scan_name_holder(&self, name: &str) -> Option<&'static str> {
         if self.dataset_refs().iter().any(|d| {
             let g = d.lock();
-            !g.deleted && g.name == name
+            g.life.named() && g.name == name
         }) {
             return Some("dataset");
         }
         if self.group_refs().iter().any(|g| {
             let gg = g.lock();
-            !gg.deleted && gg.name.trim_start_matches('/') == name
+            gg.life.named() && gg.name.trim_start_matches('/') == name
         }) {
             return Some("group");
         }
@@ -9699,22 +9771,22 @@ impl Hdf5Writer {
             .committed_datatypes_vec()
             .iter()
             .flat_map(|c| &c.links)
-            .any(|l| self.parent_alive(l.parent) && self.link_full_path(l.parent, &l.name) == name)
+            .any(|l| self.parent_named(l.parent) && self.link_full_path(l.parent, &l.name) == name)
         {
             return Some("committed datatype");
         }
-        if self
-            .hard_links_vec()
-            .iter()
-            .any(|l| self.hard_link_emitted(l) && self.hard_link_full_path(l) == name)
-        {
+        if self.hard_links_vec().iter().any(|l| {
+            self.hard_link_emitted(l)
+                && self.parent_named(l.parent)
+                && self.hard_link_full_path(l) == name
+        }) {
             return Some("hard link");
         }
-        if self
-            .symbolic_links_vec()
-            .iter()
-            .any(|l| self.symbolic_link_emitted(l) && self.symbolic_link_full_path(l) == name)
-        {
+        if self.symbolic_links_vec().iter().any(|l| {
+            self.symbolic_link_emitted(l)
+                && self.parent_named(l.parent)
+                && self.symbolic_link_full_path(l) == name
+        }) {
             return Some("link");
         }
         if self.preserved_link_paths().iter().any(|(p, _)| *p == name) {
@@ -9742,7 +9814,7 @@ impl Hdf5Writer {
         let mut map: HashMap<String, Vec<NameHit>> = HashMap::new();
         for (i, ds) in self.dataset_refs().iter().enumerate() {
             let d = ds.lock();
-            if !d.deleted {
+            if d.life.named() {
                 map.entry(d.name.clone())
                     .or_default()
                     .push(NameHit::Dataset(i));
@@ -9750,7 +9822,7 @@ impl Hdf5Writer {
         }
         for (i, grp) in self.group_refs().iter().enumerate() {
             let g = grp.lock();
-            if !g.deleted {
+            if g.life.named() {
                 map.entry(g.name.trim_start_matches('/').to_string())
                     .or_default()
                     .push(NameHit::Group(i));
@@ -9809,7 +9881,7 @@ impl Hdf5Writer {
             NameHit::Dataset(i) => {
                 let ds = self.ds(i);
                 let d = ds.lock();
-                (!d.deleted && d.name == name).then_some(i)
+                (d.life.named() && d.name == name).then_some(i)
             }
             _ => None,
         })
@@ -9820,7 +9892,7 @@ impl Hdf5Writer {
             NameHit::Group(i) => {
                 let grp = self.grp(i);
                 let g = grp.lock();
-                (!g.deleted && g.name.trim_start_matches('/') == name).then_some(i)
+                (g.life.named() && g.name.trim_start_matches('/') == name).then_some(i)
             }
             _ => None,
         })
@@ -9842,7 +9914,7 @@ impl Hdf5Writer {
                     .iter()
                     .position(|l| {
                         self.link_full_path(l.parent, &l.name) == name
-                            && self.parent_alive(l.parent)
+                            && self.parent_named(l.parent)
                     })
                     .map(|at| (i, at))
             }
@@ -9889,12 +9961,14 @@ impl Hdf5Writer {
     /// link is removed and the object is untouched. If it is the tree name
     /// and a user hard link still names the object, the object survives
     /// under it — the link becomes the primary name and nothing is freed.
-    /// Only deleting the *last* name soft-deletes the object and frees the
-    /// file space it owned: its chunk blocks and chunk-index structures
-    /// (or contiguous data block), the global-heap objects of its
-    /// variable-length data and attributes, and — on a reopened file — the
-    /// on-disk object header block. The freed space is reused by later
-    /// allocations in this session; the file does not shrink.
+    /// A link no path names, one not named in UTF-8 or one inside an object
+    /// a reopen kept by its bytes, keeps it too, out of every path. Only
+    /// deleting the *last* link frees the file space it owned: its chunk
+    /// blocks and chunk-index structures (or contiguous data block), the
+    /// global-heap objects of its variable-length data and attributes, and
+    /// — on a reopened file — the on-disk object header block. The freed
+    /// space is reused by later allocations in this session; the file does
+    /// not shrink.
     ///
     /// Refused while SWMR streaming is active: a live reader may hold any
     /// of those addresses (libhdf5 forbids link deletion during SWMR
@@ -10020,17 +10094,18 @@ impl Hdf5Writer {
     fn released_by(&self, held: &Held) -> Release<'static> {
         match *held {
             Held::Dataset(idx) => {
-                let kept = self
-                    .hard_links_to(HardLinkTarget::Dataset(idx))
-                    .into_iter()
-                    .any(|(_, parent)| self.hard_link_alive(parent, HardLinkTarget::Dataset(idx)));
+                let target = HardLinkTarget::Dataset(idx);
+                let kept =
+                    self.named_outside(target, &[]).is_some() || self.held_unnamed(target, &[]);
                 Release {
                     datasets: if kept { Vec::new() } else { vec![idx] },
                     ..Release::default()
                 }
             }
             Held::Group(gidx) => {
-                let (datasets, groups) = self.freed_by_group(gidx);
+                let GroupUnlink {
+                    datasets, groups, ..
+                } = self.freed_by_group(gidx);
                 Release {
                     datasets,
                     groups,
@@ -10049,8 +10124,8 @@ impl Hdf5Writer {
 
     fn remove_held(&self, name: &str, held: Held, release: &Release<'_>) -> IoResult<()> {
         match held {
-            Held::Dataset(idx) => self.unlink_dataset(idx, name),
-            Held::Group(gidx) => self.unlink_group(gidx, &format!("/{name}"), release),
+            Held::Dataset(idx) => self.unlink_dataset(idx),
+            Held::Group(gidx) => self.unlink_group(gidx, release),
             Held::Datatype(i, at) => {
                 self.committed_datatypes.lock()[i].links.remove(at);
                 self.dirty_type_headers([i]);
@@ -10091,26 +10166,22 @@ impl Hdf5Writer {
         }
     }
 
-    /// Unlink dataset `idx` by its own name `name`: it survives under a
-    /// hard link still naming it, and is deleted and its space freed
-    /// otherwise.
-    fn unlink_dataset(&self, idx: usize, name: &str) -> IoResult<()> {
-        let refs = self.dataset_refs();
+    /// Unlink dataset `idx` by its own name: it survives under a hard link
+    /// still naming it, or out of every path while a link no path names
+    /// holds it, and is deleted and its space freed otherwise.
+    fn unlink_dataset(&self, idx: usize) -> IoResult<()> {
+        let target = HardLinkTarget::Dataset(idx);
         // A surviving hard link keeps the object: promote the first one to
         // the primary name and delete nothing.
-        let promote = self
-            .hard_links_to(HardLinkTarget::Dataset(idx))
-            .into_iter()
-            .find_map(|(slot, parent)| {
-                self.hard_link_alive(parent, HardLinkTarget::Dataset(idx))
-                    .then_some(slot)
-            });
-        if let Some(slot) = promote {
+        if let Some(slot) = self.named_outside(target, &[]) {
             self.promote_dataset_to_link(idx, slot);
             return Ok(());
         }
-        self.refuse_freeing_unseen([HardLinkTarget::Dataset(idx)], name)?;
-        refs[idx].lock().deleted = true;
+        if self.held_unnamed(target, &[]) {
+            self.unname(Survivor::Dataset(idx));
+            return Ok(());
+        }
+        self.ds(idx).lock().life = Life::Freed;
         // Remove from parent group's child_datasets
         for grp in self.group_refs() {
             grp.lock().child_datasets.retain(|&di| di != idx);
@@ -10129,8 +10200,9 @@ impl Hdf5Writer {
     /// keep their targets. A dataset or group such a link names survives,
     /// re-homed under the link (a group brings its whole subtree with
     /// it); a link naming the deleted group itself turns the call into a
-    /// pure rename and nothing is freed. Refused while SWMR streaming is
-    /// active, same rule as `delete_dataset`.
+    /// pure rename and nothing is freed. One only links no path names keep
+    /// survives out of every path, with what it holds. Refused while SWMR
+    /// streaming is active, same rule as `delete_dataset`.
     pub fn delete_group(&self, name: &str) -> IoResult<()> {
         if self.swmr_active {
             return Err(swmr_delete_error(name));
@@ -10169,178 +10241,195 @@ impl Hdf5Writer {
         }
     }
 
-    /// What unlinking group `gidx` by its own name frees: the datasets and
-    /// groups of its subtree the promotions in
-    /// [`unlink_group`](Self::unlink_group) leave, worked out before any of
-    /// them moves anything, so that a refusal leaves the model as it was.
-    fn freed_by_group(&self, gidx: usize) -> (Vec<usize>, Vec<usize>) {
-        let mut spared: Vec<usize> = Vec::new();
-        let (freed_ds, freed_gs) = loop {
-            let (mut ds, mut gs) = (Vec::new(), spared.clone());
-            self.collect_live_subtree(gidx, &mut ds, &mut gs);
-            gs.drain(..spared.len());
-            let promote = self
-                .hard_link_ends()
-                .into_iter()
-                .find_map(|(_, parent, target)| match target {
-                    HardLinkTarget::Group(gi)
-                        if self.hard_link_alive(parent, target)
-                            && Self::outside(parent, &gs)
-                            && gs.contains(&gi) =>
-                    {
-                        Some(gi)
-                    }
-                    _ => None,
-                });
-            match promote {
-                Some(gi) if gi == gidx => break (Vec::new(), Vec::new()),
-                Some(gi) => spared.push(gi),
-                None => break (ds, gs),
-            }
+    /// What unlinking group `gidx` by its own name does, worked out before
+    /// anything moves, so that a refusal leaves the model as it was.
+    ///
+    /// libhdf5 frees an object when its count reaches zero
+    /// (`H5O__link_oh`, H5Oint.c:836-852 at eeba6ab8), and a freed group's
+    /// links lower the counts of what they name in turn. An object a link
+    /// outside the freed groups names survives: under a user hard link it is
+    /// renamed to it, and under links no path names it leaves every path.
+    /// Taking a group out of the freed set can make links inside it outside
+    /// ones, and freeing a group can take the last links of an object no
+    /// path names, so the scan restarts until neither changes anything.
+    fn freed_by_group(&self, gidx: usize) -> GroupUnlink {
+        let mut plan = GroupUnlink {
+            roots: vec![gidx],
+            ..GroupUnlink::default()
         };
-        let freed_ds: Vec<usize> = freed_ds
-            .into_iter()
-            .filter(|&di| {
-                !self
-                    .hard_links_to(HardLinkTarget::Dataset(di))
-                    .into_iter()
-                    .any(|(_, parent)| {
-                        self.hard_link_alive(parent, HardLinkTarget::Dataset(di))
-                            && Self::outside(parent, &freed_gs)
-                    })
-            })
-            .collect();
-        (freed_ds, freed_gs)
-    }
-
-    /// Unlink group `gidx` by its own name `name` (with its leading `/`):
-    /// see [`delete_group`](Self::delete_group). `release` is what
-    /// [`freed_by_group`](Self::freed_by_group) found it frees.
-    fn unlink_group(&self, gidx: usize, name: &str, release: &Release<'_>) -> IoResult<()> {
-        let (mut subtree_ds, mut subtree_gs) = (Vec::new(), Vec::new());
-        self.collect_live_subtree(gidx, &mut subtree_ds, &mut subtree_gs);
-        self.refuse_freeing_unseen(
-            subtree_ds
-                .into_iter()
-                .map(HardLinkTarget::Dataset)
-                .chain(subtree_gs.into_iter().map(HardLinkTarget::Group)),
-            name,
-        )?;
-
-        // A group an outside link names survives, re-homed with its whole
-        // subtree under the link. Each promotion moves that subtree out of
-        // the doomed set — and can turn a link inside it into an outside
-        // one — so rescan from scratch until no promotable group is left.
-        // Promoting `gidx` itself makes the delete a pure rename: return.
-        let mut doomed_ds = Vec::new();
-        let mut doomed_gs = Vec::new();
+        let mut spared: Vec<usize> = Vec::new();
         loop {
-            doomed_ds.clear();
-            doomed_gs.clear();
-            self.collect_live_subtree(gidx, &mut doomed_ds, &mut doomed_gs);
+            let (mut ds, mut gs) = (Vec::new(), spared.clone());
+            for &root in &plan.roots {
+                self.collect_live_subtree(root, &mut ds, &mut gs);
+            }
+            gs.drain(..spared.len());
             let promote = self
                 .hard_link_ends()
                 .into_iter()
                 .find_map(|(slot, parent, target)| match target {
                     HardLinkTarget::Group(gi)
                         if self.hard_link_alive(parent, target)
-                            && Self::outside(parent, &doomed_gs)
-                            && doomed_gs.contains(&gi) =>
+                            && Self::outside(parent, &gs)
+                            && gs.contains(&gi) =>
                     {
-                        Some((slot, gi))
+                        Some((gi, Some(slot)))
                     }
                     HardLinkTarget::Group(_)
                     | HardLinkTarget::Dataset(_)
                     | HardLinkTarget::Root => None,
                 });
-            let Some((slot, gi)) = promote else { break };
-            let old_name = (gi != gidx).then(|| {
-                let grp = self.grp(gi);
-                let g = grp.lock();
-                HardLink {
-                    parent: g.parent,
-                    name: g.name.rsplit('/').next().unwrap_or_default().to_string(),
-                    target: HardLinkTarget::Group(gi),
-                    creation_seq: g.creation_seq,
-                }
+            let kept = promote.or_else(|| {
+                gs.iter()
+                    .find(|&&gi| self.held_unnamed(HardLinkTarget::Group(gi), &gs))
+                    .map(|&gi| (gi, None))
             });
-            self.promote_group_to_link(gi, slot);
-            if gi == gidx {
-                return Ok(());
+            if let Some((gi, slot)) = kept {
+                if gi == gidx {
+                    // Nothing is freed, so nothing below needs to leave the
+                    // tree; a rename moves no link.
+                    plan.kept.retain(|&(_, slot)| slot.is_some());
+                    plan.kept.push((Survivor::Group(gi), slot));
+                    return GroupUnlink {
+                        kept: plan.kept,
+                        ..GroupUnlink::default()
+                    };
+                }
+                plan.kept.push((Survivor::Group(gi), slot));
+                spared.push(gi);
+                continue;
             }
-            // The name it leaves is still a link: one inside the subtree dies
-            // with it, but the subtree survives when `gidx` is named again
-            // further on, and then that link stays, as libhdf5 removes only
-            // the one link named (H5L__delete_cb, H5Lint.c:1175 at eeba6ab8).
-            if let Some(link) = old_name {
-                self.hard_links.lock().push(link);
+            let orphan = (0..self.group_count()).find(|&gi| {
+                let target = HardLinkTarget::Group(gi);
+                !plan.roots.contains(&gi)
+                    && self.grp(gi).lock().life == Life::Unnamed
+                    && self.named_outside(target, &gs).is_none()
+                    && !self.held_unnamed(target, &gs)
+            });
+            if let Some(gi) = orphan {
+                plan.roots.push(gi);
+                continue;
             }
+            let unnamed =
+                (0..self.dataset_count()).filter(|&di| self.ds(di).lock().life == Life::Unnamed);
+            for di in ds.into_iter().chain(unnamed) {
+                let target = HardLinkTarget::Dataset(di);
+                if let Some(slot) = self.named_outside(target, &gs) {
+                    plan.kept.push((Survivor::Dataset(di), Some(slot)));
+                } else if self.held_unnamed(target, &gs) {
+                    if self.ds(di).lock().life != Life::Unnamed {
+                        plan.kept.push((Survivor::Dataset(di), None));
+                    }
+                } else {
+                    plan.datasets.push(di);
+                }
+            }
+            plan.groups = gs;
+            return plan;
         }
-        // A dataset an outside link names survives its container: re-home
-        // it under the link now, so the marking pass below never sees it.
-        for di in doomed_ds {
-            let promote = self
-                .hard_links_to(HardLinkTarget::Dataset(di))
-                .into_iter()
-                .find_map(|(slot, parent)| {
-                    (self.hard_link_alive(parent, HardLinkTarget::Dataset(di))
-                        && Self::outside(parent, &doomed_gs))
-                    .then_some(slot)
-                });
-            if let Some(slot) = promote {
-                self.promote_dataset_to_link(di, slot);
+    }
+
+    /// Unlink group `gidx` by its own name: see
+    /// [`delete_group`](Self::delete_group). `release` is what
+    /// [`freed_by_group`](Self::freed_by_group) found it frees.
+    fn unlink_group(&self, gidx: usize, release: &Release<'_>) -> IoResult<()> {
+        let plan = self.freed_by_group(gidx);
+        debug_assert!(plan.datasets == release.datasets && plan.groups == release.groups);
+        for (survivor, slot) in plan.kept {
+            match (survivor, slot) {
+                (Survivor::Group(gi), Some(slot)) => {
+                    let old_name = (gi != gidx).then(|| {
+                        let grp = self.grp(gi);
+                        let g = grp.lock();
+                        HardLink {
+                            parent: g.parent,
+                            name: g.name.rsplit('/').next().unwrap_or_default().to_string(),
+                            target: HardLinkTarget::Group(gi),
+                            creation_seq: g.creation_seq,
+                        }
+                    });
+                    self.promote_group_to_link(gi, slot);
+                    // The name it leaves is still a link: one inside the
+                    // subtree dies with it, but the subtree survives when
+                    // `gidx` is kept further on, and then that link stays, as
+                    // libhdf5 removes only the one link named
+                    // (H5L__delete_cb, H5Lint.c:1175 at eeba6ab8).
+                    if let Some(link) = old_name {
+                        self.hard_links.lock().push(link);
+                    }
+                }
+                (Survivor::Dataset(di), Some(slot)) => self.promote_dataset_to_link(di, slot),
+                (survivor, None) => self.unname(survivor),
+            }
+            if survivor == Survivor::Group(gidx) {
+                return Ok(());
             }
         }
         debug_assert!({
             let (mut ds, mut gs) = (Vec::new(), Vec::new());
-            self.collect_live_subtree(gidx, &mut ds, &mut gs);
-            ds == release.datasets && gs == release.groups
+            for &root in &plan.roots {
+                self.collect_live_subtree(root, &mut ds, &mut gs);
+            }
+            gs == plan.groups && ds.iter().all(|di| plan.datasets.contains(di))
         });
 
-        let mut ds_deleted = Vec::new();
-        let mut gs_deleted = Vec::new();
-        self.delete_group_recursive(gidx, &mut ds_deleted, &mut gs_deleted);
-        // Remove from parent's child_groups
+        // Mark the whole freed set before freeing any storage: what the
+        // purge below keeps or drops depends on every mark.
+        for &gi in &plan.groups {
+            self.grp(gi).lock().life = Life::Freed;
+        }
+        for &di in &plan.datasets {
+            self.ds(di).lock().life = Life::Freed;
+        }
         let parent = self.grp(gidx).lock().parent;
         if let Some(pidx) = parent {
             self.grp(pidx).lock().child_groups.retain(|&gi| gi != gidx);
         }
         self.purge_dead_links();
-        // Free storage only after the whole subtree is marked: the lists
-        // hold each object exactly once (the marking pass skips anything
-        // already deleted), so nothing is freed twice.
-        for di in ds_deleted {
+        for di in plan.datasets {
             let ds = self.ds(di);
             let _op = ds.write_op();
             self.release_dataset_storage(di)?;
         }
-        for gi in gs_deleted {
+        for gi in plan.groups {
             self.release_group_storage(gi)?;
         }
         Ok(())
     }
 
-    /// Refuse a delete that could free an object linked from inside objects
-    /// this writer keeps by their bytes: those links would name freed space.
-    /// A group's whole subtree is asked before anything moves, so an object
-    /// another link would have kept is refused too.
-    fn refuse_freeing_unseen(
-        &self,
-        doomed: impl IntoIterator<Item = HardLinkTarget>,
-        name: &str,
-    ) -> IoResult<()> {
-        let held = doomed
-            .into_iter()
-            .filter(|t| self.unseen_links.contains_key(t))
-            .count();
-        if held == 0 {
-            return Ok(());
+    /// Take `target` out of every group's tree links, held by links no path
+    /// names: it stays in the file, and so does what it holds, where no
+    /// path reaches them.
+    fn unname(&self, survivor: Survivor) {
+        match survivor {
+            Survivor::Dataset(di) => {
+                for grp in self.group_refs() {
+                    grp.lock().child_datasets.retain(|&d| d != di);
+                }
+                self.ds(di).lock().life = Life::Unnamed;
+            }
+            Survivor::Group(gi) => {
+                for grp in self.group_refs() {
+                    grp.lock().child_groups.retain(|&g| g != gi);
+                }
+                self.set_subtree_life(gi, Life::Hidden);
+                self.grp(gi).lock().life = Life::Unnamed;
+                self.forget_name_index();
+            }
         }
-        Err(crate::io::IoError::Unsupported(format!(
-            "cannot delete '{name}': {held} object(s) it could free are also linked from \
-             inside objects this writer keeps by their bytes, which would be left naming \
-             freed space"
-        )))
+        self.dirty_header(self.object_header_addr(survivor.into()));
+    }
+
+    /// Set the life of group `gidx` and of everything its subtree holds.
+    fn set_subtree_life(&self, gidx: usize, life: Life) {
+        let (mut ds, mut gs) = (Vec::new(), Vec::new());
+        self.collect_live_subtree(gidx, &mut ds, &mut gs);
+        for gi in gs {
+            self.grp(gi).lock().life = life;
+        }
+        for di in ds {
+            self.ds(di).lock().life = life;
+        }
     }
 
     /// Refuse to `what` where it would free an object whose attributes do
@@ -10402,10 +10491,8 @@ impl Hdf5Writer {
         )
     }
 
-    /// Collect the live (not soft-deleted) members of `gidx`'s subtree,
-    /// each exactly once, without changing anything — the read-only twin
-    /// of [`delete_group_recursive`](Self::delete_group_recursive), for
-    /// the pre-scan that must run before any marking.
+    /// Collect the members of `gidx`'s subtree not yet freed, each exactly
+    /// once, without changing anything.
     fn collect_live_subtree(&self, gidx: usize, ds_out: &mut Vec<usize>, gs_out: &mut Vec<usize>) {
         if gs_out.contains(&gidx) {
             return;
@@ -10413,14 +10500,14 @@ impl Hdf5Writer {
         let (child_ds, child_gs) = {
             let grp = self.grp(gidx);
             let g = grp.lock();
-            if g.deleted {
+            if g.life.freed() {
                 return;
             }
             (g.child_datasets.clone(), g.child_groups.clone())
         };
         gs_out.push(gidx);
         for di in child_ds {
-            if !self.ds(di).lock().deleted && !ds_out.contains(&di) {
+            if !self.ds(di).lock().life.freed() && !ds_out.contains(&di) {
                 ds_out.push(di);
             }
         }
@@ -10447,6 +10534,7 @@ impl Hdf5Writer {
     fn promote_dataset_to_link(&self, idx: usize, slot: usize) {
         let link = self.take_hard_link(slot);
         let new_name = self.hard_link_full_path(&link);
+        let life = self.life_under(link.parent);
         for grp in self.group_refs() {
             grp.lock().child_datasets.retain(|&di| di != idx);
         }
@@ -10458,6 +10546,7 @@ impl Hdf5Writer {
             let mut d = ds.lock();
             d.name = new_name.clone();
             d.creation_seq = link.creation_seq;
+            d.life = life;
         }
         // The link the dataset takes its name from stays in its group as it
         // was: only the dataset's own count went down.
@@ -10486,6 +10575,7 @@ impl Hdf5Writer {
         if let Some(pi) = link.parent {
             self.grp(pi).lock().child_groups.push(gidx);
         }
+        self.set_subtree_life(gidx, self.life_under(link.parent));
 
         let mut ds_in = Vec::new();
         let mut gs_in = Vec::new();
@@ -10529,8 +10619,9 @@ impl Hdf5Writer {
     /// Drop link entries that can no longer be emitted — their parent group
     /// or, for a hard link, their target object was just deleted — so the
     /// lists mirror what the file will hold instead of carrying suppressed
-    /// zombies. Both kinds are purged here so a delete cannot clear one list
-    /// and leave the other holding a name in a group that is gone.
+    /// zombies. Every kind is purged here so a delete cannot clear one list
+    /// and leave another holding a name in a group that is gone; a hard link
+    /// that goes lowers the count of what it names.
     fn purge_dead_links(&self) {
         let dead: Vec<usize> = self
             .hard_link_ends()
@@ -10564,40 +10655,28 @@ impl Hdf5Writer {
         for slot in dead {
             links.remove(slot);
         }
-    }
+        drop(links);
 
-    /// Mark `gidx` and its subtree deleted, appending each newly-deleted
-    /// object's index to `ds_out` / `gs_out` exactly once — the caller
-    /// frees their storage, and an object reachable twice (or a subtree
-    /// already deleted) must not be freed twice.
-    fn delete_group_recursive(
-        &self,
-        gidx: usize,
-        ds_out: &mut Vec<usize>,
-        gs_out: &mut Vec<usize>,
-    ) {
-        // Mark deleted and snapshot the child lists, releasing the group lock
-        // before locking any dataset/child-group slot (spine → slot order).
-        let (child_ds, child_gs) = {
-            let grp = self.grp(gidx);
-            let mut g = grp.lock();
-            if g.deleted {
-                return;
-            }
-            g.deleted = true;
-            (g.child_datasets.clone(), g.child_groups.clone())
-        };
-        gs_out.push(gidx);
-        for di in child_ds {
-            let ds = self.ds(di);
-            let mut d = ds.lock();
-            if !d.deleted {
-                d.deleted = true;
-                ds_out.push(di);
-            }
-        }
-        for gi in child_gs {
-            self.delete_group_recursive(gi, ds_out, gs_out);
+        let parents: Vec<(usize, Option<usize>)> = self
+            .preserved_links
+            .lock()
+            .iter()
+            .map(|(slot, l)| (slot, l.parent))
+            .collect();
+        let dead: Vec<usize> = parents
+            .into_iter()
+            .filter(|&(_, parent)| !self.parent_alive(parent))
+            .map(|(slot, _)| slot)
+            .collect();
+        let mut links = self.preserved_links.lock();
+        let targets: Vec<u64> = dead
+            .into_iter()
+            .filter_map(|slot| links.remove(slot))
+            .filter_map(|l| l.link.hard())
+            .collect();
+        drop(links);
+        for addr in targets {
+            self.dirty_header(addr);
         }
     }
 
@@ -11125,7 +11204,7 @@ impl Hdf5Writer {
             child_datasets: Vec::new(),
             child_groups: Vec::new(),
             obj_header_addr: 0,
-            deleted: false,
+            life: Life::Named,
             attributes: AttributeSet::default(),
         });
 
@@ -11270,8 +11349,8 @@ impl Hdf5Writer {
     fn hard_link_alive(&self, parent: Option<usize>, target: HardLinkTarget) -> bool {
         let parent_ok = self.parent_alive(parent);
         let target_ok = match target {
-            HardLinkTarget::Dataset(i) => !self.ds(i).lock().deleted,
-            HardLinkTarget::Group(i) => !self.grp(i).lock().deleted,
+            HardLinkTarget::Dataset(i) => !self.ds(i).lock().life.freed(),
+            HardLinkTarget::Group(i) => !self.grp(i).lock().life.freed(),
             HardLinkTarget::Root => true,
         };
         parent_ok && target_ok
@@ -11313,7 +11392,26 @@ impl Hdf5Writer {
     fn parent_alive(&self, parent: Option<usize>) -> bool {
         match parent {
             None => true,
-            Some(pi) => !self.grp(pi).lock().deleted,
+            Some(pi) => !self.grp(pi).lock().life.freed(),
+        }
+    }
+
+    /// Whether a path reaches the group that holds a link: what a lookup
+    /// by path asks, where [`parent_alive`](Self::parent_alive) asks what
+    /// close writes.
+    fn parent_named(&self, parent: Option<usize>) -> bool {
+        match parent {
+            None => true,
+            Some(pi) => self.grp(pi).lock().life.named(),
+        }
+    }
+
+    /// The life of an object whose tree link `parent` holds.
+    fn life_under(&self, parent: Option<usize>) -> Life {
+        if self.parent_named(parent) {
+            Life::Named
+        } else {
+            Life::Hidden
         }
     }
 
@@ -11512,7 +11610,7 @@ impl Hdf5Writer {
                 .filter_map(|a| self.attribute_type(a))
                 .collect()
         };
-        let (mut counts, links, by_type) = {
+        let (mut counts, links, by_type, addrs) = {
             let reg = self.committed_datatypes.lock();
             let counts: Vec<u32> = reg
                 .iter()
@@ -11537,16 +11635,22 @@ impl Hdf5Writer {
                 .enumerate()
                 .map(|(t, d)| shares(AttrScope::Datatype(t), &d.attributes))
                 .collect();
-            (counts, links, by_type)
+            let addrs: Vec<u64> = reg.iter().map(CommittedDatatype::addr).collect();
+            (counts, links, by_type, addrs)
         };
-        for (i, parent) in links {
+        let carried: Vec<(usize, Option<usize>)> = addrs
+            .iter()
+            .enumerate()
+            .flat_map(|(i, &addr)| self.carried_links_to(addr).into_iter().map(move |p| (i, p)))
+            .collect();
+        for (i, parent) in links.into_iter().chain(carried) {
             if self.parent_alive(parent) && parent.is_none_or(|p| !release.groups.contains(&p)) {
                 counts[i] += 1;
             }
         }
         for (i, d) in self.dataset_refs().iter().enumerate() {
             let m = d.lock();
-            if m.deleted || release.datasets.contains(&i) {
+            if m.life.freed() || release.datasets.contains(&i) {
                 continue;
             }
             let attrs = shares(AttrScope::Dataset(i), &m.attributes);
@@ -11556,7 +11660,7 @@ impl Hdf5Writer {
         }
         for (gi, g) in self.group_refs().iter().enumerate() {
             let g = g.lock();
-            if g.deleted || release.groups.contains(&gi) {
+            if g.life.freed() || release.groups.contains(&gi) {
                 continue;
             }
             for t in shares(AttrScope::Group(gi), &g.attributes) {
@@ -11817,16 +11921,17 @@ impl Hdf5Writer {
         }))
     }
 
-    /// Total number of hard links resolving to an object: its own tree link
-    /// (the superblock, for the root) plus every emitted user-created hard
-    /// link pointing at it.
+    /// Total number of hard links resolving to an object: its tree link
+    /// while a group holds it (the superblock, for the root), every emitted
+    /// user-created hard link and every link carried by its bytes pointing
+    /// at it, and the links inside objects kept by their bytes.
     fn object_link_count(&self, target: HardLinkTarget) -> u32 {
-        let deleted = match target {
-            HardLinkTarget::Dataset(i) => self.ds(i).lock().deleted,
-            HardLinkTarget::Group(i) => self.grp(i).lock().deleted,
-            HardLinkTarget::Root => false,
+        let life = match target {
+            HardLinkTarget::Dataset(i) => self.ds(i).lock().life,
+            HardLinkTarget::Group(i) => self.grp(i).lock().life,
+            HardLinkTarget::Root => Life::Named,
         };
-        if deleted {
+        if life.freed() {
             return 1;
         }
         let parents: Vec<Option<usize>> = self
@@ -11835,24 +11940,46 @@ impl Hdf5Writer {
             .to(target)
             .map(|(_, l)| l.parent)
             .collect();
-        // A link kept by its bytes names the root only by a name this writer
-        // cannot spell; the root is never freed, so it counts while its group
-        // lives instead of joining `unseen_links`.
-        let kept = match target {
-            HardLinkTarget::Root => {
-                let root = self.scope_header_addr(LinkScope::Root);
-                self.emitted_preserved_links(|l, _| (l.link.hard() == Some(root)).then_some(()))
-                    .len() as u32
-            }
-            HardLinkTarget::Dataset(_) | HardLinkTarget::Group(_) => 0,
-        };
         let unseen = self.unseen_links.get(&target).copied().unwrap_or(0);
-        1 + kept
+        let carried = self.carried_links_to(self.object_header_addr(target)).len() as u32;
+        u32::from(life.tree_linked())
             + unseen
+            + carried
             + parents
                 .into_iter()
                 .filter(|&p| self.parent_alive(p))
                 .count() as u32
+    }
+
+    /// The group of each emitted link carried by its bytes that names the
+    /// header at `addr`: links the reopen read, which count as any other.
+    fn carried_links_to(&self, addr: u64) -> Vec<Option<usize>> {
+        if addr == 0 || addr == UNDEF_ADDR {
+            return Vec::new();
+        }
+        self.emitted_preserved_links(|l, _| (l.link.hard() == Some(addr)).then_some(l.parent))
+    }
+
+    /// Whether `target` keeps a link no path names once the groups `doomed`
+    /// are freed: one inside an object kept by its bytes, or one carried by
+    /// its bytes in a group that stays.
+    fn held_unnamed(&self, target: HardLinkTarget, doomed: &[usize]) -> bool {
+        self.unseen_links.contains_key(&target)
+            || self
+                .carried_links_to(self.object_header_addr(target))
+                .into_iter()
+                .any(|p| Self::outside(p, doomed))
+    }
+
+    /// Whether a user hard link outside the groups `doomed` names `target`,
+    /// and the slot of the first.
+    fn named_outside(&self, target: HardLinkTarget, doomed: &[usize]) -> Option<usize> {
+        self.hard_links_to(target)
+            .into_iter()
+            .find_map(|(slot, parent)| {
+                (self.hard_link_alive(parent, target) && Self::outside(parent, doomed))
+                    .then_some(slot)
+            })
     }
 
     /// The on-disk header address close keeps for dataset `index`, or `None`
@@ -11864,12 +11991,12 @@ impl Hdf5Writer {
         if self.rebuilds_shared_messages() {
             return None;
         }
-        let (deleted, addr) = {
+        let (freed, addr) = {
             let ds = self.ds(index);
             let m = ds.lock();
-            (m.deleted, m.obj_header_addr)
+            (m.life.freed(), m.obj_header_addr)
         };
-        (!deleted && self.header_clean(addr)).then_some(addr)
+        (!freed && self.header_clean(addr)).then_some(addr)
     }
 
     /// The object a path names, or `None` when nothing in the file does.
@@ -13109,7 +13236,7 @@ impl Hdf5Writer {
                     self.group_refs()
                         .into_iter()
                         .enumerate()
-                        .filter(|(_, g)| !g.lock().deleted)
+                        .filter(|(_, g)| g.lock().life.named())
                         .map(|(gi, _)| LinkScope::Group(gi)),
                 )
                 .collect(),
@@ -13321,13 +13448,13 @@ impl Hdf5Writer {
         };
         for (gi, grp) in self.group_refs().into_iter().enumerate() {
             let g = grp.lock();
-            if let (false, Some(addr)) = (g.deleted, self.header_on_disk(g.obj_header_addr)) {
+            if let (false, Some(addr)) = (g.life.freed(), self.header_on_disk(g.obj_header_addr)) {
                 walk.modelled.insert(addr, Some(gi));
             }
         }
         for ds in self.dataset_refs() {
             let m = ds.lock();
-            if let (false, Some(addr)) = (m.deleted, self.header_on_disk(m.obj_header_addr)) {
+            if let (false, Some(addr)) = (m.life.freed(), self.header_on_disk(m.obj_header_addr)) {
                 walk.modelled.insert(addr, None);
             }
         }
@@ -13628,10 +13755,11 @@ impl Hdf5Writer {
 
     /// The full path of a preserved link: its parent group's path plus its
     /// leaf name, in the no-leading-`/` form the registry uses; `None` when
-    /// its name is not UTF-8.
+    /// its name is not UTF-8 or no path reaches its group.
     fn preserved_link_full_path(&self, link: &PreservedLink) -> Option<String> {
         let name = std::str::from_utf8(&link.link.name).ok()?;
-        Some(self.link_full_path(link.parent, name))
+        self.parent_named(link.parent)
+            .then(|| self.link_full_path(link.parent, name))
     }
 
     /// The single owner of "which links does this group hold", in the order
@@ -13656,7 +13784,7 @@ impl Hdf5Writer {
                     std::collections::HashSet::new();
                 for grp in self.group_refs() {
                     let g = grp.lock();
-                    if g.deleted {
+                    if g.life.freed() {
                         continue;
                     }
                     datasets_in_subgroups.extend(g.child_datasets.iter().copied());
@@ -13665,7 +13793,7 @@ impl Hdf5Writer {
                 // yields each dataset's true index.
                 for (i, ds) in self.dataset_refs().into_iter().enumerate() {
                     let m = ds.lock();
-                    if m.deleted || datasets_in_subgroups.contains(&i) {
+                    if !m.life.tree_linked() || datasets_in_subgroups.contains(&i) {
                         continue;
                     }
                     // The leaf, never the registry path: a link name is one
@@ -13681,7 +13809,7 @@ impl Hdf5Writer {
                 }
                 for (gi, grp) in self.group_refs().into_iter().enumerate() {
                     let g = grp.lock();
-                    if g.deleted || g.parent.is_some() {
+                    if !g.life.tree_linked() || g.parent.is_some() {
                         continue;
                     }
                     let leaf_name = g.name.rsplit('/').next().unwrap_or(&g.name);
@@ -13708,7 +13836,7 @@ impl Hdf5Writer {
                 for ds_idx in child_datasets {
                     let ds = self.ds(ds_idx);
                     let m = ds.lock();
-                    if m.deleted {
+                    if !m.life.tree_linked() {
                         continue;
                     }
                     let leaf_name = m.name.rsplit('/').next().unwrap_or(&m.name);
@@ -13722,7 +13850,7 @@ impl Hdf5Writer {
                 for child_idx in child_groups {
                     let child_grp = self.grp(child_idx);
                     let g = child_grp.lock();
-                    if g.deleted {
+                    if !g.life.tree_linked() {
                         continue;
                     }
                     let leaf_name = g.name.rsplit('/').next().unwrap_or(&g.name);
@@ -13832,7 +13960,7 @@ impl Hdf5Writer {
         for grp in self.group_refs() {
             let name = {
                 let g = grp.lock();
-                if g.deleted {
+                if !g.life.named() {
                     continue;
                 }
                 g.name.clone()
@@ -14096,12 +14224,12 @@ impl Hdf5Writer {
     fn prepare_dense_links(&self) -> IoResult<()> {
         let mut scopes: Vec<(LinkScope, CreationOrder)> = Vec::new();
         for gi in 0..self.group_count() {
-            let (deleted, order) = {
+            let (freed, order) = {
                 let grp = self.grp(gi);
                 let g = grp.lock();
-                (g.deleted, g.track_order.links)
+                (g.life.freed(), g.track_order.links)
             };
-            if !deleted {
+            if !freed {
                 scopes.push((LinkScope::Group(gi), order));
             }
         }
@@ -14191,12 +14319,12 @@ impl Hdf5Writer {
         // path: the chain is what actually says which table has to exist first.
         let mut scopes: Vec<(usize, LinkScope, CreationOrder)> = Vec::new();
         for gi in 0..self.group_count() {
-            let (deleted, order, mut parent) = {
+            let (freed, order, mut parent) = {
                 let grp = self.grp(gi);
                 let g = grp.lock();
-                (g.deleted, g.track_order.links, g.parent)
+                (g.life.freed(), g.track_order.links, g.parent)
             };
-            if deleted || !self.uses_symbol_table(LinkScope::Group(gi)) {
+            if freed || !self.uses_symbol_table(LinkScope::Group(gi)) {
                 continue;
             }
             let mut depth = 1usize;
@@ -14276,7 +14404,7 @@ impl Hdf5Writer {
         for gi in 0..self.group_count() {
             let grp = self.grp(gi);
             let g = grp.lock();
-            if !g.deleted {
+            if !g.life.freed() {
                 map.insert(g.obj_header_addr, LinkScope::Group(gi));
             }
         }
@@ -16087,7 +16215,7 @@ impl Hdf5Writer {
                 append: None,
                 attributes: AttributeSet::default(),
                 filter_pipeline: None,
-                deleted: false,
+                life: Life::Named,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
@@ -16292,7 +16420,7 @@ impl Hdf5Writer {
                 append: None,
                 attributes: AttributeSet::default(),
                 filter_pipeline: None,
-                deleted: false,
+                life: Life::Named,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
@@ -16389,7 +16517,7 @@ impl Hdf5Writer {
                 append: None,
                 attributes: AttributeSet::default(),
                 filter_pipeline: None,
-                deleted: false,
+                life: Life::Named,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
@@ -16455,7 +16583,7 @@ impl Hdf5Writer {
                 append: None,
                 attributes: AttributeSet::default(),
                 filter_pipeline: None,
-                deleted: false,
+                life: Life::Named,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
@@ -16505,7 +16633,7 @@ impl Hdf5Writer {
                 append: None,
                 attributes: AttributeSet::default(),
                 filter_pipeline: None,
-                deleted: false,
+                life: Life::Named,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
@@ -16557,7 +16685,7 @@ impl Hdf5Writer {
                 compact: None,
                 attributes: AttributeSet::default(),
                 filter_pipeline: None,
-                deleted: false,
+                life: Life::Named,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
@@ -18098,7 +18226,7 @@ impl Hdf5Writer {
         }
         let ds = self.ds(index);
         let m = ds.lock();
-        if m.deleted {
+        if m.life.freed() {
             return Err(crate::io::IoError::NotFound(format!(
                 "dataset '{}' has been deleted",
                 m.name
@@ -18241,13 +18369,13 @@ impl Hdf5Writer {
     fn path_of_header_address(&self, addr: u64) -> IoResult<String> {
         for ds in self.dataset_refs() {
             let m = ds.lock();
-            if !m.deleted && m.obj_header_addr == addr && self.header_on_disk(addr).is_some() {
+            if m.life.named() && m.obj_header_addr == addr && self.header_on_disk(addr).is_some() {
                 return Ok(m.name.clone());
             }
         }
         for grp in self.group_refs() {
             let g = grp.lock();
-            if !g.deleted && g.obj_header_addr == addr && self.header_on_disk(addr).is_some() {
+            if g.life.named() && g.obj_header_addr == addr && self.header_on_disk(addr).is_some() {
                 return Ok(g.name.clone());
             }
         }
@@ -19009,7 +19137,7 @@ impl Hdf5Writer {
                 compact: None,
                 attributes: AttributeSet::default(),
                 filter_pipeline: None,
-                deleted: false,
+                life: Life::Named,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
@@ -19124,7 +19252,7 @@ impl Hdf5Writer {
                 compact: None,
                 attributes: AttributeSet::default(),
                 filter_pipeline: None,
-                deleted: false,
+                life: Life::Named,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
@@ -20702,7 +20830,7 @@ impl Hdf5Writer {
                 compact: None,
                 attributes: AttributeSet::default(),
                 filter_pipeline: pipeline,
-                deleted: false,
+                life: Life::Named,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
@@ -20846,7 +20974,7 @@ impl Hdf5Writer {
                 compact: None,
                 attributes: AttributeSet::default(),
                 filter_pipeline: None,
-                deleted: false,
+                life: Life::Named,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
@@ -20909,7 +21037,7 @@ impl Hdf5Writer {
                 compact: None,
                 attributes: AttributeSet::default(),
                 filter_pipeline: None,
-                deleted: false,
+                life: Life::Named,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
@@ -20980,7 +21108,7 @@ impl Hdf5Writer {
                 compact: None,
                 attributes: AttributeSet::default(),
                 filter_pipeline: Some(pipeline),
-                deleted: false,
+                life: Life::Named,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
@@ -21058,7 +21186,7 @@ impl Hdf5Writer {
                 compact: None,
                 attributes: AttributeSet::default(),
                 filter_pipeline: pipeline,
-                deleted: false,
+                life: Life::Named,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
@@ -21174,7 +21302,7 @@ impl Hdf5Writer {
                 compact: None,
                 attributes: AttributeSet::default(),
                 filter_pipeline: pipeline,
-                deleted: false,
+                life: Life::Named,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
@@ -21360,7 +21488,7 @@ impl Hdf5Writer {
                 compact: None,
                 attributes: AttributeSet::default(),
                 filter_pipeline: Some(pipeline),
-                deleted: false,
+                life: Life::Named,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
@@ -23055,7 +23183,7 @@ impl Hdf5Writer {
             let placed: Vec<usize> = members
                 .iter()
                 .copied()
-                .filter(|&i| !self.ds(i).lock().deleted)
+                .filter(|&i| !self.ds(i).lock().life.freed())
                 .collect();
             for &i in &placed {
                 self.flush_append_buffer(i)?;
@@ -23065,7 +23193,7 @@ impl Hdf5Writer {
                 LiveRead::Session(index) => {
                     let ds = self.ds(index);
                     let m = ds.lock();
-                    if m.deleted {
+                    if !m.life.named() {
                         return Err(crate::io::IoError::NotFound(m.name.clone()).into());
                     }
                     m.name.clone()
@@ -23306,20 +23434,20 @@ impl Hdf5Writer {
         let mut group_aliases = HashMap::new();
         let mut dataset_aliases: HashMap<usize, Vec<String>> = HashMap::new();
         for l in self.hard_links_vec() {
-            if !self.parent_alive(l.parent) {
+            if !self.parent_named(l.parent) {
                 continue;
             }
             match l.target {
                 HardLinkTarget::Group(gi) => {
-                    let (deleted, first) = {
+                    let (named, first) = {
                         let group = self.grp(gi);
                         let group = group.lock();
                         (
-                            group.deleted,
+                            group.life.named(),
                             group.name.trim_start_matches('/').to_string(),
                         )
                     };
-                    if !deleted {
+                    if named {
                         group_aliases.insert(self.hard_link_full_path(&l), first);
                     }
                 }
@@ -23624,7 +23752,7 @@ impl Hdf5Writer {
         }
         for grp in self.group_refs() {
             let g = grp.lock();
-            if let (false, Some(addr)) = (g.deleted, self.header_on_disk(g.obj_header_addr)) {
+            if let (true, Some(addr)) = (g.life.named(), self.header_on_disk(g.obj_header_addr)) {
                 paths
                     .entry(addr)
                     .or_insert_with(|| format!("/{}", g.name.trim_start_matches('/')));
@@ -23632,12 +23760,12 @@ impl Hdf5Writer {
         }
         for ds in self.dataset_refs() {
             let m = ds.lock();
-            if let (false, Some(addr)) = (m.deleted, self.header_on_disk(m.obj_header_addr)) {
+            if let (true, Some(addr)) = (m.life.named(), self.header_on_disk(m.obj_header_addr)) {
                 paths.entry(addr).or_insert_with(|| format!("/{}", m.name));
             }
         }
         for t in self.committed_datatypes_vec() {
-            let Some(link) = t.links.iter().find(|l| self.parent_alive(l.parent)) else {
+            let Some(link) = t.links.iter().find(|l| self.parent_named(l.parent)) else {
                 continue;
             };
             if self.header_on_disk(t.addr()).is_some() {
@@ -23898,7 +24026,7 @@ impl Hdf5Writer {
     fn has_v110_chunk_index(&self) -> bool {
         self.dataset_refs().iter().any(|d| {
             let m = d.lock();
-            !m.deleted
+            !m.life.freed()
                 && m.chunk_index_kind()
                     .is_some_and(|k| k != ChunkIndexKind::BtreeV1)
         })
@@ -24052,7 +24180,7 @@ impl Hdf5Writer {
             let is_indexed = {
                 let ds = self.ds(i);
                 let m = ds.lock();
-                !m.deleted && m.is_chunked()
+                !m.life.freed() && m.is_chunked()
             };
             if is_indexed {
                 self.flush_dataset(i)?;
@@ -24094,7 +24222,7 @@ impl Hdf5Writer {
         // Every live dataset's, written here or kept: an append rewrites its
         // header in place around the set it publishes now.
         let live = (0..self.dataset_count())
-            .filter(|&i| !self.ds(i).lock().deleted)
+            .filter(|&i| !self.ds(i).lock().life.freed())
             .map(AttrScope::Dataset);
         let written: Vec<AttrScope> = self
             .attribute_scopes(&plan)
@@ -24144,7 +24272,7 @@ impl Hdf5Writer {
     /// dataset's fill value (zeros when none is defined).
     fn flush_append_buffers(&mut self) -> IoResult<()> {
         for i in 0..self.dataset_count() {
-            if self.ds(i).lock().deleted {
+            if self.ds(i).lock().life.freed() {
                 continue;
             }
             self.flush_append_buffer(i)?;
@@ -24184,7 +24312,7 @@ impl Hdf5Writer {
             let ds = self.ds(i);
             let unflushed = {
                 let m = ds.lock();
-                !m.deleted && m.index_unflushed() == Some(true)
+                !m.life.freed() && m.index_unflushed() == Some(true)
             };
             if unflushed {
                 self.flush_dataset_synced(i, sync)?;
@@ -24267,7 +24395,7 @@ impl Hdf5Writer {
     fn rewritten_datasets(&self, moved_types: &HashSet<usize>) -> Vec<usize> {
         let mut rewritten = Vec::new();
         for i in 0..self.dataset_count() {
-            let (deleted, shares_moved) = {
+            let (freed, shares_moved) = {
                 let ds = self.ds(i);
                 let m = ds.lock();
                 let moved = m
@@ -24280,9 +24408,9 @@ impl Hdf5Writer {
                             .filter_map(|a| self.attribute_type(a)),
                     )
                     .any(|t| moved_types.contains(&t));
-                (m.deleted, moved)
+                (m.life.freed(), moved)
             };
-            if deleted {
+            if freed {
                 continue;
             }
             if self
@@ -24376,12 +24504,12 @@ impl Hdf5Writer {
             .collect();
         let mut groups = Vec::new();
         for gi in 0..self.group_count() {
-            let (deleted, addr) = {
+            let (freed, addr) = {
                 let grp = self.grp(gi);
                 let g = grp.lock();
-                (g.deleted, g.obj_header_addr)
+                (g.life.freed(), g.obj_header_addr)
             };
-            if !deleted && !self.header_clean(addr) {
+            if !freed && !self.header_clean(addr) {
                 groups.push(gi);
             }
         }
@@ -24415,7 +24543,7 @@ impl Hdf5Writer {
             self.object_link_count(HardLinkTarget::Root),
         )];
         for i in 0..self.dataset_count() {
-            if !self.ds(i).lock().deleted {
+            if !self.ds(i).lock().life.freed() {
                 let target = HardLinkTarget::Dataset(i);
                 objects.push((
                     self.object_header_addr(target),
@@ -24424,7 +24552,7 @@ impl Hdf5Writer {
             }
         }
         for gi in 0..self.group_count() {
-            if !self.grp(gi).lock().deleted {
+            if !self.grp(gi).lock().life.freed() {
                 let target = HardLinkTarget::Group(gi);
                 objects.push((
                     self.object_header_addr(target),
@@ -24476,14 +24604,14 @@ impl Hdf5Writer {
         for gi in 0..self.group_count() {
             let grp = self.grp(gi);
             let g = grp.lock();
-            if !g.deleted && names_moved(g.attributes.modelled()) {
+            if !g.life.freed() && names_moved(g.attributes.modelled()) {
                 holders.push(AttrScope::Group(gi));
             }
         }
         for i in 0..self.dataset_count() {
             let ds = self.ds(i);
             let m = ds.lock();
-            if !m.deleted && names_moved(m.attributes.modelled()) {
+            if !m.life.freed() && names_moved(m.attributes.modelled()) {
                 holders.push(AttrScope::Dataset(i));
             }
         }

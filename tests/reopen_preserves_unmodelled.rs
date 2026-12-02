@@ -1400,42 +1400,51 @@ fn links_inside_a_group_kept_by_its_bytes_stay_counted() {
     }
 }
 
-/// The same links bound a delete: freeing `d` or `kid` once the last name this
-/// writer sees is gone would leave the kept group's links naming freed space,
-/// so the delete is refused and leaves both untouched. A delete another
-/// registered link survives is still a rename.
+/// The same links hold what they name: once its last name this writer sees
+/// is gone, `d` or `kid` stays where it is, counted once by the kept group's
+/// link, as libhdf5's own delete leaves it (`H5O__link_oh`, H5Oint.c:836-852
+/// at eeba6ab8). A delete another registered link survives is still a rename.
 #[test]
-fn a_delete_that_would_free_an_object_a_kept_group_links_is_refused() {
+fn a_delete_keeps_an_object_a_kept_group_links() {
     let Some(py) = python() else { return };
     for libver in ["earliest", "latest"] {
         let dir = tmp_dir("unseen_delete");
         let work = kept_group_fixture(py, &dir, libver);
         let orig = dir.join("orig.h5");
+        py_run(
+            py,
+            &orig,
+            &work,
+            "for path in (ORIG, WORK):\n\
+             \x20   with h5py.File(path, 'r+') as f:\n\
+             \x20       refs = [f['d'].ref, f['kid'].ref]\n\
+             \x20       f.attrs.create('refs', refs, dtype=h5py.ref_dtype)\n",
+        );
         {
             let file = rust_hdf5::H5File::open_rw(&work).expect("open_rw");
-            for (what, err) in [
-                ("d", file.delete_dataset("d").err()),
-                ("kid", file.delete_group("kid").err()),
-            ] {
-                let msg = err.unwrap_or_else(|| panic!("deleting {what} must be refused"));
-                assert!(
-                    msg.to_string().contains("keeps by their bytes"),
-                    "{what}: {msg}"
-                );
-            }
             file.root_group().link("d2", "d").expect("link d2");
             file.delete_dataset("d").expect("a rename to d2");
+            file.delete_dataset("d2").expect("delete d2");
+            file.delete_group("kid").expect("delete kid");
             file.close().unwrap();
         }
         py_run(
             py,
             &orig,
             &work,
-            "with h5py.File(WORK, 'r') as f:\n\
-             \x20   assert 'd' not in f\n\
-             \x20   assert list(f['d2'][...]) == [0, 1, 2]\n\
-             \x20   assert h5py.h5o.get_info(f['d2'].id).rc == 2, h5py.h5o.get_info(f['d2'].id).rc\n\
-             \x20   assert h5py.h5o.get_info(f['kid'].id).rc == 2, h5py.h5o.get_info(f['kid'].id).rc\n",
+            "with h5py.File(ORIG, 'r+') as f:\n\
+             \x20   f['d2'] = f['d']\n\
+             \x20   del f['d']\n\
+             \x20   del f['d2']\n\
+             \x20   del f['kid']\n\
+             def answers(path):\n\
+             \x20   with h5py.File(path, 'r') as f:\n\
+             \x20       d, kid = (f[r] for r in f.attrs['refs'])\n\
+             \x20       infos = [h5py.h5o.get_info(o.id) for o in (d, kid)]\n\
+             \x20       return sorted(f.keys()), d[...].tolist(), [(i.rc, i.addr) for i in infos]\n\
+             got, want = answers(WORK), answers(ORIG)\n\
+             assert got == want, (got, want)\n\
+             assert want[1] == [0, 1, 2] and [rc for rc, _ in want[2]] == [1, 1], want\n",
         );
         std::fs::remove_dir_all(&dir).ok();
     }

@@ -836,7 +836,7 @@ impl SwmrWriter {
     fn write_band_buffers(&mut self, tail: Tail) -> IoResult<()> {
         let indices: Vec<usize> = self.band_buffers.keys().copied().collect();
         for ds_index in indices {
-            if self.writer.ds(ds_index).lock().deleted {
+            if self.writer.ds(ds_index).lock().life.freed() {
                 self.band_buffers.remove(&ds_index);
                 continue;
             }
@@ -879,7 +879,7 @@ impl SwmrWriter {
             let is_indexed = {
                 let ds = self.writer.ds(i);
                 let m = ds.lock();
-                !m.deleted
+                !m.life.freed()
                     && (m.chunked.is_some() || m.fixed_array.is_some() || m.btree_v2.is_some())
             };
             if is_indexed {
@@ -894,7 +894,7 @@ impl SwmrWriter {
                 let rewrite = {
                     let ds = self.writer.ds(i);
                     let m = ds.lock();
-                    !m.deleted && self.writer.header_on_disk(m.obj_header_addr).is_some()
+                    !m.life.freed() && self.writer.header_on_disk(m.obj_header_addr).is_some()
                 };
                 if rewrite {
                     self.writer.write_dataset_header_inplace(i)?;
@@ -1372,7 +1372,7 @@ mod swmr_hardlink_tests {
         };
         let sentinel = vec![0xABu8; size];
         w.writer_mut().handle().write_at(addr, &sentinel).unwrap();
-        w.writer_mut().ds(gone).lock().deleted = true;
+        w.writer_mut().ds(gone).lock().life = crate::io::writer::Life::Freed;
         // The root loses the link, as the delete this stands in for takes it.
         w.writer_mut().relink(crate::io::writer::LinkScope::Root);
 
