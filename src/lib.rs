@@ -107,6 +107,7 @@ pub mod group;
 #[cfg(feature = "mmap")]
 pub mod mapped;
 pub mod named_datatype;
+pub(crate) mod path;
 pub mod swmr;
 pub mod types;
 

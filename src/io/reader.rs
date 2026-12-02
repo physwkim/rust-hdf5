@@ -528,25 +528,17 @@ enum Rewrite<'a> {
 
 /// Resolve a soft link's value against the group the link lives in, the way
 /// `H5G_traverse` does: a value starting with `/` is absolute, anything else
-/// is relative to that group. `.` and `..` components fold. The result has no
-/// leading `/`.
+/// is relative to that group, and each component is a step of
+/// [`crate::path::components`]. The result has no leading `/`.
 pub(crate) fn resolve_link_value(link_path: &str, value: &str) -> String {
     let mut components: Vec<&str> = Vec::new();
     if !value.starts_with('/') {
         // The link's own parent group is everything before its last component.
         if let Some(parent) = link_path.rsplit_once('/').map(|(p, _)| p) {
-            components.extend(parent.split('/').filter(|c| !c.is_empty()));
+            components.extend(crate::path::components(parent));
         }
     }
-    for component in value.split('/') {
-        match component {
-            "" | "." => {}
-            ".." => {
-                components.pop();
-            }
-            c => components.push(c),
-        }
-    }
+    components.extend(crate::path::components(value));
     components.join("/")
 }
 
