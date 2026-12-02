@@ -3787,11 +3787,11 @@ fn big_endian_datasets_from_h5py_read_as_values() {
     std::fs::remove_file(&path).ok();
 }
 
-/// A compound element cannot be swapped as a unit, so a typed read of one
-/// that stores big-endian members is refused instead of returning the bytes
-/// as if they were host order. Its raw image is still available.
+/// A typed read of a compound that stores big-endian members converts each
+/// member to the host order, as libhdf5 reads it into the compound of its
+/// layout with host-order members; its raw image stays the stored one.
 #[test]
-fn big_endian_compound_from_h5py_is_refused_by_typed_reads() {
+fn big_endian_compound_from_h5py_reads_member_by_member() {
     let Some(py) = python() else { return };
     let path = tmp("big_endian_compound");
     write_with_h5py(
@@ -3803,12 +3803,17 @@ fn big_endian_compound_from_h5py_is_refused_by_typed_reads() {
 
     let file = H5File::open(&path).unwrap();
     let ds = file.dataset("recs").unwrap();
-    let err = ds
-        .read_raw::<u64>()
-        .expect_err("a big-endian compound was reinterpreted as a host-order u64")
-        .to_string();
-    assert!(err.contains("read_raw_bytes"), "got: {err}");
-    assert_eq!(ds.read_raw_bytes().unwrap().len(), 16);
+    let host = |x: i32, y: i32| {
+        let mut image = [0; 8];
+        image[..4].copy_from_slice(&x.to_ne_bytes());
+        image[4..].copy_from_slice(&y.to_ne_bytes());
+        u64::from_ne_bytes(image)
+    };
+    assert_eq!(ds.read_raw::<u64>().unwrap(), [host(1, 2), host(3, 4)]);
+    assert_eq!(
+        ds.read_raw_bytes().unwrap(),
+        [0, 0, 0, 1, 0, 0, 0, 2, 0, 0, 0, 3, 0, 0, 0, 4]
+    );
     std::fs::remove_file(&path).ok();
 }
 

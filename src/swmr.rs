@@ -1096,8 +1096,13 @@ impl SwmrFileReader {
         // As the non-SWMR full read: the image lands in the vector this
         // returns rather than in a byte buffer copied into it afterwards.
         crate::io::reader::read_image_into_new(total / es, |image| {
-            found.read_raw_into(&view, image, crate::io::file_handle::ReadDst::Fresh)?;
-            crate::dataset::to_host_byte_order(image, &info.datatype, es)
+            crate::dataset::read_host_image(
+                image,
+                &info.datatype,
+                es,
+                crate::io::file_handle::ReadDst::Fresh,
+                |buf, dst| Ok(found.read_raw_into(&view, buf, dst)?),
+            )
         })
     }
 
@@ -1260,10 +1265,10 @@ fn check_element_width<T: H5Type>(info: &DatasetReadInfo) -> Result<()> {
 }
 
 /// Reinterpret a raw byte buffer as a typed vector. The buffer length must
-/// be a whole multiple of `T`'s element size, and the stored byte order is
-/// converted to the host's first — reinterpretation is only the stored value
-/// when the two agree.
-fn bytes_to_typed<T: H5Type>(mut raw: Vec<u8>, datatype: &DatatypeMessage) -> Result<Vec<T>> {
+/// be a whole multiple of `T`'s element size, and the stored image is
+/// converted to the host's first ([`read_host_image`](crate::dataset::read_host_image))
+/// — reinterpretation is only the stored value when the two agree.
+fn bytes_to_typed<T: H5Type>(raw: Vec<u8>, datatype: &DatatypeMessage) -> Result<Vec<T>> {
     let es = T::element_size();
     if es == 0 || !raw.len().is_multiple_of(es) {
         return Err(crate::error::Hdf5Error::TypeMismatch(format!(
@@ -1271,16 +1276,18 @@ fn bytes_to_typed<T: H5Type>(mut raw: Vec<u8>, datatype: &DatatypeMessage) -> Re
             raw.len()
         )));
     }
-    crate::dataset::to_host_byte_order(&mut raw, datatype, es)?;
-    let count = raw.len() / es;
-    let mut result = Vec::<T>::with_capacity(count);
-    // Safety: `T: H5Type` is a `Copy` POD primitive exactly `element_size()`
-    // bytes wide, so the byte buffer is a valid array of `count` `T`s.
-    unsafe {
-        std::ptr::copy_nonoverlapping(raw.as_ptr(), result.as_mut_ptr() as *mut u8, raw.len());
-        result.set_len(count);
-    }
-    Ok(result)
+    crate::io::reader::read_image_into_new(raw.len() / es, |image| {
+        crate::dataset::read_host_image(
+            image,
+            datatype,
+            es,
+            crate::io::file_handle::ReadDst::Fresh,
+            |buf, _| {
+                buf.copy_from_slice(&raw);
+                Ok(())
+            },
+        )
+    })
 }
 
 /// The array attribute message for `values` of shape `dims`, whose product

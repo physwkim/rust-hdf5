@@ -1421,7 +1421,7 @@ pub(crate) const FOREIGN_BYTE_ORDER: ByteOrder = if matches!(HOST_BYTE_ORDER, By
 };
 
 /// What a typed access has to do with an element image of a given datatype.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, PartialEq, Debug)]
 enum ByteOrderAction {
     /// Stored order is the host's: the image is already the typed value.
     Keep,
@@ -1431,7 +1431,11 @@ enum ByteOrderAction {
     /// stored leading bit, other fields), whose value no reordering of its
     /// bytes gives: a read refuses it, a write converts to it.
     SoftFloat,
-    /// A composite storing something in this order, the foreign one or VAX.
+    /// A composite storing members in the foreign order: this, the same
+    /// datatype with them in the host's, is the datatype of its host image,
+    /// to and from which each element converts member by member.
+    Members(DatatypeMessage),
+    /// A composite storing something in an order it has no host image in.
     Refuse(ByteOrder),
 }
 
@@ -1439,10 +1443,6 @@ enum ByteOrderAction {
 ///
 /// The single owner of the rule; both directions ask it, so a type a read
 /// converts is exactly a type a write converts.
-///
-/// A composite element cannot be swapped as a unit — its members have their
-/// own orders and offsets — so one that touches the foreign order is refused
-/// rather than silently passed through in the wrong order.
 fn byte_order_action(datatype: &DatatypeMessage, width: usize) -> ByteOrderAction {
     if matches!(datatype, DatatypeMessage::FloatingPoint { .. }) && datatype.ieee_format().is_none()
     {
@@ -1451,11 +1451,61 @@ fn byte_order_action(datatype: &DatatypeMessage, width: usize) -> ByteOrderActio
     match datatype.scalar_byte_order() {
         Some(order) if order == FOREIGN_BYTE_ORDER && width > 1 => ByteOrderAction::SwapElements,
         Some(_) => ByteOrderAction::Keep,
-        None => [FOREIGN_BYTE_ORDER, ByteOrder::Vax]
+        None if ![FOREIGN_BYTE_ORDER, ByteOrder::Vax]
             .into_iter()
-            .find(|&order| datatype.contains_byte_order(order))
-            .map_or(ByteOrderAction::Keep, ByteOrderAction::Refuse),
+            .any(|order| datatype.contains_byte_order(order)) =>
+        {
+            ByteOrderAction::Keep
+        }
+        None => {
+            let mut host = datatype.clone();
+            match put_in_host_order(&mut host) {
+                Ok(()) => ByteOrderAction::Members(host),
+                Err(order) => ByteOrderAction::Refuse(order),
+            }
+        }
     }
+}
+
+/// Put each scalar `datatype` holds in the host byte order, an enum's values
+/// with its base; `Err` names the order of one that has no host image: a VAX
+/// float, or a scalar in the foreign order inside a variable-length
+/// sequence, whose element is a heap reference rather than its values.
+fn put_in_host_order(datatype: &mut DatatypeMessage) -> std::result::Result<(), ByteOrder> {
+    use DatatypeMessage as D;
+    match datatype {
+        D::FixedPoint { byte_order, .. }
+        | D::FloatingPoint { byte_order, .. }
+        | D::BitField { byte_order, .. } => {
+            if *byte_order == ByteOrder::Vax {
+                return Err(ByteOrder::Vax);
+            }
+            *byte_order = HOST_BYTE_ORDER;
+        }
+        D::Enum { base, members } => {
+            if base.scalar_byte_order() == Some(FOREIGN_BYTE_ORDER) {
+                members.iter_mut().for_each(|m| m.value.reverse());
+            }
+            put_in_host_order(base)?;
+        }
+        D::Array { base, .. } => put_in_host_order(base)?,
+        D::Compound { members, .. } => {
+            for m in members {
+                put_in_host_order(&mut m.datatype)?;
+            }
+        }
+        D::VarLenSequence { base } => {
+            if let Some(order) = [FOREIGN_BYTE_ORDER, ByteOrder::Vax]
+                .into_iter()
+                .find(|&order| base.contains_byte_order(order))
+            {
+                return Err(order);
+            }
+        }
+        D::Opaque { .. } | D::FixedString { .. } | D::VarLenString { .. } | D::Reference { .. } => {
+        }
+    }
+    Ok(())
 }
 
 /// Why the stored image of an element is not already the host image of a
@@ -1463,8 +1513,8 @@ fn byte_order_action(datatype: &DatatypeMessage, width: usize) -> ByteOrderActio
 /// be memcpy-ing bytes it does not touch.
 ///
 /// The two ways a stored element can need work before it is a value are the
-/// two conversions a copying read performs in place: a byte-order swap
-/// ([`to_host_byte_order`]) and the n-bit/scale-offset unpacking
+/// two conversions a copying read performs: a byte-order swap or member
+/// conversion ([`read_host_image`]) and the n-bit/scale-offset unpacking
 /// (`Hdf5Reader::apply_post_filter_conversion`). Asking one question of both
 /// is what lets a zero-copy view refuse exactly the datatypes a copying read
 /// would have had to rewrite.
@@ -1476,7 +1526,7 @@ pub(crate) fn stored_image_mismatch(
     match byte_order_action(datatype, width) {
         ByteOrderAction::SwapElements => return Some("they are stored in the foreign byte order"),
         ByteOrderAction::SoftFloat => return Some("they are floats in a layout no Rust float has"),
-        ByteOrderAction::Refuse(_) => {
+        ByteOrderAction::Members(_) | ByteOrderAction::Refuse(_) => {
             return Some("it is a composite storing members in another byte order")
         }
         ByteOrderAction::Keep => {}
@@ -1487,45 +1537,63 @@ pub(crate) fn stored_image_mismatch(
     None
 }
 
-/// Put a raw element image into host byte order, in place, for a typed read.
+/// Read with `read`, which fills a buffer with the stored image of a typed
+/// read's elements, their host image into `out`: the image a `T` holding
+/// each stored value has, which a typed read reinterprets.
 ///
-/// Every path that reinterprets the on-disk image as `T` — `read_raw`,
-/// `read_slice`, `read_raw_into`, `read_slice_into` and their SWMR
-/// counterparts — passes through here. Reinterpretation only yields the
-/// stored value when the stored order is the host's.
+/// Every path that reinterprets the stored image as `T` — `read_raw`,
+/// `read_slice`, `read_hyperslab`, `read_points`, `read_raw_into`,
+/// `read_slice_into` and their SWMR counterparts — reads through here.
+///
+/// A composite storing members in the foreign order converts to its
+/// host-order twin as `H5Dread` converts it with that twin as the memory
+/// type, over the bytes `out` holds when the caller gave it and over zeros
+/// when it is this read's own (H5Tconv_compound.c:924-928, H5Dscatgath.c:
+/// 551-553 at eeba6ab8).
 ///
 /// A refused datatype is one no reinterpretation can decode;
 /// [`H5Dataset::read_raw_bytes`] hands over the image for the caller to
 /// decode member by member.
 ///
 /// `width` is the element size, already checked equal to `T::element_size()`.
-pub(crate) fn to_host_byte_order(
-    bytes: &mut [u8],
+pub(crate) fn read_host_image(
+    out: &mut [u8],
     datatype: &DatatypeMessage,
     width: usize,
+    dst: ReadDst,
+    read: impl FnOnce(&mut [u8], ReadDst) -> Result<()>,
 ) -> Result<()> {
     match byte_order_action(datatype, width) {
-        ByteOrderAction::Keep => {}
+        ByteOrderAction::Keep => read(out, dst),
         ByteOrderAction::SwapElements => {
-            for elem in bytes.chunks_exact_mut(width) {
+            read(out, dst)?;
+            for elem in out.chunks_exact_mut(width) {
                 elem.reverse();
             }
+            Ok(())
         }
-        ByteOrderAction::SoftFloat => {
-            return Err(Hdf5Error::TypeMismatch(format!(
-                "dataset datatype {datatype} stores floats in a layout no Rust float has, which \
-                 a typed read cannot reinterpret; read_numeric_as() converts them"
-            )))
+        ByteOrderAction::Members(host) => {
+            let mut stored = vec![0; out.len()];
+            read(&mut stored, ReadDst::Fresh)?;
+            let Some(conversion) = Conversion::between(datatype, &host)? else {
+                out.copy_from_slice(&stored);
+                return Ok(());
+            };
+            if dst == ReadDst::Fresh {
+                out.fill(0);
+            }
+            Ok(conversion.apply(&stored, out)?)
         }
-        ByteOrderAction::Refuse(order) => {
-            return Err(Hdf5Error::TypeMismatch(format!(
-                "dataset datatype {datatype} stores {order:?} values, which a typed read \
-                 cannot reinterpret element by element; read_raw_bytes() returns the image to \
-                 decode member by member"
-            )))
-        }
+        ByteOrderAction::SoftFloat => Err(Hdf5Error::TypeMismatch(format!(
+            "dataset datatype {datatype} stores floats in a layout no Rust float has, which a \
+             typed read cannot reinterpret; read_numeric_as() converts them"
+        ))),
+        ByteOrderAction::Refuse(order) => Err(Hdf5Error::TypeMismatch(format!(
+            "dataset datatype {datatype} stores {order:?} values, which a typed read cannot \
+             reinterpret element by element; read_raw_bytes() returns the image to decode \
+             member by member"
+        ))),
     }
-    Ok(())
 }
 
 /// The stored byte image of each variable-length sequence in a batch.
@@ -1621,6 +1689,9 @@ pub(crate) fn stored_image<'a, T: H5Type>(
 /// A VAX float has no host image, so each element's is taken as the IEEE
 /// float of its width, an `f32` or an `f64`, and converted to the words
 /// libhdf5 1.14.6 stores for it (H5Tconv_float.c:580-594 at hdf5_1.14.6).
+/// A composite storing members in the foreign order converts from its
+/// host-order twin member by member over zeros, as `H5O_fill_convert`
+/// converts a fill value (H5Ofill.c:986-988 at eeba6ab8).
 ///
 /// `width` is the element size.
 pub(crate) fn to_stored_byte_order<'a>(
@@ -1669,6 +1740,14 @@ pub(crate) fn to_stored_byte_order<'a>(
                 float_conv::store(stored, order, e);
             }
             Ok(std::borrow::Cow::Owned(owned))
+        }
+        ByteOrderAction::Members(host) => {
+            let mut stored = vec![0; bytes.len()];
+            match Conversion::between(&host, datatype)? {
+                Some(conversion) => conversion.apply(bytes, &mut stored)?,
+                None => stored.copy_from_slice(bytes),
+            }
+            Ok(std::borrow::Cow::Owned(stored))
         }
         ByteOrderAction::Refuse(order) => Err(Hdf5Error::TypeMismatch(format!(
             "dataset datatype {datatype} stores {order:?} values, which a typed write cannot \
@@ -3674,8 +3753,15 @@ impl H5Dataset {
             // are touched once instead of being read into a byte buffer and
             // copied into a second one of the same size.
             read_image_into_new(count, |image| {
-                found.read_slice_into(&view, &starts_u64, &counts_u64, image, ReadDst::Fresh)?;
-                to_host_byte_order(image, &info.datatype, T::element_size())
+                read_host_image(
+                    image,
+                    &info.datatype,
+                    T::element_size(),
+                    ReadDst::Fresh,
+                    |buf, dst| {
+                        Ok(found.read_slice_into(&view, &starts_u64, &counts_u64, buf, dst)?)
+                    },
+                )
             })
         })
     }
@@ -3732,8 +3818,13 @@ impl H5Dataset {
                 .collect();
             let n = element_count(&selected, "selection")?;
             read_image_into_new(n, |image| {
-                found.read_hyperslab_into(&view, &hyperslab, image)?;
-                to_host_byte_order(image, &found.info().datatype, T::element_size())
+                read_host_image(
+                    image,
+                    &found.info().datatype,
+                    T::element_size(),
+                    ReadDst::Fresh,
+                    |buf, _| Ok(found.read_hyperslab_into(&view, &hyperslab, buf)?),
+                )
             })
         })
     }
@@ -3766,8 +3857,13 @@ impl H5Dataset {
             let found = reader.locate(name)?;
             let view = found.read_view()?;
             read_image_into_new(points_u64.len(), |image| {
-                found.read_points_into(&view, &points_u64, image, ReadDst::Fresh)?;
-                to_host_byte_order(image, &found.info().datatype, T::element_size())
+                read_host_image(
+                    image,
+                    &found.info().datatype,
+                    T::element_size(),
+                    ReadDst::Fresh,
+                    |buf, dst| Ok(found.read_points_into(&view, &points_u64, buf, dst)?),
+                )
             })
         })
     }
@@ -4226,8 +4322,13 @@ impl H5Dataset {
             // bytes are touched once rather than being zeroed, read, and
             // then copied into a second buffer of the same size.
             read_image_into_new(total / T::element_size(), |image| {
-                found.read_raw_into(&view, image, ReadDst::Fresh)?;
-                to_host_byte_order(image, datatype, T::element_size())
+                read_host_image(
+                    image,
+                    datatype,
+                    T::element_size(),
+                    ReadDst::Fresh,
+                    |buf, dst| Ok(found.read_raw_into(&view, buf, dst)?),
+                )
             })
         })
     }
@@ -4485,8 +4586,14 @@ impl H5Dataset {
             unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, byte_len) };
         self.read_with(|reader, name| {
             let found = reader.locate(name)?;
-            found.read_raw_into(&found.read_view()?, bytes, ReadDst::Reused)?;
-            to_host_byte_order(bytes, &found.info().datatype, T::element_size())
+            let view = found.read_view()?;
+            read_host_image(
+                bytes,
+                &found.info().datatype,
+                T::element_size(),
+                ReadDst::Reused,
+                |buf, dst| Ok(found.read_raw_into(&view, buf, dst)?),
+            )
         })
     }
 
@@ -4533,8 +4640,13 @@ impl H5Dataset {
         self.read_with(|reader, name| {
             let found = reader.locate(name)?;
             let view = found.read_view()?;
-            found.read_slice_into(&view, &starts_u64, &counts_u64, bytes, ReadDst::Reused)?;
-            to_host_byte_order(bytes, &found.info().datatype, T::element_size())
+            read_host_image(
+                bytes,
+                &found.info().datatype,
+                T::element_size(),
+                ReadDst::Reused,
+                |buf, dst| Ok(found.read_slice_into(&view, &starts_u64, &counts_u64, buf, dst)?),
+            )
         })
     }
 }
@@ -8260,15 +8372,21 @@ mod tests {
         }
     }
 
-    /// The typed read paths reinterpret the element image, so the stored order
-    /// has to be the host's first. A scalar is swapped; a composite cannot be
-    /// (its members have their own orders and offsets) and is refused.
-    #[test]
-    fn to_host_byte_order_converts_scalars_and_refuses_composites() {
-        use crate::dataset::{to_host_byte_order, FOREIGN_BYTE_ORDER, HOST_BYTE_ORDER};
+    /// A compound of one 4-byte member `x` stored in `order` at offset 0,
+    /// and one byte of padding.
+    fn padded_compound(order: crate::format::messages::datatype::ByteOrder) -> DatatypeMessage {
+        DatatypeMessage::Compound {
+            size: 5,
+            members: vec![CompoundMember {
+                name: "x".into(),
+                offset: 0,
+                datatype: uint(order, 4),
+            }],
+        }
+    }
 
-        let foreign = FOREIGN_BYTE_ORDER;
-        let int = |order, size| DatatypeMessage::FixedPoint {
+    fn uint(order: crate::format::messages::datatype::ByteOrder, size: u32) -> DatatypeMessage {
+        DatatypeMessage::FixedPoint {
             size,
             byte_order: order,
             signed: false,
@@ -8276,114 +8394,140 @@ mod tests {
             bit_precision: (size * 8) as u16,
             lsb_pad: BitPad::Zero,
             msb_pad: BitPad::Zero,
+        }
+    }
+
+    /// A compound holding a VAX float, which has no host image.
+    fn vax_compound() -> DatatypeMessage {
+        let mut vax = DatatypeMessage::f32_type();
+        if let DatatypeMessage::FloatingPoint { byte_order, .. } = &mut vax {
+            *byte_order = crate::format::messages::datatype::ByteOrder::Vax;
+        }
+        DatatypeMessage::Compound {
+            size: 4,
+            members: vec![CompoundMember {
+                name: "v".into(),
+                offset: 0,
+                datatype: vax,
+            }],
+        }
+    }
+
+    /// The typed read paths reinterpret the element image, so it has to be
+    /// the host's first. A scalar is swapped; a composite converts member by
+    /// member, over the bytes a caller's buffer holds and over zeros in the
+    /// read's own.
+    #[test]
+    fn read_host_image_converts_scalars_and_composites() {
+        use crate::dataset::{read_host_image, FOREIGN_BYTE_ORDER, HOST_BYTE_ORDER};
+        use crate::io::file_handle::ReadDst;
+
+        let foreign = FOREIGN_BYTE_ORDER;
+        let host = |stored: &[u8], dt: &DatatypeMessage, width, out: &mut [u8], dst| {
+            read_host_image(out, dt, width, dst, |buf, _| {
+                buf.copy_from_slice(stored);
+                Ok(())
+            })
+        };
+        let fresh = |stored: &[u8], dt: &DatatypeMessage, width| {
+            let mut out = vec![0xee; stored.len()];
+            host(stored, dt, width, &mut out, ReadDst::Fresh).map(|()| out)
         };
 
         // Foreign order: each element is reversed, elementwise.
-        let mut buf = [1u8, 2, 3, 4, 5, 6, 7, 8];
-        to_host_byte_order(&mut buf, &int(foreign, 4), 4).unwrap();
-        assert_eq!(buf, [4, 3, 2, 1, 8, 7, 6, 5]);
+        let got = fresh(&[1, 2, 3, 4, 5, 6, 7, 8], &uint(foreign, 4), 4).unwrap();
+        assert_eq!(got, [4, 3, 2, 1, 8, 7, 6, 5]);
 
         // Host order: untouched.
-        let mut buf = [1u8, 2, 3, 4];
-        to_host_byte_order(&mut buf, &int(HOST_BYTE_ORDER, 4), 4).unwrap();
-        assert_eq!(buf, [1, 2, 3, 4]);
+        let got = fresh(&[1, 2, 3, 4], &uint(HOST_BYTE_ORDER, 4), 4).unwrap();
+        assert_eq!(got, [1, 2, 3, 4]);
 
         // One byte wide: no order to convert.
-        let mut buf = [1u8, 2, 3, 4];
-        to_host_byte_order(&mut buf, &int(foreign, 1), 1).unwrap();
-        assert_eq!(buf, [1, 2, 3, 4]);
+        let got = fresh(&[1, 2, 3, 4], &uint(foreign, 1), 1).unwrap();
+        assert_eq!(got, [1, 2, 3, 4]);
 
         // An enum stores its values in its base type's order.
-        let mut buf = [1u8, 2];
         let enumeration = DatatypeMessage::Enum {
-            base: Box::new(int(foreign, 2)),
+            base: Box::new(uint(foreign, 2)),
             members: Vec::new(),
         };
-        to_host_byte_order(&mut buf, &enumeration, 2).unwrap();
-        assert_eq!(buf, [2, 1]);
+        assert_eq!(fresh(&[1, 2], &enumeration, 2).unwrap(), [2, 1]);
 
         // A string has no byte order at all.
-        let mut buf = *b"abcd";
-        to_host_byte_order(&mut buf, &DatatypeMessage::fixed_string(4), 4).unwrap();
-        assert_eq!(&buf, b"abcd");
+        let got = fresh(b"abcd", &DatatypeMessage::fixed_string(4), 4).unwrap();
+        assert_eq!(got, b"abcd");
 
-        // A compound whose members are all host-order is reinterpretable.
-        let compound = |order| DatatypeMessage::Compound {
-            size: 4,
-            members: vec![CompoundMember {
-                name: "x".into(),
-                offset: 0,
-                datatype: int(order, 4),
-            }],
-        };
-        let mut buf = [1u8, 2, 3, 4];
-        to_host_byte_order(&mut buf, &compound(HOST_BYTE_ORDER), 4).unwrap();
-        assert_eq!(buf, [1, 2, 3, 4]);
+        // A compound whose members are all host-order is the image itself,
+        // its padding included.
+        let image = [1u8, 2, 3, 4, 9];
+        let got = fresh(&image, &padded_compound(HOST_BYTE_ORDER), 5).unwrap();
+        assert_eq!(got, image);
 
-        // One that is not says so, rather than handing back the raw bytes.
-        let mut buf = [1u8, 2, 3, 4];
-        let err = to_host_byte_order(&mut buf, &compound(foreign), 4)
-            .expect_err("a foreign-order compound was reinterpreted")
+        // One that is not converts its members, its padding the
+        // destination's: zero in the read's own buffer, kept in the caller's.
+        let got = fresh(&image, &padded_compound(foreign), 5).unwrap();
+        assert_eq!(got, [4, 3, 2, 1, 0]);
+        let mut out = [0x77; 5];
+        host(
+            &image,
+            &padded_compound(foreign),
+            5,
+            &mut out,
+            ReadDst::Reused,
+        )
+        .unwrap();
+        assert_eq!(out, [4, 3, 2, 1, 0x77]);
+
+        // A VAX member has no host image and is refused.
+        let err = fresh(&[1, 2, 3, 4], &vax_compound(), 4)
+            .expect_err("a VAX compound was reinterpreted")
             .to_string();
         assert!(err.contains("read_raw_bytes"), "got: {err}");
-        assert_eq!(buf, [1, 2, 3, 4], "the refused image is left alone");
     }
 
     /// The write direction answers for exactly the types the read direction
     /// does — same classifier — and borrows the caller's bytes whenever the
     /// declared order is already the host's.
     #[test]
-    fn to_stored_byte_order_converts_scalars_and_refuses_composites() {
+    fn to_stored_byte_order_converts_scalars_and_composites() {
         use crate::dataset::{to_stored_byte_order, FOREIGN_BYTE_ORDER, HOST_BYTE_ORDER};
         use std::borrow::Cow;
 
-        let int = |order, size| DatatypeMessage::FixedPoint {
-            size,
-            byte_order: order,
-            signed: false,
-            bit_offset: 0,
-            bit_precision: (size * 8) as u16,
-            lsb_pad: BitPad::Zero,
-            msb_pad: BitPad::Zero,
-        };
-
         // Declared foreign: each element is reversed on the way out.
         let host = [1u8, 2, 3, 4, 5, 6, 7, 8];
-        let stored = to_stored_byte_order(&host, &int(FOREIGN_BYTE_ORDER, 4), 4).unwrap();
+        let stored = to_stored_byte_order(&host, &uint(FOREIGN_BYTE_ORDER, 4), 4).unwrap();
         assert_eq!(&*stored, &[4, 3, 2, 1, 8, 7, 6, 5]);
         assert!(matches!(stored, Cow::Owned(_)), "a swap needs its own copy");
 
         // Declared host order: handed through without a copy.
-        let stored = to_stored_byte_order(&host, &int(HOST_BYTE_ORDER, 4), 4).unwrap();
+        let stored = to_stored_byte_order(&host, &uint(HOST_BYTE_ORDER, 4), 4).unwrap();
         assert!(matches!(stored, Cow::Borrowed(_)), "no copy without a swap");
         assert_eq!(&*stored, &host);
 
         // One byte wide: no order to lay out.
-        let stored = to_stored_byte_order(&host, &int(FOREIGN_BYTE_ORDER, 1), 1).unwrap();
+        let stored = to_stored_byte_order(&host, &uint(FOREIGN_BYTE_ORDER, 1), 1).unwrap();
         assert_eq!(&*stored, &host);
 
         // An enum stores its values in its base type's order.
         let enumeration = DatatypeMessage::Enum {
-            base: Box::new(int(FOREIGN_BYTE_ORDER, 2)),
+            base: Box::new(uint(FOREIGN_BYTE_ORDER, 2)),
             members: Vec::new(),
         };
         let stored = to_stored_byte_order(&[1u8, 2], &enumeration, 2).unwrap();
         assert_eq!(&*stored, &[2, 1]);
 
-        // A compound cannot be laid out as a unit; one that declares the
-        // foreign order for a member is refused, not written host-order.
-        let compound = |order| DatatypeMessage::Compound {
-            size: 4,
-            members: vec![CompoundMember {
-                name: "x".into(),
-                offset: 0,
-                datatype: int(order, 4),
-            }],
-        };
-        let stored = to_stored_byte_order(&[1u8, 2, 3, 4], &compound(HOST_BYTE_ORDER), 4).unwrap();
-        assert_eq!(&*stored, &[1, 2, 3, 4]);
-        let err = to_stored_byte_order(&[1u8, 2, 3, 4], &compound(FOREIGN_BYTE_ORDER), 4)
-            .expect_err("a foreign-order compound was written from host bytes")
+        // A compound of host-order members is its image; one declaring the
+        // foreign order for a member converts it over zeros, as a fill value
+        // converts.
+        let image = [1u8, 2, 3, 4, 9];
+        let stored = to_stored_byte_order(&image, &padded_compound(HOST_BYTE_ORDER), 5).unwrap();
+        assert_eq!(&*stored, &image);
+        let stored = to_stored_byte_order(&image, &padded_compound(FOREIGN_BYTE_ORDER), 5).unwrap();
+        assert_eq!(&*stored, &[4, 3, 2, 1, 0]);
+
+        // A VAX member has no host image to convert from.
+        let err = to_stored_byte_order(&[1u8, 2, 3, 4], &vax_compound(), 4)
+            .expect_err("a VAX compound was written from host bytes")
             .to_string();
         assert!(err.contains("write_raw_bytes"), "got: {err}");
     }
