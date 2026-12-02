@@ -177,11 +177,23 @@ fn a_read_write_session_keeps_filtered_groups_readable() {
 
 /// `H5G__dense_create` gives a group's link heap the group's own pipeline,
 /// so the heaps a rewrite rebuilds are filtered by it as libhdf5's were,
-/// "huge"'s long link included.
+/// "huge"'s long link included. A link into each group is what rebuilds it.
 #[test]
 fn a_rewritten_link_heap_is_filtered_by_its_groups_pipeline() {
     let path = fixture_copy("pline");
-    add_item_040(&path);
+    let f = H5File::open_rw(&path).unwrap();
+    for group in ["one_block", "rows", "huge"] {
+        f.root_group()
+            .group(group)
+            .unwrap()
+            .new_dataset::<i32>()
+            .shape([1])
+            .create("added")
+            .unwrap()
+            .write_raw(&[1])
+            .unwrap();
+    }
+    f.close().unwrap();
     let bytes = std::fs::read(&path).unwrap();
     for (name, root_direct) in [("one_block", true), ("rows", false), ("huge", true)] {
         let (heap, pline) = on_disk_link_heap(&bytes, name);

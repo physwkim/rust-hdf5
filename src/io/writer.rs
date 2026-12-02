@@ -4644,10 +4644,6 @@ struct SymbolTables {
     /// there, [`Hdf5Writer::release_group_storage`] removes and frees it with
     /// its group, and a conversion to link messages drops it unfreed.
     found: Slot<HashMap<LinkScope, StabContents>>,
-    /// The scopes a link went into or out of this session, whose table the
-    /// close rewrites over the one the file holds; see
-    /// [`Hdf5Writer::relink`].
-    relinked: Lock<HashSet<LinkScope>>,
     /// The storage that same pass laid out, read by the header builders.
     ///
     /// INVARIANT: an entry exists here only after every block of that group's
@@ -4667,7 +4663,6 @@ impl SymbolTables {
                 epoch,
             ),
             found: Slot::new(HashMap::new(), epoch),
-            relinked: Lock::new(HashSet::new()),
             written: Slot::new(HashMap::new(), epoch),
         }
     }
@@ -5196,24 +5191,35 @@ pub struct Hdf5Writer {
     /// current one, and the dense storage built for it is the storage that
     /// header names.
     swmr_published_attrs: Slot<HashMap<AttrScope, Vec<AttributeEntry>>>,
-    /// Groups whose links this finalize spilled to dense storage, and the
-    /// `Link Info` message naming what was written for each.
+    /// The dense link storage each group's header names, by the `Link Info`
+    /// message naming it: what a reopen found, or what
+    /// [`prepare_dense_links`](Self::prepare_dense_links) laid out for the
+    /// header this finalize writes.
     ///
-    /// INVARIANT: an entry exists here only after every block of that group's
-    /// heap and name index is on disk, and only
-    /// [`prepare_dense_links`](Self::prepare_dense_links) may add one.
+    /// INVARIANT: an entry exists here only while every block of that
+    /// storage is on disk. Only a reopen and `prepare_dense_links` add one;
+    /// [`release_dense_links`](Self::release_dense_links) removes it, freeing
+    /// its blocks.
     dense_links: Slot<HashMap<LinkScope, LinkInfoMessage>>,
-    /// The dense storage the reopened object headers already name — the heaps
-    /// and indices this session's rewrites and deletes supersede.
+    /// The scopes a link went into or out of since the file last held their
+    /// link storage. Close rewrites that storage — a symbol table over
+    /// itself, dense storage afresh — and leaves every other scope's as the
+    /// file has it.
+    ///
+    /// Only [`relink`](Self::relink) adds one;
+    /// [`finalize_for_swmr`](Self::finalize_for_swmr) empties the set once
+    /// the headers it wrote name what it laid out.
+    relinked: Lock<HashSet<LinkScope>>,
+    /// The dense attribute storage the reopened object headers already name —
+    /// the heaps and indices this session's rewrites and deletes supersede.
     ///
     /// `None` for a file this session created: every block such a file will
     /// hold was allocated here, so there is nothing on disk to supersede and
     /// nothing to allocate for the bookkeeping either.
     ///
     /// INVARIANT: every entry is freed exactly once, by
-    /// [`release_superseded_dense_attrs`](Self::release_superseded_dense_attrs)
-    /// or [`release_superseded_dense_links`](Self::release_superseded_dense_links),
-    /// which remove it as they free. Nothing else may remove one: an entry
+    /// [`release_superseded_dense_attrs`](Self::release_superseded_dense_attrs),
+    /// which removes it as it frees. Nothing else may remove one: an entry
     /// that leaves without reaching the allocator is a leaked heap, and one
     /// that reaches it twice hands the same blocks to two objects.
     superseded_dense: Slot<Option<Box<SupersededDense>>>,
@@ -6098,17 +6104,11 @@ fn validate_region_selection(selection: &Selection, dims: &[u64], path: &str) ->
     Ok(())
 }
 
-/// What a reopen found already on disk in dense form, by the scope whose
-/// header names it.
-///
-/// Both halves together because they are found together — one walk of the
-/// reopened headers fills both — and released together only in the delete
-/// path; a finalize supersedes attribute storage before it lays object
-/// headers out and link storage after, so each half has its own owner.
+/// The dense attribute storage a reopen found already on disk, by the scope
+/// whose header names it.
 #[derive(Debug, Default)]
 struct SupersededDense {
     attrs: HashMap<AttrScope, AttributeInfoMessage>,
-    links: HashMap<LinkScope, LinkInfoMessage>,
 }
 
 /// A group's links as a delete needs them, kept for the next delete while
@@ -6319,6 +6319,7 @@ impl Hdf5Writer {
             dense_attributes: Slot::new(HashMap::new(), &epoch),
             swmr_published_attrs: Slot::new(HashMap::new(), &epoch),
             dense_links: Slot::new(HashMap::new(), &epoch),
+            relinked: Lock::new(HashSet::new()),
             superseded_dense: Slot::new(None, &epoch),
             dense_kept_links: Slot::new(HashSet::new(), &epoch),
             delete_tally: Lock::new(None),
@@ -6560,11 +6561,11 @@ impl Hdf5Writer {
     /// Record that a link went into or out of `scope`. A symbol table takes
     /// it in place and leaves the header naming the table as it is
     /// (`H5G__stab_insert`, `H5G__stab_remove`); any other group holds its
-    /// links in its header or names the storage that does.
+    /// links in its header, or names the dense storage that does in a Link
+    /// Info message whose creation-order counter moves with them.
     pub(crate) fn relink(&self, scope: LinkScope) {
-        if self.uses_symbol_table(scope) {
-            self.symbol_tables.relinked.lock().insert(scope);
-        } else {
+        self.relinked.lock().insert(scope);
+        if !self.uses_symbol_table(scope) {
             self.dirty_header(self.scope_header_addr(scope));
         }
     }
@@ -7979,14 +7980,12 @@ impl Hdf5Writer {
                 .into_iter()
                 .map(|(di, ainfo)| (AttrScope::Dataset(di), ainfo))
                 .collect(),
-            links: HashMap::new(),
         };
+        let mut dense_links: HashMap<LinkScope, LinkInfoMessage> = HashMap::new();
         superseded
             .attrs
             .extend(root_dense.attrs.map(|a| (AttrScope::Root, a)));
-        superseded
-            .links
-            .extend(root_dense.links.map(|l| (LinkScope::Root, l)));
+        dense_links.extend(root_dense.links.map(|l| (LinkScope::Root, l)));
         for (name, dense) in group_dense {
             let Some(&gidx) = group_index_map.get(&format!("/{name}")) else {
                 continue;
@@ -7994,38 +7993,16 @@ impl Hdf5Writer {
             superseded
                 .attrs
                 .extend(dense.attrs.map(|a| (AttrScope::Group(gidx), a)));
-            superseded
-                .links
-                .extend(dense.links.map(|l| (LinkScope::Group(gidx), l)));
+            dense_links.extend(dense.links.map(|l| (LinkScope::Group(gidx), l)));
         }
-        let dense_kept_links: HashSet<LinkScope> = superseded.links.keys().copied().collect();
+        let dense_kept_links: HashSet<LinkScope> = dense_links.keys().copied().collect();
         let dense_kept_attrs: HashSet<AttrScope> = superseded.attrs.keys().copied().collect();
 
         // A group the registry did not take keeps its header, which nothing
-        // here will name. The dense storage a header names is rebuilt
-        // wherever close runs, so a header naming some is rewritten with it.
+        // here will name.
         on_disk.retain(|addr, _| groups.iter().any(|g| g.obj_header_addr == *addr));
         on_disk.insert(root_addr, OnDiskHeader::clean(root_header_blocks));
-        let scope_addr = |scope: LinkScope| match scope {
-            LinkScope::Root => Some(root_addr),
-            LinkScope::Group(gi) => groups.get(gi).map(|g| g.obj_header_addr),
-        };
-        let dense_scopes =
-            dense_kept_links
-                .iter()
-                .copied()
-                .chain(dense_kept_attrs.iter().filter_map(|&scope| match scope {
-                    AttrScope::Root => Some(LinkScope::Root),
-                    AttrScope::Group(gi) => Some(LinkScope::Group(gi)),
-                    AttrScope::Dataset(_) => None,
-                }));
-        for addr in dense_scopes.filter_map(scope_addr) {
-            if let Some(header) = on_disk.get_mut(&addr) {
-                header.state = HeaderState::Dirty;
-            }
-        }
-        let superseded = (!superseded.attrs.is_empty() || !superseded.links.is_empty())
-            .then(|| Box::new(superseded));
+        let superseded = (!superseded.attrs.is_empty()).then(|| Box::new(superseded));
 
         // The same keying for the symbol-table storage. Built from the headers
         // alone, not from the superblock version: a group whose header carried
@@ -8062,7 +8039,6 @@ impl Hdf5Writer {
         let symbol_tables = SymbolTables {
             held: Slot::new(stabs.keys().copied().collect(), &epoch),
             found: Slot::new(stabs, &epoch),
-            relinked: Lock::new(HashSet::new()),
             written: Slot::new(HashMap::new(), &epoch),
         };
 
@@ -8127,7 +8103,8 @@ impl Hdf5Writer {
             root_times,
             dense_attributes: Slot::new(HashMap::new(), &epoch),
             swmr_published_attrs: Slot::new(HashMap::new(), &epoch),
-            dense_links: Slot::new(HashMap::new(), &epoch),
+            dense_links: Slot::new(dense_links, &epoch),
+            relinked: Lock::new(HashSet::new()),
             superseded_dense: Slot::new(superseded, &epoch),
             dense_kept_links: Slot::new(dense_kept_links, &epoch),
             delete_tally: Lock::new(None),
@@ -8186,6 +8163,16 @@ impl Hdf5Writer {
                 (unseen > 0).then_some((target, unseen))
             })
             .collect();
+        // The dense attribute storage a header names is rebuilt wherever
+        // close runs, so a group header naming some is rewritten with it.
+        for scope in &writer.dense_kept_attrs {
+            let addr = match *scope {
+                AttrScope::Root => writer.scope_header_addr(LinkScope::Root),
+                AttrScope::Group(gi) => writer.scope_header_addr(LinkScope::Group(gi)),
+                AttrScope::Dataset(_) => continue,
+            };
+            writer.dirty_header(addr);
+        }
         Ok(writer)
     }
 
@@ -9198,7 +9185,7 @@ impl Hdf5Writer {
             self.release_attr_vlen(attr)?;
         }
         self.release_superseded_dense_attrs(AttrScope::Group(gidx))?;
-        self.release_superseded_dense_links(LinkScope::Group(gidx))?;
+        self.release_dense_links(LinkScope::Group(gidx))?;
         // `H5G__stab_delete` (H5Gstab.c:417 at eeba6ab8) frees a deleted
         // group's B-tree and heap with its header.
         let table = self
@@ -9248,24 +9235,19 @@ impl Hdf5Writer {
         )
     }
 
-    /// The link counterpart of
+    /// Take the dense link storage `scope`'s header names out of
+    /// [`dense_links`](Self::dense_links) and free its blocks — kept, under
+    /// the SWMR rule of
     /// [`release_superseded_dense_attrs`](Self::release_superseded_dense_attrs),
-    /// under the same invariant and the same SWMR rule. Split from it because
-    /// the two are superseded at different points of a finalize: attribute
-    /// storage before the object headers are laid out, link storage after
-    /// every one of them has an address.
-    fn release_superseded_dense_links(&self, scope: LinkScope) -> IoResult<()> {
-        if self.swmr_active {
-            return Ok(());
-        }
-        let taken = self
-            .superseded_dense
-            .lock()
-            .as_mut()
-            .and_then(|s| s.links.remove(&scope));
+    /// while a reader may still follow the published header to them.
+    fn release_dense_links(&self, scope: LinkScope) -> IoResult<()> {
+        let taken = self.dense_links.lock().remove(&scope);
         let Some(linfo) = taken else {
             return Ok(());
         };
+        if self.swmr_active {
+            return Ok(());
+        }
         self.release_dense_storage(
             linfo.fractal_heap_address,
             linfo.name_btree_address,
@@ -11765,51 +11747,42 @@ impl Hdf5Writer {
         Ok(built?)
     }
 
-    /// Lay out and write dense link storage for every group that needs it,
-    /// recording the resulting `Link Info` message per group.
+    /// Lay out and write dense link storage for every group a link went into
+    /// or out of whose links need it, recording the resulting `Link Info`
+    /// message per group.
     ///
     /// The sole owner of that transition. It must run after every object
     /// header address is assigned — the heap holds encoded link messages, and
     /// those name their targets — and before any group header is written.
     ///
-    /// Every group whose header this finalize rewrites passes through here,
-    /// dense or not: the storage a reopened header named is superseded by the
-    /// rewrite whichever form the new link set takes, and freeing it first is
-    /// what lets the replacement reuse those blocks.
+    /// Storage of a group no link went into or out of stays as the file has
+    /// it, as libhdf5 changes a group's heap and indices only through
+    /// `H5G__dense_insert` and `H5G__dense_remove`; that of one a link did is
+    /// freed first, whichever form the new link set takes, which is what lets
+    /// the replacement reuse those blocks.
     fn prepare_dense_links(&self) -> IoResult<()> {
-        let mut scopes: Vec<(LinkScope, Vec<GroupLink>, CreationOrder)> = Vec::new();
+        let mut scopes: Vec<(LinkScope, CreationOrder)> = Vec::new();
         for gi in 0..self.group_count() {
             let (deleted, order) = {
                 let grp = self.grp(gi);
                 let g = grp.lock();
                 (g.deleted, g.track_order.links)
             };
+            if !deleted {
+                scopes.push((LinkScope::Group(gi), order));
+            }
+        }
+        scopes.push((LinkScope::Root, self.root_track_order.links));
+
+        for (scope, order) in scopes {
             // A symbol-table group is `prepare_symbol_tables`' business; it
-            // has no Link Info message to hold a fractal heap address, and it
-            // never had dense storage to release.
-            if deleted || self.uses_symbol_table(LinkScope::Group(gi)) {
+            // has no Link Info message to hold a fractal heap address.
+            if self.uses_symbol_table(scope) || !self.relinked.lock().contains(&scope) {
                 continue;
             }
-            self.release_superseded_dense_links(LinkScope::Group(gi))?;
-            let links = self.group_links(LinkScope::Group(gi), order);
-            if self.links_need_dense(LinkScope::Group(gi), &links) {
-                scopes.push((LinkScope::Group(gi), links, order));
-            }
-        }
-        let root_order = self.root_track_order.links;
-        if !self.uses_symbol_table(LinkScope::Root) {
-            self.release_superseded_dense_links(LinkScope::Root)?;
-            let root_links = self.group_links(LinkScope::Root, root_order);
-            if self.links_need_dense(LinkScope::Root, &root_links) {
-                scopes.push((LinkScope::Root, root_links, root_order));
-            }
-        }
-
-        for (scope, links, order) in scopes {
-            // `close` after `start_swmr` finalizes a second time over the same
-            // groups, so rebuilding here would allocate a whole second heap
-            // and strand the one the published headers already name.
-            if self.dense_links.lock().contains_key(&scope) {
+            self.release_dense_links(scope)?;
+            let links = self.group_links(scope, order);
+            if !self.links_need_dense(scope, &links) {
                 continue;
             }
             let links: Vec<(LinkMessage, Vec<u8>)> =
@@ -11901,7 +11874,7 @@ impl Hdf5Writer {
         let meta = self.stab_meta();
         for (_, scope, order) in scopes {
             let found = self.symbol_tables.found.lock().remove(&scope);
-            let relinked = self.symbol_tables.relinked.lock().contains(&scope);
+            let relinked = self.relinked.lock().contains(&scope);
             let table = match found {
                 Some(found) if !relinked => found,
                 found => {
@@ -20756,6 +20729,7 @@ impl Hdf5Writer {
         for placement in layout.groups.iter().map(|&(_, p)| p).chain(layout.root) {
             on_disk.insert(placement.addr, OnDiskHeader::clean(placement.blocks()));
         }
+        self.relinked.get_mut().clear();
 
         // 4. Write superblock with SWMR flags: the write that lets a reader
         // in, so from it on, writes reach the file in the order issued.
@@ -21779,15 +21753,9 @@ mod tests {
     }
 
     /// A group past the link phase change keeps its links in a fractal heap
-    /// with a v2 B-tree name index. The reopen that rewrites that group's
-    /// header lays a fresh pair out, so both blocks the old header named must
-    /// come back to the allocator — every block of the heap, and the index
-    /// header with its nodes.
-    ///
-    /// Asserted on the free list rather than on the file size: a reopen does
-    /// not yet carry dense links forward, so the rewritten group's links (and
-    /// the datasets they name) are dropped, and the file size that follows
-    /// says more about that than about this.
+    /// with a v2 B-tree name index. Releasing that storage gives back both
+    /// blocks the header named — every block of the heap, and the index
+    /// header with its nodes — and only once.
     #[test]
     fn a_reopen_frees_the_dense_link_storage_its_rewrite_supersedes() {
         let path = temp_path("dense_link_reclaim");
@@ -21806,17 +21774,15 @@ mod tests {
             .find(|&g| writer.grp(g).lock().name == "/run")
             .expect("the reopen registered the group");
         let linfo = writer
-            .superseded_dense
+            .dense_links
             .lock()
-            .as_ref()
-            .and_then(|s| s.links.get(&LinkScope::Group(gidx)).cloned())
+            .get(&LinkScope::Group(gidx))
+            .cloned()
             .expect("the reopen recorded the group's dense link storage");
         assert_ne!(linfo.fractal_heap_address, UNDEF_ADDR);
         assert_ne!(linfo.name_btree_address, UNDEF_ADDR);
 
-        writer
-            .release_superseded_dense_links(LinkScope::Group(gidx))
-            .unwrap();
+        writer.release_dense_links(LinkScope::Group(gidx)).unwrap();
         let freed = writer.allocator.free_blocks();
         let covers = |addr: u64| reclaimed(&writer, addr);
         let eof = writer.allocator.eof();
@@ -21831,14 +21797,8 @@ mod tests {
 
         // And exactly once: the entry is gone, so the finalize that follows
         // cannot hand the same blocks back a second time.
-        assert!(writer
-            .superseded_dense
-            .lock()
-            .as_ref()
-            .is_none_or(|s| s.links.is_empty()));
-        writer
-            .release_superseded_dense_links(LinkScope::Group(gidx))
-            .unwrap();
+        assert!(writer.dense_links.lock().is_empty());
+        writer.release_dense_links(LinkScope::Group(gidx)).unwrap();
         assert_eq!(writer.allocator.free_blocks(), freed);
 
         writer.close().unwrap();
@@ -21867,10 +21827,10 @@ mod tests {
             .expect("the reopen registered the group");
         let scope = LinkScope::Group(gidx);
         let linfo = writer
-            .superseded_dense
+            .dense_links
             .lock()
-            .as_ref()
-            .and_then(|s| s.links.get(&scope).cloned())
+            .get(&scope)
+            .cloned()
             .expect("the reopen recorded the group's dense link storage");
         for i in 0..7 {
             writer.delete_link(&format!("run/g{i:02}")).unwrap();
@@ -21890,11 +21850,7 @@ mod tests {
             covers(linfo.name_btree_address),
             "name index: {freed:?}, eof {eof}"
         );
-        assert!(writer
-            .superseded_dense
-            .lock()
-            .as_ref()
-            .is_none_or(|s| s.links.is_empty()));
+        assert!(writer.dense_links.lock().is_empty());
 
         writer.close().unwrap();
         std::fs::remove_file(&path).ok();
