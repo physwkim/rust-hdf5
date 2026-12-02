@@ -159,7 +159,7 @@ fn a_reader_opened_on_a_torn_superblock_reads_it_again() {
     // 100 attempts take ~84 ms, which the 30 ms restore lands inside of.
     let r = SwmrFileReader::open_with_locking(&path, FileLocking::Disabled).unwrap();
     fixer.join().unwrap();
-    assert_eq!(r.dataset_names(), vec!["frames".to_string()]);
+    assert_eq!(r.dataset_names().unwrap(), vec!["frames".to_string()]);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -238,7 +238,7 @@ fn a_swmr_writer_reads_a_torn_data_block_again() {
         w.close().unwrap();
     }
     let mut w = SwmrFileWriter::open_append_with_locking(&path, FileLocking::Disabled).unwrap();
-    let ds = w.dataset_index("frames").unwrap();
+    let ds = w.dataset_index("frames").unwrap().unwrap();
     w.start_swmr().unwrap();
     // Frame 40 goes in a data block already on disk, which the reopened
     // writer has to load. Each block's first entry follows its prefix:

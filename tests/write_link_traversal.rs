@@ -164,7 +164,7 @@ fn a_path_through_an_external_link_is_followed_whoever_made_the_link() {
         .unwrap();
     f.close().unwrap();
     let other = H5File::open(path.with_file_name("other.h5")).unwrap();
-    assert_eq!(other.dataset_names(), ["x/y", "x/z"]);
+    assert_eq!(other.dataset_names().unwrap(), ["x/y", "x/z"]);
 }
 
 const SOURCES: [(&str, &str); 4] = [

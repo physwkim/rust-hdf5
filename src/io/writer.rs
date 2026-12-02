@@ -3236,6 +3236,9 @@ pub enum PreservedKind {
     Dataset,
     /// A group, by [`ObjectClass`](crate::io::reader::ObjectClass).
     Group,
+    /// A group whose links do not read, so that every visit of the file
+    /// fails at it, as `H5Ovisit` does, while its parent still lists it.
+    UnlistedGroup,
     /// A committed (named) datatype, by
     /// [`ObjectClass`](crate::io::reader::ObjectClass).
     NamedDatatype,
@@ -3719,7 +3722,7 @@ impl<'a> ReopenWalk<'a> {
             (Some(ObjectClass::Group), ..) => {
                 let (links, stab) = match Self::group_links(handle, meta, &header) {
                     Ok(found) => found,
-                    Err(why) => return Ok(ObjectPlan::preserve(kind, why)),
+                    Err(why) => return Ok(ObjectPlan::preserve(PreservedKind::UnlistedGroup, why)),
                 };
                 let carried = match carried_messages(
                     &header,
@@ -8275,10 +8278,14 @@ impl Hdf5Writer {
 
     /// Find a dataset index by name. Like `H5Dopen`, the name may be any
     /// path that reaches the dataset through hard or soft links.
-    pub fn dataset_index(&self, name: &str) -> Option<usize> {
+    pub fn dataset_index(&self, name: &str) -> IoResult<Option<usize>> {
         match self.traverse(name) {
-            Reach::Here(path) => self.dataset_at(&path),
-            Reach::Away { .. } | Reach::Refused(_) => None,
+            Reach::Here(path) => match self.dataset_at(&path) {
+                Some(i) => Ok(Some(i)),
+                None => self.reject_preserved_object(&path).map(|()| None),
+            },
+            Reach::Away { .. } => Ok(None),
+            Reach::Refused(e) => Err(e),
         }
     }
 
@@ -11625,7 +11632,9 @@ impl Hdf5Writer {
                 preserved: Some(l.encoded.clone()),
                 kind: match l.kind {
                     PreservedKind::Dataset | PreservedKind::Unreadable => MemberKind::Dataset,
-                    PreservedKind::Group | PreservedKind::Root => MemberKind::Group,
+                    PreservedKind::Group | PreservedKind::UnlistedGroup | PreservedKind::Root => {
+                        MemberKind::Group
+                    }
                     PreservedKind::NamedDatatype => MemberKind::Datatype,
                     PreservedKind::Unclassified => MemberKind::Other,
                 },
@@ -11675,6 +11684,30 @@ impl Hdf5Writer {
             )),
             None => Ok(()),
         }
+    }
+
+    /// Fails as `H5Ovisit` over this file fails: at a group the reopen kept
+    /// because its links do not read, or at a group holding a link whose
+    /// info does not build ([`Self::require_listing`]).
+    pub(crate) fn require_visit(&self) -> IoResult<()> {
+        let unlisted = self.emitted_preserved_links(|l, path| {
+            (l.kind == PreservedKind::UnlistedGroup).then_some(path)
+        });
+        for path in unlisted {
+            self.reject_preserved_object(&path)?;
+        }
+        self.require_listing("")?;
+        for grp in self.group_refs() {
+            let name = {
+                let g = grp.lock();
+                if g.deleted {
+                    continue;
+                }
+                g.name.clone()
+            };
+            self.require_listing(&name)?;
+        }
+        Ok(())
     }
 
     /// The members of the live group at `path`, empty when there is none.
@@ -19989,12 +20022,12 @@ impl Hdf5Writer {
                 continue;
             };
             if dset.nsubs() == 0 {
-                found.extend(self.dataset_index(&dset.build(0)));
+                found.extend(self.dataset_index(&dset.build(0)).ok().flatten());
                 continue;
             }
             let (mut j, mut first_missing) = (0u64, 0u64);
             while j - first_missing <= gap {
-                if let Some(i) = self.dataset_index(&dset.build(j)) {
+                if let Ok(Some(i)) = self.dataset_index(&dset.build(j)) {
                     found.push(i);
                     first_missing = j + 1;
                 }
@@ -20106,7 +20139,7 @@ impl Hdf5Writer {
             let mut back: Vec<usize> = run
                 .reached_sources
                 .iter()
-                .filter_map(|n| self.dataset_index(n))
+                .filter_map(|n| self.dataset_index(n).ok().flatten())
                 .collect();
             back.sort_unstable();
             back.dedup();
@@ -20121,7 +20154,7 @@ impl Hdf5Writer {
                     *self.ds(index).reached_sources.lock() = back;
                 }
                 for (name, dims) in &run.refreshed {
-                    let Some(j) = self.dataset_index(name) else {
+                    let Ok(Some(j)) = self.dataset_index(name) else {
                         continue;
                     };
                     let ds = self.ds(j);
@@ -23811,7 +23844,7 @@ mod tests {
         }
         {
             let writer = Hdf5Writer::open_append(&path).unwrap();
-            let idx = writer.dataset_index("data").unwrap();
+            let idx = writer.dataset_index("data").unwrap().unwrap();
             {
                 let ds = writer.ds(idx);
                 let m = ds.lock();
@@ -25858,7 +25891,7 @@ mod tests {
         }
         let (raw_addr, raw_len) = {
             let w = read_only_append(&path);
-            let i = w.dataset_index("bulk").unwrap();
+            let i = w.dataset_index("bulk").unwrap().unwrap();
             let ds = w.ds(i);
             let m = ds.lock();
             (m.data_addr, m.data_size)

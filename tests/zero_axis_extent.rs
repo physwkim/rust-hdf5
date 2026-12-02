@@ -181,7 +181,7 @@ fn an_empty_frame_appends_to_a_zero_axis_stream() {
     f.close().unwrap();
 
     let mut w = SwmrFileWriter::open_append(&path).unwrap();
-    let i = w.dataset_index("d").unwrap();
+    let i = w.dataset_index("d").unwrap().unwrap();
     w.append_frame(i, &[]).unwrap();
     w.close().unwrap();
 

@@ -111,7 +111,7 @@ fn create_chunked(path: &Path, libver: LibverBound) {
 /// past the extent.
 fn reopen_write_and_extend(path: &Path) {
     let file = H5File::open_rw(path).unwrap();
-    let names = file.dataset_names();
+    let names = file.dataset_names().unwrap();
     for want in ["grid", "growing"] {
         assert!(
             names.contains(&want.to_string()),
@@ -243,7 +243,7 @@ fn a_chunked_dataset_appended_on_a_reopen_survives_a_second_reopen() {
     // Second reopen: that dataset is now one the walk has to rebuild.
     {
         let file = H5File::open_rw(&path).unwrap();
-        let names = file.dataset_names();
+        let names = file.dataset_names().unwrap();
         assert!(
             names.contains(&"appended".to_string()),
             "the dataset the first reopen appended must come back as a dataset: {names:?}"

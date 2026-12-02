@@ -56,7 +56,7 @@ fn cleanup(path: &PathBuf) {
 fn non_default_k_from_the_superblock_sizes_every_v1_node() {
     let file = H5File::open(fixture("btreek_legacy.h5")).unwrap();
 
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     assert_eq!(
         names,
@@ -371,7 +371,7 @@ fn the_rewritten_symbol_table_is_sized_by_the_files_k_ranks() {
 
     // Every entry of that one node is still reachable, by name.
     let file = H5File::open(&path).unwrap();
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     assert_eq!(
         names,

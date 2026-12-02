@@ -189,7 +189,7 @@ fn a_mandatory_filter_is_refused_where_none_apply() {
         file.create_appendable_vlen_dataset("a", 2, Some(fletcher32()))
             .err(),
     ));
-    assert!(file.dataset_names().is_empty());
+    assert!(file.dataset_names().unwrap().is_empty());
     file.close().unwrap();
 
     let swmr = Scratch::new("mandatory_swmr");

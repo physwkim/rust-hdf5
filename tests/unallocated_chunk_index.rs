@@ -191,7 +191,7 @@ fn swmr_appends_to_a_never_written_index() {
         let mut w = SwmrFileWriter::open_append(&p).unwrap();
         let frame: Vec<u8> = [7i32, 8, 9].iter().flat_map(|v| v.to_le_bytes()).collect();
         for n in ["ea", "fa"] {
-            let i = w.dataset_index(n).unwrap();
+            let i = w.dataset_index(n).unwrap().unwrap();
             w.append_frame(i, &frame).unwrap();
         }
         w.close().unwrap();

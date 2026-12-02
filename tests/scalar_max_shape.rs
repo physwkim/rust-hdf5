@@ -67,7 +67,7 @@ fn a_maximum_of_another_rank_is_refused() {
         let made = create(&file, layout, &[4], &[Some(4), Some(9)], layout);
         assert!(made.is_err(), "[4] {layout} took [4, 9]");
     }
-    assert_eq!(file.dataset_names(), ["src"]);
+    assert_eq!(file.dataset_names().unwrap(), ["src"]);
 }
 
 /// Per dataset: its dataspace message, as hex, then libhdf5's extent class

@@ -53,7 +53,7 @@ fn a_file_behind_a_userblock_opens_and_reads() {
     let file = H5File::open(fixture("userblock.h5")).unwrap();
 
     assert_eq!(file.userblock_size(), 512);
-    assert_eq!(file.dataset_names(), vec!["data"]);
+    assert_eq!(file.dataset_names().unwrap(), vec!["data"]);
 
     let data = file.dataset("data").unwrap().read_raw::<i32>().unwrap();
     assert_eq!(data, vec![0, 1, 2, 3, 4, 5, 6, 7]);
@@ -83,7 +83,7 @@ fn a_classic_superblock_behind_a_userblock_opens_and_reads() {
     let file = H5File::open(fixture("userblock_v0.h5")).unwrap();
 
     assert_eq!(file.userblock_size(), 512);
-    assert_eq!(file.dataset_names(), vec!["data"]);
+    assert_eq!(file.dataset_names().unwrap(), vec!["data"]);
     let data = file.dataset("data").unwrap().read_raw::<i32>().unwrap();
     assert_eq!(data, vec![0, 1, 2, 3, 4, 5, 6, 7]);
 }
@@ -167,7 +167,7 @@ fn appending_behind_a_userblock_keeps_the_block_and_both_datasets() {
 
     let file = H5File::open(&path).unwrap();
     assert_eq!(file.userblock_size(), 512);
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     assert_eq!(names, vec!["added", "again", "data"]);
     assert_eq!(

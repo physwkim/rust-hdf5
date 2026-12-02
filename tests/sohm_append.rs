@@ -84,7 +84,7 @@ fn append_dataset(path: &PathBuf, name: &str, base: i32) {
 /// all still there beside `extra`.
 fn check_fixture_contents(path: &PathBuf, extra: &[(&str, i32)]) {
     let file = H5File::open(path).unwrap();
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     let mut expected: Vec<String> = ["shared0", "shared1", "shared2", "shared3", "uses_named"]
         .iter()
@@ -105,7 +105,7 @@ fn check_fixture_contents(path: &PathBuf, extra: &[(&str, i32)]) {
     }
     let used: Vec<i32> = file.dataset("uses_named").unwrap().read_raw().unwrap();
     assert_eq!(used, (100..108).collect::<Vec<i32>>());
-    assert_eq!(file.named_datatype_names(), vec!["named_i32"]);
+    assert_eq!(file.named_datatype_names().unwrap(), vec!["named_i32"]);
     for (name, base) in extra {
         let data: Vec<i32> = file.dataset(name).unwrap().read_raw().unwrap();
         assert_eq!(data, (0..8i32).map(|j| base + j).collect::<Vec<_>>());
@@ -1270,7 +1270,7 @@ fn a_crate_written_earliest_file_with_shared_messages_reopens() {
     }
 
     let file = H5File::open(&path).unwrap();
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     assert_eq!(names, vec!["added0", "added1", "g/inner", "outer"]);
     for name in ["outer", "g/inner"] {
@@ -1567,7 +1567,7 @@ fn a_file_without_shared_messages_still_opens_for_appending() {
         file.close().unwrap();
     }
     let file = H5File::open(&path).unwrap();
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     assert_eq!(names, vec!["a", "b"]);
     drop(file);

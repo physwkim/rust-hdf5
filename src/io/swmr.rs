@@ -118,7 +118,7 @@ impl SwmrWriter {
     /// Return the index of a dataset by name, or `None` if absent. Used to
     /// locate datasets reconstructed by [`Self::open_append`] for
     /// [`append_frame`](Self::append_frame).
-    pub fn dataset_index(&self, name: &str) -> Option<usize> {
+    pub fn dataset_index(&self, name: &str) -> IoResult<Option<usize>> {
         self.writer.dataset_index(name)
     }
 
@@ -1450,7 +1450,7 @@ mod swmr_hardlink_tests {
         }
         let r = Hdf5Reader::open(&path).unwrap();
         assert!(
-            r.has_group("entry"),
+            r.has_group("entry").unwrap(),
             "group created after start_swmr missing: {:?}",
             r.group_paths()
         );

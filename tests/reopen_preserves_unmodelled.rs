@@ -793,7 +793,9 @@ fn a_version_3_chunked_dataset_rebuilds_and_keeps_its_data_through_a_reopen() {
 fn reopen_touch_and_add(work: &std::path::Path) {
     let file = rust_hdf5::H5File::open_rw(work).expect("open_rw");
     assert!(
-        file.dataset_names().contains(&"chunky".to_string()),
+        file.dataset_names()
+            .unwrap()
+            .contains(&"chunky".to_string()),
         "a rebuilt dataset is in the registry, so it is listed: {:?}",
         file.dataset_names()
     );
@@ -840,7 +842,8 @@ fn a_reopened_committed_datatype_is_named_in_write_mode() {
     // What a reader of the same file answers, first: the two lists must agree.
     let mut read_names = rust_hdf5::H5File::open(&orig)
         .unwrap()
-        .named_datatype_names();
+        .named_datatype_names()
+        .unwrap();
     read_names.sort();
     assert_eq!(
         read_names,
@@ -848,7 +851,7 @@ fn a_reopened_committed_datatype_is_named_in_write_mode() {
     );
 
     let file = rust_hdf5::H5File::open_rw(&work).unwrap();
-    let mut names = file.named_datatype_names();
+    let mut names = file.named_datatype_names().unwrap();
     names.sort();
     assert_eq!(
         names,
@@ -874,7 +877,7 @@ fn a_reopened_committed_datatype_is_named_in_write_mode() {
     // One committed in this session joins them, in one list.
     file.commit_datatype("fresh", rust_hdf5::DatatypeMessage::u8_type())
         .unwrap();
-    let mut both = file.named_datatype_names();
+    let mut both = file.named_datatype_names().unwrap();
     both.sort();
     assert_eq!(
         both,
@@ -1223,11 +1226,11 @@ fn a_kept_link_goes_with_its_deleted_group() {
 
     let file = rust_hdf5::H5File::open_rw(&path).unwrap();
     assert_eq!(
-        file.named_datatype_names(),
+        file.named_datatype_names().unwrap(),
         vec!["types/lonely".to_string()]
     );
     file.delete_group("types").unwrap();
-    assert!(file.named_datatype_names().is_empty());
+    assert!(file.named_datatype_names().unwrap().is_empty());
 
     let types = file.root_group().create_group("types").unwrap();
     assert!(types.link_names().unwrap().is_empty());
@@ -1707,7 +1710,7 @@ fn a_write_session_lists_objects_kept_by_their_bytes() {
             let root = f.root_group();
             let mut datasets = root.dataset_names().unwrap();
             datasets.sort();
-            let mut all = f.dataset_names();
+            let mut all = f.dataset_names().unwrap();
             all.sort();
             (
                 root.link_names().unwrap(),

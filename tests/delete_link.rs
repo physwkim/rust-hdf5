@@ -82,7 +82,7 @@ fn a_committed_datatype_name_is_deleted() {
                 .unwrap();
             file.delete_link("t").unwrap();
             file.delete_link("/u").unwrap();
-            assert!(file.named_datatype_names().is_empty());
+            assert!(file.named_datatype_names().unwrap().is_empty());
             file.close().unwrap();
         }
         py_run(

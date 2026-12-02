@@ -279,7 +279,7 @@ impl H5Group {
         let opened = match &*inner {
             H5FileInner::Reader(reader) => {
                 let group_path = full_name.trim_start_matches('/');
-                if reader.has_group(group_path) {
+                if reader.has_group(group_path)? {
                     // Store the traversed path, as write mode does below: the
                     // handle's listings key off it, so a group reached through
                     // a soft link or a group hard link lists the same children
@@ -1238,7 +1238,7 @@ fn kept_group(writer: &crate::io::writer::Hdf5Writer, name: &str) -> Result<Stri
     }
     writer.open_kept(&path)?;
     if writer.read_kept(&path, |reader, path| {
-        Ok::<_, Hdf5Error>(reader.has_group(path))
+        Ok::<_, Hdf5Error>(reader.has_group(path)?)
     })? {
         Ok(format!("/{path}"))
     } else {

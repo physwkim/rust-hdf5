@@ -2095,12 +2095,7 @@ impl H5Dataset {
     }
 
     fn read_info<R>(&self, mut f: impl FnMut(&DatasetReadInfo) -> R) -> Result<R> {
-        self.read_with(|reader, name| {
-            reader
-                .dataset_info(name)
-                .map(&mut f)
-                .ok_or_else(|| Hdf5Error::NotFound(name.to_string()))
-        })
+        self.read_with(|reader, name| Ok(f(reader.dataset_info(name)?)))
     }
 
     /// Return the dataset dimensions.
@@ -6763,7 +6758,7 @@ mod tests {
         }
         {
             let w = crate::io::writer::Hdf5Writer::open_append(&path).unwrap();
-            let idx = w.dataset_index("v").unwrap();
+            let idx = w.dataset_index("v").unwrap().unwrap();
             for c in 300..900u64 {
                 w.write_chunk(idx, c, &(c as i32).to_le_bytes()).unwrap();
             }
@@ -6918,7 +6913,7 @@ mod tests {
         // open_append decodes the fill-value message back from the header.
         {
             let writer = crate::io::writer::Hdf5Writer::open_append(&path).unwrap();
-            let idx = writer.dataset_index("data").unwrap();
+            let idx = writer.dataset_index("data").unwrap().unwrap();
             assert_eq!(
                 writer.ds(idx).lock().fill,
                 crate::format::messages::fill_value::Fill::User(2.5f32.to_le_bytes().to_vec())
@@ -7141,7 +7136,7 @@ mod tests {
         }
         {
             let writer = crate::io::writer::Hdf5Writer::open_append(&path).unwrap();
-            let idx = writer.dataset_index("vals").unwrap();
+            let idx = writer.dataset_index("vals").unwrap().unwrap();
             assert_eq!(
                 writer.ds(idx).lock().fill,
                 crate::format::messages::fill_value::Fill::User((-7i32).to_le_bytes().to_vec())
@@ -7182,12 +7177,12 @@ mod tests {
         }
         {
             let writer = crate::io::writer::Hdf5Writer::open_append(&path).unwrap();
-            let idx = writer.dataset_index("vals").unwrap();
+            let idx = writer.dataset_index("vals").unwrap().unwrap();
             assert_eq!(
                 writer.ds(idx).lock().fill,
                 crate::format::messages::fill_value::Fill::User(vec![0x0a, 0xbc])
             );
-            assert!(writer.dataset_index("short").is_none());
+            assert!(writer.dataset_index("short").unwrap().is_none());
         }
         std::fs::remove_file(&path).ok();
     }
@@ -7489,7 +7484,7 @@ mod tests {
         // disk, so the entry reflects exactly what was committed.
         {
             let w = crate::io::writer::Hdf5Writer::open_append(&path).unwrap();
-            let idx = w.dataset_index("v").unwrap();
+            let idx = w.dataset_index("v").unwrap().unwrap();
             let ds = w.ds(idx);
             let m = ds.lock();
             let entry = &m
@@ -9498,8 +9493,8 @@ mod tests {
             .commit_datatype("t", DatatypeMessage::f64_type())
             .is_err());
 
-        assert_eq!(file.dataset_names(), vec!["taken".to_string()]);
-        assert_eq!(file.named_datatype_names(), vec!["t".to_string()]);
+        assert_eq!(file.dataset_names().unwrap(), vec!["taken".to_string()]);
+        assert_eq!(file.named_datatype_names().unwrap(), vec!["t".to_string()]);
         file.close().unwrap();
         std::fs::remove_file(&path).ok();
     }
@@ -9518,10 +9513,13 @@ mod tests {
             types
                 .commit_datatype("t", DatatypeMessage::i32_type())
                 .unwrap();
-            assert_eq!(file.named_datatype_names(), vec!["types/t".to_string()]);
+            assert_eq!(
+                file.named_datatype_names().unwrap(),
+                vec!["types/t".to_string()]
+            );
 
             file.delete_group("types").unwrap();
-            assert!(file.named_datatype_names().is_empty());
+            assert!(file.named_datatype_names().unwrap().is_empty());
             assert!(file
                 .new_dataset::<i32>()
                 .committed_type("types/t")
@@ -9537,7 +9535,10 @@ mod tests {
             file.close().unwrap();
         }
         let file = H5File::open(&path).unwrap();
-        assert_eq!(file.named_datatype_names(), vec!["types/t".to_string()]);
+        assert_eq!(
+            file.named_datatype_names().unwrap(),
+            vec!["types/t".to_string()]
+        );
         assert_eq!(
             file.named_datatype("types/t").unwrap().datatype().unwrap(),
             crate::format::messages::datatype::DatatypeMessage::f64_type()

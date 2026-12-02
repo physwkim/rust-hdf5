@@ -205,7 +205,7 @@ fn swmr_writer_creates_hard_link() {
     }
 
     let mut r = SwmrFileReader::open(&path).unwrap();
-    let names = r.dataset_names();
+    let names = r.dataset_names().unwrap();
     assert!(
         names.iter().any(|n| n == "alias"),
         "hard link 'alias' missing: {names:?}"
@@ -461,7 +461,10 @@ fn delete_group_promotes_a_committed_datatype_with_its_group() {
         root.link("keeper", "container").unwrap();
 
         file.delete_group("container").unwrap();
-        assert_eq!(file.named_datatype_names(), vec!["keeper/t".to_string()]);
+        assert_eq!(
+            file.named_datatype_names().unwrap(),
+            vec!["keeper/t".to_string()]
+        );
         file.new_dataset::<i32>()
             .committed_type("keeper/t")
             .shape([2])
@@ -479,7 +482,10 @@ fn delete_group_promotes_a_committed_datatype_with_its_group() {
     }
 
     let file = H5File::open(&path).unwrap();
-    assert_eq!(file.named_datatype_names(), vec!["keeper/t".to_string()]);
+    assert_eq!(
+        file.named_datatype_names().unwrap(),
+        vec!["keeper/t".to_string()]
+    );
     assert_eq!(
         file.dataset("d").unwrap().read_raw::<i32>().unwrap(),
         [5, 6]
@@ -508,7 +514,7 @@ fn delete_group_promotes_a_reopened_committed_datatype_with_its_group() {
         file.root_group().link("keeper", "container").unwrap();
         file.delete_group("container").unwrap();
         assert_eq!(
-            file.named_datatype_names(),
+            file.named_datatype_names().unwrap(),
             vec!["keeper/inner/t".to_string()]
         );
         file.new_dataset::<i32>()
@@ -523,7 +529,7 @@ fn delete_group_promotes_a_reopened_committed_datatype_with_its_group() {
 
     let file = H5File::open(&path).unwrap();
     assert_eq!(
-        file.named_datatype_names(),
+        file.named_datatype_names().unwrap(),
         vec!["keeper/inner/t".to_string()]
     );
     assert_eq!(file.dataset("d").unwrap().read_raw::<i32>().unwrap(), [9]);
@@ -1047,7 +1053,7 @@ fn a_write_session_lists_what_the_closed_file_holds() {
             .collect()
     }
     fn all_datasets(file: &H5File) -> Vec<String> {
-        let mut names = file.dataset_names();
+        let mut names = file.dataset_names().unwrap();
         names.sort();
         names
     }

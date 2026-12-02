@@ -233,7 +233,7 @@ fn a_committed_type_is_shared_only_within_its_own_file() {
     let b = enabled().open(dir.join("b.h5")).unwrap();
     assert_eq!(datatype_flags(&b, "copied") & 0x02, 0);
     assert_ne!(datatype_flags(&b, "shared") & 0x02, 0);
-    assert_eq!(b.named_datatype_names(), ["bt"]);
+    assert_eq!(b.named_datatype_names().unwrap(), ["bt"]);
     assert_eq!(
         b.dataset("copied").unwrap().read_raw::<i32>().unwrap(),
         [3, 4]
@@ -283,7 +283,7 @@ fn deleting_through_the_link_removes_from_the_target() {
         file.close().unwrap();
     }
     let b = enabled().open(dir.join("b.h5")).unwrap();
-    assert!(b.dataset_names().is_empty());
+    assert!(b.dataset_names().unwrap().is_empty());
     let _ = std::fs::remove_dir_all(dir);
 }
 

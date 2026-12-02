@@ -47,7 +47,7 @@ fn a_contiguous_dataset_that_could_grow_is_refused() {
             .create(name);
         assert!(made.is_err(), "{name}: a contiguous dataset took {max:?}");
     }
-    assert!(file.dataset_names().is_empty());
+    assert!(file.dataset_names().unwrap().is_empty());
     file.new_dataset::<i32>()
         .shape([0])
         .max_shape(&[None])

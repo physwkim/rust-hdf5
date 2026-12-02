@@ -1408,15 +1408,24 @@ impl H5File {
     /// Works in both read and write mode: in write mode, returns the names of
     /// datasets created so far; in read mode, returns the names discovered
     /// during file open.
-    pub fn dataset_names(&self) -> Vec<String> {
+    ///
+    /// # Errors
+    ///
+    /// [`Hdf5Error::Unsupported`] when a group's links do not read, or one
+    /// holds a link with no info, as `H5Ovisit` fails over such a file.
+    pub fn dataset_names(&self) -> Result<Vec<String>> {
         let inner = borrow_inner(&self.inner);
         match &*inner {
-            H5FileInner::Reader(reader) => reader
-                .dataset_names()
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
+            H5FileInner::Reader(reader) => {
+                reader.require_visit()?;
+                Ok(reader
+                    .dataset_names()
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect())
+            }
             H5FileInner::Writer(writer) => {
+                writer.require_visit()?;
                 writer.record_listing(None);
                 writer.record_kept_listing(None);
                 let mut names = writer.dataset_names();
@@ -1427,9 +1436,9 @@ impl H5File {
                         .map(|s| s.to_string())
                         .collect()
                 }));
-                names
+                Ok(names)
             }
-            H5FileInner::Closed => Vec::new(),
+            H5FileInner::Closed => Ok(Vec::new()),
         }
     }
 
@@ -1439,15 +1448,23 @@ impl H5File {
     /// [`dataset_names`](Self::dataset_names) nor the group listing. In write
     /// mode these are the types [`commit_datatype`](Self::commit_datatype)
     /// committed this session.
-    pub fn named_datatype_names(&self) -> Vec<String> {
+    ///
+    /// # Errors
+    ///
+    /// As [`dataset_names`](Self::dataset_names).
+    pub fn named_datatype_names(&self) -> Result<Vec<String>> {
         let inner = borrow_inner(&self.inner);
         match &*inner {
-            H5FileInner::Reader(reader) => reader
-                .named_datatype_names()
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
+            H5FileInner::Reader(reader) => {
+                reader.require_visit()?;
+                Ok(reader
+                    .named_datatype_names()
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect())
+            }
             H5FileInner::Writer(writer) => {
+                writer.require_visit()?;
                 writer.record_listing(None);
                 writer.record_kept_listing(None);
                 let mut names = writer.committed_datatype_names();
@@ -1458,9 +1475,9 @@ impl H5File {
                         .map(|s| s.to_string())
                         .collect()
                 }));
-                names
+                Ok(names)
             }
-            H5FileInner::Closed => Vec::new(),
+            H5FileInner::Closed => Ok(Vec::new()),
         }
     }
 
@@ -2610,7 +2627,7 @@ mod integration_tests {
         // Read back both
         {
             let file = H5File::open(&path).unwrap();
-            let names = file.dataset_names();
+            let names = file.dataset_names().unwrap();
             assert!(names.contains(&"first".to_string()));
             assert!(names.contains(&"second".to_string()));
 
@@ -2774,7 +2791,7 @@ mod integration_tests {
         }
         {
             let file = H5File::open(&path).unwrap();
-            let names = file.dataset_names();
+            let names = file.dataset_names().unwrap();
             assert!(names.contains(&"keep".to_string()));
             assert!(!names.contains(&"remove".to_string()));
             let ds = file.dataset("keep").unwrap();
@@ -2797,7 +2814,7 @@ mod integration_tests {
         }
         {
             let file = H5File::open(&path).unwrap();
-            let names = file.dataset_names();
+            let names = file.dataset_names().unwrap();
             assert!(names.contains(&"keep/data".to_string()));
             assert!(!names.contains(&"remove/data".to_string()));
         }
@@ -3336,7 +3353,7 @@ mod integration_tests {
         }
         {
             let file = H5File::open(&path).unwrap();
-            assert!(file.dataset_names().contains(&"dummy".to_string()));
+            assert!(file.dataset_names().unwrap().contains(&"dummy".to_string()));
 
             // Read file-level attributes
             let names = file.attr_names().unwrap();
@@ -3396,13 +3413,13 @@ mod integration_tests {
         {
             let file = H5File::open_rw(&path).unwrap();
             // Find the stream dataset index (it's the first one)
-            let names = file.dataset_names();
+            let names = file.dataset_names().unwrap();
             assert!(names.contains(&"stream".to_string()));
 
             // Write more chunks via the writer directly
             let mut inner = crate::file::borrow_inner_mut(&file.inner);
             if let crate::file::H5FileInner::Writer(writer) = &mut *inner {
-                let ds_idx = writer.dataset_index("stream").unwrap();
+                let ds_idx = writer.dataset_index("stream").unwrap().unwrap();
                 for i in 5..10u64 {
                     let vals: Vec<i32> = (0..3).map(|j| (i * 3 + j) as i32).collect();
                     let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -3469,7 +3486,7 @@ mod integration_tests {
 
         {
             let file = H5File::open(&path).unwrap();
-            let names = file.dataset_names();
+            let names = file.dataset_names().unwrap();
             assert!(names.contains(&"version".to_string()));
             assert!(names.contains(&"detector/temperature".to_string()));
             assert!(names.contains(&"detector/raw/image".to_string()));
@@ -3517,7 +3534,7 @@ mod integration_tests {
 
         {
             let file = H5File::open(&path).unwrap();
-            let names = file.dataset_names();
+            let names = file.dataset_names().unwrap();
             assert!(names.contains(&"sensors/accel/xyz".to_string()));
 
             let ds = file.dataset("sensors/accel/xyz").unwrap();

@@ -45,14 +45,14 @@ const SESSIONS: [(&str, Session, &[&str]); 19] = [
     (
         "dataset names",
         |f| {
-            f.dataset_names();
+            f.dataset_names().unwrap();
         },
         ALL,
     ),
     (
         "named datatype names",
         |f| {
-            f.named_datatype_names();
+            f.named_datatype_names().unwrap();
         },
         ALL,
     ),

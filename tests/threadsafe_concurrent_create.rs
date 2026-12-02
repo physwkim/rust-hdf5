@@ -230,6 +230,7 @@ fn concurrent_create_same_name_yields_one_dataset() {
         let file = H5File::open(&path).unwrap();
         let dup_links = file
             .dataset_names()
+            .unwrap()
             .into_iter()
             .filter(|n| n.trim_start_matches('/') == "dup")
             .count();

@@ -96,12 +96,15 @@ fn a_write_session_lists_what_a_kept_group_holds() {
     };
     let ro = H5File::open(LATEST).unwrap();
     let rw = H5File::open_rw(work_copy(LATEST)).unwrap();
-    assert_eq!(sorted(rw.dataset_names()), sorted(ro.dataset_names()));
     assert_eq!(
-        sorted(rw.named_datatype_names()),
-        sorted(ro.named_datatype_names())
+        sorted(rw.dataset_names().unwrap()),
+        sorted(ro.dataset_names().unwrap())
     );
-    assert_eq!(rw.named_datatype_names(), ["in_kept2/t"]);
+    assert_eq!(
+        sorted(rw.named_datatype_names().unwrap()),
+        sorted(ro.named_datatype_names().unwrap())
+    );
+    assert_eq!(rw.named_datatype_names().unwrap(), ["in_kept2/t"]);
     rw.close().unwrap();
 }
 

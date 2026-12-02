@@ -951,7 +951,7 @@ fn write_mode_writes_through_an_external_link_into_its_target() {
          \x20   assert 'e' not in f['g']\n",
     );
     let file = H5File::open(&master).unwrap();
-    assert_eq!(file.dataset_names(), ["local"]);
+    assert_eq!(file.dataset_names().unwrap(), ["local"]);
     match file.root_group().link_class("ext").unwrap() {
         LinkClass::External { file, path } => {
             assert_eq!(file, "target.h5");
@@ -1066,7 +1066,7 @@ fn a_group_keeps_its_children_when_its_storage_differs_from_its_parents() {
 
     let file = H5File::open(&modern_root).unwrap();
     assert_eq!(
-        file.dataset_names(),
+        file.dataset_names().unwrap(),
         vec!["legacy/a".to_string(), "legacy/inner/c".to_string()]
     );
     let legacy = file.root_group().group("legacy").unwrap();
@@ -1099,7 +1099,7 @@ fn a_group_keeps_its_children_when_its_storage_differs_from_its_parents() {
 
     let file = H5File::open(&legacy_root).unwrap();
     assert_eq!(
-        file.dataset_names(),
+        file.dataset_names().unwrap(),
         vec![
             "legacy/a".to_string(),
             "modern/b".to_string(),
@@ -1185,7 +1185,7 @@ fn a_committed_datatype_is_listed_and_opens_as_an_object_of_its_own() {
     );
 
     let file = H5File::open(&path).unwrap();
-    assert_eq!(file.named_datatype_names(), vec!["t".to_string()]);
+    assert_eq!(file.named_datatype_names().unwrap(), vec!["t".to_string()]);
     let root = file.root_group();
     assert_eq!(root.named_datatype_names().unwrap(), vec!["t".to_string()]);
     // It belongs to no other listing, and the link to it is still a link.
@@ -1238,7 +1238,10 @@ fn a_committed_datatype_in_a_group_carries_its_own_attributes() {
     );
 
     let file = H5File::open(&path).unwrap();
-    assert_eq!(file.named_datatype_names(), vec!["g/t".to_string()]);
+    assert_eq!(
+        file.named_datatype_names().unwrap(),
+        vec!["g/t".to_string()]
+    );
     let g = file.root_group().group("g").unwrap();
     assert_eq!(g.named_datatype_names().unwrap(), vec!["t".to_string()]);
     // The root group holds none of its own.
@@ -1279,7 +1282,7 @@ fn a_committed_datatype_this_crate_cannot_decode_is_still_listed() {
     retype_opaque_as_time(&path, 1);
 
     let file = H5File::open(&path).unwrap();
-    assert_eq!(file.named_datatype_names(), vec!["t".to_string()]);
+    assert_eq!(file.named_datatype_names().unwrap(), vec!["t".to_string()]);
     let t = file.named_datatype("t").unwrap();
     let why = match t.datatype() {
         Err(Hdf5Error::Unsupported(why)) => why,
@@ -1322,7 +1325,7 @@ fn a_committed_datatype_reached_through_an_external_link_resolves() {
     let file = H5File::open(&master).unwrap();
     // The link is the master's; the object is not, so it is not in the
     // master's own listing.
-    assert!(file.named_datatype_names().is_empty());
+    assert!(file.named_datatype_names().unwrap().is_empty());
     let t = file.named_datatype("far").unwrap();
     assert_eq!(t.datatype().unwrap().element_size(), 2);
     assert_eq!(t.attr("tag").unwrap().read_numeric::<i32>().unwrap(), 11);

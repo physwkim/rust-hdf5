@@ -31,7 +31,7 @@ fn fixture(name: &str) -> PathBuf {
 fn check_shared_datasets(name: &str) {
     let file = H5File::open(fixture(name)).unwrap();
 
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     assert_eq!(
         names,

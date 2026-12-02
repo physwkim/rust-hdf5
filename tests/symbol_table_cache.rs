@@ -113,7 +113,7 @@ fn a_stale_cached_symbol_table_does_not_change_a_listing() {
     assert_eq!(names(""), ["a", "g", "h"]);
     assert_eq!(names("g"), ["c"]);
     assert_eq!(names("h"), ["d", "e"]);
-    let mut datasets = f.dataset_names();
+    let mut datasets = f.dataset_names().unwrap();
     datasets.sort();
     assert_eq!(datasets, ["a", "g/c", "h/d", "h/e"]);
     drop(f);

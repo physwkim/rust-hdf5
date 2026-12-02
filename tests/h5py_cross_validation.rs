@@ -1288,7 +1288,7 @@ fn opaque_and_bitfield_from_h5py_are_readable() {
     );
 
     let file = H5File::open(&path).unwrap();
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     assert_eq!(names, vec!["blobs", "flags"]);
 
@@ -1926,7 +1926,7 @@ fn past_max_compact_the_link_set_goes_dense() {
 
     // And this crate reads its own dense link storage back.
     let file = H5File::open(&path).unwrap();
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     let mut want: Vec<String> = (0..12).map(|i| format!("many/d{i:02}")).collect();
     want.extend((0..8).map(|i| format!("few/e{i:02}")));
@@ -2202,7 +2202,7 @@ fn committed_datatypes_read_back_through_h5py() {
     // And this crate reads its own committed datatypes back, including the
     // shared pointer on the datasets built from one.
     let file = H5File::open(&path).unwrap();
-    let mut names = file.named_datatype_names();
+    let mut names = file.named_datatype_names().unwrap();
     names.sort();
     assert_eq!(names, vec!["t".to_string(), "types/lonely".to_string()]);
     assert_eq!(
@@ -2672,7 +2672,7 @@ fn a_path_like_dataset_name_lands_in_the_group_it_names() {
 
     // And this crate reads the same hierarchy back.
     let file = H5File::open(&path).unwrap();
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     assert_eq!(
         names,
@@ -2878,7 +2878,7 @@ fn a_tracked_group_keeps_creation_order_through_the_phase_change() {
 
     // And this crate reads its own tracked dense storage back.
     let file = H5File::open(&path).unwrap();
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     let mut want: Vec<String> = (0..12).map(|i| format!("g/d{i:02}")).collect();
     want.sort();
@@ -6040,12 +6040,12 @@ fn swmr_sessions_keep_the_addresses_h5py_references_hold() {
         let mut w = rust_hdf5::swmr::SwmrFileWriter::open_append(&path).unwrap();
         // `data` and `g/inner` outgrow their chunk 0; `g` grows within its
         // estimate; the root gains a link.
-        let data = w.dataset_index("data").unwrap();
+        let data = w.dataset_index("data").unwrap().unwrap();
         for i in 0..4 {
             w.set_dataset_attr_array::<f64>(data, &format!("wide{i}"), &[32], &[f64::from(i); 32])
                 .unwrap();
         }
-        let inner = w.dataset_index("g/inner").unwrap();
+        let inner = w.dataset_index("g/inner").unwrap().unwrap();
         for i in 0..3 {
             w.set_dataset_attr_array::<f64>(inner, &format!("wide{i}"), &[32], &[1.5; 32])
                 .unwrap();

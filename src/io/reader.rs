@@ -5335,6 +5335,7 @@ impl Hdf5Reader {
             .filter_map(|at| {
                 let addr = self
                     .dataset_info(at)
+                    .ok()
                     .map(|d| d.object_header_address)
                     .or_else(|| self.datatypes.get(at).map(|t| t.addr))
                     .or_else(|| {
@@ -5540,6 +5541,17 @@ impl Hdf5Reader {
             parent = prefix;
         }
         None
+    }
+
+    /// Fails as `H5Ovisit` over this file fails: at the first group, by
+    /// path, whose listing fails ([`Self::require_listing`]).
+    pub(crate) fn require_visit(&self) -> IoResult<()> {
+        let parent = |path: &String| path.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
+        let groups = self.unread.keys().cloned();
+        match groups.chain(self.link_info_errors.keys().map(parent)).min() {
+            Some(group) => self.require_listing(&group),
+            None => Ok(()),
+        }
     }
 
     /// Why the group at `group_path` (no leading `/`, after traversal)
@@ -6038,8 +6050,8 @@ impl Hdf5Reader {
 
     /// Return metadata for a dataset by name. Like `H5Dopen`, the name may
     /// pass through group hard links, soft links and external links.
-    pub fn dataset_info(&self, name: &str) -> Option<&DatasetReadInfo> {
-        Some(self.locate(name).ok()?.info())
+    pub fn dataset_info(&self, name: &str) -> IoResult<&DatasetReadInfo> {
+        Ok(self.locate(name)?.info())
     }
 
     /// Open `name` as a dataset the way `H5Dopen2` does, reporting *why* it
@@ -6162,24 +6174,20 @@ impl Hdf5Reader {
     /// [`Self::dataset_attr_unreadable_reason`]: the failure belongs to no
     /// single name.
     pub fn dataset_attrs_unreadable_reason(&self, ds_name: &str) -> Option<&str> {
-        self.dataset_info(ds_name)?.attributes.unreadable_reason()
+        self.dataset_info(ds_name)
+            .ok()?
+            .attributes
+            .unreadable_reason()
     }
 
     /// A dataset's own compact-vs-dense attribute storage.
     pub fn dataset_attr_storage(&self, ds_name: &str) -> IoResult<AttributeStorage> {
-        Ok(self
-            .dataset_info(ds_name)
-            .ok_or_else(|| crate::io::IoError::NotFound(ds_name.to_string()))?
-            .attributes
-            .storage())
+        Ok(self.dataset_info(ds_name)?.attributes.storage())
     }
 
     /// A dataset's own object-header attribute count.
     pub fn dataset_header_attr_count(&self, ds_name: &str) -> IoResult<u64> {
-        let info = self
-            .dataset_info(ds_name)
-            .ok_or_else(|| crate::io::IoError::NotFound(ds_name.to_string()))?;
-        info.attributes.header_count(ds_name)
+        self.dataset_info(ds_name)?.attributes.header_count(ds_name)
     }
 
     /// Why the root group's attributes cannot be listed at all, or `None` when
@@ -6204,17 +6212,13 @@ impl Hdf5Reader {
     /// whole has no listing to give and returns the reason instead — see
     /// [`Self::dataset_attrs_unreadable_reason`].
     pub fn dataset_attr_names(&self, name: &str) -> IoResult<Vec<String>> {
-        let found = self
-            .locate(name)
-            .map_err(|_| crate::io::IoError::NotFound(name.to_string()))?;
+        let found = self.locate(name)?;
         found.owner.attr_names_in(&found.info().attributes, name)
     }
 
     /// Return a specific attribute by dataset name and attribute name.
     pub fn dataset_attr(&self, ds_name: &str, attr_name: &str) -> IoResult<FileAttr<'_>> {
-        let found = self
-            .locate(ds_name)
-            .map_err(|_| crate::io::IoError::NotFound(ds_name.to_string()))?;
+        let found = self.locate(ds_name)?;
         let attrs = &found.info().attributes;
         Ok(self.attr_in_file(
             found.owner,
@@ -6365,12 +6369,15 @@ impl Hdf5Reader {
     /// Report whether a group exists at `group_path` (no leading `/`;
     /// may pass through group hard links). The empty string denotes the
     /// root group, which always exists.
-    pub fn has_group(&self, group_path: &str) -> bool {
+    pub fn has_group(&self, group_path: &str) -> IoResult<bool> {
         if group_path.is_empty() || self.group_paths.contains(group_path) {
-            return true;
+            return Ok(true);
         }
+        // A lookup that reaches links that did not read, or a link it cannot
+        // follow, fails rather than answering absent.
+        self.external_edge(group_path)?;
         let canon = self.canonical_path(group_path);
-        canon.is_empty() || self.group_paths.contains(&canon)
+        Ok(canon.is_empty() || self.group_paths.contains(&canon))
     }
 
     /// Read and decode the global-heap collection at `addr`, applying the
@@ -6513,7 +6520,7 @@ impl Hdf5Reader {
                 "{path} is in another file; its header is not this file's to read"
             )));
         }
-        if let Some(info) = self.dataset_info(path) {
+        if let Ok(info) = self.dataset_info(path) {
             return Ok(info.object_header_address);
         }
         let canonical = self.canonical_path(path);
@@ -6719,9 +6726,7 @@ impl Hdf5Reader {
     /// unlimited mapping, the extent its sources give it now, as
     /// `H5Dget_space` resolves it.
     pub fn dataset_shape(&self, name: &str) -> IoResult<Vec<u64>> {
-        let found = self
-            .locate(name)
-            .map_err(|_| crate::io::IoError::NotFound(name.to_string()))?;
+        let found = self.locate(name)?;
         let (owner, pos) = (found.owner, found.pos);
         if !owner.datasets.virtual_grows(pos) {
             return Ok(found.read_view()?.dims(found.info()).to_vec());

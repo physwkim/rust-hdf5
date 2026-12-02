@@ -101,7 +101,7 @@ fn a_kept_header_a_session_opened_is_written_back_as_libhdf5_writes_it() {
 fn a_session_listing_the_file_writes_back_every_kept_header_as_libhdf5_does() {
     for (stem, table) in STEMS {
         let ours = session(stem, "visit", |f| {
-            let mut names = f.dataset_names();
+            let mut names = f.dataset_names().unwrap();
             names.sort();
             assert_eq!(names, ["kg/d", "kg2/e", "ks", "untouched"]);
         });

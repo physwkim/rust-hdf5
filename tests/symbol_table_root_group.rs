@@ -25,7 +25,7 @@ fn fixture(name: &str) -> PathBuf {
 #[test]
 fn v2_superblock_with_a_symbol_table_root_lists_its_datasets() {
     let file = H5File::open(fixture("sbext_paged.h5")).unwrap();
-    assert_eq!(file.dataset_names(), vec!["paged"]);
+    assert_eq!(file.dataset_names().unwrap(), vec!["paged"]);
 
     let data: Vec<i32> = file.dataset("paged").unwrap().read_raw().unwrap();
     assert_eq!(data, (0..16).map(|i| i * 3).collect::<Vec<i32>>());
@@ -38,7 +38,7 @@ fn v2_superblock_with_a_symbol_table_root_lists_its_datasets() {
 fn v2_superblock_symbol_table_root_walks_every_entry() {
     let file = H5File::open(fixture("sbext_btreek.h5")).unwrap();
 
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     assert_eq!(
         names,

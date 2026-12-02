@@ -108,7 +108,7 @@ fn write_sohm_file(path: &PathBuf, types: u16, min_mesg_size: u32, list_max: u16
 /// reader — which has to resolve each pointer to get any of it.
 fn check_contents(path: &PathBuf) {
     let file = H5File::open(path).unwrap();
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     assert_eq!(
         names,
@@ -125,7 +125,7 @@ fn check_contents(path: &PathBuf) {
     }
     let used: Vec<i32> = file.dataset("uses_named").unwrap().read_raw().unwrap();
     assert_eq!(used, (100..108).collect::<Vec<i32>>());
-    assert_eq!(file.named_datatype_names(), vec!["named_i32"]);
+    assert_eq!(file.named_datatype_names().unwrap(), vec!["named_i32"]);
 }
 
 /// The master table the file's superblock extension names, decoded from the

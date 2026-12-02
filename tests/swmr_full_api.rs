@@ -225,9 +225,9 @@ fn assign_dataset_to_group_places_the_stream() {
     }
 
     let mut r = SwmrFileReader::open_with_locking(&path, NO_LOCK).unwrap();
-    assert!(r.has_group("/entry"));
-    assert!(r.has_group("/entry/data"));
-    let groups = r.group_paths();
+    assert!(r.has_group("/entry").unwrap());
+    assert!(r.has_group("/entry/data").unwrap());
+    let groups = r.group_paths().unwrap();
     assert!(
         groups
             .iter()
@@ -235,7 +235,7 @@ fn assign_dataset_to_group_places_the_stream() {
         "group paths: {groups:?}"
     );
 
-    let names = r.dataset_names();
+    let names = r.dataset_names().unwrap();
     assert!(
         names.iter().any(|n| n == "entry/data/frames"),
         "dataset names: {names:?}"
@@ -266,6 +266,7 @@ fn open_append_resumes_streaming() {
         let mut w = SwmrFileWriter::open_append_with_locking(&path, NO_LOCK).unwrap();
         let ds = w
             .dataset_index("frames")
+            .unwrap()
             .expect("reopened dataset 'frames'");
         w.start_swmr().unwrap();
         w.append_frame(ds, &[9u8, 10, 11, 12]).unwrap();
@@ -406,7 +407,10 @@ fn open_append_rejects_multi_frame_chunk_resume() {
     }
 
     let mut w = SwmrFileWriter::open_append_with_locking(&path, NO_LOCK).unwrap();
-    let ds = w.dataset_index("frames").expect("reopened 'frames'");
+    let ds = w
+        .dataset_index("frames")
+        .unwrap()
+        .expect("reopened 'frames'");
     w.start_swmr().unwrap();
     let err = w
         .append_frame(ds, &[9u8, 9, 9, 9])
@@ -822,7 +826,7 @@ fn bounded_streaming_dataset_keeps_its_max_frames() {
     // A bounded stream resumes after `open_append` up to its maximum.
     {
         let mut w = SwmrFileWriter::open_append_with_locking(&path, NO_LOCK).unwrap();
-        let tiled = w.dataset_index("tiled").unwrap();
+        let tiled = w.dataset_index("tiled").unwrap().unwrap();
         w.start_swmr().unwrap();
         w.append_frame(tiled, &frame6(3)).unwrap();
         w.append_frame(tiled, &frame6(4)).unwrap();

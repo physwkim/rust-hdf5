@@ -54,7 +54,7 @@ fn libhdf5_refuses_d(path: &std::path::Path) {
 #[test]
 fn an_unknown_chunk_layout_flag_is_listed_but_refused_at_open() {
     let file = H5File::open(FIXTURE).unwrap();
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     assert_eq!(names, ["d", "ok"]);
     assert_eq!(

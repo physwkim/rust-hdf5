@@ -248,5 +248,5 @@ fn a_layout_that_is_not_chunked_is_refused() {
         let err = refused.expect("a layout that is not chunked took chunk options");
         assert!(err.to_string().contains("chunked layout"), "{err}");
     }
-    assert!(file.dataset_names().is_empty());
+    assert!(file.dataset_names().unwrap().is_empty());
 }

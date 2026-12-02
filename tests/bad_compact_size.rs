@@ -106,7 +106,7 @@ fn patch_dim0(path: &PathBuf, from: u64, to: u64) {
 /// The reason the read side gives for the dataset, or a panic naming what it
 /// did instead.
 fn refusal(file: &H5File) -> String {
-    let names = file.dataset_names();
+    let names = file.dataset_names().unwrap();
     assert!(
         names.iter().any(|n| n.trim_start_matches('/') == "dset"),
         "dataset missing from the listing: {names:?}"

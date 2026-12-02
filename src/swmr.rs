@@ -82,8 +82,13 @@ impl SwmrFileWriter {
     ///
     /// Mainly used after [`open_append`](Self::open_append) to recover the
     /// index of a reconstructed dataset for [`append_frame`](Self::append_frame).
-    pub fn dataset_index(&self, name: &str) -> Option<usize> {
-        self.inner.dataset_index(name)
+    ///
+    /// # Errors
+    ///
+    /// When the lookup reaches links that do not read, a link it cannot
+    /// follow, or an object the reopen kept without modelling it.
+    pub fn dataset_index(&self, name: &str) -> Result<Option<usize>> {
+        Ok(self.inner.dataset_index(name)?)
     }
 
     /// Create a streaming dataset.
@@ -915,7 +920,7 @@ impl SwmrFileWriter {
 ///
 /// loop {
 ///     reader.refresh().unwrap();
-///     let names = reader.dataset_names();
+///     let names = reader.dataset_names().unwrap();
 ///     if let Some(shape) = reader.dataset_shape("frames").ok() {
 ///         println!("frames shape: {:?}", shape);
 ///         if shape[0] > 0 {
@@ -976,12 +981,18 @@ impl SwmrFileReader {
     }
 
     /// Return the names of all datasets.
-    pub fn dataset_names(&self) -> Vec<String> {
-        self.reader
+    ///
+    /// # Errors
+    ///
+    /// As [`H5File::dataset_names`](crate::H5File::dataset_names).
+    pub fn dataset_names(&self) -> Result<Vec<String>> {
+        self.reader.require_visit()?;
+        Ok(self
+            .reader
             .dataset_names()
             .iter()
             .map(|s| s.to_string())
-            .collect()
+            .collect())
     }
 
     /// Return the current shape of a dataset.
@@ -1062,15 +1073,13 @@ impl SwmrFileReader {
     /// it: what undoes the bytes [`read_chunk_raw`](Self::read_chunk_raw)
     /// returns, under its filter mask. Empty for an unfiltered dataset.
     pub fn dataset_filters(&mut self, name: &str) -> Result<Vec<Filter>> {
-        self.reader
-            .dataset_info(name)
-            .map(|i| {
-                i.filter_pipeline
-                    .as_ref()
-                    .map(|fp| fp.filters.clone())
-                    .unwrap_or_default()
-            })
-            .ok_or_else(|| Hdf5Error::NotFound(name.to_string()))
+        Ok(self
+            .reader
+            .dataset_info(name)?
+            .filter_pipeline
+            .as_ref()
+            .map(|fp| fp.filters.clone())
+            .unwrap_or_default())
     }
 
     /// Read a slice (hyperslab) of a dataset as a typed vector.
@@ -1097,20 +1106,27 @@ impl SwmrFileReader {
     /// Element size of a dataset's datatype, in bytes — enough to size a
     /// read buffer without knowing the concrete element type at compile time.
     pub fn dataset_element_size(&mut self, name: &str) -> Result<usize> {
-        self.reader
-            .dataset_info(name)
-            .map(|i| i.datatype.element_size() as usize)
-            .ok_or_else(|| crate::error::Hdf5Error::NotFound(name.to_string()))
+        Ok(self.reader.dataset_info(name)?.datatype.element_size() as usize)
     }
 
     /// All group paths in the file.
-    pub fn group_paths(&self) -> Vec<String> {
-        self.reader.group_paths().iter().cloned().collect()
+    ///
+    /// # Errors
+    ///
+    /// As [`H5File::dataset_names`](crate::H5File::dataset_names).
+    pub fn group_paths(&self) -> Result<Vec<String>> {
+        self.reader.require_visit()?;
+        Ok(self.reader.group_paths().iter().cloned().collect())
     }
 
     /// Whether a group exists. A leading `/` is tolerated.
-    pub fn has_group(&self, group_path: &str) -> bool {
-        self.reader.has_group(group_path.trim_start_matches('/'))
+    ///
+    /// # Errors
+    ///
+    /// When the lookup reaches links that do not read or a link it cannot
+    /// follow, rather than answering `false`.
+    pub fn has_group(&self, group_path: &str) -> Result<bool> {
+        Ok(self.reader.has_group(group_path.trim_start_matches('/'))?)
     }
 
     /// Names of the attributes on a dataset.

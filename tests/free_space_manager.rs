@@ -197,7 +197,7 @@ fn a_crate_append_spends_and_rewrites_the_persisted_managers() {
     h5py_reads_and_appends(py, &path, "by_libhdf5");
 
     let file = H5File::open(&path).unwrap();
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     assert_eq!(names, ["added", "by_libhdf5", "grp/inner", "keep"]);
     assert_eq!(
@@ -264,7 +264,7 @@ fn the_managers_the_crate_wrote_are_readable_by_both_libraries() {
     h5py_reads_and_appends(py, &path, "by_libhdf5");
 
     let file = H5File::open(&path).unwrap();
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     assert_eq!(
         names,
@@ -348,7 +348,7 @@ fn a_crate_created_persisting_file_is_one_libhdf5_accepts() {
     h5py_reads_and_appends(py, &path, "by_libhdf5");
 
     let file = H5File::open(&path).unwrap();
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     assert_eq!(names, ["added", "by_libhdf5", "grp/inner", "keep"]);
     drop(file);
@@ -732,7 +732,7 @@ fn a_crate_append_rewrites_a_paged_files_managers() {
     h5py_reads_and_appends(py, &path, "by_libhdf5");
 
     let file = H5File::open(&path).unwrap();
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     assert_eq!(names, ["added", "by_libhdf5", "grp/inner", "keep"]);
     assert_eq!(
@@ -810,7 +810,7 @@ fn a_crate_created_paged_file_keeps_a_non_default_page_size() {
 
     h5py_reads_and_appends(py, &path, "by_libhdf5");
     let file = H5File::open(&path).unwrap();
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     assert_eq!(names, ["by_libhdf5", "grp/inner", "keep"]);
     drop(file);
@@ -901,7 +901,7 @@ fn a_crate_created_paged_file_is_one_libhdf5_accepts() {
     h5py_reads_and_appends(py, &path, "by_libhdf5");
 
     let file = H5File::open(&path).unwrap();
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     assert_eq!(names, ["added", "by_libhdf5", "grp/inner", "keep"]);
     drop(file);
