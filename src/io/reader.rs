@@ -8349,7 +8349,7 @@ impl ObjectAttributes {
 
     /// Record that the store itself could not be walked: the attribute info
     /// message, or the header of a dense set's name index. The first reason stands,
-    /// here and in the two below: it explains the earliest missing attributes.
+    /// here and in those below: it explains the earliest missing attributes.
     fn mark_unwalkable(&mut self, reason: String) {
         self.incomplete.get_or_insert(Incomplete {
             reason,
@@ -8382,19 +8382,20 @@ impl ObjectAttributes {
         }
     }
 
-    /// Record a dense attribute that did not decode, indexed under `hash`.
-    fn mark_unread_record(&mut self, reason: String, hash: u32) {
-        let gap = self.incomplete.get_or_insert(Incomplete {
+    /// Record a dense set's name index, which counts `count` attributes, when
+    /// a node or record of it did not read: `node` says why the first node
+    /// did not.
+    fn mark_unread_index(&mut self, count: u64, index: NameIndex, node: Option<String>) {
+        let record = index.records.iter().find_map(|(_, r)| r.as_ref().err());
+        let Some(reason) = record.cloned().or(node) else {
+            return;
+        };
+        let unread = Some(count.saturating_sub(self.entries.len() as u64));
+        self.incomplete.get_or_insert(Incomplete {
             reason,
-            unread: Some(0),
-            reach: Reach::UnlessHash(Vec::new()),
+            unread,
+            reach: Reach::Index(index),
         });
-        if let Some(n) = &mut gap.unread {
-            *n += 1;
-        }
-        if let Reach::UnlessHash(hashes) = &mut gap.reach {
-            hashes.push(hash);
-        }
     }
 
     /// Why this object's attributes cannot be listed, or `None` when the set
@@ -8418,8 +8419,11 @@ impl ObjectAttributes {
     /// reason the lookup fails: a member it must decode on the way did not
     /// decode, as `H5Aopen_by_name` and `H5Aexists` fail there. With it, the
     /// entries the lookup decodes: in a compact set every one up to the one
-    /// it stops at, in a dense set those under the name's hash.
+    /// it stops at, in a dense set those its search compares by name.
     fn lookup(&self, name: &str) -> (Found<'_>, Vec<&AttributeEntry>) {
+        if let Some(Reach::Index(index)) = self.incomplete.as_ref().map(|gap| &gap.reach) {
+            return index.find(name, &self.entries);
+        }
         let reached = match self.incomplete.as_ref().map(|gap| &gap.reach) {
             Some(Reach::Leading(n)) => &self.entries[..*n],
             _ => &self.entries[..],
@@ -8439,14 +8443,7 @@ impl ObjectAttributes {
         let found = match (at, &self.incomplete) {
             (Some(i), _) => Ok(Some(&reached[i])),
             (None, None) => Ok(None),
-            (None, Some(gap)) => match &gap.reach {
-                Reach::UnlessHash(hashes)
-                    if !hashes.contains(&crate::format::dense_attr::name_hash(name)) =>
-                {
-                    Ok(None)
-                }
-                _ => Err(gap.reason.as_str()),
-            },
+            (None, Some(gap)) => Err(gap.reason.as_str()),
         };
         (found, decoded)
     }
@@ -8549,10 +8546,52 @@ enum Reach {
     /// The first `n`: `H5O__msg_iterate_real` decodes compact messages in
     /// header order, each ahead of the lookup's callback.
     Leading(usize),
-    /// All of them, unless the name hashes to one of these: the name index
-    /// decodes only the records whose hash is the one sought
-    /// (`H5A__dense_btree2_name_compare`).
-    UnlessHash(Vec<u32>),
+    /// Those a search of a dense set's name index compares by name.
+    Index(NameIndex),
+}
+
+/// A dense set's name index as a lookup searches it: its nodes, and for each
+/// record they hold by position, its name hash and the entry it holds or why
+/// it did not read.
+#[derive(Debug, Clone, PartialEq)]
+struct NameIndex {
+    root: Option<Result<crate::format::chunk_index::btree_v2::Bt2Node, String>>,
+    records: Vec<(u32, Result<usize, String>)>,
+}
+
+impl NameIndex {
+    /// Search for `name` as `H5A__dense_open` does: a record is compared by
+    /// hash, and by name only on a hash match, which reads its heap object
+    /// (H5Abtree2.c:263 at eeba6ab8). With the result, the entries so read.
+    fn find<'a>(
+        &'a self,
+        name: &str,
+        entries: &'a [AttributeEntry],
+    ) -> (Found<'a>, Vec<&'a AttributeEntry>) {
+        let hash = crate::format::dense_attr::name_hash(name);
+        let mut decoded = Vec::new();
+        let found = match &self.root {
+            None => Ok(None),
+            Some(Err(why)) => Err(why.as_str()),
+            Some(Ok(root)) => root
+                .find(
+                    |at| {
+                        let (record_hash, record) = &self.records[at];
+                        match hash.cmp(record_hash) {
+                            std::cmp::Ordering::Equal => {
+                                let entry = &entries[*record.as_ref().map_err(String::as_str)?];
+                                decoded.push(entry);
+                                Ok(name.cmp(entry.name()))
+                            }
+                            other => Ok(other),
+                        }
+                    },
+                    |why| why,
+                )
+                .map(|at| at.and_then(|at| self.records[at].1.as_ref().ok().map(|&e| &entries[e]))),
+        };
+        (found, decoded)
+    }
 }
 
 fn stamp(bytes: &mut [u8], stamps: &Stamps) -> IoResult<()> {
@@ -8662,31 +8701,49 @@ pub(crate) fn collect_object_attributes(
                 let mut br = HandleBlockReader { handle };
                 match crate::format::dense_attr::read_dense_attribute_records(&info, ctx, &mut br) {
                     Err(e) => Err(DenseLoad::Unwalkable(e)),
-                    Ok(read) if read.checksum_mismatch() => Err(DenseLoad::Torn(read)),
+                    Ok(read) if read.checksum_mismatch() => Err(DenseLoad::Torn(Box::new(read))),
                     Ok(read) => Ok(read),
                 }
             });
             let dense = match dense {
-                Ok(read) | Err(DenseLoad::Torn(read)) => Ok(read),
+                Ok(read) => Ok(read),
+                Err(DenseLoad::Torn(read)) => Ok(*read),
                 Err(DenseLoad::Unwalkable(e)) => Err(e),
             };
             match dense {
-                Ok(DenseAttributeRecords::Records { records, .. }) => {
-                    for r in records {
-                        match r {
+                Ok(DenseAttributeRecords::Records {
+                    records,
+                    index,
+                    count,
+                    ..
+                }) => {
+                    let node = index
+                        .first_unread()
+                        .map(|e| format!("an attribute name index node is unreadable: {e}"));
+                    let records = records
+                        .into_iter()
+                        .map(|r| match r {
                             Ok(r) => match decode(&r.stored, r.shared) {
-                                Ok(entry) => attrs.push(entry.with_creation_index(r.corder)),
-                                Err(e) => attrs.mark_unread_record(
-                                    format!("an attribute message is unreadable: {e}"),
+                                Ok(entry) => {
+                                    attrs.push(entry.with_creation_index(r.corder));
+                                    (r.hash, Ok(attrs.entries.len() - 1))
+                                }
+                                Err(e) => (
                                     r.hash,
+                                    Err(format!("an attribute message is unreadable: {e}")),
                                 ),
                             },
-                            Err(u) => attrs.mark_unread_record(
-                                format!("an attribute's heap object is unreadable: {}", u.error),
+                            Err(u) => (
                                 u.hash,
+                                Err(format!(
+                                    "an attribute's heap object is unreadable: {}",
+                                    u.error
+                                )),
                             ),
-                        }
-                    }
+                        })
+                        .collect();
+                    let root = index.root;
+                    attrs.mark_unread_index(count, NameIndex { root, records }, node);
                 }
                 Ok(DenseAttributeRecords::Unreachable { count, error }) => attrs.mark_unreachable(
                     format!("dense attribute storage is unreadable: {error}"),
@@ -8721,7 +8778,7 @@ pub(crate) fn collect_object_attributes(
 /// [`FileHandle::load_metadata`] reads again.
 enum DenseLoad {
     Unwalkable(crate::format::FormatError),
-    Torn(crate::format::dense_attr::DenseAttributeRecords),
+    Torn(Box<crate::format::dense_attr::DenseAttributeRecords>),
 }
 
 impl crate::io::file_handle::LoadError for DenseLoad {

@@ -729,8 +729,110 @@ pub fn walk_btree_v2<R: BlockReader>(
     ctx: &FormatContext,
     reader: &mut R,
 ) -> FormatResult<Bt2Walk> {
+    read_btree_v2_nodes(header, ctx, reader).whole()
+}
+
+/// One node of a v2 B-tree, as a search descends it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Bt2Node {
+    /// The position in the walk's records of each record this node holds.
+    pub records: Vec<usize>,
+    /// Each child of an internal node, left to right, or why it did not
+    /// read; none for a leaf.
+    pub children: Vec<Result<Bt2Node, String>>,
+}
+
+impl Bt2Node {
+    /// The position of the record `compare` finds equal, searched as
+    /// `H5B2_find` does before it has cached a min or max record (H5B2.c:433
+    /// at eeba6ab8): each node bisected as `H5B2__locate_record` does
+    /// (H5B2int.c:90 at eeba6ab8), a miss descending to the child the
+    /// bisection ends beside. `compare` orders the sought key against the
+    /// record at a position; reaching a child that did not read fails.
+    pub fn find<'a, E>(
+        &'a self,
+        mut compare: impl FnMut(usize) -> Result<std::cmp::Ordering, E>,
+        unread: impl Fn(&'a str) -> E,
+    ) -> Result<Option<usize>, E> {
+        use std::cmp::Ordering;
+        let mut node = self;
+        loop {
+            let (mut lo, mut hi, mut idx) = (0, node.records.len(), 0);
+            let mut cmp = Ordering::Less;
+            while lo < hi && cmp != Ordering::Equal {
+                idx = (lo + hi) / 2;
+                cmp = compare(node.records[idx])?;
+                if cmp == Ordering::Less {
+                    hi = idx;
+                } else {
+                    lo = idx + 1;
+                }
+            }
+            if cmp == Ordering::Equal {
+                return Ok(Some(node.records[idx]));
+            }
+            let child = if cmp == Ordering::Greater {
+                idx + 1
+            } else {
+                idx
+            };
+            node = match node.children.get(child) {
+                None => return Ok(None),
+                Some(Ok(child)) => child,
+                Some(Err(why)) => return Err(unread(why)),
+            };
+        }
+    }
+}
+
+/// A walk of a v2 B-tree that goes on past every node that does not read.
+#[derive(Debug, Default)]
+pub struct Bt2Nodes {
+    /// The records that read, in tree order, packed at `header.record_size`
+    /// bytes each.
+    pub records: Vec<u8>,
+    /// The root, or why it did not read; `None` for an empty tree.
+    pub root: Option<Result<Bt2Node, String>>,
+    node_addrs: Vec<u64>,
+    /// Every node that did not read, in walk order.
+    unread: Vec<FormatError>,
+}
+
+impl Bt2Nodes {
+    /// The walk, or the first node that did not read.
+    pub fn whole(mut self) -> FormatResult<Bt2Walk> {
+        if !self.unread.is_empty() {
+            return Err(self.unread.swap_remove(0));
+        }
+        Ok(Bt2Walk {
+            records: self.records,
+            node_addrs: self.node_addrs,
+        })
+    }
+
+    /// The first node that did not read.
+    pub fn first_unread(&self) -> Option<&FormatError> {
+        self.unread.first()
+    }
+
+    /// Whether a node that did not read failed its checksum, which a SWMR
+    /// reader reads again (`H5C__load_entry`).
+    pub fn checksum_mismatch(&self) -> bool {
+        self.unread
+            .iter()
+            .any(|e| matches!(e, FormatError::ChecksumMismatch { .. }))
+    }
+}
+
+/// Walk a v2 B-tree, keeping its node shape and going on past every node
+/// that does not read.
+pub fn read_btree_v2_nodes<R: BlockReader>(
+    header: &Bt2Header,
+    ctx: &FormatContext,
+    reader: &mut R,
+) -> Bt2Nodes {
     if header.root_node_addr == UNDEF_ADDR || header.total_num_records == 0 {
-        return Ok(Bt2Walk::default());
+        return Bt2Nodes::default();
     }
     let geo = Bt2Geometry::new(
         header.node_size,
@@ -744,18 +846,25 @@ pub fn walk_btree_v2<R: BlockReader>(
         geo: &geo,
         record_size: header.record_size,
         node_size: header.node_size,
-        out: Bt2Walk::default(),
+        out: Bt2Nodes::default(),
+        read: 0,
         walked: WalkedBlocks::default(),
     };
-    collector.collect(
+    let root = collector.collect(
         header.root_node_addr,
         header.depth,
         header.num_records_in_root,
-    )?;
-    Ok(collector.out)
+    );
+    let mut out = collector.out;
+    out.root = Some(root.map_err(|e| {
+        let why = e.to_string();
+        out.unread.push(e);
+        why
+    }));
+    out
 }
 
-/// The file, node geometry and record size a [`Bt2Walk`] descent reads
+/// The file, node geometry and record size a [`Bt2Nodes`] descent reads
 /// through, and the accumulator it fills — held together so `collect` takes
 /// only what changes per level: the node's address, its depth, and how many
 /// records it holds.
@@ -765,19 +874,26 @@ struct Bt2Collector<'a, R: BlockReader> {
     geo: &'a Bt2Geometry,
     record_size: u16,
     node_size: u32,
-    out: Bt2Walk,
+    out: Bt2Nodes,
+    /// How many records `out` holds.
+    read: usize,
     walked: WalkedBlocks,
 }
 
 impl<R: BlockReader> Bt2Collector<'_, R> {
-    fn collect(&mut self, addr: u64, depth: u16, nrec: u16) -> FormatResult<()> {
+    fn collect(&mut self, addr: u64, depth: u16, nrec: u16) -> FormatResult<Bt2Node> {
         self.walked.enter(addr, "v2 B-tree node")?;
         self.out.node_addrs.push(addr);
         let buf = self.reader.read_block(addr, u64::from(self.node_size))?;
         if depth == 0 {
             let leaf = Bt2LeafNode::decode(&buf, nrec, self.record_size)?;
             self.out.records.extend_from_slice(&leaf.record_data);
-            return Ok(());
+            let first = self.read;
+            self.read += usize::from(nrec);
+            return Ok(Bt2Node {
+                records: (first..self.read).collect(),
+                children: Vec::new(),
+            });
         }
         let node = Bt2InternalNode::decode(
             &buf,
@@ -799,13 +915,21 @@ impl<R: BlockReader> Bt2Collector<'_, R> {
             .map(|(&a, &n)| (a, n))
             .collect();
         let rec = self.record_size as usize;
+        let mut out = Bt2Node::default();
         for (i, (child_addr, child_nrec)) in children.into_iter().enumerate() {
-            self.collect(child_addr, depth - 1, child_nrec)?;
+            let child = self.collect(child_addr, depth - 1, child_nrec);
+            out.children.push(child.map_err(|e| {
+                let why = e.to_string();
+                self.out.unread.push(e);
+                why
+            }));
             if let Some(record) = node.record_data.get(i * rec..(i + 1) * rec) {
                 self.out.records.extend_from_slice(record);
+                out.records.push(self.read);
+                self.read += 1;
             }
         }
-        Ok(())
+        Ok(out)
     }
 }
 

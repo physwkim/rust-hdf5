@@ -19,8 +19,8 @@
 
 use crate::format::checksum::checksum_metadata;
 use crate::format::chunk_index::btree_v2::{
-    build_index as build_btree_v2_index, collect_btree_v2_records, Bt2Header, BT2_TYPE_ATTR_CORDER,
-    BT2_TYPE_ATTR_NAME,
+    build_index as build_btree_v2_index, read_btree_v2_nodes, Bt2Header, Bt2Nodes,
+    BT2_TYPE_ATTR_CORDER, BT2_TYPE_ATTR_NAME,
 };
 use crate::format::creation_order::CreationOrder;
 use crate::format::fractal_heap::{collect_readable_blocks, FractalHeapHeader, HeapId, HeapParams};
@@ -106,18 +106,21 @@ pub(crate) struct UnreadRecord {
 /// name index has read, which is all the count needs (`H5A__get_ainfo`,
 /// H5Aint.c:2018-2023 at eeba6ab8).
 pub(crate) enum DenseAttributeRecords {
-    /// Each record in name-index (hash) order. A lookup reads the heap object
-    /// of a record only when its hash is the one sought (H5Abtree2.c:263 at
-    /// eeba6ab8), so one that did not read fails that hash alone.
+    /// Each record of the nodes that read, in name-index (hash) order. A
+    /// lookup reads the heap object of a record only when its hash is the one
+    /// sought (H5Abtree2.c:263 at eeba6ab8), and only the nodes on its way.
     Records {
         records: Vec<Result<DenseAttributeRecord, UnreadRecord>>,
+        /// The name index's nodes, holding each record by its position in
+        /// `records`.
+        index: Bt2Nodes,
+        /// How many records the name index's header counts.
+        count: u64,
         /// Whether a heap block that did not read failed its checksum.
         torn: bool,
     },
     /// `count` records no lookup reaches: the heap header did not read, and
-    /// every lookup opens it first (H5Adense.c:341 at eeba6ab8), or a node
-    /// below the index header did not, and this reader cannot tell which
-    /// names it holds.
+    /// every lookup opens it first (H5Adense.c:341 at eeba6ab8).
     Unreachable { count: u64, error: FormatError },
 }
 
@@ -125,10 +128,13 @@ impl DenseAttributeRecords {
     /// Every record, or the first that did not read.
     pub(crate) fn whole(self) -> FormatResult<Vec<DenseAttributeRecord>> {
         match self {
-            Self::Records { records, .. } => records
-                .into_iter()
-                .map(|r| r.map_err(|u| u.error))
-                .collect(),
+            Self::Records { records, index, .. } => {
+                index.whole()?;
+                records
+                    .into_iter()
+                    .map(|r| r.map_err(|u| u.error))
+                    .collect()
+            }
             Self::Unreachable { error, .. } => Err(error),
         }
     }
@@ -140,9 +146,12 @@ impl DenseAttributeRecords {
         match self {
             Self::Records {
                 records,
+                index,
                 torn: blocks,
+                ..
             } => {
                 *blocks
+                    || index.checksum_mismatch()
                     || records
                         .iter()
                         .any(|r| r.as_ref().is_err_and(|u| torn(&u.error)))
@@ -163,6 +172,8 @@ pub(crate) fn read_dense_attribute_records<R: BlockReader>(
     if !ainfo.is_dense() {
         return Ok(DenseAttributeRecords::Records {
             records: Vec::new(),
+            index: Bt2Nodes::default(),
+            count: 0,
             torn: false,
         });
     }
@@ -195,10 +206,8 @@ pub(crate) fn read_dense_attribute_records<R: BlockReader>(
         Ok(heap) => heap,
         Err(e) => return Ok(unreachable(e)),
     };
-    let records = match collect_btree_v2_records(&bt2, ctx, reader) {
-        Ok(records) => records,
-        Err(e) => return Ok(unreachable(e)),
-    };
+    let mut index = read_btree_v2_nodes(&bt2, ctx, reader);
+    let records = std::mem::take(&mut index.records);
     let blocks = collect_readable_blocks(&heap, ctx, reader);
     let rec_size = bt2.record_size as usize;
     let mut attrs = Vec::with_capacity(records.len() / rec_size);
@@ -239,6 +248,8 @@ pub(crate) fn read_dense_attribute_records<R: BlockReader>(
     }
     Ok(DenseAttributeRecords::Records {
         records: attrs,
+        index,
+        count: bt2.total_num_records,
         torn: blocks.checksum_mismatch(),
     })
 }
@@ -437,6 +448,7 @@ fn build_index(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::chunk_index::btree_v2::collect_btree_v2_records;
     use crate::format::messages::attribute::AttributeMessage;
     use crate::format::messages::datatype::DatatypeMessage;
 

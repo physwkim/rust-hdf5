@@ -63,14 +63,22 @@ fn a_dense_attribute_heap_fails_only_the_lookups_that_reach_its_bad_part() {
     assert_attrs(&counted(&file, "block", 24), 9..18, false);
 }
 
-/// libhdf5 finds the names outside the leaf; this reader fails those too,
-/// so only the count and the names libhdf5 fails are asserted.
+/// A name-index leaf that does not read fails the lookups whose search
+/// descends into it, `zz` among them, and no other.
 #[test]
-fn a_name_index_leaf_that_does_not_read_leaves_the_count() {
+fn a_name_index_leaf_that_does_not_read_fails_only_the_names_under_it() {
     let file = H5File::open(FILE).unwrap();
     let group = counted(&file, "index", 40);
-    for i in [0, 1, 2, 6, 10, 11, 12, 17, 18, 20, 23, 24, 25, 26, 30, 31] {
-        assert_unread(&group, &format!("a{i:02}"));
+    let under = [0, 1, 2, 6, 10, 11, 12, 17, 18, 20, 23, 24, 25, 26, 30, 31];
+    for i in 0..40 {
+        let attr = format!("a{i:02}");
+        if under.contains(&i) {
+            assert_unread(&group, &attr);
+            continue;
+        }
+        let want: Vec<i64> = (0..8).map(|v| v + 100 * i as i64).collect();
+        let read = group.attr(&attr).unwrap().read_numeric_as::<i64>().unwrap();
+        assert_eq!(read, want, "{attr}");
     }
     assert_unread(&group, "zz");
 }
