@@ -1184,8 +1184,16 @@ fn apply_single_filter(filter: &Filter, data: &[u8], pass: Pass) -> FormatResult
             "deflate filter requires the 'deflate' feature".into(),
         )),
         FILTER_SHUFFLE => {
-            // cd_values[0] = bytesoftype (element size)
-            let bytesoftype = filter.cd_values.first().copied().unwrap_or(1) as usize;
+            // `H5Z__filter_shuffle` takes exactly the element size
+            // (H5Zshuffle.c:126-127 at eeba6ab8); a set-aside shuffle has none.
+            let bytesoftype = match filter.cd_values.as_slice() {
+                &[size] if size > 0 => size as usize,
+                cd => {
+                    return Err(FormatError::InvalidData(format!(
+                        "invalid shuffle parameters {cd:?}"
+                    )))
+                }
+            };
             match pass {
                 Pass::Forward => Ok(shuffle(data, bytesoftype)),
                 Pass::Reverse { .. } => Ok(unshuffle(data, bytesoftype)),

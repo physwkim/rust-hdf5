@@ -910,6 +910,24 @@ impl<T: H5Type> DatasetBuilder<T> {
         };
         let filtered = wants_filter
             && !crate::io::writer::filters_ignored(&explicit_pipeline(), space, &datatype)?;
+        // `H5Z_set_local` gives shuffle the element width (H5Zshuffle.c:80 at
+        // eeba6ab8) only when the filters apply (H5Dint.c:1272-1283); set
+        // aside, the builder's shuffle keeps the no value `H5Pset_shuffle`
+        // stores. A custom pipeline is stored as given, as `H5Pset_filter`'s is.
+        let explicit_pipeline = || {
+            use crate::format::messages::filter::FILTER_SHUFFLE;
+            let mut pipeline = explicit_pipeline();
+            if !filtered && self.custom_pipeline.is_none() {
+                for f in pipeline
+                    .filters
+                    .iter_mut()
+                    .filter(|f| f.id == FILTER_SHUFFLE)
+                {
+                    f.cd_values.clear();
+                }
+            }
+            pipeline
+        };
 
         // A filter pipeline requires chunked storage. When a filter is
         // requested without explicit chunk dimensions on a dataset that no
