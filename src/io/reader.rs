@@ -8348,12 +8348,22 @@ impl ObjectAttributes {
     }
 
     /// Record that the store itself could not be walked: the attribute info
-    /// message, or a dense set's heap or name index. The first reason stands,
+    /// message, or the header of a dense set's name index. The first reason stands,
     /// here and in the two below: it explains the earliest missing attributes.
     fn mark_unwalkable(&mut self, reason: String) {
         self.incomplete.get_or_insert(Incomplete {
             reason,
             unread: None,
+            reach: Reach::Leading(0),
+        });
+    }
+
+    /// Record a dense set whose name index counts `count` attributes that no
+    /// lookup reaches.
+    fn mark_unreachable(&mut self, reason: String, count: u64) {
+        self.incomplete.get_or_insert(Incomplete {
+            reason,
+            unread: Some(count),
             reach: Reach::Leading(0),
         });
     }
@@ -8647,22 +8657,41 @@ pub(crate) fn collect_object_attributes(
     match AttrForm::of(header, format, ctx) {
         Ok(AttrForm::Dense(info)) => {
             attrs.storage = AttributeStorage::Dense;
+            use crate::format::dense_attr::DenseAttributeRecords;
             let dense = handle.load_metadata(|| {
                 let mut br = HandleBlockReader { handle };
-                crate::format::dense_attr::read_dense_attribute_records(&info, ctx, &mut br)
+                match crate::format::dense_attr::read_dense_attribute_records(&info, ctx, &mut br) {
+                    Err(e) => Err(DenseLoad::Unwalkable(e)),
+                    Ok(read) if read.checksum_mismatch() => Err(DenseLoad::Torn(read)),
+                    Ok(read) => Ok(read),
+                }
             });
+            let dense = match dense {
+                Ok(read) | Err(DenseLoad::Torn(read)) => Ok(read),
+                Err(DenseLoad::Unwalkable(e)) => Err(e),
+            };
             match dense {
-                Ok(records) => {
+                Ok(DenseAttributeRecords::Records { records, .. }) => {
                     for r in records {
-                        match decode(&r.stored, r.shared) {
-                            Ok(entry) => attrs.push(entry.with_creation_index(r.corder)),
-                            Err(e) => attrs.mark_unread_record(
-                                format!("an attribute message is unreadable: {e}"),
-                                r.hash,
+                        match r {
+                            Ok(r) => match decode(&r.stored, r.shared) {
+                                Ok(entry) => attrs.push(entry.with_creation_index(r.corder)),
+                                Err(e) => attrs.mark_unread_record(
+                                    format!("an attribute message is unreadable: {e}"),
+                                    r.hash,
+                                ),
+                            },
+                            Err(u) => attrs.mark_unread_record(
+                                format!("an attribute's heap object is unreadable: {}", u.error),
+                                u.hash,
                             ),
                         }
                     }
                 }
+                Ok(DenseAttributeRecords::Unreachable { count, error }) => attrs.mark_unreachable(
+                    format!("dense attribute storage is unreadable: {error}"),
+                    count,
+                ),
                 Err(e) => {
                     attrs.mark_unwalkable(format!("dense attribute storage is unreadable: {e}"))
                 }
@@ -8685,6 +8714,23 @@ pub(crate) fn collect_object_attributes(
         Err(e) => attrs.mark_unwalkable(format!("the attribute info message is unreadable: {e}")),
     }
     attrs
+}
+
+/// A dense attribute read that is not whole: the header of its name index
+/// did not read, or other parts did, one of which failed its checksum, which
+/// [`FileHandle::load_metadata`] reads again.
+enum DenseLoad {
+    Unwalkable(crate::format::FormatError),
+    Torn(crate::format::dense_attr::DenseAttributeRecords),
+}
+
+impl crate::io::file_handle::LoadError for DenseLoad {
+    fn is_checksum_mismatch(&self) -> bool {
+        match self {
+            Self::Unwalkable(e) => e.is_checksum_mismatch(),
+            Self::Torn(_) => true,
+        }
+    }
 }
 
 impl BlockReader for HandleBlockReader<'_> {

@@ -23,9 +23,7 @@ use crate::format::chunk_index::btree_v2::{
     BT2_TYPE_ATTR_NAME,
 };
 use crate::format::creation_order::CreationOrder;
-use crate::format::fractal_heap::{
-    collect_managed_blocks, read_heap_object, FractalHeapHeader, HeapId, HeapParams,
-};
+use crate::format::fractal_heap::{collect_readable_blocks, FractalHeapHeader, HeapId, HeapParams};
 use crate::format::fractal_heap_write::{build_heap, HeapBlock};
 use crate::format::messages::attr_info::{
     next_creation_index, AttributeInfoMessage, MAX_CREATION_ORDER_INDEX,
@@ -75,6 +73,7 @@ pub fn read_dense_attributes<R: BlockReader>(
     reader: &mut R,
 ) -> FormatResult<Vec<AttributeEntry>> {
     read_dense_attribute_records(ainfo, ctx, reader)?
+        .whole()?
         .into_iter()
         .map(|r| {
             if r.shared {
@@ -97,24 +96,81 @@ pub(crate) struct DenseAttributeRecord {
     pub hash: u32,
 }
 
+/// A name-index record whose heap object did not read, and why.
+pub(crate) struct UnreadRecord {
+    pub hash: u32,
+    pub error: FormatError,
+}
+
+/// What an object's dense attribute storage yields once the header of its
+/// name index has read, which is all the count needs (`H5A__get_ainfo`,
+/// H5Aint.c:2018-2023 at eeba6ab8).
+pub(crate) enum DenseAttributeRecords {
+    /// Each record in name-index (hash) order. A lookup reads the heap object
+    /// of a record only when its hash is the one sought (H5Abtree2.c:263 at
+    /// eeba6ab8), so one that did not read fails that hash alone.
+    Records {
+        records: Vec<Result<DenseAttributeRecord, UnreadRecord>>,
+        /// Whether a heap block that did not read failed its checksum.
+        torn: bool,
+    },
+    /// `count` records no lookup reaches: the heap header did not read, and
+    /// every lookup opens it first (H5Adense.c:341 at eeba6ab8), or a node
+    /// below the index header did not, and this reader cannot tell which
+    /// names it holds.
+    Unreachable { count: u64, error: FormatError },
+}
+
+impl DenseAttributeRecords {
+    /// Every record, or the first that did not read.
+    pub(crate) fn whole(self) -> FormatResult<Vec<DenseAttributeRecord>> {
+        match self {
+            Self::Records { records, .. } => records
+                .into_iter()
+                .map(|r| r.map_err(|u| u.error))
+                .collect(),
+            Self::Unreachable { error, .. } => Err(error),
+        }
+    }
+
+    /// Whether a part that did not read failed its checksum, which a SWMR
+    /// reader reads again (`H5C__load_entry`).
+    pub(crate) fn checksum_mismatch(&self) -> bool {
+        let torn = |e: &FormatError| matches!(e, FormatError::ChecksumMismatch { .. });
+        match self {
+            Self::Records {
+                records,
+                torn: blocks,
+            } => {
+                *blocks
+                    || records
+                        .iter()
+                        .any(|r| r.as_ref().is_err_and(|u| torn(&u.error)))
+            }
+            Self::Unreachable { error, .. } => torn(error),
+        }
+    }
+}
+
 /// [`read_dense_attributes`] short of decoding: each attribute message as
-/// stored, with the creation index its record names.
+/// stored, with the creation index its record names. Fails only where the
+/// name index's header does not read.
 pub(crate) fn read_dense_attribute_records<R: BlockReader>(
     ainfo: &AttributeInfoMessage,
     ctx: &FormatContext,
     reader: &mut R,
-) -> FormatResult<Vec<DenseAttributeRecord>> {
+) -> FormatResult<DenseAttributeRecords> {
     if !ainfo.is_dense() {
-        return Ok(Vec::new());
+        return Ok(DenseAttributeRecords::Records {
+            records: Vec::new(),
+            torn: false,
+        });
     }
     if ainfo.name_btree_address == UNDEF_ADDR {
         return Err(FormatError::InvalidData(
             "dense attribute storage without a name index B-tree".into(),
         ));
     }
-
-    let heap = FractalHeapHeader::read(ainfo.fractal_heap_address, ctx, reader)?;
-    let blocks = collect_managed_blocks(&heap, ctx, reader)?;
 
     let bt2_buf = reader.read_block(ainfo.name_btree_address, Bt2Header::disk_size(ctx) as u64)?;
     let bt2 = Bt2Header::decode(&bt2_buf, ctx)?;
@@ -131,7 +187,19 @@ pub(crate) fn read_dense_attribute_records<R: BlockReader>(
         )));
     }
 
-    let records = collect_btree_v2_records(&bt2, ctx, reader)?;
+    let unreachable = |error| DenseAttributeRecords::Unreachable {
+        count: bt2.total_num_records,
+        error,
+    };
+    let heap = match FractalHeapHeader::read(ainfo.fractal_heap_address, ctx, reader) {
+        Ok(heap) => heap,
+        Err(e) => return Ok(unreachable(e)),
+    };
+    let records = match collect_btree_v2_records(&bt2, ctx, reader) {
+        Ok(records) => records,
+        Err(e) => return Ok(unreachable(e)),
+    };
+    let blocks = collect_readable_blocks(&heap, ctx, reader);
     let rec_size = bt2.record_size as usize;
     let mut attrs = Vec::with_capacity(records.len() / rec_size);
     for rec in records.chunks_exact(rec_size) {
@@ -142,10 +210,9 @@ pub(crate) fn read_dense_attribute_records<R: BlockReader>(
             .expect("record length checked");
         let shared = rec[FHEAP_ID_LEN] & MSG_FLAG_SHARED != 0;
         let stored = if shared {
-            SharedMessagePointer::encode_sohm(id)
+            Ok(SharedMessagePointer::encode_sohm(id))
         } else {
-            let id = HeapId::parse(&id, &heap, ctx)?;
-            read_heap_object(&id, &heap, ctx, &blocks, reader)?
+            HeapId::parse(&id, &heap, ctx).and_then(|id| blocks.object(&id, &heap, ctx, reader))
         };
         let corder = u32::from_le_bytes([
             rec[FHEAP_ID_LEN + 1],
@@ -159,14 +226,21 @@ pub(crate) fn read_dense_attribute_records<R: BlockReader>(
             rec[FHEAP_ID_LEN + 7],
             rec[FHEAP_ID_LEN + 8],
         ]);
-        attrs.push(DenseAttributeRecord {
-            stored,
-            shared,
-            corder: decoded_corder(corder),
-            hash,
-        });
+        attrs.push(
+            stored
+                .map(|stored| DenseAttributeRecord {
+                    stored,
+                    shared,
+                    corder: decoded_corder(corder),
+                    hash,
+                })
+                .map_err(|error| UnreadRecord { hash, error }),
+        );
     }
-    Ok(attrs)
+    Ok(DenseAttributeRecords::Records {
+        records: attrs,
+        torn: blocks.checksum_mismatch(),
+    })
 }
 
 /// The creation index a record's corder field names, or `None` when it holds

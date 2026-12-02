@@ -838,6 +838,16 @@ pub fn collect_managed_objects<R: BlockReader>(
         .collect())
 }
 
+impl ReadableBlocks {
+    /// Whether a block that did not read failed its checksum, which a SWMR
+    /// reader reads again (`H5C__load_entry`).
+    pub fn checksum_mismatch(&self) -> bool {
+        self.unread
+            .iter()
+            .any(|b| matches!(b.error, FormatError::ChecksumMismatch { .. }))
+    }
+}
+
 /// How a heap ID locates its object (`H5HFpkg.h`, `H5HF_ID_TYPE_*`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeapId {

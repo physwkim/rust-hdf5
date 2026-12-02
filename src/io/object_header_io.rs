@@ -481,7 +481,8 @@ pub(crate) fn blocks_shared_message_rebuild(
     }
     let dense = AttrForm::of(&header, format, &meta.ctx).and_then(|form| match form {
         AttrForm::Dense(info) => handle.load_metadata(|| {
-            read_dense_attribute_records(&info, &meta.ctx, &mut HandleBlockReader { handle })
+            read_dense_attribute_records(&info, &meta.ctx, &mut HandleBlockReader { handle })?
+                .whole()
         }),
         AttrForm::Compact => Ok(Vec::new()),
     });
