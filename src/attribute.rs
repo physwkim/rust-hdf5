@@ -17,15 +17,16 @@
 //! ```
 
 use std::marker::PhantomData;
+use std::sync::{Mutex, PoisonError};
 
-use crate::format::messages::attribute::AttributeMessage;
+use crate::format::messages::attribute::{AttributeEntry, AttributeMessage};
 use crate::format::messages::dataspace::DataspaceMessage;
 use crate::format::messages::datatype::DatatypeMessage;
 use crate::format::reference::Reference;
 
 use crate::error::{Hdf5Error, Result};
-use crate::file::{borrow_inner, borrow_inner_mut, clone_inner, H5FileInner, SharedInner};
-use crate::io::writer::AttrValue;
+use crate::file::{borrow_inner, clone_inner, H5FileInner, SharedInner};
+use crate::io::writer::{AttrTarget, AttrValue, Hdf5Writer};
 use crate::types::VarLenUnicode;
 
 /// The scalar attribute message for a caller-supplied datatype and raw value,
@@ -57,24 +58,39 @@ pub struct H5Attribute {
     file_inner: SharedInner,
     owner: Owner,
     name: String,
-    handle: Handle,
+    /// The dataspace `H5A_get_space` copies (H5Aint.c:1013 at eeba6ab8),
+    /// which every write writes into: the attribute's own, or the one its
+    /// [`AttrBuilder`] gave.
+    dataspace: DataspaceMessage,
+    held: Mutex<Held>,
 }
 
-/// What a handle stands for. Each has the dataspace `H5A_get_space` copies
-/// (H5Aint.c:1013 at eeba6ab8), which every write writes into.
-enum Handle {
-    /// An attribute opened on an object: its decoded message and the path of
-    /// the object.
-    Opened(Opened),
-    /// The dataspace an [`AttrBuilder`] gave: the file holds the attribute
-    /// once a write creates it, of this dataspace and the value's type,
+/// What a read through a handle decodes.
+#[derive(Clone)]
+enum Held {
+    /// The attribute as the file holds it, as the handle opened it or as its
+    /// last write left it.
+    Entry(AttributeEntry),
+    /// An [`AttrBuilder`]'s handle, whose attribute no write has created yet:
+    /// the first creates it, of the handle's dataspace and the value's type,
     /// replacing one of its name.
-    Created(DataspaceMessage),
+    Uncreated,
 }
 
-struct Opened {
-    object: String,
-    message: AttributeMessage,
+impl Held {
+    fn message(&self, name: &str) -> Result<&AttributeMessage> {
+        match self {
+            Held::Entry(entry) => entry.decoded().map_err(|reason| {
+                crate::io::IoError::Unsupported(format!(
+                    "attribute '{name}' cannot be decoded: {reason}"
+                ))
+                .into()
+            }),
+            Held::Uncreated => Err(Hdf5Error::InvalidState(format!(
+                "attribute '{name}' has no value to read until a write creates it"
+            ))),
+        }
+    }
 }
 
 /// What a write through an attribute handle reaches.
@@ -98,15 +114,7 @@ impl H5Attribute {
         object: String,
         attr_msg: AttributeMessage,
     ) -> Self {
-        Self {
-            file_inner,
-            owner: Owner::Unmodelled(object.clone()),
-            name: attr_msg.name.clone(),
-            handle: Handle::Opened(Opened {
-                object,
-                message: attr_msg,
-            }),
-        }
+        Self::opened(file_inner, Owner::Unmodelled(object), attr_msg)
     }
 
     /// A handle on `attr_msg`, read from the group at `path`.
@@ -115,10 +123,7 @@ impl H5Attribute {
         path: String,
         attr_msg: AttributeMessage,
     ) -> Self {
-        Self {
-            owner: Owner::Group(path.clone()),
-            ..Self::new_reader(file_inner, path, attr_msg)
-        }
+        Self::opened(file_inner, Owner::Group(path), attr_msg)
     }
 
     /// A handle on `attr_msg`, read from the committed datatype at `path`.
@@ -127,51 +132,52 @@ impl H5Attribute {
         path: String,
         attr_msg: AttributeMessage,
     ) -> Self {
-        Self {
-            owner: Owner::Datatype(path.clone()),
-            ..Self::new_reader(file_inner, path, attr_msg)
-        }
+        Self::opened(file_inner, Owner::Datatype(path), attr_msg)
     }
 
     pub(crate) fn new_live(
         file_inner: SharedInner,
         ds_index: usize,
-        object: String,
         attr_msg: AttributeMessage,
     ) -> Self {
+        Self::opened(file_inner, Owner::Dataset(ds_index), attr_msg)
+    }
+
+    fn opened(file_inner: SharedInner, owner: Owner, message: AttributeMessage) -> Self {
         Self {
-            owner: Owner::Dataset(ds_index),
-            ..Self::new_reader(file_inner, object, attr_msg)
+            file_inner,
+            owner,
+            name: message.name.clone(),
+            dataspace: message.dataspace.clone(),
+            held: Mutex::new(Held::Entry(AttributeEntry::from(message))),
         }
     }
 
-    fn message(&self) -> Option<&AttributeMessage> {
-        self.opened().ok().map(|o| &o.message)
+    fn held(&self) -> Held {
+        self.held
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
-    fn opened(&self) -> Result<&Opened> {
-        match &self.handle {
-            Handle::Opened(opened) => Ok(opened),
-            Handle::Created(_) => Err(Hdf5Error::InvalidState(
-                "attribute has no read data (write-mode handle?)".into(),
-            )),
-        }
-    }
-
-    fn dataspace(&self) -> &DataspaceMessage {
-        match &self.handle {
-            Handle::Opened(opened) => &opened.message.dataspace,
-            Handle::Created(space) => space,
+    /// The path of the object a read-only file reaches the attribute on.
+    fn object(&self) -> Result<&str> {
+        match &self.owner {
+            Owner::Group(path) | Owner::Datatype(path) | Owner::Unmodelled(path) => Ok(path),
+            Owner::Dataset(_) => Err(Hdf5Error::InvalidState(format!(
+                "attribute '{}' belongs to a dataset of a write session",
+                self.name
+            ))),
         }
     }
 
     /// The values a write gives the attribute: one per element of its
     /// dataspace, as `H5Awrite` takes them (H5Aint.c:853-858 at eeba6ab8).
     /// One of no elements, as the NULL dataspace has, takes none of what it
-    /// is given: an opened attribute keeps what it has (`None`), and a
-    /// created one is made holding nothing.
-    fn values<'v, V>(&self, given: &'v [V], what: &str) -> Result<Option<&'v [V]>> {
-        let space = self.dataspace();
+    /// is given: a stored attribute keeps what it has (`None`), and an
+    /// uncreated one is made holding nothing.
+    fn values<'v, V>(&self, held: &Held, given: &'v [V], what: &str) -> Result<Option<&'v [V]>> {
+        let space = &self.dataspace;
         let n = space.element_count().ok_or_else(|| {
             Hdf5Error::InvalidState(format!(
                 "attribute '{}' shape {:?} has more elements than u64",
@@ -179,9 +185,9 @@ impl H5Attribute {
             ))
         })?;
         if n == 0 {
-            return Ok(match self.handle {
-                Handle::Opened(_) => None,
-                Handle::Created(_) => Some(&given[..0]),
+            return Ok(match held {
+                Held::Entry(_) => None,
+                Held::Uncreated => Some(&given[..0]),
             });
         }
         if n != given.len() as u64 {
@@ -220,6 +226,41 @@ impl H5Attribute {
         }
     }
 
+    /// Writes `given`, one value per element of the handle's dataspace, by
+    /// `write`, handed the writer, the attribute list, what the handle holds
+    /// and the values. The handle then holds the attribute as the write left
+    /// it, as `H5A__write` keeps the value it wrote for `H5A__read`
+    /// (H5Aint.c:912-913, 926 and 769, 799 at eeba6ab8): one created by the
+    /// write is the attribute a later write converts into.
+    fn write_with<V>(
+        &self,
+        given: &[V],
+        what: &str,
+        write: impl FnOnce(&Hdf5Writer, AttrTarget<'_>, &Held, &[V]) -> Result<()>,
+    ) -> Result<()> {
+        let held = self.held();
+        let Some(values) = self.values(&held, given, what)? else {
+            return Ok(());
+        };
+        let inner = borrow_inner(&self.file_inner)?;
+        let writer = match &*inner {
+            H5FileInner::Writer(writer) => writer,
+            H5FileInner::Reader(_) => {
+                return Err(Hdf5Error::InvalidState(
+                    "cannot write attributes in read mode".into(),
+                ))
+            }
+            H5FileInner::Closed => {
+                return Err(Hdf5Error::InvalidState("file is closed".into()));
+            }
+        };
+        let target = self.target(writer)?;
+        write(writer, target, &held, values)?;
+        let written = writer.live_attribute(target, &self.name)?;
+        *self.held.lock().unwrap_or_else(PoisonError::into_inner) = Held::Entry(written);
+        Ok(())
+    }
+
     /// Write a scalar value to the attribute.
     ///
     /// For `VarLenUnicode`, this writes a variable-length UTF-8 string
@@ -250,32 +291,21 @@ impl H5Attribute {
     /// are, a fixed-length one cuts or pads each as it declares, and ASCII
     /// strings refuse a value that is not ASCII.
     pub fn write_string_array(&self, values: &[&str]) -> Result<()> {
-        let Some(values) = self.values(values, "elements")? else {
-            return Ok(());
-        };
-        let mut inner = borrow_inner_mut(&self.file_inner)?;
-        match &mut *inner {
-            H5FileInner::Writer(writer) => {
-                let target = self.target(writer)?;
-                match &self.handle {
-                    Handle::Opened(_) => {
-                        writer.write_attribute_value(target, &self.name, |stored| {
-                            string_value(stored, values)
-                        })
-                    }
-                    Handle::Created(space) => Ok(writer.set_vlen_string_array_attribute(
-                        target,
-                        &self.name,
-                        values,
-                        &space.dims,
-                    )?),
-                }
-            }
-            H5FileInner::Reader(_) => Err(Hdf5Error::InvalidState(
-                "cannot write attributes in read mode".into(),
-            )),
-            H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".into())),
-        }
+        self.write_with(
+            values,
+            "elements",
+            |writer, target, held, values| match held {
+                Held::Entry(_) => writer.write_attribute_value(target, &self.name, |stored| {
+                    string_value(stored, values)
+                }),
+                Held::Uncreated => Ok(writer.set_vlen_string_array_attribute(
+                    target,
+                    &self.name,
+                    values,
+                    &self.dataspace.dims,
+                )?),
+            },
+        )
     }
 
     /// Write an object-reference attribute — h5py's
@@ -296,42 +326,31 @@ impl H5Attribute {
     /// attr.write_object_references(&["/data"]).unwrap();
     /// ```
     pub fn write_object_references(&self, paths: &[&str]) -> Result<()> {
-        let Some(paths) = self.values(paths, "references")? else {
-            return Ok(());
-        };
-        let inner = borrow_inner(&self.file_inner)?;
-        match &*inner {
-            H5FileInner::Writer(writer) => {
-                let target = self.target(writer)?;
-                match &self.handle {
-                    Handle::Opened(_) => {
-                        writer.write_attribute_value(target, &self.name, |stored| {
-                            match stored.datatype {
-                                DatatypeMessage::Reference {
-                                    kind: crate::format::messages::datatype::ReferenceKind::Object1,
-                                    ..
-                                } => Ok(AttrValue::ObjectReferences(paths)),
-                                ref other => Err(Hdf5Error::TypeMismatch(format!(
-                                    "attribute '{}' stores '{other}', which object references do \
+        self.write_with(
+            paths,
+            "references",
+            |writer, target, held, paths| match held {
+                Held::Entry(_) => writer.write_attribute_value(target, &self.name, |stored| {
+                    match stored.datatype {
+                        DatatypeMessage::Reference {
+                            kind: crate::format::messages::datatype::ReferenceKind::Object1,
+                            ..
+                        } => Ok(AttrValue::ObjectReferences(paths)),
+                        ref other => Err(Hdf5Error::TypeMismatch(format!(
+                            "attribute '{}' stores '{other}', which object references do \
                                  not convert to",
-                                    self.name
-                                ))),
-                            }
-                        })
+                            self.name
+                        ))),
                     }
-                    Handle::Created(space) => Ok(writer.set_object_reference_attribute(
-                        target,
-                        &self.name,
-                        paths,
-                        &space.dims,
-                    )?),
-                }
-            }
-            H5FileInner::Reader(_) => Err(Hdf5Error::InvalidState(
-                "cannot write attributes in read mode".into(),
-            )),
-            H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".into())),
-        }
+                }),
+                Held::Uncreated => Ok(writer.set_object_reference_attribute(
+                    target,
+                    &self.name,
+                    paths,
+                    &self.dataspace.dims,
+                )?),
+            },
+        )
     }
 
     /// Write a numeric scalar attribute.
@@ -367,49 +386,37 @@ impl H5Attribute {
     /// attr.write_array(&[0i32, 4, 8]).unwrap();
     /// ```
     pub fn write_array<T: crate::types::H5Type>(&self, values: &[T]) -> Result<()> {
-        let Some(values) = self.values(values, "elements")? else {
-            return Ok(());
-        };
-        let es = T::element_size();
-        // Safety: `T: H5Type` is a `Copy` numeric primitive with a defined
-        // byte representation; `element_size()` matches `size_of::<T>()`. The
-        // slice borrows `values` only for this call.
-        let raw =
-            unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, values.len() * es) };
-        let inner = borrow_inner(&self.file_inner)?;
-        match &*inner {
-            H5FileInner::Writer(writer) => {
-                let target = self.target(writer)?;
-                match &self.handle {
-                    Handle::Opened(_) => {
-                        writer.write_attribute_value(target, &self.name, |stored| {
-                            let image = crate::dataset::converted_image(
-                                &T::hdf5_type(),
-                                raw,
-                                values.len(),
-                                &stored.datatype,
-                                || Ok(stored.data.clone()),
-                            )?;
-                            Ok(AttrValue::Image(image.into_owned()))
-                        })
-                    }
-                    Handle::Created(space) => Ok(writer.set_attribute(
-                        target,
-                        AttributeMessage {
-                            name: self.name.clone(),
-                            cset: 0,
-                            datatype: T::hdf5_type(),
-                            dataspace: space.clone(),
-                            data: raw.to_vec(),
-                        },
-                    )?),
-                }
+        self.write_with(values, "elements", |writer, target, held, values| {
+            let es = T::element_size();
+            // Safety: `T: H5Type` is a `Copy` numeric primitive with a defined
+            // byte representation; `element_size()` matches `size_of::<T>()`. The
+            // slice borrows `values` only for this call.
+            let raw = unsafe {
+                std::slice::from_raw_parts(values.as_ptr() as *const u8, values.len() * es)
+            };
+            match held {
+                Held::Entry(_) => writer.write_attribute_value(target, &self.name, |stored| {
+                    let image = crate::dataset::converted_image(
+                        &T::hdf5_type(),
+                        raw,
+                        values.len(),
+                        &stored.datatype,
+                        || Ok(stored.data.clone()),
+                    )?;
+                    Ok(AttrValue::Image(image.into_owned()))
+                }),
+                Held::Uncreated => Ok(writer.set_attribute(
+                    target,
+                    AttributeMessage {
+                        name: self.name.clone(),
+                        cset: 0,
+                        datatype: T::hdf5_type(),
+                        dataspace: self.dataspace.clone(),
+                        data: raw.to_vec(),
+                    },
+                )?),
             }
-            H5FileInner::Reader(_) => Err(Hdf5Error::InvalidState(
-                "cannot write attributes in read mode".into(),
-            )),
-            H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".into())),
-        }
+        })
     }
 
     /// Read a numeric scalar attribute.
@@ -422,9 +429,8 @@ impl H5Attribute {
     /// let val: f64 = attr.read_numeric().unwrap();
     /// ```
     pub fn read_numeric<T: crate::types::H5Type>(&self) -> Result<T> {
-        let attr = self
-            .message()
-            .ok_or_else(|| Hdf5Error::InvalidState("attribute has no read data".into()))?;
+        let held = self.held();
+        let attr = held.message(&self.name)?;
         // The byte image is reinterpreted as `T` below, so the stored
         // datatype must be exactly what `T` writes — the same message
         // `write_numeric` would emit. This is what rejects reading a
@@ -465,9 +471,8 @@ impl H5Attribute {
     /// rejected. Big-endian sources are decoded per the stored byte order,
     /// which [`read_numeric`](Self::read_numeric) refuses.
     pub fn read_numeric_as<T: crate::dataset::ReadNumeric>(&self) -> Result<Vec<T>> {
-        let attr = self
-            .message()
-            .ok_or_else(|| Hdf5Error::InvalidState("attribute has no read data".into()))?;
+        let held = self.held();
+        let attr = held.message(&self.name)?;
         let kind = crate::dataset::numeric::classify(&attr.datatype)?;
         // `attr.data` is the stored image, which a dataset read gets from
         // the reader already unpacked; `classify` describes the unpacked one.
@@ -487,25 +492,23 @@ impl H5Attribute {
     /// the global heap. An array attribute is read by
     /// [`read_strings`](Self::read_strings).
     pub fn read_string(&self) -> Result<String> {
-        let opened = self.opened()?;
+        let held = self.held();
+        let message = held.message(&self.name)?;
         let inner = borrow_inner(&self.file_inner)?;
         match &*inner {
-            H5FileInner::Reader(reader) => Ok(reader
-                .attr_on(&opened.object, &opened.message)?
-                .string_value()?),
-            H5FileInner::Writer(writer) => {
-                writer.read_live_object(crate::io::writer::LiveObject::File, |reader| {
-                    Ok(reader
-                        .attr_in_file(reader, &opened.message)
-                        .string_value()?)
-                })
+            H5FileInner::Reader(reader) => {
+                Ok(reader.attr_on(self.object()?, message)?.string_value()?)
             }
+            H5FileInner::Writer(writer) => writer
+                .read_live_object(crate::io::writer::LiveObject::File, |reader| {
+                    Ok(reader.attr_in_file(reader, message).string_value()?)
+                }),
             H5FileInner::Closed => {
                 // No reader available, so a variable-length value cannot be
                 // resolved through the heap — but a fixed-length one is right
                 // here, and its padding rule is read the same way it is on the
                 // reader path.
-                Ok(crate::io::reader::fixed_string_attr_value(&opened.message)?)
+                Ok(crate::io::reader::fixed_string_attr_value(message)?)
             }
         }
     }
@@ -534,28 +537,26 @@ impl H5Attribute {
     }
 
     fn read_strings_inner(&self, lossy: bool) -> Result<Vec<String>> {
-        let opened = self.opened()?;
+        let held = self.held();
+        let message = held.message(&self.name)?;
         crate::dataset::decode_strings(
-            &opened.message.datatype,
+            &message.datatype,
             lossy,
             "attributes",
             || {
                 let inner = borrow_inner(&self.file_inner)?;
                 match &*inner {
-                    H5FileInner::Reader(reader) => Ok(reader
-                        .attr_on(&opened.object, &opened.message)?
-                        .vlen_objects()?),
-                    H5FileInner::Writer(writer) => {
-                        writer.read_live_object(crate::io::writer::LiveObject::File, |reader| {
-                            Ok(reader
-                                .attr_in_file(reader, &opened.message)
-                                .vlen_objects()?)
-                        })
+                    H5FileInner::Reader(reader) => {
+                        Ok(reader.attr_on(self.object()?, message)?.vlen_objects()?)
                     }
+                    H5FileInner::Writer(writer) => writer
+                        .read_live_object(crate::io::writer::LiveObject::File, |reader| {
+                            Ok(reader.attr_in_file(reader, message).vlen_objects()?)
+                        }),
                     H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".into())),
                 }
             },
-            || Ok(opened.message.data.clone()),
+            || Ok(message.data.clone()),
         )
     }
 
@@ -570,8 +571,8 @@ impl H5Attribute {
     ///
     /// # Errors
     ///
-    /// Returns an error for a write-mode handle, which carries no decoded
-    /// attribute message.
+    /// Returns an error for a handle from [`AttrBuilder::create`] before a
+    /// write creates its attribute.
     ///
     /// ```no_run
     /// # use rust_hdf5::{H5File, DatatypeMessage};
@@ -584,11 +585,12 @@ impl H5Attribute {
     /// }
     /// ```
     pub fn datatype(&self) -> Result<DatatypeMessage> {
-        self.message()
-            .map(|a| a.datatype.located().into_owned())
-            .ok_or_else(|| {
-                Hdf5Error::InvalidState("attribute has no read data (write-mode handle?)".into())
-            })
+        Ok(self
+            .held()
+            .message(&self.name)?
+            .datatype
+            .located()
+            .into_owned())
     }
 
     /// The attribute's dimensions, as `H5Sget_simple_extent_dims` gives them
@@ -606,7 +608,7 @@ impl H5Attribute {
     /// assert_eq!(attr.shape().unwrap(), [3]);
     /// ```
     pub fn shape(&self) -> Result<Vec<u64>> {
-        Ok(self.dataspace().dims.clone())
+        Ok(self.dataspace.dims.clone())
     }
 
     /// Whether the attribute has the NULL dataspace (h5py's `Empty`): no
@@ -615,7 +617,7 @@ impl H5Attribute {
     ///
     /// A handle from [`AttrBuilder::create`] is never NULL.
     pub fn is_null(&self) -> Result<bool> {
-        Ok(self.dataspace().is_null())
+        Ok(self.dataspace.is_null())
     }
 
     /// Read a reference attribute's elements, each resolved to the object it
@@ -630,15 +632,16 @@ impl H5Attribute {
     /// println!("{:?}", target[0].path());
     /// ```
     pub fn read_references(&self) -> Result<Vec<Reference>> {
-        let opened = self.opened()?;
+        let held = self.held();
+        let message = held.message(&self.name)?;
         let inner = borrow_inner(&self.file_inner)?;
         match &*inner {
-            H5FileInner::Reader(reader) => Ok(reader
-                .attr_on(&opened.object, &opened.message)?
-                .references()?),
+            H5FileInner::Reader(reader) => {
+                Ok(reader.attr_on(self.object()?, message)?.references()?)
+            }
             H5FileInner::Writer(writer) => writer
                 .read_live_object(crate::io::writer::LiveObject::File, |reader| {
-                    Ok(reader.attr_in_file(reader, &opened.message).references()?)
+                    Ok(reader.attr_in_file(reader, message).references()?)
                 }),
             H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".into())),
         }
@@ -646,9 +649,7 @@ impl H5Attribute {
 
     /// Read the raw attribute data bytes.
     pub fn read_raw(&self) -> Result<Vec<u8>> {
-        self.message().map(|a| a.data.clone()).ok_or_else(|| {
-            Hdf5Error::InvalidState("attribute has no read data (write-mode handle?)".into())
-        })
+        Ok(self.held().message(&self.name)?.data.clone())
     }
 }
 
@@ -786,7 +787,8 @@ impl<'a, T> AttrBuilder<'a, T> {
             file_inner: clone_inner(self.file_inner),
             owner: self.owner,
             name: name.to_string(),
-            handle: Handle::Created(DataspaceMessage::extent(&self.dims, None)?),
+            dataspace: DataspaceMessage::extent(&self.dims, None)?,
+            held: Mutex::new(Held::Uncreated),
         })
     }
 }

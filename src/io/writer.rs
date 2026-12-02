@@ -12225,52 +12225,94 @@ impl Hdf5Writer {
             .filter(|r| r.scope == scope)
             .map(|r| (r.name.clone(), r.targets.clone(), r.stride))
             .collect();
-        let width = self.ctx.sizeof_addr as usize;
         for (name, targets, stride) in values {
             let Some(pos) = attrs.iter().position(|a| a.name() == name) else {
                 continue;
             };
-            let Some(msg) = attrs[pos].readable() else {
-                continue;
-            };
-            let mut msg = msg.clone();
-            let mut unwritten = None;
-            for (i, target) in targets.iter().enumerate() {
-                let at = i * stride;
-                let held = msg.data.len();
-                let slot = msg.data.get_mut(at..at + width).ok_or_else(|| {
-                    crate::io::IoError::InvalidState(format!(
-                        "attribute '{name}' holds {held} bytes, too few for reference {i} at {at}"
-                    ))
-                })?;
-                let address = match addresses {
-                    ReferenceAddresses::Assigned => self.object_reference_address(target)?,
-                    ReferenceAddresses::Written => match self.written_header_address(target)? {
-                        Some(address) => address,
-                        None => {
-                            unwritten = Some(target);
-                            break;
-                        }
-                    },
-                };
-                slot.copy_from_slice(&address.to_le_bytes()[..width]);
+            if let Some(stamped) = self.stamped_entry(&attrs[pos], &targets, stride, addresses)? {
+                attrs[pos] = stamped;
             }
-            let creation_index = attrs[pos].creation_index();
-            let entry = AttributeEntry::from(msg);
-            attrs[pos] = match unwritten {
-                None => entry,
+        }
+        Ok(attrs)
+    }
+
+    /// `entry` with the addresses of `targets`, the objects its recorded
+    /// reference value names `stride` bytes apart, in place; `None` for an
+    /// entry that did not decode.
+    fn stamped_entry(
+        &self,
+        entry: &AttributeEntry,
+        targets: &[String],
+        stride: usize,
+        addresses: ReferenceAddresses,
+    ) -> IoResult<Option<AttributeEntry>> {
+        let Some(msg) = entry.readable() else {
+            return Ok(None);
+        };
+        let name = msg.name.clone();
+        let mut msg = msg.clone();
+        let width = self.ctx.sizeof_addr as usize;
+        let mut unwritten = None;
+        for (i, target) in targets.iter().enumerate() {
+            let at = i * stride;
+            let held = msg.data.len();
+            let slot = msg.data.get_mut(at..at + width).ok_or_else(|| {
+                crate::io::IoError::InvalidState(format!(
+                    "attribute '{name}' holds {held} bytes, too few for reference {i} at {at}"
+                ))
+            })?;
+            let address = match addresses {
+                ReferenceAddresses::Assigned => self.object_reference_address(target)?,
+                ReferenceAddresses::Written => match self.written_header_address(target)? {
+                    Some(address) => address,
+                    None => {
+                        unwritten = Some(target);
+                        break;
+                    }
+                },
+            };
+            slot.copy_from_slice(&address.to_le_bytes()[..width]);
+        }
+        let stamped = AttributeEntry::from(msg);
+        Ok(Some(
+            match unwritten {
+                None => stamped,
                 Some(target) => AttributeEntry::unreadable(
                     name,
-                    self.encode_attribute(&entry),
+                    self.encode_attribute(&stamped),
                     format!(
                         "it holds a reference to {target}, an object this write session \
                          created, whose address is written when the file is closed"
                     ),
                 ),
             }
-            .with_creation_index(creation_index);
-        }
-        Ok(attrs)
+            .with_creation_index(entry.creation_index()),
+        ))
+    }
+
+    /// `target`'s attribute `name` as a read of the live file decodes it:
+    /// its entry in [`live_attributes`](Self::live_attributes).
+    pub(crate) fn live_attribute(
+        &self,
+        target: AttrTarget<'_>,
+        name: &str,
+    ) -> IoResult<AttributeEntry> {
+        let scope = self.target_scope(target)?;
+        let entry = self
+            .held_entry(scope, name)
+            .ok_or_else(|| crate::io::IoError::NotFound(format!("attribute '{name}' not found")))?;
+        let value = self
+            .attribute_references
+            .lock()
+            .iter()
+            .find(|r| r.scope == scope && r.name == name)
+            .map(|r| (r.targets.clone(), r.stride));
+        Ok(match value {
+            Some((targets, stride)) => self
+                .stamped_entry(&entry, &targets, stride, ReferenceAddresses::Written)?
+                .unwrap_or(entry),
+            None => entry,
+        })
     }
 
     /// The registry scope `target` names — the object
@@ -17654,13 +17696,20 @@ impl Hdf5Writer {
     /// A clone of `scope`'s attribute `name`, refused when it is absent or
     /// does not decode.
     fn held_attribute(&self, scope: AttrScope, name: &str) -> IoResult<AttributeMessage> {
-        let find = |attrs: &[AttributeEntry]| {
-            attrs
-                .iter()
-                .find(|a| a.name() == name)
-                .map(|a| a.decoded().cloned().map_err(str::to_string))
-        };
-        let found = match scope {
+        match self.held_entry(scope, name) {
+            Some(entry) => entry.decoded().cloned().map_err(|why| {
+                crate::io::IoError::Unsupported(format!("cannot write attribute '{name}': {why}"))
+            }),
+            None => Err(crate::io::IoError::NotFound(format!(
+                "attribute '{name}' not found"
+            ))),
+        }
+    }
+
+    /// A clone of `scope`'s stored attribute `name`.
+    fn held_entry(&self, scope: AttrScope, name: &str) -> Option<AttributeEntry> {
+        let find = |attrs: &[AttributeEntry]| attrs.iter().find(|a| a.name() == name).cloned();
+        match scope {
             AttrScope::Root => find(self.root_attributes.lock().modelled()),
             AttrScope::Group(gi) => find(self.grp(gi).lock().attributes.modelled()),
             AttrScope::Dataset(i) => find(self.ds(i).lock().attributes.modelled()),
@@ -17668,15 +17717,6 @@ impl Hdf5Writer {
             AttrScope::Datatype(i) => {
                 find(self.committed_datatypes.lock()[i].attributes.modelled())
             }
-        };
-        match found {
-            Some(Ok(message)) => Ok(message),
-            Some(Err(why)) => Err(crate::io::IoError::Unsupported(format!(
-                "cannot write attribute '{name}': {why}"
-            ))),
-            None => Err(crate::io::IoError::NotFound(format!(
-                "attribute '{name}' not found"
-            ))),
         }
     }
 
