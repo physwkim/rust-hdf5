@@ -1913,6 +1913,8 @@ struct LiveLinks {
     group_aliases: std::sync::Arc<HashMap<String, String>>,
     /// Each soft, external and carried link by path.
     links: std::sync::Arc<std::collections::BTreeMap<String, crate::io::reader::LinkClass>>,
+    /// [`Hdf5Writer::link_info_errors`].
+    link_info_errors: std::collections::BTreeMap<String, &'static str>,
     /// The paths of each dataset's hard links.
     dataset_aliases: HashMap<usize, Vec<String>>,
 }
@@ -11455,6 +11457,30 @@ impl Hdf5Writer {
         out
     }
 
+    /// The class of the link at `path` among [`Self::path_link_classes`], or
+    /// the error `H5Lget_info` fails with when its info does not build.
+    pub(crate) fn path_link_class(
+        &self,
+        path: &str,
+    ) -> IoResult<Option<crate::io::reader::LinkClass>> {
+        if let Some(why) = self.link_info_errors().get(path) {
+            return Err(crate::io::reader::link_info_error(path, why));
+        }
+        Ok(self
+            .path_link_classes()
+            .into_iter()
+            .find(|(p, _)| p == path)
+            .map(|(_, class)| class))
+    }
+
+    /// The links this writer carries whose info does not build, by full
+    /// path, with why ([`LinkTarget::info_error`]).
+    fn link_info_errors(&self) -> std::collections::BTreeMap<String, &'static str> {
+        self.emitted_preserved_links(|l, full| Some((full, l.link.target.info_error()?)))
+            .into_iter()
+            .collect()
+    }
+
     /// Every link this writer is carrying but cannot express, by full path.
     pub(crate) fn preserved_link_paths(&self) -> Vec<(String, crate::io::reader::LinkClass)> {
         self.emitted_preserved_links(|l, full| Some((full, l.class.clone())))
@@ -11628,6 +11654,31 @@ impl Hdf5Writer {
     /// table's B-tree by name (`H5G__node_cmp3`). Empty when no live group
     /// is there.
     pub(crate) fn group_listing(&self, path: &str) -> Vec<(String, MemberKind)> {
+        self.members_at(path)
+            .into_iter()
+            .map(|m| (m.link.name, m.kind))
+            .collect()
+    }
+
+    /// Fails when the group at `path` holds a link whose info does not
+    /// build, as every listing of it does: a listing builds each link's info
+    /// (`H5G__iterate_cb`, H5Gint.c:876).
+    pub(crate) fn require_listing(&self, path: &str) -> IoResult<()> {
+        let members = self.members_at(path);
+        match members
+            .iter()
+            .find_map(|m| Some((&m.link.name, m.link.target.info_error()?)))
+        {
+            Some((name, why)) => Err(crate::io::reader::link_info_error(
+                &format!("{}/{name}", path.trim_matches('/')),
+                why,
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// The members of the live group at `path`, empty when there is none.
+    fn members_at(&self, path: &str) -> Vec<Member> {
         let path = path.trim_matches('/');
         let (scope, order) = if path.is_empty() {
             (LinkScope::Root, self.root_track_order.links)
@@ -11637,16 +11688,13 @@ impl Hdf5Writer {
                 None => return Vec::new(),
             }
         };
-        let mut links: Vec<(String, MemberKind)> = self
-            .group_members(scope)
-            .into_iter()
-            .map(|m| (m.link.name, m.kind))
-            .collect();
+        let mut links = self.group_members(scope);
         if self.uses_symbol_table(scope) {
-            links.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+            links.sort_by(|a, b| a.link.name.as_bytes().cmp(b.link.name.as_bytes()));
         } else if self.links_need_dense(scope, &self.group_links(scope, order)) {
             links.sort_by(|a, b| {
-                (name_hash(&a.0), a.0.as_bytes()).cmp(&(name_hash(&b.0), b.0.as_bytes()))
+                let (a, b) = (&a.link.name, &b.link.name);
+                (name_hash(a), a.as_bytes()).cmp(&(name_hash(b), b.as_bytes()))
             });
         }
         links
@@ -20279,6 +20327,7 @@ impl Hdf5Writer {
         let links = std::sync::Arc::new(LiveLinks {
             group_aliases: std::sync::Arc::new(group_aliases),
             links: std::sync::Arc::new(self.path_link_classes().into_iter().collect()),
+            link_info_errors: self.link_info_errors(),
             dataset_aliases,
         });
         *self.live_links.lock() = Some((at, links.clone()));
@@ -20297,6 +20346,7 @@ impl Hdf5Writer {
             opens: self.opens.clone(),
             group_aliases: links.group_aliases.clone(),
             links: links.links.clone(),
+            link_info_errors: links.link_info_errors.clone(),
         }
     }
 

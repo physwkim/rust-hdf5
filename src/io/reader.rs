@@ -585,6 +585,9 @@ struct Catalog {
     /// Groups whose links the walk could not read whole, keyed by group path
     /// (no leading `/`, the root `""`). The links it did read are in `links`.
     unread: std::collections::HashMap<String, Unread>,
+    /// The links in `links` whose info does not build
+    /// ([`LinkTarget::info_error`]), keyed the same way.
+    link_info_errors: std::collections::BTreeMap<String, &'static str>,
 }
 
 /// Which of a group's links the walk did not read a lookup still needs, and
@@ -724,6 +727,15 @@ fn unread_error(group: &str, why: &str) -> crate::io::IoError {
     crate::io::IoError::Unsupported(format!(
         "links of '{}' cannot be read whole: {why}",
         absolute_path(group)
+    ))
+}
+
+/// The error `H5Lget_info` on the link at `path` (no leading `/`), and every
+/// listing of its group, fails with when the link's info does not build.
+pub(crate) fn link_info_error(path: &str, why: &str) -> crate::io::IoError {
+    crate::io::IoError::Unsupported(format!(
+        "the info of link '{}' cannot be built: {why}",
+        absolute_path(path)
     ))
 }
 
@@ -985,6 +997,9 @@ impl<'a> CatalogWalk<'a> {
         self.catalog
             .links
             .insert(full_name.clone(), LinkClass::from_target(&link.target));
+        if let Some(why) = link.target.info_error() {
+            self.catalog.link_info_errors.insert(full_name.clone(), why);
+        }
         if let LinkTarget::Hard { address } = link.target {
             self.child(full_name, address, depth);
         }
@@ -2248,6 +2263,10 @@ pub struct Hdf5Reader {
     /// (no leading `/`, the root `""`): their listing fails, and so does a
     /// lookup that reaches what did not read ([`Self::traverse`]).
     unread: std::collections::HashMap<String, Unread>,
+    /// The links in `links` whose info does not build, with why: they exist
+    /// and traversal meets them, but their class and their group's listing
+    /// fail, as `H5Lget_info` and `H5Literate` do.
+    link_info_errors: std::collections::BTreeMap<String, &'static str>,
     /// The path this file was opened with. An external link resolves its
     /// target relative to the directory holding it (libhdf5 keeps the same
     /// thing as `H5F_EXTPATH`), so the reader has to remember where it came
@@ -2374,6 +2393,7 @@ pub(crate) struct LiveFile {
     pub(crate) opens: std::sync::Arc<OpenRegistry>,
     pub(crate) group_aliases: std::sync::Arc<std::collections::HashMap<String, String>>,
     pub(crate) links: std::sync::Arc<std::collections::BTreeMap<String, LinkClass>>,
+    pub(crate) link_info_errors: std::collections::BTreeMap<String, &'static str>,
 }
 
 /// A live open on a dataset.
@@ -4442,6 +4462,7 @@ impl Hdf5Reader {
             group_aliases: file.group_aliases,
             links: file.links,
             unread: Default::default(),
+            link_info_errors: file.link_info_errors,
             datatypes: Default::default(),
             path: file.path,
             locking: file.locking,
@@ -4475,6 +4496,7 @@ impl Hdf5Reader {
             group_aliases: _,
             links: _,
             unread: _,
+            link_info_errors: _,
             path: _,
             source_dir: _,
             locking: _,
@@ -4585,6 +4607,7 @@ impl Hdf5Reader {
         }
         self.unreadable.extend(catalog.unreadable);
         self.unread.extend(catalog.unread);
+        self.link_info_errors.extend(catalog.link_info_errors);
         self.group_attributes.extend(catalog.group_attributes);
         self.group_link_storage.extend(catalog.group_link_storage);
         self.group_paths.extend(catalog.group_paths);
@@ -4655,6 +4678,7 @@ impl Hdf5Reader {
             group_aliases: std::sync::Arc::new(catalog.group_aliases),
             links: std::sync::Arc::new(catalog.links),
             unread: catalog.unread,
+            link_info_errors: catalog.link_info_errors,
             datatypes: catalog.datatypes,
             path: origin.path,
             locking: origin.locking,
@@ -4728,6 +4752,7 @@ impl Hdf5Reader {
             group_aliases: std::sync::Arc::new(catalog.group_aliases),
             links: std::sync::Arc::new(catalog.links),
             unread: catalog.unread,
+            link_info_errors: catalog.link_info_errors,
             datatypes: catalog.datatypes,
             path: origin.path,
             locking: origin.locking,
@@ -5423,18 +5448,25 @@ impl Hdf5Reader {
     /// traversal crosses it, since a name matches its own link exactly.
     pub fn link_class(&self, path: &str) -> IoResult<Option<&LinkClass>> {
         let path = path.trim_start_matches('/');
-        if let Some(class) = self.links.get(path) {
-            return Ok(Some(class));
+        if self.links.contains_key(path) {
+            return self.link_info(path);
         }
         if self.external_edge(path)?.is_some() {
             let Ok((owner, local, _)) = self.external_owner(path, MAX_EXTERNAL_HOPS) else {
                 return Ok(None);
             };
-            let local = owner.canonical_path(&local);
-            return Ok(owner.links.get(&local));
+            return owner.link_info(&owner.canonical_path(&local));
         }
-        let path = self.canonical_path(path);
-        Ok(self.links.get(&path))
+        self.link_info(&self.canonical_path(path))
+    }
+
+    /// The class of the link this file holds at the walked `path`, or the
+    /// error `H5Lget_info` fails with when its info does not build.
+    fn link_info(&self, path: &str) -> IoResult<Option<&LinkClass>> {
+        match self.link_info_errors.get(path) {
+            Some(why) => Err(link_info_error(path, why)),
+            None => Ok(self.links.get(path)),
+        }
     }
 
     /// Follow a path (no leading `/`) the way `H5Dopen` / `H5Gopen` do:
@@ -5514,8 +5546,19 @@ impl Hdf5Reader {
     /// cannot be listed, as an error; `Ok` when its links read whole.
     pub(crate) fn require_listing(&self, group_path: &str) -> IoResult<()> {
         let group_path = group_path.trim_start_matches('/');
-        match self.unread.get(group_path) {
-            Some(unread) => Err(unread_error(group_path, unread.why())),
+        if let Some(unread) = self.unread.get(group_path) {
+            return Err(unread_error(group_path, unread.why()));
+        }
+        // A listing builds the info of every link it passes
+        // (`H5G__iterate_cb`, H5Gint.c:876).
+        let in_group =
+            |path: &&String| path.rsplit_once('/').map_or("", |(dir, _)| dir) == group_path;
+        match self
+            .link_info_errors
+            .iter()
+            .find(|(path, _)| in_group(path))
+        {
+            Some((path, why)) => Err(link_info_error(path, why)),
             None => Ok(()),
         }
     }
@@ -7731,6 +7774,7 @@ impl Hdf5Reader {
         self.group_aliases = std::sync::Arc::new(catalog.group_aliases);
         self.links = std::sync::Arc::new(catalog.links);
         self.unread = catalog.unread;
+        self.link_info_errors = catalog.link_info_errors;
         self.datatypes = catalog.datatypes;
         // Every open resolves its virtual dataset's extent afresh against
         // the new catalog: `H5D__refresh` reloads the dataset's metadata,

@@ -39,6 +39,8 @@ pub(crate) const LINK_TYPE_EXTERNAL: u8 = 64;
 
 /// Version nibble of the external-link udata (`H5L_EXT_VERSION`).
 const EXT_VERSION: u8 = 0;
+/// The flag bits an external-link value may set (`H5L_EXT_FLAGS_ALL`).
+const EXT_FLAGS_ALL: u8 = 0;
 
 /// The character set a link name is stored in — `H5T_cset_t` narrowed to the
 /// two values `H5O__link_decode` accepts (`lnk->cset < H5T_CSET_ASCII ||
@@ -106,6 +108,22 @@ pub enum LinkTarget {
     /// also keeps until the link is followed. Either way the link still has a
     /// name and still belongs in a listing.
     UserDefined { link_type: u8, udata: Vec<u8> },
+}
+
+impl LinkTarget {
+    /// Why `H5G_link_to_info` cannot build this link's info, which every
+    /// listing of its group builds for each link. Only an external link
+    /// whose value `H5L__extern_query` refuses has none; a class with no
+    /// registered handler is asked no query and reports a value size of 0.
+    pub(crate) fn info_error(&self) -> Option<&'static str> {
+        match self {
+            Self::UserDefined {
+                link_type: LINK_TYPE_EXTERNAL,
+                udata,
+            } => external_query(udata).err(),
+            _ => None,
+        }
+    }
 }
 
 /// Link message payload.
@@ -481,6 +499,20 @@ fn encode_external_udata(file: &str, path: &str) -> Vec<u8> {
     udata
 }
 
+/// The external class's query callback, `H5L__extern_query`
+/// (H5Lexternal.c:283-286): it reads only the value's first byte, and
+/// refuses a version or a flag it does not know with these messages.
+fn external_query(udata: &[u8]) -> Result<(), &'static str> {
+    let head = udata.first().copied().unwrap_or_default();
+    if head >> 4 != EXT_VERSION {
+        Err("bad version number for external link")
+    } else if head & 0x0f & !EXT_FLAGS_ALL != 0 {
+        Err("bad flags for external link")
+    } else {
+        Ok(())
+    }
+}
+
 /// Decode the external-link value written by `encode_external_udata`.
 /// libhdf5 rejects a value shorter than 3 bytes, a version above
 /// `H5L_EXT_VERSION`, any flag bit set (`H5L_EXT_FLAGS_ALL` is 0), a last
@@ -493,16 +525,7 @@ fn decode_external_udata(udata: &[u8]) -> FormatResult<(String, String)> {
             udata.len()
         )));
     }
-    let version = udata[0] >> 4;
-    let flags = udata[0] & 0x0f;
-    if version != EXT_VERSION {
-        return Err(FormatError::InvalidVersion(version));
-    }
-    if flags != 0 {
-        return Err(FormatError::InvalidData(format!(
-            "external link flags {flags:#x} are not recognized"
-        )));
-    }
+    external_query(udata).map_err(|why| FormatError::InvalidData(why.into()))?;
     let Some((&0, strings)) = udata[1..].split_last() else {
         return Err(FormatError::InvalidData(
             "external link value is not NUL-terminated".into(),

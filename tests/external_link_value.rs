@@ -4,12 +4,14 @@
 //! end on a NUL or that ends with the file name, with no object path after
 //! it; taking the bytes that are there instead follows the link to an object
 //! the file never named. `H5O__link_decode` keeps the value as it is, so the
-//! file still opens and lists the link; only following it fails.
+//! file still opens and lists the link; only following it fails. A version
+//! or flag it does not know fails the link's info as well
+//! (`H5L__extern_query`).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use rust_hdf5::{H5File, LibverBound, LinkClass};
+use rust_hdf5::{H5File, Hdf5Error, LibverBound, LinkClass};
 
 fn tmp_dir() -> PathBuf {
     static N: AtomicU64 = AtomicU64::new(0);
@@ -79,15 +81,22 @@ fn read_ext(main: &Path) -> Result<Vec<i32>, String> {
     ds.read_raw::<i32>().map_err(|e| e.to_string())
 }
 
-/// `main` opens, lists `ext` as a link it cannot follow, refuses to follow
+/// `ext`'s class: a link it cannot follow, or, with `no_info`, the reason
+/// it has no info at all.
+fn assert_class(file: &H5File, no_info: Option<&str>) {
+    match (file.root_group().link_class("ext"), no_info) {
+        (Ok(class), None) => assert_eq!(class, LinkClass::UserDefined { link_type: 64 }),
+        (Err(Hdf5Error::Unsupported(msg)), Some(why)) => assert!(msg.contains(why), "{msg}"),
+        (other, _) => panic!("{other:?}"),
+    }
+}
+
+/// `main` opens, reports `ext` as `assert_class` says, refuses to follow
 /// it, and keeps its value through a rewrite.
-fn assert_listed_but_refused(main: &Path) {
+fn assert_listed_but_refused(main: &Path, no_info: Option<&str>) {
     let before = std::fs::read(main).unwrap();
     let file = H5File::open(main).unwrap();
-    assert_eq!(
-        file.root_group().link_class("ext").unwrap(),
-        LinkClass::UserDefined { link_type: 64 }
-    );
+    assert_class(&file, no_info);
     assert!(file.dataset("ext").is_err());
     drop(file);
     assert!(read_ext(main).is_err());
@@ -107,10 +116,7 @@ fn assert_listed_but_refused(main: &Path) {
     };
     assert_eq!(value(&after), value(&before));
     let file = H5File::open(main).unwrap();
-    assert_eq!(
-        file.root_group().link_class("ext").unwrap(),
-        LinkClass::UserDefined { link_type: 64 }
-    );
+    assert_class(&file, no_info);
     assert_eq!(
         file.dataset("added").unwrap().read_raw::<i32>().unwrap(),
         [7]
@@ -128,7 +134,7 @@ fn an_intact_external_link_is_followed() {
 #[test]
 fn an_object_path_without_its_nul_is_refused() {
     let main = linked(VALUE.len() as u16, &[(VALUE.len() - 1, b'X')]);
-    assert_listed_but_refused(&main);
+    assert_listed_but_refused(&main, None);
     cleanup(&main);
 }
 
@@ -136,16 +142,16 @@ fn an_object_path_without_its_nul_is_refused() {
 #[test]
 fn a_value_with_no_object_path_is_refused() {
     let main = linked(8, &[]);
-    assert_listed_but_refused(&main);
+    assert_listed_but_refused(&main, None);
     cleanup(&main);
 }
 
 /// A version or flag `H5Lunpack_elink_val` does not know.
 #[test]
 fn an_unknown_version_or_flag_is_refused() {
-    for byte in [0x10, 0x01] {
+    for (byte, why) in [(0x10, "bad version number"), (0x01, "bad flags")] {
         let main = linked(VALUE.len() as u16, &[(0, byte)]);
-        assert_listed_but_refused(&main);
+        assert_listed_but_refused(&main, Some(why));
         cleanup(&main);
     }
 }

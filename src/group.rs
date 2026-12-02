@@ -327,6 +327,7 @@ impl H5Group {
                 paths
             }
             H5FileInner::Writer(writer) => {
+                writer.require_listing(&self.path)?;
                 writer.record_listing(Some(&self.path));
                 return Ok(writer
                     .group_listing(&self.path)
@@ -650,6 +651,7 @@ impl H5Group {
                 writer.record_kept_listing(Some(&self.path));
             }
             H5FileInner::Writer(writer) => {
+                writer.require_listing(&self.path)?;
                 writer.record_listing(Some(&self.path));
                 groups.extend(
                     writer
@@ -708,6 +710,7 @@ impl H5Group {
                 })
             }
             H5FileInner::Writer(writer) => {
+                writer.require_listing(&self.path)?;
                 let names: std::collections::BTreeSet<String> = writer
                     .group_listing(&self.path)
                     .into_iter()
@@ -737,6 +740,7 @@ impl H5Group {
                 paths
             }
             H5FileInner::Writer(writer) => {
+                writer.require_listing(&self.path)?;
                 writer.record_listing(Some(&self.path));
                 writer.committed_datatype_names()
             }
@@ -814,20 +818,17 @@ impl H5Group {
             // Anything the writer holds by a path — created here or carried
             // in by a reopen — answers with the class it was made with; every
             // other name it knows reaches an object of its own, so it is hard.
-            H5FileInner::Writer(writer) => {
-                let by_path = writer
-                    .path_link_classes()
-                    .into_iter()
-                    .find(|(p, _)| *p == full_name)
-                    .map(|(_, class)| class);
-                let absent = writer.absent(&full_name, || full_name.clone());
-                drop(inner);
-                match by_path {
-                    Some(class) => Ok(class),
-                    None if self.link_names()?.iter().any(|n| n == name) => Ok(LinkClass::Hard),
-                    None => Err(absent.into()),
+            H5FileInner::Writer(writer) => match writer.path_link_class(&full_name)? {
+                Some(class) => Ok(class),
+                None if writer
+                    .group_listing(&self.path)
+                    .iter()
+                    .any(|(n, _)| n == name) =>
+                {
+                    Ok(LinkClass::Hard)
                 }
-            }
+                None => Err(writer.absent(&full_name, || full_name.clone()).into()),
+            },
             H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".into())),
         }
     }
