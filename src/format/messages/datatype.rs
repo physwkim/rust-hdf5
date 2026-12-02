@@ -284,6 +284,7 @@ fn atomic_byte_order(flags0: u8, reads_vax_bit: bool) -> FormatResult<ByteOrder>
 // Datatype class codes
 const CLASS_FIXED_POINT: u8 = 0;
 const CLASS_FLOATING_POINT: u8 = 1;
+const CLASS_TIME: u8 = 2;
 const CLASS_STRING: u8 = 3;
 const CLASS_BITFIELD: u8 = 4;
 const CLASS_OPAQUE: u8 = 5;
@@ -292,6 +293,7 @@ const CLASS_REFERENCE: u8 = 7;
 const CLASS_ENUM: u8 = 8;
 const CLASS_VLEN: u8 = 9;
 const CLASS_ARRAY: u8 = 10;
+const CLASS_COMPLEX: u8 = 11;
 
 /// The name `H5O__dtype_debug` prints for a class (H5Odtype.c:1959-2010),
 /// spelled the way this crate's canon field spells it: one word, so the class
@@ -300,7 +302,7 @@ fn class_name(class: u8) -> &'static str {
     match class {
         CLASS_FIXED_POINT => "integer",
         CLASS_FLOATING_POINT => "float",
-        2 => "time",
+        CLASS_TIME => "time",
         CLASS_STRING => "string",
         CLASS_BITFIELD => "bitfield",
         CLASS_OPAQUE => "opaque",
@@ -1587,9 +1589,11 @@ impl DatatypeMessage {
             CLASS_VLEN => Self::decode_vlen(buf, flags0, flags1, depth, versions),
             CLASS_ARRAY => Self::decode_array(buf, version, size, depth, versions),
             CLASS_REFERENCE => Self::decode_reference(flags0, size),
-            _ => Err(FormatError::UnsupportedFeature(format!(
-                "datatype class {}",
-                class
+            CLASS_TIME | CLASS_COMPLEX => Err(FormatError::UnsupportedFeature(format!(
+                "datatype class {class}"
+            ))),
+            _ => Err(FormatError::InvalidData(format!(
+                "unknown datatype class found: {class}"
             ))),
         }
     }

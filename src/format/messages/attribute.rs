@@ -461,10 +461,10 @@ impl AttributeEntry {
     /// caller that has it attaches it with
     /// [`with_creation_index`](Self::with_creation_index).
     ///
-    /// Total over every message whose envelope and name parse: a payload this
-    /// crate cannot decode is named, never an absence. Only a message too
-    /// damaged to yield a name at all is an error, because there is then no
-    /// name to report.
+    /// A payload libhdf5 reads but this crate does not model
+    /// ([`FormatError::UnsupportedFeature`]) is named, never an absence. A
+    /// payload libhdf5 refuses is an error, as `H5O__attr_decode` fails the
+    /// whole message on it.
     pub fn parse(buf: &[u8], ctx: &FormatContext) -> FormatResult<Self> {
         Self::parse_named(buf, ctx, None)
     }
@@ -481,14 +481,15 @@ impl AttributeEntry {
                 message,
                 named_type,
             },
-            Err(payload_err) => {
+            Err(unmodelled @ FormatError::UnsupportedFeature(_)) => {
                 let header = AttributeHeader::decode(buf)?;
                 AttributeBody::Unreadable {
                     name: header.name,
                     raw: buf.to_vec(),
-                    reason: payload_err.to_string(),
+                    reason: unmodelled.to_string(),
                 }
             }
+            Err(malformed) => return Err(malformed),
         };
         Ok(Self {
             body,
