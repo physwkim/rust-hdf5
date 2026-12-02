@@ -2378,9 +2378,16 @@ impl H5Dataset {
     ///
     /// # Errors
     ///
-    /// Returns an error if the dataset can no longer be found.
+    /// Returns an error if the dataset can no longer be found, or if a
+    /// file's name is not UTF-8: the file stores it as bytes, which reads and
+    /// writes open it by, and a `String` cannot hold them.
     pub fn external_files(&self) -> Result<Vec<ExternalFileSegment>> {
-        self.read_info(|info| info.external_files.clone())
+        Ok(self.read_info(|info| {
+            info.external_files
+                .iter()
+                .map(ExternalFileSegment::try_from)
+                .collect::<crate::io::IoResult<Vec<_>>>()
+        })??)
     }
 
     /// Return this dataset's maximum dimension sizes:

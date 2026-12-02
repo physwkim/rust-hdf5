@@ -822,10 +822,10 @@ pub(crate) fn appended_dim0(dim0: u64, rows: u64) -> IoResult<u64> {
 /// rewrite pair a name with another slot's offset.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExternalFile {
-    /// The file name exactly as the heap stores it. Resolved against
-    /// `HDF5_EXTFILE_PREFIX` at I/O time, never here — the same rule the read
-    /// side follows.
-    pub name: String,
+    /// The file name's bytes exactly as the heap stores them, UTF-8 or not.
+    /// Resolved against `HDF5_EXTFILE_PREFIX` at I/O time, never here — the
+    /// same rule the read side follows.
+    pub name: Vec<u8>,
     /// Where `name` sits in the local heap at [`ExternalStorage::heap_addr`].
     pub name_offset: u64,
     /// Byte offset within `name` where this slot's region begins.
@@ -4847,7 +4847,7 @@ fn write_external_file_bytes(
 ) -> IoResult<()> {
     let _admitted = handle.failure().admit()?;
     for_each_external_span(files, skip, data.len(), |slot, at, range| {
-        let full_path = crate::io::reader::combine_prefixed_path(extfile_prefix, &slot.name);
+        let full_path = crate::io::reader::combine_prefixed_path(extfile_prefix, &slot.name)?;
         let ext_handle = FileHandle::open_or_create_readwrite_with_locking(
             &full_path,
             crate::io::locking::FileLocking::Disabled,
@@ -4878,7 +4878,7 @@ fn read_external_file_bytes(
 ) -> IoResult<()> {
     for_each_external_span(files, skip, out.len(), |slot, at, range| {
         let dst = &mut out[range];
-        let full_path = crate::io::reader::combine_prefixed_path(extfile_prefix, &slot.name);
+        let full_path = crate::io::reader::combine_prefixed_path(extfile_prefix, &slot.name)?;
         let ext_file = std::fs::File::open(&full_path).map_err(|e| {
             crate::io::IoError::InvalidState(format!(
                 "unable to open external raw data file {}: {e}",
@@ -14278,7 +14278,7 @@ impl Hdf5Writer {
                 )));
             }
             entries.push(ExternalFile {
-                name: file_name.to_string(),
+                name: file_name.as_bytes().to_vec(),
                 name_offset: heap.insert_str(file_name),
                 offset,
                 size,

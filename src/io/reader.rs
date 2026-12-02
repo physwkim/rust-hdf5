@@ -16,7 +16,7 @@ use crate::format::creation_order::CreationOrder;
 use crate::format::global_heap::{
     decode_vlen_reference, vlen_reference_size, GlobalHeapCollection, GCOL_MIN_SIZE,
 };
-use crate::format::local_heap::local_heap_get_string;
+use crate::format::local_heap::{local_heap_get_bytes, local_heap_get_string};
 use crate::format::messages::attr_info::AttributeInfoMessage;
 use crate::format::messages::attribute::{AttributeEntry, AttributeMessage};
 use crate::format::messages::data_layout::DataLayoutMessage;
@@ -235,6 +235,35 @@ pub struct ExternalFileSegment {
     pub size: u64,
 }
 
+/// One external-file slot as the reader keeps it. The name is the heap's
+/// bytes, UTF-8 or not, as `H5O__efl_decode` keeps them (H5Oefl.c:155-159);
+/// only [`ExternalFileSegment`] needs them to be a `String`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ExternalSlot {
+    pub(crate) name: Vec<u8>,
+    pub(crate) offset: u64,
+    pub(crate) size: u64,
+}
+
+impl TryFrom<&ExternalSlot> for ExternalFileSegment {
+    type Error = crate::io::IoError;
+
+    fn try_from(slot: &ExternalSlot) -> IoResult<Self> {
+        let name = String::from_utf8(slot.name.clone()).map_err(|_| {
+            crate::io::IoError::Unsupported(format!(
+                "external file name \"{}\" is not UTF-8, which \
+                 ExternalFileSegment::name cannot hold",
+                slot.name.escape_ascii()
+            ))
+        })?;
+        Ok(Self {
+            name,
+            offset: slot.offset,
+            size: slot.size,
+        })
+    }
+}
+
 /// Where a dataset's stored image lies, as far as a zero-copy view of it is
 /// concerned.
 ///
@@ -323,7 +352,7 @@ pub struct DatasetReadInfo {
     /// sends the dataset's I/O through the list whenever the message is
     /// present (H5Dlayout.c:455-468), so every read checks them before the
     /// layout.
-    pub external_files: Vec<ExternalFileSegment>,
+    pub external_files: Vec<ExternalSlot>,
     /// Virtual dataset source/virtual mappings (H5D_VIRTUAL), resolved from
     /// the global heap object `layout`'s `Virtual` variant points at.
     /// `Some` only when `layout` is `DataLayoutMessage::Virtual` and it
@@ -3125,24 +3154,38 @@ fn resolve_vdsfile_prefix(prop: Option<&str>, source_dir: &Path) -> Option<PathB
 /// process's current directory" — both of which `Path::join` already
 /// implements for an absolute joinee. Shared by External Data Files and
 /// Virtual Dataset source resolution — both call the same C function.
-pub(crate) fn combine_prefixed_path(prefix: Option<&Path>, name: &str) -> PathBuf {
-    match prefix {
+///
+/// `name` is the bytes the file stores, which libhdf5 opens as they are.
+/// Unix does the same; elsewhere a path is text, so a name that is not UTF-8
+/// is refused.
+pub(crate) fn combine_prefixed_path(prefix: Option<&Path>, name: &[u8]) -> IoResult<PathBuf> {
+    #[cfg(unix)]
+    let name = Path::new(<std::ffi::OsStr as std::os::unix::ffi::OsStrExt>::from_bytes(name));
+    #[cfg(not(unix))]
+    let name = Path::new(std::str::from_utf8(name).map_err(|_| {
+        crate::io::IoError::Unsupported(format!(
+            "raw data file name \"{}\" is not UTF-8, which this platform cannot open",
+            name.escape_ascii()
+        ))
+    })?);
+    Ok(match prefix {
         Some(p) => p.join(name),
-        None => PathBuf::from(name),
-    }
+        None => name.to_path_buf(),
+    })
 }
 
 /// Where `skip` bytes into an external slot at `offset` falls in its file,
 /// refused once no `off_t` holds it, as `H5D__efl_read` and `H5D__efl_write`
 /// refuse it (H5Defl.c:316, 430).
-pub(crate) fn external_file_address(name: &str, offset: u64, skip: u64) -> IoResult<u64> {
+pub(crate) fn external_file_address(name: &[u8], offset: u64, skip: u64) -> IoResult<u64> {
     offset
         .checked_add(skip)
         .filter(|&at| at <= i64::MAX as u64)
         .ok_or_else(|| {
             crate::io::IoError::InvalidState(format!(
-                "external file '{name}' slot at offset {offset}, {skip} bytes in: \
-                 external file address overflowed"
+                "external file '{}' slot at offset {offset}, {skip} bytes in: \
+                 external file address overflowed",
+                name.escape_ascii()
             ))
         })
 }
@@ -3189,7 +3232,7 @@ pub(crate) fn read_external_span(mut file: std::fs::File, at: u64, dst: &mut [u8
 /// takes is the whole remainder, bounded by whatever the file physically
 /// holds.
 fn read_external_file_bytes(
-    external_files: &[ExternalFileSegment],
+    external_files: &[ExternalSlot],
     extfile_prefix: Option<&Path>,
     mut skip: u64,
     out: &mut [u8],
@@ -3208,7 +3251,7 @@ fn read_external_file_bytes(
             ));
         };
         let at = external_file_address(&slot.name, slot.offset, skip)?;
-        let full_path = combine_prefixed_path(extfile_prefix, &slot.name);
+        let full_path = combine_prefixed_path(extfile_prefix, &slot.name)?;
         let ext_file = std::fs::File::open(&full_path).map_err(|e| {
             crate::io::IoError::InvalidState(format!(
                 "unable to open external raw data file {}: {e}",
@@ -5415,27 +5458,27 @@ impl Hdf5Reader {
     /// Resolve every external-file slot's name through the local heap the
     /// EFL message points at (H5Oefl.c decodes only the byte offset; the
     /// string itself lives in a separate on-disk local heap, exactly like a
-    /// v0/v1 group's link names — see [`local_heap_get_string`]). An empty
+    /// v0/v1 group's link names — see [`local_heap_get_bytes`]). An empty
     /// name is refused, as `H5O__efl_decode` refuses it (H5Oefl.c:153-154).
     pub(crate) fn resolve_external_file_slots(
         handle: &FileHandle,
         ctx: &FormatContext,
         efl: &ExternalFileListMessage,
-    ) -> IoResult<Vec<ExternalFileSegment>> {
+    ) -> IoResult<Vec<ExternalSlot>> {
         let (_, heap_data) =
             crate::io::symbol_table_io::load_local_heap(handle, ctx, efl.heap_addr)?;
 
         efl.slots
             .iter()
             .map(|slot| {
-                let name = local_heap_get_string(&heap_data, slot.name_offset)?;
+                let name = local_heap_get_bytes(&heap_data, slot.name_offset)?;
                 if name.is_empty() {
                     return Err(crate::io::IoError::InvalidState(
                         "invalid external file name".into(),
                     ));
                 }
-                Ok(ExternalFileSegment {
-                    name,
+                Ok(ExternalSlot {
+                    name: name.to_vec(),
                     offset: slot.offset,
                     size: slot.size,
                 })

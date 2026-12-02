@@ -205,6 +205,14 @@ impl LocalHeapImage {
 /// `heap_data` is the raw bytes of the local heap data segment.
 /// `offset` is the byte offset into that segment where the string starts.
 pub fn local_heap_get_string(heap_data: &[u8], offset: u64) -> FormatResult<String> {
+    String::from_utf8(local_heap_get_bytes(heap_data, offset)?.to_vec())
+        .map_err(|e| FormatError::InvalidData(format!("invalid UTF-8 in local heap string: {}", e)))
+}
+
+/// The bytes of the null-terminated string at `offset`, without its
+/// terminator: up to the end of the block if it has none, as
+/// `H5MM_strndup` bounds it.
+pub fn local_heap_get_bytes(heap_data: &[u8], offset: u64) -> FormatResult<&[u8]> {
     let start = to_usize(offset)?;
     if start >= heap_data.len() {
         return Err(FormatError::InvalidData(format!(
@@ -221,8 +229,7 @@ pub fn local_heap_get_string(heap_data: &[u8], offset: u64) -> FormatResult<Stri
         .map(|p| start + p)
         .unwrap_or(heap_data.len());
 
-    String::from_utf8(heap_data[start..end].to_vec())
-        .map_err(|e| FormatError::InvalidData(format!("invalid UTF-8 in local heap string: {}", e)))
+    Ok(&heap_data[start..end])
 }
 
 // ======================================================================= tests
