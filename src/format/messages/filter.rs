@@ -54,6 +54,9 @@ pub const FILTER_BSHUF: u16 = 32008;
 /// Bitshuffle compression sub-option (`cd_values[4]`): apply LZ4 after the
 /// bit transpose. Matches `BSHUF_H5_COMPRESS_LZ4` in the canonical filter.
 pub const BSHUF_COMPRESS_LZ4: u32 = 2;
+/// `BSHUF_H5_COMPRESS_ZSTD` (lib/bitshuffle/src/bshuf_h5filter.h:47,
+/// hdf5plugin v6.0.0).
+const BSHUF_COMPRESS_ZSTD: u32 = 3;
 pub const FILTER_ZFP: u16 = 32013;
 pub const FILTER_ZSTD: u16 = 32015;
 pub const FILTER_JPEG: u16 = 32019;
@@ -313,6 +316,22 @@ impl FilterPipeline {
                 vec![0, BSHUF_COMPRESS_LZ4],
             )],
         }
+    }
+
+    /// Create a pipeline with a single bitshuffle filter that applies
+    /// Zstandard at `level` after the bit transpose: what
+    /// `hdf5plugin.Bitshuffle(cname="zstd", clevel=level)` appends
+    /// (src/hdf5plugin/_filters.py:119-146, hdf5plugin v6.0.0). The filter's
+    /// version and the element size are filled in when the dataset is
+    /// created. `None` for a `level` past 22, which `Bitshuffle` refuses.
+    pub fn bshuf_zstd(level: u32) -> Option<Self> {
+        (level <= 22).then(|| Self {
+            filters: vec![Filter::registered(
+                FILTER_BSHUF,
+                FLAG_OPTIONAL,
+                vec![0, BSHUF_COMPRESS_ZSTD, level],
+            )],
+        })
     }
 
     /// Create a pipeline with a single N-bit filter (`H5Z_FILTER_NBIT`, id 5)
@@ -1303,7 +1322,7 @@ fn zstd_decompress(data: &[u8], limit: usize) -> FormatResult<Vec<u8>> {
 
 /// Decode the zstd frames of `src` straight into `dst`, returning their
 /// length; content past `dst` fails. `zstd` is reset first.
-#[cfg(all(feature = "zstd", feature = "blosc"))]
+#[cfg(feature = "zstd")]
 fn zstd_decompress_into(
     zstd: &mut rust_zstd::Decompressor,
     src: &[u8],
@@ -1682,7 +1701,7 @@ fn apply_single_filter(filter: &Filter, data: &[u8], pass: Pass) -> FormatResult
             let block_size = filter.cd_values.get(3).copied().unwrap_or(0) as usize;
             let codec = BshufCodec::of(filter);
             match pass {
-                Pass::Forward => bitshuffle_compress(data, elem_size, block_size, codec, filter),
+                Pass::Forward => bitshuffle_compress(data, elem_size, block_size, codec),
                 Pass::Reverse { limit } => {
                     bitshuffle_decompress(data, elem_size, block_size, codec, limit)
                 }
@@ -2151,27 +2170,48 @@ fn push_bitshuffled(
 enum BshufCodec {
     Plain,
     Lz4,
-    Zstd,
+    /// At the level `cd_values[5]` holds, as the `int` the filter reads it
+    /// as (:117); a pipeline without one takes `Bitshuffle`'s default, 3.
+    Zstd(i32),
 }
 
 impl BshufCodec {
     fn of(filter: &Filter) -> Self {
-        // BSHUF_H5_COMPRESS_ZSTD (bshuf_h5filter.h:47).
-        const ZSTD: u32 = 3;
         match filter.cd_values.get(4) {
             Some(&BSHUF_COMPRESS_LZ4) => Self::Lz4,
-            Some(&ZSTD) => Self::Zstd,
+            Some(&BSHUF_COMPRESS_ZSTD) => {
+                Self::Zstd(filter.cd_values.get(5).map_or(3, |&level| level as i32))
+            }
             _ => Self::Plain,
         }
     }
+
+    /// The refusal of a codec this build leaves out.
+    fn unbuilt(self) -> FormatError {
+        FormatError::UnsupportedFeature(match self {
+            Self::Zstd(_) => "bitshuffle+Zstd requires the 'zstd' feature".into(),
+            _ => "bitshuffle+LZ4 requires the 'lz4' feature".into(),
+        })
+    }
 }
+
+/// Appends one bit-shuffled block, compressed: `bshuf_compress_lz4_block`
+/// and `bshuf_compress_zstd_block` (bitshuffle.c:36-79, :123-165, hdf5plugin
+/// v6.0.0).
+#[cfg(any(feature = "lz4", feature = "zstd"))]
+type BshufPack = Box<dyn FnMut(&[u8], &mut Vec<u8>)>;
+
+/// Decodes one block into its room, returning the bytes it decoded to:
+/// `bshuf_decompress_lz4_block` and `bshuf_decompress_zstd_block`
+/// (bitshuffle.c:83-119, :169-204, hdf5plugin v6.0.0).
+#[cfg(any(feature = "lz4", feature = "zstd"))]
+type BshufUnpack = Box<dyn FnMut(&[u8], &mut [u8]) -> FormatResult<usize>>;
 
 fn bitshuffle_compress(
     data: &[u8],
     elem_size: usize,
     block_size: usize,
     codec: BshufCodec,
-    _filter: &Filter,
 ) -> FormatResult<Vec<u8>> {
     if elem_size == 0 {
         return Ok(data.to_vec());
@@ -2196,29 +2236,37 @@ fn bitshuffle_compress(
         return Ok(out);
     }
 
-    if codec == BshufCodec::Zstd {
-        return Err(FormatError::UnsupportedFeature(
-            "bitshuffle with Zstd compression".into(),
-        ));
+    #[cfg(not(any(feature = "lz4", feature = "zstd")))]
+    {
+        Err(codec.unbuilt())
     }
 
-    #[cfg(not(feature = "lz4"))]
+    #[cfg(any(feature = "lz4", feature = "zstd"))]
     {
-        Err(FormatError::UnsupportedFeature(
-            "bitshuffle+LZ4 requires the 'lz4' feature".into(),
-        ))
-    }
+        let mut pack: BshufPack = match codec {
+            #[cfg(feature = "lz4")]
+            BshufCodec::Lz4 => {
+                Box::new(|block, out| out.extend_from_slice(&lz4_flex::compress(block)))
+            }
+            #[cfg(feature = "zstd")]
+            BshufCodec::Zstd(level) => {
+                let mut zstd = rust_zstd::Compressor::new(rust_zstd::CompressOptions {
+                    level,
+                    ..Default::default()
+                });
+                Box::new(move |block, out| zstd.compress(block, out))
+            }
+            _ => return Err(codec.unbuilt()),
+        };
 
-    #[cfg(feature = "lz4")]
-    {
         // 12-byte header: BE u64 total uncompressed bytes, BE u32 block bytes.
         let mut out = Vec::with_capacity(12 + data.len());
         out.extend_from_slice(&(data.len() as u64).to_be_bytes());
         out.extend_from_slice(&((block_elems * elem_size) as u32).to_be_bytes());
 
-        // Each planned block: BE u32 LZ4-compressed size, then the raw LZ4
-        // block of the bit-transposed data. Trailing `n_elems % 8` elements
-        // are copied raw with no length prefix.
+        // Each planned block: BE u32 compressed size, then the LZ4 block or
+        // zstd frame of the bit-transposed data. Trailing `n_elems % 8`
+        // elements are copied raw with no length prefix.
         let mut shuffled = vec![0u8; block_elems * elem_size];
         let mut elem_pos = 0;
         for &block in &blocks {
@@ -2226,9 +2274,11 @@ fn bitshuffle_compress(
             let end = start + block * elem_size;
             let shuffled = &mut shuffled[..end - start];
             bitshuffle_block_into(&data[start..end], &mut scratch, shuffled, elem_size);
-            let compressed = lz4_flex::compress(shuffled);
-            out.extend_from_slice(&(compressed.len() as u32).to_be_bytes());
-            out.extend_from_slice(&compressed);
+            let at = out.len();
+            out.extend_from_slice(&[0; 4]);
+            pack(shuffled, &mut out);
+            let packed = (out.len() - at - 4) as u32;
+            out[at..at + 4].copy_from_slice(&packed.to_be_bytes());
             elem_pos += block;
         }
         out.extend_from_slice(&data[elem_pos * elem_size..]);
@@ -2270,21 +2320,26 @@ fn bitshuffle_decompress(
         return Ok(out);
     }
 
-    if codec == BshufCodec::Zstd {
-        return Err(FormatError::UnsupportedFeature(
-            "bitshuffle with Zstd compression".into(),
-        ));
+    #[cfg(not(any(feature = "lz4", feature = "zstd")))]
+    {
+        Err(codec.unbuilt())
     }
 
-    #[cfg(not(feature = "lz4"))]
+    #[cfg(any(feature = "lz4", feature = "zstd"))]
     {
-        Err(FormatError::UnsupportedFeature(
-            "bitshuffle+LZ4 requires the 'lz4' feature".into(),
-        ))
-    }
-
-    #[cfg(feature = "lz4")]
-    {
+        let mut unpack: BshufUnpack = match codec {
+            #[cfg(feature = "lz4")]
+            BshufCodec::Lz4 => Box::new(|src, dst| {
+                lz4_flex::block::decompress_into(src, dst)
+                    .map_err(|e| FormatError::InvalidData(format!("bshuf LZ4: {e}")))
+            }),
+            #[cfg(feature = "zstd")]
+            BshufCodec::Zstd(_) => {
+                let mut zstd = rust_zstd::Decompressor::new();
+                Box::new(move |src, dst| zstd_decompress_into(&mut zstd, src, dst))
+            }
+            _ => return Err(codec.unbuilt()),
+        };
         if data.len() < 12 {
             return Err(FormatError::InvalidData(
                 "bitshuffle: header too short".into(),
@@ -2322,7 +2377,7 @@ fn bitshuffle_decompress(
         let block_room = block_bytes.min(orig_size);
         let mut scratch = BitshuffleScratch::new(block_room);
         let mut decompressed = vec![0u8; block_room];
-        // Every block (full or final) is a length-prefixed LZ4 block; only the
+        // Every block (full or final) is length-prefixed; only the
         // `n_elems % 8` trailing elements are stored raw.
         for &block in &bshuf_block_plan(n_elems, block_elems) {
             if rpos + 4 > data.len() {
@@ -2338,11 +2393,10 @@ fn bitshuffle_decompress(
                 .map_err(|_| FormatError::InvalidData("bitshuffle: truncated block data".into()))?;
             let exp_size = block * elem_size;
             let decompressed = &mut decompressed[..exp_size];
-            let got = lz4_flex::block::decompress_into(stream, decompressed)
-                .map_err(|e| FormatError::InvalidData(format!("bshuf LZ4: {}", e)))?;
+            let got = unpack(stream, decompressed)?;
             if got != exp_size {
                 return Err(FormatError::InvalidData(format!(
-                    "bshuf LZ4: block decompressed to {got} bytes, expected {exp_size}"
+                    "bitshuffle: block decompressed to {got} bytes, expected {exp_size}"
                 )));
             }
             push_bitshuffled(&mut output, decompressed, &mut scratch, elem_size, true);
@@ -4764,15 +4818,6 @@ mod tests {
         }
     }
 
-    fn bshuf_dummy_filter() -> Filter {
-        Filter {
-            id: FILTER_BSHUF,
-            flags: 0,
-            cd_values: vec![0, 0, 0, 0, 0],
-            name: None,
-        }
-    }
-
     /// Byte-for-byte parity of the no-compression bit transpose against the
     /// canonical bitshuffle filter (kiyo-masui/bitshuffle, HDF5 plugin
     /// `bshuf_bitshuffle`). Vectors generated from that C reference; each
@@ -4898,10 +4943,8 @@ mod tests {
                 ],
             ),
         ];
-        let filter = bshuf_dummy_filter();
         for (i, &(elem_size, block, input, expected)) in cases.iter().enumerate() {
-            let got =
-                bitshuffle_compress(input, elem_size, block, BshufCodec::Plain, &filter).unwrap();
+            let got = bitshuffle_compress(input, elem_size, block, BshufCodec::Plain).unwrap();
             assert_eq!(
                 got, expected,
                 "shuffle mismatch in case {i} (es={elem_size}, block={block})"
@@ -5015,7 +5058,6 @@ mod tests {
     #[cfg(feature = "lz4")]
     #[test]
     fn bitshuffle_lz4_framing_roundtrip() {
-        let filter = bshuf_dummy_filter();
         // (elem_size, block_size_elems, n_elems): each yields full + last + leftover.
         for &(elem_size, block, n_elems) in &[
             (1usize, 16usize, 28usize),
@@ -5026,8 +5068,7 @@ mod tests {
             let data: Vec<u8> = (0..n_elems * elem_size)
                 .map(|i| (i * 131 + 7) as u8)
                 .collect();
-            let comp =
-                bitshuffle_compress(&data, elem_size, block, BshufCodec::Lz4, &filter).unwrap();
+            let comp = bitshuffle_compress(&data, elem_size, block, BshufCodec::Lz4).unwrap();
             let back = bitshuffle_decompress(&comp, elem_size, block, BshufCodec::Lz4, usize::MAX)
                 .unwrap();
             assert_eq!(
