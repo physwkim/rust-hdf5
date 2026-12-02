@@ -6431,33 +6431,15 @@ struct KeptChunks {
     adopted: std::collections::HashMap<usize, (u64, u64)>,
 }
 
-/// Refuse a region-reference selection the target dataset's extent does not
-/// admit — libhdf5's `H5S_select_valid`, which `H5Rcreate` applies before it
-/// serializes anything.
-///
-/// The rank check comes from [`Selection::to_boxes`], which also refuses a
-/// regular hyperslab with an unlimited count or block; a region reference has
-/// no growable extent to resolve one against.
-fn validate_region_selection(selection: &Selection, dims: &[u64], path: &str) -> IoResult<()> {
+/// Refuse a region-reference selection libhdf5 would not let a caller build
+/// ([`Selection::check`]). Nothing else is checked: `H5Rcreate` stores a
+/// selection whatever the target's extent — of another rank, past its end or
+/// unlimited (`H5R__create_region`, H5Rint.c:219 at eeba6ab8) — and only
+/// dereferencing or reading through the reference fails.
+fn validate_region_selection(selection: &Selection, path: &str) -> IoResult<()> {
     selection.check().map_err(|e| {
         crate::io::IoError::InvalidState(format!("region reference over '{path}': {e}"))
-    })?;
-    let boxes = selection.to_boxes(dims).map_err(|e| {
-        crate::io::IoError::InvalidState(format!("region reference over '{path}': {}", e.reason()))
-    })?;
-    for (start, count) in boxes {
-        for (d, (&s, &c)) in start.iter().zip(&count).enumerate() {
-            if s.checked_add(c).is_none_or(|end| end > dims[d]) {
-                return Err(crate::io::IoError::InvalidState(format!(
-                    "region reference over '{path}' selects {s}..{} in dimension {d}, \
-                     outside the dataset's extent of {}",
-                    s.saturating_add(c),
-                    dims[d]
-                )));
-            }
-        }
-    }
-    Ok(())
+    })
 }
 
 /// A group's links as a delete needs them, kept for the next delete while
@@ -11844,11 +11826,15 @@ impl Hdf5Writer {
         let sa = self.ctx.sizeof_addr as usize;
         let mut blobs = Vec::with_capacity(targets.len());
         for (path, selection) in targets {
-            let target = self.region_reference_target(path)?;
-            let dims = self.ds(target).lock().dataspace.dims.clone();
-            validate_region_selection(selection, &dims, path)?;
+            self.region_reference_target(path)?;
+            validate_region_selection(selection, path)?;
             let mut blob = vec![0u8; sa];
-            blob.extend_from_slice(&selection.encode()?);
+            blob.extend_from_slice(&selection.encode_at(self.encoding_libver()).map_err(|e| {
+                crate::io::IoError::InvalidState(format!(
+                    "region reference over '{path}': {}",
+                    e.reason()
+                ))
+            })?);
             blobs.push(blob);
         }
         let items: Vec<&[u8]> = blobs.iter().map(Vec::as_slice).collect();
@@ -11943,9 +11929,12 @@ impl Hdf5Writer {
                 }
                 ReferenceTarget::Region(selection) => {
                     let ds = self.region_reference_target(path)?;
-                    let dims = self.ds(ds).lock().dataspace.dims.clone();
-                    validate_region_selection(selection, &dims, path)?;
-                    extent_rank = dims.len();
+                    validate_region_selection(selection, path)?;
+                    extent_rank = match selection {
+                        Selection::Hyperslab { rank, .. } => *rank,
+                        Selection::Points(p) => p.rank,
+                        _ => self.ds(ds).lock().dataspace.dims.len(),
+                    };
                     (
                         ReferenceKind::DatasetRegion2,
                         PendingHeapTarget::Dataset((*path).to_string()),
@@ -11976,7 +11965,13 @@ impl Hdf5Writer {
                 element,
                 kind,
                 pending,
-                encode_revised_blob(0, target, extent_rank, &self.ctx)?,
+                encode_revised_blob(0, target, extent_rank, self.encoding_libver(), &self.ctx)
+                    .map_err(|e| {
+                        crate::io::IoError::InvalidState(format!(
+                            "reference to '{path}': {}",
+                            e.reason()
+                        ))
+                    })?,
             ));
         }
 
@@ -14786,7 +14781,7 @@ impl Hdf5Writer {
         let block = VirtualMappingList {
             mappings: mappings.to_vec(),
         }
-        .encode(&self.ctx)?;
+        .encode_at(&self.ctx, self.encoding_libver())?;
         let (heap_addr, heap_index) = self.insert_vlen_objects(&[&block])?[0];
 
         let idx = self.push_dataset(

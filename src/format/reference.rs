@@ -37,7 +37,7 @@
 use crate::format::bytes::{read_le_addr, read_le_uint};
 use crate::format::messages::datatype::ReferenceKind;
 use crate::format::selection::Selection;
-use crate::format::{FormatContext, FormatError, FormatResult, UNDEF_ADDR};
+use crate::format::{FormatContext, FormatError, FormatResult, LibverBound, UNDEF_ADDR};
 
 /// The address a reference element leads with, or `None` when it names
 /// nothing.
@@ -322,6 +322,7 @@ pub fn encode_revised_blob(
     address: u64,
     target: &ReferenceTarget,
     extent_rank: usize,
+    low: LibverBound,
     ctx: &FormatContext,
 ) -> FormatResult<Vec<u8>> {
     let sa = ctx.sizeof_addr as usize;
@@ -333,10 +334,16 @@ pub fn encode_revised_blob(
         // `H5R__encode_region`: the serialized selection's length, then the
         // extent's rank, then the selection.
         ReferenceTarget::Region(selection) => {
-            let bytes = selection.encode()?;
+            let bytes = selection.encode_at(low)?;
             blob.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
             blob.extend_from_slice(&(extent_rank as u32).to_le_bytes());
             blob.extend_from_slice(&bytes);
+            // `H5R__create_region` sizes the reference under the default
+            // bound (H5Rint.c:240-242 at eeba6ab8); the selection encoded
+            // under the file's bound fills the front of that size, and libhdf5
+            // leaves the rest of it unspecified.
+            let reserved = selection.encode()?.len();
+            blob.resize(blob.len() + reserved.saturating_sub(bytes.len()), 0);
         }
         // `H5R__encode_string`: a 16-bit length, then the unterminated name.
         ReferenceTarget::Attribute(name) => {
@@ -1051,7 +1058,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            encode_revised_blob(attr.address, &attr.target, 0, &ctx()).unwrap(),
+            encode_revised_blob(attr.address, &attr.target, 0, LibverBound::Earliest, &ctx())
+                .unwrap(),
             ATTR_BLOB
         );
 
@@ -1064,7 +1072,8 @@ mod tests {
             } = decode_revised_body(kind, false, golden, &ctx())
                 .unwrap()
                 .unwrap();
-            let blob = encode_revised_blob(address, &target, 2, &ctx()).unwrap();
+            let blob =
+                encode_revised_blob(address, &target, 2, LibverBound::Earliest, &ctx()).unwrap();
             // Token and rank are byte-identical; the selection is re-encoded.
             assert_eq!(blob[..9], golden[..9]);
             assert_eq!(blob[13..17], golden[13..17], "the extent rank");
@@ -1090,8 +1099,14 @@ mod tests {
 
         // `H5S_SEL_ALL` serializes without a rank, and the blob says one
         // anyway, because `H5R__encode_region` reads it from the dataspace.
-        let all =
-            encode_revised_blob(0xC3, &ReferenceTarget::Region(Selection::All), 3, &ctx()).unwrap();
+        let all = encode_revised_blob(
+            0xC3,
+            &ReferenceTarget::Region(Selection::All),
+            3,
+            LibverBound::Earliest,
+            &ctx(),
+        )
+        .unwrap();
         assert_eq!(u32::from_le_bytes(all[13..17].try_into().unwrap()), 3);
         assert_eq!(
             decode_revised_body(ReferenceKind::DatasetRegion2, false, &all, &ctx()).unwrap(),
@@ -1105,7 +1120,14 @@ mod tests {
         // An object reference's blob is the token alone; that is also the body
         // an `H5R_OBJECT2` element carries inline.
         assert_eq!(
-            encode_revised_blob(0xC3, &ReferenceTarget::Object, 0, &ctx()).unwrap(),
+            encode_revised_blob(
+                0xC3,
+                &ReferenceTarget::Object,
+                0,
+                LibverBound::Earliest,
+                &ctx()
+            )
+            .unwrap(),
             OBJ2_ELEMENT[2..11]
         );
     }

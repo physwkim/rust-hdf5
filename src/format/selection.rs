@@ -62,7 +62,7 @@
 //! `h5py_single_block_selection_is_version_one`).
 
 use crate::format::messages::dataspace::MAX_RANK;
-use crate::format::{FormatError, FormatResult};
+use crate::format::{FormatError, FormatResult, LibverBound};
 
 /// Sentinel marking a hyperslab `count` or `block` value as
 /// unlimited/growable (`H5S_UNLIMITED`, numerically `HSIZE_UNDEF` —
@@ -104,6 +104,23 @@ pub struct RegularHyperslab {
 }
 
 impl RegularHyperslab {
+    /// This hyperslab as `H5S_select_hyperslab` stores it (H5Shyper.c:10079-10113
+    /// at eeba6ab8): blocks that touch merge into one, and a single block's
+    /// stride is 1.
+    fn stored(&self) -> Self {
+        let mut r = self.clone();
+        for d in 0..r.start.len() {
+            if self.stride[d] == self.block[d] && self.count[d] != UNLIMITED {
+                r.count[d] = 1;
+                r.stride[d] = 1;
+                r.block[d] = self.block[d].wrapping_mul(self.count[d]);
+            } else if self.count[d] == 1 {
+                r.stride[d] = 1;
+            }
+        }
+        r
+    }
+
     /// Refuse blocks that overlap, as `H5S_select_hyperslab` does for every
     /// regular hyperslab, a caller's or one a file stores (H5Shyper.c:10036-10038
     /// at eeba6ab8).
@@ -706,33 +723,40 @@ impl Selection {
         Ok(ResolvedSelection { boxes, runs })
     }
 
-    /// Encode this selection into its `H5S_select_serialize` wire form
-    /// (H5Sselect.c and the per-type callbacks in H5Sall.c/H5Snone.c/
-    /// H5Spoint.c/H5Shyper.c).
-    ///
-    /// This module has no file context (no libver bounds), so it always
-    /// targets the version libhdf5 itself picks for the *default* low
-    /// format-version bound (`H5F_LIBVER_V18`, `H5F_ACS_LIBVER_LOW_BOUND_DEF`
-    /// in H5Pfapl.c) with no huge counts or coordinates: version 1 for
-    /// points, and version 1 (the block-list wire form) for hyperslabs —
-    /// `H5S__hyper_get_version_enc_size` picks version 1 for *any*
-    /// hyperslab (regular or not) whenever the low bound is below
-    /// `H5F_LIBVER_V112`, so [`Hyperslab::Regular`] is decomposed into
-    /// blocks first ([`Selection::to_boxes`]'s own expansion) rather than
-    /// written with the version-2/3 REGULAR flag. Confirmed byte-for-byte
-    /// against libhdf5-captured `H5Sencode2` images — see
-    /// `selection_matches_libhdf5_image` in this module's tests.
-    ///
-    /// A selection that cannot be expressed in that version-1, 4-byte-wide
-    /// form — more than `u32::MAX` points/blocks, or a coordinate that
-    /// does not fit `u32` — is [`FormatError::UnsupportedFeature`], not
-    /// silently truncated.
+    /// Encode this selection into its `H5S_select_serialize` wire form, as
+    /// libhdf5 writes it in a file whose low format-version bound is
+    /// `H5F_LIBVER_EARLIEST`, the default: [`encode_at`](Self::encode_at) of
+    /// [`LibverBound::Earliest`].
     pub fn encode(&self) -> FormatResult<Vec<u8>> {
+        self.encode_at(LibverBound::Earliest)
+    }
+
+    /// Encode this selection as `H5S_SELECT_SERIALIZE` does in a file whose
+    /// low format-version bound is `low` (the high bound being the latest).
+    ///
+    /// The version and field width are the ones
+    /// `H5S__hyper_get_version_enc_size` and `H5S__point_get_version_enc_size`
+    /// pick (H5Shyper.c:3595-3726, H5Spoint.c:1050-1137 at eeba6ab8): the
+    /// bound's own version, raised when a count or coordinate outgrows 32
+    /// bits or a hyperslab is unlimited. A regular hyperslab is first reduced
+    /// as `H5S_select_hyperslab` stores it, and one that selects nothing is
+    /// the none selection it becomes there.
+    ///
+    /// A block list is encoded as given; libhdf5 would first merge it into
+    /// its span tree, which can join adjacent blocks or find it regular.
+    pub fn encode_at(&self, low: LibverBound) -> FormatResult<Vec<u8>> {
         match self {
             Self::None => Ok(encode_all_none(SEL_NONE)),
             Self::All => Ok(encode_all_none(SEL_ALL)),
-            Self::Points(ps) => encode_points(ps),
-            Self::Hyperslab { rank, form } => encode_hyperslab(*rank, form),
+            Self::Points(ps) => encode_points(ps, low),
+            Self::Hyperslab {
+                rank,
+                form: Hyperslab::Regular(r),
+            } => encode_regular_hyperslab(*rank, r, low),
+            Self::Hyperslab {
+                rank,
+                form: Hyperslab::Blocks(blocks),
+            } => encode_hyperslab_blocks(*rank, blocks, low),
         }
     }
 
@@ -854,17 +878,6 @@ impl Selection {
     }
 }
 
-/// Cast a decoded/caller-supplied coordinate down to the 4-byte width
-/// this module's version-1-only [`Selection::encode`] writes.
-fn to_u32(v: u64) -> FormatResult<u32> {
-    u32::try_from(v).map_err(|_| {
-        FormatError::UnsupportedFeature(format!(
-            "value {v} exceeds the 4-byte encoding Selection::encode targets (version 1, \
-             matching libhdf5's default H5F_LIBVER_V18 low format-version bound)"
-        ))
-    })
-}
-
 fn encode_all_none(sel_type: u32) -> Vec<u8> {
     let mut buf = Vec::with_capacity(16);
     buf.extend_from_slice(&sel_type.to_le_bytes());
@@ -873,13 +886,59 @@ fn encode_all_none(sel_type: u32) -> Vec<u8> {
     buf
 }
 
-fn encode_points(ps: &PointSelection) -> FormatResult<Vec<u8>> {
-    if ps.rank == 0 || ps.rank > MAX_RANK {
+/// `H5O_sds_hyper_ver_bounds[low]` (H5Shyper.c:238).
+fn hyper_version_bound(low: LibverBound) -> u32 {
+    match low {
+        LibverBound::Earliest | LibverBound::V18 => HYPER_VERSION_1,
+        LibverBound::V110 => HYPER_VERSION_2,
+        _ => HYPER_VERSION_3,
+    }
+}
+
+/// `H5O_sds_point_ver_bounds[low]` (H5Spoint.c:123).
+fn point_version_bound(low: LibverBound) -> u32 {
+    if low >= LibverBound::V112 {
+        POINT_VERSION_2
+    } else {
+        POINT_VERSION_1
+    }
+}
+
+/// `H5S__hyper_get_enc_size_real`: the narrowest of 2, 4 and 8 bytes that
+/// holds `max`.
+fn enc_size_for(max: u64) -> usize {
+    if max > u64::from(u32::MAX) {
+        8
+    } else if max > u64::from(u16::MAX) {
+        4
+    } else {
+        2
+    }
+}
+
+/// `v` as an `enc`-byte little-endian field; [`UNLIMITED`] as the field's
+/// all-ones value, as `H5S__hyper_serialize` writes it.
+fn push_field(buf: &mut Vec<u8>, v: u64, enc: usize) {
+    let v = if v == UNLIMITED {
+        u64::MAX >> (64 - 8 * enc)
+    } else {
+        v
+    };
+    buf.extend_from_slice(&v.to_le_bytes()[..enc]);
+}
+
+fn check_rank(rank: usize, what: &str) -> FormatResult<()> {
+    if rank == 0 || rank > MAX_RANK {
         return Err(FormatError::InvalidData(format!(
-            "invalid point selection rank {}",
-            ps.rank
+            "invalid {what} selection rank {rank}"
         )));
     }
+    Ok(())
+}
+
+fn encode_points(ps: &PointSelection, low: LibverBound) -> FormatResult<Vec<u8>> {
+    check_rank(ps.rank, "point")?;
+    let mut max = ps.points.len() as u64;
     for p in &ps.points {
         if p.len() != ps.rank {
             return Err(FormatError::InvalidData(format!(
@@ -888,46 +947,41 @@ fn encode_points(ps: &PointSelection) -> FormatResult<Vec<u8>> {
                 ps.rank
             )));
         }
+        max = p.iter().fold(max, |m, &c| m.max(c));
     }
-    let num_points: u32 = ps.points.len().try_into().map_err(|_| {
-        FormatError::UnsupportedFeature(format!(
-            "point selection has {} points, too many for version-1 encode (u32 count)",
-            ps.points.len()
-        ))
-    })?;
-    let rank_u32 = ps.rank as u32;
-    let payload_bytes: u32 = num_points
-        .checked_mul(4)
-        .and_then(|v| v.checked_mul(rank_u32))
-        .ok_or_else(|| {
-            FormatError::UnsupportedFeature(
-                "point selection payload too large for version-1 encode".into(),
-            )
-        })?;
-    let len = 8u32.checked_add(payload_bytes).ok_or_else(|| {
-        FormatError::UnsupportedFeature(
-            "point selection payload too large for version-1 encode".into(),
-        )
-    })?;
+    let wide = max > u64::from(u32::MAX);
+    let version = point_version_bound(low).max(if wide {
+        POINT_VERSION_2
+    } else {
+        POINT_VERSION_1
+    });
 
-    let mut buf = Vec::with_capacity(24 + payload_bytes as usize);
+    let mut buf = Vec::new();
     buf.extend_from_slice(&SEL_POINTS.to_le_bytes());
-    buf.extend_from_slice(&POINT_VERSION_1.to_le_bytes());
-    buf.extend_from_slice(&0u32.to_le_bytes()); // padding
-    buf.extend_from_slice(&len.to_le_bytes());
-    buf.extend_from_slice(&rank_u32.to_le_bytes());
-    buf.extend_from_slice(&num_points.to_le_bytes());
+    buf.extend_from_slice(&version.to_le_bytes());
+    let enc = if version == POINT_VERSION_1 {
+        // Version 1 is chosen only when every count and coordinate fits.
+        let len = 8 + 4 * ps.rank * ps.points.len();
+        buf.extend_from_slice(&0u32.to_le_bytes());
+        buf.extend_from_slice(&(len as u32).to_le_bytes());
+        4
+    } else {
+        let enc = enc_size_for(max);
+        buf.push(enc as u8);
+        enc
+    };
+    buf.extend_from_slice(&(ps.rank as u32).to_le_bytes());
+    push_field(&mut buf, ps.points.len() as u64, enc);
     for p in &ps.points {
         for &c in p {
-            buf.extend_from_slice(&to_u32(c)?.to_le_bytes());
+            buf.extend_from_slice(&c.to_le_bytes()[..enc]);
         }
     }
     Ok(buf)
 }
 
 /// Normalize either wire form of a hyperslab selection into an explicit
-/// block list — the form [`encode_hyperslab`] writes regardless of which
-/// form `form` holds (see [`Selection::encode`]'s doc comment for why).
+/// block list.
 fn hyperslab_to_block_list(rank: usize, form: &Hyperslab) -> FormatResult<Vec<HyperslabBlock>> {
     match form {
         Hyperslab::Blocks(blocks) => {
@@ -941,41 +995,13 @@ fn hyperslab_to_block_list(rank: usize, form: &Hyperslab) -> FormatResult<Vec<Hy
             Ok(blocks.clone())
         }
         Hyperslab::Regular(r) => {
-            if r.start.len() != rank
-                || r.stride.len() != rank
-                || r.count.len() != rank
-                || r.block.len() != rank
-            {
-                return Err(FormatError::InvalidData(format!(
-                    "regular hyperslab field length does not match rank {rank}"
-                )));
-            }
-            regular_hyperslab_to_boxes(r)?
-                .into_iter()
-                .map(|(start, count)| {
-                    let end = start
-                        .iter()
-                        .zip(&count)
-                        .map(|(&s, &c)| {
-                            s.checked_add(c - 1).ok_or_else(|| {
-                                FormatError::InvalidData(
-                                    "hyperslab box coordinate overflows".into(),
-                                )
-                            })
-                        })
-                        .collect::<FormatResult<Vec<u64>>>()?;
-                    Ok(HyperslabBlock { start, end })
-                })
-                .collect()
+            check_regular_rank(rank, r)?;
+            regular_blocks(r)
         }
     }
 }
 
-/// The version-2 REGULAR wire form: `(start, stride, count, block)` per
-/// dimension at 8 bytes each, which is the only encoding that can carry
-/// `H5S_UNLIMITED` at the default low format-version bound
-/// (`H5S__hyper_serialize`'s `version == 2` arm).
-fn encode_regular_hyperslab_v2(rank: usize, r: &RegularHyperslab) -> FormatResult<Vec<u8>> {
+fn check_regular_rank(rank: usize, r: &RegularHyperslab) -> FormatResult<()> {
     if r.start.len() != rank
         || r.stride.len() != rank
         || r.count.len() != rank
@@ -985,83 +1011,138 @@ fn encode_regular_hyperslab_v2(rank: usize, r: &RegularHyperslab) -> FormatResul
             "regular hyperslab field length does not match rank {rank}"
         )));
     }
-    let mut buf = Vec::with_capacity(17 + rank * 32);
+    Ok(())
+}
+
+/// The blocks of a bounded regular hyperslab, in row-major order.
+fn regular_blocks(r: &RegularHyperslab) -> FormatResult<Vec<HyperslabBlock>> {
+    regular_hyperslab_to_boxes(r)?
+        .into_iter()
+        .map(|(start, count)| {
+            let end = start
+                .iter()
+                .zip(&count)
+                .map(|(&s, &c)| {
+                    s.checked_add(c - 1).ok_or_else(|| {
+                        FormatError::InvalidData("hyperslab box coordinate overflows".into())
+                    })
+                })
+                .collect::<FormatResult<Vec<u64>>>()?;
+            Ok(HyperslabBlock { start, end })
+        })
+        .collect()
+}
+
+/// The version-1 block-list wire form, 4-byte fields; chosen only when the
+/// block count and every coordinate fit them.
+fn encode_blocks_v1(rank: usize, blocks: &[HyperslabBlock]) -> Vec<u8> {
+    let len = 8 + 8 * rank * blocks.len();
+    let mut buf = Vec::with_capacity(16 + len);
     buf.extend_from_slice(&SEL_HYPERSLABS.to_le_bytes());
-    buf.extend_from_slice(&HYPER_VERSION_2.to_le_bytes());
-    buf.push(HYPER_REGULAR_FLAG);
-    // The length field version 2 keeps where version 3 keeps its encoded-size
-    // tag: the rank field plus the four 8-byte fields per dimension, exactly
-    // what `H5S__hyper_serialize` accumulates into `len`. `rank <= MAX_RANK`,
-    // so this cannot overflow.
-    let len = 4u32 + 32 * rank as u32;
-    buf.extend_from_slice(&len.to_le_bytes());
+    buf.extend_from_slice(&HYPER_VERSION_1.to_le_bytes());
+    buf.extend_from_slice(&0u32.to_le_bytes());
+    buf.extend_from_slice(&(len as u32).to_le_bytes());
     buf.extend_from_slice(&(rank as u32).to_le_bytes());
-    for d in 0..rank {
-        buf.extend_from_slice(&r.start[d].to_le_bytes());
-        buf.extend_from_slice(&r.stride[d].to_le_bytes());
-        buf.extend_from_slice(&r.count[d].to_le_bytes());
-        buf.extend_from_slice(&r.block[d].to_le_bytes());
+    buf.extend_from_slice(&(blocks.len() as u32).to_le_bytes());
+    for b in blocks {
+        for &c in b.start.iter().chain(&b.end) {
+            buf.extend_from_slice(&(c as u32).to_le_bytes());
+        }
+    }
+    buf
+}
+
+fn encode_hyperslab_blocks(
+    rank: usize,
+    blocks: &[HyperslabBlock],
+    low: LibverBound,
+) -> FormatResult<Vec<u8>> {
+    check_rank(rank, "hyperslab")?;
+    let blocks = hyperslab_to_block_list(rank, &Hyperslab::Blocks(blocks.to_vec()))?;
+    let max_end = blocks
+        .iter()
+        .flat_map(|b| b.end.iter().copied())
+        .max()
+        .unwrap_or(0);
+    let count = blocks.len() as u64;
+    let wide = count > u64::from(u32::MAX) || max_end > u64::from(u32::MAX);
+    if low < LibverBound::V112 && !wide {
+        return Ok(encode_blocks_v1(rank, &blocks));
+    }
+    let enc = enc_size_for(count.max(max_end));
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&SEL_HYPERSLABS.to_le_bytes());
+    buf.extend_from_slice(&HYPER_VERSION_3.to_le_bytes());
+    buf.push(0);
+    buf.push(enc as u8);
+    buf.extend_from_slice(&(rank as u32).to_le_bytes());
+    buf.extend_from_slice(&count.to_le_bytes()[..enc]);
+    for b in &blocks {
+        for &c in b.start.iter().chain(&b.end) {
+            buf.extend_from_slice(&c.to_le_bytes()[..enc]);
+        }
     }
     Ok(buf)
 }
 
-fn encode_hyperslab(rank: usize, form: &Hyperslab) -> FormatResult<Vec<u8>> {
-    if rank == 0 || rank > MAX_RANK {
-        return Err(FormatError::InvalidData(format!(
-            "invalid hyperslab selection rank {rank}"
-        )));
+fn encode_regular_hyperslab(
+    rank: usize,
+    r: &RegularHyperslab,
+    low: LibverBound,
+) -> FormatResult<Vec<u8>> {
+    check_rank(rank, "hyperslab")?;
+    check_regular_rank(rank, r)?;
+    if r.count.contains(&0) || r.block.contains(&0) {
+        return Ok(encode_all_none(SEL_NONE));
     }
-    // `H5S__hyper_get_version_enc_size` takes `MAX(H5S_HYPER_VERSION_2, ...)`
-    // the moment the selection has an unlimited dimension, whatever the low
-    // format-version bound: version 1 is a block list, and a list of blocks
-    // cannot spell an unbounded one. Version 2 fixes the encoded width at 8
-    // bytes, so `H5S_UNLIMITED` goes out as the all-ones field `read_dim`
-    // reads back.
-    if let Hyperslab::Regular(r) = form {
-        if r.unlim_dim().is_some() {
-            return encode_regular_hyperslab_v2(rank, r);
-        }
+    let r = r.stored();
+    let unlimited = r.unlim_dim().is_some();
+    let (mut count_wide, mut bound_wide, mut block_count) = (false, false, 0u64);
+    if !unlimited {
+        block_count = r.count.iter().fold(1u64, |n, &c| n.saturating_mul(c));
+        count_wide = block_count > u64::from(u32::MAX);
+        bound_wide = (0..rank).any(|d| {
+            let end = r.start[d]
+                .wrapping_add((r.count[d] - 1).wrapping_mul(r.stride[d]))
+                .wrapping_add(r.block[d] - 1);
+            end > u64::from(u32::MAX)
+        });
     }
-    let blocks = hyperslab_to_block_list(rank, form)?;
-    let num_blocks: u32 = blocks.len().try_into().map_err(|_| {
-        FormatError::UnsupportedFeature(format!(
-            "hyperslab selection has {} blocks, too many for version-1 encode (u32 count)",
-            blocks.len()
-        ))
-    })?;
-    let rank_u32 = rank as u32;
+    let version = if low >= LibverBound::V112 || unlimited {
+        HYPER_VERSION_2.max(hyper_version_bound(low))
+    } else if count_wide || bound_wide {
+        HYPER_VERSION_2
+    } else if block_count >= 4 {
+        hyper_version_bound(low)
+    } else {
+        HYPER_VERSION_1
+    };
 
-    let mut coords: Vec<u32> = Vec::with_capacity(blocks.len() * rank * 2);
-    for b in &blocks {
-        for &s in &b.start {
-            coords.push(to_u32(s)?);
-        }
-        for &e in &b.end {
-            coords.push(to_u32(e)?);
-        }
-    }
-
-    let block_payload = 8u32
-        .checked_mul(rank_u32)
-        .and_then(|v| v.checked_mul(num_blocks))
-        .ok_or_else(|| {
-            FormatError::UnsupportedFeature(
-                "hyperslab selection too large for version-1 encode".into(),
-            )
-        })?;
-    let len = 8u32.checked_add(block_payload).ok_or_else(|| {
-        FormatError::UnsupportedFeature("hyperslab selection too large for version-1 encode".into())
-    })?;
-
-    let mut buf = Vec::with_capacity(24 + coords.len() * 4);
+    let mut buf = Vec::new();
     buf.extend_from_slice(&SEL_HYPERSLABS.to_le_bytes());
-    buf.extend_from_slice(&HYPER_VERSION_1.to_le_bytes());
-    buf.extend_from_slice(&0u32.to_le_bytes()); // padding
-    buf.extend_from_slice(&len.to_le_bytes());
-    buf.extend_from_slice(&rank_u32.to_le_bytes());
-    buf.extend_from_slice(&num_blocks.to_le_bytes());
-    for v in coords {
-        buf.extend_from_slice(&v.to_le_bytes());
+    buf.extend_from_slice(&version.to_le_bytes());
+    let enc = match version {
+        HYPER_VERSION_1 => return Ok(encode_blocks_v1(rank, &regular_blocks(&r)?)),
+        HYPER_VERSION_2 => {
+            buf.push(HYPER_REGULAR_FLAG);
+            buf.extend_from_slice(&(4 + 32 * rank as u32).to_le_bytes());
+            8
+        }
+        _ => {
+            let counts = r.count.iter().chain(&r.block).filter(|&&v| v != UNLIMITED);
+            let max1 = counts.copied().max().unwrap_or(0);
+            let max2 = r.start.iter().chain(&r.stride).copied().max().unwrap_or(0);
+            let enc = enc_size_for(max1.saturating_add(1)).max(enc_size_for(max2));
+            buf.push(HYPER_REGULAR_FLAG);
+            buf.push(enc as u8);
+            enc
+        }
+    };
+    buf.extend_from_slice(&(rank as u32).to_le_bytes());
+    for d in 0..rank {
+        for v in [r.start[d], r.stride[d], r.count[d], r.block[d]] {
+            push_field(&mut buf, v, enc);
+        }
     }
     Ok(buf)
 }
@@ -1427,6 +1508,13 @@ fn read_dim(buf: &[u8], n: usize) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn unhex(s: &str) -> Vec<u8> {
+        (0..s.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap())
+            .collect()
+    }
 
     /// Strip an `H5Sencode2` envelope (`tests/fixtures/gen_selection_images.c`
     /// captures the whole blob) down to the selection-only bytes this
@@ -2492,14 +2580,18 @@ mod tests {
         assert!(matches!(err, FormatError::InvalidData(_)));
     }
 
+    /// A coordinate past 32 bits takes point version 2 at 8 bytes, as
+    /// `H5Sencode2` writes it under libhdf5 1.14.6 and 2.0.
     #[test]
-    fn encode_points_rejects_coordinate_over_u32() {
+    fn encode_points_widens_a_coordinate_over_u32() {
         let sel = Selection::Points(PointSelection {
             rank: 1,
-            points: vec![vec![1u64 << 40]],
+            points: vec![vec![1u64 << 33]],
         });
-        let err = sel.encode().unwrap_err();
-        assert!(matches!(err, FormatError::UnsupportedFeature(_)));
+        assert_eq!(
+            sel.encode().unwrap(),
+            unhex("0100000002000000080100000001000000000000000000000002000000")
+        );
     }
 
     #[test]
@@ -2540,17 +2632,25 @@ mod tests {
         assert!(matches!(err, FormatError::InvalidData(_)));
     }
 
+    /// Blocks reaching past 32 bits take hyperslab version 3 at 8 bytes, as
+    /// `H5Sencode2` writes three such blocks under libhdf5 1.14.6 and 2.0.
     #[test]
-    fn encode_hyperslab_rejects_block_coordinate_over_u32() {
+    fn encode_hyperslab_widens_a_block_over_u32() {
+        let block = |c: u64| HyperslabBlock {
+            start: vec![c],
+            end: vec![c],
+        };
         let sel = Selection::Hyperslab {
             rank: 1,
-            form: Hyperslab::Blocks(vec![HyperslabBlock {
-                start: vec![0],
-                end: vec![1u64 << 40],
-            }]),
+            form: Hyperslab::Blocks(vec![block(0), block(2), block(1 << 40)]),
         };
-        let err = sel.encode().unwrap_err();
-        assert!(matches!(err, FormatError::UnsupportedFeature(_)));
+        assert_eq!(
+            sel.encode().unwrap(),
+            unhex(
+                "0200000003000000000801000000030000000000000000000000000000000000000000000000\
+                 0200000000000000020000000000000000000000000100000000000000010000"
+            )
+        );
     }
 
     /// The libhdf5 image of an unlimited hyperslab, byte for byte.

@@ -390,7 +390,7 @@ fn revised_reference_writes_refuse_what_h5r_refuses() {
     assert!(refs
         .write_std_region_references(&[("/g", whole.clone())])
         .is_err());
-    // A selection its target's extent does not admit.
+    // A selection past its target's extent is stored, as H5Rcreate stores it.
     let past_end = Selection::Hyperslab {
         rank: 1,
         form: Hyperslab::Regular(RegularHyperslab {
@@ -400,9 +400,13 @@ fn revised_reference_writes_refuse_what_h5r_refuses() {
             block: vec![1],
         }),
     };
-    assert!(refs
+    file.new_dataset::<u64>()
+        .std_region_references()
+        .shape([1])
+        .create("stored")
+        .unwrap()
         .write_std_region_references(&[("/m", past_end)])
-        .is_err());
+        .unwrap();
     // An attribute that does not exist, and an object that does not exist.
     assert!(refs
         .write_attribute_references(&[("/m", "missing")])
@@ -422,6 +426,8 @@ fn revised_reference_writes_refuse_what_h5r_refuses() {
         Reference::Null,
         "the second element was never written"
     );
+    let stored = file.dataset("stored").unwrap().read_references().unwrap();
+    assert_eq!(stored[0].bounds(), Some((vec![2], vec![5])));
     drop(file);
     cleanup(&path);
 }

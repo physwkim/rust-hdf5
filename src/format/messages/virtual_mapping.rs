@@ -43,7 +43,7 @@
 
 use crate::format::checksum::checksum_metadata;
 use crate::format::selection::Selection;
-use crate::format::{FormatContext, FormatError, FormatResult};
+use crate::format::{FormatContext, FormatError, FormatResult, LibverBound};
 
 const ENC_VERS_0: u8 = 0;
 const ENC_VERS_1: u8 = 1;
@@ -168,6 +168,13 @@ impl VirtualMappingList {
     /// would read back truncated — and everything after it in the block would
     /// decode as some other field.
     pub fn encode(&self, ctx: &FormatContext) -> FormatResult<Vec<u8>> {
+        self.encode_at(ctx, LibverBound::Earliest)
+    }
+
+    /// [`encode`](Self::encode) in a file whose low format-version bound is
+    /// `low`, which `H5D__virtual_store_layout` serializes the selections
+    /// under (H5Dvirtual.c:463 at eeba6ab8).
+    pub fn encode_at(&self, ctx: &FormatContext, low: LibverBound) -> FormatResult<Vec<u8>> {
         let ss = ctx.sizeof_size as usize;
         let mut buf = Vec::new();
         buf.push(ENC_VERS_0);
@@ -175,8 +182,8 @@ impl VirtualMappingList {
         for m in &self.mappings {
             push_cstr(&mut buf, &m.source_file_name, "source file")?;
             push_cstr(&mut buf, &m.source_dset_name, "source dataset")?;
-            buf.extend_from_slice(&m.source_selection.encode()?);
-            buf.extend_from_slice(&m.virtual_selection.encode()?);
+            buf.extend_from_slice(&m.source_selection.encode_at(low)?);
+            buf.extend_from_slice(&m.virtual_selection.encode_at(low)?);
         }
         let cksum = checksum_metadata(&buf);
         buf.extend_from_slice(&cksum.to_le_bytes());

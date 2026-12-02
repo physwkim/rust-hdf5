@@ -4262,10 +4262,11 @@ fn region_references_written_by_rust_dereference_in_h5py() {
     std::fs::remove_file(&path).ok();
 }
 
-/// A region reference names a dataset and a selection that dataset's extent
-/// admits; both rules are enforced at the call, not at finalize.
+/// A region reference names a dataset, refused at the call otherwise; a
+/// selection past that dataset's extent or of another rank is stored, as
+/// `H5Rcreate` stores it.
 #[test]
-fn a_region_reference_outside_the_target_is_refused() {
+fn a_region_reference_names_a_dataset_whatever_its_selection() {
     let path = tmp("ref_region_invalid");
     let file = H5File::create(&path).unwrap();
     file.new_dataset::<i32>()
@@ -4288,17 +4289,26 @@ fn a_region_reference_outside_the_target_is_refused() {
         .expect_err("a group is not a region target")
         .to_string();
     assert!(err.contains("/grp"), "got: {err}");
-    let err = refs
-        .write_region_references(&[("/target", block(vec![4], vec![9]))])
-        .expect_err("the selection runs past the extent")
-        .to_string();
-    assert!(err.contains("extent"), "got: {err}");
-    let err = refs
-        .write_region_references(&[("/target", block(vec![0, 0], vec![1, 1]))])
-        .expect_err("the selection has the wrong rank")
-        .to_string();
-    assert!(err.contains("rank"), "got: {err}");
+    let past = block(vec![4], vec![9]);
+    refs.write_region_references(&[("/target", past.clone())])
+        .unwrap();
+    let rank2 = block(vec![0, 0], vec![1, 1]);
+    let refs2 = file
+        .new_dataset::<u64>()
+        .region_references()
+        .shape([1])
+        .create("refs2")
+        .unwrap();
+    refs2
+        .write_region_references(&[("/target", rank2.clone())])
+        .unwrap();
     file.close().unwrap();
+    let file = H5File::open(&path).unwrap();
+    for (name, sel) in [("refs", past), ("refs2", rank2)] {
+        let read = file.dataset(name).unwrap().read_references().unwrap();
+        assert_eq!(read[0].selection(), Some(&sel), "{name}");
+    }
+    drop(file);
     std::fs::remove_file(&path).ok();
 }
 
