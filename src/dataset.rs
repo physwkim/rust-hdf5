@@ -985,25 +985,12 @@ impl<T: H5Type> DatasetBuilder<T> {
             }
         }
 
-        if self.is_null {
-            // A NULL dataspace holds no elements at all: no chunk grid to
-            // scatter into (H5Dchunk.c:897-898 at eeba6ab8), and no fill value
-            // to apply to unwritten elements (there are none).
-            if self.chunk_dims.is_some() {
-                return Err(Hdf5Error::InvalidState(
-                    "a NULL dataspace dataset cannot be chunked".into(),
-                ));
-            }
-            if fill_value.is_some() {
-                return Err(Hdf5Error::InvalidState(
-                    "a NULL dataspace dataset cannot have a fill value".into(),
-                ));
-            }
-            if self.fill_time.is_some() {
-                return Err(Hdf5Error::InvalidState(
-                    "a NULL dataspace dataset cannot have a fill time".into(),
-                ));
-            }
+        // A NULL dataspace holds no elements at all, so no chunk grid to
+        // scatter into (H5Dchunk.c:897-898 at eeba6ab8).
+        if self.is_null && self.chunk_dims.is_some() {
+            return Err(Hdf5Error::InvalidState(
+                "a NULL dataspace dataset cannot be chunked".into(),
+            ));
         }
 
         let shape = match self.shape {
@@ -9445,11 +9432,10 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
-    /// `.null()` combined with `.chunk()` or a fill value is rejected at
-    /// `create()` rather than silently dropping the conflicting option —
-    /// a NULL dataspace can never be chunked or filtered upstream.
+    /// `.null()` combined with `.chunk()` is rejected at `create()` rather
+    /// than silently dropping the conflicting option.
     #[test]
-    fn null_dataspace_rejects_chunking_and_fill_value() {
+    fn null_dataspace_rejects_chunking() {
         let path = temp_path("null_chunk_rejected");
         let file = H5File::create(&path).unwrap();
         assert!(file
@@ -9457,12 +9443,6 @@ mod tests {
             .null()
             .chunk(&[4])
             .create("a")
-            .is_err());
-        assert!(file
-            .new_dataset::<i32>()
-            .null()
-            .fill_value(7i32)
-            .create("b")
             .is_err());
         file.close().unwrap();
         std::fs::remove_file(&path).ok();
