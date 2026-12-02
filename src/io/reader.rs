@@ -591,7 +591,7 @@ struct Catalog {
     link_info_errors: std::collections::BTreeMap<String, &'static str>,
     /// Each group's links by full path, keyed like `unread`, in the order
     /// the group lists them ([`listing_order`]).
-    members: std::collections::HashMap<String, Vec<String>>,
+    members: std::collections::HashMap<String, Vec<Listed>>,
 }
 
 /// Which of a group's links the walk did not read a lookup still needs, and
@@ -1022,8 +1022,17 @@ impl<'a> CatalogWalk<'a> {
     fn list(&mut self, prefix: &str, info: &LinkInfoMessage, links: &[LinkMessage]) {
         let mut listed: Vec<&LinkMessage> = links.iter().collect();
         listing_order(&mut listed, info);
-        let paths = listed.iter().map(|l| join_path(prefix, &l.name)).collect();
-        self.catalog.members.insert(prefix.to_string(), paths);
+        let listed = listed
+            .iter()
+            .map(|l| Listed {
+                path: join_path(prefix, &l.name),
+                object: match l.target {
+                    LinkTarget::Hard { address } => Some(address),
+                    _ => None,
+                },
+            })
+            .collect();
+        self.catalog.members.insert(prefix.to_string(), listed);
     }
 
     /// Enumerate a group that stores its children in a symbol-table B-tree
@@ -1166,7 +1175,10 @@ impl<'a> CatalogWalk<'a> {
                     .members
                     .entry(stab.prefix.to_string())
                     .or_default()
-                    .push(full_name.clone());
+                    .push(Listed {
+                        path: full_name.clone(),
+                        object: value.is_none().then_some(entry.obj_header_addr),
+                    });
             }
             match value {
                 Some(Ok(target)) => {
@@ -1275,6 +1287,17 @@ impl<'a> CatalogWalk<'a> {
                 .insert(full_name.to_string(), first.clone());
         }
     }
+}
+
+/// [`Hdf5Reader::group_listings`].
+pub(crate) type GroupListings =
+    std::collections::HashMap<u64, Vec<(String, MemberKind, Option<u64>)>>;
+
+/// One link of a group's listing: its full path (no leading `/`) and, for a
+/// hard link, the object header address it names.
+struct Listed {
+    path: String,
+    object: Option<u64>,
 }
 
 /// Put a group's links in the order `H5Literate` lists them by the index
@@ -2305,7 +2328,7 @@ pub struct Hdf5Reader {
     link_info_errors: std::collections::BTreeMap<String, &'static str>,
     /// Each group's links by full path, keyed like `unread`, in the order
     /// the group lists them: what every listing is read from.
-    members: std::collections::HashMap<String, Vec<String>>,
+    members: std::collections::HashMap<String, Vec<Listed>>,
     /// The path this file was opened with. An external link resolves its
     /// target relative to the directory holding it (libhdf5 keeps the same
     /// thing as `H5F_EXTPATH`), so the reader has to remember where it came
@@ -5392,54 +5415,84 @@ impl Hdf5Reader {
             .collect()
     }
 
-    /// The path of every link to a dataset, readable or not, in
-    /// [`Self::visit_below`] order.
-    pub fn dataset_names(&self) -> Vec<&str> {
+    /// Every dataset, readable or not, in [`Self::visit`] order.
+    pub fn dataset_names(&self) -> Vec<String> {
         self.visit_kind(MemberKind::Dataset)
     }
 
-    /// Every link path below each group of `groups` (no leading `/`) in
-    /// turn, depth first in each group's listing order, as `H5Ovisit` with
-    /// `H5_INDEX_CRT_ORDER` walks: a group that does not track creation order
-    /// is visited by name (H5Gint.c:1104-1117 at eeba6ab8). A group is
-    /// entered at the path the catalog walk took into it.
-    fn visit_below(&self, groups: &[&str]) -> Vec<&str> {
+    /// Every object below the root once, at the first path that reaches it
+    /// depth first in each group's listing order, as `H5Ovisit` with
+    /// `H5_INDEX_CRT_ORDER` visits them (H5Gint.c:1057 at eeba6ab8): a
+    /// group that does not track creation order is visited by name
+    /// (H5Gint.c:1104-1117 at eeba6ab8), and a group linked twice is
+    /// entered once. Each path comes with the one the catalog stores the
+    /// object under.
+    fn visit(&self) -> Vec<(String, &str)> {
+        let root = self
+            .object_paths
+            .iter()
+            .find_map(|(addr, path)| (path == "/").then_some(*addr));
+        let mut seen: std::collections::HashSet<u64> = root.into_iter().collect();
         let mut out = Vec::new();
-        for group in groups {
-            let mut stack = vec![self.members(group).iter()];
-            while let Some(mut links) = stack.pop() {
-                let Some(path) = links.next() else {
-                    continue;
-                };
-                stack.push(links);
-                out.push(path.as_str());
-                if let Some(below) = self.members.get(path) {
-                    stack.push(below.iter());
+        let mut stack = vec![(String::new(), 0, self.members("").iter())];
+        while let Some((shown, stored, mut links)) = stack.pop() {
+            let Some(link) = links.next() else {
+                continue;
+            };
+            let path = join_path(&shown, link.path[stored..].trim_start_matches('/'));
+            stack.push((shown, stored, links));
+            let Some(addr) = link.object else {
+                continue;
+            };
+            if !seen.insert(addr) {
+                continue;
+            }
+            if self.member_kind(&link.path) == MemberKind::Group {
+                if let Some(first) = self.object_paths.get(&addr) {
+                    let first = first.trim_start_matches('/');
+                    stack.push((path.clone(), first.len(), self.members(first).iter()));
                 }
             }
+            out.push((path, link.path.as_str()));
         }
         out
     }
 
-    fn visit_kind(&self, kind: MemberKind) -> Vec<&str> {
-        self.kind_below(&[""], kind)
+    fn visit_kind(&self, kind: MemberKind) -> Vec<String> {
+        self.visit()
+            .into_iter()
+            .filter_map(|(path, stored)| (self.member_kind(stored) == kind).then_some(path))
+            .collect()
     }
 
-    /// The paths of `kind` that [`Self::visit_below`] meets.
-    pub(crate) fn kind_below(&self, groups: &[&str], kind: MemberKind) -> Vec<&str> {
-        let mut paths = self.visit_below(groups);
-        paths.retain(|p| self.member_kind(p) == kind);
-        paths
+    /// Each group's listing by its header's address: every link's leaf
+    /// name, kind and, for a hard link, the header it names.
+    pub(crate) fn group_listings(&self) -> GroupListings {
+        self.object_paths
+            .iter()
+            .filter_map(|(&addr, path)| {
+                let group = path.trim_start_matches('/');
+                let links = self.members.get(group)?;
+                let listing = links
+                    .iter()
+                    .map(|l| {
+                        let leaf = l.path[group.len()..].trim_start_matches('/');
+                        (leaf.to_string(), self.member_kind(&l.path), l.object)
+                    })
+                    .collect();
+                Some((addr, listing))
+            })
+            .collect()
     }
 
-    /// Every group path, aliases included, in [`Self::visit_below`] order.
-    pub(crate) fn visit_groups(&self) -> Vec<&str> {
+    /// Every group below the root, in [`Self::visit`] order.
+    pub(crate) fn visit_groups(&self) -> Vec<String> {
         self.visit_kind(MemberKind::Group)
     }
 
     /// The links of the group at `group_path` (no leading `/`, after
     /// traversal), in the order it lists them.
-    fn members(&self, group_path: &str) -> &[String] {
+    fn members(&self, group_path: &str) -> &[Listed] {
         self.members.get(group_path).map_or(&[], Vec::as_slice)
     }
 
@@ -5463,9 +5516,9 @@ impl Hdf5Reader {
         let group_path = group_path.trim_matches('/');
         self.members(group_path)
             .iter()
-            .map(|path| {
-                let leaf = path[group_path.len()..].trim_start_matches('/');
-                (leaf.to_string(), self.member_kind(path))
+            .map(|link| {
+                let leaf = link.path[group_path.len()..].trim_start_matches('/');
+                (leaf.to_string(), self.member_kind(&link.path))
             })
             .collect()
     }
@@ -5494,7 +5547,7 @@ impl Hdf5Reader {
     /// A committed datatype is in neither [`dataset_names`](Self::dataset_names)
     /// nor the group listing — it is a third kind of object, and this is its
     /// listing.
-    pub fn named_datatype_names(&self) -> Vec<&str> {
+    pub fn named_datatype_names(&self) -> Vec<String> {
         self.visit_kind(MemberKind::Datatype)
     }
 

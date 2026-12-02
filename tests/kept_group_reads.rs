@@ -104,7 +104,7 @@ fn a_write_session_lists_what_a_kept_group_holds() {
         sorted(rw.named_datatype_names().unwrap()),
         sorted(ro.named_datatype_names().unwrap())
     );
-    assert_eq!(rw.named_datatype_names().unwrap(), ["in_kept2/t"]);
+    assert_eq!(rw.named_datatype_names().unwrap(), ["in_kept/t"]);
     rw.close().unwrap();
 }
 

@@ -3120,15 +3120,43 @@ struct Member {
     /// The bytes a reopen read a preserved link from.
     preserved: Option<Vec<u8>>,
     kind: MemberKind,
+    /// The object a hard link names; `None` for any other link.
+    object: Option<ObjectKey>,
 }
 
 impl Member {
-    fn new(seq: u64, link: LinkMessage, kind: MemberKind) -> Self {
+    /// A hard link to the object in registry `slot`.
+    fn new(seq: u64, link: LinkMessage, kind: MemberKind, slot: ObjectKey) -> Self {
+        let object = match link.target {
+            LinkTarget::Hard { address } => ObjectKey::of(address, slot),
+            _ => slot,
+        };
         Member {
             seq,
             link,
             preserved: None,
             kind,
+            object: Some(object),
+        }
+    }
+}
+
+/// One object, however many links name it: its header's address once it
+/// has one, else (made this session and not yet written) its registry slot.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum ObjectKey {
+    At(u64),
+    Dataset(usize),
+    Group(usize),
+    Datatype(usize),
+}
+
+impl ObjectKey {
+    fn of(addr: u64, slot: ObjectKey) -> Self {
+        if addr == 0 || addr == UNDEF_ADDR {
+            slot
+        } else {
+            ObjectKey::At(addr)
         }
     }
 }
@@ -8260,31 +8288,81 @@ impl Hdf5Writer {
         self.visit_kind(MemberKind::Dataset)
     }
 
-    /// Every link path the close will write, depth first in each group's
-    /// listing order ([`Self::members_at`]), as `H5Ovisit` with
-    /// `H5_INDEX_CRT_ORDER` walks. A group is entered at the path it was
-    /// made at, not through a hard link to it.
+    /// Every object below the root the close will write once, at the first
+    /// path that reaches it depth first in each group's listing order
+    /// ([`Self::members_at`]), as `H5Ovisit` with `H5_INDEX_CRT_ORDER`
+    /// visits them (H5Gint.c:1057 at eeba6ab8): a group linked twice is
+    /// entered once, and a group the reopen kept by its bytes is listed as
+    /// a read-only open lists it.
     fn visit(&self) -> Vec<(String, MemberKind)> {
+        let groups: std::collections::HashMap<ObjectKey, String> = self
+            .group_refs()
+            .into_iter()
+            .enumerate()
+            .filter_map(|(gi, grp)| {
+                let g = grp.lock();
+                let key = ObjectKey::of(g.obj_header_addr, ObjectKey::Group(gi));
+                (!g.deleted).then(|| (key, g.name.clone()))
+            })
+            .collect();
+        let mut kept = self.kept_listings();
+        let session = |name: &str| -> Vec<(String, MemberKind, Option<ObjectKey>)> {
+            self.members_at(name)
+                .into_iter()
+                .map(|m| (m.link.name, m.kind, m.object))
+                .collect()
+        };
+        let mut seen: std::collections::HashSet<ObjectKey> = self
+            .root_group_addr
+            .map(ObjectKey::At)
+            .into_iter()
+            .collect();
         let mut out = Vec::new();
-        let mut stack = vec![(String::new(), self.members_at("").into_iter())];
+        let mut stack = vec![(String::new(), session("").into_iter())];
         while let Some((prefix, mut members)) = stack.pop() {
-            let Some(m) = members.next() else {
+            let Some((name, kind, object)) = members.next() else {
                 continue;
             };
             let path = if prefix.is_empty() {
-                m.link.name
+                name
             } else {
-                format!("{prefix}/{}", m.link.name)
+                format!("{prefix}/{name}")
             };
             stack.push((prefix, members));
-            let below = (m.kind == MemberKind::Group && self.live_group_named(&path).is_some())
-                .then(|| self.members_at(&path).into_iter());
-            out.push((path.clone(), m.kind));
+            let Some(object) = object.filter(|&object| seen.insert(object)) else {
+                continue;
+            };
+            let below = match (kind, object) {
+                (MemberKind::Group, _) if groups.contains_key(&object) => {
+                    Some(session(&groups[&object]))
+                }
+                (MemberKind::Group, ObjectKey::At(addr)) => kept.remove(&addr).map(|links| {
+                    links
+                        .into_iter()
+                        .map(|(name, kind, at)| (name, kind, at.map(ObjectKey::At)))
+                        .collect()
+                }),
+                _ => None,
+            };
+            out.push((path.clone(), kind));
             if let Some(below) = below {
-                stack.push((path, below));
+                stack.push((path, below.into_iter()));
             }
         }
         out
+    }
+
+    /// [`Hdf5Reader::group_listings`] of the session's view with the groups
+    /// the reopen kept by their bytes; empty when it kept none or the view
+    /// does not read.
+    fn kept_listings(&self) -> crate::io::reader::GroupListings {
+        if self.kept_roots().is_empty() {
+            return Default::default();
+        }
+        self.read_kept("", |reader, _| {
+            Ok::<_, crate::io::IoError>(reader.group_listings())
+        })
+        .unwrap_or_default()
     }
 
     fn visit_kind(&self, kind: MemberKind) -> Vec<String> {
@@ -10037,12 +10115,13 @@ impl Hdf5Writer {
     /// reference, so every address named here belongs to a header
     /// `write_committed_datatype_headers` wrote.
     fn push_committed_datatypes(&self, links: &mut Vec<Member>, parent: Option<usize>) {
-        for cd in self.committed_datatypes_vec() {
+        for (i, cd) in self.committed_datatypes_vec().iter().enumerate() {
             for link in cd.links.iter().filter(|l| l.parent == parent) {
                 links.push(Member::new(
                     link.creation_seq,
                     LinkMessage::hard(&link.name, cd.addr()),
                     MemberKind::Datatype,
+                    ObjectKey::Datatype(i),
                 ));
             }
         }
@@ -11168,16 +11247,23 @@ impl Hdf5Writer {
             if !self.hard_link_emitted(&link) {
                 continue;
             }
-            let (addr, kind) = match link.target {
-                HardLinkTarget::Dataset(i) => {
-                    (self.ds(i).lock().obj_header_addr, MemberKind::Dataset)
-                }
-                HardLinkTarget::Group(i) => (self.grp(i).lock().obj_header_addr, MemberKind::Group),
+            let (addr, kind, object) = match link.target {
+                HardLinkTarget::Dataset(i) => (
+                    self.ds(i).lock().obj_header_addr,
+                    MemberKind::Dataset,
+                    ObjectKey::Dataset(i),
+                ),
+                HardLinkTarget::Group(i) => (
+                    self.grp(i).lock().obj_header_addr,
+                    MemberKind::Group,
+                    ObjectKey::Group(i),
+                ),
             };
             links.push(Member::new(
                 link.creation_seq,
                 LinkMessage::hard(&link.name, addr),
                 kind,
+                object,
             ));
         }
     }
@@ -11199,11 +11285,13 @@ impl Hdf5Writer {
             if !self.symbolic_link_emitted(&link) {
                 continue;
             }
-            links.push(Member::new(
-                link.creation_seq,
-                link.message(),
-                MemberKind::Other,
-            ));
+            links.push(Member {
+                seq: link.creation_seq,
+                link: link.message(),
+                preserved: None,
+                kind: MemberKind::Other,
+                object: None,
+            });
         }
     }
 
@@ -11421,27 +11509,6 @@ impl Hdf5Writer {
         }
     }
 
-    /// The objects of `kind` inside the groups the reopen kept by their
-    /// bytes, as a read-only open lists them: the kept links themselves the
-    /// session lists. Empty when the session's view cannot be read.
-    pub(crate) fn kept_listing(&self, kind: MemberKind) -> Vec<String> {
-        let roots = self.kept_roots();
-        if roots.is_empty() {
-            return Vec::new();
-        }
-        let groups: Vec<&str> = roots.iter().map(|(path, _)| path.as_str()).collect();
-        self.read_kept("", |reader, _| {
-            Ok::<_, crate::io::IoError>(
-                reader
-                    .kind_below(&groups, kind)
-                    .into_iter()
-                    .map(String::from)
-                    .collect::<Vec<_>>(),
-            )
-        })
-        .unwrap_or_default()
-    }
-
     /// Each link naming an object the reopen kept by its bytes, by full path,
     /// with the header address it names.
     fn kept_roots(&self) -> Vec<(String, u64)> {
@@ -11574,9 +11641,10 @@ impl Hdf5Writer {
                         m.creation_seq,
                         LinkMessage::hard(leaf_name, m.obj_header_addr),
                         MemberKind::Dataset,
+                        ObjectKey::Dataset(i),
                     ));
                 }
-                for grp in self.group_refs() {
+                for (gi, grp) in self.group_refs().into_iter().enumerate() {
                     let g = grp.lock();
                     if g.deleted || g.parent.is_some() {
                         continue;
@@ -11586,6 +11654,7 @@ impl Hdf5Writer {
                         g.creation_seq,
                         LinkMessage::hard(leaf_name, g.obj_header_addr),
                         MemberKind::Group,
+                        ObjectKey::Group(gi),
                     ));
                 }
                 self.push_hard_links(&mut links, None);
@@ -11612,6 +11681,7 @@ impl Hdf5Writer {
                         m.creation_seq,
                         LinkMessage::hard(leaf_name, m.obj_header_addr),
                         MemberKind::Dataset,
+                        ObjectKey::Dataset(ds_idx),
                     ));
                 }
                 for child_idx in child_groups {
@@ -11625,6 +11695,7 @@ impl Hdf5Writer {
                         g.creation_seq,
                         LinkMessage::hard(leaf_name, g.obj_header_addr),
                         MemberKind::Group,
+                        ObjectKey::Group(child_idx),
                     ));
                 }
                 self.push_hard_links(&mut links, Some(group_idx));
@@ -11648,6 +11719,10 @@ impl Hdf5Writer {
                     }
                     PreservedKind::NamedDatatype => MemberKind::Datatype,
                     PreservedKind::Unclassified => MemberKind::Other,
+                },
+                object: match l.link.target {
+                    LinkTarget::Hard { address } => Some(ObjectKey::At(address)),
+                    _ => None,
                 },
             });
         }
@@ -23002,8 +23077,8 @@ mod tests {
 
         let reader = Hdf5Reader::open(&path).unwrap();
         let names = reader.dataset_names();
-        assert!(names.contains(&"ints"));
-        assert!(names.contains(&"floats"));
+        assert!(names.contains(&"ints".to_string()));
+        assert!(names.contains(&"floats".to_string()));
         assert_eq!(reader.dataset_shape("ints").unwrap(), vec![3]);
         assert_eq!(reader.dataset_shape("floats").unwrap(), vec![2, 2]);
         assert_eq!(reader.read_dataset_raw("ints").unwrap(), i_data);
@@ -24493,9 +24568,21 @@ mod tests {
         // Read back
         let reader = Hdf5Reader::open(&path).unwrap();
         let names = reader.dataset_names();
-        assert!(names.contains(&"root_data"), "names: {:?}", names);
-        assert!(names.contains(&"group1/data"), "names: {:?}", names);
-        assert!(names.contains(&"group1/sub/values"), "names: {:?}", names);
+        assert!(
+            names.contains(&"root_data".to_string()),
+            "names: {:?}",
+            names
+        );
+        assert!(
+            names.contains(&"group1/data".to_string()),
+            "names: {:?}",
+            names
+        );
+        assert!(
+            names.contains(&"group1/sub/values".to_string()),
+            "names: {:?}",
+            names
+        );
 
         let raw = reader.read_dataset_raw("root_data").unwrap();
         let vals: Vec<f64> = raw

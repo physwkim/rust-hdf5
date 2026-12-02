@@ -1403,7 +1403,9 @@ impl H5File {
         }
     }
 
-    /// Return the names of all datasets in the root group.
+    /// The path of every dataset in the file, each once: the first path a
+    /// walk depth first in each group's listing order reaches it by, as
+    /// `H5Ovisit` lists objects. Another hard link to it is not listed.
     ///
     /// Works in both read and write mode: in write mode, returns the names of
     /// datasets created so far; in read mode, returns the names discovered
@@ -1418,19 +1420,13 @@ impl H5File {
         match &*inner {
             H5FileInner::Reader(reader) => {
                 reader.require_visit()?;
-                Ok(reader
-                    .dataset_names()
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect())
+                Ok(reader.dataset_names())
             }
             H5FileInner::Writer(writer) => {
                 writer.require_visit()?;
                 writer.record_listing(None);
                 writer.record_kept_listing(None);
-                let mut names = writer.dataset_names();
-                names.extend(writer.kept_listing(crate::io::writer::MemberKind::Dataset));
-                Ok(names)
+                Ok(writer.dataset_names())
             }
             H5FileInner::Closed => Ok(Vec::new()),
         }
@@ -1451,19 +1447,13 @@ impl H5File {
         match &*inner {
             H5FileInner::Reader(reader) => {
                 reader.require_visit()?;
-                Ok(reader
-                    .named_datatype_names()
-                    .iter()
-                    .map(|s| s.to_string())
-                    .collect())
+                Ok(reader.named_datatype_names())
             }
             H5FileInner::Writer(writer) => {
                 writer.require_visit()?;
                 writer.record_listing(None);
                 writer.record_kept_listing(None);
-                let mut names = writer.committed_datatype_names();
-                names.extend(writer.kept_listing(crate::io::writer::MemberKind::Datatype));
-                Ok(names)
+                Ok(writer.committed_datatype_names())
             }
             H5FileInner::Closed => Ok(Vec::new()),
         }

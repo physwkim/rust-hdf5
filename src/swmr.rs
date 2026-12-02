@@ -980,19 +980,15 @@ impl SwmrFileReader {
         self.reader.set_metadata_read_attempts(attempts);
     }
 
-    /// Return the names of all datasets.
+    /// The path of every dataset, each once, as
+    /// [`H5File::dataset_names`](crate::H5File::dataset_names) lists them.
     ///
     /// # Errors
     ///
     /// As [`H5File::dataset_names`](crate::H5File::dataset_names).
     pub fn dataset_names(&self) -> Result<Vec<String>> {
         self.reader.require_visit()?;
-        Ok(self
-            .reader
-            .dataset_names()
-            .iter()
-            .map(|s| s.to_string())
-            .collect())
+        Ok(self.reader.dataset_names())
     }
 
     /// Return the current shape of a dataset.
@@ -1109,19 +1105,16 @@ impl SwmrFileReader {
         Ok(self.reader.dataset_info(name)?.datatype.element_size() as usize)
     }
 
-    /// All group paths in the file.
+    /// The path of every group below the root, each once, as
+    /// [`H5File::dataset_names`](crate::H5File::dataset_names) lists
+    /// datasets.
     ///
     /// # Errors
     ///
     /// As [`H5File::dataset_names`](crate::H5File::dataset_names).
     pub fn group_paths(&self) -> Result<Vec<String>> {
         self.reader.require_visit()?;
-        Ok(self
-            .reader
-            .visit_groups()
-            .into_iter()
-            .map(String::from)
-            .collect())
+        Ok(self.reader.visit_groups())
     }
 
     /// Whether a group exists. A leading `/` is tolerated.

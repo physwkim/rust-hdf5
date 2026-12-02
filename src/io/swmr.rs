@@ -1107,7 +1107,7 @@ mod swmr_hardlink_tests {
             w.close().unwrap();
         }
         let r = Hdf5Reader::open(&path).unwrap();
-        let names: Vec<String> = r.dataset_names().iter().map(|s| s.to_string()).collect();
+        let names = r.dataset_names();
         assert!(
             names.iter().any(|n| n == "alias"),
             "hard link 'alias' missing from final file: {names:?}"
@@ -1286,7 +1286,7 @@ mod swmr_hardlink_tests {
             w.close().unwrap();
         }
         let r = Hdf5Reader::open(&path).unwrap();
-        let names: Vec<String> = r.dataset_names().iter().map(|s| s.to_string()).collect();
+        let names = r.dataset_names();
         assert!(
             names.iter().any(|n| n == "alias"),
             "hard link created after start_swmr missing from final file: {names:?}"
@@ -1348,7 +1348,7 @@ mod swmr_hardlink_tests {
 
         w.close().unwrap();
         let r = Hdf5Reader::open(&path).unwrap();
-        let names: Vec<String> = r.dataset_names().iter().map(|s| s.to_string()).collect();
+        let names = r.dataset_names();
         assert_eq!(names, vec!["frames".to_string()]);
         assert_eq!(r.read_dataset_raw("frames").unwrap(), vec![1u8, 2, 3, 4]);
     }
@@ -1392,7 +1392,7 @@ mod swmr_hardlink_tests {
             r.read_dataset_raw("frames").unwrap(),
             vec![1u8, 2, 3, 4, 5, 6, 7, 8]
         );
-        let names: Vec<String> = r.dataset_names().iter().map(|s| s.to_string()).collect();
+        let names = r.dataset_names();
         assert!(
             names.iter().any(|n| n == "alias"),
             "refreshed reader missing hard link: {names:?}"

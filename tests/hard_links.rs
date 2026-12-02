@@ -1031,9 +1031,10 @@ fn hard_link_tolerates_trailing_slash() {
     cleanup(&path);
 }
 
-/// What a write session lists is what the closed file holds: every hard link
-/// to an object and every empty group, while the file is being created and
-/// in a later append session.
+/// What a write session lists is what the closed file holds: a group lists
+/// every hard link to an object and every empty group, and the file lists
+/// each dataset once, as `H5Ovisit` does, while the file is being created
+/// and in a later append session.
 #[test]
 fn a_write_session_lists_what_the_closed_file_holds() {
     type Listing = (Vec<String>, Vec<String>, Vec<String>);
@@ -1080,17 +1081,17 @@ fn a_write_session_lists_what_the_closed_file_holds() {
     root.link("g2", "/g").unwrap();
     root.group("g").unwrap().link("d3", "/d").unwrap();
     assert_eq!(listing(&file), expected, "creating");
-    assert_eq!(all_datasets(&file), ["c", "d", "g/d3"], "creating");
+    assert_eq!(all_datasets(&file), ["c"], "creating");
     file.close().unwrap();
 
     let file = H5File::open(&path).unwrap();
     assert_eq!(listing(&file), expected, "reading");
-    assert_eq!(all_datasets(&file), ["c", "d", "g/d3"], "reading");
+    assert_eq!(all_datasets(&file), ["c"], "reading");
     drop(file);
 
     let file = H5File::open_rw(&path).unwrap();
     assert_eq!(listing(&file), expected, "appending");
-    assert_eq!(all_datasets(&file), ["c", "d", "g/d3"], "appending");
+    assert_eq!(all_datasets(&file), ["c"], "appending");
     assert_eq!(
         file.root_group().link_class("c").unwrap(),
         rust_hdf5::LinkClass::Hard
