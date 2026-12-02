@@ -2062,7 +2062,6 @@ impl DatatypeMessage {
                 //
                 // On-disk element size = sizeof_addr + 4 (the vlen reference).
                 // The flags encode that this is a string-type vlen.
-                // Properties: the base type (1-byte char, class 3 string).
                 let vlen_size = Self::vlen_ref_size(ctx);
 
                 let mut buf = vec![
@@ -2080,15 +2079,10 @@ impl DatatypeMessage {
                 // bytes 4-7: element size
                 buf.extend_from_slice(&vlen_size.to_le_bytes());
 
-                // Properties: base type -- 1 byte char (class 3 string, size 1)
-                // This is a minimal fixed-string type with size=1.
-                let base_type = Self::FixedString {
-                    size: 1,
-                    padding: 0,
-                    charset: *charset,
-                };
-                let base_encoded = base_type.encode_at(ctx, libver);
-                buf.extend_from_slice(&base_encoded);
+                // The parent is H5T_NATIVE_UCHAR, as H5T__set_size makes it
+                // (H5T.c:5006-5010 at eeba6ab8): any other leaves libhdf5 no
+                // conversion to a C string.
+                buf.extend_from_slice(&Self::u8_type().encode_at(ctx, libver));
 
                 buf
             }
@@ -2875,8 +2869,8 @@ mod tests {
     /// The vlen-string datatype message h5py's `string_dtype("ascii")` puts in
     /// the file. The pad is the high nibble of the first flag byte and the
     /// character set the low nibble of the second (`H5Odtype.c`), and the
-    /// parent libhdf5 stores is an unsigned 8-bit integer, not a 1-byte
-    /// string — which is why only the decode is asserted against these bytes.
+    /// parent libhdf5 stores is `H5T_NATIVE_UCHAR`. The 1-byte string parent
+    /// this crate once wrote still decodes.
     #[test]
     fn decode_vlen_string_pad_from_libhdf5() {
         let nullterm: [u8; 20] = [
@@ -2886,6 +2880,19 @@ mod tests {
         ];
         let (decoded, consumed) = DatatypeMessage::decode(&nullterm, &ctx()).unwrap();
         assert_eq!(consumed, nullterm.len());
+        assert_eq!(
+            decoded,
+            DatatypeMessage::VarLenString {
+                padding: 0,
+                charset: 0,
+            }
+        );
+        assert_eq!(decoded.encode(&ctx()), nullterm);
+
+        let mut old = nullterm;
+        old[8] = 0x13;
+        let (decoded, consumed) = DatatypeMessage::decode(&old[..16], &ctx()).unwrap();
+        assert_eq!(consumed, 16);
         assert_eq!(
             decoded,
             DatatypeMessage::VarLenString {
@@ -2906,6 +2913,7 @@ mod tests {
                 charset: 1,
             }
         );
+        assert_eq!(decoded.encode(&ctx()), nullpad);
     }
 
     /// The pad survives an encode/decode round trip, which is what lets a
