@@ -24,7 +24,7 @@ use crate::format::chunk_index::fixed_array::{
 };
 use crate::format::creation_order::CreationOrder;
 use crate::format::dense_attr::{build_dense_attribute_bodies, DenseAttributeBody};
-use crate::format::dense_link::build_dense_links;
+use crate::format::dense_link::{build_dense_links, name_hash};
 use crate::format::fractal_heap::HeapFilters;
 use crate::format::free_space::{
     self, FreeSection, FreeSpaceClass, FreeSpaceHeader, FreeSpaceManager,
@@ -3148,6 +3148,9 @@ struct CollectedLinks {
     /// by full link path without a leading `/`. Present only for groups that
     /// track link creation order, as every NetCDF-4 group does.
     link_corder: std::collections::HashMap<String, i64>,
+    /// Each link's place in its group as the file stores it, by full link
+    /// path without a leading `/`.
+    link_position: std::collections::HashMap<String, u64>,
 }
 
 /// One hard link the reopen walk met: what it names, and the exact message
@@ -3874,12 +3877,15 @@ impl<'a> ReopenWalk<'a> {
             return Ok(());
         }
         use crate::format::messages::link::LinkTarget;
-        for (link, encoded) in links {
+        for (position, (link, encoded)) in links.iter().enumerate() {
             let full_name = if prefix.is_empty() {
                 link.name.clone()
             } else {
                 format!("{}/{}", prefix, link.name)
             };
+            self.out
+                .link_position
+                .insert(full_name.clone(), position as u64);
 
             if let Some(corder) = link.creation_order {
                 self.out.link_corder.insert(full_name.clone(), corder);
@@ -5234,6 +5240,15 @@ pub struct Hdf5Writer {
     /// only when a delete leaves fewer than `min_dense`
     /// (`H5O__attr_remove_update`), and this writer deletes no attribute.
     dense_kept_attrs: HashSet<AttrScope>,
+    /// The order the file stores each reopened group's links in, by scope
+    /// and link name: the place a link held there. Close writes a group's
+    /// links in this order with the session's new links after them, as
+    /// libhdf5 appends a link message to a header that has room for it.
+    stored_order: HashMap<LinkScope, HashMap<String, u64>>,
+    /// The first creation sequence this session hands out: a link at or past
+    /// it is new, and takes no place from
+    /// [`stored_order`](Self::stored_order) even under a deleted link's name.
+    first_new_seq: u64,
     /// The creation-order policy in force: whether an object created from
     /// now on records creation order for its links and its attributes. The
     /// h5py `track_order` analogue; see
@@ -6324,6 +6339,8 @@ impl Hdf5Writer {
             dense_kept_links: Slot::new(HashSet::new(), &epoch),
             delete_tally: Lock::new(None),
             dense_kept_attrs: HashSet::new(),
+            stored_order: HashMap::new(),
+            first_new_seq: 0,
             track_order: TrackOrder::uniform(track_order),
             track_times,
             root_track_order: TrackOrder::uniform(track_order),
@@ -7411,6 +7428,7 @@ impl Hdf5Writer {
             .count() as u32;
         let root_unseen_links = root.nlink.saturating_sub(1 + root_named);
         let link_corder = collected.link_corder;
+        let link_position = collected.link_position;
 
         // Committed datatypes are registered before any dataset, so a dataset
         // sharing one points at its entry, one entry per header however many
@@ -7953,6 +7971,20 @@ impl Hdf5Writer {
         for l in &mut preserved_links {
             l.creation_seq = stamp(&link_path(l.parent, &l.name));
         }
+        let mut stored_order: HashMap<LinkScope, HashMap<String, u64>> = HashMap::new();
+        for (path, position) in link_position {
+            let (scope, leaf) = match path.rsplit_once('/') {
+                Some((dir, leaf)) => match group_index_map.get(&format!("/{dir}")) {
+                    Some(&gi) => (LinkScope::Group(gi), leaf.to_string()),
+                    None => continue,
+                },
+                None => (LinkScope::Root, path),
+            };
+            stored_order
+                .entry(scope)
+                .or_default()
+                .insert(leaf, position);
+        }
 
         // The strategy is the file's, not this session's: a paged file
         // allocates on its own page grid however it was opened, `persist`
@@ -8117,6 +8149,8 @@ impl Hdf5Writer {
             // own default, the same one a created file starts at.
             track_times: false,
             next_creation_seq: Slot::new(creation_seq, &epoch),
+            stored_order,
+            first_new_seq: creation_seq,
             pending_object_references: Slot::new(Vec::new(), &epoch),
             pending_heap_references: Slot::new(Vec::new(), &epoch),
             attribute_references: Slot::new(Vec::new(), &epoch),
@@ -11425,7 +11459,8 @@ impl Hdf5Writer {
     }
 
     /// The single owner of "which links does this group hold", in the order
-    /// they were created.
+    /// close writes them: the order the file stores them in, then the
+    /// session's new links in the order they were made.
     ///
     /// Both the compact form (one `MSG_LINK` per link) and the dense form (the
     /// same messages inside a fractal heap) are built from this one list, so
@@ -11540,47 +11575,76 @@ impl Hdf5Writer {
                 },
             });
         }
-        // Creation order, not order by kind: a run of create_group and
-        // create_dataset draws from one counter, so this is the order the
-        // caller made them in. `H5G_obj_insert` numbers from zero within the
-        // group, so the rank here is the link's creation order.
-        links.sort_by_key(|m| m.seq);
+        // The links the file holds keep their places, and the session's go
+        // after them in the order the caller made them: a run of
+        // create_group and create_dataset draws from one counter.
+        let stored = self.stored_order.get(&scope);
+        links.sort_by_key(|m| {
+            let place = stored
+                .filter(|_| m.seq < self.first_new_seq)
+                .and_then(|s| s.get(&m.link.name));
+            (place.is_none(), place.copied(), m.seq)
+        });
         links
     }
 
-    /// The links close writes for the group at `path`, by leaf name, with
-    /// what each names: the one listing a session answers with. Empty when
-    /// no live group is there.
+    /// The links of the group at `path`, by leaf name, with what each names:
+    /// the one listing a session answers with. In the order libhdf5's native
+    /// iteration walks them once this session closes, which is the order the
+    /// reader lists them in and `H5G_get_name_by_addr`'s depth-first visit
+    /// meets them in: a compact group's link messages as close writes them
+    /// (`H5G__compact_build_table` keeps header order), a dense group's name
+    /// index by hash then name (`H5G__dense_btree2_name_compare`), a symbol
+    /// table's B-tree by name (`H5G__node_cmp3`). Empty when no live group
+    /// is there.
     pub(crate) fn group_listing(&self, path: &str) -> Vec<(String, MemberKind)> {
         let path = path.trim_matches('/');
-        let scope = if path.is_empty() {
-            LinkScope::Root
+        let (scope, order) = if path.is_empty() {
+            (LinkScope::Root, self.root_track_order.links)
         } else {
             match self.live_group_named(path) {
-                Some(gi) => LinkScope::Group(gi),
+                Some(gi) => (LinkScope::Group(gi), self.grp(gi).lock().track_order.links),
                 None => return Vec::new(),
             }
         };
-        self.group_members(scope)
+        let mut links: Vec<(String, MemberKind)> = self
+            .group_members(scope)
             .into_iter()
             .map(|m| (m.link.name, m.kind))
-            .collect()
+            .collect();
+        if self.uses_symbol_table(scope) {
+            links.sort_by(|a, b| a.0.as_bytes().cmp(b.0.as_bytes()));
+        } else if self.links_need_dense(scope, &self.group_links(scope, order)) {
+            links.sort_by(|a, b| {
+                (name_hash(&a.0), a.0.as_bytes()).cmp(&(name_hash(&b.0), b.0.as_bytes()))
+            });
+        }
+        links
     }
 
     /// The links close writes for `scope`, stamped with their creation order
     /// when the file tracks it.
     fn group_links(&self, scope: LinkScope, order: CreationOrder) -> Vec<GroupLink> {
-        self.group_members(scope)
+        let members = self.group_members(scope);
+        // `H5G_obj_insert` numbers a group's links from zero as they are made,
+        // which is not the order they are stored in.
+        let mut made: Vec<usize> = (0..members.len()).collect();
+        made.sort_by_key(|&i| members[i].seq);
+        let mut ranks = vec![0; members.len()];
+        for (rank, i) in made.into_iter().enumerate() {
+            ranks[i] = rank;
+        }
+        members
             .into_iter()
-            .enumerate()
+            .zip(ranks)
             .map(
                 |(
-                    rank,
                     Member {
                         mut link,
                         preserved,
                         ..
                     },
+                    rank,
                 )| {
                     if order.is_tracked() {
                         link.creation_order = Some(rank as i64);
@@ -21853,6 +21917,47 @@ mod tests {
         assert!(writer.dense_links.lock().is_empty());
 
         writer.close().unwrap();
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// The order each storage form's native iteration walks, as libhdf5 1.14.6
+    /// and 2.0 walk these fixtures (`fixtures/gen_stored_link_order.py`,
+    /// `gen_clean_dense_links.py`), with a session's new link after the
+    /// stored ones of a compact group.
+    #[test]
+    fn group_listing_follows_each_groups_storage() {
+        let names = |w: &Hdf5Writer, path: &str| -> Vec<String> {
+            w.group_listing(path).into_iter().map(|(n, _)| n).collect()
+        };
+        let path = temp_path("native_order_compact");
+        std::fs::copy("tests/fixtures/stored_link_order.h5", &path).unwrap();
+        let w = Hdf5Writer::open_append(&path).unwrap();
+        assert_eq!(names(&w, "/"), ["zz", "aa", "g", "t", "k"]);
+        w.create_dataset("k/dd", DatatypeMessage::i32_type(), &[2])
+            .unwrap();
+        assert_eq!(names(&w, "k"), ["zz", "aa", "mm", "hh", "bb", "cc", "dd"]);
+        drop(w);
+        std::fs::remove_file(&path).ok();
+
+        let path = temp_path("native_order_dense");
+        std::fs::copy("tests/fixtures/clean_dense_links.h5", &path).unwrap();
+        let w = Hdf5Writer::open_append(&path).unwrap();
+        assert_eq!(
+            names(&w, "g"),
+            ["x11", "x07", "x06", "x09", "x02", "x00", "x08", "x03", "x01", "x05", "x10", "x04"]
+        );
+        assert_eq!(
+            names(&w, "/"),
+            ["r6", "r5", "r3", "r9", "r4", "c", "r1", "r2", "t", "r0", "g", "r7", "r8"]
+        );
+        drop(w);
+        std::fs::remove_file(&path).ok();
+
+        let path = temp_path("native_order_stab");
+        std::fs::copy("tests/fixtures/stab_groups.h5", &path).unwrap();
+        let w = Hdf5Writer::open_append(&path).unwrap();
+        assert_eq!(names(&w, "/"), ["d", "g", "h"]);
+        drop(w);
         std::fs::remove_file(&path).ok();
     }
 
