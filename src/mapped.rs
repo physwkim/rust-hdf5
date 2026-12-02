@@ -63,9 +63,9 @@ pub enum ViewRefusal {
         /// `align_of::<T>()`, which `offset` is not a multiple of.
         align: usize,
     },
-    /// The dataset's image runs past the end of the map — the file was
-    /// truncated, or grew after the map was taken and the dataset's extent
-    /// now names bytes the map does not cover.
+    /// The dataset's image runs past the end of the map. An open refuses a
+    /// file shorter than its end of allocation and a read refuses an image
+    /// past that end, so this guards the map rather than names a file state.
     PastMappedEnd {
         /// The file offset one past the last byte the image claims.
         end: u64,
@@ -700,16 +700,15 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// A file truncated below what its datasets claim maps short, and a view
-    /// of an image running off the end is refused rather than built.
+    /// A view of an image past the superblock's end of allocation fails
+    /// exactly as `read_raw` does, as `H5FD_read` fails a read past the EOA.
     ///
     /// Paged again, for the layout rather than the alignment: the raw-data
-    /// page is the last thing in the file, so cutting the tail takes data
-    /// bytes and leaves the metadata that names them intact — which is the
-    /// state a corrupt or half-copied file arrives in.
+    /// page is the last thing in the file, so lowering the stored end takes
+    /// data bytes out of the allocation and leaves the metadata inside it.
     #[test]
-    fn an_image_past_the_end_of_the_map_is_refused() {
-        let path = temp_path("truncated");
+    fn a_view_past_the_end_of_allocation_fails_as_a_read_does() {
+        let path = temp_path("past_eoa");
         {
             let file = H5File::options()
                 .file_space(FileSpaceStrategy::Page, true, 1)
@@ -724,25 +723,19 @@ mod tests {
                 .unwrap();
             file.close().unwrap();
         }
-        // Cut the tail off before anything maps it, so the map is simply
-        // short — no live mapping is truncated under a reader.
-        let full = std::fs::metadata(&path).unwrap().len();
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_len(full - 64)
-            .unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        assert!(bytes[8] >= 2);
+        let eoa = bytes.len() as u64 - 64;
+        bytes[28..36].copy_from_slice(&eoa.to_le_bytes());
+        let sum = crate::format::checksum::checksum_metadata(&bytes[..44]);
+        bytes[44..48].copy_from_slice(&sum.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
 
         let file = H5File::open(&path).unwrap();
         let ds = file.dataset("doubles").unwrap();
-        assert_eq!(
-            refusal::<f64>(&ds),
-            ViewRefusal::PastMappedEnd {
-                end: full,
-                mapped: full - 64
-            }
-        );
+        let read = ds.read_raw::<f64>().unwrap_err().to_string();
+        assert!(read.contains(&format!("size = 512, eoa = {eoa}")), "{read}");
+        assert_eq!(ds.read_mapped::<f64>().err().unwrap().to_string(), read);
         drop(file);
         let _ = std::fs::remove_file(&path);
     }

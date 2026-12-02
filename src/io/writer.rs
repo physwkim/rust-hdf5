@@ -6866,6 +6866,8 @@ impl Hdf5Writer {
         let version = crate::format::superblock::detect_superblock_version(&sb_buf)?;
         let (ctx, sb_btree, root_addr, ext_addr, legacy) = if version <= 1 {
             let sb = SuperblockV0V1::decode(&sb_buf)?;
+            handle
+                .check_not_truncated(handle.stored_eoa(sb.end_of_file_address, sb.base_address))?;
             let ctx = FormatContext {
                 sizeof_addr: sb.sizeof_offsets,
                 sizeof_size: sb.sizeof_lengths,
@@ -6883,6 +6885,8 @@ impl Hdf5Writer {
             (ctx, btree, root, ext, Some(sb))
         } else {
             let sb = crate::io::reader::load_superblock_v2v3(&handle)?;
+            handle
+                .check_not_truncated(handle.stored_eoa(sb.end_of_file_address, sb.base_address))?;
             let ctx = FormatContext {
                 sizeof_addr: sb.sizeof_offsets,
                 sizeof_size: sb.sizeof_lengths,

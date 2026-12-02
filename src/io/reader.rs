@@ -416,12 +416,42 @@ impl ExternalEdge {
 }
 
 /// How a reader was opened, carried from the entry point to the per-superblock
-/// constructors: both facts an external link needs later (where to resolve a
-/// relative target from, and under which locking policy to open it) are fixed
-/// at open time and belong together.
+/// constructors: the facts an external link needs later (where to resolve a
+/// relative target from, and under which locking policy and intent to open
+/// it) are fixed at open time and belong together.
 struct Origin {
     path: PathBuf,
     locking: crate::io::locking::FileLocking,
+    intent: ReadIntent,
+}
+
+/// Whether a file is read as it was last closed or as a SWMR writer may
+/// still be extending it (`H5F_ACC_SWMR_READ`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadIntent {
+    Read,
+    SwmrRead,
+}
+
+impl ReadIntent {
+    /// Hold `handle` to `eoa`, the end of allocation a version-`version`
+    /// superblock records, as libhdf5 holds a file opened with this intent:
+    /// a file shorter than it is refused (`H5F__super_read`,
+    /// H5Fsuper.c:560-577), and so is every later read past it (`H5FD_read`,
+    /// H5FDint.c:245). A SWMR reader, whose writer may not have flushed that
+    /// far yet, skips the second, and the first too for a version 3
+    /// superblock.
+    fn bind(self, handle: &mut FileHandle, version: u8, eoa: u64) -> IoResult<()> {
+        match self {
+            ReadIntent::Read => {
+                handle.check_not_truncated(eoa)?;
+                handle.set_eoa(eoa);
+            }
+            ReadIntent::SwmrRead if version < 3 => handle.check_not_truncated(eoa)?,
+            ReadIntent::SwmrRead => {}
+        }
+        Ok(())
+    }
 }
 
 /// Bound on how many external links one path resolution may cross, matching
@@ -1786,8 +1816,7 @@ pub struct Hdf5Reader {
     /// Messages read from the superblock extension object header, empty when
     /// the file has no extension.
     ext: SuperblockExtension,
-    /// End-of-file address from the superblock.
-    _eof: u64,
+    intent: ReadIntent,
     /// Superblock format version (0-3), decoded once at open time by
     /// `detect_superblock_version` and never re-derived: 0/1 is the legacy
     /// symbol-table root, 2/3 the link-message root.
@@ -3825,7 +3854,12 @@ impl Hdf5Reader {
         path: &Path,
         locking: crate::io::locking::FileLocking,
     ) -> IoResult<Self> {
-        Self::open_with_attempts(path, locking, SWMR_METADATA_READ_ATTEMPTS)
+        Self::open_with_intent(
+            path,
+            locking,
+            ReadIntent::SwmrRead,
+            SWMR_METADATA_READ_ATTEMPTS,
+        )
     }
 
     /// Open an existing HDF5 file for reading using the env-var-derived
@@ -3846,14 +3880,15 @@ impl Hdf5Reader {
         path: &Path,
         locking: crate::io::locking::FileLocking,
     ) -> IoResult<Self> {
-        Self::open_with_attempts(path, locking, NonZeroU32::MIN)
+        Self::open_with_intent(path, locking, ReadIntent::Read, NonZeroU32::MIN)
     }
 
     /// Open with `attempts` as the metadata read attempts, in force before
     /// the superblock is read.
-    fn open_with_attempts(
+    fn open_with_intent(
         path: &Path,
         locking: crate::io::locking::FileLocking,
+        intent: ReadIntent,
         attempts: NonZeroU32,
     ) -> IoResult<Self> {
         let mut handle = FileHandle::open_read_with_locking(path, locking)?;
@@ -3877,6 +3912,7 @@ impl Hdf5Reader {
         let origin = Origin {
             path: path.to_path_buf(),
             locking,
+            intent,
         };
         let mut reader = match version {
             0 | 1 => Self::open_v0v1(handle, &sb_buf, origin)?,
@@ -3904,7 +3940,7 @@ impl Hdf5Reader {
             handle,
             meta: file.meta,
             ext: SuperblockExtension::default(),
-            _eof: UNDEF_ADDR,
+            intent: ReadIntent::Read,
             superblock_version: file.superblock_version,
             object_paths: file.object_paths,
             datasets: DatasetTable::new(Vec::new()),
@@ -3937,7 +3973,7 @@ impl Hdf5Reader {
             handle: _,
             meta: _,
             ext: _,
-            _eof: _,
+            intent: _,
             superblock_version: _,
             datasets,
             unreadable: _,
@@ -4021,8 +4057,10 @@ impl Hdf5Reader {
     }
 
     /// Open a file with v2/v3 superblock (existing code path).
-    fn open_v2v3(handle: FileHandle, origin: Origin) -> IoResult<Self> {
+    fn open_v2v3(mut handle: FileHandle, origin: Origin) -> IoResult<Self> {
         let sb = load_superblock_v2v3(&handle)?;
+        let eoa = handle.stored_eoa(sb.end_of_file_address, sb.base_address);
+        origin.intent.bind(&mut handle, sb.version, eoa)?;
 
         let ctx = FormatContext {
             sizeof_addr: sb.sizeof_offsets,
@@ -4067,7 +4105,7 @@ impl Hdf5Reader {
             handle,
             meta,
             ext,
-            _eof: sb.end_of_file_address,
+            intent: origin.intent,
             superblock_version: sb.version,
             object_paths: catalog.object_paths(sb.root_group_object_header_address),
             datasets: DatasetTable::new(catalog.datasets),
@@ -4095,8 +4133,10 @@ impl Hdf5Reader {
     }
 
     /// Open a file with v0/v1 superblock (legacy format).
-    fn open_v0v1(handle: FileHandle, sb_buf: &[u8], origin: Origin) -> IoResult<Self> {
+    fn open_v0v1(mut handle: FileHandle, sb_buf: &[u8], origin: Origin) -> IoResult<Self> {
         let sb = SuperblockV0V1::decode(sb_buf)?;
+        let eoa = handle.stored_eoa(sb.end_of_file_address, sb.base_address);
+        origin.intent.bind(&mut handle, sb.version, eoa)?;
 
         let ctx = FormatContext {
             sizeof_addr: sb.sizeof_offsets,
@@ -4136,7 +4176,7 @@ impl Hdf5Reader {
             handle,
             meta,
             ext,
-            _eof: sb.end_of_file_address,
+            intent: origin.intent,
             superblock_version: sb.version,
             object_paths: catalog.object_paths(root_obj_addr),
             datasets: DatasetTable::new(catalog.datasets),
@@ -5165,11 +5205,12 @@ impl Hdf5Reader {
     /// file's fapl.
     fn cross_file_opener(&self) -> impl FnOnce(&Path) -> IoResult<Hdf5Reader> {
         let locking = self.locking;
+        let intent = self.intent;
         let attempts = self.handle.metadata_read_attempts();
         let elink_prefix = self.elink_prefix.clone();
         let peers = std::sync::Arc::clone(&self.peers);
         move |path| {
-            let mut reader = Hdf5Reader::open_with_attempts(path, locking, attempts)?;
+            let mut reader = Hdf5Reader::open_with_intent(path, locking, intent, attempts)?;
             reader.elink_prefix = elink_prefix;
             reader.peers = peers;
             Ok(reader)
@@ -6076,6 +6117,7 @@ impl Hdf5Reader {
                 )
             }
             DataLayoutMessage::Contiguous { address, .. } => {
+                owner.handle.check_within_eoa(*address, len)?;
                 let offset = address.checked_add(base).ok_or_else(|| {
                     crate::io::IoError::InvalidState(format!(
                         "dataset '{name}' claims raw data at {address}, which overflows \
@@ -6985,6 +7027,10 @@ impl Hdf5Reader {
         // Re-read superblock to get latest EOF and root group address.
         // Only v2/v3 superblocks support SWMR refresh.
         let sb = load_superblock_v2v3(&self.handle)?;
+        let eoa = self
+            .handle
+            .stored_eoa(sb.end_of_file_address, sb.base_address);
+        self.intent.bind(&mut self.handle, sb.version, eoa)?;
 
         let ctx = FormatContext {
             sizeof_addr: sb.sizeof_offsets,
@@ -7017,7 +7063,6 @@ impl Hdf5Reader {
         )?;
         let root_link_storage = describe_link_storage(&root_header, &meta.ctx);
 
-        self._eof = sb.end_of_file_address;
         self.meta = meta;
         self.ext = ext;
         self.object_paths = catalog.object_paths(sb.root_group_object_header_address);

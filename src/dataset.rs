@@ -4191,8 +4191,9 @@ impl H5Dataset {
     /// compact, virtual, or external, no storage is
     /// allocated (the dataset reads as its fill value), `T` is the wrong
     /// width, the stored elements need a byte-order swap or bit unpacking,
-    /// the data lands at an offset `T`'s alignment does not permit, or the
-    /// image runs past the end of the map.
+    /// or the data lands at an offset `T`'s alignment does not permit. An
+    /// image past the end of allocation is an error here as it is for
+    /// `read_raw`.
     ///
     /// # Snapshot semantics
     ///

@@ -124,6 +124,12 @@ pub struct FileHandle {
     /// it, which is what `H5FD_set_base_addr` does for the C library's
     /// drivers — no caller can forget to add it.
     base: u64,
+    /// The end of the file's allocated space (absolute), for a handle that
+    /// has one. Read the way libhdf5's sec2 driver reads under its EOA: past
+    /// it every read fails (`H5FD_read`, H5FDint.c:245-260), and short of it
+    /// a read past the file's last byte gets zeros (`H5FD__sec2_read`,
+    /// H5FDsec2.c:668). Without one, reads stop at the file's last byte.
+    eoa: Option<u64>,
     /// How many times [`load_metadata`](Self::load_metadata) runs a load
     /// whose checksum fails before giving up: libhdf5's
     /// `H5Pset_metadata_read_attempts`, 1 unless the file is read under SWMR.
@@ -152,10 +158,6 @@ pub struct FileHandle {
 enum ReadSource {
     /// Positioned reads (`pread`) against the descriptor.
     Pread,
-    /// Positioned reads of a file a writer in this process is still filling:
-    /// what it has allocated up to `eoa` (absolute) and not yet written reads
-    /// as zeros, as `H5FD__sec2_read` reads it (H5FDsec2.c:668).
-    Allocated { eoa: u64 },
     /// A read-only map of the whole file as of the moment it was taken, held
     /// only while the handle holds its shared lock ([`Self::for_read_only`]).
     /// Reads up to [`MAP_MAX_READ`] come out of it; larger ones still go
@@ -311,33 +313,41 @@ impl ReadSource {
             #[cfg(feature = "mmap")]
             ReadSource::Mapped(map) => Ok(map.len() as u64),
             ReadSource::Pread => Ok(file.metadata()?.len()),
-            ReadSource::Allocated { eoa } => Ok(file.metadata()?.len().max(*eoa)),
         }
     }
 
-    /// Exactly `len` bytes at absolute offset `at`, in a fresh `Vec`.
+    /// Exactly `len` bytes at absolute offset `at`, in a fresh `Vec`, with
+    /// zeros past the file's last byte when `zeros` (the caller has already
+    /// held the read to its end of allocation) and `UnexpectedEof` there
+    /// otherwise.
     ///
     /// The map gets its own copy rather than the `pread` path's
     /// zero-then-fill: the bytes are already there to be copied, and zeroing
     /// a buffer that is about to be overwritten is a second pass over it.
-    fn read_vec(&self, file: &File, at: u64, len: usize) -> std::io::Result<Vec<u8>> {
+    fn read_vec(&self, file: &File, at: u64, len: usize, zeros: bool) -> std::io::Result<Vec<u8>> {
         #[cfg(feature = "mmap")]
         if let Some(map) = self.map_for(len, ReadDst::Fresh) {
             return Ok(mapped_range(map, at, len)?.to_vec());
         }
         let mut buf = vec![0u8; len];
-        match self {
-            ReadSource::Allocated { .. } => {
-                pread_upto(file, at, &mut buf)?;
-            }
-            _ => pread_exact(file, at, &mut buf)?,
+        if zeros {
+            pread_upto(file, at, &mut buf)?;
+        } else {
+            pread_exact(file, at, &mut buf)?;
         }
         Ok(buf)
     }
 
     /// Up to `max_len` bytes at absolute offset `at`, stopping at the end of
-    /// what the source holds.
-    fn read_vec_upto(&self, file: &File, at: u64, max_len: usize) -> std::io::Result<Vec<u8>> {
+    /// what the source holds, or, when `zeros`, filling out to `max_len`
+    /// with zeros.
+    fn read_vec_upto(
+        &self,
+        file: &File,
+        at: u64,
+        max_len: usize,
+        zeros: bool,
+    ) -> std::io::Result<Vec<u8>> {
         #[cfg(feature = "mmap")]
         if let Some(map) = self.map_for(max_len, ReadDst::Fresh) {
             let avail = (map.len() as u64).saturating_sub(at) as usize;
@@ -345,21 +355,23 @@ impl ReadSource {
         }
         let mut buf = vec![0u8; max_len];
         let total = pread_upto(file, at, &mut buf)?;
-        if !matches!(self, ReadSource::Allocated { .. }) {
+        if !zeros {
             buf.truncate(total);
         }
         Ok(buf)
     }
 
     /// Exactly `buf.len()` bytes at absolute offset `at`, straight into
-    /// `buf`. Fails with `UnexpectedEof` when the source is too short, which
-    /// is what a short `pread` reports.
+    /// `buf`. Past the file's last byte: zeros when `zeros`, as in
+    /// [`read_vec`](Self::read_vec), and otherwise the `UnexpectedEof` a
+    /// short `pread` reports.
     fn read_exact_into(
         &self,
         file: &File,
         at: u64,
         buf: &mut [u8],
         dst: ReadDst,
+        zeros: bool,
     ) -> std::io::Result<()> {
         #[cfg(feature = "mmap")]
         if let Some(map) = self.map_for(buf.len(), dst) {
@@ -367,21 +379,26 @@ impl ReadSource {
             return Ok(());
         }
         let _ = dst;
-        if let ReadSource::Allocated { eoa } = *self {
+        if zeros {
             let read = pread_upto(file, at, buf)?;
-            if read < buf.len() {
-                if at.checked_add(buf.len() as u64).is_none_or(|end| end > eoa) {
-                    return Err(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "failed to fill whole buffer",
-                    ));
-                }
-                buf[read..].fill(0);
-            }
+            buf[read..].fill(0);
             return Ok(());
         }
         pread_exact(file, at, buf)
     }
+}
+
+/// Refuse a read of `len` bytes at absolute offset `at` that ends past `eoa`,
+/// in `H5FD_read`'s words (H5FDint.c:257-260). A read of nothing is refused
+/// nowhere, as `H5FD_read` returns before the check for one (:235-236).
+fn within_eoa(at: u64, len: u64, eoa: u64) -> std::io::Result<()> {
+    if len > 0 && at.checked_add(len).is_none_or(|end| end > eoa) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("addr overflow, addr = {at}, size = {len}, eoa = {eoa}"),
+        ));
+    }
+    Ok(())
 }
 
 /// `len` bytes of `map` at absolute offset `at`, or the `UnexpectedEof` a
@@ -631,6 +648,7 @@ impl FileHandle {
             lock_policy,
             lock_held,
             base: 0,
+            eoa: None,
             read_attempts: NonZeroU32::MIN.get().into(),
             #[cfg(test)]
             writes: std::sync::atomic::AtomicU64::new(0),
@@ -649,9 +667,7 @@ impl FileHandle {
     pub(crate) fn read_only_view(&self, eoa: u64) -> std::io::Result<Self> {
         self.flush()?;
         let mut view = Self::new(Arc::clone(&self.file), false, self.lock_policy, false);
-        view.source = ReadSource::Allocated {
-            eoa: self.abs(eoa)?,
-        };
+        view.eoa = Some(self.abs(eoa)?);
         view.base = self.base;
         view.set_metadata_read_attempts(self.metadata_read_attempts());
         Ok(view)
@@ -877,7 +893,7 @@ impl FileHandle {
         loop {
             if addr + HDF5_SIGNATURE.len() as u64 <= file_len {
                 self.source
-                    .read_exact_into(&self.file, addr, &mut buf, ReadDst::Fresh)?;
+                    .read_exact_into(&self.file, addr, &mut buf, ReadDst::Fresh, false)?;
                 if buf == HDF5_SIGNATURE {
                     return Ok(Some(addr));
                 }
@@ -991,19 +1007,24 @@ impl FileHandle {
     /// Read exactly `len` bytes starting at the given byte offset.
     pub fn read_at(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
         self.flush()?;
-        // `offset`/`len` are often file-derived; reject a request larger than
-        // the file before allocating, so a corrupt size field cannot drive an
-        // unbounded allocation.
-        let file_len = self.source.len(&self.file)?;
+        // `offset`/`len` are often file-derived; reject a request past the
+        // end of allocation, or of the file, before allocating, so a corrupt
+        // size field cannot drive an unbounded allocation.
         let start = self.abs(offset)?;
-        let end = start.checked_add(len as u64);
-        if end.is_none_or(|e| e > file_len) {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                format!("read past end: offset={offset} len={len} file_size={file_len}"),
-            ));
+        match self.eoa {
+            Some(eoa) => within_eoa(start, len as u64, eoa)?,
+            None => {
+                let file_len = self.source.len(&self.file)?;
+                if start.checked_add(len as u64).is_none_or(|e| e > file_len) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        format!("read past end: offset={offset} len={len} file_size={file_len}"),
+                    ));
+                }
+            }
         }
-        self.source.read_vec(&self.file, start, len)
+        self.source
+            .read_vec(&self.file, start, len, self.eoa.is_some())
     }
 
     /// Read exactly `buf.len()` bytes at `offset` directly into `buf`.
@@ -1031,19 +1052,86 @@ impl FileHandle {
         dst: ReadDst,
     ) -> std::io::Result<()> {
         self.flush()?;
+        let at = self.abs(offset)?;
+        if let Some(eoa) = self.eoa {
+            within_eoa(at, buf.len() as u64, eoa)?;
+        }
         self.source
-            .read_exact_into(&self.file, self.abs(offset)?, buf, dst)
+            .read_exact_into(&self.file, at, buf, dst, self.eoa.is_some())
     }
 
-    /// Read up to `max_len` bytes starting at the given byte offset.
+    /// Read up to `max_len` bytes starting at the given byte offset, as
+    /// many as the end of allocation, or of the file, leaves.
+    ///
+    /// libhdf5's speculative load (`H5C__verify_len_eoa`, H5Centry.c:970-983):
+    /// cut short at the end of allocation, and refused when it starts at or
+    /// past it, where nothing would be left to read.
     pub fn read_at_most(&self, offset: u64, max_len: usize) -> std::io::Result<Vec<u8>> {
         self.flush()?;
-        // Clamp the allocation to what the file can actually hold.
-        let file_len = self.source.len(&self.file)?;
         let start = self.abs(offset)?;
-        let avail = file_len.saturating_sub(start);
-        let max_len = (max_len as u64).min(avail) as usize;
-        self.source.read_vec_upto(&self.file, start, max_len)
+        let end = match self.eoa {
+            Some(eoa) if max_len > 0 && start >= eoa => {
+                let what = if start > eoa {
+                    "address of object past end of allocation"
+                } else {
+                    "len not positive after adjustment for EOA"
+                };
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{what}, addr = {start}, eoa = {eoa}"),
+                ));
+            }
+            Some(eoa) => eoa,
+            None => self.source.len(&self.file)?,
+        };
+        let max_len = (max_len as u64).min(end.saturating_sub(start)) as usize;
+        self.source
+            .read_vec_upto(&self.file, start, max_len, self.eoa.is_some())
+    }
+
+    /// Refuse a read of `len` bytes at address `offset` that runs past this
+    /// handle's end of allocation, as every read through it is refused.
+    #[cfg(feature = "mmap")]
+    pub(crate) fn check_within_eoa(&self, offset: u64, len: u64) -> std::io::Result<()> {
+        match self.eoa {
+            Some(eoa) => within_eoa(self.abs(offset)?, len, eoa),
+            None => Ok(()),
+        }
+    }
+
+    /// From here on, refuse reads past `eoa` (absolute) and read zeros
+    /// between the file's last byte and it.
+    pub(crate) fn set_eoa(&mut self, eoa: u64) {
+        self.eoa = Some(eoa);
+    }
+
+    /// The end of allocation a superblock found at this handle's base
+    /// records: its `end_of_file_address` moved by however far the
+    /// superblock now sits from the `base_address` it records
+    /// (`H5F__super_read`, H5Fsuper.c:475-478, in its unsigned arithmetic).
+    pub(crate) fn stored_eoa(&self, end_of_file_address: u64, base_address: u64) -> u64 {
+        end_of_file_address
+            .wrapping_sub(base_address)
+            .wrapping_add(self.base)
+    }
+
+    /// Refuse a file that ends before `eoa` (absolute), the end of
+    /// allocation its superblock records, in `H5F__super_read`'s words
+    /// (H5Fsuper.c:568-577).
+    pub(crate) fn check_not_truncated(&self, eoa: u64) -> std::io::Result<()> {
+        self.flush()?;
+        let len = self.source.len(&self.file)?;
+        if len < eoa {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                format!(
+                    "truncated file: eof = {}, sblock->base_addr = {}, stored_eof = {eoa}",
+                    len.saturating_sub(self.base),
+                    self.base
+                ),
+            ));
+        }
+        Ok(())
     }
 
     /// Retake this handle's read source against the file as it is now.
@@ -1090,7 +1178,7 @@ impl FileHandle {
     pub fn map_snapshot(&self) -> Option<Arc<LockedMap>> {
         match &self.source {
             ReadSource::Mapped(map) => Some(Arc::clone(map)),
-            ReadSource::Pread | ReadSource::Allocated { .. } => None,
+            ReadSource::Pread => None,
         }
     }
 
@@ -1101,10 +1189,7 @@ impl FileHandle {
     fn is_mapped(&self) -> bool {
         // Written against `Pread` rather than `Mapped` so it reads the same
         // in a build that has no `Mapped` variant to name.
-        !matches!(
-            self.source,
-            ReadSource::Pread | ReadSource::Allocated { .. }
-        )
+        !matches!(self.source, ReadSource::Pread)
     }
 
     /// Translate an HDF5 address into a file offset. Fails rather than wraps
@@ -1137,9 +1222,13 @@ impl FileHandle {
     /// this handle takes: the userblock is not part of it, so the result is
     /// directly comparable against an HDF5 address (which is what
     /// `H5FD_get_eof` returns for the same reason).
+    ///
+    /// A handle with an end of allocation past the file's last byte reads
+    /// the bytes between as zeros, so for it the file runs that far.
     pub fn file_size(&self) -> std::io::Result<u64> {
         self.flush()?;
-        Ok(self.source.len(&self.file)?.saturating_sub(self.base))
+        let len = self.source.len(&self.file)?.max(self.eoa.unwrap_or(0));
+        Ok(len.saturating_sub(self.base))
     }
 
     /// Set the file's length to `eof` in this handle's address space —
@@ -1802,10 +1891,23 @@ mod read_source_tests {
         view.read_exact_at_into(2, &mut buf, ReadDst::Fresh)
             .unwrap();
         assert_eq!(buf, [3, 4, 0, 0, 0, 0]);
-        assert!(view.read_at(4, 5).is_err());
-        assert!(view
-            .read_exact_at_into(4, &mut [0; 5], ReadDst::Fresh)
-            .is_err());
+        let overflow = "addr overflow, addr = 4, size = 5, eoa = 8";
+        assert_eq!(view.read_at(4, 5).unwrap_err().to_string(), overflow);
+        assert_eq!(
+            view.read_exact_at_into(4, &mut [0; 5], ReadDst::Fresh)
+                .unwrap_err()
+                .to_string(),
+            overflow
+        );
+        assert!(view.read_at(8, 0).unwrap().is_empty());
+        assert_eq!(
+            view.read_at_most(8, 64).unwrap_err().to_string(),
+            "len not positive after adjustment for EOA, addr = 8, eoa = 8"
+        );
+        assert_eq!(
+            view.read_at_most(9, 64).unwrap_err().to_string(),
+            "address of object past end of allocation, addr = 9, eoa = 8"
+        );
         let _ = std::fs::remove_dir_all(&d);
     }
 }
