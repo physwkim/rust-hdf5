@@ -778,6 +778,31 @@ pub(crate) struct SearchStop {
     why: String,
 }
 
+/// How `H5G_get_name_by_addr` answers in a file.
+enum Naming {
+    /// By the catalog the open walked, which names each object by the first
+    /// path it reached it by, the search failing past where it stops.
+    Catalog(Option<SearchStop>),
+    /// By the write session the view is of, whose catalog is no such walk:
+    /// the names it gives once a read meets a reference, `None` until then.
+    Session(Option<SessionNames>),
+}
+
+/// What the search answers in the file a write session will close: the
+/// path it reaches each object by first, and why it stops, if it does.
+pub(crate) struct SessionNames {
+    pub(crate) names: std::collections::HashMap<u64, String>,
+    pub(crate) stop: Option<String>,
+}
+
+/// The hard links of a group, by name and the address each names, in the
+/// order `H5G_get_name_by_addr`'s visit takes them, and where among them it
+/// fails: before the link at that position.
+pub(crate) struct GroupVisit {
+    pub(crate) links: Vec<(String, u64)>,
+    pub(crate) stop: Option<(usize, String)>,
+}
+
 /// The state one catalog walk threads through every group it visits.
 ///
 /// A group stores its children either as `Link` messages in its object header
@@ -800,6 +825,8 @@ struct CatalogWalk<'a> {
     /// recorded in `group_aliases` so lookups resolve through it instead of
     /// walking (and cycling) a second time.
     visited: std::collections::HashMap<u64, String>,
+    /// Whether the walk lists a group's children without going into them.
+    shallow: bool,
 }
 
 /// One symbol-table group a [`CatalogWalk`] is reading: its local heap, its
@@ -830,6 +857,7 @@ impl<'a> CatalogWalk<'a> {
             meta,
             catalog,
             visited,
+            shallow: false,
         }
     }
 
@@ -1200,6 +1228,9 @@ impl<'a> CatalogWalk<'a> {
         // left by a deletion, say) is reported against this name, never
         // dropped from it.
         let first = self.reach(addr, &full_name);
+        if self.shallow {
+            return;
+        }
         let (header, format) =
             match Hdf5Reader::read_object_header_full(self.handle, self.meta, addr) {
                 Ok(h) => h,
@@ -2378,9 +2409,8 @@ pub struct Hdf5Reader {
     /// discovery walk reached plus the root group. This is what turns the
     /// address an object reference stores back into a name.
     object_paths: std::collections::HashMap<u64, String>,
-    /// Where the search `object_paths` stands for fails; `None` in a write
-    /// session's view.
-    search_stop: Option<SearchStop>,
+    /// How `H5G_get_name_by_addr` answers in this file.
+    naming: Naming,
     opens: std::sync::Arc<OpenRegistry>,
     peers: std::sync::Arc<Peers>,
     stamps: ReferenceStamps,
@@ -2404,9 +2434,9 @@ pub(crate) struct LiveRun {
     /// has its type in: libhdf5 decodes such a type out of that header
     /// (`H5O__shared_read`, H5Oshared.c:170 at eeba6ab8), so it loads it.
     pub(crate) loaded_headers: Vec<u64>,
-    /// Whether a reference the read resolved names an object header no path
-    /// of the view is at.
-    pub(crate) unnamed: bool,
+    /// Whether the read resolved a reference's name before the session gave
+    /// the view its names.
+    pub(crate) named: bool,
     /// The extents the read resolved for the opens it used, which those
     /// opens come to hold only with the read kept: one resolved while a
     /// source was not placed would outlive the read the session discards.
@@ -4512,7 +4542,7 @@ impl Hdf5Reader {
             intent: ReadIntent::Read,
             superblock_version: file.superblock_version,
             object_paths: file.object_paths,
-            search_stop: None,
+            naming: Naming::Session(None),
             datasets: DatasetTable::new(Vec::new()),
             unreadable: Default::default(),
             root_attributes: Default::default(),
@@ -4568,7 +4598,7 @@ impl Hdf5Reader {
             external_resolved,
             datatypes: _,
             object_paths: _,
-            search_stop: _,
+            naming: _,
             opens: _,
             peers,
             stamps: _,
@@ -4648,6 +4678,7 @@ impl Hdf5Reader {
                 .iter()
                 .map(|(&addr, path)| (addr, path.trim_start_matches('/').to_string()))
                 .collect(),
+            shallow: false,
         };
         for (path, addr) in roots {
             walk.child(path.clone(), *addr, path.matches('/').count());
@@ -4745,7 +4776,7 @@ impl Hdf5Reader {
             intent: origin.intent,
             superblock_version: sb.version,
             object_paths: catalog.object_paths(sb.root_group_object_header_address),
-            search_stop: catalog.search_stop(),
+            naming: Naming::Catalog(catalog.search_stop()),
             datasets: DatasetTable::new(catalog.datasets),
             unreadable: catalog.unreadable,
             root_attributes,
@@ -4820,7 +4851,7 @@ impl Hdf5Reader {
             intent: origin.intent,
             superblock_version: sb.version,
             object_paths: catalog.object_paths(root_obj_addr),
-            search_stop: catalog.search_stop(),
+            naming: Naming::Catalog(catalog.search_stop()),
             datasets: DatasetTable::new(catalog.datasets),
             unreadable: catalog.unreadable,
             root_attributes,
@@ -6630,7 +6661,23 @@ impl Hdf5Reader {
     /// for what it would reach only past where it stops.
     fn target_path(&self, addr: u64) -> crate::format::reference::TargetPath {
         use crate::format::reference::TargetPath;
-        match (self.path_for_object(addr), &self.search_stop) {
+        let stop = match &self.naming {
+            Naming::Catalog(stop) => stop,
+            Naming::Session(Some(session)) => {
+                return match (session.names.get(&addr), &session.stop) {
+                    (Some(path), _) => TargetPath::Named(path.clone()),
+                    (None, Some(why)) => TargetPath::SearchFailed(why.clone()),
+                    (None, None) => TargetPath::Unnamed,
+                };
+            }
+            Naming::Session(None) => {
+                if let Some(run) = &self.run {
+                    lock_cache(run).named = true;
+                }
+                return TargetPath::Unnamed;
+            }
+        };
+        match (self.path_for_object(addr), stop) {
             (Some("/"), _) => TargetPath::Named("/".to_string()),
             (_, Some(stop)) if !stop.reached.contains(&addr) => {
                 TargetPath::SearchFailed(stop.why.clone())
@@ -6638,6 +6685,48 @@ impl Hdf5Reader {
             (Some(path), _) => TargetPath::Named(path.to_string()),
             (None, _) => TargetPath::Unnamed,
         }
+    }
+
+    /// Gives a write session's view the names the session's search gives.
+    pub(crate) fn set_session_names(&mut self, names: SessionNames) {
+        self.naming = Naming::Session(Some(names));
+    }
+
+    /// What `H5G_get_name_by_addr`'s search meets at the object whose header
+    /// is at `addr` once it has compared that address and loads the header
+    /// (H5Gint.c:1067-1072 at eeba6ab8): why the header does not load, or,
+    /// for a group, its hard links as the search visits them.
+    pub(crate) fn search_visit(&self, addr: u64) -> Result<Option<GroupVisit>, String> {
+        let (header, format) = Self::read_object_header_full(&self.handle, &self.meta, addr)
+            .map_err(|e| e.to_string())?;
+        if !matches!(
+            Self::classify_object(&self.handle, &header, format, &self.meta, "", addr),
+            ObjectKind::Group
+        ) {
+            return Ok(None);
+        }
+        let mut walk = CatalogWalk {
+            handle: &self.handle,
+            meta: &self.meta,
+            catalog: Catalog::default(),
+            visited: Default::default(),
+            shallow: true,
+        };
+        walk.group(&header, "", 0);
+        let catalog = walk.finish();
+        let mut links: Vec<(usize, String, u64)> = catalog
+            .reached
+            .into_iter()
+            .map(|(addr, (order, name))| (order, name, addr))
+            .collect();
+        links.sort_unstable_by_key(|&(order, ..)| order);
+        Ok(Some(GroupVisit {
+            links: links
+                .into_iter()
+                .map(|(_, name, addr)| (name, addr))
+                .collect(),
+            stop: catalog.stop,
+        }))
     }
 
     /// How the object header of `path` stores each message it does not hold
@@ -6830,13 +6919,7 @@ impl Hdf5Reader {
             target,
         } = decoded;
         let path = match &file {
-            None => {
-                let path = self.target_path(address);
-                if let (TargetPath::Unnamed, Some(run)) = (&path, &self.run) {
-                    lock_cache(run).unnamed = true;
-                }
-                path
-            }
+            None => self.target_path(address),
             // `H5Rget_obj_name` fails when the file does not reopen
             // (H5R.c:1143 at eeba6ab8).
             Some(name) => match root.cross_file(Path::new(name)) {
@@ -7943,7 +8026,7 @@ impl Hdf5Reader {
         self.meta = meta;
         self.ext = ext;
         self.object_paths = catalog.object_paths(sb.root_group_object_header_address);
-        self.search_stop = catalog.search_stop();
+        self.naming = Naming::Catalog(catalog.search_stop());
         self.datasets = DatasetTable::new(catalog.datasets);
         self.unreadable = catalog.unreadable;
         self.root_link_storage = root_link_storage;

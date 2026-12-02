@@ -2,7 +2,7 @@
 //! a write session it gives what a read-only open gives. Fixtures from
 //! `fixtures/gen_kept_dataset_reads.py`.
 
-use rust_hdf5::{H5File, Selection};
+use rust_hdf5::{H5File, Selection, TargetPath};
 
 const LATEST: &str = "tests/fixtures/kept_dataset_reads.h5";
 const V1: &str = "tests/fixtures/kept_dataset_reads_v1.h5";
@@ -239,59 +239,36 @@ fn a_session_dataset_reads_a_kept_source() {
     file.close().unwrap();
 }
 
-/// A reference to a kept dataset names it by the session's paths, and the
-/// name opens it. libhdf5's search of this file fails at `nlink_bad` before
-/// it reaches either, in a read-only open as in a write session; this crate
-/// follows it in a read-only open only.
+fn failed(refs: &[rust_hdf5::Reference]) -> Vec<bool> {
+    refs.iter()
+        .map(|r| matches!(r.target_path(), Some(TargetPath::SearchFailed(_))))
+        .collect()
+}
+
+/// libhdf5's search of this file fails at `nlink_bad` before it reaches
+/// either kept dataset, in a write session as in a read-only open.
 #[test]
-fn a_reference_to_a_kept_dataset_names_it_in_a_write_session() {
-    let reads = |f: &H5File| {
-        f.dataset("refs")
-            .unwrap()
-            .read_references()
-            .unwrap()
-            .iter()
-            .take(2)
-            .map(|r| {
-                let path = r.path().unwrap().to_string();
-                let data = f.dataset(&path).unwrap().read_raw::<i32>().unwrap();
-                (path, data)
-            })
-            .collect::<Vec<_>>()
-    };
+fn a_reference_to_a_kept_dataset_fails_its_name_in_a_write_session() {
     let rw = H5File::open_rw(work_copy(LATEST)).unwrap();
-    assert_eq!(
-        reads(&rw),
-        [
-            ("/attr_bad".to_string(), vec![0, 1, 2, 3]),
-            ("/in_kept2/d".to_string(), vec![0, 1, 2]),
-        ]
-    );
+    let refs = rw.dataset("refs").unwrap().read_references().unwrap();
+    assert_eq!(failed(&refs), [true, true, false]);
+    assert_eq!(refs[2].path(), Some("/plain"));
     rw.close().unwrap();
 }
 
-/// A reference in an attribute names a kept dataset by the session's paths,
-/// whether or not the session's view holds the kept objects yet; see the
-/// test above for libhdf5's search.
+/// The same search for a reference in an attribute, whether or not the
+/// session's view holds the kept objects yet, and after a write.
 #[test]
-fn a_reference_attribute_to_a_kept_dataset_names_it_in_a_write_session() {
-    let named = |f: &H5File, ds: &str, attr: &str| {
-        let refs = f.dataset(ds).unwrap().attr(attr).unwrap();
-        let refs = refs.read_references().unwrap();
-        refs.iter()
-            .map(|r| r.path().map(str::to_string))
-            .collect::<Vec<_>>()
-    };
-    let want = [Some("/vds_kept".to_string())];
+fn a_reference_attribute_to_a_kept_dataset_fails_its_name_in_a_write_session() {
     let rw = H5File::open_rw(work_copy(LATEST)).unwrap();
-    assert_eq!(named(&rw, "plain", "rk"), want);
+    let rk = rw.dataset("plain").unwrap().attr("rk").unwrap();
+    assert_eq!(failed(&rk.read_references().unwrap()), [true]);
     let kept = rw.dataset("attr_bad").unwrap().attr("r").unwrap();
     rw.dataset_writer("plain")
         .unwrap()
         .write_raw(&[9i32; 4])
         .unwrap();
-    let after_write = kept.read_references().unwrap();
-    assert_eq!(after_write[0].path(), Some("/vds_kept"));
+    assert_eq!(failed(&kept.read_references().unwrap()), [true]);
     drop(kept);
     rw.close().unwrap();
 }

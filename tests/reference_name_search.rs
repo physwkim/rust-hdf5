@@ -2,7 +2,8 @@
 //! address, which fails once it meets an object header or a group's links it
 //! cannot read before it reaches the target (`H5G_get_name_by_addr`,
 //! H5Gname.c:1115 at eeba6ab8). Every answer here is the one libhdf5 1.14.6
-//! and 2.0 give. From `fixtures/gen_reference_name_search.py`.
+//! and 2.0 give, in a read-only open and in a write session. From
+//! `fixtures/gen_reference_name_search.py`.
 
 use std::path::{Path, PathBuf};
 
@@ -31,14 +32,21 @@ fn answers(refs: &[Reference]) -> Vec<String> {
 }
 
 fn names(kind: &str) -> Vec<String> {
-    let f = H5File::open(fixture(&format!("reference_name_search_{kind}"))).unwrap();
-    let refs = f
-        .root_group()
-        .attr("refs")
-        .unwrap()
-        .read_references()
-        .unwrap();
-    answers(&refs)
+    let path = fixture(&format!("reference_name_search_{kind}"));
+    let read = |f: H5File| {
+        let refs = f.root_group().attr("refs").unwrap();
+        answers(&refs.read_references().unwrap())
+    };
+    let work = std::env::temp_dir().join(format!(
+        "rust_hdf5_reference_name_search_{kind}_{}.h5",
+        std::process::id()
+    ));
+    std::fs::copy(&path, &work).unwrap();
+    let ro = read(H5File::open(&path).unwrap());
+    let rw = read(H5File::open_rw(&work).unwrap());
+    std::fs::remove_file(&work).ok();
+    assert_eq!(rw, ro, "{kind} in a write session");
+    ro
 }
 
 const F: &str = FAILED;

@@ -24,7 +24,7 @@ use crate::format::chunk_index::fixed_array::{
 };
 use crate::format::creation_order::CreationOrder;
 use crate::format::dense_attr::{build_dense_attribute_bodies, DenseAttributeBody};
-use crate::format::dense_link::build_counted_dense_links;
+use crate::format::dense_link::{build_counted_dense_links, name_hash};
 use crate::format::fractal_heap::HeapFilters;
 use crate::format::free_space::{
     self, FreeSection, FreeSpaceClass, FreeSpaceHeader, FreeSpaceManager,
@@ -85,7 +85,7 @@ use crate::io::file_handle::FileHandle;
 use crate::io::hyperslab::{for_each_contiguous_run, for_each_dual_run};
 use crate::io::reader::{
     resolve_link_value, CommittedDatatypeInfo, DatasetMessages, Hdf5Reader, HeldChunkCache,
-    LinkClass, LiveFile, ObjectAttributes, ReferenceStamps, Stamps,
+    LinkClass, LiveFile, ObjectAttributes, ReferenceStamps, SessionNames, Stamps,
 };
 use crate::io::symbol_table_io::{free_stab, write_stab, Stab, StabContents, StabLink, StabTarget};
 use crate::io::{FileMeta, IoResult};
@@ -1871,6 +1871,26 @@ enum LiveObjectKey {
     Datatype(String),
     /// Everything [`Hdf5Writer::kept_roots`] names.
     Kept,
+    /// The names [`Hdf5Writer::session_names`] gives.
+    Names,
+}
+
+/// Where a link the session's name search meets leads.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum NameStep {
+    /// An object whose header the file holds, at its address.
+    At(u64),
+    /// A group close writes for the first time, by index.
+    NewGroup(usize),
+}
+
+/// What [`Hdf5Writer::session_names`] has met so far.
+struct NameWalk {
+    names: HashMap<u64, String>,
+    seen: HashSet<NameStep>,
+    /// Each header of the file the session models, with its group's index
+    /// when it is a group's; `Some(None)` is a dataset or datatype.
+    modelled: HashMap<u64, Option<usize>>,
 }
 
 /// What a read in a write session's view is of.
@@ -11763,6 +11783,137 @@ impl Hdf5Writer {
         Ok(scope)
     }
 
+    /// What `H5G_get_name_by_addr` answers in the file as this session will
+    /// close it. Its visit goes depth-first from the root, through each
+    /// group's links in the order native iteration takes them, names an
+    /// object by the path it first reaches it by, and fails at the first
+    /// part it cannot read (H5Gint.c:1053-1125 at eeba6ab8). What the reopen
+    /// kept by its bytes is visited in the file, through `reader`.
+    fn session_names(&self, reader: &Hdf5Reader) -> SessionNames {
+        let mut walk = NameWalk {
+            names: HashMap::new(),
+            seen: HashSet::new(),
+            modelled: HashMap::new(),
+        };
+        for (gi, grp) in self.group_refs().into_iter().enumerate() {
+            let g = grp.lock();
+            if let (false, Some(addr)) = (g.deleted, self.group_on_disk(g.obj_header_addr)) {
+                walk.modelled.insert(addr, Some(gi));
+            }
+        }
+        for ds in self.dataset_refs() {
+            let m = ds.lock();
+            if let (false, Some(addr)) = (m.deleted, m.obj_header_written_addr) {
+                walk.modelled.insert(addr, None);
+            }
+        }
+        for t in self.committed_datatypes_vec() {
+            if t.written.is_some() {
+                walk.modelled.insert(t.addr(), None);
+            }
+        }
+        if let Some(root) = self.group_on_disk(self.scope_header_addr(LinkScope::Root)) {
+            walk.names.insert(root, "/".to_string());
+            walk.seen.insert(NameStep::At(root));
+        }
+        let stop = self.name_group(None, "", &mut walk, reader).err();
+        SessionNames {
+            names: walk.names,
+            stop,
+        }
+    }
+
+    /// [`session_names`](Self::session_names) through the group close writes
+    /// for `gi` (`None` = the root), reached by `prefix`.
+    fn name_group(
+        &self,
+        gi: Option<usize>,
+        prefix: &str,
+        walk: &mut NameWalk,
+        reader: &Hdf5Reader,
+    ) -> Result<(), String> {
+        let path = match gi {
+            None => String::new(),
+            Some(gi) => self.grp(gi).lock().name.trim_start_matches('/').to_string(),
+        };
+        let join = |at: &str, name: &str| match at {
+            "" => name.to_string(),
+            at => format!("{at}/{name}"),
+        };
+        for name in self.native_listing(&path) {
+            let at = join(prefix, &name);
+            match self.name_step(&join(&path, &name)) {
+                Some(NameStep::At(addr)) => self.name_object(addr, &at, walk, reader)?,
+                Some(step @ NameStep::NewGroup(gi)) if walk.seen.insert(step) => {
+                    self.name_group(Some(gi), &at, walk, reader)?
+                }
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// [`session_names`](Self::session_names) at the object whose header is
+    /// at `addr`, reached by `at`: unless seen before, named, then loaded,
+    /// and a group's links visited.
+    fn name_object(
+        &self,
+        addr: u64,
+        at: &str,
+        walk: &mut NameWalk,
+        reader: &Hdf5Reader,
+    ) -> Result<(), String> {
+        if !walk.seen.insert(NameStep::At(addr)) {
+            return Ok(());
+        }
+        walk.names.insert(addr, format!("/{at}"));
+        match walk.modelled.get(&addr) {
+            Some(&Some(gi)) => return self.name_group(Some(gi), at, walk, reader),
+            Some(None) => return Ok(()),
+            None => {}
+        }
+        let Some(visit) = reader.search_visit(addr)? else {
+            return Ok(());
+        };
+        for (i, (name, child)) in visit.links.iter().enumerate() {
+            if let Some((_, why)) = visit.stop.as_ref().filter(|(stop, _)| *stop == i) {
+                return Err(why.clone());
+            }
+            self.name_object(*child, &format!("{at}/{name}"), walk, reader)?;
+        }
+        visit.stop.map_or(Ok(()), |(_, why)| Err(why))
+    }
+
+    /// Where the link at `path` (no leading `/`) leads the name search, or
+    /// `None` for a link it does not follow or an object close has yet to
+    /// write a header for, which no reference names.
+    fn name_step(&self, path: &str) -> Option<NameStep> {
+        match self.held_at(path)? {
+            Held::Dataset(i) | Held::HardLink(_, HardLinkTarget::Dataset(i)) => {
+                self.ds(i).lock().obj_header_written_addr.map(NameStep::At)
+            }
+            Held::Group(gi) | Held::HardLink(_, HardLinkTarget::Group(gi)) => {
+                let addr = self.grp(gi).lock().obj_header_addr;
+                Some(
+                    self.group_on_disk(addr)
+                        .map_or(NameStep::NewGroup(gi), NameStep::At),
+                )
+            }
+            Held::Datatype(i, _) => {
+                let types = self.committed_datatypes.lock();
+                types[i]
+                    .written
+                    .is_some()
+                    .then(|| NameStep::At(types[i].addr()))
+            }
+            Held::PreservedLink(slot) => match self.preserved_links.lock().get(slot)?.link.target {
+                LinkTarget::Hard { address } => Some(NameStep::At(address)),
+                _ => None,
+            },
+            Held::SymbolicLink(_) => None,
+        }
+    }
+
     /// Catalogs in `reader` the objects the reopen kept by their bytes, each
     /// with the attributes this session holds for it once it wrote one.
     fn place_kept(&self, reader: &mut Hdf5Reader) -> IoResult<()> {
@@ -12119,6 +12270,35 @@ impl Hdf5Writer {
             members.sort_by(|a, b| a.link.name.cmp(&b.link.name));
         }
         members
+    }
+
+    /// The link names of the live group at `path`, empty when there is none,
+    /// in the order native iteration walks them once this session closes,
+    /// which `H5G_get_name_by_addr`'s visit takes (H5Gname.c:1115 at
+    /// eeba6ab8): a compact group's link messages as close writes them
+    /// (`H5G__link_sort_table` leaves them, H5Glink.c:472), a dense group's
+    /// name index by hash then name (`H5G__dense_btree2_name_compare`), a
+    /// symbol table's B-tree by name (`H5G__node_cmp3`).
+    fn native_listing(&self, path: &str) -> Vec<String> {
+        let path = path.trim_matches('/');
+        let (scope, order) = if path.is_empty() {
+            (LinkScope::Root, self.root_track_order.links)
+        } else {
+            match self.live_group_named(path) {
+                Some(gi) => (LinkScope::Group(gi), self.grp(gi).lock().track_order.links),
+                None => return Vec::new(),
+            }
+        };
+        let mut members = self.group_members(scope);
+        if self.uses_symbol_table(scope) {
+            members.sort_by(|a, b| a.link.name.as_bytes().cmp(b.link.name.as_bytes()));
+        } else if self.links_need_dense(scope, &self.group_links(scope, order)) {
+            members.sort_by(|a, b| {
+                let (a, b) = (&a.link.name, &b.link.name);
+                (name_hash(a), a.as_bytes()).cmp(&(name_hash(b), b.as_bytes()))
+            });
+        }
+        members.into_iter().map(|m| m.link.name).collect()
     }
 
     /// The links close writes for `scope`, stamped with the creation order
@@ -20546,6 +20726,9 @@ impl Hdf5Writer {
             for &addr in &run.loaded_headers {
                 self.record_loaded_header(addr);
             }
+            if self.give_names(view, &run) {
+                continue;
+            }
             let mut back: Vec<usize> = run
                 .reached_sources
                 .iter()
@@ -20607,6 +20790,9 @@ impl Hdf5Writer {
             for &addr in &run.loaded_headers {
                 self.record_loaded_header(addr);
             }
+            if self.give_names(view, &run) {
+                continue;
+            }
             if !self.reached_kept(view, &run) {
                 run.hold_extents();
                 return result;
@@ -20620,15 +20806,24 @@ impl Hdf5Writer {
     }
 
     /// Whether a read in `view` reached what the reopen kept by its bytes
-    /// without the view holding it: a source by a kept path, or a reference
-    /// no path of the view names.
+    /// without the view holding it: a source by a kept path.
     fn reached_kept(&self, view: &LiveView, run: &crate::io::reader::LiveRun) -> bool {
         !view.objects.contains(&LiveObjectKey::Kept)
-            && (run
+            && run
                 .reached_sources
                 .iter()
                 .any(|n| self.kept_link(n).is_some())
-                || run.unnamed && !self.kept_roots().is_empty())
+    }
+
+    /// Gives `view` the session's names when the read `run` met a reference
+    /// before it had them; whether it did, and so the read is to run again.
+    fn give_names(&self, view: &mut LiveView, run: &crate::io::reader::LiveRun) -> bool {
+        if !run.named || !view.objects.insert(LiveObjectKey::Names) {
+            return false;
+        }
+        let names = self.session_names(&view.reader);
+        view.reader.set_session_names(names);
+        true
     }
 
     fn forget_live_view(&mut self) {
