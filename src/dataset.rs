@@ -774,7 +774,7 @@ impl<T: H5Type> DatasetBuilder<T> {
             (committed, &ds.info)
         {
             if same_inner(&type_file, &file_inner) {
-                let inner = borrow_inner(&file_inner);
+                let inner = borrow_inner(&file_inner)?;
                 if let H5FileInner::Writer(writer) = &*inner {
                     writer.share_committed_type(*index, share);
                 }
@@ -808,7 +808,7 @@ impl<T: H5Type> DatasetBuilder<T> {
             ));
         }
         let (file, path) = route(&self.file_inner, path)?;
-        let inner = borrow_inner(&file);
+        let inner = borrow_inner(&file)?;
         let (share, datatype) = match &*inner {
             H5FileInner::Writer(writer) => writer.committed_datatype_for_share(&path)?,
             H5FileInner::Reader(_) => {
@@ -830,7 +830,7 @@ impl<T: H5Type> DatasetBuilder<T> {
         let datatype = if let Some(kind) = self.references {
             // The element is measured in file addresses, and only the writer
             // knows how wide one is for this file.
-            let inner = borrow_inner(&self.file_inner);
+            let inner = borrow_inner(&self.file_inner)?;
             match &*inner {
                 H5FileInner::Writer(writer) => kind.datatype(writer.ctx()),
                 H5FileInner::Reader(_) => {
@@ -1045,7 +1045,7 @@ impl<T: H5Type> DatasetBuilder<T> {
             }
 
             let (index, parts) = {
-                let inner = borrow_inner(&self.file_inner);
+                let inner = borrow_inner(&self.file_inner)?;
                 match &*inner {
                     H5FileInner::Writer(writer) => {
                         let idx = writer.create_compact_dataset(&full_name, datatype, space)?;
@@ -1082,7 +1082,7 @@ impl<T: H5Type> DatasetBuilder<T> {
 
         if !self.virtual_mappings.is_empty() {
             let (index, parts) = {
-                let inner = borrow_inner(&self.file_inner);
+                let inner = borrow_inner(&self.file_inner)?;
                 match &*inner {
                     H5FileInner::Writer(writer) => {
                         let idx = writer.create_virtual_dataset(
@@ -1152,7 +1152,7 @@ impl<T: H5Type> DatasetBuilder<T> {
             // forces the newer message whatever the bound says.
             let chunk_bytes =
                 crate::io::writer::byte_len(&chunk_u64, element_size as u64, "chunk")?;
-            let v110_indexing = match &*borrow_inner(&self.file_inner) {
+            let v110_indexing = match &*borrow_inner(&self.file_inner)? {
                 H5FileInner::Writer(writer) => {
                     writer.uses_v110_chunk_indexing(self.dont_filter_partial_chunks, chunk_bytes)
                 }
@@ -1187,7 +1187,7 @@ impl<T: H5Type> DatasetBuilder<T> {
             };
 
             let (index, parts) = {
-                let inner = borrow_inner(&self.file_inner);
+                let inner = borrow_inner(&self.file_inner)?;
                 match &*inner {
                     H5FileInner::Writer(writer) => {
                         let idx = if kind == ChunkIndexKind::BtreeV1 {
@@ -1331,7 +1331,7 @@ impl<T: H5Type> DatasetBuilder<T> {
                 None => DatasetAccess::new(),
             };
             let (index, parts) = {
-                let inner = borrow_inner(&self.file_inner);
+                let inner = borrow_inner(&self.file_inner)?;
                 match &*inner {
                     H5FileInner::Writer(writer) => {
                         let idx = match self.external.as_deref() {
@@ -2116,8 +2116,12 @@ impl H5Dataset {
     /// session such a handle names an object the reopen kept by its bytes,
     /// and the refusal says why it was kept.
     fn refuse_write(&self, what: impl Into<String>) -> Hdf5Error {
+        let inner = match borrow_inner(&self.file_inner) {
+            Ok(inner) => inner,
+            Err(e) => return e,
+        };
         if let (DatasetInfo::Reader { name, .. }, H5FileInner::Writer(writer)) =
-            (&self.info, &*borrow_inner(&self.file_inner))
+            (&self.info, &*inner)
         {
             if let Some(e) = kept_refusal(writer, name) {
                 return e;
@@ -2129,7 +2133,7 @@ impl H5Dataset {
     /// `read` runs under the file borrow and, in write mode, the dataset's
     /// op lock: it must not call back into a handle of the same file.
     fn read_with<R>(&self, mut read: impl FnMut(&Hdf5Reader, &str) -> Result<R>) -> Result<R> {
-        let inner = borrow_inner(&self.file_inner);
+        let inner = borrow_inner(&self.file_inner)?;
         match (&*inner, &self.info) {
             (H5FileInner::Reader(reader), DatasetInfo::Reader { name, .. }) => read(reader, name),
             (H5FileInner::Writer(writer), DatasetInfo::Writer { index, .. }) => {
@@ -2146,29 +2150,30 @@ impl H5Dataset {
         self.read_with(|reader, name| Ok(f(reader.dataset_info(name)?)))
     }
 
-    /// Return the dataset dimensions.
-    pub fn shape(&self) -> Vec<u64> {
+    /// Return the dataset dimensions. In write mode they are the live
+    /// extent, which a file whose writer has failed refuses to give.
+    pub fn shape(&self) -> Result<Vec<u64>> {
         match &self.info {
-            DatasetInfo::Writer { index, .. } => match &*borrow_inner(&self.file_inner) {
-                H5FileInner::Writer(writer) => writer.dataset_space_dims(*index),
-                _ => Vec::new(),
+            DatasetInfo::Writer { index, .. } => match &*borrow_inner(&self.file_inner)? {
+                H5FileInner::Writer(writer) => Ok(writer.dataset_space_dims(*index)),
+                _ => Err(Hdf5Error::InvalidState("file is closed".into())),
             },
             DatasetInfo::Reader {
                 shape: ReaderShape::Stored(shape),
                 ..
-            } => shape.clone(),
+            } => Ok(shape.clone()),
             DatasetInfo::Reader {
                 shape: ReaderShape::Virtual(stored),
                 ..
-            } => self
+            } => Ok(self
                 .read_with(|reader, name| Ok(reader.dataset_shape(name)?))
-                .unwrap_or_else(|_| stored.clone()),
+                .unwrap_or_else(|_| stored.clone())),
         }
     }
 
     /// Return the number of dimensions (rank) of the dataset.
-    pub fn ndims(&self) -> usize {
-        self.shape().len()
+    pub fn ndims(&self) -> Result<usize> {
+        Ok(self.shape()?.len())
     }
 
     /// Return the total number of elements in the dataset.
@@ -2177,11 +2182,11 @@ impl H5Dataset {
     /// whose `shape()` is the same empty `Vec` but which holds exactly one
     /// element, so `shape().iter().product()` cannot be used here.
     /// `u64::MAX` for an extent whose count does not fit `u64`.
-    pub fn total_elements(&self) -> u64 {
+    pub fn total_elements(&self) -> Result<u64> {
         if self.is_null() {
-            return 0;
+            return Ok(0);
         }
-        crate::format::messages::dataspace::element_count(&self.shape()).unwrap_or(u64::MAX)
+        Ok(crate::format::messages::dataspace::element_count(&self.shape()?).unwrap_or(u64::MAX))
     }
 
     /// Return the size of one element in bytes.
@@ -2518,7 +2523,7 @@ impl H5Dataset {
             DatasetInfo::Writer { index, .. } => crate::io::writer::AttrTarget::Dataset(*index),
             DatasetInfo::Reader { name, .. } => crate::io::writer::AttrTarget::Kept(name),
         };
-        match &*borrow_inner(&self.file_inner) {
+        match &*borrow_inner(&self.file_inner)? {
             H5FileInner::Writer(writer) => {
                 writer.set_attribute(target, attr)?;
                 Ok(())
@@ -2558,7 +2563,7 @@ impl H5Dataset {
                         "cannot write to a NULL dataspace dataset".into(),
                     ));
                 }
-                let total_elements = element_count(&self.shape(), "dataset")?;
+                let total_elements = element_count(&self.shape()?, "dataset")?;
                 if data.len() != total_elements {
                     return Err(Hdf5Error::InvalidState(format!(
                         "data length {} does not match dataset size {}",
@@ -2583,7 +2588,7 @@ impl H5Dataset {
                 let host =
                     unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, byte_len) };
                 let datatype = {
-                    let inner = borrow_inner(&self.file_inner);
+                    let inner = borrow_inner(&self.file_inner)?;
                     match &*inner {
                         H5FileInner::Writer(writer) => writer.dataset_datatype(*index),
                         _ => {
@@ -2602,7 +2607,7 @@ impl H5Dataset {
                     return self.write_full_image_chunked(*index, kind, &stored, *element_size);
                 }
 
-                let inner = borrow_inner(&self.file_inner);
+                let inner = borrow_inner(&self.file_inner)?;
                 match &*inner {
                     H5FileInner::Writer(writer) => {
                         writer.write_dataset_raw(*index, &stored)?;
@@ -2670,7 +2675,7 @@ impl H5Dataset {
                         "cannot write to a NULL dataspace dataset".into(),
                     ));
                 }
-                let expected = element_count(&self.shape(), "dataset")?.checked_mul(*element_size);
+                let expected = element_count(&self.shape()?, "dataset")?.checked_mul(*element_size);
                 if Some(bytes.len()) != expected {
                     return Err(Hdf5Error::InvalidState(format!(
                         "raw byte length {} does not match dataset size {:?} \
@@ -2685,7 +2690,7 @@ impl H5Dataset {
                     // (same path as write_raw, carrier-agnostic bytes).
                     return self.write_full_image_chunked(*index, kind, bytes, *element_size);
                 }
-                let inner = borrow_inner(&self.file_inner);
+                let inner = borrow_inner(&self.file_inner)?;
                 match &*inner {
                     H5FileInner::Writer(writer) => {
                         writer.write_dataset_raw(*index, bytes)?;
@@ -2718,7 +2723,7 @@ impl H5Dataset {
         bytes: &[u8],
         element_size: usize,
     ) -> Result<()> {
-        let inner = borrow_inner(&self.file_inner);
+        let inner = borrow_inner(&self.file_inner)?;
         let writer = match &*inner {
             H5FileInner::Writer(w) => w,
             _ => {
@@ -3019,7 +3024,7 @@ impl H5Dataset {
                     ));
                 }
 
-                let inner = borrow_inner(&self.file_inner);
+                let inner = borrow_inner(&self.file_inner)?;
                 match &*inner {
                     H5FileInner::Writer(writer) => {
                         // One op: the slot decode and the write see the same
@@ -3103,7 +3108,7 @@ impl H5Dataset {
                     ));
                 }
 
-                let inner = borrow_inner(&self.file_inner);
+                let inner = borrow_inner(&self.file_inner)?;
                 match &*inner {
                     H5FileInner::Writer(writer) => {
                         // One op: the slot decode and the write see the same
@@ -3236,7 +3241,7 @@ impl H5Dataset {
                     )));
                 };
                 let coords: Vec<u64> = chunk_coords.to_vec();
-                let inner = borrow_inner(&self.file_inner);
+                let inner = borrow_inner(&self.file_inner)?;
                 let writer = match &*inner {
                     H5FileInner::Writer(w) => w,
                     _ => {
@@ -3319,7 +3324,7 @@ impl H5Dataset {
                 }
                 let pairs: Vec<(u64, &[u8])> =
                     chunks.iter().map(|(idx, data)| ((*idx), *data)).collect();
-                let inner = borrow_inner(&self.file_inner);
+                let inner = borrow_inner(&self.file_inner)?;
                 match &*inner {
                     H5FileInner::Writer(writer) => {
                         writer.write_chunks_batch(*index, &pairs)?;
@@ -3380,7 +3385,7 @@ impl H5Dataset {
                 let ds_index = *index;
                 let es = *element_size;
 
-                let inner = borrow_inner(&self.file_inner);
+                let inner = borrow_inner(&self.file_inner)?;
                 let writer = match &*inner {
                     H5FileInner::Writer(w) => w,
                     _ => {
@@ -3514,7 +3519,7 @@ impl H5Dataset {
                 }
 
                 let dims_u64: Vec<u64> = new_dims.to_vec();
-                let inner = borrow_inner(&self.file_inner);
+                let inner = borrow_inner(&self.file_inner)?;
                 match &*inner {
                     H5FileInner::Writer(writer) => {
                         writer.extend_dataset(*index, &dims_u64)?;
@@ -3546,7 +3551,7 @@ impl H5Dataset {
         match &self.info {
             DatasetInfo::Writer { index, .. } => {
                 let dims_u64: Vec<u64> = new_dims.to_vec();
-                let inner = borrow_inner(&self.file_inner);
+                let inner = borrow_inner(&self.file_inner)?;
                 match &*inner {
                     H5FileInner::Writer(writer) => {
                         writer.set_dataset_extent(*index, &dims_u64)?;
@@ -3565,7 +3570,7 @@ impl H5Dataset {
     pub fn flush(&self) -> Result<()> {
         match &self.info {
             DatasetInfo::Writer { index, .. } => {
-                let inner = borrow_inner(&self.file_inner);
+                let inner = borrow_inner(&self.file_inner)?;
                 match &*inner {
                     H5FileInner::Writer(writer) => {
                         writer.flush_dataset(*index)?;
@@ -3759,7 +3764,7 @@ impl H5Dataset {
                 let starts_u64: Vec<u64> = starts.to_vec();
                 let counts_u64: Vec<u64> = counts.to_vec();
 
-                let inner = borrow_inner(&self.file_inner);
+                let inner = borrow_inner(&self.file_inner)?;
                 let H5FileInner::Writer(writer) = &*inner else {
                     return Err(Hdf5Error::InvalidState(
                         "file is no longer in write mode".into(),
@@ -3819,7 +3824,7 @@ impl H5Dataset {
     pub fn write_vlen_strings_slice(&self, start: u64, strings: &[&str]) -> Result<()> {
         match &self.info {
             DatasetInfo::Writer { index, .. } => {
-                let inner = borrow_inner(&self.file_inner);
+                let inner = borrow_inner(&self.file_inner)?;
                 match &*inner {
                     H5FileInner::Writer(writer) => {
                         writer.write_vlen_strings_slice(*index, start, strings)?;
@@ -3864,7 +3869,7 @@ impl H5Dataset {
     pub fn write_object_references(&self, paths: &[&str]) -> Result<()> {
         match &self.info {
             DatasetInfo::Writer { index, .. } => {
-                let inner = borrow_inner(&self.file_inner);
+                let inner = borrow_inner(&self.file_inner)?;
                 match &*inner {
                     H5FileInner::Writer(writer) => {
                         writer.write_object_references(*index, 0, paths)?;
@@ -3896,7 +3901,7 @@ impl H5Dataset {
     /// ```
     pub fn set_scale(&self, name: Option<&str>) -> Result<()> {
         let index = self.writer_index("set_scale")?;
-        let inner = borrow_inner(&self.file_inner);
+        let inner = borrow_inner(&self.file_inner)?;
         match &*inner {
             H5FileInner::Writer(writer) => Ok(writer.set_dimension_scale(index, name)?),
             _ => Err(Hdf5Error::InvalidState(
@@ -3932,7 +3937,7 @@ impl H5Dataset {
                 "the dimension scale belongs to another file".into(),
             ));
         }
-        let inner = borrow_inner(&self.file_inner);
+        let inner = borrow_inner(&self.file_inner)?;
         match &*inner {
             H5FileInner::Writer(writer) => Ok(writer.attach_dimension_scale(did, dsid, axis)?),
             _ => Err(Hdf5Error::InvalidState(
@@ -3982,7 +3987,7 @@ impl H5Dataset {
     pub fn write_region_references(&self, targets: &[(&str, Selection)]) -> Result<()> {
         match &self.info {
             DatasetInfo::Writer { index, .. } => {
-                let inner = borrow_inner(&self.file_inner);
+                let inner = borrow_inner(&self.file_inner)?;
                 match &*inner {
                     H5FileInner::Writer(writer) => {
                         writer.write_region_references(*index, 0, targets)?;
@@ -4041,7 +4046,7 @@ impl H5Dataset {
     fn write_revised_references(&self, targets: &[(&str, ReferenceTarget)]) -> Result<()> {
         match &self.info {
             DatasetInfo::Writer { index, .. } => {
-                let inner = borrow_inner(&self.file_inner);
+                let inner = borrow_inner(&self.file_inner)?;
                 match &*inner {
                     H5FileInner::Writer(writer) => {
                         writer.write_revised_references(*index, 0, targets)?;
@@ -4416,7 +4421,7 @@ impl H5Dataset {
     /// # use rust_hdf5::H5File;
     /// let file = H5File::open("data.h5").unwrap();
     /// let ds = file.dataset("frames").unwrap();
-    /// let n = usize::try_from(ds.shape().iter().product::<u64>()).unwrap();
+    /// let n = usize::try_from(ds.shape().unwrap().iter().product::<u64>()).unwrap();
     /// let mut buf = vec![0u16; n];           // or a pinned host allocation
     /// ds.read_raw_into(&mut buf).unwrap();
     /// ```
@@ -4458,7 +4463,8 @@ impl H5Dataset {
     /// # use rust_hdf5::H5File;
     /// let file = H5File::open("vol.h5").unwrap();
     /// let ds = file.dataset("vol").unwrap();   // shape [nz, ny, nx]
-    /// let (ny, nx) = (ds.shape()[1], ds.shape()[2]);
+    /// let shape = ds.shape().unwrap();
+    /// let (ny, nx) = (shape[1], shape[2]);
     /// let mut frame = vec![0f32; usize::try_from(ny * nx).unwrap()]; // or a pinned host allocation
     /// ds.read_slice_into(&mut frame, &[5, 0, 0], &[1, ny, nx]).unwrap();
     /// ```
@@ -5126,7 +5132,7 @@ mod tests {
         let chunk: Vec<u8> = (0i32..16).flat_map(|v| v.to_le_bytes()).collect();
         // Chunk row 2 spans elements 8..12 of a dimension that stops at 10.
         ds.write_chunk_at(&[2, 0], &chunk).unwrap();
-        assert_eq!(ds.shape(), vec![10, 4]);
+        assert_eq!(ds.shape().unwrap(), vec![10, 4]);
         file.close().unwrap();
 
         let file = H5File::open(&path).unwrap();
@@ -5159,7 +5165,7 @@ mod tests {
         let chunk: Vec<u8> = (0i32..64).flat_map(|v| v.to_le_bytes()).collect();
         // Chunk plane 2 spans elements 8..12 of a dimension that stops at 10.
         ds.write_chunk_at(&[2, 0, 0], &chunk).unwrap();
-        assert_eq!(ds.shape(), vec![10, 4, 4]);
+        assert_eq!(ds.shape().unwrap(), vec![10, 4, 4]);
         file.close().unwrap();
 
         let file = H5File::open(&path).unwrap();
@@ -5239,7 +5245,7 @@ mod tests {
                 .unwrap_err()
                 .to_string();
             assert!(err.contains("only for chunked datasets"), "{which}: {err}");
-            assert_eq!(ds.shape(), vec![10], "{which}");
+            assert_eq!(ds.shape().unwrap(), vec![10], "{which}");
         }
         file.close().unwrap();
         std::fs::remove_dir_all(&dir).ok();
@@ -5363,7 +5369,7 @@ mod tests {
         {
             let file = H5File::open(&path).unwrap();
             let ds = file.dataset("grid").unwrap();
-            assert_eq!(ds.shape(), vec![7, 5]);
+            assert_eq!(ds.shape().unwrap(), vec![7, 5]);
             assert_eq!(ds.chunk_dims(), Some(vec![3, 2]));
             assert_eq!(ds.read_raw::<i32>().unwrap(), data);
         }
@@ -5421,7 +5427,7 @@ mod tests {
         {
             let file = H5File::open(&path).unwrap();
             let ds = file.dataset("stream").unwrap();
-            assert_eq!(ds.shape(), vec![5, 4]);
+            assert_eq!(ds.shape().unwrap(), vec![5, 4]);
             assert_eq!(ds.read_raw::<i32>().unwrap(), data);
         }
         std::fs::remove_file(&path).ok();
@@ -5454,7 +5460,7 @@ mod tests {
         {
             let file = H5File::open(&path).unwrap();
             let ds = file.dataset("vol").unwrap();
-            assert_eq!(ds.shape(), vec![5, 4, 3]);
+            assert_eq!(ds.shape().unwrap(), vec![5, 4, 3]);
             assert_eq!(ds.chunk_dims(), Some(vec![2, 3, 2]));
             assert_eq!(ds.read_raw::<i32>().unwrap(), data);
         }
@@ -5476,7 +5482,7 @@ mod tests {
         {
             let file = H5File::open(&path).unwrap();
             let ds = file.dataset("seq").unwrap();
-            assert_eq!(ds.shape(), vec![10]);
+            assert_eq!(ds.shape().unwrap(), vec![10]);
             let readback = ds.read_raw::<u8>().unwrap();
             assert_eq!(readback, data);
         }
@@ -5503,7 +5509,7 @@ mod tests {
         {
             let file = H5File::open(&path).unwrap();
             let ds = file.dataset("matrix").unwrap();
-            assert_eq!(ds.shape(), vec![2, 3]);
+            assert_eq!(ds.shape().unwrap(), vec![2, 3]);
             let readback = ds.read_raw::<i32>().unwrap();
             assert_eq!(readback, data);
         }
@@ -5530,7 +5536,7 @@ mod tests {
         {
             let file = H5File::open(&path).unwrap();
             let ds = file.dataset("cube").unwrap();
-            assert_eq!(ds.shape(), vec![2, 3, 4]);
+            assert_eq!(ds.shape().unwrap(), vec![2, 3, 4]);
             let readback = ds.read_raw::<f64>().unwrap();
             assert_eq!(readback, data);
         }
@@ -5722,7 +5728,7 @@ mod tests {
             .shape([5, 10, 3])
             .create("tensor")
             .unwrap();
-        assert_eq!(ds.shape(), vec![5, 10, 3]);
+        assert_eq!(ds.shape().unwrap(), vec![5, 10, 3]);
 
         std::fs::remove_file(&path).ok();
     }
@@ -5764,7 +5770,7 @@ mod tests {
     where
         T: crate::types::H5Type + Copy + std::fmt::Debug + PartialEq + Default,
     {
-        let n = usize::try_from(ds.shape().iter().product::<u64>()).unwrap();
+        let n = usize::try_from(ds.shape().unwrap().iter().product::<u64>()).unwrap();
         let want_full = ds.read_raw::<T>().unwrap();
         let mut got_full = vec![T::default(); n];
         ds.read_raw_into::<T>(&mut got_full).unwrap();
@@ -6302,7 +6308,7 @@ mod tests {
             use crate::format::messages::datatype::DatatypeMessage;
             let file = H5File::open(&path).unwrap();
             let ds = file.dataset("data").unwrap();
-            assert_eq!(ds.shape(), vec![4]);
+            assert_eq!(ds.shape().unwrap(), vec![4]);
             let readback = ds.read_raw::<u8>().unwrap();
             assert_eq!(readback, vec![1u8, 2, 3, 4]);
 
@@ -6435,7 +6441,7 @@ mod tests {
         {
             let file = H5File::open(&path).unwrap();
             let ds = file.dataset("data").unwrap();
-            assert_eq!(ds.shape(), vec![3, 3]);
+            assert_eq!(ds.shape().unwrap(), vec![3, 3]);
             let all = ds.read_raw::<f64>().unwrap();
             assert_eq!(all, vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);
         }
@@ -6467,7 +6473,7 @@ mod tests {
         {
             let file = H5File::open(&path).unwrap();
             let ds = file.dataset("values").unwrap();
-            assert_eq!(ds.shape(), vec![8]);
+            assert_eq!(ds.shape().unwrap(), vec![8]);
             let all = ds.read_raw::<i32>().unwrap();
             assert_eq!(all, vec![10, 20, 30, 40, 50, 60, 70, 80]);
         }
@@ -6497,7 +6503,7 @@ mod tests {
         {
             let file = H5File::open(&path).unwrap();
             let ds = file.dataset("vals").unwrap();
-            assert_eq!(ds.shape(), vec![5]);
+            assert_eq!(ds.shape().unwrap(), vec![5]);
             let all = ds.read_raw::<f64>().unwrap();
             // The full dataset is 2 chunks * 4 = 8 elements; shape says 5
             // read_raw reads total shape elements
@@ -6546,7 +6552,7 @@ mod tests {
 
         let file = H5File::open(&path).unwrap();
         let ds = file.dataset("values").unwrap();
-        assert_eq!(ds.shape(), vec![6, 3]);
+        assert_eq!(ds.shape().unwrap(), vec![6, 3]);
         assert_eq!(
             ds.read_raw::<i32>().unwrap(),
             (1..=18).collect::<Vec<i32>>()
@@ -6902,7 +6908,7 @@ mod tests {
         {
             let file = H5File::open(&path).unwrap();
             let ds = file.dataset("d").unwrap();
-            assert_eq!(ds.shape(), vec![6, 8]);
+            assert_eq!(ds.shape().unwrap(), vec![6, 8]);
             let mut want = vec![7i32; 48];
             want[9] = 1;
             want[10] = 2;
@@ -6946,7 +6952,7 @@ mod tests {
         {
             let file = H5File::open(&path).unwrap();
             let ds = file.dataset("grid").unwrap();
-            assert_eq!(ds.shape(), vec![4, 4]);
+            assert_eq!(ds.shape().unwrap(), vec![4, 4]);
             assert_eq!(ds.read_raw::<i32>().unwrap(), (0..16).collect::<Vec<i32>>());
         }
         std::fs::remove_file(&path).ok();
@@ -6987,7 +6993,7 @@ mod tests {
         {
             let file = H5File::open(&path).unwrap();
             let ds = file.dataset("v").unwrap();
-            assert_eq!(ds.shape(), vec![3, 8, 8]);
+            assert_eq!(ds.shape().unwrap(), vec![3, 8, 8]);
             assert_eq!(
                 ds.read_raw::<i32>().unwrap(),
                 (0..192).collect::<Vec<i32>>()
@@ -7846,7 +7852,7 @@ mod tests {
         }
         let file = H5File::open(&path).unwrap();
         let ds = file.dataset("grid").unwrap();
-        assert_eq!(ds.shape(), vec![4, 4]);
+        assert_eq!(ds.shape().unwrap(), vec![4, 4]);
         let all = ds.read_raw::<i32>().unwrap();
         // Chunk (0,0) occupies rows 0..2, columns 0..2.
         assert_eq!([all[0], all[1], all[4], all[5]], [0, 1, 2, 3]);
@@ -8442,7 +8448,7 @@ mod tests {
         }
         let file = H5File::open(&path).unwrap();
         let ds = file.dataset("notes").unwrap();
-        assert_eq!(ds.shape(), vec![4]);
+        assert_eq!(ds.shape().unwrap(), vec![4]);
         assert_eq!(
             ds.read_vlen_strings().unwrap(),
             vec!["a", "replacement", "c", "d"]
@@ -8506,7 +8512,7 @@ mod tests {
         }
         let file = H5File::open(&path).unwrap();
         let ds = file.dataset("notes").unwrap();
-        assert_eq!(ds.shape(), vec![6]);
+        assert_eq!(ds.shape().unwrap(), vec![6]);
         assert_eq!(
             ds.read_vlen_strings().unwrap(),
             vec!["v0", "x", "y", "z", "v4", "v5"]
@@ -8926,7 +8932,7 @@ mod tests {
         {
             let file = H5File::open(&path).unwrap();
             let ds = file.dataset("d").unwrap();
-            assert_eq!(ds.shape(), vec![5, 3]);
+            assert_eq!(ds.shape().unwrap(), vec![5, 3]);
             assert_eq!(
                 ds.read_raw::<i32>().unwrap(),
                 (1..=15).collect::<Vec<i32>>()
@@ -8958,7 +8964,7 @@ mod tests {
         {
             let file = H5File::open(&path).unwrap();
             let ds = file.dataset("d").unwrap();
-            assert_eq!(ds.shape(), vec![3, 8]);
+            assert_eq!(ds.shape().unwrap(), vec![3, 8]);
             assert_eq!(ds.read_raw::<i32>().unwrap(), (0..24).collect::<Vec<i32>>());
         }
         std::fs::remove_file(&path).ok();
@@ -9010,7 +9016,7 @@ mod tests {
         {
             let file = H5File::open(&path).unwrap();
             let ds = file.dataset("d").unwrap();
-            assert_eq!(ds.shape(), vec![6, 3]);
+            assert_eq!(ds.shape().unwrap(), vec![6, 3]);
             assert_eq!(ds.read_raw::<i32>().unwrap(), (0..18).collect::<Vec<i32>>());
         }
         std::fs::remove_file(&path).ok();
@@ -9042,7 +9048,7 @@ mod tests {
         {
             let file = H5File::open(&path).unwrap();
             let ds = file.dataset("d").unwrap();
-            assert_eq!(ds.shape(), vec![4, 6]);
+            assert_eq!(ds.shape().unwrap(), vec![4, 6]);
             // Row-major [4,6]: row r is [r*3 .. r*3+3) from the first write
             // then [12 + r*3 ..) from the second.
             let mut expect = Vec::new();
@@ -9095,7 +9101,7 @@ mod tests {
             .max_shape(&[Some(4), None])
             .create("d")
             .unwrap();
-        assert_eq!(ds.shape(), vec![4, 0]);
+        assert_eq!(ds.shape().unwrap(), vec![4, 0]);
 
         // Write, then extend and write again: if the linear index were
         // recomputed from the *current* extent instead of the maximum one,
@@ -9507,14 +9513,14 @@ mod tests {
 
         let empty = file.dataset("empty").unwrap();
         assert!(empty.is_null());
-        assert_eq!(empty.shape(), Vec::<u64>::new());
-        assert_eq!(empty.total_elements(), 0);
+        assert_eq!(empty.shape().unwrap(), Vec::<u64>::new());
+        assert_eq!(empty.total_elements().unwrap(), 0);
         assert_eq!(empty.read_raw_bytes().unwrap(), Vec::<u8>::new());
 
         let scalar = file.dataset("scalar").unwrap();
         assert!(!scalar.is_null());
-        assert_eq!(scalar.shape(), Vec::<u64>::new());
-        assert_eq!(scalar.total_elements(), 1);
+        assert_eq!(scalar.shape().unwrap(), Vec::<u64>::new());
+        assert_eq!(scalar.total_elements().unwrap(), 1);
         assert_eq!(scalar.read_raw::<i32>().unwrap(), vec![42]);
 
         std::fs::remove_file(&path).ok();
@@ -9685,7 +9691,7 @@ mod tests {
 
         let file = H5File::open(&path).unwrap();
         let ds = file.dataset("d").unwrap();
-        assert_eq!(ds.shape(), vec![16]);
+        assert_eq!(ds.shape().unwrap(), vec![16]);
         assert_eq!(ds.read_raw::<i32>().unwrap(), values);
         std::fs::remove_file(&path).ok();
     }
@@ -10085,7 +10091,7 @@ mod tests {
         let file = H5File::open(&path).unwrap();
         let ds = file.dataset("vds").unwrap();
         // `block2` is missing, so `block3` is never reached: two rows.
-        assert_eq!(ds.shape(), vec![2, 2]);
+        assert_eq!(ds.shape().unwrap(), vec![2, 2]);
         assert_eq!(ds.read_raw::<i32>().unwrap(), vec![0, 1, 100, 101]);
         drop(file);
         std::fs::remove_file(&path).ok();
@@ -10202,7 +10208,7 @@ mod tests {
         }
         let file = H5File::open(&path).unwrap();
         let ds = file.dataset("vds").unwrap();
-        assert_eq!(ds.shape(), vec![5, 2]);
+        assert_eq!(ds.shape().unwrap(), vec![5, 2]);
         assert_eq!(ds.read_raw::<i32>().unwrap(), (0..10).collect::<Vec<i32>>());
         drop(file);
         std::fs::remove_file(&path).ok();
@@ -10253,12 +10259,12 @@ mod tests {
         };
         let query = |file: &H5File| {
             let v = file.dataset("v").unwrap();
-            assert_eq!(v.shape(), vec![5]);
+            assert_eq!(v.shape().unwrap(), vec![5]);
             assert_eq!(v.read_raw::<i32>().unwrap(), vec![0, 1, 2, 3, 4]);
             let m = file.dataset("m").unwrap();
-            assert_eq!(m.shape(), vec![7]);
+            assert_eq!(m.shape().unwrap(), vec![7]);
             assert_eq!(v.read_raw::<i32>().unwrap(), vec![0, 1, 2, 3, 4]);
-            assert_eq!(v.shape(), vec![7]);
+            assert_eq!(v.shape().unwrap(), vec![7]);
             assert_eq!(v.read_raw::<i32>().unwrap(), (0..7).collect::<Vec<i32>>());
         };
         for (in_session, reopened) in [(false, 5u64), (true, 7)] {
@@ -10275,7 +10281,7 @@ mod tests {
             let file = H5File::open(&path).unwrap();
             let v = file.dataset("v").unwrap();
             assert_eq!(
-                v.shape(),
+                v.shape().unwrap(),
                 vec![reopened],
                 "queried in session: {in_session}"
             );
@@ -10328,13 +10334,13 @@ mod tests {
             let ds = file
                 .dataset_with("vds", DatasetAccess::new().virtual_printf_gap(gap))
                 .unwrap();
-            assert_eq!(ds.shape(), shape, "gap {gap}");
+            assert_eq!(ds.shape().unwrap(), shape, "gap {gap}");
             assert_eq!(ds.read_raw::<i32>().unwrap(), data, "gap {gap}");
         }
         // Back to the default: the extent follows the properties the open
         // names, in both directions.
         let ds = file.dataset("vds").unwrap();
-        assert_eq!(ds.shape(), vec![2, 2]);
+        assert_eq!(ds.shape().unwrap(), vec![2, 2]);
         assert_eq!(ds.read_raw::<i32>().unwrap(), vec![0, 1, 100, 101]);
         drop(file);
         std::fs::remove_file(&path).ok();
@@ -10514,22 +10520,22 @@ mod tests {
         {
             let a = file.dataset_with("vds", gap(0)).unwrap();
             let b = file.dataset_with("vds", gap(1)).unwrap();
-            assert_eq!(a.shape(), vec![2, 2]);
-            assert_eq!(b.shape(), vec![2, 2]);
+            assert_eq!(a.shape().unwrap(), vec![2, 2]);
+            assert_eq!(b.shape().unwrap(), vec![2, 2]);
             assert_eq!(b.read_raw::<i32>().unwrap(), vec![0, 1, 100, 101]);
         }
         {
             let c = file.dataset_with("vds", gap(1)).unwrap();
             let d = file.dataset_with("vds", gap(0)).unwrap();
-            assert_eq!(c.shape(), vec![4, 2]);
-            assert_eq!(d.shape(), vec![4, 2]);
+            assert_eq!(c.shape().unwrap(), vec![4, 2]);
+            assert_eq!(d.shape().unwrap(), vec![4, 2]);
             assert_eq!(
                 d.read_raw::<i32>().unwrap(),
                 vec![0, 1, 100, 101, -7, -7, 300, 301]
             );
         }
         let e = file.dataset_with("vds", gap(0)).unwrap();
-        assert_eq!(e.shape(), vec![2, 2]);
+        assert_eq!(e.shape().unwrap(), vec![2, 2]);
         assert_eq!(e.read_raw::<i32>().unwrap(), vec![0, 1, 100, 101]);
         drop(e);
         drop(file);
@@ -10570,10 +10576,10 @@ mod tests {
         file.close().unwrap();
 
         let file = H5File::open(&path).unwrap();
-        assert_eq!(file.dataset("vds").unwrap().shape(), vec![2, 2]);
+        assert_eq!(file.dataset("vds").unwrap().shape().unwrap(), vec![2, 2]);
         source(2);
         let ds = file.dataset("vds").unwrap();
-        assert_eq!(ds.shape(), vec![3, 2]);
+        assert_eq!(ds.shape().unwrap(), vec![3, 2]);
         assert_eq!(ds.read_raw::<i32>().unwrap(), vec![0, 0, 1, 1, 2, 2]);
         drop((ds, file));
         std::fs::remove_dir_all(&dir).ok();
@@ -10613,9 +10619,9 @@ mod tests {
 
         let file = H5File::open(&path).unwrap();
         let ds = file.dataset("vds").unwrap();
-        assert_eq!(ds.shape(), vec![2, 2]);
+        assert_eq!(ds.shape().unwrap(), vec![2, 2]);
         source(2);
-        assert_eq!(ds.shape(), vec![3, 2]);
+        assert_eq!(ds.shape().unwrap(), vec![3, 2]);
         assert_eq!(ds.read_raw::<i32>().unwrap(), vec![0, 0, 1, 1, 2, 2]);
         drop((ds, file));
         std::fs::remove_dir_all(&dir).ok();
@@ -10639,7 +10645,7 @@ mod tests {
                         .virtual_printf_gap(gap),
                 )
                 .unwrap();
-            assert_eq!(ds.shape(), vec![2, 2], "gap {gap}");
+            assert_eq!(ds.shape().unwrap(), vec![2, 2], "gap {gap}");
             assert_eq!(
                 ds.read_raw::<i32>().unwrap(),
                 vec![0, 1, 100, 101],
@@ -10693,7 +10699,7 @@ mod tests {
         let file = H5File::open(&path).unwrap();
         {
             let last = file.dataset("vds").unwrap();
-            assert_eq!(last.shape(), vec![2, 2]);
+            assert_eq!(last.shape().unwrap(), vec![2, 2]);
             assert_eq!(last.read_raw::<i32>().unwrap(), vec![0, 1, 2, 3]);
         }
         // The handle above is gone, so this open is the one that resolves.
@@ -10703,7 +10709,7 @@ mod tests {
                 DatasetAccess::new().virtual_view(VirtualView::FirstMissing),
             )
             .unwrap();
-        assert_eq!(first.shape(), vec![3, 2]);
+        assert_eq!(first.shape().unwrap(), vec![3, 2]);
         assert_eq!(first.read_raw::<i32>().unwrap(), vec![0, 1, 2, 3, -9, -9]);
         drop(file);
         std::fs::remove_file(&path).ok();
@@ -11259,7 +11265,7 @@ mod shared_read {
         let file = H5File::open(&path).unwrap();
         let c = file.dataset("c").unwrap();
         let v = file.dataset("v").unwrap();
-        let held = crate::file::borrow_inner(&file.inner);
+        let held = crate::file::borrow_inner(&file.inner).unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         let reader = std::thread::spawn(move || {
             let got = (|| {

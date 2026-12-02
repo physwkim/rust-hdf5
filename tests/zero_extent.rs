@@ -20,8 +20,8 @@ fn temp(tag: &str) -> PathBuf {
 
 fn assert_empty(f: &H5File, name: &str) {
     let d = f.dataset(name).unwrap();
-    assert_eq!(d.shape(), [H, H, 0], "{name}");
-    assert_eq!(d.total_elements(), 0, "{name}");
+    assert_eq!(d.shape().unwrap(), [H, H, 0], "{name}");
+    assert_eq!(d.total_elements().unwrap(), 0, "{name}");
     assert!(d.read_raw::<u8>().unwrap().is_empty(), "{name}");
     assert!(d
         .read_slice::<u8>(&[0, 0, 0], &[H, H, 0])
@@ -121,7 +121,7 @@ fn an_empty_reference_batch_into_a_zero_extent_writes_nothing() {
     f.close().unwrap();
     let f = H5File::open(&p).unwrap();
     for name in ["obj", "region", "std"] {
-        assert_eq!(f.dataset(name).unwrap().shape(), [0], "{name}");
+        assert_eq!(f.dataset(name).unwrap().shape().unwrap(), [0], "{name}");
     }
     drop(f);
     std::fs::remove_file(&p).ok();

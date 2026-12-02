@@ -141,7 +141,7 @@ impl H5Attribute {
     /// attribute — the string is stored in a global heap and h5py reads it
     /// back as a Python `str` (matching the `VarLenUnicode` type name).
     pub fn write_scalar(&self, value: &VarLenUnicode) -> Result<()> {
-        let inner = borrow_inner(&self.file_inner);
+        let inner = borrow_inner(&self.file_inner)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
                 writer.set_vlen_string_attribute(self.target(writer)?, &self.name, &value.0)?;
@@ -180,7 +180,7 @@ impl H5Attribute {
             )));
         }
         let dims_u64: Vec<u64> = self.write_dims.to_vec();
-        let mut inner = borrow_inner_mut(&self.file_inner);
+        let mut inner = borrow_inner_mut(&self.file_inner)?;
         match &mut *inner {
             H5FileInner::Writer(writer) => {
                 writer.set_vlen_string_array_attribute(
@@ -228,7 +228,7 @@ impl H5Attribute {
             )));
         }
         let dims_u64: Vec<u64> = self.write_dims.to_vec();
-        let inner = borrow_inner(&self.file_inner);
+        let inner = borrow_inner(&self.file_inner)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
                 writer.set_object_reference_attribute(
@@ -261,7 +261,7 @@ impl H5Attribute {
         let raw = unsafe { std::slice::from_raw_parts(value as *const T as *const u8, es) };
         let attr_msg = AttributeMessage::scalar_numeric(&self.name, T::hdf5_type(), raw.to_vec());
 
-        let inner = borrow_inner(&self.file_inner);
+        let inner = borrow_inner(&self.file_inner)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
                 writer.set_attribute(self.target(writer)?, attr_msg)?;
@@ -314,7 +314,7 @@ impl H5Attribute {
         let attr_msg =
             AttributeMessage::array_numeric(&self.name, T::hdf5_type(), &dims_u64, raw.to_vec());
 
-        let inner = borrow_inner(&self.file_inner);
+        let inner = borrow_inner(&self.file_inner)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
                 writer.set_attribute(self.target(writer)?, attr_msg)?;
@@ -404,7 +404,7 @@ impl H5Attribute {
         let opened = self.read_attr.as_ref().ok_or_else(|| {
             Hdf5Error::InvalidState("attribute has no read data (write-mode handle?)".into())
         })?;
-        let inner = borrow_inner(&self.file_inner);
+        let inner = borrow_inner(&self.file_inner)?;
         match &*inner {
             H5FileInner::Reader(reader) => Ok(reader
                 .attr_on(&opened.object, &opened.message)?
@@ -471,7 +471,7 @@ impl H5Attribute {
         let opened = self.read_attr.as_ref().ok_or_else(|| {
             Hdf5Error::InvalidState("attribute has no read data (write-mode handle?)".into())
         })?;
-        let inner = borrow_inner(&self.file_inner);
+        let inner = borrow_inner(&self.file_inner)?;
         match &*inner {
             H5FileInner::Reader(reader) => Ok(reader
                 .attr_on(&opened.object, &opened.message)?

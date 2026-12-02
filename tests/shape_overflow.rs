@@ -129,7 +129,7 @@ fn a_swmr_shape_past_usize_is_refused() {
     assert!(f.attr_names().unwrap().is_empty());
     assert!(f.dataset("w").is_err() && f.dataset("t").is_err());
     for name in ["tiled", "banded"] {
-        assert_eq!(f.dataset(name).unwrap().shape(), [0, HU, HU]);
+        assert_eq!(f.dataset(name).unwrap().shape().unwrap(), [0, HU, HU]);
     }
     drop(f);
     std::fs::remove_file(&p).ok();

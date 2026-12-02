@@ -85,7 +85,7 @@ impl H5Group {
         let cell = landing.cell;
         let full_name = format!("/{}", landing.path.trim_start_matches('/'));
 
-        let inner = borrow_inner(&cell);
+        let inner = borrow_inner(&cell)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
                 writer.create_group("/", full_name.trim_start_matches('/'))?;
@@ -135,7 +135,7 @@ impl H5Group {
                 "interfile hard links are not allowed".into(),
             ));
         }
-        let inner = borrow_inner(&cell);
+        let inner = borrow_inner(&cell)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
                 writer.create_hard_link(&parent, link_name, &target_path)?;
@@ -231,7 +231,7 @@ impl H5Group {
             format!("{}/{}", self.path.trim_start_matches('/'), name)
         };
         let (cell, full_name) = route_parent(&self.file_inner, &full_name)?;
-        let inner = borrow_inner(&cell);
+        let inner = borrow_inner(&cell)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
                 writer.commit_datatype(&full_name, datatype)?;
@@ -247,7 +247,7 @@ impl H5Group {
     /// Both symbolic-link constructors, behind one writer-mode check.
     fn create_symbolic_link(&self, link_name: &str, target: LinkTarget) -> Result<()> {
         let (cell, parent) = route(&self.file_inner, &self.path)?;
-        let inner = borrow_inner(&cell);
+        let inner = borrow_inner(&cell)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
                 writer.create_symbolic_link(&parent, link_name, target)?;
@@ -275,7 +275,7 @@ impl H5Group {
         // set (derived from link records), not inferred dataset prefixes.
         // This opens empty groups, attribute-only groups, and
         // subgroup-only groups, which have no datasets beneath them.
-        let inner = borrow_inner(&landing.cell);
+        let inner = borrow_inner(&landing.cell)?;
         let opened = match &*inner {
             H5FileInner::Reader(reader) => {
                 let group_path = full_name.trim_start_matches('/');
@@ -320,7 +320,7 @@ impl H5Group {
     /// the order the group lists them: creation order where it tracks it, by
     /// name otherwise, as h5py iterates a group.
     fn listing(&self, kind: Option<MemberKind>) -> Result<Vec<String>> {
-        let inner = borrow_inner(&self.file_inner);
+        let inner = borrow_inner(&self.file_inner)?;
         let listing = match &*inner {
             H5FileInner::Reader(reader) => {
                 reader.require_listing(&self.path)?;
@@ -405,7 +405,7 @@ impl H5Group {
         };
 
         let (cell, full_name) = route_parent(&self.file_inner, &full_name)?;
-        let inner = borrow_inner(&cell);
+        let inner = borrow_inner(&cell)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
                 let idx = writer.create_vlen_string_dataset(&full_name, strings, &dims, charset)?;
@@ -446,12 +446,12 @@ impl H5Group {
             format!("{}/{}", trimmed, name)
         };
 
+        let datatype = T::hdf5_type();
         let (cell, full_name) = route_parent(&self.file_inner, &full_name)?;
-        let inner = borrow_inner(&cell);
+        let inner = borrow_inner(&cell)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
-                let idx =
-                    writer.create_vlen_sequence_dataset(&full_name, T::hdf5_type(), &images)?;
+                let idx = writer.create_vlen_sequence_dataset(&full_name, datatype, &images)?;
                 let parts = writer.dataset_handle_parts(idx, &DatasetAccess::default())?;
                 Ok(H5Dataset::new_writer(clone_inner(&cell), idx, parts))
             }
@@ -481,7 +481,7 @@ impl H5Group {
         };
 
         let (cell, full_name) = route_parent(&self.file_inner, &full_name)?;
-        let inner = borrow_inner(&cell);
+        let inner = borrow_inner(&cell)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
                 let idx = writer.create_vlen_string_dataset_compressed(
@@ -516,7 +516,7 @@ impl H5Group {
         };
 
         let (cell, full_name) = route_parent(&self.file_inner, &full_name)?;
-        let inner = borrow_inner(&cell);
+        let inner = borrow_inner(&cell)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
                 let idx = writer
@@ -541,7 +541,7 @@ impl H5Group {
         };
 
         let (cell, full_name) = route(&self.file_inner, &full_name)?;
-        let inner = borrow_inner(&cell);
+        let inner = borrow_inner(&cell)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
                 let ds_index = writer.open_dataset_index(&full_name)?;
@@ -579,7 +579,7 @@ impl H5Group {
         };
 
         let (cell, full_name) = route(&self.file_inner, &full_name)?;
-        let inner = borrow_inner(&cell);
+        let inner = borrow_inner(&cell)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
                 let index = writer.open_dataset_index(&full_name)?;
@@ -648,7 +648,7 @@ impl H5Group {
             return H5Group::new(cell, format!("/{}", dir.trim_start_matches('/')))
                 .link_class(leaf);
         }
-        let inner = borrow_inner(&self.file_inner);
+        let inner = borrow_inner(&self.file_inner)?;
         match &*inner {
             H5FileInner::Reader(reader) => reader
                 .link_class(&full_name)?
@@ -695,7 +695,7 @@ impl H5Group {
         } else {
             format!("{}/{}", self.path.trim_start_matches('/'), name)
         };
-        let inner = borrow_inner(&self.file_inner);
+        let inner = borrow_inner(&self.file_inner)?;
         match &*inner {
             H5FileInner::Reader(reader) => {
                 Ok(reader.unreadable_reason(&full_name)?.map(str::to_string))
@@ -721,7 +721,7 @@ impl H5Group {
     /// a variable-length UTF-8 string (read back as a Python `str` by h5py),
     /// not a fixed-length string.
     pub fn set_attr_string(&self, name: &str, value: &str) -> Result<()> {
-        let inner = borrow_inner(&self.file_inner);
+        let inner = borrow_inner(&self.file_inner)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
                 writer.set_vlen_string_attribute(self.attr_target(), name, value)?;
@@ -842,7 +842,7 @@ impl H5Group {
         // The vlen array message needs `&mut writer` (global-heap allocation),
         // so we route it the same way `set_attr_string` does rather than through
         // `add_attr` (which re-borrows the writer).
-        let mut inner = borrow_inner_mut(&self.file_inner);
+        let mut inner = borrow_inner_mut(&self.file_inner)?;
         match &mut *inner {
             H5FileInner::Writer(writer) => {
                 writer.set_vlen_string_array_attribute(self.attr_target(), name, values, &dims)?;
@@ -877,7 +877,7 @@ impl H5Group {
     /// Route a reference attribute to the writer, the way
     /// [`add_attr`](Self::add_attr) routes every other kind.
     fn set_reference_attr(&self, name: &str, paths: &[&str], dims: &[u64]) -> Result<()> {
-        let inner = borrow_inner(&self.file_inner);
+        let inner = borrow_inner(&self.file_inner)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
                 writer.set_object_reference_attribute(self.attr_target(), name, paths, dims)?;
@@ -903,7 +903,7 @@ impl H5Group {
     /// Route an attribute to the writer: the root group goes to the
     /// file-level attribute list, any other group to its own header.
     fn add_attr(&self, attr: AttributeMessage) -> Result<()> {
-        let inner = borrow_inner(&self.file_inner);
+        let inner = borrow_inner(&self.file_inner)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
                 writer.set_attribute(self.attr_target(), attr)?;
@@ -1052,7 +1052,7 @@ impl H5Group {
         mut read: impl FnMut(&crate::io::reader::Hdf5Reader, Option<&str>) -> Result<R>,
     ) -> Result<R> {
         let group = (self.path != "/").then(|| self.path.trim_start_matches('/'));
-        let inner = borrow_inner(&self.file_inner);
+        let inner = borrow_inner(&self.file_inner)?;
         match &*inner {
             H5FileInner::Reader(reader) => read(reader, group),
             H5FileInner::Writer(writer) if writer.is_kept(&self.path) => {

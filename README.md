@@ -82,7 +82,7 @@ for _ in 0..1000 {
     let frame = vec![0.0f32; 256];
     ds.append(&frame)?;
 }
-assert_eq!(ds.shape(), vec![1000, 256]);
+assert_eq!(ds.shape()?, vec![1000, 256]);
 file.close()?;
 ```
 
@@ -126,7 +126,7 @@ file.close()?;
 // Read back
 let file = H5File::open("groups.h5")?;
 let ds = file.dataset("detector/raw/image")?;
-assert_eq!(ds.shape(), vec![64, 64]);
+assert_eq!(ds.shape()?, vec![64, 64]);
 ```
 
 ### Hyperslab (slice) I/O

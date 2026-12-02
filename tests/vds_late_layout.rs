@@ -64,7 +64,7 @@ fn the_late_order_reads_like_the_conventional_one() {
     let want: Vec<i32> = vec![0, 1, 2, 3, 4, 5, 6, 7, -9, -9, -9, -9, -9, -9, -9, -9];
     for name in ["vds", "vds_late"] {
         let ds = file.dataset(name).unwrap();
-        assert_eq!(ds.shape(), vec![4, 4], "{name}");
+        assert_eq!(ds.shape().unwrap(), vec![4, 4], "{name}");
         assert_eq!(ds.read_raw::<i32>().unwrap(), want, "{name}");
         assert_eq!(
             ds.read_slice::<i32>(&[1, 1], &[2, 2]).unwrap(),
@@ -87,7 +87,7 @@ fn the_late_order_resolves_an_unlimited_extent_like_the_conventional_one() {
     let want: Vec<i32> = (100..112).collect();
     for name in ["vds_unlim", "vds_late_unlim"] {
         let ds = file.dataset(name).unwrap();
-        assert_eq!(ds.shape(), vec![3, 4], "{name}");
+        assert_eq!(ds.shape().unwrap(), vec![3, 4], "{name}");
         assert_eq!(ds.read_raw::<i32>().unwrap(), want, "{name}");
     }
     drop(file);

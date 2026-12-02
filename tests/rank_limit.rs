@@ -41,7 +41,7 @@ fn a_dataset_of_rank_33_is_refused_and_leaves_its_name_free() {
 
     let f = H5File::open(&p).unwrap();
     let x = f.dataset("x").unwrap();
-    assert_eq!(x.shape(), vec![1u64; 32]);
+    assert_eq!(x.shape().unwrap(), vec![1u64; 32]);
     assert_eq!(x.read_raw::<u8>().unwrap(), [7]);
     drop(f);
     std::fs::remove_file(&p).ok();

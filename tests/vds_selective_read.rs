@@ -70,7 +70,7 @@ fn region(
 /// Read every rectangular region of the 2-D `ds` and compare it with the
 /// same region of `image`.
 fn every_region_matches(ds: &rust_hdf5::H5Dataset, image: &[i32]) {
-    let shape = ds.shape();
+    let shape = ds.shape().unwrap();
     let (rows, cols) = (shape[0] as usize, shape[1] as usize);
     for r0 in 0..rows {
         for c0 in 0..cols {
@@ -361,12 +361,12 @@ fn regions_of_unlimited_and_printf_mappings_read_what_the_whole_holds() {
     }
     let file = H5File::open(&path).unwrap();
     let u = file.dataset("u").unwrap();
-    assert_eq!(u.shape(), [3, 2]);
+    assert_eq!(u.shape().unwrap(), [3, 2]);
     assert_eq!(u.read_raw::<i32>().unwrap(), seq(6, 500));
     every_region_matches(&u, &seq(6, 500));
     let p = file.dataset("p").unwrap();
     let blocks: Vec<i32> = (0..4).flat_map(|b| seq(2, 100 * b)).collect();
-    assert_eq!(p.shape(), [4, 2]);
+    assert_eq!(p.shape().unwrap(), [4, 2]);
     assert_eq!(p.read_raw::<i32>().unwrap(), blocks);
     every_region_matches(&p, &blocks);
     drop((u, p, file));

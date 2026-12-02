@@ -101,15 +101,15 @@ fn a_reopened_printf_virtual_dataset_grows_with_the_blocks_the_session_adds() {
 
     let f = H5File::open_rw(&path).unwrap();
     let p = f.dataset("p").unwrap();
-    assert_eq!(p.shape(), [2, 2]);
+    assert_eq!(p.shape().unwrap(), [2, 2]);
     add_block(&f, 2);
-    assert_eq!(p.shape(), [3, 2]);
+    assert_eq!(p.shape().unwrap(), [3, 2]);
     assert_eq!(p.read_raw::<i32>().unwrap(), [0, 1, 10, 11, 20, 21]);
     f.close().unwrap();
 
     let f = H5File::open(&path).unwrap();
     let p = f.dataset("p").unwrap();
-    assert_eq!(p.shape(), [3, 2]);
+    assert_eq!(p.shape().unwrap(), [3, 2]);
     assert_eq!(p.read_raw::<i32>().unwrap(), [0, 1, 10, 11, 20, 21]);
 }
 

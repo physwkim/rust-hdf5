@@ -418,7 +418,10 @@ fn the_first_open_of_a_virtual_dataset_fixes_its_gap_in_the_session() {
     {
         let a = file.dataset_with("vds", gap(0)).unwrap();
         let b = file.dataset_with("vds", gap(1)).unwrap();
-        assert_eq!((a.shape(), b.shape()), (vec![2, 2], vec![2, 2]));
+        assert_eq!(
+            (a.shape().unwrap(), b.shape().unwrap()),
+            (vec![2, 2], vec![2, 2])
+        );
         assert_eq!(b.read_raw::<i32>().unwrap(), two);
         assert_eq!(a.read_raw::<i32>().unwrap(), two);
         assert_eq!(b.read_raw::<i32>().unwrap(), two);
@@ -426,12 +429,15 @@ fn the_first_open_of_a_virtual_dataset_fixes_its_gap_in_the_session() {
     {
         let c = file.dataset_with("vds", gap(1)).unwrap();
         let d = file.dataset_with("vds", gap(0)).unwrap();
-        assert_eq!((c.shape(), d.shape()), (vec![4, 2], vec![4, 2]));
+        assert_eq!(
+            (c.shape().unwrap(), d.shape().unwrap()),
+            (vec![4, 2], vec![4, 2])
+        );
         assert_eq!(d.read_raw::<i32>().unwrap(), four);
         assert_eq!(c.read_raw::<i32>().unwrap(), four);
     }
     let e = file.dataset_with("vds", gap(0)).unwrap();
-    assert_eq!(e.shape(), [2, 2]);
+    assert_eq!(e.shape().unwrap(), [2, 2]);
     assert_eq!(e.read_raw::<i32>().unwrap(), two);
     file.new_dataset::<i32>()
         .shape([2u64])
@@ -439,7 +445,7 @@ fn the_first_open_of_a_virtual_dataset_fixes_its_gap_in_the_session() {
         .unwrap()
         .write_raw(&[200, 201])
         .unwrap();
-    assert_eq!(e.shape(), [4, 2]);
+    assert_eq!(e.shape().unwrap(), [4, 2]);
     assert_eq!(
         e.read_raw::<i32>().unwrap(),
         [0, 1, 100, 101, 200, 201, 300, 301]
@@ -1118,7 +1124,7 @@ fn a_reopened_null_dataset_is_null() {
     let file = H5File::open_rw(&path).unwrap();
     let ds = file.dataset("n").unwrap();
     assert!(ds.is_null());
-    assert_eq!(ds.total_elements(), 0);
+    assert_eq!(ds.total_elements().unwrap(), 0);
     drop((ds, file));
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1138,14 +1144,14 @@ fn every_handle_reports_the_current_shape() {
     let other = file.dataset("grown").unwrap();
     grown.append(&seq(9, 0)).unwrap();
     for ds in [&grown, &other] {
-        assert_eq!(ds.shape(), [3, 3]);
-        assert_eq!(ds.total_elements(), 9);
+        assert_eq!(ds.shape().unwrap(), [3, 3]);
+        assert_eq!(ds.total_elements().unwrap(), 9);
     }
     other.extend(&[5, 3]).unwrap();
     for ds in [&grown, &other] {
-        assert_eq!(ds.shape(), [5, 3]);
-        assert_eq!(ds.ndims(), 2);
-        assert_eq!(ds.total_elements(), 15);
+        assert_eq!(ds.shape().unwrap(), [5, 3]);
+        assert_eq!(ds.ndims().unwrap(), 2);
+        assert_eq!(ds.total_elements().unwrap(), 15);
     }
     grown.write_raw(&seq(15, 0)).unwrap();
     drop((grown, other));
@@ -1155,7 +1161,8 @@ fn every_handle_reports_the_current_shape() {
             .unwrap()
             .dataset("grown")
             .unwrap()
-            .shape(),
+            .shape()
+            .unwrap(),
         [5, 3]
     );
     std::fs::remove_dir_all(&dir).ok();
@@ -1389,12 +1396,16 @@ fn an_open_by_name_joins_the_source_open_a_virtual_dataset_holds() {
     assert_eq!(v.read_raw::<i32>().unwrap(), seq(5, 0));
     s.set_extent(&[7]).unwrap();
     s.write_slice(&[5], &[2], &[5, 6]).unwrap();
-    assert_eq!(v.shape(), [5], "`v` after `s` grows");
+    assert_eq!(v.shape().unwrap(), [5], "`v` after `s` grows");
     let m = file.dataset("m").unwrap();
-    assert_eq!(m.shape(), [7], "`m` by name");
-    assert_eq!(v.shape(), [7], "`v` after `m` by name");
+    assert_eq!(m.shape().unwrap(), [7], "`m` by name");
+    assert_eq!(v.shape().unwrap(), [7], "`v` after `m` by name");
     drop((v, m, s));
-    assert_eq!(file.dataset("v").unwrap().shape(), [7], "`v` reopened");
+    assert_eq!(
+        file.dataset("v").unwrap().shape().unwrap(),
+        [7],
+        "`v` reopened"
+    );
     file.close().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }

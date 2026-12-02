@@ -102,7 +102,7 @@ fn with_datatype_constructors_store_the_given_type() {
     for name in ["plain", "packed", "tiled", "banded"] {
         let ds = f.dataset(name).unwrap();
         assert_eq!(ds.datatype().unwrap(), dt, "{name}");
-        assert_eq!(ds.shape(), vec![3, 4, 8], "{name}");
+        assert_eq!(ds.shape().unwrap(), vec![3, 4, 8], "{name}");
         assert_eq!(ds.read_raw::<u16>().unwrap(), expect, "{name}");
     }
     for name in ["grid", "packed_grid"] {

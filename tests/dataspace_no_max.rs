@@ -173,7 +173,7 @@ fn a_stored_dataspace_with_no_maximum_keeps_none_through_a_rewrite() {
         let file = H5File::open(&path).unwrap();
         for name in ["fixed", "alias"] {
             let ds = file.dataset(name).unwrap();
-            assert_eq!(ds.shape(), vec![4]);
+            assert_eq!(ds.shape().unwrap(), vec![4]);
             assert_eq!(ds.read_raw::<i32>().unwrap(), vec![11, 22, 33, 44]);
         }
     }

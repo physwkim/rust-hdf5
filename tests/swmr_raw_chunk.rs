@@ -49,7 +49,7 @@ fn append_frame_raw_stores_bytes_verbatim() {
     }
     let f = H5File::open(&path).unwrap();
     let ds = f.dataset("frames").unwrap();
-    assert_eq!(ds.shape(), vec![3, 4, 8]);
+    assert_eq!(ds.shape().unwrap(), vec![3, 4, 8]);
     assert_eq!(
         ds.read_chunk_raw_at(&[0, 0, 0]).unwrap(),
         (packed[0].clone(), 0)
@@ -158,7 +158,7 @@ fn append_frame_raw_fills_a_bounded_stream() {
     }
     let f = H5File::open(&path).unwrap();
     let ds = f.dataset("frames").unwrap();
-    assert_eq!(ds.shape(), vec![2, 4, 8]);
+    assert_eq!(ds.shape().unwrap(), vec![2, 4, 8]);
     assert_eq!(ds.max_shape().unwrap(), vec![Some(2), Some(4), Some(8)]);
     assert_eq!(ds.read_chunk_raw_at(&[0, 0, 0]).unwrap(), (packed_of(0), 0));
     assert_eq!(ds.read_chunk_raw_at(&[1, 0, 0]).unwrap(), (frame(1), 1));

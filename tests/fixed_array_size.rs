@@ -56,7 +56,7 @@ fn a_fixed_array_too_large_to_build_is_refused_at_its_first_write() {
 
     let f = H5File::open(&p).unwrap();
     assert_eq!(f.dataset("x").unwrap().read_raw::<u64>().unwrap(), [3, 4]);
-    assert_eq!(f.dataset("wide").unwrap().shape(), [1u64 << 62]);
+    assert_eq!(f.dataset("wide").unwrap().shape().unwrap(), [1u64 << 62]);
     drop(f);
     std::fs::remove_file(&p).ok();
 }

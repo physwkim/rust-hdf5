@@ -12,7 +12,7 @@ use std::path::Path;
 use crate::format::messages::datatype::DatatypeMessage;
 use crate::format::superblock::{FLAG_SWMR_WRITE, FLAG_WRITE_ACCESS};
 
-use crate::io::writer::{ChunkBytes, Hdf5Writer};
+use crate::io::writer::{ChunkBytes, Entered, Hdf5Writer};
 use crate::io::IoResult;
 
 /// Per-dataset accumulation state for a streaming dataset whose chunks span
@@ -893,11 +893,20 @@ impl SwmrWriter {
         &mut self.writer
     }
 
+    /// [`Hdf5Writer::enter`]: the band buffers fail with the writer, being
+    /// half of the state an operation on it changes.
+    #[track_caller]
+    pub(crate) fn enter(&self) -> IoResult<Entered> {
+        self.writer.enter()
+    }
+
     /// Close and finalize the file.
     ///
     /// Any partially filled multi-frame chunk band is written (zero-padded)
     /// before the file is finalized.
+    #[track_caller]
     pub fn close(mut self) -> IoResult<()> {
+        let _op = self.writer.enter()?;
         let drained = self.write_band_buffers(Tail::Write);
         // A band the drain could not write is lost with the error returned
         // here; left in the buffer, `Drop` would retry the same write and
@@ -924,6 +933,9 @@ impl Drop for SwmrWriter {
         // counted into its dataset's extent, and would read back as fill if
         // the file were finalized around it. Drain them here, ahead of the
         // field drop that finalizes the file; after `close` they are empty.
+        let Ok(_op) = self.writer.enter() else {
+            return;
+        };
         if let Err(e) = self.write_band_buffers(Tail::Write) {
             eprintln!(
                 "rust-hdf5: failed to write the buffered frames of a multi-frame-chunk \

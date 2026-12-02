@@ -236,7 +236,7 @@ fn a_printf_source_file_that_appears_between_reads_is_read_by_the_next() {
     for i in 1..3 {
         source(i);
         want.extend(seq(2, 100 * i));
-        assert_eq!(v.shape(), [i as u64 + 1, 2]);
+        assert_eq!(v.shape().unwrap(), [i as u64 + 1, 2]);
         assert_eq!(v.read_raw::<i32>().unwrap(), want, "after src{i}.h5");
     }
     drop((v, file));

@@ -41,7 +41,7 @@ fn check_shared_datasets(name: &str) {
 
     for i in 0..4 {
         let ds = file.dataset(&format!("shared{i}")).unwrap();
-        assert_eq!(ds.shape(), vec![8], "shared{i} of {name}");
+        assert_eq!(ds.shape().unwrap(), vec![8], "shared{i} of {name}");
         match ds.datatype().unwrap() {
             DatatypeMessage::FixedPoint { size, signed, .. } => {
                 assert_eq!((size, signed), (4, true), "shared{i} of {name}");
@@ -72,7 +72,7 @@ fn check_shared_attribute(name: &str) {
 fn check_committed_datatype(name: &str) {
     let file = H5File::open(fixture(name)).unwrap();
     let ds = file.dataset("uses_named").unwrap();
-    assert_eq!(ds.shape(), vec![8], "{name}");
+    assert_eq!(ds.shape().unwrap(), vec![8], "{name}");
     match ds.datatype().unwrap() {
         DatatypeMessage::FixedPoint { size, signed, .. } => {
             assert_eq!((size, signed), (4, true), "{name}");

@@ -869,7 +869,7 @@ fn a_classic_edge_chunk_written_by_coordinates_keeps_the_extent() {
     // chunk column 1 spans 4..8 of one that stops at 7.
     let chunk: Vec<u8> = (0i32..16).flat_map(|v| v.to_le_bytes()).collect();
     ds.write_chunk_at(&[2, 1], &chunk).unwrap();
-    assert_eq!(ds.shape(), vec![10, 7]);
+    assert_eq!(ds.shape().unwrap(), vec![10, 7]);
     file.close().unwrap();
 
     assert_eq!(superblock_version(&path), 0);

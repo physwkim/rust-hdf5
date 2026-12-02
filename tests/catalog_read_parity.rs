@@ -263,7 +263,7 @@ fn external_link_is_listed_with_its_target() {
         other => panic!("expected an external link, got {other:?}"),
     }
     let ds = file.dataset("ext").unwrap();
-    assert_eq!(ds.shape(), vec![4]);
+    assert_eq!(ds.shape().unwrap(), vec![4]);
     assert_eq!(ds.read_raw::<i32>().unwrap(), vec![0, 1, 2, 3]);
 
     std::fs::remove_file(&path).ok();
@@ -298,7 +298,7 @@ fn contiguous_and_chunked_v110_both_list_and_read() {
     let expected: Vec<i32> = (0..16).collect();
     for name in ["contig", "chunky"] {
         let ds = file.dataset(name).unwrap();
-        assert_eq!(ds.shape(), &[16], "{name}");
+        assert_eq!(ds.shape().unwrap(), &[16], "{name}");
         assert_eq!(ds.read_raw::<i32>().unwrap(), expected, "{name}");
     }
 
@@ -688,7 +688,7 @@ fn external_link_resolves_against_the_parent_directory_and_nests() {
     assert_eq!(ds.read_raw::<i32>().unwrap(), vec![0, 1, 2, 3]);
     // Two hops: first.h5 -> second.h5 -> third.h5.
     let chained = file.dataset("chain").unwrap();
-    assert_eq!(chained.shape(), vec![6]);
+    assert_eq!(chained.shape().unwrap(), vec![6]);
     assert_eq!(
         chained.read_raw::<f64>().unwrap(),
         vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
@@ -1153,7 +1153,7 @@ fn a_dataset_that_shares_a_committed_datatype_reads_through_the_reference() {
         "a shared datatype must not make the dataset unreadable"
     );
     let shared = file.dataset("shared").unwrap();
-    assert_eq!(shared.shape(), vec![8]);
+    assert_eq!(shared.shape().unwrap(), vec![8]);
     assert_eq!(shared.read_raw::<i32>().unwrap(), expected);
     // The type the reference resolves to is the committed one, decoded the
     // same as a dataset carrying its own copy.

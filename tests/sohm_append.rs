@@ -96,7 +96,7 @@ fn check_fixture_contents(path: &PathBuf, extra: &[(&str, i32)]) {
 
     for i in 0..4i32 {
         let ds = file.dataset(&format!("shared{i}")).unwrap();
-        assert_eq!(ds.shape(), vec![8]);
+        assert_eq!(ds.shape().unwrap(), vec![8]);
         let data: Vec<i32> = ds.read_raw().unwrap();
         assert_eq!(data, (0..8i32).map(|j| i * 10 + j).collect::<Vec<_>>());
         assert_eq!(ds.attr_names().unwrap(), vec!["cal"]);
@@ -1005,7 +1005,7 @@ fn an_appended_dataset_carries_its_fill_time_through_the_rebuilt_table() {
             FillTime::IfSet,
             "shared{i} lost the fill time libhdf5 gave it"
         );
-        assert_eq!(ds.shape(), vec![8]);
+        assert_eq!(ds.shape().unwrap(), vec![8]);
         assert_eq!(
             ds.read_raw::<i32>().unwrap(),
             (0..8i32).map(|j| i * 10 + j).collect::<Vec<_>>()

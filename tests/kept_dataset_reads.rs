@@ -41,7 +41,7 @@ fn work_copy(fixture: &str) -> std::path::PathBuf {
 fn read(file: &H5File, name: &str) -> Result<(Vec<u64>, bool, Vec<i32>), String> {
     let ds = file.dataset(name).map_err(|e| e.to_string())?;
     let data = ds.read_raw::<i32>().map_err(|e| e.to_string())?;
-    Ok((ds.shape(), ds.is_chunked(), data))
+    Ok((ds.shape().unwrap(), ds.is_chunked(), data))
 }
 
 #[test]

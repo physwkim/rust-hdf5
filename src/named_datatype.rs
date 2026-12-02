@@ -43,7 +43,7 @@ impl H5NamedDatatype {
         let landing = crate::file::land(&file_inner, &path)?;
         let name = landing.name_from(parent, rel);
         let (file_inner, path) = (landing.cell, landing.path);
-        let path = match &*borrow_inner(&file_inner) {
+        let path = match &*borrow_inner(&file_inner)? {
             H5FileInner::Reader(reader) => reader.canonical_path(&path),
             H5FileInner::Writer(writer) => {
                 let path = writer.resolve_path(&path)?;
@@ -111,7 +111,7 @@ impl H5NamedDatatype {
         &self,
         mut f: impl FnMut(&crate::io::reader::Hdf5Reader, &str) -> Result<T>,
     ) -> Result<T> {
-        let inner = borrow_inner(&self.file_inner);
+        let inner = borrow_inner(&self.file_inner)?;
         match &*inner {
             H5FileInner::Reader(reader) => f(reader, &self.path),
             H5FileInner::Writer(writer) if writer.is_kept(&self.path) => {

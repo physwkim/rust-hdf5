@@ -838,7 +838,7 @@ mod tests {
 
         // Retake the map, which drops the handle's share of the old one.
         {
-            let mut inner = borrow_inner_mut(&file.inner);
+            let mut inner = borrow_inner_mut(&file.inner).unwrap();
             let H5FileInner::Reader(reader) = std::mem::replace(&mut *inner, H5FileInner::Closed)
             else {
                 panic!("not a reader");

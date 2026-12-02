@@ -116,7 +116,7 @@ fn check_contents(path: &PathBuf) {
     );
     for i in 0..4i32 {
         let ds = file.dataset(&format!("shared{i}")).unwrap();
-        assert_eq!(ds.shape(), vec![8]);
+        assert_eq!(ds.shape().unwrap(), vec![8]);
         let data: Vec<i32> = ds.read_raw().unwrap();
         assert_eq!(data, (0..8i32).map(|j| i * 10 + j).collect::<Vec<_>>());
         assert_eq!(ds.attr_names().unwrap(), vec!["cal"]);

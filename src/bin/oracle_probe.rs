@@ -1162,7 +1162,9 @@ fn resolve_extlink(file: &H5File, cpath: &str) -> std::result::Result<String, St
     }
     match guarded(|| file.dataset(&lookup)) {
         Ok(Ok(ds)) => {
-            let dims = guarded(|| ds.shape()).map_err(|p| format!("panic: {p}"))?;
+            let dims = guarded(|| ds.shape())
+                .map_err(|p| format!("panic: {p}"))?
+                .map_err(|e| e.to_string())?;
             let dtype = guarded(|| ds.datatype()).ok().and_then(|r| r.ok());
             let payload = dataset_payload(&ds, dtype.as_ref())?;
             Ok(format!("dataset {} {}", dims_str(&dims), payload))
@@ -1198,7 +1200,9 @@ fn dump_dataset(d: &mut Dump, file: &H5File, path: &str, ds: &H5Dataset) {
             return Ok("null".into());
         }
         Ok(dims_str(
-            &guarded(|| ds.shape()).map_err(|p| format!("panic: {p}"))?,
+            &guarded(|| ds.shape())
+                .map_err(|p| format!("panic: {p}"))?
+                .map_err(|e| e.to_string())?,
         ))
     });
 
@@ -1266,7 +1270,9 @@ fn dump_dataset(d: &mut Dump, file: &H5File, path: &str, ds: &H5Dataset) {
     });
 
     d.field(path, "virtual", || {
-        let vds_shape = guarded(|| ds.shape()).map_err(|p| format!("panic: {p}"))?;
+        let vds_shape = guarded(|| ds.shape())
+            .map_err(|p| format!("panic: {p}"))?
+            .map_err(|e| e.to_string())?;
         guarded(|| ds.virtual_mappings())
             .map_err(|p| format!("panic: {p}"))?
             .map(|mappings| virtual_str(&mappings, &vds_shape))

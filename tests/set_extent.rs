@@ -64,7 +64,7 @@ fn set_extent_shrinks_logical_extent() {
     {
         let file = H5File::open(&path).unwrap();
         let ds = file.dataset("data").unwrap();
-        assert_eq!(ds.shape(), vec![3, 4]);
+        assert_eq!(ds.shape().unwrap(), vec![3, 4]);
         let v = ds.read_raw::<i32>().unwrap();
         assert_eq!(v.len(), 12);
         for f in 0..3i32 {
@@ -112,7 +112,7 @@ fn set_extent_alone_survives_a_reopen_session() {
     {
         let file = H5File::open(&path).unwrap();
         let ds = file.dataset("data").unwrap();
-        assert_eq!(ds.shape(), vec![4, 4]);
+        assert_eq!(ds.shape().unwrap(), vec![4, 4]);
     }
 
     cleanup(&path);
@@ -147,7 +147,7 @@ fn ea_shrink_then_regrow_reads_fill_not_stale() {
     {
         let file = H5File::open(&path).unwrap();
         let ds = file.dataset("data").unwrap();
-        assert_eq!(ds.shape(), vec![24, 4]);
+        assert_eq!(ds.shape().unwrap(), vec![24, 4]);
         let v = ds.read_raw::<i32>().unwrap();
         for r in 0..24usize {
             for c in 0..4usize {

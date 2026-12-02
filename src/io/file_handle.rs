@@ -1060,6 +1060,19 @@ impl FileHandle {
         result
     }
 
+    /// Throw away everything the accumulator holds, so that neither a flush
+    /// nor `Drop` writes it: the bytes of a writer a panic left half done.
+    /// A panic inside the accumulator may have poisoned it, and what it holds
+    /// is discarded either way.
+    pub(crate) fn discard_unflushed(&self) {
+        let mut accum = self
+            .accum
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *accum = Accum::new();
+        self.accum_dirty.store(false, Ordering::Release);
+    }
+
     /// Read exactly `len` bytes starting at the given byte offset.
     pub fn read_at(&self, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
         let buf_len = buffer_len(len)?;

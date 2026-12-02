@@ -92,7 +92,7 @@ fn a_block_larger_than_memory_is_refused() {
 
     let f = H5File::open(&p).unwrap();
     let d = f.dataset("d").unwrap();
-    assert_eq!(d.shape(), [far + 1]);
+    assert_eq!(d.shape().unwrap(), [far + 1]);
     assert_eq!(d.read_slice::<u8>(&[0], &[4]).unwrap(), [0, 5, 0, 0]);
     assert_eq!(d.read_slice::<u8>(&[far], &[1]).unwrap(), [0]);
     drop(f);

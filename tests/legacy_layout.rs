@@ -25,7 +25,7 @@ fn version_1_contiguous_reads_its_data() {
     let f = H5File::open(fixture("fill_old.h5")).unwrap();
     for (name, value) in [("dset1", 0i32), ("dset2", 4444)] {
         let d = f.dataset(name).unwrap();
-        assert_eq!(d.shape(), [8, 8]);
+        assert_eq!(d.shape().unwrap(), [8, 8]);
         assert_eq!(d.storage_layout().unwrap(), StorageLayout::Contiguous);
         assert_eq!(d.read_raw::<i32>().unwrap(), vec![value; 64], "{name}");
     }
@@ -36,7 +36,7 @@ fn version_1_contiguous_reads_its_data() {
 fn version_1_chunked_reads_its_data() {
     let f = H5File::open(fixture("deflate.h5")).unwrap();
     let d = f.dataset("Dataset1").unwrap();
-    assert_eq!(d.shape(), [100, 200]);
+    assert_eq!(d.shape().unwrap(), [100, 200]);
     assert_eq!(d.chunk_dims(), Some(vec![50, 50]));
     let expect: Vec<i32> = (0..100 * 200).map(|k| k % 200 % 5).collect();
     assert_eq!(d.read_raw::<i32>().unwrap(), expect);
@@ -54,7 +54,7 @@ fn version_1_chunked_reads_its_data() {
 fn version_2_contiguous_is_sized_from_its_dataspace() {
     let f = H5File::open(fixture("tlayouto.h5")).unwrap();
     let d = f.dataset("Dataset").unwrap();
-    assert_eq!(d.shape(), [1 << 33, (1 << 28) + 1]);
+    assert_eq!(d.shape().unwrap(), [1 << 33, (1 << 28) + 1]);
     let last = [(1u64 << 33) - 1, 1 << 28];
     assert_eq!(d.read_slice::<i32>(&last, &[1, 1]).unwrap(), [0]);
 }

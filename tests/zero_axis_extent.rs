@@ -80,7 +80,7 @@ fn a_hyperslab_of_a_zero_axis_extent_reads_as_empty() {
     let f = H5File::open(FIXTURE).unwrap();
     for name in ["first", "mid", "last", "chunked_first"] {
         let d = f.dataset(name).unwrap();
-        let shape = d.shape();
+        let shape = d.shape().unwrap();
         let zero = vec![0; shape.len()];
         let one = vec![1; shape.len()];
         let read = d.read_hyperslab::<i32>(&zero, &one, &shape, &one);
@@ -107,7 +107,7 @@ fn an_external_dataset_with_a_zero_axis_reserves_no_bytes() {
     let f = H5File::open(&path).unwrap();
     for (name, shape) in shapes {
         let d = f.dataset(name).unwrap();
-        assert_eq!(d.shape(), shape, "{name}");
+        assert_eq!(d.shape().unwrap(), shape, "{name}");
         assert_eq!(d.read_raw::<i32>().unwrap(), Vec::<i32>::new(), "{name}");
     }
     drop(f);
@@ -139,7 +139,7 @@ fn a_chunk_grid_with_a_zero_axis_is_created_and_shrunk() {
     let f = H5File::open(&path).unwrap();
     for (name, shape) in [("fa", [G, G, 0]), ("implicit", [1, G, 0])] {
         let d = f.dataset(name).unwrap();
-        assert_eq!(d.shape(), shape, "{name}");
+        assert_eq!(d.shape().unwrap(), shape, "{name}");
         assert_eq!(d.read_raw::<i32>().unwrap(), Vec::<i32>::new(), "{name}");
     }
     drop(f);
@@ -160,7 +160,7 @@ fn a_libhdf5_implicit_grid_with_a_zero_axis_reopens_writable() {
     f.close().unwrap();
 
     let f = H5File::open(&path).unwrap();
-    assert_eq!(f.dataset("implicit").unwrap().shape(), [1, G, 0]);
+    assert_eq!(f.dataset("implicit").unwrap().shape().unwrap(), [1, G, 0]);
     drop(f);
 
     h5py_reads_empty(&path, &[("implicit", &[1, G, 0])]);
@@ -186,7 +186,7 @@ fn an_empty_frame_appends_to_a_zero_axis_stream() {
     w.close().unwrap();
 
     let f = H5File::open(&path).unwrap();
-    assert_eq!(f.dataset("d").unwrap().shape(), [1, G, G, 0]);
+    assert_eq!(f.dataset("d").unwrap().shape().unwrap(), [1, G, G, 0]);
     drop(f);
 
     h5py_reads_empty(&path, &[("d", &[1, G, G, 0])]);

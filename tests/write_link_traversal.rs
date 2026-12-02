@@ -280,7 +280,7 @@ fn a_write_session_reads_printf_sources_built_through_a_soft_link() {
         .unwrap();
     let p = f.dataset("p").unwrap();
     assert_eq!(p.read_raw::<i32>().unwrap(), [0, 1, 10, 11, 20, 21, 30, 31]);
-    assert_eq!(p.shape(), [4, 2]);
+    assert_eq!(p.shape().unwrap(), [4, 2]);
 
     f.new_dataset::<i32>()
         .shape([2u64])
@@ -288,7 +288,7 @@ fn a_write_session_reads_printf_sources_built_through_a_soft_link() {
         .unwrap()
         .write_raw(&[40, 41])
         .unwrap();
-    assert_eq!(p.shape(), [5, 2]);
+    assert_eq!(p.shape().unwrap(), [5, 2]);
     assert_eq!(
         p.read_raw::<i32>().unwrap(),
         [0, 1, 10, 11, 20, 21, 30, 31, 40, 41]

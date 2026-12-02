@@ -503,6 +503,35 @@ impl<T> Lock<T> {
 }
 
 #[cfg(not(feature = "threadsafe"))]
+type Failure = std::cell::OnceCell<String>;
+#[cfg(feature = "threadsafe")]
+type Failure = std::sync::OnceLock<String>;
+
+/// One operation on a writer, held from its entry to its return, and the
+/// only thing that marks a writer failed: dropped by a panic that began
+/// inside the operation, it records where the operation was entered. What
+/// the operation left half done is then never read, flushed or finalized.
+pub(crate) struct Entered {
+    failure: Shared<Failure>,
+    at: &'static std::panic::Location<'static>,
+    /// Entered while an earlier panic was already unwinding, as a drop
+    /// during that unwind does; such a panic is not this operation's.
+    unwinding: bool,
+}
+
+impl Drop for Entered {
+    fn drop(&mut self) {
+        if std::thread::panicking() && !self.unwinding {
+            let _ = self.failure.set(format!(
+                "an operation on this file entered at {} panicked; its writer \
+                 refuses every operation since, and the file is not finalized",
+                self.at
+            ));
+        }
+    }
+}
+
+#[cfg(not(feature = "threadsafe"))]
 pub(crate) struct Counter(std::cell::Cell<u64>);
 
 #[cfg(not(feature = "threadsafe"))]
@@ -5331,6 +5360,9 @@ pub struct Hdf5Writer {
     /// already has says nothing about the bound (see [`SuperblockVersion`]).
     libver: Option<LibverBound>,
     closed: bool,
+    /// Why every operation is refused: set once, by an [`Entered`] a panic
+    /// unwound through, and never cleared.
+    failure: Shared<Failure>,
     /// Set once `finalize_for_swmr` has published a readable file.
     ///
     /// A SWMR reader may hold a chunk index that still points at a block this
@@ -6558,6 +6590,7 @@ impl Hdf5Writer {
             opened_kept_headers: Lock::new(HashSet::new()),
             libver,
             closed: false,
+            failure: Shared::new(Failure::new()),
             swmr_active: false,
             cwfs: Slot::new(Vec::new(), &epoch),
             root_group_addr: None,
@@ -8411,6 +8444,7 @@ impl Hdf5Writer {
             // names one, exactly as `H5Fopen` takes a fapl.
             libver: None,
             closed: false,
+            failure: Shared::new(Failure::new()),
             swmr_active: false,
             cwfs: Slot::new(Vec::new(), &epoch),
             root_group_addr: Some(root_addr),
@@ -8472,6 +8506,7 @@ impl Hdf5Writer {
             names: Counter::new(),
             live: Lock::new(None),
         };
+        let _op = writer.enter()?;
         // The link graph is complete only now, so this is the first point the
         // registered links can be set against each stored count.
         let stored = (0..writer.dataset_count())
@@ -21323,8 +21358,24 @@ impl Hdf5Writer {
     ///
     /// Writes the dataset object headers, root group object header, and
     /// superblock. After this call the file is a valid HDF5 file.
+    #[track_caller]
     pub fn close(mut self) -> IoResult<()> {
         self.close_in_place()
+    }
+
+    /// Enter one operation, or refuse it with the panic that interrupted an
+    /// earlier one. A caller that reaches the writer for an operation holds
+    /// the returned [`Entered`] until it is done.
+    #[track_caller]
+    pub(crate) fn enter(&self) -> IoResult<Entered> {
+        match self.failure.get() {
+            Some(why) => Err(crate::io::IoError::InvalidState(why.clone())),
+            None => Ok(Entered {
+                failure: Shared::clone(&self.failure),
+                at: std::panic::Location::caller(),
+                unwinding: std::thread::panicking(),
+            }),
+        }
     }
 
     /// [`close`](Self::close) for a holder that cannot give the writer up by
@@ -21332,7 +21383,9 @@ impl Hdf5Writer {
     /// one-shot commit, after which this writer's `Drop` is a no-op.
     ///
     /// [`SwmrWriter`]: crate::io::swmr::SwmrWriter
+    #[track_caller]
     pub(crate) fn close_in_place(&mut self) -> IoResult<()> {
+        let _op = self.enter()?;
         self.forget_live_view();
         // Mark closed BEFORE finalizing: finalize writes external truth
         // (object headers + superblock) and must run exactly once. If we
@@ -21361,7 +21414,9 @@ impl Hdf5Writer {
     /// be regenerated) can use this to avoid that cost. Use [`close`](Self::close)
     /// when durability matters. `Drop` always finalizes durably, so a writer
     /// finalized this way must reach `close_no_sync` explicitly.
+    #[track_caller]
     pub fn close_no_sync(mut self) -> IoResult<()> {
+        let _op = self.enter()?;
         // Same close-once discipline as `close`: commit to the close path
         // before finalizing so `Drop` cannot re-run `finalize` on failure.
         self.closed = true;
@@ -22602,19 +22657,40 @@ impl Hdf5Writer {
 impl Drop for Hdf5Writer {
     fn drop(&mut self) {
         if !self.closed {
-            // Best-effort finalize on drop. Drop cannot return a Result, so a
-            // failure here is otherwise invisible: it would leave a truncated
-            // or unflushed file on disk while the caller believes the write
-            // succeeded. Surface it on stderr instead of swallowing it.
-            // Callers that need to handle the error must call
-            // `H5File::close()` explicitly, which returns the Result.
-            if let Err(e) = self.finalize(true) {
-                eprintln!(
-                    "rust-hdf5: failed to finalize HDF5 file on drop: {e}. \
-                     The file may be incomplete or corrupt; call \
-                     H5File::close() to handle this error explicitly."
-                );
+            if let Ok(_op) = self.enter() {
+                // Best-effort finalize on drop. Drop cannot return a Result,
+                // so a failure here is otherwise invisible: it would leave a
+                // truncated or unflushed file on disk while the caller
+                // believes the write succeeded. Surface it on stderr instead
+                // of swallowing it. Callers that need to handle the error must
+                // call `H5File::close()` explicitly, which returns the Result.
+                let finalized =
+                    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| self.finalize(true)));
+                match finalized {
+                    Ok(Ok(())) => {}
+                    Ok(Err(e)) => eprintln!(
+                        "rust-hdf5: failed to finalize HDF5 file on drop: {e}. \
+                         The file may be incomplete or corrupt; call \
+                         H5File::close() to handle this error explicitly."
+                    ),
+                    // The fields drop next, and the handle's own drop would
+                    // flush what the panicked finalize left in it.
+                    Err(panic) => {
+                        self.handle.discard_unflushed();
+                        if std::thread::panicking() {
+                            eprintln!(
+                                "rust-hdf5: finalizing an HDF5 file on drop panicked \
+                                 while another panic unwound; the file is not finalized."
+                            );
+                        } else {
+                            std::panic::resume_unwind(panic);
+                        }
+                    }
+                }
             }
+        }
+        if self.failure.get().is_some() {
+            self.handle.discard_unflushed();
         }
     }
 }
@@ -26883,5 +26959,31 @@ mod tests {
                 "{format:?} {times:?} {force}"
             );
         }
+    }
+
+    /// A finalize that panics on drop leaves the accumulator's bytes unwritten:
+    /// the handle's own drop, which follows, would otherwise flush them.
+    #[test]
+    fn a_finalize_that_panics_on_drop_flushes_nothing() {
+        let path = temp_path("drop_finalize_panics");
+        let w = Hdf5Writer::create(&path).unwrap();
+        let d = w
+            .create_dataset("d", DatatypeMessage::i32_type(), &[4])
+            .unwrap();
+        w.write_dataset_raw(d, &[7u8; 16]).unwrap();
+        // Dataset 0's slot made unusable outside any operation: the first
+        // lock finalize takes panics, though the writer has not failed.
+        let cell = w.ds(d);
+        #[cfg(feature = "threadsafe")]
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _held = cell.lock();
+            panic!("poison the slot");
+        }));
+        #[cfg(not(feature = "threadsafe"))]
+        std::mem::forget(cell.lock());
+        let on_disk = std::fs::read(&path).unwrap();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(w))).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), on_disk);
+        std::fs::remove_file(&path).ok();
     }
 }

@@ -4596,8 +4596,8 @@ fn null_dataspace_written_by_h5py_read_by_rust() {
     let file = H5File::open(&path).unwrap();
     let ds = file.dataset("data").unwrap();
     assert!(ds.is_null());
-    assert_eq!(ds.shape(), Vec::<u64>::new());
-    assert_eq!(ds.total_elements(), 0);
+    assert_eq!(ds.shape().unwrap(), Vec::<u64>::new());
+    assert_eq!(ds.total_elements().unwrap(), 0);
     assert_eq!(ds.read_raw_bytes().unwrap(), Vec::<u8>::new());
     drop(file);
     std::fs::remove_file(&path).ok();
@@ -4627,7 +4627,7 @@ fn chunk_index_implicit_written_by_h5py_read_by_rust() {
     );
     let file = H5File::open(&path).unwrap();
     let ds = file.dataset("data").unwrap();
-    assert_eq!(ds.shape(), vec![16]);
+    assert_eq!(ds.shape().unwrap(), vec![16]);
     assert_eq!(ds.read_raw::<i32>().unwrap(), (0..16).collect::<Vec<i32>>());
     // Selection [6, 10) spans two chunks ([4,8) and [8,12)), exercising the
     // slice-read path through the same implicit-index dispatch.
@@ -4666,7 +4666,7 @@ fn external_file_list_written_by_h5py_read_by_rust() {
     );
     let file = H5File::open(&path).unwrap();
     let ds = file.dataset("data").unwrap();
-    assert_eq!(ds.shape(), vec![16]);
+    assert_eq!(ds.shape().unwrap(), vec![16]);
     assert_eq!(ds.read_raw::<i32>().unwrap(), (0..16).collect::<Vec<i32>>());
     // Selection [6, 10) exercises the slice-read path through the same
     // external-file dispatch.
@@ -4762,7 +4762,7 @@ fn external_file_list_with_an_unlimited_slot_written_by_h5py_read_by_rust() {
     );
     let file = H5File::open(&path).unwrap();
     let ds = file.dataset("data").unwrap();
-    assert_eq!(ds.shape(), vec![6]);
+    assert_eq!(ds.shape().unwrap(), vec![6]);
     assert_eq!(ds.max_shape().unwrap(), vec![None]);
     assert_eq!(
         ds.external_files().unwrap()[0].size,
@@ -4916,7 +4916,7 @@ fn vds_full_extent_cross_file_mapping_readable_by_rust() {
     );
     let file = H5File::open(&path).unwrap();
     let ds = file.dataset("vds").unwrap();
-    assert_eq!(ds.shape(), vec![16]);
+    assert_eq!(ds.shape().unwrap(), vec![16]);
     assert_eq!(ds.read_raw::<i32>().unwrap(), (0..16).collect::<Vec<i32>>());
     // Selection [6, 10) exercises the slice-read path through the same
     // virtual-dataset dispatch.
@@ -4958,7 +4958,7 @@ fn vds_partial_hyperslab_mapping_with_fill_value_readable_by_rust() {
     );
     let file = H5File::open(&path).unwrap();
     let ds = file.dataset("vds").unwrap();
-    assert_eq!(ds.shape(), vec![20]);
+    assert_eq!(ds.shape().unwrap(), vec![20]);
     let mut expected = vec![-1i32; 20];
     expected[4..12].copy_from_slice(&(0..8i32).collect::<Vec<i32>>());
     assert_eq!(ds.read_raw::<i32>().unwrap(), expected);
@@ -5019,7 +5019,7 @@ fn vds_mapping_whose_sides_decompose_differently_readable_by_rust() {
     );
     let file = H5File::open(&path).unwrap();
     let ds = file.dataset("vds").unwrap();
-    assert_eq!(ds.shape(), vec![4, 4]);
+    assert_eq!(ds.shape().unwrap(), vec![4, 4]);
     assert_eq!(ds.read_raw::<i32>().unwrap(), expected);
     // The mapped row 2 through the slice path, which resolves the same
     // mapping against a sub-extent of the same dataset.
@@ -5103,7 +5103,7 @@ fn vds_same_file_mapping_readable_by_rust() {
     );
     let file = H5File::open(&path).unwrap();
     let ds = file.dataset("vds").unwrap();
-    assert_eq!(ds.shape(), vec![8]);
+    assert_eq!(ds.shape().unwrap(), vec![8]);
     assert_eq!(ds.read_raw::<i32>().unwrap(), (0..8).collect::<Vec<i32>>());
     assert_eq!(ds.read_slice::<i32>(&[2], &[4]).unwrap(), vec![2, 3, 4, 5]);
     drop(file);
@@ -5219,7 +5219,7 @@ fn vds_unlimited_mapping_readable_by_rust() {
     let ds = file.dataset("vds").unwrap();
     // The stored extent is the one-block seed (1, 2); the source's ten rows
     // are what the mapping resolves to.
-    assert_eq!(ds.shape(), vec![10, 2]);
+    assert_eq!(ds.shape().unwrap(), vec![10, 2]);
     assert_eq!(ds.max_shape().unwrap(), vec![None, Some(2)]);
     assert_eq!(ds.read_raw::<i32>().unwrap(), (0..20).collect::<Vec<i32>>());
     assert_eq!(
@@ -5291,7 +5291,7 @@ fn vds_unlimited_mapping_written_by_rust_read_by_h5py() {
     {
         let file = H5File::open(&path).unwrap();
         let ds = file.dataset("vds").unwrap();
-        assert_eq!(ds.shape(), vec![6, 2]);
+        assert_eq!(ds.shape().unwrap(), vec![6, 2]);
         assert_eq!(ds.read_raw::<i32>().unwrap(), (0..12).collect::<Vec<i32>>());
     }
     std::fs::remove_file(&path).ok();
@@ -5337,7 +5337,7 @@ fn vds_printf_source_name_readable_by_rust() {
     {
         let file = H5File::open(&path).unwrap();
         let ds = file.dataset("vds").unwrap();
-        assert_eq!(ds.shape(), vec![2, 4]);
+        assert_eq!(ds.shape().unwrap(), vec![2, 4]);
         assert_eq!(
             ds.read_raw::<i32>().unwrap(),
             vec![0, 1, 2, 3, 10, 11, 12, 13]
@@ -5411,7 +5411,7 @@ fn vds_printf_source_name_written_by_rust_read_by_h5py() {
     {
         let file = H5File::open(&path).unwrap();
         let ds = file.dataset("vds").unwrap();
-        assert_eq!(ds.shape(), vec![3, 4]);
+        assert_eq!(ds.shape().unwrap(), vec![3, 4]);
         assert_eq!(
             ds.read_raw::<i32>().unwrap(),
             vec![0, 1, 2, 3, 10, 11, 12, 13, 20, 21, 22, 23]

@@ -11,6 +11,7 @@ use crate::format::messages::datatype::DatatypeMessage;
 use crate::format::messages::filter::Filter;
 use crate::io::locking::FileLocking;
 use crate::io::reader::DatasetReadInfo;
+use crate::io::writer::Entered;
 use crate::io::Hdf5Reader;
 use crate::io::SwmrWriter as IoSwmrWriter;
 
@@ -41,7 +42,46 @@ pub struct SwmrFileWriter {
     inner: IoSwmrWriter,
 }
 
+/// The streaming writer held for one operation. Only [`SwmrFileWriter::op`]
+/// and [`SwmrFileWriter::op_mut`] make one, and only once the operation has
+/// entered the writer, so a writer a panic failed is refused before anything
+/// reaches it, and a panic while this is held fails the writer.
+struct Op<R> {
+    writer: R,
+    _op: Entered,
+}
+
+impl<R: std::ops::Deref<Target = IoSwmrWriter>> std::ops::Deref for Op<R> {
+    type Target = IoSwmrWriter;
+    fn deref(&self) -> &IoSwmrWriter {
+        &self.writer
+    }
+}
+
+impl<R: std::ops::DerefMut<Target = IoSwmrWriter>> std::ops::DerefMut for Op<R> {
+    fn deref_mut(&mut self) -> &mut IoSwmrWriter {
+        &mut self.writer
+    }
+}
+
 impl SwmrFileWriter {
+    #[track_caller]
+    fn op(&self) -> Result<Op<&IoSwmrWriter>> {
+        Ok(Op {
+            _op: self.inner.enter()?,
+            writer: &self.inner,
+        })
+    }
+
+    #[track_caller]
+    fn op_mut(&mut self) -> Result<Op<&mut IoSwmrWriter>> {
+        let op = self.inner.enter()?;
+        Ok(Op {
+            writer: &mut self.inner,
+            _op: op,
+        })
+    }
+
     /// Create a new HDF5 file for SWMR streaming using the env-var-derived
     /// locking policy.
     pub fn create<P: AsRef<Path>>(path: P) -> Result<Self> {
@@ -88,7 +128,7 @@ impl SwmrFileWriter {
     /// When the lookup reaches links that do not read, a link it cannot
     /// follow, or an object the reopen kept without modelling it.
     pub fn dataset_index(&self, name: &str) -> Result<Option<usize>> {
-        Ok(self.inner.dataset_index(name)?)
+        Ok(self.op()?.dataset_index(name)?)
     }
 
     /// Create a streaming dataset.
@@ -177,9 +217,10 @@ impl SwmrFileWriter {
         frame_dims: &[u64],
         frame_chunk: &[u64],
     ) -> Result<usize> {
-        let idx = self.inner.create_streaming_dataset_tiled(
+        let datatype = T::hdf5_type();
+        let idx = self.op_mut()?.create_streaming_dataset_tiled(
             name,
-            T::hdf5_type(),
+            datatype,
             frame_dims,
             frame_chunk,
         )?;
@@ -218,7 +259,7 @@ impl SwmrFileWriter {
         frame_chunk: &[u64],
         pipeline: crate::format::messages::filter::FilterPipeline,
     ) -> Result<usize> {
-        let idx = self.inner.create_streaming_dataset_tiled_compressed(
+        let idx = self.op_mut()?.create_streaming_dataset_tiled_compressed(
             name,
             datatype,
             frame_dims,
@@ -245,9 +286,10 @@ impl SwmrFileWriter {
         frame_dims: &[u64],
         chunk: &[u64],
     ) -> Result<usize> {
-        let idx =
-            self.inner
-                .create_streaming_dataset_chunked(name, T::hdf5_type(), frame_dims, chunk)?;
+        let datatype = T::hdf5_type();
+        let idx = self
+            .op_mut()?
+            .create_streaming_dataset_chunked(name, datatype, frame_dims, chunk)?;
         Ok(idx)
     }
 
@@ -282,7 +324,7 @@ impl SwmrFileWriter {
         chunk: &[u64],
         pipeline: crate::format::messages::filter::FilterPipeline,
     ) -> Result<usize> {
-        let idx = self.inner.create_streaming_dataset_chunked_compressed(
+        let idx = self.op_mut()?.create_streaming_dataset_chunked_compressed(
             name, datatype, frame_dims, chunk, pipeline,
         )?;
         Ok(idx)
@@ -303,7 +345,7 @@ impl SwmrFileWriter {
         max_frames: Option<u64>,
         pipeline: Option<crate::format::messages::filter::FilterPipeline>,
     ) -> Result<usize> {
-        let idx = self.inner.create_streaming_dataset_with_max_frames(
+        let idx = self.op_mut()?.create_streaming_dataset_with_max_frames(
             name, datatype, frame_dims, chunk, max_frames, pipeline,
         )?;
         Ok(idx)
@@ -435,7 +477,7 @@ impl SwmrFileWriter {
         link_name: &str,
         target_path: &str,
     ) -> Result<()> {
-        self.inner
+        self.op_mut()?
             .writer_mut()
             .create_hard_link(parent_group_path, link_name, target_path)?;
         Ok(())
@@ -461,7 +503,7 @@ impl SwmrFileWriter {
     /// the whole streaming window; one created after is committed only by
     /// [`close`](Self::close).
     pub fn create_group(&mut self, parent_group_path: &str, name: &str) -> Result<()> {
-        self.inner
+        self.op_mut()?
             .writer_mut()
             .create_group(parent_group_path, name)?;
         Ok(())
@@ -484,7 +526,7 @@ impl SwmrFileWriter {
         name: &str,
         value: &str,
     ) -> Result<()> {
-        self.inner.writer_mut().set_vlen_string_attribute(
+        self.op_mut()?.writer_mut().set_vlen_string_attribute(
             group_attr_target(group_path),
             name,
             value,
@@ -503,7 +545,7 @@ impl SwmrFileWriter {
         value: &T,
     ) -> Result<()> {
         let attr = AttributeMessage::scalar_numeric(name, T::hdf5_type(), scalar_to_bytes(value));
-        self.inner
+        self.op_mut()?
             .writer_mut()
             .set_attribute(group_attr_target(group_path), attr)?;
         Ok(())
@@ -523,7 +565,7 @@ impl SwmrFileWriter {
         values: &[T],
     ) -> Result<()> {
         let attr = array_attr(name, dims, values)?;
-        self.inner
+        self.op_mut()?
             .writer_mut()
             .set_attribute(group_attr_target(group_path), attr)?;
         Ok(())
@@ -542,7 +584,7 @@ impl SwmrFileWriter {
         value: Vec<u8>,
     ) -> Result<()> {
         let attr = crate::attribute::typed_scalar_attr(name, datatype, value)?;
-        self.inner
+        self.op_mut()?
             .writer_mut()
             .set_attribute(group_attr_target(group_path), attr)?;
         Ok(())
@@ -572,7 +614,7 @@ impl SwmrFileWriter {
             .inner
             .writer_mut()
             .create_dataset(name, T::hdf5_type(), dims)?;
-        self.inner
+        self.op_mut()?
             .writer_mut()
             .write_dataset_raw(idx, slice_to_bytes(data))?;
         Ok(idx)
@@ -604,7 +646,7 @@ impl SwmrFileWriter {
             .inner
             .writer_mut()
             .create_dataset(name, datatype, dims)?;
-        self.inner.writer_mut().write_dataset_raw(idx, data)?;
+        self.op_mut()?.writer_mut().write_dataset_raw(idx, data)?;
         Ok(idx)
     }
 
@@ -631,7 +673,9 @@ impl SwmrFileWriter {
     /// [`start_swmr`](Self::start_swmr): raw data only, so SWMR readers see
     /// it after the next [`flush`](Self::flush).
     pub fn write_dataset_raw(&mut self, ds_index: usize, data: &[u8]) -> Result<()> {
-        self.inner.writer_mut().write_dataset_raw(ds_index, data)?;
+        self.op_mut()?
+            .writer_mut()
+            .write_dataset_raw(ds_index, data)?;
         Ok(())
     }
 
@@ -643,7 +687,7 @@ impl SwmrFileWriter {
     /// [`write_string_dataset_ascii`](Self::write_string_dataset_ascii)
     /// declares ASCII instead.
     pub fn write_string_dataset(&mut self, name: &str, strings: &[&str]) -> Result<usize> {
-        let idx = self.inner.writer_mut().create_vlen_string_dataset(
+        let idx = self.op_mut()?.writer_mut().create_vlen_string_dataset(
             name,
             strings,
             &[strings.len() as u64],
@@ -656,7 +700,7 @@ impl SwmrFileWriter {
     /// datatype, the one h5py's `string_dtype("ascii")` produces. A string
     /// that is not 7-bit is rejected rather than mislabelled.
     pub fn write_string_dataset_ascii(&mut self, name: &str, strings: &[&str]) -> Result<usize> {
-        let idx = self.inner.writer_mut().create_vlen_string_dataset(
+        let idx = self.op_mut()?.writer_mut().create_vlen_string_dataset(
             name,
             strings,
             &[strings.len() as u64],
@@ -676,7 +720,7 @@ impl SwmrFileWriter {
         name: &str,
         value: &str,
     ) -> Result<()> {
-        self.inner.writer_mut().set_vlen_string_attribute(
+        self.op_mut()?.writer_mut().set_vlen_string_attribute(
             crate::io::writer::AttrTarget::Dataset(ds_index),
             name,
             value,
@@ -695,7 +739,7 @@ impl SwmrFileWriter {
         value: &T,
     ) -> Result<()> {
         let attr = AttributeMessage::scalar_numeric(name, T::hdf5_type(), scalar_to_bytes(value));
-        self.inner
+        self.op_mut()?
             .writer_mut()
             .add_dataset_attribute(ds_index, attr)?;
         Ok(())
@@ -714,7 +758,7 @@ impl SwmrFileWriter {
         value: Vec<u8>,
     ) -> Result<()> {
         let attr = crate::attribute::typed_scalar_attr(name, datatype, value)?;
-        self.inner
+        self.op_mut()?
             .writer_mut()
             .add_dataset_attribute(ds_index, attr)?;
         Ok(())
@@ -740,7 +784,7 @@ impl SwmrFileWriter {
         values: &[T],
     ) -> Result<()> {
         let attr = array_attr(name, dims, values)?;
-        self.inner
+        self.op_mut()?
             .writer_mut()
             .add_dataset_attribute(ds_index, attr)?;
         Ok(())
@@ -761,7 +805,8 @@ impl SwmrFileWriter {
     /// `bytes` is the element's host-order image, `datatype.element_size()`
     /// bytes long; it is put in the order the datatype declares.
     pub fn set_dataset_fill_value_bytes(&mut self, ds_index: usize, bytes: &[u8]) -> Result<()> {
-        let writer = self.inner.writer_mut();
+        let mut op = self.op_mut()?;
+        let writer = op.writer_mut();
         if ds_index >= writer.dataset_count() {
             return Err(Hdf5Error::InvalidState(format!(
                 "dataset index {ds_index} out of range"
@@ -787,7 +832,7 @@ impl SwmrFileWriter {
     /// already exist). The group must be created before `start_swmr` for the
     /// placement to be visible to readers during streaming.
     pub fn assign_dataset_to_group(&mut self, group_path: &str, ds_index: usize) -> Result<()> {
-        self.inner
+        self.op_mut()?
             .writer_mut()
             .assign_dataset_to_group(group_path, ds_index)?;
         Ok(())
@@ -795,7 +840,7 @@ impl SwmrFileWriter {
 
     /// Signal the start of SWMR mode.
     pub fn start_swmr(&mut self) -> Result<()> {
-        self.inner.start_swmr()?;
+        self.op_mut()?.start_swmr()?;
         Ok(())
     }
 
@@ -803,7 +848,7 @@ impl SwmrFileWriter {
     ///
     /// The data size must match one frame (product of frame_dims * element_size).
     pub fn append_frame(&mut self, ds_index: usize, data: &[u8]) -> Result<()> {
-        self.inner.append_frame(ds_index, data)?;
+        self.op_mut()?.append_frame(ds_index, data)?;
         Ok(())
     }
 
@@ -825,7 +870,8 @@ impl SwmrFileWriter {
         data: &[u8],
         filter_mask: u32,
     ) -> Result<()> {
-        self.inner.append_frame_raw(ds_index, data, filter_mask)?;
+        self.op_mut()?
+            .append_frame_raw(ds_index, data, filter_mask)?;
         Ok(())
     }
 
@@ -843,7 +889,7 @@ impl SwmrFileWriter {
         data: &[u8],
         filter_mask: u32,
     ) -> Result<()> {
-        self.inner
+        self.op_mut()?
             .write_chunk_raw_at(ds_index, chunk_coords, data, filter_mask)?;
         Ok(())
     }
@@ -866,7 +912,8 @@ impl SwmrFileWriter {
         chunk_coords: &[u64],
         data: &[u8],
     ) -> Result<()> {
-        self.inner.write_chunk_at(ds_index, chunk_coords, data)?;
+        self.op_mut()?
+            .write_chunk_at(ds_index, chunk_coords, data)?;
         Ok(())
     }
 
@@ -882,7 +929,7 @@ impl SwmrFileWriter {
         counts: &[u64],
         data: &[u8],
     ) -> Result<()> {
-        self.inner.write_slice(ds_index, starts, counts, data)?;
+        self.op_mut()?.write_slice(ds_index, starts, counts, data)?;
         Ok(())
     }
 
@@ -891,13 +938,13 @@ impl SwmrFileWriter {
     /// following the positions written so far. A multi-frame-chunk stream,
     /// whose extent counts the frames it buffers, is refused.
     pub fn set_extent(&mut self, ds_index: usize, dims: &[u64]) -> Result<()> {
-        self.inner.set_extent(ds_index, dims)?;
+        self.op_mut()?.set_extent(ds_index, dims)?;
         Ok(())
     }
 
     /// Flush all dataset index structures to disk with SWMR ordering.
     pub fn flush(&mut self) -> Result<()> {
-        self.inner.flush()?;
+        self.op_mut()?.flush()?;
         Ok(())
     }
 
@@ -1239,4 +1286,44 @@ fn scalar_to_bytes<T: H5Type>(value: &T) -> Vec<u8> {
 fn slice_to_bytes<T: H5Type>(data: &[T]) -> &[u8] {
     // Safety: as `scalar_to_bytes`; the slice is a contiguous POD array.
     unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, std::mem::size_of_val(data)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A panic inside a streaming operation fails the writer: later
+    /// operations and `close` return its error, and the drop writes neither
+    /// the band a multi-frame chunk still buffers nor anything else.
+    #[test]
+    fn a_panic_in_a_streaming_operation_fails_the_writer_and_drains_nothing() {
+        let path =
+            std::env::temp_dir().join(format!("rust_hdf5_swmr_op_panic_{}.h5", std::process::id()));
+        let mut w = SwmrFileWriter::create(&path).unwrap();
+        let d = w
+            .create_streaming_dataset_chunked::<i32>("d", &[2], &[4, 2])
+            .unwrap();
+        w.append_frame(d, &[1, 0, 0, 0, 2, 0, 0, 0]).unwrap();
+        let on_disk = std::fs::read(&path).unwrap();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _op = w.op_mut().unwrap();
+            panic!("a streaming operation panics part way");
+        }));
+        assert!(panicked.is_err());
+        let failed = |r: Result<()>| match r {
+            Err(Hdf5Error::InvalidState(why)) => {
+                assert!(
+                    why.contains("panicked") && why.contains("src/swmr.rs:"),
+                    "{why}"
+                )
+            }
+            other => panic!("{other:?}"),
+        };
+        failed(w.append_frame(d, &[3, 0, 0, 0, 4, 0, 0, 0]));
+        failed(w.flush());
+        failed(w.dataset_index("d").map(drop));
+        failed(w.close());
+        assert_eq!(std::fs::read(&path).unwrap(), on_disk);
+        std::fs::remove_file(&path).ok();
+    }
 }

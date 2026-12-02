@@ -78,7 +78,7 @@ fn concurrent_same_dataset_appends_serialize_wholly() {
         let file = H5File::open(&path).unwrap();
         let ds = file.dataset("d").unwrap();
         assert_eq!(
-            ds.shape(),
+            ds.shape().unwrap(),
             vec![(N * M * FRAMES) as u64, W as u64],
             "iter {iter}"
         );
