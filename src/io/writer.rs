@@ -966,14 +966,6 @@ impl ContiguousTarget {
     }
 }
 
-/// The one refusal of a write into a virtual dataset, so the two paths that
-/// can reach one — [`Hdf5Writer::write_contiguous_bytes`] and the pre-insert
-/// gate of [`Hdf5Writer::write_vlen_strings_slice`] — say the same thing.
-///
-/// libhdf5 does take this write, pushing each element through the mapping
-/// that covers it into the source dataset holding it (`H5D__virtual_write`);
-/// this writer never opens a source file, so it refuses rather than dropping
-/// the bytes somewhere they cannot be read back from.
 /// The legality checks one mapping meets in libhdf5: those `H5Pset_virtual`
 /// runs with the virtual and source dataspaces it is given
 /// (`H5D_virtual_check_mapping_pre` and `_post`, H5Dvirtual.c:192-322 at
@@ -1151,6 +1143,14 @@ fn regular_hyperslab(sel: &Selection) -> Option<&crate::format::selection::Regul
     }
 }
 
+/// The one refusal of a write into a virtual dataset, so the two paths that
+/// can reach one — [`Hdf5Writer::write_contiguous_bytes`] and the pre-insert
+/// gate of [`Hdf5Writer::write_vlen_strings_slice`] — say the same thing.
+///
+/// libhdf5 does take this write, pushing each element through the mapping
+/// that covers it into the source dataset holding it (`H5D__virtual_write`);
+/// this writer never opens a source file, so it refuses rather than dropping
+/// the bytes somewhere they cannot be read back from.
 fn virtual_write_refused() -> crate::io::IoError {
     crate::io::IoError::Unsupported(
         "cannot write into a virtual dataset: its elements live in the source datasets \
