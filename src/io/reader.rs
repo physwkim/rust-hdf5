@@ -63,7 +63,6 @@ use crate::io::hyperslab::{
     compute_strides, for_each_contiguous_run, for_each_dual_run, for_each_stretch_box,
     stretch_bounds,
 };
-use crate::io::locking::FileLocking;
 use crate::io::{FileMeta, IoResult};
 
 /// What a chunked read should produce: the whole dataset, or one hyperslab.
@@ -2533,6 +2532,48 @@ pub(crate) fn combine_prefixed_path(prefix: Option<&Path>, name: &str) -> PathBu
     }
 }
 
+/// Where `skip` bytes into an external slot at `offset` falls in its file,
+/// refused once no `off_t` holds it, as `H5D__efl_read` and `H5D__efl_write`
+/// refuse it (H5Defl.c:316, 430).
+pub(crate) fn external_file_address(name: &str, offset: u64, skip: u64) -> IoResult<u64> {
+    offset
+        .checked_add(skip)
+        .filter(|&at| at <= i64::MAX as u64)
+        .ok_or_else(|| {
+            crate::io::IoError::InvalidState(format!(
+                "external file '{name}' slot at offset {offset}, {skip} bytes in: \
+                 external file address overflowed"
+            ))
+        })
+}
+
+/// One slot's bytes as `H5D__efl_read` reads them (H5Defl.c:322-359): seek
+/// to `at`, which fails where the file system cannot place it, then read,
+/// zeroing whatever lies past the end of the file.
+pub(crate) fn read_external_span(mut file: std::fs::File, at: u64, dst: &mut [u8]) -> IoResult<()> {
+    use std::io::{Read, Seek, SeekFrom};
+    file.seek(SeekFrom::Start(at)).map_err(|e| {
+        crate::io::IoError::InvalidState(format!(
+            "unable to seek to {at} in external raw data file: {e}"
+        ))
+    })?;
+    let mut got = 0;
+    while got < dst.len() {
+        match file.read(&mut dst[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => {
+                return Err(crate::io::IoError::InvalidState(format!(
+                    "read error in external raw data file: {e}"
+                )))
+            }
+        }
+    }
+    dst[got..].fill(0);
+    Ok(())
+}
+
 /// Read `len` bytes starting at *dataset-relative* offset `skip` from an
 /// external file list into `out`, walking slots by cumulative declared
 /// size exactly like libhdf5's `H5D__efl_read` (H5Defl.c). A read past an
@@ -2566,30 +2607,18 @@ fn read_external_file_bytes(
                 "read past the logical end of the external file list".into(),
             ));
         };
+        let at = external_file_address(&slot.name, slot.offset, skip)?;
         let full_path = combine_prefixed_path(extfile_prefix, &slot.name);
-        let ext_handle = FileHandle::open_read_with_locking(&full_path, FileLocking::Disabled)
-            .map_err(|e| {
-                crate::io::IoError::InvalidState(format!(
-                    "unable to open external raw data file {}: {e}",
-                    full_path.display()
-                ))
-            })?;
+        let ext_file = std::fs::File::open(&full_path).map_err(|e| {
+            crate::io::IoError::InvalidState(format!(
+                "unable to open external raw data file {}: {e}",
+                full_path.display()
+            ))
+        })?;
         let avail_in_slot = slot.size.saturating_sub(skip);
         let want = (out.len() - written) as u64;
         let this_read = avail_in_slot.min(want) as usize;
-        let dst = &mut out[written..written + this_read];
-        // A short physical file — the reserved slot size exceeds what was
-        // ever actually written to it — reads back as zero for the
-        // remainder, exactly like `H5D__efl_read`.
-        let at = slot.offset.checked_add(skip).ok_or_else(|| {
-            crate::io::IoError::InvalidState(format!(
-                "external file '{}' slot offset {} overflows {skip} bytes into the slot",
-                slot.name, slot.offset
-            ))
-        })?;
-        let got = ext_handle.read_at_most(at, this_read)?;
-        dst[..got.len()].copy_from_slice(&got);
-        dst[got.len()..].fill(0);
+        read_external_span(ext_file, at, &mut out[written..written + this_read])?;
 
         written += this_read;
         skip = 0;

@@ -378,7 +378,10 @@ fn an_external_slot_offset_that_wraps_is_refused() {
         .read_slice::<u8>(&[8], &[8])
         .expect_err("a wrapping slot offset must not read");
     let msg = format!("{err}");
-    assert!(msg.contains("overflows"), "unexpected error: {msg}");
+    assert!(
+        msg.contains("external file address overflowed"),
+        "unexpected error: {msg}"
+    );
     drop(ds);
     file.close().unwrap();
 
@@ -390,7 +393,10 @@ fn an_external_slot_offset_that_wraps_is_refused() {
         .write_slice(&[8], &[8], &[0u8; 8])
         .expect_err("a wrapping slot offset must not write");
     let msg = format!("{err}");
-    assert!(msg.contains("overflows"), "unexpected error: {msg}");
+    assert!(
+        msg.contains("external file address overflowed"),
+        "unexpected error: {msg}"
+    );
     drop(ds);
     file.close().unwrap();
     assert_eq!(std::fs::read(dir.join("raw.bin")).unwrap(), raw);

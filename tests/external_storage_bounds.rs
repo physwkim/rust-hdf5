@@ -263,3 +263,48 @@ fn each_slot_is_checked_as_h5pset_external_adds_it() {
     assert_eq!(std::fs::read(a).unwrap()[100..], data[..]);
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn an_external_address_past_off_t_is_refused_as_h5d_efl_read_refuses_it() {
+    let dir = std::env::temp_dir().join(format!(
+        "rust_hdf5_external_storage_bounds_address_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    let raw = dir.join("a.raw");
+    std::fs::write(&raw, [7u8; 40]).unwrap();
+    let path = dir.join("address.h5");
+    let offset = (1u64 << 63) - 20;
+    {
+        let file = H5File::create(&path).unwrap();
+        file.new_dataset::<u8>()
+            .shape([40usize])
+            .external(&[(raw.to_str().unwrap(), offset, 40)])
+            .create("e")
+            .unwrap();
+        file.close().unwrap();
+    }
+    let overflowed = "external file address overflowed";
+    {
+        let file = H5File::open(&path).unwrap();
+        let ds = file.dataset("e").unwrap();
+        let err = ds.read_slice::<u8>(&[20], &[1]).unwrap_err().to_string();
+        assert!(err.contains(overflowed), "{err}");
+        match ds.read_slice::<u8>(&[19], &[1]) {
+            Ok(v) => assert_eq!(v, [0]),
+            Err(e) => assert!(!e.to_string().contains(overflowed), "{e}"),
+        }
+    }
+
+    let file = H5File::open_rw(&path).unwrap();
+    let err = file
+        .dataset_writer("e")
+        .unwrap()
+        .write_slice::<u8>(&[20], &[1], &[1])
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains(overflowed), "{err}");
+    file.close().unwrap();
+    assert_eq!(std::fs::read(&raw).unwrap(), [7u8; 40]);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

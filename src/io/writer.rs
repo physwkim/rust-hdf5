@@ -4245,12 +4245,7 @@ fn for_each_external_span(
             ));
         };
         let n = (slot.size - skip).min((len - done) as u64) as usize;
-        let at = slot.offset.checked_add(skip).ok_or_else(|| {
-            crate::io::IoError::InvalidState(format!(
-                "external file '{}' slot offset {} overflows {skip} bytes into the slot",
-                slot.name, slot.offset
-            ))
-        })?;
+        let at = crate::io::reader::external_file_address(&slot.name, slot.offset, skip)?;
         f(slot, at, done..done + n)?;
         done += n;
         skip = 0;
@@ -4301,11 +4296,8 @@ fn read_external_file_bytes(
     for_each_external_span(files, skip, out.len(), |slot, at, range| {
         let dst = &mut out[range];
         let full_path = crate::io::reader::combine_prefixed_path(extfile_prefix, &slot.name);
-        let ext_handle = match FileHandle::open_read_with_locking(
-            &full_path,
-            crate::io::locking::FileLocking::Disabled,
-        ) {
-            Ok(h) => h,
+        let ext_file = match std::fs::File::open(&full_path) {
+            Ok(f) => f,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 dst.fill(0);
                 return Ok(());
@@ -4317,10 +4309,7 @@ fn read_external_file_bytes(
                 )))
             }
         };
-        let got = ext_handle.read_at_most(at, dst.len())?;
-        dst[..got.len()].copy_from_slice(&got);
-        dst[got.len()..].fill(0);
-        Ok(())
+        crate::io::reader::read_external_span(ext_file, at, dst)
     })
 }
 
