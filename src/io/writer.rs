@@ -5388,12 +5388,10 @@ pub struct Hdf5Writer {
     /// outermost lock a create acquires (create_lock → spine → slot), and no
     /// write path takes it, so it cannot deadlock with the registry locks.
     pub(crate) create_lock: Lock<()>,
-    /// The headers of reopened objects this session opened, by address: the
-    /// ones libhdf5 loads, and so dirties when loading changes them; see
-    /// [`write_back_loaded_header`](Self::write_back_loaded_header).
-    opened_headers: Lock<HashSet<u64>>,
-    /// Those of them inside an object the reopen kept by its bytes, which
-    /// close never moves; see [`open_kept`](Self::open_kept).
+    /// The headers this session loaded that [`on_disk`](Self::on_disk) does
+    /// not hold: objects the reopen kept by their bytes and headers inside
+    /// them, which close never moves; see
+    /// [`record_loaded_header`](Self::record_loaded_header).
     opened_kept_headers: Lock<HashSet<u64>>,
     /// The low `H5Pset_libver_bounds` bound the *caller named*, or `None`
     /// when none was: the oldest libhdf5 the objects this writer creates must
@@ -6267,8 +6265,10 @@ fn check_header_size(
 /// no change reached stays byte for byte where it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HeaderState {
-    /// Left where it is.
-    Clean,
+    /// Left where it is. `loaded` once this session loads it, until close
+    /// writes back the chunks the load changed (H5Ocache.c:1541-1549 at
+    /// eeba6ab8).
+    Clean { loaded: bool },
     /// Re-encoded over its chunk 0.
     Dirty,
 }
@@ -6287,7 +6287,16 @@ impl OnDiskHeader {
         Self {
             blocks,
             nlink,
-            state: HeaderState::Clean,
+            state: HeaderState::Clean { loaded: false },
+        }
+    }
+
+    /// Whether close leaves it where it is and the session loaded it since
+    /// it was last written or written back; that load is then accounted for.
+    fn take_loaded(&mut self) -> bool {
+        match &mut self.state {
+            HeaderState::Clean { loaded } => std::mem::take(loaded),
+            HeaderState::Dirty => false,
         }
     }
 }
@@ -6699,7 +6708,6 @@ impl Hdf5Writer {
             name_index: Lock::new(Box::new(NameIndex::new())),
             root_attributes: Slot::new(AttributeSet::default(), &epoch),
             create_lock: Lock::new(()),
-            opened_headers: Lock::new(HashSet::new()),
             opened_kept_headers: Lock::new(HashSet::new()),
             libver,
             closed: false,
@@ -8590,7 +8598,6 @@ impl Hdf5Writer {
             name_index: Lock::new(Box::new(NameIndex::new())),
             root_attributes: Slot::new(root_attributes, &epoch),
             create_lock: Lock::new(()),
-            opened_headers: Lock::new(HashSet::new()),
             opened_kept_headers: Lock::new(HashSet::new()),
             // A reopen names no bound, so the session appends at the same
             // default a create uses. `set_libver_bound` is where a caller
@@ -12099,9 +12106,33 @@ impl Hdf5Writer {
 
     /// Count the header at `addr` as one this session loaded, which close
     /// then writes back what the load changed in. The one place a load is
-    /// recorded: libhdf5 loads a header wherever its call protects it.
+    /// recorded: libhdf5 loads a header wherever its call protects it. An
+    /// address with no header on disk names an object close has yet to
+    /// write.
     pub(crate) fn record_loaded_header(&self, addr: u64) {
-        self.opened_headers.lock().insert(addr);
+        self.record_load(addr, false);
+    }
+
+    /// [`record_loaded_header`](Self::record_loaded_header), `kept` when the
+    /// caller knows the header is inside an object kept by its bytes. One
+    /// the writer does not model is recorded as kept when it is, or an
+    /// object a link the reopen kept names is.
+    fn record_load(&self, addr: u64, kept: bool) {
+        if let Some(held) = self.on_disk.lock().get_mut(&addr) {
+            if let HeaderState::Clean { loaded } = &mut held.state {
+                *loaded = true;
+            }
+            return;
+        }
+        let kept = kept
+            || self
+                .preserved_links
+                .lock()
+                .iter()
+                .any(|(_, l)| l.link.target == LinkTarget::Hard { address: addr });
+        if kept {
+            self.opened_kept_headers.lock().insert(addr);
+        }
     }
 
     /// Count dataset `index` as opened: its header, and the header of its
@@ -12178,10 +12209,13 @@ impl Hdf5Writer {
         let gi = self
             .live_group_named(&resolved)
             .ok_or_else(|| self.absent(&resolved, || path.to_string()))?;
-        let g = self.grp(gi);
-        let g = g.lock();
-        self.record_loaded_header(g.obj_header_addr);
-        Ok(g.name.clone())
+        let (addr, name) = {
+            let g = self.grp(gi);
+            let g = g.lock();
+            (g.obj_header_addr, g.name.clone())
+        };
+        self.record_loaded_header(addr);
+        Ok(name)
     }
 
     /// The error for a caller path no live object answers: the
@@ -12494,8 +12528,7 @@ impl Hdf5Writer {
     /// inside an object the reopen kept by its bytes, which close writes back
     /// where it is.
     fn record_kept_header(&self, addr: u64) {
-        self.record_loaded_header(addr);
-        self.opened_kept_headers.lock().insert(addr);
+        self.record_load(addr, true);
     }
 
     /// Count the headers the read `run` loaded.
@@ -22271,8 +22304,9 @@ impl Hdf5Writer {
         self.check_counts_marked();
         let moved_types = self.write_committed_datatype_headers()?;
         self.relink_moved_types(&moved_types);
-        let plan = self.plan_group_headers(live)?;
+        let plan = self.plan_group_headers(live);
         let kept = self.supersede_headers(&plan);
+        self.write_back_loaded_headers()?;
         let layout = self.allocate_object_headers(&plan, &kept)?;
 
         // 2. Build content against those addresses.
@@ -22402,26 +22436,17 @@ impl Hdf5Writer {
             if deleted {
                 continue;
             }
-            match self.kept_dataset_header(i).filter(|_| !shares_moved) {
-                Some(addr) => self.write_back_loaded_header(addr)?,
-                None => rewritten.push(i),
+            if self
+                .kept_dataset_header(i)
+                .filter(|_| !shares_moved)
+                .is_none()
+            {
+                rewritten.push(i);
             }
         }
-        let mut preserved: Vec<u64> = self
-            .preserved_links
-            .lock()
-            .iter()
-            .filter_map(|(_, l)| match l.link.target {
-                LinkTarget::Hard { address } => Some(address),
-                _ => None,
-            })
-            .collect();
-        preserved.extend(self.opened_kept_headers.get_mut().drain());
-        for addr in preserved {
-            self.write_back_loaded_header(addr)?;
-        }
-        let plan = self.plan_group_headers(rewritten)?;
+        let plan = self.plan_group_headers(rewritten);
         let kept = self.supersede_headers(&plan);
+        self.write_back_loaded_headers()?;
 
         // 2. Allocate.
         self.begin_shared_message_layout();
@@ -22464,14 +22489,32 @@ impl Hdf5Writer {
         Ok(())
     }
 
-    /// Write the chunks loading the header at `addr` for writing changed back
-    /// over it, when this session opened it and close keeps it where it is:
-    /// libhdf5 dirties such a chunk as it loads it and flushes it at close
-    /// (H5Ocache.c:1541-1549 at eeba6ab8).
-    fn write_back_loaded_header(&mut self, addr: u64) -> IoResult<()> {
-        if !self.opened_headers.get_mut().remove(&addr) {
-            return Ok(());
+    /// Write back the chunks loading changed in every header this session
+    /// loaded that close leaves where it is: what remains in
+    /// [`on_disk`](Self::on_disk) once
+    /// [`supersede_headers`](Self::supersede_headers) took what close
+    /// rewrites, and those it does not model. libhdf5 dirties such a chunk as
+    /// it loads it (H5Ocache.c:1541-1549 at eeba6ab8) and flushes it at close
+    /// and at `H5Fstart_swmr_write` (H5Fint.c:3837).
+    fn write_back_loaded_headers(&mut self) -> IoResult<()> {
+        let on_disk = self.on_disk.get_mut();
+        let mut loaded: Vec<u64> = on_disk
+            .iter_mut()
+            .filter_map(|(&addr, held)| held.take_loaded().then_some(addr))
+            .collect();
+        let kept: Vec<u64> = self.opened_kept_headers.get_mut().drain().collect();
+        let on_disk = self.on_disk.get_mut();
+        loaded.extend(kept.into_iter().filter(|addr| !on_disk.contains_key(addr)));
+        loaded.sort_unstable();
+        for addr in loaded {
+            self.write_back_loaded_header(addr)?;
         }
+        Ok(())
+    }
+
+    /// [`write_back_loaded_headers`](Self::write_back_loaded_headers) for the
+    /// header at `addr`.
+    fn write_back_loaded_header(&mut self, addr: u64) -> IoResult<()> {
         // A header close rewrites is not written back first.
         let adopted = self.adopted.lock().iter().position(|a| a.addr == addr);
         if adopted.is_some_and(|k| self.reattributed.lock().contains(&AttrScope::Kept(k))) {
@@ -22491,14 +22534,27 @@ impl Hdf5Writer {
     }
 
     /// Which group headers this finalize writes: every dirty one and every
-    /// one the file does not hold yet. A clean one stays where it is, with
-    /// the chunks loading it changed written back.
+    /// one the file does not hold yet. A clean one stays where it is.
     ///
     /// A shared-message table laid out afresh reassigns every heap ID, so no
-    /// header keeps its bytes then.
-    fn plan_group_headers(&mut self, datasets: Vec<usize>) -> IoResult<HeaderPlan> {
+    /// header keeps its bytes then but a committed type's, which
+    /// [`write_committed_datatype_headers`](Self::write_committed_datatype_headers)
+    /// already wrote or kept.
+    fn plan_group_headers(&mut self, datasets: Vec<usize>) -> HeaderPlan {
         if self.rebuilds_shared_messages() {
-            let addrs: Vec<u64> = self.on_disk.get_mut().keys().copied().collect();
+            let types: HashSet<u64> = self
+                .committed_datatypes
+                .lock()
+                .iter()
+                .map(CommittedDatatype::addr)
+                .collect();
+            let addrs: Vec<u64> = self
+                .on_disk
+                .get_mut()
+                .keys()
+                .copied()
+                .filter(|addr| !types.contains(addr))
+                .collect();
             for addr in addrs {
                 self.dirty_header(addr);
             }
@@ -22518,26 +22574,17 @@ impl Hdf5Writer {
                 let g = grp.lock();
                 (g.deleted, g.obj_header_addr)
             };
-            if deleted {
-                continue;
-            }
-            if self.header_clean(addr) {
-                self.write_back_loaded_header(addr)?;
-            } else {
+            if !deleted && !self.header_clean(addr) {
                 groups.push(gi);
             }
         }
-        let root_addr = self.scope_header_addr(LinkScope::Root);
-        let root = !self.header_clean(root_addr);
-        if !root {
-            self.write_back_loaded_header(root_addr)?;
-        }
-        Ok(HeaderPlan {
+        let root = !self.header_clean(self.scope_header_addr(LinkScope::Root));
+        HeaderPlan {
             datasets,
             groups,
             root,
             adopted,
-        })
+        }
     }
 
     /// Whether the file holds a header at `addr` that close leaves in place.
@@ -22545,7 +22592,7 @@ impl Hdf5Writer {
         self.on_disk
             .lock()
             .get(&addr)
-            .is_some_and(|h| h.state == HeaderState::Clean)
+            .is_some_and(|h| matches!(h.state, HeaderState::Clean { .. }))
     }
 
     /// Check that every change of a link count reached
@@ -23109,7 +23156,6 @@ impl Hdf5Writer {
             let rc = self.committed_datatype_refcount(i);
             let addr = self.committed_datatypes.lock()[i].addr();
             if rc != 0 && self.header_clean(addr) {
-                self.write_back_loaded_header(addr)?;
                 continue;
             }
             let held = self.on_disk.get_mut().remove(&addr);
