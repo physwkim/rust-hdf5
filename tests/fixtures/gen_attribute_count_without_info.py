@@ -10,10 +10,16 @@ no attribute info message.
   Each header's attribute info message is made a null message, its chunk
   resealed.
 
+libhdf5 1.14.6 and 2.0 add an attribute info message only where an attribute
+is created (H5O__attr_create), which this script replays and checks: a group
+made in "g", a hard link to "d" or a value written to "z" leaves every count
+at 0; an attribute created on "g" makes its count 2 once reopened.
+
 Regenerate with:  python3 gen_attribute_count_without_info.py  (from this dir)
 Requires h5py (libhdf5).
 """
 import os
+import shutil
 import struct
 
 import h5py
@@ -50,3 +56,19 @@ with h5py.File(OUT, "r") as f:
         o = f[name]
         assert h5py.h5o.get_info(o.id).num_attrs == 0, name
         assert sorted(o.attrs) == attrs, name
+
+
+def replay(change):
+    shutil.copy(OUT, "tmp.h5")
+    with h5py.File("tmp.h5", "r+") as f:
+        change(f)
+    with h5py.File("tmp.h5", "r") as f:
+        counts = {n: h5py.h5o.get_info(f[n].id).num_attrs for n in ["d", "g"]}
+    os.remove("tmp.h5")
+    return counts
+
+
+assert replay(lambda f: f["g"].create_group("n")) == {"d": 0, "g": 0}
+assert replay(lambda f: f["g"].__setitem__("alias", f["d"])) == {"d": 0, "g": 0}
+assert replay(lambda f: f["g"].attrs.modify("z", np.int32(5))) == {"d": 0, "g": 0}
+assert replay(lambda f: f["g"].attrs.__setitem__("q", np.int32(9))) == {"d": 0, "g": 2}

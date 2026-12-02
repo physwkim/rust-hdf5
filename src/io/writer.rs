@@ -3361,6 +3361,9 @@ type ReopenedLinks = Vec<(crate::format::messages::link::LinkMessage, Vec<u8>)>;
 struct DenseCarry {
     attrs: Option<AttributeInfoMessage>,
     links: Option<LinkInfoMessage>,
+    /// A version-2 header holding attribute messages and no Attribute Info
+    /// message; see [`Hdf5Writer::no_attr_info`].
+    no_attr_info: bool,
 }
 
 /// A committed datatype the reopen found: the type, and its header as stored.
@@ -3561,18 +3564,20 @@ impl<'a> ReopenWalk<'a> {
         // rewrite by the one path that knows how to read each of them. An
         // object whose set did not read whole is preserved: a short set here
         // would be a rewrite deleting the attributes it could not read.
-        let attributes = match take_reopened_attributes(
-            crate::io::reader::collect_object_attributes(handle, meta, &header, format, addr),
-            &format!("the object at {addr:#x}"),
-        ) {
-            Ok(a) => a,
-            Err(e) => {
-                return Ok(ObjectPlan::preserve(
-                    kind,
-                    format!("its attributes do not read back whole: {e}"),
-                ))
-            }
-        };
+        let collected =
+            crate::io::reader::collect_object_attributes(handle, meta, &header, format, addr);
+        let counts_none = collected.counts_none();
+        let attributes =
+            match take_reopened_attributes(collected, &format!("the object at {addr:#x}")) {
+                Ok(a) => a,
+                Err(e) => {
+                    return Ok(ObjectPlan::preserve(
+                        kind,
+                        format!("its attributes do not read back whole: {e}"),
+                    ))
+                }
+            };
+        let no_attr_info = counts_none && !attributes.is_empty();
 
         let mut datatype = None;
         let mut dataspace = None;
@@ -3728,6 +3733,7 @@ impl<'a> ReopenWalk<'a> {
                         dense: DenseCarry {
                             attrs: dense_attrs,
                             links: dense_links,
+                            no_attr_info,
                         },
                         stab,
                         nlink,
@@ -3850,6 +3856,7 @@ impl<'a> ReopenWalk<'a> {
                     dense: DenseCarry {
                         attrs: dense_attrs,
                         links: dense_links,
+                        no_attr_info,
                     },
                     carried,
                     external,
@@ -5250,6 +5257,14 @@ pub struct Hdf5Writer {
     dense_kept_links: Slot<HashSet<LinkScope>>,
     /// The group the last delete was in, counted; see [`LinkTally`].
     delete_tally: Lock<Option<LinkTally>>,
+    /// Objects whose version-2 header holds attribute messages and no
+    /// Attribute Info message, which `H5O__attr_count_real` counts as none
+    /// (H5Oattribute.c:1640 at eeba6ab8). libhdf5 adds the message only when
+    /// an attribute is created on the object (`H5O__attr_create`,
+    /// H5Oattribute.c:299), so until then a rewrite leaves it out and the
+    /// set stays in the header. Filled by a reopen; only
+    /// [`insert_attribute`](Self::insert_attribute) removes one.
+    no_attr_info: Lock<HashSet<AttrScope>>,
     /// Objects whose attributes a reopen found dense. libhdf5 moves them back
     /// only when a delete leaves fewer than `min_dense`
     /// (`H5O__attr_remove_update`), and this writer deletes no attribute.
@@ -6348,6 +6363,7 @@ impl Hdf5Writer {
             relinked: Lock::new(HashSet::new()),
             dense_kept_links: Slot::new(HashSet::new(), &epoch),
             delete_tally: Lock::new(None),
+            no_attr_info: Lock::new(HashSet::new()),
             dense_kept_attrs: HashSet::new(),
             stored_order: HashMap::new(),
             first_new_seq: 0,
@@ -7538,6 +7554,7 @@ impl Hdf5Writer {
         // and freeing the heap that header still names would strand it.
         let mut dataset_dense: Vec<(usize, AttributeInfoMessage)> = Vec::new();
         let mut group_dense: Vec<(String, DenseCarry)> = Vec::new();
+        let mut no_attr_info_found: HashSet<AttrScope> = HashSet::new();
         // The same, for the symbol-table storage a classic group's header
         // names: keyed by path here, by registry index once every group has
         // one.
@@ -7583,6 +7600,7 @@ impl Hdf5Writer {
                 CollectedObject::Dataset(parts) => *parts,
             };
             let dense_attrs = parts.dense.attrs.clone();
+            let no_attr_info = parts.dense.no_attr_info;
             let phase = parts.attr_phase_change;
             let dataset_carried = std::mem::take(&mut parts.carried);
             let what = match parts.layout {
@@ -7618,6 +7636,9 @@ impl Hdf5Writer {
                 Ok(info) => {
                     if let Some(ainfo) = dense_attrs {
                         dataset_dense.push((existing_datasets.len(), ainfo));
+                    }
+                    if no_attr_info {
+                        no_attr_info_found.insert(AttrScope::Dataset(existing_datasets.len()));
                     }
                     if let Some(p) = phase {
                         attr_phase_change.insert(AttrScope::Dataset(existing_datasets.len()), p);
@@ -8030,12 +8051,18 @@ impl Hdf5Writer {
         let mut dense_links: HashMap<LinkScope, LinkInfoMessage> = HashMap::new();
         dense_attributes.extend(root_dense.attrs.map(|a| (AttrScope::Root, a)));
         dense_links.extend(root_dense.links.map(|l| (LinkScope::Root, l)));
+        if root_dense.no_attr_info {
+            no_attr_info_found.insert(AttrScope::Root);
+        }
         for (name, dense) in group_dense {
             let Some(&gidx) = group_index_map.get(&format!("/{name}")) else {
                 continue;
             };
             dense_attributes.extend(dense.attrs.map(|a| (AttrScope::Group(gidx), a)));
             dense_links.extend(dense.links.map(|l| (LinkScope::Group(gidx), l)));
+            if dense.no_attr_info {
+                no_attr_info_found.insert(AttrScope::Group(gidx));
+            }
         }
         let dense_kept_links: HashSet<LinkScope> = dense_links.keys().copied().collect();
         let dense_kept_attrs: HashSet<AttrScope> = dense_attributes.keys().copied().collect();
@@ -8149,6 +8176,7 @@ impl Hdf5Writer {
             relinked: Lock::new(HashSet::new()),
             dense_kept_links: Slot::new(dense_kept_links, &epoch),
             delete_tally: Lock::new(None),
+            no_attr_info: Lock::new(no_attr_info_found),
             dense_kept_attrs,
             track_order: root_track_order,
             // Not recovered from the file the way the creation-order policy
@@ -12097,11 +12125,18 @@ impl Hdf5Writer {
         // `H5O__attr_create` gates every mention of the Attribute Info message
         // on `oh->version > H5O_VERSION_1` (H5Oattribute.c:218), and so does
         // `H5O__attr_count_real`, which is why the count still reads correctly
-        // without it: on a version-1 header libhdf5 counts the messages.
-        if format == ObjectFormat::Legacy {
+        // without it: on a version-1 header libhdf5 counts the messages. So
+        // does a version-2 header that holds none, until an attribute is
+        // created on it (see `no_attr_info`).
+        if format == ObjectFormat::Legacy || self.no_attr_info.lock().contains(&scope) {
             for attr in attributes {
                 let (flags, body) = self.share_attribute(attr, owner);
-                header.add_message(MSG_ATTRIBUTE, flags, body);
+                header.add_message_indexed(
+                    MSG_ATTRIBUTE,
+                    flags,
+                    body,
+                    attr.creation_index().unwrap_or(0),
+                );
             }
             return;
         }
@@ -12304,7 +12339,8 @@ impl Hdf5Writer {
     /// header however many there are (`H5O__attr_create` reaches the phase
     /// change only when the object header version allows it). An attribute
     /// too large for the 16-bit size field is then an error, which
-    /// `ObjectHeader::encode_v1` raises, rather than a reason to spill.
+    /// `ObjectHeader::encode_v1` raises, rather than a reason to spill. Nor
+    /// on a header that holds no Attribute Info message to name a heap by.
     fn attributes_need_dense(
         &self,
         scope: AttrScope,
@@ -12312,7 +12348,7 @@ impl Hdf5Writer {
         format: ObjectFormat,
         shares: bool,
     ) -> bool {
-        if format == ObjectFormat::Legacy {
+        if format == ObjectFormat::Legacy || self.no_attr_info.lock().contains(&scope) {
             return false;
         }
         let phase = self.attr_phase_change.get(&scope);
@@ -14796,6 +14832,9 @@ impl Hdf5Writer {
                 None
             }
         })?;
+        if old.is_none() && matches!(origin, Created) {
+            self.no_attr_info.lock().remove(&scope);
+        }
         match old {
             Some(old) => self.release_attr_vlen(&old),
             None => Ok(()),
@@ -20299,6 +20338,7 @@ impl Hdf5Writer {
             attributes,
             self.scope_attr_order(scope),
             storage,
+            self.no_attr_info.lock().contains(&scope),
         ))
     }
 

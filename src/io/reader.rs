@@ -8360,11 +8360,12 @@ impl ObjectAttributes {
         entries: Vec<AttributeEntry>,
         creation_order: CreationOrder,
         storage: AttributeStorage,
+        counts_none: bool,
     ) -> Self {
         Self {
             entries,
             incomplete: None,
-            counts_none: false,
+            counts_none,
             creation_order,
             storage,
         }
@@ -8492,6 +8493,12 @@ impl ObjectAttributes {
     /// [`incomplete`](Self::unreadable_reason).
     pub fn storage(&self) -> AttributeStorage {
         self.storage
+    }
+
+    /// Whether the header holds no attribute info message where its version
+    /// counts attributes by one.
+    pub(crate) fn counts_none(&self) -> bool {
+        self.counts_none
     }
 
     /// This object's own attribute count as `H5Oget_info().num_attrs`
