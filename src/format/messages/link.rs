@@ -372,8 +372,9 @@ impl NotUtf8 {
 }
 
 /// Decode a link message as `H5O__link_decode` does, which takes its name
-/// and a soft link's value as bytes: a link this crate cannot name is the
-/// inner `Err`, the message failing to decode the outer one.
+/// and a soft link's value as bytes and refuses either empty (H5Olink.c:200,
+/// :226 at eeba6ab8): a link this crate cannot name is the inner `Err`, the
+/// message failing to decode the outer one.
 pub(crate) fn decode_link(
     buf: &[u8],
     ctx: &FormatContext,
@@ -439,6 +440,11 @@ pub(crate) fn decode_link(
     check_len(buf, pos, name_len_size)?;
     let name_len = crate::format::bytes::to_usize(read_uint(&buf[pos..], name_len_size))?;
     pos += name_len_size;
+    if name_len == 0 {
+        return Err(FormatError::InvalidData(
+            "a link message's name is empty".into(),
+        ));
+    }
 
     // name
     check_len(buf, pos, name_len)?;
@@ -458,6 +464,11 @@ pub(crate) fn decode_link(
             check_len(buf, pos, 2)?;
             let tlen = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as usize;
             pos += 2;
+            if tlen == 0 {
+                return Err(FormatError::InvalidData(
+                    "a soft link message's value is empty".into(),
+                ));
+            }
             check_len(buf, pos, tlen)?;
             let value = buf[pos..pos + tlen].to_vec();
             pos += tlen;
@@ -695,12 +706,11 @@ mod tests {
     }
 
     #[test]
-    fn roundtrip_empty_name() {
-        // edge case: empty name
-        let msg = LinkMessage::hard("", 0x100);
-        let encoded = msg.encode(&ctx8());
-        let (decoded, _) = LinkMessage::decode(&encoded, &ctx8()).unwrap();
-        assert_eq!(decoded, msg);
+    fn an_empty_name_or_soft_value_does_not_decode() {
+        for msg in [LinkMessage::hard("", 0x100), LinkMessage::soft("v", "")] {
+            let encoded = msg.encode(&ctx8());
+            assert!(LinkMessage::decode(&encoded, &ctx8()).is_err(), "{msg:?}");
+        }
     }
 
     #[test]

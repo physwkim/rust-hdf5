@@ -49,9 +49,7 @@ use crate::format::selection::{
 };
 use crate::format::sohm::SohmMasterTable;
 use crate::format::storage_kind::{AttributeStorage, LinkStorage};
-use crate::format::superblock::{
-    detect_superblock_version, SuperblockV0V1, SuperblockV2V3, SymbolTableCache,
-};
+use crate::format::superblock::{detect_superblock_version, SuperblockV0V1, SuperblockV2V3};
 use crate::format::{BlockReader, FormatContext, ObjectFormat, UNDEF_ADDR};
 
 use crate::format::selection::{check_box, check_hyperslab, HyperslabError};
@@ -63,7 +61,7 @@ use crate::io::hyperslab::{
     compute_strides, fill_strides, for_each_contiguous_run, for_each_dual_run,
     for_each_stretch_box, stretch_bounds,
 };
-use crate::io::symbol_table_io::StabTree;
+use crate::io::symbol_table_io::{entry_link, StabTree};
 use crate::io::writer::MemberKind;
 use crate::io::{FileMeta, IoResult};
 
@@ -1082,8 +1080,6 @@ impl<'a> CatalogWalk<'a> {
                 Ok(tree) => tree,
                 Err(e) => return Some(Unread::All(e.to_string())),
             };
-        let read =
-            |offset: u64| local_heap_get_bytes(tree.heap(), offset).map_err(|e| e.to_string());
         // The search for a name by address visits the tree in order and
         // fails at the first node or entry that does not read
         // (H5Gnode.c:919-934 at eeba6ab8).
@@ -1096,27 +1092,13 @@ impl<'a> CatalogWalk<'a> {
                 }
             };
             for (i, entry) in leaf.entries.iter().enumerate() {
-                let name = match read(entry.name_offset) {
-                    Ok(name) => name,
+                let (name, value) = match entry_link(tree.heap(), entry) {
+                    Ok(link) => link,
                     Err(why) => {
                         self.stop_at(self.catalog.reached.len(), why);
                         continue;
                     }
                 };
-                // A `H5G_CACHED_SLINK` entry is a soft link: it names no
-                // object at all, and its value string lives in this group's
-                // local heap.
-                let value = match entry.cache {
-                    SymbolTableCache::SoftLink { value_offset } => Some(read(value_offset as u64)),
-                    _ => None,
-                };
-                if let Some(Err(why)) = &value {
-                    self.stop_at(self.catalog.reached.len(), why);
-                }
-                // Skip empty names (root group self-reference).
-                if name.is_empty() {
-                    continue;
-                }
                 let name = match std::str::from_utf8(name) {
                     Ok(name) => name,
                     Err(_) => {
@@ -1125,28 +1107,25 @@ impl<'a> CatalogWalk<'a> {
                     }
                 };
                 let value = match value {
-                    Some(Ok(value)) => match std::str::from_utf8(value) {
-                        Ok(value) => Some(Ok(value.to_string())),
+                    Some(value) => match std::str::from_utf8(value) {
+                        Ok(value) => Some(value.to_string()),
                         Err(_) => {
                             let (name, value) = (name.to_string(), value.to_vec());
                             self.unnamed(prefix, NotUtf8::Value { name, value });
                             continue;
                         }
                     },
-                    Some(Err(why)) => Some(Err(why)),
                     None => None,
                 };
                 let full_name = join_path(prefix, name);
-                if value.as_ref().is_none_or(Result::is_ok) {
-                    self.catalog
-                        .members
-                        .entry(prefix.to_string())
-                        .or_default()
-                        .push(Listed {
-                            path: full_name.clone(),
-                            object: value.is_none().then_some(entry.obj_header_addr),
-                        });
-                }
+                self.catalog
+                    .members
+                    .entry(prefix.to_string())
+                    .or_default()
+                    .push(Listed {
+                        path: full_name.clone(),
+                        object: value.is_none().then_some(entry.obj_header_addr),
+                    });
                 if !tree.finds(leaf, i, name) {
                     // A visit looks each hard link up by its name before it
                     // goes on (H5Gint.c:1053 at eeba6ab8).
@@ -1160,12 +1139,11 @@ impl<'a> CatalogWalk<'a> {
                     continue;
                 }
                 match value {
-                    Some(Ok(target)) => {
+                    Some(target) => {
                         self.catalog
                             .links
                             .insert(full_name, LinkClass::Soft { path: target });
                     }
-                    Some(Err(_)) => {}
                     None => {
                         self.catalog
                             .links

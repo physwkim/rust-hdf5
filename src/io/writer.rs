@@ -3765,6 +3765,15 @@ impl<'a> ReopenWalk<'a> {
                     .map(|l| {
                         let msg = match &l.target {
                             StabTarget::Hard { addr, .. } => LinkMessage::hard(&l.name, *addr),
+                            // `H5G__ent_to_link` takes an empty value, which
+                            // no link message can carry (H5Olink.c:226).
+                            StabTarget::Soft { value } if value.is_empty() => {
+                                return Err(format!(
+                                    "its soft link '{}' has an empty value, which this \
+                                     writer's link model cannot carry",
+                                    l.name
+                                ))
+                            }
                             StabTarget::Soft { value } => LinkMessage::soft(&l.name, value),
                         };
                         // An entry carries no character set field, so the link
@@ -3775,9 +3784,9 @@ impl<'a> ReopenWalk<'a> {
                         // symbol table on the rewrite.
                         let msg = msg.with_cset(CharacterSet::Ascii);
                         let bytes = msg.encode(ctx);
-                        (msg, bytes)
+                        Ok((msg, bytes))
                     })
-                    .collect();
+                    .collect::<Result<_, String>>()?;
                 Ok((links, Some(contents)))
             }
         }
@@ -10748,6 +10757,13 @@ impl Hdf5Writer {
             return Err(crate::io::IoError::InvalidState(format!(
                 "link name '{link_name}' must be a non-empty leaf name"
             )));
+        }
+        // `H5Lcreate_soft` refuses an empty value (H5L.c:307 at eeba6ab8),
+        // which no link message can carry.
+        if matches!(&target, LinkTarget::Soft { target } if target.is_empty()) {
+            return Err(crate::io::IoError::InvalidState(
+                "a soft link needs a non-empty target path".into(),
+            ));
         }
         // `H5Lcreate_external` refuses an empty file or object name, and
         // stores the object path normalized; a link written here and one

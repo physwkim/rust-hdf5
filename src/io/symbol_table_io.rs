@@ -23,8 +23,8 @@ use std::cmp::Ordering;
 use crate::format::btree_v1::{check_child_level, BTreeV1Node};
 use crate::format::free_space::FreeSpaceClass;
 use crate::format::local_heap::{
-    check_free_list, local_heap_get_bytes, local_heap_get_string, local_heap_header_size,
-    local_heap_offset_into, LocalHeapHeader, LocalHeapImage, LOCAL_HEAP_FREE_NULL,
+    check_free_list, local_heap_get_bytes, local_heap_header_size, local_heap_offset_into,
+    LocalHeapHeader, LocalHeapImage, LOCAL_HEAP_FREE_NULL,
 };
 use crate::format::superblock::{SymbolTableCache, SymbolTableEntry};
 use crate::format::symbol_table::SymbolTableNode;
@@ -178,7 +178,10 @@ pub(crate) fn read_stab(
     if let Some(why) = tree.why() {
         return Err(why);
     }
-    let read = |offset: u64| local_heap_get_string(tree.heap(), offset).map_err(|e| e.to_string());
+    let text = |bytes: &[u8]| {
+        String::from_utf8(bytes.to_vec())
+            .map_err(|e| format!("invalid UTF-8 in local heap string: {e}"))
+    };
     let mut out = StabContents {
         stab,
         links: Vec::new(),
@@ -191,34 +194,29 @@ pub(crate) fn read_stab(
     for leaf in tree.leaves().into_iter().flatten() {
         out.extents.snods.push(leaf.addr);
         for (i, entry) in leaf.entries.iter().enumerate() {
-            let name = read(entry.name_offset)?;
-            // The empty string at heap offset 0 is the B-tree's leftmost key,
-            // not a link (`H5G__stab_create_components`).
-            if name.is_empty() {
-                continue;
-            }
+            let (name, value) = entry_link(tree.heap(), entry)?;
+            let name = text(name)?;
             if !tree.finds(leaf, i, &name) {
                 return Err(format!(
                     "a search of its B-tree does not find the link '{name}'"
                 ));
             }
-            let target = match entry.cache {
-                SymbolTableCache::SoftLink { value_offset } => StabTarget::Soft {
-                    value: read(value_offset as u64)?,
+            let target = match value {
+                Some(value) => StabTarget::Soft {
+                    value: text(value)?,
                 },
-                SymbolTableCache::SymbolTable {
-                    btree_addr,
-                    heap_addr,
-                } => StabTarget::Hard {
+                None => StabTarget::Hard {
                     addr: entry.obj_header_addr,
-                    cached: Some(Stab {
-                        btree_addr,
-                        heap_addr,
-                    }),
-                },
-                SymbolTableCache::Nothing => StabTarget::Hard {
-                    addr: entry.obj_header_addr,
-                    cached: None,
+                    cached: match entry.cache {
+                        SymbolTableCache::SymbolTable {
+                            btree_addr,
+                            heap_addr,
+                        } => Some(Stab {
+                            btree_addr,
+                            heap_addr,
+                        }),
+                        _ => None,
+                    },
                 },
             };
             out.links.push(StabLink { name, target });
@@ -291,19 +289,15 @@ impl StabTree {
     }
 
     /// Why a listing fails, at the first part `H5G__node_iterate` meets that
-    /// does not read: a child, an entry's name, or a soft link's value
-    /// (H5Gnode.c:733-760 at eeba6ab8).
+    /// does not read: a child, or an entry that stands for no link
+    /// (H5Gnode.c:925-934 at eeba6ab8).
     pub(crate) fn why(&self) -> Option<String> {
-        let read = |offset: u64| local_heap_get_bytes(&self.heap, offset).err();
         self.leaves().into_iter().find_map(|leaf| match leaf {
             Err(why) => Some(why.to_string()),
-            Ok(leaf) => leaf.entries.iter().find_map(|e| {
-                let value = match e.cache {
-                    SymbolTableCache::SoftLink { value_offset } => read(value_offset as u64),
-                    _ => None,
-                };
-                read(e.name_offset).or(value).map(|e| e.to_string())
-            }),
+            Ok(leaf) => leaf
+                .entries
+                .iter()
+                .find_map(|e| entry_link(&self.heap, e).err()),
         })
     }
 
@@ -433,10 +427,9 @@ impl StabLeaf {
 
     /// `H5G__node_found`'s binary search for `name` (H5Gnode.c:476-490 at
     /// eeba6ab8), which compares the bytes of each name it probes, and the
-    /// link the entry it finds stands for (`H5G__ent_to_link`, H5Gent.c:391):
-    /// the index it finds, `None` when it finds none, or why it fails, at an
-    /// entry whose name lies past the heap or at a soft link found whose
-    /// value does not read.
+    /// link the entry it finds stands for ([`entry_link`]): the index it
+    /// finds, `None` when it finds none, or why it fails, at an entry whose
+    /// name lies past the heap or at an entry found that stands for no link.
     fn search(&self, heap: &[u8], name: &str) -> Result<Option<usize>, String> {
         let (mut lt, mut rt) = (0, self.entries.len());
         while lt < rt {
@@ -446,16 +439,34 @@ impl StabLeaf {
                 Ordering::Less => rt = idx,
                 Ordering::Greater => lt = idx + 1,
                 Ordering::Equal => {
-                    if let SymbolTableCache::SoftLink { value_offset } = entry.cache {
-                        local_heap_get_bytes(heap, value_offset as u64)
-                            .map_err(|e| e.to_string())?;
-                    }
+                    entry_link(heap, entry)?;
                     return Ok(Some(idx));
                 }
             }
         }
         Ok(None)
     }
+}
+
+/// The link a symbol-table entry stands for, as `H5G__ent_to_link` makes it
+/// (H5Gent.c:378-394 at eeba6ab8): its name and, for a soft link, its value,
+/// as bytes; or why it stands for none, a name or value past the heap or an
+/// empty name.
+pub(crate) fn entry_link<'h>(
+    heap: &'h [u8],
+    entry: &SymbolTableEntry,
+) -> Result<(&'h [u8], Option<&'h [u8]>), String> {
+    let name = local_heap_get_bytes(heap, entry.name_offset).map_err(|e| e.to_string())?;
+    if name.is_empty() {
+        return Err("a symbol table entry's name is empty, which names no link".into());
+    }
+    let value = match entry.cache {
+        SymbolTableCache::SoftLink { value_offset } => {
+            Some(local_heap_get_bytes(heap, value_offset as u64).map_err(|e| e.to_string())?)
+        }
+        _ => None,
+    };
+    Ok((name, value))
 }
 
 /// `H5G__node_cmp3` (H5Gnode.c:397-427 at eeba6ab8): `Less` when `name` is
@@ -807,6 +818,7 @@ pub(crate) fn free_stab(allocator: &FileAllocator, meta: &FileMeta, table: &Stab
 mod tests {
     use super::*;
     use crate::format::btree_v1::BTreeV1Config;
+    use crate::format::local_heap::local_heap_get_string;
 
     fn meta() -> FileMeta {
         FileMeta {
