@@ -32,8 +32,10 @@ use crate::format::messages::{
     MSG_ATTRIBUTE, MSG_DATASPACE, MSG_DATATYPE, MSG_LINK, MSG_LINK_INFO, MSG_NULL,
     MSG_OBJ_HEADER_CONTINUATION, MSG_SYMBOL_TABLE,
 };
-use crate::format::object_header::{decode_chunk_messages, ObjectHeader, ObjectHeaderMessage};
-use crate::format::sohm::{SharedLocation, SharedMessagePointer};
+use crate::format::object_header::{
+    decode_chunk_messages, sharable_message, ObjectHeader, ObjectHeaderMessage,
+};
+use crate::format::sohm::{SharedLocation, SharedMessagePointer, SOHM_HEAP_ID_LEN};
 use crate::format::{FormatError, UNDEF_ADDR};
 use crate::io::file_handle::{FileHandle, LoadError};
 use crate::io::reader::{AttrForm, HandleBlockReader};
@@ -428,7 +430,7 @@ pub(crate) fn stored_link_count(
 }
 
 /// What the object at `addr` holds of the file's shared-message table.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct SharedMessageUse {
     /// It holds something an index counts: a pointer into the heap, in either
     /// form below, or a first copy an index records where it stands
@@ -457,6 +459,60 @@ pub(crate) struct SharedMessageUse {
     ///   is preserved precisely because the walk could not model it — so
     ///   nothing here can say whether anything down there shares.
     pub(crate) blocks_rebuild: Option<&'static str>,
+    /// What its own messages hold of the table, as [`held_shares`] lists it.
+    pub(crate) shares: Vec<HeldShare>,
+    /// Its messages of a shareable class, as stored.
+    pub(crate) stored: Vec<ObjectHeaderMessage>,
+}
+
+/// One thing an object header's messages hold of the shared-message table.
+/// The table counts each of them, so a rewrite that holds the same list
+/// leaves the table as it is.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum HeldShare {
+    /// A message stored as a pointer to a heap object (`H5O_MSG_FLAG_SHARED`).
+    Pointer(u16, [u8; SOHM_HEAP_ID_LEN]),
+    /// A pointer in the datatype or dataspace field of an attribute stored
+    /// literally, by the class of that field.
+    Nested(u16, [u8; SOHM_HEAP_ID_LEN]),
+    /// A first copy an index records where it stands
+    /// (`H5O_MSG_FLAG_SHAREABLE`), by class and body.
+    InPlace(u16, Vec<u8>),
+}
+
+/// What `messages` hold of the shared-message table, sorted.
+pub(crate) fn held_shares(
+    messages: &[ObjectHeaderMessage],
+    ctx: &crate::format::FormatContext,
+) -> Vec<HeldShare> {
+    let heap_id = |bytes: &[u8]| {
+        SharedMessagePointer::decode(bytes, ctx)
+            .ok()
+            .filter(|p| p.location == SharedLocation::Sohm)
+            .map(|p| p.heap_id)
+    };
+    let mut held = Vec::new();
+    for m in messages {
+        if m.stored_shared() {
+            held.extend(heap_id(&m.data).map(|id| HeldShare::Pointer(m.msg_type, id)));
+        } else if m.msg_type == MSG_ATTRIBUTE {
+            for (class, field) in [MSG_DATATYPE, MSG_DATASPACE]
+                .into_iter()
+                .zip(shared_attribute_fields(&m.data))
+            {
+                held.extend(
+                    field
+                        .and_then(heap_id)
+                        .map(|id| HeldShare::Nested(class, id)),
+                );
+            }
+        }
+        if m.flags & MSG_FLAG_SHAREABLE != 0 {
+            held.push(HeldShare::InPlace(m.msg_type, m.data.clone()));
+        }
+    }
+    held.sort();
+    held
 }
 
 /// [`SharedMessageUse`] of the object at `addr`.
@@ -470,7 +526,16 @@ pub(crate) fn shared_message_use(
         SharedMessagePointer::decode(bytes, &meta.ctx)
             .is_ok_and(|p| p.location == SharedLocation::Sohm)
     };
-    let mut found = SharedMessageUse::default();
+    let mut found = SharedMessageUse {
+        shares: held_shares(&header.messages, &meta.ctx),
+        stored: header
+            .messages
+            .iter()
+            .filter(|m| sharable_message(m.msg_type))
+            .cloned()
+            .collect(),
+        ..SharedMessageUse::default()
+    };
     let blocks = |found: &mut SharedMessageUse, why| {
         found.holds = true;
         found.blocks_rebuild.get_or_insert(why);

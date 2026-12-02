@@ -238,7 +238,7 @@ fn known_message(id: u16) -> bool {
 }
 
 /// The classes `H5O_SHARE_IS_SHARABLE` marks.
-fn sharable_message(id: u16) -> bool {
+pub(crate) fn sharable_message(id: u16) -> bool {
     use crate::format::messages::*;
     [
         MSG_DATASPACE,

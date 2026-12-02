@@ -1088,6 +1088,8 @@ pub struct ReopenedHeader {
     /// one this session's bound would choose, as
     /// [`uses_symbol_table`](Hdf5Writer::uses_symbol_table) does for a group.
     pub format: ObjectFormat,
+    /// The extent it was read with.
+    pub dataspace: DataspaceMessage,
     /// Its old fill value message (type 0x04), flags and body. libhdf5 writes
     /// one only as it creates a dataset (`H5D__update_oh_info`).
     pub fill_old: Option<(u8, Vec<u8>)>,
@@ -4459,6 +4461,7 @@ fn rebuild_dataset(
         committed_type,
         reopened: Some(ReopenedHeader {
             format: read_format,
+            dataspace: ds.clone(),
             fill_old,
             pipeline: pipeline_message,
         }),
@@ -5860,21 +5863,26 @@ struct SohmState {
     superseded: Slot<Vec<(u64, u64)>>,
 }
 
-/// A reopen's table, kept as found, by address, until a finalize rewrites or
-/// frees a header counted in it or writes one that offers a message to an
-/// index ([`Hdf5Writer::settle_shared_message_table`]). libhdf5 inserts into
-/// and deletes from the table it found (`H5SM_try_share`, `H5SM_delete`); a
-/// session that changes no shared message leaves it, and its heap, unread.
+/// A reopen's table, kept as found, by address, until a finalize frees a
+/// header counted in it or writes one holding anything of it other than what
+/// that header held ([`Hdf5Writer::settle_shared_message_table`]). libhdf5
+/// inserts into and deletes from the table it found (`H5SM_try_share`,
+/// `H5SM_delete`); a session that changes no shared message leaves it as it
+/// is.
 #[derive(Default)]
 struct FoundTable {
     /// The headers the writer models whose reopen found them holding
-    /// something an index counts ([`SharedMessageUse::holds`]).
+    /// something an index counts ([`SharedMessageUse::holds`]), with what
+    /// their own messages hold of it, `None` for one that did not read.
     ///
     /// [`SharedMessageUse::holds`]: crate::io::object_header_io::SharedMessageUse::holds
-    holders: HashSet<u64>,
+    holders: HashMap<u64, Option<Vec<crate::io::object_header_io::HeldShare>>>,
     /// The same of the objects kept by their bytes, which close rewrites only
     /// to take an attribute ([`Hdf5Writer::adopted`]).
-    kept_holders: HashSet<u64>,
+    kept_holders: HashMap<u64, Option<Vec<crate::io::object_header_io::HeldShare>>>,
+    /// The stored messages of a shareable class of each header the writer
+    /// models, by address.
+    forms: std::sync::Arc<HashMap<u64, Vec<ObjectHeaderMessage>>>,
     /// Why a table laid out afresh would break an object the reopen kept by
     /// its bytes. The set of those objects is fixed from the reopen on.
     kept_blockers: Vec<String>,
@@ -5915,6 +5923,15 @@ enum SohmPhase {
         /// The header each first copy stays literal in (`H5SM_IN_OH`).
         kept: HashMap<(u16, Vec<u8>), u64>,
     },
+    /// Writing over the table a reopen found, which only `H5SM_try_share`
+    /// and `H5SM_delete` change: a message a header held and the session
+    /// did not change is written back as stored ([`Hdf5Writer::found_form`]),
+    /// and `offered` says whether anything else reached an index.
+    Found {
+        /// Each header's stored messages of a shareable class, by address.
+        forms: std::sync::Arc<HashMap<u64, Vec<ObjectHeaderMessage>>>,
+        offered: bool,
+    },
 }
 
 /// Every body a pass has offered to an index so far, from any owner: a body
@@ -5930,6 +5947,17 @@ enum SohmPhase {
 /// wider than the block reserved for it, which [`check_header_size`] refuses
 /// rather than writing.
 type FirstCopies = std::collections::HashSet<(u16, Vec<u8>)>;
+
+/// The source of a header a finalize writes, for
+/// [`Hdf5Writer::rewrites_change_table`].
+#[derive(Debug, Clone, Copy)]
+enum HeaderRewrite {
+    Dataset(usize),
+    Group(usize),
+    Root,
+    Type(usize),
+    Adopted(usize),
+}
 
 /// The object header a message is being written into — `H5SM_try_share`'s
 /// `open_oh` argument, which is what decides whether a first copy has a header
@@ -7172,7 +7200,7 @@ impl Hdf5Writer {
 
     /// Decide, before this finalize writes anything, whether it keeps the
     /// table a reopen found or lays one out afresh in its place. libhdf5
-    /// changes a table as a header counted in it is freed or rewritten
+    /// changes a table as a header drops a message counted in it or is freed
     /// (`H5SM_delete`) and as a header offers a message to an index
     /// (`H5SM_try_share`), so this replaces the found one exactly then. The
     /// replacement needs the whole of the old table read and every header
@@ -7219,24 +7247,21 @@ impl Hdf5Writer {
         }
     }
 
-    /// Whether this finalize changes a shared message of the table the reopen
-    /// found: it rewrites or frees a header counted there, or writes one that
-    /// offers a message to an index.
+    /// Whether this finalize changes the table the reopen found: it frees a
+    /// header counted there, or writes one holding anything of it other than
+    /// what that header held.
     fn replaces_found_table(&self, found: &FoundTable) -> IoResult<bool> {
         let kept = self.headers_left_in_place();
-        if found.holders.iter().any(|addr| !kept.contains(addr)) {
+        let written = self.headers_written(&kept);
+        let rewritten: HashSet<u64> = written.iter().map(|&(addr, _)| addr).collect();
+        if found
+            .holders
+            .keys()
+            .any(|addr| !kept.contains(addr) && !rewritten.contains(addr))
+        {
             return Ok(true);
         }
-        let adopted = self.adopted.lock().len();
-        for k in 0..adopted {
-            let addr = self.adopted.lock()[k].addr;
-            if self.reattributed.lock().contains(&AttrScope::Kept(k))
-                && found.kept_holders.contains(&addr)
-            {
-                return Ok(true);
-            }
-        }
-        self.offers_shared_messages(&kept)
+        self.rewrites_change_table(found, &written)
     }
 
     /// The blocks of the found table, for the finalize that replaces it, or
@@ -7312,49 +7337,152 @@ impl Hdf5Writer {
         kept
     }
 
-    /// Whether a header this finalize writes, the found table kept, offers a
-    /// message to an index: each is built in the measuring phase, which
-    /// records every offer.
-    fn offers_shared_messages(&self, kept: &HashSet<u64>) -> IoResult<bool> {
+    /// The headers this finalize writes, the found table kept, by the address
+    /// each has on disk: every object [`headers_left_in_place`] leaves out but
+    /// a deleted one, and each object kept by its bytes that takes an
+    /// attribute.
+    ///
+    /// [`headers_left_in_place`]: Self::headers_left_in_place
+    fn headers_written(&self, kept: &HashSet<u64>) -> Vec<(u64, HeaderRewrite)> {
+        let mut written = Vec::new();
+        for i in 0..self.dataset_count() {
+            let (deleted, addr) = {
+                let ds = self.ds(i);
+                let m = ds.lock();
+                (m.deleted, m.obj_header_addr)
+            };
+            if !deleted && !kept.contains(&addr) {
+                written.push((addr, HeaderRewrite::Dataset(i)));
+            }
+        }
+        for gi in 0..self.group_count() {
+            let (deleted, addr) = {
+                let g = self.grp(gi);
+                let g = g.lock();
+                (g.deleted, g.obj_header_addr)
+            };
+            if !deleted && !kept.contains(&addr) {
+                written.push((addr, HeaderRewrite::Group(gi)));
+            }
+        }
+        let root = self.scope_header_addr(LinkScope::Root);
+        if !kept.contains(&root) {
+            written.push((root, HeaderRewrite::Root));
+        }
+        let count = self.committed_datatypes.lock().len();
+        for t in 0..count {
+            let addr = self.committed_datatypes.lock()[t].addr();
+            if self.committed_datatype_refcount(t) != 0 && !kept.contains(&addr) {
+                written.push((addr, HeaderRewrite::Type(t)));
+            }
+        }
+        let adopted = self.adopted.lock().len();
+        for k in 0..adopted {
+            if self.reattributed.lock().contains(&AttrScope::Kept(k)) {
+                written.push((self.adopted.lock()[k].addr, HeaderRewrite::Adopted(k)));
+            }
+        }
+        written
+    }
+
+    /// Whether a header in `written` holds anything of the found table other
+    /// than what it held, or offers a message to an index. Each is built over
+    /// the found table, which writes back what the session did not change as
+    /// stored; a finalize that changes nothing goes on writing over it.
+    fn rewrites_change_table(
+        &self,
+        found: &FoundTable,
+        written: &[(u64, HeaderRewrite)],
+    ) -> IoResult<bool> {
         let Some(sohm) = self.sohm.as_deref() else {
             return Ok(false);
         };
-        *sohm.phase.lock() = SohmPhase::Predict(FirstCopies::default());
-        let built = (|| {
-            for i in 0..self.dataset_count() {
-                let (deleted, addr) = {
-                    let ds = self.ds(i);
-                    let m = ds.lock();
-                    (m.deleted, m.obj_header_addr)
+        *sohm.phase.lock() = SohmPhase::Found {
+            forms: found.forms.clone(),
+            offered: false,
+        };
+        let built = written
+            .iter()
+            .map(|&(addr, rewrite)| {
+                let header = match rewrite {
+                    HeaderRewrite::Dataset(i) => self.build_dataset_header(i)?,
+                    HeaderRewrite::Group(gi) => self.build_group_header(gi)?,
+                    HeaderRewrite::Root => self.build_root_group_header()?,
+                    HeaderRewrite::Type(t) => {
+                        self.committed_datatype_header(t, self.committed_datatype_refcount(t))?
+                            .0
+                    }
+                    HeaderRewrite::Adopted(k) => self.build_adopted_header(k)?,
                 };
-                if !deleted && !kept.contains(&addr) {
-                    self.build_dataset_header(i)?;
-                }
-            }
-            for gi in 0..self.group_count() {
-                let (deleted, addr) = {
-                    let g = self.grp(gi);
-                    let g = g.lock();
-                    (g.deleted, g.obj_header_addr)
-                };
-                if !deleted && !kept.contains(&addr) {
-                    self.build_group_header(gi)?;
-                }
-            }
-            if !kept.contains(&self.scope_header_addr(LinkScope::Root)) {
-                self.build_root_group_header()?;
-            }
-            let adopted = self.adopted.lock().len();
-            for k in 0..adopted {
-                if self.reattributed.lock().contains(&AttrScope::Kept(k)) {
-                    self.build_adopted_header(k)?;
-                }
-            }
-            Ok::<_, crate::io::IoError>(())
-        })();
-        let phase = std::mem::replace(&mut *sohm.phase.lock(), SohmPhase::Idle);
-        built?;
-        Ok(matches!(phase, SohmPhase::Predict(first) if !first.is_empty()))
+                Ok((addr, header))
+            })
+            .collect::<IoResult<Vec<_>>>();
+        let offered = matches!(*sohm.phase.lock(), SohmPhase::Found { offered: true, .. });
+        let changes = built.map(|built| {
+            offered
+                || built.iter().any(|(addr, header)| {
+                    let was = found
+                        .holders
+                        .get(addr)
+                        .or_else(|| found.kept_holders.get(addr));
+                    match was {
+                        Some(None) => true,
+                        was => {
+                            let was = was.and_then(Option::as_deref).unwrap_or_default();
+                            crate::io::object_header_io::held_shares(&header.messages, &self.ctx)
+                                != was
+                        }
+                    }
+                })
+        });
+        if !matches!(changes, Ok(false)) {
+            *sohm.phase.lock() = SohmPhase::Idle;
+        }
+        changes
+    }
+
+    /// The stored messages of class `msg_type` of the header `owner`, while
+    /// this finalize writes over the table a reopen found.
+    fn found_forms(&self, owner: ShareOwner, msg_type: u16) -> Option<Vec<ObjectHeaderMessage>> {
+        let ShareOwner::Header(addr) = owner else {
+            return None;
+        };
+        let sohm = self.sohm.as_deref()?;
+        let SohmPhase::Found { forms, .. } = &*sohm.phase.lock() else {
+            return None;
+        };
+        let stored = forms.get(&addr)?;
+        Some(
+            stored
+                .iter()
+                .filter(|m| m.msg_type == msg_type)
+                .cloned()
+                .collect(),
+        )
+    }
+
+    /// The one stored message of class `msg_type` of the header `owner`, on
+    /// the same terms.
+    fn found_form(&self, owner: ShareOwner, msg_type: u16) -> Option<ObjectHeaderMessage> {
+        let mut found = self.found_forms(owner, msg_type)?;
+        (found.len() == 1).then(|| found.remove(0))
+    }
+
+    /// `owner`'s message of class `msg_type`: as stored, where `kept` says
+    /// the session left it as found and the found table is in force, else
+    /// offered as [`share_message`](Self::share_message) offers it.
+    fn found_or_shared(
+        &self,
+        owner: ShareOwner,
+        msg_type: u16,
+        flags: u8,
+        body: Vec<u8>,
+        kept: bool,
+    ) -> (u8, Vec<u8>) {
+        match self.found_form(owner, msg_type).filter(|_| kept) {
+            Some(found) => (found.flags, found.data),
+            None => self.share_message(owner, msg_type, flags, body),
+        }
     }
 
     /// Whether every object header this writer emits records message creation
@@ -8835,12 +8963,12 @@ impl Hdf5Writer {
                 if entry.kind == PreservedKind::Root || modelled.contains(&address) {
                     continue;
                 }
-                let blocks = match shared_use(address) {
+                let (shares, blocks) = match shared_use(address) {
                     Ok(found) if !found.holds && found.blocks_rebuild.is_none() => continue,
-                    Ok(found) => found.blocks_rebuild.map(str::to_string),
-                    Err(e) => Some(e),
+                    Ok(found) => (Some(found.shares), found.blocks_rebuild.map(str::to_string)),
+                    Err(e) => (None, Some(e)),
                 };
-                found_table.kept_holders.insert(address);
+                found_table.kept_holders.insert(address, shares);
                 if let Some(blocks) = blocks {
                     let why = entry
                         .reason
@@ -9092,15 +9220,23 @@ impl Hdf5Writer {
             OnDiskHeader::clean(root_header_blocks, root.nlink),
         );
         if let Some(sohm) = &sohm {
+            let mut forms = HashMap::new();
             for &addr in on_disk.keys() {
                 // One that does not read is counted as holding: nothing here
                 // says what it holds.
-                if crate::io::object_header_io::shared_message_use(&handle, &meta, addr)
-                    .map_or(true, |found| found.holds)
-                {
-                    found_table.holders.insert(addr);
+                match crate::io::object_header_io::shared_message_use(&handle, &meta, addr) {
+                    Ok(found) => {
+                        forms.insert(addr, found.stored);
+                        if found.holds {
+                            found_table.holders.insert(addr, Some(found.shares));
+                        }
+                    }
+                    Err(_) => {
+                        found_table.holders.insert(addr, None);
+                    }
                 }
             }
+            found_table.forms = std::sync::Arc::new(forms);
             *sohm.found.lock() = Some(Box::new(std::mem::take(&mut found_table)));
         }
 
@@ -14210,15 +14346,7 @@ impl Hdf5Writer {
         let info = match info {
             Some(info) if format == ObjectFormat::Modern && !self.attributes_carried(scope) => info,
             _ => {
-                for attr in attributes {
-                    let (flags, body) = self.scope_attribute(scope, attr, owner);
-                    header.add_message_indexed(
-                        MSG_ATTRIBUTE,
-                        flags,
-                        body,
-                        attr.creation_index().unwrap_or(0),
-                    );
-                }
+                self.emit_compact_attributes(header, scope, attributes, owner);
                 return;
             }
         };
@@ -14257,6 +14385,27 @@ impl Hdf5Writer {
                     self.scope_attribute(scope, attr, ShareOwner::Detached);
                 }
             }
+            return;
+        }
+        self.emit_compact_attributes(header, scope, attributes, owner);
+    }
+
+    /// `attributes` as `scope`'s header messages: as stored, where the set is
+    /// the one a reopen found and the found table is in force, else each
+    /// offered as [`share_attribute`](Self::share_attribute) offers it.
+    fn emit_compact_attributes(
+        &self,
+        header: &mut ObjectHeader,
+        scope: AttrScope,
+        attributes: &[AttributeEntry],
+        owner: ShareOwner,
+    ) {
+        let found = (!self.reattributed.lock().contains(&scope) && !self.attributes_carried(scope))
+            .then(|| self.found_forms(owner, MSG_ATTRIBUTE))
+            .flatten()
+            .filter(|found| found.len() == attributes.len());
+        if let Some(found) = found {
+            header.messages.extend(found);
             return;
         }
         // Each attribute states its own creation index — the one it was
@@ -14744,6 +14893,10 @@ impl Hdf5Writer {
                     return (flags | MSG_FLAG_SHAREABLE, body);
                 }
                 pointer([0u8; SOHM_HEAP_ID_LEN])
+            }
+            SohmPhase::Found { offered, .. } => {
+                *offered = true;
+                (flags, body)
             }
             SohmPhase::Resolve { ids, kept } => {
                 let key = (msg_type, body);
@@ -23862,7 +24015,9 @@ impl Hdf5Writer {
         // Dataspace message (type 0x01)
         let ds_msg = m.dataspace.encode_for(&self.ctx, format);
         let owner = ShareOwner::Header(m.obj_header_addr);
-        let (flags, ds_msg) = self.share_message(owner, MSG_DATASPACE, 0x00, ds_msg);
+        let reopened = m.reopened.as_ref();
+        let extent_kept = reopened.is_some_and(|r| r.dataspace == m.dataspace);
+        let (flags, ds_msg) = self.found_or_shared(owner, MSG_DATASPACE, 0x00, ds_msg, extent_kept);
         header.add_message(MSG_DATASPACE, flags, ds_msg);
 
         // Datatype message (type 0x03). A dataset built on a committed type
@@ -23877,7 +24032,10 @@ impl Hdf5Writer {
             ),
             None => {
                 let body = m.datatype.encode_at(&self.ctx, libver);
-                let (flags, body) = if self.dataset_datatype_shareable(&m.datatype, libver) {
+                let found = reopened.and_then(|_| self.found_form(owner, MSG_DATATYPE));
+                let (flags, body) = if let Some(found) = found {
+                    (found.flags, found.data)
+                } else if self.dataset_datatype_shareable(&m.datatype, libver) {
                     self.share_message(owner, MSG_DATATYPE, MSG_FLAG_CONSTANT, body)
                 } else {
                     (MSG_FLAG_CONSTANT, body)
@@ -23896,7 +24054,13 @@ impl Hdf5Writer {
         // a creation property, so nothing can rewrite the message in place and
         // libhdf5 tells the header so.
         let fv_msg = fv.encode_for(format);
-        let (flags, fv_msg) = self.share_message(owner, MSG_FILL_VALUE, MSG_FLAG_CONSTANT, fv_msg);
+        let (flags, fv_msg) = self.found_or_shared(
+            owner,
+            MSG_FILL_VALUE,
+            MSG_FLAG_CONSTANT,
+            fv_msg,
+            reopened.is_some(),
+        );
         header.add_message(MSG_FILL_VALUE, flags, fv_msg);
 
         // The old fill value message (type 0x04) beside the new one. A dataset
@@ -23914,7 +24078,8 @@ impl Hdf5Writer {
             (None, _, _) => None,
         };
         if let Some((flags, old)) = fill_old {
-            let (flags, old) = self.share_message(owner, MSG_FILL_VALUE_OLD, flags, old);
+            let (flags, old) =
+                self.found_or_shared(owner, MSG_FILL_VALUE_OLD, flags, old, reopened.is_some());
             header.add_message(MSG_FILL_VALUE_OLD, flags, old);
         }
 
@@ -23967,8 +24132,13 @@ impl Hdf5Writer {
                     Some(found) => found,
                     None => pipeline.encode_for(format),
                 };
-                let (flags, filter_msg) =
-                    self.share_message(owner, MSG_FILTER_PIPELINE, MSG_FLAG_CONSTANT, body);
+                let (flags, filter_msg) = self.found_or_shared(
+                    owner,
+                    MSG_FILTER_PIPELINE,
+                    MSG_FLAG_CONSTANT,
+                    body,
+                    m.reopened.is_some(),
+                );
                 header.add_message(MSG_FILTER_PIPELINE, flags, filter_msg);
             }
         }
