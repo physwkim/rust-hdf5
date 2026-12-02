@@ -13,7 +13,8 @@ subgroup, and a soft link whose value is empty.
       -> <answer>". An open answers the name libhdf5 gives the object
       (H5Iget_name) and its values or member links; a create or delete
       runs on a fresh copy and answers "ok" with every link of the file
-      after it, or "ERR".
+      after it, or "ERR". A "gref" line answers what an object reference
+      made from group "g" by that path (H5Rcreate) leads to, or "ERR".
 
 Every create goes through the plain libhdf5 call with default property
 lists, so no intermediate group is made. Regenerate with:
@@ -31,6 +32,7 @@ OPENS = [
     "/", "//", "/.", "./", "g/sub/./e/",
 ]
 SUB_OPENS = ["/g/sub", "/g/d", "./sub", "sub/", "sub//e", "/", "/x", ".", "./d"]
+REFS = ["d", "./sub", "/x", ".", "sub//e/", "/", "../x", "nope"]
 EMPTY_OPENS = ["g/empty", "g/empty/d", "g/empty/sub/e", "g/empty/.", "g/empty/empty/sub"]
 OPS = [
     ("cg", "./a"), ("cg", "b/"), ("cg", "g//c"), ("cg", "g/./c/"), ("cg", "g/."),
@@ -39,7 +41,7 @@ OPS = [
     ("soft", "./s", "/g"), ("soft", "g//s/", "/x"), ("gsoft", "/g/s", "/g/d"),
     ("gsoft", "/s", "d"),
     ("hard", "./h/", "/g/d"), ("hard", "g//h", "./x"), ("ghard", "/g/h", "/x"),
-    ("ghard", "/h", "/g/d"),
+    ("ghard", "/h", "/g/d"), ("ghard", "/h", "d"), ("ghard", "h", "./sub/e"),
     ("deld", "/x"), ("deld", "x/"), ("deld", "./x"), ("deld", "//x"),
     ("deld", "g//d"), ("deld", "./g/d/"),
     ("delg", "/g"), ("delg", "/g/"), ("delg", "./g"), ("delg", "g/./sub"),
@@ -142,6 +144,13 @@ def main():
                     except KeyError:
                         got = "ERR"
                     lines.append(f"{libver} {op} {p} -> {got}")
+                for p in REFS:
+                    try:
+                        ref = h5py.h5r.create(f["g"].id, p.encode(), h5py.h5r.OBJECT)
+                        got = show(f[ref])
+                    except (KeyError, ValueError, RuntimeError):
+                        got = "ERR"
+                    lines.append(f"{libver} gref {p} -> {got}")
             for op, path, *arg in OPS:
                 copy = shutil.copy(base, f"{tmp}/{base}")
                 with h5py.File(copy, "r+") as f:

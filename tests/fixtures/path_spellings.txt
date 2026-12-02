@@ -25,6 +25,14 @@ earliest open g/empty/d -> /g/empty/d [0, 1, 2]
 earliest open g/empty/sub/e -> /g/empty/sub/e [0, 1]
 earliest open g/empty/. -> /g/empty ['d', 'empty', 'sub']
 earliest open g/empty/empty/sub -> /g/empty/empty/sub ['e']
+earliest gref d -> /g/d [0, 1, 2]
+earliest gref ./sub -> /g/sub ['e']
+earliest gref /x -> /x [7, 8]
+earliest gref . -> /g ['d', 'empty', 'sub']
+earliest gref sub//e/ -> /g/sub/e [0, 1]
+earliest gref / -> / ['g', 'x']
+earliest gref ../x -> ERR
+earliest gref nope -> ERR
 earliest cg ./a -> ok /a:h,/g:h,/g/d:h,/g/empty:s,/g/sub:h,/g/sub/e:h,/x:h
 earliest cg b/ -> ok /b:h,/g:h,/g/d:h,/g/empty:s,/g/sub:h,/g/sub/e:h,/x:h
 earliest cg g//c -> ok /g:h,/g/c:h,/g/d:h,/g/empty:s,/g/sub:h,/g/sub/e:h,/x:h
@@ -48,6 +56,8 @@ earliest hard ./h/ /g/d -> ok /g:h,/g/d:h,/g/empty:s,/g/sub:h,/g/sub/e:h,/h:h,/x
 earliest hard g//h ./x -> ok /g:h,/g/d:h,/g/empty:s,/g/h:h,/g/sub:h,/g/sub/e:h,/x:h
 earliest ghard /g/h /x -> ok /g:h,/g/d:h,/g/empty:s,/g/h:h,/g/sub:h,/g/sub/e:h,/x:h
 earliest ghard /h /g/d -> ok /g:h,/g/d:h,/g/empty:s,/g/sub:h,/g/sub/e:h,/h:h,/x:h
+earliest ghard /h d -> ok /g:h,/g/d:h,/g/empty:s,/g/sub:h,/g/sub/e:h,/h:h,/x:h
+earliest ghard h ./sub/e -> ok /g:h,/g/d:h,/g/empty:s,/g/h:h,/g/sub:h,/g/sub/e:h,/x:h
 earliest deld /x -> ok /g:h,/g/d:h,/g/empty:s,/g/sub:h,/g/sub/e:h
 earliest deld x/ -> ok /g:h,/g/d:h,/g/empty:s,/g/sub:h,/g/sub/e:h
 earliest deld ./x -> ok /g:h,/g/d:h,/g/empty:s,/g/sub:h,/g/sub/e:h
@@ -86,6 +96,14 @@ latest gopen / -> / ['g', 'x']
 latest gopen /x -> /x [7, 8]
 latest gopen . -> /g ['d', 'sub']
 latest gopen ./d -> /g/d [0, 1, 2]
+latest gref d -> /g/d [0, 1, 2]
+latest gref ./sub -> /g/sub ['e']
+latest gref /x -> /x [7, 8]
+latest gref . -> /g ['d', 'sub']
+latest gref sub//e/ -> /g/sub/e [0, 1]
+latest gref / -> / ['g', 'x']
+latest gref ../x -> ERR
+latest gref nope -> ERR
 latest cg ./a -> ok /a:h,/g:h,/g/d:h,/g/sub:h,/g/sub/e:h,/x:h
 latest cg b/ -> ok /b:h,/g:h,/g/d:h,/g/sub:h,/g/sub/e:h,/x:h
 latest cg g//c -> ok /g:h,/g/c:h,/g/d:h,/g/sub:h,/g/sub/e:h,/x:h
@@ -109,6 +127,8 @@ latest hard ./h/ /g/d -> ok /g:h,/g/d:h,/g/sub:h,/g/sub/e:h,/h:h,/x:h
 latest hard g//h ./x -> ok /g:h,/g/d:h,/g/h:h,/g/sub:h,/g/sub/e:h,/x:h
 latest ghard /g/h /x -> ok /g:h,/g/d:h,/g/h:h,/g/sub:h,/g/sub/e:h,/x:h
 latest ghard /h /g/d -> ok /g:h,/g/d:h,/g/sub:h,/g/sub/e:h,/h:h,/x:h
+latest ghard /h d -> ok /g:h,/g/d:h,/g/sub:h,/g/sub/e:h,/h:h,/x:h
+latest ghard h ./sub/e -> ok /g:h,/g/d:h,/g/h:h,/g/sub:h,/g/sub/e:h,/x:h
 latest deld /x -> ok /g:h,/g/d:h,/g/sub:h,/g/sub/e:h
 latest deld x/ -> ok /g:h,/g/d:h,/g/sub:h,/g/sub/e:h
 latest deld ./x -> ok /g:h,/g/d:h,/g/sub:h,/g/sub/e:h

@@ -315,7 +315,9 @@ impl H5Attribute {
     /// ([`AttrBuilder::shape`] or the attribute's own), in row-major order.
     /// Each path
     /// names a dataset or a group (`/` is the root group) and must already
-    /// exist; what reaches the file is the target's object header address,
+    /// exist; on a group's attribute it starts at that group unless it begins
+    /// with `/`, as [`H5Group::set_attr_object_references`](crate::H5Group::set_attr_object_references)
+    /// does. What reaches the file is the target's object header address,
     /// which is assigned when the file is finalized.
     ///
     /// ```no_run
@@ -326,16 +328,24 @@ impl H5Attribute {
     /// attr.write_object_references(&["/data"]).unwrap();
     /// ```
     pub fn write_object_references(&self, paths: &[&str]) -> Result<()> {
-        self.write_with(
-            paths,
-            "references",
-            |writer, target, held, paths| match held {
+        self.write_with(paths, "references", |writer, target, held, paths| {
+            let joined = match &self.owner {
+                Owner::Group(group) => paths
+                    .iter()
+                    .map(|p| crate::path::join(group, p))
+                    .collect::<crate::io::IoResult<Vec<_>>>()?,
+                Owner::Dataset(_) | Owner::Datatype(_) | Owner::Unmodelled(_) => {
+                    paths.iter().map(|p| p.to_string()).collect()
+                }
+            };
+            let paths: Vec<&str> = joined.iter().map(String::as_str).collect();
+            match held {
                 Held::Entry(_) => writer.write_attribute_value(target, &self.name, |stored| {
                     match stored.datatype {
                         DatatypeMessage::Reference {
                             kind: crate::format::messages::datatype::ReferenceKind::Object1,
                             ..
-                        } => Ok(AttrValue::ObjectReferences(paths)),
+                        } => Ok(AttrValue::ObjectReferences(&paths)),
                         ref other => Err(Hdf5Error::TypeMismatch(format!(
                             "attribute '{}' stores '{other}', which object references do \
                                  not convert to",
@@ -346,11 +356,11 @@ impl H5Attribute {
                 Held::Uncreated => Ok(writer.set_object_reference_attribute(
                     target,
                     &self.name,
-                    paths,
+                    &paths,
                     &self.dataspace.dims,
                 )?),
-            },
-        )
+            }
+        })
     }
 
     /// Write a numeric scalar attribute.

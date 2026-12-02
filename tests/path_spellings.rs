@@ -211,3 +211,148 @@ fn a_create_or_delete_lands_as_libhdf5_lands_it() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+/// An object reference made from group "g" by a path, one attribute per
+/// path and one array of them all, leads where `H5Rcreate` from "g" leads:
+/// each attribute is dereferenced by each installed libhdf5. An empty
+/// path names nothing, as `H5Rcreate_object` and `H5Lcreate_hard` refuse.
+#[test]
+fn a_reference_from_a_subgroup_leads_where_libhdf5_leads_it() {
+    let mut wrong = Vec::new();
+    for libver in ["earliest", "latest"] {
+        let path = std::env::temp_dir().join(format!(
+            "rust_hdf5_path_spellings_ref_{libver}_{}.h5",
+            std::process::id()
+        ));
+        std::fs::copy(fixture(libver), &path).unwrap();
+        let file = H5File::open_rw(&path).unwrap();
+        let g = file.root_group().group("g").unwrap();
+        let mut landed = Vec::new();
+        for (i, (line, f, want)) in cases(&["gref"]).filter(|c| c.1[0] == libver).enumerate() {
+            let got = g.set_attr_object_reference(&format!("r{i}"), f[2]);
+            if got.is_ok() != (want != "ERR") {
+                wrong.push(format!("{line}: {got:?}"));
+            }
+            if got.is_ok() {
+                landed.push((format!("r{i}"), f[2], line, want));
+            }
+        }
+        let all: Vec<&str> = landed.iter().map(|l| l.1).collect();
+        g.set_attr_object_references("all", &all).unwrap();
+        assert!(g.set_attr_object_reference("empty", "").is_err());
+        assert!(g.link("h", "").is_err());
+        drop(g);
+        file.close().unwrap();
+
+        let script = "import sys\n\
+             sys.dont_write_bytecode = True\n\
+             sys.path.insert(0, 'tests/fixtures')\n\
+             import h5py\n\
+             from gen_path_spellings import show\n\
+             with h5py.File(sys.argv[1], 'r') as f:\n\
+             \x20   g = f['g']\n\
+             \x20   for n in sys.argv[2:]:\n\
+             \x20       print(show(f[g.attrs[n]]))\n\
+             \x20   for r in g.attrs['all']:\n\
+             \x20       print(show(f[r]))\n";
+        let names: Vec<&str> = landed.iter().map(|l| l.0.as_str()).collect();
+        for py in PYTHONS.iter().filter(|py| Path::new(py).exists()) {
+            let out = std::process::Command::new("timeout")
+                .args(["15", py, "-I", "-c", script, path.to_str().unwrap()])
+                .args(&names)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{py}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let out = String::from_utf8(out.stdout).unwrap();
+            let got: Vec<&str> = out.lines().collect();
+            let wants = landed.iter().chain(&landed).map(|l| (l.2, l.3));
+            assert_eq!(got.len(), 2 * landed.len(), "{py}");
+            for ((line, want), got) in wants.zip(got) {
+                if got != want {
+                    wrong.push(format!("{py} {line}: got {got}"));
+                }
+            }
+        }
+        std::fs::remove_file(&path).ok();
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
+}
+
+/// A committed type a subgroup's builder names, and a reference written
+/// through a subgroup's attribute handle, start at that group as
+/// `H5Topen2(loc, name)` and `H5Rcreate_object(loc, name)` start at `loc`.
+/// Each installed libhdf5 opens the types by the same names from "g" and
+/// reads what the crate wrote.
+#[test]
+fn a_committed_type_and_a_group_attribute_reference_start_at_the_group() {
+    use rust_hdf5::DatatypeMessage;
+
+    let path = std::env::temp_dir().join(format!(
+        "rust_hdf5_path_spellings_types_{}.h5",
+        std::process::id()
+    ));
+    let file = H5File::create(&path).unwrap();
+    let root = file.root_group();
+    root.commit_datatype("rt", DatatypeMessage::f64_type())
+        .unwrap();
+    let g = root.create_group("g").unwrap();
+    g.create_group("sub").unwrap();
+    g.commit_datatype("t", DatatypeMessage::i32_type()).unwrap();
+    for (name, ty) in [("d", "t"), ("d2", "./t"), ("d3", "/rt"), ("d4", "/g/t")] {
+        g.new_dataset::<u8>()
+            .committed_type(ty)
+            .shape([2])
+            .create(name)
+            .unwrap();
+    }
+    let refused = g
+        .new_dataset::<u8>()
+        .committed_type("rt")
+        .shape([2])
+        .create("d5");
+    assert!(refused.is_err(), "{:?}", refused.map(|_| ()));
+    g.set_attr_object_reference("r", "/").unwrap();
+    drop((root, g));
+    file.close().unwrap();
+    // A handle opens a reference attribute once its targets have addresses.
+    let file = H5File::open_rw(&path).unwrap();
+    let g = file.root_group().group("g").unwrap();
+    g.attr("r")
+        .unwrap()
+        .write_object_references(&["sub"])
+        .unwrap();
+    drop(g);
+    file.close().unwrap();
+
+    let script = "import sys, h5py\n\
+         with h5py.File(sys.argv[1], 'r') as f:\n\
+         \x20   g = f['g']\n\
+         \x20   addr = lambda o: h5py.h5o.get_info(o).addr\n\
+         \x20   by = {addr(f[n].id): n for n in ('rt', 'g/t')}\n\
+         \x20   for name in ('t', './t', '/rt', '/g/t', 'rt'):\n\
+         \x20       try:\n\
+         \x20           print(name, by[addr(h5py.h5t.open(g.id, name.encode()))])\n\
+         \x20       except (KeyError, RuntimeError):\n\
+         \x20           print(name, 'ERR')\n\
+         \x20   for d in ('d', 'd2', 'd3', 'd4'):\n\
+         \x20       print(d, by[addr(g[d].id.get_type())])\n\
+         \x20   print('r', g[g.attrs['r']].name)\n";
+    let want = "t g/t\n./t g/t\n/rt rt\n/g/t g/t\nrt ERR\nd g/t\nd2 g/t\nd3 rt\nd4 g/t\nr /g/sub";
+    for py in PYTHONS.iter().filter(|py| Path::new(py).exists()) {
+        let out = std::process::Command::new("timeout")
+            .args(["15", py, "-I", "-c", script, path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{py}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), want, "{py}");
+    }
+    std::fs::remove_file(&path).ok();
+}

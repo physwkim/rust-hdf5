@@ -392,7 +392,8 @@ impl<T: H5Type> DatasetBuilder<T> {
     /// The path is resolved at [`create`](Self::create), which fails when no
     /// committed datatype is there — commit it with
     /// [`H5File::commit_datatype`](crate::file::H5File::commit_datatype)
-    /// first.
+    /// first. As in `H5Topen2`, it starts at the group the builder came from
+    /// unless it begins with `/`.
     ///
     /// ```no_run
     /// # use rust_hdf5::H5File;
@@ -824,7 +825,7 @@ impl<T: H5Type> DatasetBuilder<T> {
                 "a dataset cannot be built on a committed datatype and hold references".into(),
             ));
         }
-        let (file, path) = route(&self.file_inner, path)?;
+        let (file, path) = route(&self.file_inner, &self.full_name(path)?)?;
         let inner = borrow_inner(&file)?;
         let (share, datatype) = match &*inner {
             H5FileInner::Writer(writer) => writer.committed_datatype_for_share(&path)?,

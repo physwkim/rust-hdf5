@@ -112,8 +112,9 @@ impl H5Group {
     /// for the object that already exists at `target_path`.
     ///
     /// No data is copied — the link and its target share one object, just
-    /// as `h5py` / libhdf5 hard links do. `target_path` may be given with
-    /// or without a leading `/` and must name an existing dataset or group.
+    /// as `h5py` / libhdf5 hard links do. `target_path` must name an existing
+    /// dataset or group; as in `H5Lcreate_hard`, it starts at this group
+    /// unless it begins with `/`, and so does `link_name`.
     /// This is the NeXus-style way to expose a dataset at a second
     /// canonical location (e.g. `/entry/data/data`) without duplicating it.
     ///
@@ -129,7 +130,8 @@ impl H5Group {
     /// ```
     pub fn link(&self, link_name: &str, target_path: &str) -> Result<()> {
         let (cell, parent) = route(&self.file_inner, &self.path)?;
-        let (target_cell, target_path) = route(&self.file_inner, target_path)?;
+        let target_path = crate::path::join(&self.path, target_path)?;
+        let (target_cell, target_path) = route(&self.file_inner, &target_path)?;
         if !same_inner(&cell, &target_cell) {
             return Err(Hdf5Error::InvalidState(
                 "interfile hard links are not allowed".into(),
@@ -846,10 +848,12 @@ impl H5Group {
     /// Add (or replace) an object-reference attribute on this group — h5py's
     /// `g.attrs['owner'] = f['/data'].ref`.
     ///
-    /// `path` names a dataset or a group (`/` is the root group) and must
-    /// already exist. The attribute takes the scalar shape h5py gives a single
-    /// reference; [`set_attr_object_references`](Self::set_attr_object_references)
-    /// is the array form. What reaches the file is the target's object header
+    /// `path` names a dataset or a group and must already exist; as in
+    /// `H5Rcreate_object`, it starts at this group unless it begins with `/`
+    /// (`.` is this group, `/` the root group). The attribute takes the
+    /// scalar shape h5py gives a single reference;
+    /// [`set_attr_object_references`](Self::set_attr_object_references) is
+    /// the array form. What reaches the file is the target's object header
     /// address, which is assigned when the file is finalized.
     pub fn set_attr_object_reference(&self, name: &str, path: &str) -> Result<()> {
         self.set_reference_attr(name, &[path], &[])
@@ -857,7 +861,8 @@ impl H5Group {
 
     /// Add (or replace) a 1-D array of object references as an attribute on
     /// this group — the array counterpart of
-    /// [`set_attr_object_reference`](Self::set_attr_object_reference).
+    /// [`set_attr_object_reference`](Self::set_attr_object_reference), each
+    /// path starting where that one starts.
     pub fn set_attr_object_references(&self, name: &str, paths: &[&str]) -> Result<()> {
         self.set_reference_attr(name, paths, &[paths.len() as u64])
     }
@@ -865,10 +870,15 @@ impl H5Group {
     /// Route a reference attribute to the writer, the way
     /// [`add_attr`](Self::add_attr) routes every other kind.
     fn set_reference_attr(&self, name: &str, paths: &[&str], dims: &[u64]) -> Result<()> {
+        let paths = paths
+            .iter()
+            .map(|p| crate::path::join(&self.path, p))
+            .collect::<crate::io::IoResult<Vec<_>>>()?;
+        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
         let inner = borrow_inner(&self.file_inner)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
-                writer.set_object_reference_attribute(self.attr_target(), name, paths, dims)?;
+                writer.set_object_reference_attribute(self.attr_target(), name, &paths, dims)?;
                 Ok(())
             }
             H5FileInner::Reader(_) => Err(Hdf5Error::InvalidState(
