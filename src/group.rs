@@ -1035,7 +1035,7 @@ impl H5Group {
     pub fn attr(&self, name: &str) -> Result<crate::attribute::H5Attribute> {
         let attr =
             self.read_with(|reader, group| Ok(group_attr(reader, group, name)?.message().clone()))?;
-        Ok(crate::attribute::H5Attribute::new_reader(
+        Ok(crate::attribute::H5Attribute::new_group(
             clone_inner(&self.file_inner),
             self.path.clone(),
             attr,

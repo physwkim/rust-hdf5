@@ -72,9 +72,11 @@ struct Opened {
 pub(crate) enum Owner {
     /// The write session's dataset at this index.
     Dataset(usize),
+    /// The group at this path.
+    Group(String),
     /// The object at this path, which no dataset of a write session models: a
-    /// group, a committed type, an object the reopen kept by its bytes, or
-    /// any object of a file open for reading.
+    /// committed type, an object the reopen kept by its bytes, or any object
+    /// of a file open for reading.
     Unmodelled(String),
 }
 
@@ -94,6 +96,18 @@ impl H5Attribute {
                 object,
                 message: attr_msg,
             }),
+        }
+    }
+
+    /// A handle on `attr_msg`, read from the group at `path`.
+    pub(crate) fn new_group(
+        file_inner: SharedInner,
+        path: String,
+        attr_msg: AttributeMessage,
+    ) -> Self {
+        Self {
+            owner: Owner::Group(path.clone()),
+            ..Self::new_reader(file_inner, path, attr_msg)
         }
     }
 
@@ -125,6 +139,8 @@ impl H5Attribute {
     ) -> Result<crate::io::writer::AttrTarget<'_>> {
         match &self.owner {
             Owner::Dataset(index) => Ok(crate::io::writer::AttrTarget::Dataset(*index)),
+            Owner::Group(path) if path == "/" => Ok(crate::io::writer::AttrTarget::Root),
+            Owner::Group(path) => Ok(crate::io::writer::AttrTarget::Group(path)),
             Owner::Unmodelled(path) if writer.is_kept(path) => {
                 Ok(crate::io::writer::AttrTarget::Kept(path))
             }
