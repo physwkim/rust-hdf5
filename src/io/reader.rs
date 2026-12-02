@@ -3054,8 +3054,8 @@ struct ChunkReadJob {
     addr: u64,
     /// Number of bytes to read.
     len: usize,
-    /// `true` → [`FileHandle::read_at_most`] (short reads near EOF are fine);
-    /// `false` → [`FileHandle::read_at`] (exact, errors on a short read).
+    /// `true` → [`FileHandle::read_at_most`], for a length that is only an
+    /// estimate; `false` → [`FileHandle::read_at`] (exact).
     at_most: bool,
     /// Per-chunk filter mask (ignored when the pipeline is `None`).
     mask: u32,
@@ -3066,9 +3066,11 @@ struct ChunkReadJob {
 /// the read runs a filter pipeline over it.
 ///
 /// Each index type records sizes its own way: a filtered fixed-array entry
-/// may record no size, an unfiltered extensible-array chunk may end past the
-/// file's end, and a v1 B-tree records the stored size even unfiltered — which
-/// must then be a whole chunk, or the index is corrupt.
+/// may record no size, and a v1 B-tree records the stored size even
+/// unfiltered — which must then be a whole chunk, or the index is corrupt.
+/// Where the place a chunk is read from runs past the file is the read's to
+/// answer, as `H5FD_read` answers it, never a reason to read the chunk as
+/// fill.
 fn chunk_read_job(
     view: &ChunkIndexView,
     rec: ChunkRecord,
@@ -3080,8 +3082,6 @@ fn chunk_read_job(
         at_most,
         mask,
     };
-    let file_size = view.file_size();
-    let in_file = rec.nbytes != 0 && rec.addr < file_size && rec.nbytes <= file_size;
     Ok(match view.kind() {
         // A filtered single chunk records its exact stored size and mask in
         // the layout message; without them (older layouts) read generously
@@ -3090,16 +3090,15 @@ fn chunk_read_job(
         IndexKind::SingleChunk(Some(_)) => Some(job(rec.nbytes, false, rec.mask)),
         IndexKind::SingleChunk(None) => Some(job(view.whole_bytes().saturating_mul(2), true, 0)),
         IndexKind::Implicit => Some(job(view.chunk_bytes(), false, 0)),
-        IndexKind::FixedArray if filtered => {
-            let len = match rec.nbytes {
-                0 => view.chunk_bytes().saturating_mul(2),
-                n => n,
-            };
-            Some(job(len, true, rec.mask))
-        }
+        IndexKind::FixedArray if filtered => Some(match rec.nbytes {
+            0 => job(view.chunk_bytes().saturating_mul(2), true, rec.mask),
+            n => job(n, false, rec.mask),
+        }),
         IndexKind::FixedArray => Some(job(view.chunk_bytes(), false, rec.mask)),
-        IndexKind::ExtensibleArray if filtered => in_file.then(|| job(rec.nbytes, false, rec.mask)),
-        IndexKind::ExtensibleArray => Some(job(view.chunk_bytes(), true, 0)),
+        IndexKind::ExtensibleArray if filtered => {
+            (rec.nbytes != 0).then(|| job(rec.nbytes, false, rec.mask))
+        }
+        IndexKind::ExtensibleArray => Some(job(view.chunk_bytes(), false, 0)),
         IndexKind::BTreeV2 => (rec.nbytes != 0).then(|| job(rec.nbytes, false, rec.mask)),
         IndexKind::BTreeV1 => {
             if !filtered && rec.nbytes != 0 && rec.nbytes != view.chunk_bytes() {
@@ -3109,7 +3108,7 @@ fn chunk_read_job(
                     view.chunk_bytes()
                 )));
             }
-            in_file.then(|| job(rec.nbytes, false, rec.mask))
+            (rec.nbytes != 0).then(|| job(rec.nbytes, false, rec.mask))
         }
     })
 }

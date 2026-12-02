@@ -251,7 +251,6 @@ struct BtreeV1Walk<'a> {
     /// The chunk edge lengths, *without* the trailing element-size dimension,
     /// so `chunk_dims.len()` is the rank the node keys are decoded at.
     chunk_dims: &'a [u64],
-    file_size: u64,
     records: Vec<BtreeV1ChunkRecord>,
     node_addrs: Vec<u64>,
     walked: WalkedBlocks,
@@ -263,14 +262,12 @@ impl<'a> BtreeV1Walk<'a> {
         ctx: &'a FormatContext,
         config: &'a BTreeV1Config,
         chunk_dims: &'a [u64],
-        file_size: u64,
     ) -> Self {
         Self {
             handle,
             ctx,
             config,
             chunk_dims,
-            file_size,
             records: Vec::new(),
             node_addrs: Vec::new(),
             walked: WalkedBlocks::default(),
@@ -287,7 +284,7 @@ impl<'a> BtreeV1Walk<'a> {
     /// grid position this records is the quotient. `expected` is the node's
     /// level as its parent puts it, `None` at the root.
     fn descend(&mut self, addr: u64, expected: Option<u8>) -> IoResult<()> {
-        if addr == UNDEF_ADDR || addr >= self.file_size {
+        if addr == UNDEF_ADDR {
             return Ok(());
         }
         let rank = self.chunk_dims.len();
@@ -3829,7 +3826,7 @@ fn rebuild_dataset(
             b_tree_address,
         } => {
             let real_chunk_dims: Vec<u64> = chunk_dims[..chunk_dims.len() - 1].to_vec();
-            let mut walk = BtreeV1Walk::new(handle, ctx, &meta.btree, &real_chunk_dims, file_size);
+            let mut walk = BtreeV1Walk::new(handle, ctx, &meta.btree, &real_chunk_dims);
             walk.descend(*b_tree_address, None)?;
             let BtreeV1Walk {
                 records,

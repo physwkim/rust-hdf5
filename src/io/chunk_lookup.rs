@@ -153,10 +153,6 @@ impl ChunkIndexView {
         self.whole_bytes
     }
 
-    pub(crate) fn file_size(&self) -> u64 {
-        self.file_size
-    }
-
     /// Whether the chunk at `coords` starts inside the current extent. A
     /// chunk past it is not part of the dataset this view describes, however
     /// the index came to hold it (written before a shrink, or by a SWMR
@@ -923,7 +919,7 @@ fn find_btree_v1(
     let mut addr = view.addr;
     let mut expected = None;
     loop {
-        if addr == UNDEF_ADDR || addr >= view.file_size {
+        if addr == UNDEF_ADDR {
             return Ok(None);
         }
         let node = memo(&mut blocks.v1_nodes, addr, || {
