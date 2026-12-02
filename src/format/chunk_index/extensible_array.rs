@@ -1032,7 +1032,6 @@ impl EaGeometry {
         for u in 0..nsblks {
             let ndblks = 1u64 << (u / 2);
             let dblk_nelmts = (1u64 << (u as u64).div_ceil(2)) * min;
-            to_usize(dblk_nelmts)?;
             sblk.push(EaSblkInfo {
                 ndblks,
                 dblk_nelmts,
@@ -1044,9 +1043,7 @@ impl EaGeometry {
                 .ok_or_else(overflow)?;
             start_dblk = start_dblk.checked_add(ndblks).ok_or_else(overflow)?;
         }
-        to_usize(start_dblk)?;
         let dblk_page_nelmts = 1u64 << max_dblk_page_nelmts_bits;
-        to_usize(dblk_page_nelmts)?;
         Ok(Self {
             idx_blk_elmts: idx_blk_elmts as u64,
             data_blk_min_elmts: min,

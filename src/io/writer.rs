@@ -1749,6 +1749,12 @@ fn ea_alloc_refused(what: &str, len: u64) -> crate::io::IoError {
     ))
 }
 
+/// `n`, a count or length the new extensible-array `what` of `len` bytes
+/// holds, refused as that block's allocation where it passes `usize`.
+fn ea_alloc_usize(what: &str, len: u64, n: u64) -> IoResult<usize> {
+    usize::try_from(n).map_err(|_| ea_alloc_refused(what, len))
+}
+
 impl EaCodec {
     fn new(c: &ChunkedDatasetInfo, element_size: u64) -> IoResult<Self> {
         Ok(Self {
@@ -14001,17 +14007,15 @@ impl Hdf5Writer {
         let s = k.geo.sblk()[u];
         let dblk_start = idx - loc.offset_in_dblk;
         let dblk_end = dblk_start + s.dblk_nelmts;
-        let (dblk_nelmts, dblk_offset) = (
-            crate::format::bytes::to_usize(s.dblk_nelmts)?,
-            crate::format::bytes::to_usize(loc.offset_in_dblk)?,
-        );
-        let unpaged = |addr: u64| EaSlot::Block {
-            addr,
-            block: EaEntryBlock::Dblk {
-                block_offset: loc.dblk_block_offset,
-            },
-            nelmts: dblk_nelmts,
-            offset: dblk_offset,
+        let unpaged = |addr: u64| -> IoResult<EaSlot> {
+            Ok(EaSlot::Block {
+                addr,
+                block: EaEntryBlock::Dblk {
+                    block_offset: loc.dblk_block_offset,
+                },
+                nelmts: crate::format::bytes::to_usize(s.dblk_nelmts)?,
+                offset: crate::format::bytes::to_usize(loc.offset_in_dblk)?,
+            })
         };
         match loc.path {
             EaDblkPath::Direct { idx: di } => {
@@ -14033,7 +14037,7 @@ impl Hdf5Writer {
                     addr = self.create_ea_dblk(c, k, u, loc.dblk_block_offset)?;
                     c.iblk_addrs_mut().0[di] = addr;
                 }
-                Ok(unpaged(addr))
+                unpaged(addr)
             }
             EaDblkPath::ViaSblk {
                 sblk_off,
@@ -14059,8 +14063,8 @@ impl Hdf5Writer {
                                 k.class_id(),
                                 k.header_addr,
                                 sblk_block_offset,
-                                crate::format::bytes::to_usize(s.ndblks)?,
-                                crate::format::bytes::to_usize(k.geo.sblk_page_init_len(u))?,
+                                ea_alloc_usize("super block", len, s.ndblks)?,
+                                ea_alloc_usize("super block", len, k.geo.sblk_page_init_len(u))?,
                             )
                             .ok_or_else(|| ea_alloc_refused("super block", len))?;
                             let addr = self.allocator.allocate(len, FreeSpaceClass::Metadata);
@@ -14094,7 +14098,7 @@ impl Hdf5Writer {
                         held.dirty = true;
                     }
                     if !loc.paged {
-                        return Ok(unpaged(dblk_addr));
+                        return unpaged(dblk_addr);
                     }
                     // The page-init bitmap is one MSB-first bit string over
                     // the super block's pages, `local_dblk * npages + page`.
@@ -14121,7 +14125,7 @@ impl Hdf5Writer {
                         let image = self.new_ea_image(
                             k,
                             EaEntryBlock::Page,
-                            crate::format::bytes::to_usize(page_nelmts)?,
+                            ea_alloc_usize("data block", page_size, page_nelmts)?,
                         )?;
                         self.hold_new_ea_block(c, addr, image)?;
                         held.sb.page_init[byte] |= mask;
@@ -14162,7 +14166,7 @@ impl Hdf5Writer {
         let nelmts = if k.geo.is_sblk_paged(u) {
             0
         } else {
-            crate::format::bytes::to_usize(s.dblk_nelmts)?
+            ea_alloc_usize("data block", size, s.dblk_nelmts)?
         };
         let image = self.new_ea_image(k, EaEntryBlock::Dblk { block_offset }, nelmts)?;
         let addr = self.allocator.allocate(size, FreeSpaceClass::Metadata);
@@ -14297,7 +14301,7 @@ impl Hdf5Writer {
     ) -> IoResult<(usize, Vec<u8>)> {
         let sa = self.ctx.sizeof_addr;
         let (entries_at, len) = k.extent(block, nelmts, sa)?;
-        let size = crate::format::bytes::to_usize(len)?;
+        let size = ea_alloc_usize("data block", len, len)?;
         let mut bytes = Vec::new();
         bytes
             .try_reserve_exact(size)
