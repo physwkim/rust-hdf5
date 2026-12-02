@@ -4935,7 +4935,10 @@ impl Hdf5Reader {
                     }
                 }
                 MSG_DATASPACE => match DataspaceMessage::decode(&msg.data, ctx) {
-                    Ok((ds, _)) => dataspace = Some(ds),
+                    Ok((ds, _)) => match ds.check_known_class() {
+                        Ok(()) => dataspace = Some(ds),
+                        Err(e) => block(format!("its dataspace has no dimensions to give: {e}")),
+                    },
                     Err(e) => block(format!("its dataspace message does not decode: {e}")),
                 },
                 MSG_DATA_LAYOUT => layout_bytes = Some(&msg.data[..]),

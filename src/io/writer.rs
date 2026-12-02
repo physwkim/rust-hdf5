@@ -2425,7 +2425,7 @@ pub(crate) fn filters_ignored(
         (_, DatatypeMessage::VarLenString { .. } | DatatypeMessage::VarLenSequence { .. }) => {
             "of a variable-length type"
         }
-        (DataspaceClass::Simple, _) => return Ok(false),
+        (DataspaceClass::Simple | DataspaceClass::Unknown(_), _) => return Ok(false),
     };
     match pipeline
         .filters
@@ -3630,6 +3630,12 @@ impl<'a> ReopenWalk<'a> {
                 MSG_DATASPACE => {
                     let version = msg.data.first().copied().unwrap_or(1);
                     let (ds, _) = consume!(DataspaceMessage::decode(&msg.data, ctx), "dataspace");
+                    if let Err(e) = ds.check_known_class() {
+                        return Ok(ObjectPlan::preserve(
+                            kind,
+                            format!("its dataspace has no dimensions to give: {e}"),
+                        ));
+                    }
                     dataspace = Some((ds, version));
                 }
                 MSG_DATA_LAYOUT => {
@@ -14772,6 +14778,7 @@ impl Hdf5Writer {
         origin: AttrOrigin,
     ) -> IoResult<()> {
         DataspaceMessage::check_rank(attr.dataspace.dims.len())?;
+        attr.dataspace.check_known_class()?;
         attr.datatype
             .check_writable(&self.ctx, self.encoding_libver())?;
         let scope = self.attr_scope(target)?;
@@ -22203,6 +22210,27 @@ mod tests {
             "unexpected error: {err}"
         );
 
+        writer.close().unwrap();
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// `H5Screate` takes no class past NULL (H5S.c:379-380 at eeba6ab8), so no
+    /// attribute is written with one.
+    #[test]
+    fn an_attribute_of_an_unknown_dataspace_class_is_refused() {
+        let path = temp_path("attr_unknown_class");
+        let writer = Hdf5Writer::create(&path).unwrap();
+        let mut attr = crate::format::messages::attribute::AttributeMessage::scalar_numeric(
+            "a",
+            DatatypeMessage::i32_type(),
+            vec![0; 4],
+        );
+        attr.dataspace.class = crate::format::messages::dataspace::DataspaceClass::Unknown(3);
+        let err = writer.add_root_attribute(attr).unwrap_err();
+        assert!(
+            err.to_string().contains("dataspace class 3 is unknown"),
+            "{err}"
+        );
         writer.close().unwrap();
         std::fs::remove_file(&path).ok();
     }

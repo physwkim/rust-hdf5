@@ -38,6 +38,10 @@ pub enum DataspaceClass {
     /// No elements at all (`H5Screate(H5S_NULL)`) — distinct from a scalar
     /// or from a `Simple` dataspace with a zero-length dimension.
     Null,
+    /// A class byte libhdf5 has no case for. `H5O__sdspace_decode` keeps it
+    /// as read at rank 0 (H5Osdspace.c:149-152 at eeba6ab8), as one element,
+    /// and every query of the extent's dimensions refuses it.
+    Unknown(u8),
 }
 
 /// Dataspace message payload.
@@ -115,7 +119,7 @@ impl DataspaceMessage {
             dims: dims.to_vec(),
             max_dims: match class {
                 DataspaceClass::Simple => Some(dims.to_vec()),
-                DataspaceClass::Scalar | DataspaceClass::Null => None,
+                DataspaceClass::Scalar | DataspaceClass::Null | DataspaceClass::Unknown(_) => None,
             },
         }
     }
@@ -185,13 +189,26 @@ impl DataspaceMessage {
     }
 
     /// The number of elements in the extent (`H5S_GET_EXTENT_NPOINTS`): none
-    /// for a null dataspace, one for a scalar, the product of the dimensions
-    /// otherwise. `None` when that product does not fit in a `u64`.
+    /// for a null dataspace, one for a scalar or an unknown class, the
+    /// product of the dimensions otherwise. `None` when that product does
+    /// not fit in a `u64`.
     pub fn element_count(&self) -> Option<u64> {
         match self.class {
             DataspaceClass::Null => Some(0),
-            DataspaceClass::Scalar => Some(1),
+            DataspaceClass::Scalar | DataspaceClass::Unknown(_) => Some(1),
             DataspaceClass::Simple => element_count(&self.dims),
+        }
+    }
+
+    /// Refuse a class libhdf5 has no case for, as `H5S_extent_get_dims` does
+    /// for an extent read back (H5S.c:977-980 at eeba6ab8) and `H5Screate`
+    /// for one asked for (H5S.c:379-380 at eeba6ab8).
+    pub(crate) fn check_known_class(&self) -> FormatResult<()> {
+        match self.class {
+            DataspaceClass::Unknown(c) => Err(FormatError::InvalidData(format!(
+                "dataspace class {c} is unknown"
+            ))),
+            DataspaceClass::Scalar | DataspaceClass::Simple | DataspaceClass::Null => Ok(()),
         }
     }
 
@@ -204,7 +221,7 @@ impl DataspaceMessage {
     pub(crate) fn extent_npoints(&self) -> u64 {
         match self.class {
             DataspaceClass::Null => 0,
-            DataspaceClass::Scalar | DataspaceClass::Simple => {
+            DataspaceClass::Scalar | DataspaceClass::Simple | DataspaceClass::Unknown(_) => {
                 self.dims.iter().fold(1, |n, &d| n.wrapping_mul(d))
             }
         }
@@ -221,11 +238,11 @@ impl DataspaceMessage {
     /// `H5O_sdspace_ver_bounds`, raised to 2 when the class needs it. Only the
     /// NULL class does: version 1 has no type field, so it cannot say "no
     /// elements" at all, and upstream `H5S_set_version` raises the same way.
+    /// An unknown class, only ever read from a version-2 message, stays there.
     fn version_for(&self, format: crate::format::ObjectFormat) -> u8 {
-        let needed = if self.class == DataspaceClass::Null {
-            2
-        } else {
-            1
+        let needed = match self.class {
+            DataspaceClass::Null | DataspaceClass::Unknown(_) => 2,
+            DataspaceClass::Scalar | DataspaceClass::Simple => 1,
         };
         needed.max(format.dataspace_version())
     }
@@ -250,6 +267,7 @@ impl DataspaceMessage {
             DataspaceClass::Scalar => DS_TYPE_SCALAR,
             DataspaceClass::Simple => DS_TYPE_SIMPLE,
             DataspaceClass::Null => DS_TYPE_NULL,
+            DataspaceClass::Unknown(c) => c,
         };
 
         let prefix_len = if version == 1 { 8 } else { 4 };
@@ -337,11 +355,7 @@ impl DataspaceMessage {
             DS_TYPE_SCALAR => DataspaceClass::Scalar,
             DS_TYPE_SIMPLE => DataspaceClass::Simple,
             DS_TYPE_NULL => DataspaceClass::Null,
-            other => {
-                return Err(FormatError::InvalidData(format!(
-                    "dataspace type byte {other} is not scalar(0)/simple(1)/null(2)"
-                )))
-            }
+            other => DataspaceClass::Unknown(other),
         };
         let has_max = (flags & FLAG_MAX_DIMS) != 0;
         let ss = ctx.sizeof_size as usize;
@@ -564,6 +578,7 @@ mod tests {
         let le = |v: u64| v.to_le_bytes();
         let scalar_with_dims = [&[2u8, 1, 0, DS_TYPE_SCALAR][..], &le(3)].concat();
         let null_with_dims = [&[2u8, 1, 0, DS_TYPE_NULL][..], &le(3)].concat();
+        let unknown_with_dims = [&[2u8, 1, 0, 3][..], &le(3)].concat();
         let v2_above_max = [
             &[2u8, 2, 1, DS_TYPE_SIMPLE][..],
             &le(4),
@@ -576,6 +591,7 @@ mod tests {
         for (what, buf) in [
             ("scalar with dimensions", scalar_with_dims),
             ("null with dimensions", null_with_dims),
+            ("unknown class with dimensions", unknown_with_dims),
             ("v2 above maximum", v2_above_max),
             ("v1 above maximum", v1_above_max),
         ] {
@@ -753,13 +769,17 @@ mod tests {
     }
 
     #[test]
-    fn decode_v2_bad_type_byte() {
-        // version 2, ndims=0, flags=0, type=3 (not scalar/simple/null)
-        let buf = [2u8, 0, 0, 3];
-        let err = DataspaceMessage::decode(&buf, &ctx8()).unwrap_err();
-        match err {
-            FormatError::InvalidData(_) => {}
-            other => panic!("unexpected error: {:?}", other),
+    fn an_unknown_class_at_rank_0_decodes_as_one_element_and_reencodes() {
+        for class in [3u8, 255] {
+            let buf = [2u8, 0, 0, class];
+            let (msg, _) = DataspaceMessage::decode(&buf, &ctx8()).unwrap();
+            assert_eq!(msg.class, DataspaceClass::Unknown(class));
+            assert_eq!((msg.element_count(), msg.extent_npoints()), (Some(1), 1));
+            assert!(msg.check_known_class().is_err());
+            assert_eq!(
+                msg.encode_for(&ctx8(), crate::format::ObjectFormat::Legacy),
+                buf
+            );
         }
     }
 
