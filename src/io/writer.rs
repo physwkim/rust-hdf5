@@ -1078,7 +1078,10 @@ pub struct DatasetInfo {
     /// What the reopen found in this dataset's header, `None` for a dataset
     /// this session created.
     pub reopened: Option<ReopenedHeader>,
-    /// File offset of the dataset's object header (set during finalize).
+    /// File offset of the dataset's object header: where the file holds it,
+    /// or zero for a dataset this session made until finalize places it.
+    /// What the header on disk occupies, and whether close rewrites it, is
+    /// [`Hdf5Writer::on_disk`]'s, by this address.
     pub obj_header_addr: u64,
     /// File offset of the raw data block (contiguous only).
     pub data_addr: u64,
@@ -1119,39 +1122,10 @@ pub struct DatasetInfo {
     pub append: Option<AppendBuffer>,
     /// Attributes attached to this dataset.
     pub attributes: AttributeSet,
-    /// File offset where the dataset object header was written (for SWMR in-place rewrites).
-    pub obj_header_written_addr: Option<u64>,
-    /// Encoded size of the dataset object header (for verifying in-place rewrites fit).
-    /// Every block the object's on-disk header occupies, chunk 0 first, or
-    /// empty when it has none yet. A rewrite keeps chunk 0's block — its
-    /// address is what every reference to the object holds — and frees the
-    /// rest, so a continuation block left behind is space no free-space
-    /// manager records.
-    pub obj_header_blocks: crate::io::object_header_io::HeaderBlocks,
     /// Filter pipeline for compressed chunks.
     pub filter_pipeline: Option<FilterPipeline>,
     /// Soft-deleted: excluded from finalize output.
     pub deleted: bool,
-    /// The dataspace extent changed this session (`extend_dataset` /
-    /// `set_dataset_extent`), so a reopened dataset's header must be
-    /// rewritten with the new shape.
-    pub extent_dirty: bool,
-    /// Something the object header encodes changed this session: an
-    /// attribute, the fill value, or where the layout message says the
-    /// storage is, as `H5D__mark` marks it (H5Dint.c:3506 at eeba6ab8). A
-    /// chunk written into an index the file holds is not one. See
-    /// [`header_stale`](DatasetInfo::header_stale).
-    pub header_dirty: bool,
-    /// The hard link count the on-disk header was written with, so finalize
-    /// can tell that this session changed it.
-    ///
-    /// A count, not a flag, because the count is what the header records and
-    /// the ways to change it are many: creating a link, unlinking one,
-    /// deleting a link's parent group, promoting a link to a primary name.
-    /// Comparing the value closes all of them at once, where a dirty flag
-    /// would have to be set at each and would be forgotten at the next one
-    /// added.
-    pub nlink_written: u32,
     /// When the link naming this dataset was created; see
     /// [`GroupInfo::creation_seq`].
     pub creation_seq: u64,
@@ -1525,44 +1499,6 @@ impl DatasetInfo {
             DataLayoutMessage::contiguous(self.data_addr, self.data_size)
         }
     }
-
-    /// Whether a reopened dataset's on-disk object header no longer describes
-    /// it.
-    ///
-    /// INVARIANT: every mutation of something `build_dataset_header` encodes
-    /// must show up here. Finalize keeps the original header when this is
-    /// false, so a change this misses is not deferred — it is discarded, with
-    /// no error to say so.
-    fn header_stale(&self) -> bool {
-        self.extent_dirty || self.header_dirty
-    }
-
-    /// The same question for the one thing the dataset itself cannot see: how
-    /// many hard links resolve to it. That count lives in the header — an
-    /// Object Reference Count message in a version-2 header, the `nlink`
-    /// prefix field of a version-1 one — but it is a property of the file's
-    /// link graph, so the caller supplies today's value.
-    fn header_stale_with(&self, nlink: u32) -> bool {
-        self.header_stale() || nlink != self.nlink_written
-    }
-
-    /// Record that this dataset's on-disk object header was just written with
-    /// `nlink` in it.
-    ///
-    /// INVARIANT: every write of a dataset object header passes through here.
-    /// [`header_stale_with`](Self::header_stale_with) is the one authority for
-    /// "does what is on disk still describe this dataset?", and it answers by
-    /// comparing against [`nlink_written`](Self::nlink_written) — so a site
-    /// that writes a header without saying so leaves that answer describing an
-    /// older write. There are three writers: `finalize`, `finalize_for_swmr`
-    /// and `write_dataset_header_inplace`. The last recorded nothing; it could
-    /// not drift today only because a count it could write is a count that
-    /// makes the header outgrow its block, which it refuses. That is a
-    /// property of the reference-count message's size, not a rule anything
-    /// states, and it is not what the field's definition rests on.
-    fn header_written(&mut self, nlink: u32) {
-        self.nlink_written = nlink;
-    }
 }
 
 /// A chunk index the file holds no structure for yet, or the one it holds.
@@ -1603,16 +1539,16 @@ impl<P, T> IndexState<P, T> {
 
     /// The index, first created from its plan by `create` if the file holds
     /// none yet. Creating it gives the layout message an index address, so
-    /// it sets `header_dirty`, as `H5D__alloc_storage` marks the layout
+    /// it calls `created`, as `H5D__alloc_storage` marks the layout
     /// (H5Dint.c:2460-2463).
     fn allocate(
         &mut self,
-        header_dirty: &mut bool,
+        created: impl FnOnce(),
         create: impl FnOnce(&P) -> IoResult<T>,
     ) -> IoResult<&mut T> {
         if let Self::Unallocated(plan) = self {
             *self = Self::Allocated(create(plan)?);
-            *header_dirty = true;
+            created();
         }
         match self {
             Self::Allocated(t) => Ok(t),
@@ -3081,9 +3017,8 @@ pub struct CommittedDatatype {
     /// The committed type.
     pub datatype: DatatypeMessage,
     pub(crate) source: TypeHeader,
-    /// The header the file holds for it and the count written there; `None`
-    /// until one is written.
-    pub(crate) written: Option<WrittenHeader>,
+    /// Where its object header is; see [`addr`](Self::addr).
+    pub(crate) header_addr: u64,
 }
 
 /// The hard link that names a committed datatype.
@@ -3113,17 +3048,10 @@ pub(crate) enum TypeHeader {
     },
 }
 
-/// An object header in the file and the hard link count it records.
-#[derive(Clone)]
-pub(crate) struct WrittenHeader {
-    pub(crate) blocks: crate::io::object_header_io::HeaderBlocks,
-    pub(crate) nlink: u32,
-}
-
 impl CommittedDatatype {
     /// A type a reopen found, before the links naming it are placed in the
-    /// group registry.
-    fn carried(parts: DatatypeParts) -> Self {
+    /// group registry, and the header the file holds for it.
+    fn carried(parts: DatatypeParts) -> (Self, OnDiskHeader) {
         let DatatypeParts { datatype, stored } = parts;
         let crate::io::object_header_io::StoredHeader {
             mut header,
@@ -3137,7 +3065,8 @@ impl CommittedDatatype {
                 MSG_NULL | MSG_OBJ_HEADER_CONTINUATION | MSG_OBJ_REF_COUNT
             )
         });
-        Self {
+        let header_addr = blocks.first().map_or(0, |&(addr, _)| addr);
+        let carried = Self {
             links: Vec::new(),
             datatype,
             source: TypeHeader::Carried {
@@ -3145,17 +3074,15 @@ impl CommittedDatatype {
                 format,
                 unseen: 0,
             },
-            written: Some(WrittenHeader { blocks, nlink }),
-        }
+            header_addr,
+        };
+        (carried, OnDiskHeader::clean(blocks, nlink))
     }
 
     /// Its object header's address, or 0 before one is written: the
     /// placeholder of the same width a dataset header is measured with.
     pub(crate) fn addr(&self) -> u64 {
-        self.written
-            .as_ref()
-            .and_then(|w| w.blocks.first())
-            .map_or(0, |&(addr, _)| addr)
+        self.header_addr
     }
 }
 
@@ -4269,10 +4196,10 @@ fn rebuild_dataset(
 ) -> IoResult<DatasetInfo> {
     let ctx = &meta.ctx;
     let DatasetParts {
-        header_blocks,
+        header_blocks: _,
         datatype: dt,
         committed_type: _,
-        nlink,
+        nlink: _,
         dataspace: ds,
         read_format,
         fill_old,
@@ -4313,13 +4240,8 @@ fn rebuild_dataset(
         btree_v2: None,
         append: None,
         attributes: attrs,
-        obj_header_written_addr: Some(obj_addr),
-        obj_header_blocks: header_blocks,
         filter_pipeline: fp,
         deleted: false,
-        extent_dirty: false,
-        header_dirty: false,
-        nlink_written: nlink,
         // Stamped by the caller, which knows the order the walk met each
         // object; the rebuild sees one dataset at a time.
         creation_seq: 0,
@@ -5457,15 +5379,19 @@ pub struct Hdf5Writer {
     /// Address of the root group object header: where a reopen found it, or
     /// where the first finalize placed it.
     root_group_addr: Option<u64>,
-    /// The group headers the file holds, the root's included, by chunk-0
-    /// address; a group with no entry has no header on disk yet, and close
-    /// writes one.
+    /// The object headers the file holds — every group's, the root's, every
+    /// dataset's and every committed datatype's — by chunk-0 address; an
+    /// object with no entry has no header on disk yet, and close writes one.
+    /// An entry is made only by the reopen and by
+    /// [`write_header_in`](Self::write_header_in).
     ///
     /// INVARIANT: an entry turns [`Dirty`](HeaderState::Dirty) only through
-    /// [`dirty_header`](Self::dirty_header), which every change to what
-    /// `build_group_header` or `build_root_group_header` encodes reaches.
-    /// Close leaves a clean header where it is, so a change that misses it is
-    /// not deferred but lost.
+    /// [`dirty_header`](Self::dirty_header), which every change to what the
+    /// object's header encodes reaches when it happens, its link count
+    /// included, as `H5O__link_oh` marks it (H5Oint.c:816 at eeba6ab8). Close
+    /// leaves a clean header where it is, so a change that misses it is not
+    /// deferred but lost; [`check_counts_marked`](Self::check_counts_marked)
+    /// catches a count change that did.
     on_disk: Lock<HashMap<u64, OnDiskHeader>>,
     /// Links to the root inside objects kept by their bytes, which the
     /// preserved-link registry cannot see.
@@ -6286,17 +6212,19 @@ enum HeaderState {
 }
 
 /// One object header the file holds: the blocks it occupies, chunk 0 first,
-/// and what close does with it.
-#[derive(Debug)]
+/// the hard link count it records, and what close does with it.
+#[derive(Debug, Clone)]
 struct OnDiskHeader {
     blocks: crate::io::object_header_io::HeaderBlocks,
+    nlink: u32,
     state: HeaderState,
 }
 
 impl OnDiskHeader {
-    fn clean(blocks: crate::io::object_header_io::HeaderBlocks) -> Self {
+    fn clean(blocks: crate::io::object_header_io::HeaderBlocks, nlink: u32) -> Self {
         Self {
             blocks,
+            nlink,
             state: HeaderState::Clean,
         }
     }
@@ -6415,8 +6343,8 @@ struct AdoptedHeader {
 /// The chunk-0 blocks existing object headers keep across a rewrite, by
 /// object: `(address, length)` of each, as the open-time walk read it.
 ///
-/// Filled by [`Hdf5Writer::supersede_headers`] from the registry's
-/// `obj_header_blocks` and [`Hdf5Writer::on_disk`], and consumed by
+/// Filled by [`Hdf5Writer::supersede_headers`] from
+/// [`Hdf5Writer::on_disk`], and consumed by
 /// [`Hdf5Writer::allocate_object_headers`]. `dense_attrs` is the dense
 /// attribute storage those rewrites replace, which
 /// [`Hdf5Writer::prepare_dense_attributes`] frees.
@@ -6966,6 +6894,24 @@ impl Hdf5Writer {
         }
     }
 
+    /// The header address of `target`.
+    fn object_header_addr(&self, target: HardLinkTarget) -> u64 {
+        match target {
+            HardLinkTarget::Dataset(i) => self.ds(i).lock().obj_header_addr,
+            HardLinkTarget::Group(gi) => self.grp(gi).lock().obj_header_addr,
+        }
+    }
+
+    /// Mark the header of each committed datatype in `types` dirty: a name, a
+    /// dataset or an attribute sharing it came or went, which changes the
+    /// count it records (`H5O__link_oh`).
+    fn dirty_type_headers(&self, types: impl IntoIterator<Item = usize>) {
+        for t in types {
+            let addr = self.committed_datatypes.lock()[t].addr();
+            self.dirty_header(addr);
+        }
+    }
+
     /// The header address of the group `scope` names.
     fn scope_header_addr(&self, scope: LinkScope) -> u64 {
         match scope {
@@ -6984,16 +6930,6 @@ impl Hdf5Writer {
         if !self.uses_symbol_table(scope) {
             self.dirty_header(self.scope_header_addr(scope));
         }
-    }
-
-    /// Record that the number of hard links reaching `target` changed, which
-    /// its header stores (`H5O_link`).
-    fn link_count_changed(&self, target: HardLinkTarget) {
-        let addr = match target {
-            HardLinkTarget::Dataset(i) => self.ds(i).lock().obj_header_addr,
-            HardLinkTarget::Group(gi) => self.grp(gi).lock().obj_header_addr,
-        };
-        self.dirty_header(addr);
     }
 
     /// The header format of the registered dataset at `index`.
@@ -7850,6 +7786,7 @@ impl Hdf5Writer {
         // sharing one points at its entry, one entry per header however many
         // links name it.
         let mut types: Vec<CommittedDatatype> = Vec::new();
+        let mut type_headers: HashMap<u64, OnDiskHeader> = HashMap::new();
         let mut type_paths: Vec<Vec<String>> = Vec::new();
         let mut type_at: HashMap<u64, usize> = HashMap::new();
         for (entry, parts) in collected.types {
@@ -7857,7 +7794,9 @@ impl Hdf5Writer {
                 Some(&i) => type_paths[i].push(entry.path),
                 None => {
                     type_at.insert(entry.address, types.len());
-                    types.push(CommittedDatatype::carried(parts));
+                    let (t, held) = CommittedDatatype::carried(parts);
+                    type_headers.insert(t.addr(), held);
+                    types.push(t);
                     type_paths.push(vec![entry.path]);
                 }
             }
@@ -7874,10 +7813,12 @@ impl Hdf5Writer {
                         == Some(crate::io::reader::ObjectClass::Datatype) =>
                 {
                     type_at.insert(addr, types.len());
-                    types.push(CommittedDatatype::carried(DatatypeParts {
+                    let (t, held) = CommittedDatatype::carried(DatatypeParts {
                         datatype: datatype.clone(),
                         stored,
-                    }));
+                    });
+                    type_headers.insert(t.addr(), held);
+                    types.push(t);
                     type_paths.push(Vec::new());
                     Ok(types.len() - 1)
                 }
@@ -7923,13 +7864,7 @@ impl Hdf5Writer {
         // the blocks its rewrite supersedes — plus the attributes the header
         // carries, which the group registry below must keep or finalize
         // rewrites the group without them.
-        type GroupHeaderInfo = (
-            u64,
-            crate::io::object_header_io::HeaderBlocks,
-            AttributeSet,
-            TrackOrder,
-            HeaderTimes,
-        );
+        type GroupHeaderInfo = (u64, OnDiskHeader, AttributeSet, TrackOrder, HeaderTimes);
         let mut group_headers: std::collections::HashMap<String, GroupHeaderInfo> =
             Default::default();
         // The dense storage each rebuilt dataset's header named, by registry
@@ -7944,7 +7879,7 @@ impl Hdf5Writer {
         // names: keyed by path here, by registry index once every group has
         // one.
         let mut group_stabs: Vec<(String, StabContents)> = Vec::new();
-        let mut group_nlink: Vec<(String, u32)> = Vec::new();
+        let mut dataset_headers: Vec<(u64, OnDiskHeader)> = Vec::new();
         let mut group_phase: Vec<(String, AttrPhaseChange)> = Vec::new();
         let mut group_ginfo: Vec<(String, GroupInfoMessage)> = Vec::new();
         let mut group_carried: Vec<(String, Vec<ObjectHeaderMessage>)> = Vec::new();
@@ -7968,7 +7903,6 @@ impl Hdf5Writer {
                         nlink,
                         carried,
                     } = *parts;
-                    group_nlink.push((name.clone(), nlink));
                     group_carried.push((name.clone(), carried));
                     group_phase.extend(attr_phase_change.map(|p| (name.clone(), p)));
                     group_ginfo.extend(group_info.map(|g| (name.clone(), g)));
@@ -7978,7 +7912,13 @@ impl Hdf5Writer {
                     }
                     group_headers.insert(
                         name,
-                        (obj_addr, header_blocks, attributes, track_order, times),
+                        (
+                            obj_addr,
+                            OnDiskHeader::clean(header_blocks, nlink),
+                            attributes,
+                            track_order,
+                            times,
+                        ),
                     );
                     continue;
                 }
@@ -7992,6 +7932,7 @@ impl Hdf5Writer {
                 DataLayoutMessage::Virtual { .. } => "mapping list",
                 _ => "chunk index",
             };
+            let held = OnDiskHeader::clean(std::mem::take(&mut parts.header_blocks), parts.nlink);
             let committed = parts
                 .committed_type
                 .map(|addr| register_type(addr, &parts.datatype))
@@ -8030,6 +7971,7 @@ impl Hdf5Writer {
                     }
                     carried_by_object
                         .insert(AttrScope::Dataset(existing_datasets.len()), dataset_carried);
+                    dataset_headers.push((obj_addr, held));
                     existing_datasets.push(info);
                 }
                 // Kept by its bytes for the same reason a header this walk
@@ -8116,11 +8058,12 @@ impl Hdf5Writer {
             }
         }
 
-        // What each group header the walk read occupies, by chunk-0 address,
-        // taken before the registry consumes `group_headers`.
+        // What each group header the walk read occupies and the count it
+        // records, by chunk-0 address, taken before the registry consumes
+        // `group_headers`.
         let mut on_disk: HashMap<u64, OnDiskHeader> = group_headers
             .values()
-            .map(|(addr, blocks, ..)| (*addr, OnDiskHeader::clean(blocks.clone())))
+            .map(|(addr, held, ..)| (*addr, held.clone()))
             .collect();
 
         // Every linked group, in link-walk order (parents precede children).
@@ -8172,7 +8115,7 @@ impl Hdf5Writer {
                 .count()
                 + attribute_shares.iter().filter(|&&t| t == i).count();
             let modelled = shares as u32 + type_paths[i].len() as u32;
-            let stored = t.written.as_ref().map_or(0, |w| w.nlink);
+            let stored = type_headers.get(&t.addr()).map_or(0, |h| h.nlink);
             if let TypeHeader::Carried { unseen, .. } = &mut t.source {
                 *unseen = stored.saturating_sub(modelled);
             }
@@ -8458,7 +8401,12 @@ impl Hdf5Writer {
         // A group the registry did not take keeps its header, which nothing
         // here will name.
         on_disk.retain(|addr, _| groups.iter().any(|g| g.obj_header_addr == *addr));
-        on_disk.insert(root_addr, OnDiskHeader::clean(root_header_blocks));
+        on_disk.extend(dataset_headers);
+        on_disk.extend(type_headers);
+        on_disk.insert(
+            root_addr,
+            OnDiskHeader::clean(root_header_blocks, root.nlink),
+        );
 
         // The same keying for the symbol-table storage. Built from the headers
         // alone, not from the superblock version: a group whose header carried
@@ -8473,10 +8421,6 @@ impl Hdf5Writer {
                 stabs.insert(LinkScope::Group(gidx), found);
             }
         }
-        let group_nlink: Vec<(usize, u32)> = group_nlink
-            .into_iter()
-            .filter_map(|(name, n)| group_index_map.get(&format!("/{name}")).map(|&g| (g, n)))
-            .collect();
         attr_phase_change.extend(group_phase.into_iter().filter_map(|(name, p)| {
             group_index_map
                 .get(&format!("/{name}"))
@@ -8608,14 +8552,16 @@ impl Hdf5Writer {
             .map(|i| {
                 (
                     HardLinkTarget::Dataset(i),
-                    writer.ds(i).lock().nlink_written,
+                    writer.ds(i).lock().obj_header_addr,
                 )
             })
-            .chain(
-                group_nlink
-                    .into_iter()
-                    .map(|(g, n)| (HardLinkTarget::Group(g), n)),
-            )
+            .chain((0..writer.group_count()).map(|g| {
+                (
+                    HardLinkTarget::Group(g),
+                    writer.grp(g).lock().obj_header_addr,
+                )
+            }))
+            .filter_map(|(target, addr)| Some((target, writer.on_disk.lock().get(&addr)?.nlink)))
             .collect::<Vec<_>>();
         writer.unseen_links = stored
             .into_iter()
@@ -9243,11 +9189,12 @@ impl Hdf5Writer {
             Held::Group(gidx) => self.unlink_group(gidx, &format!("/{name}")),
             Held::Datatype(i, at) => {
                 self.committed_datatypes.lock()[i].links.remove(at);
+                self.dirty_type_headers([i]);
                 Ok(())
             }
             Held::HardLink(slot, target) => {
                 self.hard_links.lock().remove(slot);
-                self.link_count_changed(target);
+                self.dirty_header(self.object_header_addr(target));
                 Ok(())
             }
             Held::SymbolicLink(slot) => {
@@ -9588,7 +9535,7 @@ impl Hdf5Writer {
             .lock()
             .remove(slot)
             .expect("a promoted link stays in its slot under the create gate");
-        self.link_count_changed(link.target);
+        self.dirty_header(self.object_header_addr(link.target));
         link
     }
 
@@ -9699,7 +9646,7 @@ impl Hdf5Writer {
             .collect();
         drop(links);
         for target in targets {
-            self.link_count_changed(target);
+            self.dirty_header(self.object_header_addr(target));
         }
 
         let parents: Vec<(usize, Option<usize>)> = self
@@ -9808,8 +9755,12 @@ impl Hdf5Writer {
                 .filter(|v| v.heap_index != 0)
                 .and_then(|v| u16::try_from(v.heap_index).ok().map(|i| (v.heap_addr, i)));
             let attrs = std::mem::take(&mut m.attributes);
-            m.obj_header_written_addr = None;
-            let header_blocks = std::mem::take(&mut m.obj_header_blocks);
+            let header_blocks = self
+                .on_disk
+                .lock()
+                .remove(&m.obj_header_addr)
+                .map(|h| h.blocks)
+                .unwrap_or_default();
             (
                 indexed,
                 m.dataspace.dims.len(),
@@ -9836,6 +9787,15 @@ impl Hdf5Writer {
         for attr in attrs.modelled() {
             self.release_attr_vlen(attr)?;
         }
+        let shared = self.ds(index).lock().committed_type;
+        self.dirty_type_headers(
+            shared.into_iter().chain(
+                attrs
+                    .modelled()
+                    .iter()
+                    .filter_map(|a| self.attribute_type(a)),
+            ),
+        );
         self.release_dense_attrs(AttrScope::Dataset(index))?;
         for (addr, size) in header_blocks {
             self.allocator.free(addr, size, FreeSpaceClass::Metadata);
@@ -9856,6 +9816,21 @@ impl Hdf5Writer {
         for attr in attrs.modelled() {
             self.release_attr_vlen(attr)?;
         }
+        let named: Vec<usize> = self
+            .committed_datatypes
+            .lock()
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.links.iter().any(|l| l.parent == Some(gidx)))
+            .map(|(i, _)| i)
+            .collect();
+        self.dirty_type_headers(
+            attrs
+                .modelled()
+                .iter()
+                .filter_map(|a| self.attribute_type(a))
+                .chain(named),
+        );
         self.release_dense_attrs(AttrScope::Group(gidx))?;
         self.release_dense_links(LinkScope::Group(gidx))?;
         // `H5G__stab_delete` (H5Gstab.c:417 at eeba6ab8) frees a deleted
@@ -10332,7 +10307,7 @@ impl Hdf5Writer {
             NameHit::HardLink(slot),
             seq,
         );
-        self.link_count_changed(target);
+        self.dirty_header(self.object_header_addr(target));
         Ok(())
     }
 
@@ -10514,7 +10489,7 @@ impl Hdf5Writer {
             source: TypeHeader::Built {
                 times: self.created_object_times(),
             },
-            written: None,
+            header_addr: 0,
         };
         let idx = {
             let mut reg = self.committed_datatypes.lock();
@@ -10553,6 +10528,7 @@ impl Hdf5Writer {
     pub(crate) fn share_committed_type(&self, dataset: usize, committed: usize) {
         debug_assert!(committed < self.committed_datatypes.lock().len());
         self.ds(dataset).lock().committed_type = Some(committed);
+        self.dirty_type_headers([committed]);
     }
 
     /// How many names reach the committed datatype `index`: the links
@@ -10838,11 +10814,12 @@ impl Hdf5Writer {
         if self.rebuilds_shared_messages() {
             return None;
         }
-        let nlink = self.object_link_count(HardLinkTarget::Dataset(index));
-        let ds = self.ds(index);
-        let m = ds.lock();
-        m.obj_header_written_addr
-            .filter(|_| !m.deleted && !m.header_stale_with(nlink))
+        let (deleted, addr) = {
+            let ds = self.ds(index);
+            let m = ds.lock();
+            (m.deleted, m.obj_header_addr)
+        };
+        (!deleted && self.header_clean(addr)).then_some(addr)
     }
 
     /// The object a path names, or `None` when nothing in the file does.
@@ -11209,16 +11186,18 @@ impl Hdf5Writer {
     /// close.
     fn written_header_address(&self, path: &str) -> IoResult<Option<u64>> {
         Ok(match self.object_reference_target(path)? {
-            Some(HardLinkTarget::Dataset(i)) => self.ds(i).lock().obj_header_written_addr,
-            Some(HardLinkTarget::Group(i)) => {
-                self.group_on_disk(self.scope_header_addr(LinkScope::Group(i)))
+            Some(HardLinkTarget::Dataset(i)) => {
+                self.header_on_disk(self.ds(i).lock().obj_header_addr)
             }
-            None => self.group_on_disk(self.scope_header_addr(LinkScope::Root)),
+            Some(HardLinkTarget::Group(i)) => {
+                self.header_on_disk(self.scope_header_addr(LinkScope::Group(i)))
+            }
+            None => self.header_on_disk(self.scope_header_addr(LinkScope::Root)),
         })
     }
 
-    /// `addr`, when the file holds a group header there.
-    fn group_on_disk(&self, addr: u64) -> Option<u64> {
+    /// `addr`, when the file holds an object header there.
+    pub(crate) fn header_on_disk(&self, addr: u64) -> Option<u64> {
         self.on_disk.lock().contains_key(&addr).then_some(addr)
     }
 
@@ -12088,22 +12067,22 @@ impl Hdf5Writer {
         };
         for (gi, grp) in self.group_refs().into_iter().enumerate() {
             let g = grp.lock();
-            if let (false, Some(addr)) = (g.deleted, self.group_on_disk(g.obj_header_addr)) {
+            if let (false, Some(addr)) = (g.deleted, self.header_on_disk(g.obj_header_addr)) {
                 walk.modelled.insert(addr, Some(gi));
             }
         }
         for ds in self.dataset_refs() {
             let m = ds.lock();
-            if let (false, Some(addr)) = (m.deleted, m.obj_header_written_addr) {
+            if let (false, Some(addr)) = (m.deleted, self.header_on_disk(m.obj_header_addr)) {
                 walk.modelled.insert(addr, None);
             }
         }
         for t in self.committed_datatypes_vec() {
-            if t.written.is_some() {
-                walk.modelled.insert(t.addr(), None);
+            if let Some(addr) = self.header_on_disk(t.addr()) {
+                walk.modelled.insert(addr, None);
             }
         }
-        if let Some(root) = self.group_on_disk(self.scope_header_addr(LinkScope::Root)) {
+        if let Some(root) = self.header_on_disk(self.scope_header_addr(LinkScope::Root)) {
             walk.names.insert(root, ("/".to_string(), 0));
             walk.seen.insert(NameStep::At(root));
         }
@@ -12187,21 +12166,19 @@ impl Hdf5Writer {
     fn name_step(&self, path: &str) -> Option<NameStep> {
         match self.held_at(path)? {
             Held::Dataset(i) | Held::HardLink(_, HardLinkTarget::Dataset(i)) => {
-                self.ds(i).lock().obj_header_written_addr.map(NameStep::At)
+                let addr = self.ds(i).lock().obj_header_addr;
+                self.header_on_disk(addr).map(NameStep::At)
             }
             Held::Group(gi) | Held::HardLink(_, HardLinkTarget::Group(gi)) => {
                 let addr = self.grp(gi).lock().obj_header_addr;
                 Some(
-                    self.group_on_disk(addr)
+                    self.header_on_disk(addr)
                         .map_or(NameStep::NewGroup(gi), NameStep::At),
                 )
             }
             Held::Datatype(i, _) => {
-                let types = self.committed_datatypes.lock();
-                types[i]
-                    .written
-                    .is_some()
-                    .then(|| NameStep::At(types[i].addr()))
+                let addr = self.committed_datatypes.lock()[i].addr();
+                self.header_on_disk(addr).map(NameStep::At)
             }
             Held::PreservedLink(slot) => match self.preserved_links.lock().get(slot)?.link.target {
                 LinkTarget::Hard { address } => Some(NameStep::At(address)),
@@ -14176,13 +14153,8 @@ impl Hdf5Writer {
                 btree_v2: None,
                 append: None,
                 attributes: AttributeSet::default(),
-                obj_header_written_addr: None,
-                obj_header_blocks: Vec::new(),
                 filter_pipeline: None,
                 deleted: false,
-                extent_dirty: false,
-                header_dirty: false,
-                nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
@@ -14386,13 +14358,8 @@ impl Hdf5Writer {
                 btree_v1: None,
                 append: None,
                 attributes: AttributeSet::default(),
-                obj_header_written_addr: None,
-                obj_header_blocks: Vec::new(),
                 filter_pipeline: None,
                 deleted: false,
-                extent_dirty: false,
-                header_dirty: false,
-                nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
@@ -14486,13 +14453,8 @@ impl Hdf5Writer {
                 btree_v1: None,
                 append: None,
                 attributes: AttributeSet::default(),
-                obj_header_written_addr: None,
-                obj_header_blocks: Vec::new(),
                 filter_pipeline: None,
                 deleted: false,
-                extent_dirty: false,
-                header_dirty: false,
-                nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
@@ -14557,13 +14519,8 @@ impl Hdf5Writer {
                 btree_v2: None,
                 append: None,
                 attributes: AttributeSet::default(),
-                obj_header_written_addr: None,
-                obj_header_blocks: Vec::new(),
                 filter_pipeline: None,
                 deleted: false,
-                extent_dirty: false,
-                header_dirty: false,
-                nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
@@ -14611,13 +14568,8 @@ impl Hdf5Writer {
                 btree_v2: None,
                 append: None,
                 attributes: AttributeSet::default(),
-                obj_header_written_addr: None,
-                obj_header_blocks: Vec::new(),
                 filter_pipeline: None,
                 deleted: false,
-                extent_dirty: false,
-                header_dirty: false,
-                nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
@@ -14668,13 +14620,8 @@ impl Hdf5Writer {
                 data_size: 0,
                 compact: None,
                 attributes: AttributeSet::default(),
-                obj_header_written_addr: None,
-                obj_header_blocks: Vec::new(),
                 filter_pipeline: None,
                 deleted: false,
-                extent_dirty: false,
-                header_dirty: false,
-                nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
@@ -14835,7 +14782,7 @@ impl Hdf5Writer {
             self.write_fill_run(addr, m.data_size, m.fill.element())?;
         }
         m.data_addr = addr;
-        m.header_dirty = true;
+        self.dirty_header(m.obj_header_addr);
         Ok(ContiguousTarget::Local(addr))
     }
 
@@ -14877,7 +14824,7 @@ impl Hdf5Writer {
                         ))
                     })?
                     .copy_from_slice(data);
-                m.header_dirty = true;
+                self.dirty_header(m.obj_header_addr);
                 Ok(())
             }
             ContiguousTarget::External(files) => {
@@ -16218,13 +16165,13 @@ impl Hdf5Writer {
     fn path_of_header_address(&self, addr: u64) -> IoResult<String> {
         for ds in self.dataset_refs() {
             let m = ds.lock();
-            if !m.deleted && m.obj_header_written_addr == Some(addr) {
+            if !m.deleted && m.obj_header_addr == addr && self.header_on_disk(addr).is_some() {
                 return Ok(m.name.clone());
             }
         }
         for grp in self.group_refs() {
             let g = grp.lock();
-            if !g.deleted && g.obj_header_addr == addr && self.group_on_disk(addr).is_some() {
+            if !g.deleted && g.obj_header_addr == addr && self.header_on_disk(addr).is_some() {
                 return Ok(g.name.clone());
             }
         }
@@ -16635,24 +16582,54 @@ impl Hdf5Writer {
         target: AttrTarget<'_>,
         f: impl FnOnce(&mut Vec<AttributeEntry>) -> R,
     ) -> IoResult<R> {
-        match self.attr_scope(target)? {
+        // An attribute sharing a committed datatype is a count on its header,
+        // so every type whose share count the change moves is marked.
+        let shared = |attrs: &[AttributeEntry]| {
+            let mut types: Vec<usize> = attrs
+                .iter()
+                .filter_map(|a| self.attribute_type(a))
+                .collect();
+            types.sort_unstable();
+            types
+        };
+        let mut moved = Vec::new();
+        let change = |attrs: &mut Vec<AttributeEntry>| {
+            let before = shared(attrs);
+            let out = f(attrs);
+            let after = shared(attrs);
+            moved = before
+                .iter()
+                .chain(&after)
+                .copied()
+                .filter(|t| {
+                    before.iter().filter(|&b| b == t).count()
+                        != after.iter().filter(|&a| a == t).count()
+                })
+                .collect();
+            out
+        };
+        let out = match self.attr_scope(target)? {
             AttrScope::Root => {
                 self.reattribute(AttrScope::Root);
-                Ok(f(self.root_attributes.lock().entries_mut()?))
+                change(self.root_attributes.lock().entries_mut()?)
             }
             AttrScope::Group(gi) => {
                 self.reattribute(AttrScope::Group(gi));
-                Ok(f(self.grp(gi).lock().attributes.entries_mut()?))
+                change(self.grp(gi).lock().attributes.entries_mut()?)
             }
             AttrScope::Dataset(index) => {
                 self.reattribute(AttrScope::Dataset(index));
-                Ok(f(self.ds(index).lock().attributes.entries_mut()?))
+                change(self.ds(index).lock().attributes.entries_mut()?)
             }
             AttrScope::Kept(k) => {
                 self.reattribute(AttrScope::Kept(k));
-                Ok(f(&mut self.adopted.lock()[k].attributes))
+                change(&mut self.adopted.lock()[k].attributes)
             }
-        }
+        };
+        moved.sort_unstable();
+        moved.dedup();
+        self.dirty_type_headers(moved);
+        Ok(out)
     }
 
     /// Record that `scope`'s attribute set changed: its header is rewritten
@@ -16662,7 +16639,7 @@ impl Hdf5Writer {
         match scope {
             AttrScope::Root => self.dirty_header(self.scope_header_addr(LinkScope::Root)),
             AttrScope::Group(gi) => self.dirty_header(self.scope_header_addr(LinkScope::Group(gi))),
-            AttrScope::Dataset(i) => self.ds(i).lock().header_dirty = true,
+            AttrScope::Dataset(i) => self.dirty_header(self.ds(i).lock().obj_header_addr),
             AttrScope::Kept(_) => {}
         }
     }
@@ -16943,13 +16920,8 @@ impl Hdf5Writer {
                 data_size: data_size as u64,
                 compact: None,
                 attributes: AttributeSet::default(),
-                obj_header_written_addr: None,
-                obj_header_blocks: Vec::new(),
                 filter_pipeline: None,
                 deleted: false,
-                extent_dirty: false,
-                header_dirty: false,
-                nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
@@ -17064,13 +17036,8 @@ impl Hdf5Writer {
                 data_size: data_size as u64,
                 compact: None,
                 attributes: AttributeSet::default(),
-                obj_header_written_addr: None,
-                obj_header_blocks: Vec::new(),
                 filter_pipeline: None,
                 deleted: false,
-                extent_dirty: false,
-                header_dirty: false,
-                nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
@@ -17160,13 +17127,8 @@ impl Hdf5Writer {
                 data_size: 0,
                 compact: None,
                 attributes: AttributeSet::default(),
-                obj_header_written_addr: None,
-                obj_header_blocks: Vec::new(),
                 filter_pipeline: Some(pipeline),
                 deleted: false,
-                extent_dirty: false,
-                header_dirty: false,
-                nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
@@ -17855,7 +17817,7 @@ impl Hdf5Writer {
 
         ds.filter_pipeline = pipeline;
         ds.fill = Fill::User(bytes);
-        ds.header_dirty = true;
+        self.dirty_header(ds.obj_header_addr);
         Ok(())
     }
 
@@ -17887,7 +17849,7 @@ impl Hdf5Writer {
         ds_ref.refuse_fill_change(&ds)?;
         check_fill_time(&ds.datatype, time)?;
         ds.fill_time = time;
-        ds.header_dirty = true;
+        self.dirty_header(ds.obj_header_addr);
         Ok(())
     }
 
@@ -17903,7 +17865,7 @@ impl Hdf5Writer {
         let mut ds = ds_ref.lock();
         ds.dont_filter_partial_bound_chunks = true;
         ds.layout_version = ds.layout_version.max(Self::dcpl_layout_version(true));
-        ds.header_dirty = true;
+        self.dirty_header(ds.obj_header_addr);
     }
 
     /// Allocate a `chunk_bytes`-sized buffer pre-filled with dataset
@@ -18703,13 +18665,8 @@ impl Hdf5Writer {
                 data_size: 0,
                 compact: None,
                 attributes: AttributeSet::default(),
-                obj_header_written_addr: None,
-                obj_header_blocks: Vec::new(),
                 filter_pipeline: pipeline,
                 deleted: false,
-                extent_dirty: false,
-                header_dirty: false,
-                nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
@@ -18852,13 +18809,8 @@ impl Hdf5Writer {
                 data_size: 0,
                 compact: None,
                 attributes: AttributeSet::default(),
-                obj_header_written_addr: None,
-                obj_header_blocks: Vec::new(),
                 filter_pipeline: None,
                 deleted: false,
-                extent_dirty: false,
-                header_dirty: false,
-                nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
@@ -18920,13 +18872,8 @@ impl Hdf5Writer {
                 data_size: 0,
                 compact: None,
                 attributes: AttributeSet::default(),
-                obj_header_written_addr: None,
-                obj_header_blocks: Vec::new(),
                 filter_pipeline: None,
                 deleted: false,
-                extent_dirty: false,
-                header_dirty: false,
-                nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
@@ -18996,13 +18943,8 @@ impl Hdf5Writer {
                 data_size: 0,
                 compact: None,
                 attributes: AttributeSet::default(),
-                obj_header_written_addr: None,
-                obj_header_blocks: Vec::new(),
                 filter_pipeline: Some(pipeline),
                 deleted: false,
-                extent_dirty: false,
-                header_dirty: false,
-                nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
@@ -19079,13 +19021,8 @@ impl Hdf5Writer {
                 data_size: 0,
                 compact: None,
                 attributes: AttributeSet::default(),
-                obj_header_written_addr: None,
-                obj_header_blocks: Vec::new(),
                 filter_pipeline: pipeline,
                 deleted: false,
-                extent_dirty: false,
-                header_dirty: false,
-                nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
@@ -19200,13 +19137,8 @@ impl Hdf5Writer {
                 data_size: 0,
                 compact: None,
                 attributes: AttributeSet::default(),
-                obj_header_written_addr: None,
-                obj_header_blocks: Vec::new(),
                 filter_pipeline: pipeline,
                 deleted: false,
-                extent_dirty: false,
-                header_dirty: false,
-                nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
@@ -19309,39 +19241,47 @@ impl Hdf5Writer {
     /// dataset's first chunk.
     fn ea_index<'m>(&self, m: &'m mut DatasetInfo) -> IoResult<&'m mut ChunkedDatasetInfo> {
         let chunk_size_len = self.index_chunk_size_len(m);
+        let addr = m.obj_header_addr;
         m.chunked
             .as_mut()
             .ok_or_else(|| crate::io::IoError::InvalidState("not a chunked dataset".into()))?
-            .allocate(&mut m.header_dirty, |plan| {
-                self.new_ea_index(plan, chunk_size_len)
-            })
+            .allocate(
+                || self.dirty_header(addr),
+                |plan| self.new_ea_index(plan, chunk_size_len),
+            )
     }
 
     /// The fixed-array index of `m`, created in the file if this is the
     /// dataset's first chunk.
     fn fa_index<'m>(&self, m: &'m mut DatasetInfo) -> IoResult<&'m mut FixedArrayDatasetInfo> {
         let chunk_size_len = self.index_chunk_size_len(m);
+        let addr = m.obj_header_addr;
         let (dims, max_dims) = (&m.dataspace.dims, m.dataspace.max_dims.as_deref());
         m.fixed_array
             .as_mut()
             .ok_or_else(|| crate::io::IoError::InvalidState("not a fixed-array dataset".into()))?
-            .allocate(&mut m.header_dirty, |plan| {
-                let grid = crate::io::chunk_grid::index_grid(dims, max_dims, &plan.chunk_dims)?;
-                let num_chunks = crate::io::chunk_grid::chunk_count(&grid)?;
-                self.new_fa_index(plan, num_chunks, chunk_size_len)
-            })
+            .allocate(
+                || self.dirty_header(addr),
+                |plan| {
+                    let grid = crate::io::chunk_grid::index_grid(dims, max_dims, &plan.chunk_dims)?;
+                    let num_chunks = crate::io::chunk_grid::chunk_count(&grid)?;
+                    self.new_fa_index(plan, num_chunks, chunk_size_len)
+                },
+            )
     }
 
     /// The v2-B-tree index of `m`, created in the file if this is the
     /// dataset's first chunk.
     fn bt2_index<'m>(&self, m: &'m mut DatasetInfo) -> IoResult<&'m mut Bt2DatasetInfo> {
         let chunk_size_len = self.index_chunk_size_len(m);
+        let addr = m.obj_header_addr;
         m.btree_v2
             .as_mut()
             .ok_or_else(|| crate::io::IoError::InvalidState("not a B-tree v2 dataset".into()))?
-            .allocate(&mut m.header_dirty, |plan| {
-                self.new_bt2_index(plan, chunk_size_len)
-            })
+            .allocate(
+                || self.dirty_header(addr),
+                |plan| self.new_bt2_index(plan, chunk_size_len),
+            )
     }
 
     /// Create a chunked dataset with a custom filter pipeline.
@@ -19383,13 +19323,8 @@ impl Hdf5Writer {
                 data_size: 0,
                 compact: None,
                 attributes: AttributeSet::default(),
-                obj_header_written_addr: None,
-                obj_header_blocks: Vec::new(),
                 filter_pipeline: Some(pipeline),
                 deleted: false,
-                extent_dirty: false,
-                header_dirty: false,
-                nlink_written: 1,
                 creation_seq: self.take_creation_seq(),
                 track_attr_order: self.track_order.attrs,
                 fill: Fill::Default,
@@ -19730,7 +19665,9 @@ impl Hdf5Writer {
         // The layout message holds the chunk: placed anew it marks the
         // header, rewritten in place it does not (`H5D__single_idx_insert`,
         // H5Dsingle.c:288-291 at eeba6ab8).
-        m.header_dirty |= m.layout_message() != layout;
+        if m.layout_message() != layout {
+            self.dirty_header(m.obj_header_addr);
+        }
         Ok(())
     }
 
@@ -20090,7 +20027,7 @@ impl Hdf5Writer {
             return Ok(());
         }
         let old_dims = std::mem::replace(&mut m.dataspace.dims, new_dims.to_vec());
-        m.extent_dirty = true;
+        self.dirty_header(m.obj_header_addr);
         let early = m.alloc_time == Some(ALLOC_TIME_EARLY);
         drop(m);
         self.restore_flipped_edge_chunks(index, &old_dims)?;
@@ -20176,7 +20113,7 @@ impl Hdf5Writer {
         let rank = {
             let mut m = ds.lock();
             m.alloc_time = Some(ALLOC_TIME_EARLY);
-            m.header_dirty = true;
+            self.dirty_header(m.obj_header_addr);
             if let Some(target) = m.contiguous_target() {
                 self.place_contiguous(&mut m, target, false)?;
                 return Ok(());
@@ -20920,7 +20857,9 @@ impl Hdf5Writer {
             bt1.node_addrs = node_addrs;
             bt1.root_addr = root_addr;
             bt1.unflushed = false;
-            m.header_dirty |= m.layout_message() != layout;
+            if m.layout_message() != layout {
+                self.dirty_header(m.obj_header_addr);
+            }
 
             if sync {
                 self.handle.sync_data()?;
@@ -21127,7 +21066,7 @@ impl Hdf5Writer {
                     let mut m = ds.lock();
                     if m.dataspace.dims != *dims {
                         m.dataspace.dims = dims.clone();
-                        m.extent_dirty = true;
+                        self.dirty_header(m.obj_header_addr);
                     }
                 }
                 run.hold_extents();
@@ -21404,7 +21343,7 @@ impl Hdf5Writer {
             AttrScope::Dataset(i) => {
                 let ds = self.ds(i);
                 let m = ds.lock();
-                m.obj_header_written_addr
+                self.header_on_disk(m.obj_header_addr)
                     .filter(|_| matches!(m.attributes, AttributeSet::Unread(_)))
             }
             AttrScope::Kept(_) => None,
@@ -21552,7 +21491,7 @@ impl Hdf5Writer {
         };
         let messages = DatasetMessages {
             name: m.name.clone(),
-            object_header_address: m.obj_header_written_addr.unwrap_or(UNDEF_ADDR),
+            object_header_address: self.header_on_disk(m.obj_header_addr).unwrap_or(UNDEF_ADDR),
             datatype: m.datatype.clone(),
             dataspace,
             layout,
@@ -21574,12 +21513,12 @@ impl Hdf5Writer {
 
     fn written_object_paths(&self) -> HashMap<u64, String> {
         let mut paths = HashMap::new();
-        if let Some(root) = self.group_on_disk(self.scope_header_addr(LinkScope::Root)) {
+        if let Some(root) = self.header_on_disk(self.scope_header_addr(LinkScope::Root)) {
             paths.insert(root, "/".to_string());
         }
         for grp in self.group_refs() {
             let g = grp.lock();
-            if let (false, Some(addr)) = (g.deleted, self.group_on_disk(g.obj_header_addr)) {
+            if let (false, Some(addr)) = (g.deleted, self.header_on_disk(g.obj_header_addr)) {
                 paths
                     .entry(addr)
                     .or_insert_with(|| format!("/{}", g.name.trim_start_matches('/')));
@@ -21587,7 +21526,7 @@ impl Hdf5Writer {
         }
         for ds in self.dataset_refs() {
             let m = ds.lock();
-            if let (false, Some(addr)) = (m.deleted, m.obj_header_written_addr) {
+            if let (false, Some(addr)) = (m.deleted, self.header_on_disk(m.obj_header_addr)) {
                 paths.entry(addr).or_insert_with(|| format!("/{}", m.name));
             }
         }
@@ -21595,7 +21534,7 @@ impl Hdf5Writer {
             let Some(link) = t.links.iter().find(|l| self.parent_alive(l.parent)) else {
                 continue;
             };
-            if t.written.is_some() {
+            if self.header_on_disk(t.addr()).is_some() {
                 paths.entry(t.addr()).or_insert_with(|| {
                     format!("/{}", self.link_full_path(link.parent, &link.name))
                 });
@@ -21666,7 +21605,7 @@ impl Hdf5Writer {
                 PendingHeapTarget::Dataset(path) => (
                     path,
                     self.region_reference_target(path)
-                        .map(|ds| self.ds(ds).lock().obj_header_written_addr),
+                        .map(|ds| self.header_on_disk(self.ds(ds).lock().obj_header_addr)),
                 ),
                 PendingHeapTarget::Object(path) => (path, self.written_header_address(path)),
             };
@@ -21948,13 +21887,13 @@ impl Hdf5Writer {
     pub fn write_dataset_header_inplace(&mut self, index: usize) -> IoResult<()> {
         self.forget_live_view();
         // Scope the slot guard: `build_dataset_header` re-locks the same slot.
-        let placement = {
-            let ds = self.ds(index);
-            let m = ds.lock();
-            HeaderPlacement::over(&m.obj_header_blocks).ok_or_else(|| {
+        let addr = self.ds(index).lock().obj_header_addr;
+        let placement = self
+            .held_header_blocks(addr)
+            .and_then(|blocks| HeaderPlacement::over(&blocks))
+            .ok_or_else(|| {
                 crate::io::IoError::InvalidState("dataset header not yet written".into())
-            })?
-        };
+            })?;
 
         let published = self
             .swmr_published_attrs
@@ -21982,9 +21921,11 @@ impl Hdf5Writer {
             )));
         }
         self.write_header_images(&images)?;
-        // Only after the bytes are down: a failed write leaves the registry
+        // Only after the bytes are down: a failed write leaves the entry
         // describing the header the file still holds.
-        self.ds(index).lock().header_written(nlink);
+        if let Some(held) = self.on_disk.get_mut().get_mut(&addr) {
+            held.nlink = nlink;
+        }
         Ok(())
     }
 
@@ -22020,6 +21961,7 @@ impl Hdf5Writer {
         // committed type's address. Every live dataset header is written
         // here, so none is left naming a type that moved; a group naming one
         // is relinked.
+        self.check_counts_marked();
         let moved_types = self.write_committed_datatype_headers()?;
         self.relink_moved_types(&moved_types);
         let plan = self.plan_group_headers(live)?;
@@ -22035,22 +21977,11 @@ impl Hdf5Writer {
             self.swmr_published_attrs.lock().insert(scope, attributes);
         }
 
-        // 3. Write every object header.
+        // 3. Write every object header. Each is recorded in `on_disk` as it
+        // goes down, which is what `write_dataset_header_inplace` rewrites
+        // within and what the closing finalize writes over, since a reader
+        // may by then hold any of these addresses.
         self.write_object_headers(&layout)?;
-        // Where each header is published and how much room it has: what
-        // `write_dataset_header_inplace` rewrites within, and what the
-        // closing finalize writes over, since a reader may by then hold any
-        // of these addresses.
-        for &(i, placement) in &layout.datasets {
-            let ds = self.ds(i);
-            let mut m = ds.lock();
-            m.obj_header_written_addr = Some(placement.addr);
-            m.obj_header_blocks = placement.blocks();
-        }
-        let on_disk = self.on_disk.get_mut();
-        for placement in layout.groups.iter().map(|&(_, p)| p).chain(layout.root) {
-            on_disk.insert(placement.addr, OnDiskHeader::clean(placement.blocks()));
-        }
         self.relinked.get_mut().clear();
         self.reattributed.get_mut().clear();
 
@@ -22114,8 +22045,7 @@ impl Hdf5Writer {
         // reference-count message and adds a `MSG_LINK` record to a group
         // header; an in-place rewrite cannot accommodate the grown header and
         // never re-emits group/root headers. The fall-through below already
-        // handles datasets whose header was written by `finalize_for_swmr`
-        // (`obj_header_written_addr.is_some()`).
+        // handles the headers `finalize_for_swmr` put in `on_disk`.
 
         // 0. Flush changed chunk indexes. A clean one is not synced on its
         // own: the closing `sync_all` covers it.
@@ -22142,6 +22072,7 @@ impl Hdf5Writer {
         // nothing, while a dataset sharing the type and the group naming it
         // both store its address. They are written before the shared-message
         // phase opens, so a committed type reaches the file as itself.
+        self.check_counts_marked();
         let moved_types = self.write_committed_datatype_headers()?;
         self.relink_moved_types(&moved_types);
         let mut rewritten: Vec<usize> = Vec::new();
@@ -22165,10 +22096,7 @@ impl Hdf5Writer {
                 continue;
             }
             match self.kept_dataset_header(i).filter(|_| !shares_moved) {
-                Some(written) => {
-                    self.ds(i).lock().obj_header_addr = written;
-                    self.write_back_loaded_header(written)?;
-                }
+                Some(addr) => self.write_back_loaded_header(addr)?,
                 None => rewritten.push(i),
             }
         }
@@ -22313,6 +22241,61 @@ impl Hdf5Writer {
             .is_some_and(|h| h.state == HeaderState::Clean)
     }
 
+    /// Check that every change of a link count reached
+    /// [`dirty_header`](Self::dirty_header): a clean header records the count
+    /// its object has now. Debug builds only, since it counts every object.
+    fn check_counts_marked(&self) {
+        if !cfg!(debug_assertions) {
+            return;
+        }
+        let mut objects = vec![(
+            self.scope_header_addr(LinkScope::Root),
+            self.root_link_count(),
+        )];
+        for i in 0..self.dataset_count() {
+            if !self.ds(i).lock().deleted {
+                let target = HardLinkTarget::Dataset(i);
+                objects.push((
+                    self.object_header_addr(target),
+                    self.object_link_count(target),
+                ));
+            }
+        }
+        for gi in 0..self.group_count() {
+            if !self.grp(gi).lock().deleted {
+                let target = HardLinkTarget::Group(gi);
+                objects.push((
+                    self.object_header_addr(target),
+                    self.object_link_count(target),
+                ));
+            }
+        }
+        let types = self.committed_datatypes.lock().len();
+        for i in 0..types {
+            let addr = self.committed_datatypes.lock()[i].addr();
+            objects.push((addr, self.committed_datatype_refcount(i)));
+        }
+        let on_disk = self.on_disk.lock();
+        for (addr, count) in objects {
+            if let Some(held) = on_disk.get(&addr) {
+                debug_assert!(
+                    held.state == HeaderState::Dirty || held.nlink == count,
+                    "the header at {addr:#x} records {} links, its object has {count}, \
+                     and no change marked it",
+                    held.nlink
+                );
+            }
+        }
+    }
+
+    /// The blocks of the header the file holds at `addr`.
+    pub(crate) fn held_header_blocks(
+        &self,
+        addr: u64,
+    ) -> Option<crate::io::object_header_io::HeaderBlocks> {
+        self.on_disk.lock().get(&addr).map(|h| h.blocks.clone())
+    }
+
     /// A committed datatype that moved changes every link and every
     /// attribute naming it.
     fn relink_moved_types(&self, moved: &HashSet<usize>) {
@@ -22372,16 +22355,10 @@ impl Hdf5Writer {
     /// so a finalize that fails later describes none the file no longer holds.
     fn supersede_headers(&mut self, plan: &HeaderPlan) -> KeptChunks {
         let mut kept = KeptChunks::default();
-        let mut taken = std::collections::HashSet::new();
         for &i in &plan.datasets {
-            let ds = self.ds(i);
-            let mut m = ds.lock();
-            let Some(old) = m.obj_header_written_addr.take() else {
-                continue;
-            };
-            let blocks = std::mem::take(&mut m.obj_header_blocks);
-            if !blocks.is_empty() && taken.insert(old) {
-                kept.datasets.insert(i, self.keep_chunk0(blocks));
+            let addr = self.ds(i).lock().obj_header_addr;
+            if let Some(header) = self.on_disk.get_mut().remove(&addr) {
+                kept.datasets.insert(i, self.keep_chunk0(header.blocks));
             }
         }
         for &gi in &plan.groups {
@@ -22515,9 +22492,6 @@ impl Hdf5Writer {
             let format = self.dataset_header_format(i);
             let what = format!("dataset '{}'", self.ds(i).lock().name);
             self.write_header_in(&header, rc, format, &placement, &what)?;
-            // Only after the bytes are down: a failed write leaves the registry
-            // describing the header the file still holds.
-            self.ds(i).lock().header_written(rc);
         }
         for &(gi, placement) in &layout.groups {
             let rc = self.object_link_count(HardLinkTarget::Group(gi));
@@ -22561,7 +22535,13 @@ impl Hdf5Writer {
         for ((_, image), size) in images.iter().zip(reserved) {
             check_header_size(image, size, || what.to_string())?;
         }
-        self.write_header_images(&images)
+        self.write_header_images(&images)?;
+        // Only after the bytes are down: a failed write leaves no entry
+        // claiming a header the file does not hold.
+        self.on_disk
+            .get_mut()
+            .insert(placement.addr, OnDiskHeader::clean(placement.blocks(), rc));
+        Ok(())
     }
 
     /// Write the chunk images [`encode_header_in`](Self::encode_header_in)
@@ -22802,13 +22782,13 @@ impl Hdf5Writer {
 
     /// Write the object header of every committed datatype whose count
     /// changed, over the chunk 0 it already has, and return the ones that
-    /// had to move.
+    /// had to move; one nothing reaches any more is released.
     ///
     /// Runs before the dataset and group headers because both name these
     /// addresses — a sharing dataset in its datatype message, the parent
     /// group in the link — so a kept dataset header naming a moved type is
-    /// rewritten. A header whose count is what the file holds keeps its
-    /// bytes: `H5O__link_oh` changes nothing else.
+    /// rewritten. A header no count change marked keeps its bytes:
+    /// `H5O__link_oh` changes nothing else.
     fn write_committed_datatype_headers(&mut self) -> IoResult<HashSet<usize>> {
         let mut moved = HashSet::new();
         // The count is bound first: a lock guard in the `for` iterator
@@ -22817,34 +22797,30 @@ impl Hdf5Writer {
         let count = self.committed_datatypes.lock().len();
         for i in 0..count {
             let rc = self.committed_datatype_refcount(i);
-            let written = self.committed_datatypes.lock()[i].written.take();
-            if written.as_ref().is_some_and(|w| w.nlink == rc) {
-                self.committed_datatypes.lock()[i].written = written;
-                let addr = self.committed_datatypes.lock()[i].addr();
+            let addr = self.committed_datatypes.lock()[i].addr();
+            if rc != 0 && self.header_clean(addr) {
                 self.write_back_loaded_header(addr)?;
                 continue;
             }
+            let held = self.on_disk.get_mut().remove(&addr);
             if rc == 0 {
                 // Its name's group was deleted and nothing shares it, so
                 // nothing in the file reaches the header.
-                if let (Some(w), false) = (written, self.swmr_active) {
-                    for (addr, len) in w.blocks {
+                if let (Some(held), false) = (held, self.swmr_active) {
+                    for (addr, len) in held.blocks {
                         self.allocator.free(addr, len, FreeSpaceClass::Metadata);
                     }
                 }
                 continue;
             }
-            let kept = written.map(|w| self.keep_chunk0(w.blocks));
+            let kept = held.map(|h| self.keep_chunk0(h.blocks));
             let (header, format) = self.committed_datatype_header(i, rc);
             let placement = self.place_header(&header, format, kept)?;
             self.write_header_in(&header, rc, format, &placement, "a committed datatype")?;
             if kept.is_some_and(|(addr, _)| addr != placement.addr) {
                 moved.insert(i);
             }
-            self.committed_datatypes.lock()[i].written = Some(WrittenHeader {
-                blocks: placement.blocks(),
-                nlink: rc,
-            });
+            self.committed_datatypes.lock()[i].header_addr = placement.addr;
         }
         Ok(moved)
     }
@@ -26225,7 +26201,9 @@ mod tests {
 
         let mut writer = Hdf5Writer::open_append(&path).unwrap();
         let idx = 0;
-        let published = writer.ds(idx).lock().obj_header_written_addr.unwrap();
+        let published = writer
+            .header_on_disk(writer.ds(idx).lock().obj_header_addr)
+            .unwrap();
         for i in 0..4 {
             writer
                 .add_dataset_attribute(
@@ -26240,18 +26218,22 @@ mod tests {
                 .unwrap();
         }
         writer.finalize_for_swmr().unwrap();
-        let blocks = writer.ds(idx).lock().obj_header_blocks.clone();
+        let addr = writer.ds(idx).lock().obj_header_addr;
+        let blocks = writer.held_header_blocks(addr).unwrap();
         assert_eq!(blocks.len(), 2, "chunk 0 and a continuation: {blocks:?}");
         assert_eq!(blocks[0].0, published, "chunk 0 stayed where it was");
 
         writer.write_dataset_header_inplace(idx).unwrap();
-        assert_eq!(writer.ds(idx).lock().obj_header_blocks, blocks);
+        assert_eq!(writer.held_header_blocks(addr).as_ref(), Some(&blocks));
         writer.close().unwrap();
 
         // The closing finalize wrote over the same chunk 0, and the chained
         // header reads back whole.
         let writer = Hdf5Writer::open_append(&path).unwrap();
-        assert_eq!(writer.ds(0).lock().obj_header_written_addr, Some(published));
+        assert_eq!(
+            writer.header_on_disk(writer.ds(0).lock().obj_header_addr),
+            Some(published)
+        );
         assert_eq!(writer.ds(0).lock().attributes.modelled().len(), 4);
         std::fs::remove_file(&path).ok();
     }
@@ -26291,15 +26273,25 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
-    /// After every writer of a dataset object header, `nlink_written` is the
-    /// count that writer encoded.
+    /// The count the `on_disk` entry of dataset `idx` records.
+    fn held_nlink(writer: &Hdf5Writer, idx: usize) -> u32 {
+        let addr = writer.ds(idx).lock().obj_header_addr;
+        writer
+            .on_disk
+            .lock()
+            .get(&addr)
+            .expect("a header on disk")
+            .nlink
+    }
+
+    /// After every write of a dataset object header, its `on_disk` entry
+    /// holds the count that write encoded.
     ///
-    /// `header_stale_with` is the one authority for "does the on-disk header
-    /// still describe this dataset?", and it reads `nlink_written`; the three
+    /// The next reopen sets the links it finds against it, so the three
     /// writers — `finalize`, `finalize_for_swmr` and
-    /// `write_dataset_header_inplace` — therefore all record through
-    /// `DatasetInfo::header_written`. This walks the SWMR sequence, where the
-    /// in-place writer is the one that could drift, and pins why it does not:
+    /// `write_dataset_header_inplace` — all record it. This walks the SWMR
+    /// sequence, where the in-place writer is the one that could drift, and
+    /// pins why it does not:
     /// a name added after the publish grows the header past the block it was
     /// published into, so the rewrite is refused rather than half-applied and
     /// the count on disk stays the one the registry names.
@@ -26313,12 +26305,12 @@ mod tests {
         let mut writer = writer;
         writer.finalize_for_swmr().unwrap();
         assert_eq!(
-            writer.ds(idx).lock().nlink_written,
+            held_nlink(&writer, idx),
             1,
             "the SWMR publish put one name in the header"
         );
         writer.write_dataset_header_inplace(idx).unwrap();
-        assert_eq!(writer.ds(idx).lock().nlink_written, 1);
+        assert_eq!(held_nlink(&writer, idx), 1);
 
         // A second name after the publish: the reference-count message it
         // adds does not fit the published block.
@@ -26333,7 +26325,7 @@ mod tests {
             "a header that outgrew its block must be refused: {grew}"
         );
         assert_eq!(
-            writer.ds(idx).lock().nlink_written,
+            held_nlink(&writer, idx),
             1,
             "a refused rewrite leaves the registry describing the header the file holds"
         );
@@ -26343,7 +26335,7 @@ mod tests {
         writer.close().unwrap();
         let writer = Hdf5Writer::open_append(&path).unwrap();
         assert_eq!(
-            writer.ds(0).lock().nlink_written,
+            held_nlink(&writer, 0),
             2,
             "finalize wrote two names and the reopen reads two"
         );
@@ -26368,7 +26360,7 @@ mod tests {
         assert_eq!(writer.object_link_count(d), 2);
         writer.close().unwrap();
         let writer = Hdf5Writer::open_append(&path).unwrap();
-        assert_eq!(writer.ds(0).lock().nlink_written, 2);
+        assert_eq!(held_nlink(&writer, 0), 2);
         writer.close().unwrap();
         std::fs::remove_file(&path).ok();
     }

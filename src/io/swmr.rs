@@ -881,7 +881,7 @@ impl SwmrWriter {
                 let rewrite = {
                     let ds = self.writer.ds(i);
                     let m = ds.lock();
-                    !m.deleted && m.obj_header_written_addr.is_some()
+                    !m.deleted && self.writer.header_on_disk(m.obj_header_addr).is_some()
                 };
                 if rewrite {
                     self.writer.write_dataset_header_inplace(i)?;
@@ -1349,9 +1349,12 @@ mod swmr_hardlink_tests {
         // Stand in for the block having been reused: the header address holds
         // bytes that are no longer this dataset's header.
         let (addr, size) = {
-            let ds = w.writer_mut().ds(gone);
-            let m = ds.lock();
-            let &(addr, size) = m.obj_header_blocks.first().expect("header written");
+            let header = w.writer_mut().ds(gone).lock().obj_header_addr;
+            let blocks = w.writer_mut().held_header_blocks(header);
+            let &(addr, size) = blocks
+                .as_ref()
+                .and_then(|b| b.first())
+                .expect("header written");
             (addr, size as usize)
         };
         let sentinel = vec![0xABu8; size];
