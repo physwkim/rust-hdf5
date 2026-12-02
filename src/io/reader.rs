@@ -6814,18 +6814,20 @@ impl Hdf5Reader {
     pub fn group_attr_names(&self, group_path: &str) -> IoResult<Vec<String>> {
         if self.external_edge(group_path)?.is_some() {
             let (owner, local, _) = self.external_owner(group_path, MAX_EXTERNAL_HOPS)?;
-            // The empty remainder is the target file's root group, whose
-            // attributes are not in the per-group map.
-            if local.is_empty() {
-                return owner.root_attr_names();
-            }
             return owner.group_attr_names_local(&local);
         }
         self.group_attr_names_local(group_path)
     }
 
+    /// The root group's attributes are not in the per-group map, and a path
+    /// reaches them however it walks there, through a hard link to the root
+    /// included.
     fn group_attr_names_local(&self, group_path: &str) -> IoResult<Vec<String>> {
-        let Some(attrs) = self.group_attributes.get(&self.canonical_path(group_path)) else {
+        let path = self.canonical_path(group_path);
+        if path.is_empty() {
+            return self.root_attr_names();
+        }
+        let Some(attrs) = self.group_attributes.get(&path) else {
             return Ok(Vec::new());
         };
         self.attr_names_in(attrs, group_path)
@@ -6881,22 +6883,22 @@ impl Hdf5Reader {
             .map_or(LinkStorage::Compact, |(storage, _)| *storage)
     }
 
-    /// Return a non-root group's attribute by name.
+    /// Return a group's attribute by name; a path that reaches the root
+    /// group gives the root's.
     pub fn group_attr(&self, group_path: &str, name: &str) -> IoResult<FileAttr<'_>> {
         if self.external_edge(group_path)?.is_some() {
             let (owner, local, _) = self.external_owner(group_path, MAX_EXTERNAL_HOPS)?;
-            let message = if local.is_empty() {
-                owner.resolve_attr(&owner.root_attributes, "/", name)?
-            } else {
-                owner.group_attr_local(&local, name)?
-            };
-            return Ok(self.attr_in_file(owner, message));
+            return Ok(self.attr_in_file(owner, owner.group_attr_local(&local, name)?));
         }
         Ok(self.attr_in_file(self, self.group_attr_local(group_path, name)?))
     }
 
     fn group_attr_local(&self, group_path: &str, name: &str) -> IoResult<&AttributeMessage> {
-        match self.group_attributes.get(&self.canonical_path(group_path)) {
+        let path = self.canonical_path(group_path);
+        if path.is_empty() {
+            return self.resolve_attr(&self.root_attributes, "/", name);
+        }
+        match self.group_attributes.get(&path) {
             Some(attrs) => self.resolve_attr(attrs, group_path, name),
             // No entry at all: the walk found nothing to record on this group.
             None => Err(crate::io::IoError::NotFound(format!("{group_path}:{name}"))),

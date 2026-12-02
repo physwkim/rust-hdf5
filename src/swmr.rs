@@ -1217,43 +1217,27 @@ impl SwmrFileReader {
         Ok(self.reader.dataset_attr(dataset, attr)?.string_value()?)
     }
 
-    /// Names of the attributes on a group, or on the root group when
-    /// `group_path` walks to it (`"/"`, `"."`). A leading `/` is tolerated.
+    /// Names of the attributes on a group, the root group's when
+    /// `group_path` reaches it. A leading `/` is tolerated.
     pub fn group_attr_names(&mut self, group_path: &str) -> Result<Vec<String>> {
         crate::path::require_name(group_path)?;
-        let group_path = crate::path::canonical(group_path);
-        Ok(if group_path.is_empty() {
-            self.reader.root_attr_names()?
-        } else {
-            self.reader.group_attr_names(&group_path)?
-        })
+        Ok(self.reader.group_attr_names(group_path)?)
     }
 
-    /// Read a group's attribute as a string (the NeXus `NX_class` etc.), or
-    /// a root attribute when `group_path` walks to the root group (`"/"`,
-    /// `"."`). A leading `/` is tolerated.
+    /// Read a group's attribute as a string (the NeXus `NX_class` etc.),
+    /// the root group's when `group_path` reaches it. A leading `/` is
+    /// tolerated.
     pub fn group_attr_string(&mut self, group_path: &str, attr: &str) -> Result<String> {
         crate::path::require_name(group_path)?;
-        let group_path = crate::path::canonical(group_path);
-        let a = if group_path.is_empty() {
-            self.reader.root_attr(attr)
-        } else {
-            self.reader.group_attr(&group_path, attr)
-        }?;
-        Ok(a.string_value()?)
+        Ok(self.reader.group_attr(group_path, attr)?.string_value()?)
     }
 }
 
-/// The writer-side attribute list a group path names: a path that walks to
-/// the root group (`"/"`, `"."`) the file-level list, anything else the
-/// group's own.
+/// The writer-side attribute list a group path names; the writer resolves
+/// it to the group it reaches, the root group's file-level list included.
 fn group_attr_target(group_path: &str) -> crate::io::IoResult<crate::io::writer::AttrTarget<'_>> {
     crate::path::require_name(group_path)?;
-    Ok(if crate::path::components(group_path).next().is_none() {
-        crate::io::writer::AttrTarget::Root
-    } else {
-        crate::io::writer::AttrTarget::Group(group_path)
-    })
+    Ok(crate::io::writer::AttrTarget::Group(group_path))
 }
 
 /// The width gate for the typed reads: without it, reinterpreting the raw

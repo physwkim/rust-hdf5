@@ -12413,7 +12413,10 @@ impl Hdf5Writer {
                 if self.kept_link(&path).is_some() {
                     return self.adopt_kept(&path);
                 }
-                self.group_index(&path).map(AttrScope::Group)
+                Ok(match self.group_scope(&path)? {
+                    LinkScope::Root => AttrScope::Root,
+                    LinkScope::Group(gi) => AttrScope::Group(gi),
+                })
             }
             AttrTarget::Kept(path) => self.adopt_kept(&self.resolve_path(path)?),
             AttrTarget::Datatype(path) => {
@@ -12439,9 +12442,16 @@ impl Hdf5Writer {
         }
     }
 
-    fn group_index(&self, path: &str) -> IoResult<usize> {
+    /// The group `path` reaches, the root group included: `H5G_loc_find`
+    /// resolves a name to the object, so a path through a hard link to the
+    /// root names the root.
+    fn group_scope(&self, path: &str) -> IoResult<LinkScope> {
         let path = self.resolve_path(path)?;
+        if path.is_empty() {
+            return Ok(LinkScope::Root);
+        }
         self.live_group_named(&path)
+            .map(LinkScope::Group)
             .ok_or_else(|| self.absent(&path, || format!("group '/{path}' not found")))
     }
 
@@ -23116,23 +23126,24 @@ impl Hdf5Writer {
     fn place_live_object(&self, reader: &mut Hdf5Reader, object: LiveObject<'_>) -> IoResult<()> {
         match object {
             LiveObject::File => {}
-            LiveObject::Group("/") => {
-                let attributes = self.live_group_attributes(reader, LinkScope::Root)?;
-                reader.place_root(
-                    attributes,
-                    self.live_link_storage(LinkScope::Root, self.root_track_order.links),
-                );
-            }
-            LiveObject::Group(path) => {
-                let gi = self.group_index(path)?;
-                let links = self.grp(gi).lock().track_order.links;
-                let attributes = self.live_group_attributes(reader, LinkScope::Group(gi))?;
-                reader.place_group(
-                    path.trim_start_matches('/').to_string(),
-                    attributes,
-                    self.live_link_storage(LinkScope::Group(gi), links),
-                );
-            }
+            LiveObject::Group(path) => match self.group_scope(path)? {
+                LinkScope::Root => {
+                    let attributes = self.live_group_attributes(reader, LinkScope::Root)?;
+                    reader.place_root(
+                        attributes,
+                        self.live_link_storage(LinkScope::Root, self.root_track_order.links),
+                    );
+                }
+                LinkScope::Group(gi) => {
+                    let links = self.grp(gi).lock().track_order.links;
+                    let attributes = self.live_group_attributes(reader, LinkScope::Group(gi))?;
+                    reader.place_group(
+                        path.trim_start_matches('/').to_string(),
+                        attributes,
+                        self.live_link_storage(LinkScope::Group(gi), links),
+                    );
+                }
+            },
             LiveObject::NamedDatatype(path) => {
                 let key = path.trim_start_matches('/');
                 let (handle, meta) = reader.live_parts();

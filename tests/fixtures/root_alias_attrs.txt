@@ -1,0 +1,4 @@
+read rootalias 1 r
+read g/up 1 r
+read /g/up/ 1 r
+root k0 k1 k2 r
