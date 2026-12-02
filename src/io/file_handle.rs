@@ -425,6 +425,19 @@ impl Allocation {
     }
 }
 
+/// The buffer length a read of `len` bytes takes, refused when `len` does
+/// not fit in `usize`, as libhdf5 refuses a chunk size that does not fit in
+/// `size_t` (H5Dchunk.c:559-560, :4639-4640 at eeba6ab8) rather than read a
+/// cut-down length.
+fn buffer_len(len: u64) -> std::io::Result<usize> {
+    usize::try_from(len).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("read length {len} does not fit in size_t"),
+        )
+    })
+}
+
 /// Refuse a read of `len` bytes at absolute offset `at` that ends past `eoa`,
 /// in `H5FD_read`'s words (H5FDint.c:257-260). A read of nothing is refused
 /// nowhere, as `H5FD_read` returns before the check for one (:235-236).
@@ -1056,15 +1069,16 @@ impl FileHandle {
     }
 
     /// Read exactly `len` bytes starting at the given byte offset.
-    pub fn read_at(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
+    pub fn read_at(&self, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
+        let buf_len = buffer_len(len)?;
         self.flush()?;
         let start = self.abs(offset)?;
         match self.alloc {
-            Allocation::Reads(eoa) => within_eoa(start, len as u64, eoa)?,
+            Allocation::Reads(eoa) => within_eoa(start, len, eoa)?,
             Allocation::Loads(_) => {}
             Allocation::Unbound => {
                 let file_len = self.source.len(&self.file)?;
-                if start.checked_add(len as u64).is_none_or(|e| e > file_len) {
+                if start.checked_add(len).is_none_or(|e| e > file_len) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
                         format!("read past end: offset={offset} len={len} file_size={file_len}"),
@@ -1073,7 +1087,7 @@ impl FileHandle {
             }
         }
         self.source
-            .read_vec(&self.file, start, len, self.alloc.zero_fills())
+            .read_vec(&self.file, start, buf_len, self.alloc.zero_fills())
     }
 
     /// Read exactly `buf.len()` bytes at `offset` directly into `buf`.
@@ -1115,24 +1129,22 @@ impl FileHandle {
     /// [`read_at`] does.
     ///
     /// [`read_at`]: Self::read_at
-    pub fn read_at_most(&self, offset: u64, max_len: usize) -> std::io::Result<Vec<u8>> {
+    pub fn read_at_most(&self, offset: u64, max_len: u64) -> std::io::Result<Vec<u8>> {
         self.flush()?;
         let start = self.abs(offset)?;
         let end = match self.alloc {
             Allocation::Reads(eoa) => {
                 if start >= eoa {
-                    within_eoa(start, max_len as u64, eoa)?;
+                    within_eoa(start, max_len, eoa)?;
                 }
                 Some(eoa)
             }
             Allocation::Loads(_) => None,
             Allocation::Unbound => Some(self.source.len(&self.file)?),
         };
-        let max_len = end.map_or(max_len, |end| {
-            (max_len as u64).min(end.saturating_sub(start)) as usize
-        });
+        let len = end.map_or(max_len, |end| max_len.min(end.saturating_sub(start)));
         self.source
-            .read_vec_upto(&self.file, start, max_len, self.alloc.zero_fills())
+            .read_vec_upto(&self.file, start, buffer_len(len)?, self.alloc.zero_fills())
     }
 
     /// Load the metadata object at `offset` as libhdf5 loads one it cannot
@@ -1184,7 +1196,7 @@ impl FileHandle {
                     ));
                 }
             }
-            let rest = self.read_at(offset + image.len() as u64, actual - image.len())?;
+            let rest = self.read_at(offset + image.len() as u64, (actual - image.len()) as u64)?;
             image.extend_from_slice(&rest);
         }
         Ok(image)
@@ -1838,7 +1850,7 @@ mod read_source_tests {
 
         let handle = FileHandle::open_read(&path).unwrap();
         for (offset, len) in [(1000u64, 1usize), (999, 2), (0, 1001)] {
-            let err = handle.read_at(offset, len).unwrap_err();
+            let err = handle.read_at(offset, len as u64).unwrap_err();
             assert_eq!(
                 err.kind(),
                 std::io::ErrorKind::UnexpectedEof,
@@ -1987,9 +1999,9 @@ mod read_source_tests {
             (0, 70_000),
         ] {
             let want = &bytes[offset as usize..offset as usize + len];
-            assert_eq!(handle.read_at(offset, len).unwrap(), want, "read_at");
+            assert_eq!(handle.read_at(offset, len as u64).unwrap(), want, "read_at");
             assert_eq!(
-                handle.read_at_most(offset, len + 100).unwrap(),
+                handle.read_at_most(offset, len as u64 + 100).unwrap(),
                 &bytes[offset as usize..(offset as usize + len + 100).min(bytes.len())],
                 "read_at_most"
             );

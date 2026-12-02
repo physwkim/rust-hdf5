@@ -1340,7 +1340,7 @@ mod swmr_hardlink_tests {
 
         w.flush().unwrap();
 
-        let after = w.writer_mut().handle().read_at(addr, size).unwrap();
+        let after = w.writer_mut().handle().read_at(addr, size as u64).unwrap();
         assert_eq!(
             after, sentinel,
             "flush rewrote the object header of a deleted dataset at {addr:#x}"

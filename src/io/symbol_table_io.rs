@@ -130,7 +130,7 @@ pub(crate) fn load_local_heap(
     let header = LocalHeapHeader::decode(&image, sa, ss)?;
     let data = match joined(&header) {
         Some(end) => image[prefix..end].to_vec(),
-        None => handle.read_at(header.data_addr, header.data_size as usize)?,
+        None => handle.read_at(header.data_addr, header.data_size)?,
     };
     check_free_list(header.free_list_offset, &data, ss)?;
     Ok((header, data))
@@ -175,7 +175,7 @@ pub(crate) fn read_stab(
 
     for snod_addr in snod_addrs {
         out.extents.blocks.push((snod_addr, snod_size as u64));
-        let buf = handle.read_at(snod_addr, snod_size)?;
+        let buf = handle.read_at(snod_addr, snod_size as u64)?;
         let snod = SymbolTableNode::decode(&buf, sa, ss, meta.btree.sym_leaf_max_entries())?;
         for entry in &snod.entries {
             let name = local_heap_get_string(&heap_data, entry.name_offset)?;
@@ -223,7 +223,7 @@ fn collect_snods(
     let sa = meta.ctx.sizeof_addr as usize;
     let ss = meta.ctx.sizeof_size as usize;
     let node_size = meta.btree.snode_btree_node_size(sa, ss);
-    let buf = handle.read_at(tree_addr, node_size)?;
+    let buf = handle.read_at(tree_addr, node_size as u64)?;
     let node = BTreeV1Node::decode(&buf, sa, ss, meta.btree.snode_max_entries())?;
     check_child_level(node.level, expected)?;
     walked.enter(tree_addr, "symbol table B-tree node")?;
@@ -499,7 +499,7 @@ mod tests {
 
         let node_size = meta.btree.snode_btree_node_size(8, 8);
         let tree = BTreeV1Node::decode(
-            &s.handle.read_at(stab.btree_addr, node_size).unwrap(),
+            &s.handle.read_at(stab.btree_addr, node_size as u64).unwrap(),
             8,
             8,
             meta.btree.snode_max_entries(),
@@ -513,7 +513,9 @@ mod tests {
 
         let snod_size = meta.btree.symbol_table_node_size(8, 8);
         let snod = SymbolTableNode::decode(
-            &s.handle.read_at(tree.children[0], snod_size).unwrap(),
+            &s.handle
+                .read_at(tree.children[0], snod_size as u64)
+                .unwrap(),
             8,
             8,
             meta.btree.sym_leaf_max_entries(),
@@ -538,7 +540,7 @@ mod tests {
             LocalHeapHeader::decode(&s.handle.read_at(stab.heap_addr, 32).unwrap(), 8, 8).unwrap();
         let heap = s
             .handle
-            .read_at(heap_hdr.data_addr, heap_hdr.data_size as usize)
+            .read_at(heap_hdr.data_addr, heap_hdr.data_size)
             .unwrap();
         assert_eq!(local_heap_get_string(&heap, 0).unwrap(), "");
         assert_eq!(local_heap_get_string(&heap, 8).unwrap(), "alpha");
@@ -571,7 +573,7 @@ mod tests {
             LocalHeapHeader::decode(&s.handle.read_at(stab.heap_addr, 32).unwrap(), 8, 8).unwrap();
         let heap = s
             .handle
-            .read_at(heap_hdr.data_addr, heap_hdr.data_size as usize)
+            .read_at(heap_hdr.data_addr, heap_hdr.data_size)
             .unwrap();
         assert_eq!(local_heap_get_string(&heap, 8).unwrap(), "zulu");
         assert_eq!(local_heap_get_string(&heap, 16).unwrap(), "alpha");
@@ -597,7 +599,7 @@ mod tests {
 
         let node_size = meta.btree.snode_btree_node_size(8, 8);
         let root = BTreeV1Node::decode(
-            &s.handle.read_at(stab.btree_addr, node_size).unwrap(),
+            &s.handle.read_at(stab.btree_addr, node_size as u64).unwrap(),
             8,
             8,
             meta.btree.snode_max_entries(),
@@ -633,7 +635,7 @@ mod tests {
         let node_size = meta.btree.snode_btree_node_size(8, 8);
         let decode = |addr: u64| {
             BTreeV1Node::decode(
-                &s.handle.read_at(addr, node_size).unwrap(),
+                &s.handle.read_at(addr, node_size as u64).unwrap(),
                 8,
                 8,
                 meta.btree.snode_max_entries(),
@@ -686,14 +688,16 @@ mod tests {
         let snod_size = meta.btree.symbol_table_node_size(8, 8);
         let node_size = meta.btree.snode_btree_node_size(8, 8);
         let tree = BTreeV1Node::decode(
-            &s.handle.read_at(stab.btree_addr, node_size).unwrap(),
+            &s.handle.read_at(stab.btree_addr, node_size as u64).unwrap(),
             8,
             8,
             meta.btree.snode_max_entries(),
         )
         .unwrap();
         let snod = SymbolTableNode::decode(
-            &s.handle.read_at(tree.children[0], snod_size).unwrap(),
+            &s.handle
+                .read_at(tree.children[0], snod_size as u64)
+                .unwrap(),
             8,
             8,
             meta.btree.sym_leaf_max_entries(),
@@ -744,7 +748,7 @@ mod tests {
         let stab = write_stab(&s.handle, &s.allocator, &meta, &[]).unwrap();
         let node_size = meta.btree.snode_btree_node_size(8, 8);
         let root = BTreeV1Node::decode(
-            &s.handle.read_at(stab.btree_addr, node_size).unwrap(),
+            &s.handle.read_at(stab.btree_addr, node_size as u64).unwrap(),
             8,
             8,
             meta.btree.snode_max_entries(),

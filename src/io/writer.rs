@@ -189,7 +189,7 @@ impl<'a> Bt2Walk<'a> {
         use crate::format::chunk_index::btree_v2::{Bt2InternalNode, Bt2LeafNode, Bt2NodeBlock};
 
         self.walked.enter(addr, "v2 B-tree node")?;
-        let buf = self.handle.read_at(addr, self.node_size as usize)?;
+        let buf = self.handle.read_at(addr, u64::from(self.node_size))?;
         if depth == 0 {
             let leaf = Bt2LeafNode::decode(&buf, nrec, self.record_size)?;
             self.records.extend_from_slice(&leaf.record_data);
@@ -291,7 +291,7 @@ impl<'a> BtreeV1Walk<'a> {
         let rank = self.chunk_dims.len();
         let sa = self.ctx.sizeof_addr as usize;
         let node_size = self.config.chunk_btree_node_size(sa, rank);
-        let buf = self.handle.read_at(addr, node_size)?;
+        let buf = self.handle.read_at(addr, node_size as u64)?;
         let node = ChunkBTreeV1Node::decode(&buf, sa, rank, self.config.chunk_max_entries())?;
         check_child_level(node.level, expected)?;
         self.walked.enter(addr, "chunk B-tree node")?;
@@ -3857,8 +3857,10 @@ fn rebuild_dataset(
                     // (write_chunk consults whichever applies).
                     let (ea_header, chunk_size_len, ea_iblk, filt_iblk) =
                         handle.load_metadata(|| {
-                            let hdr_buf = handle
-                                .read_at(*index_address, ExtensibleArrayHeader::disk_size(ctx))?;
+                            let hdr_buf = handle.read_at(
+                                *index_address,
+                                ExtensibleArrayHeader::disk_size(ctx) as u64,
+                            )?;
                             let ea_header = ExtensibleArrayHeader::decode(&hdr_buf, ctx)?;
                             let geo = ea_header.geometry()?;
                             let (idx_blk_elmts, ndblk_addrs, nsblk_addrs) =
@@ -3890,7 +3892,7 @@ fn rebuild_dataset(
                                     ) as usize;
                                     let iblk_buf = handle.read_at(
                                         ea_iblk_addr,
-                                        geo.index_block_size(ctx.sizeof_addr as usize, raw),
+                                        geo.index_block_size(ctx.sizeof_addr as usize, raw) as u64,
                                     )?;
                                     FilteredIndexBlock::decode(
                                         &iblk_buf,
@@ -3912,8 +3914,10 @@ fn rebuild_dataset(
                             } else {
                                 let eib = if ea_iblk_addr != UNDEF_ADDR {
                                     let sa = ctx.sizeof_addr as usize;
-                                    let iblk_buf = handle
-                                        .read_at(ea_iblk_addr, geo.index_block_size(sa, sa))?;
+                                    let iblk_buf = handle.read_at(
+                                        ea_iblk_addr,
+                                        geo.index_block_size(sa, sa) as u64,
+                                    )?;
                                     ExtensibleArrayIndexBlock::decode(
                                         &iblk_buf,
                                         ctx,
@@ -3965,7 +3969,7 @@ fn rebuild_dataset(
                 // pages the bitmap marks initialized are decoded.
                 let loaded = handle.load_metadata(|| {
                     let hdr_buf =
-                        handle.read_at(*index_address, FixedArrayHeader::disk_size(ctx))?;
+                        handle.read_at(*index_address, FixedArrayHeader::disk_size(ctx) as u64)?;
                     let fa_header = FixedArrayHeader::decode(&hdr_buf, ctx)?;
                     let is_filtered = fa_header.client_id == FA_CLIENT_FILT_CHUNK;
                     let chunk_size_len = if is_filtered {
@@ -3981,7 +3985,7 @@ fn rebuild_dataset(
                         return Ok(None);
                     }
                     fa_header.check_fits(ctx, file_size)?;
-                    let dblk_size = fixed_array_dblk_disk_size(ctx, &fa_header)? as usize;
+                    let dblk_size = fixed_array_dblk_disk_size(ctx, &fa_header)?;
                     let dblk_buf = handle.read_at(fa_header.data_blk_addr, dblk_size)?;
                     let fa_dblk =
                         decode_fixed_array_dblk(ctx, &fa_header, &dblk_buf, chunk_size_len)?;
@@ -4021,7 +4025,8 @@ fn rebuild_dataset(
                 // The header and the walk are one load: every node is
                 // placed by the header the walk started from.
                 let loaded = handle.load_metadata(|| {
-                    let hdr_buf = handle.read_at(*index_address, Bt2Header::disk_size(ctx))?;
+                    let hdr_buf =
+                        handle.read_at(*index_address, Bt2Header::disk_size(ctx) as u64)?;
                     let bt2_hdr = Bt2Header::decode(&hdr_buf, ctx)?;
                     let is_filt = match bt2_hdr.record_type {
                         BT2_TYPE_CHUNK_UNFILT => Some(false),
@@ -12969,7 +12974,7 @@ impl Hdf5Writer {
     ) -> IoResult<()> {
         match m.contiguous_target() {
             Some(ContiguousTarget::Local(addr)) => {
-                let got = self.handle.read_at_most(addr + off, out.len())?;
+                let got = self.handle.read_at_most(addr + off, out.len() as u64)?;
                 out[..got.len()].copy_from_slice(&got);
                 out[got.len()..].fill(0);
             }
@@ -13395,7 +13400,7 @@ impl Hdf5Writer {
         let len = k.geo.sblk_size(u, self.ctx.sizeof_addr, k.max_nelmts_bits);
         self.handle.load_metadata(|| {
             Ok(ExtensibleArraySuperBlock::decode(
-                &self.handle.read_at(addr, len)?,
+                &self.handle.read_at(addr, len as u64)?,
                 &self.ctx,
                 k.max_nelmts_bits,
                 k.geo.sblk[u].ndblks as usize,
@@ -13422,7 +13427,7 @@ impl Hdf5Writer {
             }
         }
         self.handle.load_metadata(|| {
-            self.decode_ea_entries(k, &self.handle.read_at(addr, len)?, block, nelmts)
+            self.decode_ea_entries(k, &self.handle.read_at(addr, len as u64)?, block, nelmts)
         })
     }
 
@@ -13639,7 +13644,7 @@ impl Hdf5Writer {
         if !held {
             self.flush_ea_block(c)?;
             let bytes = self.handle.load_metadata(|| {
-                let bytes = self.handle.read_at(addr, len)?;
+                let bytes = self.handle.read_at(addr, len as u64)?;
                 self.decode_ea_entries(k, &bytes, block, nelmts)?;
                 Ok::<_, crate::io::IoError>(bytes)
             })?;
@@ -14826,7 +14831,7 @@ impl Hdf5Writer {
                     break;
                 };
                 let (addr, size) = (cwfs[pos].addr, cwfs[pos].size);
-                let image = self.handle.read_at(addr, size)?;
+                let image = self.handle.read_at(addr, size as u64)?;
                 let (mut gcol, _) = GlobalHeapCollection::decode(&image[..size], &self.ctx)?;
                 // The disk is the truth for free space; the entry is a hint.
                 let Some(mut free) = gcol.free_space_at(&self.ctx, size) else {
@@ -14936,7 +14941,7 @@ impl Hdf5Writer {
         let mut pos = 0;
         while pos < cwfs.len() {
             let (addr, size) = (cwfs[pos].addr, cwfs[pos].size);
-            let image = self.handle.read_at(addr, size)?;
+            let image = self.handle.read_at(addr, size as u64)?;
             let (gcol, _) = GlobalHeapCollection::decode(&image[..size], &self.ctx)?;
             // The disk is the truth for free space; the entry is a hint.
             let Some(free) = gcol.free_space_at(&self.ctx, size) else {
@@ -16208,7 +16213,7 @@ impl Hdf5Writer {
         image_bytes: u64,
     ) -> IoResult<Vec<u8>> {
         let len = block.read_len(pipeline.is_some(), image_bytes)?;
-        let raw = self.handle.read_at(block.addr, len)?;
+        let raw = self.handle.read_at(block.addr, len as u64)?;
         match pipeline {
             Some(pl) => {
                 let image = usize::try_from(image_bytes).map_err(|_| {
@@ -22724,7 +22729,7 @@ mod tests {
             .unwrap();
         // The block at `addr` whose checksum checks, if the file has it.
         let on_file = |addr: u64, len: usize| {
-            let buf = writer.handle.read_at_most(addr, len).unwrap();
+            let buf = writer.handle.read_at_most(addr, len as u64).unwrap();
             let ck = len - 4;
             (buf.len() == len
                 && buf[ck..]

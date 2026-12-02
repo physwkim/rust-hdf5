@@ -731,7 +731,7 @@ impl<'a> CatalogWalk<'a> {
         // which the superblock extension may have overridden.
         let snod_size = self.meta.btree.symbol_table_node_size(sa, ss);
         for snod_addr in snod_addrs {
-            let snod_buf = self.handle.read_at(snod_addr, snod_size)?;
+            let snod_buf = self.handle.read_at(snod_addr, snod_size as u64)?;
             let snod =
                 SymbolTableNode::decode(&snod_buf, sa, ss, self.meta.btree.sym_leaf_max_entries())?;
 
@@ -3088,7 +3088,7 @@ struct ChunkReadJob {
 
 /// Read one chunk's raw bytes according to its job.
 fn read_job_bytes(handle: &FileHandle, j: &ChunkReadJob) -> IoResult<Vec<u8>> {
-    Ok(handle.read_at(j.addr, j.len)?)
+    Ok(handle.read_at(j.addr, j.len as u64)?)
 }
 
 /// Memory traffic one positioned read is worth: a `pread` costs about what
@@ -4295,7 +4295,7 @@ impl Hdf5Reader {
         }
         let size = SohmMasterTable::encoded_size(ctx, smt.nindexes);
         handle.load_metadata(|| {
-            let buf = handle.read_at(smt.table_address, size)?;
+            let buf = handle.read_at(smt.table_address, size as u64)?;
             Ok(SohmMasterTable::decode(&buf, ctx, smt.nindexes)?)
         })
     }
@@ -4358,7 +4358,7 @@ impl Hdf5Reader {
         // the file's K values; reading exactly that much also bounds what a
         // corrupt address can pull in.
         let node_size = meta.btree.snode_btree_node_size(sizeof_addr, sizeof_size);
-        let buf = handle.read_at(tree_addr, node_size)?;
+        let buf = handle.read_at(tree_addr, node_size as u64)?;
         let node = BTreeV1Node::decode(
             &buf,
             sizeof_addr,
@@ -7201,7 +7201,7 @@ impl Hdf5Reader {
         let raw = match &info.layout {
             _ if !external_files.is_empty() => self.read_dataset_raw_at(origin, pos, view)?,
             DataLayoutMessage::Contiguous { address, size } if *address != UNDEF_ADDR => {
-                self.handle.read_at(*address, *size as usize)?
+                self.handle.read_at(*address, *size)?
             }
             DataLayoutMessage::Compact { data } => data.clone(),
             // Chunked storage, or a block never written, which reads as the
@@ -7717,7 +7717,7 @@ impl Hdf5Reader {
             return Ok(None);
         };
         Ok(Some((
-            owner.handle.read_at(rec.addr, rec.nbytes as usize)?,
+            owner.handle.read_at(rec.addr, rec.nbytes)?,
             rec.mask,
         )))
     }
@@ -8016,7 +8016,7 @@ pub(crate) fn collect_object_attributes(
 impl BlockReader for HandleBlockReader<'_> {
     fn read_block(&mut self, offset: u64, len: usize) -> crate::format::FormatResult<Vec<u8>> {
         self.handle
-            .read_at(offset, len)
+            .read_at(offset, len as u64)
             .map_err(|e| metadata_block_read_failed(offset, e))
     }
 
@@ -9269,7 +9269,7 @@ mod h5py_debug_tests {
         );
 
         let heap_data = handle
-            .read_at(heap_hdr.data_addr, heap_hdr.data_size as usize)
+            .read_at(heap_hdr.data_addr, heap_hdr.data_size)
             .unwrap();
         eprintln!(
             "Heap data bytes: {:?}",

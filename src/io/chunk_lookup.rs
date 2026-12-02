@@ -324,7 +324,7 @@ fn read_block<T>(
     len: usize,
     decode: impl Fn(&[u8]) -> FormatResult<T>,
 ) -> IoResult<T> {
-    let buf = handle.read_at(addr, len)?;
+    let buf = handle.read_at(addr, len as u64)?;
     Ok(decode(&buf)?)
 }
 
@@ -566,7 +566,7 @@ fn find_extensible_array(
     let index = memo_slot(&mut blocks.ea_index, || {
         let n = geo.idx_blk_elmts as usize;
         let len = geo.index_block_size(sa, info.raw_elmt_size);
-        let buf = handle.read_at(info.idx_blk_addr, len)?;
+        let buf = handle.read_at(info.idx_blk_addr, len as u64)?;
         Ok(if info.filtered {
             let b = ea::FilteredIndexBlock::decode(
                 &buf,

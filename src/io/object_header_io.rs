@@ -317,7 +317,7 @@ fn read_header_chain(
             // The continuation message states the chunk's exact length, and a v2
             // chunk's checksum covers exactly that image: a short read would check
             // a different buffer than the writer hashed.
-            let cont_buf = handle.read_at(cont_addr, cont_len as usize)?;
+            let cont_buf = handle.read_at(cont_addr, cont_len)?;
             blocks.push((cont_addr, cont_len));
             let mut new_msgs = Vec::new();
             parse_continuation_block(&cont_buf, is_v2, track_creation_order, &mut new_msgs)?;
