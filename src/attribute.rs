@@ -55,9 +55,11 @@ pub struct H5Attribute {
     file_inner: SharedInner,
     owner: Owner,
     name: String,
-    /// Dimensions for write-mode array attributes (empty = scalar). Set from
-    /// [`AttrBuilder::shape`] and consumed by [`write_array`](Self::write_array).
-    write_dims: Vec<u64>,
+    /// The attribute's dimensions (empty = scalar or NULL): given to
+    /// [`AttrBuilder::shape`] or read from the attribute, and kept, as
+    /// `H5A_get_space` copies the dataspace the attribute was created with
+    /// (H5Aint.c:1013 at eeba6ab8). The array writers write them.
+    dims: Vec<u64>,
     /// A handle opened on an existing attribute: its decoded message and the
     /// path of the object it was opened on.
     read_attr: Option<Opened>,
@@ -91,7 +93,7 @@ impl H5Attribute {
             file_inner,
             owner: Owner::Unmodelled(object.clone()),
             name: attr_msg.name.clone(),
-            write_dims: Vec::new(),
+            dims: attr_msg.dataspace.dims.clone(),
             read_attr: Some(Opened {
                 object,
                 message: attr_msg,
@@ -185,17 +187,17 @@ impl H5Attribute {
     /// [`write_string`](Self::write_string) / [`write_array`](Self::write_array).
     pub fn write_string_array(&self, values: &[&str]) -> Result<()> {
         // Product of an empty shape is 1 (a scalar holds one element).
-        let expected = crate::dataset::element_count(&self.write_dims, "shape")?;
+        let expected = crate::dataset::element_count(&self.dims, "shape")?;
         if values.len() != expected {
             return Err(Hdf5Error::InvalidState(format!(
                 "attribute '{}' shape {:?} needs {} elements, got {}",
                 self.name,
-                self.write_dims,
+                self.dims,
                 expected,
                 values.len()
             )));
         }
-        let dims_u64: Vec<u64> = self.write_dims.to_vec();
+        let dims_u64: Vec<u64> = self.dims.to_vec();
         let mut inner = borrow_inner_mut(&self.file_inner)?;
         match &mut *inner {
             H5FileInner::Writer(writer) => {
@@ -233,17 +235,17 @@ impl H5Attribute {
     /// ```
     pub fn write_object_references(&self, paths: &[&str]) -> Result<()> {
         // Product of an empty shape is 1 (a scalar holds one element).
-        let expected = crate::dataset::element_count(&self.write_dims, "shape")?;
+        let expected = crate::dataset::element_count(&self.dims, "shape")?;
         if paths.len() != expected {
             return Err(Hdf5Error::InvalidState(format!(
                 "attribute '{}' shape {:?} needs {} references, got {}",
                 self.name,
-                self.write_dims,
+                self.dims,
                 expected,
                 paths.len()
             )));
         }
-        let dims_u64: Vec<u64> = self.write_dims.to_vec();
+        let dims_u64: Vec<u64> = self.dims.to_vec();
         let inner = borrow_inner(&self.file_inner)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
@@ -309,12 +311,12 @@ impl H5Attribute {
     /// ```
     pub fn write_array<T: crate::types::H5Type>(&self, values: &[T]) -> Result<()> {
         // Product of an empty shape is 1 (a scalar holds one element).
-        let expected = crate::dataset::element_count(&self.write_dims, "shape")?;
+        let expected = crate::dataset::element_count(&self.dims, "shape")?;
         if values.len() != expected {
             return Err(Hdf5Error::InvalidState(format!(
                 "attribute '{}' shape {:?} needs {} elements, got {}",
                 self.name,
-                self.write_dims,
+                self.dims,
                 expected,
                 values.len()
             )));
@@ -326,7 +328,7 @@ impl H5Attribute {
         // slice borrows `values` only for this call.
         let raw =
             unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, values.len() * es) };
-        let dims_u64: Vec<u64> = self.write_dims.to_vec();
+        let dims_u64: Vec<u64> = self.dims.to_vec();
         let attr_msg =
             AttributeMessage::array_numeric(&self.name, T::hdf5_type(), &dims_u64, raw.to_vec());
 
@@ -527,12 +529,10 @@ impl H5Attribute {
     /// The attribute's dimensions, as `H5Sget_simple_extent_dims` gives them
     /// for `H5Aget_space` (H5S.c:958-964 at eeba6ab8): empty for a scalar
     /// attribute and for one with the NULL dataspace, which
-    /// [`is_null`](Self::is_null) tells apart.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error for a write-mode handle, which has no dataspace until
-    /// a value is written.
+    /// [`is_null`](Self::is_null) tells apart. A handle from
+    /// [`AttrBuilder::create`] has the shape it was given, before and after
+    /// a write, as `H5Aget_space` gives the dataspace the attribute was
+    /// created with.
     ///
     /// ```no_run
     /// # use rust_hdf5::H5File;
@@ -541,25 +541,16 @@ impl H5Attribute {
     /// assert_eq!(attr.shape().unwrap(), [3]);
     /// ```
     pub fn shape(&self) -> Result<Vec<u64>> {
-        Ok(self.opened_message()?.dataspace.dims.clone())
+        Ok(self.dims.clone())
     }
 
     /// Whether the attribute has the NULL dataspace (h5py's `Empty`): no
     /// elements at all, distinct from a scalar attribute (one element) though
     /// both have an empty [`shape`](Self::shape).
     ///
-    /// # Errors
-    ///
-    /// Returns an error for a write-mode handle, as [`shape`](Self::shape)
-    /// does.
+    /// A handle from [`AttrBuilder::create`] is never NULL.
     pub fn is_null(&self) -> Result<bool> {
-        Ok(self.opened_message()?.dataspace.is_null())
-    }
-
-    fn opened_message(&self) -> Result<&AttributeMessage> {
-        self.message().ok_or_else(|| {
-            Hdf5Error::InvalidState("attribute has no read data (write-mode handle?)".into())
-        })
+        Ok(self.message().is_some_and(|m| m.dataspace.is_null()))
     }
 
     /// Read a reference attribute's elements, each resolved to the object it
@@ -681,7 +672,7 @@ impl<'a, T> AttrBuilder<'a, T> {
             file_inner: clone_inner(self.file_inner),
             owner: self.owner,
             name: name.to_string(),
-            write_dims: self.dims,
+            dims: self.dims,
             read_attr: None,
         })
     }
