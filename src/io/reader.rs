@@ -10,7 +10,7 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use crate::dataset::{DatasetAccess, VirtualView};
-use crate::format::btree_v1::{check_child_level, BTreeV1Config, BTreeV1Node};
+use crate::format::btree_v1::BTreeV1Config;
 use crate::format::bytes::read_le_uint as read_uint;
 use crate::format::creation_order::CreationOrder;
 use crate::format::global_heap::{
@@ -52,8 +52,7 @@ use crate::format::storage_kind::{AttributeStorage, LinkStorage};
 use crate::format::superblock::{
     detect_superblock_version, SuperblockV0V1, SuperblockV2V3, SymbolTableCache,
 };
-use crate::format::symbol_table::SymbolTableNode;
-use crate::format::{BlockReader, FormatContext, ObjectFormat, WalkedBlocks, UNDEF_ADDR};
+use crate::format::{BlockReader, FormatContext, ObjectFormat, UNDEF_ADDR};
 
 use crate::format::selection::{check_box, check_hyperslab, HyperslabError};
 use crate::io::box_tree::{BoxEntry, BoxTree};
@@ -64,6 +63,7 @@ use crate::io::hyperslab::{
     compute_strides, fill_strides, for_each_contiguous_run, for_each_dual_run,
     for_each_stretch_box, stretch_bounds,
 };
+use crate::io::symbol_table_io::StabTree;
 use crate::io::writer::MemberKind;
 use crate::io::{FileMeta, IoResult};
 
@@ -625,9 +625,10 @@ enum Unread {
     /// messages in order and meets the bad one before it can call a later
     /// name absent (`H5G__compact_lookup`, H5Gcompact.c:443-470).
     All(String),
-    /// Only the names in these symbol-table B-tree child spans; any other
-    /// name is found or absent as in a whole group.
-    Spans(Vec<UnreadSpan>),
+    /// Only the names whose search of the symbol table's B-tree reaches a
+    /// part that did not read; any other name is found or absent as in a
+    /// whole group. `why` is the first failure a listing meets.
+    Stab { tree: StabTree, why: String },
     /// Only the names whose search of the dense name index meets a node or
     /// a record's heap object that did not read (`H5G__dense_lookup`,
     /// H5Gdense.c:510 at eeba6ab8), and why the listing fails.
@@ -637,85 +638,22 @@ enum Unread {
     },
 }
 
-/// A symbol-table B-tree child that did not read whole: `H5B_find_helper`
-/// descends into it for a name in `(above, upto]` and for no other
-/// (H5B.c:356-395, `H5G__node_cmp3` H5Gnode.c:397-427).
-struct UnreadSpan {
-    above: String,
-    upto: String,
-    why: String,
-    /// The entries of a node that read with some entry that did not, which
-    /// fail only the lookups that meet that entry; `None` when the child
-    /// itself did not read, which fails every name it is asked for.
-    entries: Option<NodeEntries>,
-}
-
-/// The entries of a symbol-table node, as `H5G__node_found` meets them.
-struct NodeEntries {
-    /// Each entry's name in node order, or why it does not read.
-    names: Vec<Result<String, String>>,
-    /// The entries whose name reads but which do not become a link once
-    /// found, such as a soft link whose value does not read (`H5G__ent_to_link`,
-    /// H5Gent.c:391 at eeba6ab8), by index, with why.
-    unconverted: Vec<(usize, String)>,
-}
-
-impl NodeEntries {
-    /// The first entry that does not read or does not convert.
-    fn why(&self) -> Option<&str> {
-        self.names
-            .iter()
-            .find_map(|n| n.as_ref().err())
-            .or(self.unconverted.first().map(|(_, why)| why))
-            .map(String::as_str)
-    }
-
-    /// `H5G__node_found`'s binary search for `name` (H5Gnode.c:480-490 at
-    /// eeba6ab8): the index it finds, `None` when it finds none, or why it
-    /// fails, at an entry whose name does not read or at one found that
-    /// does not convert.
-    fn search(&self, name: &str) -> Result<Option<usize>, &str> {
-        let (mut lt, mut rt) = (0, self.names.len());
-        while lt < rt {
-            let idx = (lt + rt) / 2;
-            let entry = self.names[idx].as_deref().map_err(String::as_str)?;
-            match name.cmp(entry) {
-                std::cmp::Ordering::Less => rt = idx,
-                std::cmp::Ordering::Greater => lt = idx + 1,
-                std::cmp::Ordering::Equal => {
-                    return match self.unconverted.iter().find(|(i, _)| *i == idx) {
-                        Some((_, why)) => Err(why),
-                        None => Ok(Some(idx)),
-                    }
-                }
-            }
-        }
-        Ok(None)
-    }
-}
-
 impl Unread {
     /// Why the group cannot be listed: the first failure the walk met.
     fn why(&self) -> &str {
         match self {
             Self::All(why) => why,
-            Self::Spans(spans) => &spans[0].why,
+            Self::Stab { why, .. } => why,
             Self::Index { why, .. } => why,
         }
     }
 
     /// Why a lookup of `name`, a name the walk did not read, fails; `None`
     /// when it would not reach the part that did not read.
-    fn hides(&self, name: &str) -> Option<&str> {
+    fn hides(&self, name: &str) -> Option<String> {
         match self {
-            Self::All(why) => Some(why),
-            Self::Spans(spans) => spans
-                .iter()
-                .find(|s| name > s.above.as_str() && name <= s.upto.as_str())
-                .and_then(|s| match &s.entries {
-                    None => Some(s.why.as_str()),
-                    Some(entries) => entries.search(name).err(),
-                }),
+            Self::All(why) => Some(why.clone()),
+            Self::Stab { tree, .. } => tree.lookup(name).err(),
             Self::Index { index, .. } => index
                 .search(
                     name,
@@ -723,7 +661,8 @@ impl Unread {
                     String::as_str,
                     |_| {},
                 )
-                .err(),
+                .err()
+                .map(str::to_string),
         }
     }
 }
@@ -862,17 +801,6 @@ struct CatalogWalk<'a> {
     visited: std::collections::HashMap<u64, String>,
     /// Whether the walk lists a group's children without going into them.
     shallow: bool,
-}
-
-/// One symbol-table group a [`CatalogWalk`] is reading: its local heap, its
-/// path and depth, the blocks its B-tree walk has entered, and the spans of
-/// it that did not read.
-struct StabRead<'h> {
-    heap: &'h [u8],
-    prefix: &'h str,
-    depth: usize,
-    walked: WalkedBlocks,
-    spans: Vec<UnreadSpan>,
 }
 
 impl<'a> CatalogWalk<'a> {
@@ -1094,7 +1022,10 @@ impl<'a> CatalogWalk<'a> {
     /// plus local heap, returning what of it did not read. A local heap or
     /// root node that does not read fails every lookup, as
     /// `H5G__stab_lookup` reads both before anything else
-    /// (H5Gstab.c:790-826).
+    /// (H5Gstab.c:790-826). The group lists every entry, while only an entry
+    /// its own lookup finds is a link of the catalog: the search can be led
+    /// past it by a key (`H5B_find`), or meet an entry that does not read
+    /// before it (`H5G__node_found`).
     fn btree(
         &mut self,
         btree_addr: u64,
@@ -1102,155 +1033,89 @@ impl<'a> CatalogWalk<'a> {
         prefix: &str,
         depth: usize,
     ) -> Option<Unread> {
-        let heap =
-            match crate::io::symbol_table_io::load_local_heap(self.handle, self.ctx(), heap_addr) {
-                Ok((_, heap)) => heap,
+        let tree =
+            match crate::io::symbol_table_io::load_local_heap(self.handle, self.ctx(), heap_addr)
+                .and_then(|(_, heap)| StabTree::read(self.handle, self.meta, btree_addr, heap))
+            {
+                Ok(tree) => tree,
                 Err(e) => return Some(Unread::All(e.to_string())),
             };
-        let mut stab = StabRead {
-            heap: &heap,
-            prefix,
-            depth,
-            walked: WalkedBlocks::default(),
-            spans: Vec::new(),
-        };
-        if let Err(e) = self.btree_node(btree_addr, None, &mut stab) {
-            return Some(Unread::All(e.to_string()));
-        }
-        (!stab.spans.is_empty()).then_some(Unread::Spans(stab.spans))
-    }
-
-    /// Read one symbol-table B-tree node and everything below it. A child
-    /// that does not read adds its key span to `stab.spans`; the node itself
-    /// not reading is the caller's to record. `expected` is the node's level
-    /// as its parent puts it, `None` at the root.
-    fn btree_node(&mut self, addr: u64, expected: Option<u8>, stab: &mut StabRead) -> IoResult<()> {
-        let sa = self.ctx().sizeof_addr as usize;
-        let ss = self.ctx().sizeof_size as usize;
-        // A v1 B-tree node is a fixed-size record whose length follows from
-        // the file's K values; reading exactly that much also bounds what a
-        // corrupt address can pull in.
-        let node_size = self.meta.btree.snode_btree_node_size(sa, ss);
-        let buf = self.handle.read_at(addr, node_size as u64)?;
-        let node = BTreeV1Node::decode(&buf, sa, ss, self.meta.btree.snode_max_entries())?;
-        check_child_level(node.level, expected)?;
-        stab.walked.enter(addr, "symbol table B-tree node")?;
-        for (i, &child) in node.children.iter().enumerate() {
-            let read = if node.level == 0 {
-                self.snod(child, stab)
-            } else {
-                self.btree_node(child, Some(node.level - 1), stab)
-                    .map(|()| None)
-            };
-            let (why, entries) = match read {
-                Ok(None) => continue,
-                Ok(Some(entries)) => (entries.why().unwrap_or_default().to_string(), Some(entries)),
-                Err(e) => {
-                    self.stop_at(self.catalog.reached.len(), &e);
-                    (e.to_string(), None)
+        let read =
+            |offset: u64| local_heap_get_string(tree.heap(), offset).map_err(|e| e.to_string());
+        // The search for a name by address visits the tree in order and
+        // fails at the first node or entry that does not read
+        // (H5Gnode.c:919-934 at eeba6ab8).
+        for leaf in tree.leaves() {
+            let leaf = match leaf {
+                Ok(leaf) => leaf,
+                Err(why) => {
+                    self.stop_at(self.catalog.reached.len(), why);
+                    continue;
                 }
             };
-            let key = |k: usize| -> IoResult<String> {
-                let offset = node.keys.get(k).copied().ok_or_else(|| {
-                    crate::format::FormatError::InvalidData(format!(
-                        "symbol table B-tree node at {addr:#x} has no key {k}"
-                    ))
-                })?;
-                Ok(local_heap_get_string(stab.heap, offset)?)
-            };
-            let span = UnreadSpan {
-                above: key(i)?,
-                upto: key(i + 1)?,
-                why,
-                entries,
-            };
-            stab.spans.push(span);
-        }
-        Ok(())
-    }
-
-    /// Read one symbol-table node (SNOD) and record the entries a lookup
-    /// finds; the node's entries when one of them does not read or convert,
-    /// since only the lookups that meet that one fail.
-    fn snod(&mut self, addr: u64, stab: &mut StabRead) -> IoResult<Option<NodeEntries>> {
-        let sa = self.ctx().sizeof_addr as usize;
-        let ss = self.ctx().sizeof_size as usize;
-        stab.walked.enter(addr, "symbol table node")?;
-        // A symbol-table node is a fixed-size record sized by `sym_leaf_k`,
-        // which the superblock extension may have overridden.
-        let snod_size = self.meta.btree.symbol_table_node_size(sa, ss);
-        let snod_buf = self.handle.read_at(addr, snod_size as u64)?;
-        let snod =
-            SymbolTableNode::decode(&snod_buf, sa, ss, self.meta.btree.sym_leaf_max_entries())?;
-
-        let read =
-            |offset: u64| local_heap_get_string(stab.heap, offset).map_err(|e| e.to_string());
-        // A `H5G_CACHED_SLINK` entry is a soft link: it names no object at
-        // all, and its value string lives in this group's local heap.
-        let values: Vec<Option<Result<String, String>>> = snod
-            .entries
-            .iter()
-            .map(|e| match e.cache {
-                SymbolTableCache::SoftLink { value_offset } => Some(read(value_offset as u64)),
-                _ => None,
-            })
-            .collect();
-        let node = NodeEntries {
-            names: snod.entries.iter().map(|e| read(e.name_offset)).collect(),
-            unconverted: values
-                .iter()
-                .enumerate()
-                .filter_map(|(i, v)| Some((i, v.as_ref()?.as_ref().err()?.clone())))
-                .collect(),
-        };
-        let whole = node.why().is_none();
-        for (i, (entry, value)) in snod.entries.iter().zip(values).enumerate() {
-            let unconverted = node.unconverted.iter().find(|(u, _)| *u == i);
-            if let Some(why) = node.names[i].as_ref().err().or(unconverted.map(|(_, w)| w)) {
-                self.stop_at(self.catalog.reached.len(), why);
-            }
-            let Ok(name) = &node.names[i] else {
-                continue;
-            };
-            // Skip empty names (root group self-reference), and, in a node
-            // with an entry that does not read, every name whose lookup
-            // meets it.
-            if name.is_empty() || !whole && node.search(name) != Ok(Some(i)) {
-                // A visit looks each hard link up by its name before it
-                // goes on (H5Gint.c:1053 at eeba6ab8).
-                if value.is_none() && !name.is_empty() {
-                    let why = node.search(name).err().or(node.why()).unwrap_or_default();
+            for (i, entry) in leaf.entries.iter().enumerate() {
+                let name = match read(entry.name_offset) {
+                    Ok(name) => name,
+                    Err(why) => {
+                        self.stop_at(self.catalog.reached.len(), why);
+                        continue;
+                    }
+                };
+                // A `H5G_CACHED_SLINK` entry is a soft link: it names no
+                // object at all, and its value string lives in this group's
+                // local heap.
+                let value = match entry.cache {
+                    SymbolTableCache::SoftLink { value_offset } => Some(read(value_offset as u64)),
+                    _ => None,
+                };
+                if let Some(Err(why)) = &value {
                     self.stop_at(self.catalog.reached.len(), why);
                 }
-                continue;
-            }
-            let full_name = join_path(stab.prefix, name);
-            if value.as_ref().is_none_or(Result::is_ok) {
-                self.catalog
-                    .members
-                    .entry(stab.prefix.to_string())
-                    .or_default()
-                    .push(Listed {
-                        path: full_name.clone(),
-                        object: value.is_none().then_some(entry.obj_header_addr),
-                    });
-            }
-            match value {
-                Some(Ok(target)) => {
-                    self.catalog
-                        .links
-                        .insert(full_name, LinkClass::Soft { path: target });
+                // Skip empty names (root group self-reference).
+                if name.is_empty() {
+                    continue;
                 }
-                Some(Err(_)) => {}
-                None => {
+                let full_name = join_path(prefix, &name);
+                if value.as_ref().is_none_or(Result::is_ok) {
                     self.catalog
-                        .links
-                        .insert(full_name.clone(), LinkClass::Hard);
-                    self.child(full_name, entry.obj_header_addr, stab.depth);
+                        .members
+                        .entry(prefix.to_string())
+                        .or_default()
+                        .push(Listed {
+                            path: full_name.clone(),
+                            object: value.is_none().then_some(entry.obj_header_addr),
+                        });
+                }
+                if !tree.finds(leaf, i, &name) {
+                    // A visit looks each hard link up by its name before it
+                    // goes on (H5Gint.c:1053 at eeba6ab8).
+                    if value.is_none() {
+                        let why = tree.lookup(&name).err();
+                        self.stop_at(
+                            self.catalog.reached.len(),
+                            why.as_deref().unwrap_or("its own lookup does not find it"),
+                        );
+                    }
+                    continue;
+                }
+                match value {
+                    Some(Ok(target)) => {
+                        self.catalog
+                            .links
+                            .insert(full_name, LinkClass::Soft { path: target });
+                    }
+                    Some(Err(_)) => {}
+                    None => {
+                        self.catalog
+                            .links
+                            .insert(full_name.clone(), LinkClass::Hard);
+                        self.child(full_name, entry.obj_header_addr, depth);
+                    }
                 }
             }
         }
-        Ok((!whole).then_some(node))
+        let why = tree.why()?;
+        Some(Unread::Stab { tree, why })
     }
 
     /// Record one child of a group and, when it is itself a group, descend.
@@ -5781,7 +5646,7 @@ impl Hdf5Reader {
             }
         }
         if let Some((group, why)) = self.unread_on(&name) {
-            return Traversal::Refused(unread_error(group, why));
+            return Traversal::Refused(unread_error(group, &why));
         }
         Traversal::Path { path: name, via }
     }
@@ -5790,7 +5655,7 @@ impl Hdf5Reader {
     /// and why: the first component of `path` that is no link the walk read,
     /// when the group holding it is one whose lookup of that name reaches
     /// storage that did not read.
-    fn unread_on(&self, path: &str) -> Option<(&str, &str)> {
+    fn unread_on(&self, path: &str) -> Option<(&str, String)> {
         if self.unread.is_empty() || path.is_empty() {
             return None;
         }
@@ -5808,14 +5673,50 @@ impl Hdf5Reader {
     }
 
     /// Fails as `H5Ovisit` over this file fails: at the first group, by
-    /// path, whose listing fails ([`Self::require_listing`]).
+    /// path, whose listing that tells each link's kind fails
+    /// ([`Self::require_kinds`]).
     pub(crate) fn require_visit(&self) -> IoResult<()> {
         let parent = |path: &String| path.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
         let groups = self.unread.keys().cloned();
-        match groups.chain(self.link_info_errors.keys().map(parent)).min() {
-            Some(group) => self.require_listing(&group),
+        let unfound = self
+            .members
+            .iter()
+            .filter(|(_, links)| links.iter().any(|l| self.unfound(l)))
+            .map(|(group, _)| group.clone());
+        match groups
+            .chain(self.link_info_errors.keys().map(parent))
+            .chain(unfound)
+            .min()
+        {
+            Some(group) => self.require_kinds(&group),
             None => Ok(()),
         }
+    }
+
+    /// Fails as a listing of the group at `group_path` that tells each
+    /// link's kind fails: where its listing fails ([`Self::require_listing`]),
+    /// or at a hard link it lists that a lookup of its name does not find,
+    /// since telling the kind looks the link up (`H5G__visit_cb`,
+    /// H5Gint.c:1043-1047 at eeba6ab8).
+    pub(crate) fn require_kinds(&self, group_path: &str) -> IoResult<()> {
+        let group_path = group_path.trim_start_matches('/');
+        self.require_listing(group_path)?;
+        match self.members(group_path).iter().find(|l| self.unfound(l)) {
+            Some(link) => Err(unread_error(
+                group_path,
+                &format!(
+                    "the link '{}' it lists is not found by name",
+                    link.path[group_path.len()..].trim_start_matches('/')
+                ),
+            )),
+            None => Ok(()),
+        }
+    }
+
+    /// Whether `link` is a hard link its group lists that a lookup of its
+    /// name does not find.
+    fn unfound(&self, link: &Listed) -> bool {
+        link.object.is_some() && !self.links.contains_key(&link.path)
     }
 
     /// Why the group at `group_path` (no leading `/`, after traversal)
@@ -10575,7 +10476,9 @@ mod tests {
 #[cfg(test)]
 mod h5py_debug_tests {
     use super::*;
+    use crate::format::btree_v1::BTreeV1Node;
     use crate::format::local_heap::LocalHeapHeader;
+    use crate::format::symbol_table::SymbolTableNode;
 
     #[test]
     fn debug_read_h5py() {

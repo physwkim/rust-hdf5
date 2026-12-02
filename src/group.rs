@@ -320,15 +320,19 @@ impl H5Group {
     /// the order the group lists them: creation order where it tracks it, by
     /// name otherwise, as h5py iterates a group.
     fn listing(&self, kind: Option<MemberKind>) -> Result<Vec<String>> {
+        let require = |reader: &crate::io::reader::Hdf5Reader| match kind {
+            Some(_) => reader.require_kinds(&self.path),
+            None => reader.require_listing(&self.path),
+        };
         let inner = borrow_inner(&self.file_inner)?;
         let listing = match &*inner {
             H5FileInner::Reader(reader) => {
-                reader.require_listing(&self.path)?;
+                require(reader)?;
                 reader.group_listing(&self.path)
             }
             H5FileInner::Writer(writer) if writer.is_kept(&self.path) => {
                 let listing = writer.read_kept(&self.path, |reader, _| {
-                    reader.require_listing(&self.path)?;
+                    require(reader)?;
                     Ok::<_, Hdf5Error>(reader.group_listing(&self.path))
                 })?;
                 if kind.is_some() {

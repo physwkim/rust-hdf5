@@ -18,6 +18,8 @@
 //! rebuild fills as many SNODs and as many tree levels as the link count
 //! needs, where incremental insertion would have to split to get there.
 
+use std::cmp::Ordering;
+
 use crate::format::btree_v1::{check_child_level, BTreeV1Node};
 use crate::format::free_space::FreeSpaceClass;
 use crate::format::local_heap::{
@@ -156,7 +158,9 @@ pub(crate) fn load_local_heap(
 }
 
 /// Read every link a symbol-table group holds, and the blocks its storage
-/// occupies.
+/// occupies, or why the group cannot be modelled as that list of links:
+/// some part of it does not read, or a search of its B-tree does not find
+/// one of them, so a lookup of that name would not find what a listing names.
 ///
 /// A scratch pad's cached symbol table comes back attached to its link and
 /// goes back out unchanged by [`write_stab`], which is correct for a child the
@@ -166,44 +170,41 @@ pub(crate) fn read_stab(
     handle: &FileHandle,
     meta: &FileMeta,
     stab: Stab,
-) -> IoResult<StabContents> {
-    let sa = meta.ctx.sizeof_addr as usize;
-    let ss = meta.ctx.sizeof_size as usize;
+) -> Result<StabContents, String> {
+    let (heap_hdr, heap_data) =
+        load_local_heap(handle, &meta.ctx, stab.heap_addr).map_err(|e| e.to_string())?;
+    let tree =
+        StabTree::read(handle, meta, stab.btree_addr, heap_data).map_err(|e| e.to_string())?;
+    if let Some(why) = tree.why() {
+        return Err(why);
+    }
+    let read = |offset: u64| local_heap_get_string(tree.heap(), offset).map_err(|e| e.to_string());
     let mut out = StabContents {
         stab,
         links: Vec::new(),
-        extents: StabExtents::default(),
+        extents: StabExtents {
+            heap_data: (heap_hdr.data_addr, heap_hdr.data_size),
+            nodes: tree.nodes(),
+            snods: Vec::new(),
+        },
     };
-
-    let (heap_hdr, heap_data) = load_local_heap(handle, &meta.ctx, stab.heap_addr)?;
-    out.extents.heap_data = (heap_hdr.data_addr, heap_hdr.data_size);
-
-    let snod_size = meta.btree.symbol_table_node_size(sa, ss);
-    let mut walked = WalkedBlocks::default();
-    let mut snod_addrs = Vec::new();
-    collect_snods(
-        handle,
-        meta,
-        stab.btree_addr,
-        None,
-        &mut walked,
-        &mut snod_addrs,
-        &mut out.extents,
-    )?;
-
-    for &snod_addr in &snod_addrs {
-        let buf = handle.read_at(snod_addr, snod_size as u64)?;
-        let snod = SymbolTableNode::decode(&buf, sa, ss, meta.btree.sym_leaf_max_entries())?;
-        for entry in &snod.entries {
-            let name = local_heap_get_string(&heap_data, entry.name_offset)?;
+    for leaf in tree.leaves().into_iter().flatten() {
+        out.extents.snods.push(leaf.addr);
+        for (i, entry) in leaf.entries.iter().enumerate() {
+            let name = read(entry.name_offset)?;
             // The empty string at heap offset 0 is the B-tree's leftmost key,
             // not a link (`H5G__stab_create_components`).
             if name.is_empty() {
                 continue;
             }
+            if !tree.finds(leaf, i, &name) {
+                return Err(format!(
+                    "a search of its B-tree does not find the link '{name}'"
+                ));
+            }
             let target = match entry.cache {
                 SymbolTableCache::SoftLink { value_offset } => StabTarget::Soft {
-                    value: local_heap_get_string(&heap_data, value_offset as u64)?,
+                    value: read(value_offset as u64)?,
                 },
                 SymbolTableCache::SymbolTable {
                     btree_addr,
@@ -223,50 +224,270 @@ pub(crate) fn read_stab(
             out.links.push(StabLink { name, target });
         }
     }
-    out.extents.snods = snod_addrs;
     Ok(out)
 }
 
-/// Walk the B-tree, collecting leaf (SNOD) addresses and the tree's own nodes.
-/// `expected` is the node's level as its parent puts it, `None` at the root.
-fn collect_snods(
-    handle: &FileHandle,
-    meta: &FileMeta,
-    tree_addr: u64,
-    expected: Option<u8>,
-    walked: &mut WalkedBlocks,
-    out: &mut Vec<u64>,
-    extents: &mut StabExtents,
-) -> IoResult<()> {
-    let sa = meta.ctx.sizeof_addr as usize;
-    let ss = meta.ctx.sizeof_size as usize;
-    let node_size = meta.btree.snode_btree_node_size(sa, ss);
-    let buf = handle.read_at(tree_addr, node_size as u64)?;
-    let node = BTreeV1Node::decode(&buf, sa, ss, meta.btree.snode_max_entries())?;
-    check_child_level(node.level, expected)?;
-    walked.enter(tree_addr, "symbol table B-tree node")?;
-    if expected.is_some() {
-        extents.nodes.push(tree_addr);
+/// A symbol-table group's B-tree as libhdf5 meets it: the local heap's data
+/// block, which every key and name is an offset into, and each node with
+/// every child that read or why it did not. A listing walks every child
+/// (`H5B_iterate`); a lookup searches by the keys (`H5B_find`), and so
+/// meets only what its search leads to.
+pub(crate) struct StabTree {
+    heap: Vec<u8>,
+    root: StabNode,
+}
+
+struct StabNode {
+    addr: u64,
+    /// One more than there are children: child `i` holds the names in
+    /// `(keys[i], keys[i + 1]]`, each key a heap offset.
+    keys: Vec<u64>,
+    children: Vec<Result<StabChild, String>>,
+}
+
+enum StabChild {
+    Node(StabNode),
+    Leaf(StabLeaf),
+}
+
+/// One symbol-table node (SNOD) of a [`StabTree`].
+pub(crate) struct StabLeaf {
+    pub addr: u64,
+    pub entries: Vec<SymbolTableEntry>,
+}
+
+impl StabTree {
+    /// Read the B-tree at `btree_addr`, whose keys and names are offsets into
+    /// `heap`. Only the root not reading fails: a lookup and a listing both
+    /// read it first, and each child only when they reach it.
+    pub(crate) fn read(
+        handle: &FileHandle,
+        meta: &FileMeta,
+        btree_addr: u64,
+        heap: Vec<u8>,
+    ) -> IoResult<Self> {
+        let root = StabNode::read(handle, meta, btree_addr, None, &mut WalkedBlocks::default())?;
+        Ok(Self { heap, root })
     }
-    if node.level == 0 {
-        for &snod in &node.children {
-            walked.enter(snod, "symbol table node")?;
+
+    /// The local heap's data block.
+    pub(crate) fn heap(&self) -> &[u8] {
+        &self.heap
+    }
+
+    /// Each symbol-table node in the order a listing walks them, or why one
+    /// did not read.
+    pub(crate) fn leaves(&self) -> Vec<Result<&StabLeaf, &str>> {
+        let mut out = Vec::new();
+        self.root.leaves(&mut out);
+        out
+    }
+
+    /// The B-tree's nodes below its root, in walk order.
+    fn nodes(&self) -> Vec<u64> {
+        let mut out = Vec::new();
+        self.root.nodes(&mut out);
+        out
+    }
+
+    /// Why a listing fails, at the first part `H5G__node_iterate` meets that
+    /// does not read: a child, an entry's name, or a soft link's value
+    /// (H5Gnode.c:733-760 at eeba6ab8).
+    pub(crate) fn why(&self) -> Option<String> {
+        let read = |offset: u64| local_heap_get_string(&self.heap, offset).err();
+        self.leaves().into_iter().find_map(|leaf| match leaf {
+            Err(why) => Some(why.to_string()),
+            Ok(leaf) => leaf.entries.iter().find_map(|e| {
+                let value = match e.cache {
+                    SymbolTableCache::SoftLink { value_offset } => read(value_offset as u64),
+                    _ => None,
+                };
+                read(e.name_offset).or(value).map(|e| e.to_string())
+            }),
+        })
+    }
+
+    /// The entry a lookup of `name` finds, as `H5G__stab_lookup` searches
+    /// (H5Gstab.c:822-826 at eeba6ab8): down the B-tree as `H5B_find` goes,
+    /// then within the symbol-table node it reaches. `None` when it finds
+    /// none; why it fails where it reaches a part that does not read.
+    pub(crate) fn lookup(&self, name: &str) -> Result<Option<(&StabLeaf, usize)>, String> {
+        let Some(leaf) = self.root.find(&self.heap, name).map_err(str::to_string)? else {
+            return Ok(None);
+        };
+        Ok(leaf.search(&self.heap, name)?.map(|i| (leaf, i)))
+    }
+
+    /// Whether a lookup of `name`, the name of `leaf`'s entry `index`, finds
+    /// that entry.
+    pub(crate) fn finds(&self, leaf: &StabLeaf, index: usize, name: &str) -> bool {
+        matches!(self.lookup(name), Ok(Some((at, i))) if std::ptr::eq(at, leaf) && i == index)
+    }
+}
+
+impl StabNode {
+    /// Read the node at `addr` and everything below it; `expected` is its
+    /// level as its parent puts it, `None` at the root.
+    fn read(
+        handle: &FileHandle,
+        meta: &FileMeta,
+        addr: u64,
+        expected: Option<u8>,
+        walked: &mut WalkedBlocks,
+    ) -> IoResult<Self> {
+        let sa = meta.ctx.sizeof_addr as usize;
+        let ss = meta.ctx.sizeof_size as usize;
+        // A v1 B-tree node is a fixed-size record whose length follows from
+        // the file's K values; reading exactly that much also bounds what a
+        // corrupt address can pull in.
+        let node_size = meta.btree.snode_btree_node_size(sa, ss);
+        let buf = handle.read_at(addr, node_size as u64)?;
+        let node = BTreeV1Node::decode(&buf, sa, ss, meta.btree.snode_max_entries())?;
+        check_child_level(node.level, expected)?;
+        walked.enter(addr, "symbol table B-tree node")?;
+        let children = node
+            .children
+            .iter()
+            .map(|&child| {
+                if node.level == 0 {
+                    StabLeaf::read(handle, meta, child, walked).map(StabChild::Leaf)
+                } else {
+                    Self::read(handle, meta, child, Some(node.level - 1), walked)
+                        .map(StabChild::Node)
+                }
+                .map_err(|e| e.to_string())
+            })
+            .collect();
+        Ok(Self {
+            addr,
+            keys: node.keys,
+            children,
+        })
+    }
+
+    fn leaves<'t>(&'t self, out: &mut Vec<Result<&'t StabLeaf, &'t str>>) {
+        for child in &self.children {
+            match child {
+                Ok(StabChild::Node(node)) => node.leaves(out),
+                Ok(StabChild::Leaf(leaf)) => out.push(Ok(leaf)),
+                Err(why) => out.push(Err(why)),
+            }
         }
-        out.extend_from_slice(&node.children);
-        return Ok(());
     }
-    for &child in &node.children {
-        collect_snods(
-            handle,
-            meta,
-            child,
-            Some(node.level - 1),
-            walked,
-            out,
-            extents,
-        )?;
+
+    fn nodes(&self, out: &mut Vec<u64>) {
+        for child in &self.children {
+            if let Ok(StabChild::Node(node)) = child {
+                out.push(node.addr);
+                node.nodes(out);
+            }
+        }
     }
-    Ok(())
+
+    /// `H5B_find_helper` (H5B.c:356-395 at eeba6ab8): the child whose key
+    /// range `H5G__node_cmp3` puts `name` in, searched by halves; `None`
+    /// when the halving ends on none.
+    fn find<'t>(&'t self, heap: &[u8], name: &str) -> Result<Option<&'t StabLeaf>, &'t str> {
+        let (mut lt, mut rt) = (0, self.children.len());
+        let (mut idx, mut cmp) = (0, Ordering::Greater);
+        while lt < rt && cmp != Ordering::Equal {
+            idx = (lt + rt) / 2;
+            cmp = cmp3(heap, self.keys[idx], name, self.keys[idx + 1]);
+            if cmp == Ordering::Less {
+                rt = idx;
+            } else {
+                lt = idx + 1;
+            }
+        }
+        if cmp != Ordering::Equal {
+            return Ok(None);
+        }
+        match &self.children[idx] {
+            Ok(StabChild::Node(node)) => node.find(heap, name),
+            Ok(StabChild::Leaf(leaf)) => Ok(Some(leaf)),
+            Err(why) => Err(why),
+        }
+    }
+}
+
+impl StabLeaf {
+    fn read(
+        handle: &FileHandle,
+        meta: &FileMeta,
+        addr: u64,
+        walked: &mut WalkedBlocks,
+    ) -> IoResult<Self> {
+        let sa = meta.ctx.sizeof_addr as usize;
+        let ss = meta.ctx.sizeof_size as usize;
+        walked.enter(addr, "symbol table node")?;
+        // A symbol-table node is a fixed-size record sized by `sym_leaf_k`,
+        // which the superblock extension may have overridden.
+        let size = meta.btree.symbol_table_node_size(sa, ss);
+        let buf = handle.read_at(addr, size as u64)?;
+        let snod = SymbolTableNode::decode(&buf, sa, ss, meta.btree.sym_leaf_max_entries())?;
+        Ok(Self {
+            addr,
+            entries: snod.entries,
+        })
+    }
+
+    /// `H5G__node_found`'s binary search for `name` (H5Gnode.c:476-490 at
+    /// eeba6ab8), and the link the entry it finds stands for
+    /// (`H5G__ent_to_link`, H5Gent.c:391): the index it finds, `None` when it
+    /// finds none, or why it fails, at an entry whose name does not read or
+    /// at a soft link found whose value does not.
+    fn search(&self, heap: &[u8], name: &str) -> Result<Option<usize>, String> {
+        let read = |offset: u64| local_heap_get_string(heap, offset).map_err(|e| e.to_string());
+        let (mut lt, mut rt) = (0, self.entries.len());
+        while lt < rt {
+            let idx = (lt + rt) / 2;
+            let entry = &self.entries[idx];
+            match name.cmp(read(entry.name_offset)?.as_str()) {
+                Ordering::Less => rt = idx,
+                Ordering::Greater => lt = idx + 1,
+                Ordering::Equal => {
+                    if let SymbolTableCache::SoftLink { value_offset } = entry.cache {
+                        read(value_offset as u64)?;
+                    }
+                    return Ok(Some(idx));
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+/// `H5G__node_cmp3` (H5Gnode.c:397-427 at eeba6ab8): `Less` when `name` is
+/// at or before the key at `lt`, `Greater` when it is past the key at `rt`,
+/// `Equal` between. A key past the heap does not read
+/// (`H5HL_offset_into`, H5HL.c:391), which `H5B_find_helper` takes as
+/// `Less`.
+fn cmp3(heap: &[u8], lt: u64, name: &str, rt: u64) -> Ordering {
+    match strncmp_at(heap, lt, name) {
+        Some(Ordering::Greater) => match strncmp_at(heap, rt, name) {
+            Some(Ordering::Greater) => Ordering::Greater,
+            Some(_) => Ordering::Equal,
+            None => Ordering::Less,
+        },
+        _ => Ordering::Less,
+    }
+}
+
+/// `strncmp(name, heap + offset, heap.len() - offset)`, or `None` for an
+/// offset past the heap.
+fn strncmp_at(heap: &[u8], offset: u64, name: &str) -> Option<Ordering> {
+    let key = heap.get(usize::try_from(offset).ok()?..)?;
+    if key.is_empty() {
+        return None;
+    }
+    let name = name.as_bytes();
+    for (i, &k) in key.iter().enumerate() {
+        let n = name.get(i).copied().unwrap_or(0);
+        if n != k || n == 0 {
+            return Some(n.cmp(&k));
+        }
+    }
+    Some(Ordering::Equal)
 }
 
 /// Lay out and write a symbol table holding exactly `links`: a fresh one, or
