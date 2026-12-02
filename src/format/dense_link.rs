@@ -26,7 +26,7 @@ use crate::format::fractal_heap::{
     collect_readable_blocks, FractalHeapHeader, HeapFilters, HeapId, HeapParams,
 };
 use crate::format::fractal_heap_write::{build_heap, HeapBlock};
-use crate::format::messages::link::LinkMessage;
+use crate::format::messages::link::{decode_link, LinkMessage, NotUtf8};
 use crate::format::messages::link_info::LinkInfoMessage;
 use crate::format::{BlockReader, FormatContext, FormatError, FormatResult, UNDEF_ADDR};
 
@@ -66,6 +66,40 @@ pub struct DenseLinks {
     torn: bool,
 }
 
+impl From<DenseLinkRecords> for DenseLinks {
+    fn from(dense: DenseLinkRecords) -> Self {
+        Self {
+            records: dense
+                .records
+                .into_iter()
+                .map(|(hash, link)| {
+                    let link =
+                        link.and_then(|link| link.map_err(|e| FormatError::InvalidData(e.why())));
+                    (hash, link)
+                })
+                .collect(),
+            index: dense.index,
+            torn: dense.torn,
+        }
+    }
+}
+
+/// [`DenseLinks`] with each record's link as [`decode_link`] decodes it: a
+/// link whose name or soft value is not UTF-8 is a record that read.
+#[derive(Debug, Default)]
+pub(crate) struct DenseLinkRecords {
+    pub(crate) records: Vec<(u32, FormatResult<Result<LinkMessage, NotUtf8>>)>,
+    pub(crate) index: Bt2Nodes,
+    torn: bool,
+}
+
+impl DenseLinkRecords {
+    /// See [`DenseLinks::checksum_mismatch`].
+    pub(crate) fn checksum_mismatch(&self) -> bool {
+        self.torn || self.index.checksum_mismatch()
+    }
+}
+
 impl DenseLinks {
     /// Every link, or the first part that did not read.
     pub fn whole(self) -> FormatResult<Vec<LinkMessage>> {
@@ -96,8 +130,17 @@ pub fn read_dense_links<R: BlockReader>(
     ctx: &FormatContext,
     reader: &mut R,
 ) -> FormatResult<DenseLinks> {
+    read_dense_link_records(linfo, ctx, reader).map(DenseLinks::from)
+}
+
+/// [`read_dense_links`], each link as [`decode_link`] decodes it.
+pub(crate) fn read_dense_link_records<R: BlockReader>(
+    linfo: &LinkInfoMessage,
+    ctx: &FormatContext,
+    reader: &mut R,
+) -> FormatResult<DenseLinkRecords> {
     if linfo.fractal_heap_address == UNDEF_ADDR {
-        return Ok(DenseLinks::default());
+        return Ok(DenseLinkRecords::default());
     }
     if linfo.name_btree_address == UNDEF_ADDR {
         return Err(FormatError::InvalidData(
@@ -130,11 +173,11 @@ pub fn read_dense_links<R: BlockReader>(
             let hash = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
             let link = HeapId::parse(&rec[4..4 + FHEAP_ID_LEN], &heap, ctx)
                 .and_then(|id| blocks.object(&id, &heap, ctx, reader))
-                .and_then(|bytes| Ok(LinkMessage::decode(&bytes, ctx)?.0));
+                .and_then(|bytes| Ok(decode_link(&bytes, ctx)?.0));
             (hash, link)
         })
         .collect();
-    Ok(DenseLinks {
+    Ok(DenseLinkRecords {
         records,
         index,
         torn: blocks.checksum_mismatch(),

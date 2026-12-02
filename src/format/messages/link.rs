@@ -322,143 +322,199 @@ impl LinkMessage {
     // ------------------------------------------------------------------ decode
 
     pub fn decode(buf: &[u8], ctx: &FormatContext) -> FormatResult<(Self, usize)> {
-        if buf.len() < 2 {
-            return Err(FormatError::BufferTooShort {
-                needed: 2,
-                available: buf.len(),
-            });
-        }
+        let (link, used) = decode_link(buf, ctx)?;
+        let link = link.map_err(|e| {
+            FormatError::InvalidData(match e {
+                NotUtf8::Name(name) => format!(
+                    "invalid UTF-8 link name: {}",
+                    std::str::from_utf8(&name).unwrap_err()
+                ),
+                NotUtf8::Value { value, .. } => format!(
+                    "invalid UTF-8 soft link target: {}",
+                    std::str::from_utf8(&value).unwrap_err()
+                ),
+            })
+        })?;
+        Ok((link, used))
+    }
+}
 
-        let version = buf[0];
-        if version != VERSION {
-            return Err(FormatError::InvalidVersion(version));
-        }
+/// A link whose name, or soft link value, is not UTF-8. libhdf5 keeps both
+/// as bytes and lists, compares and follows them so (`H5O__link_decode`,
+/// `H5G__ent_to_link`); this crate names a link only in UTF-8.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum NotUtf8 {
+    Name(Vec<u8>),
+    Value { name: String, value: Vec<u8> },
+}
 
-        let flags = buf[1];
-        let name_len_code = flags & FLAG_NAME_LEN_MASK;
-        let has_creation_order = (flags & FLAG_CREATION_ORDER) != 0;
-        let has_link_type = (flags & FLAG_LINK_TYPE) != 0;
-        let has_charset = (flags & FLAG_CHARSET) != 0;
-
-        let mut pos = 2;
-
-        // link type
-        let link_type = if has_link_type {
-            check_len(buf, pos, 1)?;
-            let lt = buf[pos];
-            pos += 1;
-            lt
-        } else {
-            LINK_TYPE_HARD // default
-        };
-
-        // creation order — an 8-byte signed integer (H5Olink.c INT64DECODE),
-        // not 4.
-        let creation_order = if has_creation_order {
-            check_len(buf, pos, 8)?;
-            let v = i64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap());
-            pos += 8;
-            Some(v)
-        } else {
-            None
-        };
-
-        // charset — absent means the file default, `H5T_CSET_ASCII`
-        let cset = if has_charset {
-            check_len(buf, pos, 1)?;
-            let c = CharacterSet::from_code(buf[pos])?;
-            pos += 1;
-            c
-        } else {
-            CharacterSet::Ascii
-        };
-
-        // name length
-        let name_len_size: usize = match name_len_code {
-            0 => 1,
-            1 => 2,
-            2 => 4,
-            _ => 8,
-        };
-        check_len(buf, pos, name_len_size)?;
-        let name_len = crate::format::bytes::to_usize(read_uint(&buf[pos..], name_len_size))?;
-        pos += name_len_size;
-
-        // name
-        check_len(buf, pos, name_len)?;
-        let name = std::str::from_utf8(&buf[pos..pos + name_len])
-            .map_err(|e| FormatError::InvalidData(format!("invalid UTF-8 link name: {}", e)))?
-            .to_string();
-        pos += name_len;
-
-        // target
-        let target = match link_type {
-            LINK_TYPE_HARD => {
-                let sa = ctx.sizeof_addr as usize;
-                check_len(buf, pos, sa)?;
-                let address = read_uint(&buf[pos..], sa);
-                pos += sa;
-                LinkTarget::Hard { address }
+impl NotUtf8 {
+    /// Why this crate cannot present the link.
+    pub(crate) fn why(&self) -> String {
+        match self {
+            Self::Name(name) => format!(
+                "the link '{}' has a name that is not UTF-8",
+                name.escape_ascii()
+            ),
+            Self::Value { name, .. } => {
+                format!("the soft link '{name}' has a value that is not UTF-8")
             }
-            LINK_TYPE_SOFT => {
-                check_len(buf, pos, 2)?;
-                let tlen = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as usize;
-                pos += 2;
-                check_len(buf, pos, tlen)?;
-                let target = std::str::from_utf8(&buf[pos..pos + tlen])
-                    .map_err(|e| {
-                        FormatError::InvalidData(format!("invalid UTF-8 soft link target: {}", e))
-                    })?
-                    .to_string();
-                pos += tlen;
-                LinkTarget::Soft { target }
-            }
-            // User-defined links (64..=255) all carry a u16-prefixed opaque
-            // value; only the external-link class is interpreted here. A type
-            // below the user-defined range is not a link libhdf5 would have
-            // written (`H5O__link_decode` rejects it too).
-            ud if ud >= LINK_TYPE_EXTERNAL => {
-                check_len(buf, pos, 2)?;
-                let ulen = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as usize;
-                pos += 2;
-                check_len(buf, pos, ulen)?;
-                let udata = &buf[pos..pos + ulen];
-                pos += ulen;
-                if ud == LINK_TYPE_EXTERNAL {
-                    // `H5O__link_decode` refuses only a value under 3 bytes.
-                    match decode_external_udata(udata) {
-                        Ok((file, path)) => LinkTarget::External { file, path },
-                        Err(e) if udata.len() < 3 => return Err(e),
-                        Err(_) => LinkTarget::UserDefined {
-                            link_type: ud,
-                            udata: udata.to_vec(),
-                        },
-                    }
-                } else {
-                    LinkTarget::UserDefined {
+        }
+    }
+
+    /// The name's bytes, which a lookup compares.
+    pub(crate) fn name(&self) -> &[u8] {
+        match self {
+            Self::Name(name) => name,
+            Self::Value { name, .. } => name.as_bytes(),
+        }
+    }
+}
+
+/// Decode a link message as `H5O__link_decode` does, which takes its name
+/// and a soft link's value as bytes: a link this crate cannot name is the
+/// inner `Err`, the message failing to decode the outer one.
+pub(crate) fn decode_link(
+    buf: &[u8],
+    ctx: &FormatContext,
+) -> FormatResult<(Result<LinkMessage, NotUtf8>, usize)> {
+    if buf.len() < 2 {
+        return Err(FormatError::BufferTooShort {
+            needed: 2,
+            available: buf.len(),
+        });
+    }
+
+    let version = buf[0];
+    if version != VERSION {
+        return Err(FormatError::InvalidVersion(version));
+    }
+
+    let flags = buf[1];
+    let name_len_code = flags & FLAG_NAME_LEN_MASK;
+    let has_creation_order = (flags & FLAG_CREATION_ORDER) != 0;
+    let has_link_type = (flags & FLAG_LINK_TYPE) != 0;
+    let has_charset = (flags & FLAG_CHARSET) != 0;
+
+    let mut pos = 2;
+
+    // link type
+    let link_type = if has_link_type {
+        check_len(buf, pos, 1)?;
+        let lt = buf[pos];
+        pos += 1;
+        lt
+    } else {
+        LINK_TYPE_HARD // default
+    };
+
+    // creation order — an 8-byte signed integer (H5Olink.c INT64DECODE),
+    // not 4.
+    let creation_order = if has_creation_order {
+        check_len(buf, pos, 8)?;
+        let v = i64::from_le_bytes(buf[pos..pos + 8].try_into().unwrap());
+        pos += 8;
+        Some(v)
+    } else {
+        None
+    };
+
+    // charset — absent means the file default, `H5T_CSET_ASCII`
+    let cset = if has_charset {
+        check_len(buf, pos, 1)?;
+        let c = CharacterSet::from_code(buf[pos])?;
+        pos += 1;
+        c
+    } else {
+        CharacterSet::Ascii
+    };
+
+    // name length
+    let name_len_size: usize = match name_len_code {
+        0 => 1,
+        1 => 2,
+        2 => 4,
+        _ => 8,
+    };
+    check_len(buf, pos, name_len_size)?;
+    let name_len = crate::format::bytes::to_usize(read_uint(&buf[pos..], name_len_size))?;
+    pos += name_len_size;
+
+    // name
+    check_len(buf, pos, name_len)?;
+    let name = buf[pos..pos + name_len].to_vec();
+    pos += name_len;
+
+    // target; a soft link's value that is not UTF-8 as its bytes
+    let target = match link_type {
+        LINK_TYPE_HARD => {
+            let sa = ctx.sizeof_addr as usize;
+            check_len(buf, pos, sa)?;
+            let address = read_uint(&buf[pos..], sa);
+            pos += sa;
+            Ok(LinkTarget::Hard { address })
+        }
+        LINK_TYPE_SOFT => {
+            check_len(buf, pos, 2)?;
+            let tlen = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as usize;
+            pos += 2;
+            check_len(buf, pos, tlen)?;
+            let value = buf[pos..pos + tlen].to_vec();
+            pos += tlen;
+            String::from_utf8(value)
+                .map(|target| LinkTarget::Soft { target })
+                .map_err(std::string::FromUtf8Error::into_bytes)
+        }
+        // User-defined links (64..=255) all carry a u16-prefixed opaque
+        // value; only the external-link class is interpreted here. A type
+        // below the user-defined range is not a link libhdf5 would have
+        // written (`H5O__link_decode` rejects it too).
+        ud if ud >= LINK_TYPE_EXTERNAL => {
+            check_len(buf, pos, 2)?;
+            let ulen = u16::from_le_bytes([buf[pos], buf[pos + 1]]) as usize;
+            pos += 2;
+            check_len(buf, pos, ulen)?;
+            let udata = &buf[pos..pos + ulen];
+            pos += ulen;
+            Ok(if ud == LINK_TYPE_EXTERNAL {
+                // `H5O__link_decode` refuses only a value under 3 bytes.
+                match decode_external_udata(udata) {
+                    Ok((file, path)) => LinkTarget::External { file, path },
+                    Err(e) if udata.len() < 3 => return Err(e),
+                    Err(_) => LinkTarget::UserDefined {
                         link_type: ud,
                         udata: udata.to_vec(),
-                    }
+                    },
                 }
-            }
-            other => {
-                return Err(FormatError::InvalidData(format!(
-                    "unknown link type {}",
-                    other
-                )));
-            }
-        };
+            } else {
+                LinkTarget::UserDefined {
+                    link_type: ud,
+                    udata: udata.to_vec(),
+                }
+            })
+        }
+        other => {
+            return Err(FormatError::InvalidData(format!(
+                "unknown link type {}",
+                other
+            )));
+        }
+    };
 
-        Ok((
-            Self {
-                name,
-                target,
-                creation_order,
-                cset,
-            },
-            pos,
-        ))
-    }
+    let name = match String::from_utf8(name) {
+        Ok(name) => name,
+        Err(e) => return Ok((Err(NotUtf8::Name(e.into_bytes())), pos)),
+    };
+    let link = match target {
+        Ok(target) => Ok(LinkMessage {
+            name,
+            target,
+            creation_order,
+            cset,
+        }),
+        Err(value) => Err(NotUtf8::Value { name, value }),
+    };
+    Ok((link, pos))
 }
 
 // ========================================================================= helpers

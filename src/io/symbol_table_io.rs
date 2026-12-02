@@ -23,8 +23,8 @@ use std::cmp::Ordering;
 use crate::format::btree_v1::{check_child_level, BTreeV1Node};
 use crate::format::free_space::FreeSpaceClass;
 use crate::format::local_heap::{
-    check_free_list, local_heap_get_string, local_heap_header_size, local_heap_offset_into,
-    LocalHeapHeader, LocalHeapImage, LOCAL_HEAP_FREE_NULL,
+    check_free_list, local_heap_get_bytes, local_heap_get_string, local_heap_header_size,
+    local_heap_offset_into, LocalHeapHeader, LocalHeapImage, LOCAL_HEAP_FREE_NULL,
 };
 use crate::format::superblock::{SymbolTableCache, SymbolTableEntry};
 use crate::format::symbol_table::SymbolTableNode;
@@ -294,7 +294,7 @@ impl StabTree {
     /// does not read: a child, an entry's name, or a soft link's value
     /// (H5Gnode.c:733-760 at eeba6ab8).
     pub(crate) fn why(&self) -> Option<String> {
-        let read = |offset: u64| local_heap_get_string(&self.heap, offset).err();
+        let read = |offset: u64| local_heap_get_bytes(&self.heap, offset).err();
         self.leaves().into_iter().find_map(|leaf| match leaf {
             Err(why) => Some(why.to_string()),
             Ok(leaf) => leaf.entries.iter().find_map(|e| {
@@ -447,7 +447,7 @@ impl StabLeaf {
                 Ordering::Greater => lt = idx + 1,
                 Ordering::Equal => {
                     if let SymbolTableCache::SoftLink { value_offset } = entry.cache {
-                        local_heap_get_string(heap, value_offset as u64)
+                        local_heap_get_bytes(heap, value_offset as u64)
                             .map_err(|e| e.to_string())?;
                     }
                     return Ok(Some(idx));

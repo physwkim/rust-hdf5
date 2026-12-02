@@ -16,7 +16,7 @@ use crate::format::creation_order::CreationOrder;
 use crate::format::global_heap::{
     decode_vlen_reference, vlen_reference_size, GlobalHeapCollection, GCOL_MIN_SIZE,
 };
-use crate::format::local_heap::{local_heap_get_bytes, local_heap_get_string};
+use crate::format::local_heap::local_heap_get_bytes;
 use crate::format::messages::attr_info::AttributeInfoMessage;
 use crate::format::messages::attribute::{AttributeEntry, AttributeMessage};
 use crate::format::messages::data_layout::DataLayoutMessage;
@@ -27,8 +27,8 @@ use crate::format::messages::fill_value::{
     try_tiled_fill, DecodedFill, FillState, FILL_TIME_NEVER,
 };
 use crate::format::messages::filter::{self, FilterPipeline};
-use crate::format::messages::link::LinkMessage;
 use crate::format::messages::link::LinkTarget;
+use crate::format::messages::link::{decode_link, LinkMessage, NotUtf8};
 use crate::format::messages::link_info::LinkInfoMessage;
 use crate::format::messages::shared::MessageStorage;
 use crate::format::messages::superblock_ext::{
@@ -611,6 +611,8 @@ struct Catalog {
     /// Groups whose links the walk could not read whole, keyed by group path
     /// (no leading `/`, the root `""`). The links it did read are in `links`.
     unread: std::collections::HashMap<String, Unread>,
+    /// Groups holding links this crate cannot name, keyed by group path.
+    unnamed: std::collections::HashMap<String, Unnamed>,
     /// The links in `links` whose info does not build
     /// ([`LinkTarget::info_error`]), keyed the same way.
     link_info_errors: std::collections::BTreeMap<String, &'static str>,
@@ -637,7 +639,7 @@ enum Unread {
     /// a record's heap object that did not read (`H5G__dense_lookup`,
     /// H5Gdense.c:510 at eeba6ab8), and why the listing fails.
     Index {
-        index: NameIndex<String>,
+        index: NameIndex<Vec<u8>>,
         why: String,
     },
 }
@@ -662,13 +664,24 @@ impl Unread {
                 .search(
                     name,
                     crate::format::dense_link::name_hash(name),
-                    String::as_str,
+                    Vec::as_slice,
                     |_| {},
                 )
                 .err()
                 .map(str::to_string),
         }
     }
+}
+
+/// The links of one group this crate cannot name ([`NotUtf8`]), which
+/// libhdf5 lists, looks up and follows by their bytes.
+#[derive(Debug, Default)]
+struct Unnamed {
+    /// Why the group's listing fails: the first such link the walk met.
+    why: String,
+    /// Those whose name is UTF-8, a soft link whose value is not, with why a
+    /// lookup of the link fails.
+    names: std::collections::BTreeMap<String, String>,
 }
 
 /// The error a traversal of the user-defined link `link` (no leading `/`) of
@@ -864,6 +877,19 @@ impl<'a> CatalogWalk<'a> {
         self.catalog
     }
 
+    /// Record that the group at `prefix` holds `link`, which this crate
+    /// cannot name; the walk goes on past it, as libhdf5's does.
+    fn unnamed(&mut self, prefix: &str, link: NotUtf8) {
+        let why = link.why();
+        let group = self.catalog.unnamed.entry(prefix.to_string()).or_default();
+        if group.why.is_empty() {
+            group.why.clone_from(&why);
+        }
+        if let NotUtf8::Value { name, .. } = link {
+            group.names.insert(name, why);
+        }
+    }
+
     /// Enumerate one group's children, choosing the storage from what this
     /// group's own header declares.
     ///
@@ -887,19 +913,30 @@ impl<'a> CatalogWalk<'a> {
                             .walk_stop()
                             .map(|(at, why)| (at, why.to_string()));
                         let mut links = Vec::new();
+                        let mut unnamed = Vec::new();
                         let records: Vec<_> = dense
                             .records
                             .into_iter()
                             .map(|(hash, link)| match link {
-                                Ok(link) => {
-                                    let name = link.name.clone();
-                                    links.push(link);
+                                Ok(Ok(link)) => {
+                                    let name = link.name.clone().into_bytes();
+                                    links.push(Some(link));
+                                    (hash, Ok(name))
+                                }
+                                Ok(Err(link)) => {
+                                    let name = link.name().to_vec();
+                                    links.push(None);
+                                    unnamed.push(link);
                                     (hash, Ok(name))
                                 }
                                 Err(e) => (hash, Err(e.to_string())),
                             })
                             .collect();
-                        self.list(prefix, &info, &links);
+                        for link in unnamed {
+                            self.unnamed(prefix, link);
+                        }
+                        let listed: Vec<LinkMessage> = links.iter().flatten().cloned().collect();
+                        self.list(prefix, &info, &listed);
                         let why = records.iter().find_map(|(_, r)| r.as_ref().err().cloned());
                         let why = why.or(node);
                         let index = NameIndex {
@@ -919,7 +956,7 @@ impl<'a> CatalogWalk<'a> {
                                 self.stop_at(self.catalog.reached.len(), why);
                             }
                             let link = match record {
-                                Ok(_) => links.next(),
+                                Ok(_) => links.next().flatten(),
                                 Err(e) => {
                                     self.stop_at(self.catalog.reached.len(), e);
                                     None
@@ -931,7 +968,7 @@ impl<'a> CatalogWalk<'a> {
                             let hash = crate::format::dense_link::name_hash(&link.name);
                             if why.is_some() {
                                 let missed =
-                                    match index.search(&link.name, hash, String::as_str, |_| {}) {
+                                    match index.search(&link.name, hash, Vec::as_slice, |_| {}) {
                                         Ok(Some(_)) => None,
                                         Ok(None) => Some("its own lookup does not find it"),
                                         Err(e) => Some(e),
@@ -955,8 +992,9 @@ impl<'a> CatalogWalk<'a> {
                 let mut links = Vec::new();
                 let mut unread = None;
                 for m in header.read_messages().filter(|m| m.msg_type == MSG_LINK) {
-                    match LinkMessage::decode(&m.data, self.ctx()) {
-                        Ok((link, _)) => links.push(link),
+                    match decode_link(&m.data, self.ctx()) {
+                        Ok((Ok(link), _)) => links.push(link),
+                        Ok((Err(link), _)) => self.unnamed(prefix, link),
                         Err(e) => {
                             unread = Some(Unread::All(e.to_string()));
                             break;
@@ -1045,7 +1083,7 @@ impl<'a> CatalogWalk<'a> {
                 Err(e) => return Some(Unread::All(e.to_string())),
             };
         let read =
-            |offset: u64| local_heap_get_string(tree.heap(), offset).map_err(|e| e.to_string());
+            |offset: u64| local_heap_get_bytes(tree.heap(), offset).map_err(|e| e.to_string());
         // The search for a name by address visits the tree in order and
         // fails at the first node or entry that does not read
         // (H5Gnode.c:919-934 at eeba6ab8).
@@ -1079,7 +1117,26 @@ impl<'a> CatalogWalk<'a> {
                 if name.is_empty() {
                     continue;
                 }
-                let full_name = join_path(prefix, &name);
+                let name = match std::str::from_utf8(name) {
+                    Ok(name) => name,
+                    Err(_) => {
+                        self.unnamed(prefix, NotUtf8::Name(name.to_vec()));
+                        continue;
+                    }
+                };
+                let value = match value {
+                    Some(Ok(value)) => match std::str::from_utf8(value) {
+                        Ok(value) => Some(Ok(value.to_string())),
+                        Err(_) => {
+                            let (name, value) = (name.to_string(), value.to_vec());
+                            self.unnamed(prefix, NotUtf8::Value { name, value });
+                            continue;
+                        }
+                    },
+                    Some(Err(why)) => Some(Err(why)),
+                    None => None,
+                };
+                let full_name = join_path(prefix, name);
                 if value.as_ref().is_none_or(Result::is_ok) {
                     self.catalog
                         .members
@@ -1090,11 +1147,11 @@ impl<'a> CatalogWalk<'a> {
                             object: value.is_none().then_some(entry.obj_header_addr),
                         });
                 }
-                if !tree.finds(leaf, i, &name) {
+                if !tree.finds(leaf, i, name) {
                     // A visit looks each hard link up by its name before it
                     // goes on (H5Gint.c:1053 at eeba6ab8).
                     if value.is_none() {
-                        let why = tree.lookup(&name).err();
+                        let why = tree.lookup(name).err();
                         self.stop_at(
                             self.catalog.reached.len(),
                             why.as_deref().unwrap_or("its own lookup does not find it"),
@@ -2259,6 +2316,9 @@ pub struct Hdf5Reader {
     /// (no leading `/`, the root `""`): their listing fails, and so does a
     /// lookup that reaches what did not read ([`Self::traverse`]).
     unread: std::collections::HashMap<String, Unread>,
+    /// Groups holding links this crate cannot name, keyed by group path:
+    /// their listing fails, and so does a lookup of such a link.
+    unnamed: std::collections::HashMap<String, Unnamed>,
     /// The links in `links` whose info does not build, with why: they exist
     /// and traversal meets them, but their class and their group's listing
     /// fail, as `H5Lget_info` and `H5Literate` do.
@@ -4511,6 +4571,7 @@ impl Hdf5Reader {
             group_aliases: file.group_aliases,
             links: file.links,
             unread: Default::default(),
+            unnamed: Default::default(),
             link_info_errors: file.link_info_errors,
             members: Default::default(),
             datatypes: Default::default(),
@@ -4547,6 +4608,7 @@ impl Hdf5Reader {
             group_aliases: _,
             links: _,
             unread: _,
+            unnamed: _,
             link_info_errors: _,
             members: _,
             path: _,
@@ -4661,6 +4723,7 @@ impl Hdf5Reader {
         self.unreadable.extend(catalog.unreadable);
         self.unloaded.extend(catalog.unloaded);
         self.unread.extend(catalog.unread);
+        self.unnamed.extend(catalog.unnamed);
         self.link_info_errors.extend(catalog.link_info_errors);
         self.group_attributes.extend(catalog.group_attributes);
         self.group_link_storage.extend(catalog.group_link_storage);
@@ -4748,6 +4811,7 @@ impl Hdf5Reader {
             group_aliases: std::sync::Arc::new(catalog.group_aliases),
             links: std::sync::Arc::new(catalog.links),
             unread: catalog.unread,
+            unnamed: catalog.unnamed,
             link_info_errors: catalog.link_info_errors,
             members: catalog.members,
             datatypes: catalog.datatypes,
@@ -4824,6 +4888,7 @@ impl Hdf5Reader {
             group_aliases: std::sync::Arc::new(catalog.group_aliases),
             links: std::sync::Arc::new(catalog.links),
             unread: catalog.unread,
+            unnamed: catalog.unnamed,
             link_info_errors: catalog.link_info_errors,
             members: catalog.members,
             datatypes: catalog.datatypes,
@@ -5002,11 +5067,11 @@ impl Hdf5Reader {
         handle: &FileHandle,
         ctx: &FormatContext,
         linfo: &LinkInfoMessage,
-    ) -> IoResult<crate::format::dense_link::DenseLinks> {
+    ) -> IoResult<crate::format::dense_link::DenseLinkRecords> {
         Ok(load_dense(
             handle,
-            |br| crate::format::dense_link::read_dense_links(linfo, ctx, br),
-            crate::format::dense_link::DenseLinks::checksum_mismatch,
+            |br| crate::format::dense_link::read_dense_link_records(linfo, ctx, br),
+            crate::format::dense_link::DenseLinkRecords::checksum_mismatch,
         )?)
     }
 
@@ -5699,18 +5764,18 @@ impl Hdf5Reader {
                 }
             }
         }
-        if let Some((group, why)) = self.unread_on(&name) {
-            return Traversal::Refused(unread_error(group, &why));
+        if let Some(e) = self.unread_on(&name) {
+            return Traversal::Refused(e);
         }
         Traversal::Path { path: name, via }
     }
 
-    /// The group whose unread links fail a lookup of `path` (no leading `/`),
-    /// and why: the first component of `path` that is no link the walk read,
-    /// when the group holding it is one whose lookup of that name reaches
-    /// storage that did not read.
-    fn unread_on(&self, path: &str) -> Option<(&str, String)> {
-        if self.unread.is_empty() || path.is_empty() {
+    /// Why a lookup of `path` (no leading `/`) fails at its first component
+    /// that is no link the walk catalogued: the group holding it is one whose
+    /// lookup of that name reaches storage that did not read, or it is a link
+    /// this crate cannot name.
+    fn unread_on(&self, path: &str) -> Option<crate::io::IoError> {
+        if self.unread.is_empty() && self.unnamed.is_empty() || path.is_empty() {
             return None;
         }
         let mut parent = "";
@@ -5718,8 +5783,16 @@ impl Hdf5Reader {
             let prefix = &path[..end];
             if !self.links.contains_key(prefix) {
                 let name = prefix[parent.len()..].trim_start_matches('/');
-                let (group, unread) = self.unread.get_key_value(parent)?;
-                return unread.hides(name).map(|why| (group.as_str(), why));
+                if let Some((group, unread)) = self.unread.get_key_value(parent) {
+                    if let Some(why) = unread.hides(name) {
+                        return Some(unread_error(group, &why));
+                    }
+                }
+                let why = self.unnamed.get(parent)?.names.get(name)?;
+                return Some(crate::io::IoError::Unsupported(format!(
+                    "'{}' cannot be followed: {why}",
+                    absolute_path(prefix)
+                )));
             }
             parent = prefix;
         }
@@ -5731,7 +5804,7 @@ impl Hdf5Reader {
     /// ([`Self::require_kinds`]).
     pub(crate) fn require_visit(&self) -> IoResult<()> {
         let parent = |path: &String| path.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
-        let groups = self.unread.keys().cloned();
+        let groups = self.unread.keys().chain(self.unnamed.keys()).cloned();
         let untold = self
             .members
             .iter()
@@ -5788,6 +5861,13 @@ impl Hdf5Reader {
         let group_path = group_path.trim_start_matches('/');
         if let Some(unread) = self.unread.get(group_path) {
             return Err(unread_error(group_path, unread.why()));
+        }
+        if let Some(unnamed) = self.unnamed.get(group_path) {
+            return Err(crate::io::IoError::Unsupported(format!(
+                "links of '{}' cannot be listed: {}",
+                absolute_path(group_path),
+                unnamed.why
+            )));
         }
         // A listing builds the info of every link it passes
         // (`H5G__iterate_cb`, H5Gint.c:876).
@@ -8067,6 +8147,7 @@ impl Hdf5Reader {
         self.group_aliases = std::sync::Arc::new(catalog.group_aliases);
         self.links = std::sync::Arc::new(catalog.links);
         self.unread = catalog.unread;
+        self.unnamed = catalog.unnamed;
         self.link_info_errors = catalog.link_info_errors;
         self.members = catalog.members;
         self.datatypes = catalog.datatypes;
@@ -9124,7 +9205,7 @@ impl<T> NameIndex<T> {
         &'a self,
         name: &str,
         hash: u32,
-        name_of: impl Fn(&'a T) -> &'a str,
+        name_of: impl Fn(&'a T) -> &'a [u8],
         mut compared: impl FnMut(&'a T),
     ) -> Result<Option<&'a T>, &'a str> {
         match &self.root {
@@ -9138,7 +9219,7 @@ impl<T> NameIndex<T> {
                             std::cmp::Ordering::Equal => {
                                 let record = record.as_ref().map_err(String::as_str)?;
                                 compared(record);
-                                Ok(name.cmp(name_of(record)))
+                                Ok(name.as_bytes().cmp(name_of(record)))
                             }
                             other => Ok(other),
                         }
@@ -9163,7 +9244,7 @@ impl NameIndex<usize> {
             .search(
                 name,
                 crate::format::dense_attr::name_hash(name),
-                |&e| entries[e].name(),
+                |&e| entries[e].name().as_bytes(),
                 |&e| decoded.push(&entries[e]),
             )
             .map(|e| e.map(|&e| &entries[e]));
@@ -10621,7 +10702,7 @@ mod tests {
 mod h5py_debug_tests {
     use super::*;
     use crate::format::btree_v1::BTreeV1Node;
-    use crate::format::local_heap::LocalHeapHeader;
+    use crate::format::local_heap::{local_heap_get_string, LocalHeapHeader};
     use crate::format::symbol_table::SymbolTableNode;
 
     #[test]
