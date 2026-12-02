@@ -8931,6 +8931,33 @@ impl ObjectAttributes {
         }
     }
 
+    /// The entries a lookup by name reaches in a compact set that is not
+    /// whole: those ahead of the first message that does not decode.
+    pub(crate) fn leading(&self) -> &[AttributeEntry] {
+        match self.incomplete.as_ref().map(|gap| &gap.reach) {
+            Some(Reach::Leading(n)) if self.storage == AttributeStorage::Compact => {
+                &self.entries[..*n]
+            }
+            _ => &[],
+        }
+    }
+
+    /// Put `entries` in place of [`leading`](Self::leading) ones.
+    pub(crate) fn replace_leading(&mut self, entries: Vec<AttributeEntry>) {
+        if self.storage != AttributeStorage::Compact {
+            return;
+        }
+        if let Some(Incomplete {
+            reach: Reach::Leading(n),
+            ..
+        }) = &mut self.incomplete
+        {
+            let len = entries.len();
+            self.entries.splice(..*n, entries);
+            *n = len;
+        }
+    }
+
     /// The entries, once the set is known to be whole, borrowed.
     fn complete(&self, owner: &str) -> IoResult<&[AttributeEntry]> {
         match &self.incomplete {

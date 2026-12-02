@@ -141,10 +141,11 @@ fn a_dataset_whose_attributes_do_not_read_is_written() {
     assert!(ds.attr_names().is_err());
 }
 
-/// An attribute written through a handle on a kept object whose own
-/// attribute set does not read, built or opened, is refused, as libhdf5
-/// 1.14.6 and 2.0 refuse it (H5Aint.c:302 at eeba6ab8), and the file keeps
-/// what it had. `tests/kept_attr_writes.rs` writes to the others.
+/// An attribute created on an object whose own attribute set does not read,
+/// through a handle or a setter, is refused, as libhdf5 1.14.6 and 2.0
+/// refuse it: a creation looks the name up through the whole set
+/// (H5Aint.c:302 at eeba6ab8). The file keeps what it had.
+/// `tests/unread_attribute_sets.rs` writes the ones a lookup reaches.
 #[test]
 fn an_attribute_on_a_kept_object_whose_attributes_do_not_read_is_refused() {
     let work = work_copy(LATEST);
@@ -161,10 +162,6 @@ fn an_attribute_on_a_kept_object_whose_attributes_do_not_read_is_refused() {
         errs.push((name, attr.write_object_references(&["/plain"]).unwrap_err()));
     }
     let group = file.root_group().group("in_kept").unwrap();
-    errs.push((
-        "in_kept",
-        group.attr("g").unwrap().write_numeric(&1i32).unwrap_err(),
-    ));
     errs.push(("in_kept", group.set_attr_numeric("zz", &1i32).unwrap_err()));
     for (name, err) in errs {
         assert!(
