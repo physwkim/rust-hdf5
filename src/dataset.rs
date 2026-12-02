@@ -4511,7 +4511,9 @@ pub(crate) mod numeric {
     use crate::error::{Hdf5Error, Result};
     use crate::format::float_conv::{self, FloatFields};
     use crate::format::messages::datatype::{ByteOrder, DatatypeMessage, IeeeFormat};
-    use crate::format::nbit_scaleoffset::IntLayout;
+    use crate::format::nbit_scaleoffset::{
+        byte_swapped, native_float, native_float_type, IntLayout,
+    };
     use crate::io::reader::{read_image_into_new, read_image_into_new_unchecked};
 
     /// The on-disk element shape `classify` accepted.
@@ -4522,11 +4524,16 @@ pub(crate) mod numeric {
             signed: bool,
             byte_order: ByteOrder,
         },
+        /// The native float of its size (little-endian), which libhdf5
+        /// converts to another by a hard cast, or one differing from it in
+        /// byte order alone (big-endian), which libhdf5 swaps into the
+        /// native float of its size (`H5T__conv_order`) and converts to
+        /// another by `H5T__conv_f_f`.
         F16(ByteOrder),
         F32(ByteOrder),
         F64(ByteOrder),
-        /// A float in a layout no Rust float has, of at most 8 bytes (a VAX
-        /// one of 4 or 8), converted as `H5T__conv_f_f` converts it.
+        /// Any other float of at most 8 bytes (a VAX one of 4 or 8),
+        /// converted as `H5T__conv_f_f` converts it.
         Soft(FloatFields, ByteOrder),
     }
 
@@ -4559,8 +4566,10 @@ pub(crate) mod numeric {
         }
         let out = if exponent == 0x1f {
             // Infinity and NaN; shifting the mantissa maps the quiet bit onto
-            // f32's quiet bit and preserves the rest of the payload.
-            (sign << 31) | 0x7f80_0000 | (mantissa << 13)
+            // f32's quiet bit and preserves the rest of the payload, and a
+            // NaN is made quiet, as libhdf5's hard cast makes it.
+            let quiet = if mantissa == 0 { 0 } else { 0x0040_0000 };
+            (sign << 31) | 0x7f80_0000 | quiet | (mantissa << 13)
         } else {
             // Normal: rebias the exponent (127 - 15) and left-align the
             // mantissa.
@@ -4598,6 +4607,9 @@ pub(crate) mod numeric {
                 byte_order,
             });
         }
+        let native_or_swapped = dt.ieee_format().filter(|&format| {
+            native_float(dt).is_some() || byte_swapped(dt, &native_float_type(format)).is_some()
+        });
         match *dt {
             DatatypeMessage::FloatingPoint {
                 size,
@@ -4605,7 +4617,7 @@ pub(crate) mod numeric {
                 exponent_size,
                 mantissa_size,
                 ..
-            } => match (dt.ieee_format(), FloatFields::of(dt)) {
+            } => match (native_or_swapped, FloatFields::of(dt)) {
                 (Some(IeeeFormat::Binary16), _) => Ok(SourceKind::F16(byte_order)),
                 (Some(IeeeFormat::Binary32), _) => Ok(SourceKind::F32(byte_order)),
                 (Some(IeeeFormat::Binary64), _) => Ok(SourceKind::F64(byte_order)),
@@ -4655,24 +4667,44 @@ pub(crate) mod numeric {
                     _ => unreachable!("classify admits 1-, 2-, 4- and 8-byte integers only"),
                 }
             }
-            SourceKind::F16(order) => floats::<2, T>(raw, order, &mut out, |b| {
-                T::from_f32(f16_bits_to_f32(u16::from_le_bytes(b)))
-            }),
-            SourceKind::F32(order) => {
+            SourceKind::F16(ByteOrder::LittleEndian) => {
+                floats::<2, T>(raw, ByteOrder::LittleEndian, &mut out, |b| {
+                    T::from_f32(f16_bits_to_f32(u16::from_le_bytes(b)))
+                })
+            }
+            SourceKind::F32(order)
+                if order == ByteOrder::LittleEndian
+                    || T::NATIVE == Some(SourceKind::F32(ByteOrder::LittleEndian)) =>
+            {
                 floats::<4, T>(raw, order, &mut out, |b| T::from_f32(f32::from_le_bytes(b)))
             }
-            SourceKind::F64(order) => {
+            SourceKind::F64(order)
+                if order == ByteOrder::LittleEndian
+                    || T::NATIVE == Some(SourceKind::F64(ByteOrder::LittleEndian)) =>
+            {
                 floats::<8, T>(raw, order, &mut out, |b| T::from_f64(f64::from_le_bytes(b)))
             }
-            SourceKind::Soft(fields, order) => {
-                let chunks = raw.chunks_exact(fields.size as usize);
-                for (index, (o, e)) in out.iter_mut().zip(chunks).enumerate() {
-                    *o = T::from_float_bits(float_conv::load(e, order), &fields, index)?;
-                }
-                Ok(())
-            }
+            SourceKind::F16(order) => soft(raw, &FloatFields::BINARY16, order, &mut out),
+            SourceKind::F32(order) => soft(raw, &FloatFields::BINARY32, order, &mut out),
+            SourceKind::F64(order) => soft(raw, &FloatFields::BINARY64, order, &mut out),
+            SourceKind::Soft(fields, order) => soft(raw, &fields, order, &mut out),
         }?;
         Ok(out)
+    }
+
+    /// The float elements of `raw`, of layout `fields`, converted to `T` as
+    /// `H5T__conv_f_f` converts them.
+    fn soft<T: Sealed>(
+        raw: &[u8],
+        fields: &FloatFields,
+        order: ByteOrder,
+        out: &mut [T],
+    ) -> Result<()> {
+        let chunks = raw.chunks_exact(fields.size as usize);
+        for (index, (o, e)) in out.iter_mut().zip(chunks).enumerate() {
+            *o = T::from_float_bits(float_conv::load(e, order), fields, index)?;
+        }
+        Ok(())
     }
 
     /// The integer elements of `raw`, `N` bytes each, through lane `L`.

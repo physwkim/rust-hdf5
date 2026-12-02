@@ -111,13 +111,11 @@ fn sources_convert_into_a_reduced_precision_virtual_datatype() {
 /// A big-endian binary32 source and a binary64 one narrowed to binary32.
 #[test]
 fn float_sources_convert_into_the_virtual_datatype() {
-    let mut expected = oracle::<f32>("v_f32");
-    // libhdf5 reads 3.4028235e38 (binary64), which rounds to f32::MAX, as
-    // +inf: its hard double-to-float conversion tests `> FLT_MAX` before it
-    // rounds (H5T_CONV_Ff_CORE, H5Tconv_macros.h:516), where its soft one
-    // (`H5T__conv_f_f`) rounds to f32::MAX. This reads the rounded value.
+    let expected = oracle::<f32>("v_f32");
+    // 3.4028235e38 (binary64), which rounds to f32::MAX, reads as +inf: the
+    // hard double-to-float conversion tests `> FLT_MAX` before it rounds
+    // (H5Tconv_macros.h:620-656 at eeba6ab8).
     assert_eq!(expected[8], f32::INFINITY);
-    expected[8] = f32::MAX;
     check::<f32, f64>("v_f32", &expected);
 }
 

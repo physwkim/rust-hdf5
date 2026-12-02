@@ -40,6 +40,8 @@ impl FloatFields {
         }
     }
 
+    pub(crate) const BINARY16: Self = Self::implied(2, 5, 10, 15);
+
     pub(crate) const BINARY32: Self = Self::implied(4, 8, 23, 127);
 
     pub(crate) const BINARY64: Self = Self::implied(8, 11, 52, 1023);
