@@ -60,6 +60,7 @@ fn every_hdf5plugin_filter_is_named_as_it_registers() {
                 id,
                 flags: 1,
                 cd_values: vec![],
+                name: None,
             }],
         };
         let mut v2 = vec![2, 1];
@@ -70,7 +71,7 @@ fn every_hdf5plugin_filter_is_named_as_it_registers() {
         v2.push(0);
         assert_eq!(pipeline.encode(), v2, "{name}");
         let (decoded, _) = FilterPipeline::decode(&pipeline.encode_v1()).unwrap();
-        assert_eq!(decoded, pipeline, "{name}");
+        assert_eq!(decoded.filters[0].name.as_deref(), Some(name), "{name}");
         let named = &pipeline.encode_v1()[16..];
         assert_eq!(&named[..name.len()], name.as_bytes(), "{name}");
         assert!(named[name.len()..].iter().all(|&b| b == 0), "{name}");
@@ -142,6 +143,7 @@ fn plugin_filters_are_named_as_libhdf5_names_them() {
                         id,
                         flags: 1,
                         cd_values: cd_values.to_vec(),
+                        name: None,
                     }],
                 })
                 .create(name)

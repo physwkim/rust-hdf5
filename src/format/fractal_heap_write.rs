@@ -923,6 +923,7 @@ mod tests {
             id: 200,
             flags,
             cd_values: Vec::new(),
+            name: None,
         }
     }
 
@@ -931,6 +932,7 @@ mod tests {
             id: FILTER_FLETCHER32,
             flags: 0,
             cd_values: Vec::new(),
+            name: None,
         }
     }
 

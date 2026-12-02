@@ -102,6 +102,7 @@ fn a_frame_valid_in_both_layouts_is_read_as_0_7_8s() {
             id: FILTER_BLOSC,
             flags: 0,
             cd_values: vec![2, 2, 1, 128, 9, 0, 0],
+            name: None,
         }],
     };
     let frame = apply_filters(&pipeline, &input).unwrap();
@@ -155,6 +156,7 @@ fn a_frame_of_no_bytes_is_refused() {
             id: FILTER_BLOSC,
             flags: 0,
             cd_values: vec![2, 2, 2, 0, 5, 0],
+            name: None,
         }],
     };
     let frame = [

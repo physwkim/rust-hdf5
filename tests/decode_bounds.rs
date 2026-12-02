@@ -95,6 +95,7 @@ fn pipeline(filters: &[(u16, &[u32])]) -> FilterPipeline {
                 id: *id,
                 flags: 0,
                 cd_values: cd.to_vec(),
+                name: None,
             })
             .collect(),
     }

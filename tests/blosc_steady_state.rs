@@ -105,6 +105,7 @@ fn a_second_same_size_frame_allocates_nothing() {
                         id: FILTER_BLOSC,
                         flags: 0,
                         cd_values: vec![2, 2, 2, nbytes as u32, 5, shuffle, code],
+                        name: None,
                     }],
                 };
                 let (mut c, mut d) = (usize::MAX, usize::MAX);
@@ -149,6 +150,7 @@ fn a_zstd_frame_decodes_after_one_cut_short() {
             id: FILTER_BLOSC,
             flags: 0,
             cd_values: vec![2, 2, 2, nbytes as u32, 5, 0, 5],
+            name: None,
         }],
     };
     let mut out = vec![0u8; nbytes + 16];
@@ -187,6 +189,7 @@ fn a_block_past_the_largest_blosc_makes_is_not_kept() {
                 id: FILTER_BLOSC,
                 flags: 0,
                 cd_values: vec![2, 2, 2, blocksize as u32, 5, 1, 0],
+                name: None,
             }],
         };
         let mut back = vec![0u8; blocksize];
@@ -241,6 +244,7 @@ fn a_zstd_workspace_past_the_kept_bound_is_not_kept() {
                 id: FILTER_BLOSC,
                 flags: 0,
                 cd_values: vec![2, 2, 2, nbytes as u32, clevel, 1, 5],
+                name: None,
             }],
         };
         let mut least = usize::MAX;

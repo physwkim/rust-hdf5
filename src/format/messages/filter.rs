@@ -162,6 +162,14 @@ pub struct Filter {
     pub flags: u16,
     /// Client data values (filter-specific parameters).
     pub cd_values: Vec<u32>,
+    /// The filter's name as `H5Pget_filter2` reports it (H5Pocpl.c:1150-1167
+    /// at eeba6ab8): the one its pipeline message stores, read up to the NUL
+    /// as `H5O__pline_decode` reads it (H5Opline.c:190-210), else the one the
+    /// filter registers under; `None` for an unregistered filter that stores
+    /// none. A filter built in code may leave it `None`: a message is written
+    /// with this name or, without one, the registered one, as
+    /// `H5O__pline_encode` writes it (H5Opline.c:305-317).
+    pub name: Option<String>,
 }
 
 /// A pipeline of data filters applied to chunk data.
@@ -171,6 +179,27 @@ pub struct FilterPipeline {
     pub filters: Vec<Filter>,
 }
 
+impl Filter {
+    /// A filter of `id` named as it registers, as `H5Pget_filter2` names one
+    /// a `H5Pset_*` call appended.
+    fn registered(id: u16, flags: u16, cd_values: Vec<u32>) -> Self {
+        Self {
+            id,
+            flags,
+            cd_values,
+            name: registered_name(id).map(String::from),
+        }
+    }
+
+    /// The name a pipeline message gives the filter: its own, else the one it
+    /// registers under, as `H5O__pline_encode` picks it (H5Opline.c:305-317
+    /// at eeba6ab8), up to the NUL `strlen` stops at.
+    fn stored_name(&self) -> Option<&str> {
+        let name = self.name.as_deref().or_else(|| registered_name(self.id))?;
+        name.split('\0').next()
+    }
+}
+
 impl FilterPipeline {
     /// Create a pipeline with a single deflate (gzip) filter.
     ///
@@ -178,11 +207,11 @@ impl FilterPipeline {
     /// compression, 9 is maximum compression. The HDF5 default is 6.
     pub fn deflate(level: u32) -> Self {
         Self {
-            filters: vec![Filter {
-                id: FILTER_DEFLATE,
-                flags: FLAG_OPTIONAL, // H5Pset_deflate (H5Pocpl.c)
-                cd_values: vec![level],
-            }],
+            filters: vec![Filter::registered(
+                FILTER_DEFLATE,
+                FLAG_OPTIONAL, // H5Pset_deflate (H5Pocpl.c)
+                vec![level],
+            )],
         }
     }
 
@@ -199,11 +228,11 @@ impl FilterPipeline {
     /// dataset's, filled in when the dataset is created.
     pub fn shuffle() -> Self {
         Self {
-            filters: vec![Filter {
-                id: FILTER_SHUFFLE,
-                flags: FLAG_OPTIONAL, // H5Pset_shuffle (H5Pdcpl.c)
-                cd_values: Vec::new(),
-            }],
+            filters: vec![Filter::registered(
+                FILTER_SHUFFLE,
+                FLAG_OPTIONAL, // H5Pset_shuffle (H5Pdcpl.c)
+                Vec::new(),
+            )],
         }
     }
 
@@ -220,11 +249,11 @@ impl FilterPipeline {
     /// Create a pipeline with a single LZ4 filter (registered filter 32004).
     pub fn lz4() -> Self {
         Self {
-            filters: vec![Filter {
-                id: FILTER_LZ4,
-                flags: FLAG_OPTIONAL, // dynamically registered filter (H5Pset_filter)
-                cd_values: vec![],
-            }],
+            filters: vec![Filter::registered(
+                FILTER_LZ4,
+                FLAG_OPTIONAL, // dynamically registered filter (H5Pset_filter)
+                vec![],
+            )],
         }
     }
 
@@ -233,11 +262,11 @@ impl FilterPipeline {
     /// `level` is the compression level (1-22, default 3).
     pub fn zstd(level: u32) -> Self {
         Self {
-            filters: vec![Filter {
-                id: FILTER_ZSTD,
-                flags: FLAG_OPTIONAL, // dynamically registered filter (H5Pset_filter)
-                cd_values: vec![level],
-            }],
+            filters: vec![Filter::registered(
+                FILTER_ZSTD,
+                FLAG_OPTIONAL, // dynamically registered filter (H5Pset_filter)
+                vec![level],
+            )],
         }
     }
 
@@ -249,11 +278,11 @@ impl FilterPipeline {
     /// `None` for a `level` past 9, which `Blosc` refuses.
     pub fn blosc(compressor: BloscCompressor, level: u32, shuffle: BloscShuffle) -> Option<Self> {
         (level <= 9).then(|| Self {
-            filters: vec![Filter {
-                id: FILTER_BLOSC,
-                flags: FLAG_OPTIONAL,
-                cd_values: vec![0, 0, 0, 0, level, shuffle as u32, compressor as u32],
-            }],
+            filters: vec![Filter::registered(
+                FILTER_BLOSC,
+                FLAG_OPTIONAL,
+                vec![0, 0, 0, 0, level, shuffle as u32, compressor as u32],
+            )],
         })
     }
 
@@ -263,12 +292,12 @@ impl FilterPipeline {
     /// and the element size are filled in when the dataset is created.
     pub fn bshuf() -> Self {
         Self {
-            filters: vec![Filter {
-                id: FILTER_BSHUF,
-                flags: FLAG_OPTIONAL, // dynamically registered filter (H5Pset_filter)
+            filters: vec![Filter::registered(
+                FILTER_BSHUF,
+                FLAG_OPTIONAL, // dynamically registered filter (H5Pset_filter)
                 // [block_size, compression]
-                cd_values: vec![0, 0],
-            }],
+                vec![0, 0],
+            )],
         }
     }
 
@@ -278,11 +307,11 @@ impl FilterPipeline {
     /// element size are filled in when the dataset is created.
     pub fn bshuf_lz4() -> Self {
         Self {
-            filters: vec![Filter {
-                id: FILTER_BSHUF,
-                flags: FLAG_OPTIONAL, // dynamically registered filter (H5Pset_filter)
-                cd_values: vec![0, BSHUF_COMPRESS_LZ4],
-            }],
+            filters: vec![Filter::registered(
+                FILTER_BSHUF,
+                FLAG_OPTIONAL, // dynamically registered filter (H5Pset_filter)
+                vec![0, BSHUF_COMPRESS_LZ4],
+            )],
         }
     }
 
@@ -297,11 +326,11 @@ impl FilterPipeline {
     /// for a reduced-precision type, which is what the filter packs.
     pub fn nbit() -> Self {
         Self {
-            filters: vec![Filter {
-                id: FILTER_NBIT,
-                flags: FLAG_OPTIONAL, // H5Pset_nbit (H5Pdcpl.c)
-                cd_values: Vec::new(),
-            }],
+            filters: vec![Filter::registered(
+                FILTER_NBIT,
+                FLAG_OPTIONAL, // H5Pset_nbit (H5Pdcpl.c)
+                Vec::new(),
+            )],
         }
     }
 
@@ -319,11 +348,11 @@ impl FilterPipeline {
     pub fn scaleoffset(scale_type: ScaleType, scale_factor: i32) -> Option<Self> {
         let scale_factor = u32::try_from(scale_factor).ok()?;
         Some(Self {
-            filters: vec![Filter {
-                id: FILTER_SCALEOFFSET,
-                flags: FLAG_OPTIONAL, // H5Pset_scaleoffset (H5Pdcpl.c)
-                cd_values: vec![scale_type as u32, scale_factor],
-            }],
+            filters: vec![Filter::registered(
+                FILTER_SCALEOFFSET,
+                FLAG_OPTIONAL, // H5Pset_scaleoffset (H5Pdcpl.c)
+                vec![scale_type as u32, scale_factor],
+            )],
         })
     }
 
@@ -402,11 +431,9 @@ impl FilterPipeline {
     /// are padded — the name to a multiple of 8 bytes, the array to an even
     /// number of values.
     ///
-    /// The name written is the one the filter is registered under
-    /// (`registered_name`), because that is what `H5O__pline_encode` reaches
-    /// for when the message carries none of its own. A filter this crate has
-    /// no registered name for gets a zero name length, which is what libhdf5
-    /// writes when `H5Z_find` does not resolve the id either.
+    /// The name written is [`Filter::stored_name`]. A filter with none gets
+    /// a zero name length, which is what libhdf5 writes when `H5Z_find` does
+    /// not resolve the id either.
     pub fn encode_v1(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(64);
 
@@ -420,7 +447,7 @@ impl FilterPipeline {
             // The stored length counts the NUL terminator and is rounded up
             // to the 8-byte multiple the name is padded to (`H5O_ALIGN_OLD`,
             // H5Opkg.h:57).
-            let name = registered_name(f.id);
+            let name = f.stored_name();
             let name_len = name.map_or(0, |n| n.len() + 1);
             let padded_len = name_len.div_ceil(8) * 8;
             buf.extend_from_slice(&(padded_len as u16).to_le_bytes());
@@ -459,7 +486,7 @@ impl FilterPipeline {
 
             // Only a filter at or above `H5Z_FILTER_RESERVED` has a name
             // length and name (H5Opline.c:300 at eeba6ab8), unpadded.
-            let name = registered_name(f.id).filter(|_| f.id >= 256);
+            let name = f.stored_name().filter(|_| f.id >= 256);
             if f.id >= 256 {
                 let name_len = name.map_or(0, |n| n.len() + 1);
                 buf.extend_from_slice(&(name_len as u16).to_le_bytes());
@@ -572,8 +599,17 @@ impl FilterPipeline {
             pos += 2;
 
             // Filter name. Version 1 always pads the name to a multiple
-            // of 8 bytes; version 2 stores it unpadded.
+            // of 8 bytes; version 2 stores it unpadded. The name runs to the
+            // first NUL in the rest of the message, wherever the length ends.
+            let mut name = None;
             if name_len > 0 {
+                let rest = buf.get(pos..).unwrap_or_default();
+                let Some(end) = rest.iter().position(|&b| b == 0) else {
+                    return Err(FormatError::InvalidData(
+                        "filter name not null terminated".into(),
+                    ));
+                };
+                name = Some(String::from_utf8_lossy(&rest[..end]).into_owned());
                 let stored_len = if version == 1 {
                     (name_len + 7) & !7
                 } else {
@@ -617,6 +653,7 @@ impl FilterPipeline {
                 id,
                 flags,
                 cd_values,
+                name: name.or_else(|| registered_name(id).map(String::from)),
             });
         }
 
@@ -3932,6 +3969,7 @@ mod tests {
                 id: FILTER_FLETCHER32,
                 flags: FLAG_MANDATORY,
                 cd_values: vec![],
+                name: None,
             }],
         };
         assert_eq!(
@@ -3992,6 +4030,7 @@ mod tests {
                 id: 40000,
                 flags: 0,
                 cd_values: vec![3],
+                name: None,
             }],
         };
         assert_eq!(
@@ -4018,6 +4057,7 @@ mod tests {
                 id,
                 flags: 0,
                 cd_values,
+                name: None,
             }],
         };
         for pipeline in [
@@ -4043,7 +4083,12 @@ mod tests {
             assert_eq!(encoded[1] as usize, pipeline.filters.len(), "{pipeline:?}");
             let (decoded, consumed) = FilterPipeline::decode(&encoded).unwrap();
             assert_eq!(consumed, encoded.len(), "{pipeline:?}");
-            assert_eq!(decoded, pipeline);
+            assert_eq!(decoded.encode_v1(), encoded, "{pipeline:?}");
+            // Version 1 names every filter, by the name it registers under.
+            for (d, f) in decoded.filters.iter().zip(&pipeline.filters) {
+                assert_eq!((d.id, d.flags, &d.cd_values), (f.id, f.flags, &f.cd_values));
+                assert_eq!(d.name.as_deref(), registered_name(f.id), "{pipeline:?}");
+            }
         }
     }
 
@@ -4106,11 +4151,13 @@ mod tests {
                     id: FILTER_SHUFFLE,
                     flags: 0,
                     cd_values: vec![],
+                    name: None,
                 },
                 Filter {
                     id: FILTER_DEFLATE,
                     flags: 0,
                     cd_values: vec![4],
+                    name: None,
                 },
             ],
         };
@@ -4258,11 +4305,13 @@ mod tests {
                         id: FILTER_SHUFFLE,
                         flags: 0,
                         cd_values: vec![8],
+                        name: None,
                     },
                     Filter {
                         id: FILTER_DEFLATE,
                         flags: 0,
                         cd_values: vec![6],
+                        name: None,
                     },
                 ],
             },
@@ -4272,11 +4321,13 @@ mod tests {
                         id: FILTER_DEFLATE,
                         flags: 0,
                         cd_values: vec![6],
+                        name: None,
                     },
                     Filter {
                         id: FILTER_FLETCHER32,
                         flags: 0,
                         cd_values: vec![],
+                        name: None,
                     },
                 ],
             },
@@ -4401,7 +4452,8 @@ mod tests {
             filters: vec![Filter {
                 id: FILTER_SHUFFLE,
                 flags: 0,
-                cd_values: vec![4], // 4-byte elements
+                cd_values: vec![4], // 4-byte elements,
+                name: None,
             }],
         };
         let data: Vec<u8> = (0..64).collect();
@@ -4487,6 +4539,7 @@ mod tests {
                 id: FILTER_FLETCHER32,
                 flags: 0,
                 cd_values: vec![],
+                name: None,
             }],
         };
         let data = b"hello world";
@@ -4505,6 +4558,7 @@ mod tests {
                 id: FILTER_FLETCHER32,
                 flags: 0,
                 cd_values: vec![],
+                name: None,
             }],
         };
         let data: Vec<u8> = (0..8i32).flat_map(|v| v.to_le_bytes()).collect();
@@ -4553,6 +4607,7 @@ mod tests {
                 id: FILTER_SCALEOFFSET,
                 flags,
                 cd_values: vec![],
+                name: None,
             }],
         };
         let chunks: [&[u8]; 2] = [&[1u8; 64], &[2u8; 64]];
@@ -4588,6 +4643,7 @@ mod tests {
                 id: FILTER_LZF,
                 flags: 0,
                 cd_values: vec![4, 0, data.len() as u32],
+                name: None,
             }],
         };
         let compressed = apply_filters(&pipeline, &data).unwrap();
@@ -4649,6 +4705,7 @@ mod tests {
                 id: FILTER_BSHUF,
                 flags: 0,
                 cd_values: vec![0, 0, 4, 0, 0],
+                name: None,
             }],
         };
         let compressed = apply_filters(&pipeline, &data).unwrap();
@@ -4665,6 +4722,7 @@ mod tests {
                 id: FILTER_BSHUF,
                 flags: 0,
                 cd_values: vec![0, 0, 4, 0, 2],
+                name: None,
             }],
         };
         let compressed = apply_filters(&pipeline, &data).unwrap();
@@ -4697,6 +4755,7 @@ mod tests {
                 id: FILTER_BSHUF,
                 flags: 0,
                 cd_values: vec![0, 0, 4, 0, 2],
+                name: None,
             }],
         };
         match reverse_filters(&bshuf, &stream(32, 32)) {
@@ -4710,6 +4769,7 @@ mod tests {
             id: FILTER_BSHUF,
             flags: 0,
             cd_values: vec![0, 0, 0, 0, 0],
+            name: None,
         }
     }
 
@@ -5141,6 +5201,7 @@ mod tests {
                 id: FILTER_BITGROOM,
                 flags: 0,
                 cd_values: vec![3, 4, 0, 0, 0],
+                name: None,
             }],
         };
         let quantized = apply_filters(&pipeline, &data).unwrap();
@@ -5187,6 +5248,7 @@ mod tests {
                 id: FILTER_BITROUND,
                 flags: 0,
                 cd_values: vec![4, 8, 0, 0, 0],
+                name: None,
             }],
         };
         let quantized = apply_filters(&pipeline, &data).unwrap();
@@ -5237,6 +5299,7 @@ mod tests {
                 id: FILTER_LZ4,
                 flags: 0,
                 cd_values: vec![1 << 20],
+                name: None,
             }],
         };
         let compressed = apply_filters(&pipeline, &data).unwrap();
@@ -5268,6 +5331,7 @@ mod tests {
                 id: FILTER_LZ4,
                 flags: 0,
                 cd_values: vec![1024],
+                name: None,
             }],
         };
         let compressed = apply_filters(&pipeline, &data).unwrap();
@@ -5285,6 +5349,7 @@ mod tests {
                 id: FILTER_BZIP2,
                 flags: 0,
                 cd_values: vec![9],
+                name: None,
             }],
         };
         let compressed = apply_filters(&pipeline, &data).unwrap();
@@ -5305,6 +5370,7 @@ mod tests {
                 id: FILTER_BZIP2,
                 flags: 0,
                 cd_values: vec![9],
+                name: None,
             }],
         };
         assert_eq!(apply_filters(&pipeline, &data).unwrap(), c_bytes);
@@ -5321,6 +5387,7 @@ mod tests {
                 id: FILTER_BLOSC,
                 flags: 0,
                 cd_values: vec![2, 2, 4, data.len() as u32, 5, 1, BLOSC_LZ4],
+                name: None,
             }],
         };
         let compressed = apply_filters(&pipeline, &data).unwrap();
@@ -5344,6 +5411,7 @@ mod tests {
                 id: FILTER_BLOSC,
                 flags: 0,
                 cd_values: vec![2, 2, 4, data.len() as u32, 5, 1, BLOSC_BLOSCLZ],
+                name: None,
             }],
         };
         let compressed = apply_filters(&pipeline, &data).unwrap();
@@ -5361,6 +5429,7 @@ mod tests {
                 id: FILTER_BLOSC,
                 flags: 0,
                 cd_values: vec![2, 2, 4, data.len() as u32, 5, 1, BLOSC_LZ4HC],
+                name: None,
             }],
         };
         let compressed = apply_filters(&pipeline, &data).unwrap();
@@ -5378,6 +5447,7 @@ mod tests {
                 id: FILTER_BLOSC,
                 flags: 0,
                 cd_values: vec![2, 2, 4, data.len() as u32, 5, 1, BLOSC_SNAPPY],
+                name: None,
             }],
         };
         let compressed = apply_filters(&pipeline, &data).unwrap();
@@ -5395,6 +5465,7 @@ mod tests {
                 id: FILTER_BLOSC,
                 flags: 0,
                 cd_values: vec![2, 2, 4, data.len() as u32, 5, 1, BLOSC_ZLIB],
+                name: None,
             }],
         };
         let compressed = apply_filters(&pipeline, &data).unwrap();
@@ -5412,6 +5483,7 @@ mod tests {
                 id: FILTER_BLOSC,
                 flags: 0,
                 cd_values: vec![2, 2, 4, data.len() as u32, 5, 1, BLOSC_ZSTD],
+                name: None,
             }],
         };
         let compressed = apply_filters(&pipeline, &data).unwrap();
@@ -5626,6 +5698,7 @@ mod tests {
                     id: FILTER_BLOSC,
                     flags: 0,
                     cd_values: cd.clone(),
+                    name: None,
                 }],
             };
             assert_eq!(reverse_filters(&pipeline, frame).unwrap(), input, "{ctx}");
@@ -5709,6 +5782,7 @@ mod tests {
                     id: FILTER_BLOSC,
                     flags: 0,
                     cd_values: vec![2, 2, 4, nbytes as u32, 5, 1, compcode],
+                    name: None,
                 };
                 let mut room = vec![0u8; nbytes + BLOSC_MAX_OVERHEAD];
                 let len = blosc_compress_into(input, &filter, &mut room).unwrap();
@@ -5743,6 +5817,7 @@ mod tests {
             id: FILTER_SHUFFLE,
             flags: 0,
             cd_values: vec![4],
+            name: None,
         };
         for (cd, kind, nbytes, _) in blosc_fixture_records(blob) {
             if blosc_compformat(cd[6]).is_err() {
@@ -5753,6 +5828,7 @@ mod tests {
                 id: FILTER_BLOSC,
                 flags: 0,
                 cd_values: cd.clone(),
+                name: None,
             };
             for filters in [vec![blosc.clone()], vec![shuffle.clone(), blosc.clone()]] {
                 let pipeline = FilterPipeline { filters };
@@ -5782,6 +5858,7 @@ mod tests {
                 id: FILTER_BLOSC,
                 flags: 0,
                 cd_values: vec![2, 2, 4, 4096, 5, 1, BLOSC_BLOSCLZ],
+                name: None,
             }],
         };
         let noise = blosc_fixture_input(1, 4096, 4);
@@ -5844,11 +5921,13 @@ mod tests {
                     id: FILTER_SHUFFLE,
                     flags: 0,
                     cd_values: vec![8],
+                    name: None,
                 },
                 Filter {
                     id: FILTER_BZIP2,
                     flags: 0,
                     cd_values: vec![9],
+                    name: None,
                 },
             ],
         };
@@ -5874,6 +5953,7 @@ mod tests {
                     id,
                     flags: 0,
                     cd_values: cd.to_vec(),
+                    name: None,
                 }],
             };
             let encoded = pipeline.encode();

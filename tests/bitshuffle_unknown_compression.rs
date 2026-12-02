@@ -69,6 +69,7 @@ fn an_unknown_bitshuffle_compression_writes_the_plain_shuffle() {
                     id: 32008,
                     flags: 1,
                     cd_values: vec![0, c],
+                    name: None,
                 }],
             })
             .create(&format!("c{c}"))

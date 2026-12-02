@@ -24095,6 +24095,7 @@ mod tests {
                 id: 200,
                 flags: 0,
                 cd_values: Vec::new(),
+                name: None,
             }],
         };
         writer.carried.get_mut().insert(

@@ -24,11 +24,13 @@ fn pipeline(unknown_flags: u16) -> FilterPipeline {
                 id: 32013,
                 flags: unknown_flags,
                 cd_values: vec![],
+                name: None,
             },
             Filter {
                 id: FILTER_FLETCHER32,
                 flags: FLAG_MANDATORY,
                 cd_values: vec![],
+                name: None,
             },
         ],
     }
@@ -203,6 +205,7 @@ fn an_optional_compressor_skips_a_chunk_it_cannot_shrink() {
                 id,
                 flags,
                 cd_values: cd_values.clone(),
+                name: None,
             }],
         };
         for (data, mask) in [(&noise, 1), (&vec![0; 2048], 0)] {

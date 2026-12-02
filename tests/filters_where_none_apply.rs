@@ -69,6 +69,7 @@ fn fletcher32() -> FilterPipeline {
             id: FILTER_FLETCHER32,
             flags: FLAG_MANDATORY,
             cd_values: vec![],
+            name: None,
         }],
     }
 }

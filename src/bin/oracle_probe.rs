@@ -2473,6 +2473,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
                     id: FILTER_FLETCHER32,
                     flags: FLAG_MANDATORY,
                     cd_values: vec![],
+                    name: None,
                 }],
             })
         }),
@@ -3224,6 +3225,7 @@ fn szip(options_mask: u32, pixels_per_block: u32) -> FilterPipeline {
             id: FILTER_SZIP,
             flags: FLAG_OPTIONAL,
             cd_values: vec![options_mask, pixels_per_block, 32, 16],
+            name: None,
         }],
     }
 }

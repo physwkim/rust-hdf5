@@ -110,6 +110,7 @@ fn szip(pixels_per_block: u32) -> FilterPipeline {
             id: FILTER_SZIP,
             flags: FLAG_OPTIONAL,
             cd_values: vec![32 | 1 | 128, pixels_per_block],
+            name: None,
         }],
     }
 }

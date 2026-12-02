@@ -239,6 +239,7 @@ fn no_integer_is_vax_and_filters_naming_an_order_refuse_vax() {
             id: FILTER_SZIP,
             flags: FLAG_OPTIONAL,
             cd_values: vec![32 | 1 | 128, 8],
+            name: None,
         }],
     };
     for (size, pipeline, why) in [

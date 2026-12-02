@@ -19,6 +19,7 @@ fn pipeline(id: u16, cd_values: Vec<u32>) -> FilterPipeline {
             id,
             flags: 0,
             cd_values,
+            name: None,
         }],
     }
 }

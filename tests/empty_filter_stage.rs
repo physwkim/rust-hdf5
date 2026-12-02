@@ -12,6 +12,7 @@ fn pipeline(id: u16, cd_values: &[u32]) -> FilterPipeline {
             id,
             flags: FLAG_MANDATORY,
             cd_values: cd_values.to_vec(),
+            name: None,
         }],
     }
 }

@@ -15,6 +15,7 @@ fn mandatory_deflate() -> FilterPipeline {
             id: 1,
             flags: 0,
             cd_values: vec![4],
+            name: None,
         }],
     }
 }
@@ -62,6 +63,7 @@ fn an_extent_of_2_pow_63_is_refused_before_the_filters() {
             id: 4,
             flags: 0,
             cd_values: vec![32, 32],
+            name: None,
         }],
     };
     let err = f
