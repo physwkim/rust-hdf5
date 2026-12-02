@@ -16893,7 +16893,11 @@ impl Hdf5Writer {
             },
         );
 
-        // Write chunks of vlen references with compression
+        // Write chunks of vlen references with compression. Only an empty
+        // dataset's chunk can outsize its data, and it writes no chunk.
+        if raw_data.is_empty() {
+            return Ok(idx);
+        }
         let chunk_byte_size = crate::format::bytes::to_usize(chunk_bytes)?;
         let num_chunks = raw_data.len().div_ceil(chunk_byte_size);
         for chunk_i in 0..num_chunks {
@@ -17006,8 +17010,8 @@ impl Hdf5Writer {
         }
 
         let n_new_frames = strings.len();
-        let current_dim0 = crate::format::bytes::to_usize(dims[0])?;
-        let chunk_dim0 = crate::format::bytes::to_usize(chunk_dims[0])?;
+        let current_dim0 = dims[0];
+        let chunk_dim0 = chunk_dims[0];
         let frame_bytes = ref_size;
 
         // Merge the buffer with the new frames when it is the dataset's tail;
@@ -17015,9 +17019,8 @@ impl Hdf5Writer {
         // recorded place — flush it and start fresh at the current end.
         let taken = { self.ds(ds_index).lock().append.take() };
         let (base_dim0, buffered_frames, mut combined) = match taken {
-            Some(b) if b.base + b.frames == current_dim0 as u64 => {
-                let base = crate::format::bytes::to_usize(b.base)?;
-                (base, crate::format::bytes::to_usize(b.frames)?, b.bytes)
+            Some(b) if b.base + b.frames == current_dim0 => {
+                (b.base, crate::format::bytes::to_usize(b.frames)?, b.bytes)
             }
             Some(b) => {
                 self.write_append_frames(ds_index, b.base, b.frames, &b.bytes)?;
@@ -17034,13 +17037,14 @@ impl Hdf5Writer {
         // append (or the flush at close). The boundary can precede
         // `base_dim0` — a reopened file's flushed partial chunk leaves the
         // base mid-chunk — in which case everything is tail.
-        let last_boundary = ((base_dim0 + total_frames) / chunk_dim0) * chunk_dim0;
-        let write_frames = last_boundary.saturating_sub(base_dim0);
-        let tail_frames = total_frames - write_frames;
+        let logical_dim0 = base_dim0 + total_frames as u64;
+        let tail_frames = usize::try_from(logical_dim0 % chunk_dim0)
+            .map_or(total_frames, |r| r.min(total_frames));
+        let write_frames = total_frames - tail_frames;
         if write_frames > 0 {
             self.write_append_frames(
                 ds_index,
-                base_dim0 as u64,
+                base_dim0,
                 write_frames as u64,
                 &combined[..write_frames * frame_bytes],
             )?;
@@ -17049,16 +17053,15 @@ impl Hdf5Writer {
             let ds = self.ds(ds_index);
             let mut m = ds.lock();
             m.append = Some(AppendBuffer {
-                base: (base_dim0 + write_frames) as u64,
+                base: base_dim0 + write_frames as u64,
                 frames: tail_frames as u64,
                 bytes: combined[write_frames * frame_bytes..].to_vec(),
             });
         }
 
         // Extend dims
-        let logical_dim0 = base_dim0 + total_frames;
         let mut new_dims = dims;
-        new_dims[0] = logical_dim0 as u64;
+        new_dims[0] = logical_dim0;
         self.extend_dataset_inner(ds_index, &new_dims)?;
 
         Ok(())

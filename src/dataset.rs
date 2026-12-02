@@ -3430,10 +3430,10 @@ impl H5Dataset {
                 }
 
                 let n_new_frames = data.len() / frame_elems;
-                let current_dim0 = crate::format::bytes::to_usize(dims[0])?;
+                let current_dim0 = dims[0];
 
                 // Chunk size along first dimension
-                let chunk_dim0 = crate::format::bytes::to_usize(chunk_dims[0])?;
+                let chunk_dim0 = chunk_dims[0];
                 let frame_bytes = frame_elems.checked_mul(es).ok_or_else(|| {
                     Hdf5Error::InvalidState(format!(
                         "a frame of {:?} elements of {es} bytes has more bytes than usize",
@@ -3453,9 +3453,8 @@ impl H5Dataset {
                 // fresh at the current end.
                 let taken = { writer.ds(ds_index).lock().append.take() };
                 let (base_dim0, buffered_frames, mut combined) = match taken {
-                    Some(b) if b.base + b.frames == current_dim0 as u64 => {
-                        let base = crate::format::bytes::to_usize(b.base)?;
-                        (base, crate::format::bytes::to_usize(b.frames)?, b.bytes)
+                    Some(b) if b.base + b.frames == current_dim0 => {
+                        (b.base, crate::format::bytes::to_usize(b.frames)?, b.bytes)
                     }
                     Some(b) => {
                         writer.write_append_frames(ds_index, b.base, b.frames, &b.bytes)?;
@@ -3473,13 +3472,14 @@ impl H5Dataset {
                 // boundary can precede `base_dim0` — a reopened file's
                 // flushed partial chunk leaves the base mid-chunk — in
                 // which case everything is tail.
-                let last_boundary = ((base_dim0 + total_frames) / chunk_dim0) * chunk_dim0;
-                let write_frames = last_boundary.saturating_sub(base_dim0);
-                let tail_frames = total_frames - write_frames;
+                let logical_dim0 = base_dim0 + total_frames as u64;
+                let tail_frames = usize::try_from(logical_dim0 % chunk_dim0)
+                    .map_or(total_frames, |r| r.min(total_frames));
+                let write_frames = total_frames - tail_frames;
                 if write_frames > 0 {
                     writer.write_append_frames(
                         ds_index,
-                        base_dim0 as u64,
+                        base_dim0,
                         write_frames as u64,
                         &combined[..write_frames * frame_bytes],
                     )?;
@@ -3488,16 +3488,15 @@ impl H5Dataset {
                     let ds = writer.ds(ds_index);
                     let mut m = ds.lock();
                     m.append = Some(crate::io::writer::AppendBuffer {
-                        base: (base_dim0 + write_frames) as u64,
+                        base: base_dim0 + write_frames as u64,
                         frames: tail_frames as u64,
                         bytes: combined[write_frames * frame_bytes..].to_vec(),
                     });
                 }
 
                 // Extend dims to include all frames (buffered + new)
-                let logical_dim0 = base_dim0 + total_frames;
                 let mut new_dims: Vec<u64> = dims;
-                new_dims[0] = logical_dim0 as u64;
+                new_dims[0] = logical_dim0;
                 writer.extend_dataset_inner(ds_index, &new_dims)?;
 
                 Ok(())
