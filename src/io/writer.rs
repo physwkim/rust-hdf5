@@ -17604,37 +17604,71 @@ impl Hdf5Writer {
     fn insert_attribute(
         &self,
         target: AttrTarget<'_>,
-        mut attr: AttributeMessage,
+        attr: AttributeMessage,
         origin: AttrOrigin,
     ) -> IoResult<()> {
-        crate::path::require_name(&attr.name)?;
-        // `H5A__create` locates the type it stores (H5Aint.c:350 at eeba6ab8).
-        attr.datatype = attr.datatype.into_located();
-        DataspaceMessage::check_rank(attr.dataspace.dims.len())?;
-        attr.dataspace.check_known_class()?;
-        attr.datatype
-            .check_writable(&self.ctx, self.encoding_libver())?;
-        let change = match origin {
-            Created => Some(AttrChange::Write(
-                &attr.name,
-                &attr.datatype,
-                &attr.dataspace,
-            )),
+        let (name, datatype, dataspace) = (
+            attr.name.clone(),
+            attr.datatype.clone(),
+            attr.dataspace.clone(),
+        );
+        let change = AttrChange::Write(&name, &datatype, &dataspace);
+        self.insert_attribute_with(target, change, origin, || Ok(attr))
+    }
+
+    /// [`insert_attribute`](Self::insert_attribute) of the value `build`
+    /// makes. It runs under the lock that owns the attribute list, once the
+    /// insert has admitted the attribute, so a refused create has allocated
+    /// nothing; a value refused after it is built has its heap objects
+    /// released before the refusal returns.
+    fn insert_attribute_with(
+        &self,
+        target: AttrTarget<'_>,
+        change: AttrChange<'_>,
+        origin: AttrOrigin,
+        build: impl FnOnce() -> IoResult<AttributeMessage>,
+    ) -> IoResult<()> {
+        let (AttrChange::Write(name, ..) | AttrChange::Recreate(name) | AttrChange::Value(name)) =
+            change;
+        crate::path::require_name(name)?;
+        let weighed = match origin {
+            Created => Some(change),
             Rewritten(_) => None,
         };
-        let scope = self.attr_scope(target, change)?;
-        self.record_attr_lookup(scope, &attr.name)?;
-        self.refuse_releasing_attribute(scope, &attr.name)?;
+        let scope = self.attr_scope(target, weighed)?;
+        self.record_attr_lookup(scope, name)?;
+        self.refuse_releasing_attribute(scope, name)?;
         let tracked = self.scope_attr_order(scope).is_tracked();
         // Whatever this name meant before, it means the incoming message now.
-        self.forget_attribute_reference(scope, &attr.name);
+        self.forget_attribute_reference(scope, name);
         // No size gate: an attribute whose message is too large for the
         // 16-bit size field an object header message has spills the object's
         // whole attribute set to dense storage at finalize, exactly as
         // `H5O__attr_create` does. See `attributes_need_dense`.
-        let mut entry = AttributeEntry::from(attr);
         let old = self.with_attr_list(scope, |attrs| {
-            if let Some(pos) = attrs.iter().position(|a| a.name() == entry.name()) {
+            let pos = attrs.iter().position(|a| a.name() == name);
+            if pos.is_none()
+                && matches!(origin, Created)
+                && tracked
+                && creation_index_exhausted(self.attr_info.lock().get(&scope))
+            {
+                return Err(creation_index_error(name));
+            }
+            let mut attr = build()?;
+            // `H5A__create` locates the type it stores (H5Aint.c:350 at eeba6ab8).
+            attr.datatype = attr.datatype.into_located();
+            let checked = DataspaceMessage::check_rank(attr.dataspace.dims.len())
+                .and_then(|()| attr.dataspace.check_known_class())
+                .and_then(|()| {
+                    attr.datatype
+                        .check_writable(&self.ctx, self.encoding_libver())
+                });
+            let mut entry = AttributeEntry::from(attr);
+            if let Err(e) = checked {
+                self.release_attr_vlen(&entry)?;
+                return Err(e.into());
+            }
+            if let Some(pos) = pos {
                 // `H5O__attr_write` replaces an existing attribute's value and
                 // leaves its `crt_idx` alone: the attribute was not created
                 // again, so its creation index does not move.
@@ -17654,9 +17688,6 @@ impl Hdf5Writer {
                         .unwrap_or(AttrPhaseChange::DEFAULT)
                         .max_compact;
                     let mut infos = self.attr_info.lock();
-                    if tracked && creation_index_exhausted(infos.get(&scope)) {
-                        return Err(creation_index_error(entry.name()));
-                    }
                     let info = infos.entry(scope).or_default();
                     info.dense |= info.nattrs == u64::from(max_compact);
                     info.nattrs += 1;
@@ -17803,16 +17834,15 @@ impl Hdf5Writer {
         name: &str,
         value: &str,
     ) -> IoResult<()> {
-        let origin = self.evict_for_value(
-            target,
-            AttrChange::Write(
-                name,
-                &DatatypeMessage::vlen_string_utf8(),
-                &DataspaceMessage::scalar(),
-            ),
-        )?;
-        let attr = self.vlen_string_attribute(name, value)?;
-        self.insert_attribute(target, attr, origin)
+        let change = AttrChange::Write(
+            name,
+            &DatatypeMessage::vlen_string_utf8(),
+            &DataspaceMessage::scalar(),
+        );
+        let origin = self.evict_attr(target, change)?;
+        self.insert_attribute_with(target, change, origin, || {
+            self.vlen_string_attribute(name, value)
+        })
     }
 
     /// The array counterpart of
@@ -17825,12 +17855,12 @@ impl Hdf5Writer {
         dims: &[u64],
     ) -> IoResult<()> {
         let dataspace = DataspaceMessage::extent(dims, None)?;
-        let origin = self.evict_for_value(
-            target,
-            AttrChange::Write(name, &DatatypeMessage::vlen_string_utf8(), &dataspace),
-        )?;
-        let attr = self.vlen_string_array_attribute(name, values, dataspace)?;
-        self.insert_attribute(target, attr, origin)
+        let datatype = DatatypeMessage::vlen_string_utf8();
+        let change = AttrChange::Write(name, &datatype, &dataspace);
+        let origin = self.evict_attr(target, change)?;
+        self.insert_attribute_with(target, change, origin, || {
+            self.vlen_string_array_attribute(name, values, dataspace.clone())
+        })
     }
 
     /// Set an attribute on `target` whose value is the object references
@@ -18285,43 +18315,42 @@ impl Hdf5Writer {
             base: Box::new(DatatypeMessage::object_reference(&self.ctx)),
         };
         let dataspace = DataspaceMessage::simple(&[lists.len() as u64]);
-        let origin = self.evict_for_value(
-            target,
-            AttrChange::Write(DIMENSION_LIST, &datatype, &dataspace),
-        )?;
-        let sa = self.ctx.sizeof_addr as usize;
-        let blobs: Vec<Vec<u8>> = lists.iter().map(|l| vec![0u8; l.len() * sa]).collect();
-        let items: Vec<&[u8]> = blobs.iter().map(Vec::as_slice).collect();
-        let placements = self.insert_vlen_objects(&items)?;
+        let change = AttrChange::Write(DIMENSION_LIST, &datatype, &dataspace);
+        let origin = self.evict_attr(target, change)?;
+        self.insert_attribute_with(target, change, origin, || {
+            let sa = self.ctx.sizeof_addr as usize;
+            let blobs: Vec<Vec<u8>> = lists.iter().map(|l| vec![0u8; l.len() * sa]).collect();
+            let items: Vec<&[u8]> = blobs.iter().map(Vec::as_slice).collect();
+            let placements = self.insert_vlen_objects(&items)?;
 
-        let mut data = Vec::with_capacity(lists.len() * vlen_reference_size(&self.ctx));
-        let mut pending = self.pending_heap_references.lock();
-        for (axis, &(collection, index)) in placements.iter().enumerate() {
-            for (k, path) in lists[axis].iter().enumerate() {
-                pending.push(PendingHeapReference {
+            let mut data = Vec::with_capacity(lists.len() * vlen_reference_size(&self.ctx));
+            let mut pending = self.pending_heap_references.lock();
+            for (axis, &(collection, index)) in placements.iter().enumerate() {
+                for (k, path) in lists[axis].iter().enumerate() {
+                    pending.push(PendingHeapReference {
+                        collection,
+                        index,
+                        token_offset: k * sa,
+                        target: PendingHeapTarget::Object(path.clone()),
+                    });
+                }
+                data.extend_from_slice(&encode_vlen_reference(
+                    vlen_seq_len(lists[axis].len())?,
                     collection,
-                    index,
-                    token_offset: k * sa,
-                    target: PendingHeapTarget::Object(path.clone()),
-                });
+                    u32::from(index),
+                    &self.ctx,
+                ));
             }
-            data.extend_from_slice(&encode_vlen_reference(
-                vlen_seq_len(lists[axis].len())?,
-                collection,
-                u32::from(index),
-                &self.ctx,
-            ));
-        }
-        drop(pending);
+            drop(pending);
 
-        let attr = AttributeMessage {
-            name: DIMENSION_LIST.to_string(),
-            cset: 0,
-            datatype,
-            dataspace,
-            data,
-        };
-        self.insert_attribute(target, attr, origin)
+            Ok(AttributeMessage {
+                name: DIMENSION_LIST.to_string(),
+                cset: 0,
+                datatype: datatype.clone(),
+                dataspace: dataspace.clone(),
+                data,
+            })
+        })
     }
 
     /// Scale `dsid`'s `REFERENCE_LIST` as (dataset path, axis) pairs; empty
@@ -18553,29 +18582,6 @@ impl Hdf5Writer {
         };
         let origin = Rewritten(old.creation_index());
         self.release_attr_vlen(&old)?;
-        Ok(origin)
-    }
-
-    /// [`evict_attr`](Self::evict_attr) for a write that allocates its value
-    /// before inserting it: a create the object has no creation index left
-    /// for is refused here, before anything is allocated.
-    fn evict_for_value(
-        &self,
-        target: AttrTarget<'_>,
-        change: AttrChange<'_>,
-    ) -> IoResult<AttrOrigin> {
-        let origin = self.evict_attr(target, change)?;
-        if let Created = origin {
-            let (AttrChange::Write(name, ..)
-            | AttrChange::Recreate(name)
-            | AttrChange::Value(name)) = change;
-            let scope = self.target_scope(target)?;
-            if self.scope_attr_order(scope).is_tracked()
-                && creation_index_exhausted(self.attr_info.lock().get(&scope))
-            {
-                return Err(creation_index_error(name));
-            }
-        }
         Ok(origin)
     }
 

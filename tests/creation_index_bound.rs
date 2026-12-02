@@ -92,3 +92,60 @@ fn a_refused_attribute_create_leaves_nothing_behind() {
     std::fs::remove_file(&refused).ok();
     assert!(a == b, "the refused creates changed the file");
 }
+
+/// Two creates racing for the last index on "edge": one lands, and the
+/// file the other's refusal leaves is the one it leaves when the two run
+/// one after the other, so the loser allocated nothing for its value.
+#[cfg(feature = "threadsafe")]
+#[test]
+fn a_create_refused_in_a_race_for_the_last_index_leaves_nothing_behind() {
+    use std::collections::HashMap;
+
+    type Create = fn(&rust_hdf5::H5Group, &str) -> rust_hdf5::Result<()>;
+    let string: Create = |g, n| g.set_attr_string(n, "a value held in the global heap");
+    let numeric: Create = |g, n| g.set_attr_numeric(n, &7i32);
+    for (pair, creates) in [("strings", [string, string]), ("mixed", [string, numeric])] {
+        let names = ["x", "y"];
+        let mut sequential = HashMap::new();
+        for (first, second) in [(0, 1), (1, 0)] {
+            let path = work_copy(&format!("race_{pair}_{first}"));
+            let file = H5File::open_rw(&path).unwrap();
+            let g = file.root_group().group("edge").unwrap();
+            creates[first](&g, names[first]).unwrap();
+            assert!(creates[second](&g, names[second]).is_err());
+            drop(g);
+            file.close().unwrap();
+            sequential.insert(names[first], std::fs::read(&path).unwrap());
+            std::fs::remove_file(&path).unwrap();
+        }
+        for round in 0..100 {
+            let path = work_copy(&format!("race_{pair}"));
+            let file = H5File::open_rw(&path).unwrap();
+            let barrier = std::sync::Barrier::new(2);
+            let landed: Vec<&str> = std::thread::scope(|s| {
+                let racers: Vec<_> = (0..2)
+                    .map(|i| {
+                        let (file, barrier) = (&file, &barrier);
+                        s.spawn(move || {
+                            let g = file.root_group().group("edge").unwrap();
+                            barrier.wait();
+                            creates[i](&g, names[i]).is_ok().then_some(names[i])
+                        })
+                    })
+                    .collect();
+                racers
+                    .into_iter()
+                    .filter_map(|r| r.join().unwrap())
+                    .collect()
+            });
+            file.close().unwrap();
+            assert_eq!(landed.len(), 1, "{pair} round {round}: {landed:?}");
+            assert!(
+                std::fs::read(&path).unwrap() == sequential[landed[0]],
+                "{pair} round {round}: '{}' landed, and the refused create left bytes behind",
+                landed[0]
+            );
+            std::fs::remove_file(&path).unwrap();
+        }
+    }
+}
