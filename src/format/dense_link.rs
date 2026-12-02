@@ -18,7 +18,7 @@
 
 use crate::format::checksum::checksum_metadata;
 use crate::format::chunk_index::btree_v2::{
-    collect_btree_v2_records, Bt2Header, Bt2Tree, BT2_SPLIT_PERCENT, BT2_TYPE_GRP_CORDER,
+    read_btree_v2_nodes, Bt2Header, Bt2Nodes, Bt2Tree, BT2_SPLIT_PERCENT, BT2_TYPE_GRP_CORDER,
     BT2_TYPE_GRP_NAME,
 };
 use crate::format::creation_order::CreationOrder;
@@ -51,38 +51,41 @@ pub fn name_hash(name: &str) -> u32 {
     checksum_metadata(name.as_bytes())
 }
 
-/// The links a group keeps in dense storage, as far as their heap objects
-/// read.
+/// The links a group keeps in dense storage, as far as its name index and
+/// their heap objects read.
 #[derive(Debug, Default)]
 pub struct DenseLinks {
-    /// Every link whose heap object read, in name-index (hash) order, the
-    /// order `H5Literate2` walks with `H5_INDEX_NAME`.
-    pub links: Vec<LinkMessage>,
-    /// The name hash of each index record whose object did not read or
-    /// decode, with why. A lookup reads the object of a record only when its
-    /// hash equals the name's, to compare the names
-    /// (`H5G__dense_btree2_name_compare`, H5Gbtree2.c:219-240), so it fails
-    /// for a name with one of these hashes and for no other.
-    pub unread: Vec<(u32, FormatError)>,
+    /// Each record of the name index that read, in index (hash) order, the
+    /// order `H5Literate2` walks with `H5_INDEX_NAME`: its name hash, and its
+    /// link or why its heap object did not read or decode.
+    pub records: Vec<(u32, FormatResult<LinkMessage>)>,
+    /// The index's nodes, which hold the records by position, and those that
+    /// did not read.
+    pub index: Bt2Nodes,
+    /// Whether a heap block that did not read failed its checksum.
+    torn: bool,
 }
 
 impl DenseLinks {
-    /// Every link, or the first record that did not read.
+    /// Every link, or the first part that did not read.
     pub fn whole(self) -> FormatResult<Vec<LinkMessage>> {
-        let Self { links, unread } = self;
-        match unread.into_iter().next() {
-            Some((_, error)) => Err(error),
-            None => Ok(links),
-        }
+        self.index.whole()?;
+        self.records.into_iter().map(|(_, link)| link).collect()
+    }
+
+    /// Whether a part that did not read failed its checksum, which a SWMR
+    /// reader reads again (`H5C__load_entry`).
+    pub fn checksum_mismatch(&self) -> bool {
+        self.torn || self.index.checksum_mismatch()
     }
 }
 
 /// Read every link a group keeps in dense storage.
 ///
-/// A `linfo` describing compact storage yields none. A record whose object
-/// does not read is kept in [`DenseLinks::unread`], never dropped, so a
-/// partially-read group never masquerades as a complete one; a heap header
-/// or name index that does not read fails the whole read.
+/// A `linfo` describing compact storage yields none. An index node or a
+/// record's object that does not read is kept in [`DenseLinks`], never
+/// dropped, so a partially-read group never masquerades as a complete one; a
+/// heap header or name index header that does not read fails the whole read.
 ///
 /// The index is what is walked, not the heap: a link at or above the heap's
 /// `max_man_size` is a "huge" object living outside the managed blocks, and
@@ -120,20 +123,22 @@ pub fn read_dense_links<R: BlockReader>(
         )));
     }
 
-    let records = collect_btree_v2_records(&bt2, ctx, reader)?;
-    let rec_size = bt2.record_size as usize;
-    let mut dense = DenseLinks::default();
-    for rec in records.chunks_exact(rec_size) {
-        let hash = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
-        let link = HeapId::parse(&rec[4..4 + FHEAP_ID_LEN], &heap, ctx)
-            .and_then(|id| blocks.object(&id, &heap, ctx, reader))
-            .and_then(|bytes| Ok(LinkMessage::decode(&bytes, ctx)?.0));
-        match link {
-            Ok(link) => dense.links.push(link),
-            Err(e) => dense.unread.push((hash, e)),
-        }
-    }
-    Ok(dense)
+    let mut index = read_btree_v2_nodes(&bt2, ctx, reader);
+    let records = std::mem::take(&mut index.records)
+        .chunks_exact(bt2.record_size as usize)
+        .map(|rec| {
+            let hash = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
+            let link = HeapId::parse(&rec[4..4 + FHEAP_ID_LEN], &heap, ctx)
+                .and_then(|id| blocks.object(&id, &heap, ctx, reader))
+                .and_then(|bytes| Ok(LinkMessage::decode(&bytes, ctx)?.0));
+            (hash, link)
+        })
+        .collect();
+    Ok(DenseLinks {
+        records,
+        index,
+        torn: blocks.checksum_mismatch(),
+    })
 }
 
 /// Dense storage laid out for a group: what its header must say, and what must
@@ -292,6 +297,7 @@ fn build_index(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::chunk_index::btree_v2::collect_btree_v2_records;
 
     fn ctx() -> FormatContext {
         FormatContext {

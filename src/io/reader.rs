@@ -600,9 +600,13 @@ enum Unread {
     /// Only the names in these symbol-table B-tree child spans; any other
     /// name is found or absent as in a whole group.
     Spans(Vec<UnreadSpan>),
-    /// Only the names with these hashes, the dense name-index records whose
-    /// heap object did not read ([`crate::format::dense_link::DenseLinks`]).
-    Hashes(Vec<(u32, String)>),
+    /// Only the names whose search of the dense name index meets a node or
+    /// a record's heap object that did not read (`H5G__dense_lookup`,
+    /// H5Gdense.c:510 at eeba6ab8), and why the listing fails.
+    Index {
+        index: NameIndex<String>,
+        why: String,
+    },
 }
 
 /// A symbol-table B-tree child that did not read whole: `H5B_find_helper`
@@ -668,7 +672,7 @@ impl Unread {
         match self {
             Self::All(why) => why,
             Self::Spans(spans) => &spans[0].why,
-            Self::Hashes(hashes) => &hashes[0].1,
+            Self::Index { why, .. } => why,
         }
     }
 
@@ -684,13 +688,14 @@ impl Unread {
                     None => Some(s.why.as_str()),
                     Some(entries) => entries.search(name).err(),
                 }),
-            Self::Hashes(hashes) => {
-                let hash = crate::format::dense_link::name_hash(name);
-                hashes
-                    .iter()
-                    .find(|(h, _)| *h == hash)
-                    .map(|(_, why)| why.as_str())
-            }
+            Self::Index { index, .. } => index
+                .search(
+                    name,
+                    crate::format::dense_link::name_hash(name),
+                    String::as_str,
+                    |_| {},
+                )
+                .err(),
         }
     }
 }
@@ -829,15 +834,27 @@ impl<'a> CatalogWalk<'a> {
                 let ctx = self.meta.ctx;
                 match Hdf5Reader::read_dense_links(self.handle, &ctx, &info) {
                     Ok(dense) => {
-                        for link in dense.links {
-                            self.link(link, prefix, depth);
+                        let node = dense.index.first_unread().map(|e| e.to_string());
+                        let mut records = Vec::with_capacity(dense.records.len());
+                        for (hash, link) in dense.records {
+                            records.push((
+                                hash,
+                                link.map(|link| {
+                                    let name = link.name.clone();
+                                    self.link(link, prefix, depth);
+                                    name
+                                })
+                                .map_err(|e| e.to_string()),
+                            ));
                         }
-                        let hashes: Vec<(u32, String)> = dense
-                            .unread
-                            .into_iter()
-                            .map(|(hash, e)| (hash, e.to_string()))
-                            .collect();
-                        (!hashes.is_empty()).then_some(Unread::Hashes(hashes))
+                        let why = records.iter().find_map(|(_, r)| r.as_ref().err().cloned());
+                        why.or(node).map(|why| Unread::Index {
+                            index: NameIndex {
+                                root: dense.index.root,
+                                records,
+                            },
+                            why,
+                        })
                     }
                     Err(e) => Some(Unread::All(e.to_string())),
                 }
@@ -4784,12 +4801,11 @@ impl Hdf5Reader {
         ctx: &FormatContext,
         linfo: &LinkInfoMessage,
     ) -> IoResult<crate::format::dense_link::DenseLinks> {
-        handle.load_metadata(|| {
-            let mut br = HandleBlockReader { handle };
-            Ok(crate::format::dense_link::read_dense_links(
-                linfo, ctx, &mut br,
-            )?)
-        })
+        Ok(load_dense(
+            handle,
+            |br| crate::format::dense_link::read_dense_links(linfo, ctx, br),
+            crate::format::dense_link::DenseLinks::checksum_mismatch,
+        )?)
     }
 
     /// Read the object header at `addr` with every continuation block
@@ -8387,7 +8403,7 @@ impl ObjectAttributes {
     /// Record a dense set's name index, which counts `count` attributes, when
     /// a node or record of it did not read: `node` says why the first node
     /// did not.
-    fn mark_unread_index(&mut self, count: u64, index: NameIndex, node: Option<String>) {
+    fn mark_unread_index(&mut self, count: u64, index: NameIndex<usize>, node: Option<String>) {
         let record = index.records.iter().find_map(|(_, r)| r.as_ref().err());
         let Some(reason) = record.cloned().or(node) else {
             return;
@@ -8549,30 +8565,31 @@ enum Reach {
     /// header order, each ahead of the lookup's callback.
     Leading(usize),
     /// Those a search of a dense set's name index compares by name.
-    Index(NameIndex),
+    Index(NameIndex<usize>),
 }
 
-/// A dense set's name index as a lookup searches it: its nodes, and for each
-/// record they hold by position, its name hash and the entry it holds or why
-/// it did not read.
+/// A dense store's name index as a lookup searches it: its nodes, and for
+/// each record they hold by position, its name hash and what it holds or why
+/// that did not read.
 #[derive(Debug, Clone, PartialEq)]
-struct NameIndex {
+struct NameIndex<T> {
     root: Option<Result<crate::format::chunk_index::btree_v2::Bt2Node, String>>,
-    records: Vec<(u32, Result<usize, String>)>,
+    records: Vec<(u32, Result<T, String>)>,
 }
 
-impl NameIndex {
-    /// Search for `name` as `H5A__dense_open` does: a record is compared by
-    /// hash, and by name only on a hash match, which reads its heap object
-    /// (H5Abtree2.c:263 at eeba6ab8). With the result, the entries so read.
-    fn find<'a>(
+impl<T> NameIndex<T> {
+    /// Search for `name`, whose hash is `hash`, as `H5B2_find` searches a
+    /// dense name index: a record is compared by hash, and by `name_of` only
+    /// on a hash match, which reads its heap object (H5Abtree2.c:263,
+    /// H5Gbtree2.c:219-240 at eeba6ab8); `compared` meets each one so read.
+    fn search<'a>(
         &'a self,
         name: &str,
-        entries: &'a [AttributeEntry],
-    ) -> (Found<'a>, Vec<&'a AttributeEntry>) {
-        let hash = crate::format::dense_attr::name_hash(name);
-        let mut decoded = Vec::new();
-        let found = match &self.root {
+        hash: u32,
+        name_of: impl Fn(&'a T) -> &'a str,
+        mut compared: impl FnMut(&'a T),
+    ) -> Result<Option<&'a T>, &'a str> {
+        match &self.root {
             None => Ok(None),
             Some(Err(why)) => Err(why.as_str()),
             Some(Ok(root)) => root
@@ -8581,17 +8598,37 @@ impl NameIndex {
                         let (record_hash, record) = &self.records[at];
                         match hash.cmp(record_hash) {
                             std::cmp::Ordering::Equal => {
-                                let entry = &entries[*record.as_ref().map_err(String::as_str)?];
-                                decoded.push(entry);
-                                Ok(name.cmp(entry.name()))
+                                let record = record.as_ref().map_err(String::as_str)?;
+                                compared(record);
+                                Ok(name.cmp(name_of(record)))
                             }
                             other => Ok(other),
                         }
                     },
                     |why| why,
                 )
-                .map(|at| at.and_then(|at| self.records[at].1.as_ref().ok().map(|&e| &entries[e]))),
-        };
+                .map(|at| at.and_then(|at| self.records[at].1.as_ref().ok())),
+        }
+    }
+}
+
+impl NameIndex<usize> {
+    /// Search for `name` as `H5A__dense_open` does. With the result, the
+    /// entries the search read.
+    fn find<'a>(
+        &'a self,
+        name: &str,
+        entries: &'a [AttributeEntry],
+    ) -> (Found<'a>, Vec<&'a AttributeEntry>) {
+        let mut decoded = Vec::new();
+        let found = self
+            .search(
+                name,
+                crate::format::dense_attr::name_hash(name),
+                |&e| entries[e].name(),
+                |&e| decoded.push(&entries[e]),
+            )
+            .map(|e| e.map(|&e| &entries[e]));
         (found, decoded)
     }
 }
@@ -8699,19 +8736,11 @@ pub(crate) fn collect_object_attributes(
         Ok(AttrForm::Dense(info)) => {
             attrs.storage = AttributeStorage::Dense;
             use crate::format::dense_attr::DenseAttributeRecords;
-            let dense = handle.load_metadata(|| {
-                let mut br = HandleBlockReader { handle };
-                match crate::format::dense_attr::read_dense_attribute_records(&info, ctx, &mut br) {
-                    Err(e) => Err(DenseLoad::Unwalkable(e)),
-                    Ok(read) if read.checksum_mismatch() => Err(DenseLoad::Torn(Box::new(read))),
-                    Ok(read) => Ok(read),
-                }
-            });
-            let dense = match dense {
-                Ok(read) => Ok(read),
-                Err(DenseLoad::Torn(read)) => Ok(*read),
-                Err(DenseLoad::Unwalkable(e)) => Err(e),
-            };
+            let dense = load_dense(
+                handle,
+                |br| crate::format::dense_attr::read_dense_attribute_records(&info, ctx, br),
+                DenseAttributeRecords::checksum_mismatch,
+            );
             match dense {
                 Ok(DenseAttributeRecords::Records {
                     records,
@@ -8775,20 +8804,42 @@ pub(crate) fn collect_object_attributes(
     attrs
 }
 
-/// A dense attribute read that is not whole: the header of its name index
-/// did not read, or other parts did, one of which failed its checksum, which
+/// A dense store read that is not whole: the header of its name index did
+/// not read, or other parts did, one of which failed its checksum, which
 /// [`FileHandle::load_metadata`] reads again.
-enum DenseLoad {
+enum DenseLoad<T> {
     Unwalkable(crate::format::FormatError),
-    Torn(Box<crate::format::dense_attr::DenseAttributeRecords>),
+    Torn(Box<T>),
 }
 
-impl crate::io::file_handle::LoadError for DenseLoad {
+impl<T> crate::io::file_handle::LoadError for DenseLoad<T> {
     fn is_checksum_mismatch(&self) -> bool {
         match self {
             Self::Unwalkable(e) => e.is_checksum_mismatch(),
             Self::Torn(_) => true,
         }
+    }
+}
+
+/// Read a dense store with `read`, again while a part that did not read
+/// failed its checksum (`torn`); what the last attempt read is kept as it is.
+fn load_dense<T>(
+    handle: &FileHandle,
+    mut read: impl FnMut(&mut HandleBlockReader<'_>) -> crate::format::FormatResult<T>,
+    torn: impl Fn(&T) -> bool,
+) -> crate::format::FormatResult<T> {
+    let loaded = handle.load_metadata(|| {
+        let mut br = HandleBlockReader { handle };
+        match read(&mut br) {
+            Err(e) => Err(DenseLoad::Unwalkable(e)),
+            Ok(read) if torn(&read) => Err(DenseLoad::Torn(Box::new(read))),
+            Ok(read) => Ok(read),
+        }
+    });
+    match loaded {
+        Ok(read) => Ok(read),
+        Err(DenseLoad::Torn(read)) => Ok(*read),
+        Err(DenseLoad::Unwalkable(e)) => Err(e),
     }
 }
 
