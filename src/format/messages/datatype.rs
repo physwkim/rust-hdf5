@@ -60,7 +60,7 @@ fn decode_member_header(
     pos: usize,
     version: u8,
     size: u32,
-) -> FormatResult<(String, u32, Vec<u32>, usize)> {
+) -> FormatResult<(&[u8], u32, Vec<u32>, usize)> {
     let (name, mut pos) = decode_name_field(buf, pos, version, "compound")?;
 
     // Byte offset. Versions 1 and 2 use a fixed 4-byte
@@ -87,7 +87,7 @@ fn decode_member_header(
             available: buf.len(),
         })?;
         pos = end;
-        v1_member_array_dims(arrayness, &name)?
+        v1_member_array_dims(arrayness, &String::from_utf8_lossy(name))?
     } else {
         Vec::new()
     };
@@ -115,8 +115,14 @@ fn member_span(
     Ok((u64::from(offset), end))
 }
 
-/// Refuses members sharing a byte or a name; `spans[i]` is `members[i]`'s.
-fn check_member_layout(members: &[CompoundMember], spans: Vec<(u64, u64)>) -> FormatResult<()> {
+/// Refuses members sharing a byte or a name; `spans[i]` and `names[i]` are
+/// `members[i]`'s, the names as stored, which `H5O__dtype_decode_helper`
+/// compares with `strcmp`.
+fn check_member_layout(
+    members: &[CompoundMember],
+    spans: Vec<(u64, u64)>,
+    names: &[&[u8]],
+) -> FormatResult<()> {
     let mut order: Vec<usize> = (0..members.len()).collect();
     order.sort_unstable_by_key(|&i| spans[i]);
     if let Some(w) = order.windows(2).find(|w| spans[w[1]].0 < spans[w[0]].1) {
@@ -125,12 +131,12 @@ fn check_member_layout(members: &[CompoundMember], spans: Vec<(u64, u64)>) -> Fo
             members[w[0]].name, members[w[1]].name
         )));
     }
-    let mut names: Vec<&str> = members.iter().map(|m| m.name.as_str()).collect();
+    let mut names = names.to_vec();
     names.sort_unstable();
     if let Some(w) = names.windows(2).find(|w| w[0] == w[1]) {
         return Err(FormatError::InvalidData(format!(
             "compound member name '{}' appears twice",
-            w[0]
+            String::from_utf8_lossy(w[0])
         )));
     }
     Ok(())
@@ -185,7 +191,7 @@ fn read_uint_le(buf: &[u8], n: usize) -> u32 {
 }
 
 /// Decode a compound- or enum-member name field starting at `pos`, returning
-/// the name and the position just past the field.
+/// the name's bytes and the position just past the field.
 ///
 /// The name is null-terminated. Message versions 1 and 2 pad the field — the
 /// name plus its terminator — to a multiple of 8 bytes; version 3 dropped the
@@ -193,12 +199,12 @@ fn read_uint_le(buf: &[u8], n: usize) -> u32 {
 /// enum branch of libhdf5's `H5O__dtype_decode_helper` use this one rule
 /// (`H5Odtype.c`, "Version 3 of the datatype message eliminated the padding to
 /// multiple of 8 bytes"), so it lives here once rather than per class.
-fn decode_name_field(
-    buf: &[u8],
+fn decode_name_field<'a>(
+    buf: &'a [u8],
     pos: usize,
     version: u8,
     what: &str,
-) -> FormatResult<(String, usize)> {
+) -> FormatResult<(&'a [u8], usize)> {
     let mut end = pos;
     while end < buf.len() && buf[end] != 0 {
         end += 1;
@@ -208,7 +214,7 @@ fn decode_name_field(
             "unterminated {what} member name"
         )));
     }
-    let name = String::from_utf8_lossy(&buf[pos..end]).to_string();
+    let name = &buf[pos..end];
     let field_len = end + 1 - pos; // name bytes plus the null terminator
     let advance = if version >= DT_VERSION_PACKED {
         field_len
@@ -1775,9 +1781,12 @@ impl DatatypeMessage {
 
         let mut members = Vec::with_capacity(num_members);
         let mut spans = Vec::with_capacity(num_members);
+        let mut stored_names = Vec::with_capacity(num_members);
         for _ in 0..num_members {
-            let (name, offset, array_dims);
-            (name, offset, array_dims, pos) = decode_member_header(buf, pos, version, size)?;
+            let (stored_name, offset, array_dims);
+            (stored_name, offset, array_dims, pos) = decode_member_header(buf, pos, version, size)?;
+            let name = String::from_utf8_lossy(stored_name).into_owned();
+            stored_names.push(stored_name);
 
             let member_depth = if array_dims.is_empty() {
                 depth + 1
@@ -1811,7 +1820,7 @@ impl DatatypeMessage {
             });
         }
 
-        check_member_layout(&members, spans)?;
+        check_member_layout(&members, spans, &stored_names)?;
         Ok((Self::Compound { size, members }, pos))
     }
 
@@ -1847,7 +1856,7 @@ impl DatatypeMessage {
                 return Err(FormatError::InvalidData("enum member name is empty".into()));
             }
             pos = next;
-            names.push(name);
+            names.push(String::from_utf8_lossy(name).into_owned());
         }
 
         // Member values (base_size bytes each)
