@@ -8,6 +8,8 @@
 //! from `fixtures/gen_kept_dataset_reads.py` and
 //! `fixtures/gen_kept_attr_writes.py`.
 
+mod common;
+
 use rust_hdf5::H5File;
 
 const LATEST: &str = "tests/fixtures/kept_dataset_reads.h5";
@@ -119,26 +121,20 @@ fn an_object_whose_attributes_do_not_read_loses_a_link_but_is_not_freed() {
     );
 }
 
-/// libhdf5 1.14.6, then 2.0; one that is absent is skipped.
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
-
 /// An attribute ahead of the one that does not decode is written through its
 /// handle, as libhdf5 1.14.6 and 2.0 write it: `H5O__attr_write` decodes the
 /// set in stored order only up to it (H5Oattribute.c:895, H5Omessage.c:1163
 /// at eeba6ab8). A value of another type is a creation, which scans the
-/// whole set, and is refused. Both libraries read the result as their own
-/// write of `g` = 9 and `good` = 8 leaves it, the undecodable attribute
-/// still counted.
+/// whole set, and is refused. libhdf5's h5dump reads the values written and
+/// still fails the undecodable attribute. Fixture from
+/// `fixtures/gen_unread_attribute_writes.py`.
 #[test]
 fn an_attribute_a_lookup_reaches_is_written_through_its_handle() {
     let path = std::env::temp_dir().join(format!(
         "rust_hdf5_unread_attribute_sets_write_{}.h5",
         std::process::id()
     ));
-    std::fs::copy(LATEST, &path).unwrap();
+    std::fs::copy("tests/fixtures/unread_attribute_writes.h5", &path).unwrap();
     let f = H5File::open_rw(&path).unwrap();
     let group = f.root_group().group("in_kept").unwrap();
     group.attr("g").unwrap().write_numeric(&9i32).unwrap();
@@ -165,40 +161,26 @@ fn an_attribute_a_lookup_reaches_is_written_through_its_handle() {
     assert_eq!(group.header_attr_count().unwrap(), 2);
     let ds = f.dataset("attr_bad").unwrap();
     assert_eq!(ds.attr("good").unwrap().read_numeric::<i32>().unwrap(), 8);
-    assert_eq!(ds.header_attr_count().unwrap(), 3);
+    assert_eq!(ds.header_attr_count().unwrap(), 2);
     assert!(ds.attr_names().is_err());
 
-    let script = r#"
-import sys, h5py, numpy as np
-f = h5py.File(sys.argv[1], "r")
-for obj, name in [("in_kept", "g"), ("attr_bad", "good"), ("in_kept", "zq_gbad")]:
-    try:
-        a = h5py.h5a.open(f[obj].id, name.encode())
-        v = np.zeros((), a.dtype); a.read(v); v = int(v)
-    except Exception:
-        v = "unreadable"
-    print(obj, name, v, h5py.h5o.get_info(f[obj].id).num_attrs)
-"#;
-    for py in PYTHONS {
-        if !std::path::Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
+    if let Some(h5dump) = common::h5_tool("", "h5dump") {
+        let dump = |attr: &str| {
+            std::process::Command::new(&h5dump)
+                .args(["-a", attr])
+                .arg(&path)
+                .output()
+                .unwrap()
+        };
+        for (attr, value) in [("/in_kept/g", "(0): 9"), ("/attr_bad/good", "(0): 8")] {
+            let out = dump(attr);
+            let text = String::from_utf8_lossy(&out.stdout);
+            assert!(
+                out.status.success() && text.contains(value),
+                "{attr}: {text}"
+            );
         }
-        let out = std::process::Command::new("timeout")
-            .args(["15", py, "-I", "-c", script])
-            .arg(&path)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(
-            String::from_utf8(out.stdout).unwrap(),
-            "in_kept g 9 2\nattr_bad good 8 3\nin_kept zq_gbad unreadable 2\n",
-            "{py}"
-        );
+        assert!(!dump("/in_kept/zq_gbad").status.success());
     }
     std::fs::remove_file(&path).unwrap();
 }
