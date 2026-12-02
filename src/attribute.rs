@@ -783,6 +783,7 @@ impl<'a, T> AttrBuilder<'a, T> {
     /// Call [`H5Attribute::write_scalar`] or
     /// [`H5Attribute::write_array`] to set the value.
     pub fn create(self, name: &str) -> Result<H5Attribute> {
+        crate::path::require_name(name)?;
         Ok(H5Attribute {
             file_inner: clone_inner(self.file_inner),
             owner: self.owner,

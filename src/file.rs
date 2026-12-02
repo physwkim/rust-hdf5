@@ -333,6 +333,7 @@ pub(crate) fn route(at: &SharedInner, path: &str) -> Result<(SharedInner, String
 
 /// [`route`], keeping the link the path crossed last.
 pub(crate) fn land(at: &SharedInner, path: &str) -> Result<Landing> {
+    crate::path::require_name(path)?;
     let path = crate::path::canonical(path);
     Ok(crossing(at, &path)?.unwrap_or_else(|| Landing {
         cell: clone_inner(at),
@@ -353,6 +354,7 @@ pub(crate) fn route_parent(at: &SharedInner, path: &str) -> Result<(SharedInner,
 /// A path that names no link ([`crate::path::link`]) stays here as written,
 /// for the operation to refuse.
 pub(crate) fn land_parent(at: &SharedInner, path: &str) -> Result<Landing> {
+    crate::path::require_name(path)?;
     let here = |path: String| Landing {
         cell: clone_inner(at),
         path,
@@ -373,12 +375,7 @@ pub(crate) fn land_parent(at: &SharedInner, path: &str) -> Result<Landing> {
 /// delete goes through. An empty name is refused before any lookup, as
 /// `H5VL_setup_name_args` refuses it (H5VLint.c:2753 at eeba6ab8).
 pub(crate) fn delete_link(at: &SharedInner, base: &str, name: &str) -> Result<()> {
-    if name.is_empty() {
-        return Err(Hdf5Error::InvalidState(
-            "a link to delete needs a name".into(),
-        ));
-    }
-    let (cell, path) = route_parent(at, &crate::path::join(base, name))?;
+    let (cell, path) = route_parent(at, &crate::path::join(base, name)?)?;
     let inner = borrow_inner(&cell)?;
     match &*inner {
         H5FileInner::Writer(writer) => {

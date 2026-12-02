@@ -1,5 +1,7 @@
 //! Object paths as libhdf5 walks them.
 
+use crate::io::{IoError, IoResult};
+
 /// The links `path` steps through, in order, as `H5G__traverse_real` takes
 /// them (H5Gtraverse.c:540-555 at eeba6ab8): `H5G__component` skips every
 /// `/`, so a doubled, leading or trailing one steps nowhere, and a `.` is no
@@ -29,11 +31,26 @@ pub(crate) fn link(path: &str) -> Option<(String, &str)> {
 
 /// `name` taken from the group at `base`, as `H5G__traverse_real` starts a
 /// walk: an absolute name at the root of the file, any other at the group
-/// (H5Gtraverse.c:494-508 at eeba6ab8).
-pub(crate) fn join(base: &str, name: &str) -> String {
-    if name.starts_with('/') {
+/// (H5Gtraverse.c:494-508 at eeba6ab8). An empty `name` is refused
+/// ([`require_name`]).
+pub(crate) fn join(base: &str, name: &str) -> IoResult<String> {
+    require_name(name)?;
+    Ok(if name.starts_with('/') {
         name.to_string()
     } else {
         format!("{}/{name}", base.trim_end_matches('/'))
+    })
+}
+
+/// Refuse an empty name, as every libhdf5 call that takes an object, link
+/// or attribute name does before it looks anything up
+/// (`H5VL_setup_name_args`, H5VLint.c:2753-2754 at eeba6ab8): the root
+/// group is `/` or `.`, and `""` names nothing.
+pub(crate) fn require_name(name: &str) -> IoResult<()> {
+    if name.is_empty() {
+        return Err(IoError::InvalidState(
+            "name parameter cannot be an empty string".into(),
+        ));
     }
+    Ok(())
 }

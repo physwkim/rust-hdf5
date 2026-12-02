@@ -10995,6 +10995,8 @@ impl Hdf5Writer {
     ///
     /// Returns the group index in the writer's group list.
     pub fn create_group(&self, parent_path: &str, name: &str) -> IoResult<usize> {
+        crate::path::require_name(parent_path)?;
+        crate::path::require_name(name)?;
         // Hold the create gate across the uniqueness check and the registry
         // push so the two are atomic (see `create_lock`).
         let _create = self.create_lock.lock();
@@ -11035,6 +11037,7 @@ impl Hdf5Writer {
     /// `group_path` is the full path of the group (e.g., "/detector").
     /// `ds_index` is the dataset index returned by `create_dataset`.
     pub fn assign_dataset_to_group(&self, group_path: &str, ds_index: usize) -> IoResult<()> {
+        crate::path::require_name(group_path)?;
         let group_path = self.resolve_path(group_path)?;
         let group_idx = self.live_group_named(&group_path).ok_or_else(|| {
             self.absent(&group_path, || format!("group '{group_path}' not found"))
@@ -11086,6 +11089,8 @@ impl Hdf5Writer {
         link_name: &str,
         target_path: &str,
     ) -> IoResult<()> {
+        crate::path::require_name(target_path)?;
+
         // Hold the create gate across the collision check and the hard-link
         // push so the two are atomic (see `create_lock`).
         let _create = self.create_lock.lock();
@@ -11136,12 +11141,7 @@ impl Hdf5Writer {
         parent_group_path: &str,
         link_name: &str,
     ) -> IoResult<(Option<usize>, String)> {
-        if link_name.is_empty() {
-            return Err(crate::io::IoError::InvalidState(
-                "link name is empty".into(),
-            ));
-        }
-        let path = crate::path::join(parent_group_path, link_name);
+        let path = crate::path::join(parent_group_path, link_name)?;
         let Some((dir, leaf)) = crate::path::link(&path) else {
             self.resolve_path(&path)?;
             return Err(no_link_error(&path));
@@ -11716,6 +11716,7 @@ impl Hdf5Writer {
     /// `None` when the path names no link, which every link operation
     /// refuses.
     fn resolve_parent(&self, path: &str) -> IoResult<Option<String>> {
+        crate::path::require_name(path)?;
         let Some((dir, leaf)) = crate::path::link(path) else {
             self.resolve_path(path)?;
             return Ok(None);
@@ -12130,6 +12131,7 @@ impl Hdf5Writer {
     /// The object an object reference's path names, as a hard-link target;
     /// `None` for the root group, which has no registry slot.
     fn object_reference_target(&self, path: &str) -> IoResult<Option<HardLinkTarget>> {
+        crate::path::require_name(path)?;
         let rel = self.resolve_path(path.trim_end_matches('/'))?;
         if rel.is_empty() {
             return Ok(None);
@@ -12691,6 +12693,7 @@ impl Hdf5Writer {
                     )
                 }
                 ReferenceTarget::Attribute(name) => {
+                    crate::path::require_name(name)?;
                     let scope = match self.object_reference_target(path)? {
                         Some(HardLinkTarget::Dataset(i)) => AttrScope::Dataset(i),
                         Some(HardLinkTarget::Group(i)) => AttrScope::Group(i),
@@ -17575,6 +17578,7 @@ impl Hdf5Writer {
         mut attr: AttributeMessage,
         origin: AttrOrigin,
     ) -> IoResult<()> {
+        crate::path::require_name(&attr.name)?;
         // `H5A__create` locates the type it stores (H5Aint.c:350 at eeba6ab8).
         attr.datatype = attr.datatype.into_located();
         DataspaceMessage::check_rank(attr.dataspace.dims.len())?;
@@ -18500,9 +18504,10 @@ impl Hdf5Writer {
     /// attribute that was there is being rewritten and keeps its creation
     /// index, and one that was not is created.
     fn evict_attr(&self, target: AttrTarget<'_>, change: AttrChange<'_>) -> IoResult<AttrOrigin> {
-        let scope = self.attr_scope(target, Some(change))?;
         let (AttrChange::Write(name, ..) | AttrChange::Recreate(name) | AttrChange::Value(name)) =
             change;
+        crate::path::require_name(name)?;
+        let scope = self.attr_scope(target, Some(change))?;
         self.record_attr_lookup(scope, name)?;
         self.refuse_releasing_attribute(scope, name)?;
         self.forget_attribute_reference(scope, name);

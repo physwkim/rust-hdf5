@@ -478,6 +478,7 @@ impl SwmrFileWriter {
         link_name: &str,
         target_path: &str,
     ) -> Result<()> {
+        crate::path::require_name(parent_group_path)?;
         self.op_mut()?
             .writer_mut()
             .create_hard_link(parent_group_path, link_name, target_path)?;
@@ -528,7 +529,7 @@ impl SwmrFileWriter {
         value: &str,
     ) -> Result<()> {
         self.op_mut()?.writer_mut().set_vlen_string_attribute(
-            group_attr_target(group_path),
+            group_attr_target(group_path)?,
             name,
             value,
         )?;
@@ -548,7 +549,7 @@ impl SwmrFileWriter {
         let attr = AttributeMessage::scalar_numeric(name, T::hdf5_type(), scalar_to_bytes(value));
         self.op_mut()?
             .writer_mut()
-            .set_attribute(group_attr_target(group_path), attr)?;
+            .set_attribute(group_attr_target(group_path)?, attr)?;
         Ok(())
     }
 
@@ -568,7 +569,7 @@ impl SwmrFileWriter {
         let attr = array_attr(name, dims, values)?;
         self.op_mut()?
             .writer_mut()
-            .set_attribute(group_attr_target(group_path), attr)?;
+            .set_attribute(group_attr_target(group_path)?, attr)?;
         Ok(())
     }
 
@@ -587,7 +588,7 @@ impl SwmrFileWriter {
         let attr = crate::attribute::typed_scalar_attr(name, datatype, value)?;
         self.op_mut()?
             .writer_mut()
-            .set_attribute(group_attr_target(group_path), attr)?;
+            .set_attribute(group_attr_target(group_path)?, attr)?;
         Ok(())
     }
 
@@ -1199,8 +1200,10 @@ impl SwmrFileReader {
     /// # Errors
     ///
     /// When the lookup reaches links that do not read or a link it cannot
-    /// follow, rather than answering `false`.
+    /// follow, rather than answering `false`, and for an empty path, which
+    /// names no group (`H5Lexists` refuses it).
     pub fn has_group(&self, group_path: &str) -> Result<bool> {
+        crate::path::require_name(group_path)?;
         Ok(self.reader.has_group(group_path.trim_start_matches('/'))?)
     }
 
@@ -1217,6 +1220,7 @@ impl SwmrFileReader {
     /// Names of the attributes on a group, or on the root group when
     /// `group_path` walks to it (`"/"`, `"."`). A leading `/` is tolerated.
     pub fn group_attr_names(&mut self, group_path: &str) -> Result<Vec<String>> {
+        crate::path::require_name(group_path)?;
         let group_path = crate::path::canonical(group_path);
         Ok(if group_path.is_empty() {
             self.reader.root_attr_names()?
@@ -1229,6 +1233,7 @@ impl SwmrFileReader {
     /// a root attribute when `group_path` walks to the root group (`"/"`,
     /// `"."`). A leading `/` is tolerated.
     pub fn group_attr_string(&mut self, group_path: &str, attr: &str) -> Result<String> {
+        crate::path::require_name(group_path)?;
         let group_path = crate::path::canonical(group_path);
         let a = if group_path.is_empty() {
             self.reader.root_attr(attr)
@@ -1242,12 +1247,13 @@ impl SwmrFileReader {
 /// The writer-side attribute list a group path names: a path that walks to
 /// the root group (`"/"`, `"."`) the file-level list, anything else the
 /// group's own.
-fn group_attr_target(group_path: &str) -> crate::io::writer::AttrTarget<'_> {
-    if crate::path::components(group_path).next().is_none() {
+fn group_attr_target(group_path: &str) -> crate::io::IoResult<crate::io::writer::AttrTarget<'_>> {
+    crate::path::require_name(group_path)?;
+    Ok(if crate::path::components(group_path).next().is_none() {
         crate::io::writer::AttrTarget::Root
     } else {
         crate::io::writer::AttrTarget::Group(group_path)
-    }
+    })
 }
 
 /// The width gate for the typed reads: without it, reinterpreting the raw

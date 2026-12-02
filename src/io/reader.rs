@@ -6666,6 +6666,7 @@ impl Hdf5Reader {
         owner: &str,
         name: &str,
     ) -> IoResult<&'a AttributeMessage> {
+        crate::path::require_name(name)?;
         let (found, decoded) = attrs.lookup(name);
         self.note_decoded(decoded);
         match found {
@@ -7121,6 +7122,7 @@ impl Hdf5Reader {
     /// A dataset or committed type by any of its paths; a group by its
     /// canonical path, the one `object_paths` keeps for it.
     fn object_header_address(&self, path: &str) -> IoResult<u64> {
+        crate::path::require_name(path)?;
         if self.external_edge(path)?.is_some() {
             return Err(crate::io::IoError::NotFound(format!(
                 "{path} is in another file; its header is not this file's to read"

@@ -79,7 +79,7 @@ impl H5Group {
     ///
     /// Creates a real HDF5 group with its own object header.
     pub fn create_group(&self, name: &str) -> Result<H5Group> {
-        let full_name = crate::path::join(&self.path, name);
+        let full_name = crate::path::join(&self.path, name)?;
         let landing = crate::file::land_parent(&self.file_inner, &full_name)?;
         let opened_by = landing.name_from(&self.name, name);
         let cell = landing.cell;
@@ -234,7 +234,7 @@ impl H5Group {
         name: &str,
         datatype: crate::format::messages::datatype::DatatypeMessage,
     ) -> Result<()> {
-        let full_name = crate::path::join(&self.path, name);
+        let full_name = crate::path::join(&self.path, name)?;
         let (cell, full_name) = route_parent(&self.file_inner, &full_name)?;
         let inner = borrow_inner(&cell)?;
         match &*inner {
@@ -267,7 +267,7 @@ impl H5Group {
 
     /// Open an existing sub-group by name (read mode).
     pub fn group(&self, name: &str) -> Result<H5Group> {
-        let full_name = crate::path::join(&self.path, name);
+        let full_name = crate::path::join(&self.path, name)?;
 
         let landing = land(&self.file_inner, &full_name)?;
         let opened_by = landing.name_from(&self.name, name);
@@ -405,7 +405,7 @@ impl H5Group {
         charset: u8,
     ) -> Result<H5Dataset> {
         let dims: Vec<u64> = shape.to_vec();
-        let full_name = crate::path::join(&self.path, name);
+        let full_name = crate::path::join(&self.path, name)?;
 
         let landing = land_parent(&self.file_inner, &full_name)?;
         let opened_by = landing.name_from(&self.name, name);
@@ -449,7 +449,7 @@ impl H5Group {
     pub fn write_vlen_numeric<T: H5Type>(&self, name: &str, items: &[&[T]]) -> Result<H5Dataset> {
         let images = crate::dataset::vlen_sequence_images(items)?;
         let images: Vec<&[u8]> = images.iter().map(|c| c.as_ref()).collect();
-        let full_name = crate::path::join(&self.path, name);
+        let full_name = crate::path::join(&self.path, name)?;
 
         let datatype = T::hdf5_type();
         let landing = land_parent(&self.file_inner, &full_name)?;
@@ -485,7 +485,7 @@ impl H5Group {
         chunk_size: u64,
         pipeline: FilterPipeline,
     ) -> Result<H5Dataset> {
-        let full_name = crate::path::join(&self.path, name);
+        let full_name = crate::path::join(&self.path, name)?;
 
         let landing = land_parent(&self.file_inner, &full_name)?;
         let opened_by = landing.name_from(&self.name, name);
@@ -522,7 +522,7 @@ impl H5Group {
         chunk_size: u64,
         pipeline: Option<FilterPipeline>,
     ) -> Result<H5Dataset> {
-        let full_name = crate::path::join(&self.path, name);
+        let full_name = crate::path::join(&self.path, name)?;
 
         let landing = land_parent(&self.file_inner, &full_name)?;
         let opened_by = landing.name_from(&self.name, name);
@@ -549,7 +549,7 @@ impl H5Group {
 
     /// Append variable-length strings to an existing chunked vlen string dataset.
     pub fn append_vlen_strings(&self, name: &str, strings: &[&str]) -> Result<()> {
-        let full_name = crate::path::join(&self.path, name);
+        let full_name = crate::path::join(&self.path, name)?;
 
         let (cell, full_name) = route(&self.file_inner, &full_name)?;
         let inner = borrow_inner(&cell)?;
@@ -582,7 +582,7 @@ impl H5Group {
     /// — which is where the properties that reach a write are described.
     pub fn dataset_writer_with(&self, name: &str, access: DatasetAccess) -> Result<H5Dataset> {
         access.validate()?;
-        let full_name = crate::path::join(&self.path, name);
+        let full_name = crate::path::join(&self.path, name)?;
 
         let landing = land(&self.file_inner, &full_name)?;
         let opened_by = landing.name_from(&self.name, name);
@@ -634,7 +634,7 @@ impl H5Group {
 
     /// Open a committed (named) datatype that is a child of this group.
     pub fn named_datatype(&self, name: &str) -> Result<crate::H5NamedDatatype> {
-        let full_name = crate::path::join(&self.path, name);
+        let full_name = crate::path::join(&self.path, name)?;
         crate::H5NamedDatatype::open(clone_inner(&self.file_inner), full_name, &self.name, name)
     }
 
@@ -646,7 +646,7 @@ impl H5Group {
     ///
     /// [`Hdf5Error::NotFound`] when this group holds no link of that name.
     pub fn link_class(&self, name: &str) -> Result<LinkClass> {
-        let full_name = crate::path::join(&self.path, name);
+        let full_name = crate::path::join(&self.path, name)?;
         let (cell, landed) = route_parent(&self.file_inner, &full_name)?;
         if !same_inner(&cell, &self.file_inner) {
             let (dir, leaf) = landed.rsplit_once('/').unwrap_or(("", &landed));
@@ -682,7 +682,7 @@ impl H5Group {
     /// [`H5File::dataset`](crate::H5File::dataset) fails with
     /// [`Hdf5Error::Unsupported`] carrying the same text.
     pub fn unreadable_reason(&self, name: &str) -> Result<Option<String>> {
-        let full_name = crate::path::join(&self.path, name);
+        let full_name = crate::path::join(&self.path, name)?;
         let inner = borrow_inner(&self.file_inner)?;
         match &*inner {
             H5FileInner::Reader(reader) => {
@@ -988,6 +988,7 @@ impl H5Group {
     /// an attribute this crate cannot decode stays in
     /// [`attr_names`](Self::attr_names) and answers here.
     pub fn attr_unreadable_reason(&self, name: &str) -> Result<Option<String>> {
+        crate::path::require_name(name)?;
         self.read_with(|reader, group| {
             Ok(match group {
                 None => reader.root_attr_unreadable_reason(name),

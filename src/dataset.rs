@@ -770,7 +770,7 @@ impl<T: H5Type> DatasetBuilder<T> {
         // type and then fail to say so — which would silently write the type
         // out in full instead of pointing at the object.
         let committed = self.resolve_committed_type()?;
-        let landing = land_parent(&self.file_inner, &self.full_name(name))?;
+        let landing = land_parent(&self.file_inner, &self.full_name(name)?)?;
         let opened_by = landing.name_from(&self.group_name, name);
         let (file_inner, landed) = (landing.cell, landing.path);
         let name = if same_inner(&file_inner, &self.file_inner) {
@@ -800,8 +800,11 @@ impl<T: H5Type> DatasetBuilder<T> {
         Ok(ds)
     }
 
-    fn full_name(&self, name: &str) -> String {
-        crate::path::join(self.group_path.as_deref().unwrap_or(""), name)
+    fn full_name(&self, name: &str) -> Result<String> {
+        Ok(crate::path::join(
+            self.group_path.as_deref().unwrap_or(""),
+            name,
+        )?)
     }
 
     /// The committed datatype this dataset is built on — the file holding
@@ -844,7 +847,7 @@ impl<T: H5Type> DatasetBuilder<T> {
         committed: Option<DatatypeMessage>,
         opened_by: String,
     ) -> Result<H5Dataset> {
-        let full_name = self.full_name(name);
+        let full_name = self.full_name(name)?;
 
         let datatype = if let Some(kind) = self.references {
             // The element is measured in file addresses, and only the writer
@@ -2599,6 +2602,7 @@ impl H5Dataset {
     /// this says what stands in the way. Opening it through
     /// [`attr`](Self::attr) fails with the same text.
     pub fn attr_unreadable_reason(&self, attr_name: &str) -> Result<Option<String>> {
+        crate::path::require_name(attr_name)?;
         self.read_with(|reader, name| {
             Ok(reader
                 .dataset_attr_unreadable_reason(name, attr_name)
