@@ -14,7 +14,7 @@
 //! data_addr: sizeof_addr bytes LE
 //! ```
 
-use crate::format::bytes::{read_le_addr, read_le_uint as read_uint};
+use crate::format::bytes::{read_le_addr, read_le_uint as read_uint, to_usize};
 use crate::format::{FormatError, FormatResult, UNDEF_ADDR};
 
 /// The 4-byte local heap signature.
@@ -205,7 +205,7 @@ impl LocalHeapImage {
 /// `heap_data` is the raw bytes of the local heap data segment.
 /// `offset` is the byte offset into that segment where the string starts.
 pub fn local_heap_get_string(heap_data: &[u8], offset: u64) -> FormatResult<String> {
-    let start = offset as usize;
+    let start = to_usize(offset)?;
     if start >= heap_data.len() {
         return Err(FormatError::InvalidData(format!(
             "local heap offset {} out of range (heap size {})",

@@ -363,7 +363,7 @@ impl LinkMessage {
             _ => 8,
         };
         check_len(buf, pos, name_len_size)?;
-        let name_len = read_uint(&buf[pos..], name_len_size) as usize;
+        let name_len = crate::format::bytes::to_usize(read_uint(&buf[pos..], name_len_size))?;
         pos += name_len_size;
 
         // name

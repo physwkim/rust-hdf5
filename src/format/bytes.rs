@@ -7,7 +7,7 @@
 //! truncated or malformed file produces a clamped value rather than an
 //! index-out-of-bounds panic.
 
-use super::UNDEF_ADDR;
+use super::{FormatError, FormatResult, UNDEF_ADDR};
 
 /// Read a little-endian unsigned integer of `n` bytes into a `u64`.
 ///
@@ -36,6 +36,14 @@ pub(crate) fn read_le_addr(buf: &[u8], n: usize) -> u64 {
     } else {
         read_le_uint(buf, n)
     }
+}
+
+/// `value`, read from the file, as a `usize`; refused when it does not fit,
+/// as libhdf5 refuses a length past `size_t` (H5Dchunk.c:559-560, :4639-4640
+/// at eeba6ab8) rather than use its low bits.
+pub(crate) fn to_usize(value: u64) -> FormatResult<usize> {
+    usize::try_from(value)
+        .map_err(|_| FormatError::InvalidData(format!("{value} does not fit in size_t")))
 }
 
 #[cfg(test)]
@@ -69,5 +77,11 @@ mod tests {
     #[test]
     fn addr_empty_buffer_is_not_undef() {
         assert_eq!(read_le_addr(&[], 8), 0);
+    }
+
+    #[test]
+    fn to_usize_refuses_only_past_size_t() {
+        assert_eq!(to_usize(u32::MAX as u64).unwrap(), u32::MAX as usize);
+        assert_eq!(to_usize(1 << 40).is_ok(), cfg!(target_pointer_width = "64"));
     }
 }

@@ -24,7 +24,7 @@
 //! ```
 //! Total vlen reference size = 4 + sizeof_addr + 4 bytes.
 
-use crate::format::bytes::read_le_uint as read_size;
+use crate::format::bytes::{read_le_uint as read_size, to_usize};
 use crate::format::{FormatContext, FormatError, FormatResult};
 
 /// Signature for a global heap collection.
@@ -272,7 +272,7 @@ impl GlobalHeapCollection {
         if buf[4] != GCOL_VERSION {
             return Err(FormatError::InvalidVersion(buf[4]));
         }
-        Ok(read_size(&buf[8..], ss) as usize)
+        to_usize(read_size(&buf[8..], ss))
     }
 
     /// Decode a global heap collection from a byte buffer.
@@ -304,7 +304,7 @@ impl GlobalHeapCollection {
         // Reserved (bytes 5..8) -- skip
 
         // Collection size
-        let collection_size = read_size(&buf[8..], ss) as usize;
+        let collection_size = to_usize(read_size(&buf[8..], ss))?;
 
         if buf.len() < collection_size {
             return Err(FormatError::BufferTooShort {
@@ -326,7 +326,7 @@ impl GlobalHeapCollection {
             let _reserved =
                 u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
             pos += 4;
-            let size = read_size(&buf[pos..], ss) as usize;
+            let size = to_usize(read_size(&buf[pos..], ss))?;
             // Skip any object-header alignment padding.
             pos = obj_start + objhdr_size;
 

@@ -420,7 +420,7 @@ fn find_fixed_array(
         )
     };
     if !hdr.is_paged() {
-        let n = hdr.num_elmts as usize;
+        let n = crate::format::bytes::to_usize(hdr.num_elmts)?;
         let records = memo(&mut blocks.records, (hdr.data_blk_addr, n), || {
             let sa = ctx.sizeof_addr as usize;
             read_block(
@@ -456,7 +456,7 @@ fn find_fixed_array(
     let page_nelmts = hdr.dblk_page_nelmts();
     let prefix = memo_slot(&mut blocks.fa_prefix, || {
         let sa = ctx.sizeof_addr as usize;
-        let len = 4 + 1 + 1 + sa + (npages as usize).div_ceil(8) + 4;
+        let len = 4 + 1 + 1 + sa + crate::format::bytes::to_usize(npages)?.div_ceil(8) + 4;
         read_block(handle, hdr.data_blk_addr, len, |b| {
             FixedArrayPagedPrefix::decode(b, &ctx, npages)
         })
@@ -469,7 +469,8 @@ fn find_fixed_array(
         hdr.num_elmts % page_nelmts
     } else {
         page_nelmts
-    } as usize;
+    };
+    let nelmts = crate::format::bytes::to_usize(nelmts)?;
     let stride = page_nelmts * info.elem_size as u64 + 4;
     let page_addr = hdr
         .data_blk_addr
@@ -564,7 +565,7 @@ fn find_extensible_array(
             .collect()
     };
     let index = memo_slot(&mut blocks.ea_index, || {
-        let n = geo.idx_blk_elmts as usize;
+        let n = geo.idx_blk_elmts() as usize;
         let len = geo.index_block_size(sa, info.raw_elmt_size);
         let buf = handle.read_at(info.idx_blk_addr, len as u64)?;
         Ok(if info.filtered {
@@ -572,8 +573,8 @@ fn find_extensible_array(
                 &buf,
                 &ctx,
                 n,
-                geo.ndblk_addrs,
-                geo.nsblk_addrs,
+                geo.ndblk_addrs(),
+                geo.nsblk_addrs(),
                 info.size_len,
             )?;
             EaIndexBlock {
@@ -582,8 +583,13 @@ fn find_extensible_array(
                 sblk_addrs: b.sblk_addrs,
             }
         } else {
-            let b =
-                ExtensibleArrayIndexBlock::decode(&buf, &ctx, n, geo.ndblk_addrs, geo.nsblk_addrs)?;
+            let b = ExtensibleArrayIndexBlock::decode(
+                &buf,
+                &ctx,
+                n,
+                geo.ndblk_addrs(),
+                geo.nsblk_addrs(),
+            )?;
             EaIndexBlock {
                 elements: unfiltered_records(b.elements, view.chunk_bytes),
                 dblk_addrs: b.dblk_addrs,
@@ -708,7 +714,7 @@ fn find_extensible_array(
         unreachable!("a paged data block addressed from the index block returned above");
     };
     let npages = geo.npages(loc.sblk_idx);
-    let page_nelmts = geo.dblk_page_nelmts;
+    let page_nelmts = geo.dblk_page_nelmts();
     let page = loc.offset_in_dblk / page_nelmts;
     let bit = local_dblk as u64 * npages + page;
     let byte = entry(&sb.page_init, bit / 8, "extensible array page-init bitmap")?;

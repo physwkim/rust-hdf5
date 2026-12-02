@@ -3249,7 +3249,7 @@ pub(crate) fn read_heap_collection_from(
             "bad global heap collection signature at address {addr:#x}"
         )));
     }
-    let declared = read_uint(&image[8..], ss) as usize;
+    let declared = crate::format::bytes::to_usize(read_uint(&image[8..], ss))?;
     if declared < GCOL_MIN_SIZE {
         return Err(crate::io::IoError::InvalidState(format!(
             "global heap collection at address {addr:#x} declares size {declared}, \

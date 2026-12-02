@@ -1180,8 +1180,10 @@ impl ObjectHeader {
             });
         }
 
-        let chunk0_data_size =
-            crate::format::bytes::read_le_uint(&buf[pos..], chunk0_size_bytes) as usize;
+        let chunk0_data_size = crate::format::bytes::to_usize(crate::format::bytes::read_le_uint(
+            &buf[pos..],
+            chunk0_size_bytes,
+        ))?;
         pos += chunk0_size_bytes;
 
         // We need chunk0_data_size bytes of messages + 4 bytes of checksum.

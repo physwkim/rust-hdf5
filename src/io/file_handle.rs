@@ -425,17 +425,9 @@ impl Allocation {
     }
 }
 
-/// The buffer length a read of `len` bytes takes, refused when `len` does
-/// not fit in `usize`, as libhdf5 refuses a chunk size that does not fit in
-/// `size_t` (H5Dchunk.c:559-560, :4639-4640 at eeba6ab8) rather than read a
-/// cut-down length.
 fn buffer_len(len: u64) -> std::io::Result<usize> {
-    usize::try_from(len).map_err(|_| {
-        std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            format!("read length {len} does not fit in size_t"),
-        )
-    })
+    crate::format::bytes::to_usize(len)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e.to_string()))
 }
 
 /// Refuse a read of `len` bytes at absolute offset `at` that ends past `eoa`,

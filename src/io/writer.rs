@@ -419,7 +419,7 @@ fn decode_fixed_array_dblk(
     chunk_size_len: usize,
 ) -> crate::format::FormatResult<FixedArrayDataBlock> {
     let is_filtered = hdr.client_id == FA_CLIENT_FILT_CHUNK;
-    let num_elmts = hdr.num_elmts as usize;
+    let num_elmts = crate::format::bytes::to_usize(hdr.num_elmts)?;
 
     if !hdr.is_paged() {
         return if is_filtered {
@@ -3941,8 +3941,11 @@ fn rebuild_dataset(
                             )?;
                             let ea_header = ExtensibleArrayHeader::decode(&hdr_buf, ctx)?;
                             let geo = ea_header.geometry()?;
-                            let (idx_blk_elmts, ndblk_addrs, nsblk_addrs) =
-                                (ea_header.idx_blk_elmts, geo.ndblk_addrs, geo.nsblk_addrs);
+                            let (idx_blk_elmts, ndblk_addrs, nsblk_addrs) = (
+                                ea_header.idx_blk_elmts,
+                                geo.ndblk_addrs(),
+                                geo.nsblk_addrs(),
+                            );
 
                             let is_filtered = ea_header.class_id
                                 == crate::format::chunk_index::extensible_array::EA_CLS_FILT_CHUNK;
@@ -8742,7 +8745,7 @@ impl Hdf5Writer {
                     Some(ContiguousTarget::Local(_) | ContiguousTarget::Compact)
                 )
             {
-                vlen_refs = vec![0u8; m.contiguous_size() as usize];
+                vlen_refs = vec![0u8; crate::format::bytes::to_usize(m.contiguous_size())?];
                 self.read_contiguous_bytes(index, &m, 0, &mut vlen_refs)?;
             }
             // Buffered rows were never written to a chunk; they die with
@@ -8954,7 +8957,7 @@ impl Hdf5Writer {
             // first `iblock_nsblks` super blocks; each of those defines the
             // element count (and so the disk size) of its data blocks.
             let mut g = 0usize;
-            'direct: for (u, sblk) in k.geo.sblk.iter().enumerate().take(k.geo.iblock_nsblks) {
+            'direct: for (u, sblk) in k.geo.sblk().iter().enumerate().take(k.geo.iblock_nsblks()) {
                 for _ in 0..sblk.ndblks {
                     let Some(&a) = dblk_addrs.get(g) else {
                         break 'direct;
@@ -8971,7 +8974,7 @@ impl Hdf5Writer {
                 if sa_addr == UNDEF_ADDR {
                     continue;
                 }
-                let u = k.geo.iblock_nsblks + off;
+                let u = k.geo.iblock_nsblks() + off;
                 // The held super block may be one the file never got.
                 let read;
                 let sb = match &c.ea_cache.sblk {
@@ -13158,7 +13161,7 @@ impl Hdf5Writer {
                 || (fv.fill_write_time == FILL_TIME_IFSET && matches!(m.fill, Fill::User(_))));
         let addr = if fill {
             let bytes = crate::format::messages::fill_value::tiled_fill(
-                m.data_size as usize,
+                crate::format::bytes::to_usize(m.data_size)?,
                 m.fill.element(),
             );
             self.store_contiguous(&bytes)?
@@ -13354,7 +13357,7 @@ impl Hdf5Writer {
             EaLoc::Dblk(l) => l,
         };
         let u = loc.sblk_idx;
-        let s = k.geo.sblk[u];
+        let s = k.geo.sblk()[u];
         let dblk_start = idx - loc.offset_in_dblk;
         let dblk_end = dblk_start + s.dblk_nelmts;
         let unpaged = |addr: u64| EaSlot::Block {
@@ -13396,7 +13399,7 @@ impl Hdf5Writer {
                 let sblk_addr = c.iblk_addrs().1[sblk_off];
                 if sblk_addr == UNDEF_ADDR && !extend {
                     return Ok(EaSlot::Absent {
-                        end: k.geo.idx_blk_elmts + s.start_idx + s.ndblks * s.dblk_nelmts,
+                        end: k.geo.idx_blk_elmts() + s.start_idx + s.ndblks * s.dblk_nelmts,
                     });
                 }
                 let mut held = match c.ea_cache.sblk.take_if(|h| h.addr == sblk_addr) {
@@ -13452,7 +13455,7 @@ impl Hdf5Writer {
                     }
                     // The page-init bitmap is one MSB-first bit string over
                     // the super block's pages, `local_dblk * npages + page`.
-                    let page_nelmts = k.geo.dblk_page_nelmts;
+                    let page_nelmts = k.geo.dblk_page_nelmts();
                     let page = loc.offset_in_dblk / page_nelmts;
                     let bit = local_dblk as u64 * k.geo.npages(u) + page;
                     let (byte, mask) = ((bit / 8) as usize, 0x80u8 >> (bit % 8));
@@ -13501,7 +13504,7 @@ impl Hdf5Writer {
         u: usize,
         block_offset: u64,
     ) -> IoResult<u64> {
-        let s = k.geo.sblk[u];
+        let s = k.geo.sblk()[u];
         let size = k.geo.dblk_size(
             u,
             self.ctx.sizeof_addr,
@@ -13535,7 +13538,7 @@ impl Hdf5Writer {
                 &self.handle.read_at(addr, len as u64)?,
                 &self.ctx,
                 k.max_nelmts_bits,
-                k.geo.sblk[u].ndblks as usize,
+                k.geo.sblk()[u].ndblks as usize,
                 k.geo.sblk_page_init_len(u),
             )?)
         })
@@ -13835,7 +13838,7 @@ impl Hdf5Writer {
         let k = EaCodec::new(c, element_size)?;
         match self.ea_slot(c, &k, chunk_idx, true)? {
             EaSlot::Index(elem) => {
-                let idx_blk_elmts = k.geo.idx_blk_elmts;
+                let idx_blk_elmts = k.geo.idx_blk_elmts();
                 if is_filtered {
                     if let Some(ref mut fiblk) = c.filt_iblk {
                         let old = fiblk.elements[elem];
@@ -16132,7 +16135,7 @@ impl Hdf5Writer {
                 let run = ds.allocated_storage_run();
                 if let Some((target, data_size)) = run.filter(|&(_, size)| size > 0) {
                     let filled = crate::format::messages::fill_value::tiled_fill(
-                        data_size as usize,
+                        crate::format::bytes::to_usize(data_size)?,
                         Some(&bytes),
                     );
                     self.write_contiguous_bytes(ds_index, &target, 0, &filled)?;
@@ -23061,7 +23064,7 @@ mod tests {
                 let img = c.ea_cache.block.as_ref().unwrap();
                 let sblks = c.iblk_addrs().1;
                 let sblk = sblks.iter().rposition(|&a| a != UNDEF_ADDR).map(|off| {
-                    let u = k.geo.iblock_nsblks + off;
+                    let u = k.geo.iblock_nsblks() + off;
                     let len = k
                         .geo
                         .sblk_size(u, writer.ctx.sizeof_addr, k.max_nelmts_bits);

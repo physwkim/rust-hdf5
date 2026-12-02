@@ -211,7 +211,8 @@ impl VirtualMappingList {
                 available: buf.len(),
             });
         }
-        let num_entries = crate::format::bytes::read_le_uint(&buf[pos..], ss) as usize;
+        let num_entries =
+            crate::format::bytes::to_usize(crate::format::bytes::read_le_uint(&buf[pos..], ss))?;
         pos += ss;
 
         let mut mappings: Vec<VirtualMapping> = Vec::new();
@@ -326,7 +327,8 @@ fn read_origin_index(
             available: buf.len(),
         });
     }
-    let origin = crate::format::bytes::read_le_uint(&buf[*pos..], ss) as usize;
+    let origin =
+        crate::format::bytes::to_usize(crate::format::bytes::read_le_uint(&buf[*pos..], ss))?;
     *pos += ss;
     if origin >= this_entry {
         return Err(FormatError::InvalidData(format!(

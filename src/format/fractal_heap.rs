@@ -19,7 +19,7 @@
 //! `H5HF__dtable_decode`), `H5HFhdr.c`, `H5HFdtable.c`, `H5HFhuge.c`,
 //! `H5HFman.c`.
 
-use crate::format::bytes::read_le_uint as read_uint;
+use crate::format::bytes::{read_le_uint as read_uint, to_usize};
 use crate::format::checksum::checksum_metadata;
 use crate::format::messages::filter::{
     apply_filters_masked, reverse_filters_masked_bounded, FilterPipeline,
@@ -622,7 +622,7 @@ impl ManagedBlock {
     /// The `len` bytes of the object stored at heap offset `offset`, or `None`
     /// if that span is not inside this block.
     fn object_at(&self, offset: u64, len: usize) -> Option<&[u8]> {
-        let start = offset.checked_sub(self.heap_offset)? as usize;
+        let start = to_usize(offset.checked_sub(self.heap_offset)?).ok()?;
         if start < self.payload_start {
             // Inside the block's prefix — not an object (H5HF__man_op_real
             // rejects the same case).
@@ -724,7 +724,7 @@ fn walk_doubling_table<R: BlockReader>(
             .io_filters
             .as_ref()
             .map_or((size, 0), |f| (f.root_direct_size, f.root_filter_mask));
-        walker.read_direct_block(header.table_addr, size as usize, stored)?;
+        walker.read_direct_block(header.table_addr, to_usize(size)?, stored)?;
     } else {
         walker.walk_indirect_block(header.table_addr, header.curr_root_rows as u32, 0)?;
     }
@@ -1162,8 +1162,8 @@ impl<R: BlockReader> DoublingTableWalker<'_, R> {
                     .row_block_size
                     .get(row)
                     .copied()
-                    .unwrap_or(header.start_block_size) as usize;
-                self.read_direct_block(child_addr, size, stored.unwrap_or((size as u64, 0)))?;
+                    .unwrap_or(header.start_block_size);
+                self.read_direct_block(child_addr, to_usize(size)?, stored.unwrap_or((size, 0)))?;
             } else {
                 // Indirect-block child. Its row count is derived from the row's
                 // block size (see H5HFhdr.c / H5HF__dtable_size_to_rows).

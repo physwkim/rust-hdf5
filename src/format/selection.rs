@@ -1173,7 +1173,7 @@ fn decode_hyperslab_body(buf: &[u8]) -> FormatResult<(usize, Hyperslab, usize)> 
                 available: buf.len(),
             });
         }
-        let num_blocks = read_plain(&buf[pos..], enc_size) as usize;
+        let num_blocks = crate::format::bytes::to_usize(read_plain(&buf[pos..], enc_size))?;
         pos += enc_size;
 
         // No `Vec::with_capacity(num_blocks)`: `num_blocks` is untrusted

@@ -7,7 +7,7 @@
 //!   - Header (FAHD): metadata about the fixed array
 //!   - Data Block (FADB): holds chunk addresses (or filtered chunk entries)
 
-use crate::format::bytes::{read_le_addr as read_addr, read_le_uint as read_size};
+use crate::format::bytes::{read_le_addr as read_addr, read_le_uint as read_size, to_usize};
 use crate::format::checksum::checksum_metadata;
 use crate::format::{FormatContext, FormatError, FormatResult, UNDEF_ADDR};
 
@@ -549,7 +549,7 @@ impl FixedArrayPagedPrefix {
     /// `npages` comes from the header (`FixedArrayHeader::npages`).
     pub fn decode(buf: &[u8], ctx: &FormatContext, npages: u64) -> FormatResult<Self> {
         let sa = ctx.sizeof_addr as usize;
-        let bitmap_size = (npages as usize).div_ceil(8);
+        let bitmap_size = to_usize(npages)?.div_ceil(8);
         // signature(4) + version(1) + client_id(1) + header_addr(sa)
         // + bitmap(bitmap_size) + checksum(4)
         let prefix_size = 4 + 1 + 1 + sa + bitmap_size + 4;

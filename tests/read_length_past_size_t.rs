@@ -17,7 +17,7 @@ fn a_continuation_longer_than_size_t_holds_is_refused() {
     let want = if cfg!(target_pointer_width = "64") {
         "addr overflow, addr = 4096, size = 4294968600, eoa = 5400"
     } else {
-        "read length 4294968600 does not fit in size_t"
+        "4294968600 does not fit in size_t"
     };
     assert!(err.contains(want), "{err}");
 }

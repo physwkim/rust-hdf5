@@ -9,7 +9,7 @@
 //!   - Data Block (EADB): holds additional chunk addresses when the index block is full
 
 pub(crate) use crate::format::bytes::read_le_addr as read_addr;
-use crate::format::bytes::read_le_uint as read_size;
+use crate::format::bytes::{read_le_uint as read_size, to_usize};
 use crate::format::checksum::checksum_metadata;
 use crate::format::{FormatContext, FormatError, FormatResult, UNDEF_ADDR};
 
@@ -942,20 +942,24 @@ pub enum EaDblkPath {
 
 /// Extensible-array geometry derived from the creation parameters, matching
 /// the libhdf5 on-disk layout (`H5EA__hdr_init`, `H5EAiblock.c`).
+///
+/// Only [`new`](Self::new) builds one, and it refuses a count `H5EA__hdr_init`
+/// holds in `size_t` (H5EAhdr.c:186, :197-198 at eeba6ab8) that does not fit
+/// in `usize`, so narrowing one is lossless.
 #[derive(Debug, Clone)]
 pub struct EaGeometry {
-    pub idx_blk_elmts: u64,
-    pub data_blk_min_elmts: u64,
+    idx_blk_elmts: u64,
+    data_blk_min_elmts: u64,
     /// Elements per data block page (paging threshold).
-    pub dblk_page_nelmts: u64,
+    dblk_page_nelmts: u64,
     /// Super blocks whose data-block addresses live in the index block.
-    pub iblock_nsblks: usize,
+    iblock_nsblks: usize,
     /// Data-block address slots in the index block.
-    pub ndblk_addrs: usize,
+    ndblk_addrs: usize,
     /// Super-block address slots in the index block.
-    pub nsblk_addrs: usize,
+    nsblk_addrs: usize,
     /// Per-super-block layout, length = total super-block count.
-    pub sblk: Vec<EaSblkInfo>,
+    sblk: Vec<EaSblkInfo>,
 }
 
 impl EaGeometry {
@@ -1031,6 +1035,7 @@ impl EaGeometry {
         for u in 0..nsblks {
             let ndblks = 1u64 << (u / 2);
             let dblk_nelmts = (1u64 << (u as u64).div_ceil(2)) * min;
+            to_usize(dblk_nelmts)?;
             sblk.push(EaSblkInfo {
                 ndblks,
                 dblk_nelmts,
@@ -1042,15 +1047,42 @@ impl EaGeometry {
                 .ok_or_else(overflow)?;
             start_dblk = start_dblk.checked_add(ndblks).ok_or_else(overflow)?;
         }
+        to_usize(start_dblk)?;
+        let dblk_page_nelmts = 1u64 << max_dblk_page_nelmts_bits;
+        to_usize(dblk_page_nelmts)?;
         Ok(Self {
             idx_blk_elmts: idx_blk_elmts as u64,
             data_blk_min_elmts: min,
-            dblk_page_nelmts: 1u64 << max_dblk_page_nelmts_bits,
+            dblk_page_nelmts,
             iblock_nsblks,
             ndblk_addrs: 2 * (sup_blk_min_data_ptrs as usize - 1),
             nsblk_addrs: nsblks - iblock_nsblks,
             sblk,
         })
+    }
+
+    pub fn idx_blk_elmts(&self) -> u64 {
+        self.idx_blk_elmts
+    }
+
+    pub fn dblk_page_nelmts(&self) -> u64 {
+        self.dblk_page_nelmts
+    }
+
+    pub fn iblock_nsblks(&self) -> usize {
+        self.iblock_nsblks
+    }
+
+    pub fn ndblk_addrs(&self) -> usize {
+        self.ndblk_addrs
+    }
+
+    pub fn nsblk_addrs(&self) -> usize {
+        self.nsblk_addrs
+    }
+
+    pub fn sblk(&self) -> &[EaSblkInfo] {
+        &self.sblk
     }
 
     /// Super-block index containing chunk `idx` (`idx >= idx_blk_elmts`).
