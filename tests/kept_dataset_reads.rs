@@ -134,6 +134,69 @@ fn a_kept_dataset_is_refused_to_writes_with_why_it_was_kept() {
     );
 }
 
+/// An attribute written through a handle on a kept object, built or opened,
+/// is refused with why the object was kept, and the file keeps what it had.
+#[test]
+fn an_attribute_on_a_kept_object_is_refused_with_why_it_was_kept() {
+    let work = work_copy(LATEST);
+    let file = H5File::open_rw(&work).unwrap();
+    let mut errs = Vec::new();
+    for name in ["attr_bad", "vds_kept", "in_kept/d"] {
+        let ds = file.dataset(name).unwrap();
+        let attr = ds.new_attr::<i32>().shape(()).create("zz").unwrap();
+        errs.push((name, attr.write_numeric(&1i32).unwrap_err()));
+        errs.push((name, attr.write_string("s").unwrap_err()));
+        let attr = ds.new_attr::<i32>().shape([1]).create("zz").unwrap();
+        errs.push((name, attr.write_array(&[1i32]).unwrap_err()));
+        errs.push((name, attr.write_string_array(&["s"]).unwrap_err()));
+        errs.push((name, attr.write_object_references(&["/plain"]).unwrap_err()));
+    }
+    let group = file.root_group().group("in_kept/sub").unwrap();
+    errs.push((
+        "in_kept/sub",
+        group.attr("a").unwrap().write_numeric(&1i32).unwrap_err(),
+    ));
+    let group = file.root_group().group("in_kept").unwrap();
+    errs.push((
+        "in_kept",
+        group.attr("g").unwrap().write_numeric(&1i32).unwrap_err(),
+    ));
+    for (name, err) in errs {
+        assert!(
+            err.to_string().contains("kept exactly as it found it"),
+            "{name}: {err}"
+        );
+    }
+    file.close().unwrap();
+    let before = H5File::open(LATEST).unwrap();
+    let after = H5File::open(&work).unwrap();
+    for name in ["attr_bad", "vds_kept", "in_kept/d", "in_kept/sub/x"] {
+        assert_eq!(
+            after
+                .dataset(name)
+                .unwrap()
+                .attr_names()
+                .map_err(|e| e.to_string()),
+            before
+                .dataset(name)
+                .unwrap()
+                .attr_names()
+                .map_err(|e| e.to_string()),
+            "{name}"
+        );
+    }
+    let attrs = |f: &H5File, g: &str| {
+        let g = f.root_group().group(g).unwrap();
+        (
+            g.attr("a").and_then(|a| a.read_numeric::<i32>()).ok(),
+            g.attr("g").and_then(|a| a.read_numeric::<i32>()).ok(),
+        )
+    };
+    for g in ["in_kept", "in_kept/sub"] {
+        assert_eq!(attrs(&after, g), attrs(&before, g), "{g}");
+    }
+}
+
 /// `in_kept/alias` and `in_kept/soft` name `plain`, and `vds_kept` maps it:
 /// read in the session, each sees what the session wrote to it, through a
 /// handle that read it before the write too.

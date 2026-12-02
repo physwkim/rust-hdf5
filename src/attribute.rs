@@ -53,9 +53,7 @@ pub(crate) fn typed_scalar_attr(
 /// In read mode, use [`read_string`](Self::read_string) to read string attributes.
 pub struct H5Attribute {
     file_inner: SharedInner,
-    /// The write session's dataset this handle belongs to; `None` on a handle
-    /// opened from a read-mode file.
-    dataset: Option<usize>,
+    owner: Owner,
     name: String,
     /// Dimensions for write-mode array attributes (empty = scalar). Set from
     /// [`AttrBuilder::shape`] and consumed by [`write_array`](Self::write_array).
@@ -70,6 +68,16 @@ struct Opened {
     message: AttributeMessage,
 }
 
+/// What a write through an attribute handle reaches.
+pub(crate) enum Owner {
+    /// The write session's dataset at this index.
+    Dataset(usize),
+    /// The object at this path, which no dataset of a write session models: a
+    /// group, a committed type, an object the reopen kept by its bytes, or
+    /// any object of a file open for reading.
+    Unmodelled(String),
+}
+
 impl H5Attribute {
     /// A handle on `attr_msg`, read from the object `object` names.
     pub(crate) fn new_reader(
@@ -79,7 +87,7 @@ impl H5Attribute {
     ) -> Self {
         Self {
             file_inner,
-            dataset: None,
+            owner: Owner::Unmodelled(object.clone()),
             name: attr_msg.name.clone(),
             write_dims: Vec::new(),
             read_attr: Some(Opened {
@@ -96,7 +104,7 @@ impl H5Attribute {
         attr_msg: AttributeMessage,
     ) -> Self {
         Self {
-            dataset: Some(ds_index),
+            owner: Owner::Dataset(ds_index),
             ..Self::new_reader(file_inner, object, attr_msg)
         }
     }
@@ -110,13 +118,17 @@ impl H5Attribute {
         &self.name
     }
 
-    fn session_dataset(&self) -> Result<usize> {
-        self.dataset.ok_or_else(|| {
-            Hdf5Error::InvalidState(format!(
-                "attribute '{}' belongs to no dataset of this write session",
-                self.name
-            ))
-        })
+    fn session_dataset(&self, writer: &crate::io::writer::Hdf5Writer) -> Result<usize> {
+        match &self.owner {
+            Owner::Dataset(index) => Ok(*index),
+            Owner::Unmodelled(path) => Err(crate::dataset::kept_refusal(writer, path)
+                .unwrap_or_else(|| {
+                    Hdf5Error::InvalidState(format!(
+                        "attribute '{}' belongs to no dataset of this write session",
+                        self.name
+                    ))
+                })),
+        }
     }
 
     /// Write a scalar value to the attribute.
@@ -129,7 +141,7 @@ impl H5Attribute {
         match &*inner {
             H5FileInner::Writer(writer) => {
                 writer.set_vlen_string_attribute(
-                    crate::io::writer::AttrTarget::Dataset(self.session_dataset()?),
+                    crate::io::writer::AttrTarget::Dataset(self.session_dataset(writer)?),
                     &self.name,
                     &value.0,
                 )?;
@@ -171,8 +183,9 @@ impl H5Attribute {
         let mut inner = borrow_inner_mut(&self.file_inner);
         match &mut *inner {
             H5FileInner::Writer(writer) => {
+                let index = self.session_dataset(writer)?;
                 writer.set_vlen_string_array_attribute(
-                    crate::io::writer::AttrTarget::Dataset(self.session_dataset()?),
+                    crate::io::writer::AttrTarget::Dataset(index),
                     &self.name,
                     values,
                     &dims_u64,
@@ -220,7 +233,7 @@ impl H5Attribute {
         match &*inner {
             H5FileInner::Writer(writer) => {
                 writer.set_object_reference_attribute(
-                    crate::io::writer::AttrTarget::Dataset(self.session_dataset()?),
+                    crate::io::writer::AttrTarget::Dataset(self.session_dataset(writer)?),
                     &self.name,
                     paths,
                     &dims_u64,
@@ -252,7 +265,7 @@ impl H5Attribute {
         let inner = borrow_inner(&self.file_inner);
         match &*inner {
             H5FileInner::Writer(writer) => {
-                writer.add_dataset_attribute(self.session_dataset()?, attr_msg)?;
+                writer.add_dataset_attribute(self.session_dataset(writer)?, attr_msg)?;
                 Ok(())
             }
             H5FileInner::Reader(_) => Err(Hdf5Error::InvalidState(
@@ -305,7 +318,7 @@ impl H5Attribute {
         let inner = borrow_inner(&self.file_inner);
         match &*inner {
             H5FileInner::Writer(writer) => {
-                writer.add_dataset_attribute(self.session_dataset()?, attr_msg)?;
+                writer.add_dataset_attribute(self.session_dataset(writer)?, attr_msg)?;
                 Ok(())
             }
             H5FileInner::Reader(_) => Err(Hdf5Error::InvalidState(
@@ -525,16 +538,16 @@ impl AttrShape for Vec<u64> {
 /// Obtained from [`H5Dataset::new_attr::<T>()`](crate::dataset::H5Dataset::new_attr).
 pub struct AttrBuilder<'a, T> {
     file_inner: &'a SharedInner,
-    dataset: Option<usize>,
+    owner: Owner,
     dims: Vec<u64>,
     _marker: PhantomData<T>,
 }
 
 impl<'a, T> AttrBuilder<'a, T> {
-    pub(crate) fn new(file_inner: &'a SharedInner, dataset: Option<usize>) -> Self {
+    pub(crate) fn new(file_inner: &'a SharedInner, owner: Owner) -> Self {
         Self {
             file_inner,
-            dataset,
+            owner,
             dims: Vec::new(),
             _marker: PhantomData,
         }
@@ -561,7 +574,7 @@ impl<'a, T> AttrBuilder<'a, T> {
     pub fn create(self, name: &str) -> Result<H5Attribute> {
         Ok(H5Attribute {
             file_inner: clone_inner(self.file_inner),
-            dataset: self.dataset,
+            owner: self.owner,
             name: name.to_string(),
             write_dims: self.dims,
             read_attr: None,

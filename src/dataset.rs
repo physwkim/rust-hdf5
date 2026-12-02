@@ -1479,6 +1479,20 @@ pub struct H5Dataset {
     _open: Option<crate::io::reader::DatasetOpenToken>,
 }
 
+/// Why a write session refuses a write through `path`, a path it holds no
+/// dataset for, when what the path reaches is an object the reopen kept by
+/// its bytes.
+pub(crate) fn kept_refusal(
+    writer: &crate::io::writer::Hdf5Writer,
+    path: &str,
+) -> Option<Hdf5Error> {
+    writer
+        .resolve_path(path)
+        .and_then(|path| writer.reject_preserved_object(&path))
+        .err()
+        .map(Into::into)
+}
+
 /// The byte order this build reads and writes natively.
 pub(crate) const HOST_BYTE_ORDER: ByteOrder = if cfg!(target_endian = "big") {
     ByteOrder::BigEndian
@@ -2083,11 +2097,8 @@ impl H5Dataset {
         if let (DatasetInfo::Reader { name, .. }, H5FileInner::Writer(writer)) =
             (&self.info, &*borrow_inner(&self.file_inner))
         {
-            if let Err(e) = writer
-                .resolve_path(name)
-                .and_then(|path| writer.reject_preserved_object(&path))
-            {
-                return e.into();
+            if let Some(e) = kept_refusal(writer, name) {
+                return e;
             }
         }
         Hdf5Error::InvalidState(what.into())
@@ -2467,11 +2478,11 @@ impl H5Dataset {
     /// attr.write_scalar(&VarLenUnicode("meters".to_string())).unwrap();
     /// ```
     pub fn new_attr<T: 'static>(&self) -> AttrBuilder<'_, T> {
-        let dataset = match &self.info {
-            DatasetInfo::Writer { index, .. } => Some(*index),
-            DatasetInfo::Reader { .. } => None,
+        let owner = match &self.info {
+            DatasetInfo::Writer { index, .. } => crate::attribute::Owner::Dataset(*index),
+            DatasetInfo::Reader { name, .. } => crate::attribute::Owner::Unmodelled(name.clone()),
         };
-        AttrBuilder::new(&self.file_inner, dataset)
+        AttrBuilder::new(&self.file_inner, owner)
     }
 
     /// Add a scalar attribute to this dataset whose datatype and raw value the
