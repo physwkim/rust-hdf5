@@ -1202,7 +1202,7 @@ fn decode_hyperslab_body(buf: &[u8]) -> FormatResult<(usize, Hyperslab, usize)> 
                 available: buf.len(),
             });
         }
-        let num_blocks = crate::format::bytes::to_usize(read_plain(&buf[pos..], enc_size))?;
+        let num_blocks = read_plain(&buf[pos..], enc_size);
         pos += enc_size;
 
         // No `Vec::with_capacity(num_blocks)`: `num_blocks` is untrusted
@@ -1780,7 +1780,8 @@ mod tests {
     /// A `num_blocks` claim near `u64::MAX` (the widest on-disk field, via
     /// an 8-byte encoding size) must fail on the first bounds check rather
     /// than attempting to allocate — this is the case
-    /// `Vec::with_capacity(num_blocks)` would have been unsafe for.
+    /// `Vec::with_capacity(num_blocks)` would have been unsafe for. A claim
+    /// past a 32-bit `size_t` fails the same way on every width.
     #[test]
     fn decode_huge_num_blocks_claim_does_not_allocate() {
         let mut buf = vec![0x02, 0, 0, 0];
