@@ -274,12 +274,13 @@ fn read_header_chain(
     // states its length.
     handle.load_metadata(|| {
         let ctx = &meta.ctx;
-        let buf =
-            handle.load_speculative(addr, HEADER_PROBE, |b| match ObjectHeader::decode_any(b) {
+        let buf = handle.load_speculative(addr, HEADER_PROBE, |b| {
+            match ObjectHeader::load(b, meta.write_intent) {
                 Err(FormatError::BufferTooShort { needed, .. }) => needed,
                 _ => b.len(),
-            })?;
-        let (mut header, chunk0_len) = ObjectHeader::decode_any(&buf)?;
+            }
+        })?;
+        let (mut header, chunk0_len) = ObjectHeader::load(&buf, meta.write_intent)?;
         let mut blocks = vec![(addr, chunk0_len as u64)];
 
         // A v1 header has no "OHDR" signature; detect by it.
@@ -320,7 +321,13 @@ fn read_header_chain(
             let cont_buf = handle.read_at(cont_addr, cont_len)?;
             blocks.push((cont_addr, cont_len));
             let mut new_msgs = Vec::new();
-            parse_continuation_block(&cont_buf, is_v2, track_creation_order, &mut new_msgs)?;
+            parse_continuation_block(
+                &cont_buf,
+                is_v2,
+                track_creation_order,
+                meta.write_intent,
+                &mut new_msgs,
+            )?;
             collect(&new_msgs, &mut pending)?;
             header.messages.extend(new_msgs);
         }
@@ -790,6 +797,7 @@ fn parse_continuation_block(
     cont_buf: &[u8],
     is_v2: bool,
     track_creation_order: bool,
+    write_intent: bool,
     out: &mut Vec<ObjectHeaderMessage>,
 ) -> crate::format::FormatResult<()> {
     let (format, area) = if is_v2 {
@@ -821,7 +829,7 @@ fn parse_continuation_block(
     } else {
         (crate::format::ObjectFormat::Legacy, cont_buf)
     };
-    let messages = decode_chunk_messages(format, track_creation_order, area)?;
+    let messages = decode_chunk_messages(format, track_creation_order, area, write_intent)?;
     out.extend(messages.into_iter().filter(|m| m.msg_type != MSG_NULL));
     Ok(())
 }

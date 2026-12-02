@@ -266,15 +266,7 @@ pub(crate) fn check_loaded_message(
             "message {id:#x} with flags {flags:#04x}: {why}"
         )))
     };
-    if flags & MSG_FLAG_SHARED != 0 && flags & MSG_FLAG_DONTSHARE != 0 {
-        return refuse("bad flag combination for message");
-    }
-    if flags & MSG_FLAG_WAS_UNKNOWN != 0
-        && (flags & MSG_FLAG_FAIL_IF_UNKNOWN_AND_OPEN_FOR_WRITE != 0
-            || flags & MSG_FLAG_MARK_IF_UNKNOWN == 0)
-    {
-        return refuse("bad flag combination for message");
-    }
+    check_message_flags(id, flags)?;
     if !known_message(id) {
         if flags & MSG_FLAG_FAIL_IF_UNKNOWN_ALWAYS != 0 {
             return refuse("unknown message with 'fail if unknown' flag found");
@@ -293,12 +285,30 @@ pub(crate) fn check_loaded_message(
     Ok(())
 }
 
+/// The flag combinations `H5O__chunk_deserialize` refuses on any message,
+/// a null it merges into the one before included.
+fn check_message_flags(id: u16, flags: u8) -> FormatResult<()> {
+    use crate::format::messages::*;
+    if flags & MSG_FLAG_SHARED != 0 && flags & MSG_FLAG_DONTSHARE != 0
+        || flags & MSG_FLAG_WAS_UNKNOWN != 0
+            && (flags & MSG_FLAG_FAIL_IF_UNKNOWN_AND_OPEN_FOR_WRITE != 0
+                || flags & MSG_FLAG_MARK_IF_UNKNOWN == 0)
+    {
+        return Err(FormatError::InvalidData(format!(
+            "message {id:#x} with flags {flags:#04x}: bad flag combination for message"
+        )));
+    }
+    Ok(())
+}
+
 /// The messages of one header chunk's message area, null ones included,
-/// walked with the checks `H5O__chunk_deserialize` makes.
+/// walked with the checks `H5O__chunk_deserialize` makes. With the file open
+/// for writing, a null message right after another is merged into it.
 pub(crate) fn decode_chunk_messages(
     format: ObjectFormat,
     track_creation_order: bool,
     area: &[u8],
+    write_intent: bool,
 ) -> FormatResult<Vec<ObjectHeaderMessage>> {
     let refuse = |why: &str| Err(FormatError::InvalidData(why.into()));
     let envelope = match format {
@@ -306,7 +316,7 @@ pub(crate) fn decode_chunk_messages(
         ObjectFormat::Modern if track_creation_order => 6,
         ObjectFormat::Modern => 4,
     };
-    let mut messages = Vec::new();
+    let mut messages: Vec<ObjectHeaderMessage> = Vec::new();
     let mut nulls = 0;
     let mut pos = 0;
     while pos < area.len() {
@@ -338,16 +348,24 @@ pub(crate) fn decode_chunk_messages(
         let Some(body) = area.get(at..at + size) else {
             return refuse("message size exceeds buffer end");
         };
-        check_loaded_message(format, msg_type, flags, body)?;
         if msg_type == MSG_NIL {
             nulls += 1;
         }
-        messages.push(ObjectHeaderMessage {
-            msg_type,
-            flags,
-            creation_index,
-            data: body.to_vec(),
-        });
+        match messages.last_mut() {
+            Some(last) if write_intent && msg_type == MSG_NIL && last.msg_type == MSG_NIL => {
+                check_message_flags(msg_type, flags)?;
+                last.data.extend_from_slice(&area[pos..at + size]);
+            }
+            _ => {
+                check_loaded_message(format, msg_type, flags, body)?;
+                messages.push(ObjectHeaderMessage {
+                    msg_type,
+                    flags,
+                    creation_index,
+                    data: body.to_vec(),
+                });
+            }
+        }
         pos = at + size;
         let gap = area.len() - pos;
         if gap > 0 && gap < envelope {
@@ -975,9 +993,14 @@ impl ObjectHeader {
         Ok((chunk0, Some(continuation)))
     }
 
-    /// Decode an object header from a byte buffer. Returns the parsed header
-    /// and the number of bytes consumed from the buffer.
+    /// Decode an object header from a byte buffer, as a file open read-only
+    /// loads it. Returns the parsed header and the number of bytes consumed
+    /// from the buffer.
     pub fn decode(buf: &[u8]) -> FormatResult<(Self, usize)> {
+        Self::load_v2(buf, false)
+    }
+
+    fn load_v2(buf: &[u8], write_intent: bool) -> FormatResult<(Self, usize)> {
         // Minimum: OHDR(4) + version(1) + flags(1) + chunk0_size(1) + checksum(4) = 11
         if buf.len() < 11 {
             return Err(FormatError::BufferTooShort {
@@ -1104,6 +1127,7 @@ impl ObjectHeader {
             ObjectFormat::Modern,
             flags & FLAG_ATTR_CREATION_ORDER_TRACKED != 0,
             &buf[pos..data_end],
+            write_intent,
         )?;
 
         Ok((
@@ -1327,7 +1351,8 @@ impl ObjectHeader {
 }
 
 impl ObjectHeader {
-    /// Decode a v1 object header from a byte buffer.
+    /// Decode a v1 object header from a byte buffer, as a file open read-only
+    /// loads it.
     ///
     /// v1 headers do NOT have the "OHDR" signature or a checksum. The layout is:
     /// ```text
@@ -1344,6 +1369,10 @@ impl ObjectHeader {
     ///   data: data_size bytes (padded to 8-byte alignment)
     /// ```
     pub fn decode_v1(buf: &[u8]) -> FormatResult<(Self, usize)> {
+        Self::load_v1(buf, false)
+    }
+
+    fn load_v1(buf: &[u8], write_intent: bool) -> FormatResult<(Self, usize)> {
         // V1 header prefix is 16 bytes: version(1) + reserved(1) + num_msg(2)
         // + ref_count(4) + chunk0_data_size(4) + reserved_padding(4)
         if buf.len() < 16 {
@@ -1380,8 +1409,12 @@ impl ObjectHeader {
             });
         }
 
-        let mut messages =
-            decode_chunk_messages(ObjectFormat::Legacy, false, &buf[16..total_consumed])?;
+        let mut messages = decode_chunk_messages(
+            ObjectFormat::Legacy,
+            false,
+            &buf[16..total_consumed],
+            write_intent,
+        )?;
         if messages.len() > num_messages {
             return Err(FormatError::InvalidData(
                 "bad object header message count".into(),
@@ -1402,17 +1435,24 @@ impl ObjectHeader {
         ))
     }
 
-    /// Auto-detect and decode either v1 or v2 object header.
+    /// Auto-detect and decode either v1 or v2 object header, as a file open
+    /// read-only loads it.
     ///
     /// Checks for the "OHDR" signature to decide v2; otherwise tries v1.
     pub fn decode_any(buf: &[u8]) -> FormatResult<(Self, usize)> {
+        Self::load(buf, false)
+    }
+
+    /// [`decode_any`](Self::decode_any), as a file open for writing loads the
+    /// header when `write_intent`.
+    pub(crate) fn load(buf: &[u8], write_intent: bool) -> FormatResult<(Self, usize)> {
         if buf.len() >= 4 && buf[0..4] == OHDR_SIGNATURE {
-            Self::decode(buf)
+            Self::load_v2(buf, write_intent)
         } else if !buf.is_empty() && buf[0] == 1 {
-            Self::decode_v1(buf)
+            Self::load_v1(buf, write_intent)
         } else {
             // Try v2 first (will fail with proper error)
-            Self::decode(buf)
+            Self::load_v2(buf, write_intent)
         }
     }
 }
@@ -1699,17 +1739,17 @@ mod tests_v1 {
         let datatype_then_gap = [0x03, 0, 0, 0, 0xEE, 0xEE];
         let null_then_gap = [0x00, 0, 0, 0, 0xEE, 0xEE];
         assert_eq!(
-            decode_chunk_messages(Modern, false, &datatype_then_gap)
+            decode_chunk_messages(Modern, false, &datatype_then_gap, false)
                 .unwrap()
                 .len(),
             1
         );
         assert_eq!(
-            refused(decode_chunk_messages(Modern, false, &null_then_gap)),
+            refused(decode_chunk_messages(Modern, false, &null_then_gap, false)),
             "gap in chunk with no null messages"
         );
         assert_eq!(
-            refused(decode_chunk_messages(Modern, false, &[0x03, 0])),
+            refused(decode_chunk_messages(Modern, false, &[0x03, 0], false)),
             "ran off end of input buffer while decoding"
         );
     }
