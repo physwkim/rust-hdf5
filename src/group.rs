@@ -305,11 +305,12 @@ impl H5Group {
                     .collect::<Vec<_>>()
             }
             H5FileInner::Writer(writer) => {
+                writer.record_listing(Some(&self.name));
                 return Ok(writer
                     .group_listing(&self.name)
                     .into_iter()
                     .filter_map(|(name, kind)| (kind == MemberKind::Dataset).then_some(name))
-                    .collect())
+                    .collect());
             }
             H5FileInner::Closed => return Ok(vec![]),
         };
@@ -615,6 +616,7 @@ impl H5Group {
                 }
             }
             H5FileInner::Writer(writer) => {
+                writer.record_listing(Some(&self.name));
                 groups.extend(
                     writer
                         .group_listing(&self.name)
@@ -687,7 +689,10 @@ impl H5Group {
                     .map(|s| s.to_string())
                     .collect::<Vec<_>>()
             }
-            H5FileInner::Writer(writer) => writer.committed_datatype_names(),
+            H5FileInner::Writer(writer) => {
+                writer.record_listing(Some(&self.name));
+                writer.committed_datatype_names()
+            }
             H5FileInner::Closed => return Ok(vec![]),
         };
         Ok(all
@@ -793,6 +798,7 @@ impl H5Group {
                 Ok(reader.unreadable_reason(&full_name)?.map(str::to_string))
             }
             H5FileInner::Writer(writer) => {
+                writer.record_member(&full_name);
                 let (parent, leaf) = full_name.rsplit_once('/').unwrap_or(("", &full_name));
                 let listed = writer
                     .group_listing(parent)

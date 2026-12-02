@@ -1347,11 +1347,14 @@ impl H5File {
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
-            H5FileInner::Writer(writer) => writer
-                .dataset_names()
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
+            H5FileInner::Writer(writer) => {
+                writer.record_listing(None);
+                writer
+                    .dataset_names()
+                    .iter()
+                    .map(|s| s.to_string())
+                    .collect()
+            }
             H5FileInner::Closed => Vec::new(),
         }
     }
@@ -1370,7 +1373,10 @@ impl H5File {
                 .iter()
                 .map(|s| s.to_string())
                 .collect(),
-            H5FileInner::Writer(writer) => writer.committed_datatype_names(),
+            H5FileInner::Writer(writer) => {
+                writer.record_listing(None);
+                writer.committed_datatype_names()
+            }
             H5FileInner::Closed => Vec::new(),
         }
     }

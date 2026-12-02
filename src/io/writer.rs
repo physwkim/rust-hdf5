@@ -10746,9 +10746,79 @@ impl Hdf5Writer {
         let index = self
             .dataset_at(&path)
             .ok_or_else(|| self.absent(&path, || name.to_string()))?;
-        let addr = self.ds(index).lock().obj_header_addr;
-        self.opened_headers.lock().insert(addr);
+        self.record_dataset_open(index);
         Ok(index)
+    }
+
+    /// Count the header at `addr` as one this session loaded, which close
+    /// then writes back what the load changed in. The one place a load is
+    /// recorded: libhdf5 loads a header wherever its call protects it.
+    pub(crate) fn record_loaded_header(&self, addr: u64) {
+        self.opened_headers.lock().insert(addr);
+    }
+
+    /// Count dataset `index` as opened: its header, and the header of its
+    /// committed datatype, which the open reads its type message through
+    /// (`H5O__shared_read`, H5Oshared.c:170 at eeba6ab8).
+    fn record_dataset_open(&self, index: usize) {
+        let (addr, committed) = {
+            let ds = self.ds(index);
+            let m = ds.lock();
+            (m.obj_header_addr, m.committed_type)
+        };
+        self.record_loaded_header(addr);
+        if let Some(i) = committed {
+            let type_addr = self.committed_datatypes.lock()[i].addr();
+            self.record_loaded_header(type_addr);
+        }
+    }
+
+    /// Count every object a listing by kind of the group at `path` — of every
+    /// live group when `None` — tells the kind of as loaded: libhdf5 reads an
+    /// object's kind from its header (`H5O_obj_type`, H5Oint.c:1608 at
+    /// eeba6ab8), so `H5Oget_info` on each hard link, or `H5Ovisit`, loads
+    /// each one. A listing of link names alone loads none.
+    pub(crate) fn record_listing(&self, path: Option<&str>) {
+        let scopes: Vec<LinkScope> = match path.map(|p| p.trim_matches('/')) {
+            None => std::iter::once(LinkScope::Root)
+                .chain(
+                    self.group_refs()
+                        .into_iter()
+                        .enumerate()
+                        .filter(|(_, g)| !g.lock().deleted)
+                        .map(|(gi, _)| LinkScope::Group(gi)),
+                )
+                .collect(),
+            Some("") => vec![LinkScope::Root],
+            Some(p) => self
+                .live_group_named(p)
+                .map(LinkScope::Group)
+                .into_iter()
+                .collect(),
+        };
+        for scope in scopes {
+            for m in self.group_members(scope) {
+                if let LinkTarget::Hard { address } = m.link.target {
+                    self.record_loaded_header(address);
+                }
+            }
+        }
+    }
+
+    /// [`record_listing`](Self::record_listing) for the one link at `path`.
+    pub(crate) fn record_member(&self, path: &str) {
+        let path = path.trim_matches('/');
+        let (parent, leaf) = path.rsplit_once('/').unwrap_or(("", path));
+        let scope = if parent.is_empty() {
+            Some(LinkScope::Root)
+        } else {
+            self.live_group_named(parent).map(LinkScope::Group)
+        };
+        for m in scope.map(|s| self.group_members(s)).unwrap_or_default() {
+            if let (true, LinkTarget::Hard { address }) = (m.link.name == leaf, m.link.target) {
+                self.record_loaded_header(address);
+            }
+        }
     }
 
     /// The tree path of the live group `path` names, the group twin of
@@ -19302,6 +19372,11 @@ impl Hdf5Writer {
                 .collect();
             back.sort_unstable();
             back.dedup();
+            // Each source the read opened, `H5D__virtual_open_source_dset`
+            // opened as a dataset (H5Dvirtual.c:1439 at eeba6ab8).
+            for &j in &back {
+                self.record_dataset_open(j);
+            }
             if back.iter().all(|j| members.binary_search(j).is_ok()) {
                 *self.ds(index).reached_sources.lock() = back;
                 for (name, dims) in &run.refreshed {
@@ -19554,7 +19629,7 @@ impl Hdf5Writer {
             let (header, format) =
                 self.committed_datatype_header(i, self.committed_datatype_refcount(i));
             let addr = self.committed_datatypes.lock()[i].addr();
-            self.opened_headers.lock().insert(addr);
+            self.record_loaded_header(addr);
             return Ok(Some(Hdf5Reader::committed_datatype(
                 view, &header, format, meta, addr,
             )));
@@ -19570,7 +19645,7 @@ impl Hdf5Writer {
         };
         let (header, format) =
             crate::io::object_header_io::read_object_header_full(view, meta, address)?;
-        self.opened_headers.lock().insert(address);
+        self.record_loaded_header(address);
         Ok(Some(Hdf5Reader::committed_datatype(
             view, &header, format, meta, address,
         )))
