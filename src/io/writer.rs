@@ -2593,6 +2593,10 @@ fn refill_chunk_beyond_extent(
 /// rank, no chunk dimension may be zero, and a chunk dimension may not
 /// exceed a fixed maximum dimension — except in a dimension whose current
 /// size is zero, which libhdf5 exempts.
+///
+/// A chunk is held to 1.14.6's 32 bits, in dimensions, elements and bytes
+/// (hdf5_1.14.6 H5Pdcpl.c:1933-1941, H5Dchunk.c:796-798): 2.0 takes more
+/// only as a version-5 layout message, which 1.14.6 does not open.
 fn validate_chunk_geometry(
     dims: &[u64],
     max_dims: &[u64],
@@ -2603,6 +2607,24 @@ fn validate_chunk_geometry(
         return Err(crate::io::IoError::InvalidState(
             "chunk dimensionality must be positive".into(),
         ));
+    }
+    let mut elements = 1u64;
+    for (d, &c) in chunk_dims.iter().enumerate() {
+        let why = if c == 0 {
+            format!("chunk dimension {d} is zero")
+        } else if c > u32::MAX as u64 {
+            format!("chunk dimension {d} is {c}: all chunk dimensions must be less than 2^32")
+        } else {
+            elements *= c;
+            if elements <= u32::MAX as u64 {
+                continue;
+            }
+            format!(
+                "chunk dimension {d} takes the chunk to {elements} elements: number of \
+                 elements in chunk must be < 4GB"
+            )
+        };
+        return Err(crate::io::IoError::InvalidState(why));
     }
     let ndims = dims.len();
     if chunk_dims.len() != ndims {
@@ -2620,11 +2642,6 @@ fn validate_chunk_geometry(
         )));
     }
     for d in 0..ndims {
-        if chunk_dims[d] == 0 {
-            return Err(crate::io::IoError::InvalidState(format!(
-                "chunk dimension {d} is zero"
-            )));
-        }
         if dims[d] != 0 && max_dims[d] != u64::MAX && max_dims[d] < chunk_dims[d] {
             return Err(crate::io::IoError::InvalidState(format!(
                 "chunk dimension {} is {} but the maximum dimension size is {}",
@@ -2632,7 +2649,13 @@ fn validate_chunk_geometry(
             )));
         }
     }
-    byte_len(chunk_dims, element_size, "chunk")
+    let bytes = byte_len(chunk_dims, element_size, "chunk")?;
+    if bytes > u32::MAX as u64 {
+        return Err(crate::io::IoError::InvalidState(format!(
+            "a chunk of {bytes} bytes: chunk size must be < 4GB"
+        )));
+    }
+    Ok(bytes)
 }
 
 /// `H5Z_ignore_filters`: a scalar or NULL dataspace takes no filter
@@ -26476,12 +26499,11 @@ mod tests {
         std::fs::remove_file(&path).ok();
     }
 
-    /// A chunk strictly larger than `u32::MAX` bytes forces layout v5 with no
-    /// opt-in — v4's size field cannot represent it — while a chunk of exactly
-    /// `u32::MAX` bytes stays v4, matching libhdf5's `version_req` boundary
-    /// (`> 0xffffffff`, filtered or not).
+    /// A chunk of exactly `u32::MAX` bytes stays a version-4 message; one
+    /// past it is refused, filtered or not, in dimensions or in bytes, as
+    /// 1.14.6 refuses it (`H5Pset_chunk`, `H5D__chunk_set_sizes`).
     #[test]
-    fn oversized_chunk_forces_v5_without_opt_in() {
+    fn a_chunk_past_4_gib_is_refused_and_one_at_it_stays_v4() {
         let path = temp_path("libver_4gib_force");
 
         let writer = Hdf5Writer::create(&path).unwrap();
@@ -26495,7 +26517,8 @@ mod tests {
                 FilterPipeline::deflate(4),
             )
             .unwrap();
-        let over = writer
+        assert_eq!(writer.ds(at_limit).lock().layout_version, 4);
+        let err = writer
             .create_chunked_dataset_with_pipeline(
                 "over",
                 DatatypeMessage::u8_type(),
@@ -26504,25 +26527,21 @@ mod tests {
                 &[u32::MAX as u64 + 1],
                 FilterPipeline::deflate(4),
             )
-            .unwrap();
-        let over_unfiltered = writer
+            .unwrap_err();
+        assert!(err.to_string().contains("less than 2^32"), "{err}");
+        let err = writer
             .create_chunked_dataset(
                 "over_plain",
-                DatatypeMessage::u8_type(),
+                DatatypeMessage::u16_type(),
                 &[0],
                 &[u64::MAX],
-                &[u32::MAX as u64 + 1],
+                &[1 << 31],
             )
-            .unwrap();
-
-        assert_eq!(writer.ds(at_limit).lock().layout_version, 4);
-        {
-            let ds = writer.ds(over);
-            let ds = ds.lock();
-            assert_eq!(ds.layout_version, 5);
-            assert_eq!(writer.index_chunk_size_len(&ds), Some(8));
-        }
-        assert_eq!(writer.ds(over_unfiltered).lock().layout_version, 5);
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("chunk size must be < 4GB"),
+            "{err}"
+        );
         writer.close().unwrap();
         std::fs::remove_file(&path).ok();
     }
