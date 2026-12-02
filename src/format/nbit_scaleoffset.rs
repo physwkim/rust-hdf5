@@ -1710,7 +1710,8 @@ fn postdecompress_float<T: SoFloat, const N: usize>(
 
 use crate::format::float_conv::{self, FloatFields};
 use crate::format::messages::datatype::{
-    BitPad, ByteOrder, CompoundMember, DatatypeMessage, EnumMember, IeeeFormat,
+    fixed_string_content, BitPad, ByteOrder, CompoundMember, DatatypeMessage, EnumMember,
+    IeeeFormat,
 };
 
 /// The bit layout of an integer-valued atomic datatype: a fixed-point
@@ -2242,6 +2243,12 @@ pub(crate) enum Conversion {
         to: usize,
         base: Box<Conversion>,
     },
+    /// A fixed string of `from.0` bytes padded as `from.1` to one of `to.0`
+    /// bytes padded as `to.1`, as `H5T__conv_s_s` converts it: the source's
+    /// characters cut to the destination's size, then padded, and the last
+    /// byte of a null-terminated destination nulled (H5Tconv_string.c:165-245
+    /// at eeba6ab8).
+    Text { from: (usize, u8), to: (usize, u8) },
 }
 
 /// A source member of a [`Struct`](Conversion::Struct) conversion and the
@@ -2336,7 +2343,9 @@ impl Conversion {
     /// pairs libhdf5 registers a conversion for (H5T.c:1459-1482) convert:
     /// an integer, an enum or a float to an integer or a float, a bit field
     /// to a bit field, an enum to an enum, a compound to a compound, an array
-    /// to an array of its dimensions. An enum takes its base's path to
+    /// to an array of its dimensions, a string to a string of its character
+    /// set, ASCII or UTF-8, and padding (H5Tconv_string.c:56-80). An enum
+    /// takes its base's path to
     /// a number (`H5T__conv_enum_numeric`). Two integers in opposite byte
     /// orders swap ([`byte_swapped`]), as `H5T__conv_order`, registered
     /// after `H5T__conv_i_i` and so tried first (H5T.c:1459, 1470-1471),
@@ -2395,6 +2404,23 @@ impl Conversion {
                     base: to_base,
                 },
             ) => return Self::arrays((from_dims, from_base), (to_dims, to_base)),
+            (
+                DatatypeMessage::FixedString {
+                    size: from_size,
+                    padding: from_pad,
+                    charset: from_set,
+                },
+                DatatypeMessage::FixedString {
+                    size: to_size,
+                    padding: to_pad,
+                    charset: to_set,
+                },
+            ) if from_set == to_set && *from_set < 2 && *from_pad < 3 && *to_pad < 3 => {
+                return Ok(Some(Self::Text {
+                    from: (*from_size as usize, *from_pad),
+                    to: (*to_size as usize, *to_pad),
+                }));
+            }
             (FloatingPoint { .. }, FloatingPoint { .. }) => {
                 return Self::floats(from, to).map(Some);
             }
@@ -2692,6 +2718,7 @@ impl Conversion {
             Self::Array {
                 count, from, to, ..
             } => (count * from, count * to),
+            Self::Text { from, to } => (from.0, to.0),
         }
     }
 
@@ -2751,6 +2778,22 @@ impl Conversion {
             } => {
                 for (s, d) in s.chunks_exact(from).zip(d.chunks_exact_mut(to)) {
                     base.element(index, s, d)?;
+                }
+            }
+            Self::Text {
+                from: (_, from_pad),
+                to: (_, to_pad),
+            } => {
+                let text = fixed_string_content(s, from_pad).ok_or_else(|| {
+                    FormatError::UnsupportedFeature(format!(
+                        "datatype conversion: a string of padding {from_pad}"
+                    ))
+                })?;
+                let n = text.len().min(d.len());
+                d[..n].copy_from_slice(&text[..n]);
+                d[n..].fill(if to_pad == 2 { b' ' } else { 0 });
+                if let (0, Some(last)) = (to_pad, d.last_mut()) {
+                    *last = 0;
                 }
             }
         }
