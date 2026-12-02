@@ -7783,7 +7783,8 @@ impl Hdf5Reader {
         let mut resolution = Vec::with_capacity(mappings.mappings.len());
         let mut new_dims: Vec<Option<u64>> = vec![None; rank];
         // `H5D_virtual_update_min_dims`: whatever the unlimited dimension
-        // resolves to, the extent must still hold every bounded mapping.
+        // resolves to, the extent must still hold every mapping's bounded
+        // dimensions.
         let mut min_dims = vec![0u64; rank];
         // `H5S_hyper_get_clip_extent_match`'s `incl_trail`: a
         // `H5D_VDS_FIRST_MISSING` view stops where the trailing partial
@@ -7850,12 +7851,8 @@ impl Hdf5Reader {
                 }
                 _ => MappingResolution::Bounded,
             };
-            if let Some((_, hi)) = m.virtual_selection.bounds() {
-                for (d, &e) in hi.iter().enumerate().take(rank) {
-                    if Some(d) != unlim_virtual && e + 1 > min_dims[d] {
-                        min_dims[d] = e + 1;
-                    }
-                }
+            for (min, need) in min_dims.iter_mut().zip(m.min_dims().unwrap_or_default()) {
+                *min = (*min).max(need);
             }
             resolution.push(res);
         }
