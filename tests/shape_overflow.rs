@@ -31,49 +31,54 @@ fn an_h5file_shape_past_usize_is_refused() {
     let p = path("h5file");
     let f = H5File::create(&p).unwrap();
     let g = f.create_group("g").unwrap();
-    let ds = f.new_dataset::<u8>().shape([1usize]).create("d").unwrap();
+    let ds = f.new_dataset::<u8>().shape([1u64]).create("d").unwrap();
     let cases: Vec<(&str, Result<()>)> = vec![
         (
             "file numeric",
-            f.set_attr_array_numeric_nd::<u8>("a", &[], &[H, H]),
+            f.set_attr_array_numeric_nd::<u8>("a", &[], &[H as u64, H as u64]),
         ),
-        ("file string", f.set_attr_string_array_nd("b", &[], &[H, H])),
+        (
+            "file string",
+            f.set_attr_string_array_nd("b", &[], &[H as u64, H as u64]),
+        ),
         (
             "group numeric",
-            g.set_attr_array_numeric_nd::<u8>("a", &[], &[H, H]),
+            g.set_attr_array_numeric_nd::<u8>("a", &[], &[H as u64, H as u64]),
         ),
         (
             "group string",
-            g.set_attr_string_array_nd("b", &[], &[H, H]),
+            g.set_attr_string_array_nd("b", &[], &[H as u64, H as u64]),
         ),
         (
             "attr array",
             ds.new_attr::<u8>()
-                .shape([H, H])
+                .shape([H as u64, H as u64])
                 .create("a")
                 .and_then(|a| a.write_array::<u8>(&[])),
         ),
         (
             "attr strings",
             ds.new_attr::<u8>()
-                .shape([H, H])
+                .shape([H as u64, H as u64])
                 .create("b")
                 .and_then(|a| a.write_string_array(&[])),
         ),
         (
             "attr references",
             ds.new_attr::<u64>()
-                .shape([H, H])
+                .shape([H as u64, H as u64])
                 .create("c")
                 .and_then(|a| a.write_object_references(&[])),
         ),
         (
             "file vlen strings",
-            f.write_vlen_strings_nd("s", &[], &[H, H]).map(|_| ()),
+            f.write_vlen_strings_nd("s", &[], &[H as u64, H as u64])
+                .map(|_| ()),
         ),
         (
             "group vlen strings",
-            g.write_vlen_strings_nd("s", &[], &[H, H]).map(|_| ()),
+            g.write_vlen_strings_nd("s", &[], &[H as u64, H as u64])
+                .map(|_| ()),
         ),
     ];
     for (tag, r) in cases {
@@ -127,7 +132,7 @@ fn a_swmr_shape_past_usize_is_refused() {
     assert!(f.attr_names().unwrap().is_empty());
     assert!(f.dataset("w").is_err() && f.dataset("t").is_err());
     for name in ["tiled", "banded"] {
-        assert_eq!(f.dataset(name).unwrap().shape(), [0, H, H]);
+        assert_eq!(f.dataset(name).unwrap().shape(), [0, HU, HU]);
     }
     drop(f);
     std::fs::remove_file(&p).ok();

@@ -56,7 +56,7 @@ fn superblock_version(path: &Path) -> u8 {
 
 fn write_contiguous(file: &H5File, name: &str) {
     file.new_dataset::<i32>()
-        .shape([8usize])
+        .shape([8u64])
         .create(name)
         .unwrap()
         .write_raw(&(0..8i32).collect::<Vec<_>>())
@@ -65,7 +65,7 @@ fn write_contiguous(file: &H5File, name: &str) {
 
 fn write_chunked(file: &H5File, name: &str) {
     file.new_dataset::<i32>()
-        .shape([8usize])
+        .shape([8u64])
         .chunk(&[4])
         .create(name)
         .unwrap()

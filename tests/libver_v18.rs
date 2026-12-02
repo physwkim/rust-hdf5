@@ -180,7 +180,7 @@ fn a_file_created_at_v18_is_the_v18_generation() {
     let path = tmp("generation");
     let file = v18(&path);
     file.new_dataset::<i32>()
-        .shape([8usize])
+        .shape([8u64])
         .chunk(&[4])
         .create("grid")
         .unwrap()
@@ -237,7 +237,7 @@ fn a_one_chunk_shape_created_at_v18_takes_the_btree_not_the_single_chunk_index()
     let bound = tmp("one_chunk_v18");
     let file = v18(&bound);
     file.new_dataset::<i32>()
-        .shape([16usize])
+        .shape([16u64])
         .chunk(&[16])
         .create("one")
         .unwrap()
@@ -263,7 +263,7 @@ fn a_one_chunk_shape_created_at_v18_takes_the_btree_not_the_single_chunk_index()
     let default = tmp("one_chunk_default");
     let file = H5File::create(&default).unwrap();
     file.new_dataset::<i32>()
-        .shape([16usize])
+        .shape([16u64])
         .chunk(&[16])
         .create("one")
         .unwrap()
@@ -298,10 +298,10 @@ fn a_one_chunk_shape_created_at_v18_takes_the_btree_not_the_single_chunk_index()
 #[test]
 fn every_shape_takes_the_btree_at_v18() {
     for (label, shape, chunk, max) in [
-        ("bt2", vec![4usize, 4], vec![2usize, 2], vec![None, None]),
-        ("earray", vec![16usize], vec![4usize], vec![None]),
-        ("farray", vec![16usize], vec![4usize], vec![Some(16usize)]),
-        ("implicit", vec![16usize], vec![4usize], vec![Some(16usize)]),
+        ("bt2", vec![4u64, 4], vec![2u64, 2], vec![None, None]),
+        ("earray", vec![16u64], vec![4u64], vec![None]),
+        ("farray", vec![16u64], vec![4u64], vec![Some(16u64)]),
+        ("implicit", vec![16u64], vec![4u64], vec![Some(16u64)]),
     ] {
         let path = tmp(label);
         let file = v18(&path);
@@ -313,7 +313,7 @@ fn every_shape_takes_the_btree_at_v18() {
         if label == "implicit" {
             builder = builder.early_allocation();
         }
-        let n: usize = shape.iter().product();
+        let n: u64 = shape.iter().product();
         builder
             .create("data")
             .unwrap()
@@ -345,14 +345,14 @@ fn h5py_reads_a_v18_file_back_at_the_same_bound() {
     let path = tmp("h5py");
     let file = v18(&path);
     file.new_dataset::<i32>()
-        .shape([16usize])
+        .shape([16u64])
         .chunk(&[16])
         .create("one")
         .unwrap()
         .write_raw(&(0..16i32).collect::<Vec<_>>())
         .unwrap();
     file.new_dataset::<i32>()
-        .shape([16usize])
+        .shape([16u64])
         .chunk(&[4])
         .create("many")
         .unwrap()
@@ -400,7 +400,7 @@ fn a_virtual_dataset_at_v18_raises_only_its_own_layout_message() {
     let source = dir.join("rust_hdf5_v18_virtual_source.h5");
     let src = v18(&source);
     src.new_dataset::<i32>()
-        .shape([16usize])
+        .shape([16u64])
         .create("src")
         .unwrap()
         .write_raw(&(0..16i32).collect::<Vec<_>>())
@@ -409,7 +409,7 @@ fn a_virtual_dataset_at_v18_raises_only_its_own_layout_message() {
 
     let file = v18(&path);
     file.new_dataset::<i32>()
-        .shape([16usize])
+        .shape([16u64])
         .virtual_mapping(
             Selection::All,
             source.file_name().unwrap().to_str().unwrap(),
@@ -421,7 +421,7 @@ fn a_virtual_dataset_at_v18_raises_only_its_own_layout_message() {
     // The control: a chunked neighbour in the same file stays on the index
     // the bound gives it.
     file.new_dataset::<i32>()
-        .shape([16usize])
+        .shape([16u64])
         .chunk(&[16])
         .create("grid")
         .unwrap()

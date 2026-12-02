@@ -21,7 +21,7 @@ fn path(tag: &str) -> PathBuf {
 /// its first `len` bytes, claims `size`-byte elements.
 fn write_with_element_size(p: &PathBuf, unlimited: bool, sig: &[u8; 4], len: usize, size: u8) {
     let f = H5File::create(p).unwrap();
-    let b = f.new_dataset::<u8>().shape([8usize]).chunk(&[1]).deflate(1);
+    let b = f.new_dataset::<u8>().shape([8u64]).chunk(&[1]).deflate(1);
     let b = if unlimited { b.max_shape(&[None]) } else { b };
     b.create("d").unwrap().write_raw(&[1u8; 8]).unwrap();
     f.close().unwrap();

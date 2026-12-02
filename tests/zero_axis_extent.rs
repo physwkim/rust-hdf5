@@ -13,7 +13,7 @@ use rust_hdf5::H5File;
 
 const FIXTURE: &str = "tests/fixtures/zero_axis_extent.h5";
 const FIXTURE_LATEST: &str = "tests/fixtures/zero_axis_extent_latest.h5";
-const G: usize = 1 << 32;
+const G: u64 = 1 << 32;
 
 const TEST_PYTHONS: [&str; 3] = [
     "/Users/stevek/mamba/envs/bs2026.1/bin/python",
@@ -43,7 +43,7 @@ fn scratch(test: &str) -> std::path::PathBuf {
 
 /// Every interpreter reads each `(name, shape)` of `path` as holding no
 /// elements.
-fn h5py_reads_empty(path: &std::path::Path, datasets: &[(&str, &[usize])]) {
+fn h5py_reads_empty(path: &std::path::Path, datasets: &[(&str, &[u64])]) {
     let expected: Vec<String> = datasets
         .iter()
         .map(|(n, s)| {

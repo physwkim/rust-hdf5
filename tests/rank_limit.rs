@@ -17,7 +17,7 @@ fn path(tag: &str) -> PathBuf {
 fn a_dataset_of_rank_33_is_refused_and_leaves_its_name_free() {
     let p = path("dataset");
     let f = H5File::create(&p).unwrap();
-    let over = vec![1usize; 33];
+    let over = vec![1u64; 33];
     assert!(f.new_dataset::<u8>().shape(&over).create("x").is_err());
     assert!(f
         .new_dataset::<u8>()
@@ -32,7 +32,7 @@ fn a_dataset_of_rank_33_is_refused_and_leaves_its_name_free() {
         .create("x")
         .is_err());
     f.new_dataset::<u8>()
-        .shape(vec![1usize; 32])
+        .shape(vec![1u64; 32])
         .create("x")
         .unwrap()
         .write_raw(&[7u8])
@@ -41,7 +41,7 @@ fn a_dataset_of_rank_33_is_refused_and_leaves_its_name_free() {
 
     let f = H5File::open(&p).unwrap();
     let x = f.dataset("x").unwrap();
-    assert_eq!(x.shape(), vec![1usize; 32]);
+    assert_eq!(x.shape(), vec![1u64; 32]);
     assert_eq!(x.read_raw::<u8>().unwrap(), [7]);
     drop(f);
     std::fs::remove_file(&p).ok();
@@ -53,10 +53,10 @@ fn an_attribute_of_rank_33_is_refused_and_keeps_the_value_it_would_replace() {
     let f = H5File::create(&p).unwrap();
     let root = f.root_group();
     root.set_attr_string("s", "old").unwrap();
-    let over = vec![1usize; 33];
+    let over = vec![1u64; 33];
     assert!(root.set_attr_string_array_nd("s", &["new"], &over).is_err());
     assert!(root.set_attr_array_numeric_nd("n", &[1u8], &over).is_err());
-    root.set_attr_array_numeric_nd("n", &[1u8], &[1usize; 32])
+    root.set_attr_array_numeric_nd("n", &[1u8], &[1u64; 32])
         .unwrap();
     f.close().unwrap();
 

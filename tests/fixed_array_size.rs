@@ -22,7 +22,7 @@ fn a_fixed_array_too_large_to_build_is_refused_at_its_first_write() {
     let f = H5File::create(&p).unwrap();
     let wide = f
         .new_dataset::<u64>()
-        .shape([1usize << 62])
+        .shape([1u64 << 62])
         .chunk(&[1])
         .create("wide")
         .unwrap();
@@ -30,7 +30,7 @@ fn a_fixed_array_too_large_to_build_is_refused_at_its_first_write() {
     assert!(err.to_string().contains("fixed array"), "{err}");
     let long = f
         .new_dataset::<u8>()
-        .shape([1usize << 58])
+        .shape([1u64 << 58])
         .chunk(&[1])
         .create("long")
         .unwrap();
@@ -38,7 +38,7 @@ fn a_fixed_array_too_large_to_build_is_refused_at_its_first_write() {
     assert!(err.to_string().contains("fixed array"), "{err}");
     let filtered = f
         .new_dataset::<u8>()
-        .shape([1usize << 59])
+        .shape([1u64 << 59])
         .chunk(&[1])
         .deflate(1)
         .create("filtered")
@@ -56,7 +56,7 @@ fn a_fixed_array_too_large_to_build_is_refused_at_its_first_write() {
 
     let f = H5File::open(&p).unwrap();
     assert_eq!(f.dataset("x").unwrap().read_raw::<u64>().unwrap(), [3, 4]);
-    assert_eq!(f.dataset("wide").unwrap().shape(), [1usize << 62]);
+    assert_eq!(f.dataset("wide").unwrap().shape(), [1u64 << 62]);
     drop(f);
     std::fs::remove_file(&p).ok();
 }
@@ -84,7 +84,7 @@ fn a_fixed_array_claiming_more_than_the_file_survives_a_read_write_reopen() {
         let p = path(tag);
         let f = H5File::create(&p).unwrap();
         f.new_dataset::<u64>()
-            .shape([4096usize])
+            .shape([4096u64])
             .chunk(&[1])
             .create("d")
             .unwrap()

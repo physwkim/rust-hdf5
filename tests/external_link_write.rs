@@ -28,7 +28,7 @@ fn tmp_dir(tag: &str) -> PathBuf {
 fn linked_pair(dir: &Path, b_dir: &Path, b_name: &str) -> PathBuf {
     let b = enabled().create(b_dir.join(b_name)).unwrap();
     b.new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .create("d")
         .unwrap()
         .write_raw(&[1i32, 2, 3, 4])
@@ -61,7 +61,7 @@ fn what_is_written_through_the_link_lands_in_the_target() {
             .write_raw(&[5i32, 6, 7, 8])
             .unwrap();
         file.new_dataset::<i32>()
-            .shape([2usize])
+            .shape([2u64])
             .create("to_b/new")
             .unwrap()
             .write_raw(&[9i32, 10])
@@ -111,7 +111,7 @@ fn a_chain_back_to_the_writing_file_reaches_its_session() {
     }
     let file = enabled().open_rw(&a).unwrap();
     file.new_dataset::<i32>()
-        .shape([3usize])
+        .shape([3u64])
         .create("x")
         .unwrap()
         .write_raw(&[7i32, 8, 9])
@@ -220,7 +220,7 @@ fn a_committed_type_is_shared_only_within_its_own_file() {
         ] {
             file.new_dataset::<i32>()
                 .committed_type(committed)
-                .shape([2usize])
+                .shape([2u64])
                 .create(name)
                 .unwrap()
                 .write_raw(&[3i32, 4])
@@ -261,7 +261,7 @@ fn the_target_opens_under_the_linking_file_s_bound() {
         file.set_libver_bound(LibverBound::V112).unwrap();
         file.new_dataset::<u8>()
             .datatype(compound)
-            .shape([2usize])
+            .shape([2u64])
             .create("to_b/c")
             .unwrap()
             .write_raw_bytes(&[0u8; 16])

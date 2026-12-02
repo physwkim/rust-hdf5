@@ -162,7 +162,7 @@ fn big_endian_dataset_reads_as_values() {
                 bit_offset: 0,
                 bit_precision: 32,
             })
-            .shape([values.len()])
+            .shape([values.len() as u64])
             .create("be")
             .unwrap();
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_be_bytes()).collect();
@@ -527,10 +527,7 @@ fn grid_dataset_positioned_writes_round_trip() {
     {
         let file = H5File::open(&path).unwrap();
         let ds = file.dataset("grid").unwrap();
-        assert_eq!(
-            ds.shape(),
-            vec![NA as usize, NB as usize, H as usize, W as usize]
-        );
+        assert_eq!(ds.shape(), vec![NA, NB, H, W]);
         let flat = ds.read_raw::<u16>().unwrap();
         let idx = |a: u64, b: u64| ((a * NB + b) as usize) * fpp;
         for a in 0..NA {

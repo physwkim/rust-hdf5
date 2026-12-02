@@ -36,7 +36,7 @@ fn write_grid(path: &PathBuf) {
     let file = H5File::create(path).unwrap();
     let ds = file
         .new_dataset::<u8>()
-        .shape([4usize, 6])
+        .shape([4u64, 6])
         .create("g")
         .unwrap();
     ds.write_raw_bytes(&(0..24u8).collect::<Vec<_>>()).unwrap();
@@ -67,15 +67,15 @@ fn a_wrapping_start_is_refused_on_every_read_path() {
     assert_eq!(ds.read_slice::<u8>(&[3, 5], &[1, 1]).unwrap(), vec![23]);
     assert_eq!(ds.read_points::<u8>(&[vec![3, 5]]).unwrap(), vec![23]);
 
-    assert!(is_refused(ds.read_slice::<u8>(&[usize::MAX, 0], &[1, 1])));
-    assert!(is_refused(ds.read_slice::<u8>(&[0, usize::MAX], &[1, 1])));
-    assert!(is_refused(ds.read_slice::<u8>(&[1, 0], &[usize::MAX, 1])));
+    assert!(is_refused(ds.read_slice::<u8>(&[u64::MAX, 0], &[1, 1])));
+    assert!(is_refused(ds.read_slice::<u8>(&[0, u64::MAX], &[1, 1])));
+    assert!(is_refused(ds.read_slice::<u8>(&[1, 0], &[u64::MAX, 1])));
     assert!(is_refused(ds.read_slice::<u8>(&[3, 5], &[2, 1])));
 
     let mut one = [0u8; 1];
     assert!(is_refused(ds.read_slice_into::<u8>(
         &mut one,
-        &[usize::MAX, 0],
+        &[u64::MAX, 0],
         &[1, 1]
     )));
     assert!(is_refused(ds.read_slice_into::<u8>(
@@ -84,7 +84,7 @@ fn a_wrapping_start_is_refused_on_every_read_path() {
         &[1, 1]
     )));
 
-    assert!(is_refused(ds.read_points::<u8>(&[vec![usize::MAX, 0]])));
+    assert!(is_refused(ds.read_points::<u8>(&[vec![u64::MAX, 0]])));
     assert!(is_refused(ds.read_points::<u8>(&[vec![0, 6]])));
     drop(ds);
     file.close().unwrap();
@@ -101,7 +101,7 @@ fn an_oversized_count_is_refused_before_allocation() {
 
     let file = H5File::open(&path).unwrap();
     let ds = file.dataset("g").unwrap();
-    assert!(is_refused(ds.read_slice::<u8>(&[0, 0], &[usize::MAX, 6])));
+    assert!(is_refused(ds.read_slice::<u8>(&[0, 0], &[u64::MAX, 6])));
     assert!(is_refused(
         ds.read_slice::<u8>(&[0, 0], &[1 << 40, 1 << 20])
     ));
@@ -119,12 +119,12 @@ fn a_wrapping_start_is_refused_on_write() {
     let file = H5File::create(&path).unwrap();
     let ds = file
         .new_dataset::<u8>()
-        .shape([4usize, 6])
+        .shape([4u64, 6])
         .create("g")
         .unwrap();
     ds.write_raw_bytes(&(0..24u8).collect::<Vec<_>>()).unwrap();
     assert!(is_refused(ds.write_slice::<u8>(
-        &[usize::MAX, 0],
+        &[u64::MAX, 0],
         &[1, 1],
         &[99]
     )));
@@ -135,7 +135,7 @@ fn a_wrapping_start_is_refused_on_write() {
     )));
     assert!(is_refused(ds.write_slice::<u8>(
         &[0, 0],
-        &[usize::MAX, usize::MAX],
+        &[u64::MAX, u64::MAX],
         &[99]
     )));
     ds.write_slice::<u8>(&[3, 5], &[1, 1], &[99]).unwrap();
@@ -291,7 +291,7 @@ fn a_fixed_array_element_count_past_the_file_is_refused() {
         let file = H5File::create(&path).unwrap();
         let ds = file
             .new_dataset::<i32>()
-            .shape([8usize, 4])
+            .shape([8u64, 4])
             .chunk(&[1, 4])
             .max_shape(&[Some(8), Some(4)])
             .create("grid")
@@ -347,7 +347,7 @@ fn an_external_slot_offset_that_wraps_is_refused() {
     {
         let file = H5File::create(&path).unwrap();
         file.new_dataset::<u8>()
-            .shape([24usize])
+            .shape([24u64])
             .external(&[("raw.bin", 12345, 24)])
             .efile_prefix(dir.display().to_string())
             .create("e")
@@ -416,7 +416,7 @@ fn an_external_slot_with_an_empty_name_is_refused() {
     {
         let file = H5File::create(&path).unwrap();
         file.new_dataset::<u8>()
-            .shape([24usize])
+            .shape([24u64])
             .external(&[("raw.bin", 0, 24)])
             .create("e")
             .unwrap();
@@ -451,7 +451,7 @@ fn write_btree_v1(path: &PathBuf, len: usize) {
         .create(path)
         .unwrap();
     file.new_dataset::<i32>()
-        .shape([len])
+        .shape([len as u64])
         .chunk(&[4])
         .create("d")
         .unwrap()
@@ -539,7 +539,7 @@ fn write_extensible(path: &PathBuf, deflate: bool) {
     let file = H5File::create(path).unwrap();
     let mut builder = file
         .new_dataset::<i32>()
-        .shape([16usize])
+        .shape([16u64])
         .chunk(&[4])
         .max_shape(&[None]);
     if deflate {

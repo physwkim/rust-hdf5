@@ -42,10 +42,10 @@ use crate::types::H5Type;
 /// ```
 pub struct DatasetBuilder<T: H5Type> {
     file_inner: SharedInner,
-    shape: Option<Vec<usize>>,
+    shape: Option<Vec<u64>>,
     is_null: bool,
-    chunk_dims: Option<Vec<usize>>,
-    max_shape: Option<Vec<Option<usize>>>,
+    chunk_dims: Option<Vec<u64>>,
+    max_shape: Option<Vec<Option<u64>>>,
     is_compact: bool,
     early_allocation: bool,
     dont_filter_partial_chunks: bool,
@@ -161,7 +161,7 @@ impl<T: H5Type> DatasetBuilder<T> {
     /// [`null`](Self::null) was called instead.
     /// Use an empty slice `&[]` for a scalar (0-dimensional) dataset.
     #[must_use]
-    pub fn shape<S: AsRef<[usize]>>(mut self, dims: S) -> Self {
+    pub fn shape<S: AsRef<[u64]>>(mut self, dims: S) -> Self {
         self.shape = Some(dims.as_ref().to_vec());
         self
     }
@@ -192,7 +192,7 @@ impl<T: H5Type> DatasetBuilder<T> {
     /// index. You should also call [`max_shape`](Self::max_shape) or
     /// [`resizable`](Self::resizable) to allow extending.
     #[must_use]
-    pub fn chunk(mut self, chunk_dims: &[usize]) -> Self {
+    pub fn chunk(mut self, chunk_dims: &[u64]) -> Self {
         self.chunk_dims = Some(chunk_dims.to_vec());
         self
     }
@@ -208,7 +208,7 @@ impl<T: H5Type> DatasetBuilder<T> {
 
     /// Set maximum dimensions. `None` means unlimited for that dimension.
     #[must_use]
-    pub fn max_shape(mut self, max: &[Option<usize>]) -> Self {
+    pub fn max_shape(mut self, max: &[Option<u64>]) -> Self {
         self.max_shape = Some(max.to_vec());
         self
     }
@@ -915,7 +915,7 @@ impl<T: H5Type> DatasetBuilder<T> {
         // chunk. (This is one whole-dataset chunk, not h5py's ~1 MiB
         // chunk-size heuristic; pass explicit chunk dimensions for large
         // datasets.)
-        let auto_chunk: Option<Vec<usize>> = match self.shape.as_deref() {
+        let auto_chunk: Option<Vec<u64>> = match self.shape.as_deref() {
             Some(shape)
                 if self.chunk_dims.is_none()
                     && wants_filter
@@ -1046,7 +1046,7 @@ impl<T: H5Type> DatasetBuilder<T> {
         let shape = self.shape.ok_or_else(|| {
             Hdf5Error::InvalidState("shape must be set before calling create()".into())
         })?;
-        let dims_u64: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
+        let dims_u64: Vec<u64> = shape.to_vec();
 
         if self.is_compact {
             // The raw data is the layout message, so there is no chunk grid to
@@ -1121,7 +1121,7 @@ impl<T: H5Type> DatasetBuilder<T> {
                                 .as_ref()
                                 .map(|max| {
                                     max.iter()
-                                        .map(|m| m.map_or(u64::MAX, |v| v as u64))
+                                        .map(|m| m.unwrap_or(u64::MAX))
                                         .collect::<Vec<u64>>()
                                 })
                                 .as_deref(),
@@ -1165,11 +1165,9 @@ impl<T: H5Type> DatasetBuilder<T> {
 
         if let Some(chunk_dims) = self.chunk_dims.as_ref().or(auto_chunk.as_ref()) {
             // Chunked dataset
-            let chunk_u64: Vec<u64> = chunk_dims.iter().map(|&d| d as u64).collect();
+            let chunk_u64: Vec<u64> = chunk_dims.clone();
             let max_u64: Vec<u64> = if let Some(ref max) = self.max_shape {
-                max.iter()
-                    .map(|m| m.map_or(u64::MAX, |v| v as u64))
-                    .collect()
+                max.iter().map(|m| m.unwrap_or(u64::MAX)).collect()
             } else {
                 // Default: max = current
                 dims_u64.clone()
@@ -1367,7 +1365,7 @@ impl<T: H5Type> DatasetBuilder<T> {
                                         .as_ref()
                                         .map(|max| {
                                             max.iter()
-                                                .map(|m| m.map_or(u64::MAX, |v| v as u64))
+                                                .map(|m| m.unwrap_or(u64::MAX))
                                                 .collect::<Vec<u64>>()
                                         })
                                         .as_deref(),
@@ -1452,10 +1450,10 @@ enum DatasetInfo {
 /// The extent a read-mode handle reports.
 enum ReaderShape {
     /// The one its header stores.
-    Stored(Vec<usize>),
+    Stored(Vec<u64>),
     /// A virtual dataset's, resolved from its sources at every call as
     /// `H5Dget_space` resolves it; the stored one when that fails.
-    Virtual(Vec<usize>),
+    Virtual(Vec<u64>),
 }
 
 // ---------------------------------------------------------------------------
@@ -2039,7 +2037,7 @@ impl H5Dataset {
         info: &DatasetReadInfo,
         open: Option<crate::io::reader::DatasetOpenToken>,
     ) -> Self {
-        let stored = info.dataspace.dims.iter().map(|&d| d as usize).collect();
+        let stored = info.dataspace.dims.clone();
         let shape = if info.virtual_mappings.is_some() {
             ReaderShape::Virtual(stored)
         } else {
@@ -2101,14 +2099,10 @@ impl H5Dataset {
     }
 
     /// Return the dataset dimensions.
-    pub fn shape(&self) -> Vec<usize> {
+    pub fn shape(&self) -> Vec<u64> {
         match &self.info {
             DatasetInfo::Writer { index, .. } => match &*borrow_inner(&self.file_inner) {
-                H5FileInner::Writer(writer) => writer
-                    .dataset_space_dims(*index)
-                    .iter()
-                    .map(|&d| d as usize)
-                    .collect(),
+                H5FileInner::Writer(writer) => writer.dataset_space_dims(*index),
                 _ => Vec::new(),
             },
             DatasetInfo::Reader {
@@ -2120,7 +2114,6 @@ impl H5Dataset {
                 ..
             } => self
                 .read_with(|reader, name| Ok(reader.dataset_shape(name)?))
-                .map(|dims| dims.iter().map(|&d| d as usize).collect())
                 .unwrap_or_else(|_| stored.clone()),
         }
     }
@@ -2135,14 +2128,12 @@ impl H5Dataset {
     /// 0 for a NULL dataspace ([`is_null`](Self::is_null)) — unlike a scalar,
     /// whose `shape()` is the same empty `Vec` but which holds exactly one
     /// element, so `shape().iter().product()` cannot be used here.
-    /// `usize::MAX` for an extent whose count does not fit `usize`.
-    pub fn total_elements(&self) -> usize {
+    /// `u64::MAX` for an extent whose count does not fit `u64`.
+    pub fn total_elements(&self) -> u64 {
         if self.is_null() {
             return 0;
         }
-        crate::format::messages::dataspace::element_count(&self.shape())
-            .and_then(|n| usize::try_from(n).ok())
-            .unwrap_or(usize::MAX)
+        crate::format::messages::dataspace::element_count(&self.shape()).unwrap_or(u64::MAX)
     }
 
     /// Return the size of one element in bytes.
@@ -2207,16 +2198,13 @@ impl H5Dataset {
     }
 
     /// Return the chunk dimensions, if this is a chunked dataset.
-    pub fn chunk_dims(&self) -> Option<Vec<usize>> {
+    pub fn chunk_dims(&self) -> Option<Vec<u64>> {
         use crate::format::messages::data_layout::DataLayoutMessage;
         self.read_info(|info| match &info.layout {
             DataLayoutMessage::ChunkedV4 { chunk_dims, .. }
             | DataLayoutMessage::ChunkedV3 { chunk_dims, .. } => Some(
                 // Strip trailing element-size dimension
-                chunk_dims[..chunk_dims.len() - 1]
-                    .iter()
-                    .map(|&d| d as usize)
-                    .collect(),
+                chunk_dims[..chunk_dims.len() - 1].to_vec(),
             ),
             _ => None,
         })
@@ -2365,18 +2353,13 @@ impl H5Dataset {
     /// # Errors
     ///
     /// Returns an error if the dataset can no longer be found.
-    pub fn max_shape(&self) -> Result<Vec<Option<usize>>> {
+    pub fn max_shape(&self) -> Result<Vec<Option<u64>>> {
         self.read_info(|info| match &info.dataspace.max_dims {
             Some(max_dims) => max_dims
                 .iter()
-                .map(|&d| (d != u64::MAX).then_some(d as usize))
+                .map(|&d| (d != u64::MAX).then_some(d))
                 .collect(),
-            None => info
-                .dataspace
-                .dims
-                .iter()
-                .map(|&d| Some(d as usize))
-                .collect(),
+            None => info.dataspace.dims.iter().map(|&d| Some(d)).collect(),
         })
     }
 
@@ -2737,6 +2720,13 @@ impl H5Dataset {
             };
         }
         let total_chunks = element_count(&grid, "chunk grid")? as u64;
+        let chunk_bytes = element_count(&chunk_dims, "chunk")?
+            .checked_mul(element_size)
+            .ok_or_else(|| {
+                Hdf5Error::InvalidState(format!(
+                    "a chunk of {chunk_dims:?} has more bytes than usize"
+                ))
+            })?;
 
         // Decode the iteration counter into row-major coordinates over the
         // *current* image's chunk grid. This is only an odometer over the
@@ -2783,6 +2773,7 @@ impl H5Dataset {
                                 &chunk_dims,
                                 &coords,
                                 element_size,
+                                chunk_bytes,
                             );
                             &staging[..]
                         }
@@ -2823,6 +2814,7 @@ impl H5Dataset {
                                     &chunk_dims,
                                     &coords,
                                     element_size,
+                                    chunk_bytes,
                                 );
                                 Cow::Owned(buf)
                             }
@@ -2893,10 +2885,9 @@ impl H5Dataset {
         chunk_dims: &[u64],
         coords: &[u64],
         element_size: usize,
+        chunk_bytes: usize,
     ) {
         let rank = dims.len();
-        let chunk_elems: u64 = chunk_dims.iter().product();
-        let chunk_bytes = chunk_elems as usize * element_size;
         if rank == 0 {
             // Scalar dataset: a single element, no chunking dimension.
             out.clear();
@@ -2976,7 +2967,7 @@ impl H5Dataset {
     ///
     /// For datasets with two or more unlimited dimensions (v2 B-tree index),
     /// use [`write_chunk_at`](Self::write_chunk_at) instead.
-    pub fn write_chunk(&self, chunk_idx: usize, data: &[u8]) -> Result<()> {
+    pub fn write_chunk(&self, chunk_idx: u64, data: &[u8]) -> Result<()> {
         match &self.info {
             DatasetInfo::Writer {
                 index, chunk_index, ..
@@ -3010,11 +3001,10 @@ impl H5Dataset {
                             | ChunkIndexKind::Implicit
                             | ChunkIndexKind::SingleChunk
                             | ChunkIndexKind::BtreeV1 => {
-                                let coords =
-                                    writer.chunk_coords_from_slot(*index, chunk_idx as u64)?;
+                                let coords = writer.chunk_coords_from_slot(*index, chunk_idx)?;
                                 writer.write_chunk_at_coords(*index, &coords, data)?;
                             }
-                            _ => writer.write_chunk_inner(*index, chunk_idx as u64, data)?,
+                            _ => writer.write_chunk_inner(*index, chunk_idx, data)?,
                         }
                         Ok(())
                     }
@@ -3055,7 +3045,7 @@ impl H5Dataset {
     /// Both this crate's reader and libhdf5/h5py honor the per-chunk
     /// `filter_mask`: a chunk written with any mask round-trips correctly, with
     /// the reader skipping exactly the filters the mask marks as not applied.
-    pub fn write_chunk_raw(&self, chunk_idx: usize, data: &[u8], filter_mask: u32) -> Result<()> {
+    pub fn write_chunk_raw(&self, chunk_idx: u64, data: &[u8], filter_mask: u32) -> Result<()> {
         match &self.info {
             DatasetInfo::Writer {
                 index, chunk_index, ..
@@ -3092,7 +3082,7 @@ impl H5Dataset {
                         if kind == ChunkIndexKind::FixedArray {
                             // Fixed-array dataset: decode the index-grid slot
                             // into row-major grid coordinates.
-                            let coords = writer.chunk_coords_from_slot(*index, chunk_idx as u64)?;
+                            let coords = writer.chunk_coords_from_slot(*index, chunk_idx)?;
                             writer.write_compressed_chunk_fixed_array_inner(
                                 *index,
                                 &coords,
@@ -3102,7 +3092,7 @@ impl H5Dataset {
                         } else if kind == ChunkIndexKind::BtreeV1 {
                             // Same for the classic index, whose key carries a
                             // stored size and a filter mask of its own.
-                            let coords = writer.chunk_coords_from_slot(*index, chunk_idx as u64)?;
+                            let coords = writer.chunk_coords_from_slot(*index, chunk_idx)?;
                             writer.write_compressed_chunk_btree_v1_inner(
                                 *index,
                                 &coords,
@@ -3113,7 +3103,7 @@ impl H5Dataset {
                             // Same again for the single-chunk index, whose
                             // layout message carries the stored size and mask
                             // inline.
-                            let coords = writer.chunk_coords_from_slot(*index, chunk_idx as u64)?;
+                            let coords = writer.chunk_coords_from_slot(*index, chunk_idx)?;
                             writer.write_compressed_chunk_single_chunk_inner(
                                 *index,
                                 &coords,
@@ -3123,7 +3113,7 @@ impl H5Dataset {
                         } else {
                             writer.write_compressed_chunk_inner(
                                 *index,
-                                chunk_idx as u64,
+                                chunk_idx,
                                 data,
                                 filter_mask,
                             )?;
@@ -3161,7 +3151,7 @@ impl H5Dataset {
     /// let bytes: Vec<u8> = chunk.iter().flat_map(|v| v.to_le_bytes()).collect();
     /// ds.write_chunk_at(&[0, 0], &bytes).unwrap();
     /// ```
-    pub fn write_chunk_at(&self, chunk_coords: &[usize], data: &[u8]) -> Result<()> {
+    pub fn write_chunk_at(&self, chunk_coords: &[u64], data: &[u8]) -> Result<()> {
         self.write_chunk_at_inner(chunk_coords, ChunkBytes::Unfiltered(data), "write_chunk_at")
     }
 
@@ -3184,7 +3174,7 @@ impl H5Dataset {
     /// has no slot to record a stored size or mask.
     pub fn write_chunk_raw_at(
         &self,
-        chunk_coords: &[usize],
+        chunk_coords: &[u64],
         data: &[u8],
         filter_mask: u32,
     ) -> Result<()> {
@@ -3202,7 +3192,7 @@ impl H5Dataset {
     /// carried by `bytes`.
     fn write_chunk_at_inner(
         &self,
-        chunk_coords: &[usize],
+        chunk_coords: &[u64],
         bytes: ChunkBytes<'_>,
         what: &str,
     ) -> Result<()> {
@@ -3215,7 +3205,7 @@ impl H5Dataset {
                         "{what} is only for chunked datasets"
                     )));
                 };
-                let coords: Vec<u64> = chunk_coords.iter().map(|&c| c as u64).collect();
+                let coords: Vec<u64> = chunk_coords.to_vec();
                 let inner = borrow_inner(&self.file_inner);
                 let writer = match &*inner {
                     H5FileInner::Writer(w) => w,
@@ -3289,7 +3279,7 @@ impl H5Dataset {
     /// `chunks` is a slice of `(chunk_index, raw_data)` pairs. When a filter
     /// pipeline is configured and the `parallel` feature is enabled, all
     /// chunks are compressed concurrently via rayon.
-    pub fn write_chunks_batch(&self, chunks: &[(usize, &[u8])]) -> Result<()> {
+    pub fn write_chunks_batch(&self, chunks: &[(u64, &[u8])]) -> Result<()> {
         match &self.info {
             DatasetInfo::Writer {
                 index, chunk_index, ..
@@ -3299,10 +3289,8 @@ impl H5Dataset {
                         "write_chunks_batch is only for chunked datasets".into(),
                     ));
                 }
-                let pairs: Vec<(u64, &[u8])> = chunks
-                    .iter()
-                    .map(|(idx, data)| (*idx as u64, *data))
-                    .collect();
+                let pairs: Vec<(u64, &[u8])> =
+                    chunks.iter().map(|(idx, data)| ((*idx), *data)).collect();
                 let inner = borrow_inner(&self.file_inner);
                 match &*inner {
                     H5FileInner::Writer(writer) => {
@@ -3489,7 +3477,7 @@ impl H5Dataset {
     }
 
     /// Extend the dimensions of a chunked dataset.
-    pub fn extend(&self, new_dims: &[usize]) -> Result<()> {
+    pub fn extend(&self, new_dims: &[u64]) -> Result<()> {
         match &self.info {
             DatasetInfo::Writer {
                 index, chunk_index, ..
@@ -3500,7 +3488,7 @@ impl H5Dataset {
                     ));
                 }
 
-                let dims_u64: Vec<u64> = new_dims.iter().map(|&d| d as u64).collect();
+                let dims_u64: Vec<u64> = new_dims.to_vec();
                 let inner = borrow_inner(&self.file_inner);
                 match &*inner {
                     H5FileInner::Writer(writer) => {
@@ -3531,10 +3519,10 @@ impl H5Dataset {
     /// value — so growing the extent back exposes fill values, not the
     /// old data. The new extent must not exceed the dataset's maximum
     /// dimensions.
-    pub fn set_extent(&self, new_dims: &[usize]) -> Result<()> {
+    pub fn set_extent(&self, new_dims: &[u64]) -> Result<()> {
         match &self.info {
             DatasetInfo::Writer { index, .. } => {
-                let dims_u64: Vec<u64> = new_dims.iter().map(|&d| d as u64).collect();
+                let dims_u64: Vec<u64> = new_dims.to_vec();
                 let inner = borrow_inner(&self.file_inner);
                 match &*inner {
                     H5FileInner::Writer(writer) => {
@@ -3573,7 +3561,7 @@ impl H5Dataset {
     ///
     /// `starts` and `counts` define the N-dimensional selection:
     /// `starts[d]` = first index along dim d, `counts[d]` = how many elements.
-    pub fn read_slice<T: H5Type>(&self, starts: &[usize], counts: &[usize]) -> Result<Vec<T>> {
+    pub fn read_slice<T: H5Type>(&self, starts: &[u64], counts: &[u64]) -> Result<Vec<T>> {
         let element_size = self.element_size();
         if T::element_size() != element_size {
             return Err(Hdf5Error::TypeMismatch(format!(
@@ -3582,8 +3570,8 @@ impl H5Dataset {
                 element_size,
             )));
         }
-        let starts_u64: Vec<u64> = starts.iter().map(|&s| s as u64).collect();
-        let counts_u64: Vec<u64> = counts.iter().map(|&c| c as u64).collect();
+        let starts_u64: Vec<u64> = starts.to_vec();
+        let counts_u64: Vec<u64> = counts.to_vec();
         self.read_with(|reader, name| {
             let found = reader.locate(name)?;
             let info = found.info();
@@ -3623,10 +3611,10 @@ impl H5Dataset {
     /// ```
     pub fn read_hyperslab<T: H5Type>(
         &self,
-        start: &[usize],
-        stride: &[usize],
-        count: &[usize],
-        block: &[usize],
+        start: &[u64],
+        stride: &[u64],
+        count: &[u64],
+        block: &[u64],
     ) -> Result<Vec<T>> {
         let element_size = self.element_size();
         if T::element_size() != element_size {
@@ -3636,12 +3624,11 @@ impl H5Dataset {
                 element_size,
             )));
         }
-        let to_u64 = |v: &[usize]| v.iter().map(|&x| x as u64).collect::<Vec<u64>>();
         let hyperslab = crate::RegularHyperslab {
-            start: to_u64(start),
-            stride: to_u64(stride),
-            count: to_u64(count),
-            block: to_u64(block),
+            start: start.to_vec(),
+            stride: stride.to_vec(),
+            count: count.to_vec(),
+            block: block.to_vec(),
         };
 
         let selected: Vec<u64> = hyperslab
@@ -3675,7 +3662,7 @@ impl H5Dataset {
     /// // Python: ds[np.array([[0, 0], [3, 4], [9, 9]])]
     /// let picked: Vec<f64> = ds.read_points(&[vec![0, 0], vec![3, 4], vec![9, 9]]).unwrap();
     /// ```
-    pub fn read_points<T: H5Type>(&self, points: &[Vec<usize>]) -> Result<Vec<T>> {
+    pub fn read_points<T: H5Type>(&self, points: &[Vec<u64>]) -> Result<Vec<T>> {
         let element_size = self.element_size();
         if T::element_size() != element_size {
             return Err(Hdf5Error::TypeMismatch(format!(
@@ -3684,10 +3671,7 @@ impl H5Dataset {
                 element_size,
             )));
         }
-        let points_u64: Vec<Vec<u64>> = points
-            .iter()
-            .map(|p| p.iter().map(|&c| c as u64).collect())
-            .collect();
+        let points_u64: Vec<Vec<u64>> = points.iter().map(|p| p.to_vec()).collect();
         self.read_with(|reader, name| {
             let found = reader.locate(name)?;
             let view = found.read_view()?;
@@ -3719,8 +3703,8 @@ impl H5Dataset {
     /// let ds = file.dataset("frames").unwrap();
     /// let (raw, filter_mask) = ds.read_chunk_raw_at(&[0, 0]).unwrap();
     /// ```
-    pub fn read_chunk_raw_at(&self, chunk_coords: &[usize]) -> Result<(Vec<u8>, u32)> {
-        let coords_u64: Vec<u64> = chunk_coords.iter().map(|&c| c as u64).collect();
+    pub fn read_chunk_raw_at(&self, chunk_coords: &[u64]) -> Result<(Vec<u8>, u32)> {
+        let coords_u64: Vec<u64> = chunk_coords.to_vec();
         self.read_with(|reader, name| Ok(reader.read_chunk_raw_at(name, &coords_u64)?))
     }
 
@@ -3736,12 +3720,7 @@ impl H5Dataset {
     /// than the whole dataset. Elements of a touched chunk that the selection
     /// does not cover keep their stored value, or the dataset's fill value if
     /// the chunk did not exist yet.
-    pub fn write_slice<T: H5Type>(
-        &self,
-        starts: &[usize],
-        counts: &[usize],
-        data: &[T],
-    ) -> Result<()> {
+    pub fn write_slice<T: H5Type>(&self, starts: &[u64], counts: &[u64], data: &[T]) -> Result<()> {
         match &self.info {
             DatasetInfo::Writer {
                 index,
@@ -3756,8 +3735,8 @@ impl H5Dataset {
                     )));
                 }
 
-                let starts_u64: Vec<u64> = starts.iter().map(|&s| s as u64).collect();
-                let counts_u64: Vec<u64> = counts.iter().map(|&c| c as u64).collect();
+                let starts_u64: Vec<u64> = starts.to_vec();
+                let counts_u64: Vec<u64> = counts.to_vec();
 
                 let inner = borrow_inner(&self.file_inner);
                 let H5FileInner::Writer(writer) = &*inner else {
@@ -3818,13 +3797,13 @@ impl H5Dataset {
     /// ds.write_vlen_strings_slice(42, &["replacement"]).unwrap();
     /// file.close().unwrap();
     /// ```
-    pub fn write_vlen_strings_slice(&self, start: usize, strings: &[&str]) -> Result<()> {
+    pub fn write_vlen_strings_slice(&self, start: u64, strings: &[&str]) -> Result<()> {
         match &self.info {
             DatasetInfo::Writer { index, .. } => {
                 let inner = borrow_inner(&self.file_inner);
                 match &*inner {
                     H5FileInner::Writer(writer) => {
-                        writer.write_vlen_strings_slice(*index, start as u64, strings)?;
+                        writer.write_vlen_strings_slice(*index, start, strings)?;
                         Ok(())
                     }
                     _ => Err(Hdf5Error::InvalidState(
@@ -4194,7 +4173,8 @@ impl H5Dataset {
             let info = found.info();
             let datatype = &info.datatype;
             let view = found.read_view()?;
-            let total = Hdf5Reader::raw_size_of(info, view.dims(info)) as usize;
+            let total =
+                crate::format::bytes::to_usize(Hdf5Reader::raw_size_of(info, view.dims(info)))?;
             if !total.is_multiple_of(T::element_size()) {
                 return Err(Hdf5Error::TypeMismatch(format!(
                     "raw data size {total} is not a multiple of element size {}",
@@ -4299,8 +4279,8 @@ impl H5Dataset {
     #[cfg(feature = "mmap")]
     pub fn read_mapped_slice<T: H5Type>(
         &self,
-        starts: &[usize],
-        counts: &[usize],
+        starts: &[u64],
+        counts: &[u64],
     ) -> Result<crate::mapped::MappedView<T>> {
         self.mapped_view(crate::mapped::ViewRange::Slab { starts, counts })
     }
@@ -4359,7 +4339,8 @@ impl H5Dataset {
             let info = found.info();
             let kind = numeric::classify(&info.datatype)?;
             let view = found.read_view()?;
-            let bytes = Hdf5Reader::raw_size_of(info, view.dims(info)) as usize;
+            let bytes =
+                crate::format::bytes::to_usize(Hdf5Reader::raw_size_of(info, view.dims(info)))?;
             numeric::read(kind, bytes, |image| {
                 Ok(found.read_raw_into(&view, image, ReadDst::Fresh)?)
             })
@@ -4374,11 +4355,11 @@ impl H5Dataset {
     /// [`read_slice`](Self::read_slice).
     pub fn read_numeric_slice_as<T: ReadNumeric>(
         &self,
-        starts: &[usize],
-        counts: &[usize],
+        starts: &[u64],
+        counts: &[u64],
     ) -> Result<Vec<T>> {
-        let starts_u64: Vec<u64> = starts.iter().map(|&s| s as u64).collect();
-        let counts_u64: Vec<u64> = counts.iter().map(|&c| c as u64).collect();
+        let starts_u64: Vec<u64> = starts.to_vec();
+        let counts_u64: Vec<u64> = counts.to_vec();
         self.read_with(|reader, name| {
             let found = reader.locate(name)?;
             let info = found.info();
@@ -4424,7 +4405,7 @@ impl H5Dataset {
     /// # use rust_hdf5::H5File;
     /// let file = H5File::open("data.h5").unwrap();
     /// let ds = file.dataset("frames").unwrap();
-    /// let n: usize = ds.shape().iter().product();
+    /// let n = usize::try_from(ds.shape().iter().product::<u64>()).unwrap();
     /// let mut buf = vec![0u16; n];           // or a pinned host allocation
     /// ds.read_raw_into(&mut buf).unwrap();
     /// ```
@@ -4467,14 +4448,14 @@ impl H5Dataset {
     /// let file = H5File::open("vol.h5").unwrap();
     /// let ds = file.dataset("vol").unwrap();   // shape [nz, ny, nx]
     /// let (ny, nx) = (ds.shape()[1], ds.shape()[2]);
-    /// let mut frame = vec![0f32; ny * nx];     // or a pinned host allocation
+    /// let mut frame = vec![0f32; usize::try_from(ny * nx).unwrap()]; // or a pinned host allocation
     /// ds.read_slice_into(&mut frame, &[5, 0, 0], &[1, ny, nx]).unwrap();
     /// ```
     pub fn read_slice_into<T: H5Type>(
         &self,
         out: &mut [T],
-        starts: &[usize],
-        counts: &[usize],
+        starts: &[u64],
+        counts: &[u64],
     ) -> Result<()> {
         let element_size = self.element_size();
         if T::element_size() != element_size {
@@ -4484,8 +4465,8 @@ impl H5Dataset {
                 element_size,
             )));
         }
-        let starts_u64: Vec<u64> = starts.iter().map(|&s| s as u64).collect();
-        let counts_u64: Vec<u64> = counts.iter().map(|&c| c as u64).collect();
+        let starts_u64: Vec<u64> = starts.to_vec();
+        let counts_u64: Vec<u64> = counts.to_vec();
         // Safety: see `read_raw_into` — `T: H5Type` POD, exclusive
         // borrow of `out`, byte length within bounds.
         let byte_len = out.len() * T::element_size();
@@ -5026,7 +5007,7 @@ mod tests {
             let ds = file
                 .new_dataset::<u8>()
                 .datatype(ct.to_datatype())
-                .shape([recs.len()])
+                .shape([recs.len() as u64])
                 .create("records")
                 .unwrap();
             ds.write_raw_bytes(&bytes).unwrap();
@@ -5075,7 +5056,7 @@ mod tests {
         let file = H5File::create(&path).unwrap();
         let ds = file
             .new_dataset::<i32>()
-            .shape([10usize, 4])
+            .shape([10u64, 4])
             .max_shape(&[Some(10), None])
             .chunk(&[4, 4])
             .create("grid")
@@ -5108,7 +5089,7 @@ mod tests {
         let file = H5File::create(&path).unwrap();
         let ds = file
             .new_dataset::<i32>()
-            .shape([10usize, 4, 4])
+            .shape([10u64, 4, 4])
             .max_shape(&[Some(10), None, None])
             .chunk(&[4, 4, 4])
             .create("cube")
@@ -5153,7 +5134,7 @@ mod tests {
             (
                 "external",
                 file.new_dataset::<i32>()
-                    .shape([10usize])
+                    .shape([10u64])
                     .external(&[(payload.to_str().unwrap(), 0, 40)])
                     .chunk(&[4])
                     .create("a"),
@@ -5161,7 +5142,7 @@ mod tests {
             (
                 "virtual",
                 file.new_dataset::<i32>()
-                    .shape([10usize])
+                    .shape([10u64])
                     .virtual_mapping(Selection::All, "src.h5", "src", Selection::All)
                     .chunk(&[4])
                     .create("b"),
@@ -5177,13 +5158,13 @@ mod tests {
         // left exactly where it was.
         let ext = file
             .new_dataset::<i32>()
-            .shape([10usize])
+            .shape([10u64])
             .external(&[(payload.to_str().unwrap(), 0, 40)])
             .create("outside")
             .unwrap();
         let vds = file
             .new_dataset::<i32>()
-            .shape([10usize])
+            .shape([10u64])
             .virtual_mapping(Selection::All, "src.h5", "src", Selection::All)
             .create("elsewhere")
             .unwrap();
@@ -5717,18 +5698,18 @@ mod tests {
     // caller-provided buffer and MUST produce byte-for-byte the same data as
     // their Vec-returning counterparts (`read_raw` / `read_slice`) on every
     // creatable layout, since both now share one buffer-filling core.
-    fn assert_into_matches<T>(ds: &super::H5Dataset, starts: &[usize], counts: &[usize])
+    fn assert_into_matches<T>(ds: &super::H5Dataset, starts: &[u64], counts: &[u64])
     where
         T: crate::types::H5Type + Copy + std::fmt::Debug + PartialEq + Default,
     {
-        let n: usize = ds.shape().iter().product();
+        let n = usize::try_from(ds.shape().iter().product::<u64>()).unwrap();
         let want_full = ds.read_raw::<T>().unwrap();
         let mut got_full = vec![T::default(); n];
         ds.read_raw_into::<T>(&mut got_full).unwrap();
         assert_eq!(got_full, want_full, "read_raw_into != read_raw");
 
         let want_slice = ds.read_slice::<T>(starts, counts).unwrap();
-        let sn: usize = counts.iter().product();
+        let sn = usize::try_from(counts.iter().product::<u64>()).unwrap();
         let mut got_slice = vec![T::default(); sn];
         ds.read_slice_into::<T>(&mut got_slice, starts, counts)
             .unwrap();
@@ -6895,7 +6876,7 @@ mod tests {
                             bytes.extend_from_slice(&v.to_le_bytes());
                         }
                     }
-                    ds.write_chunk_at(&[cr, cc], &bytes).unwrap();
+                    ds.write_chunk_at(&[cr as u64, cc as u64], &bytes).unwrap();
                 }
             }
             file.close().unwrap();
@@ -6934,7 +6915,8 @@ mod tests {
                                 bytes.extend_from_slice(&v.to_le_bytes());
                             }
                         }
-                        ds.write_chunk_at(&[f, cr, cc], &bytes).unwrap();
+                        ds.write_chunk_at(&[f as u64, cr as u64, cc as u64], &bytes)
+                            .unwrap();
                     }
                 }
             }
@@ -7456,7 +7438,7 @@ mod tests {
                     .flat_map(|v| v.to_le_bytes())
                     .collect();
                 let compressed = apply_filters(&pipeline, &raw).unwrap();
-                ds.write_chunk_raw(c, &compressed, 0).unwrap();
+                ds.write_chunk_raw(c as u64, &compressed, 0).unwrap();
             }
             ds.set_extent(&[12]).unwrap();
             file.close().unwrap();
@@ -7494,7 +7476,7 @@ mod tests {
                     .flat_map(|v| v.to_le_bytes())
                     .collect();
                 let compressed = apply_filters(&pipeline, &raw).unwrap();
-                ds.write_chunk_raw(c, &compressed, 0).unwrap();
+                ds.write_chunk_raw(c as u64, &compressed, 0).unwrap();
             }
             file.close().unwrap();
         }
@@ -7818,7 +7800,7 @@ mod tests {
     #[test]
     fn write_chunk_raw_at_round_trips_on_the_array_indexes() {
         for (label, max_shape) in [
-            ("wcr_at_ea", Some(vec![None, Some(4usize)])),
+            ("wcr_at_ea", Some(vec![None, Some(4u64)])),
             ("wcr_at_fa", None),
         ] {
             let path = temp_path(label);
@@ -7827,7 +7809,7 @@ mod tests {
                 let file = H5File::create(&path).unwrap();
                 let mut b = file
                     .new_dataset::<i32>()
-                    .shape([4usize, 4])
+                    .shape([4u64, 4])
                     .chunk(&[2, 4])
                     .deflate(6);
                 if let Some(ref ms) = max_shape {
@@ -7939,7 +7921,10 @@ mod tests {
             raw.resize(raw.len() + (width - e.len()), 0);
         }
         let file = H5File::create(path).unwrap();
-        let mut b = file.new_dataset::<u8>().datatype(dt).shape([elems.len()]);
+        let mut b = file
+            .new_dataset::<u8>()
+            .datatype(dt)
+            .shape([elems.len() as u64]);
         if compressed {
             b = b.chunk(&[2]).deflate(6);
         }
@@ -9464,13 +9449,13 @@ mod tests {
 
         let empty = file.dataset("empty").unwrap();
         assert!(empty.is_null());
-        assert_eq!(empty.shape(), Vec::<usize>::new());
+        assert_eq!(empty.shape(), Vec::<u64>::new());
         assert_eq!(empty.total_elements(), 0);
         assert_eq!(empty.read_raw_bytes().unwrap(), Vec::<u8>::new());
 
         let scalar = file.dataset("scalar").unwrap();
         assert!(!scalar.is_null());
-        assert_eq!(scalar.shape(), Vec::<usize>::new());
+        assert_eq!(scalar.shape(), Vec::<u64>::new());
         assert_eq!(scalar.total_elements(), 1);
         assert_eq!(scalar.read_raw::<i32>().unwrap(), vec![42]);
 
@@ -9530,20 +9515,20 @@ mod tests {
         assert!(file
             .new_dataset::<i32>()
             .committed_type("absent")
-            .shape([2usize])
+            .shape([2u64])
             .create("a")
             .is_err());
         assert!(file
             .new_dataset::<u64>()
             .committed_type("t")
             .object_references()
-            .shape([2usize])
+            .shape([2u64])
             .create("b")
             .is_err());
         // A dataset already exists under that name, so the type cannot take
         // it either.
         file.new_dataset::<i32>()
-            .shape([2usize])
+            .shape([2u64])
             .create("taken")
             .unwrap();
         assert!(file
@@ -9580,7 +9565,7 @@ mod tests {
             assert!(file
                 .new_dataset::<i32>()
                 .committed_type("types/t")
-                .shape([2usize])
+                .shape([2u64])
                 .create("d")
                 .is_err());
 
@@ -9623,7 +9608,7 @@ mod tests {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<i32>()
-                .shape([16usize])
+                .shape([16u64])
                 .compact()
                 .create("d")
                 .unwrap()
@@ -9658,7 +9643,7 @@ mod tests {
             let file = H5File::create(&path).unwrap();
             let g = file.root_group().create_group("g").unwrap();
             g.new_dataset::<u8>()
-                .shape([4usize])
+                .shape([4u64])
                 .compact()
                 .create("d")
                 .unwrap()
@@ -9685,7 +9670,7 @@ mod tests {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<i32>()
-                .shape([4usize])
+                .shape([4u64])
                 .compact()
                 .fill_value(-7i32)
                 .create("d")
@@ -9711,7 +9696,7 @@ mod tests {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<i32>()
-                .shape([8usize])
+                .shape([8u64])
                 .compact()
                 .create("d")
                 .unwrap()
@@ -9757,7 +9742,7 @@ mod tests {
 
         let fits = crate::MAX_COMPACT_DATA / 4;
         file.new_dataset::<i32>()
-            .shape([fits])
+            .shape([fits as u64])
             .compact()
             .create("fits")
             .unwrap();
@@ -9765,7 +9750,7 @@ mod tests {
         let over = fits + 1;
         let err = match file
             .new_dataset::<i32>()
-            .shape([over])
+            .shape([over as u64])
             .compact()
             .create("over")
         {
@@ -9791,28 +9776,28 @@ mod tests {
         let file = H5File::create(&path).unwrap();
         assert!(file
             .new_dataset::<i32>()
-            .shape([4usize])
+            .shape([4u64])
             .compact()
             .chunk(&[4])
             .create("a")
             .is_err());
         assert!(file
             .new_dataset::<i32>()
-            .shape([4usize])
+            .shape([4u64])
             .compact()
             .deflate(4)
             .create("b")
             .is_err());
         assert!(file
             .new_dataset::<i32>()
-            .shape([4usize])
+            .shape([4u64])
             .compact()
             .max_shape(&[None])
             .create("c")
             .is_err());
         assert!(file
             .new_dataset::<i32>()
-            .shape([4usize])
+            .shape([4u64])
             .compact()
             .max_shape(&[Some(8)])
             .create("d")
@@ -9852,7 +9837,7 @@ mod tests {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<i32>()
-                .shape([64usize])
+                .shape([64u64])
                 .chunk(&[16])
                 .shuffle()
                 .create("d")
@@ -9887,7 +9872,7 @@ mod tests {
                 ("split", file.new_dataset::<i32>().shuffle().deflate(6)),
                 ("combined", file.new_dataset::<i32>().shuffle_deflate(6)),
             ] {
-                ds.shape([64usize])
+                ds.shape([64u64])
                     .chunk(&[16])
                     .create(name)
                     .unwrap()
@@ -9930,7 +9915,7 @@ mod tests {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<u8>()
                 .datatype(DatatypeMessage::i32_type())
-                .shape([4usize])
+                .shape([4u64])
                 .chunk(&[4])
                 .shuffle()
                 .create("d")
@@ -9963,7 +9948,7 @@ mod tests {
         let file = H5File::create(&path).unwrap();
         let ds = file
             .new_dataset::<i32>()
-            .shape([16usize])
+            .shape([16u64])
             .virtual_mapping(Selection::All, "src.h5", "src", Selection::All)
             .create("vds")
             .unwrap();
@@ -9992,7 +9977,7 @@ mod tests {
         for (f, d) in [("src_%b.h5", "src"), ("src.h5", "block_%b")] {
             let err = match file
                 .new_dataset::<i32>()
-                .shape([16usize])
+                .shape([16u64])
                 .virtual_mapping(Selection::All, f, d, Selection::All)
                 .create("vds")
             {
@@ -10004,7 +9989,7 @@ mod tests {
         // `%z` is not a conversion libhdf5 has, in any mapping shape.
         let err = match file
             .new_dataset::<i32>()
-            .shape([1usize, 2])
+            .shape([1u64, 2])
             .max_shape(&[None, Some(2)])
             .virtual_mapping(unlimited_rows(), "src_%z.h5", "src", Selection::All)
             .create("vds_bad")
@@ -10029,14 +10014,14 @@ mod tests {
             let file = H5File::create(&path).unwrap();
             for (b, base) in [(0, 0i32), (1, 100), (3, 300)] {
                 file.new_dataset::<i32>()
-                    .shape([2usize])
+                    .shape([2u64])
                     .create(&format!("block{b}"))
                     .unwrap()
                     .write_raw(&[base, base + 1])
                     .unwrap();
             }
             file.new_dataset::<i32>()
-                .shape([1usize, 2])
+                .shape([1u64, 2])
                 .max_shape(&[None, Some(2)])
                 .virtual_mapping(unlimited_rows(), ".", "block%b", Selection::All)
                 .create("vds")
@@ -10071,13 +10056,13 @@ mod tests {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<i32>()
-                .shape([4usize])
+                .shape([4u64])
                 .create("here")
                 .unwrap()
                 .write_raw(&[1i32, 2, 3, 4])
                 .unwrap();
             file.new_dataset::<i32>()
-                .shape([12usize])
+                .shape([12u64])
                 .fill_value(-3i32)
                 .virtual_mapping(block(0, 3), ".", "here", block(0, 3))
                 // A dataset that is not in this file.
@@ -10114,13 +10099,13 @@ mod tests {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<i32>()
-                .shape([4usize])
+                .shape([4u64])
                 .create("od%d")
                 .unwrap()
                 .write_raw(&[5i32, 6, 7, 8])
                 .unwrap();
             file.new_dataset::<i32>()
-                .shape([4usize])
+                .shape([4u64])
                 .virtual_mapping(Selection::All, ".", "od%%d", Selection::All)
                 .create("vds")
                 .unwrap();
@@ -10146,7 +10131,7 @@ mod tests {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<i32>()
-                .shape([5usize, 2])
+                .shape([5u64, 2])
                 .chunk(&[5, 2])
                 .max_shape(&[None, Some(2)])
                 .create("src")
@@ -10154,7 +10139,7 @@ mod tests {
                 .write_raw(&(0..10i32).collect::<Vec<_>>())
                 .unwrap();
             file.new_dataset::<i32>()
-                .shape([1usize, 2])
+                .shape([1u64, 2])
                 .max_shape(&[None, Some(2)])
                 .virtual_mapping(unlimited_rows(), ".", "src", unlimited_rows())
                 .create("vds")
@@ -10194,7 +10179,7 @@ mod tests {
         let build = |file: &H5File| {
             let s = file
                 .new_dataset::<i32>()
-                .shape([5usize])
+                .shape([5u64])
                 .chunk(&[2])
                 .max_shape(&[None])
                 .create("s")
@@ -10202,7 +10187,7 @@ mod tests {
             s.write_raw(&[0, 1, 2, 3, 4]).unwrap();
             for (name, source) in [("m", "s"), ("v", "m")] {
                 file.new_dataset::<i32>()
-                    .shape([5usize])
+                    .shape([5u64])
                     .max_shape(&[None])
                     .fill_value(-3i32)
                     .virtual_mapping(unlimited(), ".", source, unlimited())
@@ -10222,7 +10207,7 @@ mod tests {
             assert_eq!(v.shape(), vec![7]);
             assert_eq!(v.read_raw::<i32>().unwrap(), (0..7).collect::<Vec<i32>>());
         };
-        for (in_session, reopened) in [(false, 5usize), (true, 7)] {
+        for (in_session, reopened) in [(false, 5u64), (true, 7)] {
             let path = temp_path(&format!("vds_one_level_{in_session}"));
             let file = H5File::create(&path).unwrap();
             build(&file);
@@ -10254,14 +10239,14 @@ mod tests {
         let file = H5File::create(&path).unwrap();
         for (b, base) in [(0, 0i32), (1, 100), (3, 300)] {
             file.new_dataset::<i32>()
-                .shape([2usize])
+                .shape([2u64])
                 .create(&format!("block{b}"))
                 .unwrap()
                 .write_raw(&[base, base + 1])
                 .unwrap();
         }
         file.new_dataset::<i32>()
-            .shape([1usize, 2])
+            .shape([1u64, 2])
             .max_shape(&[None, Some(2)])
             .fill_value(-7i32)
             .virtual_mapping(unlimited_rows(), ".", "block%b", Selection::All)
@@ -10282,7 +10267,7 @@ mod tests {
         let path = printf_gap_file("vds_printf_gap");
         let file = H5File::open(&path).unwrap();
         for (gap, shape, data) in [
-            (0u64, vec![2usize, 2], vec![0i32, 1, 100, 101]),
+            (0u64, vec![2u64, 2], vec![0i32, 1, 100, 101]),
             (1, vec![4, 2], vec![0, 1, 100, 101, -7, -7, 300, 301]),
             (2, vec![4, 2], vec![0, 1, 100, 101, -7, -7, 300, 301]),
         ] {
@@ -10321,7 +10306,7 @@ mod tests {
         {
             let file = H5File::create(dir.join("src.h5")).unwrap();
             file.new_dataset::<i32>()
-                .shape([2usize, 4])
+                .shape([2u64, 4])
                 .create("data")
                 .unwrap()
                 .write_raw(&(0..8i32).collect::<Vec<_>>())
@@ -10331,7 +10316,7 @@ mod tests {
         {
             let file = H5File::create(dir.join("v.h5")).unwrap();
             file.new_dataset::<i32>()
-                .shape([2usize, 4])
+                .shape([2u64, 4])
                 .fill_value(-9i32)
                 // Named relatively, as h5py's `VirtualSource("src.h5", ...)`
                 // stores it — nothing in the file says where it lives.
@@ -10367,7 +10352,7 @@ mod tests {
         {
             let file = H5File::create(dir.join("third.h5")).unwrap();
             file.new_dataset::<i32>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("payload")
                 .unwrap()
                 .write_raw(&data)
@@ -10393,7 +10378,7 @@ mod tests {
         {
             let file = H5File::create(dir.join("v.h5")).unwrap();
             file.new_dataset::<i32>()
-                .shape([16usize])
+                .shape([16u64])
                 .fill_value(-1i32)
                 .virtual_mapping(half(0), "src.h5", "data", Selection::All)
                 .virtual_mapping(half(8), "src.h5", "soft", Selection::All)
@@ -10424,7 +10409,7 @@ mod tests {
             std::thread::current().id()
         ));
         std::fs::create_dir_all(&dir).unwrap();
-        let write_source = |shape: [usize; 2], first: i32| {
+        let write_source = |shape: [u64; 2], first: i32| {
             let file = H5File::create(dir.join("src.h5")).unwrap();
             file.new_dataset::<i32>()
                 .shape(shape)
@@ -10438,7 +10423,7 @@ mod tests {
         {
             let file = H5File::create(dir.join("v.h5")).unwrap();
             file.new_dataset::<i32>()
-                .shape([8usize])
+                .shape([8u64])
                 .virtual_mapping(Selection::All, "src.h5", "s", Selection::All)
                 .create("v")
                 .unwrap();
@@ -10510,7 +10495,7 @@ mod tests {
         let source = |k: i32| {
             let file = H5File::create(dir.join(format!("src_{k}.h5"))).unwrap();
             file.new_dataset::<i32>()
-                .shape([2usize])
+                .shape([2u64])
                 .create("data")
                 .unwrap()
                 .write_raw(&[k; 2])
@@ -10522,7 +10507,7 @@ mod tests {
         let path = dir.join("vds.h5");
         let file = H5File::create(&path).unwrap();
         file.new_dataset::<i32>()
-            .shape([1usize, 2])
+            .shape([1u64, 2])
             .max_shape(&[None, Some(2)])
             .fill_value(-7i32)
             .virtual_mapping(unlimited_rows(), "src_%b.h5", "data", Selection::All)
@@ -10552,7 +10537,7 @@ mod tests {
         let source = |k: i32| {
             let file = H5File::create(dir.join(format!("src_{k}.h5"))).unwrap();
             file.new_dataset::<i32>()
-                .shape([2usize])
+                .shape([2u64])
                 .create("data")
                 .unwrap()
                 .write_raw(&[k; 2])
@@ -10564,7 +10549,7 @@ mod tests {
         let path = dir.join("vds.h5");
         let file = H5File::create(&path).unwrap();
         file.new_dataset::<i32>()
-            .shape([1usize, 2])
+            .shape([1u64, 2])
             .max_shape(&[None, Some(2)])
             .fill_value(-7i32)
             .virtual_mapping(unlimited_rows(), "src_%b.h5", "data", Selection::All)
@@ -10635,7 +10620,7 @@ mod tests {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<i32>()
-                .shape([3usize, 2])
+                .shape([3u64, 2])
                 .max_shape(&[None, Some(2)])
                 .chunk(&[1, 2])
                 .create("src")
@@ -10643,7 +10628,7 @@ mod tests {
                 .write_raw(&(0..6i32).collect::<Vec<_>>())
                 .unwrap();
             file.new_dataset::<i32>()
-                .shape([1usize, 2])
+                .shape([1u64, 2])
                 .max_shape(&[None, Some(2)])
                 .fill_value(-9i32)
                 .virtual_mapping(strided(), ".", "src", strided())
@@ -10727,7 +10712,7 @@ mod tests {
         let file = H5File::create(&path).unwrap();
         let err = match file
             .new_dataset::<i32>()
-            .shape([1usize, 2])
+            .shape([1u64, 2])
             .max_shape(&[None, Some(2)])
             .virtual_mapping(unlimited_rows(), "src.h5", "src", Selection::All)
             .create("vds")
@@ -10748,7 +10733,7 @@ mod tests {
         let path = temp_path("vds_exclusive");
         let file = H5File::create(&path).unwrap();
         let builder = || {
-            file.new_dataset::<i32>().shape([16usize]).virtual_mapping(
+            file.new_dataset::<i32>().shape([16u64]).virtual_mapping(
                 Selection::All,
                 "src.h5",
                 "src",
@@ -10784,7 +10769,7 @@ mod tests {
         let baseline = {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<i32>()
-                .shape([16usize])
+                .shape([16u64])
                 .virtual_mapping(Selection::All, "src.h5", "src", Selection::All)
                 .create("vds")
                 .unwrap();
@@ -10801,7 +10786,7 @@ mod tests {
         for i in 0..10 {
             let name = format!("vds{i}");
             file.new_dataset::<i32>()
-                .shape([16usize])
+                .shape([16u64])
                 .virtual_mapping(Selection::All, "src.h5", "src", Selection::All)
                 .create(&name)
                 .unwrap();
@@ -10821,16 +10806,16 @@ mod tests {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<i32>()
-                .shape([4usize])
+                .shape([4u64])
                 .create("contig")
                 .unwrap();
             file.new_dataset::<i32>()
-                .shape([4usize])
+                .shape([4u64])
                 .compact()
                 .create("compact")
                 .unwrap();
             file.new_dataset::<i32>()
-                .shape([8usize])
+                .shape([8u64])
                 .chunk(&[4])
                 .create("chunked")
                 .unwrap();
@@ -10857,7 +10842,7 @@ mod tests {
         let file = H5File::create(&path).unwrap();
         let ds = file
             .new_dataset::<i32>()
-            .shape([4usize])
+            .shape([4u64])
             .create("data")
             .unwrap();
         assert_eq!(
@@ -10878,18 +10863,18 @@ mod tests {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<i32>()
-                .shape([4usize])
+                .shape([4u64])
                 .create("contig")
                 .unwrap();
             file.new_dataset::<i32>()
-                .shape([16usize])
+                .shape([16u64])
                 .chunk(&[4])
                 .max_shape(&[None])
                 .create("earray")
                 .unwrap();
             file.set_libver_latest(false).unwrap();
             file.new_dataset::<i32>()
-                .shape([8usize])
+                .shape([8u64])
                 .chunk(&[4])
                 .max_shape(&[None])
                 .create("btree1")
@@ -10918,11 +10903,11 @@ mod tests {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<i32>()
-                .shape([16usize])
+                .shape([16u64])
                 .create("unfiltered")
                 .unwrap();
             file.new_dataset::<i32>()
-                .shape([16usize])
+                .shape([16u64])
                 .chunk(&[4])
                 .shuffle()
                 .deflate(6)
@@ -10955,11 +10940,11 @@ mod tests {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<i32>()
-                .shape([4usize])
+                .shape([4u64])
                 .create("unset")
                 .unwrap();
             file.new_dataset::<i32>()
-                .shape([4usize])
+                .shape([4u64])
                 .fill_value(-7i32)
                 .create("set")
                 .unwrap();
@@ -10990,7 +10975,7 @@ mod tests {
         // could ever be reached.
         let err = match file
             .new_dataset::<i32>()
-            .shape([8usize])
+            .shape([8u64])
             .external(&[("a.raw", 0, UNLIMITED), ("b.raw", 0, 32)])
             .create("mid")
         {
@@ -11002,7 +10987,7 @@ mod tests {
         // "unlimited dataspace but finite storage".
         let err = match file
             .new_dataset::<i32>()
-            .shape([8usize])
+            .shape([8u64])
             .max_shape(&[None])
             .external(&[("a.raw", 0, 32)])
             .create("finite")
@@ -11015,7 +11000,7 @@ mod tests {
         // "only the first dimension can be extendible".
         let err = match file
             .new_dataset::<i32>()
-            .shape([2usize, 4])
+            .shape([2u64, 4])
             .max_shape(&[Some(2), None])
             .external(&[("a.raw", 0, UNLIMITED)])
             .create("dim1")
@@ -11028,7 +11013,7 @@ mod tests {
         // And the legal shape: an unlimited last slot under an unlimited
         // first dimension.
         file.new_dataset::<i32>()
-            .shape([8usize])
+            .shape([8u64])
             .max_shape(&[None])
             .external(&[("a.raw", 0, 16), ("b.raw", 0, UNLIMITED)])
             .create("ok")
@@ -11058,7 +11043,7 @@ mod tests {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<i32>()
-                .shape([8usize])
+                .shape([8u64])
                 .max_shape(&[None])
                 .external(&[(raw.to_str().unwrap(), 0, UNLIMITED)])
                 .create("data")
@@ -11083,11 +11068,11 @@ mod tests {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<i32>()
-                .shape([4usize])
+                .shape([4u64])
                 .create("contig")
                 .unwrap();
             file.new_dataset::<i32>()
-                .shape([16usize])
+                .shape([16u64])
                 .external(&[("a.raw", 0, 32), ("b.raw", 8, 32)])
                 .create("external")
                 .unwrap();
@@ -11118,11 +11103,11 @@ mod tests {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<i32>()
-                .shape([4usize, 8])
+                .shape([4u64, 8])
                 .create("fixed")
                 .unwrap();
             file.new_dataset::<i32>()
-                .shape([4usize, 8])
+                .shape([4u64, 8])
                 .chunk(&[2, 8])
                 .max_shape(&[None, Some(8)])
                 .create("unlimited")
@@ -11150,11 +11135,11 @@ mod tests {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<i32>()
-                .shape([4usize])
+                .shape([4u64])
                 .create("plain")
                 .unwrap();
             file.new_dataset::<i32>()
-                .shape([16usize])
+                .shape([16u64])
                 .virtual_mapping(Selection::All, "src.h5", "src", Selection::All)
                 .create("vds")
                 .unwrap();
@@ -11192,7 +11177,7 @@ mod shared_read {
         {
             let file = H5File::create(dir.join("src.h5")).unwrap();
             file.new_dataset::<i32>()
-                .shape([64usize])
+                .shape([64u64])
                 .create("data")
                 .unwrap()
                 .write_raw(&data)
@@ -11203,14 +11188,14 @@ mod shared_read {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<i32>()
-                .shape([64usize])
+                .shape([64u64])
                 .chunk(&[8])
                 .create("c")
                 .unwrap()
                 .write_raw(&data)
                 .unwrap();
             file.new_dataset::<i32>()
-                .shape([64usize])
+                .shape([64u64])
                 .virtual_mapping(Selection::All, "src.h5", "data", Selection::All)
                 .create("v")
                 .unwrap();

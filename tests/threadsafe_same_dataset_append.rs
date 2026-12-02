@@ -52,9 +52,9 @@ fn concurrent_same_dataset_appends_serialize_wholly() {
             let file = H5File::create(&path).unwrap();
             let ds = file
                 .new_dataset::<i32>()
-                .shape([0, W])
-                .chunk(&[CHUNK0, W])
-                .max_shape(&[None, Some(W)])
+                .shape([0, W as u64])
+                .chunk(&[CHUNK0 as u64, W as u64])
+                .max_shape(&[None, Some(W as u64)])
                 .create("d")
                 .unwrap();
 
@@ -77,7 +77,11 @@ fn concurrent_same_dataset_appends_serialize_wholly() {
 
         let file = H5File::open(&path).unwrap();
         let ds = file.dataset("d").unwrap();
-        assert_eq!(ds.shape(), vec![N * M * FRAMES, W], "iter {iter}");
+        assert_eq!(
+            ds.shape(),
+            vec![(N * M * FRAMES) as u64, W as u64],
+            "iter {iter}"
+        );
         let got = ds.read_raw::<i32>().unwrap();
 
         // No torn frames: each row is uniform.
@@ -138,7 +142,7 @@ fn concurrent_same_dataset_vlen_appends_serialize_wholly() {
         let path = tmp(&format!("vlen{iter}"));
         {
             let file = H5File::create(&path).unwrap();
-            file.create_appendable_vlen_dataset("strs", CHUNK, None)
+            file.create_appendable_vlen_dataset("strs", CHUNK as u64, None)
                 .unwrap();
 
             std::thread::scope(|s| {

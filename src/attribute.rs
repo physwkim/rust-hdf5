@@ -59,7 +59,7 @@ pub struct H5Attribute {
     name: String,
     /// Dimensions for write-mode array attributes (empty = scalar). Set from
     /// [`AttrBuilder::shape`] and consumed by [`write_array`](Self::write_array).
-    write_dims: Vec<usize>,
+    write_dims: Vec<u64>,
     /// A handle opened on an existing attribute: its decoded message and the
     /// path of the object it was opened on.
     read_attr: Option<Opened>,
@@ -167,7 +167,7 @@ impl H5Attribute {
                 values.len()
             )));
         }
-        let dims_u64: Vec<u64> = self.write_dims.iter().map(|&d| d as u64).collect();
+        let dims_u64: Vec<u64> = self.write_dims.to_vec();
         let mut inner = borrow_inner_mut(&self.file_inner);
         match &mut *inner {
             H5FileInner::Writer(writer) => {
@@ -215,7 +215,7 @@ impl H5Attribute {
                 paths.len()
             )));
         }
-        let dims_u64: Vec<u64> = self.write_dims.iter().map(|&d| d as u64).collect();
+        let dims_u64: Vec<u64> = self.write_dims.to_vec();
         let inner = borrow_inner(&self.file_inner);
         match &*inner {
             H5FileInner::Writer(writer) => {
@@ -298,7 +298,7 @@ impl H5Attribute {
         // slice borrows `values` only for this call.
         let raw =
             unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, values.len() * es) };
-        let dims_u64: Vec<u64> = self.write_dims.iter().map(|&d| d as u64).collect();
+        let dims_u64: Vec<u64> = self.write_dims.to_vec();
         let attr_msg =
             AttributeMessage::array_numeric(&self.name, T::hdf5_type(), &dims_u64, raw.to_vec());
 
@@ -483,39 +483,39 @@ impl H5Attribute {
 /// Shapes accepted by [`AttrBuilder::shape`].
 ///
 /// `()` selects a scalar attribute (rank 0). A slice, array, or `Vec` of
-/// `usize` selects a simple dataspace with those dimension sizes — e.g.
+/// `u64` selects a simple dataspace with those dimension sizes — e.g.
 /// `[3]` for a 1-D array attribute of length 3.
 pub trait AttrShape {
     /// Dimension sizes for the attribute; empty for a scalar.
-    fn attr_dims(&self) -> Vec<usize>;
+    fn attr_dims(&self) -> Vec<u64>;
 }
 
 impl AttrShape for () {
-    fn attr_dims(&self) -> Vec<usize> {
+    fn attr_dims(&self) -> Vec<u64> {
         Vec::new()
     }
 }
 
-impl AttrShape for &[usize] {
-    fn attr_dims(&self) -> Vec<usize> {
+impl AttrShape for &[u64] {
+    fn attr_dims(&self) -> Vec<u64> {
         self.to_vec()
     }
 }
 
-impl<const N: usize> AttrShape for [usize; N] {
-    fn attr_dims(&self) -> Vec<usize> {
+impl<const N: usize> AttrShape for [u64; N] {
+    fn attr_dims(&self) -> Vec<u64> {
         self.to_vec()
     }
 }
 
-impl<const N: usize> AttrShape for &[usize; N] {
-    fn attr_dims(&self) -> Vec<usize> {
+impl<const N: usize> AttrShape for &[u64; N] {
+    fn attr_dims(&self) -> Vec<u64> {
         self.to_vec()
     }
 }
 
-impl AttrShape for Vec<usize> {
-    fn attr_dims(&self) -> Vec<usize> {
+impl AttrShape for Vec<u64> {
+    fn attr_dims(&self) -> Vec<u64> {
         self.clone()
     }
 }
@@ -526,7 +526,7 @@ impl AttrShape for Vec<usize> {
 pub struct AttrBuilder<'a, T> {
     file_inner: &'a SharedInner,
     dataset: Option<usize>,
-    dims: Vec<usize>,
+    dims: Vec<u64>,
     _marker: PhantomData<T>,
 }
 

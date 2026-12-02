@@ -60,7 +60,7 @@ fn write_contig(path: &Path, data: &[f64]) {
     let file = H5File::create(path).unwrap();
     let ds = file
         .new_dataset::<f64>()
-        .shape([data.len()])
+        .shape([data.len() as u64])
         .create("data")
         .unwrap();
     ds.write_raw(data).unwrap();
@@ -71,8 +71,8 @@ fn write_chunked(path: &Path, data: &[f64], deflate: bool, chunk_elems: usize) {
     let file = H5File::create(path).unwrap();
     let mut b = file
         .new_dataset::<f64>()
-        .shape([data.len()])
-        .chunk(&[chunk_elems]);
+        .shape([data.len() as u64])
+        .chunk(&[chunk_elems as u64]);
     if deflate {
         b = b.deflate(DEFLATE_LEVEL);
     }
@@ -168,10 +168,10 @@ fn main() {
             let file = H5File::open(&path).unwrap();
             let ds = file.dataset("data").unwrap();
             let mut buf = vec![0f64; PIECE];
-            ds.read_slice_into(&mut buf, &[0], &[PIECE]).unwrap();
+            ds.read_slice_into(&mut buf, &[0], &[PIECE as u64]).unwrap();
             timed(&workload, reps, || {
                 for k in 0..CONTIG_N / PIECE {
-                    ds.read_slice_into(&mut buf, &[k * PIECE], &[PIECE])
+                    ds.read_slice_into(&mut buf, &[(k * PIECE) as u64], &[PIECE as u64])
                         .unwrap();
                 }
                 assert_eq!(buf[PIECE - 1], (CONTIG_N - 1) as f64);
@@ -217,13 +217,14 @@ fn main() {
             let file = H5File::open(&path).unwrap();
             let ds = file.dataset("data").unwrap();
             let mut buf = vec![0f64; SLICE_ELEMS];
-            ds.read_slice_into(&mut buf, &[0], &[SLICE_ELEMS]).unwrap();
+            ds.read_slice_into(&mut buf, &[0], &[SLICE_ELEMS as u64])
+                .unwrap();
             timed(&workload, reps, || {
                 let mut rng = Lcg(1);
                 let mut last = 0usize;
                 for _ in 0..SLICE_READS {
                     let off = (rng.next() % (CONTIG_N - SLICE_ELEMS) as u64) as usize;
-                    ds.read_slice_into(&mut buf, &[off], &[SLICE_ELEMS])
+                    ds.read_slice_into(&mut buf, &[off as u64], &[SLICE_ELEMS as u64])
                         .unwrap();
                     last = off;
                 }
@@ -258,7 +259,9 @@ fn main() {
                 let mut total = 0usize;
                 for _ in 0..SLICE_READS {
                     let off = (rng.next() % (CONTIG_N - SLICE_ELEMS) as u64) as usize;
-                    let v = ds.read_slice::<f64>(&[off], &[SLICE_ELEMS]).unwrap();
+                    let v = ds
+                        .read_slice::<f64>(&[off as u64], &[SLICE_ELEMS as u64])
+                        .unwrap();
                     total += v.len();
                 }
                 assert_eq!(total, SLICE_READS * SLICE_ELEMS);
@@ -273,7 +276,7 @@ fn main() {
                 let mut total = 0usize;
                 for k in 0..DEFLATE_N / SLICE_ELEMS {
                     let v = ds
-                        .read_slice::<f64>(&[k * SLICE_ELEMS], &[SLICE_ELEMS])
+                        .read_slice::<f64>(&[(k * SLICE_ELEMS) as u64], &[SLICE_ELEMS as u64])
                         .unwrap();
                     total += v.len();
                 }
@@ -288,7 +291,7 @@ fn main() {
                 for i in 0..SMALL_DSETS {
                     let ds = file
                         .new_dataset::<f64>()
-                        .shape([SMALL_N])
+                        .shape([SMALL_N as u64])
                         .create(&format!("d{i:04}"))
                         .unwrap();
                     ds.write_raw(&data).unwrap();
@@ -304,7 +307,7 @@ fn main() {
             for i in 0..SMALL_DSETS {
                 let ds = file
                     .new_dataset::<f64>()
-                    .shape([SMALL_N])
+                    .shape([SMALL_N as u64])
                     .create(&format!("d{i:04}"))
                     .unwrap();
                 ds.write_raw(&data).unwrap();
@@ -339,9 +342,9 @@ fn main() {
                 let file = H5File::create(&path).unwrap();
                 let ds = file
                     .new_dataset::<f32>()
-                    .shape([0, APPEND_COLS])
-                    .chunk(&[APPEND_BATCH, APPEND_COLS])
-                    .max_shape(&[None, Some(APPEND_COLS)])
+                    .shape([0, APPEND_COLS as u64])
+                    .chunk(&[APPEND_BATCH as u64, APPEND_COLS as u64])
+                    .max_shape(&[None, Some(APPEND_COLS as u64)])
                     .create("data")
                     .unwrap();
                 for _ in 0..APPEND_ROWS / APPEND_BATCH {

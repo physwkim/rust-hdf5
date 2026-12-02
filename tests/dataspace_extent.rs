@@ -29,7 +29,7 @@ fn an_extent_h5screate_simple_refuses_is_refused_and_leaves_its_name_free() {
         .is_err());
     assert!(f
         .new_dataset::<u8>()
-        .shape([usize::MAX])
+        .shape([u64::MAX])
         .chunk(&[1])
         .create("x")
         .is_err());
@@ -65,16 +65,20 @@ fn a_dataset_whose_storage_or_chunk_overflows_u64_is_refused_and_leaves_its_name
     let ext = path("overflow_external").with_extension("bin");
     let f = H5File::create(&p).unwrap();
     let huge = 1usize << 62;
-    assert!(f.new_dataset::<u64>().shape([huge]).create("x").is_err());
     assert!(f
         .new_dataset::<u64>()
-        .shape([huge])
+        .shape([huge as u64])
+        .create("x")
+        .is_err());
+    assert!(f
+        .new_dataset::<u64>()
+        .shape([huge as u64])
         .compact()
         .create("x")
         .is_err());
     assert!(f
         .new_dataset::<u64>()
-        .shape([huge])
+        .shape([huge as u64])
         .external(&[(ext.to_str().unwrap(), 0, u64::MAX)])
         .create("x")
         .is_err());
@@ -82,13 +86,13 @@ fn a_dataset_whose_storage_or_chunk_overflows_u64_is_refused_and_leaves_its_name
         .new_dataset::<u64>()
         .shape([0])
         .max_shape(&[None])
-        .chunk(&[huge])
+        .chunk(&[huge as u64])
         .create("x")
         .is_err());
     assert!(f
         .new_dataset::<u64>()
-        .shape([huge])
-        .chunk(&[huge])
+        .shape([huge as u64])
+        .chunk(&[huge as u64])
         .create("x")
         .is_err());
     f.new_dataset::<u64>()

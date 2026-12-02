@@ -21,7 +21,7 @@ fn write_without_index_block(p: &Path, filtered: bool) {
     let f = H5File::create(p).unwrap();
     let b = f
         .new_dataset::<u8>()
-        .shape([4usize])
+        .shape([4u64])
         .chunk(&[1])
         .max_shape(&[None]);
     let b = if filtered { b.deflate(1) } else { b };
@@ -70,7 +70,7 @@ fn deleting_the_dataset_frees_no_index_block() {
     f.delete_dataset("d").unwrap();
     for i in 0..8u8 {
         f.new_dataset::<u8>()
-            .shape([2usize])
+            .shape([2u64])
             .create(&format!("e{i}"))
             .unwrap()
             .write_raw(&[i, i])

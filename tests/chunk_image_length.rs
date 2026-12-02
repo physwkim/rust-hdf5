@@ -41,8 +41,8 @@ fn decodes(n: usize, masked: bool) -> Vec<String> {
         let file = H5File::create(&path).unwrap();
         let ds = file
             .new_dataset::<u8>()
-            .shape([2 * IMAGE])
-            .chunk(&[IMAGE])
+            .shape([(2 * IMAGE) as u64])
+            .chunk(&[IMAGE as u64])
             .deflate(6)
             .create("d")
             .unwrap();
@@ -57,13 +57,17 @@ fn decodes(n: usize, masked: bool) -> Vec<String> {
     let ds = file.dataset("d").unwrap();
     // The whole chunk decodes into the read's own output; part of it decodes
     // into an image of its own.
-    if let Ok(v) = ds.read_slice::<u8>(&[0], &[IMAGE]) {
+    if let Ok(v) = ds.read_slice::<u8>(&[0], &[IMAGE as u64]) {
         got.push(format!("whole-chunk read: {:?}..", &v[..4]));
     }
     if let Ok(v) = ds.read_slice::<u8>(&[0], &[16]) {
         got.push(format!("partial read: {:?}..", &v[..4]));
     }
-    assert_eq!(ds.read_slice::<u8>(&[IMAGE], &[IMAGE]).unwrap(), good);
+    assert_eq!(
+        ds.read_slice::<u8>(&[IMAGE as u64], &[IMAGE as u64])
+            .unwrap(),
+        good
+    );
     drop(ds);
     drop(file);
     std::fs::remove_file(&path).ok();

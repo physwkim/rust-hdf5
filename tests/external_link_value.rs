@@ -33,7 +33,7 @@ fn linked(len: u16, edits: &[(usize, u8)]) -> PathBuf {
     let tgt = H5File::create(dir.join("tgt.h5")).unwrap();
     for name in ["payload", "payloadX"] {
         tgt.new_dataset::<i32>()
-            .shape([3usize])
+            .shape([3u64])
             .create(name)
             .unwrap()
             .write_raw(&[1, 2, 3])
@@ -94,7 +94,7 @@ fn assert_listed_but_refused(main: &Path) {
 
     let file = H5File::open_rw(main).unwrap();
     file.new_dataset::<i32>()
-        .shape([1usize])
+        .shape([1u64])
         .create("added")
         .unwrap()
         .write_raw(&[7])

@@ -81,8 +81,8 @@ fn parallel_multi_dataset_compressed_write_roundtrips() {
             for k in 0..N {
                 let ds = file
                     .new_dataset::<i32>()
-                    .shape([LEN])
-                    .chunk(&[CHUNK])
+                    .shape([LEN as u64])
+                    .chunk(&[CHUNK as u64])
                     .deflate(4)
                     .create(&format!("ds{k}"))
                     .unwrap();

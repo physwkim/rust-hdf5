@@ -117,8 +117,8 @@ pub(crate) enum ViewRange<'a> {
     /// return, which is viewable only when it is one contiguous run of the
     /// stored image.
     Slab {
-        starts: &'a [usize],
-        counts: &'a [usize],
+        starts: &'a [u64],
+        counts: &'a [u64],
     },
 }
 
@@ -186,7 +186,7 @@ pub(crate) fn view<T: H5Type>(
 /// taken whole, the dimension just before it is taken as one span, and every
 /// dimension before *that* selects a single index — anything else steps over
 /// elements the run would have to include.
-fn slab_run(dims: &[u64], starts: &[usize], counts: &[usize]) -> Result<(u64, u64), ViewRefusal> {
+fn slab_run(dims: &[u64], starts: &[u64], counts: &[u64]) -> Result<(u64, u64), ViewRefusal> {
     if starts.len() != dims.len() || counts.len() != dims.len() {
         return Err(ViewRefusal::Range(format!(
             "the dataset has {} dimension(s) but the range names {} start(s) and {} count(s)",
@@ -196,7 +196,7 @@ fn slab_run(dims: &[u64], starts: &[usize], counts: &[usize]) -> Result<(u64, u6
         )));
     }
     for (d, dim) in dims.iter().enumerate() {
-        let end = (starts[d] as u64).checked_add(counts[d] as u64);
+        let end = starts[d].checked_add(counts[d]);
         if end.is_none_or(|e| e > *dim) {
             return Err(ViewRefusal::Range(format!(
                 "dimension {d} holds {dim} element(s) but the range asks for {} from {}",
@@ -207,7 +207,7 @@ fn slab_run(dims: &[u64], starts: &[usize], counts: &[usize]) -> Result<(u64, u6
 
     let mut count = 1u64;
     for &c in counts {
-        count = count.checked_mul(c as u64).ok_or_else(|| {
+        count = count.checked_mul(c).ok_or_else(|| {
             ViewRefusal::Range("the range holds more elements than fit in a count".into())
         })?;
     }
@@ -220,7 +220,7 @@ fn slab_run(dims: &[u64], starts: &[usize], counts: &[usize]) -> Result<(u64, u6
         // whole; `d` lands on the dimension that may be taken as a partial
         // span.
         let mut d = dims.len();
-        while d > 0 && counts[d - 1] as u64 == dims[d - 1] {
+        while d > 0 && counts[d - 1] == dims[d - 1] {
             d -= 1;
         }
         if d > 0 {
@@ -240,7 +240,7 @@ fn slab_run(dims: &[u64], starts: &[usize], counts: &[usize]) -> Result<(u64, u6
     let mut first = 0u64;
     let mut stride = 1u64;
     for d in (0..dims.len()).rev() {
-        first = first.saturating_add((starts[d] as u64).saturating_mul(stride));
+        first = first.saturating_add(starts[d].saturating_mul(stride));
         stride = stride.saturating_mul(dims[d]);
     }
     Ok((first, count))
@@ -412,25 +412,25 @@ mod tests {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<f64>()
-                .shape([24usize])
+                .shape([24u64])
                 .create("flat")
                 .unwrap()
                 .write_raw(&f64s)
                 .unwrap();
             file.new_dataset::<i32>()
-                .shape([3usize, 4])
+                .shape([3u64, 4])
                 .create("grid")
                 .unwrap()
                 .write_raw(&i32s)
                 .unwrap();
             file.new_dataset::<u8>()
-                .shape([2usize, 3, 4])
+                .shape([2u64, 3, 4])
                 .create("cube")
                 .unwrap()
                 .write_raw(&u8s)
                 .unwrap();
             file.new_dataset::<u16>()
-                .shape([1usize, 6])
+                .shape([1u64, 6])
                 .create("row")
                 .unwrap()
                 .write_raw(&u16s)
@@ -477,7 +477,7 @@ mod tests {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<i32>()
-                .shape([4usize, 5])
+                .shape([4u64, 5])
                 .create("grid")
                 .unwrap()
                 .write_raw(&vals)
@@ -490,7 +490,7 @@ mod tests {
         // Whole rows, a partial span of one row, one element, and nothing:
         // each is a single run of the row-major image.
         for (starts, counts) in [
-            (vec![0usize, 0], vec![4usize, 5]),
+            (vec![0u64, 0], vec![4u64, 5]),
             (vec![1, 0], vec![2, 5]),
             (vec![2, 1], vec![1, 3]),
             (vec![3, 4], vec![1, 1]),
@@ -534,14 +534,14 @@ mod tests {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<f64>()
-                .shape([64usize])
+                .shape([64u64])
                 .chunk(&[16])
                 .create("chunked")
                 .unwrap()
                 .write_raw(&vals)
                 .unwrap();
             file.new_dataset::<f64>()
-                .shape([8usize])
+                .shape([8u64])
                 .compact()
                 .create("compact")
                 .unwrap()
@@ -595,7 +595,7 @@ mod tests {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<f64>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("doubles")
                 .unwrap()
                 .write_raw(&[1.0f64; 8])
@@ -625,7 +625,7 @@ mod tests {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<f64>()
-                .shape([8usize])
+                .shape([8u64])
                 .datatype(be)
                 .create("big")
                 .unwrap()
@@ -680,13 +680,13 @@ mod tests {
                 .create(&path)
                 .unwrap();
             file.new_dataset::<u8>()
-                .shape([7usize])
+                .shape([7u64])
                 .create("shim")
                 .unwrap()
                 .write_raw(&[1u8; 7])
                 .unwrap();
             file.new_dataset::<f64>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("doubles")
                 .unwrap()
                 .write_raw(&[2.0f64; 8])
@@ -717,7 +717,7 @@ mod tests {
                 .create(&path)
                 .unwrap();
             file.new_dataset::<f64>()
-                .shape([64usize])
+                .shape([64u64])
                 .create("doubles")
                 .unwrap()
                 .write_raw(&[3.0f64; 64])
@@ -773,7 +773,7 @@ mod tests {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<f64>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("d")
                 .unwrap()
                 .write_raw(&data)
@@ -820,7 +820,7 @@ mod tests {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<f64>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("first")
                 .unwrap()
                 .write_raw(&first)
@@ -838,7 +838,7 @@ mod tests {
         {
             let w = H5File::options().no_locking().open_rw(&path).unwrap();
             w.new_dataset::<f64>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("second")
                 .unwrap()
                 .write_raw(&second)

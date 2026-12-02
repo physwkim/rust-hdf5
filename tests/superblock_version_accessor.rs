@@ -122,7 +122,7 @@ fn a_reopened_file_reports_the_superblock_version_it_was_created_with() {
         // settles the generation the appended dataset is written in.
         let file = H5File::open_rw(&path).unwrap();
         file.new_dataset::<i32>()
-            .shape([4usize, 4])
+            .shape([4u64, 4])
             .chunk(&[2, 4])
             .create("appended")
             .unwrap()
@@ -152,7 +152,7 @@ fn a_writer_reports_the_superblock_version_its_close_writes() {
     assert_eq!(file.superblock_version().unwrap(), 2);
     assert_eq!(file.libver_bound().unwrap(), LibverBound::V18);
     file.new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .max_shape(&[None])
         .chunk(&[2])
         .create("grows")
@@ -175,7 +175,7 @@ fn a_writer_reports_the_superblock_version_its_close_writes() {
     file.close().unwrap();
     let file = H5File::open_rw(&path).unwrap();
     file.new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .max_shape(&[None])
         .chunk(&[2])
         .create("grows")

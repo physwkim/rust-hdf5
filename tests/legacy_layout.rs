@@ -55,7 +55,7 @@ fn version_2_contiguous_is_sized_from_its_dataspace() {
     let f = H5File::open(fixture("tlayouto.h5")).unwrap();
     let d = f.dataset("Dataset").unwrap();
     assert_eq!(d.shape(), [1 << 33, (1 << 28) + 1]);
-    let last = [(1usize << 33) - 1, 1 << 28];
+    let last = [(1u64 << 33) - 1, 1 << 28];
     assert_eq!(d.read_slice::<i32>(&last, &[1, 1]).unwrap(), [0]);
 }
 

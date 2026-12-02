@@ -72,7 +72,7 @@ use rust_hdf5::H5File;
 
 let file = H5File::create("stream.h5")?;
 let ds = file.new_dataset::<f32>()
-    .shape(&[0usize, 256])
+    .shape(&[0u64, 256])
     .chunk(&[1, 256])
     .max_shape(&[None, Some(256)])
     .create("sensor")?;
@@ -93,7 +93,7 @@ use rust_hdf5::H5File;
 
 let file = H5File::create("compressed.h5")?;
 let ds = file.new_dataset::<f32>()
-    .shape(&[0usize, 256])
+    .shape(&[0u64, 256])
     .chunk(&[1, 256])
     .max_shape(&[None, Some(256)])
     .deflate(6)
@@ -102,7 +102,7 @@ let ds = file.new_dataset::<f32>()
 for frame in 0..1000u64 {
     let vals: Vec<f32> = (0..256).map(|i| (frame * 256 + i) as f32).collect();
     let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-    ds.write_chunk(frame as usize, &raw)?;
+    ds.write_chunk(frame, &raw)?;
 }
 ds.extend(&[1000, 256])?;
 file.close()?;
@@ -118,7 +118,7 @@ let det = file.create_group("detector")?;
 let raw = det.create_group("raw")?;
 
 let ds = raw.new_dataset::<u16>()
-    .shape(&[64usize, 64])
+    .shape(&[64u64, 64])
     .create("image")?;
 ds.write_raw(&vec![0u16; 4096])?;
 file.close()?;
@@ -136,7 +136,7 @@ use rust_hdf5::H5File;
 
 let file = H5File::create("slice.h5")?;
 let ds = file.new_dataset::<i32>()
-    .shape(&[10usize, 10])
+    .shape(&[10u64, 10])
     .create("grid")?;
 ds.write_raw(&[0i32; 100])?;
 

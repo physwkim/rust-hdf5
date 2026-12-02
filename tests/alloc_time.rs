@@ -469,9 +469,9 @@ fn early_allocation_stores_every_chunk_of_every_index() {
     {
         let f = H5File::create(dir.join("rust.h5")).unwrap();
         let early = |name: &str,
-                     shape: &[usize],
-                     max: Option<&[Option<usize>]>,
-                     chunk: &[usize],
+                     shape: &[u64],
+                     max: Option<&[Option<u64>]>,
+                     chunk: &[u64],
                      deflate: bool| {
             let mut b = f
                 .new_dataset::<i32>()

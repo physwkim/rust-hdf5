@@ -66,7 +66,7 @@ fn a_layout_parameter_libhdf5_refuses_is_refused() {
     ] {
         let p = path(tag);
         let f = H5File::create(&p).unwrap();
-        let b = f.new_dataset::<u8>().shape([8usize, 1]).chunk(&[1, 1]);
+        let b = f.new_dataset::<u8>().shape([8u64, 1]).chunk(&[1, 1]);
         let b = if fixed { b } else { b.max_shape(&[None, None]) };
         b.create("d").unwrap().write_raw(&[1u8; 8]).unwrap();
         f.close().unwrap();

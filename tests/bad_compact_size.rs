@@ -41,7 +41,7 @@ fn write_compact(path: &PathBuf) {
     let file = H5File::create(path).unwrap();
     let ds = file
         .new_dataset::<u8>()
-        .shape([4usize, 6])
+        .shape([4u64, 6])
         .compact()
         .create("dset")
         .unwrap();

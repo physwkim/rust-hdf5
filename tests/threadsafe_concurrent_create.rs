@@ -85,7 +85,7 @@ fn concurrent_create_append_metadata_distinct_datasets() {
                         let ds = file
                             .new_dataset::<i32>()
                             .shape([0])
-                            .chunk(&[CHUNK])
+                            .chunk(&[CHUNK as u64])
                             .max_shape(&[None])
                             .create(&format!("ds{k}"))
                             .unwrap_or_else(|e| panic!("create ds{k}: {e}"));

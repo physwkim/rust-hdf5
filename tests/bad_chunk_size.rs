@@ -24,8 +24,8 @@ fn write_mismatched(p: &Path) {
         .create(p)
         .unwrap();
     f.new_dataset::<i32>()
-        .shape([CHUNK as usize])
-        .chunk(&[CHUNK as usize])
+        .shape([CHUNK as u64])
+        .chunk(&[CHUNK as u64])
         .create("dset")
         .unwrap();
     f.close().unwrap();

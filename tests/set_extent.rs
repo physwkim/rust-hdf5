@@ -43,7 +43,7 @@ fn set_extent_shrinks_logical_extent() {
         let file = H5File::create(&path).unwrap();
         let ds = file
             .new_dataset::<i32>()
-            .shape([0usize, 4])
+            .shape([0u64, 4])
             .chunk(&[1, 4])
             .max_shape(&[None, Some(4)])
             .create("data")
@@ -52,7 +52,7 @@ fn set_extent_shrinks_logical_extent() {
         for f in 0..5i32 {
             let row = [f * 10, f * 10 + 1, f * 10 + 2, f * 10 + 3];
             let raw: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
-            ds.write_chunk(f as usize, &raw).unwrap();
+            ds.write_chunk(f as u64, &raw).unwrap();
         }
         ds.extend(&[5, 4]).unwrap();
 
@@ -88,7 +88,7 @@ fn set_extent_alone_survives_a_reopen_session() {
         let file = H5File::create(&path).unwrap();
         let ds = file
             .new_dataset::<i32>()
-            .shape([0usize, 4])
+            .shape([0u64, 4])
             .chunk(&[1, 4])
             .max_shape(&[None, Some(4)])
             .create("data")
@@ -96,7 +96,7 @@ fn set_extent_alone_survives_a_reopen_session() {
         for f in 0..2i32 {
             let row = [f, f + 1, f + 2, f + 3];
             let raw: Vec<u8> = row.iter().flat_map(|v| v.to_le_bytes()).collect();
-            ds.write_chunk(f as usize, &raw).unwrap();
+            ds.write_chunk(f as u64, &raw).unwrap();
         }
         ds.extend(&[2, 4]).unwrap();
         file.close().unwrap();
@@ -130,7 +130,7 @@ fn ea_shrink_then_regrow_reads_fill_not_stale() {
         let file = H5File::create(&path).unwrap();
         let ds = file
             .new_dataset::<i32>()
-            .shape([24usize, 4])
+            .shape([24u64, 4])
             .chunk(&[2, 4])
             .max_shape(&[None, Some(4)])
             .create("data")
@@ -172,7 +172,7 @@ fn ea_filtered_shrink_then_regrow_reads_fill() {
         let file = H5File::create(&path).unwrap();
         let ds = file
             .new_dataset::<i32>()
-            .shape([24usize, 4])
+            .shape([24u64, 4])
             .chunk(&[2, 4])
             .max_shape(&[None, Some(4)])
             .deflate(4)
@@ -217,7 +217,7 @@ fn fa_shrink_frees_chunk_storage_for_reuse() {
         let file = H5File::create(&path1).unwrap();
         let a = file
             .new_dataset::<i32>()
-            .shape([8usize, 4])
+            .shape([8u64, 4])
             .chunk(&[2, 4])
             .create("a")
             .unwrap();
@@ -225,7 +225,7 @@ fn fa_shrink_frees_chunk_storage_for_reuse() {
         a.write_slice(&[0, 0], &[8, 4], &vals).unwrap();
         let b = file
             .new_dataset::<i32>()
-            .shape([6usize, 4])
+            .shape([6u64, 4])
             .chunk(&[2, 4])
             .create("b")
             .unwrap();
@@ -241,7 +241,7 @@ fn fa_shrink_frees_chunk_storage_for_reuse() {
         let file = H5File::create(&path2).unwrap();
         let a = file
             .new_dataset::<i32>()
-            .shape([8usize, 4])
+            .shape([8u64, 4])
             .chunk(&[2, 4])
             .create("a")
             .unwrap();
@@ -249,7 +249,7 @@ fn fa_shrink_frees_chunk_storage_for_reuse() {
         a.write_slice(&[0, 0], &[2, 4], &vals).unwrap();
         let b = file
             .new_dataset::<i32>()
-            .shape([6usize, 4])
+            .shape([6u64, 4])
             .chunk(&[2, 4])
             .create("b")
             .unwrap();
@@ -280,7 +280,7 @@ fn fa_shrink_then_regrow_reads_fill() {
         let file = H5File::create(&path).unwrap();
         let ds = file
             .new_dataset::<i32>()
-            .shape([6usize, 6])
+            .shape([6u64, 6])
             .chunk(&[2, 3])
             .create("data")
             .unwrap();
@@ -322,7 +322,7 @@ fn bt2_shrink_then_regrow_reads_fill() {
         let file = H5File::create(&path).unwrap();
         let ds = file
             .new_dataset::<i32>()
-            .shape([4usize, 6])
+            .shape([4u64, 6])
             .chunk(&[2, 3])
             .max_shape(&[None, None])
             .create("data")
@@ -360,7 +360,7 @@ fn set_extent_rejects_exceeding_max() {
     let file = H5File::create(&path).unwrap();
     let ds = file
         .new_dataset::<i32>()
-        .shape([0usize, 4])
+        .shape([0u64, 4])
         .chunk(&[1, 4])
         .max_shape(&[None, Some(4)])
         .create("data")
@@ -381,7 +381,7 @@ fn widening_a_trailing_dimension_keeps_a_buffered_row() {
     let file = H5File::create(&path).unwrap();
     let ds = file
         .new_dataset::<i32>()
-        .shape([0usize, 3])
+        .shape([0u64, 3])
         .chunk(&[2, 3])
         .max_shape(&[None, None])
         .create("data")
@@ -411,7 +411,7 @@ fn set_extent_shrinks_through_a_buffered_row() {
     let file = H5File::create(&path).unwrap();
     let ds = file
         .new_dataset::<i32>()
-        .shape([0usize, 3])
+        .shape([0u64, 3])
         .chunk(&[2, 3])
         .max_shape(&[None, None])
         .create("data")

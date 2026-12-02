@@ -52,7 +52,7 @@ fn a_reopened_fixed_array_keeps_its_layout_parameters() {
     let p = path("page_bits");
     let f = H5File::create(&p).unwrap();
     f.new_dataset::<u8>()
-        .shape([8usize])
+        .shape([8u64])
         .chunk(&[1])
         .create("d")
         .unwrap()

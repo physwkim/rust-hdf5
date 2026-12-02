@@ -161,7 +161,7 @@ fn copy_fixture(name: &str, label: &str) -> PathBuf {
 fn append_dataset(path: &PathBuf, name: &str) {
     let file = H5File::open_rw(path).unwrap();
     file.new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .create(name)
         .unwrap()
         .write_raw(&[1i32, 2, 3, 4])

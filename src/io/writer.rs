@@ -15662,7 +15662,7 @@ impl Hdf5Writer {
         &self,
         name: &str,
         strings: &[&str],
-        chunk_size: usize,
+        chunk_size: u64,
         pipeline: FilterPipeline,
     ) -> IoResult<usize> {
         use crate::format::global_heap::encode_vlen_reference;
@@ -15674,12 +15674,8 @@ impl Hdf5Writer {
         let name = create.name.as_str();
         let num_strings = strings.len() as u64;
         let element_size = datatype.element_size_ctx(&self.ctx) as u64;
-        let chunk_bytes = validate_chunk_geometry(
-            &[num_strings],
-            &[num_strings],
-            &[chunk_size as u64],
-            element_size,
-        )?;
+        let chunk_bytes =
+            validate_chunk_geometry(&[num_strings], &[num_strings], &[chunk_size], element_size)?;
 
         // Store the strings as heap objects; the geometry validation above
         // must precede this so a refused call allocates nothing.
@@ -15701,7 +15697,7 @@ impl Hdf5Writer {
         }
 
         // Set up chunked compressed layout
-        let chunk_dims: Vec<u64> = vec![chunk_size as u64];
+        let chunk_dims: Vec<u64> = vec![chunk_size];
         let layout_version = self.chunk_layout_version(true, chunk_bytes);
 
         let idx = self.push_dataset(
@@ -15775,11 +15771,11 @@ impl Hdf5Writer {
     pub fn create_appendable_vlen_string_dataset(
         &self,
         name: &str,
-        chunk_size: usize,
+        chunk_size: u64,
         pipeline: Option<FilterPipeline>,
     ) -> IoResult<usize> {
         let datatype = DatatypeMessage::vlen_string_utf8();
-        let chunk_dims: Vec<u64> = vec![chunk_size as u64];
+        let chunk_dims: Vec<u64> = vec![chunk_size];
         let dims: Vec<u64> = vec![0];
         let max_dims: Vec<u64> = vec![u64::MAX];
 

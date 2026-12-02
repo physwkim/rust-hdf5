@@ -17,7 +17,7 @@ fn read(path: &str, name: &str) -> Result<Vec<i32>, String> {
 #[cfg(feature = "deflate")]
 #[test]
 fn a_filtered_chunk_recorded_at_zero_bytes_fails_its_read() {
-    let row: (&[usize], &[usize]) = (&[32], &[16]);
+    let row: (&[u64], &[u64]) = (&[32], &[16]);
     for (path, name, (start, count), last) in [
         (ZERO, "fa", row, 48),
         (ZERO, "ea", row, 48),
@@ -69,7 +69,7 @@ impl Scratch {
         let file = H5File::open_rw(&self.0).map_err(|e| e.to_string())?;
         let out = file
             .dataset_writer("ea")
-            .and_then(|ds| ds.write_slice(&[start], &[data.len()], data))
+            .and_then(|ds| ds.write_slice(&[start as u64], &[data.len() as u64], data))
             .map_err(|e| e.to_string());
         file.close().unwrap();
         out

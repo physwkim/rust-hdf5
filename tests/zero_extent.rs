@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use rust_hdf5::H5File;
 
-const H: usize = 1 << 32;
+const H: u64 = 1 << 32;
 
 fn fixture() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/zero_extent.h5")
@@ -92,23 +92,23 @@ fn a_zero_extent_dataset_is_created() {
 fn an_empty_reference_batch_into_a_zero_extent_writes_nothing() {
     let p = temp("refs");
     let f = H5File::create(&p).unwrap();
-    f.new_dataset::<u8>().shape([1usize]).create("t").unwrap();
+    f.new_dataset::<u8>().shape([1u64]).create("t").unwrap();
     let obj = f
         .new_dataset::<u64>()
         .object_references()
-        .shape([0usize])
+        .shape([0u64])
         .create("obj")
         .unwrap();
     let region = f
         .new_dataset::<u64>()
         .region_references()
-        .shape([0usize])
+        .shape([0u64])
         .create("region")
         .unwrap();
     let std = f
         .new_dataset::<u64>()
         .std_region_references()
-        .shape([0usize])
+        .shape([0u64])
         .create("std")
         .unwrap();
     obj.write_object_references(&[]).unwrap();

@@ -346,7 +346,7 @@ impl H5Group {
     /// [`write_vlen_strings_ascii`](Self::write_vlen_strings_ascii) is the
     /// ASCII-declaring twin, as on [`H5File`](crate::H5File).
     pub fn write_vlen_strings(&self, name: &str, strings: &[&str]) -> Result<H5Dataset> {
-        self.write_vlen_strings_charset(name, strings, &[strings.len()], 1)
+        self.write_vlen_strings_charset(name, strings, &[strings.len() as u64], 1)
     }
 
     /// Create a variable-length UTF-8 string dataset of any shape within this
@@ -358,7 +358,7 @@ impl H5Group {
         &self,
         name: &str,
         strings: &[&str],
-        shape: &[usize],
+        shape: &[u64],
     ) -> Result<H5Dataset> {
         self.write_vlen_strings_charset(name, strings, shape, 1)
     }
@@ -370,7 +370,7 @@ impl H5Group {
     /// with the same rejection of a string the ASCII declaration would
     /// misdescribe.
     pub fn write_vlen_strings_ascii(&self, name: &str, strings: &[&str]) -> Result<H5Dataset> {
-        self.write_vlen_strings_charset(name, strings, &[strings.len()], 0)
+        self.write_vlen_strings_charset(name, strings, &[strings.len() as u64], 0)
     }
 
     /// The single owner of group-level vlen-string dataset creation: the
@@ -380,10 +380,10 @@ impl H5Group {
         &self,
         name: &str,
         strings: &[&str],
-        shape: &[usize],
+        shape: &[u64],
         charset: u8,
     ) -> Result<H5Dataset> {
-        let dims: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
+        let dims: Vec<u64> = shape.to_vec();
         let full_name = if self.name == "/" {
             name.to_string()
         } else {
@@ -457,7 +457,7 @@ impl H5Group {
         &self,
         name: &str,
         strings: &[&str],
-        chunk_size: usize,
+        chunk_size: u64,
         pipeline: FilterPipeline,
     ) -> Result<H5Dataset> {
         let full_name = if self.name == "/" {
@@ -492,7 +492,7 @@ impl H5Group {
     pub fn create_appendable_vlen_dataset(
         &self,
         name: &str,
-        chunk_size: usize,
+        chunk_size: u64,
         pipeline: Option<FilterPipeline>,
     ) -> Result<H5Dataset> {
         let full_name = if self.name == "/" {
@@ -869,7 +869,7 @@ impl H5Group {
     /// multi-dimensional shape use
     /// [`set_attr_array_numeric_nd`](Self::set_attr_array_numeric_nd).
     pub fn set_attr_array_numeric<T: H5Type>(&self, name: &str, values: &[T]) -> Result<()> {
-        self.set_attr_array_numeric_nd(name, values, &[values.len()])
+        self.set_attr_array_numeric_nd(name, values, &[values.len() as u64])
     }
 
     /// Add (or replace) a numeric (or bool) **N-dimensional array** attribute on
@@ -884,7 +884,7 @@ impl H5Group {
         &self,
         name: &str,
         values: &[T],
-        shape: &[usize],
+        shape: &[u64],
     ) -> Result<()> {
         let n = crate::dataset::element_count(shape, "shape")?;
         if values.len() != n {
@@ -897,7 +897,7 @@ impl H5Group {
         // Safety: `T: H5Type` is a `Copy` POD numeric whose byte width is `es`.
         let raw =
             unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, values.len() * es) };
-        let dims: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
+        let dims: Vec<u64> = shape.to_vec();
         self.add_attr(AttributeMessage::array_numeric(
             name,
             T::hdf5_type(),
@@ -912,7 +912,7 @@ impl H5Group {
     /// multi-dimensional shape use
     /// [`set_attr_string_array_nd`](Self::set_attr_string_array_nd).
     pub fn set_attr_string_array(&self, name: &str, values: &[&str]) -> Result<()> {
-        self.set_attr_string_array_nd(name, values, &[values.len()])
+        self.set_attr_string_array_nd(name, values, &[values.len() as u64])
     }
 
     /// Add (or replace) a variable-length UTF-8 string **N-dimensional array**
@@ -928,7 +928,7 @@ impl H5Group {
         &self,
         name: &str,
         values: &[&str],
-        shape: &[usize],
+        shape: &[u64],
     ) -> Result<()> {
         let n = crate::dataset::element_count(shape, "shape")?;
         if values.len() != n {
@@ -937,7 +937,7 @@ impl H5Group {
                 values.len()
             )));
         }
-        let dims: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
+        let dims: Vec<u64> = shape.to_vec();
         // The vlen array message needs `&mut writer` (global-heap allocation),
         // so we route it the same way `set_attr_string` does rather than through
         // `add_attr` (which re-borrows the writer).

@@ -329,14 +329,14 @@ fn read_chunk_raw_on_single_chunk_and_contiguous_datasets() {
     {
         let file = H5File::create(&path).unwrap();
         file.new_dataset::<u16>()
-            .shape([4usize, 8])
+            .shape([4u64, 8])
             .chunk(&[4, 8])
             .create("one")
             .unwrap()
             .write_raw(&vals)
             .unwrap();
         file.new_dataset::<u16>()
-            .shape([32usize])
+            .shape([32u64])
             .create("flat")
             .unwrap()
             .write_raw(&vals)

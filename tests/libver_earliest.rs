@@ -731,7 +731,7 @@ fn an_unlimited_dataset_created_at_earliest_stays_on_the_version_1_btree() {
     let file = earliest(&path);
     let ds = file
         .new_dataset::<i32>()
-        .shape([0usize])
+        .shape([0u64])
         .chunk(&[4])
         .max_shape(&[None])
         .create("growing")
@@ -1082,7 +1082,7 @@ fn a_one_chunk_shape_created_at_earliest_takes_the_btree_not_the_single_chunk_in
     let classic = tmp("one_chunk_classic");
     let file = earliest(&classic);
     file.new_dataset::<i32>()
-        .shape([16usize])
+        .shape([16u64])
         .chunk(&[16])
         .create("one")
         .unwrap()
@@ -1113,7 +1113,7 @@ fn a_one_chunk_shape_created_at_earliest_takes_the_btree_not_the_single_chunk_in
     let modern = tmp("one_chunk_modern");
     let file = H5File::create(&modern).unwrap();
     file.new_dataset::<i32>()
-        .shape([16usize])
+        .shape([16u64])
         .chunk(&[16])
         .create("one")
         .unwrap()
@@ -1182,7 +1182,7 @@ fn a_one_chunk_shape_appended_to_a_classic_file_takes_the_btree() {
     let vals: Vec<i32> = (0..16).collect();
     let file = H5File::options().no_locking().open_rw(&path).unwrap();
     file.new_dataset::<i32>()
-        .shape([16usize])
+        .shape([16u64])
         .chunk(&[16])
         .create("one")
         .unwrap()

@@ -71,7 +71,7 @@ fn copy_fixture(name: &str, label: &str) -> PathBuf {
 fn append_dataset(path: &PathBuf, name: &str, base: i32) {
     let file = H5File::open_rw(path).unwrap();
     file.new_dataset::<i32>()
-        .shape([8usize])
+        .shape([8u64])
         .create(name)
         .unwrap()
         .write_raw(&(0..8i32).map(|j| base + j).collect::<Vec<_>>())
@@ -877,12 +877,12 @@ fn a_second_attribute_body_takes_its_own_reference_on_the_shared_internals() {
         let file = H5File::open_rw(&path).unwrap();
         let ds = file
             .new_dataset::<i32>()
-            .shape([8usize])
+            .shape([8u64])
             .create("other")
             .unwrap();
         ds.write_raw(&(0..8i32).collect::<Vec<_>>()).unwrap();
         ds.new_attr::<f64>()
-            .shape([3usize])
+            .shape([3u64])
             .create("cal")
             .unwrap()
             .write_array(&[9.5f64, 8.5, 7.5])
@@ -975,7 +975,7 @@ fn an_appended_dataset_carries_its_fill_time_through_the_rebuilt_table() {
     {
         let file = H5File::open_rw(&path).unwrap();
         file.new_dataset::<i32>()
-            .shape([8usize])
+            .shape([8u64])
             .create("appended")
             .unwrap()
             .write_raw(&(0..8i32).map(|j| 200 + j).collect::<Vec<_>>())
@@ -1119,15 +1119,11 @@ fn a_dense_set_an_swmr_session_published_is_not_counted() {
             )
             .create(&path)
             .unwrap();
-        let ds = file
-            .new_dataset::<i32>()
-            .shape([4usize])
-            .create("x")
-            .unwrap();
+        let ds = file.new_dataset::<i32>().shape([4u64]).create("x").unwrap();
         ds.write_raw(&[0i32, 1, 2, 3]).unwrap();
         for i in 0..10i32 {
             ds.new_attr::<i32>()
-                .shape([3usize])
+                .shape([3u64])
                 .create(&format!("a{i}"))
                 .unwrap()
                 .write_array(&[i, 1, 2])
@@ -1176,14 +1172,10 @@ fn an_oversized_attribute_an_swmr_session_spilled_stays_dense() {
             )
             .create(&path)
             .unwrap();
-        let ds = file
-            .new_dataset::<i32>()
-            .shape([4usize])
-            .create("x")
-            .unwrap();
+        let ds = file.new_dataset::<i32>().shape([4u64]).create("x").unwrap();
         ds.write_raw(&[0i32, 1, 2, 3]).unwrap();
         ds.new_attr::<i32>()
-            .shape([big.len()])
+            .shape([big.len() as u64])
             .create("big")
             .unwrap()
             .write_array(&big)
@@ -1244,12 +1236,12 @@ fn a_crate_written_earliest_file_with_shared_messages_reopens() {
         for (parent, name) in [(&file.root_group(), "outer"), (&group, "inner")] {
             let ds = parent
                 .new_dataset::<i32>()
-                .shape([4usize])
+                .shape([4u64])
                 .create(name)
                 .unwrap();
             ds.write_raw(&[7i32; 4]).unwrap();
             ds.new_attr::<f64>()
-                .shape([2usize])
+                .shape([2u64])
                 .create("cal")
                 .unwrap()
                 .write_array(&[1.5f64, 2.5])
@@ -1269,7 +1261,7 @@ fn a_crate_written_earliest_file_with_shared_messages_reopens() {
     for round in 0..2i32 {
         let file = H5File::open_rw(&path).unwrap();
         file.new_dataset::<i32>()
-            .shape([4usize])
+            .shape([4u64])
             .create(&format!("added{round}"))
             .unwrap()
             .write_raw(&[9i32; 4])
@@ -1528,7 +1520,7 @@ fn an_intact_group_fixture_still_opens_for_appending() {
     {
         let file = H5File::open_rw(&path).unwrap();
         file.new_dataset::<i32>()
-            .shape([2usize])
+            .shape([2u64])
             .create("appended")
             .unwrap()
             .write_raw(&[9i32, 10])

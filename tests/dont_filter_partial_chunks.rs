@@ -20,7 +20,7 @@ const PYTHONS: [&str; 2] = [
 
 /// The fixture's `arange(70)` as 10x7, seen through extent `dims`: 0, the
 /// fill value, past the rows and columns it was written with.
-fn grid(dims: [usize; 2]) -> Vec<i32> {
+fn grid(dims: [u64; 2]) -> Vec<i32> {
     (0..dims[0])
         .flat_map(|r| {
             (0..dims[1]).map(move |c| {
@@ -96,7 +96,7 @@ with h5py.File(path, "r") as f:
             assert (raw == tile.tobytes()) == edge, (name, c, edge)
 "#;
 
-fn libhdf5_reads(path: &std::path::Path, expect: &[(&str, Vec<usize>, String)]) {
+fn libhdf5_reads(path: &std::path::Path, expect: &[(&str, Vec<u64>, String)]) {
     let json = expect
         .iter()
         .map(|(name, dims, data)| format!("\"{name}\": [{dims:?}, {data}]"))
@@ -124,7 +124,7 @@ fn libhdf5_reads(path: &std::path::Path, expect: &[(&str, Vec<usize>, String)]) 
     }
 }
 
-fn ints(dims: [usize; 2], data: &[i32]) -> (Vec<usize>, String) {
+fn ints(dims: [u64; 2], data: &[i32]) -> (Vec<u64>, String) {
     (dims.to_vec(), format!("{data:?}"))
 }
 

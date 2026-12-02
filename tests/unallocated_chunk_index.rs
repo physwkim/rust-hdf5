@@ -212,7 +212,7 @@ fn a_new_chunked_dataset_has_no_index_until_written() {
     std::fs::create_dir_all(&dir).unwrap();
     let p = dir.join("new.h5");
     let f = H5File::create(&p).unwrap();
-    let b = || f.new_dataset::<i32>().shape([2usize, 3]).chunk(&[1, 1]);
+    let b = || f.new_dataset::<i32>().shape([2u64, 3]).chunk(&[1, 1]);
     b().create("fa").unwrap();
     b().max_shape(&[None, Some(3)]).create("ea").unwrap();
     b().max_shape(&[None, None]).create("bt2").unwrap();
@@ -222,7 +222,7 @@ fn a_new_chunked_dataset_has_no_index_until_written() {
         .create("ea_gz")
         .unwrap();
     f.new_dataset::<i32>()
-        .shape([1usize << 32, 1 << 32, 0])
+        .shape([1u64 << 32, 1 << 32, 0])
         .chunk(&[1, 1, 1])
         .create("fa_zero")
         .unwrap();

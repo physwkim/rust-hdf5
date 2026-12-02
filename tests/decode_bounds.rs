@@ -217,8 +217,8 @@ fn read_modify_write_of_a_bomb_chunk_is_refused() {
     let dataset = |name| {
         let ds = file
             .new_dataset::<u8>()
-            .shape([2 * IMAGE])
-            .chunk(&[IMAGE])
+            .shape([(2 * IMAGE) as u64])
+            .chunk(&[IMAGE as u64])
             .max_shape(&[None])
             .deflate(6)
             .create(name)
@@ -229,7 +229,8 @@ fn read_modify_write_of_a_bomb_chunk_is_refused() {
     let (written, write_peak) = peak_during(&serial, || {
         dataset("w").write_slice(&[0], &[16], &[1u8; 16])
     });
-    let (shrunk, shrink_peak) = peak_during(&serial, || dataset("s").set_extent(&[IMAGE / 2]));
+    let (shrunk, shrink_peak) =
+        peak_during(&serial, || dataset("s").set_extent(&[(IMAGE / 2) as u64]));
     drop(file);
     std::fs::remove_file(&path).ok();
     assert!(

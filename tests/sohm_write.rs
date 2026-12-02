@@ -80,13 +80,13 @@ fn write_sohm_file(path: &PathBuf, types: u16, min_mesg_size: u32, list_max: u16
     for i in 0..4i32 {
         let ds = file
             .new_dataset::<i32>()
-            .shape([8usize])
+            .shape([8u64])
             .create(&format!("shared{i}"))
             .unwrap();
         ds.write_raw(&(0..8i32).map(|j| i * 10 + j).collect::<Vec<_>>())
             .unwrap();
         ds.new_attr::<f64>()
-            .shape([3usize])
+            .shape([3u64])
             .create("cal")
             .unwrap()
             .write_array(&[0.5f64, 1.5, 2.5])
@@ -96,7 +96,7 @@ fn write_sohm_file(path: &PathBuf, types: u16, min_mesg_size: u32, list_max: u16
         .unwrap();
     file.new_dataset::<i32>()
         .committed_type("named_i32")
-        .shape([8usize])
+        .shape([8u64])
         .create("uses_named")
         .unwrap()
         .write_raw(&(100..108i32).collect::<Vec<_>>())
@@ -395,7 +395,7 @@ fn a_body_only_one_object_uses_stays_in_its_header() {
             .create(&path)
             .unwrap();
         file.new_dataset::<i32>()
-            .shape([8usize])
+            .shape([8u64])
             .create("only")
             .unwrap()
             .write_raw(&(0..8i32).collect::<Vec<_>>())
@@ -523,20 +523,16 @@ fn a_body_an_attribute_sent_to_the_heap_is_a_pointer_in_a_later_header() {
             .shared_messages(&[(type_flag(MSG_DATASPACE).unwrap(), 0)], 50, 40)
             .create(&path)
             .unwrap();
-        let x = file
-            .new_dataset::<i32>()
-            .shape([4usize])
-            .create("x")
-            .unwrap();
+        let x = file.new_dataset::<i32>().shape([4u64]).create("x").unwrap();
         x.write_raw(&[0i32, 1, 2, 3]).unwrap();
         x.new_attr::<i32>()
-            .shape([3usize])
+            .shape([3u64])
             .create("s")
             .unwrap()
             .write_array(&[0i32, 1, 2])
             .unwrap();
         file.new_dataset::<i32>()
-            .shape([3usize])
+            .shape([3u64])
             .create("y")
             .unwrap()
             .write_raw(&[0i32, 1, 2])
@@ -869,13 +865,13 @@ fn write_dense_attr_file(path: &PathBuf, types: u16) {
     for name in ["x", "y"] {
         let ds = file
             .new_dataset::<i32>()
-            .shape([4usize])
+            .shape([4u64])
             .create(name)
             .unwrap();
         ds.write_raw(&[0i32, 1, 2, 3]).unwrap();
         for i in 0..10i32 {
             ds.new_attr::<i32>()
-                .shape([3usize])
+                .shape([3u64])
                 .create(&format!("a{i}"))
                 .unwrap()
                 .write_array(&[i, 1, 2])
@@ -959,7 +955,7 @@ fn an_oversized_attribute_spills_by_the_message_its_header_would_hold() {
         let file = oversized_attr_file(&path, types);
         let ds = file.dataset("x").unwrap();
         ds.new_attr::<i32>()
-            .shape([big.len()])
+            .shape([big.len() as u64])
             .create("big")
             .unwrap()
             .write_array(&big)
@@ -1020,7 +1016,7 @@ fn oversized_attr_file(path: &PathBuf, types: u16) -> H5File {
         .create(path)
         .unwrap();
     file.new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .create("x")
         .unwrap()
         .write_raw(&[0i32, 1, 2, 3])
@@ -1096,7 +1092,7 @@ fn a_datatype_no_predefined_type_matches_is_still_shared() {
     for i in 0..3 {
         file.new_dataset::<u8>()
             .datatype(DatatypeMessage::fixed_string(8))
-            .shape([2usize])
+            .shape([2u64])
             .create(&format!("s{i}"))
             .unwrap();
     }
@@ -1313,7 +1309,7 @@ fn a_file_created_without_indexes_has_no_shared_message_table() {
     let path = unique_tmp("plain");
     let file = H5File::create(&path).unwrap();
     file.new_dataset::<i32>()
-        .shape([8usize])
+        .shape([8u64])
         .create("data")
         .unwrap()
         .write_raw(&(0..8i32).collect::<Vec<_>>())
@@ -1347,7 +1343,7 @@ fn two_indexes_split_the_message_classes_between_them() {
     for i in 0..3i32 {
         let ds = file
             .new_dataset::<i32>()
-            .shape([8usize])
+            .shape([8u64])
             .create(&format!("d{i}"))
             .unwrap();
         ds.write_raw(&(0..8i32).collect::<Vec<_>>()).unwrap();

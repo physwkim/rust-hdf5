@@ -21,14 +21,14 @@ fn tmp_path(tag: &str) -> PathBuf {
 fn linked_file(path: &std::path::Path) -> H5File {
     let f = H5File::create(path).unwrap();
     f.new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .create("data")
         .unwrap()
         .write_raw(&[1, 2, 3, 4])
         .unwrap();
     let g = f.create_group("g").unwrap();
     g.new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .create("d")
         .unwrap()
         .write_raw(&[5, 6, 7, 8])
@@ -67,7 +67,7 @@ fn a_write_session_opens_objects_through_its_soft_links() {
 
     f.dataset("soft").unwrap().write_raw(&[9, 9, 9, 9]).unwrap();
     f.new_dataset::<i32>()
-        .shape([2usize])
+        .shape([2u64])
         .create("gs/new")
         .unwrap()
         .write_raw(&[3, 4])
@@ -93,7 +93,7 @@ fn a_reopened_file_opens_objects_through_the_soft_links_it_carried() {
     let f = H5File::open_rw(&path).unwrap();
     assert_reads_through_soft_links(&f);
     f.new_dataset::<i32>()
-        .shape([2usize])
+        .shape([2u64])
         .create("gs/new")
         .unwrap();
     f.close().unwrap();
@@ -109,7 +109,7 @@ fn a_create_at_a_link_s_name_is_refused_not_redirected() {
     for name in ["dangling", "gs", "soft"] {
         let err = f
             .new_dataset::<i32>()
-            .shape([2usize])
+            .shape([2u64])
             .create(name)
             .err()
             .unwrap_or_else(|| panic!("creating '{name}' should be refused"));
@@ -138,7 +138,7 @@ fn a_path_through_an_external_link_is_followed_whoever_made_the_link() {
     let f = linked_file(&path);
     f.create_external_link("ext", "other.h5", "/x").unwrap();
     f.new_dataset::<i32>()
-        .shape([2usize])
+        .shape([2u64])
         .create("ext/y")
         .unwrap()
         .write_raw(&[1i32, 2])
@@ -159,7 +159,7 @@ fn a_path_through_an_external_link_is_followed_whoever_made_the_link() {
         [1, 2]
     );
     f.new_dataset::<i32>()
-        .shape([2usize])
+        .shape([2u64])
         .create("ext/z")
         .unwrap();
     f.close().unwrap();
@@ -177,7 +177,7 @@ const SOURCES: [(&str, &str); 4] = [
 fn link_sources(path: &std::path::Path) -> H5File {
     let f = H5File::create(path).unwrap();
     f.new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .create("data")
         .unwrap()
         .write_raw(&[1, 2, 3, 4])
@@ -185,7 +185,7 @@ fn link_sources(path: &std::path::Path) -> H5File {
     f.create_group("g")
         .unwrap()
         .new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .create("d")
         .unwrap()
         .write_raw(&[1, 2, 3, 4])
@@ -199,7 +199,7 @@ fn link_sources(path: &std::path::Path) -> H5File {
 
 fn add_virtual(f: &H5File, source: &str) {
     f.new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .fill_value(-1i32)
         .virtual_mapping(Selection::All, ".", source, Selection::All)
         .create("v")
@@ -255,7 +255,7 @@ fn a_write_session_reads_printf_sources_built_through_a_soft_link() {
     let g = f.create_group("g").unwrap();
     for b in 0..4 {
         g.new_dataset::<i32>()
-            .shape([2usize])
+            .shape([2u64])
             .create(&format!("block{b}"))
             .unwrap()
             .write_raw(&[10 * b, 10 * b + 1])
@@ -272,7 +272,7 @@ fn a_write_session_reads_printf_sources_built_through_a_soft_link() {
         }),
     };
     f.new_dataset::<i32>()
-        .shape([1usize, 2])
+        .shape([1u64, 2])
         .max_shape(&[None, Some(2)])
         .fill_value(-1i32)
         .virtual_mapping(rows, ".", "gs/block%b", Selection::All)
@@ -283,7 +283,7 @@ fn a_write_session_reads_printf_sources_built_through_a_soft_link() {
     assert_eq!(p.shape(), [4, 2]);
 
     f.new_dataset::<i32>()
-        .shape([2usize])
+        .shape([2u64])
         .create("gs/block4")
         .unwrap()
         .write_raw(&[40, 41])

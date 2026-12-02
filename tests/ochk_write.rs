@@ -56,7 +56,7 @@ fn note(i: u8) -> (DatatypeMessage, Vec<u8>) {
 fn write_notes(path: &PathBuf, count: u8) {
     let file = H5File::create(path).unwrap();
     file.new_dataset::<i32>()
-        .shape([8usize])
+        .shape([8u64])
         .create("data")
         .unwrap()
         .write_raw(&(0..8i32).collect::<Vec<_>>())
@@ -206,12 +206,12 @@ fn a_fresh_header_takes_the_narrowest_size_field() {
         let file = H5File::create(&path).unwrap();
         let data = file
             .new_dataset::<i32>()
-            .shape([8usize])
+            .shape([8u64])
             .create("data")
             .unwrap();
         data.write_raw(&(0..8i32).collect::<Vec<_>>()).unwrap();
         data.new_attr::<u8>()
-            .shape([300usize])
+            .shape([300u64])
             .create("wide")
             .unwrap()
             .write_array(&[7u8; 300])

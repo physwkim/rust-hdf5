@@ -286,7 +286,7 @@ fn a_virtual_source_takes_the_virtual_file_s_lock() {
         .create(&src)
         .unwrap()
         .new_dataset::<i32>()
-        .shape([2usize, 4])
+        .shape([2u64, 4])
         .create("data")
         .unwrap()
         .write_raw(&(0..8i32).collect::<Vec<_>>())
@@ -294,7 +294,7 @@ fn a_virtual_source_takes_the_virtual_file_s_lock() {
     {
         let file = enabled().create(&vds).unwrap();
         file.new_dataset::<i32>()
-            .shape([2usize, 4])
+            .shape([2u64, 4])
             .fill_value(-9i32)
             .virtual_mapping(
                 Selection::All,
@@ -364,7 +364,7 @@ fn a_virtual_source_is_unlocked_by_the_last_dataset_handle() {
         .create(&src)
         .unwrap()
         .new_dataset::<i32>()
-        .shape([2usize, 4])
+        .shape([2u64, 4])
         .create("data")
         .unwrap()
         .write_raw(&(0..8i32).collect::<Vec<_>>())
@@ -372,7 +372,7 @@ fn a_virtual_source_is_unlocked_by_the_last_dataset_handle() {
     {
         let file = enabled().create(&vds).unwrap();
         file.new_dataset::<i32>()
-            .shape([2usize, 4])
+            .shape([2u64, 4])
             .fill_value(-9i32)
             .virtual_mapping(
                 Selection::All,
@@ -427,7 +427,7 @@ fn a_virtual_source_read_in_a_write_session_is_held_by_its_handles() {
         .create(&src)
         .unwrap()
         .new_dataset::<i32>()
-        .shape([2usize, 4])
+        .shape([2u64, 4])
         .create("data")
         .unwrap()
         .write_raw(&(0..8i32).collect::<Vec<_>>())
@@ -437,7 +437,7 @@ fn a_virtual_source_read_in_a_write_session_is_held_by_its_handles() {
     let file = enabled().create(&vds).unwrap();
     let ds = file
         .new_dataset::<i32>()
-        .shape([2usize, 4])
+        .shape([2u64, 4])
         .fill_value(-9i32)
         .virtual_mapping(
             Selection::All,
@@ -486,7 +486,7 @@ fn each_virtual_dataset_releases_only_its_own_source() {
             .create(p)
             .unwrap()
             .new_dataset::<i32>()
-            .shape([4usize])
+            .shape([4u64])
             .create("data")
             .unwrap()
             .write_raw(&[1i32, 2, 3, 4])
@@ -496,7 +496,7 @@ fn each_virtual_dataset_releases_only_its_own_source() {
         let file = enabled().create(&vds).unwrap();
         for (name, src) in [("va", &a), ("vb", &b)] {
             file.new_dataset::<i32>()
-                .shape([4usize])
+                .shape([4u64])
                 .fill_value(-1i32)
                 .virtual_mapping(
                     Selection::All,
@@ -550,7 +550,7 @@ fn a_shared_virtual_source_waits_for_the_last_of_its_readers() {
         .create(&src)
         .unwrap()
         .new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .create("data")
         .unwrap()
         .write_raw(&[5i32, 6, 7, 8])
@@ -559,7 +559,7 @@ fn a_shared_virtual_source_waits_for_the_last_of_its_readers() {
         let file = enabled().create(&vds).unwrap();
         for name in ["va", "vb"] {
             file.new_dataset::<i32>()
-                .shape([4usize])
+                .shape([4u64])
                 .fill_value(-1i32)
                 .virtual_mapping(
                     Selection::All,
@@ -599,7 +599,7 @@ fn four_element_source(label: &str) -> PathBuf {
         .create(&src)
         .unwrap()
         .new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .create("data")
         .unwrap()
         .write_raw(&[1i32, 2, 3, 4])
@@ -609,7 +609,7 @@ fn four_element_source(label: &str) -> PathBuf {
 
 fn add_virtual_of(file: &H5File, src: &std::path::Path) {
     file.new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .fill_value(-1i32)
         .virtual_mapping(
             rust_hdf5::Selection::All,
@@ -661,7 +661,7 @@ fn a_virtual_source_is_released_while_another_thread_reads_the_file() {
     add_virtual_of(&file, &src);
     let busy = file
         .new_dataset::<i32>()
-        .shape([1usize << 20])
+        .shape([1u64 << 20])
         .chunk(&[1 << 10])
         .deflate(9)
         .create("busy")
@@ -744,7 +744,7 @@ fn a_file_reached_under_several_names_is_opened_once() {
             file.create_external_link(&format!("e{i}"), name, "/data")
                 .unwrap();
             file.new_dataset::<i32>()
-                .shape([4usize])
+                .shape([4u64])
                 .fill_value(-1i32)
                 .virtual_mapping(
                     Selection::All,

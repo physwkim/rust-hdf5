@@ -28,7 +28,7 @@ impl Case {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<i32>()
-                .shape([100usize])
+                .shape([100u64])
                 .external(&files)
                 .create("dset")
                 .unwrap()
@@ -171,7 +171,7 @@ fn a_list_whose_reservations_overflow_is_refused_at_create() {
     for (label, max) in [("fixed", Some(4)), ("unlimited", None)] {
         let err = file
             .new_dataset::<i32>()
-            .shape([4usize])
+            .shape([4u64])
             .max_shape(&[max])
             .external(&[("a.raw", 0, 1 << 63), ("b.raw", 0, 1 << 63)])
             .create(label)
@@ -200,7 +200,7 @@ fn each_slot_is_checked_as_h5pset_external_adds_it() {
     let file = H5File::create(&path).unwrap();
     let create = |label: &str, n: usize, slots: &[(&str, u64, u64)]| {
         file.new_dataset::<u8>()
-            .shape([n])
+            .shape([n as u64])
             .external(slots)
             .create(label)
             .map(drop)
@@ -246,7 +246,7 @@ fn each_slot_is_checked_as_h5pset_external_adds_it() {
     }
     let data: Vec<u8> = (0..100).collect();
     file.new_dataset::<u8>()
-        .shape([100usize])
+        .shape([100u64])
         .external(&[(a, 100, UNLIMITED)])
         .create("unlimited_at_offset")
         .unwrap()
@@ -278,7 +278,7 @@ fn an_external_address_past_off_t_is_refused_as_h5d_efl_read_refuses_it() {
     {
         let file = H5File::create(&path).unwrap();
         file.new_dataset::<u8>()
-            .shape([40usize])
+            .shape([40u64])
             .external(&[(raw.to_str().unwrap(), offset, 40)])
             .create("e")
             .unwrap();

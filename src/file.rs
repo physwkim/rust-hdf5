@@ -658,7 +658,7 @@ impl H5File {
         name: &str,
         values: &[T],
     ) -> Result<()> {
-        self.set_attr_array_numeric_nd(name, values, &[values.len()])
+        self.set_attr_array_numeric_nd(name, values, &[values.len() as u64])
     }
 
     /// Add a numeric (or bool) **N-dimensional array** attribute to the file
@@ -673,7 +673,7 @@ impl H5File {
         &self,
         name: &str,
         values: &[T],
-        shape: &[usize],
+        shape: &[u64],
     ) -> Result<()> {
         use crate::format::messages::attribute::AttributeMessage;
         let n = crate::dataset::element_count(shape, "shape")?;
@@ -687,7 +687,7 @@ impl H5File {
         // Safety: `T: H5Type` is a `Copy` POD numeric whose byte width is `es`.
         let raw =
             unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, values.len() * es) };
-        let dims: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
+        let dims: Vec<u64> = shape.to_vec();
         let attr = AttributeMessage::array_numeric(name, T::hdf5_type(), &dims, raw.to_vec());
         let mut inner = borrow_inner_mut(&self.inner);
         match &mut *inner {
@@ -704,7 +704,7 @@ impl H5File {
     /// of [`set_attr_string`](Self::set_attr_string). For a multi-dimensional
     /// shape use [`set_attr_string_array_nd`](Self::set_attr_string_array_nd).
     pub fn set_attr_string_array(&self, name: &str, values: &[&str]) -> Result<()> {
-        self.set_attr_string_array_nd(name, values, &[values.len()])
+        self.set_attr_string_array_nd(name, values, &[values.len() as u64])
     }
 
     /// Add a variable-length UTF-8 string **N-dimensional array** attribute to
@@ -720,7 +720,7 @@ impl H5File {
         &self,
         name: &str,
         values: &[&str],
-        shape: &[usize],
+        shape: &[u64],
     ) -> Result<()> {
         let n = crate::dataset::element_count(shape, "shape")?;
         if values.len() != n {
@@ -729,7 +729,7 @@ impl H5File {
                 values.len()
             )));
         }
-        let dims: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
+        let dims: Vec<u64> = shape.to_vec();
         let mut inner = borrow_inner_mut(&self.inner);
         match &mut *inner {
             H5FileInner::Writer(writer) => {
@@ -971,7 +971,7 @@ impl H5File {
     ///
     /// [`write_vlen_strings_ascii`]: Self::write_vlen_strings_ascii
     pub fn write_vlen_strings(&self, name: &str, strings: &[&str]) -> Result<H5Dataset> {
-        self.write_vlen_strings_charset(name, strings, &[strings.len()], 1)
+        self.write_vlen_strings_charset(name, strings, &[strings.len() as u64], 1)
     }
 
     /// Create a variable-length UTF-8 string dataset of any shape.
@@ -984,7 +984,7 @@ impl H5File {
         &self,
         name: &str,
         strings: &[&str],
-        shape: &[usize],
+        shape: &[u64],
     ) -> Result<H5Dataset> {
         self.write_vlen_strings_charset(name, strings, shape, 1)
     }
@@ -1001,7 +1001,7 @@ impl H5File {
     /// [`DatatypeMessage::vlen_string_ascii`]: crate::DatatypeMessage::vlen_string_ascii
     /// [`DatatypeMessage::vlen_string_utf8`]: crate::DatatypeMessage::vlen_string_utf8
     pub fn write_vlen_strings_ascii(&self, name: &str, strings: &[&str]) -> Result<H5Dataset> {
-        self.write_vlen_strings_charset(name, strings, &[strings.len()], 0)
+        self.write_vlen_strings_charset(name, strings, &[strings.len() as u64], 0)
     }
 
     /// The single owner of one-call vlen-string dataset creation: the public
@@ -1010,10 +1010,10 @@ impl H5File {
         &self,
         name: &str,
         strings: &[&str],
-        shape: &[usize],
+        shape: &[u64],
         charset: u8,
     ) -> Result<H5Dataset> {
-        let dims: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
+        let dims: Vec<u64> = shape.to_vec();
         let (cell, path) = route_parent(&self.inner, name)?;
         let name = path.as_str();
         let inner = borrow_inner(&cell);
@@ -1087,7 +1087,7 @@ impl H5File {
         &self,
         name: &str,
         strings: &[&str],
-        chunk_size: usize,
+        chunk_size: u64,
         pipeline: FilterPipeline,
     ) -> Result<H5Dataset> {
         let (cell, path) = route_parent(&self.inner, name)?;
@@ -1114,7 +1114,7 @@ impl H5File {
     pub fn create_appendable_vlen_dataset(
         &self,
         name: &str,
-        chunk_size: usize,
+        chunk_size: u64,
         pipeline: Option<FilterPipeline>,
     ) -> Result<H5Dataset> {
         let (cell, path) = route_parent(&self.inner, name)?;
@@ -2058,7 +2058,7 @@ mod tests {
             let file = H5File::create(&path).unwrap();
             let ds = file
                 .new_dataset::<i32>()
-                .shape([0usize, 3])
+                .shape([0u64, 3])
                 .chunk(&[1, 3])
                 .max_shape(&[None, Some(3)])
                 .create("data")
@@ -2067,7 +2067,7 @@ mod tests {
             for frame in 0..10u64 {
                 let vals: Vec<i32> = (0..3).map(|i| (frame * 3 + i) as i32).collect();
                 let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-                ds.write_chunk(frame as usize, &raw).unwrap();
+                ds.write_chunk(frame, &raw).unwrap();
             }
             ds.extend(&[10, 3]).unwrap();
             file.close_no_sync().unwrap();
@@ -2177,7 +2177,7 @@ mod integration_tests {
 
         let ds = file
             .new_dataset::<u8>()
-            .shape([4usize, 4])
+            .shape([4u64, 4])
             .create("data_u8")
             .unwrap();
         let data: Vec<u8> = (0..16).collect();
@@ -2185,7 +2185,7 @@ mod integration_tests {
 
         let ds2 = file
             .new_dataset::<f64>()
-            .shape([3usize, 2])
+            .shape([3u64, 2])
             .create("data_f64")
             .unwrap();
         let fdata: Vec<f64> = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
@@ -2193,7 +2193,7 @@ mod integration_tests {
 
         let ds3 = file
             .new_dataset::<i32>()
-            .shape([5usize])
+            .shape([5u64])
             .create("values")
             .unwrap();
         let idata: Vec<i32> = vec![-10, -5, 0, 5, 10];
@@ -2213,7 +2213,7 @@ mod integration_tests {
         // Create a chunked dataset with unlimited first dimension
         let ds = file
             .new_dataset::<f64>()
-            .shape([0usize, 4])
+            .shape([0u64, 4])
             .chunk(&[1, 4])
             .max_shape(&[None, Some(4)])
             .create("streaming_data")
@@ -2223,7 +2223,7 @@ mod integration_tests {
         for frame in 0..5u64 {
             let values: Vec<f64> = (0..4).map(|i| (frame * 4 + i) as f64).collect();
             let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-            ds.write_chunk(frame as usize, &raw).unwrap();
+            ds.write_chunk(frame, &raw).unwrap();
         }
 
         // Extend dimensions to reflect the 5 written frames
@@ -2242,7 +2242,7 @@ mod integration_tests {
 
         let ds = file
             .new_dataset::<i32>()
-            .shape([0usize, 3])
+            .shape([0u64, 3])
             .chunk(&[1, 3])
             .max_shape(&[None, Some(3)])
             .create("data")
@@ -2252,7 +2252,7 @@ mod integration_tests {
         for frame in 0..10u64 {
             let vals: Vec<i32> = (0..3).map(|i| (frame * 3 + i) as i32).collect();
             let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-            ds.write_chunk(frame as usize, &raw).unwrap();
+            ds.write_chunk(frame, &raw).unwrap();
         }
         ds.extend(&[10, 3]).unwrap();
         file.close().unwrap();
@@ -2269,7 +2269,7 @@ mod integration_tests {
 
         let ds = file
             .new_dataset::<f32>()
-            .shape([10usize])
+            .shape([10u64])
             .create("temperature")
             .unwrap();
         let data: Vec<f32> = (0..10).map(|i| i as f32 * 1.5).collect();
@@ -2381,7 +2381,7 @@ mod integration_tests {
             let file = H5File::create(&path).unwrap();
             let ds = file
                 .new_dataset::<i32>()
-                .shape([0usize, 3])
+                .shape([0u64, 3])
                 .chunk(&[1, 3])
                 .max_shape(&[None, Some(3)])
                 .create("table")
@@ -2390,7 +2390,7 @@ mod integration_tests {
             for frame in 0..8u64 {
                 let vals: Vec<i32> = (0..3).map(|i| (frame * 3 + i) as i32).collect();
                 let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-                ds.write_chunk(frame as usize, &raw).unwrap();
+                ds.write_chunk(frame, &raw).unwrap();
             }
             ds.extend(&[8, 3]).unwrap();
             file.close().unwrap();
@@ -2421,7 +2421,7 @@ mod integration_tests {
             let file = H5File::create(&path).unwrap();
             let ds = file
                 .new_dataset::<f64>()
-                .shape([0usize, 4])
+                .shape([0u64, 4])
                 .chunk(&[1, 4])
                 .max_shape(&[None, Some(4)])
                 .deflate(6)
@@ -2431,7 +2431,7 @@ mod integration_tests {
             for frame in 0..10u64 {
                 let vals: Vec<f64> = (0..4).map(|i| (frame * 4 + i) as f64).collect();
                 let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-                ds.write_chunk(frame as usize, &raw).unwrap();
+                ds.write_chunk(frame, &raw).unwrap();
             }
             ds.extend(&[10, 4]).unwrap();
             file.close().unwrap();
@@ -2467,7 +2467,7 @@ mod integration_tests {
             let file = H5File::create(&path).unwrap();
             let ds = file
                 .new_dataset::<i32>()
-                .shape([0usize, 3])
+                .shape([0u64, 3])
                 .chunk(&[1, 3])
                 .max_shape(&[None, Some(3)])
                 .deflate(6)
@@ -2477,7 +2477,7 @@ mod integration_tests {
             for frame in 0..100u64 {
                 let vals: Vec<i32> = (0..3).map(|i| (frame * 3 + i) as i32).collect();
                 let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-                ds.write_chunk(frame as usize, &raw).unwrap();
+                ds.write_chunk(frame, &raw).unwrap();
             }
             ds.extend(&[100, 3]).unwrap();
             file.close().unwrap();
@@ -2505,7 +2505,7 @@ mod integration_tests {
             let file = H5File::create(&path).unwrap();
             let ds = file
                 .new_dataset::<i32>()
-                .shape([3usize])
+                .shape([3u64])
                 .create("first")
                 .unwrap();
             ds.write_raw(&[1i32, 2, 3]).unwrap();
@@ -2517,7 +2517,7 @@ mod integration_tests {
             let file = H5File::open_rw(&path).unwrap();
             let ds = file
                 .new_dataset::<f64>()
-                .shape([2usize])
+                .shape([2u64])
                 .create("second")
                 .unwrap();
             ds.write_raw(&[4.0f64, 5.0]).unwrap();
@@ -2549,7 +2549,7 @@ mod integration_tests {
             let file = H5File::create(&path).unwrap();
             let ds = file
                 .new_dataset::<i32>()
-                .shape([3usize])
+                .shape([3u64])
                 .create("data")
                 .unwrap();
             ds.write_raw(&[10i32, 20, 30]).unwrap();
@@ -2872,7 +2872,7 @@ mod integration_tests {
         }
         let file = H5File::open(&path).unwrap();
         let title = file.dataset("title").unwrap();
-        assert_eq!(title.shape(), Vec::<usize>::new());
+        assert_eq!(title.shape(), Vec::<u64>::new());
         assert_eq!(title.read_vlen_strings().unwrap(), vec!["T"]);
         let grid = file.dataset("entry/grid").unwrap();
         assert_eq!(grid.shape(), vec![2, 3]);
@@ -2881,7 +2881,7 @@ mod integration_tests {
             vec!["a", "b", "c", "d", "e", "f"]
         );
         let inner = file.dataset("entry/title").unwrap();
-        assert_eq!(inner.shape(), Vec::<usize>::new());
+        assert_eq!(inner.shape(), Vec::<u64>::new());
         assert_eq!(inner.read_vlen_strings().unwrap(), vec!["inner"]);
         assert!(file.dataset("short").is_err());
         assert!(file.dataset("entry/empty_scalar").is_err());
@@ -3209,7 +3209,7 @@ mod integration_tests {
             let file = H5File::create(&path).unwrap();
             let ds = file
                 .new_dataset::<f64>()
-                .shape([0usize, 4])
+                .shape([0u64, 4])
                 .chunk(&[1, 4])
                 .max_shape(&[None, Some(4)])
                 .shuffle_deflate(6)
@@ -3218,7 +3218,7 @@ mod integration_tests {
             for frame in 0..20u64 {
                 let vals: Vec<f64> = (0..4).map(|i| (frame * 4 + i) as f64).collect();
                 let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-                ds.write_chunk(frame as usize, &raw).unwrap();
+                ds.write_chunk(frame, &raw).unwrap();
             }
             ds.extend(&[20, 4]).unwrap();
             file.close().unwrap();
@@ -3245,7 +3245,7 @@ mod integration_tests {
             file.set_attr_numeric("version", &42i32).unwrap();
             let ds = file
                 .new_dataset::<u8>()
-                .shape([1usize])
+                .shape([1u64])
                 .create("dummy")
                 .unwrap();
             ds.write_raw(&[0u8]).unwrap();
@@ -3277,7 +3277,7 @@ mod integration_tests {
         {
             let file = H5File::open(&path).unwrap();
             let ds = file.dataset("pi").unwrap();
-            assert_eq!(ds.shape(), Vec::<usize>::new());
+            assert_eq!(ds.shape(), Vec::<u64>::new());
             assert_eq!(ds.total_elements(), 1);
             let data = ds.read_raw::<f64>().unwrap();
             assert_eq!(data.len(), 1);
@@ -3295,7 +3295,7 @@ mod integration_tests {
             let file = H5File::create(&path).unwrap();
             let ds = file
                 .new_dataset::<i32>()
-                .shape([0usize, 3])
+                .shape([0u64, 3])
                 .chunk(&[1, 3])
                 .max_shape(&[None, Some(3)])
                 .create("stream")
@@ -3303,7 +3303,7 @@ mod integration_tests {
             for i in 0..5u64 {
                 let vals: Vec<i32> = (0..3).map(|j| (i * 3 + j) as i32).collect();
                 let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-                ds.write_chunk(i as usize, &raw).unwrap();
+                ds.write_chunk(i, &raw).unwrap();
             }
             ds.extend(&[5, 3]).unwrap();
             file.close().unwrap();
@@ -3361,14 +3361,14 @@ mod integration_tests {
             // Create datasets in groups
             let ds1 = det
                 .new_dataset::<f32>()
-                .shape([10usize])
+                .shape([10u64])
                 .create("temperature")
                 .unwrap();
             ds1.write_raw(&[1.0f32; 10]).unwrap();
 
             let ds2 = raw
                 .new_dataset::<u16>()
-                .shape([4usize, 4])
+                .shape([4u64, 4])
                 .create("image")
                 .unwrap();
             ds2.write_raw(&[42u16; 16]).unwrap();
@@ -3376,7 +3376,7 @@ mod integration_tests {
             // Root-level dataset
             let ds3 = file
                 .new_dataset::<i32>()
-                .shape([3usize])
+                .shape([3u64])
                 .create("version")
                 .unwrap();
             ds3.write_raw(&[1i32, 0, 0]).unwrap();
@@ -3424,7 +3424,7 @@ mod integration_tests {
 
             let ds = sub
                 .new_dataset::<f64>()
-                .shape([3usize])
+                .shape([3u64])
                 .create("xyz")
                 .unwrap();
             ds.write_raw(&[1.0f64, 2.0, 3.0]).unwrap();
@@ -3491,7 +3491,7 @@ mod h5py_compat_tests {
             // Contiguous
             let ds = file
                 .new_dataset::<f64>()
-                .shape([3usize, 4])
+                .shape([3u64, 4])
                 .create("matrix")
                 .unwrap();
             let data: Vec<f64> = (0..12).map(|i| i as f64).collect();
@@ -3500,7 +3500,7 @@ mod h5py_compat_tests {
             // Chunked + compressed
             let ds2 = file
                 .new_dataset::<i32>()
-                .shape([0usize, 2])
+                .shape([0u64, 2])
                 .chunk(&[1, 2])
                 .max_shape(&[None, Some(2)])
                 .deflate(6)
@@ -3509,7 +3509,7 @@ mod h5py_compat_tests {
             for i in 0..5u64 {
                 let vals: Vec<i32> = vec![i as i32 * 2, i as i32 * 2 + 1];
                 let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-                ds2.write_chunk(i as usize, &raw).unwrap();
+                ds2.write_chunk(i, &raw).unwrap();
             }
             ds2.extend(&[5, 2]).unwrap();
 
@@ -3517,7 +3517,7 @@ mod h5py_compat_tests {
             let grp = file.create_group("meta").unwrap();
             let ds3 = grp
                 .new_dataset::<u8>()
-                .shape([4usize])
+                .shape([4u64])
                 .create("flags")
                 .unwrap();
             ds3.write_raw(&[1u8, 0, 1, 0]).unwrap();

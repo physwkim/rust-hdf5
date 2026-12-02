@@ -6429,7 +6429,7 @@ impl Hdf5Reader {
     /// under `view`, in a read that began at `origin`.
     fn read_dataset_raw_at(&self, origin: &Self, pos: usize, view: &ReadView) -> IoResult<Vec<u8>> {
         let (datatype, total) = self.raw_size_and_datatype(pos, view);
-        read_image_into_new(total as usize, |data| {
+        read_image_into_new(crate::format::bytes::to_usize(total)?, |data| {
             self.read_dataset_raw_into_unconverted(origin, pos, view, data, ReadDst::Fresh)?;
             Self::apply_post_filter_conversion(data, datatype)
         })
@@ -7268,7 +7268,7 @@ impl Hdf5Reader {
             return self.read_slice_into_unconverted(pos, sel, out);
         };
         let (_, stored_len) = self.slice_size_and_datatype(pos, sel)?;
-        let mut stored = alloc_tiled_fill(stored_len as usize, None)?;
+        let mut stored = alloc_tiled_fill(crate::format::bytes::to_usize(stored_len)?, None)?;
         let sel = SliceRead {
             dst: ReadDst::Fresh,
             ..*sel
@@ -7646,7 +7646,7 @@ impl Hdf5Reader {
         // The selection lands in the vector this returns:
         // `read_slice_into_unconverted` defines every byte of the buffer it is
         // handed, so there is nothing to zero first and nothing to copy after.
-        read_image_into_new::<u8, _, _>(out_bytes as usize, |image| {
+        read_image_into_new::<u8, _, _>(crate::format::bytes::to_usize(out_bytes)?, |image| {
             self.read_slice_into_unconverted(pos, &sel, image)?;
             Self::apply_post_filter_conversion(image, datatype)
         })
@@ -8582,7 +8582,7 @@ mod tests {
                 let file = crate::H5File::create(&path).unwrap();
                 let ds = file
                     .new_dataset::<u8>()
-                    .shape([8usize])
+                    .shape([8u64])
                     .chunk(&[4])
                     .create("d")
                     .unwrap();
@@ -8662,7 +8662,10 @@ mod tests {
             let path = temp_path(name);
             let data: Vec<f64> = (0..n).map(|i| (i % 251) as f64).collect();
             let file = crate::H5File::create(&path).unwrap();
-            let mut b = file.new_dataset::<f64>().shape([n]).chunk(&[chunk]);
+            let mut b = file
+                .new_dataset::<f64>()
+                .shape([n as u64])
+                .chunk(&[chunk as u64]);
             if deflate {
                 b = b.deflate(6);
             }
@@ -8680,7 +8683,7 @@ mod tests {
             name: &str,
             rows: usize,
             cols: usize,
-            chunk: [usize; 2],
+            chunk: [u64; 2],
             deflate: bool,
         ) -> std::path::PathBuf {
             let path = temp_path(name);
@@ -8688,7 +8691,7 @@ mod tests {
             let file = crate::H5File::create(&path).unwrap();
             let mut b = file
                 .new_dataset::<f64>()
-                .shape([rows, cols])
+                .shape([rows as u64, cols as u64])
                 .chunk(&chunk[..]);
             if deflate {
                 b = b.deflate(6);
@@ -10172,15 +10175,15 @@ mod h5py_debug_tests {
             let file = crate::H5File::create(&path).unwrap();
             let ds = file
                 .new_dataset::<f64>()
-                .shape([rows as usize, cols as usize])
-                .chunk(&[2, cols as usize])
+                .shape([rows, cols])
+                .chunk(&[2, cols])
                 .create("plain")
                 .unwrap();
             ds.write_raw(&data).unwrap();
             let ds = file
                 .new_dataset::<f64>()
-                .shape([rows as usize, cols as usize])
-                .chunk(&[2, cols as usize])
+                .shape([rows, cols])
+                .chunk(&[2, cols])
                 .deflate(1)
                 .create("zipped")
                 .unwrap();

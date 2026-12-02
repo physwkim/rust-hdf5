@@ -76,7 +76,7 @@ fn an_implicit_chunk_write_lands_in_its_grid_slot_and_nowhere_else() {
         let file = H5File::create(&path).unwrap();
         let ds = file
             .new_dataset::<i32>()
-            .shape([16usize])
+            .shape([16u64])
             .chunk(&[4])
             .fill_value(-9i32)
             .early_allocation()
@@ -142,13 +142,13 @@ fn external_and_virtual_storage_never_carry_a_chunk_grid() {
         let payload = dir.join("payload.raw");
         let ext = file
             .new_dataset::<i32>()
-            .shape([16usize])
+            .shape([16u64])
             .external(&[(payload.to_str().unwrap(), 0, 64)])
             .create("outside")
             .unwrap();
         ext.write_raw(&(0..16i32).collect::<Vec<_>>()).unwrap();
         file.new_dataset::<i32>()
-            .shape([16usize])
+            .shape([16u64])
             .virtual_mapping(Selection::All, "src.h5", "src", Selection::All)
             .create("elsewhere")
             .unwrap();

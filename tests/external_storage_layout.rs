@@ -30,7 +30,7 @@ impl Case {
                 .create(&path)
                 .unwrap();
             file.new_dataset::<u8>()
-                .shape([14usize])
+                .shape([14u64])
                 .external(&[(payload.to_str().unwrap(), 0, 14)])
                 .create("e")
                 .unwrap()

@@ -71,13 +71,14 @@ fn region(
 /// same region of `image`.
 fn every_region_matches(ds: &rust_hdf5::H5Dataset, image: &[i32]) {
     let shape = ds.shape();
-    let (rows, cols) = (shape[0], shape[1]);
+    let (rows, cols) = (shape[0] as usize, shape[1] as usize);
     for r0 in 0..rows {
         for c0 in 0..cols {
             for nr in 1..=rows - r0 {
                 for nc in 1..=cols - c0 {
                     assert_eq!(
-                        ds.read_slice::<i32>(&[r0, c0], &[nr, nc]).unwrap(),
+                        ds.read_slice::<i32>(&[r0 as u64, c0 as u64], &[nr as u64, nc as u64])
+                            .unwrap(),
                         region(image, cols, (r0, c0), (nr, nc)),
                         "region at ({r0}, {c0}) of ({nr}, {nc})"
                     );
@@ -251,7 +252,7 @@ fn every_region_of_a_mixed_virtual_dataset_reads_what_the_whole_holds() {
             .unwrap(),
         picked(&[1, 2, 4, 5], &[0, 1, 2, 4, 5, 6])
     );
-    let all: Vec<Vec<usize>> = (0..48).rev().map(|e| vec![e / 8, e % 8]).collect();
+    let all: Vec<Vec<u64>> = (0..48).rev().map(|e| vec![e / 8, e % 8]).collect();
     let mut backwards = want.clone();
     backwards.reverse();
     assert_eq!(v.read_points::<i32>(&all).unwrap(), backwards);
@@ -274,12 +275,12 @@ fn where_many_mappings_overlap_the_last_listed_holds_the_element() {
         let file = H5File::create(&path).unwrap();
         let mut builder = file
             .new_dataset::<i32>()
-            .shape([(N - 1 + LEN) as usize])
+            .shape([N - 1 + LEN])
             .fill_value(-1);
         for k in 0..N {
             let data: Vec<i32> = (0..LEN).map(|j| value(k, j)).collect();
             file.new_dataset::<i32>()
-                .shape([LEN as usize])
+                .shape([LEN])
                 .create(&format!("s{k}"))
                 .unwrap()
                 .write_raw(&data)
@@ -306,7 +307,8 @@ fn where_many_mappings_overlap_the_last_listed_holds_the_element() {
     for start in 0..want.len() {
         for count in 1..=want.len() - start {
             assert_eq!(
-                v.read_slice::<i32>(&[start], &[count]).unwrap(),
+                v.read_slice::<i32>(&[start as u64], &[count as u64])
+                    .unwrap(),
                 want[start..start + count],
                 "region at {start} of {count}"
             );
@@ -326,7 +328,7 @@ fn regions_of_unlimited_and_printf_mappings_read_what_the_whole_holds() {
     {
         let file = H5File::create(&path).unwrap();
         file.new_dataset::<i32>()
-            .shape([3usize, 2])
+            .shape([3u64, 2])
             .max_shape(&[None, Some(2)])
             .chunk(&[1, 2])
             .create("grow")
@@ -335,21 +337,21 @@ fn regions_of_unlimited_and_printf_mappings_read_what_the_whole_holds() {
             .unwrap();
         for b in 0..4 {
             file.new_dataset::<i32>()
-                .shape([2usize])
+                .shape([2u64])
                 .create(&format!("block{b}"))
                 .unwrap()
                 .write_raw(&seq(2, 100 * b))
                 .unwrap();
         }
         file.new_dataset::<i32>()
-            .shape([1usize, 2])
+            .shape([1u64, 2])
             .max_shape(&[None, Some(2)])
             .fill_value(-7)
             .virtual_mapping(rows.clone(), ".", "grow", rows.clone())
             .create("u")
             .unwrap();
         file.new_dataset::<i32>()
-            .shape([1usize, 2])
+            .shape([1u64, 2])
             .max_shape(&[None, Some(2)])
             .fill_value(-7)
             .virtual_mapping(rows, ".", "block%b", Selection::All)

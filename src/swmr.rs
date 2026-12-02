@@ -1008,7 +1008,7 @@ impl SwmrFileReader {
         check_element_width::<T>(info)?;
         let es = T::element_size();
         let view = found.read_view()?;
-        let total = Hdf5Reader::raw_size_of(info, view.dims(info)) as usize;
+        let total = crate::format::bytes::to_usize(Hdf5Reader::raw_size_of(info, view.dims(info)))?;
         if es == 0 || !total.is_multiple_of(es) {
             return Err(crate::error::Hdf5Error::TypeMismatch(format!(
                 "raw data size {total} is not a multiple of element size {es}"

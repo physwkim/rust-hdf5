@@ -92,7 +92,7 @@ fn a_crate_written_simple_dataspace_names_its_maximum() {
             .create(&path)
             .unwrap();
         file.new_dataset::<i32>()
-            .shape([4usize])
+            .shape([4u64])
             .create("fixed")
             .unwrap()
             .write_raw(&[1i32, 2, 3, 4])
@@ -127,7 +127,7 @@ fn a_stored_dataspace_with_no_maximum_keeps_none_through_a_rewrite() {
             .create(&path)
             .unwrap();
         file.new_dataset::<i32>()
-            .shape([4usize])
+            .shape([4u64])
             .create("fixed")
             .unwrap()
             .write_raw(&[11i32, 22, 33, 44])

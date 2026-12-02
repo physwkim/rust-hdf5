@@ -26,7 +26,7 @@ const BOUNDS: [(LibverBound, &str, bool); 4] = [
 ];
 
 /// Name, shape, max shape, deflate, early allocation.
-type Spec = (&'static str, [usize; 2], [Option<usize>; 2], bool, bool);
+type Spec = (&'static str, [u64; 2], [Option<u64>; 2], bool, bool);
 const DATASETS: [Spec; 8] = [
     ("ea", [10, 7], [None, Some(7)], true, false),
     ("ea_n", [10, 7], [None, Some(7)], false, false),
@@ -55,7 +55,7 @@ impl Drop for Scratch {
     }
 }
 
-fn values(shape: [usize; 2]) -> Vec<i32> {
+fn values(shape: [u64; 2]) -> Vec<i32> {
     (0..(shape[0] * shape[1]) as i32).collect()
 }
 

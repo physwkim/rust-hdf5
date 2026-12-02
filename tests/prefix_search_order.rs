@@ -88,7 +88,7 @@ fn root(label: &str) -> PathBuf {
 fn source(dir: &Path, value: i32) {
     let file = H5File::create(dir.join("src.h5")).unwrap();
     file.new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .create("data")
         .unwrap()
         .write_raw(&[value; 4])
@@ -113,7 +113,7 @@ fn virtual_file(root: &Path) -> PathBuf {
     let path = root.join("home").join("vds.h5");
     let file = H5File::create(&path).unwrap();
     file.new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .fill_value(-1i32)
         .virtual_mapping(Selection::All, "src.h5", "data", Selection::All)
         .create("v")
@@ -512,7 +512,7 @@ fn external_file(root: &Path) -> PathBuf {
     let path = root.join("home").join("ext.h5");
     let file = H5File::create(&path).unwrap();
     file.new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .external(&[("raw.bin", 0, 16)])
         .create("d")
         .unwrap();
@@ -741,7 +741,7 @@ fn a_hard_link_joins_the_open_of_the_dataset_it_names() {
     {
         let file = H5File::create(&ext).unwrap();
         file.new_dataset::<i32>()
-            .shape([4usize])
+            .shape([4u64])
             .external(&[("raw.bin", 0, 16)])
             .create("d")
             .unwrap();
@@ -819,7 +819,7 @@ fn external_file_written(root: &Path, prefix: Option<&str>, value: i32) -> PathB
     let file = H5File::create(&path).unwrap();
     let mut builder = file
         .new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .external(&[("raw.bin", 0, 16)]);
     if let Some(prefix) = prefix {
         builder = builder.efile_prefix(prefix);
@@ -889,7 +889,7 @@ fn a_write_does_not_create_the_directory_an_efile_prefix_names() {
     let file = H5File::create(root.join("home").join("ext.h5")).unwrap();
     let ds = file
         .new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .external(&[("raw.bin", 0, 16)])
         .efile_prefix(dir_str(&root, "absent"))
         .create("d")
@@ -1056,7 +1056,7 @@ fn a_second_write_open_may_not_disagree_about_the_efile_prefix() {
     let other = || DatasetAccess::new().efile_prefix(dir_str(&root, "other"));
     let held = file
         .new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .external(&[("raw.bin", 0, 16)])
         .efile_prefix(dir_str(&root, "far"))
         .create("d")
@@ -1098,11 +1098,7 @@ fn a_second_write_open_of_an_internal_dataset_may_not_disagree_about_the_efile_p
     let root = root("efile_write_join_internal");
     let file = H5File::create(root.join("home").join("plain.h5")).unwrap();
     let far = || DatasetAccess::new().efile_prefix(dir_str(&root, "far"));
-    let held = file
-        .new_dataset::<i32>()
-        .shape([4usize])
-        .create("d")
-        .unwrap();
+    let held = file.new_dataset::<i32>().shape([4u64]).create("d").unwrap();
 
     assert!(
         file.dataset_writer_with("d", far()).is_err(),
@@ -1132,7 +1128,7 @@ fn a_reopened_external_dataset_is_written_under_the_prefix_its_open_names() {
     let path = root.join("home").join("ext.h5");
     let file = H5File::create(&path).unwrap();
     file.new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .external(&[("raw.bin", 0, 16)])
         .create("d")
         .unwrap();
@@ -1186,7 +1182,7 @@ fn a_reopened_virtual_dataset_searches_its_sources_afresh() {
 
     let file = H5File::create(root.join("home").join("session.h5")).unwrap();
     file.new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .fill_value(-1i32)
         .virtual_mapping(Selection::All, "src.h5", "data", Selection::All)
         .create("v")
@@ -1203,13 +1199,13 @@ fn nested_file(root: &Path) -> PathBuf {
     let path = root.join("home").join("top.h5");
     let file = H5File::create(&path).unwrap();
     file.new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .fill_value(-2i32)
         .virtual_mapping(Selection::All, "src.h5", "data", Selection::All)
         .create("m")
         .unwrap();
     file.new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .fill_value(-1i32)
         .virtual_mapping(Selection::All, ".", "m", Selection::All)
         .create("v")
@@ -1293,12 +1289,12 @@ fn a_virtual_source_takes_no_efile_prefix_from_the_dataset_reading_it() {
     let path = root.join("home").join("top.h5");
     let file = H5File::create(&path).unwrap();
     file.new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .external(&[("raw.bin", 0, 16)])
         .create("e")
         .unwrap();
     file.new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .fill_value(-3i32)
         .virtual_mapping(Selection::All, ".", "e", Selection::All)
         .create("ve")

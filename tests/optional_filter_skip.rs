@@ -38,10 +38,10 @@ struct Case {
     name: &'static str,
     kind: ChunkIndex,
     libver: LibverBound,
-    shape: &'static [usize],
-    chunk: &'static [usize],
-    max: &'static [Option<usize>],
-    grid: &'static [&'static [usize]],
+    shape: &'static [u64],
+    chunk: &'static [u64],
+    max: &'static [Option<u64>],
+    grid: &'static [&'static [u64]],
 }
 
 const CASES: [Case; 5] = [
@@ -119,11 +119,16 @@ fn a_failing_optional_filter_is_skipped_on_every_chunk_index() {
         let file = H5File::open(&path).unwrap();
         let ds = file.dataset("d").unwrap();
         assert_eq!(ds.read_raw::<i32>().unwrap(), values, "{}", case.name);
-        let chunk_bytes = 4 * case.chunk.iter().product::<usize>();
+        let chunk_bytes = 4 * case.chunk.iter().product::<u64>();
         for coords in case.grid {
             let (raw, mask) = ds.read_chunk_raw_at(coords).unwrap();
             assert_eq!(mask, 1, "{} chunk {coords:?}", case.name);
-            assert_eq!(raw.len(), chunk_bytes + 4, "{} chunk {coords:?}", case.name);
+            assert_eq!(
+                raw.len() as u64,
+                chunk_bytes + 4,
+                "{} chunk {coords:?}",
+                case.name
+            );
         }
         drop(file);
         std::fs::remove_file(&path).ok();

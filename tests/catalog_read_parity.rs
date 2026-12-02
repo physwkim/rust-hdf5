@@ -531,7 +531,7 @@ fn reopening_for_write_preserves_soft_and_external_links() {
 
         // Something unrelated, so every group header gets rewritten.
         file.new_dataset::<i32>()
-            .shape([4usize])
+            .shape([4u64])
             .create("added")
             .unwrap()
             .write_raw(&[9i32, 9, 9, 9])
@@ -589,7 +589,7 @@ fn reopening_for_write_keeps_a_group_holding_only_a_soft_link() {
     {
         let file = H5File::open_rw(&path).unwrap();
         file.new_dataset::<i32>()
-            .shape([2usize])
+            .shape([2u64])
             .create("added")
             .unwrap()
             .write_raw(&[1i32, 2])
@@ -630,7 +630,7 @@ fn creating_over_a_preserved_link_name_is_refused() {
     let file = H5File::open_rw(&path).unwrap();
     let err = file
         .new_dataset::<i32>()
-        .shape([2usize])
+        .shape([2u64])
         .create("soft")
         .err()
         .expect("creating over an existing link name must be refused");
@@ -925,7 +925,7 @@ fn write_mode_writes_through_an_external_link_into_its_target() {
             .write_raw(&[5i32, 6])
             .unwrap();
         file.new_dataset::<i32>()
-            .shape([2usize])
+            .shape([2u64])
             .create("ext/new")
             .unwrap()
             .write_raw(&[7i32, 8])

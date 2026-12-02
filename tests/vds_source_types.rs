@@ -45,18 +45,19 @@ where
     let ds = file.dataset(name).unwrap();
     assert_eq!(ds.read_raw::<T>().unwrap(), expected, "{name}: read_raw");
     assert_eq!(
-        ds.read_slice::<T>(&[1, 0], &[rows - 1, 5]).unwrap(),
+        ds.read_slice::<T>(&[1, 0], &[(rows - 1) as u64, 5])
+            .unwrap(),
         tail,
         "{name}: read_slice"
     );
     assert_eq!(
-        ds.read_hyperslab::<T>(&[0, 0], &[rows - 1, 1], &[2, 1], &[1, 5])
+        ds.read_hyperslab::<T>(&[0, 0], &[(rows - 1) as u64, 1], &[2, 1], &[1, 5])
             .unwrap(),
         ends,
         "{name}: read_hyperslab"
     );
     assert_eq!(
-        ds.read_points::<T>(&[vec![rows - 1, 4], vec![1, 2]])
+        ds.read_points::<T>(&[vec![(rows - 1) as u64, 4], vec![1, 2]])
             .unwrap(),
         [expected[expected.len() - 1], expected[7]],
         "{name}: read_points"
@@ -65,7 +66,7 @@ where
     ds.read_raw_into(&mut all).unwrap();
     assert_eq!(all, expected, "{name}: read_raw_into");
     let mut part = vec![T::default(); tail.len()];
-    ds.read_slice_into(&mut part, &[1, 0], &[rows - 1, 5])
+    ds.read_slice_into(&mut part, &[1, 0], &[(rows - 1) as u64, 5])
         .unwrap();
     assert_eq!(part, tail, "{name}: read_slice_into");
     assert_eq!(

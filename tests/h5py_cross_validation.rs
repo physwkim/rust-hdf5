@@ -241,7 +241,7 @@ fn f2_runtime_compound_readable_by_h5py() {
         let ds = file
             .new_dataset::<u8>()
             .datatype(ct.to_datatype())
-            .shape([recs.len()])
+            .shape([recs.len() as u64])
             .create("records")
             .unwrap();
         ds.write_raw_bytes(&bytes).unwrap();
@@ -844,12 +844,13 @@ fn bt2_4_depth_two_tree_readable_by_h5py() {
         let file = H5File::create(&path).unwrap();
         let ds = file
             .new_dataset::<i32>()
-            .shape([n, n])
+            .shape([n as u64, n as u64])
             .chunk(&[1, 1])
             .max_shape(&[None, None])
             .create("grid")
             .unwrap();
-        ds.write_slice(&[0, 0], &[n, n], &data).unwrap();
+        ds.write_slice(&[0, 0], &[n as u64, n as u64], &data)
+            .unwrap();
         file.close().unwrap();
     }
     {
@@ -953,9 +954,9 @@ fn fa_paged_reopened_write_readable_by_h5py() {
         let file = H5File::create(&path).unwrap();
         let ds = file
             .new_dataset::<i32>()
-            .shape([n])
+            .shape([n as u64])
             .chunk(&[1])
-            .max_shape(&[Some(n)])
+            .max_shape(&[Some(n as u64)])
             .create("wide")
             .unwrap();
         // Page 0 only; page 1 (elements 1024..1200) stays uninitialized.
@@ -1419,7 +1420,7 @@ fn shrunk_and_regrown_dataset_reads_fill_via_h5py() {
         let file = H5File::create(&path).unwrap();
         let ds = file
             .new_dataset::<i32>()
-            .shape([24usize, 4])
+            .shape([24u64, 4])
             .chunk(&[2, 4])
             .max_shape(&[None, Some(4)])
             .create("data")
@@ -2288,7 +2289,7 @@ fn a_classic_index_appended_into_a_v110_file_reads_back_in_h5py() {
             .create(&path)
             .unwrap();
         file.new_dataset::<i32>()
-            .shape([4usize])
+            .shape([4u64])
             .chunk(&[2])
             .create("first")
             .unwrap()
@@ -2300,7 +2301,7 @@ fn a_classic_index_appended_into_a_v110_file_reads_back_in_h5py() {
         let file = H5File::open_rw(&path).unwrap();
         file.set_libver_bound(LibverBound::Earliest).unwrap();
         file.new_dataset::<i32>()
-            .shape([4usize])
+            .shape([4u64])
             .max_shape(&[None])
             .chunk(&[2])
             .create("appended")
@@ -2613,14 +2614,14 @@ fn a_path_like_dataset_name_lands_in_the_group_it_names() {
 
         // Created from the file with the whole path in the name...
         file.new_dataset::<i32>()
-            .shape([3usize])
+            .shape([3u64])
             .create("outer/late")
             .unwrap()
             .write_raw(&[1, 2, 3])
             .unwrap();
         // ...two levels deep...
         file.new_dataset::<i32>()
-            .shape([3usize])
+            .shape([3u64])
             .create("outer/inner/deep")
             .unwrap()
             .write_raw(&[4, 5, 6])
@@ -2628,7 +2629,7 @@ fn a_path_like_dataset_name_lands_in_the_group_it_names() {
         // ...and from a group handle, with a path in the name again.
         outer
             .new_dataset::<i32>()
-            .shape([3usize])
+            .shape([3u64])
             .create("inner/relative")
             .unwrap()
             .write_raw(&[7, 8, 9])
@@ -2637,11 +2638,7 @@ fn a_path_like_dataset_name_lands_in_the_group_it_names() {
             .unwrap();
 
         // A component that names no group is refused, not invented.
-        let err = match file
-            .new_dataset::<i32>()
-            .shape([1usize])
-            .create("nowhere/x")
-        {
+        let err = match file.new_dataset::<i32>().shape([1u64]).create("nowhere/x") {
             Err(e) => e.to_string(),
             Ok(_) => panic!("a missing intermediate group must not be invented"),
         };
@@ -3437,13 +3434,13 @@ fn an_unreadable_dense_attribute_set_is_reported_on_the_object() {
     let before = std::fs::read(&path).unwrap();
     {
         let file = H5File::open_rw(&path).expect("one unreadable object must not stop the open");
-        let err = match file.new_dataset::<i32>().shape([2usize]).create("g/late") {
+        let err = match file.new_dataset::<i32>().shape([2u64]).create("g/late") {
             Ok(_) => panic!("creating inside a preserved object must be refused"),
             Err(e) => e.to_string(),
         };
         assert!(err.contains("kept exactly as it found it"), "{err}");
         file.new_dataset::<i32>()
-            .shape([2usize])
+            .shape([2u64])
             .create("added")
             .expect("the rest of the file is still appendable")
             .write_raw(&[7i32, 8])
@@ -4112,7 +4109,7 @@ fn object_reference_attributes_written_by_rust_dereference_in_h5py() {
 
     let attr = data
         .new_attr::<u64>()
-        .shape([2usize])
+        .shape([2u64])
         .create("neighbours")
         .unwrap();
     attr.write_object_references(&["/data", "/grp"]).unwrap();
@@ -4527,7 +4524,7 @@ fn scaleoffset_written_by_rust_read_by_h5py() {
         let pipeline = FilterPipeline::scaleoffset(&DatatypeMessage::i32_type(), 16, 0).unwrap();
         let ds = file
             .new_dataset::<i32>()
-            .shape([64usize])
+            .shape([64u64])
             .chunk(&[16])
             .filter_pipeline(pipeline)
             .create("data")
@@ -4598,7 +4595,7 @@ fn null_dataspace_written_by_h5py_read_by_rust() {
     let file = H5File::open(&path).unwrap();
     let ds = file.dataset("data").unwrap();
     assert!(ds.is_null());
-    assert_eq!(ds.shape(), Vec::<usize>::new());
+    assert_eq!(ds.shape(), Vec::<u64>::new());
     assert_eq!(ds.total_elements(), 0);
     assert_eq!(ds.read_raw_bytes().unwrap(), Vec::<u8>::new());
     drop(file);
@@ -4695,7 +4692,7 @@ fn external_file_list_written_by_rust_read_by_h5py() {
         let file = H5File::create(&path).unwrap();
         let ds = file
             .new_dataset::<i32>()
-            .shape([16usize])
+            .shape([16u64])
             .external(&[
                 (raw_a.to_str().unwrap(), 0, 40),
                 (raw_b.to_str().unwrap(), 0, 24),
@@ -4793,7 +4790,7 @@ fn external_file_list_with_an_unlimited_slot_written_by_rust_read_by_h5py() {
         let file = H5File::create(&path).unwrap();
         let ds = file
             .new_dataset::<i32>()
-            .shape([16usize])
+            .shape([16u64])
             .max_shape(&[None])
             .external(&[
                 (raw_a.to_str().unwrap(), 0, 24),
@@ -4849,7 +4846,7 @@ fn external_file_list_survives_a_header_rewrite() {
         let file = H5File::create(&path).unwrap();
         let ds = file
             .new_dataset::<i32>()
-            .shape([16usize])
+            .shape([16u64])
             .external(&[(raw.to_str().unwrap(), 0, 64)])
             .create("data")
             .unwrap();
@@ -4861,7 +4858,7 @@ fn external_file_list_survives_a_header_rewrite() {
         file.dataset_writer("data")
             .unwrap()
             .new_attr::<i32>()
-            .shape([1usize])
+            .shape([1u64])
             .create("units")
             .unwrap()
             .write_array(&[7i32])
@@ -5131,7 +5128,7 @@ fn vds_written_by_rust_read_by_h5py() {
     for (p, base) in [(&src_a, 0i32), (&src_b, 100i32)] {
         let file = H5File::create(p).unwrap();
         file.new_dataset::<i32>()
-            .shape([8usize])
+            .shape([8u64])
             .create("src")
             .unwrap()
             .write_raw(&(base..base + 8).collect::<Vec<_>>())
@@ -5148,7 +5145,7 @@ fn vds_written_by_rust_read_by_h5py() {
     {
         let file = H5File::create(&path).unwrap();
         file.new_dataset::<i32>()
-            .shape([20usize])
+            .shape([20u64])
             .fill_value(-1i32)
             .virtual_mapping(block(0, 7), src_a.to_str().unwrap(), "src", Selection::All)
             .virtual_mapping(block(8, 15), src_b.to_str().unwrap(), "src", Selection::All)
@@ -5247,7 +5244,7 @@ fn vds_unlimited_mapping_written_by_rust_read_by_h5py() {
     {
         let file = H5File::create(&src_path).unwrap();
         file.new_dataset::<i32>()
-            .shape([6usize, 2])
+            .shape([6u64, 2])
             .chunk(&[3, 2])
             .max_shape(&[None, Some(2)])
             .create("src")
@@ -5268,7 +5265,7 @@ fn vds_unlimited_mapping_written_by_rust_read_by_h5py() {
     {
         let file = H5File::create(&path).unwrap();
         file.new_dataset::<i32>()
-            .shape([1usize, 2])
+            .shape([1u64, 2])
             .max_shape(&[None, Some(2)])
             .virtual_mapping(
                 unlim_rows(2),
@@ -5369,7 +5366,7 @@ fn vds_printf_source_name_written_by_rust_read_by_h5py() {
     for b in [0usize, 1, 2] {
         let file = H5File::create(block(b)).unwrap();
         file.new_dataset::<i32>()
-            .shape([4usize])
+            .shape([4u64])
             .create("data")
             .unwrap()
             .write_raw(&(0..4i32).map(|i| i + 10 * b as i32).collect::<Vec<_>>())
@@ -5389,7 +5386,7 @@ fn vds_printf_source_name_written_by_rust_read_by_h5py() {
     {
         let file = H5File::create(&path).unwrap();
         file.new_dataset::<i32>()
-            .shape([1usize, 4])
+            .shape([1u64, 4])
             .max_shape(&[None, Some(4)])
             .virtual_mapping(
                 unlim_rows,
@@ -5440,7 +5437,7 @@ fn a_rust_written_vds_survives_a_reopen() {
     {
         let file = H5File::create(&src).unwrap();
         file.new_dataset::<i32>()
-            .shape([16usize])
+            .shape([16u64])
             .create("src")
             .unwrap()
             .write_raw(&(0..16i32).collect::<Vec<_>>())
@@ -5450,7 +5447,7 @@ fn a_rust_written_vds_survives_a_reopen() {
     {
         let file = H5File::create(&path).unwrap();
         file.new_dataset::<i32>()
-            .shape([16usize])
+            .shape([16u64])
             .virtual_mapping(Selection::All, src.to_str().unwrap(), "src", Selection::All)
             .create("vds")
             .unwrap();
@@ -5459,7 +5456,7 @@ fn a_rust_written_vds_survives_a_reopen() {
     {
         let file = H5File::open_rw(&path).unwrap();
         file.new_dataset::<i32>()
-            .shape([3usize])
+            .shape([3u64])
             .create("added")
             .unwrap()
             .write_raw(&[7i32, 8, 9])
@@ -5957,7 +5954,7 @@ fn create_referenced_objects(path: &std::path::Path, libver: Option<rust_hdf5::L
     let inner = g.new_dataset::<i32>().shape([3]).create("inner").unwrap();
     inner.write_raw(&[1i32, 2, 3]).unwrap();
     data.new_attr::<u64>()
-        .shape([1usize])
+        .shape([1u64])
         .create("by_rust")
         .unwrap()
         .write_object_references(&["/g/inner"])
@@ -6890,11 +6887,11 @@ fn zero_extent_readable_by_h5py() {
         const H: usize = 1 << 32;
         let file = H5File::create(&path).unwrap();
         file.new_dataset::<u8>()
-            .shape([H, H, 0])
+            .shape([H as u64, H as u64, 0])
             .create("contig")
             .unwrap();
         file.new_dataset::<u8>()
-            .shape([H, H, 0])
+            .shape([H as u64, H as u64, 0])
             .chunk(&[1, 1, 1])
             .max_shape(&[None, None, None])
             .create("chunked")

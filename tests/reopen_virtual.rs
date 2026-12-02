@@ -23,7 +23,7 @@ fn read(f: &H5File, name: &str) -> Vec<i32> {
 
 fn add_virtual(f: &H5File, name: &str, file: &str, source: &str) {
     f.new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .fill_value(-1i32)
         .virtual_mapping(Selection::All, file, source, Selection::All)
         .create(name)
@@ -35,7 +35,7 @@ fn a_reopened_virtual_dataset_reads_what_the_session_writes_to_its_sources() {
     let dir = tmp_dir("sources");
     let o = H5File::create(dir.join("other.h5")).unwrap();
     o.new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .create("x")
         .unwrap()
         .write_raw(&[7, 8, 9, 10])
@@ -44,7 +44,7 @@ fn a_reopened_virtual_dataset_reads_what_the_session_writes_to_its_sources() {
     let path = dir.join("f.h5");
     let f = H5File::create(&path).unwrap();
     f.new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .create("data")
         .unwrap()
         .write_raw(&[1, 2, 3, 4])
@@ -71,7 +71,7 @@ fn a_reopened_printf_virtual_dataset_grows_with_the_blocks_the_session_adds() {
     let path = tmp_dir("printf").join("f.h5");
     let add_block = |f: &H5File, b: i32| {
         f.new_dataset::<i32>()
-            .shape([2usize])
+            .shape([2u64])
             .create(&format!("g/block{b}"))
             .unwrap()
             .write_raw(&[10 * b, 10 * b + 1])
@@ -91,7 +91,7 @@ fn a_reopened_printf_virtual_dataset_grows_with_the_blocks_the_session_adds() {
         }),
     };
     f.new_dataset::<i32>()
-        .shape([1usize, 2])
+        .shape([1u64, 2])
         .max_shape(&[None, Some(2)])
         .fill_value(-1i32)
         .virtual_mapping(rows, ".", "g/block%b", Selection::All)
@@ -119,7 +119,7 @@ fn deleting_a_reopened_virtual_dataset_leaves_the_rest_of_its_heap_collection() 
     let f = H5File::create(&path).unwrap();
     f.write_vlen_strings("names", &["a", "bb", "ccc"]).unwrap();
     f.new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .create("data")
         .unwrap()
         .write_raw(&[1, 2, 3, 4])

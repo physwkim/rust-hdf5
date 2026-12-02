@@ -234,7 +234,7 @@ fn a_shared_fill_value_index_keeps_the_vlen_upgrade_apart() {
             .create(&path)
             .unwrap();
         file.new_dataset::<i32>()
-            .shape([8usize])
+            .shape([8u64])
             .create("plain")
             .unwrap()
             .write_raw(&(0..8i32).collect::<Vec<_>>())

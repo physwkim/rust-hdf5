@@ -40,7 +40,7 @@
 //!
 //! let file = H5File::create("stream.h5").unwrap();
 //! let ds = file.new_dataset::<f32>()
-//!     .shape(&[0usize, 64])
+//!     .shape(&[0u64, 64])
 //!     .chunk(&[1, 64])
 //!     .max_shape(&[None, Some(64)])
 //!     .deflate(6)
@@ -50,7 +50,7 @@
 //! for frame in 0..1000u64 {
 //!     let vals: Vec<f32> = (0..64).map(|i| (frame * 64 + i) as f32).collect();
 //!     let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-//!     ds.write_chunk(frame as usize, &raw).unwrap();
+//!     ds.write_chunk(frame, &raw).unwrap();
 //! }
 //! ds.extend(&[1000, 64]).unwrap();
 //! file.close().unwrap();
@@ -64,7 +64,7 @@
 //! // Write a sub-region
 //! let file = H5File::create("slice.h5").unwrap();
 //! let ds = file.new_dataset::<i32>()
-//!     .shape(&[10usize, 10])
+//!     .shape(&[10u64, 10])
 //!     .create("grid")
 //!     .unwrap();
 //! ds.write_raw(&[0i32; 100]).unwrap();

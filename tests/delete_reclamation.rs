@@ -123,7 +123,7 @@ fn deleted_fixed_array_dataset_frees_chunks_and_index() {
         for _ in 0..cycles {
             let ds = file
                 .new_dataset::<i32>()
-                .shape([4usize, 4])
+                .shape([4u64, 4])
                 .chunk(&[1, 4])
                 .max_shape(&[Some(8), Some(4)])
                 .create("grid")
@@ -155,7 +155,7 @@ fn deleted_single_chunk_dataset_frees_its_one_chunk() {
         for _ in 0..cycles {
             let ds = file
                 .new_dataset::<i32>()
-                .shape([16usize])
+                .shape([16u64])
                 .chunk(&[16])
                 .create("data")
                 .unwrap();
@@ -182,14 +182,14 @@ fn deleted_btree_v2_dataset_frees_chunks_and_header() {
         for _ in 0..cycles {
             let ds = file
                 .new_dataset::<i32>()
-                .shape([4usize, 4])
+                .shape([4u64, 4])
                 .chunk(&[2, 2])
                 .max_shape(&[None, None])
                 .create("tiles")
                 .unwrap();
             for r in 0..2usize {
                 for c in 0..2usize {
-                    ds.write_chunk_at(&[r, c], &tile).unwrap();
+                    ds.write_chunk_at(&[r as u64, c as u64], &tile).unwrap();
                 }
             }
             file.delete_dataset("tiles").unwrap();

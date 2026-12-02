@@ -48,7 +48,7 @@ fn a_block_larger_than_memory_is_refused() {
     let p = path("sblk");
     let f = H5File::create(&p).unwrap();
     f.new_dataset::<u8>()
-        .shape([4usize])
+        .shape([4u64])
         .chunk(&[1])
         .max_shape(&[None])
         .create("d")
@@ -77,10 +77,10 @@ fn a_block_larger_than_memory_is_refused() {
     b[h + 68..h + 72].copy_from_slice(&c.to_le_bytes());
     std::fs::write(&p, b).unwrap();
 
-    let far = (1usize << 62) - 12;
+    let far = (1u64 << 62) - 12;
     let f = H5File::open_rw(&p).unwrap();
     let ds = f.dataset_writer("d").unwrap();
-    ds.extend(&[far + 1]).unwrap();
+    ds.extend(&[(far + 1)]).unwrap();
     let err = ds.write_chunk(far, &[7]).unwrap_err().to_string();
     assert!(
         err.contains("cannot allocate an extensible array super block"),

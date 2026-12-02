@@ -48,7 +48,7 @@ fn values() -> Vec<u8> {
 fn write_with_layout_parameter(p: &Path, offset: usize, value: u8) {
     let f = H5File::create(p).unwrap();
     f.new_dataset::<u8>()
-        .shape([200usize])
+        .shape([200u64])
         .chunk(&[1])
         .max_shape(&[None])
         .create("d")

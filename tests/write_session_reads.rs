@@ -105,7 +105,7 @@ fn every_chunk_index_reads_back_in_the_session() {
     let dir = tmp_dir("index");
     let path = dir.join("f.h5");
     let file = H5File::create(&path).unwrap();
-    let make = |name: &str, shape: &[usize], chunk: &[usize], max: Option<&[Option<usize>]>| {
+    let make = |name: &str, shape: &[u64], chunk: &[u64], max: Option<&[Option<u64>]>| {
         let mut b = file.new_dataset::<i32>().shape(shape).chunk(chunk);
         if let Some(max) = max {
             b = b.max_shape(max);
@@ -388,7 +388,7 @@ fn the_first_open_of_a_virtual_dataset_fixes_its_gap_in_the_session() {
     let file = H5File::create(dir.join("main.h5")).unwrap();
     for (b, base) in [(0, 0i32), (1, 100), (3, 300)] {
         file.new_dataset::<i32>()
-            .shape([2usize])
+            .shape([2u64])
             .create(&format!("block{b}"))
             .unwrap()
             .write_raw(&[base, base + 1])
@@ -405,7 +405,7 @@ fn the_first_open_of_a_virtual_dataset_fixes_its_gap_in_the_session() {
     };
     drop(
         file.new_dataset::<i32>()
-            .shape([1usize, 2])
+            .shape([1u64, 2])
             .max_shape(&[None, Some(2)])
             .fill_value(-7i32)
             .virtual_mapping(rows, ".", "block%b", Selection::All)
@@ -434,7 +434,7 @@ fn the_first_open_of_a_virtual_dataset_fixes_its_gap_in_the_session() {
     assert_eq!(e.shape(), [2, 2]);
     assert_eq!(e.read_raw::<i32>().unwrap(), two);
     file.new_dataset::<i32>()
-        .shape([2usize])
+        .shape([2u64])
         .create("block2")
         .unwrap()
         .write_raw(&[200, 201])
@@ -632,7 +632,7 @@ fn virtual_sources_naming_this_file_read_the_session() {
         .into_iter()
         .chain(links_to_main(&dir))
         .collect();
-    let mut builder = file.new_dataset::<i32>().shape([4 * names.len()]);
+    let mut builder = file.new_dataset::<i32>().shape([(4 * names.len()) as u64]);
     for (i, name) in names.iter().enumerate() {
         builder = builder.virtual_mapping(block(4 * i, 4), name, "local", Selection::All);
     }
@@ -1368,7 +1368,7 @@ fn an_open_by_name_joins_the_source_open_a_virtual_dataset_holds() {
     let file = H5File::create(&path).unwrap();
     let s = file
         .new_dataset::<i32>()
-        .shape([5usize])
+        .shape([5u64])
         .chunk(&[2])
         .max_shape(&[None])
         .create("s")
@@ -1377,7 +1377,7 @@ fn an_open_by_name_joins_the_source_open_a_virtual_dataset_holds() {
     for (name, source) in [("m", "s"), ("v", "m")] {
         drop(
             file.new_dataset::<i32>()
-                .shape([5usize])
+                .shape([5u64])
                 .max_shape(&[None])
                 .fill_value(-3i32)
                 .virtual_mapping(unlimited(), ".", source, unlimited())
