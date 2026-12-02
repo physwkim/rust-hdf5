@@ -605,13 +605,61 @@ enum Unread {
     Hashes(Vec<(u32, String)>),
 }
 
-/// A symbol-table B-tree child that did not read: `H5B_find_helper`
+/// A symbol-table B-tree child that did not read whole: `H5B_find_helper`
 /// descends into it for a name in `(above, upto]` and for no other
 /// (H5B.c:356-395, `H5G__node_cmp3` H5Gnode.c:397-427).
 struct UnreadSpan {
     above: String,
     upto: String,
     why: String,
+    /// The entries of a node that read with some entry that did not, which
+    /// fail only the lookups that meet that entry; `None` when the child
+    /// itself did not read, which fails every name it is asked for.
+    entries: Option<NodeEntries>,
+}
+
+/// The entries of a symbol-table node, as `H5G__node_found` meets them.
+struct NodeEntries {
+    /// Each entry's name in node order, or why it does not read.
+    names: Vec<Result<String, String>>,
+    /// The entries whose name reads but which do not become a link once
+    /// found, such as a soft link whose value does not read (`H5G__ent_to_link`,
+    /// H5Gent.c:391 at eeba6ab8), by index, with why.
+    unconverted: Vec<(usize, String)>,
+}
+
+impl NodeEntries {
+    /// The first entry that does not read or does not convert.
+    fn why(&self) -> Option<&str> {
+        self.names
+            .iter()
+            .find_map(|n| n.as_ref().err())
+            .or(self.unconverted.first().map(|(_, why)| why))
+            .map(String::as_str)
+    }
+
+    /// `H5G__node_found`'s binary search for `name` (H5Gnode.c:480-490 at
+    /// eeba6ab8): the index it finds, `None` when it finds none, or why it
+    /// fails, at an entry whose name does not read or at one found that
+    /// does not convert.
+    fn search(&self, name: &str) -> Result<Option<usize>, &str> {
+        let (mut lt, mut rt) = (0, self.names.len());
+        while lt < rt {
+            let idx = (lt + rt) / 2;
+            let entry = self.names[idx].as_deref().map_err(String::as_str)?;
+            match name.cmp(entry) {
+                std::cmp::Ordering::Less => rt = idx,
+                std::cmp::Ordering::Greater => lt = idx + 1,
+                std::cmp::Ordering::Equal => {
+                    return match self.unconverted.iter().find(|(i, _)| *i == idx) {
+                        Some((_, why)) => Err(why),
+                        None => Ok(Some(idx)),
+                    }
+                }
+            }
+        }
+        Ok(None)
+    }
 }
 
 impl Unread {
@@ -632,7 +680,10 @@ impl Unread {
             Self::Spans(spans) => spans
                 .iter()
                 .find(|s| name > s.above.as_str() && name <= s.upto.as_str())
-                .map(|s| s.why.as_str()),
+                .and_then(|s| match &s.entries {
+                    None => Some(s.why.as_str()),
+                    Some(entries) => entries.search(name).err(),
+                }),
             Self::Hashes(hashes) => {
                 let hash = crate::format::dense_link::name_hash(name);
                 hashes
@@ -881,29 +932,36 @@ impl<'a> CatalogWalk<'a> {
                 self.snod(child, stab)
             } else {
                 self.btree_node(child, Some(node.level - 1), stab)
+                    .map(|()| None)
             };
-            if let Err(e) = read {
-                let key = |k: usize| -> IoResult<String> {
-                    let offset = node.keys.get(k).copied().ok_or_else(|| {
-                        crate::format::FormatError::InvalidData(format!(
-                            "symbol table B-tree node at {addr:#x} has no key {k}"
-                        ))
-                    })?;
-                    Ok(local_heap_get_string(stab.heap, offset)?)
-                };
-                let span = UnreadSpan {
-                    above: key(i)?,
-                    upto: key(i + 1)?,
-                    why: e.to_string(),
-                };
-                stab.spans.push(span);
-            }
+            let (why, entries) = match read {
+                Ok(None) => continue,
+                Ok(Some(entries)) => (entries.why().unwrap_or_default().to_string(), Some(entries)),
+                Err(e) => (e.to_string(), None),
+            };
+            let key = |k: usize| -> IoResult<String> {
+                let offset = node.keys.get(k).copied().ok_or_else(|| {
+                    crate::format::FormatError::InvalidData(format!(
+                        "symbol table B-tree node at {addr:#x} has no key {k}"
+                    ))
+                })?;
+                Ok(local_heap_get_string(stab.heap, offset)?)
+            };
+            let span = UnreadSpan {
+                above: key(i)?,
+                upto: key(i + 1)?,
+                why,
+                entries,
+            };
+            stab.spans.push(span);
         }
         Ok(())
     }
 
-    /// Read one symbol-table node (SNOD) and record its entries.
-    fn snod(&mut self, addr: u64, stab: &mut StabRead) -> IoResult<()> {
+    /// Read one symbol-table node (SNOD) and record the entries a lookup
+    /// finds; the node's entries when one of them does not read or convert,
+    /// since only the lookups that meet that one fail.
+    fn snod(&mut self, addr: u64, stab: &mut StabRead) -> IoResult<Option<NodeEntries>> {
         let sa = self.ctx().sizeof_addr as usize;
         let ss = self.ctx().sizeof_size as usize;
         stab.walked.enter(addr, "symbol table node")?;
@@ -914,31 +972,54 @@ impl<'a> CatalogWalk<'a> {
         let snod =
             SymbolTableNode::decode(&snod_buf, sa, ss, self.meta.btree.sym_leaf_max_entries())?;
 
-        for entry in &snod.entries {
-            let name = local_heap_get_string(stab.heap, entry.name_offset)?;
-            // Skip empty names (root group self-reference).
-            if name.is_empty() {
+        let read =
+            |offset: u64| local_heap_get_string(stab.heap, offset).map_err(|e| e.to_string());
+        // A `H5G_CACHED_SLINK` entry is a soft link: it names no object at
+        // all, and its value string lives in this group's local heap.
+        let values: Vec<Option<Result<String, String>>> = snod
+            .entries
+            .iter()
+            .map(|e| match e.cache {
+                SymbolTableCache::SoftLink { value_offset } => Some(read(value_offset as u64)),
+                _ => None,
+            })
+            .collect();
+        let node = NodeEntries {
+            names: snod.entries.iter().map(|e| read(e.name_offset)).collect(),
+            unconverted: values
+                .iter()
+                .enumerate()
+                .filter_map(|(i, v)| Some((i, v.as_ref()?.as_ref().err()?.clone())))
+                .collect(),
+        };
+        let whole = node.why().is_none();
+        for (i, (entry, value)) in snod.entries.iter().zip(values).enumerate() {
+            let Ok(name) = &node.names[i] else {
+                continue;
+            };
+            // Skip empty names (root group self-reference), and, in a node
+            // with an entry that does not read, every name whose lookup
+            // meets it.
+            if name.is_empty() || !whole && node.search(name) != Ok(Some(i)) {
                 continue;
             }
-            let full_name = join_path(stab.prefix, &name);
-
-            // A `H5G_CACHED_SLINK` entry is a soft link: it names no
-            // object at all, and its value string lives in this group's
-            // local heap. Record the link and move on — reading its
-            // undefined object-header address is what used to drop it.
-            if let SymbolTableCache::SoftLink { value_offset } = entry.cache {
-                let target = local_heap_get_string(stab.heap, value_offset as u64)?;
-                self.catalog
-                    .links
-                    .insert(full_name, LinkClass::Soft { path: target });
-                continue;
+            let full_name = join_path(stab.prefix, name);
+            match value {
+                Some(Ok(target)) => {
+                    self.catalog
+                        .links
+                        .insert(full_name, LinkClass::Soft { path: target });
+                }
+                Some(Err(_)) => {}
+                None => {
+                    self.catalog
+                        .links
+                        .insert(full_name.clone(), LinkClass::Hard);
+                    self.child(full_name, entry.obj_header_addr, stab.depth);
+                }
             }
-            self.catalog
-                .links
-                .insert(full_name.clone(), LinkClass::Hard);
-            self.child(full_name, entry.obj_header_addr, stab.depth);
         }
-        Ok(())
+        Ok((!whole).then_some(node))
     }
 
     /// Record one child of a group and, when it is itself a group, descend.
