@@ -2353,6 +2353,62 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), rx.recv().unwrap());
         std::fs::remove_file(&path).ok();
     }
+
+    /// An operation another thread already entered when one panics writes
+    /// nothing once the failure is recorded: not to the file, nor to an
+    /// external raw data file of it.
+    #[cfg(feature = "threadsafe")]
+    #[test]
+    fn an_operation_in_flight_when_another_panics_writes_nothing_after() {
+        let path = temp_path("in_flight_panic");
+        let raw = path.with_extension("raw");
+        let f = H5File::create(&path).unwrap();
+        let d = f.new_dataset::<i32>().shape([4]).create("d").unwrap();
+        d.write_raw(&[1, 2, 3, 4]).unwrap();
+        let e = f
+            .new_dataset::<i32>()
+            .shape([4])
+            .external(&[(raw.to_str().unwrap(), 0, 16)])
+            .create("e")
+            .unwrap();
+        e.write_raw(&[1, 2, 3, 4]).unwrap();
+        let on_disk = || (std::fs::read(&path).unwrap(), std::fs::read(&raw).unwrap());
+        let (entered, wait_entered) = std::sync::mpsc::channel();
+        let (go, wait_go) = std::sync::mpsc::channel();
+        let after_failure = std::thread::scope(|s| {
+            let f = &f;
+            let in_flight = s.spawn(move || {
+                let inner = borrow_inner(&f.inner).unwrap();
+                entered.send(()).unwrap();
+                wait_go.recv().unwrap();
+                match &*inner {
+                    H5FileInner::Writer(writer) => [0, 1].map(|ds| {
+                        writer
+                            .write_dataset_raw(ds, &[9; 16])
+                            .unwrap_err()
+                            .to_string()
+                    }),
+                    _ => unreachable!(),
+                }
+            });
+            wait_entered.recv().unwrap();
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _inner = borrow_inner(&f.inner).unwrap();
+                panic!("an operation panics while another is in flight");
+            }));
+            assert!(panicked.is_err());
+            let after_failure = on_disk();
+            go.send(()).unwrap();
+            for refused in in_flight.join().unwrap() {
+                assert!(refused.contains("panicked"), "{refused}");
+            }
+            after_failure
+        });
+        drop((d, e, f));
+        assert_eq!(on_disk(), after_failure);
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(&raw).ok();
+    }
 }
 
 #[cfg(test)]

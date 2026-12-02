@@ -502,17 +502,12 @@ impl<T> Lock<T> {
     }
 }
 
-#[cfg(not(feature = "threadsafe"))]
-type Failure = std::cell::OnceCell<String>;
-#[cfg(feature = "threadsafe")]
-type Failure = std::sync::OnceLock<String>;
-
-/// One operation on a writer, held from its entry to its return, and the
-/// only thing that marks a writer failed: dropped by a panic that began
-/// inside the operation, it records where the operation was entered. What
-/// the operation left half done is then never read, flushed or finalized.
+/// One operation on a writer, held from its entry to its return. Dropped by a
+/// panic that began inside the operation, it records where the operation was
+/// entered on the writer's file handle, which from then on changes the file
+/// no more; what the operation left half done is never read or finalized.
 pub(crate) struct Entered {
-    failure: Shared<Failure>,
+    failure: std::sync::Arc<crate::io::file_handle::Failure>,
     at: &'static std::panic::Location<'static>,
     /// Entered while an earlier panic was already unwinding, as a drop
     /// during that unwind does; such a panic is not this operation's.
@@ -522,7 +517,7 @@ pub(crate) struct Entered {
 impl Drop for Entered {
     fn drop(&mut self) {
         if std::thread::panicking() && !self.unwinding {
-            let _ = self.failure.set(format!(
+            self.failure.record(format!(
                 "an operation on this file entered at {} panicked; its writer \
                  refuses every operation since, and the file is not finalized",
                 self.at
@@ -4829,13 +4824,17 @@ fn for_each_external_span(
 
 /// Write `data` at dataset-relative byte offset `skip` into an external file
 /// list. Each slot's file is opened create-if-missing and never truncated, so
-/// a write touches only the byte range that slot owns.
+/// a write touches only the byte range that slot owns. The raw data files
+/// are the writer's as much as `handle`'s file is, so they are written as
+/// one of its writes.
 fn write_external_file_bytes(
+    handle: &FileHandle,
     files: &[ExternalFile],
     extfile_prefix: Option<&Path>,
     skip: u64,
     data: &[u8],
 ) -> IoResult<()> {
+    let _admitted = handle.failure().admit()?;
     for_each_external_span(files, skip, data.len(), |slot, at, range| {
         let full_path = crate::io::reader::combine_prefixed_path(extfile_prefix, &slot.name);
         let ext_handle = FileHandle::open_or_create_readwrite_with_locking(
@@ -5409,9 +5408,6 @@ pub struct Hdf5Writer {
     /// already has says nothing about the bound (see [`SuperblockVersion`]).
     libver: Option<LibverBound>,
     closed: bool,
-    /// Why every operation is refused: set once, by an [`Entered`] a panic
-    /// unwound through, and never cleared.
-    failure: Shared<Failure>,
     /// Set once `finalize_for_swmr` has published a readable file.
     ///
     /// A SWMR reader may hold a chunk index that still points at a block this
@@ -6674,7 +6670,6 @@ impl Hdf5Writer {
             opened_kept_headers: Lock::new(HashSet::new()),
             libver,
             closed: false,
-            failure: Shared::new(Failure::new()),
             swmr_active: false,
             cwfs: Slot::new(Vec::new(), &epoch),
             root_group_addr: None,
@@ -8542,7 +8537,6 @@ impl Hdf5Writer {
             // names one, exactly as `H5Fopen` takes a fapl.
             libver: None,
             closed: false,
-            failure: Shared::new(Failure::new()),
             swmr_active: false,
             cwfs: Slot::new(Vec::new(), &epoch),
             root_group_addr: Some(root_addr),
@@ -14886,7 +14880,7 @@ impl Hdf5Writer {
             }
             ContiguousTarget::External(files) => {
                 let prefix = self.efile_prefix(index);
-                write_external_file_bytes(files, prefix.as_deref(), off, data)
+                write_external_file_bytes(&self.handle, files, prefix.as_deref(), off, data)
             }
             ContiguousTarget::Virtual => Err(virtual_write_refused()),
             ContiguousTarget::Unallocated if data.is_empty() => Ok(()),
@@ -21657,10 +21651,10 @@ impl Hdf5Writer {
     /// the returned [`Entered`] until it is done.
     #[track_caller]
     pub(crate) fn enter(&self) -> IoResult<Entered> {
-        match self.failure.get() {
-            Some(why) => Err(crate::io::IoError::InvalidState(why.clone())),
+        match self.handle.failure().get() {
+            Some(why) => Err(crate::io::IoError::InvalidState(why)),
             None => Ok(Entered {
-                failure: Shared::clone(&self.failure),
+                failure: std::sync::Arc::clone(self.handle.failure()),
                 at: std::panic::Location::caller(),
                 unwinding: std::thread::panicking(),
             }),
@@ -22970,7 +22964,10 @@ impl Drop for Hdf5Writer {
                     // The fields drop next, and the handle's own drop would
                     // flush what the panicked finalize left in it.
                     Err(panic) => {
-                        self.handle.discard_unflushed();
+                        self.handle.failure().record(
+                            "finalizing this file on drop panicked; the file is not finalized"
+                                .into(),
+                        );
                         if std::thread::panicking() {
                             eprintln!(
                                 "rust-hdf5: finalizing an HDF5 file on drop panicked \
@@ -22982,9 +22979,6 @@ impl Drop for Hdf5Writer {
                     }
                 }
             }
-        }
-        if self.failure.get().is_some() {
-            self.handle.discard_unflushed();
         }
     }
 }

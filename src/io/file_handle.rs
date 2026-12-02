@@ -3,7 +3,7 @@ use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::sync::Mutex;
+use std::sync::{Mutex, PoisonError, RwLock};
 
 use crate::io::locking::{self, FileLocking, LockMode};
 
@@ -62,6 +62,41 @@ impl FileId {
     }
 }
 
+/// That the writer of a [`FileHandle`] failed, and why: an operation on it
+/// panicked part way. Every write holds it shared for as long as it writes
+/// and refuses once it is set, and it is set held exclusively, so from then
+/// on no byte of the file changes: a write already under way finishes first,
+/// none starts after, and what the accumulator still holds is never written.
+#[derive(Default)]
+pub(crate) struct Failure(RwLock<Option<String>>);
+
+impl Failure {
+    /// Record `why`, unless a failure is recorded already.
+    pub(crate) fn record(&self, why: String) {
+        self.0
+            .write()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get_or_insert(why);
+    }
+
+    pub(crate) fn get(&self) -> Option<String> {
+        self.0
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Let one write through: no failure is recorded while the returned
+    /// guard lives. Refused with the failure once one is.
+    pub(crate) fn admit(&self) -> std::io::Result<impl Sized + '_> {
+        let held = self.0.read().unwrap_or_else(PoisonError::into_inner);
+        match &*held {
+            Some(why) => Err(std::io::Error::other(why.clone())),
+            None => Ok(held),
+        }
+    }
+}
+
 /// Wraps `std::fs::File` with positioned (pread / pwrite) I/O convenience
 /// methods.
 ///
@@ -114,6 +149,9 @@ pub struct FileHandle {
     /// False for files opened read-only; [`write_at`](Self::write_at) then
     /// errors instead of attempting a write.
     writable: bool,
+    /// Shared with every operation entered on this handle's writer, which
+    /// records it when a panic unwinds through one.
+    failure: Arc<Failure>,
     /// Active locking policy. Used when downgrading the lock for SWMR.
     /// When the policy is [`FileLocking::Disabled`], no lock was taken.
     lock_policy: FileLocking,
@@ -701,6 +739,7 @@ impl FileHandle {
             accum_dirty: AtomicBool::new(false),
             accumulate: true,
             writable,
+            failure: Arc::default(),
             lock_policy,
             lock_held,
             base: 0,
@@ -1012,6 +1051,7 @@ impl FileHandle {
                 "file opened read-only",
             ));
         }
+        let _admitted = self.failure.admit()?;
         let at = self.abs(offset)?;
         let end = at.checked_add(data.len() as u64).ok_or_else(|| {
             std::io::Error::new(
@@ -1054,23 +1094,23 @@ impl FileHandle {
         if !self.accum_dirty.load(Ordering::Acquire) {
             return Ok(());
         }
+        let _admitted = self.failure.admit()?;
+        self.write_out_accum()
+    }
+
+    /// [`flush`](Self::flush) for a caller already admitted: a second shared
+    /// hold of [`Failure`] can wait forever behind a recording queued between
+    /// the two.
+    fn write_out_accum(&self) -> std::io::Result<()> {
         let mut accum = self.accum.lock().unwrap();
         let result = accum.flush(&self.file);
         self.accum_dirty.store(false, Ordering::Release);
         result
     }
 
-    /// Throw away everything the accumulator holds, so that neither a flush
-    /// nor `Drop` writes it: the bytes of a writer a panic left half done.
-    /// A panic inside the accumulator may have poisoned it, and what it holds
-    /// is discarded either way.
-    pub(crate) fn discard_unflushed(&self) {
-        let mut accum = self
-            .accum
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        *accum = Accum::new();
-        self.accum_dirty.store(false, Ordering::Release);
+    /// The failure record of this handle's writer.
+    pub(crate) fn failure(&self) -> &Arc<Failure> {
+        &self.failure
     }
 
     /// Read exactly `len` bytes starting at the given byte offset.
@@ -1396,7 +1436,8 @@ impl FileHandle {
         // Buffered bytes first: they can be what makes the file the length it
         // should already be, and a truncation that ran before them would cut
         // off bytes this handle then wrote back past the new end.
-        self.flush()?;
+        let _admitted = self.failure.admit()?;
+        self.write_out_accum()?;
         let want = eof + self.base;
         if self.file.metadata()?.len() != want {
             self.file.set_len(want)?;
@@ -1412,7 +1453,11 @@ impl Drop for FileHandle {
         // `flush` and returned its error to a caller who could act on it.
         // Reaching here with bytes still buffered means the handle was
         // abandoned without one of those, so report rather than swallow, the
-        // way `Hdf5Writer::drop` reports a failed finalize.
+        // way `Hdf5Writer::drop` reports a failed finalize. A failed writer's
+        // handle has nothing it may write.
+        if self.failure.get().is_some() {
+            return;
+        }
         if let Err(e) = self.flush() {
             eprintln!(
                 "rust-hdf5: failed to flush buffered file writes on drop: {e}. \
