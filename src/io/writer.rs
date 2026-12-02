@@ -1088,6 +1088,9 @@ pub struct ReopenedHeader {
     /// one this session's bound would choose, as
     /// [`uses_symbol_table`](Hdf5Writer::uses_symbol_table) does for a group.
     pub format: ObjectFormat,
+    /// The header's own version, which `H5O__set_version` fixed when the
+    /// header was made: a rewrite keeps it.
+    pub header_format: ObjectFormat,
     /// The extent it was read with.
     pub dataspace: DataspaceMessage,
     /// Its old fill value message (type 0x04), flags and body. libhdf5 writes
@@ -3000,6 +3003,9 @@ pub struct GroupInfo {
     pub track_order: TrackOrder,
     /// On the same terms as [`DatasetInfo::times`].
     pub times: HeaderTimes,
+    /// The version of a header a reopen found, which a rewrite keeps; `None`
+    /// for a group this session made.
+    pub found_format: Option<ObjectFormat>,
 }
 
 /// One object's creation-order policy, with the two subsystems libhdf5 keeps
@@ -3612,6 +3618,7 @@ struct DatasetParts {
     /// superseded: the rewrite re-encodes the whole chain into one fresh
     /// chunk, so a continuation left unfreed is space nothing claims.
     header_blocks: crate::io::object_header_io::HeaderBlocks,
+    header_format: ObjectFormat,
     datatype: DatatypeMessage,
     /// The committed datatype object header `datatype` was read *through*,
     /// when the header stores a pointer instead of a message of its own.
@@ -3675,6 +3682,7 @@ struct DatasetParts {
 /// The same for a group, but for its links, which the walk follows.
 struct GroupParts {
     header_blocks: crate::io::object_header_io::HeaderBlocks,
+    header_format: ObjectFormat,
     attributes: AttributeSet,
     track_order: TrackOrder,
     times: HeaderTimes,
@@ -4124,6 +4132,7 @@ impl<'a> ReopenWalk<'a> {
                 Ok(ObjectPlan::Group {
                     parts: Box::new(GroupParts {
                         header_blocks,
+                        header_format: format,
                         attributes,
                         track_order,
                         times,
@@ -4235,6 +4244,7 @@ impl<'a> ReopenWalk<'a> {
                 };
                 Ok(ObjectPlan::Dataset(Box::new(DatasetParts {
                     header_blocks,
+                    header_format: format,
                     datatype,
                     committed_type,
                     nlink,
@@ -4439,6 +4449,7 @@ fn rebuild_dataset(
         nlink: _,
         dataspace: ds,
         read_format,
+        header_format,
         fill_old,
         layout: dl,
         filter_pipeline: fp,
@@ -4461,6 +4472,7 @@ fn rebuild_dataset(
         committed_type,
         reopened: Some(ReopenedHeader {
             format: read_format,
+            header_format,
             dataspace: ds.clone(),
             fill_old,
             pipeline: pipeline_message,
@@ -5755,6 +5767,8 @@ pub struct Hdf5Writer {
     /// The root group's stored times, on the same terms as
     /// [`GroupInfo::times`].
     root_times: HeaderTimes,
+    /// On the same terms as [`GroupInfo::found_format`].
+    root_found_format: Option<ObjectFormat>,
     /// Hands out the creation sequence numbers that order a group's links.
     next_creation_seq: Slot<u64>,
     /// Object-reference elements waiting for their target's object header
@@ -7030,6 +7044,7 @@ impl Hdf5Writer {
             // The root group is created with the file, so it captures the
             // policy the same instant every other field of it is settled.
             root_times: created_times(track_times),
+            root_found_format: None,
             next_creation_seq: Slot::new(0, &epoch),
             pending_object_references: Slot::new(Vec::new(), &epoch),
             pending_heap_references: Slot::new(Vec::new(), &epoch),
@@ -7612,19 +7627,33 @@ impl Hdf5Writer {
     /// A dataset has no links, so only the attribute half of the policy can
     /// raise it past version 1.
     fn dataset_header_format(&self, index: usize) -> ObjectFormat {
-        let ds = self.ds(index);
-        let attrs = ds.lock().track_attr_order;
-        self.header_format(TrackOrder {
-            links: CreationOrder::default(),
-            attrs,
-        })
+        self.dataset_format_of(&self.ds(index).lock())
+    }
+
+    fn dataset_format_of(&self, m: &DatasetInfo) -> ObjectFormat {
+        match &m.reopened {
+            Some(r) => r.header_format,
+            None => self.header_format(TrackOrder {
+                links: CreationOrder::default(),
+                attrs: m.track_attr_order,
+            }),
+        }
     }
 
     /// The header format of the registered group at `index`.
     fn group_header_format(&self, index: usize) -> ObjectFormat {
         let grp = self.grp(index);
-        let track = grp.lock().track_order;
-        self.header_format(track)
+        let (found, track) = {
+            let g = grp.lock();
+            (g.found_format, g.track_order)
+        };
+        found.unwrap_or_else(|| self.header_format(track))
+    }
+
+    /// The header format of the root group.
+    fn root_header_format(&self) -> ObjectFormat {
+        self.root_found_format
+            .unwrap_or_else(|| self.header_format(self.root_track_order))
     }
 
     /// The bound one family of encoders is written at, and the single reader
@@ -8525,6 +8554,7 @@ impl Hdf5Writer {
             }
         };
         let root_header_blocks = root.header_blocks;
+        let root_header_format = root.header_format;
         let root_attributes = root.attributes;
         let root_track_order = root.track_order;
         let root_times = root.times;
@@ -8661,7 +8691,14 @@ impl Hdf5Writer {
         // the blocks its rewrite supersedes — plus the attributes the header
         // carries, which the group registry below must keep or finalize
         // rewrites the group without them.
-        type GroupHeaderInfo = (u64, OnDiskHeader, AttributeSet, TrackOrder, HeaderTimes);
+        type GroupHeaderInfo = (
+            u64,
+            OnDiskHeader,
+            ObjectFormat,
+            AttributeSet,
+            TrackOrder,
+            HeaderTimes,
+        );
         let mut group_headers: std::collections::HashMap<String, GroupHeaderInfo> =
             Default::default();
         // The dense storage each rebuilt dataset's header named, by registry
@@ -8691,6 +8728,7 @@ impl Hdf5Writer {
                 CollectedObject::Group(parts) => {
                     let GroupParts {
                         header_blocks,
+                        header_format,
                         attributes,
                         track_order,
                         times,
@@ -8713,6 +8751,7 @@ impl Hdf5Writer {
                         (
                             obj_addr,
                             OnDiskHeader::clean(header_blocks, nlink),
+                            header_format,
                             attributes,
                             track_order,
                             times,
@@ -8824,15 +8863,18 @@ impl Hdf5Writer {
                     group_index_map.get(&parent_path).copied()
                 };
                 let gidx = groups.len();
-                let (obj_header_addr, attributes, track_order, times) =
+                let (obj_header_addr, found_format, attributes, track_order, times) =
                     group_headers.remove(path.trim_start_matches('/')).map_or(
                         (
                             0,
+                            None,
                             AttributeSet::default(),
                             TrackOrder::default(),
                             HeaderTimes::Untracked,
                         ),
-                        |(addr, _, attrs, track, times)| (addr, attrs, track, times),
+                        |(addr, _, format, attrs, track, times)| {
+                            (addr, Some(format), attrs, track, times)
+                        },
                     );
                 groups.push(GroupInfo {
                     name: path.clone(),
@@ -8840,6 +8882,7 @@ impl Hdf5Writer {
                     creation_seq: 0,
                     track_order,
                     times,
+                    found_format,
                     child_datasets: Vec::new(),
                     child_groups: Vec::new(),
                     obj_header_addr,
@@ -9332,6 +9375,7 @@ impl Hdf5Writer {
             // session are made the way the file already declares.
             root_track_order,
             root_times,
+            root_found_format: Some(root_header_format),
             dense_attributes: Slot::new(dense_attributes, &epoch),
             reattributed: Lock::new(HashSet::new()),
             swmr_published_attrs: Slot::new(HashMap::new(), &epoch),
@@ -11127,6 +11171,7 @@ impl Hdf5Writer {
             creation_seq: self.take_creation_seq(),
             track_order: self.track_order,
             times: self.created_object_times(),
+            found_format: None,
             child_datasets: Vec::new(),
             child_groups: Vec::new(),
             obj_header_addr: 0,
@@ -14743,7 +14788,7 @@ impl Hdf5Writer {
     /// decides whether its attributes may spill at all.
     fn attr_scope_format(&self, scope: AttrScope) -> ObjectFormat {
         match scope {
-            AttrScope::Root => self.header_format(self.root_track_order),
+            AttrScope::Root => self.root_header_format(),
             AttrScope::Group(gi) => self.group_header_format(gi),
             AttrScope::Dataset(i) => self.dataset_header_format(i),
             AttrScope::Kept(k) => self.adopted.lock()[k].format,
@@ -23856,7 +23901,7 @@ impl Hdf5Writer {
         }
         if plan.root {
             let header = self.build_root_group_header()?;
-            let format = self.header_format(self.root_track_order);
+            let format = self.root_header_format();
             let placement = self.place_header(&header, format, kept.root)?;
             self.root_group_addr = Some(placement.addr);
             layout.root = Some(placement);
@@ -23924,7 +23969,7 @@ impl Hdf5Writer {
             return Ok(());
         };
         let header = self.build_root_group_header()?;
-        let format = self.header_format(self.root_track_order);
+        let format = self.root_header_format();
         let rc = self.root_link_count();
         self.write_header_in(&header, rc, format, &placement, "the root group")
     }
@@ -24143,12 +24188,7 @@ impl Hdf5Writer {
             }
         }
 
-        // A dataset has no links, so only attribute creation order can raise
-        // its header past version 1 (`H5O__set_version`).
-        let format = self.header_format(TrackOrder {
-            links: CreationOrder::default(),
-            attrs: m.track_attr_order,
-        });
+        let format = self.dataset_format_of(&m);
 
         // Modification time, here and not earlier: `H5D__update_oh_info` makes
         // this the last message it writes (H5Dint.c:1022-1026), and the
@@ -24382,7 +24422,8 @@ impl Hdf5Writer {
             )
         };
         let attributes = self.object_attributes(AttrScope::Group(group_idx))?;
-        touch_oh(&mut header, self.header_format(track_order), times, false);
+        let format = self.group_header_format(group_idx);
+        touch_oh(&mut header, format, times, false);
 
         let links = self.group_links(LinkScope::Group(group_idx), track_order.links);
         self.emit_links(
@@ -24394,7 +24435,6 @@ impl Hdf5Writer {
 
         // Attribute Info (type 0x15) + attributes (type 0x0C) -- e.g. NeXus
         // `NX_class`.
-        let format = self.header_format(track_order);
         self.emit_attributes(
             &mut header,
             AttrScope::Group(group_idx),
@@ -24418,7 +24458,7 @@ impl Hdf5Writer {
         let mut header = ObjectHeader::new();
         touch_oh(
             &mut header,
-            self.header_format(self.root_track_order),
+            self.root_header_format(),
             self.root_times,
             false,
         );
@@ -24435,7 +24475,7 @@ impl Hdf5Writer {
 
         // Root-level attributes
         let root_attributes = self.object_attributes(AttrScope::Root)?;
-        let format = self.header_format(self.root_track_order);
+        let format = self.root_header_format();
         self.emit_attributes(
             &mut header,
             AttrScope::Root,
