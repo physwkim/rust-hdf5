@@ -2289,6 +2289,27 @@ impl DatasetOpen {
         }
     }
 
+    /// What this open keeps of the sources `plan`'s mappings opened, started
+    /// empty when what it keeps was opened for another plan.
+    fn kept_sources(&self, plan: &std::sync::Arc<VirtualPlan>) -> std::sync::Arc<KeptSources> {
+        let mut resolved = lock_cache(&self.resolved);
+        if let Some(kept) = &resolved.sources {
+            if std::sync::Arc::ptr_eq(&kept.plan, plan) {
+                return kept.clone();
+            }
+        }
+        let kept = std::sync::Arc::new(KeptSources {
+            plan: plan.clone(),
+            by_mapping: plan
+                .mappings
+                .iter()
+                .map(|_| std::sync::OnceLock::new())
+                .collect(),
+        });
+        resolved.sources = Some(kept.clone());
+        kept
+    }
+
     fn holds(&self, open: &DatasetOpenToken) -> bool {
         let held = self.held.read().unwrap_or_else(|e| e.into_inner());
         held.contains_key(&(std::sync::Arc::as_ptr(open) as usize))
@@ -2339,6 +2360,55 @@ struct Resolved {
     /// found: upstream's `dset_exists`, which no later search probes again
     /// (H5Dvirtual.c:1559-1560).
     printf_found: std::collections::BTreeMap<usize, Vec<bool>>,
+    /// The sources the open's reads opened, for the plan they read through.
+    sources: Option<std::sync::Arc<KeptSources>>,
+}
+
+/// The source each mapping of `plan` opened, kept by the open as
+/// `source_dset.dset` keeps it from its open (H5Dvirtual.c:1441) until the
+/// dataset closes (:1491). A plan belongs to one catalog, or to one extent
+/// of the open, so a refresh or a new extent starts afresh.
+struct KeptSources {
+    plan: std::sync::Arc<VirtualPlan>,
+    by_mapping: Vec<std::sync::OnceLock<KeptSource>>,
+}
+
+/// One mapping's source: the file it is in (`None`: the virtual dataset's
+/// own), its place in that file's catalog, and its open.
+struct KeptSource {
+    file: Option<std::sync::Arc<Hdf5Reader>>,
+    pos: usize,
+    open: DatasetOpenToken,
+}
+
+impl KeptSources {
+    /// Keeps the source mapping `i` opened as `src` in `file`, in a read of
+    /// `outer` that began at `here`, if the open holds all of it: a source
+    /// in `here` or in a file the open holds, under an open `outer` holds.
+    /// One reached through an external link, or one `outer` cannot hold
+    /// without a cycle ([`DatasetOpen::hold`]), is opened again by each read.
+    fn keep(
+        &self,
+        i: usize,
+        here: &Hdf5Reader,
+        file: &SourceFile,
+        src: &OpenSource,
+        outer: &DatasetOpen,
+    ) {
+        let file = match file {
+            _ if std::ptr::eq(src.reader, here) => None,
+            SourceFile::Held(held) if std::ptr::eq(src.reader, &**held) => Some(held.clone()),
+            _ => return,
+        };
+        if outer.holds(&src.view.open) {
+            let open = src.view.open.clone();
+            let _ = self.by_mapping[i].set(KeptSource {
+                file,
+                pos: src.pos,
+                open,
+            });
+        }
+    }
 }
 
 /// A virtual dataset's extent, the per-mapping resolutions that give it, and
@@ -2980,6 +3050,12 @@ pub(crate) struct ReadView {
 }
 
 impl ReadView {
+    /// A read through `open`, at the extent it holds.
+    fn of(open: DatasetOpenToken) -> Self {
+        let extent = open.extent();
+        Self { open, extent }
+    }
+
     fn access(&self) -> &DatasetAccess {
         &self.open.access
     }
@@ -6566,8 +6642,7 @@ impl Hdf5Reader {
             }
             outer.hold(open.clone());
         }
-        let extent = open.extent();
-        Ok(ReadView { open, extent })
+        Ok(ReadView::of(open))
     }
 
     /// The extent the virtual dataset at `pos` takes from its sources under
@@ -7027,6 +7102,11 @@ impl Hdf5Reader {
                 .virtual_plan(pos, || VirtualPlan::new(list, &[], dims))?,
         };
 
+        // A session places objects in its view as reads reach them, and a
+        // nested read's source can be the file that read began at, so only a
+        // read that began here, outside a session, keeps what it opens.
+        let kept =
+            (std::ptr::eq(self, origin) && self.run.is_none()).then(|| open.kept_sources(&plan));
         // Consecutive mappings mostly name one file, and finding it is a
         // lock, a cache probe and a handle lookup per mapping.
         let mut last_file: Option<(&str, Option<SourceFile>)> = None;
@@ -7052,18 +7132,34 @@ impl Hdf5Reader {
                 continue;
             }
 
-            let file_name = mapping.source_file_name.as_str();
-            if last_file
-                .as_ref()
-                .is_none_or(|(last, _)| *last != file_name)
-            {
-                last_file = Some((file_name, self.vds_source_file(origin, open, file_name)));
-            }
-            let Some(file) = last_file.as_ref().and_then(|(_, file)| file.as_deref()) else {
-                continue;
-            };
-            let Some(src) = self.open_source(origin, file, &mapping.source_dset_name, open)? else {
-                continue;
+            let src = match kept.as_ref().and_then(|kept| kept.by_mapping[i].get()) {
+                Some(source) => OpenSource {
+                    reader: source.file.as_deref().unwrap_or(self),
+                    pos: source.pos,
+                    view: ReadView::of(source.open.clone()),
+                },
+                None => {
+                    let file_name = mapping.source_file_name.as_str();
+                    if last_file
+                        .as_ref()
+                        .is_none_or(|(last, _)| *last != file_name)
+                    {
+                        last_file =
+                            Some((file_name, self.vds_source_file(origin, open, file_name)));
+                    }
+                    let Some(file) = last_file.as_ref().and_then(|(_, file)| file.as_ref()) else {
+                        continue;
+                    };
+                    let Some(src) =
+                        self.open_source(origin, file, &mapping.source_dset_name, open)?
+                    else {
+                        continue;
+                    };
+                    if let Some(kept) = &kept {
+                        kept.keep(i, self, file, &src, open);
+                    }
+                    src
+                }
             };
             let src_info = src.info();
             let cast = Conversion::between(&src_info.datatype, datatype)?;
@@ -10087,5 +10183,107 @@ mod open_registry_tests {
         );
         let live = registry.live(DatasetKey::Session(0)).unwrap();
         assert!(std::sync::Arc::ptr_eq(&live, &held));
+    }
+
+    /// What the opens of virtual datasets kept of their sources goes with
+    /// the catalog a refresh replaces: here the walk has lost one dataset
+    /// and gained another, and the source has grown and been written to.
+    #[test]
+    fn a_refresh_drops_the_sources_the_opens_kept() {
+        use crate::file::H5File;
+        use crate::format::selection::{Hyperslab, RegularHyperslab, Selection};
+        use crate::io::locking::FileLocking;
+
+        let hyperslab = |start: u64, count: u64| Selection::Hyperslab {
+            rank: 1,
+            form: Hyperslab::Regular(RegularHyperslab {
+                start: vec![start],
+                stride: vec![1],
+                count: vec![count],
+                block: vec![1],
+            }),
+        };
+        let bytes = |v: &[i32]| -> Vec<u8> { v.iter().flat_map(|x| x.to_le_bytes()).collect() };
+        let dir = std::env::temp_dir().join(format!(
+            "rust_hdf5_refresh_kept_sources_{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("f.h5");
+        {
+            let f = H5File::create(&path).unwrap();
+            f.new_dataset::<i32>()
+                .shape([4])
+                .create("x")
+                .unwrap()
+                .write_raw(&[90, 91, 92, 93])
+                .unwrap();
+            f.new_dataset::<i32>()
+                .shape([4])
+                .max_shape(&[None])
+                .chunk(&[2])
+                .create("src")
+                .unwrap()
+                .write_raw(&[0, 1, 2, 3])
+                .unwrap();
+            drop(
+                f.new_dataset::<i32>()
+                    .shape([4])
+                    .fill_value(-1)
+                    .virtual_mapping(Selection::All, ".", "src", hyperslab(0, 4))
+                    .create("v")
+                    .unwrap(),
+            );
+            drop(
+                f.new_dataset::<i32>()
+                    .shape([4])
+                    .max_shape(&[None])
+                    .fill_value(-1)
+                    .virtual_mapping(hyperslab(0, u64::MAX), ".", "src", hyperslab(0, u64::MAX))
+                    .create("u")
+                    .unwrap(),
+            );
+            f.close().unwrap();
+        }
+
+        let mut r = Hdf5Reader::open_with_locking(&path, FileLocking::Disabled).unwrap();
+        let access = DatasetAccess::default();
+        let _v = r.open_dataset_with("v", &access).unwrap().0;
+        let _u = r.open_dataset_with("u", &access).unwrap().0;
+        for _ in 0..2 {
+            assert_eq!(r.read_slice("v", &[0], &[4]).unwrap(), bytes(&[0, 1, 2, 3]));
+            assert_eq!(r.read_slice("u", &[0], &[4]).unwrap(), bytes(&[0, 1, 2, 3]));
+        }
+
+        {
+            let f = H5File::options()
+                .locking(FileLocking::Disabled)
+                .open_rw(&path)
+                .unwrap();
+            f.delete_dataset("x").unwrap();
+            f.new_dataset::<i32>()
+                .shape([4])
+                .create("a")
+                .unwrap()
+                .write_raw(&[50, 51, 52, 53])
+                .unwrap();
+            let src = f.dataset("src").unwrap();
+            src.append(&[4, 5, 6, 7]).unwrap();
+            src.write_slice(&[0], &[1], &[-1]).unwrap();
+            drop(src);
+            f.close().unwrap();
+        }
+        r.refresh().unwrap();
+
+        assert_eq!(
+            r.read_slice("v", &[0], &[4]).unwrap(),
+            bytes(&[-1, 1, 2, 3])
+        );
+        assert_eq!(
+            r.read_slice("u", &[0], &[8]).unwrap(),
+            bytes(&[-1, 1, 2, 3, 4, 5, 6, 7])
+        );
+        drop(r);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
