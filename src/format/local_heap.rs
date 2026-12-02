@@ -200,6 +200,21 @@ impl LocalHeapImage {
     }
 }
 
+/// The heap data block from `offset` to its end, or the error
+/// `H5HL_offset_into` fails with for an offset past it (H5HL.c:391 at
+/// eeba6ab8).
+pub fn local_heap_offset_into(heap_data: &[u8], offset: u64) -> FormatResult<&[u8]> {
+    let start = to_usize(offset)?;
+    if start >= heap_data.len() {
+        return Err(FormatError::InvalidData(format!(
+            "local heap offset {} out of range (heap size {})",
+            offset,
+            heap_data.len()
+        )));
+    }
+    Ok(&heap_data[start..])
+}
+
 /// Look up a null-terminated string in the heap data block by offset.
 ///
 /// `heap_data` is the raw bytes of the local heap data segment.
@@ -213,23 +228,9 @@ pub fn local_heap_get_string(heap_data: &[u8], offset: u64) -> FormatResult<Stri
 /// terminator: up to the end of the block if it has none, as
 /// `H5MM_strndup` bounds it.
 pub fn local_heap_get_bytes(heap_data: &[u8], offset: u64) -> FormatResult<&[u8]> {
-    let start = to_usize(offset)?;
-    if start >= heap_data.len() {
-        return Err(FormatError::InvalidData(format!(
-            "local heap offset {} out of range (heap size {})",
-            offset,
-            heap_data.len()
-        )));
-    }
-
-    // Find the null terminator
-    let end = heap_data[start..]
-        .iter()
-        .position(|&b| b == 0)
-        .map(|p| start + p)
-        .unwrap_or(heap_data.len());
-
-    Ok(&heap_data[start..end])
+    let bytes = local_heap_offset_into(heap_data, offset)?;
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    Ok(&bytes[..end])
 }
 
 // ======================================================================= tests

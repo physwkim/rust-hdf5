@@ -23,12 +23,12 @@ use std::cmp::Ordering;
 use crate::format::btree_v1::{check_child_level, BTreeV1Node};
 use crate::format::free_space::FreeSpaceClass;
 use crate::format::local_heap::{
-    check_free_list, local_heap_get_string, local_heap_header_size, LocalHeapHeader,
-    LocalHeapImage, LOCAL_HEAP_FREE_NULL,
+    check_free_list, local_heap_get_string, local_heap_header_size, local_heap_offset_into,
+    LocalHeapHeader, LocalHeapImage, LOCAL_HEAP_FREE_NULL,
 };
 use crate::format::superblock::{SymbolTableCache, SymbolTableEntry};
 use crate::format::symbol_table::SymbolTableNode;
-use crate::format::{FormatContext, FormatError, WalkedBlocks, UNDEF_ADDR};
+use crate::format::{FormatContext, FormatError, FormatResult, WalkedBlocks, UNDEF_ADDR};
 use crate::io::allocator::FileAllocator;
 use crate::io::file_handle::FileHandle;
 use crate::io::{FileMeta, IoError, IoResult};
@@ -432,22 +432,23 @@ impl StabLeaf {
     }
 
     /// `H5G__node_found`'s binary search for `name` (H5Gnode.c:476-490 at
-    /// eeba6ab8), and the link the entry it finds stands for
-    /// (`H5G__ent_to_link`, H5Gent.c:391): the index it finds, `None` when it
-    /// finds none, or why it fails, at an entry whose name does not read or
-    /// at a soft link found whose value does not.
+    /// eeba6ab8), which compares the bytes of each name it probes, and the
+    /// link the entry it finds stands for (`H5G__ent_to_link`, H5Gent.c:391):
+    /// the index it finds, `None` when it finds none, or why it fails, at an
+    /// entry whose name lies past the heap or at a soft link found whose
+    /// value does not read.
     fn search(&self, heap: &[u8], name: &str) -> Result<Option<usize>, String> {
-        let read = |offset: u64| local_heap_get_string(heap, offset).map_err(|e| e.to_string());
         let (mut lt, mut rt) = (0, self.entries.len());
         while lt < rt {
             let idx = (lt + rt) / 2;
             let entry = &self.entries[idx];
-            match name.cmp(read(entry.name_offset)?.as_str()) {
+            match strncmp_at(heap, entry.name_offset, name).map_err(|e| e.to_string())? {
                 Ordering::Less => rt = idx,
                 Ordering::Greater => lt = idx + 1,
                 Ordering::Equal => {
                     if let SymbolTableCache::SoftLink { value_offset } = entry.cache {
-                        read(value_offset as u64)?;
+                        local_heap_get_string(heap, value_offset as u64)
+                            .map_err(|e| e.to_string())?;
                     }
                     return Ok(Some(idx));
                 }
@@ -464,30 +465,26 @@ impl StabLeaf {
 /// `Less`.
 fn cmp3(heap: &[u8], lt: u64, name: &str, rt: u64) -> Ordering {
     match strncmp_at(heap, lt, name) {
-        Some(Ordering::Greater) => match strncmp_at(heap, rt, name) {
-            Some(Ordering::Greater) => Ordering::Greater,
-            Some(_) => Ordering::Equal,
-            None => Ordering::Less,
+        Ok(Ordering::Greater) => match strncmp_at(heap, rt, name) {
+            Ok(Ordering::Greater) => Ordering::Greater,
+            Ok(_) => Ordering::Equal,
+            Err(_) => Ordering::Less,
         },
         _ => Ordering::Less,
     }
 }
 
-/// `strncmp(name, heap + offset, heap.len() - offset)`, or `None` for an
-/// offset past the heap.
-fn strncmp_at(heap: &[u8], offset: u64, name: &str) -> Option<Ordering> {
-    let key = heap.get(usize::try_from(offset).ok()?..)?;
-    if key.is_empty() {
-        return None;
-    }
+/// `strncmp(name, heap + offset, heap.len() - offset)`, or why the offset
+/// does not read.
+fn strncmp_at(heap: &[u8], offset: u64, name: &str) -> FormatResult<Ordering> {
     let name = name.as_bytes();
-    for (i, &k) in key.iter().enumerate() {
+    for (i, &k) in local_heap_offset_into(heap, offset)?.iter().enumerate() {
         let n = name.get(i).copied().unwrap_or(0);
         if n != k || n == 0 {
-            return Some(n.cmp(&k));
+            return Ok(n.cmp(&k));
         }
     }
-    Some(Ordering::Equal)
+    Ok(Ordering::Equal)
 }
 
 /// Lay out and write a symbol table holding exactly `links`: a fresh one, or
