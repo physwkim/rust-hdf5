@@ -2551,12 +2551,15 @@ fn blosc_maxout(compcode: u32, neblock: usize) -> usize {
 const BLOSC_MAX_KEPT_BLOCK: usize = 16 * 2 * BLOSC_L1;
 
 /// The largest zstd workspace a thread keeps: a 512 KiB level-15 stream's,
-/// the largest any clevel under 9 compresses. A context built per stream
-/// faults its whole workspace in; on 48 threads that made frames of those
-/// streams 2.6 times slower, and frames of 1 MiB level-22 streams (18 MB
-/// workspaces) a fifth slower, where keeping theirs left 1 GB resident.
+/// the largest any clevel under 9 compresses, whatever its size on this
+/// target. A context built per stream faults its whole workspace in; on 48
+/// threads that made frames of those streams 2.6 times slower, and frames
+/// of 1 MiB level-22 streams (18 MB workspaces) a fifth slower, where
+/// keeping theirs left 1 GB resident.
 #[cfg(all(feature = "blosc", feature = "zstd"))]
-const BLOSC_MAX_KEPT_ZSTD: usize = 8_900_472;
+fn blosc_max_kept_zstd() -> usize {
+    zstd_workspace(15, 512 * 1024)
+}
 
 /// The workspace a `rust_zstd::Compressor` sizes its context to for one
 /// frame of `len` bytes at `level`: `ZSTD_estimateCCtxSize` of the
@@ -2599,7 +2602,7 @@ struct BloscCodecs {
     zlib: Option<(u32, flate2::Compress)>,
     #[cfg(feature = "deflate")]
     inflate: Option<zlib_rs::Inflate>,
-    /// With the level it compresses at; never past [`BLOSC_MAX_KEPT_ZSTD`].
+    /// With the level it compresses at; never past [`blosc_max_kept_zstd`].
     #[cfg(feature = "zstd")]
     zstd: Option<(i32, rust_zstd::Compressor)>,
     #[cfg(feature = "zstd")]
@@ -2868,7 +2871,7 @@ impl BloscCodecs {
                     ..Default::default()
                 };
                 let mut fresh;
-                let z = if zstd_workspace(level, src.len()) > BLOSC_MAX_KEPT_ZSTD {
+                let z = if zstd_workspace(level, src.len()) > blosc_max_kept_zstd() {
                     fresh = rust_zstd::Compressor::new(opts);
                     &mut fresh
                 } else {

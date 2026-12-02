@@ -207,26 +207,35 @@ fn a_block_past_the_largest_blosc_makes_is_not_kept() {
 /// stream of 512 KiB, whatever its level, and builds one for each larger
 /// stream: a frame compresses a second time with the allocations of a kept
 /// context at clevel 8 and 512 KiB and at clevel 9 and 256 KiB, and with
-/// those of a new one at clevel 9 and 256 KiB + 2.
+/// those of a new one at clevel 9 and 256 KiB + 2. The workspaces differ by
+/// pointer width (8,900,472, 5,499,894 and 9,694,198 bytes on 64-bit); the
+/// bound is the first on every width.
 #[cfg(feature = "zstd")]
 #[test]
 fn a_zstd_workspace_past_the_kept_bound_is_not_kept() {
     let _serial = serial();
-    let mut kept = Vec::new();
-    // (blosc clevel, its zstd level, frame and stream length, the workspace)
-    for (clevel, level, nbytes, workspace) in [
-        (8, 15, 512 * 1024, 8_900_472),
-        (9, 22, 256 * 1024, 5_499_894),
-        (9, 22, 256 * 1024 + 2, 9_694_198),
-    ] {
-        let data = image(nbytes);
-        let mut out = vec![0u8; nbytes + 16];
+    let workspace = |level, nbytes| {
         let mut z = rust_zstd::Compressor::new(rust_zstd::CompressOptions {
             level,
             ..Default::default()
         });
-        z.compress(&data, &mut Vec::new());
-        assert_eq!(z.workspace_sizes(), [workspace], "clevel {clevel}");
+        z.compress(&image(nbytes), &mut Vec::new());
+        match z.workspace_sizes()[..] {
+            [w] => w,
+            ref all => panic!("{all:?}"),
+        }
+    };
+    let bound = workspace(15, 512 * 1024);
+    let mut kept = Vec::new();
+    // (blosc clevel, its zstd level, frame and stream length)
+    for (clevel, level, nbytes) in [
+        (8, 15, 512 * 1024),
+        (9, 22, 256 * 1024),
+        (9, 22, 256 * 1024 + 2),
+    ] {
+        let data = image(nbytes);
+        let mut out = vec![0u8; nbytes + 16];
+        let within = workspace(level, nbytes) <= bound;
         let p = FilterPipeline {
             filters: vec![Filter {
                 id: FILTER_BLOSC,
@@ -243,7 +252,7 @@ fn a_zstd_workspace_past_the_kept_bound_is_not_kept() {
             }
         }
         // The steady state's allowance for one zstd stream.
-        kept.push(least <= 2);
+        kept.push((least <= 2, within));
     }
-    assert_eq!(kept, [true, true, false]);
+    assert_eq!(kept, [(true, true), (true, true), (false, false)]);
 }
