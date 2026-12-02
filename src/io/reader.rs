@@ -600,6 +600,9 @@ enum Unread {
     /// Only the names in these symbol-table B-tree child spans; any other
     /// name is found or absent as in a whole group.
     Spans(Vec<UnreadSpan>),
+    /// Only the names with these hashes, the dense name-index records whose
+    /// heap object did not read ([`crate::format::dense_link::DenseLinks`]).
+    Hashes(Vec<(u32, String)>),
 }
 
 /// A symbol-table B-tree child that did not read: `H5B_find_helper`
@@ -617,6 +620,7 @@ impl Unread {
         match self {
             Self::All(why) => why,
             Self::Spans(spans) => &spans[0].why,
+            Self::Hashes(hashes) => &hashes[0].1,
         }
     }
 
@@ -629,6 +633,13 @@ impl Unread {
                 .iter()
                 .find(|s| name > s.above.as_str() && name <= s.upto.as_str())
                 .map(|s| s.why.as_str()),
+            Self::Hashes(hashes) => {
+                let hash = crate::format::dense_link::name_hash(name);
+                hashes
+                    .iter()
+                    .find(|(h, _)| *h == hash)
+                    .map(|(_, why)| why.as_str())
+            }
         }
     }
 }
@@ -766,11 +777,16 @@ impl<'a> CatalogWalk<'a> {
             Ok(LinkForm::Dense(info)) => {
                 let ctx = self.meta.ctx;
                 match Hdf5Reader::read_dense_links(self.handle, &ctx, &info) {
-                    Ok(links) => {
-                        for link in links {
+                    Ok(dense) => {
+                        for link in dense.links {
                             self.link(link, prefix, depth);
                         }
-                        None
+                        let hashes: Vec<(u32, String)> = dense
+                            .unread
+                            .into_iter()
+                            .map(|(hash, e)| (hash, e.to_string()))
+                            .collect();
+                        (!hashes.is_empty()).then_some(Unread::Hashes(hashes))
                     }
                     Err(e) => Some(Unread::All(e.to_string())),
                 }
@@ -4670,7 +4686,7 @@ impl Hdf5Reader {
         handle: &FileHandle,
         ctx: &FormatContext,
         linfo: &LinkInfoMessage,
-    ) -> IoResult<Vec<LinkMessage>> {
+    ) -> IoResult<crate::format::dense_link::DenseLinks> {
         handle.load_metadata(|| {
             let mut br = HandleBlockReader { handle };
             Ok(crate::format::dense_link::read_dense_links(

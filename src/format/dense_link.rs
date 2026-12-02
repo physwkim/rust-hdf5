@@ -23,7 +23,7 @@ use crate::format::chunk_index::btree_v2::{
 };
 use crate::format::creation_order::CreationOrder;
 use crate::format::fractal_heap::{
-    collect_managed_blocks, read_heap_object, FractalHeapHeader, HeapFilters, HeapId, HeapParams,
+    collect_readable_blocks, FractalHeapHeader, HeapFilters, HeapId, HeapParams,
 };
 use crate::format::fractal_heap_write::{build_heap, HeapBlock};
 use crate::format::messages::link::LinkMessage;
@@ -51,13 +51,38 @@ pub fn name_hash(name: &str) -> u32 {
     checksum_metadata(name.as_bytes())
 }
 
+/// The links a group keeps in dense storage, as far as their heap objects
+/// read.
+#[derive(Debug, Default)]
+pub struct DenseLinks {
+    /// Every link whose heap object read, in name-index (hash) order, the
+    /// order `H5Literate2` walks with `H5_INDEX_NAME`.
+    pub links: Vec<LinkMessage>,
+    /// The name hash of each index record whose object did not read or
+    /// decode, with why. A lookup reads the object of a record only when its
+    /// hash equals the name's, to compare the names
+    /// (`H5G__dense_btree2_name_compare`, H5Gbtree2.c:219-240), so it fails
+    /// for a name with one of these hashes and for no other.
+    pub unread: Vec<(u32, FormatError)>,
+}
+
+impl DenseLinks {
+    /// Every link, or the first record that did not read.
+    pub fn whole(self) -> FormatResult<Vec<LinkMessage>> {
+        let Self { links, unread } = self;
+        match unread.into_iter().next() {
+            Some((_, error)) => Err(error),
+            None => Ok(links),
+        }
+    }
+}
+
 /// Read every link a group keeps in dense storage.
 ///
-/// Returns them in name-index (hash) order, the order `H5Literate2` walks with
-/// `H5_INDEX_NAME`. A `linfo` describing compact storage yields an empty
-/// vector; a record the reader cannot resolve to a heap object is an error,
-/// not a silent omission, so a partially-read group never masquerades as a
-/// complete one.
+/// A `linfo` describing compact storage yields none. A record whose object
+/// does not read is kept in [`DenseLinks::unread`], never dropped, so a
+/// partially-read group never masquerades as a complete one; a heap header
+/// or name index that does not read fails the whole read.
 ///
 /// The index is what is walked, not the heap: a link at or above the heap's
 /// `max_man_size` is a "huge" object living outside the managed blocks, and
@@ -67,9 +92,9 @@ pub fn read_dense_links<R: BlockReader>(
     linfo: &LinkInfoMessage,
     ctx: &FormatContext,
     reader: &mut R,
-) -> FormatResult<Vec<LinkMessage>> {
+) -> FormatResult<DenseLinks> {
     if linfo.fractal_heap_address == UNDEF_ADDR {
-        return Ok(Vec::new());
+        return Ok(DenseLinks::default());
     }
     if linfo.name_btree_address == UNDEF_ADDR {
         return Err(FormatError::InvalidData(
@@ -78,7 +103,7 @@ pub fn read_dense_links<R: BlockReader>(
     }
 
     let heap = FractalHeapHeader::read(linfo.fractal_heap_address, ctx, reader)?;
-    let blocks = collect_managed_blocks(&heap, ctx, reader)?;
+    let blocks = collect_readable_blocks(&heap, ctx, reader);
 
     let bt2_buf = reader.read_block(linfo.name_btree_address, Bt2Header::disk_size(ctx) as u64)?;
     let bt2 = Bt2Header::decode(&bt2_buf, ctx)?;
@@ -97,13 +122,18 @@ pub fn read_dense_links<R: BlockReader>(
 
     let records = collect_btree_v2_records(&bt2, ctx, reader)?;
     let rec_size = bt2.record_size as usize;
-    let mut links = Vec::with_capacity(records.len() / rec_size);
+    let mut dense = DenseLinks::default();
     for rec in records.chunks_exact(rec_size) {
-        let id = HeapId::parse(&rec[4..4 + FHEAP_ID_LEN], &heap, ctx)?;
-        let bytes = read_heap_object(&id, &heap, ctx, &blocks, reader)?;
-        links.push(LinkMessage::decode(&bytes, ctx)?.0);
+        let hash = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
+        let link = HeapId::parse(&rec[4..4 + FHEAP_ID_LEN], &heap, ctx)
+            .and_then(|id| blocks.object(&id, &heap, ctx, reader))
+            .and_then(|bytes| Ok(LinkMessage::decode(&bytes, ctx)?.0));
+        match link {
+            Ok(link) => dense.links.push(link),
+            Err(e) => dense.unread.push((hash, e)),
+        }
     }
-    Ok(links)
+    Ok(dense)
 }
 
 /// Dense storage laid out for a group: what its header must say, and what must
@@ -330,7 +360,10 @@ mod tests {
             let at = block.addr as usize;
             file.bytes[at..at + block.image.len()].copy_from_slice(&block.image);
         }
-        let read = read_dense_links(&dense.linfo, &ctx(), &mut file).unwrap();
+        let read = read_dense_links(&dense.linfo, &ctx(), &mut file)
+            .unwrap()
+            .whole()
+            .unwrap();
         (file, dense, read)
     }
 
@@ -339,6 +372,8 @@ mod tests {
         let mut file = MemFile::new();
         assert!(
             read_dense_links(&LinkInfoMessage::compact(), &ctx(), &mut file)
+                .unwrap()
+                .whole()
                 .unwrap()
                 .is_empty()
         );

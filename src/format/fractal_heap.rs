@@ -644,6 +644,27 @@ struct HeapWalk {
     /// rather than from the bytes read back, so a block that reads short at
     /// end of file is still freed whole.
     extents: Vec<(u64, u64)>,
+    /// Every block that did not read, in walk order; the walk goes on past
+    /// each.
+    unread: Vec<UnreadBlock>,
+}
+
+impl HeapWalk {
+    /// The walk, or the first block that did not read.
+    fn whole(mut self) -> FormatResult<Self> {
+        if self.unread.is_empty() {
+            return Ok(self);
+        }
+        Err(self.unread.swap_remove(0).error)
+    }
+}
+
+/// A block of the doubling table that did not read, and the span of the heap
+/// address space it would have held.
+#[derive(Debug)]
+struct UnreadBlock {
+    span: std::ops::Range<u64>,
+    error: FormatError,
 }
 
 /// Walk a fractal heap and return every managed direct block.
@@ -655,7 +676,55 @@ pub fn collect_managed_blocks<R: BlockReader>(
     if header.man_nobjs == 0 {
         return Ok(Vec::new());
     }
-    Ok(walk_doubling_table(header, ctx, reader)?.blocks)
+    Ok(walk_doubling_table(header, ctx, reader).whole()?.blocks)
+}
+
+/// The managed direct blocks of a heap that read, and the heap-space span of
+/// each block that did not.
+#[derive(Debug, Default)]
+pub struct ReadableBlocks {
+    blocks: Vec<ManagedBlock>,
+    unread: Vec<UnreadBlock>,
+}
+
+impl ReadableBlocks {
+    /// Read the object `id` names. libhdf5 reads a managed object through
+    /// only the indirect blocks above it and the direct block holding it
+    /// (`H5HF__man_dblock_locate`, H5HFdblock.c:495-557), so a block that
+    /// did not read fails only the objects in its span.
+    pub fn object<R: BlockReader>(
+        &self,
+        id: &HeapId,
+        header: &FractalHeapHeader,
+        ctx: &FormatContext,
+        reader: &mut R,
+    ) -> FormatResult<Vec<u8>> {
+        if let HeapId::Managed { offset, .. } = *id {
+            if let Some(block) = self.unread.iter().find(|b| b.span.contains(&offset)) {
+                return Err(FormatError::InvalidData(format!(
+                    "the fractal heap block holding offset {offset} does not read: {}",
+                    block.error
+                )));
+            }
+        }
+        read_heap_object(id, header, ctx, &self.blocks, reader)
+    }
+}
+
+/// Walk a fractal heap, going on past every block that does not read.
+pub fn collect_readable_blocks<R: BlockReader>(
+    header: &FractalHeapHeader,
+    ctx: &FormatContext,
+    reader: &mut R,
+) -> ReadableBlocks {
+    if header.man_nobjs == 0 {
+        return ReadableBlocks::default();
+    }
+    let walk = walk_doubling_table(header, ctx, reader);
+    ReadableBlocks {
+        blocks: walk.blocks,
+        unread: walk.unread,
+    }
 }
 
 /// Every file extent a fractal heap occupies: its header block, the indirect
@@ -677,7 +746,7 @@ pub fn collect_heap_extents<R: BlockReader>(
 
     let header = FractalHeapHeader::read(heap_addr, ctx, reader)?;
     let mut extents = vec![(heap_addr, header.encoded_size(ctx) as u64)];
-    extents.extend(walk_doubling_table(&header, ctx, reader)?.extents);
+    extents.extend(walk_doubling_table(&header, ctx, reader).whole()?.extents);
 
     if header.huge_nobjs > 0 {
         if header.huge_ids_direct {
@@ -704,9 +773,9 @@ fn walk_doubling_table<R: BlockReader>(
     header: &FractalHeapHeader,
     ctx: &FormatContext,
     reader: &mut R,
-) -> FormatResult<HeapWalk> {
+) -> HeapWalk {
     if header.table_addr == UNDEF_ADDR {
-        return Ok(HeapWalk::default());
+        return HeapWalk::default();
     }
 
     let mut walker = DoublingTableWalker {
@@ -718,18 +787,23 @@ fn walk_doubling_table<R: BlockReader>(
         walked: WalkedBlocks::default(),
     };
 
-    if header.curr_root_rows == 0 {
+    let root = if header.curr_root_rows == 0 {
         let size = header.start_block_size;
         let stored = header
             .io_filters
             .as_ref()
             .map_or((size, 0), |f| (f.root_direct_size, f.root_filter_mask));
-        walker.read_direct_block(header.table_addr, size, stored)?;
+        walker.read_direct_block(header.table_addr, size, stored)
     } else {
-        walker.walk_indirect_block(header.table_addr, header.curr_root_rows as u32, 0)?;
+        walker.walk_indirect_block(header.table_addr, header.curr_root_rows as u32, 0)
+    };
+    if let Err(error) = root {
+        walker.walk.unread.push(UnreadBlock {
+            span: 0..u64::MAX,
+            error,
+        });
     }
-
-    Ok(walker.walk)
+    walker.walk
 }
 
 /// The header, file context, reader and shared block budget a doubling-table
@@ -1122,6 +1196,7 @@ impl<R: BlockReader> DoublingTableWalker<'_, R> {
 
         // Skip prefix: signature(4) + version(1) + heap header address(sa)
         //              + block offset(heap_off_size).
+        let block_offset = read_uint(&buf[4 + 1 + sa..], header.heap_off_size as usize);
         let mut pos = 4 + 1 + sa + header.heap_off_size as usize;
 
         let ss = ctx.sizeof_size as usize;
@@ -1147,24 +1222,28 @@ impl<R: BlockReader> DoublingTableWalker<'_, R> {
                 continue;
             }
 
-            if row < header.max_direct_rows as usize {
+            let block_size = header
+                .row_block_size
+                .get(row)
+                .copied()
+                .unwrap_or(header.start_block_size);
+            let child = if row < header.max_direct_rows as usize {
                 // Direct-block child.
-                let size = header
-                    .row_block_size
-                    .get(row)
-                    .copied()
-                    .unwrap_or(header.start_block_size);
-                self.read_direct_block(child_addr, size, stored.unwrap_or((size, 0)))?;
+                self.read_direct_block(child_addr, block_size, stored.unwrap_or((block_size, 0)))
             } else {
                 // Indirect-block child. Its row count is derived from the row's
                 // block size (see H5HFhdr.c / H5HF__dtable_size_to_rows).
-                let block_size = header
-                    .row_block_size
-                    .get(row)
-                    .copied()
-                    .unwrap_or(header.start_block_size);
                 let child_nrows = indirect_nrows(header, block_size);
-                self.walk_indirect_block(child_addr, child_nrows, depth + 1)?;
+                self.walk_indirect_block(child_addr, child_nrows, depth + 1)
+            };
+            if let Err(error) = child {
+                let start = block_offset
+                    .saturating_add(header.row_block_off.get(row).copied().unwrap_or_default())
+                    .saturating_add((entry % width) as u64 * block_size);
+                self.walk.unread.push(UnreadBlock {
+                    span: start..start.saturating_add(block_size),
+                    error,
+                });
             }
         }
 

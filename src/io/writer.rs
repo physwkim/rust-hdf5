@@ -3394,6 +3394,7 @@ impl<'a> ReopenWalk<'a> {
                 // the header messages alone emitted it empty, orphaning every
                 // object below it.
                 let dense = crate::io::reader::Hdf5Reader::read_dense_links(handle, ctx, &li)
+                    .and_then(|dense| Ok(dense.whole()?))
                     .map_err(|e| format!("its dense link storage does not read: {e}"))?;
                 // Re-encoded rather than carried as bytes: a heap object is
                 // not a header message, so there are no message bytes to
