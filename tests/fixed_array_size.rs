@@ -1,7 +1,8 @@
-//! The fixed array chunk index is sized from its element count: a creation
-//! whose data block cannot be built is refused, and a header claiming more
-//! elements than the file holds is kept by its bytes on a read-write open
-//! instead of sizing the rebuild.
+//! The fixed array chunk index is sized from its element count: libhdf5
+//! creates it with the dataset's first chunk, so a dataset whose data block
+//! cannot be built is created and refused at that write, and a header
+//! claiming more elements than the file holds is kept by its bytes on a
+//! read-write open instead of sizing the rebuild.
 
 use std::path::{Path, PathBuf};
 
@@ -16,28 +17,34 @@ fn path(tag: &str) -> PathBuf {
 }
 
 #[test]
-fn a_fixed_array_too_large_to_build_is_refused_and_leaves_its_name_free() {
+fn a_fixed_array_too_large_to_build_is_refused_at_its_first_write() {
     let p = path("create");
     let f = H5File::create(&p).unwrap();
-    assert!(f
+    let wide = f
         .new_dataset::<u64>()
         .shape([1usize << 62])
         .chunk(&[1])
-        .create("x")
-        .is_err());
-    assert!(f
+        .create("wide")
+        .unwrap();
+    let err = wide.write_slice(&[0], &[1], &[1u64]).unwrap_err();
+    assert!(err.to_string().contains("fixed array"), "{err}");
+    let long = f
         .new_dataset::<u8>()
         .shape([1usize << 58])
         .chunk(&[1])
-        .create("x")
-        .is_err());
-    assert!(f
+        .create("long")
+        .unwrap();
+    let err = long.write_slice(&[0], &[1], &[1u8]).unwrap_err();
+    assert!(err.to_string().contains("fixed array"), "{err}");
+    let filtered = f
         .new_dataset::<u8>()
         .shape([1usize << 59])
         .chunk(&[1])
         .deflate(1)
-        .create("x")
-        .is_err());
+        .create("filtered")
+        .unwrap();
+    let err = filtered.write_slice(&[0], &[1], &[1u8]).unwrap_err();
+    assert!(err.to_string().contains("fixed array"), "{err}");
     f.new_dataset::<u64>()
         .shape([2])
         .chunk(&[1])
@@ -49,6 +56,7 @@ fn a_fixed_array_too_large_to_build_is_refused_and_leaves_its_name_free() {
 
     let f = H5File::open(&p).unwrap();
     assert_eq!(f.dataset("x").unwrap().read_raw::<u64>().unwrap(), [3, 4]);
+    assert_eq!(f.dataset("wide").unwrap().shape(), [1usize << 62]);
     drop(f);
     std::fs::remove_file(&p).ok();
 }

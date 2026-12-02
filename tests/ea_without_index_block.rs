@@ -15,7 +15,8 @@ fn path(tag: &str) -> PathBuf {
 }
 
 /// An unlimited `u8` dataset of four one-element chunks, deflated when
-/// `filtered`, whose index header names no index block.
+/// `filtered`, whose index header names no index block. The header exists
+/// once a chunk is stored, so the chunks are written before the patch.
 fn write_without_index_block(p: &Path, filtered: bool) {
     let f = H5File::create(p).unwrap();
     let b = f
@@ -24,7 +25,7 @@ fn write_without_index_block(p: &Path, filtered: bool) {
         .chunk(&[1])
         .max_shape(&[None]);
     let b = if filtered { b.deflate(1) } else { b };
-    b.create("d").unwrap();
+    b.create("d").unwrap().write_raw(&[0u8; 4]).unwrap();
     f.close().unwrap();
 
     let mut b = std::fs::read(p).unwrap();

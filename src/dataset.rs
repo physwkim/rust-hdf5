@@ -7520,6 +7520,7 @@ mod tests {
             let entry = &m
                 .chunked
                 .as_ref()
+                .and_then(crate::io::writer::IndexState::allocated)
                 .unwrap()
                 .filt_iblk
                 .as_ref()

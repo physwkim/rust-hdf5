@@ -678,7 +678,7 @@ impl SwmrWriter {
                 Some(fa) => Some(crate::io::chunk_grid::index_grid(
                     &m.dataspace.dims,
                     m.dataspace.max_dims.as_deref(),
-                    &fa.chunk_dims,
+                    fa.chunk_dims(),
                 )?),
                 None => None,
             }

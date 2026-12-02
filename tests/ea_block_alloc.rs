@@ -41,7 +41,8 @@ fn refresh_ohdr_checksum(bytes: &mut [u8], at: usize) {
 /// An unlimited `u8` dataset of four one-element chunks whose index counts
 /// elements in 62 bits with two-element data block pages, so that the
 /// super block for chunk `2^62 - 12` carries a 2^58-byte page bitmap. Its
-/// index block is left for the first write to create, at the new geometry.
+/// index block is left for the first write to create, at the new geometry;
+/// the header exists once a chunk is stored, so they are written first.
 #[test]
 fn a_block_larger_than_memory_is_refused() {
     let p = path("sblk");
@@ -51,6 +52,8 @@ fn a_block_larger_than_memory_is_refused() {
         .chunk(&[1])
         .max_shape(&[None])
         .create("d")
+        .unwrap()
+        .write_raw(&[0u8; 4])
         .unwrap();
     f.close().unwrap();
 

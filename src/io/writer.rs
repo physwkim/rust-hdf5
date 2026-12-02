@@ -37,7 +37,7 @@ use crate::format::messages::attribute::{
     AttributeEntry, AttributeMessage, ATTR_FLAG_SPACE_SHARED, ATTR_FLAG_TYPE_SHARED,
 };
 use crate::format::messages::data_layout::{
-    DataLayoutMessage, EarrayParams, FixedArrayParams, LAYOUT_VERSION_DEFAULT,
+    Bt2Params, DataLayoutMessage, EarrayParams, FixedArrayParams, LAYOUT_VERSION_DEFAULT,
 };
 use crate::format::messages::dataspace::DataspaceMessage;
 use crate::format::messages::datatype::{ByteOrder, DatatypeMessage, ReferenceKind};
@@ -1035,11 +1035,11 @@ pub struct DatasetInfo {
     /// compact dataset also has.
     pub virtual_storage: Option<VirtualStorage>,
     /// Chunked storage info (None for contiguous).
-    pub chunked: Option<ChunkedDatasetInfo>,
+    pub chunked: Option<IndexState<EaPlan, ChunkedDatasetInfo>>,
     /// Fixed array chunked storage info.
-    pub fixed_array: Option<FixedArrayDatasetInfo>,
+    pub fixed_array: Option<IndexState<FaPlan, FixedArrayDatasetInfo>>,
     /// B-tree v2 chunked storage info.
-    pub btree_v2: Option<Bt2DatasetInfo>,
+    pub btree_v2: Option<IndexState<Bt2Plan, Bt2DatasetInfo>>,
     /// Implicit (no structure) chunked storage info.
     pub implicit: Option<ImplicitDatasetInfo>,
     /// Single-chunk chunked storage info: the whole (fixed) dataspace is
@@ -1158,9 +1158,9 @@ impl DatasetInfo {
 
     fn chunk_dims(&self) -> Option<&[u64]> {
         let dims = match self.chunk_index_kind()? {
-            ChunkIndexKind::ExtensibleArray => &self.chunked.as_ref()?.chunk_dims,
-            ChunkIndexKind::FixedArray => &self.fixed_array.as_ref()?.chunk_dims,
-            ChunkIndexKind::BtreeV2 => &self.btree_v2.as_ref()?.chunk_dims,
+            ChunkIndexKind::ExtensibleArray => self.chunked.as_ref()?.chunk_dims(),
+            ChunkIndexKind::FixedArray => self.fixed_array.as_ref()?.chunk_dims(),
+            ChunkIndexKind::BtreeV2 => self.btree_v2.as_ref()?.chunk_dims(),
             ChunkIndexKind::Implicit => &self.implicit.as_ref()?.chunk_dims,
             ChunkIndexKind::SingleChunk => &self.single_chunk.as_ref()?.chunk_dims,
             ChunkIndexKind::BtreeV1 => &self.btree_v1.as_ref()?.chunk_dims,
@@ -1300,20 +1300,34 @@ impl DatasetInfo {
     fn index_unflushed(&self) -> Option<bool> {
         self.chunked
             .as_ref()
-            .map(|c| c.unflushed)
-            .or(self.fixed_array.as_ref().map(|f| f.unflushed))
-            .or(self.btree_v2.as_ref().map(|b| b.unflushed))
+            .map(|c| c.allocated().is_some_and(|c| c.unflushed))
+            .or(self
+                .fixed_array
+                .as_ref()
+                .map(|f| f.allocated().is_some_and(|f| f.unflushed)))
+            .or(self
+                .btree_v2
+                .as_ref()
+                .map(|b| b.allocated().is_some_and(|b| b.unflushed)))
             .or(self.btree_v1.as_ref().map(|b| b.unflushed))
     }
 
     /// Whether this session wrote chunk data or changed the extent.
     fn storage_dirty(&self) -> bool {
-        self.chunked.as_ref().is_some_and(|c| c.chunks_written > 0)
+        self.chunked
+            .as_ref()
+            .and_then(IndexState::allocated)
+            .is_some_and(|c| c.chunks_written > 0)
             || self
                 .fixed_array
                 .as_ref()
+                .and_then(IndexState::allocated)
                 .is_some_and(|f| f.chunks_written > 0)
-            || self.btree_v2.as_ref().is_some_and(|b| b.chunks_written > 0)
+            || self
+                .btree_v2
+                .as_ref()
+                .and_then(IndexState::allocated)
+                .is_some_and(|b| b.chunks_written > 0)
             || self.btree_v1.as_ref().is_some_and(|b| b.chunks_written > 0)
             || self
                 .single_chunk
@@ -1371,31 +1385,46 @@ impl DatasetInfo {
             dims
         };
         if let Some(ref chunked) = self.chunked {
+            let (params, addr) = match chunked {
+                IndexState::Unallocated(p) => (p.earray_params.clone(), UNDEF_ADDR),
+                IndexState::Allocated(c) => (c.earray_params.clone(), c.ea_header_addr),
+            };
             DataLayoutMessage::chunked_v4_earray(
                 self.layout_version,
-                layout_dims(&chunked.chunk_dims),
-                chunked.earray_params.clone(),
-                chunked.ea_header_addr,
+                layout_dims(chunked.chunk_dims()),
+                params,
+                addr,
             )
             .with_dont_filter_partial_bound_chunks(self.dont_filter_partial_bound_chunks)
         } else if let Some(ref fa) = self.fixed_array {
+            let (params, addr) = match fa {
+                IndexState::Unallocated(p) => (p.farray_params.clone(), UNDEF_ADDR),
+                IndexState::Allocated(f) => (f.farray_params.clone(), f.fa_header_addr),
+            };
             DataLayoutMessage::chunked_v4_farray(
                 self.layout_version,
-                layout_dims(&fa.chunk_dims),
-                fa.farray_params.clone(),
-                fa.fa_header_addr,
+                layout_dims(fa.chunk_dims()),
+                params,
+                addr,
             )
             .with_dont_filter_partial_bound_chunks(self.dont_filter_partial_bound_chunks)
         } else if let Some(ref bt2) = self.btree_v2 {
+            let (params, addr) = match bt2 {
+                IndexState::Unallocated(p) => (p.params.clone(), UNDEF_ADDR),
+                IndexState::Allocated(b) => (
+                    Bt2Params {
+                        node_size: b.index.node_size,
+                        split_percent: b.index.split_percent,
+                        merge_percent: b.index.merge_percent,
+                    },
+                    b.bt2_header_addr,
+                ),
+            };
             DataLayoutMessage::chunked_v4_btree_v2(
                 self.layout_version,
-                layout_dims(&bt2.chunk_dims),
-                crate::format::messages::data_layout::Bt2Params {
-                    node_size: bt2.index.node_size,
-                    split_percent: bt2.index.split_percent,
-                    merge_percent: bt2.index.merge_percent,
-                },
-                bt2.bt2_header_addr,
+                layout_dims(bt2.chunk_dims()),
+                params,
+                addr,
             )
             .with_dont_filter_partial_bound_chunks(self.dont_filter_partial_bound_chunks)
         } else if let Some(ref imp) = self.implicit {
@@ -1480,6 +1509,104 @@ impl DatasetInfo {
         self.nlink_written = nlink;
     }
 }
+
+/// A chunk index the file holds no structure for yet, or the one it holds.
+/// libhdf5 creates the structure when the dataset's first chunk is stored
+/// (`H5D__alloc_storage`, H5Dint.c:2351-2362 at eeba6ab8; at create only
+/// for early allocation of a non-empty extent) and records an undefined
+/// index address in the layout until then.
+pub enum IndexState<P, T> {
+    /// No structure in the file: what the first chunk creates it from.
+    Unallocated(P),
+    /// The structure the file holds.
+    Allocated(T),
+}
+
+impl<P: IndexShape, T: IndexShape> IndexState<P, T> {
+    pub(crate) fn chunk_dims(&self) -> &[u64] {
+        match self {
+            Self::Unallocated(p) => p.chunk_dims(),
+            Self::Allocated(t) => t.chunk_dims(),
+        }
+    }
+}
+
+impl<P, T> IndexState<P, T> {
+    pub(crate) fn allocated(&self) -> Option<&T> {
+        match self {
+            Self::Allocated(t) => Some(t),
+            Self::Unallocated(_) => None,
+        }
+    }
+
+    pub(crate) fn allocated_mut(&mut self) -> Option<&mut T> {
+        match self {
+            Self::Allocated(t) => Some(t),
+            Self::Unallocated(_) => None,
+        }
+    }
+
+    /// The index, first created from its plan by `create` if the file holds
+    /// none yet. Creating it gives the layout message an index address, so
+    /// it sets `header_dirty`, as `H5D__alloc_storage` marks the layout
+    /// (H5Dint.c:2460-2463).
+    fn allocate(
+        &mut self,
+        header_dirty: &mut bool,
+        create: impl FnOnce(&P) -> IoResult<T>,
+    ) -> IoResult<&mut T> {
+        if let Self::Unallocated(plan) = self {
+            *self = Self::Allocated(create(plan)?);
+            *header_dirty = true;
+        }
+        match self {
+            Self::Allocated(t) => Ok(t),
+            Self::Unallocated(_) => unreachable!("allocated above"),
+        }
+    }
+}
+
+/// The chunk shape an [`IndexState`] has in either state.
+pub trait IndexShape {
+    fn chunk_dims(&self) -> &[u64];
+}
+
+/// What an extensible-array index is created from.
+pub struct EaPlan {
+    pub chunk_dims: Vec<u64>,
+    pub earray_params: EarrayParams,
+}
+
+/// What a fixed-array index is created from; the array is sized from the
+/// dataset's maximum extent when it is.
+pub struct FaPlan {
+    pub chunk_dims: Vec<u64>,
+    pub farray_params: FixedArrayParams,
+}
+
+/// What a v2-B-tree index is created from.
+pub struct Bt2Plan {
+    pub chunk_dims: Vec<u64>,
+    pub params: Bt2Params,
+}
+
+macro_rules! index_shape {
+    ($($t:ty),*) => {$(
+        impl IndexShape for $t {
+            fn chunk_dims(&self) -> &[u64] {
+                &self.chunk_dims
+            }
+        }
+    )*};
+}
+index_shape!(
+    EaPlan,
+    FaPlan,
+    Bt2Plan,
+    ChunkedDatasetInfo,
+    FixedArrayDatasetInfo,
+    Bt2DatasetInfo
+);
 
 /// Runtime metadata for a chunked dataset.
 pub struct ChunkedDatasetInfo {
@@ -3913,12 +4040,51 @@ fn rebuild_dataset(
             index_type,
             earray_params,
             farray_params,
+            bt2_params,
             single_chunk_filter,
             ..
         } => {
+            use crate::format::messages::data_layout::ChunkIndexType;
             let real_chunk_dims: Vec<u64> = chunk_dims[..chunk_dims.len() - 1].to_vec();
 
-            if *index_type == crate::format::messages::data_layout::ChunkIndexType::ExtensibleArray
+            // No index structure in the file yet: the first chunk creates it
+            // from the layout's parameters, as `H5D__alloc_storage` does
+            // (H5Dint.c:2351-2362 at eeba6ab8).
+            if *index_address == UNDEF_ADDR
+                && matches!(
+                    index_type,
+                    ChunkIndexType::ExtensibleArray
+                        | ChunkIndexType::FixedArray
+                        | ChunkIndexType::BTreeV2
+                )
+            {
+                let chunk_dims = real_chunk_dims;
+                match index_type {
+                    ChunkIndexType::ExtensibleArray => {
+                        if let Some(params) = earray_params {
+                            info.chunked = Some(IndexState::Unallocated(EaPlan {
+                                chunk_dims,
+                                earray_params: params.clone(),
+                            }));
+                        }
+                    }
+                    ChunkIndexType::FixedArray => {
+                        info.fixed_array = Some(IndexState::Unallocated(FaPlan {
+                            chunk_dims,
+                            farray_params: farray_params
+                                .clone()
+                                .unwrap_or_else(FixedArrayParams::default_params),
+                        }));
+                    }
+                    _ => {
+                        info.btree_v2 = Some(IndexState::Unallocated(Bt2Plan {
+                            chunk_dims,
+                            params: bt2_params.clone().unwrap_or_else(Bt2Params::default_params),
+                        }));
+                    }
+                }
+            } else if *index_type
+                == crate::format::messages::data_layout::ChunkIndexType::ExtensibleArray
             {
                 if let Some(params) = earray_params {
                     let ep = EarrayParams {
@@ -4024,7 +4190,7 @@ fn rebuild_dataset(
                             ))
                         })?;
 
-                    info.chunked = Some(ChunkedDatasetInfo {
+                    info.chunked = Some(IndexState::Allocated(ChunkedDatasetInfo {
                         chunk_dims: real_chunk_dims,
                         earray_params: ep,
                         ea_header_addr: *index_address,
@@ -4035,7 +4201,7 @@ fn rebuild_dataset(
                         filt_iblk,
                         chunk_size_len,
                         ea_cache: EaCache::default(),
-                    });
+                    }));
                 }
             } else if *index_type
                 == crate::format::messages::data_layout::ChunkIndexType::FixedArray
@@ -4073,7 +4239,7 @@ fn rebuild_dataset(
                     Ok::<_, crate::io::IoError>(Some((fa_header, fa_dblk)))
                 })?;
                 if let Some((fa_header, fa_dblk)) = loaded {
-                    info.fixed_array = Some(FixedArrayDatasetInfo {
+                    info.fixed_array = Some(IndexState::Allocated(FixedArrayDatasetInfo {
                         chunk_dims: real_chunk_dims,
                         fa_header_addr: *index_address,
                         fa_dblk_addr: fa_header.data_blk_addr,
@@ -4086,7 +4252,7 @@ fn rebuild_dataset(
                         // EA reconstruction above.
                         chunks_written: 0,
                         unflushed: false,
-                    });
+                    }));
                 }
             } else if *index_type == crate::format::messages::data_layout::ChunkIndexType::BTreeV2 {
                 use crate::format::chunk_index::btree_v2::{
@@ -4195,14 +4361,14 @@ fn rebuild_dataset(
                             }
                         }
                     }
-                    info.btree_v2 = Some(Bt2DatasetInfo {
+                    info.btree_v2 = Some(IndexState::Allocated(Bt2DatasetInfo {
                         chunk_dims: real_chunk_dims,
                         bt2_header_addr: *index_address,
                         nodes,
                         index,
                         chunks_written: 0,
                         unflushed: false,
-                    });
+                    }));
                 }
             } else if *index_type == crate::format::messages::data_layout::ChunkIndexType::Implicit
             {
@@ -8943,7 +9109,11 @@ impl Hdf5Writer {
         let ds = self.ds(index);
         let mut m = ds.lock();
         let is_filtered = m.filter_pipeline.is_some();
+        // An index the file never got has nothing to free.
         if let Some(c) = m.chunked.take() {
+            let IndexState::Allocated(c) = c else {
+                return Ok(());
+            };
             let k = EaCodec::new(&c, m.datatype.element_size() as u64)?;
             let (sa, bits) = (self.ctx.sizeof_addr, k.max_nelmts_bits);
             let dblk_size =
@@ -9011,6 +9181,9 @@ impl Hdf5Writer {
             return Ok(());
         }
         if let Some(fa) = m.fixed_array.take() {
+            let IndexState::Allocated(fa) = fa else {
+                return Ok(());
+            };
             self.allocator.free(
                 fa.fa_dblk_addr,
                 fixed_array_dblk_disk_size(&self.ctx, &fa.fa_header)?,
@@ -9060,6 +9233,9 @@ impl Hdf5Writer {
             return Ok(());
         }
         if let Some(bt2) = m.btree_v2.take() {
+            let IndexState::Allocated(bt2) = bt2 else {
+                return Ok(());
+            };
             let tree = bt2.index.build_tree(&self.ctx);
             for node in &bt2.nodes {
                 self.allocator
@@ -9082,9 +9258,9 @@ impl Hdf5Writer {
         let ds = self.ds(index);
         let m = ds.lock();
         m.chunk_index_kind().map(|kind| match kind {
-            ChunkIndexKind::ExtensibleArray => m.chunked.as_ref().unwrap().chunk_dims.clone(),
-            ChunkIndexKind::FixedArray => m.fixed_array.as_ref().unwrap().chunk_dims.clone(),
-            ChunkIndexKind::BtreeV2 => m.btree_v2.as_ref().unwrap().chunk_dims.clone(),
+            ChunkIndexKind::ExtensibleArray => m.chunked.as_ref().unwrap().chunk_dims().to_vec(),
+            ChunkIndexKind::FixedArray => m.fixed_array.as_ref().unwrap().chunk_dims().to_vec(),
+            ChunkIndexKind::BtreeV2 => m.btree_v2.as_ref().unwrap().chunk_dims().to_vec(),
             ChunkIndexKind::Implicit => m.implicit.as_ref().unwrap().chunk_dims.clone(),
             ChunkIndexKind::SingleChunk => m.single_chunk.as_ref().unwrap().chunk_dims.clone(),
             ChunkIndexKind::BtreeV1 => m.btree_v1.as_ref().unwrap().chunk_dims.clone(),
@@ -13066,50 +13242,6 @@ impl Hdf5Writer {
             validate_chunk_geometry(dims, max_dims, chunk_dims, datatype.element_size() as u64)?;
         ensure_at_most_one_unlimited(max_dims)?;
         let layout_version = self.chunk_layout_version(false, chunk_bytes);
-        let earray_params = EarrayParams::default_params();
-        let ndblk_addrs = compute_ndblk_addrs(earray_params.sup_blk_min_data_ptrs)?;
-        let nsblk_addrs = compute_nsblk_addrs(
-            earray_params.idx_blk_elmts,
-            earray_params.data_blk_min_elmts,
-            earray_params.sup_blk_min_data_ptrs,
-            earray_params.max_nelmts_bits,
-        )?;
-
-        // Create EA header
-        let mut ea_header = ExtensibleArrayHeader::new_for_chunks(&self.ctx);
-        ea_header.max_nelmts_bits = earray_params.max_nelmts_bits;
-        ea_header.idx_blk_elmts = earray_params.idx_blk_elmts;
-        ea_header.data_blk_min_elmts = earray_params.data_blk_min_elmts;
-        ea_header.sup_blk_min_data_ptrs = earray_params.sup_blk_min_data_ptrs;
-        ea_header.max_dblk_page_nelmts_bits = earray_params.max_dblk_page_nelmts_bits;
-
-        // Allocate and write EA header (placeholder, will be updated)
-        let hdr_encoded = ea_header.encode(&self.ctx);
-        let ea_header_addr = self
-            .allocator
-            .allocate(hdr_encoded.len() as u64, FreeSpaceClass::Metadata);
-
-        // Create EA index block with pre-allocated super block address slots
-        let ea_iblk = ExtensibleArrayIndexBlock::new(
-            ea_header_addr,
-            earray_params.idx_blk_elmts,
-            ndblk_addrs,
-            nsblk_addrs,
-        );
-
-        // Allocate and write EA index block
-        let iblk_encoded = ea_iblk.encode(&self.ctx);
-        let ea_iblk_addr = self
-            .allocator
-            .allocate(iblk_encoded.len() as u64, FreeSpaceClass::Metadata);
-
-        // Update header with index block address
-        ea_header.idx_blk_addr = ea_iblk_addr;
-
-        // Write both to disk
-        let hdr_encoded = ea_header.encode(&self.ctx);
-        self.handle.write_at(ea_header_addr, &hdr_encoded)?;
-        self.handle.write_at(ea_iblk_addr, &iblk_encoded)?;
 
         let idx = self.push_dataset(
             &create,
@@ -13146,23 +13278,82 @@ impl Hdf5Writer {
                 single_chunk: None,
                 btree_v1: None,
                 btree_v2: None,
-                chunked: Some(ChunkedDatasetInfo {
+                chunked: Some(IndexState::Unallocated(EaPlan {
                     chunk_dims: chunk_dims.to_vec(),
-                    earray_params,
-                    ea_header_addr,
-                    ea_header,
-                    ea_iblk,
-                    chunks_written: 0,
-                    unflushed: true,
-                    filt_iblk: None,
-                    chunk_size_len: 0,
-                    ea_cache: EaCache::default(),
-                }),
+                    earray_params: EarrayParams::default_params(),
+                })),
                 append: None,
             },
         );
 
         Ok(idx)
+    }
+
+    /// Create the extensible array `plan` describes, empty: its header and
+    /// index block, as `H5D__earray_idx_create` (H5Dearray.c:862 at
+    /// eeba6ab8) does when the dataset's first chunk is stored.
+    /// `chunk_size_len` is the filtered entries' size field, `None` for an
+    /// unfiltered array.
+    fn new_ea_index(
+        &self,
+        plan: &EaPlan,
+        chunk_size_len: Option<u8>,
+    ) -> IoResult<ChunkedDatasetInfo> {
+        let p = &plan.earray_params;
+        let ndblk_addrs = compute_ndblk_addrs(p.sup_blk_min_data_ptrs)?;
+        let nsblk_addrs = compute_nsblk_addrs(
+            p.idx_blk_elmts,
+            p.data_blk_min_elmts,
+            p.sup_blk_min_data_ptrs,
+            p.max_nelmts_bits,
+        )?;
+        let mut ea_header = match chunk_size_len {
+            Some(len) => ExtensibleArrayHeader::new_for_filtered_chunks(&self.ctx, len),
+            None => ExtensibleArrayHeader::new_for_chunks(&self.ctx),
+        };
+        ea_header.max_nelmts_bits = p.max_nelmts_bits;
+        ea_header.idx_blk_elmts = p.idx_blk_elmts;
+        ea_header.data_blk_min_elmts = p.data_blk_min_elmts;
+        ea_header.sup_blk_min_data_ptrs = p.sup_blk_min_data_ptrs;
+        ea_header.max_dblk_page_nelmts_bits = p.max_dblk_page_nelmts_bits;
+        let ea_header_addr = self.allocator.allocate(
+            ea_header.encode(&self.ctx).len() as u64,
+            FreeSpaceClass::Metadata,
+        );
+
+        let ea_iblk = ExtensibleArrayIndexBlock::new(
+            ea_header_addr,
+            p.idx_blk_elmts,
+            ndblk_addrs,
+            nsblk_addrs,
+        );
+        let filt_iblk = chunk_size_len.map(|_| {
+            FilteredIndexBlock::new(ea_header_addr, p.idx_blk_elmts, ndblk_addrs, nsblk_addrs)
+        });
+        let iblk_encoded = match (&filt_iblk, chunk_size_len) {
+            (Some(f), Some(len)) => f.encode(&self.ctx, len),
+            _ => ea_iblk.encode(&self.ctx),
+        };
+        let ea_iblk_addr = self
+            .allocator
+            .allocate(iblk_encoded.len() as u64, FreeSpaceClass::Metadata);
+        ea_header.idx_blk_addr = ea_iblk_addr;
+
+        self.handle
+            .write_at(ea_header_addr, &ea_header.encode(&self.ctx))?;
+        self.handle.write_at(ea_iblk_addr, &iblk_encoded)?;
+        Ok(ChunkedDatasetInfo {
+            chunk_dims: plan.chunk_dims.clone(),
+            earray_params: p.clone(),
+            ea_header_addr,
+            ea_header,
+            ea_iblk,
+            chunks_written: 0,
+            unflushed: true,
+            filt_iblk,
+            chunk_size_len: chunk_size_len.unwrap_or(0),
+            ea_cache: EaCache::default(),
+        })
     }
 
     /// Read a contiguous dataset's raw bytes at dataset-relative offset `off`
@@ -13362,7 +13553,7 @@ impl Hdf5Writer {
                 .as_ref()
                 .ok_or_else(|| crate::io::IoError::InvalidState("not a chunked dataset".into()))?;
             (
-                chunked.chunk_dims.iter().product::<u64>() * element_size,
+                chunked.chunk_dims().iter().product::<u64>() * element_size,
                 g.slot_pipeline(chunk_idx)?.cloned(),
             )
         };
@@ -13885,6 +14076,8 @@ impl Hdf5Writer {
         // are disjoint fields safe to touch with the guard held.
         let mut m = ds.lock();
         let is_filtered = m.filter_pipeline.is_some();
+        let element_size = m.datatype.element_size() as u64;
+        let c = self.ea_index(&mut m)?;
         // For a filtered dataset the chunk's stored size is encoded in the
         // `chunk_size_len`-byte field of each filtered EA entry
         // (`FilteredChunkEntry::encode` writes `nbytes[..chunk_size_len]`,
@@ -13894,7 +14087,7 @@ impl Hdf5Writer {
         // uncompressed chunk size); a direct/raw write with caller-supplied
         // bytes can.
         if is_filtered {
-            let chunk_size_len = m.chunked.as_ref().unwrap().chunk_size_len as usize;
+            let chunk_size_len = c.chunk_size_len as usize;
             if chunk_size_len < 8 && compressed_size >= (1u64 << (chunk_size_len * 8)) {
                 return Err(crate::io::IoError::InvalidState(format!(
                     "filtered chunk size {compressed_size} does not fit in the \
@@ -13902,8 +14095,6 @@ impl Hdf5Writer {
                 )));
             }
         }
-        let element_size = m.datatype.element_size() as u64;
-        let c = m.chunked.as_mut().unwrap();
         c.unflushed = true;
         let k = EaCodec::new(c, element_size)?;
         match self.ea_slot(c, &k, chunk_idx, true)? {
@@ -15460,55 +15651,6 @@ impl Hdf5Writer {
         // Set up chunked compressed layout
         let chunk_dims: Vec<u64> = vec![chunk_size as u64];
         let layout_version = self.chunk_layout_version(true, chunk_bytes);
-        let chunk_size_len = self.chunk_size_len_for(layout_version, chunk_bytes);
-
-        let earray_params = EarrayParams::default_params();
-        let ndblk_addrs = compute_ndblk_addrs(earray_params.sup_blk_min_data_ptrs)?;
-        let nsblk_addrs = compute_nsblk_addrs(
-            earray_params.idx_blk_elmts,
-            earray_params.data_blk_min_elmts,
-            earray_params.sup_blk_min_data_ptrs,
-            earray_params.max_nelmts_bits,
-        )?;
-
-        // Create filtered EA header
-        let mut ea_header =
-            ExtensibleArrayHeader::new_for_filtered_chunks(&self.ctx, chunk_size_len);
-        ea_header.max_nelmts_bits = earray_params.max_nelmts_bits;
-        ea_header.idx_blk_elmts = earray_params.idx_blk_elmts;
-        ea_header.data_blk_min_elmts = earray_params.data_blk_min_elmts;
-        ea_header.sup_blk_min_data_ptrs = earray_params.sup_blk_min_data_ptrs;
-        ea_header.max_dblk_page_nelmts_bits = earray_params.max_dblk_page_nelmts_bits;
-
-        let hdr_encoded = ea_header.encode(&self.ctx);
-        let ea_header_addr = self
-            .allocator
-            .allocate(hdr_encoded.len() as u64, FreeSpaceClass::Metadata);
-
-        // Create filtered index block
-        let filt_iblk = FilteredIndexBlock::new(
-            ea_header_addr,
-            earray_params.idx_blk_elmts,
-            ndblk_addrs,
-            nsblk_addrs,
-        );
-        let iblk_encoded = filt_iblk.encode(&self.ctx, chunk_size_len);
-        let ea_iblk_addr = self
-            .allocator
-            .allocate(iblk_encoded.len() as u64, FreeSpaceClass::Metadata);
-
-        ea_header.idx_blk_addr = ea_iblk_addr;
-
-        let hdr_encoded = ea_header.encode(&self.ctx);
-        self.handle.write_at(ea_header_addr, &hdr_encoded)?;
-        self.handle.write_at(ea_iblk_addr, &iblk_encoded)?;
-
-        let ea_iblk = ExtensibleArrayIndexBlock::new(
-            ea_header_addr,
-            earray_params.idx_blk_elmts,
-            ndblk_addrs,
-            nsblk_addrs,
-        );
 
         let idx = self.push_dataset(
             &create,
@@ -15545,18 +15687,10 @@ impl Hdf5Writer {
                 single_chunk: None,
                 btree_v1: None,
                 btree_v2: None,
-                chunked: Some(ChunkedDatasetInfo {
+                chunked: Some(IndexState::Unallocated(EaPlan {
                     chunk_dims: chunk_dims.clone(),
-                    earray_params,
-                    ea_header_addr,
-                    ea_header,
-                    ea_iblk,
-                    chunks_written: 0,
-                    unflushed: true,
-                    filt_iblk: Some(filt_iblk),
-                    chunk_size_len,
-                    ea_cache: EaCache::default(),
-                }),
+                    earray_params: EarrayParams::default_params(),
+                })),
                 append: None,
             },
         );
@@ -16398,7 +16532,7 @@ impl Hdf5Writer {
         let ds = self.ds(ds_index);
         let mut m = ds.lock();
         let element_size = m.datatype.element_size() as u64;
-        let Some(chunked) = m.chunked.as_mut() else {
+        let Some(chunked) = m.chunked.as_mut().and_then(IndexState::allocated_mut) else {
             return Ok(None);
         };
         let k = EaCodec::new(chunked, element_size)?;
@@ -16497,7 +16631,9 @@ impl Hdf5Writer {
                 let lidx = geo.linear_index(chunk_coords)? as usize;
                 let ds = self.ds(ds_index);
                 let m = ds.lock();
-                let fa = m.fixed_array.as_ref().unwrap();
+                let Some(fa) = m.fixed_array.as_ref().and_then(IndexState::allocated) else {
+                    return Ok(None);
+                };
                 if m.filter_pipeline.is_some() {
                     fa.fa_dblk
                         .filtered_elements
@@ -16513,7 +16649,9 @@ impl Hdf5Writer {
             ChunkIndexKind::BtreeV2 => {
                 let ds = self.ds(ds_index);
                 let m = ds.lock();
-                let bt2 = m.btree_v2.as_ref().unwrap();
+                let Some(bt2) = m.btree_v2.as_ref().and_then(IndexState::allocated) else {
+                    return Ok(None);
+                };
                 // A filtered index records the stored size and mask per chunk;
                 // an unfiltered one stores whole chunks, so their size is the
                 // chunk shape and no filter ran.
@@ -16816,9 +16954,9 @@ impl Hdf5Writer {
             ));
         };
         let chunk_dims = match kind {
-            ChunkIndexKind::ExtensibleArray => m.chunked.as_ref().unwrap().chunk_dims.clone(),
-            ChunkIndexKind::FixedArray => m.fixed_array.as_ref().unwrap().chunk_dims.clone(),
-            ChunkIndexKind::BtreeV2 => m.btree_v2.as_ref().unwrap().chunk_dims.clone(),
+            ChunkIndexKind::ExtensibleArray => m.chunked.as_ref().unwrap().chunk_dims().to_vec(),
+            ChunkIndexKind::FixedArray => m.fixed_array.as_ref().unwrap().chunk_dims().to_vec(),
+            ChunkIndexKind::BtreeV2 => m.btree_v2.as_ref().unwrap().chunk_dims().to_vec(),
             ChunkIndexKind::Implicit => m.implicit.as_ref().unwrap().chunk_dims.clone(),
             ChunkIndexKind::SingleChunk => m.single_chunk.as_ref().unwrap().chunk_dims.clone(),
             ChunkIndexKind::BtreeV1 => m.btree_v1.as_ref().unwrap().chunk_dims.clone(),
@@ -17027,7 +17165,8 @@ impl Hdf5Writer {
                     .into(),
             ));
         }
-        let num_chunks = crate::io::chunk_grid::chunk_count(&crate::io::chunk_grid::index_grid(
+        // The array is created with the first chunk, sized from this grid.
+        crate::io::chunk_grid::chunk_count(&crate::io::chunk_grid::index_grid(
             dims,
             Some(max_dims),
             chunk_dims,
@@ -17035,49 +17174,8 @@ impl Hdf5Writer {
 
         let layout_version = self.chunk_layout_version(pipeline.is_some(), chunk_bytes);
 
-        // Create the FA header. For a filtered FA, chunk_size_len is sized
-        // the same way the filtered Extensible Array path computes it:
-        // derived from the uncompressed chunk byte count under layout v4,
-        // the fixed `sizeof_size` under layout v5.
-        let mut fa_header = if pipeline.is_some() {
-            let chunk_size_len = self.chunk_size_len_for(layout_version, chunk_bytes);
-            FixedArrayHeader::new_for_filtered_chunks(&self.ctx, num_chunks, chunk_size_len)
-        } else {
-            FixedArrayHeader::new_for_chunks(&self.ctx, num_chunks)
-        };
-        let dblk_size = fixed_array_dblk_disk_size(&self.ctx, &fa_header)?;
-        let mut fa_dblk =
-            FixedArrayDataBlock::try_empty(&fa_header, UNDEF_ADDR).ok_or_else(|| {
-                crate::io::IoError::InvalidState(format!(
-                    "cannot allocate a fixed array index of {num_chunks} chunks"
-                ))
-            })?;
-        let hdr_encoded = fa_header.encode(&self.ctx);
-        let fa_header_addr = self
-            .allocator
-            .allocate(hdr_encoded.len() as u64, FreeSpaceClass::Metadata);
-
-        // Create the FA data block. libhdf5 switches to a paged layout once
-        // num_elmts exceeds dblk_page_nelmts; both layouts allocate space
-        // for `num_chunks` entries up front, but the paged layout also
-        // reserves the page-init bitmap and a per-page checksum.
-        fa_dblk.header_addr = fa_header_addr;
-        let fa_dblk_addr = self.allocator.allocate(dblk_size, FreeSpaceClass::Metadata);
-
-        // Update header with data block address
-        fa_header.data_blk_addr = fa_dblk_addr;
-
-        // Write both. The data block content is finalized in `flush_dataset`
-        // once all chunk addresses are known; here we just reserve space and
-        // write the header so the file is structurally consistent.
-        let hdr_encoded = fa_header.encode(&self.ctx);
-        self.handle.write_at(fa_header_addr, &hdr_encoded)?;
-        let dblk_encoded = encode_fixed_array_dblk(&self.ctx, &fa_header, &fa_dblk);
-        debug_assert_eq!(dblk_encoded.len() as u64, dblk_size);
-        self.handle.write_at(fa_dblk_addr, &dblk_encoded)?;
-
         // The maximum is stored even when it equals the dims: it is what
-        // `extend_dataset` checks growth against, and the FA capacity above
+        // `extend_dataset` checks growth against, and the array's capacity
         // is exactly its chunk grid.
 
         let idx = self.push_dataset(
@@ -17115,21 +17213,70 @@ impl Hdf5Writer {
                 implicit: None,
                 single_chunk: None,
                 btree_v1: None,
-                fixed_array: Some(FixedArrayDatasetInfo {
+                fixed_array: Some(IndexState::Unallocated(FaPlan {
                     chunk_dims: chunk_dims.to_vec(),
-                    fa_header_addr,
-                    fa_dblk_addr,
-                    fa_header,
-                    fa_dblk,
                     farray_params: FixedArrayParams::default_params(),
-                    chunks_written: 0,
-                    unflushed: true,
-                }),
+                })),
                 append: None,
             },
         );
 
         Ok(idx)
+    }
+
+    /// Create the fixed array `plan` describes, one empty slot per chunk of
+    /// the `num_chunks` the maximum extent holds: its header and data block,
+    /// as `H5D__farray_idx_create` (H5Dfarray.c:820 at eeba6ab8) does when
+    /// the dataset's first chunk is stored. `chunk_size_len` is the filtered
+    /// elements' size field, `None` for an unfiltered array.
+    fn new_fa_index(
+        &self,
+        plan: &FaPlan,
+        num_chunks: u64,
+        chunk_size_len: Option<u8>,
+    ) -> IoResult<FixedArrayDatasetInfo> {
+        let mut fa_header = match chunk_size_len {
+            Some(len) => FixedArrayHeader::new_for_filtered_chunks(&self.ctx, num_chunks, len),
+            None => FixedArrayHeader::new_for_chunks(&self.ctx, num_chunks),
+        };
+        let dblk_size = fixed_array_dblk_disk_size(&self.ctx, &fa_header)?;
+        let mut fa_dblk =
+            FixedArrayDataBlock::try_empty(&fa_header, UNDEF_ADDR).ok_or_else(|| {
+                crate::io::IoError::InvalidState(format!(
+                    "cannot allocate a fixed array index of {num_chunks} chunks"
+                ))
+            })?;
+        let fa_header_addr = self.allocator.allocate(
+            fa_header.encode(&self.ctx).len() as u64,
+            FreeSpaceClass::Metadata,
+        );
+
+        // libhdf5 switches to a paged layout once num_elmts exceeds
+        // dblk_page_nelmts; both layouts allocate space for `num_chunks`
+        // entries up front, but the paged layout also reserves the page-init
+        // bitmap and a per-page checksum.
+        fa_dblk.header_addr = fa_header_addr;
+        let fa_dblk_addr = self.allocator.allocate(dblk_size, FreeSpaceClass::Metadata);
+        fa_header.data_blk_addr = fa_dblk_addr;
+
+        // The data block's entries are written by the flush, once chunks
+        // have been recorded; both are written here so the file is
+        // structurally consistent.
+        self.handle
+            .write_at(fa_header_addr, &fa_header.encode(&self.ctx))?;
+        let dblk_encoded = encode_fixed_array_dblk(&self.ctx, &fa_header, &fa_dblk);
+        debug_assert_eq!(dblk_encoded.len() as u64, dblk_size);
+        self.handle.write_at(fa_dblk_addr, &dblk_encoded)?;
+        Ok(FixedArrayDatasetInfo {
+            chunk_dims: plan.chunk_dims.clone(),
+            fa_header_addr,
+            fa_dblk_addr,
+            fa_header,
+            fa_dblk,
+            farray_params: plan.farray_params.clone(),
+            chunks_written: 0,
+            unflushed: true,
+        })
     }
 
     /// Define a chunked dataset with the *implicit* index: no index structure
@@ -17510,8 +17657,6 @@ impl Hdf5Writer {
         chunk_dims: &[u64],
         pipeline: Option<FilterPipeline>,
     ) -> IoResult<usize> {
-        use crate::format::chunk_index::btree_v2::Bt2Header;
-
         let dataspace = DataspaceMessage::extent(dims, Some(max_dims))?;
         let create = self.begin_create(name, &datatype)?;
         let name = create.name.as_str();
@@ -17519,45 +17664,11 @@ impl Hdf5Writer {
             validate_chunk_geometry(dims, max_dims, chunk_dims, datatype.element_size() as u64)?;
         let ndims = dims.len();
         let layout_version = self.chunk_layout_version(pipeline.is_some(), chunk_bytes);
-
-        // The filtered record's size field is as wide as libhdf5 will
-        // recompute it — from the uncompressed chunk size under layout v4,
-        // the fixed `sizeof_size` under layout v5 — exactly as the
-        // extensible- and fixed-array filtered paths size theirs.
-        let bt2_index = match pipeline {
-            Some(_) => {
-                let len = self.chunk_size_len_for(layout_version, chunk_bytes);
-                Bt2ChunkIndex::new_filtered(ndims, len)
-            }
-            None => Bt2ChunkIndex::new_unfiltered(ndims),
-        };
-
-        // The bulk loader spreads a level's records evenly over its nodes, one
-        // separator between adjacent siblings, which needs room for a few
-        // records per node. HDF5's rank limit of 32 leaves room for seven; a
-        // wider rank than that has no valid geometry, so reject it here rather
-        // than emit a tree no reader can walk.
-        let record_size = bt2_index.record_size(&self.ctx) as usize;
-        let node_size = bt2_index.node_size as usize;
-        if node_size < 10 + 3 * record_size {
-            return Err(crate::io::IoError::InvalidState(format!(
-                "a {ndims}-dimension v2 B-tree record is {record_size} bytes, too wide \
-                 for a {node_size}-byte node"
-            )));
-        }
-
-        // Only the header gets a home now: it names an empty tree, whose root
-        // is undefined until the first flush bulk-loads the index into nodes.
-        let hdr = if bt2_index.filtered {
-            Bt2Header::new_for_filtered_chunks(&self.ctx, ndims, bt2_index.chunk_size_len)
-        } else {
-            Bt2Header::new_for_chunks(&self.ctx, ndims)
-        };
-        let hdr_encoded = hdr.encode(&self.ctx);
-        let bt2_header_addr = self
-            .allocator
-            .allocate(hdr_encoded.len() as u64, FreeSpaceClass::Metadata);
-        self.handle.write_at(bt2_header_addr, &hdr_encoded)?;
+        let params = Bt2Params::default_params();
+        let chunk_size_len = pipeline
+            .is_some()
+            .then(|| self.chunk_size_len_for(layout_version, chunk_bytes));
+        self.bt2_chunk_index(ndims, &params, chunk_size_len)?;
 
         let idx = self.push_dataset(
             &create,
@@ -17594,19 +17705,128 @@ impl Hdf5Writer {
                 implicit: None,
                 single_chunk: None,
                 btree_v1: None,
-                btree_v2: Some(Bt2DatasetInfo {
+                btree_v2: Some(IndexState::Unallocated(Bt2Plan {
                     chunk_dims: chunk_dims.to_vec(),
-                    bt2_header_addr,
-                    nodes: Vec::new(),
-                    index: bt2_index,
-                    chunks_written: 0,
-                    unflushed: true,
-                }),
+                    params,
+                })),
                 append: None,
             },
         );
 
         Ok(idx)
+    }
+
+    /// The empty in-memory v2-B-tree chunk index `params` describe for a rank
+    /// of `ndims`. `chunk_size_len` is the filtered records' size field —
+    /// as wide as libhdf5 recomputes it, from the uncompressed chunk size
+    /// under layout v4 and the fixed `sizeof_size` under v5 — `None` for an
+    /// unfiltered index.
+    ///
+    /// The bulk loader spreads a level's records evenly over its nodes, one
+    /// separator between adjacent siblings, which needs room for a few
+    /// records per node. HDF5's rank limit of 32 leaves room for seven at the
+    /// default node size; a node too small for that is refused rather than
+    /// written as a tree no reader can walk.
+    fn bt2_chunk_index(
+        &self,
+        ndims: usize,
+        params: &Bt2Params,
+        chunk_size_len: Option<u8>,
+    ) -> IoResult<Bt2ChunkIndex> {
+        let mut index = match chunk_size_len {
+            Some(len) => Bt2ChunkIndex::new_filtered(ndims, len),
+            None => Bt2ChunkIndex::new_unfiltered(ndims),
+        };
+        index.node_size = params.node_size;
+        index.split_percent = params.split_percent;
+        index.merge_percent = params.merge_percent;
+        let record_size = index.record_size(&self.ctx) as usize;
+        let node_size = index.node_size as usize;
+        if node_size < 10 + 3 * record_size {
+            return Err(crate::io::IoError::InvalidState(format!(
+                "a {ndims}-dimension v2 B-tree record is {record_size} bytes, too wide \
+                 for a {node_size}-byte node"
+            )));
+        }
+        Ok(index)
+    }
+
+    /// Create the v2 B-tree `plan` describes, empty: only its header gets a
+    /// home, naming a tree whose root stays undefined until the first flush
+    /// bulk-loads the index into nodes. `H5D__bt2_idx_create`
+    /// (H5Dbtree2.c:666 at eeba6ab8) creates it when the dataset's first
+    /// chunk is stored.
+    fn new_bt2_index(
+        &self,
+        plan: &Bt2Plan,
+        chunk_size_len: Option<u8>,
+    ) -> IoResult<Bt2DatasetInfo> {
+        let index = self.bt2_chunk_index(plan.chunk_dims.len(), &plan.params, chunk_size_len)?;
+        let hdr_encoded = index
+            .build_tree(&self.ctx)
+            .header(UNDEF_ADDR)
+            .encode(&self.ctx);
+        let bt2_header_addr = self
+            .allocator
+            .allocate(hdr_encoded.len() as u64, FreeSpaceClass::Metadata);
+        self.handle.write_at(bt2_header_addr, &hdr_encoded)?;
+        Ok(Bt2DatasetInfo {
+            chunk_dims: plan.chunk_dims.clone(),
+            bt2_header_addr,
+            nodes: Vec::new(),
+            index,
+            chunks_written: 0,
+            unflushed: true,
+        })
+    }
+
+    /// The width of the stored-size field a filtered chunk index of `m`
+    /// records, derived as every creator derives it; `None` for an
+    /// unfiltered dataset.
+    fn index_chunk_size_len(&self, m: &DatasetInfo) -> Option<u8> {
+        m.filter_pipeline.as_ref()?;
+        let element_size = m.datatype.element_size_ctx(&self.ctx) as u64;
+        let chunk_bytes = m.chunk_dims()?.iter().product::<u64>() * element_size;
+        Some(self.chunk_size_len_for(m.layout_version, chunk_bytes))
+    }
+
+    /// The extensible-array index of `m`, created in the file if this is the
+    /// dataset's first chunk.
+    fn ea_index<'m>(&self, m: &'m mut DatasetInfo) -> IoResult<&'m mut ChunkedDatasetInfo> {
+        let chunk_size_len = self.index_chunk_size_len(m);
+        m.chunked
+            .as_mut()
+            .ok_or_else(|| crate::io::IoError::InvalidState("not a chunked dataset".into()))?
+            .allocate(&mut m.header_dirty, |plan| {
+                self.new_ea_index(plan, chunk_size_len)
+            })
+    }
+
+    /// The fixed-array index of `m`, created in the file if this is the
+    /// dataset's first chunk.
+    fn fa_index<'m>(&self, m: &'m mut DatasetInfo) -> IoResult<&'m mut FixedArrayDatasetInfo> {
+        let chunk_size_len = self.index_chunk_size_len(m);
+        let (dims, max_dims) = (&m.dataspace.dims, m.dataspace.max_dims.as_deref());
+        m.fixed_array
+            .as_mut()
+            .ok_or_else(|| crate::io::IoError::InvalidState("not a fixed-array dataset".into()))?
+            .allocate(&mut m.header_dirty, |plan| {
+                let grid = crate::io::chunk_grid::index_grid(dims, max_dims, &plan.chunk_dims)?;
+                let num_chunks = crate::io::chunk_grid::chunk_count(&grid)?;
+                self.new_fa_index(plan, num_chunks, chunk_size_len)
+            })
+    }
+
+    /// The v2-B-tree index of `m`, created in the file if this is the
+    /// dataset's first chunk.
+    fn bt2_index<'m>(&self, m: &'m mut DatasetInfo) -> IoResult<&'m mut Bt2DatasetInfo> {
+        let chunk_size_len = self.index_chunk_size_len(m);
+        m.btree_v2
+            .as_mut()
+            .ok_or_else(|| crate::io::IoError::InvalidState("not a B-tree v2 dataset".into()))?
+            .allocate(&mut m.header_dirty, |plan| {
+                self.new_bt2_index(plan, chunk_size_len)
+            })
     }
 
     /// Create a chunked dataset with a custom filter pipeline.
@@ -17626,52 +17846,6 @@ impl Hdf5Writer {
         let chunk_bytes = validate_chunk_geometry(dims, max_dims, chunk_dims, element_size)?;
         ensure_at_most_one_unlimited(max_dims)?;
         let layout_version = self.chunk_layout_version(true, chunk_bytes);
-        let chunk_size_len = self.chunk_size_len_for(layout_version, chunk_bytes);
-
-        let earray_params = EarrayParams::default_params();
-        let ndblk_addrs = compute_ndblk_addrs(earray_params.sup_blk_min_data_ptrs)?;
-        let nsblk_addrs = compute_nsblk_addrs(
-            earray_params.idx_blk_elmts,
-            earray_params.data_blk_min_elmts,
-            earray_params.sup_blk_min_data_ptrs,
-            earray_params.max_nelmts_bits,
-        )?;
-
-        let mut ea_header =
-            ExtensibleArrayHeader::new_for_filtered_chunks(&self.ctx, chunk_size_len);
-        ea_header.max_nelmts_bits = earray_params.max_nelmts_bits;
-        ea_header.idx_blk_elmts = earray_params.idx_blk_elmts;
-        ea_header.data_blk_min_elmts = earray_params.data_blk_min_elmts;
-        ea_header.sup_blk_min_data_ptrs = earray_params.sup_blk_min_data_ptrs;
-        ea_header.max_dblk_page_nelmts_bits = earray_params.max_dblk_page_nelmts_bits;
-
-        let hdr_encoded = ea_header.encode(&self.ctx);
-        let ea_header_addr = self
-            .allocator
-            .allocate(hdr_encoded.len() as u64, FreeSpaceClass::Metadata);
-
-        let filt_iblk = FilteredIndexBlock::new(
-            ea_header_addr,
-            earray_params.idx_blk_elmts,
-            ndblk_addrs,
-            nsblk_addrs,
-        );
-        let iblk_encoded = filt_iblk.encode(&self.ctx, chunk_size_len);
-        let ea_iblk_addr = self
-            .allocator
-            .allocate(iblk_encoded.len() as u64, FreeSpaceClass::Metadata);
-
-        ea_header.idx_blk_addr = ea_iblk_addr;
-        let hdr_encoded = ea_header.encode(&self.ctx);
-        self.handle.write_at(ea_header_addr, &hdr_encoded)?;
-        self.handle.write_at(ea_iblk_addr, &iblk_encoded)?;
-
-        let ea_iblk = ExtensibleArrayIndexBlock::new(
-            ea_header_addr,
-            earray_params.idx_blk_elmts,
-            ndblk_addrs,
-            nsblk_addrs,
-        );
 
         let idx = self.push_dataset(
             &create,
@@ -17708,18 +17882,10 @@ impl Hdf5Writer {
                 single_chunk: None,
                 btree_v1: None,
                 btree_v2: None,
-                chunked: Some(ChunkedDatasetInfo {
+                chunked: Some(IndexState::Unallocated(EaPlan {
                     chunk_dims: chunk_dims.to_vec(),
-                    earray_params,
-                    ea_header_addr,
-                    ea_header,
-                    ea_iblk,
-                    chunks_written: 0,
-                    unflushed: true,
-                    filt_iblk: Some(filt_iblk),
-                    chunk_size_len,
-                    ea_cache: EaCache::default(),
-                }),
+                    earray_params: EarrayParams::default_params(),
+                })),
                 append: None,
             },
         );
@@ -17764,7 +17930,7 @@ impl Hdf5Writer {
                 crate::io::IoError::InvalidState("not a fixed-array dataset".into())
             })?;
             (
-                fa.chunk_dims.iter().product::<u64>() * element_size,
+                fa.chunk_dims().iter().product::<u64>() * element_size,
                 m.chunk_pipeline(chunk_coords).cloned(),
             )
         };
@@ -17835,17 +18001,17 @@ impl Hdf5Writer {
             .ok_or_else(|| crate::io::IoError::InvalidState("not a fixed-array dataset".into()))?;
 
         // Linear chunk index in the maximum-extent grid — the slot the fixed
-        // array (sized from that grid at create) records the chunk under.
+        // array (sized from that grid) records the chunk under.
         let linear_idx = crate::io::chunk_grid::linear_index(
             &m.dataspace.dims,
             m.dataspace.max_dims.as_deref(),
-            &fa.chunk_dims,
+            fa.chunk_dims(),
             chunk_coords,
         )?;
 
         // Update the fixed array data block. The slot is read before the bytes
         // are placed so a rewrite can stay where it is (see `place_chunk`).
-        let fa = m.fixed_array.as_mut().unwrap();
+        let fa = self.fa_index(&mut m)?;
         fa.unflushed = true;
         let lidx = linear_idx as usize;
         if is_filtered {
@@ -18082,7 +18248,7 @@ impl Hdf5Writer {
                 crate::io::IoError::InvalidState("not a B-tree v2 dataset".into())
             })?;
             (
-                bt2.chunk_dims.iter().product::<u64>() * element_size,
+                bt2.chunk_dims().iter().product::<u64>() * element_size,
                 m.chunk_pipeline(chunk_coords).cloned(),
             )
         };
@@ -18145,10 +18311,7 @@ impl Hdf5Writer {
         let ds = self.ds(index);
         let mut m = ds.lock();
         let element_size = m.datatype.element_size() as u64;
-        let bt2 = m
-            .btree_v2
-            .as_ref()
-            .ok_or_else(|| crate::io::IoError::InvalidState("not a B-tree v2 dataset".into()))?;
+        let bt2 = self.bt2_index(&mut m)?;
         let chunk_bytes = bt2.chunk_dims.iter().product::<u64>() * element_size;
         // A filtered record encodes the stored size in a `chunk_size_len`-byte
         // field that truncates silently. Reject a size that would not fit, as
@@ -18179,7 +18342,6 @@ impl Hdf5Writer {
         let chunk_addr = self.place_chunk(old, stored_len);
         self.handle.write_at(chunk_addr, final_bytes)?;
 
-        let bt2 = m.btree_v2.as_mut().unwrap();
         bt2.unflushed = true;
         if bt2.index.filtered {
             bt2.index
@@ -18743,7 +18905,10 @@ impl Hdf5Writer {
         let mut m = ds.lock();
         let pipeline = m.filter_pipeline.clone();
         let chunk_bytes = geo.chunk_bytes();
-        let c = m.chunked.as_mut().unwrap();
+        // An index the file never got holds no chunk to prune.
+        let Some(c) = m.chunked.as_mut().and_then(IndexState::allocated_mut) else {
+            return Ok((Vec::new(), Vec::new()));
+        };
         c.unflushed = true;
         let k = EaCodec::new(c, geo.element_size)?;
         let max_idx = c.ea_header.max_idx_set;
@@ -18858,7 +19023,9 @@ impl Hdf5Writer {
         let chunk_bytes = geo.chunk_bytes();
         let mut straddlers = Vec::new();
         let mut dead_refs = Vec::new();
-        let fa = m.fixed_array.as_mut().unwrap();
+        let Some(fa) = m.fixed_array.as_mut().and_then(IndexState::allocated_mut) else {
+            return Ok((straddlers, dead_refs));
+        };
         fa.unflushed = true;
         let nslots = if is_filtered {
             fa.fa_dblk.filtered_elements.len()
@@ -18960,7 +19127,9 @@ impl Hdf5Writer {
         let swmr = self.swmr_active;
         let mut straddlers = Vec::new();
         let mut dead_refs = Vec::new();
-        let bt2 = m.btree_v2.as_mut().unwrap();
+        let Some(bt2) = m.btree_v2.as_mut().and_then(IndexState::allocated_mut) else {
+            return Ok((straddlers, dead_refs));
+        };
         bt2.unflushed = true;
         if bt2.index.filtered {
             let records = std::mem::take(&mut bt2.index.filtered_records);
@@ -19100,7 +19269,7 @@ impl Hdf5Writer {
         }
 
         // EA-indexed dataset
-        if let Some(ref mut chunked) = m.chunked {
+        if let Some(IndexState::Allocated(ref mut chunked)) = m.chunked {
             // Children before parents: the data block's entries and the
             // super block before the index block that leads a reader to them.
             self.flush_ea(chunked)?;
@@ -19127,12 +19296,12 @@ impl Hdf5Writer {
         }
 
         // Fixed-array-indexed dataset
-        if let Some(ref fa) = m.fixed_array {
+        if let Some(IndexState::Allocated(ref mut fa)) = m.fixed_array {
             let dblk_encoded = encode_fixed_array_dblk(&self.ctx, &fa.fa_header, &fa.fa_dblk);
             self.handle.write_at(fa.fa_dblk_addr, &dblk_encoded)?;
             let hdr_encoded = fa.fa_header.encode(&self.ctx);
             self.handle.write_at(fa.fa_header_addr, &hdr_encoded)?;
-            m.fixed_array.as_mut().unwrap().unflushed = false;
+            fa.unflushed = false;
             if sync {
                 self.handle.sync_data()?;
             }
@@ -19140,7 +19309,7 @@ impl Hdf5Writer {
         }
 
         // BT2-indexed dataset
-        if let Some(ref bt2) = m.btree_v2 {
+        if let Some(IndexState::Allocated(ref mut bt2)) = m.btree_v2 {
             // Bulk-load the index and lay it out copy-on-write: unchanged
             // nodes keep their blocks, changed ones go to fresh blocks, and the
             // header is written last, so a reader holding the previous header
@@ -19181,7 +19350,6 @@ impl Hdf5Writer {
                         .free(addr, node_size, FreeSpaceClass::Metadata);
                 }
             }
-            let bt2 = m.btree_v2.as_mut().unwrap();
             bt2.nodes = placed.nodes;
             bt2.unflushed = false;
 
@@ -21608,14 +21776,24 @@ mod tests {
             .create_appendable_vlen_string_dataset("d", 2, None)
             .unwrap();
         writer.append_vlen_strings(idx, &["a", "b"]).unwrap();
-        writer.ds(idx).lock().chunked.as_mut().unwrap().chunk_dims[0] = 0;
+        let set_chunk = |n| {
+            let ds = writer.ds(idx);
+            let mut m = ds.lock();
+            m.chunked
+                .as_mut()
+                .unwrap()
+                .allocated_mut()
+                .unwrap()
+                .chunk_dims[0] = n;
+        };
+        set_chunk(0);
         let err = writer.write_vlen_strings_slice(idx, 0, &["x"]).unwrap_err();
         assert!(
             err.to_string().contains("zero-length dimension"),
             "unexpected error: {err}"
         );
 
-        writer.ds(idx).lock().chunked.as_mut().unwrap().chunk_dims[0] = 2;
+        set_chunk(2);
         writer.close().unwrap();
         std::fs::remove_file(&path).ok();
     }
@@ -22602,6 +22780,7 @@ mod tests {
                 .lock()
                 .btree_v2
                 .as_ref()
+                .and_then(IndexState::allocated)
                 .unwrap()
                 .nodes
                 .clone();
@@ -22618,6 +22797,7 @@ mod tests {
         let m = ds.lock();
         m.btree_v2
             .as_ref()
+            .and_then(IndexState::allocated)
             .unwrap()
             .nodes
             .iter()
@@ -22660,7 +22840,7 @@ mod tests {
         {
             let ds = writer.ds(idx);
             let mut m = ds.lock();
-            let bt2 = m.btree_v2.as_mut().unwrap();
+            let bt2 = m.btree_v2.as_mut().unwrap().allocated_mut().unwrap();
             bt2.index.records.truncate(84);
             bt2.unflushed = true;
         }
@@ -22740,6 +22920,7 @@ mod tests {
             .lock()
             .btree_v2
             .as_ref()
+            .and_then(IndexState::allocated)
             .unwrap()
             .bt2_header_addr;
         let before = std::fs::read(&path).unwrap();
@@ -22813,10 +22994,14 @@ mod tests {
             {
                 let ds = writer.ds(idx);
                 let mut m = ds.lock();
-                let index = &mut m.btree_v2.as_mut().unwrap().index;
-                index.node_size = 512;
-                index.split_percent = 90;
-                index.merge_percent = 30;
+                let Some(IndexState::Unallocated(plan)) = m.btree_v2.as_mut() else {
+                    panic!("a dataset with no chunk yet has no index in the file");
+                };
+                plan.params = Bt2Params {
+                    node_size: 512,
+                    split_percent: 90,
+                    merge_percent: 30,
+                };
             }
             for i in 0..85u64 {
                 writer
@@ -22832,7 +23017,7 @@ mod tests {
             {
                 let ds = writer.ds(idx);
                 let m = ds.lock();
-                let index = &m.btree_v2.as_ref().unwrap().index;
+                let index = &m.btree_v2.as_ref().unwrap().allocated().unwrap().index;
                 assert_eq!(index.node_size, 512, "header node_size not adopted");
                 assert_eq!(index.split_percent, 90);
                 assert_eq!(index.merge_percent, 30);
@@ -23134,7 +23319,7 @@ mod tests {
             let (block, page, sblk) = {
                 let ds = writer.ds(idx);
                 let m = ds.lock();
-                let c = m.chunked.as_ref().unwrap();
+                let c = m.chunked.as_ref().unwrap().allocated().unwrap();
                 let k = EaCodec::new(c, 1).unwrap();
                 let img = c.ea_cache.block.as_ref().unwrap();
                 let sblks = c.iblk_addrs().1;
@@ -23157,7 +23342,8 @@ mod tests {
             let held = {
                 let ds = writer.ds(idx);
                 let m = ds.lock();
-                let img = m.chunked.as_ref().unwrap().ea_cache.block.as_ref().unwrap();
+                let c = m.chunked.as_ref().unwrap().allocated().unwrap();
+                let img = c.ea_cache.block.as_ref().unwrap();
                 assert!(img.dirty.is_none());
                 img.bytes.clone()
             };
@@ -23603,7 +23789,14 @@ mod tests {
                 &[2, 2],
             )
             .unwrap();
-        writer.ds(idx).lock().chunked.as_mut().unwrap().chunk_dims = vec![2, 4];
+        {
+            let ds = writer.ds(idx);
+            let mut m = ds.lock();
+            let Some(IndexState::Unallocated(plan)) = m.chunked.as_mut() else {
+                panic!("a dataset with no chunk yet has no index in the file");
+            };
+            plan.chunk_dims = vec![2, 4];
+        }
 
         let frames: Vec<u8> = [1i32, 2, 3, 4]
             .iter()
@@ -23721,13 +23914,13 @@ mod tests {
             let d4 = d4.lock();
             assert_eq!(d4.layout_version, 4);
             assert_eq!(
-                d4.chunked.as_ref().unwrap().chunk_size_len,
-                compute_chunk_size_len(16 * 4)
+                writer.index_chunk_size_len(&d4),
+                Some(compute_chunk_size_len(16 * 4))
             );
             let e5 = writer.ds(ea5);
             let e5 = e5.lock();
             assert_eq!(e5.layout_version, 5);
-            assert_eq!(e5.chunked.as_ref().unwrap().chunk_size_len, 8);
+            assert_eq!(writer.index_chunk_size_len(&e5), Some(8));
             assert_eq!(writer.ds(plain).lock().layout_version, 4);
             assert_eq!(writer.ds(fa5).lock().layout_version, 5);
             assert_eq!(writer.ds(bt5).lock().layout_version, 5);
@@ -23868,7 +24061,7 @@ mod tests {
             let ds = writer.ds(over);
             let ds = ds.lock();
             assert_eq!(ds.layout_version, 5);
-            assert_eq!(ds.chunked.as_ref().unwrap().chunk_size_len, 8);
+            assert_eq!(writer.index_chunk_size_len(&ds), Some(8));
         }
         assert_eq!(writer.ds(over_unfiltered).lock().layout_version, 5);
         writer.close().unwrap();
@@ -23946,7 +24139,7 @@ mod tests {
         let (dblk_addr, dblk, chunk_addr) = {
             let ds = writer.ds(idx);
             let m = ds.lock();
-            let fa = m.fixed_array.as_ref().unwrap();
+            let fa = m.fixed_array.as_ref().unwrap().allocated().unwrap();
             let dblk = encode_fixed_array_dblk(&writer.ctx, &fa.fa_header, &fa.fa_dblk);
             (fa.fa_dblk_addr, dblk, fa.fa_dblk.elements[7])
         };
