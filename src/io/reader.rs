@@ -662,7 +662,10 @@ fn unread_error(group: &str, why: &str) -> crate::io::IoError {
 
 impl Catalog {
     /// The address→absolute-path catalog this walk implies, with `root_addr`
-    /// named `/` whether or not the walk itself reached it.
+    /// named `/` whether or not the walk itself reached it, and every other
+    /// object by the first path the walk reached it by: the walk visits as
+    /// `H5G_visit` does, so that is the name `H5G_get_name_by_addr` gives it
+    /// (H5Gname.c:1115, stopping at its first match :1064, at eeba6ab8).
     ///
     /// The single owner of the catalog: file open and the SWMR
     /// [`Hdf5Reader::refresh`] rescan both build it here, so a dataset that
@@ -674,7 +677,9 @@ impl Catalog {
             paths.insert(*addr, absolute_path(path));
         }
         for ds in &self.datasets {
-            paths.insert(ds.object_header_address, absolute_path(&ds.name));
+            paths
+                .entry(ds.object_header_address)
+                .or_insert_with(|| absolute_path(&ds.name));
         }
         for (addr, path) in &self.datatype_object_paths {
             paths.insert(*addr, absolute_path(path));
@@ -956,7 +961,8 @@ impl<'a> CatalogWalk<'a> {
             ObjectKind::CommittedDatatype(info) => {
                 self.catalog
                     .datatype_object_paths
-                    .insert(addr, full_name.clone());
+                    .entry(addr)
+                    .or_insert_with(|| full_name.clone());
                 self.catalog.datatypes.insert(full_name, *info);
                 return;
             }
@@ -1174,6 +1180,8 @@ pub struct CommittedDatatypeInfo {
     datatype: Result<DatatypeMessage, String>,
     /// Attributes attached to the committed datatype itself.
     attributes: ObjectAttributes,
+    /// Its object header's address, whichever of its paths this entry is.
+    addr: u64,
 }
 
 impl CommittedDatatypeInfo {
@@ -4713,6 +4721,7 @@ impl Hdf5Reader {
         CommittedDatatypeInfo {
             datatype,
             attributes,
+            addr,
         }
     }
 
@@ -5065,6 +5074,7 @@ impl Hdf5Reader {
                 let addr = self
                     .dataset_info(at)
                     .map(|d| d.object_header_address)
+                    .or_else(|| self.datatypes.get(at).map(|t| t.addr))
                     .or_else(|| {
                         self.object_paths
                             .iter()
@@ -6200,26 +6210,27 @@ impl Hdf5Reader {
 
     /// The object header address `path` names.
     ///
-    /// By name first, then by address: `object_paths` keeps one path per
-    /// object header, so a hard link — two names, one header — is only ever
-    /// found under whichever name the walk reached first.
+    /// A dataset or committed type by any of its paths; a group by its
+    /// canonical path, the one `object_paths` keeps for it.
     fn object_header_address(&self, path: &str) -> IoResult<u64> {
         if self.external_edge(path)?.is_some() {
             return Err(crate::io::IoError::NotFound(format!(
                 "{path} is in another file; its header is not this file's to read"
             )));
         }
-        match self.dataset_info(path) {
-            Some(info) => Ok(info.object_header_address),
-            None => {
-                let want = absolute_path(&self.canonical_path(path));
-                self.object_paths
-                    .iter()
-                    .find(|(_, p)| **p == want)
-                    .map(|(addr, _)| *addr)
-                    .ok_or_else(|| crate::io::IoError::NotFound(path.to_string()))
-            }
+        if let Some(info) = self.dataset_info(path) {
+            return Ok(info.object_header_address);
         }
+        let canonical = self.canonical_path(path);
+        if let Some(info) = self.datatypes.get(&canonical) {
+            return Ok(info.addr);
+        }
+        let want = absolute_path(&canonical);
+        self.object_paths
+            .iter()
+            .find(|(_, p)| **p == want)
+            .map(|(addr, _)| *addr)
+            .ok_or_else(|| crate::io::IoError::NotFound(path.to_string()))
     }
 
     /// Read a reference dataset's elements, resolved to the objects they name.
