@@ -201,7 +201,7 @@ fn add_virtual(f: &H5File, source: &str) {
     f.new_dataset::<i32>()
         .shape([4u64])
         .fill_value(-1i32)
-        .virtual_mapping(Selection::All, ".", source, Selection::All)
+        .virtual_mapping(Selection::All, ".", source, [4u64], Selection::All)
         .create("v")
         .unwrap();
 }
@@ -275,7 +275,7 @@ fn a_write_session_reads_printf_sources_built_through_a_soft_link() {
         .shape([1u64, 2])
         .max_shape(&[None, Some(2)])
         .fill_value(-1i32)
-        .virtual_mapping(rows, ".", "gs/block%b", Selection::All)
+        .virtual_mapping(rows, ".", "gs/block%b", [2u64], Selection::All)
         .create("p")
         .unwrap();
     let p = f.dataset("p").unwrap();

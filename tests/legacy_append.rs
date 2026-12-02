@@ -678,7 +678,7 @@ fn a_classic_file_takes_every_layout() {
     // read-back below resolves without a second file to keep beside it.
     file.new_dataset::<i32>()
         .shape([3])
-        .virtual_mapping(Selection::All, ".", "/flat", Selection::All)
+        .virtual_mapping(Selection::All, ".", "/flat", [3u64], Selection::All)
         .create("mapped")
         .unwrap();
 

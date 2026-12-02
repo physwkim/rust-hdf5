@@ -300,6 +300,7 @@ fn a_virtual_source_takes_the_virtual_file_s_lock() {
                 Selection::All,
                 src.to_str().unwrap(),
                 "data",
+                [2u64, 4],
                 Selection::All,
             )
             .create("v")
@@ -378,6 +379,7 @@ fn a_virtual_source_is_unlocked_by_the_last_dataset_handle() {
                 Selection::All,
                 src.to_str().unwrap(),
                 "data",
+                [2u64, 4],
                 Selection::All,
             )
             .create("v")
@@ -443,6 +445,7 @@ fn a_virtual_source_read_in_a_write_session_is_held_by_its_handles() {
             Selection::All,
             src.to_str().unwrap(),
             "data",
+            [2u64, 4],
             Selection::All,
         )
         .create("v")
@@ -502,6 +505,7 @@ fn each_virtual_dataset_releases_only_its_own_source() {
                     Selection::All,
                     src.to_str().unwrap(),
                     "data",
+                    [4u64],
                     Selection::All,
                 )
                 .create(name)
@@ -565,6 +569,7 @@ fn a_shared_virtual_source_waits_for_the_last_of_its_readers() {
                     Selection::All,
                     src.to_str().unwrap(),
                     "data",
+                    [4u64],
                     Selection::All,
                 )
                 .create(name)
@@ -615,6 +620,7 @@ fn add_virtual_of(file: &H5File, src: &std::path::Path) {
             rust_hdf5::Selection::All,
             src.to_str().unwrap(),
             "data",
+            [4u64],
             rust_hdf5::Selection::All,
         )
         .create("v")
@@ -750,6 +756,7 @@ fn a_file_reached_under_several_names_is_opened_once() {
                     Selection::All,
                     dir.join(name).to_str().unwrap(),
                     "data",
+                    [4u64],
                     Selection::All,
                 )
                 .create(&format!("v{i}"))

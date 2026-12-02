@@ -134,28 +134,28 @@ fn a_scalar_source_reads_in_a_file_the_builder_makes() {
         .fill_value(4)
         .create("src_unwritten")
         .unwrap();
-    let scalar_vds = |name: &str, source: &str, source_sel: Selection| {
+    let scalar_vds = |name: &str, source: &str, source_shape: &[u64], source_sel: Selection| {
         file.new_dataset::<i32>()
             .scalar()
-            .virtual_mapping(Selection::All, ".", source, source_sel)
+            .virtual_mapping(Selection::All, ".", source, source_shape, source_sel)
             .create(name)
             .unwrap_or_else(|e| panic!("{name}: {e}"));
     };
-    scalar_vds("vds", "src", Selection::All);
-    scalar_vds("vds_cast", "src16", Selection::All);
-    scalar_vds("vds_from_row", "row", element(2));
-    scalar_vds("vds_compact", "src_compact", Selection::All);
-    scalar_vds("vds_unwritten", "src_unwritten", Selection::All);
+    scalar_vds("vds", "src", &[], Selection::All);
+    scalar_vds("vds_cast", "src16", &[], Selection::All);
+    scalar_vds("vds_from_row", "row", &[4], element(2));
+    scalar_vds("vds_compact", "src_compact", &[], Selection::All);
+    scalar_vds("vds_unwritten", "src_unwritten", &[], Selection::All);
     file.new_dataset::<i32>()
         .scalar()
         .fill_value(9)
-        .virtual_mapping(Selection::All, ".", "absent", Selection::All)
+        .virtual_mapping(Selection::All, ".", "absent", [], Selection::All)
         .create("vds_missing")
         .unwrap();
     file.new_dataset::<i32>()
         .shape([3])
         .fill_value(-1)
-        .virtual_mapping(element(1), ".", "src", Selection::All)
+        .virtual_mapping(element(1), ".", "src", [], Selection::All)
         .create("vds_row")
         .unwrap();
     reads_as_libhdf5_does(&file, "live");

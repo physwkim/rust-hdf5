@@ -82,14 +82,14 @@ fn the_builder_records_early_allocation_on_a_virtual_dataset() {
         .chunk(&[1])
         .create("src_e")
         .unwrap();
-    let vds = |name: &str, source: &str| {
+    let vds = |name: &str, source: &str, source_shape: &[u64]| {
         let b = file.new_dataset::<i32>();
         let b = match name {
             "vds_scalar" => b.scalar(),
             "vds_null" => b.null(),
             _ => b.shape([4]),
         };
-        let b = b.virtual_mapping(Selection::All, ".", source, Selection::All);
+        let b = b.virtual_mapping(Selection::All, ".", source, source_shape, Selection::All);
         let b = if name == "vds_late" {
             b
         } else {
@@ -97,10 +97,10 @@ fn the_builder_records_early_allocation_on_a_virtual_dataset() {
         };
         b.create(name).unwrap_or_else(|e| panic!("{name}: {e}"));
     };
-    vds("vds", "src");
-    vds("vds_scalar", "src_s");
-    vds("vds_null", "src_e");
-    vds("vds_late", "src");
+    vds("vds", "src", &[4]);
+    vds("vds_scalar", "src_s", &[]);
+    vds("vds_null", "src_e", &[0]);
+    vds("vds_late", "src", &[4]);
     reads_as_libhdf5_does(&file);
     file.close().unwrap();
     reads_as_libhdf5_does(&H5File::open(&ours.0).unwrap());

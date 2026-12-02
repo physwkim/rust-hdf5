@@ -5168,8 +5168,20 @@ fn vds_written_by_rust_read_by_h5py() {
         file.new_dataset::<i32>()
             .shape([20u64])
             .fill_value(-1i32)
-            .virtual_mapping(block(0, 7), src_a.to_str().unwrap(), "src", Selection::All)
-            .virtual_mapping(block(8, 15), src_b.to_str().unwrap(), "src", Selection::All)
+            .virtual_mapping(
+                block(0, 7),
+                src_a.to_str().unwrap(),
+                "src",
+                [8u64],
+                Selection::All,
+            )
+            .virtual_mapping(
+                block(8, 15),
+                src_b.to_str().unwrap(),
+                "src",
+                [8u64],
+                Selection::All,
+            )
             .create("vds")
             .unwrap();
         file.close().unwrap();
@@ -5292,6 +5304,7 @@ fn vds_unlimited_mapping_written_by_rust_read_by_h5py() {
                 unlim_rows(2),
                 src_path.to_str().unwrap(),
                 "src",
+                [6u64, 2],
                 unlim_rows(2),
             )
             .create("vds")
@@ -5413,6 +5426,7 @@ fn vds_printf_source_name_written_by_rust_read_by_h5py() {
                 unlim_rows,
                 pattern.to_str().unwrap(),
                 "data",
+                [4u64],
                 Selection::All,
             )
             .create("vds")
@@ -5469,7 +5483,13 @@ fn a_rust_written_vds_survives_a_reopen() {
         let file = H5File::create(&path).unwrap();
         file.new_dataset::<i32>()
             .shape([16u64])
-            .virtual_mapping(Selection::All, src.to_str().unwrap(), "src", Selection::All)
+            .virtual_mapping(
+                Selection::All,
+                src.to_str().unwrap(),
+                "src",
+                [16u64],
+                Selection::All,
+            )
             .create("vds")
             .unwrap();
         file.close().unwrap();

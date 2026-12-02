@@ -974,16 +974,25 @@ impl ContiguousTarget {
 /// that covers it into the source dataset holding it (`H5D__virtual_write`);
 /// this writer never opens a source file, so it refuses rather than dropping
 /// the bytes somewhere they cannot be read back from.
-/// The legality checks `H5Pset_virtual` runs over one mapping —
-/// `H5D_virtual_check_mapping_pre` and `H5D_virtual_check_mapping_post`
-/// (H5Dvirtual.c).
-///
-/// The two upstream checks that need the *source dataset's* own extent (the
-/// limited/limited element-count match, and a printf mapping's single-block
-/// match) are not run here for the same reason upstream skips them when the
-/// source space status is `H5O_VIRTUAL_STATUS_INVALID`: a mapping may name a
-/// source that does not exist yet, and nothing here opens one.
-fn check_virtual_mapping(dataset: &str, m: &VirtualMapping) -> IoResult<()> {
+/// The legality checks one mapping meets in libhdf5: those `H5Pset_virtual`
+/// runs with the virtual and source dataspaces it is given
+/// (`H5D_virtual_check_mapping_pre` and `_post`, H5Dvirtual.c:192-322 at
+/// eeba6ab8), and the one `H5Dcreate` runs against the dataset's extent
+/// (`H5D_virtual_check_min_dims`, :391-421, over what
+/// `H5D_virtual_update_min_dims` gathered, :337-378). The virtual
+/// dataspace is the dataset's own, `space`; the source dataspace is
+/// `source_dims` with the mapping's source selection in it.
+fn check_virtual_mapping(
+    dataset: &str,
+    space: &DataspaceMessage,
+    m: &VirtualMapping,
+    source_dims: &[u64],
+) -> IoResult<()> {
+    let refuse = |why: &str| {
+        Err(crate::io::IoError::InvalidState(format!(
+            "virtual dataset '{dataset}': {why}"
+        )))
+    };
     for (which, sel) in [
         ("virtual", &m.virtual_selection),
         ("source", &m.source_selection),
@@ -1001,26 +1010,44 @@ fn check_virtual_mapping(dataset: &str, m: &VirtualMapping) -> IoResult<()> {
             ))
         })?;
     }
+    if let Selection::Hyperslab { rank, .. } = m.source_selection {
+        if rank != source_dims.len() {
+            return refuse(&format!(
+                "the source selection has rank {rank}, its {}-dimensional source \
+                 dataspace another",
+                source_dims.len()
+            ));
+        }
+    }
 
-    let unlim_virtual = m.virtual_selection.unlim_dim().is_some();
-    let unlim_source = m.source_selection.unlim_dim().is_some();
-
-    // Both sides unbounded: the mapping grows with its source, so the slices
-    // they exchange must be the same shape whatever either extent becomes.
-    if unlim_virtual && unlim_source {
-        if let (Some(v), Some(sr)) = (
-            regular_hyperslab(&m.virtual_selection),
-            regular_hyperslab(&m.source_selection),
-        ) {
-            let (nv, ns) = (v.num_elem_non_unlim(), sr.num_elem_non_unlim());
-            if nv != ns {
-                return Err(crate::io::IoError::InvalidState(format!(
-                    "virtual dataset '{dataset}' maps an unlimited source selection onto an \
-                     unlimited virtual selection, but a slice of the non-unlimited \
-                     dimensions holds {ns:?} source elements and {nv:?} virtual ones"
-                )));
+    let unlimited = crate::format::selection::UNLIMITED;
+    let (Some(nelmts_vs), Some(nelmts_ss)) = (
+        select_npoints(&m.virtual_selection, space.element_count()),
+        select_npoints(
+            &m.source_selection,
+            crate::format::messages::dataspace::element_count(source_dims),
+        ),
+    ) else {
+        return refuse("a selection holds more elements than u64 counts");
+    };
+    if nelmts_vs == unlimited {
+        // Both sides unbounded: the mapping grows with its source, so the
+        // slices they exchange must be the same shape whatever either extent
+        // becomes.
+        if nelmts_ss == unlimited {
+            let (v, sr) = (
+                regular_hyperslab(&m.virtual_selection),
+                regular_hyperslab(&m.source_selection),
+            );
+            if v.and_then(|v| v.num_elem_non_unlim()) != sr.and_then(|sr| sr.num_elem_non_unlim()) {
+                return refuse(
+                    "numbers of elements in the non-unlimited dimensions is different for \
+                     source and virtual spaces",
+                );
             }
         }
+    } else if nelmts_vs != nelmts_ss {
+        return refuse("virtual and source space selections have different numbers of elements");
     }
 
     // `H5D_virtual_check_mapping_post`: an unlimited virtual selection over a
@@ -1038,26 +1065,78 @@ fn check_virtual_mapping(dataset: &str, m: &VirtualMapping) -> IoResult<()> {
                 e.reason()
             ))
         })?;
-    if unlim_virtual && !unlim_source {
+    if nelmts_vs == unlimited && nelmts_ss != unlimited {
         if nsubs == 0 {
-            return Err(crate::io::IoError::InvalidState(format!(
-                "virtual dataset '{dataset}' has an unlimited virtual selection, a limited \
-                 source selection, and no printf specifiers in source names"
-            )));
+            return refuse(
+                "unlimited virtual selection, limited source selection, and no printf \
+                 specifiers in source names",
+            );
         }
-        if !matches!(m.virtual_selection, Selection::Hyperslab { .. }) {
-            return Err(crate::io::IoError::InvalidState(format!(
-                "virtual dataset '{dataset}' has a printf mapping whose virtual selection is \
-                 not a hyperslab; the substitution runs over the blocks of that hyperslab"
-            )));
+        let Some(v) = regular_hyperslab(&m.virtual_selection) else {
+            return refuse("virtual selection with printf mapping must be hyperslab");
+        };
+        let block = v.unlim_block(0);
+        let factors: Vec<u64> = block.count.iter().chain(&block.block).copied().collect();
+        if crate::format::messages::dataspace::element_count(&factors) != Some(nelmts_ss) {
+            return refuse(
+                "virtual (single block) and source space selections have different numbers \
+                 of elements",
+            );
         }
     } else if nsubs > 0 {
-        return Err(crate::io::IoError::InvalidState(format!(
-            "virtual dataset '{dataset}' has printf specifier(s) in source name(s) without \
-             an unlimited virtual selection and limited source selection"
-        )));
+        return refuse(
+            "printf specifier(s) in source name(s) without an unlimited virtual selection \
+             and limited source selection",
+        );
+    }
+
+    if let Some(min_dims) = m.min_dims() {
+        if space.dims.iter().zip(&min_dims).any(|(d, min)| d < min) {
+            return refuse(
+                "virtual dataset dimensions not large enough to contain all limited \
+                 dimensions in all selections",
+            );
+        }
     }
     Ok(())
+}
+
+/// `H5S_GET_SELECT_NPOINTS` of `sel` in a dataspace of `extent_npoints`
+/// elements: [`UNLIMITED`](crate::format::selection::UNLIMITED) for an
+/// unlimited hyperslab, `None` when the count overflows.
+fn select_npoints(sel: &Selection, extent_npoints: Option<u64>) -> Option<u64> {
+    use crate::format::messages::dataspace::element_count;
+    use crate::format::selection::Hyperslab;
+    match sel {
+        Selection::None => Some(0),
+        Selection::All => extent_npoints,
+        Selection::Points(p) => Some(p.points.len() as u64),
+        Selection::Hyperslab {
+            form: Hyperslab::Regular(r),
+            ..
+        } => {
+            if r.selects_none() {
+                Some(0)
+            } else if r.unlim_dim().is_some() {
+                Some(crate::format::selection::UNLIMITED)
+            } else {
+                let factors: Vec<u64> = r.count.iter().chain(&r.block).copied().collect();
+                element_count(&factors)
+            }
+        }
+        Selection::Hyperslab {
+            form: Hyperslab::Blocks(blocks),
+            ..
+        } => blocks.iter().try_fold(0u64, |n, b| {
+            let sides: Vec<u64> = b
+                .start
+                .iter()
+                .zip(&b.end)
+                .map(|(s, e)| e.checked_sub(*s)?.checked_add(1))
+                .collect::<Option<_>>()?;
+            n.checked_add(element_count(&sides)?)
+        }),
+    }
 }
 
 /// The regular (start, stride, count, block) form behind a selection, or
@@ -16233,8 +16312,9 @@ impl Hdf5Writer {
     /// `create_virtual_dataset(name, VirtualLayout)`.
     ///
     /// Each mapping says which elements of this dataset (`virtual_selection`)
-    /// are read from which elements (`source_selection`) of a dataset in
-    /// another file; the sources are never opened here, and a mapping naming
+    /// are read from which elements (`source_selection`, made in a source
+    /// dataspace of the extent paired with it) of a dataset in another file;
+    /// the sources are never opened here, and a mapping naming
     /// one that does not exist yet is perfectly legal — libhdf5 resolves each
     /// at read time, filling from the fill value where nothing maps.
     ///
@@ -16255,7 +16335,7 @@ impl Hdf5Writer {
         name: &str,
         datatype: DatatypeMessage,
         dataspace: DataspaceMessage,
-        mappings: &[VirtualMapping],
+        mappings: &[(VirtualMapping, Vec<u64>)],
     ) -> IoResult<usize> {
         if mappings.is_empty() {
             return Err(crate::io::IoError::InvalidState(format!(
@@ -16263,8 +16343,8 @@ impl Hdf5Writer {
                  by the source datasets it maps, so at least one is required"
             )));
         }
-        for m in mappings {
-            check_virtual_mapping(name, m)?;
+        for (m, source_dims) in mappings {
+            check_virtual_mapping(name, &dataspace, m, source_dims)?;
         }
 
         let create = self.begin_create(name, &datatype, Some(&dataspace))?;
@@ -16273,8 +16353,9 @@ impl Hdf5Writer {
         // The mapping list is ordinary file metadata, written now: the header
         // built at finalize carries only the heap address and object index it
         // lands at.
+        let mappings: Vec<VirtualMapping> = mappings.iter().map(|(m, _)| m.clone()).collect();
         let block = VirtualMappingList {
-            mappings: mappings.to_vec(),
+            mappings: mappings.clone(),
         }
         .encode_at(&self.ctx, self.encoding_libver())?;
         let (heap_addr, heap_index) = self.insert_vlen_objects(&[&block])?[0];
@@ -16289,7 +16370,7 @@ impl Hdf5Writer {
                 virtual_storage: Some(VirtualStorage {
                     heap_addr,
                     heap_index: heap_index as u32,
-                    mappings: mappings.to_vec(),
+                    mappings,
                 }),
                 dataspace,
                 reopened: None,

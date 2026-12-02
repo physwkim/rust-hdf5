@@ -414,6 +414,7 @@ fn a_virtual_dataset_at_v18_raises_only_its_own_layout_message() {
             Selection::All,
             source.file_name().unwrap().to_str().unwrap(),
             "src",
+            [16u64],
             Selection::All,
         )
         .create("mapped")

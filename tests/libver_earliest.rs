@@ -1615,6 +1615,7 @@ fn a_virtual_dataset_in_a_file_created_at_earliest_raises_only_its_layout_messag
             Selection::All,
             source.file_name().unwrap().to_str().unwrap(),
             "src",
+            [16u64],
             Selection::All,
         )
         .create("mapped")

@@ -138,6 +138,7 @@ fn region_selections_are_stored_as_libhdf5_stores_them() {
                 regular(&[0], &[2], &[4], &[1]),
                 "src.h5",
                 "/s",
+                [4u64],
                 Selection::All,
             )
             .create("v")

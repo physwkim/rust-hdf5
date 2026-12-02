@@ -146,10 +146,13 @@ fn a_dataset_of_2_pow_63_rows_is_not_created() {
             refused(u8s().shape([T, 0]).compact().create("k").err().unwrap());
             let ext = u8s().shape([T]).external(&[("raw.bin", 0, u64::MAX)]);
             refused(ext.create("e").err().unwrap());
-            let vds =
-                u8s()
-                    .shape([T])
-                    .virtual_mapping(Selection::All, "src.h5", "s", Selection::All);
+            let vds = u8s().shape([T]).virtual_mapping(
+                Selection::All,
+                "src.h5",
+                "s",
+                [T],
+                Selection::All,
+            );
             refused(vds.create("v").err().unwrap());
             refused(f.write_vlen_strings_nd("s", &[], &[T, 0]).err().unwrap());
             #[cfg(feature = "deflate")]

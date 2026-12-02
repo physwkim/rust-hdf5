@@ -2173,7 +2173,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             lowlevel_creation(&file)?;
             file.new_dataset::<i32>()
                 .shape([16u64])
-                .virtual_mapping(Selection::All, &src_name, "src", Selection::All)
+                .virtual_mapping(Selection::All, &src_name, "src", [16u64], Selection::All)
                 .create("vds")?;
             file.close()?;
             Ok(Ok(()))
@@ -2236,7 +2236,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             file.new_dataset::<i32>()
                 .shape([1u64, 2])
                 .max_shape(&[None, Some(2)])
-                .virtual_mapping(unlim(), &src_name, "src", unlim())
+                .virtual_mapping(unlim(), &src_name, "src", [10u64, 2], unlim())
                 .create("vds")?;
             file.close()?;
             Ok(Ok(()))
@@ -2277,6 +2277,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
                     unlim_rows,
                     &format!("{stem}_b%b.h5"),
                     "data",
+                    [4u64],
                     Selection::All,
                 )
                 .create("vds")?;
@@ -2319,6 +2320,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
                     unlim_rows,
                     &format!("{stem}_b%b.h5"),
                     "data",
+                    [4u64],
                     Selection::All,
                 )
                 .create("vds")?;
@@ -2353,6 +2355,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
                     },
                     ".",
                     "/src",
+                    [2u64, 4],
                     Selection::All,
                 )
                 .create("vds")?;
@@ -2385,7 +2388,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
                 .shape([1u64, 2])
                 .max_shape(&[None, Some(2)])
                 .fill_value(-9i32)
-                .virtual_mapping(strided(), ".", "/src", strided())
+                .virtual_mapping(strided(), ".", "/src", [3u64, 2], strided())
                 .create("vds")?;
             file.close()?;
             Ok(Ok(()))

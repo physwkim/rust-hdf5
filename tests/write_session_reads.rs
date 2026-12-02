@@ -315,8 +315,8 @@ fn virtual_datasets_read_their_sources_in_the_session() {
     let vds = file
         .new_dataset::<i32>()
         .shape([8])
-        .virtual_mapping(block(0, 4), ".", "local", Selection::All)
-        .virtual_mapping(block(4, 4), "src.h5", "data", Selection::All)
+        .virtual_mapping(block(0, 4), ".", "local", [4u64], Selection::All)
+        .virtual_mapping(block(4, 4), "src.h5", "data", [4u64], Selection::All)
         .create("v")
         .unwrap();
 
@@ -357,7 +357,7 @@ fn an_open_of_a_source_joins_the_open_a_virtual_dataset_holds_in_the_session() {
     drop(
         file.new_dataset::<i32>()
             .shape([4])
-            .virtual_mapping(Selection::All, ".", "x", Selection::All)
+            .virtual_mapping(Selection::All, ".", "x", [4u64], Selection::All)
             .create("v")
             .unwrap(),
     );
@@ -408,7 +408,7 @@ fn the_first_open_of_a_virtual_dataset_fixes_its_gap_in_the_session() {
             .shape([1u64, 2])
             .max_shape(&[None, Some(2)])
             .fill_value(-7i32)
-            .virtual_mapping(rows, ".", "block%b", Selection::All)
+            .virtual_mapping(rows, ".", "block%b", [2u64], Selection::All)
             .create("vds")
             .unwrap(),
     );
@@ -471,7 +471,7 @@ fn a_virtual_read_sees_the_session_through_nested_sources() {
         drop(
             file.new_dataset::<i32>()
                 .shape([4])
-                .virtual_mapping(Selection::All, ".", source, Selection::All)
+                .virtual_mapping(Selection::All, ".", source, [4u64], Selection::All)
                 .create(name)
                 .unwrap(),
         );
@@ -495,7 +495,7 @@ fn a_source_in_another_file_that_points_back_reads_the_session() {
             other
                 .new_dataset::<i32>()
                 .shape([4])
-                .virtual_mapping(Selection::All, "main.h5", "local", Selection::All)
+                .virtual_mapping(Selection::All, "main.h5", "local", [4u64], Selection::All)
                 .create("back")
                 .unwrap(),
         );
@@ -513,7 +513,7 @@ fn a_source_in_another_file_that_points_back_reads_the_session() {
     let v = file
         .new_dataset::<i32>()
         .shape([4])
-        .virtual_mapping(Selection::All, "other.h5", "back", Selection::All)
+        .virtual_mapping(Selection::All, "other.h5", "back", [4u64], Selection::All)
         .create("v")
         .unwrap();
     assert_eq!(v.read_raw::<i32>().unwrap(), seq(4, 10));
@@ -547,7 +547,7 @@ fn a_source_named_through_an_external_link_back_reads_the_session() {
     let v = file
         .new_dataset::<i32>()
         .shape([4])
-        .virtual_mapping(Selection::All, "other.h5", "lnk", Selection::All)
+        .virtual_mapping(Selection::All, "other.h5", "lnk", [4u64], Selection::All)
         .create("v")
         .unwrap();
     assert_eq!(v.read_raw::<i32>().unwrap(), seq(4, 10));
@@ -579,7 +579,7 @@ fn an_unlimited_source_in_another_file_that_points_back_reads_the_session() {
                 .shape([4])
                 .max_shape(&[None])
                 .fill_value(-1)
-                .virtual_mapping(unlimited(), "main.h5", "local", unlimited())
+                .virtual_mapping(unlimited(), "main.h5", "local", [4u64], unlimited())
                 .create("back")
                 .unwrap(),
         );
@@ -598,7 +598,7 @@ fn an_unlimited_source_in_another_file_that_points_back_reads_the_session() {
     let v = file
         .new_dataset::<i32>()
         .shape([4])
-        .virtual_mapping(Selection::All, "other.h5", "back", Selection::All)
+        .virtual_mapping(Selection::All, "other.h5", "back", [4u64], Selection::All)
         .create("v")
         .unwrap();
     assert_eq!(v.read_raw::<i32>().unwrap(), seq(4, 10));
@@ -640,7 +640,7 @@ fn virtual_sources_naming_this_file_read_the_session() {
         .collect();
     let mut builder = file.new_dataset::<i32>().shape([(4 * names.len()) as u64]);
     for (i, name) in names.iter().enumerate() {
-        builder = builder.virtual_mapping(block(4 * i, 4), name, "local", Selection::All);
+        builder = builder.virtual_mapping(block(4 * i, 4), name, "local", [4u64], Selection::All);
     }
     let vds = builder.create("v").unwrap();
 
@@ -1387,7 +1387,7 @@ fn an_open_by_name_joins_the_source_open_a_virtual_dataset_holds() {
                 .shape([5u64])
                 .max_shape(&[None])
                 .fill_value(-3i32)
-                .virtual_mapping(unlimited(), ".", source, unlimited())
+                .virtual_mapping(unlimited(), ".", source, [5u64], unlimited())
                 .create(name)
                 .unwrap(),
         );

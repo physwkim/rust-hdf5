@@ -123,7 +123,7 @@ fn virtual_dataset_with_no_fill_value_is_incr() {
         let file = H5File::create(&path).unwrap();
         file.new_dataset::<i32>()
             .shape([4])
-            .virtual_mapping(Selection::All, ".", "src", Selection::All)
+            .virtual_mapping(Selection::All, ".", "src", [4u64], Selection::All)
             .create("vds")
             .unwrap();
     }

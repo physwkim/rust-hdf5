@@ -143,7 +143,7 @@ fn a_caller_selection_with_overlapping_blocks_is_refused() {
         refused(
             file.new_dataset::<i32>()
                 .shape([4])
-                .virtual_mapping(virtual_sel, "src.h5", "/s", source_sel)
+                .virtual_mapping(virtual_sel, "src.h5", "/s", [4u64], source_sel)
                 .create("v")
                 .map(|_| ()),
             "virtual mapping",

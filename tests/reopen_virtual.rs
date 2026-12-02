@@ -25,7 +25,7 @@ fn add_virtual(f: &H5File, name: &str, file: &str, source: &str) {
     f.new_dataset::<i32>()
         .shape([4u64])
         .fill_value(-1i32)
-        .virtual_mapping(Selection::All, file, source, Selection::All)
+        .virtual_mapping(Selection::All, file, source, [4u64], Selection::All)
         .create(name)
         .unwrap();
 }
@@ -94,7 +94,7 @@ fn a_reopened_printf_virtual_dataset_grows_with_the_blocks_the_session_adds() {
         .shape([1u64, 2])
         .max_shape(&[None, Some(2)])
         .fill_value(-1i32)
-        .virtual_mapping(rows, ".", "g/block%b", Selection::All)
+        .virtual_mapping(rows, ".", "g/block%b", [2u64], Selection::All)
         .create("p")
         .unwrap();
     f.close().unwrap();

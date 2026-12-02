@@ -149,7 +149,7 @@ fn external_and_virtual_storage_never_carry_a_chunk_grid() {
         ext.write_raw(&(0..16i32).collect::<Vec<_>>()).unwrap();
         file.new_dataset::<i32>()
             .shape([16u64])
-            .virtual_mapping(Selection::All, "src.h5", "src", Selection::All)
+            .virtual_mapping(Selection::All, "src.h5", "src", [16u64], Selection::All)
             .create("elsewhere")
             .unwrap();
         file.close().unwrap();

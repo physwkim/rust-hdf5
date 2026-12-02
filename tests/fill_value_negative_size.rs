@@ -125,7 +125,7 @@ fn virtual_file_with_fill_size(label: &str, mapped: u64, size: i32) -> PathBuf {
     file.new_dataset::<i32>()
         .shape([4])
         .fill_value(FILL)
-        .virtual_mapping(head.clone(), ".", "s", head)
+        .virtual_mapping(head.clone(), ".", "s", [4u64], head)
         .create("v")
         .unwrap();
     file.close().unwrap();

@@ -113,7 +113,7 @@ fn a_source_name_with_a_bad_specifier_is_a_bad_request() {
     bad_request(
         file.new_dataset::<i32>()
             .shape([4])
-            .virtual_mapping(Selection::All, "src%d.h5", "/s", Selection::All)
+            .virtual_mapping(Selection::All, "src%d.h5", "/s", [4u64], Selection::All)
             .create("v")
             .map(|_| ()),
         "source name",
@@ -121,7 +121,7 @@ fn a_source_name_with_a_bad_specifier_is_a_bad_request() {
     );
     file.new_dataset::<i32>()
         .shape([4])
-        .virtual_mapping(Selection::All, "plain.h5", "/s", Selection::All)
+        .virtual_mapping(Selection::All, "plain.h5", "/s", [4u64], Selection::All)
         .create("v")
         .unwrap();
     file.close().unwrap();

@@ -233,7 +233,7 @@ fn a_session_dataset_reads_a_kept_source() {
     file.new_dataset::<i32>()
         .shape([4])
         .fill_value(-1)
-        .virtual_mapping(Selection::All, ".", "attr_bad", Selection::All)
+        .virtual_mapping(Selection::All, ".", "attr_bad", [4u64], Selection::All)
         .create("v")
         .unwrap();
     assert_eq!(

@@ -44,7 +44,7 @@ fn create(file: &H5File, layout: &str) -> rust_hdf5::Result<H5Dataset> {
     match layout {
         "compact" => b.compact(),
         "external" => b.external(&[("null.raw", 0, 16)]),
-        "virtual" => b.virtual_mapping(Selection::All, ".", "src_e", Selection::All),
+        "virtual" => b.virtual_mapping(Selection::All, ".", "src_e", [0u64], Selection::All),
         "chunked" => b.chunk(&[1]),
         _ => b,
     }

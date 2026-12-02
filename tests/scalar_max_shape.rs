@@ -44,7 +44,7 @@ fn create(
     match layout {
         "compact" => b.compact(),
         "external" => b.external(&[("s.raw", 0, 64)]),
-        "virtual" => b.virtual_mapping(Selection::All, ".", "src", Selection::All),
+        "virtual" => b.virtual_mapping(Selection::All, ".", "src", shape, Selection::All),
         "chunked" => b.chunk(&[2]),
         _ => b,
     }

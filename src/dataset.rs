@@ -67,7 +67,9 @@ pub struct DatasetBuilder<T: H5Type> {
     references: Option<ReferenceElement>,
     external: Option<Vec<(String, u64, u64)>>,
     efile_prefix: Option<String>,
-    virtual_mappings: Vec<VirtualMapping>,
+    /// Each mapping, with the extent of the source dataspace its source
+    /// selection was made in.
+    virtual_mappings: Vec<(VirtualMapping, Vec<u64>)>,
     _marker: std::marker::PhantomData<T>,
 }
 
@@ -636,15 +638,24 @@ impl<T: H5Type> DatasetBuilder<T> {
     ///
     /// The arguments are `H5Pset_virtual`'s, in its order: which elements of
     /// *this* dataset the mapping fills, the file and dataset the data comes
-    /// from, and which elements of that source dataset it comes from. Call it
-    /// once per mapping; they apply in the order given, which is the order
-    /// libhdf5 resolves overlapping ones in.
+    /// from, and the source dataspace — the source dataset's shape (`[]` for
+    /// a scalar) and which of its elements the data comes from. Call it once
+    /// per mapping; they apply in the order given, which is the order libhdf5
+    /// resolves overlapping ones in.
     ///
     /// The source file is named exactly as stored — resolved against
     /// `HDF5_VDS_PREFIX`, or the virtual dataset's own directory, when the
-    /// file is read — and `"."` means this file. Nothing is opened or checked
-    /// here: a source that does not exist yet is legal, and reads of the
-    /// unmapped or unresolvable parts return the [`fill_value`](Self::fill_value).
+    /// file is read — and `"."` means this file. Nothing is opened here: a
+    /// source that does not exist yet is legal, and reads of the unmapped or
+    /// unresolvable parts return the [`fill_value`](Self::fill_value).
+    ///
+    /// [`create`](Self::create) refuses a mapping libhdf5 refuses: a point
+    /// selection; two bounded selections, the virtual one over this
+    /// dataset's shape and the source one over `source_shape`, of different
+    /// element counts; a bounded virtual selection over an unlimited source
+    /// one; and a virtual selection reaching past this dataset's shape in a
+    /// bounded dimension. The source's maximum shape is not asked for: libhdf5
+    /// never consults it.
     ///
     /// A virtual dataset stores nothing of its own, which rules out
     /// [`chunk`](Self::chunk), a filter, [`compact`](Self::compact),
@@ -655,40 +666,44 @@ impl<T: H5Type> DatasetBuilder<T> {
     /// An unlimited (`H5S_UNLIMITED`) selection is written as one: such a
     /// mapping grows with its source, and the dataset's extent in that
     /// dimension is whatever the sources reachable when it is opened supply
-    /// (`H5D__virtual_set_extent_unlim`). Give it a
-    /// [`max_shape`](Self::max_shape) unlimited in the same dimension, as
-    /// libhdf5 requires of the dataspace behind one.
+    /// (`H5D__virtual_set_extent_unlim`). Two unlimited selections must hold
+    /// as many elements in their other dimensions.
     ///
     /// A source name may carry libhdf5's `printf`-style substitutions: `%b`
     /// is the block index and `%%` an escaped literal `%`. One such mapping
     /// stands for the family of source datasets that fill the successive
     /// blocks of an unlimited virtual selection, so it is legal only with an
-    /// unlimited virtual selection over a limited source selection, and the
-    /// dataset's extent stops at the first block whose source is missing.
+    /// unlimited virtual selection over a limited source selection holding
+    /// as many elements as one block, and the dataset's extent stops at the
+    /// first block whose source is missing.
     ///
     /// ```no_run
     /// # use rust_hdf5::{H5File, Selection};
     /// let file = H5File::create("vds.h5").unwrap();
     /// let ds = file.new_dataset::<i32>()
     ///     .shape([16])
-    ///     .virtual_mapping(Selection::All, "src.h5", "src", Selection::All)
+    ///     .virtual_mapping(Selection::All, "src.h5", "src", [16], Selection::All)
     ///     .create("vds")
     ///     .unwrap();
     /// ```
     #[must_use]
-    pub fn virtual_mapping(
+    pub fn virtual_mapping<S: AsRef<[u64]>>(
         mut self,
         virtual_selection: Selection,
         source_file: &str,
         source_dataset: &str,
+        source_shape: S,
         source_selection: Selection,
     ) -> Self {
-        self.virtual_mappings.push(VirtualMapping {
-            source_file_name: source_file.to_string(),
-            source_dset_name: source_dataset.to_string(),
-            source_selection,
-            virtual_selection,
-        });
+        self.virtual_mappings.push((
+            VirtualMapping {
+                source_file_name: source_file.to_string(),
+                source_dset_name: source_dataset.to_string(),
+                source_selection,
+                virtual_selection,
+            },
+            source_shape.as_ref().to_vec(),
+        ));
         self
     }
 
@@ -5554,7 +5569,7 @@ mod tests {
                 "virtual",
                 file.new_dataset::<i32>()
                     .shape([10u64])
-                    .virtual_mapping(Selection::All, "src.h5", "src", Selection::All)
+                    .virtual_mapping(Selection::All, "src.h5", "src", [10u64], Selection::All)
                     .chunk(&[4])
                     .create("b"),
             ),
@@ -5576,7 +5591,7 @@ mod tests {
         let vds = file
             .new_dataset::<i32>()
             .shape([10u64])
-            .virtual_mapping(Selection::All, "src.h5", "src", Selection::All)
+            .virtual_mapping(Selection::All, "src.h5", "src", [10u64], Selection::All)
             .create("elsewhere")
             .unwrap();
         let chunk: Vec<u8> = (0i32..4).flat_map(|v| v.to_le_bytes()).collect();
@@ -10397,7 +10412,7 @@ mod tests {
         let ds = file
             .new_dataset::<i32>()
             .shape([16u64])
-            .virtual_mapping(Selection::All, "src.h5", "src", Selection::All)
+            .virtual_mapping(Selection::All, "src.h5", "src", [16u64], Selection::All)
             .create("vds")
             .unwrap();
         for err in [
@@ -10426,7 +10441,7 @@ mod tests {
             let err = match file
                 .new_dataset::<i32>()
                 .shape([16u64])
-                .virtual_mapping(Selection::All, f, d, Selection::All)
+                .virtual_mapping(Selection::All, f, d, [16u64], Selection::All)
                 .create("vds")
             {
                 Ok(_) => panic!("a bounded mapping has one block, so %b names nothing"),
@@ -10439,7 +10454,7 @@ mod tests {
             .new_dataset::<i32>()
             .shape([1u64, 2])
             .max_shape(&[None, Some(2)])
-            .virtual_mapping(unlimited_rows(), "src_%z.h5", "src", Selection::All)
+            .virtual_mapping(unlimited_rows(), "src_%z.h5", "src", [2u64], Selection::All)
             .create("vds_bad")
         {
             Ok(_) => panic!("%z is not a legal conversion"),
@@ -10471,7 +10486,7 @@ mod tests {
             file.new_dataset::<i32>()
                 .shape([1u64, 2])
                 .max_shape(&[None, Some(2)])
-                .virtual_mapping(unlimited_rows(), ".", "block%b", Selection::All)
+                .virtual_mapping(unlimited_rows(), ".", "block%b", [2u64], Selection::All)
                 .create("vds")
                 .unwrap();
             file.close().unwrap();
@@ -10512,11 +10527,17 @@ mod tests {
             file.new_dataset::<i32>()
                 .shape([12u64])
                 .fill_value(-3i32)
-                .virtual_mapping(block(0, 3), ".", "here", block(0, 3))
+                .virtual_mapping(block(0, 3), ".", "here", [4u64], block(0, 3))
                 // A dataset that is not in this file.
-                .virtual_mapping(block(4, 7), ".", "absent", block(0, 3))
+                .virtual_mapping(block(4, 7), ".", "absent", [4u64], block(0, 3))
                 // A file that does not exist beside this one.
-                .virtual_mapping(block(8, 11), "no_such_vds_source.h5", "src", block(0, 3))
+                .virtual_mapping(
+                    block(8, 11),
+                    "no_such_vds_source.h5",
+                    "src",
+                    [4u64],
+                    block(0, 3),
+                )
                 .create("vds")
                 .unwrap();
             file.close().unwrap();
@@ -10554,7 +10575,7 @@ mod tests {
                 .unwrap();
             file.new_dataset::<i32>()
                 .shape([4u64])
-                .virtual_mapping(Selection::All, ".", "od%%d", Selection::All)
+                .virtual_mapping(Selection::All, ".", "od%%d", [4u64], Selection::All)
                 .create("vds")
                 .unwrap();
             file.close().unwrap();
@@ -10589,7 +10610,7 @@ mod tests {
             file.new_dataset::<i32>()
                 .shape([1u64, 2])
                 .max_shape(&[None, Some(2)])
-                .virtual_mapping(unlimited_rows(), ".", "src", unlimited_rows())
+                .virtual_mapping(unlimited_rows(), ".", "src", [5u64, 2], unlimited_rows())
                 .create("vds")
                 .unwrap();
             file.close().unwrap();
@@ -10638,7 +10659,7 @@ mod tests {
                     .shape([5u64])
                     .max_shape(&[None])
                     .fill_value(-3i32)
-                    .virtual_mapping(unlimited(), ".", source, unlimited())
+                    .virtual_mapping(unlimited(), ".", source, [5u64], unlimited())
                     .create(name)
                     .unwrap();
             }
@@ -10697,7 +10718,7 @@ mod tests {
             .shape([1u64, 2])
             .max_shape(&[None, Some(2)])
             .fill_value(-7i32)
-            .virtual_mapping(unlimited_rows(), ".", "block%b", Selection::All)
+            .virtual_mapping(unlimited_rows(), ".", "block%b", [2u64], Selection::All)
             .create("vds")
             .unwrap();
         file.close().unwrap();
@@ -10768,7 +10789,7 @@ mod tests {
                 .fill_value(-9i32)
                 // Named relatively, as h5py's `VirtualSource("src.h5", ...)`
                 // stores it — nothing in the file says where it lives.
-                .virtual_mapping(Selection::All, "src.h5", "data", Selection::All)
+                .virtual_mapping(Selection::All, "src.h5", "data", [2u64, 4], Selection::All)
                 .create("v")
                 .unwrap();
             file.close().unwrap();
@@ -10828,8 +10849,8 @@ mod tests {
             file.new_dataset::<i32>()
                 .shape([16u64])
                 .fill_value(-1i32)
-                .virtual_mapping(half(0), "src.h5", "data", Selection::All)
-                .virtual_mapping(half(8), "src.h5", "soft", Selection::All)
+                .virtual_mapping(half(0), "src.h5", "data", [8u64], Selection::All)
+                .virtual_mapping(half(8), "src.h5", "soft", [8u64], Selection::All)
                 .create("v")
                 .unwrap();
             file.close().unwrap();
@@ -10872,7 +10893,7 @@ mod tests {
             let file = H5File::create(dir.join("v.h5")).unwrap();
             file.new_dataset::<i32>()
                 .shape([8u64])
-                .virtual_mapping(Selection::All, "src.h5", "s", Selection::All)
+                .virtual_mapping(Selection::All, "src.h5", "s", [2u64, 4], Selection::All)
                 .create("v")
                 .unwrap();
             file.close().unwrap();
@@ -10958,7 +10979,13 @@ mod tests {
             .shape([1u64, 2])
             .max_shape(&[None, Some(2)])
             .fill_value(-7i32)
-            .virtual_mapping(unlimited_rows(), "src_%b.h5", "data", Selection::All)
+            .virtual_mapping(
+                unlimited_rows(),
+                "src_%b.h5",
+                "data",
+                [2u64],
+                Selection::All,
+            )
             .create("vds")
             .unwrap();
         file.close().unwrap();
@@ -11000,7 +11027,13 @@ mod tests {
             .shape([1u64, 2])
             .max_shape(&[None, Some(2)])
             .fill_value(-7i32)
-            .virtual_mapping(unlimited_rows(), "src_%b.h5", "data", Selection::All)
+            .virtual_mapping(
+                unlimited_rows(),
+                "src_%b.h5",
+                "data",
+                [2u64],
+                Selection::All,
+            )
             .create("vds")
             .unwrap();
         file.close().unwrap();
@@ -11079,7 +11112,7 @@ mod tests {
                 .shape([1u64, 2])
                 .max_shape(&[None, Some(2)])
                 .fill_value(-9i32)
-                .virtual_mapping(strided(), ".", "src", strided())
+                .virtual_mapping(strided(), ".", "src", [3u64, 2], strided())
                 .create("vds")
                 .unwrap();
             file.close().unwrap();
@@ -11162,7 +11195,7 @@ mod tests {
             .new_dataset::<i32>()
             .shape([1u64, 2])
             .max_shape(&[None, Some(2)])
-            .virtual_mapping(unlimited_rows(), "src.h5", "src", Selection::All)
+            .virtual_mapping(unlimited_rows(), "src.h5", "src", [2u64], Selection::All)
             .create("vds")
         {
             Ok(_) => panic!("no printf substitution names the mapping's later blocks"),
@@ -11185,6 +11218,7 @@ mod tests {
                 Selection::All,
                 "src.h5",
                 "src",
+                [16u64],
                 Selection::All,
             )
         };
@@ -11218,7 +11252,7 @@ mod tests {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<i32>()
                 .shape([16u64])
-                .virtual_mapping(Selection::All, "src.h5", "src", Selection::All)
+                .virtual_mapping(Selection::All, "src.h5", "src", [16u64], Selection::All)
                 .create("vds")
                 .unwrap();
             file.delete_dataset("vds").unwrap();
@@ -11235,7 +11269,7 @@ mod tests {
             let name = format!("vds{i}");
             file.new_dataset::<i32>()
                 .shape([16u64])
-                .virtual_mapping(Selection::All, "src.h5", "src", Selection::All)
+                .virtual_mapping(Selection::All, "src.h5", "src", [16u64], Selection::All)
                 .create(&name)
                 .unwrap();
             file.delete_dataset(&name).unwrap();
@@ -11588,7 +11622,7 @@ mod tests {
                 .unwrap();
             file.new_dataset::<i32>()
                 .shape([16u64])
-                .virtual_mapping(Selection::All, "src.h5", "src", Selection::All)
+                .virtual_mapping(Selection::All, "src.h5", "src", [16u64], Selection::All)
                 .create("vds")
                 .unwrap();
             file.close().unwrap();
@@ -11644,7 +11678,7 @@ mod shared_read {
                 .unwrap();
             file.new_dataset::<i32>()
                 .shape([64u64])
-                .virtual_mapping(Selection::All, "src.h5", "data", Selection::All)
+                .virtual_mapping(Selection::All, "src.h5", "data", [64u64], Selection::All)
                 .create("v")
                 .unwrap();
             file.close().unwrap();

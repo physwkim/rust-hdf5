@@ -60,7 +60,7 @@ fn a_virtual_dataset_reads_the_source_file_it_opened_until_its_last_handle_close
             f.new_dataset::<i32>()
                 .shape([8])
                 .fill_value(-1)
-                .virtual_mapping(Selection::All, "src.h5", "s", Selection::All)
+                .virtual_mapping(Selection::All, "src.h5", "s", [8u64], Selection::All)
                 .create("v")
                 .unwrap(),
         );
@@ -124,9 +124,9 @@ fn a_session_write_to_a_source_reaches_the_next_virtual_read() {
             f.new_dataset::<i32>()
                 .shape([12])
                 .fill_value(-1)
-                .virtual_mapping(block(0, 4), ".", "contig", Selection::All)
-                .virtual_mapping(block(4, 4), ".", "chunked", Selection::All)
-                .virtual_mapping(block(8, 4), ".", "made", Selection::All)
+                .virtual_mapping(block(0, 4), ".", "contig", [4u64], Selection::All)
+                .virtual_mapping(block(4, 4), ".", "chunked", [4u64], Selection::All)
+                .virtual_mapping(block(8, 4), ".", "made", [4u64], Selection::All)
                 .create("v")
                 .unwrap(),
         );
@@ -222,7 +222,7 @@ fn a_printf_source_file_that_appears_between_reads_is_read_by_the_next() {
                 .shape([1u64, 2])
                 .max_shape(&[None, Some(2)])
                 .fill_value(-1)
-                .virtual_mapping(rows, "src%b.h5", "s", Selection::All)
+                .virtual_mapping(rows, "src%b.h5", "s", [2u64], Selection::All)
                 .create("v")
                 .unwrap(),
         );

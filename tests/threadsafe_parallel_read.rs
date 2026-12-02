@@ -79,6 +79,7 @@ fn build(dir: &Path) -> PathBuf {
             block(k * LEN, LEN),
             &format!("src{k}.h5"),
             "data",
+            [LEN as u64],
             Selection::All,
         );
     }

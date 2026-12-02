@@ -115,7 +115,7 @@ fn virtual_file(root: &Path) -> PathBuf {
     file.new_dataset::<i32>()
         .shape([4u64])
         .fill_value(-1i32)
-        .virtual_mapping(Selection::All, "src.h5", "data", Selection::All)
+        .virtual_mapping(Selection::All, "src.h5", "data", [4u64], Selection::All)
         .create("v")
         .unwrap();
     file.close().unwrap();
@@ -1184,7 +1184,7 @@ fn a_reopened_virtual_dataset_searches_its_sources_afresh() {
     file.new_dataset::<i32>()
         .shape([4u64])
         .fill_value(-1i32)
-        .virtual_mapping(Selection::All, "src.h5", "data", Selection::All)
+        .virtual_mapping(Selection::All, "src.h5", "data", [4u64], Selection::All)
         .create("v")
         .unwrap();
     assert_eq!(first(file.dataset_with("v", prefix("far")).unwrap()), 1);
@@ -1201,13 +1201,13 @@ fn nested_file(root: &Path) -> PathBuf {
     file.new_dataset::<i32>()
         .shape([4u64])
         .fill_value(-2i32)
-        .virtual_mapping(Selection::All, "src.h5", "data", Selection::All)
+        .virtual_mapping(Selection::All, "src.h5", "data", [4u64], Selection::All)
         .create("m")
         .unwrap();
     file.new_dataset::<i32>()
         .shape([4u64])
         .fill_value(-1i32)
-        .virtual_mapping(Selection::All, ".", "m", Selection::All)
+        .virtual_mapping(Selection::All, ".", "m", [4u64], Selection::All)
         .create("v")
         .unwrap();
     file.close().unwrap();
@@ -1296,7 +1296,7 @@ fn a_virtual_source_takes_no_efile_prefix_from_the_dataset_reading_it() {
     file.new_dataset::<i32>()
         .shape([4u64])
         .fill_value(-3i32)
-        .virtual_mapping(Selection::All, ".", "e", Selection::All)
+        .virtual_mapping(Selection::All, ".", "e", [4u64], Selection::All)
         .create("ve")
         .unwrap();
     file.close().unwrap();

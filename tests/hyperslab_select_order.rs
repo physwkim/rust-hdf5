@@ -171,7 +171,7 @@ fn a_callers_hyperslab_is_checked_dimension_by_dimension() {
         let vds = file
             .new_dataset::<i32>()
             .shape([8, 8])
-            .virtual_mapping(selection(&h), "src.h5", "/s", Selection::None)
+            .virtual_mapping(selection(&h), "src.h5", "/s", [8u64, 8], Selection::None)
             .create(&format!("v{i}"))
             .map(|_| ());
         let read = t.read_hyperslab::<i32>(&h.start, &h.stride, &h.count, &h.block);

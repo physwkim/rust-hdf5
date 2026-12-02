@@ -108,8 +108,8 @@ fn a_read_that_misses_a_mapping_never_opens_its_source() {
         file.new_dataset::<i32>()
             .shape([12])
             .fill_value(-1)
-            .virtual_mapping(boxed(&[0], &[8]), ".", "good", Selection::All)
-            .virtual_mapping(boxed(&[8], &[4]), ".", "names", Selection::All)
+            .virtual_mapping(boxed(&[0], &[8]), ".", "good", [8u64], Selection::All)
+            .virtual_mapping(boxed(&[8], &[4]), ".", "names", [4u64], Selection::All)
             .create("v")
             .unwrap();
         file.close().unwrap();
@@ -177,30 +177,51 @@ fn every_region_of_a_mixed_virtual_dataset_reads_what_the_whole_holds() {
             .unwrap();
         file.new_dataset::<i32>()
             .shape([2, 6])
-            .virtual_mapping(Selection::All, "src.h5", "grid", boxed(&[2, 0], &[2, 6]))
+            .virtual_mapping(
+                Selection::All,
+                "src.h5",
+                "grid",
+                [4u64, 6],
+                boxed(&[2, 0], &[2, 6]),
+            )
             .create("inner")
             .unwrap();
         file.new_dataset::<i32>()
             .shape([6, 8])
             .fill_value(-1)
-            .virtual_mapping(boxed(&[0, 0], &[2, 4]), "src.h5", "flat", Selection::All)
+            .virtual_mapping(
+                boxed(&[0, 0], &[2, 4]),
+                "src.h5",
+                "flat",
+                [8u64],
+                Selection::All,
+            )
             .virtual_mapping(
                 boxed(&[0, 4], &[2, 3]),
                 "src.h5",
                 "grid",
+                [4u64, 6],
                 regular(&[0, 1], &[2, 2], &[2, 3], &[1, 1]),
             )
             .virtual_mapping(
                 regular(&[2, 0], &[1, 2], &[2, 4], &[1, 1]),
                 ".",
                 "flat2",
+                [8u64],
                 Selection::All,
             )
-            .virtual_mapping(boxed(&[3, 1], &[2, 6]), ".", "inner", Selection::All)
+            .virtual_mapping(
+                boxed(&[3, 1], &[2, 6]),
+                ".",
+                "inner",
+                [2u64, 6],
+                Selection::All,
+            )
             .virtual_mapping(
                 blocks(&[(&[0, 0], &[0, 0]), (&[4, 0], &[5, 0]), (&[5, 7], &[5, 7])]),
                 "src.h5",
                 "flat",
+                [8u64],
                 blocks(&[(&[1], &[1]), (&[5], &[7])]),
             )
             .create("v")
@@ -289,6 +310,7 @@ fn where_many_mappings_overlap_the_last_listed_holds_the_element() {
                 boxed(&[N - 1 - k], &[LEN]),
                 ".",
                 &format!("s{k}"),
+                [LEN],
                 Selection::All,
             );
         }
@@ -347,14 +369,14 @@ fn regions_of_unlimited_and_printf_mappings_read_what_the_whole_holds() {
             .shape([1u64, 2])
             .max_shape(&[None, Some(2)])
             .fill_value(-7)
-            .virtual_mapping(rows.clone(), ".", "grow", rows.clone())
+            .virtual_mapping(rows.clone(), ".", "grow", [3u64, 2], rows.clone())
             .create("u")
             .unwrap();
         file.new_dataset::<i32>()
             .shape([1u64, 2])
             .max_shape(&[None, Some(2)])
             .fill_value(-7)
-            .virtual_mapping(rows, ".", "block%b", Selection::All)
+            .virtual_mapping(rows, ".", "block%b", [2u64], Selection::All)
             .create("p")
             .unwrap();
         file.close().unwrap();

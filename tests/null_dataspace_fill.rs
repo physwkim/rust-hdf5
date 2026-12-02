@@ -147,7 +147,9 @@ fn the_builder_gives_a_null_dataspace_the_fill_libhdf5_does() {
                 let b = match layout {
                     "compact" => b.compact(),
                     "external" => b.external(&[("n.raw", 0, 16)]),
-                    "virtual" => b.virtual_mapping(Selection::All, ".", "src_e", Selection::All),
+                    "virtual" => {
+                        b.virtual_mapping(Selection::All, ".", "src_e", [0u64], Selection::All)
+                    }
                     _ => b,
                 };
                 let b = if fill.contains("value") {

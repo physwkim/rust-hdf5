@@ -11674,7 +11674,7 @@ mod open_registry_tests {
                 f.new_dataset::<i32>()
                     .shape([4])
                     .fill_value(-1)
-                    .virtual_mapping(Selection::All, ".", "src", hyperslab(0, 4))
+                    .virtual_mapping(Selection::All, ".", "src", [4u64], hyperslab(0, 4))
                     .create("v")
                     .unwrap(),
             );
@@ -11683,7 +11683,13 @@ mod open_registry_tests {
                     .shape([4])
                     .max_shape(&[None])
                     .fill_value(-1)
-                    .virtual_mapping(hyperslab(0, u64::MAX), ".", "src", hyperslab(0, u64::MAX))
+                    .virtual_mapping(
+                        hyperslab(0, u64::MAX),
+                        ".",
+                        "src",
+                        [4u64],
+                        hyperslab(0, u64::MAX),
+                    )
                     .create("u")
                     .unwrap(),
             );

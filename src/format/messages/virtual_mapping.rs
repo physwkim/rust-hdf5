@@ -42,7 +42,7 @@
 //! though a spec-conformant reader still has to decode them).
 
 use crate::format::checksum::checksum_metadata;
-use crate::format::selection::Selection;
+use crate::format::selection::{Hyperslab, Selection};
 use crate::format::{FormatContext, FormatError, FormatResult, LibverBound};
 
 const ENC_VERS_0: u8 = 0;
@@ -66,6 +66,45 @@ pub struct VirtualMapping {
     pub source_selection: Selection,
     /// Which elements of the virtual dataset this mapping fills.
     pub virtual_selection: Selection,
+}
+
+impl VirtualMapping {
+    /// The extent the virtual dataset needs in each dimension of this
+    /// mapping's virtual selection but its unlimited one, which is left at 0
+    /// — `H5D_virtual_update_min_dims` (H5Dvirtual.c:337-378 at eeba6ab8);
+    /// `None` for the all and none selections it skips. A dimension past
+    /// the dataset's rank needs nothing.
+    pub(crate) fn min_dims(&self) -> Option<Vec<u64>> {
+        let r = match &self.virtual_selection {
+            Selection::Hyperslab {
+                form: Hyperslab::Regular(r),
+                ..
+            } => r,
+            sel => {
+                return sel
+                    .bounds()
+                    .map(|(_, end)| end.into_iter().map(|e| e.saturating_add(1)).collect())
+            }
+        };
+        if r.selects_none() {
+            return None;
+        }
+        let unlim = r.unlim_dim();
+        Some(
+            (0..r.start.len())
+                .map(|d| {
+                    if Some(d) == unlim {
+                        return 0;
+                    }
+                    r.count[d]
+                        .saturating_sub(1)
+                        .saturating_mul(r.stride[d])
+                        .saturating_add(r.start[d])
+                        .saturating_add(r.block[d])
+                })
+                .collect(),
+        )
+    }
 }
 
 /// A source name split around its `printf`-style block substitutions —

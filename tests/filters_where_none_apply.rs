@@ -86,7 +86,7 @@ fn create(file: &H5File, name: &str, filter: Filt) -> rust_hdf5::Result<H5Datase
         "scalar_external" => b.scalar().external(&[("scalar_external.raw", 0, 4)]),
         "scalar_virtual" => {
             b.scalar()
-                .virtual_mapping(Selection::All, ".", "src_s", Selection::All)
+                .virtual_mapping(Selection::All, ".", "src_s", [], Selection::All)
         }
         "null" => b.null(),
         "vstr_compact" => vstr(b).compact(),
