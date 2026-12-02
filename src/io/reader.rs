@@ -2079,6 +2079,10 @@ pub(crate) struct LiveRun {
     /// that extent, which the session then writes back as `H5D__mark(SPACE)`
     /// does under write access (H5Dvirtual.c:1689-1693).
     pub(crate) refreshed: Vec<RefreshedExtent>,
+    /// The committed datatypes of this file an attribute the read decoded
+    /// has its type in: libhdf5 decodes such a type out of that header
+    /// (`H5O__shared_read`, H5Oshared.c:170 at eeba6ab8), so it loads it.
+    pub(crate) loaded_headers: Vec<u64>,
     /// The extents the read resolved for the opens it used, which those
     /// opens come to hold only with the read kept: one resolved while a
     /// source was not placed would outlive the read the session discards.
@@ -5040,9 +5044,8 @@ impl Hdf5Reader {
     /// The attribute names of the committed datatype at `path` — see
     /// [`Self::dataset_attr_names`].
     pub fn named_datatype_attr_names(&self, path: &str) -> IoResult<Vec<String>> {
-        self.named_datatype_info(path)?
-            .attributes()
-            .ordered_names(path)
+        let (owner, info) = self.named_datatype_at(path)?;
+        owner.attr_names_in(info.attributes(), path)
     }
 
     /// The committed datatype at `path`'s own object-header attribute count.
@@ -5057,7 +5060,7 @@ impl Hdf5Reader {
         let (owner, info) = self.named_datatype_at(path)?;
         Ok(self.attr_in_file(
             owner,
-            Self::resolve_attr(info.attributes(), path, attr_name)?,
+            owner.resolve_attr(info.attributes(), path, attr_name)?,
         ))
     }
 
@@ -5563,6 +5566,33 @@ impl Hdf5Reader {
         }
     }
 
+    /// Takes the headers the read under way loaded, leaving the rest of
+    /// what it found out.
+    pub(crate) fn take_loaded_headers(&self) -> Vec<u64> {
+        self.run
+            .as_ref()
+            .map(|r| std::mem::take(&mut lock_cache(r).loaded_headers))
+            .unwrap_or_default()
+    }
+
+    /// Record, for a read in a write session's view, the committed datatypes
+    /// `decoded` have their types in.
+    fn note_decoded<'a>(&self, decoded: impl IntoIterator<Item = &'a AttributeEntry>) {
+        if let Some(run) = &self.run {
+            lock_cache(run)
+                .loaded_headers
+                .extend(decoded.into_iter().filter_map(AttributeEntry::named_type));
+        }
+    }
+
+    /// `attrs`' names, in the order [`ObjectAttributes::ordered_names`]
+    /// gives; listing decodes every one of them.
+    fn attr_names_in(&self, attrs: &ObjectAttributes, owner: &str) -> IoResult<Vec<String>> {
+        let names = attrs.ordered_names(owner)?;
+        self.note_decoded(&attrs.entries);
+        Ok(names)
+    }
+
     /// Takes what the read under way found out.
     pub(crate) fn take_run(&self) -> LiveRun {
         self.run
@@ -5714,11 +5744,14 @@ impl Hdf5Reader {
     /// caller that collapsed the last case into the one before would report
     /// an attribute the file may contain as one it does not.
     fn resolve_attr<'a>(
+        &self,
         attrs: &'a ObjectAttributes,
         owner: &str,
         name: &str,
     ) -> IoResult<&'a AttributeMessage> {
-        match attrs.lookup(name) {
+        let (found, decoded) = attrs.lookup(name);
+        self.note_decoded(decoded);
+        match found {
             Ok(Some(entry)) => entry.decoded().map_err(|reason| {
                 crate::io::IoError::Unsupported(format!(
                     "attribute '{name}' on '{owner}' cannot be decoded: {reason}"
@@ -5732,8 +5765,10 @@ impl Hdf5Reader {
     /// Why the attribute `name` in `attrs` cannot be read, or `None` when it
     /// can be — or is not there at all, which the accessors above report as
     /// `NotFound`.
-    fn attr_reason<'a>(attrs: &'a ObjectAttributes, name: &str) -> Option<&'a str> {
-        match attrs.lookup(name) {
+    fn attr_reason<'a>(&self, attrs: &'a ObjectAttributes, name: &str) -> Option<&'a str> {
+        let (found, decoded) = attrs.lookup(name);
+        self.note_decoded(decoded);
+        match found {
             Ok(entry) => entry?.unreadable_reason(),
             Err(reason) => Some(reason),
         }
@@ -5741,18 +5776,19 @@ impl Hdf5Reader {
 
     /// Why a dataset's attribute cannot be read, or `None` when it can be.
     pub fn dataset_attr_unreadable_reason(&self, ds_name: &str, attr_name: &str) -> Option<&str> {
-        Self::attr_reason(&self.dataset_info(ds_name)?.attributes, attr_name)
+        let found = self.locate(ds_name).ok()?;
+        found.owner.attr_reason(&found.info().attributes, attr_name)
     }
 
     /// Why a root-level attribute cannot be read, or `None` when it can be.
     pub fn root_attr_unreadable_reason(&self, name: &str) -> Option<&str> {
-        Self::attr_reason(&self.root_attributes, name)
+        self.attr_reason(&self.root_attributes, name)
     }
 
     /// Why a non-root group's attribute cannot be read, or `None` when it can
     /// be.
     pub fn group_attr_unreadable_reason(&self, group_path: &str, name: &str) -> Option<&str> {
-        Self::attr_reason(
+        self.attr_reason(
             self.group_attributes
                 .get(&self.canonical_path(group_path))?,
             name,
@@ -5806,10 +5842,10 @@ impl Hdf5Reader {
     /// whole has no listing to give and returns the reason instead — see
     /// [`Self::dataset_attrs_unreadable_reason`].
     pub fn dataset_attr_names(&self, name: &str) -> IoResult<Vec<String>> {
-        let info = self
-            .dataset_info(name)
-            .ok_or_else(|| crate::io::IoError::NotFound(name.to_string()))?;
-        info.attributes.ordered_names(name)
+        let found = self
+            .locate(name)
+            .map_err(|_| crate::io::IoError::NotFound(name.to_string()))?;
+        found.owner.attr_names_in(&found.info().attributes, name)
     }
 
     /// Return a specific attribute by dataset name and attribute name.
@@ -5818,18 +5854,21 @@ impl Hdf5Reader {
             .locate(ds_name)
             .map_err(|_| crate::io::IoError::NotFound(ds_name.to_string()))?;
         let attrs = &found.info().attributes;
-        Ok(self.attr_in_file(found.owner, Self::resolve_attr(attrs, ds_name, attr_name)?))
+        Ok(self.attr_in_file(
+            found.owner,
+            found.owner.resolve_attr(attrs, ds_name, attr_name)?,
+        ))
     }
 
     /// Return the names of root-level (file) attributes, undecodable ones
     /// included — see [`Self::dataset_attr_names`].
     pub fn root_attr_names(&self) -> IoResult<Vec<String>> {
-        self.root_attributes.ordered_names("/")
+        self.attr_names_in(&self.root_attributes, "/")
     }
 
     /// Return a root-level attribute by name.
     pub fn root_attr(&self, name: &str) -> IoResult<FileAttr<'_>> {
-        Ok(self.attr_in_file(self, Self::resolve_attr(&self.root_attributes, "/", name)?))
+        Ok(self.attr_in_file(self, self.resolve_attr(&self.root_attributes, "/", name)?))
     }
 
     /// The root group's own attribute creation-order policy.
@@ -5879,7 +5918,7 @@ impl Hdf5Reader {
         let Some(attrs) = self.group_attributes.get(&self.canonical_path(group_path)) else {
             return Ok(Vec::new());
         };
-        attrs.ordered_names(group_path)
+        self.attr_names_in(attrs, group_path)
     }
 
     /// A non-root group's own attribute creation-order policy. `Untracked`
@@ -5937,7 +5976,7 @@ impl Hdf5Reader {
         if self.external_edge(group_path)?.is_some() {
             let (owner, local, _) = self.external_owner(group_path, MAX_EXTERNAL_HOPS)?;
             let message = if local.is_empty() {
-                Self::resolve_attr(&owner.root_attributes, "/", name)?
+                owner.resolve_attr(&owner.root_attributes, "/", name)?
             } else {
                 owner.group_attr_local(&local, name)?
             };
@@ -5948,7 +5987,7 @@ impl Hdf5Reader {
 
     fn group_attr_local(&self, group_path: &str, name: &str) -> IoResult<&AttributeMessage> {
         match self.group_attributes.get(&self.canonical_path(group_path)) {
-            Some(attrs) => Self::resolve_attr(attrs, group_path, name),
+            Some(attrs) => self.resolve_attr(attrs, group_path, name),
             // No entry at all: the walk found nothing to record on this group.
             None => Err(crate::io::IoError::NotFound(format!("{group_path}:{name}"))),
         }
@@ -8153,26 +8192,39 @@ impl ObjectAttributes {
 
     /// The attribute `name`, `None` when the set does not hold it, or the
     /// reason the lookup fails: a member it must decode on the way did not
-    /// decode, as `H5Aopen_by_name` and `H5Aexists` fail there.
-    fn lookup(&self, name: &str) -> Result<Option<&AttributeEntry>, &str> {
+    /// decode, as `H5Aopen_by_name` and `H5Aexists` fail there. With it, the
+    /// entries the lookup decodes: in a compact set every one up to the one
+    /// it stops at, in a dense set those under the name's hash.
+    fn lookup(&self, name: &str) -> (Found<'_>, Vec<&AttributeEntry>) {
         let reached = match self.incomplete.as_ref().map(|gap| &gap.reach) {
             Some(Reach::Leading(n)) => &self.entries[..*n],
             _ => &self.entries[..],
         };
-        if let Some(entry) = reached.iter().find(|a| a.name() == name) {
-            return Ok(Some(entry));
-        }
-        match &self.incomplete {
-            None => Ok(None),
-            Some(gap) => match &gap.reach {
+        let at = reached.iter().position(|a| a.name() == name);
+        let decoded = if self.storage == AttributeStorage::Dense {
+            let hash = crate::format::dense_attr::name_hash(name);
+            reached
+                .iter()
+                .filter(|a| crate::format::dense_attr::name_hash(a.name()) == hash)
+                .collect()
+        } else {
+            reached[..at.map_or(reached.len(), |i| i + 1)]
+                .iter()
+                .collect()
+        };
+        let found = match (at, &self.incomplete) {
+            (Some(i), _) => Ok(Some(&reached[i])),
+            (None, None) => Ok(None),
+            (None, Some(gap)) => match &gap.reach {
                 Reach::UnlessHash(hashes)
                     if !hashes.contains(&crate::format::dense_attr::name_hash(name)) =>
                 {
                     Ok(None)
                 }
-                _ => Err(&gap.reason),
+                _ => Err(gap.reason.as_str()),
             },
-        }
+        };
+        (found, decoded)
     }
 
     /// This object's own attribute creation-order policy —
@@ -8249,6 +8301,10 @@ impl ObjectAttributes {
         Ok(ordered.into_iter().map(|e| e.name().to_string()).collect())
     }
 }
+
+/// What a lookup by name finds in an attribute set: see
+/// [`ObjectAttributes::lookup`].
+type Found<'a> = Result<Option<&'a AttributeEntry>, &'a str>;
 
 /// Why an attribute set is not whole, and what it can still answer.
 #[derive(Debug, Clone, PartialEq)]

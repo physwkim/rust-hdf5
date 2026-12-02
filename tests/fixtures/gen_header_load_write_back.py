@@ -12,8 +12,10 @@ makes libhdf5 load, and so write back at close.
     "t"                  committed int64, its attribute message made a null,
                          split.
     "d_t"                int64[4] of type "t".
-    "d_a"                int32[4] with attribute "x" of type "t".
+    "d_a"                int32[4] with attributes "w", int32, and "x" of
+                         type "t", in that order.
     "v"                  virtual int32[4] mapping all of "src".
+    "/", "g"             attributes "r" and "y" of type "t".
   header_load_write_back_v{1,2}_libhdf5.h5 : each after h5py visited every
                                              object read-write, which loads
                                              and so rewrites every patched
@@ -46,6 +48,11 @@ SESSIONS = {
     "open_d_t": (lambda f: f["d_t"], ["t"]),
     "open_d_a": (lambda f: f["d_a"], []),
     "attr_d_a": (lambda f: f["d_a"].attrs["x"], ["t"]),
+    "attr_w_d_a": (lambda f: f["d_a"].attrs["w"], []),
+    "attrs_d_a": (lambda f: list(f["d_a"].attrs), ["t"]),
+    "attr_root": (lambda f: f.attrs["r"], ["t"]),
+    "attrs_root": (lambda f: list(f.attrs), ["t"]),
+    "attr_g": (lambda f: f["g"].attrs["y"], ["t"]),
     "open_v": (lambda f: f["v"], []),
     "read_v": (lambda f: f["v"][()], ["src"]),
 }
@@ -60,11 +67,14 @@ for libver, stem in [("earliest", "header_load_write_back_v1"),
         f["t"] = np.dtype("<i8")
         f.create_dataset("d_t", data=np.arange(4, dtype="<i8"), dtype=f["t"])
         f.create_dataset("d_a", data=np.arange(4, dtype="<i4"))
+        f["d_a"].attrs["w"] = np.int32(1)
         f["d_a"].attrs.create("x", 5, dtype=f["t"])
         layout = h5py.VirtualLayout(shape=(4,), dtype="<i4")
         layout[:] = h5py.VirtualSource(".", "src", shape=(4,))
         f.create_virtual_dataset("v", layout)
         f["t"].attrs["x"] = np.arange(4, dtype="<f8")
+        f.attrs.create("r", 6, dtype=f["t"])
+        f["g"].attrs.create("y", 7, dtype=f["t"])
     with h5py.File(out, "r") as f:
         addrs = {n: h5py.h5g.get_objinfo(f.id, n.encode()).objno[0] for n in OBJECTS}
     b = bytearray(open(out, "rb").read())

@@ -19587,6 +19587,9 @@ impl Hdf5Writer {
                 read(&view.reader, &name)
             };
             let run = view.reader.take_run();
+            for &addr in &run.loaded_headers {
+                self.record_loaded_header(addr);
+            }
             let mut back: Vec<usize> = run
                 .reached_sources
                 .iter()
@@ -19636,7 +19639,11 @@ impl Hdf5Writer {
             }
         }
         let _heap = self.cwfs.lock();
-        read(&view.reader)
+        let result = read(&view.reader);
+        for addr in view.reader.take_loaded_headers() {
+            self.record_loaded_header(addr);
+        }
+        result
     }
 
     fn forget_live_view(&mut self) {

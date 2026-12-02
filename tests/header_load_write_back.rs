@@ -1,9 +1,9 @@
 //! A read-write session writes back what loading a header changed in it for
 //! every header the libhdf5 equivalent of its calls loads: an object a
 //! listing by kind classifies (H5Oint.c:1608 at eeba6ab8), the committed
-//! datatype of a dataset it opens (H5Oshared.c:170), the source a virtual
-//! dataset read opens (H5Dvirtual.c:1439); not one a listing of link names
-//! passes. Each patched header here has a null its load merges; the
+//! datatype of a dataset it opens or of an attribute it decodes
+//! (H5Oshared.c:170), the source a virtual dataset read opens
+//! (H5Dvirtual.c:1439); not one a listing of link names passes. Each patched header here has a null its load merges; the
 //! `_libhdf5` twin is the file after libhdf5 loaded every one of them.
 
 use std::path::{Path, PathBuf};
@@ -32,7 +32,7 @@ const ALL: &[&str] = &["a", "src", "plain", "g/b", "t"];
 
 type Session = fn(&H5File);
 
-const SESSIONS: [(&str, Session, &[&str]); 9] = [
+const SESSIONS: [(&str, Session, &[&str]); 15] = [
     (
         "link names",
         |f| {
@@ -82,6 +82,48 @@ const SESSIONS: [(&str, Session, &[&str]); 9] = [
             f.dataset("d_a").unwrap();
         },
         &[],
+    ),
+    (
+        "d_a attr x",
+        |f| {
+            f.dataset("d_a").unwrap().attr("x").unwrap();
+        },
+        &["t"],
+    ),
+    (
+        "d_a attr w",
+        |f| {
+            f.dataset("d_a").unwrap().attr("w").unwrap();
+        },
+        &[],
+    ),
+    (
+        "d_a attr names",
+        |f| {
+            f.dataset("d_a").unwrap().attr_names().unwrap();
+        },
+        &["t"],
+    ),
+    (
+        "root attr r",
+        |f| {
+            f.attr("r").unwrap();
+        },
+        &["t"],
+    ),
+    (
+        "root attr names",
+        |f| {
+            f.attr_names().unwrap();
+        },
+        &["t"],
+    ),
+    (
+        "group g attr y",
+        |f| {
+            f.root_group().group("g").unwrap().attr("y").unwrap();
+        },
+        &["t"],
     ),
     (
         "open v",
