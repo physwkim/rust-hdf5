@@ -700,6 +700,11 @@ pub(crate) struct DatasetCell {
     reached_sources: Lock<Vec<usize>>,
     /// The datasets of this file its mappings name, and when they were found.
     sources: Lock<Option<(SourcesAt, Vec<usize>)>>,
+    /// Element writes this session into the dataset's one run of storage —
+    /// a contiguous block, a compact image, external files or an implicit
+    /// chunk grid — through [`Hdf5Writer::write_contiguous_bytes`]. The other
+    /// chunk indexes count theirs in `chunks_written`.
+    run_writes: Counter,
 }
 
 /// The [`Hdf5Writer::names`] generation and the printf gap a dataset's
@@ -714,7 +719,22 @@ impl DatasetCell {
             version: Counter::new(),
             reached_sources: Lock::new(Vec::new()),
             sources: Lock::new(None),
+            run_writes: Counter::new(),
         }
+    }
+
+    /// Refuse a new fill value or fill time once the dataset's storage holds
+    /// elements: libhdf5 fixes both at `H5Dcreate`, and the stored chunks were
+    /// filled — and a scaleoffset pipeline localized — under the old ones.
+    fn refuse_fill_change(&self, m: &DatasetInfo) -> IoResult<()> {
+        if m.reopened.is_some() || m.chunks_stored() || self.run_writes.get() > 0 {
+            return Err(crate::io::IoError::InvalidState(format!(
+                "the fill value and fill time of dataset '{}' are fixed: its storage \
+                 already holds elements",
+                m.name
+            )));
+        }
+        Ok(())
     }
 
     /// Borrow the metadata slot (a single acquisition; see
@@ -1343,6 +1363,11 @@ impl DatasetInfo {
 
     /// Whether this session wrote chunk data or changed the extent.
     fn storage_dirty(&self) -> bool {
+        self.chunks_stored() || self.extent_dirty
+    }
+
+    /// Whether this session stored a chunk through a chunk index.
+    fn chunks_stored(&self) -> bool {
         self.chunked
             .as_ref()
             .and_then(IndexState::allocated)
@@ -1362,7 +1387,6 @@ impl DatasetInfo {
                 .single_chunk
                 .as_ref()
                 .is_some_and(|s| s.chunks_written > 0)
-            || self.extent_dirty
     }
 
     pub(crate) fn fill_value_message(&self) -> FillValueMessage {
@@ -14589,8 +14613,8 @@ impl Hdf5Writer {
     /// compact image — is decided once, by [`DatasetInfo::contiguous_target`],
     /// and never at a call site.
     ///
-    /// A compact target takes the dataset's slot lock, so the caller must not
-    /// hold it.
+    /// It takes the registry lock, and for a compact target the dataset's slot
+    /// lock, so the caller must not hold the slot lock.
     fn write_contiguous_bytes(
         &self,
         index: usize,
@@ -14598,10 +14622,13 @@ impl Hdf5Writer {
         off: u64,
         data: &[u8],
     ) -> IoResult<()> {
+        let ds = self.ds(index);
+        if target.is_storage() && !data.is_empty() {
+            ds.run_writes.bump();
+        }
         match target {
             ContiguousTarget::Local(addr) => Ok(self.handle.write_at(addr + off, data)?),
             ContiguousTarget::Compact => {
-                let ds = self.ds(index);
                 let mut m = ds.lock();
                 let image = m.compact.as_mut().ok_or_else(|| {
                     crate::io::IoError::InvalidState("dataset is no longer compact".into())
@@ -17484,11 +17511,9 @@ impl Hdf5Writer {
     /// datatype). The value is emitted as a `fill_defined = 2` fill-value
     /// message in the dataset object header when the file is finalized.
     ///
-    /// IMPORTANT: for a *contiguous* dataset this also immediately writes
-    /// the tiled fill value across the whole data block, so it must be
-    /// called BEFORE any `write_dataset_raw` / `write_slice` — otherwise the
-    /// fill write clobbers data already written. (The high-level builder
-    /// always calls this right after creating the dataset.)
+    /// For allocated one-run storage this also writes the tiled fill value
+    /// across it. Refused once the storage holds elements, or for a dataset
+    /// the file came with: the fill is a creation property.
     pub fn set_dataset_fill_value(&self, ds_index: usize, bytes: Vec<u8>) -> IoResult<()> {
         let count = self.dataset_count();
         if ds_index >= count {
@@ -17499,6 +17524,7 @@ impl Hdf5Writer {
         }
         let ds_ref = self.ds(ds_index);
         let mut ds = ds_ref.lock();
+        ds_ref.refuse_fill_change(&ds)?;
         let es = ds.datatype.element_size() as usize;
         if bytes.len() != es {
             return Err(crate::io::IoError::InvalidState(format!(
@@ -17551,13 +17577,18 @@ impl Hdf5Writer {
                 // same way a contiguous block is, and storage this file did
                 // not allocate is not filled at all; `allocated_storage_run`
                 // is where both of those are decided.
+                // Fill, not elements: written as `place_contiguous` writes
+                // it, outside the element count `write_contiguous_bytes`
+                // keeps.
                 let run = ds.allocated_storage_run();
-                if let Some((target, data_size)) = run.filter(|&(_, size)| size > 0) {
+                if let Some((ContiguousTarget::Local(addr), data_size)) =
+                    run.filter(|&(_, size)| size > 0)
+                {
                     let filled = crate::format::messages::fill_value::tiled_fill(
                         crate::format::bytes::to_usize(data_size)?,
                         Some(&bytes),
                     );
-                    self.write_contiguous_bytes(ds_index, &target, 0, &filled)?;
+                    self.handle.write_at(addr, &filled)?;
                 }
             }
         }
@@ -17593,6 +17624,7 @@ impl Hdf5Writer {
         }
         let ds_ref = self.ds(ds_index);
         let mut ds = ds_ref.lock();
+        ds_ref.refuse_fill_change(&ds)?;
         check_fill_time(&ds.datatype, time)?;
         ds.fill_time = time;
         ds.header_dirty = true;
@@ -22741,6 +22773,37 @@ mod tests {
         assert!(writer.set_dataset_fill_time(v, FILL_TIME_NEVER).is_err());
         writer.set_dataset_fill_time(v, FILL_TIME_ALLOC).unwrap();
         writer.set_dataset_fill_time(i, FILL_TIME_NEVER).unwrap();
+        writer.close().unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// The fill time and value are fixed once elements are stored: in a
+    /// compact image or an implicit chunk grid as in a contiguous block, and
+    /// through a chunk index.
+    #[test]
+    fn fill_setters_refuse_once_storage_holds_elements() {
+        let path = temp_path("fill_fixed");
+        let writer = Hdf5Writer::create(&path).unwrap();
+        let i32t = DatatypeMessage::i32_type;
+        let c = writer
+            .create_compact_dataset("c", i32t(), DataspaceMessage::simple(&[2]))
+            .unwrap();
+        let g = writer
+            .create_implicit_dataset("g", i32t(), &[2], &[1])
+            .unwrap();
+        let f = writer
+            .create_fixed_array_dataset_with_max("f", i32t(), &[2], &[2], &[1], None)
+            .unwrap();
+        writer.set_dataset_fill_time(c, FILL_TIME_ALLOC).unwrap();
+        writer.set_dataset_fill_value(c, vec![9; 4]).unwrap();
+        writer.set_dataset_fill_value(g, vec![9; 4]).unwrap();
+        writer.write_dataset_raw(c, &[1; 8]).unwrap();
+        writer.write_chunk_at_coords(g, &[0], &[1; 4]).unwrap();
+        writer.write_chunk_at_coords(f, &[0], &[1; 4]).unwrap();
+        for ds in [c, g, f] {
+            assert!(writer.set_dataset_fill_time(ds, FILL_TIME_NEVER).is_err());
+            assert!(writer.set_dataset_fill_value(ds, vec![7; 4]).is_err());
+        }
         writer.close().unwrap();
         let _ = std::fs::remove_file(&path);
     }

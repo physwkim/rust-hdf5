@@ -792,9 +792,11 @@ impl SwmrFileWriter {
 
     /// Set the fill value of a streaming dataset, addressed by its index.
     ///
-    /// Call this before the first [`append_frame`](Self::append_frame): it
-    /// determines the value of chunk regions that are never written (a
-    /// partial final band, or unwritten tiles).
+    /// It determines the value of chunk regions that are never written (a
+    /// partial final band, or unwritten tiles). Like `H5Pset_fill_value` it
+    /// belongs to the dataset's creation: it is refused once the dataset's
+    /// storage holds elements, or for a dataset [`open_append`](Self::open_append)
+    /// found.
     pub fn set_dataset_fill_value<T: H5Type>(&mut self, ds_index: usize, value: &T) -> Result<()> {
         self.set_dataset_fill_value_bytes(ds_index, &scalar_to_bytes(value))
     }
