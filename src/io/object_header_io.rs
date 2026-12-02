@@ -332,9 +332,6 @@ fn read_header_chain(
             header.messages.extend(new_msgs);
         }
 
-        if meta.write_intent {
-            header.load_for_write()?;
-        }
         let format = if is_v2 {
             crate::format::ObjectFormat::Modern
         } else {
@@ -342,6 +339,28 @@ fn read_header_chain(
         };
         Ok((header, blocks, format))
     })
+}
+
+/// The chunks of the header at `addr` that loading it with the file open for
+/// writing changes, each with its address and the image libhdf5 writes back
+/// over it when the file closes; see
+/// [`chunks_dirtied_by_load`](crate::format::object_header::chunks_dirtied_by_load).
+pub(crate) fn chunks_dirtied_by_load(
+    handle: &FileHandle,
+    meta: &FileMeta,
+    addr: u64,
+) -> IoResult<Vec<(u64, Vec<u8>)>> {
+    let (_, blocks, _) = read_header_chain(handle, meta, addr)?;
+    let images = blocks
+        .iter()
+        .map(|&(at, len)| handle.read_at(at, len))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    Ok(
+        crate::format::object_header::chunks_dirtied_by_load(&images)?
+            .into_iter()
+            .map(|(i, image)| (blocks[i].0, image))
+            .collect(),
+    )
 }
 
 /// An object header exactly as stored: shared messages unresolved, and the

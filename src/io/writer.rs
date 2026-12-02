@@ -4874,6 +4874,10 @@ pub struct Hdf5Writer {
     /// outermost lock a create acquires (create_lock → spine → slot), and no
     /// write path takes it, so it cannot deadlock with the registry locks.
     pub(crate) create_lock: Lock<()>,
+    /// The headers of reopened objects this session opened, by address: the
+    /// ones libhdf5 loads, and so dirties when loading changes them; see
+    /// [`write_back_loaded_header`](Self::write_back_loaded_header).
+    opened_headers: Lock<HashSet<u64>>,
     /// The low `H5Pset_libver_bounds` bound the *caller named*, or `None`
     /// when none was: the oldest libhdf5 the objects this writer creates must
     /// stay readable by. It is the one switch the version-bearing messages
@@ -6022,6 +6026,7 @@ impl Hdf5Writer {
             name_index: Lock::new(Box::new(NameIndex::new())),
             root_attributes: Slot::new(Vec::new(), &epoch),
             create_lock: Lock::new(()),
+            opened_headers: Lock::new(HashSet::new()),
             libver,
             closed: false,
             swmr_active: false,
@@ -7733,6 +7738,7 @@ impl Hdf5Writer {
             name_index: Lock::new(Box::new(NameIndex::new())),
             root_attributes: Slot::new(root_attributes, &epoch),
             create_lock: Lock::new(()),
+            opened_headers: Lock::new(HashSet::new()),
             // A reopen names no bound, so the session appends at the same
             // default a create uses. `set_libver_bound` is where a caller
             // names one, exactly as `H5Fopen` takes a fapl.
@@ -10725,8 +10731,12 @@ impl Hdf5Writer {
     /// [`Hdf5Reader::open_dataset_with`]: crate::io::reader::Hdf5Reader::open_dataset_with
     pub(crate) fn open_dataset_index(&self, name: &str) -> IoResult<usize> {
         let path = self.resolve_path(name)?;
-        self.dataset_at(&path)
-            .ok_or_else(|| self.absent(&path, || name.to_string()))
+        let index = self
+            .dataset_at(&path)
+            .ok_or_else(|| self.absent(&path, || name.to_string()))?;
+        let addr = self.ds(index).lock().obj_header_addr;
+        self.opened_headers.lock().insert(addr);
+        Ok(index)
     }
 
     /// The tree path of the live group `path` names, the group twin of
@@ -19491,6 +19501,7 @@ impl Hdf5Writer {
             let (header, format) =
                 self.committed_datatype_header(i, self.committed_datatype_refcount(i));
             let addr = self.committed_datatypes.lock()[i].addr();
+            self.opened_headers.lock().insert(addr);
             return Ok(Some(Hdf5Reader::committed_datatype(
                 view, &header, format, meta, addr,
             )));
@@ -19506,6 +19517,7 @@ impl Hdf5Writer {
         };
         let (header, format) =
             crate::io::object_header_io::read_object_header_full(view, meta, address)?;
+        self.opened_headers.lock().insert(address);
         Ok(Some(Hdf5Reader::committed_datatype(
             view, &header, format, meta, address,
         )))
@@ -20152,9 +20164,24 @@ impl Hdf5Writer {
                 continue;
             }
             match self.kept_dataset_header(i).filter(|_| !shares_moved) {
-                Some(written) => self.ds(i).lock().obj_header_addr = written,
+                Some(written) => {
+                    self.ds(i).lock().obj_header_addr = written;
+                    self.write_back_loaded_header(written)?;
+                }
                 None => rewritten.push(i),
             }
+        }
+        let preserved: Vec<u64> = self
+            .preserved_links
+            .lock()
+            .iter()
+            .filter_map(|(_, l)| match l.link.target {
+                LinkTarget::Hard { address } => Some(address),
+                _ => None,
+            })
+            .collect();
+        for addr in preserved {
+            self.write_back_loaded_header(addr)?;
         }
         let kept = self.supersede_headers(&rewritten);
 
@@ -20195,6 +20222,23 @@ impl Hdf5Writer {
         // still finalized durably by default.
         if sync {
             self.handle.sync_all()?;
+        }
+        Ok(())
+    }
+
+    /// Write the chunks loading the header at `addr` for writing changed back
+    /// over it, when this session opened it and close keeps it where it is:
+    /// libhdf5 dirties such a chunk as it loads it and flushes it at close
+    /// (H5Ocache.c:1541-1549 at eeba6ab8).
+    fn write_back_loaded_header(&mut self, addr: u64) -> IoResult<()> {
+        if !self.opened_headers.get_mut().remove(&addr) {
+            return Ok(());
+        }
+        let meta = self.stab_meta();
+        for (at, image) in
+            crate::io::object_header_io::chunks_dirtied_by_load(&self.handle, &meta, addr)?
+        {
+            self.handle.write_at(at, &image)?;
         }
         Ok(())
     }
@@ -20597,6 +20641,8 @@ impl Hdf5Writer {
             let written = self.committed_datatypes.lock()[i].written.take();
             if written.as_ref().is_some_and(|w| w.nlink == rc) {
                 self.committed_datatypes.lock()[i].written = written;
+                let addr = self.committed_datatypes.lock()[i].addr();
+                self.write_back_loaded_header(addr)?;
                 continue;
             }
             if rc == 0 {

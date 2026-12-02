@@ -303,14 +303,44 @@ fn check_message_flags(id: u16, flags: u8) -> FormatResult<()> {
 
 /// The messages of one header chunk's message area, null ones included,
 /// walked with the checks `H5O__chunk_deserialize` makes. With the file open
-/// for writing, a null message right after another is merged into it.
+/// for writing, a null message right after another is merged into it, an
+/// unknown message flagged fail-if-unknown-and-open-for-write fails the load,
+/// and one flagged mark-if-unknown is marked as loaded by a library that did
+/// not know it.
 pub(crate) fn decode_chunk_messages(
     format: ObjectFormat,
     track_creation_order: bool,
     area: &[u8],
     write_intent: bool,
 ) -> FormatResult<Vec<ObjectHeaderMessage>> {
+    Ok(walk_chunk(format, track_creation_order, area, write_intent)?.0)
+}
+
+/// [`decode_chunk_messages`], and, when loading for writing changed a
+/// message, the message area as `H5O__chunk_serialize` writes it back:
+/// `H5O_msg_flush` re-encodes the envelope of each changed message, and a
+/// gap is zeroed.
+fn walk_chunk(
+    format: ObjectFormat,
+    track_creation_order: bool,
+    area: &[u8],
+    write_intent: bool,
+) -> FormatResult<(Vec<ObjectHeaderMessage>, Option<Vec<u8>>)> {
+    use crate::format::messages::*;
     let refuse = |why: &str| Err(FormatError::InvalidData(why.into()));
+    let mut rewritten: Option<Vec<u8>> = None;
+    let mut reencode = |at: usize, size: usize, flags: u8| {
+        let image = rewritten.get_or_insert_with(|| area.to_vec());
+        let (size_at, flags_at) = match format {
+            ObjectFormat::Legacy => (2, 4),
+            ObjectFormat::Modern => (1, 3),
+        };
+        image[at + size_at..at + size_at + 2].copy_from_slice(&(size as u16).to_le_bytes());
+        image[at + flags_at] = flags;
+        if format == ObjectFormat::Legacy {
+            image[at + 5..at + 8].fill(0);
+        }
+    };
     let envelope = match format {
         ObjectFormat::Legacy => V1_MSG_HEADER_SIZE,
         ObjectFormat::Modern if track_creation_order => 6,
@@ -319,6 +349,8 @@ pub(crate) fn decode_chunk_messages(
     let mut messages: Vec<ObjectHeaderMessage> = Vec::new();
     let mut nulls = 0;
     let mut pos = 0;
+    let mut last_at = 0;
+    let mut gap_at = None;
     while pos < area.len() {
         let Some(head) = area.get(pos..pos + envelope) else {
             return refuse("ran off end of input buffer while decoding");
@@ -355,9 +387,24 @@ pub(crate) fn decode_chunk_messages(
             Some(last) if write_intent && msg_type == MSG_NIL && last.msg_type == MSG_NIL => {
                 check_message_flags(msg_type, flags)?;
                 last.data.extend_from_slice(&area[pos..at + size]);
+                reencode(last_at, last.data.len(), last.flags);
             }
             _ => {
                 check_loaded_message(format, msg_type, flags, body)?;
+                let mut flags = flags;
+                if write_intent && !known_message(msg_type) {
+                    if flags & MSG_FLAG_FAIL_IF_UNKNOWN_AND_OPEN_FOR_WRITE != 0 {
+                        return Err(FormatError::InvalidData(format!(
+                            "message {msg_type:#x} with flags {flags:#04x}: unknown message \
+                             with 'fail if unknown' flag found"
+                        )));
+                    }
+                    if flags & MSG_FLAG_MARK_IF_UNKNOWN != 0 && flags & MSG_FLAG_WAS_UNKNOWN == 0 {
+                        flags |= MSG_FLAG_WAS_UNKNOWN;
+                        reencode(pos, size, flags);
+                    }
+                }
+                last_at = pos;
                 messages.push(ObjectHeaderMessage {
                     msg_type,
                     flags,
@@ -375,10 +422,82 @@ pub(crate) fn decode_chunk_messages(
             if nulls != 0 {
                 return refuse("gap in chunk with no null messages");
             }
+            gap_at = Some(pos);
             pos = area.len();
         }
     }
-    Ok(messages)
+    if let (Some(image), Some(at)) = (rewritten.as_mut(), gap_at) {
+        image[at..].fill(0);
+    }
+    Ok((messages, rewritten))
+}
+
+/// The chunks of a header that loading it with the file open for writing
+/// changes, each with the image libhdf5 writes back over it when the file
+/// closes (H5Ocache.c:1541-1549 at eeba6ab8). `chunks` are the header's
+/// chunk images as stored, chunk 0 first; each changed one is answered by
+/// its position there.
+///
+/// Version 1 re-encodes chunk 0's prefix with the header's message count
+/// after the merges (H5Ocache.c:444-466); version 2 reseals each changed
+/// chunk's checksum.
+pub(crate) fn chunks_dirtied_by_load(chunks: &[Vec<u8>]) -> FormatResult<Vec<(usize, Vec<u8>)>> {
+    let Some(chunk0) = chunks.first() else {
+        return Ok(Vec::new());
+    };
+    let (header, _) = ObjectHeader::load(chunk0, true)?;
+    let (format, track_creation_order, area0, tail) = if chunk0.starts_with(&OHDR_SIGNATURE) {
+        (
+            ObjectFormat::Modern,
+            chunk0[5] & FLAG_ATTR_CREATION_ORDER_TRACKED != 0,
+            header.prefix_size_under(chunk0[5]),
+            4,
+        )
+    } else {
+        (ObjectFormat::Legacy, false, V1_PREFIX_SIZE, 0)
+    };
+    let mut nmesgs = 0;
+    let mut dirtied = Vec::new();
+    for (i, chunk) in chunks.iter().enumerate() {
+        let start = match (i, format) {
+            (0, _) => area0,
+            (_, ObjectFormat::Modern) => OCHK_SIGNATURE.len(),
+            (_, ObjectFormat::Legacy) => 0,
+        };
+        let Some(area) = chunk.get(start..chunk.len().saturating_sub(tail)) else {
+            return Err(FormatError::InvalidData(
+                "object header chunk shorter than its envelope".into(),
+            ));
+        };
+        let (messages, rewritten) = walk_chunk(format, track_creation_order, area, true)?;
+        nmesgs += messages.len();
+        if let Some(area) = rewritten {
+            let mut image = chunk.clone();
+            image[start..start + area.len()].copy_from_slice(&area);
+            dirtied.push((i, image));
+        }
+    }
+    for (i, image) in &mut dirtied {
+        match format {
+            ObjectFormat::Legacy if *i == 0 => {
+                let Ok(nmesgs) = u16::try_from(nmesgs) else {
+                    return Err(FormatError::InvalidData(
+                        "object header holds more messages than a version-1 prefix counts".into(),
+                    ));
+                };
+                image[1] = 0;
+                image[2..4].copy_from_slice(&nmesgs.to_le_bytes());
+                image[12..16].fill(0);
+            }
+            ObjectFormat::Legacy => {}
+            ObjectFormat::Modern => {
+                let end = image.len() - 4;
+                let sum = checksum_metadata(&image[..end]);
+                image[end..].copy_from_slice(&sum.to_le_bytes());
+            }
+        }
+    }
+    Ok(dirtied)
 }
 
 impl ObjectHeader {
@@ -415,30 +534,6 @@ impl ObjectHeader {
             ) || seen.insert(m.msg_type))
             .then_some(i)
         })
-    }
-
-    /// What loading this header with the file open for writing does to its
-    /// unknown messages (`H5O__chunk_deserialize`): one flagged
-    /// fail-if-unknown-and-open-for-write fails the load, and one flagged
-    /// mark-if-unknown is marked as loaded by a library that did not know it.
-    pub(crate) fn load_for_write(&mut self) -> FormatResult<()> {
-        use crate::format::messages::*;
-        for m in &mut self.messages {
-            if known_message(m.msg_type) {
-                continue;
-            }
-            if m.flags & MSG_FLAG_FAIL_IF_UNKNOWN_AND_OPEN_FOR_WRITE != 0 {
-                return Err(FormatError::InvalidData(format!(
-                    "message {:#x} with flags {:#04x}: unknown message with \
-                     'fail if unknown' flag found",
-                    m.msg_type, m.flags
-                )));
-            }
-            if m.flags & MSG_FLAG_MARK_IF_UNKNOWN != 0 {
-                m.flags |= MSG_FLAG_WAS_UNKNOWN;
-            }
-        }
-        Ok(())
     }
 
     /// The four times `H5Oget_info` reports for this header, stored in
