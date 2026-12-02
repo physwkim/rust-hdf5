@@ -3447,6 +3447,8 @@ struct HardEntry {
     path: String,
     /// Object header address the link names.
     address: u64,
+    /// The link as the walk read it.
+    link: LinkMessage,
     /// The encoded `Link` message body, exactly as read from the file.
     encoded: Vec<u8>,
 }
@@ -3455,6 +3457,10 @@ struct HardEntry {
 struct PreservedEntry {
     path: String,
     class: crate::io::reader::LinkClass,
+    /// The link as the walk read it, which `encoded` need not decode back
+    /// to: a symbol table entry's soft link may have an empty value
+    /// (`H5G__ent_to_link`), which a link message may not (H5Olink.c:226).
+    link: LinkMessage,
     encoded: Vec<u8>,
     /// Why the object it names could not be modelled; `None` when the link's
     /// own class is what this writer cannot express.
@@ -3765,15 +3771,6 @@ impl<'a> ReopenWalk<'a> {
                     .map(|l| {
                         let msg = match &l.target {
                             StabTarget::Hard { addr, .. } => LinkMessage::hard(&l.name, *addr),
-                            // `H5G__ent_to_link` takes an empty value, which
-                            // no link message can carry (H5Olink.c:226).
-                            StabTarget::Soft { value } if value.is_empty() => {
-                                return Err(format!(
-                                    "its soft link '{}' has an empty value, which this \
-                                     writer's link model cannot carry",
-                                    l.name
-                                ))
-                            }
                             StabTarget::Soft { value } => LinkMessage::soft(&l.name, value),
                         };
                         // An entry carries no character set field, so the link
@@ -3784,9 +3781,9 @@ impl<'a> ReopenWalk<'a> {
                         // symbol table on the rewrite.
                         let msg = msg.with_cset(CharacterSet::Ascii);
                         let bytes = msg.encode(ctx);
-                        Ok((msg, bytes))
+                        (msg, bytes)
                     })
-                    .collect::<Result<_, String>>()?;
+                    .collect();
                 Ok((links, Some(contents)))
             }
         }
@@ -4261,6 +4258,7 @@ impl<'a> ReopenWalk<'a> {
                 self.out.preserved.push(PreservedEntry {
                     path: full_name,
                     class: crate::io::reader::LinkClass::from_target(&link.target),
+                    link: link.clone(),
                     encoded: encoded.clone(),
                     reason: None,
                     kind: PreservedKind::Unclassified,
@@ -4271,6 +4269,7 @@ impl<'a> ReopenWalk<'a> {
                 self.out.preserved.push(PreservedEntry {
                     path: full_name,
                     class: crate::io::reader::LinkClass::Hard,
+                    link: link.clone(),
                     encoded: encoded.clone(),
                     reason: Some("it names the root group".into()),
                     kind: PreservedKind::Root,
@@ -4280,6 +4279,7 @@ impl<'a> ReopenWalk<'a> {
             let entry = HardEntry {
                 path: full_name.clone(),
                 address: *address,
+                link: link.clone(),
                 encoded: encoded.clone(),
             };
 
@@ -4290,6 +4290,7 @@ impl<'a> ReopenWalk<'a> {
                 ObjectPlan::Preserve { why, kind } => self.out.preserved.push(PreservedEntry {
                     path: full_name,
                     class: crate::io::reader::LinkClass::Hard,
+                    link: entry.link,
                     encoded: entry.encoded,
                     reason: Some(why),
                     kind,
@@ -8182,6 +8183,7 @@ impl Hdf5Writer {
             let HardEntry {
                 path: name,
                 address: obj_addr,
+                link,
                 encoded,
             } = entry;
             let mut parts = match object {
@@ -8277,6 +8279,7 @@ impl Hdf5Writer {
                     preserved.push(PreservedEntry {
                         path: name,
                         class: crate::io::reader::LinkClass::Hard,
+                        link,
                         encoded,
                         reason: Some(why),
                         kind: PreservedKind::Dataset,
@@ -8425,6 +8428,7 @@ impl Hdf5Writer {
                 preserved.push(PreservedEntry {
                     path: entry.path.clone(),
                     class: crate::io::reader::LinkClass::Hard,
+                    link: entry.link.clone(),
                     encoded: entry.encoded.clone(),
                     reason: Some(why.clone()),
                     kind: PreservedKind::Dataset,
@@ -8450,10 +8454,7 @@ impl Hdf5Writer {
                 {
                     continue;
                 }
-                let Ok((link, _)) = LinkMessage::decode(&entry.encoded, &meta.ctx) else {
-                    continue;
-                };
-                let LinkTarget::Hard { address } = link.target else {
+                let LinkTarget::Hard { address } = entry.link.target else {
                     continue;
                 };
                 if let Some(blocks) = crate::io::object_header_io::blocks_shared_message_rebuild(
@@ -8539,6 +8540,7 @@ impl Hdf5Writer {
         for PreservedEntry {
             path,
             class,
+            link,
             encoded,
             reason,
             kind,
@@ -8554,7 +8556,6 @@ impl Hdf5Writer {
                     )
                 }
             };
-            let (link, _) = LinkMessage::decode(&encoded, &meta.ctx)?;
             preserved_links.push(PreservedLink {
                 parent,
                 name: link_name,
