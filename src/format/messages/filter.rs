@@ -450,9 +450,9 @@ impl FilterPipeline {
     /// are padded — the name to a multiple of 8 bytes, the array to an even
     /// number of values.
     ///
-    /// The name written is [`Filter::stored_name`]. A filter with none gets
-    /// a zero name length, which is what libhdf5 writes when `H5Z_find` does
-    /// not resolve the id either.
+    /// The name written is the filter's own [`Filter::name`], else the one it
+    /// registers under. A filter with neither gets a zero name length, which
+    /// is what libhdf5 writes when `H5Z_find` does not resolve the id either.
     pub fn encode_v1(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(64);
 
