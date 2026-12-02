@@ -15,5 +15,8 @@ fn an_element_count_past_size_t_is_refused_on_every_width() {
         [7, 8, 9, 10]
     );
     let err = f.dataset("wrapped").unwrap().read_raw::<i32>().unwrap_err();
-    assert!(err.to_string().contains("scaleoffset"), "{err}");
+    assert!(
+        err.to_string().contains("scaleoffset: decodes past"),
+        "{err}"
+    );
 }

@@ -775,11 +775,11 @@ const NBIT_HEADER_NPARMS: usize = 5;
 
 /// The bytes [`apply_nbit`] decompresses to, or `None` where it passes the
 /// buffer through or refuses `cd_values`.
-pub(crate) fn nbit_decoded_len(cd_values: &[u32]) -> Option<usize> {
+pub(crate) fn nbit_decoded_len(cd_values: &[u32]) -> Option<u64> {
     if cd_values.len() < NBIT_HEADER_NPARMS || cd_values[1] != 0 {
         return None;
     }
-    (cd_values[2] as usize).checked_mul(cd_values[4] as usize)
+    Some(u64::from(cd_values[2]) * u64::from(cd_values[4]))
 }
 
 /// Apply the HDF5 N-bit filter.
@@ -822,12 +822,12 @@ pub fn apply_nbit(data: &[u8], cd_values: &[u32], compress: bool) -> FormatResul
     if dtype_size == 0 {
         return Err(FormatError::InvalidData("nbit: zero datatype size".into()));
     }
-    let unpacked_size = d_nelmts.checked_mul(dtype_size).ok_or_else(|| {
-        FormatError::InvalidData("nbit: (de)compression buffer size overflow".into())
-    })?;
+    // `H5Z__filter_nbit`'s `size_out` (H5Znbit.c:949 at eeba6ab8), exact on
+    // every width; only allocating it can fail.
+    let unpacked_size = u64::from(cd_values[2]) * u64::from(cd_values[4]);
 
     if compress {
-        if data.len() != unpacked_size {
+        if data.len() as u64 != unpacked_size {
             return Err(FormatError::InvalidData(format!(
                 "nbit: input size {} != expected {}",
                 data.len(),
@@ -835,7 +835,7 @@ pub fn apply_nbit(data: &[u8], cd_values: &[u32], compress: bool) -> FormatResul
             )));
         }
         // Worst case the packed buffer is the same size as the unpacked one.
-        let mut buffer = vec![0u8; unpacked_size + 1];
+        let mut buffer = vec![0u8; data.len() + 1];
         let mut w = BitWriter::new(&mut buffer);
         match cd_values[3] {
             NBIT_ATOMIC => {
@@ -874,12 +874,15 @@ pub fn apply_nbit(data: &[u8], cd_values: &[u32], compress: bool) -> FormatResul
     } else {
         // A crafted count can name more than any machine holds; fail the
         // way `H5MM_malloc` fails in `H5Z__filter_nbit`, not by aborting.
-        let mut out = Vec::new();
-        out.try_reserve_exact(unpacked_size).map_err(|_| {
+        let cannot_allocate = || {
             FormatError::InvalidData(format!(
                 "nbit: cannot allocate {unpacked_size} bytes for decompression"
             ))
-        })?;
+        };
+        let unpacked_size = usize::try_from(unpacked_size).map_err(|_| cannot_allocate())?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(unpacked_size)
+            .map_err(|_| cannot_allocate())?;
         out.resize(unpacked_size, 0);
         let mut r = BitReader::new(data, NBIT_SHORT);
         match cd_values[3] {
@@ -981,8 +984,9 @@ struct SoParams {
     dtype_class: u32,
     /// Element size in bytes; 1, 2, 4 or 8 (`H5Z__scaleoffset_get_type`).
     size: usize,
-    /// The bytes of `d_nelmts` elements.
-    nbytes: usize,
+    /// The bytes of `d_nelmts` elements, exact on every width
+    /// (H5Zscaleoffset.c:1239 at eeba6ab8); only allocating them can fail.
+    nbytes: u64,
     dtype_sign: u32,
     order: u32,
     fill_defined: bool,
@@ -1049,9 +1053,7 @@ impl SoParams {
         }
 
         let d_nelmts = cd_values[SO_PARM_NELMTS] as usize;
-        let nbytes = d_nelmts.checked_mul(size).ok_or_else(|| {
-            FormatError::InvalidData("scaleoffset: invalid number of data elements".into())
-        })?;
+        let nbytes = u64::from(cd_values[SO_PARM_NELMTS]) * size as u64;
         Ok(Self {
             scale_factor,
             d_nelmts,
@@ -1117,7 +1119,7 @@ fn so_unpack<const N: usize>(
 
 /// The bytes [`reverse_scaleoffset`] decompresses to, or `None` where it
 /// refuses `cd_values`.
-pub(crate) fn scaleoffset_decoded_len(cd_values: &[u32]) -> Option<usize> {
+pub(crate) fn scaleoffset_decoded_len(cd_values: &[u32]) -> Option<u64> {
     SoParams::parse(cd_values).ok().map(|p| p.nbytes)
 }
 
@@ -1127,17 +1129,23 @@ pub(crate) fn scaleoffset_decoded_len(cd_values: &[u32]) -> Option<usize> {
 /// the raw element buffer in the dataset datatype's byte order.
 pub fn reverse_scaleoffset(data: &[u8], cd_values: &[u32]) -> FormatResult<Vec<u8>> {
     let p = SoParams::parse(cd_values)?;
-    let (size_out, size, order) = (p.nbytes, p.size, p.order);
+    let (size, order) = (p.size, p.order);
+    // The elements stored raw at the front of `bytes`; a count past `usize`
+    // is past any buffer, so it is short on every width.
+    let raw = |bytes: &[u8]| {
+        usize::try_from(p.nbytes)
+            .ok()
+            .and_then(|n| bytes.get(..n))
+            .map(<[u8]>::to_vec)
+            .ok_or_else(|| FormatError::InvalidData(SO_SHORT.into()))
+    };
 
     if p.is_noop() {
         // A user-set minimum-bit count equal to full precision makes the
         // filter a no-op in both directions (`HGOTO_DONE(nbytes)`, before the
         // forward/reverse split in `H5Z__filter_scaleoffset`): the chunk is
         // the raw element buffer, with no parameter header in front of it.
-        if data.len() < size_out {
-            return Err(FormatError::InvalidData(SO_SHORT.into()));
-        }
-        return Ok(data[..size_out].to_vec());
+        return raw(data);
     }
 
     // Read minbits + minval from the 21-byte header (always little-endian).
@@ -1163,12 +1171,15 @@ pub fn reverse_scaleoffset(data: &[u8], cd_values: &[u32]) -> FormatResult<Vec<u
 
     // Special case: full precision -> payload copied verbatim.
     if minbits as usize == size * 8 {
-        if data.len() - SO_BUF_OFFSET < size_out {
-            return Err(FormatError::InvalidData(SO_SHORT.into()));
-        }
-        return Ok(data[SO_BUF_OFFSET..SO_BUF_OFFSET + size_out].to_vec());
+        return raw(&data[SO_BUF_OFFSET..]);
     }
 
+    let size_out = usize::try_from(p.nbytes).map_err(|_| {
+        FormatError::InvalidData(format!(
+            "scaleoffset: cannot allocate {} bytes for decompression",
+            p.nbytes
+        ))
+    })?;
     let mut out = vec![0u8; size_out];
 
     if minbits != 0 {
@@ -1267,8 +1278,8 @@ pub(crate) fn scaleoffset_set_local(
 /// one byte more than the packed bits need.
 pub fn forward_scaleoffset(data: &[u8], cd_values: &[u32]) -> FormatResult<Vec<u8>> {
     let p = SoParams::parse(cd_values)?;
-    let nbytes = p.nbytes;
-    if data.len() != nbytes {
+    let nbytes = data.len();
+    if nbytes as u64 != p.nbytes {
         return Err(FormatError::InvalidData(format!(
             "scaleoffset: chunk is {} bytes, but the filter parameters describe {} elements of \
              {} bytes",
@@ -2309,6 +2320,10 @@ mod tests {
         let cd = [8, 0, u32::MAX, NBIT_ATOMIC, u32::MAX, NBIT_ORDER_LE, 1, 0];
         let err = refusal(&[0; 8], &cd, false);
         assert!(err.contains("cannot allocate"), "{err}");
+        assert_eq!(
+            nbit_decoded_len(&cd),
+            Some(u64::from(u32::MAX) * u64::from(u32::MAX))
+        );
     }
 
     // ---------------------------------------------------------------

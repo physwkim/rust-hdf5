@@ -1239,7 +1239,7 @@ fn apply_single_filter(filter: &Filter, data: &[u8], pass: Pass) -> FormatResult
             match pass {
                 Pass::Forward => apply_nbit(data, &filter.cd_values, true),
                 Pass::Reverse { limit } => {
-                    if nbit_decoded_len(&filter.cd_values).is_some_and(|n| n > limit) {
+                    if nbit_decoded_len(&filter.cd_values).is_some_and(|n| n > limit as u64) {
                         return Err(past_limit("nbit", limit));
                     }
                     apply_nbit(data, &filter.cd_values, false)
@@ -1260,7 +1260,7 @@ fn apply_single_filter(filter: &Filter, data: &[u8], pass: Pass) -> FormatResult
                 use crate::format::nbit_scaleoffset::{
                     reverse_scaleoffset, scaleoffset_decoded_len,
                 };
-                if scaleoffset_decoded_len(&filter.cd_values).is_some_and(|n| n > limit) {
+                if scaleoffset_decoded_len(&filter.cd_values).is_some_and(|n| n > limit as u64) {
                     return Err(past_limit("scaleoffset", limit));
                 }
                 reverse_scaleoffset(data, &filter.cd_values)
