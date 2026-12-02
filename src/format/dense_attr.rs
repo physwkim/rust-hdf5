@@ -298,7 +298,14 @@ pub fn build_dense_attributes(
         .iter()
         .map(|a| DenseAttributeBody::Literal(a.encode(ctx)))
         .collect();
-    build_dense_attribute_bodies(attrs, &bodies, ctx, order, alloc)
+    build_dense_attribute_bodies(
+        attrs,
+        &bodies,
+        ctx,
+        order,
+        next_creation_index(attrs),
+        alloc,
+    )
 }
 
 /// Where a dense record finds its attribute's message.
@@ -310,12 +317,15 @@ pub(crate) enum DenseAttributeBody {
     Shared([u8; FHEAP_ID_LEN]),
 }
 
-/// [`build_dense_attributes`] storing `bodies[i]` as `attrs[i]`'s message.
+/// [`build_dense_attributes`] storing `bodies[i]` as `attrs[i]`'s message,
+/// with `max_creation_index` the object's running counter when it tracks
+/// creation order.
 pub(crate) fn build_dense_attribute_bodies(
     attrs: &[AttributeEntry],
     bodies: &[DenseAttributeBody],
     ctx: &FormatContext,
     order: CreationOrder,
+    max_creation_index: u16,
     alloc: &mut dyn FnMut(u64) -> u64,
 ) -> FormatResult<DenseAttributeStorage> {
     let literals: Vec<Vec<u8>> = bodies
@@ -406,11 +416,7 @@ pub(crate) fn build_dense_attribute_bodies(
 
     Ok(DenseAttributeStorage {
         ainfo: AttributeInfoMessage {
-            // `H5O__attr_create` post-increments `ainfo->max_crt_idx`, so it
-            // is one past the largest index in use — not the attribute count,
-            // which is the same number only while no index has ever been
-            // skipped.
-            max_creation_index: order.is_tracked().then(|| next_creation_index(attrs)),
+            max_creation_index: order.is_tracked().then_some(max_creation_index),
             fractal_heap_address: heap.header_addr,
             name_btree_address: bt2_addr,
             creation_order_btree_address: corder_bt2_addr,

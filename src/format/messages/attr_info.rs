@@ -166,16 +166,16 @@ impl AttributeInfoMessage {
     }
 }
 
-/// `H5O_ainfo_t::max_crt_idx` for `attrs`: one past the largest creation index
-/// among them, and so also the index the next attribute added to the set
-/// takes.
+/// `H5O_ainfo_t::max_crt_idx` for a set `attrs` built whole: one past the
+/// largest creation index among them.
 ///
-/// The single owner of that number, for the compact and the dense form alike.
 /// It is *not* the attribute count: `H5O__attr_create` post-increments a
 /// counter that nothing decrements, so a set that has ever had an attribute
-/// removed has a maximum above its own length. The saturating step stops at
-/// `MAX_CREATION_ORDER_INDEX`, the ceiling `H5O__attr_create` refuses to go
-/// past.
+/// removed has a maximum above its own length. Nor is it the counter of a set
+/// that lost its newest attribute: that counter lives only in the object's
+/// Attribute Info message, which is where an object read back takes it from.
+/// The saturating step stops at `MAX_CREATION_ORDER_INDEX`, the ceiling
+/// `H5O__attr_create` refuses to go past.
 pub fn next_creation_index(attrs: &[AttributeEntry]) -> u16 {
     attrs
         .iter()

@@ -24,7 +24,7 @@ use crate::format::chunk_index::fixed_array::{
 };
 use crate::format::creation_order::CreationOrder;
 use crate::format::dense_attr::{build_dense_attribute_bodies, DenseAttributeBody};
-use crate::format::dense_link::build_dense_links;
+use crate::format::dense_link::build_counted_dense_links;
 use crate::format::fractal_heap::HeapFilters;
 use crate::format::free_space::{
     self, FreeSection, FreeSpaceClass, FreeSpaceHeader, FreeSpaceManager,
@@ -32,7 +32,7 @@ use crate::format::free_space::{
 use crate::format::local_heap::{
     local_heap_header_size, LocalHeapHeader, LocalHeapImage, LOCAL_HEAP_FREE_NULL,
 };
-use crate::format::messages::attr_info::{next_creation_index, AttributeInfoMessage};
+use crate::format::messages::attr_info::AttributeInfoMessage;
 use crate::format::messages::attribute::{
     AttributeEntry, AttributeMessage, ATTR_FLAG_SPACE_SHARED, ATTR_FLAG_TYPE_SHARED,
 };
@@ -2248,6 +2248,45 @@ fn superseded_dense(
     (attrs, links)
 }
 
+/// The next link and attribute creation index an on-disk header hands out:
+/// the counters its Link Info and Attribute Info messages hold, which
+/// `H5G_obj_insert` and `H5O__attr_create` post-increment (H5Gobj.c:453-457,
+/// H5Oattribute.c:291 at eeba6ab8). `None` where the header holds no such
+/// message or tracks no order.
+fn stored_counters(
+    header: &crate::format::object_header::ObjectHeader,
+    format: ObjectFormat,
+    ctx: &FormatContext,
+) -> (Option<u64>, Option<u16>) {
+    use crate::io::reader::LinkForm;
+    let links = match LinkForm::of(header, ctx) {
+        Ok(LinkForm::Dense(info) | LinkForm::Compact(info)) => info.max_creation_order,
+        _ => None,
+    };
+    let attrs = (format == ObjectFormat::Modern)
+        .then(|| {
+            header
+                .messages
+                .iter()
+                .find(|m| m.msg_type == crate::format::messages::MSG_ATTR_INFO)
+        })
+        .flatten()
+        .and_then(|m| AttributeInfoMessage::decode(&m.data, ctx).ok())
+        .and_then(|(info, _)| info.max_creation_index);
+    (links, attrs)
+}
+
+/// The creation order of each link in a group that tracks it, by the link's
+/// creation sequence, and `max_corder`, the next one the group hands out:
+/// `H5G_obj_insert` gives every link made the counter and post-increments it
+/// (H5Gobj.c:453-457 at eeba6ab8), and only a delete that empties the group
+/// resets it (H5Gobj.c:831-832). A link keeps its order for its life.
+#[derive(Debug, Default)]
+struct LinkOrders {
+    next: u64,
+    of: HashMap<u64, i64>,
+}
+
 /// One collection block with free space that a later vlen insert may
 /// fill — an entry in the writer's CWFS list (libhdf5 `f->shared->cwfs`).
 struct CwfsEntry {
@@ -3397,6 +3436,10 @@ struct DenseCarry {
     /// A version-2 header holding attribute messages and no Attribute Info
     /// message; see [`Hdf5Writer::no_attr_info`].
     no_attr_info: bool,
+    /// The creation-order counters its Link Info and Attribute Info messages
+    /// hold; see [`stored_counters`].
+    link_counter: Option<u64>,
+    attr_counter: Option<u16>,
 }
 
 /// A committed datatype the reopen found: the type, and its header as stored.
@@ -3591,6 +3634,7 @@ impl<'a> ReopenWalk<'a> {
             }
         };
         let (dense_attrs, dense_links) = superseded_dense(&header, format, ctx);
+        let (link_counter, attr_counter) = stored_counters(&header, format, ctx);
 
         // Attributes come from the reader's collector rather than from the
         // loop below, so compact, dense and shared attributes all reach the
@@ -3772,6 +3816,8 @@ impl<'a> ReopenWalk<'a> {
                             attrs: dense_attrs,
                             links: dense_links,
                             no_attr_info,
+                            link_counter,
+                            attr_counter,
                         },
                         stab,
                         nlink,
@@ -3895,6 +3941,8 @@ impl<'a> ReopenWalk<'a> {
                         attrs: dense_attrs,
                         links: dense_links,
                         no_attr_info,
+                        link_counter,
+                        attr_counter,
                     },
                     carried,
                     external,
@@ -5303,6 +5351,15 @@ pub struct Hdf5Writer {
     /// set stays in the header. Filled by a reopen; only
     /// [`insert_attribute`](Self::insert_attribute) removes one.
     no_attr_info: Lock<HashSet<AttrScope>>,
+    /// Each group's link creation orders; see [`LinkOrders`]. Filled by a
+    /// reopen; after it only [`order_link`](Self::order_link) adds one.
+    link_orders: Slot<HashMap<LinkScope, LinkOrders>>,
+    /// `max_crt_idx` of each object that tracks attribute order: the next
+    /// attribute creation index, read from its Attribute Info message, then
+    /// post-incremented by every attribute created and lowered by nothing
+    /// (H5Oattribute.c:291 at eeba6ab8). An object without one starts from
+    /// 0, as a header without the message does (H5Oattribute.c:229).
+    attr_counters: Slot<HashMap<AttrScope, u16>>,
     /// Objects whose attributes a reopen found dense. libhdf5 moves them back
     /// only when a delete leaves fewer than `min_dense`
     /// (`H5O__attr_remove_update`), and this writer deletes no attribute.
@@ -6402,6 +6459,8 @@ impl Hdf5Writer {
             dense_kept_links: Slot::new(HashSet::new(), &epoch),
             delete_tally: Lock::new(None),
             no_attr_info: Lock::new(HashSet::new()),
+            link_orders: Slot::new(HashMap::new(), &epoch),
+            attr_counters: Slot::new(HashMap::new(), &epoch),
             dense_kept_attrs: HashSet::new(),
             stored_order: HashMap::new(),
             first_new_seq: 0,
@@ -6605,6 +6664,33 @@ impl Hdf5Writer {
     /// moves a group after it is made: see [`Self::link_inserted`].
     fn uses_symbol_table(&self, scope: LinkScope) -> bool {
         self.symbol_tables.held.lock().contains(&scope)
+    }
+
+    /// Give the link made in `scope` under creation sequence `seq` the
+    /// group's next creation order, as `H5G_obj_insert` does in a group that
+    /// tracks it (H5Gobj.c:450-458 at eeba6ab8).
+    fn order_link(&self, scope: LinkScope, seq: u64) {
+        let order = match scope {
+            LinkScope::Root => self.root_track_order.links,
+            LinkScope::Group(gi) => self.grp(gi).lock().track_order.links,
+        };
+        if !order.is_tracked() {
+            return;
+        }
+        let mut orders = self.link_orders.lock();
+        let group = orders.entry(scope).or_default();
+        group.of.insert(seq, group.next as i64);
+        group.next += 1;
+    }
+
+    /// `max_corder` of `scope`: the creation order its next link takes.
+    fn link_counter(&self, scope: LinkScope) -> u64 {
+        self.link_orders.lock().get(&scope).map_or(0, |o| o.next)
+    }
+
+    /// `max_crt_idx` of `scope`: the creation index its next attribute takes.
+    fn attr_counter(&self, scope: AttrScope) -> u16 {
+        self.attr_counters.lock().get(&scope).copied().unwrap_or(0)
     }
 
     /// `H5G_obj_insert`'s one conversion (H5Gobj.c:512): a symbol table entry
@@ -7044,13 +7130,14 @@ impl Hdf5Writer {
     /// [`Self::begin_create`] and still holds the gate.
     pub(crate) fn push_dataset(&self, create: &CreateGuard<'_>, info: DatasetInfo) -> usize {
         let name = info.name.clone();
+        let seq = info.creation_seq;
         let idx = {
             let mut reg = self.datasets.lock();
             let idx = reg.len();
             reg.push(Shared::new(DatasetCell::new(info, &self.epoch)));
             idx
         };
-        self.register_name(create.parent, &name, NameHit::Dataset(idx));
+        self.register_name(create.parent, &name, NameHit::Dataset(idx), seq);
         // The spine guard is dropped before the group slot is taken: the lock
         // order is spine -> slot and never the reverse.
         if let Some(pidx) = create.parent {
@@ -7063,6 +7150,7 @@ impl Hdf5Writer {
     pub(crate) fn push_group(&self, info: GroupInfo) -> usize {
         let name = info.name.trim_start_matches('/').to_string();
         let parent = info.parent;
+        let seq = info.creation_seq;
         let symbol_table = self.legacy.is_some() && !info.track_order.links.is_tracked();
         let idx = {
             let mut reg = self.groups.lock();
@@ -7077,7 +7165,7 @@ impl Hdf5Writer {
         if symbol_table {
             self.symbol_tables.held.lock().insert(LinkScope::Group(idx));
         }
-        self.register_name(parent, &name, NameHit::Group(idx));
+        self.register_name(parent, &name, NameHit::Group(idx), seq);
         idx
     }
 
@@ -7593,6 +7681,8 @@ impl Hdf5Writer {
         let mut dataset_dense: Vec<(usize, AttributeInfoMessage)> = Vec::new();
         let mut group_dense: Vec<(String, DenseCarry)> = Vec::new();
         let mut no_attr_info_found: HashSet<AttrScope> = HashSet::new();
+        let mut attr_counters: HashMap<AttrScope, u16> = HashMap::new();
+        let mut link_counters: HashMap<LinkScope, u64> = HashMap::new();
         // The same, for the symbol-table storage a classic group's header
         // names: keyed by path here, by registry index once every group has
         // one.
@@ -7639,6 +7729,7 @@ impl Hdf5Writer {
             };
             let dense_attrs = parts.dense.attrs.clone();
             let no_attr_info = parts.dense.no_attr_info;
+            let attr_counter = parts.dense.attr_counter;
             let phase = parts.attr_phase_change;
             let dataset_carried = std::mem::take(&mut parts.carried);
             let what = match parts.layout {
@@ -7677,6 +7768,9 @@ impl Hdf5Writer {
                     }
                     if no_attr_info {
                         no_attr_info_found.insert(AttrScope::Dataset(existing_datasets.len()));
+                    }
+                    if let Some(c) = attr_counter {
+                        attr_counters.insert(AttrScope::Dataset(existing_datasets.len()), c);
                     }
                     if let Some(p) = phase {
                         attr_phase_change.insert(AttrScope::Dataset(existing_datasets.len()), p);
@@ -8092,6 +8186,8 @@ impl Hdf5Writer {
         if root_dense.no_attr_info {
             no_attr_info_found.insert(AttrScope::Root);
         }
+        attr_counters.extend(root_dense.attr_counter.map(|c| (AttrScope::Root, c)));
+        link_counters.extend(root_dense.link_counter.map(|c| (LinkScope::Root, c)));
         for (name, dense) in group_dense {
             let Some(&gidx) = group_index_map.get(&format!("/{name}")) else {
                 continue;
@@ -8101,6 +8197,8 @@ impl Hdf5Writer {
             if dense.no_attr_info {
                 no_attr_info_found.insert(AttrScope::Group(gidx));
             }
+            attr_counters.extend(dense.attr_counter.map(|c| (AttrScope::Group(gidx), c)));
+            link_counters.extend(dense.link_counter.map(|c| (LinkScope::Group(gidx), c)));
         }
         let dense_kept_links: HashSet<LinkScope> = dense_links.keys().copied().collect();
         let dense_kept_attrs: HashSet<AttrScope> = dense_attributes.keys().copied().collect();
@@ -8215,6 +8313,8 @@ impl Hdf5Writer {
             dense_kept_links: Slot::new(dense_kept_links, &epoch),
             delete_tally: Lock::new(None),
             no_attr_info: Lock::new(no_attr_info_found),
+            link_orders: Slot::new(HashMap::new(), &epoch),
+            attr_counters: Slot::new(attr_counters, &epoch),
             dense_kept_attrs,
             track_order: root_track_order,
             // Not recovered from the file the way the creation-order policy
@@ -8272,6 +8372,39 @@ impl Hdf5Writer {
                 (unseen > 0).then_some((target, unseen))
             })
             .collect();
+        // Every link of a group that tracks creation order keeps the order it
+        // was stored with; one stored without takes the next, as if made now.
+        let mut tracked = vec![(LinkScope::Root, writer.root_track_order.links)];
+        for (gi, g) in writer.group_refs().iter().enumerate() {
+            tracked.push((LinkScope::Group(gi), g.lock().track_order.links));
+        }
+        let mut link_orders = HashMap::new();
+        for (scope, _) in tracked.into_iter().filter(|(_, order)| order.is_tracked()) {
+            let prefix = match scope {
+                LinkScope::Root => String::new(),
+                LinkScope::Group(gi) => {
+                    format!("{}/", writer.grp(gi).lock().name.trim_start_matches('/'))
+                }
+            };
+            let mut members = writer.group_members(scope);
+            members.sort_by_key(|m| m.seq);
+            let mut group = LinkOrders {
+                next: link_counters.get(&scope).copied().unwrap_or(0),
+                of: HashMap::new(),
+            };
+            for m in members {
+                let corder = match link_corder.get(&format!("{prefix}{}", m.link.name)) {
+                    Some(&c) if c >= 0 => c,
+                    _ => {
+                        group.next += 1;
+                        group.next as i64 - 1
+                    }
+                };
+                group.of.insert(m.seq, corder);
+            }
+            link_orders.insert(scope, group);
+        }
+        *writer.link_orders.lock() = link_orders;
         // The table this reopen lays out afresh reassigns every heap ID a
         // dense attribute record holds.
         if writer.rebuilds_shared_messages() {
@@ -8704,7 +8837,8 @@ impl Hdf5Writer {
     /// Record that `hit` now holds `name`, a link in group `parent` — the one
     /// way a new name enters the index, called from every push that gives a
     /// registry entry a name.
-    fn register_name(&self, parent: Option<usize>, name: &str, hit: NameHit) {
+    fn register_name(&self, parent: Option<usize>, name: &str, hit: NameHit, seq: u64) {
+        self.order_link(parent.map_or(LinkScope::Root, LinkScope::Group), seq);
         let leaf = name.rsplit('/').next().unwrap_or(name);
         let symbolic = match hit {
             NameHit::SymbolicLink(slot) => self
@@ -8833,6 +8967,9 @@ impl Hdf5Writer {
         tally.count -= 1;
         tally.oversized.retain(|n| *n != leaf);
         debug_assert_eq!(tally.count, self.group_links(scope, order).len());
+        if tally.count == 0 {
+            self.link_orders.lock().remove(&scope);
+        }
         let (_, min_dense) = self.group_info(scope).phase_change();
         let keep = dense && tally.count > 0 && tally.count >= usize::from(min_dense);
         {
@@ -9118,7 +9255,12 @@ impl Hdf5Writer {
         if let Some(pi) = link.parent {
             self.grp(pi).lock().child_datasets.push(idx);
         }
-        self.ds(idx).lock().name = new_name.clone();
+        {
+            let ds = self.ds(idx);
+            let mut d = ds.lock();
+            d.name = new_name.clone();
+            d.creation_seq = link.creation_seq;
+        }
         // The link the dataset takes its name from stays in its group as it
         // was: only the dataset's own count went down.
         self.index_name(&new_name, NameHit::Dataset(idx));
@@ -9141,6 +9283,7 @@ impl Hdf5Writer {
             let mut g = grp.lock();
             g.parent = link.parent;
             g.name = new_name.clone();
+            g.creation_seq = link.creation_seq;
         }
         if let Some(pi) = link.parent {
             self.grp(pi).lock().child_groups.push(gidx);
@@ -9765,6 +9908,12 @@ impl Hdf5Writer {
         groups[group_idx].lock().child_datasets.push(ds_index);
         if from != LinkScope::Group(group_idx) {
             self.relink(from);
+            if self.group_members(from).is_empty() {
+                self.link_orders.lock().remove(&from);
+            }
+            let seq = self.take_creation_seq();
+            self.ds(ds_index).lock().creation_seq = seq;
+            self.order_link(LinkScope::Group(group_idx), seq);
         }
         let name = self.ds(ds_index).lock().name.clone();
         let leaf = name.rsplit('/').next().unwrap_or(&name);
@@ -9819,16 +9968,18 @@ impl Hdf5Writer {
         // Reject a name already taken in the parent group.
         self.ensure_name_free(&self.link_full_path(parent, link_name))?;
 
+        let seq = self.take_creation_seq();
         let slot = self.hard_links.lock().push(HardLink {
             parent,
             name: link_name.to_string(),
             target,
-            creation_seq: self.take_creation_seq(),
+            creation_seq: seq,
         });
         self.register_name(
             parent,
             &self.link_full_path(parent, link_name),
             NameHit::HardLink(slot),
+            seq,
         );
         self.link_count_changed(target);
         Ok(())
@@ -9955,16 +10106,18 @@ impl Hdf5Writer {
         let parent = self.link_parent(parent_group_path)?;
 
         self.ensure_name_free(&self.link_full_path(parent, link_name))?;
+        let seq = self.take_creation_seq();
         let slot = self.symbolic_links.lock().push(SymbolicLink {
             parent,
             name: link_name.to_string(),
             target,
-            creation_seq: self.take_creation_seq(),
+            creation_seq: seq,
         });
         self.register_name(
             parent,
             &self.link_full_path(parent, link_name),
             NameHit::SymbolicLink(slot),
+            seq,
         );
         Ok(())
     }
@@ -9999,11 +10152,12 @@ impl Hdf5Writer {
         let leaf = name
             .rsplit_once('/')
             .map_or(name.as_str(), |(_, leaf)| leaf);
+        let seq = self.take_creation_seq();
         let entry = CommittedDatatype {
             links: vec![DatatypeLink {
                 name: leaf.to_string(),
                 parent: create.parent,
-                creation_seq: self.take_creation_seq(),
+                creation_seq: seq,
             }],
             datatype,
             source: TypeHeader::Built {
@@ -10017,7 +10171,7 @@ impl Hdf5Writer {
             reg.push(entry);
             idx
         };
-        self.register_name(create.parent, &name, NameHit::Datatype(idx));
+        self.register_name(create.parent, &name, NameHit::Datatype(idx), seq);
         Ok(idx)
     }
 
@@ -11813,32 +11967,24 @@ impl Hdf5Writer {
         members
     }
 
-    /// The links close writes for `scope`, stamped with their creation order
-    /// when the file tracks it.
+    /// The links close writes for `scope`, stamped with the creation order
+    /// each holds (see [`LinkOrders`]) when the group tracks it.
     fn group_links(&self, scope: LinkScope, order: CreationOrder) -> Vec<GroupLink> {
         let members = self.group_members(scope);
-        // `H5G_obj_insert` numbers a group's links from zero as they are made,
-        // which is not the order they are stored in.
-        let mut made: Vec<usize> = (0..members.len()).collect();
-        made.sort_by_key(|&i| members[i].seq);
-        let mut ranks = vec![0; members.len()];
-        for (rank, i) in made.into_iter().enumerate() {
-            ranks[i] = rank;
-        }
+        let orders = self.link_orders.lock();
+        let orders = orders.get(&scope);
         members
             .into_iter()
-            .zip(ranks)
             .map(
-                |(
-                    Member {
-                        mut link,
-                        preserved,
-                        ..
-                    },
-                    rank,
-                )| {
+                |Member {
+                     seq,
+                     mut link,
+                     preserved,
+                     ..
+                 }| {
                     if order.is_tracked() {
-                        link.creation_order = Some(rank as i64);
+                        link.creation_order = orders.and_then(|o| o.of.get(&seq)).copied();
+                        debug_assert!(link.creation_order.is_some(), "{scope:?}: {}", link.name);
                     }
                     let encoded = match preserved {
                         None => link.encode(&self.ctx),
@@ -11944,9 +12090,7 @@ impl Hdf5Writer {
         let link_info = link_info.unwrap_or_else(|| {
             let mut info = LinkInfoMessage::compact();
             if order.is_tracked() {
-                // `H5G__obj_insert` post-increments `max_corder`, so a group
-                // holding n links reports n.
-                info.max_creation_order = Some(links.len() as u64);
+                info.max_creation_order = Some(self.link_counter(scope));
             }
             if order.is_indexed() {
                 // The index address stays undefined while the links live in
@@ -12053,7 +12197,14 @@ impl Hdf5Writer {
                 .map(|m| HeapFilters::new(m.data.clone()))
                 .transpose()?;
             let dense = self.allocate_or_release(|alloc| {
-                build_dense_links(&links, filters, &self.ctx, order, alloc)
+                build_counted_dense_links(
+                    &links,
+                    filters,
+                    &self.ctx,
+                    order,
+                    self.link_counter(scope),
+                    alloc,
+                )
             })?;
             for block in &dense.blocks {
                 self.handle.write_at(block.addr, &block.image)?;
@@ -12321,7 +12472,7 @@ impl Hdf5Writer {
         let ainfo = stored.unwrap_or_else(|| {
             let mut ainfo = AttributeInfoMessage::compact();
             if order.is_tracked() {
-                ainfo.max_creation_index = Some(next_creation_index(attributes));
+                ainfo.max_creation_index = Some(self.attr_counter(scope));
             }
             if order.is_indexed() {
                 // Compact storage has no index B-tree, but the message still
@@ -12619,7 +12770,14 @@ impl Hdf5Writer {
                 });
             }
             let dense = self.allocate_or_release(|alloc| {
-                build_dense_attribute_bodies(&attributes, &bodies, &self.ctx, order, alloc)
+                build_dense_attribute_bodies(
+                    &attributes,
+                    &bodies,
+                    &self.ctx,
+                    order,
+                    self.attr_counter(scope),
+                    alloc,
+                )
             })?;
             for block in &dense.blocks {
                 self.handle.write_at(block.addr, &block.image)?;
@@ -14989,9 +15147,18 @@ impl Hdf5Writer {
             } else {
                 // `H5O__attr_create` stamps the set's running maximum onto the
                 // new attribute and post-increments it — but only a create
-                // reaches for it.
+                // reaches for it. A set with no attribute has no Attribute
+                // Info message (H5Oattribute.c:1386), so it starts from 0.
                 entry.set_creation_index(match origin {
-                    Created => tracked.then(|| next_creation_index(attrs)),
+                    Created => tracked.then(|| {
+                        let mut counters = self.attr_counters.lock();
+                        let next = match attrs.is_empty() {
+                            true => 0,
+                            false => counters.get(&scope).copied().unwrap_or(0),
+                        };
+                        counters.insert(scope, next.saturating_add(1));
+                        next
+                    }),
                     Rewritten(kept) => kept,
                 });
                 attrs.push(entry);

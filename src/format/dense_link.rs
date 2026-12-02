@@ -178,6 +178,21 @@ pub fn build_dense_links(
     order: CreationOrder,
     alloc: &mut dyn FnMut(u64) -> u64,
 ) -> FormatResult<DenseLinkStorage> {
+    let count = links.len() as u64;
+    build_counted_dense_links(links, filters, ctx, order, count, alloc)
+}
+
+/// [`build_dense_links`] for a group whose running counter is
+/// `max_creation_order`, which only equals the link count while no link has
+/// been deleted.
+pub(crate) fn build_counted_dense_links(
+    links: &[(LinkMessage, Vec<u8>)],
+    filters: Option<HeapFilters>,
+    ctx: &FormatContext,
+    order: CreationOrder,
+    max_creation_order: u64,
+    alloc: &mut dyn FnMut(u64) -> u64,
+) -> FormatResult<DenseLinkStorage> {
     let objects: Vec<Vec<u8>> = links.iter().map(|(_, b)| b.clone()).collect();
     let links: Vec<&LinkMessage> = links.iter().map(|(l, _)| l).collect();
     let heap = build_heap(&HeapParams::group_links(), filters, ctx, &objects, alloc)?;
@@ -242,9 +257,8 @@ pub fn build_dense_links(
 
     Ok(DenseLinkStorage {
         linfo: LinkInfoMessage {
-            // `H5G_obj_insert` post-increments, so after n links the running
-            // maximum is n.
-            max_creation_order: corders.map(|c| c.len() as u64),
+            // `H5G_obj_insert` post-increments it for every link made.
+            max_creation_order: corders.map(|_| max_creation_order),
             fractal_heap_address: heap.header_addr,
             name_btree_address: bt2_addr,
             creation_order_btree_address: corder_bt2_addr,
