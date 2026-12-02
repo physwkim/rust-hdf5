@@ -2017,6 +2017,18 @@ pub(crate) enum ChunkIndexKind {
     BtreeV1,
 }
 
+/// What [`Hdf5Writer::construct_chunked_dataset`] reads of a new chunked
+/// dataset's creation properties besides its dataspace and chunk shape. It
+/// only chooses with them: early allocation and the chunk options are
+/// applied by the caller once the dataset exists.
+#[derive(Default)]
+pub(crate) struct ChunkCreateProps {
+    pub(crate) pipeline: Option<FilterPipeline>,
+    pub(crate) early_allocation: bool,
+    /// `H5Pset_chunk_opts` has set an option.
+    pub(crate) chunk_opts: bool,
+}
+
 /// A chunked dataset's grid geometry, snapshotted out of its slot.
 ///
 /// The single owner of chunk-grid arithmetic: how many chunks span each
@@ -7148,6 +7160,61 @@ impl Hdf5Writer {
     pub(crate) fn uses_v110_chunk_indexing(&self, chunk_opts: bool, chunk_bytes: u64) -> bool {
         self.layout_version_bound() >= 4
             || Self::required_chunk_layout_version(chunk_opts, chunk_bytes) >= 4
+    }
+
+    /// Create a chunked dataset on the chunk index libhdf5 gives it, the one
+    /// place a creator of a chunked dataset chooses one.
+    ///
+    /// `H5D__chunk_construct` (H5Dchunk.c:936-1038 at eeba6ab8;
+    /// `H5D__layout_set_latest_indexing`, H5Dlayout.c:316 at hdf5_1.14.6):
+    /// below the [v1.10 gate](Self::uses_v110_chunk_indexing) a version-1
+    /// B-tree; above it a v2 B-tree for two or more unlimited dimensions, an
+    /// extensible array for one, and for a fixed shape the single-chunk index
+    /// when one chunk is the whole dataspace, else the implicit index for an
+    /// unfiltered early-allocated dataset, else a fixed array. Each creator
+    /// called here sets the layout version that index takes.
+    pub(crate) fn construct_chunked_dataset(
+        &self,
+        name: &str,
+        datatype: DatatypeMessage,
+        dims: &[u64],
+        max_dims: &[u64],
+        chunk_dims: &[u64],
+        props: ChunkCreateProps,
+    ) -> IoResult<usize> {
+        let chunk_bytes = byte_len(chunk_dims, datatype.element_size() as u64, "chunk")?;
+        let ChunkCreateProps {
+            pipeline,
+            early_allocation,
+            chunk_opts,
+        } = props;
+        if !self.uses_v110_chunk_indexing(chunk_opts, chunk_bytes) {
+            return self
+                .create_btree_v1_dataset(name, datatype, dims, max_dims, chunk_dims, pipeline);
+        }
+        let n_unlimited = max_dims.iter().filter(|&&m| m == u64::MAX).count();
+        let one_chunk = chunk_dims == dims && max_dims == dims;
+        match (n_unlimited, pipeline) {
+            (2.., Some(p)) => self.create_btree_v2_dataset_with_pipeline(
+                name, datatype, dims, max_dims, chunk_dims, p,
+            ),
+            (2.., None) => self.create_btree_v2_dataset(name, datatype, dims, max_dims, chunk_dims),
+            (1, Some(p)) => self.create_chunked_dataset_with_pipeline(
+                name, datatype, dims, max_dims, chunk_dims, p,
+            ),
+            (1, None) => self.create_chunked_dataset(name, datatype, dims, max_dims, chunk_dims),
+            (_, Some(p)) if one_chunk => {
+                self.create_single_chunk_dataset_with_pipeline(name, datatype, dims, chunk_dims, p)
+            }
+            (_, None) if one_chunk => {
+                self.create_single_chunk_dataset(name, datatype, dims, chunk_dims)
+            }
+            (_, None) if early_allocation => {
+                self.create_implicit_dataset(name, datatype, dims, chunk_dims)
+            }
+            (_, p) => self
+                .create_fixed_array_dataset_with_max(name, datatype, dims, max_dims, chunk_dims, p),
+        }
     }
 
     /// Refuse an SWMR session this file's format cannot record.
@@ -15167,6 +15234,7 @@ impl Hdf5Writer {
     /// Only the first (unlimited) dimension index is used for EA indexing.
     ///
     /// `data` must be exactly chunk_size bytes (product of chunk_dims * element_size).
+    #[cfg(test)]
     pub fn write_chunk(&self, index: usize, chunk_idx: u64, data: &[u8]) -> IoResult<()> {
         let ds = self.ds(index);
         let _op = ds.write_op();
@@ -17395,109 +17463,26 @@ impl Hdf5Writer {
         name: &str,
         strings: &[&str],
         chunk_size: u64,
-        mut pipeline: FilterPipeline,
+        pipeline: FilterPipeline,
     ) -> IoResult<usize> {
-        use crate::format::global_heap::encode_vlen_reference;
-        use crate::format::messages::datatype::DatatypeMessage;
-
-        let dataspace = DataspaceMessage::extent(&[strings.len() as u64], None)?;
-        let datatype = DatatypeMessage::vlen_string_utf8();
-        let create = self.begin_filtered_create(
+        // A string the reference cannot record is refused before the dataset
+        // exists.
+        for s in strings {
+            crate::format::global_heap::vlen_seq_len(s.len())?;
+        }
+        let n = strings.len() as u64;
+        let idx = self.construct_chunked_dataset(
             name,
-            &datatype,
-            &dataspace,
+            DatatypeMessage::vlen_string_utf8(),
+            &[n],
+            &[n],
             &[chunk_size],
-            Some(&mut pipeline),
-        )?;
-        let name = create.name.as_str();
-        let num_strings = strings.len() as u64;
-        let element_size = datatype.element_size_ctx(&self.ctx) as u64;
-        let chunk_bytes =
-            validate_chunk_geometry(&[num_strings], &[num_strings], &[chunk_size], element_size)?;
-
-        // Store the strings as heap objects; the geometry validation above
-        // must precede this so a refused call allocates nothing.
-        let items: Vec<&[u8]> = strings.iter().map(|s| s.as_bytes()).collect();
-        let placements = self.insert_vlen_objects(&items)?;
-
-        // Build raw data: vlen references
-        let ref_size = crate::format::global_heap::vlen_reference_size(&self.ctx);
-        let data_size = strings.len() * ref_size;
-        let mut raw_data = Vec::with_capacity(data_size);
-        for (i, &(gcol_addr, obj_idx)) in placements.iter().enumerate() {
-            let seq_len = crate::format::global_heap::vlen_seq_len(strings[i].len())?;
-            raw_data.extend_from_slice(&encode_vlen_reference(
-                seq_len,
-                gcol_addr,
-                obj_idx as u32,
-                &self.ctx,
-            ));
-        }
-
-        // Set up chunked compressed layout
-        let chunk_dims: Vec<u64> = vec![chunk_size];
-        let layout_version = self.chunk_layout_version(true, chunk_bytes);
-
-        let idx = self.push_dataset(
-            &create,
-            DatasetInfo {
-                name: name.to_string(),
-                datatype,
-                committed_type: None,
-                external: None,
-                virtual_storage: None,
-                dataspace,
-                reopened: None,
-                obj_header_addr: 0,
-                data_addr: UNDEF_ADDR,
-                data_size: 0,
-                compact: None,
-                attributes: AttributeSet::default(),
-                filter_pipeline: Some(pipeline),
-                deleted: false,
-                creation_seq: self.take_creation_seq(),
-                track_attr_order: self.track_order.attrs,
-                fill: Fill::Default,
-                fill_time: FILL_TIME_IFSET,
-                alloc_time: None,
-                layout_version,
-                dont_filter_partial_bound_chunks: false,
-                times: self.created_object_times(),
-                fixed_array: None,
-                implicit: None,
-                single_chunk: None,
-                btree_v1: None,
-                btree_v2: None,
-                chunked: Some(IndexState::Unallocated(EaPlan {
-                    chunk_dims: chunk_dims.clone(),
-                    earray_params: EarrayParams::default_params(),
-                })),
-                append: None,
+            ChunkCreateProps {
+                pipeline: Some(pipeline),
+                ..ChunkCreateProps::default()
             },
-        );
-
-        // Write chunks of vlen references with compression. Only an empty
-        // dataset's chunk can outsize its data, and it writes no chunk.
-        if raw_data.is_empty() {
-            return Ok(idx);
-        }
-        let chunk_byte_size = crate::format::bytes::to_usize(chunk_bytes)?;
-        let num_chunks = raw_data.len().div_ceil(chunk_byte_size);
-        for chunk_i in 0..num_chunks {
-            let start = chunk_i * chunk_byte_size;
-            let end = (start + chunk_byte_size).min(raw_data.len());
-            let chunk_data = if end - start < chunk_byte_size {
-                // Pad last chunk to full size (vlen datasets carry no user
-                // fill value, so this resolves to zero = null vlen reference).
-                let mut padded = self.new_chunk_buffer(idx, chunk_byte_size);
-                padded[..end - start].copy_from_slice(&raw_data[start..end]);
-                padded
-            } else {
-                raw_data[start..end].to_vec()
-            };
-            self.write_chunk(idx, chunk_i as u64, &chunk_data)?;
-        }
-
+        )?;
+        self.write_vlen_strings_slice(idx, 0, strings)?;
         Ok(idx)
     }
 
@@ -17511,23 +17496,17 @@ impl Hdf5Writer {
         chunk_size: u64,
         pipeline: Option<FilterPipeline>,
     ) -> IoResult<usize> {
-        let datatype = DatatypeMessage::vlen_string_utf8();
-        let chunk_dims: Vec<u64> = vec![chunk_size];
-        let dims: Vec<u64> = vec![0];
-        let max_dims: Vec<u64> = vec![u64::MAX];
-
-        if let Some(ref pl) = pipeline {
-            self.create_chunked_dataset_with_pipeline(
-                name,
-                datatype,
-                &dims,
-                &max_dims,
-                &chunk_dims,
-                pl.clone(),
-            )
-        } else {
-            self.create_chunked_dataset(name, datatype, &dims, &max_dims, &chunk_dims)
-        }
+        self.construct_chunked_dataset(
+            name,
+            DatatypeMessage::vlen_string_utf8(),
+            &[0],
+            &[u64::MAX],
+            &[chunk_size],
+            ChunkCreateProps {
+                pipeline,
+                ..ChunkCreateProps::default()
+            },
+        )
     }
 
     /// Append variable-length strings to an existing chunked vlen string dataset.

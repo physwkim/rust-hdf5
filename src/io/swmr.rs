@@ -12,7 +12,7 @@ use std::path::Path;
 use crate::format::messages::datatype::DatatypeMessage;
 use crate::format::superblock::{FLAG_SWMR_WRITE, FLAG_WRITE_ACCESS};
 
-use crate::io::writer::{ChunkBytes, Entered, Hdf5Writer};
+use crate::io::writer::{ChunkBytes, ChunkCreateProps, Entered, Hdf5Writer};
 use crate::io::IoResult;
 
 /// Per-dataset accumulation state for a streaming dataset whose chunks span
@@ -144,8 +144,14 @@ impl SwmrWriter {
         let mut chunk_dims = vec![1u64];
         chunk_dims.extend_from_slice(frame_dims);
 
-        self.writer
-            .create_chunked_dataset(name, datatype, &dims, &max_dims, &chunk_dims)
+        self.writer.construct_chunked_dataset(
+            name,
+            datatype,
+            &dims,
+            &max_dims,
+            &chunk_dims,
+            ChunkCreateProps::default(),
+        )
     }
 
     /// Create a streaming dataset whose frames are split into fixed-size
@@ -173,8 +179,14 @@ impl SwmrWriter {
         let mut chunk_dims = vec![1u64];
         chunk_dims.extend_from_slice(frame_chunk);
 
-        self.writer
-            .create_chunked_dataset(name, datatype, &dims, &max_dims, &chunk_dims)
+        self.writer.construct_chunked_dataset(
+            name,
+            datatype,
+            &dims,
+            &max_dims,
+            &chunk_dims,
+            ChunkCreateProps::default(),
+        )
     }
 
     /// Create a streaming dataset whose frames are compressed with the given
@@ -193,13 +205,16 @@ impl SwmrWriter {
         let mut chunk_dims = vec![1u64];
         chunk_dims.extend_from_slice(frame_dims);
 
-        self.writer.create_chunked_dataset_with_pipeline(
+        self.writer.construct_chunked_dataset(
             name,
             datatype,
             &dims,
             &max_dims,
             &chunk_dims,
-            pipeline,
+            ChunkCreateProps {
+                pipeline: Some(pipeline),
+                ..ChunkCreateProps::default()
+            },
         )
     }
 
@@ -224,13 +239,16 @@ impl SwmrWriter {
         let mut chunk_dims = vec![1u64];
         chunk_dims.extend_from_slice(frame_chunk);
 
-        self.writer.create_chunked_dataset_with_pipeline(
+        self.writer.construct_chunked_dataset(
             name,
             datatype,
             &dims,
             &max_dims,
             &chunk_dims,
-            pipeline,
+            ChunkCreateProps {
+                pipeline: Some(pipeline),
+                ..ChunkCreateProps::default()
+            },
         )
     }
 
@@ -323,17 +341,17 @@ impl SwmrWriter {
         let mut max_dims = vec![max_frames.unwrap_or(u64::MAX)];
         max_dims.extend_from_slice(frame_dims);
 
-        let idx = match (max_frames, pipeline) {
-            (Some(_), p) => self
-                .writer
-                .create_fixed_array_dataset_with_max(name, datatype, &dims, &max_dims, chunk, p)?,
-            (None, Some(p)) => self
-                .writer
-                .create_chunked_dataset_with_pipeline(name, datatype, &dims, &max_dims, chunk, p)?,
-            (None, None) => self
-                .writer
-                .create_chunked_dataset(name, datatype, &dims, &max_dims, chunk)?,
-        };
+        let idx = self.writer.construct_chunked_dataset(
+            name,
+            datatype,
+            &dims,
+            &max_dims,
+            chunk,
+            ChunkCreateProps {
+                pipeline,
+                ..ChunkCreateProps::default()
+            },
+        )?;
 
         // A chunk that spans more than one frame needs frame buffering in
         // `append_frame`; a single-frame chunk is written immediately.
@@ -361,11 +379,10 @@ impl SwmrWriter {
     /// whose chunks are placed at explicit positions with
     /// [`write_chunk_at`](Self::write_chunk_at). `dims` is also the maximum
     /// shape; [`set_extent`](Self::set_extent) moves the extent within it.
-    /// `chunk` is the per-chunk shape of the same rank. A fully bounded
-    /// dataspace uses the fixed-array chunk index — the index libhdf5
-    /// requires for a dataset with no unlimited dimension; an extensible
-    /// array would make the file unreadable ("didn't find unlimited
-    /// dimension"). Returns the dataset index.
+    /// `chunk` is the per-chunk shape of the same rank. The chunk index is
+    /// the one libhdf5 gives a dataset with no unlimited dimension: a single
+    /// chunk when `chunk == dims`, else a fixed array. Returns the dataset
+    /// index.
     pub fn create_grid_dataset(
         &mut self,
         name: &str,
@@ -391,10 +408,8 @@ impl SwmrWriter {
 
     /// [`create_grid_dataset`](Self::create_grid_dataset) at extent `dims`
     /// within `max_dims` (`u64::MAX`: unlimited), filtered through
-    /// `pipeline` when one is given. The chunk index is the one libhdf5
-    /// picks for that maximum (`H5D__layout_set_latest_indexing`): a fixed
-    /// array when nothing is unlimited, an extensible array for one
-    /// unlimited dimension, a v2 B-tree for more.
+    /// `pipeline` when one is given, on the chunk index
+    /// [`Hdf5Writer::construct_chunked_dataset`] chooses.
     pub fn create_grid_dataset_with_max(
         &mut self,
         name: &str,
@@ -415,23 +430,17 @@ impl SwmrWriter {
             ));
         }
         // Rank, chunk and dims-within-max validation happen inside.
-        let w = &self.writer;
-        match (
-            max_dims.iter().filter(|&&m| m == u64::MAX).count(),
-            pipeline,
-        ) {
-            (0, p) => {
-                w.create_fixed_array_dataset_with_max(name, datatype, dims, max_dims, chunk, p)
-            }
-            (1, Some(p)) => {
-                w.create_chunked_dataset_with_pipeline(name, datatype, dims, max_dims, chunk, p)
-            }
-            (1, None) => w.create_chunked_dataset(name, datatype, dims, max_dims, chunk),
-            (_, Some(p)) => {
-                w.create_btree_v2_dataset_with_pipeline(name, datatype, dims, max_dims, chunk, p)
-            }
-            (_, None) => w.create_btree_v2_dataset(name, datatype, dims, max_dims, chunk),
-        }
+        self.writer.construct_chunked_dataset(
+            name,
+            datatype,
+            dims,
+            max_dims,
+            chunk,
+            ChunkCreateProps {
+                pipeline,
+                ..ChunkCreateProps::default()
+            },
+        )
     }
 
     /// Set the SWMR flag in the superblock.

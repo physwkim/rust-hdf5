@@ -22,7 +22,7 @@ use crate::format::selection::Selection;
 use crate::format::storage_kind::AttributeStorage;
 use crate::io::file_handle::ReadDst;
 use crate::io::reader::{read_image_into_new, DatasetReadInfo, ExternalFileSegment, Hdf5Reader};
-use crate::io::writer::{ChunkBytes, ChunkIndexKind};
+use crate::io::writer::{ChunkBytes, ChunkCreateProps, ChunkIndexKind};
 use crate::types::H5Type;
 
 // ---------------------------------------------------------------------------
@@ -1141,139 +1141,22 @@ impl<T: H5Type> DatasetBuilder<T> {
                 dims_u64.clone()
             };
 
-            // The file's format settles the question before the shape gets a
-            // say. `H5D__chunk_set_info` reaches the index-selection block
-            // only once the data layout message is at version 4 (H5Dchunk.c:936)
-            // — which the file's library-version bound decides, not the
-            // dataspace — and below it the version-3 message carries a
-            // version-1 B-tree and nothing else. The writer owns that reading
-            // of `H5O_layout_ver_bounds`; the chunk's byte count is the one
-            // input from here, a chunk over 4 GiB being the one thing that
-            // forces the newer message whatever the bound says.
-            let chunk_bytes =
-                crate::io::writer::byte_len(&chunk_u64, element_size as u64, "chunk")?;
-            let v110_indexing = match &*borrow_inner(&self.file_inner)? {
-                H5FileInner::Writer(writer) => {
-                    writer.uses_v110_chunk_indexing(self.dont_filter_partial_chunks, chunk_bytes)
-                }
-                // Neither can create a dataset at all; the creator below
-                // reports which of the two it is.
-                _ => true,
-            };
-
-            // Inside the block libhdf5 selects the chunk index from the
-            // dataspace and the creation properties, in this order
-            // (`H5D__chunk_set_info`, H5Dchunk.c:955): a v2 B-tree for two or
-            // more unlimited dimensions, an extensible array for exactly one;
-            // for a fixed shape, the single-chunk index takes priority —
-            // unconditional of filter or allocation time — whenever the shape
-            // is exactly one whole chunk, ahead of the implicit index (no
-            // filter, and early allocation, which is what puts every chunk at
-            // a computable address) and the fixed array (everything else).
-            let n_unlimited = max_u64.iter().filter(|&&m| m == u64::MAX).count();
-            let one_chunk = chunk_u64 == dims_u64 && max_u64 == dims_u64;
-            let kind = if !v110_indexing {
-                ChunkIndexKind::BtreeV1
-            } else if n_unlimited >= 2 {
-                ChunkIndexKind::BtreeV2
-            } else if n_unlimited == 1 {
-                ChunkIndexKind::ExtensibleArray
-            } else if one_chunk {
-                ChunkIndexKind::SingleChunk
-            } else if self.early_allocation && !wants_filter {
-                ChunkIndexKind::Implicit
-            } else {
-                ChunkIndexKind::FixedArray
-            };
-
             let (index, parts) = {
                 let inner = borrow_inner(&self.file_inner)?;
                 match &*inner {
                     H5FileInner::Writer(writer) => {
-                        let idx = if kind == ChunkIndexKind::BtreeV1 {
-                            // The classic index, which takes the pipeline the
-                            // same way the others do — and is refused with it
-                            // in a classic file, whose filter pipeline
-                            // message is a version this crate does not write.
-                            let pipeline = wants_filter.then(explicit_pipeline);
-                            writer.create_btree_v1_dataset(
-                                &full_name, datatype, &dims_u64, &max_u64, &chunk_u64, pipeline,
-                            )?
-                        } else if kind == ChunkIndexKind::BtreeV2 {
-                            // Two or more unlimited dimensions: a v2 B-tree,
-                            // whose records carry the stored size and filter
-                            // mask when the dataset is compressed (libhdf5
-                            // H5D_BT2_FILT).
-                            if wants_filter {
-                                writer.create_btree_v2_dataset_with_pipeline(
-                                    &full_name,
-                                    datatype,
-                                    &dims_u64,
-                                    &max_u64,
-                                    &chunk_u64,
-                                    explicit_pipeline(),
-                                )?
-                            } else {
-                                writer.create_btree_v2_dataset(
-                                    &full_name, datatype, &dims_u64, &max_u64, &chunk_u64,
-                                )?
-                            }
-                        } else if kind == ChunkIndexKind::Implicit {
-                            // No index structure at all: every chunk of the
-                            // grid is allocated at create in one run, so
-                            // there is no pipeline arm — a filter is what
-                            // makes chunks different sizes, and this index
-                            // has no room to say so.
-                            writer.create_implicit_dataset(
-                                &full_name, datatype, &dims_u64, &chunk_u64,
-                            )?
-                        } else if kind == ChunkIndexKind::SingleChunk {
-                            // A fixed shape covered by exactly one chunk:
-                            // libhdf5 picks this index ahead of Implicit and
-                            // Fixed Array regardless of filter or allocation
-                            // time.
-                            if wants_filter {
-                                writer.create_single_chunk_dataset_with_pipeline(
-                                    &full_name,
-                                    datatype,
-                                    &dims_u64,
-                                    &chunk_u64,
-                                    explicit_pipeline(),
-                                )?
-                            } else {
-                                writer.create_single_chunk_dataset(
-                                    &full_name, datatype, &dims_u64, &chunk_u64,
-                                )?
-                            }
-                        } else if kind == ChunkIndexKind::FixedArray {
-                            // A chunked dataset with no unlimited dimension
-                            // must use the fixed-array index — libhdf5
-                            // rejects an extensible-array index here. A
-                            // compressed fixed-shape dataset uses a *filtered*
-                            // fixed array (FA client id 1). The maximum shape
-                            // sizes the array, so a finite max above the
-                            // current shape stays growable.
-                            let pipeline = wants_filter.then(explicit_pipeline);
-                            writer.create_fixed_array_dataset_with_max(
-                                &full_name, datatype, &dims_u64, &max_u64, &chunk_u64, pipeline,
-                            )?
-                        } else if wants_filter {
-                            // The extensible-array index takes the pipeline
-                            // the same way, so it goes through the one owner
-                            // too.
-                            writer.create_chunked_dataset_with_pipeline(
-                                &full_name,
-                                datatype,
-                                &dims_u64,
-                                &max_u64,
-                                &chunk_u64,
-                                explicit_pipeline(),
-                            )?
-                        } else {
-                            writer.create_chunked_dataset(
-                                &full_name, datatype, &dims_u64, &max_u64, &chunk_u64,
-                            )?
-                        };
+                        let idx = writer.construct_chunked_dataset(
+                            &full_name,
+                            datatype,
+                            &dims_u64,
+                            &max_u64,
+                            &chunk_u64,
+                            ChunkCreateProps {
+                                pipeline: wants_filter.then(explicit_pipeline),
+                                early_allocation: self.early_allocation,
+                                chunk_opts: self.dont_filter_partial_chunks,
+                            },
+                        )?;
                         if self.dont_filter_partial_chunks {
                             writer.set_dont_filter_partial_chunks(idx);
                         }
