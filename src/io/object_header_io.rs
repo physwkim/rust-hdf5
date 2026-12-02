@@ -801,8 +801,8 @@ fn resolve_shared_attribute_fields(
     let mut out = Vec::with_capacity(hdr_len + name_size + datatype.len() + dataspace.len());
     out.extend_from_slice(&body[..hdr_len]);
     // The spliced-in bodies are literal, so the attribute is no longer sharing
-    // either field.
-    out[1] = 0;
+    // either field; any other bit stays for the decode to refuse.
+    out[1] = flags & !(ATTR_FLAG_TYPE_SHARED | ATTR_FLAG_SPACE_SHARED);
     out[4..6].copy_from_slice(&dt_len.to_le_bytes());
     out[6..8].copy_from_slice(&ds_len.to_le_bytes());
     out.extend_from_slice(&body[hdr_len..name_end]);

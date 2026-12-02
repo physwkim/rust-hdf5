@@ -239,11 +239,27 @@ impl AttributeMessage {
         let AttributeHeader {
             name,
             cset,
+            flags,
             datatype_size,
             dataspace_size,
             align,
             mut pos,
         } = AttributeHeader::decode(buf)?;
+
+        // A field stored shared is a reference, which a body decode would
+        // read as a datatype or dataspace of its own. Resolving it needs the
+        // file it points into; an attribute read out of a file has been
+        // resolved before it gets here (`decode_attribute`).
+        if flags & (ATTR_FLAG_TYPE_SHARED | ATTR_FLAG_SPACE_SHARED) != 0 {
+            let what = if flags & ATTR_FLAG_TYPE_SHARED != 0 {
+                "datatype"
+            } else {
+                "dataspace"
+            };
+            return Err(FormatError::UnsupportedFeature(format!(
+                "attribute whose {what} is a shared-message reference"
+            )));
+        }
 
         // Datatype
         let needed = pos + datatype_size;
@@ -319,6 +335,8 @@ impl AttributeMessage {
 struct AttributeHeader {
     name: String,
     cset: u8,
+    /// `H5O_ATTR_FLAG_*`; 0 before version 2, which has no flags.
+    flags: u8,
     datatype_size: usize,
     dataspace_size: usize,
     /// Field alignment: 8 for version 1, 1 for versions 2 and 3.
@@ -341,24 +359,12 @@ impl AttributeHeader {
             return Err(FormatError::InvalidVersion(version));
         }
 
-        // Byte 1 says whether the datatype and dataspace that follow are
-        // bodies or references (`H5O_ATTR_FLAG_TYPE_SHARED` /
-        // `H5O_ATTR_FLAG_SPACE_SHARED`). A reference decoded as a body reads
-        // its version byte as the body's, which invents a type rather than
-        // failing, so an attribute that carries one is named here instead.
-        // Resolving it needs the file the reference points into, which a
-        // message decoder does not have — an attribute read out of an object
-        // header has been resolved before it gets here, one read out of dense
-        // storage has not.
-        let flags = buf[1];
-        if flags & (ATTR_FLAG_TYPE_SHARED | ATTR_FLAG_SPACE_SHARED) != 0 {
-            let what = if flags & ATTR_FLAG_TYPE_SHARED != 0 {
-                "datatype"
-            } else {
-                "dataspace"
-            };
-            return Err(FormatError::UnsupportedFeature(format!(
-                "attribute whose {what} is a shared-message reference"
+        // Byte 1 holds the flags from version 2 on and is unused before
+        // (H5Oattr.c:153-161 at eeba6ab8).
+        let flags = if version >= 2 { buf[1] } else { 0 };
+        if flags & !(ATTR_FLAG_TYPE_SHARED | ATTR_FLAG_SPACE_SHARED) != 0 {
+            return Err(FormatError::InvalidData(format!(
+                "unknown flag {flags:#04x} for attribute message"
             )));
         }
         let name_size = u16::from_le_bytes([buf[2], buf[3]]) as usize;
@@ -384,13 +390,19 @@ impl AttributeHeader {
                 available: buf.len(),
             });
         }
-        // Strip trailing null
-        let name_end = if name_size > 0 && buf[pos + name_size - 1] == 0 {
-            pos + name_size - 1
-        } else {
-            pos + name_size
-        };
-        let name = String::from_utf8_lossy(&buf[pos..name_end]).to_string();
+        // The length counts a terminator libhdf5 never reads; the bytes before
+        // it are the name, and hold no NUL (H5Oattr.c:186-191). A length of 1
+        // names "" as 1.14.6 reads it; eeba6ab8 and 2.0 refuse it (:171-172).
+        let name_bytes = name_size
+            .checked_sub(1)
+            .map(|len| &buf[pos..pos + len])
+            .filter(|name| !name.contains(&0))
+            .ok_or_else(|| {
+                FormatError::InvalidData(
+                    "attribute name has different length than stored length".into(),
+                )
+            })?;
+        let name = String::from_utf8_lossy(name_bytes).into_owned();
         let cset = if version >= 3 { buf[8] } else { 0 };
         pos += name_size;
         // v1 alignment
@@ -401,6 +413,7 @@ impl AttributeHeader {
         Ok(Self {
             name,
             cset,
+            flags,
             datatype_size,
             dataspace_size,
             align,
@@ -608,6 +621,21 @@ mod tests {
             sizeof_addr: 8,
             sizeof_size: 8,
         }
+    }
+
+    /// A datatype stored as a reference cannot be followed without the file,
+    /// but the name ahead of it still decodes, so the attribute is named.
+    #[test]
+    fn parse_names_an_attribute_whose_type_is_a_reference() {
+        let msg =
+            AttributeMessage::scalar_numeric("a", DatatypeMessage::i32_type(), vec![7, 0, 0, 0]);
+        let pointer = crate::format::sohm::SharedMessagePointer::encode_committed(0x400, &ctx());
+        let body = msg.encode_named_type(&ctx(), crate::format::ObjectFormat::Modern, &pointer);
+        assert_eq!(body[1], ATTR_FLAG_TYPE_SHARED);
+        let entry = AttributeEntry::parse(&body, &ctx()).unwrap();
+        assert_eq!(entry.name(), "a");
+        let reason = entry.unreadable_reason().unwrap();
+        assert!(reason.contains("shared-message reference"), "{reason}");
     }
 
     #[test]
