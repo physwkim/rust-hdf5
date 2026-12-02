@@ -35,12 +35,40 @@ use crate::io::{FileMeta, IoError, IoResult};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ChunkRecord {
     pub(crate) addr: u64,
-    /// The stored byte count: the filtered size the index records for a
-    /// filtered chunk, the full chunk size for an unfiltered one. A filtered
-    /// fixed-array entry may record 0, meaning "not recorded".
+    /// The stored byte count the index records.
     pub(crate) nbytes: u64,
     /// Filters this chunk skipped (bit `i` = filter `i`); 0 when unfiltered.
     pub(crate) mask: u32,
+}
+
+impl From<(u64, u64, u32)> for ChunkRecord {
+    fn from((addr, nbytes, mask): (u64, u64, u32)) -> Self {
+        Self { addr, nbytes, mask }
+    }
+}
+
+impl ChunkRecord {
+    /// `None` for an entry at no address: a chunk is stored by its address
+    /// alone, whatever size the index records with it.
+    pub(crate) fn stored(self) -> Option<Self> {
+        (self.addr != UNDEF_ADDR).then_some(self)
+    }
+
+    /// The bytes a read of this chunk takes: what the index records, as
+    /// `H5D__chunk_lock` reads `chunk_block.length`, so a filtered chunk
+    /// recorded at 0 bytes fails its filters. An unfiltered chunk must record
+    /// a whole chunk (H5Dchunk.c:4784-4788 at eeba6ab8; 1.14.6 over-reads).
+    pub(crate) fn read_len(&self, filtered: bool, chunk_bytes: u64) -> IoResult<usize> {
+        if !filtered && self.nbytes != chunk_bytes {
+            return Err(IoError::InvalidState(format!(
+                "incorrect chunk size returned from index for unfiltered chunk: {} != {chunk_bytes}",
+                self.nbytes
+            )));
+        }
+        usize::try_from(self.nbytes).map_err(|_| {
+            IoError::InvalidState(format!("chunk size {} is not addressable", self.nbytes))
+        })
+    }
 }
 
 /// Which index structure a chunked dataset uses, with what the layout message
@@ -68,7 +96,6 @@ pub(crate) struct ChunkIndexView {
     chunk_dims: Vec<u64>,
     grid: Vec<u64>,
     chunk_bytes: u64,
-    whole_bytes: u64,
     ctx: FormatContext,
     btree: BTreeV1Config,
     file_size: u64,
@@ -119,7 +146,6 @@ impl ChunkIndexView {
             dims: dims.to_vec(),
             max_dims: max_dims.map(<[u64]>::to_vec),
             chunk_bytes: byte_len(&chunk_dims, element_size),
-            whole_bytes: byte_len(dims, element_size),
             chunk_dims,
             grid,
             ctx: meta.ctx,
@@ -146,11 +172,6 @@ impl ChunkIndexView {
     /// Bytes of one whole chunk, unfiltered.
     pub(crate) fn chunk_bytes(&self) -> u64 {
         self.chunk_bytes
-    }
-
-    /// Bytes of the whole dataset at its current extent, unfiltered.
-    pub(crate) fn whole_bytes(&self) -> u64 {
-        self.whole_bytes
     }
 
     /// Whether the chunk at `coords` starts inside the current extent. A
@@ -204,7 +225,7 @@ pub(crate) fn find(
     let record = handle.load_metadata(|| match &view.kind {
         IndexKind::SingleChunk(filter) => Ok(Some(ChunkRecord {
             addr: view.addr,
-            nbytes: filter.map_or(view.whole_bytes, |f| f.nbytes),
+            nbytes: filter.map_or(view.chunk_bytes, |f| f.nbytes),
             mask: filter.map_or(0, |f| f.filter_mask),
         })),
         IndexKind::Implicit => {
@@ -226,7 +247,7 @@ pub(crate) fn find(
         IndexKind::BTreeV2 => walk_btree(blocks, |b| find_btree_v2(handle, view, b, coords)),
         IndexKind::BTreeV1 => walk_btree(blocks, |b| find_btree_v1(handle, view, b, coords)),
     })?;
-    Ok(record.filter(|r| r.addr != UNDEF_ADDR))
+    Ok(record.and_then(ChunkRecord::stored))
 }
 
 /// Index blocks one dataset's lookups have decoded, kept for the next lookup

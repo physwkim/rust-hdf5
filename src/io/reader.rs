@@ -57,7 +57,7 @@ use crate::format::{BlockReader, FormatContext, ObjectFormat, WalkedBlocks, UNDE
 
 use crate::format::selection::check_hyperslab;
 use crate::io::box_tree::{BoxEntry, BoxTree};
-use crate::io::chunk_lookup::{self, BlockCache, ChunkIndexView, ChunkRecord, IndexKind};
+use crate::io::chunk_lookup::{self, BlockCache, ChunkIndexView, IndexKind};
 use crate::io::file_handle::{FileHandle, ReadDst};
 use crate::io::hyperslab::{
     compute_strides, for_each_contiguous_run, for_each_dual_run, for_each_stretch_box,
@@ -3082,72 +3082,13 @@ struct ChunkReadJob {
     addr: u64,
     /// Number of bytes to read.
     len: usize,
-    /// `true` → [`FileHandle::read_at_most`], for a length that is only an
-    /// estimate; `false` → [`FileHandle::read_at`] (exact).
-    at_most: bool,
     /// Per-chunk filter mask (ignored when the pipeline is `None`).
     mask: u32,
 }
 
-/// How a read fetches the chunk `rec` names, `None` for one the index
-/// records as stored nowhere a read can take it from. `filtered` is whether
-/// the read runs a filter pipeline over it.
-///
-/// Each index type records sizes its own way: a filtered fixed-array entry
-/// may record no size, and a v1 B-tree records the stored size even
-/// unfiltered — which must then be a whole chunk, or the index is corrupt.
-/// Where the place a chunk is read from runs past the file is the read's to
-/// answer, as `H5FD_read` answers it, never a reason to read the chunk as
-/// fill.
-fn chunk_read_job(
-    view: &ChunkIndexView,
-    rec: ChunkRecord,
-    filtered: bool,
-) -> IoResult<Option<ChunkReadJob>> {
-    let job = |len: u64, at_most: bool, mask: u32| ChunkReadJob {
-        addr: rec.addr,
-        len: len as usize,
-        at_most,
-        mask,
-    };
-    Ok(match view.kind() {
-        // A filtered single chunk records its exact stored size and mask in
-        // the layout message; without them (older layouts) read generously
-        // and let the decoder find the end.
-        IndexKind::SingleChunk(_) if !filtered => Some(job(view.whole_bytes(), false, 0)),
-        IndexKind::SingleChunk(Some(_)) => Some(job(rec.nbytes, false, rec.mask)),
-        IndexKind::SingleChunk(None) => Some(job(view.whole_bytes().saturating_mul(2), true, 0)),
-        IndexKind::Implicit => Some(job(view.chunk_bytes(), false, 0)),
-        IndexKind::FixedArray if filtered => Some(match rec.nbytes {
-            0 => job(view.chunk_bytes().saturating_mul(2), true, rec.mask),
-            n => job(n, false, rec.mask),
-        }),
-        IndexKind::FixedArray => Some(job(view.chunk_bytes(), false, rec.mask)),
-        IndexKind::ExtensibleArray if filtered => {
-            (rec.nbytes != 0).then(|| job(rec.nbytes, false, rec.mask))
-        }
-        IndexKind::ExtensibleArray => Some(job(view.chunk_bytes(), false, 0)),
-        IndexKind::BTreeV2 => (rec.nbytes != 0).then(|| job(rec.nbytes, false, rec.mask)),
-        IndexKind::BTreeV1 => {
-            if !filtered && rec.nbytes != 0 && rec.nbytes != view.chunk_bytes() {
-                return Err(crate::io::IoError::InvalidState(format!(
-                    "chunk B-tree v1: unfiltered chunk size {} != expected {}",
-                    rec.nbytes,
-                    view.chunk_bytes()
-                )));
-            }
-            (rec.nbytes != 0).then(|| job(rec.nbytes, false, rec.mask))
-        }
-    })
-}
-
 /// Read one chunk's raw bytes according to its job.
 fn read_job_bytes(handle: &FileHandle, j: &ChunkReadJob) -> IoResult<Vec<u8>> {
-    if j.at_most {
-        Ok(handle.read_at_most(j.addr, j.len)?)
-    } else {
-        Ok(handle.read_at(j.addr, j.len)?)
-    }
+    Ok(handle.read_at(j.addr, j.len)?)
 }
 
 /// Memory traffic one positioned read is worth: a `pread` costs about what
@@ -7164,10 +7105,12 @@ impl Hdf5Reader {
                 let mut at: Vec<u64> = ranges.iter().map(|r| r.start).collect();
                 'chunks: loop {
                     if let Some(rec) = chunk_lookup::find(&self.handle, &view, blocks, &at)? {
-                        if let Some(job) = chunk_read_job(&view, rec, req.pipeline.is_some())? {
-                            jobs.push(Some(job));
-                            coords.extend_from_slice(&at);
-                        }
+                        jobs.push(Some(ChunkReadJob {
+                            addr: rec.addr,
+                            len: rec.read_len(req.pipeline.is_some(), view.chunk_bytes())?,
+                            mask: rec.mask,
+                        }));
+                        coords.extend_from_slice(&at);
                     }
                     for d in (0..at.len()).rev() {
                         at[d] += 1;
@@ -8535,12 +8478,7 @@ mod tests {
         }
 
         fn job(addr: u64, len: usize) -> Option<ChunkReadJob> {
-            Some(ChunkReadJob {
-                addr,
-                len,
-                at_most: true,
-                mask: 0,
-            })
+            Some(ChunkReadJob { addr, len, mask: 0 })
         }
 
         /// The owner path: a plan that tiles the output places every byte, so
@@ -8598,9 +8536,7 @@ mod tests {
         /// A chunk the index places a few bytes short of `u64::MAX` has runs
         /// whose ends do not fit in a `u64`. Two rows of one chunk are the
         /// second run that asks whether it continues the first; the answer
-        /// comes from the read at that address (fill for a read that may
-        /// come up short, an error for one that may not), not from the
-        /// arithmetic.
+        /// comes from the read at that address, not from the arithmetic.
         #[test]
         fn a_chunk_address_near_u64_max_fails_the_read_not_the_arithmetic() {
             let (path, handle) = handle_over("cover_wrap", b"ABEFCDGH");
@@ -8611,18 +8547,10 @@ mod tests {
                 chunk_dims: &chunks,
                 element_size: 1,
             };
-            let run = |at_most: bool, out: &mut [u8]| {
+            let run = |out: &mut [u8]| {
                 place_chunk_jobs(
                     &handle,
-                    vec![
-                        job(0, 4),
-                        Some(ChunkReadJob {
-                            addr: u64::MAX - 1,
-                            len: 4,
-                            at_most,
-                            mask: 0,
-                        }),
-                    ],
+                    vec![job(0, 4), job(u64::MAX - 1, 4)],
                     &[0, 0, 0, 1],
                     ChunkReadRequest {
                         pipeline: None,
@@ -8636,10 +8564,7 @@ mod tests {
                 )
             };
             let mut out = vec![0xAAu8; 8];
-            run(true, &mut out).unwrap();
-            assert_eq!(out, b"AB~~EF~~");
-            let mut out = vec![0xAAu8; 8];
-            run(false, &mut out).expect_err("an exact read at u64::MAX - 1 cannot succeed");
+            run(&mut out).expect_err("a read at u64::MAX - 1 cannot succeed");
             let _ = std::fs::remove_file(path);
         }
     }
