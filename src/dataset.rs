@@ -871,12 +871,34 @@ impl<T: H5Type> DatasetBuilder<T> {
         let wants_filter =
             self.custom_pipeline.is_some() || self.shuffle || self.deflate_level.is_some();
 
+        // A filter pipeline requires chunked storage. When a filter is
+        // requested without explicit chunk dimensions on a dataset that no
+        // other storage class claims, store the whole dataset as a single
+        // chunk. (This is one whole-dataset chunk, not h5py's ~1 MiB
+        // chunk-size heuristic; pass explicit chunk dimensions for large
+        // datasets.)
+        let auto_chunk: Option<Vec<usize>> = match self.shape.as_deref() {
+            Some(shape)
+                if self.chunk_dims.is_none()
+                    && wants_filter
+                    && !shape.is_empty()
+                    && !self.is_null
+                    && !self.is_compact
+                    && self.external.is_none()
+                    && self.virtual_mappings.is_empty() =>
+            {
+                Some(shape.iter().map(|&d| d.max(1)).collect())
+            }
+            _ => None,
+        };
+
         // `H5Pset_chunk_opts` refuses a layout that is not chunked
-        // (H5Pdcpl.c:2635); a filter is what makes this builder chunk a
-        // dataset whose chunk dimensions are not named.
-        if self.dont_filter_partial_chunks && self.chunk_dims.is_none() && !wants_filter {
+        // (H5Pdcpl.c:2635 at eeba6ab8).
+        if self.dont_filter_partial_chunks && self.chunk_dims.is_none() && auto_chunk.is_none() {
             return Err(Hdf5Error::InvalidState(
-                "dont_filter_partial_chunks needs a chunked layout: name chunk dimensions".into(),
+                "dont_filter_partial_chunks needs a chunked layout: name chunk dimensions \
+                 of a dataset with at least one dimension"
+                    .into(),
             ));
         }
 
@@ -1102,19 +1124,6 @@ impl<T: H5Type> DatasetBuilder<T> {
                 parts,
             ));
         }
-
-        // A filter pipeline requires chunked storage. When a filter is
-        // requested without explicit chunk dimensions, store the whole
-        // dataset as a single chunk instead of silently dropping the filter
-        // on the contiguous path. (This is one whole-dataset chunk, not
-        // h5py's ~1 MiB chunk-size heuristic; pass explicit chunk dimensions
-        // for large datasets.)
-        let auto_chunk: Option<Vec<usize>> =
-            if self.chunk_dims.is_none() && wants_filter && !shape.is_empty() {
-                Some(shape.iter().map(|&d| d.max(1)).collect())
-            } else {
-                None
-            };
 
         if let Some(chunk_dims) = self.chunk_dims.as_ref().or(auto_chunk.as_ref()) {
             // Chunked dataset

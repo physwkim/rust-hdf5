@@ -197,9 +197,35 @@ fn libhdf5_reads_what_the_builder_wrote() {
     }
 }
 
+/// libhdf5 takes chunk options only on a chunked creation property list, and
+/// a chunked one cannot create a scalar dataset, filtered or not.
+const NO_SCALAR_CHUNK_OPTS: &str = r#"
+import ctypes, sys, h5py
+lib = ctypes.CDLL(next(line.split()[-1] for line in open("/proc/self/maps")
+                       if "libhdf5" in line and "libhdf5_hl" not in line))
+lib.H5Pset_chunk_opts.argtypes = [ctypes.c_int64, ctypes.c_uint]
+dcpl = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
+dcpl.set_deflate(6)
+assert lib.H5Pset_chunk_opts(dcpl.id, 2) < 0
+dcpl.set_chunk((1,))
+assert lib.H5Pset_chunk_opts(dcpl.id, 2) >= 0
+with h5py.File(sys.argv[1], "w") as f:
+    try:
+        h5py.h5d.create(f.id, b"s", h5py.h5t.STD_I32LE, h5py.h5s.create(h5py.h5s.SCALAR), dcpl=dcpl)
+    except Exception as e:
+        assert "dimensionality of chunks" in str(e), e
+    else:
+        raise SystemExit("a scalar took a chunked layout")
+"#;
+
 #[test]
 fn a_layout_that_is_not_chunked_is_refused() {
     let ours = Scratch::new("refused");
+    for py in [H5PY_1_14, H5PY_2_0] {
+        if present(py) {
+            python(py, &["-c", NO_SCALAR_CHUNK_OPTS, ours.0.to_str().unwrap()]);
+        }
+    }
     let file = H5File::create(&ours.0).unwrap();
     let contiguous = file
         .new_dataset::<i32>()
@@ -212,7 +238,13 @@ fn a_layout_that_is_not_chunked_is_refused() {
         .compact()
         .dont_filter_partial_chunks()
         .create("compact");
-    for refused in [contiguous.err(), compact.err()] {
+    let scalar = file
+        .new_dataset::<i32>()
+        .scalar()
+        .deflate(6)
+        .dont_filter_partial_chunks()
+        .create("scalar");
+    for refused in [contiguous.err(), compact.err(), scalar.err()] {
         let err = refused.expect("a layout that is not chunked took chunk options");
         assert!(err.to_string().contains("chunked layout"), "{err}");
     }
