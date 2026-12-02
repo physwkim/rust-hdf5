@@ -1710,6 +1710,39 @@ impl<'a> Located<'a> {
         self.owner.read_slice_into_at(self.pos, &sel, out)
     }
 
+    /// [`read_raw_into`](Self::read_raw_into) with `out` holding the elements
+    /// as `mem`, as `H5Dread` with that memory type fills it.
+    pub(crate) fn read_raw_into_as(
+        &self,
+        view: &ReadView,
+        mem: &DatatypeMessage,
+        out: &mut [u8],
+    ) -> IoResult<()> {
+        self.owner
+            .read_dataset_raw_into_as_at(self.root, self.pos, view, mem, out)
+    }
+
+    /// [`read_slice_into`](Self::read_slice_into) with `out` holding the
+    /// elements as `mem`, as `H5Dread` with that memory type fills it.
+    pub(crate) fn read_slice_into_as(
+        &self,
+        view: &ReadView,
+        starts: &[u64],
+        counts: &[u64],
+        mem: &DatatypeMessage,
+        out: &mut [u8],
+    ) -> IoResult<()> {
+        let sel = SliceRead {
+            origin: self.root,
+            view,
+            starts,
+            counts,
+            depth: 0,
+            dst: ReadDst::Fresh,
+        };
+        self.owner.read_slice_into_as_at(self.pos, &sel, mem, out)
+    }
+
     pub(crate) fn read_hyperslab_into(
         &self,
         view: &ReadView,
@@ -3604,6 +3637,25 @@ struct SliceRead<'a> {
     counts: &'a [u64],
     depth: usize,
     dst: ReadDst,
+}
+
+/// How a dataset's elements reach a read's memory type: a virtual dataset
+/// converts each of its sources straight to it (`H5D__virtual_read_one_src`,
+/// H5Dvirtual.c:3298 at eeba6ab8); any other is read as its stored image,
+/// converted when its datatype is another.
+#[derive(Clone, Copy)]
+enum ToMemory<'a> {
+    Virtual(&'a DatatypeMessage),
+    Stored(Option<Conversion>),
+}
+
+impl<'a> ToMemory<'a> {
+    fn of(info: &DatasetReadInfo, mem: &'a DatatypeMessage) -> IoResult<Self> {
+        Ok(match info.layout {
+            DataLayoutMessage::Virtual { .. } => Self::Virtual(mem),
+            _ => Self::Stored(Conversion::between(&info.datatype, mem)?),
+        })
+    }
 }
 
 /// The regular (start, stride, count, block) form behind a selection, or
@@ -7271,10 +7323,15 @@ impl Hdf5Reader {
     /// one, the way an empty `dims` would suggest by the same product-of-dims
     /// arithmetic a scalar dataspace uses (`dims` is empty for both).
     pub(crate) fn raw_size_of(info: &DatasetReadInfo, dims: &[u64]) -> u64 {
+        Self::raw_size_as(info, dims, &info.datatype)
+    }
+
+    /// [`raw_size_of`](Self::raw_size_of) with the elements as `mem`.
+    pub(crate) fn raw_size_as(info: &DatasetReadInfo, dims: &[u64], mem: &DatatypeMessage) -> u64 {
         if info.dataspace.is_null() {
             0
         } else {
-            saturating_byte_len(dims, info.datatype.element_size() as u64)
+            saturating_byte_len(dims, mem.element_size() as u64)
         }
     }
 
@@ -7378,6 +7435,37 @@ impl Hdf5Reader {
         self.read_dataset_raw_into_unconverted(origin, pos, view, out, dst)?;
         Self::apply_post_filter_conversion(out, datatype)?;
         Ok(())
+    }
+
+    /// [`read_dataset_raw_into_at`](Self::read_dataset_raw_into_at) with `out`
+    /// holding the elements as `mem`.
+    fn read_dataset_raw_into_as_at(
+        &self,
+        origin: &Self,
+        pos: usize,
+        view: &ReadView,
+        mem: &DatatypeMessage,
+        out: &mut [u8],
+    ) -> IoResult<()> {
+        let info = &self.datasets[pos];
+        let dims = view.dims(info);
+        let total = Self::raw_size_as(info, dims, mem);
+        if out.len() as u64 != total {
+            return Err(crate::io::IoError::InvalidState(format!(
+                "read_dataset_raw_into: buffer is {} bytes but dataset needs {total}",
+                out.len()
+            )));
+        }
+        let sel = SliceRead {
+            origin,
+            view,
+            starts: &vec![0; dims.len()],
+            counts: dims,
+            depth: 0,
+            dst: ReadDst::Fresh,
+        };
+        self.read_source_box_into(pos, &sel, ToMemory::of(info, mem)?, out)?;
+        Self::apply_post_filter_conversion(out, mem)
     }
 
     /// What a write session stamps into the elements of the dataset at
@@ -7489,7 +7577,7 @@ impl Hdf5Reader {
                     depth: 0,
                     dst,
                 };
-                self.read_virtual_into(pos, &sel, out)?;
+                self.read_virtual_into(pos, &sel, &info.datatype, out)?;
             }
         }
         Ok(())
@@ -8010,11 +8098,22 @@ impl Hdf5Reader {
     /// that meets it reads only the part of its source that lands there
     /// (`H5D__virtual_read_one_src`).
     ///
+    /// `out` holds the elements as `mem`: each source converts straight to it,
+    /// and what no mapping places is the fill value converted to it, or zeros
+    /// with none (`H5D__fill`, H5Dvirtual.c:3461-3462, H5Dfill.c:137-151 at
+    /// eeba6ab8).
+    ///
     /// `sel.depth` counts virtual-dataset nesting — a mapping whose source is
     /// itself a virtual dataset, possibly in another file — so a crafted
     /// cyclic mapping chain fails cleanly instead of recursing until the
     /// stack overflows.
-    fn read_virtual_into(&self, pos: usize, sel: &SliceRead, out: &mut [u8]) -> IoResult<()> {
+    fn read_virtual_into(
+        &self,
+        pos: usize,
+        sel: &SliceRead,
+        mem: &DatatypeMessage,
+        out: &mut [u8],
+    ) -> IoResult<()> {
         let &SliceRead {
             origin,
             view,
@@ -8037,11 +8136,23 @@ impl Hdf5Reader {
             return Ok(());
         }
         let dims = view.dims(info);
-        let datatype = &info.datatype;
-        let element_size = datatype.element_size() as u64;
-        let fill = &info.fill;
+        let element_size = mem.element_size() as u64;
+        // Only a read that leaves an element unmapped needs the fill value.
+        let fill_as_mem = || -> IoResult<Option<Vec<u8>>> {
+            let Some(value) = info.fill.element()? else {
+                return Ok(None);
+            };
+            Ok(Some(match Conversion::between(&info.datatype, mem)? {
+                Some(cast) => {
+                    let mut element = vec![0; mem.element_size() as usize];
+                    cast.apply(value, &mut element)?;
+                    element
+                }
+                None => value.to_vec(),
+            }))
+        };
         let Some(list) = &info.virtual_mappings else {
-            fill_tiled_into(out, fill.element()?);
+            fill_tiled_into(out, fill_as_mem()?.as_deref());
             return Ok(());
         };
         let open = &*view.open;
@@ -8118,7 +8229,7 @@ impl Hdf5Reader {
                 }
             };
             let src_info = src.info();
-            let cast = Conversion::between(&src_info.datatype, datatype)?;
+            let to_memory = ToMemory::of(src_info, mem)?;
             let source_sel = plan
                 .source_selection(i, src.view.dims(src_info))
                 .map_err(|e| {
@@ -8145,7 +8256,8 @@ impl Hdf5Reader {
                         depth: depth + 1,
                         dst,
                     };
-                    src.reader.read_source_box_into(src.pos, &sel, cast, buf)
+                    src.reader
+                        .read_source_box_into(src.pos, &sel, to_memory, buf)
                 },
                 &source_sel,
                 &placements,
@@ -8159,33 +8271,41 @@ impl Hdf5Reader {
         covered.sort_unstable();
         let total = counts.iter().product::<u64>();
         let mut at = 0;
+        let mut fill = None;
         for (to, len) in covered.into_iter().chain([(total, 0)]) {
             if to > at {
                 let bytes = crate::format::bytes::to_usize(at * element_size)?
                     ..crate::format::bytes::to_usize(to * element_size)?;
-                fill_tiled_into(&mut out[bytes], fill.element()?);
+                let fill = match &mut fill {
+                    Some(fill) => fill,
+                    unset => unset.insert(fill_as_mem()?),
+                };
+                fill_tiled_into(&mut out[bytes], fill.as_deref());
             }
             at = at.max(to + len);
         }
         Ok(())
     }
 
-    /// Fill `out` with the box `starts`/`counts` of the virtual source at
-    /// `pos`, as the stored image of the virtual dataset's datatype: the
-    /// source's own stored image, converted by `cast` when the source's
-    /// datatype is another (`H5D__virtual_read_one` reads every source
-    /// through `H5T_convert`).
+    /// Fill `out` with the box `starts`/`counts` of the dataset at `pos`, as
+    /// the stored image of the read's memory type, reached as `to_memory`
+    /// says.
     fn read_source_box_into(
         &self,
         pos: usize,
         sel: &SliceRead,
-        cast: Option<Conversion>,
+        to_memory: ToMemory,
         out: &mut [u8],
     ) -> IoResult<()> {
-        let Some(cast) = cast else {
-            return self.read_slice_into_unconverted(pos, sel, out);
-        };
         let info = &self.datasets[pos];
+        let cast = match to_memory {
+            ToMemory::Virtual(mem) => {
+                check_box(sel.view.dims(info), sel.starts, sel.counts)?;
+                return self.read_virtual_into(pos, sel, mem, out);
+            }
+            ToMemory::Stored(None) => return self.read_slice_into_unconverted(pos, sel, out),
+            ToMemory::Stored(Some(cast)) => cast,
+        };
         check_box(sel.view.dims(info), sel.starts, sel.counts)?;
         let stored_len = saturating_byte_len(sel.counts, info.datatype.element_size() as u64);
         let mut stored = alloc_tiled_fill(crate::format::bytes::to_usize(stored_len)?, None)?;
@@ -8606,6 +8726,29 @@ impl Hdf5Reader {
         Ok(())
     }
 
+    /// [`read_slice_into_at`](Self::read_slice_into_at) with `out` holding
+    /// the elements as `mem`.
+    fn read_slice_into_as_at(
+        &self,
+        pos: usize,
+        sel: &SliceRead,
+        mem: &DatatypeMessage,
+        out: &mut [u8],
+    ) -> IoResult<()> {
+        let info = &self.datasets[pos];
+        check_hyperslab(sel.view.dims(info), sel.starts, sel.counts)?;
+        let out_bytes = saturating_byte_len(sel.counts, mem.element_size() as u64);
+        if out.len() as u64 != out_bytes {
+            return Err(crate::io::IoError::InvalidState(format!(
+                "read_slice_into: buffer is {} bytes but selection needs {}",
+                out.len(),
+                out_bytes
+            )));
+        }
+        self.read_source_box_into(pos, sel, ToMemory::of(info, mem)?, out)?;
+        Self::apply_post_filter_conversion(out, mem)
+    }
+
     /// Logical byte size of a hyperslab (`product(counts) * element_size`) with
     /// the datatype needed for the post-filter conversion.
     fn slice_size_and_datatype(
@@ -8744,7 +8887,7 @@ impl Hdf5Reader {
                 )?;
             }
             DataLayoutMessage::Virtual { .. } => {
-                self.read_virtual_into(pos, sel, out)?;
+                self.read_virtual_into(pos, sel, &info.datatype, out)?;
             }
         }
         Ok(())

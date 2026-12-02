@@ -12,6 +12,10 @@ each source element to the memory type with H5T__conv_f_f
                      one element per H5Dread, so that 1.14.6 carries no
                      state from one element to the next (H5Tconv_float.c:70
                      at hdf5_1.14.6)
+    f64_<S>_as_<V>   for V of a layout no Rust float has: what libhdf5 reads
+                     from <S>_as_<V> into a native double, each source
+                     element converted straight to it, one element per
+                     H5Dread
     msbset_as_f64    virtual f64 over src_msbset, normalized values a
                      whole read of which libhdf5 refuses
 
@@ -128,6 +132,9 @@ def build():
             r = h5d.create(f.id, ("ref_%s_as_%s" % (s, v)).encode(), dtype(v),
                            h5s.create_simple((n,)))
             r.write(h5s.ALL, h5s.ALL, ref, mtype=dtype(v))
+            if v in SOFT:
+                wide = elementwise(d, h5t.NATIVE_DOUBLE, 8, n)
+                f.create_dataset("f64_%s_as_%s" % (s, v), data=wide.view("<f8"))
 
 
 def check(path):
@@ -140,6 +147,10 @@ def check(path):
             h5d.open(f.id, ("ref_%s_as_%s" % (s, v)).encode()).read(
                 h5s.ALL, h5s.ALL, want, mtype=dtype(v))
             assert (got == want).all(), (h5py.version.hdf5_version, s, v)
+            if v in SOFT:
+                wide = elementwise(d, h5t.NATIVE_DOUBLE, 8, n)
+                want = f["f64_%s_as_%s" % (s, v)][...].view("<u8")
+                assert (wide == want).all(), (h5py.version.hdf5_version, s, v)
         d = h5d.open(f.id, b"msbset_as_f64")
         try:
             d.read(h5s.ALL, h5s.ALL, np.zeros(len(patterns("msbset"))), mtype=h5t.NATIVE_DOUBLE)

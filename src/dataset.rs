@@ -4336,6 +4336,10 @@ impl H5Dataset {
     /// Big-endian sources are decoded according to the datatype's byte order,
     /// which [`read_raw`](Self::read_raw)'s size-only check would misread.
     ///
+    /// A virtual dataset read as a `T` that holds every value of its datatype
+    /// converts each source straight to `T`, as `H5Dread` does, so a source
+    /// value its datatype cannot hold reads whole.
+    ///
     /// ```no_run
     /// # use rust_hdf5::H5File;
     /// let file = H5File::open("data.h5").unwrap();
@@ -4348,8 +4352,15 @@ impl H5Dataset {
             let info = found.info();
             let kind = numeric::classify(&info.datatype)?;
             let view = found.read_view()?;
-            let bytes =
-                crate::format::bytes::to_usize(Hdf5Reader::raw_size_of(info, view.dims(info)))?;
+            let dims = view.dims(info);
+            if let Some((kind, mem)) = numeric::memory_type::<T>(info, kind) {
+                let bytes =
+                    crate::format::bytes::to_usize(Hdf5Reader::raw_size_as(info, dims, &mem))?;
+                return numeric::read(kind, bytes, |image| {
+                    Ok(found.read_raw_into_as(&view, &mem, image)?)
+                });
+            }
+            let bytes = crate::format::bytes::to_usize(Hdf5Reader::raw_size_of(info, dims))?;
             numeric::read(kind, bytes, |image| {
                 Ok(found.read_raw_into(&view, image, ReadDst::Fresh)?)
             })
@@ -4376,6 +4387,8 @@ impl H5Dataset {
             let view = found.read_view()?;
             // bounds before sizing, as in `read_slice`
             check_hyperslab(view.dims(info), &starts_u64, &counts_u64)?;
+            let mem = numeric::memory_type::<T>(info, kind);
+            let kind = mem.as_ref().map_or(kind, |&(kind, _)| kind);
             let bytes = element_count(&counts_u64, "selection")?
                 .checked_mul(kind.element_size())
                 .ok_or_else(|| {
@@ -4384,15 +4397,19 @@ impl H5Dataset {
                     ))
                 })?;
             numeric::read(kind, bytes, |image| {
-                Ok(
-                    found.read_slice_into(
+                match &mem {
+                    Some((_, mem)) => {
+                        found.read_slice_into_as(&view, &starts_u64, &counts_u64, mem, image)?
+                    }
+                    None => found.read_slice_into(
                         &view,
                         &starts_u64,
                         &counts_u64,
                         image,
                         ReadDst::Fresh,
                     )?,
-                )
+                }
+                Ok(())
             })
         })
     }
@@ -4510,9 +4527,9 @@ pub(crate) mod numeric {
 
     use crate::error::{Hdf5Error, Result};
     use crate::format::float_conv::{self, FloatFields};
-    use crate::format::messages::datatype::{ByteOrder, DatatypeMessage, IeeeFormat};
+    use crate::format::messages::datatype::{BitPad, ByteOrder, DatatypeMessage, IeeeFormat};
     use crate::format::nbit_scaleoffset::{
-        byte_swapped, native_float, native_float_type, IntLayout,
+        byte_swapped, native_float, native_float_type, Conversion, IntLayout,
     };
     use crate::io::reader::{read_image_into_new, read_image_into_new_unchecked};
 
@@ -4772,6 +4789,58 @@ pub(crate) mod numeric {
         fn into_target<T: Sealed>(self, index: usize) -> Result<T> {
             T::from_i64(self, index)
         }
+    }
+
+    /// The memory type a typed read of the virtual dataset `info`, of
+    /// element shape `kind`, reads in as `T`: `T`'s own, so that each source
+    /// converts once, straight to it, as `H5D__virtual_read_one_src` converts
+    /// it (H5Dvirtual.c:3298 at eeba6ab8), where `T` takes every value of
+    /// `kind` unchecked and libhdf5 converts the virtual datatype to it.
+    /// Otherwise (`None`) the read converts the virtual datatype's values,
+    /// checked one by one; a dataset of any other layout converts its one
+    /// stored image so.
+    pub fn memory_type<T: Sealed>(
+        info: &crate::io::reader::DatasetReadInfo,
+        kind: SourceKind,
+    ) -> Option<(SourceKind, DatatypeMessage)> {
+        use crate::format::messages::data_layout::DataLayoutMessage;
+        if !matches!(info.layout, DataLayoutMessage::Virtual { .. }) {
+            return None;
+        }
+        let unchecked = match kind {
+            SourceKind::Int {
+                size, signed: true, ..
+            } => {
+                let max = i64::MAX >> (64 - 8 * size);
+                T::from_i64(-max - 1, 0).is_ok() && T::from_i64(max, 0).is_ok()
+            }
+            SourceKind::Int {
+                size,
+                signed: false,
+                ..
+            } => T::from_u64(u64::MAX >> (64 - 8 * size), 0).is_ok(),
+            SourceKind::F16(_) | SourceKind::F32(_) => T::from_f32(0.0).is_ok(),
+            SourceKind::F64(_) => T::from_f64(0.0).is_ok(),
+            SourceKind::Soft(fields, _) => T::from_float_bits(0, &fields, 0).is_ok(),
+        };
+        let native = T::NATIVE.filter(|_| unchecked)?;
+        let mem = match native {
+            SourceKind::Int { size, signed, .. } => DatatypeMessage::FixedPoint {
+                size: size as u32,
+                byte_order: ByteOrder::LittleEndian,
+                signed,
+                bit_offset: 0,
+                bit_precision: 8 * size as u16,
+                lsb_pad: BitPad::Zero,
+                msb_pad: BitPad::Zero,
+            },
+            SourceKind::F32(_) => DatatypeMessage::f32_type(),
+            SourceKind::F64(_) => DatatypeMessage::f64_type(),
+            SourceKind::F16(_) | SourceKind::Soft(..) => return None,
+        };
+        Conversion::between(&info.datatype, &mem)
+            .is_ok()
+            .then_some((native, mem))
     }
 
     /// Read a `kind` image of `bytes` bytes through `define`, which must

@@ -73,7 +73,8 @@ fn each_source_converts_to_the_virtual_type_as_libhdf5_does() {
                 );
             }
             _ => {
-                let want = bits64(&reference.read_numeric_as::<f64>().unwrap());
+                let want = f.dataset(&format!("f64_{s}_as_{v}")).unwrap();
+                let want = bits64(&want.read_raw::<f64>().unwrap());
                 let got = bits64(&vds.read_numeric_as::<f64>().unwrap());
                 assert_eq!(got, want, "{what}");
             }
