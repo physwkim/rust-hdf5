@@ -2521,6 +2521,13 @@ fn swmr_delete_error(name: &str) -> crate::io::IoError {
     ))
 }
 
+/// The refusal of a create at a path that names no link: `H5L__link_cb`
+/// is handed the object the walk reached, a name that exists
+/// (H5Lint.c:553-554 at eeba6ab8).
+fn no_link_error(path: &str) -> crate::io::IoError {
+    crate::io::IoError::InvalidState(format!("'{path}' names no link to create"))
+}
+
 /// Whether the chunk at grid `coords` lies entirely at or beyond `extent` in
 /// some dimension — no element of it would survive a shrink to that extent.
 fn chunk_outside_extent(coords: &[u64], chunk_dims: &[u64], extent: &[u64]) -> bool {
@@ -7620,7 +7627,9 @@ impl Hdf5Writer {
         // A path that leaves this file is refused here rather than at each
         // creator: this is the one gate every creation passes, so a creator
         // added later cannot forget the check.
-        let name = self.resolve_parent(name)?;
+        let name = self
+            .resolve_parent(name)?
+            .ok_or_else(|| no_link_error(name))?;
         self.ensure_name_free(&name)?;
         let (parent, _leaf) = self.split_parent(&name)?;
         datatype.check_writable(&self.ctx, self.encoding_libver())?;
@@ -9520,7 +9529,9 @@ impl Hdf5Writer {
         // the dataset, which is not in this file;
         // [`delete_link`](Self::delete_link) removes the link itself.
         self.resolve_path(name)?;
-        let name = self.resolve_parent(name)?;
+        let name = self
+            .resolve_parent(name)?
+            .ok_or_else(|| crate::io::IoError::NotFound(name.to_string()))?;
         match self.held_at(&name) {
             // A user hard link's path unlinks just that link.
             Some(held @ (Held::Dataset(_) | Held::HardLink(_, HardLinkTarget::Dataset(_)))) => {
@@ -9549,7 +9560,9 @@ impl Hdf5Writer {
             return Err(swmr_delete_error(name));
         }
         let _create = self.create_lock.lock();
-        let name = self.resolve_parent(name)?;
+        let name = self
+            .resolve_parent(name)?
+            .ok_or_else(|| crate::io::IoError::NotFound(name.to_string()))?;
         match self.held_at(&name) {
             Some(held) => self.unlink(&name, held),
             None => Err(self.absent(&name, || name.clone())),
@@ -9743,7 +9756,9 @@ impl Hdf5Writer {
         // promotions must see a still link list and child lists.
         let _create = self.create_lock.lock();
         self.resolve_path(name)?;
-        let name = self.resolve_parent(name)?;
+        let name = self
+            .resolve_parent(name)?
+            .ok_or_else(|| crate::io::IoError::NotFound(name.to_string()))?;
         match self.held_at(&name) {
             // Same `H5Ldelete` rule as `delete_dataset`: a path naming a
             // user hard link to a group unlinks just that link.
@@ -10697,7 +10712,10 @@ impl Hdf5Writer {
         let _create = self.create_lock.lock();
         // `name` may itself carry path components; resolving the whole thing
         // is what keeps a '/' out of the link this group will be reached by.
-        let path = self.resolve_parent(&format!("{}/{name}", parent_path.trim_end_matches('/')))?;
+        let path = format!("{}/{name}", parent_path.trim_end_matches('/'));
+        let path = self
+            .resolve_parent(&path)?
+            .ok_or_else(|| no_link_error(&path))?;
         let (parent_idx, _leaf) = self.split_parent(&path)?;
         self.ensure_name_free(&path)?;
         let full_name = format!("/{path}");
@@ -10769,7 +10787,8 @@ impl Hdf5Writer {
     ///
     /// * `parent_group_path` — full path of the group that will hold the
     ///   link (`"/"` for the root group).
-    /// * `link_name` — leaf name of the new link within that group.
+    /// * `link_name` — the new link's name, walked from that group as any
+    ///   path is.
     /// * `target_path` — full path of an existing dataset or group, with or
     ///   without a leading `/`.
     pub fn create_hard_link(
@@ -10778,19 +10797,13 @@ impl Hdf5Writer {
         link_name: &str,
         target_path: &str,
     ) -> IoResult<()> {
-        if link_name.is_empty() || link_name.contains('/') {
-            return Err(crate::io::IoError::InvalidState(format!(
-                "hard link name '{link_name}' must be a non-empty leaf name"
-            )));
-        }
-
         // Hold the create gate across the collision check and the hard-link
         // push so the two are atomic (see `create_lock`).
         let _create = self.create_lock.lock();
         // Neither end may sit across an external link: the target would be
         // an object in the other file, and the link itself would be a name in
         // a group this writer does not own.
-        let parent = self.link_parent(parent_group_path)?;
+        let (parent, link_name) = self.new_link_slot(parent_group_path, link_name)?;
 
         // A trailing '/' on the target is tolerated.
         let target_rel = self.resolve_path(target_path.trim_end_matches('/'))?;
@@ -10806,7 +10819,7 @@ impl Hdf5Writer {
         })?;
 
         // Reject a name already taken in the parent group.
-        self.ensure_name_free(&self.link_full_path(parent, link_name))?;
+        self.ensure_name_free(&self.link_full_path(parent, &link_name))?;
 
         let seq = self.take_creation_seq();
         let slot = self.hard_links.lock().push(HardLink {
@@ -10817,7 +10830,7 @@ impl Hdf5Writer {
         });
         self.register_name(
             parent,
-            &self.link_full_path(parent, link_name),
+            &self.link_full_path(parent, &link_name),
             NameHit::HardLink(slot),
             seq,
         );
@@ -10825,8 +10838,30 @@ impl Hdf5Writer {
         Ok(())
     }
 
-    /// The live group a new link in `parent_group_path` goes into (`None` is
-    /// the root), the path followed through every link on it.
+    /// The live group a new link `link_name`, walked from
+    /// `parent_group_path` as any path is, goes into (`None` is the root),
+    /// and its name there. A name that walks to a group itself (`.`) names
+    /// no link.
+    fn new_link_slot(
+        &self,
+        parent_group_path: &str,
+        link_name: &str,
+    ) -> IoResult<(Option<usize>, String)> {
+        if link_name.is_empty() {
+            return Err(crate::io::IoError::InvalidState(
+                "link name is empty".into(),
+            ));
+        }
+        let path = crate::path::join(parent_group_path, link_name);
+        let Some((dir, leaf)) = crate::path::link(&path) else {
+            self.resolve_path(&path)?;
+            return Err(no_link_error(&path));
+        };
+        Ok((self.link_parent(&dir)?, leaf.to_string()))
+    }
+
+    /// The live group at `parent_group_path` (`None` is the root), the path
+    /// followed through every link on it.
     fn link_parent(&self, parent_group_path: &str) -> IoResult<Option<usize>> {
         let path = self.resolve_path(parent_group_path)?;
         if path.is_empty() {
@@ -10906,7 +10941,8 @@ impl Hdf5Writer {
     ///
     /// * `parent_group_path` — full path of the group that will hold the
     ///   link (`"/"` for the root group).
-    /// * `link_name` — leaf name of the new link within that group.
+    /// * `link_name` — the new link's name, walked from that group as any
+    ///   path is.
     /// * `target` — the path this link names, and for an external link the
     ///   file holding it. Neither is resolved or required to exist: HDF5
     ///   answers a symbolic link at traversal time, so a dangling one is a
@@ -10917,11 +10953,6 @@ impl Hdf5Writer {
         link_name: &str,
         target: LinkTarget,
     ) -> IoResult<()> {
-        if link_name.is_empty() || link_name.contains('/') {
-            return Err(crate::io::IoError::InvalidState(format!(
-                "link name '{link_name}' must be a non-empty leaf name"
-            )));
-        }
         // `H5Lcreate_soft` refuses an empty value (H5L.c:307 at eeba6ab8),
         // which no link message can carry.
         if matches!(&target, LinkTarget::Soft { target } if target.is_empty()) {
@@ -10950,9 +10981,9 @@ impl Hdf5Writer {
         // file; its *value* may name anything, including a path this writer
         // cannot follow, because nothing follows it here.
         let _create = self.create_lock.lock();
-        let parent = self.link_parent(parent_group_path)?;
+        let (parent, link_name) = self.new_link_slot(parent_group_path, link_name)?;
 
-        self.ensure_name_free(&self.link_full_path(parent, link_name))?;
+        self.ensure_name_free(&self.link_full_path(parent, &link_name))?;
         let seq = self.take_creation_seq();
         let slot = self.symbolic_links.lock().push(SymbolicLink {
             parent,
@@ -10962,7 +10993,7 @@ impl Hdf5Writer {
         });
         self.register_name(
             parent,
-            &self.link_full_path(parent, link_name),
+            &self.link_full_path(parent, &link_name),
             NameHit::SymbolicLink(slot),
             seq,
         );
@@ -11214,7 +11245,7 @@ impl Hdf5Writer {
                 passed(&path[..end]);
             }
         };
-        let mut path = path.trim_start_matches('/').to_string();
+        let mut path = crate::path::canonical(path);
         let mut from = 0;
         for _ in 0..64 {
             let Some((end, class)) = self.longest_link(&path) else {
@@ -11388,20 +11419,22 @@ impl Hdf5Writer {
         }))
     }
 
-    /// `path` with its group components resolved and its last component kept
-    /// as written, no leading `/`: the last component is the link a create
-    /// or a delete acts on, and `H5Ldelete` never follows it (`H5L__create_real`
-    /// does, but any link it finds there refuses the create, so a name taken
-    /// by a link answers the same).
-    fn resolve_parent(&self, path: &str) -> IoResult<String> {
-        let path = path.trim_start_matches('/');
-        match path.rsplit_once('/') {
-            None => Ok(path.to_string()),
-            Some((dir, leaf)) => match self.resolve_path(dir)?.as_str() {
-                "" => Ok(leaf.to_string()),
-                dir => Ok(format!("{dir}/{leaf}")),
-            },
-        }
+    /// The link `path` names ([`crate::path::link`]) with its group
+    /// resolved and itself kept as written, no leading `/`: the last
+    /// component is the link a create or a delete acts on, and `H5Ldelete`
+    /// never follows it (`H5L__create_real` does, but any link it finds there
+    /// refuses the create, so a name taken by a link answers the same).
+    /// `None` when the path names no link, which every link operation
+    /// refuses.
+    fn resolve_parent(&self, path: &str) -> IoResult<Option<String>> {
+        let Some((dir, leaf)) = crate::path::link(path) else {
+            self.resolve_path(path)?;
+            return Ok(None);
+        };
+        Ok(Some(match self.resolve_path(&dir)?.as_str() {
+            "" => leaf.to_string(),
+            dir => format!("{dir}/{leaf}"),
+        }))
     }
 
     /// Total number of hard links resolving to an object: its own tree link
@@ -12653,8 +12686,10 @@ impl Hdf5Writer {
 
     /// [`record_listing`](Self::record_listing) for the one link at `path`.
     pub(crate) fn record_member(&self, path: &str) {
-        let path = path.trim_matches('/');
-        let (parent, leaf) = path.rsplit_once('/').unwrap_or(("", path));
+        let Ok(Some(path)) = self.resolve_parent(path) else {
+            return;
+        };
+        let (parent, leaf) = path.rsplit_once('/').unwrap_or(("", &path));
         let scope = if parent.is_empty() {
             Some(LinkScope::Root)
         } else {
@@ -12664,6 +12699,29 @@ impl Hdf5Writer {
             if let (true, Some(address)) = (m.link.name == leaf.as_bytes(), m.link.hard()) {
                 self.record_loaded_header(address);
             }
+        }
+    }
+
+    /// The class of the link `path` names, as `H5Lget_info2` answers it: the
+    /// path to its group is walked and the link itself is not followed, and
+    /// a link whose info does not build fails as it does there.
+    pub(crate) fn link_class(&self, path: &str) -> IoResult<crate::io::reader::LinkClass> {
+        let link = self
+            .resolve_parent(path)?
+            .ok_or_else(|| crate::io::IoError::NotFound(path.to_string()))?;
+        if let Some(why) = self.link_info_errors().get(&link) {
+            return Err(crate::io::reader::link_info_error(&link, why));
+        }
+        let symbolic = self
+            .path_link_classes()
+            .into_iter()
+            .find(|(p, _)| *p == link);
+        match (symbolic, self.held_at(&link)) {
+            (Some((_, class)), _) => Ok(class),
+            (None, Some(Held::SymbolicLink(_) | Held::PreservedLink(_)) | None) => {
+                Err(self.absent(&link, || path.to_string()))
+            }
+            (None, Some(_)) => Ok(crate::io::reader::LinkClass::Hard),
         }
     }
 
@@ -13056,22 +13114,6 @@ impl Hdf5Writer {
             .collect();
         out.extend(self.preserved_link_paths());
         out
-    }
-
-    /// The class of the link at `path` among [`Self::path_link_classes`], or
-    /// the error `H5Lget_info` fails with when its info does not build.
-    pub(crate) fn path_link_class(
-        &self,
-        path: &str,
-    ) -> IoResult<Option<crate::io::reader::LinkClass>> {
-        if let Some(why) = self.link_info_errors().get(path) {
-            return Err(crate::io::reader::link_info_error(path, why));
-        }
-        Ok(self
-            .path_link_classes()
-            .into_iter()
-            .find(|(p, _)| p == path)
-            .map(|(_, class)| class))
     }
 
     /// The links this writer carries whose info does not build, by full

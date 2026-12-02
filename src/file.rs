@@ -231,7 +231,7 @@ impl Landing {
 
 fn child_name(parent: &str, rel: &str) -> String {
     let mut name = if rel.starts_with('/') { "/" } else { parent }.to_string();
-    for component in rel.split('/').filter(|c| !c.is_empty()) {
+    for component in crate::path::components(rel) {
         if !name.ends_with('/') {
             name.push('/');
         }
@@ -292,7 +292,7 @@ fn crossing(at: &SharedInner, path: &str) -> Result<Option<Landing>> {
         let next = open_in_session(cell, &resolved, open)?;
         landed = Some(Landing {
             cell: next,
-            path: edge.path.clone(),
+            path: crate::path::canonical(&edge.path),
             edge: Some(edge),
         });
     }
@@ -333,9 +333,10 @@ pub(crate) fn route(at: &SharedInner, path: &str) -> Result<(SharedInner, String
 
 /// [`route`], keeping the link the path crossed last.
 pub(crate) fn land(at: &SharedInner, path: &str) -> Result<Landing> {
-    Ok(crossing(at, path)?.unwrap_or_else(|| Landing {
+    let path = crate::path::canonical(path);
+    Ok(crossing(at, &path)?.unwrap_or_else(|| Landing {
         cell: clone_inner(at),
-        path: path.to_string(),
+        path,
         edge: None,
     }))
 }
@@ -348,27 +349,24 @@ pub(crate) fn route_parent(at: &SharedInner, path: &str) -> Result<(SharedInner,
 }
 
 /// [`route_parent`], keeping the link the path crossed last.
+///
+/// A path that names no link ([`crate::path::link`]) stays here as written,
+/// for the operation to refuse.
 pub(crate) fn land_parent(at: &SharedInner, path: &str) -> Result<Landing> {
-    let here = || Landing {
+    let here = |path: String| Landing {
         cell: clone_inner(at),
-        path: path.to_string(),
+        path,
         edge: None,
     };
-    let Some((dir, leaf)) = path.rsplit_once('/') else {
-        return Ok(here());
+    let Some((dir, leaf)) = crate::path::link(path) else {
+        return Ok(here(path.to_string()));
     };
-    Ok(match crossing(at, dir)? {
-        Some(Landing {
-            cell,
-            path: dir,
-            edge,
-        }) => Landing {
-            cell,
-            path: format!("{}/{leaf}", dir.trim_end_matches('/')),
-            edge,
-        },
-        None => here(),
-    })
+    let landing = crossing(at, &dir)?.unwrap_or_else(|| here(dir));
+    let path = match landing.path.as_str() {
+        "" => leaf.to_string(),
+        dir => format!("{dir}/{leaf}"),
+    };
+    Ok(Landing { path, ..landing })
 }
 
 /// `H5Ldelete` of `name` from the group at `base` in `at`, which every link

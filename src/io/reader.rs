@@ -5891,23 +5891,30 @@ impl Hdf5Reader {
         }
     }
 
-    /// The class of the link at `path` (no leading `/`), or `None` when no
-    /// link of that name exists. The path is traversed first, so a link
-    /// reached through a group hard link, a soft link or an external link
-    /// resolves — an external link's own record is found before the
-    /// traversal crosses it, since a name matches its own link exactly.
+    /// The class of the link `path` names ([`crate::path::link`]), or `None`
+    /// when there is no such link, as `H5Lget_info2` answers: the path to its
+    /// group is traversed, through group hard links, soft links and external
+    /// links, and the link itself is not followed.
     pub fn link_class(&self, path: &str) -> IoResult<Option<&LinkClass>> {
-        let path = path.trim_start_matches('/');
-        if self.links.contains_key(path) {
-            return self.link_info(path);
-        }
-        if self.external_edge(path)?.is_some() {
-            let Ok((owner, local, _)) = self.external_owner(path, MAX_EXTERNAL_HOPS) else {
+        let Some((dir, leaf)) = crate::path::link(path) else {
+            return Ok(None);
+        };
+        let (owner, dir) = if self.external_edge(&dir)?.is_some() {
+            let Ok((owner, local, _)) = self.external_owner(&dir, MAX_EXTERNAL_HOPS) else {
                 return Ok(None);
             };
-            return owner.link_info(&owner.canonical_path(&local));
+            (owner, owner.canonical_path(&local))
+        } else {
+            (self, self.canonical_path(&dir))
+        };
+        let path = join_path(&dir, leaf);
+        if let Some(class) = owner.link_info(&path)? {
+            return Ok(Some(class));
         }
-        self.link_info(&self.canonical_path(path))
+        match owner.unread_on(&path) {
+            Some(e) => Err(e),
+            None => Ok(None),
+        }
     }
 
     /// The class of the link this file holds at the walked `path`, or the
@@ -5930,7 +5937,7 @@ impl Hdf5Reader {
         // libhdf5 bounds soft-link traversal at `H5L_NLINKS_DEF`; this covers
         // that and the hard-link alias rewrites interleaved with it.
         const MAX_TRAVERSALS: usize = 64;
-        let mut name = name.trim_start_matches('/').to_string();
+        let mut name = crate::path::canonical(name);
         let mut via = None;
         for _ in 0..MAX_TRAVERSALS {
             let Some((prefix, rewrite)) = self.longest_rewrite(&name) else {
@@ -6165,9 +6172,7 @@ impl Hdf5Reader {
     pub fn canonical_path(&self, name: &str) -> String {
         match self.traverse(name) {
             Traversal::Path { path, .. } => path,
-            Traversal::External { .. } | Traversal::Refused(_) => {
-                name.trim_start_matches('/').to_string()
-            }
+            Traversal::External { .. } | Traversal::Refused(_) => crate::path::canonical(name),
         }
     }
 
@@ -6535,7 +6540,7 @@ impl Hdf5Reader {
             name = edge.path.clone();
             last = Some(edge);
         }
-        Ok((at, name.trim_start_matches('/').to_string(), last))
+        Ok((at, crate::path::canonical(&name), last))
     }
 
     /// The reader whose catalog holds the dataset `name` reaches through

@@ -801,10 +801,7 @@ impl<T: H5Type> DatasetBuilder<T> {
     }
 
     fn full_name(&self, name: &str) -> String {
-        match self.group_path.as_deref() {
-            Some(gp) if gp != "/" => format!("{}/{}", gp.trim_start_matches('/'), name),
-            _ => name.to_string(),
-        }
+        crate::path::join(self.group_path.as_deref().unwrap_or(""), name)
     }
 
     /// The committed datatype this dataset is built on — the file holding

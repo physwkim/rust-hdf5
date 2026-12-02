@@ -460,7 +460,8 @@ impl SwmrFileWriter {
     ///
     /// * `parent_group_path` — full path of the group that will hold the
     ///   link (`"/"` for the root group).
-    /// * `link_name` — leaf name of the new link within that group.
+    /// * `link_name` — the new link's name, walked from that group as any
+    ///   path is.
     /// * `target_path` — full path of an existing dataset or group.
     ///
     /// # Visibility relative to SWMR mode
@@ -1209,33 +1210,35 @@ impl SwmrFileReader {
     }
 
     /// Names of the attributes on a group, or on the root group when
-    /// `group_path` is `"/"`. A leading `/` is tolerated.
+    /// `group_path` walks to it (`"/"`, `"."`). A leading `/` is tolerated.
     pub fn group_attr_names(&mut self, group_path: &str) -> Result<Vec<String>> {
-        Ok(if group_path == "/" {
+        let group_path = crate::path::canonical(group_path);
+        Ok(if group_path.is_empty() {
             self.reader.root_attr_names()?
         } else {
-            self.reader
-                .group_attr_names(group_path.trim_start_matches('/'))?
+            self.reader.group_attr_names(&group_path)?
         })
     }
 
     /// Read a group's attribute as a string (the NeXus `NX_class` etc.), or
-    /// a root attribute when `group_path` is `"/"`. A leading `/` is tolerated.
+    /// a root attribute when `group_path` walks to the root group (`"/"`,
+    /// `"."`). A leading `/` is tolerated.
     pub fn group_attr_string(&mut self, group_path: &str, attr: &str) -> Result<String> {
-        let a = if group_path == "/" {
+        let group_path = crate::path::canonical(group_path);
+        let a = if group_path.is_empty() {
             self.reader.root_attr(attr)
         } else {
-            self.reader
-                .group_attr(group_path.trim_start_matches('/'), attr)
+            self.reader.group_attr(&group_path, attr)
         }?;
         Ok(a.string_value()?)
     }
 }
 
-/// The writer-side attribute list a group path names: `"/"` is the
-/// file-level (root) list, anything else the group's own.
+/// The writer-side attribute list a group path names: a path that walks to
+/// the root group (`"/"`, `"."`) the file-level list, anything else the
+/// group's own.
 fn group_attr_target(group_path: &str) -> crate::io::writer::AttrTarget<'_> {
-    if group_path == "/" {
+    if crate::path::components(group_path).next().is_none() {
         crate::io::writer::AttrTarget::Root
     } else {
         crate::io::writer::AttrTarget::Group(group_path)
