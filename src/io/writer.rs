@@ -2208,15 +2208,12 @@ fn now_seconds() -> u32 {
 /// Of a type the rewrite rebuilds (every object's attribute storage and link
 /// count, a version-1 header's modification time, and the types in
 /// `rebuilt`) only the rewrite's own copy is written: libhdf5 reads one copy
-/// of each, and a stale one carried beside it could be the one read. A carried message
-/// still holding a shared reference (a later copy, which the read does not
-/// resolve) refuses the rewrite: its target is not counted, and a heap one
-/// dangles once the shared-message table is rebuilt.
+/// of each, and a stale one carried beside it could be the one read.
 fn carried_messages(
     header: &ObjectHeader,
     format: ObjectFormat,
     rebuilt: &[u16],
-) -> Result<Vec<ObjectHeaderMessage>, String> {
+) -> Vec<ObjectHeaderMessage> {
     use crate::format::messages::{
         MSG_ATTRIBUTE, MSG_ATTR_INFO, MSG_MOD_TIME, MSG_MOD_TIME_OLD, MSG_NULL,
         MSG_OBJ_HEADER_CONTINUATION, MSG_OBJ_REF_COUNT,
@@ -2236,15 +2233,30 @@ fn carried_messages(
         {
             continue;
         }
-        if m.stored_shared() {
-            return Err(format!(
-                "its message of type {t:#04x} past the first is a shared-message reference, \
-                 which a rewrite cannot carry"
-            ));
-        }
         carried.push(m.clone());
     }
-    Ok(carried)
+    carried
+}
+
+/// [`carried_messages`] of an object the reopen models, refused when one
+/// still holds a shared reference (a later copy, which the read does not
+/// resolve): close counts the committed types a modelled object shares from
+/// its datatype and attributes alone, and a heap one dangles once the
+/// shared-message table is rebuilt.
+fn modelled_carried_messages(
+    header: &ObjectHeader,
+    format: ObjectFormat,
+    rebuilt: &[u16],
+) -> Result<Vec<ObjectHeaderMessage>, String> {
+    let carried = carried_messages(header, format, rebuilt);
+    match carried.iter().find(|m| m.stored_shared()) {
+        Some(m) => Err(format!(
+            "its message of type {:#04x} past the first is a shared-message reference, \
+             which a rewrite cannot carry",
+            m.msg_type
+        )),
+        None => Ok(carried),
+    }
 }
 
 /// What an object kept by its bytes brings to [`Hdf5Writer::adopt_kept`].
@@ -2270,7 +2282,10 @@ fn kept_header_parts(
     use crate::io::object_header_io::{read_object_header_with_blocks, read_stored_header};
     let unread = |e: crate::io::IoError| format!("its object header does not read: {e}");
     let stored = read_stored_header(handle, meta, addr).map_err(unread)?;
-    let carried = carried_messages(&stored.header, stored.format, &[])?;
+    // Its shared references go back as they were read: the reopen counted
+    // the committed types they name among what it does not model, and keeps
+    // no header holding a heap one (`blocks_shared_message_rebuild`).
+    let carried = carried_messages(&stored.header, stored.format, &[]);
     let times = stored
         .header
         .header_times(stored.format)
@@ -3873,7 +3888,7 @@ impl<'a> ReopenWalk<'a> {
                     Ok(found) => found,
                     Err(why) => return Ok(ObjectPlan::preserve(PreservedKind::UnlistedGroup, why)),
                 };
-                let carried = match carried_messages(
+                let carried = match modelled_carried_messages(
                     &header,
                     format,
                     &[MSG_LINK, MSG_LINK_INFO, MSG_GROUP_INFO, MSG_SYMBOL_TABLE],
@@ -3937,7 +3952,7 @@ impl<'a> ReopenWalk<'a> {
                         format!("its layout doesn't fit its dataspace and datatype: {e}"),
                     ));
                 }
-                let carried = match carried_messages(
+                let carried = match modelled_carried_messages(
                     &header,
                     format,
                     &[

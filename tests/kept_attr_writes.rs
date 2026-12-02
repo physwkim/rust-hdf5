@@ -4,8 +4,8 @@
 //! continuation when it has none, by moving a set at `max_compact` to dense
 //! storage, and into dense storage already there. Every listing here is the
 //! one both libraries give after making the same writes themselves.
-//! Fixtures from `fixtures/gen_kept_attr_writes.py` and
-//! `fixtures/gen_kept_dataset_reads.py`.
+//! Fixtures from `fixtures/gen_kept_attr_writes.py`,
+//! `fixtures/gen_kept_dataset_reads.py` and `fixtures/gen_kept_shared_attr.py`.
 
 use std::path::{Path, PathBuf};
 
@@ -47,13 +47,18 @@ fn work_copy(fixture: &str) -> PathBuf {
 
 /// Each libhdf5's listing of `objects` in `path` is `want`.
 fn libhdf5_lists(path: &Path, objects: &[&str], want: &[String]) {
+    libhdf5_prints(LISTING, path, objects, want);
+}
+
+/// What `script` prints for `path` and `objects` in each libhdf5 is `want`.
+fn libhdf5_prints(script: &str, path: &Path, objects: &[&str], want: &[String]) {
     for py in PYTHONS {
         if !Path::new(py).exists() {
             eprintln!("skipping {py}: not present");
             continue;
         }
         let out = std::process::Command::new("timeout")
-            .args(["15", py, "-I", "-c", LISTING])
+            .args(["15", py, "-I", "-c", script])
             .arg(path)
             .args(objects)
             .output()
@@ -347,4 +352,65 @@ fn an_attribute_reaches_a_kept_version_1_header() {
             [2; 40]
         )],
     );
+}
+
+const COMMITTED: &str = r#"
+import sys, h5py, numpy as np
+f = h5py.File(sys.argv[1], "r")
+for n in sys.argv[2:]:
+    o = f[n]
+    try:
+        data = o[()].tolist()
+    except Exception:
+        data = "unreadable"
+    attrs = sorted((a, np.asarray(o.attrs[a]).tolist()) for a in o.attrs)
+    print(n, data, attrs, o.id.get_type().committed())
+print("t", h5py.h5o.get_info(f["t"].id).rc)
+"#;
+
+/// A kept header whose datatype message points at a committed type carries
+/// the pointer as it was read: the type stays committed and its count is
+/// what the file held, as libhdf5 leaves both.
+#[test]
+fn an_attribute_reaches_a_kept_object_whose_type_is_committed() {
+    for (fixture, objects, rc) in [
+        ("tests/fixtures/kept_shared_attr.h5", &["ea", "k/d"][..], 3),
+        ("tests/fixtures/kept_shared_attr_v1.h5", &["k/d"], 2),
+    ] {
+        let work = work_copy(fixture);
+        let f = H5File::open_rw(&work).unwrap();
+        for n in objects {
+            f.dataset(n)
+                .unwrap()
+                .new_attr::<i32>()
+                .shape(())
+                .create("new")
+                .unwrap()
+                .write_numeric(&7i32)
+                .unwrap();
+        }
+        f.close().unwrap();
+
+        let f = H5File::open(&work).unwrap();
+        for n in objects {
+            assert_eq!(
+                crate_attrs(&f, n),
+                [("new".to_string(), 7)],
+                "{fixture} {n}"
+            );
+        }
+        assert_eq!(
+            f.dataset("k/d").unwrap().read_raw::<i32>().unwrap(),
+            [0, 1, 2]
+        );
+        let mut want: Vec<String> = objects
+            .iter()
+            .map(|&n| match n {
+                "ea" => "ea unreadable [('new', 7)] True".to_string(),
+                _ => "k/d [0, 1, 2] [('new', 7)] True".to_string(),
+            })
+            .collect();
+        want.push(format!("t {rc}"));
+        libhdf5_prints(COMMITTED, &work, objects, &want);
+    }
 }
