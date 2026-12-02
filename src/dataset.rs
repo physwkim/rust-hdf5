@@ -258,7 +258,8 @@ impl<T: H5Type> DatasetBuilder<T> {
     ///
     /// A contiguous dataset's block is likewise placed and filled at create
     /// rather than at its first write. Compact storage is always allocated
-    /// at create, and a NULL dataspace has nothing to allocate.
+    /// at create, and a NULL dataspace or a virtual dataset has nothing to
+    /// allocate: either only records the allocation time, as libhdf5 does.
     ///
     /// ```no_run
     /// # use rust_hdf5::H5File;
@@ -1117,6 +1118,10 @@ impl<T: H5Type> DatasetBuilder<T> {
                         }
                         if let Some(ref fv) = fill_value {
                             writer.set_dataset_fill_value(idx, fv.clone())?;
+                        }
+                        // Records the time only: no storage of its own (H5Dint.c:2399).
+                        if self.early_allocation {
+                            writer.allocate_dataset_early(idx)?;
                         }
                         (
                             idx,
