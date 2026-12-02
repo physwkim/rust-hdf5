@@ -1316,6 +1316,21 @@ impl<T: H5Type> DatasetBuilder<T> {
             ))
         } else {
             // Contiguous dataset (original path)
+            // `H5D__contig_construct` refuses room to grow (H5Dcontig.c:455-457
+            // at eeba6ab8); external storage is checked by its own creator.
+            let space = extent(max_extent.as_deref())?;
+            if self.external.is_none()
+                && space
+                    .max_dims
+                    .as_ref()
+                    .is_some_and(|max| max.iter().zip(&space.dims).any(|(m, d)| m > d))
+            {
+                return Err(Hdf5Error::InvalidState(
+                    "a contiguous dataset cannot be extendible: its maximum shape must \
+                     equal its shape; chunk it to let it grow"
+                        .into(),
+                ));
+            }
             let efile_access = match self.efile_prefix.as_deref() {
                 Some(p) => DatasetAccess::new().efile_prefix(p),
                 None => DatasetAccess::new(),
@@ -1330,12 +1345,8 @@ impl<T: H5Type> DatasetBuilder<T> {
                                     .iter()
                                     .map(|(name, offset, size)| (name.as_str(), *offset, *size))
                                     .collect();
-                                writer.create_external_dataset(
-                                    &full_name,
-                                    datatype,
-                                    extent(max_extent.as_deref())?,
-                                    &slots,
-                                )?
+                                writer
+                                    .create_external_dataset(&full_name, datatype, space, &slots)?
                             }
                             None if self.is_null => {
                                 writer.create_null_dataset(&full_name, datatype)?
