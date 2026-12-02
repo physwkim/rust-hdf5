@@ -835,26 +835,41 @@ impl<'a> CatalogWalk<'a> {
                 match Hdf5Reader::read_dense_links(self.handle, &ctx, &info) {
                     Ok(dense) => {
                         let node = dense.index.first_unread().map(|e| e.to_string());
-                        let mut records = Vec::with_capacity(dense.records.len());
-                        for (hash, link) in dense.records {
-                            records.push((
-                                hash,
-                                link.map(|link| {
+                        let mut links = Vec::new();
+                        let records: Vec<_> = dense
+                            .records
+                            .into_iter()
+                            .map(|(hash, link)| match link {
+                                Ok(link) => {
                                     let name = link.name.clone();
-                                    self.link(link, prefix, depth);
-                                    name
-                                })
-                                .map_err(|e| e.to_string()),
-                            ));
-                        }
+                                    links.push(link);
+                                    (hash, Ok(name))
+                                }
+                                Err(e) => (hash, Err(e.to_string())),
+                            })
+                            .collect();
                         let why = records.iter().find_map(|(_, r)| r.as_ref().err().cloned());
-                        why.or(node).map(|why| Unread::Index {
-                            index: NameIndex {
-                                root: dense.index.root,
-                                records,
-                            },
-                            why,
-                        })
+                        let why = why.or(node);
+                        let index = NameIndex {
+                            root: dense.index.root,
+                            records,
+                        };
+                        // Only a link its own lookup finds is a link of the
+                        // catalog: the bisection can compare a record that
+                        // did not read before it reaches the link's own
+                        // (`H5B2__locate_record`).
+                        for link in links {
+                            let hash = crate::format::dense_link::name_hash(&link.name);
+                            if why.is_none()
+                                || matches!(
+                                    index.search(&link.name, hash, String::as_str, |_| {}),
+                                    Ok(Some(_))
+                                )
+                            {
+                                self.link(link, prefix, depth);
+                            }
+                        }
+                        why.map(|why| Unread::Index { index, why })
                     }
                     Err(e) => Some(Unread::All(e.to_string())),
                 }
