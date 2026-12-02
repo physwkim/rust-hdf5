@@ -588,12 +588,12 @@ impl DataLayoutMessage {
         }
     }
 
-    /// Version 4 chunked layout with single-chunk index.
+    /// Version 4 (or 5) chunked layout with single-chunk index.
     ///
     /// `chunk_dims` should include the trailing element-size dimension.
-    pub fn chunked_v4_single(chunk_dims: Vec<u64>, index_address: u64) -> Self {
+    pub fn chunked_v4_single(version: u8, chunk_dims: Vec<u64>, index_address: u64) -> Self {
         Self::ChunkedV4 {
-            version: VERSION_4,
+            version,
             flags: 0,
             chunk_dims,
             index_type: ChunkIndexType::SingleChunk,
@@ -605,20 +605,21 @@ impl DataLayoutMessage {
         }
     }
 
-    /// Version 4 chunked layout with a *filtered* single-chunk index: the
+    /// Version 4 (or 5) chunked layout with a *filtered* single-chunk index: the
     /// "single index with filter" flag (`0x02`) is set and the chunk's
     /// on-disk size and filter mask are carried inline
     /// (`H5O_LAYOUT_CHUNK_SINGLE_INDEX_WITH_FILTER`, H5Dsingle.c).
     ///
     /// `chunk_dims` should include the trailing element-size dimension.
     pub fn chunked_v4_single_filtered(
+        version: u8,
         chunk_dims: Vec<u64>,
         index_address: u64,
         nbytes: u64,
         filter_mask: u32,
     ) -> Self {
         Self::ChunkedV4 {
-            version: VERSION_4,
+            version,
             flags: 0x02,
             chunk_dims,
             index_type: ChunkIndexType::SingleChunk,
@@ -1629,7 +1630,7 @@ mod tests {
 
     #[test]
     fn roundtrip_chunked_v4_single() {
-        let msg = DataLayoutMessage::chunked_v4_single(vec![100, 200], 0x3000);
+        let msg = DataLayoutMessage::chunked_v4_single(VERSION_4, vec![100, 200], 0x3000);
         let encoded = msg.encode(&ctx8());
         let (decoded, consumed) = DataLayoutMessage::decode(&encoded, &ctx8()).unwrap();
         assert_eq!(consumed, encoded.len());
@@ -1864,7 +1865,7 @@ mod tests {
         // chunk_dims = [2, 2, elem] over a rank-2 dataspace: rank + 1.
         let v3 = DataLayoutMessage::chunked_v3_btree_v1(vec![2, 2, 4], 0x1000);
         assert!(v3.check_against_dataset(&rank2, &i32_t, &ctx).is_ok());
-        let v4 = DataLayoutMessage::chunked_v4_single(vec![2, 2, 4], 0x1000);
+        let v4 = DataLayoutMessage::chunked_v4_single(VERSION_4, vec![2, 2, 4], 0x1000);
         assert!(v4.check_against_dataset(&rank2, &i32_t, &ctx).is_ok());
 
         // One too few: the fixture's patched byte, [2, 2, 4] read as rank-2
@@ -1920,12 +1921,13 @@ mod tests {
         assert!(check(DataLayoutMessage::chunked_v3_btree_v1(at_4g, 0), &u8_t).is_ok());
         let v3_past = DataLayoutMessage::chunked_v3_btree_v1(past_4g.clone(), 0);
         assert!(check(v3_past, &u8_t).is_err());
-        let v4_past = DataLayoutMessage::chunked_v4_single(past_4g, 0);
+        let v4_past = DataLayoutMessage::chunked_v4_single(VERSION_4, past_4g, 0);
         assert!(check(v4_past, &u8_t).is_ok());
 
-        let at_u64 = DataLayoutMessage::chunked_v4_single(vec![u64::MAX, 1], 0);
+        let at_u64 = DataLayoutMessage::chunked_v4_single(VERSION_4, vec![u64::MAX, 1], 0);
         assert!(check(at_u64, &u8_t).is_ok());
-        let past_u64 = DataLayoutMessage::chunked_v4_single(vec![u64::MAX / 2 + 1, 4], 0);
+        let past_u64 =
+            DataLayoutMessage::chunked_v4_single(VERSION_4, vec![u64::MAX / 2 + 1, 4], 0);
         assert!(check(past_u64, &i32_t).is_err());
     }
 

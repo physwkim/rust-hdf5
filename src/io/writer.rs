@@ -1413,6 +1413,7 @@ impl DatasetInfo {
             let dims = layout_dims(&sc.chunk_dims);
             if self.filter_pipeline.is_some() {
                 DataLayoutMessage::chunked_v4_single_filtered(
+                    self.layout_version,
                     dims,
                     sc.data_addr,
                     sc.nbytes,
@@ -1420,7 +1421,7 @@ impl DatasetInfo {
                 )
                 .with_dont_filter_partial_bound_chunks(self.dont_filter_partial_bound_chunks())
             } else {
-                DataLayoutMessage::chunked_v4_single(dims, sc.data_addr)
+                DataLayoutMessage::chunked_v4_single(self.layout_version, dims, sc.data_addr)
                     .with_dont_filter_partial_bound_chunks(self.dont_filter_partial_bound_chunks())
             }
         } else if let Some(ref bt1) = self.btree_v1 {
