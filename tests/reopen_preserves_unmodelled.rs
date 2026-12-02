@@ -1751,9 +1751,11 @@ fn a_listed_dataset_that_does_not_open_says_why() {
                 }
             }
             refused.sort();
-            if !rw {
-                assert_eq!(refused, ["pres", "pres2", "vax", "vax2"], "{libver}");
-            }
+            assert_eq!(
+                refused,
+                ["pres", "pres2", "vax", "vax2"],
+                "{libver} rw={rw}"
+            );
             assert_eq!(root.unreadable_reason("gattr").unwrap(), None);
         }
     }

@@ -799,15 +799,13 @@ impl H5Group {
             }
             H5FileInner::Writer(writer) => {
                 writer.record_member(&full_name);
-                let (parent, leaf) = full_name.rsplit_once('/').unwrap_or(("", &full_name));
-                let listed = writer
-                    .group_listing(parent)
-                    .into_iter()
-                    .any(|(n, kind)| n == leaf && kind == MemberKind::Dataset);
-                Ok(match writer.reject_preserved_object(&full_name) {
-                    Err(crate::io::IoError::Unsupported(why)) if listed => Some(why),
-                    _ => None,
-                })
+                if writer.is_kept(&full_name) {
+                    writer.read_kept(&full_name, |reader, name| {
+                        Ok(reader.unreadable_reason(name)?.map(str::to_string))
+                    })
+                } else {
+                    Ok(None)
+                }
             }
             H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".into())),
         }
@@ -1148,7 +1146,7 @@ impl H5Group {
 
     fn read_with<R>(
         &self,
-        read: impl FnOnce(&crate::io::reader::Hdf5Reader, Option<&str>) -> Result<R>,
+        mut read: impl FnMut(&crate::io::reader::Hdf5Reader, Option<&str>) -> Result<R>,
     ) -> Result<R> {
         let group = (self.name != "/").then(|| self.name.trim_start_matches('/'));
         let inner = borrow_inner(&self.file_inner);

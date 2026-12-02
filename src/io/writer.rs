@@ -1868,6 +1868,17 @@ enum LiveObjectKey {
     Group(String),
     /// No leading `/`.
     Datatype(String),
+    /// Everything [`Hdf5Writer::kept_roots`] names.
+    Kept,
+}
+
+/// What a read in a write session's view is of.
+#[derive(Clone, Copy)]
+enum LiveRead<'a> {
+    /// A dataset of the session, by index.
+    Session(usize),
+    /// A path that is, or is inside, an object the reopen kept by its bytes.
+    Kept(&'a str),
 }
 
 impl LiveObjectKey {
@@ -5079,6 +5090,9 @@ pub struct Hdf5Writer {
     /// ones libhdf5 loads, and so dirties when loading changes them; see
     /// [`write_back_loaded_header`](Self::write_back_loaded_header).
     opened_headers: Lock<HashSet<u64>>,
+    /// Those of them inside an object the reopen kept by its bytes, which
+    /// close never moves; see [`open_kept`](Self::open_kept).
+    opened_kept_headers: Lock<HashSet<u64>>,
     /// The low `H5Pset_libver_bounds` bound the *caller named*, or `None`
     /// when none was: the oldest libhdf5 the objects this writer creates must
     /// stay readable by. It is the one switch the version-bearing messages
@@ -6275,6 +6289,7 @@ impl Hdf5Writer {
             root_attributes: Slot::new(Vec::new(), &epoch),
             create_lock: Lock::new(()),
             opened_headers: Lock::new(HashSet::new()),
+            opened_kept_headers: Lock::new(HashSet::new()),
             libver,
             closed: false,
             swmr_active: false,
@@ -8078,6 +8093,7 @@ impl Hdf5Writer {
             root_attributes: Slot::new(root_attributes, &epoch),
             create_lock: Lock::new(()),
             opened_headers: Lock::new(HashSet::new()),
+            opened_kept_headers: Lock::new(HashSet::new()),
             // A reopen names no bound, so the session appends at the same
             // default a create uses. `set_libver_bound` is where a caller
             // names one, exactly as `H5Fopen` takes a fapl.
@@ -11240,8 +11256,20 @@ impl Hdf5Writer {
     /// object the writer will not touch and a name the file does not have.
     pub(crate) fn reject_preserved_object(&self, path: &str) -> IoResult<()> {
         let path = path.trim_start_matches('/');
-        let held = path
-            .match_indices('/')
+        match self.kept_link(path) {
+            None => Ok(()),
+            Some((link, why)) => Err(crate::io::IoError::Unsupported(format!(
+                "'{path}' is, or is inside, the object '{link}', which this file's reopen \
+                 kept exactly as it found it because {why}"
+            ))),
+        }
+    }
+
+    /// The link the tree path `path` is, or is inside, that names an object
+    /// the reopen kept by its bytes, and why it kept it.
+    fn kept_link<'p>(&self, path: &'p str) -> Option<(&'p str, String)> {
+        let path = path.trim_start_matches('/');
+        path.match_indices('/')
             .map(|(end, _)| &path[..end])
             .chain([path])
             .find_map(|link| {
@@ -11250,14 +11278,45 @@ impl Hdf5Writer {
                     .1
                     .reason?;
                 Some((link, why))
-            });
-        match held {
-            None => Ok(()),
-            Some((link, why)) => Err(crate::io::IoError::Unsupported(format!(
-                "'{path}' is, or is inside, the object '{link}', which this file's reopen \
-                 kept exactly as it found it because {why}"
-            ))),
+            })
+    }
+
+    /// Whether a read of `name` goes through [`read_kept`](Self::read_kept):
+    /// it is, or is inside, an object the reopen kept by its bytes, or a link
+    /// on it cannot be followed, which that read refuses as a read-only open
+    /// does.
+    pub(crate) fn is_kept(&self, name: &str) -> bool {
+        match self.traverse(name) {
+            Reach::Here(path) => self.kept_link(&path).is_some(),
+            Reach::Away { .. } => false,
+            Reach::Refused(_) => true,
         }
+    }
+
+    /// Records as opened the headers a lookup of `path`, a path
+    /// [`is_kept`](Self::is_kept), loads inside objects the reopen kept by
+    /// their bytes, which libhdf5 writes back at close when loading them for
+    /// writing changed them (H5Ocache.c:1541-1549 at eeba6ab8).
+    pub(crate) fn open_kept(&self, path: &str) -> IoResult<()> {
+        let headers = self.read_kept(path, |reader, name| {
+            Ok::<_, crate::io::IoError>(reader.headers_on(name))
+        })?;
+        for (at, addr) in headers {
+            if self.kept_link(&at).is_some() {
+                self.record_loaded_header(addr);
+                self.opened_kept_headers.lock().insert(addr);
+            }
+        }
+        Ok(())
+    }
+
+    /// Each link naming an object the reopen kept by its bytes, by full path,
+    /// with the header address it names.
+    fn kept_roots(&self) -> Vec<(String, u64)> {
+        self.emitted_preserved_links(|l, full| match (&l.reason, &l.link.target) {
+            (Some(_), LinkTarget::Hard { address }) => Some((full, *address)),
+            _ => None,
+        })
     }
 
     /// Every link this writer will emit that names a *path* rather than an
@@ -19707,9 +19766,35 @@ impl Hdf5Writer {
     pub(crate) fn read_live<R, E: From<crate::io::IoError>>(
         &self,
         index: usize,
+        read: impl FnMut(&Hdf5Reader, &str) -> Result<R, E>,
+    ) -> Result<R, E> {
+        self.read_view(LiveRead::Session(index), read)
+    }
+
+    /// [`read_live`](Self::read_live) of `path`, a path that is, or is inside,
+    /// an object the reopen kept by its bytes ([`is_kept`](Self::is_kept)):
+    /// read from the file as a read-only open reads it.
+    pub(crate) fn read_kept<R, E: From<crate::io::IoError>>(
+        &self,
+        path: &str,
+        read: impl FnMut(&Hdf5Reader, &str) -> Result<R, E>,
+    ) -> Result<R, E> {
+        self.read_view(LiveRead::Kept(path), read)
+    }
+
+    /// A read that reached a kept object as a source, or met a reference it
+    /// could not name, without the view holding the kept objects is run
+    /// again with them, as for a member.
+    fn read_view<R, E: From<crate::io::IoError>>(
+        &self,
+        target: LiveRead<'_>,
         mut read: impl FnMut(&Hdf5Reader, &str) -> Result<R, E>,
     ) -> Result<R, E> {
-        let mut members = self.live_read_members([index]);
+        let (from, mut kept) = match target {
+            LiveRead::Session(index) => (Some(index), false),
+            LiveRead::Kept(_) => (None, true),
+        };
+        let mut members = self.live_read_members(from);
         loop {
             let cells: Vec<DatasetRef> = members.iter().map(|&i| self.ds(i)).collect();
             let _ops: Vec<_> = cells.iter().map(|cell| cell.read_op()).collect();
@@ -19723,13 +19808,16 @@ impl Hdf5Writer {
                 self.flush_append_buffer(i)?;
                 self.flush_dataset_synced(i, false)?;
             }
-            let name = {
-                let ds = self.ds(index);
-                let m = ds.lock();
-                if m.deleted {
-                    return Err(crate::io::IoError::NotFound(m.name.clone()).into());
+            let name = match target {
+                LiveRead::Session(index) => {
+                    let ds = self.ds(index);
+                    let m = ds.lock();
+                    if m.deleted {
+                        return Err(crate::io::IoError::NotFound(m.name.clone()).into());
+                    }
+                    m.name.clone()
                 }
-                m.name.clone()
+                LiveRead::Kept(path) => path.to_string(),
             };
 
             let mut live = self.live.lock();
@@ -19737,6 +19825,9 @@ impl Hdf5Writer {
             if let Err(e) = self.place_live_datasets(view, &placed) {
                 *live = None;
                 return Err(e.into());
+            }
+            if kept && view.objects.insert(LiveObjectKey::Kept) {
+                view.reader.place_kept(&self.kept_roots());
             }
             let result = {
                 let _heap = self.cwfs.lock();
@@ -19758,8 +19849,11 @@ impl Hdf5Writer {
             for &j in &back {
                 self.record_dataset_open(j);
             }
-            if back.iter().all(|j| members.binary_search(j).is_ok()) {
-                *self.ds(index).reached_sources.lock() = back;
+            let reached_kept = self.reached_kept(view, &run);
+            if !reached_kept && back.iter().all(|j| members.binary_search(j).is_ok()) {
+                if let LiveRead::Session(index) = target {
+                    *self.ds(index).reached_sources.lock() = back;
+                }
                 for (name, dims) in &run.refreshed {
                     let Some(j) = self.dataset_index(name) else {
                         continue;
@@ -19776,6 +19870,7 @@ impl Hdf5Writer {
             }
             // Extents were resolved without them.
             *live = None;
+            kept |= reached_kept;
             members = self.live_read_members(members.iter().copied().chain(back));
         }
     }
@@ -19784,7 +19879,7 @@ impl Hdf5Writer {
     pub(crate) fn read_live_object<R, E: From<crate::io::IoError>>(
         &self,
         object: LiveObject<'_>,
-        read: impl FnOnce(&Hdf5Reader) -> Result<R, E>,
+        mut read: impl FnMut(&Hdf5Reader) -> Result<R, E>,
     ) -> Result<R, E> {
         let mut live = self.live.lock();
         let view = self.current_live_view(&mut live)?;
@@ -19794,12 +19889,34 @@ impl Hdf5Writer {
                 view.objects.insert(key);
             }
         }
-        let _heap = self.cwfs.lock();
-        let result = read(&view.reader);
-        for addr in view.reader.take_loaded_headers() {
-            self.record_loaded_header(addr);
+        loop {
+            let result = {
+                let _heap = self.cwfs.lock();
+                read(&view.reader)
+            };
+            let run = view.reader.take_run();
+            for &addr in &run.loaded_headers {
+                self.record_loaded_header(addr);
+            }
+            if !self.reached_kept(view, &run) {
+                run.hold_extents();
+                return result;
+            }
+            view.objects.insert(LiveObjectKey::Kept);
+            view.reader.place_kept(&self.kept_roots());
         }
-        result
+    }
+
+    /// Whether a read in `view` reached what the reopen kept by its bytes
+    /// without the view holding it: a source by a kept path, or a reference
+    /// no path of the view names.
+    fn reached_kept(&self, view: &LiveView, run: &crate::io::reader::LiveRun) -> bool {
+        !view.objects.contains(&LiveObjectKey::Kept)
+            && (run
+                .reached_sources
+                .iter()
+                .any(|n| self.kept_link(n).is_some())
+                || run.unnamed && !self.kept_roots().is_empty())
     }
 
     fn forget_live_view(&mut self) {
@@ -20685,7 +20802,7 @@ impl Hdf5Writer {
                 None => rewritten.push(i),
             }
         }
-        let preserved: Vec<u64> = self
+        let mut preserved: Vec<u64> = self
             .preserved_links
             .lock()
             .iter()
@@ -20694,6 +20811,7 @@ impl Hdf5Writer {
                 _ => None,
             })
             .collect();
+        preserved.extend(self.opened_kept_headers.get_mut().drain());
         for addr in preserved {
             self.write_back_loaded_header(addr)?;
         }
@@ -20750,9 +20868,13 @@ impl Hdf5Writer {
             return Ok(());
         }
         let meta = self.stab_meta();
-        for (at, image) in
-            crate::io::object_header_io::chunks_dirtied_by_load(&self.handle, &meta, addr)?
-        {
+        let chunks =
+            match crate::io::object_header_io::chunks_dirtied_by_load(&self.handle, &meta, addr) {
+                // A header whose load fails never entered libhdf5's cache.
+                Err(crate::io::IoError::Format(_)) => return Ok(()),
+                chunks => chunks?,
+            };
+        for (at, image) in chunks {
             self.handle.write_at(at, &image)?;
         }
         Ok(())

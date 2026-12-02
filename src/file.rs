@@ -287,6 +287,33 @@ fn writer_dataset(
     Ok(H5Dataset::new_writer(clone_inner(cell), index, parts))
 }
 
+/// A dataset the reopen kept by its bytes opens as a read-only open opens it,
+/// to be read and never written; a path through a kept group to an object
+/// the session models opens that object.
+fn kept_dataset(
+    cell: &SharedInner,
+    writer: &Hdf5Writer,
+    name: &str,
+    access: &DatasetAccess,
+) -> Result<H5Dataset> {
+    let path = writer.read_kept(name, |reader, name| {
+        Ok::<_, Hdf5Error>(reader.canonical_path(name))
+    })?;
+    if !writer.is_kept(&path) {
+        return writer_dataset(cell, writer, &path, access);
+    }
+    writer.open_kept(name)?;
+    writer.read_kept(name, |reader, name| {
+        let (open, info) = reader.open_dataset_with(name, access)?;
+        Ok(H5Dataset::new_reader(
+            clone_inner(cell),
+            name.to_string(),
+            info,
+            open,
+        ))
+    })
+}
+
 /// The inner state of an HDF5 file, shared with datasets via reference counting.
 ///
 /// By default, this uses `Rc<RefCell<>>` for zero-overhead single-threaded use.
@@ -1273,6 +1300,9 @@ impl H5File {
                     .map(|(open, info)| {
                         H5Dataset::new_reader(clone_inner(cell), name.to_string(), info, open)
                     })
+            }
+            H5FileInner::Writer(writer) if writer.is_kept(name) => {
+                kept_dataset(cell, writer, name, &access)
             }
             H5FileInner::Writer(writer) => writer_dataset(cell, writer, name, &access),
             H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".to_string())),

@@ -80,7 +80,7 @@ impl H5NamedDatatype {
     /// Run `f` against the reader behind this handle.
     fn with_reader<T>(
         &self,
-        f: impl FnOnce(&crate::io::reader::Hdf5Reader, &str) -> Result<T>,
+        mut f: impl FnMut(&crate::io::reader::Hdf5Reader, &str) -> Result<T>,
     ) -> Result<T> {
         let inner = borrow_inner(&self.file_inner);
         match &*inner {

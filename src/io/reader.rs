@@ -2083,6 +2083,9 @@ pub(crate) struct LiveRun {
     /// has its type in: libhdf5 decodes such a type out of that header
     /// (`H5O__shared_read`, H5Oshared.c:170 at eeba6ab8), so it loads it.
     pub(crate) loaded_headers: Vec<u64>,
+    /// Whether a reference the read resolved names an object header no path
+    /// of the view is at.
+    pub(crate) unnamed: bool,
     /// The extents the read resolved for the opens it used, which those
     /// opens come to hold only with the read kept: one resolved while a
     /// source was not placed would outlive the read the session discards.
@@ -4294,6 +4297,56 @@ impl Hdf5Reader {
         self.datatypes.insert(path, info);
     }
 
+    /// Catalogs the objects a write session keeps by their bytes, and what is
+    /// below each, by the walk a read-only open catalogs the file with.
+    /// `roots` is each kept link's path (no leading `/`) and the header it
+    /// names. What the walk reaches that the session models is not read from
+    /// the file: its path becomes an alias of the session's path for it, and
+    /// the session's path stays what names its header.
+    pub(crate) fn place_kept(&mut self, roots: &[(String, u64)]) {
+        let mut walk = CatalogWalk {
+            handle: &self.handle,
+            meta: &self.meta,
+            catalog: Catalog::default(),
+            visited: self
+                .object_paths
+                .iter()
+                .map(|(&addr, path)| (addr, path.trim_start_matches('/').to_string()))
+                .collect(),
+        };
+        for (path, addr) in roots {
+            walk.child(path.clone(), *addr, path.matches('/').count());
+        }
+        let catalog = walk.finish();
+        let root = self
+            .object_paths
+            .iter()
+            .find_map(|(&addr, path)| (path == "/").then_some(addr))
+            .unwrap_or(UNDEF_ADDR);
+        let kept_paths = catalog.object_paths(root);
+        let aliases = std::sync::Arc::make_mut(&mut self.group_aliases);
+        aliases.extend(catalog.group_aliases);
+        for ds in catalog.datasets {
+            match self.object_paths.get(&ds.object_header_address) {
+                Some(modelled) => {
+                    aliases.insert(ds.name, modelled.trim_start_matches('/').to_string());
+                }
+                None => {
+                    let key = DatasetKey::Header(ds.object_header_address);
+                    self.datasets.push(key, ds, None, Vec::new());
+                }
+            }
+        }
+        for (addr, path) in kept_paths {
+            if addr != root {
+                self.object_paths.entry(addr).or_insert(path);
+            }
+        }
+        self.unreadable.extend(catalog.unreadable);
+        self.unread.extend(catalog.unread);
+        std::sync::Arc::make_mut(&mut self.links).extend(catalog.links);
+    }
+
     /// Open a file with v2/v3 superblock (existing code path).
     fn open_v2v3(mut handle: FileHandle, origin: Origin) -> IoResult<Self> {
         let sb = load_superblock_v2v3(&handle)?;
@@ -4994,6 +5047,29 @@ impl Hdf5Reader {
             .collect()
     }
 
+    /// The path and header of each object on `path` (no leading `/`) as its
+    /// canonical form names them, outermost first: the headers a lookup of
+    /// it loads.
+    pub(crate) fn headers_on(&self, path: &str) -> Vec<(String, u64)> {
+        let canon = self.canonical_path(path);
+        canon
+            .match_indices('/')
+            .map(|(end, _)| &canon[..end])
+            .chain([canon.as_str()])
+            .filter_map(|at| {
+                let addr = self
+                    .dataset_info(at)
+                    .map(|d| d.object_header_address)
+                    .or_else(|| {
+                        self.object_paths
+                            .iter()
+                            .find_map(|(&a, p)| (p.trim_start_matches('/') == at).then_some(a))
+                    })?;
+                Some((at.to_string(), addr))
+            })
+            .collect()
+    }
+
     /// Return the names of all datasets in the root group.
     pub fn dataset_names(&self) -> Vec<&str> {
         let mut names: Vec<&str> = self.datasets.iter().map(|d| d.name.as_str()).collect();
@@ -5564,15 +5640,6 @@ impl Hdf5Reader {
                 Some(SourceFile::Held(file))
             }
         }
-    }
-
-    /// Takes the headers the read under way loaded, leaving the rest of
-    /// what it found out.
-    pub(crate) fn take_loaded_headers(&self) -> Vec<u64> {
-        self.run
-            .as_ref()
-            .map(|r| std::mem::take(&mut lock_cache(r).loaded_headers))
-            .unwrap_or_default()
     }
 
     /// Record, for a read in a write session's view, the committed datatypes
@@ -6270,7 +6337,13 @@ impl Hdf5Reader {
             target,
         } = decoded;
         let path = match &file {
-            None => self.path_for_object(address).map(str::to_string),
+            None => {
+                let path = self.path_for_object(address).map(str::to_string);
+                if let (None, Some(run)) = (&path, &self.run) {
+                    lock_cache(run).unnamed = true;
+                }
+                path
+            }
             Some(name) => root
                 .cross_file(Path::new(name))
                 .ok()

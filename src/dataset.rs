@@ -2076,6 +2076,23 @@ impl H5Dataset {
         }
     }
 
+    /// The refusal of a write through a handle opened to read. In a write
+    /// session such a handle names an object the reopen kept by its bytes,
+    /// and the refusal says why it was kept.
+    fn refuse_write(&self, what: impl Into<String>) -> Hdf5Error {
+        if let (DatasetInfo::Reader { name, .. }, H5FileInner::Writer(writer)) =
+            (&self.info, &*borrow_inner(&self.file_inner))
+        {
+            if let Err(e) = writer
+                .resolve_path(name)
+                .and_then(|path| writer.reject_preserved_object(&path))
+            {
+                return e.into();
+            }
+        }
+        Hdf5Error::InvalidState(what.into())
+    }
+
     /// `read` runs under the file borrow and, in write mode, the dataset's
     /// op lock: it must not call back into a handle of the same file.
     fn read_with<R>(&self, mut read: impl FnMut(&Hdf5Reader, &str) -> Result<R>) -> Result<R> {
@@ -2084,6 +2101,9 @@ impl H5Dataset {
             (H5FileInner::Reader(reader), DatasetInfo::Reader { name, .. }) => read(reader, name),
             (H5FileInner::Writer(writer), DatasetInfo::Writer { index, .. }) => {
                 writer.read_live(*index, read)
+            }
+            (H5FileInner::Writer(writer), DatasetInfo::Reader { name, .. }) => {
+                writer.read_kept(name, read)
             }
             _ => Err(Hdf5Error::InvalidState("file is closed".into())),
         }
@@ -2151,16 +2171,9 @@ impl H5Dataset {
     pub fn is_null(&self) -> bool {
         match &self.info {
             DatasetInfo::Writer { is_null, .. } => *is_null,
-            DatasetInfo::Reader { name, .. } => {
-                let inner = borrow_inner(&self.file_inner);
-                match &*inner {
-                    H5FileInner::Reader(reader) => reader
-                        .dataset_info(name)
-                        .map(|info| info.dataspace.is_null())
-                        .unwrap_or(false),
-                    _ => false,
-                }
-            }
+            DatasetInfo::Reader { .. } => self
+                .read_info(|info| info.dataspace.is_null())
+                .unwrap_or(false),
         }
     }
 
@@ -2216,23 +2229,15 @@ impl H5Dataset {
     pub fn is_chunked(&self) -> bool {
         match &self.info {
             DatasetInfo::Writer { chunk_index, .. } => chunk_index.is_some(),
-            DatasetInfo::Reader { name, .. } => {
-                let inner = borrow_inner(&self.file_inner);
-                match &*inner {
-                    H5FileInner::Reader(reader) => {
-                        if let Some(info) = reader.dataset_info(name) {
-                            use crate::format::messages::data_layout::DataLayoutMessage;
-                            matches!(
-                                info.layout,
-                                DataLayoutMessage::ChunkedV4 { .. }
-                                    | DataLayoutMessage::ChunkedV3 { .. }
-                            )
-                        } else {
-                            false
-                        }
-                    }
-                    _ => false,
-                }
+            DatasetInfo::Reader { .. } => {
+                use crate::format::messages::data_layout::DataLayoutMessage;
+                self.read_info(|info| {
+                    matches!(
+                        info.layout,
+                        DataLayoutMessage::ChunkedV4 { .. } | DataLayoutMessage::ChunkedV3 { .. }
+                    )
+                })
+                .unwrap_or(false)
             }
         }
     }
@@ -2482,9 +2487,7 @@ impl H5Dataset {
     ) -> Result<()> {
         let attr = crate::attribute::typed_scalar_attr(name, datatype, value)?;
         let DatasetInfo::Writer { index, .. } = &self.info else {
-            return Err(Hdf5Error::InvalidState(
-                "cannot write attributes in read mode".into(),
-            ));
+            return Err(self.refuse_write("cannot write attributes in read mode"));
         };
         match &*borrow_inner(&self.file_inner) {
             H5FileInner::Writer(writer) => {
@@ -2581,9 +2584,9 @@ impl H5Dataset {
                     )),
                 }
             }
-            DatasetInfo::Reader { .. } => Err(Hdf5Error::InvalidState(
-                "cannot write to a dataset opened in read mode".into(),
-            )),
+            DatasetInfo::Reader { .. } => {
+                Err(self.refuse_write("cannot write to a dataset opened in read mode"))
+            }
         }
     }
 
@@ -2664,9 +2667,9 @@ impl H5Dataset {
                     )),
                 }
             }
-            DatasetInfo::Reader { .. } => Err(Hdf5Error::InvalidState(
-                "cannot write to a dataset opened in read mode".into(),
-            )),
+            DatasetInfo::Reader { .. } => {
+                Err(self.refuse_write("cannot write to a dataset opened in read mode"))
+            }
         }
     }
 
@@ -3013,9 +3016,7 @@ impl H5Dataset {
                     )),
                 }
             }
-            DatasetInfo::Reader { .. } => {
-                Err(Hdf5Error::InvalidState("cannot write in read mode".into()))
-            }
+            DatasetInfo::Reader { .. } => Err(self.refuse_write("cannot write in read mode")),
         }
     }
 
@@ -3125,9 +3126,7 @@ impl H5Dataset {
                     )),
                 }
             }
-            DatasetInfo::Reader { .. } => {
-                Err(Hdf5Error::InvalidState("cannot write in read mode".into()))
-            }
+            DatasetInfo::Reader { .. } => Err(self.refuse_write("cannot write in read mode")),
         }
     }
 
@@ -3268,9 +3267,7 @@ impl H5Dataset {
                 }
                 Ok(())
             }
-            DatasetInfo::Reader { .. } => {
-                Err(Hdf5Error::InvalidState("cannot write in read mode".into()))
-            }
+            DatasetInfo::Reader { .. } => Err(self.refuse_write("cannot write in read mode")),
         }
     }
 
@@ -3302,9 +3299,7 @@ impl H5Dataset {
                     )),
                 }
             }
-            DatasetInfo::Reader { .. } => {
-                Err(Hdf5Error::InvalidState("cannot write in read mode".into()))
-            }
+            DatasetInfo::Reader { .. } => Err(self.refuse_write("cannot write in read mode")),
         }
     }
 
@@ -3470,9 +3465,7 @@ impl H5Dataset {
 
                 Ok(())
             }
-            DatasetInfo::Reader { .. } => {
-                Err(Hdf5Error::InvalidState("cannot append in read mode".into()))
-            }
+            DatasetInfo::Reader { .. } => Err(self.refuse_write("cannot append in read mode")),
         }
     }
 
@@ -3500,9 +3493,7 @@ impl H5Dataset {
                     )),
                 }
             }
-            DatasetInfo::Reader { .. } => {
-                Err(Hdf5Error::InvalidState("cannot extend in read mode".into()))
-            }
+            DatasetInfo::Reader { .. } => Err(self.refuse_write("cannot extend in read mode")),
         }
     }
 
@@ -3534,9 +3525,7 @@ impl H5Dataset {
                     )),
                 }
             }
-            DatasetInfo::Reader { .. } => Err(Hdf5Error::InvalidState(
-                "cannot set extent in read mode".into(),
-            )),
+            DatasetInfo::Reader { .. } => Err(self.refuse_write("cannot set extent in read mode")),
         }
     }
 
@@ -3768,9 +3757,7 @@ impl H5Dataset {
                 writer.write_slice(*index, &starts_u64, &counts_u64, &stored)?;
                 Ok(())
             }
-            DatasetInfo::Reader { .. } => {
-                Err(Hdf5Error::InvalidState("cannot write in read mode".into()))
-            }
+            DatasetInfo::Reader { .. } => Err(self.refuse_write("cannot write in read mode")),
         }
     }
 
@@ -3811,9 +3798,7 @@ impl H5Dataset {
                     )),
                 }
             }
-            DatasetInfo::Reader { .. } => {
-                Err(Hdf5Error::InvalidState("cannot write in read mode".into()))
-            }
+            DatasetInfo::Reader { .. } => Err(self.refuse_write("cannot write in read mode")),
         }
     }
 
@@ -3858,9 +3843,7 @@ impl H5Dataset {
                     )),
                 }
             }
-            DatasetInfo::Reader { .. } => {
-                Err(Hdf5Error::InvalidState("cannot write in read mode".into()))
-            }
+            DatasetInfo::Reader { .. } => Err(self.refuse_write("cannot write in read mode")),
         }
     }
 
@@ -3931,9 +3914,9 @@ impl H5Dataset {
     fn writer_index(&self, what: &str) -> Result<usize> {
         match &self.info {
             DatasetInfo::Writer { index, .. } => Ok(*index),
-            DatasetInfo::Reader { .. } => Err(Hdf5Error::InvalidState(format!(
-                "{what} is only available in write mode"
-            ))),
+            DatasetInfo::Reader { .. } => {
+                Err(self.refuse_write(format!("{what} is only available in write mode")))
+            }
         }
     }
 
@@ -3978,9 +3961,7 @@ impl H5Dataset {
                     )),
                 }
             }
-            DatasetInfo::Reader { .. } => {
-                Err(Hdf5Error::InvalidState("cannot write in read mode".into()))
-            }
+            DatasetInfo::Reader { .. } => Err(self.refuse_write("cannot write in read mode")),
         }
     }
 
@@ -4039,9 +4020,7 @@ impl H5Dataset {
                     )),
                 }
             }
-            DatasetInfo::Reader { .. } => {
-                Err(Hdf5Error::InvalidState("cannot write in read mode".into()))
-            }
+            DatasetInfo::Reader { .. } => Err(self.refuse_write("cannot write in read mode")),
         }
     }
 
