@@ -6,6 +6,8 @@ attr gone c ERR
 attr gap c ERR
 attr dense b ERR
 write dense a8 ok
+attr eight z ERR
+attr seven z ERR
 link links s 65535
 link links r 65536
 names full a=1,b=4 -

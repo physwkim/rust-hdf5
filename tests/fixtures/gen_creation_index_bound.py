@@ -12,7 +12,10 @@ attribute and link creation-order counters stand at the attribute bound,
       attributes "a0".."a8" in dense storage, "a8" patched to 65534 in both
       of its v2 B-tree records and the counter to 65535. "links": soft
       links "p" (order 0) and "q" (patched to 65534) to "/x", its link
-      info's counter patched to 65535. Group "x". Each header is resealed.
+      info's counter patched to 65535. "eight" and "seven": compact
+      attributes "a0".."a7" and "a0".."a6", the counter patched to 65535;
+      "eight" fills the set to max_compact. Group "x". Each header is
+      resealed.
   creation_index_bound.txt : on a copy opened "r+", each op in OPS, in
       order, and what libhdf5 answers: "ok" or "ERR" for a create or a
       write, the creation index of what a create made, then the attributes
@@ -36,7 +39,7 @@ OPS = [
     ("attr", "full", "c"), ("write", "full", "b"), ("attr", "edge", "0"),
     ("attr", "edge", "d"), ("attr", "gone", "c"), ("attr", "gap", "c"),
     ("attr", "dense", "b"),
-    ("write", "dense", "a8"),
+    ("write", "dense", "a8"), ("attr", "eight", "z"), ("attr", "seven", "z"),
     ("link", "links", "s"), ("link", "links", "r"),
 ]
 GROUPS = ("full", "edge", "gone", "gap", "dense", "links")
@@ -86,6 +89,9 @@ def patch(b, at, new, sig):
         b[at:at + len(new)] = new
         return
     start = bytes(b).rfind(sig, 0, at)
+    if sig == b"OHDR":
+        # The message may sit in one of the header's continuation chunks.
+        start = max(start, bytes(b).rfind(b"OCHK", 0, at))
     end = next(e for e in range(at + len(new), start + 65536)
                if struct.unpack("<I", bytes(b[e:e + 4]))[0] == lookup3(bytes(b[start:e])))
     b[at:at + len(new)] = new
@@ -93,7 +99,8 @@ def patch(b, at, new, sig):
 
 
 def v2_messages(b, oh):
-    """(type, body offset, size) of each message in v2 header chunk 0."""
+    """(type, body offset, size) of each message of a v2 header, chunk 0
+    then each continuation chunk."""
     assert b[oh:oh + 4] == b"OHDR"
     flags = b[oh + 5]
     q = oh + 6 + (16 if flags & 0x20 else 0) + (4 if flags & 0x10 else 0)
@@ -101,10 +108,17 @@ def v2_messages(b, oh):
     end = q + width + int.from_bytes(b[q:q + width], "little")
     q += width
     hdr = 4 + (2 if flags & 0x04 else 0)
-    while q < end:
-        t, sz = b[q], struct.unpack("<H", b[q + 1:q + 3])[0]
-        yield t, q + hdr, sz
-        q += hdr + sz
+    chunks = [(q, end)]
+    while chunks:
+        q, end = chunks.pop(0)
+        while q + hdr <= end:
+            t, sz = b[q], struct.unpack("<H", b[q + 1:q + 3])[0]
+            if t == 0x10:
+                at, size = struct.unpack("<QQ", b[q + hdr:q + hdr + 16])
+                assert b[at:at + 4] == b"OCHK"
+                chunks.append((at + 4, at + size - 4))
+            yield t, q + hdr, sz
+            q += hdr + sz
 
 
 def header(f, name):
@@ -162,16 +176,21 @@ def make():
         g = f.create_group("dense", track_order=True)
         for i in range(9):
             g.attrs[f"a{i}"] = np.int32(i)
+        for name, count in (("eight", 8), ("seven", 7)):
+            g = f.create_group(name, track_order=True)
+            for i in range(count):
+                g.attrs[f"a{i}"] = np.int32(i)
         g = f.create_group("links", track_order=True)
         g["p"] = h5py.SoftLink("/x")
         g["q"] = h5py.SoftLink("/x")
-        ohs = {n: header(f, n) for n in GROUPS}
+        ohs = {n: header(f, n) for n in GROUPS + ("eight", "seven")}
     b = bytearray(open(NAME, "rb").read())
     for name, top in (("full", 65535), ("edge", 65534), ("gone", 65535)):
         oh = ohs[name]
         patch(b, attr_message(b, oh, "b") - 2, struct.pack("<H", top - 1), b"OHDR")
         patch(b, info_message(b, oh, 0x15), struct.pack("<H", top), b"OHDR")
-    patch(b, info_message(b, ohs["gap"], 0x15), struct.pack("<H", 65535), b"OHDR")
+    for name in ("gap", "eight", "seven"):
+        patch(b, info_message(b, ohs[name], 0x15), struct.pack("<H", 65535), b"OHDR")
     for kind, size in ((8, 17), (9, 13)):
         patch(b, dense_record(b, kind, size, 8), struct.pack("<I", 65534), b"BTLF")
     patch(b, info_message(b, ohs["dense"], 0x15), struct.pack("<H", 65535), b"OHDR")

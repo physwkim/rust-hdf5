@@ -8,6 +8,10 @@
 use rust_hdf5::H5File;
 
 const FIXTURE: &str = "tests/fixtures/creation_index_bound.h5";
+const PYTHONS: [&str; 2] = [
+    "/home/stevek/micromamba/envs/tomo/bin/python",
+    "/home/stevek/micromamba/envs/h5py316/bin/python",
+];
 
 fn work_copy(tag: &str) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!(
@@ -74,7 +78,7 @@ fn a_refused_attribute_create_leaves_nothing_behind() {
     H5File::open_rw(&untouched).unwrap().close().unwrap();
     let refused = work_copy("refused");
     let file = H5File::open_rw(&refused).unwrap();
-    for group in ["full", "gone", "gap", "dense"] {
+    for group in ["full", "gone", "gap", "dense", "eight", "seven"] {
         let g = file.root_group().group(group).unwrap();
         assert!(g.set_attr_numeric("c", &3i32).is_err(), "{group}");
         assert!(g.set_attr_string("c", "v").is_err(), "{group}");
@@ -91,6 +95,51 @@ fn a_refused_attribute_create_leaves_nothing_behind() {
     std::fs::remove_file(&untouched).ok();
     std::fs::remove_file(&refused).ok();
     assert!(a == b, "the refused creates changed the file");
+}
+
+// Deliberately not libhdf5's result: H5O__attr_create moves a full compact
+// set to dense storage (H5Oattribute.c:259-277 at eeba6ab8) before it
+// refuses at the bound (:290), so the set it leaves holds no attributes and
+// the dense blocks are orphaned. The refusal here keeps the set.
+#[test]
+fn a_create_refused_on_a_full_compact_set_keeps_every_attribute() {
+    let path = work_copy("full_compact");
+    let file = H5File::open_rw(&path).unwrap();
+    for group in ["eight", "seven"] {
+        let g = file.root_group().group(group).unwrap();
+        assert!(g.set_attr_numeric("z", &9i32).is_err(), "{group}");
+        assert!(g.set_attr_string("z", "v").is_err(), "{group}");
+    }
+    file.close().unwrap();
+    let script = "import h5py, sys\n\
+         with h5py.File(sys.argv[1], 'r') as f:\n\
+         \x20   for n in ('eight', 'seven'):\n\
+         \x20       g = f[n]\n\
+         \x20       print(n, ','.join(f'{a}={h5py.h5a.get_info(g.id, a.encode()).corder}'\n\
+         \x20                         for a in g.attrs))\n";
+    let want = |n: usize| {
+        (0..n)
+            .map(|i| format!("a{i}={i}"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let want = format!("eight {}\nseven {}", want(8), want(7));
+    for py in PYTHONS
+        .iter()
+        .filter(|py| std::path::Path::new(py).exists())
+    {
+        let out = std::process::Command::new("timeout")
+            .args(["15", py, "-I", "-c", script, path.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{py}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), want, "{py}");
+    }
+    std::fs::remove_file(&path).ok();
 }
 
 /// Two creates racing for the last index on "edge": one lands, and the
