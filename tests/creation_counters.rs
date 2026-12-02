@@ -9,53 +9,61 @@ use std::path::{Path, PathBuf};
 
 use rust_hdf5::H5File;
 
-const TEST_PYTHONS: [&str; 2] = [
+const TEST_PYTHONS: [&str; 3] = [
     "/Users/stevek/mamba/envs/bs2026.1/bin/python",
     "/home/stevek/micromamba/envs/tomo/bin/python",
+    "/home/stevek/micromamba/envs/h5py316/bin/python",
 ];
 
-fn python() -> Option<String> {
-    match std::env::var("RUST_HDF5_TEST_PYTHON") {
-        Ok(p) => Some(p),
-        Err(_) => TEST_PYTHONS
-            .iter()
-            .find(|p| Path::new(p).exists())
-            .map(|p| p.to_string()),
-    }
+fn pythons() -> Vec<String> {
+    let candidates: Vec<String> = match std::env::var("RUST_HDF5_TEST_PYTHON") {
+        Ok(p) => vec![p],
+        Err(_) => TEST_PYTHONS.iter().map(|p| p.to_string()).collect(),
+    };
+    candidates
+        .into_iter()
+        .filter(|c| Path::new(c).exists())
+        .collect()
 }
 
 /// libhdf5's link and attribute creation indices, checked by `check`, a
-/// Python body with `f` open on `path` read-write and `corders(g)` giving
-/// `(links, attributes)` of group `g` by name.
+/// Python body with `f` open read-write on a copy of `path` and `corders(g)`
+/// giving `(links, attributes)` of group `g` by name. Each interpreter gets
+/// its own copy, since `check` may change the file.
 fn libhdf5_says(path: &Path, check: &str) {
-    let Some(py) = python() else {
+    let pythons = pythons();
+    if pythons.is_empty() {
         eprintln!("skipping the libhdf5 check: no python with h5py");
-        return;
-    };
-    let script = format!(
-        "import h5py, numpy as np\n\
-         def corders(g):\n\
-         \x20   gid = g.id\n\
-         \x20   links = {{}}\n\
-         \x20   gid.links.iterate(lambda n: links.__setitem__(n.decode(), gid.links.get_info(n).corder))\n\
-         \x20   return links, {{k: h5py.h5a.get_info(gid, k.encode()).corder for k in g.attrs}}\n\
-         with h5py.File(r'{}', 'r+') as f:\n\
-         {}",
-        path.display(),
-        check
-            .lines()
-            .map(|l| format!("\x20   {l}\n"))
-            .collect::<String>()
-    );
-    let out = std::process::Command::new(py)
-        .args(["-I", "-c", &script])
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    }
+    for (i, py) in pythons.iter().enumerate() {
+        let copy = path.with_extension(format!("py{i}.h5"));
+        std::fs::copy(path, &copy).unwrap();
+        let script = format!(
+            "import h5py, numpy as np\n\
+             def corders(g):\n\
+             \x20   gid = g.id\n\
+             \x20   links = {{}}\n\
+             \x20   gid.links.iterate(lambda n: links.__setitem__(n.decode(), gid.links.get_info(n).corder))\n\
+             \x20   return links, {{k: h5py.h5a.get_info(gid, k.encode()).corder for k in g.attrs}}\n\
+             with h5py.File(r'{}', 'r+') as f:\n\
+             {}",
+            copy.display(),
+            check
+                .lines()
+                .map(|l| format!("\x20   {l}\n"))
+                .collect::<String>()
+        );
+        let out = std::process::Command::new(py)
+            .args(["-I", "-c", &script])
+            .output()
+            .unwrap();
+        std::fs::remove_file(&copy).unwrap();
+        assert!(
+            out.status.success(),
+            "{py}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
 }
 
 fn copied(label: &str) -> PathBuf {
