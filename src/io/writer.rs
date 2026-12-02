@@ -1858,6 +1858,7 @@ pub(crate) enum LiveObject<'a> {
     File,
     /// A group by tree path; `/` is the root group.
     Group(&'a str),
+    /// A committed datatype by tree path.
     NamedDatatype(&'a str),
 }
 

@@ -1,6 +1,6 @@
-//! A handle is named by the path it was opened by, as `H5Iget_name` names
-//! it, not by where that path leads; every name here is the one libhdf5
-//! 1.14.6 and 2.0 give. From `fixtures/gen_handle_names.py`.
+//! A handle opens by any path to its object and is named by that path, as
+//! `H5Iget_name` names it, not by where the path leads; every name here is
+//! the one libhdf5 1.14.6 and 2.0 give. From `fixtures/gen_handle_names.py`.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -116,4 +116,31 @@ fn a_created_group_is_named_by_the_path_it_was_made_by() {
             "/eg/n6"
         ]
     );
+}
+
+/// Each open is the first of its session: a write session's view holds no
+/// committed type until one is opened.
+#[test]
+fn a_committed_type_opens_by_any_path_to_it() {
+    let want = H5File::open(fixture("handle_names"))
+        .unwrap()
+        .named_datatype("g/t")
+        .unwrap()
+        .datatype()
+        .unwrap()
+        .to_string();
+    for (path, name) in [
+        ("alias/t", "/alias/t"),
+        ("soft/t", "/soft/t"),
+        ("/alias/t", "/alias/t"),
+    ] {
+        for f in [
+            H5File::open(fixture("handle_names")).unwrap(),
+            H5File::open_rw(work_copy()).unwrap(),
+        ] {
+            let t = f.named_datatype(path).unwrap();
+            assert_eq!(t.name(), name);
+            assert_eq!(t.datatype().unwrap().to_string(), want);
+        }
+    }
 }

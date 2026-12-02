@@ -23,7 +23,8 @@ use crate::format::messages::datatype::DatatypeMessage;
 /// or [`H5Group::named_datatype`](crate::group::H5Group::named_datatype).
 pub struct H5NamedDatatype {
     file_inner: SharedInner,
-    /// The path this handle was opened by, in the file it landed in.
+    /// The tree path that path leads to in the file it landed in, which every
+    /// operation through this handle goes by.
     path: String,
     /// The path this handle was opened by, from the root, as `H5Iget_name`
     /// gives it.
@@ -42,11 +43,17 @@ impl H5NamedDatatype {
         let landing = crate::file::land(&file_inner, &path)?;
         let name = landing.name_from(parent, rel);
         let (file_inner, path) = (landing.cell, landing.path);
-        if let H5FileInner::Writer(writer) = &*borrow_inner(&file_inner) {
-            if writer.is_kept(&path) {
-                writer.open_kept(&path)?;
+        let path = match &*borrow_inner(&file_inner) {
+            H5FileInner::Reader(reader) => reader.canonical_path(&path),
+            H5FileInner::Writer(writer) => {
+                let path = writer.resolve_path(&path)?;
+                if writer.is_kept(&path) {
+                    writer.open_kept(&path)?;
+                }
+                path
             }
-        }
+            H5FileInner::Closed => path,
+        };
         let handle = Self {
             file_inner,
             path,
