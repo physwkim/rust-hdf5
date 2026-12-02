@@ -312,19 +312,21 @@ impl ReadSource {
     }
 
     /// Exactly `len` bytes at absolute offset `at`, in a fresh `Vec`, with
-    /// zeros past the file's last byte when `zeros` (the caller has already
-    /// held the read to its end of allocation) and `UnexpectedEof` there
-    /// otherwise.
+    /// zeros past the file's last byte when `zeros` and `UnexpectedEof`
+    /// there otherwise.
     ///
     /// The map gets its own copy rather than the `pread` path's
     /// zero-then-fill: the bytes are already there to be copied, and zeroing
     /// a buffer that is about to be overwritten is a second pass over it.
     fn read_vec(&self, file: &File, at: u64, len: usize, zeros: bool) -> std::io::Result<Vec<u8>> {
         #[cfg(feature = "mmap")]
-        if let Some(map) = self.map_for(len, ReadDst::Fresh) {
-            return Ok(mapped_range(map, at, len)?.to_vec());
+        if let Some(bytes) = self
+            .map_for(len, ReadDst::Fresh)
+            .and_then(|map| mapped_range(map, at, len))
+        {
+            return Ok(bytes.to_vec());
         }
-        let mut buf = vec![0u8; len];
+        let mut buf = zeroed(len)?;
         if zeros {
             pread_upto(file, at, &mut buf)?;
         } else {
@@ -344,11 +346,13 @@ impl ReadSource {
         zeros: bool,
     ) -> std::io::Result<Vec<u8>> {
         #[cfg(feature = "mmap")]
-        if let Some(map) = self.map_for(max_len, ReadDst::Fresh) {
-            let avail = (map.len() as u64).saturating_sub(at) as usize;
-            return Ok(mapped_range(map, at, max_len.min(avail))?.to_vec());
+        if let Some(bytes) = self
+            .map_for(max_len, ReadDst::Fresh)
+            .and_then(|map| mapped_range(map, at, max_len))
+        {
+            return Ok(bytes.to_vec());
         }
-        let mut buf = vec![0u8; max_len];
+        let mut buf = zeroed(max_len)?;
         let total = pread_upto(file, at, &mut buf)?;
         if !zeros {
             buf.truncate(total);
@@ -369,8 +373,11 @@ impl ReadSource {
         zeros: bool,
     ) -> std::io::Result<()> {
         #[cfg(feature = "mmap")]
-        if let Some(map) = self.map_for(buf.len(), dst) {
-            buf.copy_from_slice(mapped_range(map, at, buf.len())?);
+        if let Some(bytes) = self
+            .map_for(buf.len(), dst)
+            .and_then(|map| mapped_range(map, at, buf.len()))
+        {
+            buf.copy_from_slice(bytes);
             return Ok(());
         }
         let _ = dst;
@@ -388,9 +395,7 @@ impl ReadSource {
 enum Allocation {
     /// None is known: reads stop at the file's last byte.
     Unbound,
-    /// Every read: past it a read fails (`H5FD_read`, H5FDint.c:245-260),
-    /// and short of it a read past the file's last byte gets zeros
-    /// (`H5FD__sec2_read`, H5FDsec2.c:668).
+    /// Every read: past it a read fails (`H5FD_read`, H5FDint.c:245-260).
     Reads(u64),
     /// Only a speculative metadata load (`H5C__verify_len_eoa`): a SWMR
     /// reader's driver holds no read to it (H5FDint.c:245).
@@ -398,6 +403,13 @@ enum Allocation {
 }
 
 impl Allocation {
+    /// Whether a read past the file's last byte gets zeros, as it does
+    /// through `H5FD__sec2_read` (H5FDsec2.c:668) once an end of allocation
+    /// is known, held to reads or not.
+    fn zero_fills(self) -> bool {
+        self.loads().is_some()
+    }
+
     fn reads(self) -> Option<u64> {
         match self {
             Allocation::Reads(eoa) => Some(eoa),
@@ -426,32 +438,46 @@ fn within_eoa(at: u64, len: u64, eoa: u64) -> std::io::Result<()> {
     Ok(())
 }
 
-/// `len` bytes of `map` at absolute offset `at`, or the `UnexpectedEof` a
-/// `pread` that could not fill its buffer returns.
+/// `len` bytes of `map` at absolute offset `at`, or `None` where the map
+/// does not hold them all and the read goes to the file, which may have
+/// grown past the map or ended before it.
 ///
 /// Every mapped read comes through here, so a length or address the file
-/// itself supplied can only ever produce that error — never an out-of-bounds
-/// slice, and never the `SIGBUS` a raw pointer walk off the end of the
-/// mapping would take.
+/// itself supplied can never produce an out-of-bounds slice, nor the
+/// `SIGBUS` a raw pointer walk off the end of the mapping would take.
 #[cfg(feature = "mmap")]
-fn mapped_range(map: &memmap2::Mmap, at: u64, len: usize) -> std::io::Result<&[u8]> {
+fn mapped_range(map: &memmap2::Mmap, at: u64, len: usize) -> Option<&[u8]> {
     if len == 0 {
         // A read of nothing succeeds wherever it is asked for, which is what
         // `read_exact_at` does with an empty buffer: it fills it without
         // looking at the offset at all.
-        return Ok(&[]);
+        return Some(&[]);
     }
-    let end = at.checked_add(len as u64);
-    let range = usize::try_from(at)
-        .ok()
-        .zip(end.and_then(|e| usize::try_from(e).ok()));
-    match range.and_then(|(s, e)| map.get(s..e)) {
-        Some(slice) => Ok(slice),
-        None => Err(std::io::Error::new(
-            std::io::ErrorKind::UnexpectedEof,
-            "failed to fill whole buffer",
-        )),
+    let end = at.checked_add(len as u64)?;
+    map.get(usize::try_from(at).ok()?..usize::try_from(end).ok()?)
+}
+
+/// `len` zero bytes, or an error where `vec![0; len]` would abort: a length
+/// the file supplies is bounded by no end of allocation under SWMR read.
+fn zeroed(len: usize) -> std::io::Result<Vec<u8>> {
+    if len == 0 {
+        return Ok(Vec::new());
     }
+    let refused = || {
+        std::io::Error::new(
+            std::io::ErrorKind::OutOfMemory,
+            format!("cannot allocate {len} bytes for a read (file may be corrupt)"),
+        )
+    };
+    let layout = std::alloc::Layout::array::<u8>(len).map_err(|_| refused())?;
+    // SAFETY: `layout` is not zero-sized.
+    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
+    if ptr.is_null() {
+        return Err(refused());
+    }
+    // SAFETY: the global allocator returned `ptr` for `layout`, the layout of
+    // `len` bytes, and every one of them is initialized to zero.
+    Ok(unsafe { Vec::from_raw_parts(ptr, len, len) })
 }
 
 /// Upper bound on the buffered range, as `H5F_ACCUM_MAX_SIZE` bounds
@@ -1032,13 +1058,11 @@ impl FileHandle {
     /// Read exactly `len` bytes starting at the given byte offset.
     pub fn read_at(&self, offset: u64, len: usize) -> std::io::Result<Vec<u8>> {
         self.flush()?;
-        // `offset`/`len` are often file-derived; reject a request past the
-        // end of allocation, or of the file, before allocating, so a corrupt
-        // size field cannot drive an unbounded allocation.
         let start = self.abs(offset)?;
-        match self.alloc.reads() {
-            Some(eoa) => within_eoa(start, len as u64, eoa)?,
-            None => {
+        match self.alloc {
+            Allocation::Reads(eoa) => within_eoa(start, len as u64, eoa)?,
+            Allocation::Loads(_) => {}
+            Allocation::Unbound => {
                 let file_len = self.source.len(&self.file)?;
                 if start.checked_add(len as u64).is_none_or(|e| e > file_len) {
                     return Err(std::io::Error::new(
@@ -1049,7 +1073,7 @@ impl FileHandle {
             }
         }
         self.source
-            .read_vec(&self.file, start, len, self.alloc.reads().is_some())
+            .read_vec(&self.file, start, len, self.alloc.zero_fills())
     }
 
     /// Read exactly `buf.len()` bytes at `offset` directly into `buf`.
@@ -1078,35 +1102,37 @@ impl FileHandle {
     ) -> std::io::Result<()> {
         self.flush()?;
         let at = self.abs(offset)?;
-        let eoa = self.alloc.reads();
-        if let Some(eoa) = eoa {
+        if let Some(eoa) = self.alloc.reads() {
             within_eoa(at, buf.len() as u64, eoa)?;
         }
         self.source
-            .read_exact_into(&self.file, at, buf, dst, eoa.is_some())
+            .read_exact_into(&self.file, at, buf, dst, self.alloc.zero_fills())
     }
 
     /// Read up to `max_len` bytes starting at the given byte offset, as
-    /// many as the end of allocation, or of the file, leaves. One that
-    /// starts at or past the end of allocation fails as [`read_at`] does.
+    /// many as the end of allocation, or of the file, leaves where it binds
+    /// reads. One that starts at or past the end of allocation fails as
+    /// [`read_at`] does.
     ///
     /// [`read_at`]: Self::read_at
     pub fn read_at_most(&self, offset: u64, max_len: usize) -> std::io::Result<Vec<u8>> {
         self.flush()?;
         let start = self.abs(offset)?;
-        let eoa = self.alloc.reads();
-        let end = match eoa {
-            Some(eoa) => {
+        let end = match self.alloc {
+            Allocation::Reads(eoa) => {
                 if start >= eoa {
                     within_eoa(start, max_len as u64, eoa)?;
                 }
-                eoa
+                Some(eoa)
             }
-            None => self.source.len(&self.file)?,
+            Allocation::Loads(_) => None,
+            Allocation::Unbound => Some(self.source.len(&self.file)?),
         };
-        let max_len = (max_len as u64).min(end.saturating_sub(start)) as usize;
+        let max_len = end.map_or(max_len, |end| {
+            (max_len as u64).min(end.saturating_sub(start)) as usize
+        });
         self.source
-            .read_vec_upto(&self.file, start, max_len, eoa.is_some())
+            .read_vec_upto(&self.file, start, max_len, self.alloc.zero_fills())
     }
 
     /// Load the metadata object at `offset` as libhdf5 loads one it cannot
@@ -1145,7 +1171,7 @@ impl FileHandle {
         let len = (initial as u64).min(end.saturating_sub(start)) as usize;
         let mut image =
             self.source
-                .read_vec_upto(&self.file, start, len, self.alloc.reads().is_some())?;
+                .read_vec_upto(&self.file, start, len, self.alloc.zero_fills())?;
         let actual = final_len(&image);
         if actual > image.len() {
             if let Some(eoa) = eoa {
@@ -1181,7 +1207,8 @@ impl FileHandle {
     }
 
     /// From here on, refuse speculative loads past `eoa` (absolute), as a
-    /// SWMR reader does, and no other read.
+    /// SWMR reader does, and no other read; a read past the file's last
+    /// byte gets zeros.
     pub(crate) fn hold_loads(&mut self, eoa: u64) {
         self.alloc = Allocation::Loads(eoa);
     }
@@ -1324,7 +1351,7 @@ impl FileHandle {
         let len = self
             .source
             .len(&self.file)?
-            .max(self.alloc.reads().unwrap_or(0));
+            .max(self.alloc.loads().unwrap_or(0));
         Ok(len.saturating_sub(self.base))
     }
 
@@ -2036,7 +2063,15 @@ mod read_source_tests {
         let mut handle = FileHandle::open_read(&path).unwrap();
         handle.hold_loads(4);
         assert_eq!(handle.read_at(2, 6).unwrap(), [3, 4, 5, 6, 7, 8]);
-        assert_eq!(handle.read_at_most(4, 64).unwrap(), [5, 6, 7, 8]);
+        assert_eq!(handle.read_at(6, 4).unwrap(), [7, 8, 0, 0]);
+        let mut buf = [9u8; 4];
+        handle
+            .read_exact_at_into(6, &mut buf, ReadDst::Reused)
+            .unwrap();
+        assert_eq!(buf, [7, 8, 0, 0]);
+        let mut want = vec![5, 6, 7, 8];
+        want.resize(64, 0);
+        assert_eq!(handle.read_at_most(4, 64).unwrap(), want);
         assert_eq!(handle.load_speculative(0, 64, |_| 4).unwrap(), [1, 2, 3, 4]);
         assert_eq!(
             handle
@@ -2055,12 +2090,50 @@ mod read_source_tests {
         handle.hold_loads(16);
         assert_eq!(
             handle.load_speculative(4, 64, |b| b.len()).unwrap(),
-            [5, 6, 7, 8]
+            [5, 6, 7, 8, 0, 0, 0, 0, 0, 0, 0, 0]
         );
         assert_eq!(
-            handle.load_speculative(4, 2, |_| 6).unwrap_err().kind(),
-            std::io::ErrorKind::UnexpectedEof
+            handle.load_speculative(4, 2, |_| 6).unwrap(),
+            [5, 6, 7, 8, 0, 0]
         );
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_read_past_the_map_reads_the_file_as_it_now_stands() {
+        let d = dir("past_map");
+        let path = d.join("f.bin");
+        std::fs::write(&path, [1, 2, 3, 4]).unwrap();
+        for loads in [false, true] {
+            let mut handle = FileHandle::open_read(&path).unwrap();
+            assert_eq!(handle.is_mapped(), cfg!(feature = "mmap"));
+            if loads {
+                handle.hold_loads(4);
+            } else {
+                handle.hold_reads(12);
+            }
+            {
+                use std::io::Write;
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(&path)
+                    .unwrap();
+                f.write_all(&[5, 6]).unwrap();
+            }
+            assert_eq!(handle.read_at(2, 6).unwrap(), [3, 4, 5, 6, 0, 0], "{loads}");
+            let mut buf = [9u8; 6];
+            handle
+                .read_exact_at_into(2, &mut buf, ReadDst::Reused)
+                .unwrap();
+            assert_eq!(buf, [3, 4, 5, 6, 0, 0], "{loads}");
+            assert_eq!(
+                handle.read_at_most(2, 6).unwrap(),
+                [3, 4, 5, 6, 0, 0],
+                "{loads}"
+            );
+            drop(handle);
+            std::fs::write(&path, [1, 2, 3, 4]).unwrap();
+        }
         let _ = std::fs::remove_dir_all(&d);
     }
 }
