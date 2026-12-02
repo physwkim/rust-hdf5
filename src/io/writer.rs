@@ -1086,6 +1086,11 @@ pub struct ReopenedHeader {
     /// Its old fill value message (type 0x04), flags and body. libhdf5 writes
     /// one only as it creates a dataset (`H5D__update_oh_info`).
     pub fill_old: Option<(u8, Vec<u8>)>,
+    /// Its filter pipeline message body. libhdf5 never encodes a stored one
+    /// again, so the filter names it carries stay, where an encode would
+    /// write the names the filters are registered under (H5Opline.c:310-315
+    /// at eeba6ab8).
+    pub pipeline: Option<Vec<u8>>,
 }
 
 /// Metadata for a dataset being written.
@@ -3541,6 +3546,7 @@ struct DatasetParts {
     fill_old: Option<(u8, Vec<u8>)>,
     layout: crate::format::messages::data_layout::DataLayoutMessage,
     filter_pipeline: Option<FilterPipeline>,
+    pipeline_message: Option<Vec<u8>>,
     fill: Fill,
     /// The fill-value message's write-time byte, preserved across a
     /// rewrite the same way `fill` is — an appended-to dataset must
@@ -3843,6 +3849,7 @@ impl<'a> ReopenWalk<'a> {
         let mut dataspace = None;
         let mut layout_bytes = None;
         let mut filter_pipeline = None;
+        let mut pipeline_message = None;
         let mut fill = None;
         let mut old_fill = None;
         let mut external = None;
@@ -3921,6 +3928,7 @@ impl<'a> ReopenWalk<'a> {
                     let (p, _) = consume!(FilterPipeline::decode(&msg.data), "filter pipeline");
                     if !p.filters.is_empty() {
                         filter_pipeline = Some(p);
+                        pipeline_message = Some(msg.data.clone());
                     }
                 }
                 MSG_FILL_VALUE => {
@@ -4114,6 +4122,7 @@ impl<'a> ReopenWalk<'a> {
                     fill_old: old_fill.map(|m| (m.flags, m.data.clone())),
                     layout,
                     filter_pipeline,
+                    pipeline_message,
                     fill,
                     fill_write_time,
                     alloc_time,
@@ -4270,6 +4279,7 @@ fn rebuild_dataset(
         fill_old,
         layout: dl,
         filter_pipeline: fp,
+        pipeline_message,
         fill,
         fill_write_time,
         alloc_time,
@@ -4289,6 +4299,7 @@ fn rebuild_dataset(
         reopened: Some(ReopenedHeader {
             format: read_format,
             fill_old,
+            pipeline: pipeline_message,
         }),
         external,
         virtual_storage: None,
@@ -23049,12 +23060,12 @@ impl Hdf5Writer {
         // so it can never be rewritten in place.
         if let Some(ref pipeline) = m.filter_pipeline {
             if !pipeline.filters.is_empty() {
-                let (flags, filter_msg) = self.share_message(
-                    owner,
-                    MSG_FILTER_PIPELINE,
-                    MSG_FLAG_CONSTANT,
-                    pipeline.encode_for(format),
-                );
+                let body = match m.reopened.as_ref().and_then(|r| r.pipeline.clone()) {
+                    Some(found) => found,
+                    None => pipeline.encode_for(format),
+                };
+                let (flags, filter_msg) =
+                    self.share_message(owner, MSG_FILTER_PIPELINE, MSG_FLAG_CONSTANT, body);
                 header.add_message(MSG_FILTER_PIPELINE, flags, filter_msg);
             }
         }

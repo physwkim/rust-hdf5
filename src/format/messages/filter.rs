@@ -78,18 +78,19 @@ pub const FLAG_OPTIONAL: u16 = 1;
 /// `H5Pset_fletcher32`.
 pub const FLAG_MANDATORY: u16 = 0;
 
-/// The name libhdf5 registers a filter under, for the filters libhdf5
-/// registers itself — the `H5Z_class2_t` name field of `H5Z_DEFLATE`,
-/// `H5Z_SHUFFLE`, `H5Z_FLETCHER32`, `H5Z_SZIP`, `H5Z_NBIT` and
-/// `H5Z_SCALEOFFSET`.
-///
-/// Only these. Everything at or above `H5Z_FILTER_RESERVED` (256,
-/// H5Zpublic.h:84) is a third-party filter whose registered name belongs to
-/// the plugin that registers it, and this crate does not know what the reader
-/// on the other side will have loaded — a guessed name would be a claim about
-/// someone else's plugin. `None` is what a version-1 pipeline writes as a
-/// zero name length, exactly as `H5O__pline_encode` does when `H5Z_find`
-/// resolves nothing.
+/// The name a filter is registered under: libhdf5's own (the `H5Z_class2_t`
+/// name of `H5Z_DEFLATE`, `H5Z_SHUFFLE`, `H5Z_FLETCHER32`, `H5Z_SZIP`,
+/// `H5Z_NBIT` and `H5Z_SCALEOFFSET`), h5py 3.15.1's LZF (lzf/lzf_filter.c:75),
+/// and each plugin hdf5plugin 6.0.0 registers (lib/bitshuffle/src/
+/// bshuf_h5filter.c:243, lib/hdf5-blosc/src/blosc_filter.c:50,
+/// lib/HDF5-Blosc2/src/blosc2_filter.c:73, lib/H5Zbzip2_plugin.c:20,
+/// lib/LZ4/H5Zlz4.c:48, lib/HDF5Plugin-Zstandard/zstd_h5plugin.c:68,
+/// lib/H5Z-ZFP/src/H5Zzfp.c:106-108, lib/SZ/hdf5-filter/H5Z-SZ/src/H5Z_SZ.c:30,
+/// lib/SZ3/tools/H5Z-SZ3/src/H5Z_SZ3.cpp:34, lib/H5Z-SPERR/src/h5z-sperr.c:568,
+/// lib/fcidecomp/src/fcidecomp/fcicomp-H5Zjpegls/src/H5Zjpegls.c:41).
+/// `H5O__pline_encode` writes it when the message carries no name of its own
+/// (H5Opline.c:310-315 at eeba6ab8); `None`, a zero name length, is what it
+/// writes when `H5Z_find` resolves nothing.
 fn registered_name(id: u16) -> Option<&'static str> {
     match id {
         FILTER_DEFLATE => Some("deflate"),
@@ -98,6 +99,20 @@ fn registered_name(id: u16) -> Option<&'static str> {
         FILTER_SZIP => Some("szip"),
         FILTER_NBIT => Some("nbit"),
         FILTER_SCALEOFFSET => Some("scaleoffset"),
+        FILTER_BZIP2 => Some("bzip2"),
+        FILTER_LZF => Some("lzf"),
+        FILTER_BLOSC => Some("blosc"),
+        FILTER_LZ4 => {
+            Some("HDF5 lz4 filter; see http://www.hdfgroup.org/services/contributions.html")
+        }
+        FILTER_BSHUF => Some("bitshuffle; see https://github.com/kiyo-masui/bitshuffle"),
+        FILTER_ZFP => Some("H5Z-ZFP-1.1.1 (ZFP-1.0.1)"),
+        FILTER_ZSTD => Some("Zstandard compression: http://www.zstd.net"),
+        32017 => Some("SZ compressor/decompressor for floating-point data."),
+        32018 => Some("HDF5 JPEG-LS filter"),
+        32024 => Some("SZ3 compressor/decompressor for floating-point data."),
+        FILTER_BLOSC2 => Some("blosc2"),
+        32028 => Some("H5Z-SPERR"),
         _ => None,
     }
 }
@@ -405,11 +420,12 @@ impl FilterPipeline {
             // Filter ID
             buf.extend_from_slice(&f.id.to_le_bytes());
 
-            // For filter IDs >= 256 (user-defined), a name string follows.
-            // Predefined filters (< 256) have no name.
+            // Only a filter at or above `H5Z_FILTER_RESERVED` has a name
+            // length and name (H5Opline.c:300 at eeba6ab8), unpadded.
+            let name = registered_name(f.id).filter(|_| f.id >= 256);
             if f.id >= 256 {
-                // Name length = 0 (no name for now)
-                buf.extend_from_slice(&0u16.to_le_bytes());
+                let name_len = name.map_or(0, |n| n.len() + 1);
+                buf.extend_from_slice(&(name_len as u16).to_le_bytes());
             }
 
             // Flags
@@ -417,6 +433,11 @@ impl FilterPipeline {
 
             // Number of client data values
             buf.extend_from_slice(&(f.cd_values.len() as u16).to_le_bytes());
+
+            if let Some(name) = name {
+                buf.extend_from_slice(name.as_bytes());
+                buf.push(0);
+            }
 
             // Client data values
             for &cd in &f.cd_values {
@@ -3907,10 +3928,10 @@ mod tests {
     /// `H5Z_find` resolves nothing — and the client-data padding still
     /// applies.
     #[test]
-    fn version_1_names_only_the_filters_libhdf5_registers() {
+    fn version_1_names_only_registered_filters() {
         let pipeline = FilterPipeline {
             filters: vec![Filter {
-                id: FILTER_ZSTD,
+                id: 40000,
                 flags: 0,
                 cd_values: vec![3],
             }],
@@ -3918,7 +3939,7 @@ mod tests {
         assert_eq!(
             pipeline.encode_v1(),
             b"\x01\x01\x00\x00\x00\x00\x00\x00\
-              \x0f\x7d\x00\x00\x00\x00\x01\x00\
+              \x40\x9c\x00\x00\x00\x00\x01\x00\
               \x03\x00\x00\x00\x00\x00\x00\x00"
         );
         let (decoded, consumed) = FilterPipeline::decode(&pipeline.encode_v1()).unwrap();
