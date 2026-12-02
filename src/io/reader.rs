@@ -1475,6 +1475,15 @@ impl<'r> FileAttr<'r> {
         self.owner.attr_string_value(self.message)
     }
 
+    /// The value's variable-length elements, each resolved through the
+    /// global heap to its object's bytes.
+    pub(crate) fn vlen_objects(self) -> IoResult<Vec<Vec<u8>>> {
+        let count = self.message.dataspace.element_count().unwrap_or(u64::MAX);
+        let count = usize::try_from(count).unwrap_or(usize::MAX);
+        self.owner
+            .vlen_objects_in(&self.message.data, count, &self.message.name)
+    }
+
     /// The value as reference elements.
     pub fn references(self) -> IoResult<Vec<Reference>> {
         self.owner
@@ -8300,10 +8309,17 @@ impl Hdf5Reader {
             _ => self.read_dataset_raw_at(origin, pos, view)?,
         };
 
+        self.vlen_objects_in(&raw, total_elements, name)
+    }
+
+    /// The first `count` variable-length references in `raw`, each resolved
+    /// through the global heap to its object's bytes, an empty `Vec` for an
+    /// undefined one; `owner` names what holds them in an error.
+    fn vlen_objects_in(&self, raw: &[u8], count: usize, owner: &str) -> IoResult<Vec<Vec<u8>>> {
         let ref_size = vlen_reference_size(&self.meta.ctx);
         // The extent is the file's claim; the loop below stops at the image
         // it actually read, so the reservation is bounded by that image.
-        let mut items: Vec<Vec<u8>> = Vec::with_capacity(total_elements.min(raw.len() / ref_size));
+        let mut items: Vec<Vec<u8>> = Vec::with_capacity(count.min(raw.len() / ref_size));
 
         // Cache global heap collections to avoid re-reading.
         // Store as (collection, index→offset lookup) for O(1) object access.
@@ -8312,7 +8328,7 @@ impl Hdf5Reader {
             (GlobalHeapCollection, std::collections::HashMap<u16, usize>),
         > = std::collections::HashMap::new();
 
-        for i in 0..total_elements {
+        for i in 0..count {
             let offset = i * ref_size;
             if offset + ref_size > raw.len() {
                 break;
@@ -8342,14 +8358,14 @@ impl Hdf5Reader {
             let idx = u16::try_from(obj_index).map_err(|_| {
                 crate::io::IoError::InvalidState(format!(
                     "global heap object index {obj_index} does not fit the 16-bit on-disk field \
-                     (element {i} of \"{name}\")"
+                     (element {i} of \"{owner}\")"
                 ))
             })?;
             let (coll, lookup) = &heap_cache[&collection_addr];
             let &oi = lookup.get(&idx).ok_or_else(|| {
                 crate::io::IoError::InvalidState(format!(
                     "global heap object {idx} not found in the collection at address \
-                     {collection_addr:#x} (element {i} of \"{name}\")"
+                     {collection_addr:#x} (element {i} of \"{owner}\")"
                 ))
             })?;
             items.push(coll.objects[oi].data.clone());

@@ -415,7 +415,8 @@ impl H5Attribute {
     ///
     /// Handles both fixed-length string attributes and variable-length
     /// string attributes (h5py's default), resolving a vlen value through
-    /// the global heap.
+    /// the global heap. An array attribute is read by
+    /// [`read_strings`](Self::read_strings).
     pub fn read_string(&self) -> Result<String> {
         let opened = self.read_attr.as_ref().ok_or_else(|| {
             Hdf5Error::InvalidState("attribute has no read data (write-mode handle?)".into())
@@ -440,6 +441,57 @@ impl H5Attribute {
                 Ok(crate::io::reader::fixed_string_attr_value(&opened.message)?)
             }
         }
+    }
+
+    /// Read a string attribute, fixed-width or variable-length, scalar or
+    /// array, as one `String` per element in row-major order (none for the
+    /// NULL dataspace), by the padding and character-set rules of
+    /// [`H5Dataset::read_strings`](crate::dataset::H5Dataset::read_strings):
+    /// an element its character set does not allow is an error naming it.
+    ///
+    /// ```no_run
+    /// # use rust_hdf5::H5File;
+    /// let file = H5File::open("labels.h5").unwrap();
+    /// let names = file.attr("channels").unwrap().read_strings().unwrap();
+    /// ```
+    pub fn read_strings(&self) -> Result<Vec<String>> {
+        self.read_strings_inner(false)
+    }
+
+    /// [`read_strings`](Self::read_strings), but bytes that do not decode
+    /// under the attribute's character set become U+FFFD instead of an error,
+    /// as [`H5Dataset::read_strings_lossy`](crate::dataset::H5Dataset::read_strings_lossy)
+    /// does.
+    pub fn read_strings_lossy(&self) -> Result<Vec<String>> {
+        self.read_strings_inner(true)
+    }
+
+    fn read_strings_inner(&self, lossy: bool) -> Result<Vec<String>> {
+        let opened = self.read_attr.as_ref().ok_or_else(|| {
+            Hdf5Error::InvalidState("attribute has no read data (write-mode handle?)".into())
+        })?;
+        crate::dataset::decode_strings(
+            &opened.message.datatype,
+            lossy,
+            "attributes",
+            || {
+                let inner = borrow_inner(&self.file_inner)?;
+                match &*inner {
+                    H5FileInner::Reader(reader) => Ok(reader
+                        .attr_on(&opened.object, &opened.message)?
+                        .vlen_objects()?),
+                    H5FileInner::Writer(writer) => {
+                        writer.read_live_object(crate::io::writer::LiveObject::File, |reader| {
+                            Ok(reader
+                                .attr_in_file(reader, &opened.message)
+                                .vlen_objects()?)
+                        })
+                    }
+                    H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".into())),
+                }
+            },
+            || Ok(opened.message.data.clone()),
+        )
     }
 
     /// Return the attribute datatype as parsed from the file (read mode only).

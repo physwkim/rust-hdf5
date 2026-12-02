@@ -1611,6 +1611,52 @@ fn trim_fixed_string(elem: &[u8], padding: u8, index: usize) -> Result<&[u8]> {
     })
 }
 
+/// The single owner of string decoding for both string datatypes, for
+/// datasets and attributes alike (`what`): `vlen` gives a variable-length
+/// string's element bytes and `fixed` a fixed-length one's image, while the
+/// padding and character-set rules that turn them into a `String` are the
+/// same.
+pub(crate) fn decode_strings(
+    datatype: &DatatypeMessage,
+    lossy: bool,
+    what: &str,
+    vlen: impl FnOnce() -> Result<Vec<Vec<u8>>>,
+    fixed: impl FnOnce() -> Result<Vec<u8>>,
+) -> Result<Vec<String>> {
+    match *datatype {
+        DatatypeMessage::VarLenString { charset, .. } => vlen()?
+            .iter()
+            .enumerate()
+            .map(|(i, bytes)| decode_string(bytes, charset, lossy, i))
+            .collect(),
+        DatatypeMessage::FixedString {
+            size,
+            padding,
+            charset,
+        } => {
+            let width = size as usize;
+            if width == 0 {
+                // A corrupt file can declare it; `chunks_exact(0)` panics.
+                return Err(Hdf5Error::InvalidState(
+                    "fixed-string datatype has zero width".into(),
+                ));
+            }
+            // A dataset's image is `product(dims) * width` bytes, and an
+            // attribute's value as many, so `chunks_exact` leaves no remainder.
+            fixed()?
+                .chunks_exact(width)
+                .enumerate()
+                .map(|(i, elem)| {
+                    decode_string(trim_fixed_string(elem, padding, i)?, charset, lossy, i)
+                })
+                .collect()
+        }
+        ref other => Err(Hdf5Error::InvalidState(format!(
+            "read_strings is only for string {what}, this one is {other:?}"
+        ))),
+    }
+}
+
 /// Decode one string element's bytes under the datatype's character set.
 ///
 /// `lossy` replaces what it cannot decode with U+FFFD instead of failing;
@@ -4046,46 +4092,17 @@ impl H5Dataset {
         self.read_strings_inner(true)
     }
 
-    /// The single owner of string decoding for both string datatypes: the
-    /// element bytes are found differently, the padding and character-set
-    /// rules that turn them into a `String` are the same.
     fn read_strings_inner(&self, lossy: bool) -> Result<Vec<String>> {
         self.read_with(|reader, name| {
             let found = reader.locate(name)?;
             let view = found.read_view()?;
-            match found.info().datatype.clone() {
-                DatatypeMessage::VarLenString { charset, .. } => found
-                    .read_vlen_objects(&view)?
-                    .iter()
-                    .enumerate()
-                    .map(|(i, bytes)| decode_string(bytes, charset, lossy, i))
-                    .collect(),
-                DatatypeMessage::FixedString {
-                    size,
-                    padding,
-                    charset,
-                } => {
-                    let width = size as usize;
-                    if width == 0 {
-                        // A corrupt file can declare it; `chunks_exact(0)` panics.
-                        return Err(Hdf5Error::InvalidState(
-                            "fixed-string datatype has zero width".into(),
-                        ));
-                    }
-                    // `read_dataset_raw` returns `product(dims) * width` bytes,
-                    // so `chunks_exact` leaves no remainder.
-                    let raw = found.read_raw(&view)?;
-                    raw.chunks_exact(width)
-                        .enumerate()
-                        .map(|(i, elem)| {
-                            decode_string(trim_fixed_string(elem, padding, i)?, charset, lossy, i)
-                        })
-                        .collect()
-                }
-                other => Err(Hdf5Error::InvalidState(format!(
-                    "read_strings is only for string datasets, this one is {other:?}"
-                ))),
-            }
+            decode_strings(
+                &found.info().datatype,
+                lossy,
+                "datasets",
+                || Ok(found.read_vlen_objects(&view)?),
+                || Ok(found.read_raw(&view)?),
+            )
         })
     }
 
