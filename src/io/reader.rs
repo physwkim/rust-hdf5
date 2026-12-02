@@ -2818,13 +2818,8 @@ pub(crate) fn check_hyperslab_read(dims: &[u64], hyperslab: &RegularHyperslab) -
             "start/stride/count/block length must match dataset rank".into(),
         ));
     }
-    if stride.contains(&0) {
-        return Err(crate::io::IoError::InvalidState(
-            "hyperslab stride must be nonzero in every dimension".into(),
-        ));
-    }
-    hyperslab.check()?;
-    if count.contains(&0) || block.contains(&0) {
+    hyperslab.check_args()?;
+    if hyperslab.selects_none() {
         return Ok(());
     }
     let span: Vec<u64> = (0..rank)

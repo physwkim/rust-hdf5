@@ -121,10 +121,13 @@ impl RegularHyperslab {
         r
     }
 
-    /// Refuse blocks that overlap, as `H5S_select_hyperslab` does for every
-    /// regular hyperslab, a caller's or one a file stores (H5Shyper.c:10036-10038
-    /// at eeba6ab8).
+    /// Refuse what `H5S_select_hyperslab` refuses of every regular hyperslab,
+    /// a caller's or one a file stores, one dimension at a time as it does
+    /// (H5Shyper.c:10035-10077 at eeba6ab8): blocks that overlap, a second
+    /// unlimited dimension, or one unlimited in both count and block. A zero
+    /// count or block ends the check, the selection being none from there.
     pub(crate) fn check(&self) -> Result<(), HyperslabError> {
+        let mut unlim = None;
         for (dim, ((&stride, &count), &block)) in self
             .stride
             .iter()
@@ -135,17 +138,49 @@ impl RegularHyperslab {
             if count > 1 && stride < block {
                 return Err(HyperslabError::Overlap { dim, stride, block });
             }
+            if count == 0 || block == 0 {
+                return Ok(());
+            }
+            if count == UNLIMITED || block == UNLIMITED {
+                if let Some(first) = unlim {
+                    return Err(HyperslabError::SecondUnlimited { first, dim });
+                }
+                if count == block {
+                    return Err(HyperslabError::BothUnlimited { dim });
+                }
+                unlim = Some(dim);
+            }
         }
         Ok(())
     }
 
+    /// Refuse what `H5Sselect_hyperslab` refuses of a caller's hyperslab: a
+    /// zero stride in any dimension (H5Shyper.c:10366-10369 at eeba6ab8),
+    /// then what [`check`](Self::check) refuses.
+    pub(crate) fn check_args(&self) -> Result<(), HyperslabError> {
+        if let Some(dim) = self.stride.iter().position(|&s| s == 0) {
+            return Err(HyperslabError::ZeroStride { dim });
+        }
+        self.check()
+    }
+
     /// The one dimension whose `count` or `block` is [`UNLIMITED`], or `None`
-    /// when the selection is bounded — `H5S_get_select_unlim_dim`, which
-    /// returns a single dimension because `H5Sselect_hyperslab` refuses a
-    /// second unlimited one.
+    /// when the selection is bounded or selects nothing —
+    /// `H5S_get_select_unlim_dim`, which returns a single dimension because
+    /// `H5Sselect_hyperslab` refuses a second unlimited one.
     pub fn unlim_dim(&self) -> Option<usize> {
+        if self.selects_none() {
+            return None;
+        }
         (0..self.count.len())
             .find(|&d| self.count[d] == UNLIMITED || self.block.get(d) == Some(&UNLIMITED))
+    }
+
+    /// Whether a zero count or block makes this the none selection, which
+    /// `H5S_select_hyperslab` turns it into whatever its other dimensions
+    /// hold (H5Shyper.c:10041-10049 at eeba6ab8).
+    pub(crate) fn selects_none(&self) -> bool {
+        self.count.contains(&0) || self.block.contains(&0)
     }
 
     /// The `(count, block)` this dimension takes once its extent is known —
@@ -378,6 +413,12 @@ pub(crate) enum HyperslabError {
     },
     /// More than one block, each wider than the stride between them, in `dim`.
     Overlap { dim: usize, stride: u64, block: u64 },
+    /// A caller's stride of 0 in `dim`.
+    ZeroStride { dim: usize },
+    /// `dim` is unlimited after `first` already is.
+    SecondUnlimited { first: usize, dim: usize },
+    /// Both count and block are unlimited in `dim`.
+    BothUnlimited { dim: usize },
     /// A point selection that lists no point.
     NoPoints,
 }
@@ -404,6 +445,17 @@ impl std::fmt::Display for HyperslabError {
             Self::Overlap { dim, stride, block } => write!(
                 f,
                 "hyperslab blocks overlap in dimension {dim}: stride {stride} is less than block {block}"
+            ),
+            Self::ZeroStride { dim } => {
+                write!(f, "invalid stride==0 value in dimension {dim}")
+            }
+            Self::SecondUnlimited { first, dim } => write!(
+                f,
+                "cannot have more than one unlimited dimension in selection: dimensions {first} and {dim}"
+            ),
+            Self::BothUnlimited { dim } => write!(
+                f,
+                "count and block cannot both be unlimited in dimension {dim}"
             ),
             Self::NoPoints => write!(
                 f,
@@ -567,7 +619,7 @@ impl Selection {
             Selection::Hyperslab {
                 form: Hyperslab::Regular(r),
                 ..
-            } => r.check(),
+            } => r.check_args(),
             Selection::Points(p) => p.check(),
             _ => Ok(()),
         }
@@ -1092,7 +1144,7 @@ fn encode_regular_hyperslab(
 ) -> FormatResult<Vec<u8>> {
     check_rank(rank, "hyperslab")?;
     check_regular_rank(rank, r)?;
-    if r.count.contains(&0) || r.block.contains(&0) {
+    if r.selects_none() {
         return Ok(encode_all_none(SEL_NONE));
     }
     let r = r.stored();
@@ -1158,13 +1210,13 @@ const MAX_REGULAR_BOXES: u64 = 1 << 20;
 
 fn regular_hyperslab_to_boxes(r: &RegularHyperslab) -> FormatResult<Vec<(Vec<u64>, Vec<u64>)>> {
     let rank = r.start.len();
+    if r.selects_none() {
+        return Ok(Vec::new());
+    }
     if r.count.contains(&UNLIMITED) || r.block.contains(&UNLIMITED) {
         return Err(FormatError::UnsupportedFeature(
             "unlimited (H5S_UNLIMITED) regular hyperslab dimension".into(),
         ));
-    }
-    if r.count.contains(&0) || r.block.contains(&0) {
-        return Ok(Vec::new());
     }
     let total_boxes = r
         .count
