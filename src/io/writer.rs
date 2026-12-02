@@ -984,6 +984,9 @@ pub struct ReopenedHeader {
     /// Its old fill value message (type 0x04), flags and body. libhdf5 writes
     /// one only as it creates a dataset (`H5D__update_oh_info`).
     pub fill_old: Option<(u8, Vec<u8>)>,
+    /// Its layout's `H5O_LAYOUT_CHUNK_DONT_FILTER_PARTIAL_BOUND_CHUNKS`, which
+    /// `H5Pset_chunk_opts` sets at create and this writer never does.
+    pub dont_filter_partial_bound_chunks: bool,
 }
 
 /// Metadata for a dataset being written.
@@ -1149,6 +1152,58 @@ impl DatasetInfo {
     /// every storage-form test asks, asked in one place.
     pub(crate) fn is_chunked(&self) -> bool {
         self.chunk_index_kind().is_some()
+    }
+
+    fn chunk_dims(&self) -> Option<&[u64]> {
+        let dims = match self.chunk_index_kind()? {
+            ChunkIndexKind::ExtensibleArray => &self.chunked.as_ref()?.chunk_dims,
+            ChunkIndexKind::FixedArray => &self.fixed_array.as_ref()?.chunk_dims,
+            ChunkIndexKind::BtreeV2 => &self.btree_v2.as_ref()?.chunk_dims,
+            ChunkIndexKind::Implicit => &self.implicit.as_ref()?.chunk_dims,
+            ChunkIndexKind::SingleChunk => &self.single_chunk.as_ref()?.chunk_dims,
+            ChunkIndexKind::BtreeV1 => &self.btree_v1.as_ref()?.chunk_dims,
+        };
+        Some(dims)
+    }
+
+    fn dont_filter_partial_bound_chunks(&self) -> bool {
+        self.reopened
+            .as_ref()
+            .is_some_and(|r| r.dont_filter_partial_bound_chunks)
+    }
+
+    /// The pipeline the chunk at grid `coords` is stored through under the
+    /// current extent ([`chunk_grid::chunk_pipeline`]).
+    ///
+    /// [`chunk_grid::chunk_pipeline`]: crate::io::chunk_grid::chunk_pipeline
+    pub(crate) fn chunk_pipeline(&self, coords: &[u64]) -> Option<&FilterPipeline> {
+        self.chunk_pipeline_at(&self.dataspace.dims, coords)
+    }
+
+    /// [`chunk_pipeline`](Self::chunk_pipeline) under extent `dims`.
+    fn chunk_pipeline_at(&self, dims: &[u64], coords: &[u64]) -> Option<&FilterPipeline> {
+        crate::io::chunk_grid::chunk_pipeline(
+            self.filter_pipeline.as_ref(),
+            self.dont_filter_partial_bound_chunks(),
+            dims,
+            self.chunk_dims().unwrap_or_default(),
+            coords,
+        )
+    }
+
+    /// [`chunk_pipeline`](Self::chunk_pipeline) of the chunk an extensible
+    /// array records under index-grid slot `slot`.
+    fn slot_pipeline(&self, slot: u64) -> IoResult<Option<&FilterPipeline>> {
+        if !self.dont_filter_partial_bound_chunks() {
+            return Ok(self.filter_pipeline.as_ref());
+        }
+        let coords = crate::io::chunk_grid::coords_of(
+            &self.dataspace.dims,
+            self.dataspace.max_dims.as_deref(),
+            self.chunk_dims().unwrap_or_default(),
+            slot,
+        )?;
+        Ok(self.chunk_pipeline(&coords))
     }
 
     fn contiguous_size(&self) -> u64 {
@@ -1326,6 +1381,7 @@ impl DatasetInfo {
                 chunked.earray_params.clone(),
                 chunked.ea_header_addr,
             )
+            .with_dont_filter_partial_bound_chunks(self.dont_filter_partial_bound_chunks())
         } else if let Some(ref fa) = self.fixed_array {
             DataLayoutMessage::chunked_v4_farray(
                 self.layout_version,
@@ -1333,6 +1389,7 @@ impl DatasetInfo {
                 fa.farray_params.clone(),
                 fa.fa_header_addr,
             )
+            .with_dont_filter_partial_bound_chunks(self.dont_filter_partial_bound_chunks())
         } else if let Some(ref bt2) = self.btree_v2 {
             DataLayoutMessage::chunked_v4_btree_v2(
                 self.layout_version,
@@ -1344,12 +1401,14 @@ impl DatasetInfo {
                 },
                 bt2.bt2_header_addr,
             )
+            .with_dont_filter_partial_bound_chunks(self.dont_filter_partial_bound_chunks())
         } else if let Some(ref imp) = self.implicit {
             DataLayoutMessage::chunked_v4_implicit(
                 self.layout_version,
                 layout_dims(&imp.chunk_dims),
                 imp.data_addr,
             )
+            .with_dont_filter_partial_bound_chunks(self.dont_filter_partial_bound_chunks())
         } else if let Some(ref sc) = self.single_chunk {
             let dims = layout_dims(&sc.chunk_dims);
             if self.filter_pipeline.is_some() {
@@ -1359,8 +1418,10 @@ impl DatasetInfo {
                     sc.nbytes,
                     sc.filter_mask,
                 )
+                .with_dont_filter_partial_bound_chunks(self.dont_filter_partial_bound_chunks())
             } else {
                 DataLayoutMessage::chunked_v4_single(dims, sc.data_addr)
+                    .with_dont_filter_partial_bound_chunks(self.dont_filter_partial_bound_chunks())
             }
         } else if let Some(ref bt1) = self.btree_v1 {
             // The classic index: a version-3 layout message carrying the
@@ -1779,6 +1840,8 @@ struct ChunkGeometry {
     max_dims: Option<Vec<u64>>,
     chunk_dims: Vec<u64>,
     element_size: u64,
+    /// The layout's `H5O_LAYOUT_CHUNK_DONT_FILTER_PARTIAL_BOUND_CHUNKS`.
+    skip_partial_edges: bool,
 }
 
 impl ChunkGeometry {
@@ -1794,6 +1857,22 @@ impl ChunkGeometry {
         crate::io::chunk_grid::linear_index(
             &self.dims,
             self.max_dims.as_deref(),
+            &self.chunk_dims,
+            coords,
+        )
+    }
+
+    /// [`crate::io::chunk_grid::chunk_pipeline`] for the chunk at grid
+    /// `coords` under this extent.
+    fn chunk_pipeline<'a>(
+        &self,
+        pipeline: Option<&'a FilterPipeline>,
+        coords: &[u64],
+    ) -> Option<&'a FilterPipeline> {
+        crate::io::chunk_grid::chunk_pipeline(
+            pipeline,
+            self.skip_partial_edges,
+            &self.dims,
             &self.chunk_dims,
             coords,
         )
@@ -3730,6 +3809,7 @@ fn rebuild_dataset(
         reopened: Some(ReopenedHeader {
             format: read_format,
             fill_old,
+            dont_filter_partial_bound_chunks: dl.dont_filter_partial_bound_chunks(),
         }),
         external,
         virtual_storage: None,
@@ -13175,7 +13255,7 @@ impl Hdf5Writer {
                 .ok_or_else(|| crate::io::IoError::InvalidState("not a chunked dataset".into()))?;
             (
                 chunked.chunk_dims.iter().product::<u64>() * element_size,
-                g.filter_pipeline.clone(),
+                g.slot_pipeline(chunk_idx)?.cloned(),
             )
         };
 
@@ -16263,7 +16343,11 @@ impl Hdf5Writer {
         let Some(b) = self.locate_chunk(ds_index, &geo, chunk_coords)? else {
             return Ok(None);
         };
-        let pipeline = self.ds(ds_index).lock().filter_pipeline.clone();
+        let pipeline = self
+            .ds(ds_index)
+            .lock()
+            .chunk_pipeline(chunk_coords)
+            .cloned();
         self.read_chunk_block(pipeline.as_ref(), b, geo.chunk_bytes())
             .map(Some)
     }
@@ -16450,7 +16534,7 @@ impl Hdf5Writer {
             })?;
             (
                 bt1.chunk_dims.iter().product::<u64>() * element_size,
-                m.filter_pipeline.clone(),
+                m.chunk_pipeline(chunk_coords).cloned(),
             )
         };
         if data.len() as u64 != chunk_bytes {
@@ -16619,6 +16703,7 @@ impl Hdf5Writer {
             max_dims: m.dataspace.max_dims.clone(),
             chunk_dims,
             element_size: m.datatype.element_size() as u64,
+            skip_partial_edges: m.dont_filter_partial_bound_chunks(),
         })
     }
 
@@ -17544,7 +17629,7 @@ impl Hdf5Writer {
             })?;
             (
                 fa.chunk_dims.iter().product::<u64>() * element_size,
-                m.filter_pipeline.clone(),
+                m.chunk_pipeline(chunk_coords).cloned(),
             )
         };
 
@@ -17721,7 +17806,7 @@ impl Hdf5Writer {
                 data.len()
             )));
         }
-        let pipeline = self.ds(index).lock().filter_pipeline.clone();
+        let pipeline = self.ds(index).lock().chunk_pipeline(chunk_coords).cloned();
         let (stored, filter_mask) = stored_chunk(pipeline.as_ref(), data)?;
         self.record_single_chunk(index, &stored, filter_mask)
     }
@@ -17862,7 +17947,7 @@ impl Hdf5Writer {
             })?;
             (
                 bt2.chunk_dims.iter().product::<u64>() * element_size,
-                m.filter_pipeline.clone(),
+                m.chunk_pipeline(chunk_coords).cloned(),
             )
         };
 
@@ -17990,15 +18075,34 @@ impl Hdf5Writer {
     ) -> IoResult<()> {
         #[cfg(feature = "parallel")]
         {
-            // If filter pipeline is set, compress all chunks in parallel.
+            // If filter pipeline is set, compress the chunks it applies to in
+            // parallel.
             // Clone the pipeline out under a brief slot guard so the parallel
             // compression below runs off the lock.
-            let pipeline = self.ds(ds_index).lock().filter_pipeline.clone();
+            let (pipeline, filtered) = {
+                let ds = self.ds(ds_index);
+                let m = ds.lock();
+                let filtered = chunks
+                    .iter()
+                    .map(|&(idx, _)| m.slot_pipeline(idx).map(|p| p.is_some()))
+                    .collect::<IoResult<Vec<bool>>>()?;
+                (m.filter_pipeline.clone(), filtered)
+            };
             if let Some(ref pipeline) = pipeline {
-                let chunk_data: Vec<&[u8]> = chunks.iter().map(|&(_, d)| d).collect();
-                let stored = filter::apply_filters_parallel(pipeline, &chunk_data)?;
-                for ((idx, _), (data, filter_mask)) in chunks.iter().zip(&stored) {
-                    self.write_compressed_chunk_inner(ds_index, *idx, data, *filter_mask)?;
+                let chunk_data: Vec<&[u8]> = chunks
+                    .iter()
+                    .zip(&filtered)
+                    .filter(|(_, f)| **f)
+                    .map(|(&(_, d), _)| d)
+                    .collect();
+                let mut stored = filter::apply_filters_parallel(pipeline, &chunk_data)?.into_iter();
+                for (&(idx, data), &f) in chunks.iter().zip(&filtered) {
+                    match if f { stored.next() } else { None } {
+                        Some((data, filter_mask)) => {
+                            self.write_compressed_chunk_inner(ds_index, idx, &data, filter_mask)?
+                        }
+                        None => self.write_chunk_inner(ds_index, idx, data)?,
+                    }
                 }
                 return Ok(());
             }
@@ -18030,12 +18134,30 @@ impl Hdf5Writer {
         {
             // Clone the pipeline out under a brief slot guard so the parallel
             // compression below runs off the lock.
-            let pipeline = self.ds(ds_index).lock().filter_pipeline.clone();
+            let (pipeline, filtered) = {
+                let ds = self.ds(ds_index);
+                let m = ds.lock();
+                let filtered: Vec<bool> = chunks
+                    .iter()
+                    .map(|&(coords, _)| m.chunk_pipeline(coords).is_some())
+                    .collect();
+                (m.filter_pipeline.clone(), filtered)
+            };
             if let Some(ref pipeline) = pipeline {
-                let chunk_data: Vec<&[u8]> = chunks.iter().map(|&(_, d)| d).collect();
-                let stored = filter::apply_filters_parallel(pipeline, &chunk_data)?;
-                for ((coords, _), (data, filter_mask)) in chunks.iter().zip(&stored) {
-                    self.record_fixed_array_chunk(ds_index, coords, data, *filter_mask)?;
+                let chunk_data: Vec<&[u8]> = chunks
+                    .iter()
+                    .zip(&filtered)
+                    .filter(|(_, f)| **f)
+                    .map(|(&(_, d), _)| d)
+                    .collect();
+                let mut stored = filter::apply_filters_parallel(pipeline, &chunk_data)?.into_iter();
+                for (&(coords, data), &f) in chunks.iter().zip(&filtered) {
+                    match if f { stored.next() } else { None } {
+                        Some((data, filter_mask)) => {
+                            self.record_fixed_array_chunk(ds_index, coords, &data, filter_mask)?
+                        }
+                        None => self.write_chunk_fixed_array_inner(ds_index, coords, data)?,
+                    }
                 }
                 return Ok(());
             }
@@ -18147,8 +18269,75 @@ impl Hdf5Writer {
         m.extent_dirty = true;
         let early = m.alloc_time == Some(ALLOC_TIME_EARLY);
         drop(m);
+        self.restore_flipped_edge_chunks(index, &old_dims)?;
         if early {
             self.allocate_chunks(index, &old_dims)?;
+        }
+        Ok(())
+    }
+
+    /// Re-store each stored chunk the move from `old_dims` turned from a
+    /// partial edge chunk into a whole one or back, so it is filtered exactly
+    /// when it is whole: `H5D__chunk_update_old_edge_chunks` after a grow and
+    /// `H5D__chunk_prune_fill` after a shrink (H5Dint.c:3214-3224,
+    /// H5Dchunk.c:6508). A chunk is whole in dimension `d` exactly when
+    /// `c[d] < dims[d] / k[d]`, so only one inside the band between the old
+    /// and the new quotient of some dimension can flip.
+    fn restore_flipped_edge_chunks(&self, index: usize, old_dims: &[u64]) -> IoResult<()> {
+        let ds = self.ds(index);
+        {
+            let m = ds.lock();
+            if m.filter_pipeline.is_none() || !m.dont_filter_partial_bound_chunks() {
+                return Ok(());
+            }
+        }
+        let geo = self.chunk_geometry(index)?;
+        let k = &geo.chunk_dims;
+        let rank = k.len();
+        let band: Vec<(u64, u64)> = (0..rank)
+            .map(|d| {
+                let (was, now) = (old_dims[d] / k[d], geo.dims[d] / k[d]);
+                (was.min(now), was.max(now))
+            })
+            .collect();
+        let span: Vec<u64> = (0..rank)
+            .map(|d| old_dims[d].max(geo.dims[d]).div_ceil(k[d]))
+            .collect();
+        for op in 0..rank {
+            let lo: Vec<u64> = (0..rank)
+                .map(|d| if d == op { band[d].0 } else { 0 })
+                .collect();
+            let hi: Vec<u64> = (0..rank)
+                .map(|d| if d == op { band[d].1 } else { span[d] })
+                .collect();
+            if lo.iter().zip(&hi).any(|(l, h)| l >= h) {
+                continue;
+            }
+            let mut c = lo.clone();
+            loop {
+                // A chunk inside an earlier dimension's band was visited there.
+                if !(0..op).any(|d| (band[d].0..band[d].1).contains(&c[d])) {
+                    let (was, now) = {
+                        let m = ds.lock();
+                        (
+                            m.chunk_pipeline_at(old_dims, &c).cloned(),
+                            m.chunk_pipeline(&c).is_some(),
+                        )
+                    };
+                    if was.is_some() != now {
+                        if let Some(b) = self.locate_chunk(index, &geo, &c)? {
+                            let image =
+                                self.read_chunk_block(was.as_ref(), b, geo.chunk_bytes())?;
+                            self.write_chunk_at_coords(index, &c, &image)?;
+                        }
+                    }
+                }
+                let Some(d) = (0..rank).rev().find(|&d| c[d] + 1 < hi[d]) else {
+                    break;
+                };
+                c[d] += 1;
+                c[d + 1..].copy_from_slice(&lo[d + 1..]);
+            }
         }
         Ok(())
     }
@@ -18218,6 +18407,10 @@ impl Hdf5Writer {
                 let mut c = lo.clone();
                 loop {
                     if self.locate_chunk(index, &geo, &c)?.is_none() {
+                        let bytes = match self.ds(index).lock().chunk_pipeline(&c) {
+                            Some(_) => bytes,
+                            None => ChunkBytes::Unfiltered(&fill),
+                        };
                         self.index_chunk(index, geo.kind, &c, bytes)?;
                     }
                     let Some(d) = (0..rank).rev().find(|&d| c[d] + 1 < hi[d]) else {
@@ -18422,10 +18615,11 @@ impl Hdf5Writer {
         let mut dead_refs = Vec::new();
 
         // Collect (when asked) and free the chunk a defined entry names.
-        let release = |e: FilteredChunkEntry, dead_refs: &mut Vec<u8>| -> IoResult<()> {
+        let release = |e: FilteredChunkEntry, at: &[u64], refs: &mut Vec<u8>| -> IoResult<()> {
             if collect_refs {
                 if let Some(b) = ChunkRecord::from((e.addr, e.nbytes, e.filter_mask)).stored() {
-                    dead_refs.extend(self.read_chunk_block(pipeline.as_ref(), b, chunk_bytes)?);
+                    let pipeline = geo.chunk_pipeline(pipeline.as_ref(), at);
+                    refs.extend(self.read_chunk_block(pipeline, b, chunk_bytes)?);
                 }
             }
             if !self.swmr_active {
@@ -18459,13 +18653,13 @@ impl Hdf5Writer {
                         let fiblk = c.filt_iblk.as_mut().unwrap();
                         let e = fiblk.elements[elem];
                         if e.addr != UNDEF_ADDR {
-                            release(e, &mut dead_refs)?;
+                            release(e, &coords, &mut dead_refs)?;
                             fiblk.elements[elem] = FilteredChunkEntry::undef();
                         }
                     } else {
                         let a = c.ea_iblk.elements[elem];
                         if a != UNDEF_ADDR {
-                            release(k.unfiltered_entry(a), &mut dead_refs)?;
+                            release(k.unfiltered_entry(a), &coords, &mut dead_refs)?;
                             c.ea_iblk.elements[elem] = UNDEF_ADDR;
                         }
                     }
@@ -18496,7 +18690,7 @@ impl Hdf5Writer {
                         }
                         let e = &mut entries[(s - first) as usize];
                         if e.addr != UNDEF_ADDR {
-                            release(*e, &mut dead_refs)?;
+                            release(*e, &coords, &mut dead_refs)?;
                             *e = FilteredChunkEntry::undef();
                             dirty = true;
                         }
@@ -18555,7 +18749,7 @@ impl Hdf5Writer {
                 if collect_refs {
                     if let Some(b) = ChunkRecord::from((addr, stored, mask)).stored() {
                         dead_refs.extend(self.read_chunk_block(
-                            pipeline.as_ref(),
+                            geo.chunk_pipeline(pipeline.as_ref(), &coords),
                             b,
                             chunk_bytes,
                         )?);
@@ -18643,7 +18837,8 @@ impl Hdf5Writer {
                     if collect_refs {
                         let block = (r.chunk_address, r.chunk_size, r.filter_mask);
                         if let Some(b) = ChunkRecord::from(block).stored() {
-                            let bytes = self.read_chunk_block(pipeline.as_ref(), b, chunk_bytes)?;
+                            let pipeline = geo.chunk_pipeline(pipeline.as_ref(), &r.scaled_offsets);
+                            let bytes = self.read_chunk_block(pipeline, b, chunk_bytes)?;
                             dead_refs.extend(bytes);
                         }
                     }
@@ -18668,7 +18863,8 @@ impl Hdf5Writer {
                         if let Some(b) =
                             ChunkRecord::from((r.chunk_address, chunk_bytes, 0)).stored()
                         {
-                            let bytes = self.read_chunk_block(pipeline.as_ref(), b, chunk_bytes)?;
+                            let pipeline = geo.chunk_pipeline(pipeline.as_ref(), &r.scaled_offsets);
+                            let bytes = self.read_chunk_block(pipeline, b, chunk_bytes)?;
                             dead_refs.extend(bytes);
                         }
                     }
@@ -18715,8 +18911,11 @@ impl Hdf5Writer {
                     if let Some(b) =
                         ChunkRecord::from((r.address, r.nbytes as u64, r.filter_mask)).stored()
                     {
-                        let bytes =
-                            self.read_chunk_block(pipeline.as_ref(), b, geo.chunk_bytes())?;
+                        let bytes = self.read_chunk_block(
+                            geo.chunk_pipeline(pipeline.as_ref(), &r.scaled),
+                            b,
+                            geo.chunk_bytes(),
+                        )?;
                         dead_refs.extend(bytes);
                     }
                 }

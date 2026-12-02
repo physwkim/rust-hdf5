@@ -57,6 +57,7 @@ use crate::format::{BlockReader, FormatContext, ObjectFormat, WalkedBlocks, UNDE
 
 use crate::format::selection::check_hyperslab;
 use crate::io::box_tree::{BoxEntry, BoxTree};
+use crate::io::chunk_grid;
 use crate::io::chunk_lookup::{self, BlockCache, ChunkIndexView, IndexKind};
 use crate::io::file_handle::{FileHandle, ReadDst};
 use crate::io::hyperslab::{
@@ -3241,8 +3242,9 @@ struct ChunkReadJob {
     addr: u64,
     /// Number of bytes to read.
     len: usize,
-    /// Per-chunk filter mask (ignored when the pipeline is `None`).
-    mask: u32,
+    /// The filters this chunk skipped when it was stored through the read's
+    /// pipeline, or `None` when it is stored as its raw image.
+    filter_mask: Option<u32>,
 }
 
 /// Read one chunk's raw bytes according to its job.
@@ -3569,18 +3571,18 @@ fn place_chunk_jobs(
     }
     let mut skipped: Vec<(usize, usize)> = Vec::new();
 
-    if pipeline.is_none() {
-        for (i, job) in jobs.iter_mut().enumerate() {
-            let Some(j) = job.as_ref() else { continue };
-            let mark = skipped.len();
-            if read_chunk_runs_into(handle, j, &place, at(i), output, &mut skipped, dst) {
-                *job = None;
-            } else {
-                // The whole-chunk path re-places this chunk and records what
-                // it could not place; a half-planned attempt must not leave a
-                // range behind that the fill would then write over good bytes.
-                skipped.truncate(mark);
-            }
+    for (i, job) in jobs.iter_mut().enumerate() {
+        let Some(j) = job.as_ref().filter(|j| j.filter_mask.is_none()) else {
+            continue;
+        };
+        let mark = skipped.len();
+        if read_chunk_runs_into(handle, j, &place, at(i), output, &mut skipped, dst) {
+            *job = None;
+        } else {
+            // The whole-chunk path re-places this chunk and records what
+            // it could not place; a half-planned attempt must not leave a
+            // range behind that the fill would then write over good bytes.
+            skipped.truncate(mark);
         }
     }
 
@@ -3597,13 +3599,14 @@ fn place_chunk_jobs(
         keys.resize(jobs.len(), None);
         for (i, job) in jobs.iter_mut().enumerate() {
             let Some(j) = job.as_ref() else { continue };
+            let Some(mask) = j.filter_mask else { continue };
             if !place.leaves_chunk_unconsumed(at(i)) {
                 continue;
             }
             let key = ChunkImageKey {
                 addr: j.addr,
                 len: j.len,
-                mask: j.mask,
+                mask,
             };
             match cache.get(&key) {
                 Some(image) => {
@@ -3780,13 +3783,12 @@ fn carve_sinks<'a>(
 /// than `out.len()` fails; a length below it comes only from an unfiltered
 /// chunk read short at the end of the file.
 fn decompress_chunk_into(
-    pipeline: Option<&FilterPipeline>,
+    filters: Option<(&FilterPipeline, u32)>,
     raw: &[u8],
-    mask: u32,
     out: &mut [u8],
 ) -> IoResult<usize> {
-    match pipeline {
-        Some(pl) => Ok(filter::reverse_filters_masked_into(pl, raw, mask, out)?),
+    match filters {
+        Some((pl, mask)) => Ok(filter::reverse_filters_masked_into(pl, raw, mask, out)?),
         None => {
             let n = raw.len().min(out.len());
             out[..n].copy_from_slice(&raw[..n]);
@@ -3804,12 +3806,13 @@ fn decompress_chunk_into(
 /// the size re-enters its decoder once per doubling. A chunk that decodes to
 /// any other length fails.
 fn decompress_chunk(
-    pipeline: Option<&FilterPipeline>,
+    filters: Option<(&FilterPipeline, u32)>,
     raw: Vec<u8>,
-    mask: u32,
     image_bytes: Option<u64>,
 ) -> IoResult<Vec<u8>> {
-    let Some(pl) = pipeline else { return Ok(raw) };
+    let Some((pl, mask)) = filters else {
+        return Ok(raw);
+    };
     let Some(image_bytes) = image_bytes.and_then(|b| usize::try_from(b).ok()) else {
         // Geometry a corrupt file can carry says nothing about the size, and
         // nothing else bounds what the filters may decode to.
@@ -3877,21 +3880,22 @@ fn read_and_decompress_chunks(
     image_bytes: Option<u64>,
 ) -> IoResult<Vec<ChunkDecoded>> {
     // Decompress one chunk's raw bytes into whatever its sink says.
-    let deliver = |raw: Vec<u8>, mask: u32, sink: ChunkSink<'_>| -> IoResult<ChunkDecoded> {
-        match sink {
-            ChunkSink::Direct { dst, out } => {
-                let len = out.len();
-                let bytes = decompress_chunk_into(pipeline, &raw, mask, out)?;
-                Ok(ChunkDecoded::InPlace { dst, len, bytes })
+    let deliver =
+        |raw: Vec<u8>, filter_mask: Option<u32>, sink: ChunkSink<'_>| -> IoResult<ChunkDecoded> {
+            let filters = pipeline.zip(filter_mask);
+            match sink {
+                ChunkSink::Direct { dst, out } => {
+                    let len = out.len();
+                    let bytes = decompress_chunk_into(filters, &raw, out)?;
+                    Ok(ChunkDecoded::InPlace { dst, len, bytes })
+                }
+                ChunkSink::Staged => Ok(ChunkDecoded::Image(decompress_chunk(
+                    filters,
+                    raw,
+                    image_bytes,
+                )?)),
             }
-            ChunkSink::Staged => Ok(ChunkDecoded::Image(decompress_chunk(
-                pipeline,
-                raw,
-                mask,
-                image_bytes,
-            )?)),
-        }
-    };
+        };
     #[cfg(all(feature = "parallel", any(unix, windows)))]
     {
         use rayon::prelude::*;
@@ -3899,7 +3903,7 @@ fn read_and_decompress_chunks(
         let decode =
             |(job, sink): (Option<ChunkReadJob>, ChunkSink<'_>)| -> IoResult<ChunkDecoded> {
                 match job {
-                    Some(j) => deliver(read_job_bytes(handle, &j)?, j.mask, sink),
+                    Some(j) => deliver(read_job_bytes(handle, &j)?, j.filter_mask, sink),
                     None => Ok(ChunkDecoded::Absent),
                 }
             };
@@ -3924,15 +3928,15 @@ fn read_and_decompress_chunks(
         // file cursor, so read serially, then parallelize decompression on
         // rust-hdf5's private half-cores pool (not rayon's global pool).
         let parallel = worth_parallel(&jobs);
-        let raws: Vec<Option<(Vec<u8>, u32)>> = jobs
+        let raws: Vec<Option<(Vec<u8>, Option<u32>)>> = jobs
             .into_iter()
             .map(|job| match job {
-                Some(j) => Ok(Some((read_job_bytes(handle, &j)?, j.mask))),
+                Some(j) => Ok(Some((read_job_bytes(handle, &j)?, j.filter_mask))),
                 None => Ok(None),
             })
             .collect::<IoResult<Vec<_>>>()?;
         let decode =
-            |(r, sink): (Option<(Vec<u8>, u32)>, ChunkSink<'_>)| -> IoResult<ChunkDecoded> {
+            |(r, sink): (Option<(Vec<u8>, Option<u32>)>, ChunkSink<'_>)| -> IoResult<ChunkDecoded> {
                 match r {
                     Some((raw, mask)) => deliver(raw, mask, sink),
                     None => Ok(ChunkDecoded::Absent),
@@ -3955,7 +3959,7 @@ fn read_and_decompress_chunks(
         jobs.into_iter()
             .zip(sinks)
             .map(|(job, sink)| match job {
-                Some(j) => deliver(read_job_bytes(handle, &j)?, j.mask, sink),
+                Some(j) => deliver(read_job_bytes(handle, &j)?, j.filter_mask, sink),
                 None => Ok(ChunkDecoded::Absent),
             })
             .collect()
@@ -7249,6 +7253,7 @@ impl Hdf5Reader {
         };
         let element_size = self.datasets[pos].datatype.element_size() as u64;
         let dims = &self.datasets[pos].dataspace.dims;
+        let skip_edges = self.datasets[pos].layout.dont_filter_partial_bound_chunks();
         let geo = ChunkOutputGeometry {
             dims,
             chunk_dims: view.chunk_dims(),
@@ -7271,10 +7276,18 @@ impl Hdf5Reader {
                 let mut at: Vec<u64> = ranges.iter().map(|r| r.start).collect();
                 'chunks: loop {
                     if let Some(rec) = chunk_lookup::find(&self.handle, &view, blocks, &at)? {
+                        let filtered = chunk_grid::chunk_pipeline(
+                            req.pipeline,
+                            skip_edges,
+                            dims,
+                            view.chunk_dims(),
+                            &at,
+                        )
+                        .is_some();
                         jobs.push(Some(ChunkReadJob {
                             addr: rec.addr,
-                            len: rec.read_len(req.pipeline.is_some(), view.chunk_bytes())?,
-                            mask: rec.mask,
+                            len: rec.read_len(filtered, view.chunk_bytes())?,
+                            filter_mask: filtered.then_some(rec.mask),
                         }));
                         coords.extend_from_slice(&at);
                     }
@@ -8644,7 +8657,11 @@ mod tests {
         }
 
         fn job(addr: u64, len: usize) -> Option<ChunkReadJob> {
-            Some(ChunkReadJob { addr, len, mask: 0 })
+            Some(ChunkReadJob {
+                addr,
+                len,
+                filter_mask: None,
+            })
         }
 
         /// The owner path: a plan that tiles the output places every byte, so

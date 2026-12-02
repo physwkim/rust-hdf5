@@ -83,6 +83,11 @@ const VERSION_5: u8 = 5;
 /// emits falls below it — not even in a file whose bound's row is version 1.
 pub const LAYOUT_VERSION_DEFAULT: u8 = VERSION_3;
 
+/// The chunked layout flag `H5O_LAYOUT_CHUNK_DONT_FILTER_PARTIAL_BOUND_CHUNKS`
+/// (H5Oprivate.h:403), which `H5Pset_chunk_opts` sets for
+/// `H5D_CHUNK_DONT_FILTER_PARTIAL_CHUNKS` (H5Pdcpl.c:2639).
+pub const CHUNK_DONT_FILTER_PARTIAL_BOUND_CHUNKS: u8 = 0x01;
+
 const CLASS_COMPACT: u8 = 0;
 const CLASS_CONTIGUOUS: u8 = 1;
 const CLASS_CHUNKED: u8 = 2;
@@ -434,6 +439,24 @@ impl DataLayoutMessage {
             Self::ChunkedV4 { .. } => "chunked (layout version 4 or 5)",
             Self::Virtual { .. } => "virtual",
         }
+    }
+
+    /// Whether a partial edge chunk is stored without the filter pipeline:
+    /// a version-4 chunked layout carrying
+    /// [`CHUNK_DONT_FILTER_PARTIAL_BOUND_CHUNKS`].
+    pub fn dont_filter_partial_bound_chunks(&self) -> bool {
+        matches!(self, Self::ChunkedV4 { flags, .. } if flags & CHUNK_DONT_FILTER_PARTIAL_BOUND_CHUNKS != 0)
+    }
+
+    /// This layout with [`CHUNK_DONT_FILTER_PARTIAL_BOUND_CHUNKS`] set when
+    /// `on`; only a version-4 chunked layout can carry it.
+    pub(crate) fn with_dont_filter_partial_bound_chunks(mut self, on: bool) -> Self {
+        if let Self::ChunkedV4 { flags, .. } = &mut self {
+            if on {
+                *flags |= CHUNK_DONT_FILTER_PARTIAL_BOUND_CHUNKS;
+            }
+        }
+        self
     }
 
     /// Contiguous layout with no data allocated yet.

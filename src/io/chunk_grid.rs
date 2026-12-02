@@ -23,6 +23,7 @@
 //! This module is the single owner of that arithmetic for the writer, the
 //! reader, and the high-level dataset API.
 
+use crate::format::messages::filter::FilterPipeline;
 use crate::io::{IoError, IoResult};
 
 /// Chunk count along each dimension of the *index* grid: the maximum extent
@@ -222,6 +223,32 @@ fn coords_into(
         )));
     }
     Ok(())
+}
+
+/// Whether the chunk at grid `coords` reaches past `dims` in some dimension:
+/// a partial edge chunk, or one wholly outside the extent
+/// (`H5D__chunk_is_partial_edge_chunk`, H5Dchunk.c:7611).
+pub(crate) fn is_partial_edge_chunk(dims: &[u64], chunk_dims: &[u64], coords: &[u64]) -> bool {
+    coords
+        .iter()
+        .zip(chunk_dims)
+        .zip(dims)
+        .any(|((&c, &k), &d)| c.saturating_add(1).saturating_mul(k) > d)
+}
+
+/// The filter pipeline the chunk at grid `coords` is stored through under
+/// extent `dims`: none for a partial edge chunk when the layout leaves those
+/// unfiltered (`skip_partial_edges`, its
+/// `H5O_LAYOUT_CHUNK_DONT_FILTER_PARTIAL_BOUND_CHUNKS` flag), as
+/// `H5D__chunk_lock` and `H5D__chunk_unlock` decide (H5Dchunk.c:4771, :5067).
+pub(crate) fn chunk_pipeline<'a>(
+    pipeline: Option<&'a FilterPipeline>,
+    skip_partial_edges: bool,
+    dims: &[u64],
+    chunk_dims: &[u64],
+    coords: &[u64],
+) -> Option<&'a FilterPipeline> {
+    pipeline.filter(|_| !(skip_partial_edges && is_partial_edge_chunk(dims, chunk_dims, coords)))
 }
 
 #[cfg(test)]
