@@ -309,8 +309,18 @@ fn read_header_chain(
         let mut next = 0;
         while let Some(&(cont_addr, cont_len)) = pending.get(next) {
             next += 1;
+            if cont_addr == addr {
+                return Err(FormatError::InvalidData(format!(
+                    "a continuation message names the header's own chunk 0 at {addr:#x}: \
+                     incorrect cache entry type"
+                ))
+                .into());
+            }
+            // A chunk already loaded comes back from the cache as it is, so
+            // it loads once; 2.0 refuses it instead (H5Oint.c:1064 at
+            // eeba6ab8), 1.14.6 only asserts.
             if !visited.insert(cont_addr) {
-                continue; // already followed — guard against cycles
+                continue;
             }
             blocks_read += 1;
             if blocks_read > MAX_CONT_BLOCKS {
