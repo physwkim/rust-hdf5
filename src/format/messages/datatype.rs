@@ -94,8 +94,10 @@ fn decode_member_header(
     Ok((name, offset, array_dims, pos))
 }
 
-/// The bytes `[offset, end)` a compound member covers, refused when it runs
-/// past the compound's `size`.
+/// The bytes `[offset, end)` a compound member covers. Only its element
+/// type must fit the compound's `size`: `H5O__dtype_decode_helper` checks
+/// that before it builds a version-1 member's array (H5Odtype.c:509-515 at
+/// eeba6ab8), so the array may run past it.
 fn member_span(
     name: &str,
     offset: u32,
@@ -103,16 +105,16 @@ fn member_span(
     array_dims: &[u32],
     size: u32,
 ) -> FormatResult<(u64, u64)> {
+    let start = u64::from(offset);
+    if start + u64::from(stored) > u64::from(size) {
+        return Err(FormatError::InvalidData(format!(
+            "compound member '{name}' extends outside its {size}-byte compound"
+        )));
+    }
     let span = array_dims
         .iter()
         .fold(u64::from(stored), |n, &d| n.saturating_mul(u64::from(d)));
-    let end = u64::from(offset).saturating_add(span);
-    if end > u64::from(size) {
-        return Err(FormatError::InvalidData(format!(
-            "compound member '{name}' ends at byte {end}, past the {size}-byte compound"
-        )));
-    }
-    Ok((u64::from(offset), end))
+    Ok((start, start.saturating_add(span)))
 }
 
 /// Refuses members sharing a byte or a name; `spans[i]` and `names[i]` are
@@ -1880,7 +1882,14 @@ impl DatatypeMessage {
             let stored = stored_size(&buf[pos..]);
             pos += dt_consumed;
 
-            spans.push(member_span(&name, offset, stored, &array_dims, size)?);
+            let span = member_span(&name, offset, stored, &array_dims, size)?;
+            if span.1 > u64::from(size) {
+                unmodelled.get_or_insert(format!(
+                    "compound member '{name}' ends at byte {}, past the {size}-byte compound",
+                    span.1
+                ));
+            }
+            spans.push(span);
 
             let datatype = if array_dims.is_empty() {
                 member_dt
