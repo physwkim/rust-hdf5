@@ -309,12 +309,15 @@ fn row_major_strides(dims: &[u64]) -> FormatResult<Vec<u64>> {
 ///
 /// One rule for every strideless selection, whoever supplies it — a slice
 /// read or written through the public API, a point read, the boxes of a
-/// region reference — owned by [`check_hyperslab`] alone. Each layer that
+/// region reference — owned by [`check_box`], and by [`check_hyperslab`]
+/// for a hyperslab a caller selects. Each layer that
 /// meets it converts it to its own class: a file's selection is invalid
 /// data, a caller's slice an invalid request. The text is the same either
 /// way.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum HyperslabError {
+    /// The extent is scalar, which takes the all and none selections only.
+    Scalar,
     /// `starts` or `counts` has a different length than the extent.
     Rank { got: usize, rank: usize },
     /// `start + count` wraps, or lands past the extent, in `dim`.
@@ -329,6 +332,10 @@ pub(crate) enum HyperslabError {
 impl std::fmt::Display for HyperslabError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
+            Self::Scalar => write!(
+                f,
+                "a scalar dataset takes no point or hyperslab selection; read it whole"
+            ),
             Self::Rank { got, rank } => {
                 write!(f, "selection rank {got} does not match dataset rank {rank}")
             }
@@ -357,7 +364,24 @@ impl From<HyperslabError> for FormatError {
 /// (caller input, or a box a file supplied) is refused here rather than
 /// wrapping into an offset that lands inside the extent and reads
 /// unrelated bytes.
+///
+/// A scalar extent admits none, as `H5Sselect_hyperslab` refuses one
+/// (H5Shyper.c:10355-10356 at eeba6ab8).
 pub(crate) fn check_hyperslab(
+    dims: &[u64],
+    starts: &[u64],
+    counts: &[u64],
+) -> Result<(), HyperslabError> {
+    if dims.is_empty() {
+        return Err(HyperslabError::Scalar);
+    }
+    check_box(dims, starts, counts)
+}
+
+/// [`check_hyperslab`] of a box the crate reads for itself, a scalar's one
+/// element included: the box an all selection binds to, or a virtual
+/// dataset's scalar source.
+pub(crate) fn check_box(
     dims: &[u64],
     starts: &[u64],
     counts: &[u64],
@@ -406,7 +430,7 @@ fn push_box_runs(
     runs: &mut Vec<SelectionRun>,
 ) -> FormatResult<()> {
     let rank = dims.len();
-    check_hyperslab(dims, start, count)?;
+    check_box(dims, start, count)?;
     if count.contains(&0) {
         return Ok(());
     }
@@ -529,6 +553,11 @@ impl Selection {
         match self {
             Self::None => Ok(Vec::new()),
             Self::All => Ok(vec![(vec![0u64; dims.len()], dims.to_vec())]),
+            // `H5Sselect_elements` and `H5Sselect_hyperslab` refuse a scalar
+            // (H5Spoint.c:2468-2469, H5Shyper.c:10355-10356 at eeba6ab8).
+            Self::Points(_) | Self::Hyperslab { .. } if dims.is_empty() => {
+                Err(HyperslabError::Scalar.into())
+            }
             Self::Points(ps) => {
                 if ps.rank != dims.len() {
                     return Err(FormatError::InvalidData(format!(
@@ -2003,7 +2032,8 @@ mod tests {
                 extent: 4
             })
         );
-        assert_eq!(check_hyperslab(&[], &[], &[]), Ok(()));
+        assert_eq!(check_hyperslab(&[], &[], &[]), Err(HyperslabError::Scalar));
+        assert_eq!(check_box(&[], &[], &[]), Ok(()));
         assert_eq!(
             check_hyperslab(&dims, &[0], &[1, 1]),
             Err(HyperslabError::Rank { got: 1, rank: 2 })

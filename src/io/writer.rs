@@ -14558,16 +14558,10 @@ impl Hdf5Writer {
 
         let dims = &ds.dataspace.dims;
         let element_size = ds.datatype.element_size() as u64;
-        let ndims = dims.len();
 
         // Every hyperslab edge must stay inside the dataset; without this an
         // out-of-bounds selection writes raw bytes over neighbouring data.
         check_hyperslab(dims, starts, counts)?;
-        if ndims == 0 {
-            return Err(crate::io::IoError::InvalidState(
-                "write_slice does not support scalar datasets; use write_dataset_raw".into(),
-            ));
-        }
 
         let expected = byte_len(counts, element_size, "selection")?;
         if data.len() as u64 != expected {

@@ -187,23 +187,8 @@ pub(crate) fn view<T: H5Type>(
 /// dimension before *that* selects a single index — anything else steps over
 /// elements the run would have to include.
 fn slab_run(dims: &[u64], starts: &[u64], counts: &[u64]) -> Result<(u64, u64), ViewRefusal> {
-    if starts.len() != dims.len() || counts.len() != dims.len() {
-        return Err(ViewRefusal::Range(format!(
-            "the dataset has {} dimension(s) but the range names {} start(s) and {} count(s)",
-            dims.len(),
-            starts.len(),
-            counts.len()
-        )));
-    }
-    for (d, dim) in dims.iter().enumerate() {
-        let end = starts[d].checked_add(counts[d]);
-        if end.is_none_or(|e| e > *dim) {
-            return Err(ViewRefusal::Range(format!(
-                "dimension {d} holds {dim} element(s) but the range asks for {} from {}",
-                counts[d], starts[d]
-            )));
-        }
-    }
+    crate::format::selection::check_hyperslab(dims, starts, counts)
+        .map_err(|e| ViewRefusal::Range(e.to_string()))?;
 
     let mut count = 1u64;
     for &c in counts {
