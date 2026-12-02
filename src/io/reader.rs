@@ -55,7 +55,7 @@ use crate::format::superblock::{
 use crate::format::symbol_table::SymbolTableNode;
 use crate::format::{BlockReader, FormatContext, ObjectFormat, WalkedBlocks, UNDEF_ADDR};
 
-use crate::format::selection::{check_box, check_hyperslab};
+use crate::format::selection::{check_box, check_hyperslab, HyperslabError};
 use crate::io::box_tree::{BoxEntry, BoxTree};
 use crate::io::chunk_grid;
 use crate::io::chunk_lookup::{self, BlockCache, ChunkIndexView, IndexKind};
@@ -8562,6 +8562,21 @@ impl Hdf5Reader {
                 out.len(),
             )));
         }
+        // A zero count or block selects nothing (H5Shyper.c:10041 at
+        // eeba6ab8); otherwise the last element selected must lie inside the
+        // extent (`H5S__hyper_is_valid`, H5Shyper.c:3300-3328).
+        if count.contains(&0) || block.contains(&0) {
+            return Ok(());
+        }
+        let span: Vec<u64> = (0..rank)
+            .map(|d| {
+                (count[d] - 1)
+                    .checked_mul(stride[d])
+                    .and_then(|s| s.checked_add(block[d]))
+                    .unwrap_or(u64::MAX)
+            })
+            .collect();
+        check_hyperslab(dims, start, &span)?;
 
         let src_sel = Selection::Hyperslab {
             rank,
@@ -8657,14 +8672,14 @@ impl Hdf5Reader {
         let element_size = datatype.element_size() as u64;
         let rank = dims.len();
 
+        // `H5Sselect_elements` refuses a scalar before it looks at a point
+        // (H5Spoint.c:2468-2469 at eeba6ab8); each point is a one-element box.
+        if dims.is_empty() {
+            return Err(HyperslabError::Scalar.into());
+        }
+        let one = vec![1; rank];
         for p in points {
-            if p.len() != rank {
-                return Err(crate::io::IoError::InvalidState(format!(
-                    "point coordinate has {} entries but the dataset has {} dimensions",
-                    p.len(),
-                    rank
-                )));
-            }
+            check_hyperslab(dims, p, &one)?;
         }
 
         let sel = Selection::Points(PointSelection {

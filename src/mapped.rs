@@ -73,7 +73,7 @@ pub enum ViewRefusal {
         mapped: u64,
     },
     /// The requested range is not one contiguous run of the stored image, or
-    /// is not a range of this dataset at all. The message says which.
+    /// that run does not fit in the address space. The message says which.
     Range(String),
 }
 
@@ -130,7 +130,20 @@ pub(crate) enum ViewRange<'a> {
 /// nothing about the dataset. Every reason a view is refused for what the
 /// dataset *is* is weighed here, so no caller can assemble a view out of
 /// parts that were never weighed together.
+///
+/// A range that is not a range of this dataset is the caller's bad request,
+/// refused before any of that as a copying read refuses it.
 pub(crate) fn view<T: H5Type>(
+    src: &DatasetViewSource,
+    range: ViewRange<'_>,
+) -> crate::Result<MappedView<T>> {
+    if let ViewRange::Slab { starts, counts } = range {
+        crate::format::selection::check_hyperslab(&src.dims, starts, counts)?;
+    }
+    weigh(src, range).map_err(crate::Hdf5Error::NotViewable)
+}
+
+fn weigh<T: H5Type>(
     src: &DatasetViewSource,
     range: ViewRange<'_>,
 ) -> Result<MappedView<T>, ViewRefusal> {
@@ -180,16 +193,14 @@ pub(crate) fn view<T: H5Type>(
 }
 
 /// The element index the hyperslab starts at and how many elements it holds,
-/// for a hyperslab that is one contiguous run of a row-major image.
+/// for a hyperslab inside `dims` ([`view`] checked it) that is one contiguous
+/// run of a row-major image.
 ///
 /// A selection is one run exactly when a trailing group of dimensions is
 /// taken whole, the dimension just before it is taken as one span, and every
 /// dimension before *that* selects a single index — anything else steps over
 /// elements the run would have to include.
 fn slab_run(dims: &[u64], starts: &[u64], counts: &[u64]) -> Result<(u64, u64), ViewRefusal> {
-    crate::format::selection::check_hyperslab(dims, starts, counts)
-        .map_err(|e| ViewRefusal::Range(e.to_string()))?;
-
     let mut count = 1u64;
     for &c in counts {
         count = count.checked_mul(c).ok_or_else(|| {
@@ -496,14 +507,15 @@ mod tests {
             "unexpected refusal: {reason}"
         );
 
-        // A range that is not a range of this dataset at all.
+        // A range that is not a range of this dataset at all is a bad
+        // request, as it is for a copying read.
         assert!(matches!(
             ds.read_mapped_slice::<i32>(&[0], &[4]),
-            Err(Hdf5Error::NotViewable(ViewRefusal::Range(_)))
+            Err(Hdf5Error::InvalidState(_))
         ));
         assert!(matches!(
             ds.read_mapped_slice::<i32>(&[0, 0], &[5, 5]),
-            Err(Hdf5Error::NotViewable(ViewRefusal::Range(_)))
+            Err(Hdf5Error::InvalidState(_))
         ));
 
         drop(file);
@@ -741,10 +753,10 @@ mod tests {
             datatype: DatatypeMessage::f64_type(),
             dims: vec![8],
         };
-        assert_eq!(
-            view::<f64>(&src, ViewRange::Whole).err(),
-            Some(ViewRefusal::NotMapped)
-        );
+        assert!(matches!(
+            view::<f64>(&src, ViewRange::Whole),
+            Err(Hdf5Error::NotViewable(ViewRefusal::NotMapped))
+        ));
     }
 
     /// A view keeps the shared lock its map was taken under, so a writer

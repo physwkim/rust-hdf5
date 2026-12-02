@@ -4311,7 +4311,7 @@ impl H5Dataset {
     ) -> Result<crate::mapped::MappedView<T>> {
         self.read_with(|reader, name| {
             let src = reader.dataset_view_source(name)?;
-            crate::mapped::view::<T>(&src, range).map_err(Hdf5Error::NotViewable)
+            crate::mapped::view::<T>(&src, range)
         })
     }
 
