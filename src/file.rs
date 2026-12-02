@@ -186,13 +186,10 @@ fn crossing(at: &SharedInner, path: &str) -> Result<Option<Landing>> {
             let inner = borrow_inner(cell);
             match &*inner {
                 H5FileInner::Writer(writer) => {
-                    let crate::io::writer::Reach::Away {
-                        link,
-                        file,
-                        path: rest,
-                    } = writer.traverse(path)
-                    else {
-                        break;
+                    let (link, file, rest) = match writer.traverse(path) {
+                        crate::io::writer::Reach::Away { link, file, path } => (link, file, path),
+                        crate::io::writer::Reach::Here(_) => break,
+                        crate::io::writer::Reach::Refused(e) => return Err(e.into()),
                     };
                     crate::io::reader::check_external_hops(path, hops)?;
                     let (resolved, open) = writer.external_target(&link, &file)?;

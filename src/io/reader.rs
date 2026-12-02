@@ -504,10 +504,11 @@ enum Traversal {
         file: String,
         path: String,
     },
-    /// A component of the path is no link the walk read, in a group whose
-    /// links it could not read whole and whose lookup of that name reaches
-    /// what did not read: the lookup fails, as libhdf5's does.
-    Unread { group: String, why: String },
+    /// A component of the path cannot be looked up or followed, and the
+    /// lookup fails with this error, as libhdf5's does: it is no link the
+    /// walk read, in a group whose lookup of it reaches storage that did not
+    /// read, or it is a user-defined link no handler is registered for.
+    Refused(crate::io::IoError),
 }
 
 /// One rewrite a traversal step can apply to the path prefix it matched.
@@ -519,6 +520,8 @@ enum Rewrite<'a> {
     Soft(&'a str),
     /// An external link: stop, the rest of the path is in another file.
     External { file: &'a str, path: &'a str },
+    /// A user-defined link of this class: stop, nothing can follow it.
+    UserDefined(u8),
 }
 
 /// Resolve a soft link's value against the group the link lives in, the way
@@ -627,6 +630,24 @@ impl Unread {
                 .map(|s| s.why.as_str()),
         }
     }
+}
+
+/// The error a traversal of the user-defined link `link` (no leading `/`) of
+/// class `link_type` fails with. No handler is registered for any class this
+/// crate holds as [`LinkClass::UserDefined`], so following one fails as
+/// `H5G__traverse_ud` fails when `H5L_find_class` finds none
+/// (H5Gtraverse.c:165-167), for an existence check too; the external class
+/// is registered, but a value it does not unpack fails its traversal
+/// (`H5L__extern_traverse`, H5Lexternal.c:124-128).
+pub(crate) fn unregistered_link_error(link: &str, link_type: u8) -> crate::io::IoError {
+    let link = absolute_path(link);
+    crate::io::IoError::Unsupported(
+        if link_type == crate::format::messages::link::LINK_TYPE_EXTERNAL {
+            format!("the external link '{link}' has a value that does not unpack, so it cannot be followed")
+        } else {
+            format!("the link '{link}' is of user-defined class {link_type}, which has no registered handler, so it cannot be followed")
+        },
+    )
 }
 
 /// The error a listing of, or a lookup in, the group at `group` (no leading
@@ -5022,13 +5043,13 @@ impl Hdf5Reader {
                         path: format!("{path}{rest}"),
                     };
                 }
+                Rewrite::UserDefined(link_type) => {
+                    return Traversal::Refused(unregistered_link_error(prefix, link_type));
+                }
             }
         }
         if let Some((group, why)) = self.unread_on(&name) {
-            return Traversal::Unread {
-                group: group.to_string(),
-                why: why.to_string(),
-            };
+            return Traversal::Refused(unread_error(group, why));
         }
         Traversal::Path { path: name, via }
     }
@@ -5089,8 +5110,11 @@ impl Hdf5Reader {
                 Some((link, LinkClass::External { file, path })) => {
                     return Some((link.as_str(), Rewrite::External { file, path }))
                 }
-                // A hard or user-defined link rewrites nothing, and a shorter
-                // prefix of the path may still rewrite it.
+                Some((link, LinkClass::UserDefined { link_type })) => {
+                    return Some((link.as_str(), Rewrite::UserDefined(*link_type)))
+                }
+                // A hard link rewrites nothing, and a shorter prefix of the
+                // path may still rewrite it.
                 _ => {}
             }
             end = candidate.rfind('/')?;
@@ -5139,7 +5163,7 @@ impl Hdf5Reader {
     pub fn canonical_path(&self, name: &str) -> String {
         match self.traverse(name) {
             Traversal::Path { path, .. } => path,
-            Traversal::External { .. } | Traversal::Unread { .. } => {
+            Traversal::External { .. } | Traversal::Refused(_) => {
                 name.trim_start_matches('/').to_string()
             }
         }
@@ -5157,7 +5181,7 @@ impl Hdf5Reader {
         match self.traverse(name) {
             Traversal::Path { .. } => Ok(None),
             Traversal::External { link, file, path } => Ok(Some(ExternalEdge { link, file, path })),
-            Traversal::Unread { group, why } => Err(unread_error(&group, &why)),
+            Traversal::Refused(e) => Err(e),
         }
     }
 
@@ -5503,7 +5527,7 @@ impl Hdf5Reader {
                 let (owner, local, _) = self.external_owner(name, MAX_EXTERNAL_HOPS)?;
                 (owner, owner.canonical_path(&local))
             }
-            Traversal::Unread { group, why } => return Err(unread_error(&group, &why)),
+            Traversal::Refused(e) => return Err(e),
         };
         owner
             .datasets
@@ -6890,7 +6914,7 @@ impl Hdf5Reader {
                     Err(_) => return Ok(None),
                 }
             }
-            Traversal::Unread { .. } => return Ok(None),
+            Traversal::Refused(_) => return Ok(None),
         };
         if std::ptr::eq(reader, origin) {
             if let Some(run) = &origin.run {

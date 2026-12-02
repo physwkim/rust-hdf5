@@ -4669,6 +4669,9 @@ pub(crate) enum Reach {
         file: String,
         path: String,
     },
+    /// A link on the path cannot be followed, and every operation through
+    /// it fails with this error.
+    Refused(crate::io::IoError),
 }
 
 /// What one link on a path continues the traversal from.
@@ -4679,6 +4682,8 @@ enum LinkStep {
     Soft(String),
     /// An external link: a path in another file.
     External { file: String, path: String },
+    /// A user-defined link of this class, which nothing follows.
+    UserDefined(u8),
 }
 
 /// Which names the file model already holds, so creating an object does not
@@ -7759,7 +7764,7 @@ impl Hdf5Writer {
     pub fn dataset_index(&self, name: &str) -> Option<usize> {
         match self.traverse(name) {
             Reach::Here(path) => self.dataset_at(&path),
-            Reach::Away { .. } => None,
+            Reach::Away { .. } | Reach::Refused(_) => None,
         }
     }
 
@@ -9473,8 +9478,8 @@ impl Hdf5Writer {
     /// Follow every link on `path` the way `H5G_traverse` does, the one
     /// resolver every by-path writer operation goes through. The longest
     /// prefix that is a group hard link continues from the group's tree name,
-    /// a soft link from its value, and an external link ends the walk outside
-    /// this file. Bounded like the reader's walk, so a link cycle stops. The
+    /// a soft link from its value, an external link ends the walk outside
+    /// this file, and a user-defined link refuses it. Bounded like the reader's walk, so a link cycle stops. The
     /// result has no leading `/`; a path naming nothing comes back as written.
     pub(crate) fn traverse(&self, path: &str) -> Reach {
         let mut path = path.trim_start_matches('/').to_string();
@@ -9497,6 +9502,11 @@ impl Hdf5Writer {
                         file,
                         path,
                     };
+                }
+                LinkStep::UserDefined(link_type) => {
+                    return Reach::Refused(crate::io::reader::unregistered_link_error(
+                        link, link_type,
+                    ));
                 }
             };
             path = next.trim_start_matches('/').to_string();
@@ -9537,6 +9547,9 @@ impl Hdf5Writer {
                 Some(LinkClass::External { file, path }) => {
                     return Some((end, LinkStep::External { file, path }))
                 }
+                Some(LinkClass::UserDefined { link_type }) => {
+                    return Some((end, LinkStep::UserDefined(link_type)))
+                }
                 _ => {}
             }
             end = candidate.rfind('/')?;
@@ -9558,6 +9571,7 @@ impl Hdf5Writer {
                  and this operation does not cross into another file",
                 path.trim_start_matches('/')
             ))),
+            Reach::Refused(e) => Err(e),
         }
     }
 
