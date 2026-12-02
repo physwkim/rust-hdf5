@@ -2409,6 +2409,93 @@ mod tests {
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(&raw).ok();
     }
+
+    /// A write already under way when another operation panics finishes
+    /// before the failure is recorded, and nothing changes after. The write
+    /// is held part way by a read lease on its external raw file, whose open
+    /// blocks inside the write until the lease goes: `pwrite` itself cannot
+    /// be held without privileges (userfaultfd) or a hook in the handle.
+    #[cfg(all(
+        feature = "threadsafe",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn a_failure_is_recorded_after_the_write_under_way_finishes() {
+        use std::os::fd::AsRawFd;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        extern "C" {
+            fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+            fn signal(signum: i32, handler: usize) -> usize;
+        }
+        const F_SETLEASE: i32 = 1024;
+        const F_GETLEASE: i32 = 1025;
+        const F_RDLCK: i32 = 0;
+        const F_UNLCK: i32 = 2;
+        const SIGIO: i32 = 29;
+        const SIG_IGN: usize = 1;
+
+        let path = temp_path("write_under_way");
+        let raw = path.with_extension("raw");
+        let f = H5File::create(&path).unwrap();
+        let e = f
+            .new_dataset::<u8>()
+            .shape([4])
+            .external(&[(raw.to_str().unwrap(), 0, 4)])
+            .create("e")
+            .unwrap();
+        e.write_raw(&[1u8, 2, 3, 4]).unwrap();
+        let on_disk = || (std::fs::read(&path).unwrap(), std::fs::read(&raw).unwrap());
+
+        let lease = std::fs::File::open(&raw).unwrap();
+        // SAFETY: plain fcntl/signal calls on a descriptor this test owns;
+        // a lease break signals its holder, which SIGIO would otherwise kill.
+        unsafe {
+            signal(SIGIO, SIG_IGN);
+            assert_eq!(fcntl(lease.as_raw_fd(), F_SETLEASE, F_RDLCK), 0);
+        }
+        let released = AtomicBool::new(false);
+        let after_failure = std::thread::scope(|s| {
+            let f = &f;
+            let under_way = s.spawn(move || {
+                let inner = borrow_inner(&f.inner).unwrap();
+                match &*inner {
+                    H5FileInner::Writer(writer) => writer.write_dataset_raw(0, &[9; 4]),
+                    _ => unreachable!(),
+                }
+            });
+            // The lease breaks once the write's open of the raw file blocks.
+            let started = std::time::Instant::now();
+            while unsafe { fcntl(lease.as_raw_fd(), F_GETLEASE) } != F_UNLCK {
+                assert!(started.elapsed().as_secs() < 10, "the write never opened");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let released = &released;
+            let panicking = s.spawn(move || {
+                let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _inner = borrow_inner(&f.inner).unwrap();
+                    panic!("an operation panics while a write is under way");
+                }));
+                assert!(panicked.is_err());
+                released.load(Ordering::SeqCst)
+            });
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            released.store(true, Ordering::SeqCst);
+            // SAFETY: as above.
+            unsafe { fcntl(lease.as_raw_fd(), F_SETLEASE, F_UNLCK) };
+            under_way.join().unwrap().unwrap();
+            assert!(
+                panicking.join().unwrap(),
+                "the failure was recorded while the write was under way"
+            );
+            on_disk()
+        });
+        assert_eq!(after_failure.1, [9; 4]);
+        drop((lease, e, f));
+        assert_eq!(on_disk(), after_failure);
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(&raw).ok();
+    }
 }
 
 #[cfg(test)]
