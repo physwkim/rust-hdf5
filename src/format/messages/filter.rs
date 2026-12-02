@@ -1337,22 +1337,22 @@ fn apply_single_filter(filter: &Filter, data: &[u8], pass: Pass) -> FormatResult
                             data[rpos + 3],
                         ]) as usize;
                         rpos += 4;
-                        if rpos + comp_size > data.len() {
+                        let Ok(block) = crate::format::bytes::bytes_at(data, rpos, comp_size)
+                        else {
                             break;
-                        }
+                        };
 
                         let remaining = orig_size - output.len();
                         let cur_block = std::cmp::min(block_size, remaining);
 
                         if comp_size == cur_block {
                             // Uncompressed block
-                            output.extend_from_slice(&data[rpos..rpos + comp_size]);
+                            output.extend_from_slice(block);
                         } else {
                             let decompressed =
-                                lz4_flex::decompress(&data[rpos..rpos + comp_size], cur_block)
-                                    .map_err(|e| {
-                                        FormatError::InvalidData(format!("LZ4 decompress: {}", e))
-                                    })?;
+                                lz4_flex::decompress(block, cur_block).map_err(|e| {
+                                    FormatError::InvalidData(format!("LZ4 decompress: {}", e))
+                                })?;
                             output.extend_from_slice(&decompressed);
                         }
                         rpos += comp_size;
@@ -2062,14 +2062,11 @@ fn bitshuffle_decompress(
                 u32::from_be_bytes([data[rpos], data[rpos + 1], data[rpos + 2], data[rpos + 3]])
                     as usize;
             rpos += 4;
-            if rpos + comp_size > data.len() {
-                return Err(FormatError::InvalidData(
-                    "bitshuffle: truncated block data".into(),
-                ));
-            }
+            let stream = crate::format::bytes::bytes_at(data, rpos, comp_size)
+                .map_err(|_| FormatError::InvalidData("bitshuffle: truncated block data".into()))?;
             let exp_size = block * elem_size;
             let decompressed = &mut decompressed[..exp_size];
-            let got = lz4_flex::block::decompress_into(&data[rpos..rpos + comp_size], decompressed)
+            let got = lz4_flex::block::decompress_into(stream, decompressed)
                 .map_err(|e| FormatError::InvalidData(format!("bshuf LZ4: {}", e)))?;
             if got != exp_size {
                 return Err(FormatError::InvalidData(format!(
@@ -3242,7 +3239,9 @@ fn blosc_frame(src: &[u8], cd_values: &[u32]) -> FormatResult<BloscStored> {
         return Err(bad("zero blocksize or typesize"));
     }
     let frame = BloscFrame::new(flags, typesize, nbytes, blocksize);
-    if src.len() < BLOSC_MAX_OVERHEAD + 4 * frame.nblocks {
+    if crate::format::bytes::bytes_at(src, BLOSC_MAX_OVERHEAD, frame.nblocks.saturating_mul(4))
+        .is_err()
+    {
         return Err(bad("bstarts run past the frame"));
     }
     Ok(BloscStored::Frame(frame))
@@ -3579,7 +3578,7 @@ fn blosclz_decompress(input: &[u8], output: &mut [u8]) -> Option<usize> {
                 loop {
                     let code = *input.get(ip)? as usize;
                     ip += 1;
-                    len += code;
+                    len = len.saturating_add(code);
                     if code != 255 {
                         break;
                     }
@@ -3595,8 +3594,8 @@ fn blosclz_decompress(input: &[u8], output: &mut [u8]) -> Option<usize> {
                 ip += 2;
                 back = far + BLOSCLZ_MAX_DISTANCE;
             }
-            let len = len + 3;
-            if op + len > output.len() || back + 1 > op {
+            let len = len.saturating_add(3);
+            if len > output.len() - op || back + 1 > op {
                 return None;
             }
             let from = op - back - 1;
@@ -4423,6 +4422,38 @@ mod tests {
         assert_eq!(decompressed, data);
     }
 
+    /// A block length past the stream is a truncated stream on every width,
+    /// though on 32-bit its end is past `usize` too: LZ4 stops before it and
+    /// so decodes nothing, bitshuffle refuses it.
+    #[cfg(feature = "lz4")]
+    #[test]
+    fn a_block_length_past_the_stream_reads_no_further_on_every_width() {
+        let stream = |orig: u64, block: u32| {
+            [
+                &orig.to_be_bytes()[..],
+                &block.to_be_bytes(),
+                &u32::MAX.to_be_bytes(),
+                &[0; 8],
+            ]
+            .concat()
+        };
+        assert!(matches!(
+            reverse_filters(&FilterPipeline::lz4(), &stream(16, 16)),
+            Err(FormatError::InvalidData(_))
+        ));
+        let bshuf = FilterPipeline {
+            filters: vec![Filter {
+                id: FILTER_BSHUF,
+                flags: 0,
+                cd_values: vec![0, 0, 4, 0, 2],
+            }],
+        };
+        match reverse_filters(&bshuf, &stream(32, 32)) {
+            Err(FormatError::InvalidData(why)) => assert!(why.contains("truncated block data")),
+            other => panic!("{other:?}"),
+        }
+    }
+
     fn bshuf_dummy_filter() -> Filter {
         Filter {
             id: FILTER_BSHUF,
@@ -5129,6 +5160,35 @@ mod tests {
         let compressed = apply_filters(&pipeline, &data).unwrap();
         let decompressed = reverse_filters(&pipeline, &compressed).unwrap();
         assert_eq!(decompressed, data);
+    }
+
+    /// 2^30 one-byte blocks call for 4 GiB of bstarts, past a 32-bit
+    /// `size_t`: the frame is refused on every width.
+    #[cfg(feature = "blosc")]
+    #[test]
+    fn a_bstarts_table_past_size_t_is_refused_on_every_width() {
+        let header = [
+            &[2u8, 1, 0, 1][..],
+            &(1u32 << 30).to_le_bytes(),
+            &1u32.to_le_bytes(),
+            &16u32.to_le_bytes(),
+        ]
+        .concat();
+        match blosc_frame(&header, &[]) {
+            Err(FormatError::InvalidData(why)) => assert!(why.contains("bstarts"), "{why}"),
+            _ => panic!("a 4 GiB bstarts table was taken"),
+        }
+    }
+
+    /// A BloscLZ match whose 255-runs sum past `u32` is longer than any
+    /// output on every width.
+    #[cfg(feature = "blosc")]
+    #[test]
+    fn a_blosclz_match_past_u32_is_refused_on_every_width() {
+        let mut input = vec![0x00, b'x', 0xE0];
+        input.resize(input.len() + u32::MAX as usize / 255 + 1, 255);
+        input.extend([0, 0]);
+        assert_eq!(blosclz_decompress(&input, &mut [0; 64]), None);
     }
 
     // --- BloscLZ pure roundtrip (no shuffle) ---

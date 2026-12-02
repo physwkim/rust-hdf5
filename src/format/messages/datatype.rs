@@ -1974,13 +1974,7 @@ impl DatatypeMessage {
         // Member values (base_size bytes each)
         let mut members = Vec::with_capacity(num_members);
         for name in names {
-            if pos + base_size as usize > buf.len() {
-                return Err(FormatError::BufferTooShort {
-                    needed: pos + base_size as usize,
-                    available: buf.len(),
-                });
-            }
-            let value = buf[pos..pos + base_size as usize].to_vec();
+            let value = crate::format::bytes::bytes_at(buf, pos, base_size as usize)?.to_vec();
             pos += base_size as usize;
             members.push(EnumMember { name, value });
         }
@@ -2198,6 +2192,19 @@ mod tests {
     }
 
     // ---- recursion / overflow hardening ----
+
+    /// An enum member value as long as a 4 GiB base type ends past the
+    /// message, and on 32-bit past `usize` as well.
+    #[test]
+    fn an_enum_value_past_the_message_is_short_on_every_width() {
+        let base = [0x10, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0, 0, 32, 0];
+        let header = [0x38, 1, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF];
+        let buf = [&header[..], &base, b"a\0", &[0; 4]].concat();
+        assert!(matches!(
+            DatatypeMessage::decode(&buf, &ctx()),
+            Err(FormatError::BufferTooShort { .. })
+        ));
+    }
 
     #[test]
     fn decode_rejects_deeply_nested_datatype() {

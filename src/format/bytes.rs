@@ -46,6 +46,17 @@ pub(crate) fn to_usize(value: u64) -> FormatResult<usize> {
         .map_err(|_| FormatError::InvalidData(format!("{value} does not fit in size_t")))
 }
 
+/// The `n` bytes of `buf` from `pos`, or `BufferTooShort` when the buffer
+/// ends first, however large a length the file recorded in `n`.
+pub(crate) fn bytes_at(buf: &[u8], pos: usize, n: usize) -> FormatResult<&[u8]> {
+    buf.get(pos..)
+        .and_then(|rest| rest.get(..n))
+        .ok_or(FormatError::BufferTooShort {
+            needed: pos.saturating_add(n),
+            available: buf.len(),
+        })
+}
+
 /// Whether `value` fits an `n`-byte unsigned field: every width from 8
 /// bytes up holds any `u64`.
 pub(crate) fn fits_in_bytes(value: u64, n: usize) -> bool {

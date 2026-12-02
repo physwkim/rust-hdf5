@@ -419,13 +419,7 @@ impl DecodedFill {
             let size =
                 u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
             pos += 4;
-            if buf.len() < pos + size {
-                return Err(FormatError::BufferTooShort {
-                    needed: pos + size,
-                    available: buf.len(),
-                });
-            }
-            let data = buf[pos..pos + size].to_vec();
+            let data = crate::format::bytes::bytes_at(buf, pos, size)?.to_vec();
             pos += size;
             FillState::User(data)
         } else {
