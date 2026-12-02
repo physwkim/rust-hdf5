@@ -5057,26 +5057,31 @@ impl LegacyFile {
 ///
 /// INVARIANT: every message of the extension read is re-emitted by
 /// [`Hdf5Writer::write_superblock_extension`], byte for byte, except the
-/// shared-message table — the one message naming storage this session lays out
-/// afresh, which [`SohmState`] recomputes. Nothing else here is interpreted,
-/// so a message this crate does not model survives exactly as a modelled one
-/// does.
+/// shared-message table — the one message naming storage a session may lay
+/// out afresh, which [`SohmState`] recomputes. Nothing else here is
+/// interpreted, so a message this crate does not model survives exactly as a
+/// modelled one does.
 struct CarriedExtension {
-    /// Every block the extension header occupied — chunk 0 and each
-    /// continuation it named — freed once the replacement is laid out. Empty
-    /// for a file with no extension, and for one whose extension this session
-    /// is the first to write. A rewrite re-encodes the whole chain into one
-    /// chunk, so freeing only the first would leave the rest as space no
-    /// free-space manager records and no object claims.
-    superseded: crate::io::object_header_io::HeaderBlocks,
     /// Every message that header held — the shared-message table,
     /// continuations and null padding excepted. The first two are structure
     /// rather than content; the third is free space.
     carried: Vec<crate::io::object_header_io::ExtensionMessage>,
-    /// Where [`Hdf5Writer::write_superblock_extension`] put the replacement,
-    /// and the only value the superblock's extension address is read from.
-    /// `None` until that pass runs, and for a file that needs no extension.
-    addr: Slot<Option<u64>>,
+    /// The extension the file holds, and the only value the superblock's
+    /// extension address is read from: the one a reopen found until a close
+    /// replaces it, then the replacement. `None` while the file has none.
+    held: Slot<Option<HeldExtension>>,
+}
+
+/// A superblock extension the file holds.
+struct HeldExtension {
+    addr: u64,
+    /// Every block its header occupies, chunk 0 first. A replacement
+    /// re-encodes the whole chain into one chunk and frees these, so freeing
+    /// only the first would leave the rest as space no free-space manager
+    /// records and no object claims.
+    blocks: crate::io::object_header_io::HeaderBlocks,
+    /// Every message in it, continuations and null padding excepted.
+    messages: Vec<crate::io::object_header_io::ExtensionMessage>,
 }
 
 /// What a reopen learns from a file's free-space managers, split by who owns
@@ -5194,9 +5199,8 @@ impl CarriedExtension {
     /// re-emit, and no address until a shared-message table gives it one.
     fn none(epoch: &Epoch) -> Self {
         Self {
-            superseded: Vec::new(),
             carried: Vec::new(),
-            addr: Slot::new(None, epoch),
+            held: Slot::new(None, epoch),
         }
     }
 }
@@ -7863,7 +7867,7 @@ impl Hdf5Writer {
         // settles that.
         let sohm = Self::reopen_shared_messages(&handle, &meta, &ext, &epoch)?;
 
-        // The extension is external truth this close rewrites, so what it held
+        // The extension is external truth a close may rewrite, so what it held
         // is captured whole here — before anything else reads the file — and
         // re-emitted by `write_superblock_extension`. Read from the raw chain
         // rather than from `ext`, which keeps only the messages this crate
@@ -7871,13 +7875,23 @@ impl Hdf5Writer {
         let extension = if ext_addr == UNDEF_ADDR || ext_addr == 0 {
             Box::new(CarriedExtension::none(&epoch))
         } else {
-            let (carried, blocks) = crate::io::object_header_io::superblock_extension_messages(
+            let (messages, blocks) = crate::io::object_header_io::superblock_extension_messages(
                 &handle, &meta, ext_addr,
             )?;
             Box::new(CarriedExtension {
-                superseded: blocks,
-                carried,
-                addr: Slot::new(None, &epoch),
+                carried: messages
+                    .iter()
+                    .filter(|m| m.msg_type != MSG_SHARED_MESSAGE_TABLE)
+                    .cloned()
+                    .collect(),
+                held: Slot::new(
+                    Some(HeldExtension {
+                        addr: ext_addr,
+                        blocks,
+                        messages,
+                    }),
+                    &epoch,
+                ),
             })
         };
 
@@ -14335,7 +14349,11 @@ impl Hdf5Writer {
     ///
     /// A file with neither carried messages nor shared messages gets no
     /// extension, which is what libhdf5 writes for it: `H5F__super_ext_create`
-    /// is called only when there is a message to put in one.
+    /// is called only when there is a message to put in one. One the file
+    /// holds stays where it is while no message in it changes, as libhdf5
+    /// writes a message into it only to change it (`H5F__super_ext_write_msg`,
+    /// H5Fsuper.c:1711 at eeba6ab8); what loading it changed is written back,
+    /// as for any header.
     ///
     /// Version 1, holding its messages in one chunk: the extension is created
     /// before anything raises the file's object header version
@@ -14343,9 +14361,6 @@ impl Hdf5Writer {
     /// version-1 path), so an extension of any generation of file looks the
     /// same.
     fn write_superblock_extension(&self) -> IoResult<()> {
-        if self.extension.addr.lock().is_some() {
-            return Ok(());
-        }
         let table = self.sohm.as_deref().and_then(|sohm| {
             sohm.table_addr
                 .lock()
@@ -14396,6 +14411,20 @@ impl Hdf5Writer {
                 .encode(&self.ctx),
             });
         }
+        // The free-space managers are laid out afresh at every close, which
+        // changes the file-space info message.
+        if self.free_space.is_none() {
+            let unchanged = self.extension.held.lock().as_ref().and_then(|held| {
+                let mut found = held.messages.clone();
+                let mut written = messages.clone();
+                found.sort();
+                written.sort();
+                (found == written).then_some(held.addr)
+            });
+            if let Some(addr) = unchanged {
+                return self.write_back_loaded_header(addr);
+            }
+        }
         let encode = |messages: &[crate::io::object_header_io::ExtensionMessage]| {
             let mut extension = ObjectHeader::new();
             for msg in messages {
@@ -14407,8 +14436,10 @@ impl Hdf5Writer {
         // Freed before the replacement is placed, so a reopen reuses the block
         // instead of stranding one per open/close cycle — the rule every other
         // superseded structure follows.
-        for &(addr, len) in &self.extension.superseded {
-            self.allocator.free(addr, len, FreeSpaceClass::Metadata);
+        if let Some(held) = self.extension.held.lock().take() {
+            for (addr, len) in held.blocks {
+                self.allocator.free(addr, len, FreeSpaceClass::Metadata);
+            }
         }
         let addr = self
             .allocator
@@ -14443,7 +14474,11 @@ impl Hdf5Writer {
             }
         };
         self.handle.write_at(addr, &image)?;
-        *self.extension.addr.lock() = Some(addr);
+        *self.extension.held.lock() = Some(HeldExtension {
+            addr,
+            blocks: vec![(addr, image.len() as u64)],
+            messages,
+        });
         Ok(())
     }
 
@@ -22208,7 +22243,12 @@ impl Hdf5Writer {
             base_address: base,
             // Whatever `write_superblock_extension` put there, which is the
             // only place an extension is written.
-            superblock_extension_address: self.extension.addr.lock().unwrap_or(UNDEF_ADDR),
+            superblock_extension_address: self
+                .extension
+                .held
+                .lock()
+                .as_ref()
+                .map_or(UNDEF_ADDR, |held| held.addr),
             end_of_file_address: eof,
             root_group_object_header_address: root_addr,
         };
@@ -22514,7 +22554,7 @@ impl Hdf5Writer {
 
     /// [`write_back_loaded_headers`](Self::write_back_loaded_headers) for the
     /// header at `addr`.
-    fn write_back_loaded_header(&mut self, addr: u64) -> IoResult<()> {
+    fn write_back_loaded_header(&self, addr: u64) -> IoResult<()> {
         // A header close rewrites is not written back first.
         let adopted = self.adopted.lock().iter().position(|a| a.addr == addr);
         if adopted.is_some_and(|k| self.reattributed.lock().contains(&AttrScope::Kept(k))) {
@@ -27308,7 +27348,13 @@ mod tests {
     #[test]
     fn a_reopen_carries_every_chunk_of_the_superblock_extension() {
         let path = fixture_copy("fsm_persist.h5", "fsm_ext_chunks");
-        let blocks = read_only_append(&path).extension.superseded.clone();
+        let blocks = read_only_append(&path)
+            .extension
+            .held
+            .lock()
+            .as_ref()
+            .map(|held| held.blocks.clone())
+            .unwrap_or_default();
         assert!(
             blocks.len() > 1,
             "the fixture's extension is one chunk, so this proves nothing: {blocks:?}"

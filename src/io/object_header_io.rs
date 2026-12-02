@@ -202,48 +202,39 @@ pub(crate) fn read_header_tracks_times(
 /// Uninterpreted on purpose: what a rewrite must reproduce is the message, not
 /// this crate's understanding of it, so a type it has no decoder for survives
 /// exactly as one it does.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ExtensionMessage {
     pub msg_type: u16,
     pub flags: u8,
     pub body: Vec<u8>,
 }
 
-/// Every message of the superblock extension at `addr` that a rewrite must
-/// carry, and every block the extension's header chain occupies.
+/// Every message of the superblock extension at `addr`, and every block the
+/// extension's header chain occupies.
 ///
 /// Read from the raw chain rather than from the decoded
 /// [`SuperblockExtension`](crate::io::reader::SuperblockExtension): that view
 /// keeps only the four messages this crate models, so re-emitting from it
-/// would silently drop any other the file holds. Three are left out here
+/// would silently drop any other the file holds. Two are left out here
 /// because they are structure, not content — the continuation message that
-/// names the next block, the null message that is free space inside one, and
-/// the shared-message table, whose storage the caller lays out afresh and
-/// whose address it therefore recomputes.
+/// names the next block, and the null message that is free space inside one.
 pub(crate) fn superblock_extension_messages(
     handle: &FileHandle,
     meta: &FileMeta,
     addr: u64,
 ) -> IoResult<(Vec<ExtensionMessage>, HeaderBlocks)> {
-    use crate::format::messages::MSG_SHARED_MESSAGE_TABLE;
-
     let (header, blocks, _) = read_header_chain(handle, meta, addr)?;
-    let carried = header
+    let messages = header
         .messages
         .iter()
-        .filter(|m| {
-            !matches!(
-                m.msg_type,
-                MSG_NULL | MSG_OBJ_HEADER_CONTINUATION | MSG_SHARED_MESSAGE_TABLE
-            )
-        })
+        .filter(|m| !matches!(m.msg_type, MSG_NULL | MSG_OBJ_HEADER_CONTINUATION))
         .map(|m| ExtensionMessage {
             msg_type: m.msg_type,
             flags: m.flags,
             body: m.data.clone(),
         })
         .collect();
-    Ok((carried, blocks))
+    Ok((messages, blocks))
 }
 
 /// [`read_object_header_full`], with the committed-message indirection depth
