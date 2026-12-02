@@ -6836,10 +6836,9 @@ impl Hdf5Writer {
         // mixture of them, so the branch is taken once, here, and carried as
         // `legacy`.
         let version = crate::format::superblock::detect_superblock_version(&sb_buf)?;
-        let (ctx, sb_btree, root_addr, ext_addr, legacy) = if version <= 1 {
+        let (ctx, sb_btree, root_addr, ext_addr, legacy, eoa) = if version <= 1 {
             let sb = SuperblockV0V1::decode(&sb_buf)?;
-            handle
-                .check_not_truncated(handle.stored_eoa(sb.end_of_file_address, sb.base_address))?;
+            let eoa = handle.stored_eoa(sb.end_of_file_address, sb.base_address);
             let ctx = FormatContext {
                 sizeof_addr: sb.sizeof_offsets,
                 sizeof_size: sb.sizeof_lengths,
@@ -6854,11 +6853,10 @@ impl Hdf5Writer {
             };
             let root = sb.root_symbol_table_entry.obj_header_addr;
             let ext = sb.superblock_extension_address;
-            (ctx, btree, root, ext, Some(sb))
+            (ctx, btree, root, ext, Some(sb), eoa)
         } else {
             let sb = crate::io::reader::load_superblock_v2v3(&handle)?;
-            handle
-                .check_not_truncated(handle.stored_eoa(sb.end_of_file_address, sb.base_address))?;
+            let eoa = handle.stored_eoa(sb.end_of_file_address, sb.base_address);
             let ctx = FormatContext {
                 sizeof_addr: sb.sizeof_offsets,
                 sizeof_size: sb.sizeof_lengths,
@@ -6869,8 +6867,13 @@ impl Hdf5Writer {
                 sb.root_group_object_header_address,
                 sb.superblock_extension_address,
                 None,
+                eoa,
             )
         };
+        // Until the allocator takes it over, the file is read as libhdf5
+        // reads it under any intent: no further than its end of allocation.
+        handle.check_not_truncated(eoa)?;
+        handle.hold_reads(eoa);
 
         // The reopen reads object headers exactly as the reader does, so it
         // needs the same file-level parameters: a v2/v3 superblock carries no
@@ -7524,7 +7527,7 @@ impl Hdf5Writer {
         // allocates on its own page grid however it was opened, `persist`
         // deciding only whether the managers survive the close.
         let allocator = FileAllocator::with_policy(
-            file_size,
+            handle.hand_over_end_of_allocation()?,
             ext.file_space_info
                 .as_ref()
                 .map_or(free_space::SpacePolicy::Aggr, |info| {

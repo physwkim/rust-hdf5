@@ -1238,6 +1238,17 @@ impl FileHandle {
         Ok(eoa.wrapping_sub(self.base))
     }
 
+    /// Hand [`end_of_allocation`](Self::end_of_allocation) over to a
+    /// writer's allocator, which owns it from here on, and hold no read to
+    /// it any longer: libhdf5 allocates from the end of allocation the
+    /// superblock records (`H5F__super_read`, H5Fsuper.c:635;
+    /// `H5FD__extend`, H5FDspace.c:86-115), not from the file's last byte.
+    pub(crate) fn hand_over_end_of_allocation(&mut self) -> std::io::Result<u64> {
+        let eoa = self.end_of_allocation()?;
+        self.alloc = Allocation::Unbound;
+        Ok(eoa)
+    }
+
     /// The end of allocation a superblock found at this handle's base
     /// records: its `end_of_file_address` moved by however far the
     /// superblock now sits from the `base_address` it records
