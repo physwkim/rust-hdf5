@@ -9962,18 +9962,19 @@ impl Hdf5Writer {
                 return refuse(&g.name, why);
             }
         }
-        let count = self.committed_datatypes.lock().len();
-        for i in 0..count {
-            let Some(why) = self.committed_datatypes.lock()[i]
+        let before = self.committed_datatype_counts_without(&Release::default());
+        let after = self.committed_datatype_counts_without(release);
+        for (i, _) in before
+            .iter()
+            .zip(&after)
+            .enumerate()
+            .filter(|&(_, (&b, &a))| b > 0 && a == 0)
+        {
+            let why = self.committed_datatypes.lock()[i]
                 .attributes
                 .unread()
-                .map(str::to_string)
-            else {
-                continue;
-            };
-            if self.committed_datatype_refcount(i) > 0
-                && self.committed_datatype_refcount_without(i, release) == 0
-            {
+                .map(str::to_string);
+            if let Some(why) = why {
                 return refuse(&self.committed_datatype_path(i), &why);
             }
         }
@@ -10275,19 +10276,9 @@ impl Hdf5Writer {
         } else if let Some((addr, size)) = contiguous {
             self.allocator.free(addr, size, FreeSpaceClass::RawData);
         }
-        for attr in attrs.modelled() {
-            self.release_attr_vlen(attr)?;
-        }
+        self.release_attributes(AttrScope::Dataset(index), &attrs)?;
         let shared = self.ds(index).lock().committed_type;
-        self.dirty_type_headers(
-            shared.into_iter().chain(
-                attrs
-                    .modelled()
-                    .iter()
-                    .filter_map(|a| self.attribute_type(a)),
-            ),
-        );
-        self.release_dense_attrs(AttrScope::Dataset(index))?;
+        self.dirty_type_headers(shared);
         for (addr, size) in header_blocks {
             self.allocator.free(addr, size, FreeSpaceClass::Metadata);
         }
@@ -10304,9 +10295,7 @@ impl Hdf5Writer {
             let mut g = grp.lock();
             (std::mem::take(&mut g.attributes), g.obj_header_addr)
         };
-        for attr in attrs.modelled() {
-            self.release_attr_vlen(attr)?;
-        }
+        self.release_attributes(AttrScope::Group(gidx), &attrs)?;
         let named: Vec<usize> = self
             .committed_datatypes
             .lock()
@@ -10315,14 +10304,7 @@ impl Hdf5Writer {
             .filter(|(_, t)| t.links.iter().any(|l| l.parent == Some(gidx)))
             .map(|(i, _)| i)
             .collect();
-        self.dirty_type_headers(
-            attrs
-                .modelled()
-                .iter()
-                .filter_map(|a| self.attribute_type(a))
-                .chain(named),
-        );
-        self.release_dense_attrs(AttrScope::Group(gidx))?;
+        self.dirty_type_headers(named);
         self.release_dense_links(LinkScope::Group(gidx))?;
         // `H5G__stab_delete` (H5Gstab.c:417 at eeba6ab8) frees a deleted
         // group's B-tree and heap with its header.
@@ -10337,6 +10319,47 @@ impl Hdf5Writer {
         let header = self.on_disk.lock().remove(&addr);
         for (addr, size) in header.map(|h| h.blocks).unwrap_or_default() {
             self.allocator.free(addr, size, FreeSpaceClass::Metadata);
+        }
+        Ok(())
+    }
+
+    /// Release what the attributes `attrs` of a freed object held, as
+    /// `H5O__delete_mesg` (H5Omessage.c:1914 at eeba6ab8) does for each of
+    /// its messages: their global-heap objects, the count of each committed
+    /// type they share, and the dense storage of `scope`.
+    fn release_attributes(&self, scope: AttrScope, attrs: &AttributeSet) -> IoResult<()> {
+        for attr in attrs.modelled() {
+            self.release_attr_vlen(attr)?;
+        }
+        self.dirty_type_headers(
+            attrs
+                .modelled()
+                .iter()
+                .filter_map(|a| self.attribute_type(a)),
+        );
+        self.release_dense_attrs(scope)
+    }
+
+    /// Free every committed datatype nothing reaches any more, as
+    /// `H5O_delete` (H5Oint.c:1505 at eeba6ab8) frees an object whose count
+    /// reaches zero: its attributes, through
+    /// [`release_attributes`](Self::release_attributes), and its header.
+    /// Before any count is checked or written, as each free lowers the count
+    /// of every type its attributes share.
+    fn free_unreached_types(&mut self) -> IoResult<()> {
+        let counts = self.committed_datatype_counts_without(&Release::default());
+        for (i, _) in counts.iter().enumerate().filter(|&(_, &rc)| rc == 0) {
+            let (attrs, addr) = {
+                let mut reg = self.committed_datatypes.lock();
+                (std::mem::take(&mut reg[i].attributes), reg[i].addr())
+            };
+            self.release_attributes(AttrScope::Datatype(i), &attrs)?;
+            let held = self.on_disk.get_mut().remove(&addr);
+            if let (Some(held), false) = (held, self.swmr_active) {
+                for (addr, len) in held.blocks {
+                    self.allocator.free(addr, len, FreeSpaceClass::Metadata);
+                }
+            }
         }
         Ok(())
     }
@@ -11048,74 +11071,93 @@ impl Hdf5Writer {
     /// [`committed_datatype_refcount`](Self::committed_datatype_refcount)
     /// once `release` is let go of.
     fn committed_datatype_refcount_without(&self, index: usize, release: &Release<'_>) -> u32 {
-        let (parents, unseen) = {
-            let reg = self.committed_datatypes.lock();
-            let unseen = match reg[index].source {
-                TypeHeader::Carried { unseen, .. } => unseen,
-                TypeHeader::Built { .. } => 0,
-            };
-            let parents: Vec<Option<usize>> = reg[index]
-                .links
-                .iter()
-                .enumerate()
-                .filter(|&(at, _)| release.type_link != Some((index, at)))
-                .map(|(_, l)| l.parent)
-                .collect();
-            (parents, unseen)
-        };
-        let linked = parents
-            .into_iter()
-            .filter(|&parent| {
-                self.parent_alive(parent) && parent.is_none_or(|p| !release.groups.contains(&p))
-            })
-            .count() as u32;
+        self.committed_datatype_counts_without(release)[index]
+    }
+
+    /// The count of every committed datatype once `release` is let go of.
+    ///
+    /// A type left at zero is freed, and its attributes then share nothing
+    /// (`H5O__attr_delete`, H5Oattr.c:568 at eeba6ab8), so one type's free can
+    /// bring another to zero. Types sharing each other keep each other, as
+    /// their counts do in libhdf5.
+    fn committed_datatype_counts_without(&self, release: &Release<'_>) -> Vec<u32> {
         // What an unread set carries as stored stays in `unseen`, as the
         // reopen counted it.
-        let attribute_shares = |scope: AttrScope, attrs: &AttributeSet| {
+        let shares = |scope: AttrScope, attrs: &AttributeSet| -> Vec<usize> {
             attrs
                 .modelled()
                 .iter()
-                .filter(|a| {
-                    release.attribute != Some((scope, a.name()))
-                        && self.attribute_type(a) == Some(index)
-                })
-                .count() as u32
+                .filter(|a| release.attribute != Some((scope, a.name())))
+                .filter_map(|a| self.attribute_type(a))
+                .collect()
         };
-        let dataset_shares: u32 = self
-            .dataset_refs()
-            .iter()
-            .enumerate()
-            .map(|(i, d)| {
-                let m = d.lock();
-                if m.deleted || release.datasets.contains(&i) {
-                    return 0;
+        let (mut counts, links, by_type) = {
+            let reg = self.committed_datatypes.lock();
+            let counts: Vec<u32> = reg
+                .iter()
+                .map(|t| match t.source {
+                    TypeHeader::Carried { unseen, .. } => unseen,
+                    TypeHeader::Built { .. } => 0,
+                })
+                .collect();
+            let links: Vec<(usize, Option<usize>)> = reg
+                .iter()
+                .enumerate()
+                .flat_map(|(i, t)| {
+                    t.links
+                        .iter()
+                        .enumerate()
+                        .filter(move |&(at, _)| release.type_link != Some((i, at)))
+                        .map(move |(_, l)| (i, l.parent))
+                })
+                .collect();
+            let by_type: Vec<Vec<usize>> = reg
+                .iter()
+                .enumerate()
+                .map(|(t, d)| shares(AttrScope::Datatype(t), &d.attributes))
+                .collect();
+            (counts, links, by_type)
+        };
+        for (i, parent) in links {
+            if self.parent_alive(parent) && parent.is_none_or(|p| !release.groups.contains(&p)) {
+                counts[i] += 1;
+            }
+        }
+        for (i, d) in self.dataset_refs().iter().enumerate() {
+            let m = d.lock();
+            if m.deleted || release.datasets.contains(&i) {
+                continue;
+            }
+            let attrs = shares(AttrScope::Dataset(i), &m.attributes);
+            for t in m.committed_type.into_iter().chain(attrs) {
+                counts[t] += 1;
+            }
+        }
+        for (gi, g) in self.group_refs().iter().enumerate() {
+            let g = g.lock();
+            if g.deleted || release.groups.contains(&gi) {
+                continue;
+            }
+            for t in shares(AttrScope::Group(gi), &g.attributes) {
+                counts[t] += 1;
+            }
+        }
+        for t in shares(AttrScope::Root, &self.root_attributes.lock()) {
+            counts[t] += 1;
+        }
+        for &t in by_type.iter().flatten() {
+            counts[t] += 1;
+        }
+        let mut unreached: Vec<usize> = (0..counts.len()).filter(|&t| counts[t] == 0).collect();
+        while let Some(t) = unreached.pop() {
+            for &s in &by_type[t] {
+                counts[s] -= 1;
+                if counts[s] == 0 {
+                    unreached.push(s);
                 }
-                u32::from(m.committed_type == Some(index))
-                    + attribute_shares(AttrScope::Dataset(i), &m.attributes)
-            })
-            .sum();
-        let group_shares: u32 = self
-            .group_refs()
-            .iter()
-            .enumerate()
-            .map(|(gi, g)| {
-                let g = g.lock();
-                if g.deleted || release.groups.contains(&gi) {
-                    0
-                } else {
-                    attribute_shares(AttrScope::Group(gi), &g.attributes)
-                }
-            })
-            .sum();
-        let root_shares = attribute_shares(AttrScope::Root, &self.root_attributes.lock());
-        let type_shares: u32 = self
-            .committed_datatypes
-            .lock()
-            .iter()
-            .enumerate()
-            .map(|(t, d)| attribute_shares(AttrScope::Datatype(t), &d.attributes))
-            .sum();
-        unseen + linked + dataset_shares + group_shares + root_shares + type_shares
+            }
+        }
+        counts
     }
 
     /// Append the link naming each committed datatype whose parent group is
@@ -22795,6 +22837,7 @@ impl Hdf5Writer {
         // committed type's address. Every live dataset header is written
         // here, so none is left naming a type that moved; a group naming one
         // is relinked.
+        self.free_unreached_types()?;
         self.check_counts_marked();
         let PlacedTypes {
             moved: moved_types,
@@ -22911,6 +22954,7 @@ impl Hdf5Writer {
         // type and the group naming it both store its address. They are
         // measured before the shared-message phase opens, so a committed type
         // and its attributes reach the file as themselves.
+        self.free_unreached_types()?;
         self.check_counts_marked();
         let PlacedTypes {
             moved: moved_types,
@@ -23650,7 +23694,7 @@ impl Hdf5Writer {
     /// Place the object header of every committed datatype whose count or
     /// attributes changed over the chunk 0 it already has, and return the
     /// ones that had to move and each placement; one nothing reaches any
-    /// more is released.
+    /// more was freed by [`free_unreached_types`](Self::free_unreached_types).
     ///
     /// Runs before the dataset and group headers are planned because both
     /// name these addresses — a sharing dataset in its datatype message, the
@@ -23690,17 +23734,11 @@ impl Hdf5Writer {
                     continue;
                 }
                 settled[i] = true;
-                let held = self.on_disk.get_mut().remove(&addr);
                 if rc == 0 {
-                    // Its name's group was deleted and nothing shares it, so
-                    // nothing in the file reaches the header.
-                    if let (Some(held), false) = (held, self.swmr_active) {
-                        for (addr, len) in held.blocks {
-                            self.allocator.free(addr, len, FreeSpaceClass::Metadata);
-                        }
-                    }
+                    // `free_unreached_types` freed it.
                     continue;
                 }
+                let held = self.on_disk.get_mut().remove(&addr);
                 let kept = held.map(|h| self.keep_chunk0(h.blocks));
                 let (header, format) = self.committed_datatype_header(i, rc)?;
                 let placement = self.place_header(&header, format, kept)?;
