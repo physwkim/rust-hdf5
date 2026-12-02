@@ -13025,16 +13025,11 @@ impl Hdf5Writer {
         }
     }
 
-    /// Fails as `H5Ovisit` over this file fails: at a group the reopen kept
-    /// because its links do not read, or at a group holding a link whose
-    /// info does not build ([`Self::require_listing`]).
+    /// Fails as `H5Ovisit` over this file fails: at a group holding a link
+    /// whose info does not build ([`Self::require_listing`]), or where the
+    /// visit of the groups the reopen kept by their bytes fails, a group
+    /// whose links it could not model among them.
     pub(crate) fn require_visit(&self) -> IoResult<()> {
-        let unlisted = self.emitted_preserved_links(|l, path| {
-            (l.kind == PreservedKind::UnlistedGroup).then_some(path)
-        });
-        for path in unlisted {
-            self.reject_preserved_object(&path)?;
-        }
         self.require_listing("")?;
         for grp in self.group_refs() {
             let name = {
@@ -13045,6 +13040,9 @@ impl Hdf5Writer {
                 g.name.clone()
             };
             self.require_listing(&name)?;
+        }
+        if !self.kept_roots().is_empty() {
+            self.read_kept("", |reader, _| reader.require_visit())?;
         }
         Ok(())
     }
