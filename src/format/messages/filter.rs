@@ -1737,6 +1737,19 @@ fn apply_single_filter(filter: &Filter, data: &[u8], pass: Pass) -> FormatResult
             "BLOSC requires 'blosc' feature".into(),
         )),
 
+        // =====================================================================
+        // BLOSC2 (32026) — c-blosc2 frames
+        // =====================================================================
+        #[cfg(feature = "blosc")]
+        FILTER_BLOSC2 => match pass {
+            Pass::Forward => Err(FormatError::UnsupportedFeature("BLOSC2 compression".into())),
+            Pass::Reverse { limit } => blosc2::decompress(data, &filter.cd_values, limit),
+        },
+        #[cfg(not(feature = "blosc"))]
+        FILTER_BLOSC2 => Err(FormatError::UnsupportedFeature(
+            "BLOSC2 requires 'blosc' feature".into(),
+        )),
+
         other => Err(FormatError::UnsupportedFeature(format!(
             "filter id {}",
             other
@@ -2622,6 +2635,9 @@ fn frexp_f64(x: f64) -> (f64, i32) {
 // after the header. The codec of a frame is in its flags, bits 5-7.
 // =========================================================================
 
+#[cfg(feature = "blosc")]
+mod blosc2;
+
 /// Blosc compressor codes (`cd_values[6]`).
 #[cfg(feature = "blosc")]
 const BLOSC_BLOSCLZ: u32 = 0;
@@ -2945,8 +2961,19 @@ thread_local! {
 /// bytes.
 #[cfg(feature = "blosc")]
 fn with_blosc_scratch<R>(block: usize, f: impl FnOnce(&mut BloscScratch) -> R) -> R {
+    with_blosc_scratch_or(block, &mut BloscScratch::default(), f)
+}
+
+/// [`with_blosc_scratch`], with `spare` serving a block larger than a
+/// thread keeps, so that a caller reuses it across the chunks of a frame.
+#[cfg(feature = "blosc")]
+fn with_blosc_scratch_or<R>(
+    block: usize,
+    spare: &mut BloscScratch,
+    f: impl FnOnce(&mut BloscScratch) -> R,
+) -> R {
     if block > BLOSC_MAX_KEPT_BLOCK {
-        return f(&mut BloscScratch::default());
+        return f(spare);
     }
     let mut scratch = BLOSC_SCRATCH.take().unwrap_or_default();
     let r = f(&mut scratch);
