@@ -328,29 +328,42 @@ mod simd {
         size: usize,
         elem_size: usize,
     ) -> usize {
-        if !matches!(elem_size, 2 | 4 | 8) {
-            return 0;
+        match elem_size {
+            2 => trans_elems::<S, 2>(simd, input, out, size),
+            4 => trans_elems::<S, 4>(simd, input, out, size),
+            8 => trans_elems::<S, 8>(simd, input, out, size),
+            _ => 0,
         }
+    }
+
+    /// [`trans_byte_elem`] for `E`-byte elements. `E` is a constant so the
+    /// levels unroll: a run-time element size measured 1.5 to 1.7 times
+    /// slower.
+    #[inline(always)]
+    fn trans_elems<S: Simd, const E: usize>(
+        simd: S,
+        input: &[u8],
+        out: &mut [u8],
+        size: usize,
+    ) -> usize {
         let n = S::u8s::LEN;
-        let mut v = [S::u8s::splat(simd, 0); 8];
         let mut ii = 0;
         while ii + n <= size {
-            let chunk = &input[ii * elem_size..(ii + n) * elem_size];
-            for (k, x) in v[..elem_size].iter_mut().enumerate() {
-                *x = S::u8s::from_slice(simd, &chunk[k * n..(k + 1) * n]);
-            }
-            let mut stride = elem_size;
+            let chunk = &input[ii * E..(ii + n) * E];
+            let mut v: [S::u8s; E] =
+                std::array::from_fn(|k| S::u8s::from_slice(simd, &chunk[k * n..(k + 1) * n]));
+            let mut stride = E;
             while stride > 1 {
                 let mut next = v;
-                for k in 0..elem_size / 2 {
+                for k in 0..E / 2 {
                     let (lo, hi) = v[2 * k].deinterleave(v[2 * k + 1]);
                     next[k] = lo;
-                    next[elem_size / 2 + k] = hi;
+                    next[E / 2 + k] = hi;
                 }
                 v = next;
                 stride /= 2;
             }
-            for (k, x) in v[..elem_size].iter().enumerate() {
+            for (k, x) in v.iter().enumerate() {
                 x.store_slice(&mut out[k * size + ii..k * size + ii + n]);
             }
             ii += n;
@@ -372,29 +385,42 @@ mod simd {
         size: usize,
         elem_size: usize,
     ) -> usize {
-        if !matches!(elem_size, 2 | 4 | 8) {
-            return 0;
+        match elem_size {
+            2 => untrans_elems::<S, 2>(simd, input, out, size),
+            4 => untrans_elems::<S, 4>(simd, input, out, size),
+            8 => untrans_elems::<S, 8>(simd, input, out, size),
+            _ => 0,
         }
+    }
+
+    /// [`untrans_byte_elem`] for `E`-byte elements, a constant for the
+    /// reason [`trans_elems`] gives.
+    #[inline(always)]
+    fn untrans_elems<S: Simd, const E: usize>(
+        simd: S,
+        input: &[u8],
+        out: &mut [u8],
+        size: usize,
+    ) -> usize {
         let n = S::u8s::LEN;
-        let mut v = [S::u8s::splat(simd, 0); 8];
         let mut ii = 0;
         while ii + n <= size {
-            for (k, x) in v[..elem_size].iter_mut().enumerate() {
-                *x = S::u8s::from_slice(simd, &input[k * size + ii..k * size + ii + n]);
-            }
+            let mut v: [S::u8s; E] = std::array::from_fn(|k| {
+                S::u8s::from_slice(simd, &input[k * size + ii..k * size + ii + n])
+            });
             let mut stride = 1;
-            while stride < elem_size {
+            while stride < E {
                 let mut prev = v;
-                for k in 0..elem_size / 2 {
-                    let (lo, hi) = v[k].interleave(v[elem_size / 2 + k]);
+                for k in 0..E / 2 {
+                    let (lo, hi) = v[k].interleave(v[E / 2 + k]);
                     prev[2 * k] = lo;
                     prev[2 * k + 1] = hi;
                 }
                 v = prev;
                 stride *= 2;
             }
-            let chunk = &mut out[ii * elem_size..(ii + n) * elem_size];
-            for (k, x) in v[..elem_size].iter().enumerate() {
+            let chunk = &mut out[ii * E..(ii + n) * E];
+            for (k, x) in v.iter().enumerate() {
                 x.store_slice(&mut chunk[k * n..(k + 1) * n]);
             }
             ii += n;
