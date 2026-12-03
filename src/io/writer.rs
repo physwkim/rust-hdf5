@@ -7067,6 +7067,10 @@ struct Release<'a> {
     attribute: Option<(AttrScope, &'a str)>,
 }
 
+/// A collection removing heap objects changes: its address, its declared
+/// size, and its new image with its free space, or none when it is freed.
+type HeapRewrite = (u64, usize, Option<(Vec<u8>, Option<usize>)>);
+
 /// The storage a [`Release`] returns to the file, read in full before any
 /// object is marked freed, so a read that fails fails the change before it
 /// moves anything: the blocks the allocator takes back and the global heap
@@ -18348,10 +18352,10 @@ impl Hdf5Writer {
             attrs.push(entry);
             Ok(None)
         })??;
-        match old {
-            Some(old) => self.release_attr_vlen(&old),
-            None => Ok(()),
+        if let Some(old) = old {
+            self.release_attr_vlen_or_leak(&old);
         }
+        Ok(())
     }
 
     /// Write a value into `target`'s attribute `name` in place, as
@@ -18374,7 +18378,11 @@ impl Hdf5Writer {
             AttrValue::VlenStrings(values) => {
                 // `H5T__vlen_disk_write` frees each element's old heap object
                 // before it puts the new one (H5Tvlen.c:870-880 at eeba6ab8);
-                // the attribute holds null references in between.
+                // the attribute holds null references in between. A heap that
+                // does not read fails the write before the value changes, as
+                // `H5T_convert` fails before `H5O__attr_write` (H5Aint.c:904-906,
+                // :930).
+                self.check_attr_vlen_release(&AttributeEntry::from(stored.clone()))?;
                 let old =
                     self.replace_attribute_value(scope, &stored, vec![0; stored.data.len()])?;
                 self.release_attr_vlen(&AttributeEntry::from(AttributeMessage {
@@ -19228,9 +19236,7 @@ impl Hdf5Writer {
             return Ok(Created);
         };
         let origin = Rewritten(old.creation_index());
-        if let Some(refs) = self.attr_heap_refs(&old) {
-            self.release_vlen_references_or_leak(refs);
-        }
+        self.release_attr_vlen_or_leak(&old);
         Ok(origin)
     }
 
@@ -19247,6 +19253,27 @@ impl Hdf5Writer {
         match self.attr_heap_refs(old) {
             Some(refs) => self.release_vlen_references(refs),
             None => Ok(()),
+        }
+    }
+
+    /// Fail where [`release_attr_vlen`](Self::release_attr_vlen) of `old`
+    /// would fail before it changes anything, changing nothing.
+    fn check_attr_vlen_release(&self, old: &AttributeEntry) -> IoResult<()> {
+        let Some(refs) = self.attr_heap_refs(old) else {
+            return Ok(());
+        };
+        let mut per_collection = std::collections::BTreeMap::new();
+        self.vlen_heap_objects(refs, &mut per_collection)?;
+        let _cwfs = self.cwfs.lock();
+        self.heap_removal(&per_collection).map(drop)
+    }
+
+    /// [`release_vlen_references_or_leak`](Self::release_vlen_references_or_leak)
+    /// of what a deleted or replaced attribute `old` names: libhdf5's
+    /// `H5Adelete` frees none of it.
+    fn release_attr_vlen_or_leak(&self, old: &AttributeEntry) {
+        if let Some(refs) = self.attr_heap_refs(old) {
+            self.release_vlen_references_or_leak(refs);
         }
     }
 
@@ -20217,6 +20244,41 @@ impl Hdf5Writer {
         self.remove_or_leak_heap_objects(per_collection);
     }
 
+    /// Read and re-encode each collection `per_collection` names without its
+    /// objects, changing nothing: the address, declared size and, unless it
+    /// is left empty, the new image and free space of each one removing them
+    /// changes. The caller holds `cwfs`.
+    fn heap_removal(
+        &self,
+        per_collection: &std::collections::BTreeMap<u64, Vec<u16>>,
+    ) -> IoResult<Vec<HeapRewrite>> {
+        let mut changed = Vec::new();
+        for (addr, indices) in per_collection {
+            let (mut gcol, declared) =
+                crate::io::reader::read_heap_collection_from(&self.handle, &self.ctx, *addr)?;
+            let mut removed_any = false;
+            for &idx in indices {
+                removed_any |= gcol.remove_object(idx);
+            }
+            // Every index already gone (a stale or duplicate reference):
+            // leave the image alone. Rewriting is not just wasted I/O — a
+            // 100%-full collection written by libhdf5 has no free-space
+            // marker, so re-encoding it at its declared size cannot fit one
+            // and the whole element update would fail.
+            if !removed_any {
+                continue;
+            }
+            let rewritten = if gcol.is_empty() {
+                None
+            } else {
+                let image = gcol.encode_at_size(&self.ctx, declared)?;
+                Some((image, gcol.free_space_at(&self.ctx, declared)))
+            };
+            changed.push((*addr, declared, rewritten));
+        }
+        Ok(changed)
+    }
+
     /// Remove global heap objects — `H5HG_remove` — given the object indices
     /// grouped by the collection they live in.
     ///
@@ -20243,30 +20305,7 @@ impl Hdf5Writer {
         // same blocks.
         let objhdr = GlobalHeapCollection::object_disk_size(&self.ctx, 0);
         let mut cwfs = self.cwfs.lock();
-        let mut changed = Vec::new();
-        for (addr, indices) in &per_collection {
-            let (mut gcol, declared) =
-                crate::io::reader::read_heap_collection_from(&self.handle, &self.ctx, *addr)?;
-            let mut removed_any = false;
-            for &idx in indices {
-                removed_any |= gcol.remove_object(idx);
-            }
-            // Every index already gone (a stale or duplicate reference):
-            // leave the image alone. Rewriting is not just wasted I/O — a
-            // 100%-full collection written by libhdf5 has no free-space
-            // marker, so re-encoding it at its declared size cannot fit one
-            // and the whole element update would fail.
-            if !removed_any {
-                continue;
-            }
-            let rewritten = if gcol.is_empty() {
-                None
-            } else {
-                let image = gcol.encode_at_size(&self.ctx, declared)?;
-                Some((image, gcol.free_space_at(&self.ctx, declared)))
-            };
-            changed.push((*addr, declared, rewritten));
-        }
+        let changed = self.heap_removal(&per_collection)?;
 
         // An object on its way out can hold no stamp: a reference this
         // session wrote into it would otherwise be stamped into whatever a
