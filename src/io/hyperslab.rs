@@ -12,14 +12,8 @@
 use crate::format::messages::dataspace::MAX_RANK;
 use crate::io::IoResult;
 
-/// Compute row-major byte strides for an N-dimensional array.
-pub(crate) fn compute_strides(dims: &[u64], element_size: u64) -> Vec<u64> {
-    let mut strides = vec![0u64; dims.len()];
-    fill_strides(&mut strides, dims, element_size);
-    strides
-}
-
-/// [`compute_strides`] into `strides`, which is as long as `dims`.
+/// The row-major byte strides of an array of shape `dims`, into `strides`,
+/// which is as long as `dims`.
 pub(crate) fn fill_strides(strides: &mut [u64], dims: &[u64], element_size: u64) {
     let mut stride = element_size;
     for (s, &n) in strides.iter_mut().zip(dims).rev() {
@@ -335,7 +329,8 @@ mod tests {
     fn stretch_boxes_tile_every_stretch_in_order() {
         for dims in [vec![7u64], vec![3, 4], vec![2, 3, 4], vec![3, 1, 2, 3]] {
             let total: u64 = dims.iter().product();
-            let strides = compute_strides(&dims, 1);
+            let mut strides = vec![0; dims.len()];
+            fill_strides(&mut strides, &dims, 1);
             for first in 0..total {
                 for len in 1..=total - first {
                     let mut next = first;

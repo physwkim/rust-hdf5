@@ -3150,44 +3150,20 @@ impl H5Dataset {
             return Ok(()); // nothing of the dataset falls in this chunk
         }
 
-        // Row-major strides (in elements) for the source (over `dims`) and the
-        // destination chunk buffer (over `chunk_dims`).
-        let mut src_stride = vec![1u64; rank];
-        let mut dst_stride = vec![1u64; rank];
-        for d in (0..rank - 1).rev() {
-            src_stride[d] = src_stride[d + 1] * dims[d + 1];
-            dst_stride[d] = dst_stride[d + 1] * chunk_dims[d + 1];
-        }
-
-        // Copy one contiguous run along the last axis per outer multi-index.
-        let last = rank - 1;
-        let run = to_usize(extent[last])? * element_size;
-        let outer: u64 = extent[..last].iter().product::<u64>().max(1);
-        let mut idx = vec![0u64; rank]; // local indices within the chunk extent
-        for _ in 0..outer {
-            let mut src_off = 0u64;
-            let mut dst_off = 0u64;
-            for d in 0..rank {
-                let global = coords[d] * chunk_dims[d] + idx[d];
-                src_off += global * src_stride[d];
-                dst_off += idx[d] * dst_stride[d];
-            }
-            let s = to_usize(src_off)? * element_size;
-            let dpos = to_usize(dst_off)? * element_size;
-            out[dpos..dpos + run].copy_from_slice(&source[s..s + run]);
-
-            // Advance the multi-index over axes [0..last); the last axis is the
-            // contiguous run handled above.
-            let mut d = last;
-            while d > 0 {
-                d -= 1;
-                idx[d] += 1;
-                if idx[d] < extent[d] {
-                    break;
-                }
-                idx[d] = 0;
-            }
-        }
+        let origin: Vec<u64> = coords.iter().zip(chunk_dims).map(|(c, k)| c * k).collect();
+        crate::io::hyperslab::for_each_dual_run(
+            chunk_dims,
+            &vec![0; rank],
+            dims,
+            &origin,
+            &extent,
+            element_size as u64,
+            |dst, src, len| {
+                let (dst, src) = (to_usize(dst)?, to_usize(src)?);
+                out[dst..dst + len].copy_from_slice(&source[src..src + len]);
+                Ok(())
+            },
+        )?;
         Ok(())
     }
 

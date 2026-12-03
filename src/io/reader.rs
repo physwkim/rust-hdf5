@@ -58,8 +58,7 @@ use crate::io::chunk_grid;
 use crate::io::chunk_lookup::{self, BlockCache, ChunkIndexView, IndexKind};
 use crate::io::file_handle::{FileHandle, ReadDst};
 use crate::io::hyperslab::{
-    compute_strides, fill_strides, for_each_contiguous_run, for_each_dual_run,
-    for_each_stretch_box, stretch_bounds,
+    fill_strides, for_each_contiguous_run, for_each_dual_run, for_each_stretch_box, stretch_bounds,
 };
 use crate::io::symbol_table_io::{entry_link, StabTree};
 use crate::io::writer::MemberKind;
@@ -4208,67 +4207,69 @@ fn planned_coverage(place: &ChunkPlacement, jobs: &[Option<ChunkReadJob>], coord
 /// `[starts, starts + counts)`, as `(offset in the chunk image, offset in the
 /// output, run length in bytes)`.
 ///
-/// The last axis is innermost in both the chunk and the output, so the
-/// intersection box decomposes into one contiguous run per setting of the
-/// outer axes — no per-element loop. The single owner of chunk placement
-/// geometry: [`copy_chunk_runs`] copies these runs out of a decoded chunk
-/// image and [`read_chunk_runs_into`] reads the same runs straight out of the
-/// file, so the two cannot place a byte differently. A full read passes the
-/// whole extent as the box, which is why it needs no placement path of its
-/// own.
+/// The runs are [`for_each_dual_run`]'s over the chunk and the output, so a
+/// trailing dimension the box spans in both joins the run, as
+/// `H5S__hyper_iter_init` flattens it (H5Shyper.c:609-618 at eeba6ab8). The
+/// single owner of chunk placement geometry: [`copy_chunk_runs`] copies these
+/// runs out of a decoded chunk image and [`read_chunk_runs_into`] reads the
+/// same runs straight out of the file, so the two cannot place a byte
+/// differently. A full read passes the whole extent as the box, which is why
+/// it needs no placement path of its own.
+///
+/// A run reaching past the first `image` bytes of the chunk is cut after the
+/// last whole last-axis row of the box those bytes hold, so a chunk read short
+/// places those rows; the callers skip the rest of the run.
 fn for_each_chunk_run(
     place: &ChunkPlacement,
     chunk_coords: &[u64],
+    image: u64,
     mut f: impl FnMut(u64, u64, usize),
-) {
+) -> IoResult<()> {
     let ChunkPlacement {
         geo:
             ChunkOutputGeometry {
-                dims,
                 chunk_dims,
                 element_size,
+                ..
             },
         starts,
         counts,
     } = *place;
-    let ndims = dims.len();
     // Global intersection box [lo, hi) of chunk ∩ selection; `None`
-    // covers the rank-0 case the indexing below could not survive.
+    // covers the rank-0 case.
     let Some(ChunkOverlap { lo, hi }) = ChunkOverlap::of(place, chunk_coords) else {
-        return;
+        return Ok(());
     };
-
-    let chunk_strides = compute_strides(chunk_dims, element_size);
-    let out_strides = compute_strides(counts, element_size);
-    let last = ndims - 1;
-    // A run past `usize` is past any buffer it could land in; the callers'
-    // bounds checks send it to their not-placed path.
-    let run_bytes =
-        crate::format::bytes::to_usize((hi[last] - lo[last]) * element_size).unwrap_or(usize::MAX);
-
-    // Iterate the outer box dimensions [0, last); each position places one
-    // contiguous last-axis run.
-    let outer_extent: Vec<u64> = (0..last).map(|d| hi[d] - lo[d]).collect();
-    let n_outer: u64 = outer_extent.iter().product(); // empty product == 1
-    let mut oc = vec![0u64; last];
-    for _ in 0..n_outer {
-        let mut src_off = 0u64;
-        let mut dst_off = 0u64;
-        for d in 0..ndims {
-            let g = if d < last { lo[d] + oc[d] } else { lo[last] };
-            let origin = chunk_coords[d].saturating_mul(chunk_dims[d]);
-            src_off += (g - origin) * chunk_strides[d];
-            dst_off += (g - starts[d]) * out_strides[d];
-        }
-        f(src_off, dst_off, run_bytes);
-        for d in (0..last).rev() {
-            oc[d] += 1;
-            if oc[d] < outer_extent[d] {
-                break;
+    let in_output: Vec<u64> = lo.iter().zip(starts).map(|(l, s)| l - s).collect();
+    let in_chunk: Vec<u64> = lo
+        .iter()
+        .zip(chunk_coords.iter().zip(chunk_dims))
+        .map(|(l, (c, k))| l - c.saturating_mul(*k))
+        .collect();
+    let extent: Vec<u64> = lo.iter().zip(&hi).map(|(l, h)| h - l).collect();
+    let row = extent[extent.len() - 1] * element_size;
+    for_each_dual_run(
+        counts,
+        &in_output,
+        chunk_dims,
+        &in_chunk,
+        &extent,
+        element_size,
+        |dst, src, len| {
+            let held = image
+                .saturating_sub(src)
+                .checked_div(row)
+                .map_or(0, |rows| rows * row);
+            match usize::try_from(held) {
+                Ok(held) if held > 0 && held < len => {
+                    f(src, dst, held);
+                    f(src + held as u64, dst + held as u64, len - held);
+                }
+                _ => f(src, dst, len),
             }
-            oc[d] = 0;
-        }
-    }
+            Ok(())
+        },
+    )
 }
 
 /// Copy one decoded chunk image's intersection with the read box into
@@ -4284,16 +4285,21 @@ fn copy_chunk_runs(
     place: &ChunkPlacement,
     chunk_coords: &[u64],
     skipped: &mut Vec<(usize, usize)>,
-) {
-    for_each_chunk_run(place, chunk_coords, |src, dst, len| {
-        let s = crate::format::bytes::to_usize(src).unwrap_or(usize::MAX);
-        let d = crate::format::bytes::to_usize(dst).unwrap_or(usize::MAX);
-        if s.saturating_add(len) <= chunk_data.len() && d.saturating_add(len) <= output.len() {
-            output[d..d + len].copy_from_slice(&chunk_data[s..s + len]);
-        } else {
-            push_skipped(skipped, output.len(), d, len);
-        }
-    });
+) -> IoResult<()> {
+    for_each_chunk_run(
+        place,
+        chunk_coords,
+        chunk_data.len() as u64,
+        |src, dst, len| {
+            let s = crate::format::bytes::to_usize(src).unwrap_or(usize::MAX);
+            let d = crate::format::bytes::to_usize(dst).unwrap_or(usize::MAX);
+            if s.saturating_add(len) <= chunk_data.len() && d.saturating_add(len) <= output.len() {
+                output[d..d + len].copy_from_slice(&chunk_data[s..s + len]);
+            } else {
+                push_skipped(skipped, output.len(), d, len);
+            }
+        },
+    )
 }
 
 /// Record the output range `[dst, dst + len)` as one nothing wrote, clamped to
@@ -4341,27 +4347,32 @@ fn read_chunk_runs_into(
     let mut runs: Vec<(u64, usize, usize)> = Vec::new();
     let mut selected = 0u64;
     let out_len = output.len();
-    for_each_chunk_run(place, chunk_coords, |src, out_off, len| {
-        let s = crate::format::bytes::to_usize(src).unwrap_or(usize::MAX);
-        let d = crate::format::bytes::to_usize(out_off).unwrap_or(usize::MAX);
-        if s.saturating_add(len) > image_len || d.saturating_add(len) > out_len {
-            push_skipped(skipped, out_len, d, len);
-            return;
-        }
-        selected += len as u64;
-        // `addr` is the index's claim: a run end that does not fit in a u64
-        // simply does not coalesce, and the read at that address fails on
-        // its own terms.
-        let at = addr.saturating_add(src);
-        if let Some(last) = runs.last_mut() {
-            if last.0.checked_add(last.2 as u64) == Some(at) && last.1 + last.2 == d {
-                last.2 += len;
+    let planned = for_each_chunk_run(
+        place,
+        chunk_coords,
+        image_len as u64,
+        |src, out_off, len| {
+            let s = crate::format::bytes::to_usize(src).unwrap_or(usize::MAX);
+            let d = crate::format::bytes::to_usize(out_off).unwrap_or(usize::MAX);
+            if s.saturating_add(len) > image_len || d.saturating_add(len) > out_len {
+                push_skipped(skipped, out_len, d, len);
                 return;
             }
-        }
-        runs.push((at, d, len));
-    });
-    if runs.is_empty() {
+            selected += len as u64;
+            // `addr` is the index's claim: a run end that does not fit in a u64
+            // simply does not coalesce, and the read at that address fails on
+            // its own terms.
+            let at = addr.saturating_add(src);
+            if let Some(last) = runs.last_mut() {
+                if last.0.checked_add(last.2 as u64) == Some(at) && last.1 + last.2 == d {
+                    last.2 += len;
+                    return;
+                }
+            }
+            runs.push((at, d, len));
+        },
+    );
+    if planned.is_err() || runs.is_empty() {
         // Nothing to place, which only a chunk outside the extent or a short
         // image produces: leave it to the whole-chunk path so a chunk that
         // cannot be read at all still fails there.
@@ -4487,7 +4498,7 @@ fn place_chunk_jobs(
         }
         for (i, image) in hits.iter().enumerate() {
             if let Some(image) = image {
-                copy_chunk_runs(image, output, &place, at(i), &mut skipped);
+                copy_chunk_runs(image, output, &place, at(i), &mut skipped)?;
             }
         }
     }
@@ -4512,16 +4523,18 @@ fn place_chunk_jobs(
                     match keys.get_mut(i).and_then(Option::take).zip(cache) {
                         Some((key, cache)) => {
                             let image = cache.keep(key, data);
-                            copy_chunk_runs(&image, output, &place, at(i), &mut skipped)
+                            copy_chunk_runs(&image, output, &place, at(i), &mut skipped)?
                         }
-                        None => copy_chunk_runs(&data, output, &place, at(i), &mut skipped),
+                        None => copy_chunk_runs(&data, output, &place, at(i), &mut skipped)?,
                     }
                 }
-                // An unfiltered chunk the file ends inside placed no usable
-                // run — the verdict `copy_chunk_runs` passes on a run reaching
-                // past a short image — so the whole stretch reverts to fill.
+                // An unfiltered chunk the file ends inside keeps the whole
+                // last-axis rows its image holds, as `copy_chunk_runs` would
+                // have placed them, and the rest reverts to fill.
                 ChunkDecoded::InPlace { dst, len, bytes } if bytes < len => {
-                    fill_tiled_into(&mut output[dst..dst + len], fill.element()?)
+                    let row = geo.chunk_dims[rank - 1] * geo.element_size;
+                    let held = (bytes as u64).checked_div(row).map_or(0, |rows| rows * row);
+                    fill_tiled_into(&mut output[dst + held as usize..dst + len], fill.element()?)
                 }
                 ChunkDecoded::InPlace { .. } => {}
             }
@@ -4611,14 +4624,20 @@ fn carve_sinks<'a>(
         }
         let mut runs = 0usize;
         let mut first = (0u64, 0u64, 0usize);
-        for_each_chunk_run(place, &coords[i * rank..(i + 1) * rank], |src, dst, len| {
-            if runs == 0 {
-                first = (src, dst, len);
-            }
-            runs += 1;
-        });
+        let planned = for_each_chunk_run(
+            place,
+            &coords[i * rank..(i + 1) * rank],
+            image_bytes,
+            |src, dst, len| {
+                if runs == 0 {
+                    first = (src, dst, len);
+                }
+                runs += 1;
+            },
+        );
         let (src, dst, len) = first;
-        if runs == 1
+        if planned.is_ok()
+            && runs == 1
             && src == 0
             && len as u64 == image_bytes
             && dst.saturating_add(len as u64) <= out_len as u64

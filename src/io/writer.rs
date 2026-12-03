@@ -2729,39 +2729,32 @@ fn refill_chunk_beyond_extent(
     element_size: usize,
 ) -> IoResult<Vec<u8>> {
     use crate::format::bytes::to_usize;
-    let ndims = chunk_dims.len();
-    let keep: Vec<usize> = (0..ndims)
-        .map(|d| {
-            let origin = coords[d] * chunk_dims[d];
-            to_usize(chunk_dims[d].min(extent[d].saturating_sub(origin)))
-        })
-        .collect::<Result<_, _>>()?;
-    // Row-major walk: for every row (all dimensions but the last),
-    // overwrite the whole row when its prefix is outside the keep box,
-    // else only the row's out-of-extent tail.
-    let row_elems = to_usize(chunk_dims[ndims - 1])?;
-    let keep_last = keep[ndims - 1];
-    let nrows: u64 = chunk_dims[..ndims - 1].iter().product();
+    let keep: Vec<u64> = (0..chunk_dims.len())
+        .map(|d| chunk_dims[d].min(extent[d].saturating_sub(coords[d] * chunk_dims[d])))
+        .collect();
+    // What lies beyond the keep box is, for each dimension `d`, the box
+    // inside it before `d`, past it in `d` and whole after `d`.
     let mut replaced = Vec::new();
-    for r in 0..nrows {
-        let mut rem = r;
-        let mut in_keep = true;
-        for d in (0..ndims - 1).rev() {
-            let c = rem % chunk_dims[d];
-            rem /= chunk_dims[d];
-            if c >= keep[d] as u64 {
-                in_keep = false;
-            }
-        }
-        let start = if in_keep { keep_last } else { 0 };
-        if start == row_elems {
-            continue;
-        }
-        let r = to_usize(r)?;
-        let a = (r * row_elems + start) * element_size;
-        let b = (r + 1) * row_elems * element_size;
-        replaced.extend_from_slice(&data[a..b]);
-        data[a..b].copy_from_slice(&fill[a..b]);
+    for d in 0..chunk_dims.len() {
+        let mut start = vec![0; chunk_dims.len()];
+        start[d] = keep[d];
+        let mut count = keep.clone();
+        count[d] = chunk_dims[d] - keep[d];
+        count[d + 1..].copy_from_slice(&chunk_dims[d + 1..]);
+        for_each_dual_run(
+            chunk_dims,
+            &start,
+            chunk_dims,
+            &start,
+            &count,
+            element_size as u64,
+            |at, _, len| {
+                let at = to_usize(at)?;
+                replaced.extend_from_slice(&data[at..at + len]);
+                data[at..at + len].copy_from_slice(&fill[at..at + len]);
+                Ok(())
+            },
+        )?;
     }
     Ok(replaced)
 }
