@@ -115,6 +115,40 @@ impl VirtualMapping {
     }
 }
 
+/// The extent a virtual dataset needs in each dimension to hold every
+/// mapping's bounded dimensions: the `min_dims` that
+/// `H5D_virtual_update_min_dims` gathers once, as the mapping list is
+/// decoded (H5Dvirtual.c:903 at eeba6ab8), for each open to compare against
+/// (:413-414).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct MinDims(Vec<u64>);
+
+impl MinDims {
+    pub(crate) fn of(mappings: &[VirtualMapping]) -> Self {
+        let mut min = Vec::new();
+        for need in mappings.iter().filter_map(VirtualMapping::min_dims) {
+            if min.len() < need.len() {
+                min.resize(need.len(), 0);
+            }
+            for (m, n) in min.iter_mut().zip(need) {
+                *m = (*m).max(n);
+            }
+        }
+        Self(min)
+    }
+
+    /// Whether an extent of `dims` holds every mapping's bounded
+    /// dimensions: [`VirtualMapping::fits`] for all of them at once.
+    pub(crate) fn fit(&self, dims: &[u64]) -> bool {
+        dims.iter().zip(&self.0).all(|(d, min)| d >= min)
+    }
+}
+
+/// What libhdf5 says when an extent fails [`VirtualMapping::fits`].
+pub(crate) const VIRTUAL_MIN_DIMS: &str =
+    "virtual dataset dimensions not large enough to contain all limited dimensions in all \
+     selections";
+
 /// A source name split around its `printf`-style block substitutions —
 /// `H5D_virtual_parse_source_name` (H5Dvirtual.c).
 ///

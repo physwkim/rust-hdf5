@@ -122,6 +122,7 @@ impl SwmrWriter {
         let index = self.writer.dataset_index(name)?;
         if let Some(i) = index {
             self.writer.record_dataset_open(i);
+            self.writer.check_dataset_open(i)?;
         }
         Ok(index)
     }

@@ -1085,7 +1085,7 @@ impl SwmrFileReader {
     /// type at runtime.
     pub fn read_dataset<T: H5Type>(&mut self, name: &str) -> Result<Vec<T>> {
         let found = self.reader.locate(name)?;
-        let info = found.info();
+        let info = found.opened_info()?;
         check_element_width::<T>(info)?;
         let es = T::element_size();
         let view = found.read_view()?;
@@ -1150,7 +1150,8 @@ impl SwmrFileReader {
     pub fn dataset_filters(&mut self, name: &str) -> Result<Vec<Filter>> {
         Ok(self
             .reader
-            .dataset_info(name)?
+            .locate(name)?
+            .opened_info()?
             .filter_pipeline
             .as_ref()
             .map(|fp| fp.filters.clone())
@@ -1167,7 +1168,7 @@ impl SwmrFileReader {
         counts: &[u64],
     ) -> Result<Vec<T>> {
         let found = self.reader.locate(name)?;
-        let info = found.info();
+        let info = found.opened_info()?;
         check_element_width::<T>(info)?;
         let view = found.read_view()?;
         bytes_to_typed(found.read_slice(&view, starts, counts)?, &info.datatype)
@@ -1181,7 +1182,12 @@ impl SwmrFileReader {
     /// Element size of a dataset's datatype, in bytes — enough to size a
     /// read buffer without knowing the concrete element type at compile time.
     pub fn dataset_element_size(&mut self, name: &str) -> Result<usize> {
-        Ok(self.reader.dataset_info(name)?.datatype.element_size() as usize)
+        Ok(self
+            .reader
+            .locate(name)?
+            .opened_info()?
+            .datatype
+            .element_size() as usize)
     }
 
     /// The path of every group below the root, each once, as

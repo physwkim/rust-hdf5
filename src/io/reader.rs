@@ -35,7 +35,7 @@ use crate::format::messages::superblock_ext::{
     BtreeKMessage, DriverInfoMessage, FileSpaceInfoMessage, SharedMessageTableMessage,
 };
 use crate::format::messages::virtual_mapping::{
-    parse_source_name, VirtualMapping, VirtualMappingList,
+    parse_source_name, MinDims, VirtualMapping, VirtualMappingList, VIRTUAL_MIN_DIMS,
 };
 use crate::format::messages::*;
 use crate::format::nbit_scaleoffset::Conversion;
@@ -360,6 +360,8 @@ pub struct DatasetReadInfo {
     /// names a mapping list (`heap_index != 0`); `None` for every other
     /// layout, and for a virtual dataset that has no mappings yet.
     pub virtual_mappings: Option<VirtualMappingList>,
+    /// The extent `virtual_mappings` needs, gathered once from them.
+    pub(crate) virtual_min_dims: MinDims,
 }
 
 /// What one virtual-dataset mapping is clipped to under one extent of its
@@ -1666,6 +1668,13 @@ impl<'a> Located<'a> {
         &self.owner.datasets[self.pos]
     }
 
+    /// [`info`](Self::info), for a use by name that `H5Dopen` stands
+    /// behind: refused where the open is.
+    pub(crate) fn opened_info(&self) -> IoResult<&'a DatasetReadInfo> {
+        self.owner.open_in_force(self.pos)?;
+        Ok(self.info())
+    }
+
     pub(crate) fn read_view(&self) -> IoResult<ReadView> {
         self.owner.read_view(self.root, self.pos)
     }
@@ -2764,6 +2773,24 @@ fn prefix_conflict(name: &str) -> crate::io::IoError {
         "dataset {name:?} is already open under a different external file prefix, and \
          libhdf5 refuses to join an open that disagrees about one"
     ))
+}
+
+/// `H5D__virtual_init` failing the open of a virtual dataset whose extent
+/// `dims` does not hold its mappings' bounded dimensions
+/// (H5Dvirtual.c:2722-2726 at eeba6ab8). Only an open fails: the dataset
+/// is listed, linked and deleted as any other.
+pub(crate) fn check_virtual_open(name: &str, min_dims: &MinDims, dims: &[u64]) -> IoResult<()> {
+    if min_dims.fit(dims) {
+        return Ok(());
+    }
+    Err(crate::io::IoError::InvalidState(format!(
+        "unable to open dataset {name:?}: {VIRTUAL_MIN_DIMS}"
+    )))
+}
+
+/// [`check_virtual_open`] of a dataset this reader catalogued.
+fn check_open(info: &DatasetReadInfo) -> IoResult<()> {
+    check_virtual_open(&info.name, &info.virtual_min_dims, &info.dataspace.dims)
 }
 
 /// What one open of a dataset settles and resolves — libhdf5's shared
@@ -5649,6 +5676,8 @@ impl Hdf5Reader {
             ),
             _ => None,
         };
+        let virtual_min_dims = (virtual_mappings.as_ref())
+            .map_or_else(MinDims::default, |list| MinDims::of(&list.mappings));
         Ok(DatasetReadInfo {
             name,
             object_header_address,
@@ -5662,6 +5691,7 @@ impl Hdf5Reader {
             alloc_time: fill.alloc_time,
             external_files,
             virtual_mappings,
+            virtual_min_dims,
         })
     }
 
@@ -6701,6 +6731,7 @@ impl Hdf5Reader {
             return Err(crate::io::IoError::NotFound(name.to_string()));
         };
         if let Some(info) = self.datasets.get(&path) {
+            check_open(info)?;
             return Ok(info);
         }
         if let Some(why) = self.unreadable.get(&path) {
@@ -7401,7 +7432,7 @@ impl Hdf5Reader {
         if !owner.datasets.virtual_grows(pos) {
             return Ok(found.read_view()?.dims(found.info()).to_vec());
         }
-        let open = owner.open_in_force(pos);
+        let open = owner.open_in_force(pos)?;
         Ok(owner.refresh_extent(self, pos, &open)?.dims.clone())
     }
 
@@ -7682,10 +7713,12 @@ impl Hdf5Reader {
 
     /// The live open of the dataset at `pos`, or — when it has none — one
     /// for this use alone under libhdf5's defaults, which nothing keeps.
-    fn open_in_force(&self, pos: usize) -> DatasetOpenToken {
-        self.opens
-            .live(self.datasets.key(pos))
-            .unwrap_or_else(|| DatasetOpen::new(DatasetAccess::default()))
+    fn open_in_force(&self, pos: usize) -> IoResult<DatasetOpenToken> {
+        if let Some(open) = self.opens.live(self.datasets.key(pos)) {
+            return Ok(open);
+        }
+        check_open(&self.datasets[pos])?;
+        Ok(DatasetOpen::new(DatasetAccess::default()))
     }
 
     /// Open `name` under `access`: put a new open in force, or — when the
@@ -7750,7 +7783,7 @@ impl Hdf5Reader {
     /// not resolve a virtual dataset's extent again; an open that holds none
     /// makes the space query h5py makes before its first read.
     fn read_view(&self, origin: &Self, pos: usize) -> IoResult<ReadView> {
-        let open = self.open_in_force(pos);
+        let open = self.open_in_force(pos)?;
         let extent = match open.extent() {
             None if self.datasets.virtual_grows(pos) => {
                 Some(self.refresh_extent(origin, pos, &open)?)
@@ -8158,6 +8191,11 @@ impl Hdf5Reader {
         let Some(pos) = reader.datasets.position(&path) else {
             return Ok(None);
         };
+        // A source whose open fails reads as missing in libhdf5 1.14.6
+        // (H5Dvirtual.c:900-910 at hdf5_1.14.6); 2.0 fails the read.
+        if check_open(&reader.datasets[pos]).is_err() {
+            return Ok(None);
+        }
         let view = reader.source_view(pos, outer)?;
         Ok(Some(OpenSource { reader, pos, view }))
     }
@@ -9232,7 +9270,9 @@ impl Hdf5Reader {
         name: &str,
         chunk_coords: &[u64],
     ) -> IoResult<Option<(Vec<u8>, u32)>> {
-        let Located { owner, pos, .. } = self.locate(name)?;
+        let found = self.locate(name)?;
+        found.opened_info()?;
+        let Located { owner, pos, .. } = found;
         let view = owner.chunk_index_view(pos)?.ok_or_else(|| {
             crate::io::IoError::InvalidState(format!("dataset '{name}' is not chunked"))
         })?;

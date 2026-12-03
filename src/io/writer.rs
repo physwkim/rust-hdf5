@@ -60,7 +60,7 @@ use crate::format::messages::superblock_ext::{
     DEFAULT_FILE_SPACE_PAGE_SIZE, FS_ADDR_COUNT_V1, PAGE_SIZE_MAX, PAGE_SIZE_MIN,
 };
 use crate::format::messages::virtual_mapping::{
-    parse_source_name, VirtualMapping, VirtualMappingList,
+    parse_source_name, MinDims, VirtualMapping, VirtualMappingList, VIRTUAL_MIN_DIMS,
 };
 use crate::format::messages::*;
 use crate::format::object_header::{
@@ -933,6 +933,19 @@ pub struct VirtualStorage {
     /// The mappings themselves, in the order they were declared — which is
     /// the order libhdf5 resolves overlapping ones in.
     pub mappings: Vec<VirtualMapping>,
+    /// The extent `mappings` needs, gathered once from them.
+    pub(crate) min_dims: MinDims,
+}
+
+impl VirtualStorage {
+    fn new(heap_addr: u64, heap_index: u32, mappings: Vec<VirtualMapping>) -> Self {
+        Self {
+            heap_addr,
+            heap_index,
+            min_dims: MinDims::of(&mappings),
+            mappings,
+        }
+    }
 }
 
 /// Where a contiguous dataset's raw bytes live, read off its registry entry
@@ -1098,10 +1111,6 @@ fn check_virtual_mapping(
     }
     Ok(())
 }
-
-const VIRTUAL_MIN_DIMS: &str =
-    "virtual dataset dimensions not large enough to contain all limited dimensions in all \
-     selections";
 
 /// `H5S_GET_SELECT_NPOINTS` of `sel` in a dataspace of `extent_npoints`
 /// elements: [`UNLIMITED`](crate::format::selection::UNLIMITED) for an
@@ -5121,11 +5130,7 @@ fn rebuild_dataset(
                 )?
                 .mappings
             };
-            info.virtual_storage = Some(VirtualStorage {
-                heap_addr: *heap_address,
-                heap_index: *heap_index,
-                mappings,
-            });
+            info.virtual_storage = Some(VirtualStorage::new(*heap_address, *heap_index, mappings));
         }
     }
 
@@ -9672,12 +9677,25 @@ impl Hdf5Writer {
         index: usize,
         access: &DatasetAccess,
     ) -> IoResult<crate::io::reader::DatasetOpenToken> {
+        self.check_dataset_open(index)?;
         self.opens.open(
             crate::io::reader::DatasetKey::Session(index),
             access,
             &self.source_dir,
             || self.ds(index).lock().name.clone(),
         )
+    }
+
+    /// Refuse an open of dataset `index` that `H5D__virtual_init` refuses.
+    pub(crate) fn check_dataset_open(&self, index: usize) -> IoResult<()> {
+        let ds = self.ds(index);
+        let m = ds.lock();
+        match &m.virtual_storage {
+            Some(v) => {
+                crate::io::reader::check_virtual_open(&m.name, &v.min_dims, &m.dataspace.dims)
+            }
+            None => Ok(()),
+        }
     }
 
     /// The expanded external file prefix of the open in force:
@@ -13220,6 +13238,7 @@ impl Hdf5Writer {
             .dataset_at(&path)
             .ok_or_else(|| self.absent(&path, || name.to_string()))?;
         self.record_dataset_open(index);
+        self.check_dataset_open(index)?;
         Ok(index)
     }
 
@@ -16540,11 +16559,7 @@ impl Hdf5Writer {
                 datatype,
                 committed_type: None,
                 external: None,
-                virtual_storage: Some(VirtualStorage {
-                    heap_addr,
-                    heap_index: heap_index as u32,
-                    mappings,
-                }),
+                virtual_storage: Some(VirtualStorage::new(heap_addr, heap_index as u32, mappings)),
                 dataspace,
                 reopened: None,
                 obj_header_addr: 0, // set during finalize
@@ -22450,7 +22465,7 @@ impl Hdf5Writer {
             }
             check_scaled_extent(m.chunk_dims(), new_dims)?;
             if let Some(v) = &m.virtual_storage {
-                if !v.mappings.iter().all(|vm| vm.fits(new_dims)) {
+                if !v.min_dims.fit(new_dims) {
                     return Err(crate::io::IoError::InvalidState(VIRTUAL_MIN_DIMS.into()));
                 }
             }
