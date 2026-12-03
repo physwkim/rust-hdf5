@@ -12,7 +12,7 @@ use std::path::Path;
 use crate::format::messages::datatype::DatatypeMessage;
 use crate::format::superblock::{FLAG_SWMR_WRITE, FLAG_WRITE_ACCESS};
 
-use crate::io::hyperslab::for_each_dual_run;
+use crate::io::hyperslab::{copy_row, for_each_dual_row};
 use crate::io::writer::{ChunkBytes, ChunkCreateProps, Entered, Hdf5Writer};
 use crate::io::IoResult;
 
@@ -1054,18 +1054,14 @@ fn split_frame_into_tiles(
             .map(|d| tile_dims[d].min(frame_dims[d] - origin[d]))
             .collect();
         let mut tile = vec![0u8; to_usize(tile_elems)? * elem_size];
-        for_each_dual_run(
+        for_each_dual_row(
             tile_dims,
             &zeros,
             frame_dims,
             &origin,
             &extent,
             elem_size as u64,
-            |dst, src, len| {
-                let (dst, src) = (to_usize(dst)?, to_usize(src)?);
-                tile[dst..dst + len].copy_from_slice(&frame[src..src + len]);
-                Ok(())
-            },
+            |row| copy_row(&mut tile, frame, &row),
         )?;
         tiles.push(tile);
     }

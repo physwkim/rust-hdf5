@@ -667,4 +667,111 @@ mod tests {
             assert_eq!(total as u64, counts.iter().product::<u64>() * 4);
         }
     }
+
+    /// `dst` with each run of the old per-run walk copied in from `src`:
+    /// a run's first offset is in `dst`, or in `src` when `from_first`.
+    fn by_runs(
+        mut dst: Vec<u8>,
+        src: &[u8],
+        dims: (&[u64], &[u64], &[u64], &[u64]),
+        counts: &[u64],
+        es: u64,
+        from_first: bool,
+    ) -> Vec<u8> {
+        for_each_dual_run(dims.0, dims.1, dims.2, dims.3, counts, es, |a, b, len| {
+            let (d, s) = match from_first {
+                false => (a as usize, b as usize),
+                true => (b as usize, a as usize),
+            };
+            dst[d..d + len].copy_from_slice(&src[s..s + len]);
+            Ok(())
+        })
+        .unwrap();
+        dst
+    }
+
+    /// `dst` with each row copied in from `src`.
+    fn by_rows(
+        mut dst: Vec<u8>,
+        src: &[u8],
+        dims: (&[u64], &[u64], &[u64], &[u64]),
+        counts: &[u64],
+        es: u64,
+    ) -> Vec<u8> {
+        for_each_dual_row(dims.0, dims.1, dims.2, dims.3, counts, es, |row| {
+            copy_row(&mut dst, src, &row)
+        })
+        .unwrap();
+        dst
+    }
+
+    /// The chunked copies that moved from runs to rows, each with its own
+    /// arguments, give what the runs gave over random selections: a write's
+    /// part patched into its chunk, a read's part copied out of it (the
+    /// arrays swapped), and a whole chunk or SWMR tile gathered from the
+    /// dataset or frame it lies in.
+    #[test]
+    fn rows_copy_what_runs_copied_at_every_chunked_site() {
+        let mut x = 0x2545_f491_4f6c_dd1du64;
+        let mut next = move |n: u64| {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x % n
+        };
+        let bytes = |n: u64, next: &mut dyn FnMut(u64) -> u64| -> Vec<u8> {
+            (0..n).map(|_| next(256) as u8).collect()
+        };
+        for _ in 0..3000 {
+            let rank = 1 + next(4) as usize;
+            let es = [1u64, 2, 3, 4, 8, 12, 16, 24][next(8) as usize];
+            let dims: Vec<u64> = (0..rank).map(|_| 1 + next(9)).collect();
+            let chunk: Vec<u64> = dims.iter().map(|&d| 1 + next(d + 2)).collect();
+            let starts: Vec<u64> = dims.iter().map(|&d| next(d)).collect();
+            let counts: Vec<u64> = (dims.iter().zip(&starts))
+                .map(|(&d, &s)| 1 + next(d - s))
+                .collect();
+            let chunk_bytes = chunk.iter().product::<u64>() * es;
+            let data = bytes(counts.iter().product::<u64>() * es, &mut next);
+            for_each_touched_chunk(&chunk, &starts, &counts, |part| {
+                let (in_chunk, in_data, extent) = (&part.in_chunk, &part.in_data, &part.extent);
+                let held = bytes(chunk_bytes, &mut next);
+                let write = (&chunk[..], &in_chunk[..], &counts[..], &in_data[..]);
+                assert_eq!(
+                    by_rows(held.clone(), &data, write, extent, es),
+                    by_runs(held.clone(), &data, write, extent, es, false),
+                    "write {dims:?} {chunk:?} {starts:?} {counts:?} {es}"
+                );
+                let out = bytes(data.len() as u64, &mut next);
+                let read = (&counts[..], &in_data[..], &chunk[..], &in_chunk[..]);
+                assert_eq!(
+                    by_rows(out.clone(), &held, read, extent, es),
+                    by_runs(out, &held, write, extent, es, true),
+                    "read {dims:?} {chunk:?} {starts:?} {counts:?} {es}"
+                );
+                Ok(())
+            })
+            .unwrap();
+            let whole = bytes(dims.iter().product::<u64>() * es, &mut next);
+            let zeros = vec![0; rank];
+            for_each_touched_chunk(&chunk, &zeros, &dims, |part| {
+                let origin: Vec<u64> = (part.coords.iter().zip(&chunk))
+                    .map(|(c, k)| c * k)
+                    .collect();
+                let extent: Vec<u64> = (0..rank)
+                    .map(|d| chunk[d].min(dims[d] - origin[d]))
+                    .collect();
+                let gather = (&chunk[..], &zeros[..], &dims[..], &origin[..]);
+                let tile = vec![0; chunk_bytes as usize];
+                assert_eq!(
+                    by_rows(tile.clone(), &whole, gather, &extent, es),
+                    by_runs(tile, &whole, gather, &extent, es, false),
+                    "gather {dims:?} {chunk:?} {:?} {es}",
+                    part.coords
+                );
+                Ok(())
+            })
+            .unwrap();
+        }
+    }
 }

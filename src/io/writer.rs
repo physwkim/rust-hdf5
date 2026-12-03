@@ -89,7 +89,7 @@ use crate::io::allocator::{FileAllocator, FreeBlock};
 use crate::io::chunk_lookup::ChunkRecord;
 use crate::io::file_handle::FileHandle;
 use crate::io::hyperslab::{
-    for_each_contiguous_run, for_each_dual_run, for_each_touched_chunk, ChunkPart,
+    copy_row, for_each_dual_row, for_each_touched_chunk, ChunkPart, RunRow,
 };
 use crate::io::object_header_io::{message_shares, HeldShare};
 use crate::io::reader::{
@@ -100,6 +100,7 @@ use crate::io::symbol_table_io::{free_stab, write_stab, Stab, StabContents, Stab
 use crate::io::{FileMeta, IoResult};
 
 mod chunk_cache;
+mod sieve;
 
 /// On-disk size in bytes of a fixed-array data block, for the layout (paged or
 /// flat) implied by `hdr`.
@@ -2769,18 +2770,23 @@ fn refill_chunk_beyond_extent(
         let mut count = keep.clone();
         count[d] = chunk_dims[d] - keep[d];
         count[d + 1..].copy_from_slice(&chunk_dims[d + 1..]);
-        for_each_dual_run(
+        for_each_dual_row(
             chunk_dims,
             &start,
             chunk_dims,
             &start,
             &count,
             element_size as u64,
-            |at, _, len| {
-                let at = to_usize(at)?;
-                replaced.extend_from_slice(&data[at..at + len]);
-                data[at..at + len].copy_from_slice(&fill[at..at + len]);
-                Ok(())
+            |row| {
+                let at = replaced.len();
+                replaced.resize(at + to_usize(row.n)? * row.len, 0);
+                let kept = RunRow {
+                    dst: at as u64,
+                    dst_step: row.len as u64,
+                    ..row
+                };
+                copy_row(&mut replaced, data, &kept)?;
+                copy_row(data, fill, &row)
             },
         )?;
     }
@@ -17829,9 +17835,6 @@ impl Hdf5Writer {
             return Ok(());
         }
 
-        // `dims` borrows the dataset slot; collect what the writers below need
-        // so the guard can be dropped before they re-lock it.
-        let dims = dims.clone();
         let Some(target) = ds.contiguous_target() else {
             drop(ds);
             // Rows the append buffer holds are not in the chunks yet; writing
@@ -17844,21 +17847,7 @@ impl Hdf5Writer {
         let target = self.place_contiguous(&mut ds, target, full_overwrite)?;
         drop(ds);
 
-        // Write each maximal contiguous run in one write. Trailing
-        // full-selected dimensions coalesce, mirroring the read path: a slice
-        // with a full last axis becomes one write per outer index instead of
-        // one write per last-axis row.
-        for_each_contiguous_run(
-            &dims,
-            starts,
-            counts,
-            element_size,
-            |dst_off, src_off, len| {
-                self.write_contiguous_bytes(index, &target, dst_off, &data[src_off..src_off + len])
-            },
-        )?;
-
-        Ok(())
+        self.write_contiguous_selection(index, &target, starts, counts, element_size, data)
     }
 
     /// Write a hyperslab into a chunked dataset, one chunk at a time.
@@ -17924,19 +17913,14 @@ impl Hdf5Writer {
             } = part;
             let covers_whole_chunk = in_chunk.iter().all(|&o| o == 0) && extent == &geo.chunk_dims;
             let patch = |buf: &mut [u8]| {
-                for_each_dual_run(
+                for_each_dual_row(
                     &geo.chunk_dims,
                     in_chunk,
                     counts,
                     in_data,
                     extent,
                     geo.element_size,
-                    |dst_off, src_off, len| {
-                        let dst = crate::format::bytes::to_usize(dst_off)?;
-                        let src = crate::format::bytes::to_usize(src_off)?;
-                        buf[dst..dst + len].copy_from_slice(&data[src..src + len]);
-                        Ok(())
-                    },
+                    |row| copy_row(buf, data, &row),
                 )
             };
             let naccessed = extent.iter().product::<u64>() * geo.element_size;
@@ -19828,20 +19812,13 @@ impl Hdf5Writer {
             let ds = self.ds(ds_index);
             let m = ds.lock();
             if !m.is_chunked() {
-                let dims = m.dataspace.dims.clone();
-                for_each_contiguous_run(
-                    &dims,
+                self.read_contiguous_selection(
+                    ds_index,
+                    &m,
                     starts,
                     counts,
                     element_size as u64,
-                    |src_off, out_off, len| {
-                        self.read_contiguous_bytes(
-                            ds_index,
-                            &m,
-                            src_off,
-                            &mut out[out_off..out_off + len],
-                        )
-                    },
+                    &mut out,
                 )?;
                 return Ok(out);
             }
@@ -19853,25 +19830,22 @@ impl Hdf5Writer {
             let Some(chunk) = self.read_chunk_at_coords(ds_index, &part.coords)? else {
                 return Ok(());
             };
-            for_each_dual_run(
-                &geo.chunk_dims,
-                &part.in_chunk,
+            for_each_dual_row(
                 counts,
                 &part.in_data,
+                &geo.chunk_dims,
+                &part.in_chunk,
                 &part.extent,
                 element_size as u64,
-                |chunk_off, out_off, len| {
-                    let src = to_usize(chunk_off)?;
-                    let dst = to_usize(out_off)?;
-                    let bytes = chunk.get(src..src + len).ok_or_else(|| {
-                        crate::io::IoError::InvalidState(format!(
+                |row| {
+                    if row.src_end() > chunk.len() as u64 {
+                        return Err(crate::io::IoError::InvalidState(format!(
                             "chunk {:?} is {} bytes, too short for the elements it holds",
                             part.coords,
                             chunk.len()
-                        ))
-                    })?;
-                    out[dst..dst + len].copy_from_slice(bytes);
-                    Ok(())
+                        )));
+                    }
+                    copy_row(&mut out, &chunk, &row)
                 },
             )
         })?;

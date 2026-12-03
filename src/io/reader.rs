@@ -4424,7 +4424,7 @@ fn read_chunk_runs_into<R: FnMut(u64, &mut [u8], ReadDst) -> IoResult<()>>(
     if addr.checked_add(image_len).is_none() {
         return false;
     }
-    let out_len = sieve.out.len() as u64;
+    let out_len = sieve.io.out.len() as u64;
     let mut placed = false;
     let planned = for_each_chunk_row(place, chunk_coords, image_len, |row| {
         let stored = |row: RunRow| RunRow {
@@ -4452,74 +4452,38 @@ fn read_chunk_runs_into<R: FnMut(u64, &mut [u8], ReadDst) -> IoResult<()>>(
     // be read at all still fails there.
     let done = placed && planned.is_ok() && sieve.flush().is_ok();
     if !done {
-        sieve.rows.clear();
+        sieve.spans.rows.clear();
     }
     done
 }
 
-/// Reads the runs of a selection out of one stored stretch of bytes into
-/// `out`, as `H5D__contig_readvv_sieve_cb` reads them through a dataset's
-/// sieve buffer (H5Dcontig.c:1034 at eeba6ab8): runs that lie close together
-/// share one read, of at most [`SIEVE_BYTES`], into `buf`, and are copied out
-/// of it; a run long enough to repay a read of its own, or too far from its
-/// neighbours to share one, is read straight into `out`
-/// ([`worth_joining`]). Runs whose bytes the file's map holds are copied
-/// straight out of it ([`Lender`]), with no read to share. Rows come in
-/// increasing order of `src`, the offset `read` takes, and land at `dst` in
-/// `out`.
-struct Sieve<'a, 'h, R> {
-    read: R,
-    lender: Option<Lender<'h>>,
-    out: &'a mut [u8],
-    buf: Vec<u8>,
-    dst: ReadDst,
+/// Runs of a selection in increasing order of their stored offset `src`,
+/// gathered into spans of stored bytes as libhdf5's sieve buffer gathers them
+/// (`H5D__contig_readvv_sieve_cb` and `H5D__contig_writevv_sieve_cb`,
+/// H5Dcontig.c:1034 and :1293 at eeba6ab8): runs that lie close together
+/// share one span, of at most [`SIEVE_BYTES`], moved by one I/O; a run long
+/// enough to repay an I/O of its own, or too far from its neighbours to share
+/// one, moves on its own ([`worth_joining`]).
+#[derive(Default)]
+pub(crate) struct Spans {
     /// The stored bytes the rows waiting in `rows` span.
     start: u64,
     end: u64,
     rows: Vec<RunRow>,
 }
 
-/// The most bytes one read of a [`Sieve`] takes in, the size of libhdf5's
-/// default sieve buffer (`H5F_ACS_SIEVE_BUF_SIZE_DEF`, H5Pfapl.c:121 at
-/// eeba6ab8).
-const SIEVE_BYTES: u64 = 64 * 1024;
-
-/// The stored bytes a [`Sieve`] reads, from `base` in `handle`'s file, as
-/// far as the handle can hand them over in place ([`FileHandle::lend_at`]).
-#[derive(Clone, Copy)]
-struct Lender<'h> {
-    handle: &'h FileHandle,
-    base: u64,
+/// What moves the runs of a [`Spans`] between the file and memory.
+pub(crate) trait SpanIo {
+    /// Move the one run of `run` on its own.
+    fn run(&mut self, run: &RunRow) -> IoResult<()>;
+    /// Move the runs of `rows` through one I/O of the stored bytes
+    /// `start..end` they span.
+    fn span(&mut self, start: u64, end: u64, rows: &[RunRow]) -> IoResult<()>;
 }
 
-impl<'a, 'h, R: FnMut(u64, &mut [u8], ReadDst) -> IoResult<()>> Sieve<'a, 'h, R> {
-    fn new(read: R, lender: Option<Lender<'h>>, out: &'a mut [u8], dst: ReadDst) -> Self {
-        Self {
-            read,
-            lender,
-            out,
-            buf: Vec::new(),
-            dst,
-            start: 0,
-            end: 0,
-            rows: Vec::new(),
-        }
-    }
-
-    /// Read the runs of `row`, or hold them for the read the next rows share.
-    /// A run reaching past `out` fails.
-    fn push(&mut self, mut row: RunRow) -> IoResult<()> {
-        if row.dst_end() > self.out.len() as u64 {
-            return Err(crate::io::IoError::InvalidState(format!(
-                "a run at {} of {} bytes reaches past the {}-byte read",
-                row.dst,
-                row.len,
-                self.out.len()
-            )));
-        }
-        if let Some(bytes) = self.lent(&row) {
-            return copy_row(self.out, bytes, &RunRow { src: 0, ..row });
-        }
+impl Spans {
+    /// Move the runs of `row`, or hold them for the span the next rows share.
+    pub(crate) fn push(&mut self, mut row: RunRow, io: &mut impl SpanIo) -> IoResult<()> {
         let len = row.len as u64;
         let long = !worth_joining(0, len);
         let sparse = long || !worth_joining(row.src_step.saturating_sub(len), len);
@@ -4530,12 +4494,12 @@ impl<'a, 'h, R: FnMut(u64, &mut [u8], ReadDst) -> IoResult<()>> Sieve<'a, 'h, R>
                 && worth_joining(row.src - self.end, len)
                 && row.src + len - self.start <= SIEVE_BYTES;
             if !joins {
-                self.flush()?;
+                self.flush(io)?;
             }
-            // A run no read shares, nor its row's next run, is read on its
-            // own; only a row's last short run waits for the next row.
+            // A run no span shares, nor its row's next run, moves on its own;
+            // only a row's last short run waits for the next row.
             if !joins && sparse && (row.n > 1 || long) {
-                self.read_run(&row.sub(0, 1))?;
+                io.run(&row.sub(0, 1))?;
                 if row.n == 1 {
                     return Ok(());
                 }
@@ -4557,8 +4521,90 @@ impl<'a, 'h, R: FnMut(u64, &mut [u8], ReadDst) -> IoResult<()>> Sieve<'a, 'h, R>
                 return Ok(());
             }
             row = row.sub(take, row.n - take);
-            self.flush()?;
+            self.flush(io)?;
         }
+    }
+
+    /// Move what the held rows span. The rows are let go whether or not
+    /// that succeeds.
+    pub(crate) fn flush(&mut self, io: &mut impl SpanIo) -> IoResult<()> {
+        let moved = match self.rows[..] {
+            [] => Ok(()),
+            [one] if one.n == 1 => io.run(&one),
+            _ => io.span(self.start, self.end, &self.rows),
+        };
+        self.rows.clear();
+        moved
+    }
+}
+
+/// Reads the runs of a selection out of one stored stretch of bytes into
+/// `out` through [`Spans`]: a span is read into `buf` and its runs copied out
+/// of it, and a run on its own is read straight into `out`. Runs whose bytes
+/// the file's map holds are copied straight out of it ([`Lender`]), with no
+/// read to share. Rows come in increasing order of `src`, the offset `read`
+/// takes, and land at `dst` in `out`.
+pub(crate) struct Sieve<'a, 'h, R> {
+    lender: Option<Lender<'h>>,
+    io: SieveRead<'a, R>,
+    spans: Spans,
+}
+
+/// The reads a [`Sieve`] moves its runs by.
+struct SieveRead<'a, R> {
+    read: R,
+    out: &'a mut [u8],
+    buf: Vec<u8>,
+    dst: ReadDst,
+}
+
+/// The most bytes one read of a [`Sieve`] takes in, the size of libhdf5's
+/// default sieve buffer (`H5F_ACS_SIEVE_BUF_SIZE_DEF`, H5Pfapl.c:121 at
+/// eeba6ab8).
+const SIEVE_BYTES: u64 = 64 * 1024;
+
+/// The stored bytes a [`Sieve`] reads, from `base` in `handle`'s file, as
+/// far as the handle can hand them over in place ([`FileHandle::lend_at`]).
+#[derive(Clone, Copy)]
+pub(crate) struct Lender<'h> {
+    handle: &'h FileHandle,
+    base: u64,
+}
+
+impl<'a, 'h, R: FnMut(u64, &mut [u8], ReadDst) -> IoResult<()>> Sieve<'a, 'h, R> {
+    pub(crate) fn new(
+        read: R,
+        lender: Option<Lender<'h>>,
+        out: &'a mut [u8],
+        dst: ReadDst,
+    ) -> Self {
+        Self {
+            lender,
+            io: SieveRead {
+                read,
+                out,
+                buf: Vec::new(),
+                dst,
+            },
+            spans: Spans::default(),
+        }
+    }
+
+    /// Read the runs of `row`, or hold them for the read the next rows share.
+    /// A run reaching past `out` fails.
+    pub(crate) fn push(&mut self, row: RunRow) -> IoResult<()> {
+        if row.dst_end() > self.io.out.len() as u64 {
+            return Err(crate::io::IoError::InvalidState(format!(
+                "a run at {} of {} bytes reaches past the {}-byte read",
+                row.dst,
+                row.len,
+                self.io.out.len()
+            )));
+        }
+        if let Some(bytes) = self.lent(&row) {
+            return copy_row(self.io.out, bytes, &RunRow { src: 0, ..row });
+        }
+        self.spans.push(row, &mut self.io)
     }
 
     /// The bytes `row` spans, where the file's map holds them.
@@ -4567,44 +4613,37 @@ impl<'a, 'h, R: FnMut(u64, &mut [u8], ReadDst) -> IoResult<()>> Sieve<'a, 'h, R>
         let at = lender.base.checked_add(row.src)?;
         lender
             .handle
-            .lend_at(at, row.src_end() - row.src, row.len, self.dst)
+            .lend_at(at, row.src_end() - row.src, row.len, self.io.dst)
     }
 
     /// Read what the held rows span and place their runs. The rows are let
     /// go whether or not the read succeeds.
-    fn flush(&mut self) -> IoResult<()> {
-        let placed = self.place();
-        self.rows.clear();
-        placed
+    pub(crate) fn flush(&mut self) -> IoResult<()> {
+        self.spans.flush(&mut self.io)
     }
+}
 
-    /// Read the one run of `run` straight into `out`.
-    fn read_run(&mut self, run: &RunRow) -> IoResult<()> {
+impl<R: FnMut(u64, &mut [u8], ReadDst) -> IoResult<()>> SpanIo for SieveRead<'_, R> {
+    fn run(&mut self, run: &RunRow) -> IoResult<()> {
         let d = run.dst as usize;
         (self.read)(run.src, &mut self.out[d..d + run.len], self.dst)
     }
 
-    fn place(&mut self) -> IoResult<()> {
-        match self.rows[..] {
-            [] => Ok(()),
-            [one] if one.n == 1 => self.read_run(&one),
-            _ => {
-                let span = (self.end - self.start) as usize;
-                if self.buf.len() < span {
-                    self.buf = vec![0; span];
-                }
-                let buf = &mut self.buf[..span];
-                (self.read)(self.start, buf, ReadDst::Reused)?;
-                for row in &self.rows {
-                    let row = RunRow {
-                        src: row.src - self.start,
-                        ..*row
-                    };
-                    copy_row(self.out, buf, &row)?;
-                }
-                Ok(())
-            }
+    fn span(&mut self, start: u64, end: u64, rows: &[RunRow]) -> IoResult<()> {
+        let span = (end - start) as usize;
+        if self.buf.len() < span {
+            self.buf = vec![0; span];
         }
+        let buf = &mut self.buf[..span];
+        (self.read)(start, buf, ReadDst::Reused)?;
+        for row in rows {
+            let row = RunRow {
+                src: row.src - start,
+                ..*row
+            };
+            copy_row(self.out, buf, &row)?;
+        }
+        Ok(())
     }
 }
 

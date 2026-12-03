@@ -3146,7 +3146,6 @@ impl H5Dataset {
         element_size: usize,
         chunk_bytes: usize,
     ) -> Result<()> {
-        use crate::format::bytes::to_usize;
         let rank = dims.len();
         if rank == 0 {
             // Scalar dataset: a single element, no chunking dimension.
@@ -3181,18 +3180,14 @@ impl H5Dataset {
         }
 
         let origin: Vec<u64> = coords.iter().zip(chunk_dims).map(|(c, k)| c * k).collect();
-        crate::io::hyperslab::for_each_dual_run(
+        crate::io::hyperslab::for_each_dual_row(
             chunk_dims,
             &vec![0; rank],
             dims,
             &origin,
             &extent,
             element_size as u64,
-            |dst, src, len| {
-                let (dst, src) = (to_usize(dst)?, to_usize(src)?);
-                out[dst..dst + len].copy_from_slice(&source[src..src + len]);
-                Ok(())
-            },
+            |row| crate::io::hyperslab::copy_row(out, source, &row),
         )?;
         Ok(())
     }
