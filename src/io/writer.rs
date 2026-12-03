@@ -29756,7 +29756,8 @@ mod tests {
     #[test]
     fn a_finalize_that_panics_on_drop_flushes_nothing() {
         let path = temp_path("drop_finalize_panics");
-        let w = Hdf5Writer::create(&path).unwrap();
+        let w = Hdf5Writer::create_with_locking(&path, crate::io::locking::FileLocking::Disabled)
+            .unwrap();
         let d = w
             .create_dataset("d", DatatypeMessage::i32_type(), &[4])
             .unwrap();

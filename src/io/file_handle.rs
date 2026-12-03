@@ -2172,6 +2172,9 @@ mod read_source_tests {
         let _ = std::fs::remove_dir_all(&d);
     }
 
+    // Windows locks are mandatory: no other handle can append while this
+    // one's shared lock is held, and without the lock there is no map.
+    #[cfg(not(windows))]
     #[test]
     fn a_read_past_the_map_reads_the_file_as_it_now_stands() {
         let d = dir("past_map");

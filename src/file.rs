@@ -2348,7 +2348,7 @@ mod tests {
     #[test]
     fn a_panic_in_an_operation_fails_every_later_one_and_close() {
         let path = temp_path("op_panic");
-        let f = H5File::create(&path).unwrap();
+        let f = H5File::options().no_locking().create(&path).unwrap();
         let d = f.new_dataset::<i32>().shape([4]).create("d").unwrap();
         d.write_raw(&[1, 2, 3, 4]).unwrap();
         let on_disk = std::fs::read(&path).unwrap();
@@ -2389,7 +2389,7 @@ mod tests {
         let (tx, rx) = std::sync::mpsc::channel();
         let at = path.clone();
         let joined = std::thread::spawn(move || {
-            let f = H5File::create(&at).unwrap();
+            let f = H5File::options().no_locking().create(&at).unwrap();
             let d = f.new_dataset::<i32>().shape([4]).create("d").unwrap();
             d.write_raw(&[1, 2, 3, 4]).unwrap();
             tx.send(std::fs::read(&at).unwrap()).unwrap();

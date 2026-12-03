@@ -1323,7 +1323,7 @@ mod tests {
     fn a_panic_in_a_streaming_operation_fails_the_writer_and_drains_nothing() {
         let path =
             std::env::temp_dir().join(format!("rust_hdf5_swmr_op_panic_{}.h5", std::process::id()));
-        let mut w = SwmrFileWriter::create(&path).unwrap();
+        let mut w = SwmrFileWriter::create_with_locking(&path, FileLocking::Disabled).unwrap();
         let d = w
             .create_streaming_dataset_chunked::<i32>("d", &[2], &[4, 2])
             .unwrap();
