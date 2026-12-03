@@ -1554,7 +1554,7 @@ fn compress_block(
     for stream in filtered.chunks_exact(neblock).take(nstreams) {
         ntbytes += 4;
         let csize_at = ntbytes - 4;
-        if stream.iter().all(|&b| b == stream[0]) {
+        if is_run(stream) {
             if ntbytes > out.len() {
                 return Ok(0);
             }
@@ -1587,6 +1587,14 @@ fn compress_block(
         ntbytes += cbytes;
     }
     Ok(ntbytes - start)
+}
+
+/// `get_run` (blosc2.c:1052): whether every byte of `stream` is its first,
+/// compared a word at a time as C does.
+fn is_run(stream: &[u8]) -> bool {
+    let wide = u128::from_ne_bytes([stream[0]; 16]);
+    let (words, tail) = stream.as_chunks::<16>();
+    words.iter().all(|w| u128::from_ne_bytes(*w) == wide) && tail.iter().all(|&b| b == stream[0])
 }
 
 /// `delta_encoder` of the block at `offset` in `chunk` into `dest`: block
