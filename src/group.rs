@@ -848,10 +848,10 @@ impl H5Group {
     /// Add (or replace) an object-reference attribute on this group — h5py's
     /// `g.attrs['owner'] = f['/data'].ref`.
     ///
-    /// `path` names a dataset or a group and must already exist; as in
-    /// `H5Rcreate_object`, it starts at this group unless it begins with `/`
-    /// (`.` is this group, `/` the root group). The attribute takes the
-    /// scalar shape h5py gives a single reference;
+    /// `path` names a dataset, a group or a committed datatype and must
+    /// already exist; as in `H5Rcreate_object`, it starts at this group
+    /// unless it begins with `/` (`.` is this group, `/` the root group). The
+    /// attribute takes the scalar shape h5py gives a single reference;
     /// [`set_attr_object_references`](Self::set_attr_object_references) is
     /// the array form. What reaches the file is the target's object header
     /// address, which is assigned when the file is finalized.

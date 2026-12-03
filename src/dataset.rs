@@ -4101,12 +4101,13 @@ impl H5Dataset {
     ///
     /// The dataset must have been created with
     /// [`object_references`](DatasetBuilder::object_references). A path names
-    /// a dataset or a group (`/` is the root group) and must already exist;
-    /// it starts at this dataset unless it begins with `/`, as
-    /// `H5Rcreate_object` starts at its `loc_id`, so `.` is this dataset and
-    /// no other relative path names anything. What reaches the file is the
-    /// target's object header address, which is assigned when the file is
-    /// finalized. Elements left unwritten read back as null references.
+    /// a dataset, a group (`/` is the root group) or a committed datatype
+    /// and must already exist; it starts at this dataset unless it begins
+    /// with `/`, as `H5Rcreate_object` starts at its `loc_id`, so `.` is this
+    /// dataset and no other relative path names anything. What reaches the
+    /// file is the target's object header address, which is assigned when
+    /// the file is finalized. Elements left unwritten read back as null
+    /// references.
     pub fn write_object_references(&self, paths: &[&str]) -> Result<()> {
         match &self.info {
             DatasetInfo::Writer { index, .. } => {

@@ -313,14 +313,13 @@ impl H5Attribute {
     ///
     /// `paths` holds one path per element of the attribute's dataspace
     /// ([`AttrBuilder::shape`] or the attribute's own), in row-major order.
-    /// Each path
-    /// names a dataset or a group (`/` is the root group) and must already
-    /// exist; it starts at the object the attribute belongs to unless it
-    /// begins with `/`, as `H5Rcreate_object` starts at its `loc_id`. A
-    /// dataset or committed datatype holds no links, so on its attribute `.`
-    /// names it and no other relative path names anything. What reaches the
-    /// file is the target's object header address, which is assigned when
-    /// the file is finalized.
+    /// Each path names a dataset, a group (`/` is the root group) or a
+    /// committed datatype and must already exist; it starts at the object
+    /// the attribute belongs to unless it begins with `/`, as
+    /// `H5Rcreate_object` starts at its `loc_id`. A dataset or committed
+    /// datatype holds no links, so on its attribute `.` names it and no other
+    /// relative path names anything. What reaches the file is the target's
+    /// object header address, which is assigned when the file is finalized.
     ///
     /// ```no_run
     /// # use rust_hdf5::H5File;

@@ -893,10 +893,11 @@ impl H5File {
     /// Add (or replace) an object-reference attribute on the file (root group)
     /// — h5py's `f.attrs['entry'] = f['/data'].ref`.
     ///
-    /// `path` names a dataset or a group (`/` is the root group) and must
-    /// already exist. The attribute takes the scalar shape h5py gives a single
-    /// reference; [`set_attr_object_references`](Self::set_attr_object_references)
-    /// is the array form. What reaches the file is the target's object header
+    /// `path` names a dataset, a group (`/` is the root group) or a committed
+    /// datatype and must already exist. The attribute takes the scalar shape
+    /// h5py gives a single reference;
+    /// [`set_attr_object_references`](Self::set_attr_object_references) is
+    /// the array form. What reaches the file is the target's object header
     /// address, which is assigned when the file is finalized.
     pub fn set_attr_object_reference(&self, name: &str, path: &str) -> Result<()> {
         self.set_root_reference_attr(name, &[path], &[])

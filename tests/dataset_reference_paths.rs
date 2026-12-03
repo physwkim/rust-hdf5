@@ -236,19 +236,12 @@ fn a_reference_through_a_dataset_resolves_from_it_as_libhdf5_does() {
 }
 
 /// An attribute libhdf5 made on a dataset and on a committed datatype,
-/// rewritten through its handle in a session reopened on the fixture. The
-/// crate makes no reference to a committed datatype, so the names that lead
-/// to `t` itself are left out of its trials.
+/// rewritten through its handle in a session reopened on the fixture.
 #[test]
 fn a_reference_through_a_stored_attribute_resolves_from_its_object() {
     let path = tmp("stored");
     std::fs::copy(FIXTURE, &path).unwrap();
     let file = H5File::open_rw(&path).unwrap();
-    let to_t: Vec<&str> = PLAN
-        .lines()
-        .filter_map(|line| line.strip_prefix("dtattr ")?.strip_suffix(" -> /t"))
-        .collect();
-    assert_eq!(to_t, [".", "./"]);
     let dsattr = file.dataset_writer("x").unwrap().attr("orefs").unwrap();
     let dtattr = file.named_datatype("t").unwrap().attr("orefs").unwrap();
     let n = resolving("dsattr").len();
@@ -256,23 +249,25 @@ fn a_reference_through_a_stored_attribute_resolves_from_its_object() {
         dsattr.write_object_references(&vec![name; n])
     });
     wrong.extend(check_each("dtattr", |name| {
-        if to_t.contains(&name) {
-            return Ok(());
-        }
         dtattr.write_object_references(&vec![name; n])
     }));
     dsattr
         .write_object_references(&resolving("dsattr"))
         .unwrap();
+    dtattr
+        .write_object_references(&resolving("dtattr"))
+        .unwrap();
     drop((dsattr, dtattr));
     file.close().unwrap();
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
     for (py, got) in describe(&path) {
-        let got = got
-            .iter()
-            .find(|line| line.starts_with("x@orefs "))
-            .unwrap();
-        assert_eq!(got, described("x@orefs"), "{py}");
+        for holder in ["x@orefs", "t@orefs"] {
+            let line = got
+                .iter()
+                .find(|line| line.split(' ').next() == Some(holder))
+                .unwrap();
+            assert_eq!(line, described(holder), "{py}");
+        }
     }
     std::fs::remove_file(&path).ok();
 }

@@ -3207,6 +3207,15 @@ pub enum HardLinkTarget {
     Root,
 }
 
+/// What a path names: an object a [`HardLink`] records, or a committed
+/// datatype, whose names are its own `links`.
+#[derive(Clone, Copy)]
+pub(crate) enum NamedObject {
+    Object(HardLinkTarget),
+    /// Index into the writer's `committed_datatypes`.
+    Datatype(usize),
+}
+
 /// A user-created hard link: an additional name, in some group, for an
 /// object that already exists under its own name.
 ///
@@ -9619,8 +9628,10 @@ impl Hdf5Writer {
 
     fn dataset_at(&self, path: &str) -> Option<usize> {
         match self.resolve_object(path) {
-            Some(HardLinkTarget::Dataset(i)) => Some(i),
-            Some(HardLinkTarget::Group(_) | HardLinkTarget::Root) | None => None,
+            Some(NamedObject::Object(HardLinkTarget::Dataset(i))) => Some(i),
+            Some(NamedObject::Object(HardLinkTarget::Group(_) | HardLinkTarget::Root))
+            | Some(NamedObject::Datatype(_))
+            | None => None,
         }
     }
 
@@ -11294,22 +11305,13 @@ impl Hdf5Writer {
         // a group this writer does not own.
         let (parent, link_name) = self.new_link_slot(parent_group_path, link_name)?;
 
-        // A trailing '/' on the target is tolerated. A committed datatype is
-        // a target like any object (`H5G_loc_find`, H5Lint.c:819 at
-        // eeba6ab8), and its names are its own `links`.
+        // A trailing '/' on the target is tolerated.
         let target_rel = self.resolve_path(target_path.trim_end_matches('/'))?;
-        enum Target {
-            Object(HardLinkTarget),
-            Type(usize),
-        }
-        let target = match self.live_datatype_named(&target_rel) {
-            Some(t) => Target::Type(t),
-            None => Target::Object(self.resolve_object(&target_rel).ok_or_else(|| {
-                self.absent(&target_rel, || {
-                    format!("hard link target '{target_path}' not found")
-                })
-            })?),
-        };
+        let target = self.resolve_object(&target_rel).ok_or_else(|| {
+            self.absent(&target_rel, || {
+                format!("hard link target '{target_path}' not found")
+            })
+        })?;
 
         // Reject a name already taken in the parent group.
         let full = self.link_full_path(parent, &link_name);
@@ -11317,7 +11319,7 @@ impl Hdf5Writer {
 
         let seq = self.take_creation_seq();
         let (hit, addr) = match target {
-            Target::Object(target) => {
+            NamedObject::Object(target) => {
                 let slot = self.hard_links.lock().push(HardLink {
                     parent,
                     name: link_name.to_string(),
@@ -11326,7 +11328,7 @@ impl Hdf5Writer {
                 });
                 (NameHit::HardLink(slot), self.object_header_addr(target))
             }
-            Target::Type(t) => {
+            NamedObject::Datatype(t) => {
                 let mut types = self.committed_datatypes.lock();
                 types[t].links.push(DatatypeLink {
                     name: link_name.to_string(),
@@ -12037,19 +12039,24 @@ impl Hdf5Writer {
     /// object references must agree on what a path means, including that a
     /// path may itself be a user hard link — links have no chain (each points
     /// straight at the object header, as in libhdf5), so the existing link's
-    /// target is the answer.
-    pub(crate) fn resolve_object(&self, path: &str) -> Option<HardLinkTarget> {
+    /// target is the answer. A committed datatype is an object like the rest
+    /// (`H5G_loc_find`, H5VLnative_object.c:370 at eeba6ab8).
+    pub(crate) fn resolve_object(&self, path: &str) -> Option<NamedObject> {
         if path.is_empty() {
-            return Some(HardLinkTarget::Root);
+            return Some(NamedObject::Object(HardLinkTarget::Root));
         }
         let hits = self.name_hits(path);
         if let Some(idx) = self.live_dataset_in(&hits, path) {
-            return Some(HardLinkTarget::Dataset(idx));
+            return Some(NamedObject::Object(HardLinkTarget::Dataset(idx)));
         }
         if let Some(idx) = self.live_group_in(&hits, path) {
-            return Some(HardLinkTarget::Group(idx));
+            return Some(NamedObject::Object(HardLinkTarget::Group(idx)));
         }
-        self.hard_link_at(&hits, path).map(|(_, l)| l.target)
+        if let Some(t) = self.live_datatype_in(&hits, path) {
+            return Some(NamedObject::Datatype(t));
+        }
+        self.hard_link_at(&hits, path)
+            .map(|(_, l)| NamedObject::Object(l.target))
     }
 
     /// The address of dataset `index`'s own contiguous block, for the two
@@ -12383,8 +12390,8 @@ impl Hdf5Writer {
         capacity
     }
 
-    /// The object an object reference's path names, as a hard-link target.
-    fn object_reference_target(&self, path: &str) -> IoResult<HardLinkTarget> {
+    /// The object an object reference's path names.
+    fn object_reference_target(&self, path: &str) -> IoResult<NamedObject> {
         crate::path::require_name(path)?;
         let rel = self.resolve_path(path.trim_end_matches('/'))?;
         self.resolve_object(&rel)
@@ -12402,9 +12409,10 @@ impl Hdf5Writer {
     /// same size as the answer.
     fn object_reference_address(&self, path: &str) -> IoResult<u64> {
         Ok(match self.object_reference_target(path)? {
-            HardLinkTarget::Dataset(i) => self.ds(i).lock().obj_header_addr,
-            HardLinkTarget::Group(i) => self.grp(i).lock().obj_header_addr,
-            HardLinkTarget::Root => self.root_group_addr.unwrap_or(0),
+            NamedObject::Object(HardLinkTarget::Dataset(i)) => self.ds(i).lock().obj_header_addr,
+            NamedObject::Object(HardLinkTarget::Group(i)) => self.grp(i).lock().obj_header_addr,
+            NamedObject::Object(HardLinkTarget::Root) => self.root_group_addr.unwrap_or(0),
+            NamedObject::Datatype(t) => self.committed_datatypes.lock()[t].addr(),
         })
     }
 
@@ -12412,11 +12420,19 @@ impl Hdf5Writer {
     /// close.
     fn written_header_address(&self, path: &str) -> IoResult<Option<u64>> {
         Ok(match self.object_reference_target(path)? {
-            HardLinkTarget::Dataset(i) => self.header_on_disk(self.ds(i).lock().obj_header_addr),
-            HardLinkTarget::Group(i) => {
+            NamedObject::Object(HardLinkTarget::Dataset(i)) => {
+                self.header_on_disk(self.ds(i).lock().obj_header_addr)
+            }
+            NamedObject::Object(HardLinkTarget::Group(i)) => {
                 self.header_on_disk(self.scope_header_addr(LinkScope::Group(i)))
             }
-            HardLinkTarget::Root => self.header_on_disk(self.scope_header_addr(LinkScope::Root)),
+            NamedObject::Object(HardLinkTarget::Root) => {
+                self.header_on_disk(self.scope_header_addr(LinkScope::Root))
+            }
+            NamedObject::Datatype(t) => {
+                let addr = self.committed_datatypes.lock()[t].addr();
+                self.header_on_disk(addr)
+            }
         })
     }
 
@@ -12738,13 +12754,18 @@ impl Hdf5Writer {
             .collect();
         for (dataset, element, target) in &pending {
             let addr = match self.object_reference_target(target)? {
-                HardLinkTarget::Dataset(i) => self.ds(i).lock().obj_header_addr,
-                HardLinkTarget::Group(i) => self.grp(i).lock().obj_header_addr,
-                HardLinkTarget::Root => self.root_group_addr.ok_or_else(|| {
-                    crate::io::IoError::InvalidState(
-                        "root group header address is not assigned yet".into(),
-                    )
-                })?,
+                NamedObject::Object(HardLinkTarget::Dataset(i)) => {
+                    self.ds(i).lock().obj_header_addr
+                }
+                NamedObject::Object(HardLinkTarget::Group(i)) => self.grp(i).lock().obj_header_addr,
+                NamedObject::Object(HardLinkTarget::Root) => {
+                    self.root_group_addr.ok_or_else(|| {
+                        crate::io::IoError::InvalidState(
+                            "root group header address is not assigned yet".into(),
+                        )
+                    })?
+                }
+                NamedObject::Datatype(t) => self.committed_datatypes.lock()[t].addr(),
             };
             let image = self.object_reference_image(*dataset, addr)?;
             let data_addr = self.local_element_block(*dataset, "object references")?;
@@ -12953,9 +12974,10 @@ impl Hdf5Writer {
                 ReferenceTarget::Attribute(name) => {
                     crate::path::require_name(name)?;
                     let scope = match self.object_reference_target(path)? {
-                        HardLinkTarget::Dataset(i) => AttrScope::Dataset(i),
-                        HardLinkTarget::Group(i) => AttrScope::Group(i),
-                        HardLinkTarget::Root => AttrScope::Root,
+                        NamedObject::Object(HardLinkTarget::Dataset(i)) => AttrScope::Dataset(i),
+                        NamedObject::Object(HardLinkTarget::Group(i)) => AttrScope::Group(i),
+                        NamedObject::Object(HardLinkTarget::Root) => AttrScope::Root,
+                        NamedObject::Datatype(t) => AttrScope::Datatype(t),
                     };
                     if !self
                         .object_attributes(scope)?
@@ -13034,12 +13056,11 @@ impl Hdf5Writer {
     /// as a reference nothing can dereference.
     fn region_reference_target(&self, path: &str) -> IoResult<usize> {
         match self.object_reference_target(path)? {
-            HardLinkTarget::Dataset(i) => Ok(i),
-            HardLinkTarget::Group(_) | HardLinkTarget::Root => {
-                Err(crate::io::IoError::InvalidState(format!(
-                    "region reference target '{path}' is not a dataset"
-                )))
-            }
+            NamedObject::Object(HardLinkTarget::Dataset(i)) => Ok(i),
+            NamedObject::Object(HardLinkTarget::Group(_) | HardLinkTarget::Root)
+            | NamedObject::Datatype(_) => Err(crate::io::IoError::InvalidState(format!(
+                "region reference target '{path}' is not a dataset"
+            ))),
         }
     }
 
@@ -18081,12 +18102,12 @@ impl Hdf5Writer {
     ///
     /// `dims` is the attribute's dataspace: empty for the scalar shape a
     /// single reference takes, `&[n]` for an array of them. Each path names a
-    /// dataset or a group (`/` is the root group) and must already exist. What
-    /// reaches the file is each target's object header address, which finalize
-    /// assigns — so the paths are what is stored, and the attribute's message
-    /// is built from them every time an object header is
-    /// ([`object_attributes`](Self::object_attributes)). The message carries a
-    /// zero image of the final width until then.
+    /// dataset, a group (`/` is the root group) or a committed datatype and
+    /// must already exist. What reaches the file is each target's object
+    /// header address, which finalize assigns — so the paths are what is
+    /// stored, and the attribute's message is built from them every time an
+    /// object header is ([`object_attributes`](Self::object_attributes)). The
+    /// message carries a zero image of the final width until then.
     pub fn set_object_reference_attribute(
         &self,
         target: AttrTarget<'_>,
