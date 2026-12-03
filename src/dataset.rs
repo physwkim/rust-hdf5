@@ -1410,6 +1410,23 @@ pub struct H5Dataset {
     _open: Option<crate::io::reader::DatasetOpenToken>,
 }
 
+/// `names` as a reference written through dataset `index` resolves them:
+/// from the dataset, as `H5Rcreate_object` and its siblings resolve a name
+/// from their `loc_id` (H5R.c:133 at eeba6ab8). A dataset holds no links, so
+/// an absolute name stays as it is, `.` is the dataset itself, and no other
+/// relative name names anything.
+pub(crate) fn names_at_dataset<'a>(
+    writer: &crate::io::writer::Hdf5Writer,
+    index: usize,
+    names: impl IntoIterator<Item = &'a str>,
+) -> crate::io::IoResult<Vec<String>> {
+    let base = writer.ds(index).lock().name.clone();
+    names
+        .into_iter()
+        .map(|name| crate::path::join(&base, name))
+        .collect()
+}
+
 /// Why a write session refuses a write through `path`, a path it holds no
 /// dataset for, when what the path reaches is an object the reopen kept by
 /// its bytes.
@@ -4085,16 +4102,20 @@ impl H5Dataset {
     /// The dataset must have been created with
     /// [`object_references`](DatasetBuilder::object_references). A path names
     /// a dataset or a group (`/` is the root group) and must already exist;
-    /// what reaches the file is the target's object header address, which is
-    /// assigned when the file is finalized. Elements left unwritten read back
-    /// as null references.
+    /// it starts at this dataset unless it begins with `/`, as
+    /// `H5Rcreate_object` starts at its `loc_id`, so `.` is this dataset and
+    /// no other relative path names anything. What reaches the file is the
+    /// target's object header address, which is assigned when the file is
+    /// finalized. Elements left unwritten read back as null references.
     pub fn write_object_references(&self, paths: &[&str]) -> Result<()> {
         match &self.info {
             DatasetInfo::Writer { index, .. } => {
                 let inner = borrow_inner(&self.file_inner)?;
                 match &*inner {
                     H5FileInner::Writer(writer) => {
-                        writer.write_object_references(*index, 0, paths)?;
+                        let paths = names_at_dataset(writer, *index, paths.iter().copied())?;
+                        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+                        writer.write_object_references(*index, 0, &paths)?;
                         Ok(())
                     }
                     _ => Err(Hdf5Error::InvalidState(
@@ -4184,7 +4205,9 @@ impl H5Dataset {
     ///
     /// The dataset must have been created with
     /// [`region_references`](DatasetBuilder::region_references). Each target is
-    /// the path of an existing *dataset* and a [`Selection`] over it, which
+    /// the path of an existing *dataset*, starting at this one as in
+    /// [`write_object_references`](Self::write_object_references), and a
+    /// [`Selection`] over it, which
     /// must fit that dataset's extent — the rule `H5Rcreate` applies. What
     /// reaches the file is a global-heap object holding the target's object
     /// header address (assigned when the file is finalized) and the serialized
@@ -4212,7 +4235,13 @@ impl H5Dataset {
                 let inner = borrow_inner(&self.file_inner)?;
                 match &*inner {
                     H5FileInner::Writer(writer) => {
-                        writer.write_region_references(*index, 0, targets)?;
+                        let paths = names_at_dataset(writer, *index, targets.iter().map(|t| t.0))?;
+                        let targets: Vec<(&str, Selection)> = paths
+                            .iter()
+                            .zip(targets)
+                            .map(|(path, (_, selection))| (path.as_str(), selection.clone()))
+                            .collect();
+                        writer.write_region_references(*index, 0, &targets)?;
                         Ok(())
                     }
                     _ => Err(Hdf5Error::InvalidState(
@@ -4231,7 +4260,9 @@ impl H5Dataset {
     /// The dataset must have been created with
     /// [`std_region_references`](DatasetBuilder::std_region_references) or one
     /// of its two siblings, which make the same datatype. Each target is the
-    /// path of an existing *dataset* and a [`Selection`] over it, which must
+    /// path of an existing *dataset*, starting at this one as in
+    /// [`write_object_references`](Self::write_object_references), and a
+    /// [`Selection`] over it, which must
     /// fit that dataset's extent. What reaches the file is a global-heap blob
     /// holding the target's object header address (assigned when the file is
     /// finalized) and the serialized selection, and an element carrying the
@@ -4249,7 +4280,9 @@ impl H5Dataset {
     /// `0..targets.len()` — `H5Rcreate_attr` plus `H5Dwrite` of an
     /// `H5T_STD_REF` dataset.
     ///
-    /// Each target is the path of an existing object — a dataset, a group, or
+    /// Each target is the path of an existing object, starting at this
+    /// dataset as in [`write_object_references`](Self::write_object_references)
+    /// — a dataset, a group, or
     /// `/` for the root group — and the name of an attribute it already
     /// carries. There is no pre-1.12 form of this reference kind, so the
     /// dataset must have been created with
@@ -4264,14 +4297,21 @@ impl H5Dataset {
     }
 
     /// Store `targets` as 1.12 reference elements, whatever mix of kinds they
-    /// are: the one path both revised-reference writers take.
+    /// are: the one path both revised-reference writers take. Each path
+    /// starts at this dataset ([`names_at_dataset`]).
     fn write_revised_references(&self, targets: &[(&str, ReferenceTarget)]) -> Result<()> {
         match &self.info {
             DatasetInfo::Writer { index, .. } => {
                 let inner = borrow_inner(&self.file_inner)?;
                 match &*inner {
                     H5FileInner::Writer(writer) => {
-                        writer.write_revised_references(*index, 0, targets)?;
+                        let paths = names_at_dataset(writer, *index, targets.iter().map(|t| t.0))?;
+                        let targets: Vec<(&str, ReferenceTarget)> = paths
+                            .iter()
+                            .zip(targets)
+                            .map(|(path, (_, target))| (path.as_str(), target.clone()))
+                            .collect();
+                        writer.write_revised_references(*index, 0, &targets)?;
                         Ok(())
                     }
                     _ => Err(Hdf5Error::InvalidState(

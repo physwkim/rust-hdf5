@@ -1,0 +1,64 @@
+obj /x -> /x
+obj /g/sub -> /g/sub
+obj . -> /g/orefs
+obj ./ -> /g/orefs
+obj x -> ERR
+obj sub -> ERR
+obj ./x -> ERR
+obj nope -> ERR
+obj /g/orefs/. -> /g/orefs
+obj /x/. -> /x
+reg1 /x -> /x
+reg1 . -> /g/rrefs
+reg1 ./ -> /g/rrefs
+reg1 x -> ERR
+reg1 sub -> ERR
+reg1 ./x -> ERR
+reg1 nope -> ERR
+reg1 /g/orefs/. -> /g/orefs
+reg1 /x/. -> /x
+reg2 /x -> /x
+reg2 . -> /g/srefs
+reg2 ./ -> /g/srefs
+reg2 x -> ERR
+reg2 sub -> ERR
+reg2 ./x -> ERR
+reg2 nope -> ERR
+reg2 /g/orefs/. -> /g/orefs
+reg2 /x/. -> /x
+attr /x -> /x
+attr /g/sub -> /g/sub
+attr . -> /g/arefs
+attr ./ -> /g/arefs
+attr x -> ERR
+attr sub -> ERR
+attr ./x -> ERR
+attr nope -> ERR
+attr /g/orefs/. -> /g/orefs
+attr /x/. -> /x
+dsattr /x -> /x
+dsattr /g/sub -> /g/sub
+dsattr . -> /x
+dsattr ./ -> /x
+dsattr x -> ERR
+dsattr sub -> ERR
+dsattr ./x -> ERR
+dsattr nope -> ERR
+dsattr /g/orefs/. -> /g/orefs
+dsattr /x/. -> /x
+dtattr /x -> /x
+dtattr /g/sub -> /g/sub
+dtattr . -> /t
+dtattr ./ -> /t
+dtattr x -> ERR
+dtattr sub -> ERR
+dtattr ./x -> ERR
+dtattr nope -> ERR
+dtattr /g/orefs/. -> /g/orefs
+dtattr /x/. -> /x
+g/orefs /x /g/sub /g/orefs /g/orefs /g/orefs /x
+g/rrefs /x /g/rrefs /g/rrefs /g/orefs /x
+g/srefs /x /g/srefs /g/srefs /g/orefs /x
+g/arefs /x@a /g/sub@a /g/arefs@a /g/arefs@a /g/orefs@a /x@a
+x@orefs /x /g/sub /x /x /g/orefs /x
+t@orefs /x /g/sub /t /t /g/orefs /x

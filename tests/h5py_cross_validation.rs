@@ -4072,7 +4072,7 @@ fn object_references_written_by_rust_dereference_in_h5py() {
         .shape([5])
         .create("refs")
         .unwrap();
-    refs.write_object_references(&["/target", "grp", "/"])
+    refs.write_object_references(&["/target", "/grp", "/"])
         .unwrap();
     // A dataset created after the reference was stored still resolves: the
     // address is stamped in at close.
@@ -4218,7 +4218,7 @@ fn region_references_written_by_rust_dereference_in_h5py() {
     };
     refs.write_region_references(&[
         ("/target", block(vec![0], vec![2])),
-        ("matrix", block(vec![1, 2], vec![2, 4])),
+        ("/matrix", block(vec![1, 2], vec![2, 4])),
         (
             "/matrix",
             Selection::Points(PointSelection {

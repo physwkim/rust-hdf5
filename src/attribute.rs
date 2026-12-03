@@ -315,10 +315,12 @@ impl H5Attribute {
     /// ([`AttrBuilder::shape`] or the attribute's own), in row-major order.
     /// Each path
     /// names a dataset or a group (`/` is the root group) and must already
-    /// exist; on a group's attribute it starts at that group unless it begins
-    /// with `/`, as [`H5Group::set_attr_object_references`](crate::H5Group::set_attr_object_references)
-    /// does. What reaches the file is the target's object header address,
-    /// which is assigned when the file is finalized.
+    /// exist; it starts at the object the attribute belongs to unless it
+    /// begins with `/`, as `H5Rcreate_object` starts at its `loc_id`. A
+    /// dataset or committed datatype holds no links, so on its attribute `.`
+    /// names it and no other relative path names anything. What reaches the
+    /// file is the target's object header address, which is assigned when
+    /// the file is finalized.
     ///
     /// ```no_run
     /// # use rust_hdf5::H5File;
@@ -330,13 +332,13 @@ impl H5Attribute {
     pub fn write_object_references(&self, paths: &[&str]) -> Result<()> {
         self.write_with(paths, "references", |writer, target, held, paths| {
             let joined = match &self.owner {
-                Owner::Group(group) => paths
-                    .iter()
-                    .map(|p| crate::path::join(group, p))
-                    .collect::<crate::io::IoResult<Vec<_>>>()?,
-                Owner::Dataset(_) | Owner::Datatype(_) | Owner::Unmodelled(_) => {
-                    paths.iter().map(|p| p.to_string()).collect()
+                Owner::Dataset(index) => {
+                    crate::dataset::names_at_dataset(writer, *index, paths.iter().copied())?
                 }
+                Owner::Group(path) | Owner::Datatype(path) | Owner::Unmodelled(path) => paths
+                    .iter()
+                    .map(|p| crate::path::join(path, p))
+                    .collect::<crate::io::IoResult<Vec<_>>>()?,
             };
             let paths: Vec<&str> = joined.iter().map(String::as_str).collect();
             match held {
