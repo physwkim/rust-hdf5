@@ -1127,17 +1127,12 @@ fn select_npoints(sel: &Selection, extent_npoints: Option<u64>) -> Option<u64> {
             }
         }
         Selection::Hyperslab {
+            rank,
             form: Hyperslab::Blocks(blocks),
-            ..
-        } => blocks.iter().try_fold(0u64, |n, b| {
-            let sides: Vec<u64> = b
-                .start
-                .iter()
-                .zip(&b.end)
-                .map(|(s, e)| e.checked_sub(*s)?.checked_add(1))
-                .collect::<Option<_>>()?;
-            n.checked_add(element_count(&sides)?)
-        }),
+        } => crate::format::selection::block_list_boxes(*rank, blocks)
+            .ok()?
+            .iter()
+            .try_fold(0u64, |n, (_, count)| n.checked_add(element_count(count)?)),
     }
 }
 
