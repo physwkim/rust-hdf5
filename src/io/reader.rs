@@ -3663,10 +3663,12 @@ enum ToMemory<'a> {
 
 impl<'a> ToMemory<'a> {
     /// Whether the read writes every byte of its destination, rather than
-    /// converting over some that it keeps.
+    /// converting over some that it keeps. A virtual dataset's may keep an
+    /// element no mapping places, at any depth of nesting
+    /// ([`Hdf5Reader::read_virtual_into`]).
     fn writes_whole(&self) -> bool {
         match self {
-            Self::Virtual(mem) => Conversion::writes_whole_into(mem),
+            Self::Virtual(_) => false,
             Self::Stored(cast) => cast.as_ref().is_none_or(Conversion::writes_whole),
         }
     }
@@ -8113,7 +8115,8 @@ impl Hdf5Reader {
     /// virtual dataset's datatype ([`read_source_box_into`](Self::read_source_box_into)), the
     /// image every other layout's read leaves before the wrappers convert
     /// it once. The elements no read mapping places, and only those, are set
-    /// to the fill value afterwards (H5Dvirtual.c:3430-3460). Mappings apply
+    /// to the fill value afterwards, unless it is undefined
+    /// (H5Dvirtual.c:3430-3462 at eeba6ab8). Mappings apply
     /// in list order, so a later mapping's
     /// bytes win over an earlier one's on overlap, exactly like the C
     /// reader; an unlimited or printf mapping has already been replaced by
@@ -8122,7 +8125,7 @@ impl Hdf5Reader {
     ///
     /// A mapping whose source cannot be opened — the file is absent, or the
     /// dataset is not in it — contributes nothing and leaves its virtual
-    /// region at the fill value, rather than failing the read.
+    /// region unmapped, rather than failing the read.
     /// `H5D__virtual_open_source_dset` treats both as "no data there yet":
     /// it asks `H5F_prefix_open_file` to *try* the file and accepts a null
     /// one, and clears the error stack when the dataset is missing
@@ -8138,9 +8141,11 @@ impl Hdf5Reader {
     /// (`H5D__virtual_read_one_src`).
     ///
     /// `out` holds the elements as `mem`: each source converts straight to it,
-    /// and what no mapping places is the fill value converted to it, or zeros
-    /// with none (`H5D__fill`, H5Dvirtual.c:3461-3462, H5Dfill.c:137-151 at
-    /// eeba6ab8).
+    /// over the bytes `out` holds, and what no mapping places is the fill
+    /// value converted to it, zeros for the default one (`H5D__fill`,
+    /// H5Dvirtual.c:3461-3462, H5Dfill.c:137-151 at eeba6ab8). An undefined
+    /// one leaves those bytes as `out` holds them, the caller's in a buffer
+    /// the caller gave and zeros in one allocated for this read.
     ///
     /// `sel.depth` counts virtual-dataset nesting — a mapping whose source is
     /// itself a virtual dataset, possibly in another file — so a crafted
@@ -8174,12 +8179,14 @@ impl Hdf5Reader {
         if counts.contains(&0) || info.dataspace.is_null() {
             return Ok(());
         }
-        // A source converts over the bytes its place in `out` holds, as
-        // H5Dread converts over the caller's buffer (H5Dscatgath.c:551-553 at
-        // eeba6ab8); a buffer allocated for this read holds none to keep.
-        if dst == ReadDst::Fresh && !Conversion::writes_whole_into(mem) {
+        // What a source or the fill leaves unwritten keeps the bytes `out`
+        // holds, as H5Dread keeps the caller's (H5Dscatgath.c:551-553,
+        // H5Dvirtual.c:3438-3439 at eeba6ab8); a buffer allocated for this
+        // read holds none to keep.
+        if dst == ReadDst::Fresh {
             out.fill(0);
         }
+        let fills_unmapped = info.fill != FillState::Undefined;
         let dims = view.dims(info);
         let element_size = mem.element_size() as u64;
         // Only a read that leaves an element unmapped needs the fill value.
@@ -8197,7 +8204,9 @@ impl Hdf5Reader {
             }))
         };
         let Some(list) = &info.virtual_mappings else {
-            fill_tiled_into(out, fill_as_mem()?.as_deref());
+            if fills_unmapped {
+                fill_tiled_into(out, fill_as_mem()?.as_deref());
+            }
             return Ok(());
         };
         let open = &*view.open;
@@ -8315,6 +8324,9 @@ impl Hdf5Reader {
                 &mut words,
             )?;
             covered.extend(placements.iter().map(|p| (p.to, p.len)));
+        }
+        if !fills_unmapped {
+            return Ok(());
         }
         covered.sort_unstable();
         let total = counts.iter().product::<u64>();

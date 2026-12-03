@@ -2605,17 +2605,6 @@ impl Conversion {
         }))
     }
 
-    /// Whether every conversion into `to` writes all of its bytes: one into
-    /// a compound, or an array of one, can leave some unwritten
-    /// ([`writes_whole`](Self::writes_whole)).
-    pub(crate) fn writes_whole_into(to: &DatatypeMessage) -> bool {
-        match to {
-            DatatypeMessage::Compound { .. } => false,
-            DatatypeMessage::Array { base, .. } => Self::writes_whole_into(base),
-            _ => true,
-        }
-    }
-
     /// Whether converting an element writes every byte of the destination's,
     /// so that the background it held is lost: false only for a compound
     /// whose members leave some destination byte unwritten, and an array of
