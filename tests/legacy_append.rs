@@ -11,13 +11,15 @@
 //! The invariant they share: the file comes back in the format it went in, so
 //! a reader that could open it before the append can open it after.
 
+mod common;
+
 #[cfg(feature = "deflate")]
 use rust_hdf5::Selection;
 use rust_hdf5::{H5File, LibverBound};
 
 /// Interpreters tried in order when `RUST_HDF5_TEST_PYTHON` is unset, matching
-/// `h5py_cross_validation`. `h5dump` and `h5clear` are taken from the same
-/// directory: they are the tools of the libhdf5 that h5py is linked against.
+/// `h5py_cross_validation`. `h5dump` and `h5clear` come from its install
+/// (`common::h5_tool`).
 const TEST_PYTHONS: [&str; 2] = [
     "/Users/stevek/mamba/envs/bs2026.1/bin/python",
     "/home/stevek/micromamba/envs/tomo/bin/python",
@@ -40,13 +42,6 @@ fn python() -> Option<&'static str> {
         found
     })
     .as_deref()
-}
-
-/// A libhdf5 command-line tool from the same install as `py`, or `None` when
-/// that install ships without it.
-fn h5_tool(py: &str, name: &str) -> Option<std::path::PathBuf> {
-    let tool = std::path::Path::new(py).parent()?.join(name);
-    tool.exists().then_some(tool)
 }
 
 fn tmp(name: &str) -> std::path::PathBuf {
@@ -107,12 +102,12 @@ fn superblock_version(path: &std::path::Path) -> u8 {
 /// Hand the file to the two libhdf5 tools that judge a whole file rather than
 /// one object: `h5dump` walks every object header and `h5clear -s` reads the
 /// superblock's consistency flags, which is where a half-finished write shows.
-fn libhdf5_tools_accept(py: &str, path: &std::path::Path) {
+fn libhdf5_tools_accept(path: &std::path::Path) {
     let path = path.to_str().unwrap();
-    if let Some(h5dump) = h5_tool(py, "h5dump") {
+    if let Some(h5dump) = common::h5_tool("h5dump") {
         run(h5dump, &["-pBH", path], "h5dump");
     }
-    if let Some(h5clear) = h5_tool(py, "h5clear") {
+    if let Some(h5clear) = common::h5_tool("h5clear") {
         run(h5clear, &["-s", path], "h5clear -s");
     }
 }
@@ -159,7 +154,7 @@ fn a_default_h5py_file_takes_a_dataset_and_a_root_attribute() {
          assert f.attrs['made_by'] == 'h5py', dict(f.attrs)\n\
          assert f.attrs['stamped'] == 42, dict(f.attrs)\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -219,7 +214,7 @@ fn untouched_datasets_keep_their_bytes_through_a_classic_append() {
          assert f['grp'].attrs['units'] == 'mm'\n\
          assert list(f['added'][...]) == [1, 2]\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(&before);
 }
@@ -257,7 +252,7 @@ fn a_subgroup_of_a_classic_file_takes_a_new_dataset() {
          assert list(f['outer/inner/late'][...]) == [5, 6]\n\
          assert list(f['outer/inner/beta'][...]) == [0, 1, 2, 3]\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -295,7 +290,7 @@ fn a_classic_group_grows_past_one_node_and_past_one_level() {
          \x20   assert list(f['ds%04d' % i][...]) == [i], i\n\
          assert list(f['seed'][...]) == [0, 1]\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -332,7 +327,7 @@ fn a_soft_link_survives_a_classic_append() {
          assert link.path == '/alpha', link.path\n\
          assert list(f['shortcut'][...]) == [0, 1, 2]\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -361,7 +356,7 @@ fn a_hard_link_in_a_classic_file_counts_in_the_header_prefix() {
          assert info.hdr.version == 1, info.hdr.version\n\
          assert list(f['twin'][...]) == [0, 1, 2]\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -406,7 +401,7 @@ fn attributes_on_a_classic_object_stay_in_its_header() {
          assert info.hdr.version == 1, info.hdr.version\n\
          assert info.num_attrs == 12, info.num_attrs\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -453,7 +448,7 @@ fn a_creation_order_group_in_a_classic_file_keeps_its_link_messages() {
          assert h5py.h5o.get_info(f.id).hdr.version == 2\n\
          assert h5py.h5o.get_info(f['ordered'].id).hdr.version == 2\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -508,7 +503,7 @@ fn a_classic_file_takes_a_chunked_dataset() {
          assert (f['plane'][...] == np.arange(70).reshape(10, 7)).all(), f['plane'][...]\n\
          assert f['chunky'].id.get_create_plist().get_layout() == h5py.h5d.CHUNKED\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
 
     // This crate's own reader walks the same tree it just wrote.
     let back = H5File::open(&path).unwrap();
@@ -541,7 +536,7 @@ fn a_classic_file_takes_a_chunked_dataset() {
          assert (f['plane'][...] == np.arange(70).reshape(10, 7)).all(), f['plane'][...]\n\
          assert list(f['later'][...]) == [7]\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -599,7 +594,7 @@ fn a_classic_chunk_tree_grows_past_one_node_and_past_its_extent() {
          assert f['growing'].maxshape == (None,), f['growing'].maxshape\n\
          assert list(f['growing'][...]) == list(range(16)), list(f['growing'][...])\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -707,7 +702,7 @@ fn a_classic_file_takes_every_layout() {
          assert f['sh'].shuffle is True\n\
          assert f['shgz'].compression == 'gzip' and f['shgz'].shuffle is True\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -780,7 +775,7 @@ fn a_filtered_dataset_in_a_classic_file_gets_a_version_1_pipeline() {
          assert f['mine'].compression == 'gzip', f['mine'].compression\n\
          assert f['mine'].compression_opts == 6, f['mine'].compression_opts\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -842,7 +837,7 @@ fn a_classic_file_survives_two_appends_in_a_row() {
          assert list(f['r1_5'][...]) == [15]\n\
          assert list(f['alpha'][...]) == [0, 1, 2]\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -884,6 +879,6 @@ fn a_classic_edge_chunk_written_by_coordinates_keeps_the_extent() {
          info = h5py.h5o.get_info(d.id)\n\
          assert info.hdr.version == 1, info.hdr.version\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }

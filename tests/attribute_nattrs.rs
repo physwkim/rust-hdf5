@@ -19,15 +19,21 @@ const TEST_PYTHONS: [&str; 3] = [
     "/home/stevek/micromamba/envs/h5py316/bin/python",
 ];
 
+/// Whether `py` is here to run its libhdf5 check; stderr says when it is not.
+fn present(py: &str) -> bool {
+    let here = std::path::Path::new(py).exists();
+    if !here {
+        eprintln!("skipping {py}: not present");
+    }
+    here
+}
+
 fn pythons() -> Vec<String> {
     let candidates: Vec<String> = match std::env::var("RUST_HDF5_TEST_PYTHON") {
         Ok(p) => vec![p],
         Err(_) => TEST_PYTHONS.iter().map(|p| p.to_string()).collect(),
     };
-    candidates
-        .into_iter()
-        .filter(|c| Path::new(c).exists())
-        .collect()
+    candidates.into_iter().filter(|c| present(c)).collect()
 }
 
 /// `(num_attrs, storage, attributes listed)` of each object in `expect`, as

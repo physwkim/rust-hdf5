@@ -21,6 +21,15 @@ const PYTHONS: [&str; 2] = [
     "/home/stevek/micromamba/envs/h5py316/bin/python",
 ];
 
+/// Whether `py` is here to run its libhdf5 check; stderr says when it is not.
+fn present(py: &str) -> bool {
+    let here = std::path::Path::new(py).exists();
+    if !here {
+        eprintln!("skipping {py}: not present");
+    }
+    here
+}
+
 /// libhdf5's reading of `case`, as `describe` prints it.
 fn plan(case: &str) -> Vec<&'static str> {
     let prefix = format!("{case}: ");
@@ -150,7 +159,7 @@ fn describe(path: &Path) -> Vec<(&'static str, Vec<String>)> {
          print('\\n'.join(describe(sys.argv[1])))\n";
     PYTHONS
         .iter()
-        .filter(|py| Path::new(py).exists())
+        .filter(|py| present(py))
         .map(|&py| {
             let out = std::process::Command::new("timeout")
                 .args(["15", py, "-I", "-c", script])
@@ -273,7 +282,7 @@ fn a_dimension_scale_renamed_after_it_is_attached_stays_attached() {
          sys.path.insert(0, 'tests/fixtures')\n\
          from gen_reference_identity import scales\n\
          print(scales(sys.argv[1]))\n";
-    for py in PYTHONS.iter().filter(|py| Path::new(py).exists()) {
+    for py in PYTHONS.iter().filter(|py| present(py)) {
         let out = std::process::Command::new("timeout")
             .args(["15", py, "-I", "-c", script])
             .arg(&path)

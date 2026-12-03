@@ -13,6 +13,15 @@ const PYTHONS: [&str; 2] = [
     "/home/stevek/micromamba/envs/h5py316/bin/python",
 ];
 
+/// Whether `py` is here to run its libhdf5 check; stderr says when it is not.
+fn present(py: &str) -> bool {
+    let here = std::path::Path::new(py).exists();
+    if !here {
+        eprintln!("skipping {py}: not present");
+    }
+    here
+}
+
 fn work_copy(tag: &str) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!(
         "rust_hdf5_creation_index_bound_{tag}_{}.h5",
@@ -124,10 +133,7 @@ fn a_create_refused_on_a_full_compact_set_keeps_every_attribute() {
             .join(",")
     };
     let want = format!("eight {}\nseven {}", want(8), want(7));
-    for py in PYTHONS
-        .iter()
-        .filter(|py| std::path::Path::new(py).exists())
-    {
+    for py in PYTHONS.iter().filter(|py| present(py)) {
         let out = std::process::Command::new("timeout")
             .args(["15", py, "-I", "-c", script, path.to_str().unwrap()])
             .output()

@@ -1,13 +1,42 @@
 use std::path::{Path, PathBuf};
 
-/// A libhdf5 command-line tool of the install under test: from
-/// `RUST_HDF5_TEST_BINDIR` when set, else beside the interpreter `py`. A pip
-/// h5py ships no tools, so its run needs the directory named.
-pub fn h5_tool(py: &str, name: &str) -> Option<PathBuf> {
-    let dir = match std::env::var_os("RUST_HDF5_TEST_BINDIR") {
-        Some(dir) => PathBuf::from(dir),
-        None => Path::new(py).parent()?.to_path_buf(),
+/// Interpreters whose install is the one under test when
+/// `RUST_HDF5_TEST_PYTHON` is unset, as the h5py checks pick theirs.
+const TEST_PYTHONS: [&str; 2] = [
+    "/Users/stevek/mamba/envs/bs2026.1/bin/python",
+    "/home/stevek/micromamba/envs/tomo/bin/python",
+];
+
+/// A libhdf5 command-line tool of the install under test: the first found in
+/// `RUST_HDF5_TEST_BINDIR`, beside the test interpreter, then on `PATH`. A
+/// pip h5py ships no tools, so its run needs the directory named. Without
+/// one, stderr says the check is skipped.
+pub fn h5_tool(name: &str) -> Option<PathBuf> {
+    let python = match std::env::var_os("RUST_HDF5_TEST_PYTHON") {
+        Some(py) => Some(PathBuf::from(py)),
+        None => TEST_PYTHONS.iter().map(PathBuf::from).find(|p| p.exists()),
     };
-    let tool = dir.join(name);
-    tool.exists().then_some(tool)
+    let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
+    let tool = std::env::var_os("RUST_HDF5_TEST_BINDIR")
+        .map(PathBuf::from)
+        .into_iter()
+        .chain(
+            python
+                .as_deref()
+                .and_then(Path::parent)
+                .map(Path::to_path_buf),
+        )
+        .chain(
+            std::env::var_os("PATH")
+                .iter()
+                .flat_map(std::env::split_paths),
+        )
+        .map(|dir| dir.join(&file))
+        .find(|tool| tool.is_file());
+    if tool.is_none() {
+        eprintln!(
+            "skipping the {name} check: not in RUST_HDF5_TEST_BINDIR, beside {python:?} or on PATH"
+        );
+    }
+    tool
 }

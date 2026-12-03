@@ -17,6 +17,15 @@ const PYTHONS: [&str; 2] = [
     "/home/stevek/micromamba/envs/h5py316/bin/python",
 ];
 
+/// Whether `py` is here to run its libhdf5 check; stderr says when it is not.
+fn present(py: &str) -> bool {
+    let here = std::path::Path::new(py).exists();
+    if !here {
+        eprintln!("skipping {py}: not present");
+    }
+    here
+}
+
 fn nums(field: &str) -> Vec<u64> {
     field.split(',').map(|n| n.parse().unwrap()).collect()
 }
@@ -38,7 +47,7 @@ fn libhdf5(path: &Path, name: &str) -> Vec<String> {
          \x20   print('|'.join(f[sys.argv[2]].asstr()[...].ravel().tolist()))\n";
     PYTHONS
         .iter()
-        .filter(|py| Path::new(py).exists())
+        .filter(|py| present(py))
         .map(|py| {
             let out = std::process::Command::new("timeout")
                 .args(["15", py, "-I", "-c", script, path.to_str().unwrap(), name])

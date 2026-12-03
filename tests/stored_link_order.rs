@@ -30,7 +30,7 @@ fn changed(label: &str, change: impl FnOnce(&H5File)) -> (PathBuf, Vec<u8>) {
 
 /// libhdf5's h5dump reads `path` whole.
 fn dumps(path: &PathBuf) {
-    if let Some(h5dump) = common::h5_tool("", "h5dump") {
+    if let Some(h5dump) = common::h5_tool("h5dump") {
         let out = std::process::Command::new(h5dump)
             .arg(path)
             .output()

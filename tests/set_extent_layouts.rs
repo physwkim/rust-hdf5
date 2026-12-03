@@ -18,6 +18,15 @@ const PYTHONS: [&str; 2] = [
     "/home/stevek/micromamba/envs/h5py316/bin/python",
 ];
 
+/// Whether `py` is here to run its libhdf5 check; stderr says when it is not.
+fn present(py: &str) -> bool {
+    let here = std::path::Path::new(py).exists();
+    if !here {
+        eprintln!("skipping {py}: not present");
+    }
+    here
+}
+
 /// libhdf5's answer for `case`: whether the call succeeds, the shape the
 /// open dataset reports after it, and what the closed file holds.
 fn expected(case: &str) -> (bool, String, String) {
@@ -59,7 +68,7 @@ fn libhdf5_held(path: &Path, name: &str) -> Vec<String> {
          \x20   print('x'.join(map(str, d.shape)), ','.join(map(str, d[...].ravel().tolist())))\n";
     PYTHONS
         .iter()
-        .filter(|py| Path::new(py).exists())
+        .filter(|py| present(py))
         .map(|py| {
             let out = std::process::Command::new("timeout")
                 .args(["15", py, "-I", "-c", script, path.to_str().unwrap(), name])

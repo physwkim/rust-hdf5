@@ -65,6 +65,7 @@ for p in sys.argv[1:]:
 fn libhdf5_reads_the_same_attributes() {
     for py in TEST_PYTHONS {
         if !std::path::Path::new(py).exists() {
+            eprintln!("skipping {py}: not present");
             continue;
         }
         let out = std::process::Command::new(py)

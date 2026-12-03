@@ -23,6 +23,8 @@
 //! opened file *is* the proof that nothing in it asked for the v1.10
 //! generation.
 
+mod common;
+
 use rust_hdf5::format::messages::data_layout::{ChunkIndexType, DataLayoutMessage};
 use rust_hdf5::format::messages::link::{LinkMessage, LinkTarget};
 use rust_hdf5::format::messages::{MSG_DATA_LAYOUT, MSG_LINK};
@@ -32,8 +34,8 @@ use rust_hdf5::format::FormatContext;
 use rust_hdf5::{H5File, LibverBound};
 
 /// Interpreters tried in order when `RUST_HDF5_TEST_PYTHON` is unset,
-/// matching `libver_earliest`. `h5dump` and `h5clear` are taken from the same
-/// directory: they are the tools of the libhdf5 that h5py is linked against.
+/// matching `libver_earliest`. `h5dump` and `h5clear` come from its install
+/// (`common::h5_tool`).
 const TEST_PYTHONS: [&str; 2] = [
     "/Users/stevek/mamba/envs/bs2026.1/bin/python",
     "/home/stevek/micromamba/envs/tomo/bin/python",
@@ -56,11 +58,6 @@ fn python() -> Option<&'static str> {
         found
     })
     .as_deref()
-}
-
-fn h5_tool(py: &str, name: &str) -> Option<std::path::PathBuf> {
-    let tool = std::path::Path::new(py).parent()?.join(name);
-    tool.exists().then_some(tool)
 }
 
 fn tmp(name: &str) -> std::path::PathBuf {
@@ -116,12 +113,12 @@ fn read_at_v108(py: &str, path: &std::path::Path, body: &str) {
 /// `h5dump` walks every object header and `h5clear -s` reads the superblock's
 /// consistency flags: between them they judge the whole file rather than one
 /// object.
-fn libhdf5_tools_accept(py: &str, path: &std::path::Path) {
+fn libhdf5_tools_accept(path: &std::path::Path) {
     let path = path.to_str().unwrap();
-    if let Some(h5dump) = h5_tool(py, "h5dump") {
+    if let Some(h5dump) = common::h5_tool("h5dump") {
         run(h5dump, &["-pBH", path], "h5dump");
     }
-    if let Some(h5clear) = h5_tool(py, "h5clear") {
+    if let Some(h5clear) = common::h5_tool("h5clear") {
         run(h5clear, &["-s", path], "h5clear -s");
     }
 }
@@ -373,7 +370,7 @@ fn h5py_reads_a_v18_file_back_at_the_same_bound() {
          assert 'outer' in f, list(f)\n\
          assert f.attrs['made_by'] == 'rust-hdf5', dict(f.attrs)\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -460,7 +457,7 @@ fn a_virtual_dataset_at_v18_raises_only_its_own_layout_message() {
              assert dname == 'src', dname\n\
              assert np.array_equal(f['grid'][...], expected), f['grid'][...]\n",
         );
-        libhdf5_tools_accept(py, &path);
+        libhdf5_tools_accept(&path);
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

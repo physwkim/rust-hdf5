@@ -20,9 +20,14 @@ fn python() -> Option<String> {
         Ok(p) => vec![p],
         Err(_) => TEST_PYTHONS.iter().map(|p| p.to_string()).collect(),
     };
-    candidates
-        .into_iter()
+    let found = candidates
+        .iter()
         .find(|c| std::path::Path::new(c).exists())
+        .cloned();
+    if found.is_none() {
+        eprintln!("skipping h5py cross-check: none of {candidates:?} present");
+    }
+    found
 }
 
 fn pair_bytes((btree, heap): (u64, u64)) -> [u8; 16] {

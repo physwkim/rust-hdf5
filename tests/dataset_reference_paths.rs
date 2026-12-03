@@ -19,6 +19,15 @@ const PYTHONS: [&str; 2] = [
     "/home/stevek/micromamba/envs/h5py316/bin/python",
 ];
 
+/// Whether `py` is here to run its libhdf5 check; stderr says when it is not.
+fn present(py: &str) -> bool {
+    let here = std::path::Path::new(py).exists();
+    if !here {
+        eprintln!("skipping {py}: not present");
+    }
+    here
+}
+
 /// The names libhdf5 tried for `kind`, each with whether it resolved.
 fn plan(kind: &str) -> Vec<(&'static str, bool)> {
     PLAN.lines()
@@ -173,7 +182,7 @@ fn describe(path: &Path) -> Vec<(&'static str, Vec<String>)> {
          print('\\n'.join(describe(sys.argv[1])))\n";
     PYTHONS
         .iter()
-        .filter(|py| Path::new(py).exists())
+        .filter(|py| present(py))
         .map(|&py| {
             let out = std::process::Command::new("timeout")
                 .args(["15", py, "-I", "-c", script])

@@ -11,6 +11,8 @@
 //! `tests/sohm_append.rs` covers reopening a file that already has a
 //! shared-message table.
 
+mod common;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -495,6 +497,7 @@ fn libhdf5_writes_the_same_single_use_record(record: &[u8]) {
     );
     run(py, &["-c", &script], "libhdf5 single-use shared dataspace");
     if !theirs.exists() {
+        eprintln!("skipping the libhdf5 C API check: no libhdf5 shared library in {py}'s install");
         return;
     }
 
@@ -611,6 +614,8 @@ fn a_body_an_attribute_sent_to_the_heap_is_a_pointer_in_a_later_header() {
         assert_eq!(dataspace_flags(&theirs_bytes), dataspace_flags(&ours));
         assert_eq!(list_records(&theirs), records);
         cleanup(&theirs);
+    } else {
+        eprintln!("skipping the libhdf5 C API check: no libhdf5 shared library in {py}'s install");
     }
     cleanup(&path);
 }
@@ -924,8 +929,7 @@ fn libhdf5_reads_the_dense_file_as_its_twin(path: &std::path::Path, twin: &str) 
         path.display()
     );
     run(py, &["-c", &script], "h5py read-back of the dense file");
-    let h5diff = std::path::Path::new(py).parent().unwrap().join("h5diff");
-    if h5diff.exists() {
+    if let Some(h5diff) = common::h5_tool("h5diff") {
         run(
             &h5diff,
             &[
@@ -1181,9 +1185,7 @@ fn libhdf5_reads_the_file_and_diffs_it_clean_against_its_twin() {
     );
     run(py, &["-c", &script], "h5py read-back of the nested file");
 
-    let tools = std::path::Path::new(py).parent().unwrap();
-    let h5diff = tools.join("h5diff");
-    if h5diff.exists() {
+    if let Some(h5diff) = common::h5_tool("h5diff") {
         // `-c` also reports an object that is in one file and not the
         // other, which a plain run passes over.
         run(

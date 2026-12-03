@@ -15,6 +15,8 @@
 //! cannot be the same file, because a shared-message table needs a version-2
 //! superblock (H5Fsuper.c:1135) that a classic file does not have.
 
+mod common;
+
 use rust_hdf5::format::messages::{MSG_ATTRIBUTE, MSG_DATASPACE, MSG_DATATYPE};
 use rust_hdf5::format::object_header::{ObjectHeader, OCHK_SIGNATURE};
 use rust_hdf5::format::sohm::type_flag;
@@ -45,13 +47,6 @@ fn python() -> Option<&'static str> {
         found
     })
     .as_deref()
-}
-
-/// A libhdf5 command-line tool from the same install as `py`, or `None` when
-/// that install ships without it.
-fn h5_tool(py: &str, name: &str) -> Option<std::path::PathBuf> {
-    let tool = std::path::Path::new(py).parent()?.join(name);
-    tool.exists().then_some(tool)
 }
 
 fn tmp(name: &str) -> std::path::PathBuf {
@@ -92,12 +87,10 @@ fn read_with_h5py(py: &str, path: &std::path::Path, body: &str) {
 /// `h5dump` walks every structure a header names — the continuation chunk, the
 /// dense attribute heap, the shared-message heap, the chunk index — so it
 /// fails on a file whose phases disagreed even where h5py would not look.
-fn h5dump_accepts(py: &str, path: &std::path::Path) {
-    let Some(tool) = h5_tool(py, "h5dump") else {
-        eprintln!("skipping h5dump: not in the interpreter's bin/");
-        return;
-    };
-    run(&tool, &[path.to_str().unwrap()], "h5dump");
+fn h5dump_accepts(path: &std::path::Path) {
+    if let Some(tool) = common::h5_tool("h5dump") {
+        run(&tool, &[path.to_str().unwrap()], "h5dump");
+    }
 }
 
 /// A 256-byte fixed-length ASCII attribute, far past what a group header's
@@ -263,7 +256,7 @@ fn shared_messages_dense_attributes_and_a_spilling_root_finalize_together() {
          assert f[refs[1]].name == '/dense', f[refs[1]].name\n\
          assert list(f['shared5'][...]) == [50, 51, 52, 53, 54, 55, 56, 57]\n",
     );
-    h5dump_accepts(py, &path);
+    h5dump_accepts(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -318,6 +311,6 @@ fn a_classic_sibling_carries_its_chunks_in_a_version_one_btree() {
          assert (f['plane'][...] == np.arange(70).reshape(10, 7)).all()\n\
          assert f.attrs['stamp'] == 7\n",
     );
-    h5dump_accepts(py, &path);
+    h5dump_accepts(&path);
     let _ = std::fs::remove_file(&path);
 }

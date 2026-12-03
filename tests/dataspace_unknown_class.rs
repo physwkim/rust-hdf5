@@ -90,6 +90,7 @@ with h5py.File(sys.argv[1], "r") as f:
 fn libhdf5_reads(path: &Path, added: &[&str]) {
     for py in TEST_PYTHONS {
         if !Path::new(py).exists() {
+            eprintln!("skipping {py}: not present");
             continue;
         }
         let out = std::process::Command::new(py)

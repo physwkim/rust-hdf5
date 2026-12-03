@@ -17,6 +17,15 @@ const TEST_PYTHONS: [&str; 3] = [
     "/home/stevek/micromamba/envs/h5py316/bin/python",
 ];
 
+/// Whether `py` is here to run its libhdf5 check; stderr says when it is not.
+fn present(py: &str) -> bool {
+    let here = std::path::Path::new(py).exists();
+    if !here {
+        eprintln!("skipping {py}: not present");
+    }
+    here
+}
+
 const TYPE_BLOCKS: [(usize, usize); 2] = [(266, 49), (583, 142)];
 
 #[test]
@@ -39,7 +48,7 @@ fn a_loaded_type_is_written_back_while_the_shared_table_is_laid_out_afresh() {
     for (at, len) in TYPE_BLOCKS {
         assert_eq!(ours[at..at + len], libhdf5[at..at + len], "t @{at}");
     }
-    for py in TEST_PYTHONS.iter().filter(|p| Path::new(p).exists()) {
+    for py in TEST_PYTHONS.iter().filter(|p| present(p)) {
         let out = std::process::Command::new(py)
             .args([
                 "-I",

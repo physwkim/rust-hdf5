@@ -7,7 +7,7 @@
 //! `fixtures/path_spellings.txt` is libhdf5's answer (1.14.6 and 2.0.0
 //! agree); fixtures from `fixtures/gen_path_spellings.py`.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 
 use rust_hdf5::{H5File, H5Group, LinkClass};
 
@@ -16,6 +16,15 @@ const PYTHONS: [&str; 2] = [
     "/home/stevek/micromamba/envs/tomo/bin/python",
     "/home/stevek/micromamba/envs/h5py316/bin/python",
 ];
+
+/// Whether `py` is here to run its libhdf5 check; stderr says when it is not.
+fn present(py: &str) -> bool {
+    let here = std::path::Path::new(py).exists();
+    if !here {
+        eprintln!("skipping {py}: not present");
+    }
+    here
+}
 
 fn fixture(libver: &str) -> String {
     format!("tests/fixtures/path_spellings_{libver}.h5")
@@ -88,7 +97,7 @@ fn libhdf5_links(paths: &[PathBuf]) -> Vec<Vec<String>> {
          \x20       print(links(f))\n";
     PYTHONS
         .iter()
-        .filter(|py| Path::new(py).exists())
+        .filter(|py| present(py))
         .map(|py| {
             let out = std::process::Command::new("timeout")
                 .args(["15", py, "-I", "-c", script])
@@ -256,7 +265,7 @@ fn a_reference_from_a_subgroup_leads_where_libhdf5_leads_it() {
              \x20   for r in g.attrs['all']:\n\
              \x20       print(show(f[r]))\n";
         let names: Vec<&str> = landed.iter().map(|l| l.0.as_str()).collect();
-        for py in PYTHONS.iter().filter(|py| Path::new(py).exists()) {
+        for py in PYTHONS.iter().filter(|py| present(py)) {
             let out = std::process::Command::new("timeout")
                 .args(["15", py, "-I", "-c", script, path.to_str().unwrap()])
                 .args(&names)
@@ -342,7 +351,7 @@ fn a_committed_type_and_a_group_attribute_reference_start_at_the_group() {
          \x20       print(d, by[addr(g[d].id.get_type())])\n\
          \x20   print('r', g[g.attrs['r']].name)\n";
     let want = "t g/t\n./t g/t\n/rt rt\n/g/t g/t\nrt ERR\nd g/t\nd2 g/t\nd3 rt\nd4 g/t\nr /g/sub";
-    for py in PYTHONS.iter().filter(|py| Path::new(py).exists()) {
+    for py in PYTHONS.iter().filter(|py| present(py)) {
         let out = std::process::Command::new("timeout")
             .args(["15", py, "-I", "-c", script, path.to_str().unwrap()])
             .output()

@@ -7,6 +7,15 @@
 
 use rust_hdf5::{H5File, Hdf5Error};
 
+/// Whether `py` is here to run its libhdf5 check; stderr says when it is not.
+fn present(py: &str) -> bool {
+    let here = std::path::Path::new(py).exists();
+    if !here {
+        eprintln!("skipping {py}: not present");
+    }
+    here
+}
+
 type Attrs = Vec<(&'static str, Vec<i64>)>;
 
 #[test]
@@ -113,7 +122,7 @@ fn a_session_that_changes_the_table_goes_around_the_block_that_does_not_read() {
         .map(|p| p.to_string())
         .collect(),
     };
-    for py in pythons.iter().filter(|p| std::path::Path::new(p).exists()) {
+    for py in pythons.iter().filter(|p| present(p)) {
         let out = std::process::Command::new(py)
             .arg("-I")
             .arg("tests/fixtures/gen_sohm_heap_block.py")

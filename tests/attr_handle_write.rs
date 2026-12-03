@@ -224,6 +224,8 @@ fn a_handle_write_converts_into_a_vax_float() {
             let describe =
                 |path: &Scratch| python(v2_0, &["describe", path.0.to_str().unwrap(), "host"]);
             assert_ne!(describe(&ours), describe(&theirs), "{fixture}");
+        } else {
+            eprintln!("skipping {v2_0}: not present");
         }
     }
 }

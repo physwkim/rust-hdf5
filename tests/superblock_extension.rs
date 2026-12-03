@@ -191,10 +191,10 @@ fn python() -> Option<&'static str> {
     .as_deref()
 }
 
-/// Run a libhdf5 tool (`common::h5_tool`) and return its stdout.
-/// `None` when neither is installed.
+/// Run a libhdf5 tool (`common::h5_tool`) and return its stdout, or `None`
+/// without one.
 fn tool_output(name: &str, args: &[&str]) -> Option<String> {
-    let exe = common::h5_tool(python()?, name)?;
+    let exe = common::h5_tool(name)?;
     let out = std::process::Command::new(&exe)
         .args(args)
         .output()

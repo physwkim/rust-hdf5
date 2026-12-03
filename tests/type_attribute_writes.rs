@@ -33,7 +33,7 @@ fn int(f: &H5File, ty: &str, name: &str) -> i32 {
 
 /// What libhdf5's tools read: each attribute's value, and each type's count.
 fn libhdf5_reads(path: &Path, values: &[(&str, &str)], links: &[(&str, u32)]) {
-    if let Some(h5dump) = common::h5_tool("", "h5dump") {
+    if let Some(h5dump) = common::h5_tool("h5dump") {
         for (attr, value) in values {
             let out = std::process::Command::new(&h5dump)
                 .args(["-a", attr])
@@ -47,7 +47,7 @@ fn libhdf5_reads(path: &Path, values: &[(&str, &str)], links: &[(&str, u32)]) {
             );
         }
     }
-    if let Some(h5ls) = common::h5_tool("", "h5ls") {
+    if let Some(h5ls) = common::h5_tool("h5ls") {
         for (ty, count) in links {
             let out = std::process::Command::new(&h5ls)
                 .arg("-v")

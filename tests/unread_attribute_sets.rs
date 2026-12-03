@@ -161,7 +161,7 @@ fn an_attribute_a_lookup_reaches_is_written_through_its_handle() {
     assert_eq!(ds.header_attr_count().unwrap(), 2);
     assert!(ds.attr_names().is_err());
 
-    if let Some(h5dump) = common::h5_tool("", "h5dump") {
+    if let Some(h5dump) = common::h5_tool("h5dump") {
         let dump = |attr: &str| {
             std::process::Command::new(&h5dump)
                 .args(["-a", attr])

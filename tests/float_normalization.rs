@@ -54,6 +54,7 @@ fn check_with_libhdf5(made: &Path) {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     for python in PYTHONS {
         if !Path::new(python).exists() {
+            eprintln!("skipping {python}: not present");
             continue;
         }
         let out = std::process::Command::new("timeout")

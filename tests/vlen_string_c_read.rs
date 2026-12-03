@@ -28,6 +28,7 @@ fn read_through_the_c_api(made: &Path) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
     for python in PYTHONS {
         if !Path::new(python).exists() {
+            eprintln!("skipping {python}: not present");
             continue;
         }
         let out = std::process::Command::new("timeout")

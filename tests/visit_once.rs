@@ -15,6 +15,15 @@ const PYTHONS: [&str; 2] = [
     "/home/stevek/micromamba/envs/h5py316/bin/python",
 ];
 
+/// Whether `py` is here to run its libhdf5 check; stderr says when it is not.
+fn present(py: &str) -> bool {
+    let here = std::path::Path::new(py).exists();
+    if !here {
+        eprintln!("skipping {py}: not present");
+    }
+    here
+}
+
 /// `(datasets, groups, named datatypes)` as `H5Ovisit` with
 /// `H5_INDEX_CRT_ORDER` lists them.
 type Visit = (Vec<String>, Vec<String>, Vec<String>);
@@ -42,7 +51,7 @@ fn libhdf5(path: &std::path::Path) -> Vec<Visit> {
          \x20   print('\\t'.join(paths))\n";
     PYTHONS
         .iter()
-        .filter(|py| std::path::Path::new(py).exists())
+        .filter(|py| present(py))
         .map(|py| {
             let out = std::process::Command::new(py)
                 .args(["-I", "-c", script, path.to_str().unwrap()])

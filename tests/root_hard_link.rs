@@ -16,6 +16,15 @@ const PYTHONS: [&str; 2] = [
     "/home/stevek/micromamba/envs/h5py316/bin/python",
 ];
 
+/// Whether `py` is here to run its libhdf5 check; stderr says when it is not.
+fn present(py: &str) -> bool {
+    let here = std::path::Path::new(py).exists();
+    if !here {
+        eprintln!("skipping {py}: not present");
+    }
+    here
+}
+
 /// The root's count and the root links that reach it, as libhdf5 reads
 /// `path`: one `"<rc> <links>"` line per installed version.
 fn libhdf5(path: &Path) -> Vec<String> {
@@ -28,7 +37,7 @@ fn libhdf5(path: &Path) -> Vec<String> {
          \x20   print(h5py.h5o.get_info(f.id).rc, ','.join(links))\n";
     PYTHONS
         .iter()
-        .filter(|py| Path::new(py).exists())
+        .filter(|py| present(py))
         .map(|py| {
             let out = std::process::Command::new("timeout")
                 .args(["15", py, "-I", "-c", script, path.to_str().unwrap()])

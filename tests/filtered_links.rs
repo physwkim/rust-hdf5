@@ -26,13 +26,15 @@ const TEST_PYTHONS: [&str; 2] = [
 ];
 
 fn python() -> Option<String> {
-    match std::env::var("RUST_HDF5_TEST_PYTHON") {
-        Ok(p) => Some(p),
-        Err(_) => TEST_PYTHONS
-            .iter()
-            .find(|p| Path::new(p).exists())
-            .map(|p| p.to_string()),
+    let candidates: Vec<String> = match std::env::var("RUST_HDF5_TEST_PYTHON") {
+        Ok(p) => vec![p],
+        Err(_) => TEST_PYTHONS.iter().map(|p| p.to_string()).collect(),
+    };
+    let found = candidates.iter().find(|c| Path::new(c).exists()).cloned();
+    if found.is_none() {
+        eprintln!("skipping h5py cross-check: none of {candidates:?} present");
     }
+    found
 }
 
 fn fixture_copy(label: &str) -> PathBuf {
@@ -144,7 +146,7 @@ fn a_read_write_session_keeps_filtered_groups_readable() {
     assert_fixture_links(&H5File::open(&path).unwrap(), &items(41));
 
     if let Some(py) = python() {
-        if let Some(h5dump) = common::h5_tool(&py, "h5dump") {
+        if let Some(h5dump) = common::h5_tool("h5dump") {
             let out = std::process::Command::new(h5dump)
                 .args(["-H", path.to_str().unwrap()])
                 .output()

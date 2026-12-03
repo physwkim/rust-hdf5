@@ -77,7 +77,7 @@ fn a_dense_set_takes_every_change_its_lookups_reach() {
     assert_eq!(s.header_attr_count().unwrap(), 6);
     assert_eq!(s.attr("NAME").unwrap().read_string().unwrap(), "x");
 
-    if let Some(h5dump) = common::h5_tool("", "h5dump") {
+    if let Some(h5dump) = common::h5_tool("h5dump") {
         let dump = |attr: &str| {
             std::process::Command::new(&h5dump)
                 .args(["-a", attr])

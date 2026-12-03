@@ -1639,6 +1639,9 @@ fn group_info_values_survive_a_reopen() {
             ),
         );
         if !orig.exists() {
+            eprintln!(
+                "skipping the libhdf5 C API check: no libhdf5 shared library in {py}'s install"
+            );
             return;
         }
         std::fs::copy(&orig, &work).unwrap();

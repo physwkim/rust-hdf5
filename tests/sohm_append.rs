@@ -729,6 +729,15 @@ const TEST_PYTHONS: [&str; 2] = [
     "/home/stevek/micromamba/envs/tomo/bin/python",
 ];
 
+/// Whether `py` is here to run its libhdf5 check; stderr says when it is not.
+fn present(py: &str) -> bool {
+    let here = std::path::Path::new(py).exists();
+    if !here {
+        eprintln!("skipping {py}: not present");
+    }
+    here
+}
+
 fn python() -> Option<&'static str> {
     static PY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
     PY.get_or_init(|| {
@@ -769,7 +778,7 @@ fn libhdf5_reads_back(path: &Path, body: &str) {
     let Some(py) = python() else { return };
     let text = path.to_str().unwrap();
     for tool in ["h5dump", "h5clear"] {
-        let Some(exe) = common::h5_tool(py, tool) else {
+        let Some(exe) = common::h5_tool(tool) else {
             continue;
         };
         let args = if tool == "h5dump" {
@@ -1519,6 +1528,9 @@ fn a_committed_type_with_shared_dense_attributes_keeps_them_through_a_table_chan
             "libhdf5 committed datatype with dense attributes",
         );
         if !path.exists() {
+            eprintln!(
+                "skipping the libhdf5 C API check: no libhdf5 shared library in {py}'s install"
+            );
             return;
         }
         let bytes = std::fs::read(&path).unwrap();
@@ -1701,6 +1713,7 @@ fn a_dense_attribute_set_with_shared_fields_reads_and_appends() {
         "libhdf5 dense attributes with shared fields",
     );
     if !path.exists() {
+        eprintln!("skipping the libhdf5 C API check: no libhdf5 shared library in {py}'s install");
         return;
     }
     let check = |file: &H5File, extra: &[&str]| {
@@ -1903,7 +1916,7 @@ fn a_committed_type_with_shared_attribute_parts_takes_a_session(name: &str) {
         );
         String::from_utf8(out.stdout).unwrap()
     };
-    for py in pythons.iter().filter(|p| Path::new(p).exists()) {
+    for py in pythons.iter().filter(|p| present(p)) {
         let theirs = unique_tmp("typeattr_libhdf5");
         let src = fixture(name);
         run(
