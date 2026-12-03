@@ -4,6 +4,9 @@
 //! zeroed table with no dictionary, as `LZ4_compress_fast_extState` does,
 //! and hashes as a 64-bit build does on every target.
 
+#[cfg(feature = "blosc")]
+use crate::format::defined::Byte;
+
 pub(super) const MINMATCH: usize = 4;
 pub(super) const MFLIMIT: usize = 12;
 pub(super) const LASTLITERALS: usize = 5;
@@ -150,15 +153,15 @@ pub(super) trait Sink {
     fn add(&mut self, at: usize, v: u8);
 }
 
-/// A destination of fixed room.
+/// A destination of fixed room, stored to up to `op`.
 #[cfg(feature = "blosc")]
-pub(super) struct SliceSink<'a> {
-    pub(super) buf: &'a mut [u8],
-    pub(super) op: usize,
+struct SliceSink<'a, B> {
+    buf: &'a mut [B],
+    op: usize,
 }
 
 #[cfg(feature = "blosc")]
-impl Sink for SliceSink<'_> {
+impl<B: Byte> Sink for SliceSink<'_, B> {
     #[inline(always)]
     fn pos(&self) -> usize {
         self.op
@@ -171,13 +174,13 @@ impl Sink for SliceSink<'_> {
 
     #[inline(always)]
     fn push(&mut self, v: u8) {
-        self.buf[self.op] = v;
+        self.buf[self.op] = B::of(v);
         self.op += 1;
     }
 
     #[inline(always)]
     fn extend(&mut self, s: &[u8]) {
-        self.buf[self.op..self.op + s.len()].copy_from_slice(s);
+        B::copy_in(&mut self.buf[self.op..self.op + s.len()], s);
         self.op += s.len();
     }
 
@@ -185,16 +188,19 @@ impl Sink for SliceSink<'_> {
     fn literals(&mut self, b: &[u8], from: usize, len: usize) {
         let op = self.op;
         if len <= 16 && op + 16 <= self.buf.len() && from + 16 <= b.len() {
-            self.buf[op..op + 16].copy_from_slice(&b[from..from + 16]);
+            B::copy_in(&mut self.buf[op..op + 16], &b[from..from + 16]);
         } else {
-            self.buf[op..op + len].copy_from_slice(&b[from..from + len]);
+            B::copy_in(&mut self.buf[op..op + len], &b[from..from + len]);
         }
         self.op = op + len;
     }
 
     #[inline(always)]
     fn add(&mut self, at: usize, v: u8) {
-        self.buf[at] += v;
+        assert!(at < self.op);
+        // SAFETY: every byte before `op` is stored to.
+        let x = unsafe { B::written(&self.buf[at..=at]) }[0];
+        self.buf[at] = B::of(x + v);
     }
 }
 
@@ -241,7 +247,7 @@ impl Sink for &mut Vec<u8> {
 /// `LZ4_compress_fast(src, dst, src.len(), dst.len(), accel)`: the block's
 /// length, or 0 when it does not fit `output`.
 #[cfg(feature = "blosc")]
-pub(super) fn compress(accel: u32, input: &[u8], output: &mut [u8]) -> usize {
+pub(super) fn compress<B: Byte>(accel: u32, input: &[u8], output: &mut [B]) -> usize {
     // C checks no room it is given past the bound.
     let limited = output.len() < bound(input.len());
     if input.is_empty() && output.is_empty() {

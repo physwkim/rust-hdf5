@@ -5,6 +5,7 @@
 //! and the external-dictionary paths never run.
 
 use super::lz4::{count, read32, read64, LASTLITERALS, MFLIMIT, MINMATCH, ML_MASK, RUN_MASK};
+use crate::format::defined::Byte;
 
 const OPTIMAL_ML: usize = ML_MASK - 1 + MINMATCH;
 const DISTANCE_MAX: u32 = 65535;
@@ -136,13 +137,13 @@ fn protect_dict_end(index: u32) -> bool {
 
 /// The block being written, checked against its end when `limited`
 /// (`limitedOutput`).
-struct Out<'a> {
-    buf: &'a mut [u8],
+struct Out<'a, B> {
+    buf: &'a mut [B],
     op: usize,
     limited: bool,
 }
 
-impl Out<'_> {
+impl<B: Byte> Out<'_, B> {
     /// `LZ4HC_encodeSequence`: the literals from `anchor` to `ip`, then the
     /// match; false when they would leave too little room.
     fn sequence(
@@ -161,46 +162,47 @@ impl Out<'_> {
         if self.limited && o + length / 255 + length + 2 + 1 + LASTLITERALS > oend {
             return false;
         }
-        if length >= RUN_MASK {
-            out[token] = (RUN_MASK << 4) as u8;
+        let mut tok = if length >= RUN_MASK {
             let mut len = length - RUN_MASK;
             while len >= 255 {
-                out[o] = 255;
+                out[o] = B::of(255);
                 o += 1;
                 len -= 255;
             }
-            out[o] = len as u8;
+            out[o] = B::of(len as u8);
             o += 1;
+            (RUN_MASK << 4) as u8
         } else {
-            out[token] = (length << 4) as u8;
-        }
-        out[o..o + length].copy_from_slice(&b[*anchor..*ip]);
+            (length << 4) as u8
+        };
+        B::copy_in(&mut out[o..o + length], &b[*anchor..*ip]);
         o += length;
-        out[o..o + 2].copy_from_slice(&(off as u16).to_le_bytes());
+        B::copy_in(&mut out[o..o + 2], &(off as u16).to_le_bytes());
         o += 2;
         let mut length = ml - MINMATCH;
         if self.limited && o + length / 255 + 1 + LASTLITERALS > oend {
             return false;
         }
         if length >= ML_MASK {
-            out[token] += ML_MASK as u8;
+            tok += ML_MASK as u8;
             length -= ML_MASK;
             while length >= 510 {
-                out[o] = 255;
-                out[o + 1] = 255;
+                out[o] = B::of(255);
+                out[o + 1] = B::of(255);
                 o += 2;
                 length -= 510;
             }
             if length >= 255 {
                 length -= 255;
-                out[o] = 255;
+                out[o] = B::of(255);
                 o += 1;
             }
-            out[o] = length as u8;
+            out[o] = B::of(length as u8);
             o += 1;
         } else {
-            out[token] += length as u8;
+            tok += length as u8;
         }
+        out[token] = B::of(tok);
         self.op = o;
         *ip += ml;
         *anchor = *ip;
@@ -217,30 +219,30 @@ impl Out<'_> {
             return 0;
         }
         if run >= RUN_MASK {
-            out[op] = (RUN_MASK << 4) as u8;
+            out[op] = B::of((RUN_MASK << 4) as u8);
             op += 1;
             let mut acc = run - RUN_MASK;
             while acc >= 255 {
-                out[op] = 255;
+                out[op] = B::of(255);
                 op += 1;
                 acc -= 255;
             }
-            out[op] = acc as u8;
+            out[op] = B::of(acc as u8);
         } else {
-            out[op] = (run << 4) as u8;
+            out[op] = B::of((run << 4) as u8);
         }
         op += 1;
-        out[op..op + run].copy_from_slice(&b[anchor..]);
+        B::copy_in(&mut out[op..op + run], &b[anchor..]);
         op + run
     }
 }
 
 /// `LZ4_compress_HC(src, dst, src.len(), dst.len(), clevel)`: the block's
 /// length, or 0 when it does not fit `output`.
-pub(super) fn compress(
+pub(super) fn compress<B: Byte>(
     clevel: u32,
     input: &[u8],
-    output: &mut [u8],
+    output: &mut [B],
     state: &mut Lz4HcState,
 ) -> usize {
     let out = Out {
@@ -267,9 +269,9 @@ pub(super) fn compress(
         _ => 256,
     };
     if ctx.attempts > 128 {
-        ctx.hash_chain::<true>(input, out)
+        ctx.hash_chain::<_, true>(input, out)
     } else {
-        ctx.hash_chain::<false>(input, out)
+        ctx.hash_chain::<_, false>(input, out)
     }
 }
 
@@ -403,7 +405,7 @@ impl Ctx<'_> {
 
     /// `LZ4HC_compress_hashChain`, its gotos as loops: `'search2` is
     /// `_Search2`, the inner loop `_Search3`.
-    fn hash_chain<const PATTERN: bool>(&mut self, b: &[u8], mut out: Out) -> usize {
+    fn hash_chain<B: Byte, const PATTERN: bool>(&mut self, b: &[u8], mut out: Out<B>) -> usize {
         let n = b.len();
         let (mut ip, mut anchor) = (0usize, 0usize);
         if n > MFLIMIT {
@@ -524,7 +526,7 @@ impl Ctx<'_> {
     }
 
     /// `LZ4MID_compress`: one 8-byte and one 4-byte candidate a position.
-    fn mid(&mut self, b: &[u8], mut out: Out) -> usize {
+    fn mid<B: Byte>(&mut self, b: &[u8], mut out: Out<B>) -> usize {
         let n = b.len();
         let (hash4, hash8) = self.hash.split_at_mut(1 << MID_HASH_LOG);
         let h8 = |at: usize| hash_mid8(read64(b, at));

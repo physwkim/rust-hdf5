@@ -5,10 +5,11 @@
 
 use super::{
     blosc_compformat, blosc_shuffle_block, past_limit, with_blosc_scratch, with_blosc_scratch_or,
-    BloscFrame, BloscParams, BloscRelease, BloscScratch, BLOSC_BLOSCLZ, BLOSC_DOBITSHUFFLE,
-    BLOSC_DONT_SPLIT, BLOSC_DOSHUFFLE, BLOSC_LZ4, BLOSC_LZ4HC, BLOSC_MEMCPYED, BLOSC_SNAPPY_FORMAT,
-    BLOSC_ZLIB, BLOSC_ZSTD,
+    BloscCodecs, BloscFrame, BloscParams, BloscRelease, BloscScratch, BLOSC_BLOSCLZ,
+    BLOSC_DOBITSHUFFLE, BLOSC_DONT_SPLIT, BLOSC_DOSHUFFLE, BLOSC_LZ4, BLOSC_LZ4HC, BLOSC_MEMCPYED,
+    BLOSC_SNAPPY_FORMAT, BLOSC_ZLIB, BLOSC_ZSTD,
 };
+use crate::format::defined::{append_defined, Byte, Room};
 use crate::format::shuffle::{bitshuffle_block_into, bitunshuffle_block_into, BitshuffleScratch};
 use crate::format::{FormatError, FormatResult};
 
@@ -276,11 +277,11 @@ impl<'a> Chunk<'a> {
 
     /// Block `j` into `out`, its length. `head` is the chunk's decoded
     /// start, which a delta of a later block refers to.
-    fn block(
+    fn block<B: Byte>(
         &self,
         scratch: &mut BloscScratch,
         j: usize,
-        out: &mut [u8],
+        out: &mut [B],
         head: &[u8],
     ) -> FormatResult<()> {
         if self.special == 0 && !self.memcpyed {
@@ -291,13 +292,13 @@ impl<'a> Chunk<'a> {
 
     /// Bytes `from..from + out.len()` of block `j` of a special or memcpyed
     /// chunk, which need no decoding (`set_values`, `set_nans`).
-    fn fill(&self, j: usize, from: usize, out: &mut [u8]) -> FormatResult<()> {
+    fn fill<B: Byte>(&self, j: usize, from: usize, out: &mut [B]) -> FormatResult<()> {
         let h = &self.h;
         let (nan32, nan64) = (f32::NAN.to_le_bytes(), f64::NAN.to_le_bytes());
         let unit: &[u8] = match self.special {
             // Uninitialized values read as zeros.
             SPECIAL_ZERO | SPECIAL_UNINIT => {
-                out.fill(0);
+                out.fill(B::of(0));
                 return Ok(());
             }
             SPECIAL_VALUE => &self.src[EXT_HEADER..h.cbytes],
@@ -308,7 +309,7 @@ impl<'a> Chunk<'a> {
             },
             _ => {
                 let at = h.overhead + j * h.blocksize + from;
-                out.copy_from_slice(&self.src[at..at + out.len()]);
+                B::copy_in(out, &self.src[at..at + out.len()]);
                 return Ok(());
             }
         };
@@ -316,17 +317,19 @@ impl<'a> Chunk<'a> {
             return Err(bad("block not a whole number of repeated values"));
         }
         for (i, b) in out.iter_mut().enumerate() {
-            *b = unit[(from + i) % unit.len()];
+            *b = B::of(unit[(from + i) % unit.len()]);
         }
         Ok(())
     }
 
     /// Every block into `dest`, its `nbytes` bytes, in order: a delta of a
     /// later block refers to block 0 already there.
-    fn decompress(&self, scratch: &mut BloscScratch, dest: &mut [u8]) -> FormatResult<()> {
+    fn decompress<B: Byte>(&self, scratch: &mut BloscScratch, dest: &mut [B]) -> FormatResult<()> {
         let h = &self.h;
         for j in 0..h.nblocks() {
             let (head, rest) = dest.split_at_mut(j * h.blocksize);
+            // SAFETY: every block before `j` is stored to whole.
+            let head = unsafe { B::written(head) };
             self.block(scratch, j, &mut rest[..h.block_len(j)], head)?;
         }
         Ok(())
@@ -335,7 +338,7 @@ impl<'a> Chunk<'a> {
 
 /// `blosc2_decompress_ctx` of the chunk `src`, its srcsize `src.len()`,
 /// into `dest`, its destsize `dest.len()`: the bytes it reports written.
-fn decompress_chunk(src: &[u8], dest: &mut [u8]) -> FormatResult<usize> {
+fn decompress_chunk<B: Byte>(src: &[u8], dest: &mut [B]) -> FormatResult<usize> {
     let c = Chunk::new(src)?;
     let h = c.h;
     if h.nbytes > dest.len() {
@@ -354,9 +357,9 @@ fn decompress_chunk(src: &[u8], dest: &mut [u8]) -> FormatResult<usize> {
 /// its `data` (b2nd.c:836); each only grows.
 #[derive(Default)]
 struct BlockBufs {
-    block: Vec<u8>,
+    block: Room,
     /// Block 0, which a delta of a later block refers to.
-    head: Vec<u8>,
+    head: Room,
 }
 
 /// Where the bytes of a held block come from.
@@ -420,11 +423,17 @@ impl<'a> ChunkReader<'a> {
             };
             let (from, n) = (pos - w.lo, (w.hi - pos).min(end - pos));
             let dst = &mut out[pos - at..pos - at + n];
+            let len = w.hi - w.lo;
+            // SAFETY: `hold` decoded the held block whole.
             match w.source {
                 Source::Skipped => {}
                 Source::Fill => self.chunk.fill(w.j, from, dst)?,
-                Source::Block => dst.copy_from_slice(&self.bufs.block[from..from + n]),
-                Source::Head => dst.copy_from_slice(&self.bufs.head[from..from + n]),
+                Source::Block => {
+                    dst.copy_from_slice(&unsafe { self.bufs.block.written(len) }[from..from + n])
+                }
+                Source::Head => {
+                    dst.copy_from_slice(&unsafe { self.bufs.head.written(len) }[from..from + n])
+                }
             }
             pos += n;
         }
@@ -447,19 +456,21 @@ impl<'a> ChunkReader<'a> {
         } else {
             if delta && !self.head {
                 let len = h.block_len(0);
-                grow(&mut self.bufs.head, len);
-                self.chunk
-                    .block(scratch, 0, &mut self.bufs.head[..len], &[])?;
+                self.chunk.block(scratch, 0, self.bufs.head.get(len), &[])?;
                 self.head = true;
             }
             if delta && j == 0 {
                 Source::Head
             } else {
                 let len = h.block_len(j);
-                grow(&mut self.bufs.block, len);
-                let head = if delta { &self.bufs.head[..] } else { &[] };
+                // SAFETY: block 0 was decoded whole into `head` above.
+                let head = if delta {
+                    unsafe { self.bufs.head.written(h.block_len(0)) }
+                } else {
+                    &[]
+                };
                 self.chunk
-                    .block(scratch, j, &mut self.bufs.block[..len], head)?;
+                    .block(scratch, j, self.bufs.block.get(len), head)?;
                 Source::Block
             }
         };
@@ -472,12 +483,6 @@ impl<'a> ChunkReader<'a> {
         };
         self.held = Some(w);
         Ok(w)
-    }
-}
-
-fn grow(buf: &mut Vec<u8>, len: usize) {
-    if buf.len() < len {
-        buf.resize(len, 0);
     }
 }
 
@@ -514,13 +519,13 @@ impl Pipeline {
 /// `blosc_d`: decode block `j` of the chunk `src` into `out`, its
 /// length; `head`, the chunk's decoded start, is the reference a delta of a
 /// later block undoes against.
-fn decode_block(
+fn decode_block<B: Byte>(
     h: &Header,
     pipeline: &Pipeline,
     scratch: &mut BloscScratch,
     src: &[u8],
     j: usize,
-    out: &mut [u8],
+    out: &mut [B],
     head: &[u8],
 ) -> FormatResult<()> {
     let BloscScratch {
@@ -535,7 +540,7 @@ fn decode_block(
     if start <= 0 || start as usize >= src.len() {
         return Err(bad(format!("block {j} starts outside the chunk")));
     }
-    let (mut pos, mut left) = (start as usize, src.len() - start as usize);
+    let pos = start as usize;
     let nstreams = if h.flags & BLOSC_DONT_SPLIT == 0 && !leftover {
         h.typesize
     } else {
@@ -545,12 +550,31 @@ fn decode_block(
     if neblock == 0 || neblock * nstreams != bsize {
         return Err(bad(format!("block {j} not a whole number of streams")));
     }
-    let direct = pipeline.unshuffles.is_empty();
-    if !direct && tmp.len() < 2 * bsize {
-        tmp.resize(2 * bsize, 0);
+    if pipeline.unshuffles.is_empty() {
+        streams(h, codecs, src, j, pos, out, neblock)?;
+    } else {
+        streams(
+            h,
+            codecs,
+            src,
+            j,
+            pos,
+            &mut tmp.get(2 * bsize)[..bsize],
+            neblock,
+        )?;
     }
-    {
-        let target: &mut [u8] = if direct { out } else { &mut tmp[..bsize] };
+    /// The streams of block `j`, from `pos` in the chunk `src`, into
+    /// `target`, `neblock` bytes each.
+    fn streams<B: Byte>(
+        h: &Header,
+        codecs: &mut BloscCodecs,
+        src: &[u8],
+        j: usize,
+        mut pos: usize,
+        target: &mut [B],
+        neblock: usize,
+    ) -> FormatResult<()> {
+        let mut left = src.len() - pos;
         for part in target.chunks_exact_mut(neblock) {
             if left < 4 {
                 return Err(bad(format!("block {j} runs past the chunk")));
@@ -565,7 +589,7 @@ fn decode_block(
                 left -= csize as usize;
             }
             if csize == 0 {
-                part.fill(0);
+                part.fill(B::of(0));
             } else if csize < 0 {
                 if left < 1 {
                     return Err(bad(format!("block {j} runs past the chunk")));
@@ -576,11 +600,11 @@ fn decode_block(
                 if token & 1 == 0 || csize < -255 {
                     return Err(bad(format!("block {j} holds a bad run")));
                 }
-                part.fill((-csize) as u8);
+                part.fill(B::of((-csize) as u8));
             } else {
                 let stream = &src[pos..pos + csize as usize];
                 if csize as usize == neblock {
-                    part.copy_from_slice(stream);
+                    B::copy_in(part, stream);
                 } else {
                     let compformat = h.flags >> 5;
                     if compformat == BLOSC_SNAPPY_FORMAT || compformat > 4 {
@@ -595,16 +619,29 @@ fn decode_block(
                 pos += csize as usize;
             }
         }
+        Ok(())
     }
     let n = pipeline.unshuffles.len();
     for (k, &f) in pipeline.unshuffles.iter().enumerate() {
-        let (a, b) = tmp.split_at_mut(bsize);
-        let (from, to): (&[u8], &mut [u8]) = if k % 2 == 0 {
-            (a, &mut b[..bsize])
+        let (a, b) = tmp.get(2 * bsize).split_at_mut(bsize);
+        let (from, to) = if k % 2 == 0 { (a, b) } else { (b, a) };
+        // SAFETY: the streams, or the unshuffle before this one, stored to
+        // all of `from`.
+        let from = unsafe { Byte::written(&*from) };
+        if k + 1 == n {
+            unfilter(h, f, from, out, bitshuffle);
         } else {
-            (&b[..bsize], a)
-        };
-        let to = if k + 1 == n { &mut *out } else { to };
+            unfilter(h, f, from, to, bitshuffle);
+        }
+    }
+    /// Undo the shuffle `f` of `from` into `to`.
+    fn unfilter<B: Byte>(
+        h: &Header,
+        f: u8,
+        from: &[u8],
+        to: &mut [B],
+        bitshuffle: &mut BitshuffleScratch,
+    ) {
         if f == SHUFFLE {
             blosc_shuffle_block(h.typesize, from, to, true);
         } else {
@@ -612,6 +649,9 @@ fn decode_block(
         }
     }
     if pipeline.delta {
+        // SAFETY: each stream above, or the last unshuffle, stored to all
+        // of `out`.
+        let out = unsafe { B::written_mut(out) };
         delta_decode(head, j * h.blocksize, h.typesize, out);
     }
     Ok(())
@@ -620,22 +660,21 @@ fn decode_block(
 /// c-blosc2 `bitunshuffle`: the whole octets of elements transposed and the
 /// rest copied, or, for a chunk of format version 2, a block whose element
 /// count is not a multiple of 8 copied whole.
-fn bitunshuffle(
+fn bitunshuffle<B: Byte>(
     typesize: usize,
     src: &[u8],
-    dst: &mut [u8],
+    dst: &mut [B],
     scratch: &mut BitshuffleScratch,
     version: u8,
 ) {
     let n = src.len() / typesize;
     if version == VERSION_FORMAT_BLOSC1 && !n.is_multiple_of(8) {
-        dst.copy_from_slice(src);
+        B::copy_in(dst, src);
         return;
     }
     let whole = (n - n % 8) * typesize;
-    scratch.grow(whole);
     bitunshuffle_block_into(&src[..whole], scratch, dst, typesize);
-    dst[whole..].copy_from_slice(&src[whole..]);
+    B::copy_in(&mut dst[whole..], &src[whole..]);
 }
 
 /// The word `delta_encoder`/`delta_decoder` work in for `typesize`.
@@ -1141,12 +1180,13 @@ pub(super) fn decompress(data: &[u8], cd: &[u32], limit: usize) -> FormatResult<
     if nbytes > limit {
         return Err(past_limit("blosc2", limit));
     }
-    let mut out = vec![0u8; nbytes];
-    let n = decompress_chunk(src, &mut out)?;
+    let mut out = Vec::new();
+    // SAFETY: a chunk's blocks are stored to whole, by a copy, a fill or a
+    // decoder whose count must equal the stream's length.
+    let n = unsafe { append_defined(&mut out, nbytes, |w| decompress_chunk(src, w)) }?;
     if n == 0 {
         return Err(bad("chunk decodes to no bytes"));
     }
-    out.truncate(n);
     Ok(out)
 }
 
@@ -1407,71 +1447,78 @@ fn compress_chunk(cp: &Cparams, src: &[u8]) -> FormatResult<Compressed> {
         shuffle,
     );
     let typesize = cp.chunk_typesize();
-    let mut out = vec![0u8; nbytes + EXT_HEADER];
-    let mut flags = BLOSC_DOSHUFFLE | BLOSC_DOBITSHUFFLE;
-    let mut memcpyed = cp.clevel == 0 || nbytes < 32;
-    if memcpyed {
-        flags |= BLOSC_MEMCPYED;
-    } else {
-        if cp.filter == DELTA {
-            flags |= DODELTA;
-        }
-        if !split_block(cp.compcode, cp.clevel, shuffle, typesize, blocksize) {
-            flags |= BLOSC_DONT_SPLIT;
-        }
-        flags |= blosc_compformat(cp.compcode)? << 5;
-    }
-    out[0] = VERSION_FORMAT;
-    out[1] = 1;
-    out[3] = typesize as u8;
-    out[4..8].copy_from_slice(&(nbytes as i32).to_le_bytes());
-    out[8..12].copy_from_slice(&(blocksize as i32).to_le_bytes());
-    out[21] = cp.filter;
-    out[22] = cp.compcode as u8;
-    let mut ntbytes = 0;
-    if !memcpyed {
-        ntbytes = compress_blocks(cp, typesize, blocksize, flags, src, &mut out)?;
-        if ntbytes == 0 {
-            memcpyed = true;
-            flags |= BLOSC_MEMCPYED;
-        }
-    }
-    if memcpyed {
-        out[EXT_HEADER..].copy_from_slice(src);
-        ntbytes = EXT_HEADER + nbytes;
-    } else {
-        let nblocks = nbytes.div_ceil(blocksize);
-        let nstreams = if flags & BLOSC_DONT_SPLIT != 0 {
-            nblocks
-        } else if !nbytes.is_multiple_of(blocksize) {
-            (nblocks - 1) * typesize + 1
-        } else {
-            nblocks * typesize
-        };
-        // Every stream a zero run: the chunk is its header.
-        if ntbytes == EXT_HEADER + 4 * nblocks + 4 * nstreams {
-            out[31] |= SPECIAL_ZERO << 4;
-            ntbytes = EXT_HEADER;
-        }
-    }
-    out[2] = flags;
-    out[12..16].copy_from_slice(&(ntbytes as i32).to_le_bytes());
-    out.truncate(ntbytes);
-    Ok(Compressed {
-        chunk: out,
-        blocksize,
-    })
+    let mut chunk = Vec::new();
+    // SAFETY: the header's 32 bytes are stored to whole, then the bstarts
+    // and streams, or the source, up to the length returned.
+    unsafe {
+        append_defined(&mut chunk, nbytes + EXT_HEADER, |out| {
+            let mut flags = BLOSC_DOSHUFFLE | BLOSC_DOBITSHUFFLE;
+            let mut memcpyed = cp.clevel == 0 || nbytes < 32;
+            if memcpyed {
+                flags |= BLOSC_MEMCPYED;
+            } else {
+                if cp.filter == DELTA {
+                    flags |= DODELTA;
+                }
+                if !split_block(cp.compcode, cp.clevel, shuffle, typesize, blocksize) {
+                    flags |= BLOSC_DONT_SPLIT;
+                }
+                flags |= blosc_compformat(cp.compcode)? << 5;
+            }
+            out[0] = Byte::of(VERSION_FORMAT);
+            out[1] = Byte::of(1);
+            out[3] = Byte::of(typesize as u8);
+            Byte::copy_in(&mut out[4..8], &(nbytes as i32).to_le_bytes());
+            Byte::copy_in(&mut out[8..12], &(blocksize as i32).to_le_bytes());
+            // filters 0-4 none; compcode_meta, filters_meta, reserved2 and
+            // blosc2_flags 0, as blosc2_intialize_header_from_context sets them
+            out[16..21].fill(Byte::of(0));
+            out[21] = Byte::of(cp.filter);
+            out[22] = Byte::of(cp.compcode as u8);
+            out[23..32].fill(Byte::of(0));
+            let mut ntbytes = 0;
+            if !memcpyed {
+                ntbytes = compress_blocks(cp, typesize, blocksize, flags, src, out)?;
+                if ntbytes == 0 {
+                    memcpyed = true;
+                    flags |= BLOSC_MEMCPYED;
+                }
+            }
+            if memcpyed {
+                Byte::copy_in(&mut out[EXT_HEADER..], src);
+                ntbytes = EXT_HEADER + nbytes;
+            } else {
+                let nblocks = nbytes.div_ceil(blocksize);
+                let nstreams = if flags & BLOSC_DONT_SPLIT != 0 {
+                    nblocks
+                } else if !nbytes.is_multiple_of(blocksize) {
+                    (nblocks - 1) * typesize + 1
+                } else {
+                    nblocks * typesize
+                };
+                // Every stream a zero run: the chunk is its header.
+                if ntbytes == EXT_HEADER + 4 * nblocks + 4 * nstreams {
+                    out[31] = Byte::of(SPECIAL_ZERO << 4);
+                    ntbytes = EXT_HEADER;
+                }
+            }
+            out[2] = Byte::of(flags);
+            Byte::copy_in(&mut out[12..16], &(ntbytes as i32).to_le_bytes());
+            Ok::<_, FormatError>(ntbytes)
+        })
+    }?;
+    Ok(Compressed { chunk, blocksize })
 }
 
 /// `serial_blosc` compressing: bstarts and every block into `out`, the
 /// chunk's length, or 0 when it does not fit.
-fn compress_blocks(
+fn compress_blocks<B: Byte>(
     cp: &Cparams,
     typesize: usize,
     blocksize: usize,
     flags: u8,
     src: &[u8],
-    out: &mut [u8],
+    out: &mut [B],
 ) -> FormatResult<usize> {
     let nbytes = src.len();
     let nblocks = nbytes.div_ceil(blocksize);
@@ -1483,7 +1530,10 @@ fn compress_blocks(
     let p = BloscParams::new(BloscRelease::C2, frame, cp.clevel, cp.compcode);
     with_blosc_scratch(blocksize, |scratch| {
         for j in 0..nblocks {
-            out[EXT_HEADER + 4 * j..][..4].copy_from_slice(&(ntbytes as i32).to_le_bytes());
+            B::copy_in(
+                &mut out[EXT_HEADER + 4 * j..][..4],
+                &(ntbytes as i32).to_le_bytes(),
+            );
             let cbytes = compress_block(scratch, &p, cp.filter, src, j, out, ntbytes)?;
             if cbytes == 0 {
                 return Ok(0);
@@ -1497,13 +1547,13 @@ fn compress_blocks(
 /// `blosc_c`: filter block `j` of the chunk `src` and write its streams
 /// into `out` from `ntbytes`, returning their length, or 0 when they do
 /// not fit.
-fn compress_block(
+fn compress_block<B: Byte>(
     scratch: &mut BloscScratch,
     p: &BloscParams,
     filter: u8,
     src: &[u8],
     j: usize,
-    out: &mut [u8],
+    out: &mut [B],
     mut ntbytes: usize,
 ) -> FormatResult<usize> {
     let BloscScratch {
@@ -1517,26 +1567,24 @@ fn compress_block(
     let offset = j * frame.blocksize;
     let block = frame.block_of(src, j);
     let bsize = block.len();
-    if filter != NOFILTER && tmp.len() < bsize {
-        tmp.resize(bsize, 0);
-    }
+    // SAFETY, for each filter: it stores to all `bsize` bytes of `tmp`.
     let filtered: &[u8] = match filter {
         NOFILTER => block,
         SHUFFLE => {
-            blosc_shuffle_block(typesize, block, &mut tmp[..bsize], false);
-            &tmp[..bsize]
+            blosc_shuffle_block(typesize, block, tmp.get(bsize), false);
+            unsafe { tmp.written(bsize) }
         }
         BITSHUFFLE => {
             let n = bsize / typesize;
             let whole = (n - n % 8) * typesize;
-            bitshuffle.grow(whole);
-            bitshuffle_block_into(&block[..whole], bitshuffle, &mut tmp[..whole], typesize);
-            tmp[whole..bsize].copy_from_slice(&block[whole..]);
-            &tmp[..bsize]
+            let room = tmp.get(bsize);
+            bitshuffle_block_into(&block[..whole], bitshuffle, &mut room[..whole], typesize);
+            Byte::copy_in(&mut room[whole..], &block[whole..]);
+            unsafe { tmp.written(bsize) }
         }
         DELTA => {
-            delta_encode(src, offset, typesize, block, &mut tmp[..bsize]);
-            &tmp[..bsize]
+            delta_encode(src, offset, typesize, block, tmp.get(bsize));
+            unsafe { tmp.written(bsize) }
         }
         // truncate_precision with the filter's meta 0 zeroes every bit of
         // the mantissa, which it refuses.
@@ -1559,13 +1607,16 @@ fn compress_block(
                 return Ok(0);
             }
             let value = stream[0];
-            out[csize_at..ntbytes].copy_from_slice(&(-i32::from(value)).to_le_bytes());
+            B::copy_in(
+                &mut out[csize_at..ntbytes],
+                &(-i32::from(value)).to_le_bytes(),
+            );
             if value > 0 {
                 ntbytes += 1;
                 if ntbytes > out.len() {
                     return Ok(0);
                 }
-                out[ntbytes - 1] = 1;
+                out[ntbytes - 1] = B::of(1);
             }
             continue;
         }
@@ -1581,9 +1632,9 @@ fn compress_block(
             if ntbytes + neblock > out.len() {
                 return Ok(0);
             }
-            out[ntbytes..ntbytes + neblock].copy_from_slice(stream);
+            B::copy_in(&mut out[ntbytes..ntbytes + neblock], stream);
         }
-        out[csize_at..ntbytes].copy_from_slice(&(cbytes as i32).to_le_bytes());
+        B::copy_in(&mut out[csize_at..ntbytes], &(cbytes as i32).to_le_bytes());
         ntbytes += cbytes;
     }
     Ok(ntbytes - start)
@@ -1600,22 +1651,28 @@ fn is_run(stream: &[u8]) -> bool {
 /// `delta_encoder` of the block at `offset` in `chunk` into `dest`: block
 /// 0 against itself one word back, every other block against block 0.
 /// Bytes past the last whole word, which C leaves unwritten, are copied.
-fn delta_encode(chunk: &[u8], offset: usize, typesize: usize, block: &[u8], dest: &mut [u8]) {
+fn delta_encode<B: Byte>(
+    chunk: &[u8],
+    offset: usize,
+    typesize: usize,
+    block: &[u8],
+    dest: &mut [B],
+) {
     let w = delta_word(typesize);
     let words = block.len() / w * w;
     if offset == 0 {
         if words > 0 {
-            dest[..w].copy_from_slice(&chunk[..w]);
+            B::copy_in(&mut dest[..w], &chunk[..w]);
         }
         for i in w..words {
-            dest[i] = block[i] ^ chunk[i - w];
+            dest[i] = B::of(block[i] ^ chunk[i - w]);
         }
     } else {
         for i in 0..words {
-            dest[i] = block[i] ^ chunk[i];
+            dest[i] = B::of(block[i] ^ chunk[i]);
         }
     }
-    dest[words..].copy_from_slice(&block[words..]);
+    B::copy_in(&mut dest[words..], &block[words..]);
 }
 
 /// `blosc2_filter_function` compressing.
@@ -1891,4 +1948,48 @@ fn write_frame(
     let len = f.len() as u64;
     f[16..24].copy_from_slice(&len.to_be_bytes());
     f
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Header bytes 16-31 are written whole, as c-blosc2's
+    /// `blosc2_intialize_header_from_context` sets them, whatever the
+    /// buffer under them held: each chunk is compressed right after an
+    /// allocation of its size was filled and freed.
+    #[test]
+    fn chunk_header_tail_is_written() {
+        let ramp: Vec<u8> = (0..4096u32).map(|i| (i * 7 % 251) as u8).collect();
+        let noise: Vec<u8> = (0..4096u32)
+            .map(|i| (i.wrapping_mul(2_654_435_761) >> 13) as u8)
+            .collect();
+        let zeros = vec![0u8; 4096];
+        for data in [&ramp[..], &noise, &zeros, &ramp[..20]] {
+            let special = if data == &zeros[..] {
+                SPECIAL_ZERO << 4
+            } else {
+                0
+            };
+            for filter in [NOFILTER, SHUFFLE, BITSHUFFLE, DELTA] {
+                for compcode in [BLOSC_BLOSCLZ, BLOSC_LZ4, BLOSC_LZ4HC] {
+                    let cp = Cparams {
+                        compcode,
+                        clevel: 5,
+                        typesize: 4,
+                        filter,
+                        blocksize: 0,
+                    };
+                    std::hint::black_box(vec![0xA5u8; data.len() + EXT_HEADER]);
+                    let chunk = compress_chunk(&cp, data).unwrap().chunk;
+                    let case = format!("{} bytes, filter {filter}, codec {compcode}", data.len());
+                    assert_eq!(chunk[16..21], [0; 5], "{case}");
+                    assert_eq!(chunk[21], filter, "{case}");
+                    assert_eq!(chunk[22], compcode as u8, "{case}");
+                    assert_eq!(chunk[23..31], [0; 8], "{case}");
+                    assert_eq!(chunk[31], special, "{case}");
+                }
+            }
+        }
+    }
 }

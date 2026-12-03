@@ -4,6 +4,8 @@
 //! enough to be worth decoding. Its streams are the format
 //! `blosclz_decompress` reads for every c-blosc release.
 
+use crate::format::defined::Byte;
+
 const MAX_COPY: usize = 32;
 const MAX_DISTANCE: usize = 8191;
 const MAX_FARDISTANCE: usize = 65535 + MAX_DISTANCE - 1;
@@ -142,11 +144,11 @@ fn cratio(b: &[u8], htab: &mut [u32], hashlog: u32, shift: usize) -> f64 {
 /// `blosclz_compress(clevel, input, length, output, maxout = output.len())`:
 /// the stream's length, or 0 when it would not fit or the probe of the
 /// input's tail promises too little. `htab` is the hash table's room.
-pub(super) fn compress(
+pub(super) fn compress<B: Byte>(
     version: Version,
     clevel: u32,
     input: &[u8],
-    output: &mut [u8],
+    output: &mut [B],
     htab: &mut Vec<u32>,
 ) -> usize {
     const HASHLOG: [u32; 10] = [0, 12, 13, 14, 14, 14, 14, 14, 14, 14];
@@ -185,8 +187,8 @@ pub(super) fn compress(
     let ip_bound = length - 1;
     let op_limit = maxout;
     let mut op = 0usize;
-    output[0] = (MAX_COPY - 1) as u8;
-    output[1..5].copy_from_slice(&input[..4]);
+    output[0] = B::of((MAX_COPY - 1) as u8);
+    B::copy_in(&mut output[1..5], &input[..4]);
     op += 5;
     let mut ip = 4usize;
     let mut copy = 4usize;
@@ -212,19 +214,19 @@ pub(super) fn compress(
             if op + 2 > op_limit {
                 return 0;
             }
-            output[op] = input[anchor];
+            output[op] = B::of(input[anchor]);
             op += 1;
             ip = anchor + 1;
             copy += 1;
             if copy == MAX_COPY {
                 copy = 0;
-                output[op] = (MAX_COPY - 1) as u8;
+                output[op] = B::of((MAX_COPY - 1) as u8);
                 op += 1;
             }
             continue;
         }
         if copy > 0 {
-            output[op - copy - 1] = (copy - 1) as u8;
+            output[op - copy - 1] = B::of((copy - 1) as u8);
         } else {
             op -= 1;
         }
@@ -242,37 +244,37 @@ pub(super) fn compress(
             if op + need > op_limit {
                 return 0;
             }
-            output[op] = ((len << 5) as u8).wrapping_add(code);
+            output[op] = B::of(((len << 5) as u8).wrapping_add(code));
             op += 1;
         } else {
             // MATCH_LONG, MATCH_LONG_FAR
             if op + 1 > op_limit {
                 return 0;
             }
-            output[op] = (7 << 5) + code;
+            output[op] = B::of((7 << 5) + code);
             op += 1;
             len -= 7;
             while len >= 255 {
                 if op + 1 > op_limit {
                     return 0;
                 }
-                output[op] = 255;
+                output[op] = B::of(255);
                 op += 1;
                 len -= 255;
             }
             if op + if far { 4 } else { 2 } > op_limit {
                 return 0;
             }
-            output[op] = len as u8;
+            output[op] = B::of(len as u8);
             op += 1;
         }
         if far {
-            output[op] = 255;
-            output[op + 1] = (distance >> 8) as u8;
-            output[op + 2] = distance as u8;
+            output[op] = B::of(255);
+            output[op + 1] = B::of((distance >> 8) as u8);
+            output[op + 2] = B::of(distance as u8);
             op += 3;
         } else {
-            output[op] = distance as u8;
+            output[op] = B::of(distance as u8);
             op += 1;
         }
         // the hash at the match boundary; at clevel 9 the next position's
@@ -287,28 +289,30 @@ pub(super) fn compress(
         if op + 1 > op_limit {
             return 0;
         }
-        output[op] = (MAX_COPY - 1) as u8;
+        output[op] = B::of((MAX_COPY - 1) as u8);
         op += 1;
     }
     while ip <= ip_bound {
         if op + 2 > op_limit {
             return 0;
         }
-        output[op] = input[ip];
+        output[op] = B::of(input[ip]);
         op += 1;
         ip += 1;
         copy += 1;
         if copy == MAX_COPY {
             copy = 0;
-            output[op] = (MAX_COPY - 1) as u8;
+            output[op] = B::of((MAX_COPY - 1) as u8);
             op += 1;
         }
     }
     if copy > 0 {
-        output[op - copy - 1] = (copy - 1) as u8;
+        output[op - copy - 1] = B::of((copy - 1) as u8);
     } else {
         op -= 1;
     }
-    output[0] |= 1 << 5;
+    // SAFETY: byte 0 is the first stored to.
+    let head = unsafe { B::written(&output[..1]) }[0];
+    output[0] = B::of(head | 1 << 5);
     op
 }
