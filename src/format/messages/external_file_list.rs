@@ -157,6 +157,21 @@ impl ExternalFileListMessage {
 
         Ok((Self { heap_addr, slots }, pos))
     }
+
+    /// The bytes the slots reserve in all, as `H5O_efl_total_size` sums them
+    /// (H5Oefl.c:400-425): [`UNLIMITED`] when the last slot is, else the sum,
+    /// refused when it overflows.
+    pub(crate) fn total_size(&self) -> FormatResult<u64> {
+        if self.slots.last().is_some_and(|s| s.size == UNLIMITED) {
+            return Ok(UNLIMITED);
+        }
+        self.slots
+            .iter()
+            .try_fold(0u64, |total, s| total.checked_add(s.size))
+            .ok_or_else(|| {
+                FormatError::InvalidData("total external storage size overflowed".into())
+            })
+    }
 }
 
 // ======================================================================= tests
@@ -278,6 +293,31 @@ mod tests {
         assert_eq!(consumed, buf.len());
         assert_eq!(msg.heap_addr, 0x800);
         assert_eq!(msg.slots[0].size, 64);
+    }
+
+    #[test]
+    fn total_size_is_unlimited_only_through_the_last_slot() {
+        let list = |sizes: &[u64]| ExternalFileListMessage {
+            heap_addr: 0,
+            slots: sizes
+                .iter()
+                .map(|&size| ExternalFileSlot {
+                    name_offset: 8,
+                    offset: 0,
+                    size,
+                })
+                .collect(),
+        };
+        assert_eq!(list(&[]).total_size().unwrap(), 0);
+        assert_eq!(list(&[200, 200]).total_size().unwrap(), 400);
+        assert_eq!(list(&[200, UNLIMITED]).total_size().unwrap(), UNLIMITED);
+        assert_eq!(list(&[UNLIMITED, 0]).total_size().unwrap(), UNLIMITED);
+        for sizes in [&[UNLIMITED, 1][..], &[1 << 63, 1 << 63][..]] {
+            assert!(matches!(
+                list(sizes).total_size(),
+                Err(FormatError::InvalidData(ref s)) if s == "total external storage size overflowed"
+            ));
+        }
     }
 
     /// The all-ones size sentinel (`H5O_EFL_UNLIMITED`) decodes as a plain

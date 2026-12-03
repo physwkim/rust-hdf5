@@ -11,6 +11,7 @@ pub mod chunk_index;
 pub mod creation_order;
 pub mod dense_attr;
 pub mod dense_link;
+pub(crate) mod float_conv;
 pub mod fractal_heap;
 pub mod fractal_heap_write;
 pub mod free_space;
@@ -23,6 +24,7 @@ pub mod reference;
 pub mod selection;
 pub(crate) mod shuffle;
 pub mod sohm;
+pub(crate) mod sohm_update;
 pub mod sohm_write;
 pub mod storage_kind;
 pub mod superblock;
@@ -227,7 +229,23 @@ pub trait BlockReader {
     /// only permitted at end of file; every caller re-checks the length it
     /// actually needs, so a short read surfaces as `BufferTooShort` rather
     /// than a misparse.
-    fn read_block(&mut self, offset: u64, len: usize) -> FormatResult<Vec<u8>>;
+    fn read_block(&mut self, offset: u64, len: u64) -> FormatResult<Vec<u8>>;
+
+    /// Load the metadata object at `offset` whose size is known only once
+    /// some of it is read: up to `initial` bytes, then as many as
+    /// `final_len` says, from those, that it spans.
+    fn load_block(
+        &mut self,
+        offset: u64,
+        initial: usize,
+        final_len: &dyn Fn(&[u8]) -> usize,
+    ) -> FormatResult<Vec<u8>> {
+        let image = self.read_block(offset, initial as u64)?;
+        match final_len(&image) {
+            n if n > image.len() => self.read_block(offset, n as u64),
+            _ => Ok(image),
+        }
+    }
 }
 
 /// Encode/decode error
@@ -268,4 +286,34 @@ impl std::fmt::Display for FormatError {
 
 impl std::error::Error for FormatError {}
 
+impl FormatError {
+    /// The text for a layer refusing its own caller's value: an
+    /// [`InvalidData`](Self::InvalidData) reason without the label that
+    /// blames the file.
+    pub(crate) fn reason(&self) -> String {
+        match self {
+            Self::InvalidData(s) => s.clone(),
+            other => other.to_string(),
+        }
+    }
+}
+
 pub type FormatResult<T> = Result<T, FormatError>;
+
+/// The blocks one full walk of an on-disk tree has entered. A block reached
+/// twice is a corrupt file: walked again, it lists its records twice and hands
+/// a rewrite one block for two nodes.
+#[derive(Default)]
+pub(crate) struct WalkedBlocks(std::collections::HashSet<u64>);
+
+impl WalkedBlocks {
+    pub(crate) fn enter(&mut self, addr: u64, what: &str) -> FormatResult<()> {
+        if self.0.insert(addr) {
+            Ok(())
+        } else {
+            Err(FormatError::InvalidData(format!(
+                "{what} at {addr:#x} is reached twice in one walk"
+            )))
+        }
+    }
+}

@@ -58,7 +58,7 @@ pub struct SohmIndexSpec {
 
 /// A message body as an index identifies it: the type it belongs to and the
 /// bytes, which together seed the record's hash.
-pub type SharedKey = (u8, Vec<u8>);
+pub type SharedKey = (u16, Vec<u8>);
 
 /// One place a message body holds another shared message's heap ID.
 ///
@@ -88,7 +88,7 @@ pub struct NestedShare {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SharedMessage {
     /// The message type the body belongs to; it seeds the record's hash.
-    pub msg_type: u8,
+    pub msg_type: u16,
     /// The encoded message body, exactly as an unshared header would hold it,
     /// except that any heap ID [`nested`](Self::nested) names is still zero.
     pub body: Vec<u8>,
@@ -140,7 +140,7 @@ pub struct BuiltSharedMessages {
     pub blocks: Vec<HeapBlock>,
     /// The heap ID of every message, keyed by `(msg_type, body)` — the pair
     /// that identifies a record, since the hash is seeded with the type.
-    pub heap_ids: HashMap<(u8, Vec<u8>), [u8; SOHM_HEAP_ID_LEN]>,
+    pub heap_ids: HashMap<(u16, Vec<u8>), [u8; SOHM_HEAP_ID_LEN]>,
 }
 
 /// Lay out every index of a file's shared-message table.
@@ -425,7 +425,7 @@ mod tests {
     }
 
     impl BlockReader for MemFile {
-        fn read_block(&mut self, offset: u64, len: usize) -> FormatResult<Vec<u8>> {
+        fn read_block(&mut self, offset: u64, len: u64) -> FormatResult<Vec<u8>> {
             let start = offset as usize;
             if start > self.bytes.len() {
                 return Err(FormatError::BufferTooShort {
@@ -433,7 +433,7 @@ mod tests {
                     available: self.bytes.len(),
                 });
             }
-            let end = (start + len).min(self.bytes.len());
+            let end = (start + len as usize).min(self.bytes.len());
             Ok(self.bytes[start..end].to_vec())
         }
     }
@@ -451,7 +451,7 @@ mod tests {
         }
     }
 
-    fn message(msg_type: u8, seed: u8, len: usize, ref_count: u32) -> SharedMessage {
+    fn message(msg_type: u16, seed: u8, len: usize, ref_count: u32) -> SharedMessage {
         SharedMessage {
             msg_type,
             body: (0..len).map(|i| seed.wrapping_add(i as u8)).collect(),
@@ -482,7 +482,10 @@ mod tests {
         let size = record_size(&ctx());
         let raw = if header.index_type == SOHM_INDEX_LIST {
             let buf = file
-                .read_block(header.index_addr, 4 + size * header.num_messages as usize)
+                .read_block(
+                    header.index_addr,
+                    4 + size as u64 * header.num_messages as u64,
+                )
                 .unwrap();
             assert_eq!(&buf[..4], b"SMLI");
             buf[4..].to_vec()
@@ -504,7 +507,7 @@ mod tests {
                     }
                 } else {
                     SohmRecordLocation::InObjectHeader {
-                        msg_type: r[6],
+                        msg_type: u16::from(r[6]),
                         index: u16::from_le_bytes(r[7..9].try_into().unwrap()),
                         oh_addr: u64::from_le_bytes(r[9..17].try_into().unwrap()),
                     }
@@ -547,7 +550,10 @@ mod tests {
 
         let table = SohmMasterTable::decode(
             &file
-                .read_block(built.table_addr, SohmMasterTable::encoded_size(&ctx(), 1))
+                .read_block(
+                    built.table_addr,
+                    SohmMasterTable::encoded_size(&ctx(), 1) as u64,
+                )
                 .unwrap(),
             &ctx(),
             1,
@@ -596,7 +602,10 @@ mod tests {
         }]);
         let table = SohmMasterTable::decode(
             &file
-                .read_block(built.table_addr, SohmMasterTable::encoded_size(&ctx(), 1))
+                .read_block(
+                    built.table_addr,
+                    SohmMasterTable::encoded_size(&ctx(), 1) as u64,
+                )
                 .unwrap(),
             &ctx(),
             1,
@@ -641,7 +650,10 @@ mod tests {
         }]);
         let table = SohmMasterTable::decode(
             &file
-                .read_block(built.table_addr, SohmMasterTable::encoded_size(&ctx(), 1))
+                .read_block(
+                    built.table_addr,
+                    SohmMasterTable::encoded_size(&ctx(), 1) as u64,
+                )
                 .unwrap(),
             &ctx(),
             1,
@@ -686,7 +698,10 @@ mod tests {
         ]);
         let table = SohmMasterTable::decode(
             &file
-                .read_block(built.table_addr, SohmMasterTable::encoded_size(&ctx(), 2))
+                .read_block(
+                    built.table_addr,
+                    SohmMasterTable::encoded_size(&ctx(), 2) as u64,
+                )
                 .unwrap(),
             &ctx(),
             2,
@@ -714,7 +729,10 @@ mod tests {
         }]);
         let table = SohmMasterTable::decode(
             &file
-                .read_block(built.table_addr, SohmMasterTable::encoded_size(&ctx(), 1))
+                .read_block(
+                    built.table_addr,
+                    SohmMasterTable::encoded_size(&ctx(), 1) as u64,
+                )
                 .unwrap(),
             &ctx(),
             1,

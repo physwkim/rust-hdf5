@@ -17,11 +17,13 @@
 //! ```
 
 use std::path::Path;
+use std::sync::Arc;
 
 use crate::format::messages::superblock_ext::FileSpaceStrategy;
+use crate::io::file_handle::FileId;
 use crate::io::locking::FileLocking;
-use crate::io::reader::SuperblockExtension;
-use crate::io::writer::{FileSpaceConfig, SharedMessageConfig};
+use crate::io::reader::{ExternalEdge, SuperblockExtension};
+use crate::io::writer::{Entered, FileSpaceConfig, SharedMessageConfig};
 use crate::io::{Hdf5Reader, Hdf5Writer};
 
 use crate::dataset::{DatasetAccess, DatasetBuilder, H5Dataset};
@@ -34,117 +36,400 @@ use crate::group::H5Group;
 use crate::types::H5Type;
 
 // ---------------------------------------------------------------------------
-// Thread-safety: choose between Rc<RefCell<>> and Arc<Mutex<>> based on
+// Thread-safety: choose between Rc<RefCell<>> and Arc<RwLock<>> based on
 // the `threadsafe` feature flag.
 // ---------------------------------------------------------------------------
 
 #[cfg(not(feature = "threadsafe"))]
-pub(crate) type SharedInner = std::rc::Rc<std::cell::RefCell<H5FileInner>>;
+mod sync {
+    pub(crate) use std::rc::{Rc as Ptr, Weak};
+    pub(crate) type StateLock<T> = std::cell::RefCell<T>;
+    pub(crate) type SessionLock<T> = std::cell::RefCell<T>;
+    pub(crate) type StateRef<'a, T> = std::cell::Ref<'a, T>;
+    pub(crate) type StateMut<'a, T> = std::cell::RefMut<'a, T>;
+
+    pub(crate) fn lock_session<T>(lock: &SessionLock<T>) -> std::cell::RefMut<'_, T> {
+        lock.borrow_mut()
+    }
+
+    pub(crate) fn read<T>(lock: &StateLock<T>) -> StateRef<'_, T> {
+        lock.borrow()
+    }
+
+    pub(crate) fn write<T>(lock: &StateLock<T>) -> StateMut<'_, T> {
+        lock.borrow_mut()
+    }
+}
 
 #[cfg(feature = "threadsafe")]
-pub(crate) type SharedInner = std::sync::Arc<std::sync::RwLock<H5FileInner>>;
+mod sync {
+    pub(crate) use std::sync::{Arc as Ptr, Weak};
+    pub(crate) type StateLock<T> = std::sync::RwLock<T>;
+    pub(crate) type SessionLock<T> = std::sync::Mutex<T>;
+    pub(crate) type StateRef<'a, T> = std::sync::RwLockReadGuard<'a, T>;
+    pub(crate) type StateMut<'a, T> = std::sync::RwLockWriteGuard<'a, T>;
 
-/// Helper to borrow/lock the inner state immutably.
-#[cfg(not(feature = "threadsafe"))]
-pub(crate) fn borrow_inner(inner: &SharedInner) -> std::cell::Ref<'_, H5FileInner> {
-    inner.borrow()
+    // Each lock below is taken through its poison. The session list is only
+    // pushed to and pruned, which a panic cannot leave half done; a file's
+    // state is replaced whole or changed inside its writer, whose failure
+    // record answers for a panic there.
+    pub(crate) fn lock_session<T>(lock: &SessionLock<T>) -> std::sync::MutexGuard<'_, T> {
+        lock.lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn read<T>(lock: &StateLock<T>) -> StateRef<'_, T> {
+        lock.read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn write<T>(lock: &StateLock<T>) -> StateMut<'_, T> {
+        lock.write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
 }
 
-/// Helper to borrow/lock the inner state mutably.
-#[cfg(not(feature = "threadsafe"))]
-pub(crate) fn borrow_inner_mut(inner: &SharedInner) -> std::cell::RefMut<'_, H5FileInner> {
-    inner.borrow_mut()
+pub(crate) type SharedInner = sync::Ptr<FileCell>;
+
+/// The files one open reached: the file it opened and every file an
+/// external link from it was followed into, each named once by its identity,
+/// as `H5F__sfile_search` finds a file already open. All are opened in the
+/// mode the first one was.
+type Session = sync::Ptr<sync::SessionLock<Vec<(FileId, sync::Weak<FileCell>)>>>;
+
+pub(crate) struct FileCell {
+    state: sync::StateLock<H5FileInner>,
+    session: Session,
+    /// Fixed when the file is created or opened, so these are answered
+    /// without the state, which refuses every operation once its writer has
+    /// failed.
+    userblock: u64,
+    writable: bool,
 }
 
-/// [`borrow_inner_mut`] where failing to get the lock must not panic.
-///
-/// Only [`H5Dataset`]'s drop uses this: a `Drop` that panics while another
-/// panic unwinds aborts the process, and the one thing it does with the lock
-/// — releasing cross-file handles a closed virtual dataset was holding — is
-/// re-run by the next handle drop or extent resolution.
-#[cfg(not(feature = "threadsafe"))]
-pub(crate) fn try_borrow_inner_mut(
-    inner: &SharedInner,
-) -> Option<std::cell::RefMut<'_, H5FileInner>> {
-    inner.try_borrow_mut().ok()
+/// A file's state held for one operation. Only [`borrow_inner`] and
+/// [`borrow_inner_mut`] make one, and for a writer only once the operation
+/// has entered it, so a writer a panic failed is refused before anything
+/// reaches it, and a panic while this is held fails the writer.
+pub(crate) struct Held<G> {
+    // Declared first so that it drops first: the writer is marked failed
+    // before the lock is released to the next operation.
+    _op: Option<Entered>,
+    state: G,
 }
 
-/// [`borrow_inner`] that gives up instead of waiting or panicking; for
-/// [`H5Dataset`]'s drop, like [`try_borrow_inner_mut`].
-#[cfg(not(feature = "threadsafe"))]
-pub(crate) fn try_borrow_inner(inner: &SharedInner) -> Option<std::cell::Ref<'_, H5FileInner>> {
-    inner.try_borrow().ok()
+impl<G: std::ops::Deref<Target = H5FileInner>> std::ops::Deref for Held<G> {
+    type Target = H5FileInner;
+    fn deref(&self) -> &H5FileInner {
+        &self.state
+    }
 }
 
-/// Helper to clone a SharedInner.
-#[cfg(not(feature = "threadsafe"))]
-pub(crate) fn clone_inner(inner: &SharedInner) -> SharedInner {
-    std::rc::Rc::clone(inner)
+impl<G: std::ops::DerefMut<Target = H5FileInner>> std::ops::DerefMut for Held<G> {
+    fn deref_mut(&mut self) -> &mut H5FileInner {
+        &mut self.state
+    }
 }
 
-/// Helper to wrap an H5FileInner in SharedInner.
-#[cfg(not(feature = "threadsafe"))]
-pub(crate) fn new_shared(inner: H5FileInner) -> SharedInner {
-    std::rc::Rc::new(std::cell::RefCell::new(inner))
+#[track_caller]
+fn hold<G: std::ops::Deref<Target = H5FileInner>>(state: G) -> Result<Held<G>> {
+    let op = match &*state {
+        H5FileInner::Writer(writer) => Some(writer.enter()?),
+        H5FileInner::Reader(_) | H5FileInner::Closed => None,
+    };
+    Ok(Held { _op: op, state })
 }
 
-/// Whether two handles share one file — the same inner state, not merely
-/// equal state.
-#[cfg(not(feature = "threadsafe"))]
-pub(crate) fn same_inner(a: &SharedInner, b: &SharedInner) -> bool {
-    std::rc::Rc::ptr_eq(a, b)
+/// Hold the state shared. Under `threadsafe` the fine-grained writer
+/// (atomic allocator, positioned handle, per-dataset `Slot` mutexes) is safe
+/// to drive through `&H5FileInner`, so the non-extending chunk-write path
+/// takes this and lets writes to different datasets proceed concurrently.
+#[track_caller]
+pub(crate) fn borrow_inner(inner: &SharedInner) -> Result<Held<sync::StateRef<'_, H5FileInner>>> {
+    hold(sync::read(&inner.state))
 }
 
-/// Acquire a shared (read) lock on the inner state. The fine-grained writer
-/// (atomic allocator, positioned handle, per-dataset `Slot` mutexes) is safe to
-/// drive through `&H5FileInner`, so the non-extending chunk-write path takes
-/// this read guard and lets writes to different datasets proceed concurrently.
-#[cfg(feature = "threadsafe")]
-pub(crate) fn borrow_inner(inner: &SharedInner) -> std::sync::RwLockReadGuard<'_, H5FileInner> {
-    inner.read().unwrap()
-}
-
-/// Acquire an exclusive (write) lock on the inner state. Required by paths that
-/// mutate shared writer state directly — create, extend/`set_extent`, append,
-/// metadata, finalize/close.
-#[cfg(feature = "threadsafe")]
+/// Hold the state exclusively. Required by paths that mutate shared writer
+/// state directly — create, extend/`set_extent`, append, metadata,
+/// finalize/close.
+#[track_caller]
 pub(crate) fn borrow_inner_mut(
     inner: &SharedInner,
-) -> std::sync::RwLockWriteGuard<'_, H5FileInner> {
-    inner.write().unwrap()
+) -> Result<Held<sync::StateMut<'_, H5FileInner>>> {
+    hold(sync::write(&inner.state))
 }
 
-/// [`borrow_inner_mut`] where failing to get the lock must not panic; see the
-/// single-threaded twin for why.
-#[cfg(feature = "threadsafe")]
-pub(crate) fn try_borrow_inner_mut(
-    inner: &SharedInner,
-) -> Option<std::sync::RwLockWriteGuard<'_, H5FileInner>> {
-    inner.write().ok()
-}
-
-#[cfg(feature = "threadsafe")]
-pub(crate) fn try_borrow_inner(
-    inner: &SharedInner,
-) -> Option<std::sync::RwLockReadGuard<'_, H5FileInner>> {
-    inner.try_read().ok()
+pub(crate) fn clone_inner(inner: &SharedInner) -> SharedInner {
+    sync::Ptr::clone(inner)
 }
 
 /// Whether two handles share one file — the same inner state, not merely
 /// equal state.
-#[cfg(feature = "threadsafe")]
 pub(crate) fn same_inner(a: &SharedInner, b: &SharedInner) -> bool {
-    std::sync::Arc::ptr_eq(a, b)
+    sync::Ptr::ptr_eq(a, b)
 }
 
-#[cfg(feature = "threadsafe")]
-pub(crate) fn clone_inner(inner: &SharedInner) -> SharedInner {
-    std::sync::Arc::clone(inner)
-}
-
-#[cfg(feature = "threadsafe")]
+/// Wrap an opened file as the first file of a new session.
 pub(crate) fn new_shared(inner: H5FileInner) -> SharedInner {
-    std::sync::Arc::new(std::sync::RwLock::new(inner))
+    let session = Session::default();
+    let mut files = sync::lock_session(&session);
+    in_session(inner, &mut files, &session)
+}
+
+fn in_session(
+    inner: H5FileInner,
+    files: &mut Vec<(FileId, sync::Weak<FileCell>)>,
+    session: &Session,
+) -> SharedInner {
+    let (id, userblock) = match &inner {
+        H5FileInner::Writer(writer) => (writer.file_id().ok(), writer.userblock_size()),
+        H5FileInner::Reader(reader) => (reader.file_id().ok(), reader.userblock_size()),
+        H5FileInner::Closed => (None, 0),
+    };
+    let writable = matches!(inner, H5FileInner::Writer(_));
+    let cell = sync::Ptr::new(FileCell {
+        state: sync::StateLock::new(inner),
+        session: sync::Ptr::clone(session),
+        userblock,
+        writable,
+    });
+    if let Some(id) = id {
+        files.push((id, sync::Ptr::downgrade(&cell)));
+    }
+    cell
+}
+
+/// Where a path lands once every external link on it is followed: the file,
+/// the path inside it, and the last link crossed to get there.
+pub(crate) struct Landing {
+    pub cell: SharedInner,
+    pub path: String,
+    pub edge: Option<ExternalEdge>,
+}
+
+impl Landing {
+    /// `err` from looking `path` up where it landed: an absence there is the
+    /// link that led there dangling, not the caller's path missing.
+    pub(crate) fn absent(&self, err: Hdf5Error) -> Hdf5Error {
+        match (&self.edge, err) {
+            (Some(edge), Hdf5Error::NotFound(_)) => edge.dangling().into(),
+            (_, err) => err,
+        }
+    }
+
+    /// The name libhdf5 gives what `rel` leads to from the handle named
+    /// `parent`: each component appended to that name (`H5G_name_set`,
+    /// H5Gname.c:384 at eeba6ab8), except that crossing an external link
+    /// starts it over at the path in the file it leads to (H5Gtraverse.c:245).
+    pub(crate) fn name_from(&self, parent: &str, rel: &str) -> String {
+        match self.edge {
+            Some(_) => child_name("/", &self.path),
+            None => child_name(parent, rel),
+        }
+    }
+}
+
+fn child_name(parent: &str, rel: &str) -> String {
+    let mut name = if rel.starts_with('/') { "/" } else { parent }.to_string();
+    for component in crate::path::components(rel) {
+        if !name.ends_with('/') {
+            name.push('/');
+        }
+        name.push_str(component);
+    }
+    name
+}
+
+/// How the file an external link names is opened when the session holds
+/// none: a writer opens it read-write under its own access properties, a
+/// reader takes it from its external file cache, which is `None` when the
+/// link names the reader's own file.
+enum Opener {
+    Writer(OpenWriter),
+    Reader(Arc<Hdf5Reader>),
+}
+
+type OpenWriter = Box<dyn FnOnce(&Path) -> crate::io::IoResult<Hdf5Writer>>;
+
+/// [`Landing`] of `path` from `at`, or `None` when it stays in `at`. A file
+/// the session already holds is reused, unflushed changes included; any other
+/// opens in the session's mode and stays open while a handle into it lives.
+fn crossing(at: &SharedInner, path: &str) -> Result<Option<Landing>> {
+    let mut landed: Option<Landing> = None;
+    for hops in (0..=crate::io::reader::MAX_EXTERNAL_HOPS).rev() {
+        let (cell, path) = landed
+            .as_ref()
+            .map_or((at, path), |l| (&l.cell, l.path.as_str()));
+        let (resolved, open, edge) = {
+            let inner = borrow_inner(cell)?;
+            match &*inner {
+                H5FileInner::Writer(writer) => {
+                    let (link, file, rest) = match writer.traverse(path) {
+                        crate::io::writer::Reach::Away { link, file, path } => (link, file, path),
+                        crate::io::writer::Reach::Here(_) => break,
+                        crate::io::writer::Reach::Refused(e) => return Err(e.into()),
+                    };
+                    crate::io::reader::check_external_hops(path, hops)?;
+                    let (resolved, open) = writer.external_target(&link, &file)?;
+                    let edge = ExternalEdge {
+                        link,
+                        file,
+                        path: rest,
+                    };
+                    (resolved, Opener::Writer(Box::new(open)), edge)
+                }
+                H5FileInner::Reader(reader) => {
+                    let Some(edge) = reader.external_edge(path)? else {
+                        break;
+                    };
+                    crate::io::reader::check_external_hops(path, hops)?;
+                    let resolved = reader.external_target_path(&edge.link, &edge.file)?;
+                    (resolved, Opener::Reader(Arc::clone(reader)), edge)
+                }
+                H5FileInner::Closed => break,
+            }
+        };
+        let next = open_in_session(cell, &resolved, open)?;
+        landed = Some(Landing {
+            cell: next,
+            path: crate::path::canonical(&edge.path),
+            edge: Some(edge),
+        });
+    }
+    Ok(landed)
+}
+
+/// The session's open of the file at `resolved`, opening it with `open` when
+/// the session holds none.
+fn open_in_session(from: &SharedInner, resolved: &Path, open: Opener) -> Result<SharedInner> {
+    let session = &from.session;
+    let mut files = sync::lock_session(session);
+    files.retain(|(_, cell)| cell.strong_count() > 0);
+    if let Ok(id) = FileId::of_path(resolved) {
+        let open = files
+            .iter()
+            .filter(|(held, _)| *held == id)
+            .filter_map(|(_, cell)| cell.upgrade())
+            .find(|cell| !matches!(borrow_inner(cell).as_deref(), Ok(H5FileInner::Closed)));
+        if let Some(cell) = open {
+            return Ok(cell);
+        }
+    }
+    let inner = match open {
+        Opener::Writer(open) => H5FileInner::Writer(Box::new(open(resolved)?)),
+        Opener::Reader(reader) => match reader.cross_file_shared(resolved)? {
+            Some(target) => H5FileInner::Reader(target),
+            None => return Ok(clone_inner(from)),
+        },
+    };
+    Ok(in_session(inner, &mut files, session))
+}
+
+/// `path` from `at`, moved into the file an external link on it leads to.
+pub(crate) fn route(at: &SharedInner, path: &str) -> Result<(SharedInner, String)> {
+    let landing = land(at, path)?;
+    Ok((landing.cell, landing.path))
+}
+
+/// [`route`], keeping the link the path crossed last.
+pub(crate) fn land(at: &SharedInner, path: &str) -> Result<Landing> {
+    crate::path::require_name(path)?;
+    let path = crate::path::canonical(path);
+    Ok(crossing(at, &path)?.unwrap_or_else(|| Landing {
+        cell: clone_inner(at),
+        path,
+        edge: None,
+    }))
+}
+
+/// [`route`] for a path whose last component is the link an operation makes
+/// or removes, which no traversal follows: only the group holding it moves.
+pub(crate) fn route_parent(at: &SharedInner, path: &str) -> Result<(SharedInner, String)> {
+    let landing = land_parent(at, path)?;
+    Ok((landing.cell, landing.path))
+}
+
+/// [`route_parent`], keeping the link the path crossed last.
+///
+/// A path that names no link ([`crate::path::link`]) stays here as written,
+/// for the operation to refuse.
+pub(crate) fn land_parent(at: &SharedInner, path: &str) -> Result<Landing> {
+    crate::path::require_name(path)?;
+    let here = |path: String| Landing {
+        cell: clone_inner(at),
+        path,
+        edge: None,
+    };
+    let Some((dir, leaf)) = crate::path::link(path) else {
+        return Ok(here(path.to_string()));
+    };
+    let landing = crossing(at, &dir)?.unwrap_or_else(|| here(dir));
+    let path = match landing.path.as_str() {
+        "" => leaf.to_string(),
+        dir => format!("{dir}/{leaf}"),
+    };
+    Ok(Landing { path, ..landing })
+}
+
+/// `H5Ldelete` of `name` from the group at `base` in `at`, which every link
+/// delete goes through. An empty name is refused before any lookup, as
+/// `H5VL_setup_name_args` refuses it (H5VLint.c:2753 at eeba6ab8).
+pub(crate) fn delete_link(at: &SharedInner, base: &str, name: &str) -> Result<()> {
+    let (cell, path) = route_parent(at, &crate::path::join(base, name)?)?;
+    let inner = borrow_inner(&cell)?;
+    match &*inner {
+        H5FileInner::Writer(writer) => {
+            writer.delete_link(&path)?;
+            Ok(())
+        }
+        _ => Err(Hdf5Error::InvalidState("cannot delete in read mode".into())),
+    }
+}
+
+fn writer_dataset(
+    cell: &SharedInner,
+    writer: &Hdf5Writer,
+    name: &str,
+    access: &DatasetAccess,
+    opened_by: String,
+) -> Result<H5Dataset> {
+    let index = writer.open_dataset_index(name)?;
+    let parts = writer.dataset_handle_parts(index, access)?;
+    Ok(H5Dataset::new_writer(
+        clone_inner(cell),
+        index,
+        parts,
+        opened_by,
+    ))
+}
+
+/// A dataset the reopen kept by its bytes opens as a read-only open opens it,
+/// to be read and never written; a path through a kept group to an object
+/// the session models opens that object.
+fn kept_dataset(
+    cell: &SharedInner,
+    writer: &Hdf5Writer,
+    name: &str,
+    access: &DatasetAccess,
+    opened_by: String,
+) -> Result<H5Dataset> {
+    let path = writer.read_kept(name, |reader, name| {
+        Ok::<_, Hdf5Error>(reader.canonical_path(name))
+    })?;
+    if !writer.is_kept(&path) {
+        return writer_dataset(cell, writer, &path, access, opened_by);
+    }
+    writer.open_kept(name)?;
+    writer.read_kept(name, |reader, name| {
+        let (open, info) = reader.open_dataset_with(name, access)?;
+        Ok(H5Dataset::new_reader(
+            clone_inner(cell),
+            name.to_string(),
+            info,
+            open,
+            opened_by.clone(),
+        ))
+    })
 }
 
 /// The inner state of an HDF5 file, shared with datasets via reference counting.
@@ -156,9 +441,10 @@ pub(crate) enum H5FileInner {
     // Boxed: `Hdf5Writer` and `Hdf5Reader` are both far larger than the
     // zero-sized `Closed` sentinel, and inlining either here would size
     // every `H5FileInner` to that variant's footprint regardless of which
-    // mode a given file is actually in.
+    // mode a given file is actually in. A reader is shared because the file
+    // whose external link reached it holds it in its external file cache.
     Writer(Box<Hdf5Writer>),
-    Reader(Box<Hdf5Reader>),
+    Reader(Arc<Hdf5Reader>),
     /// Sentinel value used during `close()` to take ownership of the writer.
     Closed,
 }
@@ -185,7 +471,7 @@ impl H5File {
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self> {
         let reader = Hdf5Reader::open(path.as_ref())?;
         Ok(Self {
-            inner: new_shared(H5FileInner::Reader(Box::new(reader))),
+            inner: new_shared(H5FileInner::Reader(reader.into_shared())),
         })
     }
 
@@ -253,7 +539,7 @@ impl H5File {
     ///
     /// Errors in read mode.
     pub fn set_libver_latest(&self, latest: bool) -> Result<()> {
-        let mut inner = borrow_inner_mut(&self.inner);
+        let mut inner = borrow_inner_mut(&self.inner)?;
         match &mut *inner {
             H5FileInner::Writer(writer) => {
                 writer.set_libver_latest(latest)?;
@@ -287,7 +573,7 @@ impl H5File {
     ///
     /// Errors in read mode.
     pub fn set_libver_bound(&self, libver: LibverBound) -> Result<()> {
-        let mut inner = borrow_inner_mut(&self.inner);
+        let mut inner = borrow_inner_mut(&self.inner)?;
         match &mut *inner {
             H5FileInner::Writer(writer) => {
                 writer.set_libver_bound(libver)?;
@@ -312,7 +598,7 @@ impl H5File {
     ///
     /// Off by default. Errors in read mode.
     pub fn set_track_order(&self, track: bool) -> Result<()> {
-        let mut inner = borrow_inner_mut(&self.inner);
+        let mut inner = borrow_inner_mut(&self.inner)?;
         match &mut *inner {
             H5FileInner::Writer(writer) => {
                 writer.set_track_order(track);
@@ -335,7 +621,7 @@ impl H5File {
     ///
     /// Errors in read mode.
     pub fn set_track_times(&self, track: bool) -> Result<()> {
-        let mut inner = borrow_inner_mut(&self.inner);
+        let mut inner = borrow_inner_mut(&self.inner)?;
         match &mut *inner {
             H5FileInner::Writer(writer) => {
                 writer.set_track_times(track);
@@ -433,7 +719,7 @@ impl H5File {
     /// The value is stored as a variable-length UTF-8 string (read back as a
     /// Python `str` by h5py), not a fixed-length string.
     pub fn set_attr_string(&self, name: &str, value: &str) -> Result<()> {
-        let inner = borrow_inner(&self.inner);
+        let inner = borrow_inner(&self.inner)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
                 writer.set_vlen_string_attribute(
@@ -453,7 +739,7 @@ impl H5File {
         let es = T::element_size();
         let raw = unsafe { std::slice::from_raw_parts(value as *const T as *const u8, es) };
         let attr = AttributeMessage::scalar_numeric(name, T::hdf5_type(), raw.to_vec());
-        let inner = borrow_inner(&self.inner);
+        let inner = borrow_inner(&self.inner)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
                 writer.add_root_attribute(attr)?;
@@ -495,7 +781,7 @@ impl H5File {
         value: Vec<u8>,
     ) -> Result<()> {
         let attr = crate::attribute::typed_scalar_attr(name, datatype, value)?;
-        let inner = borrow_inner(&self.inner);
+        let inner = borrow_inner(&self.inner)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
                 writer.add_root_attribute(attr)?;
@@ -517,7 +803,7 @@ impl H5File {
         name: &str,
         values: &[T],
     ) -> Result<()> {
-        self.set_attr_array_numeric_nd(name, values, &[values.len()])
+        self.set_attr_array_numeric_nd(name, values, &[values.len() as u64])
     }
 
     /// Add a numeric (or bool) **N-dimensional array** attribute to the file
@@ -532,10 +818,10 @@ impl H5File {
         &self,
         name: &str,
         values: &[T],
-        shape: &[usize],
+        shape: &[u64],
     ) -> Result<()> {
         use crate::format::messages::attribute::AttributeMessage;
-        let n: usize = shape.iter().product();
+        let n = crate::dataset::element_count(shape, "shape")?;
         if values.len() != n {
             return Err(Hdf5Error::InvalidState(format!(
                 "attribute '{name}' shape {shape:?} needs {n} elements, got {}",
@@ -546,9 +832,9 @@ impl H5File {
         // Safety: `T: H5Type` is a `Copy` POD numeric whose byte width is `es`.
         let raw =
             unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, values.len() * es) };
-        let dims: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
+        let dims: Vec<u64> = shape.to_vec();
         let attr = AttributeMessage::array_numeric(name, T::hdf5_type(), &dims, raw.to_vec());
-        let mut inner = borrow_inner_mut(&self.inner);
+        let mut inner = borrow_inner_mut(&self.inner)?;
         match &mut *inner {
             H5FileInner::Writer(writer) => {
                 writer.add_root_attribute(attr)?;
@@ -563,7 +849,7 @@ impl H5File {
     /// of [`set_attr_string`](Self::set_attr_string). For a multi-dimensional
     /// shape use [`set_attr_string_array_nd`](Self::set_attr_string_array_nd).
     pub fn set_attr_string_array(&self, name: &str, values: &[&str]) -> Result<()> {
-        self.set_attr_string_array_nd(name, values, &[values.len()])
+        self.set_attr_string_array_nd(name, values, &[values.len() as u64])
     }
 
     /// Add a variable-length UTF-8 string **N-dimensional array** attribute to
@@ -579,17 +865,17 @@ impl H5File {
         &self,
         name: &str,
         values: &[&str],
-        shape: &[usize],
+        shape: &[u64],
     ) -> Result<()> {
-        let n: usize = shape.iter().product();
+        let n = crate::dataset::element_count(shape, "shape")?;
         if values.len() != n {
             return Err(Hdf5Error::InvalidState(format!(
                 "attribute '{name}' shape {shape:?} needs {n} elements, got {}",
                 values.len()
             )));
         }
-        let dims: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
-        let mut inner = borrow_inner_mut(&self.inner);
+        let dims: Vec<u64> = shape.to_vec();
+        let mut inner = borrow_inner_mut(&self.inner)?;
         match &mut *inner {
             H5FileInner::Writer(writer) => {
                 writer.set_vlen_string_array_attribute(
@@ -624,7 +910,7 @@ impl H5File {
     }
 
     fn set_root_reference_attr(&self, name: &str, paths: &[&str], dims: &[u64]) -> Result<()> {
-        let inner = borrow_inner(&self.inner);
+        let inner = borrow_inner(&self.inner)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
                 writer.set_object_reference_attribute(
@@ -677,9 +963,8 @@ impl H5File {
     /// Every field is `None` for a file written without an extension, and for
     /// a file this handle has open for writing.
     pub fn superblock_extension(&self) -> SuperblockExtension {
-        let inner = borrow_inner(&self.inner);
-        match &*inner {
-            H5FileInner::Reader(reader) => reader.superblock_extension().clone(),
+        match borrow_inner(&self.inner).as_deref() {
+            Ok(H5FileInner::Reader(reader)) => reader.superblock_extension().clone(),
             _ => SuperblockExtension::default(),
         }
     }
@@ -691,8 +976,8 @@ impl H5File {
     /// pointer kind beneath a shared one — the only place a file says whether
     /// a message body is the message or a reference to one held elsewhere.
     /// Read mode only.
-    pub fn object_message_storage(&self, path: &str) -> Result<Vec<(u8, MessageStorage)>> {
-        let inner = borrow_inner(&self.inner);
+    pub fn object_message_storage(&self, path: &str) -> Result<Vec<(u16, MessageStorage)>> {
+        let inner = borrow_inner(&self.inner)?;
         match &*inner {
             H5FileInner::Reader(reader) => Ok(reader.object_message_storage(path)?),
             _ => Err(Hdf5Error::InvalidState(
@@ -709,8 +994,8 @@ impl H5File {
     /// (`H5O__debug_real`, H5Odbg.c:409-455): which messages the library may
     /// cache as never-changing, which it refuses to move to the shared-message
     /// heap, and which are already there. Read mode only.
-    pub fn object_message_flags(&self, path: &str) -> Result<Vec<(u8, u8)>> {
-        let inner = borrow_inner(&self.inner);
+    pub fn object_message_flags(&self, path: &str) -> Result<Vec<(u16, u8)>> {
+        let inner = borrow_inner(&self.inner)?;
         match &*inner {
             H5FileInner::Reader(reader) => Ok(reader.object_message_flags(path)?),
             _ => Err(Hdf5Error::InvalidState(
@@ -730,7 +1015,7 @@ impl H5File {
     /// stored-shared datatype is followed to the committed type it names, so
     /// what comes back is the version that actually describes the object.
     pub fn object_datatype_versions(&self, path: &str) -> Result<Vec<DatatypeNodeVersion>> {
-        let inner = borrow_inner(&self.inner);
+        let inner = borrow_inner(&self.inner)?;
         match &*inner {
             H5FileInner::Reader(reader) => Ok(reader.object_datatype_versions(path)?),
             _ => Err(Hdf5Error::InvalidState(
@@ -744,12 +1029,13 @@ impl H5File {
     /// with, read back from the header that answers it.
     ///
     /// A version-2 header says so with `H5O_HDR_STORE_TIMES` and the four
-    /// times behind it; a version-1 dataset says so by carrying an
-    /// `H5O_MTIME_NEW` message. A version-1 group or committed datatype says
-    /// nothing either way — it has nowhere to record a time — so this is
-    /// `false` for one however it was created. Read mode only.
+    /// times behind it; a version-1 header by carrying an `H5O_MTIME_NEW`
+    /// message, or the `H5O_MTIME` date string written before 1.6. libhdf5
+    /// creates that message only for a dataset, so this is `false` for a
+    /// version-1 group or committed datatype it created however it was
+    /// created. Read mode only.
     pub fn object_records_times(&self, path: &str) -> Result<bool> {
-        let inner = borrow_inner(&self.inner);
+        let inner = borrow_inner(&self.inner)?;
         match &*inner {
             H5FileInner::Reader(reader) => Ok(reader.object_records_times(path)?),
             _ => Err(Hdf5Error::InvalidState(
@@ -767,7 +1053,7 @@ impl H5File {
     /// only: an open writer's freed blocks are not on disk yet, so the two
     /// would be different questions with one name.
     pub fn tracked_free_space(&self) -> Result<u64> {
-        let inner = borrow_inner(&self.inner);
+        let inner = borrow_inner(&self.inner)?;
         match &*inner {
             H5FileInner::Reader(reader) => Ok(reader.tracked_free_space()?),
             _ => Err(Hdf5Error::InvalidState(
@@ -780,12 +1066,7 @@ impl H5File {
     /// application-owned prefix the superblock follows (`H5Pget_userblock`).
     /// Zero for a file without one, whichever mode the handle is in.
     pub fn userblock_size(&self) -> u64 {
-        let inner = borrow_inner(&self.inner);
-        match &*inner {
-            H5FileInner::Reader(reader) => reader.userblock_size(),
-            H5FileInner::Writer(writer) => writer.userblock_size(),
-            H5FileInner::Closed => 0,
-        }
+        self.inner.userblock
     }
 
     /// This file's superblock format version (0-3) — libhdf5's
@@ -794,7 +1075,7 @@ impl H5File {
     /// for writing reports the version its close writes, which a v1.10 chunk
     /// index created this session can raise in a file that named no bound.
     pub fn superblock_version(&self) -> Result<u8> {
-        let inner = borrow_inner(&self.inner);
+        let inner = borrow_inner(&self.inner)?;
         match &*inner {
             H5FileInner::Reader(reader) => Ok(reader.superblock_version()),
             H5FileInner::Writer(writer) => Ok(writer.superblock_version_for(0)),
@@ -815,8 +1096,7 @@ impl H5File {
 
     /// Check if the file is in write/append mode.
     pub fn is_writable(&self) -> bool {
-        let inner = borrow_inner(&self.inner);
-        matches!(&*inner, H5FileInner::Writer(_))
+        self.inner.writable
     }
 
     /// Create a variable-length string dataset and write data.
@@ -829,7 +1109,7 @@ impl H5File {
     ///
     /// [`write_vlen_strings_ascii`]: Self::write_vlen_strings_ascii
     pub fn write_vlen_strings(&self, name: &str, strings: &[&str]) -> Result<H5Dataset> {
-        self.write_vlen_strings_charset(name, strings, &[strings.len()], 1)
+        self.write_vlen_strings_charset(name, strings, &[strings.len() as u64], 1)
     }
 
     /// Create a variable-length UTF-8 string dataset of any shape.
@@ -842,7 +1122,7 @@ impl H5File {
         &self,
         name: &str,
         strings: &[&str],
-        shape: &[usize],
+        shape: &[u64],
     ) -> Result<H5Dataset> {
         self.write_vlen_strings_charset(name, strings, shape, 1)
     }
@@ -859,7 +1139,7 @@ impl H5File {
     /// [`DatatypeMessage::vlen_string_ascii`]: crate::DatatypeMessage::vlen_string_ascii
     /// [`DatatypeMessage::vlen_string_utf8`]: crate::DatatypeMessage::vlen_string_utf8
     pub fn write_vlen_strings_ascii(&self, name: &str, strings: &[&str]) -> Result<H5Dataset> {
-        self.write_vlen_strings_charset(name, strings, &[strings.len()], 0)
+        self.write_vlen_strings_charset(name, strings, &[strings.len() as u64], 0)
     }
 
     /// The single owner of one-call vlen-string dataset creation: the public
@@ -868,16 +1148,25 @@ impl H5File {
         &self,
         name: &str,
         strings: &[&str],
-        shape: &[usize],
+        shape: &[u64],
         charset: u8,
     ) -> Result<H5Dataset> {
-        let dims: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
-        let inner = borrow_inner(&self.inner);
+        let dims: Vec<u64> = shape.to_vec();
+        let landing = land_parent(&self.inner, name)?;
+        let opened_by = landing.name_from("/", name);
+        let (cell, path) = (landing.cell, landing.path);
+        let name = path.as_str();
+        let inner = borrow_inner(&cell)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
                 let idx = writer.create_vlen_string_dataset(name, strings, &dims, charset)?;
                 let parts = writer.dataset_handle_parts(idx, &DatasetAccess::default())?;
-                Ok(H5Dataset::new_writer(clone_inner(&self.inner), idx, parts))
+                Ok(H5Dataset::new_writer(
+                    clone_inner(&cell),
+                    idx,
+                    parts,
+                    opened_by,
+                ))
             }
             H5FileInner::Reader(_) => {
                 Err(Hdf5Error::InvalidState("cannot write in read mode".into()))
@@ -917,12 +1206,22 @@ impl H5File {
     pub fn write_vlen_numeric<T: H5Type>(&self, name: &str, items: &[&[T]]) -> Result<H5Dataset> {
         let images = crate::dataset::vlen_sequence_images(items)?;
         let images: Vec<&[u8]> = images.iter().map(|c| c.as_ref()).collect();
-        let inner = borrow_inner(&self.inner);
+        let datatype = T::hdf5_type();
+        let landing = land_parent(&self.inner, name)?;
+        let opened_by = landing.name_from("/", name);
+        let (cell, path) = (landing.cell, landing.path);
+        let name = path.as_str();
+        let inner = borrow_inner(&cell)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
-                let idx = writer.create_vlen_sequence_dataset(name, T::hdf5_type(), &images)?;
+                let idx = writer.create_vlen_sequence_dataset(name, datatype, &images)?;
                 let parts = writer.dataset_handle_parts(idx, &DatasetAccess::default())?;
-                Ok(H5Dataset::new_writer(clone_inner(&self.inner), idx, parts))
+                Ok(H5Dataset::new_writer(
+                    clone_inner(&cell),
+                    idx,
+                    parts,
+                    opened_by,
+                ))
             }
             H5FileInner::Reader(_) => {
                 Err(Hdf5Error::InvalidState("cannot write in read mode".into()))
@@ -941,16 +1240,25 @@ impl H5File {
         &self,
         name: &str,
         strings: &[&str],
-        chunk_size: usize,
+        chunk_size: u64,
         pipeline: FilterPipeline,
     ) -> Result<H5Dataset> {
-        let inner = borrow_inner(&self.inner);
+        let landing = land_parent(&self.inner, name)?;
+        let opened_by = landing.name_from("/", name);
+        let (cell, path) = (landing.cell, landing.path);
+        let name = path.as_str();
+        let inner = borrow_inner(&cell)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
                 let idx = writer
                     .create_vlen_string_dataset_compressed(name, strings, chunk_size, pipeline)?;
                 let parts = writer.dataset_handle_parts(idx, &DatasetAccess::default())?;
-                Ok(H5Dataset::new_writer(clone_inner(&self.inner), idx, parts))
+                Ok(H5Dataset::new_writer(
+                    clone_inner(&cell),
+                    idx,
+                    parts,
+                    opened_by,
+                ))
             }
             H5FileInner::Reader(_) => {
                 Err(Hdf5Error::InvalidState("cannot write in read mode".into()))
@@ -966,16 +1274,25 @@ impl H5File {
     pub fn create_appendable_vlen_dataset(
         &self,
         name: &str,
-        chunk_size: usize,
+        chunk_size: u64,
         pipeline: Option<FilterPipeline>,
     ) -> Result<H5Dataset> {
-        let inner = borrow_inner(&self.inner);
+        let landing = land_parent(&self.inner, name)?;
+        let opened_by = landing.name_from("/", name);
+        let (cell, path) = (landing.cell, landing.path);
+        let name = path.as_str();
+        let inner = borrow_inner(&cell)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
                 let idx =
                     writer.create_appendable_vlen_string_dataset(name, chunk_size, pipeline)?;
                 let parts = writer.dataset_handle_parts(idx, &DatasetAccess::default())?;
-                Ok(H5Dataset::new_writer(clone_inner(&self.inner), idx, parts))
+                Ok(H5Dataset::new_writer(
+                    clone_inner(&cell),
+                    idx,
+                    parts,
+                    opened_by,
+                ))
             }
             H5FileInner::Reader(_) => {
                 Err(Hdf5Error::InvalidState("cannot write in read mode".into()))
@@ -986,7 +1303,9 @@ impl H5File {
 
     /// Append variable-length strings to an existing chunked vlen string dataset.
     pub fn append_vlen_strings(&self, name: &str, strings: &[&str]) -> Result<()> {
-        let inner = borrow_inner(&self.inner);
+        let (cell, path) = route(&self.inner, name)?;
+        let name = path.as_str();
+        let inner = borrow_inner(&cell)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
                 let ds_index = writer.open_dataset_index(name)?;
@@ -1009,7 +1328,9 @@ impl H5File {
     /// variable-length values — is freed for reuse by later writes in this
     /// session (the file itself does not shrink).
     pub fn delete_dataset(&self, name: &str) -> Result<()> {
-        let inner = borrow_inner(&self.inner);
+        let (cell, path) = route_parent(&self.inner, name)?;
+        let name = path.as_str();
+        let inner = borrow_inner(&cell)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
                 writer.delete_dataset(name)?;
@@ -1028,7 +1349,9 @@ impl H5File {
     /// and a `name` that is itself a hard link's path removes just that
     /// link.
     pub fn delete_group(&self, name: &str) -> Result<()> {
-        let inner = borrow_inner(&self.inner);
+        let (cell, path) = route_parent(&self.inner, name)?;
+        let name = path.as_str();
+        let inner = borrow_inner(&cell)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
                 writer.delete_group(name)?;
@@ -1036,6 +1359,17 @@ impl H5File {
             }
             _ => Err(Hdf5Error::InvalidState("cannot delete in read mode".into())),
         }
+    }
+
+    /// Delete the link `name`, whatever it is, with libhdf5's `H5Ldelete`
+    /// semantics: a dataset's or group's own name goes as
+    /// [`delete_dataset`](Self::delete_dataset) and
+    /// [`delete_group`](Self::delete_group) take it, and a hard, soft or
+    /// external link, or a committed datatype's name, is removed without
+    /// being followed. A committed datatype stays in the file while a
+    /// dataset shares it.
+    pub fn delete_link(&self, name: &str) -> Result<()> {
+        delete_link(&self.inner, "/", name)
     }
 
     /// Open an existing dataset by name. In write mode the handle both reads
@@ -1082,28 +1416,37 @@ impl H5File {
     /// (H5Dint.c:1533-1545), and so does this.
     pub fn dataset_with(&self, name: &str, access: DatasetAccess) -> Result<H5Dataset> {
         access.validate()?;
+        let landing = land(&self.inner, name)?;
+        let opened_by = landing.name_from("/", name);
+        let (cell, name) = (&landing.cell, landing.path.as_str());
         // Exclusive: an open puts its access properties in force on the
         // dataset, which every later read of it is resolved under.
-        let mut inner = borrow_inner_mut(&self.inner);
-        match &mut *inner {
+        let mut inner = borrow_inner_mut(cell)?;
+        let opened = match &mut *inner {
             H5FileInner::Reader(reader) => {
                 // The reader's open gate reports *why* a name cannot be
                 // opened — a dangling soft link and an unsupported object are
                 // both present in the listing, and neither is an absence.
-                let (open, info) = reader.open_dataset_with(name, &access)?;
-                let shape: Vec<usize> = info.dataspace.dims.iter().map(|&d| d as usize).collect();
-                let element_size = info.datatype.element_size() as usize;
-                Ok(H5Dataset::new_reader(
-                    clone_inner(&self.inner),
-                    name.to_string(),
-                    shape,
-                    element_size,
-                    open,
-                ))
+                reader
+                    .open_dataset_with(name, &access)
+                    .map_err(Hdf5Error::from)
+                    .map(|(open, info)| {
+                        H5Dataset::new_reader(
+                            clone_inner(cell),
+                            name.to_string(),
+                            info,
+                            open,
+                            opened_by,
+                        )
+                    })
             }
-            H5FileInner::Writer(writer) => self.writer_dataset(writer, name, &access),
+            H5FileInner::Writer(writer) if writer.is_kept(name) => {
+                kept_dataset(cell, writer, name, &access, opened_by)
+            }
+            H5FileInner::Writer(writer) => writer_dataset(cell, writer, name, &access, opened_by),
             H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".to_string())),
-        }
+        };
+        opened.map_err(|err| landing.absent(err))
     }
 
     /// Reopen an existing dataset by name in write mode.
@@ -1149,9 +1492,12 @@ impl H5File {
     /// open of this dataset is still holding.
     pub fn dataset_writer_with(&self, name: &str, access: DatasetAccess) -> Result<H5Dataset> {
         access.validate()?;
-        let inner = borrow_inner(&self.inner);
+        let landing = land(&self.inner, name)?;
+        let opened_by = landing.name_from("/", name);
+        let (cell, path) = (landing.cell, landing.path);
+        let inner = borrow_inner(&cell)?;
         match &*inner {
-            H5FileInner::Writer(writer) => self.writer_dataset(writer, name, &access),
+            H5FileInner::Writer(writer) => writer_dataset(&cell, writer, &path, &access, opened_by),
             H5FileInner::Reader(_) => Err(Hdf5Error::InvalidState(
                 "cannot open a dataset_writer in read mode; use dataset() instead".to_string(),
             )),
@@ -1159,40 +1505,32 @@ impl H5File {
         }
     }
 
-    fn writer_dataset(
-        &self,
-        writer: &crate::io::writer::Hdf5Writer,
-        name: &str,
-        access: &DatasetAccess,
-    ) -> Result<H5Dataset> {
-        let index = writer.open_dataset_index(name)?;
-        let parts = writer.dataset_handle_parts(index, access)?;
-        Ok(H5Dataset::new_writer(
-            clone_inner(&self.inner),
-            index,
-            parts,
-        ))
-    }
-
-    /// Return the names of all datasets in the root group.
+    /// The path of every dataset in the file, each once: the first path a
+    /// walk depth first in each group's listing order reaches it by, as
+    /// `H5Ovisit` lists objects. Another hard link to it is not listed.
     ///
     /// Works in both read and write mode: in write mode, returns the names of
     /// datasets created so far; in read mode, returns the names discovered
     /// during file open.
-    pub fn dataset_names(&self) -> Vec<String> {
-        let inner = borrow_inner(&self.inner);
+    ///
+    /// # Errors
+    ///
+    /// [`Hdf5Error::Unsupported`] when a group's links do not read, or one
+    /// holds a link with no info, as `H5Ovisit` fails over such a file.
+    pub fn dataset_names(&self) -> Result<Vec<String>> {
+        let inner = borrow_inner(&self.inner)?;
         match &*inner {
-            H5FileInner::Reader(reader) => reader
-                .dataset_names()
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
-            H5FileInner::Writer(writer) => writer
-                .dataset_names()
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
-            H5FileInner::Closed => Vec::new(),
+            H5FileInner::Reader(reader) => {
+                reader.require_visit()?;
+                Ok(reader.dataset_names())
+            }
+            H5FileInner::Writer(writer) => {
+                writer.require_visit()?;
+                writer.record_listing(None);
+                writer.record_kept_listing(None);
+                Ok(writer.dataset_names())
+            }
+            H5FileInner::Closed => Ok(Vec::new()),
         }
     }
 
@@ -1202,16 +1540,24 @@ impl H5File {
     /// [`dataset_names`](Self::dataset_names) nor the group listing. In write
     /// mode these are the types [`commit_datatype`](Self::commit_datatype)
     /// committed this session.
-    pub fn named_datatype_names(&self) -> Vec<String> {
-        let inner = borrow_inner(&self.inner);
+    ///
+    /// # Errors
+    ///
+    /// As [`dataset_names`](Self::dataset_names).
+    pub fn named_datatype_names(&self) -> Result<Vec<String>> {
+        let inner = borrow_inner(&self.inner)?;
         match &*inner {
-            H5FileInner::Reader(reader) => reader
-                .named_datatype_names()
-                .iter()
-                .map(|s| s.to_string())
-                .collect(),
-            H5FileInner::Writer(writer) => writer.committed_datatype_names(),
-            H5FileInner::Closed => Vec::new(),
+            H5FileInner::Reader(reader) => {
+                reader.require_visit()?;
+                Ok(reader.named_datatype_names())
+            }
+            H5FileInner::Writer(writer) => {
+                writer.require_visit()?;
+                writer.record_listing(None);
+                writer.record_kept_listing(None);
+                Ok(writer.committed_datatype_names())
+            }
+            H5FileInner::Closed => Ok(Vec::new()),
         }
     }
 
@@ -1226,7 +1572,7 @@ impl H5File {
     ///
     /// [`Hdf5Error::NotFound`] when no committed datatype is at that path.
     pub fn named_datatype(&self, path: &str) -> Result<crate::H5NamedDatatype> {
-        crate::H5NamedDatatype::open(clone_inner(&self.inner), path.to_string())
+        crate::H5NamedDatatype::open(clone_inner(&self.inner), path.to_string(), "/", path)
     }
 
     /// Explicitly close the file. For a writer, this finalizes the file
@@ -1236,7 +1582,7 @@ impl H5File {
     /// you handle errors.
     pub fn close(self) -> Result<()> {
         let old = {
-            let mut inner = borrow_inner_mut(&self.inner);
+            let mut inner = borrow_inner_mut(&self.inner)?;
             std::mem::replace(&mut *inner, H5FileInner::Closed)
         };
         match old {
@@ -1266,7 +1612,7 @@ impl H5File {
     /// [`close`](Self::close).
     pub fn close_no_sync(self) -> Result<()> {
         let old = {
-            let mut inner = borrow_inner_mut(&self.inner);
+            let mut inner = borrow_inner_mut(&self.inner)?;
             std::mem::replace(&mut *inner, H5FileInner::Closed)
         };
         match old {
@@ -1287,7 +1633,7 @@ impl H5File {
     /// finalize the file — object headers and the superblock are still
     /// [`close`](Self::close)'s work — and it does not `fsync`.
     pub fn flush(&self) -> Result<()> {
-        let mut inner = borrow_inner_mut(&self.inner);
+        let mut inner = borrow_inner_mut(&self.inner)?;
         match &mut *inner {
             H5FileInner::Writer(writer) => Ok(writer.handle().flush()?),
             H5FileInner::Reader(_) => Ok(()),
@@ -1370,8 +1716,6 @@ impl H5FileOptions {
     /// mode — and, like that one, it propagates down a chain of links, which
     /// is what a lapl does upstream (measured: a two-hop chain resolves its
     /// second hop under the prefix given at the first).
-    ///
-    /// Read-side only: nothing the writer does traverses an external link.
     pub fn elink_prefix(mut self, prefix: impl Into<String>) -> Self {
         self.elink_prefix = Some(prefix.into());
         self
@@ -1676,28 +2020,9 @@ impl H5FileOptions {
         }
     }
 
-    /// The mirror of [`refuse_create_only_options`](Self::refuse_create_only_options)
-    /// for the options only a read-mode open can honour, refused by the two
-    /// openers that produce a writer.
-    ///
-    /// [`elink_prefix`](Self::elink_prefix) is one because nothing on the
-    /// write side traverses an external link, so a file opened for writing
-    /// would silently never use it.
-    fn refuse_read_only_options(&self) -> Result<()> {
-        if self.elink_prefix.is_none() {
-            return Ok(());
-        }
-        Err(Hdf5Error::InvalidState(
-            "these options only take effect when opening a file for reading: \
-             elink_prefix"
-                .to_string(),
-        ))
-    }
-
     /// Create a new HDF5 file at `path` with the configured options.
     pub fn create<P: AsRef<Path>>(self, path: P) -> Result<H5File> {
-        self.refuse_read_only_options()?;
-        let writer = Hdf5Writer::create_with_options(
+        let mut writer = Hdf5Writer::create_with_options(
             path.as_ref(),
             crate::io::writer::FileCreateOptions {
                 locking: self.resolved_locking(),
@@ -1709,6 +2034,7 @@ impl H5FileOptions {
                 file_space: self.resolved_file_space(),
             },
         )?;
+        writer.set_elink_prefix(self.elink_prefix);
         Ok(H5File {
             inner: new_shared(H5FileInner::Writer(Box::new(writer))),
         })
@@ -1720,15 +2046,16 @@ impl H5FileOptions {
         let mut reader = Hdf5Reader::open_with_locking(path.as_ref(), self.resolved_locking())?;
         reader.set_elink_prefix(self.elink_prefix);
         Ok(H5File {
-            inner: new_shared(H5FileInner::Reader(Box::new(reader))),
+            inner: new_shared(H5FileInner::Reader(reader.into_shared())),
         })
     }
 
     /// Open an existing HDF5 file for read/write with the configured options.
     pub fn open_rw<P: AsRef<Path>>(self, path: P) -> Result<H5File> {
         self.refuse_create_only_options()?;
-        self.refuse_read_only_options()?;
-        let writer = Hdf5Writer::open_append_with_locking(path.as_ref(), self.resolved_locking())?;
+        let mut writer =
+            Hdf5Writer::open_append_with_locking(path.as_ref(), self.resolved_locking())?;
+        writer.set_elink_prefix(self.elink_prefix);
         Ok(H5File {
             inner: new_shared(H5FileInner::Writer(Box::new(writer))),
         })
@@ -1821,7 +2148,7 @@ mod tests {
         {
             let file = H5File::open(&path).unwrap();
             let ds = file.dataset("data").unwrap();
-            assert_eq!(ds.shape(), vec![4, 4]);
+            assert_eq!(ds.shape().unwrap(), vec![4, 4]);
             let data = ds.read_raw::<u8>().unwrap();
             assert_eq!(data.len(), 16);
             assert!(data.iter().all(|&b| b == 0));
@@ -1855,7 +2182,7 @@ mod tests {
         {
             let file = H5File::open(&path).unwrap();
             let ds = file.dataset("data").unwrap();
-            assert_eq!(ds.shape(), vec![4, 4]);
+            assert_eq!(ds.shape().unwrap(), vec![4, 4]);
             let data = ds.read_raw::<u8>().unwrap();
             assert_eq!(data, payload);
             file.close().unwrap();
@@ -1911,7 +2238,7 @@ mod tests {
             let file = H5File::create(&path).unwrap();
             let ds = file
                 .new_dataset::<i32>()
-                .shape([0usize, 3])
+                .shape([0u64, 3])
                 .chunk(&[1, 3])
                 .max_shape(&[None, Some(3)])
                 .create("data")
@@ -1920,7 +2247,7 @@ mod tests {
             for frame in 0..10u64 {
                 let vals: Vec<i32> = (0..3).map(|i| (frame * 3 + i) as i32).collect();
                 let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-                ds.write_chunk(frame as usize, &raw).unwrap();
+                ds.write_chunk(frame, &raw).unwrap();
             }
             ds.extend(&[10, 3]).unwrap();
             file.close_no_sync().unwrap();
@@ -1929,7 +2256,7 @@ mod tests {
         {
             let file = H5File::open(&path).unwrap();
             let ds = file.dataset("data").unwrap();
-            assert_eq!(ds.shape(), vec![10, 3]);
+            assert_eq!(ds.shape().unwrap(), vec![10, 3]);
             let data = ds.read_raw::<i32>().unwrap();
             let expected: Vec<i32> = (0..30).collect();
             assert_eq!(data, expected);
@@ -1961,7 +2288,7 @@ mod tests {
         {
             let file = H5File::open(&path).unwrap();
             let ds = file.dataset("matrix").unwrap();
-            assert_eq!(ds.shape(), vec![2, 3]);
+            assert_eq!(ds.shape().unwrap(), vec![2, 3]);
             let readback = ds.read_raw::<f64>().unwrap();
             assert_eq!(readback, values);
         }
@@ -1992,12 +2319,12 @@ mod tests {
             let file = H5File::open(&path).unwrap();
 
             let ds_ints = file.dataset("ints").unwrap();
-            assert_eq!(ds_ints.shape(), vec![3]);
+            assert_eq!(ds_ints.shape().unwrap(), vec![3]);
             let ints = ds_ints.read_raw::<i32>().unwrap();
             assert_eq!(ints, vec![10, 20, 30]);
 
             let ds_floats = file.dataset("floats").unwrap();
-            assert_eq!(ds_floats.shape(), vec![2, 2]);
+            assert_eq!(ds_floats.shape().unwrap(), vec![2, 2]);
             let floats = ds_floats.read_raw::<f32>().unwrap();
             assert_eq!(floats, vec![1.0f32, 2.0, 3.0, 4.0]);
         }
@@ -2012,6 +2339,214 @@ mod tests {
         file.close().unwrap();
         // File is consumed by close(), so no double-close possible at the type level.
         std::fs::remove_file(&path).ok();
+    }
+
+    /// A panic inside an operation fails the writer: every later operation,
+    /// through any handle of the file, and `close` return an error naming
+    /// where the panicked one was entered; getters fixed at open still
+    /// answer; and dropping the writer neither finalizes nor flushes.
+    #[test]
+    fn a_panic_in_an_operation_fails_every_later_one_and_close() {
+        let path = temp_path("op_panic");
+        let f = H5File::options().no_locking().create(&path).unwrap();
+        let d = f.new_dataset::<i32>().shape([4]).create("d").unwrap();
+        d.write_raw(&[1, 2, 3, 4]).unwrap();
+        let on_disk = std::fs::read(&path).unwrap();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _inner = borrow_inner(&f.inner).unwrap();
+            panic!("an operation panics part way");
+        }));
+        assert!(panicked.is_err());
+        let failed = |r: Result<()>| match r {
+            Err(Hdf5Error::InvalidState(why)) => {
+                assert!(
+                    why.contains("panicked") && why.contains(concat!(file!(), ":")),
+                    "{why}"
+                )
+            }
+            other => panic!("{other:?}"),
+        };
+        failed(f.set_attr_numeric("a", &1i32));
+        failed(f.dataset("d").map(drop));
+        failed(f.dataset_names().map(drop));
+        failed(d.write_raw(&[5, 6, 7, 8]));
+        failed(d.read_raw::<i32>().map(drop));
+        failed(d.shape().map(drop));
+        assert!(f.is_writable());
+        assert_eq!(f.userblock_size(), 0);
+        failed(f.close());
+        drop(d);
+        assert_eq!(std::fs::read(&path).unwrap(), on_disk);
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A panic while an operation holds a dataset's slot fails the writer,
+    /// and the drop that follows during the unwind takes no lock the panic
+    /// left poisoned and writes nothing the writer held.
+    #[test]
+    fn a_panic_holding_a_dataset_slot_leaves_the_drop_nothing_to_do() {
+        let path = temp_path("slot_panic");
+        let (tx, rx) = std::sync::mpsc::channel();
+        let at = path.clone();
+        let joined = std::thread::spawn(move || {
+            let f = H5File::options().no_locking().create(&at).unwrap();
+            let d = f.new_dataset::<i32>().shape([4]).create("d").unwrap();
+            d.write_raw(&[1, 2, 3, 4]).unwrap();
+            tx.send(std::fs::read(&at).unwrap()).unwrap();
+            let inner = borrow_inner(&f.inner).unwrap();
+            if let H5FileInner::Writer(writer) = &*inner {
+                let cell = writer.ds(0);
+                let _slot = cell.lock();
+                panic!("an operation panics holding the dataset's slot");
+            }
+        })
+        .join();
+        assert!(joined.is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), rx.recv().unwrap());
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// An operation another thread already entered when one panics writes
+    /// nothing once the failure is recorded: not to the file, nor to an
+    /// external raw data file of it.
+    #[cfg(feature = "threadsafe")]
+    #[test]
+    fn an_operation_in_flight_when_another_panics_writes_nothing_after() {
+        let path = temp_path("in_flight_panic");
+        let raw = path.with_extension("raw");
+        let f = H5File::create(&path).unwrap();
+        let d = f.new_dataset::<i32>().shape([4]).create("d").unwrap();
+        d.write_raw(&[1, 2, 3, 4]).unwrap();
+        let e = f
+            .new_dataset::<i32>()
+            .shape([4])
+            .external(&[(raw.to_str().unwrap(), 0, 16)])
+            .create("e")
+            .unwrap();
+        e.write_raw(&[1, 2, 3, 4]).unwrap();
+        let on_disk = || (std::fs::read(&path).unwrap(), std::fs::read(&raw).unwrap());
+        let (entered, wait_entered) = std::sync::mpsc::channel();
+        let (go, wait_go) = std::sync::mpsc::channel();
+        let after_failure = std::thread::scope(|s| {
+            let f = &f;
+            let in_flight = s.spawn(move || {
+                let inner = borrow_inner(&f.inner).unwrap();
+                entered.send(()).unwrap();
+                wait_go.recv().unwrap();
+                match &*inner {
+                    H5FileInner::Writer(writer) => [0, 1].map(|ds| {
+                        writer
+                            .write_dataset_raw(ds, &[9; 16])
+                            .unwrap_err()
+                            .to_string()
+                    }),
+                    _ => unreachable!(),
+                }
+            });
+            wait_entered.recv().unwrap();
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _inner = borrow_inner(&f.inner).unwrap();
+                panic!("an operation panics while another is in flight");
+            }));
+            assert!(panicked.is_err());
+            let after_failure = on_disk();
+            go.send(()).unwrap();
+            for refused in in_flight.join().unwrap() {
+                assert!(refused.contains("panicked"), "{refused}");
+            }
+            after_failure
+        });
+        drop((d, e, f));
+        assert_eq!(on_disk(), after_failure);
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(&raw).ok();
+    }
+
+    /// A write already under way when another operation panics finishes
+    /// before the failure is recorded, and nothing changes after. The write
+    /// is held part way by a read lease on its external raw file, whose open
+    /// blocks inside the write until the lease goes: `pwrite` itself cannot
+    /// be held without privileges (userfaultfd) or a hook in the handle.
+    #[cfg(all(
+        feature = "threadsafe",
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "x86", target_arch = "aarch64")
+    ))]
+    #[test]
+    fn a_failure_is_recorded_after_the_write_under_way_finishes() {
+        use std::os::fd::AsRawFd;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        extern "C" {
+            fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+            fn signal(signum: i32, handler: usize) -> usize;
+        }
+        const F_SETLEASE: i32 = 1024;
+        const F_GETLEASE: i32 = 1025;
+        const F_RDLCK: i32 = 0;
+        const F_UNLCK: i32 = 2;
+        const SIGIO: i32 = 29;
+        const SIG_IGN: usize = 1;
+
+        let path = temp_path("write_under_way");
+        let raw = path.with_extension("raw");
+        let f = H5File::create(&path).unwrap();
+        let e = f
+            .new_dataset::<u8>()
+            .shape([4])
+            .external(&[(raw.to_str().unwrap(), 0, 4)])
+            .create("e")
+            .unwrap();
+        e.write_raw(&[1u8, 2, 3, 4]).unwrap();
+        let on_disk = || (std::fs::read(&path).unwrap(), std::fs::read(&raw).unwrap());
+
+        let lease = std::fs::File::open(&raw).unwrap();
+        // SAFETY: plain fcntl/signal calls on a descriptor this test owns;
+        // a lease break signals its holder, which SIGIO would otherwise kill.
+        unsafe {
+            signal(SIGIO, SIG_IGN);
+            assert_eq!(fcntl(lease.as_raw_fd(), F_SETLEASE, F_RDLCK), 0);
+        }
+        let released = AtomicBool::new(false);
+        let after_failure = std::thread::scope(|s| {
+            let f = &f;
+            let under_way = s.spawn(move || {
+                let inner = borrow_inner(&f.inner).unwrap();
+                match &*inner {
+                    H5FileInner::Writer(writer) => writer.write_dataset_raw(0, &[9; 4]),
+                    _ => unreachable!(),
+                }
+            });
+            // The lease breaks once the write's open of the raw file blocks.
+            let started = std::time::Instant::now();
+            while unsafe { fcntl(lease.as_raw_fd(), F_GETLEASE) } != F_UNLCK {
+                assert!(started.elapsed().as_secs() < 10, "the write never opened");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+            }
+            let released = &released;
+            let panicking = s.spawn(move || {
+                let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let _inner = borrow_inner(&f.inner).unwrap();
+                    panic!("an operation panics while a write is under way");
+                }));
+                assert!(panicked.is_err());
+                released.load(Ordering::SeqCst)
+            });
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            released.store(true, Ordering::SeqCst);
+            // SAFETY: as above.
+            unsafe { fcntl(lease.as_raw_fd(), F_SETLEASE, F_UNLCK) };
+            under_way.join().unwrap().unwrap();
+            assert!(
+                panicking.join().unwrap(),
+                "the failure was recorded while the write was under way"
+            );
+            on_disk()
+        });
+        assert_eq!(after_failure.1, [9; 4]);
+        drop((lease, e, f));
+        assert_eq!(on_disk(), after_failure);
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(&raw).ok();
     }
 }
 
@@ -2030,7 +2565,7 @@ mod integration_tests {
 
         let ds = file
             .new_dataset::<u8>()
-            .shape([4usize, 4])
+            .shape([4u64, 4])
             .create("data_u8")
             .unwrap();
         let data: Vec<u8> = (0..16).collect();
@@ -2038,7 +2573,7 @@ mod integration_tests {
 
         let ds2 = file
             .new_dataset::<f64>()
-            .shape([3usize, 2])
+            .shape([3u64, 2])
             .create("data_f64")
             .unwrap();
         let fdata: Vec<f64> = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0];
@@ -2046,7 +2581,7 @@ mod integration_tests {
 
         let ds3 = file
             .new_dataset::<i32>()
-            .shape([5usize])
+            .shape([5u64])
             .create("values")
             .unwrap();
         let idata: Vec<i32> = vec![-10, -5, 0, 5, 10];
@@ -2066,7 +2601,7 @@ mod integration_tests {
         // Create a chunked dataset with unlimited first dimension
         let ds = file
             .new_dataset::<f64>()
-            .shape([0usize, 4])
+            .shape([0u64, 4])
             .chunk(&[1, 4])
             .max_shape(&[None, Some(4)])
             .create("streaming_data")
@@ -2076,7 +2611,7 @@ mod integration_tests {
         for frame in 0..5u64 {
             let values: Vec<f64> = (0..4).map(|i| (frame * 4 + i) as f64).collect();
             let raw: Vec<u8> = values.iter().flat_map(|v| v.to_le_bytes()).collect();
-            ds.write_chunk(frame as usize, &raw).unwrap();
+            ds.write_chunk(frame, &raw).unwrap();
         }
 
         // Extend dimensions to reflect the 5 written frames
@@ -2095,7 +2630,7 @@ mod integration_tests {
 
         let ds = file
             .new_dataset::<i32>()
-            .shape([0usize, 3])
+            .shape([0u64, 3])
             .chunk(&[1, 3])
             .max_shape(&[None, Some(3)])
             .create("data")
@@ -2105,7 +2640,7 @@ mod integration_tests {
         for frame in 0..10u64 {
             let vals: Vec<i32> = (0..3).map(|i| (frame * 3 + i) as i32).collect();
             let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-            ds.write_chunk(frame as usize, &raw).unwrap();
+            ds.write_chunk(frame, &raw).unwrap();
         }
         ds.extend(&[10, 3]).unwrap();
         file.close().unwrap();
@@ -2122,7 +2657,7 @@ mod integration_tests {
 
         let ds = file
             .new_dataset::<f32>()
-            .shape([10usize])
+            .shape([10u64])
             .create("temperature")
             .unwrap();
         let data: Vec<f32> = (0..10).map(|i| i as f32 * 1.5).collect();
@@ -2186,7 +2721,7 @@ mod integration_tests {
             }
 
             let ds = file.dataset_writer("image").unwrap();
-            assert_eq!(ds.shape(), vec![8]);
+            assert_eq!(ds.shape().unwrap(), vec![8]);
             ds.new_attr::<i32>()
                 .shape([3])
                 .create("NDArrayDimOffset")
@@ -2234,7 +2769,7 @@ mod integration_tests {
             let file = H5File::create(&path).unwrap();
             let ds = file
                 .new_dataset::<i32>()
-                .shape([0usize, 3])
+                .shape([0u64, 3])
                 .chunk(&[1, 3])
                 .max_shape(&[None, Some(3)])
                 .create("table")
@@ -2243,7 +2778,7 @@ mod integration_tests {
             for frame in 0..8u64 {
                 let vals: Vec<i32> = (0..3).map(|i| (frame * 3 + i) as i32).collect();
                 let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-                ds.write_chunk(frame as usize, &raw).unwrap();
+                ds.write_chunk(frame, &raw).unwrap();
             }
             ds.extend(&[8, 3]).unwrap();
             file.close().unwrap();
@@ -2253,7 +2788,7 @@ mod integration_tests {
         {
             let file = H5File::open(&path).unwrap();
             let ds = file.dataset("table").unwrap();
-            assert_eq!(ds.shape(), vec![8, 3]);
+            assert_eq!(ds.shape().unwrap(), vec![8, 3]);
             let data = ds.read_raw::<i32>().unwrap();
             assert_eq!(data.len(), 24);
             for (i, val) in data.iter().enumerate() {
@@ -2274,7 +2809,7 @@ mod integration_tests {
             let file = H5File::create(&path).unwrap();
             let ds = file
                 .new_dataset::<f64>()
-                .shape([0usize, 4])
+                .shape([0u64, 4])
                 .chunk(&[1, 4])
                 .max_shape(&[None, Some(4)])
                 .deflate(6)
@@ -2284,7 +2819,7 @@ mod integration_tests {
             for frame in 0..10u64 {
                 let vals: Vec<f64> = (0..4).map(|i| (frame * 4 + i) as f64).collect();
                 let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-                ds.write_chunk(frame as usize, &raw).unwrap();
+                ds.write_chunk(frame, &raw).unwrap();
             }
             ds.extend(&[10, 4]).unwrap();
             file.close().unwrap();
@@ -2294,7 +2829,7 @@ mod integration_tests {
         {
             let file = H5File::open(&path).unwrap();
             let ds = file.dataset("compressed").unwrap();
-            assert_eq!(ds.shape(), vec![10, 4]);
+            assert_eq!(ds.shape().unwrap(), vec![10, 4]);
             let data = ds.read_raw::<f64>().unwrap();
             assert_eq!(data.len(), 40);
             for (i, val) in data.iter().enumerate() {
@@ -2320,7 +2855,7 @@ mod integration_tests {
             let file = H5File::create(&path).unwrap();
             let ds = file
                 .new_dataset::<i32>()
-                .shape([0usize, 3])
+                .shape([0u64, 3])
                 .chunk(&[1, 3])
                 .max_shape(&[None, Some(3)])
                 .deflate(6)
@@ -2330,7 +2865,7 @@ mod integration_tests {
             for frame in 0..100u64 {
                 let vals: Vec<i32> = (0..3).map(|i| (frame * 3 + i) as i32).collect();
                 let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-                ds.write_chunk(frame as usize, &raw).unwrap();
+                ds.write_chunk(frame, &raw).unwrap();
             }
             ds.extend(&[100, 3]).unwrap();
             file.close().unwrap();
@@ -2339,7 +2874,7 @@ mod integration_tests {
         {
             let file = H5File::open(&path).unwrap();
             let ds = file.dataset("stream").unwrap();
-            assert_eq!(ds.shape(), vec![100, 3]);
+            assert_eq!(ds.shape().unwrap(), vec![100, 3]);
             let data = ds.read_raw::<i32>().unwrap();
             assert_eq!(data.len(), 300);
             for (i, val) in data.iter().enumerate() {
@@ -2358,7 +2893,7 @@ mod integration_tests {
             let file = H5File::create(&path).unwrap();
             let ds = file
                 .new_dataset::<i32>()
-                .shape([3usize])
+                .shape([3u64])
                 .create("first")
                 .unwrap();
             ds.write_raw(&[1i32, 2, 3]).unwrap();
@@ -2370,7 +2905,7 @@ mod integration_tests {
             let file = H5File::open_rw(&path).unwrap();
             let ds = file
                 .new_dataset::<f64>()
-                .shape([2usize])
+                .shape([2u64])
                 .create("second")
                 .unwrap();
             ds.write_raw(&[4.0f64, 5.0]).unwrap();
@@ -2380,7 +2915,7 @@ mod integration_tests {
         // Read back both
         {
             let file = H5File::open(&path).unwrap();
-            let names = file.dataset_names();
+            let names = file.dataset_names().unwrap();
             assert!(names.contains(&"first".to_string()));
             assert!(names.contains(&"second".to_string()));
 
@@ -2402,7 +2937,7 @@ mod integration_tests {
             let file = H5File::create(&path).unwrap();
             let ds = file
                 .new_dataset::<i32>()
-                .shape([3usize])
+                .shape([3u64])
                 .create("data")
                 .unwrap();
             ds.write_raw(&[10i32, 20, 30]).unwrap();
@@ -2544,7 +3079,7 @@ mod integration_tests {
         }
         {
             let file = H5File::open(&path).unwrap();
-            let names = file.dataset_names();
+            let names = file.dataset_names().unwrap();
             assert!(names.contains(&"keep".to_string()));
             assert!(!names.contains(&"remove".to_string()));
             let ds = file.dataset("keep").unwrap();
@@ -2567,7 +3102,7 @@ mod integration_tests {
         }
         {
             let file = H5File::open(&path).unwrap();
-            let names = file.dataset_names();
+            let names = file.dataset_names().unwrap();
             assert!(names.contains(&"keep/data".to_string()));
             assert!(!names.contains(&"remove/data".to_string()));
         }
@@ -2725,16 +3260,16 @@ mod integration_tests {
         }
         let file = H5File::open(&path).unwrap();
         let title = file.dataset("title").unwrap();
-        assert_eq!(title.shape(), Vec::<usize>::new());
+        assert_eq!(title.shape().unwrap(), Vec::<u64>::new());
         assert_eq!(title.read_vlen_strings().unwrap(), vec!["T"]);
         let grid = file.dataset("entry/grid").unwrap();
-        assert_eq!(grid.shape(), vec![2, 3]);
+        assert_eq!(grid.shape().unwrap(), vec![2, 3]);
         assert_eq!(
             grid.read_vlen_strings().unwrap(),
             vec!["a", "b", "c", "d", "e", "f"]
         );
         let inner = file.dataset("entry/title").unwrap();
-        assert_eq!(inner.shape(), Vec::<usize>::new());
+        assert_eq!(inner.shape().unwrap(), Vec::<u64>::new());
         assert_eq!(inner.read_vlen_strings().unwrap(), vec!["inner"]);
         assert!(file.dataset("short").is_err());
         assert!(file.dataset("entry/empty_scalar").is_err());
@@ -3062,7 +3597,7 @@ mod integration_tests {
             let file = H5File::create(&path).unwrap();
             let ds = file
                 .new_dataset::<f64>()
-                .shape([0usize, 4])
+                .shape([0u64, 4])
                 .chunk(&[1, 4])
                 .max_shape(&[None, Some(4)])
                 .shuffle_deflate(6)
@@ -3071,7 +3606,7 @@ mod integration_tests {
             for frame in 0..20u64 {
                 let vals: Vec<f64> = (0..4).map(|i| (frame * 4 + i) as f64).collect();
                 let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-                ds.write_chunk(frame as usize, &raw).unwrap();
+                ds.write_chunk(frame, &raw).unwrap();
             }
             ds.extend(&[20, 4]).unwrap();
             file.close().unwrap();
@@ -3079,7 +3614,7 @@ mod integration_tests {
         {
             let file = H5File::open(&path).unwrap();
             let ds = file.dataset("data").unwrap();
-            assert_eq!(ds.shape(), vec![20, 4]);
+            assert_eq!(ds.shape().unwrap(), vec![20, 4]);
             let data = ds.read_raw::<f64>().unwrap();
             assert_eq!(data.len(), 80);
             for (i, val) in data.iter().enumerate() {
@@ -3098,7 +3633,7 @@ mod integration_tests {
             file.set_attr_numeric("version", &42i32).unwrap();
             let ds = file
                 .new_dataset::<u8>()
-                .shape([1usize])
+                .shape([1u64])
                 .create("dummy")
                 .unwrap();
             ds.write_raw(&[0u8]).unwrap();
@@ -3106,7 +3641,7 @@ mod integration_tests {
         }
         {
             let file = H5File::open(&path).unwrap();
-            assert!(file.dataset_names().contains(&"dummy".to_string()));
+            assert!(file.dataset_names().unwrap().contains(&"dummy".to_string()));
 
             // Read file-level attributes
             let names = file.attr_names().unwrap();
@@ -3130,8 +3665,8 @@ mod integration_tests {
         {
             let file = H5File::open(&path).unwrap();
             let ds = file.dataset("pi").unwrap();
-            assert_eq!(ds.shape(), Vec::<usize>::new());
-            assert_eq!(ds.total_elements(), 1);
+            assert_eq!(ds.shape().unwrap(), Vec::<u64>::new());
+            assert_eq!(ds.total_elements().unwrap(), 1);
             let data = ds.read_raw::<f64>().unwrap();
             assert_eq!(data.len(), 1);
             assert!((data[0] - std::f64::consts::PI).abs() < 1e-15);
@@ -3148,7 +3683,7 @@ mod integration_tests {
             let file = H5File::create(&path).unwrap();
             let ds = file
                 .new_dataset::<i32>()
-                .shape([0usize, 3])
+                .shape([0u64, 3])
                 .chunk(&[1, 3])
                 .max_shape(&[None, Some(3)])
                 .create("stream")
@@ -3156,7 +3691,7 @@ mod integration_tests {
             for i in 0..5u64 {
                 let vals: Vec<i32> = (0..3).map(|j| (i * 3 + j) as i32).collect();
                 let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-                ds.write_chunk(i as usize, &raw).unwrap();
+                ds.write_chunk(i, &raw).unwrap();
             }
             ds.extend(&[5, 3]).unwrap();
             file.close().unwrap();
@@ -3166,13 +3701,13 @@ mod integration_tests {
         {
             let file = H5File::open_rw(&path).unwrap();
             // Find the stream dataset index (it's the first one)
-            let names = file.dataset_names();
+            let names = file.dataset_names().unwrap();
             assert!(names.contains(&"stream".to_string()));
 
             // Write more chunks via the writer directly
-            let mut inner = crate::file::borrow_inner_mut(&file.inner);
+            let mut inner = crate::file::borrow_inner_mut(&file.inner).unwrap();
             if let crate::file::H5FileInner::Writer(writer) = &mut *inner {
-                let ds_idx = writer.dataset_index("stream").unwrap();
+                let ds_idx = writer.dataset_index("stream").unwrap().unwrap();
                 for i in 5..10u64 {
                     let vals: Vec<i32> = (0..3).map(|j| (i * 3 + j) as i32).collect();
                     let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -3188,7 +3723,7 @@ mod integration_tests {
         {
             let file = H5File::open(&path).unwrap();
             let ds = file.dataset("stream").unwrap();
-            assert_eq!(ds.shape(), vec![10, 3]);
+            assert_eq!(ds.shape().unwrap(), vec![10, 3]);
             let data = ds.read_raw::<i32>().unwrap();
             assert_eq!(data.len(), 30);
             for (i, val) in data.iter().enumerate() {
@@ -3214,14 +3749,14 @@ mod integration_tests {
             // Create datasets in groups
             let ds1 = det
                 .new_dataset::<f32>()
-                .shape([10usize])
+                .shape([10u64])
                 .create("temperature")
                 .unwrap();
             ds1.write_raw(&[1.0f32; 10]).unwrap();
 
             let ds2 = raw
                 .new_dataset::<u16>()
-                .shape([4usize, 4])
+                .shape([4u64, 4])
                 .create("image")
                 .unwrap();
             ds2.write_raw(&[42u16; 16]).unwrap();
@@ -3229,7 +3764,7 @@ mod integration_tests {
             // Root-level dataset
             let ds3 = file
                 .new_dataset::<i32>()
-                .shape([3usize])
+                .shape([3u64])
                 .create("version")
                 .unwrap();
             ds3.write_raw(&[1i32, 0, 0]).unwrap();
@@ -3239,7 +3774,7 @@ mod integration_tests {
 
         {
             let file = H5File::open(&path).unwrap();
-            let names = file.dataset_names();
+            let names = file.dataset_names().unwrap();
             assert!(names.contains(&"version".to_string()));
             assert!(names.contains(&"detector/temperature".to_string()));
             assert!(names.contains(&"detector/raw/image".to_string()));
@@ -3252,7 +3787,7 @@ mod integration_tests {
             assert_eq!(ds.read_raw::<f32>().unwrap(), vec![1.0f32; 10]);
 
             let ds = file.dataset("detector/raw/image").unwrap();
-            assert_eq!(ds.shape(), vec![4, 4]);
+            assert_eq!(ds.shape().unwrap(), vec![4, 4]);
             assert_eq!(ds.read_raw::<u16>().unwrap(), vec![42u16; 16]);
 
             // Group traversal
@@ -3277,7 +3812,7 @@ mod integration_tests {
 
             let ds = sub
                 .new_dataset::<f64>()
-                .shape([3usize])
+                .shape([3u64])
                 .create("xyz")
                 .unwrap();
             ds.write_raw(&[1.0f64, 2.0, 3.0]).unwrap();
@@ -3287,7 +3822,7 @@ mod integration_tests {
 
         {
             let file = H5File::open(&path).unwrap();
-            let names = file.dataset_names();
+            let names = file.dataset_names().unwrap();
             assert!(names.contains(&"sensors/accel/xyz".to_string()));
 
             let ds = file.dataset("sensors/accel/xyz").unwrap();
@@ -3344,7 +3879,7 @@ mod h5py_compat_tests {
             // Contiguous
             let ds = file
                 .new_dataset::<f64>()
-                .shape([3usize, 4])
+                .shape([3u64, 4])
                 .create("matrix")
                 .unwrap();
             let data: Vec<f64> = (0..12).map(|i| i as f64).collect();
@@ -3353,7 +3888,7 @@ mod h5py_compat_tests {
             // Chunked + compressed
             let ds2 = file
                 .new_dataset::<i32>()
-                .shape([0usize, 2])
+                .shape([0u64, 2])
                 .chunk(&[1, 2])
                 .max_shape(&[None, Some(2)])
                 .deflate(6)
@@ -3362,7 +3897,7 @@ mod h5py_compat_tests {
             for i in 0..5u64 {
                 let vals: Vec<i32> = vec![i as i32 * 2, i as i32 * 2 + 1];
                 let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-                ds2.write_chunk(i as usize, &raw).unwrap();
+                ds2.write_chunk(i, &raw).unwrap();
             }
             ds2.extend(&[5, 2]).unwrap();
 
@@ -3370,7 +3905,7 @@ mod h5py_compat_tests {
             let grp = file.create_group("meta").unwrap();
             let ds3 = grp
                 .new_dataset::<u8>()
-                .shape([4usize])
+                .shape([4u64])
                 .create("flags")
                 .unwrap();
             ds3.write_raw(&[1u8, 0, 1, 0]).unwrap();
@@ -3426,14 +3961,14 @@ mod h5py_compat_tests {
         let file = H5File::open(path).unwrap();
 
         let ds = file.dataset("data").unwrap();
-        assert_eq!(ds.shape(), vec![4, 5]);
+        assert_eq!(ds.shape().unwrap(), vec![4, 5]);
         let data = ds.read_raw::<f64>().unwrap();
         assert_eq!(data.len(), 20);
         assert!((data[0]).abs() < 1e-10);
         assert!((data[19] - 19.0).abs() < 1e-10);
 
         let ds2 = file.dataset("images").unwrap();
-        assert_eq!(ds2.shape(), vec![3, 64, 64]);
+        assert_eq!(ds2.shape().unwrap(), vec![3, 64, 64]);
         let images = ds2.read_raw::<u16>().unwrap();
         assert_eq!(images.len(), 3 * 64 * 64);
     }

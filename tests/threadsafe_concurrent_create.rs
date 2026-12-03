@@ -85,7 +85,7 @@ fn concurrent_create_append_metadata_distinct_datasets() {
                         let ds = file
                             .new_dataset::<i32>()
                             .shape([0])
-                            .chunk(&[CHUNK])
+                            .chunk(&[CHUNK as u64])
                             .max_shape(&[None])
                             .create(&format!("ds{k}"))
                             .unwrap_or_else(|e| panic!("create ds{k}: {e}"));
@@ -230,6 +230,7 @@ fn concurrent_create_same_name_yields_one_dataset() {
         let file = H5File::open(&path).unwrap();
         let dup_links = file
             .dataset_names()
+            .unwrap()
             .into_iter()
             .filter(|n| n.trim_start_matches('/') == "dup")
             .count();

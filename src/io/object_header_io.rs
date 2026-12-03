@@ -14,27 +14,30 @@
 //! `H5O_MSG_FLAG_SHARED` bit is set holds a pointer, not a body, and its
 //! first byte is a version a message decoder happily reads as its own. The
 //! substitution therefore happens here too, once, before the header is handed
-//! out: after [`read_object_header_full`] returns, every message body is
-//! literal and every shared flag is clear, so no downstream decoder can be
-//! given a pointer to parse.
+//! out: after [`read_object_header_full`] returns, every message body but an
+//! attribute's is literal and its shared flag is clear, so no downstream
+//! decoder can be given a pointer to parse. An attribute is resolved when its
+//! store is read, by [`decode_attribute`].
 
-use crate::format::bytes::read_le_uint as read_uint;
-use crate::format::fractal_heap::{
-    collect_managed_blocks, read_heap_object, FractalHeapHeader, HeapId,
+use crate::format::dense_attr::read_dense_attribute_records;
+use crate::format::fractal_heap::{collect_readable_blocks, FractalHeapHeader, HeapId};
+use crate::format::messages::attribute::{
+    AttributeEntry, ATTR_FLAG_SPACE_SHARED, ATTR_FLAG_TYPE_SHARED,
 };
-use crate::format::messages::attribute::{ATTR_FLAG_SPACE_SHARED, ATTR_FLAG_TYPE_SHARED};
+use crate::format::messages::continuation::ContinuationMessage;
 use crate::format::messages::datatype::{DatatypeMessage, DatatypeNodeVersion};
 use crate::format::messages::shared::{MessageStorage, MSG_FLAG_SHARED};
 use crate::format::messages::MSG_FLAG_SHAREABLE;
 use crate::format::messages::{
-    MSG_ATTRIBUTE, MSG_DATASPACE, MSG_DATATYPE, MSG_LINK, MSG_LINK_INFO, MSG_NULL,
-    MSG_OBJ_HEADER_CONTINUATION, MSG_SYMBOL_TABLE,
+    MSG_ATTRIBUTE, MSG_DATASPACE, MSG_DATATYPE, MSG_NULL, MSG_OBJ_HEADER_CONTINUATION,
 };
-use crate::format::object_header::{ObjectHeader, ObjectHeaderMessage};
-use crate::format::sohm::{SharedLocation, SharedMessagePointer};
-use crate::format::BlockReader;
+use crate::format::object_header::{
+    decode_chunk_messages, sharable_message, ObjectHeader, ObjectHeaderMessage,
+};
+use crate::format::sohm::{SharedLocation, SharedMessagePointer, SOHM_HEAP_ID_LEN};
 use crate::format::{FormatError, UNDEF_ADDR};
-use crate::io::file_handle::FileHandle;
+use crate::io::file_handle::{FileHandle, LoadError};
+use crate::io::reader::{AttrForm, HandleBlockReader};
 use crate::io::{FileMeta, IoResult};
 
 /// Bound on the number of continuation blocks followed per header.
@@ -65,15 +68,16 @@ const MAX_SHARED_DEPTH: usize = 8;
 ///
 /// Nested continuations are followed; the total block count is bounded.
 ///
-/// Every message of the returned header holds its literal body: a message
-/// stored shared (`H5O_MSG_FLAG_SHARED`) has been resolved through the SOHM
-/// heap or its committed object header and its flag cleared, so no caller can
-/// hand a shared pointer to a message decoder.
+/// Every message of the returned header but an attribute holds its literal
+/// body: a message stored shared (`H5O_MSG_FLAG_SHARED`) has been resolved
+/// through the SOHM heap or its committed object header and its flag cleared,
+/// so no caller can hand a shared pointer to a message decoder. Attributes are
+/// as stored, for [`decode_attribute`].
 pub(crate) fn read_object_header_full(
     handle: &FileHandle,
     meta: &FileMeta,
     addr: u64,
-) -> IoResult<ObjectHeader> {
+) -> IoResult<(ObjectHeader, crate::format::ObjectFormat)> {
     read_object_header_at(handle, meta, addr, 0)
 }
 
@@ -94,8 +98,8 @@ pub(crate) fn read_object_header_with_blocks(
     meta: &FileMeta,
     addr: u64,
 ) -> IoResult<(ObjectHeader, HeaderBlocks)> {
-    let (mut header, blocks) = read_header_chain(handle, meta, addr)?;
-    resolve_shared_messages(handle, meta, &mut header, addr, 0)?;
+    let (mut header, blocks, format) = read_header_chain(handle, meta, addr)?;
+    resolve_shared_messages(handle, meta, &mut header, addr, format, 0)?;
     Ok((header, blocks))
 }
 
@@ -109,11 +113,11 @@ pub(crate) fn read_header_message_storage(
     handle: &FileHandle,
     meta: &FileMeta,
     addr: u64,
-) -> IoResult<Vec<(u8, MessageStorage)>> {
-    let (header, _) = read_header_chain(handle, meta, addr)?;
+) -> IoResult<Vec<(u16, MessageStorage)>> {
+    let (header, _, _) = read_header_chain(handle, meta, addr)?;
     let mut out = Vec::new();
     for msg in &header.messages {
-        let storage = if msg.flags & MSG_FLAG_SHARED != 0 {
+        let storage = if msg.stored_shared() {
             MessageStorage::Shared(SharedMessagePointer::decode(&msg.data, &meta.ctx)?.location)
         } else if msg.flags & MSG_FLAG_SHAREABLE != 0 {
             MessageStorage::Shareable
@@ -141,8 +145,8 @@ pub(crate) fn read_header_message_flags(
     handle: &FileHandle,
     meta: &FileMeta,
     addr: u64,
-) -> IoResult<Vec<(u8, u8)>> {
-    let (header, _) = read_header_chain(handle, meta, addr)?;
+) -> IoResult<Vec<(u16, u8)>> {
+    let (header, _, _) = read_header_chain(handle, meta, addr)?;
     Ok(header
         .messages
         .iter()
@@ -156,15 +160,14 @@ pub(crate) fn read_header_message_flags(
 ///
 /// Read through [`read_object_header_full`], not the raw chain its two
 /// neighbours above use, precisely because a stored-shared datatype must be
-/// followed: the version that describes the object is the committed type's
-/// own, which is what `H5O__shared_debug` makes `h5debug` print too
-/// (H5Oshared.c:682-706).
+/// followed: the version that describes the object is the one the committed
+/// type's own header carries.
 pub(crate) fn read_header_datatype_versions(
     handle: &FileHandle,
     meta: &FileMeta,
     addr: u64,
 ) -> IoResult<Vec<DatatypeNodeVersion>> {
-    let header = read_object_header_full(handle, meta, addr)?;
+    let (header, _) = read_object_header_full(handle, meta, addr)?;
     let msg = header
         .messages
         .iter()
@@ -177,19 +180,22 @@ pub(crate) fn read_header_datatype_versions(
     Ok(DatatypeMessage::decode_versions(&msg.data)?)
 }
 
-/// The times the object header at `addr` records, wherever its version keeps
-/// them — see [`ObjectHeader::recorded_times`].
+/// Whether the object header at `addr` tracks its times, in the place its
+/// version keeps them; see [`ObjectHeader::header_times`].
 ///
 /// Read from the raw chain like its two neighbours above: a version-1 header
 /// keeps its time in a message, and the resolving read path is one more thing
 /// between the bytes and the answer than this question needs.
-pub(crate) fn read_header_recorded_times(
+pub(crate) fn read_header_tracks_times(
     handle: &FileHandle,
     meta: &FileMeta,
     addr: u64,
-) -> IoResult<Option<crate::format::object_header::ObjectTimes>> {
-    let (header, _) = read_header_chain(handle, meta, addr)?;
-    Ok(header.recorded_times())
+) -> IoResult<bool> {
+    let stored = read_stored_header(handle, meta, addr)?;
+    Ok(!matches!(
+        stored.header.header_times(stored.format)?,
+        crate::format::object_header::HeaderTimes::Untracked
+    ))
 }
 
 /// One message of a superblock extension, kept as it was read.
@@ -197,48 +203,39 @@ pub(crate) fn read_header_recorded_times(
 /// Uninterpreted on purpose: what a rewrite must reproduce is the message, not
 /// this crate's understanding of it, so a type it has no decoder for survives
 /// exactly as one it does.
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) struct ExtensionMessage {
-    pub msg_type: u8,
+    pub msg_type: u16,
     pub flags: u8,
     pub body: Vec<u8>,
 }
 
-/// Every message of the superblock extension at `addr` that a rewrite must
-/// carry, and every block the extension's header chain occupies.
+/// Every message of the superblock extension at `addr`, and every block the
+/// extension's header chain occupies.
 ///
 /// Read from the raw chain rather than from the decoded
 /// [`SuperblockExtension`](crate::io::reader::SuperblockExtension): that view
 /// keeps only the four messages this crate models, so re-emitting from it
-/// would silently drop any other the file holds. Three are left out here
+/// would silently drop any other the file holds. Two are left out here
 /// because they are structure, not content — the continuation message that
-/// names the next block, the null message that is free space inside one, and
-/// the shared-message table, whose storage the caller lays out afresh and
-/// whose address it therefore recomputes.
+/// names the next block, and the null message that is free space inside one.
 pub(crate) fn superblock_extension_messages(
     handle: &FileHandle,
     meta: &FileMeta,
     addr: u64,
 ) -> IoResult<(Vec<ExtensionMessage>, HeaderBlocks)> {
-    use crate::format::messages::MSG_SHARED_MESSAGE_TABLE;
-
-    let (header, blocks) = read_header_chain(handle, meta, addr)?;
-    let carried = header
+    let (header, blocks, _) = read_header_chain(handle, meta, addr)?;
+    let messages = header
         .messages
         .iter()
-        .filter(|m| {
-            !matches!(
-                m.msg_type,
-                MSG_NULL | MSG_OBJ_HEADER_CONTINUATION | MSG_SHARED_MESSAGE_TABLE
-            )
-        })
+        .filter(|m| !matches!(m.msg_type, MSG_NULL | MSG_OBJ_HEADER_CONTINUATION))
         .map(|m| ExtensionMessage {
             msg_type: m.msg_type,
             flags: m.flags,
             body: m.data.clone(),
         })
         .collect();
-    Ok((carried, blocks))
+    Ok((messages, blocks))
 }
 
 /// [`read_object_header_full`], with the committed-message indirection depth
@@ -248,10 +245,10 @@ fn read_object_header_at(
     meta: &FileMeta,
     addr: u64,
     depth: usize,
-) -> IoResult<ObjectHeader> {
-    let (mut header, _) = read_header_chain(handle, meta, addr)?;
-    resolve_shared_messages(handle, meta, &mut header, addr, depth)?;
-    Ok(header)
+) -> IoResult<(ObjectHeader, crate::format::ObjectFormat)> {
+    let (mut header, _, format) = read_header_chain(handle, meta, addr)?;
+    resolve_shared_messages(handle, meta, &mut header, addr, format, depth)?;
+    Ok((header, format))
 }
 
 /// Chunk 0 and every continuation block it leads to, flattened into one
@@ -262,18 +259,18 @@ fn read_header_chain(
     handle: &FileHandle,
     meta: &FileMeta,
     addr: u64,
-) -> IoResult<(ObjectHeader, HeaderBlocks)> {
+) -> IoResult<(ObjectHeader, HeaderBlocks, crate::format::ObjectFormat)> {
     // One load: a torn continuation is re-read along with chunk 0, which
     // states its length.
     handle.load_metadata(|| {
         let ctx = &meta.ctx;
-        let mut buf = handle.read_at_most(addr, HEADER_PROBE)?;
-        if let Err(FormatError::BufferTooShort { needed, .. }) = ObjectHeader::decode_any(&buf) {
-            if needed > buf.len() {
-                buf = handle.read_at_most(addr, needed)?;
+        let buf = handle.load_speculative(addr, HEADER_PROBE, |b| {
+            match ObjectHeader::load(b, meta.write_intent) {
+                Err(FormatError::BufferTooShort { needed, .. }) => needed,
+                _ => b.len(),
             }
-        }
-        let (mut header, chunk0_len) = ObjectHeader::decode_any(&buf)?;
+        })?;
+        let (mut header, chunk0_len) = ObjectHeader::load(&buf, meta.write_intent)?;
         let mut blocks = vec![(addr, chunk0_len as u64)];
 
         // A v1 header has no "OHDR" signature; detect by it.
@@ -281,32 +278,39 @@ fn read_header_chain(
         // v2 creation-order tracking is recorded in object-header flag bit 2.
         let track_creation_order = is_v2 && (header.flags & 0x04) != 0;
 
-        let sa = ctx.sizeof_addr as usize;
-        let ss = ctx.sizeof_size as usize;
-
-        // Collect continuation references from a slice of messages.
-        let collect = |msgs: &[ObjectHeaderMessage], out: &mut HeaderBlocks| {
+        let collect = |msgs: &[ObjectHeaderMessage],
+                       out: &mut HeaderBlocks|
+         -> crate::format::FormatResult<()> {
             for msg in msgs {
-                if msg.msg_type == MSG_OBJ_HEADER_CONTINUATION && msg.data.len() >= sa + ss {
-                    let cont_addr = read_uint(&msg.data, sa);
-                    let cont_len = read_uint(&msg.data[sa..], ss);
-                    out.push((cont_addr, cont_len));
+                if msg.msg_type == MSG_OBJ_HEADER_CONTINUATION {
+                    let (cont, _) = ContinuationMessage::decode(&msg.data, ctx)?;
+                    out.push((cont.offset, cont.length));
                 }
             }
+            Ok(())
         };
 
         let mut pending: HeaderBlocks = Vec::new();
-        collect(&header.messages, &mut pending);
+        collect(&header.messages, &mut pending)?;
 
         let mut visited = std::collections::HashSet::new();
         let mut blocks_read = 0usize;
 
-        while let Some((cont_addr, cont_len)) = pending.pop() {
-            if cont_addr == UNDEF_ADDR || cont_addr == 0 || cont_len == 0 {
-                continue;
+        let mut next = 0;
+        while let Some(&(cont_addr, cont_len)) = pending.get(next) {
+            next += 1;
+            if cont_addr == addr {
+                return Err(FormatError::InvalidData(format!(
+                    "a continuation message names the header's own chunk 0 at {addr:#x}: \
+                     incorrect cache entry type"
+                ))
+                .into());
             }
+            // A chunk already loaded comes back from the cache as it is, so
+            // it loads once; 2.0 refuses it instead (H5Oint.c:1064 at
+            // eeba6ab8), 1.14.6 only asserts.
             if !visited.insert(cont_addr) {
-                continue; // already followed — guard against cycles
+                continue;
             }
             blocks_read += 1;
             if blocks_read > MAX_CONT_BLOCKS {
@@ -316,70 +320,228 @@ fn read_header_chain(
             // The continuation message states the chunk's exact length, and a v2
             // chunk's checksum covers exactly that image: a short read would check
             // a different buffer than the writer hashed.
-            let cont_buf = handle.read_at(cont_addr, cont_len as usize)?;
+            let cont_buf = handle.read_at(cont_addr, cont_len)?;
             blocks.push((cont_addr, cont_len));
             let mut new_msgs = Vec::new();
-            parse_continuation_block(&cont_buf, is_v2, track_creation_order, &mut new_msgs)?;
-            collect(&new_msgs, &mut pending);
+            parse_continuation_block(
+                &cont_buf,
+                is_v2,
+                track_creation_order,
+                meta.write_intent,
+                &mut new_msgs,
+            )?;
+            collect(&new_msgs, &mut pending)?;
             header.messages.extend(new_msgs);
         }
 
-        Ok((header, blocks))
+        let format = if is_v2 {
+            crate::format::ObjectFormat::Modern
+        } else {
+            crate::format::ObjectFormat::Legacy
+        };
+        Ok((header, blocks, format))
     })
 }
 
-/// Why the object at `addr` cannot keep its bytes across a rewrite of the
-/// file's shared-message table, or `None` when it can.
-///
-/// A rewritten table reassigns every heap ID in the file, so an object left
-/// untouched must be one that names no heap object. Two things disqualify it:
-///
-/// * It resolves something through the heap. Both forms libhdf5 stores count —
-///   a whole message replaced by a pointer (`H5O_MSG_FLAG_SHARED`), and the
-///   datatype or dataspace of an attribute, whose pointer sits inside the
-///   attribute body and is flagged there instead
-///   (`H5O_ATTR_FLAG_TYPE_SHARED` / `H5O_ATTR_FLAG_SPACE_SHARED`). A pointer
-///   to a *committed* object header is not one of these: it names an object,
-///   not a heap object, and survives the heap being rebuilt.
-/// * It names other objects. Everything below a preserved group keeps its
-///   bytes with it, and this reopen never walked that subtree — the object is
-///   preserved precisely because the walk could not model it — so nothing here
-///   can say whether anything down there shares.
-///
-/// The reopen asks this of every object it will keep by its bytes, which is
-/// the one thing a rebuilt shared-message table can break.
-pub(crate) fn blocks_shared_message_rebuild(
+/// The chunks of the header at `addr` that loading it with the file open for
+/// writing changes, each with its address and the image libhdf5 writes back
+/// over it when the file closes; see
+/// [`chunks_dirtied_by_load`](crate::format::object_header::chunks_dirtied_by_load).
+pub(crate) fn chunks_dirtied_by_load(
     handle: &FileHandle,
     meta: &FileMeta,
     addr: u64,
-) -> IoResult<Option<&'static str>> {
-    let (header, _) = read_header_chain(handle, meta, addr)?;
-    let in_heap = |bytes: &[u8]| {
-        SharedMessagePointer::decode(bytes, &meta.ctx)
-            .is_ok_and(|p| p.location == SharedLocation::Sohm)
-    };
-    for msg in &header.messages {
-        if msg.flags & MSG_FLAG_SHARED != 0 && in_heap(&msg.data) {
-            return Ok(Some("holds a shared object header message"));
-        }
-        if msg.msg_type == MSG_ATTRIBUTE
-            && shared_attribute_fields(&msg.data)
-                .into_iter()
-                .flatten()
-                .any(in_heap)
+) -> IoResult<Vec<(u64, Vec<u8>)>> {
+    let (_, blocks, _) = read_header_chain(handle, meta, addr)?;
+    let images = blocks
+        .iter()
+        .map(|&(at, len)| handle.read_at(at, len))
+        .collect::<std::io::Result<Vec<_>>>()?;
+    Ok(
+        crate::format::object_header::chunks_dirtied_by_load(&images)?
+            .into_iter()
+            .map(|(i, image)| (blocks[i].0, image))
+            .collect(),
+    )
+}
+
+/// An object header exactly as stored: shared messages unresolved, and the
+/// hard link count read from wherever the header's version keeps it.
+pub(crate) struct StoredHeader {
+    pub header: ObjectHeader,
+    pub blocks: HeaderBlocks,
+    pub format: crate::format::ObjectFormat,
+    pub nlink: u32,
+}
+
+/// Read the object header at `addr` as stored.
+pub(crate) fn read_stored_header(
+    handle: &FileHandle,
+    meta: &FileMeta,
+    addr: u64,
+) -> IoResult<StoredHeader> {
+    let (header, blocks, _) = read_header_chain(handle, meta, addr)?;
+    let (format, nlink) = stored_link_count(handle, &header, addr)?;
+    Ok(StoredHeader {
+        header,
+        blocks,
+        format,
+        nlink,
+    })
+}
+
+/// The hard link count `header`, read at `addr`, records: the version-1
+/// prefix field, or a version-2 header's Object Reference Count message,
+/// which `H5O__link_oh` writes only for a count above one. Loading the header
+/// decodes every such message and keeps the last (`H5O__chunk_deserialize`).
+pub(crate) fn stored_link_count(
+    handle: &FileHandle,
+    header: &ObjectHeader,
+    addr: u64,
+) -> IoResult<(crate::format::ObjectFormat, u32)> {
+    use crate::format::messages::MSG_OBJ_REF_COUNT;
+    use crate::format::object_header::OHDR_SIGNATURE;
+    use crate::format::ObjectFormat;
+    let prefix = handle.read_at(addr, 8)?;
+    Ok(if prefix[..4] == OHDR_SIGNATURE {
+        let mut nlink = 1;
+        for m in header
+            .messages
+            .iter()
+            .filter(|m| m.msg_type == MSG_OBJ_REF_COUNT)
         {
-            return Ok(Some(
-                "holds an attribute whose datatype or dataspace is a shared object header \
-                 message",
-            ));
+            nlink = match m.data.get(..5) {
+                Some(&[0, a, b, c, d]) => u32::from_le_bytes([a, b, c, d]),
+                _ => {
+                    return Err(FormatError::InvalidData(format!(
+                        "the object header at {addr:#x} has a reference count message \
+                         that does not decode"
+                    ))
+                    .into())
+                }
+            };
         }
-        if matches!(msg.msg_type, MSG_LINK | MSG_LINK_INFO | MSG_SYMBOL_TABLE) {
-            return Ok(Some(
-                "names objects of its own, which would keep their bytes with it",
-            ));
+        (ObjectFormat::Modern, nlink)
+    } else {
+        let nlink = u32::from_le_bytes([prefix[4], prefix[5], prefix[6], prefix[7]]);
+        (ObjectFormat::Legacy, nlink)
+    })
+}
+
+/// What the object at `addr` holds of the file's shared-message table.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct SharedMessageUse {
+    /// What its own messages hold of the table, as [`held_shares`] lists it.
+    pub(crate) shares: Vec<HeldShare>,
+    /// What its dense attribute storage holds of it; nothing when that storage
+    /// does not read.
+    pub(crate) dense_shares: Vec<HeldShare>,
+    /// Its messages of a shareable class, as stored.
+    pub(crate) stored: Vec<ObjectHeaderMessage>,
+}
+
+/// One thing an object holds of the shared-message table, which the record it
+/// is in counts once.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum HeldShare {
+    /// A pointer to a heap object, by the class it is a message of: a message
+    /// stored as one (`H5O_MSG_FLAG_SHARED`), or the datatype or dataspace
+    /// field of an attribute stored literally (`H5O_ATTR_FLAG_TYPE_SHARED` /
+    /// `H5O_ATTR_FLAG_SPACE_SHARED`).
+    Pointer(u16, [u8; SOHM_HEAP_ID_LEN]),
+    /// A first copy an index records where it stands
+    /// (`H5O_MSG_FLAG_SHAREABLE`): its class, its place among the header's
+    /// messages of that class (`H5O_mesg_loc_t.index`), and its body as stored.
+    InPlace(u16, u16, Vec<u8>),
+}
+
+/// What `messages` hold of the shared-message table.
+pub(crate) fn held_shares(
+    messages: &[ObjectHeaderMessage],
+    ctx: &crate::format::FormatContext,
+) -> Vec<HeldShare> {
+    let mut held = Vec::new();
+    let mut seq: std::collections::HashMap<u16, u16> = std::collections::HashMap::new();
+    for m in messages {
+        let at = seq.entry(m.msg_type).or_default();
+        let index = *at;
+        *at += 1;
+        if m.stored_shared() || m.msg_type == MSG_ATTRIBUTE {
+            held.extend(message_shares(m.msg_type, m.stored_shared(), &m.data, ctx));
+        }
+        if m.flags & MSG_FLAG_SHAREABLE != 0 {
+            held.push(HeldShare::InPlace(m.msg_type, index, m.data.clone()));
         }
     }
-    Ok(None)
+    held
+}
+
+/// The heap pointers a `msg_type` message holds: itself, when `shared` and
+/// in the heap, else an attribute's shared fields.
+pub(crate) fn message_shares(
+    msg_type: u16,
+    shared: bool,
+    data: &[u8],
+    ctx: &crate::format::FormatContext,
+) -> Vec<HeldShare> {
+    let heap_id = |bytes: &[u8]| {
+        SharedMessagePointer::decode(bytes, ctx)
+            .ok()
+            .filter(|p| p.location == SharedLocation::Sohm)
+            .map(|p| p.heap_id)
+    };
+    if shared {
+        return heap_id(data)
+            .map(|id| HeldShare::Pointer(msg_type, id))
+            .into_iter()
+            .collect();
+    }
+    if msg_type != MSG_ATTRIBUTE {
+        return Vec::new();
+    }
+    [MSG_DATATYPE, MSG_DATASPACE]
+        .into_iter()
+        .zip(shared_attribute_fields(data))
+        .filter_map(|(class, field)| {
+            field
+                .and_then(heap_id)
+                .map(|id| HeldShare::Pointer(class, id))
+        })
+        .collect()
+}
+
+/// [`SharedMessageUse`] of the object at `addr`.
+pub(crate) fn shared_message_use(
+    handle: &FileHandle,
+    meta: &FileMeta,
+    addr: u64,
+) -> IoResult<SharedMessageUse> {
+    let (header, _, format) = read_header_chain(handle, meta, addr)?;
+    let dense = AttrForm::of(&header, format, &meta.ctx).and_then(|form| match form {
+        AttrForm::Dense(info) => handle.load_metadata(|| {
+            read_dense_attribute_records(&info, &meta.ctx, &mut HandleBlockReader { handle })?
+                .whole()
+        }),
+        AttrForm::Compact => Ok(Vec::new()),
+    });
+    let dense_shares = dense
+        .map(|records| {
+            records
+                .iter()
+                .flat_map(|r| message_shares(MSG_ATTRIBUTE, r.shared, &r.stored, &meta.ctx))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(SharedMessageUse {
+        shares: held_shares(&header.messages, &meta.ctx),
+        dense_shares,
+        stored: header
+            .messages
+            .iter()
+            .filter(|m| sharable_message(m.msg_type))
+            .cloned()
+            .collect(),
+    })
 }
 
 /// The object header address of the committed (named) datatype the object at
@@ -395,17 +557,15 @@ pub(crate) fn committed_datatype_address(
     meta: &FileMeta,
     addr: u64,
 ) -> IoResult<Option<u64>> {
-    let (header, _) = read_header_chain(handle, meta, addr)?;
-    for msg in &header.messages {
-        if msg.msg_type != MSG_DATATYPE || msg.flags & MSG_FLAG_SHARED == 0 {
-            continue;
-        }
-        let ptr = SharedMessagePointer::decode(&msg.data, &meta.ctx)?;
-        if ptr.location == SharedLocation::Committed {
-            return Ok(Some(ptr.oh_addr));
-        }
+    let (header, _, _) = read_header_chain(handle, meta, addr)?;
+    let Some(msg) = header.messages.iter().find(|m| m.msg_type == MSG_DATATYPE) else {
+        return Ok(None);
+    };
+    if !msg.stored_shared() {
+        return Ok(None);
     }
-    Ok(None)
+    let ptr = SharedMessagePointer::decode(&msg.data, &meta.ctx)?;
+    Ok((ptr.location == SharedLocation::Committed).then_some(ptr.oh_addr))
 }
 
 /// The pointer bytes of whichever of an attribute's datatype and dataspace
@@ -443,83 +603,143 @@ fn shared_attribute_fields(body: &[u8]) -> [Option<&[u8]>; 2] {
     fields().unwrap_or([None, None])
 }
 
-/// Replace every stored-shared message body in `header` with the literal
-/// message it points at, and clear the shared flag.
+/// Replace every stored-shared message body in `header` that is read (see
+/// [`ObjectHeader::read_messages`]) with the literal message it points at, and
+/// clear the shared flag. A later copy keeps its pointer, as libhdf5 never
+/// follows it.
 ///
 /// This is `H5O__shared_decode`'s job in libhdf5, where it runs inside each
 /// message class's decode. The port decodes message bodies lazily from raw
 /// bytes at many call sites, so the substitution happens once here instead:
-/// after this returns, `msg.data` is the message.
+/// after this returns, `msg.data` is the message. Attributes are left as
+/// stored: libhdf5 decodes one only when it is read, so a pointer in one that
+/// does not resolve fails that read and not the object's.
 fn resolve_shared_messages(
     handle: &FileHandle,
     meta: &FileMeta,
     header: &mut ObjectHeader,
     self_addr: u64,
+    format: crate::format::ObjectFormat,
     depth: usize,
 ) -> IoResult<()> {
     // Whole-message sharing: the body is a shared pointer.
     let mut resolved: Vec<(usize, Vec<u8>)> = Vec::new();
-    for (i, msg) in header.messages.iter().enumerate() {
-        if msg.flags & MSG_FLAG_SHARED == 0 {
+    for i in header.read_positions() {
+        let msg = &header.messages[i];
+        if !msg.stored_shared() || msg.msg_type == MSG_ATTRIBUTE {
             continue;
         }
-        let body = resolve_shared_body(
-            handle,
-            meta,
-            msg.msg_type,
-            &msg.data,
-            &header.messages,
-            self_addr,
-            depth,
-        )?;
+        let here = Referrer {
+            messages: &header.messages,
+            addr: self_addr,
+            format,
+        };
+        let (body, _) = resolve_shared_body(handle, meta, msg.msg_type, &msg.data, here, depth)?;
         resolved.push((i, body));
     }
     for (i, body) in resolved {
         header.messages[i].data = body;
         header.messages[i].flags &= !MSG_FLAG_SHARED;
     }
-
-    // Field-level sharing: an attribute whose embedded datatype or dataspace
-    // is shared carries the pointer inside its own body, flagged in the
-    // attribute's flags byte rather than the message's (`H5O__attr_decode`).
-    let mut rewritten: Vec<(usize, Vec<u8>)> = Vec::new();
-    for (i, msg) in header.messages.iter().enumerate() {
-        if msg.msg_type != MSG_ATTRIBUTE {
-            continue;
-        }
-        if let Some(body) = resolve_shared_attribute_fields(
-            handle,
-            meta,
-            &msg.data,
-            &header.messages,
-            self_addr,
-            depth,
-        )? {
-            rewritten.push((i, body));
-        }
-    }
-    for (i, body) in rewritten {
-        header.messages[i].data = body;
-    }
-
     Ok(())
 }
 
-/// Resolve one shared pointer of message type `msg_type` into the literal
-/// message body it names (`H5O__shared_read`).
+/// One attribute message as `H5O__attr_decode` reads it, from either store:
+/// the body is followed first when the message is stored shared, then the
+/// datatype and dataspace its own flags byte says are shared.
 ///
-/// `siblings` are the messages of the header being read, needed for a
-/// committed pointer that names that same header — an attribute whose
-/// datatype is the committed datatype it hangs off.
+/// `siblings`, `self_addr` and `format` are the header the attribute belongs
+/// to, for a committed datatype that is that same object and for the header
+/// its datatype decodes in.
+pub(crate) fn decode_attribute(
+    handle: &FileHandle,
+    meta: &FileMeta,
+    stored: &[u8],
+    shared: bool,
+    siblings: &[ObjectHeaderMessage],
+    self_addr: u64,
+    format: crate::format::ObjectFormat,
+) -> IoResult<AttributeEntry> {
+    let here = Referrer {
+        messages: siblings,
+        addr: self_addr,
+        format,
+    };
+    let whole = shared
+        .then(|| resolve_shared_body(handle, meta, MSG_ATTRIBUTE, stored, here, 0))
+        .transpose()?;
+    let (body, here) = match &whole {
+        Some((body, decoded_in)) => (
+            body.as_slice(),
+            Referrer {
+                format: *decoded_in,
+                ..here
+            },
+        ),
+        None => (stored, here),
+    };
+    let fields = resolve_shared_attribute_fields(handle, meta, body, here, 0)?;
+    let (body, named_type, type_decoded_in) = match &fields {
+        Some(f) => (f.body.as_slice(), f.named_type, f.type_decoded_in),
+        None => (body, None, here.format),
+    };
+    let relaxed = type_decoded_in == crate::format::ObjectFormat::Modern;
+    Ok(AttributeEntry::parse_named(
+        body, &meta.ctx, named_type, relaxed,
+    )?)
+}
+
+/// The object header a shared pointer is read in: its messages, for a
+/// committed pointer back to the header itself, its address and its format.
+#[derive(Clone, Copy)]
+struct Referrer<'a> {
+    messages: &'a [ObjectHeaderMessage],
+    addr: u64,
+    format: crate::format::ObjectFormat,
+}
+
+/// An attribute body with its shared fields replaced by their content.
+struct ResolvedAttributeFields {
+    body: Vec<u8>,
+    /// The committed datatype header the type field pointed to.
+    named_type: Option<u64>,
+    /// The header the datatype decodes in, as [`resolve_shared_body`] says.
+    type_decoded_in: crate::format::ObjectFormat,
+}
+
+/// A shared message's heap read that failed, `torn` when a block of the heap
+/// failed its checksum, which [`FileHandle::load_metadata`] reads again.
+struct SharedLoad {
+    torn: bool,
+    error: FormatError,
+}
+
+impl From<FormatError> for SharedLoad {
+    fn from(error: FormatError) -> Self {
+        Self { torn: false, error }
+    }
+}
+
+impl LoadError for SharedLoad {
+    fn is_checksum_mismatch(&self) -> bool {
+        self.torn || self.error.is_checksum_mismatch()
+    }
+}
+
+/// Resolve one shared pointer of message type `msg_type` into the literal
+/// message body it names (`H5O__shared_read`), with the format of the header
+/// libhdf5 decodes that body in: for a committed message the header holding
+/// it, otherwise `here`, the one the pointer is read in. A committed pointer
+/// back to `here` is answered from its messages — an attribute whose datatype
+/// is the committed datatype it hangs off.
 fn resolve_shared_body(
     handle: &FileHandle,
     meta: &FileMeta,
-    msg_type: u8,
+    msg_type: u16,
     ptr_bytes: &[u8],
-    siblings: &[ObjectHeaderMessage],
-    self_addr: u64,
+    here: Referrer<'_>,
     depth: usize,
-) -> IoResult<Vec<u8>> {
+) -> IoResult<(Vec<u8>, crate::format::ObjectFormat)> {
     let invalid = |msg: String| crate::io::IoError::Format(FormatError::InvalidData(msg));
 
     if depth >= MAX_SHARED_DEPTH {
@@ -542,42 +762,53 @@ fn resolve_shared_body(
                 ))
             })?;
             let handle: &FileHandle = handle;
-            handle.load_metadata(|| {
-                // The heap header's length depends only on the address/length
-                // widths and the filter pipeline it may carry; a bounded prefix
-                // covers it, as it does for dense link storage.
-                let hdr_buf = handle.read_at_most(heap_addr, 512)?;
-                let fh_header = FractalHeapHeader::decode(&hdr_buf, &meta.ctx)?;
-                let mut br = HandleBlockReader { handle };
-                // The same heap-ID reader dense links and dense attributes use: a
-                // shared message can be managed, tiny or huge exactly as any other
-                // heap object can, and the ID says which.
-                let id = HeapId::parse(&ptr.heap_id, &fh_header, &meta.ctx)?;
-                let blocks = collect_managed_blocks(&fh_header, &meta.ctx, &mut br)?;
-                Ok(read_heap_object(
-                    &id, &fh_header, &meta.ctx, &blocks, &mut br,
-                )?)
-            })
+            let body = handle
+                .load_metadata(|| {
+                    let mut br = HandleBlockReader { handle };
+                    let fh_header = FractalHeapHeader::read(heap_addr, &meta.ctx, &mut br)?;
+                    // The same heap-ID reader dense links and dense attributes use: a
+                    // shared message can be managed, tiny or huge exactly as any other
+                    // heap object can, and the ID says which.
+                    let id = HeapId::parse(&ptr.heap_id, &fh_header, &meta.ctx)?;
+                    let blocks = collect_readable_blocks(&fh_header, &meta.ctx, &mut br);
+                    blocks
+                        .object(&id, &fh_header, &meta.ctx, &mut br)
+                        .map_err(|error| SharedLoad {
+                            torn: blocks.checksum_mismatch(),
+                            error,
+                        })
+                })
+                .map_err(|e| crate::io::IoError::from(e.error))?;
+            Ok((body, here.format))
         }
         SharedLocation::Committed => {
-            let pick = |msgs: &[ObjectHeaderMessage]| {
-                msgs.iter()
-                    .find(|m| m.msg_type == msg_type && m.flags & MSG_FLAG_SHARED == 0)
-                    .map(|m| m.data.clone())
-            };
-            let found = if ptr.oh_addr == self_addr {
-                pick(siblings)
+            let target;
+            let there = if ptr.oh_addr == here.addr {
+                here
             } else {
-                let target = read_object_header_at(handle, meta, ptr.oh_addr, depth + 1)?;
-                pick(&target.messages)
+                let (header, _, format) = read_header_chain(handle, meta, ptr.oh_addr)?;
+                target = header;
+                Referrer {
+                    messages: &target.messages,
+                    addr: ptr.oh_addr,
+                    format,
+                }
             };
-            found.ok_or_else(|| {
-                invalid(format!(
-                    "object header at {:#x} holds no message of type {msg_type:#04x} for a \
+            let msg = there
+                .messages
+                .iter()
+                .find(|m| m.msg_type == msg_type)
+                .ok_or_else(|| {
+                    invalid(format!(
+                        "object header at {:#x} holds no message of type {msg_type:#04x} for a \
                      committed shared message",
-                    ptr.oh_addr
-                ))
-            })
+                        ptr.oh_addr
+                    ))
+                })?;
+            if msg.stored_shared() {
+                return resolve_shared_body(handle, meta, msg_type, &msg.data, there, depth + 1);
+            }
+            Ok((msg.data.clone(), there.format))
         }
         // `H5O__shared_read` asserts the message is stored shared; a file that
         // flags a message shared and then says it is not is corrupt.
@@ -600,10 +831,9 @@ fn resolve_shared_attribute_fields(
     handle: &FileHandle,
     meta: &FileMeta,
     body: &[u8],
-    siblings: &[ObjectHeaderMessage],
-    self_addr: u64,
+    here: Referrer<'_>,
     depth: usize,
-) -> IoResult<Option<Vec<u8>>> {
+) -> IoResult<Option<ResolvedAttributeFields>> {
     if body.len() < 8 || body[0] < 2 {
         return Ok(None);
     }
@@ -626,24 +856,18 @@ fn resolve_shared_attribute_fields(
         }));
     }
 
-    let resolve = |handle: &FileHandle, msg_type: u8, range: std::ops::Range<usize>| {
-        resolve_shared_body(
-            handle,
-            meta,
-            msg_type,
-            &body[range],
-            siblings,
-            self_addr,
-            depth,
-        )
+    let resolve = |handle: &FileHandle, msg_type: u16, range: std::ops::Range<usize>| {
+        resolve_shared_body(handle, meta, msg_type, &body[range], here, depth)
     };
-    let datatype = if flags & ATTR_FLAG_TYPE_SHARED != 0 {
-        resolve(handle, MSG_DATATYPE, name_end..dt_end)?
+    let ((datatype, type_decoded_in), named_type) = if flags & ATTR_FLAG_TYPE_SHARED != 0 {
+        let ptr = SharedMessagePointer::decode(&body[name_end..dt_end], &meta.ctx)?;
+        let named = (ptr.location == SharedLocation::Committed).then_some(ptr.oh_addr);
+        (resolve(handle, MSG_DATATYPE, name_end..dt_end)?, named)
     } else {
-        body[name_end..dt_end].to_vec()
+        ((body[name_end..dt_end].to_vec(), here.format), None)
     };
     let dataspace = if flags & ATTR_FLAG_SPACE_SHARED != 0 {
-        resolve(handle, MSG_DATASPACE, dt_end..ds_end)?
+        resolve(handle, MSG_DATASPACE, dt_end..ds_end)?.0
     } else {
         body[dt_end..ds_end].to_vec()
     };
@@ -660,15 +884,19 @@ fn resolve_shared_attribute_fields(
     let mut out = Vec::with_capacity(hdr_len + name_size + datatype.len() + dataspace.len());
     out.extend_from_slice(&body[..hdr_len]);
     // The spliced-in bodies are literal, so the attribute is no longer sharing
-    // either field.
-    out[1] = 0;
+    // either field; any other bit stays for the decode to refuse.
+    out[1] = flags & !(ATTR_FLAG_TYPE_SHARED | ATTR_FLAG_SPACE_SHARED);
     out[4..6].copy_from_slice(&dt_len.to_le_bytes());
     out[6..8].copy_from_slice(&ds_len.to_le_bytes());
     out.extend_from_slice(&body[hdr_len..name_end]);
     out.extend_from_slice(&datatype);
     out.extend_from_slice(&dataspace);
     out.extend_from_slice(&body[ds_end..]);
-    Ok(Some(out))
+    Ok(Some(ResolvedAttributeFields {
+        body: out,
+        named_type,
+        type_decoded_in,
+    }))
 }
 
 /// Parse the messages out of a single object-header continuation block.
@@ -684,9 +912,10 @@ fn parse_continuation_block(
     cont_buf: &[u8],
     is_v2: bool,
     track_creation_order: bool,
+    write_intent: bool,
     out: &mut Vec<ObjectHeaderMessage>,
 ) -> crate::format::FormatResult<()> {
-    if is_v2 {
+    let (format, area) = if is_v2 {
         // "OCHK"(4) signature + messages + checksum(4).
         if cont_buf.len() < 8 {
             return Err(FormatError::BufferTooShort {
@@ -711,56 +940,12 @@ fn parse_continuation_block(
                 computed,
             });
         }
-        let mut pos = 4; // skip "OCHK" signature
-                         // v2 message header: type(1) + size(2) + flags(1) [+ crt_order(2)]
-        let hdr_size = if track_creation_order { 6 } else { 4 };
-        while pos + hdr_size <= msgs_end {
-            let msg_type = cont_buf[pos];
-            let data_size = u16::from_le_bytes([cont_buf[pos + 1], cont_buf[pos + 2]]) as usize;
-            let msg_flags = cont_buf[pos + 3];
-            let creation_index = if track_creation_order {
-                u16::from_le_bytes([cont_buf[pos + 4], cont_buf[pos + 5]])
-            } else {
-                0
-            };
-            pos += hdr_size;
-            if pos + data_size > msgs_end {
-                break;
-            }
-            if msg_type != 0 {
-                out.push(ObjectHeaderMessage {
-                    msg_type,
-                    flags: msg_flags,
-                    creation_index,
-                    data: cont_buf[pos..pos + data_size].to_vec(),
-                });
-            }
-            pos += data_size;
-        }
+        (crate::format::ObjectFormat::Modern, &cont_buf[4..msgs_end])
     } else {
-        // v1 continuation: bare messages, 8-byte aligned, no prefix.
-        let mut pos = 0;
-        while pos + 8 <= cont_buf.len() {
-            let msg_type = u16::from_le_bytes([cont_buf[pos], cont_buf[pos + 1]]);
-            let data_size = u16::from_le_bytes([cont_buf[pos + 2], cont_buf[pos + 3]]) as usize;
-            let msg_flags = cont_buf[pos + 4];
-            pos += 8; // type(2) + size(2) + flags(1) + reserved(3)
-            if pos + data_size > cont_buf.len() {
-                break;
-            }
-            if msg_type != 0 {
-                out.push(ObjectHeaderMessage {
-                    msg_type: msg_type as u8,
-                    flags: msg_flags,
-                    // A version-1 message envelope has no creation index.
-                    creation_index: 0,
-                    data: cont_buf[pos..pos + data_size].to_vec(),
-                });
-            }
-            pos += data_size;
-            pos = (pos + 7) & !7; // v1 8-byte alignment
-        }
-    }
+        (crate::format::ObjectFormat::Legacy, cont_buf)
+    };
+    let messages = decode_chunk_messages(format, track_creation_order, area, write_intent)?;
+    out.extend(messages.into_iter().filter(|m| m.msg_type != MSG_NULL));
     Ok(())
 }
 
@@ -773,34 +958,54 @@ fn parse_continuation_block(
 /// at this point never passed through the resolver, and decoding its bytes as
 /// a datatype would read `H5O_shared_t`'s version byte as a version and class
 /// of its own rather than fail.
+///
+/// `addr` and `format` are the object header `msg` was read out of.
 pub(crate) fn read_datatype_message(
     handle: &FileHandle,
     meta: &FileMeta,
     msg: &ObjectHeaderMessage,
+    addr: u64,
+    format: crate::format::ObjectFormat,
 ) -> IoResult<DatatypeMessage> {
-    if msg.flags & MSG_FLAG_SHARED != 0 {
+    let modern = |format| format == crate::format::ObjectFormat::Modern;
+    if msg.stored_shared() {
         // Not reachable through `read_object_header_full`; a caller that
         // assembled the message some other way gets told, not mis-decoded.
-        let body = resolve_shared_body(handle, meta, msg.msg_type, &msg.data, &[], UNDEF_ADDR, 0)?;
-        let (dt, _) = DatatypeMessage::decode(&body, &meta.ctx)?;
+        let here = Referrer {
+            messages: &[],
+            addr: UNDEF_ADDR,
+            format,
+        };
+        let (body, decoded_in) =
+            resolve_shared_body(handle, meta, msg.msg_type, &msg.data, here, 0)?;
+        let (dt, _) =
+            DatatypeMessage::decode_in(&body, || Ok::<_, FormatError>(modern(decoded_in)))?;
         return Ok(dt);
     }
-    let (dt, _) = DatatypeMessage::decode(&msg.data, &meta.ctx)?;
+    let (dt, _) = DatatypeMessage::decode_in(&msg.data, || {
+        datatype_decoded_in(handle, meta, addr).map(modern)
+    })?;
     Ok(dt)
 }
 
-/// A [`BlockReader`] over the file handle, for the fractal heaps a shared
-/// message index keeps its bodies in.
-struct HandleBlockReader<'a> {
-    handle: &'a FileHandle,
-}
-
-impl BlockReader for HandleBlockReader<'_> {
-    fn read_block(&mut self, offset: u64, len: usize) -> crate::format::FormatResult<Vec<u8>> {
-        self.handle.read_at(offset, len).map_err(|e| {
-            FormatError::InvalidData(format!(
-                "fractal heap block read failed at {offset:#x}: {e}"
-            ))
-        })
+/// The format of the header libhdf5 decodes the datatype message of the
+/// object at `addr` in, which [`read_object_header_full`] no longer shows once
+/// it has put a committed type's body in place of the pointer to it.
+fn datatype_decoded_in(
+    handle: &FileHandle,
+    meta: &FileMeta,
+    addr: u64,
+) -> IoResult<crate::format::ObjectFormat> {
+    let (header, _, format) = read_header_chain(handle, meta, addr)?;
+    match header.messages.iter().find(|m| m.msg_type == MSG_DATATYPE) {
+        Some(msg) if msg.stored_shared() => {
+            let here = Referrer {
+                messages: &header.messages,
+                addr,
+                format,
+            };
+            Ok(resolve_shared_body(handle, meta, MSG_DATATYPE, &msg.data, here, 0)?.1)
+        }
+        _ => Ok(format),
     }
 }

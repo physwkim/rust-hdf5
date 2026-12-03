@@ -14,7 +14,9 @@
 
 use crate::format::bytes::{read_le_addr as read_addr, read_le_uint as read_size};
 use crate::format::checksum::checksum_metadata;
-use crate::format::{BlockReader, FormatContext, FormatError, FormatResult, UNDEF_ADDR};
+use crate::format::{
+    BlockReader, FormatContext, FormatError, FormatResult, WalkedBlocks, UNDEF_ADDR,
+};
 
 /// Signature for the B-tree v2 header.
 pub const BTHD_SIGNATURE: [u8; 4] = *b"BTHD";
@@ -45,6 +47,9 @@ pub const BT2_MERGE_PERCENT: u8 = 40;
 /// Record type: indirectly accessed, unfiltered "huge" fractal heap objects
 /// (`H5B2_FHEAP_HUGE_INDIR_ID`).
 pub const BT2_TYPE_FHEAP_HUGE_INDIR: u8 = 1;
+/// Record type: indirectly accessed, filtered "huge" fractal heap objects
+/// (`H5B2_FHEAP_HUGE_FILT_INDIR_ID`).
+pub const BT2_TYPE_FHEAP_HUGE_FILT_INDIR: u8 = 2;
 /// Record type: name index for dense link storage in groups
 /// (`H5B2_GRP_DENSE_NAME_ID`).
 pub const BT2_TYPE_GRP_NAME: u8 = 5;
@@ -140,6 +145,14 @@ pub struct Bt2Header {
 }
 
 impl Bt2Header {
+    /// On-disk length of a header (`H5B2_HEADER_SIZE_FILE`), which depends
+    /// only on the file's address and length widths.
+    pub fn disk_size(ctx: &FormatContext) -> usize {
+        let sa = ctx.sizeof_addr as usize;
+        let ss = ctx.sizeof_size as usize;
+        4 + 1 + 1 + 4 + 2 + 2 + 1 + 1 + sa + 2 + ss + 4
+    }
+
     /// Create a new B-tree v2 header for unfiltered chunk indexing.
     ///
     /// `ndims` is the number of dataset dimensions.
@@ -182,13 +195,7 @@ impl Bt2Header {
 
     /// Compute the encoded size (for pre-allocation).
     pub fn encoded_size(&self, ctx: &FormatContext) -> usize {
-        let sa = ctx.sizeof_addr as usize;
-        let ss = ctx.sizeof_size as usize;
-        // signature(4) + version(1) + type(1) + node_size(4) + record_size(2)
-        // + depth(2) + split_percent(1) + merge_percent(1)
-        // + root_node_addr(sa) + num_records_in_root(2) + total_num_records(ss)
-        // + checksum(4)
-        4 + 1 + 1 + 4 + 2 + 2 + 1 + 1 + sa + 2 + ss + 4
+        Self::disk_size(ctx)
     }
 
     pub fn encode(&self, ctx: &FormatContext) -> Vec<u8> {
@@ -219,7 +226,7 @@ impl Bt2Header {
     pub fn decode(buf: &[u8], ctx: &FormatContext) -> FormatResult<Self> {
         let sa = ctx.sizeof_addr as usize;
         let ss = ctx.sizeof_size as usize;
-        let min_size = 4 + 1 + 1 + 4 + 2 + 2 + 1 + 1 + sa + 2 + ss + 4;
+        let min_size = Self::disk_size(ctx);
 
         if buf.len() < min_size {
             return Err(FormatError::BufferTooShort {
@@ -722,8 +729,135 @@ pub fn walk_btree_v2<R: BlockReader>(
     ctx: &FormatContext,
     reader: &mut R,
 ) -> FormatResult<Bt2Walk> {
+    read_btree_v2_nodes(header, ctx, reader).whole()
+}
+
+/// One node of a v2 B-tree, as a search descends it.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Bt2Node {
+    /// The position in the walk's records of each record this node holds.
+    pub records: Vec<usize>,
+    /// Each child of an internal node, left to right, or why it did not
+    /// read; none for a leaf.
+    pub children: Vec<Result<Bt2Node, String>>,
+}
+
+impl Bt2Node {
+    /// The position of the record `compare` finds equal, searched as
+    /// `H5B2_find` does before it has cached a min or max record (H5B2.c:433
+    /// at eeba6ab8): each node bisected as `H5B2__locate_record` does
+    /// (H5B2int.c:90 at eeba6ab8), a miss descending to the child the
+    /// bisection ends beside. `compare` orders the sought key against the
+    /// record at a position; reaching a child that did not read fails.
+    pub fn find<'a, E>(
+        &'a self,
+        mut compare: impl FnMut(usize) -> Result<std::cmp::Ordering, E>,
+        unread: impl Fn(&'a str) -> E,
+    ) -> Result<Option<usize>, E> {
+        use std::cmp::Ordering;
+        let mut node = self;
+        loop {
+            let (mut lo, mut hi, mut idx) = (0, node.records.len(), 0);
+            let mut cmp = Ordering::Less;
+            while lo < hi && cmp != Ordering::Equal {
+                idx = (lo + hi) / 2;
+                cmp = compare(node.records[idx])?;
+                if cmp == Ordering::Less {
+                    hi = idx;
+                } else {
+                    lo = idx + 1;
+                }
+            }
+            if cmp == Ordering::Equal {
+                return Ok(Some(node.records[idx]));
+            }
+            let child = if cmp == Ordering::Greater {
+                idx + 1
+            } else {
+                idx
+            };
+            node = match node.children.get(child) {
+                None => return Ok(None),
+                Some(Ok(child)) => child,
+                Some(Err(why)) => return Err(unread(why)),
+            };
+        }
+    }
+}
+
+/// A walk of a v2 B-tree that goes on past every node that does not read.
+#[derive(Debug, Default)]
+pub struct Bt2Nodes {
+    /// The records that read, in tree order, packed at `header.record_size`
+    /// bytes each.
+    pub records: Vec<u8>,
+    /// The root, or why it did not read; `None` for an empty tree.
+    pub root: Option<Result<Bt2Node, String>>,
+    node_addrs: Vec<u64>,
+    /// Every node that did not read, in walk order.
+    unread: Vec<FormatError>,
+}
+
+impl Bt2Nodes {
+    /// The walk, or the first node that did not read.
+    pub fn whole(mut self) -> FormatResult<Bt2Walk> {
+        if !self.unread.is_empty() {
+            return Err(self.unread.swap_remove(0));
+        }
+        Ok(Bt2Walk {
+            records: self.records,
+            node_addrs: self.node_addrs,
+        })
+    }
+
+    /// The first node that did not read.
+    pub fn first_unread(&self) -> Option<&FormatError> {
+        self.unread.first()
+    }
+
+    /// Where a walk of the tree in order, as `H5B2__iterate_node` makes one
+    /// (H5B2int.c:1669 at eeba6ab8), meets the first node that does not
+    /// read: how many of `records` it passed, and why that node did not.
+    pub fn walk_stop(&self) -> Option<(usize, &str)> {
+        fn stop<'a>(node: &'a Bt2Node, passed: &mut usize) -> Option<&'a str> {
+            let mut children = node.children.iter();
+            for &at in &node.records {
+                if let Some(why) = children.next().and_then(|c| descend(c, passed)) {
+                    return Some(why);
+                }
+                *passed = at + 1;
+            }
+            children.next().and_then(|c| descend(c, passed))
+        }
+        fn descend<'a>(child: &'a Result<Bt2Node, String>, passed: &mut usize) -> Option<&'a str> {
+            match child {
+                Ok(node) => stop(node, passed),
+                Err(why) => Some(why),
+            }
+        }
+        let mut passed = 0;
+        let why = descend(self.root.as_ref()?, &mut passed)?;
+        Some((passed, why))
+    }
+
+    /// Whether a node that did not read failed its checksum, which a SWMR
+    /// reader reads again (`H5C__load_entry`).
+    pub fn checksum_mismatch(&self) -> bool {
+        self.unread
+            .iter()
+            .any(|e| matches!(e, FormatError::ChecksumMismatch { .. }))
+    }
+}
+
+/// Walk a v2 B-tree, keeping its node shape and going on past every node
+/// that does not read.
+pub fn read_btree_v2_nodes<R: BlockReader>(
+    header: &Bt2Header,
+    ctx: &FormatContext,
+    reader: &mut R,
+) -> Bt2Nodes {
     if header.root_node_addr == UNDEF_ADDR || header.total_num_records == 0 {
-        return Ok(Bt2Walk::default());
+        return Bt2Nodes::default();
     }
     let geo = Bt2Geometry::new(
         header.node_size,
@@ -737,17 +871,25 @@ pub fn walk_btree_v2<R: BlockReader>(
         geo: &geo,
         record_size: header.record_size,
         node_size: header.node_size,
-        out: Bt2Walk::default(),
+        out: Bt2Nodes::default(),
+        read: 0,
+        walked: WalkedBlocks::default(),
     };
-    collector.collect(
+    let root = collector.collect(
         header.root_node_addr,
         header.depth,
         header.num_records_in_root,
-    )?;
-    Ok(collector.out)
+    );
+    let mut out = collector.out;
+    out.root = Some(root.map_err(|e| {
+        let why = e.to_string();
+        out.unread.push(e);
+        why
+    }));
+    out
 }
 
-/// The file, node geometry and record size a [`Bt2Walk`] descent reads
+/// The file, node geometry and record size a [`Bt2Nodes`] descent reads
 /// through, and the accumulator it fills — held together so `collect` takes
 /// only what changes per level: the node's address, its depth, and how many
 /// records it holds.
@@ -757,17 +899,26 @@ struct Bt2Collector<'a, R: BlockReader> {
     geo: &'a Bt2Geometry,
     record_size: u16,
     node_size: u32,
-    out: Bt2Walk,
+    out: Bt2Nodes,
+    /// How many records `out` holds.
+    read: usize,
+    walked: WalkedBlocks,
 }
 
 impl<R: BlockReader> Bt2Collector<'_, R> {
-    fn collect(&mut self, addr: u64, depth: u16, nrec: u16) -> FormatResult<()> {
+    fn collect(&mut self, addr: u64, depth: u16, nrec: u16) -> FormatResult<Bt2Node> {
+        self.walked.enter(addr, "v2 B-tree node")?;
         self.out.node_addrs.push(addr);
-        let buf = self.reader.read_block(addr, self.node_size as usize)?;
+        let buf = self.reader.read_block(addr, u64::from(self.node_size))?;
         if depth == 0 {
             let leaf = Bt2LeafNode::decode(&buf, nrec, self.record_size)?;
             self.out.records.extend_from_slice(&leaf.record_data);
-            return Ok(());
+            let first = self.read;
+            self.read += usize::from(nrec);
+            return Ok(Bt2Node {
+                records: (first..self.read).collect(),
+                children: Vec::new(),
+            });
         }
         let node = Bt2InternalNode::decode(
             &buf,
@@ -789,13 +940,21 @@ impl<R: BlockReader> Bt2Collector<'_, R> {
             .map(|(&a, &n)| (a, n))
             .collect();
         let rec = self.record_size as usize;
+        let mut out = Bt2Node::default();
         for (i, (child_addr, child_nrec)) in children.into_iter().enumerate() {
-            self.collect(child_addr, depth - 1, child_nrec)?;
+            let child = self.collect(child_addr, depth - 1, child_nrec);
+            out.children.push(child.map_err(|e| {
+                let why = e.to_string();
+                self.out.unread.push(e);
+                why
+            }));
             if let Some(record) = node.record_data.get(i * rec..(i + 1) * rec) {
                 self.out.records.extend_from_slice(record);
+                out.records.push(self.read);
+                self.read += 1;
             }
         }
-        Ok(())
+        Ok(out)
     }
 }
 
@@ -810,9 +969,7 @@ pub fn collect_btree_v2_extents<R: BlockReader>(
     ctx: &FormatContext,
     reader: &mut R,
 ) -> FormatResult<Vec<(u64, u64)>> {
-    // The header's on-disk size depends only on the address/length widths, so
-    // a generous prefix read covers it.
-    let buf = reader.read_block(header_addr, 256)?;
+    let buf = reader.read_block(header_addr, Bt2Header::disk_size(ctx) as u64)?;
     let header = Bt2Header::decode(&buf, ctx)?;
     let walk = walk_btree_v2(&header, ctx, reader)?;
     let mut extents = Vec::with_capacity(walk.node_addrs.len() + 1);
@@ -2012,9 +2169,9 @@ mod tests {
     }
 
     impl BlockReader for NodePool {
-        fn read_block(&mut self, offset: u64, len: usize) -> FormatResult<Vec<u8>> {
+        fn read_block(&mut self, offset: u64, len: u64) -> FormatResult<Vec<u8>> {
             let start = (offset - self.base) as usize;
-            let end = (start + len).min(self.image.len());
+            let end = (start + len as usize).min(self.image.len());
             Ok(self.image[start..end].to_vec())
         }
     }

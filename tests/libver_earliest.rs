@@ -36,7 +36,7 @@ use rust_hdf5::format::object_header::ObjectHeader;
 use rust_hdf5::format::superblock::{SuperblockV0V1, SuperblockV2V3};
 use rust_hdf5::format::symbol_table::SymbolTableNode;
 use rust_hdf5::format::FormatContext;
-use rust_hdf5::{FillValue, H5File, LibverBound};
+use rust_hdf5::{FillValue, H5File, LibverBound, LinkStorage};
 
 /// Interpreters tried in order when `RUST_HDF5_TEST_PYTHON` is unset,
 /// matching `legacy_append`. `h5dump` and `h5clear` are taken from the same
@@ -316,8 +316,10 @@ fn every_group_created_at_earliest_stores_its_links_in_a_symbol_table() {
 #[test]
 fn a_group_holding_an_external_link_converts_to_link_messages() {
     let Some(py) = python() else { return };
-    let path = tmp("external_link");
-    let target = path.with_file_name("external_link_target.h5");
+    let dir = tmp("external_link").with_extension("d");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("f.h5");
+    let target = dir.join("external_link_target.h5");
     let payload = H5File::create(&target).unwrap();
     payload
         .new_dataset::<i32>()
@@ -402,8 +404,7 @@ fn a_group_holding_an_external_link_converts_to_link_messages() {
     names.sort();
     assert_eq!(names, ["ext", "gamma", "shortcut"]);
     drop(reopened);
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(&target);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// The other half of `H5G_obj_insert`'s conversion test: a link whose name is
@@ -508,6 +509,76 @@ fn a_group_holding_a_non_ascii_name_converts_to_link_messages() {
     assert_eq!(names, ["ascii_only", "plain", "그룹", "데이터"]);
     drop(reopened);
     let _ = std::fs::remove_file(&path);
+}
+
+/// `H5G_obj_insert` converts a group out of its symbol table and has no path
+/// back: deleting the link that forced the conversion leaves the group in
+/// link messages, whether the conversion happened in this session or the
+/// group was already converted when the file was reopened.
+#[test]
+fn a_converted_group_stays_in_link_messages_after_the_link_is_deleted() {
+    let path = tmp("converted_stays");
+    let file = earliest(&path);
+    let g = file.create_group("g").unwrap();
+    for name in ["x", "é"] {
+        g.new_dataset::<i32>().shape([1]).create(name).unwrap();
+    }
+    file.close().unwrap();
+    let reopened = path.with_extension("reopened.h5");
+    std::fs::copy(&path, &reopened).unwrap();
+
+    let file = H5File::open_rw(&path).unwrap();
+    file.create_group("h")
+        .unwrap()
+        .new_dataset::<i32>()
+        .shape([1])
+        .create("é")
+        .unwrap();
+    for name in ["g/é", "h/é"] {
+        file.delete_dataset(name).unwrap();
+    }
+    file.close().unwrap();
+    let file = H5File::open_rw(&reopened).unwrap();
+    file.delete_dataset("g/é").unwrap();
+    file.close().unwrap();
+
+    for (p, converted) in [(&path, &["g", "h"][..]), (&reopened, &["g"][..])] {
+        let file = H5File::open(p).unwrap();
+        assert_eq!(
+            file.root_group().link_storage().unwrap(),
+            LinkStorage::SymbolTable
+        );
+        for name in converted {
+            let group = file.root_group().group(name).unwrap();
+            assert_eq!(
+                group.link_storage().unwrap(),
+                LinkStorage::Compact,
+                "{name}"
+            );
+            assert_eq!(
+                group.link_names().unwrap(),
+                ["x"][..(*name == "g") as usize]
+            );
+        }
+        drop(file);
+        if let Some(py) = python() {
+            read_with_h5py(
+                py,
+                p,
+                &format!(
+                    "STAB = 1 << 0x11\n\
+                     def stab(p):\n\
+                     \x20   return bool(h5py.h5o.get_info(f[p].id).hdr.mesg.present & STAB)\n\
+                     assert stab('/')\n\
+                     for g in {converted:?}:\n\
+                     \x20   assert not stab(g), g\n\
+                     assert list(f['g']) == ['x']\n"
+                ),
+            );
+        }
+    }
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_file(&reopened);
 }
 
 /// A chunked dataset at this bound is indexed by the version-1 B-tree, the
@@ -660,7 +731,7 @@ fn an_unlimited_dataset_created_at_earliest_stays_on_the_version_1_btree() {
     let file = earliest(&path);
     let ds = file
         .new_dataset::<i32>()
-        .shape([0usize])
+        .shape([0u64])
         .chunk(&[4])
         .max_shape(&[None])
         .create("growing")
@@ -713,7 +784,7 @@ fn classic_layout_message_of(path: &std::path::Path, name: &str) -> (Vec<u8>, Fo
 fn classic_messages_of(
     path: &std::path::Path,
     name: &str,
-) -> (Vec<(u8, u8, Vec<u8>)>, FormatContext) {
+) -> (Vec<(u16, u8, Vec<u8>)>, FormatContext) {
     let bytes = std::fs::read(path).unwrap();
     let sb = SuperblockV0V1::decode(&bytes).unwrap();
     let (addr_size, size_size) = (sb.sizeof_offsets as usize, sb.sizeof_lengths as usize);
@@ -792,7 +863,7 @@ fn root_link_messages(path: &std::path::Path, ctx: &FormatContext) -> Vec<(LinkM
 }
 
 /// The same, for a file whose root group holds link messages.
-fn modern_messages_of(path: &std::path::Path, name: &str) -> Vec<(u8, u8, Vec<u8>)> {
+fn modern_messages_of(path: &std::path::Path, name: &str) -> Vec<(u16, u8, Vec<u8>)> {
     let bytes = std::fs::read(path).unwrap();
     let sb = SuperblockV2V3::decode(&bytes).unwrap();
     let ctx = FormatContext {
@@ -820,7 +891,7 @@ fn modern_messages_of(path: &std::path::Path, name: &str) -> Vec<(u8, u8, Vec<u8
 }
 
 /// The fill-value messages of `name`, in header order.
-fn fill_messages(messages: Vec<(u8, u8, Vec<u8>)>) -> Vec<(u8, u8, Vec<u8>)> {
+fn fill_messages(messages: Vec<(u16, u8, Vec<u8>)>) -> Vec<(u16, u8, Vec<u8>)> {
     messages
         .into_iter()
         .filter(|(msg_type, _, _)| *msg_type == MSG_FILL_VALUE || *msg_type == MSG_FILL_VALUE_OLD)
@@ -1011,7 +1082,7 @@ fn a_one_chunk_shape_created_at_earliest_takes_the_btree_not_the_single_chunk_in
     let classic = tmp("one_chunk_classic");
     let file = earliest(&classic);
     file.new_dataset::<i32>()
-        .shape([16usize])
+        .shape([16u64])
         .chunk(&[16])
         .create("one")
         .unwrap()
@@ -1042,7 +1113,7 @@ fn a_one_chunk_shape_created_at_earliest_takes_the_btree_not_the_single_chunk_in
     let modern = tmp("one_chunk_modern");
     let file = H5File::create(&modern).unwrap();
     file.new_dataset::<i32>()
-        .shape([16usize])
+        .shape([16u64])
         .chunk(&[16])
         .create("one")
         .unwrap()
@@ -1111,7 +1182,7 @@ fn a_one_chunk_shape_appended_to_a_classic_file_takes_the_btree() {
     let vals: Vec<i32> = (0..16).collect();
     let file = H5File::options().no_locking().open_rw(&path).unwrap();
     file.new_dataset::<i32>()
-        .shape([16usize])
+        .shape([16u64])
         .chunk(&[16])
         .create("one")
         .unwrap()
@@ -1371,6 +1442,142 @@ fn sohm_named(bytes: &[u8], btree_addr: u64, heap_addr: u64, name: &str) -> usiz
         .obj_header_addr as usize
 }
 
+/// The `(version, flags)` of every attribute message named `name` in `bytes`,
+/// wherever it sits: in a header, a dense heap or a shared-message heap.
+fn attribute_versions(bytes: &[u8], name: &str) -> Vec<(u8, u8)> {
+    let needle = [name.as_bytes(), &[0]].concat();
+    (8..bytes.len() - needle.len())
+        .filter(|&at| bytes[at..].starts_with(&needle))
+        .filter_map(|at| {
+            let head = &bytes[at - 8..at];
+            let named = usize::from(u16::from_le_bytes([head[2], head[3]])) == needle.len();
+            (matches!(head[0], 1 | 2) && named).then_some((head[0], head[1]))
+        })
+        .collect()
+}
+
+/// An object tracking attribute creation order has a version-2 header even at
+/// the earliest bound, but its attributes are the version-1 messages the bound
+/// gives, compact or dense: `H5A__set_version` reads the file's bound and
+/// nothing about the header the attribute goes into.
+#[test]
+fn a_creation_order_object_at_earliest_keeps_version_1_attributes() {
+    use rust_hdf5::format::messages::attribute::AttributeMessage;
+    use rust_hdf5::format::messages::datatype::DatatypeMessage;
+    use rust_hdf5::format::ObjectFormat;
+
+    let path = tmp("crt_order_attrs");
+    let file = H5File::options()
+        .libver(LibverBound::Earliest)
+        .track_order(true)
+        .create(&path)
+        .unwrap();
+    for (name, count) in [("compact", 3i32), ("dense", 10)] {
+        let ds = file.new_dataset::<i32>().shape([2]).create(name).unwrap();
+        ds.write_raw(&[0i32, 1]).unwrap();
+        for i in 0..count {
+            ds.new_attr::<i32>()
+                .shape(())
+                .create(&format!("{name}{i}"))
+                .unwrap()
+                .write_numeric(&i)
+                .unwrap();
+        }
+    }
+    file.close().unwrap();
+
+    let bytes = std::fs::read(&path).unwrap();
+    assert_eq!(superblock_version(&path), 0);
+    let ctx = FormatContext::default_v3();
+    for (name, count) in [("compact", 3i32), ("dense", 10)] {
+        for i in 0..count {
+            let attr_name = format!("{name}{i}");
+            let message = AttributeMessage::scalar_numeric(
+                &attr_name,
+                DatatypeMessage::i32_type(),
+                i.to_le_bytes().to_vec(),
+            );
+            let encoded = message.encode_for(&ctx, LibverBound::Earliest, ObjectFormat::Legacy);
+            assert!(
+                bytes.windows(encoded.len()).any(|w| w == encoded),
+                "{attr_name} is not the version-1 message: {:?}",
+                attribute_versions(&bytes, &attr_name)
+            );
+        }
+    }
+
+    if let Some(py) = python() {
+        read_with_h5py(
+            py,
+            &path,
+            "import h5py\n\
+             for n, k in (('compact', 3), ('dense', 10)):\n\
+             \x20   d = f[n]\n\
+             \x20   assert h5py.h5o.get_info(d.id).hdr.version == 2, n\n\
+             \x20   assert list(d.attrs) == ['%s%d' % (n, i) for i in range(k)], list(d.attrs)\n\
+             \x20   assert [int(v) for v in d.attrs.values()] == list(range(k))\n",
+        );
+        libhdf5_tools_accept(py, &path);
+    }
+    let _ = std::fs::remove_file(&path);
+}
+
+/// An attribute whose datatype or dataspace is shared is a version-2 message
+/// at the earliest bound, as in `sohm_list.h5`: version 1 has no flags byte to
+/// say a field is shared, so `H5A__set_version` raises the attribute rather
+/// than leaving the fields unshared. Both header generations take it — the
+/// version-1 headers of an index covering the fields alone, and the version-2
+/// headers an index covering attributes gives every object.
+#[test]
+fn an_attribute_sharing_its_fields_at_earliest_is_version_2() {
+    use rust_hdf5::format::messages::attribute::{ATTR_FLAG_SPACE_SHARED, ATTR_FLAG_TYPE_SHARED};
+    use rust_hdf5::format::messages::{MSG_ATTRIBUTE, MSG_DATASPACE, MSG_DATATYPE};
+    use rust_hdf5::format::sohm::type_flag;
+
+    let fields = type_flag(MSG_DATATYPE).unwrap() | type_flag(MSG_DATASPACE).unwrap();
+    let with_attributes = fields | type_flag(MSG_ATTRIBUTE).unwrap();
+    for (label, types) in [("fields", fields), ("attrs", with_attributes)] {
+        let path = tmp(&format!("shared_fields_{label}"));
+        let file = H5File::options()
+            .libver(LibverBound::Earliest)
+            .shared_messages(&[(types, 0)], 50, 40)
+            .create(&path)
+            .unwrap();
+        for name in ["alpha", "beta"] {
+            let ds = file.new_dataset::<i32>().shape([4]).create(name).unwrap();
+            ds.write_raw(&[1i32, 2, 3, 4]).unwrap();
+            ds.new_attr::<f64>()
+                .shape([3])
+                .create("gain")
+                .unwrap()
+                .write_array(&[0.5f64, 1.5, 2.5])
+                .unwrap();
+        }
+        file.close().unwrap();
+
+        let bytes = std::fs::read(&path).unwrap();
+        let versions = attribute_versions(&bytes, "gain");
+        assert!(!versions.is_empty(), "{label}: no attribute found");
+        assert!(
+            versions
+                .iter()
+                .all(|&v| v == (2, ATTR_FLAG_TYPE_SHARED | ATTR_FLAG_SPACE_SHARED)),
+            "{label}: {versions:?}"
+        );
+
+        if let Some(py) = python() {
+            read_with_h5py(
+                py,
+                &path,
+                "for n in ('alpha', 'beta'):\n\
+                 \x20   assert list(f[n].attrs['gain']) == [0.5, 1.5, 2.5], n\n",
+            );
+            libhdf5_tools_accept(py, &path);
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+}
+
 /// A virtual dataset raises its own layout message to version 4 and takes
 /// nothing else in the file with it.
 ///
@@ -1388,8 +1595,10 @@ fn a_virtual_dataset_in_a_file_created_at_earliest_raises_only_its_layout_messag
     use rust_hdf5::Selection;
 
     let Some(py) = python() else { return };
-    let path = tmp("virtual");
-    let source = path.with_file_name("virtual_source.h5");
+    let dir = tmp("virtual").with_extension("d");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("f.h5");
+    let source = dir.join("virtual_source.h5");
     let src = earliest(&source);
     src.new_dataset::<i32>()
         .shape([16])
@@ -1406,6 +1615,7 @@ fn a_virtual_dataset_in_a_file_created_at_earliest_raises_only_its_layout_messag
             Selection::All,
             source.file_name().unwrap().to_str().unwrap(),
             "src",
+            [16u64],
             Selection::All,
         )
         .create("mapped")
@@ -1452,8 +1662,7 @@ fn a_virtual_dataset_in_a_file_created_at_earliest_raises_only_its_layout_messag
          \x20   assert v == 1, (path, v)\n",
     );
     libhdf5_tools_accept(py, &path);
-    let _ = std::fs::remove_file(&path);
-    let _ = std::fs::remove_file(&source);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 /// SWMR needs a version-3 superblock to record that a writer is attached, and

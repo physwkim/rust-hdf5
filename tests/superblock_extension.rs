@@ -56,7 +56,7 @@ fn cleanup(path: &PathBuf) {
 fn non_default_k_from_the_superblock_sizes_every_v1_node() {
     let file = H5File::open(fixture("btreek_legacy.h5")).unwrap();
 
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     assert_eq!(
         names,
@@ -161,7 +161,7 @@ fn copy_fixture(name: &str, label: &str) -> PathBuf {
 fn append_dataset(path: &PathBuf, name: &str) {
     let file = H5File::open_rw(path).unwrap();
     file.new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .create(name)
         .unwrap()
         .write_raw(&[1i32, 2, 3, 4])
@@ -371,7 +371,7 @@ fn the_rewritten_symbol_table_is_sized_by_the_files_k_ranks() {
 
     // Every entry of that one node is still reachable, by name.
     let file = H5File::open(&path).unwrap();
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     assert_eq!(
         names,
@@ -393,6 +393,15 @@ fn a_paged_file_rewrites_its_persisted_free_space_managers() {
     let fs = before.file_space_info.clone().expect("file space info");
     assert_eq!(fs.strategy, FileSpaceStrategy::Page);
     assert!(fs.persist);
+    let managers = |path: &PathBuf, addrs: &[u64]| -> Vec<Vec<u8>> {
+        let bytes = std::fs::read(path).unwrap();
+        addrs
+            .iter()
+            .filter(|&&a| a != u64::MAX)
+            .map(|&a| bytes[a as usize..a as usize + 32].to_vec())
+            .collect()
+    };
+    let managers_before = managers(&path, &fs.fs_addr);
 
     append_dataset(&path, "appended");
 
@@ -406,7 +415,11 @@ fn a_paged_file_rewrites_its_persisted_free_space_managers() {
     assert_eq!(after.threshold, fs.threshold);
     assert_eq!(after.page_size, fs.page_size);
     assert_eq!(after.fs_addr.len(), fs.fs_addr.len());
-    assert_ne!(after.fs_addr, fs.fs_addr, "the managers were not rewritten");
+    assert_ne!(
+        managers(&path, &after.fs_addr),
+        managers_before,
+        "the managers were not rewritten"
+    );
     drop(file);
     if let Some(text) = tool_output("h5dump", &["-pBH", path.to_str().unwrap()]) {
         assert!(

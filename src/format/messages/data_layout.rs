@@ -1,5 +1,19 @@
 //! Data layout message (type 0x08) — describes how raw data is stored.
 //!
+//! Binary layout (versions 1 and 2):
+//!   Byte 0: version = 1 or 2
+//!   Byte 1: dimensionality D
+//!   Byte 2: layout class (0=compact, 1=contiguous, 2=chunked)
+//!   Bytes 3-7: reserved
+//!   address(sizeof_addr), contiguous and chunked only
+//!   D 4-byte LE dimension sizes: chunk dims (last is the element size) for
+//!   chunked; ignored otherwise
+//!   compact only: compact_size u32 LE, then compact_size bytes
+//!
+//! A contiguous message records no size: `H5D__contig_init` takes it from the
+//! dataspace and datatype, the dimensions above being 32-bit and so not
+//! trusted, which is why [`DataLayoutMessage::decode`] cannot decode one alone.
+//!
 //! Binary layout (versions 3, 4 and 5):
 //!   Byte 0: version = 3, 4 or 5
 //!   Byte 1: layout class (0=compact, 1=contiguous, 2=chunked)
@@ -47,12 +61,11 @@
 //! decoded separately by [`crate::format::messages::virtual_mapping`].
 
 use crate::format::bytes::{read_le_addr as read_addr, read_le_uint as read_size};
+use crate::format::messages::dataspace::MAX_RANK;
+use crate::format::messages::external_file_list::{ExternalFileListMessage, UNLIMITED};
 use crate::format::{FormatContext, FormatError, FormatResult, UNDEF_ADDR};
 
 /// Oldest layout message version libhdf5 accepts (`H5O_LAYOUT_VERSION_1`).
-/// Versions 1 and 2 put the dimensionality ahead of the storage class and
-/// omit the contiguous data size, which the dataset code has to derive from
-/// the dataspace; this decoder does not model that shape.
 const VERSION_1: u8 = 1;
 const VERSION_2: u8 = 2;
 const VERSION_3: u8 = 3;
@@ -69,6 +82,15 @@ const VERSION_5: u8 = 5;
 /// what the bound or the chunk asks for, so no layout message this writer
 /// emits falls below it — not even in a file whose bound's row is version 1.
 pub const LAYOUT_VERSION_DEFAULT: u8 = VERSION_3;
+
+/// The chunked layout flag `H5O_LAYOUT_CHUNK_DONT_FILTER_PARTIAL_BOUND_CHUNKS`
+/// (H5Oprivate.h:403), which `H5Pset_chunk_opts` sets for
+/// `H5D_CHUNK_DONT_FILTER_PARTIAL_CHUNKS` (H5Pdcpl.c:2639).
+pub const CHUNK_DONT_FILTER_PARTIAL_BOUND_CHUNKS: u8 = 0x01;
+
+/// `H5O_LAYOUT_ALL_CHUNK_FLAGS` (H5Oprivate.h:405): every flag a chunked
+/// layout may carry.
+const CHUNK_ALL_FLAGS: u8 = 0x03;
 
 const CLASS_COMPACT: u8 = 0;
 const CLASS_CONTIGUOUS: u8 = 1;
@@ -255,9 +277,25 @@ pub enum DataLayoutMessage {
 }
 
 impl DataLayoutMessage {
+    /// The allocation time of a dataset that declares none: `H5P__set_layout`
+    /// (H5Pdcpl.c:1865) at create and `H5D__open_oid` (H5Dint.c:1804) at open
+    /// pick it from the storage class alone.
+    pub(crate) fn default_alloc_time(&self) -> u8 {
+        use crate::format::messages::fill_value::{
+            ALLOC_TIME_EARLY, ALLOC_TIME_INCR, ALLOC_TIME_LATE,
+        };
+        match self {
+            Self::Compact { .. } => ALLOC_TIME_EARLY,
+            Self::Contiguous { .. } => ALLOC_TIME_LATE,
+            Self::ChunkedV3 { .. } | Self::ChunkedV4 { .. } | Self::Virtual { .. } => {
+                ALLOC_TIME_INCR
+            }
+        }
+    }
+
     /// The checks libhdf5 makes between a layout and the dataset's sibling
-    /// dataspace and datatype messages as the dataset opens, gathered in the
-    /// one place the three decode side by side:
+    /// dataspace and datatype messages as the dataset opens, when the
+    /// layout's own storage holds its data (no external file list):
     ///
     /// - A chunked layout's stored dimensionality is the chunk rank plus one
     ///   trailing element-size dimension, so it must be exactly one more
@@ -265,51 +303,139 @@ impl DataLayoutMessage {
     ///   HDFGroup/hdf5#6508, CVE-2026-19025). Left to chunk I/O, disagreeing
     ///   ranks decode the index keys at the wrong rank and the chunk grid
     ///   cannot be indexed.
+    /// - Its element-size dimension must be the datatype's size, its byte
+    ///   size must fit `u64`, and under a version-1 B-tree index it must fit
+    ///   the index's 32-bit record (`H5D__chunk_set_sizes` and
+    ///   `H5D__chunk_init`, H5Dchunk.c in libhdf5 2.0).
     /// - A compact layout's stored bytes must be exactly the extent's
     ///   element count times the stored element size (`H5D__compact_init`,
     ///   H5Dcompact.c:255-269). Left to I/O, a short payload is read past
     ///   its end by any selection that reaches the missing elements.
+    /// - A contiguous layout's extent must have a byte size that fits `u64`
+    ///   (`H5D__contig_check`, H5Dcontig.c:384-394).
     ///
-    /// Contiguous and virtual layouts have neither and always pass.
+    /// Virtual layouts have none and always pass.
     pub fn check_against_dataset(
         &self,
         dataspace: &crate::format::messages::dataspace::DataspaceMessage,
         datatype: &crate::format::messages::datatype::DatatypeMessage,
         ctx: &FormatContext,
     ) -> FormatResult<()> {
+        self.check_chunk_rank(dataspace)?;
         match self {
             Self::ChunkedV3 { chunk_dims, .. } | Self::ChunkedV4 { chunk_dims, .. } => {
                 let rank = dataspace.dims.len();
-                if chunk_dims.len() != rank + 1 {
+                let dt_size = datatype.element_size_ctx(ctx) as u64;
+                if chunk_dims[rank] != dt_size {
                     return Err(FormatError::InvalidData(format!(
-                        "chunk dimensionality {} over a rank-{rank} dataspace; the chunk rank \
-                         plus the element-size dimension must be {}",
-                        chunk_dims.len(),
-                        rank + 1
+                        "the chunk's element-size dimension is {} but the datatype is \
+                         {dt_size} bytes",
+                        chunk_dims[rank]
+                    )));
+                }
+                let Some(chunk_bytes) = chunk_dims.iter().try_fold(1u64, |n, &d| n.checked_mul(d))
+                else {
+                    return Err(FormatError::InvalidData(format!(
+                        "a chunk of {chunk_dims:?} bytes overflows u64"
+                    )));
+                };
+                if matches!(self, Self::ChunkedV3 { .. }) && chunk_bytes > u32::MAX as u64 {
+                    return Err(FormatError::InvalidData(format!(
+                        "a chunk of {chunk_bytes} bytes is past the 4 GiB a version-1 B-tree \
+                         index records"
                     )));
                 }
                 Ok(())
             }
             Self::Compact { data } => {
-                let dt_size = datatype.element_size_ctx(ctx) as u64;
-                let nelmts = dataspace.element_count();
-                let Some(expected) = nelmts.and_then(|n| n.checked_mul(dt_size)) else {
-                    return Err(FormatError::InvalidData(
-                        "the size of the dataset's compact storage overflows".into(),
-                    ));
-                };
+                let expected = storage_size(dataspace, datatype, ctx)?;
                 if data.len() as u64 != expected {
                     return Err(FormatError::InvalidData(format!(
                         "compact storage holds {} bytes but the dataset's {} elements of \
-                         {dt_size} bytes need {expected}",
+                         {} bytes need {expected}",
                         data.len(),
-                        nelmts.unwrap_or(0)
+                        dataspace.element_count().unwrap_or(0),
+                        datatype.element_size_ctx(ctx)
                     )));
                 }
                 Ok(())
             }
-            Self::Contiguous { .. } | Self::Virtual { .. } => Ok(()),
+            Self::Contiguous { .. } => storage_size(dataspace, datatype, ctx).map(drop),
+            Self::Virtual { .. } => Ok(()),
         }
+    }
+
+    /// The chunk rank against the dataspace's, checked as the layout message
+    /// decodes whatever later holds the data.
+    fn check_chunk_rank(
+        &self,
+        dataspace: &crate::format::messages::dataspace::DataspaceMessage,
+    ) -> FormatResult<()> {
+        let (Self::ChunkedV3 { chunk_dims, .. } | Self::ChunkedV4 { chunk_dims, .. }) = self else {
+            return Ok(());
+        };
+        let rank = dataspace.dims.len();
+        if chunk_dims.len() != rank + 1 {
+            return Err(FormatError::InvalidData(format!(
+                "chunk dimensionality {} over a rank-{rank} dataspace; the chunk rank plus the \
+                 element-size dimension must be {}",
+                chunk_dims.len(),
+                rank + 1
+            )));
+        }
+        Ok(())
+    }
+
+    /// Every check libhdf5 makes on a dataset's layout as the dataset opens:
+    /// its extent as `H5D__open_oid` caches it
+    /// (`DataspaceMessage::check_dataset_extent`),
+    /// the chunk rank as the message decodes, then the layout `init` its
+    /// I/O goes through. With an external file list that is `H5D__efl_init`
+    /// whatever the layout class (H5Dlayout.c:455-468), bounding the extent
+    /// by the list's total (H5Defl.c:198-215), and none of the layout's own;
+    /// without one, [`check_against_dataset`](Self::check_against_dataset),
+    /// and `H5D__contig_check` refusing contiguous storage that wraps the
+    /// address space or ends past `eoa`, the file's relative end of
+    /// allocation (H5Dcontig.c:396-411).
+    pub(crate) fn check_at_open(
+        &self,
+        dataspace: &crate::format::messages::dataspace::DataspaceMessage,
+        datatype: &crate::format::messages::datatype::DatatypeMessage,
+        ctx: &FormatContext,
+        external: Option<&ExternalFileListMessage>,
+        eoa: u64,
+    ) -> FormatResult<()> {
+        dataspace
+            .check_dataset_extent()
+            .map_err(FormatError::InvalidData)?;
+        if let Some(efl) = external {
+            self.check_chunk_rank(dataspace)?;
+            let size = storage_size(dataspace, datatype, ctx)?;
+            let total = efl.total_size()?;
+            if total != UNLIMITED && size > total {
+                return Err(FormatError::InvalidData(
+                    "dataspace size exceeds external storage size".into(),
+                ));
+            }
+            return Ok(());
+        }
+        self.check_against_dataset(dataspace, datatype, ctx)?;
+        let Self::Contiguous { address, .. } = self else {
+            return Ok(());
+        };
+        if *address == UNDEF_ADDR {
+            return Ok(());
+        }
+        let size = storage_size(dataspace, datatype, ctx)?;
+        if address
+            .checked_add(size)
+            .is_none_or(|end| end <= *address || end > eoa)
+        {
+            return Err(FormatError::InvalidData(
+                "invalid dataset size, likely file corruption".into(),
+            ));
+        }
+        Ok(())
     }
 
     /// The storage class and message version, for a message that has to name
@@ -322,6 +448,24 @@ impl DataLayoutMessage {
             Self::ChunkedV4 { .. } => "chunked (layout version 4 or 5)",
             Self::Virtual { .. } => "virtual",
         }
+    }
+
+    /// Whether a partial edge chunk is stored without the filter pipeline:
+    /// a version-4 chunked layout carrying
+    /// [`CHUNK_DONT_FILTER_PARTIAL_BOUND_CHUNKS`].
+    pub fn dont_filter_partial_bound_chunks(&self) -> bool {
+        matches!(self, Self::ChunkedV4 { flags, .. } if flags & CHUNK_DONT_FILTER_PARTIAL_BOUND_CHUNKS != 0)
+    }
+
+    /// This layout with [`CHUNK_DONT_FILTER_PARTIAL_BOUND_CHUNKS`] set when
+    /// `on`; only a version-4 chunked layout can carry it.
+    pub(crate) fn with_dont_filter_partial_bound_chunks(mut self, on: bool) -> Self {
+        if let Self::ChunkedV4 { flags, .. } = &mut self {
+            if on {
+                *flags |= CHUNK_DONT_FILTER_PARTIAL_BOUND_CHUNKS;
+            }
+        }
+        self
     }
 
     /// Contiguous layout with no data allocated yet.
@@ -449,12 +593,12 @@ impl DataLayoutMessage {
         }
     }
 
-    /// Version 4 chunked layout with single-chunk index.
+    /// Version 4 (or 5) chunked layout with single-chunk index.
     ///
     /// `chunk_dims` should include the trailing element-size dimension.
-    pub fn chunked_v4_single(chunk_dims: Vec<u64>, index_address: u64) -> Self {
+    pub fn chunked_v4_single(version: u8, chunk_dims: Vec<u64>, index_address: u64) -> Self {
         Self::ChunkedV4 {
-            version: VERSION_4,
+            version,
             flags: 0,
             chunk_dims,
             index_type: ChunkIndexType::SingleChunk,
@@ -466,20 +610,21 @@ impl DataLayoutMessage {
         }
     }
 
-    /// Version 4 chunked layout with a *filtered* single-chunk index: the
+    /// Version 4 (or 5) chunked layout with a *filtered* single-chunk index: the
     /// "single index with filter" flag (`0x02`) is set and the chunk's
     /// on-disk size and filter mask are carried inline
     /// (`H5O_LAYOUT_CHUNK_SINGLE_INDEX_WITH_FILTER`, H5Dsingle.c).
     ///
     /// `chunk_dims` should include the trailing element-size dimension.
     pub fn chunked_v4_single_filtered(
+        version: u8,
         chunk_dims: Vec<u64>,
         index_address: u64,
         nbytes: u64,
         filter_mask: u32,
     ) -> Self {
         Self::ChunkedV4 {
-            version: VERSION_4,
+            version,
             flags: 0x02,
             chunk_dims,
             index_type: ChunkIndexType::SingleChunk,
@@ -636,7 +781,34 @@ impl DataLayoutMessage {
 
     // ------------------------------------------------------------------ decode
 
+    /// Decode a message on its own, which a version-1 or -2 contiguous one
+    /// cannot be: it takes its size from its dataset's dataspace and datatype.
     pub fn decode(buf: &[u8], ctx: &FormatContext) -> FormatResult<(Self, usize)> {
+        Self::decode_with(buf, ctx, |version| {
+            Err(FormatError::UnsupportedFeature(format!(
+                "a version-{version} contiguous layout message apart from its dataset: it \
+                 records no size, which comes from the dataspace and datatype"
+            )))
+        })
+    }
+
+    /// Decode the layout message of a dataset with this dataspace and
+    /// datatype, from which a version-1 or -2 contiguous message takes its
+    /// size (`H5D__contig_init`).
+    pub(crate) fn decode_in_dataset(
+        buf: &[u8],
+        ctx: &FormatContext,
+        dataspace: &crate::format::messages::dataspace::DataspaceMessage,
+        datatype: &crate::format::messages::datatype::DatatypeMessage,
+    ) -> FormatResult<(Self, usize)> {
+        Self::decode_with(buf, ctx, |_| storage_size(dataspace, datatype, ctx))
+    }
+
+    fn decode_with(
+        buf: &[u8],
+        ctx: &FormatContext,
+        legacy_contiguous_size: impl FnOnce(u8) -> FormatResult<u64>,
+    ) -> FormatResult<(Self, usize)> {
         if buf.len() < 2 {
             return Err(FormatError::BufferTooShort {
                 needed: 2,
@@ -655,11 +827,7 @@ impl DataLayoutMessage {
         // contiguous dataset in a v1.10 file (layout version 4) came back as
         // `InvalidVersion` and vanished from the catalog.
         match version {
-            VERSION_1 | VERSION_2 => {
-                return Err(FormatError::UnsupportedFeature(format!(
-                    "data layout message version {version}"
-                )))
-            }
+            VERSION_1 | VERSION_2 => return Self::decode_legacy(buf, ctx, legacy_contiguous_size),
             VERSION_3 | VERSION_4 | VERSION_5 => {}
             v => return Err(FormatError::InvalidVersion(v)),
         }
@@ -719,6 +887,12 @@ impl DataLayoutMessage {
                 // libhdf5 (H5Olayout.c) requires 2 <= ndims for chunked
                 // storage: the chunk rank plus the trailing element-size
                 // dimension. A zero or one is malformed.
+                if ndims > MAX_RANK + 1 {
+                    return Err(FormatError::InvalidData(format!(
+                        "chunked v3 layout dimensionality {ndims} exceeds {}",
+                        MAX_RANK + 1
+                    )));
+                }
                 if ndims < 2 {
                     return Err(FormatError::InvalidData(format!(
                         "chunked v3 layout dimensionality {ndims} is too small"
@@ -734,26 +908,7 @@ impl DataLayoutMessage {
                 let b_tree_address = read_addr(&buf[pos..], sa);
                 pos += sa;
 
-                let dim_data_len = ndims * 4;
-                if buf.len() < pos + dim_data_len {
-                    return Err(FormatError::BufferTooShort {
-                        needed: pos + dim_data_len,
-                        available: buf.len(),
-                    });
-                }
-                let mut chunk_dims = Vec::with_capacity(ndims);
-                for _ in 0..ndims {
-                    let d = u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]])
-                        as u64;
-                    if d == 0 {
-                        return Err(FormatError::InvalidData(
-                            "chunked v3 layout has a zero chunk dimension".into(),
-                        ));
-                    }
-                    chunk_dims.push(d);
-                    pos += 4;
-                }
-
+                let chunk_dims = chunk_dims_u32(buf, &mut pos, ndims)?;
                 Ok((
                     Self::ChunkedV3 {
                         chunk_dims,
@@ -775,6 +930,12 @@ impl DataLayoutMessage {
                 }
                 let flags = buf[pos];
                 pos += 1;
+                if flags & !CHUNK_ALL_FLAGS != 0 {
+                    return Err(FormatError::InvalidData(format!(
+                        "chunked layout flags {flags:#04x} carry a bit outside \
+                         {CHUNK_ALL_FLAGS:#04x}"
+                    )));
+                }
                 let ndims = buf[pos] as usize;
                 pos += 1;
                 let enc_bytes = buf[pos] as usize;
@@ -789,6 +950,12 @@ impl DataLayoutMessage {
                 }
                 // Chunked storage carries the chunk rank plus the trailing
                 // element-size dimension, so ndims is at least 2.
+                if ndims > MAX_RANK + 1 {
+                    return Err(FormatError::InvalidData(format!(
+                        "chunked v4 layout dimensionality {ndims} exceeds {}",
+                        MAX_RANK + 1
+                    )));
+                }
                 if ndims < 2 {
                     return Err(FormatError::InvalidData(format!(
                         "chunked v4 layout dimensionality {ndims} is too small"
@@ -870,11 +1037,11 @@ impl DataLayoutMessage {
                                 available: buf.len(),
                             });
                         }
-                        // NOTE: libhdf5 rejects max_dblk_page_nelmts_bits == 0,
-                        // but this crate's own Fixed Array writer currently
-                        // emits 0 (it does not page). Validating it here would
-                        // reject crate-written files; left until the FA writer
-                        // is made libhdf5-conformant.
+                        if buf[pos] == 0 {
+                            return Err(FormatError::InvalidData(
+                                "fixed-array layout parameter is zero".into(),
+                            ));
+                        }
                         farray_params = Some(FixedArrayParams {
                             max_dblk_page_nelmts_bits: buf[pos],
                         });
@@ -891,6 +1058,14 @@ impl DataLayoutMessage {
                                 available: buf.len(),
                             });
                         }
+                        let (split_percent, merge_percent) = (buf[pos + 4], buf[pos + 5]);
+                        if !(1..=100).contains(&split_percent)
+                            || !(1..=100).contains(&merge_percent)
+                        {
+                            return Err(FormatError::InvalidData(format!(
+                                "v2 B-tree layout split/merge percent {split_percent}/{merge_percent} is outside 1..=100"
+                            )));
+                        }
                         bt2_params = Some(Bt2Params {
                             node_size: u32::from_le_bytes([
                                 buf[pos],
@@ -898,8 +1073,8 @@ impl DataLayoutMessage {
                                 buf[pos + 2],
                                 buf[pos + 3],
                             ]),
-                            split_percent: buf[pos + 4],
-                            merge_percent: buf[pos + 5],
+                            split_percent,
+                            merge_percent,
                         });
                         pos += 6;
                     }
@@ -1006,9 +1181,121 @@ impl DataLayoutMessage {
             ))),
         }
     }
+
+    /// The pre-version-3 shape (`H5O__layout_decode`, H5Olayout.c:111-215).
+    /// A rewrite encodes the result at version 3, as `H5O__layout_encode`
+    /// does.
+    fn decode_legacy(
+        buf: &[u8],
+        ctx: &FormatContext,
+        contiguous_size: impl FnOnce(u8) -> FormatResult<u64>,
+    ) -> FormatResult<(Self, usize)> {
+        let need = |n: usize| {
+            if buf.len() < n {
+                Err(FormatError::BufferTooShort {
+                    needed: n,
+                    available: buf.len(),
+                })
+            } else {
+                Ok(())
+            }
+        };
+        // version(1) + ndims(1) + class(1) + reserved(5)
+        need(8)?;
+        let version = buf[0];
+        let ndims = buf[1] as usize;
+        let class = buf[2];
+        if ndims == 0 || ndims > MAX_RANK + 1 {
+            return Err(FormatError::InvalidData(format!(
+                "layout dimensionality {ndims} is out of range"
+            )));
+        }
+        let mut pos = 8;
+        let mut address = || {
+            let sa = ctx.sizeof_addr as usize;
+            need(pos + sa)?;
+            let addr = read_addr(&buf[pos..], sa);
+            pos += sa;
+            Ok::<_, FormatError>(addr)
+        };
+        match class {
+            CLASS_CHUNKED => {
+                if ndims < 2 {
+                    return Err(FormatError::InvalidData(format!(
+                        "chunked layout dimensionality {ndims} is too small"
+                    )));
+                }
+                let b_tree_address = address()?;
+                let chunk_dims = chunk_dims_u32(buf, &mut pos, ndims)?;
+                Ok((
+                    Self::ChunkedV3 {
+                        chunk_dims,
+                        b_tree_address,
+                    },
+                    pos,
+                ))
+            }
+            CLASS_CONTIGUOUS => {
+                let address = address()?;
+                need(pos + ndims * 4)?;
+                pos += ndims * 4;
+                let size = contiguous_size(version)?;
+                Ok((Self::Contiguous { address, size }, pos))
+            }
+            CLASS_COMPACT => {
+                need(pos + ndims * 4 + 4)?;
+                pos += ndims * 4;
+                let n = u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]])
+                    as usize;
+                pos += 4;
+                need(pos + n)?;
+                let data = buf[pos..pos + n].to_vec();
+                Ok((Self::Compact { data }, pos + n))
+            }
+            other => Err(FormatError::InvalidData(format!(
+                "layout class {other} in a version-{version} layout message"
+            ))),
+        }
+    }
 }
 
 // ========================================================================= helpers
+
+/// The bytes the extent's elements fill on disk, refused in the words
+/// `H5D__contig_check`, `H5D__compact_init` and `H5D__efl_init` share.
+fn storage_size(
+    dataspace: &crate::format::messages::dataspace::DataspaceMessage,
+    datatype: &crate::format::messages::datatype::DatatypeMessage,
+    ctx: &FormatContext,
+) -> FormatResult<u64> {
+    dataspace
+        .element_count()
+        .and_then(|n| n.checked_mul(datatype.element_size_ctx(ctx) as u64))
+        .ok_or_else(|| FormatError::InvalidData("size of dataset's storage overflowed".into()))
+}
+
+/// `ndims` 4-byte chunk dimensions at `*pos`, none of them zero.
+fn chunk_dims_u32(buf: &[u8], pos: &mut usize, ndims: usize) -> FormatResult<Vec<u64>> {
+    let end = *pos + ndims * 4;
+    let Some(bytes) = buf.get(*pos..end) else {
+        return Err(FormatError::BufferTooShort {
+            needed: end,
+            available: buf.len(),
+        });
+    };
+    *pos = end;
+    bytes
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|d| match u32::from_le_bytes(*d) {
+            0 => Err(FormatError::InvalidData(
+                "chunked layout has a zero chunk dimension".into(),
+            )),
+            d => Ok(d as u64),
+        })
+        .collect()
+}
 
 /// Compute the minimum number of bytes (1-8) needed to encode `v`.
 fn enc_bytes_for_value(v: u64) -> u8 {
@@ -1024,6 +1311,8 @@ fn enc_bytes_for_value(v: u64) -> u8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::messages::dataspace::DataspaceMessage;
+    use crate::format::messages::datatype::DatatypeMessage;
 
     fn ctx8() -> FormatContext {
         FormatContext {
@@ -1111,22 +1400,104 @@ mod tests {
         assert_eq!(decoded, msg);
     }
 
-    /// Versions 1 and 2 are legal layout versions libhdf5 still reads, so
-    /// they are reported as an unsupported feature (which the catalog surfaces
-    /// by name) rather than as a bad version.
+    /// A version-1 or -2 message: version, ndims, class, five reserved bytes,
+    /// then `tail`.
+    fn legacy(version: u8, ndims: u8, class: u8, tail: &[u8]) -> Vec<u8> {
+        let mut buf = vec![version, ndims, class, 0, 0, 0, 0, 0];
+        buf.extend_from_slice(tail);
+        buf
+    }
+
+    fn dims_u32(dims: &[u32]) -> Vec<u8> {
+        dims.iter().flat_map(|d| d.to_le_bytes()).collect()
+    }
+
     #[test]
-    fn decode_legacy_version_is_unsupported_not_invalid() {
+    fn legacy_contiguous_is_sized_from_its_dataset() {
+        let (space, dtype) = (
+            DataspaceMessage::simple(&[3, 5]),
+            DatatypeMessage::i32_type(),
+        );
         for version in [1u8, 2] {
-            let mut buf = vec![version, 1];
-            buf.extend_from_slice(&[0u8; 16]);
-            let err = DataLayoutMessage::decode(&buf, &ctx8()).unwrap_err();
-            match err {
-                FormatError::UnsupportedFeature(ref s) => {
-                    assert!(s.contains(&version.to_string()), "{s}")
-                }
-                other => panic!("unexpected error for version {version}: {other:?}"),
+            let mut tail = 0x800u64.to_le_bytes().to_vec();
+            tail.extend(dims_u32(&[3, 5, 4]));
+            let buf = legacy(version, 3, CLASS_CONTIGUOUS, &tail);
+            match DataLayoutMessage::decode(&buf, &ctx8()).unwrap_err() {
+                FormatError::UnsupportedFeature(s) => assert!(s.contains("no size"), "{s}"),
+                other => panic!("version {version}: {other:?}"),
             }
+            let (msg, used) =
+                DataLayoutMessage::decode_in_dataset(&buf, &ctx8(), &space, &dtype).unwrap();
+            assert_eq!(used, buf.len());
+            assert_eq!(
+                msg,
+                DataLayoutMessage::Contiguous {
+                    address: 0x800,
+                    size: 60
+                }
+            );
         }
+        let huge = DataspaceMessage::simple(&[1 << 62, 4]);
+        let buf = legacy(1, 3, CLASS_CONTIGUOUS, &[0; 20]);
+        assert!(matches!(
+            DataLayoutMessage::decode_in_dataset(&buf, &ctx8(), &huge, &dtype),
+            Err(FormatError::InvalidData(_))
+        ));
+    }
+
+    #[test]
+    fn legacy_chunked_and_compact_decode_alone() {
+        let mut tail = 0x1234u32.to_le_bytes().to_vec();
+        tail.extend(dims_u32(&[2, 4]));
+        let buf = legacy(1, 2, CLASS_CHUNKED, &tail);
+        assert_eq!(
+            DataLayoutMessage::decode(&buf, &ctx4()).unwrap(),
+            (
+                DataLayoutMessage::chunked_v3_btree_v1(vec![2, 4], 0x1234),
+                buf.len()
+            )
+        );
+
+        let mut tail = dims_u32(&[2, 4]);
+        tail.extend(3u32.to_le_bytes());
+        tail.extend([7, 8, 9]);
+        let buf = legacy(2, 2, CLASS_COMPACT, &tail);
+        assert_eq!(
+            DataLayoutMessage::decode(&buf, &ctx8()).unwrap(),
+            (
+                DataLayoutMessage::Compact {
+                    data: vec![7, 8, 9]
+                },
+                buf.len()
+            )
+        );
+    }
+
+    #[test]
+    fn legacy_messages_refuse_what_h5o_layout_decode_refuses() {
+        let tail = [0u8; 32];
+        for (buf, what) in [
+            (legacy(1, 0, CLASS_COMPACT, &tail), "zero ndims"),
+            (
+                legacy(1, MAX_RANK as u8 + 2, CLASS_COMPACT, &tail),
+                "ndims too large",
+            ),
+            (legacy(1, 1, CLASS_CHUNKED, &tail), "chunked rank 1"),
+            (legacy(2, 2, CLASS_VIRTUAL, &tail), "virtual"),
+            (legacy(1, 2, CLASS_CHUNKED, &[0; 16]), "zero chunk dim"),
+        ] {
+            assert!(
+                matches!(
+                    DataLayoutMessage::decode(&buf, &ctx8()),
+                    Err(FormatError::InvalidData(_))
+                ),
+                "{what}"
+            );
+        }
+        assert!(matches!(
+            DataLayoutMessage::decode(&legacy(1, 2, CLASS_COMPACT, &[0; 4]), &ctx8()),
+            Err(FormatError::BufferTooShort { .. })
+        ));
     }
 
     #[test]
@@ -1264,7 +1635,7 @@ mod tests {
 
     #[test]
     fn roundtrip_chunked_v4_single() {
-        let msg = DataLayoutMessage::chunked_v4_single(vec![100, 200], 0x3000);
+        let msg = DataLayoutMessage::chunked_v4_single(VERSION_4, vec![100, 200], 0x3000);
         let encoded = msg.encode(&ctx8());
         let (decoded, consumed) = DataLayoutMessage::decode(&encoded, &ctx8()).unwrap();
         assert_eq!(consumed, encoded.len());
@@ -1395,6 +1766,25 @@ mod tests {
     }
 
     #[test]
+    fn chunked_layouts_refuse_a_rank_above_32() {
+        for (ndims, ok) in [(33usize, true), (34, false)] {
+            let dims = vec![2u64; ndims];
+            for msg in [
+                DataLayoutMessage::chunked_v3_btree_v1(dims.clone(), 0x800),
+                DataLayoutMessage::chunked_v4_implicit(4, dims.clone(), 0x800),
+            ] {
+                let buf = msg.encode(&ctx8());
+                assert_eq!(
+                    DataLayoutMessage::decode(&buf, &ctx8()).is_ok(),
+                    ok,
+                    "{ndims} dims, layout version {}",
+                    buf[0]
+                );
+            }
+        }
+    }
+
+    #[test]
     fn chunked_v3_rejects_zero_dim() {
         // ndims=2, addr=0, dims=[0, 4] -> zero chunk dimension.
         let mut buf = vec![3u8, 2, 2];
@@ -1480,7 +1870,7 @@ mod tests {
         // chunk_dims = [2, 2, elem] over a rank-2 dataspace: rank + 1.
         let v3 = DataLayoutMessage::chunked_v3_btree_v1(vec![2, 2, 4], 0x1000);
         assert!(v3.check_against_dataset(&rank2, &i32_t, &ctx).is_ok());
-        let v4 = DataLayoutMessage::chunked_v4_single(vec![2, 2, 4], 0x1000);
+        let v4 = DataLayoutMessage::chunked_v4_single(VERSION_4, vec![2, 2, 4], 0x1000);
         assert!(v4.check_against_dataset(&rank2, &i32_t, &ctx).is_ok());
 
         // One too few: the fixture's patched byte, [2, 2, 4] read as rank-2
@@ -1508,6 +1898,42 @@ mod tests {
         assert!(contiguous
             .check_against_dataset(&DataspaceMessage::scalar(), &i32_t, &ctx)
             .is_ok());
+    }
+
+    #[test]
+    fn check_against_dataset_chunk_size_boundaries() {
+        use crate::format::messages::dataspace::DataspaceMessage;
+        use crate::format::messages::datatype::DatatypeMessage;
+        let ctx = FormatContext::default_v3();
+        let u8_t = DatatypeMessage::u8_type();
+        let i32_t = DatatypeMessage::i32_type();
+        let rank1 = DataspaceMessage::simple(&[8]);
+        let check =
+            |l: DataLayoutMessage, dt: &DatatypeMessage| l.check_against_dataset(&rank1, dt, &ctx);
+
+        assert!(check(
+            DataLayoutMessage::chunked_v3_btree_v1(vec![2, 4], 0),
+            &i32_t
+        )
+        .is_ok());
+        for elem in [2, 8] {
+            let l = DataLayoutMessage::chunked_v3_btree_v1(vec![2, elem], 0);
+            assert!(check(l, &i32_t).is_err());
+        }
+
+        let at_4g = vec![u32::MAX as u64, 1];
+        let past_4g = vec![1 << 32, 1];
+        assert!(check(DataLayoutMessage::chunked_v3_btree_v1(at_4g, 0), &u8_t).is_ok());
+        let v3_past = DataLayoutMessage::chunked_v3_btree_v1(past_4g.clone(), 0);
+        assert!(check(v3_past, &u8_t).is_err());
+        let v4_past = DataLayoutMessage::chunked_v4_single(VERSION_4, past_4g, 0);
+        assert!(check(v4_past, &u8_t).is_ok());
+
+        let at_u64 = DataLayoutMessage::chunked_v4_single(VERSION_4, vec![u64::MAX, 1], 0);
+        assert!(check(at_u64, &u8_t).is_ok());
+        let past_u64 =
+            DataLayoutMessage::chunked_v4_single(VERSION_4, vec![u64::MAX / 2 + 1, 4], 0);
+        assert!(check(past_u64, &i32_t).is_err());
     }
 
     /// One case per boundary of the compact size rule: exact passes; one
@@ -1565,5 +1991,108 @@ mod tests {
         assert!(ok.check_against_dataset(&huge, &i32_t, &ctx).is_err());
         let huge_bytes = DataspaceMessage::simple(&[u64::MAX / 2]);
         assert!(ok.check_against_dataset(&huge_bytes, &i32_t, &ctx).is_err());
+    }
+
+    #[test]
+    fn contiguous_storage_ends_at_the_end_of_allocation() {
+        use crate::format::messages::dataspace::DataspaceMessage;
+        use crate::format::messages::datatype::DatatypeMessage;
+        let ctx = FormatContext::default_v3();
+        let i32_t = DatatypeMessage::i32_type();
+        let d = DataspaceMessage::simple(&[100]);
+        let at = DataLayoutMessage::contiguous(0x800, 400);
+        let check = |l: &DataLayoutMessage, d: &DataspaceMessage, eoa| {
+            l.check_at_open(d, &i32_t, &ctx, None, eoa)
+        };
+        let refused = |r: FormatResult<()>| matches!(r, Err(FormatError::InvalidData(ref s)) if s == "invalid dataset size, likely file corruption");
+        assert!(check(&at, &d, 0x800 + 400).is_ok());
+        assert!(refused(check(&at, &d, 0x800 + 399)));
+        assert!(refused(check(
+            &at,
+            &DataspaceMessage::simple(&[0]),
+            u64::MAX
+        )));
+        let wraps = DataLayoutMessage::contiguous(u64::MAX - 0xff, 400);
+        assert!(refused(check(&wraps, &d, u64::MAX)));
+        let unallocated = DataLayoutMessage::contiguous_unallocated(400);
+        assert!(check(&unallocated, &d, 0).is_ok());
+        assert!(check(&DataLayoutMessage::compact(vec![0u8; 400]), &d, 0).is_ok());
+
+        let huge = DataspaceMessage::simple(&[u64::MAX / 2]);
+        let err = unallocated
+            .check_against_dataset(&huge, &i32_t, &ctx)
+            .unwrap_err();
+        assert!(
+            matches!(err, FormatError::InvalidData(ref s) if s == "size of dataset's storage overflowed"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn external_storage_holds_the_extent() {
+        use crate::format::messages::dataspace::DataspaceMessage;
+        use crate::format::messages::datatype::DatatypeMessage;
+        use crate::format::messages::external_file_list::ExternalFileSlot;
+        let ctx = FormatContext::default_v3();
+        let i32_t = DatatypeMessage::i32_type();
+        let d = DataspaceMessage::simple(&[100]);
+        let list = |size| ExternalFileListMessage {
+            heap_addr: 0,
+            slots: vec![ExternalFileSlot {
+                name_offset: 8,
+                offset: 0,
+                size,
+            }],
+        };
+        let check =
+            |l: &DataLayoutMessage, size| l.check_at_open(&d, &i32_t, &ctx, Some(&list(size)), 0);
+        let unallocated = DataLayoutMessage::contiguous_unallocated(400);
+        assert!(check(&unallocated, 400).is_ok());
+        assert!(check(&unallocated, UNLIMITED).is_ok());
+        for layout in [unallocated, DataLayoutMessage::compact(vec![0u8; 400])] {
+            assert!(matches!(
+                check(&layout, 399),
+                Err(FormatError::InvalidData(ref s)) if s == "dataspace size exceeds external storage size"
+            ));
+        }
+    }
+
+    /// An external file list replaces the layout's own `init`, so a compact
+    /// size or chunk element size the layout's storage could not hold
+    /// passes; the chunk rank is checked as the message decodes and still
+    /// fails.
+    #[test]
+    fn external_storage_replaces_the_layout_init() {
+        use crate::format::messages::dataspace::DataspaceMessage;
+        use crate::format::messages::datatype::DatatypeMessage;
+        use crate::format::messages::external_file_list::ExternalFileSlot;
+        let ctx = FormatContext::default_v3();
+        let i32_t = DatatypeMessage::i32_type();
+        let d = DataspaceMessage::simple(&[100]);
+        let efl = ExternalFileListMessage {
+            heap_addr: 0,
+            slots: vec![ExternalFileSlot {
+                name_offset: 8,
+                offset: 0,
+                size: 400,
+            }],
+        };
+        let short = DataLayoutMessage::compact(vec![0u8; 4]);
+        let wrong_elem = DataLayoutMessage::chunked_v3_btree_v1(vec![10, 8], UNDEF_ADDR);
+        let wrong_rank = DataLayoutMessage::chunked_v3_btree_v1(vec![10, 1, 4], UNDEF_ADDR);
+        for l in [&short, &wrong_elem, &wrong_rank] {
+            assert!(l.check_at_open(&d, &i32_t, &ctx, None, 0).is_err());
+        }
+        assert!(short.check_at_open(&d, &i32_t, &ctx, Some(&efl), 0).is_ok());
+        assert!(wrong_elem
+            .check_at_open(&d, &i32_t, &ctx, Some(&efl), 0)
+            .is_ok());
+        let err = wrong_rank
+            .check_at_open(&d, &i32_t, &ctx, Some(&efl), 0)
+            .unwrap_err();
+        assert!(
+            matches!(err, FormatError::InvalidData(ref s) if s.contains("chunk dimensionality 3")),
+            "{err}"
+        );
     }
 }

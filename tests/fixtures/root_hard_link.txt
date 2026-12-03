@@ -1,0 +1,10 @@
+earliest del 2 g/up
+earliest delg 2 top
+earliest add 4 top,g/up,g/up2
+earliest new 3 top,g/up
+latest del 2 g/up
+latest delg 2 top
+latest add 4 top,g/up,g/up2
+latest new 3 top,g/up
+bytes delup 2
+bytes delg 1

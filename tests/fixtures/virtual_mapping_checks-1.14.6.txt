@@ -1,0 +1,39 @@
+all_all_equal all . s 10 all 10 - ok
+all_all_counts_differ all . s 12 all 10 - ERR virtual and source space selections have different numbers of elements
+all_all_other_shape all . s 10 all 2x5 - ok
+hyper_hyper_counts_differ h:0;1;1;10 . s 20 h:0;1;1;8 10 - ERR virtual and source space selections have different numbers of elements
+all_hyper_counts_differ all . s 20 h:0;1;1;8 10 - ERR virtual and source space selections have different numbers of elements
+source_past_its_extent h:0;1;1;10 . s 10 h:5;1;1;10 10 - ok
+strided_blocks h:0;4;2;3 . s 6 all 10 - ok
+none_none none . s 5 none 10 - ok
+none_all none . s 5 all 10 - ERR virtual and source space selections have different numbers of elements
+all_none all . s 5 none 10 - ERR virtual and source space selections have different numbers of elements
+empty_hyper_none h:0;1;0;1 . s 5 none 10 - ok
+empty_hyper_all h:0;1;0;1 . s 5 all 10 - ERR virtual and source space selections have different numbers of elements
+scalar_scalar all . s - all - - ok
+scalar_all_two all . s 2 all - - ERR virtual and source space selections have different numbers of elements
+scalar_one_element all . s 5 h:2;1;1;1 - - ok
+scalar_none all . s 5 none - - ERR virtual and source space selections have different numbers of elements
+zero_all_all all . s 0 all 0 - ok
+zero_all_three all . s 3 all 0 - ERR virtual and source space selections have different numbers of elements
+bounded_over_unlimited h:0;1;1;10 . s 10 h:0;1;U;1 10 - ERR virtual and source space selections have different numbers of elements
+unlimited_both h:0;1;U;1 . s 10 h:0;1;U;1 10 U ok
+unlimited_fixed_max h:0;1;U;1 . s 10 h:0;1;U;1 10 10 ok
+unlimited_non_unlim_differ h:0,0;1,1;2,U;1,1 . s 3x10 h:0,0;1,1;3,U;1,1 4x10 4xU ERR numbers of elements in the non-unlimited dimensions is different for source and virtual spaces
+unlimited_bounded_past_extent h:0,0;1,1;2,U;1,1 . s 2x10 h:0,0;1,1;2,U;1,1 1x10 1xU ERR virtual dataset dimensions not large enough to contain all limited dimensions in all selections
+unlimited_bounded_within h:0,0;1,1;2,U;1,1 . s 2x10 h:0,0;1,1;2,U;1,1 2x10 2xU ok
+unlimited_start_past_extent h:20;1;U;1 . s 10 h:0;1;U;1 10 U ok
+printf_block_matches h:0;5;U;5 f%b.h5 s 5 all 10 U ok
+printf_block_differs h:0;5;U;5 f%b.h5 s 6 all 10 U ERR virtual (single block) and source space selections have different numbers of elements
+printf_dataset_name h:0;5;U;5 . s%b 5 h:0;1;1;5 10 U ok
+printf_without_specifier h:0;5;U;5 . s 5 all 10 U ERR unlimited virtual selection, limited source selection, and no printf specifiers in source names
+printf_specifier_bounded all f%b.h5 s 10 all 10 - ERR printf specifier(s) in source name(s) without an unlimited virtual selection and limited source selection
+printf_specifier_unlimited_source h:0;1;U;1 f%b.h5 s 10 h:0;1;U;1 10 U ERR printf specifier(s) in source name(s) without an unlimited virtual selection and limited source selection
+virtual_past_extent h:4;1;1;8 . s 8 all 8 - ERR virtual dataset dimensions not large enough to contain all limited dimensions in all selections
+virtual_within_extent h:4;1;1;8 . s 8 all 12 - ok
+virtual_past_zero_extent h:0;1;1;5 . s 5 all 0 U ERR virtual dataset dimensions not large enough to contain all limited dimensions in all selections
+virtual_rank_past_extent h:0;1;1;10 . s 10 all 2x5 - ERR virtual dataset dimensions not large enough to contain all limited dimensions in all selections
+virtual_rank1_on_rank2 h:0;1;1;2 . s 2 all 4x5 - ok
+virtual_rank2_on_rank1 h:0,0;1,1;1,1;2,5 . s 10 all 10 - ok
+virtual_points points . s 1 all 10 - ERR point selections not currently supported with virtual datasets
+source_points h:0;1;1;1 . s 10 points 10 - ERR point selections not currently supported with virtual datasets

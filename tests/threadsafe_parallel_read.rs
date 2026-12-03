@@ -53,8 +53,8 @@ fn build(dir: &Path) -> PathBuf {
         let file = H5File::create(dir.join(format!("src{k}.h5"))).unwrap();
         let data: Vec<i32> = (0..LEN).map(|i| value(k, i)).collect();
         file.new_dataset::<i32>()
-            .shape([LEN])
-            .chunk(&[CHUNK])
+            .shape([LEN as u64])
+            .chunk(&[CHUNK as u64])
             .create("data")
             .unwrap()
             .write_raw(&data)
@@ -66,19 +66,20 @@ fn build(dir: &Path) -> PathBuf {
     for k in 0..SOURCES {
         let data: Vec<i32> = (0..LEN).map(|i| value(k, i)).collect();
         file.new_dataset::<i32>()
-            .shape([LEN])
-            .chunk(&[CHUNK])
+            .shape([LEN as u64])
+            .chunk(&[CHUNK as u64])
             .create(&format!("c{k}"))
             .unwrap()
             .write_raw(&data)
             .unwrap();
     }
-    let mut vds = file.new_dataset::<i32>().shape([SOURCES * LEN]);
+    let mut vds = file.new_dataset::<i32>().shape([(SOURCES * LEN) as u64]);
     for k in 0..SOURCES {
         vds = vds.virtual_mapping(
             block(k * LEN, LEN),
             &format!("src{k}.h5"),
             "data",
+            [LEN as u64],
             Selection::All,
         );
     }
@@ -115,13 +116,13 @@ fn threads_reading_one_file_at_once_all_read_true_values() {
                             "c{k}, thread {t}, round {round}"
                         );
                         let at = (t * 997 + j * 131) % (LEN - 300);
-                        let got = chunked[k].read_slice::<i32>(&[at], &[300]).unwrap();
+                        let got = chunked[k].read_slice::<i32>(&[at as u64], &[300]).unwrap();
                         assert_eq!(got, whole[k * LEN + at..k * LEN + at + 300]);
                     }
                     assert_eq!(&vds.read_raw::<i32>().unwrap(), whole, "v, thread {t}");
                     // Straddles a source boundary.
                     let at = (t % (SOURCES - 1) + 1) * LEN - 100;
-                    let got = vds.read_slice::<i32>(&[at], &[200]).unwrap();
+                    let got = vds.read_slice::<i32>(&[at as u64], &[200]).unwrap();
                     assert_eq!(got, whole[at..at + 200], "v slice, thread {t}");
                 });
             }

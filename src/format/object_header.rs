@@ -41,10 +41,17 @@ pub const OCHK_SIGNATURE: [u8; 4] = *b"OCHK";
 
 /// `H5O_NULL_ID` — the message that covers space a chunk holds but does not
 /// use.
-const MSG_NIL: u8 = 0x00;
+const MSG_NIL: u16 = 0x00;
 
 /// `H5O_CONT_ID` — the message naming a continuation chunk.
-const MSG_CONTINUATION: u8 = 0x10;
+const MSG_CONTINUATION: u16 = 0x10;
+
+/// `H5O_MIN_SIZE` (H5Opkg.h:30): libhdf5 creates no chunk with a smaller
+/// message area, and when no message can make way for a continuation message
+/// it empties the last chunk to hold one (`H5O__alloc_chunk`). A lone chunk 0
+/// smaller than that message is overwritten past its end; a continuation
+/// chunk holds more than the message naming it, so it needs no floor.
+const MIN_CHUNK_AREA: usize = 22;
 
 /// Object header version 2.
 pub const OHDR_VERSION: u8 = 2;
@@ -68,7 +75,7 @@ const FLAG_STORE_TIMESTAMPS: u8 = 0x20;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectHeaderMessage {
     /// Message type ID (e.g., 0x01 = Dataspace, 0x03 = Datatype, etc.)
-    pub msg_type: u8,
+    pub msg_type: u16,
     /// Per-message flags (bit 0 = constant, bit 1 = shared, etc.)
     pub flags: u8,
     /// Creation index, written only when the header tracks attribute creation
@@ -78,6 +85,15 @@ pub struct ObjectHeaderMessage {
     pub creation_index: u16,
     /// Raw message payload.
     pub data: Vec<u8>,
+}
+
+impl ObjectHeaderMessage {
+    /// Whether the body is a pointer to the message (`H5O_msg_is_shared`):
+    /// only a sharable class's decode follows the shared flag.
+    pub(crate) fn stored_shared(&self) -> bool {
+        self.flags & crate::format::messages::MSG_FLAG_SHARED != 0
+            && sharable_message(self.msg_type)
+    }
 }
 
 /// The four times a version-2 object header stores, in the order
@@ -127,6 +143,48 @@ impl ObjectTimes {
     }
 }
 
+/// The attribute storage phase change `H5Pset_attr_phase_change` sets: an
+/// object goes dense when an attribute arrives at `max_compact` attributes,
+/// and back to compact when a removal leaves fewer than `min_dense`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttrPhaseChange {
+    /// `oh->max_compact`.
+    pub max_compact: u16,
+    /// `oh->min_dense`.
+    pub min_dense: u16,
+}
+
+impl AttrPhaseChange {
+    /// `H5O_CRT_ATTR_MAX_COMPACT_DEF` and `H5O_CRT_ATTR_MIN_DENSE_DEF`, what
+    /// a header without bit 4 uses.
+    pub const DEFAULT: Self = Self {
+        max_compact: 8,
+        min_dense: 6,
+    };
+}
+
+/// Which message a version-1 header keeps its one time in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MtimeForm {
+    /// `H5O_MTIME` (0x0E), the date string written before 1.6.
+    Old,
+    /// `H5O_MTIME_NEW` (0x12).
+    New,
+}
+
+/// The times an object keeps, in the form a (re)write has to put them back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HeaderTimes {
+    Untracked,
+    /// Tracked with no version-1 message: a version-2 header keeps them in its
+    /// prefix, and a version-1 header gets an `H5O_MTIME_NEW` message only
+    /// from a forced `H5O_touch_oh`.
+    Tracked(ObjectTimes),
+    /// A version-1 header's own time message, which `H5O_touch_oh` updates in
+    /// the form it has whatever `force` says (H5Oint.c:1320-1345).
+    Message(MtimeForm, ObjectTimes),
+}
+
 /// How an object header's messages divide between chunk 0 and one
 /// continuation chunk, produced by [`ObjectHeader::plan_chunks`] and consumed
 /// by [`ObjectHeader::encode_chunked`].
@@ -151,13 +209,14 @@ pub struct ChunkPlan {
 /// Object Header v2.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectHeader {
-    /// Header flags byte: the optional prefix fields (attribute thresholds)
-    /// and the attribute creation-order policy.
+    /// Header flags byte: the attribute creation-order policy.
     ///
-    /// Two groups of bits are *not* held here, because each describes the
+    /// Three groups of bits are *not* held here, because each describes the
     /// image rather than the header. Bit 5 (`H5O_HDR_STORE_TIMES`) is derived
     /// from [`times`](Self::times) at encode and stripped at decode, so the
-    /// flag and the four values it announces cannot disagree. Bits 0-1, the
+    /// flag and the four values it announces cannot disagree; bit 4
+    /// (`H5O_HDR_ATTR_STORE_PHASE_CHANGE`) is the same for
+    /// [`attr_phase_change`](Self::attr_phase_change). Bits 0-1, the
     /// chunk-0 size field width, are chosen at encode for the size chunk 0
     /// turns out to have — the narrowest field that expresses it, as
     /// `H5O_apply_ohdr` picks it (H5Oint.c:459-464) — and stripped at decode
@@ -165,8 +224,280 @@ pub struct ObjectHeader {
     pub flags: u8,
     /// The stored times, when this object tracks them.
     pub times: Option<ObjectTimes>,
+    /// The attribute phase change the prefix stores; `None` is
+    /// [`AttrPhaseChange::DEFAULT`].
+    pub attr_phase_change: Option<AttrPhaseChange>,
     /// The ordered list of header messages.
     pub messages: Vec<ObjectHeaderMessage>,
+}
+
+/// Whether libhdf5 has a class for message `id` (`H5O_msg_class_g`); any
+/// other id loads as an unknown message whose body is kept as it is.
+fn known_message(id: u16) -> bool {
+    id < 0x19 && id != 0x09
+}
+
+/// The classes `H5O_SHARE_IS_SHARABLE` marks.
+pub(crate) fn sharable_message(id: u16) -> bool {
+    use crate::format::messages::*;
+    [
+        MSG_DATASPACE,
+        MSG_DATATYPE,
+        MSG_FILL_VALUE_OLD,
+        MSG_FILL_VALUE,
+        MSG_FILTER_PIPELINE,
+        MSG_ATTRIBUTE,
+    ]
+    .contains(&id)
+}
+
+/// The checks `H5O__chunk_deserialize` makes on a message of a version
+/// `format` header whatever the file is open for; a message that fails one
+/// fails its header's load. `body` is what the chunk holds of it.
+pub(crate) fn check_loaded_message(
+    format: ObjectFormat,
+    id: u16,
+    flags: u8,
+    body: &[u8],
+) -> FormatResult<()> {
+    use crate::format::messages::*;
+    let refuse = |why: &str| {
+        Err(FormatError::InvalidData(format!(
+            "message {id:#x} with flags {flags:#04x}: {why}"
+        )))
+    };
+    check_message_flags(id, flags)?;
+    if !known_message(id) {
+        if flags & MSG_FLAG_FAIL_IF_UNKNOWN_ALWAYS != 0 {
+            return refuse("unknown message with 'fail if unknown' flag found");
+        }
+    } else if flags & MSG_FLAG_SHAREABLE != 0 && !sharable_message(id) {
+        return refuse("message of unshareable class flagged as shareable");
+    }
+    if id == MSG_OBJ_REF_COUNT {
+        if format == ObjectFormat::Legacy {
+            return refuse("object header version does not support reference count message");
+        }
+        if !matches!(body, [0, _, _, _, _, ..]) {
+            return refuse("can't decode refcount");
+        }
+    }
+    Ok(())
+}
+
+/// The flag combinations `H5O__chunk_deserialize` refuses on any message,
+/// a null it merges into the one before included.
+fn check_message_flags(id: u16, flags: u8) -> FormatResult<()> {
+    use crate::format::messages::*;
+    if flags & MSG_FLAG_SHARED != 0 && flags & MSG_FLAG_DONTSHARE != 0
+        || flags & MSG_FLAG_WAS_UNKNOWN != 0
+            && (flags & MSG_FLAG_FAIL_IF_UNKNOWN_AND_OPEN_FOR_WRITE != 0
+                || flags & MSG_FLAG_MARK_IF_UNKNOWN == 0)
+    {
+        return Err(FormatError::InvalidData(format!(
+            "message {id:#x} with flags {flags:#04x}: bad flag combination for message"
+        )));
+    }
+    Ok(())
+}
+
+/// The messages of one header chunk's message area, null ones included,
+/// walked with the checks `H5O__chunk_deserialize` makes. With the file open
+/// for writing, a null message right after another is merged into it, an
+/// unknown message flagged fail-if-unknown-and-open-for-write fails the load,
+/// and one flagged mark-if-unknown is marked as loaded by a library that did
+/// not know it.
+pub(crate) fn decode_chunk_messages(
+    format: ObjectFormat,
+    track_creation_order: bool,
+    area: &[u8],
+    write_intent: bool,
+) -> FormatResult<Vec<ObjectHeaderMessage>> {
+    Ok(walk_chunk(format, track_creation_order, area, write_intent)?.0)
+}
+
+/// [`decode_chunk_messages`], and, when loading for writing changed a
+/// message, the message area as `H5O__chunk_serialize` writes it back:
+/// `H5O_msg_flush` re-encodes the envelope of each changed message, and a
+/// gap is zeroed.
+fn walk_chunk(
+    format: ObjectFormat,
+    track_creation_order: bool,
+    area: &[u8],
+    write_intent: bool,
+) -> FormatResult<(Vec<ObjectHeaderMessage>, Option<Vec<u8>>)> {
+    use crate::format::messages::*;
+    let refuse = |why: &str| Err(FormatError::InvalidData(why.into()));
+    let mut rewritten: Option<Vec<u8>> = None;
+    let mut reencode = |at: usize, size: usize, flags: u8| {
+        let image = rewritten.get_or_insert_with(|| area.to_vec());
+        let (size_at, flags_at) = match format {
+            ObjectFormat::Legacy => (2, 4),
+            ObjectFormat::Modern => (1, 3),
+        };
+        image[at + size_at..at + size_at + 2].copy_from_slice(&(size as u16).to_le_bytes());
+        image[at + flags_at] = flags;
+        if format == ObjectFormat::Legacy {
+            image[at + 5..at + 8].fill(0);
+        }
+    };
+    let envelope = match format {
+        ObjectFormat::Legacy => V1_MSG_HEADER_SIZE,
+        ObjectFormat::Modern if track_creation_order => 6,
+        ObjectFormat::Modern => 4,
+    };
+    let mut messages: Vec<ObjectHeaderMessage> = Vec::new();
+    let mut nulls = 0;
+    let mut pos = 0;
+    let mut last_at = 0;
+    let mut gap_at = None;
+    while pos < area.len() {
+        let Some(head) = area.get(pos..pos + envelope) else {
+            return refuse("ran off end of input buffer while decoding");
+        };
+        let (msg_type, size, flags, creation_index) = match format {
+            ObjectFormat::Legacy => (
+                u16::from_le_bytes([head[0], head[1]]),
+                usize::from(u16::from_le_bytes([head[2], head[3]])),
+                head[4],
+                0,
+            ),
+            ObjectFormat::Modern => (
+                u16::from(head[0]),
+                usize::from(u16::from_le_bytes([head[1], head[2]])),
+                head[3],
+                if track_creation_order {
+                    u16::from_le_bytes([head[4], head[5]])
+                } else {
+                    0
+                },
+            ),
+        };
+        if format == ObjectFormat::Legacy && size != align_old(size) {
+            return refuse("message not aligned");
+        }
+        let at = pos + envelope;
+        let Some(body) = area.get(at..at + size) else {
+            return refuse("message size exceeds buffer end");
+        };
+        if msg_type == MSG_NIL {
+            nulls += 1;
+        }
+        match messages.last_mut() {
+            Some(last) if write_intent && msg_type == MSG_NIL && last.msg_type == MSG_NIL => {
+                check_message_flags(msg_type, flags)?;
+                last.data.extend_from_slice(&area[pos..at + size]);
+                reencode(last_at, last.data.len(), last.flags);
+            }
+            _ => {
+                check_loaded_message(format, msg_type, flags, body)?;
+                let mut flags = flags;
+                if write_intent && !known_message(msg_type) {
+                    if flags & MSG_FLAG_FAIL_IF_UNKNOWN_AND_OPEN_FOR_WRITE != 0 {
+                        return Err(FormatError::InvalidData(format!(
+                            "message {msg_type:#x} with flags {flags:#04x}: unknown message \
+                             with 'fail if unknown' flag found"
+                        )));
+                    }
+                    if flags & MSG_FLAG_MARK_IF_UNKNOWN != 0 && flags & MSG_FLAG_WAS_UNKNOWN == 0 {
+                        flags |= MSG_FLAG_WAS_UNKNOWN;
+                        reencode(pos, size, flags);
+                    }
+                }
+                last_at = pos;
+                messages.push(ObjectHeaderMessage {
+                    msg_type,
+                    flags,
+                    creation_index,
+                    data: body.to_vec(),
+                });
+            }
+        }
+        pos = at + size;
+        let gap = area.len() - pos;
+        if gap > 0 && gap < envelope {
+            if format == ObjectFormat::Legacy {
+                return refuse("gap found in early version of file format");
+            }
+            if nulls != 0 {
+                return refuse("gap in chunk with no null messages");
+            }
+            gap_at = Some(pos);
+            pos = area.len();
+        }
+    }
+    if let (Some(image), Some(at)) = (rewritten.as_mut(), gap_at) {
+        image[at..].fill(0);
+    }
+    Ok((messages, rewritten))
+}
+
+/// The chunks of a header that loading it with the file open for writing
+/// changes, each with the image libhdf5 writes back over it when the file
+/// closes (H5Ocache.c:1541-1549 at eeba6ab8). `chunks` are the header's
+/// chunk images as stored, chunk 0 first; each changed one is answered by
+/// its position there.
+///
+/// Version 1 re-encodes chunk 0's prefix with the header's message count
+/// after the merges (H5Ocache.c:444-466); version 2 reseals each changed
+/// chunk's checksum.
+pub(crate) fn chunks_dirtied_by_load(chunks: &[Vec<u8>]) -> FormatResult<Vec<(usize, Vec<u8>)>> {
+    let Some(chunk0) = chunks.first() else {
+        return Ok(Vec::new());
+    };
+    let (header, _) = ObjectHeader::load(chunk0, true)?;
+    let (format, track_creation_order, area0, tail) = if chunk0.starts_with(&OHDR_SIGNATURE) {
+        (
+            ObjectFormat::Modern,
+            chunk0[5] & FLAG_ATTR_CREATION_ORDER_TRACKED != 0,
+            header.prefix_size_under(chunk0[5]),
+            4,
+        )
+    } else {
+        (ObjectFormat::Legacy, false, V1_PREFIX_SIZE, 0)
+    };
+    let mut nmesgs = 0;
+    let mut dirtied = Vec::new();
+    for (i, chunk) in chunks.iter().enumerate() {
+        let start = match (i, format) {
+            (0, _) => area0,
+            (_, ObjectFormat::Modern) => OCHK_SIGNATURE.len(),
+            (_, ObjectFormat::Legacy) => 0,
+        };
+        let Some(area) = chunk.get(start..chunk.len().saturating_sub(tail)) else {
+            return Err(FormatError::InvalidData(
+                "object header chunk shorter than its envelope".into(),
+            ));
+        };
+        let (messages, rewritten) = walk_chunk(format, track_creation_order, area, true)?;
+        nmesgs += messages.len();
+        if let Some(area) = rewritten {
+            let mut image = chunk.clone();
+            image[start..start + area.len()].copy_from_slice(&area);
+            dirtied.push((i, image));
+        }
+    }
+    for (i, image) in &mut dirtied {
+        match format {
+            ObjectFormat::Legacy if *i == 0 => {
+                let Ok(nmesgs) = u16::try_from(nmesgs) else {
+                    return Err(FormatError::InvalidData(
+                        "object header holds more messages than a version-1 prefix counts".into(),
+                    ));
+                };
+                image[1] = 0;
+                image[2..4].copy_from_slice(&nmesgs.to_le_bytes());
+                image[12..16].fill(0);
+            }
+            ObjectFormat::Legacy => {}
+            ObjectFormat::Modern => {
+                let end = image.len() - 4;
+                let sum = checksum_metadata(&image[..end]);
+                image[end..].copy_from_slice(&sum.to_le_bytes());
+            }
+        }
+    }
+    Ok(dirtied)
 }
 
 impl ObjectHeader {
@@ -176,39 +507,93 @@ impl ObjectHeader {
         Self {
             flags: 0,
             times: None,
+            attr_phase_change: None,
             messages: Vec::new(),
         }
     }
 
-    /// The times this header records, wherever its version keeps them.
+    /// The messages libhdf5 reads: every link, attribute, NIL and
+    /// continuation message, and of every other type only the first, which is
+    /// where `H5O_msg_read_oh` stops. A later copy is never decoded, but for
+    /// the reference count, whose last copy loading keeps
+    /// ([`stored_link_count`](crate::io::object_header_io::stored_link_count)).
+    pub(crate) fn read_messages(&self) -> impl Iterator<Item = &ObjectHeaderMessage> {
+        self.read_positions().map(|i| &self.messages[i])
+    }
+
+    /// The positions in `messages` of [`read_messages`](Self::read_messages).
+    pub(crate) fn read_positions(&self) -> impl Iterator<Item = usize> + '_ {
+        use crate::format::messages::{
+            MSG_ATTRIBUTE, MSG_LINK, MSG_NULL, MSG_OBJ_HEADER_CONTINUATION,
+        };
+        let mut seen = std::collections::HashSet::new();
+        self.messages.iter().enumerate().filter_map(move |(i, m)| {
+            (matches!(
+                m.msg_type,
+                MSG_NULL | MSG_LINK | MSG_ATTRIBUTE | MSG_OBJ_HEADER_CONTINUATION
+            ) || seen.insert(m.msg_type))
+            .then_some(i)
+        })
+    }
+
+    /// The four times `H5Oget_info` reports for this header, stored in
+    /// `format`; `None` when it stores none and that reports zeros.
     ///
-    /// One answer for both versions, which store a different number of times
-    /// in different places: version 2 keeps all four in the prefix under
-    /// `H5O_HDR_STORE_TIMES`, and version 1 keeps at most one, in an
-    /// `H5O_MTIME_NEW` message. `None` means the object was created with
-    /// `H5Pset_obj_track_times(false)` — or is a version-1 group or committed
-    /// datatype, whose header has nowhere to record a time even while the
-    /// property is on, since only `H5D__update_oh_info` calls `H5O_touch_oh`
-    /// with the `force` that creates the message (H5Dint.c:1022-1026).
-    ///
-    /// The one time a version-1 header stores fills all four fields. Only
-    /// [`ObjectTimes::change`] is written back for that version — it is the
-    /// field `H5O_touch_oh` moves to now on both versions (H5Oint.c:1290-1345)
-    /// — so the other three are there to keep one struct across both versions
-    /// rather than to claim the file said anything about them.
-    pub fn recorded_times(&self) -> Option<ObjectTimes> {
-        if let Some(times) = self.times {
-            return Some(times);
+    /// Version 2 reports its prefix. Version 1 has no prefix and reports the
+    /// first `H5O_MTIME` anywhere in the header, else the first
+    /// `H5O_MTIME_NEW`, as the change time and zero for the other three
+    /// (H5Oint.c:2152-2179). libhdf5 2.0 also lets each time message a
+    /// version-2 header holds override the prefix change time as the header
+    /// loads (`H5O__chunk_deserialize`); 1.14 does not, and neither does this.
+    pub fn recorded_times(&self, format: ObjectFormat) -> FormatResult<Option<ObjectTimes>> {
+        use crate::format::messages::mod_time::{ModificationTime, OldModificationTime};
+        use crate::format::messages::{MSG_MOD_TIME, MSG_MOD_TIME_OLD};
+        if format == ObjectFormat::Modern {
+            return Ok(self.times);
         }
-        self.messages
+        let first = |ty| self.messages.iter().find(|m| m.msg_type == ty);
+        let change = match (first(MSG_MOD_TIME_OLD), first(MSG_MOD_TIME)) {
+            (Some(m), _) => OldModificationTime::decode(&m.data)?.0,
+            (None, Some(m)) => ModificationTime::decode(&m.data)?.0,
+            (None, None) => return Ok(None),
+        };
+        Ok(Some(ObjectTimes {
+            access: 0,
+            modification: 0,
+            change,
+            birth: 0,
+        }))
+    }
+
+    /// How this header, stored in `format`, tracks its times, which is what
+    /// `H5O_touch_oh` updates: a version-2 header's prefix, which
+    /// `H5O_HDR_STORE_TIMES` announces whatever messages the header holds, or
+    /// a version-1 header's first time message of either form.
+    pub(crate) fn header_times(&self, format: ObjectFormat) -> FormatResult<HeaderTimes> {
+        use crate::format::messages::mod_time::{ModificationTime, OldModificationTime};
+        use crate::format::messages::{MSG_MOD_TIME, MSG_MOD_TIME_OLD};
+        if format == ObjectFormat::Modern {
+            return Ok(self
+                .times
+                .map_or(HeaderTimes::Untracked, HeaderTimes::Tracked));
+        }
+        let Some(m) = self
+            .messages
             .iter()
-            .find(|m| m.msg_type == crate::format::messages::MSG_MOD_TIME)
-            .and_then(|m| crate::format::messages::mod_time::ModificationTime::decode(&m.data).ok())
-            .map(|t| ObjectTimes::created_at(t.0))
+            .find(|m| matches!(m.msg_type, MSG_MOD_TIME | MSG_MOD_TIME_OLD))
+        else {
+            return Ok(HeaderTimes::Untracked);
+        };
+        let (form, secs) = if m.msg_type == MSG_MOD_TIME_OLD {
+            (MtimeForm::Old, OldModificationTime::decode(&m.data)?.0)
+        } else {
+            (MtimeForm::New, ModificationTime::decode(&m.data)?.0)
+        };
+        Ok(HeaderTimes::Message(form, ObjectTimes::created_at(secs)))
     }
 
     /// Append a message to the object header.
-    pub fn add_message(&mut self, msg_type: u8, flags: u8, data: Vec<u8>) {
+    pub fn add_message(&mut self, msg_type: u16, flags: u8, data: Vec<u8>) {
         self.add_message_indexed(msg_type, flags, data, 0);
     }
 
@@ -219,7 +604,7 @@ impl ObjectHeader {
     /// (`H5O_SIZEOF_MSGHDR_OH`).
     pub fn add_message_indexed(
         &mut self,
-        msg_type: u8,
+        msg_type: u16,
         flags: u8,
         data: Vec<u8>,
         creation_index: u16,
@@ -262,16 +647,20 @@ impl ObjectHeader {
     }
 
     /// The flags byte as it reaches the file: everything [`flags`](Self::flags)
-    /// holds, with `H5O_HDR_STORE_TIMES` taken from
-    /// [`times`](Self::times) — the one place the two are joined, so a header
-    /// can neither claim times it does not have nor carry times it does not
-    /// declare.
+    /// holds, with `H5O_HDR_STORE_TIMES` taken from [`times`](Self::times)
+    /// and `H5O_HDR_ATTR_STORE_PHASE_CHANGE` from
+    /// [`attr_phase_change`](Self::attr_phase_change) — the one place they are
+    /// joined, so a header can neither claim prefix fields it does not have
+    /// nor carry ones it does not declare.
     fn encoded_flags(&self, flags: u8) -> u8 {
-        let base = flags & !FLAG_STORE_TIMESTAMPS;
-        match self.times {
-            Some(_) => base | FLAG_STORE_TIMESTAMPS,
-            None => base,
+        let mut base = flags & !(FLAG_STORE_TIMESTAMPS | FLAG_NON_DEFAULT_ATTR_THRESHOLDS);
+        if self.times.is_some() {
+            base |= FLAG_STORE_TIMESTAMPS;
         }
+        if self.attr_phase_change.is_some() {
+            base |= FLAG_NON_DEFAULT_ATTR_THRESHOLDS;
+        }
+        base
     }
 
     /// The flags chunk 0 is encoded under when its message area is `area`
@@ -325,7 +714,7 @@ impl ObjectHeader {
         if self.times.is_some() {
             size += 16; // 4 x u32
         }
-        if flags & FLAG_NON_DEFAULT_ATTR_THRESHOLDS != 0 {
+        if self.attr_phase_change.is_some() {
             size += 4; // max_compact(u16) + min_dense(u16)
         }
         size + Self::size_field_width(flags)
@@ -342,15 +731,22 @@ impl ObjectHeader {
         }
     }
 
-    /// Reject a message whose payload the `u16` size field cannot express.
+    /// Reject a message whose type the version-2 `u8` type field, or whose
+    /// payload the `u16` size field, cannot express.
     ///
     /// Writing such a message would record its length modulo 65536: the reader
     /// would then take the payload's own tail for the next message envelope and
     /// every message after it would decode as garbage. Nothing downstream can
     /// detect that — the checksum is computed over the truncated image and
     /// matches — so the check has to happen before any bytes are produced.
-    fn check_message_sizes(messages: &[ObjectHeaderMessage]) -> FormatResult<()> {
+    fn check_v2_envelopes(messages: &[ObjectHeaderMessage]) -> FormatResult<()> {
         for msg in messages {
+            if u8::try_from(msg.msg_type).is_err() {
+                return Err(FormatError::InvalidData(format!(
+                    "object header message type 0x{:X} does not fit a version-2 header",
+                    msg.msg_type
+                )));
+            }
             if msg.data.len() > MAX_MESSAGE_SIZE {
                 return Err(FormatError::InvalidData(format!(
                     "object header message type 0x{:02X} is {} bytes, over the \
@@ -376,9 +772,9 @@ impl ObjectHeader {
         data_size: usize,
     ) {
         let envelope = self.message_envelope_size();
-        let mut write = |msg_type: u8, flags: u8, creation_index: u16, data: &[u8]| {
-            buf.push(msg_type);
-            // Checked against MAX_MESSAGE_SIZE by `check_message_sizes`.
+        let mut write = |msg_type: u16, flags: u8, creation_index: u16, data: &[u8]| {
+            // Both checked by `check_v2_envelopes`.
+            buf.push(msg_type as u8);
             buf.extend_from_slice(&(data.len() as u16).to_le_bytes());
             buf.push(flags);
             if self.has_creation_order() {
@@ -401,10 +797,10 @@ impl ObjectHeader {
     /// and trailing checksum, with every message in chunk 0.
     ///
     /// Fails when any message payload exceeds [`MAX_MESSAGE_SIZE`] — see
-    /// `check_message_sizes`.
+    /// `check_v2_envelopes`.
     pub fn encode(&self) -> FormatResult<Vec<u8>> {
-        let exact = self.messages_data_size();
-        self.encode_chunk0(&self.messages, exact, self.flags_for_area(exact))
+        let area = self.messages_data_size().max(MIN_CHUNK_AREA);
+        self.encode_chunk0(&self.messages, area, self.flags_for_area(area))
     }
 
     /// Chunk 0 holding `messages`, with a message area of exactly `data_size`
@@ -416,7 +812,7 @@ impl ObjectHeader {
         data_size: usize,
         flags: u8,
     ) -> FormatResult<Vec<u8>> {
-        Self::check_message_sizes(messages)?;
+        Self::check_v2_envelopes(messages)?;
         debug_assert!(data_size >= self.messages_size(messages));
         let total = self.prefix_size_under(flags) + data_size + 4; // + checksum
         let mut buf = Vec::with_capacity(total);
@@ -432,11 +828,9 @@ impl ObjectHeader {
             }
         }
 
-        // Optional attr storage thresholds (bit 4) -- write defaults if enabled
-        if flags & FLAG_NON_DEFAULT_ATTR_THRESHOLDS != 0 {
-            // max_compact = 8, min_dense = 6 (HDF5 defaults)
-            buf.extend_from_slice(&8u16.to_le_bytes());
-            buf.extend_from_slice(&6u16.to_le_bytes());
+        if let Some(p) = self.attr_phase_change {
+            buf.extend_from_slice(&p.max_compact.to_le_bytes());
+            buf.extend_from_slice(&p.min_dense.to_le_bytes());
         }
 
         let csb = Self::size_field_width(flags);
@@ -457,7 +851,7 @@ impl ObjectHeader {
     /// `H5O__chunk_serialize` writes one. Sized to fit, so it needs no
     /// padding.
     fn encode_continuation(&self, messages: &[ObjectHeaderMessage]) -> FormatResult<Vec<u8>> {
-        Self::check_message_sizes(messages)?;
+        Self::check_v2_envelopes(messages)?;
         let data_size = self.messages_size(messages);
         let mut buf = Vec::with_capacity(OCHK_SIGNATURE.len() + data_size + 4);
         buf.extend_from_slice(&OCHK_SIGNATURE);
@@ -537,7 +931,7 @@ impl ObjectHeader {
         capacity: usize,
         ctx: &FormatContext,
     ) -> FormatResult<ChunkPlan> {
-        self.plan_under(format, capacity, ctx, None)
+        self.plan_under(format, capacity.max(min_chunk_area(format)), ctx, None)
     }
 
     /// [`plan_chunks`](Self::plan_chunks) with chunk 0 encoded under `flags`
@@ -552,10 +946,11 @@ impl ObjectHeader {
     ) -> FormatResult<ChunkPlan> {
         let exact = self.messages_size_for(format, &self.messages);
         if exact <= capacity {
-            let flags = flags.unwrap_or_else(|| self.flags_for_area(exact));
+            let area = exact.max(min_chunk_area(format));
+            let flags = flags.unwrap_or_else(|| self.flags_for_area(area));
             return Ok(ChunkPlan {
                 split: self.messages.len(),
-                chunk0_size: self.chunk0_overhead(format, flags) + exact,
+                chunk0_size: self.chunk0_overhead(format, flags) + area,
                 continuation_size: 0,
                 flags,
             });
@@ -693,9 +1088,14 @@ impl ObjectHeader {
         Ok((chunk0, Some(continuation)))
     }
 
-    /// Decode an object header from a byte buffer. Returns the parsed header
-    /// and the number of bytes consumed from the buffer.
+    /// Decode an object header from a byte buffer, as a file open read-only
+    /// loads it. Returns the parsed header and the number of bytes consumed
+    /// from the buffer.
     pub fn decode(buf: &[u8]) -> FormatResult<(Self, usize)> {
+        Self::load_v2(buf, false)
+    }
+
+    fn load_v2(buf: &[u8], write_intent: bool) -> FormatResult<(Self, usize)> {
         // Minimum: OHDR(4) + version(1) + flags(1) + chunk0_size(1) + checksum(4) = 11
         if buf.len() < 11 {
             return Err(FormatError::BufferTooShort {
@@ -715,10 +1115,11 @@ impl ObjectHeader {
             return Err(FormatError::InvalidVersion(version));
         }
 
-        // Bit 5 is stripped here and carried by `times` instead, and bits 0-1
-        // are stripped and carried by the image's own width, so neither can
+        // Bits 4 and 5 are stripped here and carried by the fields they
+        // announce, and bits 0-1 by the image's own width, so none can
         // disagree with what it describes — see [`ObjectHeader::flags`].
-        let flags = buf[5] & !(FLAG_STORE_TIMESTAMPS | FLAG_SIZE_MASK);
+        let flags =
+            buf[5] & !(FLAG_STORE_TIMESTAMPS | FLAG_NON_DEFAULT_ATTR_THRESHOLDS | FLAG_SIZE_MASK);
         let mut pos: usize = 6;
 
         // Optional timestamps (bit 5)
@@ -744,17 +1145,30 @@ impl ObjectHeader {
             None
         };
 
-        // Optional attr storage thresholds (bit 4)
-        if flags & FLAG_NON_DEFAULT_ATTR_THRESHOLDS != 0 {
+        let attr_phase_change = if buf[5] & FLAG_NON_DEFAULT_ATTR_THRESHOLDS != 0 {
             if buf.len() < pos + 4 {
                 return Err(FormatError::BufferTooShort {
                     needed: pos + 4,
                     available: buf.len(),
                 });
             }
-            // Skip thresholds for now
+            let p = AttrPhaseChange {
+                max_compact: u16::from_le_bytes([buf[pos], buf[pos + 1]]),
+                min_dense: u16::from_le_bytes([buf[pos + 2], buf[pos + 3]]),
+            };
             pos += 4;
-        }
+            // H5O__prefix_deserialize (H5Ocache.c:1055).
+            if p.max_compact < p.min_dense {
+                return Err(FormatError::InvalidData(format!(
+                    "bad object header attribute phase change values: max_compact {} \
+                     is below min_dense {}",
+                    p.max_compact, p.min_dense
+                )));
+            }
+            Some(p)
+        } else {
+            None
+        };
 
         // Chunk0 data size
         let chunk0_size_bytes = Self::size_field_width(buf[5]);
@@ -766,8 +1180,10 @@ impl ObjectHeader {
             });
         }
 
-        let chunk0_data_size =
-            crate::format::bytes::read_le_uint(&buf[pos..], chunk0_size_bytes) as usize;
+        let chunk0_data_size = crate::format::bytes::to_usize(crate::format::bytes::read_le_uint(
+            &buf[pos..],
+            chunk0_size_bytes,
+        ))?;
         pos += chunk0_size_bytes;
 
         // We need chunk0_data_size bytes of messages + 4 bytes of checksum.
@@ -804,56 +1220,18 @@ impl ObjectHeader {
             });
         }
 
-        // Parse messages
-        let has_creation_order = flags & FLAG_ATTR_CREATION_ORDER_TRACKED != 0;
-        let messages_end = pos + chunk0_data_size;
-        let mut messages = Vec::new();
-
-        while pos < messages_end {
-            // Each message: type(1) + size(2) + flags(1) [+ creation_order(2)]
-            let msg_header_size = if has_creation_order { 6 } else { 4 };
-            if pos + msg_header_size > messages_end {
-                // libhdf5 (H5O__chunk_deserialize) permits a gap smaller than
-                // one message header at the end of a v2 chunk; treat the
-                // remaining bytes as such a gap rather than an error.
-                break;
-            }
-
-            let msg_type = buf[pos];
-            let msg_data_size = u16::from_le_bytes([buf[pos + 1], buf[pos + 2]]) as usize;
-            let msg_flags = buf[pos + 3];
-            pos += 4;
-
-            let creation_index = if has_creation_order {
-                let v = u16::from_le_bytes([buf[pos], buf[pos + 1]]);
-                pos += 2;
-                v
-            } else {
-                0
-            };
-
-            if pos + msg_data_size > messages_end {
-                return Err(FormatError::InvalidData(format!(
-                    "message data ({} bytes) extends past chunk0 boundary",
-                    msg_data_size
-                )));
-            }
-
-            let data = buf[pos..pos + msg_data_size].to_vec();
-            pos += msg_data_size;
-
-            messages.push(ObjectHeaderMessage {
-                msg_type,
-                flags: msg_flags,
-                creation_index,
-                data,
-            });
-        }
+        let messages = decode_chunk_messages(
+            ObjectFormat::Modern,
+            flags & FLAG_ATTR_CREATION_ORDER_TRACKED != 0,
+            &buf[pos..data_end],
+            write_intent,
+        )?;
 
         Ok((
             ObjectHeader {
                 flags,
                 times,
+                attr_phase_change,
                 messages,
             },
             total_consumed,
@@ -875,6 +1253,14 @@ impl Default for ObjectHeader {
 /// header prefix, up to a multiple of 8.
 fn align_old(n: usize) -> usize {
     (n + 7) & !7
+}
+
+/// [`MIN_CHUNK_AREA`] as `H5O_ALIGN_OH` rounds it for a chunk of `format`.
+fn min_chunk_area(format: ObjectFormat) -> usize {
+    match format {
+        ObjectFormat::Legacy => align_old(MIN_CHUNK_AREA),
+        ObjectFormat::Modern => MIN_CHUNK_AREA,
+    }
 }
 
 /// `H5O_SIZEOF_HDR` for version 1 (H5Opkg.h:85): `H5O_ALIGN_OLD(1 + 1 + 2 + 4
@@ -915,12 +1301,19 @@ impl ObjectHeader {
                     .into(),
             ));
         }
+        if self.attr_phase_change.is_some() {
+            return Err(FormatError::InvalidData(
+                "a version-1 object header cannot store attribute phase change values: \
+                 they are a version-2 prefix field"
+                    .into(),
+            ));
+        }
         Ok(())
     }
 
     /// Reject a message whose body, once aligned to eight, the version-1 size
     /// field cannot express — the version-1 counterpart of
-    /// `check_message_sizes`, which the *padded* length is what matters to.
+    /// `check_v2_envelopes`, which the *padded* length is what matters to.
     fn check_v1_message_sizes(messages: &[ObjectHeaderMessage]) -> FormatResult<()> {
         for msg in messages {
             let padded = align_old(msg.data.len());
@@ -945,7 +1338,7 @@ impl ObjectHeader {
     fn write_messages_v1(buf: &mut Vec<u8>, messages: &[ObjectHeaderMessage]) {
         for msg in messages {
             let padded = align_old(msg.data.len());
-            buf.extend_from_slice(&u16::from(msg.msg_type).to_le_bytes());
+            buf.extend_from_slice(&msg.msg_type.to_le_bytes());
             buf.extend_from_slice(&(padded as u16).to_le_bytes());
             buf.push(msg.flags);
             buf.extend_from_slice(&[0u8; 3]); // reserved
@@ -1005,7 +1398,7 @@ impl ObjectHeader {
 
         Self::write_messages_v1(&mut buf, messages);
         if padded {
-            buf.extend_from_slice(&u16::from(MSG_NIL).to_le_bytes());
+            buf.extend_from_slice(&MSG_NIL.to_le_bytes());
             buf.extend_from_slice(&((spare - V1_MSG_HEADER_SIZE) as u16).to_le_bytes());
             buf.push(0);
             buf.extend_from_slice(&[0u8; 3]);
@@ -1037,7 +1430,8 @@ impl ObjectHeader {
     /// prefix fields — see `check_v1_encodable`.
     pub fn encode_v1(&self, nlink: u32) -> FormatResult<Vec<u8>> {
         let exact = self.messages_size_for(ObjectFormat::Legacy, &self.messages);
-        self.encode_v1_chunk0(&self.messages, exact, nlink, 0)
+        let area = exact.max(min_chunk_area(ObjectFormat::Legacy));
+        self.encode_v1_chunk0(&self.messages, area, nlink, 0)
     }
 
     /// Encode this header in the version `format` calls for.
@@ -1054,7 +1448,8 @@ impl ObjectHeader {
 }
 
 impl ObjectHeader {
-    /// Decode a v1 object header from a byte buffer.
+    /// Decode a v1 object header from a byte buffer, as a file open read-only
+    /// loads it.
     ///
     /// v1 headers do NOT have the "OHDR" signature or a checksum. The layout is:
     /// ```text
@@ -1071,6 +1466,10 @@ impl ObjectHeader {
     ///   data: data_size bytes (padded to 8-byte alignment)
     /// ```
     pub fn decode_v1(buf: &[u8]) -> FormatResult<(Self, usize)> {
+        Self::load_v1(buf, false)
+    }
+
+    fn load_v1(buf: &[u8], write_intent: bool) -> FormatResult<(Self, usize)> {
         // V1 header prefix is 16 bytes: version(1) + reserved(1) + num_msg(2)
         // + ref_count(4) + chunk0_data_size(4) + reserved_padding(4)
         if buf.len() < 16 {
@@ -1091,6 +1490,14 @@ impl ObjectHeader {
         let header_data_size = u32::from_le_bytes([buf[8], buf[9], buf[10], buf[11]]) as usize;
         // buf[12..16] = reserved alignment padding
 
+        if (num_messages > 0 && header_data_size < V1_MSG_HEADER_SIZE)
+            || (num_messages == 0 && header_data_size > 0)
+        {
+            return Err(FormatError::InvalidData(
+                "bad object header chunk size".into(),
+            ));
+        }
+
         let total_consumed = 16 + header_data_size;
         if buf.len() < total_consumed {
             return Err(FormatError::BufferTooShort {
@@ -1099,54 +1506,18 @@ impl ObjectHeader {
             });
         }
 
-        let msg_data_start = 16; // offset where message data begins (after 16-byte prefix)
-        let mut pos = msg_data_start;
-        let messages_end = msg_data_start + header_data_size;
-        let mut messages = Vec::with_capacity(num_messages);
-
-        for _ in 0..num_messages {
-            if pos + 8 > messages_end {
-                break; // no more room for a message header
-            }
-
-            let msg_type = u16::from_le_bytes([buf[pos], buf[pos + 1]]);
-            let data_size = u16::from_le_bytes([buf[pos + 2], buf[pos + 3]]) as usize;
-            let msg_flags = buf[pos + 4];
-            // bytes pos+5..pos+8 are reserved
-            pos += 8;
-
-            if pos + data_size > messages_end {
-                return Err(FormatError::InvalidData(format!(
-                    "v1 message data ({} bytes) extends past header boundary",
-                    data_size
-                )));
-            }
-
-            let data = buf[pos..pos + data_size].to_vec();
-            pos += data_size;
-
-            // In v1, messages are padded to 8-byte alignment relative to
-            // the start of the message data region.
-            let rel = pos - msg_data_start;
-            let aligned_rel = (rel + 7) & !7;
-            let aligned_pos = msg_data_start + aligned_rel;
-            if aligned_pos <= messages_end {
-                pos = aligned_pos;
-            }
-
-            // Skip null/padding messages (type 0)
-            if msg_type == 0 {
-                continue;
-            }
-
-            messages.push(ObjectHeaderMessage {
-                msg_type: msg_type as u8,
-                flags: msg_flags,
-                // A version-1 message envelope has no creation index.
-                creation_index: 0,
-                data,
-            });
+        let mut messages = decode_chunk_messages(
+            ObjectFormat::Legacy,
+            false,
+            &buf[16..total_consumed],
+            write_intent,
+        )?;
+        if messages.len() > num_messages {
+            return Err(FormatError::InvalidData(
+                "bad object header message count".into(),
+            ));
         }
+        messages.retain(|m| m.msg_type != MSG_NIL);
 
         Ok((
             ObjectHeader {
@@ -1154,23 +1525,31 @@ impl ObjectHeader {
                 // A v1 header keeps its modification time in a message
                 // (`H5O_MSG_MTIME`), never in the prefix.
                 times: None,
+                attr_phase_change: None,
                 messages,
             },
             total_consumed,
         ))
     }
 
-    /// Auto-detect and decode either v1 or v2 object header.
+    /// Auto-detect and decode either v1 or v2 object header, as a file open
+    /// read-only loads it.
     ///
     /// Checks for the "OHDR" signature to decide v2; otherwise tries v1.
     pub fn decode_any(buf: &[u8]) -> FormatResult<(Self, usize)> {
+        Self::load(buf, false)
+    }
+
+    /// [`decode_any`](Self::decode_any), as a file open for writing loads the
+    /// header when `write_intent`.
+    pub(crate) fn load(buf: &[u8], write_intent: bool) -> FormatResult<(Self, usize)> {
         if buf.len() >= 4 && buf[0..4] == OHDR_SIGNATURE {
-            Self::decode(buf)
+            Self::load_v2(buf, write_intent)
         } else if !buf.is_empty() && buf[0] == 1 {
-            Self::decode_v1(buf)
+            Self::load_v1(buf, write_intent)
         } else {
             // Try v2 first (will fail with proper error)
-            Self::decode(buf)
+            Self::load_v2(buf, write_intent)
         }
     }
 }
@@ -1184,13 +1563,11 @@ mod tests_v1 {
         let mut msg_data = Vec::new();
         for (msg_type, flags, data) in messages {
             msg_data.extend_from_slice(&msg_type.to_le_bytes());
-            msg_data.extend_from_slice(&(data.len() as u16).to_le_bytes());
+            msg_data.extend_from_slice(&(align_old(data.len()) as u16).to_le_bytes());
             msg_data.push(*flags);
             msg_data.extend_from_slice(&[0u8; 3]); // reserved
             msg_data.extend_from_slice(data);
-            // Pad to 8-byte alignment
-            let aligned = (msg_data.len() + 7) & !7;
-            msg_data.resize(aligned, 0);
+            msg_data.resize(msg_data.len() + align_old(data.len()) - data.len(), 0);
         }
 
         let mut buf = Vec::new();
@@ -1219,7 +1596,7 @@ mod tests_v1 {
         let (hdr, _consumed) = ObjectHeader::decode_v1(&buf).unwrap();
         assert_eq!(hdr.messages.len(), 1);
         assert_eq!(hdr.messages[0].msg_type, 0x03);
-        assert_eq!(hdr.messages[0].data, data);
+        assert_eq!(hdr.messages[0].data, [0xAA, 0xBB, 0xCC, 0, 0, 0, 0, 0]);
     }
 
     #[test]
@@ -1361,7 +1738,8 @@ mod tests_v1 {
         hdr.add_message(0x01, 0x00, vec![1, 2, 3]);
         let encoded = hdr.encode().unwrap();
         let (decoded, _) = ObjectHeader::decode_any(&encoded).unwrap();
-        assert_eq!(decoded.messages.len(), 1);
+        assert_eq!(decoded.messages[0].msg_type, 0x01);
+        assert!(decoded.messages[1..].iter().all(|m| m.msg_type == MSG_NIL));
     }
 
     #[test]
@@ -1382,6 +1760,97 @@ mod tests_v1 {
         ));
     }
 
+    fn refused<T: std::fmt::Debug>(result: FormatResult<T>) -> String {
+        match result.unwrap_err() {
+            FormatError::InvalidData(why) => why,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    fn set_u16(buf: &mut [u8], at: usize, v: u16) {
+        buf[at..at + 2].copy_from_slice(&v.to_le_bytes());
+    }
+
+    #[test]
+    fn a_v1_chunk_is_refused_where_h5o_chunk_deserialize_refuses_it() {
+        let one = build_v1_header(&[(0x03, 0x00, &[1; 8])]);
+        let two = build_v1_header(&[(0x03, 0x00, &[1; 8]), (0x01, 0x00, &[2; 8])]);
+
+        let mut unaligned = one.clone();
+        set_u16(&mut unaligned, 18, 3);
+        assert_eq!(
+            refused(ObjectHeader::decode_v1(&unaligned)),
+            "message not aligned"
+        );
+
+        let mut overrun = one.clone();
+        set_u16(&mut overrun, 18, 16);
+        assert_eq!(
+            refused(ObjectHeader::decode_v1(&overrun)),
+            "message size exceeds buffer end"
+        );
+
+        let mut gap = one.clone();
+        gap[8] += 4;
+        gap.extend_from_slice(&[0; 4]);
+        assert_eq!(
+            refused(ObjectHeader::decode_v1(&gap)),
+            "gap found in early version of file format"
+        );
+
+        let mut uncounted = two.clone();
+        set_u16(&mut uncounted, 2, 1);
+        assert_eq!(
+            refused(ObjectHeader::decode_v1(&uncounted)),
+            "bad object header message count"
+        );
+
+        let mut counted_into_continuations = two;
+        set_u16(&mut counted_into_continuations, 2, 3);
+        assert_eq!(
+            ObjectHeader::decode_v1(&counted_into_continuations)
+                .unwrap()
+                .0
+                .messages
+                .len(),
+            2
+        );
+
+        let mut empty_area = build_v1_header(&[]);
+        set_u16(&mut empty_area, 2, 1);
+        assert_eq!(
+            refused(ObjectHeader::decode_v1(&empty_area)),
+            "bad object header chunk size"
+        );
+        let mut no_count = one;
+        set_u16(&mut no_count, 2, 0);
+        assert_eq!(
+            refused(ObjectHeader::decode_v1(&no_count)),
+            "bad object header chunk size"
+        );
+    }
+
+    #[test]
+    fn a_v2_chunk_tail_is_a_gap_only_in_a_chunk_without_null_messages() {
+        use crate::format::ObjectFormat::Modern;
+        let datatype_then_gap = [0x03, 0, 0, 0, 0xEE, 0xEE];
+        let null_then_gap = [0x00, 0, 0, 0, 0xEE, 0xEE];
+        assert_eq!(
+            decode_chunk_messages(Modern, false, &datatype_then_gap, false)
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            refused(decode_chunk_messages(Modern, false, &null_then_gap, false)),
+            "gap in chunk with no null messages"
+        );
+        assert_eq!(
+            refused(decode_chunk_messages(Modern, false, &[0x03, 0], false)),
+            "ran off end of input buffer while decoding"
+        );
+    }
+
     #[test]
     fn test_decode_v1_buffer_too_short() {
         assert!(matches!(
@@ -1395,22 +1864,29 @@ mod tests_v1 {
 mod tests {
     use super::*;
 
+    /// `hdr` without the NIL a header short of `H5O_MIN_SIZE` is padded with.
+    fn unpadded(mut hdr: ObjectHeader) -> ObjectHeader {
+        hdr.messages.retain(|m| m.msg_type != MSG_NIL);
+        hdr
+    }
+
     #[test]
     fn test_empty_header_roundtrip() {
         let hdr = ObjectHeader::new();
         let encoded = hdr.encode().unwrap();
 
-        // OHDR(4) + version(1) + flags(1) + chunk0_size(1) + checksum(4) = 11:
-        // no messages, so the narrowest size field, as `H5O_apply_ohdr`
-        // picks it.
-        assert_eq!(encoded.len(), 11);
+        // OHDR(4) + version(1) + flags(1) + chunk0_size(1) + checksum(4) = 11,
+        // around the minimum area, one NIL, as `H5O_apply_ohdr` sizes it.
+        assert_eq!(encoded.len(), 11 + MIN_CHUNK_AREA);
         assert_eq!(&encoded[..4], b"OHDR");
         assert_eq!(encoded[4], 2); // version
         assert_eq!(encoded[5] & FLAG_SIZE_MASK, 0);
 
         let (decoded, consumed) = ObjectHeader::decode(&encoded).expect("decode failed");
         assert_eq!(consumed, encoded.len());
-        assert_eq!(decoded, hdr);
+        assert_eq!(decoded.messages.len(), 1);
+        assert_eq!(decoded.messages[0].msg_type, MSG_NIL);
+        assert_eq!(unpadded(decoded), hdr);
     }
 
     #[test]
@@ -1421,6 +1897,7 @@ mod tests {
         let encoded = hdr.encode().unwrap();
         let (decoded, consumed) = ObjectHeader::decode(&encoded).expect("decode failed");
         assert_eq!(consumed, encoded.len());
+        let decoded = unpadded(decoded);
         assert_eq!(decoded.messages.len(), 1);
         assert_eq!(decoded.messages[0].msg_type, 0x01);
         assert_eq!(decoded.messages[0].flags, 0x00);
@@ -1437,8 +1914,7 @@ mod tests {
         let encoded = hdr.encode().unwrap();
         let (decoded, consumed) = ObjectHeader::decode(&encoded).expect("decode failed");
         assert_eq!(consumed, encoded.len());
-        assert_eq!(decoded.messages.len(), 3);
-        assert_eq!(decoded, hdr);
+        assert_eq!(unpadded(decoded), hdr);
     }
 
     #[test]
@@ -1446,6 +1922,7 @@ mod tests {
         let mut hdr = ObjectHeader {
             flags: 0x02 | FLAG_ATTR_CREATION_ORDER_TRACKED,
             times: None,
+            attr_phase_change: None,
             messages: Vec::new(),
         };
         hdr.add_message(0x01, 0x00, vec![0xFF; 8]);
@@ -1542,7 +2019,51 @@ mod tests {
 
         let (decoded, consumed) = ObjectHeader::decode(&with).expect("decode failed");
         assert_eq!(consumed, with.len());
-        assert_eq!(decoded, hdr);
+        assert_eq!(unpadded(decoded), hdr);
+    }
+
+    #[test]
+    fn attribute_phase_change_round_trips_and_sets_the_flag() {
+        let mut hdr = ObjectHeader::new();
+        hdr.flags |= FLAG_NON_DEFAULT_ATTR_THRESHOLDS;
+        hdr.add_message(0x01, 0x00, vec![1, 2, 3]);
+        let without = hdr.encode().unwrap();
+        assert_eq!(without[5] & FLAG_NON_DEFAULT_ATTR_THRESHOLDS, 0);
+
+        hdr.attr_phase_change = Some(AttrPhaseChange {
+            max_compact: 20,
+            min_dense: 10,
+        });
+        let with = hdr.encode().unwrap();
+        assert_eq!(with.len(), without.len() + 4);
+        assert_eq!(
+            with[5] & FLAG_NON_DEFAULT_ATTR_THRESHOLDS,
+            FLAG_NON_DEFAULT_ATTR_THRESHOLDS
+        );
+        assert_eq!(&with[6..10], &[20, 0, 10, 0]);
+
+        let (decoded, consumed) = ObjectHeader::decode(&with).expect("decode failed");
+        assert_eq!(consumed, with.len());
+        assert_eq!(decoded.attr_phase_change, hdr.attr_phase_change);
+        assert_eq!(decoded.flags & FLAG_NON_DEFAULT_ATTR_THRESHOLDS, 0);
+        assert!(matches!(
+            decoded.encode_v1(1).unwrap_err(),
+            FormatError::InvalidData(_)
+        ));
+    }
+
+    #[test]
+    fn a_max_compact_below_min_dense_does_not_decode() {
+        let mut hdr = ObjectHeader::new();
+        hdr.attr_phase_change = Some(AttrPhaseChange {
+            max_compact: 3,
+            min_dense: 4,
+        });
+        hdr.add_message(0x01, 0x00, vec![1, 2, 3]);
+        assert!(matches!(
+            ObjectHeader::decode(&hdr.encode().unwrap()).unwrap_err(),
+            FormatError::InvalidData(_)
+        ));
     }
 
     /// The flag cannot be set without the times behind it: bit 5 poked into
@@ -1593,6 +2114,7 @@ mod tests {
         let mut hdr = ObjectHeader {
             flags: 0x00,
             times: None,
+            attr_phase_change: None,
             messages: Vec::new(),
         };
         hdr.add_message(0x01, 0x00, vec![42]);
@@ -1609,6 +2131,7 @@ mod tests {
         let mut hdr = ObjectHeader {
             flags: 0x01,
             times: None,
+            attr_phase_change: None,
             messages: Vec::new(),
         };
         hdr.add_message(0x01, 0x00, vec![1, 2, 3]);
@@ -1625,6 +2148,7 @@ mod tests {
         let mut hdr = ObjectHeader {
             flags: 0x03,
             times: None,
+            attr_phase_change: None,
             messages: Vec::new(),
         };
         hdr.add_message(0x01, 0x00, vec![0xDE, 0xAD]);
@@ -1680,7 +2204,7 @@ mod tests {
 
         let (decoded, consumed) = ObjectHeader::decode(&encoded).expect("decode failed");
         assert_eq!(consumed, original_len);
-        assert_eq!(decoded, hdr);
+        assert_eq!(unpadded(decoded), hdr);
     }
 
     #[test]
@@ -1723,6 +2247,17 @@ mod tests {
         assert!(msg.contains(&(MAX_MESSAGE_SIZE + 1).to_string()), "{msg}");
     }
 
+    /// A version-2 envelope has one byte for the type, so a type only a
+    /// version-1 header can hold is refused rather than stored as its low byte.
+    #[test]
+    fn a_type_past_one_byte_does_not_encode_in_version_2() {
+        let mut hdr = ObjectHeader::new();
+        hdr.add_message(0x103, 0x00, vec![7; 4]);
+        let err = hdr.encode().expect_err("0x103 must not encode as 0x03");
+        assert!(err.to_string().contains("0x103"), "{err}");
+        assert_eq!(hdr.encode_v1(1).map(|_| ()).ok(), Some(()));
+    }
+
     #[test]
     fn test_default() {
         let hdr = ObjectHeader::default();
@@ -1733,7 +2268,7 @@ mod tests {
     /// A header with three 40-byte messages, for the chunking tests below.
     fn chunked_header() -> ObjectHeader {
         let mut hdr = ObjectHeader::new();
-        for (i, t) in [0x02u8, 0x0A, 0x0C].iter().enumerate() {
+        for (i, t) in [0x02u16, 0x0A, 0x0C].iter().enumerate() {
             hdr.add_message(*t, 0x00, vec![i as u8; 40]);
         }
         hdr
@@ -1815,7 +2350,7 @@ mod tests {
             )
             .unwrap();
         let tail = &chunk0[chunk0.len() - 4 - 8..chunk0.len() - 4];
-        assert_eq!(tail, [MSG_NIL, 4, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(tail, [MSG_NIL as u8, 4, 0, 0, 0, 0, 0, 0]);
 
         // Three bytes over is one short of an envelope, so they stay a gap.
         let (chunk0, _) = hdr
@@ -1833,15 +2368,54 @@ mod tests {
         assert_eq!(decoded.messages.len(), 2);
     }
 
-    /// A capacity with no room for the message naming the continuation cannot
-    /// be planned: chunk 0 would spill with nothing pointing at the spill.
+    /// A block with no room for the message naming the continuation cannot
+    /// be planned: chunk 0 would spill with nothing pointing at the spill. A
+    /// fresh header never meets this, since its area is at least
+    /// `H5O_MIN_SIZE`; a kept block from an older writer can.
     #[test]
     fn a_capacity_below_the_continuation_message_is_refused() {
         let hdr = chunked_header();
         let err = hdr
-            .plan_chunks(ObjectFormat::Modern, 19, &FormatContext::default_v3())
+            .plan_chunks_in(
+                ObjectFormat::Modern,
+                7 + 19 + 4,
+                &FormatContext::default_v3(),
+            )
             .expect_err("19 bytes cannot hold a 20-byte continuation message");
         assert!(err.to_string().contains("continuation chunk"), "{err}");
+    }
+
+    /// `H5O_MIN_SIZE` is the least message area libhdf5 gives a chunk, and
+    /// it grows a header on that assumption. Short of it, the rest is a NIL
+    /// where its envelope fits and a gap where it does not; at it, nothing.
+    #[test]
+    fn chunk_zero_gets_at_least_the_minimum_area() {
+        let ctx = FormatContext::default_v3();
+        for (body, nil) in [(12usize, Some(2usize)), (15, None), (18, None)] {
+            let mut hdr = ObjectHeader::new();
+            hdr.add_message(0x03, 0x00, vec![1; body]);
+            let plan = hdr
+                .plan_chunks(ObjectFormat::Modern, usize::MAX, &ctx)
+                .unwrap();
+            let (chunk0, _) = hdr
+                .encode_chunked(&plan, ObjectFormat::Modern, &ctx, 0, 1)
+                .unwrap();
+            assert_eq!(usize::from(chunk0[6]), MIN_CHUNK_AREA, "body {body}");
+            let (decoded, _) = ObjectHeader::decode(&chunk0).unwrap();
+            assert_eq!(
+                decoded.messages.get(1).map(|m| m.data.len()),
+                nil,
+                "body {body}"
+            );
+        }
+
+        let mut hdr = ObjectHeader::new();
+        hdr.add_message(0x03, 0x00, vec![1; 8]);
+        let v1 = hdr.encode_v1(1).unwrap();
+        assert_eq!(v1.len(), V1_PREFIX_SIZE + align_old(MIN_CHUNK_AREA));
+        assert_eq!(u16::from_le_bytes([v1[2], v1[3]]), 2, "the NIL is counted");
+        let (decoded, _) = ObjectHeader::decode_v1(&v1).unwrap();
+        assert_eq!(decoded.messages, hdr.messages);
     }
 
     /// The times a version-2 header stores sit in its prefix, ahead of the

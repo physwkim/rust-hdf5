@@ -56,7 +56,7 @@ fn superblock_version(path: &Path) -> u8 {
 
 fn write_contiguous(file: &H5File, name: &str) {
     file.new_dataset::<i32>()
-        .shape([8usize])
+        .shape([8u64])
         .create(name)
         .unwrap()
         .write_raw(&(0..8i32).collect::<Vec<_>>())
@@ -65,7 +65,7 @@ fn write_contiguous(file: &H5File, name: &str) {
 
 fn write_chunked(file: &H5File, name: &str) {
     file.new_dataset::<i32>()
-        .shape([8usize])
+        .shape([8u64])
         .chunk(&[4])
         .create(name)
         .unwrap()
@@ -263,7 +263,7 @@ fn appending_contiguous_data_leaves_a_version_2_file_at_version_2() {
 
     assert_eq!(superblock_version(&path), 2);
     let file = H5File::open(&path).unwrap();
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     assert_eq!(names, vec!["added", "data"]);
     drop(file);
@@ -317,7 +317,7 @@ fn a_version_3_file_stays_at_version_3_when_its_chunked_dataset_goes_away() {
 
     assert_eq!(superblock_version(&path), 3);
     let file = H5File::open(&path).unwrap();
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     assert_eq!(names, vec!["added", "data"]);
     drop(file);

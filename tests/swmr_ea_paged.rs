@@ -291,7 +291,7 @@ fn a_file_rewrites_shrinks_and_frees_paged_data_blocks() {
     let create = |f: &H5File, name: &str| {
         let ds = f
             .new_dataset::<u8>()
-            .shape([head as usize, 8])
+            .shape([head, 8])
             .chunk(&[1, 8])
             .max_shape(&[None, Some(8)])
             .create(name)
@@ -302,16 +302,15 @@ fn a_file_rewrites_shrinks_and_frees_paged_data_blocks() {
     {
         let f = H5File::create(&path).unwrap();
         let ds = create(&f, "frames");
-        ds.set_extent(&[grown as usize, 8]).unwrap();
+        ds.set_extent(&[grown, 8]).unwrap();
         let n = (later.end - later.start) as usize;
-        ds.write_slice(&[later.start as usize, 0], &[n, 8], &rows(later.clone()))
+        ds.write_slice(&[later.start, 0], &[n as u64, 8], &rows(later.clone()))
             .unwrap();
         for r in rmw {
-            ds.write_slice(&[r as usize, 2], &[1, 3], &[0xAAu8; 3])
-                .unwrap();
+            ds.write_slice(&[r, 2], &[1, 3], &[0xAAu8; 3]).unwrap();
         }
-        ds.set_extent(&[kept as usize, 8]).unwrap();
-        ds.set_extent(&[grown as usize, 8]).unwrap();
+        ds.set_extent(&[kept, 8]).unwrap();
+        ds.set_extent(&[grown, 8]).unwrap();
         f.close().unwrap();
     }
     let bytes = std::fs::read(&path).unwrap();

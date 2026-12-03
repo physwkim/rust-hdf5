@@ -19,9 +19,14 @@
 //! `H5HF__dtable_decode`), `H5HFhdr.c`, `H5HFdtable.c`, `H5HFhuge.c`,
 //! `H5HFman.c`.
 
-use crate::format::bytes::read_le_uint as read_uint;
+use crate::format::bytes::{read_le_uint as read_uint, to_usize};
 use crate::format::checksum::checksum_metadata;
-use crate::format::{BlockReader, FormatContext, FormatError, FormatResult, UNDEF_ADDR};
+use crate::format::messages::filter::{
+    apply_filters_masked, reverse_filters_masked_bounded, FilterPipeline,
+};
+use crate::format::{
+    BlockReader, FormatContext, FormatError, FormatResult, WalkedBlocks, UNDEF_ADDR,
+};
 
 /// Fractal heap header signature.
 pub const FRHP_SIGNATURE: [u8; 4] = *b"FRHP";
@@ -48,12 +53,12 @@ const MAX_BLOCKS: usize = 65_536;
 pub struct FractalHeapHeader {
     /// Length of a heap ID in bytes.
     pub id_len: u16,
-    /// Encoded length of the I/O filter pipeline (0 = no filters).
-    pub filter_len: u16,
+    /// The I/O filters its direct blocks and huge objects pass through.
+    pub io_filters: Option<HeapFilters>,
     /// Whether direct blocks carry a trailing checksum.
     pub checksum_dblocks: bool,
-    /// Largest object size the managed blocks accept; anything at or above it
-    /// is stored as a "huge" object instead.
+    /// Largest object size the managed blocks accept; anything above it is
+    /// stored as a "huge" object instead.
     pub max_man_size: u32,
     /// Last "huge" object ID handed out; the next one is this plus one
     /// (`H5HF__huge_new_id` pre-increments, so ID 0 is never used).
@@ -116,6 +121,40 @@ pub struct FractalHeapHeader {
     pub huge_ids_direct: bool,
 }
 
+/// A filtered heap's pipeline (`H5HF_hdr_t::pline`) and the stored form of
+/// its root direct block, which has no parent indirect block to record it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeapFilters {
+    message: Vec<u8>,
+    pipeline: FilterPipeline,
+    /// Stored length of the root direct block, while the root is one.
+    pub root_direct_size: u64,
+    /// Filters the root direct block skipped.
+    pub root_filter_mask: u32,
+}
+
+impl HeapFilters {
+    /// The filters an encoded filter pipeline message names.
+    pub fn new(message: Vec<u8>) -> FormatResult<Self> {
+        let (pipeline, _) = FilterPipeline::decode(&message)?;
+        Ok(Self {
+            message,
+            pipeline,
+            root_direct_size: 0,
+            root_filter_mask: 0,
+        })
+    }
+
+    fn reverse(&self, stored: &[u8], mask: u32, image_len: usize) -> FormatResult<Vec<u8>> {
+        reverse_filters_masked_bounded(&self.pipeline, stored, mask, image_len)
+    }
+
+    /// The stored form of a block or huge object, and the filters it skipped.
+    pub(crate) fn apply(&self, image: &[u8]) -> FormatResult<(Vec<u8>, u32)> {
+        apply_filters_masked(&self.pipeline, image)
+    }
+}
+
 /// `log2` of a power-of-two value. Returns 0 for inputs that are not a
 /// positive power of two (defensive — real heaps always use powers of two).
 fn log2_of2(n: u64) -> u32 {
@@ -170,9 +209,31 @@ impl FractalHeapHeader {
         4 + 1 + 2 + 2 + 1 + 4 + ss + sa + ss + sa + 8 * ss + 2 + ss + ss + 2 + 2 + sa + 2 + 4
     }
 
-    /// On-disk size of the header this crate writes (no filter pipeline).
-    pub fn encoded_size(ctx: &FormatContext) -> usize {
+    /// On-disk size of this header.
+    pub fn encoded_size(&self, ctx: &FormatContext) -> usize {
         Self::base_size(ctx)
+            + self
+                .io_filters
+                .as_ref()
+                .map_or(0, |f| ctx.sizeof_size as usize + 4 + f.message.len())
+    }
+
+    /// Read and decode the heap header at `addr`.
+    pub fn read<R: BlockReader>(
+        addr: u64,
+        ctx: &FormatContext,
+        reader: &mut R,
+    ) -> FormatResult<Self> {
+        let base = Self::base_size(ctx);
+        let filters = ctx.sizeof_size as usize + 4;
+        let buf = reader.load_block(addr, base, &|b| match b.get(7..9) {
+            Some(&[lo, hi]) => match u16::from_le_bytes([lo, hi]) {
+                0 => base,
+                filter_len => base + filters + filter_len as usize,
+            },
+            _ => b.len(),
+        })?;
+        Self::decode(&buf, ctx)
     }
 
     /// An empty heap with the given creation parameters.
@@ -180,10 +241,10 @@ impl FractalHeapHeader {
     /// The caller fills in `table_addr`, `curr_root_rows` and the statistics
     /// once it has laid the blocks out — see
     /// [`build_heap`](crate::format::fractal_heap_write::build_heap).
-    pub fn new(params: &HeapParams, ctx: &FormatContext) -> Self {
+    pub fn new(params: &HeapParams, io_filters: Option<HeapFilters>, ctx: &FormatContext) -> Self {
         let mut hdr = Self {
             id_len: params.id_len,
-            filter_len: 0,
+            io_filters,
             checksum_dblocks: params.checksum_dblocks,
             max_man_size: params.max_man_size,
             huge_next_id: 0,
@@ -257,15 +318,12 @@ impl FractalHeapHeader {
         // H5HFhuge.c::H5HF__huge_init.
         let max_dir_blk_off_size = size_of_offset_bits(log2_of2(self.max_direct_size) as u16);
         self.heap_len_size = max_dir_blk_off_size.min(limit_enc_size(self.max_man_size as u64));
-        let direct_huge_id_size = if self.filter_len > 0 {
-            sa + ss + 4 + ss
-        } else {
-            sa + ss
-        };
+        let filtered = self.io_filters.is_some();
+        let direct_huge_id_size = if filtered { sa + ss + 4 + ss } else { sa + ss };
         self.huge_ids_direct =
             self.id_len >= 1 && direct_huge_id_size <= (self.id_len as usize - 1);
         self.huge_id_size = if self.huge_ids_direct {
-            if self.filter_len > 0 {
+            if filtered {
                 (sa + ss + ss) as u8
             } else {
                 (sa + ss) as u8
@@ -278,18 +336,19 @@ impl FractalHeapHeader {
     }
 
     /// Serialize the header, mirroring `H5HF__cache_hdr_serialize`.
-    ///
-    /// Only unfiltered heaps are written, so the filter block that would
-    /// follow the doubling table is absent and `filter_len` stays 0.
     pub fn encode(&self, ctx: &FormatContext) -> Vec<u8> {
         let sa = ctx.sizeof_addr as usize;
         let ss = ctx.sizeof_size as usize;
-        let mut buf = Vec::with_capacity(Self::base_size(ctx));
+        let mut buf = Vec::with_capacity(self.encoded_size(ctx));
 
         buf.extend_from_slice(&FRHP_SIGNATURE);
         buf.push(0); // version
         buf.extend_from_slice(&self.id_len.to_le_bytes());
-        buf.extend_from_slice(&self.filter_len.to_le_bytes());
+        let filter_len = self
+            .io_filters
+            .as_ref()
+            .map_or(0, |f| f.message.len() as u16);
+        buf.extend_from_slice(&filter_len.to_le_bytes());
         buf.push(if self.checksum_dblocks {
             HDR_FLAG_CHECKSUM_DBLOCKS
         } else {
@@ -323,10 +382,15 @@ impl FractalHeapHeader {
         buf.extend_from_slice(&self.start_root_rows.to_le_bytes());
         buf.extend_from_slice(&self.table_addr.to_le_bytes()[..sa]);
         buf.extend_from_slice(&self.curr_root_rows.to_le_bytes());
+        if let Some(f) = &self.io_filters {
+            buf.extend_from_slice(&f.root_direct_size.to_le_bytes()[..ss]);
+            buf.extend_from_slice(&f.root_filter_mask.to_le_bytes());
+            buf.extend_from_slice(&f.message);
+        }
 
         let cksum = checksum_metadata(&buf);
         buf.extend_from_slice(&cksum.to_le_bytes());
-        debug_assert_eq!(buf.len(), Self::base_size(ctx));
+        debug_assert_eq!(buf.len(), self.encoded_size(ctx));
         buf
     }
 
@@ -397,6 +461,19 @@ impl FractalHeapHeader {
         pos += 2;
 
         debug_assert_eq!(pos, base - 4);
+        let filters = if filter_len > 0 {
+            need(buf, pos, ss + 4 + filter_len as usize + 4)?;
+            let root_direct_size = read_uint(&buf[pos..], ss);
+            pos += ss;
+            let root_filter_mask =
+                u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
+            pos += 4;
+            let message = buf[pos..pos + filter_len as usize].to_vec();
+            pos += filter_len as usize;
+            Some((root_direct_size, root_filter_mask, message))
+        } else {
+            None
+        };
 
         // Verify the header checksum (covers everything before the 4-byte sum).
         let stored = u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
@@ -413,10 +490,18 @@ impl FractalHeapHeader {
                 "fractal heap doubling-table has zero width or block size".into(),
             ));
         }
+        let io_filters = match filters {
+            Some((root_direct_size, root_filter_mask, message)) => Some(HeapFilters {
+                root_direct_size,
+                root_filter_mask,
+                ..HeapFilters::new(message)?
+            }),
+            None => None,
+        };
 
         let mut hdr = Self {
             id_len,
-            filter_len,
+            io_filters,
             checksum_dblocks,
             max_man_size,
             huge_next_id,
@@ -473,7 +558,7 @@ pub struct HeapParams {
     pub start_root_rows: u16,
     /// Whether direct blocks carry a checksum.
     pub checksum_dblocks: bool,
-    /// Objects this size or larger bypass the managed blocks.
+    /// Objects larger than this bypass the managed blocks (`H5HF_insert`).
     pub max_man_size: u32,
 }
 
@@ -537,7 +622,7 @@ impl ManagedBlock {
     /// The `len` bytes of the object stored at heap offset `offset`, or `None`
     /// if that span is not inside this block.
     fn object_at(&self, offset: u64, len: usize) -> Option<&[u8]> {
-        let start = offset.checked_sub(self.heap_offset)? as usize;
+        let start = to_usize(offset.checked_sub(self.heap_offset)?).ok()?;
         if start < self.payload_start {
             // Inside the block's prefix — not an object (H5HF__man_op_real
             // rejects the same case).
@@ -559,6 +644,43 @@ struct HeapWalk {
     /// rather than from the bytes read back, so a block that reads short at
     /// end of file is still freed whole.
     extents: Vec<(u64, u64)>,
+    /// Every block that did not read, in walk order; the walk goes on past
+    /// each.
+    unread: Vec<UnreadBlock>,
+    /// Every block the doubling table names, by where it names it, read or
+    /// not.
+    children: Vec<HeapChild>,
+}
+
+/// One block of a heap's doubling table, as the entry naming it says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeapChild {
+    /// Heap-space offset the block covers from.
+    pub block_off: u64,
+    /// Heap space it covers: its row's block size.
+    pub size: u64,
+    /// File address of the block.
+    pub addr: u64,
+    /// Rows of an indirect block; `None` for a direct one.
+    pub nrows: Option<u32>,
+}
+
+impl HeapWalk {
+    /// The walk, or the first block that did not read.
+    fn whole(mut self) -> FormatResult<Self> {
+        if self.unread.is_empty() {
+            return Ok(self);
+        }
+        Err(self.unread.swap_remove(0).error)
+    }
+}
+
+/// A block of the doubling table that did not read, and the span of the heap
+/// address space it would have held.
+#[derive(Debug)]
+struct UnreadBlock {
+    span: std::ops::Range<u64>,
+    error: FormatError,
 }
 
 /// Walk a fractal heap and return every managed direct block.
@@ -570,7 +692,86 @@ pub fn collect_managed_blocks<R: BlockReader>(
     if header.man_nobjs == 0 {
         return Ok(Vec::new());
     }
-    Ok(walk_doubling_table(header, ctx, reader)?.blocks)
+    Ok(walk_doubling_table(header, ctx, reader).whole()?.blocks)
+}
+
+/// The managed direct blocks of a heap that read, and the heap-space span of
+/// each block that did not.
+#[derive(Debug, Default)]
+pub struct ReadableBlocks {
+    blocks: Vec<ManagedBlock>,
+    unread: Vec<UnreadBlock>,
+    children: Vec<HeapChild>,
+}
+
+impl ReadableBlocks {
+    /// Every block the doubling table names, or the first indirect block that
+    /// did not read: below one of those, which blocks exist is unknown.
+    pub fn children(&self) -> FormatResult<&[HeapChild]> {
+        for unread in &self.unread {
+            let indirect = self.children.iter().any(|c| {
+                c.nrows.is_some()
+                    && (unread.span == (c.block_off..c.block_off.saturating_add(c.size))
+                        || unread.span.end == u64::MAX)
+            });
+            if indirect {
+                return Err(FormatError::InvalidData(format!(
+                    "a fractal heap indirect block does not read: {}",
+                    unread.error
+                )));
+            }
+        }
+        Ok(&self.children)
+    }
+
+    /// Read the object `id` names. libhdf5 reads a managed object through
+    /// only the indirect blocks above it and the direct block holding it
+    /// (`H5HF__man_dblock_locate`, H5HFdblock.c:495-557), so a block that
+    /// did not read fails only the objects in its span.
+    pub fn object<R: BlockReader>(
+        &self,
+        id: &HeapId,
+        header: &FractalHeapHeader,
+        ctx: &FormatContext,
+        reader: &mut R,
+    ) -> FormatResult<Vec<u8>> {
+        if let HeapId::Managed { offset, .. } = *id {
+            if let Some(block) = self.unread.iter().find(|b| b.span.contains(&offset)) {
+                return Err(FormatError::InvalidData(format!(
+                    "the fractal heap block holding offset {offset} does not read: {}",
+                    block.error
+                )));
+            }
+        }
+        read_heap_object(id, header, ctx, &self.blocks, reader)
+    }
+}
+
+/// Walk a fractal heap, going on past every block that does not read.
+pub fn collect_readable_blocks<R: BlockReader>(
+    header: &FractalHeapHeader,
+    ctx: &FormatContext,
+    reader: &mut R,
+) -> ReadableBlocks {
+    if header.man_nobjs == 0 {
+        return ReadableBlocks::default();
+    }
+    walk_heap_blocks(header, ctx, reader)
+}
+
+/// [`collect_readable_blocks`] for a heap about to be written to, whose
+/// blocks count however few objects are left in them.
+pub fn walk_heap_blocks<R: BlockReader>(
+    header: &FractalHeapHeader,
+    ctx: &FormatContext,
+    reader: &mut R,
+) -> ReadableBlocks {
+    let walk = walk_doubling_table(header, ctx, reader);
+    ReadableBlocks {
+        blocks: walk.blocks,
+        unread: walk.unread,
+        children: walk.children,
+    }
 }
 
 /// Every file extent a fractal heap occupies: its header block, the indirect
@@ -580,9 +781,9 @@ pub fn collect_managed_blocks<R: BlockReader>(
 /// The single place that knows a heap's on-disk footprint, so that freeing one
 /// enumerates the same blocks its writer allocated rather than re-deriving
 /// them. A heap whose objects this crate can read is one whose extents it can
-/// name; the cases it cannot (a filtered heap, or huge IDs that carry the
-/// address inside the ID so the heap alone cannot list them) are refused here
-/// rather than silently under-reported.
+/// name; the case it cannot (huge IDs that carry the address inside the ID so
+/// the heap alone cannot list them) is refused here rather than silently
+/// under-reported.
 pub fn collect_heap_extents<R: BlockReader>(
     heap_addr: u64,
     ctx: &FormatContext,
@@ -590,15 +791,9 @@ pub fn collect_heap_extents<R: BlockReader>(
 ) -> FormatResult<Vec<(u64, u64)>> {
     use crate::format::chunk_index::btree_v2::collect_btree_v2_extents;
 
-    // The header's on-disk size depends only on the address/length widths, so
-    // a generous prefix read covers it. `decode` verifies the checksum over
-    // exactly `encoded_size` bytes, so a header that decodes is one whose
-    // block is that long — a filtered heap's longer header fails there.
-    let buf = reader.read_block(heap_addr, 512)?;
-    let header = FractalHeapHeader::decode(&buf, ctx)?;
-
-    let mut extents = vec![(heap_addr, FractalHeapHeader::encoded_size(ctx) as u64)];
-    extents.extend(walk_doubling_table(&header, ctx, reader)?.extents);
+    let header = FractalHeapHeader::read(heap_addr, ctx, reader)?;
+    let mut extents = vec![(heap_addr, header.encoded_size(ctx) as u64)];
+    extents.extend(walk_doubling_table(&header, ctx, reader).whole()?.extents);
 
     if header.huge_nobjs > 0 {
         if header.huge_ids_direct {
@@ -610,8 +805,8 @@ pub fn collect_heap_extents<R: BlockReader>(
                 "freeing a fractal heap whose huge-object IDs are direct".into(),
             ));
         }
-        for (addr, len, _id) in huge_object_records(&header, ctx, reader)? {
-            extents.push((addr, len));
+        for (_, object) in huge_object_records(&header, ctx, reader)? {
+            extents.push((object.address, object.length));
         }
         extents.extend(collect_btree_v2_extents(header.huge_bt2_addr, ctx, reader)?);
     }
@@ -625,9 +820,9 @@ fn walk_doubling_table<R: BlockReader>(
     header: &FractalHeapHeader,
     ctx: &FormatContext,
     reader: &mut R,
-) -> FormatResult<HeapWalk> {
+) -> HeapWalk {
     if header.table_addr == UNDEF_ADDR {
-        return Ok(HeapWalk::default());
+        return HeapWalk::default();
     }
 
     let mut walker = DoublingTableWalker {
@@ -636,16 +831,32 @@ fn walk_doubling_table<R: BlockReader>(
         reader,
         walk: HeapWalk::default(),
         budget: MAX_BLOCKS,
+        walked: WalkedBlocks::default(),
     };
 
-    if header.curr_root_rows == 0 {
-        // Root block is a single direct block of `start_block_size`.
-        walker.read_direct_block(header.table_addr, header.start_block_size as usize)?;
+    walker.walk.children.push(HeapChild {
+        block_off: 0,
+        size: header.man_size,
+        addr: header.table_addr,
+        nrows: (header.curr_root_rows != 0).then_some(u32::from(header.curr_root_rows)),
+    });
+    let root = if header.curr_root_rows == 0 {
+        let size = header.start_block_size;
+        let stored = header
+            .io_filters
+            .as_ref()
+            .map_or((size, 0), |f| (f.root_direct_size, f.root_filter_mask));
+        walker.read_direct_block(header.table_addr, size, stored)
     } else {
-        walker.walk_indirect_block(header.table_addr, header.curr_root_rows as u32, 0)?;
+        walker.walk_indirect_block(header.table_addr, header.curr_root_rows as u32, 0)
+    };
+    if let Err(error) = root {
+        walker.walk.unread.push(UnreadBlock {
+            span: 0..u64::MAX,
+            error,
+        });
     }
-
-    Ok(walker.walk)
+    walker.walk
 }
 
 /// The header, file context, reader and shared block budget a doubling-table
@@ -660,6 +871,7 @@ struct DoublingTableWalker<'a, R: BlockReader> {
     reader: &'a mut R,
     walk: HeapWalk,
     budget: usize,
+    walked: WalkedBlocks,
 }
 
 /// Walk a fractal heap and return the raw payload bytes of every managed
@@ -679,6 +891,16 @@ pub fn collect_managed_objects<R: BlockReader>(
         .collect())
 }
 
+impl ReadableBlocks {
+    /// Whether a block that did not read failed its checksum, which a SWMR
+    /// reader reads again (`H5C__load_entry`).
+    pub fn checksum_mismatch(&self) -> bool {
+        self.unread
+            .iter()
+            .any(|b| matches!(b.error, FormatError::ChecksumMismatch { .. }))
+    }
+}
+
 /// How a heap ID locates its object (`H5HFpkg.h`, `H5HF_ID_TYPE_*`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HeapId {
@@ -686,9 +908,15 @@ pub enum HeapId {
     Managed { offset: u64, length: u64 },
     /// Stored in its own file allocation, keyed by the huge-object B-tree.
     HugeIndirect { id: u64 },
-    /// Stored in its own file allocation, whose address and length the ID
-    /// carries directly.
-    HugeDirect { address: u64, length: u64 },
+    /// Stored in its own file allocation, which the ID describes directly:
+    /// `length` bytes at `address`, and in a filtered heap the filters it
+    /// skipped and its unfiltered `size` (`length` otherwise).
+    HugeDirect {
+        address: u64,
+        length: u64,
+        filter_mask: u32,
+        size: u64,
+    },
     /// Stored inside the heap ID itself; `data` is the object.
     Tiny { data: Vec<u8> },
 }
@@ -726,14 +954,29 @@ impl HeapId {
                 let sa = ctx.sizeof_addr as usize;
                 let ss = ctx.sizeof_size as usize;
                 if header.huge_ids_direct {
-                    if body.len() < sa + ss {
+                    let filtered = header.io_filters.is_some();
+                    if body.len() < sa + ss + if filtered { 4 + ss } else { 0 } {
                         return Err(FormatError::InvalidData(
-                            "fractal heap direct huge ID shorter than address+length".into(),
+                            "fractal heap direct huge ID shorter than its fields".into(),
                         ));
                     }
-                    Ok(Self::HugeDirect {
-                        address: read_uint(body, sa),
-                        length: read_uint(&body[sa..], ss),
+                    let address = read_uint(body, sa);
+                    let length = read_uint(&body[sa..], ss);
+                    let rest = &body[sa + ss..];
+                    Ok(if filtered {
+                        Self::HugeDirect {
+                            address,
+                            length,
+                            filter_mask: u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]),
+                            size: read_uint(&rest[4..], ss),
+                        }
+                    } else {
+                        Self::HugeDirect {
+                            address,
+                            length,
+                            filter_mask: 0,
+                            size: length,
+                        }
                     })
                 } else {
                     let n = (header.huge_id_size as usize).min(body.len());
@@ -809,35 +1052,68 @@ pub fn read_heap_object<R: BlockReader>(
                 })
         }
         HeapId::Tiny { ref data } => Ok(data.clone()),
-        HeapId::HugeDirect { address, length } => read_span(reader, address, length),
+        HeapId::HugeDirect {
+            address,
+            length,
+            filter_mask,
+            size,
+        } => HugeObject {
+            address,
+            length,
+            filter_mask,
+            size,
+        }
+        .read(header, reader),
         HeapId::HugeIndirect { id } => {
-            let (address, length) = lookup_huge_object(id, header, ctx, reader)?;
-            read_span(reader, address, length)
+            lookup_huge_object(id, header, ctx, reader)?.read(header, reader)
         }
     }
 }
 
-fn read_span<R: BlockReader>(reader: &mut R, address: u64, length: u64) -> FormatResult<Vec<u8>> {
-    let length = usize::try_from(length).map_err(|_| {
-        FormatError::InvalidData("fractal heap huge object length overflows usize".into())
-    })?;
-    let buf = reader.read_block(address, length)?;
-    need(&buf, 0, length)?;
-    Ok(buf)
+/// Where a "huge" object is stored, and how.
+pub(crate) struct HugeObject {
+    pub(crate) address: u64,
+    /// Stored length.
+    pub(crate) length: u64,
+    filter_mask: u32,
+    /// Unfiltered length; `length` in an unfiltered heap.
+    size: u64,
 }
 
-/// Resolve a "huge" object ID to its (address, length) through the heap's
-/// huge-object v2 B-tree (`H5HFbtree2.c`, record class
-/// `H5B2_FHEAP_HUGE_INDIR_ID`: address, length, ID).
+impl HugeObject {
+    fn read<R: BlockReader>(
+        &self,
+        header: &FractalHeapHeader,
+        reader: &mut R,
+    ) -> FormatResult<Vec<u8>> {
+        let buf = reader.read_block(self.address, self.length)?;
+        need(&buf, 0, to_usize(self.length)?)?;
+        let Some(filters) = &header.io_filters else {
+            return Ok(buf);
+        };
+        let size = to_usize(self.size)?;
+        let image = filters.reverse(&buf, self.filter_mask, size)?;
+        if image.len() != size {
+            return Err(FormatError::InvalidData(format!(
+                "huge object at {:#x} unfilters to {} bytes, not its {size}",
+                self.address,
+                image.len()
+            )));
+        }
+        Ok(image)
+    }
+}
+
+/// Resolve a "huge" object ID through the heap's huge-object v2 B-tree.
 fn lookup_huge_object<R: BlockReader>(
     target_id: u64,
     header: &FractalHeapHeader,
     ctx: &FormatContext,
     reader: &mut R,
-) -> FormatResult<(u64, u64)> {
-    for (addr, len, id) in huge_object_records(header, ctx, reader)? {
+) -> FormatResult<HugeObject> {
+    for (id, object) in huge_object_records(header, ctx, reader)? {
         if id == target_id {
-            return Ok((addr, len));
+            return Ok(object);
         }
     }
     Err(FormatError::InvalidData(format!(
@@ -845,16 +1121,16 @@ fn lookup_huge_object<R: BlockReader>(
     )))
 }
 
-/// Every "huge" object the heap's huge-object B-tree records, as
-/// `(address, length, id)`.
+/// Every "huge" object the heap's huge-object B-tree records, with its ID
+/// (`H5HFbtree2.c`, `H5B2_FHEAP_HUGE_INDIR_ID` / `_FILT_INDIR_ID`).
 ///
 /// One decode of that index serves both readers: resolving a single ID to its
 /// object, and listing every object so the heap's file space can be freed.
-fn huge_object_records<R: BlockReader>(
+pub(crate) fn huge_object_records<R: BlockReader>(
     header: &FractalHeapHeader,
     ctx: &FormatContext,
     reader: &mut R,
-) -> FormatResult<Vec<(u64, u64, u64)>> {
+) -> FormatResult<Vec<(u64, HugeObject)>> {
     use crate::format::chunk_index::btree_v2::{collect_btree_v2_records, Bt2Header};
 
     if header.huge_bt2_addr == UNDEF_ADDR {
@@ -862,34 +1138,43 @@ fn huge_object_records<R: BlockReader>(
             "fractal heap has a huge object ID but no huge-object B-tree".into(),
         ));
     }
-    let hdr_buf = reader.read_block(header.huge_bt2_addr, 256)?;
+    let hdr_buf = reader.read_block(header.huge_bt2_addr, Bt2Header::disk_size(ctx) as u64)?;
     let bt2 = Bt2Header::decode(&hdr_buf, ctx)?;
     let records = collect_btree_v2_records(&bt2, ctx, reader)?;
 
     let sa = ctx.sizeof_addr as usize;
     let ss = ctx.sizeof_size as usize;
-    // Filtered huge records carry a filter mask and a de-filtered size between
-    // the length and the ID; this reader does not run the direct-block filter
-    // pipeline, so it declines them rather than misreading the ID field.
-    if header.filter_len > 0 {
-        return Err(FormatError::UnsupportedFeature(
-            "filtered fractal heap huge objects".into(),
-        ));
-    }
+    let filtered = header.io_filters.is_some();
     let rec_size = bt2.record_size as usize;
-    if rec_size < sa + ss + ss {
+    if rec_size < sa + ss + ss + if filtered { 4 + ss } else { 0 } {
         return Err(FormatError::InvalidData(
-            "huge-object B-tree record is too small for address+length+ID".into(),
+            "huge-object B-tree record is too small for its fields".into(),
         ));
     }
     Ok(records
         .chunks_exact(rec_size)
         .map(|rec| {
-            (
-                read_uint(rec, sa),
-                read_uint(&rec[sa..], ss),
-                read_uint(&rec[sa + ss..], ss),
-            )
+            let address = read_uint(rec, sa);
+            let length = read_uint(&rec[sa..], ss);
+            let rest = &rec[sa + ss..];
+            if filtered {
+                let filter_mask = u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]);
+                let object = HugeObject {
+                    address,
+                    length,
+                    filter_mask,
+                    size: read_uint(&rest[4..], ss),
+                };
+                (read_uint(&rest[4 + ss..], ss), object)
+            } else {
+                let object = HugeObject {
+                    address,
+                    length,
+                    filter_mask: 0,
+                    size: length,
+                };
+                (read_uint(rest, ss), object)
+            }
         })
         .collect())
 }
@@ -914,6 +1199,7 @@ impl<R: BlockReader> DoublingTableWalker<'_, R> {
         if addr == u64::MAX || nrows == 0 {
             return Ok(());
         }
+        self.walked.enter(addr, "fractal heap indirect block")?;
         if self.budget == 0 {
             return Err(FormatError::InvalidData(
                 "fractal heap block budget exhausted".into(),
@@ -925,30 +1211,28 @@ impl<R: BlockReader> DoublingTableWalker<'_, R> {
         let ctx = self.ctx;
         let sa = ctx.sizeof_addr as usize;
         let width = header.table_width as usize;
-        let n_entries = nrows as usize * width;
 
         // Indirect-block size: prefix(sig+ver) + heap_addr + block_off
         //   + per-entry child addresses (+ filter info on direct rows if filtered)
         //   + checksum.
-        let dir_rows = nrows.min(header.max_direct_rows) as usize;
-        let dir_entries = dir_rows * width;
-        let per_dir_entry = if header.filter_len > 0 {
+        let dir_rows = nrows.min(header.max_direct_rows);
+        let dir_entries = u64::from(dir_rows) * u64::from(header.table_width);
+        let filtered = header.io_filters.is_some();
+        let per_dir_entry = if filtered {
             sa + ctx.sizeof_size as usize + 4
         } else {
             sa
         };
-        let indir_entries = n_entries - dir_entries;
-        let block_len = 4
-            + 1
-            + sa
-            + header.heap_off_size as usize
-            + dir_entries * per_dir_entry
-            + indir_entries * sa
-            + 4;
-        self.walk.extents.push((addr, block_len as u64));
+        let indir_entries = u64::from(nrows - dir_rows) * u64::from(header.table_width);
+        let block_len = (4 + 1 + sa + header.heap_off_size as usize + 4) as u64
+            + dir_entries * per_dir_entry as u64
+            + indir_entries * sa as u64;
+        self.walk.extents.push((addr, block_len));
 
         let buf = self.reader.read_block(addr, block_len)?;
+        let block_len = to_usize(block_len)?;
         need(&buf, 0, block_len)?;
+        let n_entries = to_usize(u64::from(nrows) * u64::from(header.table_width))?;
 
         if buf[0..4] != FHIB_SIGNATURE {
             return Err(FormatError::InvalidSignature);
@@ -975,39 +1259,63 @@ impl<R: BlockReader> DoublingTableWalker<'_, R> {
 
         // Skip prefix: signature(4) + version(1) + heap header address(sa)
         //              + block offset(heap_off_size).
+        let block_offset = read_uint(&buf[4 + 1 + sa..], header.heap_off_size as usize);
         let mut pos = 4 + 1 + sa + header.heap_off_size as usize;
 
+        let ss = ctx.sizeof_size as usize;
         for entry in 0..n_entries {
             let row = entry / width;
             let child_addr = read_uint(&buf[pos..], sa);
             pos += sa;
-            if header.filter_len > 0 && row < header.max_direct_rows as usize {
-                // Filtered direct-block entries carry size + filter mask.
-                pos += ctx.sizeof_size as usize + 4;
-            }
+            let stored = if filtered && row < header.max_direct_rows as usize {
+                let len = read_uint(&buf[pos..], ss);
+                let mask = u32::from_le_bytes([
+                    buf[pos + ss],
+                    buf[pos + ss + 1],
+                    buf[pos + ss + 2],
+                    buf[pos + ss + 3],
+                ]);
+                pos += ss + 4;
+                Some((len, mask))
+            } else {
+                None
+            };
 
             if child_addr == u64::MAX || child_addr == 0 {
                 continue;
             }
 
-            if row < header.max_direct_rows as usize {
+            let block_size = header
+                .row_block_size
+                .get(row)
+                .copied()
+                .unwrap_or(header.start_block_size);
+            let direct = row < header.max_direct_rows as usize;
+            self.walk.children.push(HeapChild {
+                block_off: block_offset
+                    .saturating_add(header.row_block_off.get(row).copied().unwrap_or_default())
+                    .saturating_add((entry % width) as u64 * block_size),
+                size: block_size,
+                addr: child_addr,
+                nrows: (!direct).then(|| indirect_nrows(header, block_size)),
+            });
+            let child = if direct {
                 // Direct-block child.
-                let size = header
-                    .row_block_size
-                    .get(row)
-                    .copied()
-                    .unwrap_or(header.start_block_size) as usize;
-                self.read_direct_block(child_addr, size)?;
+                self.read_direct_block(child_addr, block_size, stored.unwrap_or((block_size, 0)))
             } else {
                 // Indirect-block child. Its row count is derived from the row's
                 // block size (see H5HFhdr.c / H5HF__dtable_size_to_rows).
-                let block_size = header
-                    .row_block_size
-                    .get(row)
-                    .copied()
-                    .unwrap_or(header.start_block_size);
                 let child_nrows = indirect_nrows(header, block_size);
-                self.walk_indirect_block(child_addr, child_nrows, depth + 1)?;
+                self.walk_indirect_block(child_addr, child_nrows, depth + 1)
+            };
+            if let Err(error) = child {
+                let start = block_offset
+                    .saturating_add(header.row_block_off.get(row).copied().unwrap_or_default())
+                    .saturating_add((entry % width) as u64 * block_size);
+                self.walk.unread.push(UnreadBlock {
+                    span: start..start.saturating_add(block_size),
+                    error,
+                });
             }
         }
 
@@ -1026,22 +1334,46 @@ pub(crate) fn indirect_nrows(header: &FractalHeapHeader, block_size: u64) -> u32
 
 impl<R: BlockReader> DoublingTableWalker<'_, R> {
     /// Read a direct block and append it to `self.walk.blocks`.
-    fn read_direct_block(&mut self, addr: u64, size: usize) -> FormatResult<()> {
+    ///
+    /// `stored` is the block's on-disk length and filter mask: a filtered heap
+    /// records them in the parent entry, or in the header for a root block.
+    fn read_direct_block(
+        &mut self,
+        addr: u64,
+        size: u64,
+        (len, mask): (u64, u32),
+    ) -> FormatResult<()> {
         if addr == UNDEF_ADDR || size == 0 {
             return Ok(());
         }
+        self.walked.enter(addr, "fractal heap direct block")?;
         if self.budget == 0 {
             return Err(FormatError::InvalidData(
                 "fractal heap block budget exhausted".into(),
             ));
         }
         self.budget -= 1;
-        self.walk.extents.push((addr, size as u64));
 
         let header = self.header;
         let ctx = self.ctx;
         let sa = ctx.sizeof_addr as usize;
-        let buf = self.reader.read_block(addr, size)?;
+        self.walk.extents.push((addr, len));
+        let buf = match &header.io_filters {
+            Some(filters) => {
+                let raw = self.reader.read_block(addr, len)?;
+                need(&raw, 0, to_usize(len)?)?;
+                let size = to_usize(size)?;
+                let image = filters.reverse(&raw, mask, size)?;
+                if image.len() != size {
+                    return Err(FormatError::InvalidData(format!(
+                        "filtered direct block at {addr:#x} unfilters to {} bytes, not its {size}",
+                        image.len()
+                    )));
+                }
+                image
+            }
+            None => self.reader.read_block(addr, len)?,
+        };
 
         let prefix_min = 4 + 1 + sa + header.heap_off_size as usize;
         if buf.len() < prefix_min {
@@ -1067,12 +1399,9 @@ impl<R: BlockReader> DoublingTableWalker<'_, R> {
             // `H5HF_MAN_ABS_DIRECT_OVERHEAD(hdr) - H5HF_SIZEOF_CHKSUM`, i.e.
             // immediately after signature(4) + version(1) + heap-header
             // address(sizeof_addr) + block offset(heap_off_size) = `prefix_min`.
-            //
-            // Filtered heaps store the checksum over the *decompressed* image;
-            // since this reader does not run the direct-block filter pipeline,
-            // verification is only performed for unfiltered heaps.
+            // A filtered block's checksum covers its unfiltered image.
             let chk_off = prefix_min;
-            if header.filter_len == 0 && buf.len() >= chk_off + 4 {
+            if buf.len() >= chk_off + 4 {
                 let stored = u32::from_le_bytes([
                     buf[chk_off],
                     buf[chk_off + 1],

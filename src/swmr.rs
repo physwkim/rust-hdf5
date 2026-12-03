@@ -10,6 +10,8 @@ use crate::format::messages::attribute::AttributeMessage;
 use crate::format::messages::datatype::DatatypeMessage;
 use crate::format::messages::filter::Filter;
 use crate::io::locking::FileLocking;
+use crate::io::reader::DatasetReadInfo;
+use crate::io::writer::Entered;
 use crate::io::Hdf5Reader;
 use crate::io::SwmrWriter as IoSwmrWriter;
 
@@ -40,7 +42,46 @@ pub struct SwmrFileWriter {
     inner: IoSwmrWriter,
 }
 
+/// The streaming writer held for one operation. Only [`SwmrFileWriter::op`]
+/// and [`SwmrFileWriter::op_mut`] make one, and only once the operation has
+/// entered the writer, so a writer a panic failed is refused before anything
+/// reaches it, and a panic while this is held fails the writer.
+struct Op<R> {
+    writer: R,
+    _op: Entered,
+}
+
+impl<R: std::ops::Deref<Target = IoSwmrWriter>> std::ops::Deref for Op<R> {
+    type Target = IoSwmrWriter;
+    fn deref(&self) -> &IoSwmrWriter {
+        &self.writer
+    }
+}
+
+impl<R: std::ops::DerefMut<Target = IoSwmrWriter>> std::ops::DerefMut for Op<R> {
+    fn deref_mut(&mut self) -> &mut IoSwmrWriter {
+        &mut self.writer
+    }
+}
+
 impl SwmrFileWriter {
+    #[track_caller]
+    fn op(&self) -> Result<Op<&IoSwmrWriter>> {
+        Ok(Op {
+            _op: self.inner.enter()?,
+            writer: &self.inner,
+        })
+    }
+
+    #[track_caller]
+    fn op_mut(&mut self) -> Result<Op<&mut IoSwmrWriter>> {
+        let op = self.inner.enter()?;
+        Ok(Op {
+            writer: &mut self.inner,
+            _op: op,
+        })
+    }
+
     /// Create a new HDF5 file for SWMR streaming using the env-var-derived
     /// locking policy.
     pub fn create<P: AsRef<Path>>(path: P) -> Result<Self> {
@@ -81,8 +122,13 @@ impl SwmrFileWriter {
     ///
     /// Mainly used after [`open_append`](Self::open_append) to recover the
     /// index of a reconstructed dataset for [`append_frame`](Self::append_frame).
-    pub fn dataset_index(&self, name: &str) -> Option<usize> {
-        self.inner.dataset_index(name)
+    ///
+    /// # Errors
+    ///
+    /// When the lookup reaches links that do not read, a link it cannot
+    /// follow, or an object the reopen kept without modelling it.
+    pub fn dataset_index(&self, name: &str) -> Result<Option<usize>> {
+        Ok(self.op()?.dataset_index(name)?)
     }
 
     /// Create a streaming dataset.
@@ -171,9 +217,10 @@ impl SwmrFileWriter {
         frame_dims: &[u64],
         frame_chunk: &[u64],
     ) -> Result<usize> {
-        let idx = self.inner.create_streaming_dataset_tiled(
+        let datatype = T::hdf5_type();
+        let idx = self.op_mut()?.create_streaming_dataset_tiled(
             name,
-            T::hdf5_type(),
+            datatype,
             frame_dims,
             frame_chunk,
         )?;
@@ -212,7 +259,7 @@ impl SwmrFileWriter {
         frame_chunk: &[u64],
         pipeline: crate::format::messages::filter::FilterPipeline,
     ) -> Result<usize> {
-        let idx = self.inner.create_streaming_dataset_tiled_compressed(
+        let idx = self.op_mut()?.create_streaming_dataset_tiled_compressed(
             name,
             datatype,
             frame_dims,
@@ -239,9 +286,10 @@ impl SwmrFileWriter {
         frame_dims: &[u64],
         chunk: &[u64],
     ) -> Result<usize> {
-        let idx =
-            self.inner
-                .create_streaming_dataset_chunked(name, T::hdf5_type(), frame_dims, chunk)?;
+        let datatype = T::hdf5_type();
+        let idx = self
+            .op_mut()?
+            .create_streaming_dataset_chunked(name, datatype, frame_dims, chunk)?;
         Ok(idx)
     }
 
@@ -276,7 +324,7 @@ impl SwmrFileWriter {
         chunk: &[u64],
         pipeline: crate::format::messages::filter::FilterPipeline,
     ) -> Result<usize> {
-        let idx = self.inner.create_streaming_dataset_chunked_compressed(
+        let idx = self.op_mut()?.create_streaming_dataset_chunked_compressed(
             name, datatype, frame_dims, chunk, pipeline,
         )?;
         Ok(idx)
@@ -297,7 +345,7 @@ impl SwmrFileWriter {
         max_frames: Option<u64>,
         pipeline: Option<crate::format::messages::filter::FilterPipeline>,
     ) -> Result<usize> {
-        let idx = self.inner.create_streaming_dataset_with_max_frames(
+        let idx = self.op_mut()?.create_streaming_dataset_with_max_frames(
             name, datatype, frame_dims, chunk, max_frames, pipeline,
         )?;
         Ok(idx)
@@ -412,7 +460,8 @@ impl SwmrFileWriter {
     ///
     /// * `parent_group_path` — full path of the group that will hold the
     ///   link (`"/"` for the root group).
-    /// * `link_name` — leaf name of the new link within that group.
+    /// * `link_name` — the new link's name, walked from that group as any
+    ///   path is.
     /// * `target_path` — full path of an existing dataset or group.
     ///
     /// # Visibility relative to SWMR mode
@@ -429,7 +478,8 @@ impl SwmrFileWriter {
         link_name: &str,
         target_path: &str,
     ) -> Result<()> {
-        self.inner
+        crate::path::require_name(parent_group_path)?;
+        self.op_mut()?
             .writer_mut()
             .create_hard_link(parent_group_path, link_name, target_path)?;
         Ok(())
@@ -455,7 +505,7 @@ impl SwmrFileWriter {
     /// the whole streaming window; one created after is committed only by
     /// [`close`](Self::close).
     pub fn create_group(&mut self, parent_group_path: &str, name: &str) -> Result<()> {
-        self.inner
+        self.op_mut()?
             .writer_mut()
             .create_group(parent_group_path, name)?;
         Ok(())
@@ -478,8 +528,8 @@ impl SwmrFileWriter {
         name: &str,
         value: &str,
     ) -> Result<()> {
-        self.inner.writer_mut().set_vlen_string_attribute(
-            group_attr_target(group_path),
+        self.op_mut()?.writer_mut().set_vlen_string_attribute(
+            group_attr_target(group_path)?,
             name,
             value,
         )?;
@@ -497,9 +547,9 @@ impl SwmrFileWriter {
         value: &T,
     ) -> Result<()> {
         let attr = AttributeMessage::scalar_numeric(name, T::hdf5_type(), scalar_to_bytes(value));
-        self.inner
+        self.op_mut()?
             .writer_mut()
-            .set_attribute(group_attr_target(group_path), attr)?;
+            .set_attribute(group_attr_target(group_path)?, attr)?;
         Ok(())
     }
 
@@ -517,9 +567,9 @@ impl SwmrFileWriter {
         values: &[T],
     ) -> Result<()> {
         let attr = array_attr(name, dims, values)?;
-        self.inner
+        self.op_mut()?
             .writer_mut()
-            .set_attribute(group_attr_target(group_path), attr)?;
+            .set_attribute(group_attr_target(group_path)?, attr)?;
         Ok(())
     }
 
@@ -536,9 +586,9 @@ impl SwmrFileWriter {
         value: Vec<u8>,
     ) -> Result<()> {
         let attr = crate::attribute::typed_scalar_attr(name, datatype, value)?;
-        self.inner
+        self.op_mut()?
             .writer_mut()
-            .set_attribute(group_attr_target(group_path), attr)?;
+            .set_attribute(group_attr_target(group_path)?, attr)?;
         Ok(())
     }
 
@@ -555,12 +605,8 @@ impl SwmrFileWriter {
         dims: &[u64],
         data: &[T],
     ) -> Result<usize> {
-        let expected: u64 = if dims.is_empty() {
-            1
-        } else {
-            dims.iter().product()
-        };
-        if data.len() as u64 != expected {
+        let expected = crate::dataset::element_count(dims, "shape")?;
+        if data.len() != expected {
             return Err(crate::error::Hdf5Error::InvalidState(format!(
                 "write_dataset: data has {} elements but shape {dims:?} needs {expected}",
                 data.len()
@@ -570,7 +616,7 @@ impl SwmrFileWriter {
             .inner
             .writer_mut()
             .create_dataset(name, T::hdf5_type(), dims)?;
-        self.inner
+        self.op_mut()?
             .writer_mut()
             .write_dataset_raw(idx, slice_to_bytes(data))?;
         Ok(idx)
@@ -589,10 +635,12 @@ impl SwmrFileWriter {
         dims: &[u64],
         data: &[u8],
     ) -> Result<usize> {
-        let expected = dims.iter().product::<u64>() * datatype.element_size() as u64;
-        if data.len() as u64 != expected {
+        let n = crate::dataset::element_count(dims, "shape")?;
+        let size = datatype.element_size() as usize;
+        if n.checked_mul(size) != Some(data.len()) {
             return Err(Hdf5Error::InvalidState(format!(
-                "write_dataset_typed: data has {} bytes but shape {dims:?} needs {expected}",
+                "write_dataset_typed: data has {} bytes but shape {dims:?} needs {n} elements \
+                 of {size} bytes",
                 data.len()
             )));
         }
@@ -600,7 +648,7 @@ impl SwmrFileWriter {
             .inner
             .writer_mut()
             .create_dataset(name, datatype, dims)?;
-        self.inner.writer_mut().write_dataset_raw(idx, data)?;
+        self.op_mut()?.writer_mut().write_dataset_raw(idx, data)?;
         Ok(idx)
     }
 
@@ -627,7 +675,9 @@ impl SwmrFileWriter {
     /// [`start_swmr`](Self::start_swmr): raw data only, so SWMR readers see
     /// it after the next [`flush`](Self::flush).
     pub fn write_dataset_raw(&mut self, ds_index: usize, data: &[u8]) -> Result<()> {
-        self.inner.writer_mut().write_dataset_raw(ds_index, data)?;
+        self.op_mut()?
+            .writer_mut()
+            .write_dataset_raw(ds_index, data)?;
         Ok(())
     }
 
@@ -639,7 +689,7 @@ impl SwmrFileWriter {
     /// [`write_string_dataset_ascii`](Self::write_string_dataset_ascii)
     /// declares ASCII instead.
     pub fn write_string_dataset(&mut self, name: &str, strings: &[&str]) -> Result<usize> {
-        let idx = self.inner.writer_mut().create_vlen_string_dataset(
+        let idx = self.op_mut()?.writer_mut().create_vlen_string_dataset(
             name,
             strings,
             &[strings.len() as u64],
@@ -652,7 +702,7 @@ impl SwmrFileWriter {
     /// datatype, the one h5py's `string_dtype("ascii")` produces. A string
     /// that is not 7-bit is rejected rather than mislabelled.
     pub fn write_string_dataset_ascii(&mut self, name: &str, strings: &[&str]) -> Result<usize> {
-        let idx = self.inner.writer_mut().create_vlen_string_dataset(
+        let idx = self.op_mut()?.writer_mut().create_vlen_string_dataset(
             name,
             strings,
             &[strings.len() as u64],
@@ -672,7 +722,7 @@ impl SwmrFileWriter {
         name: &str,
         value: &str,
     ) -> Result<()> {
-        self.inner.writer_mut().set_vlen_string_attribute(
+        self.op_mut()?.writer_mut().set_vlen_string_attribute(
             crate::io::writer::AttrTarget::Dataset(ds_index),
             name,
             value,
@@ -691,7 +741,7 @@ impl SwmrFileWriter {
         value: &T,
     ) -> Result<()> {
         let attr = AttributeMessage::scalar_numeric(name, T::hdf5_type(), scalar_to_bytes(value));
-        self.inner
+        self.op_mut()?
             .writer_mut()
             .add_dataset_attribute(ds_index, attr)?;
         Ok(())
@@ -710,7 +760,7 @@ impl SwmrFileWriter {
         value: Vec<u8>,
     ) -> Result<()> {
         let attr = crate::attribute::typed_scalar_attr(name, datatype, value)?;
-        self.inner
+        self.op_mut()?
             .writer_mut()
             .add_dataset_attribute(ds_index, attr)?;
         Ok(())
@@ -736,7 +786,7 @@ impl SwmrFileWriter {
         values: &[T],
     ) -> Result<()> {
         let attr = array_attr(name, dims, values)?;
-        self.inner
+        self.op_mut()?
             .writer_mut()
             .add_dataset_attribute(ds_index, attr)?;
         Ok(())
@@ -744,11 +794,24 @@ impl SwmrFileWriter {
 
     /// Set the fill value of a streaming dataset, addressed by its index.
     ///
-    /// Call this before the first [`append_frame`](Self::append_frame): it
-    /// determines the value of chunk regions that are never written (a
-    /// partial final band, or unwritten tiles).
+    /// It determines the value of chunk regions that are never written (a
+    /// partial final band, or unwritten tiles). Like `H5Pset_fill_value` it
+    /// belongs to the dataset's creation: it is refused once the dataset's
+    /// storage holds elements, or for a dataset [`open_append`](Self::open_append)
+    /// found.
+    ///
+    /// `value` is converted into the dataset's datatype as libhdf5 converts a
+    /// fill value (`H5O_fill_convert`), refusing a datatype it has no
+    /// conversion to.
     pub fn set_dataset_fill_value<T: H5Type>(&mut self, ds_index: usize, value: &T) -> Result<()> {
-        self.set_dataset_fill_value_bytes(ds_index, &scalar_to_bytes(value))
+        self.store_dataset_fill_value(ds_index, |datatype| {
+            let width = datatype.element_size() as usize;
+            let image =
+                crate::dataset::stored_image(std::slice::from_ref(value), datatype, || {
+                    Ok(vec![0; width])
+                })?;
+            Ok(image.into_owned())
+        })
     }
 
     /// [`set_dataset_fill_value`](Self::set_dataset_fill_value) from one
@@ -757,22 +820,34 @@ impl SwmrFileWriter {
     /// `bytes` is the element's host-order image, `datatype.element_size()`
     /// bytes long; it is put in the order the datatype declares.
     pub fn set_dataset_fill_value_bytes(&mut self, ds_index: usize, bytes: &[u8]) -> Result<()> {
-        let writer = self.inner.writer_mut();
+        self.store_dataset_fill_value(ds_index, |datatype| {
+            let width = datatype.element_size() as usize;
+            if bytes.len() != width {
+                return Err(Hdf5Error::TypeMismatch(format!(
+                    "fill value is {} bytes but datatype {datatype} stores {width}",
+                    bytes.len()
+                )));
+            }
+            Ok(crate::dataset::to_stored_byte_order(bytes, datatype, width)?.into_owned())
+        })
+    }
+
+    /// Store as the fill value of dataset `ds_index` the element `image`
+    /// makes in its datatype.
+    fn store_dataset_fill_value(
+        &mut self,
+        ds_index: usize,
+        image: impl FnOnce(&DatatypeMessage) -> Result<Vec<u8>>,
+    ) -> Result<()> {
+        let mut op = self.op_mut()?;
+        let writer = op.writer_mut();
         if ds_index >= writer.dataset_count() {
             return Err(Hdf5Error::InvalidState(format!(
                 "dataset index {ds_index} out of range"
             )));
         }
         let datatype = writer.ds(ds_index).lock().datatype.clone();
-        let width = datatype.element_size() as usize;
-        if bytes.len() != width {
-            return Err(Hdf5Error::TypeMismatch(format!(
-                "fill value is {} bytes but datatype {datatype} stores {width}",
-                bytes.len()
-            )));
-        }
-        let stored = crate::dataset::to_stored_byte_order(bytes, &datatype, width)?;
-        writer.set_dataset_fill_value(ds_index, stored.into_owned())?;
+        writer.set_dataset_fill_value(ds_index, image(&datatype)?)?;
         Ok(())
     }
 
@@ -783,7 +858,7 @@ impl SwmrFileWriter {
     /// already exist). The group must be created before `start_swmr` for the
     /// placement to be visible to readers during streaming.
     pub fn assign_dataset_to_group(&mut self, group_path: &str, ds_index: usize) -> Result<()> {
-        self.inner
+        self.op_mut()?
             .writer_mut()
             .assign_dataset_to_group(group_path, ds_index)?;
         Ok(())
@@ -791,7 +866,7 @@ impl SwmrFileWriter {
 
     /// Signal the start of SWMR mode.
     pub fn start_swmr(&mut self) -> Result<()> {
-        self.inner.start_swmr()?;
+        self.op_mut()?.start_swmr()?;
         Ok(())
     }
 
@@ -799,7 +874,7 @@ impl SwmrFileWriter {
     ///
     /// The data size must match one frame (product of frame_dims * element_size).
     pub fn append_frame(&mut self, ds_index: usize, data: &[u8]) -> Result<()> {
-        self.inner.append_frame(ds_index, data)?;
+        self.op_mut()?.append_frame(ds_index, data)?;
         Ok(())
     }
 
@@ -821,7 +896,8 @@ impl SwmrFileWriter {
         data: &[u8],
         filter_mask: u32,
     ) -> Result<()> {
-        self.inner.append_frame_raw(ds_index, data, filter_mask)?;
+        self.op_mut()?
+            .append_frame_raw(ds_index, data, filter_mask)?;
         Ok(())
     }
 
@@ -839,7 +915,7 @@ impl SwmrFileWriter {
         data: &[u8],
         filter_mask: u32,
     ) -> Result<()> {
-        self.inner
+        self.op_mut()?
             .write_chunk_raw_at(ds_index, chunk_coords, data, filter_mask)?;
         Ok(())
     }
@@ -862,7 +938,8 @@ impl SwmrFileWriter {
         chunk_coords: &[u64],
         data: &[u8],
     ) -> Result<()> {
-        self.inner.write_chunk_at(ds_index, chunk_coords, data)?;
+        self.op_mut()?
+            .write_chunk_at(ds_index, chunk_coords, data)?;
         Ok(())
     }
 
@@ -878,7 +955,7 @@ impl SwmrFileWriter {
         counts: &[u64],
         data: &[u8],
     ) -> Result<()> {
-        self.inner.write_slice(ds_index, starts, counts, data)?;
+        self.op_mut()?.write_slice(ds_index, starts, counts, data)?;
         Ok(())
     }
 
@@ -887,13 +964,13 @@ impl SwmrFileWriter {
     /// following the positions written so far. A multi-frame-chunk stream,
     /// whose extent counts the frames it buffers, is refused.
     pub fn set_extent(&mut self, ds_index: usize, dims: &[u64]) -> Result<()> {
-        self.inner.set_extent(ds_index, dims)?;
+        self.op_mut()?.set_extent(ds_index, dims)?;
         Ok(())
     }
 
     /// Flush all dataset index structures to disk with SWMR ordering.
     pub fn flush(&mut self) -> Result<()> {
-        self.inner.flush()?;
+        self.op_mut()?.flush()?;
         Ok(())
     }
 
@@ -916,7 +993,7 @@ impl SwmrFileWriter {
 ///
 /// loop {
 ///     reader.refresh().unwrap();
-///     let names = reader.dataset_names();
+///     let names = reader.dataset_names().unwrap();
 ///     if let Some(shape) = reader.dataset_shape("frames").ok() {
 ///         println!("frames shape: {:?}", shape);
 ///         if shape[0] > 0 {
@@ -976,13 +1053,15 @@ impl SwmrFileReader {
         self.reader.set_metadata_read_attempts(attempts);
     }
 
-    /// Return the names of all datasets.
-    pub fn dataset_names(&self) -> Vec<String> {
-        self.reader
-            .dataset_names()
-            .iter()
-            .map(|s| s.to_string())
-            .collect()
+    /// The path of every dataset, each once, as
+    /// [`H5File::dataset_names`](crate::H5File::dataset_names) lists them.
+    ///
+    /// # Errors
+    ///
+    /// As [`H5File::dataset_names`](crate::H5File::dataset_names).
+    pub fn dataset_names(&self) -> Result<Vec<String>> {
+        self.reader.require_visit()?;
+        Ok(self.reader.dataset_names())
     }
 
     /// Return the current shape of a dataset.
@@ -1004,10 +1083,12 @@ impl SwmrFileReader {
     /// [`dataset_element_size`](Self::dataset_element_size) to size-check a
     /// type at runtime.
     pub fn read_dataset<T: H5Type>(&mut self, name: &str) -> Result<Vec<T>> {
-        self.check_element_width::<T>(name)?;
-        let datatype = self.dataset_datatype(name)?;
+        let found = self.reader.locate(name)?;
+        let info = found.info();
+        check_element_width::<T>(info)?;
         let es = T::element_size();
-        let total = self.reader.dataset_raw_size(name)? as usize;
+        let view = found.read_view()?;
+        let total = crate::format::bytes::to_usize(Hdf5Reader::raw_size_of(info, view.dims(info)))?;
         if es == 0 || !total.is_multiple_of(es) {
             return Err(crate::error::Hdf5Error::TypeMismatch(format!(
                 "raw data size {total} is not a multiple of element size {es}"
@@ -1016,12 +1097,13 @@ impl SwmrFileReader {
         // As the non-SWMR full read: the image lands in the vector this
         // returns rather than in a byte buffer copied into it afterwards.
         crate::io::reader::read_image_into_new(total / es, |image| {
-            self.reader.read_dataset_raw_into_dst(
-                name,
+            crate::dataset::read_host_image(
                 image,
+                &info.datatype,
+                es,
                 crate::io::file_handle::ReadDst::Fresh,
-            )?;
-            crate::dataset::to_host_byte_order(image, &datatype, es)
+                |buf, dst| Ok(found.read_raw_into(&view, buf, dst)?),
+            )
         })
     }
 
@@ -1065,15 +1147,13 @@ impl SwmrFileReader {
     /// it: what undoes the bytes [`read_chunk_raw`](Self::read_chunk_raw)
     /// returns, under its filter mask. Empty for an unfiltered dataset.
     pub fn dataset_filters(&mut self, name: &str) -> Result<Vec<Filter>> {
-        self.reader
-            .dataset_info(name)
-            .map(|i| {
-                i.filter_pipeline
-                    .as_ref()
-                    .map(|fp| fp.filters.clone())
-                    .unwrap_or_default()
-            })
-            .ok_or_else(|| Hdf5Error::NotFound(name.to_string()))
+        Ok(self
+            .reader
+            .dataset_info(name)?
+            .filter_pipeline
+            .as_ref()
+            .map(|fp| fp.filters.clone())
+            .unwrap_or_default())
     }
 
     /// Read a slice (hyperslab) of a dataset as a typed vector.
@@ -1085,24 +1165,11 @@ impl SwmrFileReader {
         starts: &[u64],
         counts: &[u64],
     ) -> Result<Vec<T>> {
-        self.check_element_width::<T>(name)?;
-        let datatype = self.dataset_datatype(name)?;
-        bytes_to_typed(self.reader.read_slice(name, starts, counts)?, &datatype)
-    }
-
-    /// The width gate for the typed reads: without it, reinterpreting the
-    /// raw bytes splits or merges elements — an f64 dataset read as `i32`
-    /// passed the divisibility check and silently returned twice as many
-    /// garbage values.
-    fn check_element_width<T: H5Type>(&mut self, name: &str) -> Result<()> {
-        let stored = self.dataset_element_size(name)?;
-        if T::element_size() != stored {
-            return Err(crate::error::Hdf5Error::TypeMismatch(format!(
-                "read type has element size {} but dataset has element size {stored}",
-                T::element_size(),
-            )));
-        }
-        Ok(())
+        let found = self.reader.locate(name)?;
+        let info = found.info();
+        check_element_width::<T>(info)?;
+        let view = found.read_view()?;
+        bytes_to_typed(found.read_slice(&view, starts, counts)?, &info.datatype)
     }
 
     /// Read a variable-length string dataset.
@@ -1113,29 +1180,31 @@ impl SwmrFileReader {
     /// Element size of a dataset's datatype, in bytes — enough to size a
     /// read buffer without knowing the concrete element type at compile time.
     pub fn dataset_element_size(&mut self, name: &str) -> Result<usize> {
-        self.reader
-            .dataset_info(name)
-            .map(|i| i.datatype.element_size() as usize)
-            .ok_or_else(|| crate::error::Hdf5Error::NotFound(name.to_string()))
+        Ok(self.reader.dataset_info(name)?.datatype.element_size() as usize)
     }
 
-    /// The stored datatype of a dataset, which the typed reads need to put
-    /// the element image into host byte order.
-    fn dataset_datatype(&mut self, name: &str) -> Result<DatatypeMessage> {
-        self.reader
-            .dataset_info(name)
-            .map(|i| i.datatype.clone())
-            .ok_or_else(|| crate::error::Hdf5Error::NotFound(name.to_string()))
-    }
-
-    /// All group paths in the file.
-    pub fn group_paths(&self) -> Vec<String> {
-        self.reader.group_paths().iter().cloned().collect()
+    /// The path of every group below the root, each once, as
+    /// [`H5File::dataset_names`](crate::H5File::dataset_names) lists
+    /// datasets.
+    ///
+    /// # Errors
+    ///
+    /// As [`H5File::dataset_names`](crate::H5File::dataset_names).
+    pub fn group_paths(&self) -> Result<Vec<String>> {
+        self.reader.require_visit()?;
+        Ok(self.reader.visit_groups())
     }
 
     /// Whether a group exists. A leading `/` is tolerated.
-    pub fn has_group(&self, group_path: &str) -> bool {
-        self.reader.has_group(group_path.trim_start_matches('/'))
+    ///
+    /// # Errors
+    ///
+    /// When the lookup reaches links that do not read or a link it cannot
+    /// follow, rather than answering `false`, and for an empty path, which
+    /// names no group (`H5Lexists` refuses it).
+    pub fn has_group(&self, group_path: &str) -> Result<bool> {
+        crate::path::require_name(group_path)?;
+        Ok(self.reader.has_group(group_path.trim_start_matches('/'))?)
     }
 
     /// Names of the attributes on a dataset.
@@ -1145,50 +1214,51 @@ impl SwmrFileReader {
 
     /// Read a dataset's attribute as a string (e.g. `units`, `NX_class`).
     pub fn dataset_attr_string(&mut self, dataset: &str, attr: &str) -> Result<String> {
-        let a = self.reader.dataset_attr(dataset, attr)?.clone();
-        Ok(self.reader.attr_string_value(&a)?)
+        Ok(self.reader.dataset_attr(dataset, attr)?.string_value()?)
     }
 
-    /// Names of the attributes on a group, or on the root group when
-    /// `group_path` is `"/"`. A leading `/` is tolerated.
+    /// Names of the attributes on a group, the root group's when
+    /// `group_path` reaches it. A leading `/` is tolerated.
     pub fn group_attr_names(&mut self, group_path: &str) -> Result<Vec<String>> {
-        Ok(if group_path == "/" {
-            self.reader.root_attr_names()?
-        } else {
-            self.reader
-                .group_attr_names(group_path.trim_start_matches('/'))?
-        })
+        crate::path::require_name(group_path)?;
+        Ok(self.reader.group_attr_names(group_path)?)
     }
 
-    /// Read a group's attribute as a string (the NeXus `NX_class` etc.), or
-    /// a root attribute when `group_path` is `"/"`. A leading `/` is tolerated.
+    /// Read a group's attribute as a string (the NeXus `NX_class` etc.),
+    /// the root group's when `group_path` reaches it. A leading `/` is
+    /// tolerated.
     pub fn group_attr_string(&mut self, group_path: &str, attr: &str) -> Result<String> {
-        let a = if group_path == "/" {
-            self.reader.root_attr(attr)
-        } else {
-            self.reader
-                .group_attr(group_path.trim_start_matches('/'), attr)
-        }?
-        .clone();
-        Ok(self.reader.attr_string_value(&a)?)
+        crate::path::require_name(group_path)?;
+        Ok(self.reader.group_attr(group_path, attr)?.string_value()?)
     }
 }
 
-/// The writer-side attribute list a group path names: `"/"` is the
-/// file-level (root) list, anything else the group's own.
-fn group_attr_target(group_path: &str) -> crate::io::writer::AttrTarget<'_> {
-    if group_path == "/" {
-        crate::io::writer::AttrTarget::Root
-    } else {
-        crate::io::writer::AttrTarget::Group(group_path)
+/// The writer-side attribute list a group path names; the writer resolves
+/// it to the group it reaches, the root group's file-level list included.
+fn group_attr_target(group_path: &str) -> crate::io::IoResult<crate::io::writer::AttrTarget<'_>> {
+    crate::path::require_name(group_path)?;
+    Ok(crate::io::writer::AttrTarget::Group(group_path))
+}
+
+/// The width gate for the typed reads: without it, reinterpreting the raw
+/// bytes splits or merges elements — an f64 dataset read as `i32` passed the
+/// divisibility check and silently returned twice as many garbage values.
+fn check_element_width<T: H5Type>(info: &DatasetReadInfo) -> Result<()> {
+    let stored = info.datatype.element_size() as usize;
+    if T::element_size() != stored {
+        return Err(crate::error::Hdf5Error::TypeMismatch(format!(
+            "read type has element size {} but dataset has element size {stored}",
+            T::element_size(),
+        )));
     }
+    Ok(())
 }
 
 /// Reinterpret a raw byte buffer as a typed vector. The buffer length must
-/// be a whole multiple of `T`'s element size, and the stored byte order is
-/// converted to the host's first — reinterpretation is only the stored value
-/// when the two agree.
-fn bytes_to_typed<T: H5Type>(mut raw: Vec<u8>, datatype: &DatatypeMessage) -> Result<Vec<T>> {
+/// be a whole multiple of `T`'s element size, and the stored image is
+/// converted to the host's first ([`read_host_image`](crate::dataset::read_host_image))
+/// — reinterpretation is only the stored value when the two agree.
+fn bytes_to_typed<T: H5Type>(raw: Vec<u8>, datatype: &DatatypeMessage) -> Result<Vec<T>> {
     let es = T::element_size();
     if es == 0 || !raw.len().is_multiple_of(es) {
         return Err(crate::error::Hdf5Error::TypeMismatch(format!(
@@ -1196,23 +1266,25 @@ fn bytes_to_typed<T: H5Type>(mut raw: Vec<u8>, datatype: &DatatypeMessage) -> Re
             raw.len()
         )));
     }
-    crate::dataset::to_host_byte_order(&mut raw, datatype, es)?;
-    let count = raw.len() / es;
-    let mut result = Vec::<T>::with_capacity(count);
-    // Safety: `T: H5Type` is a `Copy` POD primitive exactly `element_size()`
-    // bytes wide, so the byte buffer is a valid array of `count` `T`s.
-    unsafe {
-        std::ptr::copy_nonoverlapping(raw.as_ptr(), result.as_mut_ptr() as *mut u8, raw.len());
-        result.set_len(count);
-    }
-    Ok(result)
+    crate::io::reader::read_image_into_new(raw.len() / es, |image| {
+        crate::dataset::read_host_image(
+            image,
+            datatype,
+            es,
+            crate::io::file_handle::ReadDst::Fresh,
+            |buf, _| {
+                buf.copy_from_slice(&raw);
+                Ok(())
+            },
+        )
+    })
 }
 
 /// The array attribute message for `values` of shape `dims`, whose product
 /// must be the value count (an empty shape is a scalar, one value).
 fn array_attr<T: H5Type>(name: &str, dims: &[u64], values: &[T]) -> Result<AttributeMessage> {
-    let expected: u64 = dims.iter().product();
-    if values.len() as u64 != expected {
+    let expected = crate::dataset::element_count(dims, "shape")?;
+    if values.len() != expected {
         return Err(crate::error::Hdf5Error::InvalidState(format!(
             "attribute '{name}': {} values but shape {dims:?} needs {expected}",
             values.len()
@@ -1238,4 +1310,44 @@ fn scalar_to_bytes<T: H5Type>(value: &T) -> Vec<u8> {
 fn slice_to_bytes<T: H5Type>(data: &[T]) -> &[u8] {
     // Safety: as `scalar_to_bytes`; the slice is a contiguous POD array.
     unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, std::mem::size_of_val(data)) }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A panic inside a streaming operation fails the writer: later
+    /// operations and `close` return its error, and the drop writes neither
+    /// the band a multi-frame chunk still buffers nor anything else.
+    #[test]
+    fn a_panic_in_a_streaming_operation_fails_the_writer_and_drains_nothing() {
+        let path =
+            std::env::temp_dir().join(format!("rust_hdf5_swmr_op_panic_{}.h5", std::process::id()));
+        let mut w = SwmrFileWriter::create_with_locking(&path, FileLocking::Disabled).unwrap();
+        let d = w
+            .create_streaming_dataset_chunked::<i32>("d", &[2], &[4, 2])
+            .unwrap();
+        w.append_frame(d, &[1, 0, 0, 0, 2, 0, 0, 0]).unwrap();
+        let on_disk = std::fs::read(&path).unwrap();
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let _op = w.op_mut().unwrap();
+            panic!("a streaming operation panics part way");
+        }));
+        assert!(panicked.is_err());
+        let failed = |r: Result<()>| match r {
+            Err(Hdf5Error::InvalidState(why)) => {
+                assert!(
+                    why.contains("panicked") && why.contains(concat!(file!(), ":")),
+                    "{why}"
+                )
+            }
+            other => panic!("{other:?}"),
+        };
+        failed(w.append_frame(d, &[3, 0, 0, 0, 4, 0, 0, 0]));
+        failed(w.flush());
+        failed(w.dataset_index("d").map(drop));
+        failed(w.close());
+        assert_eq!(std::fs::read(&path).unwrap(), on_disk);
+        std::fs::remove_file(&path).ok();
+    }
 }

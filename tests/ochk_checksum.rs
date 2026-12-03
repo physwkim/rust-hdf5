@@ -85,7 +85,7 @@ fn an_intact_continuation_chunk_is_accepted() {
         attrs,
         ["note0", "note1", "note2", "note3", "note4", "note5"]
     );
-    assert_eq!(file.dataset_names(), vec!["data"]);
+    assert_eq!(file.dataset_names().unwrap(), vec!["data"]);
     drop(file);
     cleanup(&path);
 }

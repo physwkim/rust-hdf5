@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::hash::Hash;
 use std::sync::Arc;
 
-use crate::format::btree_v1::{BTreeV1Config, ChunkBTreeV1Node};
+use crate::format::btree_v1::{check_child_level, BTreeV1Config, ChunkBTreeV1Node};
 use crate::format::chunk_index::btree_v2::{
     Bt2ChunkIndex, Bt2Geometry, Bt2Header, Bt2InternalNode, Bt2LeafNode, BT2_TYPE_CHUNK_UNFILT,
 };
@@ -25,9 +25,7 @@ use crate::format::chunk_index::extensible_array::{
 use crate::format::chunk_index::fixed_array::{
     self as fa, FixedArrayDataBlock, FixedArrayHeader, FixedArrayPagedPrefix,
 };
-use crate::format::messages::data_layout::{
-    ChunkIndexType, DataLayoutMessage, EarrayParams, SingleChunkFilter,
-};
+use crate::format::messages::data_layout::{ChunkIndexType, DataLayoutMessage, SingleChunkFilter};
 use crate::format::{FormatContext, FormatResult, UNDEF_ADDR};
 use crate::io::chunk_grid;
 use crate::io::file_handle::FileHandle;
@@ -37,12 +35,40 @@ use crate::io::{FileMeta, IoError, IoResult};
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct ChunkRecord {
     pub(crate) addr: u64,
-    /// The stored byte count: the filtered size the index records for a
-    /// filtered chunk, the full chunk size for an unfiltered one. A filtered
-    /// fixed-array entry may record 0, meaning "not recorded".
+    /// The stored byte count the index records.
     pub(crate) nbytes: u64,
     /// Filters this chunk skipped (bit `i` = filter `i`); 0 when unfiltered.
     pub(crate) mask: u32,
+}
+
+impl From<(u64, u64, u32)> for ChunkRecord {
+    fn from((addr, nbytes, mask): (u64, u64, u32)) -> Self {
+        Self { addr, nbytes, mask }
+    }
+}
+
+impl ChunkRecord {
+    /// `None` for an entry at no address: a chunk is stored by its address
+    /// alone, whatever size the index records with it.
+    pub(crate) fn stored(self) -> Option<Self> {
+        (self.addr != UNDEF_ADDR).then_some(self)
+    }
+
+    /// The bytes a read of this chunk takes: what the index records, as
+    /// `H5D__chunk_lock` reads `chunk_block.length`, so a filtered chunk
+    /// recorded at 0 bytes fails its filters. An unfiltered chunk must record
+    /// a whole chunk (H5Dchunk.c:4784-4788 at eeba6ab8; 1.14.6 over-reads).
+    pub(crate) fn read_len(&self, filtered: bool, chunk_bytes: u64) -> IoResult<usize> {
+        if !filtered && self.nbytes != chunk_bytes {
+            return Err(IoError::InvalidState(format!(
+                "incorrect chunk size returned from index for unfiltered chunk: {} != {chunk_bytes}",
+                self.nbytes
+            )));
+        }
+        usize::try_from(self.nbytes).map_err(|_| {
+            IoError::InvalidState(format!("chunk size {} is not addressable", self.nbytes))
+        })
+    }
 }
 
 /// Which index structure a chunked dataset uses, with what the layout message
@@ -54,7 +80,7 @@ pub(crate) enum IndexKind {
     SingleChunk(Option<SingleChunkFilter>),
     Implicit,
     FixedArray,
-    ExtensibleArray(EarrayParams),
+    ExtensibleArray,
     BTreeV2,
     BTreeV1,
 }
@@ -70,7 +96,6 @@ pub(crate) struct ChunkIndexView {
     chunk_dims: Vec<u64>,
     grid: Vec<u64>,
     chunk_bytes: u64,
-    whole_bytes: u64,
     ctx: FormatContext,
     btree: BTreeV1Config,
     file_size: u64,
@@ -98,7 +123,6 @@ impl ChunkIndexView {
             DataLayoutMessage::ChunkedV4 {
                 chunk_dims,
                 index_type,
-                earray_params,
                 single_chunk_filter,
                 index_address,
                 ..
@@ -107,11 +131,7 @@ impl ChunkIndexView {
                     ChunkIndexType::SingleChunk => IndexKind::SingleChunk(*single_chunk_filter),
                     ChunkIndexType::Implicit => IndexKind::Implicit,
                     ChunkIndexType::FixedArray => IndexKind::FixedArray,
-                    ChunkIndexType::ExtensibleArray => IndexKind::ExtensibleArray(
-                        earray_params
-                            .clone()
-                            .ok_or_else(|| IoError::InvalidState("missing earray params".into()))?,
-                    ),
+                    ChunkIndexType::ExtensibleArray => IndexKind::ExtensibleArray,
                     ChunkIndexType::BTreeV2 => IndexKind::BTreeV2,
                 };
                 (kind, *index_address, chunk_dims)
@@ -126,7 +146,6 @@ impl ChunkIndexView {
             dims: dims.to_vec(),
             max_dims: max_dims.map(<[u64]>::to_vec),
             chunk_bytes: byte_len(&chunk_dims, element_size),
-            whole_bytes: byte_len(dims, element_size),
             chunk_dims,
             grid,
             ctx: meta.ctx,
@@ -153,15 +172,6 @@ impl ChunkIndexView {
     /// Bytes of one whole chunk, unfiltered.
     pub(crate) fn chunk_bytes(&self) -> u64 {
         self.chunk_bytes
-    }
-
-    /// Bytes of the whole dataset at its current extent, unfiltered.
-    pub(crate) fn whole_bytes(&self) -> u64 {
-        self.whole_bytes
-    }
-
-    pub(crate) fn file_size(&self) -> u64 {
-        self.file_size
     }
 
     /// Whether the chunk at `coords` starts inside the current extent. A
@@ -215,7 +225,7 @@ pub(crate) fn find(
     let record = handle.load_metadata(|| match &view.kind {
         IndexKind::SingleChunk(filter) => Ok(Some(ChunkRecord {
             addr: view.addr,
-            nbytes: filter.map_or(view.whole_bytes, |f| f.nbytes),
+            nbytes: filter.map_or(view.chunk_bytes, |f| f.nbytes),
             mask: filter.map_or(0, |f| f.filter_mask),
         })),
         IndexKind::Implicit => {
@@ -231,13 +241,13 @@ pub(crate) fn find(
             }))
         }
         IndexKind::FixedArray => find_fixed_array(handle, view, blocks, view.linear(coords)?),
-        IndexKind::ExtensibleArray(params) => {
-            find_extensible_array(handle, view, params, blocks, view.linear(coords)?)
+        IndexKind::ExtensibleArray => {
+            find_extensible_array(handle, view, blocks, view.linear(coords)?)
         }
         IndexKind::BTreeV2 => walk_btree(blocks, |b| find_btree_v2(handle, view, b, coords)),
         IndexKind::BTreeV1 => walk_btree(blocks, |b| find_btree_v1(handle, view, b, coords)),
     })?;
-    Ok(record.filter(|r| r.addr != UNDEF_ADDR))
+    Ok(record.and_then(ChunkRecord::stored))
 }
 
 /// Index blocks one dataset's lookups have decoded, kept for the next lookup
@@ -307,14 +317,14 @@ fn memo_slot<V>(slot: &mut Option<Arc<V>>, load: impl FnOnce() -> IoResult<V>) -
     Ok(value)
 }
 
-/// Read up to `len` bytes at `addr` and decode them as one index block.
+/// Read the `len` bytes at `addr` and decode them as one index block.
 fn read_block<T>(
     handle: &FileHandle,
     addr: u64,
-    len: usize,
+    len: u64,
     decode: impl Fn(&[u8]) -> FormatResult<T>,
 ) -> IoResult<T> {
-    let buf = handle.read_at_most(addr, len)?;
+    let buf = handle.read_at(addr, len)?;
     Ok(decode(&buf)?)
 }
 
@@ -334,7 +344,7 @@ fn entry<T: Copy>(entries: &[T], i: u64, what: &str) -> IoResult<T> {
 
 /// Width of the stored-size field of a filtered array element, from the
 /// element's raw size: what is left after the address and the 4-byte mask.
-fn filtered_size_len(raw_elmt_size: u8, sizeof_addr: u8, what: &str) -> IoResult<u8> {
+pub(crate) fn filtered_size_len(raw_elmt_size: u8, sizeof_addr: u8, what: &str) -> IoResult<u8> {
     let len = raw_elmt_size
         .checked_sub(sizeof_addr)
         .and_then(|n| n.checked_sub(4))
@@ -365,9 +375,12 @@ fn find_fixed_array(
 ) -> IoResult<Option<ChunkRecord>> {
     let ctx = view.ctx;
     let info = memo_slot(&mut blocks.fa_header, || {
-        let hdr = read_block(handle, view.addr, 256, |b| {
-            FixedArrayHeader::decode(b, &ctx)
-        })?;
+        let hdr = read_block(
+            handle,
+            view.addr,
+            FixedArrayHeader::disk_size(&ctx) as u64,
+            |b| FixedArrayHeader::decode(b, &ctx),
+        )?;
         let filtered = hdr.client_id == fa::FA_CLIENT_FILT_CHUNK;
         let size_len = if filtered {
             filtered_size_len(hdr.element_size, ctx.sizeof_addr, "fixed array")? as usize
@@ -376,19 +389,7 @@ fn find_fixed_array(
         };
         let sa = ctx.sizeof_addr as usize;
         let elem_size = if filtered { sa + size_len + 4 } else { sa };
-        // Everything below is sized from the element count: refuse one whose
-        // elements could not all be in the file before it sizes a read.
-        if hdr.data_blk_addr != UNDEF_ADDR
-            && (hdr.num_elmts)
-                .checked_mul(elem_size as u64)
-                .is_none_or(|bytes| bytes > view.file_size)
-        {
-            return Err(IoError::InvalidState(format!(
-                "fixed array declares {} elements of {elem_size} bytes, more than the \
-                 {}-byte file holds",
-                hdr.num_elmts, view.file_size
-            )));
-        }
+        hdr.check_fits(&ctx, view.file_size)?;
         Ok(FaInfo {
             hdr,
             filtered,
@@ -404,7 +405,7 @@ fn find_fixed_array(
         read_block(
             handle,
             addr,
-            nelmts * info.elem_size + 4,
+            nelmts as u64 * info.elem_size as u64 + 4,
             |b| -> FormatResult<Vec<ChunkRecord>> {
                 Ok(if info.filtered {
                     fa::decode_filtered_page(b, &ctx, nelmts, info.size_len)?
@@ -422,13 +423,13 @@ fn find_fixed_array(
         )
     };
     if !hdr.is_paged() {
-        let n = hdr.num_elmts as usize;
+        let n = crate::format::bytes::to_usize(hdr.num_elmts)?;
         let records = memo(&mut blocks.records, (hdr.data_blk_addr, n), || {
             let sa = ctx.sizeof_addr as usize;
             read_block(
                 handle,
                 hdr.data_blk_addr,
-                4 + 1 + 1 + sa + n * info.elem_size + 4,
+                (4 + 1 + 1 + sa + 4) as u64 + hdr.num_elmts * info.elem_size as u64,
                 |b| -> FormatResult<Vec<ChunkRecord>> {
                     Ok(if info.filtered {
                         FixedArrayDataBlock::decode_filtered(b, &ctx, n, info.size_len)?
@@ -458,20 +459,21 @@ fn find_fixed_array(
     let page_nelmts = hdr.dblk_page_nelmts();
     let prefix = memo_slot(&mut blocks.fa_prefix, || {
         let sa = ctx.sizeof_addr as usize;
-        let len = 4 + 1 + 1 + sa + (npages as usize).div_ceil(8) + 4;
+        let len = (4 + 1 + 1 + sa + 4) as u64 + npages.div_ceil(8);
         read_block(handle, hdr.data_blk_addr, len, |b| {
             FixedArrayPagedPrefix::decode(b, &ctx, npages)
         })
     })?;
     let page = linear / page_nelmts;
-    if !prefix.page_initialized(page as usize) {
+    if !prefix.page_initialized(crate::format::bytes::to_usize(page)?) {
         return Ok(None);
     }
     let nelmts = if page + 1 == npages && hdr.num_elmts % page_nelmts != 0 {
         hdr.num_elmts % page_nelmts
     } else {
         page_nelmts
-    } as usize;
+    };
+    let nelmts = crate::format::bytes::to_usize(nelmts)?;
     let stride = page_nelmts * info.elem_size as u64 + 4;
     let page_addr = hdr
         .data_blk_addr
@@ -499,6 +501,7 @@ fn unfiltered_records(addrs: Vec<u64>, chunk_bytes: u64) -> Vec<ChunkRecord> {
 /// and what its elements' encoding follows from it.
 struct EaInfo {
     geo: EaGeometry,
+    max_nelmts_bits: u8,
     idx_blk_addr: u64,
     filtered: bool,
     size_len: u8,
@@ -516,24 +519,19 @@ struct EaIndexBlock {
 fn find_extensible_array(
     handle: &FileHandle,
     view: &ChunkIndexView,
-    params: &EarrayParams,
     blocks: &mut BlockCache,
     linear: u64,
 ) -> IoResult<Option<ChunkRecord>> {
     let ctx = view.ctx;
     let sa = ctx.sizeof_addr as usize;
-    let max_nelmts_bits = params.max_nelmts_bits;
     let info = memo_slot(&mut blocks.ea_header, || {
-        let hdr = read_block(handle, view.addr, 256, |b| {
-            ExtensibleArrayHeader::decode(b, &ctx)
-        })?;
-        let geo = EaGeometry::new(
-            params.idx_blk_elmts,
-            params.data_blk_min_elmts,
-            params.sup_blk_min_data_ptrs,
-            params.max_nelmts_bits,
-            params.max_dblk_page_nelmts_bits,
+        let hdr = read_block(
+            handle,
+            view.addr,
+            ExtensibleArrayHeader::disk_size(&ctx) as u64,
+            |b| ExtensibleArrayHeader::decode(b, &ctx),
         )?;
+        let geo = hdr.geometry()?;
         let filtered = hdr.class_id == ea::EA_CLS_FILT_CHUNK;
         let size_len = if filtered {
             filtered_size_len(hdr.raw_elmt_size, ctx.sizeof_addr, "extensible array")?
@@ -547,6 +545,7 @@ fn find_extensible_array(
         };
         Ok(EaInfo {
             geo,
+            max_nelmts_bits: hdr.max_nelmts_bits,
             idx_blk_addr: hdr.idx_blk_addr,
             filtered,
             size_len,
@@ -557,6 +556,7 @@ fn find_extensible_array(
         return Ok(None);
     }
     let geo = &info.geo;
+    let max_nelmts_bits = info.max_nelmts_bits;
     let filtered_records = |entries: Vec<ea::FilteredChunkEntry>| -> Vec<ChunkRecord> {
         entries
             .into_iter()
@@ -568,23 +568,16 @@ fn find_extensible_array(
             .collect()
     };
     let index = memo_slot(&mut blocks.ea_index, || {
-        let n = geo.idx_blk_elmts as usize;
-        let len = 4
-            + 1
-            + 1
-            + sa
-            + n * info.raw_elmt_size
-            + geo.ndblk_addrs * sa
-            + geo.nsblk_addrs * sa
-            + 4;
-        let buf = handle.read_at_most(info.idx_blk_addr, len)?;
+        let n = crate::format::bytes::to_usize(geo.idx_blk_elmts())?;
+        let len = geo.index_block_size(sa, info.raw_elmt_size);
+        let buf = handle.read_at(info.idx_blk_addr, len)?;
         Ok(if info.filtered {
             let b = ea::FilteredIndexBlock::decode(
                 &buf,
                 &ctx,
                 n,
-                geo.ndblk_addrs,
-                geo.nsblk_addrs,
+                geo.ndblk_addrs(),
+                geo.nsblk_addrs(),
                 info.size_len,
             )?;
             EaIndexBlock {
@@ -593,8 +586,13 @@ fn find_extensible_array(
                 sblk_addrs: b.sblk_addrs,
             }
         } else {
-            let b =
-                ExtensibleArrayIndexBlock::decode(&buf, &ctx, n, geo.ndblk_addrs, geo.nsblk_addrs)?;
+            let b = ExtensibleArrayIndexBlock::decode(
+                &buf,
+                &ctx,
+                n,
+                geo.ndblk_addrs(),
+                geo.nsblk_addrs(),
+            )?;
             EaIndexBlock {
                 elements: unfiltered_records(b.elements, view.chunk_bytes),
                 dblk_addrs: b.dblk_addrs,
@@ -644,26 +642,26 @@ fn find_extensible_array(
                 return Ok(None);
             }
             let page_init_total = if loc.paged {
-                ndblks_in_sblk * geo.dblk_page_init_size(loc.sblk_idx)
+                ndblks_in_sblk as u64 * geo.dblk_page_init_size(loc.sblk_idx)
             } else {
                 0
             };
             let sb = memo(&mut blocks.ea_super, sblk_addr, || {
-                let len = 4
+                let len = (4
                     + 1
                     + 1
                     + sa
                     + ExtensibleArrayDataBlock::block_offset_size(max_nelmts_bits)
+                    + 4) as u64
                     + page_init_total
-                    + ndblks_in_sblk * sa
-                    + 4;
+                    + ndblks_in_sblk as u64 * sa as u64;
                 read_block(handle, sblk_addr, len, |b| {
                     ExtensibleArraySuperBlock::decode(
                         b,
                         &ctx,
                         max_nelmts_bits,
                         ndblks_in_sblk,
-                        page_init_total,
+                        crate::format::bytes::to_usize(page_init_total)?,
                     )
                 })
             })?;
@@ -681,12 +679,12 @@ fn find_extensible_array(
     let prefix = geo.dblk_prefix_size(ctx.sizeof_addr, max_nelmts_bits);
 
     if !loc.paged {
-        let n = loc.dblk_nelmts as usize;
+        let n = crate::format::bytes::to_usize(loc.dblk_nelmts)?;
         let records = memo(&mut blocks.records, (dblk_addr, n), || {
             read_block(
                 handle,
                 dblk_addr,
-                prefix + n * info.raw_elmt_size,
+                prefix + loc.dblk_nelmts * info.raw_elmt_size as u64,
                 |b| -> FormatResult<Vec<ChunkRecord>> {
                     Ok(if info.filtered {
                         filtered_records(
@@ -719,7 +717,7 @@ fn find_extensible_array(
         unreachable!("a paged data block addressed from the index block returned above");
     };
     let npages = geo.npages(loc.sblk_idx);
-    let page_nelmts = geo.dblk_page_nelmts;
+    let page_nelmts = geo.dblk_page_nelmts();
     let page = loc.offset_in_dblk / page_nelmts;
     let bit = local_dblk as u64 * npages + page;
     let byte = entry(&sb.page_init, bit / 8, "extensible array page-init bitmap")?;
@@ -728,9 +726,9 @@ fn find_extensible_array(
     }
     let page_size = geo.dblk_page_size(info.raw_elmt_size);
     let page_addr = dblk_addr
-        .saturating_add(prefix as u64)
-        .saturating_add(page.saturating_mul(page_size as u64));
-    let n = page_nelmts as usize;
+        .saturating_add(prefix)
+        .saturating_add(page.saturating_mul(page_size));
+    let n = crate::format::bytes::to_usize(page_nelmts)?;
     let records = memo(&mut blocks.records, (page_addr, n), || {
         read_block(
             handle,
@@ -785,7 +783,9 @@ fn find_btree_v2(
     let ctx = view.ctx;
     let rank = coords.len();
     let info = memo_slot(&mut blocks.bt2_header, || {
-        let hdr = read_block(handle, view.addr, 256, |b| Bt2Header::decode(b, &ctx))?;
+        let hdr = read_block(handle, view.addr, Bt2Header::disk_size(&ctx) as u64, |b| {
+            Bt2Header::decode(b, &ctx)
+        })?;
         let filtered = hdr.record_type != BT2_TYPE_CHUNK_UNFILT;
         // An unfiltered record is the scaled offsets and the address, nothing
         // else; any other width would misalign every record after the first.
@@ -807,7 +807,7 @@ fn find_btree_v2(
     let (mut addr, mut nrec, mut depth) = (hdr.root_node_addr, hdr.num_records_in_root, hdr.depth);
     loop {
         let node = memo(&mut blocks.bt2_nodes, (addr, nrec, depth), || {
-            read_block(handle, addr, hdr.node_size as usize, |b| {
+            read_block(handle, addr, u64::from(hdr.node_size), |b| {
                 let (record_data, children) = if depth == 0 {
                     (
                         Bt2LeafNode::decode(b, nrec, hdr.record_size)?.record_data,
@@ -937,10 +937,6 @@ struct V1Node {
     records: Vec<ChunkRecord>,
 }
 
-/// A v1 node level fits in one byte, so a well-formed tree is at most 256
-/// levels deep; this also stops a cyclic index.
-const V1_MAX_DEPTH: usize = 256;
-
 fn find_btree_v1(
     handle: &FileHandle,
     view: &ChunkIndexView,
@@ -951,12 +947,13 @@ fn find_btree_v1(
     let rank = coords.len();
     let sa = ctx.sizeof_addr as usize;
     let mut addr = view.addr;
-    for _ in 0..=V1_MAX_DEPTH {
-        if addr == UNDEF_ADDR || addr >= view.file_size {
+    let mut expected = None;
+    loop {
+        if addr == UNDEF_ADDR {
             return Ok(None);
         }
         let node = memo(&mut blocks.v1_nodes, addr, || {
-            let len = view.btree.chunk_btree_node_size(sa, rank);
+            let len = view.btree.chunk_btree_node_size(sa, rank) as u64;
             read_block(handle, addr, len, |b| {
                 let node = ChunkBTreeV1Node::decode(b, sa, rank, view.btree.chunk_max_entries())?;
                 let n = node.children.len();
@@ -984,6 +981,7 @@ fn find_btree_v1(
                 })
             })
         })?;
+        check_child_level(node.level, expected)?;
         // The child to follow is the last whose left key is at or before the
         // target (`H5B_find`); at a leaf that key must be the target itself.
         let key = |i: usize| &node.keys[i * rank..(i + 1) * rank];
@@ -997,11 +995,9 @@ fn find_btree_v1(
         if node.level == 0 {
             return Ok((key(i) == coords).then_some(node.records[i]));
         }
+        expected = Some(node.level - 1);
         addr = node.children[i];
     }
-    Err(IoError::InvalidState(
-        "chunk B-tree v1 exceeds maximum depth".into(),
-    ))
 }
 
 #[cfg(test)]

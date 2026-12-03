@@ -35,10 +35,11 @@
 // the mask enumeration is not modeled as constants (they would be dead
 // code — nothing here reads them), but is listed for reference against the
 // upstream bit positions: SZ_ALLOW_K13_OPTION_MASK = 1, SZ_CHIP_OPTION_MASK
-// = 2, SZ_EC_OPTION_MASK = 4, SZ_LSB_OPTION_MASK = 8, SZ_RAW_OPTION_MASK =
-// 128 — the last of which libaec's szlib wrapper itself accepts but does
-// not act on for the interleave decision (see sz_compat.c).
+// = 2, SZ_EC_OPTION_MASK = 4, SZ_RAW_OPTION_MASK = 128 — the last of which
+// libaec's szlib wrapper itself accepts but does not act on for the
+// interleave decision (see sz_compat.c). LSB is set_local's alone.
 // ---------------------------------------------------------------------------
+const SZ_LSB_OPTION_MASK: u32 = 8;
 const SZ_MSB_OPTION_MASK: u32 = 16;
 const SZ_NN_OPTION_MASK: u32 = 32;
 
@@ -85,6 +86,7 @@ fn bits_to_bytes(bits: u32) -> u32 {
 // ---------------------------------------------------------------------------
 // SZIP interleaving (for 32/64-bit samples)
 // ---------------------------------------------------------------------------
+use crate::format::messages::datatype::{ByteOrder, DatatypeMessage};
 use crate::format::shuffle::{trans_byte_elem, untrans_byte_elem};
 
 fn interleave_buffer(src: &[u8], wordsize: usize) -> Vec<u8> {
@@ -1154,10 +1156,105 @@ impl Decoder {
 /// `SZ_MAX_PIXELS_PER_BLOCK` (szlib.h): the largest block szlib/libaec
 /// accept, and the cap `H5Z__set_local_szip` applies.
 pub const MAX_PIXELS_PER_BLOCK: u32 = 32;
+/// `SZ_MAX_BLOCKS_PER_SCANLINE` (szlib.h).
+const MAX_BLOCKS_PER_SCANLINE: u32 = 128;
 /// `SZ_MAX_PIXELS_PER_SCANLINE` (szlib.h): `SZ_MAX_BLOCKS_PER_SCANLINE`
-/// (128) blocks of the largest size; `H5Z__set_local_szip` clamps the
-/// scanline it derives from the chunk to it.
-pub const MAX_PIXELS_PER_SCANLINE: u32 = 128 * MAX_PIXELS_PER_BLOCK;
+/// blocks of the largest size; `H5Z__set_local_szip` clamps the scanline it
+/// derives from the chunk to it.
+pub const MAX_PIXELS_PER_SCANLINE: u32 = MAX_BLOCKS_PER_SCANLINE * MAX_PIXELS_PER_BLOCK;
+
+/// `H5Z__set_local_szip` (H5Zszip.c:113-237 at eeba6ab8): after the options
+/// mask and pixels per block `H5Pset_szip` took, the bits per pixel and the
+/// pixels per scanline from the dataset type and `chunk_dims`, and the
+/// type's byte order in the mask.
+pub(crate) fn set_local(
+    user: &[u32],
+    dt: &DatatypeMessage,
+    chunk_dims: &[u64],
+) -> Result<Vec<u32>, String> {
+    let mask = user.first().copied().unwrap_or(0);
+    let ppb = user.get(1).copied().unwrap_or(0);
+    let size_bits = u64::from(dt.element_size()) * 8;
+    // `H5T_get_precision`, `H5T_get_offset` and `H5T_get_order` read the
+    // atomic type at the end of the parent chain; a variable-length
+    // string's parent is an unsigned char.
+    let mut leaf = dt;
+    while let DatatypeMessage::Array { base, .. }
+    | DatatypeMessage::Enum { base, .. }
+    | DatatypeMessage::VarLenSequence { base } = leaf
+    {
+        leaf = base;
+    }
+    let (mut precision, offset, order) = match leaf {
+        DatatypeMessage::FixedPoint {
+            byte_order,
+            bit_offset,
+            bit_precision,
+            ..
+        }
+        | DatatypeMessage::FloatingPoint {
+            byte_order,
+            bit_offset,
+            bit_precision,
+            ..
+        }
+        | DatatypeMessage::BitField {
+            byte_order,
+            bit_offset,
+            bit_precision,
+            ..
+        } => (u64::from(*bit_precision), *bit_offset, Some(*byte_order)),
+        DatatypeMessage::VarLenString { .. } => (8, 0, Some(ByteOrder::LittleEndian)),
+        DatatypeMessage::FixedString { size, .. } | DatatypeMessage::Reference { size, .. } => {
+            (u64::from(*size) * 8, 0, None)
+        }
+        _ => return Err("bad datatype precision".into()),
+    };
+    if precision == 0 {
+        return Err("bad datatype precision".into());
+    }
+    if precision < size_bits && offset != 0 {
+        precision = size_bits;
+    }
+    if precision > 24 {
+        if precision <= 32 {
+            precision = 32;
+        } else if precision <= 64 {
+            precision = 64;
+        }
+    }
+    let Some(&last) = chunk_dims.last() else {
+        return Err("a chunk has at least one dimension".into());
+    };
+    let blocks = u64::from(ppb) * u64::from(MAX_BLOCKS_PER_SCANLINE);
+    let scanline = if last < u64::from(ppb) {
+        let npoints = chunk_dims.iter().product::<u64>();
+        if npoints < u64::from(ppb) {
+            return Err(
+                "pixels per block greater than total number of elements in the chunk".into(),
+            );
+        }
+        blocks.min(npoints)
+    } else if last <= u64::from(MAX_PIXELS_PER_SCANLINE) {
+        blocks.min(last)
+    } else {
+        blocks
+    };
+    let order_mask = match order {
+        Some(ByteOrder::LittleEndian) => SZ_LSB_OPTION_MASK,
+        Some(ByteOrder::BigEndian) => SZ_MSB_OPTION_MASK,
+        // H5Z__can_apply_szip (H5Zszip.c:93-96 at eeba6ab8).
+        Some(ByteOrder::Vax) => return Err("invalid datatype endianness order".into()),
+        None => return Err("bad datatype endianness order".into()),
+    };
+    let to_u32 = |v: u64| u32::try_from(v).map_err(|_| format!("{v} does not fit a parameter"));
+    Ok(vec![
+        mask & !(SZ_LSB_OPTION_MASK | SZ_MSB_OPTION_MASK) | order_mask,
+        ppb,
+        to_u32(precision)?,
+        to_u32(scanline)?,
+    ])
+}
 
 /// The parameter checks `SZ_BufftoBuffCompress` / `SZ_BufftoBuffDecompress`
 /// (sz_compat.c) make before either codec runs, shared by both directions so
@@ -1567,12 +1664,13 @@ mod tests {
 
     /// A stream that ends before the declared output is an error at the
     /// point it ends, not zero blocks for as long as the declaration asks:
-    /// an empty stream under a 2^40-sample claim neither reserves for it
-    /// nor loops over it, and a stream cut short reports how far it got.
+    /// an empty stream under a claim of a sixteenth of the address space
+    /// neither reserves for it nor loops over it, and a stream cut short
+    /// reports how far it got.
     #[test]
     fn a_stream_that_ends_early_is_an_error_not_zero_padding() {
         let mask = SZ_NN_OPTION_MASK | SZ_MSB_OPTION_MASK;
-        let err = decompress(&[], 1 << 40, 8, 32, 256, mask).unwrap_err();
+        let err = decompress(&[], usize::MAX >> 4, 8, 32, 256, mask).unwrap_err();
         assert!(
             err.contains("ends after 0 of") || err.contains("cannot reserve"),
             "{err}"

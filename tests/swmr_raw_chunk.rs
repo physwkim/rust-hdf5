@@ -49,7 +49,7 @@ fn append_frame_raw_stores_bytes_verbatim() {
     }
     let f = H5File::open(&path).unwrap();
     let ds = f.dataset("frames").unwrap();
-    assert_eq!(ds.shape(), vec![3, 4, 8]);
+    assert_eq!(ds.shape().unwrap(), vec![3, 4, 8]);
     assert_eq!(
         ds.read_chunk_raw_at(&[0, 0, 0]).unwrap(),
         (packed[0].clone(), 0)
@@ -158,7 +158,7 @@ fn append_frame_raw_fills_a_bounded_stream() {
     }
     let f = H5File::open(&path).unwrap();
     let ds = f.dataset("frames").unwrap();
-    assert_eq!(ds.shape(), vec![2, 4, 8]);
+    assert_eq!(ds.shape().unwrap(), vec![2, 4, 8]);
     assert_eq!(ds.max_shape().unwrap(), vec![Some(2), Some(4), Some(8)]);
     assert_eq!(ds.read_chunk_raw_at(&[0, 0, 0]).unwrap(), (packed_of(0), 0));
     assert_eq!(ds.read_chunk_raw_at(&[1, 0, 0]).unwrap(), (frame(1), 1));
@@ -223,15 +223,24 @@ fn a_refreshing_reader_reads_each_flushed_frame_raw() {
 #[test]
 fn a_live_reader_decodes_raw_chunks_with_the_reported_filters() {
     let path = tmp("filters");
-    let pipeline = FilterPipeline::shuffle_deflate(2, 4);
     let mut w = SwmrFileWriter::create_with_locking(&path, FileLocking::Disabled).unwrap();
     let ds = w
-        .create_streaming_dataset_compressed::<u16>("frames", &[4, 8], pipeline.clone())
+        .create_streaming_dataset_compressed::<u16>(
+            "frames",
+            &[4, 8],
+            FilterPipeline::shuffle_deflate(4),
+        )
         .unwrap();
+    // What the dataset stores: shuffle took the element size at create.
+    let mut pipeline = FilterPipeline::shuffle_deflate(4);
+    pipeline.filters[0].cd_values = vec![2];
+    let shuffle = FilterPipeline {
+        filters: pipeline.filters[..1].to_vec(),
+    };
     w.create_streaming_dataset::<u16>("plain", &[4, 8]).unwrap();
     w.start_swmr().unwrap();
     let packed = apply_filters(&pipeline, &frame(0)).unwrap();
-    let shuffled = apply_filters(&FilterPipeline::shuffle(2), &frame(1)).unwrap();
+    let shuffled = apply_filters(&shuffle, &frame(1)).unwrap();
     w.append_frame_raw(ds, &packed, 0).unwrap();
     w.append_frame_raw(ds, &shuffled, 0b10).unwrap();
     w.flush().unwrap();
@@ -329,14 +338,14 @@ fn read_chunk_raw_on_single_chunk_and_contiguous_datasets() {
     {
         let file = H5File::create(&path).unwrap();
         file.new_dataset::<u16>()
-            .shape([4usize, 8])
+            .shape([4u64, 8])
             .chunk(&[4, 8])
             .create("one")
             .unwrap()
             .write_raw(&vals)
             .unwrap();
         file.new_dataset::<u16>()
-            .shape([32usize])
+            .shape([32u64])
             .create("flat")
             .unwrap()
             .write_raw(&vals)

@@ -9,7 +9,7 @@
 //!   - Data Block (EADB): holds additional chunk addresses when the index block is full
 
 pub(crate) use crate::format::bytes::read_le_addr as read_addr;
-use crate::format::bytes::read_le_uint as read_size;
+use crate::format::bytes::{read_le_uint as read_size, to_usize};
 use crate::format::checksum::checksum_metadata;
 use crate::format::{FormatContext, FormatError, FormatResult, UNDEF_ADDR};
 
@@ -125,6 +125,14 @@ pub struct ExtensibleArrayHeader {
 }
 
 impl ExtensibleArrayHeader {
+    /// On-disk length of a header (`H5EA_HEADER_SIZE_FILE`), which depends
+    /// only on the file's address and length widths.
+    pub fn disk_size(ctx: &FormatContext) -> usize {
+        let ss = ctx.sizeof_size as usize;
+        let sa = ctx.sizeof_addr as usize;
+        4 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 6 * ss + sa + 4
+    }
+
     /// Create a new header for unfiltered chunk indexing.
     pub fn new_for_chunks(ctx: &FormatContext) -> Self {
         Self {
@@ -167,16 +175,7 @@ impl ExtensibleArrayHeader {
 
     /// Compute the encoded size (for pre-allocation).
     pub fn encoded_size(&self, ctx: &FormatContext) -> usize {
-        let ss = ctx.sizeof_size as usize;
-        let sa = ctx.sizeof_addr as usize;
-        // signature(4) + version(1) + class_id(1)
-        // + raw_elmt_size(1) + max_nelmts_bits(1) + idx_blk_elmts(1)
-        // + data_blk_min_elmts(1) + sup_blk_min_data_ptrs(1)
-        // + max_dblk_page_nelmts_bits(1)
-        // + 6 * sizeof_size (statistics)
-        // + sizeof_addr (idx_blk_addr)
-        // + checksum(4)
-        4 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 6 * ss + sa + 4
+        Self::disk_size(ctx)
     }
 
     pub fn encode(&self, ctx: &FormatContext) -> Vec<u8> {
@@ -214,10 +213,22 @@ impl ExtensibleArrayHeader {
         buf
     }
 
+    /// The geometry of this array, which `H5EA_open` takes from the header,
+    /// never from the layout message that created it.
+    pub(crate) fn geometry(&self) -> FormatResult<EaGeometry> {
+        EaGeometry::new(
+            self.idx_blk_elmts,
+            self.data_blk_min_elmts,
+            self.sup_blk_min_data_ptrs,
+            self.max_nelmts_bits,
+            self.max_dblk_page_nelmts_bits,
+        )
+    }
+
     pub fn decode(buf: &[u8], ctx: &FormatContext) -> FormatResult<Self> {
         let ss = ctx.sizeof_size as usize;
         let sa = ctx.sizeof_addr as usize;
-        let min_size = 4 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 1 + 6 * ss + sa + 4;
+        let min_size = Self::disk_size(ctx);
 
         if buf.len() < min_size {
             return Err(FormatError::BufferTooShort {
@@ -931,27 +942,39 @@ pub enum EaDblkPath {
 
 /// Extensible-array geometry derived from the creation parameters, matching
 /// the libhdf5 on-disk layout (`H5EA__hdr_init`, `H5EAiblock.c`).
+///
+/// Only [`new`](Self::new) builds one, and it refuses a count `H5EA__hdr_init`
+/// holds in `size_t` (H5EAhdr.c:186, :197-198 at eeba6ab8) that does not fit
+/// in `usize`, so narrowing one is lossless.
 #[derive(Debug, Clone)]
 pub struct EaGeometry {
-    pub idx_blk_elmts: u64,
-    pub data_blk_min_elmts: u64,
+    idx_blk_elmts: u64,
+    data_blk_min_elmts: u64,
     /// Elements per data block page (paging threshold).
-    pub dblk_page_nelmts: u64,
+    dblk_page_nelmts: u64,
     /// Super blocks whose data-block addresses live in the index block.
-    pub iblock_nsblks: usize,
+    iblock_nsblks: usize,
     /// Data-block address slots in the index block.
-    pub ndblk_addrs: usize,
+    ndblk_addrs: usize,
     /// Super-block address slots in the index block.
-    pub nsblk_addrs: usize,
+    nsblk_addrs: usize,
     /// Per-super-block layout, length = total super-block count.
-    pub sblk: Vec<EaSblkInfo>,
+    sblk: Vec<EaSblkInfo>,
 }
 
 impl EaGeometry {
+    /// On-disk length of the index block (`H5EA_IBLOCK_SIZE`), whose
+    /// elements are `raw_elmt_size` bytes each.
+    pub(crate) fn index_block_size(&self, sizeof_addr: usize, raw_elmt_size: usize) -> u64 {
+        (4 + 1 + 1 + sizeof_addr + 4) as u64
+            + self.idx_blk_elmts * raw_elmt_size as u64
+            + (self.ndblk_addrs + self.nsblk_addrs) as u64 * sizeof_addr as u64
+    }
+
     /// Derive the geometry from the EA creation parameters.
     ///
-    /// All parameters originate from a decoded file (the data-layout
-    /// message), so this validates them and returns a `FormatError` rather
+    /// All parameters originate from a decoded file (the extensible-array
+    /// header), so this validates them and returns a `FormatError` rather
     /// than panicking on malformed or hostile input.
     pub fn new(
         idx_blk_elmts: u8,
@@ -1020,15 +1043,40 @@ impl EaGeometry {
                 .ok_or_else(overflow)?;
             start_dblk = start_dblk.checked_add(ndblks).ok_or_else(overflow)?;
         }
+        let dblk_page_nelmts = 1u64 << max_dblk_page_nelmts_bits;
         Ok(Self {
             idx_blk_elmts: idx_blk_elmts as u64,
             data_blk_min_elmts: min,
-            dblk_page_nelmts: 1u64 << max_dblk_page_nelmts_bits,
+            dblk_page_nelmts,
             iblock_nsblks,
             ndblk_addrs: 2 * (sup_blk_min_data_ptrs as usize - 1),
             nsblk_addrs: nsblks - iblock_nsblks,
             sblk,
         })
+    }
+
+    pub fn idx_blk_elmts(&self) -> u64 {
+        self.idx_blk_elmts
+    }
+
+    pub fn dblk_page_nelmts(&self) -> u64 {
+        self.dblk_page_nelmts
+    }
+
+    pub fn iblock_nsblks(&self) -> usize {
+        self.iblock_nsblks
+    }
+
+    pub fn ndblk_addrs(&self) -> usize {
+        self.ndblk_addrs
+    }
+
+    pub fn nsblk_addrs(&self) -> usize {
+        self.nsblk_addrs
+    }
+
+    pub fn sblk(&self) -> &[EaSblkInfo] {
+        &self.sblk
     }
 
     /// Super-block index containing chunk `idx` (`idx >= idx_blk_elmts`).
@@ -1053,38 +1101,36 @@ impl EaGeometry {
     }
 
     /// Size of the page-init bitmap for one data block of super block `u`.
-    pub fn dblk_page_init_size(&self, u: usize) -> usize {
-        (self.npages(u) as usize).div_ceil(8)
+    pub fn dblk_page_init_size(&self, u: usize) -> u64 {
+        self.npages(u).div_ceil(8)
     }
 
     /// On-disk size of one data block page (`H5EA_DBLK_PAGE_SIZE`).
-    pub fn dblk_page_size(&self, raw_elmt_size: usize) -> usize {
-        self.dblk_page_nelmts as usize * raw_elmt_size + 4
+    pub fn dblk_page_size(&self, raw_elmt_size: usize) -> u64 {
+        self.dblk_page_nelmts
+            .saturating_mul(raw_elmt_size as u64)
+            .saturating_add(4)
     }
 
     /// On-disk size of a data block prefix (`H5EA_DBLOCK_PREFIX_SIZE`):
     /// magic + version + class + header addr + block offset + checksum.
-    pub fn dblk_prefix_size(&self, sizeof_addr: u8, max_nelmts_bits: u8) -> usize {
+    pub fn dblk_prefix_size(&self, sizeof_addr: u8, max_nelmts_bits: u8) -> u64 {
         let arr_off = ExtensibleArrayDataBlock::block_offset_size(max_nelmts_bits);
-        4 + 1 + 1 + sizeof_addr as usize + arr_off + 4
+        (4 + 1 + 1 + sizeof_addr as usize + arr_off + 4) as u64
     }
 
     /// Size of super block `u`'s page-init bitmaps, all its data blocks'
     /// together; 0 when they are not paged.
-    pub fn sblk_page_init_len(&self, u: usize) -> usize {
-        self.sblk[u].ndblks as usize * self.dblk_page_init_size(u)
+    pub fn sblk_page_init_len(&self, u: usize) -> u64 {
+        self.sblk[u].ndblks * self.dblk_page_init_size(u)
     }
 
     /// On-disk size of super block `u` (`H5EA_SBLOCK_SIZE`).
-    pub fn sblk_size(&self, u: usize, sizeof_addr: u8, max_nelmts_bits: u8) -> usize {
+    pub fn sblk_size(&self, u: usize, sizeof_addr: u8, max_nelmts_bits: u8) -> u64 {
         let arr_off = ExtensibleArrayDataBlock::block_offset_size(max_nelmts_bits);
-        4 + 1
-            + 1
-            + sizeof_addr as usize
-            + arr_off
+        (4 + 1 + 1 + sizeof_addr as usize + arr_off + 4) as u64
             + self.sblk_page_init_len(u)
-            + self.sblk[u].ndblks as usize * sizeof_addr as usize
-            + 4
+            + self.sblk[u].ndblks * u64::from(sizeof_addr)
     }
 
     /// On-disk size of one data block of super block `u` (`H5EA_DBLOCK_SIZE`):
@@ -1096,10 +1142,10 @@ impl EaGeometry {
         sizeof_addr: u8,
         max_nelmts_bits: u8,
         raw_elmt_size: usize,
-    ) -> usize {
+    ) -> u64 {
         self.dblk_prefix_size(sizeof_addr, max_nelmts_bits)
-            + self.sblk[u].dblk_nelmts as usize * raw_elmt_size
-            + self.npages(u) as usize * 4
+            + self.sblk[u].dblk_nelmts * raw_elmt_size as u64
+            + self.npages(u) * 4
     }
 
     /// Locate chunk `idx` within the array.
@@ -1108,7 +1154,9 @@ impl EaGeometry {
     /// panicking on an out-of-bounds super-block index).
     pub fn locate(&self, idx: u64) -> FormatResult<EaLoc> {
         if idx < self.idx_blk_elmts {
-            return Ok(EaLoc::Index { elem: idx as usize });
+            return Ok(EaLoc::Index {
+                elem: to_usize(idx)?,
+            });
         }
         let sblk_idx = self.sblk_index(idx);
         let Some(&s) = self.sblk.get(sblk_idx) else {
@@ -1123,13 +1171,13 @@ impl EaGeometry {
         let path = if sblk_idx < self.iblock_nsblks {
             let global_dblk = s.start_dblk + local_dblk;
             EaDblkPath::Direct {
-                idx: global_dblk as usize,
+                idx: to_usize(global_dblk)?,
             }
         } else {
             EaDblkPath::ViaSblk {
                 sblk_off: sblk_idx - self.iblock_nsblks,
-                local_dblk: local_dblk as usize,
-                ndblks_in_sblk: s.ndblks as usize,
+                local_dblk: to_usize(local_dblk)?,
+                ndblks_in_sblk: to_usize(s.ndblks)?,
                 sblk_block_offset: s.start_idx,
             }
         };
@@ -1197,11 +1245,54 @@ impl ExtensibleArraySuperBlock {
         }
     }
 
-    pub fn encode(&self, ctx: &FormatContext, max_nelmts_bits: u8) -> Vec<u8> {
+    /// [`new`](Self::new), or `None` where the allocator cannot hold it.
+    pub(crate) fn try_new(
+        class_id: u8,
+        header_addr: u64,
+        block_offset: u64,
+        ndblks: usize,
+        page_init_len: usize,
+    ) -> Option<Self> {
+        let mut dblk_addrs = Vec::new();
+        dblk_addrs.try_reserve_exact(ndblks).ok()?;
+        let mut page_init = Vec::new();
+        page_init.try_reserve_exact(page_init_len).ok()?;
+        dblk_addrs.resize(ndblks, UNDEF_ADDR);
+        page_init.resize(page_init_len, 0);
+        Some(Self {
+            class_id,
+            header_addr,
+            block_offset,
+            dblk_addrs,
+            page_init,
+        })
+    }
+
+    pub(crate) fn encoded_size(&self, ctx: &FormatContext, max_nelmts_bits: u8) -> usize {
         let sa = ctx.sizeof_addr as usize;
         let bo = ExtensibleArrayDataBlock::block_offset_size(max_nelmts_bits);
-        let size = 4 + 1 + 1 + sa + bo + self.page_init.len() + self.dblk_addrs.len() * sa + 4;
-        let mut buf = Vec::with_capacity(size);
+        4 + 1 + 1 + sa + bo + self.page_init.len() + self.dblk_addrs.len() * sa + 4
+    }
+
+    pub fn encode(&self, ctx: &FormatContext, max_nelmts_bits: u8) -> Vec<u8> {
+        let mut buf = Vec::with_capacity(self.encoded_size(ctx, max_nelmts_bits));
+        self.encode_into(ctx, max_nelmts_bits, &mut buf);
+        buf
+    }
+
+    /// [`encode`](Self::encode), or `None` where the allocator cannot hold
+    /// the image.
+    pub(crate) fn try_encode(&self, ctx: &FormatContext, max_nelmts_bits: u8) -> Option<Vec<u8>> {
+        let mut buf = Vec::new();
+        buf.try_reserve_exact(self.encoded_size(ctx, max_nelmts_bits))
+            .ok()?;
+        self.encode_into(ctx, max_nelmts_bits, &mut buf);
+        Some(buf)
+    }
+
+    fn encode_into(&self, ctx: &FormatContext, max_nelmts_bits: u8, buf: &mut Vec<u8>) {
+        let sa = ctx.sizeof_addr as usize;
+        let bo = ExtensibleArrayDataBlock::block_offset_size(max_nelmts_bits);
         buf.extend_from_slice(&EASB_SIGNATURE);
         buf.push(EA_VERSION);
         buf.push(self.class_id);
@@ -1211,10 +1302,9 @@ impl ExtensibleArraySuperBlock {
         for &a in &self.dblk_addrs {
             buf.extend_from_slice(&a.to_le_bytes()[..sa]);
         }
-        let cksum = checksum_metadata(&buf);
+        let cksum = checksum_metadata(buf);
         buf.extend_from_slice(&cksum.to_le_bytes());
-        debug_assert_eq!(buf.len(), size);
-        buf
+        debug_assert_eq!(buf.len(), self.encoded_size(ctx, max_nelmts_bits));
     }
 
     /// Decode a super block. `page_init_total` is the total size of the

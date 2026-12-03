@@ -23,7 +23,7 @@ use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 
 use rust_hdf5::format::messages::datatype::{
-    ByteOrder, CompoundMember, DatatypeMessage, EnumMember,
+    BitPad, ByteOrder, CompoundMember, DatatypeMessage, EnumMember, FloatNormalization,
 };
 use rust_hdf5::format::messages::filter::{
     Filter, FilterPipeline, FILTER_BLOSC, FILTER_BSHUF, FILTER_BZIP2, FILTER_DEFLATE,
@@ -89,13 +89,13 @@ fn hex(bytes: &[u8]) -> String {
     s
 }
 
-fn dims_str(dims: &[usize]) -> String {
+fn dims_str(dims: &[u64]) -> String {
     let parts: Vec<String> = dims.iter().map(|d| d.to_string()).collect();
     format!("[{}]", parts.join(","))
 }
 
 /// The twin of `canon.py`'s `maxdims_str`: `U` marks an unlimited axis.
-fn maxdims_str(dims: &[Option<usize>]) -> String {
+fn maxdims_str(dims: &[Option<u64>]) -> String {
     let parts: Vec<String> = dims
         .iter()
         .map(|d| match d {
@@ -167,11 +167,11 @@ fn dims_u64_str(dims: &[u64]) -> String {
 /// VDS's own extent, passed as `all_extent`), but never resolvable for the
 /// source side (the mapping stores no source dataspace extent, only the
 /// selection), so `all_extent` must be `None` there.
-fn selection_bounds_str(sel: &Selection, all_extent: Option<&[usize]>) -> String {
+fn selection_bounds_str(sel: &Selection, all_extent: Option<&[u64]>) -> String {
     let bounds = match (sel, all_extent) {
         (Selection::All, Some(shape)) => Some((
             vec![0u64; shape.len()],
-            shape.iter().map(|&d| d.saturating_sub(1) as u64).collect(),
+            shape.iter().map(|&d| d.saturating_sub(1)).collect(),
         )),
         _ => sel.bounds(),
     };
@@ -182,7 +182,7 @@ fn selection_bounds_str(sel: &Selection, all_extent: Option<&[usize]>) -> String
 }
 
 /// `virtual_str`'s per-mapping rendering: `name::dsetname srcbounds->vbounds`.
-fn virtual_str(mappings: &[VirtualMapping], vds_shape: &[usize]) -> String {
+fn virtual_str(mappings: &[VirtualMapping], vds_shape: &[u64]) -> String {
     if mappings.is_empty() {
         return "-".into();
     }
@@ -228,6 +228,7 @@ fn order_str(o: &ByteOrder) -> &'static str {
     match o {
         ByteOrder::LittleEndian => "le",
         ByteOrder::BigEndian => "be",
+        ByteOrder::Vax => "vax",
     }
 }
 
@@ -267,6 +268,7 @@ fn canon_dtype(dt: &DatatypeMessage) -> String {
             signed,
             bit_offset,
             bit_precision,
+            ..
         } => {
             let mut s = format!(
                 "{}{}{}",
@@ -290,6 +292,7 @@ fn canon_dtype(dt: &DatatypeMessage) -> String {
             mantissa_location,
             mantissa_size,
             exponent_bias,
+            ..
         } => {
             let mut s = format!("f{}{}", size * 8, order_str(byte_order));
             let actual = (
@@ -316,6 +319,7 @@ fn canon_dtype(dt: &DatatypeMessage) -> String {
             byte_order,
             bit_offset,
             bit_precision,
+            ..
         } => {
             let mut s = format!("bits[{size}]{}", order_str(byte_order));
             if *bit_offset != 0 || u32::from(*bit_precision) != size * 8 {
@@ -391,6 +395,7 @@ fn enum_value(base: &DatatypeMessage, raw: &[u8]) -> String {
                     *slot = raw[n - 1 - i];
                 }
             }
+            ByteOrder::Vax => unreachable!("a decoded integer is never VAX"),
         }
         if *signed {
             if n == 0 || n >= 16 {
@@ -454,8 +459,11 @@ fn renders_as_values(dt: &DatatypeMessage) -> bool {
 /// `h5dump` joins the two. No oracle case can reach it: h5py refuses the
 /// `H5T_STD_REF` datatype an external reference is always stored as.
 fn render_ref(r: &Reference) -> String {
-    fn target(file: &Option<String>, path: &Option<String>, address: u64) -> String {
-        let named = path.clone().unwrap_or_else(|| format!("<{address:#x}>"));
+    fn target(file: &Option<String>, path: &rust_hdf5::TargetPath, address: u64) -> String {
+        let named = match path {
+            rust_hdf5::TargetPath::Named(path) => path.clone(),
+            _ => format!("<{address:#x}>"),
+        };
         match file {
             None => named,
             Some(file) => format!("{file}{named}"),
@@ -791,7 +799,7 @@ fn crt_order_str(order: CreationOrder) -> &'static str {
 /// (H5Oattr.c:66). Any other class is named by its id, which no writer should
 /// produce — `H5SM__can_share_common` refuses a class without
 /// `H5O_SHARE_IS_SHARABLE` (H5SM.c:895-899).
-fn message_class_name(msg_type: u8) -> String {
+fn message_class_name(msg_type: u16) -> String {
     match msg_type {
         MSG_NULL => "null".into(),
         MSG_DATASPACE => "dataspace".into(),
@@ -977,7 +985,7 @@ fn dump_group(d: &mut Dump, file: &H5File, path: &str, group: &H5Group, depth: u
     d.field(path, "shared", || shared_str(file, path));
     d.field(path, "msgflags", || msgflags_str(file, path));
     d.field(path, "hdrtimes", || hdrtimes_str(file, path));
-    dump_group_attrs(d, path, group);
+    dump_object_attrs(d, path, group);
 
     if depth >= MAX_DEPTH {
         d.emit(&format!("{path}#truncated"), "depth");
@@ -1157,7 +1165,9 @@ fn resolve_extlink(file: &H5File, cpath: &str) -> std::result::Result<String, St
     }
     match guarded(|| file.dataset(&lookup)) {
         Ok(Ok(ds)) => {
-            let dims = guarded(|| ds.shape()).map_err(|p| format!("panic: {p}"))?;
+            let dims = guarded(|| ds.shape())
+                .map_err(|p| format!("panic: {p}"))?
+                .map_err(|e| e.to_string())?;
             let dtype = guarded(|| ds.datatype()).ok().and_then(|r| r.ok());
             let payload = dataset_payload(&ds, dtype.as_ref())?;
             Ok(format!("dataset {} {}", dims_str(&dims), payload))
@@ -1186,14 +1196,16 @@ fn dump_dataset(d: &mut Dump, file: &H5File, path: &str, ds: &H5Dataset) {
     d.field(path, "strpad", || strpad_field(dtype.as_ref()));
     d.field(path, "dtypever", || dtypever_str(file, path));
 
-    // H5Dataset::shape() returns Vec<usize>, so a scalar dataspace and a NULL
+    // H5Dataset::shape() returns Vec<u64>, so a scalar dataspace and a NULL
     // dataspace are both the empty vector and cannot be told apart.
     d.field(path, "shape", || {
         if is_null {
             return Ok("null".into());
         }
         Ok(dims_str(
-            &guarded(|| ds.shape()).map_err(|p| format!("panic: {p}"))?,
+            &guarded(|| ds.shape())
+                .map_err(|p| format!("panic: {p}"))?
+                .map_err(|e| e.to_string())?,
         ))
     });
 
@@ -1261,7 +1273,9 @@ fn dump_dataset(d: &mut Dump, file: &H5File, path: &str, ds: &H5Dataset) {
     });
 
     d.field(path, "virtual", || {
-        let vds_shape = guarded(|| ds.shape()).map_err(|p| format!("panic: {p}"))?;
+        let vds_shape = guarded(|| ds.shape())
+            .map_err(|p| format!("panic: {p}"))?
+            .map_err(|e| e.to_string())?;
         guarded(|| ds.virtual_mappings())
             .map_err(|p| format!("panic: {p}"))?
             .map(|mappings| virtual_str(&mappings, &vds_shape))
@@ -1376,9 +1390,9 @@ fn dataset_payload(
     }
 }
 
-/// An object whose attributes are readable through a typed handle. Datasets
-/// and committed datatypes both are, and canon.py dumps their attributes with
-/// one function, so this side does too.
+/// An object whose attributes are readable through a typed handle. Groups,
+/// datasets and committed datatypes all are, and canon.py dumps their
+/// attributes with one function, so this side does too.
 trait AttrSource {
     fn attr_names(&self) -> rust_hdf5::Result<Vec<String>>;
     fn attr(&self, name: &str) -> rust_hdf5::Result<H5Attribute>;
@@ -1402,6 +1416,21 @@ impl AttrSource for H5Dataset {
     }
     fn attr_storage(&self) -> std::result::Result<AttributeStorage, String> {
         H5Dataset::attr_storage(self).map_err(oneline)
+    }
+}
+
+impl AttrSource for H5Group {
+    fn attr_names(&self) -> rust_hdf5::Result<Vec<String>> {
+        H5Group::attr_names(self)
+    }
+    fn attr(&self, name: &str) -> rust_hdf5::Result<H5Attribute> {
+        H5Group::attr(self, name)
+    }
+    fn header_attr_count(&self) -> std::result::Result<u64, String> {
+        H5Group::header_attr_count(self).map_err(oneline)
+    }
+    fn attr_storage(&self) -> std::result::Result<AttributeStorage, String> {
+        H5Group::attr_storage(self).map_err(oneline)
     }
 }
 
@@ -1522,74 +1551,6 @@ fn dump_object_attrs<T: AttrSource>(d: &mut Dump, path: &str, ds: &T) {
     }
 }
 
-/// Group attributes are read-only through `attr_names` / `attr_string`: there
-/// is no `H5Group::attr()` returning a typed handle, so neither the datatype
-/// nor the shape of a group attribute is observable.
-fn dump_group_attrs(d: &mut Dump, path: &str, group: &H5Group) {
-    let names = match guarded(|| group.attr_names()) {
-        Ok(Ok(mut n)) => {
-            n.sort();
-            n
-        }
-        Ok(Err(e)) => {
-            d.emit(
-                &format!("{path}#nattrs"),
-                unsupported("nattrs", &oneline(e)),
-            );
-            return;
-        }
-        Err(p) => {
-            d.emit(
-                &format!("{path}#nattrs"),
-                unsupported("nattrs", &format!("panic: {p}")),
-            );
-            return;
-        }
-    };
-    d.emit(&format!("{path}#nattrs"), names.len().to_string());
-    d.field(path, "nattrs_hdr", || {
-        group
-            .header_attr_count()
-            .map(|n| n.to_string())
-            .map_err(oneline)
-    });
-    d.field(path, "attrstore", || {
-        group
-            .attr_storage()
-            .map(attrstore_str)
-            .map(str::to_string)
-            .map_err(oneline)
-    });
-
-    for name in names {
-        let key = format!("{path}@{name}");
-        d.emit(
-            &format!("{key}#dtype"),
-            unsupported("dtype", "H5Group has no attr() handle in read mode"),
-        );
-        d.emit(
-            &format!("{key}#strpad"),
-            unsupported("strpad", "H5Group has no attr() handle in read mode"),
-        );
-        d.emit(
-            &format!("{key}#shape"),
-            unsupported("shape", "H5Group has no attr() handle in read mode"),
-        );
-        let detail = match guarded(|| group.attr_string(&name)) {
-            Ok(Ok(s)) => format!(
-                "H5Group has no attr() handle; attr_string() gave {}",
-                esc(&s)
-            ),
-            Ok(Err(e)) => format!(
-                "H5Group has no attr() handle; attr_string() failed: {}",
-                oneline(e)
-            ),
-            Err(p) => format!("H5Group has no attr() handle; attr_string() panicked: {p}"),
-        };
-        d.emit(&format!("{key}#value"), unsupported("value", &detail));
-    }
-}
-
 // ===========================================================================
 // the write side
 // ===========================================================================
@@ -1656,6 +1617,10 @@ fn f16_dtype() -> DatatypeMessage {
         mantissa_location: 0,
         mantissa_size: 10,
         exponent_bias: 15,
+        lsb_pad: BitPad::Zero,
+        msb_pad: BitPad::Zero,
+        internal_pad: BitPad::Zero,
+        normalization: FloatNormalization::Implied,
     }
 }
 
@@ -1673,6 +1638,8 @@ fn be_of(dt: DatatypeMessage) -> DatatypeMessage {
             signed,
             bit_offset,
             bit_precision,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         },
         DatatypeMessage::FloatingPoint {
             size,
@@ -1696,6 +1663,10 @@ fn be_of(dt: DatatypeMessage) -> DatatypeMessage {
             mantissa_location,
             mantissa_size,
             exponent_bias,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
+            internal_pad: BitPad::Zero,
+            normalization: FloatNormalization::Implied,
         },
         other => other,
     }
@@ -1708,7 +1679,7 @@ fn raw_typed(
     file: &H5File,
     name: &str,
     dt: DatatypeMessage,
-    shape: &[usize],
+    shape: &[u64],
     bytes: &[u8],
 ) -> rust_hdf5::Result<()> {
     let ds = file
@@ -1742,7 +1713,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             let ds = file
                 .new_dataset::<i32>()
                 .datatype(be_of(DatatypeMessage::i32_type()))
-                .shape([8usize])
+                .shape([8u64])
                 .create("data")?;
             ds.write_raw(&(0..8i32).collect::<Vec<_>>())?;
             file.close()?;
@@ -1962,7 +1933,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             let ds = file
                 .new_dataset::<u8>()
                 .datatype(dt)
-                .shape([4usize])
+                .shape([4u64])
                 .chunk(&[4])
                 .create("data")?;
             ds.write_raw_bytes(&bytes)?;
@@ -2054,7 +2025,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             file.commit_datatype("t", DatatypeMessage::i32_type())?;
             // `data` describes its own type; `shared` points at /t.
             file.new_dataset::<i32>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("data")?
                 .write_raw(&ramp_n::<i32>(8))?;
             // Only `shared` is a `lowlevel_dataset` on the reference side —
@@ -2063,7 +2034,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             lowlevel_creation(&file)?;
             file.new_dataset::<i32>()
                 .committed_type("t")
-                .shape([8usize])
+                .shape([8u64])
                 .create("shared")?
                 .write_raw(&ramp_n::<i32>(8))?;
             file.close()?;
@@ -2097,6 +2068,8 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
                     byte_order: ByteOrder::LittleEndian,
                     bit_offset: 0,
                     bit_precision: 8,
+                    lsb_pad: BitPad::Zero,
+                    msb_pad: BitPad::Zero,
                 },
                 &[4],
                 &[0x01, 0x80, 0xFF, 0x00],
@@ -2147,7 +2120,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             lowlevel_creation(&file)?;
             let ds = file
                 .new_dataset::<i32>()
-                .shape([16usize])
+                .shape([16u64])
                 .compact()
                 .create("data")?;
             ds.write_raw(&ramp_n::<i32>(16))?;
@@ -2170,7 +2143,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             let file = earliest_file(path)?;
             let ds = file
                 .new_dataset::<i32>()
-                .shape([16usize])
+                .shape([16u64])
                 .external(&[(raw.as_str(), 0, 64)])
                 .create("data")?;
             ds.write_raw(&ramp_n::<i32>(16))?;
@@ -2191,7 +2164,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             let src_path = std::path::Path::new(path).with_file_name(&src_name);
             let src = earliest_file(src_path.to_string_lossy().as_ref())?;
             src.new_dataset::<i32>()
-                .shape([16usize])
+                .shape([16u64])
                 .create("src")?
                 .write_raw(&ramp_n::<i32>(16))?;
             src.close()?;
@@ -2199,8 +2172,8 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             let file = earliest_file(path)?;
             lowlevel_creation(&file)?;
             file.new_dataset::<i32>()
-                .shape([16usize])
-                .virtual_mapping(Selection::All, &src_name, "src", Selection::All)
+                .shape([16u64])
+                .virtual_mapping(Selection::All, &src_name, "src", [16u64], Selection::All)
                 .create("vds")?;
             file.close()?;
             Ok(Ok(()))
@@ -2220,7 +2193,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             let file = earliest_file(path)?;
             let ds = file
                 .new_dataset::<i32>()
-                .shape([16usize])
+                .shape([16u64])
                 .max_shape(&[None])
                 .external(&[(raw.as_str(), 0, UNLIMITED)])
                 .create("data")?;
@@ -2242,7 +2215,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             let src = earliest_file(src_path.to_string_lossy().as_ref())?;
             let sds = src
                 .new_dataset::<i32>()
-                .shape([10usize, 2])
+                .shape([10u64, 2])
                 .max_shape(&[None, Some(2)])
                 .chunk(&[5, 2])
                 .create("src")?;
@@ -2261,9 +2234,9 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             let file = earliest_file(path)?;
             lowlevel_creation(&file)?;
             file.new_dataset::<i32>()
-                .shape([1usize, 2])
+                .shape([1u64, 2])
                 .max_shape(&[None, Some(2)])
-                .virtual_mapping(unlim(), &src_name, "src", unlim())
+                .virtual_mapping(unlim(), &src_name, "src", [10u64, 2], unlim())
                 .create("vds")?;
             file.close()?;
             Ok(Ok(()))
@@ -2281,7 +2254,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
                 let block = std::path::Path::new(path).with_file_name(format!("{stem}_b{b}.h5"));
                 let src = earliest_file(block.to_string_lossy().as_ref())?;
                 src.new_dataset::<i32>()
-                    .shape([4usize])
+                    .shape([4u64])
                     .create("data")?
                     .write_raw(&(0..4i32).map(|i| i + 10 * b as i32).collect::<Vec<_>>())?;
                 src.close()?;
@@ -2298,12 +2271,13 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             let file = earliest_file(path)?;
             lowlevel_creation(&file)?;
             file.new_dataset::<i32>()
-                .shape([1usize, 4])
+                .shape([1u64, 4])
                 .max_shape(&[None, Some(4)])
                 .virtual_mapping(
                     unlim_rows,
                     &format!("{stem}_b%b.h5"),
                     "data",
+                    [4u64],
                     Selection::All,
                 )
                 .create("vds")?;
@@ -2322,7 +2296,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
                 let block = std::path::Path::new(path).with_file_name(format!("{stem}_b{b}.h5"));
                 let src = earliest_file(block.to_string_lossy().as_ref())?;
                 src.new_dataset::<i32>()
-                    .shape([4usize])
+                    .shape([4u64])
                     .create("data")?
                     .write_raw(&(0..4i32).map(|i| i + 10 * b as i32).collect::<Vec<_>>())?;
                 src.close()?;
@@ -2339,13 +2313,14 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             let file = earliest_file(path)?;
             lowlevel_creation(&file)?;
             file.new_dataset::<i32>()
-                .shape([1usize, 4])
+                .shape([1u64, 4])
                 .max_shape(&[None, Some(4)])
                 .fill_value(-7i32)
                 .virtual_mapping(
                     unlim_rows,
                     &format!("{stem}_b%b.h5"),
                     "data",
+                    [4u64],
                     Selection::All,
                 )
                 .create("vds")?;
@@ -2358,7 +2333,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             // boxes and are paired element by element instead.
             let file = earliest_file(path)?;
             file.new_dataset::<i32>()
-                .shape([2usize, 4])
+                .shape([2u64, 4])
                 .create("src")?
                 .write_raw(&ramp_n::<i32>(8))?;
             // After `src`: the source is a plain `create_dataset` on the
@@ -2366,7 +2341,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             // low-level way.
             lowlevel_creation(&file)?;
             file.new_dataset::<i32>()
-                .shape([4usize, 4])
+                .shape([4u64, 4])
                 .fill_value(-9i32)
                 .virtual_mapping(
                     Selection::Hyperslab {
@@ -2380,6 +2355,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
                     },
                     ".",
                     "/src",
+                    [2u64, 4],
                     Selection::All,
                 )
                 .create("vds")?;
@@ -2401,7 +2377,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             };
             let file = earliest_file(path)?;
             file.new_dataset::<i32>()
-                .shape([3usize, 2])
+                .shape([3u64, 2])
                 .max_shape(&[None, Some(2)])
                 .chunk(&[1, 2])
                 .create("src")?
@@ -2409,10 +2385,10 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             // After `src`, for the reason `vds_split` gives.
             lowlevel_creation(&file)?;
             file.new_dataset::<i32>()
-                .shape([1usize, 2])
+                .shape([1u64, 2])
                 .max_shape(&[None, Some(2)])
                 .fill_value(-9i32)
-                .virtual_mapping(strided(), ".", "/src", strided())
+                .virtual_mapping(strided(), ".", "/src", [3u64, 2], strided())
                 .create("vds")?;
             file.close()?;
             Ok(Ok(()))
@@ -2426,7 +2402,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             file.set_libver_latest(false)?;
             let ds = file
                 .new_dataset::<i32>()
-                .shape([8usize])
+                .shape([8u64])
                 .chunk(&[4])
                 .max_shape(&[None])
                 .create("data")?;
@@ -2443,7 +2419,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             lowlevel_creation(&file)?;
             let ds = file
                 .new_dataset::<i32>()
-                .shape([16usize])
+                .shape([16u64])
                 .chunk(&[4])
                 .early_allocation()
                 .create("data")?;
@@ -2457,7 +2433,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             let file = H5File::create(path)?;
             let ds = file
                 .new_dataset::<i32>()
-                .shape([4usize, 4])
+                .shape([4u64, 4])
                 .chunk(&[2, 2])
                 .max_shape(&[Some(4), None])
                 .create("data")?;
@@ -2469,7 +2445,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             let file = H5File::create(path)?;
             let ds = file
                 .new_dataset::<i32>()
-                .shape([4usize, 4])
+                .shape([4u64, 4])
                 .chunk(&[2, 4])
                 .max_shape(&[Some(4), None])
                 .create("data")?;
@@ -2481,7 +2457,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             let file = H5File::create(path)?;
             let ds = file
                 .new_dataset::<i32>()
-                .shape([4usize, 4])
+                .shape([4u64, 4])
                 .chunk(&[2, 2])
                 .max_shape(&[None, None])
                 .create("data")?;
@@ -2500,17 +2476,16 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
                     id: FILTER_FLETCHER32,
                     flags: FLAG_MANDATORY,
                     cd_values: vec![],
+                    name: None,
                 }],
             })
         }),
         "filter_szip_ec" => filtered(path, |b| b.filter_pipeline(szip(141, 8))),
         "filter_szip_nn" => filtered(path, |b| b.filter_pipeline(szip(169, 16))),
         "filter_scaleoffset" => filtered(path, |b| {
-            // `filtered` writes 64 i32 elements in chunks of 16, and the
-            // filter parameters carry that per-chunk element count.
             b.filter_pipeline(
-                FilterPipeline::scaleoffset(&DatatypeMessage::i32_type(), 16, 0)
-                    .expect("i32 is scale-offset filterable"),
+                FilterPipeline::scaleoffset(rust_hdf5::ScaleType::Int, 0)
+                    .expect("a scale factor of 0 is valid"),
             )
         }),
 
@@ -2518,7 +2493,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
         "fill_default" => {
             let file = H5File::create(path)?;
             file.new_dataset::<i32>()
-                .shape([16usize])
+                .shape([16u64])
                 .chunk(&[4])
                 .create("data")?;
             file.close()?;
@@ -2528,7 +2503,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             let file = H5File::create(path)?;
             let ds = file
                 .new_dataset::<i32>()
-                .shape([16usize])
+                .shape([16u64])
                 .chunk(&[4])
                 .fill_value(-1i32)
                 .create("data")?;
@@ -2539,7 +2514,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
         "fill_set_float_nan" => {
             let file = H5File::create(path)?;
             file.new_dataset::<f64>()
-                .shape([16usize])
+                .shape([16u64])
                 .chunk(&[4])
                 .fill_value(f64::NAN)
                 .create("data")?;
@@ -2565,7 +2540,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
         "space_zerosized" => {
             // Nothing to write: the h5py reference only creates the dataset.
             let file = earliest_file(path)?;
-            file.new_dataset::<i32>().shape([0usize]).create("data")?;
+            file.new_dataset::<i32>().shape([0u64]).create("data")?;
             file.close()?;
             Ok(Ok(()))
         }
@@ -2573,7 +2548,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             let file = H5File::create(path)?;
             let ds = file
                 .new_dataset::<i32>()
-                .shape([4usize])
+                .shape([4u64])
                 .chunk(&[4])
                 .max_shape(&[None])
                 .create("data")?;
@@ -2592,11 +2567,11 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             let b = a.create_group("b")?;
             b.create_group("c")?;
             b.new_dataset::<i32>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("leaf")?
                 .write_raw(&ramp_n::<i32>(8))?;
             file.new_dataset::<i32>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("top")?
                 .write_raw(&ramp_n::<i32>(8))?;
             file.close()?;
@@ -2605,7 +2580,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
         "link_hard" => {
             let file = earliest_file(path)?;
             file.new_dataset::<i32>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("orig")?
                 .write_raw(&ramp_n::<i32>(8))?;
             file.root_group().link("alias", "/orig")?;
@@ -2615,7 +2590,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
         "link_soft" => {
             let file = earliest_file(path)?;
             file.new_dataset::<i32>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("orig")?
                 .write_raw(&ramp_n::<i32>(8))?;
             file.create_soft_link("alias", "/orig")?;
@@ -2635,14 +2610,14 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             ));
             let ext = earliest_file(&target)?;
             ext.new_dataset::<i32>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("payload")?
                 .write_raw(&ramp_n::<i32>(8))?;
             ext.close()?;
 
             let file = earliest_file(path)?;
             file.new_dataset::<i32>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("orig")?
                 .write_raw(&ramp_n::<i32>(8))?;
             file.create_external_link(
@@ -2666,13 +2641,13 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             ));
             let data = earliest_file(&target)?;
             data.new_dataset::<f64>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("top")?
                 .write_raw(&(0..8).map(|i| i as f64).collect::<Vec<_>>())?;
             data.root_group()
                 .create_group("deep")?
                 .new_dataset::<i16>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("inner")?
                 .write_raw(&ramp_n::<i16>(8))?;
             data.close()?;
@@ -2693,7 +2668,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             // symbol table and the ASCII-named subgroups keep theirs.
             let file = earliest_file(path)?;
             file.new_dataset::<i32>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("데이터")?
                 .write_raw(&ramp_n::<i32>(8))?;
             let root = file.root_group();
@@ -2701,7 +2676,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             for parent in ["그룹", "ascii_only"] {
                 root.create_group(parent)?
                     .new_dataset::<i32>()
-                    .shape([4usize])
+                    .shape([4u64])
                     .create("inner")?
                     .write_raw(&ramp_n::<i32>(4))?;
             }
@@ -2717,7 +2692,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             let g = file.root_group().create_group("g")?;
             for i in 0..12i32 {
                 g.new_dataset::<i32>()
-                    .shape([1usize])
+                    .shape([1u64])
                     .create(&format!("d{i:02}"))?
                     .write_raw(&[i])?;
             }
@@ -2744,7 +2719,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             file.set_track_order(true)?;
             let g = root.create_group("g")?;
             g.new_dataset::<i32>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("data")?
                 .write_raw(&ramp_n::<i32>(8))?;
             g.set_attr_numeric("second", &2i32)?;
@@ -2764,13 +2739,13 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             let legacy = file.root_group().create_group("legacy")?;
             legacy
                 .new_dataset::<i32>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("a")?
                 .write_raw(&ramp_n::<i32>(8))?;
             let inner = legacy.create_group("inner")?;
             inner
                 .new_dataset::<i16>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("c")?
                 .write_raw(&ramp_n::<i16>(8))?;
             file.close()?;
@@ -2781,7 +2756,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             let legacy = file.root_group().create_group("legacy")?;
             legacy
                 .new_dataset::<i32>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("a")?
                 .write_raw(&ramp_n::<i32>(8))?;
             file.set_track_order(true)?;
@@ -2789,13 +2764,13 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             file.set_track_order(false)?;
             modern
                 .new_dataset::<f64>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("b")?
                 .write_raw(&(0..8).map(|i| i as f64).collect::<Vec<_>>())?;
             let inner = modern.create_group("inner")?;
             inner
                 .new_dataset::<i16>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("c")?
                 .write_raw(&ramp_n::<i16>(8))?;
             file.close()?;
@@ -2805,7 +2780,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
         // ---- attributes ----------------------------------------------------
         "attr_scalar_num" => {
             let file = earliest_file(path)?;
-            let ds = file.new_dataset::<i32>().shape([8usize]).create("data")?;
+            let ds = file.new_dataset::<i32>().shape([8u64]).create("data")?;
             ds.write_raw(&ramp_n::<i32>(8))?;
             ds.new_attr::<f64>()
                 .shape(())
@@ -2820,15 +2795,15 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
         }
         "attr_array_num" => {
             let file = earliest_file(path)?;
-            let ds = file.new_dataset::<i32>().shape([8usize]).create("data")?;
+            let ds = file.new_dataset::<i32>().shape([8u64]).create("data")?;
             ds.write_raw(&ramp_n::<i32>(8))?;
             ds.new_attr::<i32>()
-                .shape([4usize])
+                .shape([4u64])
                 .create("offsets")?
                 .write_array(&ramp_n::<i32>(4))?;
             let matrix: Vec<f64> = (0..6).map(|i| i as f64).collect();
             ds.new_attr::<f64>()
-                .shape([2usize, 3])
+                .shape([2u64, 3])
                 .create("matrix")?
                 .write_array(&matrix)?;
             file.close()?;
@@ -2836,11 +2811,11 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
         }
         "attr_ref_object" => {
             let file = earliest_file(path)?;
-            let ds = file.new_dataset::<i32>().shape([8usize]).create("data")?;
+            let ds = file.new_dataset::<i32>().shape([8u64]).create("data")?;
             ds.write_raw(&ramp_n::<i32>(8))?;
             let grp = file.create_group("grp")?;
             ds.new_attr::<u64>()
-                .shape([2usize])
+                .shape([2u64])
                 .create("neighbours")?
                 .write_object_references(&["/data", "/grp"])?;
             grp.set_attr_object_reference("owner", "/data")?;
@@ -2850,7 +2825,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
         }
         "attr_large" => {
             let file = H5File::create(path)?;
-            let ds = file.new_dataset::<i32>().shape([8usize]).create("data")?;
+            let ds = file.new_dataset::<i32>().shape([8u64]).create("data")?;
             ds.write_raw(&ramp_n::<i32>(8))?;
             let big: Vec<i32> = (0..25600i32).collect();
             // An attribute this large has no compact form: the object header
@@ -2858,7 +2833,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             // `H5O__attr_create` does and spills the object's whole attribute
             // set to dense storage.
             ds.new_attr::<i32>()
-                .shape([25600usize])
+                .shape([25600u64])
                 .create("big")?
                 .write_array(&big)?;
             file.close()?;
@@ -2866,7 +2841,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
         }
         "attr_string" => {
             let file = earliest_file(path)?;
-            let ds = file.new_dataset::<i32>().shape([8usize]).create("data")?;
+            let ds = file.new_dataset::<i32>().shape([8u64]).create("data")?;
             ds.write_raw(&ramp_n::<i32>(8))?;
             ds.new_attr::<VarLenUnicode>()
                 .shape(())
@@ -2880,7 +2855,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
         }
         "attrs_dense" => {
             let file = H5File::create(path)?;
-            let ds = file.new_dataset::<i32>().shape([8usize]).create("data")?;
+            let ds = file.new_dataset::<i32>().shape([8u64]).create("data")?;
             ds.write_raw(&ramp_n::<i32>(8))?;
             for i in 0..12i32 {
                 ds.new_attr::<i32>()
@@ -2901,7 +2876,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
                 file.set_attr_numeric(&format!("r{i:02}"), &i)?;
             }
             file.new_dataset::<i32>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("data")?
                 .write_raw(&ramp_n::<i32>(8))?;
             file.close()?;
@@ -2912,7 +2887,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             file.set_attr_string("title", "root")?;
             file.set_attr_numeric("version", &3i64)?;
             file.new_dataset::<i32>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("data")?
                 .write_raw(&ramp_n::<i32>(8))?;
             file.close()?;
@@ -2930,11 +2905,11 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
                 .file_space(FileSpaceStrategy::FsmAggr, true, 1)
                 .create(path)?;
             file.new_dataset::<i32>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("data")?
                 .write_raw(&ramp_n::<i32>(8))?;
             file.new_dataset::<i32>()
-                .shape([256usize])
+                .shape([256u64])
                 .create("bulk")?
                 .write_raw(&(0..256).collect::<Vec<i32>>())?;
             file.root_group().create_group("g")?;
@@ -2942,7 +2917,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             let file = H5File::open_rw(path)?;
             file.delete_dataset("bulk")?;
             file.new_dataset::<i32>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("appended")?
                 .write_raw(&ramp_n::<i32>(8))?;
             file.close()?;
@@ -2954,11 +2929,11 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
                 .file_space(FileSpaceStrategy::Page, true, 1)
                 .create(path)?;
             file.new_dataset::<i32>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("data")?
                 .write_raw(&ramp_n::<i32>(8))?;
             file.new_dataset::<i32>()
-                .shape([256usize])
+                .shape([256u64])
                 .create("bulk")?
                 .write_raw(&(0..256).collect::<Vec<i32>>())?;
             file.root_group().create_group("g")?;
@@ -2966,7 +2941,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             let file = H5File::open_rw(path)?;
             file.delete_dataset("bulk")?;
             file.new_dataset::<i32>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("appended")?
                 .write_raw(&ramp_n::<i32>(8))?;
             file.close()?;
@@ -2979,11 +2954,11 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
                 .file_space_page_size(512)
                 .create(path)?;
             file.new_dataset::<i32>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("data")?
                 .write_raw(&ramp_n::<i32>(8))?;
             file.new_dataset::<i32>()
-                .shape([256usize])
+                .shape([256u64])
                 .create("bulk")?
                 .write_raw(&(0..256).collect::<Vec<i32>>())?;
             file.root_group().create_group("g")?;
@@ -2991,7 +2966,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             let file = H5File::open_rw(path)?;
             file.delete_dataset("bulk")?;
             file.new_dataset::<i32>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("appended")?
                 .write_raw(&ramp_n::<i32>(8))?;
             file.close()?;
@@ -3006,7 +2981,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
                 .userblock(512)
                 .create(path)?;
             file.new_dataset::<i32>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("data")?
                 .write_raw(&ramp_n::<i32>(8))?;
             file.root_group().create_group("g")?;
@@ -3043,7 +3018,7 @@ fn write_case(case: &str, path: &str) -> rust_hdf5::Result<WriteResult> {
             let data: Vec<f64> = (0..512u32 * 512).map(|i| i as f64).collect();
             let ds = file
                 .new_dataset::<f64>()
-                .shape([512usize, 512])
+                .shape([512u64, 512])
                 .chunk(&[64, 512])
                 .create("big")?;
             ds.write_raw(&data)?;
@@ -3090,11 +3065,11 @@ fn sohm_file(path: &str, max_list: u16, min_btree: u16) -> rust_hdf5::Result<Wri
     for i in 0..4i32 {
         let ds = file
             .new_dataset::<i32>()
-            .shape([8usize])
+            .shape([8u64])
             .create(&format!("shared{i}"))?;
         ds.write_raw(&(0..8i32).map(|j| i * 10 + j).collect::<Vec<_>>())?;
         ds.new_attr::<f64>()
-            .shape([3usize])
+            .shape([3u64])
             .create("cal")?
             .write_array(&[0.5f64, 1.5, 2.5])?;
     }
@@ -3102,7 +3077,7 @@ fn sohm_file(path: &str, max_list: u16, min_btree: u16) -> rust_hdf5::Result<Wri
     file.commit_datatype("named_i32", DatatypeMessage::i32_type())?;
     file.new_dataset::<i32>()
         .committed_type("named_i32")
-        .shape([8usize])
+        .shape([8u64])
         .create("uses_named")?
         .write_raw(&(100..108i32).collect::<Vec<_>>())?;
 
@@ -3120,7 +3095,7 @@ fn sohm_append_case(path: &str, max_list: u16, min_btree: u16) -> rust_hdf5::Res
     }
     let file = H5File::open_rw(path)?;
     file.new_dataset::<i32>()
-        .shape([8usize])
+        .shape([8u64])
         .create("appended")?
         .write_raw(&ramp_n::<i32>(8))?;
     file.close()?;
@@ -3142,7 +3117,7 @@ fn ochk_root_file(path: &str) -> rust_hdf5::Result<WriteResult> {
         .track_times(true)
         .create(path)?;
     file.new_dataset::<i32>()
-        .shape([8usize])
+        .shape([8u64])
         .create("data")?
         .write_raw(&ramp_n::<i32>(8))?;
 
@@ -3209,7 +3184,10 @@ fn lowlevel_creation(file: &H5File) -> rust_hdf5::Result<()> {
 
 fn simple_ramp<T: rust_hdf5::H5Type>(path: &str, data: Vec<T>) -> rust_hdf5::Result<WriteResult> {
     let file = earliest_file(path)?;
-    let ds = file.new_dataset::<T>().shape([data.len()]).create("data")?;
+    let ds = file
+        .new_dataset::<T>()
+        .shape([data.len() as u64])
+        .create("data")?;
     ds.write_raw(&data)?;
     file.close()?;
     Ok(Ok(()))
@@ -3225,13 +3203,13 @@ fn be_ramp(path: &str, le: DatatypeMessage, width: usize) -> rust_hdf5::Result<W
 fn chunked_ramp(
     path: &str,
     n: usize,
-    chunk: &[usize],
-    max: &[Option<usize>],
+    chunk: &[u64],
+    max: &[Option<u64>],
 ) -> rust_hdf5::Result<WriteResult> {
     let file = H5File::create(path)?;
     let ds = file
         .new_dataset::<i32>()
-        .shape([n])
+        .shape([n as u64])
         .chunk(chunk)
         .max_shape(max)
         .create("data")?;
@@ -3250,6 +3228,7 @@ fn szip(options_mask: u32, pixels_per_block: u32) -> FilterPipeline {
             id: FILTER_SZIP,
             flags: FLAG_OPTIONAL,
             cd_values: vec![options_mask, pixels_per_block, 32, 16],
+            name: None,
         }],
     }
 }
@@ -3261,7 +3240,7 @@ fn filtered(
     ) -> rust_hdf5::dataset::DatasetBuilder<i32>,
 ) -> rust_hdf5::Result<WriteResult> {
     let file = H5File::create(path)?;
-    let builder = file.new_dataset::<i32>().shape([64usize]).chunk(&[16]);
+    let builder = file.new_dataset::<i32>().shape([64u64]).chunk(&[16]);
     let ds = configure(builder).create("data")?;
     let data: Vec<i32> = (0..64).collect();
     ds.write_raw(&data)?;
@@ -3272,7 +3251,7 @@ fn filtered(
 fn libver_case(path: &str, libver: LibverBound) -> rust_hdf5::Result<WriteResult> {
     let file = H5File::options().libver(libver).create(path)?;
     file.new_dataset::<i32>()
-        .shape([8usize])
+        .shape([8u64])
         .create("data")?
         .write_raw(&ramp_n::<i32>(8))?;
     file.root_group().create_group("g")?;
@@ -3292,7 +3271,7 @@ fn reopen_append_case(path: &str, libver: LibverBound) -> rust_hdf5::Result<Writ
     }
     let file = H5File::open_rw(path)?;
     file.new_dataset::<i32>()
-        .shape([4usize, 4])
+        .shape([4u64, 4])
         .chunk(&[2, 4])
         .create("appended")?
         .write_raw(&ramp_n::<i32>(16))?;
@@ -3305,10 +3284,10 @@ fn reopen_append_case(path: &str, libver: LibverBound) -> rust_hdf5::Result<Writ
 fn layout_at_libver(
     path: &str,
     libver: LibverBound,
-    chunk: Option<&[usize]>,
+    chunk: Option<&[u64]>,
 ) -> rust_hdf5::Result<WriteResult> {
     let file = H5File::options().libver(libver).create(path)?;
-    let mut builder = file.new_dataset::<i32>().shape([16usize]);
+    let mut builder = file.new_dataset::<i32>().shape([16u64]);
     if let Some(chunk) = chunk {
         builder = builder.chunk(chunk);
     }

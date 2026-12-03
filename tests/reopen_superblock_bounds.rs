@@ -133,7 +133,7 @@ fn root_messages(
             // Messages up to the checksum; a gap shorter than an envelope ends them.
             let (mut pos, end) = (4, cont_len - 4);
             while pos + envelope <= end {
-                let msg_type = chunk[pos];
+                let msg_type = u16::from(chunk[pos]);
                 let size = u16::from_le_bytes([chunk[pos + 1], chunk[pos + 2]]) as usize;
                 let flags = chunk[pos + 3];
                 let body = pos + envelope;
@@ -217,7 +217,7 @@ fn create_generation(path: &Path, libver: Option<LibverBound>) {
     }
     let file = options.create(path).unwrap();
     file.new_dataset::<i32>()
-        .shape([8usize])
+        .shape([8u64])
         .create("data")
         .unwrap()
         .write_raw(&(0..8i32).collect::<Vec<_>>())
@@ -230,7 +230,7 @@ fn create_generation(path: &Path, libver: Option<LibverBound>) {
 fn reopen_and_append_chunked(path: &Path, name: &str) {
     let file = H5File::open_rw(path).unwrap();
     file.new_dataset::<i32>()
-        .shape([4usize, 4])
+        .shape([4u64, 4])
         .chunk(&[2, 2])
         .create(name)
         .unwrap()
@@ -355,7 +355,7 @@ fn a_named_bound_above_the_superblocks_row_applies_on_reopen() {
     let file = H5File::open_rw(&path).unwrap();
     file.set_libver_bound(LibverBound::V110).unwrap();
     file.new_dataset::<i32>()
-        .shape([4usize, 4])
+        .shape([4u64, 4])
         .chunk(&[2, 2])
         .create("forced")
         .unwrap()
@@ -388,7 +388,7 @@ fn a_named_bound_below_the_superblocks_row_is_honoured() {
     let file = H5File::open_rw(&path).unwrap();
     file.set_libver_bound(LibverBound::Earliest).unwrap();
     file.new_dataset::<i32>()
-        .shape([4usize, 4])
+        .shape([4u64, 4])
         .chunk(&[2, 2])
         .create("appended")
         .unwrap()

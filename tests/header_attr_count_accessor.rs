@@ -196,3 +196,36 @@ fn named_datatype_header_attr_count_matches_the_listing() {
     assert_eq!(t.attr_names().unwrap().len(), 3);
     std::fs::remove_file(&path).ok();
 }
+
+#[test]
+fn named_datatype_header_attr_count_matches_the_listing_when_dense() {
+    let Some(py) = python() else { return };
+    let path = unique_tmp("named_datatype_dense");
+    h5py_write(
+        py,
+        &path,
+        "with h5py.File(PATH, 'w', libver='latest') as f:\n\
+         \x20   f['t'] = np.dtype('<i4')\n\
+         \x20   for i in range(20):\n\
+         \x20       f['t'].attrs['a%02d' % i] = np.int32(i)\n\
+         with h5py.File(PATH, 'r') as f:\n\
+         \x20   assert h5py.h5o.get_info(f['t'].id).meta_size.attr.index_size > 0\n",
+    );
+
+    let expect: Vec<String> = (0..20).map(|i| format!("a{i:02}")).collect();
+    {
+        let file = H5File::open(&path).unwrap();
+        let t = file.named_datatype("t").unwrap();
+        assert_eq!(t.header_attr_count().unwrap(), 20);
+        assert_eq!(t.attr_names().unwrap(), expect);
+        assert_eq!(t.attr("a19").unwrap().read_numeric::<i32>().unwrap(), 19);
+    }
+
+    let file = H5File::open_rw(&path).unwrap();
+    assert_eq!(
+        file.named_datatype("t").unwrap().attr_names().unwrap(),
+        expect
+    );
+    file.close().unwrap();
+    std::fs::remove_file(&path).ok();
+}

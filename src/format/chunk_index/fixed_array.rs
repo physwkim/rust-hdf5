@@ -7,7 +7,7 @@
 //!   - Header (FAHD): metadata about the fixed array
 //!   - Data Block (FADB): holds chunk addresses (or filtered chunk entries)
 
-use crate::format::bytes::{read_le_addr as read_addr, read_le_uint as read_size};
+use crate::format::bytes::{read_le_addr as read_addr, read_le_uint as read_size, to_usize};
 use crate::format::checksum::checksum_metadata;
 use crate::format::{FormatContext, FormatError, FormatResult, UNDEF_ADDR};
 
@@ -51,6 +51,12 @@ pub struct FixedArrayHeader {
 }
 
 impl FixedArrayHeader {
+    /// On-disk length of a header (`H5FA_HEADER_SIZE_FILE`), which depends
+    /// only on the file's address and length widths.
+    pub fn disk_size(ctx: &FormatContext) -> usize {
+        4 + 1 + 1 + 1 + 1 + ctx.sizeof_size as usize + ctx.sizeof_addr as usize + 4
+    }
+
     /// Create a new header for unfiltered chunk indexing.
     pub fn new_for_chunks(ctx: &FormatContext, num_elmts: u64) -> Self {
         Self {
@@ -110,15 +116,30 @@ impl FixedArrayHeader {
         }
     }
 
+    /// Refuses a header whose elements could not all be in a file of
+    /// `file_size` bytes; everything sized from `num_elmts` is bounded by it.
+    pub(crate) fn check_fits(&self, ctx: &FormatContext, file_size: u64) -> FormatResult<()> {
+        // The stored size strides the block and `sizeof_addr` the decode of
+        // an unfiltered element; a crafted header can make either the larger.
+        let elem_size = self.element_size.max(ctx.sizeof_addr) as u64;
+        if self.data_blk_addr != UNDEF_ADDR
+            && self
+                .num_elmts
+                .checked_mul(elem_size)
+                .is_none_or(|bytes| bytes > file_size)
+        {
+            return Err(FormatError::InvalidData(format!(
+                "fixed array declares {} elements of {elem_size} bytes, more than the \
+                 {file_size}-byte file holds",
+                self.num_elmts
+            )));
+        }
+        Ok(())
+    }
+
     /// Compute the encoded size (for pre-allocation).
     pub fn encoded_size(&self, ctx: &FormatContext) -> usize {
-        let ss = ctx.sizeof_size as usize;
-        let sa = ctx.sizeof_addr as usize;
-        // signature(4) + version(1) + client_id(1)
-        // + element_size(1) + max_dblk_page_nelmts_bits(1)
-        // + num_elmts(sizeof_size) + data_blk_addr(sizeof_addr)
-        // + checksum(4)
-        4 + 1 + 1 + 1 + 1 + ss + sa + 4
+        Self::disk_size(ctx)
     }
 
     pub fn encode(&self, ctx: &FormatContext) -> Vec<u8> {
@@ -146,7 +167,7 @@ impl FixedArrayHeader {
     pub fn decode(buf: &[u8], ctx: &FormatContext) -> FormatResult<Self> {
         let ss = ctx.sizeof_size as usize;
         let sa = ctx.sizeof_addr as usize;
-        let min_size = 4 + 1 + 1 + 1 + 1 + ss + sa + 4;
+        let min_size = Self::disk_size(ctx);
 
         if buf.len() < min_size {
             return Err(FormatError::BufferTooShort {
@@ -268,6 +289,33 @@ impl FixedArrayDataBlock {
             elements: Vec::new(),
             filtered_elements: vec![default_entry; num_elmts],
         }
+    }
+
+    /// An empty data block for `hdr`'s elements, or `None` where they cannot
+    /// be allocated.
+    pub(crate) fn try_empty(hdr: &FixedArrayHeader, header_addr: u64) -> Option<Self> {
+        let n = usize::try_from(hdr.num_elmts).ok()?;
+        let mut blk = Self {
+            client_id: hdr.client_id,
+            header_addr,
+            elements: Vec::new(),
+            filtered_elements: Vec::new(),
+        };
+        if hdr.client_id == FA_CLIENT_FILT_CHUNK {
+            blk.filtered_elements.try_reserve_exact(n).ok()?;
+            blk.filtered_elements.resize(
+                n,
+                FixedArrayFilteredChunkElement {
+                    address: UNDEF_ADDR,
+                    chunk_size: 0,
+                    filter_mask: 0,
+                },
+            );
+        } else {
+            blk.elements.try_reserve_exact(n).ok()?;
+            blk.elements.resize(n, UNDEF_ADDR);
+        }
+        Some(blk)
     }
 
     /// Compute the encoded size for unfiltered chunks.
@@ -501,7 +549,7 @@ impl FixedArrayPagedPrefix {
     /// `npages` comes from the header (`FixedArrayHeader::npages`).
     pub fn decode(buf: &[u8], ctx: &FormatContext, npages: u64) -> FormatResult<Self> {
         let sa = ctx.sizeof_addr as usize;
-        let bitmap_size = (npages as usize).div_ceil(8);
+        let bitmap_size = to_usize(npages)?.div_ceil(8);
         // signature(4) + version(1) + client_id(1) + header_addr(sa)
         // + bitmap(bitmap_size) + checksum(4)
         let prefix_size = 4 + 1 + 1 + sa + bitmap_size + 4;

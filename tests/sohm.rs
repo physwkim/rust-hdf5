@@ -12,7 +12,8 @@
 //! index; `sohm_list.h5` leaves that index in its list form, `sohm_btree.h5`
 //! forces the phase change to a version-2 B-tree, `sohm_paged.h5` adds a file
 //! space info message to the same superblock extension, and
-//! `sohm_named_attr.h5` shares the attribute onto the committed datatype too.
+//! `sohm_named_attr.h5` shares the attribute onto the committed datatype too,
+//! and `sohm_dense_attr.h5` holds shared attributes in dense storage.
 
 use std::path::PathBuf;
 
@@ -30,7 +31,7 @@ fn fixture(name: &str) -> PathBuf {
 fn check_shared_datasets(name: &str) {
     let file = H5File::open(fixture(name)).unwrap();
 
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     assert_eq!(
         names,
@@ -40,7 +41,7 @@ fn check_shared_datasets(name: &str) {
 
     for i in 0..4 {
         let ds = file.dataset(&format!("shared{i}")).unwrap();
-        assert_eq!(ds.shape(), vec![8], "shared{i} of {name}");
+        assert_eq!(ds.shape().unwrap(), vec![8], "shared{i} of {name}");
         match ds.datatype().unwrap() {
             DatatypeMessage::FixedPoint { size, signed, .. } => {
                 assert_eq!((size, signed), (4, true), "shared{i} of {name}");
@@ -71,7 +72,7 @@ fn check_shared_attribute(name: &str) {
 fn check_committed_datatype(name: &str) {
     let file = H5File::open(fixture(name)).unwrap();
     let ds = file.dataset("uses_named").unwrap();
-    assert_eq!(ds.shape(), vec![8], "{name}");
+    assert_eq!(ds.shape().unwrap(), vec![8], "{name}");
     match ds.datatype().unwrap() {
         DatatypeMessage::FixedPoint { size, signed, .. } => {
             assert_eq!((size, signed), (4, true), "{name}");
@@ -118,4 +119,28 @@ fn shared_attribute_fields_resolve_through_a_btree_index() {
 fn committed_datatype_resolves_through_its_object_header() {
     check_committed_datatype("sohm_list.h5");
     check_committed_datatype("sohm_btree.h5");
+}
+
+/// A dense attribute's name record carries `H5O_MSG_FLAG_SHARED` when the
+/// attribute itself is shared, and its heap ID then names the shared-message
+/// heap rather than the object's own dense heap (`H5A__dense_insert`).
+#[test]
+fn a_shared_dense_attribute_resolves_through_the_shared_message_heap() {
+    let file = H5File::open(fixture("sohm_dense_attr.h5")).unwrap();
+    for name in ["x", "y"] {
+        let ds = file.dataset(name).unwrap();
+        assert_eq!(ds.read_raw::<i32>().unwrap(), [0, 1, 2, 3], "{name}");
+        let mut attrs = ds.attr_names().unwrap();
+        attrs.sort();
+        let want: Vec<String> = (0..10).map(|i| format!("a{i}")).collect();
+        assert_eq!(attrs, want, "{name}");
+        for i in 0..10 {
+            let v: Vec<i32> = ds
+                .attr(&format!("a{i}"))
+                .unwrap()
+                .read_numeric_as()
+                .unwrap();
+            assert_eq!(v, [i, 1, 2], "a{i} of {name}");
+        }
+    }
 }

@@ -678,7 +678,7 @@ fn a_classic_file_takes_every_layout() {
     // read-back below resolves without a second file to keep beside it.
     file.new_dataset::<i32>()
         .shape([3])
-        .virtual_mapping(Selection::All, ".", "/flat", Selection::All)
+        .virtual_mapping(Selection::All, ".", "/flat", [3u64], Selection::All)
         .create("mapped")
         .unwrap();
 
@@ -796,7 +796,13 @@ fn raising_the_libver_bound_on_a_classic_file_is_refused() {
 
     let file = H5File::open_rw(&path).unwrap();
     let err = file.set_libver_latest(true).unwrap_err().to_string();
-    assert!(err.contains("H5F_LIBVER_EARLIEST"), "{err}");
+    assert!(
+        err.contains(
+            "it is in the classic (version-0/1 superblock) format, \
+             which libhdf5 writes only at H5F_LIBVER_EARLIEST"
+        ),
+        "{err}"
+    );
     // The bound it already has is not a change, so it is not refused.
     file.set_libver_bound(LibverBound::Earliest).unwrap();
     file.close().unwrap();
@@ -863,7 +869,7 @@ fn a_classic_edge_chunk_written_by_coordinates_keeps_the_extent() {
     // chunk column 1 spans 4..8 of one that stops at 7.
     let chunk: Vec<u8> = (0i32..16).flat_map(|v| v.to_le_bytes()).collect();
     ds.write_chunk_at(&[2, 1], &chunk).unwrap();
-    assert_eq!(ds.shape(), vec![10, 7]);
+    assert_eq!(ds.shape().unwrap(), vec![10, 7]);
     file.close().unwrap();
 
     assert_eq!(superblock_version(&path), 0);

@@ -247,7 +247,7 @@ fn edge_chunks_that_hang_past_the_extent() {
     {
         let file = H5File::open(&path).unwrap();
         let ds = file.dataset("d").unwrap();
-        assert_eq!(ds.shape(), vec![5, 5]);
+        assert_eq!(ds.shape().unwrap(), vec![5, 5]);
         let mut want: Vec<i32> = (0..25).collect();
         want[24] = 999;
         want[20..24].copy_from_slice(&[900, 901, 902, 903]);

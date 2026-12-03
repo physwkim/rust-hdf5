@@ -9,20 +9,49 @@
 //! another is fixed. [`for_each_contiguous_run`] is the special case where the
 //! second array *is* the selection.
 
+use crate::format::messages::dataspace::MAX_RANK;
 use crate::io::IoResult;
 
 /// Compute row-major byte strides for an N-dimensional array.
 pub(crate) fn compute_strides(dims: &[u64], element_size: u64) -> Vec<u64> {
-    let ndims = dims.len();
-    if ndims == 0 {
-        return vec![];
-    }
-    let mut strides = vec![0u64; ndims];
-    strides[ndims - 1] = element_size;
-    for d in (0..ndims - 1).rev() {
-        strides[d] = strides[d + 1] * dims[d + 1];
-    }
+    let mut strides = vec![0u64; dims.len()];
+    fill_strides(&mut strides, dims, element_size);
     strides
+}
+
+/// [`compute_strides`] into `strides`, which is as long as `dims`.
+pub(crate) fn fill_strides(strides: &mut [u64], dims: &[u64], element_size: u64) {
+    let mut stride = element_size;
+    for (s, &n) in strides.iter_mut().zip(dims).rev() {
+        *s = stride;
+        stride *= n;
+    }
+}
+
+/// Zeroed words for the rank-long arrays of one walk, on the stack for up to
+/// three of them at any dataspace's rank.
+struct Scratch {
+    stack: [u64; 3 * MAX_RANK],
+    heap: Vec<u64>,
+}
+
+impl Scratch {
+    fn new() -> Self {
+        Self {
+            stack: [0; 3 * MAX_RANK],
+            heap: Vec::new(),
+        }
+    }
+
+    fn words(&mut self, n: usize) -> &mut [u64] {
+        match self.stack.get_mut(..n) {
+            Some(words) => words,
+            None => {
+                self.heap.resize(n, 0);
+                &mut self.heap
+            }
+        }
+    }
 }
 
 /// Visit the maximal contiguous byte-runs of a strideless hyperslab.
@@ -53,15 +82,15 @@ pub(crate) fn for_each_contiguous_run(
 ) -> IoResult<()> {
     // The selection buffer is exactly `counts`-shaped and read from its
     // origin, which is what makes this the degenerate case of the dual walk.
-    let src_starts = vec![0u64; counts.len()];
+    let mut scratch = Scratch::new();
     for_each_dual_run(
         dims,
         starts,
         counts,
-        &src_starts,
+        scratch.words(counts.len()),
         counts,
         element_size,
-        |dst_off, src_off, len| f(dst_off, src_off as usize, len),
+        |dst_off, src_off, len| f(dst_off, crate::format::bytes::to_usize(src_off)?, len),
     )
 }
 
@@ -94,11 +123,18 @@ pub(crate) fn for_each_dual_run(
     debug_assert_eq!(dst_starts.len(), ndims);
     debug_assert_eq!(src_dims.len(), ndims);
     debug_assert_eq!(src_starts.len(), ndims);
-    if ndims == 0 || counts.contains(&0) {
+    if counts.contains(&0) {
         return Ok(());
     }
-    let dst_strides = compute_strides(dst_dims, element_size);
-    let src_strides = compute_strides(src_dims, element_size);
+    if ndims == 0 {
+        // A rank-0 box is a scalar's one element.
+        return f(0, 0, crate::format::bytes::to_usize(element_size)?);
+    }
+    let mut scratch = Scratch::new();
+    let (dst_strides, rest) = scratch.words(3 * ndims).split_at_mut(ndims);
+    let (src_strides, coords) = rest.split_at_mut(ndims);
+    fill_strides(dst_strides, dst_dims, element_size);
+    fill_strides(src_strides, src_dims, element_size);
     // Largest fully-selected trailing block: walk inward while the dimension
     // just inside the run boundary is fully selected on both sides. `m` ends as
     // the outermost dimension folded into a single run; dims `(m, ndims)` are
@@ -109,14 +145,13 @@ pub(crate) fn for_each_dual_run(
         m -= 1;
     }
     let run_elems: u64 = counts[m..].iter().product();
-    let run_bytes = (run_elems * element_size) as usize;
+    let run_bytes = crate::format::bytes::to_usize(run_elems * element_size)?;
     // Offset of the run's first element within dims `[m, ndims)` is constant
     // across outer iterations (dim `m` starts at its start coordinate, deeper
     // dims at 0 since a fully-selected dimension must start at 0).
     let dst_base: u64 = (m..ndims).map(|d| dst_starts[d] * dst_strides[d]).sum();
     let src_base: u64 = (m..ndims).map(|d| src_starts[d] * src_strides[d]).sum();
     let n_outer: u64 = counts[..m].iter().product(); // empty product == 1
-    let mut coords = vec![0u64; m];
     for _ in 0..n_outer {
         let mut dst_off = dst_base;
         let mut src_off = src_base;
@@ -136,9 +171,237 @@ pub(crate) fn for_each_dual_run(
     Ok(())
 }
 
+/// Visit the boxes that tile the stretch of elements `[first, first + len)`
+/// of a row-major array of shape `dims`, in order: at most two per
+/// dimension, each one a stretch of the array itself. `f(start, count)`.
+pub(crate) fn for_each_stretch_box(
+    dims: &[u64],
+    first: u64,
+    len: u64,
+    mut f: impl FnMut(&[u64], &[u64]) -> IoResult<()>,
+) -> IoResult<()> {
+    let rank = dims.len();
+    if len == 0 || dims.contains(&0) {
+        return Ok(());
+    }
+    if rank == 0 {
+        return f(&[], &[]);
+    }
+    let mut scratch = Scratch::new();
+    let (strides, rest) = scratch.words(3 * rank).split_at_mut(rank);
+    let (start, count) = rest.split_at_mut(rank);
+    fill_strides(strides, dims, 1);
+    let strides = &*strides;
+    let total = strides[0] * dims[0];
+    let end = first + len;
+    let mut emit = |k: usize, lo: u64, hi: u64| {
+        let mut rem = lo;
+        for d in 0..rank {
+            start[d] = rem / strides[d];
+            rem %= strides[d];
+            count[d] = match d.cmp(&k) {
+                std::cmp::Ordering::Less => 1,
+                std::cmp::Ordering::Equal => (hi - lo) / strides[k],
+                std::cmp::Ordering::Greater => dims[d],
+            };
+        }
+        f(start, count)
+    };
+    let mut lo = first;
+    for k in (0..rank).rev() {
+        let next = if k == 0 {
+            total
+        } else {
+            lo.next_multiple_of(strides[k - 1])
+        };
+        let stop = next.min(end - end % strides[k]);
+        if stop > lo {
+            emit(k, lo, stop)?;
+            lo = stop;
+        }
+        if lo < next {
+            break;
+        }
+    }
+    for (k, &stride) in strides.iter().enumerate() {
+        let stop = end - end % stride;
+        if stop > lo {
+            emit(k, lo, stop)?;
+            lo = stop;
+        }
+    }
+    Ok(())
+}
+
+/// The inclusive bounding box `lo..=hi` of the non-empty stretch of
+/// elements `[first, first + len)` of a row-major array of shape `dims`,
+/// written to `lo` and `hi`, each as long as `dims`.
+pub(crate) fn stretch_bounds(dims: &[u64], first: u64, len: u64, lo: &mut [u64], hi: &mut [u64]) {
+    let unravel = |mut at: u64, coords: &mut [u64]| {
+        for d in (1..dims.len()).rev() {
+            coords[d] = at % dims[d];
+            at /= dims[d];
+        }
+        if let Some(c) = coords.first_mut() {
+            *c = at;
+        }
+    };
+    unravel(first, lo);
+    unravel(first + len - 1, hi);
+    if let Some(j) = (0..dims.len()).find(|&d| lo[d] != hi[d]) {
+        for d in j + 1..dims.len() {
+            lo[d] = 0;
+            hi[d] = dims[d] - 1;
+        }
+    }
+}
+
+/// One chunk a hyperslab touches, and the part of the selection inside it.
+pub(crate) struct ChunkPart {
+    /// The chunk's coordinates in the chunk grid.
+    pub(crate) coords: Vec<u64>,
+    /// The part's origin inside the chunk.
+    pub(crate) in_chunk: Vec<u64>,
+    /// The part's origin inside the `counts`-shaped selection buffer.
+    pub(crate) in_data: Vec<u64>,
+    /// The part's size.
+    pub(crate) extent: Vec<u64>,
+}
+
+/// Call `f` once per chunk of the grid `chunk_dims` spans that the selection
+/// `starts`/`counts` touches, in row-major grid order. Nothing is called for
+/// an empty selection; `chunk_dims` has the selection's rank and no zero.
+pub(crate) fn for_each_touched_chunk(
+    chunk_dims: &[u64],
+    starts: &[u64],
+    counts: &[u64],
+    mut f: impl FnMut(&ChunkPart) -> IoResult<()>,
+) -> IoResult<()> {
+    let ndims = counts.len();
+    if counts.contains(&0) {
+        return Ok(());
+    }
+    // Grid range the selection touches, inclusive on both ends.
+    let first: Vec<u64> = (0..ndims).map(|d| starts[d] / chunk_dims[d]).collect();
+    let last: Vec<u64> = (0..ndims)
+        .map(|d| (starts[d] + counts[d] - 1) / chunk_dims[d])
+        .collect();
+    let mut part = ChunkPart {
+        coords: first.clone(),
+        in_chunk: vec![0; ndims],
+        in_data: vec![0; ndims],
+        extent: vec![0; ndims],
+    };
+    loop {
+        for d in 0..ndims {
+            let chunk_origin = part.coords[d] * chunk_dims[d];
+            let lo = starts[d].max(chunk_origin);
+            let hi = (starts[d] + counts[d]).min(chunk_origin + chunk_dims[d]);
+            part.in_chunk[d] = lo - chunk_origin;
+            part.in_data[d] = lo - starts[d];
+            part.extent[d] = hi - lo;
+        }
+        f(&part)?;
+        let mut d = ndims;
+        loop {
+            if d == 0 {
+                return Ok(());
+            }
+            d -= 1;
+            if part.coords[d] < last[d] {
+                part.coords[d] += 1;
+                break;
+            }
+            part.coords[d] = first[d];
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn stretch_boxes(dims: &[u64], first: u64, len: u64) -> Vec<(Vec<u64>, Vec<u64>)> {
+        let mut boxes = Vec::new();
+        for_each_stretch_box(dims, first, len, |s, c| {
+            boxes.push((s.to_vec(), c.to_vec()));
+            Ok(())
+        })
+        .unwrap();
+        boxes
+    }
+
+    #[test]
+    fn stretch_boxes_tile_every_stretch_in_order() {
+        for dims in [vec![7u64], vec![3, 4], vec![2, 3, 4], vec![3, 1, 2, 3]] {
+            let total: u64 = dims.iter().product();
+            let strides = compute_strides(&dims, 1);
+            for first in 0..total {
+                for len in 1..=total - first {
+                    let mut next = first;
+                    for (start, count) in stretch_boxes(&dims, first, len) {
+                        let mut at = vec![0u64; dims.len()];
+                        let mut lo = u64::MAX;
+                        let mut hi = 0;
+                        loop {
+                            let e: u64 = (0..dims.len())
+                                .map(|d| (start[d] + at[d]) * strides[d])
+                                .sum();
+                            assert_eq!(e, next, "{dims:?} [{first}, +{len})");
+                            next += 1;
+                            lo = lo.min(e);
+                            hi = hi.max(e);
+                            let Some(d) = (0..dims.len()).rev().find(|&d| at[d] + 1 < count[d])
+                            else {
+                                break;
+                            };
+                            at[d] += 1;
+                            at[d + 1..].fill(0);
+                        }
+                        assert!(lo <= hi);
+                    }
+                    assert_eq!(next, first + len, "{dims:?} [{first}, +{len})");
+                    let (mut lo, mut hi) = (vec![0; dims.len()], vec![0; dims.len()]);
+                    stretch_bounds(&dims, first, len, &mut lo, &mut hi);
+                    let coords = |e: u64| -> Vec<u64> {
+                        strides
+                            .iter()
+                            .zip(&dims)
+                            .map(|(&s, &n)| e / s % n)
+                            .collect()
+                    };
+                    let (mut want_lo, mut want_hi) = (coords(first), coords(first));
+                    for e in first..first + len {
+                        for (d, c) in coords(e).into_iter().enumerate() {
+                            want_lo[d] = want_lo[d].min(c);
+                            want_hi[d] = want_hi[d].max(c);
+                        }
+                    }
+                    assert_eq!((lo, hi), (want_lo, want_hi), "{dims:?} [{first}, +{len})");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_stretch_box_count_is_at_most_two_per_dimension() {
+        assert_eq!(
+            stretch_boxes(&[3, 4], 5, 6),
+            [(vec![1, 1], vec![1, 3]), (vec![2, 0], vec![1, 3])]
+        );
+        assert_eq!(
+            stretch_boxes(&[2, 3, 4], 0, 24),
+            [(vec![0, 0, 0], vec![2, 3, 4])]
+        );
+        assert_eq!(
+            stretch_boxes(&[4, 2, 2], 3, 10),
+            [
+                (vec![0, 1, 1], vec![1, 1, 1]),
+                (vec![1, 0, 0], vec![2, 2, 2]),
+                (vec![3, 0, 0], vec![1, 1, 1]),
+            ]
+        );
+    }
 
     /// Collect `(dst_off, src_off, len)` for every run of a dual walk.
     fn dual(
@@ -209,6 +472,11 @@ mod tests {
     fn empty_selection_visits_no_runs() {
         assert!(dual(&[4, 6], &[0, 0], &[4, 6], &[0, 0], &[0, 6], 4).is_empty());
         assert!(dual(&[4, 6], &[0, 0], &[4, 6], &[0, 0], &[2, 0], 4).is_empty());
+    }
+
+    #[test]
+    fn a_rank_0_box_is_one_element() {
+        assert_eq!(dual(&[], &[], &[], &[], &[], 4), vec![(0, 0, 4)]);
     }
 
     #[test]

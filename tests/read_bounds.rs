@@ -36,7 +36,7 @@ fn write_grid(path: &PathBuf) {
     let file = H5File::create(path).unwrap();
     let ds = file
         .new_dataset::<u8>()
-        .shape([4usize, 6])
+        .shape([4u64, 6])
         .create("g")
         .unwrap();
     ds.write_raw_bytes(&(0..24u8).collect::<Vec<_>>()).unwrap();
@@ -67,15 +67,15 @@ fn a_wrapping_start_is_refused_on_every_read_path() {
     assert_eq!(ds.read_slice::<u8>(&[3, 5], &[1, 1]).unwrap(), vec![23]);
     assert_eq!(ds.read_points::<u8>(&[vec![3, 5]]).unwrap(), vec![23]);
 
-    assert!(is_refused(ds.read_slice::<u8>(&[usize::MAX, 0], &[1, 1])));
-    assert!(is_refused(ds.read_slice::<u8>(&[0, usize::MAX], &[1, 1])));
-    assert!(is_refused(ds.read_slice::<u8>(&[1, 0], &[usize::MAX, 1])));
+    assert!(is_refused(ds.read_slice::<u8>(&[u64::MAX, 0], &[1, 1])));
+    assert!(is_refused(ds.read_slice::<u8>(&[0, u64::MAX], &[1, 1])));
+    assert!(is_refused(ds.read_slice::<u8>(&[1, 0], &[u64::MAX, 1])));
     assert!(is_refused(ds.read_slice::<u8>(&[3, 5], &[2, 1])));
 
     let mut one = [0u8; 1];
     assert!(is_refused(ds.read_slice_into::<u8>(
         &mut one,
-        &[usize::MAX, 0],
+        &[u64::MAX, 0],
         &[1, 1]
     )));
     assert!(is_refused(ds.read_slice_into::<u8>(
@@ -84,7 +84,7 @@ fn a_wrapping_start_is_refused_on_every_read_path() {
         &[1, 1]
     )));
 
-    assert!(is_refused(ds.read_points::<u8>(&[vec![usize::MAX, 0]])));
+    assert!(is_refused(ds.read_points::<u8>(&[vec![u64::MAX, 0]])));
     assert!(is_refused(ds.read_points::<u8>(&[vec![0, 6]])));
     drop(ds);
     file.close().unwrap();
@@ -101,7 +101,7 @@ fn an_oversized_count_is_refused_before_allocation() {
 
     let file = H5File::open(&path).unwrap();
     let ds = file.dataset("g").unwrap();
-    assert!(is_refused(ds.read_slice::<u8>(&[0, 0], &[usize::MAX, 6])));
+    assert!(is_refused(ds.read_slice::<u8>(&[0, 0], &[u64::MAX, 6])));
     assert!(is_refused(
         ds.read_slice::<u8>(&[0, 0], &[1 << 40, 1 << 20])
     ));
@@ -119,12 +119,12 @@ fn a_wrapping_start_is_refused_on_write() {
     let file = H5File::create(&path).unwrap();
     let ds = file
         .new_dataset::<u8>()
-        .shape([4usize, 6])
+        .shape([4u64, 6])
         .create("g")
         .unwrap();
     ds.write_raw_bytes(&(0..24u8).collect::<Vec<_>>()).unwrap();
     assert!(is_refused(ds.write_slice::<u8>(
-        &[usize::MAX, 0],
+        &[u64::MAX, 0],
         &[1, 1],
         &[99]
     )));
@@ -135,7 +135,7 @@ fn a_wrapping_start_is_refused_on_write() {
     )));
     assert!(is_refused(ds.write_slice::<u8>(
         &[0, 0],
-        &[usize::MAX, usize::MAX],
+        &[u64::MAX, u64::MAX],
         &[99]
     )));
     ds.write_slice::<u8>(&[3, 5], &[1, 1], &[99]).unwrap();
@@ -174,9 +174,10 @@ fn patch_unique(path: &PathBuf, needle: &[u8], mutate: impl FnOnce(&mut [u8])) {
     std::fs::write(path, &bytes).unwrap();
 }
 
-/// A contiguous layout whose address is a few bytes short of `u64::MAX`:
-/// a run offset past that gap wraps, and the read refuses rather than
-/// serving the bytes at the wrapped offset.
+/// A contiguous layout whose address is a few bytes short of `u64::MAX`
+/// wraps the address space, and the dataset is refused as it opens, as
+/// `H5D__contig_check` refuses it, rather than serving the bytes at the
+/// wrapped offset.
 #[test]
 fn a_contiguous_address_that_wraps_is_refused() {
     let path = unique_tmp("wrap_addr");
@@ -198,15 +199,11 @@ fn a_contiguous_address_that_wraps_is_refused() {
     });
 
     let file = H5File::open(&path).unwrap();
-    let ds = file.dataset("g").unwrap();
-    let err = ds
-        .read_slice::<u8>(&[3, 5], &[1, 1])
-        .expect_err("a wrapping run offset must not read");
-    let msg = format!("{err}");
-    assert!(msg.contains("overflows"), "unexpected error: {msg}");
-    // A run that does not wrap fails on the read itself, never silently.
-    assert!(ds.read_slice::<u8>(&[0, 0], &[1, 1]).is_err());
-    drop(ds);
+    let msg = file.dataset("g").err().unwrap().to_string();
+    assert!(
+        msg.contains("invalid dataset size, likely file corruption"),
+        "unexpected error: {msg}"
+    );
     file.close().unwrap();
 
     cleanup(&path);
@@ -243,8 +240,8 @@ fn refresh_ohdr_checksum(bytes: &mut [u8], at: usize) {
 }
 
 /// A variable-length dataset whose extent claims far more elements than its
-/// reference image holds: the read is bounded by the image, not sized by
-/// the claim.
+/// storage holds is refused as it opens, as `H5D__contig_check` refuses it,
+/// before the claim sizes anything.
 #[test]
 fn a_vlen_extent_past_its_image_does_not_size_the_read() {
     let path = unique_tmp("vlen_extent");
@@ -275,10 +272,11 @@ fn a_vlen_extent_past_its_image_does_not_size_the_read() {
     std::fs::write(&path, &bytes).unwrap();
 
     let file = H5File::open(&path).unwrap();
-    let ds = file.dataset("notes").unwrap();
-    assert_eq!(ds.shape(), vec![1usize << 40]);
-    assert_eq!(ds.read_vlen_strings().unwrap(), strings);
-    drop(ds);
+    let msg = file.dataset("notes").err().unwrap().to_string();
+    assert!(
+        msg.contains("invalid dataset size, likely file corruption"),
+        "unexpected error: {msg}"
+    );
     file.close().unwrap();
 
     cleanup(&path);
@@ -293,7 +291,7 @@ fn a_fixed_array_element_count_past_the_file_is_refused() {
         let file = H5File::create(&path).unwrap();
         let ds = file
             .new_dataset::<i32>()
-            .shape([8usize, 4])
+            .shape([8u64, 4])
             .chunk(&[1, 4])
             .max_shape(&[Some(8), Some(4)])
             .create("grid")
@@ -349,7 +347,7 @@ fn an_external_slot_offset_that_wraps_is_refused() {
     {
         let file = H5File::create(&path).unwrap();
         file.new_dataset::<u8>()
-            .shape([24usize])
+            .shape([24u64])
             .external(&[("raw.bin", 12345, 24)])
             .efile_prefix(dir.display().to_string())
             .create("e")
@@ -380,7 +378,10 @@ fn an_external_slot_offset_that_wraps_is_refused() {
         .read_slice::<u8>(&[8], &[8])
         .expect_err("a wrapping slot offset must not read");
     let msg = format!("{err}");
-    assert!(msg.contains("overflows"), "unexpected error: {msg}");
+    assert!(
+        msg.contains("external file address overflowed"),
+        "unexpected error: {msg}"
+    );
     drop(ds);
     file.close().unwrap();
 
@@ -392,10 +393,195 @@ fn an_external_slot_offset_that_wraps_is_refused() {
         .write_slice(&[8], &[8], &[0u8; 8])
         .expect_err("a wrapping slot offset must not write");
     let msg = format!("{err}");
-    assert!(msg.contains("overflows"), "unexpected error: {msg}");
+    assert!(
+        msg.contains("external file address overflowed"),
+        "unexpected error: {msg}"
+    );
     drop(ds);
     file.close().unwrap();
     assert_eq!(std::fs::read(dir.join("raw.bin")).unwrap(), raw);
+
+    cleanup(&path);
+}
+
+/// An external file list slot whose name is the heap's empty string at
+/// offset 0 names no file, and `H5O__efl_decode` refuses it as the dataset
+/// opens ("invalid external file name", H5Oefl.c:157-158) instead of letting
+/// a read look for a file called "".
+#[test]
+fn an_external_slot_with_an_empty_name_is_refused() {
+    let path = unique_tmp("empty_efl_name");
+    let dir = path.parent().unwrap().to_path_buf();
+    std::fs::write(dir.join("raw.bin"), (0..24u8).collect::<Vec<_>>()).unwrap();
+    {
+        let file = H5File::create(&path).unwrap();
+        file.new_dataset::<u8>()
+            .shape([24u64])
+            .external(&[("raw.bin", 0, 24)])
+            .create("e")
+            .unwrap();
+        file.close().unwrap();
+    }
+    let mut needle = 8u64.to_le_bytes().to_vec();
+    needle.extend_from_slice(&0u64.to_le_bytes());
+    needle.extend_from_slice(&24u64.to_le_bytes());
+    patch_unique(&path, &needle, |m| m[..8].fill(0));
+
+    let file = H5File::open(&path).unwrap();
+    let err = file.dataset("e").err().unwrap().to_string();
+    assert!(err.contains("invalid external file name"), "{err}");
+    file.close().unwrap();
+
+    let file = H5File::open_rw(&path).unwrap();
+    let err = file.dataset_writer("e").err().unwrap().to_string();
+    assert!(
+        err.contains("kept exactly as it found it") && err.contains("invalid external file name"),
+        "{err}"
+    );
+    file.close().unwrap();
+
+    cleanup(&path);
+}
+
+/// A 1-D i32 dataset `d` holding `0..len` in chunks of 4, indexed by a
+/// version-1 B-tree (the only chunk index at the earliest bound).
+fn write_btree_v1(path: &PathBuf, len: usize) {
+    let file = H5File::options()
+        .libver(rust_hdf5::LibverBound::Earliest)
+        .create(path)
+        .unwrap();
+    file.new_dataset::<i32>()
+        .shape([len as u64])
+        .chunk(&[4])
+        .create("d")
+        .unwrap()
+        .write_raw(&(0..len as i32).collect::<Vec<_>>())
+        .unwrap();
+    file.close().unwrap();
+}
+
+/// Point the first child of the chunk B-tree node at `level` past the end of
+/// the file. A rank-1 node's header is 24 bytes and each key 24 more, so
+/// that child's address sits 48 bytes into the node; the node carries no
+/// checksum.
+fn move_btree_child_past_the_file(path: &PathBuf, level: u8) {
+    let mut bytes = std::fs::read(path).unwrap();
+    let past = bytes.len() as u64 + 4096;
+    let node = (0..bytes.len() - 6)
+        .find(|&i| &bytes[i..i + 4] == b"TREE" && bytes[i + 4] == 1 && bytes[i + 5] == level)
+        .expect("a chunk B-tree node at that level");
+    bytes[node + 48..node + 56].copy_from_slice(&past.to_le_bytes());
+    std::fs::write(path, &bytes).unwrap();
+}
+
+/// A chunk the version-1 B-tree places past the end of allocation is read
+/// as `H5FD_read` reads it, which refuses it, not as a chunk never written.
+#[test]
+fn a_btree_v1_chunk_past_the_end_of_allocation_is_refused() {
+    let path = unique_tmp("btv1_chunk_past");
+    write_btree_v1(&path, 16);
+    move_btree_child_past_the_file(&path, 0);
+
+    let file = H5File::open(&path).unwrap();
+    let err = file.dataset("d").unwrap().read_raw::<i32>().unwrap_err();
+    assert!(err.to_string().contains("addr overflow"), "{err}");
+    file.close().unwrap();
+
+    cleanup(&path);
+}
+
+/// A chunk B-tree node past the end of allocation fails the read that walks
+/// to it, and a read-write open keeps the dataset it cannot rebuild rather
+/// than registering an index that has lost a subtree.
+#[test]
+fn a_btree_v1_node_past_the_end_of_allocation_is_refused() {
+    let path = unique_tmp("btv1_node_past");
+    write_btree_v1(&path, 400);
+    move_btree_child_past_the_file(&path, 1);
+
+    let file = H5File::open(&path).unwrap();
+    let err = file.dataset("d").unwrap().read_raw::<i32>().unwrap_err();
+    assert!(err.to_string().contains("addr overflow"), "{err}");
+    file.close().unwrap();
+
+    let file = H5File::open_rw(&path).unwrap();
+    let err = file.dataset_writer("d").err().unwrap().to_string();
+    assert!(err.contains("kept exactly as it found it"), "{err}");
+    file.close().unwrap();
+
+    cleanup(&path);
+}
+
+/// Set the address of the first chunk an extensible array's index block
+/// holds, and refresh the block's checksum. The block opens with its
+/// signature, version, client id and header address (14 bytes), and the
+/// first element's address follows.
+fn set_first_ea_chunk_addr(path: &PathBuf, addr: impl FnOnce(u64) -> u64) {
+    let mut bytes = std::fs::read(path).unwrap();
+    let iblk = bytes
+        .windows(4)
+        .position(|w| w == b"EAIB")
+        .expect("an extensible array index block");
+    let sum_at = (iblk + 14..iblk + 4096)
+        .find(|&k| {
+            rust_hdf5::format::checksum::checksum_metadata(&bytes[iblk..k]).to_le_bytes()
+                == bytes[k..k + 4]
+        })
+        .expect("the index block's checksum");
+    let at = addr(bytes.len() as u64);
+    bytes[iblk + 14..iblk + 22].copy_from_slice(&at.to_le_bytes());
+    let sum = rust_hdf5::format::checksum::checksum_metadata(&bytes[iblk..sum_at]);
+    bytes[sum_at..sum_at + 4].copy_from_slice(&sum.to_le_bytes());
+    std::fs::write(path, &bytes).unwrap();
+}
+
+fn write_extensible(path: &PathBuf, deflate: bool) {
+    let file = H5File::create(path).unwrap();
+    let mut builder = file
+        .new_dataset::<i32>()
+        .shape([16u64])
+        .chunk(&[4])
+        .max_shape(&[None]);
+    if deflate {
+        builder = builder.deflate(6);
+    }
+    builder
+        .create("d")
+        .unwrap()
+        .write_raw(&(0..16).collect::<Vec<i32>>())
+        .unwrap();
+    file.close().unwrap();
+}
+
+/// An unfiltered chunk that starts inside the file but runs past its end of
+/// allocation is refused whole, not read as far as it goes and filled.
+#[test]
+fn an_extensible_array_chunk_across_the_end_of_allocation_is_refused() {
+    let path = unique_tmp("ea_chunk_across");
+    write_extensible(&path, false);
+    set_first_ea_chunk_addr(&path, |len| len - 4);
+
+    let file = H5File::open(&path).unwrap();
+    let err = file.dataset("d").unwrap().read_raw::<i32>().unwrap_err();
+    assert!(err.to_string().contains("addr overflow"), "{err}");
+    file.close().unwrap();
+
+    cleanup(&path);
+}
+
+/// A filtered chunk the extensible array places past the end of allocation
+/// is refused, not read as a chunk never written.
+#[cfg(feature = "deflate")]
+#[test]
+fn a_filtered_extensible_array_chunk_past_the_end_of_allocation_is_refused() {
+    let path = unique_tmp("ea_filtered_past");
+    write_extensible(&path, true);
+    set_first_ea_chunk_addr(&path, |len| len + 4096);
+
+    let file = H5File::open(&path).unwrap();
+    let err = file.dataset("d").unwrap().read_raw::<i32>().unwrap_err();
+    assert!(err.to_string().contains("addr overflow"), "{err}");
+    file.close().unwrap();
 
     cleanup(&path);
 }

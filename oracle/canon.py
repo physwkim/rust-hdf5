@@ -311,9 +311,10 @@ def render_ref(ref):
     A raw address would not be comparable between two writers, so the
     canonical form is the target path — plus the selection bounds for a
     region reference, which is what distinguishes two region references into
-    the same dataset.
+    the same dataset. A null reference of either kind is false in h5py and
+    `NULL` in h5dump.
     """
-    if ref is None:
+    if not ref:
         return "objref:null"
     try:
         if isinstance(ref, h5py.RegionReference):
@@ -356,15 +357,19 @@ def raw_image(read_into, tid, sid):
     return arr.tobytes()
 
 
-def flatten_heap(data):
+def flatten_heap(data, sid):
+    # A scalar vlen sequence comes back from h5py as the sequence itself, so
+    # the dataspace, not the array's shape, says how many elements there are.
+    if sid.get_simple_extent_type() == h5s.SCALAR:
+        return [data[()] if isinstance(data, np.ndarray) and data.ndim == 0 else data]
     if isinstance(data, np.ndarray):
-        return [data[()]] if data.ndim == 0 else list(data.ravel())
+        return list(data.ravel())
     return [data]
 
 
-def heap_payload(data, tid):
+def heap_payload(data, tid, sid):
     return encode_payload(
-        text_vals=[render_elem(v, tid) for v in flatten_heap(data)]
+        text_vals=[render_elem(v, tid) for v in flatten_heap(data, sid)]
     )
 
 
@@ -374,7 +379,7 @@ def dataset_payload(dset):
     if sid.get_simple_extent_type() == h5s.NULL:
         return "empty"
     if has_heap_type(tid):
-        return heap_payload(dset[()], tid)
+        return heap_payload(dset[()], tid, sid)
     return encode_payload(
         raw=raw_image(
             lambda arr: dsid.read(h5s.ALL, h5s.ALL, arr, mtype=tid), tid, sid
@@ -412,7 +417,7 @@ def attr_payload(obj, name, aid, tid, sid):
     if sid.get_simple_extent_type() == h5s.NULL:
         return "empty"
     if has_heap_type(tid):
-        return heap_payload(obj.attrs[name], tid)
+        return heap_payload(obj.attrs[name], tid, sid)
     return encode_payload(
         raw=raw_image(lambda arr: aid.read(arr, mtype=tid), tid, sid)
     )
@@ -591,6 +596,7 @@ _H5DEBUG_MSG_NAME_RE = re.compile(
 )
 _H5DEBUG_MSG_FLAGS_RE = re.compile(r"Message flags:\s+<([^>]*)>")
 _H5DEBUG_SHARED_TYPE_RE = re.compile(r"Shared Message type:\s+(.+?)\s*$", re.M)
+_H5DEBUG_SHARED_ADDR_RE = re.compile(r"Object address:\s+(\d+)")
 _H5DEBUG_TIMESTAMPS_RE = re.compile(r"^Timestamps:\s+(\w+)", re.M)
 # `H5O__dtype_debug` prints "Type class:", "Size:" and "Version:" for every
 # node of a datatype, in that order and at a deeper indent per level
@@ -704,9 +710,10 @@ def hdrtimes_str(obj_id, filename):
     whichever place the version keeps them. A version-2 header stores four
     of them in its prefix under `H5O_HDR_STORE_TIMES`, which `h5debug`
     prints as `Timestamps` (H5Odbg.c:304); a version-1 header has an
-    `mtime_new` message or nothing at all, because `H5O_touch_oh` only
-    creates that message when a caller forces it and `H5D__update_oh_info`
-    is the one caller that does (H5Oint.c:1273-1310, H5Dint.c:1022-1026).
+    `mtime_new` message, a pre-1.6 `mtime` one, or nothing at all, because
+    `H5O_touch_oh` only creates a message when a caller forces it and
+    `H5D__update_oh_info` is the one caller that does (H5Oint.c:1273-1310,
+    H5Dint.c:1022-1026).
     """
     addr = h5o.get_info(obj_id).addr
     out = _h5debug_header(filename, addr)
@@ -714,7 +721,7 @@ def hdrtimes_str(obj_id, filename):
     if stamps:
         return "yes" if stamps.group(1) == "Enabled" else "no"
     names = (_H5DEBUG_MSG_NAME_RE.search(b) for b in _h5debug_messages(filename, addr))
-    return "yes" if any(n and n.group(1) == "mtime_new" for n in names) else "no"
+    return "yes" if any(n and n.group(1) in ("mtime", "mtime_new") for n in names) else "no"
 
 
 # `H5O__dtype_debug`'s class strings (H5Odtype.c:1959-2010) mapped to the one
@@ -761,14 +768,26 @@ def dtypever_str(obj_id, filename):
     too, but a dense attribute's lives in a fractal heap where `h5debug` does
     not reach it, and it comes out of the same encoder at the same bound as
     the message measured here.
+
+    A message stored in a committed type's header is read in that header:
+    `h5debug` reaches it through `H5O_msg_read` (H5Oshared.c:170), which
+    decodes without `H5O_DECODEIO_NOCHANGE` (H5Omessage.c:489), so it would
+    print the upgraded version instead.
     """
-    addr = h5o.get_info(obj_id).addr
+    block = _datatype_block(filename, h5o.get_info(obj_id).addr)
+    where = _H5DEBUG_SHARED_TYPE_RE.search(block) if block else None
+    if where and where.group(1) == "Obj Hdr":
+        addr = int(_H5DEBUG_SHARED_ADDR_RE.search(block).group(1))
+        block = _datatype_block(filename, addr)
+    return _dtype_versions(block) if block else "-"
+
+
+def _datatype_block(filename, addr):
     for block in _h5debug_messages(filename, addr):
         name = _H5DEBUG_MSG_NAME_RE.search(block)
-        if not name or name.group(1) != "datatype":
-            continue
-        return _dtype_versions(block)
-    return "-"
+        if name and name.group(1) == "datatype":
+            return block
+    return None
 
 
 _LAYOUTS = {

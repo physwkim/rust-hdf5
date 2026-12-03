@@ -12,7 +12,7 @@ use std::path::Path;
 use crate::format::messages::datatype::DatatypeMessage;
 use crate::format::superblock::{FLAG_SWMR_WRITE, FLAG_WRITE_ACCESS};
 
-use crate::io::writer::{ChunkBytes, Hdf5Writer};
+use crate::io::writer::{ChunkBytes, ChunkCreateProps, Entered, Hdf5Writer};
 use crate::io::IoResult;
 
 /// Per-dataset accumulation state for a streaming dataset whose chunks span
@@ -118,8 +118,12 @@ impl SwmrWriter {
     /// Return the index of a dataset by name, or `None` if absent. Used to
     /// locate datasets reconstructed by [`Self::open_append`] for
     /// [`append_frame`](Self::append_frame).
-    pub fn dataset_index(&self, name: &str) -> Option<usize> {
-        self.writer.dataset_index(name)
+    pub fn dataset_index(&self, name: &str) -> IoResult<Option<usize>> {
+        let index = self.writer.dataset_index(name)?;
+        if let Some(i) = index {
+            self.writer.record_dataset_open(i);
+        }
+        Ok(index)
     }
 
     /// Create a streaming dataset (chunked, unlimited first dim).
@@ -144,8 +148,14 @@ impl SwmrWriter {
         let mut chunk_dims = vec![1u64];
         chunk_dims.extend_from_slice(frame_dims);
 
-        self.writer
-            .create_chunked_dataset(name, datatype, &dims, &max_dims, &chunk_dims)
+        self.writer.construct_chunked_dataset(
+            name,
+            datatype,
+            &dims,
+            &max_dims,
+            &chunk_dims,
+            ChunkCreateProps::default(),
+        )
     }
 
     /// Create a streaming dataset whose frames are split into fixed-size
@@ -173,8 +183,14 @@ impl SwmrWriter {
         let mut chunk_dims = vec![1u64];
         chunk_dims.extend_from_slice(frame_chunk);
 
-        self.writer
-            .create_chunked_dataset(name, datatype, &dims, &max_dims, &chunk_dims)
+        self.writer.construct_chunked_dataset(
+            name,
+            datatype,
+            &dims,
+            &max_dims,
+            &chunk_dims,
+            ChunkCreateProps::default(),
+        )
     }
 
     /// Create a streaming dataset whose frames are compressed with the given
@@ -193,13 +209,16 @@ impl SwmrWriter {
         let mut chunk_dims = vec![1u64];
         chunk_dims.extend_from_slice(frame_dims);
 
-        self.writer.create_chunked_dataset_with_pipeline(
+        self.writer.construct_chunked_dataset(
             name,
             datatype,
             &dims,
             &max_dims,
             &chunk_dims,
-            pipeline,
+            ChunkCreateProps {
+                pipeline: Some(pipeline),
+                ..ChunkCreateProps::default()
+            },
         )
     }
 
@@ -224,13 +243,16 @@ impl SwmrWriter {
         let mut chunk_dims = vec![1u64];
         chunk_dims.extend_from_slice(frame_chunk);
 
-        self.writer.create_chunked_dataset_with_pipeline(
+        self.writer.construct_chunked_dataset(
             name,
             datatype,
             &dims,
             &max_dims,
             &chunk_dims,
-            pipeline,
+            ChunkCreateProps {
+                pipeline: Some(pipeline),
+                ..ChunkCreateProps::default()
+            },
         )
     }
 
@@ -323,17 +345,17 @@ impl SwmrWriter {
         let mut max_dims = vec![max_frames.unwrap_or(u64::MAX)];
         max_dims.extend_from_slice(frame_dims);
 
-        let idx = match (max_frames, pipeline) {
-            (Some(_), p) => self
-                .writer
-                .create_fixed_array_dataset_with_max(name, datatype, &dims, &max_dims, chunk, p)?,
-            (None, Some(p)) => self
-                .writer
-                .create_chunked_dataset_with_pipeline(name, datatype, &dims, &max_dims, chunk, p)?,
-            (None, None) => self
-                .writer
-                .create_chunked_dataset(name, datatype, &dims, &max_dims, chunk)?,
-        };
+        let idx = self.writer.construct_chunked_dataset(
+            name,
+            datatype,
+            &dims,
+            &max_dims,
+            chunk,
+            ChunkCreateProps {
+                pipeline,
+                ..ChunkCreateProps::default()
+            },
+        )?;
 
         // A chunk that spans more than one frame needs frame buffering in
         // `append_frame`; a single-frame chunk is written immediately.
@@ -361,11 +383,10 @@ impl SwmrWriter {
     /// whose chunks are placed at explicit positions with
     /// [`write_chunk_at`](Self::write_chunk_at). `dims` is also the maximum
     /// shape; [`set_extent`](Self::set_extent) moves the extent within it.
-    /// `chunk` is the per-chunk shape of the same rank. A fully bounded
-    /// dataspace uses the fixed-array chunk index — the index libhdf5
-    /// requires for a dataset with no unlimited dimension; an extensible
-    /// array would make the file unreadable ("didn't find unlimited
-    /// dimension"). Returns the dataset index.
+    /// `chunk` is the per-chunk shape of the same rank. The chunk index is
+    /// the one libhdf5 gives a dataset with no unlimited dimension: a single
+    /// chunk when `chunk == dims`, else a fixed array. Returns the dataset
+    /// index.
     pub fn create_grid_dataset(
         &mut self,
         name: &str,
@@ -391,10 +412,8 @@ impl SwmrWriter {
 
     /// [`create_grid_dataset`](Self::create_grid_dataset) at extent `dims`
     /// within `max_dims` (`u64::MAX`: unlimited), filtered through
-    /// `pipeline` when one is given. The chunk index is the one libhdf5
-    /// picks for that maximum (`H5D__layout_set_latest_indexing`): a fixed
-    /// array when nothing is unlimited, an extensible array for one
-    /// unlimited dimension, a v2 B-tree for more.
+    /// `pipeline` when one is given, on the chunk index
+    /// [`Hdf5Writer::construct_chunked_dataset`] chooses.
     pub fn create_grid_dataset_with_max(
         &mut self,
         name: &str,
@@ -415,23 +434,17 @@ impl SwmrWriter {
             ));
         }
         // Rank, chunk and dims-within-max validation happen inside.
-        let w = &self.writer;
-        match (
-            max_dims.iter().filter(|&&m| m == u64::MAX).count(),
-            pipeline,
-        ) {
-            (0, p) => {
-                w.create_fixed_array_dataset_with_max(name, datatype, dims, max_dims, chunk, p)
-            }
-            (1, Some(p)) => {
-                w.create_chunked_dataset_with_pipeline(name, datatype, dims, max_dims, chunk, p)
-            }
-            (1, None) => w.create_chunked_dataset(name, datatype, dims, max_dims, chunk),
-            (_, Some(p)) => {
-                w.create_btree_v2_dataset_with_pipeline(name, datatype, dims, max_dims, chunk, p)
-            }
-            (_, None) => w.create_btree_v2_dataset(name, datatype, dims, max_dims, chunk),
-        }
+        self.writer.construct_chunked_dataset(
+            name,
+            datatype,
+            dims,
+            max_dims,
+            chunk,
+            ChunkCreateProps {
+                pipeline,
+                ..ChunkCreateProps::default()
+            },
+        )
     }
 
     /// Set the SWMR flag in the superblock.
@@ -484,6 +497,7 @@ impl SwmrWriter {
         let dims = self.writer.dataset_dims(ds_index);
         // Current frame count (dim 0).
         let frame_idx = dims[0];
+        let frames = crate::io::writer::appended_dim0(frame_idx, 1)?;
 
         // A multi-frame chunk (`chunk[0] > 1`) not tracked in `band_buffers`
         // can only be a dataset reopened via `open_append`: its final partial
@@ -501,9 +515,8 @@ impl SwmrWriter {
 
         // `data` must hold exactly one frame.
         let elem_size = self.writer.ds(ds_index).lock().datatype.element_size() as usize;
-        let frame_elems: u64 = dims[1..].iter().product();
-        let expected = frame_elems as usize * elem_size;
-        if data.len() != expected {
+        let expected = crate::io::writer::byte_len(&dims[1..], elem_size as u64, "frame")?;
+        if data.len() as u64 != expected {
             return Err(crate::io::IoError::InvalidState(format!(
                 "append_frame: data is {} bytes, expected {expected} for one frame",
                 data.len()
@@ -521,13 +534,17 @@ impl SwmrWriter {
             // Sub-frame tiling: split the row-major frame buffer into its
             // chunk tiles and write each as a separate chunk. The linear
             // chunk index is row-major over the whole chunk grid, so the
-            // tiles of frame `f` occupy `f * tiles_per_frame ..` .
-            let mut tiles_per_frame = 1u64;
-            for d in 1..dims.len() {
-                tiles_per_frame *= dims[d].div_ceil(chunk_dims[d].max(1));
-            }
-            let tiles = split_frame_into_tiles(data, &dims[1..], &chunk_dims[1..], elem_size);
-            let base = frame_idx * tiles_per_frame;
+            // tiles of frame `f` occupy `f * tiles.len() ..`.
+            let tiles = split_frame_into_tiles(data, &dims[1..], &chunk_dims[1..], elem_size)?;
+            let n = tiles.len() as u64;
+            let base = frame_idx
+                .checked_mul(n)
+                .filter(|b| b.checked_add(n.saturating_sub(1)).is_some())
+                .ok_or_else(|| {
+                    crate::io::IoError::InvalidState(format!(
+                        "the {n} chunk tiles of frame {frame_idx} run past a 64-bit chunk index"
+                    ))
+                })?;
             for (i, tile) in tiles.iter().enumerate() {
                 Self::write_stream_chunk(&self.writer, ds_index, base + i as u64, tile, None)?;
             }
@@ -535,7 +552,7 @@ impl SwmrWriter {
 
         // 2. Extend dimensions.
         let mut new_dims = self.writer.ds(ds_index).lock().dataspace.dims.clone();
-        new_dims[0] = frame_idx + 1;
+        new_dims[0] = frames;
         self.writer.extend_dataset(ds_index, &new_dims)?;
 
         Ok(())
@@ -559,6 +576,7 @@ impl SwmrWriter {
         })?;
         let dims = self.writer.dataset_dims(ds_index);
         let frame_idx = dims[0];
+        let frames = crate::io::writer::appended_dim0(frame_idx, 1)?;
         if chunk_dims[0] != 1 || chunk_dims[1..] != dims[1..] {
             return Err(crate::io::IoError::InvalidState(format!(
                 "append_frame_raw: dataset {ds_index} does not store one whole frame per chunk"
@@ -566,7 +584,7 @@ impl SwmrWriter {
         }
         Self::write_stream_chunk(&self.writer, ds_index, frame_idx, data, Some(filter_mask))?;
         let mut new_dims = self.writer.ds(ds_index).lock().dataspace.dims.clone();
-        new_dims[0] = frame_idx + 1;
+        new_dims[0] = frames;
         self.writer.extend_dataset(ds_index, &new_dims)
     }
 
@@ -683,7 +701,7 @@ impl SwmrWriter {
                 Some(fa) => Some(crate::io::chunk_grid::index_grid(
                     &m.dataspace.dims,
                     m.dataspace.max_dims.as_deref(),
-                    &fa.chunk_dims,
+                    fa.chunk_dims(),
                 )?),
                 None => None,
             }
@@ -715,10 +733,10 @@ impl SwmrWriter {
     fn append_frame_banded(&mut self, ds_index: usize, data: &[u8]) -> IoResult<()> {
         let (frame_bytes, frames_per_chunk) = {
             let bb = &self.band_buffers[&ds_index];
-            let elems: u64 = bb.frame_dims.iter().product();
-            (elems as usize * bb.elem_size, bb.frames_per_chunk)
+            let bytes = crate::io::writer::byte_len(&bb.frame_dims, bb.elem_size as u64, "frame")?;
+            (bytes, bb.frames_per_chunk)
         };
-        if data.len() != frame_bytes {
+        if data.len() as u64 != frame_bytes {
             return Err(crate::io::IoError::InvalidState(format!(
                 "append_frame: data is {} bytes, expected {frame_bytes} for one frame",
                 data.len()
@@ -729,7 +747,7 @@ impl SwmrWriter {
         // frame is buffered: an extent that cannot grow leaves the buffer as
         // it was.
         let mut new_dims = self.writer.ds(ds_index).lock().dataspace.dims.clone();
-        new_dims[0] += 1;
+        new_dims[0] = crate::io::writer::appended_dim0(new_dims[0], 1)?;
         self.writer.extend_dataset(ds_index, &new_dims)?;
         let bb = self
             .band_buffers
@@ -765,7 +783,7 @@ impl SwmrWriter {
         if bb.frames.is_empty() {
             return Ok(());
         }
-        let n = bb.frames_per_chunk as usize;
+        let n = crate::format::bytes::to_usize(bb.frames_per_chunk)?;
         let count = bb.frames.len();
         // The extent counts every buffered frame, so the buffer starts at
         // `dim0 - count`, and that is a band boundary (`BandBuffer::frames`).
@@ -776,15 +794,16 @@ impl SwmrWriter {
         let grid: Vec<u64> = (0..k)
             .map(|d| bb.frame_dims[d].div_ceil(bb.tile_dims[d]))
             .collect();
-        let cells = grid.iter().product::<u64>() as usize;
-        let tile_bytes = bb.tile_dims.iter().product::<u64>() as usize * bb.elem_size;
+        let cells = crate::format::bytes::to_usize(grid.iter().product::<u64>())?;
+        let tile_bytes =
+            crate::format::bytes::to_usize(bb.tile_dims.iter().product::<u64>())? * bb.elem_size;
 
         // Split each frame into its tiles once (row-major cell order).
         let per_frame_tiles: Vec<Vec<Vec<u8>>> = bb
             .frames
             .iter()
             .map(|f| split_frame_into_tiles(f, &bb.frame_dims, &bb.tile_dims, bb.elem_size))
-            .collect();
+            .collect::<IoResult<_>>()?;
 
         let complete = count / n;
         let written = match tail {
@@ -817,7 +836,7 @@ impl SwmrWriter {
     fn write_band_buffers(&mut self, tail: Tail) -> IoResult<()> {
         let indices: Vec<usize> = self.band_buffers.keys().copied().collect();
         for ds_index in indices {
-            if self.writer.ds(ds_index).lock().deleted {
+            if self.writer.ds(ds_index).lock().life.freed() {
                 self.band_buffers.remove(&ds_index);
                 continue;
             }
@@ -860,7 +879,7 @@ impl SwmrWriter {
             let is_indexed = {
                 let ds = self.writer.ds(i);
                 let m = ds.lock();
-                !m.deleted
+                !m.life.freed()
                     && (m.chunked.is_some() || m.fixed_array.is_some() || m.btree_v2.is_some())
             };
             if is_indexed {
@@ -875,7 +894,7 @@ impl SwmrWriter {
                 let rewrite = {
                     let ds = self.writer.ds(i);
                     let m = ds.lock();
-                    !m.deleted && m.obj_header_written_addr.is_some()
+                    !m.life.freed() && self.writer.header_on_disk(m.obj_header_addr).is_some()
                 };
                 if rewrite {
                     self.writer.write_dataset_header_inplace(i)?;
@@ -897,11 +916,20 @@ impl SwmrWriter {
         &mut self.writer
     }
 
+    /// [`Hdf5Writer::enter`]: the band buffers fail with the writer, being
+    /// half of the state an operation on it changes.
+    #[track_caller]
+    pub(crate) fn enter(&self) -> IoResult<Entered> {
+        self.writer.enter()
+    }
+
     /// Close and finalize the file.
     ///
     /// Any partially filled multi-frame chunk band is written (zero-padded)
     /// before the file is finalized.
+    #[track_caller]
     pub fn close(mut self) -> IoResult<()> {
+        let _op = self.writer.enter()?;
         let drained = self.write_band_buffers(Tail::Write);
         // A band the drain could not write is lost with the error returned
         // here; left in the buffer, `Drop` would retry the same write and
@@ -928,6 +956,9 @@ impl Drop for SwmrWriter {
         // counted into its dataset's extent, and would read back as fill if
         // the file were finalized around it. Drain them here, ahead of the
         // field drop that finalizes the file; after `close` they are empty.
+        let Ok(_op) = self.writer.enter() else {
+            return;
+        };
         if let Err(e) = self.write_band_buffers(Tail::Write) {
             eprintln!(
                 "rust-hdf5: failed to write the buffered frames of a multi-frame-chunk \
@@ -1002,22 +1033,23 @@ fn split_frame_into_tiles(
     frame_dims: &[u64],
     tile_dims: &[u64],
     elem_size: usize,
-) -> Vec<Vec<u8>> {
+) -> IoResult<Vec<Vec<u8>>> {
+    use crate::format::bytes::to_usize;
     let k = frame_dims.len();
     // A scalar frame has no last axis to run along: it is its own one tile.
     let Some(last) = k.checked_sub(1) else {
-        return vec![frame.to_vec()];
+        return Ok(vec![frame.to_vec()]);
     };
     let grid: Vec<u64> = (0..k)
         .map(|d| frame_dims[d].div_ceil(tile_dims[d].max(1)))
         .collect();
-    let n_tiles: u64 = grid.iter().product();
+    let n_tiles = crate::io::chunk_grid::chunk_count(&grid)?;
     let tile_elems: u64 = tile_dims.iter().product();
     // Number of "rows" within a tile: every axis but the last.
     let tile_rows: u64 = tile_dims[..last].iter().product();
-    let run = tile_dims[last] as usize; // contiguous run length along the last axis
+    let run = to_usize(tile_dims[last])?; // contiguous run length along the last axis
 
-    let mut tiles = Vec::with_capacity(n_tiles as usize);
+    let mut tiles = Vec::with_capacity(to_usize(n_tiles)?);
     for t in 0..n_tiles {
         // Grid coordinates of tile `t`.
         let mut tg = vec![0u64; k];
@@ -1026,7 +1058,7 @@ fn split_frame_into_tiles(
             tg[d] = rem % grid[d];
             rem /= grid[d];
         }
-        let mut tile = vec![0u8; tile_elems as usize * elem_size];
+        let mut tile = vec![0u8; to_usize(tile_elems)? * elem_size];
         for row in 0..tile_rows {
             // Within-tile coordinates for axes 0..last.
             let mut src = vec![0u64; k];
@@ -1045,15 +1077,15 @@ fn split_frame_into_tiles(
                 continue;
             }
             src[last] = last_base;
-            let copy = run.min((frame_dims[last] - last_base) as usize);
-            let src_off = lin_offset(&src, frame_dims) as usize * elem_size;
-            let dst_off = row as usize * run * elem_size;
+            let copy = to_usize((frame_dims[last] - last_base).min(tile_dims[last]))?;
+            let src_off = to_usize(lin_offset(&src, frame_dims))? * elem_size;
+            let dst_off = to_usize(row)? * run * elem_size;
             tile[dst_off..dst_off + copy * elem_size]
                 .copy_from_slice(&frame[src_off..src_off + copy * elem_size]);
         }
         tiles.push(tile);
     }
-    tiles
+    Ok(tiles)
 }
 
 #[cfg(test)]
@@ -1110,7 +1142,7 @@ mod swmr_hardlink_tests {
             w.close().unwrap();
         }
         let r = Hdf5Reader::open(&path).unwrap();
-        let names: Vec<String> = r.dataset_names().iter().map(|s| s.to_string()).collect();
+        let names = r.dataset_names();
         assert!(
             names.iter().any(|n| n == "alias"),
             "hard link 'alias' missing from final file: {names:?}"
@@ -1289,7 +1321,7 @@ mod swmr_hardlink_tests {
             w.close().unwrap();
         }
         let r = Hdf5Reader::open(&path).unwrap();
-        let names: Vec<String> = r.dataset_names().iter().map(|s| s.to_string()).collect();
+        let names = r.dataset_names();
         assert!(
             names.iter().any(|n| n == "alias"),
             "hard link created after start_swmr missing from final file: {names:?}"
@@ -1330,18 +1362,23 @@ mod swmr_hardlink_tests {
         // Stand in for the block having been reused: the header address holds
         // bytes that are no longer this dataset's header.
         let (addr, size) = {
-            let ds = w.writer_mut().ds(gone);
-            let m = ds.lock();
-            let &(addr, size) = m.obj_header_blocks.first().expect("header written");
+            let header = w.writer_mut().ds(gone).lock().obj_header_addr;
+            let blocks = w.writer_mut().held_header_blocks(header);
+            let &(addr, size) = blocks
+                .as_ref()
+                .and_then(|b| b.first())
+                .expect("header written");
             (addr, size as usize)
         };
         let sentinel = vec![0xABu8; size];
         w.writer_mut().handle().write_at(addr, &sentinel).unwrap();
-        w.writer_mut().ds(gone).lock().deleted = true;
+        w.writer_mut().ds(gone).lock().life = crate::io::writer::Life::Freed;
+        // The root loses the link, as the delete this stands in for takes it.
+        w.writer_mut().relink(crate::io::writer::LinkScope::Root);
 
         w.flush().unwrap();
 
-        let after = w.writer_mut().handle().read_at(addr, size).unwrap();
+        let after = w.writer_mut().handle().read_at(addr, size as u64).unwrap();
         assert_eq!(
             after, sentinel,
             "flush rewrote the object header of a deleted dataset at {addr:#x}"
@@ -1349,7 +1386,7 @@ mod swmr_hardlink_tests {
 
         w.close().unwrap();
         let r = Hdf5Reader::open(&path).unwrap();
-        let names: Vec<String> = r.dataset_names().iter().map(|s| s.to_string()).collect();
+        let names = r.dataset_names();
         assert_eq!(names, vec!["frames".to_string()]);
         assert_eq!(r.read_dataset_raw("frames").unwrap(), vec![1u8, 2, 3, 4]);
     }
@@ -1393,7 +1430,7 @@ mod swmr_hardlink_tests {
             r.read_dataset_raw("frames").unwrap(),
             vec![1u8, 2, 3, 4, 5, 6, 7, 8]
         );
-        let names: Vec<String> = r.dataset_names().iter().map(|s| s.to_string()).collect();
+        let names = r.dataset_names();
         assert!(
             names.iter().any(|n| n == "alias"),
             "refreshed reader missing hard link: {names:?}"
@@ -1451,9 +1488,9 @@ mod swmr_hardlink_tests {
         }
         let r = Hdf5Reader::open(&path).unwrap();
         assert!(
-            r.has_group("entry"),
+            r.has_group("entry").unwrap(),
             "group created after start_swmr missing: {:?}",
-            r.group_paths()
+            r.visit_groups()
         );
     }
 

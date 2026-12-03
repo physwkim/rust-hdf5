@@ -16,7 +16,7 @@
 //! `H5FS__sect_serialize_size`, `H5FS__sect_merge`), `H5MFsection.c` for the
 //! section classes the file client uses.
 
-use crate::format::bytes::read_le_uint as read_uint;
+use crate::format::bytes::{read_le_uint as read_uint, to_usize};
 use crate::format::checksum::checksum_metadata;
 use crate::format::messages::superblock_ext::{
     FileSpaceInfoMessage, FileSpaceStrategy, PAGE_SIZE_MIN,
@@ -530,11 +530,8 @@ pub fn decode_sections(
 
     // The section count is the header's claim; every record takes at least
     // an offset and a class byte, so the block bounds what it can hold.
-    let mut sections = Vec::with_capacity(
-        usize::try_from(hdr.serial_sections)
-            .unwrap_or(usize::MAX)
-            .min(buf.len() / (hdr.sect_off_size() + 1)),
-    );
+    let count = to_usize(hdr.serial_sections)?;
+    let mut sections = Vec::with_capacity(count.min(buf.len() / (hdr.sect_off_size() + 1)));
     if hdr.serial_sections == 0 {
         return Ok(sections);
     }
@@ -543,7 +540,7 @@ pub fn decode_sections(
     let off_size = hdr.sect_off_size();
     let end = buf.len() - 4;
     let mut pos = 5 + sa;
-    while sections.len() < hdr.serial_sections as usize {
+    while sections.len() < count {
         need(buf, pos + cnt_size + len_size)?;
         let run = read_var(&buf[pos..], cnt_size);
         pos += cnt_size;

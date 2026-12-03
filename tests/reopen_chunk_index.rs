@@ -35,7 +35,7 @@ fn cleanup(path: &PathBuf) {
 fn make_fa(file: &H5File, vals: &[i32]) {
     let ds = file
         .new_dataset::<i32>()
-        .shape([4usize, 4])
+        .shape([4u64, 4])
         .chunk(&[1, 4])
         .max_shape(&[Some(8), Some(4)])
         .create("grid")
@@ -46,7 +46,7 @@ fn make_fa(file: &H5File, vals: &[i32]) {
 fn make_bt2(file: &H5File, vals: &[i32]) {
     let ds = file
         .new_dataset::<i32>()
-        .shape([4usize, 4])
+        .shape([4u64, 4])
         .chunk(&[2, 2])
         .max_shape(&[None, None])
         .create("tiles")
@@ -57,7 +57,7 @@ fn make_bt2(file: &H5File, vals: &[i32]) {
 fn make_btree_v1(file: &H5File, vals: &[i32]) {
     let ds = file
         .new_dataset::<i32>()
-        .shape([4usize, 4])
+        .shape([4u64, 4])
         .chunk(&[2, 2])
         .create("classic")
         .unwrap();
@@ -67,7 +67,7 @@ fn make_btree_v1(file: &H5File, vals: &[i32]) {
 fn make_single_chunk(file: &H5File, vals: &[i32]) {
     let ds = file
         .new_dataset::<i32>()
-        .shape([16usize])
+        .shape([16u64])
         .chunk(&[16])
         .create("one")
         .unwrap();
@@ -258,7 +258,7 @@ fn reopened_fixed_array_dataset_takes_new_chunks() {
         let file = H5File::create(&path).unwrap();
         let ds = file
             .new_dataset::<i32>()
-            .shape([8usize, 4])
+            .shape([8u64, 4])
             .chunk(&[1, 4])
             .max_shape(&[Some(8), Some(4)])
             .create("grid")
@@ -299,9 +299,9 @@ fn reopened_paged_fixed_array_dataset_takes_new_chunks() {
         let file = H5File::create(&path).unwrap();
         let ds = file
             .new_dataset::<i32>()
-            .shape([n])
+            .shape([n as u64])
             .chunk(&[1])
-            .max_shape(&[Some(n)])
+            .max_shape(&[Some(n as u64)])
             .create("wide")
             .unwrap();
         // Elements 0..600 live in page 0 (elements 0..1024); page 1
@@ -335,7 +335,7 @@ fn reopen_session_delete_frees_paged_fixed_array_storage() {
     let make = |file: &H5File, vals: &[i32]| {
         let ds = file
             .new_dataset::<i32>()
-            .shape([1200usize])
+            .shape([1200u64])
             .chunk(&[1])
             .max_shape(&[Some(1200)])
             .create("wide")
@@ -381,7 +381,7 @@ fn reopened_filtered_btree_v2_dataset_takes_new_chunks() {
         let file = H5File::create(&path).unwrap();
         let ds = file
             .new_dataset::<i32>()
-            .shape([4usize, 4])
+            .shape([4u64, 4])
             .chunk(&[2, 2])
             .max_shape(&[None, None])
             .deflate(4)

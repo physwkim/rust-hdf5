@@ -147,7 +147,7 @@ fn h5py_reads_and_appends(py: &str, path: &std::path::Path, name: &str) {
 fn crate_appends(path: &std::path::Path, name: &str) {
     let file = H5File::open_rw(path).unwrap();
     file.new_dataset::<i32>()
-        .shape([8usize])
+        .shape([8u64])
         .create(name)
         .unwrap()
         .write_raw(&(0..8i32).collect::<Vec<_>>())
@@ -197,7 +197,7 @@ fn a_crate_append_spends_and_rewrites_the_persisted_managers() {
     h5py_reads_and_appends(py, &path, "by_libhdf5");
 
     let file = H5File::open(&path).unwrap();
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     assert_eq!(names, ["added", "by_libhdf5", "grp/inner", "keep"]);
     assert_eq!(
@@ -264,7 +264,7 @@ fn the_managers_the_crate_wrote_are_readable_by_both_libraries() {
     h5py_reads_and_appends(py, &path, "by_libhdf5");
 
     let file = H5File::open(&path).unwrap();
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     assert_eq!(
         names,
@@ -294,14 +294,14 @@ fn a_crate_created_persisting_file_is_one_libhdf5_accepts() {
             .create(&path)
             .unwrap();
         file.new_dataset::<i32>()
-            .shape([16usize])
+            .shape([16u64])
             .create("keep")
             .unwrap()
             .write_raw(&(0..16i32).collect::<Vec<_>>())
             .unwrap();
         file.create_group("grp").unwrap();
         file.new_dataset::<f64>()
-            .shape([8usize])
+            .shape([8u64])
             .create("grp/inner")
             .unwrap()
             .write_raw(&(0..8).map(f64::from).collect::<Vec<_>>())
@@ -348,7 +348,7 @@ fn a_crate_created_persisting_file_is_one_libhdf5_accepts() {
     h5py_reads_and_appends(py, &path, "by_libhdf5");
 
     let file = H5File::open(&path).unwrap();
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     assert_eq!(names, ["added", "by_libhdf5", "grp/inner", "keep"]);
     drop(file);
@@ -374,13 +374,13 @@ fn a_delete_fills_both_of_the_managers_the_dichotomy_defines() {
             .create(&path)
             .unwrap();
         file.new_dataset::<i32>()
-            .shape([512usize])
+            .shape([512u64])
             .create("bulk")
             .unwrap()
             .write_raw(&(0..512i32).collect::<Vec<_>>())
             .unwrap();
         file.new_dataset::<i32>()
-            .shape([8usize])
+            .shape([8u64])
             .create("keep")
             .unwrap()
             .write_raw(&(0..8i32).collect::<Vec<_>>())
@@ -605,7 +605,7 @@ fn an_append_leaves_a_version_zero_file_space_message_at_version_zero() {
             .create(&path)
             .unwrap();
         file.new_dataset::<i32>()
-            .shape([64usize])
+            .shape([64u64])
             .create("keep")
             .unwrap()
             .write_raw(&(0..64i32).collect::<Vec<_>>())
@@ -732,7 +732,7 @@ fn a_crate_append_rewrites_a_paged_files_managers() {
     h5py_reads_and_appends(py, &path, "by_libhdf5");
 
     let file = H5File::open(&path).unwrap();
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     assert_eq!(names, ["added", "by_libhdf5", "grp/inner", "keep"]);
     assert_eq!(
@@ -763,14 +763,14 @@ fn a_crate_created_paged_file_keeps_a_non_default_page_size() {
             .create(&path)
             .unwrap();
         file.new_dataset::<i32>()
-            .shape([16usize])
+            .shape([16u64])
             .create("keep")
             .unwrap()
             .write_raw(&(0..16i32).collect::<Vec<_>>())
             .unwrap();
         file.create_group("grp").unwrap();
         file.new_dataset::<f64>()
-            .shape([8usize])
+            .shape([8u64])
             .create("grp/inner")
             .unwrap()
             .write_raw(&(0..8).map(f64::from).collect::<Vec<_>>())
@@ -810,7 +810,7 @@ fn a_crate_created_paged_file_keeps_a_non_default_page_size() {
 
     h5py_reads_and_appends(py, &path, "by_libhdf5");
     let file = H5File::open(&path).unwrap();
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     assert_eq!(names, ["by_libhdf5", "grp/inner", "keep"]);
     drop(file);
@@ -853,14 +853,14 @@ fn a_crate_created_paged_file_is_one_libhdf5_accepts() {
             .create(&path)
             .unwrap();
         file.new_dataset::<i32>()
-            .shape([16usize])
+            .shape([16u64])
             .create("keep")
             .unwrap()
             .write_raw(&(0..16i32).collect::<Vec<_>>())
             .unwrap();
         file.create_group("grp").unwrap();
         file.new_dataset::<f64>()
-            .shape([8usize])
+            .shape([8u64])
             .create("grp/inner")
             .unwrap()
             .write_raw(&(0..8).map(f64::from).collect::<Vec<_>>())
@@ -901,7 +901,7 @@ fn a_crate_created_paged_file_is_one_libhdf5_accepts() {
     h5py_reads_and_appends(py, &path, "by_libhdf5");
 
     let file = H5File::open(&path).unwrap();
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     assert_eq!(names, ["added", "by_libhdf5", "grp/inner", "keep"]);
     drop(file);
@@ -960,20 +960,20 @@ fn the_recorded_eoa_is_the_end_of_the_finished_file() {
         // file, where a manager has to record it rather than the end of the
         // file taking it back.
         file.new_dataset::<i32>()
-            .shape([64usize])
+            .shape([64u64])
             .create("drop")
             .unwrap()
             .write_raw(&(0..64i32).collect::<Vec<_>>())
             .unwrap();
         file.new_dataset::<i32>()
-            .shape([16usize])
+            .shape([16u64])
             .create("keep")
             .unwrap()
             .write_raw(&(0..16i32).collect::<Vec<_>>())
             .unwrap();
         file.create_group("grp").unwrap();
         file.new_dataset::<f64>()
-            .shape([8usize])
+            .shape([8u64])
             .create("grp/inner")
             .unwrap()
             .write_raw(&(0..8).map(f64::from).collect::<Vec<_>>())

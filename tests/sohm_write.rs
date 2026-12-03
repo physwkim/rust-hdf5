@@ -21,6 +21,7 @@ use rust_hdf5::format::fractal_heap::{
 };
 use rust_hdf5::format::messages::attribute::{ATTR_FLAG_SPACE_SHARED, ATTR_FLAG_TYPE_SHARED};
 use rust_hdf5::format::messages::dataspace::DataspaceMessage;
+use rust_hdf5::format::messages::datatype::CompoundMember;
 use rust_hdf5::format::messages::{
     MSG_ATTRIBUTE, MSG_ATTR_INFO, MSG_DATASPACE, MSG_DATATYPE, MSG_DATA_LAYOUT, MSG_FILL_VALUE,
     MSG_FLAG_CONSTANT, MSG_FLAG_DONTSHARE, MSG_FLAG_SHAREABLE, MSG_FLAG_SHARED, MSG_OBJ_REF_COUNT,
@@ -34,7 +35,7 @@ use rust_hdf5::format::sohm::{
 };
 use rust_hdf5::format::superblock::{SuperblockV0V1, SuperblockV2V3};
 use rust_hdf5::format::{BlockReader, FormatContext, FormatResult, UNDEF_ADDR};
-use rust_hdf5::{DatatypeMessage, H5File};
+use rust_hdf5::{AttributeStorage, DatatypeMessage, H5File, LibverBound};
 
 fn fixture(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -79,13 +80,13 @@ fn write_sohm_file(path: &PathBuf, types: u16, min_mesg_size: u32, list_max: u16
     for i in 0..4i32 {
         let ds = file
             .new_dataset::<i32>()
-            .shape([8usize])
+            .shape([8u64])
             .create(&format!("shared{i}"))
             .unwrap();
         ds.write_raw(&(0..8i32).map(|j| i * 10 + j).collect::<Vec<_>>())
             .unwrap();
         ds.new_attr::<f64>()
-            .shape([3usize])
+            .shape([3u64])
             .create("cal")
             .unwrap()
             .write_array(&[0.5f64, 1.5, 2.5])
@@ -95,7 +96,7 @@ fn write_sohm_file(path: &PathBuf, types: u16, min_mesg_size: u32, list_max: u16
         .unwrap();
     file.new_dataset::<i32>()
         .committed_type("named_i32")
-        .shape([8usize])
+        .shape([8u64])
         .create("uses_named")
         .unwrap()
         .write_raw(&(100..108i32).collect::<Vec<_>>())
@@ -107,7 +108,7 @@ fn write_sohm_file(path: &PathBuf, types: u16, min_mesg_size: u32, list_max: u16
 /// reader — which has to resolve each pointer to get any of it.
 fn check_contents(path: &PathBuf) {
     let file = H5File::open(path).unwrap();
-    let mut names = file.dataset_names();
+    let mut names = file.dataset_names().unwrap();
     names.sort();
     assert_eq!(
         names,
@@ -115,7 +116,7 @@ fn check_contents(path: &PathBuf) {
     );
     for i in 0..4i32 {
         let ds = file.dataset(&format!("shared{i}")).unwrap();
-        assert_eq!(ds.shape(), vec![8]);
+        assert_eq!(ds.shape().unwrap(), vec![8]);
         let data: Vec<i32> = ds.read_raw().unwrap();
         assert_eq!(data, (0..8i32).map(|j| i * 10 + j).collect::<Vec<_>>());
         assert_eq!(ds.attr_names().unwrap(), vec!["cal"]);
@@ -124,7 +125,7 @@ fn check_contents(path: &PathBuf) {
     }
     let used: Vec<i32> = file.dataset("uses_named").unwrap().read_raw().unwrap();
     assert_eq!(used, (100..108).collect::<Vec<i32>>());
-    assert_eq!(file.named_datatype_names(), vec!["named_i32"]);
+    assert_eq!(file.named_datatype_names().unwrap(), vec!["named_i32"]);
 }
 
 /// The master table the file's superblock extension names, decoded from the
@@ -157,9 +158,9 @@ fn read_root_header(path: &PathBuf) -> ObjectHeader {
 struct Bytes<'a>(&'a [u8]);
 
 impl BlockReader for Bytes<'_> {
-    fn read_block(&mut self, offset: u64, len: usize) -> FormatResult<Vec<u8>> {
+    fn read_block(&mut self, offset: u64, len: u64) -> FormatResult<Vec<u8>> {
         let at = offset as usize;
-        let end = (at + len).min(self.0.len());
+        let end = (at + len as usize).min(self.0.len());
         Ok(self.0[at..end].to_vec())
     }
 }
@@ -243,7 +244,7 @@ fn census(path: &PathBuf) -> Vec<(Role, u32)> {
 fn target(
     ctx: &FormatContext,
     field: &[u8],
-    msg_type: u8,
+    msg_type: u16,
     table: &SohmMasterTable,
     records: &[(usize, [u8; SOHM_HEAP_ID_LEN], u32, Vec<u8>)],
 ) -> (Vec<u8>, u32) {
@@ -315,7 +316,7 @@ fn attribute_role(
     // A shared field is a pointer to the record holding the message; a
     // literal one is the message. Either way the bytes decode the same, and
     // only a shared one carries a reference count of its own.
-    let field = |range: std::ops::Range<usize>, msg_type: u8, mask: u8| {
+    let field = |range: std::ops::Range<usize>, msg_type: u16, mask: u8| {
         if flags & mask != 0 {
             target(ctx, &body[range], msg_type, table, records)
         } else {
@@ -394,7 +395,7 @@ fn a_body_only_one_object_uses_stays_in_its_header() {
             .create(&path)
             .unwrap();
         file.new_dataset::<i32>()
-            .shape([8usize])
+            .shape([8u64])
             .create("only")
             .unwrap()
             .write_raw(&(0..8i32).collect::<Vec<_>>())
@@ -413,7 +414,11 @@ fn a_body_only_one_object_uses_stays_in_its_header() {
     assert_eq!(&bytes[at..at + 4], &SMLI_SIGNATURE);
     let record = &bytes[at + 4..at + 4 + record_size(&ctx)];
     assert_eq!(record[0], SOHM_IN_OH);
-    assert_eq!(record[6], MSG_DATASPACE, "the class the record names");
+    assert_eq!(
+        u16::from(record[6]),
+        MSG_DATASPACE,
+        "the class the record names"
+    );
     let oh_addr = u64::from_le_bytes(record[9..17].try_into().unwrap());
 
     // The header the record names holds the body itself, marked shareable
@@ -506,6 +511,141 @@ fn libhdf5_writes_the_same_single_use_record(record: &[u8]) {
     cleanup(&theirs);
 }
 
+/// An attribute shares its dataspace with no header open, so the body goes to
+/// the heap; a dataset offering the same dataspace afterwards finds it there
+/// and stores a pointer rather than a literal first copy.
+#[test]
+fn a_body_an_attribute_sent_to_the_heap_is_a_pointer_in_a_later_header() {
+    let path = unique_tmp("first_copy");
+    {
+        let file = H5File::options()
+            .libver(LibverBound::V18)
+            .shared_messages(&[(type_flag(MSG_DATASPACE).unwrap(), 0)], 50, 40)
+            .create(&path)
+            .unwrap();
+        let x = file.new_dataset::<i32>().shape([4u64]).create("x").unwrap();
+        x.write_raw(&[0i32, 1, 2, 3]).unwrap();
+        x.new_attr::<i32>()
+            .shape([3u64])
+            .create("s")
+            .unwrap()
+            .write_array(&[0i32, 1, 2])
+            .unwrap();
+        file.new_dataset::<i32>()
+            .shape([3u64])
+            .create("y")
+            .unwrap()
+            .write_raw(&[0i32, 1, 2])
+            .unwrap();
+        file.close().unwrap();
+    }
+
+    let ours = std::fs::read(&path).unwrap();
+    assert_eq!(
+        dataspace_flags(&ours),
+        [MSG_FLAG_SHAREABLE, MSG_FLAG_SHARED]
+    );
+    let records = list_records(&path);
+    assert!(
+        records
+            .iter()
+            .any(|r| r[0] == SOHM_IN_HEAP && r[5..9] == 2u32.to_le_bytes()),
+        "the heap record is named by the attribute and by y: {records:?}"
+    );
+    let file = H5File::open(&path).unwrap();
+    assert_eq!(
+        file.dataset("y").unwrap().read_raw::<i32>().unwrap(),
+        [0, 1, 2]
+    );
+    drop(file);
+
+    let Some(py) = python() else {
+        cleanup(&path);
+        return;
+    };
+    let theirs = unique_tmp("first_copy_h5py");
+    let script = format!(
+        "import ctypes, glob, os, sys, h5py, numpy as np\n\
+         f = h5py.File(r'{ours}', 'r')\n\
+         assert list(f['x'].attrs['s']) == [0, 1, 2]\n\
+         assert list(f['y'][()]) == [0, 1, 2]\n\
+         f.close()\n\
+         so = sorted(glob.glob(os.path.join(sys.prefix, 'lib', 'libhdf5.so.*'))) or sorted(\n\
+         \x20   glob.glob(os.path.join(os.path.dirname(h5py.__file__), '..', 'h5py.libs', 'libhdf5-*.so*')))\n\
+         if not so:\n\
+         \x20   raise SystemExit(0)\n\
+         h5 = ctypes.CDLL(so[0])\n\
+         h5.H5Pcreate.restype = h5.H5Fcreate.restype = ctypes.c_int64\n\
+         h5.H5Pcreate.argtypes = [ctypes.c_int64]\n\
+         h5.H5Fcreate.argtypes = [ctypes.c_char_p, ctypes.c_uint, ctypes.c_int64, ctypes.c_int64]\n\
+         h5.H5Pset_shared_mesg_nindexes.argtypes = [ctypes.c_int64, ctypes.c_uint]\n\
+         h5.H5Pset_shared_mesg_index.argtypes = [ctypes.c_int64, ctypes.c_uint, ctypes.c_uint, ctypes.c_uint]\n\
+         h5.H5Pset_libver_bounds.argtypes = [ctypes.c_int64, ctypes.c_int, ctypes.c_int]\n\
+         h5.H5Pclose.argtypes = h5.H5Fclose.argtypes = [ctypes.c_int64]\n\
+         fcpl = h5.H5Pcreate(ctypes.c_int64.in_dll(h5, 'H5P_CLS_FILE_CREATE_ID_g').value)\n\
+         fapl = h5.H5Pcreate(ctypes.c_int64.in_dll(h5, 'H5P_CLS_FILE_ACCESS_ID_g').value)\n\
+         assert fcpl >= 0 and fapl >= 0\n\
+         assert h5.H5Pset_shared_mesg_nindexes(fcpl, 1) >= 0\n\
+         assert h5.H5Pset_shared_mesg_index(fcpl, 0, 0x0002, 0) >= 0\n\
+         assert h5.H5Pset_libver_bounds(fapl, h5py.h5f.LIBVER_V18, h5py.h5f.LIBVER_LATEST) >= 0\n\
+         fid = h5.H5Fcreate(r'{theirs}'.encode(), 2, fcpl, fapl)\n\
+         assert fid >= 0\n\
+         h5.H5Pclose(fcpl)\n\
+         h5.H5Pclose(fapl)\n\
+         h5.H5Fclose(fid)\n\
+         f = h5py.File(r'{theirs}', 'r+', libver=('v108', 'latest'))\n\
+         x = f.create_dataset('x', data=np.arange(4, dtype='<i4'))\n\
+         x.attrs['s'] = np.arange(3, dtype='<i4')\n\
+         f.create_dataset('y', data=np.arange(3, dtype='<i4'))\n\
+         f.close()\n",
+        ours = path.display(),
+        theirs = theirs.display(),
+    );
+    run(
+        py,
+        &["-c", &script],
+        "libhdf5 attribute-first shared dataspace",
+    );
+    if theirs.exists() {
+        let theirs_bytes = std::fs::read(&theirs).unwrap();
+        assert_eq!(dataspace_flags(&theirs_bytes), dataspace_flags(&ours));
+        assert_eq!(list_records(&theirs), records);
+        cleanup(&theirs);
+    }
+    cleanup(&path);
+}
+
+/// The flags of the dataspace message in `/x` and `/y`.
+fn dataspace_flags(bytes: &[u8]) -> [u8; 2] {
+    let headers = every_header(bytes);
+    ["/x/", "/y/"].map(|name| {
+        let (_, header) = headers.iter().find(|(p, _)| p == name).unwrap();
+        header
+            .messages
+            .iter()
+            .find(|m| m.msg_type == MSG_DATASPACE)
+            .unwrap()
+            .flags
+    })
+}
+
+/// The one list index's records, up to the address or heap ID, sorted.
+fn list_records(path: &PathBuf) -> Vec<Vec<u8>> {
+    let ctx = FormatContext::default_v3();
+    let bytes = std::fs::read(path).unwrap();
+    let table = read_master_table(path);
+    let index = &table.indexes[0];
+    let at = index.index_addr as usize;
+    assert_eq!(&bytes[at..at + 4], &SMLI_SIGNATURE);
+    let mut records: Vec<Vec<u8>> = bytes[at + 4..]
+        .chunks_exact(record_size(&ctx))
+        .take(index.num_messages as usize)
+        .map(|r| r[..9].to_vec())
+        .collect();
+    records.sort();
+    records
+}
+
 /// The shared attribute this crate writes holds pointers to its own datatype
 /// and dataspace, and the file reads back through those pointers.
 ///
@@ -533,7 +673,7 @@ fn the_storage_accessor_answers_what_h5debug_prints_for_the_fixture() {
     use rust_hdf5::format::sohm::SharedLocation;
 
     let file = H5File::open(fixture("sohm_list.h5")).unwrap();
-    let seen: Vec<(&str, Vec<(u8, MessageStorage)>)> =
+    let seen: Vec<(&str, Vec<(u16, MessageStorage)>)> =
         ["/", "/named_i32", "/shared0", "/shared1", "/uses_named"]
             .into_iter()
             .map(|p| (p, file.object_message_storage(p).unwrap()))
@@ -586,7 +726,7 @@ fn the_storage_accessor_answers_what_h5debug_prints_for_the_fixture() {
 fn the_flags_accessor_answers_what_h5debug_prints_for_the_fixture() {
     let file = H5File::open(fixture("sohm_list.h5")).unwrap();
     let paths = ["/", "/named_i32", "/shared0", "/shared1", "/uses_named"];
-    let seen: Vec<(&str, Vec<(u8, u8)>)> = paths
+    let seen: Vec<(&str, Vec<(u16, u8)>)> = paths
         .into_iter()
         .map(|p| (p, file.object_message_flags(p).unwrap()))
         .collect();
@@ -714,6 +854,224 @@ fn the_record_census_matches_libhdf5_for_the_same_construction() {
     cleanup(&path);
 }
 
+/// `gen_sohm.c`'s dense-attribute construction under one index of `types`:
+/// two datasets, each given more attributes than a header holds compact.
+fn write_dense_attr_file(path: &PathBuf, types: u16) {
+    let file = H5File::options()
+        .libver(LibverBound::V18)
+        .shared_messages(&[(types, 0)], 50, 40)
+        .create(path)
+        .unwrap();
+    for name in ["x", "y"] {
+        let ds = file
+            .new_dataset::<i32>()
+            .shape([4u64])
+            .create(name)
+            .unwrap();
+        ds.write_raw(&[0i32, 1, 2, 3]).unwrap();
+        for i in 0..10i32 {
+            ds.new_attr::<i32>()
+                .shape([3u64])
+                .create(&format!("a{i}"))
+                .unwrap()
+                .write_array(&[i, 1, 2])
+                .unwrap();
+        }
+    }
+    file.close().unwrap();
+}
+
+/// Attributes past the compact limit move to dense storage still shared:
+/// `H5A__dense_insert` offers each one to the index with no header open and
+/// stores a heap ID into the shared-message heap in place of the message
+/// (H5Adense.c:437-474), after `H5A__create` has shared its datatype and
+/// dataspace. `sohm_dense_attr.h5` is libhdf5 writing the same construction.
+#[test]
+fn a_dense_attribute_set_shares_as_libhdf5_does() {
+    let path = unique_tmp("dense_attr");
+    write_dense_attr_file(&path, all_three());
+    assert_eq!(census(&path), census(&fixture("sohm_dense_attr.h5")));
+    libhdf5_reads_the_dense_file_as_its_twin(&path, "sohm_dense_attr.h5");
+    cleanup(&path);
+}
+
+/// An index that leaves attributes out still takes the datatype and
+/// dataspace of every dense attribute, whose own body stays in the object's
+/// dense heap holding the two pointers.
+#[test]
+fn a_dense_attribute_outside_the_index_shares_its_datatype_and_dataspace() {
+    let path = unique_tmp("dense_parts");
+    write_dense_attr_file(
+        &path,
+        type_flag(MSG_DATATYPE).unwrap() | type_flag(MSG_DATASPACE).unwrap(),
+    );
+    assert_eq!(census(&path), census(&fixture("sohm_dense_parts.h5")));
+    libhdf5_reads_the_dense_file_as_its_twin(&path, "sohm_dense_parts.h5");
+    cleanup(&path);
+}
+
+fn libhdf5_reads_the_dense_file_as_its_twin(path: &std::path::Path, twin: &str) {
+    let Some(py) = python() else { return };
+    let script = format!(
+        "import h5py\n\
+         f = h5py.File(r'{}', 'r')\n\
+         for name in ('x', 'y'):\n\
+         \x20   d = f[name]\n\
+         \x20   assert list(d[()]) == [0, 1, 2, 3], list(d[()])\n\
+         \x20   assert sorted(d.attrs) == sorted('a%d' % i for i in range(10)), sorted(d.attrs)\n\
+         \x20   for i in range(10):\n\
+         \x20       assert list(d.attrs['a%d' % i]) == [i, 1, 2], (name, i)\n",
+        path.display()
+    );
+    run(py, &["-c", &script], "h5py read-back of the dense file");
+    let h5diff = std::path::Path::new(py).parent().unwrap().join("h5diff");
+    if h5diff.exists() {
+        run(
+            &h5diff,
+            &[
+                "-c",
+                path.to_str().unwrap(),
+                fixture(twin).to_str().unwrap(),
+            ],
+            "h5diff against the libhdf5-written twin",
+        );
+    }
+}
+
+/// `H5O__attr_create` spills an attribute too large for a header message only
+/// when the header would hold it whole: one the attribute index takes is a
+/// pointer there, and one whose datatype the index takes holds that pointer in
+/// place of the type (H5Oattribute.c:254-263).
+#[test]
+fn an_oversized_attribute_spills_by_the_message_its_header_would_hold() {
+    let big: Vec<i32> = (0..20000).collect();
+    let all = all_three();
+    let parts = type_flag(MSG_DATATYPE).unwrap() | type_flag(MSG_DATASPACE).unwrap();
+    for (label, types, shared, storage) in [
+        ("big_shared", all, true, AttributeStorage::Compact),
+        ("big_parts", parts, false, AttributeStorage::Dense),
+    ] {
+        let path = unique_tmp(label);
+        let file = oversized_attr_file(&path, types);
+        let ds = file.dataset("x").unwrap();
+        ds.new_attr::<i32>()
+            .shape([big.len() as u64])
+            .create("big")
+            .unwrap()
+            .write_array(&big)
+            .unwrap();
+        assert_eq!(ds.attr_storage().unwrap(), storage, "{label} before close");
+        file.close().unwrap();
+        assert_oversized_attr(&path, "big", storage, shared, label);
+        let back: Vec<i32> = H5File::open(&path)
+            .unwrap()
+            .dataset("x")
+            .unwrap()
+            .attr("big")
+            .unwrap()
+            .read_numeric_as()
+            .unwrap();
+        assert_eq!(back, big, "{label}");
+        cleanup(&path);
+    }
+
+    let (wide, value) = wide_compound();
+    for (label, types, storage) in [
+        (
+            "wide_type_shared",
+            type_flag(MSG_DATATYPE).unwrap(),
+            AttributeStorage::Compact,
+        ),
+        (
+            "wide_type_literal",
+            type_flag(MSG_DATASPACE).unwrap(),
+            AttributeStorage::Dense,
+        ),
+    ] {
+        let path = unique_tmp(label);
+        let file = oversized_attr_file(&path, types);
+        let ds = file.dataset("x").unwrap();
+        ds.set_attr_typed("wide", wide.clone(), value.clone())
+            .unwrap();
+        assert_eq!(ds.attr_storage().unwrap(), storage, "{label} before close");
+        file.close().unwrap();
+        assert_oversized_attr(&path, "wide", storage, false, label);
+        let back = H5File::open(&path)
+            .unwrap()
+            .dataset("x")
+            .unwrap()
+            .attr("wide")
+            .unwrap()
+            .read_raw()
+            .unwrap();
+        assert_eq!(back, value, "{label}");
+        cleanup(&path);
+    }
+}
+
+fn oversized_attr_file(path: &PathBuf, types: u16) -> H5File {
+    let file = H5File::options()
+        .libver(LibverBound::V18)
+        .shared_messages(&[(types, 0)], 50, 40)
+        .create(path)
+        .unwrap();
+    file.new_dataset::<i32>()
+        .shape([4u64])
+        .create("x")
+        .unwrap()
+        .write_raw(&[0i32, 1, 2, 3])
+        .unwrap();
+    file
+}
+
+/// A scalar compound whose type alone is most of a header message: its
+/// literal attribute message is past the 16-bit limit, and it fits once the
+/// type is a shared-message pointer.
+fn wide_compound() -> (DatatypeMessage, Vec<u8>) {
+    let member = DatatypeMessage::array(vec![25], DatatypeMessage::i32_type());
+    let members: Vec<CompoundMember> = (0..300u32)
+        .map(|m| CompoundMember {
+            name: format!("m{m:03}_{}", "0".repeat(120)),
+            offset: m * 100,
+            datatype: member.clone(),
+        })
+        .collect();
+    let value = (0..30000u32).map(|b| (b % 251) as u8).collect();
+    (DatatypeMessage::compound(30000, members), value)
+}
+
+fn assert_oversized_attr(
+    path: &std::path::Path,
+    name: &str,
+    storage: AttributeStorage,
+    shared: bool,
+    label: &str,
+) {
+    let file = H5File::open(path).unwrap();
+    assert_eq!(
+        file.dataset("x").unwrap().attr_storage().unwrap(),
+        storage,
+        "{label}"
+    );
+    let Some(py) = python() else { return };
+    let script = format!(
+        "import h5py\n\
+         f = h5py.File(r'{}', 'r')\n\
+         hdr = h5py.h5o.get_info(f['x'].id).hdr.mesg\n\
+         got = (bool(hdr.present & (1 << 0x0C)), bool(hdr.shared & (1 << 0x0C)))\n\
+         assert got == ({}, {}), got\n\
+         f['x'].attrs['{name}']\n",
+        path.display(),
+        if storage == AttributeStorage::Compact {
+            "True"
+        } else {
+            "False"
+        },
+        if shared { "True" } else { "False" },
+    );
+    run(py, &["-c", &script], &format!("libhdf5's view of {label}"));
+}
+
 /// The other side of that rule: a datatype no predefined type matches is
 /// shared, because the libhdf5 program writing it would have had to build it
 /// with `H5Tcopy`/`H5Tset_size` and so hands `H5Dcreate2` a mutable type.
@@ -734,7 +1092,7 @@ fn a_datatype_no_predefined_type_matches_is_still_shared() {
     for i in 0..3 {
         file.new_dataset::<u8>()
             .datatype(DatatypeMessage::fixed_string(8))
-            .shape([2usize])
+            .shape([2u64])
             .create(&format!("s{i}"))
             .unwrap();
     }
@@ -951,7 +1309,7 @@ fn a_file_created_without_indexes_has_no_shared_message_table() {
     let path = unique_tmp("plain");
     let file = H5File::create(&path).unwrap();
     file.new_dataset::<i32>()
-        .shape([8usize])
+        .shape([8u64])
         .create("data")
         .unwrap()
         .write_raw(&(0..8i32).collect::<Vec<_>>())
@@ -985,7 +1343,7 @@ fn two_indexes_split_the_message_classes_between_them() {
     for i in 0..3i32 {
         let ds = file
             .new_dataset::<i32>()
-            .shape([8usize])
+            .shape([8u64])
             .create(&format!("d{i}"))
             .unwrap();
         ds.write_raw(&(0..8i32).collect::<Vec<_>>()).unwrap();

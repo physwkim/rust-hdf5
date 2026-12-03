@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rust_hdf5::swmr::SwmrFileWriter;
-use rust_hdf5::{ByteOrder, DatatypeMessage, FileLocking, FilterPipeline, H5File};
+use rust_hdf5::{BitPad, ByteOrder, DatatypeMessage, FileLocking, FilterPipeline, H5File};
 
 fn tmp(label: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -23,6 +23,8 @@ fn u12() -> DatatypeMessage {
         signed: false,
         bit_offset: 0,
         bit_precision: 12,
+        lsb_pad: BitPad::Zero,
+        msb_pad: BitPad::Zero,
     }
 }
 
@@ -48,7 +50,7 @@ fn with_datatype_constructors_store_the_given_type() {
                 "packed",
                 dt.clone(),
                 &[4, 8],
-                FilterPipeline::nbit(&dt, 32),
+                FilterPipeline::nbit(),
             )
             .unwrap();
         let tiled = w
@@ -57,7 +59,7 @@ fn with_datatype_constructors_store_the_given_type() {
                 dt.clone(),
                 &[4, 8],
                 &[2, 8],
-                FilterPipeline::nbit(&dt, 16),
+                FilterPipeline::nbit(),
             )
             .unwrap();
         let banded = w
@@ -66,7 +68,7 @@ fn with_datatype_constructors_store_the_given_type() {
                 dt.clone(),
                 &[4, 8],
                 &[2, 4, 8],
-                FilterPipeline::nbit(&dt, 64),
+                FilterPipeline::nbit(),
             )
             .unwrap();
         let grid = w
@@ -78,7 +80,7 @@ fn with_datatype_constructors_store_the_given_type() {
                 dt.clone(),
                 &[2, 4, 8],
                 &[1, 4, 8],
-                FilterPipeline::nbit(&dt, 32),
+                FilterPipeline::nbit(),
             )
             .unwrap();
         w.start_swmr().unwrap();
@@ -102,7 +104,7 @@ fn with_datatype_constructors_store_the_given_type() {
     for name in ["plain", "packed", "tiled", "banded"] {
         let ds = f.dataset(name).unwrap();
         assert_eq!(ds.datatype().unwrap(), dt, "{name}");
-        assert_eq!(ds.shape(), vec![3, 4, 8], "{name}");
+        assert_eq!(ds.shape().unwrap(), vec![3, 4, 8], "{name}");
         assert_eq!(ds.read_raw::<u16>().unwrap(), expect, "{name}");
     }
     for name in ["grid", "packed_grid"] {
@@ -129,6 +131,8 @@ fn fill_value_bytes_follow_the_declared_byte_order() {
         signed: false,
         bit_offset: 0,
         bit_precision: 12,
+        lsb_pad: BitPad::Zero,
+        msb_pad: BitPad::Zero,
     };
     {
         let mut w = SwmrFileWriter::create_with_locking(&path, FileLocking::Disabled).unwrap();
@@ -138,7 +142,7 @@ fn fill_value_bytes_follow_the_declared_byte_order() {
                 be.clone(),
                 &[2, 4],
                 &[1, 4],
-                FilterPipeline::nbit(&be, 4),
+                FilterPipeline::nbit(),
             )
             .unwrap();
         let typed = w

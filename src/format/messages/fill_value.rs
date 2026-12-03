@@ -177,8 +177,146 @@ impl FillValueMessage {
 
     // ------------------------------------------------------------------ decode
 
-    /// Decode a fill-value message of version 1, 2, or 3.
+    /// Decode a fill-value message of version 1, 2, or 3. A message that
+    /// gives its value a negative size is refused.
     pub fn decode(buf: &[u8]) -> FormatResult<(Self, usize)> {
+        let (fill, used) = DecodedFill::decode(buf)?;
+        let (fill_defined, fill_value) = match fill.state {
+            FillState::Undefined => (0, None),
+            FillState::Default => (1, None),
+            FillState::User(value) => (2, Some(value)),
+            FillState::Invalid(size) => return Err(negative_size(size)),
+        };
+        Ok((
+            Self {
+                alloc_time: fill.alloc_time,
+                fill_write_time: fill.fill_write_time,
+                fill_defined,
+                fill_value,
+            },
+            used,
+        ))
+    }
+}
+
+/// What a decoded fill-value message leaves unwritten storage reading as,
+/// as `H5P_is_fill_value_defined` classifies it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum FillState {
+    /// `H5D_FILL_VALUE_UNDEFINED`.
+    Undefined,
+    /// `H5D_FILL_VALUE_DEFAULT`: zeros.
+    Default,
+    /// `H5D_FILL_VALUE_USER_DEFINED`: one element.
+    User(Vec<u8>),
+    /// `H5D_FILL_VALUE_ERROR`: a version-1/2 value defined with a negative
+    /// size other than -1. libhdf5 keeps the message and opens the dataset,
+    /// then fails whatever needs the value.
+    Invalid(i32),
+}
+
+impl FillState {
+    /// One element of what unwritten storage reads back as; `None` is zeros.
+    pub(crate) fn element(&self) -> FormatResult<Option<&[u8]>> {
+        match self {
+            Self::Undefined | Self::Default => Ok(None),
+            Self::User(value) => Ok(Some(value)),
+            Self::Invalid(size) => Err(negative_size(*size)),
+        }
+    }
+
+    pub(crate) fn into_fill(self) -> FormatResult<Fill> {
+        match self {
+            Self::Undefined => Ok(Fill::Undefined),
+            Self::Default => Ok(Fill::Default),
+            Self::User(value) => Ok(Fill::User(value)),
+            Self::Invalid(size) => Err(negative_size(size)),
+        }
+    }
+}
+
+/// A dataset's fill value as its writer keeps it: a [`FillState`] that holds
+/// a value it can use.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub(crate) enum Fill {
+    Undefined,
+    #[default]
+    Default,
+    User(Vec<u8>),
+}
+
+impl Fill {
+    /// One element of the fill; `None` is zeros.
+    pub(crate) fn element(&self) -> Option<&[u8]> {
+        match self {
+            Self::User(value) => Some(value),
+            Self::Undefined | Self::Default => None,
+        }
+    }
+}
+
+pub(crate) fn negative_size(size: i32) -> FormatError {
+    FormatError::InvalidData(format!("fill value size {size} is negative"))
+}
+
+/// A fill-value message as a dataset's reader keeps it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct DecodedFill {
+    pub(crate) alloc_time: u8,
+    pub(crate) fill_write_time: u8,
+    pub(crate) state: FillState,
+}
+
+impl DecodedFill {
+    /// What `H5D__open_oid` (H5Dint.c:1792-1830) makes of a dataset whose
+    /// header has no fill value message: the old message's value
+    /// (`H5O__fill_old_decode`) allocated late, or no value at the layout's
+    /// default allocation time. A value of size 0 is undefined either way.
+    pub(crate) fn without_message(
+        old: Option<&[u8]>,
+        layout: &super::data_layout::DataLayoutMessage,
+        element_size: u32,
+    ) -> FormatResult<Self> {
+        let Some(buf) = old else {
+            return Ok(Self {
+                alloc_time: layout.default_alloc_time(),
+                fill_write_time: FILL_TIME_IFSET,
+                state: FillState::Undefined,
+            });
+        };
+        let size = buf
+            .get(..4)
+            .map(|b| u32::from_le_bytes(b.try_into().unwrap()))
+            .ok_or(FormatError::BufferTooShort {
+                needed: 4,
+                available: buf.len(),
+            })?;
+        let state = if size == 0 {
+            FillState::Undefined
+        } else {
+            let value = buf[4..]
+                .get(..size as usize)
+                .ok_or(FormatError::BufferTooShort {
+                    needed: size as usize,
+                    available: buf.len() - 4,
+                })?;
+            if size != element_size {
+                return Err(FormatError::InvalidData(format!(
+                    "old fill value size {size} is not the datatype's {element_size}"
+                )));
+            }
+            FillState::User(value.to_vec())
+        };
+        Ok(Self {
+            alloc_time: ALLOC_TIME_LATE,
+            fill_write_time: FILL_TIME_IFSET,
+            state,
+        })
+    }
+
+    /// Decode a fill-value message of version 1, 2, or 3
+    /// (`H5O__fill_new_decode`).
+    pub(crate) fn decode(buf: &[u8]) -> FormatResult<(Self, usize)> {
         if buf.is_empty() {
             return Err(FormatError::BufferTooShort {
                 needed: 1,
@@ -205,46 +343,42 @@ impl FillValueMessage {
         let defined_byte = buf[3];
 
         let mut pos = 4;
-        let mut fill_value = None;
-        if defined_byte != 0 {
+        let state = if defined_byte == 0 {
+            FillState::Undefined
+        } else {
             if buf.len() < pos + 4 {
                 return Err(FormatError::BufferTooShort {
                     needed: pos + 4,
                     available: buf.len(),
                 });
             }
-            let size =
-                u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
+            // Signed in these two versions (`INT32DECODE`); version 3's is not.
+            let size = i32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]);
             pos += 4;
-            if size > 0 {
-                if buf.len() < pos + size {
-                    return Err(FormatError::BufferTooShort {
-                        needed: pos + size,
-                        available: buf.len(),
-                    });
+            match size {
+                0 => FillState::Default,
+                -1 => FillState::Undefined,
+                ..=-2 => FillState::Invalid(size),
+                _ => {
+                    let size = size as usize;
+                    if buf.len() < pos + size {
+                        return Err(FormatError::BufferTooShort {
+                            needed: pos + size,
+                            available: buf.len(),
+                        });
+                    }
+                    let value = buf[pos..pos + size].to_vec();
+                    pos += size;
+                    FillState::User(value)
                 }
-                fill_value = Some(buf[pos..pos + size].to_vec());
-                pos += size;
             }
-        }
-
-        // Normalize `fill_defined` onto this crate's tri-state: an explicit
-        // non-empty value is "user-defined", any other defined message is
-        // "default zero fill", an undefined message is "undefined".
-        let fill_defined = if fill_value.is_some() {
-            2
-        } else if defined_byte != 0 {
-            1
-        } else {
-            0
         };
 
         Ok((
             Self {
                 alloc_time,
                 fill_write_time,
-                fill_defined,
-                fill_value,
+                state,
             },
             pos,
         ))
@@ -268,13 +402,13 @@ impl FillValueMessage {
         let fill_write_time = (flags >> FLAG_SHIFT_FILL) & FLAG_MASK_FILL;
 
         let mut pos = 2;
-        let (fill_defined, fill_value) = if flags & FLAG_UNDEFINED != 0 {
+        let state = if flags & FLAG_UNDEFINED != 0 {
             if flags & FLAG_HAVE_VALUE != 0 {
                 return Err(FormatError::InvalidData(
                     "fill-value message sets both the undefined and have-value flags".into(),
                 ));
             }
-            (0, None)
+            FillState::Undefined
         } else if flags & FLAG_HAVE_VALUE != 0 {
             if buf.len() < pos + 4 {
                 return Err(FormatError::BufferTooShort {
@@ -285,25 +419,18 @@ impl FillValueMessage {
             let size =
                 u32::from_le_bytes([buf[pos], buf[pos + 1], buf[pos + 2], buf[pos + 3]]) as usize;
             pos += 4;
-            if buf.len() < pos + size {
-                return Err(FormatError::BufferTooShort {
-                    needed: pos + size,
-                    available: buf.len(),
-                });
-            }
-            let data = buf[pos..pos + size].to_vec();
+            let data = crate::format::bytes::bytes_at(buf, pos, size)?.to_vec();
             pos += size;
-            (2, Some(data))
+            FillState::User(data)
         } else {
-            (1, None)
+            FillState::Default
         };
 
         Ok((
             Self {
                 alloc_time,
                 fill_write_time,
-                fill_defined,
-                fill_value,
+                state,
             },
             pos,
         ))
@@ -527,6 +654,28 @@ mod tests {
     }
 
     #[test]
+    fn decode_version_2_negative_size() {
+        let undefined = [2u8, 2, 2, 1, 0xFF, 0xFF, 0xFF, 0xFF];
+        let (fill, used) = DecodedFill::decode(&undefined).unwrap();
+        assert_eq!((fill.state, used), (FillState::Undefined, 8));
+        let (msg, _) = FillValueMessage::decode(&undefined).unwrap();
+        assert_eq!((msg.fill_defined, msg.fill_value), (0, None));
+
+        let negative = [2u8, 2, 2, 1, 0x00, 0x00, 0x00, 0xFF];
+        let (fill, used) = DecodedFill::decode(&negative).unwrap();
+        assert_eq!((&fill.state, used), (&FillState::Invalid(-0x0100_0000), 8));
+        assert!(fill.state.element().is_err());
+        assert!(FillValueMessage::decode(&negative).is_err());
+
+        // Version 3's size is unsigned: the same bytes ask for 4 GiB of value.
+        let v3 = [3u8, FLAG_HAVE_VALUE, 0xFF, 0xFF, 0xFF, 0xFF];
+        assert!(matches!(
+            DecodedFill::decode(&v3).unwrap_err(),
+            FormatError::BufferTooShort { .. }
+        ));
+    }
+
+    #[test]
     fn decode_v3_truncated_data() {
         // HAVE_VALUE, size=4, but only 2 bytes of data.
         let buf = [3u8, FLAG_HAVE_VALUE, 4, 0, 0, 0, 0xAA, 0xBB];
@@ -591,5 +740,18 @@ mod tests {
         assert_eq!(buf, vec![0x02, 0x02, 0x01, 0x00]);
         let (back, _) = FillValueMessage::decode(&buf).unwrap();
         assert_eq!(back, FillValueMessage::undefined());
+    }
+
+    #[test]
+    fn an_old_message_of_size_zero_is_undefined_and_a_wrong_size_is_refused() {
+        let layout = super::super::data_layout::DataLayoutMessage::Contiguous {
+            address: crate::format::UNDEF_ADDR,
+            size: 4,
+        };
+        let empty = DecodedFill::without_message(Some(&[0, 0, 0, 0]), &layout, 4).unwrap();
+        assert_eq!(empty.state, FillState::Undefined);
+        assert_eq!(empty.alloc_time, ALLOC_TIME_LATE);
+        assert!(DecodedFill::without_message(Some(&[2, 0, 0, 0, 7, 0]), &layout, 4).is_err());
+        assert!(DecodedFill::without_message(Some(&[4, 0, 0, 0, 7, 0]), &layout, 4).is_err());
     }
 }

@@ -1,0 +1,147 @@
+earliest open ./g/./d -> /g/d [0, 1, 2]
+earliest open g//d -> /g/d [0, 1, 2]
+earliest open g/d/ -> /g/d [0, 1, 2]
+earliest open /g/./sub/ -> /g/sub ['e']
+earliest open g/sub//e -> /g/sub/e [0, 1]
+earliest open ./g -> /g ['d', 'empty', 'sub']
+earliest open g/. -> /g ['d', 'empty', 'sub']
+earliest open . -> / ['g', 'x']
+earliest open / -> / ['g', 'x']
+earliest open // -> / ['g', 'x']
+earliest open /. -> / ['g', 'x']
+earliest open ./ -> / ['g', 'x']
+earliest open g/sub/./e/ -> /g/sub/e [0, 1]
+earliest gopen /g/sub -> /g/sub ['e']
+earliest gopen /g/d -> /g/d [0, 1, 2]
+earliest gopen ./sub -> /g/sub ['e']
+earliest gopen sub/ -> /g/sub ['e']
+earliest gopen sub//e -> /g/sub/e [0, 1]
+earliest gopen / -> / ['g', 'x']
+earliest gopen /x -> /x [7, 8]
+earliest gopen . -> /g ['d', 'empty', 'sub']
+earliest gopen ./d -> /g/d [0, 1, 2]
+earliest open g/empty -> /g/empty ['d', 'empty', 'sub']
+earliest open g/empty/d -> /g/empty/d [0, 1, 2]
+earliest open g/empty/sub/e -> /g/empty/sub/e [0, 1]
+earliest open g/empty/. -> /g/empty ['d', 'empty', 'sub']
+earliest open g/empty/empty/sub -> /g/empty/empty/sub ['e']
+earliest gref d -> /g/d [0, 1, 2]
+earliest gref ./sub -> /g/sub ['e']
+earliest gref /x -> /x [7, 8]
+earliest gref . -> /g ['d', 'empty', 'sub']
+earliest gref sub//e/ -> /g/sub/e [0, 1]
+earliest gref / -> / ['g', 'x']
+earliest gref ../x -> ERR
+earliest gref nope -> ERR
+earliest cg ./a -> ok /a:h,/g:h,/g/d:h,/g/empty:s,/g/sub:h,/g/sub/e:h,/x:h
+earliest cg b/ -> ok /b:h,/g:h,/g/d:h,/g/empty:s,/g/sub:h,/g/sub/e:h,/x:h
+earliest cg g//c -> ok /g:h,/g/c:h,/g/d:h,/g/empty:s,/g/sub:h,/g/sub/e:h,/x:h
+earliest cg g/./c/ -> ok /g:h,/g/c:h,/g/d:h,/g/empty:s,/g/sub:h,/g/sub/e:h,/x:h
+earliest cg g/. -> ERR
+earliest cg . -> ERR
+earliest gcg /g/abs -> ok /g:h,/g/abs:h,/g/d:h,/g/empty:s,/g/sub:h,/g/sub/e:h,/x:h
+earliest gcg ./rel -> ok /g:h,/g/d:h,/g/empty:s,/g/rel:h,/g/sub:h,/g/sub/e:h,/x:h
+earliest gcg rel/ -> ok /g:h,/g/d:h,/g/empty:s,/g/rel:h,/g/sub:h,/g/sub/e:h,/x:h
+earliest gcg /top -> ok /g:h,/g/d:h,/g/empty:s,/g/sub:h,/g/sub/e:h,/top:h,/x:h
+earliest ds ./y/ -> ok /g:h,/g/d:h,/g/empty:s,/g/sub:h,/g/sub/e:h,/x:h,/y:h
+earliest ds g//y -> ok /g:h,/g/d:h,/g/empty:s,/g/sub:h,/g/sub/e:h,/g/y:h,/x:h
+earliest gds /g/y -> ok /g:h,/g/d:h,/g/empty:s,/g/sub:h,/g/sub/e:h,/g/y:h,/x:h
+earliest gds /y -> ok /g:h,/g/d:h,/g/empty:s,/g/sub:h,/g/sub/e:h,/x:h,/y:h
+earliest gds ./y -> ok /g:h,/g/d:h,/g/empty:s,/g/sub:h,/g/sub/e:h,/g/y:h,/x:h
+earliest soft ./s /g -> ok /g:h,/g/d:h,/g/empty:s,/g/sub:h,/g/sub/e:h,/s:s,/x:h
+earliest soft g//s/ /x -> ok /g:h,/g/d:h,/g/empty:s,/g/s:s,/g/sub:h,/g/sub/e:h,/x:h
+earliest gsoft /g/s /g/d -> ok /g:h,/g/d:h,/g/empty:s,/g/s:s,/g/sub:h,/g/sub/e:h,/x:h
+earliest gsoft /s d -> ok /g:h,/g/d:h,/g/empty:s,/g/sub:h,/g/sub/e:h,/s:s,/x:h
+earliest hard ./h/ /g/d -> ok /g:h,/g/d:h,/g/empty:s,/g/sub:h,/g/sub/e:h,/h:h,/x:h
+earliest hard g//h ./x -> ok /g:h,/g/d:h,/g/empty:s,/g/h:h,/g/sub:h,/g/sub/e:h,/x:h
+earliest ghard /g/h /x -> ok /g:h,/g/d:h,/g/empty:s,/g/h:h,/g/sub:h,/g/sub/e:h,/x:h
+earliest ghard /h /g/d -> ok /g:h,/g/d:h,/g/empty:s,/g/sub:h,/g/sub/e:h,/h:h,/x:h
+earliest ghard /h d -> ok /g:h,/g/d:h,/g/empty:s,/g/sub:h,/g/sub/e:h,/h:h,/x:h
+earliest ghard h ./sub/e -> ok /g:h,/g/d:h,/g/empty:s,/g/h:h,/g/sub:h,/g/sub/e:h,/x:h
+earliest deld /x -> ok /g:h,/g/d:h,/g/empty:s,/g/sub:h,/g/sub/e:h
+earliest deld x/ -> ok /g:h,/g/d:h,/g/empty:s,/g/sub:h,/g/sub/e:h
+earliest deld ./x -> ok /g:h,/g/d:h,/g/empty:s,/g/sub:h,/g/sub/e:h
+earliest deld //x -> ok /g:h,/g/d:h,/g/empty:s,/g/sub:h,/g/sub/e:h
+earliest deld g//d -> ok /g:h,/g/empty:s,/g/sub:h,/g/sub/e:h,/x:h
+earliest deld ./g/d/ -> ok /g:h,/g/empty:s,/g/sub:h,/g/sub/e:h,/x:h
+earliest delg /g -> ok /x:h
+earliest delg /g/ -> ok /x:h
+earliest delg ./g -> ok /x:h
+earliest delg g/./sub -> ok /g:h,/g/d:h,/g/empty:s,/x:h
+earliest delg / -> ERR
+earliest delg . -> ERR
+earliest dell /x -> ok /g:h,/g/d:h,/g/empty:s,/g/sub:h,/g/sub/e:h
+earliest dell //g//sub// -> ok /g:h,/g/d:h,/g/empty:s,/x:h
+earliest dell g/. -> ERR
+earliest dell / -> ERR
+latest open ./g/./d -> /g/d [0, 1, 2]
+latest open g//d -> /g/d [0, 1, 2]
+latest open g/d/ -> /g/d [0, 1, 2]
+latest open /g/./sub/ -> /g/sub ['e']
+latest open g/sub//e -> /g/sub/e [0, 1]
+latest open ./g -> /g ['d', 'sub']
+latest open g/. -> /g ['d', 'sub']
+latest open . -> / ['g', 'x']
+latest open / -> / ['g', 'x']
+latest open // -> / ['g', 'x']
+latest open /. -> / ['g', 'x']
+latest open ./ -> / ['g', 'x']
+latest open g/sub/./e/ -> /g/sub/e [0, 1]
+latest gopen /g/sub -> /g/sub ['e']
+latest gopen /g/d -> /g/d [0, 1, 2]
+latest gopen ./sub -> /g/sub ['e']
+latest gopen sub/ -> /g/sub ['e']
+latest gopen sub//e -> /g/sub/e [0, 1]
+latest gopen / -> / ['g', 'x']
+latest gopen /x -> /x [7, 8]
+latest gopen . -> /g ['d', 'sub']
+latest gopen ./d -> /g/d [0, 1, 2]
+latest gref d -> /g/d [0, 1, 2]
+latest gref ./sub -> /g/sub ['e']
+latest gref /x -> /x [7, 8]
+latest gref . -> /g ['d', 'sub']
+latest gref sub//e/ -> /g/sub/e [0, 1]
+latest gref / -> / ['g', 'x']
+latest gref ../x -> ERR
+latest gref nope -> ERR
+latest cg ./a -> ok /a:h,/g:h,/g/d:h,/g/sub:h,/g/sub/e:h,/x:h
+latest cg b/ -> ok /b:h,/g:h,/g/d:h,/g/sub:h,/g/sub/e:h,/x:h
+latest cg g//c -> ok /g:h,/g/c:h,/g/d:h,/g/sub:h,/g/sub/e:h,/x:h
+latest cg g/./c/ -> ok /g:h,/g/c:h,/g/d:h,/g/sub:h,/g/sub/e:h,/x:h
+latest cg g/. -> ERR
+latest cg . -> ERR
+latest gcg /g/abs -> ok /g:h,/g/abs:h,/g/d:h,/g/sub:h,/g/sub/e:h,/x:h
+latest gcg ./rel -> ok /g:h,/g/d:h,/g/rel:h,/g/sub:h,/g/sub/e:h,/x:h
+latest gcg rel/ -> ok /g:h,/g/d:h,/g/rel:h,/g/sub:h,/g/sub/e:h,/x:h
+latest gcg /top -> ok /g:h,/g/d:h,/g/sub:h,/g/sub/e:h,/top:h,/x:h
+latest ds ./y/ -> ok /g:h,/g/d:h,/g/sub:h,/g/sub/e:h,/x:h,/y:h
+latest ds g//y -> ok /g:h,/g/d:h,/g/sub:h,/g/sub/e:h,/g/y:h,/x:h
+latest gds /g/y -> ok /g:h,/g/d:h,/g/sub:h,/g/sub/e:h,/g/y:h,/x:h
+latest gds /y -> ok /g:h,/g/d:h,/g/sub:h,/g/sub/e:h,/x:h,/y:h
+latest gds ./y -> ok /g:h,/g/d:h,/g/sub:h,/g/sub/e:h,/g/y:h,/x:h
+latest soft ./s /g -> ok /g:h,/g/d:h,/g/sub:h,/g/sub/e:h,/s:s,/x:h
+latest soft g//s/ /x -> ok /g:h,/g/d:h,/g/s:s,/g/sub:h,/g/sub/e:h,/x:h
+latest gsoft /g/s /g/d -> ok /g:h,/g/d:h,/g/s:s,/g/sub:h,/g/sub/e:h,/x:h
+latest gsoft /s d -> ok /g:h,/g/d:h,/g/sub:h,/g/sub/e:h,/s:s,/x:h
+latest hard ./h/ /g/d -> ok /g:h,/g/d:h,/g/sub:h,/g/sub/e:h,/h:h,/x:h
+latest hard g//h ./x -> ok /g:h,/g/d:h,/g/h:h,/g/sub:h,/g/sub/e:h,/x:h
+latest ghard /g/h /x -> ok /g:h,/g/d:h,/g/h:h,/g/sub:h,/g/sub/e:h,/x:h
+latest ghard /h /g/d -> ok /g:h,/g/d:h,/g/sub:h,/g/sub/e:h,/h:h,/x:h
+latest ghard /h d -> ok /g:h,/g/d:h,/g/sub:h,/g/sub/e:h,/h:h,/x:h
+latest ghard h ./sub/e -> ok /g:h,/g/d:h,/g/h:h,/g/sub:h,/g/sub/e:h,/x:h
+latest deld /x -> ok /g:h,/g/d:h,/g/sub:h,/g/sub/e:h
+latest deld x/ -> ok /g:h,/g/d:h,/g/sub:h,/g/sub/e:h
+latest deld ./x -> ok /g:h,/g/d:h,/g/sub:h,/g/sub/e:h
+latest deld //x -> ok /g:h,/g/d:h,/g/sub:h,/g/sub/e:h
+latest deld g//d -> ok /g:h,/g/sub:h,/g/sub/e:h,/x:h
+latest deld ./g/d/ -> ok /g:h,/g/sub:h,/g/sub/e:h,/x:h
+latest delg /g -> ok /x:h
+latest delg /g/ -> ok /x:h
+latest delg ./g -> ok /x:h
+latest delg g/./sub -> ok /g:h,/g/d:h,/x:h
+latest delg / -> ERR
+latest delg . -> ERR
+latest dell /x -> ok /g:h,/g/d:h,/g/sub:h,/g/sub/e:h
+latest dell //g//sub// -> ok /g:h,/g/d:h,/x:h
+latest dell g/. -> ERR
+latest dell / -> ERR

@@ -32,6 +32,7 @@
 //!   [if num_cd_values is odd: 4 bytes padding]
 //! ```
 
+use crate::format::messages::datatype::DatatypeMessage;
 use crate::format::shuffle::{
     bitshuffle_block_into, bitunshuffle_block_into, trans_byte_elem, untrans_byte_elem,
     BitshuffleScratch,
@@ -53,6 +54,9 @@ pub const FILTER_BSHUF: u16 = 32008;
 /// Bitshuffle compression sub-option (`cd_values[4]`): apply LZ4 after the
 /// bit transpose. Matches `BSHUF_H5_COMPRESS_LZ4` in the canonical filter.
 pub const BSHUF_COMPRESS_LZ4: u32 = 2;
+/// `BSHUF_H5_COMPRESS_ZSTD` (lib/bitshuffle/src/bshuf_h5filter.h:47,
+/// hdf5plugin v6.0.0).
+const BSHUF_COMPRESS_ZSTD: u32 = 3;
 pub const FILTER_ZFP: u16 = 32013;
 pub const FILTER_ZSTD: u16 = 32015;
 pub const FILTER_JPEG: u16 = 32019;
@@ -77,18 +81,19 @@ pub const FLAG_OPTIONAL: u16 = 1;
 /// `H5Pset_fletcher32`.
 pub const FLAG_MANDATORY: u16 = 0;
 
-/// The name libhdf5 registers a filter under, for the filters libhdf5
-/// registers itself — the `H5Z_class2_t` name field of `H5Z_DEFLATE`,
-/// `H5Z_SHUFFLE`, `H5Z_FLETCHER32`, `H5Z_SZIP`, `H5Z_NBIT` and
-/// `H5Z_SCALEOFFSET`.
-///
-/// Only these. Everything at or above `H5Z_FILTER_RESERVED` (256,
-/// H5Zpublic.h:84) is a third-party filter whose registered name belongs to
-/// the plugin that registers it, and this crate does not know what the reader
-/// on the other side will have loaded — a guessed name would be a claim about
-/// someone else's plugin. `None` is what a version-1 pipeline writes as a
-/// zero name length, exactly as `H5O__pline_encode` does when `H5Z_find`
-/// resolves nothing.
+/// The name a filter is registered under: libhdf5's own (the `H5Z_class2_t`
+/// name of `H5Z_DEFLATE`, `H5Z_SHUFFLE`, `H5Z_FLETCHER32`, `H5Z_SZIP`,
+/// `H5Z_NBIT` and `H5Z_SCALEOFFSET`), h5py 3.15.1's LZF (lzf/lzf_filter.c:75),
+/// and each plugin hdf5plugin 6.0.0 registers (lib/bitshuffle/src/
+/// bshuf_h5filter.c:243, lib/hdf5-blosc/src/blosc_filter.c:50,
+/// lib/HDF5-Blosc2/src/blosc2_filter.c:73, lib/H5Zbzip2_plugin.c:20,
+/// lib/LZ4/H5Zlz4.c:48, lib/HDF5Plugin-Zstandard/zstd_h5plugin.c:68,
+/// lib/H5Z-ZFP/src/H5Zzfp.c:106-108, lib/SZ/hdf5-filter/H5Z-SZ/src/H5Z_SZ.c:30,
+/// lib/SZ3/tools/H5Z-SZ3/src/H5Z_SZ3.cpp:34, lib/H5Z-SPERR/src/h5z-sperr.c:568,
+/// lib/fcidecomp/src/fcidecomp/fcicomp-H5Zjpegls/src/H5Zjpegls.c:41).
+/// `H5O__pline_encode` writes it when the message carries no name of its own
+/// (H5Opline.c:310-315 at eeba6ab8); `None`, a zero name length, is what it
+/// writes when `H5Z_find` resolves nothing.
 fn registered_name(id: u16) -> Option<&'static str> {
     match id {
         FILTER_DEFLATE => Some("deflate"),
@@ -97,8 +102,58 @@ fn registered_name(id: u16) -> Option<&'static str> {
         FILTER_SZIP => Some("szip"),
         FILTER_NBIT => Some("nbit"),
         FILTER_SCALEOFFSET => Some("scaleoffset"),
+        FILTER_BZIP2 => Some("bzip2"),
+        FILTER_LZF => Some("lzf"),
+        FILTER_BLOSC => Some("blosc"),
+        FILTER_LZ4 => {
+            Some("HDF5 lz4 filter; see http://www.hdfgroup.org/services/contributions.html")
+        }
+        FILTER_BSHUF => Some("bitshuffle; see https://github.com/kiyo-masui/bitshuffle"),
+        FILTER_ZFP => Some("H5Z-ZFP-1.1.1 (ZFP-1.0.1)"),
+        FILTER_ZSTD => Some("Zstandard compression: http://www.zstd.net"),
+        32017 => Some("SZ compressor/decompressor for floating-point data."),
+        32018 => Some("HDF5 JPEG-LS filter"),
+        32024 => Some("SZ3 compressor/decompressor for floating-point data."),
+        FILTER_BLOSC2 => Some("blosc2"),
+        32028 => Some("H5Z-SPERR"),
         _ => None,
     }
+}
+
+/// The compressor of [`FilterPipeline::blosc`] — hdf5plugin's `Blosc`
+/// `cname` (src/hdf5plugin/_filters.py:188-195, hdf5plugin v6.0.0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BloscCompressor {
+    BloscLz = 0,
+    Lz4 = 1,
+    Lz4Hc = 2,
+    Snappy = 3,
+    Zlib = 4,
+    Zstd = 5,
+}
+
+/// The shuffle of [`FilterPipeline::blosc`] — hdf5plugin's `Blosc`
+/// `shuffle` (src/hdf5plugin/_filters.py:176-182, hdf5plugin v6.0.0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BloscShuffle {
+    None = 0,
+    Byte = 1,
+    Bit = 2,
+}
+
+/// The scale type of [`FilterPipeline::scaleoffset`] —
+/// `H5Z_SO_scale_type_t` (H5Zpublic.h).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScaleType {
+    /// `H5Z_SO_FLOAT_DSCALE`: a float, keeping `scale_factor` decimal digits.
+    FloatDScale = 0,
+    /// `H5Z_SO_FLOAT_ESCALE`: a float scaled by exponent, which the filter
+    /// refuses to run (H5Zscaleoffset.c:1177), so an optional one is
+    /// skipped on every chunk.
+    FloatEScale = 1,
+    /// `H5Z_SO_INT`: an integer, packed to `scale_factor` bits (0: as few
+    /// as each chunk needs).
+    Int = 2,
 }
 
 /// A single filter in the pipeline.
@@ -110,6 +165,14 @@ pub struct Filter {
     pub flags: u16,
     /// Client data values (filter-specific parameters).
     pub cd_values: Vec<u32>,
+    /// The filter's name as `H5Pget_filter2` reports it (H5Pocpl.c:1150-1167
+    /// at eeba6ab8): the one its pipeline message stores, read up to the NUL
+    /// as `H5O__pline_decode` reads it (H5Opline.c:190-210), else the one the
+    /// filter registers under; `None` for an unregistered filter that stores
+    /// none. A filter built in code may leave it `None`: a message is written
+    /// with this name or, without one, the registered one, as
+    /// `H5O__pline_encode` writes it (H5Opline.c:305-317).
+    pub name: Option<String>,
 }
 
 /// A pipeline of data filters applied to chunk data.
@@ -119,6 +182,27 @@ pub struct FilterPipeline {
     pub filters: Vec<Filter>,
 }
 
+impl Filter {
+    /// A filter of `id` named as it registers, as `H5Pget_filter2` names one
+    /// a `H5Pset_*` call appended.
+    fn registered(id: u16, flags: u16, cd_values: Vec<u32>) -> Self {
+        Self {
+            id,
+            flags,
+            cd_values,
+            name: registered_name(id).map(String::from),
+        }
+    }
+
+    /// The name a pipeline message gives the filter: its own, else the one it
+    /// registers under, as `H5O__pline_encode` picks it (H5Opline.c:305-317
+    /// at eeba6ab8), up to the NUL `strlen` stops at.
+    fn stored_name(&self) -> Option<&str> {
+        let name = self.name.as_deref().or_else(|| registered_name(self.id))?;
+        name.split('\0').next()
+    }
+}
+
 impl FilterPipeline {
     /// Create a pipeline with a single deflate (gzip) filter.
     ///
@@ -126,15 +210,15 @@ impl FilterPipeline {
     /// compression, 9 is maximum compression. The HDF5 default is 6.
     pub fn deflate(level: u32) -> Self {
         Self {
-            filters: vec![Filter {
-                id: FILTER_DEFLATE,
-                flags: FLAG_OPTIONAL, // H5Pset_deflate (H5Pocpl.c)
-                cd_values: vec![level],
-            }],
+            filters: vec![Filter::registered(
+                FILTER_DEFLATE,
+                FLAG_OPTIONAL, // H5Pset_deflate (H5Pocpl.c)
+                vec![level],
+            )],
         }
     }
 
-    /// Create a pipeline with a single shuffle filter.
+    /// Create a pipeline with a single shuffle filter — `H5Pset_shuffle`.
     ///
     /// Shuffle reorders a chunk's bytes by their position within an element,
     /// gathering each element's first bytes together, then each element's
@@ -143,49 +227,36 @@ impl FilterPipeline {
     /// first stage before a compressor. `H5Pset_shuffle` sets it alone all the
     /// same, and libhdf5 stores the permuted bytes with no filter behind it.
     ///
-    /// `element_size` is the size of each data element in bytes; the filter
-    /// carries it as its one client-data value, since the raw chunk bytes do
-    /// not say where the element boundaries are.
-    pub fn shuffle(element_size: u32) -> Self {
+    /// The filter takes no value here: the element size it carries is the
+    /// dataset's, filled in when the dataset is created.
+    pub fn shuffle() -> Self {
         Self {
-            filters: vec![Filter {
-                id: FILTER_SHUFFLE,
-                flags: FLAG_OPTIONAL, // H5Pset_shuffle (H5Pdcpl.c)
-                cd_values: vec![element_size],
-            }],
+            filters: vec![Filter::registered(
+                FILTER_SHUFFLE,
+                FLAG_OPTIONAL, // H5Pset_shuffle (H5Pdcpl.c)
+                Vec::new(),
+            )],
         }
     }
 
     /// Create a pipeline with shuffle + deflate for better compression.
     ///
     /// Shuffle reorders bytes by position within elements, then deflate
-    /// compresses the shuffled stream. `element_size` is the size of
-    /// each data element in bytes.
-    pub fn shuffle_deflate(element_size: u32, level: u32) -> Self {
-        Self {
-            filters: vec![
-                Filter {
-                    id: FILTER_SHUFFLE,
-                    flags: FLAG_OPTIONAL,
-                    cd_values: vec![element_size],
-                },
-                Filter {
-                    id: FILTER_DEFLATE,
-                    flags: FLAG_OPTIONAL,
-                    cd_values: vec![level],
-                },
-            ],
-        }
+    /// compresses the shuffled stream at `level`.
+    pub fn shuffle_deflate(level: u32) -> Self {
+        let mut pipeline = Self::shuffle();
+        pipeline.filters.extend(Self::deflate(level).filters);
+        pipeline
     }
 
     /// Create a pipeline with a single LZ4 filter (registered filter 32004).
     pub fn lz4() -> Self {
         Self {
-            filters: vec![Filter {
-                id: FILTER_LZ4,
-                flags: FLAG_OPTIONAL, // dynamically registered filter (H5Pset_filter)
-                cd_values: vec![],
-            }],
+            filters: vec![Filter::registered(
+                FILTER_LZ4,
+                FLAG_OPTIONAL, // dynamically registered filter (H5Pset_filter)
+                vec![],
+            )],
         }
     }
 
@@ -194,184 +265,163 @@ impl FilterPipeline {
     /// `level` is the compression level (1-22, default 3).
     pub fn zstd(level: u32) -> Self {
         Self {
-            filters: vec![Filter {
-                id: FILTER_ZSTD,
-                flags: FLAG_OPTIONAL, // dynamically registered filter (H5Pset_filter)
-                cd_values: vec![level],
-            }],
+            filters: vec![Filter::registered(
+                FILTER_ZSTD,
+                FLAG_OPTIONAL, // dynamically registered filter (H5Pset_filter)
+                vec![level],
+            )],
         }
     }
 
+    /// Create a pipeline with a single blosc filter (registered filter 32001):
+    /// what `hdf5plugin.Blosc(cname, clevel, shuffle)` appends through h5py
+    /// (src/hdf5plugin/_filters.py:197-204, hdf5plugin v6.0.0; h5py 3.15.1
+    /// _hl/filters.py:299). The filter and format versions, the type size
+    /// and the chunk's bytes are filled in when the dataset is created.
+    /// `None` for a `level` past 9, which `Blosc` refuses.
+    pub fn blosc(compressor: BloscCompressor, level: u32, shuffle: BloscShuffle) -> Option<Self> {
+        (level <= 9).then(|| Self {
+            filters: vec![Filter::registered(
+                FILTER_BLOSC,
+                FLAG_OPTIONAL,
+                vec![0, 0, 0, 0, level, shuffle as u32, compressor as u32],
+            )],
+        })
+    }
+
     /// Create a pipeline with a single bitshuffle filter (registered filter
-    /// 32008), bit transpose only (no secondary compression).
-    ///
-    /// `element_size` is the size of each data element in bytes. The block
-    /// size is left at the canonical default (`cd_values[3] = 0`). Output is
-    /// byte-for-byte compatible with the canonical bitshuffle HDF5 filter, so
-    /// files written this way are readable by h5py / libhdf5.
-    pub fn bshuf(element_size: u32) -> Self {
+    /// 32008), bit transpose only (no secondary compression): what
+    /// `hdf5plugin.Bitshuffle(cname="none")` appends. The filter's version
+    /// and the element size are filled in when the dataset is created.
+    pub fn bshuf() -> Self {
         Self {
-            filters: vec![Filter {
-                id: FILTER_BSHUF,
-                flags: FLAG_OPTIONAL, // dynamically registered filter (H5Pset_filter)
-                // [major, minor, elem_size, block_size, compression]
-                cd_values: vec![0, 0, element_size, 0, 0],
-            }],
+            filters: vec![Filter::registered(
+                FILTER_BSHUF,
+                FLAG_OPTIONAL, // dynamically registered filter (H5Pset_filter)
+                // [block_size, compression]
+                vec![0, 0],
+            )],
         }
     }
 
     /// Create a pipeline with a single bitshuffle filter that applies LZ4
-    /// after the bit transpose (the "BSLZ4" encoding).
-    ///
-    /// `element_size` is the size of each data element in bytes. The block
-    /// size is left at the canonical default. Output is byte-for-byte
-    /// framing-compatible with the canonical bitshuffle HDF5 filter.
-    pub fn bshuf_lz4(element_size: u32) -> Self {
+    /// after the bit transpose (the "BSLZ4" encoding): what
+    /// `hdf5plugin.Bitshuffle()` appends. The filter's version and the
+    /// element size are filled in when the dataset is created.
+    pub fn bshuf_lz4() -> Self {
         Self {
-            filters: vec![Filter {
-                id: FILTER_BSHUF,
-                flags: FLAG_OPTIONAL, // dynamically registered filter (H5Pset_filter)
-                cd_values: vec![0, 0, element_size, 0, BSHUF_COMPRESS_LZ4],
-            }],
+            filters: vec![Filter::registered(
+                FILTER_BSHUF,
+                FLAG_OPTIONAL, // dynamically registered filter (H5Pset_filter)
+                vec![0, BSHUF_COMPRESS_LZ4],
+            )],
         }
     }
 
+    /// Create a pipeline with a single bitshuffle filter that applies
+    /// Zstandard at `level` after the bit transpose: what
+    /// `hdf5plugin.Bitshuffle(cname="zstd", clevel=level)` appends
+    /// (src/hdf5plugin/_filters.py:119-146, hdf5plugin v6.0.0). The filter's
+    /// version and the element size are filled in when the dataset is
+    /// created. `None` for a `level` past 22, which `Bitshuffle` refuses.
+    pub fn bshuf_zstd(level: u32) -> Option<Self> {
+        (level <= 22).then(|| Self {
+            filters: vec![Filter::registered(
+                FILTER_BSHUF,
+                FLAG_OPTIONAL,
+                vec![0, BSHUF_COMPRESS_ZSTD, level],
+            )],
+        })
+    }
+
     /// Create a pipeline with a single N-bit filter (`H5Z_FILTER_NBIT`, id 5)
-    /// for an atomic numeric datatype.
+    /// — `H5Pset_nbit`.
     ///
-    /// `dt` is the element datatype to pack (typically a reduced-precision
-    /// fixed-point type) and `d_nelmts` is the number of elements per chunk.
-    /// The `cd_values` tree mirrors libhdf5's `H5Z__set_local_nbit` for a
-    /// single atomic datatype:
-    /// `[nparms, need_not_compress, d_nelmts, NBIT_ATOMIC, size, order,
-    /// precision, offset]`. Pair this with
-    /// [`DatasetBuilder::datatype`](crate::dataset::DatasetBuilder::datatype) so the
-    /// stored datatype matches the filter parameters.
-    ///
-    /// Non-atomic datatypes are emitted with `need_not_compress = 1` (a
-    /// pass-through), matching libhdf5's handling of types it does not pack.
-    pub fn nbit(dt: &crate::format::messages::datatype::DatatypeMessage, d_nelmts: usize) -> Self {
-        use crate::format::messages::datatype::{ByteOrder, DatatypeMessage};
-        use crate::format::nbit_scaleoffset::{NBIT_ATOMIC, NBIT_ORDER_BE, NBIT_ORDER_LE};
-
-        let (size, order, precision, offset) = match dt {
-            DatatypeMessage::FixedPoint {
-                size,
-                byte_order,
-                bit_offset,
-                bit_precision,
-                ..
-            }
-            | DatatypeMessage::FloatingPoint {
-                size,
-                byte_order,
-                bit_offset,
-                bit_precision,
-                ..
-            } => {
-                let order = match byte_order {
-                    ByteOrder::LittleEndian => NBIT_ORDER_LE,
-                    ByteOrder::BigEndian => NBIT_ORDER_BE,
-                };
-                (*size, order, *bit_precision as u32, *bit_offset as u32)
-            }
-            // Non-atomic: full footprint, no packing.
-            other => {
-                let size = other.element_size();
-                (size, NBIT_ORDER_LE, size * 8, 0)
-            }
-        };
-
-        // A full-precision atomic (offset 0, precision == size*8) carries no
-        // savings, so libhdf5 flags it pass-through; reduced precision sets
-        // need_not_compress = 0 so the bit packing actually runs.
-        let need_not_compress = u32::from(offset == 0 && precision == size * 8);
-
+    /// The filter takes no value here: its whole parameter tree — the
+    /// elements of a chunk and the size, order, precision and offset of every
+    /// integer and float in the dataset's type — is filled in when the
+    /// dataset is created. Pair this with
+    /// [`DatasetBuilder::datatype`](crate::dataset::DatasetBuilder::datatype)
+    /// for a reduced-precision type, which is what the filter packs.
+    pub fn nbit() -> Self {
         Self {
-            filters: vec![Filter {
-                id: FILTER_NBIT,
-                flags: FLAG_OPTIONAL, // H5Pset_nbit (H5Pdcpl.c)
-                // [nparms, need_not_compress, d_nelmts, class, size, order,
-                //  precision, offset] — total 8 (3 base + 5 atomic).
-                cd_values: vec![
-                    8,
-                    need_not_compress,
-                    d_nelmts as u32,
-                    NBIT_ATOMIC,
-                    size,
-                    order,
-                    precision,
-                    offset,
-                ],
-            }],
+            filters: vec![Filter::registered(
+                FILTER_NBIT,
+                FLAG_OPTIONAL, // H5Pset_nbit (H5Pdcpl.c)
+                Vec::new(),
+            )],
         }
     }
 
     /// Create a pipeline with a single scale-offset filter
-    /// (`H5Z_FILTER_SCALEOFFSET`, id 6) for an atomic numeric datatype.
+    /// (`H5Z_FILTER_SCALEOFFSET`, id 6) — `H5Pset_scaleoffset`.
     ///
-    /// `d_nelmts` is the number of elements per chunk and `scale_factor` is
-    /// what `H5Pset_scaleoffset` takes: for an integer datatype the minimum
-    /// number of bits to store each offset (0 lets the filter work it out per
-    /// chunk), for a floating-point datatype the number of decimal digits to
-    /// keep. The `cd_values` layout mirrors `H5Z__set_local_scaleoffset`,
-    /// which fills all 20 entries; the fill value is left at zero and flagged
-    /// defined, which is what libhdf5 records for a dataset that never set
-    /// one.
-    ///
-    /// Only fixed-point and floating-point datatypes can be scale-offset
-    /// filtered; anything else returns `None`, as `H5Z__set_local_scaleoffset`
-    /// errors on it.
-    pub fn scaleoffset(
-        dt: &crate::format::messages::datatype::DatatypeMessage,
-        d_nelmts: usize,
-        scale_factor: i32,
-    ) -> Option<Self> {
-        use crate::format::messages::datatype::{ByteOrder, DatatypeMessage};
-        use crate::format::nbit_scaleoffset::{
-            SO_CLS_FLOAT, SO_CLS_INTEGER, SO_FLOAT_DSCALE, SO_INT, SO_ORDER_BE, SO_ORDER_LE,
-            SO_SGN_2, SO_SGN_NONE, SO_TOTAL_NPARMS,
-        };
-
-        let (scale_type, class, size, sign, byte_order) = match dt {
-            DatatypeMessage::FixedPoint {
-                size,
-                byte_order,
-                signed,
-                ..
-            } => (
-                SO_INT,
-                SO_CLS_INTEGER,
-                *size,
-                if *signed { SO_SGN_2 } else { SO_SGN_NONE },
-                *byte_order,
-            ),
-            DatatypeMessage::FloatingPoint {
-                size, byte_order, ..
-            } => (SO_FLOAT_DSCALE, SO_CLS_FLOAT, *size, 0, *byte_order),
-            _ => return None,
-        };
-        let order = match byte_order {
-            ByteOrder::LittleEndian => SO_ORDER_LE,
-            ByteOrder::BigEndian => SO_ORDER_BE,
-        };
-
-        let mut cd_values = vec![0u32; SO_TOTAL_NPARMS];
-        cd_values[0] = scale_type;
-        cd_values[1] = scale_factor as u32;
-        cd_values[2] = d_nelmts as u32;
-        cd_values[3] = class;
-        cd_values[4] = size;
-        cd_values[5] = sign;
-        cd_values[6] = order;
-        cd_values[7] = 1; // fill value defined, and it is the zero left below
+    /// For [`ScaleType::Int`] `scale_factor` is the minimum number of bits
+    /// to store each offset (0 lets the filter work it out per chunk); for
+    /// [`ScaleType::FloatDScale`] it is the number of decimal digits to keep.
+    /// The rest of the parameters — the elements of a chunk, the dataset
+    /// type's class, size, sign and order, and its fill value — are filled
+    /// in when the dataset is created, which refuses a type other than an
+    /// integer or a float. A negative `scale_factor` returns `None`, as
+    /// `H5Pset_scaleoffset` refuses it.
+    pub fn scaleoffset(scale_type: ScaleType, scale_factor: i32) -> Option<Self> {
+        let scale_factor = u32::try_from(scale_factor).ok()?;
         Some(Self {
-            filters: vec![Filter {
-                id: FILTER_SCALEOFFSET,
-                flags: FLAG_OPTIONAL, // H5Pset_scaleoffset (H5Pdcpl.c)
-                cd_values,
-            }],
+            filters: vec![Filter::registered(
+                FILTER_SCALEOFFSET,
+                FLAG_OPTIONAL, // H5Pset_scaleoffset (H5Pdcpl.c)
+                vec![scale_type as u32, scale_factor],
+            )],
         })
+    }
+
+    /// `H5Z_set_local` (H5Z.c:993 at eeba6ab8) for a dataset of `datatype`
+    /// chunked as `chunk_dims` with fill `fill`: each filter with a
+    /// set_local callback — shuffle, nbit, scaleoffset, szip, and the
+    /// bitshuffle, blosc, blosc2 and LZF plugins — gets the parameters it
+    /// derives from these after the ones its `H5Pset_*` call took. The
+    /// callback runs once for each filter in the pipeline (H5Z.c:785) and
+    /// changes the first filter of its id, as `H5Z_modify` does
+    /// (H5Z.c:1136). The callbacks see `datatype` as `H5D__init_type`
+    /// located it first (H5Dint.c:584).
+    pub(crate) fn set_local(
+        &mut self,
+        datatype: &DatatypeMessage,
+        chunk_dims: &[u64],
+        fill: &crate::format::messages::fill_value::Fill,
+    ) -> FormatResult<()> {
+        use crate::format::nbit_scaleoffset::{nbit_set_local, scaleoffset_set_local};
+        let datatype = &*datatype.located();
+        let npoints = || {
+            let n = chunk_dims.iter().product::<u64>();
+            u32::try_from(n).map_err(|_| {
+                FormatError::InvalidData(format!("a chunk of {n} elements overflows a parameter"))
+            })
+        };
+        for u in 0..self.filters.len() {
+            let id = self.filters[u].id;
+            let Some(filter) = self.filters.iter_mut().find(|f| f.id == id) else {
+                continue;
+            };
+            filter.cd_values = match id {
+                // `H5Z__set_local_shuffle` (H5Zshuffle.c:55-90).
+                FILTER_SHUFFLE => vec![datatype.element_size()],
+                FILTER_NBIT => nbit_set_local(datatype, npoints()?)?,
+                FILTER_SCALEOFFSET => {
+                    scaleoffset_set_local(&filter.cd_values, datatype, npoints()?, fill)?
+                }
+                FILTER_SZIP => {
+                    crate::format::szip::set_local(&filter.cd_values, datatype, chunk_dims)
+                        .map_err(|e| FormatError::InvalidData(format!("SZIP: {e}")))?
+                }
+                FILTER_BSHUF => bshuf_set_local(&filter.cd_values, datatype)?,
+                FILTER_BLOSC => blosc_set_local(&filter.cd_values, datatype, chunk_dims)?,
+                FILTER_BLOSC2 => blosc2_set_local(&filter.cd_values, datatype, chunk_dims)?,
+                FILTER_LZF => lzf_set_local(&filter.cd_values, datatype, chunk_dims)?,
+                _ => continue,
+            };
+        }
+        Ok(())
     }
 
     /// Create an empty pipeline (no filters).
@@ -400,11 +450,9 @@ impl FilterPipeline {
     /// are padded — the name to a multiple of 8 bytes, the array to an even
     /// number of values.
     ///
-    /// The name written is the one the filter is registered under
-    /// (`registered_name`), because that is what `H5O__pline_encode` reaches
-    /// for when the message carries none of its own. A filter this crate has
-    /// no registered name for gets a zero name length, which is what libhdf5
-    /// writes when `H5Z_find` does not resolve the id either.
+    /// The name written is the filter's own [`Filter::name`], else the one it
+    /// registers under. A filter with neither gets a zero name length, which
+    /// is what libhdf5 writes when `H5Z_find` does not resolve the id either.
     pub fn encode_v1(&self) -> Vec<u8> {
         let mut buf = Vec::with_capacity(64);
 
@@ -418,7 +466,7 @@ impl FilterPipeline {
             // The stored length counts the NUL terminator and is rounded up
             // to the 8-byte multiple the name is padded to (`H5O_ALIGN_OLD`,
             // H5Opkg.h:57).
-            let name = registered_name(f.id);
+            let name = f.stored_name();
             let name_len = name.map_or(0, |n| n.len() + 1);
             let padded_len = name_len.div_ceil(8) * 8;
             buf.extend_from_slice(&(padded_len as u16).to_le_bytes());
@@ -455,11 +503,12 @@ impl FilterPipeline {
             // Filter ID
             buf.extend_from_slice(&f.id.to_le_bytes());
 
-            // For filter IDs >= 256 (user-defined), a name string follows.
-            // Predefined filters (< 256) have no name.
+            // Only a filter at or above `H5Z_FILTER_RESERVED` has a name
+            // length and name (H5Opline.c:300 at eeba6ab8), unpadded.
+            let name = f.stored_name().filter(|_| f.id >= 256);
             if f.id >= 256 {
-                // Name length = 0 (no name for now)
-                buf.extend_from_slice(&0u16.to_le_bytes());
+                let name_len = name.map_or(0, |n| n.len() + 1);
+                buf.extend_from_slice(&(name_len as u16).to_le_bytes());
             }
 
             // Flags
@@ -467,6 +516,11 @@ impl FilterPipeline {
 
             // Number of client data values
             buf.extend_from_slice(&(f.cd_values.len() as u16).to_le_bytes());
+
+            if let Some(name) = name {
+                buf.extend_from_slice(name.as_bytes());
+                buf.push(0);
+            }
 
             // Client data values
             for &cd in &f.cd_values {
@@ -564,8 +618,17 @@ impl FilterPipeline {
             pos += 2;
 
             // Filter name. Version 1 always pads the name to a multiple
-            // of 8 bytes; version 2 stores it unpadded.
+            // of 8 bytes; version 2 stores it unpadded. The name runs to the
+            // first NUL in the rest of the message, wherever the length ends.
+            let mut name = None;
             if name_len > 0 {
+                let rest = buf.get(pos..).unwrap_or_default();
+                let Some(end) = rest.iter().position(|&b| b == 0) else {
+                    return Err(FormatError::InvalidData(
+                        "filter name not null terminated".into(),
+                    ));
+                };
+                name = Some(String::from_utf8_lossy(&rest[..end]).into_owned());
                 let stored_len = if version == 1 {
                     (name_len + 7) & !7
                 } else {
@@ -609,11 +672,166 @@ impl FilterPipeline {
                 id,
                 flags,
                 cd_values,
+                name: name.or_else(|| registered_name(id).map(String::from)),
             });
         }
 
         Ok((Self { filters }, pos))
     }
+}
+
+/// What a plugin's set_local reads of the pipeline: its `H5Pget_filter_by_id2`
+/// copies at most `room` values into a C array, and more than that hands
+/// `H5Pmodify_filter` values past the array's end.
+fn plugin_options(name: &str, user: &[u32], room: usize) -> FormatResult<Vec<u32>> {
+    if user.len() > room {
+        return Err(plugin_overflow(name, user.len(), room));
+    }
+    Ok(user.to_vec())
+}
+
+fn plugin_overflow(name: &str, n: usize, room: usize) -> FormatError {
+    FormatError::InvalidData(format!(
+        "{name}: {n} parameters, its set_local holds {room}"
+    ))
+}
+
+/// The plugins' `H5Tget_size(type)`, refused when zero.
+fn plugin_type_size(name: &str, datatype: &DatatypeMessage) -> FormatResult<u32> {
+    match datatype.element_size() {
+        0 => Err(FormatError::InvalidData(format!(
+            "{name}: invalid element size"
+        ))),
+        size => Ok(size),
+    }
+}
+
+/// `H5Tget_size` of an array's base type, of any other type itself
+/// (blosc_filter.c:110-119, blosc2_filter.c:136-145).
+fn plugin_base_size(datatype: &DatatypeMessage) -> u32 {
+    match datatype {
+        DatatypeMessage::Array { base, .. } => base.element_size(),
+        other => other.element_size(),
+    }
+}
+
+/// The bytes of a chunk, in the `unsigned int` the plugins compute it in,
+/// which keeps the low 32 bits.
+fn plugin_chunk_bytes(type_size: u32, chunk_dims: &[u64]) -> u32 {
+    let wide = chunk_dims
+        .iter()
+        .fold(u64::from(type_size), |b, &d| b.wrapping_mul(d));
+    wide as u32
+}
+
+/// `bshuf_h5_set_local` (bshuf_h5filter.c:29-95, hdf5plugin v6.0.0): the
+/// version and the element size, then the block size and compression the
+/// caller gave. A compression other than none, LZ4 or Zstandard is
+/// reported there but not refused.
+fn bshuf_set_local(user: &[u32], datatype: &DatatypeMessage) -> FormatResult<Vec<u32>> {
+    // BSHUF_VERSION_MAJOR, BSHUF_VERSION_MINOR (bitshuffle_core.h:50-51).
+    const VERSION: [u32; 2] = [0, 4];
+    let user = plugin_options("bitshuffle", user, 8)?;
+    let elem_size = plugin_type_size("bitshuffle", datatype)?;
+    if let Some(&block_size) = user.first() {
+        if block_size % 8 != 0 {
+            return Err(FormatError::InvalidData(format!(
+                "bitshuffle: invalid block size {block_size}"
+            )));
+        }
+    }
+    Ok(VERSION.into_iter().chain([elem_size]).chain(user).collect())
+}
+
+/// `blosc_set_local` (blosc_filter.c:76-142, hdf5plugin v6.0.0): the filter
+/// and blosc format versions, the type size blosc shuffles by, and the
+/// bytes of a chunk, before the caller's compression options.
+fn blosc_set_local(
+    user: &[u32],
+    datatype: &DatatypeMessage,
+    chunk_dims: &[u64],
+) -> FormatResult<Vec<u32>> {
+    // FILTER_BLOSC_VERSION (blosc_filter.h:12), BLOSC_VERSION_FORMAT
+    // (c-blosc blosc.h:29), BLOSC_MAX_TYPESIZE (blosc.h:43).
+    const VERSION: [u32; 2] = [2, 2];
+    const MAX_TYPESIZE: u32 = 255;
+    let mut values = plugin_options("blosc", user, 8)?;
+    values.resize(values.len().max(4), 0);
+    let type_size = plugin_type_size("blosc", datatype)?;
+    let base_size = match plugin_base_size(datatype) {
+        size if size > MAX_TYPESIZE => 1,
+        size => size,
+    };
+    values[..4].copy_from_slice(&[
+        VERSION[0],
+        VERSION[1],
+        base_size,
+        plugin_chunk_bytes(type_size, chunk_dims),
+    ]);
+    Ok(values)
+}
+
+/// `blosc2_set_local` (blosc2_filter.c:100-183, hdf5plugin v6.0.0): as
+/// blosc, but keeping the caller's slot 1 and a base type size over 255; a
+/// chunk of 2 to `BLOSC2_MAX_DIM` dimensions also gets the default
+/// compression options it lacks and its shape.
+fn blosc2_set_local(
+    user: &[u32],
+    datatype: &DatatypeMessage,
+    chunk_dims: &[u64],
+) -> FormatResult<Vec<u32>> {
+    // FILTER_BLOSC2_VERSION (blosc2_filter.h:11), BLOSC2_MAX_DIM (blosc2.h:93),
+    // DEFAULT_CLEVEL, DEFAULT_SHUFFLE, DEFAULT_COMPCODE (blosc2_filter.c:50-54).
+    const VERSION: u32 = 1;
+    const MAX_DIM: usize = 8;
+    const DEFAULTS: [u32; 3] = [5, 1, 0];
+    let room = 8 + MAX_DIM;
+    let mut values = user[..user.len().min(room)].to_vec();
+    values.resize(room, 0);
+    let mut nelements = user.len().max(4);
+    let type_size = plugin_type_size("blosc2", datatype)?;
+    values[0] = VERSION;
+    values[2] = plugin_base_size(datatype);
+    values[3] = plugin_chunk_bytes(type_size, chunk_dims);
+    let ndim = chunk_dims.len();
+    if 1 < ndim && ndim <= MAX_DIM {
+        for (slot, default) in (4..7).zip(DEFAULTS) {
+            if nelements <= slot {
+                values[slot] = default;
+            }
+        }
+        values[7] = ndim as u32;
+        for (slot, &d) in values[8..].iter_mut().zip(chunk_dims) {
+            *slot = d as u32; // (unsigned int)chunkshape[i]
+        }
+        nelements = 8 + ndim;
+    }
+    if nelements > room {
+        return Err(plugin_overflow("blosc2", nelements, room));
+    }
+    values.truncate(nelements);
+    Ok(values)
+}
+
+/// `lzf_set_local` (lzf_filter.c:122-170, h5py 3.15.1; hdf5plugin v6.0.0
+/// vendors the same callback): the filter and LZF versions where the
+/// caller left them zero, and the bytes of a chunk.
+fn lzf_set_local(
+    user: &[u32],
+    datatype: &DatatypeMessage,
+    chunk_dims: &[u64],
+) -> FormatResult<Vec<u32>> {
+    // H5PY_FILTER_LZF_VERSION (lzf_filter.h:22), LZF_VERSION (lzf.h:49).
+    const VERSION: [u32; 2] = [4, 0x0105];
+    let mut values = plugin_options("LZF", user, 8)?;
+    values.resize(values.len().max(3), 0);
+    for (slot, version) in values.iter_mut().zip(VERSION) {
+        if *slot == 0 {
+            *slot = version;
+        }
+    }
+    values[2] = plugin_chunk_bytes(plugin_type_size("LZF", datatype)?, chunk_dims);
+    Ok(values)
 }
 
 /// Apply filter pipeline to compress raw chunk data.
@@ -634,11 +852,29 @@ pub fn apply_filters(pipeline: &FilterPipeline, data: &[u8]) -> FormatResult<Vec
     Ok(buf.unwrap_or_else(|| data.to_vec()))
 }
 
+/// [`apply_filters`] as `H5Z_pipeline` runs it: an optional filter that
+/// fails is skipped, and its bit set in the returned filter mask.
+pub fn apply_filters_masked(
+    pipeline: &FilterPipeline,
+    data: &[u8],
+) -> FormatResult<(Vec<u8>, u32)> {
+    let mut buf: Option<Vec<u8>> = None;
+    let mut mask = 0u32;
+    for (i, filter) in pipeline.filters.iter().enumerate() {
+        match apply_single_filter(filter, buf.as_deref().unwrap_or(data), Pass::Forward) {
+            Ok(out) => buf = Some(out),
+            Err(_) if filter.flags & FLAG_OPTIONAL != 0 && i < 32 => mask |= 1 << i,
+            Err(e) => return Err(e),
+        }
+    }
+    Ok((buf.unwrap_or_else(|| data.to_vec()), mask))
+}
+
 /// Apply the filter pipeline straight into `out`, returning the length
 /// written — [`apply_filters`] with the last stage writing where the caller
 /// wants the chunk. Output that does not fit `out` is
 /// [`FormatError::BufferTooShort`], as `blosc_compress_ctx` refuses a short
-/// `destsize`; a blosc frame always fits `data.len()` + 16 bytes.
+/// `destsize`; a blosc frame past `data.len()` fails as in [`apply_filters`].
 pub fn apply_filters_into(
     pipeline: &FilterPipeline,
     data: &[u8],
@@ -658,9 +894,21 @@ pub fn apply_filters_into(
     let data = buf.as_deref().unwrap_or(data);
     #[cfg(feature = "blosc")]
     if last.id == FILTER_BLOSC {
-        return blosc_compress_into(data, last, out);
+        return blosc_filter_compress_into(data, last, out);
     }
     copy_output_into(&apply_single_filter(last, data, Pass::Forward)?, out)
+}
+
+/// Output of a compressor whose C filter offers it only the chunk's own size,
+/// as H5Zszip.c does: a chunk that does not shrink fails.
+fn within_chunk(name: &str, out: Vec<u8>, nbytes: usize) -> FormatResult<Vec<u8>> {
+    if out.len() > nbytes {
+        return Err(FormatError::InvalidData(format!(
+            "{name}: {} bytes do not fit the chunk's {nbytes}",
+            out.len()
+        )));
+    }
+    Ok(out)
 }
 
 /// Copy a stage's whole output into `out`, which must hold it.
@@ -833,6 +1081,12 @@ fn past_limit(what: &str, limit: usize) -> FormatError {
 /// Reverse one filter, refusing output past `limit`.
 fn reverse_single_filter(filter: &Filter, data: &[u8], limit: usize) -> FormatResult<Vec<u8>> {
     let out = apply_single_filter(filter, data, Pass::Reverse { limit })?;
+    if out.is_empty() {
+        return Err(FormatError::InvalidData(format!(
+            "filter {} decodes to no bytes",
+            filter.id
+        )));
+    }
     if out.len() > limit {
         return Err(past_limit(&format!("filter {}", filter.id), limit));
     }
@@ -1068,7 +1322,7 @@ fn zstd_decompress(data: &[u8], limit: usize) -> FormatResult<Vec<u8>> {
 
 /// Decode the zstd frames of `src` straight into `dst`, returning their
 /// length; content past `dst` fails. `zstd` is reset first.
-#[cfg(all(feature = "zstd", feature = "blosc"))]
+#[cfg(feature = "zstd")]
 fn zstd_decompress_into(
     zstd: &mut rust_zstd::Decompressor,
     src: &[u8],
@@ -1148,8 +1402,16 @@ fn apply_single_filter(filter: &Filter, data: &[u8], pass: Pass) -> FormatResult
             "deflate filter requires the 'deflate' feature".into(),
         )),
         FILTER_SHUFFLE => {
-            // cd_values[0] = bytesoftype (element size)
-            let bytesoftype = filter.cd_values.first().copied().unwrap_or(1) as usize;
+            // `H5Z__filter_shuffle` takes exactly the element size
+            // (H5Zshuffle.c:126-127 at eeba6ab8); a set-aside shuffle has none.
+            let bytesoftype = match filter.cd_values.as_slice() {
+                &[size] if size > 0 => size as usize,
+                cd => {
+                    return Err(FormatError::InvalidData(format!(
+                        "invalid shuffle parameters {cd:?}"
+                    )))
+                }
+            };
             match pass {
                 Pass::Forward => Ok(shuffle(data, bytesoftype)),
                 Pass::Reverse { .. } => Ok(unshuffle(data, bytesoftype)),
@@ -1167,13 +1429,22 @@ fn apply_single_filter(filter: &Filter, data: &[u8], pass: Pass) -> FormatResult
                 Ok(out)
             }
             Pass::Reverse { .. } => {
-                // Strip the trailing 4-byte checksum
-                if data.len() < 4 {
+                let Some(body) = data.len().checked_sub(4) else {
                     return Err(FormatError::InvalidData(
                         "fletcher32: data too short for checksum".into(),
                     ));
+                };
+                let (body, trailer) = data.split_at(body);
+                let stored = u32::from_le_bytes([trailer[0], trailer[1], trailer[2], trailer[3]]);
+                let sum = fletcher32(body);
+                // Releases before 1.6.3 stored each half of the sum byte-swapped.
+                let swapped = ((sum & 0x00ff_00ff) << 8) | ((sum >> 8) & 0x00ff_00ff);
+                if stored != sum && stored != swapped {
+                    return Err(FormatError::InvalidData(
+                        "data error detected by Fletcher32 checksum".into(),
+                    ));
                 }
-                Ok(data[..data.len() - 4].to_vec())
+                Ok(body.to_vec())
             }
         },
         FILTER_SZIP => {
@@ -1197,6 +1468,7 @@ fn apply_single_filter(filter: &Filter, data: &[u8], pass: Pass) -> FormatResult
                         options_mask,
                     )
                     .map_err(|e| FormatError::InvalidData(format!("SZIP compress: {}", e)))?;
+                    let compressed = within_chunk("SZIP", compressed, data.len())?;
                     // Prepend the 4-byte LE uncompressed-length header.
                     let mut out = Vec::with_capacity(compressed.len() + 4);
                     out.extend_from_slice(&(data.len() as u32).to_le_bytes());
@@ -1237,7 +1509,7 @@ fn apply_single_filter(filter: &Filter, data: &[u8], pass: Pass) -> FormatResult
             match pass {
                 Pass::Forward => apply_nbit(data, &filter.cd_values, true),
                 Pass::Reverse { limit } => {
-                    if nbit_decoded_len(&filter.cd_values).is_some_and(|n| n > limit) {
+                    if nbit_decoded_len(&filter.cd_values).is_some_and(|n| n > limit as u64) {
                         return Err(past_limit("nbit", limit));
                     }
                     apply_nbit(data, &filter.cd_values, false)
@@ -1258,7 +1530,7 @@ fn apply_single_filter(filter: &Filter, data: &[u8], pass: Pass) -> FormatResult
                 use crate::format::nbit_scaleoffset::{
                     reverse_scaleoffset, scaleoffset_decoded_len,
                 };
-                if scaleoffset_decoded_len(&filter.cd_values).is_some_and(|n| n > limit) {
+                if scaleoffset_decoded_len(&filter.cd_values).is_some_and(|n| n > limit as u64) {
                     return Err(past_limit("scaleoffset", limit));
                 }
                 reverse_scaleoffset(data, &filter.cd_values)
@@ -1335,22 +1607,22 @@ fn apply_single_filter(filter: &Filter, data: &[u8], pass: Pass) -> FormatResult
                             data[rpos + 3],
                         ]) as usize;
                         rpos += 4;
-                        if rpos + comp_size > data.len() {
+                        let Ok(block) = crate::format::bytes::bytes_at(data, rpos, comp_size)
+                        else {
                             break;
-                        }
+                        };
 
                         let remaining = orig_size - output.len();
                         let cur_block = std::cmp::min(block_size, remaining);
 
                         if comp_size == cur_block {
                             // Uncompressed block
-                            output.extend_from_slice(&data[rpos..rpos + comp_size]);
+                            output.extend_from_slice(block);
                         } else {
                             let decompressed =
-                                lz4_flex::decompress(&data[rpos..rpos + comp_size], cur_block)
-                                    .map_err(|e| {
-                                        FormatError::InvalidData(format!("LZ4 decompress: {}", e))
-                                    })?;
+                                lz4_flex::decompress(block, cur_block).map_err(|e| {
+                                    FormatError::InvalidData(format!("LZ4 decompress: {}", e))
+                                })?;
                             output.extend_from_slice(&decompressed);
                         }
                         rpos += comp_size;
@@ -1409,7 +1681,7 @@ fn apply_single_filter(filter: &Filter, data: &[u8], pass: Pass) -> FormatResult
         FILTER_LZF => {
             let chunk_size = filter.cd_values.get(2).copied().unwrap_or(0) as usize;
             match pass {
-                Pass::Forward => Ok(lzf_compress(data)),
+                Pass::Forward => within_chunk("LZF", lzf_compress(data), data.len()),
                 Pass::Reverse { limit } => {
                     let out_size = if chunk_size > 0 {
                         chunk_size
@@ -1427,13 +1699,11 @@ fn apply_single_filter(filter: &Filter, data: &[u8], pass: Pass) -> FormatResult
         FILTER_BSHUF => {
             let elem_size = filter.cd_values.get(2).copied().unwrap_or(1) as usize;
             let block_size = filter.cd_values.get(3).copied().unwrap_or(0) as usize;
-            let comp_type = filter.cd_values.get(4).copied().unwrap_or(0);
+            let codec = BshufCodec::of(filter);
             match pass {
-                Pass::Forward => {
-                    bitshuffle_compress(data, elem_size, block_size, comp_type, filter)
-                }
+                Pass::Forward => bitshuffle_compress(data, elem_size, block_size, codec),
                 Pass::Reverse { limit } => {
-                    bitshuffle_decompress(data, elem_size, block_size, comp_type, limit)
+                    bitshuffle_decompress(data, elem_size, block_size, codec, limit)
                 }
             }
         }
@@ -1601,19 +1871,14 @@ mod fletcher_simd {
     }
 }
 
-/// Compress multiple chunks in parallel using rayon.
-///
-/// Each chunk is independently compressed through the filter pipeline. A
-/// compression failure on any chunk is propagated (the whole call returns
-/// `Err`), never silently substituted with the raw bytes: a caller that then
-/// records the chunk under `filter_mask = 0` would claim the pipeline ran when
-/// it did not, so the reader would try to reverse-filter raw data and corrupt
-/// it. Serial writes (`apply_filters`) propagate the same way.
+/// [`apply_filters_masked`] over several chunks in parallel using rayon,
+/// each chunk with its own filter mask. A mandatory filter failing on any
+/// chunk fails the whole call.
 #[cfg(feature = "parallel")]
 pub fn apply_filters_parallel(
     pipeline: &FilterPipeline,
     chunks: &[&[u8]],
-) -> FormatResult<Vec<Vec<u8>>> {
+) -> FormatResult<Vec<(Vec<u8>, u32)>> {
     use rayon::prelude::*;
     // Run on rust-hdf5's private half-cores pool, not rayon's global pool; fall
     // back to serial if the pool could not be built.
@@ -1621,12 +1886,12 @@ pub fn apply_filters_parallel(
         Some(pool) => pool.install(|| {
             chunks
                 .par_iter()
-                .map(|chunk| apply_filters(pipeline, chunk))
+                .map(|chunk| apply_filters_masked(pipeline, chunk))
                 .collect()
         }),
         None => chunks
             .iter()
-            .map(|chunk| apply_filters(pipeline, chunk))
+            .map(|chunk| apply_filters_masked(pipeline, chunk))
             .collect(),
     }
 }
@@ -1897,12 +2162,56 @@ fn push_bitshuffled(
     }
 }
 
+/// What `bshuf_h5_filter` makes of `cd_values[4]` (lib/bitshuffle/src/
+/// bshuf_h5filter.c:134, :178, hdf5plugin v6.0.0): LZ4 and Zstd compress
+/// each bit-shuffled block, and every other value, or none, is the plain bit
+/// shuffle, which `bshuf_h5_set_local` lets through (:76-89).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BshufCodec {
+    Plain,
+    Lz4,
+    /// At the level `cd_values[5]` holds, as the `int` the filter reads it
+    /// as (:117); a pipeline without one takes `Bitshuffle`'s default, 3.
+    Zstd(i32),
+}
+
+impl BshufCodec {
+    fn of(filter: &Filter) -> Self {
+        match filter.cd_values.get(4) {
+            Some(&BSHUF_COMPRESS_LZ4) => Self::Lz4,
+            Some(&BSHUF_COMPRESS_ZSTD) => {
+                Self::Zstd(filter.cd_values.get(5).map_or(3, |&level| level as i32))
+            }
+            _ => Self::Plain,
+        }
+    }
+
+    /// The refusal of a codec this build leaves out.
+    fn unbuilt(self) -> FormatError {
+        FormatError::UnsupportedFeature(match self {
+            Self::Zstd(_) => "bitshuffle+Zstd requires the 'zstd' feature".into(),
+            _ => "bitshuffle+LZ4 requires the 'lz4' feature".into(),
+        })
+    }
+}
+
+/// Appends one bit-shuffled block, compressed: `bshuf_compress_lz4_block`
+/// and `bshuf_compress_zstd_block` (bitshuffle.c:36-79, :123-165, hdf5plugin
+/// v6.0.0).
+#[cfg(any(feature = "lz4", feature = "zstd"))]
+type BshufPack = Box<dyn FnMut(&[u8], &mut Vec<u8>)>;
+
+/// Decodes one block into its room, returning the bytes it decoded to:
+/// `bshuf_decompress_lz4_block` and `bshuf_decompress_zstd_block`
+/// (bitshuffle.c:83-119, :169-204, hdf5plugin v6.0.0).
+#[cfg(any(feature = "lz4", feature = "zstd"))]
+type BshufUnpack = Box<dyn FnMut(&[u8], &mut [u8]) -> FormatResult<usize>>;
+
 fn bitshuffle_compress(
     data: &[u8],
     elem_size: usize,
     block_size: usize,
-    comp_type: u32,
-    _filter: &Filter,
+    codec: BshufCodec,
 ) -> FormatResult<Vec<u8>> {
     if elem_size == 0 {
         return Ok(data.to_vec());
@@ -1912,7 +2221,7 @@ fn bitshuffle_compress(
     let blocks = bshuf_block_plan(n_elems, block_elems);
     let mut scratch = BitshuffleScratch::new(block_elems * elem_size);
 
-    if comp_type == 0 {
+    if codec == BshufCodec::Plain {
         // Bitshuffle only, no compression, no header. Each planned block is
         // bit-transposed; the trailing `n_elems % 8` elements are copied raw.
         let mut out = Vec::with_capacity(data.len());
@@ -1927,29 +2236,37 @@ fn bitshuffle_compress(
         return Ok(out);
     }
 
-    if comp_type != BSHUF_COMPRESS_LZ4 {
-        return Err(FormatError::UnsupportedFeature(format!(
-            "bitshuffle: unsupported compression type {comp_type}"
-        )));
+    #[cfg(not(any(feature = "lz4", feature = "zstd")))]
+    {
+        Err(codec.unbuilt())
     }
 
-    #[cfg(not(feature = "lz4"))]
+    #[cfg(any(feature = "lz4", feature = "zstd"))]
     {
-        Err(FormatError::UnsupportedFeature(
-            "bitshuffle+LZ4 requires the 'lz4' feature".into(),
-        ))
-    }
+        let mut pack: BshufPack = match codec {
+            #[cfg(feature = "lz4")]
+            BshufCodec::Lz4 => {
+                Box::new(|block, out| out.extend_from_slice(&lz4_flex::compress(block)))
+            }
+            #[cfg(feature = "zstd")]
+            BshufCodec::Zstd(level) => {
+                let mut zstd = rust_zstd::Compressor::new(rust_zstd::CompressOptions {
+                    level,
+                    ..Default::default()
+                });
+                Box::new(move |block, out| zstd.compress(block, out))
+            }
+            _ => return Err(codec.unbuilt()),
+        };
 
-    #[cfg(feature = "lz4")]
-    {
         // 12-byte header: BE u64 total uncompressed bytes, BE u32 block bytes.
         let mut out = Vec::with_capacity(12 + data.len());
         out.extend_from_slice(&(data.len() as u64).to_be_bytes());
         out.extend_from_slice(&((block_elems * elem_size) as u32).to_be_bytes());
 
-        // Each planned block: BE u32 LZ4-compressed size, then the raw LZ4
-        // block of the bit-transposed data. Trailing `n_elems % 8` elements
-        // are copied raw with no length prefix.
+        // Each planned block: BE u32 compressed size, then the LZ4 block or
+        // zstd frame of the bit-transposed data. Trailing `n_elems % 8`
+        // elements are copied raw with no length prefix.
         let mut shuffled = vec![0u8; block_elems * elem_size];
         let mut elem_pos = 0;
         for &block in &blocks {
@@ -1957,9 +2274,11 @@ fn bitshuffle_compress(
             let end = start + block * elem_size;
             let shuffled = &mut shuffled[..end - start];
             bitshuffle_block_into(&data[start..end], &mut scratch, shuffled, elem_size);
-            let compressed = lz4_flex::compress(shuffled);
-            out.extend_from_slice(&(compressed.len() as u32).to_be_bytes());
-            out.extend_from_slice(&compressed);
+            let at = out.len();
+            out.extend_from_slice(&[0; 4]);
+            pack(shuffled, &mut out);
+            let packed = (out.len() - at - 4) as u32;
+            out[at..at + 4].copy_from_slice(&packed.to_be_bytes());
             elem_pos += block;
         }
         out.extend_from_slice(&data[elem_pos * elem_size..]);
@@ -1971,10 +2290,10 @@ fn bitshuffle_decompress(
     data: &[u8],
     elem_size: usize,
     block_size: usize,
-    comp_type: u32,
+    codec: BshufCodec,
     limit: usize,
 ) -> FormatResult<Vec<u8>> {
-    if comp_type == 0 {
+    if codec == BshufCodec::Plain {
         // No compression and no header: the stream is the same length as the
         // original, so reconstruct the canonical block plan from its length
         // and the filter's block size, then bitunshuffle each block. The
@@ -2001,21 +2320,26 @@ fn bitshuffle_decompress(
         return Ok(out);
     }
 
-    if comp_type != BSHUF_COMPRESS_LZ4 {
-        return Err(FormatError::UnsupportedFeature(format!(
-            "bitshuffle: unsupported compression type {comp_type}"
-        )));
+    #[cfg(not(any(feature = "lz4", feature = "zstd")))]
+    {
+        Err(codec.unbuilt())
     }
 
-    #[cfg(not(feature = "lz4"))]
+    #[cfg(any(feature = "lz4", feature = "zstd"))]
     {
-        Err(FormatError::UnsupportedFeature(
-            "bitshuffle+LZ4 requires the 'lz4' feature".into(),
-        ))
-    }
-
-    #[cfg(feature = "lz4")]
-    {
+        let mut unpack: BshufUnpack = match codec {
+            #[cfg(feature = "lz4")]
+            BshufCodec::Lz4 => Box::new(|src, dst| {
+                lz4_flex::block::decompress_into(src, dst)
+                    .map_err(|e| FormatError::InvalidData(format!("bshuf LZ4: {e}")))
+            }),
+            #[cfg(feature = "zstd")]
+            BshufCodec::Zstd(_) => {
+                let mut zstd = rust_zstd::Decompressor::new();
+                Box::new(move |src, dst| zstd_decompress_into(&mut zstd, src, dst))
+            }
+            _ => return Err(codec.unbuilt()),
+        };
         if data.len() < 12 {
             return Err(FormatError::InvalidData(
                 "bitshuffle: header too short".into(),
@@ -2053,7 +2377,7 @@ fn bitshuffle_decompress(
         let block_room = block_bytes.min(orig_size);
         let mut scratch = BitshuffleScratch::new(block_room);
         let mut decompressed = vec![0u8; block_room];
-        // Every block (full or final) is a length-prefixed LZ4 block; only the
+        // Every block (full or final) is length-prefixed; only the
         // `n_elems % 8` trailing elements are stored raw.
         for &block in &bshuf_block_plan(n_elems, block_elems) {
             if rpos + 4 > data.len() {
@@ -2065,18 +2389,14 @@ fn bitshuffle_decompress(
                 u32::from_be_bytes([data[rpos], data[rpos + 1], data[rpos + 2], data[rpos + 3]])
                     as usize;
             rpos += 4;
-            if rpos + comp_size > data.len() {
-                return Err(FormatError::InvalidData(
-                    "bitshuffle: truncated block data".into(),
-                ));
-            }
+            let stream = crate::format::bytes::bytes_at(data, rpos, comp_size)
+                .map_err(|_| FormatError::InvalidData("bitshuffle: truncated block data".into()))?;
             let exp_size = block * elem_size;
             let decompressed = &mut decompressed[..exp_size];
-            let got = lz4_flex::block::decompress_into(&data[rpos..rpos + comp_size], decompressed)
-                .map_err(|e| FormatError::InvalidData(format!("bshuf LZ4: {}", e)))?;
+            let got = unpack(stream, decompressed)?;
             if got != exp_size {
                 return Err(FormatError::InvalidData(format!(
-                    "bshuf LZ4: block decompressed to {got} bytes, expected {exp_size}"
+                    "bitshuffle: block decompressed to {got} bytes, expected {exp_size}"
                 )));
             }
             push_bitshuffled(&mut output, decompressed, &mut scratch, elem_size, true);
@@ -2302,7 +2622,7 @@ fn frexp_f64(x: f64) -> (f64, i32) {
 // after the header. The codec of a frame is in its flags, bits 5-7.
 // =========================================================================
 
-/// Blosc compressor codes (cd_values[6]).
+/// Blosc compressor codes (`cd_values[6]`).
 #[cfg(feature = "blosc")]
 const BLOSC_BLOSCLZ: u32 = 0;
 #[cfg(feature = "blosc")]
@@ -2557,12 +2877,15 @@ fn blosc_maxout(compcode: u32, neblock: usize) -> usize {
 const BLOSC_MAX_KEPT_BLOCK: usize = 16 * 2 * BLOSC_L1;
 
 /// The largest zstd workspace a thread keeps: a 512 KiB level-15 stream's,
-/// the largest any clevel under 9 compresses. A context built per stream
-/// faults its whole workspace in; on 48 threads that made frames of those
-/// streams 2.6 times slower, and frames of 1 MiB level-22 streams (18 MB
-/// workspaces) a fifth slower, where keeping theirs left 1 GB resident.
+/// the largest any clevel under 9 compresses, whatever its size on this
+/// target. A context built per stream faults its whole workspace in; on 48
+/// threads that made frames of those streams 2.6 times slower, and frames
+/// of 1 MiB level-22 streams (18 MB workspaces) a fifth slower, where
+/// keeping theirs left 1 GB resident.
 #[cfg(all(feature = "blosc", feature = "zstd"))]
-const BLOSC_MAX_KEPT_ZSTD: usize = 8_900_472;
+fn blosc_max_kept_zstd() -> usize {
+    zstd_workspace(15, 512 * 1024)
+}
 
 /// The workspace a `rust_zstd::Compressor` sizes its context to for one
 /// frame of `len` bytes at `level`: `ZSTD_estimateCCtxSize` of the
@@ -2605,7 +2928,7 @@ struct BloscCodecs {
     zlib: Option<(u32, flate2::Compress)>,
     #[cfg(feature = "deflate")]
     inflate: Option<zlib_rs::Inflate>,
-    /// With the level it compresses at; never past [`BLOSC_MAX_KEPT_ZSTD`].
+    /// With the level it compresses at; never past [`blosc_max_kept_zstd`].
     #[cfg(feature = "zstd")]
     zstd: Option<(i32, rust_zstd::Compressor)>,
     #[cfg(feature = "zstd")]
@@ -2874,7 +3197,7 @@ impl BloscCodecs {
                     ..Default::default()
                 };
                 let mut fresh;
-                let z = if zstd_workspace(level, src.len()) > BLOSC_MAX_KEPT_ZSTD {
+                let z = if zstd_workspace(level, src.len()) > blosc_max_kept_zstd() {
                     fresh = rust_zstd::Compressor::new(opts);
                     &mut fresh
                 } else {
@@ -2947,16 +3270,20 @@ impl BloscCodecs {
     }
 }
 
-/// `blosc_compress` for the HDF5 filter's `cd_values` (blosc_filter.c).
-///
-/// The destination has room for the header past the input, so input that
-/// does not compress comes out as a MEMCPYED frame. The C filter offers only
-/// `nbytes` and fails such a chunk instead, for libhdf5 to store unfiltered;
-/// this crate's writers have no optional-filter skip to fall back on.
+/// The blosc filter's compress (blosc_filter.c): `blosc_compress_ctx` with
+/// a destination no longer than the chunk, so a frame that does not shrink
+/// it fails the filter, for the pipeline to store an optional blosc's chunk
+/// unfiltered.
+#[cfg(feature = "blosc")]
+fn blosc_filter_compress_into(data: &[u8], filter: &Filter, out: &mut [u8]) -> FormatResult<usize> {
+    let room = out.len().min(data.len());
+    blosc_compress_into(data, filter, &mut out[..room])
+}
+
 #[cfg(feature = "blosc")]
 fn blosc_compress(data: &[u8], filter: &Filter) -> FormatResult<Vec<u8>> {
-    let mut out = vec![0u8; data.len() + BLOSC_MAX_OVERHEAD];
-    let n = blosc_compress_into(data, filter, &mut out)?;
+    let mut out = vec![0u8; data.len()];
+    let n = blosc_filter_compress_into(data, filter, &mut out)?;
     out.truncate(n);
     Ok(out)
 }
@@ -3241,7 +3568,9 @@ fn blosc_frame(src: &[u8], cd_values: &[u32]) -> FormatResult<BloscStored> {
         return Err(bad("zero blocksize or typesize"));
     }
     let frame = BloscFrame::new(flags, typesize, nbytes, blocksize);
-    if src.len() < BLOSC_MAX_OVERHEAD + 4 * frame.nblocks {
+    if crate::format::bytes::bytes_at(src, BLOSC_MAX_OVERHEAD, frame.nblocks.saturating_mul(4))
+        .is_err()
+    {
         return Err(bad("bstarts run past the frame"));
     }
     Ok(BloscStored::Frame(frame))
@@ -3578,7 +3907,7 @@ fn blosclz_decompress(input: &[u8], output: &mut [u8]) -> Option<usize> {
                 loop {
                     let code = *input.get(ip)? as usize;
                     ip += 1;
-                    len += code;
+                    len = len.saturating_add(code);
                     if code != 255 {
                         break;
                     }
@@ -3594,8 +3923,8 @@ fn blosclz_decompress(input: &[u8], output: &mut [u8]) -> Option<usize> {
                 ip += 2;
                 back = far + BLOSCLZ_MAX_DISTANCE;
             }
-            let len = len + 3;
-            if op + len > output.len() || back + 1 > op {
+            let len = len.saturating_add(3);
+            if len > output.len() - op || back + 1 > op {
                 return None;
             }
             let from = op - back - 1;
@@ -3633,6 +3962,18 @@ fn blosclz_decompress(input: &[u8], output: &mut [u8]) -> Option<usize> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::messages::datatype::{BitPad, DatatypeMessage};
+    use crate::format::messages::fill_value::Fill;
+
+    /// `pipeline` as a dataset of `dt` chunked as `chunk` stores it.
+    fn localized(
+        mut pipeline: FilterPipeline,
+        dt: &DatatypeMessage,
+        chunk: &[u64],
+    ) -> FilterPipeline {
+        pipeline.set_local(dt, chunk, &Fill::Default).unwrap();
+        pipeline
+    }
 
     /// Byte-for-byte against what libhdf5 writes. Each expected slice was
     /// read out of a file h5py created with `libver='earliest'` and a chunked
@@ -3661,7 +4002,12 @@ mod tests {
         // shuffle over 4-byte elements: same shape, and libhdf5 records the
         // element width `H5Z__set_local_shuffle` filled in.
         assert_eq!(
-            FilterPipeline::shuffle(4).encode_v1(),
+            localized(
+                FilterPipeline::shuffle(),
+                &DatatypeMessage::i32_type(),
+                &[1]
+            )
+            .encode_v1(),
             b"\x01\x01\x00\x00\x00\x00\x00\x00\
               \x02\x00\x08\x00\x01\x00\x01\x00\
               shuffle\x00\
@@ -3677,6 +4023,7 @@ mod tests {
                 id: FILTER_FLETCHER32,
                 flags: FLAG_MANDATORY,
                 cd_values: vec![],
+                name: None,
             }],
         };
         assert_eq!(
@@ -3690,7 +4037,12 @@ mod tests {
         // message's, not each filter's, and shuffle precedes deflate the way
         // libhdf5 applies them.
         assert_eq!(
-            FilterPipeline::shuffle_deflate(4, 4).encode_v1(),
+            localized(
+                FilterPipeline::shuffle_deflate(4),
+                &DatatypeMessage::i32_type(),
+                &[1]
+            )
+            .encode_v1(),
             b"\x01\x02\x00\x00\x00\x00\x00\x00\
               \x02\x00\x08\x00\x01\x00\x01\x00\
               shuffle\x00\
@@ -3726,18 +4078,19 @@ mod tests {
     /// `H5Z_find` resolves nothing — and the client-data padding still
     /// applies.
     #[test]
-    fn version_1_names_only_the_filters_libhdf5_registers() {
+    fn version_1_names_only_registered_filters() {
         let pipeline = FilterPipeline {
             filters: vec![Filter {
-                id: FILTER_ZSTD,
+                id: 40000,
                 flags: 0,
                 cd_values: vec![3],
+                name: None,
             }],
         };
         assert_eq!(
             pipeline.encode_v1(),
             b"\x01\x01\x00\x00\x00\x00\x00\x00\
-              \x0f\x7d\x00\x00\x00\x00\x01\x00\
+              \x40\x9c\x00\x00\x00\x00\x01\x00\
               \x03\x00\x00\x00\x00\x00\x00\x00"
         );
         let (decoded, consumed) = FilterPipeline::decode(&pipeline.encode_v1()).unwrap();
@@ -3752,34 +4105,57 @@ mod tests {
     /// ends.
     #[test]
     fn version_1_round_trips_through_the_decoder() {
-        use crate::format::messages::datatype::DatatypeMessage;
-
         let dt = DatatypeMessage::i32_type();
         let single = |id, cd_values| FilterPipeline {
             filters: vec![Filter {
                 id,
                 flags: 0,
                 cd_values,
+                name: None,
             }],
         };
         for pipeline in [
             FilterPipeline::none(),
             FilterPipeline::deflate(6),
-            FilterPipeline::shuffle(4),
-            FilterPipeline::shuffle_deflate(4, 9),
+            FilterPipeline::shuffle(),
+            localized(FilterPipeline::shuffle(), &dt, &[16]),
+            localized(FilterPipeline::shuffle_deflate(9), &dt, &[16]),
             single(FILTER_FLETCHER32, vec![]),
             single(FILTER_SZIP, vec![4, 32, 32, 256]),
-            FilterPipeline::nbit(&dt, 16),
-            FilterPipeline::scaleoffset(&dt, 16, 0).unwrap(),
+            FilterPipeline::nbit(),
+            localized(FilterPipeline::nbit(), &dt, &[16]),
+            localized(
+                FilterPipeline::scaleoffset(ScaleType::Int, 0).unwrap(),
+                &dt,
+                &[16],
+            ),
             FilterPipeline::zstd(3),
-            FilterPipeline::bshuf_lz4(4),
+            localized(FilterPipeline::bshuf_lz4(), &dt, &[16]),
         ] {
             let encoded = pipeline.encode_v1();
             assert_eq!(encoded[0], 1, "{pipeline:?}");
             assert_eq!(encoded[1] as usize, pipeline.filters.len(), "{pipeline:?}");
             let (decoded, consumed) = FilterPipeline::decode(&encoded).unwrap();
             assert_eq!(consumed, encoded.len(), "{pipeline:?}");
-            assert_eq!(decoded, pipeline);
+            assert_eq!(decoded.encode_v1(), encoded, "{pipeline:?}");
+            // Version 1 names every filter, by the name it registers under.
+            for (d, f) in decoded.filters.iter().zip(&pipeline.filters) {
+                assert_eq!((d.id, d.flags, &d.cd_values), (f.id, f.flags, &f.cd_values));
+                assert_eq!(d.name.as_deref(), registered_name(f.id), "{pipeline:?}");
+            }
+        }
+    }
+
+    /// What hdf5plugin 6.0.0 stores for `Bitshuffle(cname="none")` and
+    /// `Bitshuffle()` on an i32 dataset (fixtures/gen_plugin_set_local.py).
+    #[test]
+    fn bshuf_pipelines_localize_as_hdf5plugin_stores_them() {
+        let dt = DatatypeMessage::i32_type();
+        for (pipeline, stored) in [
+            (FilterPipeline::bshuf(), [0, 4, 4, 0, 0]),
+            (FilterPipeline::bshuf_lz4(), [0, 4, 4, 0, 2]),
+        ] {
+            assert_eq!(localized(pipeline, &dt, &[16]).filters[0].cd_values, stored);
         }
     }
 
@@ -3829,11 +4205,13 @@ mod tests {
                     id: FILTER_SHUFFLE,
                     flags: 0,
                     cd_values: vec![],
+                    name: None,
                 },
                 Filter {
                     id: FILTER_DEFLATE,
                     flags: 0,
                     cd_values: vec![4],
+                    name: None,
                 },
             ],
         };
@@ -3957,7 +4335,7 @@ mod tests {
     #[test]
     fn deflate_output_sizes_around_the_buffer_boundary() {
         let pipeline = FilterPipeline::deflate(6);
-        for len in [0usize, 1, 4095, 4096, 4097, 65_536, 1 << 20] {
+        for len in [1usize, 4095, 4096, 4097, 65_536, 1 << 20] {
             let original: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
             let compressed = apply_filters(&pipeline, &original).unwrap();
             let decompressed = reverse_filters(&pipeline, &compressed).unwrap();
@@ -3981,11 +4359,13 @@ mod tests {
                         id: FILTER_SHUFFLE,
                         flags: 0,
                         cd_values: vec![8],
+                        name: None,
                     },
                     Filter {
                         id: FILTER_DEFLATE,
                         flags: 0,
                         cd_values: vec![6],
+                        name: None,
                     },
                 ],
             },
@@ -3995,11 +4375,13 @@ mod tests {
                         id: FILTER_DEFLATE,
                         flags: 0,
                         cd_values: vec![6],
+                        name: None,
                     },
                     Filter {
                         id: FILTER_FLETCHER32,
                         flags: 0,
                         cd_values: vec![],
+                        name: None,
                     },
                 ],
             },
@@ -4124,7 +4506,8 @@ mod tests {
             filters: vec![Filter {
                 id: FILTER_SHUFFLE,
                 flags: 0,
-                cd_values: vec![4], // 4-byte elements
+                cd_values: vec![4], // 4-byte elements,
+                name: None,
             }],
         };
         let data: Vec<u8> = (0..64).collect();
@@ -4136,7 +4519,11 @@ mod tests {
     #[cfg(feature = "deflate")]
     #[test]
     fn shuffle_deflate_roundtrip() {
-        let pipeline = FilterPipeline::shuffle_deflate(8, 6);
+        let pipeline = localized(
+            FilterPipeline::shuffle_deflate(6),
+            &DatatypeMessage::f64_type(),
+            &[128],
+        );
         // Repeating f64 pattern compresses well with shuffle
         let data: Vec<u8> = (0..1024).map(|i| (i % 256) as u8).collect();
         let compressed = apply_filters(&pipeline, &data).unwrap();
@@ -4206,6 +4593,7 @@ mod tests {
                 id: FILTER_FLETCHER32,
                 flags: 0,
                 cd_values: vec![],
+                name: None,
             }],
         };
         let data = b"hello world";
@@ -4224,6 +4612,7 @@ mod tests {
                 id: FILTER_FLETCHER32,
                 flags: 0,
                 cd_values: vec![],
+                name: None,
             }],
         };
         let data: Vec<u8> = (0..8i32).flat_map(|v| v.to_le_bytes()).collect();
@@ -4242,8 +4631,12 @@ mod tests {
             .collect();
 
         let borrowed: Vec<&[u8]> = chunks.iter().map(|c| c.as_slice()).collect();
-        let compressed = apply_filters_parallel(&pipeline, &borrowed).unwrap();
-        assert_eq!(compressed.len(), 8);
+        let (compressed, masks): (Vec<Vec<u8>>, Vec<u32>) =
+            apply_filters_parallel(&pipeline, &borrowed)
+                .unwrap()
+                .into_iter()
+                .unzip();
+        assert_eq!(masks, [0; 8]);
         // Each compressed chunk should be smaller (repeated data compresses well)
         for c in &compressed {
             assert!(c.len() < 1024);
@@ -4256,26 +4649,26 @@ mod tests {
         }
     }
 
-    /// A compress failure on any chunk must propagate out of the parallel
-    /// helpers, never be swallowed into raw bytes. If it were swallowed, a
-    /// caller recording the chunk under filter_mask=0 would claim the pipeline
-    /// ran, and the reader would try to reverse-filter raw data and corrupt it.
-    /// Scale-offset with empty `cd_values` cannot describe a datatype, so
-    /// apply_single_filter errors deterministically (no feature flag needed).
+    /// A mandatory filter that fails on any chunk fails the parallel call; an
+    /// optional one is skipped and named in each chunk's mask. Scale-offset
+    /// with empty `cd_values` cannot describe a datatype, so it fails
+    /// deterministically.
     #[cfg(feature = "parallel")]
     #[test]
-    fn parallel_compress_propagates_filter_error() {
-        let pipeline = FilterPipeline {
+    fn parallel_compress_fails_mandatory_and_skips_optional_filters() {
+        let pipeline = |flags| FilterPipeline {
             filters: vec![Filter {
                 id: FILTER_SCALEOFFSET,
-                flags: 0,
+                flags,
                 cd_values: vec![],
+                name: None,
             }],
         };
         let chunks: [&[u8]; 2] = [&[1u8; 64], &[2u8; 64]];
-        assert!(
-            apply_filters_parallel(&pipeline, &chunks).is_err(),
-            "scale-offset compress error must propagate, not be swallowed"
+        assert!(apply_filters_parallel(&pipeline(0), &chunks).is_err());
+        assert_eq!(
+            apply_filters_parallel(&pipeline(FLAG_OPTIONAL), &chunks).unwrap(),
+            [(vec![1u8; 64], 1), (vec![2u8; 64], 1)]
         );
     }
 
@@ -4304,6 +4697,7 @@ mod tests {
                 id: FILTER_LZF,
                 flags: 0,
                 cd_values: vec![4, 0, data.len() as u32],
+                name: None,
             }],
         };
         let compressed = apply_filters(&pipeline, &data).unwrap();
@@ -4331,8 +4725,9 @@ mod tests {
             lzf_decompress(&[], usize::MAX, usize::MAX).unwrap(),
             Vec::<u8>::new()
         );
-        // One literal byte under a declaration of 2^60 bytes.
-        let out = lzf_decompress(&[0x00, 0x41], 1 << 60, usize::MAX).unwrap();
+        // One literal byte under a declaration of a sixteenth of the address
+        // space.
+        let out = lzf_decompress(&[0x00, 0x41], usize::MAX >> 4, usize::MAX).unwrap();
         assert_eq!(out, b"A");
         assert!(out.capacity() <= 88 * 2);
 
@@ -4364,6 +4759,7 @@ mod tests {
                 id: FILTER_BSHUF,
                 flags: 0,
                 cd_values: vec![0, 0, 4, 0, 0],
+                name: None,
             }],
         };
         let compressed = apply_filters(&pipeline, &data).unwrap();
@@ -4380,6 +4776,7 @@ mod tests {
                 id: FILTER_BSHUF,
                 flags: 0,
                 cd_values: vec![0, 0, 4, 0, 2],
+                name: None,
             }],
         };
         let compressed = apply_filters(&pipeline, &data).unwrap();
@@ -4388,11 +4785,36 @@ mod tests {
         assert_eq!(decompressed, data);
     }
 
-    fn bshuf_dummy_filter() -> Filter {
-        Filter {
-            id: FILTER_BSHUF,
-            flags: 0,
-            cd_values: vec![0, 0, 0, 0, 0],
+    /// A block length past the stream is a truncated stream on every width,
+    /// though on 32-bit its end is past `usize` too: LZ4 stops before it and
+    /// so decodes nothing, bitshuffle refuses it.
+    #[cfg(feature = "lz4")]
+    #[test]
+    fn a_block_length_past_the_stream_reads_no_further_on_every_width() {
+        let stream = |orig: u64, block: u32| {
+            [
+                &orig.to_be_bytes()[..],
+                &block.to_be_bytes(),
+                &u32::MAX.to_be_bytes(),
+                &[0; 8],
+            ]
+            .concat()
+        };
+        assert!(matches!(
+            reverse_filters(&FilterPipeline::lz4(), &stream(16, 16)),
+            Err(FormatError::InvalidData(_))
+        ));
+        let bshuf = FilterPipeline {
+            filters: vec![Filter {
+                id: FILTER_BSHUF,
+                flags: 0,
+                cd_values: vec![0, 0, 4, 0, 2],
+                name: None,
+            }],
+        };
+        match reverse_filters(&bshuf, &stream(32, 32)) {
+            Err(FormatError::InvalidData(why)) => assert!(why.contains("truncated block data")),
+            other => panic!("{other:?}"),
         }
     }
 
@@ -4521,14 +4943,14 @@ mod tests {
                 ],
             ),
         ];
-        let filter = bshuf_dummy_filter();
         for (i, &(elem_size, block, input, expected)) in cases.iter().enumerate() {
-            let got = bitshuffle_compress(input, elem_size, block, 0, &filter).unwrap();
+            let got = bitshuffle_compress(input, elem_size, block, BshufCodec::Plain).unwrap();
             assert_eq!(
                 got, expected,
                 "shuffle mismatch in case {i} (es={elem_size}, block={block})"
             );
-            let back = bitshuffle_decompress(&got, elem_size, block, 0, usize::MAX).unwrap();
+            let back = bitshuffle_decompress(&got, elem_size, block, BshufCodec::Plain, usize::MAX)
+                .unwrap();
             assert_eq!(back, input, "roundtrip mismatch in case {i}");
         }
     }
@@ -4623,14 +5045,9 @@ mod tests {
             ),
         ];
         for (i, &(elem_size, block, input, filter_bytes)) in cases.iter().enumerate() {
-            let back = bitshuffle_decompress(
-                filter_bytes,
-                elem_size,
-                block,
-                BSHUF_COMPRESS_LZ4,
-                usize::MAX,
-            )
-            .unwrap();
+            let back =
+                bitshuffle_decompress(filter_bytes, elem_size, block, BshufCodec::Lz4, usize::MAX)
+                    .unwrap();
             assert_eq!(back, input, "canonical BSLZ4 decode mismatch in case {i}");
         }
     }
@@ -4641,7 +5058,6 @@ mod tests {
     #[cfg(feature = "lz4")]
     #[test]
     fn bitshuffle_lz4_framing_roundtrip() {
-        let filter = bshuf_dummy_filter();
         // (elem_size, block_size_elems, n_elems): each yields full + last + leftover.
         for &(elem_size, block, n_elems) in &[
             (1usize, 16usize, 28usize),
@@ -4652,11 +5068,9 @@ mod tests {
             let data: Vec<u8> = (0..n_elems * elem_size)
                 .map(|i| (i * 131 + 7) as u8)
                 .collect();
-            let comp =
-                bitshuffle_compress(&data, elem_size, block, BSHUF_COMPRESS_LZ4, &filter).unwrap();
-            let back =
-                bitshuffle_decompress(&comp, elem_size, block, BSHUF_COMPRESS_LZ4, usize::MAX)
-                    .unwrap();
+            let comp = bitshuffle_compress(&data, elem_size, block, BshufCodec::Lz4).unwrap();
+            let back = bitshuffle_decompress(&comp, elem_size, block, BshufCodec::Lz4, usize::MAX)
+                .unwrap();
             assert_eq!(
                 back, data,
                 "lz4 framing roundtrip failed for es={elem_size} block={block} n={n_elems}"
@@ -4664,10 +5078,10 @@ mod tests {
         }
     }
 
-    // --- N-bit filter constructor tests ---
+    // --- N-bit filter set_local tests ---
     #[test]
     fn nbit_atomic_cd_values_layout() {
-        use crate::format::messages::datatype::{ByteOrder, DatatypeMessage};
+        use crate::format::messages::datatype::ByteOrder;
         // 12-bit unsigned packed into a 2-byte fixed-point footprint.
         let dt = DatatypeMessage::FixedPoint {
             size: 2,
@@ -4675,8 +5089,11 @@ mod tests {
             signed: false,
             bit_offset: 0,
             bit_precision: 12,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         };
-        let pipeline = FilterPipeline::nbit(&dt, 100);
+        assert!(FilterPipeline::nbit().filters[0].cd_values.is_empty());
+        let pipeline = localized(FilterPipeline::nbit(), &dt, &[10, 10]);
         assert_eq!(pipeline.filters.len(), 1);
         let f = &pipeline.filters[0];
         assert_eq!(f.id, FILTER_NBIT);
@@ -4691,8 +5108,13 @@ mod tests {
             signed: false,
             bit_offset: 0,
             bit_precision: 16,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         };
-        assert_eq!(FilterPipeline::nbit(&full, 100).filters[0].cd_values[1], 1);
+        let cd = localized(FilterPipeline::nbit(), &full, &[100]).filters[0]
+            .cd_values
+            .clone();
+        assert_eq!(cd[1], 1);
 
         // Big-endian maps to order code 1.
         let be = DatatypeMessage::FixedPoint {
@@ -4701,13 +5123,18 @@ mod tests {
             signed: false,
             bit_offset: 0,
             bit_precision: 12,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         };
-        assert_eq!(FilterPipeline::nbit(&be, 100).filters[0].cd_values[5], 1);
+        let cd = localized(FilterPipeline::nbit(), &be, &[100]).filters[0]
+            .cd_values
+            .clone();
+        assert_eq!(cd[5], 1);
     }
 
     #[test]
     fn nbit_atomic_roundtrip_packs_12bit() {
-        use crate::format::messages::datatype::{ByteOrder, DatatypeMessage};
+        use crate::format::messages::datatype::ByteOrder;
         let n = 64usize;
         let dt = DatatypeMessage::FixedPoint {
             size: 2,
@@ -4715,8 +5142,10 @@ mod tests {
             signed: false,
             bit_offset: 0,
             bit_precision: 12,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         };
-        let pipeline = FilterPipeline::nbit(&dt, n);
+        let pipeline = localized(FilterPipeline::nbit(), &dt, &[n as u64]);
         // Values within 12-bit range, stored little-endian as u16.
         let mut data = Vec::with_capacity(n * 2);
         for i in 0..n {
@@ -4737,11 +5166,15 @@ mod tests {
 
     #[test]
     fn scaleoffset_cd_values_layout() {
-        use crate::format::messages::datatype::{ByteOrder, DatatypeMessage};
+        use crate::format::messages::datatype::ByteOrder;
+        let int = |sf| FilterPipeline::scaleoffset(ScaleType::Int, sf).unwrap();
+        assert_eq!(int(0).filters[0].cd_values, [2, 0]);
+        assert!(FilterPipeline::scaleoffset(ScaleType::Int, -1).is_none());
         // int32 LE, library-computed minbits: the layout libhdf5 stores for a
         // dataset created with `H5Pset_scaleoffset(H5Z_SO_INT, 0)`.
         let dt = DatatypeMessage::i32_type();
-        let f = &FilterPipeline::scaleoffset(&dt, 100, 0).unwrap().filters[0];
+        let pipeline = localized(int(0), &dt, &[100]);
+        let f = &pipeline.filters[0];
         assert_eq!(f.id, FILTER_SCALEOFFSET);
         // [scale_type, scale_factor, d_nelmts, class, size, sign, order,
         //  filavail, fill value ...]
@@ -4757,28 +5190,36 @@ mod tests {
             signed: false,
             bit_offset: 0,
             bit_precision: 16,
+            lsb_pad: BitPad::Zero,
+            msb_pad: BitPad::Zero,
         };
-        let f = &FilterPipeline::scaleoffset(&be, 8, 0).unwrap().filters[0];
+        let pipeline = localized(int(0), &be, &[8]);
+        let f = &pipeline.filters[0];
         assert_eq!((f.cd_values[5], f.cd_values[6]), (0, 1));
 
         // A float carries the D-scale type and the digit count, and no sign.
-        let f = &FilterPipeline::scaleoffset(&DatatypeMessage::f64_type(), 8, 3)
-            .unwrap()
-            .filters[0];
-        assert_eq!(f.cd_values[..8], [0, 3, 8, 1, 8, 0, 0, 1]);
+        let dscale = FilterPipeline::scaleoffset(ScaleType::FloatDScale, 3).unwrap();
+        let pipeline = localized(dscale.clone(), &DatatypeMessage::f64_type(), &[8]);
+        assert_eq!(pipeline.filters[0].cd_values[..8], [0, 3, 8, 1, 8, 0, 0, 1]);
 
-        // Classes the filter cannot describe are refused, as H5Z__set_local
-        // does.
-        assert!(FilterPipeline::scaleoffset(&DatatypeMessage::fixed_string(4), 8, 0).is_none());
+        // Classes the filter cannot describe are refused, as
+        // H5Z__set_local_scaleoffset does.
+        let mut refused = dscale;
+        assert!(refused
+            .set_local(&DatatypeMessage::fixed_string(4), &[8], &Fill::Default)
+            .is_err());
     }
 
     /// The `d_nelmts` a pipeline is built with is what both directions read
     /// the chunk length from, so a pipeline and its chunk must agree.
     #[test]
     fn scaleoffset_pipeline_roundtrips_its_own_chunk() {
-        use crate::format::messages::datatype::DatatypeMessage;
         let n = 40usize;
-        let pipeline = FilterPipeline::scaleoffset(&DatatypeMessage::i32_type(), n, 0).unwrap();
+        let pipeline = localized(
+            FilterPipeline::scaleoffset(ScaleType::Int, 0).unwrap(),
+            &DatatypeMessage::i32_type(),
+            &[n as u64],
+        );
         let data: Vec<u8> = (0..n as i32)
             .flat_map(|i| (-40 + i * 3).to_le_bytes())
             .collect();
@@ -4801,6 +5242,7 @@ mod tests {
                 id: FILTER_BITGROOM,
                 flags: 0,
                 cd_values: vec![3, 4, 0, 0, 0],
+                name: None,
             }],
         };
         let quantized = apply_filters(&pipeline, &data).unwrap();
@@ -4847,6 +5289,7 @@ mod tests {
                 id: FILTER_BITROUND,
                 flags: 0,
                 cd_values: vec![4, 8, 0, 0, 0],
+                name: None,
             }],
         };
         let quantized = apply_filters(&pipeline, &data).unwrap();
@@ -4897,6 +5340,7 @@ mod tests {
                 id: FILTER_LZ4,
                 flags: 0,
                 cd_values: vec![1 << 20],
+                name: None,
             }],
         };
         let compressed = apply_filters(&pipeline, &data).unwrap();
@@ -4928,6 +5372,7 @@ mod tests {
                 id: FILTER_LZ4,
                 flags: 0,
                 cd_values: vec![1024],
+                name: None,
             }],
         };
         let compressed = apply_filters(&pipeline, &data).unwrap();
@@ -4945,6 +5390,7 @@ mod tests {
                 id: FILTER_BZIP2,
                 flags: 0,
                 cd_values: vec![9],
+                name: None,
             }],
         };
         let compressed = apply_filters(&pipeline, &data).unwrap();
@@ -4965,6 +5411,7 @@ mod tests {
                 id: FILTER_BZIP2,
                 flags: 0,
                 cd_values: vec![9],
+                name: None,
             }],
         };
         assert_eq!(apply_filters(&pipeline, &data).unwrap(), c_bytes);
@@ -4981,6 +5428,7 @@ mod tests {
                 id: FILTER_BLOSC,
                 flags: 0,
                 cd_values: vec![2, 2, 4, data.len() as u32, 5, 1, BLOSC_LZ4],
+                name: None,
             }],
         };
         let compressed = apply_filters(&pipeline, &data).unwrap();
@@ -5004,6 +5452,7 @@ mod tests {
                 id: FILTER_BLOSC,
                 flags: 0,
                 cd_values: vec![2, 2, 4, data.len() as u32, 5, 1, BLOSC_BLOSCLZ],
+                name: None,
             }],
         };
         let compressed = apply_filters(&pipeline, &data).unwrap();
@@ -5021,6 +5470,7 @@ mod tests {
                 id: FILTER_BLOSC,
                 flags: 0,
                 cd_values: vec![2, 2, 4, data.len() as u32, 5, 1, BLOSC_LZ4HC],
+                name: None,
             }],
         };
         let compressed = apply_filters(&pipeline, &data).unwrap();
@@ -5038,6 +5488,7 @@ mod tests {
                 id: FILTER_BLOSC,
                 flags: 0,
                 cd_values: vec![2, 2, 4, data.len() as u32, 5, 1, BLOSC_SNAPPY],
+                name: None,
             }],
         };
         let compressed = apply_filters(&pipeline, &data).unwrap();
@@ -5055,6 +5506,7 @@ mod tests {
                 id: FILTER_BLOSC,
                 flags: 0,
                 cd_values: vec![2, 2, 4, data.len() as u32, 5, 1, BLOSC_ZLIB],
+                name: None,
             }],
         };
         let compressed = apply_filters(&pipeline, &data).unwrap();
@@ -5072,11 +5524,41 @@ mod tests {
                 id: FILTER_BLOSC,
                 flags: 0,
                 cd_values: vec![2, 2, 4, data.len() as u32, 5, 1, BLOSC_ZSTD],
+                name: None,
             }],
         };
         let compressed = apply_filters(&pipeline, &data).unwrap();
         let decompressed = reverse_filters(&pipeline, &compressed).unwrap();
         assert_eq!(decompressed, data);
+    }
+
+    /// 2^30 one-byte blocks call for 4 GiB of bstarts, past a 32-bit
+    /// `size_t`: the frame is refused on every width.
+    #[cfg(feature = "blosc")]
+    #[test]
+    fn a_bstarts_table_past_size_t_is_refused_on_every_width() {
+        let header = [
+            &[2u8, 1, 0, 1][..],
+            &(1u32 << 30).to_le_bytes(),
+            &1u32.to_le_bytes(),
+            &16u32.to_le_bytes(),
+        ]
+        .concat();
+        match blosc_frame(&header, &[]) {
+            Err(FormatError::InvalidData(why)) => assert!(why.contains("bstarts"), "{why}"),
+            _ => panic!("a 4 GiB bstarts table was taken"),
+        }
+    }
+
+    /// A BloscLZ match whose 255-runs sum past `u32` is longer than any
+    /// output on every width.
+    #[cfg(feature = "blosc")]
+    #[test]
+    fn a_blosclz_match_past_u32_is_refused_on_every_width() {
+        let mut input = vec![0x00, b'x', 0xE0];
+        input.resize(input.len() + u32::MAX as usize / 255 + 1, 255);
+        input.extend([0, 0]);
+        assert_eq!(blosclz_decompress(&input, &mut [0; 64]), None);
     }
 
     // --- BloscLZ pure roundtrip (no shuffle) ---
@@ -5237,7 +5719,9 @@ mod tests {
     }
 
     /// Every c-blosc frame decodes, whole and into a short window; BloscLZ
-    /// frames, and every MEMCPYED frame, are what this crate writes too.
+    /// frames, and every MEMCPYED frame, are what this crate writes too with
+    /// the generator's `nbytes` + 16 bytes of room. A MEMCPYED frame does not
+    /// shrink the chunk, so the filter fails it.
     #[cfg(feature = "blosc")]
     #[test]
     fn blosc_frames_from_c_blosc_1_12() {
@@ -5255,6 +5739,7 @@ mod tests {
                     id: FILTER_BLOSC,
                     flags: 0,
                     cd_values: cd.clone(),
+                    name: None,
                 }],
             };
             assert_eq!(reverse_filters(&pipeline, frame).unwrap(), input, "{ctx}");
@@ -5272,18 +5757,23 @@ mod tests {
                 "{ctx}"
             );
 
-            let ours = apply_filters(&pipeline, &input).unwrap();
+            let mut room = vec![0u8; nbytes + BLOSC_MAX_OVERHEAD];
+            let n = blosc_compress_into(&input, &pipeline.filters[0], &mut room).unwrap();
+            let ours = &room[..n];
             if compcode == BLOSC_BLOSCLZ || frame[2] & BLOSC_MEMCPYED != 0 {
                 assert_eq!(ours, frame, "{ctx} encode");
             }
-            for f in [frame, &ours[..]] {
+            if frame[2] & BLOSC_MEMCPYED != 0 {
+                assert!(apply_filters(&pipeline, &input).is_err(), "{ctx} filter");
+            }
+            for f in [frame, ours] {
                 assert!(
                     matches!(blosc_frame(f, &cd), Ok(BloscStored::Frame(_))),
                     "{ctx} read as 0.7.8's"
                 );
             }
             assert_eq!(
-                reverse_filters(&pipeline, &ours).unwrap(),
+                reverse_filters(&pipeline, ours).unwrap(),
                 input,
                 "{ctx} ours"
             );
@@ -5333,8 +5823,11 @@ mod tests {
                     id: FILTER_BLOSC,
                     flags: 0,
                     cd_values: vec![2, 2, 4, nbytes as u32, 5, 1, compcode],
+                    name: None,
                 };
-                let ours = blosc_compress(input, &filter).unwrap();
+                let mut room = vec![0u8; nbytes + BLOSC_MAX_OVERHEAD];
+                let len = blosc_compress_into(input, &filter, &mut room).unwrap();
+                let ours = &room[..len];
                 let blocksize = u32::from_le_bytes(ours[8..12].try_into().unwrap()) as usize;
                 let frame = BloscFrame::new(ours[2] & !BLOSC_MEMCPYED, 4, nbytes, blocksize);
                 let mut serial = vec![0u8; nbytes + BLOSC_MAX_OVERHEAD];
@@ -5365,6 +5858,7 @@ mod tests {
             id: FILTER_SHUFFLE,
             flags: 0,
             cd_values: vec![4],
+            name: None,
         };
         for (cd, kind, nbytes, _) in blosc_fixture_records(blob) {
             if blosc_compformat(cd[6]).is_err() {
@@ -5375,11 +5869,18 @@ mod tests {
                 id: FILTER_BLOSC,
                 flags: 0,
                 cd_values: cd.clone(),
+                name: None,
             };
             for filters in [vec![blosc.clone()], vec![shuffle.clone(), blosc.clone()]] {
                 let pipeline = FilterPipeline { filters };
-                let want = apply_filters(&pipeline, &input).unwrap();
                 let mut out = vec![0u8; nbytes + 16];
+                let Ok(want) = apply_filters(&pipeline, &input) else {
+                    assert!(
+                        apply_filters_into(&pipeline, &input, &mut out).is_err(),
+                        "cd {cd:?}"
+                    );
+                    continue;
+                };
                 let n = apply_filters_into(&pipeline, &input, &mut out).unwrap();
                 assert_eq!(&out[..n], &want[..], "cd {cd:?}");
                 let mut short = vec![0u8; want.len() - 1];
@@ -5392,19 +5893,17 @@ mod tests {
                 );
             }
         }
-        // Not even the header fits.
+        // A frame that does not shrink the chunk fails, whatever `out` holds.
         let pipeline = FilterPipeline {
             filters: vec![Filter {
                 id: FILTER_BLOSC,
                 flags: 0,
-                cd_values: vec![2, 2, 4, 0, 5, 1, BLOSC_BLOSCLZ],
+                cd_values: vec![2, 2, 4, 4096, 5, 1, BLOSC_BLOSCLZ],
+                name: None,
             }],
         };
-        assert!(apply_filters_into(&pipeline, &[], &mut [0u8; 15]).is_err());
-        assert_eq!(
-            apply_filters_into(&pipeline, &[], &mut [0u8; 16]).unwrap(),
-            16
-        );
+        let noise = blosc_fixture_input(1, 4096, 4);
+        assert!(apply_filters_into(&pipeline, &noise, &mut [0u8; 4096 + 16]).is_err());
 
         // A last stage without its own encoder-into is copied in whole.
         let pipeline = FilterPipeline {
@@ -5463,11 +5962,13 @@ mod tests {
                     id: FILTER_SHUFFLE,
                     flags: 0,
                     cd_values: vec![8],
+                    name: None,
                 },
                 Filter {
                     id: FILTER_BZIP2,
                     flags: 0,
                     cd_values: vec![9],
+                    name: None,
                 },
             ],
         };
@@ -5493,6 +5994,7 @@ mod tests {
                     id,
                     flags: 0,
                     cd_values: cd.to_vec(),
+                    name: None,
                 }],
             };
             let encoded = pipeline.encode();

@@ -27,7 +27,7 @@ fn check(name: &str, deflate: bool, write: impl Fn(&H5Dataset)) {
     let file = H5File::create(&path).unwrap();
     let mut b = file
         .new_dataset::<i32>()
-        .shape([0usize, 3])
+        .shape([0u64, 3])
         .chunk(&[2, 3])
         .max_shape(&[None, Some(3)]);
     if deflate {

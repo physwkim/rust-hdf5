@@ -139,7 +139,7 @@ fn mismatches(dir: &Path, file: &str, name: &str) -> Vec<String> {
     for line in chunks.lines() {
         let mut parts = line.split(' ');
         let key = parts.next().unwrap();
-        let coords: Vec<usize> = key.split(',').map(|c| c.parse().unwrap()).collect();
+        let coords: Vec<u64> = key.split(',').map(|c| c.parse().unwrap()).collect();
         let got = ds.read_chunk_raw_at(&coords);
         match (parts.next().unwrap(), got) {
             ("-", Err(e)) if e.to_string().contains("has not been written") => {}

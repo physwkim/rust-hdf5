@@ -147,7 +147,7 @@ fn string_dataset_writers_declare_their_character_set() {
 /// `u32` must give the stored values, not their byte-reversed images.
 #[test]
 fn big_endian_dataset_reads_as_values() {
-    use rust_hdf5::{ByteOrder, DatatypeMessage, H5File};
+    use rust_hdf5::{BitPad, ByteOrder, DatatypeMessage, H5File};
 
     let path = unique_tmp("big_endian");
     let values: [u32; 4] = [1, 0x0102_0304, 0xdead_beef, u32::MAX];
@@ -161,8 +161,10 @@ fn big_endian_dataset_reads_as_values() {
                 signed: false,
                 bit_offset: 0,
                 bit_precision: 32,
+                lsb_pad: BitPad::Zero,
+                msb_pad: BitPad::Zero,
             })
-            .shape([values.len()])
+            .shape([values.len() as u64])
             .create("be")
             .unwrap();
         let bytes: Vec<u8> = values.iter().flat_map(|v| v.to_be_bytes()).collect();
@@ -225,9 +227,9 @@ fn assign_dataset_to_group_places_the_stream() {
     }
 
     let mut r = SwmrFileReader::open_with_locking(&path, NO_LOCK).unwrap();
-    assert!(r.has_group("/entry"));
-    assert!(r.has_group("/entry/data"));
-    let groups = r.group_paths();
+    assert!(r.has_group("/entry").unwrap());
+    assert!(r.has_group("/entry/data").unwrap());
+    let groups = r.group_paths().unwrap();
     assert!(
         groups
             .iter()
@@ -235,7 +237,7 @@ fn assign_dataset_to_group_places_the_stream() {
         "group paths: {groups:?}"
     );
 
-    let names = r.dataset_names();
+    let names = r.dataset_names().unwrap();
     assert!(
         names.iter().any(|n| n == "entry/data/frames"),
         "dataset names: {names:?}"
@@ -266,6 +268,7 @@ fn open_append_resumes_streaming() {
         let mut w = SwmrFileWriter::open_append_with_locking(&path, NO_LOCK).unwrap();
         let ds = w
             .dataset_index("frames")
+            .unwrap()
             .expect("reopened dataset 'frames'");
         w.start_swmr().unwrap();
         w.append_frame(ds, &[9u8, 10, 11, 12]).unwrap();
@@ -406,7 +409,10 @@ fn open_append_rejects_multi_frame_chunk_resume() {
     }
 
     let mut w = SwmrFileWriter::open_append_with_locking(&path, NO_LOCK).unwrap();
-    let ds = w.dataset_index("frames").expect("reopened 'frames'");
+    let ds = w
+        .dataset_index("frames")
+        .unwrap()
+        .expect("reopened 'frames'");
     w.start_swmr().unwrap();
     let err = w
         .append_frame(ds, &[9u8, 9, 9, 9])
@@ -527,10 +533,7 @@ fn grid_dataset_positioned_writes_round_trip() {
     {
         let file = H5File::open(&path).unwrap();
         let ds = file.dataset("grid").unwrap();
-        assert_eq!(
-            ds.shape(),
-            vec![NA as usize, NB as usize, H as usize, W as usize]
-        );
+        assert_eq!(ds.shape().unwrap(), vec![NA, NB, H, W]);
         let flat = ds.read_raw::<u16>().unwrap();
         let idx = |a: u64, b: u64| ((a * NB + b) as usize) * fpp;
         for a in 0..NA {
@@ -708,7 +711,7 @@ fn attribute_changes_during_swmr_are_committed_at_close() {
     }
 
     let file = rust_hdf5::H5File::open(&path).unwrap();
-    assert_eq!(file.dataset("frames").unwrap().shape(), vec![2, 4]);
+    assert_eq!(file.dataset("frames").unwrap().shape().unwrap(), vec![2, 4]);
     let entry = file.root_group().group("entry").unwrap();
     assert_eq!(entry.attr_string("NX_class").unwrap(), "NXdata");
     assert!(entry.attr_names().unwrap().contains(&"count".to_string()));
@@ -825,7 +828,7 @@ fn bounded_streaming_dataset_keeps_its_max_frames() {
     // A bounded stream resumes after `open_append` up to its maximum.
     {
         let mut w = SwmrFileWriter::open_append_with_locking(&path, NO_LOCK).unwrap();
-        let tiled = w.dataset_index("tiled").unwrap();
+        let tiled = w.dataset_index("tiled").unwrap().unwrap();
         w.start_swmr().unwrap();
         w.append_frame(tiled, &frame6(3)).unwrap();
         w.append_frame(tiled, &frame6(4)).unwrap();
@@ -841,7 +844,7 @@ fn bounded_streaming_dataset_keeps_its_max_frames() {
         ("open", 3, None),
     ] {
         let ds = file.dataset(name).unwrap();
-        assert_eq!(ds.shape(), vec![n, 2, 3], "{name}");
+        assert_eq!(ds.shape().unwrap(), vec![n, 2, 3], "{name}");
         assert_eq!(
             ds.max_shape().unwrap(),
             vec![max, Some(2), Some(3)],
@@ -896,14 +899,17 @@ fn grid_set_extent_moves_within_the_maximum() {
 
     let file = H5File::open(&path).unwrap();
     let ds = file.dataset("grid").unwrap();
-    assert_eq!(ds.shape(), vec![2, 2, 2, 3]);
+    assert_eq!(ds.shape().unwrap(), vec![2, 2, 2, 3]);
     assert_eq!(
         ds.max_shape().unwrap(),
         vec![Some(3), Some(2), Some(2), Some(3)]
     );
     let expect: Vec<u8> = (0..4u16).flat_map(frame6).collect();
     assert_eq!(u16_bytes(ds.read_raw::<u16>().unwrap()), expect);
-    assert_eq!(file.dataset("banded").unwrap().shape(), vec![1, 2, 3]);
+    assert_eq!(
+        file.dataset("banded").unwrap().shape().unwrap(),
+        vec![1, 2, 3]
+    );
     drop(file);
     cleanup(&path);
 }

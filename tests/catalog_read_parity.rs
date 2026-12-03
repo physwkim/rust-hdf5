@@ -263,7 +263,7 @@ fn external_link_is_listed_with_its_target() {
         other => panic!("expected an external link, got {other:?}"),
     }
     let ds = file.dataset("ext").unwrap();
-    assert_eq!(ds.shape(), vec![4]);
+    assert_eq!(ds.shape().unwrap(), vec![4]);
     assert_eq!(ds.read_raw::<i32>().unwrap(), vec![0, 1, 2, 3]);
 
     std::fs::remove_file(&path).ok();
@@ -298,7 +298,7 @@ fn contiguous_and_chunked_v110_both_list_and_read() {
     let expected: Vec<i32> = (0..16).collect();
     for name in ["contig", "chunky"] {
         let ds = file.dataset(name).unwrap();
-        assert_eq!(ds.shape(), &[16], "{name}");
+        assert_eq!(ds.shape().unwrap(), &[16], "{name}");
         assert_eq!(ds.read_raw::<i32>().unwrap(), expected, "{name}");
     }
 
@@ -531,7 +531,7 @@ fn reopening_for_write_preserves_soft_and_external_links() {
 
         // Something unrelated, so every group header gets rewritten.
         file.new_dataset::<i32>()
-            .shape([4usize])
+            .shape([4u64])
             .create("added")
             .unwrap()
             .write_raw(&[9i32, 9, 9, 9])
@@ -589,7 +589,7 @@ fn reopening_for_write_keeps_a_group_holding_only_a_soft_link() {
     {
         let file = H5File::open_rw(&path).unwrap();
         file.new_dataset::<i32>()
-            .shape([2usize])
+            .shape([2u64])
             .create("added")
             .unwrap()
             .write_raw(&[1i32, 2])
@@ -630,7 +630,7 @@ fn creating_over_a_preserved_link_name_is_refused() {
     let file = H5File::open_rw(&path).unwrap();
     let err = file
         .new_dataset::<i32>()
-        .shape([2usize])
+        .shape([2u64])
         .create("soft")
         .err()
         .expect("creating over an existing link name must be refused");
@@ -688,7 +688,7 @@ fn external_link_resolves_against_the_parent_directory_and_nests() {
     assert_eq!(ds.read_raw::<i32>().unwrap(), vec![0, 1, 2, 3]);
     // Two hops: first.h5 -> second.h5 -> third.h5.
     let chained = file.dataset("chain").unwrap();
-    assert_eq!(chained.shape(), vec![6]);
+    assert_eq!(chained.shape().unwrap(), vec![6]);
     assert_eq!(
         chained.read_raw::<f64>().unwrap(),
         vec![0.0, 1.0, 2.0, 3.0, 4.0, 5.0]
@@ -746,16 +746,20 @@ fn external_link_target_is_found_through_hdf5_ext_prefix() {
     drop(file);
 
     // A two-component prefix list: the first misses, the second resolves.
-    std::env::set_var(
-        "HDF5_EXT_PREFIX",
-        format!("{}:{}", home.display(), away.display()),
-    );
-    let file = H5File::open(&master).unwrap();
-    assert_eq!(
-        file.dataset("moved").unwrap().read_raw::<i32>().unwrap(),
-        vec![0, 1, 2]
-    );
-    drop(file);
+    // libhdf5 splits the variable at every ':', on Windows too (H5Fint.c:832,
+    // H5private.h:968 at eeba6ab8), so there it cannot name a drive-letter path.
+    if cfg!(not(windows)) {
+        std::env::set_var(
+            "HDF5_EXT_PREFIX",
+            format!("{}:{}", home.display(), away.display()),
+        );
+        let file = H5File::open(&master).unwrap();
+        assert_eq!(
+            file.dataset("moved").unwrap().read_raw::<i32>().unwrap(),
+            vec![0, 1, 2]
+        );
+        drop(file);
+    }
     std::env::remove_var("HDF5_EXT_PREFIX");
 
     std::fs::remove_dir_all(&home).ok();
@@ -891,11 +895,10 @@ fn an_external_link_cycle_stops_at_the_link_bound() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Write mode carries external links through a rewrite but never follows one:
-/// every write-side path that crosses one is refused by name, and the link
-/// itself survives the session intact.
+/// Write mode follows an external link into its target as libhdf5 `r+` does,
+/// and the link itself survives the session intact.
 #[test]
-fn write_mode_refuses_every_path_through_an_external_link() {
+fn write_mode_writes_through_an_external_link_into_its_target() {
     let _env = env_lock();
     let Some(py) = python() else { return };
     let dir = tmp_dir("extlink_write");
@@ -906,7 +909,9 @@ fn write_mode_refuses_every_path_through_an_external_link() {
         py,
         &target,
         "with h5py.File(PATH, 'w') as f:\n\
-         \x20   f.create_group('g').create_dataset('d', data=np.arange(2, dtype='<i4'))\n",
+         \x20   g = f.create_group('g')\n\
+         \x20   g.create_dataset('d', data=np.arange(2, dtype='<i4'))\n\
+         \x20   g.create_dataset('e', data=np.arange(2, dtype='<i4'))\n",
     );
     h5py_write(
         py,
@@ -916,44 +921,41 @@ fn write_mode_refuses_every_path_through_an_external_link() {
          \x20   f['ext'] = h5py.ExternalLink('target.h5', '/g')\n",
     );
 
-    let refused = |err: Option<Hdf5Error>, what: &str| match err {
-        Some(Hdf5Error::Unsupported(why)) => {
-            assert!(why.contains("external link 'ext'"), "{what}: {why}");
-        }
-        other => panic!("{what} must be refused by name, got {other:?}"),
-    };
-
+    std::env::remove_var("HDF5_EXT_PREFIX");
     {
         let file = H5File::open_rw(&master).unwrap();
-        refused(file.dataset_writer("ext").err(), "reopening the link");
-        refused(
-            file.new_dataset::<i32>()
-                .shape([2usize])
-                .create("ext/new")
-                .err(),
-            "creating through the link",
-        );
-        refused(file.delete_dataset("ext").err(), "deleting the link");
-        refused(
-            file.delete_group("ext/g").err(),
-            "deleting through the link",
-        );
-        refused(
-            file.create_group("ext/sub").err(),
-            "creating a group through the link",
-        );
-        // Something unrelated still writes, and the link rides through it.
+        file.dataset_writer("ext/d")
+            .unwrap()
+            .write_raw(&[5i32, 6])
+            .unwrap();
         file.new_dataset::<i32>()
-            .shape([2usize])
-            .create("added")
+            .shape([2u64])
+            .create("ext/new")
             .unwrap()
             .write_raw(&[7i32, 8])
             .unwrap();
+        file.create_group("ext/sub").unwrap();
+        file.delete_dataset("ext/e").unwrap();
+        match file.delete_dataset("ext").err() {
+            Some(Hdf5Error::Unsupported(why)) => {
+                assert!(why.contains("external link 'ext'"), "{why}");
+            }
+            other => panic!("removing the link itself must be refused by name, got {other:?}"),
+        }
         file.close().unwrap();
     }
 
-    std::env::remove_var("HDF5_EXT_PREFIX");
+    h5py_write(
+        py,
+        &target,
+        "with h5py.File(PATH, 'r') as f:\n\
+         \x20   assert list(f['g/d'][()]) == [5, 6]\n\
+         \x20   assert list(f['g/new'][()]) == [7, 8]\n\
+         \x20   assert isinstance(f['g/sub'], h5py.Group)\n\
+         \x20   assert 'e' not in f['g']\n",
+    );
     let file = H5File::open(&master).unwrap();
+    assert_eq!(file.dataset_names().unwrap(), ["local"]);
     match file.root_group().link_class("ext").unwrap() {
         LinkClass::External { file, path } => {
             assert_eq!(file, "target.h5");
@@ -964,18 +966,18 @@ fn write_mode_refuses_every_path_through_an_external_link() {
     // And the reader still follows it after the writer touched the file.
     assert_eq!(
         file.dataset("ext/d").unwrap().read_raw::<i32>().unwrap(),
-        vec![0, 1]
+        vec![5, 6]
     );
     drop(file);
 
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// A group handle belongs to one file, so a group path that crosses an
-/// external link is refused with the target named — the alternative is a
-/// handle whose every listing comes back empty.
+/// A group opened through an external link lives in the file the link names,
+/// under its name there, as `H5Gopen2` hands back: it lists that file's
+/// children, and a link from it leads on — back into the first file too.
 #[test]
-fn a_group_path_across_an_external_link_is_named_not_empty() {
+fn a_group_across_an_external_link_opens_in_the_target_file() {
     let _env = env_lock();
     let Some(py) = python() else { return };
     let dir = tmp_dir("extlink_group");
@@ -986,25 +988,53 @@ fn a_group_path_across_an_external_link_is_named_not_empty() {
         py,
         &target,
         "with h5py.File(PATH, 'w') as f:\n\
-         \x20   f.create_group('g').create_dataset('d', data=np.arange(2, dtype='<i4'))\n",
+         \x20   g = f.create_group('g')\n\
+         \x20   g.create_dataset('d', data=np.arange(2, dtype='<i4'))\n\
+         \x20   g.create_group('sub')\n\
+         \x20   g.attrs['a'] = np.int32(1)\n\
+         \x20   g['back'] = h5py.ExternalLink('master.h5', '/')\n",
     );
     h5py_write(
         py,
         &master,
         "with h5py.File(PATH, 'w') as f:\n\
-         \x20   f['ext'] = h5py.ExternalLink('target.h5', '/g')\n",
+         \x20   f['ext'] = h5py.ExternalLink('target.h5', '/g')\n\
+         \x20   f['root'] = h5py.ExternalLink('target.h5', '/')\n\
+         \x20   f['missing'] = h5py.ExternalLink('target.h5', '/nope')\n\
+         \x20   f.create_dataset('local', data=np.arange(3, dtype='<i4'))\n",
     );
 
     std::env::remove_var("HDF5_EXT_PREFIX");
     let file = H5File::open(&master).unwrap();
-    match file.root_group().group("ext").err() {
-        Some(Hdf5Error::Unsupported(why)) => {
-            assert!(why.contains("target.h5"), "{why}");
-            assert!(why.contains("does not cross into another file"), "{why}");
+    let root = file.root_group();
+
+    let g = root.group("ext").unwrap();
+    assert_eq!(g.name(), "/g");
+    assert_eq!(g.dataset_names().unwrap(), vec!["d".to_string()]);
+    assert_eq!(g.group_names().unwrap(), vec!["sub".to_string()]);
+    assert_eq!(
+        g.link_names().unwrap(),
+        vec!["back".to_string(), "d".to_string(), "sub".to_string()]
+    );
+    assert_eq!(g.attr_names().unwrap(), vec!["a".to_string()]);
+    assert_eq!(g.group("sub").unwrap().name(), "/g/sub");
+
+    let back = g.group("back").unwrap();
+    assert_eq!(back.name(), "/");
+    assert_eq!(back.dataset_names().unwrap(), vec!["local".to_string()]);
+
+    let target_root = root.group("root").unwrap();
+    assert_eq!(target_root.name(), "/");
+    assert_eq!(target_root.group_names().unwrap(), vec!["g".to_string()]);
+    assert_eq!(root.group("ext/sub").unwrap().name(), "/g/sub");
+
+    match root.group("missing").err() {
+        Some(Hdf5Error::DanglingLink { link, target }) => {
+            assert_eq!(link, "missing");
+            assert_eq!(target, "target.h5::/nope");
         }
-        other => panic!("expected a named refusal, got {other:?}"),
+        other => panic!("expected a dangling link, got {other:?}"),
     }
-    // The dataset under it still opens: the link is followed, the handle is not.
     assert_eq!(
         file.dataset("ext/d").unwrap().read_raw::<i32>().unwrap(),
         vec![0, 1]
@@ -1040,7 +1070,7 @@ fn a_group_keeps_its_children_when_its_storage_differs_from_its_parents() {
 
     let file = H5File::open(&modern_root).unwrap();
     assert_eq!(
-        file.dataset_names(),
+        file.dataset_names().unwrap(),
         vec!["legacy/a".to_string(), "legacy/inner/c".to_string()]
     );
     let legacy = file.root_group().group("legacy").unwrap();
@@ -1073,7 +1103,7 @@ fn a_group_keeps_its_children_when_its_storage_differs_from_its_parents() {
 
     let file = H5File::open(&legacy_root).unwrap();
     assert_eq!(
-        file.dataset_names(),
+        file.dataset_names().unwrap(),
         vec![
             "legacy/a".to_string(),
             "modern/b".to_string(),
@@ -1127,7 +1157,7 @@ fn a_dataset_that_shares_a_committed_datatype_reads_through_the_reference() {
         "a shared datatype must not make the dataset unreadable"
     );
     let shared = file.dataset("shared").unwrap();
-    assert_eq!(shared.shape(), vec![8]);
+    assert_eq!(shared.shape().unwrap(), vec![8]);
     assert_eq!(shared.read_raw::<i32>().unwrap(), expected);
     // The type the reference resolves to is the committed one, decoded the
     // same as a dataset carrying its own copy.
@@ -1159,7 +1189,7 @@ fn a_committed_datatype_is_listed_and_opens_as_an_object_of_its_own() {
     );
 
     let file = H5File::open(&path).unwrap();
-    assert_eq!(file.named_datatype_names(), vec!["t".to_string()]);
+    assert_eq!(file.named_datatype_names().unwrap(), vec!["t".to_string()]);
     let root = file.root_group();
     assert_eq!(root.named_datatype_names().unwrap(), vec!["t".to_string()]);
     // It belongs to no other listing, and the link to it is still a link.
@@ -1174,12 +1204,12 @@ fn a_committed_datatype_is_listed_and_opens_as_an_object_of_its_own() {
     // The committed type decodes to what a dataset carrying its own copy of
     // the same type decodes to.
     let t = file.named_datatype("t").unwrap();
-    assert_eq!(t.name(), "t");
+    assert_eq!(t.name(), "/t");
     assert_eq!(
         format!("{:?}", t.datatype().unwrap()),
         format!("{:?}", file.dataset("own").unwrap().datatype().unwrap())
     );
-    assert_eq!(root.named_datatype("t").unwrap().name(), "t");
+    assert_eq!(root.named_datatype("t").unwrap().name(), "/t");
 
     // A name that is not one is an absence, not an empty answer.
     assert!(matches!(
@@ -1212,7 +1242,10 @@ fn a_committed_datatype_in_a_group_carries_its_own_attributes() {
     );
 
     let file = H5File::open(&path).unwrap();
-    assert_eq!(file.named_datatype_names(), vec!["g/t".to_string()]);
+    assert_eq!(
+        file.named_datatype_names().unwrap(),
+        vec!["g/t".to_string()]
+    );
     let g = file.root_group().group("g").unwrap();
     assert_eq!(g.named_datatype_names().unwrap(), vec!["t".to_string()]);
     // The root group holds none of its own.
@@ -1253,7 +1286,7 @@ fn a_committed_datatype_this_crate_cannot_decode_is_still_listed() {
     retype_opaque_as_time(&path, 1);
 
     let file = H5File::open(&path).unwrap();
-    assert_eq!(file.named_datatype_names(), vec!["t".to_string()]);
+    assert_eq!(file.named_datatype_names().unwrap(), vec!["t".to_string()]);
     let t = file.named_datatype("t").unwrap();
     let why = match t.datatype() {
         Err(Hdf5Error::Unsupported(why)) => why,
@@ -1296,7 +1329,7 @@ fn a_committed_datatype_reached_through_an_external_link_resolves() {
     let file = H5File::open(&master).unwrap();
     // The link is the master's; the object is not, so it is not in the
     // master's own listing.
-    assert!(file.named_datatype_names().is_empty());
+    assert!(file.named_datatype_names().unwrap().is_empty());
     let t = file.named_datatype("far").unwrap();
     assert_eq!(t.datatype().unwrap().element_size(), 2);
     assert_eq!(t.attr("tag").unwrap().read_numeric::<i32>().unwrap(), 11);

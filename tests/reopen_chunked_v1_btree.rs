@@ -89,14 +89,14 @@ fn read_with_h5py(py: &str, path: &Path, body: &str) {
 fn create_chunked(path: &Path, libver: LibverBound) {
     let file = H5File::options().libver(libver).create(path).unwrap();
     file.new_dataset::<i32>()
-        .shape([4usize, 4])
+        .shape([4u64, 4])
         .chunk(&[2, 2])
         .create("grid")
         .unwrap()
         .write_raw(&(0..16i32).collect::<Vec<_>>())
         .unwrap();
     file.new_dataset::<i32>()
-        .shape([8usize])
+        .shape([8u64])
         .max_shape(&[None])
         .chunk(&[4])
         .create("growing")
@@ -111,7 +111,7 @@ fn create_chunked(path: &Path, libver: LibverBound) {
 /// past the extent.
 fn reopen_write_and_extend(path: &Path) {
     let file = H5File::open_rw(path).unwrap();
-    let names = file.dataset_names();
+    let names = file.dataset_names().unwrap();
     for want in ["grid", "growing"] {
         assert!(
             names.contains(&want.to_string()),
@@ -207,7 +207,7 @@ fn a_chunked_dataset_appended_on_a_reopen_survives_a_second_reopen() {
             .create(&path)
             .unwrap();
         file.new_dataset::<i32>()
-            .shape([8usize])
+            .shape([8u64])
             .create("data")
             .unwrap()
             .write_raw(&(0..8i32).collect::<Vec<_>>())
@@ -219,7 +219,7 @@ fn a_chunked_dataset_appended_on_a_reopen_survives_a_second_reopen() {
         let file = H5File::open_rw(&path).unwrap();
         file.set_libver_bound(LibverBound::V18).unwrap();
         file.new_dataset::<i32>()
-            .shape([8usize])
+            .shape([8u64])
             .max_shape(&[None])
             .chunk(&[4])
             .create("appended")
@@ -243,7 +243,7 @@ fn a_chunked_dataset_appended_on_a_reopen_survives_a_second_reopen() {
     // Second reopen: that dataset is now one the walk has to rebuild.
     {
         let file = H5File::open_rw(&path).unwrap();
-        let names = file.dataset_names();
+        let names = file.dataset_names().unwrap();
         assert!(
             names.contains(&"appended".to_string()),
             "the dataset the first reopen appended must come back as a dataset: {names:?}"

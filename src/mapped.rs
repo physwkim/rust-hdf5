@@ -63,9 +63,9 @@ pub enum ViewRefusal {
         /// `align_of::<T>()`, which `offset` is not a multiple of.
         align: usize,
     },
-    /// The dataset's image runs past the end of the map — the file was
-    /// truncated, or grew after the map was taken and the dataset's extent
-    /// now names bytes the map does not cover.
+    /// The dataset's image runs past the end of the map. An open refuses a
+    /// file shorter than its end of allocation and a read refuses an image
+    /// past that end, so this guards the map rather than names a file state.
     PastMappedEnd {
         /// The file offset one past the last byte the image claims.
         end: u64,
@@ -73,7 +73,7 @@ pub enum ViewRefusal {
         mapped: u64,
     },
     /// The requested range is not one contiguous run of the stored image, or
-    /// is not a range of this dataset at all. The message says which.
+    /// that run does not fit in the address space. The message says which.
     Range(String),
 }
 
@@ -117,8 +117,8 @@ pub(crate) enum ViewRange<'a> {
     /// return, which is viewable only when it is one contiguous run of the
     /// stored image.
     Slab {
-        starts: &'a [usize],
-        counts: &'a [usize],
+        starts: &'a [u64],
+        counts: &'a [u64],
     },
 }
 
@@ -130,7 +130,20 @@ pub(crate) enum ViewRange<'a> {
 /// nothing about the dataset. Every reason a view is refused for what the
 /// dataset *is* is weighed here, so no caller can assemble a view out of
 /// parts that were never weighed together.
+///
+/// A range that is not a range of this dataset is the caller's bad request,
+/// refused before any of that as a copying read refuses it.
 pub(crate) fn view<T: H5Type>(
+    src: &DatasetViewSource,
+    range: ViewRange<'_>,
+) -> crate::Result<MappedView<T>> {
+    if let ViewRange::Slab { starts, counts } = range {
+        crate::format::selection::check_hyperslab(&src.dims, starts, counts)?;
+    }
+    weigh(src, range).map_err(crate::Hdf5Error::NotViewable)
+}
+
+fn weigh<T: H5Type>(
     src: &DatasetViewSource,
     range: ViewRange<'_>,
 ) -> Result<MappedView<T>, ViewRefusal> {
@@ -180,34 +193,17 @@ pub(crate) fn view<T: H5Type>(
 }
 
 /// The element index the hyperslab starts at and how many elements it holds,
-/// for a hyperslab that is one contiguous run of a row-major image.
+/// for a hyperslab inside `dims` ([`view`] checked it) that is one contiguous
+/// run of a row-major image.
 ///
 /// A selection is one run exactly when a trailing group of dimensions is
 /// taken whole, the dimension just before it is taken as one span, and every
 /// dimension before *that* selects a single index — anything else steps over
 /// elements the run would have to include.
-fn slab_run(dims: &[u64], starts: &[usize], counts: &[usize]) -> Result<(u64, u64), ViewRefusal> {
-    if starts.len() != dims.len() || counts.len() != dims.len() {
-        return Err(ViewRefusal::Range(format!(
-            "the dataset has {} dimension(s) but the range names {} start(s) and {} count(s)",
-            dims.len(),
-            starts.len(),
-            counts.len()
-        )));
-    }
-    for (d, dim) in dims.iter().enumerate() {
-        let end = (starts[d] as u64).checked_add(counts[d] as u64);
-        if end.is_none_or(|e| e > *dim) {
-            return Err(ViewRefusal::Range(format!(
-                "dimension {d} holds {dim} element(s) but the range asks for {} from {}",
-                counts[d], starts[d]
-            )));
-        }
-    }
-
+fn slab_run(dims: &[u64], starts: &[u64], counts: &[u64]) -> Result<(u64, u64), ViewRefusal> {
     let mut count = 1u64;
     for &c in counts {
-        count = count.checked_mul(c as u64).ok_or_else(|| {
+        count = count.checked_mul(c).ok_or_else(|| {
             ViewRefusal::Range("the range holds more elements than fit in a count".into())
         })?;
     }
@@ -220,7 +216,7 @@ fn slab_run(dims: &[u64], starts: &[usize], counts: &[usize]) -> Result<(u64, u6
         // whole; `d` lands on the dimension that may be taken as a partial
         // span.
         let mut d = dims.len();
-        while d > 0 && counts[d - 1] as u64 == dims[d - 1] {
+        while d > 0 && counts[d - 1] == dims[d - 1] {
             d -= 1;
         }
         if d > 0 {
@@ -240,7 +236,7 @@ fn slab_run(dims: &[u64], starts: &[usize], counts: &[usize]) -> Result<(u64, u6
     let mut first = 0u64;
     let mut stride = 1u64;
     for d in (0..dims.len()).rev() {
-        first = first.saturating_add((starts[d] as u64).saturating_mul(stride));
+        first = first.saturating_add(starts[d].saturating_mul(stride));
         stride = stride.saturating_mul(dims[d]);
     }
     Ok((first, count))
@@ -412,25 +408,25 @@ mod tests {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<f64>()
-                .shape([24usize])
+                .shape([24u64])
                 .create("flat")
                 .unwrap()
                 .write_raw(&f64s)
                 .unwrap();
             file.new_dataset::<i32>()
-                .shape([3usize, 4])
+                .shape([3u64, 4])
                 .create("grid")
                 .unwrap()
                 .write_raw(&i32s)
                 .unwrap();
             file.new_dataset::<u8>()
-                .shape([2usize, 3, 4])
+                .shape([2u64, 3, 4])
                 .create("cube")
                 .unwrap()
                 .write_raw(&u8s)
                 .unwrap();
             file.new_dataset::<u16>()
-                .shape([1usize, 6])
+                .shape([1u64, 6])
                 .create("row")
                 .unwrap()
                 .write_raw(&u16s)
@@ -477,7 +473,7 @@ mod tests {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<i32>()
-                .shape([4usize, 5])
+                .shape([4u64, 5])
                 .create("grid")
                 .unwrap()
                 .write_raw(&vals)
@@ -490,7 +486,7 @@ mod tests {
         // Whole rows, a partial span of one row, one element, and nothing:
         // each is a single run of the row-major image.
         for (starts, counts) in [
-            (vec![0usize, 0], vec![4usize, 5]),
+            (vec![0u64, 0], vec![4u64, 5]),
             (vec![1, 0], vec![2, 5]),
             (vec![2, 1], vec![1, 3]),
             (vec![3, 4], vec![1, 1]),
@@ -511,14 +507,15 @@ mod tests {
             "unexpected refusal: {reason}"
         );
 
-        // A range that is not a range of this dataset at all.
+        // A range that is not a range of this dataset at all is a bad
+        // request, as it is for a copying read.
         assert!(matches!(
             ds.read_mapped_slice::<i32>(&[0], &[4]),
-            Err(Hdf5Error::NotViewable(ViewRefusal::Range(_)))
+            Err(Hdf5Error::InvalidState(_))
         ));
         assert!(matches!(
             ds.read_mapped_slice::<i32>(&[0, 0], &[5, 5]),
-            Err(Hdf5Error::NotViewable(ViewRefusal::Range(_)))
+            Err(Hdf5Error::InvalidState(_))
         ));
 
         drop(file);
@@ -534,14 +531,14 @@ mod tests {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<f64>()
-                .shape([64usize])
+                .shape([64u64])
                 .chunk(&[16])
                 .create("chunked")
                 .unwrap()
                 .write_raw(&vals)
                 .unwrap();
             file.new_dataset::<f64>()
-                .shape([8usize])
+                .shape([8u64])
                 .compact()
                 .create("compact")
                 .unwrap()
@@ -595,7 +592,7 @@ mod tests {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<f64>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("doubles")
                 .unwrap()
                 .write_raw(&[1.0f64; 8])
@@ -625,7 +622,7 @@ mod tests {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<f64>()
-                .shape([8usize])
+                .shape([8u64])
                 .datatype(be)
                 .create("big")
                 .unwrap()
@@ -680,13 +677,13 @@ mod tests {
                 .create(&path)
                 .unwrap();
             file.new_dataset::<u8>()
-                .shape([7usize])
+                .shape([7u64])
                 .create("shim")
                 .unwrap()
                 .write_raw(&[1u8; 7])
                 .unwrap();
             file.new_dataset::<f64>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("doubles")
                 .unwrap()
                 .write_raw(&[2.0f64; 8])
@@ -700,16 +697,16 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// A file truncated below what its datasets claim maps short, and a view
-    /// of an image running off the end is refused rather than built.
+    /// A dataset whose image runs past the superblock's end of allocation is
+    /// refused as it opens, as `H5D__contig_check` refuses it, so neither a
+    /// view nor a read of it is handed out.
     ///
     /// Paged again, for the layout rather than the alignment: the raw-data
-    /// page is the last thing in the file, so cutting the tail takes data
-    /// bytes and leaves the metadata that names them intact — which is the
-    /// state a corrupt or half-copied file arrives in.
+    /// page is the last thing in the file, so lowering the stored end takes
+    /// data bytes out of the allocation and leaves the metadata inside it.
     #[test]
-    fn an_image_past_the_end_of_the_map_is_refused() {
-        let path = temp_path("truncated");
+    fn a_dataset_past_the_end_of_allocation_is_refused_before_a_view() {
+        let path = temp_path("past_eoa");
         {
             let file = H5File::options()
                 .file_space(FileSpaceStrategy::Page, true, 1)
@@ -717,31 +714,26 @@ mod tests {
                 .create(&path)
                 .unwrap();
             file.new_dataset::<f64>()
-                .shape([64usize])
+                .shape([64u64])
                 .create("doubles")
                 .unwrap()
                 .write_raw(&[3.0f64; 64])
                 .unwrap();
             file.close().unwrap();
         }
-        // Cut the tail off before anything maps it, so the map is simply
-        // short — no live mapping is truncated under a reader.
-        let full = std::fs::metadata(&path).unwrap().len();
-        std::fs::OpenOptions::new()
-            .write(true)
-            .open(&path)
-            .unwrap()
-            .set_len(full - 64)
-            .unwrap();
+        let mut bytes = std::fs::read(&path).unwrap();
+        assert!(bytes[8] >= 2);
+        let eoa = bytes.len() as u64 - 64;
+        bytes[28..36].copy_from_slice(&eoa.to_le_bytes());
+        let sum = crate::format::checksum::checksum_metadata(&bytes[..44]);
+        bytes[44..48].copy_from_slice(&sum.to_le_bytes());
+        std::fs::write(&path, &bytes).unwrap();
 
         let file = H5File::open(&path).unwrap();
-        let ds = file.dataset("doubles").unwrap();
-        assert_eq!(
-            refusal::<f64>(&ds),
-            ViewRefusal::PastMappedEnd {
-                end: full,
-                mapped: full - 64
-            }
+        let err = file.dataset("doubles").err().unwrap().to_string();
+        assert!(
+            err.contains("invalid dataset size, likely file corruption"),
+            "{err}"
         );
         drop(file);
         let _ = std::fs::remove_file(&path);
@@ -761,10 +753,10 @@ mod tests {
             datatype: DatatypeMessage::f64_type(),
             dims: vec![8],
         };
-        assert_eq!(
-            view::<f64>(&src, ViewRange::Whole).err(),
-            Some(ViewRefusal::NotMapped)
-        );
+        assert!(matches!(
+            view::<f64>(&src, ViewRange::Whole),
+            Err(Hdf5Error::NotViewable(ViewRefusal::NotMapped))
+        ));
     }
 
     /// A view keeps the shared lock its map was taken under, so a writer
@@ -778,7 +770,7 @@ mod tests {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<f64>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("d")
                 .unwrap()
                 .write_raw(&data)
@@ -825,7 +817,7 @@ mod tests {
         {
             let file = H5File::create(&path).unwrap();
             file.new_dataset::<f64>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("first")
                 .unwrap()
                 .write_raw(&first)
@@ -843,7 +835,7 @@ mod tests {
         {
             let w = H5File::options().no_locking().open_rw(&path).unwrap();
             w.new_dataset::<f64>()
-                .shape([8usize])
+                .shape([8u64])
                 .create("second")
                 .unwrap()
                 .write_raw(&second)
@@ -858,11 +850,14 @@ mod tests {
 
         // Retake the map, which drops the handle's share of the old one.
         {
-            let mut inner = borrow_inner_mut(&file.inner);
-            let H5FileInner::Reader(reader) = &mut *inner else {
+            let mut inner = borrow_inner_mut(&file.inner).unwrap();
+            let H5FileInner::Reader(reader) = std::mem::replace(&mut *inner, H5FileInner::Closed)
+            else {
                 panic!("not a reader");
             };
+            let mut reader = std::sync::Arc::try_unwrap(reader).ok().unwrap();
             reader.refresh().unwrap();
+            *inner = H5FileInner::Reader(reader.into_shared());
         }
 
         // The view still reads its own map...

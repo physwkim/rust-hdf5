@@ -89,9 +89,9 @@ fn reopen_and_add(work: &std::path::Path) {
     file.close().expect("close");
 }
 
-/// Four objects this writer models as nothing: a dataset in VAX byte order
-/// (the datatype message decodes to an order this crate does not store), a
-/// dataset with an opaque datatype, a dataset built on a committed type (its
+/// Four objects this writer models as nothing: a dataset of a time type (a
+/// datatype class this crate does not model), a dataset with an opaque
+/// datatype, a dataset built on a committed type (its
 /// datatype message is a *reference*, and decoding those bytes as a type
 /// answers something else), and the committed type itself. All were rewritten
 /// as empty groups, which orphaned their data and destroyed the type.
@@ -109,13 +109,13 @@ fn an_object_the_writer_cannot_model_keeps_its_bytes_through_a_reopen() {
          with h5py.File(ORIG, 'w', libver='latest') as f:\n\
          \x20   f.create_dataset('plain', data=np.arange(4, dtype='<i4'))\n\
          \x20   f.create_dataset('opaque', data=np.arange(4, dtype='u1').view('V4'))\n\
-         \x20   f.create_dataset('vax', data=np.arange(4, dtype='<f4'))\n\
+         \x20   f.create_dataset('time', data=np.arange(4, dtype='<f4'))\n\
          \x20   f['t'] = np.dtype('<i4')\n\
          \x20   sid = h5s.create_simple((4,))\n\
          \x20   dsid = h5d.create(f.id, b'shared', f['t'].id, sid)\n\
          \x20   dsid.write(h5s.ALL, h5s.ALL, np.arange(4, dtype='<i4'))\n",
     );
-    retype_floats_as_vax(&orig, 1);
+    retype_floats_as_time(&orig, 1);
     std::fs::copy(&orig, &work).unwrap();
     reopen_and_add(&work);
 
@@ -127,7 +127,7 @@ fn an_object_the_writer_cannot_model_keeps_its_bytes_through_a_reopen() {
             "{HEADER_IDENTITY}\
              with h5py.File(WORK, 'r') as f:\n\
              \x20   assert sorted(f.keys()) == \
-             ['added', 'opaque', 'plain', 'shared', 't', 'vax'], sorted(f.keys())\n\
+             ['added', 'opaque', 'plain', 'shared', 't', 'time'], sorted(f.keys())\n\
              \x20   assert isinstance(f['opaque'], h5py.Dataset), type(f['opaque'])\n\
              \x20   assert f['opaque'].dtype == np.dtype('V4'), f['opaque'].dtype\n\
              \x20   assert isinstance(f['t'], h5py.Datatype), type(f['t'])\n\
@@ -136,7 +136,7 @@ fn an_object_the_writer_cannot_model_keeps_its_bytes_through_a_reopen() {
              \x20   assert list(f['shared'][...]) == [0, 1, 2, 3], list(f['shared'][...])\n\
              \x20   assert list(f['plain'][...]) == [0, 1, 2, 3]\n\
              \x20   assert list(f['added'][...]) == [7, 8]\n\
-             for name in ('opaque', 't', 'shared', 'vax'):\n\
+             for name in ('opaque', 't', 'shared', 'time'):\n\
              \x20   assert_untouched(name)\n"
         ),
     );
@@ -266,17 +266,17 @@ fn tracked_creation_order_is_not_dense_storage() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// The root group is the one object with no alternative: every append
-/// rewrites its header, so an unreadable part of it cannot ride along. Any
-/// other object would be kept by its bytes; the root cannot be, so the open
-/// says so and leaves the file alone, rather than rewriting the root from the
-/// part it could read and dropping the rest.
+/// A root group whose attribute set does not read is modelled like any
+/// other object: its links take an append while the set is carried as
+/// stored, and a new attribute on it is refused, as libhdf5 1.14.6 and 2.0
+/// open, append to and refuse it (H5Aint.c:302 at eeba6ab8). A session that
+/// changes nothing leaves the file as it was.
 ///
-/// Dense root attributes on their own no longer force this — the reopen reads
-/// the heap back. What forces it is a heap that will not read, made here by
-/// breaking the name index the attribute info message points at.
+/// What makes the set unreadable is a dense heap whose name index will not
+/// read, made here by breaking the name index the attribute info message
+/// points at.
 #[test]
-fn a_root_group_this_writer_cannot_rewrite_in_full_is_refused_untouched() {
+fn a_root_group_whose_attributes_do_not_read_takes_an_append() {
     let Some(py) = python() else { return };
     let dir = tmp_dir("dense_root_attrs");
     let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
@@ -306,19 +306,40 @@ fn a_root_group_this_writer_cannot_rewrite_in_full_is_refused_untouched() {
     std::fs::write(&orig, &raw).unwrap();
     std::fs::copy(&orig, &work).unwrap();
 
-    let err = rust_hdf5::H5File::open_rw(&work)
-        .err()
-        .expect("must refuse");
-    let msg = err.to_string();
-    assert!(
-        msg.contains("dense attribute storage") && msg.contains("root group"),
-        "the refusal must name what it could not read and why the root forces it: {msg}"
-    );
-
+    rust_hdf5::H5File::open_rw(&work).unwrap().close().unwrap();
     assert_eq!(
         std::fs::read(&orig).unwrap(),
         std::fs::read(&work).unwrap(),
-        "a refused open must not have written anything"
+        "a session that changes nothing must not have written anything"
+    );
+
+    let file = rust_hdf5::H5File::open_rw(&work).unwrap();
+    let err = file
+        .root_group()
+        .set_attr_numeric("new", &1i32)
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("dense attribute storage"), "{err}");
+    file.new_dataset::<i32>()
+        .shape([2u64])
+        .create("added")
+        .unwrap()
+        .write_raw(&[7i32, 8])
+        .unwrap();
+    file.close().unwrap();
+
+    py_run(
+        py,
+        &orig,
+        &work,
+        "with h5py.File(WORK, 'r') as f:\n\
+         \x20   assert sorted(f.keys()) == ['added', 'plain'], sorted(f.keys())\n\
+         \x20   assert list(f['added'][...]) == [7, 8]\n\
+         \x20   try:\n\
+         \x20       list(f.attrs)\n\
+         \x20       raise SystemExit('root attributes must still not read')\n\
+         \x20   except Exception:\n\
+         \x20       pass\n",
     );
 
     std::fs::remove_dir_all(&dir).ok();
@@ -444,13 +465,78 @@ fn a_chunk_index_that_does_not_read_back_keeps_its_chunks_through_a_reopen() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Rewrite every 4-byte float datatype message in `path` as a version-3
-/// `H5T_ORDER_VAX` float — a real libhdf5 byte order this crate names rather
-/// than decodes, and the only way to get an unmodelled object into a fixture,
-/// since h5py cannot write one and every type it *can* write now decodes. The
-/// edit is two bytes wide and changes no length, so each version-2 object
+/// A virtual dataset whose mapping list does not decode is kept by its bytes:
+/// rewritten from what did decode, it would name no sources at all.
+#[test]
+fn a_mapping_list_that_does_not_read_back_keeps_its_virtual_dataset_through_a_reopen() {
+    let Some(py) = python() else { return };
+    let dir = tmp_dir("bad_mapping_list");
+    let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
+
+    py_run(
+        py,
+        &orig,
+        &work,
+        "with h5py.File(ORIG, 'w', libver='latest') as f:\n\
+         \x20   f['plain'] = np.arange(4, dtype='<i4')\n\
+         \x20   lay = h5py.VirtualLayout(shape=(4,), dtype='<i4')\n\
+         \x20   lay[:] = h5py.VirtualSource('.', 'plain', shape=(4,))\n\
+         \x20   f.create_virtual_dataset('v', lay, fillvalue=-1)\n",
+    );
+    // The collection header and the object's own take 32 bytes; this is the
+    // top byte of the list's entry count.
+    corrupt_block(&orig, b"GCOL", 40);
+    std::fs::copy(&orig, &work).unwrap();
+
+    let file = rust_hdf5::H5File::open_rw(&work).expect("the rest of the file still opens");
+    let why = match file.dataset_writer("v") {
+        Err(e) => e.to_string(),
+        Ok(_) => panic!("the writer must not hand out a dataset whose mappings it could not read"),
+    };
+    assert!(
+        why.contains("'v'") && why.contains("mapping list"),
+        "the writer must say which object it kept and why: {why}"
+    );
+    file.new_dataset::<i32>()
+        .shape([2])
+        .create("added")
+        .expect("create")
+        .write_raw(&[7i32, 8])
+        .expect("write");
+    file.close().expect("close");
+
+    py_run(
+        py,
+        &orig,
+        &work,
+        // Opening `v` loads its mapping list, so libhdf5 cannot open it
+        // either: its header is found through the link instead.
+        "def header(path):\n\
+         \x20   with h5py.File(path, 'r') as f:\n\
+         \x20       addr = f.id.links.get_info(b'v').u\n\
+         \x20   data = open(path, 'rb').read()\n\
+         \x20   flags = data[addr + 5]\n\
+         \x20   p = addr + 6 + (16 if flags & 0x20 else 0) + (4 if flags & 0x10 else 0)\n\
+         \x20   n = 1 << (flags & 3)\n\
+         \x20   return addr, data[addr:p + n + int.from_bytes(data[p:p + n], 'little') + 4]\n\
+         with h5py.File(WORK, 'r') as f:\n\
+         \x20   assert sorted(f.keys()) == ['added', 'plain', 'v'], sorted(f.keys())\n\
+         \x20   assert list(f['plain'][...]) == [0, 1, 2, 3]\n\
+         \x20   assert list(f['added'][...]) == [7, 8]\n\
+         assert header(ORIG) == header(WORK), 'v moved or rewritten'\n",
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Rewrite every 4-byte float datatype message in `path` as a 32-bit
+/// `H5T_TIME` type — a real libhdf5 class (H5Odtype.c:280-282 at eeba6ab8)
+/// this crate names rather than models, and the only way to get an unmodelled
+/// object into a fixture, since h5py cannot write one and every type it *can*
+/// write decodes. The edit changes no length, the float's other property
+/// bytes staying behind the time type's unread, so each version-2 object
 /// header it lands in keeps its layout and needs only its checksum recomputed.
-fn retype_floats_as_vax(path: &std::path::Path, expected: usize) {
+fn retype_floats_as_time(path: &std::path::Path, expected: usize) {
     let mut raw = std::fs::read(path).unwrap();
     // Version 1, class 1 (float), 4 bytes wide.
     let hits: Vec<usize> = (0..raw.len() - 8)
@@ -464,12 +550,16 @@ fn retype_floats_as_vax(path: &std::path::Path, expected: usize) {
         "fixture must hold exactly {expected} f32 datatype message(s)"
     );
     for at in &hits {
-        // Only a version-3-or-later float gives flag bit 6 the VAX meaning
-        // (`H5T__decode_helper`), so the version moves with it.
-        raw[*at] = 0x31;
-        raw[*at + 1] |= 0x41;
+        raw[*at..*at + 4].copy_from_slice(&[0x12, 0, 0, 0]);
+        raw[*at + 8..*at + 10].copy_from_slice(&[32, 0]);
     }
-    // Every version-2 object header chunk holding an edited byte, re-checksummed.
+    rechecksum_headers(&mut raw, &hits);
+    std::fs::write(path, &raw).unwrap();
+}
+
+/// Every version-2 object header chunk holding a byte at `edited`, given its
+/// checksum again.
+fn rechecksum_headers(raw: &mut [u8], edited: &[usize]) {
     let headers: Vec<usize> = (0..raw.len() - 4)
         .filter(|&i| &raw[i..i + 4] == b"OHDR")
         .collect();
@@ -492,12 +582,24 @@ fn retype_floats_as_vax(path: &std::path::Path, expected: usize) {
         }
         pos += size_len;
         let end = pos + chunk0 as usize;
-        if !hits.iter().any(|&at| (pos..end).contains(&at)) {
+        if !edited.iter().any(|&at| (pos..end).contains(&at)) {
             continue;
         }
         let cksum = rust_hdf5::format::checksum::checksum_metadata(&raw[start..end]);
         raw[end..end + 4].copy_from_slice(&cksum.to_le_bytes());
     }
+}
+
+/// Give the attribute message named `name` a version libhdf5 never wrote, so
+/// it does not decode and the object it hangs on is kept by its bytes.
+fn break_attribute(path: &std::path::Path, name: &[u8]) {
+    let mut raw = std::fs::read(path).unwrap();
+    let pos = raw.windows(name.len()).position(|w| w == name).unwrap();
+    // The name follows 8 bytes of a version-1 message, 9 of a version-3 one.
+    let at = if raw[pos - 8] == 1 { pos - 8 } else { pos - 9 };
+    assert!(matches!(raw[at], 1 | 3), "attribute version {}", raw[at]);
+    raw[at] = 9;
+    rechecksum_headers(&mut raw, &[at]);
     std::fs::write(path, &raw).unwrap();
 }
 
@@ -602,7 +704,7 @@ fn dense_attribute_creation_order_values_survive_a_reopen() {
 /// file, and the preserved one is written back on every rewrite.
 ///
 /// The unmodelled object was opaque, then virtual, until each became
-/// readable; it is now a VAX-order float, which this crate rejects by design.
+/// readable; it is now a time type, a class this crate does not model.
 #[test]
 fn a_preserved_object_is_named_by_the_writer_rather_than_reported_absent() {
     let Some(py) = python() else { return };
@@ -616,7 +718,7 @@ fn a_preserved_object_is_named_by_the_writer_rather_than_reported_absent() {
         "with h5py.File(ORIG, 'w', libver='latest') as f:\n\
          \x20   f.create_dataset('opaque', data=np.arange(4, dtype='<f4'))\n",
     );
-    retype_floats_as_vax(&orig, 1);
+    retype_floats_as_time(&orig, 1);
     std::fs::copy(&orig, &work).unwrap();
 
     let file = rust_hdf5::H5File::open_rw(&work).unwrap();
@@ -711,7 +813,9 @@ fn a_version_3_chunked_dataset_rebuilds_and_keeps_its_data_through_a_reopen() {
 fn reopen_touch_and_add(work: &std::path::Path) {
     let file = rust_hdf5::H5File::open_rw(work).expect("open_rw");
     assert!(
-        file.dataset_names().contains(&"chunky".to_string()),
+        file.dataset_names()
+            .unwrap()
+            .contains(&"chunky".to_string()),
         "a rebuilt dataset is in the registry, so it is listed: {:?}",
         file.dataset_names()
     );
@@ -734,13 +838,9 @@ fn reopen_touch_and_add(work: &std::path::Path) {
     file.close().expect("close");
 }
 
-/// A committed datatype the file already held is kept by its bytes, so it was
-/// in no registry — and `named_datatype_names` reads the registry. A writer
-/// that had just reopened a file full of named types therefore answered `[]`,
-/// while a reader of the same file named them all. The walk knows what the
-/// object is (`header_is_committed_datatype`, the same rule the reader
-/// classifies by); it simply threw the answer away, keeping only the prose
-/// reason it could not model it.
+/// A writer that has just reopened a file names the committed datatypes it
+/// already held, as a reader of the same file does, and a header whose count
+/// did not change keeps its bytes.
 #[test]
 fn a_reopened_committed_datatype_is_named_in_write_mode() {
     let Some(py) = python() else { return };
@@ -762,7 +862,8 @@ fn a_reopened_committed_datatype_is_named_in_write_mode() {
     // What a reader of the same file answers, first: the two lists must agree.
     let mut read_names = rust_hdf5::H5File::open(&orig)
         .unwrap()
-        .named_datatype_names();
+        .named_datatype_names()
+        .unwrap();
     read_names.sort();
     assert_eq!(
         read_names,
@@ -770,7 +871,7 @@ fn a_reopened_committed_datatype_is_named_in_write_mode() {
     );
 
     let file = rust_hdf5::H5File::open_rw(&work).unwrap();
-    let mut names = file.named_datatype_names();
+    let mut names = file.named_datatype_names().unwrap();
     names.sort();
     assert_eq!(
         names,
@@ -796,7 +897,7 @@ fn a_reopened_committed_datatype_is_named_in_write_mode() {
     // One committed in this session joins them, in one list.
     file.commit_datatype("fresh", rust_hdf5::DatatypeMessage::u8_type())
         .unwrap();
-    let mut both = file.named_datatype_names();
+    let mut both = file.named_datatype_names().unwrap();
     both.sort();
     assert_eq!(
         both,
@@ -826,6 +927,306 @@ fn a_reopened_committed_datatype_is_named_in_write_mode() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A dataset sharing a committed type counts in the type's reference count
+/// (`H5O__shared_link_adj`), so a reopen that adds or drops a sharer, or a
+/// group holding a link to the type, moves the count its header holds — in
+/// either header version, for an unnamed type as for a named one.
+#[test]
+fn a_reopened_committed_datatype_counts_its_sharers() {
+    let Some(py) = python() else { return };
+    for libver in ["earliest", "latest"] {
+        let dir = tmp_dir(&format!("type_count_{libver}"));
+        let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
+        py_run(
+            py,
+            &orig,
+            &work,
+            &format!(
+                "with h5py.File(ORIG, 'w', libver=('{libver}', 'latest')) as f:\n\
+                 \x20   f['t'] = np.dtype('<i4')\n\
+                 \x20   f.create_dataset('d', data=np.arange(3, dtype='<i4'), dtype=f['t'])\n\
+                 \x20   f.create_group('g')['u'] = np.dtype('<f8')\n\
+                 \x20   f['g/t2'] = f['t']\n\
+                 \x20   f.create_dataset('v', data=np.ones(2), dtype=f['g/u'])\n\
+                 \x20   f['anon'] = np.dtype('<i2')\n\
+                 \x20   f.create_dataset('a', data=np.arange(2, dtype='<i2'), dtype=f['anon'])\n\
+                 \x20   del f['anon']\n"
+            ),
+        );
+        std::fs::copy(&orig, &work).unwrap();
+
+        let file = rust_hdf5::H5File::open_rw(&work).unwrap();
+        file.new_dataset::<i32>()
+            .committed_type("t")
+            .shape([2])
+            .create("e")
+            .unwrap()
+            .write_raw(&[7i32, 8])
+            .unwrap();
+        file.delete_group("g").unwrap();
+        file.close().unwrap();
+
+        py_run(
+            py,
+            &orig,
+            &work,
+            "def type_info(path, name):\n\
+             \x20   with h5py.File(path, 'r') as f:\n\
+             \x20       tid = f[name].id.get_type()\n\
+             \x20       assert tid.committed(), name\n\
+             \x20       i = h5py.h5o.get_info(tid)\n\
+             \x20       return i.addr, i.rc\n\
+             with h5py.File(WORK, 'r') as f:\n\
+             \x20   assert 'g' not in f\n\
+             \x20   assert f['d'][()].tolist() == [0, 1, 2]\n\
+             \x20   assert f['e'][()].tolist() == [7, 8]\n\
+             \x20   assert f['v'][()].tolist() == [1.0, 1.0]\n\
+             \x20   assert f['a'][()].tolist() == [0, 1]\n\
+             \x20   t = h5py.h5o.get_info(f['t'].id)\n\
+             for name, rc in (('d', 3), ('e', 3), ('v', 1), ('a', 1)):\n\
+             \x20   addr, got = type_info(WORK, name)\n\
+             \x20   assert got == rc, (name, got, rc)\n\
+             for name in ('d', 'v', 'a'):\n\
+             \x20   assert type_info(WORK, name)[0] == type_info(ORIG, name)[0], name\n\
+             assert type_info(WORK, 'e')[0] == t.addr\n",
+        );
+
+        let file = rust_hdf5::H5File::open_rw(&work).unwrap();
+        for name in ["d", "e", "a"] {
+            file.delete_dataset(name).unwrap();
+        }
+        file.close().unwrap();
+
+        py_run(
+            py,
+            &orig,
+            &work,
+            "with h5py.File(WORK, 'r') as f:\n\
+             \x20   assert sorted(f) == ['t', 'v'], sorted(f)\n\
+             \x20   assert h5py.h5o.get_info(f['t'].id).rc == 1\n\
+             \x20   assert h5py.h5o.get_info(f['v'].id.get_type()).rc == 1\n\
+             \x20   assert f['v'][()].tolist() == [1.0, 1.0]\n",
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// An attribute built on a committed type stores a pointer to it and counts in
+/// its reference count (`H5O__attr_link`), compact or dense, on the root, a
+/// group or a dataset, and for a type no link names. A reopen rewrites every
+/// such attribute still pointing at its type, and dropping the objects that
+/// hold some drops their share of the count.
+#[test]
+fn a_reopened_committed_datatype_counts_the_attributes_built_on_it() {
+    let Some(py) = python() else { return };
+    for libver in ["earliest", "latest"] {
+        let dir = tmp_dir(&format!("type_attr_count_{libver}"));
+        let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
+        py_run(
+            py,
+            &orig,
+            &work,
+            &format!(
+                "with h5py.File(ORIG, 'w', libver=('{libver}', 'latest')) as f:\n\
+                 \x20   f['t'] = np.dtype('<i4')\n\
+                 \x20   t = f['t']\n\
+                 \x20   f.create_dataset('d', data=np.arange(4)).attrs.create('a', [1, 2, 3], dtype=t)\n\
+                 \x20   e = f.create_dataset('e', data=np.arange(4))\n\
+                 \x20   for i in range(10):\n\
+                 \x20       e.attrs.create(f'p{{i}}', i, dtype=t)\n\
+                 \x20   f.create_group('g').attrs.create('ga', 7, dtype=t)\n\
+                 \x20   f.attrs.create('ra', 9, dtype=t)\n\
+                 \x20   f['anon'] = np.dtype('<i2')\n\
+                 \x20   f.attrs.create('an', 5, dtype=f['anon'])\n\
+                 \x20   del f['anon']\n"
+            ),
+        );
+        std::fs::copy(&orig, &work).unwrap();
+
+        let file = rust_hdf5::H5File::open_rw(&work).unwrap();
+        file.dataset("d")
+            .unwrap()
+            .new_attr::<i32>()
+            .shape(())
+            .create("extra")
+            .unwrap()
+            .write_numeric(&1i32)
+            .unwrap();
+        file.close().unwrap();
+
+        py_run(
+            py,
+            &orig,
+            &work,
+            "def attr_types(path):\n\
+             \x20   with h5py.File(path, 'r') as f:\n\
+             \x20       out = {}\n\
+             \x20       for obj, name in [(f['d'], 'a'), (f['e'], 'p3'), (f['g'], 'ga'), (f, 'ra'), (f, 'an')]:\n\
+             \x20           tid = obj.attrs.get_id(name).get_type()\n\
+             \x20           assert tid.committed(), (obj.name, name)\n\
+             \x20           i = h5py.h5o.get_info(tid)\n\
+             \x20           out[name] = (i.addr, i.rc)\n\
+             \x20       return out\n\
+             got, want = attr_types(WORK), attr_types(ORIG)\n\
+             assert got == want, (got, want)\n\
+             assert got['a'][1] == 14 and got['an'][1] == 1, got\n\
+             with h5py.File(WORK, 'r') as f:\n\
+             \x20   assert f['d'].attrs['a'].tolist() == [1, 2, 3]\n\
+             \x20   assert [int(f['e'].attrs[f'p{i}']) for i in range(10)] == list(range(10))\n\
+             \x20   assert int(f['g'].attrs['ga']) == 7 and int(f.attrs['ra']) == 9\n\
+             \x20   assert int(f.attrs['an']) == 5 and int(f['d'].attrs['extra']) == 1\n",
+        );
+
+        let file = rust_hdf5::H5File::open_rw(&work).unwrap();
+        file.delete_dataset("e").unwrap();
+        file.delete_group("g").unwrap();
+        file.close().unwrap();
+
+        py_run(
+            py,
+            &orig,
+            &work,
+            "with h5py.File(WORK, 'r') as f:\n\
+             \x20   assert sorted(f) == ['d', 't'], sorted(f)\n\
+             \x20   assert h5py.h5o.get_info(f['t'].id).rc == 3\n\
+             \x20   assert f['d'].attrs.get_id('a').get_type().committed()\n\
+             \x20   assert h5py.h5o.get_info(f.attrs.get_id('an').get_type()).rc == 1\n",
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// libhdf5 writes a UTF-8 attribute name at message version 3 even in an
+/// earliest-format file, since only version 3 has the character set byte, and
+/// every attribute it creates by default as ASCII.
+#[test]
+fn an_attribute_keeps_its_name_character_set_through_a_reopen() {
+    let Some(py) = python() else { return };
+    for libver in ["earliest", "latest"] {
+        let dir = tmp_dir(&format!("attr_cset_{libver}"));
+        let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
+        py_run(
+            py,
+            &orig,
+            &work,
+            &format!(
+                "import ctypes\n\
+                 lib = next(l.split()[-1] for l in open('/proc/self/maps')\n\
+                 \x20          if '/libhdf5' in l and 'libhdf5_' not in l.split('/')[-1])\n\
+                 h5 = ctypes.CDLL(lib)\n\
+                 i64 = ctypes.c_int64\n\
+                 h5.H5Pcreate.restype = h5.H5Acreate2.restype = i64\n\
+                 h5.H5Pcreate.argtypes = [i64]\n\
+                 h5.H5Pset_char_encoding.argtypes = [i64, ctypes.c_int]\n\
+                 h5.H5Acreate2.argtypes = [i64, ctypes.c_char_p, i64, i64, i64, i64]\n\
+                 h5.H5Awrite.argtypes = [i64, i64, ctypes.c_void_p]\n\
+                 h5.H5Aclose.argtypes = h5.H5Pclose.argtypes = [i64]\n\
+                 with h5py.File(ORIG, 'w', libver=('{libver}', 'latest')) as f:\n\
+                 \x20   d = f.create_dataset('d', data=np.arange(4))\n\
+                 \x20   acpl = h5.H5Pcreate(i64.in_dll(h5, 'H5P_CLS_ATTRIBUTE_CREATE_ID_g').value)\n\
+                 \x20   assert h5.H5Pset_char_encoding(acpl, 1) >= 0\n\
+                 \x20   t = h5py.h5t.NATIVE_INT32\n\
+                 \x20   space = h5py.h5s.create(h5py.h5s.SCALAR)\n\
+                 \x20   aid = h5.H5Acreate2(d.id.id, b'u', t.id, space.id, acpl, 0)\n\
+                 \x20   assert aid >= 0\n\
+                 \x20   assert h5.H5Awrite(aid, t.id, ctypes.byref(ctypes.c_int32(7))) >= 0\n\
+                 \x20   h5.H5Aclose(aid)\n\
+                 \x20   h5.H5Pclose(acpl)\n\
+                 \x20   d.attrs['plain'] = np.int32(3)\n"
+            ),
+        );
+        std::fs::copy(&orig, &work).unwrap();
+
+        let file = rust_hdf5::H5File::open_rw(&work).unwrap();
+        file.dataset("d")
+            .unwrap()
+            .new_attr::<i32>()
+            .shape(())
+            .create("extra")
+            .unwrap()
+            .write_numeric(&1i32)
+            .unwrap();
+        file.close().unwrap();
+
+        py_run(
+            py,
+            &orig,
+            &work,
+            "with h5py.File(WORK, 'r') as f:\n\
+             \x20   d = f['d']\n\
+             \x20   got = {k: (h5py.h5a.get_info(d.id, k.encode()).cset, int(d.attrs[k])) for k in d.attrs}\n\
+             assert got == {'u': (1, 7), 'plain': (0, 3), 'extra': (0, 1)}, got\n",
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// The reference count a first sharer adds does not fit the version-2 header
+/// this writer gave one datatype message, so the header spills into a
+/// continuation chunk. Chunk 0 is never smaller than `H5O_MIN_SIZE`, which
+/// leaves room for the message naming the continuation, so the header keeps
+/// its address as libhdf5 keeps it, and references to it stay good.
+#[test]
+fn a_committed_datatype_its_first_sharer_outgrows_keeps_its_address() {
+    let dir = tmp_dir("type_outgrows_header");
+    let path = dir.join("f.h5");
+    let file = rust_hdf5::H5File::options()
+        .libver(rust_hdf5::LibverBound::V18)
+        .create(&path)
+        .unwrap();
+    file.commit_datatype("t", rust_hdf5::DatatypeMessage::i32_type())
+        .unwrap();
+    file.close().unwrap();
+    let addr = python().map(|py| {
+        let out = std::process::Command::new(py)
+            .arg("-c")
+            .arg(format!(
+                "import h5py\nwith h5py.File(r'{}', 'r') as f:\n    \
+                 print(h5py.h5o.get_info(f['t'].id).addr)",
+                path.display()
+            ))
+            .output()
+            .expect("failed to spawn python");
+        assert!(out.status.success(), "python step failed");
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    });
+
+    let file = rust_hdf5::H5File::open_rw(&path).unwrap();
+    file.new_dataset::<i32>()
+        .committed_type("t")
+        .shape([2])
+        .create("e")
+        .unwrap()
+        .write_raw(&[7i32, 8])
+        .unwrap();
+    file.close().unwrap();
+
+    let file = rust_hdf5::H5File::open(&path).unwrap();
+    assert_eq!(
+        file.dataset("e").unwrap().read_raw::<i32>().unwrap(),
+        [7, 8]
+    );
+    drop(file);
+    if let (Some(py), Some(addr)) = (python(), addr) {
+        py_run(
+            py,
+            &path,
+            &path,
+            &format!(
+                "with h5py.File(WORK, 'r') as f:\n\
+                 \x20   t = h5py.h5o.get_info(f['t'].id)\n\
+                 \x20   assert t.addr == {addr}, t.addr\n\
+                 \x20   tid = f['e'].id.get_type()\n\
+                 \x20   assert tid.committed()\n\
+                 \x20   assert h5py.h5o.get_info(tid).addr == t.addr\n\
+                 \x20   assert t.rc == 2, t.rc\n\
+                 \x20   assert f['e'][()].tolist() == [7, 8]\n"
+            ),
+        );
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// A link a reopen kept by its bytes lives in its group's header, so deleting
 /// the group takes it out of the file. It must leave every answer the writer
 /// gives by path along with it: the named-type listing, the link listing of a
@@ -845,11 +1246,11 @@ fn a_kept_link_goes_with_its_deleted_group() {
 
     let file = rust_hdf5::H5File::open_rw(&path).unwrap();
     assert_eq!(
-        file.named_datatype_names(),
+        file.named_datatype_names().unwrap(),
         vec!["types/lonely".to_string()]
     );
     file.delete_group("types").unwrap();
-    assert!(file.named_datatype_names().is_empty());
+    assert!(file.named_datatype_names().unwrap().is_empty());
 
     let types = file.root_group().create_group("types").unwrap();
     assert!(types.link_names().unwrap().is_empty());
@@ -869,4 +1270,542 @@ fn a_kept_link_goes_with_its_deleted_group() {
     assert_eq!(links, ["lonely", "s"]);
     drop(file);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The walk never entered the root as a group it had seen, so a link back to
+/// it was registered as a new group holding a copy of the root's links. That
+/// copy took the root's header address and the root moved elsewhere, leaving
+/// the link naming a stale root and the classic file unreadable.
+#[test]
+fn a_link_to_the_root_still_names_the_root_after_a_reopen() {
+    let Some(py) = python() else { return };
+    for libver in ["earliest", "latest"] {
+        let dir = tmp_dir("root_link");
+        let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
+        py_run(
+            py,
+            &orig,
+            &work,
+            &format!(
+                "with h5py.File(ORIG, 'w', libver='{libver}') as f:\n\
+                 \x20   f['d'] = np.arange(3, dtype='<i4')\n\
+                 \x20   g = f.create_group('g')\n\
+                 \x20   g['up'] = f['/']\n"
+            ),
+        );
+        std::fs::copy(&orig, &work).unwrap();
+        {
+            let file = rust_hdf5::H5File::open_rw(&work).expect("open_rw");
+            let up = file.root_group().group("g/up").expect("g/up");
+            assert_eq!(up.dataset_names().unwrap(), vec!["d".to_string()]);
+            file.new_dataset::<i32>()
+                .shape([1])
+                .create("added")
+                .unwrap()
+                .write_raw(&[7i32])
+                .unwrap();
+            file.close().unwrap();
+        }
+        py_run(
+            py,
+            &orig,
+            &work,
+            "def addr(path, name):\n\
+             \x20   with h5py.File(path, 'r') as f:\n\
+             \x20       return h5py.h5o.get_info(f[name].id).addr\n\
+             assert addr(WORK, '/') == addr(ORIG, '/')\n\
+             assert addr(WORK, 'g/up') == addr(WORK, '/')\n\
+             with h5py.File(WORK, 'r') as f:\n\
+             \x20   assert h5py.h5o.get_info(f['/'].id).rc == 2\n\
+             \x20   assert sorted(f['g/up']) == ['added', 'd', 'g'], sorted(f['g/up'])\n\
+             with h5py.File(WORK, 'r+') as f:\n\
+             \x20   del f['g/up']\n\
+             with h5py.File(WORK, 'r') as f:\n\
+             \x20   assert h5py.h5o.get_info(f['/'].id).rc == 1\n\
+             \x20   assert list(f['d'][...]) == [0, 1, 2]\n\
+             \x20   assert list(f['added'][...]) == [7]\n",
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// `d` and group `kid`, each also linked from inside `pres`, a group whose
+/// header gets a version this crate does not read, so the reopen keeps it by
+/// its bytes. Nothing reading `d` or `kid` goes through it.
+fn kept_group_fixture(py: &str, dir: &std::path::Path, libver: &str) -> std::path::PathBuf {
+    let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
+    py_run(
+        py,
+        &orig,
+        &work,
+        &format!(
+            "with h5py.File(ORIG, 'w', libver='{libver}') as f:\n\
+             \x20   f['d'] = np.arange(3, dtype='<i4')\n\
+             \x20   f.create_group('kid')\n\
+             \x20   p = f.create_group('pres')\n\
+             \x20   p['alias'] = f['d']\n\
+             \x20   p['kid'] = f['kid']\n\
+             \x20   at = h5py.h5o.get_info(p.id).addr\n\
+             raw = bytearray(open(ORIG, 'rb').read())\n\
+             v = at + (4 if raw[at:at + 4] == b'OHDR' else 0)\n\
+             assert raw[v] in (1, 2), raw[v]\n\
+             raw[v] = 9\n\
+             open(ORIG, 'wb').write(raw)\n"
+        ),
+    );
+    std::fs::copy(&orig, &work).unwrap();
+    work
+}
+
+/// A header's stored count includes links inside groups the reopen keeps by
+/// their bytes. Rewritten from the links it registered, a dataset or group
+/// named from such a group came back counted once, so deleting its other name
+/// would free an object the kept group still names.
+#[test]
+fn links_inside_a_group_kept_by_its_bytes_stay_counted() {
+    let Some(py) = python() else { return };
+    for libver in ["earliest", "latest"] {
+        let dir = tmp_dir("unseen_links");
+        let work = kept_group_fixture(py, &dir, libver);
+        let orig = dir.join("orig.h5");
+        {
+            let file = rust_hdf5::H5File::open_rw(&work).expect("open_rw");
+            file.dataset("d")
+                .unwrap()
+                .new_attr::<i32>()
+                .shape(())
+                .create("touched")
+                .unwrap()
+                .write_numeric(&5i32)
+                .unwrap();
+            file.root_group()
+                .group("kid")
+                .unwrap()
+                .set_attr_string("touched", "y")
+                .unwrap();
+            file.close().unwrap();
+        }
+        py_run(
+            py,
+            &orig,
+            &work,
+            "with h5py.File(WORK, 'r') as f:\n\
+             \x20   assert f['d'].attrs['touched'] == 5\n\
+             \x20   assert f['kid'].attrs['touched'] == b'y' or f['kid'].attrs['touched'] == 'y'\n\
+             \x20   assert h5py.h5o.get_info(f['d'].id).rc == 2, h5py.h5o.get_info(f['d'].id).rc\n\
+             \x20   assert h5py.h5o.get_info(f['kid'].id).rc == 2, h5py.h5o.get_info(f['kid'].id).rc\n\
+             \x20   assert list(f['d'][...]) == [0, 1, 2]\n",
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// The same links hold what they name: once its last name this writer sees
+/// is gone, `d` or `kid` stays where it is, counted once by the kept group's
+/// link, as libhdf5's own delete leaves it (`H5O__link_oh`, H5Oint.c:836-852
+/// at eeba6ab8). A delete another registered link survives is still a rename.
+#[test]
+fn a_delete_keeps_an_object_a_kept_group_links() {
+    let Some(py) = python() else { return };
+    for libver in ["earliest", "latest"] {
+        let dir = tmp_dir("unseen_delete");
+        let work = kept_group_fixture(py, &dir, libver);
+        let orig = dir.join("orig.h5");
+        py_run(
+            py,
+            &orig,
+            &work,
+            "for path in (ORIG, WORK):\n\
+             \x20   with h5py.File(path, 'r+') as f:\n\
+             \x20       refs = [f['d'].ref, f['kid'].ref]\n\
+             \x20       f.attrs.create('refs', refs, dtype=h5py.ref_dtype)\n",
+        );
+        {
+            let file = rust_hdf5::H5File::open_rw(&work).expect("open_rw");
+            file.root_group().link("d2", "d").expect("link d2");
+            file.delete_dataset("d").expect("a rename to d2");
+            file.delete_dataset("d2").expect("delete d2");
+            file.delete_group("kid").expect("delete kid");
+            file.close().unwrap();
+        }
+        py_run(
+            py,
+            &orig,
+            &work,
+            "with h5py.File(ORIG, 'r+') as f:\n\
+             \x20   f['d2'] = f['d']\n\
+             \x20   del f['d']\n\
+             \x20   del f['d2']\n\
+             \x20   del f['kid']\n\
+             def answers(path):\n\
+             \x20   with h5py.File(path, 'r') as f:\n\
+             \x20       d, kid = (f[r] for r in f.attrs['refs'])\n\
+             \x20       infos = [h5py.h5o.get_info(o.id) for o in (d, kid)]\n\
+             \x20       return sorted(f.keys()), d[...].tolist(), [(i.rc, i.addr) for i in infos]\n\
+             got, want = answers(WORK), answers(ORIG)\n\
+             assert got == want, (got, want)\n\
+             assert want[1] == [0, 1, 2] and [rc for rc, _ in want[2]] == [1, 1], want\n",
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// Every call that names the kept group `pres`, or a path inside it, says the
+/// group is kept by its bytes. The group and its links are in the file, so
+/// "not found" would send the caller looking for a mistake in the name.
+#[test]
+fn a_path_into_a_kept_group_is_refused_as_kept_not_reported_absent() {
+    let Some(py) = python() else { return };
+    for libver in ["earliest", "latest"] {
+        let dir = tmp_dir("kept_paths");
+        let work = kept_group_fixture(py, &dir, libver);
+        let orig = dir.join("orig.h5");
+        {
+            let file = rust_hdf5::H5File::open_rw(&work).expect("open_rw");
+            let root = file.root_group();
+            let calls = [
+                ("create_group", file.create_group("pres/new").err()),
+                (
+                    "create_dataset",
+                    file.new_dataset::<i32>()
+                        .shape([1])
+                        .create("pres/new")
+                        .err(),
+                ),
+                ("link", root.link("alias2", "pres/alias").err()),
+                ("delete_dataset", file.delete_dataset("pres/alias").err()),
+                ("delete_group", file.delete_group("pres").err()),
+                ("delete_group inside", file.delete_group("pres/kid").err()),
+                ("delete_link", file.delete_link("pres/alias").err()),
+                (
+                    "object reference",
+                    file.set_attr_object_reference("r", "pres/alias").err(),
+                ),
+            ];
+            for (call, err) in calls {
+                let msg = err
+                    .unwrap_or_else(|| panic!("{libver} {call}: must be refused"))
+                    .to_string();
+                assert!(
+                    msg.contains("kept exactly as it found it"),
+                    "{libver} {call}: {msg}"
+                );
+            }
+            // A read answers as a read-only open does.
+            let ro = rust_hdf5::H5File::open(&orig).unwrap();
+            assert_eq!(
+                root.link_class("pres/alias").map_err(|e| e.to_string()),
+                ro.root_group()
+                    .link_class("pres/alias")
+                    .map_err(|e| e.to_string()),
+                "{libver} link_class"
+            );
+            file.close().unwrap();
+        }
+        py_run(
+            py,
+            &orig,
+            &work,
+            "with h5py.File(WORK, 'r') as f:\n\
+             \x20   assert sorted(f.keys()) == ['d', 'kid', 'pres'], list(f.keys())\n\
+             \x20   assert 'r' not in f.attrs\n",
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// `H5Pset_attr_phase_change` values live in the version-2 header prefix.
+/// A rewrite that dropped them put the object back on 8/6: libhdf5 then reads
+/// different values from `get_attr_phase_change`, and the rewrite spilled or
+/// kept attributes by thresholds the object never had.
+#[test]
+fn attribute_phase_change_values_survive_a_reopen() {
+    let Some(py) = python() else { return };
+    for libver in ["earliest", "latest"] {
+        let dir = tmp_dir("attr_phase_change");
+        let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
+        py_run(
+            py,
+            &orig,
+            &work,
+            &format!(
+                "from h5py import h5p, h5f, h5d, h5g, h5t, h5s\n\
+                 fapl = h5p.create(h5p.FILE_ACCESS)\n\
+                 fapl.set_libver_bounds(h5f.LIBVER_{}, h5f.LIBVER_LATEST)\n\
+                 fid = h5f.create(ORIG.encode(), h5f.ACC_TRUNC, fapl=fapl)\n\
+                 dcpl = h5p.create(h5p.DATASET_CREATE)\n\
+                 dcpl.set_attr_phase_change(20, 10)\n\
+                 dcpl.set_attr_creation_order(h5p.CRT_ORDER_TRACKED)\n\
+                 h5d.create(fid, b'd', h5t.STD_I32LE, h5s.create_simple((3,)), dcpl=dcpl).close()\n\
+                 gcpl = h5p.create(h5p.GROUP_CREATE)\n\
+                 gcpl.set_attr_phase_change(0, 0)\n\
+                 gcpl.set_attr_creation_order(h5p.CRT_ORDER_TRACKED)\n\
+                 h5g.create(fid, b'g', gcpl=gcpl).close()\n\
+                 fid.close()\n\
+                 with h5py.File(ORIG, 'r+') as f:\n\
+                 \x20   for i in range(12):\n\
+                 \x20       f['d'].attrs['a%02d' % i] = np.int32(i)\n\
+                 \x20   f['g'].attrs['x'] = np.int32(1)\n\
+                 \x20   f['d'][...] = [0, 1, 2]\n",
+                libver.to_uppercase()
+            ),
+        );
+        std::fs::copy(&orig, &work).unwrap();
+        {
+            let file = rust_hdf5::H5File::open_rw(&work).expect("open_rw");
+            let d = file.dataset("d").unwrap();
+            d.new_attr::<i32>()
+                .shape(())
+                .create("touched")
+                .unwrap()
+                .write_numeric(&5i32)
+                .unwrap();
+            let g = file.root_group().group("g").unwrap();
+            g.set_attr_string("touched", "y").unwrap();
+            assert_eq!(
+                d.attr_storage().unwrap(),
+                rust_hdf5::AttributeStorage::Compact,
+                "{libver}"
+            );
+            assert_eq!(
+                g.attr_storage().unwrap(),
+                rust_hdf5::AttributeStorage::Dense,
+                "{libver}"
+            );
+            file.close().unwrap();
+        }
+        py_run(
+            py,
+            &orig,
+            &work,
+            "with h5py.File(WORK, 'r+') as f:\n\
+             \x20   d, g = f['d'], f['g']\n\
+             \x20   assert d.id.get_create_plist().get_attr_phase_change() == (20, 10)\n\
+             \x20   assert g.id.get_create_plist().get_attr_phase_change() == (0, 0)\n\
+             \x20   assert h5py.h5o.get_info(d.id).meta_size.attr.heap_size == 0\n\
+             \x20   assert h5py.h5o.get_info(g.id).meta_size.attr.heap_size > 0\n\
+             \x20   assert sorted(d.attrs) == ['a%02d' % i for i in range(12)] + ['touched']\n\
+             \x20   assert sorted(g.attrs) == ['touched', 'x']\n\
+             \x20   assert list(d[...]) == [0, 1, 2]\n\
+             \x20   d.attrs['more'] = np.int32(1)\n\
+             with h5py.File(WORK, 'r') as f:\n\
+             \x20   assert len(f['d'].attrs) == 14\n",
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// A group's Group Info message holds its link phase change and its link
+/// estimates. The rewrite emitted a default message in its place, so libhdf5
+/// read 8/6 and 4/8 back, and the rewrite spilled or kept links by thresholds
+/// the group never had. Tracking link creation order is what gives a group
+/// made at the earliest bound a Group Info message at all.
+#[test]
+fn group_info_values_survive_a_reopen() {
+    let Some(py) = python() else { return };
+    for libver in ["earliest", "latest"] {
+        let dir = tmp_dir("group_info");
+        let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
+        py_run(
+            py,
+            &orig,
+            &work,
+            &format!(
+                "import ctypes, glob, os, sys\n\
+                 from h5py import h5p, h5f, h5g\n\
+                 so = sorted(glob.glob(os.path.join(sys.prefix, 'lib', 'libhdf5.so.*'))) or sorted(\n\
+                 \x20   glob.glob(os.path.join(os.path.dirname(h5py.__file__), '..', 'h5py.libs', 'libhdf5-*.so*')))\n\
+                 if not so:\n\
+                 \x20   raise SystemExit(0)\n\
+                 h5 = ctypes.CDLL(so[0])\n\
+                 h5.H5Pset_link_phase_change.argtypes = [ctypes.c_int64, ctypes.c_uint, ctypes.c_uint]\n\
+                 h5.H5Pset_est_link_info.argtypes = [ctypes.c_int64, ctypes.c_uint, ctypes.c_uint]\n\
+                 fapl = h5p.create(h5p.FILE_ACCESS)\n\
+                 fapl.set_libver_bounds(h5f.LIBVER_{}, h5f.LIBVER_LATEST)\n\
+                 fid = h5f.create(ORIG.encode(), h5f.ACC_TRUNC, fapl=fapl)\n\
+                 for name, phase, est in [(b'g', (20, 10), (30, 40)), (b'h', (2, 1), (2, 3))]:\n\
+                 \x20   gcpl = h5p.create(h5p.GROUP_CREATE)\n\
+                 \x20   assert h5.H5Pset_link_phase_change(gcpl.id, *phase) >= 0\n\
+                 \x20   assert h5.H5Pset_est_link_info(gcpl.id, *est) >= 0\n\
+                 \x20   gcpl.set_link_creation_order(h5p.CRT_ORDER_TRACKED)\n\
+                 \x20   h5g.create(fid, name, gcpl=gcpl).close()\n\
+                 fid.close()\n\
+                 with h5py.File(ORIG, 'r+') as f:\n\
+                 \x20   for i in range(12):\n\
+                 \x20       f['g'].create_group('c%02d' % i)\n\
+                 \x20   for i in range(2):\n\
+                 \x20       f['h'].create_group('c%02d' % i)\n",
+                libver.to_uppercase()
+            ),
+        );
+        if !orig.exists() {
+            return;
+        }
+        std::fs::copy(&orig, &work).unwrap();
+        {
+            let file = rust_hdf5::H5File::open_rw(&work).expect("open_rw");
+            let root = file.root_group();
+            let (g, h) = (root.group("g").unwrap(), root.group("h").unwrap());
+            g.create_group("added").unwrap();
+            h.create_group("added").unwrap();
+            assert_eq!(
+                g.link_storage().unwrap(),
+                rust_hdf5::LinkStorage::Compact,
+                "{libver}"
+            );
+            assert_eq!(
+                h.link_storage().unwrap(),
+                rust_hdf5::LinkStorage::Dense,
+                "{libver}"
+            );
+            file.close().unwrap();
+        }
+        py_run(
+            py,
+            &orig,
+            &work,
+            "import ctypes, glob, os, sys\n\
+             so = sorted(glob.glob(os.path.join(sys.prefix, 'lib', 'libhdf5.so.*'))) or sorted(\n\
+             \x20   glob.glob(os.path.join(os.path.dirname(h5py.__file__), '..', 'h5py.libs', 'libhdf5-*.so*')))\n\
+             h5 = ctypes.CDLL(so[0])\n\
+             def ginfo(g):\n\
+             \x20   cp = g.id.get_create_plist()\n\
+             \x20   v = [ctypes.c_uint() for _ in range(4)]\n\
+             \x20   assert h5.H5Pget_link_phase_change(ctypes.c_int64(cp.id), ctypes.byref(v[0]), ctypes.byref(v[1])) >= 0\n\
+             \x20   assert h5.H5Pget_est_link_info(ctypes.c_int64(cp.id), ctypes.byref(v[2]), ctypes.byref(v[3])) >= 0\n\
+             \x20   return tuple(x.value for x in v)\n\
+             with h5py.File(WORK, 'r+') as f:\n\
+             \x20   g, h = f['g'], f['h']\n\
+             \x20   assert ginfo(g) == (20, 10, 30, 40), ginfo(g)\n\
+             \x20   assert ginfo(h) == (2, 1, 2, 3), ginfo(h)\n\
+             \x20   assert h5py.h5o.get_info(g.id).meta_size.obj.heap_size == 0\n\
+             \x20   assert h5py.h5o.get_info(h.id).meta_size.obj.heap_size > 0\n\
+             \x20   assert sorted(g) == sorted(['added'] + ['c%02d' % i for i in range(12)])\n\
+             \x20   assert sorted(h) == ['added', 'c00', 'c01']\n\
+             \x20   g.create_group('more')\n\
+             with h5py.File(WORK, 'r') as f:\n\
+             \x20   assert len(f['g']) == 14\n",
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// A dataset of a time type and a second link to it, a group whose header
+/// does not load and a second link to it, both in "h", a group and a dataset
+/// each with an attribute that does not decode, a dataset and a committed
+/// type: every way the reopen keeps an object by its bytes, and two it does
+/// not.
+fn kept_objects_fixture(py: &str, libver: &str) -> std::path::PathBuf {
+    let dir = tmp_dir("kept_objects");
+    let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
+    py_run(
+        py,
+        &orig,
+        &work,
+        &format!(
+            "with h5py.File(ORIG, 'w', libver='{libver}') as f:\n\
+             \x20   f['time'] = np.arange(4, dtype='<f4')\n\
+             \x20   f['time2'] = f['time']\n\
+             \x20   f['d'] = np.arange(3, dtype='<i4')\n\
+             \x20   f.create_group('gattr').attrs['zq_bad'] = np.int32(1)\n\
+             \x20   f['dattr'] = np.arange(2, dtype='<i4')\n\
+             \x20   f['dattr'].attrs['zq_bad2'] = np.int32(1)\n\
+             \x20   p = f.create_group('h/pres')\n\
+             \x20   f['h/pres2'] = p\n\
+             \x20   f['t'] = np.dtype('<i4')\n\
+             \x20   at = h5py.h5o.get_info(p.id).addr\n\
+             raw = bytearray(open(ORIG, 'rb').read())\n\
+             v = at + (4 if raw[at:at + 4] == b'OHDR' else 0)\n\
+             raw[v] = 9\n\
+             open(ORIG, 'wb').write(raw)\n"
+        ),
+    );
+    retype_floats_as_time(&orig, 1);
+    break_attribute(&orig, b"zq_bad\0");
+    break_attribute(&orig, b"zq_bad2");
+    std::fs::copy(&orig, &work).unwrap();
+    work
+}
+
+/// A write session lists what the reopen keeps by its bytes where the reader
+/// does: a dataset it cannot decode among the datasets, a group whose
+/// attribute does not decode among the groups, and an object whose header
+/// does not load among the names, while a listing that tells each link's
+/// kind fails at it, as `H5Ovisit` does.
+#[test]
+fn a_write_session_lists_objects_kept_by_their_bytes() {
+    let Some(py) = python() else { return };
+    for libver in ["earliest", "latest"] {
+        let work = kept_objects_fixture(py, libver);
+        let listing = |f: &rust_hdf5::H5File| {
+            let root = f.root_group();
+            let mut datasets = root.dataset_names().unwrap();
+            datasets.sort();
+            let h = root.group("h").unwrap();
+            (
+                root.link_names().unwrap(),
+                root.group_names().unwrap(),
+                datasets,
+                root.named_datatype_names().unwrap(),
+                h.link_names().unwrap(),
+                h.dataset_names().is_err(),
+                f.dataset_names().is_err(),
+            )
+        };
+        let read = listing(&rust_hdf5::H5File::open(&work).unwrap());
+        assert_eq!(read.1, ["gattr", "h"], "{libver}");
+        assert_eq!(read.2, ["d", "dattr", "time", "time2"], "{libver}");
+        assert_eq!(read.4, ["pres", "pres2"], "{libver}");
+        assert!(read.5 && read.6, "{libver}");
+        let rw = rust_hdf5::H5File::open_rw(&work).unwrap();
+        assert_eq!(listing(&rw), read, "{libver}");
+    }
+}
+
+/// Every dataset a file lists either opens or has a reason it does not, and
+/// opening it fails with that reason, in a write session as in a read; so
+/// does an object whose header does not load, which no listing of kinds
+/// lists.
+#[test]
+fn a_listed_dataset_that_does_not_open_says_why() {
+    let Some(py) = python() else { return };
+    for libver in ["earliest", "latest"] {
+        let work = kept_objects_fixture(py, libver);
+        for rw in [false, true] {
+            let file = if rw {
+                rust_hdf5::H5File::open_rw(&work).unwrap()
+            } else {
+                rust_hdf5::H5File::open(&work).unwrap()
+            };
+            let root = file.root_group();
+            let mut refused = Vec::new();
+            for name in root.dataset_names().unwrap() {
+                let reason = root.unreadable_reason(&name).unwrap();
+                match (file.dataset(&name), &reason) {
+                    (Ok(_), None) => {}
+                    (Err(rust_hdf5::Hdf5Error::Unsupported(e)), Some(why)) => {
+                        assert!(e.contains(why.as_str()), "{libver} rw={rw} {name}: {e}");
+                        refused.push(name);
+                    }
+                    (opened, _) => panic!(
+                        "{libver} rw={rw} {name}: opened {:?}, reason {reason:?}",
+                        opened.err()
+                    ),
+                }
+            }
+            refused.sort();
+            assert_eq!(refused, ["time", "time2"], "{libver} rw={rw}");
+            let h = root.group("h").unwrap();
+            for name in ["pres", "pres2"] {
+                let why = h.unreadable_reason(name).unwrap().unwrap();
+                match file.dataset(&format!("h/{name}")) {
+                    Err(rust_hdf5::Hdf5Error::Unsupported(e)) => {
+                        assert!(e.contains(&why), "{libver} rw={rw} {name}: {e}")
+                    }
+                    other => panic!("{libver} rw={rw} {name}: {:?}", other.err()),
+                }
+            }
+            assert_eq!(root.unreadable_reason("gattr").unwrap(), None);
+        }
+    }
 }

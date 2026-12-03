@@ -6,7 +6,7 @@
  *
  *     tests/fixtures/gen_sohm.sh
  *
- * Five files are written next to this source:
+ * Seven files are written next to this source:
  *
  *   sohm_list.h5   one SOHM index holding datatype + dataspace + attribute
  *                  messages, left in its initial "list" form.
@@ -38,12 +38,17 @@
  *                  one link), not the newer Link-message form. Well-formed as
  *                  written; tests/sohm_append.rs corrupts a copy of it at
  *                  test time (flips a byte of that SNOD's 4-byte "SNOD"
- *                  signature) to reach `blocks_shared_message_rebuild`'s
+ *                  signature) to reach `shared_message_use`'s
  *                  "names objects of its own" clause: a *group* this writer
  *                  cannot classify on reopen, kept by its bytes, whose
  *                  unwalked subtree could hide anything.
+ *   sohm_dense_attr.h5
+ *                  the same index over two datasets, "x" and "y", with ten
+ *                  identical attributes each: past the eight that stay
+ *                  compact, so both move to dense storage, where a shared
+ *                  attribute's name record holds its shared-message heap ID.
  *
- * All five put the shared-message table in the superblock extension, which is
+ * All seven put the shared-message table in the superblock extension, which is
  * what makes them exercise the extension walk as well as SOHM itself.
  */
 
@@ -221,6 +226,60 @@ write_group_file(const char *path)
     return 0;
 }
 
+static int
+write_dense_attr_file(const char *path, unsigned mesg_types)
+{
+    hid_t       fcpl = H5Pcreate(H5P_FILE_CREATE);
+    hid_t       fapl = H5Pcreate(H5P_FILE_ACCESS);
+    hid_t       file, space, aspace, dset, attr;
+    hsize_t     dims[1]  = {4};
+    hsize_t     adims[1] = {3};
+    int         data[4]  = {0, 1, 2, 3};
+    int         adata[3];
+    char        name[32];
+    const char *dsets[2] = {"x", "y"};
+    int         d, i;
+
+    CHECK(fcpl);
+    CHECK(fapl);
+    CHECK(H5Pset_shared_mesg_nindexes(fcpl, 1));
+    CHECK(H5Pset_shared_mesg_index(fcpl, 0, mesg_types, 0));
+    /* Dense attribute storage needs a version-2 object header. */
+    CHECK(H5Pset_libver_bounds(fapl, H5F_LIBVER_V18, H5F_LIBVER_LATEST));
+
+    file = H5Fcreate(path, H5F_ACC_TRUNC, fcpl, fapl);
+    CHECK(file);
+    CHECK(H5Pclose(fcpl));
+    CHECK(H5Pclose(fapl));
+
+    space = H5Screate_simple(1, dims, NULL);
+    CHECK(space);
+    aspace = H5Screate_simple(1, adims, NULL);
+    CHECK(aspace);
+
+    for (d = 0; d < 2; d++) {
+        dset = H5Dcreate2(file, dsets[d], H5T_STD_I32LE, space, H5P_DEFAULT, H5P_DEFAULT, H5P_DEFAULT);
+        CHECK(dset);
+        CHECK(H5Dwrite(dset, H5T_NATIVE_INT, H5S_ALL, H5S_ALL, H5P_DEFAULT, data));
+        for (i = 0; i < 10; i++) {
+            adata[0] = i;
+            adata[1] = 1;
+            adata[2] = 2;
+            snprintf(name, sizeof(name), "a%d", i);
+            attr = H5Acreate2(dset, name, H5T_STD_I32LE, aspace, H5P_DEFAULT, H5P_DEFAULT);
+            CHECK(attr);
+            CHECK(H5Awrite(attr, H5T_NATIVE_INT, adata));
+            CHECK(H5Aclose(attr));
+        }
+        CHECK(H5Dclose(dset));
+    }
+
+    CHECK(H5Sclose(aspace));
+    CHECK(H5Sclose(space));
+    CHECK(H5Fclose(file));
+    return 0;
+}
+
 int
 main(int argc, char **argv)
 {
@@ -254,6 +313,17 @@ main(int argc, char **argv)
 
     snprintf(path, sizeof(path), "%s/sohm_group.h5", dir);
     if (write_group_file(path) < 0)
+        return 1;
+    printf("wrote %s\n", path);
+
+    snprintf(path, sizeof(path), "%s/sohm_dense_attr.h5", dir);
+    if (write_dense_attr_file(path, H5O_SHMESG_DTYPE_FLAG | H5O_SHMESG_SDSPACE_FLAG | H5O_SHMESG_ATTR_FLAG) <
+        0)
+        return 1;
+    printf("wrote %s\n", path);
+
+    snprintf(path, sizeof(path), "%s/sohm_dense_parts.h5", dir);
+    if (write_dense_attr_file(path, H5O_SHMESG_DTYPE_FLAG | H5O_SHMESG_SDSPACE_FLAG) < 0)
         return 1;
     printf("wrote %s\n", path);
 

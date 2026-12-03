@@ -4,6 +4,7 @@
 //! and SWMR (Single Writer Multiple Reader) protocol support.
 
 pub mod allocator;
+pub(crate) mod box_tree;
 pub(crate) mod chunk_grid;
 pub(crate) mod chunk_lookup;
 pub mod file_handle;
@@ -38,6 +39,9 @@ pub(crate) struct FileMeta {
     /// message whose `H5O_MSG_FLAG_SHARED` bit is set stores a heap ID, and
     /// only this table says which fractal heap that ID belongs to.
     pub(crate) sohm: Option<crate::format::sohm::SohmMasterTable>,
+    /// The file is open for writing (`H5F_ACC_RDWR`), which changes how a
+    /// header holding an unknown message loads.
+    pub(crate) write_intent: bool,
 }
 
 #[derive(Debug)]

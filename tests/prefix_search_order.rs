@@ -88,7 +88,7 @@ fn root(label: &str) -> PathBuf {
 fn source(dir: &Path, value: i32) {
     let file = H5File::create(dir.join("src.h5")).unwrap();
     file.new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .create("data")
         .unwrap()
         .write_raw(&[value; 4])
@@ -113,9 +113,9 @@ fn virtual_file(root: &Path) -> PathBuf {
     let path = root.join("home").join("vds.h5");
     let file = H5File::create(&path).unwrap();
     file.new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .fill_value(-1i32)
-        .virtual_mapping(Selection::All, "src.h5", "data", Selection::All)
+        .virtual_mapping(Selection::All, "src.h5", "data", [4u64], Selection::All)
         .create("v")
         .unwrap();
     file.close().unwrap();
@@ -157,6 +157,32 @@ fn link_reads(path: &Path, prefix: Option<&str>) -> Option<i32> {
 
 fn dir_str(root: &Path, sub: &str) -> String {
     root.join(sub).display().to_string()
+}
+
+/// Runs `body` in a fresh process of this test binary started with `var` set
+/// to `value(root)`, on a `root` the parent made. libhdf5 reads
+/// `HDF5_EXTFILE_PREFIX` and `HDF5_VDS_PREFIX` once, when the library starts
+/// (H5Dint.c:195-196), and so does this crate, so a test cannot set either
+/// for itself.
+fn with_env(test: &str, var: &str, value: impl FnOnce(&Path) -> String, body: impl FnOnce(&Path)) {
+    const ROOT: &str = "RUST_HDF5_PREFIX_TEST_ROOT";
+    if let Some(root) = std::env::var_os(ROOT) {
+        return body(Path::new(&root));
+    }
+    let root = root("child");
+    let out = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([test, "--exact"])
+        .env(ROOT, &root)
+        .env(var, value(&root))
+        .output()
+        .unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        out.status.success() && stdout.contains("test result: ok. 1 passed"),
+        "{stdout}{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    std::fs::remove_dir_all(&root).ok();
 }
 
 /// `H5Pset_virtual_prefix` is the third step of the search — after the
@@ -213,37 +239,51 @@ fn a_virtual_prefix_is_searched_before_the_virtual_file_s_own_directory() {
 ///
 /// Measured (both references): with `HDF5_VDS_PREFIX` naming a directory that
 /// holds no source and the property naming one that does, the read is the
-/// fill value — the property is not tried. With the variable naming the
-/// directory that has the source, it answers whatever the property says.
+/// fill value — the property is not tried.
 #[test]
 fn the_virtual_prefix_environment_variable_shadows_the_property() {
     let _env = env_lock();
-    let _restore = EnvVarGuard::capture("HDF5_VDS_PREFIX");
-    let root = root("vds_shadow");
-    sources(&root);
-    let vds = virtual_file(&root);
-    let far = DatasetAccess::new().virtual_prefix(dir_str(&root, "far"));
-
-    std::env::set_var("HDF5_VDS_PREFIX", dir_str(&root, "empty"));
-    assert_eq!(
-        vds_reads(&vds, far.clone()),
-        -1,
-        "an environment prefix that resolves nowhere still shadows the property"
+    with_env(
+        "the_virtual_prefix_environment_variable_shadows_the_property",
+        "HDF5_VDS_PREFIX",
+        |root| dir_str(root, "empty"),
+        |root| {
+            sources(root);
+            let vds = virtual_file(root);
+            assert_eq!(
+                vds_reads(
+                    &vds,
+                    DatasetAccess::new().virtual_prefix(dir_str(root, "far"))
+                ),
+                -1,
+                "an environment prefix that resolves nowhere still shadows the property"
+            );
+        },
     );
+}
 
-    std::env::set_var("HDF5_VDS_PREFIX", dir_str(&root, "far"));
-    assert_eq!(
-        vds_reads(
-            &vds,
-            DatasetAccess::new().virtual_prefix(dir_str(&root, "other"))
-        ),
-        1,
-        "the environment variable answers, not the property"
+/// Measured (both references): with `HDF5_VDS_PREFIX` naming the directory
+/// that has the source, it answers whatever the property says.
+#[test]
+fn the_virtual_prefix_environment_variable_answers_instead_of_the_property() {
+    let _env = env_lock();
+    with_env(
+        "the_virtual_prefix_environment_variable_answers_instead_of_the_property",
+        "HDF5_VDS_PREFIX",
+        |root| dir_str(root, "far"),
+        |root| {
+            sources(root);
+            let vds = virtual_file(root);
+            assert_eq!(
+                vds_reads(
+                    &vds,
+                    DatasetAccess::new().virtual_prefix(dir_str(root, "other"))
+                ),
+                1,
+                "the environment variable answers, not the property"
+            );
+        },
     );
-
-    std::env::remove_var("HDF5_VDS_PREFIX");
-    assert_eq!(vds_reads(&vds, far), 1, "unset, the property is reached");
-    std::fs::remove_dir_all(&root).ok();
 }
 
 /// A `${ORIGIN}` at the front of the virtual prefix stands for the directory
@@ -346,12 +386,16 @@ fn the_elink_prefix_environment_variable_does_not_shadow_the_property() {
         "an environment prefix that resolves nowhere leaves the property to answer"
     );
 
-    std::env::set_var("HDF5_EXT_PREFIX", &far);
-    assert_eq!(
-        link_reads(&master, Some(&dir_str(&root, "other"))),
-        Some(1),
-        "the environment variable is searched first"
-    );
+    // libhdf5 splits the variable at every ':', on Windows too (H5Fint.c:832,
+    // H5private.h:968 at eeba6ab8), so there it cannot name a drive-letter path.
+    if cfg!(not(windows)) {
+        std::env::set_var("HDF5_EXT_PREFIX", &far);
+        assert_eq!(
+            link_reads(&master, Some(&dir_str(&root, "other"))),
+            Some(1),
+            "the environment variable is searched first"
+        );
+    }
     std::env::remove_var("HDF5_EXT_PREFIX");
     std::fs::remove_dir_all(&root).ok();
 }
@@ -421,27 +465,34 @@ fn an_elink_prefix_reaches_the_second_hop_of_a_chain() {
     std::fs::remove_dir_all(&root).ok();
 }
 
-/// The prefix is a read-mode property: nothing on the write side traverses an
-/// external link, so an open that produces a writer refuses it rather than
-/// accepting a setting it would never consult.
+/// libhdf5 opened `r+` searches a link's target the same way, so an open that
+/// produces a writer takes the prefix and follows it.
 #[test]
-fn a_write_mode_open_refuses_an_elink_prefix() {
+fn a_write_mode_open_searches_an_elink_prefix_in_the_same_order() {
     let _env = env_lock();
     let root = root("elink_write");
-    let path = root.join("home").join("w.h5");
-    assert!(H5File::options()
+    sources(&root);
+    let master = linking_file(&root);
+    let reads = |prefix: Option<&str>| {
+        let mut options = H5File::options();
+        if let Some(p) = prefix {
+            options = options.elink_prefix(p);
+        }
+        let file = options.open_rw(&master).unwrap();
+        let data = file.dataset("ext").ok()?.read_raw::<i32>().unwrap();
+        Some(data[0])
+    };
+    assert_eq!(reads(None), None);
+    assert_eq!(reads(Some(&dir_str(&root, "far"))), Some(1));
+    neighbour(&root);
+    assert_eq!(reads(Some(&dir_str(&root, "far"))), Some(1));
+    assert_eq!(reads(None), Some(9));
+    H5File::options()
         .elink_prefix(dir_str(&root, "far"))
-        .create(&path)
-        .is_err());
-    H5File::create(&path).unwrap().close().unwrap();
-    assert!(H5File::options()
-        .elink_prefix(dir_str(&root, "far"))
-        .open_rw(&path)
-        .is_err());
-    assert!(H5File::options()
-        .elink_prefix(dir_str(&root, "far"))
-        .open(&path)
-        .is_ok());
+        .create(root.join("home").join("created.h5"))
+        .unwrap()
+        .close()
+        .unwrap();
     std::fs::remove_dir_all(&root).ok();
 }
 
@@ -465,7 +516,7 @@ fn external_file(root: &Path) -> PathBuf {
     let path = root.join("home").join("ext.h5");
     let file = H5File::create(&path).unwrap();
     file.new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .external(&[("raw.bin", 0, 16)])
         .create("d")
         .unwrap();
@@ -530,37 +581,48 @@ fn an_efile_prefix_is_the_only_place_a_raw_data_file_is_looked_for() {
 #[test]
 fn the_efile_prefix_environment_variable_shadows_the_property() {
     let _env = env_lock();
-    let _restore = EnvVarGuard::capture("HDF5_EXTFILE_PREFIX");
-    let root = root("efile_shadow");
-    raw(&root.join("far"), 1);
-    raw(&root.join("other"), 7);
-    let ext = external_file(&root);
-    let far = DatasetAccess::new().efile_prefix(dir_str(&root, "far"));
-
-    std::env::set_var("HDF5_EXTFILE_PREFIX", dir_str(&root, "empty"));
-    assert_eq!(
-        efl_reads(&ext, far.clone()),
-        None,
-        "an environment prefix that resolves nowhere still shadows the property"
+    with_env(
+        "the_efile_prefix_environment_variable_shadows_the_property",
+        "HDF5_EXTFILE_PREFIX",
+        |root| dir_str(root, "empty"),
+        |root| {
+            raw(&root.join("far"), 1);
+            let ext = external_file(root);
+            assert_eq!(
+                efl_reads(
+                    &ext,
+                    DatasetAccess::new().efile_prefix(dir_str(root, "far"))
+                ),
+                None,
+                "an environment prefix that resolves nowhere still shadows the property"
+            );
+        },
     );
+}
 
-    std::env::set_var("HDF5_EXTFILE_PREFIX", dir_str(&root, "far"));
-    assert_eq!(
-        efl_reads(
-            &ext,
-            DatasetAccess::new().efile_prefix(dir_str(&root, "other"))
-        ),
-        Some(1),
-        "the environment variable answers, not the property"
+/// Measured (both references): with the variable naming the directory that
+/// holds the raw data file, it answers whatever the property says.
+#[test]
+fn the_efile_prefix_environment_variable_answers_instead_of_the_property() {
+    let _env = env_lock();
+    with_env(
+        "the_efile_prefix_environment_variable_answers_instead_of_the_property",
+        "HDF5_EXTFILE_PREFIX",
+        |root| dir_str(root, "far"),
+        |root| {
+            raw(&root.join("far"), 1);
+            raw(&root.join("other"), 7);
+            let ext = external_file(root);
+            assert_eq!(
+                efl_reads(
+                    &ext,
+                    DatasetAccess::new().efile_prefix(dir_str(root, "other"))
+                ),
+                Some(1),
+                "the environment variable answers, not the property"
+            );
+        },
     );
-
-    std::env::remove_var("HDF5_EXTFILE_PREFIX");
-    assert_eq!(
-        efl_reads(&ext, far),
-        Some(1),
-        "unset, the property is reached"
-    );
-    std::fs::remove_dir_all(&root).ok();
 }
 
 /// The other half of what `H5D__build_file_prefix` gives both prefixes: a
@@ -667,6 +729,53 @@ fn a_second_open_may_not_disagree_about_the_efile_prefix() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// libhdf5 finds an open by object address (`H5FO_opened`, H5Dint.c:1496),
+/// so an open through a hard link joins the open of the dataset it names.
+///
+/// Measured (both references), with `d2` a hard link to `d` and `d` open
+/// under `far`: `d2` under `other` is refused, `d2` under `far` reads 7, and
+/// once both are closed `d2` under `other` reads 9.
+#[test]
+fn a_hard_link_joins_the_open_of_the_dataset_it_names() {
+    let _env = env_lock();
+    let root = root("efile_alias");
+    raw(&root.join("far"), 7);
+    raw(&root.join("other"), 9);
+    let ext = root.join("home").join("ext.h5");
+    {
+        let file = H5File::create(&ext).unwrap();
+        file.new_dataset::<i32>()
+            .shape([4u64])
+            .external(&[("raw.bin", 0, 16)])
+            .create("d")
+            .unwrap();
+        file.root_group().link("d2", "/d").unwrap();
+        file.close().unwrap();
+    }
+    let far = || DatasetAccess::new().efile_prefix(dir_str(&root, "far"));
+    let other = || DatasetAccess::new().efile_prefix(dir_str(&root, "other"));
+
+    let file = H5File::open(&ext).unwrap();
+    let held = file.dataset_with("d", far()).unwrap();
+    assert!(
+        file.dataset_with("d2", other()).is_err(),
+        "the alias joins the open of `d`, which disagrees about the prefix"
+    );
+    let alias = file.dataset_with("d2", far()).unwrap();
+    assert_eq!(alias.read_raw::<i32>().unwrap(), vec![7; 4]);
+
+    drop((held, alias));
+    assert_eq!(
+        file.dataset_with("d2", other())
+            .unwrap()
+            .read_raw::<i32>()
+            .unwrap(),
+        vec![9; 4],
+        "with every handle closed the alias sets its own prefix"
+    );
+    std::fs::remove_dir_all(&root).ok();
+}
+
 /// An open that differs only in a property `HDF5_EXTFILE_PREFIX` shadows
 /// still agrees, because what `H5D__open_name` compares is the *expanded*
 /// prefix (H5Dint.c:1533-1545) — measured under both references: with the
@@ -675,30 +784,31 @@ fn a_second_open_may_not_disagree_about_the_efile_prefix() {
 #[test]
 fn the_efile_prefix_join_check_compares_what_the_environment_left() {
     let _env = env_lock();
-    let _restore = EnvVarGuard::capture("HDF5_EXTFILE_PREFIX");
-    let root = root("efile_join_env");
-    raw(&root.join("far"), 1);
-    let ext = external_file(&root);
-
-    std::env::set_var("HDF5_EXTFILE_PREFIX", dir_str(&root, "far"));
-    let file = H5File::open(&ext).unwrap();
-    let held = file
-        .dataset_with(
-            "d",
-            DatasetAccess::new().efile_prefix(dir_str(&root, "other")),
-        )
-        .unwrap();
-    assert_eq!(held.read_raw::<i32>().unwrap(), vec![1; 4]);
-    assert_eq!(
-        file.dataset_with("d", DatasetAccess::new())
-            .unwrap()
-            .read_raw::<i32>()
-            .unwrap(),
-        vec![1; 4],
-        "both opens expand to the environment's prefix, so they agree"
+    with_env(
+        "the_efile_prefix_join_check_compares_what_the_environment_left",
+        "HDF5_EXTFILE_PREFIX",
+        |root| dir_str(root, "far"),
+        |root| {
+            raw(&root.join("far"), 1);
+            let ext = external_file(root);
+            let file = H5File::open(&ext).unwrap();
+            let held = file
+                .dataset_with(
+                    "d",
+                    DatasetAccess::new().efile_prefix(dir_str(root, "other")),
+                )
+                .unwrap();
+            assert_eq!(held.read_raw::<i32>().unwrap(), vec![1; 4]);
+            assert_eq!(
+                file.dataset_with("d", DatasetAccess::new())
+                    .unwrap()
+                    .read_raw::<i32>()
+                    .unwrap(),
+                vec![1; 4],
+                "both opens expand to the environment's prefix, so they agree"
+            );
+        },
     );
-    std::env::remove_var("HDF5_EXTFILE_PREFIX");
-    std::fs::remove_dir_all(&root).ok();
 }
 
 // ---------------------------------------------------------------------------
@@ -713,7 +823,7 @@ fn external_file_written(root: &Path, prefix: Option<&str>, value: i32) -> PathB
     let file = H5File::create(&path).unwrap();
     let mut builder = file
         .new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .external(&[("raw.bin", 0, 16)]);
     if let Some(prefix) = prefix {
         builder = builder.efile_prefix(prefix);
@@ -783,7 +893,7 @@ fn a_write_does_not_create_the_directory_an_efile_prefix_names() {
     let file = H5File::create(root.join("home").join("ext.h5")).unwrap();
     let ds = file
         .new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .external(&[("raw.bin", 0, 16)])
         .efile_prefix(dir_str(&root, "absent"))
         .create("d")
@@ -802,32 +912,95 @@ fn a_write_does_not_create_the_directory_an_efile_prefix_names() {
 /// (H5Dint.c:1084-1090, reached from :1318 for a create).
 ///
 /// Measured (both references): with the variable naming `other`, a create
-/// through a dapl naming `far` writes to `other`; with it empty the property
-/// is reached again.
+/// through a dapl naming `far` writes to `other`.
 #[test]
 fn the_efile_prefix_environment_variable_shadows_the_property_on_a_write() {
     let _env = env_lock();
-    let _restore = EnvVarGuard::capture("HDF5_EXTFILE_PREFIX");
-    let root = root("efile_write_shadow");
-
-    std::env::set_var("HDF5_EXTFILE_PREFIX", dir_str(&root, "other"));
-    external_file_written(&root, Some(&dir_str(&root, "far")), 7);
-    assert_eq!(written(&root.join("other")), Some(7));
-    assert_eq!(
-        written(&root.join("far")),
-        None,
-        "the property named it, the environment overrode it"
+    with_env(
+        "the_efile_prefix_environment_variable_shadows_the_property_on_a_write",
+        "HDF5_EXTFILE_PREFIX",
+        |root| dir_str(root, "other"),
+        |root| {
+            external_file_written(root, Some(&dir_str(root, "far")), 7);
+            assert_eq!(written(&root.join("other")), Some(7));
+            assert_eq!(
+                written(&root.join("far")),
+                None,
+                "the property named it, the environment overrode it"
+            );
+        },
     );
+}
 
-    std::env::set_var("HDF5_EXTFILE_PREFIX", "");
-    external_file_written(&root, Some(&dir_str(&root, "far")), 1);
+/// Measured (both references): with the variable set but empty, a create
+/// through a dapl naming `far` writes to `far`.
+#[test]
+fn an_empty_efile_prefix_environment_variable_leaves_the_property_on_a_write() {
+    let _env = env_lock();
+    with_env(
+        "an_empty_efile_prefix_environment_variable_leaves_the_property_on_a_write",
+        "HDF5_EXTFILE_PREFIX",
+        |_| String::new(),
+        |root| {
+            external_file_written(root, Some(&dir_str(root, "far")), 1);
+            assert_eq!(
+                written(&root.join("far")),
+                Some(1),
+                "an empty variable is no variable, so the property answers"
+            );
+        },
+    );
+}
+
+/// `H5D__build_file_prefix` uses the copy of `HDF5_EXTFILE_PREFIX` and
+/// `HDF5_VDS_PREFIX` taken when the library started (H5Dint.c:195-196), but
+/// `H5F_prefix_open_file` calls `getenv` on every search (H5Fint.c:894-897),
+/// so a variable set while the process runs reaches only a virtual source's
+/// search.
+///
+/// Measured (both references), neither variable set at start: setting
+/// `HDF5_EXTFILE_PREFIX` to `empty` leaves a property naming `far` reading 1;
+/// setting `HDF5_VDS_PREFIX` to `far` finds the source there with no property,
+/// and setting it to `empty` leaves a property naming `other` reading 7.
+#[test]
+fn a_prefix_variable_set_while_running_reaches_only_the_virtual_search() {
+    let _env = env_lock();
+    let _efile = EnvVarGuard::capture("HDF5_EXTFILE_PREFIX");
+    let _vds = EnvVarGuard::capture("HDF5_VDS_PREFIX");
+    let root = root("env_late");
+    raw(&root.join("far"), 1);
+    sources(&root);
+    let ext = external_file(&root);
+    let vds = virtual_file(&root);
+    let far = DatasetAccess::new().efile_prefix(dir_str(&root, "far"));
+    assert_eq!(efl_reads(&ext, far.clone()), Some(1));
+
+    std::env::set_var("HDF5_EXTFILE_PREFIX", dir_str(&root, "empty"));
     assert_eq!(
-        written(&root.join("far")),
+        efl_reads(&ext, far),
         Some(1),
-        "an empty variable is no variable, so the property answers"
+        "the external file prefix was fixed when the process first used it"
     );
 
-    std::env::remove_var("HDF5_EXTFILE_PREFIX");
+    // libhdf5 splits the variable at every ':', on Windows too (H5Fint.c:832,
+    // H5private.h:968 at eeba6ab8), so there it cannot name a drive-letter path.
+    if cfg!(not(windows)) {
+        std::env::set_var("HDF5_VDS_PREFIX", dir_str(&root, "far"));
+        assert_eq!(
+            vds_reads(&vds, DatasetAccess::new()),
+            1,
+            "the virtual source search reads the variable afresh"
+        );
+    }
+    std::env::set_var("HDF5_VDS_PREFIX", dir_str(&root, "empty"));
+    assert_eq!(
+        vds_reads(
+            &vds,
+            DatasetAccess::new().virtual_prefix(dir_str(&root, "other"))
+        ),
+        7,
+        "but the prefix it shadows the property with was fixed at first use"
+    );
     std::fs::remove_dir_all(&root).ok();
 }
 
@@ -891,7 +1064,7 @@ fn a_second_write_open_may_not_disagree_about_the_efile_prefix() {
     let other = || DatasetAccess::new().efile_prefix(dir_str(&root, "other"));
     let held = file
         .new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .external(&[("raw.bin", 0, 16)])
         .efile_prefix(dir_str(&root, "far"))
         .create("d")
@@ -933,11 +1106,7 @@ fn a_second_write_open_of_an_internal_dataset_may_not_disagree_about_the_efile_p
     let root = root("efile_write_join_internal");
     let file = H5File::create(root.join("home").join("plain.h5")).unwrap();
     let far = || DatasetAccess::new().efile_prefix(dir_str(&root, "far"));
-    let held = file
-        .new_dataset::<i32>()
-        .shape([4usize])
-        .create("d")
-        .unwrap();
+    let held = file.new_dataset::<i32>().shape([4u64]).create("d").unwrap();
 
     assert!(
         file.dataset_writer_with("d", far()).is_err(),
@@ -967,7 +1136,7 @@ fn a_reopened_external_dataset_is_written_under_the_prefix_its_open_names() {
     let path = root.join("home").join("ext.h5");
     let file = H5File::create(&path).unwrap();
     file.new_dataset::<i32>()
-        .shape([4usize])
+        .shape([4u64])
         .external(&[("raw.bin", 0, 16)])
         .create("d")
         .unwrap();
@@ -994,6 +1163,163 @@ fn a_reopened_external_dataset_is_written_under_the_prefix_its_open_names() {
         None,
         "the reopen's own prefix answers, not the default the create had"
     );
+    std::env::set_current_dir("/").unwrap();
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// What one open of a dataset resolved goes with its last handle
+/// (`H5D__virtual_reset_layout`, H5Dvirtual.c:709-710), so an open after
+/// that searches its sources afresh under its own prefix.
+///
+/// Measured (both references): `v` opened under `far` reads 1; with that
+/// handle closed, an open under `other` reads 7, both from `H5Fopen` and
+/// in the session that created the file.
+#[test]
+fn a_reopened_virtual_dataset_searches_its_sources_afresh() {
+    let _env = env_lock();
+    let root = root("vds_reopen");
+    sources(&root);
+    let vds = virtual_file(&root);
+    let prefix = |sub| DatasetAccess::new().virtual_prefix(dir_str(&root, sub));
+    let first = |ds: rust_hdf5::H5Dataset| ds.read_raw::<i32>().unwrap()[0];
+
+    let file = H5File::open(&vds).unwrap();
+    assert_eq!(first(file.dataset_with("v", prefix("far")).unwrap()), 1);
+    assert_eq!(first(file.dataset_with("v", prefix("other")).unwrap()), 7);
+    drop(file);
+
+    let file = H5File::create(root.join("home").join("session.h5")).unwrap();
+    file.new_dataset::<i32>()
+        .shape([4u64])
+        .fill_value(-1i32)
+        .virtual_mapping(Selection::All, "src.h5", "data", [4u64], Selection::All)
+        .create("v")
+        .unwrap();
+    assert_eq!(first(file.dataset_with("v", prefix("far")).unwrap()), 1);
+    assert_eq!(first(file.dataset_with("v", prefix("other")).unwrap()), 7);
+    drop(file);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// `home/top.h5` holding `m`, a virtual dataset over the bare `src.h5`
+/// filled with -2, and `v`, a virtual dataset over `m` filled with -1.
+fn nested_file(root: &Path) -> PathBuf {
+    let path = root.join("home").join("top.h5");
+    let file = H5File::create(&path).unwrap();
+    file.new_dataset::<i32>()
+        .shape([4u64])
+        .fill_value(-2i32)
+        .virtual_mapping(Selection::All, "src.h5", "data", [4u64], Selection::All)
+        .create("m")
+        .unwrap();
+    file.new_dataset::<i32>()
+        .shape([4u64])
+        .fill_value(-1i32)
+        .virtual_mapping(Selection::All, ".", "m", [4u64], Selection::All)
+        .create("v")
+        .unwrap();
+    file.close().unwrap();
+    path
+}
+
+/// A virtual dataset opens its sources with `H5D__open_name` under its own
+/// dapl (H5Dvirtual.c:901-902), but the virtual prefix reaches a dataset
+/// only from the context of the `H5Dopen` that opened it (H5Dint.c:1080),
+/// so a nested virtual source searches with no prefix. That open stays held
+/// by the outer one, and an `H5Dopen` of the source by name joins it.
+///
+/// Measured (both references): `v` under `far` reads `m`'s fill value -2,
+/// and `m` opened under `far` while `v` is open reads -2 too.
+#[test]
+fn a_nested_virtual_source_takes_no_prefix_from_the_dataset_reading_it() {
+    let _env = env_lock();
+    let root = root("vds_nested_prefix");
+    sources(&root);
+    let file = H5File::open(nested_file(&root)).unwrap();
+    let far = DatasetAccess::new().virtual_prefix(dir_str(&root, "far"));
+
+    let v = file.dataset_with("v", far.clone()).unwrap();
+    assert_eq!(v.read_raw::<i32>().unwrap(), vec![-2; 4]);
+    let m = file.dataset_with("m", far).unwrap();
+    assert_eq!(
+        m.read_raw::<i32>().unwrap(),
+        vec![-2; 4],
+        "an open of `m` joins the one `v` holds"
+    );
+    drop((v, m, file));
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// A virtual dataset reading a source that is already open joins that open
+/// and holds it until the virtual dataset itself closes
+/// (`source_dset->dset`, H5Dvirtual.c:901-902); a closed open is not joined.
+///
+/// Measured (both references): with `m` open under `far`, `v` reads 1, and
+/// still 1 after `m`'s handle closes; `v` reopened reads -2, as does a `v`
+/// opened after `m` was opened under `far` and closed again.
+#[test]
+fn a_virtual_dataset_holds_the_open_of_a_source_it_joined() {
+    let _env = env_lock();
+    let root = root("vds_nested_hold");
+    sources(&root);
+    let file = H5File::open(nested_file(&root)).unwrap();
+    let far = || DatasetAccess::new().virtual_prefix(dir_str(&root, "far"));
+    let first = |ds: &rust_hdf5::H5Dataset| ds.read_raw::<i32>().unwrap()[0];
+
+    let m = file.dataset_with("m", far()).unwrap();
+    let v = file.dataset("v").unwrap();
+    assert_eq!(first(&v), 1);
+    drop(m);
+    assert_eq!(first(&v), 1, "`v` holds the open of `m` it joined");
+    drop(v);
+    assert_eq!(first(&file.dataset("v").unwrap()), -2);
+
+    drop(file.dataset_with("m", far()).unwrap());
+    assert_eq!(first(&file.dataset("v").unwrap()), -2);
+    drop(file);
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// The external file prefix reaches a dataset from the context of the
+/// `H5Dopen` that opened it as well (H5Dint.c:1088), so a source a virtual
+/// dataset opens takes none, and its raw data file is looked for relative to
+/// the current directory.
+///
+/// Measured (both references): `ve`, a virtual dataset over `e`, opened
+/// under an efile prefix naming the directory that holds `e`'s raw data
+/// file, fails its read, while `e` opened under that prefix reads 7.
+#[test]
+fn a_virtual_source_takes_no_efile_prefix_from_the_dataset_reading_it() {
+    let _env = env_lock();
+    let root = root("vds_source_efile");
+    raw(&root.join("far"), 7);
+    std::env::set_current_dir(root.join("cwd")).unwrap();
+    let path = root.join("home").join("top.h5");
+    let file = H5File::create(&path).unwrap();
+    file.new_dataset::<i32>()
+        .shape([4u64])
+        .external(&[("raw.bin", 0, 16)])
+        .create("e")
+        .unwrap();
+    file.new_dataset::<i32>()
+        .shape([4u64])
+        .fill_value(-3i32)
+        .virtual_mapping(Selection::All, ".", "e", [4u64], Selection::All)
+        .create("ve")
+        .unwrap();
+    file.close().unwrap();
+    let file = H5File::open(&path).unwrap();
+    let far = || DatasetAccess::new().efile_prefix(dir_str(&root, "far"));
+
+    let ve = file.dataset_with("ve", far()).unwrap();
+    assert!(
+        ve.read_raw::<i32>().is_err(),
+        "`e` is opened with no prefix"
+    );
+    drop(ve);
+    let e = file.dataset_with("e", far()).unwrap();
+    assert_eq!(e.read_raw::<i32>().unwrap(), vec![7; 4]);
+    drop((e, file));
     std::env::set_current_dir("/").unwrap();
     std::fs::remove_dir_all(&root).ok();
 }

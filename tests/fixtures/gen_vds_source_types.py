@@ -8,19 +8,21 @@ another precision, bit offset, byte order, size or sign, some behind the
 N-bit filter, one in another file, one itself a virtual dataset. A row with
 no source reads back as the virtual dataset's fill value.
 
-The oracle the Rust tests compare against is the plain dataset
-`expected/<name>`: what libhdf5 reads from each virtual dataset into the
-virtual dataset's own datatype, converted to its native type. Reading in
-the dataset's own datatype matters: libhdf5 converts each source straight
-to the memory type (H5Dvirtual.c:2683), so a wider memory type would see
-source values the virtual datatype cannot hold. For the same reason a
-nested virtual dataset's oracle is its source's own-type values converted
-to its datatype.
+The oracles the Rust tests compare against are plain datasets:
+`expected/<name>`, what libhdf5 reads from each virtual dataset into the
+virtual dataset's own datatype, converted to its native type, and
+`wide/<name>`, what it reads into a native int64 or double. libhdf5 converts
+each source straight to the memory type (H5Dvirtual.c:3298 at eeba6ab8), a
+nested virtual dataset's sources included, so a wider memory type sees source
+values the virtual datatype cannot hold.
 
-Regenerate with (h5py over libhdf5):
+Regenerate with (h5py over libhdf5 1.14.6, whose file 2.0 also reads):
     cd tests/fixtures && python3 gen_vds_source_types.py
+and check another libhdf5 against the file with an argument "check".
 """
 import ctypes
+import re
+import sys
 
 import h5py
 import numpy as np
@@ -32,7 +34,11 @@ def libhdf5():
     """The libhdf5 h5py runs on, for the H5Tset_precision and
     H5Tset_offset h5py does not wrap."""
     with open("/proc/self/maps") as maps:
-        path = next(line.split()[-1] for line in maps if "/libhdf5.so" in line)
+        path = next(
+            line.split()[-1]
+            for line in maps
+            if re.search(r"/libhdf5(-[0-9a-f]+)?\.so", line)
+        )
     lib = ctypes.CDLL(path)
     for fn in (lib.H5Tset_precision, lib.H5Tset_offset):
         fn.argtypes = (ctypes.c_int64, ctypes.c_size_t)
@@ -164,26 +170,22 @@ def own_type_values(h5, name):
     dsid = h5[name].id
     tid = dsid.get_type()
     n = int(np.prod(dsid.shape))
-    if name in NESTED:
-        inner, inner_tid = own_type_values(h5, NESTED[name][2])
-        buf = np.zeros(n * max(tid.get_size(), inner_tid.get_size()), dtype=np.uint8)
-        buf[: inner.size] = inner
-        h5py.h5t.convert(inner_tid, tid, n, buf)
-        return buf[: n * tid.get_size()], tid
     buf = np.empty(n * tid.get_size(), dtype=np.uint8)
     dsid.read(h5py.h5s.ALL, h5py.h5s.ALL, buf, mtype=tid)
     return buf, tid
 
 
-def record_expected(h5, name):
+def oracles(h5, name):
+    """`expected/<name>` and `wide/<name>` of virtual dataset `name`."""
     raw, tid = own_type_values(h5, name)
     out = np.empty(h5[name].shape, dtype=native(tid))
     buf = np.zeros(max(raw.size, out.nbytes), dtype=np.uint8)
     buf[: raw.size] = raw
     h5py.h5t.convert(tid, h5py.h5t.py_create(out.dtype), out.size, buf)
     out.flat[:] = np.frombuffer(buf[: out.nbytes].tobytes(), dtype=out.dtype)
-    h5.create_dataset(f"expected/{name}", data=out)
-    print(name, out.tolist())
+    wide = np.empty(h5[name].shape, dtype="f8" if tid.get_class() == T.FLOAT else "i8")
+    h5[name].id.read(h5py.h5s.ALL, h5py.h5s.ALL, wide, mtype=h5py.h5t.py_create(wide.dtype))
+    return out, wide
 
 
 def main():
@@ -201,7 +203,19 @@ def main():
             create_virtual(h5, name, *spec)
     with h5py.File("vds_source_types.h5", "r+") as h5:
         for name in list(VIRTUAL) + list(NESTED):
-            record_expected(h5, name)
+            out, wide = oracles(h5, name)
+            h5.create_dataset(f"expected/{name}", data=out)
+            h5.create_dataset(f"wide/{name}", data=wide)
+            print(name, out.tolist(), wide.tolist())
+    check()
+
+
+def check():
+    with h5py.File("vds_source_types.h5", "r") as h5:
+        for name in list(VIRTUAL) + list(NESTED):
+            out, wide = oracles(h5, name)
+            assert out.tobytes() == h5[f"expected/{name}"][...].tobytes(), name
+            assert wide.tobytes() == h5[f"wide/{name}"][...].tobytes(), name
         for name in REFUSED:
             try:
                 own_type_values(h5, name)
@@ -211,4 +225,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    check() if sys.argv[1:2] == ["check"] else main()

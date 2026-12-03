@@ -60,7 +60,7 @@ pub const MAX_SOHM_INDEXES: usize = 8;
 /// lookup3 over the *encoded* message body, seeded with the message type id.
 /// Two message classes that happen to encode identically therefore land on
 /// different records, which is what lets one index cover several classes.
-pub fn message_hash(body: &[u8], msg_type: u8) -> u32 {
+pub fn message_hash(body: &[u8], msg_type: u16) -> u32 {
     jenkins_lookup3(body, u32::from(msg_type))
 }
 
@@ -102,7 +102,7 @@ pub enum SohmRecordLocation {
     /// [`MSG_FLAG_SHAREABLE`]: crate::format::messages::MSG_FLAG_SHAREABLE
     InObjectHeader {
         /// Class of the message that holds the body.
-        msg_type: u8,
+        msg_type: u16,
         /// Its creation index within that header, which
         /// `H5O_msg_get_crt_index` reports as 0 for every class carrying
         /// `H5O_SHARE_IN_OHDR` — only the attribute class has a
@@ -134,7 +134,7 @@ impl SohmRecord {
                 buf.extend_from_slice(&self.hash.to_le_bytes());
                 // A reserved byte libhdf5 writes zero and never reads.
                 buf.push(0);
-                buf.push(msg_type);
+                buf.push(msg_type as u8);
                 buf.extend_from_slice(&index.to_le_bytes());
                 buf.extend_from_slice(&oh_addr.to_le_bytes()[..ctx.sizeof_addr as usize]);
             }
@@ -142,6 +142,53 @@ impl SohmRecord {
         buf.resize(size, 0);
         buf
     }
+
+    /// Decode one record (`H5SM__message_decode`, H5SMmessage.c:305).
+    pub fn decode(buf: &[u8], ctx: &FormatContext) -> FormatResult<Self> {
+        need(buf, record_size(ctx))?;
+        let hash = u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]);
+        let location = match buf[0] {
+            SOHM_IN_HEAP => SohmRecordLocation::InHeap {
+                ref_count: u32::from_le_bytes([buf[5], buf[6], buf[7], buf[8]]),
+                heap_id: buf[9..9 + SOHM_HEAP_ID_LEN]
+                    .try_into()
+                    .expect("record_size covers the heap ID"),
+            },
+            SOHM_IN_OH => SohmRecordLocation::InObjectHeader {
+                msg_type: u16::from(buf[6]),
+                index: u16::from_le_bytes([buf[7], buf[8]]),
+                oh_addr: read_uint(&buf[9..], ctx.sizeof_addr as usize),
+            },
+            other => {
+                return Err(FormatError::InvalidData(format!(
+                    "shared-message index record with location {other}"
+                )))
+            }
+        };
+        Ok(Self { hash, location })
+    }
+}
+
+/// The `count` records of a list index (`H5SM__cache_list_deserialize`,
+/// H5SMcache.c:525), after checking the checksum that follows them.
+pub fn decode_list(buf: &[u8], ctx: &FormatContext, count: usize) -> FormatResult<Vec<SohmRecord>> {
+    let size = record_size(ctx);
+    let end = 4 + count * size;
+    need(buf, end + 4)?;
+    if buf[..4] != SMLI_SIGNATURE {
+        return Err(FormatError::InvalidSignature);
+    }
+    let stored = u32::from_le_bytes([buf[end], buf[end + 1], buf[end + 2], buf[end + 3]]);
+    let computed = checksum_metadata(&buf[..end]);
+    if stored != computed {
+        return Err(FormatError::ChecksumMismatch {
+            expected: stored,
+            computed,
+        });
+    }
+    (0..count)
+        .map(|n| SohmRecord::decode(&buf[4 + n * size..], ctx))
+        .collect()
 }
 
 /// Space a list index occupies (`H5SM_LIST_SIZE`), which is sized for
@@ -434,7 +481,7 @@ impl SohmMasterTable {
 
     /// Address of the fractal heap holding shared messages of `msg_type`, as
     /// `H5SM_get_fheap_addr` resolves it.
-    pub fn heap_addr(&self, msg_type: u8) -> Option<u64> {
+    pub fn heap_addr(&self, msg_type: u16) -> Option<u64> {
         let flag = type_flag(msg_type)?;
         self.indexes
             .iter()
@@ -446,7 +493,7 @@ impl SohmMasterTable {
 /// The index bit for a message type (`H5SM__type_to_flag`). Only the five
 /// shareable types have one; the old fill-value message shares the new one's
 /// bit, matching upstream.
-pub fn type_flag(msg_type: u8) -> Option<u16> {
+pub fn type_flag(msg_type: u16) -> Option<u16> {
     let id = match msg_type {
         MSG_DATASPACE | MSG_DATATYPE | MSG_FILL_VALUE | MSG_FILTER_PIPELINE | MSG_ATTRIBUTE => {
             msg_type

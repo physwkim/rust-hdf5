@@ -37,7 +37,7 @@
 use crate::format::bytes::{read_le_addr, read_le_uint};
 use crate::format::messages::datatype::ReferenceKind;
 use crate::format::selection::Selection;
-use crate::format::{FormatContext, FormatError, FormatResult, UNDEF_ADDR};
+use crate::format::{FormatContext, FormatError, FormatResult, LibverBound, UNDEF_ADDR};
 
 /// The address a reference element leads with, or `None` when it names
 /// nothing.
@@ -322,6 +322,7 @@ pub fn encode_revised_blob(
     address: u64,
     target: &ReferenceTarget,
     extent_rank: usize,
+    low: LibverBound,
     ctx: &FormatContext,
 ) -> FormatResult<Vec<u8>> {
     let sa = ctx.sizeof_addr as usize;
@@ -333,10 +334,16 @@ pub fn encode_revised_blob(
         // `H5R__encode_region`: the serialized selection's length, then the
         // extent's rank, then the selection.
         ReferenceTarget::Region(selection) => {
-            let bytes = selection.encode()?;
+            let bytes = selection.encode_at(low)?;
             blob.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
             blob.extend_from_slice(&(extent_rank as u32).to_le_bytes());
             blob.extend_from_slice(&bytes);
+            // `H5R__create_region` sizes the reference under the default
+            // bound (H5Rint.c:240-242 at eeba6ab8); the selection encoded
+            // under the file's bound fills the front of that size, and libhdf5
+            // leaves the rest of it unspecified.
+            let reserved = selection.encode()?.len();
+            blob.resize(blob.len() + reserved.saturating_sub(bytes.len()), 0);
         }
         // `H5R__encode_string`: a 16-bit length, then the unterminated name.
         ReferenceTarget::Attribute(name) => {
@@ -458,12 +465,24 @@ fn decode_string(r: &mut Cursor<'_>) -> FormatResult<String> {
         .map_err(|_| FormatError::InvalidData("a string in a reference is not UTF-8".into()))
 }
 
+/// What `H5Rget_obj_name` answers for a reference's target: the search
+/// `H5G_get_name_by_addr` makes for its address (H5Gname.c:1085 at eeba6ab8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TargetPath {
+    /// The first path the search reaches the target by, absolute.
+    Named(String),
+    /// No path reaches it: a reference into a part of the file no link
+    /// leads to, or a stale one left by a deletion.
+    Unnamed,
+    /// The search fails before it reaches the target, with this reason: it
+    /// met an object header or a group's links it cannot read, or the file
+    /// the reference names does not open. Also the answer where the first
+    /// path holds a name that is not UTF-8, which libhdf5 gives as bytes.
+    SearchFailed(String),
+}
+
 /// One reference element, decoded and resolved against the file it came from.
-///
-/// `path` is the target's absolute path when the file's link structure names
-/// it, and `None` when nothing in the traversed structure points at that
-/// address — a reference into an untraversed part of the file, or a stale one
-/// left by a deletion. The address is reported either way.
+/// The address is reported whatever comes of naming it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Reference {
     /// An element naming no object: the undefined address libhdf5 writes for
@@ -475,8 +494,8 @@ pub enum Reference {
         address: u64,
         /// The file the target lives in; see [`Reference::file`].
         file: Option<String>,
-        /// Absolute path of the target.
-        path: Option<String>,
+        /// The path of the target.
+        path: TargetPath,
     },
     /// A dataset plus a selection over it — `H5R_DATASET_REGION1` or
     /// `H5R_DATASET_REGION2`.
@@ -485,8 +504,8 @@ pub enum Reference {
         address: u64,
         /// The file the target dataset lives in; see [`Reference::file`].
         file: Option<String>,
-        /// Absolute path of the target dataset.
-        path: Option<String>,
+        /// The path of the target dataset.
+        path: TargetPath,
         /// The selection the reference carries.
         selection: Selection,
     },
@@ -497,8 +516,8 @@ pub enum Reference {
         address: u64,
         /// The file that object lives in; see [`Reference::file`].
         file: Option<String>,
-        /// Absolute path of that object.
-        path: Option<String>,
+        /// The path of that object.
+        path: TargetPath,
         /// Name of the attribute.
         name: String,
     },
@@ -522,12 +541,22 @@ impl Reference {
         }
     }
 
-    /// The target's absolute path, when the file names it.
+    /// The target's absolute path, when the search for it names it; see
+    /// [`target_path`](Self::target_path) for why it does not.
     pub fn path(&self) -> Option<&str> {
+        match self.target_path()? {
+            TargetPath::Named(path) => Some(path),
+            TargetPath::Unnamed | TargetPath::SearchFailed(_) => None,
+        }
+    }
+
+    /// What the search for the target's path came to, or `None` for a null
+    /// reference.
+    pub fn target_path(&self) -> Option<&TargetPath> {
         match self {
             Self::Null => None,
             Self::Object { path, .. } | Self::Region { path, .. } | Self::Attr { path, .. } => {
-                path.as_deref()
+                Some(path)
             }
         }
     }
@@ -1030,7 +1059,8 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            encode_revised_blob(attr.address, &attr.target, 0, &ctx()).unwrap(),
+            encode_revised_blob(attr.address, &attr.target, 0, LibverBound::Earliest, &ctx())
+                .unwrap(),
             ATTR_BLOB
         );
 
@@ -1043,7 +1073,8 @@ mod tests {
             } = decode_revised_body(kind, false, golden, &ctx())
                 .unwrap()
                 .unwrap();
-            let blob = encode_revised_blob(address, &target, 2, &ctx()).unwrap();
+            let blob =
+                encode_revised_blob(address, &target, 2, LibverBound::Earliest, &ctx()).unwrap();
             // Token and rank are byte-identical; the selection is re-encoded.
             assert_eq!(blob[..9], golden[..9]);
             assert_eq!(blob[13..17], golden[13..17], "the extent rank");
@@ -1069,8 +1100,14 @@ mod tests {
 
         // `H5S_SEL_ALL` serializes without a rank, and the blob says one
         // anyway, because `H5R__encode_region` reads it from the dataspace.
-        let all =
-            encode_revised_blob(0xC3, &ReferenceTarget::Region(Selection::All), 3, &ctx()).unwrap();
+        let all = encode_revised_blob(
+            0xC3,
+            &ReferenceTarget::Region(Selection::All),
+            3,
+            LibverBound::Earliest,
+            &ctx(),
+        )
+        .unwrap();
         assert_eq!(u32::from_le_bytes(all[13..17].try_into().unwrap()), 3);
         assert_eq!(
             decode_revised_body(ReferenceKind::DatasetRegion2, false, &all, &ctx()).unwrap(),
@@ -1084,7 +1121,14 @@ mod tests {
         // An object reference's blob is the token alone; that is also the body
         // an `H5R_OBJECT2` element carries inline.
         assert_eq!(
-            encode_revised_blob(0xC3, &ReferenceTarget::Object, 0, &ctx()).unwrap(),
+            encode_revised_blob(
+                0xC3,
+                &ReferenceTarget::Object,
+                0,
+                LibverBound::Earliest,
+                &ctx()
+            )
+            .unwrap(),
             OBJ2_ELEMENT[2..11]
         );
     }

@@ -10,12 +10,12 @@
 //! version: 1 byte (0)
 //! reserved: 3 bytes
 //! data_size: sizeof_size bytes LE
-//! free_list_offset: sizeof_size bytes LE (0xFFFFFFFFFFFFFFFF = none)
+//! free_list_offset: sizeof_size bytes LE (1 = none)
 //! data_addr: sizeof_addr bytes LE
 //! ```
 
-use crate::format::bytes::read_le_uint as read_uint;
-use crate::format::{FormatError, FormatResult};
+use crate::format::bytes::{read_le_addr, read_le_uint as read_uint, to_usize};
+use crate::format::{FormatError, FormatResult, UNDEF_ADDR};
 
 /// The 4-byte local heap signature.
 pub const LOCAL_HEAP_SIGNATURE: [u8; 4] = *b"HEAP";
@@ -25,7 +25,8 @@ pub const LOCAL_HEAP_SIGNATURE: [u8; 4] = *b"HEAP";
 pub struct LocalHeapHeader {
     /// Total size of the data segment.
     pub data_size: u64,
-    /// Offset into the data segment of the first free block, or u64::MAX if none.
+    /// Offset into the data segment of the first free block, or
+    /// [`LOCAL_HEAP_FREE_NULL`] if none.
     pub free_list_offset: u64,
     /// File address of the data segment.
     pub data_addr: u64,
@@ -62,7 +63,14 @@ impl LocalHeapHeader {
         let free_list_offset = read_uint(&buf[pos..], sizeof_size);
         pos += sizeof_size;
 
-        let data_addr = read_uint(&buf[pos..], sizeof_addr);
+        if free_list_offset != LOCAL_HEAP_FREE_NULL && free_list_offset >= data_size {
+            return Err(FormatError::InvalidData("bad heap free list".into()));
+        }
+
+        let data_addr = read_le_addr(&buf[pos..], sizeof_addr);
+        if data_addr == UNDEF_ADDR {
+            return Err(FormatError::InvalidData("bad datablock address".into()));
+        }
 
         Ok(LocalHeapHeader {
             data_size,
@@ -76,6 +84,41 @@ impl LocalHeapHeader {
 /// free block", written in the header's free-list field. It is 1, not an
 /// undefined address, because 1 can never be a legal 8-aligned block offset.
 pub const LOCAL_HEAP_FREE_NULL: u64 = 1;
+
+/// Walk the free list starting at `head` through the heap's `data`, refusing
+/// it where `H5HL__fl_deserialize` (H5HLcache.c:217-277) does. libhdf5 loops
+/// forever on a cyclic list; this refuses one once it has visited more nodes
+/// than `data` has offsets.
+pub fn check_free_list(head: u64, data: &[u8], sizeof_size: usize) -> FormatResult<()> {
+    let bad = |what: &str| Err(FormatError::InvalidData(what.into()));
+    let len = data.len() as u64;
+    let ss = sizeof_size as u64;
+    let mut at = head;
+    let mut nodes = 0u64;
+    while at != LOCAL_HEAP_FREE_NULL {
+        if at > u64::MAX - 2 * ss {
+            return bad("decoded heap block address overflow");
+        }
+        if at + 2 * ss > len {
+            return bad("bad heap free list");
+        }
+        nodes += 1;
+        if nodes > len {
+            return bad("bad heap free list: cycle");
+        }
+        let node = &data[at as usize..];
+        let next = read_uint(node, sizeof_size);
+        if next == 0 {
+            return bad("free block size is zero?");
+        }
+        let size = read_uint(&node[sizeof_size..], sizeof_size);
+        if at.checked_add(size).is_none_or(|end| end > len) {
+            return bad("bad heap free list");
+        }
+        at = next;
+    }
+    Ok(())
+}
 
 /// `H5HL_ALIGN` (H5HLprivate.h:29): every heap object, and the data block
 /// itself, is a multiple of eight bytes long.
@@ -157,12 +200,11 @@ impl LocalHeapImage {
     }
 }
 
-/// Look up a null-terminated string in the heap data block by offset.
-///
-/// `heap_data` is the raw bytes of the local heap data segment.
-/// `offset` is the byte offset into that segment where the string starts.
-pub fn local_heap_get_string(heap_data: &[u8], offset: u64) -> FormatResult<String> {
-    let start = offset as usize;
+/// The heap data block from `offset` to its end, or the error
+/// `H5HL_offset_into` fails with for an offset past it (H5HL.c:391 at
+/// eeba6ab8).
+pub fn local_heap_offset_into(heap_data: &[u8], offset: u64) -> FormatResult<&[u8]> {
+    let start = to_usize(offset)?;
     if start >= heap_data.len() {
         return Err(FormatError::InvalidData(format!(
             "local heap offset {} out of range (heap size {})",
@@ -170,16 +212,25 @@ pub fn local_heap_get_string(heap_data: &[u8], offset: u64) -> FormatResult<Stri
             heap_data.len()
         )));
     }
+    Ok(&heap_data[start..])
+}
 
-    // Find the null terminator
-    let end = heap_data[start..]
-        .iter()
-        .position(|&b| b == 0)
-        .map(|p| start + p)
-        .unwrap_or(heap_data.len());
-
-    String::from_utf8(heap_data[start..end].to_vec())
+/// Look up a null-terminated string in the heap data block by offset.
+///
+/// `heap_data` is the raw bytes of the local heap data segment.
+/// `offset` is the byte offset into that segment where the string starts.
+pub fn local_heap_get_string(heap_data: &[u8], offset: u64) -> FormatResult<String> {
+    String::from_utf8(local_heap_get_bytes(heap_data, offset)?.to_vec())
         .map_err(|e| FormatError::InvalidData(format!("invalid UTF-8 in local heap string: {}", e)))
+}
+
+/// The bytes of the null-terminated string at `offset`, without its
+/// terminator: up to the end of the block if it has none, as
+/// `H5MM_strndup` bounds it.
+pub fn local_heap_get_bytes(heap_data: &[u8], offset: u64) -> FormatResult<&[u8]> {
+    let bytes = local_heap_offset_into(heap_data, offset)?;
+    let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
+    Ok(&bytes[..end])
 }
 
 // ======================================================================= tests
@@ -207,19 +258,19 @@ mod tests {
 
     #[test]
     fn decode_basic() {
-        let buf = build_heap_header(128, u64::MAX, 0x1000, 8, 8);
+        let buf = build_heap_header(128, LOCAL_HEAP_FREE_NULL, 0x1000, 8, 8);
         let hdr = LocalHeapHeader::decode(&buf, 8, 8).unwrap();
         assert_eq!(hdr.data_size, 128);
-        assert_eq!(hdr.free_list_offset, u64::MAX);
+        assert_eq!(hdr.free_list_offset, LOCAL_HEAP_FREE_NULL);
         assert_eq!(hdr.data_addr, 0x1000);
     }
 
     #[test]
     fn decode_4byte() {
-        let buf = build_heap_header(64, 0xFFFFFFFF, 0x800, 4, 4);
+        let buf = build_heap_header(64, 0x20, 0x800, 4, 4);
         let hdr = LocalHeapHeader::decode(&buf, 4, 4).unwrap();
         assert_eq!(hdr.data_size, 64);
-        assert_eq!(hdr.free_list_offset, 0xFFFFFFFF);
+        assert_eq!(hdr.free_list_offset, 0x20);
         assert_eq!(hdr.data_addr, 0x800);
     }
 
@@ -241,6 +292,69 @@ mod tests {
             LocalHeapHeader::decode(&buf, 8, 8).unwrap_err(),
             FormatError::InvalidVersion(1)
         ));
+    }
+
+    fn invalid_data(e: FormatError) -> String {
+        match e {
+            FormatError::InvalidData(s) => s,
+            e => panic!("{e:?}"),
+        }
+    }
+
+    /// `H5HL__hdr_deserialize` (H5HLcache.c:189, :200).
+    #[test]
+    fn a_header_refuses_a_free_list_head_past_its_data_and_an_undefined_data_address() {
+        for head in [64, u64::MAX] {
+            let buf = build_heap_header(64, head, 0x800, 8, 8);
+            let e = LocalHeapHeader::decode(&buf, 8, 8).unwrap_err();
+            assert_eq!(invalid_data(e), "bad heap free list");
+        }
+        let buf = build_heap_header(64, LOCAL_HEAP_FREE_NULL, 0xFFFF_FFFF, 4, 4);
+        let e = LocalHeapHeader::decode(&buf, 4, 4).unwrap_err();
+        assert_eq!(invalid_data(e), "bad datablock address");
+    }
+
+    /// A 64-byte block whose free list is a node at 16 (next 32, size 16) and
+    /// a node at 32 (`next`, size `size`).
+    fn two_free_nodes(next: u64, size: u64) -> Vec<u8> {
+        let mut data = vec![0u8; 64];
+        data[16..24].copy_from_slice(&32u64.to_le_bytes());
+        data[24..32].copy_from_slice(&16u64.to_le_bytes());
+        data[32..40].copy_from_slice(&next.to_le_bytes());
+        data[40..48].copy_from_slice(&size.to_le_bytes());
+        data
+    }
+
+    /// `H5HL__fl_deserialize` (H5HLcache.c:232-268).
+    #[test]
+    fn a_free_list_is_refused_where_libhdf5_refuses_it() {
+        let check = |head, data: &[u8]| check_free_list(head, data, 8).map_err(invalid_data);
+        assert_eq!(check(LOCAL_HEAP_FREE_NULL, &[]), Ok(()));
+        assert_eq!(check(16, &two_free_nodes(LOCAL_HEAP_FREE_NULL, 32)), Ok(()));
+        assert_eq!(
+            check(56, &two_free_nodes(1, 8)).unwrap_err(),
+            "bad heap free list"
+        );
+        assert_eq!(
+            check(16, &two_free_nodes(0, 32)).unwrap_err(),
+            "free block size is zero?"
+        );
+        assert_eq!(
+            check(16, &two_free_nodes(1, 33)).unwrap_err(),
+            "bad heap free list"
+        );
+        assert_eq!(
+            check(16, &two_free_nodes(1, u64::MAX)).unwrap_err(),
+            "bad heap free list"
+        );
+        assert_eq!(
+            check(u64::MAX - 8, &two_free_nodes(1, 8)).unwrap_err(),
+            "decoded heap block address overflow"
+        );
+        assert_eq!(
+            check(16, &two_free_nodes(16, 16)).unwrap_err(),
+            "bad heap free list: cycle"
+        );
     }
 
     #[test]

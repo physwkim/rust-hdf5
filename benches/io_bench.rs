@@ -4,7 +4,7 @@ use rust_hdf5::H5File;
 fn bench_contiguous_write(c: &mut Criterion) {
     let mut group = c.benchmark_group("contiguous_write");
     for &n in &[1_000, 10_000, 100_000, 1_000_000] {
-        group.throughput(Throughput::Bytes((n * 8) as u64));
+        group.throughput(Throughput::Bytes(n * 8));
         group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, &n| {
             let data: Vec<f64> = (0..n).map(|i| i as f64).collect();
             b.iter(|| {
@@ -33,7 +33,7 @@ fn bench_contiguous_read(c: &mut Criterion) {
             file.close().unwrap();
         }
 
-        group.throughput(Throughput::Bytes((n * 8) as u64));
+        group.throughput(Throughput::Bytes(n * 8));
         group.bench_with_input(BenchmarkId::from_parameter(n), &n, |b, _| {
             b.iter(|| {
                 let file = H5File::open(&path).unwrap();
@@ -52,7 +52,7 @@ fn bench_chunked_write(c: &mut Criterion) {
     for &nframes in &[10, 100, 1000] {
         let ncols = 100;
         let total_bytes = nframes * ncols * 8;
-        group.throughput(Throughput::Bytes(total_bytes as u64));
+        group.throughput(Throughput::Bytes(total_bytes));
         group.bench_with_input(
             BenchmarkId::from_parameter(nframes),
             &nframes,
@@ -88,7 +88,7 @@ fn bench_compressed_write(c: &mut Criterion) {
     for &nframes in &[10, 100] {
         let ncols = 100;
         let total_bytes = nframes * ncols * 8;
-        group.throughput(Throughput::Bytes(total_bytes as u64));
+        group.throughput(Throughput::Bytes(total_bytes));
         group.bench_with_input(
             BenchmarkId::from_parameter(nframes),
             &nframes,
@@ -137,18 +137,18 @@ fn bench_compressed_read(c: &mut Criterion) {
             let file = H5File::create(&path).unwrap();
             let ds = file
                 .new_dataset::<f64>()
-                .shape([0, ncols])
-                .chunk(&[1, ncols])
-                .max_shape(&[None, Some(ncols)])
+                .shape([0, ncols as u64])
+                .chunk(&[1, ncols as u64])
+                .max_shape(&[None, Some(ncols as u64)])
                 .deflate(6)
                 .create("stream")
                 .unwrap();
             for frame in 0..nframes {
                 let vals: Vec<f64> = (0..ncols).map(|i| (frame * ncols + i) as f64).collect();
                 let raw: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-                ds.write_chunk(frame, &raw).unwrap();
+                ds.write_chunk(frame as u64, &raw).unwrap();
             }
-            ds.extend(&[nframes, ncols]).unwrap();
+            ds.extend(&[nframes as u64, ncols as u64]).unwrap();
             file.close().unwrap();
         }
 
@@ -185,9 +185,9 @@ fn bench_compressed_write_raw(c: &mut Criterion) {
                     let file = H5File::create(&path).unwrap();
                     let ds = file
                         .new_dataset::<f64>()
-                        .shape([nframes, ncols])
-                        .chunk(&[1, ncols])
-                        .max_shape(&[None, Some(ncols)])
+                        .shape([nframes as u64, ncols as u64])
+                        .chunk(&[1, ncols as u64])
+                        .max_shape(&[None, Some(ncols as u64)])
                         .deflate(6)
                         .create("stream")
                         .unwrap();
@@ -221,8 +221,8 @@ fn bench_compressed_write_raw_fixed(c: &mut Criterion) {
                     // No max_shape -> no unlimited dim -> fixed-array index.
                     let ds = file
                         .new_dataset::<f64>()
-                        .shape([nframes, ncols])
-                        .chunk(&[1, ncols])
+                        .shape([nframes as u64, ncols as u64])
+                        .chunk(&[1, ncols as u64])
                         .deflate(6)
                         .create("grid")
                         .unwrap();

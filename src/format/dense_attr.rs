@@ -19,24 +19,24 @@
 
 use crate::format::checksum::checksum_metadata;
 use crate::format::chunk_index::btree_v2::{
-    build_index as build_btree_v2_index, collect_btree_v2_records, Bt2Header, BT2_TYPE_ATTR_CORDER,
-    BT2_TYPE_ATTR_NAME,
+    build_index as build_btree_v2_index, read_btree_v2_nodes, Bt2Header, Bt2Nodes,
+    BT2_TYPE_ATTR_CORDER, BT2_TYPE_ATTR_NAME,
 };
 use crate::format::creation_order::CreationOrder;
-use crate::format::fractal_heap::{
-    collect_managed_blocks, read_heap_object, FractalHeapHeader, HeapId, HeapParams,
-};
+use crate::format::fractal_heap::{collect_readable_blocks, FractalHeapHeader, HeapId, HeapParams};
 use crate::format::fractal_heap_write::{build_heap, HeapBlock};
 use crate::format::messages::attr_info::{
     next_creation_index, AttributeInfoMessage, MAX_CREATION_ORDER_INDEX,
 };
 use crate::format::messages::attribute::AttributeEntry;
 use crate::format::messages::MSG_FLAG_SHARED;
+use crate::format::sohm::{SharedMessagePointer, SOHM_HEAP_ID_LEN};
 use crate::format::{BlockReader, FormatContext, FormatError, FormatResult, UNDEF_ADDR};
 
 /// Length of the fractal-heap ID embedded in a dense-attribute name record
-/// (`H5O_FHEAP_ID_LEN`).
-const FHEAP_ID_LEN: usize = 8;
+/// (`H5O_FHEAP_ID_LEN`), the same ID a shared record holds for the
+/// shared-message heap.
+const FHEAP_ID_LEN: usize = SOHM_HEAP_ID_LEN;
 
 /// A name-index record: heap ID, message flags, creation order, name hash.
 /// 17 bytes on disk (`H5A__dense_btree2_name_encode`).
@@ -72,8 +72,110 @@ pub fn read_dense_attributes<R: BlockReader>(
     ctx: &FormatContext,
     reader: &mut R,
 ) -> FormatResult<Vec<AttributeEntry>> {
+    read_dense_attribute_records(ainfo, ctx, reader)?
+        .whole()?
+        .into_iter()
+        .map(|r| {
+            if r.shared {
+                return Err(FormatError::UnsupportedFeature(
+                    "shared (SOHM) dense attribute without the file's shared message table".into(),
+                ));
+            }
+            Ok(AttributeEntry::parse(&r.stored, ctx)?.with_creation_index(r.corder))
+        })
+        .collect()
+}
+
+/// One dense attribute as its name record stores it, in the form an object
+/// header message takes: the body, or when `shared`, a pointer into the
+/// file's shared-message heap.
+pub(crate) struct DenseAttributeRecord {
+    pub stored: Vec<u8>,
+    pub shared: bool,
+    pub corder: Option<u16>,
+    pub hash: u32,
+}
+
+/// A name-index record whose heap object did not read, and why.
+pub(crate) struct UnreadRecord {
+    pub hash: u32,
+    pub error: FormatError,
+}
+
+/// What an object's dense attribute storage yields once the header of its
+/// name index has read, which is all the count needs (`H5A__get_ainfo`,
+/// H5Aint.c:2018-2023 at eeba6ab8).
+pub(crate) enum DenseAttributeRecords {
+    /// Each record of the nodes that read, in name-index (hash) order. A
+    /// lookup reads the heap object of a record only when its hash is the one
+    /// sought (H5Abtree2.c:263 at eeba6ab8), and only the nodes on its way.
+    Records {
+        records: Vec<Result<DenseAttributeRecord, UnreadRecord>>,
+        /// The name index's nodes, holding each record by its position in
+        /// `records`.
+        index: Bt2Nodes,
+        /// How many records the name index's header counts.
+        count: u64,
+        /// Whether a heap block that did not read failed its checksum.
+        torn: bool,
+    },
+    /// `count` records no lookup reaches: the heap header did not read, and
+    /// every lookup opens it first (H5Adense.c:341 at eeba6ab8).
+    Unreachable { count: u64, error: FormatError },
+}
+
+impl DenseAttributeRecords {
+    /// Every record, or the first that did not read.
+    pub(crate) fn whole(self) -> FormatResult<Vec<DenseAttributeRecord>> {
+        match self {
+            Self::Records { records, index, .. } => {
+                index.whole()?;
+                records
+                    .into_iter()
+                    .map(|r| r.map_err(|u| u.error))
+                    .collect()
+            }
+            Self::Unreachable { error, .. } => Err(error),
+        }
+    }
+
+    /// Whether a part that did not read failed its checksum, which a SWMR
+    /// reader reads again (`H5C__load_entry`).
+    pub(crate) fn checksum_mismatch(&self) -> bool {
+        let torn = |e: &FormatError| matches!(e, FormatError::ChecksumMismatch { .. });
+        match self {
+            Self::Records {
+                records,
+                index,
+                torn: blocks,
+                ..
+            } => {
+                *blocks
+                    || index.checksum_mismatch()
+                    || records
+                        .iter()
+                        .any(|r| r.as_ref().is_err_and(|u| torn(&u.error)))
+            }
+            Self::Unreachable { error, .. } => torn(error),
+        }
+    }
+}
+
+/// [`read_dense_attributes`] short of decoding: each attribute message as
+/// stored, with the creation index its record names. Fails only where the
+/// name index's header does not read.
+pub(crate) fn read_dense_attribute_records<R: BlockReader>(
+    ainfo: &AttributeInfoMessage,
+    ctx: &FormatContext,
+    reader: &mut R,
+) -> FormatResult<DenseAttributeRecords> {
     if !ainfo.is_dense() {
-        return Ok(Vec::new());
+        return Ok(DenseAttributeRecords::Records {
+            records: Vec::new(),
+            index: Bt2Nodes::default(),
+            count: 0,
+            torn: false,
+        });
     }
     if ainfo.name_btree_address == UNDEF_ADDR {
         return Err(FormatError::InvalidData(
@@ -81,13 +183,7 @@ pub fn read_dense_attributes<R: BlockReader>(
         ));
     }
 
-    // The heap header's on-disk size depends only on the address/length
-    // widths, so a generous prefix read covers it.
-    let heap_buf = reader.read_block(ainfo.fractal_heap_address, 512)?;
-    let heap = FractalHeapHeader::decode(&heap_buf, ctx)?;
-    let blocks = collect_managed_blocks(&heap, ctx, reader)?;
-
-    let bt2_buf = reader.read_block(ainfo.name_btree_address, 256)?;
+    let bt2_buf = reader.read_block(ainfo.name_btree_address, Bt2Header::disk_size(ctx) as u64)?;
     let bt2 = Bt2Header::decode(&bt2_buf, ctx)?;
     if bt2.record_type != BT2_TYPE_ATTR_NAME {
         return Err(FormatError::InvalidData(format!(
@@ -102,29 +198,60 @@ pub fn read_dense_attributes<R: BlockReader>(
         )));
     }
 
-    let records = collect_btree_v2_records(&bt2, ctx, reader)?;
+    let unreachable = |error| DenseAttributeRecords::Unreachable {
+        count: bt2.total_num_records,
+        error,
+    };
+    let heap = match FractalHeapHeader::read(ainfo.fractal_heap_address, ctx, reader) {
+        Ok(heap) => heap,
+        Err(e) => return Ok(unreachable(e)),
+    };
+    let mut index = read_btree_v2_nodes(&bt2, ctx, reader);
+    let records = std::mem::take(&mut index.records);
+    let blocks = collect_readable_blocks(&heap, ctx, reader);
     let rec_size = bt2.record_size as usize;
     let mut attrs = Vec::with_capacity(records.len() / rec_size);
     for rec in records.chunks_exact(rec_size) {
-        // A shared attribute message lives in the file's shared-message heap
-        // rather than this object's; decoding its heap ID against this heap
-        // would read unrelated bytes.
-        if rec[FHEAP_ID_LEN] & MSG_FLAG_SHARED != 0 {
-            return Err(FormatError::UnsupportedFeature(
-                "shared (SOHM) dense attribute".into(),
-            ));
-        }
-        let id = HeapId::parse(&rec[..FHEAP_ID_LEN], &heap, ctx)?;
-        let bytes = read_heap_object(&id, &heap, ctx, &blocks, reader)?;
+        // A shared record's ID names the file's shared-message heap, not this
+        // object's (`H5A__dense_iterate_bt2_cb`).
+        let id: [u8; FHEAP_ID_LEN] = rec[..FHEAP_ID_LEN]
+            .try_into()
+            .expect("record length checked");
+        let shared = rec[FHEAP_ID_LEN] & MSG_FLAG_SHARED != 0;
+        let stored = if shared {
+            Ok(SharedMessagePointer::encode_sohm(id))
+        } else {
+            HeapId::parse(&id, &heap, ctx).and_then(|id| blocks.object(&id, &heap, ctx, reader))
+        };
         let corder = u32::from_le_bytes([
             rec[FHEAP_ID_LEN + 1],
             rec[FHEAP_ID_LEN + 2],
             rec[FHEAP_ID_LEN + 3],
             rec[FHEAP_ID_LEN + 4],
         ]);
-        attrs.push(AttributeEntry::parse(&bytes, ctx)?.with_creation_index(decoded_corder(corder)));
+        let hash = u32::from_le_bytes([
+            rec[FHEAP_ID_LEN + 5],
+            rec[FHEAP_ID_LEN + 6],
+            rec[FHEAP_ID_LEN + 7],
+            rec[FHEAP_ID_LEN + 8],
+        ]);
+        attrs.push(
+            stored
+                .map(|stored| DenseAttributeRecord {
+                    stored,
+                    shared,
+                    corder: decoded_corder(corder),
+                    hash,
+                })
+                .map_err(|error| UnreadRecord { hash, error }),
+        );
     }
-    Ok(attrs)
+    Ok(DenseAttributeRecords::Records {
+        records: attrs,
+        index,
+        count: bt2.total_num_records,
+        torn: blocks.checksum_mismatch(),
+    })
 }
 
 /// The creation index a record's corder field names, or `None` when it holds
@@ -167,18 +294,82 @@ pub fn build_dense_attributes(
     order: CreationOrder,
     alloc: &mut dyn FnMut(u64) -> u64,
 ) -> FormatResult<DenseAttributeStorage> {
-    let objects: Vec<Vec<u8>> = attrs.iter().map(|a| a.encode(ctx)).collect();
-    let heap = build_heap(&HeapParams::object_header(), ctx, &objects, alloc)?;
+    let items: Vec<DenseAttributeItem<'_>> = attrs
+        .iter()
+        .map(|a| DenseAttributeItem::of(a, DenseAttributeBody::Literal(a.encode(ctx))))
+        .collect();
+    build_dense_attribute_bodies(&items, ctx, order, next_creation_index(attrs), alloc)
+}
+
+/// Where a dense record finds its attribute's message.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum DenseAttributeBody {
+    /// In the object's own dense heap.
+    Literal(Vec<u8>),
+    /// In the file's shared-message heap, under this heap ID.
+    Shared([u8; FHEAP_ID_LEN]),
+}
+
+/// One record of a dense store: the hash it is filed under, the name that
+/// breaks a tie between equal hashes, its creation index and its message. A
+/// record carried as stored because its message does not decode has no name,
+/// and a hash no other record has.
+pub(crate) struct DenseAttributeItem<'a> {
+    pub hash: u32,
+    pub name: Option<&'a str>,
+    pub creation_index: Option<u16>,
+    pub body: DenseAttributeBody,
+}
+
+impl<'a> DenseAttributeItem<'a> {
+    pub(crate) fn of(attr: &'a AttributeEntry, body: DenseAttributeBody) -> Self {
+        Self {
+            hash: name_hash(attr.name()),
+            name: Some(attr.name()),
+            creation_index: attr.creation_index(),
+            body,
+        }
+    }
+}
+
+/// [`build_dense_attributes`] storing each of `items`, with
+/// `max_creation_index` the object's running counter when it tracks creation
+/// order.
+pub(crate) fn build_dense_attribute_bodies(
+    items: &[DenseAttributeItem<'_>],
+    ctx: &FormatContext,
+    order: CreationOrder,
+    max_creation_index: u16,
+    alloc: &mut dyn FnMut(u64) -> u64,
+) -> FormatResult<DenseAttributeStorage> {
+    let literals: Vec<Vec<u8>> = items
+        .iter()
+        .filter_map(|item| match &item.body {
+            DenseAttributeBody::Literal(body) => Some(body.clone()),
+            DenseAttributeBody::Shared(_) => None,
+        })
+        .collect();
+    let heap = build_heap(&HeapParams::object_header(), None, ctx, &literals, alloc)?;
+    let mut heap_ids = heap.ids.iter();
+    let stored: Vec<(&[u8], u8)> = items
+        .iter()
+        .map(|item| match &item.body {
+            DenseAttributeBody::Literal(_) => (
+                heap_ids
+                    .next()
+                    .expect("one heap ID per literal body")
+                    .as_slice(),
+                0,
+            ),
+            DenseAttributeBody::Shared(id) => (id.as_slice(), MSG_FLAG_SHARED),
+        })
+        .collect();
 
     // `H5A__dense_btree2_name_compare` orders on the hash and breaks ties by
     // strcmp of the name pulled back out of the heap, so a bulk load has to
     // sort the same way or a lookup walking the tree misses records.
-    let mut by_name: Vec<usize> = (0..attrs.len()).collect();
-    by_name.sort_by(|&a, &b| {
-        name_hash(attrs[a].name())
-            .cmp(&name_hash(attrs[b].name()))
-            .then_with(|| attrs[a].name().cmp(attrs[b].name()))
-    });
+    let mut by_name: Vec<usize> = (0..items.len()).collect();
+    by_name.sort_by_key(|&i| (items[i].hash, items[i].name));
 
     // Each attribute states its own creation index; nothing here derives one
     // from a position. Without tracking — or for an attribute that carries no
@@ -186,7 +377,7 @@ pub fn build_dense_attributes(
     // gets the "no creation index" sentinel `H5O_MAX_CRT_ORDER_IDX` the
     // library writes in that case.
     let corder = |i: usize| -> u32 {
-        match (order.is_tracked(), attrs[i].creation_index()) {
+        match (order.is_tracked(), items[i].creation_index) {
             (true, Some(idx)) => u32::from(idx),
             _ => u32::from(MAX_CREATION_ORDER_INDEX),
         }
@@ -194,11 +385,10 @@ pub fn build_dense_attributes(
 
     let mut records = Vec::with_capacity(by_name.len() * NAME_RECORD_LEN);
     for &i in &by_name {
-        records.extend_from_slice(&heap.ids[i]);
-        // Nothing here is a shared (SOHM) message.
-        records.push(0);
+        records.extend_from_slice(stored[i].0);
+        records.push(stored[i].1);
         records.extend_from_slice(&corder(i).to_le_bytes());
-        records.extend_from_slice(&name_hash(attrs[i].name()).to_le_bytes());
+        records.extend_from_slice(&items[i].hash.to_le_bytes());
     }
 
     let mut blocks = heap.blocks;
@@ -216,12 +406,12 @@ pub fn build_dense_attributes(
     // index itself — a bulk load in any other order is a tree a lookup walks
     // straight past.
     let corder_bt2_addr = order.is_indexed().then(|| {
-        let mut by_corder: Vec<usize> = (0..attrs.len()).collect();
+        let mut by_corder: Vec<usize> = (0..items.len()).collect();
         by_corder.sort_by_key(|&i| corder(i));
-        let mut records = Vec::with_capacity(attrs.len() * CORDER_RECORD_LEN);
+        let mut records = Vec::with_capacity(items.len() * CORDER_RECORD_LEN);
         for &i in &by_corder {
-            records.extend_from_slice(&heap.ids[i]);
-            records.push(0);
+            records.extend_from_slice(stored[i].0);
+            records.push(stored[i].1);
             records.extend_from_slice(&corder(i).to_le_bytes());
         }
         build_index(
@@ -236,11 +426,7 @@ pub fn build_dense_attributes(
 
     Ok(DenseAttributeStorage {
         ainfo: AttributeInfoMessage {
-            // `H5O__attr_create` post-increments `ainfo->max_crt_idx`, so it
-            // is one past the largest index in use — not the attribute count,
-            // which is the same number only while no index has ever been
-            // skipped.
-            max_creation_index: order.is_tracked().then(|| next_creation_index(attrs)),
+            max_creation_index: order.is_tracked().then_some(max_creation_index),
             fractal_heap_address: heap.header_addr,
             name_btree_address: bt2_addr,
             creation_order_btree_address: corder_bt2_addr,
@@ -278,13 +464,14 @@ fn build_index(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::chunk_index::btree_v2::collect_btree_v2_records;
     use crate::format::messages::attribute::AttributeMessage;
     use crate::format::messages::datatype::DatatypeMessage;
 
     struct SliceReader<'a>(&'a [u8]);
 
     impl BlockReader for SliceReader<'_> {
-        fn read_block(&mut self, offset: u64, len: usize) -> FormatResult<Vec<u8>> {
+        fn read_block(&mut self, offset: u64, len: u64) -> FormatResult<Vec<u8>> {
             let start = offset as usize;
             if start > self.0.len() {
                 return Err(FormatError::BufferTooShort {
@@ -292,7 +479,7 @@ mod tests {
                     available: self.0.len(),
                 });
             }
-            let end = (start + len).min(self.0.len());
+            let end = (start + len as usize).min(self.0.len());
             Ok(self.0[start..end].to_vec())
         }
     }
@@ -332,7 +519,7 @@ mod tests {
     }
 
     impl BlockReader for MemFile {
-        fn read_block(&mut self, offset: u64, len: usize) -> FormatResult<Vec<u8>> {
+        fn read_block(&mut self, offset: u64, len: u64) -> FormatResult<Vec<u8>> {
             let start = offset as usize;
             if start > self.bytes.len() {
                 return Err(FormatError::BufferTooShort {
@@ -340,7 +527,7 @@ mod tests {
                     available: self.bytes.len(),
                 });
             }
-            let end = (start + len).min(self.bytes.len());
+            let end = (start + len as usize).min(self.bytes.len());
             Ok(self.bytes[start..end].to_vec())
         }
     }

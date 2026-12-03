@@ -166,7 +166,7 @@ fn shared_messages_dense_attributes_and_a_spilling_root_finalize_together() {
         .map(|i| {
             let ds = file
                 .new_dataset::<i32>()
-                .shape([8usize])
+                .shape([8u64])
                 .create(&format!("shared{i}"))
                 .unwrap();
             ds.write_raw(&(0..8i32).map(|j| i * 10 + j).collect::<Vec<_>>())
@@ -193,7 +193,7 @@ fn shared_messages_dense_attributes_and_a_spilling_root_finalize_together() {
     // once the allocation phase has run.
     let neighbours = datasets[0]
         .new_attr::<u64>()
-        .shape([2usize])
+        .shape([2u64])
         .create("neighbours")
         .unwrap();
     neighbours

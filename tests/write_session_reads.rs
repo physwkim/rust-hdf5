@@ -105,7 +105,7 @@ fn every_chunk_index_reads_back_in_the_session() {
     let dir = tmp_dir("index");
     let path = dir.join("f.h5");
     let file = H5File::create(&path).unwrap();
-    let make = |name: &str, shape: &[usize], chunk: &[usize], max: Option<&[Option<usize>]>| {
+    let make = |name: &str, shape: &[u64], chunk: &[u64], max: Option<&[Option<u64>]>| {
         let mut b = file.new_dataset::<i32>().shape(shape).chunk(chunk);
         if let Some(max) = max {
             b = b.max_shape(max);
@@ -315,8 +315,8 @@ fn virtual_datasets_read_their_sources_in_the_session() {
     let vds = file
         .new_dataset::<i32>()
         .shape([8])
-        .virtual_mapping(block(0, 4), ".", "local", Selection::All)
-        .virtual_mapping(block(4, 4), "src.h5", "data", Selection::All)
+        .virtual_mapping(block(0, 4), ".", "local", [4u64], Selection::All)
+        .virtual_mapping(block(4, 4), "src.h5", "data", [4u64], Selection::All)
         .create("v")
         .unwrap();
 
@@ -338,6 +338,48 @@ fn virtual_datasets_read_their_sources_in_the_session() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A virtual dataset holds the open of each source it has read
+/// (H5Dvirtual.c:901-902), and a later open of that source joins it, so it
+/// may not disagree about the external file prefix (H5Dint.c:1533-1545).
+/// Measured under libhdf5 1.14.6 and 2.0.0, read-only and `r+`: with `v`
+/// open and read, opening `x` under a prefix is refused, and allowed once `v`
+/// is closed.
+#[test]
+fn an_open_of_a_source_joins_the_open_a_virtual_dataset_holds_in_the_session() {
+    let dir = tmp_dir("vds_source_join");
+    let file = H5File::create(dir.join("main.h5")).unwrap();
+    file.new_dataset::<i32>()
+        .shape([4])
+        .create("x")
+        .unwrap()
+        .write_raw(&seq(4, 0))
+        .unwrap();
+    drop(
+        file.new_dataset::<i32>()
+            .shape([4])
+            .virtual_mapping(Selection::All, ".", "x", [4u64], Selection::All)
+            .create("v")
+            .unwrap(),
+    );
+    let far = || DatasetAccess::new().efile_prefix(dir.join("far").display().to_string());
+    let v = file.dataset("v").unwrap();
+    assert_eq!(v.read_raw::<i32>().unwrap(), seq(4, 0));
+    assert!(
+        file.dataset_with("x", far()).is_err(),
+        "`v` holds the open of `x`, which disagrees about the prefix"
+    );
+    drop(v);
+    assert_eq!(
+        file.dataset_with("x", far())
+            .unwrap()
+            .read_raw::<i32>()
+            .unwrap(),
+        seq(4, 0)
+    );
+    file.close().unwrap();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// The first open's printf gap holds for every handle until the last one
 /// goes (H5Dvirtual.c:2178-2188), whichever handle does the reading.
 #[test]
@@ -346,7 +388,7 @@ fn the_first_open_of_a_virtual_dataset_fixes_its_gap_in_the_session() {
     let file = H5File::create(dir.join("main.h5")).unwrap();
     for (b, base) in [(0, 0i32), (1, 100), (3, 300)] {
         file.new_dataset::<i32>()
-            .shape([2usize])
+            .shape([2u64])
             .create(&format!("block{b}"))
             .unwrap()
             .write_raw(&[base, base + 1])
@@ -363,10 +405,10 @@ fn the_first_open_of_a_virtual_dataset_fixes_its_gap_in_the_session() {
     };
     drop(
         file.new_dataset::<i32>()
-            .shape([1usize, 2])
+            .shape([1u64, 2])
             .max_shape(&[None, Some(2)])
             .fill_value(-7i32)
-            .virtual_mapping(rows, ".", "block%b", Selection::All)
+            .virtual_mapping(rows, ".", "block%b", [2u64], Selection::All)
             .create("vds")
             .unwrap(),
     );
@@ -376,7 +418,10 @@ fn the_first_open_of_a_virtual_dataset_fixes_its_gap_in_the_session() {
     {
         let a = file.dataset_with("vds", gap(0)).unwrap();
         let b = file.dataset_with("vds", gap(1)).unwrap();
-        assert_eq!((a.shape(), b.shape()), (vec![2, 2], vec![2, 2]));
+        assert_eq!(
+            (a.shape().unwrap(), b.shape().unwrap()),
+            (vec![2, 2], vec![2, 2])
+        );
         assert_eq!(b.read_raw::<i32>().unwrap(), two);
         assert_eq!(a.read_raw::<i32>().unwrap(), two);
         assert_eq!(b.read_raw::<i32>().unwrap(), two);
@@ -384,20 +429,23 @@ fn the_first_open_of_a_virtual_dataset_fixes_its_gap_in_the_session() {
     {
         let c = file.dataset_with("vds", gap(1)).unwrap();
         let d = file.dataset_with("vds", gap(0)).unwrap();
-        assert_eq!((c.shape(), d.shape()), (vec![4, 2], vec![4, 2]));
+        assert_eq!(
+            (c.shape().unwrap(), d.shape().unwrap()),
+            (vec![4, 2], vec![4, 2])
+        );
         assert_eq!(d.read_raw::<i32>().unwrap(), four);
         assert_eq!(c.read_raw::<i32>().unwrap(), four);
     }
     let e = file.dataset_with("vds", gap(0)).unwrap();
-    assert_eq!(e.shape(), [2, 2]);
+    assert_eq!(e.shape().unwrap(), [2, 2]);
     assert_eq!(e.read_raw::<i32>().unwrap(), two);
     file.new_dataset::<i32>()
-        .shape([2usize])
+        .shape([2u64])
         .create("block2")
         .unwrap()
         .write_raw(&[200, 201])
         .unwrap();
-    assert_eq!(e.shape(), [4, 2]);
+    assert_eq!(e.shape().unwrap(), [4, 2]);
     assert_eq!(
         e.read_raw::<i32>().unwrap(),
         [0, 1, 100, 101, 200, 201, 300, 301]
@@ -423,7 +471,7 @@ fn a_virtual_read_sees_the_session_through_nested_sources() {
         drop(
             file.new_dataset::<i32>()
                 .shape([4])
-                .virtual_mapping(Selection::All, ".", source, Selection::All)
+                .virtual_mapping(Selection::All, ".", source, [4u64], Selection::All)
                 .create(name)
                 .unwrap(),
         );
@@ -447,7 +495,7 @@ fn a_source_in_another_file_that_points_back_reads_the_session() {
             other
                 .new_dataset::<i32>()
                 .shape([4])
-                .virtual_mapping(Selection::All, "main.h5", "local", Selection::All)
+                .virtual_mapping(Selection::All, "main.h5", "local", [4u64], Selection::All)
                 .create("back")
                 .unwrap(),
         );
@@ -465,7 +513,7 @@ fn a_source_in_another_file_that_points_back_reads_the_session() {
     let v = file
         .new_dataset::<i32>()
         .shape([4])
-        .virtual_mapping(Selection::All, "other.h5", "back", Selection::All)
+        .virtual_mapping(Selection::All, "other.h5", "back", [4u64], Selection::All)
         .create("v")
         .unwrap();
     assert_eq!(v.read_raw::<i32>().unwrap(), seq(4, 10));
@@ -474,6 +522,91 @@ fn a_source_in_another_file_that_points_back_reads_the_session() {
     drop((local, v));
     file.close().unwrap();
     assert_closed_reads(&path, &[("v", vec![-1, -2, 12, 13])]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_source_named_through_an_external_link_back_reads_the_session() {
+    let dir = tmp_dir("vds_elink_back");
+    {
+        let other = H5File::create(dir.join("other.h5")).unwrap();
+        other
+            .create_external_link("lnk", "main.h5", "/local")
+            .unwrap();
+        other.close().unwrap();
+    }
+    let path = dir.join("main.h5");
+    let file = H5File::create(&path).unwrap();
+    let local = file
+        .new_dataset::<i32>()
+        .shape([4])
+        .chunk(&[2])
+        .create("local")
+        .unwrap();
+    local.write_raw(&seq(4, 10)).unwrap();
+    let v = file
+        .new_dataset::<i32>()
+        .shape([4])
+        .virtual_mapping(Selection::All, "other.h5", "lnk", [4u64], Selection::All)
+        .create("v")
+        .unwrap();
+    assert_eq!(v.read_raw::<i32>().unwrap(), seq(4, 10));
+    local.write_slice(&[0], &[2], &[-1, -2]).unwrap();
+    assert_eq!(v.read_raw::<i32>().unwrap(), [-1, -2, 12, 13]);
+    drop((local, v));
+    file.close().unwrap();
+    assert_closed_reads(&path, &[("v", vec![-1, -2, 12, 13])]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn an_unlimited_source_in_another_file_that_points_back_reads_the_session() {
+    let dir = tmp_dir("vds_back_unlimited");
+    let unlimited = || Selection::Hyperslab {
+        rank: 1,
+        form: Hyperslab::Regular(RegularHyperslab {
+            start: vec![0],
+            stride: vec![1],
+            count: vec![u64::MAX],
+            block: vec![1],
+        }),
+    };
+    {
+        let other = H5File::create(dir.join("other.h5")).unwrap();
+        drop(
+            other
+                .new_dataset::<i32>()
+                .shape([4])
+                .max_shape(&[None])
+                .fill_value(-1)
+                .virtual_mapping(unlimited(), "main.h5", "local", [4u64], unlimited())
+                .create("back")
+                .unwrap(),
+        );
+        other.close().unwrap();
+    }
+    let path = dir.join("main.h5");
+    let file = H5File::create(&path).unwrap();
+    let local = file
+        .new_dataset::<i32>()
+        .shape([4])
+        .max_shape(&[None])
+        .chunk(&[2])
+        .create("local")
+        .unwrap();
+    local.write_raw(&seq(4, 10)).unwrap();
+    let v = file
+        .new_dataset::<i32>()
+        .shape([4])
+        .virtual_mapping(Selection::All, "other.h5", "back", [4u64], Selection::All)
+        .create("v")
+        .unwrap();
+    assert_eq!(v.read_raw::<i32>().unwrap(), seq(4, 10));
+    local.write_slice(&[0], &[2], &[-3, -4]).unwrap();
+    assert_eq!(v.read_raw::<i32>().unwrap(), [-3, -4, 12, 13]);
+    drop((local, v));
+    file.close().unwrap();
+    assert_closed_reads(&path, &[("v", vec![-3, -4, 12, 13])]);
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -505,9 +638,9 @@ fn virtual_sources_naming_this_file_read_the_session() {
         .into_iter()
         .chain(links_to_main(&dir))
         .collect();
-    let mut builder = file.new_dataset::<i32>().shape([4 * names.len()]);
+    let mut builder = file.new_dataset::<i32>().shape([(4 * names.len()) as u64]);
     for (i, name) in names.iter().enumerate() {
-        builder = builder.virtual_mapping(block(4 * i, 4), name, "local", Selection::All);
+        builder = builder.virtual_mapping(block(4 * i, 4), name, "local", [4u64], Selection::All);
     }
     let vds = builder.create("v").unwrap();
 
@@ -991,7 +1124,7 @@ fn a_reopened_null_dataset_is_null() {
     let file = H5File::open_rw(&path).unwrap();
     let ds = file.dataset("n").unwrap();
     assert!(ds.is_null());
-    assert_eq!(ds.total_elements(), 0);
+    assert_eq!(ds.total_elements().unwrap(), 0);
     drop((ds, file));
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -1011,14 +1144,14 @@ fn every_handle_reports_the_current_shape() {
     let other = file.dataset("grown").unwrap();
     grown.append(&seq(9, 0)).unwrap();
     for ds in [&grown, &other] {
-        assert_eq!(ds.shape(), [3, 3]);
-        assert_eq!(ds.total_elements(), 9);
+        assert_eq!(ds.shape().unwrap(), [3, 3]);
+        assert_eq!(ds.total_elements().unwrap(), 9);
     }
     other.extend(&[5, 3]).unwrap();
     for ds in [&grown, &other] {
-        assert_eq!(ds.shape(), [5, 3]);
-        assert_eq!(ds.ndims(), 2);
-        assert_eq!(ds.total_elements(), 15);
+        assert_eq!(ds.shape().unwrap(), [5, 3]);
+        assert_eq!(ds.ndims().unwrap(), 2);
+        assert_eq!(ds.total_elements().unwrap(), 15);
     }
     grown.write_raw(&seq(15, 0)).unwrap();
     drop((grown, other));
@@ -1028,7 +1161,8 @@ fn every_handle_reports_the_current_shape() {
             .unwrap()
             .dataset("grown")
             .unwrap()
-            .shape(),
+            .shape()
+            .unwrap(),
         [5, 3]
     );
     std::fs::remove_dir_all(&dir).ok();
@@ -1215,5 +1349,63 @@ fn reads_alongside_appends_see_whole_appends() {
     drop((grow, fixed));
     file.close().unwrap();
     assert_closed_reads(&path, &[("grow", seq(BATCH * BATCHES, 0))]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// An open of a dataset by name joins the open a virtual dataset holds of it
+/// as a source, so what that open resolves the virtual dataset sees.
+///
+/// Measured (both references), in a file open for writing with `v` over `m`
+/// over the chunked `s`, each mapping unlimited: `v` reads 5 elements;
+/// after `s` grows to 7, `v` still reports 5, `m` opened by name reports 7,
+/// and `v` then reports 7, as does `v` reopened.
+#[test]
+fn an_open_by_name_joins_the_source_open_a_virtual_dataset_holds() {
+    let dir = tmp_dir("vds_join_held");
+    let path = dir.join("main.h5");
+    let unlimited = || Selection::Hyperslab {
+        rank: 1,
+        form: Hyperslab::Regular(RegularHyperslab {
+            start: vec![0],
+            stride: vec![1],
+            count: vec![rust_hdf5::format::selection::UNLIMITED],
+            block: vec![1],
+        }),
+    };
+    let file = H5File::create(&path).unwrap();
+    let s = file
+        .new_dataset::<i32>()
+        .shape([5u64])
+        .chunk(&[2])
+        .max_shape(&[None])
+        .create("s")
+        .unwrap();
+    s.write_raw(&seq(5, 0)).unwrap();
+    for (name, source) in [("m", "s"), ("v", "m")] {
+        drop(
+            file.new_dataset::<i32>()
+                .shape([5u64])
+                .max_shape(&[None])
+                .fill_value(-3i32)
+                .virtual_mapping(unlimited(), ".", source, [5u64], unlimited())
+                .create(name)
+                .unwrap(),
+        );
+    }
+    let v = file.dataset("v").unwrap();
+    assert_eq!(v.read_raw::<i32>().unwrap(), seq(5, 0));
+    s.set_extent(&[7]).unwrap();
+    s.write_slice(&[5], &[2], &[5, 6]).unwrap();
+    assert_eq!(v.shape().unwrap(), [5], "`v` after `s` grows");
+    let m = file.dataset("m").unwrap();
+    assert_eq!(m.shape().unwrap(), [7], "`m` by name");
+    assert_eq!(v.shape().unwrap(), [7], "`v` after `m` by name");
+    drop((v, m, s));
+    assert_eq!(
+        file.dataset("v").unwrap().shape().unwrap(),
+        [7],
+        "`v` reopened"
+    );
+    file.close().unwrap();
     std::fs::remove_dir_all(&dir).ok();
 }

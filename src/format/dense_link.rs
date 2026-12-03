@@ -18,15 +18,15 @@
 
 use crate::format::checksum::checksum_metadata;
 use crate::format::chunk_index::btree_v2::{
-    collect_btree_v2_records, Bt2Header, Bt2Tree, BT2_SPLIT_PERCENT, BT2_TYPE_GRP_CORDER,
+    read_btree_v2_nodes, Bt2Header, Bt2Nodes, Bt2Tree, BT2_SPLIT_PERCENT, BT2_TYPE_GRP_CORDER,
     BT2_TYPE_GRP_NAME,
 };
 use crate::format::creation_order::CreationOrder;
 use crate::format::fractal_heap::{
-    collect_managed_blocks, read_heap_object, FractalHeapHeader, HeapId, HeapParams,
+    collect_readable_blocks, FractalHeapHeader, HeapFilters, HeapId, HeapParams,
 };
 use crate::format::fractal_heap_write::{build_heap, HeapBlock};
-use crate::format::messages::link::LinkMessage;
+use crate::format::messages::link::{decode_link, LinkMessage, StoredLink};
 use crate::format::messages::link_info::LinkInfoMessage;
 use crate::format::{BlockReader, FormatContext, FormatError, FormatResult, UNDEF_ADDR};
 
@@ -47,17 +47,86 @@ const CORDER_RECORD_LEN: usize = 8 + FHEAP_ID_LEN;
 const NAME_BT2_NODE_SIZE: u32 = 512;
 
 /// The hash a link name is indexed under (`H5G__dense_insert`).
-pub fn name_hash(name: &str) -> u32 {
-    checksum_metadata(name.as_bytes())
+pub fn name_hash(name: impl AsRef<[u8]>) -> u32 {
+    checksum_metadata(name.as_ref())
+}
+
+/// The links a group keeps in dense storage, as far as its name index and
+/// their heap objects read.
+#[derive(Debug, Default)]
+pub struct DenseLinks {
+    /// Each record of the name index that read, in index (hash) order, the
+    /// order `H5Literate2` walks with `H5_INDEX_NAME`: its name hash, and its
+    /// link or why its heap object did not read or decode.
+    pub records: Vec<(u32, FormatResult<LinkMessage>)>,
+    /// The index's nodes, which hold the records by position, and those that
+    /// did not read.
+    pub index: Bt2Nodes,
+    /// Whether a heap block that did not read failed its checksum.
+    torn: bool,
+}
+
+impl From<DenseLinkRecords> for DenseLinks {
+    fn from(dense: DenseLinkRecords) -> Self {
+        Self {
+            records: dense
+                .records
+                .into_iter()
+                .map(|(hash, link)| {
+                    let link = link.and_then(|link| {
+                        link.utf8().map_err(|e| FormatError::InvalidData(e.why()))
+                    });
+                    (hash, link)
+                })
+                .collect(),
+            index: dense.index,
+            torn: dense.torn,
+        }
+    }
+}
+
+/// [`DenseLinks`] with each record's link as [`decode_link`] decodes it: a
+/// link whose name or soft value is not UTF-8 is a record that read.
+#[derive(Debug, Default)]
+pub(crate) struct DenseLinkRecords {
+    pub(crate) records: Vec<(u32, FormatResult<StoredLink>)>,
+    pub(crate) index: Bt2Nodes,
+    torn: bool,
+}
+
+impl DenseLinkRecords {
+    /// Every link, or the first part that did not read.
+    pub(crate) fn whole(self) -> FormatResult<Vec<StoredLink>> {
+        self.index.whole()?;
+        self.records.into_iter().map(|(_, link)| link).collect()
+    }
+
+    /// See [`DenseLinks::checksum_mismatch`].
+    pub(crate) fn checksum_mismatch(&self) -> bool {
+        self.torn || self.index.checksum_mismatch()
+    }
+}
+
+impl DenseLinks {
+    /// Every link, or the first part that did not read.
+    pub fn whole(self) -> FormatResult<Vec<LinkMessage>> {
+        self.index.whole()?;
+        self.records.into_iter().map(|(_, link)| link).collect()
+    }
+
+    /// Whether a part that did not read failed its checksum, which a SWMR
+    /// reader reads again (`H5C__load_entry`).
+    pub fn checksum_mismatch(&self) -> bool {
+        self.torn || self.index.checksum_mismatch()
+    }
 }
 
 /// Read every link a group keeps in dense storage.
 ///
-/// Returns them in name-index (hash) order, the order `H5Literate2` walks with
-/// `H5_INDEX_NAME`. A `linfo` describing compact storage yields an empty
-/// vector; a record the reader cannot resolve to a heap object is an error,
-/// not a silent omission, so a partially-read group never masquerades as a
-/// complete one.
+/// A `linfo` describing compact storage yields none. An index node or a
+/// record's object that does not read is kept in [`DenseLinks`], never
+/// dropped, so a partially-read group never masquerades as a complete one; a
+/// heap header or name index header that does not read fails the whole read.
 ///
 /// The index is what is walked, not the heap: a link at or above the heap's
 /// `max_man_size` is a "huge" object living outside the managed blocks, and
@@ -67,9 +136,18 @@ pub fn read_dense_links<R: BlockReader>(
     linfo: &LinkInfoMessage,
     ctx: &FormatContext,
     reader: &mut R,
-) -> FormatResult<Vec<LinkMessage>> {
+) -> FormatResult<DenseLinks> {
+    read_dense_link_records(linfo, ctx, reader).map(DenseLinks::from)
+}
+
+/// [`read_dense_links`], each link as [`decode_link`] decodes it.
+pub(crate) fn read_dense_link_records<R: BlockReader>(
+    linfo: &LinkInfoMessage,
+    ctx: &FormatContext,
+    reader: &mut R,
+) -> FormatResult<DenseLinkRecords> {
     if linfo.fractal_heap_address == UNDEF_ADDR {
-        return Ok(Vec::new());
+        return Ok(DenseLinkRecords::default());
     }
     if linfo.name_btree_address == UNDEF_ADDR {
         return Err(FormatError::InvalidData(
@@ -77,13 +155,10 @@ pub fn read_dense_links<R: BlockReader>(
         ));
     }
 
-    // The heap header's on-disk size depends only on the address/length
-    // widths, so a generous prefix read covers it.
-    let heap_buf = reader.read_block(linfo.fractal_heap_address, 512)?;
-    let heap = FractalHeapHeader::decode(&heap_buf, ctx)?;
-    let blocks = collect_managed_blocks(&heap, ctx, reader)?;
+    let heap = FractalHeapHeader::read(linfo.fractal_heap_address, ctx, reader)?;
+    let blocks = collect_readable_blocks(&heap, ctx, reader);
 
-    let bt2_buf = reader.read_block(linfo.name_btree_address, 256)?;
+    let bt2_buf = reader.read_block(linfo.name_btree_address, Bt2Header::disk_size(ctx) as u64)?;
     let bt2 = Bt2Header::decode(&bt2_buf, ctx)?;
     if bt2.record_type != BT2_TYPE_GRP_NAME {
         return Err(FormatError::InvalidData(format!(
@@ -98,15 +173,22 @@ pub fn read_dense_links<R: BlockReader>(
         )));
     }
 
-    let records = collect_btree_v2_records(&bt2, ctx, reader)?;
-    let rec_size = bt2.record_size as usize;
-    let mut links = Vec::with_capacity(records.len() / rec_size);
-    for rec in records.chunks_exact(rec_size) {
-        let id = HeapId::parse(&rec[4..4 + FHEAP_ID_LEN], &heap, ctx)?;
-        let bytes = read_heap_object(&id, &heap, ctx, &blocks, reader)?;
-        links.push(LinkMessage::decode(&bytes, ctx)?.0);
-    }
-    Ok(links)
+    let mut index = read_btree_v2_nodes(&bt2, ctx, reader);
+    let records = std::mem::take(&mut index.records)
+        .chunks_exact(bt2.record_size as usize)
+        .map(|rec| {
+            let hash = u32::from_le_bytes([rec[0], rec[1], rec[2], rec[3]]);
+            let link = HeapId::parse(&rec[4..4 + FHEAP_ID_LEN], &heap, ctx)
+                .and_then(|id| blocks.object(&id, &heap, ctx, reader))
+                .and_then(|bytes| Ok(decode_link(&bytes, ctx)?.0));
+            (hash, link)
+        })
+        .collect();
+    Ok(DenseLinkRecords {
+        records,
+        index,
+        torn: blocks.checksum_mismatch(),
+    })
 }
 
 /// Dense storage laid out for a group: what its header must say, and what must
@@ -130,17 +212,44 @@ pub struct DenseLinkStorage {
 /// running maximum in the `Link Info` message, and `Indexed` additionally
 /// bulk-loads the creation-order B-tree.
 ///
+/// Each link comes with the bytes its heap object holds: the message's
+/// encoding, or the bytes a reopen read it from.
+///
+/// `filters` is the group's own filter pipeline, which `H5G__dense_create`
+/// gives the heap.
+///
 /// Mirrors `H5G__dense_create` followed by one `H5G__dense_insert` per link,
 /// except that the whole set is known up front, so the index is bulk-loaded
 /// rather than grown by insertion.
 pub fn build_dense_links(
-    links: &[LinkMessage],
+    links: &[(LinkMessage, Vec<u8>)],
+    filters: Option<HeapFilters>,
     ctx: &FormatContext,
     order: CreationOrder,
     alloc: &mut dyn FnMut(u64) -> u64,
 ) -> FormatResult<DenseLinkStorage> {
-    let objects: Vec<Vec<u8>> = links.iter().map(|l| l.encode(ctx)).collect();
-    let heap = build_heap(&HeapParams::group_links(), ctx, &objects, alloc)?;
+    let count = links.len() as u64;
+    let links: Vec<(StoredLink, Vec<u8>)> = links
+        .iter()
+        .map(|(link, bytes)| (link.clone().into(), bytes.clone()))
+        .collect();
+    build_counted_dense_links(&links, filters, ctx, order, count, alloc)
+}
+
+/// [`build_dense_links`] for a group whose running counter is
+/// `max_creation_order`, which only equals the link count while no link has
+/// been deleted.
+pub(crate) fn build_counted_dense_links(
+    links: &[(StoredLink, Vec<u8>)],
+    filters: Option<HeapFilters>,
+    ctx: &FormatContext,
+    order: CreationOrder,
+    max_creation_order: u64,
+    alloc: &mut dyn FnMut(u64) -> u64,
+) -> FormatResult<DenseLinkStorage> {
+    let objects: Vec<Vec<u8>> = links.iter().map(|(_, b)| b.clone()).collect();
+    let links: Vec<&StoredLink> = links.iter().map(|(l, _)| l).collect();
+    let heap = build_heap(&HeapParams::group_links(), filters, ctx, &objects, alloc)?;
 
     // `H5G__dense_btree2_name_compare` orders on the hash and breaks ties by
     // strcmp of the name pulled back out of the heap, so a bulk load has to
@@ -202,9 +311,8 @@ pub fn build_dense_links(
 
     Ok(DenseLinkStorage {
         linfo: LinkInfoMessage {
-            // `H5G_obj_insert` post-increments, so after n links the running
-            // maximum is n.
-            max_creation_order: corders.map(|c| c.len() as u64),
+            // `H5G_obj_insert` post-increments it for every link made.
+            max_creation_order: corders.map(|_| max_creation_order),
             fractal_heap_address: heap.header_addr,
             name_btree_address: bt2_addr,
             creation_order_btree_address: corder_bt2_addr,
@@ -257,6 +365,7 @@ fn build_index(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::format::chunk_index::btree_v2::collect_btree_v2_records;
 
     fn ctx() -> FormatContext {
         FormatContext {
@@ -284,7 +393,7 @@ mod tests {
     }
 
     impl BlockReader for MemFile {
-        fn read_block(&mut self, offset: u64, len: usize) -> FormatResult<Vec<u8>> {
+        fn read_block(&mut self, offset: u64, len: u64) -> FormatResult<Vec<u8>> {
             let start = offset as usize;
             if start > self.bytes.len() {
                 return Err(FormatError::BufferTooShort {
@@ -292,9 +401,16 @@ mod tests {
                     available: self.bytes.len(),
                 });
             }
-            let end = (start + len).min(self.bytes.len());
+            let end = (start + len as usize).min(self.bytes.len());
             Ok(self.bytes[start..end].to_vec())
         }
+    }
+
+    fn encoded(links: &[LinkMessage]) -> Vec<(LinkMessage, Vec<u8>)> {
+        links
+            .iter()
+            .map(|l| (l.clone(), l.encode(&ctx())))
+            .collect()
     }
 
     /// Lay `links` out untracked, write the result into a fresh image, and
@@ -309,13 +425,19 @@ mod tests {
         order: CreationOrder,
     ) -> (MemFile, DenseLinkStorage, Vec<LinkMessage>) {
         let mut file = MemFile::new();
-        let dense = build_dense_links(links, &ctx(), order, &mut |len| file.alloc(len)).unwrap();
+        let dense = build_dense_links(&encoded(links), None, &ctx(), order, &mut |len| {
+            file.alloc(len)
+        })
+        .unwrap();
         for block in &dense.blocks {
             assert_eq!(block.len as usize, block.image.len(), "block len vs image");
             let at = block.addr as usize;
             file.bytes[at..at + block.image.len()].copy_from_slice(&block.image);
         }
-        let read = read_dense_links(&dense.linfo, &ctx(), &mut file).unwrap();
+        let read = read_dense_links(&dense.linfo, &ctx(), &mut file)
+            .unwrap()
+            .whole()
+            .unwrap();
         (file, dense, read)
     }
 
@@ -324,6 +446,8 @@ mod tests {
         let mut file = MemFile::new();
         assert!(
             read_dense_links(&LinkInfoMessage::compact(), &ctx(), &mut file)
+                .unwrap()
+                .whole()
                 .unwrap()
                 .is_empty()
         );
@@ -491,9 +615,13 @@ mod tests {
             .map(|i| LinkMessage::hard(&format!("d{i:02}"), 0x400 + i as u64 * 8))
             .collect();
         let mut file = MemFile::new();
-        let err = build_dense_links(&links, &ctx(), CreationOrder::Tracked, &mut |len| {
-            file.alloc(len)
-        })
+        let err = build_dense_links(
+            &encoded(&links),
+            None,
+            &ctx(),
+            CreationOrder::Tracked,
+            &mut |len| file.alloc(len),
+        )
         .unwrap_err();
         assert!(matches!(err, FormatError::InvalidData(_)), "{err:?}");
     }

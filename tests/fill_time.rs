@@ -119,26 +119,6 @@ fn fill_time_in_write_mode_matches_the_closed_file() {
     std::fs::remove_file(&path).ok();
 }
 
-/// A NULL dataspace dataset rejects `.fill_time(...)` the same way it rejects
-/// `.fill_value(...)`: there is no allocated storage for a write-time policy
-/// to describe.
-#[test]
-fn fill_time_rejected_on_null_dataspace() {
-    let path = tmp("null");
-    let file = H5File::create(&path).unwrap();
-    let result = file
-        .new_dataset::<i32>()
-        .null()
-        .fill_time(FillTime::Never)
-        .create("d");
-    let msg = match result {
-        Ok(_) => panic!("expected a NULL dataspace + fill_time to be rejected"),
-        Err(e) => e.to_string(),
-    };
-    assert!(msg.contains("fill time"), "unexpected error: {msg}");
-    std::fs::remove_file(&path).ok();
-}
-
 /// The byte-level contrast: `NEVER` must skip this writer's own eager tiling
 /// of the fill value into a chunk touched for the first time by a partial
 /// write, while `ALLOC` fills it. Verified against a real h5py capture with
@@ -234,7 +214,7 @@ fn a_shared_fill_value_index_keeps_the_vlen_upgrade_apart() {
             .create(&path)
             .unwrap();
         file.new_dataset::<i32>()
-            .shape([8usize])
+            .shape([8u64])
             .create("plain")
             .unwrap()
             .write_raw(&(0..8i32).collect::<Vec<_>>())

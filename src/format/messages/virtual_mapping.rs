@@ -42,8 +42,8 @@
 //! though a spec-conformant reader still has to decode them).
 
 use crate::format::checksum::checksum_metadata;
-use crate::format::selection::Selection;
-use crate::format::{FormatContext, FormatError, FormatResult};
+use crate::format::selection::{Hyperslab, Selection};
+use crate::format::{FormatContext, FormatError, FormatResult, LibverBound};
 
 const ENC_VERS_0: u8 = 0;
 const ENC_VERS_1: u8 = 1;
@@ -66,6 +66,53 @@ pub struct VirtualMapping {
     pub source_selection: Selection,
     /// Which elements of the virtual dataset this mapping fills.
     pub virtual_selection: Selection,
+}
+
+impl VirtualMapping {
+    /// The extent the virtual dataset needs in each dimension of this
+    /// mapping's virtual selection but its unlimited one, which is left at 0
+    /// — `H5D_virtual_update_min_dims` (H5Dvirtual.c:337-378 at eeba6ab8);
+    /// `None` for the all and none selections it skips. A dimension past
+    /// the dataset's rank needs nothing.
+    pub(crate) fn min_dims(&self) -> Option<Vec<u64>> {
+        let r = match &self.virtual_selection {
+            Selection::Hyperslab {
+                form: Hyperslab::Regular(r),
+                ..
+            } => r,
+            sel => {
+                return sel
+                    .bounds()
+                    .map(|(_, end)| end.into_iter().map(|e| e.saturating_add(1)).collect())
+            }
+        };
+        if r.selects_none() {
+            return None;
+        }
+        let unlim = r.unlim_dim();
+        Some(
+            (0..r.start.len())
+                .map(|d| {
+                    if Some(d) == unlim {
+                        return 0;
+                    }
+                    r.count[d]
+                        .saturating_sub(1)
+                        .saturating_mul(r.stride[d])
+                        .saturating_add(r.start[d])
+                        .saturating_add(r.block[d])
+                })
+                .collect(),
+        )
+    }
+
+    /// Whether an extent of `dims` holds this mapping's bounded dimensions,
+    /// the test `H5D_virtual_check_min_dims` makes (H5Dvirtual.c:391-421 at
+    /// eeba6ab8).
+    pub(crate) fn fits(&self, dims: &[u64]) -> bool {
+        self.min_dims()
+            .is_none_or(|min| dims.iter().zip(&min).all(|(d, min)| d >= min))
+    }
 }
 
 /// A source name split around its `printf`-style block substitutions —
@@ -168,6 +215,13 @@ impl VirtualMappingList {
     /// would read back truncated — and everything after it in the block would
     /// decode as some other field.
     pub fn encode(&self, ctx: &FormatContext) -> FormatResult<Vec<u8>> {
+        self.encode_at(ctx, LibverBound::Earliest)
+    }
+
+    /// [`encode`](Self::encode) in a file whose low format-version bound is
+    /// `low`, which `H5D__virtual_store_layout` serializes the selections
+    /// under (H5Dvirtual.c:463 at eeba6ab8).
+    pub fn encode_at(&self, ctx: &FormatContext, low: LibverBound) -> FormatResult<Vec<u8>> {
         let ss = ctx.sizeof_size as usize;
         let mut buf = Vec::new();
         buf.push(ENC_VERS_0);
@@ -175,8 +229,8 @@ impl VirtualMappingList {
         for m in &self.mappings {
             push_cstr(&mut buf, &m.source_file_name, "source file")?;
             push_cstr(&mut buf, &m.source_dset_name, "source dataset")?;
-            buf.extend_from_slice(&m.source_selection.encode()?);
-            buf.extend_from_slice(&m.virtual_selection.encode()?);
+            buf.extend_from_slice(&m.source_selection.encode_at(low)?);
+            buf.extend_from_slice(&m.virtual_selection.encode_at(low)?);
         }
         let cksum = checksum_metadata(&buf);
         buf.extend_from_slice(&cksum.to_le_bytes());
@@ -211,7 +265,8 @@ impl VirtualMappingList {
                 available: buf.len(),
             });
         }
-        let num_entries = crate::format::bytes::read_le_uint(&buf[pos..], ss) as usize;
+        let num_entries =
+            crate::format::bytes::to_usize(crate::format::bytes::read_le_uint(&buf[pos..], ss))?;
         pos += ss;
 
         let mut mappings: Vec<VirtualMapping> = Vec::new();
@@ -326,7 +381,8 @@ fn read_origin_index(
             available: buf.len(),
         });
     }
-    let origin = crate::format::bytes::read_le_uint(&buf[*pos..], ss) as usize;
+    let origin =
+        crate::format::bytes::to_usize(crate::format::bytes::read_le_uint(&buf[*pos..], ss))?;
     *pos += ss;
     if origin >= this_entry {
         return Err(FormatError::InvalidData(format!(

@@ -205,7 +205,7 @@ fn swmr_writer_creates_hard_link() {
     }
 
     let mut r = SwmrFileReader::open(&path).unwrap();
-    let names = r.dataset_names();
+    let names = r.dataset_names().unwrap();
     assert!(
         names.iter().any(|n| n == "alias"),
         "hard link 'alias' missing: {names:?}"
@@ -444,6 +444,96 @@ fn delete_group_promotes_the_group_itself() {
         );
     }
 
+    cleanup(&path);
+}
+
+/// A committed datatype in a group renamed by losing its first link is named
+/// under the group's surviving name, in the session and in the file.
+#[test]
+fn delete_group_promotes_a_committed_datatype_with_its_group() {
+    let path = unique_tmp("hl_del_gtype");
+    {
+        let file = H5File::create(&path).unwrap();
+        let root = file.root_group();
+        root.create_group("container").unwrap();
+        file.commit_datatype("container/t", rust_hdf5::DatatypeMessage::i32_type())
+            .unwrap();
+        root.link("keeper", "container").unwrap();
+
+        file.delete_group("container").unwrap();
+        assert_eq!(
+            file.named_datatype_names().unwrap(),
+            vec!["keeper/t".to_string()]
+        );
+        file.new_dataset::<i32>()
+            .committed_type("keeper/t")
+            .shape([2])
+            .create("d")
+            .unwrap()
+            .write_raw(&[5i32, 6])
+            .unwrap();
+        assert!(file
+            .new_dataset::<i32>()
+            .committed_type("container/t")
+            .shape([2])
+            .create("e")
+            .is_err());
+        file.close().unwrap();
+    }
+
+    let file = H5File::open(&path).unwrap();
+    assert_eq!(
+        file.named_datatype_names().unwrap(),
+        vec!["keeper/t".to_string()]
+    );
+    assert_eq!(
+        file.dataset("d").unwrap().read_raw::<i32>().unwrap(),
+        [5, 6]
+    );
+    drop(file);
+    cleanup(&path);
+}
+
+/// The same rename on a type a reopen found in the group.
+#[test]
+fn delete_group_promotes_a_reopened_committed_datatype_with_its_group() {
+    let path = unique_tmp("hl_del_gtype_reopen");
+    {
+        let file = H5File::create(&path).unwrap();
+        file.root_group()
+            .create_group("container")
+            .unwrap()
+            .create_group("inner")
+            .unwrap();
+        file.commit_datatype("container/inner/t", rust_hdf5::DatatypeMessage::i32_type())
+            .unwrap();
+        file.close().unwrap();
+    }
+    {
+        let file = H5File::open_rw(&path).unwrap();
+        file.root_group().link("keeper", "container").unwrap();
+        file.delete_group("container").unwrap();
+        assert_eq!(
+            file.named_datatype_names().unwrap(),
+            vec!["keeper/inner/t".to_string()]
+        );
+        file.new_dataset::<i32>()
+            .committed_type("keeper/inner/t")
+            .shape([1])
+            .create("d")
+            .unwrap()
+            .write_raw(&[9i32])
+            .unwrap();
+        file.close().unwrap();
+    }
+
+    let file = H5File::open(&path).unwrap();
+    assert_eq!(
+        file.named_datatype_names().unwrap(),
+        vec!["keeper/inner/t".to_string()]
+    );
+    assert_eq!(file.dataset("d").unwrap().read_raw::<i32>().unwrap(), [9]);
+    drop(file);
     cleanup(&path);
 }
 
@@ -938,5 +1028,74 @@ fn hard_link_tolerates_trailing_slash() {
         assert_eq!(aliased, data);
     }
 
+    cleanup(&path);
+}
+
+/// What a write session lists is what the closed file holds: a group lists
+/// every hard link to an object and every empty group, and the file lists
+/// each dataset once, as `H5Ovisit` does, while the file is being created
+/// and in a later append session.
+#[test]
+fn a_write_session_lists_what_the_closed_file_holds() {
+    type Listing = (Vec<String>, Vec<String>, Vec<String>);
+    fn listing(file: &H5File) -> Vec<Listing> {
+        ["/", "e", "g", "g2"]
+            .iter()
+            .map(|&n| {
+                let g = if n == "/" {
+                    file.root_group()
+                } else {
+                    file.root_group().group(n).unwrap()
+                };
+                let mut datasets = g.dataset_names().unwrap();
+                datasets.sort();
+                (g.link_names().unwrap(), g.group_names().unwrap(), datasets)
+            })
+            .collect()
+    }
+    fn all_datasets(file: &H5File) -> Vec<String> {
+        let mut names = file.dataset_names().unwrap();
+        names.sort();
+        names
+    }
+    let s = |v: &[&str]| v.iter().map(|n| n.to_string()).collect::<Vec<_>>();
+    let g: Listing = (s(&["d3", "h"]), s(&["h"]), s(&["d3"]));
+    let expected = vec![
+        (
+            s(&["c", "d", "e", "g", "g2"]),
+            s(&["e", "g", "g2"]),
+            s(&["c", "d"]),
+        ),
+        (vec![], vec![], vec![]),
+        g.clone(),
+        g,
+    ];
+
+    let path = unique_tmp("session_listing");
+    let file = H5File::create(&path).unwrap();
+    file.create_group("e").unwrap();
+    file.create_group("g").unwrap().create_group("h").unwrap();
+    file.new_dataset::<i32>().shape([1]).create("d").unwrap();
+    let root = file.root_group();
+    root.link("c", "/d").unwrap();
+    root.link("g2", "/g").unwrap();
+    root.group("g").unwrap().link("d3", "/d").unwrap();
+    assert_eq!(listing(&file), expected, "creating");
+    assert_eq!(all_datasets(&file), ["c"], "creating");
+    file.close().unwrap();
+
+    let file = H5File::open(&path).unwrap();
+    assert_eq!(listing(&file), expected, "reading");
+    assert_eq!(all_datasets(&file), ["c"], "reading");
+    drop(file);
+
+    let file = H5File::open_rw(&path).unwrap();
+    assert_eq!(listing(&file), expected, "appending");
+    assert_eq!(all_datasets(&file), ["c"], "appending");
+    assert_eq!(
+        file.root_group().link_class("c").unwrap(),
+        rust_hdf5::LinkClass::Hard
+    );
+    drop(file);
     cleanup(&path);
 }
