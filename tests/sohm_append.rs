@@ -978,8 +978,8 @@ fn a_deleted_dataset_gives_back_the_reference_its_shared_attribute_held() {
 /// one created here is version 2, and the table, kept as found, holds the two
 /// as two bodies of one reference each. libhdf5 1.14.6 does the same, having
 /// raised the reopened file's low bound to v1.8 for its version-2 superblock
-/// (H5Fsuper.c:460-462 at hdf5_1.14.6); 2.0 raises it only for version 3
-/// (H5Fsuper.c:453 at eeba6ab8), encodes the new dataspace at version 1
+/// (H5Fsuper.c:460-462 at hdf5_1.14.6); 2.0 raises it only for an SWMR-write
+/// open (H5Fsuper.c:453 at eeba6ab8), encodes the new dataspace at version 1
 /// (`H5S_set_version`) and counts `[2, 2]`.
 #[test]
 fn a_second_attribute_body_takes_its_own_reference_on_the_shared_internals() {
@@ -1774,4 +1774,162 @@ fn a_shared_dense_attribute_set_takes_a_new_dataset() {
          assert list(f['z'][()]) == list(range(7, 15))",
     );
     cleanup(&path);
+}
+
+/// What one index counts, comparable across writers: its heap objects'
+/// bodies with their counts, an attribute's with each heap ID it holds
+/// replaced by the body that ID names, and the class of each body it names
+/// in a header.
+type IndexCensus = (Vec<(Vec<u8>, u32)>, Vec<u16>);
+
+fn table_census(path: &PathBuf) -> Vec<IndexCensus> {
+    let bytes = std::fs::read(path).unwrap();
+    let ctx = FormatContext::default_v3();
+    let table = master_table(path);
+    let objects = heap_objects(path);
+    let named = |id: &[u8]| -> Vec<u8> {
+        let id: [u8; SOHM_HEAP_ID_LEN] = id.try_into().unwrap();
+        let mut found = objects.iter().filter_map(|o| o.get(&id));
+        let (_, body) = found.next().expect("a nested heap ID names no heap object");
+        body.clone()
+    };
+    let resolved = |body: &[u8]| -> Vec<u8> {
+        let mut out = body.to_vec();
+        for (_, raw) in attribute_shared_fields(body) {
+            let at = raw.as_ptr() as usize - body.as_ptr() as usize + 2;
+            out[at..at + SOHM_HEAP_ID_LEN].fill(0);
+            out.extend(named(&raw[2..2 + SOHM_HEAP_ID_LEN]));
+        }
+        out
+    };
+    objects
+        .iter()
+        .zip(&table.indexes)
+        .map(|(objects, header)| {
+            let attributes = type_flag(MSG_ATTRIBUTE).is_some_and(|f| header.mesg_types & f != 0);
+            let mut heap: Vec<(Vec<u8>, u32)> = objects
+                .values()
+                .map(|(rc, body)| {
+                    let body = if attributes {
+                        resolved(body)
+                    } else {
+                        body.clone()
+                    };
+                    (body, *rc)
+                })
+                .collect();
+            heap.sort();
+            let mut in_header: Vec<u16> = if header.index_addr == rust_hdf5::format::UNDEF_ADDR {
+                Vec::new()
+            } else {
+                index_records(&bytes, &ctx, header)
+                    .into_iter()
+                    .filter_map(|r| match r {
+                        Record::Ohdr { msg_type, .. } => Some(msg_type),
+                        Record::Heap { .. } => None,
+                    })
+                    .collect()
+            };
+            in_header.sort();
+            (heap, in_header)
+        })
+        .collect()
+}
+
+/// A committed type whose attributes' datatype and dataspace are shared
+/// messages opens for writing, as libhdf5 1.14.6 and 2.0 open it, and a
+/// session that rewrites the type's header — a dataset of that type adds a
+/// link to it — and adds attributes elsewhere reads back, and counts each
+/// shared body, as the same session run through libhdf5 does
+/// (`gen_sohm_type_attr.py`).
+fn a_committed_type_with_shared_attribute_parts_takes_a_session(name: &str) {
+    let path = copy_fixture(name, "typeattr");
+    {
+        let file = H5File::open_rw(&path).unwrap();
+        let e = file
+            .new_dataset::<i64>()
+            .committed_type("t")
+            .shape([3u64])
+            .create("e")
+            .unwrap();
+        e.write_raw(&[7i64, 8, 9]).unwrap();
+        file.root_group().set_attr_numeric("r", &7i32).unwrap();
+        file.dataset("d")
+            .unwrap()
+            .new_attr::<f64>()
+            .shape([3u64])
+            .create("more")
+            .unwrap()
+            .write_array(&[0.5, 1.5, 2.5])
+            .unwrap();
+        file.close().unwrap();
+    }
+    reference_counts_match_the_pointers(&path);
+    {
+        let file = H5File::open(&path).unwrap();
+        let t = file.named_datatype("t").unwrap();
+        let cal: Vec<f64> = t.attr("cal").unwrap().read_numeric_as().unwrap();
+        assert_eq!(cal, [0.5, 1.5, 2.5]);
+        let n: Vec<i64> = t.attr("n").unwrap().read_numeric_as().unwrap();
+        assert_eq!(n, [0, 1, 2, 3]);
+        let d = file.dataset("d").unwrap();
+        let more: Vec<f64> = d.attr("more").unwrap().read_numeric_as().unwrap();
+        assert_eq!(more, [0.5, 1.5, 2.5]);
+        let e: Vec<i64> = file.dataset("e").unwrap().read_raw().unwrap();
+        assert_eq!(e, [7, 8, 9]);
+    }
+
+    let script = fixture("gen_sohm_type_attr.py");
+    let script = script.to_str().unwrap();
+    let pythons: Vec<String> = match std::env::var("RUST_HDF5_TEST_PYTHON") {
+        Ok(p) => vec![p],
+        Err(_) => [
+            "/home/stevek/micromamba/envs/tomo/bin/python",
+            "/home/stevek/micromamba/envs/h5py316/bin/python",
+        ]
+        .iter()
+        .map(|p| p.to_string())
+        .collect(),
+    };
+    let report = |py: &str, file: &Path| {
+        let out = std::process::Command::new(py)
+            .args(["-I", script, "report", file.to_str().unwrap()])
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{py}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    for py in pythons.iter().filter(|p| Path::new(p).exists()) {
+        let theirs = unique_tmp("typeattr_libhdf5");
+        let src = fixture(name);
+        run(
+            py,
+            &[
+                "-I",
+                script,
+                "replay",
+                src.to_str().unwrap(),
+                theirs.to_str().unwrap(),
+            ],
+            "libhdf5 replay",
+        );
+        assert_eq!(report(py, &path), report(py, &theirs), "{py}");
+        assert_eq!(table_census(&path), table_census(&theirs), "{py}");
+        cleanup(&theirs);
+    }
+    cleanup(&path);
+}
+
+#[test]
+fn a_committed_type_with_shared_attribute_parts_opens_for_writing() {
+    a_committed_type_with_shared_attribute_parts_takes_a_session("sohm_type_attr.h5");
+}
+
+#[test]
+fn a_committed_type_with_shared_attributes_opens_for_writing() {
+    a_committed_type_with_shared_attribute_parts_takes_a_session("sohm_type_attr_nested.h5");
 }
