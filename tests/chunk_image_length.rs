@@ -98,12 +98,36 @@ fn a_chunk_of_exactly_its_image_reads() {
     }
 }
 
+/// The objects the global heap collections of the file at `path` hold.
+fn heap_objects(path: &std::path::Path) -> usize {
+    let bytes = std::fs::read(path).unwrap();
+    let mut count = 0;
+    let mut from = 0;
+    while let Some(at) = bytes[from..].windows(4).position(|w| w == b"GCOL") {
+        let at = from + at;
+        let size = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap()) as usize;
+        let mut p = at + 16;
+        while p + 16 <= at + size {
+            let index = u16::from_le_bytes([bytes[p], bytes[p + 1]]);
+            if index == 0 {
+                break;
+            }
+            let n = u64::from_le_bytes(bytes[p + 8..p + 16].try_into().unwrap()) as usize;
+            count += 1;
+            p += 16 + n.div_ceil(8) * 8;
+        }
+        from = at + 4;
+    }
+    count
+}
+
 /// A shrink releases the references of the chunks it drops, read back
 /// through the same decode: a dropped chunk decoding short of its image, or
-/// stored with the deflate skipped and a surplus, fails the shrink instead
-/// of releasing what its bytes happen to name.
+/// stored with the deflate skipped and a surplus, releases nothing of what
+/// its bytes happen to name, and the shrink succeeds, as libhdf5's reads no
+/// dropped chunk.
 #[test]
-fn a_shrink_refuses_a_dropped_vlen_chunk_of_another_length() {
+fn a_shrink_releases_nothing_a_dropped_vlen_chunk_of_another_length_names() {
     use rust_hdf5::format::messages::filter::reverse_filters;
     for case in ["short", "long"] {
         let path = std::env::temp_dir().join(format!(
@@ -132,6 +156,7 @@ fn a_shrink_refuses_a_dropped_vlen_chunk_of_another_length() {
         } else {
             ([image.as_slice(), &image[..image.len() / 2]].concat(), 1)
         };
+        let held = heap_objects(&path);
         let shrunk = {
             let file = H5File::open_rw(&path).unwrap();
             let ds = file.dataset_writer("notes").unwrap();
@@ -141,7 +166,9 @@ fn a_shrink_refuses_a_dropped_vlen_chunk_of_another_length() {
             file.close().unwrap();
             r
         };
+        let kept = heap_objects(&path);
         std::fs::remove_file(&path).ok();
-        assert!(shrunk.is_err(), "{case}: {shrunk:?}");
+        assert!(shrunk.is_ok(), "{case}: {shrunk:?}");
+        assert_eq!((held, kept), (4, 4), "{case}");
     }
 }

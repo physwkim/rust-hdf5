@@ -19229,9 +19229,7 @@ impl Hdf5Writer {
         };
         let origin = Rewritten(old.creation_index());
         if let Some(refs) = self.attr_heap_refs(&old) {
-            let mut objects = std::collections::BTreeMap::new();
-            let _ = self.vlen_heap_objects(refs, &mut objects);
-            self.remove_or_leak_heap_objects(objects);
+            self.release_vlen_references_or_leak(refs);
         }
         Ok(origin)
     }
@@ -20209,6 +20207,14 @@ impl Hdf5Writer {
         for (addr, indices) in per_collection {
             let _ = self.remove_heap_objects(std::collections::BTreeMap::from([(addr, indices)]));
         }
+    }
+
+    /// [`remove_or_leak_heap_objects`](Self::remove_or_leak_heap_objects)
+    /// of the objects the vlen references `refs` name.
+    fn release_vlen_references_or_leak(&self, refs: &[u8]) {
+        let mut per_collection = std::collections::BTreeMap::new();
+        let _ = self.vlen_heap_objects(refs, &mut per_collection);
+        self.remove_or_leak_heap_objects(per_collection);
     }
 
     /// Remove global heap objects — `H5HG_remove` — given the object indices
@@ -22980,8 +22986,10 @@ impl Hdf5Writer {
         // still reference live heap objects, so the walkers read each dead
         // chunk's bytes before freeing its block and the heap objects are
         // released here — otherwise every shrink strands its strings in the
-        // file. `release_vlen_references` is a SWMR no-op, so the reads are
-        // skipped under SWMR too.
+        // file. libhdf5 frees none of them and reads no dead chunk
+        // (`H5D__chunk_prune_by_extent`, H5Dchunk.c:6551-6560 at eeba6ab8),
+        // so a chunk or heap that does not read keeps its objects. Heap
+        // removal is a SWMR no-op, so the reads are skipped under SWMR too.
         let collect_refs = !self.swmr_active && {
             let ds = self.ds(index);
             let m = ds.lock();
@@ -23016,7 +23024,7 @@ impl Hdf5Writer {
             }
         };
         if !dead_refs.is_empty() {
-            self.release_vlen_references(&dead_refs)?;
+            self.release_vlen_references_or_leak(&dead_refs);
         }
         // Whole-chunk read-modify-write per straddler: an unfiltered chunk
         // rewrites in place, a filtered one re-places through `place_chunk`.
@@ -23055,7 +23063,7 @@ impl Hdf5Writer {
                     Ok(())
                 })?;
                 if collect_refs && !replaced.is_empty() {
-                    self.release_vlen_references(&replaced)?;
+                    self.release_vlen_references_or_leak(&replaced);
                 }
                 continue;
             }
@@ -23074,7 +23082,7 @@ impl Hdf5Writer {
             // its block, and freed heap space must be visible to that
             // allocation (free-before-alloc, as everywhere else).
             if collect_refs && !replaced.is_empty() {
-                self.release_vlen_references(&replaced)?;
+                self.release_vlen_references_or_leak(&replaced);
             }
             self.write_chunk_at_coords(index, &coords, &data)?;
         }
@@ -23110,18 +23118,19 @@ impl Hdf5Writer {
         let mut dead_refs = Vec::new();
 
         // Collect (when asked) and free the chunk a defined entry names.
-        let release = |e: FilteredChunkEntry, at: &[u64], refs: &mut Vec<u8>| -> IoResult<()> {
+        let release = |e: FilteredChunkEntry, at: &[u64], refs: &mut Vec<u8>| {
             if collect_refs {
                 if let Some(b) = ChunkRecord::from((e.addr, e.nbytes, e.filter_mask)).stored() {
                     let pipeline = geo.chunk_pipeline(pipeline.as_ref(), at);
-                    refs.extend(self.read_chunk_block(pipeline, b, chunk_bytes)?);
+                    if let Ok(bytes) = self.read_chunk_block(pipeline, b, chunk_bytes) {
+                        refs.extend(bytes);
+                    }
                 }
             }
             if !self.swmr_active {
                 self.allocator
                     .free(e.addr, e.nbytes, FreeSpaceClass::RawData);
             }
-            Ok(())
         };
         let coords_of = |slot: u64| {
             crate::io::chunk_grid::coords_of(
@@ -23148,13 +23157,13 @@ impl Hdf5Writer {
                         let fiblk = c.filt_iblk.as_mut().unwrap();
                         let e = fiblk.elements[elem];
                         if e.addr != UNDEF_ADDR {
-                            release(e, &coords, &mut dead_refs)?;
+                            release(e, &coords, &mut dead_refs);
                             fiblk.elements[elem] = FilteredChunkEntry::undef();
                         }
                     } else {
                         let a = c.ea_iblk.elements[elem];
                         if a != UNDEF_ADDR {
-                            release(k.unfiltered_entry(a), &coords, &mut dead_refs)?;
+                            release(k.unfiltered_entry(a), &coords, &mut dead_refs);
                             c.ea_iblk.elements[elem] = UNDEF_ADDR;
                         }
                     }
@@ -23185,7 +23194,7 @@ impl Hdf5Writer {
                         }
                         let e = &mut entries[crate::format::bytes::to_usize(s - first)?];
                         if e.addr != UNDEF_ADDR {
-                            release(*e, &coords, &mut dead_refs)?;
+                            release(*e, &coords, &mut dead_refs);
                             *e = FilteredChunkEntry::undef();
                             dirty = true;
                         }
@@ -23245,11 +23254,10 @@ impl Hdf5Writer {
             if chunk_outside_extent(&coords, &geo.chunk_dims, new_dims) {
                 if collect_refs {
                     if let Some(b) = ChunkRecord::from((addr, stored, mask)).stored() {
-                        dead_refs.extend(self.read_chunk_block(
-                            geo.chunk_pipeline(pipeline.as_ref(), &coords),
-                            b,
-                            chunk_bytes,
-                        )?);
+                        let pipeline = geo.chunk_pipeline(pipeline.as_ref(), &coords);
+                        if let Ok(bytes) = self.read_chunk_block(pipeline, b, chunk_bytes) {
+                            dead_refs.extend(bytes);
+                        }
                     }
                 }
                 if !self.swmr_active {
@@ -23334,8 +23342,9 @@ impl Hdf5Writer {
                         let block = (r.chunk_address, r.chunk_size, r.filter_mask);
                         if let Some(b) = ChunkRecord::from(block).stored() {
                             let pipeline = geo.chunk_pipeline(pipeline.as_ref(), &r.scaled_offsets);
-                            let bytes = self.read_chunk_block(pipeline, b, chunk_bytes)?;
-                            dead_refs.extend(bytes);
+                            if let Ok(bytes) = self.read_chunk_block(pipeline, b, chunk_bytes) {
+                                dead_refs.extend(bytes);
+                            }
                         }
                     }
                     if !swmr {
@@ -23360,8 +23369,9 @@ impl Hdf5Writer {
                             ChunkRecord::from((r.chunk_address, chunk_bytes, 0)).stored()
                         {
                             let pipeline = geo.chunk_pipeline(pipeline.as_ref(), &r.scaled_offsets);
-                            let bytes = self.read_chunk_block(pipeline, b, chunk_bytes)?;
-                            dead_refs.extend(bytes);
+                            if let Ok(bytes) = self.read_chunk_block(pipeline, b, chunk_bytes) {
+                                dead_refs.extend(bytes);
+                            }
                         }
                     }
                     if !swmr {
@@ -23407,12 +23417,10 @@ impl Hdf5Writer {
                     if let Some(b) =
                         ChunkRecord::from((r.address, r.nbytes as u64, r.filter_mask)).stored()
                     {
-                        let bytes = self.read_chunk_block(
-                            geo.chunk_pipeline(pipeline.as_ref(), &r.scaled),
-                            b,
-                            geo.chunk_bytes(),
-                        )?;
-                        dead_refs.extend(bytes);
+                        let pipeline = geo.chunk_pipeline(pipeline.as_ref(), &r.scaled);
+                        if let Ok(bytes) = self.read_chunk_block(pipeline, b, geo.chunk_bytes()) {
+                            dead_refs.extend(bytes);
+                        }
                     }
                 }
                 if !swmr {
