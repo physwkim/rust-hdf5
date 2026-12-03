@@ -121,9 +121,15 @@ fn a_second_same_size_frame_allocates_nothing() {
                         d = d.min(b);
                     }
                 }
-                // Neither codec splits a block, so a block is a stream.
+                // A split block is a stream per byte of the type; the
+                // leftover block and an unsplit block are one stream.
                 let word = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
-                let streams = (word(4) as usize).div_ceil(word(8) as usize);
+                let (total, block) = (word(4) as usize, word(8) as usize);
+                let streams = if out[2] & 0x10 == 0 {
+                    total / block * out[3] as usize + usize::from(total % block != 0)
+                } else {
+                    total.div_ceil(block)
+                };
                 if c > per_stream * streams || d > 0 {
                     failed.push(format!(
                         "{name} shuffle {shuffle}, {nbytes} bytes: compress {c} allocations \

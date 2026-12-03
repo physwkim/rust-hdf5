@@ -1,15 +1,23 @@
-//! BloscLZ as c-blosc2 2.21.2 compresses it (blosc/blosclz.c, hdf5plugin
-//! 6.0.0): an LZ77 over 4-byte hashes that first probes the chunk's tail
-//! and gives up on one that would not shrink enough to be worth decoding.
-//! Its streams are the format `blosclz_decompress` reads for either
-//! generation; only the encoder differs from c-blosc 1.12.0's.
+//! BloscLZ as c-blosc 1.21.6 (2.5.1) and c-blosc2 2.21.2 (2.5.3) compress
+//! it (blosc/blosclz.c, hdf5plugin 6.0.0): an LZ77 over 4-byte hashes that
+//! first probes the block's tail and gives up on one that would not shrink
+//! enough to be worth decoding. Its streams are the format
+//! `blosclz_decompress` reads for every c-blosc release.
 
 const MAX_COPY: usize = 32;
 const MAX_DISTANCE: usize = 8191;
 const MAX_FARDISTANCE: usize = 65535 + MAX_DISTANCE - 1;
 const HASH_LOG: u32 = 14;
-const IPSHIFT: usize = 4;
-const MINLEN: usize = 4;
+
+/// The BloscLZ release; they differ in how they probe a block and in the
+/// shortest match they encode.
+#[derive(Clone, Copy)]
+pub(super) enum Version {
+    /// 2.5.1, c-blosc 1.21.6's; `split` is the frame's split flag.
+    V251 { split: bool },
+    /// 2.5.3, c-blosc2 2.21.2's.
+    V253,
+}
 
 fn read_u32(b: &[u8], at: usize) -> u32 {
     u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
@@ -78,8 +86,9 @@ fn extend(b: &[u8], ip: usize, bound: usize, rf: usize, run: bool) -> usize {
 }
 
 /// `get_cratio`: the ratio the first `min(b.len(), 2^hashlog)` bytes of
-/// `b` would compress to, counted without being written.
-fn cratio(b: &[u8], htab: &mut [u32], hashlog: u32) -> f64 {
+/// `b` would compress to with matches of `shift` bytes or more, counted
+/// without being written.
+fn cratio(b: &[u8], htab: &mut [u32], hashlog: u32, shift: usize) -> f64 {
     let hashlen = 1usize << hashlog;
     let limit = b.len().min(hashlen);
     let bound = limit.saturating_sub(1);
@@ -109,9 +118,9 @@ fn cratio(b: &[u8], htab: &mut [u32], hashlog: u32) -> f64 {
             continue;
         }
         let distance = distance - 1;
-        ip = extend(b, anchor + 4, bound, rf + 4, distance == 0) - IPSHIFT;
+        ip = extend(b, anchor + 4, bound, rf + 4, distance == 0) - shift;
         let len = ip - anchor;
-        if len < MINLEN {
+        if len < shift {
             literal(&mut ip, anchor, &mut oc, &mut copy);
             continue;
         }
@@ -133,7 +142,13 @@ fn cratio(b: &[u8], htab: &mut [u32], hashlog: u32) -> f64 {
 /// `blosclz_compress(clevel, input, length, output, maxout = output.len())`:
 /// the stream's length, or 0 when it would not fit or the probe of the
 /// input's tail promises too little. `htab` is the hash table's room.
-pub(super) fn compress(clevel: u32, input: &[u8], output: &mut [u8], htab: &mut Vec<u32>) -> usize {
+pub(super) fn compress(
+    version: Version,
+    clevel: u32,
+    input: &[u8],
+    output: &mut [u8],
+    htab: &mut Vec<u32>,
+) -> usize {
     const HASHLOG: [u32; 10] = [0, 12, 13, 14, 14, 14, 14, 14, 14, 14];
     const MIN_CRATIO: [f64; 10] = [0.0, 2.0, 1.5, 1.2, 1.2, 1.2, 1.2, 1.15, 1.1, 1.0];
     // blosc_c never compresses at clevel 0: the chunk is stored.
@@ -144,15 +159,24 @@ pub(super) fn compress(clevel: u32, input: &[u8], output: &mut [u8], htab: &mut 
     let hashlog = HASHLOG[clevel];
     htab.resize(1 << HASH_LOG, 0);
     let length = input.len();
-    let maxlen = match clevel {
-        1 => length / 8,
-        2 | 3 => length / 4,
-        4..=6 => length / 2,
-        _ => length,
+    // 2.5.1 probes a quarter in a 4096-entry table, with 3-byte matches.
+    let (maxlen, probe_log, probe_shift) = match version {
+        Version::V251 { .. } => (length / 4, 12, 3),
+        Version::V253 => match clevel {
+            1 => (length / 8, hashlog, 4),
+            2 | 3 => (length / 4, hashlog, 4),
+            4..=6 => (length / 2, hashlog, 4),
+            _ => (length, hashlog, 4),
+        },
     };
-    if cratio(&input[length - maxlen..], htab, hashlog) < MIN_CRATIO[clevel] {
+    let ratio = cratio(&input[length - maxlen..], htab, probe_log, probe_shift);
+    if ratio < MIN_CRATIO[clevel] {
         return 0;
     }
+    let shift = match version {
+        Version::V251 { split } if !split || ratio < 4.0 => 3,
+        _ => 4,
+    };
     let maxout = output.len();
     if length < 16 || maxout < 66 {
         return 0;
@@ -179,9 +203,9 @@ pub(super) fn compress(clevel: u32, input: &[u8], output: &mut [u8], htab: &mut 
         let mut len = 0;
         if matched {
             distance -= 1;
-            ip = extend(input, anchor + 4, ip_bound, rf + 4, distance == 0) - IPSHIFT;
+            ip = extend(input, anchor + 4, ip_bound, rf + 4, distance == 0) - shift;
             len = ip - anchor;
-            matched = len >= MINLEN && (len > 5 || distance < MAX_DISTANCE);
+            matched = len >= shift && (len > 5 || distance < MAX_DISTANCE);
         }
         if !matched {
             // LITERAL

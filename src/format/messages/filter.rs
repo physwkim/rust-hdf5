@@ -2669,11 +2669,12 @@ fn frexp_f64(x: f64) -> (f64, i32) {
 }
 
 // =========================================================================
-// BLOSC (32001) — the c-blosc 1.x frame (blosc.c 1.12.0, format version 2)
+// BLOSC (32001) — the c-blosc 1.x frame (format version 2), written as
+// c-blosc 1.21.6 writes it (blosc.c, hdf5plugin 6.0.0)
 //
 // A frame is a 16-byte header, one u32 offset per block (bstarts), then the
-// blocks. A block is shuffled whole, cut into `typesize` streams (BloscLZ
-// and Snappy only) or kept as one, and each stream is stored as a u32
+// blocks. A block is shuffled whole, cut into `typesize` streams (every
+// codec but zstd) or kept as one, and each stream is stored as a u32
 // length followed by the codec's output — or by the raw bytes when that
 // length equals the stream's own. A MEMCPYED frame holds the input verbatim
 // after the header. The codec of a frame is in its flags, bits 5-7.
@@ -2780,18 +2781,23 @@ fn blosc_blocksize(compcode: u32, clevel: u32, typesize: usize, nbytes: usize) -
     }
     let mut blocksize = nbytes;
     if nbytes >= BLOSC_L1 {
-        // The high-ratio codecs get blocks twice as large.
+        // The high-ratio codecs get blocks twice as large, four times at 9.
         let hcr = matches!(compcode, BLOSC_LZ4HC | BLOSC_ZLIB | BLOSC_ZSTD);
         let base = if hcr { 2 * BLOSC_L1 } else { BLOSC_L1 };
         blocksize = match clevel {
             0 => base / 4,
-            1..=3 => base / 2,
-            4 | 5 => base,
-            6 => base * 2,
-            7 => base * 4,
-            8 => base * 8,
-            _ => base * 16,
+            1 => base / 2,
+            2 => base,
+            3 => base * 2,
+            4 | 5 => base * 4,
+            6..=8 => base * 8,
+            _ if hcr => base * 16,
+            _ => base * 8,
         };
+    }
+    // A split block holds up to 256 KiB a stream, 64 KiB to 1 MiB in all.
+    if clevel > 0 && blosc_split_block(compcode, typesize, blocksize) {
+        blocksize = (blocksize.min(1 << 18) * typesize).clamp(1 << 16, 1 << 20);
     }
     blocksize = blocksize.min(nbytes);
     if blocksize > typesize {
@@ -2800,11 +2806,12 @@ fn blosc_blocksize(compcode: u32, clevel: u32, typesize: usize, nbytes: usize) -
     blocksize
 }
 
-/// `split_block`: whether the compressor cuts each block into `typesize`
-/// streams. c-blosc measured LZ4 faster unsplit.
+/// `split_block` in its default `BLOSC_FORWARD_COMPAT_SPLIT` mode: whether
+/// the compressor cuts each block into `typesize` streams. zstd came with
+/// the split flag and is never split.
 #[cfg(feature = "blosc")]
 fn blosc_split_block(compcode: u32, typesize: usize, blocksize: usize) -> bool {
-    matches!(compcode, BLOSC_BLOSCLZ | BLOSC_SNAPPY)
+    compcode != BLOSC_ZSTD
         && typesize <= BLOSC_MAX_SPLITS
         && blocksize / typesize >= BLOSC_MIN_BUFFERSIZE
 }
@@ -2984,9 +2991,8 @@ struct BloscScratch {
 struct BloscCodecs {
     /// LZ4 and zstd write only into room for their worst case.
     staging: Vec<u8>,
-    /// BloscLZ's hash table, c-blosc 1.12.0's and c-blosc2's.
-    blosclz: Vec<u16>,
-    blosclz2: Vec<u32>,
+    /// BloscLZ's hash table.
+    blosclz: Vec<u32>,
     lz4hc: lz4hc::Lz4HcState,
     snappy: Option<snap::raw::Encoder>,
     /// With the clevel it compresses at.
@@ -3036,7 +3042,7 @@ fn with_blosc_scratch_or<R>(
 #[cfg(feature = "blosc")]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum BloscRelease {
-    /// c-blosc 1.12.0, the blosc filter's.
+    /// c-blosc 1.21.6, the blosc filter's.
     C1,
     /// c-blosc2 2.21.2, the Blosc2 filter's.
     C2,
@@ -3050,29 +3056,16 @@ struct BloscParams {
     frame: BloscFrame,
     clevel: u32,
     compcode: u32,
-    /// `get_accel`; only BloscLZ honours it here.
-    accel: u32,
 }
 
 #[cfg(feature = "blosc")]
 impl BloscParams {
     fn new(release: BloscRelease, frame: BloscFrame, clevel: u32, compcode: u32) -> Self {
-        let typesize = frame.typesize;
-        let accel = if clevel == 9 {
-            1
-        } else if compcode == BLOSC_BLOSCLZ && typesize.is_power_of_two() && typesize < 32 {
-            32
-        } else if compcode == BLOSC_LZ4 {
-            10 - clevel
-        } else {
-            1
-        };
         Self {
             release,
             frame,
             clevel,
             compcode,
-            accel,
         }
     }
 }
@@ -3236,16 +3229,21 @@ impl BloscCodecs {
             }
         };
         match p.compcode {
-            BLOSC_BLOSCLZ if p.release == BloscRelease::C2 => {
-                Ok(blosclz::compress(p.clevel, src, dst, &mut self.blosclz2))
+            BLOSC_BLOSCLZ => {
+                let version = match p.release {
+                    BloscRelease::C1 => blosclz::Version::V251 {
+                        split: p.frame.flags & BLOSC_DONT_SPLIT == 0,
+                    },
+                    BloscRelease::C2 => blosclz::Version::V253,
+                };
+                Ok(blosclz::compress(
+                    version,
+                    p.clevel,
+                    src,
+                    dst,
+                    &mut self.blosclz,
+                ))
             }
-            BLOSC_BLOSCLZ => Ok(blosclz_compress(
-                p.clevel,
-                src,
-                dst,
-                p.accel,
-                &mut self.blosclz,
-            )),
             BLOSC_LZ4HC => Ok(lz4hc::compress(p.clevel, src, dst, &mut self.lz4hc)),
             BLOSC_LZ4 => {
                 let staging = &mut self.staging;
@@ -3741,248 +3739,11 @@ fn blosc_decompress(data: &[u8], cd_values: &[u32], limit: usize) -> FormatResul
 }
 
 // =========================================================================
-// BloscLZ 1.0.5 (blosclz.c of c-blosc 1.12.0), FastLZ-derived LZ77
+// BloscLZ decoding (blosclz.c), one stream format for every c-blosc release
 // =========================================================================
 
 #[cfg(feature = "blosc")]
-const BLOSCLZ_MAX_COPY: usize = 32;
-#[cfg(feature = "blosc")]
 const BLOSCLZ_MAX_DISTANCE: usize = 8191;
-#[cfg(feature = "blosc")]
-const BLOSCLZ_MAX_FARDISTANCE: usize = 65535 + BLOSCLZ_MAX_DISTANCE - 1;
-
-/// `HASH_FUNCTION` over the 3 bytes at `p`.
-#[cfg(feature = "blosc")]
-fn blosclz_hash(input: &[u8], p: usize, hash_log: u32) -> usize {
-    let v = u16::from_le_bytes([input[p], input[p + 1]]) as u32;
-    let v = v ^ u16::from_le_bytes([input[p + 1], input[p + 2]]) as u32 ^ (v >> (16 - hash_log));
-    (v & ((1 << hash_log) - 1)) as usize
-}
-
-/// `blosclz_compress(opt_level, input, length, output, maxout = output.len(),
-/// accel)`: the stream's length, or 0 when it would not come in under
-/// `maxlength_[opt_level]` of the input. The match extension compares
-/// 8 bytes at a time and, where a whole word matches up to the bound, takes
-/// no byte-wise tail — the x86 build (no `BLOSCLZ_STRICT_ALIGN`) — so the
-/// output is byte for byte what c-blosc writes there. `htab` holds the hash
-/// table, zeroed here as C callocs it.
-#[cfg(feature = "blosc")]
-fn blosclz_compress(
-    opt_level: u32,
-    input: &[u8],
-    output: &mut [u8],
-    accel: u32,
-    htab: &mut Vec<u16>,
-) -> usize {
-    const HASH_LOG: [u32; 10] = [0, 11, 11, 11, 12, 13, 13, 13, 13, 13];
-    const MAXLENGTH: [f64; 10] = [-1.0, 0.1, 0.15, 0.2, 0.3, 0.45, 0.6, 0.75, 0.9, 1.0];
-    const IP_BOUNDARY: usize = 2;
-    let opt = opt_level.min(9) as usize;
-    let length = input.len();
-    let maxlength = ((length as f64 * MAXLENGTH[opt]) as usize).min(output.len());
-    if opt == 0 || maxlength < 66 || length < 4 {
-        return 0;
-    }
-    let op_limit = maxlength;
-    let ip_bound = length - IP_BOUNDARY;
-    let hash_log = HASH_LOG[opt];
-    let accel = accel.max(1) - 1;
-    // Positions are kept as u16, as C does: past 64 KiB a hit points at the
-    // wrong place and the byte compare rejects or accepts it on its merits.
-    htab.clear();
-    htab.resize(1 << hash_log, 0);
-
-    let mut op = 0usize;
-    let mut copy: usize = 2;
-    output[op] = (BLOSCLZ_MAX_COPY - 1) as u8;
-    output[op + 1] = input[0];
-    output[op + 2] = input[1];
-    op += 3;
-    let mut ip = 2usize;
-
-    while ip + 12 < length {
-        let anchor = ip;
-        let mut len = 3usize;
-        let mut rf: usize;
-        let mut distance: usize;
-        let mut literal = false;
-
-        if input[ip] == input[ip - 1] && input[ip - 1..ip + 1] == input[ip + 1..ip + 3] {
-            // a run
-            distance = 1;
-            rf = anchor + 2;
-        } else {
-            let hval = blosclz_hash(input, ip, hash_log);
-            rf = htab[hval] as usize;
-            distance = anchor - rf;
-            if distance & accel as usize == 0 {
-                htab[hval] = anchor as u16;
-            }
-            if distance == 0
-                || distance >= BLOSCLZ_MAX_FARDISTANCE
-                || input[rf..rf + 3] != input[ip..ip + 3]
-            {
-                literal = true;
-            } else if opt_level >= 5 && distance >= BLOSCLZ_MAX_DISTANCE {
-                // far, needs at least 5 bytes
-                if input[rf + 3..rf + 5] != input[ip + 3..ip + 5] {
-                    literal = true;
-                } else {
-                    len += 2;
-                }
-            }
-            rf += len;
-        }
-
-        if literal {
-            if op + 2 > op_limit {
-                return 0;
-            }
-            output[op] = input[anchor];
-            op += 1;
-            ip = anchor + 1;
-            copy += 1;
-            if copy == BLOSCLZ_MAX_COPY {
-                copy = 0;
-                output[op] = (BLOSCLZ_MAX_COPY - 1) as u8;
-                op += 1;
-            }
-            continue;
-        }
-
-        // last matched byte
-        ip = anchor + len;
-        distance -= 1;
-
-        if distance == 0 {
-            // a run: compare against the repeated byte
-            let x = input[ip - 1];
-            while ip + 8 < length {
-                if input[rf..rf + 8].iter().any(|&b| b != x) {
-                    while ip < ip_bound {
-                        let b = input[rf];
-                        rf += 1;
-                        if b != x {
-                            break;
-                        }
-                        ip += 1;
-                    }
-                    break;
-                }
-                ip += 8;
-                rf += 8;
-            }
-        } else {
-            while ip + 8 < length {
-                if input[rf..rf + 8] != input[ip..ip + 8] {
-                    while ip < ip_bound {
-                        let (a, b) = (input[rf], input[ip]);
-                        rf += 1;
-                        ip += 1;
-                        if a != b {
-                            break;
-                        }
-                    }
-                    break;
-                }
-                ip += 8;
-                rf += 8;
-            }
-        }
-        ip = ip.min(ip_bound);
-
-        // close the literal run, or take back its unused count byte
-        if copy > 0 {
-            output[op - copy - 1] = (copy - 1) as u8;
-        } else {
-            op -= 1;
-        }
-        copy = 0;
-
-        // length is biased, '1' means a match of 3 bytes
-        ip -= 3;
-        let mut len = ip - anchor;
-        if op + len / 255 + 6 > op_limit {
-            return 0;
-        }
-
-        if distance < BLOSCLZ_MAX_DISTANCE {
-            if len < 7 {
-                output[op] = ((len << 5) + (distance >> 8)) as u8;
-                output[op + 1] = (distance & 255) as u8;
-                op += 2;
-            } else {
-                output[op] = ((7 << 5) + (distance >> 8)) as u8;
-                op += 1;
-                len -= 7;
-                while len >= 255 {
-                    output[op] = 255;
-                    op += 1;
-                    len -= 255;
-                }
-                output[op] = len as u8;
-                output[op + 1] = (distance & 255) as u8;
-                op += 2;
-            }
-        } else {
-            distance -= BLOSCLZ_MAX_DISTANCE;
-            if len < 7 {
-                output[op] = ((len << 5) + 31) as u8;
-                op += 1;
-            } else {
-                output[op] = (7 << 5) + 31;
-                op += 1;
-                len -= 7;
-                while len >= 255 {
-                    output[op] = 255;
-                    op += 1;
-                    len -= 255;
-                }
-                output[op] = len as u8;
-                op += 1;
-            }
-            output[op] = 255;
-            output[op + 1] = (distance >> 8) as u8;
-            output[op + 2] = (distance & 255) as u8;
-            op += 3;
-        }
-
-        // update the hash at the match boundary
-        htab[blosclz_hash(input, ip, hash_log)] = ip as u16;
-        ip += 1;
-        htab[blosclz_hash(input, ip, hash_log)] = ip as u16;
-        ip += 1;
-
-        // assuming literal copy
-        output[op] = (BLOSCLZ_MAX_COPY - 1) as u8;
-        op += 1;
-    }
-
-    // left-over as literal copy
-    while ip < length {
-        if op + 2 > op_limit {
-            return 0;
-        }
-        output[op] = input[ip];
-        op += 1;
-        ip += 1;
-        copy += 1;
-        if copy == BLOSCLZ_MAX_COPY {
-            copy = 0;
-            output[op] = (BLOSCLZ_MAX_COPY - 1) as u8;
-            op += 1;
-        }
-    }
-    if copy > 0 {
-        output[op - copy - 1] = (copy - 1) as u8;
-    } else {
-        op -= 1;
-    }
-
-    // marker for blosclz
-    output[0] |= 1 << 5;
-    op
-}
 
 /// `blosclz_decompress(input, length, output, maxout = output.len())`: the
 /// bytes written, or `None` where C returns 0 or would read past `input`.
@@ -5661,7 +5422,8 @@ mod tests {
     fn blosclz_pure_roundtrip() {
         let data: Vec<u8> = (0..4096).map(|i| (i % 256) as u8).collect();
         let mut compressed = vec![0u8; data.len()];
-        let n = blosclz_compress(5, &data, &mut compressed, 1, &mut Vec::new());
+        let v = blosclz::Version::V251 { split: true };
+        let n = blosclz::compress(v, 5, &data, &mut compressed, &mut Vec::new());
         assert!(n > 0);
         let mut decompressed = vec![0u8; data.len()];
         assert_eq!(
@@ -5677,7 +5439,8 @@ mod tests {
     fn blosclz_repeated_data() {
         let data = vec![42u8; 8192];
         let mut compressed = vec![0u8; data.len()];
-        let n = blosclz_compress(5, &data, &mut compressed, 1, &mut Vec::new());
+        let v = blosclz::Version::V251 { split: true };
+        let n = blosclz::compress(v, 5, &data, &mut compressed, &mut Vec::new());
         assert!(n > 0 && n < data.len());
         let mut decompressed = vec![0u8; data.len()];
         assert_eq!(
@@ -5812,10 +5575,9 @@ mod tests {
         records
     }
 
-    /// Every c-blosc frame decodes, whole and into a short window; BloscLZ
-    /// frames, and every MEMCPYED frame, are what this crate writes too with
-    /// the generator's `nbytes` + 16 bytes of room. A MEMCPYED frame does not
-    /// shrink the chunk, so the filter fails it.
+    /// Every c-blosc 1.12.0 frame decodes, whole and into a short window,
+    /// and so does this crate's frame of the same input. A MEMCPYED frame
+    /// does not shrink the chunk, so the filter fails it.
     #[cfg(feature = "blosc")]
     #[test]
     fn blosc_frames_from_c_blosc_1_12() {
@@ -5854,9 +5616,6 @@ mod tests {
             let mut room = vec![0u8; nbytes + BLOSC_MAX_OVERHEAD];
             let n = blosc_compress_into(&input, &pipeline.filters[0], &mut room).unwrap();
             let ours = &room[..n];
-            if compcode == BLOSC_BLOSCLZ || frame[2] & BLOSC_MEMCPYED != 0 {
-                assert_eq!(ours, frame, "{ctx} encode");
-            }
             if frame[2] & BLOSC_MEMCPYED != 0 {
                 assert!(apply_filters(&pipeline, &input).is_err(), "{ctx} filter");
             }
