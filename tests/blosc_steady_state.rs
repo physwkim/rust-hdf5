@@ -1,8 +1,7 @@
 //! A blosc frame compressed or decoded again at the same size allocates
 //! nothing: block temporaries come from per-thread scratch kept across
-//! calls. Two codecs allocate inside their own crates on every stream and
-//! are held to that count: lz4_flex's `compress_into` builds a hash table,
-//! rust-zstd's `Compressor::compress` collects its job list.
+//! calls. zstd allocates inside its crate on every stream and is held to
+//! that count: rust-zstd's `Compressor::compress` collects its job list.
 //!
 //! The pool runs one worker, so every block lands on a thread a warm-up
 //! frame already served. rayon allocates a block of its injector queue once
@@ -82,7 +81,7 @@ fn a_second_same_size_frame_allocates_nothing() {
     // (compressor code, name, allocations its crate makes per stream)
     let mut codecs = vec![
         (0, "blosclz", 0),
-        (1, "lz4", 1),
+        (1, "lz4", 0),
         (2, "lz4hc", 0),
         (3, "snappy", 0),
     ];

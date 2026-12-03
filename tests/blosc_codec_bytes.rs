@@ -1,8 +1,8 @@
 //! The crate compresses each dataset of `fixtures/blosc_codec_bytes.h5`
 //! (`fixtures/gen_blosc_codec_bytes.py`), one chunk each, with the options
-//! hdf5plugin's blosc filter was given. BloscLZ and LZ4HC chunks are stored with the
-//! bytes and mask c-blosc 1.21.6 gave them; zstd chunks, whose streams
-//! come from the zstd crate's library, with the same frame header. libhdf5
+//! hdf5plugin's blosc filter was given. BloscLZ, LZ4 and LZ4HC chunks are
+//! stored with the bytes and mask c-blosc 1.21.6 gave them; zstd chunks,
+//! whose streams rust-zstd writes, with the same frame header. libhdf5
 //! 1.14.6 and 2.0 read the crate's values back through hdf5plugin's filter.
 #![cfg(all(feature = "blosc", feature = "deflate", feature = "zstd"))]
 
@@ -73,7 +73,7 @@ fn blosc_compresses_as_c_blosc_1_21_6() {
     )));
     let fixture = H5File::open(FIXTURE).unwrap();
     let names = fixture.root_group().dataset_names().unwrap();
-    assert_eq!(names.len(), 62);
+    assert_eq!(names.len(), 71);
     let file = H5File::options()
         .libver(LibverBound::V114)
         .create(&ours.0)

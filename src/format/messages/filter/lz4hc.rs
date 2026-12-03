@@ -4,11 +4,8 @@
 //! a fresh state with no dictionary, so every candidate lies in the block
 //! and the external-dictionary paths never run.
 
-const MINMATCH: usize = 4;
-const MFLIMIT: usize = 12;
-const LASTLITERALS: usize = 5;
-const ML_MASK: usize = 15;
-const RUN_MASK: usize = 15;
+use super::lz4::{count, read32, read64, LASTLITERALS, MFLIMIT, MINMATCH, ML_MASK, RUN_MASK};
+
 const OPTIMAL_ML: usize = ML_MASK - 1 + MINMATCH;
 const DISTANCE_MAX: u32 = 65535;
 const HASH_LOG: u32 = 15;
@@ -50,14 +47,6 @@ fn read16(b: &[u8], at: usize) -> u16 {
     u16::from_le_bytes(b[at..at + 2].try_into().unwrap())
 }
 
-fn read32(b: &[u8], at: usize) -> u32 {
-    u32::from_le_bytes(b[at..at + 4].try_into().unwrap())
-}
-
-fn read64(b: &[u8], at: usize) -> u64 {
-    u64::from_le_bytes(b[at..at + 8].try_into().unwrap())
-}
-
 fn hash_hc(v: u32) -> usize {
     (v.wrapping_mul(2_654_435_761) >> (32 - HASH_LOG)) as usize
 }
@@ -68,39 +57,6 @@ fn hash_mid4(v: u32) -> usize {
 
 fn hash_mid8(v: u64) -> usize {
     ((v << 8).wrapping_mul(58_295_818_150_454_627) >> (64 - MID_HASH_LOG)) as usize
-}
-
-/// `LZ4_count`: how many bytes from `a` equal those from `m`, short of
-/// `limit`. Two words a step rather than C's one: a long match takes half
-/// the loop branches, and the count is the same.
-#[inline(always)]
-fn count(b: &[u8], a: usize, m: usize, limit: usize) -> usize {
-    let n = limit.saturating_sub(a);
-    let (here, there) = (&b[a..a + n], &b[m..m + n]);
-    let word = |w: &[u8]| u64::from_le_bytes(w.try_into().unwrap());
-    let mut at = 0;
-    for (x, y) in here
-        .as_chunks::<16>()
-        .0
-        .iter()
-        .zip(there.as_chunks::<16>().0)
-    {
-        let lo = word(&x[..8]) ^ word(&y[..8]);
-        if lo != 0 {
-            return at + lo.trailing_zeros() as usize / 8;
-        }
-        let hi = word(&x[8..]) ^ word(&y[8..]);
-        if hi != 0 {
-            return at + 8 + hi.trailing_zeros() as usize / 8;
-        }
-        at += 16;
-    }
-    for width in [8, 4, 2, 1] {
-        if n - at >= width && here[at..at + width] == there[at..at + width] {
-            at += width;
-        }
-    }
-    at
 }
 
 /// `LZ4HC_countBack`, as a count: how many bytes before `ip` equal those
@@ -288,8 +244,8 @@ pub(super) fn compress(
     state: &mut Lz4HcState,
 ) -> usize {
     let out = Out {
-        // LZ4_compressBound: C checks no room it is given past this.
-        limited: output.len() < input.len() + input.len() / 255 + 16,
+        // C checks no room it is given past the bound.
+        limited: output.len() < super::lz4::bound(input.len()),
         buf: output,
         op: 0,
     };

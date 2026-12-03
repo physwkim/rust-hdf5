@@ -77,7 +77,7 @@ fn blosc2_compresses_as_c_blosc2() {
     )));
     let fixture = H5File::open(FIXTURE).unwrap();
     let names = fixture.root_group().dataset_names().unwrap();
-    assert_eq!(names.len(), 152);
+    assert_eq!(names.len(), 171);
     let file = H5File::options()
         .libver(LibverBound::V114)
         .create(&ours.0)

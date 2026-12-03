@@ -1,12 +1,13 @@
 #!/usr/bin/env python3
 """Generate `blosc2_codec_bytes.h5`: datasets hdf5plugin 6.0.0's Blosc2
-filter (c-blosc2 2.21.2, lz4 1.10.0) compressed with BloscLZ and LZ4HC.
-The clevels make BloscLZ probe a different share of each block (1, 2, 4,
-7) or hash twice (9), and pick LZ4HC's LZ4MID (1), hash chains (4) and
-pattern analysis (9). Every filter runs over text, a smooth walk, a
-2-D image (B2ND edge chunks) and runs; unfiltered, noise (stored), noise
-repeated past BloscLZ's near distance, and runs past 64 KiB, where
-LZ4HC's chain table wraps.
+filter (c-blosc2 2.21.2, lz4 1.10.0) compressed with BloscLZ, LZ4 and
+LZ4HC. The clevels make BloscLZ probe a different share of each block (1,
+2, 4, 7) or hash twice (9), and pick LZ4HC's LZ4MID (1), hash chains (4)
+and pattern analysis (9); LZ4, whose acceleration Blosc2 fixes at 1, runs
+at one. Every filter runs over text, a smooth walk, a 2-D image (B2ND edge
+chunks) and runs; unfiltered, noise (stored), noise repeated past
+BloscLZ's near distance, and runs past 64 KiB, where LZ4HC's chain table
+wraps.
 
   ~/micromamba/envs/tomo/bin/python -I tests/fixtures/gen_blosc2_codec_bytes.py tests/fixtures/blosc2_codec_bytes.h5
 """
@@ -17,7 +18,7 @@ import hdf5plugin
 import numpy as np
 
 B2 = hdf5plugin.Blosc2
-CODECS = {"blosclz": [1, 2, 4, 7, 9], "lz4hc": [1, 4, 9]}
+CODECS = {"blosclz": [1, 2, 4, 7, 9], "lz4": [5], "lz4hc": [1, 4, 9]}
 FILTERS = {"none": B2.NOFILTER, "shuf": B2.SHUFFLE, "bit": B2.BITSHUFFLE, "delta": B2.DELTA}
 
 

@@ -1597,7 +1597,9 @@ fn apply_single_filter(filter: &Filter, data: &[u8], pass: Pass) -> FormatResult
                         block_size
                     };
 
-                    let mut out = Vec::with_capacity(12 + data.len());
+                    // maxDestSize (H5Zlz4.c:154), taken once and never zeroed.
+                    let nblocks = data.len().div_ceil(block_size.max(1));
+                    let mut out = Vec::with_capacity(12 + nblocks * (4 + lz4::bound(block_size)));
                     out.extend_from_slice(&orig_size.to_be_bytes());
                     out.extend_from_slice(&(block_size as u32).to_be_bytes());
 
@@ -1605,15 +1607,22 @@ fn apply_single_filter(filter: &Filter, data: &[u8], pass: Pass) -> FormatResult
                     while pos < data.len() {
                         let end = std::cmp::min(pos + block_size, data.len());
                         let block = &data[pos..end];
-                        let compressed = lz4_flex::compress(block);
-                        if compressed.len() >= block.len() {
-                            // Incompressible block: store uncompressed
-                            out.extend_from_slice(&(block.len() as u32).to_be_bytes());
-                            out.extend_from_slice(block);
-                        } else {
-                            out.extend_from_slice(&(compressed.len() as u32).to_be_bytes());
-                            out.extend_from_slice(&compressed);
+                        let at = out.len() + 4;
+                        out.extend_from_slice(&[0; 4]);
+                        let mut n = lz4::compress_to(1, block, &mut out);
+                        if n == 0 {
+                            return Err(FormatError::InvalidData(format!(
+                                "LZ4: a block of {} bytes is past LZ4_MAX_INPUT_SIZE",
+                                block.len()
+                            )));
                         }
+                        if n >= block.len() {
+                            // Incompressible block: store uncompressed
+                            n = block.len();
+                            out.truncate(at);
+                            out.extend_from_slice(block);
+                        }
+                        out[at - 4..at].copy_from_slice(&(n as u32).to_be_bytes());
                         pos = end;
                     }
                     Ok(out)
@@ -2302,9 +2311,9 @@ fn bitshuffle_compress(
     {
         let mut pack: BshufPack = match codec {
             #[cfg(feature = "lz4")]
-            BshufCodec::Lz4 => {
-                Box::new(|block, out| out.extend_from_slice(&lz4_flex::compress(block)))
-            }
+            BshufCodec::Lz4 => Box::new(|block, out| {
+                lz4::compress_to(1, block, out);
+            }),
             #[cfg(feature = "zstd")]
             BshufCodec::Zstd(level) => {
                 let mut zstd = rust_zstd::Compressor::new(rust_zstd::CompressOptions {
@@ -2684,6 +2693,8 @@ fn frexp_f64(x: f64) -> (f64, i32) {
 mod blosc2;
 #[cfg(feature = "blosc")]
 mod blosclz;
+#[cfg(any(feature = "blosc", feature = "lz4"))]
+mod lz4;
 #[cfg(feature = "blosc")]
 mod lz4hc;
 
@@ -2989,7 +3000,8 @@ struct BloscScratch {
 #[cfg(feature = "blosc")]
 #[derive(Default)]
 struct BloscCodecs {
-    /// LZ4 and zstd write only into room for their worst case.
+    /// zstd writes only into room for its worst case.
+    #[cfg(feature = "zstd")]
     staging: Vec<u8>,
     /// BloscLZ's hash table.
     blosclz: Vec<u32>,
@@ -3220,14 +3232,6 @@ impl BloscCodecs {
     /// Compress one stream into `dst`, returning its length, or 0 when it
     /// does not fit — c-blosc's `*_wrap_compress` with `maxout = dst.len()`.
     fn compress(&mut self, p: &BloscParams, src: &[u8], dst: &mut [u8]) -> FormatResult<usize> {
-        let fit = |out: &[u8], dst: &mut [u8]| {
-            if out.len() <= dst.len() {
-                dst[..out.len()].copy_from_slice(out);
-                out.len()
-            } else {
-                0
-            }
-        };
         match p.compcode {
             BLOSC_BLOSCLZ => {
                 let version = match p.release {
@@ -3246,11 +3250,12 @@ impl BloscCodecs {
             }
             BLOSC_LZ4HC => Ok(lz4hc::compress(p.clevel, src, dst, &mut self.lz4hc)),
             BLOSC_LZ4 => {
-                let staging = &mut self.staging;
-                staging.resize(lz4_flex::block::get_maximum_output_size(src.len()), 0);
-                let n = lz4_flex::block::compress_into(src, staging)
-                    .map_err(|e| FormatError::InvalidData(format!("blosc lz4 compress: {e}")))?;
-                Ok(fit(&staging[..n], dst))
+                // get_accel; c-blosc2's lz4_wrap_compress sets it back to 1.
+                let accel = match p.release {
+                    BloscRelease::C1 => 10 - p.clevel,
+                    BloscRelease::C2 => 1,
+                };
+                Ok(lz4::compress(accel, src, dst))
             }
             // Like snappy-c, refuses a destination short of the worst case.
             BLOSC_SNAPPY => Ok(self
@@ -3299,7 +3304,11 @@ impl BloscCodecs {
                 };
                 self.staging.clear();
                 z.compress(src, &mut self.staging);
-                Ok(fit(&self.staging, dst))
+                let n = self.staging.len();
+                Ok(dst.get_mut(..n).map_or(0, |d| {
+                    d.copy_from_slice(&self.staging);
+                    n
+                }))
             }
             other => blosc_compformat(other).map(|_| 0),
         }
