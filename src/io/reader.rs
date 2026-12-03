@@ -84,22 +84,19 @@ enum ChunkTarget<'a> {
 
 impl<'a> ChunkTarget<'a> {
     /// Per dimension, the chunk-grid positions whose chunks intersect the
-    /// target inside the extent `dims`: every chunk for `Full`; for a `Slice`
+    /// target: every chunk of the extent `dims` for `Full`; for a `Slice`
     /// those whose span `[origin, origin + chunk)` meets the selection span
-    /// `[start, start + count)`. `chunk_dims` holds no zero (the index grid
-    /// refuses one).
+    /// `[start, start + count)`, which a virtual source's read runs past the
+    /// extent. `chunk_dims` holds no zero (the index grid refuses one).
     fn chunk_ranges(&self, dims: &[u64], chunk_dims: &[u64]) -> Vec<std::ops::Range<u64>> {
         dims.iter()
             .zip(chunk_dims)
             .enumerate()
-            .map(|(d, (&n, &cd))| {
-                let end = n.div_ceil(cd);
-                match self {
-                    ChunkTarget::Full => 0..end,
-                    ChunkTarget::Slice { starts, counts } if counts[d] == 0 => 0..0,
-                    ChunkTarget::Slice { starts, counts } => {
-                        starts[d] / cd..starts[d].saturating_add(counts[d]).div_ceil(cd).min(end)
-                    }
+            .map(|(d, (&n, &cd))| match self {
+                ChunkTarget::Full => 0..n.div_ceil(cd),
+                ChunkTarget::Slice { counts, .. } if counts[d] == 0 => 0..0,
+                ChunkTarget::Slice { starts, counts } => {
+                    starts[d] / cd..starts[d].saturating_add(counts[d]).div_ceil(cd)
                 }
             })
             .collect()
@@ -174,8 +171,7 @@ impl ChunkOutputGeometry<'_> {
     /// Bytes the chunk at `coords` holds that the dataset extent reaches:
     /// [`image_bytes`](Self::image_bytes), except at an edge where the extent
     /// cuts the chunk short. A read covering all of them has taken everything
-    /// that chunk has to give, which is the same clip
-    /// [`ChunkOverlap::of`] applies.
+    /// a read inside the extent can want of that chunk.
     fn resident_bytes(&self, coords: &[u64]) -> u64 {
         let mut elems = 1u64;
         for (d, &c) in coords.iter().enumerate().take(self.dims.len()) {
@@ -207,10 +203,10 @@ impl<'a> ChunkPlacement<'a> {
     /// decoded image worth keeping.
     ///
     /// What the chunk has to give is the chunk clipped to the dataset extent,
-    /// the same clip [`ChunkOverlap::of`] applies and not the chunk image: an
-    /// edge chunk the extent cuts short is fully consumed by a read that takes
-    /// what is inside the extent. So a whole-dataset read leaves nothing,
-    /// whatever the extent does at the edges.
+    /// not the chunk image: an edge chunk the extent cuts short is fully
+    /// consumed by a read that takes what is inside the extent. So a
+    /// whole-dataset read leaves nothing, whatever the extent does at the
+    /// edges.
     fn leaves_chunk_unconsumed(&self, coords: &[u64]) -> bool {
         match ChunkOverlap::of(self, coords) {
             Some(overlap) => overlap.bytes(self.geo.element_size) < self.geo.resident_bytes(coords),
@@ -3241,20 +3237,88 @@ impl<'a> Unwritten<'a> {
     }
 }
 
+/// Whether the dataset has storage allocated: a contiguous block, a chunk
+/// index, an external file list, compact data, or a virtual mapping list.
+fn storage_allocated(info: &DatasetReadInfo) -> bool {
+    match &info.layout {
+        _ if !info.external_files.is_empty() => true,
+        DataLayoutMessage::Contiguous { address, .. } => *address != UNDEF_ADDR,
+        DataLayoutMessage::ChunkedV3 { b_tree_address, .. } => *b_tree_address != UNDEF_ADDR,
+        DataLayoutMessage::ChunkedV4 { index_address, .. } => *index_address != UNDEF_ADDR,
+        DataLayoutMessage::Compact { .. } | DataLayoutMessage::Virtual { .. } => true,
+    }
+}
+
+/// Refuse the box `starts`/`counts` a virtual dataset reads of its source
+/// `info`, at extent `dims`, where the source's storage holds no element of
+/// it. `H5D__virtual_read_one_src` reads the source selection where the
+/// mapping puts it, under the source's current extent, through the source's
+/// own storage (H5Dvirtual.c:1453-1457, 3286-3302 at eeba6ab8). A chunked
+/// source answers past its extent from its index
+/// ([`chunk_lookup::find_stored`]); one with no storage and a virtual one
+/// read as unwritten there. External files place an element at its
+/// row-major offset in the extent and read up to the end of their slots
+/// (H5Defl.c:314-315), so a box runs past the slowest dimension as far as
+/// they reach, and past any other would read another element's bytes. A
+/// contiguous or compact block ends at the extent; libhdf5 reads the bytes
+/// after it, which no element holds, and the box is refused.
+fn check_source_box(
+    info: &DatasetReadInfo,
+    dims: &[u64],
+    starts: &[u64],
+    counts: &[u64],
+) -> IoResult<()> {
+    let unbounded = || vec![u64::MAX; dims.len()];
+    if !storage_allocated(info) {
+        return Ok(check_box(&unbounded(), starts, counts)?);
+    }
+    if !info.external_files.is_empty() {
+        let mut reach = dims.to_vec();
+        if let Some(rows) = reach.first_mut() {
+            *rows = u64::MAX;
+        }
+        check_box(&reach, starts, counts)?;
+        if counts.contains(&0) {
+            return Ok(());
+        }
+        // The box's last element lies furthest into the files.
+        let last = (0..dims.len()).try_fold(0u64, |at, d| {
+            at.checked_mul(dims[d])?
+                .checked_add(starts[d] + counts[d] - 1)
+        });
+        let held = (info.external_files.iter()).fold(0u64, |a, s| a.saturating_add(s.size));
+        let end = last.and_then(|l| {
+            l.checked_add(1)?
+                .checked_mul(info.datatype.element_size() as u64)
+        });
+        if end.is_none_or(|end| end > held) {
+            return Err(external_past_end());
+        }
+        return Ok(());
+    }
+    match info.layout {
+        DataLayoutMessage::ChunkedV3 { .. }
+        | DataLayoutMessage::ChunkedV4 { .. }
+        | DataLayoutMessage::Virtual { .. } => Ok(check_box(&unbounded(), starts, counts)?),
+        DataLayoutMessage::Contiguous { .. } | DataLayoutMessage::Compact { .. } => {
+            Ok(check_box(dims, starts, counts)?)
+        }
+    }
+}
+
+/// `H5D__efl_read` reading past the slots of an external file list
+/// (H5Defl.c:314-315 at eeba6ab8).
+fn external_past_end() -> crate::io::IoError {
+    crate::io::IoError::InvalidState("read past the logical end of the external file list".into())
+}
+
 /// `H5D__read`'s early exit for a dataset with no storage allocated (no
 /// contiguous block, chunk index or external file list): `out` reads as
 /// [`Unwritten::unallocated`], and `true` says nothing is left to read. A
 /// dataset with no fill value defined and a fill time other than never has
 /// no data at all, and libhdf5 refuses the read.
 fn read_unallocated(info: &DatasetReadInfo, out: &mut [u8], dst: ReadDst) -> IoResult<bool> {
-    let allocated = match &info.layout {
-        _ if !info.external_files.is_empty() => true,
-        DataLayoutMessage::Contiguous { address, .. } => *address != UNDEF_ADDR,
-        DataLayoutMessage::ChunkedV3 { b_tree_address, .. } => *b_tree_address != UNDEF_ADDR,
-        DataLayoutMessage::ChunkedV4 { index_address, .. } => *index_address != UNDEF_ADDR,
-        DataLayoutMessage::Compact { .. } | DataLayoutMessage::Virtual { .. } => true,
-    };
-    if allocated {
+    if storage_allocated(info) {
         return Ok(false);
     }
     if out.is_empty() {
@@ -3479,9 +3543,7 @@ fn read_external_file_bytes(
     let mut written = 0usize;
     while written < out.len() {
         let Some(slot) = external_files.get(slot_idx) else {
-            return Err(crate::io::IoError::InvalidState(
-                "read past the logical end of the external file list".into(),
-            ));
+            return Err(external_past_end());
         };
         let at = external_file_address(&slot.name, slot.offset, skip)?;
         let full_path = combine_prefixed_path(extfile_prefix, &slot.name)?;
@@ -3660,16 +3722,25 @@ impl VirtualPlan {
 
     /// Mapping `i`'s source selection resolved against the source extent
     /// `dims`; the resolution against the first extent a read saw is kept.
+    /// The selection stays where the mapping puts it when the source is
+    /// smaller (`H5S_extent_copy`, H5Dvirtual.c:1453-1457 at eeba6ab8), so
+    /// it is resolved in the extent that holds both.
     fn source_selection(
         &self,
         i: usize,
         dims: &[u64],
     ) -> Result<std::borrow::Cow<'_, ResolvedSelection>, String> {
         let resolve = || {
-            self.mappings[i]
-                .source_selection
-                .resolve(dims)
-                .map_err(|e| e.to_string())
+            let sel = &self.mappings[i].source_selection;
+            let holding: Vec<u64> = match sel.bounds() {
+                Some((_, hi)) if hi.len() == dims.len() => dims
+                    .iter()
+                    .zip(&hi)
+                    .map(|(&d, &h)| d.max(h.saturating_add(1)))
+                    .collect(),
+                _ => dims.to_vec(),
+            };
+            sel.resolve(&holding).map_err(|e| e.to_string())
         };
         let (held_dims, held) = self.source_resolved[i].get_or_init(|| (dims.to_vec(), resolve()));
         if held_dims == dims {
@@ -4047,8 +4118,11 @@ fn read_job_bytes(handle: &FileHandle, j: &ChunkReadJob) -> IoResult<Vec<u8>> {
 const PREAD_COST_BYTES: u64 = 16 * 1024;
 
 /// One chunk's intersection with the read box, in global dataset indices.
+/// The box alone bounds it: a box inside the extent keeps it there, and a
+/// virtual source's box past the extent takes the chunk as stored, as
+/// `H5D__chunk_read` reads a chunk whole (H5Dchunk.c:2891 at eeba6ab8).
 ///
-/// The single derivation of chunk ∩ selection ∩ extent:
+/// The single derivation of chunk ∩ selection:
 /// [`for_each_chunk_run`] decomposes this box into contiguous runs and
 /// [`ChunkOverlap::bytes`] measures it, so what a plan is measured to cover
 /// and what the same plan places can never disagree.
@@ -4077,7 +4151,7 @@ impl ChunkOverlap {
         let mut hi = vec![0u64; ndims];
         for d in 0..ndims {
             let origin = chunk_coords[d].saturating_mul(chunk_dims[d]);
-            let chunk_end = origin.saturating_add(chunk_dims[d]).min(dims[d]);
+            let chunk_end = origin.saturating_add(chunk_dims[d]);
             let sel_end = starts[d].saturating_add(counts[d]);
             lo[d] = origin.max(starts[d]);
             hi[d] = chunk_end.min(sel_end);
@@ -4158,7 +4232,7 @@ fn for_each_chunk_run(
         counts,
     } = *place;
     let ndims = dims.len();
-    // Global intersection box [lo, hi) of chunk ∩ selection ∩ dataset; `None`
+    // Global intersection box [lo, hi) of chunk ∩ selection; `None`
     // covers the rank-0 case the indexing below could not survive.
     let Some(ChunkOverlap { lo, hi }) = ChunkOverlap::of(place, chunk_coords) else {
         return;
@@ -8449,15 +8523,12 @@ impl Hdf5Reader {
         out: &mut [u8],
     ) -> IoResult<()> {
         let info = &self.datasets[pos];
+        check_source_box(info, sel.view.dims(info), sel.starts, sel.counts)?;
         let cast = match to_memory {
-            ToMemory::Virtual(mem) => {
-                check_box(sel.view.dims(info), sel.starts, sel.counts)?;
-                return self.read_virtual_into(pos, sel, mem, out);
-            }
-            ToMemory::Stored(None) => return self.read_slice_into_unconverted(pos, sel, out),
+            ToMemory::Virtual(mem) => return self.read_virtual_into(pos, sel, mem, out),
+            ToMemory::Stored(None) => return self.read_box_into_unconverted(pos, sel, out),
             ToMemory::Stored(Some(cast)) => cast,
         };
-        check_box(sel.view.dims(info), sel.starts, sel.counts)?;
         let stored_len = saturating_byte_len(sel.counts, info.datatype.element_size() as u64);
         let mut stored = alloc_tiled_fill(crate::format::bytes::to_usize(stored_len)?, None)?;
         if sel.dst == ReadDst::Fresh && !cast.writes_whole() {
@@ -8467,7 +8538,7 @@ impl Hdf5Reader {
             dst: ReadDst::Fresh,
             ..*sel
         };
-        self.read_slice_into_unconverted(pos, &sel, &mut stored)?;
+        self.read_box_into_unconverted(pos, &sel, &mut stored)?;
         Ok(cast.apply(&stored, out)?)
     }
 
@@ -8638,7 +8709,8 @@ impl Hdf5Reader {
                 // read would meet them in the file.
                 let mut at: Vec<u64> = ranges.iter().map(|r| r.start).collect();
                 'chunks: loop {
-                    if let Some(rec) = chunk_lookup::find(&self.handle, &view, blocks, &at)? {
+                    if let Some(rec) = chunk_lookup::find_stored(&self.handle, &view, blocks, &at)?
+                    {
                         let filtered = chunk_grid::chunk_pipeline(
                             req.pipeline,
                             skip_edges,
@@ -8941,6 +9013,19 @@ impl Hdf5Reader {
         sel: &SliceRead,
         out: &mut [u8],
     ) -> IoResult<()> {
+        let info = &self.datasets[pos];
+        check_box(sel.view.dims(info), sel.starts, sel.counts)?;
+        self.read_box_into_unconverted(pos, sel, out)
+    }
+
+    /// [`read_slice_into_unconverted`](Self::read_slice_into_unconverted)
+    /// of a box the caller has checked.
+    fn read_box_into_unconverted(
+        &self,
+        pos: usize,
+        sel: &SliceRead,
+        out: &mut [u8],
+    ) -> IoResult<()> {
         let &SliceRead {
             view,
             starts,
@@ -8954,7 +9039,6 @@ impl Hdf5Reader {
         let fill = &info.fill;
         let external_files = &info.external_files;
 
-        check_box(dims, starts, counts)?;
         if read_unallocated(info, out, dst)? {
             return Ok(());
         }
