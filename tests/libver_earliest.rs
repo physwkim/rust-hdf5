@@ -21,6 +21,9 @@
 //! `h5clear`, which is the check that the structures are not merely present
 //! but correct.
 
+mod common;
+
+use common::h5_tool;
 use rust_hdf5::format::btree_v1::{BTreeV1Config, BTreeV1Node};
 use rust_hdf5::format::local_heap::{local_heap_get_string, LocalHeapHeader};
 use rust_hdf5::format::messages::data_layout::{ChunkIndexType, DataLayoutMessage};
@@ -60,13 +63,6 @@ fn python() -> Option<&'static str> {
         found
     })
     .as_deref()
-}
-
-/// A libhdf5 command-line tool from the same install as `py`, or `None` when
-/// that install ships without it.
-fn h5_tool(py: &str, name: &str) -> Option<std::path::PathBuf> {
-    let tool = std::path::Path::new(py).parent()?.join(name);
-    tool.exists().then_some(tool)
 }
 
 fn tmp(name: &str) -> std::path::PathBuf {

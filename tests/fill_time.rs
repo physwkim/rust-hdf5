@@ -96,10 +96,8 @@ fn fill_time_accessor_reads_declared_policy() {
     std::fs::remove_file(&path).ok();
 }
 
-/// `fill_time()` is a read-mode accessor — same shape as `fill_value()`,
-/// `storage_layout()`.
 #[test]
-fn fill_time_unavailable_in_write_mode() {
+fn fill_time_in_write_mode_matches_the_closed_file() {
     let path = tmp("write_mode");
     let file = H5File::create(&path).unwrap();
     let ds = file
@@ -108,7 +106,16 @@ fn fill_time_unavailable_in_write_mode() {
         .fill_value(1)
         .create("d")
         .unwrap();
-    assert!(ds.fill_time().is_err());
+    let live = ds.fill_time().unwrap();
+    drop(ds);
+    file.close().unwrap();
+    let closed = H5File::open(&path)
+        .unwrap()
+        .dataset("d")
+        .unwrap()
+        .fill_time()
+        .unwrap();
+    assert_eq!(live, closed);
     std::fs::remove_file(&path).ok();
 }
 

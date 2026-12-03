@@ -415,6 +415,62 @@ fn a_virtual_source_is_unlocked_by_the_last_dataset_handle() {
     let _ = std::fs::remove_dir_all(src.parent().unwrap());
 }
 
+/// In a write session the source is held the same way: from one read to
+/// the next while a handle on the virtual dataset lives, and released with
+/// the last one.
+#[test]
+fn a_virtual_source_read_in_a_write_session_is_held_by_its_handles() {
+    use rust_hdf5::Selection;
+    let src = unique_tmp("vds_session_source");
+    let vds = src.parent().unwrap().join("vds_session_holder.h5");
+    enabled()
+        .create(&src)
+        .unwrap()
+        .new_dataset::<i32>()
+        .shape([2usize, 4])
+        .create("data")
+        .unwrap()
+        .write_raw(&(0..8i32).collect::<Vec<_>>())
+        .unwrap();
+
+    let want: Vec<i32> = (0..8).collect();
+    let file = enabled().create(&vds).unwrap();
+    let ds = file
+        .new_dataset::<i32>()
+        .shape([2usize, 4])
+        .fill_value(-9i32)
+        .virtual_mapping(
+            Selection::All,
+            src.to_str().unwrap(),
+            "data",
+            Selection::All,
+        )
+        .create("v")
+        .unwrap();
+    assert_eq!(ds.read_raw::<i32>().unwrap(), want);
+    assert!(
+        enabled().open_rw(&src).is_err(),
+        "expected the source to stay open between reads"
+    );
+    assert_eq!(ds.read_raw::<i32>().unwrap(), want);
+
+    drop(ds);
+    assert!(
+        enabled().open_rw(&src).is_ok(),
+        "expected the last handle to release the source"
+    );
+
+    let ds = file.dataset("v").unwrap();
+    assert_eq!(ds.read_raw::<i32>().unwrap(), want);
+    assert!(
+        enabled().open_rw(&src).is_err(),
+        "expected the next read to take the source again"
+    );
+    drop(ds);
+    drop(file);
+    let _ = std::fs::remove_dir_all(src.parent().unwrap());
+}
+
 /// Which virtual dataset closed decides which source is released: two
 /// virtual datasets in one file, one source each. Measured against libhdf5
 /// 1.14.6 — closing the first drops only its own source's descriptor.
@@ -534,4 +590,54 @@ fn a_shared_virtual_source_waits_for_the_last_of_its_readers() {
     );
     drop(reader);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A file holding the 4-element dataset `data`.
+#[cfg(target_os = "linux")]
+fn four_element_source(label: &str) -> PathBuf {
+    let src = unique_tmp(label);
+    enabled()
+        .create(&src)
+        .unwrap()
+        .new_dataset::<i32>()
+        .shape([4usize])
+        .create("data")
+        .unwrap()
+        .write_raw(&[1i32, 2, 3, 4])
+        .unwrap();
+    src
+}
+
+/// Descriptors this process holds open on `path`'s file.
+#[cfg(target_os = "linux")]
+fn descriptors_on(path: &std::path::Path) -> usize {
+    use std::os::unix::fs::MetadataExt;
+    let want = std::fs::metadata(path).unwrap();
+    std::fs::read_dir("/proc/self/fd")
+        .unwrap()
+        .filter_map(|e| std::fs::metadata(e.ok()?.path()).ok())
+        .filter(|m| m.dev() == want.dev() && m.ino() == want.ino())
+        .count()
+}
+
+/// An open holds one descriptor on its file, as libhdf5's sec2 driver does,
+/// whether it reads through a map or reads back what a write session wrote.
+#[cfg(target_os = "linux")]
+#[test]
+fn an_open_holds_one_descriptor() {
+    let src = four_element_source("one_descriptor");
+    {
+        let file = enabled().open(&src).unwrap();
+        let ds = file.dataset("data").unwrap();
+        assert_eq!(ds.read_raw::<i32>().unwrap(), [1, 2, 3, 4]);
+        assert_eq!(descriptors_on(&src), 1);
+    }
+    {
+        let file = enabled().open_rw(&src).unwrap();
+        let ds = file.dataset("data").unwrap();
+        assert_eq!(ds.read_raw::<i32>().unwrap(), [1, 2, 3, 4]);
+        assert_eq!(descriptors_on(&src), 1);
+    }
+    assert_eq!(descriptors_on(&src), 0);
+    let _ = std::fs::remove_dir_all(src.parent().unwrap());
 }

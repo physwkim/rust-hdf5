@@ -620,7 +620,7 @@ impl SwmrWriter {
             )));
         }
         let ds = self.writer.ds(ds_index);
-        let _op = ds.op.lock();
+        let _op = ds.write_op();
         self.writer
             .write_chunk_at_coords_inner(ds_index, chunk_coords, bytes)
     }
@@ -676,7 +676,7 @@ impl SwmrWriter {
         raw_mask: Option<u32>,
     ) -> IoResult<()> {
         let ds = writer.ds(ds_index);
-        let _op = ds.op.lock();
+        let _op = ds.write_op();
         let fixed_grid = {
             let m = ds.lock();
             match m.fixed_array.as_ref() {
@@ -1109,7 +1109,7 @@ mod swmr_hardlink_tests {
             w.append_frame(idx, &[1u8, 2, 3, 4]).unwrap();
             w.close().unwrap();
         }
-        let mut r = Hdf5Reader::open(&path).unwrap();
+        let r = Hdf5Reader::open(&path).unwrap();
         let names: Vec<String> = r.dataset_names().iter().map(|s| s.to_string()).collect();
         assert!(
             names.iter().any(|n| n == "alias"),
@@ -1154,7 +1154,7 @@ mod swmr_hardlink_tests {
 
             w.flush().unwrap();
             assert_eq!(w.band_buffers[&idx].frames.len(), 1);
-            let mut r = Hdf5Reader::open_swmr_with_locking(
+            let r = Hdf5Reader::open_swmr_with_locking(
                 &path,
                 crate::io::locking::FileLocking::Disabled,
             )
@@ -1168,7 +1168,7 @@ mod swmr_hardlink_tests {
             assert!(w.band_buffers[&idx].frames.is_empty());
             w.close().unwrap();
         }
-        let mut r = Hdf5Reader::open(&path).unwrap();
+        let r = Hdf5Reader::open(&path).unwrap();
         assert_eq!(r.read_dataset_raw("frames").unwrap(), frames(6));
     }
 
@@ -1196,7 +1196,7 @@ mod swmr_hardlink_tests {
                 w.append_frame(single, &v.to_le_bytes()).unwrap();
             }
             w.flush().unwrap();
-            let mut r = Hdf5Reader::open_swmr_with_locking(
+            let r = Hdf5Reader::open_swmr_with_locking(
                 &path,
                 crate::io::locking::FileLocking::Disabled,
             )
@@ -1211,7 +1211,7 @@ mod swmr_hardlink_tests {
             }
             w.close().unwrap();
         }
-        let mut r = Hdf5Reader::open(&path).unwrap();
+        let r = Hdf5Reader::open(&path).unwrap();
         for name in ["banded", "single"] {
             assert_eq!(r.dataset_shape(name).unwrap(), vec![5]);
             assert_eq!(r.read_dataset_raw(name).unwrap(), bytes(5));
@@ -1288,7 +1288,7 @@ mod swmr_hardlink_tests {
             // cannot rewrite in place") and left the file SWMR-dirty.
             w.close().unwrap();
         }
-        let mut r = Hdf5Reader::open(&path).unwrap();
+        let r = Hdf5Reader::open(&path).unwrap();
         let names: Vec<String> = r.dataset_names().iter().map(|s| s.to_string()).collect();
         assert!(
             names.iter().any(|n| n == "alias"),
@@ -1348,7 +1348,7 @@ mod swmr_hardlink_tests {
         );
 
         w.close().unwrap();
-        let mut r = Hdf5Reader::open(&path).unwrap();
+        let r = Hdf5Reader::open(&path).unwrap();
         let names: Vec<String> = r.dataset_names().iter().map(|s| s.to_string()).collect();
         assert_eq!(names, vec!["frames".to_string()]);
         assert_eq!(r.read_dataset_raw("frames").unwrap(), vec![1u8, 2, 3, 4]);
@@ -1455,5 +1455,40 @@ mod swmr_hardlink_tests {
             "group created after start_swmr missing: {:?}",
             r.group_paths()
         );
+    }
+
+    /// `start_swmr` stamps the references written before it, so a read in
+    /// the SWMR window resolves them.
+    #[test]
+    fn references_written_before_start_swmr_read_during_it() {
+        use crate::format::selection::Selection;
+        let dir = TmpDir::new("refs");
+        let path = dir.file();
+        let mut w = SwmrWriter::create(&path).unwrap();
+        w.create_streaming_dataset("frames", DatatypeMessage::u8_type(), &[2, 2])
+            .unwrap();
+        let writer = w.writer_mut();
+        let ctx = *writer.ctx();
+        let refs = writer
+            .create_dataset("refs", DatatypeMessage::object_reference(&ctx), &[1])
+            .unwrap();
+        writer
+            .write_object_references(refs, 0, &["/frames"])
+            .unwrap();
+        let regions = writer
+            .create_dataset("regions", DatatypeMessage::region_reference(&ctx), &[1])
+            .unwrap();
+        writer
+            .write_region_references(regions, 0, &[("/frames", Selection::All)])
+            .unwrap();
+        w.start_swmr().unwrap();
+        for index in [refs, regions] {
+            let read = w
+                .writer_mut()
+                .read_live(index, |r, n| r.read_references(n))
+                .unwrap();
+            assert_eq!(read[0].path(), Some("/frames"));
+        }
+        w.close().unwrap();
     }
 }

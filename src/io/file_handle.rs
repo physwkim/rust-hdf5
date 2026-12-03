@@ -2,7 +2,6 @@ use std::fs::{File, OpenOptions};
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(feature = "mmap")]
 use std::sync::Arc;
 use std::sync::Mutex;
 
@@ -52,7 +51,11 @@ compile_error!(
 /// coalesces them. Until SWMR writing starts: see
 /// [`start_swmr_write`](Self::start_swmr_write).
 pub struct FileHandle {
-    file: File,
+    /// Shared with this handle's map and its [`read_only_view`]s, so an open
+    /// holds one descriptor, as libhdf5's does.
+    ///
+    /// [`read_only_view`]: Self::read_only_view
+    file: Arc<File>,
     /// Where this handle's reads come from. Every read entry point goes
     /// through it; `file` is private, so no caller can reach the descriptor
     /// around it.
@@ -89,6 +92,8 @@ pub struct FileHandle {
     /// whose checksum fails before giving up: libhdf5's
     /// `H5Pset_metadata_read_attempts`, 1 unless the file is read under SWMR.
     read_attempts: NonZeroU32,
+    #[cfg(test)]
+    writes: std::sync::atomic::AtomicU64,
 }
 
 /// Where a [`FileHandle`]'s bytes come from — the one place that decides, so
@@ -111,6 +116,10 @@ pub struct FileHandle {
 enum ReadSource {
     /// Positioned reads (`pread`) against the descriptor.
     Pread,
+    /// Positioned reads of a file a writer in this process is still filling:
+    /// what it has allocated up to `eoa` (absolute) and not yet written reads
+    /// as zeros, as `H5FD__sec2_read` reads it (H5FDsec2.c:668).
+    Allocated { eoa: u64 },
     /// A read-only map of the whole file as of the moment it was taken, held
     /// only while the handle holds its shared lock ([`Self::for_read_only`]).
     /// Reads up to [`MAP_MAX_READ`] come out of it; larger ones still go
@@ -129,21 +138,17 @@ enum ReadSource {
 /// A read-only map of the file together with the shared lock it was taken
 /// under.
 ///
-/// The lock is held on the open file, not on any one descriptor, so a
-/// duplicate of the handle's descriptor keeps it for as long as the
-/// duplicate is open — the contract [`std::fs::File::lock_shared`] states
-/// for every platform: the lock goes when the file is closed along with
-/// every descriptor or handle duplicated from it. Holding one here makes
-/// the map's lifetime the lock's: a share of the map that outlives its
-/// handle — a zero-copy view — still keeps out every writer that honours
-/// locks, and a truncation under the map stays impossible for as long as
-/// the map is reachable. The one way the lock could go first,
+/// The lock goes only when the file is closed, which the handle's descriptor
+/// held here puts off for as long as the map is: a share of the map that
+/// outlives its handle — a zero-copy view — still keeps out every writer that
+/// honours locks, and a truncation under the map stays impossible for as long
+/// as the map is reachable. The one way the lock could go first,
 /// [`FileHandle::release_lock`], refuses read-only handles for this reason.
 #[cfg(feature = "mmap")]
 pub(crate) struct LockedMap {
     map: memmap2::Mmap,
     /// Declared after `map`, so the pages go before the lock does.
-    _lock: File,
+    _lock: Arc<File>,
 }
 
 #[cfg(feature = "mmap")]
@@ -224,10 +229,9 @@ impl ReadSource {
     ///
     /// Mapping failure is not an open failure. An empty file (`mmap` rejects a
     /// zero length), a file longer than the address space holds, a filesystem
-    /// or platform that refuses `mmap`, a descriptor that cannot be
-    /// duplicated to keep the lock — each lands on `Pread`, which every
+    /// or platform that refuses `mmap` — each lands on `Pread`, which every
     /// caller already cannot tell from a map.
-    fn for_read_only(file: &File, lock_held: bool) -> Self {
+    fn for_read_only(file: &Arc<File>, lock_held: bool) -> Self {
         #[cfg(feature = "mmap")]
         {
             let len = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -241,9 +245,9 @@ impl ReadSource {
                 // the mapped bytes as a snapshot: nothing here caches a
                 // borrowed slice, so a concurrent modification can only be
                 // seen or not seen, never half-seen.
-                if let (Ok(lock), Ok(map)) = (file.try_clone(), unsafe { memmap2::Mmap::map(file) })
-                {
-                    return ReadSource::Mapped(Arc::new(LockedMap { map, _lock: lock }));
+                if let Ok(map) = unsafe { memmap2::Mmap::map(&**file) } {
+                    let _lock = Arc::clone(file);
+                    return ReadSource::Mapped(Arc::new(LockedMap { map, _lock }));
                 }
             }
         }
@@ -271,6 +275,7 @@ impl ReadSource {
             #[cfg(feature = "mmap")]
             ReadSource::Mapped(map) => Ok(map.len() as u64),
             ReadSource::Pread => Ok(file.metadata()?.len()),
+            ReadSource::Allocated { eoa } => Ok(file.metadata()?.len().max(*eoa)),
         }
     }
 
@@ -285,7 +290,12 @@ impl ReadSource {
             return Ok(mapped_range(map, at, len)?.to_vec());
         }
         let mut buf = vec![0u8; len];
-        pread_exact(file, at, &mut buf)?;
+        match self {
+            ReadSource::Allocated { .. } => {
+                pread_upto(file, at, &mut buf)?;
+            }
+            _ => pread_exact(file, at, &mut buf)?,
+        }
         Ok(buf)
     }
 
@@ -298,16 +308,10 @@ impl ReadSource {
             return Ok(mapped_range(map, at, max_len.min(avail))?.to_vec());
         }
         let mut buf = vec![0u8; max_len];
-        let mut total = 0;
-        while total < buf.len() {
-            match pread(file, at + total as u64, &mut buf[total..]) {
-                Ok(0) => break,
-                Ok(n) => total += n,
-                Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                Err(e) => return Err(e),
-            }
+        let total = pread_upto(file, at, &mut buf)?;
+        if !matches!(self, ReadSource::Allocated { .. }) {
+            buf.truncate(total);
         }
-        buf.truncate(total);
         Ok(buf)
     }
 
@@ -327,6 +331,19 @@ impl ReadSource {
             return Ok(());
         }
         let _ = dst;
+        if let ReadSource::Allocated { eoa } = *self {
+            let read = pread_upto(file, at, buf)?;
+            if read < buf.len() {
+                if at.checked_add(buf.len() as u64).is_none_or(|end| end > eoa) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::UnexpectedEof,
+                        "failed to fill whole buffer",
+                    ));
+                }
+                buf[read..].fill(0);
+            }
+            return Ok(());
+        }
         pread_exact(file, at, buf)
     }
 }
@@ -567,7 +584,7 @@ impl Drop for LoadDepth {
 impl FileHandle {
     /// Wrap an already-opened file. Every constructor goes through here, so
     /// every handle starts with an empty accumulator over its own descriptor.
-    fn new(file: File, writable: bool, lock_policy: FileLocking, lock_held: bool) -> Self {
+    fn new(file: Arc<File>, writable: bool, lock_policy: FileLocking, lock_held: bool) -> Self {
         Self {
             file,
             source: ReadSource::Pread,
@@ -579,13 +596,66 @@ impl FileHandle {
             lock_held,
             base: 0,
             read_attempts: NonZeroU32::MIN,
+            #[cfg(test)]
+            writes: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn writes(&self) -> u64 {
+        self.writes.load(Ordering::Relaxed)
+    }
+
+    /// Holds no lock of its own (this handle's outlives it) and reads by
+    /// `pread`, never a map, since the file keeps growing. `eoa` is the end of
+    /// the space allocated so far, which reads as zeros where it is not yet
+    /// written.
+    pub(crate) fn read_only_view(&self, eoa: u64) -> std::io::Result<Self> {
+        self.flush()?;
+        let mut view = Self::new(Arc::clone(&self.file), false, self.lock_policy, false);
+        view.source = ReadSource::Allocated {
+            eoa: self.abs(eoa)?,
+        };
+        view.base = self.base;
+        view.read_attempts = self.read_attempts;
+        Ok(view)
+    }
+
+    /// Whether `path` names the file this handle has open. Unix compares
+    /// device and inode, as libhdf5's sec2 driver does (`H5FD__sec2_cmp`), so
+    /// a hard link counts; elsewhere the canonical paths are compared against
+    /// `opened_as`, which a symlink passes and a hard link does not.
+    pub(crate) fn is_open_at(&self, opened_as: &Path, path: &Path) -> bool {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let _ = opened_as;
+            match (self.file.metadata(), std::fs::metadata(path)) {
+                (Ok(open), Ok(named)) => open.dev() == named.dev() && open.ino() == named.ino(),
+                _ => false,
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            match (
+                std::fs::canonicalize(opened_as),
+                std::fs::canonicalize(path),
+            ) {
+                (Ok(open), Ok(named)) => open == named,
+                _ => false,
+            }
+        }
+    }
+
+    pub(crate) fn lock_policy(&self) -> FileLocking {
+        self.lock_policy
+    }
+
     /// Wrap a file opened read-only. The only constructor that can install a
-    /// map, and the only one that hands `new` a `writable` of `false` — which
-    /// is what makes `Mapped` imply read-only (see [`ReadSource`]).
+    /// map — which is what makes `Mapped` imply read-only (see
+    /// [`ReadSource`]).
     fn new_read_only(file: File, lock_policy: FileLocking, lock_held: bool) -> Self {
+        let file = Arc::new(file);
         let source = ReadSource::for_read_only(&file, lock_held);
         let mut handle = Self::new(file, false, lock_policy, lock_held);
         handle.source = source;
@@ -622,7 +692,7 @@ impl FileHandle {
         if file.metadata()?.len() > 0 {
             file.set_len(0)?;
         }
-        Ok(Self::new(file, true, policy, lock_held))
+        Ok(Self::new(Arc::new(file), true, policy, lock_held))
     }
 
     /// Open a file for read/write access, creating it when it does not exist
@@ -645,7 +715,7 @@ impl FileHandle {
             .truncate(false)
             .open(path)?;
         let lock_held = locking::try_acquire(&file, LockMode::Exclusive, policy)?;
-        Ok(Self::new(file, true, policy, lock_held))
+        Ok(Self::new(Arc::new(file), true, policy, lock_held))
     }
 
     /// Open an existing file for read-only access with the env-var-derived
@@ -670,7 +740,7 @@ impl FileHandle {
     pub fn open_readwrite_with_locking(path: &Path, policy: FileLocking) -> std::io::Result<Self> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
         let lock_held = locking::try_acquire(&file, LockMode::Exclusive, policy)?;
-        Ok(Self::new(file, true, policy, lock_held))
+        Ok(Self::new(Arc::new(file), true, policy, lock_held))
     }
 
     /// Byte offset of the HDF5 address space within the file — the userblock
@@ -803,8 +873,8 @@ impl FileHandle {
     ///
     /// A read-only handle is refused: its shared lock is the map's and every
     /// live share of the map's ([`LockedMap`]), and releasing it here would
-    /// release it for the duplicates too. Nothing needs to attach behind a
-    /// reader in any case; the release is the SWMR writer's downgrade.
+    /// release it under them too. Nothing needs to attach behind a reader in
+    /// any case; the release is the SWMR writer's downgrade.
     pub fn release_lock(&mut self) -> std::io::Result<()> {
         if !self.writable {
             return Err(std::io::Error::new(
@@ -830,6 +900,8 @@ impl FileHandle {
     /// file's seek cursor, so distinct, non-overlapping offsets are safe to
     /// write concurrently. Takes `&self` for exactly that reason.
     pub fn write_at(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        #[cfg(test)]
+        self.writes.fetch_add(1, Ordering::Relaxed);
         if !self.writable {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
@@ -986,7 +1058,7 @@ impl FileHandle {
     pub fn map_snapshot(&self) -> Option<Arc<LockedMap>> {
         match &self.source {
             ReadSource::Mapped(map) => Some(Arc::clone(map)),
-            ReadSource::Pread => None,
+            ReadSource::Pread | ReadSource::Allocated { .. } => None,
         }
     }
 
@@ -997,7 +1069,10 @@ impl FileHandle {
     fn is_mapped(&self) -> bool {
         // Written against `Pread` rather than `Mapped` so it reads the same
         // in a build that has no `Mapped` variant to name.
-        !matches!(self.source, ReadSource::Pread)
+        !matches!(
+            self.source,
+            ReadSource::Pread | ReadSource::Allocated { .. }
+        )
     }
 
     /// Translate an HDF5 address into a file offset. Fails rather than wraps
@@ -1148,12 +1223,12 @@ fn pread(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
 }
 
 /// Positioned read of as much of `buf` as the file holds at `offset`, leaving
-/// the bytes past the end of the file untouched.
+/// the bytes past the end of the file untouched; how many it read.
 ///
 /// The accumulator reads a run's gaps back through this before flushing, and a
 /// run may reach past the end of the file — where a plain `pread_exact` would
 /// fail on bytes that a `pwrite` is about to create as a zero-filled hole.
-fn pread_upto(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+fn pread_upto(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut total = 0;
     while total < buf.len() {
         match pread(file, offset + total as u64, &mut buf[total..]) {
@@ -1163,7 +1238,7 @@ fn pread_upto(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
             Err(e) => return Err(e),
         }
     }
-    Ok(())
+    Ok(total)
 }
 
 /// Positioned read of exactly `buf.len()` bytes from `file` at `offset`,
@@ -1679,6 +1754,26 @@ mod read_source_tests {
                 .unwrap();
             assert_eq!(out, want, "read_exact_at_into");
         }
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn a_view_reads_allocated_unwritten_space_as_zeros_up_to_its_end() {
+        let d = dir("view_eoa");
+        let path = d.join("f.bin");
+        let handle = FileHandle::create(&path).unwrap();
+        handle.write_at(0, &[1, 2, 3, 4]).unwrap();
+        let view = handle.read_only_view(8).unwrap();
+        assert_eq!(view.read_at(0, 8).unwrap(), [1, 2, 3, 4, 0, 0, 0, 0]);
+        assert_eq!(view.read_at_most(2, 64).unwrap(), [3, 4, 0, 0, 0, 0]);
+        let mut buf = [9u8; 6];
+        view.read_exact_at_into(2, &mut buf, ReadDst::Fresh)
+            .unwrap();
+        assert_eq!(buf, [3, 4, 0, 0, 0, 0]);
+        assert!(view.read_at(4, 5).is_err());
+        assert!(view
+            .read_exact_at_into(4, &mut [0; 5], ReadDst::Fresh)
+            .is_err());
         let _ = std::fs::remove_dir_all(&d);
     }
 }

@@ -13,6 +13,8 @@
 //! and a writer that lays out a fresh extension instead must reproduce what it
 //! read or the file loses declarations no other structure repeats.
 
+mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -167,8 +169,7 @@ fn append_dataset(path: &PathBuf, name: &str) {
     file.close().unwrap();
 }
 
-/// The same Python-install probe `tests/sohm_append.rs` uses: the tools beside
-/// it are the ones of the libhdf5 h5py is linked against.
+/// The same Python-install probe `tests/sohm_append.rs` uses.
 const TEST_PYTHONS: [&str; 2] = [
     "/Users/stevek/mamba/envs/bs2026.1/bin/python",
     "/home/stevek/micromamba/envs/tomo/bin/python",
@@ -190,14 +191,10 @@ fn python() -> Option<&'static str> {
     .as_deref()
 }
 
-/// Run a libhdf5 tool from beside the probe python and return its stdout.
+/// Run a libhdf5 tool (`common::h5_tool`) and return its stdout.
 /// `None` when neither is installed.
 fn tool_output(name: &str, args: &[&str]) -> Option<String> {
-    let py = python()?;
-    let exe = Path::new(py).parent().unwrap().join(name);
-    if !exe.exists() {
-        return None;
-    }
+    let exe = common::h5_tool(python()?, name)?;
     let out = std::process::Command::new(&exe)
         .args(args)
         .output()

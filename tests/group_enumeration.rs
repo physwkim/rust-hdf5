@@ -282,3 +282,39 @@ fn reopen_session_can_attribute_a_datasetless_group() {
     drop(file);
     cleanup(&path);
 }
+
+/// A write session opens only a group the file holds, as `H5Gopen2` does and
+/// as read mode already did: a missing name, a dataset, and a deleted group
+/// are refused instead of handed back as a handle whose listings come up empty.
+#[test]
+fn write_session_group_opens_only_live_groups() {
+    use rust_hdf5::Hdf5Error;
+    let path = unique_tmp("write_group_exists");
+    {
+        let file = H5File::create(&path).unwrap();
+        let root = file.root_group();
+        root.create_group("a").unwrap().create_group("b").unwrap();
+        root.create_group("gone").unwrap();
+        file.new_dataset::<u8>().shape([1]).create("d").unwrap();
+        file.delete_group("gone").unwrap();
+
+        assert!(root.group("a").is_ok());
+        assert!(root.group("a/b").is_ok());
+        assert!(root.group("a").unwrap().group("b").is_ok());
+        for missing in ["nope", "a/nope", "d", "gone"] {
+            assert!(
+                matches!(root.group(missing), Err(Hdf5Error::NotFound(_))),
+                "'{missing}' must not open as a group"
+            );
+        }
+        file.close().unwrap();
+    }
+    {
+        let file = H5File::open_rw(&path).unwrap();
+        let root = file.root_group();
+        assert!(root.group("a/b").is_ok());
+        assert!(matches!(root.group("gone"), Err(Hdf5Error::NotFound(_))));
+        file.close().unwrap();
+    }
+    cleanup(&path);
+}

@@ -69,6 +69,13 @@ pub(crate) fn try_borrow_inner_mut(
     inner.try_borrow_mut().ok()
 }
 
+/// [`borrow_inner`] that gives up instead of waiting or panicking; for
+/// [`H5Dataset`]'s drop, like [`try_borrow_inner_mut`].
+#[cfg(not(feature = "threadsafe"))]
+pub(crate) fn try_borrow_inner(inner: &SharedInner) -> Option<std::cell::Ref<'_, H5FileInner>> {
+    inner.try_borrow().ok()
+}
+
 /// Helper to clone a SharedInner.
 #[cfg(not(feature = "threadsafe"))]
 pub(crate) fn clone_inner(inner: &SharedInner) -> SharedInner {
@@ -114,6 +121,13 @@ pub(crate) fn try_borrow_inner_mut(
     inner: &SharedInner,
 ) -> Option<std::sync::RwLockWriteGuard<'_, H5FileInner>> {
     inner.write().ok()
+}
+
+#[cfg(feature = "threadsafe")]
+pub(crate) fn try_borrow_inner(
+    inner: &SharedInner,
+) -> Option<std::sync::RwLockReadGuard<'_, H5FileInner>> {
+    inner.try_read().ok()
 }
 
 /// Whether two handles share one file — the same inner state, not merely
@@ -627,39 +641,23 @@ impl H5File {
 
     /// Return the names of file-level (root group) attributes.
     pub fn attr_names(&self) -> Result<Vec<String>> {
-        let inner = borrow_inner(&self.inner);
-        match &*inner {
-            H5FileInner::Reader(reader) => Ok(reader.root_attr_names()?),
-            _ => Ok(vec![]),
-        }
+        self.root_group().attr_names()
     }
 
     /// Why the file-level attribute `name` cannot be read, or `None` when it
     /// can be. See [`H5Dataset::attr_unreadable_reason`](crate::H5Dataset::attr_unreadable_reason).
     pub fn attr_unreadable_reason(&self, name: &str) -> Result<Option<String>> {
-        let inner = borrow_inner(&self.inner);
-        match &*inner {
-            H5FileInner::Reader(reader) => {
-                Ok(reader.root_attr_unreadable_reason(name).map(str::to_string))
-            }
-            _ => Err(Hdf5Error::InvalidState("not in read mode".into())),
-        }
+        self.root_group().attr_unreadable_reason(name)
     }
 
     /// Why the file-level attribute *set* cannot be listed, or `None` when it
     /// can be. See
     /// [`H5Dataset::attrs_unreadable_reason`](crate::H5Dataset::attrs_unreadable_reason).
     pub fn attrs_unreadable_reason(&self) -> Result<Option<String>> {
-        let inner = borrow_inner(&self.inner);
-        match &*inner {
-            H5FileInner::Reader(reader) => {
-                Ok(reader.root_attrs_unreadable_reason().map(str::to_string))
-            }
-            _ => Err(Hdf5Error::InvalidState("not in read mode".into())),
-        }
+        self.root_group().attrs_unreadable_reason()
     }
 
-    /// Open a file-level (root group) attribute by name (read mode), the
+    /// Open a file-level (root group) attribute by name, the
     /// counterpart of [`H5Dataset::attr`](crate::H5Dataset::attr): the
     /// handle reads a numeric, array or string value through
     /// [`H5Attribute`](crate::attribute::H5Attribute).
@@ -669,14 +667,7 @@ impl H5File {
 
     /// Read a file-level string attribute.
     pub fn attr_string(&self, name: &str) -> Result<String> {
-        let mut inner = borrow_inner_mut(&self.inner);
-        match &mut *inner {
-            H5FileInner::Reader(reader) => {
-                let attr = reader.root_attr(name)?.clone();
-                Ok(reader.attr_string_value(&attr)?)
-            }
-            _ => Err(Hdf5Error::InvalidState("not in read mode".into())),
-        }
+        self.root_group().attr_string(name)
     }
 
     /// The file-level metadata carried by the superblock extension: the
@@ -701,8 +692,8 @@ impl H5File {
     /// a message body is the message or a reference to one held elsewhere.
     /// Read mode only.
     pub fn object_message_storage(&self, path: &str) -> Result<Vec<(u8, MessageStorage)>> {
-        let mut inner = borrow_inner_mut(&self.inner);
-        match &mut *inner {
+        let inner = borrow_inner(&self.inner);
+        match &*inner {
             H5FileInner::Reader(reader) => Ok(reader.object_message_storage(path)?),
             _ => Err(Hdf5Error::InvalidState(
                 "object_message_storage is only available in read mode".into(),
@@ -719,8 +710,8 @@ impl H5File {
     /// cache as never-changing, which it refuses to move to the shared-message
     /// heap, and which are already there. Read mode only.
     pub fn object_message_flags(&self, path: &str) -> Result<Vec<(u8, u8)>> {
-        let mut inner = borrow_inner_mut(&self.inner);
-        match &mut *inner {
+        let inner = borrow_inner(&self.inner);
+        match &*inner {
             H5FileInner::Reader(reader) => Ok(reader.object_message_flags(path)?),
             _ => Err(Hdf5Error::InvalidState(
                 "object_message_flags is only available in read mode".into(),
@@ -739,8 +730,8 @@ impl H5File {
     /// stored-shared datatype is followed to the committed type it names, so
     /// what comes back is the version that actually describes the object.
     pub fn object_datatype_versions(&self, path: &str) -> Result<Vec<DatatypeNodeVersion>> {
-        let mut inner = borrow_inner_mut(&self.inner);
-        match &mut *inner {
+        let inner = borrow_inner(&self.inner);
+        match &*inner {
             H5FileInner::Reader(reader) => Ok(reader.object_datatype_versions(path)?),
             _ => Err(Hdf5Error::InvalidState(
                 "object_datatype_versions is only available in read mode".into(),
@@ -758,8 +749,8 @@ impl H5File {
     /// nothing either way — it has nowhere to record a time — so this is
     /// `false` for one however it was created. Read mode only.
     pub fn object_records_times(&self, path: &str) -> Result<bool> {
-        let mut inner = borrow_inner_mut(&self.inner);
-        match &mut *inner {
+        let inner = borrow_inner(&self.inner);
+        match &*inner {
             H5FileInner::Reader(reader) => Ok(reader.object_records_times(path)?),
             _ => Err(Hdf5Error::InvalidState(
                 "object_records_times is only available in read mode".into(),
@@ -776,8 +767,8 @@ impl H5File {
     /// only: an open writer's freed blocks are not on disk yet, so the two
     /// would be different questions with one name.
     pub fn tracked_free_space(&self) -> Result<u64> {
-        let mut inner = borrow_inner_mut(&self.inner);
-        match &mut *inner {
+        let inner = borrow_inner(&self.inner);
+        match &*inner {
             H5FileInner::Reader(reader) => Ok(reader.tracked_free_space()?),
             _ => Err(Hdf5Error::InvalidState(
                 "tracked_free_space is only available in read mode".into(),
@@ -797,16 +788,17 @@ impl H5File {
         }
     }
 
-    /// This file's on-disk superblock format version (0-3) — libhdf5's
+    /// This file's superblock format version (0-3) — libhdf5's
     /// `H5F_get_info2`'s `super_version`, read from the file's own header
-    /// rather than derived from any bound a caller asked for.
+    /// rather than derived from any bound a caller asked for. A handle open
+    /// for writing reports the version its close writes, which a v1.10 chunk
+    /// index created this session can raise in a file that named no bound.
     pub fn superblock_version(&self) -> Result<u8> {
         let inner = borrow_inner(&self.inner);
         match &*inner {
             H5FileInner::Reader(reader) => Ok(reader.superblock_version()),
-            _ => Err(Hdf5Error::InvalidState(
-                "superblock_version is only available in read mode".into(),
-            )),
+            H5FileInner::Writer(writer) => Ok(writer.superblock_version_for(0)),
+            H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".into())),
         }
     }
 
@@ -1046,7 +1038,8 @@ impl H5File {
         }
     }
 
-    /// Open an existing dataset by name (read mode).
+    /// Open an existing dataset by name. In write mode the handle both reads
+    /// and writes.
     ///
     /// Uses libhdf5's default dataset-access properties; name others with
     /// [`dataset_with`](Self::dataset_with).
@@ -1089,8 +1082,8 @@ impl H5File {
     /// (H5Dint.c:1533-1545), and so does this.
     pub fn dataset_with(&self, name: &str, access: DatasetAccess) -> Result<H5Dataset> {
         access.validate()?;
-        // Mutable: a name that crosses an external link opens the file that
-        // link names, and the reader caches that handle for the next one.
+        // Exclusive: an open puts its access properties in force on the
+        // dataset, which every later read of it is resolved under.
         let mut inner = borrow_inner_mut(&self.inner);
         match &mut *inner {
             H5FileInner::Reader(reader) => {
@@ -1108,22 +1101,17 @@ impl H5File {
                     open,
                 ))
             }
-            H5FileInner::Writer(_) => Err(Hdf5Error::InvalidState(
-                "cannot open a dataset by name in write mode; use new_dataset() instead"
-                    .to_string(),
-            )),
+            H5FileInner::Writer(writer) => self.writer_dataset(writer, name, &access),
             H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".to_string())),
         }
     }
 
     /// Reopen an existing dataset by name in write mode.
     ///
-    /// [`dataset`](Self::dataset) only works in read mode; in write mode a
-    /// dataset is normally created via [`new_dataset`](Self::new_dataset).
-    /// This returns a write-mode handle to a dataset created earlier in the
-    /// same session, so you can attach attributes or append chunks to it
-    /// without keeping the original handle around — e.g. to flush cached
-    /// first/last values onto a dataset at file-close time.
+    /// The same handle [`dataset`](Self::dataset) returns in write mode, so
+    /// you can attach attributes or append chunks to it without keeping the
+    /// original handle around — e.g. to flush cached first/last values onto
+    /// a dataset at file-close time.
     ///
     /// # Errors
     ///
@@ -1143,11 +1131,11 @@ impl H5File {
     /// (H5Defl.c:429-431), which the open that settled the dataset's shared
     /// info built from its dapl. So this is how a dataset reopened from an
     /// existing file is told where its raw data files are before being
-    /// written to; the other properties decide a *virtual* dataset's extent,
-    /// which this writer never resolves.
+    /// written to; the other properties decide what a read of a *virtual*
+    /// dataset sees.
     ///
-    /// First open wins, and a joining open may not disagree about that
-    /// prefix — see
+    /// First open wins, for every property, and a joining open may not
+    /// disagree about that prefix — see
     /// [`H5File::dataset_with`](Self::dataset_with) for the same rule on the
     /// read side. A dataset this session created settled its prefix from
     /// [`DatasetBuilder::efile_prefix`](crate::dataset::DatasetBuilder::efile_prefix),
@@ -1163,20 +1151,27 @@ impl H5File {
         access.validate()?;
         let inner = borrow_inner(&self.inner);
         match &*inner {
-            H5FileInner::Writer(writer) => {
-                let index = writer.open_dataset_index(name)?;
-                let parts = writer.dataset_handle_parts(index, &access)?;
-                Ok(H5Dataset::new_writer(
-                    clone_inner(&self.inner),
-                    index,
-                    parts,
-                ))
-            }
+            H5FileInner::Writer(writer) => self.writer_dataset(writer, name, &access),
             H5FileInner::Reader(_) => Err(Hdf5Error::InvalidState(
                 "cannot open a dataset_writer in read mode; use dataset() instead".to_string(),
             )),
             H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".to_string())),
         }
+    }
+
+    fn writer_dataset(
+        &self,
+        writer: &crate::io::writer::Hdf5Writer,
+        name: &str,
+        access: &DatasetAccess,
+    ) -> Result<H5Dataset> {
+        let index = writer.open_dataset_index(name)?;
+        let parts = writer.dataset_handle_parts(index, access)?;
+        Ok(H5Dataset::new_writer(
+            clone_inner(&self.inner),
+            index,
+            parts,
+        ))
     }
 
     /// Return the names of all datasets in the root group.
@@ -1220,7 +1215,7 @@ impl H5File {
         }
     }
 
-    /// Open a committed (named) datatype by path (read mode).
+    /// Open a committed (named) datatype by path.
     ///
     /// The handle opens whenever the object is there; a type this crate
     /// cannot decode reports why from
@@ -1231,23 +1226,7 @@ impl H5File {
     ///
     /// [`Hdf5Error::NotFound`] when no committed datatype is at that path.
     pub fn named_datatype(&self, path: &str) -> Result<crate::H5NamedDatatype> {
-        // Mutable: a path that crosses an external link opens the file that
-        // link names, and the reader caches that handle for the next one.
-        let mut inner = borrow_inner_mut(&self.inner);
-        match &mut *inner {
-            H5FileInner::Reader(reader) => {
-                reader.named_datatype_info(path)?;
-                drop(inner);
-                Ok(crate::H5NamedDatatype::new_reader(
-                    clone_inner(&self.inner),
-                    path.to_string(),
-                ))
-            }
-            H5FileInner::Writer(_) => Err(Hdf5Error::InvalidState(
-                "committed datatypes are readable only in read mode".to_string(),
-            )),
-            H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".to_string())),
-        }
+        crate::H5NamedDatatype::open(clone_inner(&self.inner), path.to_string())
     }
 
     /// Explicitly close the file. For a writer, this finalizes the file
@@ -2206,8 +2185,6 @@ mod integration_tests {
                 // original handle dropped here
             }
 
-            // Reopen by name; dataset() would error in write mode.
-            assert!(file.dataset("image").is_err());
             let ds = file.dataset_writer("image").unwrap();
             assert_eq!(ds.shape(), vec![8]);
             ds.new_attr::<i32>()

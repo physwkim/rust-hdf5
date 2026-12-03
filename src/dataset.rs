@@ -8,9 +8,7 @@ use std::borrow::Cow;
 
 use crate::attribute::AttrBuilder;
 use crate::error::{Hdf5Error, Result};
-use crate::file::{
-    borrow_inner, borrow_inner_mut, clone_inner, same_inner, H5FileInner, SharedInner,
-};
+use crate::file::{borrow_inner, clone_inner, same_inner, H5FileInner, SharedInner};
 use crate::format::messages::datatype::{ByteOrder, DatatypeMessage};
 use crate::format::messages::filter::Filter;
 use crate::format::messages::virtual_mapping::VirtualMapping;
@@ -19,7 +17,7 @@ use crate::format::selection::check_hyperslab;
 use crate::format::selection::Selection;
 use crate::format::storage_kind::AttributeStorage;
 use crate::io::file_handle::ReadDst;
-use crate::io::reader::{read_image_into_new, ExternalFileSegment};
+use crate::io::reader::{read_image_into_new, DatasetReadInfo, ExternalFileSegment, Hdf5Reader};
 use crate::io::writer::{ChunkBytes, ChunkIndexKind};
 use crate::types::H5Type;
 
@@ -913,7 +911,7 @@ impl<T: H5Type> DatasetBuilder<T> {
                 ));
             }
 
-            let index = {
+            let (index, parts) = {
                 let inner = borrow_inner(&self.file_inner);
                 match &*inner {
                     H5FileInner::Writer(writer) => {
@@ -923,7 +921,10 @@ impl<T: H5Type> DatasetBuilder<T> {
                                 writer.assign_dataset_to_group(gp, idx)?;
                             }
                         }
-                        idx
+                        (
+                            idx,
+                            writer.dataset_handle_parts(idx, &DatasetAccess::new())?,
+                        )
                     }
                     H5FileInner::Reader(_) => {
                         return Err(Hdf5Error::InvalidState(
@@ -936,17 +937,11 @@ impl<T: H5Type> DatasetBuilder<T> {
                 }
             };
 
-            return Ok(H5Dataset {
-                file_inner: clone_inner(&self.file_inner),
-                info: DatasetInfo::Writer {
-                    index,
-                    shape: Vec::new(),
-                    element_size,
-                    chunk_index: None,
-                    is_null: true,
-                },
-                _open: None,
-            });
+            return Ok(H5Dataset::new_writer(
+                clone_inner(&self.file_inner),
+                index,
+                parts,
+            ));
         }
 
         let shape = self.shape.ok_or_else(|| {
@@ -978,7 +973,7 @@ impl<T: H5Type> DatasetBuilder<T> {
                 ));
             }
 
-            let index = {
+            let (index, parts) = {
                 let inner = borrow_inner(&self.file_inner);
                 match &*inner {
                     H5FileInner::Writer(writer) => {
@@ -991,7 +986,10 @@ impl<T: H5Type> DatasetBuilder<T> {
                         if let Some(ref fv) = fill_value {
                             writer.set_dataset_fill_value(idx, fv.clone())?;
                         }
-                        idx
+                        (
+                            idx,
+                            writer.dataset_handle_parts(idx, &DatasetAccess::new())?,
+                        )
                     }
                     H5FileInner::Reader(_) => {
                         return Err(Hdf5Error::InvalidState(
@@ -1004,21 +1002,15 @@ impl<T: H5Type> DatasetBuilder<T> {
                 }
             };
 
-            return Ok(H5Dataset {
-                file_inner: clone_inner(&self.file_inner),
-                info: DatasetInfo::Writer {
-                    index,
-                    shape,
-                    element_size,
-                    chunk_index: None,
-                    is_null: false,
-                },
-                _open: None,
-            });
+            return Ok(H5Dataset::new_writer(
+                clone_inner(&self.file_inner),
+                index,
+                parts,
+            ));
         }
 
         if !self.virtual_mappings.is_empty() {
-            let index = {
+            let (index, parts) = {
                 let inner = borrow_inner(&self.file_inner);
                 match &*inner {
                     H5FileInner::Writer(writer) => {
@@ -1049,7 +1041,10 @@ impl<T: H5Type> DatasetBuilder<T> {
                         if let Some(ref fv) = fill_value {
                             writer.set_dataset_fill_value(idx, fv.clone())?;
                         }
-                        idx
+                        (
+                            idx,
+                            writer.dataset_handle_parts(idx, &DatasetAccess::new())?,
+                        )
                     }
                     H5FileInner::Reader(_) => {
                         return Err(Hdf5Error::InvalidState(
@@ -1062,17 +1057,11 @@ impl<T: H5Type> DatasetBuilder<T> {
                 }
             };
 
-            return Ok(H5Dataset {
-                file_inner: clone_inner(&self.file_inner),
-                info: DatasetInfo::Writer {
-                    index,
-                    shape,
-                    element_size,
-                    chunk_index: None,
-                    is_null: false,
-                },
-                _open: None,
-            });
+            return Ok(H5Dataset::new_writer(
+                clone_inner(&self.file_inner),
+                index,
+                parts,
+            ));
         }
 
         // A filter pipeline requires chunked storage. When a filter is
@@ -1142,7 +1131,7 @@ impl<T: H5Type> DatasetBuilder<T> {
                 ChunkIndexKind::FixedArray
             };
 
-            let index = {
+            let (index, parts) = {
                 let inner = borrow_inner(&self.file_inner);
                 match &*inner {
                     H5FileInner::Writer(writer) => {
@@ -1267,7 +1256,10 @@ impl<T: H5Type> DatasetBuilder<T> {
                         if let Some(ref fv) = fill_value {
                             writer.set_dataset_fill_value(idx, fv.clone())?;
                         }
-                        idx
+                        (
+                            idx,
+                            writer.dataset_handle_parts(idx, &DatasetAccess::new())?,
+                        )
                     }
                     H5FileInner::Reader(_) => {
                         return Err(Hdf5Error::InvalidState(
@@ -1280,24 +1272,18 @@ impl<T: H5Type> DatasetBuilder<T> {
                 }
             };
 
-            Ok(H5Dataset {
-                file_inner: clone_inner(&self.file_inner),
-                info: DatasetInfo::Writer {
-                    index,
-                    shape,
-                    element_size,
-                    chunk_index: Some(kind),
-                    is_null: false,
-                },
-                _open: None,
-            })
+            Ok(H5Dataset::new_writer(
+                clone_inner(&self.file_inner),
+                index,
+                parts,
+            ))
         } else {
             // Contiguous dataset (original path)
             let efile_access = match self.efile_prefix.as_deref() {
                 Some(p) => DatasetAccess::new().efile_prefix(p),
                 None => DatasetAccess::new(),
             };
-            let (index, open) = {
+            let (index, parts) = {
                 let inner = borrow_inner(&self.file_inner);
                 match &*inner {
                     H5FileInner::Writer(writer) => {
@@ -1329,7 +1315,7 @@ impl<T: H5Type> DatasetBuilder<T> {
                         // against is settled by the create, as
                         // `H5D__build_file_prefix` settles it for
                         // `H5D__create` (H5Dint.c:1318).
-                        let open = writer.bind_efile_prefix(idx, &efile_access)?;
+                        let parts = writer.dataset_handle_parts(idx, &efile_access)?;
                         // Set before the fill value: NEVER must be in place
                         // before that call decides whether to eager-tile it.
                         if let Some(time) = self.fill_time {
@@ -1338,7 +1324,7 @@ impl<T: H5Type> DatasetBuilder<T> {
                         if let Some(ref fv) = fill_value {
                             writer.set_dataset_fill_value(idx, fv.clone())?;
                         }
-                        (idx, open)
+                        (idx, parts)
                     }
                     H5FileInner::Reader(_) => {
                         return Err(Hdf5Error::InvalidState(
@@ -1351,17 +1337,11 @@ impl<T: H5Type> DatasetBuilder<T> {
                 }
             };
 
-            Ok(H5Dataset {
-                file_inner: clone_inner(&self.file_inner),
-                info: DatasetInfo::Writer {
-                    index,
-                    shape,
-                    element_size,
-                    chunk_index: None,
-                    is_null: false,
-                },
-                _open: open,
-            })
+            Ok(H5Dataset::new_writer(
+                clone_inner(&self.file_inner),
+                index,
+                parts,
+            ))
         }
     }
 }
@@ -1376,8 +1356,6 @@ enum DatasetInfo {
     Writer {
         /// Index into the writer's dataset list.
         index: usize,
-        /// Shape (current dimensions).
-        shape: Vec<usize>,
         /// Size of one element in bytes.
         element_size: usize,
         /// Which chunk index this dataset uses, `None` when its storage is
@@ -1418,11 +1396,10 @@ pub struct H5Dataset {
     /// Keeps this dataset's *open* alive for as long as the handle is, so
     /// the reader or the writer can tell whether a later open of the same
     /// name joins this one or starts fresh — libhdf5's `H5FO_opened`
-    /// shared-info count (H5Dint.c:1496-1500). `None` for a dataset with no
-    /// per-open answer to hold: in write mode, one whose raw data is in this
-    /// file rather than in the files an external file list names.
+    /// shared-info count (H5Dint.c:1496-1500). `None` only for a read-mode
+    /// name no dataset in the file answers to.
     ///
-    /// Held, never read: its whole job is to keep the reader's `Weak` on it
+    /// Held, never read: its whole job is to keep the `Weak` on it
     /// upgradable until this handle goes away.
     _open: Option<crate::io::reader::DatasetOpenToken>,
 }
@@ -1436,15 +1413,18 @@ impl Drop for H5Dataset {
     /// where the reader is told.
     ///
     /// The token is dropped *before* the reader is asked, so the reader's
-    /// `Weak` already reads dead for the handle going away here. A write-mode
-    /// handle's token belongs to the writer's own external file prefix, which
-    /// has no source files to close, so it takes no lock either.
+    /// `Weak` already reads dead for the handle going away here.
     fn drop(&mut self) {
         let Some(open) = self._open.take() else {
             return;
         };
         drop(open);
         if matches!(self.info, DatasetInfo::Writer { .. }) {
+            if let Some(inner) = crate::file::try_borrow_inner(&self.file_inner) {
+                if let crate::file::H5FileInner::Writer(writer) = &*inner {
+                    writer.release_closed_virtual_sources();
+                }
+            }
             return;
         }
         let Some(mut inner) = crate::file::try_borrow_inner_mut(&self.file_inner) else {
@@ -1664,7 +1644,7 @@ fn decode_string(bytes: &[u8], charset: u8, lossy: bool, index: usize) -> Result
     }
 }
 
-/// A dataset's storage layout class (read mode only) — `H5Pget_layout`'s
+/// A dataset's storage layout class — `H5Pget_layout`'s
 /// four values.
 ///
 /// Distinct from [`ChunkIndex`], which names the structure a `Chunked`
@@ -1688,9 +1668,8 @@ pub enum StorageLayout {
     Virtual,
 }
 
-/// The chunk index structure a chunked dataset uses on disk (read mode
-/// only) — which of libhdf5's chunk-lookup structures the layout message
-/// names.
+/// The chunk index structure a chunked dataset uses on disk — which of
+/// libhdf5's chunk-lookup structures the layout message names.
 ///
 /// `BtreeV1` belongs to the version-3 chunked layout message (the only
 /// index a file whose superblock predates version 2 can carry); the other
@@ -1715,7 +1694,7 @@ pub enum ChunkIndex {
     ExtensibleArray,
 }
 
-/// A dataset's fill-value state (read mode only) — `H5Pfill_value_defined`'s
+/// A dataset's fill-value state — `H5Pfill_value_defined`'s
 /// tri-state (`H5D_fill_value_t`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FillValue {
@@ -2020,11 +1999,6 @@ impl H5Dataset {
     ///
     /// Reconstructs the same handle `new_dataset().create()` returns, so the
     /// reopened dataset supports attribute writes and chunk appends.
-    ///
-    /// `is_null` is always `false` here: reopening an existing NULL-dataspace
-    /// dataset for further writes is not a case this constructor's caller
-    /// distinguishes (a NULL dataset has nothing to append or chunk-write in
-    /// the first place).
     pub(crate) fn new_writer(
         file_inner: SharedInner,
         index: usize,
@@ -2034,29 +2008,54 @@ impl H5Dataset {
             file_inner,
             info: DatasetInfo::Writer {
                 index,
-                shape: parts.shape,
                 element_size: parts.element_size,
                 chunk_index: parts.chunk_index,
-                is_null: false,
+                is_null: parts.is_null,
             },
-            _open: parts.open,
+            _open: Some(parts.open),
         }
+    }
+
+    /// `read` runs under the file borrow and, in write mode, the dataset's
+    /// op lock: it must not call back into a handle of the same file.
+    fn read_with<R>(&self, mut read: impl FnMut(&Hdf5Reader, &str) -> Result<R>) -> Result<R> {
+        let inner = borrow_inner(&self.file_inner);
+        match (&*inner, &self.info) {
+            (H5FileInner::Reader(reader), DatasetInfo::Reader { name, .. }) => read(reader, name),
+            (H5FileInner::Writer(writer), DatasetInfo::Writer { index, .. }) => {
+                writer.read_live(*index, read)
+            }
+            _ => Err(Hdf5Error::InvalidState("file is closed".into())),
+        }
+    }
+
+    fn read_info<R>(&self, mut f: impl FnMut(&DatasetReadInfo) -> R) -> Result<R> {
+        self.read_with(|reader, name| {
+            reader
+                .dataset_info(name)
+                .map(&mut f)
+                .ok_or_else(|| Hdf5Error::NotFound(name.to_string()))
+        })
     }
 
     /// Return the dataset dimensions.
     pub fn shape(&self) -> Vec<usize> {
         match &self.info {
-            DatasetInfo::Writer { shape, .. } => shape.clone(),
+            DatasetInfo::Writer { index, .. } => match &*borrow_inner(&self.file_inner) {
+                H5FileInner::Writer(writer) => writer
+                    .dataset_space_dims(*index)
+                    .iter()
+                    .map(|&d| d as usize)
+                    .collect(),
+                _ => Vec::new(),
+            },
             DatasetInfo::Reader { shape, .. } => shape.clone(),
         }
     }
 
     /// Return the number of dimensions (rank) of the dataset.
     pub fn ndims(&self) -> usize {
-        match &self.info {
-            DatasetInfo::Writer { shape, .. } => shape.len(),
-            DatasetInfo::Reader { shape, .. } => shape.len(),
-        }
+        self.shape().len()
     }
 
     /// Return the total number of elements in the dataset.
@@ -2068,10 +2067,7 @@ impl H5Dataset {
         if self.is_null() {
             return 0;
         }
-        match &self.info {
-            DatasetInfo::Writer { shape, .. } => shape.iter().product(),
-            DatasetInfo::Reader { shape, .. } => shape.iter().product(),
-        }
+        self.shape().iter().product()
     }
 
     /// Return the size of one element in bytes.
@@ -2090,8 +2086,8 @@ impl H5Dataset {
         match &self.info {
             DatasetInfo::Writer { is_null, .. } => *is_null,
             DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
+                let inner = borrow_inner(&self.file_inner);
+                match &*inner {
                     H5FileInner::Reader(reader) => reader
                         .dataset_info(name)
                         .map(|info| info.dataspace.is_null())
@@ -2102,7 +2098,7 @@ impl H5Dataset {
         }
     }
 
-    /// Return the element datatype as parsed from the file (read mode only).
+    /// Return the element datatype as parsed from the file.
     ///
     /// Unlike [`element_size`](Self::element_size), which reports only the
     /// byte width, this exposes the full datatype: its class (integer vs
@@ -2115,8 +2111,7 @@ impl H5Dataset {
     ///
     /// # Errors
     ///
-    /// Returns an error if the file is in write mode, or if the dataset can
-    /// no longer be found in the reader's metadata.
+    /// Returns an error if the dataset can no longer be found.
     ///
     /// ```no_run
     /// # use rust_hdf5::{H5File, DatatypeMessage};
@@ -2133,51 +2128,25 @@ impl H5Dataset {
     /// }
     /// ```
     pub fn datatype(&self) -> Result<DatatypeMessage> {
-        match &self.info {
-            DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
-                    H5FileInner::Reader(reader) => reader
-                        .dataset_info(name)
-                        .map(|info| info.datatype.clone())
-                        .ok_or_else(|| Hdf5Error::NotFound(name.clone())),
-                    _ => Err(Hdf5Error::InvalidState("file is not in read mode".into())),
-                }
-            }
-            DatasetInfo::Writer { .. } => Err(Hdf5Error::InvalidState(
-                "datatype() is only available in read mode".into(),
-            )),
-        }
+        self.read_info(|info| info.datatype.clone())
     }
 
     /// Return the chunk dimensions, if this is a chunked dataset.
     pub fn chunk_dims(&self) -> Option<Vec<usize>> {
-        match &self.info {
-            DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                if let H5FileInner::Reader(reader) = &mut *inner {
-                    if let Some(info) = reader.dataset_info(name) {
-                        use crate::format::messages::data_layout::DataLayoutMessage;
-                        let chunk_dims = match &info.layout {
-                            DataLayoutMessage::ChunkedV4 { chunk_dims, .. }
-                            | DataLayoutMessage::ChunkedV3 { chunk_dims, .. } => Some(chunk_dims),
-                            _ => None,
-                        };
-                        if let Some(chunk_dims) = chunk_dims {
-                            // Strip trailing element-size dimension
-                            return Some(
-                                chunk_dims[..chunk_dims.len() - 1]
-                                    .iter()
-                                    .map(|&d| d as usize)
-                                    .collect(),
-                            );
-                        }
-                    }
-                }
-                None
-            }
-            DatasetInfo::Writer { .. } => None,
-        }
+        use crate::format::messages::data_layout::DataLayoutMessage;
+        self.read_info(|info| match &info.layout {
+            DataLayoutMessage::ChunkedV4 { chunk_dims, .. }
+            | DataLayoutMessage::ChunkedV3 { chunk_dims, .. } => Some(
+                // Strip trailing element-size dimension
+                chunk_dims[..chunk_dims.len() - 1]
+                    .iter()
+                    .map(|&d| d as usize)
+                    .collect(),
+            ),
+            _ => None,
+        })
+        .ok()
+        .flatten()
     }
 
     /// Return whether this is a chunked dataset.
@@ -2185,8 +2154,8 @@ impl H5Dataset {
         match &self.info {
             DatasetInfo::Writer { chunk_index, .. } => chunk_index.is_some(),
             DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
+                let inner = borrow_inner(&self.file_inner);
+                match &*inner {
                     H5FileInner::Reader(reader) => {
                         if let Some(info) = reader.dataset_info(name) {
                             use crate::format::messages::data_layout::DataLayoutMessage;
@@ -2205,264 +2174,133 @@ impl H5Dataset {
         }
     }
 
-    /// Return the dataset's storage layout class (read mode only).
+    /// Return the dataset's storage layout class.
     ///
     /// # Errors
     ///
-    /// Returns an error if the file is in write mode, or if the dataset can
-    /// no longer be found in the reader's metadata.
+    /// Returns an error if the dataset can no longer be found.
     pub fn storage_layout(&self) -> Result<StorageLayout> {
-        match &self.info {
-            DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
-                    H5FileInner::Reader(reader) => {
-                        use crate::format::messages::data_layout::DataLayoutMessage;
-                        reader
-                            .dataset_info(name)
-                            .map(|info| match &info.layout {
-                                DataLayoutMessage::Compact { .. } => StorageLayout::Compact,
-                                DataLayoutMessage::Contiguous { .. } => StorageLayout::Contiguous,
-                                DataLayoutMessage::ChunkedV3 { .. }
-                                | DataLayoutMessage::ChunkedV4 { .. } => StorageLayout::Chunked,
-                                DataLayoutMessage::Virtual { .. } => StorageLayout::Virtual,
-                            })
-                            .ok_or_else(|| Hdf5Error::NotFound(name.clone()))
-                    }
-                    _ => Err(Hdf5Error::InvalidState("file is not in read mode".into())),
-                }
+        use crate::format::messages::data_layout::DataLayoutMessage;
+        self.read_info(|info| match &info.layout {
+            DataLayoutMessage::Compact { .. } => StorageLayout::Compact,
+            DataLayoutMessage::Contiguous { .. } => StorageLayout::Contiguous,
+            DataLayoutMessage::ChunkedV3 { .. } | DataLayoutMessage::ChunkedV4 { .. } => {
+                StorageLayout::Chunked
             }
-            DatasetInfo::Writer { .. } => Err(Hdf5Error::InvalidState(
-                "storage_layout() is only available in read mode".into(),
-            )),
-        }
+            DataLayoutMessage::Virtual { .. } => StorageLayout::Virtual,
+        })
     }
 
     /// Return the chunk index structure this dataset's layout uses, or
-    /// `None` for a dataset that is not chunked (read mode only).
+    /// `None` for a dataset that is not chunked.
     ///
     /// # Errors
     ///
-    /// Returns an error if the file is in write mode, or if the dataset can
-    /// no longer be found in the reader's metadata.
+    /// Returns an error if the dataset can no longer be found.
     pub fn chunk_index(&self) -> Result<Option<ChunkIndex>> {
-        match &self.info {
-            DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
-                    H5FileInner::Reader(reader) => {
-                        use crate::format::messages::data_layout::{
-                            ChunkIndexType, DataLayoutMessage,
-                        };
-                        reader
-                            .dataset_info(name)
-                            .map(|info| match &info.layout {
-                                DataLayoutMessage::ChunkedV3 { .. } => Some(ChunkIndex::BtreeV1),
-                                DataLayoutMessage::ChunkedV4 { index_type, .. } => {
-                                    Some(match index_type {
-                                        ChunkIndexType::SingleChunk => ChunkIndex::SingleChunk,
-                                        ChunkIndexType::Implicit => ChunkIndex::Implicit,
-                                        ChunkIndexType::FixedArray => ChunkIndex::FixedArray,
-                                        ChunkIndexType::ExtensibleArray => {
-                                            ChunkIndex::ExtensibleArray
-                                        }
-                                        ChunkIndexType::BTreeV2 => ChunkIndex::BtreeV2,
-                                    })
-                                }
-                                _ => None,
-                            })
-                            .ok_or_else(|| Hdf5Error::NotFound(name.clone()))
-                    }
-                    _ => Err(Hdf5Error::InvalidState("file is not in read mode".into())),
-                }
-            }
-            DatasetInfo::Writer { .. } => Err(Hdf5Error::InvalidState(
-                "chunk_index() is only available in read mode".into(),
-            )),
-        }
+        use crate::format::messages::data_layout::{ChunkIndexType, DataLayoutMessage};
+        self.read_info(|info| match &info.layout {
+            DataLayoutMessage::ChunkedV3 { .. } => Some(ChunkIndex::BtreeV1),
+            DataLayoutMessage::ChunkedV4 { index_type, .. } => Some(match index_type {
+                ChunkIndexType::SingleChunk => ChunkIndex::SingleChunk,
+                ChunkIndexType::Implicit => ChunkIndex::Implicit,
+                ChunkIndexType::FixedArray => ChunkIndex::FixedArray,
+                ChunkIndexType::ExtensibleArray => ChunkIndex::ExtensibleArray,
+                ChunkIndexType::BTreeV2 => ChunkIndex::BtreeV2,
+            }),
+            _ => None,
+        })
     }
 
-    /// Return this dataset's filter pipeline (read mode only), in
+    /// Return this dataset's filter pipeline, in
     /// application order. Empty when the dataset has no filter pipeline
     /// message at all — an unfiltered dataset, not an error.
     ///
     /// # Errors
     ///
-    /// Returns an error if the file is in write mode, or if the dataset can
-    /// no longer be found in the reader's metadata.
+    /// Returns an error if the dataset can no longer be found.
     pub fn filters(&self) -> Result<Vec<Filter>> {
-        match &self.info {
-            DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
-                    H5FileInner::Reader(reader) => reader
-                        .dataset_info(name)
-                        .map(|info| {
-                            info.filter_pipeline
-                                .as_ref()
-                                .map(|fp| fp.filters.clone())
-                                .unwrap_or_default()
-                        })
-                        .ok_or_else(|| Hdf5Error::NotFound(name.clone())),
-                    _ => Err(Hdf5Error::InvalidState("file is not in read mode".into())),
-                }
-            }
-            DatasetInfo::Writer { .. } => Err(Hdf5Error::InvalidState(
-                "filters() is only available in read mode".into(),
-            )),
-        }
+        self.read_info(|info| {
+            info.filter_pipeline
+                .as_ref()
+                .map(|fp| fp.filters.clone())
+                .unwrap_or_default()
+        })
     }
 
-    /// Return this dataset's fill-value state (read mode only).
+    /// Return this dataset's fill-value state.
     ///
     /// # Errors
     ///
-    /// Returns an error if the file is in write mode, or if the dataset can
-    /// no longer be found in the reader's metadata.
+    /// Returns an error if the dataset can no longer be found.
     pub fn fill_value(&self) -> Result<FillValue> {
-        match &self.info {
-            DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
-                    H5FileInner::Reader(reader) => reader
-                        .dataset_info(name)
-                        .map(|info| match info.fill_defined {
-                            0 => FillValue::Undefined,
-                            2 => {
-                                FillValue::UserDefined(info.fill_value.clone().unwrap_or_default())
-                            }
-                            _ => FillValue::Default,
-                        })
-                        .ok_or_else(|| Hdf5Error::NotFound(name.clone())),
-                    _ => Err(Hdf5Error::InvalidState("file is not in read mode".into())),
-                }
-            }
-            DatasetInfo::Writer { .. } => Err(Hdf5Error::InvalidState(
-                "fill_value() is only available in read mode".into(),
-            )),
-        }
+        self.read_info(|info| match info.fill_defined {
+            0 => FillValue::Undefined,
+            2 => FillValue::UserDefined(info.fill_value.clone().unwrap_or_default()),
+            _ => FillValue::Default,
+        })
     }
 
     /// Return when this dataset's fill value is written into allocated
-    /// storage (read mode only) — `H5Pget_fill_time`.
+    /// storage — `H5Pget_fill_time`.
     ///
     /// # Errors
     ///
-    /// Returns an error if the file is in write mode, or if the dataset can
-    /// no longer be found in the reader's metadata.
+    /// Returns an error if the dataset can no longer be found.
     pub fn fill_time(&self) -> Result<FillTime> {
-        match &self.info {
-            DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
-                    H5FileInner::Reader(reader) => reader
-                        .dataset_info(name)
-                        .map(|info| match info.fill_write_time {
-                            0 => FillTime::Alloc,
-                            1 => FillTime::Never,
-                            _ => FillTime::IfSet,
-                        })
-                        .ok_or_else(|| Hdf5Error::NotFound(name.clone())),
-                    _ => Err(Hdf5Error::InvalidState("file is not in read mode".into())),
-                }
-            }
-            DatasetInfo::Writer { .. } => Err(Hdf5Error::InvalidState(
-                "fill_time() is only available in read mode".into(),
-            )),
-        }
+        self.read_info(|info| match info.fill_write_time {
+            0 => FillTime::Alloc,
+            1 => FillTime::Never,
+            _ => FillTime::IfSet,
+        })
     }
 
-    /// Return when this dataset's raw-data storage is allocated (read mode
-    /// only) — `H5Pget_alloc_time`.
+    /// Return when this dataset's raw-data storage is allocated —
+    /// `H5Pget_alloc_time`.
     ///
     /// # Errors
     ///
-    /// Returns an error if the file is in write mode, or if the dataset can
-    /// no longer be found in the reader's metadata.
+    /// Returns an error if the dataset can no longer be found.
     pub fn alloc_time(&self) -> Result<AllocTime> {
-        match &self.info {
-            DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
-                    H5FileInner::Reader(reader) => reader
-                        .dataset_info(name)
-                        .map(|info| match info.alloc_time {
-                            1 => AllocTime::Early,
-                            3 => AllocTime::Incr,
-                            _ => AllocTime::Late,
-                        })
-                        .ok_or_else(|| Hdf5Error::NotFound(name.clone())),
-                    _ => Err(Hdf5Error::InvalidState("file is not in read mode".into())),
-                }
-            }
-            DatasetInfo::Writer { .. } => Err(Hdf5Error::InvalidState(
-                "alloc_time() is only available in read mode".into(),
-            )),
-        }
+        self.read_info(|info| match info.alloc_time {
+            1 => AllocTime::Early,
+            3 => AllocTime::Incr,
+            _ => AllocTime::Late,
+        })
     }
 
-    /// Return this dataset's external raw-data file segments (read mode
-    /// only), in the order the dataset's logical byte range concatenates
-    /// them. Empty for a dataset whose data lives in this file.
+    /// Return this dataset's external raw-data file segments, in the order
+    /// the dataset's logical byte range concatenates them. Empty for a
+    /// dataset whose data lives in this file.
     ///
     /// # Errors
     ///
-    /// Returns an error if the file is in write mode, or if the dataset can
-    /// no longer be found in the reader's metadata.
+    /// Returns an error if the dataset can no longer be found.
     pub fn external_files(&self) -> Result<Vec<ExternalFileSegment>> {
-        match &self.info {
-            DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
-                    H5FileInner::Reader(reader) => reader
-                        .dataset_info(name)
-                        .map(|info| info.external_files.clone())
-                        .ok_or_else(|| Hdf5Error::NotFound(name.clone())),
-                    _ => Err(Hdf5Error::InvalidState("file is not in read mode".into())),
-                }
-            }
-            DatasetInfo::Writer { .. } => Err(Hdf5Error::InvalidState(
-                "external_files() is only available in read mode".into(),
-            )),
-        }
+        self.read_info(|info| info.external_files.clone())
     }
 
-    /// Return this dataset's maximum dimension sizes (read mode only):
+    /// Return this dataset's maximum dimension sizes:
     /// `None` in a dimension marks that axis unlimited. A dataset with no
     /// maximum-dimensions message reports its current shape (max == current
     /// — the upstream convention for a fixed-extent dataset).
     ///
     /// # Errors
     ///
-    /// Returns an error if the file is in write mode, or if the dataset can
-    /// no longer be found in the reader's metadata.
+    /// Returns an error if the dataset can no longer be found.
     pub fn max_shape(&self) -> Result<Vec<Option<usize>>> {
-        match &self.info {
-            DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
-                    H5FileInner::Reader(reader) => reader
-                        .dataset_info(name)
-                        .map(|info| match &info.dataspace.max_dims {
-                            Some(max_dims) => max_dims
-                                .iter()
-                                .map(|&d| (d != u64::MAX).then_some(d as usize))
-                                .collect(),
-                            None => info
-                                .dataspace
-                                .dims
-                                .iter()
-                                .map(|&d| Some(d as usize))
-                                .collect(),
-                        })
-                        .ok_or_else(|| Hdf5Error::NotFound(name.clone())),
-                    _ => Err(Hdf5Error::InvalidState("file is not in read mode".into())),
-                }
-            }
-            DatasetInfo::Writer { .. } => Err(Hdf5Error::InvalidState(
-                "max_shape() is only available in read mode".into(),
-            )),
-        }
+        self.read_info(|info| match &info.dataspace.max_dims {
+            Some(max_dims) => max_dims
+                .iter()
+                .map(|&d| (d != u64::MAX).then_some(d as usize))
+                .collect(),
+            None => info
+                .dataspace
+                .dims
+                .iter()
+                .map(|&d| Some(d as usize))
+                .collect(),
+        })
     }
 
     /// Return this dataset's virtual-dataset source/virtual mappings (read
@@ -2471,45 +2309,19 @@ impl H5Dataset {
     ///
     /// # Errors
     ///
-    /// Returns an error if the file is in write mode, or if the dataset can
-    /// no longer be found in the reader's metadata.
+    /// Returns an error if the dataset can no longer be found.
     pub fn virtual_mappings(&self) -> Result<Vec<VirtualMapping>> {
-        match &self.info {
-            DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
-                    H5FileInner::Reader(reader) => reader
-                        .dataset_info(name)
-                        .map(|info| {
-                            info.virtual_mappings
-                                .as_ref()
-                                .map(|vml| vml.mappings.clone())
-                                .unwrap_or_default()
-                        })
-                        .ok_or_else(|| Hdf5Error::NotFound(name.clone())),
-                    _ => Err(Hdf5Error::InvalidState("file is not in read mode".into())),
-                }
-            }
-            DatasetInfo::Writer { .. } => Err(Hdf5Error::InvalidState(
-                "virtual_mappings() is only available in read mode".into(),
-            )),
-        }
+        self.read_info(|info| {
+            info.virtual_mappings
+                .as_ref()
+                .map(|vml| vml.mappings.clone())
+                .unwrap_or_default()
+        })
     }
 
-    /// Return the names of all attributes on this dataset (read mode only).
+    /// Return the names of all attributes on this dataset.
     pub fn attr_names(&self) -> Result<Vec<String>> {
-        match &self.info {
-            DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
-                    H5FileInner::Reader(reader) => Ok(reader.dataset_attr_names(name)?),
-                    _ => Err(Hdf5Error::InvalidState("file is not in read mode".into())),
-                }
-            }
-            DatasetInfo::Writer { .. } => Err(Hdf5Error::InvalidState(
-                "attr_names not available in write mode".into(),
-            )),
-        }
+        self.read_with(|reader, name| Ok(reader.dataset_attr_names(name)?))
     }
 
     /// Why the attribute `attr_name` on this dataset cannot be read, or `None`
@@ -2520,20 +2332,11 @@ impl H5Dataset {
     /// this says what stands in the way. Opening it through
     /// [`attr`](Self::attr) fails with the same text.
     pub fn attr_unreadable_reason(&self, attr_name: &str) -> Result<Option<String>> {
-        match &self.info {
-            DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
-                    H5FileInner::Reader(reader) => Ok(reader
-                        .dataset_attr_unreadable_reason(name, attr_name)
-                        .map(str::to_string)),
-                    _ => Err(Hdf5Error::InvalidState("file is not in read mode".into())),
-                }
-            }
-            DatasetInfo::Writer { .. } => Err(Hdf5Error::InvalidState(
-                "attr_unreadable_reason not available in write mode".into(),
-            )),
-        }
+        self.read_with(|reader, name| {
+            Ok(reader
+                .dataset_attr_unreadable_reason(name, attr_name)
+                .map(str::to_string))
+        })
     }
 
     /// Why this dataset's attribute *set* cannot be listed, or `None` when it
@@ -2546,77 +2349,39 @@ impl H5Dataset {
     /// [`attr_names`](Self::attr_names) then returns the failure rather than a
     /// short list, and this reports it without an attribute name.
     pub fn attrs_unreadable_reason(&self) -> Result<Option<String>> {
-        match &self.info {
-            DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
-                    H5FileInner::Reader(reader) => Ok(reader
-                        .dataset_attrs_unreadable_reason(name)
-                        .map(str::to_string)),
-                    _ => Err(Hdf5Error::InvalidState("file is not in read mode".into())),
-                }
-            }
-            DatasetInfo::Writer { .. } => Err(Hdf5Error::InvalidState(
-                "attrs_unreadable_reason not available in write mode".into(),
-            )),
-        }
+        self.read_with(|reader, name| {
+            Ok(reader
+                .dataset_attrs_unreadable_reason(name)
+                .map(str::to_string))
+        })
     }
 
     /// This dataset's own compact-vs-dense attribute storage — the
     /// equivalent of `h5py.h5o.get_info(did.id).meta_size.attr.index_size`
-    /// being nonzero (read mode only).
+    /// being nonzero.
     pub fn attr_storage(&self) -> Result<AttributeStorage> {
-        match &self.info {
-            DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
-                    H5FileInner::Reader(reader) => Ok(reader.dataset_attr_storage(name)?),
-                    _ => Err(Hdf5Error::InvalidState("file is not in read mode".into())),
-                }
-            }
-            DatasetInfo::Writer { .. } => Err(Hdf5Error::InvalidState(
-                "attr_storage not available in write mode".into(),
-            )),
-        }
+        self.read_with(|reader, name| Ok(reader.dataset_attr_storage(name)?))
     }
 
     /// This dataset's own object-header attribute count — the equivalent of
-    /// `h5py.h5o.get_info(did.id).num_attrs` (read mode only).
+    /// `h5py.h5o.get_info(did.id).num_attrs`.
     pub fn header_attr_count(&self) -> Result<u64> {
-        match &self.info {
-            DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
-                    H5FileInner::Reader(reader) => Ok(reader.dataset_header_attr_count(name)?),
-                    _ => Err(Hdf5Error::InvalidState("file is not in read mode".into())),
-                }
-            }
-            DatasetInfo::Writer { .. } => Err(Hdf5Error::InvalidState(
-                "header_attr_count not available in write mode".into(),
-            )),
-        }
+        self.read_with(|reader, name| Ok(reader.dataset_header_attr_count(name)?))
     }
 
-    /// Open an attribute by name (read mode only).
+    /// Open an attribute by name.
     pub fn attr(&self, attr_name: &str) -> Result<crate::attribute::H5Attribute> {
-        match &self.info {
-            DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
-                    H5FileInner::Reader(reader) => {
-                        let attr_msg = reader.dataset_attr(name, attr_name)?.clone();
-                        Ok(crate::attribute::H5Attribute::new_reader(
-                            clone_inner(&self.file_inner),
-                            attr_msg,
-                        ))
-                    }
-                    _ => Err(Hdf5Error::InvalidState("file is not in read mode".into())),
-                }
+        let msg =
+            self.read_with(|reader, name| Ok(reader.dataset_attr(name, attr_name)?.clone()))?;
+        let file_inner = clone_inner(&self.file_inner);
+        Ok(match &self.info {
+            DatasetInfo::Writer { index, .. } => {
+                crate::attribute::H5Attribute::new_live(file_inner, *index, msg)
             }
-            DatasetInfo::Writer { .. } => Err(Hdf5Error::InvalidState(
-                "attr() not available in write mode".into(),
-            )),
-        }
+            DatasetInfo::Reader { .. } => {
+                crate::attribute::H5Attribute::new_reader(file_inner, msg)
+            }
+        })
     }
 
     /// Start building a new attribute on this dataset.
@@ -2635,15 +2400,11 @@ impl H5Dataset {
     /// attr.write_scalar(&VarLenUnicode("meters".to_string())).unwrap();
     /// ```
     pub fn new_attr<T: 'static>(&self) -> AttrBuilder<'_, T> {
-        let ds_index = match &self.info {
-            DatasetInfo::Writer { index, .. } => *index,
-            DatasetInfo::Reader { .. } => {
-                // Reader mode: we'll return a builder that will error on create.
-                // Using usize::MAX as sentinel.
-                usize::MAX
-            }
+        let dataset = match &self.info {
+            DatasetInfo::Writer { index, .. } => Some(*index),
+            DatasetInfo::Reader { .. } => None,
         };
-        AttrBuilder::new(&self.file_inner, ds_index)
+        AttrBuilder::new(&self.file_inner, dataset)
     }
 
     /// Add a scalar attribute to this dataset whose datatype and raw value the
@@ -2693,17 +2454,17 @@ impl H5Dataset {
         match &self.info {
             DatasetInfo::Writer {
                 index,
-                shape,
                 element_size,
                 chunk_index,
                 is_null,
+                ..
             } => {
                 if *is_null {
                     return Err(Hdf5Error::InvalidState(
                         "cannot write to a NULL dataspace dataset".into(),
                     ));
                 }
-                let total_elements: usize = shape.iter().product();
+                let total_elements: usize = self.shape().iter().product();
                 if data.len() != total_elements {
                     return Err(Hdf5Error::InvalidState(format!(
                         "data length {} does not match dataset size {}",
@@ -2805,17 +2566,17 @@ impl H5Dataset {
         match &self.info {
             DatasetInfo::Writer {
                 index,
-                shape,
                 element_size,
                 chunk_index,
                 is_null,
+                ..
             } => {
                 if *is_null {
                     return Err(Hdf5Error::InvalidState(
                         "cannot write to a NULL dataspace dataset".into(),
                     ));
                 }
-                let expected: usize = shape.iter().product::<usize>() * *element_size;
+                let expected: usize = self.shape().iter().product::<usize>() * *element_size;
                 if bytes.len() != expected {
                     return Err(Hdf5Error::InvalidState(format!(
                         "raw byte length {} does not match dataset size {} \
@@ -2876,7 +2637,7 @@ impl H5Dataset {
         // writes below must not interleave with a concurrent same-dataset
         // operation.
         let cell = writer.ds(index);
-        let _op = cell.op.lock();
+        let _op = cell.write_op();
         // A buffered append tail would flush over the image at close; hand
         // it to the chunks first, the image below overwrites everything.
         writer.flush_append_buffer(index)?;
@@ -3160,7 +2921,8 @@ impl H5Dataset {
                         // One op: the slot decode and the write see the same
                         // extents.
                         let cell = writer.ds(*index);
-                        let _op = cell.op.lock();
+                        let _op = cell.write_op();
+                        writer.flush_append_buffer(*index)?;
                         match kind {
                             // All four address a chunk by its grid
                             // coordinates, so the linear slot is decoded back
@@ -3246,7 +3008,8 @@ impl H5Dataset {
                         // One op: the slot decode and the write see the same
                         // extents.
                         let cell = writer.ds(*index);
-                        let _op = cell.op.lock();
+                        let _op = cell.write_op();
+                        writer.flush_append_buffer(*index)?;
                         if kind == ChunkIndexKind::FixedArray {
                             // Fixed-array dataset: decode the index-grid slot
                             // into row-major grid coordinates.
@@ -3387,7 +3150,7 @@ impl H5Dataset {
                 // and the extend below must not interleave with a concurrent
                 // same-dataset operation.
                 let cell = writer.ds(*index);
-                let _op = cell.op.lock();
+                let _op = cell.write_op();
                 let dims = writer.dataset_dims(*index).to_vec();
                 // Only the indexes that can grow (v2 B-tree, v1 B-tree,
                 // extensible array) move the extent with the chunk: compute
@@ -3539,7 +3302,7 @@ impl H5Dataset {
                 // acquisitions that a concurrent same-dataset append must not
                 // interleave with.
                 let cell = writer.ds(ds_index);
-                let _op = cell.op.lock();
+                let _op = cell.write_op();
 
                 let chunk_dims = writer
                     .dataset_chunk_dims(ds_index)
@@ -3727,51 +3490,40 @@ impl H5Dataset {
     /// `starts` and `counts` define the N-dimensional selection:
     /// `starts[d]` = first index along dim d, `counts[d]` = how many elements.
     pub fn read_slice<T: H5Type>(&self, starts: &[usize], counts: &[usize]) -> Result<Vec<T>> {
-        match &self.info {
-            DatasetInfo::Reader {
-                name,
-                shape,
+        let element_size = self.element_size();
+        if T::element_size() != element_size {
+            return Err(Hdf5Error::TypeMismatch(format!(
+                "read type has element size {} but dataset has element size {}",
+                T::element_size(),
                 element_size,
-            } => {
-                if T::element_size() != *element_size {
-                    return Err(Hdf5Error::TypeMismatch(format!(
-                        "read type has element size {} but dataset has element size {}",
-                        T::element_size(),
-                        element_size,
-                    )));
-                }
-                let datatype = self.datatype()?;
-                let starts_u64: Vec<u64> = starts.iter().map(|&s| s as u64).collect();
-                let counts_u64: Vec<u64> = counts.iter().map(|&c| c as u64).collect();
-
-                // Bounds before sizing: the destination is allocated here,
-                // ahead of the reader's own check, so a selection the extent
-                // does not admit must be refused before its size is computed.
-                let dims: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
-                check_hyperslab(&dims, &starts_u64, &counts_u64)?;
-                let count = element_count(&counts_u64)?;
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                let H5FileInner::Reader(reader) = &mut *inner else {
-                    return Err(Hdf5Error::InvalidState("file is not in read mode".into()));
-                };
-                // The selection lands in the vector this returns, so its bytes
-                // are touched once instead of being read into a byte buffer and
-                // copied into a second one of the same size.
-                read_image_into_new(count, |image| {
-                    reader.read_slice_into_dst(
-                        name,
-                        &starts_u64,
-                        &counts_u64,
-                        image,
-                        ReadDst::Fresh,
-                    )?;
-                    to_host_byte_order(image, &datatype, T::element_size())
-                })
-            }
-            DatasetInfo::Writer { .. } => Err(Hdf5Error::InvalidState(
-                "cannot read_slice from a dataset in write mode".into(),
-            )),
+            )));
         }
+        let starts_u64: Vec<u64> = starts.iter().map(|&s| s as u64).collect();
+        let counts_u64: Vec<u64> = counts.iter().map(|&c| c as u64).collect();
+        self.read_with(|reader, name| {
+            let info = reader
+                .dataset_info(name)
+                .ok_or_else(|| Hdf5Error::NotFound(name.to_string()))?;
+            let datatype = info.datatype.clone();
+            // Bounds before sizing: the destination is allocated here,
+            // ahead of the reader's own check, so a selection the extent
+            // does not admit must be refused before its size is computed.
+            check_hyperslab(&info.dataspace.dims, &starts_u64, &counts_u64)?;
+            let count = element_count(&counts_u64)?;
+            // The selection lands in the vector this returns, so its bytes
+            // are touched once instead of being read into a byte buffer and
+            // copied into a second one of the same size.
+            read_image_into_new(count, |image| {
+                reader.read_slice_into_dst(
+                    name,
+                    &starts_u64,
+                    &counts_u64,
+                    image,
+                    ReadDst::Fresh,
+                )?;
+                to_host_byte_order(image, &datatype, T::element_size())
+            })
+        })
     }
 
     /// Read a strided hyperslab as a typed vector — h5py's stepped slicing
@@ -3799,49 +3551,43 @@ impl H5Dataset {
         count: &[usize],
         block: &[usize],
     ) -> Result<Vec<T>> {
-        match &self.info {
-            DatasetInfo::Reader {
-                name, element_size, ..
-            } => {
-                if T::element_size() != *element_size {
-                    return Err(Hdf5Error::TypeMismatch(format!(
-                        "read type has element size {} but dataset has element size {}",
-                        T::element_size(),
-                        element_size,
-                    )));
-                }
-                let datatype = self.datatype()?;
-                let start_u64: Vec<u64> = start.iter().map(|&s| s as u64).collect();
-                let stride_u64: Vec<u64> = stride.iter().map(|&s| s as u64).collect();
-                let count_u64: Vec<u64> = count.iter().map(|&c| c as u64).collect();
-                let block_u64: Vec<u64> = block.iter().map(|&b| b as u64).collect();
-
-                let selected: Vec<u64> = count_u64
-                    .iter()
-                    .zip(&block_u64)
-                    .map(|(&c, &b)| c.saturating_mul(b))
-                    .collect();
-                let n = element_count(&selected)?;
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                let H5FileInner::Reader(reader) = &mut *inner else {
-                    return Err(Hdf5Error::InvalidState("file is not in read mode".into()));
-                };
-                read_image_into_new(n, |image| {
-                    reader.read_hyperslab_into(
-                        name,
-                        &start_u64,
-                        &stride_u64,
-                        &count_u64,
-                        &block_u64,
-                        image,
-                    )?;
-                    to_host_byte_order(image, &datatype, T::element_size())
-                })
-            }
-            DatasetInfo::Writer { .. } => Err(Hdf5Error::InvalidState(
-                "cannot read_hyperslab from a dataset in write mode".into(),
-            )),
+        let element_size = self.element_size();
+        if T::element_size() != element_size {
+            return Err(Hdf5Error::TypeMismatch(format!(
+                "read type has element size {} but dataset has element size {}",
+                T::element_size(),
+                element_size,
+            )));
         }
+        let start_u64: Vec<u64> = start.iter().map(|&s| s as u64).collect();
+        let stride_u64: Vec<u64> = stride.iter().map(|&s| s as u64).collect();
+        let count_u64: Vec<u64> = count.iter().map(|&c| c as u64).collect();
+        let block_u64: Vec<u64> = block.iter().map(|&b| b as u64).collect();
+
+        let selected: Vec<u64> = count_u64
+            .iter()
+            .zip(&block_u64)
+            .map(|(&c, &b)| c.saturating_mul(b))
+            .collect();
+        let n = element_count(&selected)?;
+        self.read_with(|reader, name| {
+            let datatype = reader
+                .dataset_info(name)
+                .ok_or_else(|| Hdf5Error::NotFound(name.to_string()))?
+                .datatype
+                .clone();
+            read_image_into_new(n, |image| {
+                reader.read_hyperslab_into(
+                    name,
+                    &start_u64,
+                    &stride_u64,
+                    &count_u64,
+                    &block_u64,
+                    image,
+                )?;
+                to_host_byte_order(image, &datatype, T::element_size())
+            })
+        })
     }
 
     /// Read a list of coordinates in one call, as a typed vector — h5py
@@ -3859,36 +3605,29 @@ impl H5Dataset {
     /// let picked: Vec<f64> = ds.read_points(&[vec![0, 0], vec![3, 4], vec![9, 9]]).unwrap();
     /// ```
     pub fn read_points<T: H5Type>(&self, points: &[Vec<usize>]) -> Result<Vec<T>> {
-        match &self.info {
-            DatasetInfo::Reader {
-                name, element_size, ..
-            } => {
-                if T::element_size() != *element_size {
-                    return Err(Hdf5Error::TypeMismatch(format!(
-                        "read type has element size {} but dataset has element size {}",
-                        T::element_size(),
-                        element_size,
-                    )));
-                }
-                let datatype = self.datatype()?;
-                let points_u64: Vec<Vec<u64>> = points
-                    .iter()
-                    .map(|p| p.iter().map(|&c| c as u64).collect())
-                    .collect();
-
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                let H5FileInner::Reader(reader) = &mut *inner else {
-                    return Err(Hdf5Error::InvalidState("file is not in read mode".into()));
-                };
-                read_image_into_new(points_u64.len(), |image| {
-                    reader.read_points_into(name, &points_u64, image, ReadDst::Fresh)?;
-                    to_host_byte_order(image, &datatype, T::element_size())
-                })
-            }
-            DatasetInfo::Writer { .. } => Err(Hdf5Error::InvalidState(
-                "cannot read_points from a dataset in write mode".into(),
-            )),
+        let element_size = self.element_size();
+        if T::element_size() != element_size {
+            return Err(Hdf5Error::TypeMismatch(format!(
+                "read type has element size {} but dataset has element size {}",
+                T::element_size(),
+                element_size,
+            )));
         }
+        let points_u64: Vec<Vec<u64>> = points
+            .iter()
+            .map(|p| p.iter().map(|&c| c as u64).collect())
+            .collect();
+        self.read_with(|reader, name| {
+            let datatype = reader
+                .dataset_info(name)
+                .ok_or_else(|| Hdf5Error::NotFound(name.to_string()))?
+                .datatype
+                .clone();
+            read_image_into_new(points_u64.len(), |image| {
+                reader.read_points_into(name, &points_u64, image, ReadDst::Fresh)?;
+                to_host_byte_order(image, &datatype, T::element_size())
+            })
+        })
     }
 
     /// Read one chunk's raw (still-filtered) bytes and its filter mask,
@@ -3913,19 +3652,8 @@ impl H5Dataset {
     /// let (raw, filter_mask) = ds.read_chunk_raw_at(&[0, 0]).unwrap();
     /// ```
     pub fn read_chunk_raw_at(&self, chunk_coords: &[usize]) -> Result<(Vec<u8>, u32)> {
-        match &self.info {
-            DatasetInfo::Reader { name, .. } => {
-                let coords_u64: Vec<u64> = chunk_coords.iter().map(|&c| c as u64).collect();
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
-                    H5FileInner::Reader(reader) => Ok(reader.read_chunk_raw_at(name, &coords_u64)?),
-                    _ => Err(Hdf5Error::InvalidState("file is not in read mode".into())),
-                }
-            }
-            DatasetInfo::Writer { .. } => Err(Hdf5Error::InvalidState(
-                "cannot read_chunk_raw_at from a dataset in write mode".into(),
-            )),
-        }
+        let coords_u64: Vec<u64> = chunk_coords.iter().map(|&c| c as u64).collect();
+        self.read_with(|reader, name| Ok(reader.read_chunk_raw_at(name, &coords_u64)?))
     }
 
     /// Write a typed slice to a sub-region of the dataset.
@@ -4047,18 +3775,7 @@ impl H5Dataset {
     /// This handles h5py-style vlen string datasets that store strings
     /// as global heap references. Returns one String per element.
     pub fn read_vlen_strings(&self) -> Result<Vec<String>> {
-        match &self.info {
-            DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
-                    H5FileInner::Reader(reader) => Ok(reader.read_vlen_strings(name)?),
-                    _ => Err(Hdf5Error::InvalidState("file is not in read mode".into())),
-                }
-            }
-            DatasetInfo::Writer { .. } => Err(Hdf5Error::InvalidState(
-                "cannot read vlen strings from a dataset in write mode".into(),
-            )),
-        }
+        self.read_with(|reader, name| Ok(reader.read_vlen_strings(name)?))
     }
 
     /// Read variable-length byte arrays from a dataset.
@@ -4068,18 +3785,7 @@ impl H5Dataset {
     /// that store each element as a global heap reference. Returns one
     /// `Vec<u8>` per element.
     pub fn read_vlen_bytes(&self) -> Result<Vec<Vec<u8>>> {
-        match &self.info {
-            DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
-                    H5FileInner::Reader(reader) => Ok(reader.read_vlen_bytes(name)?),
-                    _ => Err(Hdf5Error::InvalidState("file is not in read mode".into())),
-                }
-            }
-            DatasetInfo::Writer { .. } => Err(Hdf5Error::InvalidState(
-                "cannot read vlen bytes from a dataset in write mode".into(),
-            )),
-        }
+        self.read_with(|reader, name| Ok(reader.read_vlen_bytes(name)?))
     }
 
     /// Write object references naming `paths` into elements `0..paths.len()`
@@ -4319,18 +4025,7 @@ impl H5Dataset {
     /// }
     /// ```
     pub fn read_references(&self) -> Result<Vec<Reference>> {
-        match &self.info {
-            DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
-                    H5FileInner::Reader(reader) => Ok(reader.read_references(name)?),
-                    _ => Err(Hdf5Error::InvalidState("file is not in read mode".into())),
-                }
-            }
-            DatasetInfo::Writer { .. } => Err(Hdf5Error::InvalidState(
-                "cannot read references from a dataset in write mode".into(),
-            )),
-        }
+        self.read_with(|reader, name| Ok(reader.read_references(name)?))
     }
 
     /// Read a string dataset, fixed-width or variable-length, as one `String`
@@ -4368,44 +4063,46 @@ impl H5Dataset {
     /// element bytes are found differently, the padding and character-set
     /// rules that turn them into a `String` are the same.
     fn read_strings_inner(&self, lossy: bool) -> Result<Vec<String>> {
-        if matches!(self.info, DatasetInfo::Writer { .. }) {
-            return Err(Hdf5Error::InvalidState(
-                "cannot read strings from a dataset in write mode".into(),
-            ));
-        }
-        match self.datatype()? {
-            DatatypeMessage::VarLenString { charset, .. } => self
-                .read_vlen_bytes()?
-                .iter()
-                .enumerate()
-                .map(|(i, bytes)| decode_string(bytes, charset, lossy, i))
-                .collect(),
-            DatatypeMessage::FixedString {
-                size,
-                padding,
-                charset,
-            } => {
-                let width = size as usize;
-                if width == 0 {
-                    // A corrupt file can declare it; `chunks_exact(0)` panics.
-                    return Err(Hdf5Error::InvalidState(
-                        "fixed-string datatype has zero width".into(),
-                    ));
-                }
-                // `read_raw_bytes` returns `product(dims) * width` bytes, so
-                // `chunks_exact` leaves no remainder.
-                let raw = self.read_raw_bytes()?;
-                raw.chunks_exact(width)
+        self.read_with(|reader, name| {
+            let datatype = reader
+                .dataset_info(name)
+                .ok_or_else(|| Hdf5Error::NotFound(name.to_string()))?
+                .datatype
+                .clone();
+            match datatype {
+                DatatypeMessage::VarLenString { charset, .. } => reader
+                    .read_vlen_bytes(name)?
+                    .iter()
                     .enumerate()
-                    .map(|(i, elem)| {
-                        decode_string(trim_fixed_string(elem, padding, i)?, charset, lossy, i)
-                    })
-                    .collect()
+                    .map(|(i, bytes)| decode_string(bytes, charset, lossy, i))
+                    .collect(),
+                DatatypeMessage::FixedString {
+                    size,
+                    padding,
+                    charset,
+                } => {
+                    let width = size as usize;
+                    if width == 0 {
+                        // A corrupt file can declare it; `chunks_exact(0)` panics.
+                        return Err(Hdf5Error::InvalidState(
+                            "fixed-string datatype has zero width".into(),
+                        ));
+                    }
+                    // `read_dataset_raw` returns `product(dims) * width` bytes,
+                    // so `chunks_exact` leaves no remainder.
+                    let raw = reader.read_dataset_raw(name)?;
+                    raw.chunks_exact(width)
+                        .enumerate()
+                        .map(|(i, elem)| {
+                            decode_string(trim_fixed_string(elem, padding, i)?, charset, lossy, i)
+                        })
+                        .collect()
+                }
+                other => Err(Hdf5Error::InvalidState(format!(
+                    "read_strings is only for string datasets, this one is {other:?}"
+                ))),
             }
-            other => Err(Hdf5Error::InvalidState(format!(
-                "read_strings is only for string datasets, this one is {other:?}"
-            ))),
-        }
+        })
     }
 
     /// Read the entire dataset as a typed vector.
@@ -4417,46 +4114,38 @@ impl H5Dataset {
     /// # Errors
     ///
     /// Returns an error if:
-    /// - The file is in write mode.
     /// - The raw data size is not a multiple of `T::element_size()`.
     pub fn read_raw<T: H5Type>(&self) -> Result<Vec<T>> {
-        match &self.info {
-            DatasetInfo::Reader {
-                name, element_size, ..
-            } => {
-                if T::element_size() != *element_size {
-                    return Err(Hdf5Error::TypeMismatch(format!(
-                        "read type has element size {} but dataset has element size {}",
-                        T::element_size(),
-                        element_size,
-                    )));
-                }
-
-                let datatype = self.datatype()?;
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                let H5FileInner::Reader(reader) = &mut *inner else {
-                    return Err(Hdf5Error::InvalidState("file is not in read mode".into()));
-                };
-                let total = reader.dataset_raw_size(name)? as usize;
-                if !total.is_multiple_of(T::element_size()) {
-                    return Err(Hdf5Error::TypeMismatch(format!(
-                        "raw data size {total} is not a multiple of element size {}",
-                        T::element_size(),
-                    )));
-                }
-
-                // The image is read into the vector this returns, so the
-                // bytes are touched once rather than being zeroed, read, and
-                // then copied into a second buffer of the same size.
-                read_image_into_new(total / T::element_size(), |image| {
-                    reader.read_dataset_raw_into_dst(name, image, ReadDst::Fresh)?;
-                    to_host_byte_order(image, &datatype, T::element_size())
-                })
-            }
-            DatasetInfo::Writer { .. } => Err(Hdf5Error::InvalidState(
-                "cannot read from a dataset in write mode".into(),
-            )),
+        let element_size = self.element_size();
+        if T::element_size() != element_size {
+            return Err(Hdf5Error::TypeMismatch(format!(
+                "read type has element size {} but dataset has element size {}",
+                T::element_size(),
+                element_size,
+            )));
         }
+        self.read_with(|reader, name| {
+            let datatype = reader
+                .dataset_info(name)
+                .ok_or_else(|| Hdf5Error::NotFound(name.to_string()))?
+                .datatype
+                .clone();
+            let total = reader.dataset_raw_size(name)? as usize;
+            if !total.is_multiple_of(T::element_size()) {
+                return Err(Hdf5Error::TypeMismatch(format!(
+                    "raw data size {total} is not a multiple of element size {}",
+                    T::element_size(),
+                )));
+            }
+
+            // The image is read into the vector this returns, so the
+            // bytes are touched once rather than being zeroed, read, and
+            // then copied into a second buffer of the same size.
+            read_image_into_new(total / T::element_size(), |image| {
+                reader.read_dataset_raw_into_dst(name, image, ReadDst::Fresh)?;
+                to_host_byte_order(image, &datatype, T::element_size())
+            })
+        })
     }
 
     /// View the entire dataset as `&[T]` pointing straight into the file's
@@ -4560,17 +4249,10 @@ impl H5Dataset {
         &self,
         range: crate::mapped::ViewRange<'_>,
     ) -> Result<crate::mapped::MappedView<T>> {
-        let DatasetInfo::Reader { name, .. } = &self.info else {
-            return Err(Hdf5Error::InvalidState(
-                "cannot read from a dataset in write mode".into(),
-            ));
-        };
-        let mut inner = borrow_inner_mut(&self.file_inner);
-        let H5FileInner::Reader(reader) = &mut *inner else {
-            return Err(Hdf5Error::InvalidState("file is not in read mode".into()));
-        };
-        let src = reader.dataset_view_source(name)?;
-        crate::mapped::view::<T>(&src, range).map_err(Hdf5Error::NotViewable)
+        self.read_with(|reader, name| {
+            let src = reader.dataset_view_source(name)?;
+            crate::mapped::view::<T>(&src, range).map_err(Hdf5Error::NotViewable)
+        })
     }
 
     /// Read the raw byte image of a dataset without an `H5Type` carrier.
@@ -4580,18 +4262,7 @@ impl H5Dataset {
     /// runtime [`CompoundType`](crate::types::CompoundType) whose records have
     /// no matching Rust primitive can be read back and decoded by the caller.
     pub fn read_raw_bytes(&self) -> Result<Vec<u8>> {
-        match &self.info {
-            DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                match &mut *inner {
-                    H5FileInner::Reader(reader) => Ok(reader.read_dataset_raw(name)?),
-                    _ => Err(Hdf5Error::InvalidState("file is not in read mode".into())),
-                }
-            }
-            DatasetInfo::Writer { .. } => Err(Hdf5Error::InvalidState(
-                "cannot read from a dataset in write mode".into(),
-            )),
-        }
+        self.read_with(|reader, name| Ok(reader.read_dataset_raw(name)?))
     }
 
     /// Read a numeric dataset as `T`, converting each element from the
@@ -4618,25 +4289,16 @@ impl H5Dataset {
     /// let counts = ds.read_numeric_as::<i64>().unwrap();
     /// ```
     pub fn read_numeric_as<T: ReadNumeric>(&self) -> Result<Vec<T>> {
-        match &self.info {
-            DatasetInfo::Reader { name, .. } => {
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                let H5FileInner::Reader(reader) = &mut *inner else {
-                    return Err(Hdf5Error::InvalidState("file is not in read mode".into()));
-                };
-                let info = reader
-                    .dataset_info(name)
-                    .ok_or_else(|| Hdf5Error::NotFound(name.clone()))?;
-                let kind = numeric::classify(&info.datatype)?;
-                let bytes = reader.dataset_raw_size(name)? as usize;
-                numeric::read(kind, bytes, |image| {
-                    Ok(reader.read_dataset_raw_into_dst(name, image, ReadDst::Fresh)?)
-                })
-            }
-            DatasetInfo::Writer { .. } => Err(Hdf5Error::InvalidState(
-                "cannot read from a dataset in write mode".into(),
-            )),
-        }
+        self.read_with(|reader, name| {
+            let info = reader
+                .dataset_info(name)
+                .ok_or_else(|| Hdf5Error::NotFound(name.to_string()))?;
+            let kind = numeric::classify(&info.datatype)?;
+            let bytes = reader.dataset_raw_size(name)? as usize;
+            numeric::read(kind, bytes, |image| {
+                Ok(reader.read_dataset_raw_into_dst(name, image, ReadDst::Fresh)?)
+            })
+        })
     }
 
     /// Read a slice (hyperslab) of a numeric dataset as `T`, with the same
@@ -4650,42 +4312,32 @@ impl H5Dataset {
         starts: &[usize],
         counts: &[usize],
     ) -> Result<Vec<T>> {
-        match &self.info {
-            DatasetInfo::Reader { name, shape, .. } => {
-                let starts_u64: Vec<u64> = starts.iter().map(|&s| s as u64).collect();
-                let counts_u64: Vec<u64> = counts.iter().map(|&c| c as u64).collect();
-                let mut inner = borrow_inner_mut(&self.file_inner);
-                let H5FileInner::Reader(reader) = &mut *inner else {
-                    return Err(Hdf5Error::InvalidState("file is not in read mode".into()));
-                };
-                let info = reader
-                    .dataset_info(name)
-                    .ok_or_else(|| Hdf5Error::NotFound(name.clone()))?;
-                let kind = numeric::classify(&info.datatype)?;
-                // bounds before sizing, as in `read_slice`
-                let dims: Vec<u64> = shape.iter().map(|&d| d as u64).collect();
-                check_hyperslab(&dims, &starts_u64, &counts_u64)?;
-                let bytes = element_count(&counts_u64)?
-                    .checked_mul(kind.element_size())
-                    .ok_or_else(|| {
-                        Hdf5Error::InvalidState(format!(
-                            "selection {counts_u64:?} has more bytes than usize"
-                        ))
-                    })?;
-                numeric::read(kind, bytes, |image| {
-                    Ok(reader.read_slice_into_dst(
-                        name,
-                        &starts_u64,
-                        &counts_u64,
-                        image,
-                        ReadDst::Fresh,
-                    )?)
-                })
-            }
-            DatasetInfo::Writer { .. } => Err(Hdf5Error::InvalidState(
-                "cannot read_slice from a dataset in write mode".into(),
-            )),
-        }
+        let starts_u64: Vec<u64> = starts.iter().map(|&s| s as u64).collect();
+        let counts_u64: Vec<u64> = counts.iter().map(|&c| c as u64).collect();
+        self.read_with(|reader, name| {
+            let info = reader
+                .dataset_info(name)
+                .ok_or_else(|| Hdf5Error::NotFound(name.to_string()))?;
+            let kind = numeric::classify(&info.datatype)?;
+            // bounds before sizing, as in `read_slice`
+            check_hyperslab(&info.dataspace.dims, &starts_u64, &counts_u64)?;
+            let bytes = element_count(&counts_u64)?
+                .checked_mul(kind.element_size())
+                .ok_or_else(|| {
+                    Hdf5Error::InvalidState(format!(
+                        "selection {counts_u64:?} has more bytes than usize"
+                    ))
+                })?;
+            numeric::read(kind, bytes, |image| {
+                Ok(reader.read_slice_into_dst(
+                    name,
+                    &starts_u64,
+                    &counts_u64,
+                    image,
+                    ReadDst::Fresh,
+                )?)
+            })
+        })
     }
 
     /// Read the whole dataset into a caller-provided buffer, with no allocation.
@@ -4710,42 +4362,31 @@ impl H5Dataset {
     /// ds.read_raw_into(&mut buf).unwrap();
     /// ```
     pub fn read_raw_into<T: H5Type>(&self, out: &mut [T]) -> Result<()> {
-        match &self.info {
-            DatasetInfo::Reader {
-                name, element_size, ..
-            } => {
-                if T::element_size() != *element_size {
-                    return Err(Hdf5Error::TypeMismatch(format!(
-                        "read type has element size {} but dataset has element size {}",
-                        T::element_size(),
-                        element_size,
-                    )));
-                }
-                let datatype = self.datatype()?;
-                // Safety: `T: H5Type` is a `Copy` POD numeric with a defined
-                // byte representation; every bit pattern the read writes is a
-                // valid `T`. The byte view borrows `out` exclusively for this
-                // call, and `out.len() * element_size` cannot overflow because
-                // it is the byte length of an existing slice (<= isize::MAX).
-                let byte_len = out.len() * T::element_size();
-                let bytes = unsafe {
-                    std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, byte_len)
-                };
-                {
-                    let mut inner = borrow_inner_mut(&self.file_inner);
-                    match &mut *inner {
-                        H5FileInner::Reader(reader) => reader.read_dataset_raw_into(name, bytes)?,
-                        _ => {
-                            return Err(Hdf5Error::InvalidState("file is not in read mode".into()))
-                        }
-                    }
-                }
-                to_host_byte_order(bytes, &datatype, T::element_size())
-            }
-            DatasetInfo::Writer { .. } => Err(Hdf5Error::InvalidState(
-                "cannot read from a dataset in write mode".into(),
-            )),
+        let element_size = self.element_size();
+        if T::element_size() != element_size {
+            return Err(Hdf5Error::TypeMismatch(format!(
+                "read type has element size {} but dataset has element size {}",
+                T::element_size(),
+                element_size,
+            )));
         }
+        // Safety: `T: H5Type` is a `Copy` POD numeric with a defined
+        // byte representation; every bit pattern the read writes is a
+        // valid `T`. The byte view borrows `out` exclusively for this
+        // call, and `out.len() * element_size` cannot overflow because
+        // it is the byte length of an existing slice (<= isize::MAX).
+        let byte_len = out.len() * T::element_size();
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, byte_len) };
+        self.read_with(|reader, name| {
+            let datatype = reader
+                .dataset_info(name)
+                .ok_or_else(|| Hdf5Error::NotFound(name.to_string()))?
+                .datatype
+                .clone();
+            reader.read_dataset_raw_into(name, bytes)?;
+            to_host_byte_order(bytes, &datatype, T::element_size())
+        })
     }
 
     /// Read a hyperslab into a caller-provided buffer, with no allocation.
@@ -4772,43 +4413,30 @@ impl H5Dataset {
         starts: &[usize],
         counts: &[usize],
     ) -> Result<()> {
-        match &self.info {
-            DatasetInfo::Reader {
-                name, element_size, ..
-            } => {
-                if T::element_size() != *element_size {
-                    return Err(Hdf5Error::TypeMismatch(format!(
-                        "read type has element size {} but dataset has element size {}",
-                        T::element_size(),
-                        element_size,
-                    )));
-                }
-                let datatype = self.datatype()?;
-                let starts_u64: Vec<u64> = starts.iter().map(|&s| s as u64).collect();
-                let counts_u64: Vec<u64> = counts.iter().map(|&c| c as u64).collect();
-                // Safety: see `read_raw_into` — `T: H5Type` POD, exclusive
-                // borrow of `out`, byte length within bounds.
-                let byte_len = out.len() * T::element_size();
-                let bytes = unsafe {
-                    std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, byte_len)
-                };
-                {
-                    let mut inner = borrow_inner_mut(&self.file_inner);
-                    match &mut *inner {
-                        H5FileInner::Reader(reader) => {
-                            reader.read_slice_into(name, &starts_u64, &counts_u64, bytes)?
-                        }
-                        _ => {
-                            return Err(Hdf5Error::InvalidState("file is not in read mode".into()))
-                        }
-                    }
-                }
-                to_host_byte_order(bytes, &datatype, T::element_size())
-            }
-            DatasetInfo::Writer { .. } => Err(Hdf5Error::InvalidState(
-                "cannot read from a dataset in write mode".into(),
-            )),
+        let element_size = self.element_size();
+        if T::element_size() != element_size {
+            return Err(Hdf5Error::TypeMismatch(format!(
+                "read type has element size {} but dataset has element size {}",
+                T::element_size(),
+                element_size,
+            )));
         }
+        let starts_u64: Vec<u64> = starts.iter().map(|&s| s as u64).collect();
+        let counts_u64: Vec<u64> = counts.iter().map(|&c| c as u64).collect();
+        // Safety: see `read_raw_into` — `T: H5Type` POD, exclusive
+        // borrow of `out`, byte length within bounds.
+        let byte_len = out.len() * T::element_size();
+        let bytes =
+            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, byte_len) };
+        self.read_with(|reader, name| {
+            let datatype = reader
+                .dataset_info(name)
+                .ok_or_else(|| Hdf5Error::NotFound(name.to_string()))?
+                .datatype
+                .clone();
+            reader.read_slice_into(name, &starts_u64, &counts_u64, bytes)?;
+            to_host_byte_order(bytes, &datatype, T::element_size())
+        })
     }
 }
 
@@ -5808,13 +5436,12 @@ mod tests {
     }
 
     #[test]
-    fn cannot_read_in_write_mode() {
+    fn reads_in_write_mode_see_the_written_data() {
         let path = temp_path("no_read_write");
         let file = H5File::create(&path).unwrap();
         let ds = file.new_dataset::<u8>().shape([4]).create("x").unwrap();
         ds.write_raw(&[1u8, 2, 3, 4]).unwrap();
-        let result = ds.read_raw::<u8>();
-        assert!(result.is_err());
+        assert_eq!(ds.read_raw::<u8>().unwrap(), [1, 2, 3, 4]);
         std::fs::remove_file(&path).ok();
     }
 
@@ -7052,7 +6679,7 @@ mod tests {
             let file = H5File::create(&path).unwrap();
             let grp = file.create_group("g").unwrap();
             grp.set_attr_numeric("n", &1u32).unwrap();
-            assert!(grp.attr("n").is_err());
+            assert_eq!(grp.attr("n").unwrap().read_numeric::<u32>().unwrap(), 1);
             assert!(file.attr("n").is_err());
         }
         std::fs::remove_file(&path).ok();
@@ -7726,11 +7353,14 @@ mod tests {
     }
 
     #[test]
-    fn datatype_in_write_mode_errors() {
+    fn datatype_in_write_mode() {
         let path = temp_path("datatype_write_mode");
         let file = H5File::create(&path).unwrap();
         let ds = file.new_dataset::<f32>().shape([4]).create("d").unwrap();
-        assert!(ds.datatype().is_err());
+        assert_eq!(
+            ds.datatype().unwrap(),
+            <f32 as crate::types::H5Type>::hdf5_type()
+        );
         std::fs::remove_file(&path).ok();
     }
 
@@ -8710,6 +8340,37 @@ mod tests {
         assert_eq!(
             ds.read_vlen_strings().unwrap(),
             vec!["a", "replacement", "c", "d"]
+        );
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn write_vlen_strings_slice_into_a_compact_dataset() {
+        let path = temp_path("vlen_slice_compact");
+        {
+            let writer = crate::io::Hdf5Writer::create(&path).unwrap();
+            writer
+                .create_compact_dataset(
+                    "s",
+                    crate::format::messages::datatype::DatatypeMessage::vlen_string_utf8(),
+                    &[3],
+                )
+                .unwrap();
+            writer.close().unwrap();
+        }
+        {
+            let file = H5File::open_rw(&path).unwrap();
+            let ds = file.dataset("s").unwrap();
+            ds.write_vlen_strings_slice(0, &["a", "b", "c"]).unwrap();
+            ds.write_vlen_strings_slice(1, &["bb"]).unwrap();
+            assert_eq!(ds.read_vlen_strings().unwrap(), ["a", "bb", "c"]);
+            drop(ds);
+            file.close().unwrap();
+        }
+        let file = H5File::open(&path).unwrap();
+        assert_eq!(
+            file.dataset("s").unwrap().read_vlen_strings().unwrap(),
+            ["a", "bb", "c"]
         );
         std::fs::remove_file(&path).ok();
     }
@@ -9882,7 +9543,7 @@ mod tests {
     /// storage that happens to hold the same bytes.
     fn compact_image(path: &std::path::Path, name: &str) -> Option<Vec<u8>> {
         use crate::format::messages::data_layout::DataLayoutMessage;
-        let mut reader = crate::io::reader::Hdf5Reader::open(path).unwrap();
+        let reader = crate::io::reader::Hdf5Reader::open(path).unwrap();
         match &reader.dataset_info(name).unwrap().layout {
             DataLayoutMessage::Compact { data } => Some(data.clone()),
             other => panic!("{name}: expected a compact layout, got {other:?}"),
@@ -10108,7 +9769,7 @@ mod tests {
         path: &std::path::Path,
         name: &str,
     ) -> crate::format::messages::filter::FilterPipeline {
-        let mut reader = crate::io::reader::Hdf5Reader::open(path).unwrap();
+        let reader = crate::io::reader::Hdf5Reader::open(path).unwrap();
         reader
             .dataset_info(name)
             .unwrap()
@@ -10861,9 +10522,8 @@ mod tests {
         );
     }
 
-    /// Read-mode-only accessor, matching `datatype()`'s own contract.
     #[test]
-    fn storage_layout_errors_in_write_mode() {
+    fn storage_layout_in_write_mode() {
         let path = temp_path("storage_layout_write_mode");
         let file = H5File::create(&path).unwrap();
         let ds = file
@@ -10871,7 +10531,10 @@ mod tests {
             .shape([4usize])
             .create("data")
             .unwrap();
-        assert!(ds.storage_layout().is_err());
+        assert_eq!(
+            ds.storage_layout().unwrap(),
+            crate::StorageLayout::Contiguous
+        );
         file.close().unwrap();
     }
 
@@ -11179,5 +10842,78 @@ mod tests {
         assert_eq!(mappings[0].source_dset_name, "src");
         assert_eq!(mappings[0].source_selection, Selection::All);
         assert_eq!(mappings[0].virtual_selection, Selection::All);
+    }
+}
+
+/// Reads take the file's lock shared.
+#[cfg(all(test, feature = "threadsafe"))]
+mod shared_read {
+    use crate::{H5File, Selection};
+
+    /// A read runs to completion while another thread holds the file's lock
+    /// shared, where a read that needed it exclusively would wait for that
+    /// thread. Covers a chunked read, a slice, and a virtual dataset's first
+    /// read, which opens its source file.
+    #[test]
+    fn a_read_runs_while_another_thread_holds_the_file_shared() {
+        let dir =
+            std::env::temp_dir().join(format!("hdf5_dataset_shared_read_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data: Vec<i32> = (0..64).collect();
+        {
+            let file = H5File::create(dir.join("src.h5")).unwrap();
+            file.new_dataset::<i32>()
+                .shape([64usize])
+                .create("data")
+                .unwrap()
+                .write_raw(&data)
+                .unwrap();
+            file.close().unwrap();
+        }
+        let path = dir.join("main.h5");
+        {
+            let file = H5File::create(&path).unwrap();
+            file.new_dataset::<i32>()
+                .shape([64usize])
+                .chunk(&[8])
+                .create("c")
+                .unwrap()
+                .write_raw(&data)
+                .unwrap();
+            file.new_dataset::<i32>()
+                .shape([64usize])
+                .virtual_mapping(Selection::All, "src.h5", "data", Selection::All)
+                .create("v")
+                .unwrap();
+            file.close().unwrap();
+        }
+
+        let file = H5File::open(&path).unwrap();
+        let c = file.dataset("c").unwrap();
+        let v = file.dataset("v").unwrap();
+        let held = crate::file::borrow_inner(&file.inner);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let got = (|| {
+                Ok::<_, crate::Hdf5Error>((
+                    c.read_raw::<i32>()?,
+                    c.read_slice::<i32>(&[10], &[4])?,
+                    v.read_raw::<i32>()?,
+                ))
+            })();
+            tx.send(got).unwrap();
+            // Dropping `c` and `v` takes the lock exclusively, after `held`.
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(60));
+        drop(held);
+        reader.join().unwrap();
+        let (whole, slice, virt) = got
+            .expect("the read waited on a lock another thread held shared")
+            .unwrap();
+        assert_eq!(whole, data);
+        assert_eq!(slice, vec![10, 11, 12, 13]);
+        assert_eq!(virt, data);
+        drop(file);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

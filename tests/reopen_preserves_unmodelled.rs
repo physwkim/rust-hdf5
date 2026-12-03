@@ -825,3 +825,48 @@ fn a_reopened_committed_datatype_is_named_in_write_mode() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A link a reopen kept by its bytes lives in its group's header, so deleting
+/// the group takes it out of the file. It must leave every answer the writer
+/// gives by path along with it: the named-type listing, the link listing of a
+/// group made again under the same name, and the name it would occupy there.
+#[test]
+fn a_kept_link_goes_with_its_deleted_group() {
+    let dir = tmp_dir("kept_link_deleted_group");
+    let path = dir.join("f.h5");
+    {
+        let file = rust_hdf5::H5File::create(&path).unwrap();
+        let types = file.root_group().create_group("types").unwrap();
+        file.commit_datatype("types/lonely", rust_hdf5::DatatypeMessage::u8_type())
+            .unwrap();
+        types.create_soft_link("s", "/nowhere").unwrap();
+        file.close().unwrap();
+    }
+
+    let file = rust_hdf5::H5File::open_rw(&path).unwrap();
+    assert_eq!(
+        file.named_datatype_names(),
+        vec!["types/lonely".to_string()]
+    );
+    file.delete_group("types").unwrap();
+    assert!(file.named_datatype_names().is_empty());
+
+    let types = file.root_group().create_group("types").unwrap();
+    assert!(types.link_names().unwrap().is_empty());
+    types.create_soft_link("s", "/elsewhere").unwrap();
+    file.commit_datatype("types/lonely", rust_hdf5::DatatypeMessage::u8_type())
+        .unwrap();
+    file.close().unwrap();
+
+    let file = rust_hdf5::H5File::open(&path).unwrap();
+    let mut links = file
+        .root_group()
+        .group("types")
+        .unwrap()
+        .link_names()
+        .unwrap();
+    links.sort();
+    assert_eq!(links, ["lonely", "s"]);
+    drop(file);
+    let _ = std::fs::remove_dir_all(&dir);
+}

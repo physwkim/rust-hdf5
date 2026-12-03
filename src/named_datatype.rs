@@ -14,7 +14,7 @@
 
 use crate::attribute::H5Attribute;
 use crate::error::{Hdf5Error, Result};
-use crate::file::{borrow_inner_mut, clone_inner, H5FileInner, SharedInner};
+use crate::file::{borrow_inner, clone_inner, H5FileInner, SharedInner};
 use crate::format::messages::datatype::DatatypeMessage;
 
 /// A handle to a committed (named) datatype in a file open for reading.
@@ -28,8 +28,10 @@ pub struct H5NamedDatatype {
 }
 
 impl H5NamedDatatype {
-    pub(crate) fn new_reader(file_inner: SharedInner, name: String) -> Self {
-        Self { file_inner, name }
+    pub(crate) fn open(file_inner: SharedInner, name: String) -> Result<Self> {
+        let handle = Self { file_inner, name };
+        handle.with_reader(|reader, name| Ok(reader.named_datatype_info(name).map(drop)?))?;
+        Ok(handle)
     }
 
     /// The path this datatype was opened by.
@@ -69,16 +71,15 @@ impl H5NamedDatatype {
     /// Run `f` against the reader behind this handle.
     fn with_reader<T>(
         &self,
-        f: impl FnOnce(&mut crate::io::reader::Hdf5Reader, &str) -> Result<T>,
+        f: impl FnOnce(&crate::io::reader::Hdf5Reader, &str) -> Result<T>,
     ) -> Result<T> {
-        // Mutable: a path that crosses an external link opens the file that
-        // link names, and the reader caches that handle for the next one.
-        let mut inner = borrow_inner_mut(&self.file_inner);
-        match &mut *inner {
+        let inner = borrow_inner(&self.file_inner);
+        match &*inner {
             H5FileInner::Reader(reader) => f(reader, &self.name),
-            H5FileInner::Writer(_) => Err(Hdf5Error::InvalidState(
-                "committed datatypes are readable only in read mode".into(),
-            )),
+            H5FileInner::Writer(writer) => writer.read_live_object(
+                crate::io::writer::LiveObject::NamedDatatype(&self.name),
+                |reader| f(reader, &self.name),
+            ),
             H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".into())),
         }
     }

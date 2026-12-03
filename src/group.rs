@@ -272,7 +272,7 @@ impl H5Group {
             // In write mode the handle stores the tree path, so a path
             // through hard links resolves once here and every operation
             // made through the handle lands on the link's target.
-            H5FileInner::Writer(writer) => writer.canonical_group_path(&full_name),
+            H5FileInner::Writer(writer) => writer.open_group_path(&full_name)?,
             H5FileInner::Closed => full_name,
         };
         drop(inner);
@@ -721,21 +721,7 @@ impl H5Group {
         } else {
             format!("{}/{}", self.name.trim_start_matches('/'), name)
         };
-        let mut inner = borrow_inner_mut(&self.file_inner);
-        match &mut *inner {
-            H5FileInner::Reader(reader) => {
-                reader.named_datatype_info(&full_name)?;
-                drop(inner);
-                Ok(crate::H5NamedDatatype::new_reader(
-                    clone_inner(&self.file_inner),
-                    full_name,
-                ))
-            }
-            H5FileInner::Writer(_) => Err(Hdf5Error::InvalidState(
-                "committed datatypes are readable only in read mode".into(),
-            )),
-            H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".into())),
-        }
+        crate::H5NamedDatatype::open(clone_inner(&self.file_inner), full_name)
     }
 
     /// `path` as a direct child name of this group, or `None` when it is not
@@ -771,8 +757,8 @@ impl H5Group {
         } else {
             format!("{}/{}", self.name.trim_start_matches('/'), name)
         };
-        let mut inner = borrow_inner_mut(&self.file_inner);
-        match &mut *inner {
+        let inner = borrow_inner(&self.file_inner);
+        match &*inner {
             H5FileInner::Reader(reader) => reader
                 .link_class(&full_name)
                 .cloned()
@@ -812,8 +798,8 @@ impl H5Group {
         } else {
             format!("{}/{}", self.name.trim_start_matches('/'), name)
         };
-        let mut inner = borrow_inner_mut(&self.file_inner);
-        match &mut *inner {
+        let inner = borrow_inner(&self.file_inner);
+        match &*inner {
             H5FileInner::Reader(reader) => {
                 Ok(reader.unreadable_reason(&full_name).map(str::to_string))
             }
@@ -1025,57 +1011,40 @@ impl H5Group {
         }
     }
 
-    /// List this group's attribute names (read mode).
+    /// List this group's attribute names.
     pub fn attr_names(&self) -> Result<Vec<String>> {
-        let mut inner = borrow_inner_mut(&self.file_inner);
-        match &mut *inner {
-            H5FileInner::Reader(reader) => {
-                if self.name == "/" {
-                    Ok(reader.root_attr_names()?)
-                } else {
-                    Ok(reader.group_attr_names(self.name.trim_start_matches('/'))?)
-                }
-            }
-            _ => Err(Hdf5Error::InvalidState(
-                "attr_names is only available in read mode".into(),
-            )),
-        }
+        self.read_with(|reader, group| {
+            Ok(match group {
+                None => reader.root_attr_names()?,
+                Some(path) => reader.group_attr_names(path)?,
+            })
+        })
     }
 
     /// This group's own attribute creation-order policy — the equivalent of
     /// `H5Pget_attr_creation_order(gid.get_create_plist())` — `-` when
     /// neither `TRACKED` nor `INDEXED` is set, and never derived from
     /// whether the group currently holds any attributes: a group can track
-    /// creation order and still be empty (read mode).
+    /// creation order and still be empty.
     pub fn attr_creation_order(&self) -> Result<CreationOrder> {
-        let inner = borrow_inner(&self.file_inner);
-        match &*inner {
-            H5FileInner::Reader(reader) => Ok(if self.name == "/" {
-                reader.root_attr_creation_order()
-            } else {
-                reader.group_attr_creation_order(self.name.trim_start_matches('/'))
-            }),
-            _ => Err(Hdf5Error::InvalidState(
-                "attr_creation_order is only available in read mode".into(),
-            )),
-        }
+        self.read_with(|reader, group| {
+            Ok(match group {
+                None => reader.root_attr_creation_order(),
+                Some(path) => reader.group_attr_creation_order(path),
+            })
+        })
     }
 
     /// This group's own compact-vs-dense attribute storage — the equivalent
     /// of `h5py.h5o.get_info(gid.id).meta_size.attr.index_size` being
     /// nonzero.
     pub fn attr_storage(&self) -> Result<AttributeStorage> {
-        let inner = borrow_inner(&self.file_inner);
-        match &*inner {
-            H5FileInner::Reader(reader) => Ok(if self.name == "/" {
-                reader.root_attr_storage()
-            } else {
-                reader.group_attr_storage(self.name.trim_start_matches('/'))
-            }),
-            _ => Err(Hdf5Error::InvalidState(
-                "attr_storage is only available in read mode".into(),
-            )),
-        }
+        self.read_with(|reader, group| {
+            Ok(match group {
+                None => reader.root_attr_storage(),
+                Some(path) => reader.group_attr_storage(path),
+            })
+        })
     }
 
     /// This group's own object-header attribute count — the equivalent of
@@ -1083,17 +1052,12 @@ impl H5Group {
     /// [`attr_names`](Self::attr_names)'s length when the set could not be
     /// read whole.
     pub fn header_attr_count(&self) -> Result<u64> {
-        let inner = borrow_inner(&self.file_inner);
-        match &*inner {
-            H5FileInner::Reader(reader) => Ok(if self.name == "/" {
-                reader.root_header_attr_count()?
-            } else {
-                reader.group_header_attr_count(self.name.trim_start_matches('/'))?
-            }),
-            _ => Err(Hdf5Error::InvalidState(
-                "header_attr_count is only available in read mode".into(),
-            )),
-        }
+        self.read_with(|reader, group| {
+            Ok(match group {
+                None => reader.root_header_attr_count()?,
+                Some(path) => reader.group_header_attr_count(path)?,
+            })
+        })
     }
 
     /// This group's own link creation-order policy — the equivalent of
@@ -1102,17 +1066,12 @@ impl H5Group {
     /// [`attr_creation_order`](Self::attr_creation_order): a group can track
     /// one without the other.
     pub fn link_creation_order(&self) -> Result<CreationOrder> {
-        let inner = borrow_inner(&self.file_inner);
-        match &*inner {
-            H5FileInner::Reader(reader) => Ok(if self.name == "/" {
-                reader.root_link_creation_order()
-            } else {
-                reader.group_link_creation_order(self.name.trim_start_matches('/'))
-            }),
-            _ => Err(Hdf5Error::InvalidState(
-                "link_creation_order is only available in read mode".into(),
-            )),
-        }
+        self.read_with(|reader, group| {
+            Ok(match group {
+                None => reader.root_link_creation_order(),
+                Some(path) => reader.group_link_creation_order(path),
+            })
+        })
     }
 
     /// This group's own link storage kind — the equivalent of libhdf5's
@@ -1122,17 +1081,12 @@ impl H5Group {
     /// header, or `Dense` once the phase change moves the whole set into a
     /// fractal heap plus name index.
     pub fn link_storage(&self) -> Result<LinkStorage> {
-        let inner = borrow_inner(&self.file_inner);
-        match &*inner {
-            H5FileInner::Reader(reader) => Ok(if self.name == "/" {
-                reader.root_link_storage()
-            } else {
-                reader.group_link_storage(self.name.trim_start_matches('/'))
-            }),
-            _ => Err(Hdf5Error::InvalidState(
-                "link_storage is only available in read mode".into(),
-            )),
-        }
+        self.read_with(|reader, group| {
+            Ok(match group {
+                None => reader.root_link_storage(),
+                Some(path) => reader.group_link_storage(path),
+            })
+        })
     }
 
     /// Why this group's attribute `name` cannot be read, or `None` when it
@@ -1141,18 +1095,13 @@ impl H5Group {
     /// an attribute this crate cannot decode stays in
     /// [`attr_names`](Self::attr_names) and answers here.
     pub fn attr_unreadable_reason(&self, name: &str) -> Result<Option<String>> {
-        let inner = borrow_inner(&self.file_inner);
-        match &*inner {
-            H5FileInner::Reader(reader) => Ok(if self.name == "/" {
-                reader.root_attr_unreadable_reason(name)
-            } else {
-                reader.group_attr_unreadable_reason(self.name.trim_start_matches('/'), name)
+        self.read_with(|reader, group| {
+            Ok(match group {
+                None => reader.root_attr_unreadable_reason(name),
+                Some(path) => reader.group_attr_unreadable_reason(path, name),
             }
-            .map(str::to_string)),
-            _ => Err(Hdf5Error::InvalidState(
-                "attr_unreadable_reason is only available in read mode".into(),
-            )),
-        }
+            .map(str::to_string))
+        })
     }
 
     /// Why this group's attribute *set* cannot be listed, or `None` when it
@@ -1165,67 +1114,58 @@ impl H5Group {
     /// [`attr_names`](Self::attr_names) returns it as an error and this
     /// reports it without one.
     pub fn attrs_unreadable_reason(&self) -> Result<Option<String>> {
-        let inner = borrow_inner(&self.file_inner);
-        match &*inner {
-            H5FileInner::Reader(reader) => Ok(if self.name == "/" {
-                reader.root_attrs_unreadable_reason()
-            } else {
-                reader.group_attrs_unreadable_reason(self.name.trim_start_matches('/'))
+        self.read_with(|reader, group| {
+            Ok(match group {
+                None => reader.root_attrs_unreadable_reason(),
+                Some(path) => reader.group_attrs_unreadable_reason(path),
             }
-            .map(str::to_string)),
-            _ => Err(Hdf5Error::InvalidState(
-                "attrs_unreadable_reason is only available in read mode".into(),
-            )),
-        }
+            .map(str::to_string))
+        })
     }
 
-    /// This group's attribute `name` as the reader holds it: the root
-    /// group's from the file-level list, any other group's from its own
-    /// header.
-    fn attr_message(
-        &self,
-        reader: &mut crate::io::reader::Hdf5Reader,
-        name: &str,
-    ) -> Result<AttributeMessage> {
-        Ok(if self.name == "/" {
-            reader.root_attr(name)
-        } else {
-            reader.group_attr(self.name.trim_start_matches('/'), name)
-        }?
-        .clone())
-    }
-
-    /// Open one of this group's attributes by name (read mode), the
-    /// counterpart of [`H5Dataset::attr`](crate::H5Dataset::attr): the
-    /// handle reads a numeric, array or string value through
+    /// Open one of this group's attributes by name, the counterpart of
+    /// [`H5Dataset::attr`](crate::H5Dataset::attr): the handle reads a
+    /// numeric, array or string value through
     /// [`H5Attribute`](crate::attribute::H5Attribute).
     pub fn attr(&self, name: &str) -> Result<crate::attribute::H5Attribute> {
-        let mut inner = borrow_inner_mut(&self.file_inner);
-        match &mut *inner {
-            H5FileInner::Reader(reader) => {
-                let attr = self.attr_message(reader, name)?;
-                Ok(crate::attribute::H5Attribute::new_reader(
-                    clone_inner(&self.file_inner),
-                    attr,
-                ))
-            }
-            _ => Err(Hdf5Error::InvalidState(
-                "attr is only available in read mode".into(),
-            )),
-        }
+        let attr = self.read_with(|reader, group| Ok(group_attr(reader, group, name)?.clone()))?;
+        Ok(crate::attribute::H5Attribute::new_reader(
+            clone_inner(&self.file_inner),
+            attr,
+        ))
     }
 
-    /// Read one of this group's attributes as a string (read mode).
+    /// Read one of this group's attributes as a string.
     pub fn attr_string(&self, name: &str) -> Result<String> {
-        let mut inner = borrow_inner_mut(&self.file_inner);
-        match &mut *inner {
-            H5FileInner::Reader(reader) => {
-                let attr = self.attr_message(reader, name)?;
-                Ok(reader.attr_string_value(&attr)?)
-            }
-            _ => Err(Hdf5Error::InvalidState(
-                "attr_string is only available in read mode".into(),
-            )),
+        self.read_with(|reader, group| {
+            Ok(reader.attr_string_value(group_attr(reader, group, name)?)?)
+        })
+    }
+
+    fn read_with<R>(
+        &self,
+        read: impl FnOnce(&crate::io::reader::Hdf5Reader, Option<&str>) -> Result<R>,
+    ) -> Result<R> {
+        let group = (self.name != "/").then(|| self.name.trim_start_matches('/'));
+        let inner = borrow_inner(&self.file_inner);
+        match &*inner {
+            H5FileInner::Reader(reader) => read(reader, group),
+            H5FileInner::Writer(writer) => writer
+                .read_live_object(crate::io::writer::LiveObject::Group(&self.name), |reader| {
+                    read(reader, group)
+                }),
+            H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".into())),
         }
+    }
+}
+
+fn group_attr<'r>(
+    reader: &'r crate::io::reader::Hdf5Reader,
+    group: Option<&str>,
+    name: &str,
+) -> crate::io::IoResult<&'r AttributeMessage> {
+    match group {
+        None => reader.root_attr(name),
+        Some(path) => reader.group_attr(path, name),
     }
 }

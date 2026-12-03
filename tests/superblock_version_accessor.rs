@@ -142,12 +142,49 @@ fn a_reopened_file_reports_the_superblock_version_it_was_created_with() {
     }
 }
 
+/// An open writer reports the version its close writes: a file naming no
+/// bound starts at 2 and goes to 3 once it holds a v1.10 chunk index, while a
+/// reopened file keeps the version it was found at whatever is added.
 #[test]
-fn superblock_version_errors_in_write_mode() {
+fn a_writer_reports_the_superblock_version_its_close_writes() {
     let path = unique_tmp("write_mode");
     let file = H5File::create(&path).unwrap();
-    assert!(file.superblock_version().is_err());
-    assert!(file.libver_bound().is_err());
+    assert_eq!(file.superblock_version().unwrap(), 2);
+    assert_eq!(file.libver_bound().unwrap(), LibverBound::V18);
+    file.new_dataset::<i32>()
+        .shape([4usize])
+        .max_shape(&[None])
+        .chunk(&[2])
+        .create("grows")
+        .unwrap();
+    assert_eq!(file.superblock_version().unwrap(), 3);
+    assert_eq!(file.libver_bound().unwrap(), LibverBound::V110);
     file.close().unwrap();
+    assert_eq!(
+        H5File::open(&path).unwrap().superblock_version().unwrap(),
+        3
+    );
+    std::fs::remove_file(&path).ok();
+
+    let path = unique_tmp("write_mode_reopen");
+    let file = H5File::options()
+        .libver(LibverBound::Earliest)
+        .create(&path)
+        .unwrap();
+    assert_eq!(file.superblock_version().unwrap(), 0);
+    file.close().unwrap();
+    let file = H5File::open_rw(&path).unwrap();
+    file.new_dataset::<i32>()
+        .shape([4usize])
+        .max_shape(&[None])
+        .chunk(&[2])
+        .create("grows")
+        .unwrap();
+    assert_eq!(file.superblock_version().unwrap(), 0);
+    file.close().unwrap();
+    assert_eq!(
+        H5File::open(&path).unwrap().superblock_version().unwrap(),
+        0
+    );
     std::fs::remove_file(&path).ok();
 }

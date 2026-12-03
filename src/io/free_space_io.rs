@@ -35,7 +35,7 @@ pub(crate) struct ManagerContents {
 /// address space this crate does not model, and is refused rather than read
 /// with its sections silently dropped.
 pub(crate) fn read_managers(
-    handle: &mut FileHandle,
+    handle: &FileHandle,
     ctx: &FormatContext,
     info: &FileSpaceInfoMessage,
 ) -> IoResult<ManagerContents> {
@@ -102,7 +102,7 @@ pub(crate) fn read_managers(
 
 /// Total bytes the managers `info` names record as free — `H5Fget_freespace`.
 pub(crate) fn tracked_free_space(
-    handle: &mut FileHandle,
+    handle: &FileHandle,
     ctx: &FormatContext,
     info: &FileSpaceInfoMessage,
 ) -> IoResult<u64> {

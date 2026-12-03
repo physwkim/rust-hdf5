@@ -53,7 +53,9 @@ pub(crate) fn typed_scalar_attr(
 /// In read mode, use [`read_string`](Self::read_string) to read string attributes.
 pub struct H5Attribute {
     file_inner: SharedInner,
-    ds_index: usize,
+    /// The write session's dataset this handle belongs to; `None` on a handle
+    /// opened from a read-mode file.
+    dataset: Option<usize>,
     name: String,
     /// Dimensions for write-mode array attributes (empty = scalar). Set from
     /// [`AttrBuilder::shape`] and consumed by [`write_array`](Self::write_array).
@@ -68,16 +70,36 @@ impl H5Attribute {
     pub(crate) fn new_reader(file_inner: SharedInner, attr_msg: AttributeMessage) -> Self {
         Self {
             file_inner,
-            ds_index: usize::MAX,
+            dataset: None,
             name: attr_msg.name.clone(),
             write_dims: Vec::new(),
             read_attr: Some(attr_msg),
         }
     }
 
+    pub(crate) fn new_live(
+        file_inner: SharedInner,
+        ds_index: usize,
+        attr_msg: AttributeMessage,
+    ) -> Self {
+        Self {
+            dataset: Some(ds_index),
+            ..Self::new_reader(file_inner, attr_msg)
+        }
+    }
+
     /// Return the attribute name.
     pub fn name(&self) -> &str {
         &self.name
+    }
+
+    fn session_dataset(&self) -> Result<usize> {
+        self.dataset.ok_or_else(|| {
+            Hdf5Error::InvalidState(format!(
+                "attribute '{}' belongs to no dataset of this write session",
+                self.name
+            ))
+        })
     }
 
     /// Write a scalar value to the attribute.
@@ -90,7 +112,7 @@ impl H5Attribute {
         match &*inner {
             H5FileInner::Writer(writer) => {
                 writer.set_vlen_string_attribute(
-                    crate::io::writer::AttrTarget::Dataset(self.ds_index),
+                    crate::io::writer::AttrTarget::Dataset(self.session_dataset()?),
                     &self.name,
                     &value.0,
                 )?;
@@ -133,7 +155,7 @@ impl H5Attribute {
         match &mut *inner {
             H5FileInner::Writer(writer) => {
                 writer.set_vlen_string_array_attribute(
-                    crate::io::writer::AttrTarget::Dataset(self.ds_index),
+                    crate::io::writer::AttrTarget::Dataset(self.session_dataset()?),
                     &self.name,
                     values,
                     &dims_u64,
@@ -181,7 +203,7 @@ impl H5Attribute {
         match &*inner {
             H5FileInner::Writer(writer) => {
                 writer.set_object_reference_attribute(
-                    crate::io::writer::AttrTarget::Dataset(self.ds_index),
+                    crate::io::writer::AttrTarget::Dataset(self.session_dataset()?),
                     &self.name,
                     paths,
                     &dims_u64,
@@ -213,7 +235,7 @@ impl H5Attribute {
         let inner = borrow_inner(&self.file_inner);
         match &*inner {
             H5FileInner::Writer(writer) => {
-                writer.add_dataset_attribute(self.ds_index, attr_msg)?;
+                writer.add_dataset_attribute(self.session_dataset()?, attr_msg)?;
                 Ok(())
             }
             H5FileInner::Reader(_) => Err(Hdf5Error::InvalidState(
@@ -266,7 +288,7 @@ impl H5Attribute {
         let inner = borrow_inner(&self.file_inner);
         match &*inner {
             H5FileInner::Writer(writer) => {
-                writer.add_dataset_attribute(self.ds_index, attr_msg)?;
+                writer.add_dataset_attribute(self.session_dataset()?, attr_msg)?;
                 Ok(())
             }
             H5FileInner::Reader(_) => Err(Hdf5Error::InvalidState(
@@ -355,10 +377,14 @@ impl H5Attribute {
         let attr = self.read_attr.as_ref().ok_or_else(|| {
             Hdf5Error::InvalidState("attribute has no read data (write-mode handle?)".into())
         })?;
-        let mut inner = borrow_inner_mut(&self.file_inner);
-        match &mut *inner {
+        let inner = borrow_inner(&self.file_inner);
+        match &*inner {
             H5FileInner::Reader(reader) => Ok(reader.attr_string_value(attr)?),
-            _ => {
+            H5FileInner::Writer(writer) => writer
+                .read_live_object(crate::io::writer::LiveObject::File, |reader| {
+                    Ok(reader.attr_string_value(attr)?)
+                }),
+            H5FileInner::Closed => {
                 // No reader available, so a variable-length value cannot be
                 // resolved through the heap — but a fixed-length one is right
                 // here, and its padding rule is read the same way it is on the
@@ -416,14 +442,14 @@ impl H5Attribute {
         let attr = self.read_attr.as_ref().ok_or_else(|| {
             Hdf5Error::InvalidState("attribute has no read data (write-mode handle?)".into())
         })?;
-        let mut inner = borrow_inner_mut(&self.file_inner);
-        match &mut *inner {
+        let inner = borrow_inner(&self.file_inner);
+        match &*inner {
             H5FileInner::Reader(reader) => Ok(reader.attr_references(attr)?),
-            // References name file addresses, so resolving them needs the
-            // reader's view of the file.
-            _ => Err(Hdf5Error::InvalidState(
-                "cannot read references from an attribute in write mode".into(),
-            )),
+            H5FileInner::Writer(writer) => writer
+                .read_live_object(crate::io::writer::LiveObject::File, |reader| {
+                    Ok(reader.attr_references(attr)?)
+                }),
+            H5FileInner::Closed => Err(Hdf5Error::InvalidState("file is closed".into())),
         }
     }
 
@@ -483,16 +509,16 @@ impl AttrShape for Vec<usize> {
 /// Obtained from [`H5Dataset::new_attr::<T>()`](crate::dataset::H5Dataset::new_attr).
 pub struct AttrBuilder<'a, T> {
     file_inner: &'a SharedInner,
-    ds_index: usize,
+    dataset: Option<usize>,
     dims: Vec<usize>,
     _marker: PhantomData<T>,
 }
 
 impl<'a, T> AttrBuilder<'a, T> {
-    pub(crate) fn new(file_inner: &'a SharedInner, ds_index: usize) -> Self {
+    pub(crate) fn new(file_inner: &'a SharedInner, dataset: Option<usize>) -> Self {
         Self {
             file_inner,
-            ds_index,
+            dataset,
             dims: Vec::new(),
             _marker: PhantomData,
         }
@@ -519,10 +545,34 @@ impl<'a, T> AttrBuilder<'a, T> {
     pub fn create(self, name: &str) -> Result<H5Attribute> {
         Ok(H5Attribute {
             file_inner: clone_inner(self.file_inner),
-            ds_index: self.ds_index,
+            dataset: self.dataset,
             name: name.to_string(),
             write_dims: self.dims,
             read_attr: None,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_handle_on_no_session_dataset_refuses_instead_of_indexing() {
+        let path = std::env::temp_dir().join(format!(
+            "rust_hdf5_attr_no_dataset_{}.h5",
+            std::process::id()
+        ));
+        let file = crate::H5File::create(&path).unwrap();
+        let msg = AttributeMessage::scalar_numeric("a", DatatypeMessage::i32_type(), vec![0; 4]);
+        let attr = H5Attribute::new_reader(clone_inner(&file.inner), msg);
+        assert!(attr.write_numeric(&1i32).is_err());
+        assert!(attr.write_array(&[1i32]).is_err());
+        assert!(attr.write_string("x").is_err());
+        assert!(attr.write_string_array(&["x"]).is_err());
+        assert!(attr.write_object_references(&["/"]).is_err());
+        drop(attr);
+        file.close().unwrap();
+        std::fs::remove_file(&path).ok();
     }
 }

@@ -921,6 +921,36 @@ fn a_second_write_open_may_not_disagree_about_the_efile_prefix() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// The join check is not about where the raw data lives: `H5D__open_name`
+/// compares the expanded prefixes of every dataset it joins
+/// (H5Dint.c:1533-1545). Measured under libhdf5 1.14.6 and 2.0.0 on a
+/// dataset stored in the file, with a handle on it open: an open naming a
+/// directory is refused, one naming none joins, and with every handle
+/// closed the first is taken.
+#[test]
+fn a_second_write_open_of_an_internal_dataset_may_not_disagree_about_the_efile_prefix() {
+    let _env = env_lock();
+    let root = root("efile_write_join_internal");
+    let file = H5File::create(root.join("home").join("plain.h5")).unwrap();
+    let far = || DatasetAccess::new().efile_prefix(dir_str(&root, "far"));
+    let held = file
+        .new_dataset::<i32>()
+        .shape([4usize])
+        .create("d")
+        .unwrap();
+
+    assert!(
+        file.dataset_writer_with("d", far()).is_err(),
+        "a second write open naming a directory is refused"
+    );
+    file.dataset_writer("d")
+        .expect("a second write open naming none joins the create");
+    drop(held);
+    file.dataset_writer_with("d", far())
+        .expect("with every handle dropped the next open settles its own prefix");
+    std::fs::remove_dir_all(&root).ok();
+}
+
 /// A dataset reopened from an existing file has no prefix until an open
 /// gives it one — `H5Fopen` opens no dataset, so the first `H5Dopen2` is what
 /// runs `H5D__build_file_prefix` (H5Dint.c:1537) and the `H5Dwrite` after it

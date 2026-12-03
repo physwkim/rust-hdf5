@@ -22,6 +22,8 @@
 //! prints the file name and `UNKNOWN`, because the name is used verbatim
 //! against the working directory.
 
+mod common;
+
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -61,9 +63,8 @@ fn write_path(label: &str) -> PathBuf {
 }
 
 /// Interpreters tried in order when `RUST_HDF5_TEST_PYTHON` is unset, matching
-/// `h5py_cross_validation`. Only the directory matters here: `h5dump` is taken
-/// from beside the interpreter, so it is the tool of the libhdf5 the rest of
-/// the suite is judged against.
+/// `h5py_cross_validation`. Only the interpreter's install matters here, for
+/// its `h5dump` (`common::h5_tool`).
 const TEST_PYTHONS: [&str; 2] = [
     "/Users/stevek/mamba/envs/bs2026.1/bin/python",
     "/home/stevek/micromamba/envs/tomo/bin/python",
@@ -74,10 +75,7 @@ fn h5dump() -> Option<PathBuf> {
         Ok(p) => vec![p],
         Err(_) => TEST_PYTHONS.iter().map(|p| p.to_string()).collect(),
     };
-    let found = candidates
-        .iter()
-        .map(|c| PathBuf::from(c).parent().unwrap().join("h5dump"))
-        .find(|t| t.exists());
+    let found = candidates.iter().find_map(|c| common::h5_tool(c, "h5dump"));
     if found.is_none() {
         eprintln!("skipping the h5dump cross-check: none of {candidates:?} ships one");
     }
