@@ -113,7 +113,7 @@ impl H5Group {
     ///
     /// No data is copied — the link and its target share one object, just
     /// as `h5py` / libhdf5 hard links do. `target_path` must name an existing
-    /// dataset or group; as in `H5Lcreate_hard`, it starts at this group
+    /// dataset, group or committed datatype; as in `H5Lcreate_hard`, it starts at this group
     /// unless it begins with `/`, and so does `link_name`.
     /// This is the NeXus-style way to expose a dataset at a second
     /// canonical location (e.g. `/entry/data/data`) without duplicating it.

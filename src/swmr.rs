@@ -462,7 +462,8 @@ impl SwmrFileWriter {
     ///   link (`"/"` for the root group).
     /// * `link_name` — the new link's name, walked from that group as any
     ///   path is.
-    /// * `target_path` — full path of an existing dataset or group.
+    /// * `target_path` — full path of an existing dataset, group or committed
+    ///   datatype.
     ///
     /// # Visibility relative to SWMR mode
     ///

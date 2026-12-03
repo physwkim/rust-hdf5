@@ -11276,8 +11276,8 @@ impl Hdf5Writer {
     ///   link (`"/"` for the root group).
     /// * `link_name` — the new link's name, walked from that group as any
     ///   path is.
-    /// * `target_path` — full path of an existing dataset or group, with or
-    ///   without a leading `/`.
+    /// * `target_path` — full path of an existing dataset, group or committed
+    ///   datatype, with or without a leading `/`.
     pub fn create_hard_link(
         &self,
         parent_group_path: &str,
@@ -11294,31 +11294,50 @@ impl Hdf5Writer {
         // a group this writer does not own.
         let (parent, link_name) = self.new_link_slot(parent_group_path, link_name)?;
 
-        // A trailing '/' on the target is tolerated.
+        // A trailing '/' on the target is tolerated. A committed datatype is
+        // a target like any object (`H5G_loc_find`, H5Lint.c:819 at
+        // eeba6ab8), and its names are its own `links`.
         let target_rel = self.resolve_path(target_path.trim_end_matches('/'))?;
-        let target = self.resolve_object(&target_rel).ok_or_else(|| {
-            self.absent(&target_rel, || {
-                format!("hard link target '{target_path}' not found")
-            })
-        })?;
+        enum Target {
+            Object(HardLinkTarget),
+            Type(usize),
+        }
+        let target = match self.live_datatype_named(&target_rel) {
+            Some(t) => Target::Type(t),
+            None => Target::Object(self.resolve_object(&target_rel).ok_or_else(|| {
+                self.absent(&target_rel, || {
+                    format!("hard link target '{target_path}' not found")
+                })
+            })?),
+        };
 
         // Reject a name already taken in the parent group.
-        self.ensure_name_free(&self.link_full_path(parent, &link_name))?;
+        let full = self.link_full_path(parent, &link_name);
+        self.ensure_name_free(&full)?;
 
         let seq = self.take_creation_seq();
-        let slot = self.hard_links.lock().push(HardLink {
-            parent,
-            name: link_name.to_string(),
-            target,
-            creation_seq: seq,
-        });
-        self.register_name(
-            parent,
-            &self.link_full_path(parent, &link_name),
-            NameHit::HardLink(slot),
-            seq,
-        );
-        self.dirty_header(self.object_header_addr(target));
+        let (hit, addr) = match target {
+            Target::Object(target) => {
+                let slot = self.hard_links.lock().push(HardLink {
+                    parent,
+                    name: link_name.to_string(),
+                    target,
+                    creation_seq: seq,
+                });
+                (NameHit::HardLink(slot), self.object_header_addr(target))
+            }
+            Target::Type(t) => {
+                let mut types = self.committed_datatypes.lock();
+                types[t].links.push(DatatypeLink {
+                    name: link_name.to_string(),
+                    parent,
+                    creation_seq: seq,
+                });
+                (NameHit::Datatype(t), types[t].addr())
+            }
+        };
+        self.register_name(parent, &full, hit, seq);
+        self.dirty_header(addr);
         Ok(())
     }
 
