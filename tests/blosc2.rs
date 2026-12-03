@@ -164,6 +164,31 @@ with h5py.File(sys.argv[1], "r") as f:
         all
     }
 
+    /// [`CHECK`]'s lines for `names` in `path`, under each Python present.
+    fn plugin_check(path: &std::path::Path, names: &[String]) -> Vec<(&'static str, Vec<String>)> {
+        let mut all = Vec::new();
+        for py in PYTHONS {
+            if !std::path::Path::new(py).exists() {
+                eprintln!("skipping {py}: not present");
+                continue;
+            }
+            let out = std::process::Command::new(py)
+                .args(["-I", "-c", CHECK, path.to_str().unwrap()])
+                .args(names)
+                .env("HDF5PLUGIN_PLUGINS", PLUGINS)
+                .output()
+                .expect("failed to spawn python");
+            assert!(
+                out.status.success(),
+                "{py}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let out = String::from_utf8(out.stdout).unwrap();
+            all.push((py, out.lines().map(String::from).collect()));
+        }
+        all
+    }
+
     #[test]
     fn blosc2_writes_what_hdf5plugin_reads() {
         assert_eq!(
@@ -282,29 +307,81 @@ with h5py.File(sys.argv[1], "r") as f:
         }
         drop(ours_file);
 
-        for py in PYTHONS {
-            if !std::path::Path::new(py).exists() {
-                eprintln!("skipping {py}: not present");
-                continue;
-            }
-            let out = std::process::Command::new(py)
-                .args(["-I", "-c", CHECK, ours.0.to_str().unwrap()])
-                .args(&names)
-                .env("HDF5PLUGIN_PLUGINS", PLUGINS)
-                .output()
-                .expect("failed to spawn python");
-            assert!(
-                out.status.success(),
-                "{py}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let out = String::from_utf8(out.stdout).unwrap();
-            let lines: Vec<&str> = out.lines().collect();
+        for (py, lines) in plugin_check(&ours.0, &names) {
             assert_eq!(lines.len(), names.len(), "{py}");
             for (line, name) in lines.iter().zip(&names) {
                 let mask = if name == "d1_f4_trunc" { 1 } else { 0 };
                 assert_eq!(*line, format!("{name} True [{mask}]"), "{py}");
             }
+        }
+    }
+
+    /// hdf5plugin writes an N-D chunk of items past 255 bytes as one that it
+    /// cannot read back (c-blosc2 records the items as 1 byte); the crate
+    /// leaves that chunk unfiltered. A 255-byte N-D chunk and a 256-byte 1-D
+    /// chunk are still compressed.
+    #[test]
+    fn blosc2_leaves_nd_chunks_of_wide_items_unfiltered() {
+        let ours = Scratch(
+            std::env::temp_dir().join(format!("rust_hdf5_blosc2_wide_{}.h5", std::process::id())),
+        );
+        let items = |size: usize| -> Vec<u8> {
+            (0..24)
+                .flat_map(|i| {
+                    let mut s = format!("item {i} ").repeat(size / 8).into_bytes();
+                    s.resize(size, 0);
+                    s
+                })
+                .collect()
+        };
+        // Name, item size, shape, chunk, the mask every chunk is stored with.
+        type Case = (&'static str, usize, &'static [u64], &'static [u64], u32);
+        let cases: [Case; 3] = [
+            ("d2_s255", 255, &[6, 4], &[3, 2], 0),
+            ("d2_s256", 256, &[6, 4], &[3, 2], 1),
+            ("d1_s256", 256, &[24], &[6], 0),
+        ];
+        let file = H5File::options()
+            .libver(LibverBound::V114)
+            .create(&ours.0)
+            .unwrap();
+        file.create_group("ref").unwrap();
+        for (name, size, shape, chunk, _) in cases {
+            let p = FilterPipeline::blosc2(Blosc2Compressor::Zstd, 5, Blosc2Filter::Shuffle);
+            for (path, p) in [(name.to_string(), p), (format!("ref/{name}"), None)] {
+                let b = file
+                    .new_dataset::<u8>()
+                    .datatype(DatatypeMessage::fixed_string(size as u32))
+                    .shape(shape);
+                let b = match p {
+                    Some(p) => b.chunk(chunk).filter_pipeline(p),
+                    None => b,
+                };
+                b.create(&path)
+                    .unwrap()
+                    .write_raw_bytes(&items(size))
+                    .unwrap_or_else(|e| panic!("{path}: {e}"));
+            }
+        }
+        file.close().unwrap();
+
+        let f = H5File::open(&ours.0).unwrap();
+        for (name, size, shape, chunk, mask) in cases {
+            let d = f.dataset(name).unwrap();
+            assert!(d.read_raw_bytes().unwrap() == items(size), "{name}");
+            for at in chunk_coords(shape, chunk) {
+                assert_eq!(d.read_chunk_raw_at(&at).unwrap().1, mask, "{name} {at:?}");
+            }
+        }
+        drop(f);
+
+        let names = cases.map(|c| c.0.to_string());
+        for (py, lines) in plugin_check(&ours.0, &names) {
+            let expected: Vec<String> = cases
+                .iter()
+                .map(|(name, .., mask)| format!("{name} True [{mask}]"))
+                .collect();
+            assert_eq!(lines, expected, "{py}");
         }
     }
 }

@@ -1658,6 +1658,13 @@ fn compress_b2nd(
     outbuf_size: usize,
 ) -> FormatResult<Vec<u8>> {
     let ts = cp.typesize;
+    // c-blosc2 records such items as 1 byte, against the |V<ts> of the B2ND
+    // meta, and no reader gets the chunk back; failing leaves it unfiltered.
+    if ts > MAX_SPLIT_TYPESIZE {
+        return Err(unsupported(format!(
+            "B2ND chunk of {ts}-byte items, which c-blosc2 cannot read back"
+        )));
+    }
     let mut blocksize = cp.blocksize;
     if blocksize == 0 {
         blocksize = suggested_blocksize(cp, outbuf_size as u32 as i32)?;
