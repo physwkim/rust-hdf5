@@ -24,7 +24,7 @@ use crate::format::messages::dataspace::DataspaceMessage;
 use crate::format::messages::datatype::{DatatypeMessage, OldReferenceKind, ReferenceEncoding};
 use crate::format::messages::external_file_list::ExternalFileListMessage;
 use crate::format::messages::fill_value::{
-    try_tiled_fill, DecodedFill, FillState, FILL_TIME_NEVER,
+    try_tiled_fill, DecodedFill, FillState, FILL_TIME_IFSET, FILL_TIME_NEVER,
 };
 use crate::format::messages::filter::{self, FilterPipeline};
 use crate::format::messages::link::LinkTarget;
@@ -119,6 +119,9 @@ struct ChunkReadRequest<'a> {
     pipeline: Option<&'a FilterPipeline>,
     target: ChunkTarget<'a>,
     fill: &'a FillState,
+    /// When the fill value is written (`H5D_FILL_TIME_*`), which decides
+    /// what a chunk not in the index reads as ([`Unwritten::missing_chunk`]).
+    fill_time: u8,
     /// The caller's destination fact ([`ReadDst`]) for the output buffer,
     /// which prices the per-run direct reads that land straight in it.
     /// Whole-chunk reads into a fresh image are unaffected.
@@ -3165,12 +3168,58 @@ where
     Ok(out)
 }
 
+/// What a read leaves where no storage was written: the fill value, or, when
+/// libhdf5 writes none there, the bytes the destination holds.
+#[derive(Clone, Copy)]
+enum Unwritten<'a> {
+    /// The fill value; `None` is zeros.
+    Fill(Option<&'a [u8]>),
+    /// No fill: a buffer the caller gave keeps its bytes, and one allocated
+    /// for the read is zeros, as a zeroed buffer reads from libhdf5.
+    Kept,
+}
+
+impl<'a> Unwritten<'a> {
+    /// A chunk not in the index, which `H5D__chunk_read` skips when the fill
+    /// time is never, or if-set with no fill value defined, once it has
+    /// refused a fill value of no valid state (H5Dchunk.c:2921-2930 at
+    /// eeba6ab8).
+    fn missing_chunk(fill: &'a FillState, fill_time: u8) -> IoResult<Self> {
+        let value = fill.element()?;
+        let undefined = *fill == FillState::Undefined;
+        if fill_time == FILL_TIME_NEVER || (fill_time == FILL_TIME_IFSET && undefined) {
+            return Ok(Self::Kept);
+        }
+        Ok(Self::Fill(value))
+    }
+
+    /// A dataset with no storage allocated, which `H5D__read` fills unless
+    /// the fill time is never, once it has refused a fill value of no valid
+    /// state (H5Dio.c:253-254, 263-268 at eeba6ab8).
+    fn unallocated(info: &'a DatasetReadInfo) -> IoResult<Self> {
+        let value = info.fill.element()?;
+        if info.fill_write_time == FILL_TIME_NEVER {
+            return Ok(Self::Kept);
+        }
+        Ok(Self::Fill(value))
+    }
+
+    /// Lay it over `out`, a destination of kind `dst`.
+    fn lay(self, out: &mut [u8], dst: ReadDst) {
+        match self {
+            Self::Fill(fill) => fill_tiled_into(out, fill),
+            Self::Kept if dst == ReadDst::Fresh => out.fill(0),
+            Self::Kept => {}
+        }
+    }
+}
+
 /// `H5D__read`'s early exit for a dataset with no storage allocated (no
-/// contiguous block, chunk index or external file list): `out` reads as the
-/// fill value, and `true` says nothing is left to read. A dataset with no
-/// fill value defined and a fill time other than never has no data at all,
-/// and libhdf5 refuses the read.
-fn read_unallocated(info: &DatasetReadInfo, out: &mut [u8]) -> IoResult<bool> {
+/// contiguous block, chunk index or external file list): `out` reads as
+/// [`Unwritten::unallocated`], and `true` says nothing is left to read. A
+/// dataset with no fill value defined and a fill time other than never has
+/// no data at all, and libhdf5 refuses the read.
+fn read_unallocated(info: &DatasetReadInfo, out: &mut [u8], dst: ReadDst) -> IoResult<bool> {
     let allocated = match &info.layout {
         _ if !info.external_files.is_empty() => true,
         DataLayoutMessage::Contiguous { address, .. } => *address != UNDEF_ADDR,
@@ -3191,7 +3240,7 @@ fn read_unallocated(info: &DatasetReadInfo, out: &mut [u8]) -> IoResult<bool> {
             info.name
         )));
     }
-    fill_tiled_into(out, info.fill.element()?);
+    Unwritten::unallocated(info)?.lay(out, dst);
     Ok(true)
 }
 
@@ -4245,11 +4294,12 @@ fn read_chunk_runs_into(
 /// rank-many values from `i * rank`.
 ///
 /// It is also the single owner of the fill: every byte of `output` this
-/// returns `Ok` on is either a byte some chunk placed or a byte filled with
-/// the tiled fill value, so callers hand it an arbitrary (even uninitialized)
-/// buffer and a chunked read that reaches no chunk at all still routes through
-/// here with an empty job list. The fill is derived from the plan rather than
-/// laid down blanket-first: when [`planned_coverage`] proves the plan covers
+/// returns `Ok` on is a byte some chunk placed, or what a chunk not in the
+/// index reads as ([`Unwritten::missing_chunk`]), so callers hand it an
+/// uninitialized buffer as [`ReadDst::Fresh`], and a chunked read that
+/// reaches no chunk at all still routes through here with an empty job
+/// list. The fill is derived from the plan rather than laid down
+/// blanket-first: when [`planned_coverage`] proves the plan covers
 /// the whole output, a 128 MiB read never pays a 128 MiB memset it is about to
 /// overwrite, and only the runs a short chunk image left unwritten are filled
 /// afterwards.
@@ -4273,6 +4323,7 @@ fn place_chunk_jobs(
         pipeline,
         target,
         fill,
+        fill_time,
         dst,
     } = req;
     let rank = geo.dims.len();
@@ -4284,7 +4335,7 @@ fn place_chunk_jobs(
     // only the runs placement could not honour need filling afterwards.
     let prefilled = planned_coverage(&place, &jobs, coords) != output.len() as u64;
     if prefilled {
-        fill_tiled_into(output, fill.element()?);
+        Unwritten::missing_chunk(fill, fill_time)?.lay(output, dst);
     }
     let mut skipped: Vec<(usize, usize)> = Vec::new();
 
@@ -4375,10 +4426,10 @@ fn place_chunk_jobs(
             }
         }
     }
-    if !prefilled {
-        for (dst, len) in skipped {
-            fill_tiled_into(&mut output[dst..dst + len], fill.element()?);
-        }
+    // A run a short image could not place reverts to the fill value, which
+    // a prefill without one has not laid down.
+    for (dst, len) in skipped {
+        fill_tiled_into(&mut output[dst..dst + len], fill.element()?);
     }
     Ok(())
 }
@@ -7547,9 +7598,10 @@ impl Hdf5Reader {
 
     /// Fill `out` with the full raw dataset image, before the post-filter
     /// datatype conversion. The single owner of read-destination semantics for
-    /// full reads: it fully defines every byte of `out` (reading allocated data
-    /// straight in, pre-filling chunked or never-written regions with the tiled
-    /// fill value), so callers supply only a correctly-sized buffer. Both the
+    /// full reads: it defines every byte of `out` (reading allocated data
+    /// straight in, and laying what unwritten storage reads as,
+    /// [`Unwritten`], over the rest), so callers supply only a correctly-sized
+    /// buffer, an uninitialized one as [`ReadDst::Fresh`]. Both the
     /// allocating `read_dataset_raw` and the zero-copy `read_dataset_raw_into`
     /// wrap it and apply the conversion exactly once.
     ///
@@ -7566,7 +7618,7 @@ impl Hdf5Reader {
         dst: ReadDst,
     ) -> IoResult<()> {
         let info = &self.datasets[pos];
-        if read_unallocated(info, out)? {
+        if read_unallocated(info, out, dst)? {
             return Ok(());
         }
 
@@ -7598,14 +7650,15 @@ impl Hdf5Reader {
                 }
             }
             DataLayoutMessage::ChunkedV3 { .. } | DataLayoutMessage::ChunkedV4 { .. } => {
-                // The chunk read defines every byte of `out`, filling whatever
-                // no chunk covers.
+                // The chunk read defines every byte of `out` it is to write,
+                // filling whatever no chunk covers when a fill is written.
                 self.read_chunked(
                     pos,
                     ChunkReadRequest {
                         pipeline: pipeline.as_ref(),
                         target: ChunkTarget::Full,
                         fill,
+                        fill_time: info.fill_write_time,
                         dst,
                     },
                     out,
@@ -8506,8 +8559,8 @@ impl Hdf5Reader {
     /// growing dataset decodes the index blocks on the way to that frame's
     /// chunks and nothing else. Scatters only; `output` must already be sized
     /// to the target extent. Every byte of it is defined before this returns
-    /// `Ok`: what no chunk covers is filled with the tiled fill value by
-    /// [`place_chunk_jobs`].
+    /// `Ok`: what no chunk covers is what a chunk not in the index reads as,
+    /// laid by [`place_chunk_jobs`].
     fn read_chunked(&self, pos: usize, req: ChunkReadRequest, output: &mut [u8]) -> IoResult<()> {
         let view = self.chunk_index_view(pos)?.ok_or_else(|| {
             let name = &self.datasets[pos].name;
@@ -8864,7 +8917,7 @@ impl Hdf5Reader {
         let external_files = &info.external_files;
 
         check_box(dims, starts, counts)?;
-        if read_unallocated(info, out)? {
+        if read_unallocated(info, out, dst)? {
             return Ok(());
         }
 
@@ -8935,7 +8988,8 @@ impl Hdf5Reader {
             DataLayoutMessage::ChunkedV3 { .. } | DataLayoutMessage::ChunkedV4 { .. } => {
                 // Only the chunks overlapping the selection are looked up and
                 // read, and only their intersection with it is scattered into
-                // the slice buffer; whatever no chunk covers is filled there.
+                // the slice buffer; whatever no chunk covers reads as a chunk
+                // not in the index does.
                 // The unconverted read keeps the post-filter conversion to
                 // exactly once, in the wrappers.
                 self.read_chunked(
@@ -8944,6 +8998,7 @@ impl Hdf5Reader {
                         pipeline: info.filter_pipeline.as_ref(),
                         target: ChunkTarget::Slice { starts, counts },
                         fill,
+                        fill_time: info.fill_write_time,
                         dst,
                     },
                     out,
@@ -10317,6 +10372,7 @@ mod tests {
                     pipeline: None,
                     target: ChunkTarget::Full,
                     fill: &FillState::User(FILL.to_vec()),
+                    fill_time: FILL_TIME_IFSET,
                     dst: ReadDst::Fresh,
                 },
                 &geo,
@@ -10410,6 +10466,7 @@ mod tests {
                         pipeline: None,
                         target: ChunkTarget::Full,
                         fill: &FillState::User(FILL.to_vec()),
+                        fill_time: FILL_TIME_IFSET,
                         dst: ReadDst::Fresh,
                     },
                     &geo,
