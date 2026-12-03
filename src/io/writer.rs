@@ -3212,8 +3212,11 @@ pub enum HardLinkTarget {
 }
 
 /// What a path names: an object a [`HardLink`] records, or a committed
-/// datatype, whose names are its own `links`.
-#[derive(Clone, Copy)]
+/// datatype, whose names are its own `links`. A reference holds one from
+/// the call that writes it, as `H5Rcreate_object` holds the token its name
+/// led to (H5R.c:132-147 at eeba6ab8): a later rename, relink or delete
+/// does not move it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) enum NamedObject {
     Object(HardLinkTarget),
     /// Index into the writer's `committed_datatypes`.
@@ -6605,16 +6608,16 @@ impl SharedMessageConfig {
 /// One object-reference element written before its value could be known.
 ///
 /// An `H5R_OBJECT1` element is the target's object header address, and
-/// addresses are assigned during finalize, so a write records the target by
-/// path here and [`Hdf5Writer::write_object_reference_values`] puts the address
+/// addresses are assigned during finalize, so a write records the target
+/// here and [`Hdf5Writer::write_object_reference_values`] puts the address
 /// down once every header has one.
 pub(crate) struct PendingObjectReference {
     /// Dataset holding the element.
     dataset: usize,
     /// Element index within that dataset.
     element: u64,
-    /// Path of the object the element names; `/` is the root group.
-    target: String,
+    /// The object the element names.
+    target: NamedObject,
 }
 
 /// One heap-backed reference object written before its target's address could
@@ -6634,20 +6637,8 @@ pub(crate) struct PendingHeapReference {
     /// form leads with it (`H5R__encode_token_region_compat`); every 1.12 form
     /// puts the token's length byte first (`H5R__encode_obj_token`).
     token_offset: usize,
-    /// What the reference names, and how strictly its path must resolve.
-    target: PendingHeapTarget,
-}
-
-/// What the path of a heap-backed reference must resolve to.
-///
-/// The two rules `H5R` applies: a region reference names a *dataset*, since
-/// `H5Rcreate_region` takes one dataset's dataspace and every reader
-/// dereferences it as one, while an attribute reference names the attribute's
-/// owner, which `H5Rcreate_attr` lets be any object.
-#[derive(Debug, Clone)]
-pub(crate) enum PendingHeapTarget {
-    Dataset(String),
-    Object(String),
+    /// The object the reference names.
+    target: NamedObject,
 }
 
 /// The value of an attribute whose elements are object references, kept as
@@ -6655,7 +6646,7 @@ pub(crate) enum PendingHeapTarget {
 ///
 /// An attribute's value is part of its object header message, so it cannot be
 /// stamped after the fact the way a dataset element can — the header is one
-/// block, written once. What is stored instead is the paths, and
+/// block, written once. What is stored instead is the objects, and
 /// [`Hdf5Writer::object_attributes`] turns them into addresses every time the
 /// attribute set is built: the measuring pass reads the zeros of objects that
 /// have no address yet, the content pass reads the addresses the file will
@@ -6673,9 +6664,8 @@ pub(crate) struct AttributeReferenceValue {
     scope: AttrScope,
     /// The attribute's name within that object.
     name: String,
-    /// Paths of the objects the elements name, in element order; `/` is the
-    /// root group.
-    targets: Vec<String>,
+    /// The objects the elements name, in element order.
+    targets: Vec<NamedObject>,
     /// Bytes from one element's address to the next: the element size.
     stride: usize,
 }
@@ -10867,10 +10857,11 @@ impl Hdf5Writer {
     /// reaches zero: its attributes, through
     /// [`release_attributes`](Self::release_attributes), and its header.
     /// Before any count is checked or written, as each free lowers the count
-    /// of every type its attributes share.
-    fn free_unreached_types(&mut self) -> IoResult<()> {
+    /// of every type its attributes share. Returns the types it freed.
+    fn free_unreached_types(&mut self) -> IoResult<Vec<usize>> {
         let counts = self.committed_datatype_counts_without(&Release::default());
-        for (i, _) in counts.iter().enumerate().filter(|&(_, &rc)| rc == 0) {
+        let freed: Vec<usize> = (0..counts.len()).filter(|&t| counts[t] == 0).collect();
+        for &i in &freed {
             let (attrs, addr) = {
                 let mut reg = self.committed_datatypes.lock();
                 (std::mem::take(&mut reg[i].attributes), reg[i].addr())
@@ -10883,7 +10874,7 @@ impl Hdf5Writer {
                 }
             }
         }
-        Ok(())
+        Ok(freed)
     }
 
     /// Take the dense attribute storage `scope`'s header names out of
@@ -12120,8 +12111,9 @@ impl Hdf5Writer {
     /// `index` starting at `start`.
     ///
     /// The value of an `H5R_OBJECT1` element is its target's object header
-    /// address, which finalize assigns, so what lands here is the target path;
-    /// [`Self::write_object_reference_values`] writes the addresses. Elements
+    /// address, which finalize assigns, so what lands here is the object each
+    /// path names now; [`Self::write_object_reference_values`] writes the
+    /// addresses. Elements
     /// never written keep the zero image libhdf5 reads back as a null
     /// reference.
     pub fn write_object_references(
@@ -12162,26 +12154,18 @@ impl Hdf5Writer {
         // Refused here as well as at fixup time, so a dataset whose storage
         // cannot hold stamped elements is reported at the call that chose it.
         self.local_element_block(index, "object references")?;
-        // Resolve now as well as at fixup time, so a path that names nothing
-        // is reported at the call that got it wrong.
-        for path in paths {
-            self.object_reference_target(path)?;
-        }
-        self.queue_object_references(
-            index,
-            paths
-                .iter()
-                .enumerate()
-                .map(|(i, path)| (start + i as u64, (*path).to_string()))
-                .collect(),
-        );
+        let targets = paths
+            .iter()
+            .map(|path| self.object_reference_target(path))
+            .collect::<IoResult<Vec<_>>>()?;
+        self.queue_object_references(index, (start..).zip(targets).collect());
         Ok(())
     }
 
     /// Queue object references for finalize to stamp into dataset `index`
     /// once their targets have header addresses. They are the dataset's
     /// elements from here on, as a write's are.
-    fn queue_object_references(&self, index: usize, refs: Vec<(u64, String)>) {
+    fn queue_object_references(&self, index: usize, refs: Vec<(u64, NamedObject)>) {
         if refs.is_empty() {
             return;
         }
@@ -12411,8 +12395,9 @@ impl Hdf5Writer {
             .ok_or_else(|| self.absent(&rel, || format!("reference target '{path}'")))
     }
 
-    /// The object header address an object reference's `path` names, or zero
-    /// when that object has not been given one yet.
+    /// The object header address a reference to `target` holds, or zero when
+    /// that object has not been given one yet. A deleted object keeps the
+    /// one it had, so the reference dangles as libhdf5 leaves it.
     ///
     /// Zero is where the superblock sits, so it is never an object header's
     /// address. It is what every object reads as before
@@ -12420,33 +12405,132 @@ impl Hdf5Writer {
     /// is what lets the pass that measures a header stand in for the pass that
     /// writes it: an address is a fixed-width field, so the placeholder is the
     /// same size as the answer.
-    fn object_reference_address(&self, path: &str) -> IoResult<u64> {
-        Ok(match self.object_reference_target(path)? {
+    fn reference_address(&self, target: NamedObject) -> u64 {
+        match target {
             NamedObject::Object(HardLinkTarget::Dataset(i)) => self.ds(i).lock().obj_header_addr,
             NamedObject::Object(HardLinkTarget::Group(i)) => self.grp(i).lock().obj_header_addr,
             NamedObject::Object(HardLinkTarget::Root) => self.root_group_addr.unwrap_or(0),
             NamedObject::Datatype(t) => self.committed_datatypes.lock()[t].addr(),
-        })
+        }
     }
 
-    /// `None` for an object created this session: its header is written at
-    /// close.
-    fn written_header_address(&self, path: &str) -> IoResult<Option<u64>> {
-        Ok(match self.object_reference_target(path)? {
+    /// The address close will give a reference to `target`, when it is known
+    /// now: `None` for a live object created this session, whose header is
+    /// written at close.
+    fn written_reference_address(&self, target: NamedObject) -> Option<u64> {
+        let (freed, addr) = match target {
             NamedObject::Object(HardLinkTarget::Dataset(i)) => {
-                self.header_on_disk(self.ds(i).lock().obj_header_addr)
+                let ds = self.ds(i);
+                let m = ds.lock();
+                (m.life.freed(), m.obj_header_addr)
             }
             NamedObject::Object(HardLinkTarget::Group(i)) => {
-                self.header_on_disk(self.scope_header_addr(LinkScope::Group(i)))
+                let grp = self.grp(i);
+                let g = grp.lock();
+                (g.life.freed(), g.obj_header_addr)
             }
             NamedObject::Object(HardLinkTarget::Root) => {
-                self.header_on_disk(self.scope_header_addr(LinkScope::Root))
+                (false, self.scope_header_addr(LinkScope::Root))
             }
-            NamedObject::Datatype(t) => {
-                let addr = self.committed_datatypes.lock()[t].addr();
-                self.header_on_disk(addr)
+            NamedObject::Datatype(t) => (false, self.committed_datatypes.lock()[t].addr()),
+        };
+        if freed {
+            // Zero until close gives it a block of its own; see
+            // `place_dangling_targets`.
+            (addr != 0).then_some(addr)
+        } else {
+            self.header_on_disk(addr)
+        }
+    }
+
+    /// Give every deleted object a reference still names, and that never had
+    /// an object header, a zeroed block for the reference to hold.
+    ///
+    /// libhdf5 allocates a header when it creates an object and frees it
+    /// with the last link (`H5O_delete`, H5Oint.c:1505 at eeba6ab8), so a
+    /// reference made before then holds an address where no header is: one
+    /// that reads as a reference, not a null one, and fails to dereference
+    /// ("bad object header version number"). This writer places headers only
+    /// at close, so the object has no address of its own; zero would read
+    /// as a null reference. Runs once the deleted committed datatypes,
+    /// `freed_types`, are known and before any header is placed.
+    fn place_dangling_targets(&mut self, freed_types: &[usize]) -> IoResult<()> {
+        let mut headerless: HashSet<NamedObject> = HashSet::new();
+        for (i, ds) in self.dataset_refs().iter().enumerate() {
+            let m = ds.lock();
+            if m.life.freed() && m.obj_header_addr == 0 {
+                headerless.insert(NamedObject::Object(HardLinkTarget::Dataset(i)));
             }
-        })
+        }
+        for (i, grp) in self.group_refs().iter().enumerate() {
+            let g = grp.lock();
+            if g.life.freed() && g.obj_header_addr == 0 {
+                headerless.insert(NamedObject::Object(HardLinkTarget::Group(i)));
+            }
+        }
+        {
+            let reg = self.committed_datatypes.lock();
+            headerless.extend(
+                freed_types
+                    .iter()
+                    .filter(|&&t| reg[t].addr() == 0)
+                    .map(|&t| NamedObject::Datatype(t)),
+            );
+        }
+        if headerless.is_empty() {
+            return Ok(());
+        }
+        // Each in the order the references first name it.
+        let mut targets: Vec<NamedObject> = Vec::new();
+        let mut named = |t: NamedObject| {
+            if headerless.remove(&t) {
+                targets.push(t);
+            }
+        };
+        self.pending_object_references
+            .lock()
+            .iter()
+            .for_each(|p| named(p.target));
+        self.pending_heap_references
+            .lock()
+            .iter()
+            .for_each(|p| named(p.target));
+        for r in self.attribute_references.lock().iter() {
+            r.targets.iter().for_each(|&t| named(t));
+        }
+        // A version-1 prefix: libhdf5 decodes no less before it refuses.
+        const BLOCK: u64 = 16;
+        for target in targets {
+            let addr = self.allocator.allocate(BLOCK, FreeSpaceClass::Metadata);
+            self.handle.write_at(addr, &[0; BLOCK as usize])?;
+            match target {
+                NamedObject::Object(HardLinkTarget::Dataset(i)) => {
+                    self.ds(i).lock().obj_header_addr = addr;
+                }
+                NamedObject::Object(HardLinkTarget::Group(i)) => {
+                    self.grp(i).lock().obj_header_addr = addr;
+                }
+                NamedObject::Object(HardLinkTarget::Root) => {}
+                NamedObject::Datatype(t) => {
+                    self.committed_datatypes.lock()[t].header_addr = addr;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `target`'s path, for a message.
+    fn reference_target_name(&self, target: NamedObject) -> String {
+        match target {
+            NamedObject::Object(HardLinkTarget::Dataset(i)) => {
+                format!("/{}", self.ds(i).lock().name)
+            }
+            NamedObject::Object(HardLinkTarget::Group(i)) => {
+                format!("/{}", self.grp(i).lock().name.trim_start_matches('/'))
+            }
+            NamedObject::Object(HardLinkTarget::Root) => "/".to_string(),
+            NamedObject::Datatype(t) => self.committed_datatype_path(t),
+        }
     }
 
     /// `addr`, when the file holds an object header there.
@@ -12496,8 +12580,8 @@ impl Hdf5Writer {
                 .modelled()
                 .to_vec(),
         };
-        // Snapshot first: resolving a path locks group and dataset slots.
-        let values: Vec<(String, Vec<String>, usize)> = self
+        // Snapshot first: a target's address is read under its own slot lock.
+        let values: Vec<(String, Vec<NamedObject>, usize)> = self
             .attribute_references
             .lock()
             .iter()
@@ -12521,7 +12605,7 @@ impl Hdf5Writer {
     fn stamped_entry(
         &self,
         entry: &AttributeEntry,
-        targets: &[String],
+        targets: &[NamedObject],
         stride: usize,
         addresses: ReferenceAddresses,
     ) -> IoResult<Option<AttributeEntry>> {
@@ -12532,7 +12616,7 @@ impl Hdf5Writer {
         let mut msg = msg.clone();
         let width = self.ctx.sizeof_addr as usize;
         let mut unwritten = None;
-        for (i, target) in targets.iter().enumerate() {
+        for (i, &target) in targets.iter().enumerate() {
             let at = i * stride;
             let held = msg.data.len();
             let slot = msg.data.get_mut(at..at + width).ok_or_else(|| {
@@ -12541,8 +12625,8 @@ impl Hdf5Writer {
                 ))
             })?;
             let address = match addresses {
-                ReferenceAddresses::Assigned => self.object_reference_address(target)?,
-                ReferenceAddresses::Written => match self.written_header_address(target)? {
+                ReferenceAddresses::Assigned => self.reference_address(target),
+                ReferenceAddresses::Written => match self.written_reference_address(target) {
                     Some(address) => address,
                     None => {
                         unwritten = Some(target);
@@ -12560,8 +12644,9 @@ impl Hdf5Writer {
                     name,
                     self.encode_attribute(&stamped),
                     format!(
-                        "it holds a reference to {target}, an object this write session \
-                         created, whose address is written when the file is closed"
+                        "it holds a reference to {}, an object this write session \
+                         created, whose address is written when the file is closed",
+                        self.reference_target_name(target)
                     ),
                 ),
             }
@@ -12752,38 +12837,23 @@ impl Hdf5Writer {
     ///
     /// INVARIANT: a reference element on disk holds its target's header
     /// address. Reached through [`write_reference_values`](Self::write_reference_values),
-    /// which places it after every header has an address; a target that no
-    /// longer resolves fails the finalize rather than leaving a placeholder
-    /// behind.
+    /// which places it after every header has an address.
     fn write_object_reference_values(&mut self) -> IoResult<()> {
         // Snapshot rather than drain: a SWMR session finalizes twice, and the
         // close-time finalize rebuilds every header at a fresh address, so the
         // elements must be stamped again with the addresses that survive.
-        let pending: Vec<(usize, u64, String)> = self
+        let pending: Vec<(usize, u64, NamedObject)> = self
             .pending_object_references
             .lock()
             .iter()
-            .map(|p| (p.dataset, p.element, p.target.clone()))
+            .map(|p| (p.dataset, p.element, p.target))
             .collect();
-        for (dataset, element, target) in &pending {
-            let addr = match self.object_reference_target(target)? {
-                NamedObject::Object(HardLinkTarget::Dataset(i)) => {
-                    self.ds(i).lock().obj_header_addr
-                }
-                NamedObject::Object(HardLinkTarget::Group(i)) => self.grp(i).lock().obj_header_addr,
-                NamedObject::Object(HardLinkTarget::Root) => {
-                    self.root_group_addr.ok_or_else(|| {
-                        crate::io::IoError::InvalidState(
-                            "root group header address is not assigned yet".into(),
-                        )
-                    })?
-                }
-                NamedObject::Datatype(t) => self.committed_datatypes.lock()[t].addr(),
-            };
-            let image = self.object_reference_image(*dataset, addr)?;
-            let data_addr = self.local_element_block(*dataset, "object references")?;
+        for &(dataset, element, target) in &pending {
+            let addr = self.reference_address(target);
+            let image = self.object_reference_image(dataset, addr)?;
+            let data_addr = self.local_element_block(dataset, "object references")?;
             self.write_contiguous_bytes(
-                *dataset,
+                dataset,
                 &ContiguousTarget::Local(data_addr),
                 element * image.len() as u64,
                 &image,
@@ -12869,8 +12939,11 @@ impl Hdf5Writer {
         // call that got it wrong rather than after half the batch is on disk.
         let sa = self.ctx.sizeof_addr as usize;
         let mut blobs = Vec::with_capacity(targets.len());
+        let mut objects = Vec::with_capacity(targets.len());
         for (path, selection) in targets {
-            self.region_reference_target(path)?;
+            objects.push(NamedObject::Object(HardLinkTarget::Dataset(
+                self.region_reference_target(path)?,
+            )));
             validate_region_selection(selection, path)?;
             let mut blob = vec![0u8; sa];
             blob.extend_from_slice(&selection.encode_at(self.encoding_libver()).map_err(|e| {
@@ -12900,7 +12973,7 @@ impl Hdf5Writer {
                 collection,
                 index: obj_index,
                 token_offset: 0,
-                target: PendingHeapTarget::Dataset(targets[i].0.to_string()),
+                target: objects[i],
             });
         }
         Ok(())
@@ -12958,8 +13031,8 @@ impl Hdf5Writer {
         // a selection an extent does not admit or an attribute that does not
         // exist is reported at the call that got it wrong rather than after
         // half the batch is on disk.
-        let mut blobs: Vec<(u64, ReferenceKind, PendingHeapTarget, Vec<u8>)> = Vec::new();
-        let mut inline: Vec<(u64, String)> = Vec::new();
+        let mut blobs: Vec<(u64, ReferenceKind, NamedObject, Vec<u8>)> = Vec::new();
+        let mut inline: Vec<(u64, NamedObject)> = Vec::new();
         for (i, (path, target)) in targets.iter().enumerate() {
             let element = start + i as u64;
             // The rank of the extent the selection is over, which only a region
@@ -12967,8 +13040,7 @@ impl Hdf5Writer {
             let mut extent_rank = 0;
             let (kind, pending) = match target {
                 ReferenceTarget::Object => {
-                    self.object_reference_target(path)?;
-                    inline.push((element, (*path).to_string()));
+                    inline.push((element, self.object_reference_target(path)?));
                     continue;
                 }
                 ReferenceTarget::Region(selection) => {
@@ -12981,12 +13053,13 @@ impl Hdf5Writer {
                     };
                     (
                         ReferenceKind::DatasetRegion2,
-                        PendingHeapTarget::Dataset((*path).to_string()),
+                        NamedObject::Object(HardLinkTarget::Dataset(ds)),
                     )
                 }
                 ReferenceTarget::Attribute(name) => {
                     crate::path::require_name(name)?;
-                    let scope = match self.object_reference_target(path)? {
+                    let object = self.object_reference_target(path)?;
+                    let scope = match object {
                         NamedObject::Object(HardLinkTarget::Dataset(i)) => AttrScope::Dataset(i),
                         NamedObject::Object(HardLinkTarget::Group(i)) => AttrScope::Group(i),
                         NamedObject::Object(HardLinkTarget::Root) => AttrScope::Root,
@@ -13001,10 +13074,7 @@ impl Hdf5Writer {
                             "attribute '{name}' of reference target '{path}'"
                         )));
                     }
-                    (
-                        ReferenceKind::Attr,
-                        PendingHeapTarget::Object((*path).to_string()),
-                    )
+                    (ReferenceKind::Attr, object)
                 }
             };
             blobs.push((
@@ -13051,7 +13121,7 @@ impl Hdf5Writer {
                 collection,
                 index: obj_index,
                 token_offset: REVISED_BLOB_TOKEN_OFFSET,
-                target: target.clone(),
+                target: *target,
             });
         }
         drop(pending);
@@ -13092,11 +13162,11 @@ impl Hdf5Writer {
         // Snapshot rather than drain, for the same reason the object-reference
         // pass does: a SWMR session finalizes twice and the close-time finalize
         // rebuilds every header at a fresh address.
-        let pending: Vec<(u64, u16, usize, PendingHeapTarget)> = self
+        let pending: Vec<(u64, u16, usize, NamedObject)> = self
             .pending_heap_references
             .lock()
             .iter()
-            .map(|p| (p.collection, p.index, p.token_offset, p.target.clone()))
+            .map(|p| (p.collection, p.index, p.token_offset, p.target))
             .collect();
         if pending.is_empty() {
             return Ok(());
@@ -13106,18 +13176,12 @@ impl Hdf5Writer {
         // rewritten once.
         let mut per_collection: std::collections::BTreeMap<u64, Vec<(u16, usize, u64)>> =
             Default::default();
-        for (collection, index, token_offset, target) in &pending {
-            let addr = match target {
-                PendingHeapTarget::Dataset(path) => {
-                    let ds = self.region_reference_target(path)?;
-                    self.ds(ds).lock().obj_header_addr
-                }
-                PendingHeapTarget::Object(path) => self.object_reference_address(path)?,
-            };
-            per_collection
-                .entry(*collection)
-                .or_default()
-                .push((*index, *token_offset, addr));
+        for &(collection, index, token_offset, target) in &pending {
+            per_collection.entry(collection).or_default().push((
+                index,
+                token_offset,
+                self.reference_address(target),
+            ));
         }
         for (collection, patches) in per_collection {
             let (mut gcol, declared) =
@@ -17983,21 +18047,22 @@ impl Hdf5Writer {
                 (self.vlen_string_image(values)?, None)
             }
             AttrValue::ObjectReferences(paths) => {
-                for path in paths {
-                    self.object_reference_target(path)?;
-                }
-                (vec![0; paths.len() * stride], Some(paths))
+                let targets = paths
+                    .iter()
+                    .map(|path| self.object_reference_target(path))
+                    .collect::<IoResult<Vec<_>>>()?;
+                (vec![0; paths.len() * stride], Some(targets))
             }
         };
         self.replace_attribute_value(scope, &stored, image)?;
-        if let Some(paths) = references {
+        if let Some(targets) = references {
             self.forget_attribute_reference(scope, name);
             self.attribute_references
                 .lock()
                 .push(AttributeReferenceValue {
                     scope,
                     name: name.to_string(),
-                    targets: paths.iter().map(|p| (*p).to_string()).collect(),
+                    targets,
                     stride,
                 });
         }
@@ -18140,11 +18205,10 @@ impl Hdf5Writer {
                 paths.len()
             )));
         }
-        // Resolve now as well as at finalize, so a path that names nothing is
-        // reported at the call that got it wrong.
-        for path in paths {
-            self.object_reference_target(path)?;
-        }
+        let targets = paths
+            .iter()
+            .map(|path| self.object_reference_target(path))
+            .collect::<IoResult<Vec<_>>>()?;
         let datatype = DatatypeMessage::object_reference(&self.ctx);
         let image = vec![0u8; paths.len() * datatype.element_size() as usize];
         let attr = if dims.is_empty() {
@@ -18160,7 +18224,7 @@ impl Hdf5Writer {
             .push(AttributeReferenceValue {
                 scope,
                 name: name.to_string(),
-                targets: paths.iter().map(|p| (*p).to_string()).collect(),
+                targets,
                 stride: self.ctx.sizeof_addr as usize,
             });
         Ok(())
@@ -18261,14 +18325,18 @@ impl Hdf5Writer {
                 lists.len()
             )));
         }
-        if lists[idx].contains(&scale_path) {
+        let scale = NamedObject::Object(HardLinkTarget::Dataset(dsid));
+        if lists[idx].contains(&scale) {
             return Ok(());
         }
-        lists[idx].push(scale_path);
+        lists[idx].push(scale);
         self.write_dimension_list(did, &lists)?;
 
         let mut entries = self.reference_list(dsid)?;
-        entries.push((data_path, idx as u32));
+        entries.push((
+            NamedObject::Object(HardLinkTarget::Dataset(did)),
+            idx as u32,
+        ));
         self.write_reference_list(dsid, &entries)?;
 
         if !self.is_dimension_scale(dsid)? {
@@ -18424,20 +18492,20 @@ impl Hdf5Writer {
         })
     }
 
-    /// The path of the object whose header is at `addr` in the file as it
-    /// was opened — what an object reference read back from an append
-    /// session's existing attributes names.
-    fn path_of_header_address(&self, addr: u64) -> IoResult<String> {
-        for ds in self.dataset_refs() {
+    /// The object whose header is at `addr` in the file as it was opened —
+    /// what an object reference read back from an append session's existing
+    /// attributes names.
+    fn object_at_header_address(&self, addr: u64) -> IoResult<NamedObject> {
+        for (i, ds) in self.dataset_refs().into_iter().enumerate() {
             let m = ds.lock();
             if m.life.named() && m.obj_header_addr == addr && self.header_on_disk(addr).is_some() {
-                return Ok(m.name.clone());
+                return Ok(NamedObject::Object(HardLinkTarget::Dataset(i)));
             }
         }
-        for grp in self.group_refs() {
+        for (i, grp) in self.group_refs().into_iter().enumerate() {
             let g = grp.lock();
             if g.life.named() && g.obj_header_addr == addr && self.header_on_disk(addr).is_some() {
-                return Ok(g.name.clone());
+                return Ok(NamedObject::Object(HardLinkTarget::Group(i)));
             }
         }
         Err(crate::io::IoError::InvalidState(format!(
@@ -18445,16 +18513,16 @@ impl Hdf5Writer {
         )))
     }
 
-    /// The path a reference slot inside a global heap object names: the one
-    /// registered for stamping when this session wrote the slot, else the
+    /// The object a reference slot inside a global heap object names: the
+    /// one registered for stamping when this session wrote the slot, else the
     /// one the address on disk resolves to.
-    fn heap_reference_path(
+    fn heap_reference_target(
         &self,
         collection: u64,
         index: u16,
         token_offset: usize,
         on_disk: &[u8],
-    ) -> IoResult<String> {
+    ) -> IoResult<NamedObject> {
         let registered = self
             .pending_heap_references
             .lock()
@@ -18462,20 +18530,18 @@ impl Hdf5Writer {
             .find(|p| {
                 p.collection == collection && p.index == index && p.token_offset == token_offset
             })
-            .map(|p| match &p.target {
-                PendingHeapTarget::Dataset(path) | PendingHeapTarget::Object(path) => path.clone(),
-            });
-        if let Some(path) = registered {
-            return Ok(path);
+            .map(|p| p.target);
+        if let Some(target) = registered {
+            return Ok(target);
         }
         let mut raw = [0u8; 8];
         raw[..on_disk.len()].copy_from_slice(on_disk);
-        self.path_of_header_address(u64::from_le_bytes(raw))
+        self.object_at_header_address(u64::from_le_bytes(raw))
     }
 
-    /// Dataset `did`'s `DIMENSION_LIST` as the paths of the scales on each
-    /// axis, or `None` when it has no such attribute.
-    fn dimension_list(&self, did: usize) -> IoResult<Option<Vec<Vec<String>>>> {
+    /// Dataset `did`'s `DIMENSION_LIST` as the scales on each axis, or
+    /// `None` when it has no such attribute.
+    fn dimension_list(&self, did: usize) -> IoResult<Option<Vec<Vec<NamedObject>>>> {
         use crate::format::global_heap::{decode_vlen_reference, vlen_reference_size};
 
         let Some(entry) = self.dataset_attribute(did, DIMENSION_LIST)? else {
@@ -18511,7 +18577,7 @@ impl Hdf5Writer {
         for elem in msg.data.chunks_exact(ref_size) {
             let (seq_len, addr, obj_idx) = decode_vlen_reference(elem, &self.ctx)?;
             let seq_len = seq_len as usize;
-            let mut paths = Vec::with_capacity(seq_len);
+            let mut scales = Vec::with_capacity(seq_len);
             if seq_len > 0 {
                 let index = u16::try_from(obj_idx).map_err(|_| {
                     crate::io::IoError::InvalidState(format!(
@@ -18527,7 +18593,7 @@ impl Hdf5Writer {
                     )));
                 }
                 for k in 0..seq_len {
-                    paths.push(self.heap_reference_path(
+                    scales.push(self.heap_reference_target(
                         addr,
                         index,
                         k * sa,
@@ -18535,7 +18601,7 @@ impl Hdf5Writer {
                     )?);
                 }
             }
-            lists.push(paths);
+            lists.push(scales);
         }
         Ok(Some(lists))
     }
@@ -18549,7 +18615,7 @@ impl Hdf5Writer {
     /// an axis with no scale is an empty heap object, as libhdf5's
     /// `H5VL__native_blob_put` stores an empty sequence. The attribute's
     /// value is the vlen reference to each object, final at write time.
-    fn write_dimension_list(&self, did: usize, lists: &[Vec<String>]) -> IoResult<()> {
+    fn write_dimension_list(&self, did: usize, lists: &[Vec<NamedObject>]) -> IoResult<()> {
         use crate::format::global_heap::{
             encode_vlen_reference, vlen_reference_size, vlen_seq_len,
         };
@@ -18570,12 +18636,12 @@ impl Hdf5Writer {
             let mut data = Vec::with_capacity(lists.len() * vlen_reference_size(&self.ctx));
             let mut pending = self.pending_heap_references.lock();
             for (axis, &(collection, index)) in placements.iter().enumerate() {
-                for (k, path) in lists[axis].iter().enumerate() {
+                for (k, &target) in lists[axis].iter().enumerate() {
                     pending.push(PendingHeapReference {
                         collection,
                         index,
                         token_offset: k * sa,
-                        target: PendingHeapTarget::Object(path.clone()),
+                        target,
                     });
                 }
                 data.extend_from_slice(&encode_vlen_reference(
@@ -18597,9 +18663,9 @@ impl Hdf5Writer {
         })
     }
 
-    /// Scale `dsid`'s `REFERENCE_LIST` as (dataset path, axis) pairs; empty
-    /// when it has no such attribute.
-    fn reference_list(&self, dsid: usize) -> IoResult<Vec<(String, u32)>> {
+    /// Scale `dsid`'s `REFERENCE_LIST` as (dataset, axis) pairs; empty when
+    /// it has no such attribute.
+    fn reference_list(&self, dsid: usize) -> IoResult<Vec<(NamedObject, u32)>> {
         let Some(entry) = self.dataset_attribute(dsid, REFERENCE_LIST)? else {
             return Ok(Vec::new());
         };
@@ -18651,7 +18717,7 @@ impl Hdf5Writer {
             ));
         };
         let stride = *size as usize;
-        let registered: Option<Vec<String>> = self
+        let registered: Option<Vec<NamedObject>> = self
             .attribute_references
             .lock()
             .iter()
@@ -18663,8 +18729,8 @@ impl Hdf5Writer {
                 elem.get(offset as usize..offset as usize + len)
                     .ok_or_else(|| unsupported(format!("element {i} is too short for its members")))
             };
-            let path = match &registered {
-                Some(targets) => targets.get(i).cloned().ok_or_else(|| {
+            let target = match &registered {
+                Some(targets) => targets.get(i).copied().ok_or_else(|| {
                     crate::io::IoError::InvalidState(format!(
                         "REFERENCE_LIST of '{}' entry {i} has no registered target",
                         name()
@@ -18673,7 +18739,7 @@ impl Hdf5Writer {
                 None => {
                     let mut raw = [0u8; 8];
                     raw[..sa].copy_from_slice(at(dataset.offset, sa)?);
-                    self.path_of_header_address(u64::from_le_bytes(raw))?
+                    self.object_at_header_address(u64::from_le_bytes(raw))?
                 }
             };
             let dim: [u8; 4] = at(dimension.offset, 4)?.try_into().expect("4 bytes");
@@ -18682,7 +18748,7 @@ impl Hdf5Writer {
             } else {
                 u32::from_le_bytes(dim)
             };
-            entries.push((path, dim));
+            entries.push((target, dim));
         }
         Ok(entries)
     }
@@ -18696,7 +18762,7 @@ impl Hdf5Writer {
     /// trailing padding — 16 bytes over 8-byte addresses. The addresses are
     /// stamped at finalize through [`object_attributes`](Self::object_attributes)
     /// like any reference attribute's; the `dimension` fields are final here.
-    fn write_reference_list(&self, dsid: usize, entries: &[(String, u32)]) -> IoResult<()> {
+    fn write_reference_list(&self, dsid: usize, entries: &[(NamedObject, u32)]) -> IoResult<()> {
         use crate::format::messages::datatype::CompoundMember;
 
         let target = AttrTarget::Dataset(dsid);
@@ -18734,7 +18800,7 @@ impl Hdf5Writer {
             .push(AttributeReferenceValue {
                 scope: AttrScope::Dataset(dsid),
                 name: REFERENCE_LIST.to_string(),
-                targets: entries.iter().map(|(p, _)| p.clone()).collect(),
+                targets: entries.iter().map(|&(target, _)| target).collect(),
                 stride,
             });
         Ok(())
@@ -23834,54 +23900,47 @@ impl Hdf5Writer {
             }
         }
 
-        let objects: Vec<(usize, u64, String)> = self
+        let objects: Vec<(usize, u64, NamedObject)> = self
             .pending_object_references
             .lock()
             .iter()
-            .map(|p| (p.dataset, p.element, p.target.clone()))
+            .map(|p| (p.dataset, p.element, p.target))
             .collect();
         let mut stamps = ReferenceStamps::default();
         for (dataset, element, target) in objects {
-            let stamp = self.written_header_address(&target).and_then(|addr| {
-                addr.map(|addr| {
+            let stamp = self
+                .written_reference_address(target)
+                .map(|addr| {
                     let image = self.object_reference_image(dataset, addr)?;
                     Ok((element * image.len() as u64, image))
                 })
-                .transpose()
-            });
+                .transpose();
             let name = self.ds(dataset).lock().name.clone();
             record(
                 stamps.datasets.entry(name).or_insert(Ok(Vec::new())),
-                &target,
+                &self.reference_target_name(target),
                 stamp,
             );
         }
 
-        let heap: Vec<(u64, u16, usize, PendingHeapTarget)> = self
+        let heap: Vec<(u64, u16, usize, NamedObject)> = self
             .pending_heap_references
             .lock()
             .iter()
-            .map(|p| (p.collection, p.index, p.token_offset, p.target.clone()))
+            .map(|p| (p.collection, p.index, p.token_offset, p.target))
             .collect();
         let sa = self.ctx.sizeof_addr as usize;
         for (collection, index, token_offset, target) in heap {
-            let (path, addr) = match &target {
-                PendingHeapTarget::Dataset(path) => (
-                    path,
-                    self.region_reference_target(path)
-                        .map(|ds| self.header_on_disk(self.ds(ds).lock().obj_header_addr)),
-                ),
-                PendingHeapTarget::Object(path) => (path, self.written_header_address(path)),
-            };
-            let stamp = addr
-                .map(|addr| addr.map(|a| (token_offset as u64, a.to_le_bytes()[..sa].to_vec())));
+            let stamp = self
+                .written_reference_address(target)
+                .map(|a| (token_offset as u64, a.to_le_bytes()[..sa].to_vec()));
             record(
                 stamps
                     .heap
                     .entry((collection, index))
                     .or_insert(Ok(Vec::new())),
-                path,
-                stamp,
+                &self.reference_target_name(target),
+                Ok(stamp),
             );
         }
         stamps
@@ -24230,7 +24289,8 @@ impl Hdf5Writer {
         // Before any dataset header: a sharing dataset's header names the
         // committed type's address, so a dataset sharing a type that moved
         // is rewritten; a group naming one is relinked.
-        self.free_unreached_types()?;
+        let freed_types = self.free_unreached_types()?;
+        self.place_dangling_targets(&freed_types)?;
         self.check_counts_marked();
         let PlacedTypes {
             moved: moved_types,
@@ -24364,7 +24424,8 @@ impl Hdf5Writer {
         // type and the group naming it both store its address. They are
         // measured before the shared-message phase opens, so a committed type
         // and its attributes reach the file as themselves.
-        self.free_unreached_types()?;
+        let freed_types = self.free_unreached_types()?;
+        self.place_dangling_targets(&freed_types)?;
         self.check_counts_marked();
         let PlacedTypes {
             moved: moved_types,
