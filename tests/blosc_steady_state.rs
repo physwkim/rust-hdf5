@@ -83,7 +83,7 @@ fn a_second_same_size_frame_allocates_nothing() {
     let mut codecs = vec![
         (0, "blosclz", 0),
         (1, "lz4", 1),
-        (2, "lz4hc", 1),
+        (2, "lz4hc", 0),
         (3, "snappy", 0),
     ];
     if cfg!(feature = "deflate") {

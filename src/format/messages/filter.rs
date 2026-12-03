@@ -2683,6 +2683,8 @@ fn frexp_f64(x: f64) -> (f64, i32) {
 mod blosc2;
 #[cfg(feature = "blosc")]
 mod blosclz;
+#[cfg(feature = "blosc")]
+mod lz4hc;
 
 /// Blosc compressor codes (`cd_values[6]`).
 #[cfg(feature = "blosc")]
@@ -2985,6 +2987,7 @@ struct BloscCodecs {
     /// BloscLZ's hash table, c-blosc 1.12.0's and c-blosc2's.
     blosclz: Vec<u16>,
     blosclz2: Vec<u32>,
+    lz4hc: lz4hc::Lz4HcState,
     snappy: Option<snap::raw::Encoder>,
     /// With the clevel it compresses at.
     #[cfg(feature = "deflate")]
@@ -3243,8 +3246,8 @@ impl BloscCodecs {
                 p.accel,
                 &mut self.blosclz,
             )),
-            // LZ4HC streams are LZ4 streams; the LZ4 encoder writes them.
-            BLOSC_LZ4 | BLOSC_LZ4HC => {
+            BLOSC_LZ4HC => Ok(lz4hc::compress(p.clevel, src, dst, &mut self.lz4hc)),
+            BLOSC_LZ4 => {
                 let staging = &mut self.staging;
                 staging.resize(lz4_flex::block::get_maximum_output_size(src.len()), 0);
                 let n = lz4_flex::block::compress_into(src, staging)

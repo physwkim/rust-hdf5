@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """Generate `blosc2_codec_bytes.h5`: datasets hdf5plugin 6.0.0's Blosc2
-filter (c-blosc2 2.21.2) compressed with BloscLZ, at clevels that probe a
-different share of each block (1, 2, 4, 7) and the one that hashes twice
-(9), under every filter, over text, a smooth walk, a 2-D image (B2ND edge
-chunks) and long runs; and, unfiltered, noise (refused by the probe,
-stored) and noise repeated past BloscLZ's near distance (far matches).
+filter (c-blosc2 2.21.2, lz4 1.10.0) compressed with BloscLZ and LZ4HC.
+The clevels make BloscLZ probe a different share of each block (1, 2, 4,
+7) or hash twice (9), and pick LZ4HC's LZ4MID (1), hash chains (4) and
+pattern analysis (9). Every filter runs over text, a smooth walk, a
+2-D image (B2ND edge chunks) and runs; unfiltered, noise (stored), noise
+repeated past BloscLZ's near distance, and runs past 64 KiB, where
+LZ4HC's chain table wraps.
 
   ~/micromamba/envs/tomo/bin/python -I tests/fixtures/gen_blosc2_codec_bytes.py tests/fixtures/blosc2_codec_bytes.h5
 """
@@ -15,8 +17,7 @@ import hdf5plugin
 import numpy as np
 
 B2 = hdf5plugin.Blosc2
-CODECS = ["blosclz"]
-CLEVELS = [1, 2, 4, 7, 9]
+CODECS = {"blosclz": [1, 2, 4, 7, 9], "lz4hc": [1, 4, 9]}
 FILTERS = {"none": B2.NOFILTER, "shuf": B2.SHUFFLE, "bit": B2.BITSHUFFLE, "delta": B2.DELTA}
 
 
@@ -35,13 +36,15 @@ def inputs():
     yield "noise", rng.integers(0, 256, 1500, dtype="u1"), (1500,), unfiltered
     far = rng.integers(0, 256, 9000, dtype="u1")
     yield "far", np.concatenate([far, far[:3000]]), (12000,), unfiltered
+    long = np.repeat(rng.integers(0, 4, 1500), rng.integers(1, 200, 1500))
+    yield "long", np.resize(long, 150000).astype("<u2"), (150000,), unfiltered
 
 
 def main(path):
     with h5py.File(path, "w", libver="latest") as f:
         for iname, data, chunks, filters in inputs():
-            for cname in CODECS:
-                for clevel in CLEVELS:
+            for cname, clevels in CODECS.items():
+                for clevel in clevels:
                     for fname, flt in filters.items():
                         name = f"{iname}_{cname}_c{clevel}_{fname}"
                         comp = B2(cname=cname, clevel=clevel, filters=flt)
