@@ -70,23 +70,39 @@ fn copy_fixture(name: &str, label: &str) -> PathBuf {
 /// The file at `path`, holding `bytes`, opens for writing, and a session that
 /// changes no shared message leaves it as it found it, as libhdf5 does. One
 /// that changes one — an attribute on the root, whose body the index takes —
-/// needs the table laid out afresh, which the file refuses at close before
-/// anything is written; the refusal's text is returned.
-fn a_shared_message_change_is_refused(path: &Path, bytes: &[u8]) -> String {
+/// puts it into the table as found, as `H5SM_try_share` does, and every
+/// record still counts what points at it.
+fn a_shared_message_change_goes_into_the_table(path: &PathBuf, bytes: &[u8]) {
     H5File::open_rw(path).unwrap().close().unwrap();
     assert_eq!(
         std::fs::read(path).unwrap(),
         bytes,
         "a session that changed nothing wrote bytes"
     );
+    let before = heap_objects(path);
     let file = H5File::open_rw(path).unwrap();
     file.root_group().set_attr_numeric("added", &7i32).unwrap();
-    let text = match file.close() {
-        Ok(()) => panic!("the table was laid out afresh"),
-        Err(e) => e.to_string(),
-    };
-    assert_eq!(std::fs::read(path).unwrap(), bytes, "a refusal wrote bytes");
-    text
+    file.close().unwrap();
+    // Adding takes nothing away: every heap object stays, with its body and
+    // at least the references it had.
+    let after = heap_objects(path);
+    for (index, (was, now)) in before.iter().zip(&after).enumerate() {
+        for (id, (count, body)) in was {
+            let Some((now_count, now_body)) = now.get(id) else {
+                panic!("index {index} lost heap object {id:02x?}");
+            };
+            assert_eq!(now_body, body, "index {index}, heap object {id:02x?}");
+            assert!(now_count >= count, "index {index}, heap object {id:02x?}");
+        }
+    }
+    let added: Vec<i32> = H5File::open(path)
+        .unwrap()
+        .root_group()
+        .attr("added")
+        .unwrap()
+        .read_numeric_as()
+        .unwrap();
+    assert_eq!(added, vec![7]);
 }
 
 /// Reopen `path` and add one contiguous dataset called `name`.
@@ -211,6 +227,28 @@ fn index_records(bytes: &[u8], ctx: &FormatContext, header: &SohmIndexHeader) ->
         .collect()
 }
 
+/// An index's heap objects, with each one's reference count and body.
+type HeapObjects = std::collections::HashMap<[u8; SOHM_HEAP_ID_LEN], (u32, Vec<u8>)>;
+
+fn heap_objects(path: &PathBuf) -> Vec<HeapObjects> {
+    let bytes = std::fs::read(path).unwrap();
+    let ctx = FormatContext::default_v3();
+    master_table(path)
+        .indexes
+        .iter()
+        .map(|header| {
+            if header.heap_addr == rust_hdf5::format::UNDEF_ADDR {
+                return Default::default();
+            }
+            let mut bodies = heap_bodies(&bytes, &ctx, header);
+            heap_records(&bytes, &ctx, header)
+                .into_iter()
+                .map(|(id, count)| (id, (count, bodies.remove(&id).unwrap())))
+                .collect()
+        })
+        .collect()
+}
+
 /// The heap records of one index, as `(heap id, ref count)`.
 fn heap_records(
     bytes: &[u8],
@@ -233,6 +271,9 @@ fn all_messages(bytes: &[u8], at: usize) -> Vec<ObjectHeaderMessage> {
     use rust_hdf5::format::checksum::checksum_metadata;
     use rust_hdf5::format::messages::MSG_OBJ_HEADER_CONTINUATION;
 
+    if &bytes[at..at + 4] != b"OHDR" {
+        return all_messages_v1(bytes, at);
+    }
     let (header, _) = ObjectHeader::decode(&bytes[at..]).unwrap();
     let hdr_size = if header.has_creation_order() { 6 } else { 4 };
     let mut out = header.messages.clone();
@@ -374,6 +415,53 @@ fn every_header(bytes: &[u8], ctx: &FormatContext) -> Vec<(String, u64, Vec<Obje
             }
         }
         out.push((path, addr, messages));
+    }
+    out
+}
+
+/// [`all_messages`] of a version-1 object header, whose continuation blocks
+/// are bare messages with eight-byte envelopes.
+fn all_messages_v1(bytes: &[u8], at: usize) -> Vec<ObjectHeaderMessage> {
+    use rust_hdf5::format::messages::MSG_OBJ_HEADER_CONTINUATION;
+
+    let continuation = |data: &[u8]| {
+        (
+            u64::from_le_bytes(data[0..8].try_into().unwrap()) as usize,
+            u64::from_le_bytes(data[8..16].try_into().unwrap()) as usize,
+        )
+    };
+    let (header, _) = ObjectHeader::decode_v1(&bytes[at..]).unwrap();
+    let mut out = header.messages.clone();
+    let mut pending: Vec<_> = out
+        .iter()
+        .filter(|m| m.msg_type == MSG_OBJ_HEADER_CONTINUATION)
+        .map(|m| continuation(&m.data))
+        .collect();
+    while let Some((addr, len)) = pending.pop() {
+        let block = &bytes[addr..addr + len];
+        let mut pos = 0;
+        while pos + 8 <= len {
+            let msg_type = u16::from_le_bytes([block[pos], block[pos + 1]]);
+            let size = u16::from_le_bytes([block[pos + 2], block[pos + 3]]) as usize;
+            let flags = block[pos + 4];
+            pos += 8;
+            if pos + size > len {
+                break;
+            }
+            let data = block[pos..pos + size].to_vec();
+            if msg_type == MSG_OBJ_HEADER_CONTINUATION {
+                pending.push(continuation(&data));
+            }
+            if msg_type != 0 {
+                out.push(ObjectHeaderMessage {
+                    msg_type,
+                    flags,
+                    creation_index: 0,
+                    data,
+                });
+            }
+            pos += size;
+        }
     }
     out
 }
@@ -882,16 +970,17 @@ fn a_deleted_dataset_gives_back_the_reference_its_shared_attribute_held() {
 }
 
 /// A second, different `cal` is a second heap body, and each body holds its
-/// own pointer to what they have in common — so the datatype and the
-/// dataspace each go to two references, not to five.
+/// own pointer to what they have in common — so the datatype goes to two
+/// references, not to five.
 ///
-/// The dataspace is the half that only works because a simple extent is
-/// written with the maximum dimensions `H5S_set_extent_simple` fills in
-/// (H5S.c:1292-1299): the four attributes this fixture already had carry
-/// libhdf5's maximum, and the one created here reaches the same bytes. While
-/// this writer left the maximum out, those were two dataspace messages and
-/// the counts came back `[2, 1]` — the value to expect again if the encoder
-/// ever stops naming an implicit maximum.
+/// The dataspace does not: the four attributes this fixture already had
+/// carry the version-1 dataspace libhdf5 writes at the earliest bound, the
+/// one created here is version 2, and the table, kept as found, holds the two
+/// as two bodies of one reference each. libhdf5 1.14.6 does the same, having
+/// raised the reopened file's low bound to v1.8 for its version-2 superblock
+/// (H5Fsuper.c:460-462 at hdf5_1.14.6); 2.0 raises it only for version 3
+/// (H5Fsuper.c:453 at eeba6ab8), encodes the new dataspace at version 1
+/// (`H5S_set_version`) and counts `[2, 2]`.
 #[test]
 fn a_second_attribute_body_takes_its_own_reference_on_the_shared_internals() {
     let path = copy_fixture("sohm_nested.h5", "nested_rewrite");
@@ -915,7 +1004,7 @@ fn a_second_attribute_body_takes_its_own_reference_on_the_shared_internals() {
     reference_counts_match_the_pointers(&path);
     assert_eq!(
         nested_attribute_census(&path),
-        vec![(1, vec![2, 2]), (4, vec![2, 2])]
+        vec![(1, vec![2, 1]), (4, vec![2, 1])]
     );
 
     let file = H5File::open(&path).unwrap();
@@ -1171,12 +1260,12 @@ fn a_dense_set_an_swmr_session_published_is_not_counted() {
     cleanup(&path);
 }
 
-/// An SWMR session writes every message literal, so an attribute the index
-/// would hold as a pointer is past a header message's limit there and spills
-/// once the session changes its header; close keeps that published storage
-/// rather than pulling it back into the header the readers were not shown.
+/// An attribute too large for a header message stays a pointer to the index
+/// when an SWMR session adds a small one beside it: the session shares what
+/// it writes into the table the reopen found, so the header keeps compact
+/// storage, as libhdf5 1.14.6 and 2.0 leave it after the same addition.
 #[test]
-fn an_oversized_attribute_an_swmr_session_spilled_stays_dense() {
+fn an_oversized_shared_attribute_stays_compact_through_an_swmr_session() {
     let path = unique_tmp("swmr_oversized");
     let big: Vec<i32> = (0..20000).collect();
     {
@@ -1235,9 +1324,11 @@ fn an_oversized_attribute_an_swmr_session_spilled_stays_dense() {
     }
     let file = H5File::open(&path).unwrap();
     let ds = file.dataset("x").unwrap();
-    assert_eq!(ds.attr_storage().unwrap(), AttributeStorage::Dense);
+    assert_eq!(ds.attr_storage().unwrap(), AttributeStorage::Compact);
     let back: Vec<i32> = ds.attr("big").unwrap().read_numeric_as().unwrap();
     assert_eq!(back, big);
+    let small: Vec<i32> = ds.attr("small").unwrap().read_numeric_as().unwrap();
+    assert_eq!(small, [1]);
     cleanup(&path);
 }
 
@@ -1356,12 +1447,10 @@ fn an_extension_message_beside_the_table_survives_the_append() {
 }
 
 /// A committed datatype's header is written back with the messages it was
-/// read with, so a shared pointer inside one would still name the old heap
-/// after the table is laid out afresh. The file is refused instead — without
-/// the gate the append writes a header whose attribute points at a heap
-/// object that no longer exists.
+/// read with, a shared pointer included, so a session that changes the table
+/// must leave the heap object it names where it is.
 #[test]
-fn a_preserved_object_holding_a_heap_pointer_refuses_a_new_table() {
+fn a_committed_type_holding_a_heap_pointer_keeps_it_through_a_table_change() {
     let bytes = std::fs::read(fixture("sohm_named_attr.h5")).unwrap();
     let path = copy_fixture("sohm_named_attr.h5", "namedattr");
 
@@ -1377,11 +1466,12 @@ fn a_preserved_object_holding_a_heap_pointer_refuses_a_new_table() {
         assert_eq!(values, vec![0.5, 1.5, 2.5]);
     }
 
-    let text = a_shared_message_change_is_refused(&path, &bytes);
-    assert!(text.contains("named_i32"), "{text}");
-    assert!(
-        text.contains("holds a shared object header message"),
-        "{text}"
+    a_shared_message_change_goes_into_the_table(&path, &bytes);
+    reference_counts_match_the_pointers(&path);
+    libhdf5_reads_back(
+        &path,
+        "assert list(f['named_i32'].attrs['cal']) == [0.5, 1.5, 2.5]\n\
+         assert int(f.attrs['added']) == 7",
     );
     cleanup(&path);
 }
@@ -1389,11 +1479,10 @@ fn a_preserved_object_holding_a_heap_pointer_refuses_a_new_table() {
 /// Dense attribute storage keeps its own copies of what a header would hold:
 /// a record may name the shared-message heap, and an attribute body in the
 /// object's dense heap may hold its datatype and dataspace as heap pointers.
-/// A committed datatype keeps its dense storage across the append, so either
-/// form refuses the file; without the check the append succeeds and libhdf5
-/// then fails to open every attribute of the type.
+/// A committed datatype keeps its dense storage across a session that changes
+/// the table, so the heap objects either form names stay where they are.
 #[test]
-fn a_committed_datatype_with_shared_dense_attributes_refuses_a_new_table() {
+fn a_committed_type_with_shared_dense_attributes_keeps_them_through_a_table_change() {
     let Some(py) = python() else { return };
     for (label, mask) in [("fields", 0x0002 | 0x0008), ("records", 0x1000)] {
         let path = unique_tmp(&format!("dense_named_{label}"));
@@ -1433,8 +1522,14 @@ fn a_committed_datatype_with_shared_dense_attributes_refuses_a_new_table() {
             return;
         }
         let bytes = std::fs::read(&path).unwrap();
-        let text = a_shared_message_change_is_refused(&path, &bytes);
-        assert!(text.contains("'t'"), "{label}: {text}");
+        a_shared_message_change_goes_into_the_table(&path, &bytes);
+        reference_counts_match_the_pointers(&path);
+        libhdf5_reads_back(
+            &path,
+            "for i in range(10):\n\
+             \x20   assert list(f['t'].attrs['a%d' % i]) == [i, 1, 2], i\n\
+             assert int(f.attrs['added']) == 7",
+        );
         cleanup(&path);
     }
 }
@@ -1457,10 +1552,9 @@ const GROUP_SNOD_OFFSET: usize = 5302;
 /// Table *message* in `/g`'s own header — the 16 bytes naming the B-tree and
 /// heap addresses — untouched: `read_header_chain` never decodes those
 /// addresses, only the message's type and raw bytes, so it still reports
-/// `/g` as carrying a `MSG_SYMBOL_TABLE` message. That split is exactly what
-/// `shared_message_use`'s `blocks_rebuild` clause depends on: the object is
-/// still recognizable as a group by message type alone even though nothing
-/// can walk what is underneath it. Both known "SNOD" offsets are checked
+/// `/g` as carrying a `MSG_SYMBOL_TABLE` message: the object is still
+/// recognizable as a group by message type alone even though nothing can
+/// walk what is underneath it. Both known "SNOD" offsets are checked
 /// before either is touched, rather than trusting the derivation blindly —
 /// if `gen_sohm.c` ever changes and the fixture is regenerated, this fails
 /// loudly instead of silently corrupting the wrong node.
@@ -1482,36 +1576,31 @@ fn corrupt_group_snod_signature(path: &Path) {
 }
 
 /// A group this writer cannot classify on reopen is preserved by its raw
-/// bytes rather than rewritten, which means nothing here ever inspects what
-/// it names. If anything in that unwalked subtree shared a message through
-/// the SOHM heap the append is about to lay out afresh, keeping the group's
-/// bytes as they are would leave it pointing at heap IDs the rebuild just
-/// freed. The file is refused instead, exactly as for a preserved object
-/// that visibly holds a heap pointer
-/// (`a_preserved_object_holding_a_heap_pointer_refuses_the_file` above) —
-/// this is the third, harder-to-reach clause: it is the group's *own*
-/// failure to decode that makes its subtree unwalked in the first place.
+/// bytes rather than rewritten, so nothing here inspects what it names. A
+/// session that changes the table changes only the records it offers to and
+/// the ones the headers it rewrites or frees held, so whatever that unwalked
+/// subtree shares keeps the heap objects it names.
 #[test]
-fn a_preserved_group_with_an_unwalked_subtree_refuses_a_new_table() {
+fn a_preserved_group_with_an_unwalked_subtree_survives_a_table_change() {
     let path = copy_fixture("sohm_group.h5", "group_snod");
     corrupt_group_snod_signature(&path);
     let bytes = std::fs::read(&path).unwrap();
 
-    let text = a_shared_message_change_is_refused(&path, &bytes);
-    assert!(text.contains("'g'"), "{text}");
-    assert!(
-        text.contains("names objects of its own, which would keep their bytes with it"),
-        "{text}"
+    a_shared_message_change_goes_into_the_table(&path, &bytes);
+    let Some(py) = python() else { return };
+    let script = format!(
+        "import h5py\nf = h5py.File(r'{}', 'r')\nassert int(f.attrs['added']) == 7\n",
+        path.display()
     );
-    assert!(text.contains("its symbol table does not read"), "{text}");
+    run(py, &["-c", &script], "h5py read-back");
     cleanup(&path);
 }
 
 /// Positive control for the test above: the same fixture, uncorrupted, opens
 /// for appending and reads back exactly as `gen_sohm.c` wrote it plus the
-/// appended dataset — so the refusal above comes from the corruption, not
-/// from anything else about this fixture's shape (an old-format group
-/// sharing space with a SOHM index).
+/// appended dataset — so the preserved group above comes from the
+/// corruption, not from anything else about this fixture's shape (an
+/// old-format group sharing space with a SOHM index).
 #[test]
 fn an_intact_group_fixture_still_opens_for_appending() {
     let path = copy_fixture("sohm_group.h5", "group_intact");

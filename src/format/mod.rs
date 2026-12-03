@@ -24,6 +24,7 @@ pub mod reference;
 pub mod selection;
 pub(crate) mod shuffle;
 pub mod sohm;
+pub(crate) mod sohm_update;
 pub mod sohm_write;
 pub mod storage_kind;
 pub mod superblock;

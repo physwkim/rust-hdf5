@@ -29,10 +29,13 @@ use crate::format::chunk_index::btree_v2::{
 };
 use std::collections::HashMap;
 
+use crate::format::chunk_index::btree_v2::collect_btree_v2_extents;
 use crate::format::fractal_heap::{
-    indirect_nrows, FractalHeapHeader, HeapFilters, HeapParams, FHDB_SIGNATURE, FHIB_SIGNATURE,
+    huge_object_records, indirect_nrows, walk_heap_blocks, FractalHeapHeader, HeapChild,
+    HeapFilters, HeapId, HeapParams, ReadableBlocks, FHDB_SIGNATURE, FHIB_SIGNATURE,
 };
-use crate::format::{FormatContext, FormatError, FormatResult, UNDEF_ADDR};
+use crate::format::free_space::FreeSpaceHeader;
+use crate::format::{BlockReader, FormatContext, FormatError, FormatResult, UNDEF_ADDR};
 
 /// Node size of the huge-object index (`H5HF_HUGE_BT2_NODE_SIZE`).
 const HUGE_BT2_NODE_SIZE: u32 = 512;
@@ -253,6 +256,9 @@ struct HeapBuilder<'a> {
     header_addr: u64,
     alloc: &'a mut dyn FnMut(u64) -> u64,
     blocks: Vec<HeapBlock>,
+    /// Indirect blocks already in the file, by heap offset and rows, which an
+    /// indirect block of the same place and shape is written over.
+    reuse: HashMap<(u64, usize), u64>,
 }
 
 /// Bytes a direct block spends before its object area
@@ -542,6 +548,7 @@ impl Layout {
             header_addr,
             alloc,
             blocks: Vec::new(),
+            reuse: HashMap::new(),
         };
         let direct_addrs: Vec<u64> = direct
             .iter()
@@ -697,7 +704,10 @@ impl HeapBuilder<'_> {
         image.extend_from_slice(&cksum.to_le_bytes());
 
         let len = image.len() as u64;
-        let addr = (self.alloc)(len);
+        let addr = match self.reuse.remove(&(base_off, nrows)) {
+            Some(addr) => addr,
+            None => (self.alloc)(len),
+        };
         self.blocks.push(HeapBlock { addr, len, image });
         addr
     }
@@ -741,13 +751,21 @@ impl HeapBuilder<'_> {
             records.extend_from_slice(&(n as u64 + 1).to_le_bytes()[..ss]);
         }
 
+        let bt2_addr = self.huge_index(tree_type, record_size, &records);
+        header.huge_bt2_addr = bt2_addr;
+        addrs
+    }
+
+    /// Index huge-object `records` — in ID order — and return the B-tree's
+    /// header address.
+    fn huge_index(&mut self, tree_type: u8, record_size: usize, records: &[u8]) -> u64 {
         let tree = Bt2Tree::build(
             tree_type,
             record_size as u16,
             HUGE_BT2_NODE_SIZE,
             self.ctx.sizeof_addr,
             BT2_SPLIT_PERCENT,
-            &records,
+            records,
         );
         let bt2_addr = (self.alloc)(tree.header(UNDEF_ADDR).encoded_size(self.ctx) as u64);
         let node_addrs: Vec<u64> = tree
@@ -773,8 +791,7 @@ impl HeapBuilder<'_> {
             len: image.len() as u64,
             image,
         });
-        header.huge_bt2_addr = bt2_addr;
-        addrs
+        bt2_addr
     }
 }
 
@@ -823,6 +840,612 @@ fn managed_id(header: &FractalHeapHeader, offset: u64, length: u64) -> Vec<u8> {
     id.extend_from_slice(&length.to_le_bytes()[..header.heap_len_size as usize]);
     id.resize(header.id_len as usize, 0);
     id
+}
+
+/// A fractal heap already in the file, changed the way `H5HF_insert`
+/// (H5HF.c:312) and `H5HF_remove` (H5HF.c:690) change one.
+///
+/// The blocks the heap has stay where they are. A managed object goes into a
+/// new direct block at the heap's "next block" iterator, where
+/// `H5HF__man_dblock_new` (H5HFdblock.c:321) puts one when the heap's
+/// free-space manager has no room for it, and the root grows as
+/// `H5HF__man_iblock_root_create` and `H5HF__man_iblock_root_double`
+/// (H5HFiblock.c:318, 465) grow it. The free-space manager is left as it is,
+/// so every section it records is still free; what this leaves unused in a
+/// new block, and what a removed object held, is space nothing records.
+pub struct HeapUpdate {
+    ctx: FormatContext,
+    /// The header's address; `None` for a heap this update creates.
+    addr: Option<u64>,
+    /// The header as found, which every heap ID found in the heap parses
+    /// against.
+    found: FractalHeapHeader,
+    header: FractalHeapHeader,
+    blocks: ReadableBlocks,
+    counts: Vec<usize>,
+    overhead: usize,
+    /// The next direct block the iterator names, in row-major order.
+    cursor: usize,
+    added: Vec<AddedBlock>,
+    /// Every object this update inserted, by heap ID.
+    pending: HashMap<Vec<u8>, Vec<u8>>,
+    /// The heap's huge objects and index, or why they did not read.
+    huge: Result<FoundHuge, String>,
+    huge_added: Vec<(u64, Vec<u8>)>,
+    huge_removed: Vec<u64>,
+    /// The free-space manager's header and sections blocks, or why they did
+    /// not read.
+    free_space: Result<Vec<(u64, u64)>, String>,
+    changed: bool,
+}
+
+/// A heap's huge objects as found — ID, address, length — and its
+/// huge-object index's extents.
+#[derive(Default)]
+struct FoundHuge {
+    records: Vec<(u64, u64, u64)>,
+    index: Vec<(u64, u64)>,
+}
+
+/// A direct block an update adds, and the objects packed into it.
+struct AddedBlock {
+    size: u64,
+    block_off: u64,
+    used: usize,
+    objects: Vec<(usize, Vec<u8>)>,
+}
+
+/// What a [`HeapUpdate`] writes, and the file space it gives back.
+pub struct HeapWrite {
+    /// Address of the heap header.
+    pub addr: u64,
+    /// Blocks to write, header last.
+    pub writes: Vec<HeapBlock>,
+    /// Extents no longer the heap's.
+    pub frees: Vec<(u64, u64)>,
+}
+
+impl HeapUpdate {
+    /// The heap whose header is at `addr`. Its blocks are read now, and a
+    /// direct block that does not read fails only a read of an object in it.
+    pub fn open<R: BlockReader>(
+        addr: u64,
+        ctx: &FormatContext,
+        reader: &mut R,
+    ) -> FormatResult<Self> {
+        let found = FractalHeapHeader::read(addr, ctx, reader)?;
+        if found.io_filters.is_some() {
+            return Err(FormatError::UnsupportedFeature(
+                "inserting into a fractal heap with I/O filters".into(),
+            ));
+        }
+        let blocks = walk_heap_blocks(&found, ctx, reader);
+        let huge = if found.huge_nobjs == 0 {
+            Ok(FoundHuge::default())
+        } else {
+            huge_object_records(&found, ctx, reader)
+                .and_then(|records| {
+                    let index = collect_btree_v2_extents(found.huge_bt2_addr, ctx, reader)?;
+                    let records = records
+                        .into_iter()
+                        .map(|(id, o)| (id, o.address, o.length))
+                        .collect();
+                    Ok(FoundHuge { records, index })
+                })
+                .map_err(|e| e.to_string())
+        };
+        let free_space = if found.fs_addr == UNDEF_ADDR {
+            Ok(Vec::new())
+        } else {
+            let len = FreeSpaceHeader::encoded_size(ctx) as u64;
+            reader
+                .read_block(found.fs_addr, len)
+                .and_then(|buf| FreeSpaceHeader::decode(&buf, ctx))
+                .map(|fs| {
+                    let mut extents = vec![(found.fs_addr, len)];
+                    if fs.sect_addr != UNDEF_ADDR {
+                        extents.push((fs.sect_addr, fs.alloc_sect_size));
+                    }
+                    extents
+                })
+                .map_err(|e| e.to_string())
+        };
+        let mut update = Self::with_header(found, ctx);
+        update.addr = Some(addr);
+        update.blocks = blocks;
+        update.huge = huge;
+        update.free_space = free_space;
+        update.cursor = update.iterator_slot()?;
+        Ok(update)
+    }
+
+    /// A heap this update creates, as `H5HF_create` makes one for `params`.
+    pub fn create(params: &HeapParams, ctx: &FormatContext) -> Self {
+        Self::with_header(FractalHeapHeader::new(params, None, ctx), ctx)
+    }
+
+    fn with_header(header: FractalHeapHeader, ctx: &FormatContext) -> Self {
+        Self {
+            ctx: *ctx,
+            addr: None,
+            counts: direct_block_counts(&header),
+            overhead: direct_overhead(&header, ctx),
+            found: header.clone(),
+            header,
+            blocks: ReadableBlocks::default(),
+            cursor: 0,
+            added: Vec::new(),
+            pending: HashMap::new(),
+            huge: Ok(FoundHuge::default()),
+            huge_added: Vec::new(),
+            huge_removed: Vec::new(),
+            free_space: Ok(Vec::new()),
+            changed: false,
+        }
+    }
+
+    /// The direct block the heap's iterator names next: the one at
+    /// `man_iter_off`, or the one after a lone root direct block, which
+    /// libhdf5 leaves the iterator at zero for.
+    fn iterator_slot(&self) -> FormatResult<usize> {
+        let h = &self.header;
+        if h.table_addr == UNDEF_ADDR {
+            return Ok(0);
+        }
+        if h.curr_root_rows == 0 {
+            return Ok(1);
+        }
+        let rows = h.row_block_size.len();
+        let mut n = 0;
+        while let Some((_, off)) = nth_direct_block(h, &self.counts, 0, rows, n) {
+            if off == h.man_iter_off {
+                return Ok(n);
+            }
+            if off > h.man_iter_off {
+                break;
+            }
+            n += 1;
+        }
+        Err(FormatError::InvalidData(format!(
+            "fractal heap iterator offset {} is not at a direct block",
+            h.man_iter_off
+        )))
+    }
+
+    /// The object `id` names, whether it was in the heap or this update put
+    /// it there.
+    pub fn object<R: BlockReader>(&self, id: &[u8], reader: &mut R) -> FormatResult<Vec<u8>> {
+        if let Some(object) = self.pending.get(id) {
+            return Ok(object.clone());
+        }
+        let id = HeapId::parse(id, &self.found, &self.ctx)?;
+        self.blocks.object(&id, &self.found, &self.ctx, reader)
+    }
+
+    /// Insert `object` and return its heap ID (`H5HF_insert`).
+    pub fn insert(&mut self, object: Vec<u8>) -> FormatResult<Vec<u8>> {
+        let len = object.len();
+        if len == 0 {
+            return Err(FormatError::InvalidData(
+                "inserting an empty object into a fractal heap".into(),
+            ));
+        }
+        self.changed = true;
+        let id = if len as u64 > u64::from(self.header.max_man_size) {
+            self.insert_huge(&object)?
+        } else if len <= self.tiny_max_len() {
+            self.insert_tiny(&object)
+        } else {
+            self.insert_managed(&object)?
+        };
+        self.pending.insert(id.clone(), object);
+        Ok(id)
+    }
+
+    /// `H5HF__tiny_init`'s limit for this heap's ID length (H5HFtiny.c:98).
+    fn tiny_max_len(&self) -> usize {
+        let id_len = self.header.id_len as usize;
+        match id_len.saturating_sub(1) {
+            n if n <= TINY_LEN_SHORT => n,
+            n if n == TINY_LEN_SHORT + 1 => TINY_LEN_SHORT,
+            _ => id_len - 2,
+        }
+    }
+
+    /// `H5HF__tiny_insert` (H5HFtiny.c:146-151): the object is its own ID.
+    fn insert_tiny(&mut self, object: &[u8]) -> Vec<u8> {
+        let id_len = self.header.id_len as usize;
+        let enc = object.len() - 1;
+        let mut id = Vec::with_capacity(id_len);
+        if id_len - 1 <= TINY_LEN_SHORT + 1 {
+            id.push(ID_FLAGS_TINY | (enc & 0x0F) as u8);
+        } else {
+            id.push(ID_FLAGS_TINY | ((enc & 0x0F00) >> 8) as u8);
+            id.push((enc & 0xFF) as u8);
+        }
+        id.extend_from_slice(object);
+        id.resize(id_len, 0);
+        self.header.tiny_size += object.len() as u64;
+        self.header.tiny_nobjs += 1;
+        id
+    }
+
+    /// `H5HF__huge_insert`: the object in its own allocation, under the next
+    /// ID (`H5HF__huge_new_id`, H5HFhuge.c:233).
+    fn insert_huge(&mut self, object: &[u8]) -> FormatResult<Vec<u8>> {
+        if self.header.huge_ids_direct {
+            return Err(FormatError::UnsupportedFeature(
+                "inserting a huge object into a heap whose huge IDs are direct".into(),
+            ));
+        }
+        self.header.huge_next_id += 1;
+        let n = self.header.huge_next_id;
+        self.header.huge_nobjs += 1;
+        self.header.huge_size += object.len() as u64;
+        self.huge_added.push((n, object.to_vec()));
+        let mut id = Vec::with_capacity(self.header.id_len as usize);
+        id.push(ID_FLAGS_HUGE);
+        id.extend_from_slice(&n.to_le_bytes()[..self.header.huge_id_size as usize]);
+        id.resize(self.header.id_len as usize, 0);
+        Ok(id)
+    }
+
+    /// `H5HF__man_insert` with no free-space section to take it: into the
+    /// block this update last added while it has room, else into a new one.
+    fn insert_managed(&mut self, object: &[u8]) -> FormatResult<Vec<u8>> {
+        let len = object.len();
+        let overhead = self.overhead;
+        let room = self
+            .added
+            .last()
+            .is_some_and(|b| b.used + len <= b.size as usize - overhead);
+        if !room {
+            let min = self.min_block_size(len);
+            let (size, block_off) = self.next_block(min)?;
+            self.header.man_alloc_size += size;
+            self.added.push(AddedBlock {
+                size,
+                block_off,
+                used: 0,
+                objects: Vec::new(),
+            });
+        }
+        let block = self
+            .added
+            .last_mut()
+            .expect("a block was just made room in");
+        let at = block.used;
+        block.used += len;
+        block.objects.push((at, object.to_vec()));
+        let offset = block.block_off + (overhead + at) as u64;
+        self.header.man_nobjs += 1;
+        self.header.total_man_free = self.header.total_man_free.saturating_sub(len as u64);
+        Ok(managed_id(&self.header, offset, len as u64))
+    }
+
+    /// The smallest direct block `H5HF__man_dblock_new` takes for a request
+    /// of `request` bytes (H5HFdblock.c:337-346).
+    fn min_block_size(&self, request: usize) -> u64 {
+        let start = self.header.start_block_size;
+        let request = request as u64;
+        let mut min = if request < start {
+            start
+        } else {
+            1u64 << (1 + (63 - request.leading_zeros()))
+        };
+        if min < self.overhead as u64 + request {
+            min *= 2;
+        }
+        min
+    }
+
+    /// Free space a whole row of the doubling table adds to the heap, per
+    /// block (`row_tot_dblock_free`, H5HFhdr.c `H5HF__hdr_compute_free_space`
+    /// for an indirect row).
+    fn row_free(&self, row: usize) -> u64 {
+        let h = &self.header;
+        if row < h.max_direct_rows as usize {
+            return h.row_block_size[row] - self.overhead as u64;
+        }
+        let size = h.row_block_size[row];
+        let (mut heap, mut free, mut r) = (0u64, 0u64, 0usize);
+        while heap < size {
+            heap += h.row_block_size[r] * u64::from(h.table_width);
+            free += self.row_free(r) * u64::from(h.table_width);
+            r += 1;
+        }
+        free
+    }
+
+    /// Free space rows `from..to` of the root add.
+    fn rows_free(&self, from: usize, to: usize) -> u64 {
+        (from..to)
+            .map(|r| self.row_free(r) * u64::from(self.header.table_width))
+            .sum()
+    }
+
+    /// `H5HF__dtable_size_to_row` (H5HFdtable.c).
+    fn size_to_row(&self, size: u64) -> usize {
+        let start = self.header.start_block_size;
+        if size == start {
+            0
+        } else {
+            (size.trailing_zeros() - start.trailing_zeros()) as usize + 1
+        }
+    }
+
+    /// The next direct block of at least `min` bytes at the iterator, growing
+    /// the root to reach it and passing over smaller ones.
+    fn next_block(&mut self, min: u64) -> FormatResult<(u64, u64)> {
+        let start = self.header.start_block_size;
+        let empty = self.header.table_addr == UNDEF_ADDR && self.added.is_empty();
+        if empty && min == start {
+            self.cursor = 1;
+            self.header.man_size = start;
+            self.header.total_man_free += self.row_free(0);
+            return Ok((start, 0));
+        }
+        let max_rows = self.header.row_block_size.len();
+        if self.header.curr_root_rows == 0 {
+            let nrows = if self.header.start_root_rows == 0 {
+                max_rows
+            } else {
+                usize::from(self.header.start_root_rows).max(1 + self.size_to_row(min))
+            };
+            let direct = if empty { 0 } else { self.row_free(0) };
+            self.header.total_man_free += self.rows_free(0, nrows) - direct;
+            self.header.curr_root_rows = nrows as u16;
+            self.header.man_size = row_span(&self.header, nrows);
+            self.cursor = usize::from(!empty);
+            self.header.man_iter_off = if empty { 0 } else { start };
+        }
+        loop {
+            let Some((size, off)) =
+                nth_direct_block(&self.header, &self.counts, 0, max_rows, self.cursor)
+            else {
+                return Err(FormatError::UnsupportedFeature(
+                    "a fractal heap with no room left in its address space".into(),
+                ));
+            };
+            let rows = usize::from(self.header.curr_root_rows);
+            if off >= row_span(&self.header, rows) {
+                let min_rows = if rows < self.header.max_direct_rows as usize && min > size {
+                    1 + self.size_to_row(min)
+                } else {
+                    0
+                };
+                let grown = min_rows.max((2 * rows).min(max_rows));
+                if grown <= rows {
+                    return Err(FormatError::UnsupportedFeature(
+                        "a fractal heap whose root cannot grow".into(),
+                    ));
+                }
+                self.header.total_man_free += self.rows_free(rows, grown);
+                self.header.curr_root_rows = grown as u16;
+                self.header.man_size = row_span(&self.header, grown);
+                continue;
+            }
+            self.cursor += 1;
+            self.header.man_iter_off = off + size;
+            if size >= min {
+                return Ok((size, off));
+            }
+        }
+    }
+
+    /// Take the object `id` names out of the heap (`H5HF_remove`).
+    pub fn remove(&mut self, id: &[u8]) -> FormatResult<()> {
+        self.changed = true;
+        match HeapId::parse(id, &self.found, &self.ctx)? {
+            HeapId::Managed { length, .. } => {
+                // `H5HF__man_remove` (H5HFman.c:523).
+                self.header.man_nobjs = self.header.man_nobjs.saturating_sub(1);
+                self.header.total_man_free += length;
+            }
+            HeapId::Tiny { data } => {
+                self.header.tiny_nobjs = self.header.tiny_nobjs.saturating_sub(1);
+                self.header.tiny_size = self.header.tiny_size.saturating_sub(data.len() as u64);
+            }
+            HeapId::HugeIndirect { id } => {
+                let Some(&(_, _, len)) = self.found_huge()?.records.iter().find(|r| r.0 == id)
+                else {
+                    return Err(FormatError::InvalidData(format!(
+                        "huge object ID {id} is not in the heap's huge-object index"
+                    )));
+                };
+                self.header.huge_nobjs = self.header.huge_nobjs.saturating_sub(1);
+                self.header.huge_size = self.header.huge_size.saturating_sub(len);
+                self.huge_removed.push(id);
+            }
+            HeapId::HugeDirect { .. } => {
+                return Err(FormatError::UnsupportedFeature(
+                    "removing a huge object whose ID is direct".into(),
+                ))
+            }
+        }
+        Ok(())
+    }
+
+    fn found_huge(&self) -> FormatResult<&FoundHuge> {
+        self.huge.as_ref().map_err(|e| {
+            FormatError::InvalidData(format!("the huge-object index does not read: {e}"))
+        })
+    }
+
+    /// Every extent the heap occupies, for `H5HF_delete`: the header, each
+    /// block its doubling table names, its huge objects and their index, and
+    /// its free-space manager.
+    pub fn extents(&self) -> FormatResult<Vec<(u64, u64)>> {
+        let Some(addr) = self.addr else {
+            return Ok(Vec::new());
+        };
+        let mut extents = vec![(addr, self.found.encoded_size(&self.ctx) as u64)];
+        for child in self.blocks.children()? {
+            let len = match child.nrows {
+                Some(nrows) => indirect_len(&self.found, &self.ctx, nrows as usize),
+                None if child.block_off == 0 && self.found.curr_root_rows == 0 => {
+                    self.found.start_block_size
+                }
+                None => child.size,
+            };
+            extents.push((child.addr, len));
+        }
+        let huge = self.found_huge()?;
+        extents.extend(huge.records.iter().map(|&(_, addr, len)| (addr, len)));
+        extents.extend(huge.index.iter().copied());
+        extents.extend(self.free_space.as_ref().map_err(|e| {
+            FormatError::InvalidData(format!("the free-space manager does not read: {e}"))
+        })?);
+        Ok(extents)
+    }
+
+    /// Lay out what this update changed: its new direct blocks, the indirect
+    /// blocks over them, the huge objects and their index, and the header.
+    /// `None` when nothing changed.
+    pub fn finish(mut self, alloc: &mut dyn FnMut(u64) -> u64) -> FormatResult<Option<HeapWrite>> {
+        if !self.changed {
+            return Ok(None);
+        }
+        let ctx = self.ctx;
+        let addr = match self.addr {
+            Some(addr) => addr,
+            None => alloc(self.header.encoded_size(&ctx) as u64),
+        };
+        let mut writes = Vec::new();
+        let mut frees = Vec::new();
+        if !self.added.is_empty() {
+            let children = self.blocks.children()?.to_vec();
+            let mut entries: HashMap<u64, DirectEntry> = children
+                .iter()
+                .filter(|c| c.nrows.is_none())
+                .map(|c| {
+                    let entry = DirectEntry {
+                        addr: c.addr,
+                        len: 0,
+                        mask: 0,
+                    };
+                    (c.block_off, entry)
+                })
+                .collect();
+            for block in &self.added {
+                let block_addr = alloc(block.size);
+                let mut image =
+                    direct_prefix(&self.header, &ctx, addr, block.block_off, block.size);
+                for (at, object) in &block.objects {
+                    let from = self.overhead + at;
+                    image[from..from + object.len()].copy_from_slice(object);
+                }
+                finish_direct_block(&self.header, &ctx, &mut image, block.size as usize);
+                entries.insert(
+                    block.block_off,
+                    DirectEntry {
+                        addr: block_addr,
+                        len: 0,
+                        mask: 0,
+                    },
+                );
+                writes.push(HeapBlock {
+                    addr: block_addr,
+                    len: block.size,
+                    image,
+                });
+            }
+            let rows = usize::from(self.header.curr_root_rows);
+            if rows == 0 {
+                self.header.table_addr = entries[&0].addr;
+            } else {
+                let indirect: Vec<HeapChild> =
+                    children.into_iter().filter(|c| c.nrows.is_some()).collect();
+                let mut builder = HeapBuilder {
+                    ctx: &ctx,
+                    header_addr: addr,
+                    alloc,
+                    blocks: Vec::new(),
+                    reuse: indirect
+                        .iter()
+                        .map(|c| ((c.block_off, c.nrows.unwrap_or(0) as usize), c.addr))
+                        .collect(),
+                };
+                self.header.table_addr = builder.encode_indirect(&self.header, &entries, 0, rows);
+                for c in &indirect {
+                    let nrows = c.nrows.unwrap_or(0) as usize;
+                    if builder.reuse.contains_key(&(c.block_off, nrows)) {
+                        frees.push((c.addr, indirect_len(&self.found, &ctx, nrows)));
+                    }
+                }
+                writes.extend(builder.blocks);
+            }
+        }
+        if !self.huge_added.is_empty() || !self.huge_removed.is_empty() {
+            let FoundHuge { records, index } = self.found_huge()?;
+            let mut kept: Vec<(u64, u64, u64)> = Vec::new();
+            for &(id, at, len) in records {
+                if self.huge_removed.contains(&id) {
+                    frees.push((at, len));
+                } else {
+                    kept.push((id, at, len));
+                }
+            }
+            for (id, object) in &self.huge_added {
+                let at = alloc(object.len() as u64);
+                writes.push(HeapBlock {
+                    addr: at,
+                    len: object.len() as u64,
+                    image: object.clone(),
+                });
+                kept.push((*id, at, object.len() as u64));
+            }
+            frees.extend(index.iter().copied());
+            kept.sort_by_key(|r| r.0);
+            let sa = ctx.sizeof_addr as usize;
+            let ss = ctx.sizeof_size as usize;
+            let mut records = Vec::with_capacity(kept.len() * (sa + ss + ss));
+            for &(id, at, len) in &kept {
+                records.extend_from_slice(&at.to_le_bytes()[..sa]);
+                records.extend_from_slice(&len.to_le_bytes()[..ss]);
+                records.extend_from_slice(&id.to_le_bytes()[..ss]);
+            }
+            self.header.huge_bt2_addr = if kept.is_empty() {
+                UNDEF_ADDR
+            } else {
+                let mut builder = HeapBuilder {
+                    ctx: &ctx,
+                    header_addr: addr,
+                    alloc,
+                    blocks: Vec::new(),
+                    reuse: HashMap::new(),
+                };
+                let bt2 = builder.huge_index(BT2_TYPE_FHEAP_HUGE_INDIR, sa + ss + ss, &records);
+                writes.extend(builder.blocks);
+                bt2
+            };
+        }
+        let image = self.header.encode(&ctx);
+        writes.push(HeapBlock {
+            addr,
+            len: image.len() as u64,
+            image,
+        });
+        Ok(Some(HeapWrite {
+            addr,
+            writes,
+            frees,
+        }))
+    }
+}
+
+/// `H5HF_TINY_LEN_SHORT` (H5HFtiny.c:41).
+const TINY_LEN_SHORT: usize = 16;
+
+/// Heap ID flag byte for a "tiny" object (`H5HF_ID_TYPE_TINY`).
+const ID_FLAGS_TINY: u8 = 0x20;
+
+/// On-disk length of an unfiltered indirect block of `nrows` rows
+/// (`H5HF_MAN_INDIRECT_SIZE`).
+fn indirect_len(header: &FractalHeapHeader, ctx: &FormatContext, nrows: usize) -> u64 {
+    let sa = ctx.sizeof_addr as u64;
+    let entries = nrows as u64 * u64::from(header.table_width);
+    (4 + 1 + sa + u64::from(header.heap_off_size) + 4) + entries * sa
 }
 
 #[cfg(test)]

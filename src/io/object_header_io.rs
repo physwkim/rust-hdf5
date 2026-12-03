@@ -29,8 +29,7 @@ use crate::format::messages::datatype::{DatatypeMessage, DatatypeNodeVersion};
 use crate::format::messages::shared::{MessageStorage, MSG_FLAG_SHARED};
 use crate::format::messages::MSG_FLAG_SHAREABLE;
 use crate::format::messages::{
-    MSG_ATTRIBUTE, MSG_DATASPACE, MSG_DATATYPE, MSG_LINK, MSG_LINK_INFO, MSG_NULL,
-    MSG_OBJ_HEADER_CONTINUATION, MSG_SYMBOL_TABLE,
+    MSG_ATTRIBUTE, MSG_DATASPACE, MSG_DATATYPE, MSG_NULL, MSG_OBJ_HEADER_CONTINUATION,
 };
 use crate::format::object_header::{
     decode_chunk_messages, sharable_message, ObjectHeader, ObjectHeaderMessage,
@@ -432,57 +431,57 @@ pub(crate) fn stored_link_count(
 /// What the object at `addr` holds of the file's shared-message table.
 #[derive(Debug, Clone, Default)]
 pub(crate) struct SharedMessageUse {
-    /// It holds something an index counts: a pointer into the heap, in either
-    /// form below, or a first copy an index records where it stands
-    /// (`H5O_MSG_FLAG_SHAREABLE`, H5SM.c:1400 at eeba6ab8). A header that
-    /// does stops matching the table it was counted in once it is rewritten
-    /// or freed.
-    pub(crate) holds: bool,
-    /// Why it cannot keep its bytes across a rewrite of the table, or `None`
-    /// when it can.
-    ///
-    /// A rewritten table reassigns every heap ID in the file, so an object
-    /// left untouched must be one that names no heap object. Two things
-    /// disqualify it:
-    ///
-    /// * It resolves something through the heap. Both forms libhdf5 stores
-    ///   count — a whole message replaced by a pointer
-    ///   (`H5O_MSG_FLAG_SHARED`), and the datatype or dataspace of an
-    ///   attribute, whose pointer sits inside the attribute body and is
-    ///   flagged there instead (`H5O_ATTR_FLAG_TYPE_SHARED` /
-    ///   `H5O_ATTR_FLAG_SPACE_SHARED`). Dense attribute storage keeps its
-    ///   bytes with the header and holds both forms too. A pointer to a
-    ///   *committed* object header is not one of these: it names an object,
-    ///   not a heap object, and survives the heap being rebuilt.
-    /// * It names other objects. Everything below a preserved group keeps its
-    ///   bytes with it, and the reopen never walked that subtree — the object
-    ///   is preserved precisely because the walk could not model it — so
-    ///   nothing here can say whether anything down there shares.
-    pub(crate) blocks_rebuild: Option<&'static str>,
     /// What its own messages hold of the table, as [`held_shares`] lists it.
     pub(crate) shares: Vec<HeldShare>,
+    /// What its dense attribute storage holds of it; nothing when that storage
+    /// does not read.
+    pub(crate) dense_shares: Vec<HeldShare>,
     /// Its messages of a shareable class, as stored.
     pub(crate) stored: Vec<ObjectHeaderMessage>,
 }
 
-/// One thing an object header's messages hold of the shared-message table.
-/// The table counts each of them, so a rewrite that holds the same list
-/// leaves the table as it is.
+/// One thing an object holds of the shared-message table, which the record it
+/// is in counts once.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub(crate) enum HeldShare {
-    /// A message stored as a pointer to a heap object (`H5O_MSG_FLAG_SHARED`).
+    /// A pointer to a heap object, by the class it is a message of: a message
+    /// stored as one (`H5O_MSG_FLAG_SHARED`), or the datatype or dataspace
+    /// field of an attribute stored literally (`H5O_ATTR_FLAG_TYPE_SHARED` /
+    /// `H5O_ATTR_FLAG_SPACE_SHARED`).
     Pointer(u16, [u8; SOHM_HEAP_ID_LEN]),
-    /// A pointer in the datatype or dataspace field of an attribute stored
-    /// literally, by the class of that field.
-    Nested(u16, [u8; SOHM_HEAP_ID_LEN]),
     /// A first copy an index records where it stands
-    /// (`H5O_MSG_FLAG_SHAREABLE`), by class and body.
-    InPlace(u16, Vec<u8>),
+    /// (`H5O_MSG_FLAG_SHAREABLE`): its class, its place among the header's
+    /// messages of that class (`H5O_mesg_loc_t.index`), and its body as stored.
+    InPlace(u16, u16, Vec<u8>),
 }
 
-/// What `messages` hold of the shared-message table, sorted.
+/// What `messages` hold of the shared-message table.
 pub(crate) fn held_shares(
     messages: &[ObjectHeaderMessage],
+    ctx: &crate::format::FormatContext,
+) -> Vec<HeldShare> {
+    let mut held = Vec::new();
+    let mut seq: std::collections::HashMap<u16, u16> = std::collections::HashMap::new();
+    for m in messages {
+        let at = seq.entry(m.msg_type).or_default();
+        let index = *at;
+        *at += 1;
+        if m.stored_shared() || m.msg_type == MSG_ATTRIBUTE {
+            held.extend(message_shares(m.msg_type, m.stored_shared(), &m.data, ctx));
+        }
+        if m.flags & MSG_FLAG_SHAREABLE != 0 {
+            held.push(HeldShare::InPlace(m.msg_type, index, m.data.clone()));
+        }
+    }
+    held
+}
+
+/// The heap pointers a `msg_type` message holds: itself, when `shared` and
+/// in the heap, else an attribute's shared fields.
+pub(crate) fn message_shares(
+    msg_type: u16,
+    shared: bool,
+    data: &[u8],
     ctx: &crate::format::FormatContext,
 ) -> Vec<HeldShare> {
     let heap_id = |bytes: &[u8]| {
@@ -491,28 +490,24 @@ pub(crate) fn held_shares(
             .filter(|p| p.location == SharedLocation::Sohm)
             .map(|p| p.heap_id)
     };
-    let mut held = Vec::new();
-    for m in messages {
-        if m.stored_shared() {
-            held.extend(heap_id(&m.data).map(|id| HeldShare::Pointer(m.msg_type, id)));
-        } else if m.msg_type == MSG_ATTRIBUTE {
-            for (class, field) in [MSG_DATATYPE, MSG_DATASPACE]
-                .into_iter()
-                .zip(shared_attribute_fields(&m.data))
-            {
-                held.extend(
-                    field
-                        .and_then(heap_id)
-                        .map(|id| HeldShare::Nested(class, id)),
-                );
-            }
-        }
-        if m.flags & MSG_FLAG_SHAREABLE != 0 {
-            held.push(HeldShare::InPlace(m.msg_type, m.data.clone()));
-        }
+    if shared {
+        return heap_id(data)
+            .map(|id| HeldShare::Pointer(msg_type, id))
+            .into_iter()
+            .collect();
     }
-    held.sort();
-    held
+    if msg_type != MSG_ATTRIBUTE {
+        return Vec::new();
+    }
+    [MSG_DATATYPE, MSG_DATASPACE]
+        .into_iter()
+        .zip(shared_attribute_fields(data))
+        .filter_map(|(class, field)| {
+            field
+                .and_then(heap_id)
+                .map(|id| HeldShare::Pointer(class, id))
+        })
+        .collect()
 }
 
 /// [`SharedMessageUse`] of the object at `addr`.
@@ -522,37 +517,6 @@ pub(crate) fn shared_message_use(
     addr: u64,
 ) -> IoResult<SharedMessageUse> {
     let (header, _, format) = read_header_chain(handle, meta, addr)?;
-    let in_heap = |bytes: &[u8]| {
-        SharedMessagePointer::decode(bytes, &meta.ctx)
-            .is_ok_and(|p| p.location == SharedLocation::Sohm)
-    };
-    let mut found = SharedMessageUse {
-        shares: held_shares(&header.messages, &meta.ctx),
-        stored: header
-            .messages
-            .iter()
-            .filter(|m| sharable_message(m.msg_type))
-            .cloned()
-            .collect(),
-        ..SharedMessageUse::default()
-    };
-    let blocks = |found: &mut SharedMessageUse, why| {
-        found.holds = true;
-        found.blocks_rebuild.get_or_insert(why);
-    };
-    for msg in &header.messages {
-        if msg.stored_shared() && in_heap(&msg.data) {
-            blocks(&mut found, "holds a shared object header message");
-        }
-        if msg.flags & MSG_FLAG_SHAREABLE != 0 {
-            found.holds = true;
-        }
-        if matches!(msg.msg_type, MSG_LINK | MSG_LINK_INFO | MSG_SYMBOL_TABLE) {
-            found
-                .blocks_rebuild
-                .get_or_insert("names objects of its own, which would keep their bytes with it");
-        }
-    }
     let dense = AttrForm::of(&header, format, &meta.ctx).and_then(|form| match form {
         AttrForm::Dense(info) => handle.load_metadata(|| {
             read_dense_attribute_records(&info, &meta.ctx, &mut HandleBlockReader { handle })?
@@ -560,37 +524,24 @@ pub(crate) fn shared_message_use(
         }),
         AttrForm::Compact => Ok(Vec::new()),
     });
-    let Ok(dense) = dense else {
-        blocks(
-            &mut found,
-            "holds attribute storage this writer cannot read",
-        );
-        return Ok(found);
-    };
-    let attributes = header
-        .messages
-        .iter()
-        .filter(|m| m.msg_type == MSG_ATTRIBUTE)
-        .map(|m| (m.stored_shared(), m.data.as_slice()))
-        .chain(dense.iter().map(|r| (r.shared, r.stored.as_slice())));
-    for (shared, stored) in attributes {
-        if shared && in_heap(stored) {
-            blocks(&mut found, "holds a shared object header message");
-        }
-        if !shared
-            && shared_attribute_fields(stored)
-                .into_iter()
-                .flatten()
-                .any(in_heap)
-        {
-            blocks(
-                &mut found,
-                "holds an attribute whose datatype or dataspace is a shared object header \
-                 message",
-            );
-        }
-    }
-    Ok(found)
+    let dense_shares = dense
+        .map(|records| {
+            records
+                .iter()
+                .flat_map(|r| message_shares(MSG_ATTRIBUTE, r.shared, &r.stored, &meta.ctx))
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(SharedMessageUse {
+        shares: held_shares(&header.messages, &meta.ctx),
+        dense_shares,
+        stored: header
+            .messages
+            .iter()
+            .filter(|m| sharable_message(m.msg_type))
+            .cloned()
+            .collect(),
+    })
 }
 
 /// The object header address of the committed (named) datatype the object at

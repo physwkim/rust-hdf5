@@ -12,20 +12,23 @@ shared message through only the block holding it.
 h5py has no binding for H5Pset_shared_mesg_*, so they are called through
 ctypes on the libhdf5 h5py loaded.
 
+With a path argument, prints what libhdf5 reads of every group's attributes.
+Without one, also replays `tests/sohm_heap_block_rw.rs`'s session through
+libhdf5 on a copy and prints that report, which is the test's expectation.
+
 Regenerate with:  python3 gen_sohm_heap_block.py  (from this dir)
 Requires h5py (libhdf5, linked as a shared library).
 """
 import ctypes
 import os
 import re
+import shutil
 import struct
 import sys
 
 import h5py
 import numpy as np
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from gen_unread_links import smash  # noqa: E402
 
 NAME = "sohm_heap_block.h5"
 COUNT = 30
@@ -43,6 +46,9 @@ def libhdf5():
 
 
 def main():
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from gen_unread_links import smash
+
     lib = libhdf5()
     fcpl = h5py.h5p.create(h5py.h5p.FILE_CREATE)
     fcpl.set_obj_track_times(False)
@@ -70,7 +76,30 @@ def main():
     assert len(blocks) >= 3, blocks
     smash(b, blocks[1][1], b"FHDB")
     open(NAME, "wb").write(b)
+    shutil.copy(NAME, "tmp.h5")
+    with h5py.File("tmp.h5", "r+") as f:
+        session(f)
+    report("tmp.h5")
+    os.remove("tmp.h5")
+
+
+def session(f):
+    f["g00"].attrs["b"] = np.array([77], dtype="<i8")
+    f.create_group("h").attrs["a"] = np.arange(16, dtype="<i8") + 99000
+    del f["g01"]
+
+
+def report(path):
+    with h5py.File(path, "r") as f:
+        for name in sorted(f):
+            try:
+                print(name, [(k, v.tolist()) for k, v in sorted(f[name].attrs.items())])
+            except (OSError, RuntimeError):
+                print(name, "unreadable")
 
 
 if __name__ == "__main__":
-    main()
+    if len(sys.argv) > 1:
+        report(sys.argv[1])
+    else:
+        main()

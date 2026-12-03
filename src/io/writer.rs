@@ -76,6 +76,7 @@ use crate::format::sohm::{
     type_flag, SharedMessagePointer, SohmMasterTable, MAX_SOHM_INDEXES, SOHM_HEAP_ID_LEN,
     SOHM_POINTER_HEAP_ID_AT,
 };
+use crate::format::sohm_update::FoundIndex;
 use crate::format::sohm_write::{
     build_shared_messages, NestedShare, SharedMessage, SohmIndexContent, SohmIndexSpec,
 };
@@ -88,6 +89,7 @@ use crate::io::allocator::{FileAllocator, FreeBlock};
 use crate::io::chunk_lookup::ChunkRecord;
 use crate::io::file_handle::FileHandle;
 use crate::io::hyperslab::{for_each_contiguous_run, for_each_dual_run};
+use crate::io::object_header_io::{message_shares, HeldShare};
 use crate::io::reader::{
     resolve_link_value, CommittedDatatypeInfo, DatasetMessages, Hdf5Reader, HeldChunkCache,
     LinkClass, LiveFile, ObjectAttributes, ReferenceStamps, SessionNames, Stamps,
@@ -3517,19 +3519,6 @@ struct PreservedEntry {
     kind: PreservedKind,
 }
 
-impl PreservedEntry {
-    /// The link's path, without a leading `/`, its name's bytes escaped
-    /// where they are not UTF-8.
-    fn path(&self) -> String {
-        let name = String::from_utf8(self.link.name.clone())
-            .unwrap_or_else(|e| e.as_bytes().escape_ascii().to_string());
-        match self.group.as_str() {
-            "" => name,
-            group => format!("{group}/{name}"),
-        }
-    }
-}
-
 /// What a reopen can do with one object it reached.
 ///
 /// A header rewrite emits a modelled object out of the registry, so the
@@ -5855,54 +5844,114 @@ struct SohmState {
     /// What `share_message` does to an eligible message right now.
     phase: Slot<SohmPhase>,
     /// The master table the file holds, by address and index headers: the
-    /// one a reopen found until a finalize replaces it, then the one a
-    /// finalize laid out. A read of a header close leaves in place resolves
+    /// one a reopen found, as this session's finalizes change it, or the one
+    /// a finalize laid out. A read of a header close leaves in place resolves
     /// its pointers through it. `None` while the next finalize is to lay one
     /// out, which is also the once-only latch on the layout: a second
     /// finalize keeps the table the first one published, and
     /// [`Hdf5Writer::write_superblock_extension`] reads it to name that table
     /// in the extension.
     table: Slot<Option<(u64, SohmMasterTable)>>,
-    /// What the reopen knew of the table it found, while that table is still
-    /// the file's; see [`FoundTable`].
+    /// What the session knows of the table a reopen found, which a finalize
+    /// changes record by record; see [`FoundTable`].
     found: Slot<Option<Box<FoundTable>>>,
-    /// The blocks of the found table — the master table and each index's
-    /// heap and index structure — once a finalize decided to replace it,
-    /// taken by the layout that does.
-    ///
-    /// The table is laid out whole from the whole message set, so a finalize
-    /// replaces it rather than inserting into it, and every header holding a
-    /// pointer into the old one is rewritten in the same finalize
-    /// ([`Hdf5Writer::rebuilds_shared_messages`]).
-    superseded: Slot<Vec<(u64, u64)>>,
 }
 
-/// A reopen's table, kept as found, by address, until a finalize frees a
-/// header counted in it or writes one holding anything of it other than what
-/// that header held ([`Hdf5Writer::settle_shared_message_table`]). libhdf5
-/// inserts into and deletes from the table it found (`H5SM_try_share`,
-/// `H5SM_delete`); a session that changes no shared message leaves it as it
-/// is.
+/// A reopen's table, which libhdf5 changes only as a header offers a message
+/// to an index (`H5SM_try_share`, H5SM.c:1041 at eeba6ab8) and as one drops
+/// or frees a message counted there (`H5SM_delete`, H5SM.c:1522): a record
+/// is added, its count changes, or it goes, and everything else stays where
+/// it is. A finalize does the same over the headers it writes and frees
+/// ([`Hdf5Writer::update_found_table`]).
 #[derive(Default)]
 struct FoundTable {
-    /// The headers the writer models whose reopen found them holding
-    /// something an index counts ([`SharedMessageUse::holds`]), with what
-    /// their own messages hold of it, `None` for one that did not read.
-    ///
-    /// [`SharedMessageUse::holds`]: crate::io::object_header_io::SharedMessageUse::holds
-    holders: HashMap<u64, Option<Vec<crate::io::object_header_io::HeldShare>>>,
-    /// The same of the objects kept by their bytes, which close rewrites only
-    /// to take an attribute ([`Hdf5Writer::adopted`]).
-    kept_holders: HashMap<u64, Option<Vec<crate::io::object_header_io::HeldShare>>>,
-    /// The stored messages of a shareable class of each header the writer
-    /// models, by address.
+    /// What each header the table counts something of holds, by address, its
+    /// dense attribute storage apart; one that did not read counts as
+    /// holding nothing, which leaves what it holds counted.
+    holders: HashMap<u64, FoundHolder>,
+    /// The stored messages of a shareable class of each header the reopen
+    /// read, by address.
     forms: std::sync::Arc<HashMap<u64, Vec<ObjectHeaderMessage>>>,
-    /// Why a table laid out afresh would break an object the reopen kept by
-    /// its bytes. The set of those objects is fixed from the reopen on.
-    kept_blockers: Vec<String>,
-    /// The same, by committed type, which counts while the type is still in
-    /// the file.
-    type_blockers: Vec<(usize, String)>,
+    /// This finalize's: each committed type's header address as the table
+    /// knows it, taken before any is placed.
+    type_addrs: Vec<u64>,
+    /// This finalize's: the headers it writes, by what writes them, with the
+    /// address the table knows each at.
+    written: Vec<(HeaderRewrite, u64)>,
+    /// This finalize's: what the headers it writes or frees held, by the
+    /// address the table knows each at.
+    released: HashMap<u64, Vec<HeldShare>>,
+    /// This finalize's: the address the table knows a header at, by the one
+    /// it moved to.
+    aliases: HashMap<u64, u64>,
+    /// This finalize's: the addresses the table knows a header at that no
+    /// longer hold it, freed or moved off.
+    vacated: HashSet<u64>,
+    /// This finalize's: each index, read the first time it is asked about.
+    indexes: Vec<Option<FoundIndex>>,
+    /// This finalize's: whether a body of a class is in the table as found.
+    lookups: HashMap<(u16, Vec<u8>), bool>,
+}
+
+/// What a header holds of a found table.
+#[derive(Default)]
+struct FoundHolder {
+    /// Its own messages'.
+    header: Vec<HeldShare>,
+    /// Its dense attribute storage's.
+    dense: Vec<HeldShare>,
+}
+
+/// The body of message `index` of class `msg_type` in the header at `addr`,
+/// from that header's stored messages under the address the found table
+/// knows it by, which `aliases` gives for one that moved.
+fn stored_body(
+    forms: &HashMap<u64, Vec<ObjectHeaderMessage>>,
+    aliases: &HashMap<u64, u64>,
+    msg_type: u16,
+    addr: u64,
+    index: u16,
+) -> crate::format::FormatResult<Vec<u8>> {
+    let was = aliases.get(&addr).copied().unwrap_or(addr);
+    forms
+        .get(&was)
+        .and_then(|stored| {
+            stored
+                .iter()
+                .filter(|m| m.msg_type == msg_type)
+                .nth(usize::from(index))
+        })
+        .map(|m| m.data.clone())
+        .ok_or_else(|| {
+            crate::format::FormatError::InvalidData(format!(
+                "a shared-message record names message {index} of class {msg_type:#x} in the \
+                 object header at {addr:#x}, which holds none the reopen read"
+            ))
+        })
+}
+
+impl FoundTable {
+    /// Record what the header at `addr` was read holding, and its stored
+    /// messages in `forms`.
+    fn hold(
+        &mut self,
+        addr: u64,
+        found: crate::io::object_header_io::SharedMessageUse,
+        forms: &mut HashMap<u64, Vec<ObjectHeaderMessage>>,
+    ) {
+        forms.insert(addr, found.stored);
+        if found.shares.is_empty() && found.dense_shares.is_empty() {
+            self.holders.remove(&addr);
+        } else {
+            self.holders.insert(
+                addr,
+                FoundHolder {
+                    header: found.shares,
+                    dense: found.dense_shares,
+                },
+            );
+        }
+    }
 }
 
 /// The passes `share_message` runs in, and the state between them.
@@ -5937,15 +5986,6 @@ enum SohmPhase {
         /// The header each first copy stays literal in (`H5SM_IN_OH`).
         kept: HashMap<(u16, Vec<u8>), u64>,
     },
-    /// Writing over the table a reopen found, which only `H5SM_try_share`
-    /// and `H5SM_delete` change: a message a header held and the session
-    /// did not change is written back as stored ([`Hdf5Writer::found_form`]),
-    /// and `offered` says whether anything else reached an index.
-    Found {
-        /// Each header's stored messages of a shareable class, by address.
-        forms: std::sync::Arc<HashMap<u64, Vec<ObjectHeaderMessage>>>,
-        offered: bool,
-    },
 }
 
 /// Every body a pass has offered to an index so far, from any owner: a body
@@ -5962,8 +6002,7 @@ enum SohmPhase {
 /// rather than writing.
 type FirstCopies = std::collections::HashSet<(u16, Vec<u8>)>;
 
-/// The source of a header a finalize writes, for
-/// [`Hdf5Writer::rewrites_change_table`].
+/// The source of a header a finalize writes.
 #[derive(Debug, Clone, Copy)]
 enum HeaderRewrite {
     Dataset(usize),
@@ -5971,6 +6010,18 @@ enum HeaderRewrite {
     Root,
     Type(usize),
     Adopted(usize),
+}
+
+impl HeaderRewrite {
+    fn attr_scope(self) -> AttrScope {
+        match self {
+            Self::Dataset(i) => AttrScope::Dataset(i),
+            Self::Group(gi) => AttrScope::Group(gi),
+            Self::Root => AttrScope::Root,
+            Self::Type(t) => AttrScope::Datatype(t),
+            Self::Adopted(k) => AttrScope::Kept(k),
+        }
+    }
 }
 
 /// The object header a message is being written into — `H5SM_try_share`'s
@@ -6002,7 +6053,6 @@ impl SohmState {
             phase: Slot::new(SohmPhase::Idle, epoch),
             found: Slot::new(found.is_some().then(Box::default), epoch),
             table: Slot::new(found, epoch),
-            superseded: Slot::new(Vec::new(), epoch),
         }
     }
 
@@ -6019,6 +6069,16 @@ impl SohmState {
             .enumerate()
             .find(|(_, spec)| spec.mesg_types & flag != 0)?;
         (body_len as u64 >= u64::from(spec.min_mesg_size)).then_some(at)
+    }
+
+    /// The index whose type mask covers `msg_type`, which is the one a
+    /// pointer to a heap object of that class resolves through
+    /// (`H5SM__get_index`).
+    fn index_of_class(&self, msg_type: u16) -> Option<usize> {
+        let flag = type_flag(msg_type)?;
+        self.indexes
+            .iter()
+            .position(|spec| spec.mesg_types & flag != 0)
     }
 
     /// Whether any index takes attribute messages, which is what makes the
@@ -7213,260 +7273,129 @@ impl Hdf5Writer {
             .is_some_and(|s| s.table.lock().is_none())
     }
 
-    /// Decide, before this finalize writes anything, whether it keeps the
-    /// table a reopen found or lays one out afresh in its place. libhdf5
-    /// changes a table as a header drops a message counted in it or is freed
-    /// (`H5SM_delete`) and as a header offers a message to an index
-    /// (`H5SM_try_share`), so this replaces the found one exactly then. The
-    /// replacement needs the whole of the old table read and every header
-    /// pointing into it rewritable, so a file whose heap does not read, or
-    /// whose kept objects hold heap IDs, refuses here, and only when its
-    /// session changes a shared message.
-    fn settle_shared_message_table(&self) -> IoResult<()> {
+    /// Open this finalize's pass over the table a reopen found. From here to
+    /// the end of the finalize a header builder writes what the session left
+    /// as found as it is stored ([`found_form`](Self::found_form)), committed
+    /// types included, and measures the rest as
+    /// [`share_message`](Self::share_message) offers it.
+    fn open_found_table(&self) {
         let Some(sohm) = self.sohm.as_deref() else {
-            return Ok(());
+            return;
         };
-        let Some(found) = sohm.found.lock().take() else {
-            return Ok(());
-        };
-        let replace = self.replaces_found_table(&found);
-        let blocks = match replace {
-            Ok(false) => Ok(None),
-            Ok(true) => self.found_table_blocks(sohm, &found).map(Some),
-            Err(e) => Err(e),
-        };
-        match blocks {
-            Ok(Some(blocks)) => {
-                *sohm.superseded.lock() = blocks;
-                *sohm.table.lock() = None;
-                // The table laid out afresh reassigns every heap ID a dense
-                // attribute record holds. A committed type's hold none: its
-                // attributes are offered to no index, and a type holding a
-                // heap ID refuses the replacement above.
-                let scopes: Vec<AttrScope> = self.dense_attributes.lock().keys().copied().collect();
-                for scope in scopes {
-                    if !matches!(scope, AttrScope::Datatype(_)) {
-                        self.reattribute(scope);
-                    }
-                }
-                Ok(())
-            }
-            Ok(None) => {
-                *sohm.found.lock() = Some(found);
-                Ok(())
-            }
-            Err(e) => {
-                *sohm.found.lock() = Some(found);
-                Err(e)
-            }
-        }
-    }
-
-    /// Whether this finalize changes the table the reopen found: it frees a
-    /// header counted there, or writes one holding anything of it other than
-    /// what that header held.
-    fn replaces_found_table(&self, found: &FoundTable) -> IoResult<bool> {
-        let kept = self.headers_left_in_place();
-        let written = self.headers_written(&kept);
-        let rewritten: HashSet<u64> = written.iter().map(|&(addr, _)| addr).collect();
-        if found
-            .holders
-            .keys()
-            .any(|addr| !kept.contains(addr) && !rewritten.contains(addr))
-        {
-            return Ok(true);
-        }
-        self.rewrites_change_table(found, &written)
-    }
-
-    /// The blocks of the found table, for the finalize that replaces it, or
-    /// why it cannot be replaced.
-    fn found_table_blocks(
-        &self,
-        sohm: &SohmState,
-        found: &FoundTable,
-    ) -> IoResult<Vec<(u64, u64)>> {
-        let refused = |why: &str| Err(crate::io::IoError::Unsupported(why.to_string()));
-        if let Some(why) = found.kept_blockers.first() {
-            return refused(why);
-        }
-        for (t, why) in &found.type_blockers {
-            if self.committed_datatype_refcount(*t) != 0 {
-                return refused(why);
-            }
-        }
-        let Some((addr, table)) = sohm.table.lock().clone() else {
-            return Err(crate::io::IoError::InvalidState(
-                "a found shared-message table with no address".into(),
-            ));
-        };
-        self.shared_message_table_blocks(addr, &table)
-            .or_else(|e| refused(&format!("cannot lay the shared-message table out afresh: the one the file holds does not read: {e}")))
-    }
-
-    /// The headers of the objects the writer models that this finalize leaves
-    /// where they are, the found table kept: a live group's or the root's
-    /// that is clean, a committed type's still in the file that is clean, and
-    /// a dataset's [`rewritten_datasets`](Self::rewritten_datasets) leaves,
-    /// counting every rewritten type as one that moves.
-    fn headers_left_in_place(&self) -> HashSet<u64> {
-        let mut kept = HashSet::new();
-        let count = self.committed_datatypes.lock().len();
-        let mut rewritten_types = HashSet::new();
-        for t in 0..count {
-            let addr = self.committed_datatypes.lock()[t].addr();
-            if self.committed_datatype_refcount(t) != 0 && self.header_clean(addr) {
-                kept.insert(addr);
-            } else {
-                rewritten_types.insert(t);
-            }
-        }
-        let rewritten: HashSet<usize> = self
-            .rewritten_datasets(&rewritten_types)
-            .into_iter()
-            .collect();
-        for i in 0..self.dataset_count() {
-            let (deleted, addr) = {
-                let ds = self.ds(i);
-                let m = ds.lock();
-                (m.deleted, m.obj_header_addr)
-            };
-            if !deleted && !rewritten.contains(&i) {
-                kept.insert(addr);
-            }
-        }
-        for gi in 0..self.group_count() {
-            let (deleted, addr) = {
-                let g = self.grp(gi);
-                let g = g.lock();
-                (g.deleted, g.obj_header_addr)
-            };
-            if !deleted && self.header_clean(addr) {
-                kept.insert(addr);
-            }
-        }
-        let root = self.scope_header_addr(LinkScope::Root);
-        if self.header_clean(root) {
-            kept.insert(root);
-        }
-        kept
-    }
-
-    /// The headers this finalize writes, the found table kept, by the address
-    /// each has on disk: every object [`headers_left_in_place`] leaves out but
-    /// a deleted one, and each object kept by its bytes that takes an
-    /// attribute.
-    ///
-    /// [`headers_left_in_place`]: Self::headers_left_in_place
-    fn headers_written(&self, kept: &HashSet<u64>) -> Vec<(u64, HeaderRewrite)> {
-        let mut written = Vec::new();
-        for i in 0..self.dataset_count() {
-            let (deleted, addr) = {
-                let ds = self.ds(i);
-                let m = ds.lock();
-                (m.deleted, m.obj_header_addr)
-            };
-            if !deleted && !kept.contains(&addr) {
-                written.push((addr, HeaderRewrite::Dataset(i)));
-            }
-        }
-        for gi in 0..self.group_count() {
-            let (deleted, addr) = {
-                let g = self.grp(gi);
-                let g = g.lock();
-                (g.deleted, g.obj_header_addr)
-            };
-            if !deleted && !kept.contains(&addr) {
-                written.push((addr, HeaderRewrite::Group(gi)));
-            }
-        }
-        let root = self.scope_header_addr(LinkScope::Root);
-        if !kept.contains(&root) {
-            written.push((root, HeaderRewrite::Root));
-        }
-        let count = self.committed_datatypes.lock().len();
-        for t in 0..count {
-            let addr = self.committed_datatypes.lock()[t].addr();
-            if self.committed_datatype_refcount(t) != 0 && !kept.contains(&addr) {
-                written.push((addr, HeaderRewrite::Type(t)));
-            }
-        }
-        let adopted = self.adopted.lock().len();
-        for k in 0..adopted {
-            if self.reattributed.lock().contains(&AttrScope::Kept(k)) {
-                written.push((self.adopted.lock()[k].addr, HeaderRewrite::Adopted(k)));
-            }
-        }
-        written
-    }
-
-    /// Whether a header in `written` holds anything of the found table other
-    /// than what it held, or offers a message to an index. Each is built over
-    /// the found table, which writes back what the session did not change as
-    /// stored; a finalize that changes nothing goes on writing over it.
-    fn rewrites_change_table(
-        &self,
-        found: &FoundTable,
-        written: &[(u64, HeaderRewrite)],
-    ) -> IoResult<bool> {
-        let Some(sohm) = self.sohm.as_deref() else {
-            return Ok(false);
-        };
-        *sohm.phase.lock() = SohmPhase::Found {
-            forms: found.forms.clone(),
-            offered: false,
-        };
-        let built = written
+        let type_addrs: Vec<u64> = self
+            .committed_datatypes
+            .lock()
             .iter()
-            .map(|&(addr, rewrite)| {
-                let header = match rewrite {
-                    HeaderRewrite::Dataset(i) => self.build_dataset_header(i)?,
-                    HeaderRewrite::Group(gi) => self.build_group_header(gi)?,
-                    HeaderRewrite::Root => self.build_root_group_header()?,
-                    HeaderRewrite::Type(t) => {
-                        self.committed_datatype_header(t, self.committed_datatype_refcount(t))?
-                            .0
-                    }
-                    HeaderRewrite::Adopted(k) => self.build_adopted_header(k)?,
-                };
-                Ok((addr, header))
-            })
-            .collect::<IoResult<Vec<_>>>();
-        let offered = matches!(*sohm.phase.lock(), SohmPhase::Found { offered: true, .. });
-        let changes = built.map(|built| {
-            offered
-                || built.iter().any(|(addr, header)| {
-                    let was = found
-                        .holders
-                        .get(addr)
-                        .or_else(|| found.kept_holders.get(addr));
-                    match was {
-                        Some(None) => true,
-                        was => {
-                            let was = was.and_then(Option::as_deref).unwrap_or_default();
-                            crate::io::object_header_io::held_shares(&header.messages, &self.ctx)
-                                != was
-                        }
-                    }
-                })
-        });
-        if !matches!(changes, Ok(false)) {
-            *sohm.phase.lock() = SohmPhase::Idle;
+            .map(CommittedDatatype::addr)
+            .collect();
+        {
+            let mut found = sohm.found.lock();
+            let Some(found) = found.as_mut() else {
+                return;
+            };
+            found.type_addrs = type_addrs;
+            found.written.clear();
+            found.released.clear();
+            found.vacated.clear();
+            found.aliases.clear();
+            found.indexes = (0..sohm.indexes.len()).map(|_| None).collect();
+            found.lookups.clear();
         }
-        changes
+        *sohm.phase.lock() = SohmPhase::Predict(FirstCopies::default());
+    }
+
+    /// Take what each header this finalize writes or frees held of the found
+    /// table, by the address the table knows it at, before any is placed. A
+    /// written header that keeps its dense attribute storage names the same
+    /// records before and after, so that storage counts only where it is laid
+    /// out afresh or freed.
+    fn release_found_holdings(&self, plan: &HeaderPlan, kept: &KeptChunks) {
+        let Some(sohm) = self.sohm.as_deref() else {
+            return;
+        };
+        let mut written = Vec::new();
+        for &i in &plan.datasets {
+            written.push((HeaderRewrite::Dataset(i), self.ds(i).lock().obj_header_addr));
+        }
+        for &gi in &plan.groups {
+            written.push((
+                HeaderRewrite::Group(gi),
+                self.grp(gi).lock().obj_header_addr,
+            ));
+        }
+        if plan.root {
+            written.push((HeaderRewrite::Root, self.scope_header_addr(LinkScope::Root)));
+        }
+        for &k in &plan.adopted {
+            written.push((HeaderRewrite::Adopted(k), self.adopted.lock()[k].addr));
+        }
+        let mut freed = Vec::new();
+        for i in 0..self.dataset_count() {
+            let ds = self.ds(i);
+            let m = ds.lock();
+            if m.deleted {
+                freed.push(m.obj_header_addr);
+            }
+        }
+        for gi in 0..self.group_count() {
+            let g = self.grp(gi);
+            let g = g.lock();
+            if g.deleted {
+                freed.push(g.obj_header_addr);
+            }
+        }
+        let types = self.committed_datatypes.lock().len();
+        let unreached: Vec<usize> = (0..types)
+            .filter(|&t| self.committed_datatype_refcount(t) == 0)
+            .collect();
+        let mut found = sohm.found.lock();
+        let Some(found) = found.as_mut() else {
+            return;
+        };
+        written.extend(
+            plan.types
+                .iter()
+                .map(|&t| (HeaderRewrite::Type(t), found.type_addrs[t])),
+        );
+        freed.extend(unreached.iter().map(|&t| found.type_addrs[t]));
+        for &(rewrite, addr) in &written {
+            let Some(holder) = found.holders.get(&addr) else {
+                continue;
+            };
+            let mut held = holder.header.clone();
+            if kept.dense_attrs.contains_key(&rewrite.attr_scope()) {
+                held.extend(holder.dense.iter().cloned());
+            }
+            found.released.entry(addr).or_insert(held);
+        }
+        for addr in freed {
+            found.vacated.insert(addr);
+            if let Some(holder) = found.holders.get(&addr) {
+                let held = holder.header.iter().chain(&holder.dense).cloned().collect();
+                found.released.entry(addr).or_insert(held);
+            }
+        }
+        found.written = written;
     }
 
     /// The stored messages of class `msg_type` of the header `owner`, while
-    /// this finalize writes over the table a reopen found.
+    /// a finalize writes over the table a reopen found.
     fn found_forms(&self, owner: ShareOwner, msg_type: u16) -> Option<Vec<ObjectHeaderMessage>> {
         let ShareOwner::Header(addr) = owner else {
             return None;
         };
         let sohm = self.sohm.as_deref()?;
-        let SohmPhase::Found { forms, .. } = &*sohm.phase.lock() else {
+        if matches!(*sohm.phase.lock(), SohmPhase::Idle) {
             return None;
+        }
+        let found = sohm.found.lock();
+        let found = found.as_deref()?;
+        let addr = match found.aliases.get(&addr) {
+            Some(&was) => was,
+            None if found.vacated.contains(&addr) => return None,
+            None => addr,
         };
-        let stored = forms.get(&addr)?;
+        let stored = found.forms.get(&addr)?;
         Some(
             stored
                 .iter()
@@ -8358,53 +8287,6 @@ impl Hdf5Writer {
         )))
     }
 
-    /// The blocks the table at `addr` occupies: the master table and each
-    /// index's heap and index structure.
-    fn shared_message_table_blocks(
-        &self,
-        addr: u64,
-        table: &SohmMasterTable,
-    ) -> IoResult<Vec<(u64, u64)>> {
-        use crate::format::chunk_index::btree_v2::collect_btree_v2_extents;
-        use crate::format::fractal_heap::collect_heap_extents;
-        use crate::format::sohm::{list_size, SOHM_INDEX_LIST};
-
-        let ctx = &self.ctx;
-        let nindexes = u8::try_from(table.indexes.len()).map_err(|_| {
-            crate::io::IoError::InvalidState(format!(
-                "{} shared-message indexes",
-                table.indexes.len()
-            ))
-        })?;
-        let mut blocks = vec![(addr, SohmMasterTable::encoded_size(ctx, nindexes) as u64)];
-        for index in &table.indexes {
-            blocks.extend(self.handle.load_metadata(|| {
-                let mut reader = crate::io::reader::HandleBlockReader {
-                    handle: &self.handle,
-                };
-                let mut extents = Vec::new();
-                if index.heap_addr != UNDEF_ADDR {
-                    extents.extend(collect_heap_extents(index.heap_addr, ctx, &mut reader)?);
-                }
-                if index.index_addr != UNDEF_ADDR {
-                    if index.index_type == SOHM_INDEX_LIST {
-                        // `H5SM_LIST_SIZE`: the block is sized for `list_max`
-                        // records however few are in it.
-                        extents.push((index.index_addr, list_size(ctx, index.list_max) as u64));
-                    } else {
-                        extents.extend(collect_btree_v2_extents(
-                            index.index_addr,
-                            ctx,
-                            &mut reader,
-                        )?);
-                    }
-                }
-                Ok::<_, crate::format::FormatError>(extents)
-            })?);
-        }
-        Ok(blocks)
-    }
-
     /// Open an existing HDF5 file for appending with an explicit locking
     /// policy.
     pub fn open_append_with_locking(
@@ -8975,16 +8857,12 @@ impl Hdf5Writer {
             }
         });
 
-        // The one thing a rebuilt shared-message table can break: an object
-        // kept by its bytes keeps the heap IDs its header holds, and the
-        // finalize gives the heap those IDs name back to the allocator. Every
-        // object the registry holds is rewritten instead
-        // ([`rebuilds_shared_messages`](Self::rebuilds_shared_messages)), so
-        // this asks only the preserved ones, and names the object rather than
-        // the feature: only a finalize that replaces the table refuses, the
-        // moment something preserved holds a heap ID or hides a subtree that
-        // might.
+        // What each object kept by its bytes holds of a found shared-message
+        // table, which a finalize that rewrites it gives back. One whose
+        // header does not read counts as holding nothing, which leaves what
+        // it holds counted.
         let mut found_table = FoundTable::default();
+        let mut found_forms = HashMap::new();
         if sohm.is_some() {
             let modelled: std::collections::HashSet<u64> = existing_datasets
                 .iter()
@@ -8992,58 +8870,17 @@ impl Hdf5Writer {
                 .chain(groups.iter().map(|g| g.obj_header_addr))
                 .chain(types.iter().map(CommittedDatatype::addr))
                 .collect();
-            let shared_use = |address| {
-                crate::io::object_header_io::shared_message_use(&handle, &meta, address)
-                    .map_err(|e| format!("its object header does not read: {e}"))
-            };
             for entry in &preserved {
-                // The root's header is rewritten from the registry, and so is
-                // an object a link this writer cannot name reaches beside a
-                // modelled one; only the link to it keeps its bytes.
                 let Some(address) = entry.link.hard() else {
                     continue;
                 };
                 if entry.kind == PreservedKind::Root || modelled.contains(&address) {
                     continue;
                 }
-                let (shares, blocks) = match shared_use(address) {
-                    Ok(found) if !found.holds && found.blocks_rebuild.is_none() => continue,
-                    Ok(found) => (Some(found.shares), found.blocks_rebuild.map(str::to_string)),
-                    Err(e) => (None, Some(e)),
-                };
-                found_table.kept_holders.insert(address, shares);
-                if let Some(blocks) = blocks {
-                    let why = entry
-                        .reason
-                        .as_deref()
-                        .unwrap_or("this writer cannot model it");
-                    found_table.kept_blockers.push(format!(
-                        "cannot lay the shared-message table out afresh: '{}' {blocks}, but \
-                         {why}, so its header keeps the bytes it has",
-                        entry.path()
-                    ));
-                }
-            }
-            // A committed datatype's header is written back from the messages
-            // it was read with, so it is asked the same question.
-            for (t, (ty, paths)) in types.iter().zip(&type_paths).enumerate() {
-                let address = ty.addr();
-                let blocks = match shared_use(address) {
-                    Ok(found) => found.blocks_rebuild.map(str::to_string),
-                    Err(e) => Some(e),
-                };
-                if let Some(blocks) = blocks {
-                    let name = paths
-                        .first()
-                        .map_or_else(|| format!("{address:#x}"), Clone::clone);
-                    found_table.type_blockers.push((
-                        t,
-                        format!(
-                            "cannot lay the shared-message table out afresh: the committed \
-                             datatype '{name}' {blocks}, and its header is written back with \
-                             the messages it has"
-                        ),
-                    ));
+                if let Ok(found) =
+                    crate::io::object_header_io::shared_message_use(&handle, &meta, address)
+                {
+                    found_table.hold(address, found, &mut found_forms);
                 }
             }
         }
@@ -9263,23 +9100,14 @@ impl Hdf5Writer {
             OnDiskHeader::clean(root_header_blocks, root.nlink),
         );
         if let Some(sohm) = &sohm {
-            let mut forms = HashMap::new();
             for &addr in on_disk.keys() {
-                // One that does not read is counted as holding: nothing here
-                // says what it holds.
-                match crate::io::object_header_io::shared_message_use(&handle, &meta, addr) {
-                    Ok(found) => {
-                        forms.insert(addr, found.stored);
-                        if found.holds {
-                            found_table.holders.insert(addr, Some(found.shares));
-                        }
-                    }
-                    Err(_) => {
-                        found_table.holders.insert(addr, None);
-                    }
+                if let Ok(found) =
+                    crate::io::object_header_io::shared_message_use(&handle, &meta, addr)
+                {
+                    found_table.hold(addr, found, &mut found_forms);
                 }
             }
-            found_table.forms = std::sync::Arc::new(forms);
+            found_table.forms = std::sync::Arc::new(std::mem::take(&mut found_forms));
             *sohm.found.lock() = Some(Box::new(std::mem::take(&mut found_table)));
         }
 
@@ -14729,20 +14557,12 @@ impl Hdf5Writer {
             ) {
                 continue;
             }
-            // `H5A__dense_insert` offers each attribute with no header open
-            // and stores a shared one by its shared-message heap ID
-            // (H5Adense.c:444-475).
             let mut items = Vec::with_capacity(attributes.len());
             for a in &attributes {
-                let (flags, body) = self.scope_attribute(scope, a, ShareOwner::Detached);
-                let body = if flags & MSG_FLAG_SHARED != 0 {
-                    DenseAttributeBody::Shared(
-                        SharedMessagePointer::decode(&body, &self.ctx)?.heap_id,
-                    )
-                } else {
-                    DenseAttributeBody::Literal(body)
-                };
-                items.push(DenseAttributeItem::of(a, body));
+                items.push(DenseAttributeItem::of(
+                    a,
+                    self.dense_attribute_body(scope, a)?,
+                ));
             }
             let undecoded = self.undecoded_attributes(scope);
             items.extend(undecoded.iter().map(|r| DenseAttributeItem {
@@ -14771,6 +14591,22 @@ impl Hdf5Writer {
             }
         }
         Ok(())
+    }
+
+    /// What `scope`'s dense storage holds for `attr`. `H5A__dense_insert`
+    /// offers each attribute with no header open and stores a shared one by
+    /// its shared-message heap ID (H5Adense.c:444-475).
+    fn dense_attribute_body(
+        &self,
+        scope: AttrScope,
+        attr: &AttributeEntry,
+    ) -> IoResult<DenseAttributeBody> {
+        let (flags, body) = self.scope_attribute(scope, attr, ShareOwner::Detached);
+        Ok(if flags & MSG_FLAG_SHARED != 0 {
+            DenseAttributeBody::Shared(SharedMessagePointer::decode(&body, &self.ctx)?.heap_id)
+        } else {
+            DenseAttributeBody::Literal(body)
+        })
     }
 
     /// Whether `scope`'s header keeps naming the dense storage the file holds
@@ -14911,6 +14747,9 @@ impl Hdf5Writer {
                 SharedMessagePointer::encode_sohm(id),
             )
         };
+        // A body the found table holds already is never a first copy: the
+        // offer finds its record (H5SM.c:1286-1312).
+        let ohdr = ohdr.filter(|_| !self.found_holds(index, msg_type, &body));
         match &mut *sohm.phase.lock() {
             SohmPhase::Idle => (flags, body),
             SohmPhase::Predict(first) => {
@@ -14938,10 +14777,6 @@ impl Hdf5Writer {
                     return (flags | MSG_FLAG_SHAREABLE, body);
                 }
                 pointer([0u8; SOHM_HEAP_ID_LEN])
-            }
-            SohmPhase::Found { offered, .. } => {
-                *offered = true;
-                (flags, body)
             }
             SohmPhase::Resolve { ids, kept } => {
                 let key = (msg_type, body);
@@ -14983,6 +14818,564 @@ impl Hdf5Writer {
         }
     }
 
+    /// Whether the table a reopen found holds `body`, a `msg_type` message
+    /// index `index` takes, while this finalize measures and counts the
+    /// headers it writes. A body its index does not read for counts as not
+    /// held here; [`update_found_table`](Self::update_found_table) then fails
+    /// on it, as `H5SM_try_share` would.
+    fn found_holds(&self, index: usize, msg_type: u16, body: &[u8]) -> bool {
+        let Some(sohm) = self.sohm.as_deref() else {
+            return false;
+        };
+        if !matches!(
+            *sohm.phase.lock(),
+            SohmPhase::Predict(_) | SohmPhase::Collect(_)
+        ) {
+            return false;
+        }
+        let Some(header) = sohm
+            .table
+            .lock()
+            .as_ref()
+            .and_then(|(_, table)| table.indexes.get(index).cloned())
+        else {
+            return false;
+        };
+        let mut found = sohm.found.lock();
+        let Some(found) = found.as_deref_mut() else {
+            return false;
+        };
+        let key = (msg_type, body.to_vec());
+        if let Some(&held) = found.lookups.get(&key) {
+            return held;
+        }
+        let forms = found.forms.clone();
+        let held = self
+            .load_found_index(&mut found.indexes, index, &header)
+            .and_then(|index| {
+                self.read_found(|reader| {
+                    index.find_body(msg_type, body, reader, &mut |t, addr, at| {
+                        stored_body(&forms, &HashMap::new(), t, addr, at)
+                    })
+                })
+            })
+            .is_ok_and(|at| at.is_some());
+        found.lookups.insert(key, held);
+        held
+    }
+
+    /// Index `at` of the found table, read the first time this finalize asks.
+    fn load_found_index<'a>(
+        &self,
+        indexes: &'a mut [Option<FoundIndex>],
+        at: usize,
+        header: &crate::format::sohm::SohmIndexHeader,
+    ) -> IoResult<&'a mut FoundIndex> {
+        let missing = || crate::io::IoError::InvalidState(format!("no shared-message index {at}"));
+        let slot = indexes.get_mut(at).ok_or_else(missing)?;
+        if slot.is_none() {
+            *slot = Some(self.read_found(|reader| FoundIndex::open(header, &self.ctx, reader))?);
+        }
+        slot.as_mut().ok_or_else(missing)
+    }
+
+    fn read_found<T>(
+        &self,
+        mut read: impl FnMut(
+            &mut crate::io::reader::HandleBlockReader<'_>,
+        ) -> crate::format::FormatResult<T>,
+    ) -> IoResult<T> {
+        Ok(self.handle.load_metadata(|| {
+            read(&mut crate::io::reader::HandleBlockReader {
+                handle: &self.handle,
+            })
+        })?)
+    }
+
+    /// The address the header `rewrite` names has now.
+    fn rewrite_addr(&self, rewrite: HeaderRewrite) -> u64 {
+        let addr = match rewrite {
+            HeaderRewrite::Dataset(i) => self.ds(i).lock().obj_header_addr,
+            HeaderRewrite::Group(gi) => self.grp(gi).lock().obj_header_addr,
+            HeaderRewrite::Root => self.scope_header_addr(LinkScope::Root),
+            HeaderRewrite::Type(t) => self.committed_datatypes.lock()[t].addr(),
+            HeaderRewrite::Adopted(k) => self.adopted.lock()[k].addr,
+        };
+        addr
+    }
+
+    /// Note where each header this finalize writes went, for the builds after
+    /// the allocation: they find a header's stored messages by the address
+    /// the table knows it at, and none for one new to the file.
+    fn alias_moved_headers(&self) {
+        let Some(sohm) = self.sohm.as_deref() else {
+            return;
+        };
+        let written = match sohm.found.lock().as_deref() {
+            Some(found) => found.written.clone(),
+            None => return,
+        };
+        let placed: Vec<(u64, u64)> = written
+            .iter()
+            .map(|&(rewrite, was)| (self.rewrite_addr(rewrite), was))
+            .collect();
+        let mut found = sohm.found.lock();
+        let Some(found) = found.as_deref_mut() else {
+            return;
+        };
+        for (now, was) in placed {
+            if now != was {
+                found.aliases.insert(now, was);
+                found.vacated.insert(was);
+            }
+        }
+    }
+
+    /// Build, and throw away, the header of every object in `plan` but a
+    /// committed type's, in the order
+    /// [`allocate_object_headers`](Self::allocate_object_headers) measures
+    /// them.
+    fn build_planned_headers(&self, plan: &HeaderPlan) -> IoResult<()> {
+        for &i in &plan.datasets {
+            self.build_dataset_header(i)?;
+        }
+        for &gi in &plan.groups {
+            self.build_group_header(gi)?;
+        }
+        if plan.root {
+            self.build_root_group_header()?;
+        }
+        for &k in &plan.adopted {
+            self.build_adopted_header(k)?;
+        }
+        Ok(())
+    }
+
+    /// What `scope`'s dense attribute storage holds of the table once this
+    /// finalize lays it out afresh; nothing for storage it keeps.
+    fn dense_shares(&self, scope: AttrScope) -> IoResult<Vec<HeldShare>> {
+        if self.keeps_dense_attrs(scope) {
+            return Ok(Vec::new());
+        }
+        let attributes = self.object_attributes(scope)?;
+        let format = self.attr_scope_format(scope);
+        if !self.attributes_need_dense(scope, &attributes, format, self.shares_messages()) {
+            return Ok(Vec::new());
+        }
+        let mut held = Vec::new();
+        for a in &attributes {
+            held.extend(match self.dense_attribute_body(scope, a)? {
+                DenseAttributeBody::Shared(id) => vec![HeldShare::Pointer(MSG_ATTRIBUTE, id)],
+                DenseAttributeBody::Literal(body) => {
+                    message_shares(MSG_ATTRIBUTE, false, &body, &self.ctx)
+                }
+            });
+        }
+        for r in self.undecoded_attributes(scope).iter() {
+            held.extend(message_shares(MSG_ATTRIBUTE, false, &r.raw, &self.ctx));
+        }
+        Ok(held)
+    }
+
+    /// Change the table a reopen found as this finalize's headers change what
+    /// they hold of it, as `H5SM_try_share` (H5SM.c:1041 at eeba6ab8) and
+    /// `H5SM_delete` (H5SM.c:1522) change it a message at a time. Each body a
+    /// written header offers takes the record holding it, which moves it to
+    /// the heap where it stood in a header (H5SM.c:1298-1306), or a new one;
+    /// then each record's count moves by what the written headers hold of it
+    /// against what the headers they replace and the ones freed held. A
+    /// record nothing holds goes with its heap object, an attribute's with the
+    /// references its body held (`H5SM__delete_from_index`, H5SM.c:1726).
+    fn update_found_table(&self, plan: &HeaderPlan) -> IoResult<()> {
+        use crate::format::sohm::{message_hash, SohmRecord, SohmRecordLocation};
+        let invalid = |what: &str| crate::io::IoError::InvalidState(what.to_string());
+        let Some(sohm) = self.sohm.as_deref() else {
+            return Ok(());
+        };
+        self.alias_moved_headers();
+        *sohm.phase.lock() = SohmPhase::Collect(SohmCollector::new(sohm.indexes.len()));
+        self.build_planned_headers(plan)?;
+        let SohmPhase::Collect(collector) =
+            std::mem::replace(&mut *sohm.phase.lock(), SohmPhase::Idle)
+        else {
+            return Err(invalid(
+                "the shared-message collect pass did not finish in the collect phase",
+            ));
+        };
+        let (table_addr, mut table) = sohm
+            .table
+            .lock()
+            .clone()
+            .ok_or_else(|| invalid("a found shared-message table with no address"))?;
+        let (mut indexes, forms, aliases, written, mut released) = {
+            let mut found = sohm.found.lock();
+            let found = found
+                .as_deref_mut()
+                .ok_or_else(|| invalid("no found shared-message table"))?;
+            (
+                std::mem::take(&mut found.indexes),
+                found.forms.clone(),
+                found.aliases.clone(),
+                found.written.clone(),
+                std::mem::take(&mut found.released),
+            )
+        };
+        let rehomed: HashMap<u64, u64> = aliases
+            .iter()
+            .filter(|(_, was)| forms.contains_key(was))
+            .map(|(&now, &was)| (now, was))
+            .collect();
+        let as_found = HashMap::new();
+        let ctx = self.ctx;
+
+        // Each offered body takes its record, the plain ones first: an
+        // attribute's body names the heap IDs its datatype and dataspace get.
+        let mut ids: HashMap<(u16, Vec<u8>), [u8; SOHM_HEAP_ID_LEN]> = HashMap::new();
+        let mut kept: HashMap<(u16, Vec<u8>), u64> = HashMap::new();
+        let mut base: HashMap<(usize, usize), i64> = HashMap::new();
+        let mut added: HashMap<(u16, Vec<u8>), (usize, usize)> = HashMap::new();
+        let mut nests: HashMap<(usize, usize), Vec<HeldShare>> = HashMap::new();
+        for nesting in [false, true] {
+            for (i, messages) in collector.messages.iter().enumerate() {
+                for m in messages.iter().filter(|m| m.nested.is_empty() != nesting) {
+                    let mut body = m.body.clone();
+                    let mut nested = Vec::new();
+                    for share in &m.nested {
+                        let id = *ids.get(&share.target).ok_or_else(|| {
+                            invalid("an attribute names a shared message with no heap ID")
+                        })?;
+                        body[share.heap_id_at..share.heap_id_at + SOHM_HEAP_ID_LEN]
+                            .copy_from_slice(&id);
+                        nested.push(HeldShare::Pointer(share.target.0, id));
+                    }
+                    let key = (m.msg_type, body);
+                    if ids.contains_key(&key) || kept.contains_key(&key) {
+                        continue;
+                    }
+                    let index = self.load_found_index(&mut indexes, i, &table.indexes[i])?;
+                    let at = self.read_found(|reader| {
+                        index.find_body(key.0, &key.1, reader, &mut |t, a, x| {
+                            stored_body(&forms, &as_found, t, a, x)
+                        })
+                    })?;
+                    let hash = message_hash(&key.1, key.0);
+                    match at.and_then(|at| Some((at, index.record(at)?.location))) {
+                        Some((at, SohmRecordLocation::InHeap { ref_count, heap_id })) => {
+                            base.entry((i, at)).or_insert(i64::from(ref_count));
+                            ids.insert(key, heap_id);
+                        }
+                        Some((at, SohmRecordLocation::InObjectHeader { .. })) => {
+                            let heap_id = index.insert_body(key.1.clone(), &ctx)?;
+                            let location = SohmRecordLocation::InHeap {
+                                ref_count: 0,
+                                heap_id,
+                            };
+                            index.set(at, SohmRecord { hash, location });
+                            base.insert((i, at), 1);
+                            ids.insert(key, heap_id);
+                        }
+                        None => {
+                            let at = match m.kept_in_ohdr() {
+                                Some(oh_addr) => {
+                                    kept.insert(key.clone(), oh_addr);
+                                    let location = SohmRecordLocation::InObjectHeader {
+                                        msg_type: key.0,
+                                        index: 0,
+                                        oh_addr,
+                                    };
+                                    index.push_in_header(
+                                        SohmRecord { hash, location },
+                                        key.1.clone(),
+                                    )
+                                }
+                                None => {
+                                    if let Some(oh_addr) = m.ohdr_addr {
+                                        kept.insert(key.clone(), oh_addr);
+                                    }
+                                    let heap_id = index.insert_body(key.1.clone(), &ctx)?;
+                                    ids.insert(key.clone(), heap_id);
+                                    let location = SohmRecordLocation::InHeap {
+                                        ref_count: 0,
+                                        heap_id,
+                                    };
+                                    index.push(SohmRecord { hash, location })
+                                }
+                            };
+                            base.insert((i, at), 0);
+                            added.insert(key, (i, at));
+                            if nesting {
+                                nests.insert((i, at), nested);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        *sohm.phase.lock() = SohmPhase::Resolve { ids, kept };
+
+        // What each written header holds now against what it held, and what
+        // the freed ones held.
+        let mut moves: Vec<(HeldShare, u64, i64)> = Vec::new();
+        for &(rewrite, was) in &written {
+            let header = match rewrite {
+                HeaderRewrite::Dataset(i) => self.build_dataset_header(i)?,
+                HeaderRewrite::Group(gi) => self.build_group_header(gi)?,
+                HeaderRewrite::Root => self.build_root_group_header()?,
+                HeaderRewrite::Type(t) => {
+                    self.committed_datatype_header(t, self.committed_datatype_refcount(t))?
+                        .0
+                }
+                HeaderRewrite::Adopted(k) => self.build_adopted_header(k)?,
+            };
+            let mut now = crate::io::object_header_io::held_shares(&header.messages, &ctx);
+            now.extend(self.dense_shares(rewrite.attr_scope())?);
+            let mut held = released.remove(&was).unwrap_or_default();
+            // A first copy written back as stored is the one already counted.
+            now.retain(|share| {
+                let HeldShare::InPlace(class, _, body) = share else {
+                    return true;
+                };
+                let same = held.iter().position(
+                    |h| matches!(h, HeldShare::InPlace(c, _, b) if c == class && b == body),
+                );
+                match same {
+                    Some(p) => {
+                        held.swap_remove(p);
+                        false
+                    }
+                    None => true,
+                }
+            });
+            moves.extend(held.into_iter().map(|share| (share, was, -1)));
+            moves.extend(now.into_iter().map(|share| (share, 0, 1)));
+        }
+        for (was, held) in released {
+            moves.extend(held.into_iter().map(|share| (share, was, -1)));
+        }
+
+        let mut delta: HashMap<(usize, usize), i64> = HashMap::new();
+        let mut attributes: Vec<(usize, usize)> = nests.keys().copied().collect();
+        let count = |indexes: &mut Vec<Option<FoundIndex>>,
+                     delta: &mut HashMap<(usize, usize), i64>,
+                     share: &HeldShare,
+                     holder: u64,
+                     sign: i64|
+         -> IoResult<Option<(usize, usize)>> {
+            let class = match share {
+                HeldShare::Pointer(class, _) | HeldShare::InPlace(class, _, _) => *class,
+            };
+            let Some(i) = sohm.index_of_class(class) else {
+                return Ok(None);
+            };
+            let index = self.load_found_index(indexes, i, &table.indexes[i])?;
+            let at = match share {
+                HeldShare::Pointer(_, id) => index.find_heap_id(id),
+                HeldShare::InPlace(_, _, body) if sign > 0 => {
+                    added.get(&(class, body.clone())).map(|&(_, at)| at)
+                }
+                HeldShare::InPlace(_, seq, stored) => {
+                    match index.find_in_header(class, holder, *seq) {
+                        Some(at) => Some(at),
+                        None => self.read_found(|reader| {
+                            index.find_stored(class, stored, reader, &mut |t, a, x| {
+                                stored_body(&forms, &as_found, t, a, x)
+                            })
+                        })?,
+                    }
+                }
+            };
+            match at {
+                Some(at) => {
+                    *delta.entry((i, at)).or_default() += sign;
+                    Ok(Some((i, at)))
+                }
+                None if sign < 0 => Ok(None),
+                None => Err(invalid(
+                    "a header holds a shared message no shared-message record counts",
+                )),
+            }
+        };
+        for (share, holder, sign) in &moves {
+            let counted = count(&mut indexes, &mut delta, share, *holder, *sign)?;
+            if let (Some(rec), HeldShare::Pointer(MSG_ATTRIBUTE, _)) = (counted, share) {
+                attributes.push(rec);
+            }
+        }
+
+        let total = |indexes: &[Option<FoundIndex>], delta: &HashMap<(usize, usize), i64>, rec| {
+            let (i, at): (usize, usize) = rec;
+            let start = base.get(&rec).copied().unwrap_or_else(|| {
+                match indexes[i]
+                    .as_ref()
+                    .and_then(|x| x.record(at))
+                    .map(|r| r.location)
+                {
+                    Some(SohmRecordLocation::InHeap { ref_count, .. }) => i64::from(ref_count),
+                    Some(SohmRecordLocation::InObjectHeader { .. }) => 1,
+                    None => 0,
+                }
+            });
+            start + delta.get(&rec).copied().unwrap_or(0)
+        };
+        // An attribute that stays takes the references its body holds, one
+        // that goes gives them back; neither is itself named by another body.
+        attributes.sort_unstable();
+        attributes.dedup();
+        let mut nested_moves = Vec::new();
+        for &rec in &attributes {
+            let n = total(&indexes, &delta, rec);
+            if let Some(nested) = nests.get(&rec) {
+                if n > 0 {
+                    nested_moves.extend(nested.iter().map(|share| (share.clone(), 1)));
+                }
+                continue;
+            }
+            if n > 0 {
+                continue;
+            }
+            let Some(index) = indexes[rec.0].as_ref() else {
+                continue;
+            };
+            if let Some(SohmRecordLocation::InHeap { heap_id, .. }) =
+                index.record(rec.1).map(|r| r.location)
+            {
+                let body = self.read_found(|reader| index.heap_object(&heap_id, reader))?;
+                nested_moves.extend(
+                    message_shares(MSG_ATTRIBUTE, false, &body, &ctx)
+                        .into_iter()
+                        .map(|share| (share, -1)),
+                );
+            }
+        }
+        for (share, sign) in &nested_moves {
+            count(&mut indexes, &mut delta, share, 0, *sign)?;
+        }
+
+        let mut touched: Vec<(usize, usize)> = base.keys().chain(delta.keys()).copied().collect();
+        touched.sort_unstable();
+        touched.dedup();
+        for rec in touched {
+            let n = total(&indexes, &delta, rec);
+            let Some(index) = indexes[rec.0].as_mut() else {
+                continue;
+            };
+            let Some(record) = index.record(rec.1).copied() else {
+                continue;
+            };
+            if n <= 0 {
+                index.remove(rec.1)?;
+                continue;
+            }
+            if let SohmRecordLocation::InHeap { ref_count, heap_id } = record.location {
+                let counted = u32::try_from(n)
+                    .map_err(|_| invalid("a shared message counted past a 32-bit count"))?;
+                if counted != ref_count {
+                    let location = SohmRecordLocation::InHeap {
+                        ref_count: counted,
+                        heap_id,
+                    };
+                    index.set(rec.1, SohmRecord { location, ..record });
+                }
+            }
+        }
+        if !rehomed.is_empty() {
+            let moved: HashMap<u64, u64> = rehomed.iter().map(|(&now, &was)| (was, now)).collect();
+            for i in 0..indexes.len() {
+                if indexes[i].is_none() && table.indexes[i].index_addr == UNDEF_ADDR {
+                    continue;
+                }
+                self.load_found_index(&mut indexes, i, &table.indexes[i])?
+                    .rehome(&moved);
+            }
+        }
+
+        let mut writes = Vec::new();
+        let mut frees = Vec::new();
+        let mut changed = false;
+        self.allocate_or_release(|alloc| {
+            for (i, slot) in indexes.into_iter().enumerate() {
+                let Some(index) = slot else {
+                    continue;
+                };
+                let mut reader = crate::io::reader::HandleBlockReader {
+                    handle: &self.handle,
+                };
+                let write = index.finish(
+                    &ctx,
+                    &mut reader,
+                    &mut |t, a, x| stored_body(&forms, &rehomed, t, a, x),
+                    alloc,
+                )?;
+                if let Some(write) = write {
+                    table.indexes[i] = write.header;
+                    writes.extend(write.writes);
+                    frees.extend(write.frees);
+                    changed = true;
+                }
+            }
+            Ok(())
+        })?;
+        for block in &writes {
+            self.handle.write_at(block.addr, &block.image)?;
+        }
+        if changed {
+            self.handle.write_at(table_addr, &table.encode(&ctx))?;
+            *sohm.table.lock() = Some((table_addr, table));
+        }
+        // Under SWMR a reader may still be walking the blocks given up.
+        if !self.swmr_active {
+            for (addr, len) in frees {
+                self.allocator.free(addr, len, FreeSpaceClass::Metadata);
+            }
+        }
+        if let Some(found) = sohm.found.lock().as_deref_mut() {
+            found.lookups.clear();
+        }
+        Ok(())
+    }
+
+    /// Read back what each header the last finalize wrote holds of the
+    /// found table, for the finalize after it: a SWMR session's close.
+    fn refresh_found_table(&self) -> IoResult<()> {
+        let Some(sohm) = self.sohm.as_deref() else {
+            return Ok(());
+        };
+        let (written, vacated) = match sohm.found.lock().as_deref() {
+            Some(found) => (found.written.clone(), found.vacated.clone()),
+            None => return Ok(()),
+        };
+        let meta = self.stab_meta();
+        let mut read = Vec::new();
+        for &(rewrite, _) in &written {
+            let addr = self.rewrite_addr(rewrite);
+            read.push((
+                addr,
+                crate::io::object_header_io::shared_message_use(&self.handle, &meta, addr),
+            ));
+        }
+        let mut found = sohm.found.lock();
+        let Some(found) = found.as_deref_mut() else {
+            return Ok(());
+        };
+        let mut forms = (*found.forms).clone();
+        for addr in written.iter().map(|&(_, was)| was).chain(vacated) {
+            found.holders.remove(&addr);
+            forms.remove(&addr);
+        }
+        for (addr, held) in read {
+            if let Ok(held) = held {
+                found.hold(addr, held, &mut forms);
+            }
+        }
+        found.forms = std::sync::Arc::new(forms);
+        found.written.clear();
+        found.released.clear();
+        found.vacated.clear();
+        found.aliases.clear();
+        found.lookups.clear();
+        Ok(())
+    }
+
     /// Lay out the file's shared-message table: count the bodies every header
     /// this finalize writes would share, put them in their index's heap, and
     /// arm the substitution the header builders then apply.
@@ -15006,26 +15399,17 @@ impl Hdf5Writer {
         let Some(sohm) = self.sohm.as_deref() else {
             return Ok(());
         };
-        if sohm.table.lock().is_some() {
+        if !matches!(*sohm.phase.lock(), SohmPhase::Predict(_)) {
             return Ok(());
+        }
+        if sohm.found.lock().is_some() {
+            return self.update_found_table(plan);
         }
 
         // Collect: build every header this finalize will write and throw it
         // away, keeping only what its shareable messages were.
         *sohm.phase.lock() = SohmPhase::Collect(SohmCollector::new(sohm.indexes.len()));
-        for &i in &plan.datasets {
-            self.build_dataset_header(i)?;
-        }
-        for gi in 0..self.group_count() {
-            if self.grp(gi).lock().deleted {
-                continue;
-            }
-            self.build_group_header(gi)?;
-        }
-        self.build_root_group_header()?;
-        for &k in &plan.adopted {
-            self.build_adopted_header(k)?;
-        }
+        self.build_planned_headers(plan)?;
         let SohmPhase::Collect(collector) =
             std::mem::replace(&mut *sohm.phase.lock(), SohmPhase::Idle)
         else {
@@ -15046,15 +15430,6 @@ impl Hdf5Writer {
             .zip(collector.messages)
             .map(|(&spec, messages)| SohmIndexContent { spec, messages })
             .collect();
-        // The table a reopen found is superseded whole by the one below, and
-        // every header that pointed into it is in this finalize's rewrite set
-        // — so its blocks go back immediately before the replacement is laid
-        // out, and the new table lands in them instead of growing the file on
-        // every replacement. Taken, not read: a second finalize must not free
-        // the same blocks twice.
-        for (addr, len) in std::mem::take(&mut *sohm.superseded.lock()) {
-            self.allocator.free(addr, len, FreeSpaceClass::Metadata);
-        }
         let built =
             self.allocate_or_release(|alloc| build_shared_messages(&indexes, &self.ctx, alloc))?;
         for block in &built.blocks {
@@ -23351,7 +23726,7 @@ impl Hdf5Writer {
             }
         }
 
-        self.settle_shared_message_table()?;
+        self.open_found_table();
 
         // 1. Allocate every object header the close would write, and write
         // back the rest that a load changed, as `H5F__start_swmr_write`
@@ -23372,14 +23747,17 @@ impl Hdf5Writer {
         let mut plan = self.plan_group_headers(self.rewritten_datasets(&moved_types));
         plan.types = placed_types.iter().map(|&(i, _)| i).collect();
         let kept = self.supersede_headers(&plan);
+        self.release_found_holdings(&plan, &kept);
         self.write_back_loaded_headers()?;
         let mut layout = self.allocate_object_headers(&plan, &kept)?;
         layout.types = placed_types;
 
-        // 2. Build content against those addresses.
-        self.prepare_dense_attributes(&plan, kept.dense_attrs)?;
+        // 2. Build content against those addresses, in the order the full
+        // finalize does.
         self.prepare_link_storage()?;
         self.write_reference_values()?;
+        self.prepare_shared_messages(&plan)?;
+        self.prepare_dense_attributes(&plan, kept.dense_attrs)?;
         // Every live dataset's, written here or kept: an append rewrites its
         // header in place around the set it publishes now.
         let live = (0..self.dataset_count())
@@ -23401,6 +23779,7 @@ impl Hdf5Writer {
         // within and what the closing finalize writes over, since a reader
         // may by then hold any of these addresses.
         self.write_object_headers(&layout)?;
+        self.refresh_found_table()?;
         self.relinked.get_mut().clear();
         self.reattributed.get_mut().clear();
 
@@ -23479,7 +23858,7 @@ impl Hdf5Writer {
             }
         }
 
-        self.settle_shared_message_table()?;
+        self.open_found_table();
 
         // 1. Plan. Which datasets get a header (deleted datasets get none —
         // their storage was already freed at delete time) is settled first,
@@ -23503,6 +23882,7 @@ impl Hdf5Writer {
         let mut plan = self.plan_group_headers(rewritten);
         plan.types = placed_types.iter().map(|&(i, _)| i).collect();
         let kept = self.supersede_headers(&plan);
+        self.release_found_holdings(&plan, &kept);
         self.write_back_loaded_headers()?;
 
         // 2. Allocate.

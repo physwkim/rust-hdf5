@@ -647,6 +647,22 @@ struct HeapWalk {
     /// Every block that did not read, in walk order; the walk goes on past
     /// each.
     unread: Vec<UnreadBlock>,
+    /// Every block the doubling table names, by where it names it, read or
+    /// not.
+    children: Vec<HeapChild>,
+}
+
+/// One block of a heap's doubling table, as the entry naming it says.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HeapChild {
+    /// Heap-space offset the block covers from.
+    pub block_off: u64,
+    /// Heap space it covers: its row's block size.
+    pub size: u64,
+    /// File address of the block.
+    pub addr: u64,
+    /// Rows of an indirect block; `None` for a direct one.
+    pub nrows: Option<u32>,
 }
 
 impl HeapWalk {
@@ -685,9 +701,29 @@ pub fn collect_managed_blocks<R: BlockReader>(
 pub struct ReadableBlocks {
     blocks: Vec<ManagedBlock>,
     unread: Vec<UnreadBlock>,
+    children: Vec<HeapChild>,
 }
 
 impl ReadableBlocks {
+    /// Every block the doubling table names, or the first indirect block that
+    /// did not read: below one of those, which blocks exist is unknown.
+    pub fn children(&self) -> FormatResult<&[HeapChild]> {
+        for unread in &self.unread {
+            let indirect = self.children.iter().any(|c| {
+                c.nrows.is_some()
+                    && (unread.span == (c.block_off..c.block_off.saturating_add(c.size))
+                        || unread.span.end == u64::MAX)
+            });
+            if indirect {
+                return Err(FormatError::InvalidData(format!(
+                    "a fractal heap indirect block does not read: {}",
+                    unread.error
+                )));
+            }
+        }
+        Ok(&self.children)
+    }
+
     /// Read the object `id` names. libhdf5 reads a managed object through
     /// only the indirect blocks above it and the direct block holding it
     /// (`H5HF__man_dblock_locate`, H5HFdblock.c:495-557), so a block that
@@ -720,10 +756,21 @@ pub fn collect_readable_blocks<R: BlockReader>(
     if header.man_nobjs == 0 {
         return ReadableBlocks::default();
     }
+    walk_heap_blocks(header, ctx, reader)
+}
+
+/// [`collect_readable_blocks`] for a heap about to be written to, whose
+/// blocks count however few objects are left in them.
+pub fn walk_heap_blocks<R: BlockReader>(
+    header: &FractalHeapHeader,
+    ctx: &FormatContext,
+    reader: &mut R,
+) -> ReadableBlocks {
     let walk = walk_doubling_table(header, ctx, reader);
     ReadableBlocks {
         blocks: walk.blocks,
         unread: walk.unread,
+        children: walk.children,
     }
 }
 
@@ -787,6 +834,12 @@ fn walk_doubling_table<R: BlockReader>(
         walked: WalkedBlocks::default(),
     };
 
+    walker.walk.children.push(HeapChild {
+        block_off: 0,
+        size: header.man_size,
+        addr: header.table_addr,
+        nrows: (header.curr_root_rows != 0).then_some(u32::from(header.curr_root_rows)),
+    });
     let root = if header.curr_root_rows == 0 {
         let size = header.start_block_size;
         let stored = header
@@ -1018,10 +1071,10 @@ pub fn read_heap_object<R: BlockReader>(
 }
 
 /// Where a "huge" object is stored, and how.
-struct HugeObject {
-    address: u64,
+pub(crate) struct HugeObject {
+    pub(crate) address: u64,
     /// Stored length.
-    length: u64,
+    pub(crate) length: u64,
     filter_mask: u32,
     /// Unfiltered length; `length` in an unfiltered heap.
     size: u64,
@@ -1073,7 +1126,7 @@ fn lookup_huge_object<R: BlockReader>(
 ///
 /// One decode of that index serves both readers: resolving a single ID to its
 /// object, and listing every object so the heap's file space can be freed.
-fn huge_object_records<R: BlockReader>(
+pub(crate) fn huge_object_records<R: BlockReader>(
     header: &FractalHeapHeader,
     ctx: &FormatContext,
     reader: &mut R,
@@ -1237,7 +1290,16 @@ impl<R: BlockReader> DoublingTableWalker<'_, R> {
                 .get(row)
                 .copied()
                 .unwrap_or(header.start_block_size);
-            let child = if row < header.max_direct_rows as usize {
+            let direct = row < header.max_direct_rows as usize;
+            self.walk.children.push(HeapChild {
+                block_off: block_offset
+                    .saturating_add(header.row_block_off.get(row).copied().unwrap_or_default())
+                    .saturating_add((entry % width) as u64 * block_size),
+                size: block_size,
+                addr: child_addr,
+                nrows: (!direct).then(|| indirect_nrows(header, block_size)),
+            });
+            let child = if direct {
                 // Direct-block child.
                 self.read_direct_block(child_addr, block_size, stored.unwrap_or((block_size, 0)))
             } else {

@@ -142,6 +142,53 @@ impl SohmRecord {
         buf.resize(size, 0);
         buf
     }
+
+    /// Decode one record (`H5SM__message_decode`, H5SMmessage.c:305).
+    pub fn decode(buf: &[u8], ctx: &FormatContext) -> FormatResult<Self> {
+        need(buf, record_size(ctx))?;
+        let hash = u32::from_le_bytes([buf[1], buf[2], buf[3], buf[4]]);
+        let location = match buf[0] {
+            SOHM_IN_HEAP => SohmRecordLocation::InHeap {
+                ref_count: u32::from_le_bytes([buf[5], buf[6], buf[7], buf[8]]),
+                heap_id: buf[9..9 + SOHM_HEAP_ID_LEN]
+                    .try_into()
+                    .expect("record_size covers the heap ID"),
+            },
+            SOHM_IN_OH => SohmRecordLocation::InObjectHeader {
+                msg_type: u16::from(buf[6]),
+                index: u16::from_le_bytes([buf[7], buf[8]]),
+                oh_addr: read_uint(&buf[9..], ctx.sizeof_addr as usize),
+            },
+            other => {
+                return Err(FormatError::InvalidData(format!(
+                    "shared-message index record with location {other}"
+                )))
+            }
+        };
+        Ok(Self { hash, location })
+    }
+}
+
+/// The `count` records of a list index (`H5SM__cache_list_deserialize`,
+/// H5SMcache.c:525), after checking the checksum that follows them.
+pub fn decode_list(buf: &[u8], ctx: &FormatContext, count: usize) -> FormatResult<Vec<SohmRecord>> {
+    let size = record_size(ctx);
+    let end = 4 + count * size;
+    need(buf, end + 4)?;
+    if buf[..4] != SMLI_SIGNATURE {
+        return Err(FormatError::InvalidSignature);
+    }
+    let stored = u32::from_le_bytes([buf[end], buf[end + 1], buf[end + 2], buf[end + 3]]);
+    let computed = checksum_metadata(&buf[..end]);
+    if stored != computed {
+        return Err(FormatError::ChecksumMismatch {
+            expected: stored,
+            computed,
+        });
+    }
+    (0..count)
+        .map(|n| SohmRecord::decode(&buf[4 + n * size..], ctx))
+        .collect()
 }
 
 /// Space a list index occupies (`H5SM_LIST_SIZE`), which is sized for
