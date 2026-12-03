@@ -5,9 +5,9 @@
 
 use super::{
     blosc_compformat, blosc_shuffle_block, past_limit, with_blosc_scratch, with_blosc_scratch_or,
-    BloscFrame, BloscParams, BloscScratch, BLOSC_BLOSCLZ, BLOSC_DOBITSHUFFLE, BLOSC_DONT_SPLIT,
-    BLOSC_DOSHUFFLE, BLOSC_LZ4, BLOSC_LZ4HC, BLOSC_MEMCPYED, BLOSC_SNAPPY_FORMAT, BLOSC_ZLIB,
-    BLOSC_ZSTD,
+    BloscFrame, BloscParams, BloscRelease, BloscScratch, BLOSC_BLOSCLZ, BLOSC_DOBITSHUFFLE,
+    BLOSC_DONT_SPLIT, BLOSC_DOSHUFFLE, BLOSC_LZ4, BLOSC_LZ4HC, BLOSC_MEMCPYED, BLOSC_SNAPPY_FORMAT,
+    BLOSC_ZLIB, BLOSC_ZSTD,
 };
 use crate::format::shuffle::{bitshuffle_block_into, bitunshuffle_block_into, BitshuffleScratch};
 use crate::format::{FormatError, FormatResult};
@@ -1480,7 +1480,7 @@ fn compress_blocks(
         return Ok(0);
     }
     let frame = BloscFrame::new(flags, typesize, nbytes, blocksize);
-    let p = BloscParams::new(frame, cp.clevel, cp.compcode);
+    let p = BloscParams::new(BloscRelease::C2, frame, cp.clevel, cp.compcode);
     with_blosc_scratch(blocksize, |scratch| {
         for j in 0..nblocks {
             out[EXT_HEADER + 4 * j..][..4].copy_from_slice(&(ntbytes as i32).to_le_bytes());

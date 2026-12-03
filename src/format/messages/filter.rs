@@ -2681,6 +2681,8 @@ fn frexp_f64(x: f64) -> (f64, i32) {
 
 #[cfg(feature = "blosc")]
 mod blosc2;
+#[cfg(feature = "blosc")]
+mod blosclz;
 
 /// Blosc compressor codes (`cd_values[6]`).
 #[cfg(feature = "blosc")]
@@ -2980,8 +2982,9 @@ struct BloscScratch {
 struct BloscCodecs {
     /// LZ4 and zstd write only into room for their worst case.
     staging: Vec<u8>,
-    /// BloscLZ's hash table.
+    /// BloscLZ's hash table, c-blosc 1.12.0's and c-blosc2's.
     blosclz: Vec<u16>,
+    blosclz2: Vec<u32>,
     snappy: Option<snap::raw::Encoder>,
     /// With the clevel it compresses at.
     #[cfg(feature = "deflate")]
@@ -3025,10 +3028,22 @@ fn with_blosc_scratch_or<R>(
     r
 }
 
+/// The library whose codecs compress a frame's streams: their BloscLZ
+/// differs, the streams' format does not.
+#[cfg(feature = "blosc")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BloscRelease {
+    /// c-blosc 1.12.0, the blosc filter's.
+    C1,
+    /// c-blosc2 2.21.2, the Blosc2 filter's.
+    C2,
+}
+
 /// One frame's `blosc_c` parameters.
 #[cfg(feature = "blosc")]
 #[derive(Clone, Copy)]
 struct BloscParams {
+    release: BloscRelease,
     frame: BloscFrame,
     clevel: u32,
     compcode: u32,
@@ -3038,7 +3053,7 @@ struct BloscParams {
 
 #[cfg(feature = "blosc")]
 impl BloscParams {
-    fn new(frame: BloscFrame, clevel: u32, compcode: u32) -> Self {
+    fn new(release: BloscRelease, frame: BloscFrame, clevel: u32, compcode: u32) -> Self {
         let typesize = frame.typesize;
         let accel = if clevel == 9 {
             1
@@ -3050,6 +3065,7 @@ impl BloscParams {
             1
         };
         Self {
+            release,
             frame,
             clevel,
             compcode,
@@ -3217,6 +3233,9 @@ impl BloscCodecs {
             }
         };
         match p.compcode {
+            BLOSC_BLOSCLZ if p.release == BloscRelease::C2 => {
+                Ok(blosclz::compress(p.clevel, src, dst, &mut self.blosclz2))
+            }
             BLOSC_BLOSCLZ => Ok(blosclz_compress(
                 p.clevel,
                 src,
@@ -3416,7 +3435,8 @@ fn blosc_compress_into(data: &[u8], filter: &Filter, out: &mut [u8]) -> FormatRe
     }
     let mut ntbytes = 0;
     if flags & BLOSC_MEMCPYED == 0 {
-        ntbytes = blosc_compress_blocks(BloscParams::new(frame, clevel, compcode), data, out)?;
+        let p = BloscParams::new(BloscRelease::C1, frame, clevel, compcode);
+        ntbytes = blosc_compress_blocks(p, data, out)?;
         if ntbytes == 0 {
             flags |= BLOSC_MEMCPYED;
         }
@@ -5903,7 +5923,7 @@ mod tests {
                 let frame = BloscFrame::new(ours[2] & !BLOSC_MEMCPYED, 4, nbytes, blocksize);
                 let mut serial = vec![0u8; nbytes + BLOSC_MAX_OVERHEAD];
                 let start = BLOSC_MAX_OVERHEAD + 4 * frame.nblocks;
-                let p = BloscParams::new(frame, 5, compcode);
+                let p = BloscParams::new(BloscRelease::C1, frame, 5, compcode);
                 let n = blosc_compress_serial(&p, input, &mut serial, 0, start).unwrap();
                 let ctx = format!("compcode {compcode} {name}");
                 if n == 0 {
