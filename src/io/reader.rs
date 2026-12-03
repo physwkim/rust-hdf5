@@ -4966,14 +4966,17 @@ fn read_and_decompress_chunks(
         // Run on rust-hdf5's private half-cores pool, not rayon's global pool;
         // fall back to serial if the pool could not be built, and for a batch
         // too small to repay entering it.
-        let pool = crate::parallel::io_pool().filter(|_| worth_parallel(&jobs));
-        let work: Vec<_> = jobs.into_iter().zip(sinks).collect();
-        match pool {
-            Some(pool) => pool.install(|| {
-                work.into_par_iter()
+        let parallel = worth_parallel(&jobs);
+        let mut work: Vec<_> = jobs.into_iter().zip(sinks).collect();
+        let pooled = parallel.then(|| {
+            crate::parallel::install(|| {
+                work.par_drain(..)
                     .map(&decode)
                     .collect::<IoResult<Vec<_>>>()
-            }),
+            })
+        });
+        match pooled.flatten() {
+            Some(decoded) => decoded,
             None => work.into_iter().map(decode).collect::<IoResult<Vec<_>>>(),
         }
     }
@@ -4998,15 +5001,18 @@ fn read_and_decompress_chunks(
                     None => Ok(ChunkDecoded::Absent),
                 }
             };
-        let work: Vec<_> = raws.into_iter().zip(sinks).collect();
+        let mut work: Vec<_> = raws.into_iter().zip(sinks).collect();
         // Fall back to serial if the private pool could not be built, and for
         // a batch too small to repay entering it.
-        match crate::parallel::io_pool().filter(|_| parallel) {
-            Some(pool) => pool.install(|| {
-                work.into_par_iter()
+        let pooled = parallel.then(|| {
+            crate::parallel::install(|| {
+                work.par_drain(..)
                     .map(&decode)
                     .collect::<IoResult<Vec<_>>>()
-            }),
+            })
+        });
+        match pooled.flatten() {
+            Some(decoded) => decoded,
             None => work.into_iter().map(decode).collect::<IoResult<Vec<_>>>(),
         }
     }

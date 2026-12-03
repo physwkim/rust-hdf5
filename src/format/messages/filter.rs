@@ -1981,18 +1981,18 @@ pub fn apply_filters_parallel(
     use rayon::prelude::*;
     // Run on rust-hdf5's private half-cores pool, not rayon's global pool; fall
     // back to serial if the pool could not be built.
-    match crate::parallel::io_pool() {
-        Some(pool) => pool.install(|| {
-            chunks
-                .par_iter()
-                .map(|chunk| apply_filters_masked(pipeline, chunk))
-                .collect()
-        }),
-        None => chunks
+    crate::parallel::install(|| {
+        chunks
+            .par_iter()
+            .map(|chunk| apply_filters_masked(pipeline, chunk))
+            .collect()
+    })
+    .unwrap_or_else(|| {
+        chunks
             .iter()
             .map(|chunk| apply_filters_masked(pipeline, chunk))
-            .collect(),
-    }
+            .collect()
+    })
 }
 
 /// Decompress multiple chunks in parallel using rayon.
@@ -2009,18 +2009,18 @@ pub fn reverse_filters_parallel(
     use rayon::prelude::*;
     // Run on rust-hdf5's private half-cores pool, not rayon's global pool; fall
     // back to serial if the pool could not be built.
-    match crate::parallel::io_pool() {
-        Some(pool) => pool.install(|| {
-            chunks
-                .par_iter()
-                .map(|chunk| reverse_filters(pipeline, chunk))
-                .collect()
-        }),
-        None => chunks
+    crate::parallel::install(|| {
+        chunks
+            .par_iter()
+            .map(|chunk| reverse_filters(pipeline, chunk))
+            .collect()
+    })
+    .unwrap_or_else(|| {
+        chunks
             .iter()
             .map(|chunk| reverse_filters(pipeline, chunk))
-            .collect(),
-    }
+            .collect()
+    })
 }
 
 // =========================================================================
@@ -3613,12 +3613,11 @@ fn blosc_compress_pooled<B: Byte>(
 ) -> FormatResult<(usize, usize)> {
     use rayon::prelude::*;
     let frame = p.frame;
-    let pool = match crate::parallel::io_pool() {
-        Some(pool) if frame.nblocks > 1 && frame.nbytes >= BLOSC_POOL_MIN_ENCODE => pool,
-        _ => return Ok((0, ntbytes)),
-    };
+    if frame.nblocks < 2 || frame.nbytes < BLOSC_POOL_MIN_ENCODE {
+        return Ok((0, ntbytes));
+    }
     let room = frame.worst_case(p.compcode, 0);
-    pool.install(|| {
+    let pooled = crate::parallel::install(|| {
         // A wave that fails drops the spill with it.
         let mut spill = with_blosc_scratch(frame.blocksize, |s| std::mem::take(&mut s.spill));
         let mut j = 0;
@@ -3677,7 +3676,8 @@ fn blosc_compress_pooled<B: Byte>(
         }
         with_blosc_scratch(frame.blocksize, |s| s.spill = spill);
         Ok((j, ntbytes))
-    })
+    });
+    pooled.unwrap_or(Ok((0, ntbytes)))
 }
 
 /// A stored blosc chunk, as [`blosc_frame`] reads its header.
@@ -3813,11 +3813,10 @@ fn blosc_decompress_pooled<B: Byte>(
     out: &mut [B],
 ) -> FormatResult<usize> {
     use rayon::prelude::*;
-    let pool = match crate::parallel::io_pool() {
-        Some(pool) if frame.nblocks > 1 && frame.nbytes >= BLOSC_POOL_MIN_DECODE => pool,
-        _ => return Ok(0),
-    };
-    pool.install(|| {
+    if frame.nblocks < 2 || frame.nbytes < BLOSC_POOL_MIN_DECODE {
+        return Ok(0);
+    }
+    let pooled = crate::parallel::install(|| {
         out.par_chunks_mut(frame.blocksize)
             .enumerate()
             .try_for_each(|(j, dest)| {
@@ -3825,8 +3824,11 @@ fn blosc_decompress_pooled<B: Byte>(
                     scratch.decompress_block(frame, j, src, dest)
                 })
             })
-    })?;
-    Ok(frame.nblocks)
+    });
+    match pooled {
+        Some(decoded) => decoded.map(|()| frame.nblocks),
+        None => Ok(0),
+    }
 }
 
 /// `blosc_decompress` into a buffer of the length the header records, which
