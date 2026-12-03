@@ -746,16 +746,20 @@ fn external_link_target_is_found_through_hdf5_ext_prefix() {
     drop(file);
 
     // A two-component prefix list: the first misses, the second resolves.
-    std::env::set_var(
-        "HDF5_EXT_PREFIX",
-        format!("{}:{}", home.display(), away.display()),
-    );
-    let file = H5File::open(&master).unwrap();
-    assert_eq!(
-        file.dataset("moved").unwrap().read_raw::<i32>().unwrap(),
-        vec![0, 1, 2]
-    );
-    drop(file);
+    // libhdf5 splits the variable at every ':', on Windows too (H5Fint.c:832,
+    // H5private.h:968 at eeba6ab8), so there it cannot name a drive-letter path.
+    if cfg!(not(windows)) {
+        std::env::set_var(
+            "HDF5_EXT_PREFIX",
+            format!("{}:{}", home.display(), away.display()),
+        );
+        let file = H5File::open(&master).unwrap();
+        assert_eq!(
+            file.dataset("moved").unwrap().read_raw::<i32>().unwrap(),
+            vec![0, 1, 2]
+        );
+        drop(file);
+    }
     std::env::remove_var("HDF5_EXT_PREFIX");
 
     std::fs::remove_dir_all(&home).ok();

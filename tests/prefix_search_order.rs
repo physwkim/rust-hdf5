@@ -386,12 +386,16 @@ fn the_elink_prefix_environment_variable_does_not_shadow_the_property() {
         "an environment prefix that resolves nowhere leaves the property to answer"
     );
 
-    std::env::set_var("HDF5_EXT_PREFIX", &far);
-    assert_eq!(
-        link_reads(&master, Some(&dir_str(&root, "other"))),
-        Some(1),
-        "the environment variable is searched first"
-    );
+    // libhdf5 splits the variable at every ':', on Windows too (H5Fint.c:832,
+    // H5private.h:968 at eeba6ab8), so there it cannot name a drive-letter path.
+    if cfg!(not(windows)) {
+        std::env::set_var("HDF5_EXT_PREFIX", &far);
+        assert_eq!(
+            link_reads(&master, Some(&dir_str(&root, "other"))),
+            Some(1),
+            "the environment variable is searched first"
+        );
+    }
     std::env::remove_var("HDF5_EXT_PREFIX");
     std::fs::remove_dir_all(&root).ok();
 }
@@ -978,12 +982,16 @@ fn a_prefix_variable_set_while_running_reaches_only_the_virtual_search() {
         "the external file prefix was fixed when the process first used it"
     );
 
-    std::env::set_var("HDF5_VDS_PREFIX", dir_str(&root, "far"));
-    assert_eq!(
-        vds_reads(&vds, DatasetAccess::new()),
-        1,
-        "the virtual source search reads the variable afresh"
-    );
+    // libhdf5 splits the variable at every ':', on Windows too (H5Fint.c:832,
+    // H5private.h:968 at eeba6ab8), so there it cannot name a drive-letter path.
+    if cfg!(not(windows)) {
+        std::env::set_var("HDF5_VDS_PREFIX", dir_str(&root, "far"));
+        assert_eq!(
+            vds_reads(&vds, DatasetAccess::new()),
+            1,
+            "the virtual source search reads the variable afresh"
+        );
+    }
     std::env::set_var("HDF5_VDS_PREFIX", dir_str(&root, "empty"));
     assert_eq!(
         vds_reads(
