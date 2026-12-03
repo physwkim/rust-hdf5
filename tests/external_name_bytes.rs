@@ -5,7 +5,8 @@
 //! `b"ext_\xff.raw"`. Only a caller that asks for the name as a `String`
 //! is refused.
 
-#![cfg(unix)]
+// APFS and HFS+ refuse a file name that is not UTF-8 (EILSEQ).
+#![cfg(all(unix, not(target_vendor = "apple")))]
 
 use rust_hdf5::{DatasetAccess, H5File};
 use std::os::unix::ffi::OsStrExt;
