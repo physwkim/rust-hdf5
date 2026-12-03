@@ -162,19 +162,23 @@ fn early_allocated_chunks_record_the_skipped_filter() {
     std::fs::remove_file(&path).ok();
 }
 
+/// The written chunks wait in the chunk cache, so the filter fails when the
+/// cache stores them, as `H5D__chunk_flush_entry` fails in `H5Dflush`.
 #[test]
-fn a_failing_mandatory_filter_fails_the_write() {
+fn a_failing_mandatory_filter_fails_the_flush() {
     let path = tmp("mandatory");
     let file = H5File::create(&path).unwrap();
-    let written = file
+    let ds = file
         .new_dataset::<i32>()
         .shape([16])
         .chunk(&[8])
         .filter_pipeline(pipeline(FLAG_MANDATORY))
         .create("d")
-        .and_then(|ds| ds.write_raw(&[0i32; 16]));
-    assert!(written.is_err());
-    drop(file);
+        .unwrap();
+    ds.write_raw(&[0i32; 16]).unwrap();
+    assert!(ds.flush().is_err());
+    assert!(file.close().is_err());
+    drop(ds);
     std::fs::remove_file(&path).ok();
 }
 
@@ -212,13 +216,14 @@ fn an_optional_compressor_skips_a_chunk_it_cannot_shrink() {
             let path = tmp(name);
             let write = |flags| {
                 let file = H5File::create(&path).unwrap();
-                file.new_dataset::<i32>()
+                let ds = file
+                    .new_dataset::<i32>()
                     .shape([2048])
                     .chunk(&[1024])
                     .filter_pipeline(pipeline(flags))
-                    .create("d")
-                    .and_then(|ds| ds.write_raw(data))
-                    .and_then(|()| file.close())
+                    .create("d")?;
+                ds.write_raw(data)?;
+                file.close()
             };
             assert_eq!(write(FLAG_MANDATORY).is_ok(), mask == 0, "{name} mandatory");
             write(FLAG_OPTIONAL).unwrap();

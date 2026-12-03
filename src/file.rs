@@ -56,6 +56,10 @@ mod sync {
         lock.borrow()
     }
 
+    pub(crate) fn try_read<T>(lock: &StateLock<T>) -> Option<StateRef<'_, T>> {
+        lock.try_borrow().ok()
+    }
+
     pub(crate) fn write<T>(lock: &StateLock<T>) -> StateMut<'_, T> {
         lock.borrow_mut()
     }
@@ -81,6 +85,14 @@ mod sync {
     pub(crate) fn read<T>(lock: &StateLock<T>) -> StateRef<'_, T> {
         lock.read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn try_read<T>(lock: &StateLock<T>) -> Option<StateRef<'_, T>> {
+        match lock.try_read() {
+            Ok(state) => Some(state),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 
     pub(crate) fn write<T>(lock: &StateLock<T>) -> StateMut<'_, T> {
@@ -147,6 +159,14 @@ fn hold<G: std::ops::Deref<Target = H5FileInner>>(state: G) -> Result<Held<G>> {
 #[track_caller]
 pub(crate) fn borrow_inner(inner: &SharedInner) -> Result<Held<sync::StateRef<'_, H5FileInner>>> {
     hold(sync::read(&inner.state))
+}
+
+/// [`borrow_inner`] for a drop, which must not wait: `None` while an
+/// operation holds the state exclusively, or once the writer has failed.
+pub(crate) fn try_borrow_inner(
+    inner: &SharedInner,
+) -> Option<Held<sync::StateRef<'_, H5FileInner>>> {
+    hold(sync::try_read(&inner.state)?).ok()
 }
 
 /// Hold the state exclusively. Required by paths that mutate shared writer
@@ -1636,7 +1656,11 @@ impl H5File {
     pub fn flush(&self) -> Result<()> {
         let mut inner = borrow_inner_mut(&self.inner)?;
         match &mut *inner {
-            H5FileInner::Writer(writer) => Ok(writer.handle().flush()?),
+            H5FileInner::Writer(writer) => {
+                let cached = writer.flush_chunk_caches();
+                writer.handle().flush()?;
+                Ok(cached?)
+            }
             H5FileInner::Reader(_) => Ok(()),
             H5FileInner::Closed => Ok(()),
         }

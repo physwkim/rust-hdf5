@@ -12,8 +12,6 @@ use std::time::Duration;
 use rayon::prelude::*;
 use rust_hdf5::{DatasetAccess, H5Dataset, H5File};
 
-const CHUNK: usize = 1 << 14;
-
 /// `job` as each of 4000 jobs on rayon's global pool; a wait that steals
 /// blocks the pool for good.
 fn on_rayon_workers(job: impl Fn(usize) + Sync) {
@@ -39,18 +37,24 @@ fn busy() {
     }
 }
 
-/// `write` from 500 of the jobs, the others busy.
-fn from_rayon_workers(path: &Path, write: impl Fn(&H5Dataset, &[i32]) + Sync) -> Vec<i32> {
+/// `write` from 500 of the jobs, the others busy. The dataset holds two
+/// chunks of `chunk` elements, and is unlimited when `max` is `None`.
+fn from_rayon_workers(
+    path: &Path,
+    chunk: usize,
+    max: Option<u64>,
+    write: impl Fn(&H5Dataset, &[i32]) + Sync,
+) -> Vec<i32> {
     let file = H5File::create(path).unwrap();
     let ds = file
         .new_dataset::<i32>()
-        .shape([2 * CHUNK as u64])
-        .chunk(&[CHUNK as u64])
-        .max_shape(&[None])
+        .shape([2 * chunk as u64])
+        .chunk(&[chunk as u64])
+        .max_shape(&[max])
         .deflate(1)
         .create("d")
         .unwrap();
-    let data: Vec<i32> = (0..2 * CHUNK as i32)
+    let data: Vec<i32> = (0..2 * chunk as i32)
         .map(|i| i.wrapping_mul(-1_640_531_535) >> 7)
         .collect();
     on_rayon_workers(|i| match i % 8 {
@@ -75,11 +79,26 @@ fn batch_writes_from_rayon_workers_to_one_dataset_finish() {
         "rust_hdf5_rayon_wait_batch_{}.h5",
         std::process::id()
     ));
-    from_rayon_workers(&path, |ds, data| {
+    from_rayon_workers(&path, 1 << 14, None, |ds, data| {
         let bytes: Vec<u8> = data.iter().flat_map(|v| v.to_le_bytes()).collect();
-        let (a, b) = bytes.split_at(4 * CHUNK);
+        let (a, b) = bytes.split_at(bytes.len() / 2);
         ds.write_chunks_batch(&[(0, a), (1, b)]).unwrap();
     });
+}
+
+/// The chunks a call leaves lent are encoded before it returns, under the
+/// dataset's lock. A stealing wait hangs about half the rounds.
+#[test]
+fn cached_writes_from_rayon_workers_to_one_dataset_finish() {
+    let path = std::env::temp_dir().join(format!(
+        "rust_hdf5_rayon_wait_cached_{}.h5",
+        std::process::id()
+    ));
+    for _ in 0..4 {
+        from_rayon_workers(&path, 1 << 17, Some(1 << 18), |ds, data| {
+            ds.write_slice(&[0], &[data.len() as u64], data).unwrap();
+        });
+    }
 }
 
 /// Reads of dataset `d` of the file at `path` from 500 of the jobs, holding

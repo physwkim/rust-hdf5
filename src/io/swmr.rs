@@ -873,6 +873,9 @@ impl SwmrWriter {
         // filling is written zero-padded first, and kept, so the frames a
         // reader is told about are frames it can read.
         self.write_band_buffers(Tail::Write)?;
+        // A chunk that does not store leaves the metadata to be written,
+        // as `H5F__flush_phase1` goes on past it (H5Fint.c:2305-2307).
+        let cached = self.writer.flush_chunk_caches();
 
         // Step 1: Flush chunk index structures for all chunked datasets —
         // extensible array (streaming), fixed array (fixed grid), and v2
@@ -910,7 +913,7 @@ impl SwmrWriter {
             self.writer.handle().sync_data()?;
         }
 
-        Ok(())
+        cached
     }
 
     /// Provide access to the underlying writer for creating non-streaming datasets.

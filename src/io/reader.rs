@@ -125,6 +125,33 @@ struct ChunkReadRequest<'a> {
     dst: ReadDst,
 }
 
+/// A write session's raw-data chunk cache, as the session's own reads go
+/// through it: `H5D__chunk_read` locks every chunk the cache can hold
+/// (H5Dchunk.c:3129-3141 and :2863-2868 at eeba6ab8). A read calls these
+/// for its chunks in row-major order, the order libhdf5 meets them in.
+pub(crate) trait SessionChunks: Send + Sync {
+    /// Whether the cache holds any chunk.
+    fn holds_any(&self) -> bool;
+    /// Whether the cache holds chunk `scaled`, written or not.
+    fn holds(&self, scaled: &[u64]) -> bool;
+    /// A read of `naccessed` bytes of chunk `scaled`, the extent being
+    /// `dims`, served by the cache: `read` gets the chunk's image. `None`
+    /// when the cache does not hold the chunk.
+    fn read_cached(
+        &self,
+        scaled: &[u64],
+        naccessed: u64,
+        dims: &[u64],
+        read: &mut dyn FnMut(&[u8]) -> IoResult<()>,
+    ) -> Option<IoResult<()>>;
+    /// A read of `naccessed` bytes of chunk `scaled`, stored and not held:
+    /// the cache makes room for it, and [`Self::loaded`] hands it the image.
+    fn admit(&self, scaled: &[u64], naccessed: u64, dims: &[u64]);
+    /// The image of a chunk [`Self::admit`] made room for, or `None` when it
+    /// could not be read whole.
+    fn loaded(&self, scaled: &[u64], image: Option<Vec<u8>>);
+}
+
 /// The dataset extent, chunk shape and element size a chunk-placement call
 /// reads through — constant across every chunk of one read, so
 /// [`for_each_chunk_row`] and the two sinks built on it take this once instead
@@ -1985,7 +2012,8 @@ pub(crate) type HeldChunkCache = (u64, std::sync::Arc<ChunkIndexCache>);
 
 mod dataset_table {
     use super::{
-        ChunkIndexCache, DatasetKey, DatasetReadInfo, HeldChunkCache, ObjectAttributes, VirtualPlan,
+        ChunkIndexCache, DatasetKey, DatasetReadInfo, HeldChunkCache, ObjectAttributes,
+        SessionChunks, VirtualPlan,
     };
     use crate::io::IoResult;
     use std::sync::{Arc, Mutex};
@@ -2020,6 +2048,9 @@ mod dataset_table {
         chunk_cache: Mutex<Option<HeldChunkCache>>,
         virtual_plan: Mutex<Option<Arc<VirtualPlan>>>,
         virtual_grows: std::sync::OnceLock<bool>,
+        /// The write session's cache of the entry's chunks, which its reads
+        /// go through.
+        session: Option<Arc<dyn SessionChunks>>,
     }
 
     impl DatasetTable {
@@ -2047,6 +2078,7 @@ mod dataset_table {
             info: DatasetReadInfo,
             cache: Option<HeldChunkCache>,
             aliases: Vec<String>,
+            session: Option<Arc<dyn SessionChunks>>,
         ) -> usize {
             let i = self.list.len();
             self.by_name.entry(info.name.clone()).or_insert(i);
@@ -2057,9 +2089,14 @@ mod dataset_table {
             self.keys.push(key);
             self.derived.push(Derived {
                 chunk_cache: Mutex::new(cache),
+                session,
                 ..Derived::default()
             });
             i
+        }
+
+        pub(super) fn session_chunks(&self, i: usize) -> Option<&dyn SessionChunks> {
+            self.derived[i].session.as_deref()
         }
 
         pub(super) fn into_chunk_caches(self) -> Vec<Option<HeldChunkCache>> {
@@ -4092,6 +4129,22 @@ pub(crate) fn read_heap_collection_from(
     Ok((coll, declared))
 }
 
+/// The chunks a read made room for in a session's cache and has yet to
+/// hand an image: dropped with some left, by a read that failed, the cache
+/// is told each could not be read.
+struct Admitted<'a> {
+    session: &'a dyn SessionChunks,
+    coords: std::collections::VecDeque<Vec<u64>>,
+}
+
+impl Drop for Admitted<'_> {
+    fn drop(&mut self) {
+        for at in self.coords.drain(..) {
+            self.session.loaded(&at, None);
+        }
+    }
+}
+
 /// One chunk's on-disk read request, built by a read path before any I/O.
 struct ChunkReadJob {
     /// Byte offset of the chunk's stored bytes.
@@ -5230,10 +5283,11 @@ impl Hdf5Reader {
         messages: DatasetMessages,
         cache: Option<HeldChunkCache>,
         aliases: Vec<String>,
+        session: Option<std::sync::Arc<dyn SessionChunks>>,
     ) -> Option<usize> {
         let path = messages.name.clone();
         match Self::dataset_read_info(&self.handle, &self.meta.ctx, messages) {
-            Ok(info) => Some(self.datasets.push(key, info, cache, aliases)),
+            Ok(info) => Some(self.datasets.push(key, info, cache, aliases, session)),
             Err(why) => {
                 self.unreadable.insert(path, why);
                 None
@@ -5300,7 +5354,7 @@ impl Hdf5Reader {
         std::sync::Arc::make_mut(&mut self.group_aliases).extend(catalog.group_aliases);
         for ds in catalog.datasets {
             let key = DatasetKey::Header(ds.object_header_address);
-            self.datasets.push(key, ds, None, Vec::new());
+            self.datasets.push(key, ds, None, Vec::new(), None);
         }
         self.unreadable.extend(catalog.unreadable);
         self.unloaded.extend(catalog.unloaded);
@@ -7916,7 +7970,7 @@ impl Hdf5Reader {
         dst: ReadDst,
     ) -> IoResult<()> {
         let info = &self.datasets[pos];
-        if read_unallocated(info, out, dst)? {
+        if !self.data_cached(pos) && read_unallocated(info, out, dst)? {
             return Ok(());
         }
 
@@ -8886,6 +8940,9 @@ impl Hdf5Reader {
             chunk_dims: view.chunk_dims(),
             element_size,
         };
+        if let Some(session) = self.datasets.session_chunks(pos) {
+            return self.read_session_chunks(pos, session, &view, req, &geo, output);
+        }
         if view.index_address() == UNDEF_ADDR || output.is_empty() {
             // Nothing stored or nothing wanted: the empty plan makes the
             // whole output fill.
@@ -8939,6 +8996,140 @@ impl Hdf5Reader {
             Some(&cache.images),
             output,
         )
+    }
+
+    /// Whether the write session's cache holds chunks of the dataset at
+    /// `pos`, which `H5D__read` reads through though no storage is allocated
+    /// (`H5D__chunk_is_data_cached`, H5Dio.c:245-249 at eeba6ab8).
+    fn data_cached(&self, pos: usize) -> bool {
+        self.datasets
+            .session_chunks(pos)
+            .is_some_and(SessionChunks::holds_any)
+    }
+
+    /// [`Self::read_chunked`] of a write session's dataset through the
+    /// session's chunk cache, `session`: each chunk the read touches is served
+    /// by the cache, or, when it is stored, read whole and handed to the cache,
+    /// in row-major order, as `H5D__chunk_read` locks each chunk
+    /// (H5Dchunk.c:3129-3166 at eeba6ab8). A chunk neither held nor stored
+    /// reads as one not in the index, and is not cached.
+    fn read_session_chunks(
+        &self,
+        pos: usize,
+        session: &dyn SessionChunks,
+        view: &ChunkIndexView,
+        req: ChunkReadRequest,
+        geo: &ChunkOutputGeometry,
+        output: &mut [u8],
+    ) -> IoResult<()> {
+        let ChunkReadRequest {
+            pipeline,
+            target,
+            fill,
+            fill_time,
+            dst,
+        } = req;
+        let dims = geo.dims;
+        let rank = dims.len();
+        let ranges = target.chunk_ranges(dims, geo.chunk_dims);
+        if output.is_empty() || ranges.iter().any(|r| r.is_empty()) {
+            return Ok(());
+        }
+        let skip_edges = self.datasets[pos].layout.dont_filter_partial_bound_chunks();
+        let zeros = vec![0u64; rank];
+        let place = ChunkPlacement::resolve(geo, target, &zeros);
+
+        let mut touched: Vec<(Vec<u64>, Option<ChunkReadJob>)> = Vec::new();
+        let mut gaps = false;
+        let index = (view.index_address() != UNDEF_ADDR)
+            .then(|| self.datasets.chunk_cache(pos, view.index_address()));
+        let mut at: Vec<u64> = ranges.iter().map(|r| r.start).collect();
+        'chunks: loop {
+            let rec = match &index {
+                Some(index) => index.with_blocks(|blocks| {
+                    chunk_lookup::find_stored(&self.handle, view, blocks, &at)
+                })?,
+                None => None,
+            };
+            let job = match rec {
+                Some(rec) => {
+                    let filtered = chunk_grid::chunk_pipeline(
+                        pipeline,
+                        skip_edges,
+                        dims,
+                        view.chunk_dims(),
+                        &at,
+                    )
+                    .is_some();
+                    Some(ChunkReadJob {
+                        addr: rec.addr,
+                        len: rec.read_len(filtered, view.chunk_bytes())?,
+                        filter_mask: filtered.then_some(rec.mask),
+                    })
+                }
+                None => {
+                    gaps |= !session.holds(&at);
+                    None
+                }
+            };
+            touched.push((at.clone(), job));
+            for d in (0..rank).rev() {
+                at[d] += 1;
+                if at[d] < ranges[d].end {
+                    continue 'chunks;
+                }
+                at[d] = ranges[d].start;
+            }
+            break;
+        }
+        // A chunk the cache lets go during the read is written, or was
+        // stored already, so only a chunk neither held nor stored leaves the
+        // fill showing.
+        if gaps {
+            Unwritten::missing_chunk(fill, fill_time)?.lay(output, dst);
+        }
+
+        let mut skipped: Vec<(usize, usize)> = Vec::new();
+        let mut jobs = Vec::new();
+        let mut admitted = Admitted {
+            session,
+            coords: std::collections::VecDeque::new(),
+        };
+        for (at, job) in touched {
+            let naccessed = ChunkOverlap::of(&place, &at).map_or(0, |o| o.bytes(geo.element_size));
+            let mut copy = |image: &[u8]| copy_chunk_runs(image, output, &place, &at, &mut skipped);
+            match session.read_cached(&at, naccessed, dims, &mut copy) {
+                Some(copied) => copied?,
+                None => {
+                    if let Some(job) = job {
+                        session.admit(&at, naccessed, dims);
+                        admitted.coords.push_back(at);
+                        jobs.push(Some(job));
+                    }
+                }
+            }
+        }
+        if !jobs.is_empty() {
+            let sinks = std::iter::repeat_with(|| ChunkSink::Staged)
+                .take(jobs.len())
+                .collect();
+            let decoded =
+                read_and_decompress_chunks(&self.handle, pipeline, jobs, sinks, geo.image_bytes())?;
+            let image_bytes = geo.image_bytes().unwrap_or(0);
+            for chunk in decoded {
+                let (ChunkDecoded::Image(image), Some(at)) = (chunk, admitted.coords.pop_front())
+                else {
+                    unreachable!("every admitted chunk is staged");
+                };
+                let copied = copy_chunk_runs(&image, output, &place, &at, &mut skipped);
+                session.loaded(&at, (image.len() as u64 == image_bytes).then_some(image));
+                copied?;
+            }
+        }
+        for (dst, len) in skipped {
+            fill_tiled_into(&mut output[dst..dst + len], fill.element()?);
+        }
+        Ok(())
     }
 
     /// The chunk index of the dataset at `pos`, as its catalog entry describes
@@ -9232,7 +9423,7 @@ impl Hdf5Reader {
         let fill = &info.fill;
         let external_files = &info.external_files;
 
-        if read_unallocated(info, out, dst)? {
+        if !self.data_cached(pos) && read_unallocated(info, out, dst)? {
             return Ok(());
         }
 

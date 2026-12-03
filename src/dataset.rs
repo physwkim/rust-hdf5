@@ -1405,9 +1405,33 @@ pub struct H5Dataset {
     /// shared-info count (H5Dint.c:1496-1500). `None` only for a read-mode
     /// name no dataset in the file answers to.
     ///
-    /// Held, never read: its whole job is to keep the `Weak` on it
-    /// upgradable until this handle goes away.
+    /// Held, and read only by the drop: its whole job is to keep the `Weak`
+    /// on it upgradable until this handle goes away.
     _open: Option<crate::io::reader::DatasetOpenToken>,
+}
+
+impl Drop for H5Dataset {
+    /// The last handle on a dataset closes it, and its chunk cache with it
+    /// (`H5D_close`, H5Dint.c:2045 at eeba6ab8).
+    fn drop(&mut self) {
+        let DatasetInfo::Writer { index, .. } = &self.info else {
+            return;
+        };
+        if self
+            ._open
+            .take()
+            .and_then(std::sync::Arc::into_inner)
+            .is_none()
+        {
+            return;
+        }
+        let Some(inner) = crate::file::try_borrow_inner(&self.file_inner) else {
+            return;
+        };
+        if let H5FileInner::Writer(writer) = &*inner {
+            writer.close_chunk_cache(*index);
+        }
+    }
 }
 
 /// `names` as a reference written through dataset `index` resolves them:
@@ -2906,8 +2930,10 @@ impl H5Dataset {
     /// — it is how [`write_raw`](Self::write_raw) and
     /// [`write_raw_bytes`](Self::write_raw_bytes) populate a chunked dataset
     /// (including the single auto-chunk created when a filter is set without
-    /// explicit chunk dimensions). Edge chunks are zero-padded to the full
-    /// chunk footprint, exactly as libhdf5 stores them.
+    /// explicit chunk dimensions). Chunks that fit the dataset's chunk cache
+    /// go through it, as libhdf5's `H5Dwrite` of the whole extent locks each
+    /// (H5Dchunk.c:3360-3404 at eeba6ab8); larger ones are stored at once,
+    /// edge chunks zero-padded to the full chunk footprint.
     fn write_full_image_chunked(
         &self,
         index: usize,
@@ -2932,6 +2958,10 @@ impl H5Dataset {
         // A buffered append tail would flush over the image at close; hand
         // it to the chunks first, the image below overwrites everything.
         writer.flush_append_buffer(index)?;
+        if writer.chunks_enter_cache(index) {
+            let dims = writer.dataset_dims(index).to_vec();
+            return Ok(writer.write_slice_inner(index, &vec![0; dims.len()], &dims, bytes)?);
+        }
         let chunk_dims = writer
             .dataset_chunk_dims(index)
             .ok_or_else(|| Hdf5Error::InvalidState("dataset has no chunk info".into()))?
@@ -3915,6 +3945,11 @@ impl H5Dataset {
     /// ```
     pub fn read_chunk_raw_at(&self, chunk_coords: &[u64]) -> Result<(Vec<u8>, u32)> {
         let coords_u64: Vec<u64> = chunk_coords.to_vec();
+        if let DatasetInfo::Writer { index, .. } = &self.info {
+            if let H5FileInner::Writer(writer) = &*borrow_inner(&self.file_inner)? {
+                writer.evict_cached_chunk(*index, &coords_u64)?;
+            }
+        }
         self.read_with(|reader, name| Ok(reader.read_chunk_raw_at(name, &coords_u64)?))
     }
 
@@ -3925,9 +3960,13 @@ impl H5Dataset {
     ///
     /// Works for both contiguous and chunked datasets. For a chunked dataset
     /// only the chunks the selection touches are rewritten — a partially
-    /// covered chunk is read back, patched, and written again, so updating one
-    /// row of an appendable dataset costs the chunks that row crosses rather
-    /// than the whole dataset. Elements of a touched chunk that the selection
+    /// covered chunk is read back once and patched in the dataset's chunk
+    /// cache, as libhdf5's is, so updating one row of an appendable dataset
+    /// costs the chunks that row crosses rather than the whole dataset. The
+    /// cache writes a chunk when it needs the room, when the last handle on
+    /// the dataset is dropped, and when the file or dataset is flushed or
+    /// closed; an error encoding the chunk is reported there. Elements of a
+    /// touched chunk that the selection
     /// does not cover keep their stored value, or the dataset's fill value if
     /// the chunk did not exist yet. Each `T` is converted into the dataset's
     /// datatype as [`write_raw`](Self::write_raw) converts it.
