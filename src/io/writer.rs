@@ -3,7 +3,7 @@
 //! Produces a valid HDF5 file with superblock v3, a root group object header,
 //! and datasets with contiguous or chunked storage. The output is readable by `h5dump`.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::dataset::DatasetAccess;
@@ -5924,9 +5924,11 @@ pub struct Hdf5Writer {
     root_found_format: Option<ObjectFormat>,
     /// Hands out the creation sequence numbers that order a group's links.
     next_creation_seq: Slot<u64>,
-    /// Object-reference elements waiting for their target's object header
-    /// address, which only exists once finalize has placed every header.
-    pending_object_references: Slot<Vec<PendingObjectReference>>,
+    /// The object each object-reference element names, by dataset and then
+    /// element, until finalize has placed every header and
+    /// [`write_object_reference_values`](Hdf5Writer::write_object_reference_values)
+    /// can put its address down. A later write to an element replaces it.
+    pending_object_references: Slot<BTreeMap<usize, BTreeMap<u64, NamedObject>>>,
     /// Heap-backed reference objects waiting for the same address — the
     /// pre-1.12 region form and every 1.12 form whose element is a blob id.
     pending_heap_references: Slot<Vec<PendingHeapReference>>,
@@ -6605,21 +6607,6 @@ impl SharedMessageConfig {
     }
 }
 
-/// One object-reference element written before its value could be known.
-///
-/// An `H5R_OBJECT1` element is the target's object header address, and
-/// addresses are assigned during finalize, so a write records the target
-/// here and [`Hdf5Writer::write_object_reference_values`] puts the address
-/// down once every header has one.
-pub(crate) struct PendingObjectReference {
-    /// Dataset holding the element.
-    dataset: usize,
-    /// Element index within that dataset.
-    element: u64,
-    /// The object the element names.
-    target: NamedObject,
-}
-
 /// One heap-backed reference object written before its target's address could
 /// be known.
 ///
@@ -7288,7 +7275,7 @@ impl Hdf5Writer {
             root_times: created_times(track_times),
             root_found_format: None,
             next_creation_seq: Slot::new(0, &epoch),
-            pending_object_references: Slot::new(Vec::new(), &epoch),
+            pending_object_references: Slot::new(BTreeMap::new(), &epoch),
             pending_heap_references: Slot::new(Vec::new(), &epoch),
             attribute_references: Slot::new(Vec::new(), &epoch),
             legacy,
@@ -9412,7 +9399,7 @@ impl Hdf5Writer {
             next_creation_seq: Slot::new(creation_seq, &epoch),
             stored_order,
             first_new_seq: creation_seq,
-            pending_object_references: Slot::new(Vec::new(), &epoch),
+            pending_object_references: Slot::new(BTreeMap::new(), &epoch),
             pending_heap_references: Slot::new(Vec::new(), &epoch),
             attribute_references: Slot::new(Vec::new(), &epoch),
             legacy,
@@ -10715,6 +10702,8 @@ impl Hdf5Writer {
     /// SWMR — the delete entry points refuse first.
     fn release_dataset_storage(&self, index: usize) -> IoResult<()> {
         use crate::format::messages::datatype::DatatypeMessage;
+        // Its elements go with it, and the references queued for them.
+        self.pending_object_references.lock().remove(&index);
         let (indexed, ndims, contiguous, vlen_refs, attrs, header_blocks, mapping_list) = {
             let ds = self.ds(index);
             let mut m = ds.lock();
@@ -10840,6 +10829,9 @@ impl Hdf5Writer {
     /// its messages: their global-heap objects, the count of each committed
     /// type they share, and the dense storage of `scope`.
     fn release_attributes(&self, scope: AttrScope, attrs: &AttributeSet) -> IoResult<()> {
+        self.attribute_references
+            .lock()
+            .retain(|r| r.scope != scope);
         for attr in attrs.modelled() {
             self.release_attr_vlen(attr)?;
         }
@@ -12171,14 +12163,9 @@ impl Hdf5Writer {
         }
         self.pending_object_references
             .lock()
-            .extend(
-                refs.into_iter()
-                    .map(|(element, target)| PendingObjectReference {
-                        dataset: index,
-                        element,
-                        target,
-                    }),
-            );
+            .entry(index)
+            .or_default()
+            .extend(refs);
         self.ds(index).stores.bump();
     }
 
@@ -12489,8 +12476,9 @@ impl Hdf5Writer {
         };
         self.pending_object_references
             .lock()
-            .iter()
-            .for_each(|p| named(p.target));
+            .values()
+            .flat_map(BTreeMap::values)
+            .for_each(|&t| named(t));
         self.pending_heap_references
             .lock()
             .iter()
@@ -12832,6 +12820,20 @@ impl Hdf5Writer {
             .retain(|r| !(r.scope == scope && r.name == name));
     }
 
+    /// Every queued object-reference element: its dataset, its index there
+    /// and the object it names.
+    fn queued_object_references(&self) -> Vec<(usize, u64, NamedObject)> {
+        self.pending_object_references
+            .lock()
+            .iter()
+            .flat_map(|(&dataset, elements)| {
+                elements
+                    .iter()
+                    .map(move |(&element, &target)| (dataset, element, target))
+            })
+            .collect()
+    }
+
     /// Write every pending object reference element as its target's object
     /// header address.
     ///
@@ -12842,17 +12844,12 @@ impl Hdf5Writer {
         // Snapshot rather than drain: a SWMR session finalizes twice, and the
         // close-time finalize rebuilds every header at a fresh address, so the
         // elements must be stamped again with the addresses that survive.
-        let pending: Vec<(usize, u64, NamedObject)> = self
-            .pending_object_references
-            .lock()
-            .iter()
-            .map(|p| (p.dataset, p.element, p.target))
-            .collect();
+        let pending = self.queued_object_references();
         for &(dataset, element, target) in &pending {
             let addr = self.reference_address(target);
             let image = self.object_reference_image(dataset, addr)?;
             let data_addr = self.local_element_block(dataset, "object references")?;
-            self.write_contiguous_bytes(
+            self.store_contiguous_bytes(
                 dataset,
                 &ContiguousTarget::Local(data_addr),
                 element * image.len() as u64,
@@ -16976,6 +16973,41 @@ impl Hdf5Writer {
     }
 
     /// Write `data` into a contiguous dataset's raw storage at *dataset-
+    /// relative* byte offset `off`, in place of the object references queued
+    /// for the elements it covers, as an `H5Dwrite` over them replaces them.
+    fn write_contiguous_bytes(
+        &self,
+        index: usize,
+        target: &ContiguousTarget,
+        off: u64,
+        data: &[u8],
+    ) -> IoResult<()> {
+        self.drop_queued_references(index, off, data.len() as u64);
+        self.store_contiguous_bytes(index, target, off, data)
+    }
+
+    /// Drop the object references queued for the elements of dataset `index`
+    /// that the `len` bytes at `off` cover.
+    fn drop_queued_references(&self, index: usize, off: u64, len: u64) {
+        if len == 0 || !self.pending_object_references.lock().contains_key(&index) {
+            return;
+        }
+        let width = u64::from(self.ds(index).lock().datatype.element_size_ctx(&self.ctx));
+        let covered = off / width..off.saturating_add(len).div_ceil(width);
+        let mut queue = self.pending_object_references.lock();
+        let Some(elements) = queue.get_mut(&index) else {
+            return;
+        };
+        let gone: Vec<u64> = elements.range(covered).map(|(&e, _)| e).collect();
+        for e in gone {
+            elements.remove(&e);
+        }
+        if elements.is_empty() {
+            queue.remove(&index);
+        }
+    }
+
+    /// Store `data` in a contiguous dataset's raw storage at *dataset-
     /// relative* byte offset `off`.
     ///
     /// The single owner of a contiguous raw-data write. Which storage that is
@@ -16985,7 +17017,7 @@ impl Hdf5Writer {
     ///
     /// It takes the registry lock, and for a compact target the dataset's slot
     /// lock, so the caller must not hold the slot lock.
-    fn write_contiguous_bytes(
+    fn store_contiguous_bytes(
         &self,
         index: usize,
         target: &ContiguousTarget,
@@ -23900,12 +23932,7 @@ impl Hdf5Writer {
             }
         }
 
-        let objects: Vec<(usize, u64, NamedObject)> = self
-            .pending_object_references
-            .lock()
-            .iter()
-            .map(|p| (p.dataset, p.element, p.target))
-            .collect();
+        let objects = self.queued_object_references();
         let mut stamps = ReferenceStamps::default();
         for (dataset, element, target) in objects {
             let stamp = self
@@ -28714,6 +28741,62 @@ mod tests {
             assert_eq!(version, bound.superblock_version(), "{bound:?}");
             std::fs::remove_file(&path).ok();
         }
+    }
+
+    /// A reference to an object deleted before the SWMR publish names the
+    /// block the publish gave it, and the close names the same one, so the
+    /// reference dangles as libhdf5 leaves one (`H5O_delete`, H5Oint.c:1505
+    /// at eeba6ab8): not null, and no object behind it.
+    #[test]
+    fn a_reference_to_a_target_deleted_before_an_swmr_publish_dangles_through_close() {
+        let path = temp_path("swmr_dangling_target");
+        let mut writer = Hdf5Writer::create(&path).unwrap();
+        let a = writer
+            .create_dataset("a", DatatypeMessage::i64_type(), &[1])
+            .unwrap();
+        writer.write_dataset_raw(a, &1i64.to_le_bytes()).unwrap();
+        let datatype = DatatypeMessage::object_reference(&writer.ctx);
+        let o = writer.create_dataset("o", datatype, &[1]).unwrap();
+        writer.write_object_references(o, 0, &["/a"]).unwrap();
+        writer.delete_dataset("a").unwrap();
+        let at = writer.ds(o).lock().data_addr as usize;
+        let element = || std::fs::read(&path).unwrap()[at..at + 8].to_vec();
+
+        writer.finalize_for_swmr().unwrap();
+        let published = element();
+        writer.close().unwrap();
+        assert_ne!(published, [0; 8]);
+        assert_eq!(element(), published);
+
+        let script = "import sys\n\
+             sys.dont_write_bytecode = True\n\
+             sys.path.insert(0, 'tests/fixtures')\n\
+             from gen_reference_identity import describe\n\
+             print('\\n'.join(describe(sys.argv[1])))\n";
+        for py in [
+            "/home/stevek/micromamba/envs/tomo/bin/python",
+            "/home/stevek/micromamba/envs/h5py316/bin/python",
+        ] {
+            if !std::path::Path::new(py).exists() {
+                continue;
+            }
+            let out = std::process::Command::new("timeout")
+                .args(["15", py, "-I", "-c", script])
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{py}: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            assert_eq!(
+                String::from_utf8(out.stdout).unwrap(),
+                "/o[0] ERR\n",
+                "{py}"
+            );
+        }
+        std::fs::remove_file(&path).ok();
     }
 
     /// A dataset header the SWMR publish could not fit into the chunk 0 it
