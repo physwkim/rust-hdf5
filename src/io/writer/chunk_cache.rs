@@ -757,7 +757,7 @@ impl ChunkCache {
 
     /// Forget every entry, and the storage that held them. The caller has
     /// stored the written ones.
-    fn clear(&mut self) {
+    pub(super) fn clear(&mut self) {
         debug_assert!(self.ids().iter().all(|&id| !self.is_dirty(id)));
         for e in std::mem::take(&mut self.entries).into_iter().flatten() {
             if let Image::Clean(image) = e.image {
