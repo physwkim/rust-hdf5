@@ -3682,18 +3682,12 @@ impl H5Dataset {
         }
     }
 
-    /// Extend the dimensions of a chunked dataset.
+    /// Raise each dimension to the larger of its current size and
+    /// `new_dims`, as `H5Dextend` does: a dimension asked to shrink keeps its
+    /// size. The layouts and limits are [`set_extent`](Self::set_extent)'s.
     pub fn extend(&self, new_dims: &[u64]) -> Result<()> {
         match &self.info {
-            DatasetInfo::Writer {
-                index, chunk_index, ..
-            } => {
-                if chunk_index.is_none() {
-                    return Err(Hdf5Error::InvalidState(
-                        "extend is only for chunked datasets".into(),
-                    ));
-                }
-
+            DatasetInfo::Writer { index, .. } => {
                 let dims_u64: Vec<u64> = new_dims.to_vec();
                 let inner = borrow_inner(&self.file_inner)?;
                 match &*inner {
@@ -6547,7 +6541,7 @@ mod tests {
     }
 
     #[test]
-    fn extend_cannot_shrink() {
+    fn extend_keeps_a_dimension_asked_to_shrink() {
         let path = temp_path("extend_shrink");
         let file = H5File::create(&path).unwrap();
         let ds = file
@@ -6558,10 +6552,11 @@ mod tests {
             .create("d")
             .unwrap();
         ds.append(&[1i32, 2, 3, 4]).unwrap();
-        // Shrinking below the written extent must be rejected.
-        assert!(ds.extend(&[2]).is_err());
-        // Growing is fine.
-        assert!(ds.extend(&[6]).is_ok());
+        ds.extend(&[2]).unwrap();
+        assert_eq!(ds.shape().unwrap(), [4]);
+        assert_eq!(ds.read_raw::<i32>().unwrap(), [1, 2, 3, 4]);
+        ds.extend(&[6]).unwrap();
+        assert_eq!(ds.shape().unwrap(), [6]);
         std::fs::remove_file(&path).ok();
     }
 

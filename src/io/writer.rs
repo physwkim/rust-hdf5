@@ -849,6 +849,17 @@ fn check_scaled_extent(chunk_dims: Option<&[u64]>, new_dims: &[u64]) -> IoResult
     Ok(())
 }
 
+fn check_extent_rank(dims: &[u64], new_dims: &[u64]) -> IoResult<()> {
+    if new_dims.len() != dims.len() {
+        return Err(crate::io::IoError::InvalidState(format!(
+            "extent rank mismatch: dataset has {} dimensions, got {}",
+            dims.len(),
+            new_dims.len()
+        )));
+    }
+    Ok(())
+}
+
 /// One file a dataset's raw data lives in, as the writer holds it: the name
 /// the I/O path opens, together with the local-heap offset the External File
 /// List message stores that name as.
@@ -22126,7 +22137,10 @@ impl Hdf5Writer {
         self.record_ea_chunk(index, chunk_idx, compressed_data, filter_mask)
     }
 
-    /// Extend the dimensions of a chunked dataset.
+    /// Raise each dimension to the larger of its current size and
+    /// `new_dims`, as `H5Dextend` does (H5Ddeprec.c:267-269 at eeba6ab8),
+    /// and set that extent as [`set_dataset_extent`](Self::set_dataset_extent)
+    /// sets one: a dimension asked to shrink keeps its size.
     pub fn extend_dataset(&self, index: usize, new_dims: &[u64]) -> IoResult<()> {
         let ds = self.ds(index);
         let _op = ds.write_op();
@@ -22136,50 +22150,17 @@ impl Hdf5Writer {
     /// [`Self::extend_dataset`] body; the caller holds the dataset's op lock
     /// or the writer exclusively.
     pub(crate) fn extend_dataset_inner(&self, index: usize, new_dims: &[u64]) -> IoResult<()> {
-        let ds = self.ds(index);
-        let m = ds.lock();
-        if !m.is_chunked() {
-            return Err(crate::io::IoError::InvalidState(
-                "can only extend chunked datasets".into(),
-            ));
-        }
-        if new_dims.len() != m.dataspace.dims.len() {
-            return Err(crate::io::IoError::InvalidState(format!(
-                "extend_dataset rank mismatch: dataset has {} dimensions, got {}",
-                m.dataspace.dims.len(),
-                new_dims.len()
-            )));
-        }
-        // The chunk index and append buffers assume the logical size only
-        // grows; shrinking below already-written data desynchronizes them.
-        for (d, (&new, &cur)) in new_dims.iter().zip(&m.dataspace.dims).enumerate() {
-            if new < cur {
-                return Err(crate::io::IoError::InvalidState(format!(
-                    "extend_dataset cannot shrink dimension {d} from {cur} to {new}"
-                )));
-            }
-            // An absent maximum shape means the shape is fixed (libhdf5
-            // defaults maxdims to dims at creation), so any growth exceeds it.
-            match m.dataspace.max_dims {
-                Some(ref max) if new > max[d] => {
-                    return Err(crate::io::IoError::InvalidState(format!(
-                        "extend_dataset dimension {d} ({new}) exceeds the maximum {}",
-                        max[d]
-                    )));
-                }
-                None if new > cur => {
-                    return Err(crate::io::IoError::InvalidState(format!(
-                        "extend_dataset dimension {d} ({new}) exceeds the maximum {cur}: \
-                         a dataset without a stored maximum shape is fixed at its extent"
-                    )));
-                }
-                _ => {}
-            }
-        }
-        check_scaled_extent(m.chunk_dims(), new_dims)?;
-        drop(m);
-        self.flush_append_buffer_for_extent(index, new_dims)?;
-        self.move_extent(index, new_dims)
+        let grown: Vec<u64> = {
+            let ds = self.ds(index);
+            let m = ds.lock();
+            check_extent_rank(&m.dataspace.dims, new_dims)?;
+            new_dims
+                .iter()
+                .zip(&m.dataspace.dims)
+                .map(|(&new, &cur)| new.max(cur))
+                .collect()
+        };
+        self.set_extent_inner(index, &grown)
     }
 
     /// Set the extent the checks before it allowed, and store the chunks it
@@ -22387,6 +22368,13 @@ impl Hdf5Writer {
     pub fn set_dataset_extent(&self, index: usize, new_dims: &[u64]) -> IoResult<()> {
         let ds = self.ds(index);
         let _op = ds.write_op();
+        self.set_extent_inner(index, new_dims)
+    }
+
+    /// [`Self::set_dataset_extent`] body; the caller holds the dataset's op
+    /// lock or the writer exclusively.
+    fn set_extent_inner(&self, index: usize, new_dims: &[u64]) -> IoResult<()> {
+        let ds = self.ds(index);
         let (old_dims, chunked) = {
             let m = ds.lock();
             // `H5D__set_extent` (H5Dint.c:3077-3080 at eeba6ab8).
@@ -22400,13 +22388,7 @@ impl Hdf5Writer {
                     "dataset has contiguous storage".into(),
                 ));
             }
-            if new_dims.len() != m.dataspace.dims.len() {
-                return Err(crate::io::IoError::InvalidState(format!(
-                    "set_extent rank mismatch: dataset has {} dimensions, got {}",
-                    m.dataspace.dims.len(),
-                    new_dims.len()
-                )));
-            }
+            check_extent_rank(&m.dataspace.dims, new_dims)?;
             // An absent maximum shape means the shape is fixed (libhdf5
             // defaults maxdims to dims at creation), so growth is bounded by
             // the extent.
