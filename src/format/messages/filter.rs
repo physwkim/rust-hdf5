@@ -1694,11 +1694,22 @@ fn apply_single_filter(filter: &Filter, data: &[u8], pass: Pass) -> FormatResult
                             // Uncompressed block
                             output.extend_from_slice(block);
                         } else {
-                            let decompressed =
-                                lz4_flex::decompress(block, cur_block).map_err(|e| {
-                                    FormatError::InvalidData(format!("LZ4 decompress: {}", e))
-                                })?;
-                            output.extend_from_slice(&decompressed);
+                            // SAFETY: `decompress_safe` stores every byte it counts.
+                            let n = unsafe {
+                                append_defined(&mut output, cur_block, |w| {
+                                    lz4::decompress_safe(block, w)
+                                })
+                            }
+                            .map_err(|at| {
+                                FormatError::InvalidData(format!(
+                                    "LZ4: corrupt block at its byte {at}"
+                                ))
+                            })?;
+                            if n != cur_block {
+                                return Err(FormatError::InvalidData(format!(
+                                    "LZ4: a block decoded to {n} bytes, expected {cur_block}"
+                                )));
+                            }
                         }
                         rpos += comp_size;
                     }
@@ -2298,7 +2309,7 @@ type BshufPack = Box<dyn FnMut(&[u8], &mut Vec<u8>)>;
 /// `bshuf_decompress_lz4_block` and `bshuf_decompress_zstd_block`
 /// (bitshuffle.c:83-119, :169-204, hdf5plugin v6.0.0).
 #[cfg(any(feature = "lz4", feature = "zstd"))]
-type BshufUnpack = Box<dyn FnMut(&[u8], &mut [u8]) -> FormatResult<usize>>;
+type BshufUnpack = Box<dyn FnMut(&[u8], &mut [std::mem::MaybeUninit<u8>]) -> FormatResult<usize>>;
 
 fn bitshuffle_compress(
     data: &[u8],
@@ -2425,13 +2436,14 @@ fn bitshuffle_decompress(
         let mut unpack: BshufUnpack = match codec {
             #[cfg(feature = "lz4")]
             BshufCodec::Lz4 => Box::new(|src, dst| {
-                lz4_flex::block::decompress_into(src, dst)
-                    .map_err(|e| FormatError::InvalidData(format!("bshuf LZ4: {e}")))
+                lz4::decompress_safe(src, dst).map_err(|at| {
+                    FormatError::InvalidData(format!("bshuf LZ4: corrupt block at its byte {at}"))
+                })
             }),
             #[cfg(feature = "zstd")]
             BshufCodec::Zstd(_) => {
                 let mut zstd = rust_zstd::Decompressor::new();
-                Box::new(move |src, dst| zstd_decompress_into(&mut zstd, src, dst))
+                Box::new(move |src, dst| zstd_decompress_into(&mut zstd, src, Byte::init(dst)))
             }
             _ => return Err(codec.unbuilt()),
         };
@@ -2468,10 +2480,8 @@ fn bitshuffle_decompress(
         let mut rpos = 12;
 
         let n_elems = orig_size / elem_size;
-        // No block holds more than the chunk, whatever the header's size.
-        let block_room = block_bytes.min(orig_size);
         let mut scratch = BitshuffleScratch::default();
-        let mut decompressed = vec![0u8; block_room];
+        let mut room = crate::format::defined::Room::default();
         // Every block (full or final) is length-prefixed; only the
         // `n_elems % 8` trailing elements are stored raw.
         for &block in &bshuf_block_plan(n_elems, block_elems) {
@@ -2487,13 +2497,14 @@ fn bitshuffle_decompress(
             let stream = crate::format::bytes::bytes_at(data, rpos, comp_size)
                 .map_err(|_| FormatError::InvalidData("bitshuffle: truncated block data".into()))?;
             let exp_size = block * elem_size;
-            let decompressed = &mut decompressed[..exp_size];
-            let got = unpack(stream, decompressed)?;
+            let got = unpack(stream, room.get(exp_size))?;
             if got != exp_size {
                 return Err(FormatError::InvalidData(format!(
                     "bitshuffle: block decompressed to {got} bytes, expected {exp_size}"
                 )));
             }
+            // SAFETY: `unpack` stores to the bytes it reports.
+            let decompressed = unsafe { room.written(exp_size) };
             push_bitshuffled(&mut output, decompressed, &mut scratch, elem_size, true);
             rpos += comp_size;
         }
@@ -3369,9 +3380,8 @@ impl BloscCodecs {
             BLOSC_BLOSCLZ_FORMAT => {
                 blosclz_decompress(src, dst).ok_or_else(|| bad("blosclz", &"corrupt stream"))?
             }
-            BLOSC_LZ4_FORMAT => {
-                lz4_flex::block::decompress_into(src, B::init(dst)).map_err(|e| bad("lz4", &e))?
-            }
+            BLOSC_LZ4_FORMAT => lz4::decompress_safe(src, dst)
+                .map_err(|at| bad("lz4", &format!("corrupt stream at its byte {at}")))?,
             BLOSC_SNAPPY_FORMAT => snap::raw::Decoder::new()
                 .decompress(src, B::init(dst))
                 .map_err(|e| bad("snappy", &e))?,

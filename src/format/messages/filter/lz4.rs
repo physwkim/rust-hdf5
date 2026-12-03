@@ -1,10 +1,10 @@
-//! LZ4 as lz4 1.10.0's `LZ4_compress_fast` writes a block (lz4.c, in
-//! c-blosc2 2.21.2's internal-complibs, which hdf5plugin 6.0.0 builds its
-//! Blosc, Blosc2, bitshuffle and LZ4 filters with). Each call starts from a
-//! zeroed table with no dictionary, as `LZ4_compress_fast_extState` does,
-//! and hashes as a 64-bit build does on every target.
+//! LZ4 as lz4 1.10.0's `LZ4_compress_fast` writes a block and
+//! `LZ4_decompress_safe` reads one (lz4.c, in c-blosc2 2.21.2's
+//! internal-complibs, which hdf5plugin 6.0.0 builds its Blosc, Blosc2,
+//! bitshuffle and LZ4 filters with). Each compression starts from a zeroed
+//! table with no dictionary, as `LZ4_compress_fast_extState` does, and
+//! hashes as a 64-bit build does on every target.
 
-#[cfg(feature = "blosc")]
 use crate::format::defined::Byte;
 
 pub(super) const MINMATCH: usize = 4;
@@ -424,6 +424,490 @@ fn generic<T: Table, S: Sink, const LIMITED: bool>(
     out.pos() - start
 }
 
+const ML_BITS: usize = 4;
+const WILDCOPYLENGTH: usize = 8;
+const MATCH_SAFEGUARD_DISTANCE: usize = 12;
+const FASTLOOP_SAFE_DISTANCE: usize = 64;
+const INC32: [usize; 8] = [0, 1, 2, 1, 0, 4, 4, 4];
+const DEC64: [isize; 8] = [0, 0, 0, -1, -4, 1, 2, 3];
+
+/// `LZ4_decompress_safe`: decode the block `src` into the front of `dst`
+/// and return how many bytes it stored, or, where C returns
+/// `-(ip - src) - 1`, the input offset `ip - src`. Every byte it counts
+/// is stored to; on failure the front of `dst` holds what C leaves there.
+pub(super) fn decompress_safe<B: Byte>(src: &[u8], dst: &mut [B]) -> Result<usize, usize> {
+    const { assert!(size_of::<B>() == 1) };
+    // SAFETY: a `Byte` is one byte, and `decode` stores only bytes.
+    unsafe { decode(src, dst.as_mut_ptr().cast(), dst.len()) }
+}
+
+/// Where the fast loop hands a sequence to the safe one.
+enum Resume {
+    Token,
+    /// `safe_literal_copy`, the literal length read.
+    Literals {
+        token: usize,
+        length: usize,
+    },
+    /// `safe_match_copy`, `MINMATCH` added.
+    Match {
+        offset: usize,
+        length: usize,
+    },
+}
+
+/// The address of C's `end - k`. Below the buffer it compares lower than
+/// any address in it, as C's pointer does, whether or not it saturates.
+#[inline(always)]
+fn limit(end: *const u8, k: usize) -> usize {
+    end.addr().saturating_sub(k)
+}
+
+/// C's `(uptrval)(p) + length < (uptrval)(p)`.
+#[inline(always)]
+fn wraps(p: *const u8, length: usize) -> bool {
+    p.addr().wrapping_add(length) < p.addr()
+}
+
+/// `read_variable_length`, `None` for its `rvl_error`.
+///
+/// # Safety
+///
+/// `*ip` is in the input, unless `initial_check` would stop at it.
+#[inline(always)]
+unsafe fn read_variable_length(
+    ip: &mut *const u8,
+    ilimit: usize,
+    initial_check: bool,
+) -> Option<usize> {
+    if initial_check && ip.addr() >= ilimit {
+        return None;
+    }
+    let mut length = 0usize;
+    loop {
+        // SAFETY: the caller's contract, then `*ip <= ilimit`, which lies
+        // inside the input.
+        let s = unsafe {
+            let s = **ip as usize;
+            *ip = ip.add(1);
+            s
+        };
+        length += s;
+        if ip.addr() > ilimit {
+            return None;
+        }
+        if usize::BITS < 64 && length > usize::MAX / 2 {
+            return None;
+        }
+        if s != 255 {
+            return Some(length);
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn copy<const N: usize>(dst: *mut u8, src: *const u8) {
+    // SAFETY: the caller's.
+    unsafe { std::ptr::copy_nonoverlapping(src, dst, N) }
+}
+
+/// `LZ4_wildCopy8`.
+#[inline(always)]
+unsafe fn wild_copy8(mut d: *mut u8, mut s: *const u8, e: *mut u8) {
+    loop {
+        // SAFETY: the caller's.
+        unsafe {
+            copy::<8>(d, s);
+            d = d.add(8);
+            s = s.add(8);
+        }
+        if d >= e {
+            break;
+        }
+    }
+}
+
+/// [`wild_copy8`] of a match `offset` back, `s` 8 or more bytes behind
+/// `d`. At offset 1 every byte it stores is the match's one byte, so its
+/// 8-byte steps are filled: copying each 8 from the 8 just stored ran at a
+/// tenth of the speed.
+#[inline(always)]
+unsafe fn match_copy8(d: *mut u8, s: *const u8, e: *mut u8, offset: usize) {
+    // SAFETY: the caller's.
+    unsafe {
+        if offset == 1 {
+            let n = e.addr().saturating_sub(d.addr()).max(1).next_multiple_of(8);
+            std::ptr::write_bytes(d, *s, n)
+        } else {
+            wild_copy8(d, s, e)
+        }
+    }
+}
+
+/// `LZ4_wildCopy32`.
+#[inline(always)]
+unsafe fn wild_copy32(mut d: *mut u8, mut s: *const u8, e: *mut u8) {
+    loop {
+        // SAFETY: the caller's.
+        unsafe {
+            copy::<16>(d, s);
+            copy::<16>(d.add(16), s.add(16));
+            d = d.add(32);
+            s = s.add(32);
+        }
+        if d >= e {
+            break;
+        }
+    }
+}
+
+/// The first 8 bytes of a match at an `offset` below 8, leaving `m` 8 or
+/// more bytes behind `d + 8`.
+#[inline(always)]
+unsafe fn match_head(d: *mut u8, m: &mut *const u8, offset: usize) {
+    // SAFETY: the caller's.
+    unsafe {
+        (d as *mut u32).write_unaligned(0);
+        *d = **m;
+        *d.add(1) = *m.add(1);
+        *d.add(2) = *m.add(2);
+        *d.add(3) = *m.add(3);
+        *m = m.add(INC32[offset]);
+        copy::<4>(d.add(4), *m);
+        *m = m.offset(-DEC64[offset]);
+    }
+}
+
+/// `LZ4_memcpy_using_offset`.
+#[inline(always)]
+unsafe fn memcpy_using_offset(mut d: *mut u8, mut m: *const u8, e: *mut u8, offset: usize) {
+    // SAFETY: the caller's.
+    unsafe {
+        let v = match offset {
+            1 => *m as u64 * 0x0101_0101_0101_0101,
+            2 => (m as *const u16).read_unaligned() as u64 * 0x0001_0001_0001_0001,
+            4 => {
+                let x = (m as *const u32).read_unaligned() as u64;
+                x | x << 32
+            }
+            _ => {
+                if offset < 8 {
+                    match_head(d, &mut m, offset);
+                } else {
+                    copy::<8>(d, m);
+                    m = m.add(8);
+                }
+                return wild_copy8(d.add(8), m, e);
+            }
+        };
+        loop {
+            (d as *mut u64).write_unaligned(v);
+            d = d.add(8);
+            if d >= e {
+                break;
+            }
+        }
+    }
+}
+
+#[inline(always)]
+unsafe fn read_le16(ip: *const u8) -> usize {
+    // SAFETY: the caller's.
+    u16::from_le(unsafe { (ip as *const u16).read_unaligned() }) as usize
+}
+
+/// `LZ4_decompress_generic` for a full block and no dictionary, with the
+/// fast loop x86-64 builds.
+///
+/// # Safety
+///
+/// `dst` is valid for writes of `cap` bytes.
+unsafe fn decode(src: &[u8], dst: *mut u8, cap: usize) -> Result<usize, usize> {
+    let ilen = src.len();
+    let istart = src.as_ptr();
+    let iend = istart.wrapping_add(ilen);
+    let oend = dst.wrapping_add(cap);
+    let mut ip = istart;
+    let mut op = dst;
+    macro_rules! fail {
+        () => {
+            return Err(ip.addr() - istart.addr())
+        };
+    }
+    if cap == 0 {
+        return if ilen == 1 && src[0] == 0 {
+            Ok(0)
+        } else {
+            Err(0)
+        };
+    }
+    if ilen == 0 {
+        return Err(0);
+    }
+    let i_run = limit(iend, RUN_MASK);
+    let i_match = limit(iend, LASTLITERALS - 1);
+
+    // SAFETY, in both loops: each access lies within `src` and `dst` by
+    // the checks lz4.c makes before it, which these keep in its order.
+    let resume = 'fast: {
+        if cap < FASTLOOP_SAFE_DISTANCE {
+            break 'fast Resume::Token;
+        }
+        let o_fast = limit(oend, FASTLOOP_SAFE_DISTANCE);
+        let o_32 = limit(oend, 32);
+        let i_32 = limit(iend, 32);
+        let i_17 = limit(iend, 16 + 1);
+        loop {
+            let token = unsafe { *ip } as usize;
+            ip = unsafe { ip.add(1) };
+            let mut length = token >> ML_BITS;
+            if length == RUN_MASK {
+                let Some(addl) = (unsafe { read_variable_length(&mut ip, i_run, true) }) else {
+                    fail!()
+                };
+                length += addl;
+                if wraps(op, length) || wraps(ip, length) {
+                    fail!()
+                }
+                if op.addr() + length > o_32 || ip.addr() + length > i_32 {
+                    break 'fast Resume::Literals { token, length };
+                }
+                unsafe {
+                    wild_copy32(op, ip, op.add(length));
+                    ip = ip.add(length);
+                    op = op.add(length);
+                }
+            } else if ip.addr() <= i_17 {
+                unsafe {
+                    copy::<16>(op, ip);
+                    ip = ip.add(length);
+                    op = op.add(length);
+                }
+            } else {
+                break 'fast Resume::Literals { token, length };
+            }
+
+            let offset = unsafe { read_le16(ip) };
+            ip = unsafe { ip.add(2) };
+            let mut length = token & ML_MASK;
+            if length == ML_MASK {
+                let Some(addl) = (unsafe { read_variable_length(&mut ip, i_match, false) }) else {
+                    fail!()
+                };
+                length += addl + MINMATCH;
+                if wraps(op, length) {
+                    fail!()
+                }
+                if op.addr() + length >= o_fast {
+                    break 'fast Resume::Match { offset, length };
+                }
+            } else {
+                length += MINMATCH;
+                if op.addr() + length >= o_fast {
+                    break 'fast Resume::Match { offset, length };
+                }
+                if offset <= op.addr() - dst.addr() && offset >= 8 {
+                    unsafe {
+                        let m = op.sub(offset);
+                        copy::<8>(op, m);
+                        copy::<8>(op.add(8), m.add(8));
+                        copy::<2>(op.add(16), m.add(16));
+                        op = op.add(length);
+                    }
+                    continue;
+                }
+            }
+            if offset > op.addr() - dst.addr() {
+                fail!()
+            }
+            unsafe {
+                let m = op.sub(offset);
+                let cpy = op.add(length);
+                if offset < 16 {
+                    memcpy_using_offset(op, m, cpy, offset);
+                } else {
+                    wild_copy32(op, m, cpy);
+                }
+                op = cpy;
+            }
+        }
+    };
+
+    let short_i = limit(iend, 14 + 2);
+    let short_o = limit(oend, 14 + 18);
+    let i_lits = limit(iend, 2 + 1 + LASTLITERALS);
+    let o_mflimit = limit(oend, MFLIMIT);
+    let o_last = limit(oend, LASTLITERALS);
+    let o_safeguard = limit(oend, MATCH_SAFEGUARD_DISTANCE);
+    let o_copy_limit = limit(oend, WILDCOPYLENGTH - 1);
+    let mut resume = resume;
+    'safe: loop {
+        let (offset, length) = 'safe_match_copy: {
+            let (offset, mut length) = 'copy_match: {
+                let (token, length) = 'safe_literal_copy: {
+                    match std::mem::replace(&mut resume, Resume::Token) {
+                        Resume::Match { offset, length } => {
+                            break 'safe_match_copy (offset, length)
+                        }
+                        Resume::Literals { token, length } => {
+                            break 'safe_literal_copy (token, length)
+                        }
+                        Resume::Token => {}
+                    }
+                    let token = unsafe { *ip } as usize;
+                    ip = unsafe { ip.add(1) };
+                    let mut length = token >> ML_BITS;
+                    if length != RUN_MASK && ip.addr() < short_i && op.addr() <= short_o {
+                        let offset;
+                        unsafe {
+                            copy::<16>(op, ip);
+                            op = op.add(length);
+                            ip = ip.add(length);
+                            offset = read_le16(ip);
+                            ip = ip.add(2);
+                        }
+                        let length = token & ML_MASK;
+                        if length != ML_MASK && offset >= 8 && offset <= op.addr() - dst.addr() {
+                            unsafe {
+                                let m = op.sub(offset);
+                                copy::<8>(op, m);
+                                copy::<8>(op.add(8), m.add(8));
+                                copy::<2>(op.add(16), m.add(16));
+                                op = op.add(length + MINMATCH);
+                            }
+                            continue 'safe;
+                        }
+                        break 'copy_match (offset, length);
+                    }
+                    if length == RUN_MASK {
+                        let Some(addl) = (unsafe { read_variable_length(&mut ip, i_run, true) })
+                        else {
+                            fail!()
+                        };
+                        length += addl;
+                        if wraps(op, length) || wraps(ip, length) {
+                            fail!()
+                        }
+                    }
+                    (token, length)
+                };
+
+                if op.addr() + length > o_mflimit || ip.addr() + length > i_lits {
+                    if ip.addr() + length != iend.addr() || op.addr() + length > oend.addr() {
+                        fail!()
+                    }
+                    unsafe {
+                        std::ptr::copy_nonoverlapping(ip, op, length);
+                        op = op.add(length);
+                    }
+                    return Ok(op.addr() - dst.addr());
+                }
+                let cpy = unsafe { op.add(length) };
+                unsafe {
+                    wild_copy8(op, ip, cpy);
+                    ip = ip.add(length);
+                    op = cpy;
+                    let offset = read_le16(ip);
+                    ip = ip.add(2);
+                    (offset, token & ML_MASK)
+                }
+            };
+
+            if length == ML_MASK {
+                let Some(addl) = (unsafe { read_variable_length(&mut ip, i_match, false) }) else {
+                    fail!()
+                };
+                length += addl;
+                if wraps(op, length) {
+                    fail!()
+                }
+            }
+            (offset, length + MINMATCH)
+        };
+
+        if offset > op.addr() - dst.addr() {
+            fail!()
+        }
+        let cpy = op.addr() + length;
+        unsafe {
+            let mut m = op.sub(offset) as *const u8;
+            if offset < 8 {
+                match_head(op, &mut m, offset);
+            } else {
+                copy::<8>(op, m);
+                m = m.add(8);
+            }
+            op = op.add(8);
+            if cpy > o_safeguard {
+                if cpy > o_last {
+                    fail!()
+                }
+                if op.addr() < o_copy_limit {
+                    let n = o_copy_limit - op.addr();
+                    match_copy8(op, m, op.add(n), offset);
+                    m = m.add(n);
+                    op = op.add(n);
+                }
+                while op.addr() < cpy {
+                    *op = *m;
+                    op = op.add(1);
+                    m = m.add(1);
+                }
+            } else {
+                copy::<8>(op, m);
+                if length > 16 {
+                    match_copy8(op.add(8), m.add(8), dst.add(cpy - dst.addr()), offset);
+                }
+            }
+        }
+        op = unsafe { dst.add(cpy - dst.addr()) };
+    }
+}
+
+#[cfg(test)]
+mod decode_tests {
+    use super::decompress_safe;
+
+    fn fnv1a(b: &[u8]) -> u64 {
+        b.iter().fold(0xCBF2_9CE4_8422_2325, |h, &x| {
+            (h ^ x as u64).wrapping_mul(0x100_0000_01B3)
+        })
+    }
+
+    /// `fixtures/gen_lz4_decompress_safe.py`: what C returns for each block
+    /// and leaves in a buffer of 0xA5 bytes.
+    #[test]
+    fn blocks_decode_as_lz4_decompress_safe_decodes_them() {
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/lz4_decompress_safe.bin");
+        let f = std::fs::read(path).unwrap();
+        assert_eq!(&f[..4], b"LZ4S");
+        let word = |at: usize| u32::from_le_bytes(f[at..at + 4].try_into().unwrap());
+        let (count, mut at) = (word(4), 8);
+        for case in 0..count {
+            let (cap, n) = (word(at) as usize, word(at + 4) as usize);
+            let src = &f[at + 8..at + 8 + n];
+            at += 8 + n;
+            let rc = word(at) as i32 as i64;
+            let hash = u64::from_le_bytes(f[at + 4..at + 12].try_into().unwrap());
+            at += 12;
+            let mut out = vec![0xA5; cap];
+            let ours = match decompress_safe(src, &mut out) {
+                Ok(n) => n as i64,
+                Err(pos) => -(pos as i64) - 1,
+            };
+            assert_eq!((ours, fnv1a(&out)), (rc, hash), "case {case}");
+            let mut fresh = Vec::<u8>::with_capacity(cap);
+            if let Ok(n) = decompress_safe(src, &mut fresh.spare_capacity_mut()[..cap]) {
+                // SAFETY: `decompress_safe` stores every byte it counts.
+                unsafe { fresh.set_len(n) };
+                assert!(fresh[..] == out[..n], "case {case}");
+            }
+        }
+        assert_eq!(at, f.len());
+    }
+}
+
 #[cfg(all(test, feature = "blosc"))]
 mod tests {
     use super::*;
@@ -457,7 +941,8 @@ mod tests {
             let mut out = vec![0; bound(n)];
             for accel in [1, 3, 10] {
                 let c = compress(accel, input, &mut out);
-                let back = lz4_flex::block::decompress(&out[..c], n).unwrap();
+                let mut back = vec![0; n];
+                assert_eq!(decompress_safe(&out[..c], &mut back), Ok(n));
                 assert!(back == input, "{n} bytes, accel {accel}");
                 let short = compress(accel, input, &mut out[..c - 1]);
                 assert_eq!(short, 0, "{n} bytes, accel {accel}");

@@ -633,7 +633,11 @@ mod tests {
             let mut out = vec![0; n + n / 255 + 16];
             for clevel in 1..=9 {
                 let c = compress(clevel, input, &mut out, &mut st);
-                let back = lz4_flex::block::decompress(&out[..c], n).unwrap();
+                let mut back = vec![0; n];
+                assert_eq!(
+                    super::super::lz4::decompress_safe(&out[..c], &mut back),
+                    Ok(n)
+                );
                 assert!(back == input, "{n} bytes, clevel {clevel}");
                 let short = compress(clevel, input, &mut out[..c - 1], &mut st);
                 assert_eq!(short, 0, "{n} bytes, clevel {clevel}");
