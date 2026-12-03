@@ -426,6 +426,18 @@ impl ReadSource {
         }
         pread_exact(file, at, buf)
     }
+
+    /// The `len` bytes at absolute offset `at` in the map, where
+    /// [`read_exact_into`](Self::read_exact_into) would serve `piece`-byte
+    /// parts of them into `dst` from it.
+    fn lend(&self, at: u64, len: u64, piece: usize, dst: ReadDst) -> Option<&[u8]> {
+        #[cfg(feature = "mmap")]
+        if let Some(map) = self.map_for(piece, dst) {
+            return mapped_range(map, at, usize::try_from(len).ok()?);
+        }
+        let _ = (at, len, piece, dst);
+        None
+    }
 }
 
 /// Which reads the end of the file's allocated space (absolute) holds.
@@ -1166,6 +1178,26 @@ impl FileHandle {
         }
         self.source
             .read_exact_into(&self.file, at, buf, dst, self.alloc.zero_fills())
+    }
+
+    /// The `len` bytes at `offset` in place, where this handle would serve
+    /// [`read_exact_at_into`](Self::read_exact_at_into) reads of
+    /// `piece`-byte parts of them into `dst` out of its map, and the map
+    /// holds them all. A caller that copies runs out of a stretch takes them
+    /// from here with no read at all. `None` where those reads go to the
+    /// descriptor, or would fail; reading the runs says why.
+    pub(crate) fn lend_at(
+        &self,
+        offset: u64,
+        len: u64,
+        piece: usize,
+        dst: ReadDst,
+    ) -> Option<&[u8]> {
+        let at = self.abs(offset).ok()?;
+        if let Some(eoa) = self.alloc.reads() {
+            within_eoa(at, len, eoa).ok()?;
+        }
+        self.source.lend(at, len, piece, dst)
     }
 
     /// Read up to `max_len` bytes starting at the given byte offset, as
@@ -2007,6 +2039,34 @@ mod read_source_tests {
         assert_eq!(handle.file_size().unwrap(), 8192);
         assert_eq!(handle.read_at(4096, 4096).unwrap(), vec![2u8; 4096]);
         assert_eq!(handle.read_at(0, 4096).unwrap(), vec![1u8; 4096]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A handle lends a stretch in place exactly where it would serve reads
+    /// of its pieces out of the map. A stretch the map does not hold, and a
+    /// piece too large to copy from it into a fresh buffer, go to the read.
+    #[test]
+    fn a_map_lends_what_its_reads_would_copy() {
+        let d = dir("lend");
+        let path = d.join("f.bin");
+        let bytes: Vec<u8> = (0..16384u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let handle = FileHandle::open_read(&path).unwrap();
+        let mapped = handle.is_mapped();
+        let lent = handle.lend_at(100, 1000, 8, ReadDst::Fresh);
+        assert_eq!(lent, mapped.then_some(&bytes[100..1100]));
+        assert_eq!(handle.lend_at(16000, 1000, 8, ReadDst::Fresh), None);
+        if mapped {
+            assert_eq!(handle.lend_at(0, 16384, 16384, ReadDst::Fresh), None);
+            let whole = handle.lend_at(0, 16384, 16384, ReadDst::Reused);
+            assert_eq!(whole, Some(&bytes[..]));
+        }
+        drop(handle);
+
+        let writable =
+            FileHandle::open_readwrite_with_locking(&path, FileLocking::Disabled).unwrap();
+        assert_eq!(writable.lend_at(0, 8, 8, ReadDst::Fresh), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 

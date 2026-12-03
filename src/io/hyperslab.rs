@@ -4,10 +4,11 @@
 //! contiguous/chunked dataset, writing a slice into a contiguous dataset, and
 //! scattering a slice across a chunked dataset's chunk buffers — decomposes
 //! the selection into the same set of maximal contiguous byte-runs.
-//! [`for_each_dual_run`] is the single owner of that geometry, so the "one
+//! [`for_each_dual_row`] is the single owner of that geometry, so the "one
 //! transfer per last-axis row" defect cannot reappear in one path while
-//! another is fixed. [`for_each_contiguous_run`] is the special case where the
-//! second array *is* the selection.
+//! another is fixed; [`for_each_dual_run`] hands its runs over one at a time.
+//! [`for_each_contiguous_run`] is the special case where the second array *is*
+//! the selection.
 
 use crate::format::messages::dataspace::MAX_RANK;
 use crate::io::IoResult;
@@ -88,6 +89,21 @@ pub(crate) fn for_each_contiguous_run(
     )
 }
 
+/// [`for_each_contiguous_run`]'s runs a [`RunRow`] at a time, `dst` the
+/// offset in the `counts`-shaped selection and `src` the offset in the
+/// dataset.
+pub(crate) fn for_each_contiguous_row(
+    dims: &[u64],
+    starts: &[u64],
+    counts: &[u64],
+    element_size: u64,
+    f: impl FnMut(RunRow) -> IoResult<()>,
+) -> IoResult<()> {
+    let mut scratch = Scratch::new();
+    let origin = scratch.words(counts.len());
+    for_each_dual_row(counts, origin, dims, starts, counts, element_size, f)
+}
+
 /// Visit the maximal contiguous byte-runs shared by the *same* logical region
 /// as it sits in two differently-shaped row-major arrays.
 ///
@@ -112,6 +128,96 @@ pub(crate) fn for_each_dual_run(
     element_size: u64,
     mut f: impl FnMut(u64, u64, usize) -> IoResult<()>,
 ) -> IoResult<()> {
+    for_each_dual_row(
+        dst_dims,
+        dst_starts,
+        src_dims,
+        src_starts,
+        counts,
+        element_size,
+        |row| {
+            for k in 0..row.n {
+                let (dst, src) = row.run(k);
+                f(dst, src, row.len)?;
+            }
+            Ok(())
+        },
+    )
+}
+
+/// `n` runs of `len` bytes each, the `k`-th at `dst + k * dst_step` in one
+/// array and at `src + k * src_step` in the other.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct RunRow {
+    pub(crate) dst: u64,
+    pub(crate) src: u64,
+    pub(crate) len: usize,
+    pub(crate) n: u64,
+    pub(crate) dst_step: u64,
+    pub(crate) src_step: u64,
+}
+
+impl RunRow {
+    /// A row of the one run `[dst, dst + len)` / `[src, src + len)`.
+    pub(crate) fn single(dst: u64, src: u64, len: usize) -> Self {
+        Self {
+            dst,
+            src,
+            len,
+            n: 1,
+            dst_step: 0,
+            src_step: 0,
+        }
+    }
+
+    /// The `k`-th run's offsets, as `(dst, src)`.
+    pub(crate) fn run(&self, k: u64) -> (u64, u64) {
+        (self.dst + k * self.dst_step, self.src + k * self.src_step)
+    }
+
+    /// The runs `k..k + n` of this row, as a row of their own.
+    pub(crate) fn sub(&self, k: u64, n: u64) -> Self {
+        let (dst, src) = self.run(k);
+        Self {
+            dst,
+            src,
+            n,
+            ..*self
+        }
+    }
+
+    /// One past the last byte the row's runs take in the second array.
+    pub(crate) fn src_end(&self) -> u64 {
+        Self::end(self.src, self.n, self.src_step, self.len)
+    }
+
+    /// One past the last byte the row's runs take in the first array.
+    pub(crate) fn dst_end(&self) -> u64 {
+        Self::end(self.dst, self.n, self.dst_step, self.len)
+    }
+
+    fn end(at: u64, n: u64, step: u64, len: usize) -> u64 {
+        (n - 1)
+            .saturating_mul(step)
+            .saturating_add(at)
+            .saturating_add(len as u64)
+    }
+}
+
+/// [`for_each_dual_run`]'s runs, handed over a row at a time: the innermost
+/// dimension the runs do not take in whole and that holds more than one of
+/// them is walked by stride, as `H5VM_stride_copy` walks it (H5VM.c:618 at
+/// eeba6ab8), so a selection one element wide costs a row per outer
+/// coordinate, not a call per element. Rows come in the order their runs do.
+pub(crate) fn for_each_dual_row(
+    dst_dims: &[u64],
+    dst_starts: &[u64],
+    src_dims: &[u64],
+    src_starts: &[u64],
+    counts: &[u64],
+    element_size: u64,
+    mut f: impl FnMut(RunRow) -> IoResult<()>,
+) -> IoResult<()> {
     let ndims = counts.len();
     debug_assert_eq!(dst_dims.len(), ndims);
     debug_assert_eq!(dst_starts.len(), ndims);
@@ -122,7 +228,11 @@ pub(crate) fn for_each_dual_run(
     }
     if ndims == 0 {
         // A rank-0 box is a scalar's one element.
-        return f(0, 0, crate::format::bytes::to_usize(element_size)?);
+        return f(RunRow::single(
+            0,
+            0,
+            crate::format::bytes::to_usize(element_size)?,
+        ));
     }
     let mut scratch = Scratch::new();
     let (dst_strides, rest) = scratch.words(3 * ndims).split_at_mut(ndims);
@@ -140,21 +250,32 @@ pub(crate) fn for_each_dual_run(
     }
     let run_elems: u64 = counts[m..].iter().product();
     let run_bytes = crate::format::bytes::to_usize(run_elems * element_size)?;
-    // Offset of the run's first element within dims `[m, ndims)` is constant
-    // across outer iterations (dim `m` starts at its start coordinate, deeper
-    // dims at 0 since a fully-selected dimension must start at 0).
-    let dst_base: u64 = (m..ndims).map(|d| dst_starts[d] * dst_strides[d]).sum();
-    let src_base: u64 = (m..ndims).map(|d| src_starts[d] * src_strides[d]).sum();
-    let n_outer: u64 = counts[..m].iter().product(); // empty product == 1
+    // The row walks dimension `r`; the dimensions between it and the run
+    // hold one coordinate each and only shift the base.
+    let r = (0..m).rev().find(|&d| counts[d] > 1).unwrap_or(m);
+    let dst_base: u64 = (0..ndims).map(|d| dst_starts[d] * dst_strides[d]).sum();
+    let src_base: u64 = (0..ndims).map(|d| src_starts[d] * src_strides[d]).sum();
+    let (n, dst_step, src_step) = match r < m {
+        true => (counts[r], dst_strides[r], src_strides[r]),
+        false => (1, 0, 0),
+    };
+    let n_outer: u64 = counts[..r].iter().product(); // empty product == 1
     for _ in 0..n_outer {
-        let mut dst_off = dst_base;
-        let mut src_off = src_base;
-        for d in 0..m {
-            dst_off += (dst_starts[d] + coords[d]) * dst_strides[d];
-            src_off += (src_starts[d] + coords[d]) * src_strides[d];
+        let mut dst = dst_base;
+        let mut src = src_base;
+        for d in 0..r {
+            dst += coords[d] * dst_strides[d];
+            src += coords[d] * src_strides[d];
         }
-        f(dst_off, src_off, run_bytes)?;
-        for d in (0..m).rev() {
+        f(RunRow {
+            dst,
+            src,
+            len: run_bytes,
+            n,
+            dst_step,
+            src_step,
+        })?;
+        for d in (0..r).rev() {
             coords[d] += 1;
             if coords[d] < counts[d] {
                 break;
@@ -163,6 +284,55 @@ pub(crate) fn for_each_dual_run(
         }
     }
     Ok(())
+}
+
+/// Copy every run of `row` from `src` into `dst`, or nothing when one of them
+/// reaches past either.
+pub(crate) fn copy_row(dst: &mut [u8], src: &[u8], row: &RunRow) -> IoResult<()> {
+    if row.dst_end() > dst.len() as u64 || row.src_end() > src.len() as u64 {
+        return Err(crate::io::IoError::InvalidState(format!(
+            "{} runs of {} bytes reach past a copy of {} bytes into {}",
+            row.n,
+            row.len,
+            src.len(),
+            dst.len()
+        )));
+    }
+    // In bounds, every offset below fits a usize.
+    let at = (row.dst as usize, row.src as usize);
+    let step = (row.dst_step as usize, row.src_step as usize);
+    match row.len {
+        1 => copy_runs::<1>(dst, src, at, step, row.n),
+        2 => copy_runs::<2>(dst, src, at, step, row.n),
+        4 => copy_runs::<4>(dst, src, at, step, row.n),
+        8 => copy_runs::<8>(dst, src, at, step, row.n),
+        16 => copy_runs::<16>(dst, src, at, step, row.n),
+        len => {
+            let (mut d, mut s) = at;
+            for _ in 0..row.n {
+                dst[d..d + len].copy_from_slice(&src[s..s + len]);
+                d += step.0;
+                s += step.1;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// [`copy_row`]'s loop for a run length known at compile time, which copies a
+/// run as one move instead of a call.
+fn copy_runs<const N: usize>(
+    dst: &mut [u8],
+    src: &[u8],
+    (mut d, mut s): (usize, usize),
+    (dst_step, src_step): (usize, usize),
+    n: u64,
+) {
+    for _ in 0..n {
+        dst[d..d + N].copy_from_slice(&src[s..s + N]);
+        d += dst_step;
+        s += src_step;
+    }
 }
 
 /// Visit the boxes that tile the stretch of elements `[first, first + len)`

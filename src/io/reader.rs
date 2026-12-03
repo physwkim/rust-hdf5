@@ -58,7 +58,8 @@ use crate::io::chunk_grid;
 use crate::io::chunk_lookup::{self, BlockCache, ChunkIndexView, IndexKind};
 use crate::io::file_handle::{FileHandle, ReadDst};
 use crate::io::hyperslab::{
-    fill_strides, for_each_contiguous_run, for_each_dual_run, for_each_stretch_box, stretch_bounds,
+    copy_row, fill_strides, for_each_contiguous_row, for_each_contiguous_run, for_each_dual_row,
+    for_each_dual_run, for_each_stretch_box, stretch_bounds, RunRow,
 };
 use crate::io::symbol_table_io::{entry_link, StabTree};
 use crate::io::writer::MemberKind;
@@ -126,7 +127,7 @@ struct ChunkReadRequest<'a> {
 
 /// The dataset extent, chunk shape and element size a chunk-placement call
 /// reads through — constant across every chunk of one read, so
-/// [`for_each_chunk_run`] and the two sinks built on it take this once instead
+/// [`for_each_chunk_row`] and the two sinks built on it take this once instead
 /// of the three fields separately, leaving only what actually varies per chunk
 /// (its data and grid coordinates) as their own parameters.
 #[derive(Clone, Copy)]
@@ -4030,11 +4031,8 @@ fn read_placements(
                     for (r, (s, l)) in rel.iter_mut().zip(s.iter().zip(&*lo)) {
                         *r = s - l;
                     }
-                    for_each_dual_run(sub, rel, c, zeros, c, element_size, |from, dense, n| {
-                        let from = crate::format::bytes::to_usize(from)?;
-                        let dense = to + crate::format::bytes::to_usize(dense)?;
-                        out[dense..dense + n].copy_from_slice(&buf[from..from + n]);
-                        Ok(())
+                    for_each_dual_row(c, zeros, sub, rel, c, element_size, |row| {
+                        copy_row(&mut out[to..], &buf, &row)
                     })?;
                     to += bytes(c.iter().product())?;
                     Ok(())
@@ -4110,11 +4108,28 @@ fn read_job_bytes(handle: &FileHandle, j: &ChunkReadJob) -> IoResult<Vec<u8>> {
     Ok(handle.read_at(j.addr, j.len as u64)?)
 }
 
-/// Memory traffic one positioned read is worth: a `pread` costs about what
-/// copying this many bytes costs. It is the exchange rate
-/// [`read_chunk_runs_into`] weighs when a chunk's selected runs could each be
-/// read on their own instead of reading the chunk whole and copying them out.
-const PREAD_COST_BYTES: u64 = 16 * 1024;
+/// What one positioned read costs, in bytes a [`Sieve`] read takes in for
+/// nothing. A run joins the read that spans its neighbours when its gap plus
+/// half its length is under this: the gap is read for nothing, and the run's
+/// own bytes are only copied out once more. Measured on Linux 6.14 with the
+/// file in the page cache, as the time of 2048 runs of `L` bytes `G` apart
+/// read through 64 KiB sieve reads over the time of reading each on its own:
+///
+/// ```text
+/// L \ G   1024  2048  3072  4096  6144  8192  16384
+/// 8       0.24  0.57  0.77  0.95  1.33  1.69   2.91
+/// 1024    0.62  0.78  0.91  1.09  1.39  1.68   2.60
+/// 2048    0.74  0.87  0.97  1.16  1.37  1.62   2.52
+/// 4096    0.89  0.99  1.05  1.23  1.35  1.60   2.42
+/// 8192    1.05  1.11  1.15  1.27  1.36  1.54   2.10
+/// ```
+const PREAD_COST_BYTES: u64 = 4 * 1024;
+
+/// Whether a run of `len` bytes `gap` bytes past what a sieve read holds
+/// costs less read with it than on its own ([`PREAD_COST_BYTES`]).
+fn worth_joining(gap: u64, len: u64) -> bool {
+    gap + len / 2 < PREAD_COST_BYTES
+}
 
 /// One chunk's intersection with the read box, in global dataset indices.
 /// The box alone bounds it: a box inside the extent keeps it there, and a
@@ -4122,7 +4137,7 @@ const PREAD_COST_BYTES: u64 = 16 * 1024;
 /// `H5D__chunk_read` reads a chunk whole (H5Dchunk.c:2891 at eeba6ab8).
 ///
 /// The single derivation of chunk ∩ selection:
-/// [`for_each_chunk_run`] decomposes this box into contiguous runs and
+/// [`for_each_chunk_row`] decomposes this box into contiguous runs and
 /// [`ChunkOverlap::bytes`] measures it, so what a plan is measured to cover
 /// and what the same plan places can never disagree.
 struct ChunkOverlap {
@@ -4162,7 +4177,7 @@ impl ChunkOverlap {
     }
 
     /// Output bytes this overlap covers — exactly the summed length of the
-    /// runs [`for_each_chunk_run`] yields for the same chunk.
+    /// runs [`for_each_chunk_row`] yields for the same chunk.
     fn bytes(&self, element_size: u64) -> u64 {
         self.lo
             .iter()
@@ -4204,10 +4219,10 @@ fn planned_coverage(place: &ChunkPlacement, jobs: &[Option<ChunkReadJob>], coord
 }
 
 /// Walk the contiguous byte runs of one chunk's intersection with the read box
-/// `[starts, starts + counts)`, as `(offset in the chunk image, offset in the
-/// output, run length in bytes)`.
+/// `[starts, starts + counts)`, a [`RunRow`] at a time, `dst` the offset in the
+/// output and `src` the offset in the chunk image.
 ///
-/// The runs are [`for_each_dual_run`]'s over the chunk and the output, so a
+/// The rows are [`for_each_dual_row`]'s over the chunk and the output, so a
 /// trailing dimension the box spans in both joins the run, as
 /// `H5S__hyper_iter_init` flattens it (H5Shyper.c:609-618 at eeba6ab8). The
 /// single owner of chunk placement geometry: [`copy_chunk_runs`] copies these
@@ -4216,14 +4231,15 @@ fn planned_coverage(place: &ChunkPlacement, jobs: &[Option<ChunkReadJob>], coord
 /// differently. A full read passes the whole extent as the box, which is why
 /// it needs no placement path of its own.
 ///
-/// A run reaching past the first `image` bytes of the chunk is cut after the
-/// last whole last-axis row of the box those bytes hold, so a chunk read short
-/// places those rows; the callers skip the rest of the run.
-fn for_each_chunk_run(
+/// A row reaching past the first `image` bytes of the chunk comes a run at a
+/// time, and a run reaching past them is cut after the last whole last-axis
+/// row of the box those bytes hold, so a chunk read short places those rows;
+/// the callers skip the rest of the run.
+fn for_each_chunk_row(
     place: &ChunkPlacement,
     chunk_coords: &[u64],
     image: u64,
-    mut f: impl FnMut(u64, u64, usize),
+    mut f: impl FnMut(RunRow) -> IoResult<()>,
 ) -> IoResult<()> {
     let ChunkPlacement {
         geo:
@@ -4247,25 +4263,36 @@ fn for_each_chunk_run(
         .map(|(l, (c, k))| l - c.saturating_mul(*k))
         .collect();
     let extent: Vec<u64> = lo.iter().zip(&hi).map(|(l, h)| h - l).collect();
-    let row = extent[extent.len() - 1] * element_size;
-    for_each_dual_run(
+    let row_bytes = extent[extent.len() - 1] * element_size;
+    for_each_dual_row(
         counts,
         &in_output,
         chunk_dims,
         &in_chunk,
         &extent,
         element_size,
-        |dst, src, len| {
-            let held = image
-                .saturating_sub(src)
-                .checked_div(row)
-                .map_or(0, |rows| rows * row);
-            match usize::try_from(held) {
-                Ok(held) if held > 0 && held < len => {
-                    f(src, dst, held);
-                    f(src + held as u64, dst + held as u64, len - held);
+        |row| {
+            if row.src_end() <= image {
+                return f(row);
+            }
+            for k in 0..row.n {
+                let (dst, src) = row.run(k);
+                let len = row.len;
+                let held = image
+                    .saturating_sub(src)
+                    .checked_div(row_bytes)
+                    .map_or(0, |rows| rows * row_bytes);
+                match usize::try_from(held) {
+                    Ok(held) if held > 0 && held < len => {
+                        f(RunRow::single(dst, src, held))?;
+                        f(RunRow::single(
+                            dst + held as u64,
+                            src + held as u64,
+                            len - held,
+                        ))?;
+                    }
+                    _ => f(RunRow::single(dst, src, len))?,
                 }
-                _ => f(src, dst, len),
             }
             Ok(())
         },
@@ -4286,20 +4313,19 @@ fn copy_chunk_runs(
     chunk_coords: &[u64],
     skipped: &mut Vec<(usize, usize)>,
 ) -> IoResult<()> {
-    for_each_chunk_run(
-        place,
-        chunk_coords,
-        chunk_data.len() as u64,
-        |src, dst, len| {
-            let s = crate::format::bytes::to_usize(src).unwrap_or(usize::MAX);
-            let d = crate::format::bytes::to_usize(dst).unwrap_or(usize::MAX);
-            if s.saturating_add(len) <= chunk_data.len() && d.saturating_add(len) <= output.len() {
-                output[d..d + len].copy_from_slice(&chunk_data[s..s + len]);
-            } else {
-                push_skipped(skipped, output.len(), d, len);
+    for_each_chunk_row(place, chunk_coords, chunk_data.len() as u64, |row| {
+        if copy_row(output, chunk_data, &row).is_ok() {
+            return Ok(());
+        }
+        for k in 0..row.n {
+            let one = row.sub(k, 1);
+            if copy_row(output, chunk_data, &one).is_err() {
+                let d = crate::format::bytes::to_usize(one.dst).unwrap_or(usize::MAX);
+                push_skipped(skipped, output.len(), d, one.len);
             }
-        },
-    )
+        }
+        Ok(())
+    })
 }
 
 /// Record the output range `[dst, dst + len)` as one nothing wrote, clamped to
@@ -4314,84 +4340,219 @@ fn push_skipped(skipped: &mut Vec<(usize, usize)>, out_len: usize, dst: usize, l
 }
 
 /// Read one unfiltered chunk's intersection with the read box straight from
-/// the file into `output`, never materializing the chunk.
+/// the file into the sieve's output, never materializing the chunk.
 ///
 /// An unfiltered chunk's stored bytes are the dataset's bytes in the dataset's
-/// own order, so every run of the intersection is one positioned read — the
-/// byte ranges libhdf5 reads for the same selection instead of the whole chunk
-/// (`H5D__chunk_read`, H5Dchunk.c). Adjacent runs coalesce into one read.
-/// `job.len` is how many bytes of the chunk the whole-chunk read would have
-/// held, so the runs placed here are exactly the runs
-/// [`copy_chunk_runs`] would have placed out of that image.
+/// own order, so its runs read through the [`Sieve`] as a contiguous
+/// dataset's do: the byte ranges libhdf5 reads for the same selection, never
+/// more than the whole chunk (`H5D__chunk_read`, H5Dchunk.c:2891 at
+/// eeba6ab8). The sieve's offsets are file addresses. `job.len` is how many
+/// bytes of the chunk the whole-chunk read would have held, so the runs placed
+/// here are exactly the runs [`copy_chunk_runs`] would have placed out of that
+/// image.
 ///
-/// Returns whether the chunk's bytes landed in `output`; `false` means the
+/// Returns whether the chunk's bytes landed in the output; `false` means the
 /// caller must still read the chunk whole, and the `skipped` ranges this call
 /// appended are the caller's to discard (the whole-chunk path records its
-/// own). That happens when the runs are too
-/// small for a read each to beat one whole-chunk read plus the copy out of it,
-/// and when a read fails — the whole-chunk path owns both the error and the
-/// short read a truncated file gives, and re-places any run already placed
-/// here from the same file offsets, so a fallback never leaves a half-written
-/// output.
-fn read_chunk_runs_into(
-    handle: &FileHandle,
+/// own). That happens when no run of the chunk can be read, and when a read
+/// fails — the whole-chunk path owns both the error and the short read a
+/// truncated file gives, and re-places any run already placed here from the
+/// same file offsets, so a fallback never leaves a half-written output.
+fn read_chunk_runs_into<R: FnMut(u64, &mut [u8], ReadDst) -> IoResult<()>>(
     job: &ChunkReadJob,
     place: &ChunkPlacement,
     chunk_coords: &[u64],
-    output: &mut [u8],
+    sieve: &mut Sieve<'_, '_, R>,
     skipped: &mut Vec<(usize, usize)>,
-    dst: ReadDst,
 ) -> bool {
-    let (addr, image_len) = (job.addr, job.len);
-    // (file offset, offset in output, length), coalesced as they are planned.
-    let mut runs: Vec<(u64, usize, usize)> = Vec::new();
-    let mut selected = 0u64;
-    let out_len = output.len();
-    let planned = for_each_chunk_run(
-        place,
-        chunk_coords,
-        image_len as u64,
-        |src, out_off, len| {
-            let s = crate::format::bytes::to_usize(src).unwrap_or(usize::MAX);
-            let d = crate::format::bytes::to_usize(out_off).unwrap_or(usize::MAX);
-            if s.saturating_add(len) > image_len || d.saturating_add(len) > out_len {
-                push_skipped(skipped, out_len, d, len);
-                return;
-            }
-            selected += len as u64;
-            // `addr` is the index's claim: a run end that does not fit in a u64
-            // simply does not coalesce, and the read at that address fails on
-            // its own terms.
-            let at = addr.saturating_add(src);
-            if let Some(last) = runs.last_mut() {
-                if last.0.checked_add(last.2 as u64) == Some(at) && last.1 + last.2 == d {
-                    last.2 += len;
-                    return;
-                }
-            }
-            runs.push((at, d, len));
-        },
-    );
-    if planned.is_err() || runs.is_empty() {
-        // Nothing to place, which only a chunk outside the extent or a short
-        // image produces: leave it to the whole-chunk path so a chunk that
-        // cannot be read at all still fails there.
+    let (addr, image_len) = (job.addr, job.len as u64);
+    // A chunk the index places past the end of the address space is left to
+    // the whole-chunk read, which fails on it.
+    if addr.checked_add(image_len).is_none() {
         return false;
     }
-    // One read per run pays off while the extra syscalls cost less than the
-    // whole-chunk read and the copy out of it they replace.
-    if (runs.len() as u64 - 1).saturating_mul(PREAD_COST_BYTES) > image_len as u64 + selected {
-        return false;
+    let out_len = sieve.out.len() as u64;
+    let mut placed = false;
+    let planned = for_each_chunk_row(place, chunk_coords, image_len, |row| {
+        let stored = |row: RunRow| RunRow {
+            src: addr + row.src,
+            ..row
+        };
+        if row.src_end() <= image_len && row.dst_end() <= out_len {
+            placed = true;
+            return sieve.push(stored(row));
+        }
+        for k in 0..row.n {
+            let one = row.sub(k, 1);
+            if one.src_end() <= image_len && one.dst_end() <= out_len {
+                placed = true;
+                sieve.push(stored(one))?;
+            } else {
+                let d = crate::format::bytes::to_usize(one.dst).unwrap_or(usize::MAX);
+                push_skipped(skipped, out_len as usize, d, one.len);
+            }
+        }
+        Ok(())
+    });
+    // Nothing to place, which only a chunk outside the extent or a short
+    // image produces, is left to the whole-chunk path so a chunk that cannot
+    // be read at all still fails there.
+    let done = placed && planned.is_ok() && sieve.flush().is_ok();
+    if !done {
+        sieve.rows.clear();
     }
-    for (offset, at, len) in runs {
-        if handle
-            .read_exact_at_into(offset, &mut output[at..at + len], dst)
-            .is_err()
-        {
-            return false;
+    done
+}
+
+/// Reads the runs of a selection out of one stored stretch of bytes into
+/// `out`, as `H5D__contig_readvv_sieve_cb` reads them through a dataset's
+/// sieve buffer (H5Dcontig.c:1034 at eeba6ab8): runs that lie close together
+/// share one read, of at most [`SIEVE_BYTES`], into `buf`, and are copied out
+/// of it; a run long enough to repay a read of its own, or too far from its
+/// neighbours to share one, is read straight into `out`
+/// ([`worth_joining`]). Runs whose bytes the file's map holds are copied
+/// straight out of it ([`Lender`]), with no read to share. Rows come in
+/// increasing order of `src`, the offset `read` takes, and land at `dst` in
+/// `out`.
+struct Sieve<'a, 'h, R> {
+    read: R,
+    lender: Option<Lender<'h>>,
+    out: &'a mut [u8],
+    buf: Vec<u8>,
+    dst: ReadDst,
+    /// The stored bytes the rows waiting in `rows` span.
+    start: u64,
+    end: u64,
+    rows: Vec<RunRow>,
+}
+
+/// The most bytes one read of a [`Sieve`] takes in, the size of libhdf5's
+/// default sieve buffer (`H5F_ACS_SIEVE_BUF_SIZE_DEF`, H5Pfapl.c:121 at
+/// eeba6ab8).
+const SIEVE_BYTES: u64 = 64 * 1024;
+
+/// The stored bytes a [`Sieve`] reads, from `base` in `handle`'s file, as
+/// far as the handle can hand them over in place ([`FileHandle::lend_at`]).
+#[derive(Clone, Copy)]
+struct Lender<'h> {
+    handle: &'h FileHandle,
+    base: u64,
+}
+
+impl<'a, 'h, R: FnMut(u64, &mut [u8], ReadDst) -> IoResult<()>> Sieve<'a, 'h, R> {
+    fn new(read: R, lender: Option<Lender<'h>>, out: &'a mut [u8], dst: ReadDst) -> Self {
+        Self {
+            read,
+            lender,
+            out,
+            buf: Vec::new(),
+            dst,
+            start: 0,
+            end: 0,
+            rows: Vec::new(),
         }
     }
-    true
+
+    /// Read the runs of `row`, or hold them for the read the next rows share.
+    /// A run reaching past `out` fails.
+    fn push(&mut self, mut row: RunRow) -> IoResult<()> {
+        if row.dst_end() > self.out.len() as u64 {
+            return Err(crate::io::IoError::InvalidState(format!(
+                "a run at {} of {} bytes reaches past the {}-byte read",
+                row.dst,
+                row.len,
+                self.out.len()
+            )));
+        }
+        if let Some(bytes) = self.lent(&row) {
+            return copy_row(self.out, bytes, &RunRow { src: 0, ..row });
+        }
+        let len = row.len as u64;
+        let long = !worth_joining(0, len);
+        let sparse = long || !worth_joining(row.src_step.saturating_sub(len), len);
+        loop {
+            let joins = !self.rows.is_empty()
+                && !long
+                && row.src >= self.end
+                && worth_joining(row.src - self.end, len)
+                && row.src + len - self.start <= SIEVE_BYTES;
+            if !joins {
+                self.flush()?;
+            }
+            // A run no read shares, nor its row's next run, is read on its
+            // own; only a row's last short run waits for the next row.
+            if !joins && sparse && (row.n > 1 || long) {
+                self.read_run(&row.sub(0, 1))?;
+                if row.n == 1 {
+                    return Ok(());
+                }
+                row = row.sub(1, row.n - 1);
+                continue;
+            }
+            if self.rows.is_empty() {
+                self.start = row.src;
+            }
+            let room = SIEVE_BYTES - (row.src + len - self.start);
+            let take = match row.n > 1 && !sparse && row.src_step > 0 {
+                true => (room / row.src_step + 1).min(row.n),
+                false => 1,
+            };
+            let head = row.sub(0, take);
+            self.end = head.src_end();
+            self.rows.push(head);
+            if take == row.n {
+                return Ok(());
+            }
+            row = row.sub(take, row.n - take);
+            self.flush()?;
+        }
+    }
+
+    /// The bytes `row` spans, where the file's map holds them.
+    fn lent(&self, row: &RunRow) -> Option<&'h [u8]> {
+        let lender = self.lender?;
+        let at = lender.base.checked_add(row.src)?;
+        lender
+            .handle
+            .lend_at(at, row.src_end() - row.src, row.len, self.dst)
+    }
+
+    /// Read what the held rows span and place their runs. The rows are let
+    /// go whether or not the read succeeds.
+    fn flush(&mut self) -> IoResult<()> {
+        let placed = self.place();
+        self.rows.clear();
+        placed
+    }
+
+    /// Read the one run of `run` straight into `out`.
+    fn read_run(&mut self, run: &RunRow) -> IoResult<()> {
+        let d = run.dst as usize;
+        (self.read)(run.src, &mut self.out[d..d + run.len], self.dst)
+    }
+
+    fn place(&mut self) -> IoResult<()> {
+        match self.rows[..] {
+            [] => Ok(()),
+            [one] if one.n == 1 => self.read_run(&one),
+            _ => {
+                let span = (self.end - self.start) as usize;
+                if self.buf.len() < span {
+                    self.buf = vec![0; span];
+                }
+                let buf = &mut self.buf[..span];
+                (self.read)(self.start, buf, ReadDst::Reused)?;
+                for row in &self.rows {
+                    let row = RunRow {
+                        src: row.src - self.start,
+                        ..*row
+                    };
+                    copy_row(self.out, buf, &row)?;
+                }
+                Ok(())
+            }
+        }
+    }
 }
 
 /// Place every chunk a chunked read planned into `output`.
@@ -4451,12 +4612,17 @@ fn place_chunk_jobs(
     }
     let mut skipped: Vec<(usize, usize)> = Vec::new();
 
+    let read = |at: u64, into: &mut [u8], dst: ReadDst| -> IoResult<()> {
+        Ok(handle.read_exact_at_into(at, into, dst)?)
+    };
+    let lender = Lender { handle, base: 0 };
+    let mut sieve = Sieve::new(read, Some(lender), output, dst);
     for (i, job) in jobs.iter_mut().enumerate() {
         let Some(j) = job.as_ref().filter(|j| j.filter_mask.is_none()) else {
             continue;
         };
         let mark = skipped.len();
-        if read_chunk_runs_into(handle, j, &place, at(i), output, &mut skipped, dst) {
+        if read_chunk_runs_into(j, &place, at(i), &mut sieve, &mut skipped) {
             *job = None;
         } else {
             // The whole-chunk path re-places this chunk and records what
@@ -4465,6 +4631,7 @@ fn place_chunk_jobs(
             skipped.truncate(mark);
         }
     }
+    drop(sieve);
 
     // A filtered chunk this read only partly consumes is worth an image: the
     // next slice of it pays a copy instead of a second inflate. `hits[i]` is
@@ -4582,7 +4749,7 @@ enum ChunkDecoded {
 /// A chunk's image *is* the output's own bytes exactly when its intersection
 /// with the read box is a single run that starts at the image's first byte and
 /// carries the image's whole length — the whole chunk, laid down contiguously.
-/// The runs come from [`for_each_chunk_run`], the same walk that would have
+/// The runs come from [`for_each_chunk_row`], the same walk that would have
 /// copied the image out, so a stretch handed out here is byte-for-byte the
 /// stretch the copy would have written.
 ///
@@ -4622,27 +4789,28 @@ fn carve_sinks<'a>(
         if job.is_none() {
             continue;
         }
-        let mut runs = 0usize;
-        let mut first = (0u64, 0u64, 0usize);
-        let planned = for_each_chunk_run(
+        let mut rows = 0usize;
+        let mut first = RunRow::single(0, 0, 0);
+        let planned = for_each_chunk_row(
             place,
             &coords[i * rank..(i + 1) * rank],
             image_bytes,
-            |src, dst, len| {
-                if runs == 0 {
-                    first = (src, dst, len);
+            |row| {
+                if rows == 0 {
+                    first = row;
                 }
-                runs += 1;
+                rows += 1;
+                Ok(())
             },
         );
-        let (src, dst, len) = first;
         if planned.is_ok()
-            && runs == 1
-            && src == 0
-            && len as u64 == image_bytes
-            && dst.saturating_add(len as u64) <= out_len as u64
+            && rows == 1
+            && first.n == 1
+            && first.src == 0
+            && first.len as u64 == image_bytes
+            && first.dst_end() <= out_len as u64
         {
-            wanted.push((dst as usize, i));
+            wanted.push((first.dst as usize, i));
         }
     }
     wanted.sort_unstable();
@@ -9086,45 +9254,31 @@ impl Hdf5Reader {
                 )?;
             }
             DataLayoutMessage::Contiguous { address, .. } => {
-                // Read each maximal contiguous run straight into `out`.
-                // Trailing full-selected dimensions coalesce, so a slice
-                // like `[:, r0:r1, :]` of `[nproj, nz, nx]` becomes `nproj`
-                // reads of `(r1-r0)*nx` elements instead of `nproj*(r1-r0)`
-                // per-`nx`-row reads. The 1-D case folds to a single run.
-                // The runs cover the whole selection, so every byte of `out`
-                // is written.
+                // Read the selection's maximal contiguous runs through a
+                // sieve. Trailing full-selected dimensions coalesce, so a
+                // slice like `[:, r0:r1, :]` of `[nproj, nz, nx]` becomes
+                // `nproj` runs of `(r1-r0)*nx` elements instead of
+                // `nproj*(r1-r0)` per-`nx`-row runs. The 1-D case folds to a
+                // single run. The runs cover the whole selection, so every
+                // byte of `out` is written.
                 let stamps = self.dataset_stamps(pos);
-                for_each_contiguous_run(
-                    dims,
-                    starts,
-                    counts,
-                    element_size,
-                    |src_off, out_off, len| {
-                        self.read_contiguous_run(
-                            &info.name,
-                            *address,
-                            src_off,
-                            &mut out[out_off..out_off + len],
-                            dst,
-                            stamps,
-                        )
-                    },
-                )?;
+                let read = |at: u64, into: &mut [u8], dst: ReadDst| {
+                    self.read_contiguous_run(&info.name, *address, at, into, dst, stamps)
+                };
+                let lender = stamps.is_none().then_some(Lender {
+                    handle: &self.handle,
+                    base: *address,
+                });
+                let mut sieve = Sieve::new(read, lender, out, dst);
+                for_each_contiguous_row(dims, starts, counts, element_size, |row| sieve.push(row))?;
+                sieve.flush()?;
             }
             DataLayoutMessage::Compact { data } => {
                 // Same coalesced geometry, copying from the in-memory full
                 // dataset instead of reading from the file.
-                for_each_contiguous_run(
-                    dims,
-                    starts,
-                    counts,
-                    element_size,
-                    |src_off, out_off, len| {
-                        let src = crate::format::bytes::to_usize(src_off)?;
-                        out[out_off..out_off + len].copy_from_slice(&data[src..src + len]);
-                        Ok(())
-                    },
-                )?;
+                for_each_contiguous_row(dims, starts, counts, element_size, |row| {
+                    copy_row(out, data, &row)
+                })?;
             }
             DataLayoutMessage::ChunkedV3 { .. } | DataLayoutMessage::ChunkedV4 { .. } => {
                 // Only the chunks overlapping the selection are looked up and
@@ -10351,11 +10505,9 @@ mod tests {
         /// with it: its stored bytes are the dataset's bytes, so a partial
         /// read has nothing to inflate and nothing to save by inflating once.
         ///
-        /// A single-column selection is the case that bites. Its runs are one
-        /// element each, far too many for a positioned read apiece, so
-        /// `read_chunk_runs_into` declines and every chunk really is read and
-        /// materialized whole — leaving an image the cache would take if it
-        /// were offered one.
+        /// A single-column selection is the case that would bite: it leaves
+        /// every chunk it touches partly unconsumed, which is what makes a
+        /// filtered chunk's image worth keeping.
         #[test]
         fn an_unfiltered_partial_read_keeps_nothing() {
             let path = dataset_2d("images_plain", 256, 256, [64, 64], false);
@@ -11267,6 +11419,44 @@ mod tests {
             err.to_string().contains("padding rule 7"),
             "unexpected error: {err}"
         );
+    }
+
+    /// A [`Sieve`] shares a read between runs only where that costs less
+    /// than reading each ([`worth_joining`]): runs just inside the line come
+    /// in one read, runs on it in one read each, and both land where they go.
+    #[test]
+    fn a_sieve_shares_a_read_only_inside_the_pread_cost() {
+        let file: Vec<u8> = (0..1u32 << 20).map(|i| (i * 7 + i / 251) as u8).collect();
+        for (gap, shared) in [(PREAD_COST_BYTES - 5, true), (PREAD_COST_BYTES - 4, false)] {
+            let row = RunRow {
+                dst: 0,
+                src: 3,
+                len: 8,
+                n: 16,
+                dst_step: 8,
+                src_step: 8 + gap,
+            };
+            let mut reads = Vec::new();
+            let mut out = vec![0u8; 128];
+            let read = |at: u64, into: &mut [u8], _: ReadDst| {
+                reads.push(into.len());
+                let at = at as usize;
+                into.copy_from_slice(&file[at..at + into.len()]);
+                Ok(())
+            };
+            let mut sieve = Sieve::new(read, None, &mut out, ReadDst::Fresh);
+            sieve.push(row).unwrap();
+            sieve.flush().unwrap();
+            drop(sieve);
+            let want: Vec<u8> = (0..16)
+                .flat_map(|k| {
+                    let at = (3 + k * (8 + gap)) as usize;
+                    file[at..at + 8].to_vec()
+                })
+                .collect();
+            assert_eq!(out, want, "gap {gap}");
+            assert_eq!(reads.len(), if shared { 1 } else { 16 }, "gap {gap}");
+        }
     }
 }
 
