@@ -2360,7 +2360,7 @@ mod tests {
         let failed = |r: Result<()>| match r {
             Err(Hdf5Error::InvalidState(why)) => {
                 assert!(
-                    why.contains("panicked") && why.contains("src/file.rs:"),
+                    why.contains("panicked") && why.contains(concat!(file!(), ":")),
                     "{why}"
                 )
             }
