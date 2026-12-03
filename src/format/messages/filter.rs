@@ -141,6 +141,34 @@ pub enum BloscShuffle {
     Bit = 2,
 }
 
+/// The compressor of [`FilterPipeline::blosc2`] — hdf5plugin's `Blosc2`
+/// `cname` (src/hdf5plugin/_filters.py:251-257, hdf5plugin v6.0.0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blosc2Compressor {
+    BloscLz = 0,
+    Lz4 = 1,
+    Lz4Hc = 2,
+    Zlib = 4,
+    Zstd = 5,
+}
+
+/// The pre-compression filter of [`FilterPipeline::blosc2`] — hdf5plugin's
+/// `Blosc2` `filters` (src/hdf5plugin/_filters.py:233-246, hdf5plugin
+/// v6.0.0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blosc2Filter {
+    None = 0,
+    /// Byte shuffle.
+    Shuffle = 1,
+    /// Bit shuffle.
+    BitShuffle = 2,
+    /// Each block XORed with the chunk's first.
+    Delta = 3,
+    /// Mantissa truncation with c-blosc2's precision 0, which it refuses:
+    /// every chunk is then stored unfiltered, as the filter is optional.
+    TruncPrec = 4,
+}
+
 /// The scale type of [`FilterPipeline::scaleoffset`] —
 /// `H5Z_SO_scale_type_t` (H5Zpublic.h).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -285,6 +313,22 @@ impl FilterPipeline {
                 FILTER_BLOSC,
                 FLAG_OPTIONAL,
                 vec![0, 0, 0, 0, level, shuffle as u32, compressor as u32],
+            )],
+        })
+    }
+
+    /// Create a pipeline with a single Blosc2 filter (registered filter
+    /// 32026): what `hdf5plugin.Blosc2(cname, clevel, filters)` appends
+    /// (src/hdf5plugin/_filters.py:259-272, hdf5plugin v6.0.0). The type
+    /// size, the chunk's bytes and an N-D chunk's shape are filled in when
+    /// the dataset is created. `None` for a `level` past 9, which `Blosc2`
+    /// refuses.
+    pub fn blosc2(compressor: Blosc2Compressor, level: u32, filter: Blosc2Filter) -> Option<Self> {
+        (level <= 9).then(|| Self {
+            filters: vec![Filter::registered(
+                FILTER_BLOSC2,
+                FLAG_OPTIONAL,
+                vec![0, 0, 0, 0, level, filter as u32, compressor as u32],
             )],
         })
     }
@@ -1742,7 +1786,7 @@ fn apply_single_filter(filter: &Filter, data: &[u8], pass: Pass) -> FormatResult
         // =====================================================================
         #[cfg(feature = "blosc")]
         FILTER_BLOSC2 => match pass {
-            Pass::Forward => Err(FormatError::UnsupportedFeature("BLOSC2 compression".into())),
+            Pass::Forward => blosc2::compress(data, &filter.cd_values),
             Pass::Reverse { limit } => blosc2::decompress(data, &filter.cd_values, limit),
         },
         #[cfg(not(feature = "blosc"))]

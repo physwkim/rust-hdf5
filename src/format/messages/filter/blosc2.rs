@@ -4,10 +4,12 @@
 //! whose own chunk holds blocks in C order, each padded to the block shape.
 
 use super::{
-    blosc_shuffle_block, past_limit, with_blosc_scratch, with_blosc_scratch_or, BloscScratch,
-    BLOSC_DOBITSHUFFLE, BLOSC_DONT_SPLIT, BLOSC_DOSHUFFLE, BLOSC_MEMCPYED, BLOSC_SNAPPY_FORMAT,
+    blosc_compformat, blosc_shuffle_block, past_limit, with_blosc_scratch, with_blosc_scratch_or,
+    BloscFrame, BloscParams, BloscScratch, BLOSC_BLOSCLZ, BLOSC_DOBITSHUFFLE, BLOSC_DONT_SPLIT,
+    BLOSC_DOSHUFFLE, BLOSC_LZ4, BLOSC_LZ4HC, BLOSC_MEMCPYED, BLOSC_SNAPPY_FORMAT, BLOSC_ZLIB,
+    BLOSC_ZSTD,
 };
-use crate::format::shuffle::{bitunshuffle_block_into, BitshuffleScratch};
+use crate::format::shuffle::{bitshuffle_block_into, bitunshuffle_block_into, BitshuffleScratch};
 use crate::format::{FormatError, FormatResult};
 
 const MIN_HEADER: usize = 16;
@@ -980,7 +982,7 @@ fn special_chunk(
         return Err(bad("frame typesize past the maximum"));
     }
     let blocksize = stune_blocksize(
-        super::BLOSC_BLOSCLZ,
+        BLOSC_BLOSCLZ,
         5,
         typesize,
         nbytes,
@@ -1022,10 +1024,7 @@ fn stune_blocksize(
     if user != 0 {
         blocksize = user;
     } else {
-        let hcr = matches!(
-            compcode,
-            super::BLOSC_LZ4HC | super::BLOSC_ZLIB | super::BLOSC_ZSTD
-        );
+        let hcr = matches!(compcode, BLOSC_LZ4HC | BLOSC_ZLIB | BLOSC_ZSTD);
         if nbytes >= L1 {
             blocksize = if hcr { 2 * L1 } else { L1 };
             blocksize = match clevel {
@@ -1067,9 +1066,7 @@ fn split_block(
 ) -> bool {
     const MAX_STREAMS: usize = 16;
     const MIN_BUFFERSIZE: usize = 32;
-    (compcode == super::BLOSC_BLOSCLZ
-        || compcode == super::BLOSC_LZ4
-        || (compcode == super::BLOSC_ZSTD && clevel <= 5))
+    (compcode == BLOSC_BLOSCLZ || compcode == BLOSC_LZ4 || (compcode == BLOSC_ZSTD && clevel <= 5))
         && shuffle
         && typesize <= MAX_STREAMS
         && blocksize / typesize >= MIN_BUFFERSIZE
@@ -1356,4 +1353,527 @@ fn box_rows(
             );
         }
     }
+}
+
+/// What c-blosc2 compresses a chunk with (`blosc2_cparams`).
+#[derive(Clone, Copy)]
+struct Cparams {
+    compcode: u32,
+    clevel: u32,
+    /// As the filter has it; the chunk caps it past 255.
+    typesize: usize,
+    /// `filters[BLOSC_LAST_FILTER]`, the one slot the filter sets.
+    filter: u8,
+    /// 0 for the block size c-blosc2 picks.
+    blocksize: usize,
+}
+
+impl Cparams {
+    fn chunk_typesize(&self) -> usize {
+        if self.typesize > MAX_SPLIT_TYPESIZE {
+            1
+        } else {
+            self.typesize
+        }
+    }
+}
+
+/// A compressed chunk and the block size it was cut into.
+struct Compressed {
+    chunk: Vec<u8>,
+    blocksize: usize,
+}
+
+/// `blosc2_compress_ctx` of `src` into `src.len()` + 32 bytes, room it
+/// always fits.
+fn compress_chunk(cp: &Cparams, src: &[u8]) -> FormatResult<Compressed> {
+    let nbytes = src.len();
+    if nbytes > i32::MAX as usize - EXT_HEADER {
+        return Err(bad(format!("{nbytes} bytes past the maximum buffer size")));
+    }
+    if cp.clevel > 9 {
+        return Err(bad(format!("clevel {} is not 0..9", cp.clevel)));
+    }
+    if cp.typesize as i64 > MAX_TYPESIZE {
+        return Err(bad(format!("type size {} past the maximum", cp.typesize)));
+    }
+    let shuffle = cp.filter == SHUFFLE;
+    let blocksize = stune_blocksize(
+        cp.compcode,
+        cp.clevel,
+        cp.typesize,
+        nbytes,
+        cp.blocksize,
+        shuffle,
+    );
+    let typesize = cp.chunk_typesize();
+    let mut out = vec![0u8; nbytes + EXT_HEADER];
+    let mut flags = BLOSC_DOSHUFFLE | BLOSC_DOBITSHUFFLE;
+    let mut memcpyed = cp.clevel == 0 || nbytes < 32;
+    if memcpyed {
+        flags |= BLOSC_MEMCPYED;
+    } else {
+        if cp.filter == DELTA {
+            flags |= DODELTA;
+        }
+        if !split_block(cp.compcode, cp.clevel, shuffle, typesize, blocksize) {
+            flags |= BLOSC_DONT_SPLIT;
+        }
+        flags |= blosc_compformat(cp.compcode)? << 5;
+    }
+    out[0] = VERSION_FORMAT;
+    out[1] = 1;
+    out[3] = typesize as u8;
+    out[4..8].copy_from_slice(&(nbytes as i32).to_le_bytes());
+    out[8..12].copy_from_slice(&(blocksize as i32).to_le_bytes());
+    out[21] = cp.filter;
+    out[22] = cp.compcode as u8;
+    let mut ntbytes = 0;
+    if !memcpyed {
+        ntbytes = compress_blocks(cp, typesize, blocksize, flags, src, &mut out)?;
+        if ntbytes == 0 {
+            memcpyed = true;
+            flags |= BLOSC_MEMCPYED;
+        }
+    }
+    if memcpyed {
+        out[EXT_HEADER..].copy_from_slice(src);
+        ntbytes = EXT_HEADER + nbytes;
+    } else {
+        let nblocks = nbytes.div_ceil(blocksize);
+        let nstreams = if flags & BLOSC_DONT_SPLIT != 0 {
+            nblocks
+        } else if !nbytes.is_multiple_of(blocksize) {
+            (nblocks - 1) * typesize + 1
+        } else {
+            nblocks * typesize
+        };
+        // Every stream a zero run: the chunk is its header.
+        if ntbytes == EXT_HEADER + 4 * nblocks + 4 * nstreams {
+            out[31] |= SPECIAL_ZERO << 4;
+            ntbytes = EXT_HEADER;
+        }
+    }
+    out[2] = flags;
+    out[12..16].copy_from_slice(&(ntbytes as i32).to_le_bytes());
+    out.truncate(ntbytes);
+    Ok(Compressed {
+        chunk: out,
+        blocksize,
+    })
+}
+
+/// `serial_blosc` compressing: bstarts and every block into `out`, the
+/// chunk's length, or 0 when it does not fit.
+fn compress_blocks(
+    cp: &Cparams,
+    typesize: usize,
+    blocksize: usize,
+    flags: u8,
+    src: &[u8],
+    out: &mut [u8],
+) -> FormatResult<usize> {
+    let nbytes = src.len();
+    let nblocks = nbytes.div_ceil(blocksize);
+    let mut ntbytes = EXT_HEADER + 4 * nblocks;
+    if ntbytes > out.len() {
+        return Ok(0);
+    }
+    let frame = BloscFrame::new(flags, typesize, nbytes, blocksize);
+    let p = BloscParams::new(frame, cp.clevel, cp.compcode);
+    with_blosc_scratch(blocksize, |scratch| {
+        for j in 0..nblocks {
+            out[EXT_HEADER + 4 * j..][..4].copy_from_slice(&(ntbytes as i32).to_le_bytes());
+            let cbytes = compress_block(scratch, &p, cp.filter, src, j, out, ntbytes)?;
+            if cbytes == 0 {
+                return Ok(0);
+            }
+            ntbytes += cbytes;
+        }
+        Ok(ntbytes)
+    })
+}
+
+/// `blosc_c`: filter block `j` of the chunk `src` and write its streams
+/// into `out` from `ntbytes`, returning their length, or 0 when they do
+/// not fit.
+fn compress_block(
+    scratch: &mut BloscScratch,
+    p: &BloscParams,
+    filter: u8,
+    src: &[u8],
+    j: usize,
+    out: &mut [u8],
+    mut ntbytes: usize,
+) -> FormatResult<usize> {
+    let BloscScratch {
+        tmp,
+        bitshuffle,
+        codecs,
+        ..
+    } = scratch;
+    let frame = p.frame;
+    let typesize = frame.typesize;
+    let offset = j * frame.blocksize;
+    let block = frame.block_of(src, j);
+    let bsize = block.len();
+    if filter != NOFILTER && tmp.len() < bsize {
+        tmp.resize(bsize, 0);
+    }
+    let filtered: &[u8] = match filter {
+        NOFILTER => block,
+        SHUFFLE => {
+            blosc_shuffle_block(typesize, block, &mut tmp[..bsize], false);
+            &tmp[..bsize]
+        }
+        BITSHUFFLE => {
+            let n = bsize / typesize;
+            let whole = (n - n % 8) * typesize;
+            bitshuffle.grow(whole);
+            bitshuffle_block_into(&block[..whole], bitshuffle, &mut tmp[..whole], typesize);
+            tmp[whole..bsize].copy_from_slice(&block[whole..]);
+            &tmp[..bsize]
+        }
+        DELTA => {
+            delta_encode(src, offset, typesize, block, &mut tmp[..bsize]);
+            &tmp[..bsize]
+        }
+        // truncate_precision with the filter's meta 0 zeroes every bit of
+        // the mantissa, which it refuses.
+        TRUNC_PREC => return Err(bad("TRUNC_PREC with precision 0")),
+        f if f > 31 => return Err(unsupported(format!("user-defined filter {f}"))),
+        f => return Err(bad(format!("filter {f}"))),
+    };
+    let start = ntbytes;
+    let nstreams = if frame.flags & BLOSC_DONT_SPLIT == 0 && !frame.is_leftover(j) {
+        typesize
+    } else {
+        1
+    };
+    let neblock = bsize / nstreams;
+    for stream in filtered.chunks_exact(neblock).take(nstreams) {
+        ntbytes += 4;
+        let csize_at = ntbytes - 4;
+        if stream.iter().all(|&b| b == stream[0]) {
+            if ntbytes > out.len() {
+                return Ok(0);
+            }
+            let value = stream[0];
+            out[csize_at..ntbytes].copy_from_slice(&(-i32::from(value)).to_le_bytes());
+            if value > 0 {
+                ntbytes += 1;
+                if ntbytes > out.len() {
+                    return Ok(0);
+                }
+                out[ntbytes - 1] = 1;
+            }
+            continue;
+        }
+        if ntbytes >= out.len() {
+            return Ok(0);
+        }
+        let maxout = neblock.min(out.len() - ntbytes);
+        let mut cbytes = codecs.compress(p, stream, &mut out[ntbytes..ntbytes + maxout])?;
+        if cbytes == 0 {
+            cbytes = neblock;
+        }
+        if cbytes == neblock {
+            if ntbytes + neblock > out.len() {
+                return Ok(0);
+            }
+            out[ntbytes..ntbytes + neblock].copy_from_slice(stream);
+        }
+        out[csize_at..ntbytes].copy_from_slice(&(cbytes as i32).to_le_bytes());
+        ntbytes += cbytes;
+    }
+    Ok(ntbytes - start)
+}
+
+/// `delta_encoder` of the block at `offset` in `chunk` into `dest`: block
+/// 0 against itself one word back, every other block against block 0.
+/// Bytes past the last whole word, which C leaves unwritten, are copied.
+fn delta_encode(chunk: &[u8], offset: usize, typesize: usize, block: &[u8], dest: &mut [u8]) {
+    let w = delta_word(typesize);
+    let words = block.len() / w * w;
+    if offset == 0 {
+        if words > 0 {
+            dest[..w].copy_from_slice(&chunk[..w]);
+        }
+        for i in w..words {
+            dest[i] = block[i] ^ chunk[i - w];
+        }
+    } else {
+        for i in 0..words {
+            dest[i] = block[i] ^ chunk[i];
+        }
+    }
+    dest[words..].copy_from_slice(&block[words..]);
+}
+
+/// `blosc2_filter_function` compressing.
+pub(super) fn compress(data: &[u8], cd: &[u32]) -> FormatResult<Vec<u8>> {
+    let opts = Options::new(cd)?;
+    if cd.len() < 6 {
+        return Err(bad(format!("{} filter values, fewer than 6", cd.len())));
+    }
+    let compcode = cd.get(6).copied().unwrap_or(BLOSC_BLOSCLZ);
+    match compcode {
+        BLOSC_BLOSCLZ | BLOSC_LZ4 | BLOSC_LZ4HC | BLOSC_ZLIB | BLOSC_ZSTD => {
+            blosc_compformat(compcode)?;
+        }
+        c if c > 31 => return Err(unsupported(format!("user-defined codec {c}"))),
+        c => return Err(bad(format!("compressor code {c}"))),
+    }
+    if opts.typesize == 0 {
+        return Err(bad("type size 0"));
+    }
+    let cp = Cparams {
+        compcode,
+        clevel: cd[4],
+        typesize: opts.typesize,
+        filter: cd[5] as u8,
+        blocksize: cd[1] as usize,
+    };
+    if let Some(shape) = &opts.chunkshape {
+        let dims = &cd[8..8 + shape.len()];
+        let chunk_bytes = dims
+            .iter()
+            .try_fold(opts.typesize as u64, |n, &d| n.checked_mul(u64::from(d)));
+        if chunk_bytes == Some(data.len() as u64) {
+            let dims: Vec<usize> = dims.iter().map(|&d| d as usize).collect();
+            return compress_b2nd(data, &cp, &dims, opts.outbuf_size);
+        }
+    }
+    let c = compress_chunk(&cp, data)?;
+    Ok(write_frame(&cp, &c, data.len(), None))
+}
+
+/// The B2ND branch: `b2nd_from_cbuffer` of the chunk as an array of one
+/// chunk, its blocks shaped by `compute_b2nd_block_shape`, then
+/// `b2nd_to_cframe`.
+fn compress_b2nd(
+    data: &[u8],
+    cp: &Cparams,
+    chunkshape: &[usize],
+    outbuf_size: usize,
+) -> FormatResult<Vec<u8>> {
+    let ts = cp.typesize;
+    let mut blocksize = cp.blocksize;
+    if blocksize == 0 {
+        blocksize = suggested_blocksize(cp, outbuf_size as u32 as i32)?;
+    }
+    let blockshape = b2nd_block_shape(blocksize, ts, chunkshape);
+    let ndim = chunkshape.len();
+    let extchunk: Vec<usize> = (0..ndim)
+        .map(|i| chunkshape[i].div_ceil(blockshape[i]) * blockshape[i])
+        .collect();
+    let block_items: usize = blockshape.iter().product();
+    let data_nbytes = extchunk
+        .iter()
+        .try_fold(ts, |n, &d| n.checked_mul(d))
+        .filter(|&n| n <= i32::MAX as usize - EXT_HEADER)
+        .ok_or_else(|| bad("B2ND chunk past the maximum buffer size"))?;
+    // nchunk_fastpath: blocks that tile the chunk in C order need no copy.
+    let mut k = 0;
+    let mut rows = true;
+    for i in 0..ndim {
+        if !chunkshape[i].is_multiple_of(blockshape[i]) || (i > k && chunkshape[i] != blockshape[i])
+        {
+            rows = false;
+            break;
+        }
+        if i == k && blockshape[i] == 1 {
+            k += 1;
+        }
+    }
+    let padded;
+    let chunk = if rows {
+        data
+    } else {
+        let blocks_in: Vec<usize> = (0..ndim).map(|i| extchunk[i] / blockshape[i]).collect();
+        let mut buf = vec![0u8; data_nbytes];
+        let mut idx = vec![0usize; ndim];
+        for nblock in 0..blocks_in.iter().product() {
+            unravel(nblock, &blocks_in, &mut idx);
+            let bx: Vec<(usize, usize)> = (0..ndim)
+                .map(|i| {
+                    let lo = (idx[i] * blockshape[i]).min(chunkshape[i]);
+                    (lo, (lo + blockshape[i]).min(chunkshape[i]))
+                })
+                .collect();
+            let dst = &mut buf[nblock * block_items * ts..][..block_items * ts];
+            box_rows(&blockshape, &bx, chunkshape, ts, |s, d, n| {
+                dst[s..s + n].copy_from_slice(&data[d..d + n]);
+                Ok(())
+            })?;
+        }
+        padded = buf;
+        &padded[..]
+    };
+    let cp = Cparams {
+        blocksize: block_items * ts,
+        ..*cp
+    };
+    let c = compress_chunk(&cp, chunk)?;
+    let meta = b2nd_meta(chunkshape, &blockshape, ts);
+    Ok(write_frame(&cp, &c, chunk.len(), Some(("b2nd", &meta))))
+}
+
+/// `compute_blosc2_blocksize` (blosc2_filter.c:186): the block size
+/// `blosc2_chunk_zeros` records for `chunksize` bytes, which c-blosc2 picks
+/// as for byte-shuffled data.
+fn suggested_blocksize(cp: &Cparams, chunksize: i32) -> FormatResult<usize> {
+    if chunksize > 0 && !(chunksize as usize).is_multiple_of(cp.typesize) {
+        return Err(bad("chunk bytes not a multiple of the type size"));
+    }
+    if chunksize > i32::MAX - EXT_HEADER as i32 || cp.clevel > 9 {
+        return Err(bad("no block size for these filter values"));
+    }
+    if cp.typesize as i64 > MAX_TYPESIZE {
+        return Err(bad(format!("type size {} past the maximum", cp.typesize)));
+    }
+    // stune takes a negative size as one below the type size.
+    let nbytes = usize::try_from(chunksize).unwrap_or(0);
+    Ok(stune_blocksize(
+        cp.compcode,
+        cp.clevel,
+        cp.typesize,
+        nbytes,
+        0,
+        true,
+    ))
+}
+
+/// `compute_b2nd_block_shape` (blosc2_filter.c:221): dimensions of 1 or 2,
+/// doubled from the innermost while the block stays within `block_size`,
+/// one taking its whole chunk dimension when doubling would pass it.
+fn b2nd_block_shape(block_size: usize, ts: usize, chunk: &[usize]) -> Vec<usize> {
+    let nitems = block_size / ts;
+    let mut block: Vec<usize> = chunk.iter().map(|&d| if d == 1 { 1 } else { 2 }).collect();
+    let mut n: usize = block.iter().product();
+    while n < nitems {
+        let prev = n;
+        for i in (0..chunk.len()).rev() {
+            if block[i] * 2 <= chunk[i] {
+                if n * 2 <= nitems {
+                    n *= 2;
+                    block[i] *= 2;
+                }
+            } else if block[i] < chunk[i] {
+                let ext = n / block[i] * chunk[i];
+                if ext <= nitems {
+                    n = ext;
+                    block[i] = chunk[i];
+                }
+            }
+        }
+        if n == prev {
+            break;
+        }
+    }
+    block
+}
+
+/// `b2nd_serialize_meta` of a one-chunk array of opaque `|V<ts>` items.
+fn b2nd_meta(chunkshape: &[usize], blockshape: &[usize], ts: usize) -> Vec<u8> {
+    let ndim = chunkshape.len() as u8;
+    let mut m = vec![0x97, 0, ndim, 0x90 + ndim];
+    for &d in chunkshape {
+        m.push(0xd3);
+        m.extend_from_slice(&(d as i64).to_be_bytes());
+    }
+    for dims in [chunkshape, blockshape] {
+        m.push(0x90 + ndim);
+        for &d in dims {
+            m.push(0xd2);
+            m.extend_from_slice(&(d as i32).to_be_bytes());
+        }
+    }
+    let dtype = format!("|V{ts}");
+    m.extend_from_slice(&[0, 0xdb]);
+    m.extend_from_slice(&(dtype.len() as i32).to_be_bytes());
+    m.extend_from_slice(dtype.as_bytes());
+    m
+}
+
+/// `blosc2_schunk_to_buffer` of a super-chunk holding the one chunk `c` of
+/// `nbytes`: the contiguous frame its copy writes (`new_header_frame`,
+/// `frame_append_chunk`, `frame_update_trailer`). A chunk of zeros is not
+/// stored; its offset says so.
+fn write_frame(
+    cp: &Cparams,
+    c: &Compressed,
+    nbytes: usize,
+    meta: Option<(&str, &[u8])>,
+) -> Vec<u8> {
+    let zero = (c.chunk[31] >> 4) & 0x7 == SPECIAL_ZERO;
+    let (stored, offset): (&[u8], u64) = if zero {
+        (&[], 1 << 63 | u64::from(SPECIAL_ZERO) << 56)
+    } else {
+        (&c.chunk, 0)
+    };
+    let mut f = Vec::with_capacity(FRAME_HEADER_MINLEN + 256 + stored.len());
+    f.extend_from_slice(&[0x9e, 0xa8]);
+    f.extend_from_slice(b"b2frame\0");
+    f.extend_from_slice(&[0xd2, 0, 0, 0, 0, 0xcf, 0, 0, 0, 0, 0, 0, 0, 0]);
+    // Frame format 2 with 64-bit offsets, a contiguous frame, the codec,
+    // and BLOSC_FORWARD_COMPAT_SPLIT less one.
+    f.extend_from_slice(&[0xa4, 0x12, 0, cp.compcode as u8 | (cp.clevel as u8) << 4, 3]);
+    f.push(0xd3);
+    f.extend_from_slice(&(nbytes as i64).to_be_bytes());
+    f.push(0xd3);
+    f.extend_from_slice(&(stored.len() as i64).to_be_bytes());
+    for v in [cp.chunk_typesize(), c.blocksize, nbytes] {
+        f.push(0xd2);
+        f.extend_from_slice(&(v as i32).to_be_bytes());
+    }
+    // nthreads 0 and 1, no vlmetalayers, then the filter pipeline.
+    f.extend_from_slice(&[0xd1, 0, 0, 0xd1, 0, 1, 0xc2, 0xd8, 6]);
+    f.extend_from_slice(&[0, 0, 0, 0, 0, cp.filter, cp.compcode as u8, 0]);
+    f.extend_from_slice(&[0; 8]);
+    debug_assert_eq!(f.len(), FRAME_HEADER_MINLEN);
+    let layers: Vec<(&str, &[u8])> = meta.into_iter().collect();
+    f.extend_from_slice(&[0x93, 0xcd, 0, 0, 0xde]);
+    f.extend_from_slice(&(layers.len() as u16).to_be_bytes());
+    let mut slots = Vec::with_capacity(layers.len());
+    for (name, _) in &layers {
+        f.push(0xa0 + name.len() as u8);
+        f.extend_from_slice(name.as_bytes());
+        f.push(0xd2);
+        slots.push(f.len());
+        f.extend_from_slice(&[0; 4]);
+    }
+    let map_size = (f.len() - FRAME_HEADER_MINLEN) as u16;
+    f[89..91].copy_from_slice(&map_size.to_be_bytes());
+    f.push(0xdc);
+    f.extend_from_slice(&(layers.len() as u16).to_be_bytes());
+    for ((_, content), slot) in layers.iter().zip(slots) {
+        let at = f.len() as i32;
+        f[slot..slot + 4].copy_from_slice(&at.to_be_bytes());
+        f.push(0xc6);
+        f.extend_from_slice(&(content.len() as u32).to_be_bytes());
+        f.extend_from_slice(content);
+    }
+    let header_len = f.len() as i32;
+    f[11..15].copy_from_slice(&header_len.to_be_bytes());
+    f.extend_from_slice(stored);
+    // The offsets: a memcpyed chunk of one 8-byte item, shuffle in its
+    // filters as BLOSC2_CPARAMS_DEFAULTS has it.
+    f.extend_from_slice(&[VERSION_FORMAT, 1, 0x07, 8]);
+    for v in [8i32, 8, 40] {
+        f.extend_from_slice(&v.to_le_bytes());
+    }
+    f.extend_from_slice(&[0, 0, 0, 0, 0, SHUFFLE]);
+    f.extend_from_slice(&[0; 10]);
+    f.extend_from_slice(&offset.to_le_bytes());
+    // The trailer: version 1, no vlmetalayers, its own length, and an
+    // empty fingerprint.
+    f.extend_from_slice(&[
+        0x94, 0x01, 0x93, 0xcd, 0x00, 0x06, 0xde, 0x00, 0x00, 0xdc, 0x00, 0x00, 0xce, 0, 0, 0, 35,
+        0xd8, 0x00,
+    ]);
+    f.extend_from_slice(&[0; 16]);
+    let len = f.len() as u64;
+    f[16..24].copy_from_slice(&len.to_be_bytes());
+    f
 }
