@@ -1169,10 +1169,40 @@ impl B2nd {
 
 /// `blosc2_filter_function` decompressing.
 pub(super) fn decompress(data: &[u8], cd: &[u32], limit: usize) -> FormatResult<Vec<u8>> {
+    let mut out = Vec::new();
+    let image = &mut out;
+    let n = decode(data, cd, limit, move |n| {
+        image.reserve(n);
+        &mut { image }.spare_capacity_mut()[..n]
+    })?;
+    // SAFETY: `decode` stored to every byte of the room it took.
+    unsafe { out.set_len(n) };
+    Ok(out)
+}
+
+/// [`decompress`] into `out`, returning the bytes it decoded; a frame that
+/// decodes to more than `out` holds fails.
+pub(super) fn decompress_into<B: Byte>(
+    data: &[u8],
+    cd: &[u32],
+    out: &mut [B],
+) -> FormatResult<usize> {
+    decode(data, cd, out.len(), move |n| &mut { out }[..n])
+}
+
+/// The frame `data` decoded into `room(n)`, where `n`, the bytes it
+/// decodes to and returns, may be at most `limit`; an `Ok` has stored to
+/// all of them.
+fn decode<'o, B: Byte + 'o>(
+    data: &[u8],
+    cd: &[u32],
+    limit: usize,
+    room: impl FnOnce(usize) -> &'o mut [B],
+) -> FormatResult<usize> {
     let opts = Options::new(cd)?;
     let mut frame = Frame::parse(data)?;
     if let Some(meta) = frame.meta("b2nd").or_else(|| frame.meta("caterva")) {
-        return decompress_b2nd(&mut frame, &B2nd::parse(meta)?, &opts, limit);
+        return decompress_b2nd(&mut frame, &B2nd::parse(meta)?, &opts, limit, room);
     }
     let chunk = frame.chunk(0)?;
     let src = chunk.bytes();
@@ -1180,14 +1210,13 @@ pub(super) fn decompress(data: &[u8], cd: &[u32], limit: usize) -> FormatResult<
     if nbytes > limit {
         return Err(past_limit("blosc2", limit));
     }
-    let mut out = Vec::new();
-    // SAFETY: a chunk's blocks are stored to whole, by a copy, a fill or a
-    // decoder whose count must equal the stream's length.
-    let n = unsafe { append_defined(&mut out, nbytes, |w| decompress_chunk(src, w)) }?;
+    // A chunk's blocks are stored to whole, by a copy, a fill or a decoder
+    // whose count must equal the stream's length.
+    let n = decompress_chunk(src, room(nbytes))?;
     if n == 0 {
         return Err(bad("chunk decodes to no bytes"));
     }
-    Ok(out)
+    Ok(n)
 }
 
 /// The B2ND branch: `b2nd_get_slice_cbuffer` of the whole array. A chunk
@@ -1197,12 +1226,13 @@ pub(super) fn decompress(data: &[u8], cd: &[u32], limit: usize) -> FormatResult<
 /// when a row of the array lies in it, and the padded chunk C mallocs is
 /// never built: what C reads from bytes of it that no block wrote is left
 /// zero.
-fn decompress_b2nd(
+fn decompress_b2nd<'o, B: Byte + 'o>(
     frame: &mut Frame,
     a: &B2nd,
     opts: &Options,
     limit: usize,
-) -> FormatResult<Vec<u8>> {
+    room: impl FnOnce(usize) -> &'o mut [B],
+) -> FormatResult<usize> {
     let ndim = a.shape.len();
     if let Some(cs) = &opts.chunkshape {
         if cs.len() != ndim {
@@ -1250,7 +1280,10 @@ fn decompress_b2nd(
         .ok_or_else(too_big)?;
     let nblocks = prod(&blocks_in).ok_or_else(too_big)?;
     let whole = a.one_chunk_in_c_order();
-    let mut out = vec![0u8; size];
+    let out = room(size);
+    if !whole {
+        out.fill(B::of(0));
+    }
     let (mut bufs, mut spare) = (BlockBufs::default(), BloscScratch::default());
     let mut chunk_idx = [0usize; MAX_DIM];
     let (mut start, mut stop, mut live) = ([0usize; MAX_DIM], [0usize; MAX_DIM], [0usize; MAX_DIM]);
@@ -1272,14 +1305,19 @@ fn decompress_b2nd(
         if chunk.h.nbytes > data_nbytes {
             return Err(bad(format!("chunk {nchunk} larger than its array chunk")));
         }
-        if chunk.empty {
+        if whole {
+            // `whole` is one chunk, at most `size` long: zeros follow it.
+            let n = if chunk.empty { 0 } else { chunk.h.nbytes };
+            let (dest, rest) = out.split_at_mut(n);
+            if !chunk.empty {
+                with_blosc_scratch_or(chunk.h.blocksize, &mut spare, |scratch| {
+                    chunk.decompress(scratch, dest)
+                })?;
+            }
+            rest.fill(B::of(0));
             continue;
         }
-        if whole {
-            let dest = &mut out[..chunk.h.nbytes];
-            with_blosc_scratch_or(chunk.h.blocksize, &mut spare, |scratch| {
-                chunk.decompress(scratch, dest)
-            })?;
+        if chunk.empty {
             continue;
         }
         if chunk.h.nblocks() != nblocks {
@@ -1293,6 +1331,8 @@ fn decompress_b2nd(
         let mut reader = ChunkReader::new(chunk, std::mem::take(&mut bufs));
         let nlive = prod(&live[..ndim]).ok_or_else(too_big)?;
         let blocksize = reader.chunk.h.blocksize;
+        // SAFETY: an array not `whole` was zeroed whole above.
+        let image = unsafe { B::written_mut(out) };
         with_blosc_scratch_or(blocksize, &mut spare, |scratch| -> FormatResult<()> {
             let (mut idx, mut bx) = ([0usize; MAX_DIM], [(0usize, 0usize); MAX_DIM]);
             for k in 0..nlive {
@@ -1307,14 +1347,14 @@ fn decompress_b2nd(
                 }
                 let base = nblock * block_bytes;
                 box_rows(&a.blockshape, &bx[..ndim], &a.shape, ts, |s, d, n| {
-                    reader.read(scratch, base + s, &mut out[d..d + n], masked)
+                    reader.read(scratch, base + s, &mut image[d..d + n], masked)
                 })?;
             }
             Ok(())
         })?;
         bufs = reader.bufs;
     }
-    Ok(out)
+    Ok(size)
 }
 
 impl B2nd {

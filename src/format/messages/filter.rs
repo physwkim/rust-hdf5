@@ -1201,9 +1201,9 @@ fn copy_image_into<B: Byte>(image: &[u8], out: &mut [B]) -> usize {
 /// Reverse one filter into `out`, returning the length of the image it
 /// produced, which `out` holds.
 ///
-/// Only the inflate and blosc have decoders that can be pointed at a caller's
-/// buffer; every other filter builds its image and copies it, which is what
-/// the caller would have done with it anyway.
+/// Only inflate, blosc and blosc2 have decoders that can be pointed at a
+/// caller's buffer; every other filter builds its image and copies it, which
+/// is what the caller would have done with it anyway.
 fn reverse_single_filter_into<B: Byte>(
     filter: &Filter,
     data: &[u8],
@@ -1216,6 +1216,10 @@ fn reverse_single_filter_into<B: Byte>(
     #[cfg(feature = "blosc")]
     if filter.id == FILTER_BLOSC {
         return blosc_decompress_into(data, &filter.cd_values, out);
+    }
+    #[cfg(feature = "blosc")]
+    if filter.id == FILTER_BLOSC2 {
+        return blosc2::decompress_into(data, &filter.cd_values, out);
     }
     Ok(copy_image_into(
         &reverse_single_filter(filter, data, out.len())?,
