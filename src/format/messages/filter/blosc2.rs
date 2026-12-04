@@ -1275,15 +1275,15 @@ fn decompress_b2nd(
         if chunk.empty {
             continue;
         }
-        if chunk.h.nblocks() != nblocks {
-            return Err(bad("block maskout of another block count"));
-        }
         if whole {
             let dest = &mut out[..chunk.h.nbytes];
             with_blosc_scratch_or(chunk.h.blocksize, &mut spare, |scratch| {
                 chunk.decompress(scratch, dest)
             })?;
             continue;
+        }
+        if chunk.h.nblocks() != nblocks {
+            return Err(bad("block maskout of another block count"));
         }
         let masked = |j: usize| {
             let mut idx = [0usize; MAX_DIM];
@@ -1953,6 +1953,33 @@ fn write_frame(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A chunk that is the whole array is copied into it as stored, as
+    /// `b2nd_get_slice_cbuffer`'s fast path copies it (b2nd.c:824-827 in
+    /// hdf5plugin 6.0.0's c-blosc2), whatever block count its B2ND block
+    /// shape implies: a (32, 4) chunk of 2 x 2 blocks under a metalayer
+    /// naming one block gives its blocks in C order.
+    #[test]
+    fn a_whole_array_chunk_is_copied_whatever_block_count_its_shape_implies() {
+        let data: Vec<u8> = (0..512u32).map(|i| (i * 7 % 251) as u8).collect();
+        let cd = [2, 2, 4, 512, 5, 1, BLOSC_LZ4, 2, 32, 4];
+        let frame = compress(&data, &cd).unwrap();
+        let (was, now) = (
+            b2nd_meta(&[32, 4], &[2, 2], 4),
+            b2nd_meta(&[32, 4], &[32, 4], 4),
+        );
+        let at = frame.windows(was.len()).position(|w| w == was).unwrap();
+        let mut patched = frame.clone();
+        patched[at..at + now.len()].copy_from_slice(&now);
+        let mut want = Vec::new();
+        for (bi, bj, r, c) in (0..16).flat_map(|bi| {
+            (0..2).flat_map(move |bj| (0..2).flat_map(move |r| (0..2).map(move |c| (bi, bj, r, c))))
+        }) {
+            let at = ((2 * bi + r) * 4 + 2 * bj + c) * 4;
+            want.extend_from_slice(&data[at..at + 4]);
+        }
+        assert_eq!(decompress(&patched, &cd, usize::MAX).unwrap(), want);
+    }
 
     /// Header bytes 16-31 are written whole, as c-blosc2's
     /// `blosc2_intialize_header_from_context` sets them, whatever the
