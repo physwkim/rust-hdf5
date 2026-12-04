@@ -1,5 +1,84 @@
 # Changelog
 
+## 0.8.0
+
+### Breaking changes
+
+- Dimensions are `u64`: `shape`, `chunk_dims`, `max_shape`,
+  `total_elements`, `AttrShape` and every dims, start, count, stride and
+  chunk-index argument.
+- `H5Dataset::{shape, ndims, total_elements}`,
+  `H5File::{dataset_names, named_datatype_names}`,
+  `SwmrFileReader::{dataset_names, group_paths, has_group}` and
+  `SwmrFileWriter::dataset_index` return `Result`.
+- Typed writes (`write_raw`, `write_slice`, `append`, fill values) convert
+  into the stored type; a pair libhdf5 cannot convert is refused.
+- An opened attribute handle keeps the stored type, shape and committed
+  type and converts the value: fixed-length strings are cut to their
+  length, an integer into an h5py bool is refused (write `HBool`), and a
+  value whose element count differs from the attribute's is refused.
+- `virtual_mapping` takes the source dataspace, and create refuses the
+  mappings `H5Pset_virtual` refuses.
+- Relative paths in `H5Group::link`, `set_attr_object_reference(s)`, a
+  group attribute handle's `write_object_references` and
+  `DatasetBuilder::committed_type` start at the group, not the root. A
+  reference created from a dataset refuses a relative name, and `.` names
+  the dataset itself.
+- `H5Type` is an `unsafe trait`: an impl outside the crate must be
+  `unsafe impl` and vouch that any `size_of::<Self>()` bytes form a valid
+  `Self` and that every byte `hdf5_type()` describes is initialized.
+- Creating a dataset whose pipeline needs a codec this build leaves out
+  fails with an error naming the cargo feature, even for an optional
+  filter.
+- `bshuf()` and `bshuf_lz4()` no longer take `element_size`; `Filter`
+  gains `name`; `ByteOrder` gains `Vax`; `DataspaceClass` gains
+  `Unknown(u8)`.
+- `DataLayoutMessage::Contiguous` and `::Compact` carry a `version` field,
+  and `contiguous`, `contiguous_unallocated` and `compact` take it first.
+- `extend` keeps a dimension asked to shrink instead of failing, as
+  `H5Dextend` does.
+
+### Added
+
+- Under `threadsafe`, reads take the file lock shared, so threads reading
+  one `H5File` run in parallel instead of queueing on it.
+- A file opened with `open_rw` reads back its datasets, groups and
+  attributes, including what the session has written so far.
+- `H5Attribute::shape` and `H5Attribute::read_strings` (scalar or array,
+  fixed- or variable-length); `H5Dataset::read_strings_slice` and
+  `write_vlen_strings_slice_nd` read and write part of an N-D string
+  dataset; `H5Dataset::name` and `H5Dataset::file`; `delete_link` on
+  `H5File` and `H5Group` for any kind of link.
+- The Blosc2 filter (32026) and bitshuffle with zstd, with
+  `FilterPipeline::blosc`, `FilterPipeline::blosc2` and
+  `FilterPipeline::bshuf_zstd`, which append what hdf5plugin's
+  `Blosc`, `Blosc2` and `Bitshuffle` do; the type size and chunk bytes are
+  filled in when the dataset is created. Blosc's BloscLZ, LZ4 and LZ4HC
+  streams are byte-identical to hdf5plugin 6.0.0's.
+- Chunks are held in a cache, as `H5D__chunk_lock` does, and
+  `dont_filter_partial_chunks` stores edge chunks unfiltered.
+
+### Performance
+
+- A Blosc2 chunk decodes straight into the read's output, without a
+  buffer of its own and the copy out of it: a 1 MiB one-block chunk reads
+  in 0.32 ms instead of 1.39 ms.
+- Deleting a group or writing an attribute no longer recounts every
+  committed datatype over the whole file, and a group delete finds what
+  it frees from the freed groups alone: 10,000 groups that each hold a
+  reference attribute are created in 35 ms instead of 1.6 s and deleted
+  in 13 ms instead of 3.0 s.
+
+### Fixed
+
+- Reads, writes and read-write sessions match libhdf5 1.14.6 and 2.0,
+  each change checked against both: variable-length strings are written
+  with the base type libhdf5 reads, `delete_dataset` finds a root dataset
+  named with a leading slash, a read of zero elements touches no file
+  bytes, and `group("/")` is the root group, among the reference,
+  virtual-dataset, typed read/write and header-rewrite defects fixed since
+  0.7.16.
+
 ## 0.7.16
 
 ### Added
