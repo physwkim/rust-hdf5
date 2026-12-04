@@ -30,7 +30,7 @@ use crate::format::messages::link::LinkTarget;
 use crate::format::storage_kind::{AttributeStorage, LinkStorage};
 use crate::io::reader::LinkClass;
 use crate::io::writer::MemberKind;
-use crate::types::H5Type;
+use crate::types::{described_image, H5Type};
 
 /// A handle to an HDF5 group.
 ///
@@ -726,14 +726,10 @@ impl H5Group {
 
     /// Add (or replace) a numeric scalar attribute on this group.
     pub fn set_attr_numeric<T: H5Type>(&self, name: &str, value: &T) -> Result<()> {
-        // Safety: `T: H5Type` is a `Copy` numeric primitive; the view is
-        // `value`'s own extent.
-        let raw =
-            unsafe { std::slice::from_raw_parts(value as *const T as *const u8, size_of::<T>()) };
         self.add_attr(AttributeMessage::scalar_numeric(
             name,
             T::hdf5_type(),
-            raw.to_vec(),
+            described_image(std::slice::from_ref(value))?.into_owned(),
         ))
     }
 
@@ -784,17 +780,12 @@ impl H5Group {
                 values.len()
             )));
         }
-        // Safety: `T: H5Type` is a `Copy` POD numeric; the view is `values`'
-        // own extent.
-        let raw = unsafe {
-            std::slice::from_raw_parts(values.as_ptr() as *const u8, size_of_val(values))
-        };
         let dims: Vec<u64> = shape.to_vec();
         self.add_attr(AttributeMessage::array_numeric(
             name,
             T::hdf5_type(),
             &dims,
-            raw.to_vec(),
+            described_image(values)?.into_owned(),
         ))
     }
 

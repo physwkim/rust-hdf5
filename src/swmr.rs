@@ -16,7 +16,7 @@ use crate::io::Hdf5Reader;
 use crate::io::SwmrWriter as IoSwmrWriter;
 
 use crate::error::{Hdf5Error, Result};
-use crate::types::H5Type;
+use crate::types::{described_image, H5Type};
 
 /// SWMR writer for streaming frame-based data to an HDF5 file.
 ///
@@ -547,7 +547,11 @@ impl SwmrFileWriter {
         name: &str,
         value: &T,
     ) -> Result<()> {
-        let attr = AttributeMessage::scalar_numeric(name, T::hdf5_type(), scalar_to_bytes(value));
+        let attr = AttributeMessage::scalar_numeric(
+            name,
+            T::hdf5_type(),
+            described_image(std::slice::from_ref(value))?.into_owned(),
+        );
         self.op_mut()?
             .writer_mut()
             .set_attribute(group_attr_target(group_path)?, attr)?;
@@ -613,13 +617,12 @@ impl SwmrFileWriter {
                 data.len()
             )));
         }
+        let image = described_image(data)?;
         let idx = self
             .inner
             .writer_mut()
             .create_dataset(name, T::hdf5_type(), dims)?;
-        self.op_mut()?
-            .writer_mut()
-            .write_dataset_raw(idx, slice_to_bytes(data))?;
+        self.op_mut()?.writer_mut().write_dataset_raw(idx, &image)?;
         Ok(idx)
     }
 
@@ -741,7 +744,11 @@ impl SwmrFileWriter {
         name: &str,
         value: &T,
     ) -> Result<()> {
-        let attr = AttributeMessage::scalar_numeric(name, T::hdf5_type(), scalar_to_bytes(value));
+        let attr = AttributeMessage::scalar_numeric(
+            name,
+            T::hdf5_type(),
+            described_image(std::slice::from_ref(value))?.into_owned(),
+        );
         self.op_mut()?
             .writer_mut()
             .add_dataset_attribute(ds_index, attr)?;
@@ -1300,21 +1307,8 @@ fn array_attr<T: H5Type>(name: &str, dims: &[u64], values: &[T]) -> Result<Attri
         name,
         T::hdf5_type(),
         dims,
-        slice_to_bytes(values).to_vec(),
+        described_image(values)?.into_owned(),
     ))
-}
-
-/// Raw bytes of one `H5Type` scalar.
-fn scalar_to_bytes<T: H5Type>(value: &T) -> Vec<u8> {
-    // Safety: `T: H5Type` is a `Copy` POD primitive; the view is `value`'s
-    // own extent.
-    unsafe { std::slice::from_raw_parts(value as *const T as *const u8, size_of::<T>()) }.to_vec()
-}
-
-/// Raw bytes of an `H5Type` slice, in element order.
-fn slice_to_bytes<T: H5Type>(data: &[T]) -> &[u8] {
-    // Safety: as `scalar_to_bytes`; the slice is a contiguous POD array.
-    unsafe { std::slice::from_raw_parts(data.as_ptr() as *const u8, std::mem::size_of_val(data)) }
 }
 
 #[cfg(test)]

@@ -33,7 +33,7 @@ use crate::format::messages::filter::FilterPipeline;
 use crate::format::messages::shared::MessageStorage;
 use crate::format::LibverBound;
 use crate::group::H5Group;
-use crate::types::H5Type;
+use crate::types::{described_image, H5Type};
 
 // ---------------------------------------------------------------------------
 // Thread-safety: choose between Rc<RefCell<>> and Arc<RwLock<>> based on
@@ -756,9 +756,11 @@ impl H5File {
     /// Add a numeric attribute to the file (root group).
     pub fn set_attr_numeric<T: crate::types::H5Type>(&self, name: &str, value: &T) -> Result<()> {
         use crate::format::messages::attribute::AttributeMessage;
-        let raw =
-            unsafe { std::slice::from_raw_parts(value as *const T as *const u8, size_of::<T>()) };
-        let attr = AttributeMessage::scalar_numeric(name, T::hdf5_type(), raw.to_vec());
+        let attr = AttributeMessage::scalar_numeric(
+            name,
+            T::hdf5_type(),
+            described_image(std::slice::from_ref(value))?.into_owned(),
+        );
         let inner = borrow_inner(&self.inner)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
@@ -848,13 +850,13 @@ impl H5File {
                 values.len()
             )));
         }
-        // Safety: `T: H5Type` is a `Copy` POD numeric; the view is `values`'
-        // own extent.
-        let raw = unsafe {
-            std::slice::from_raw_parts(values.as_ptr() as *const u8, size_of_val(values))
-        };
         let dims: Vec<u64> = shape.to_vec();
-        let attr = AttributeMessage::array_numeric(name, T::hdf5_type(), &dims, raw.to_vec());
+        let attr = AttributeMessage::array_numeric(
+            name,
+            T::hdf5_type(),
+            &dims,
+            described_image(values)?.into_owned(),
+        );
         let mut inner = borrow_inner_mut(&self.inner)?;
         match &mut *inner {
             H5FileInner::Writer(writer) => {

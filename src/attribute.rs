@@ -399,17 +399,12 @@ impl H5Attribute {
     /// ```
     pub fn write_array<T: crate::types::H5Type>(&self, values: &[T]) -> Result<()> {
         self.write_with(values, "elements", |writer, target, held, values| {
-            // Safety: `T: H5Type` is a `Copy` numeric primitive with a defined
-            // byte representation. The slice is `values`' own extent and
-            // borrows it only for this call.
-            let raw = unsafe {
-                std::slice::from_raw_parts(values.as_ptr() as *const u8, size_of_val(values))
-            };
+            let raw = crate::types::described_image(values)?;
             match held {
                 Held::Entry(_) => writer.write_attribute_value(target, &self.name, |stored| {
                     let image = crate::dataset::converted_image(
                         &T::hdf5_type(),
-                        raw,
+                        &raw,
                         values.len(),
                         &stored.datatype,
                         || Ok(stored.data.clone()),
@@ -423,7 +418,7 @@ impl H5Attribute {
                         cset: 0,
                         datatype: T::hdf5_type(),
                         dataspace: self.dataspace.clone(),
-                        data: raw.to_vec(),
+                        data: raw.into_owned(),
                     },
                 )?),
             }

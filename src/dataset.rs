@@ -1672,16 +1672,29 @@ pub(crate) fn vlen_sequence_images<'a, T: H5Type>(
     items
         .iter()
         .map(|item| {
-            // Safety: the same contract `write_raw` relies on — `T: Copy +
-            // 'static` is a numeric primitive whose byte image is its value —
-            // and the extent comes from the slice itself, so it cannot name
-            // memory past it. The result borrows `items` and outlives nothing.
-            let host = unsafe {
-                std::slice::from_raw_parts(item.as_ptr() as *const u8, std::mem::size_of_val(*item))
-            };
-            to_stored_byte_order(host, &base, width)
+            through(crate::types::described_image(item)?, |host| {
+                to_stored_byte_order(host, &base, width)
+            })
         })
         .collect()
+}
+
+/// `step` of a host image, which keeps its own bytes where `step` returns
+/// them unchanged.
+fn through<'a>(
+    host: Cow<'a, [u8]>,
+    step: impl for<'b> FnOnce(&'b [u8]) -> Result<Cow<'b, [u8]>>,
+) -> Result<Cow<'a, [u8]>> {
+    match host {
+        Cow::Borrowed(host) => step(host),
+        Cow::Owned(host) => {
+            let changed = match step(&host)? {
+                Cow::Owned(changed) => Some(changed),
+                Cow::Borrowed(_) => None,
+            };
+            Ok(Cow::Owned(changed.unwrap_or(host)))
+        }
+    }
 }
 
 /// What a [`DatasetBuilder`]'s fill value was given as.
@@ -1693,10 +1706,11 @@ enum FillSource<T> {
 }
 
 /// The stored image of `values` in the dataset datatype `stored`, as
-/// `H5Dwrite` makes it from a buffer of `T`'s own datatype: the host bytes
-/// themselves when the two are one datatype, each element converted on the
-/// path `H5T_path_find` takes between them otherwise, with its rounding,
-/// clamping and refusals (H5Dio.c:1078-1096 at eeba6ab8).
+/// `H5Dwrite` makes it from a buffer of `T`'s own datatype: the described
+/// bytes of `values`, zero where `T` is padding, when the two are one
+/// datatype, each element converted on the path `H5T_path_find` takes between
+/// them otherwise, with its rounding, clamping and refusals (H5Dio.c:1078-1096
+/// at eeba6ab8).
 ///
 /// The one place every typed write — `write_raw`, `write_slice`, `append`,
 /// the builder's [`fill_value`](DatasetBuilder::fill_value) and
@@ -1713,13 +1727,11 @@ pub(crate) fn stored_image<'a, T: H5Type>(
     stored: &DatatypeMessage,
     background: impl FnOnce() -> Result<Vec<u8>>,
 ) -> Result<Cow<'a, [u8]>> {
-    // Safety: `T: H5Type` is a `Copy` type whose byte image is its value of
-    // `T::hdf5_type()`; the extent comes from the slice itself, and the
-    // result borrows `values`.
-    let host = unsafe {
-        std::slice::from_raw_parts(values.as_ptr() as *const u8, std::mem::size_of_val(values))
-    };
-    converted_image(&T::hdf5_type(), host, values.len(), stored, background).map_err(|e| match e {
+    let mem = T::hdf5_type();
+    through(crate::types::described_image(values)?, |host| {
+        converted_image(&mem, host, values.len(), stored, background)
+    })
+    .map_err(|e| match e {
         Hdf5Error::TypeMismatch(e) => {
             Hdf5Error::TypeMismatch(format!("{e}; write_raw_bytes() takes the stored image"))
         }
