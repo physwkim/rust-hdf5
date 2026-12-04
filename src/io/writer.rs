@@ -6093,7 +6093,7 @@ pub struct Hdf5Writer {
     /// What each object-reference attribute's value *means*, so
     /// [`object_attributes`](Hdf5Writer::object_attributes) can say it in
     /// addresses every time an object header is built.
-    attribute_references: Slot<Vec<AttributeReferenceValue>>,
+    attribute_references: Slot<AttributeReferences>,
     /// Set when this file is in the classic (version-0/1 superblock) format,
     /// whether it was reopened in it or created at `H5F_LIBVER_EARLIEST`.
     /// See [`LegacyFile`]; [`is_legacy`](Self::is_legacy) is the only reader
@@ -6805,14 +6805,65 @@ pub(crate) struct PendingHeapReference {
 /// the reference (`REFERENCE_LIST`'s `dimension`), which the stored image
 /// already holds.
 pub(crate) struct AttributeReferenceValue {
-    /// The object the attribute hangs on.
-    scope: AttrScope,
-    /// The attribute's name within that object.
-    name: String,
     /// The objects the elements name, in element order.
     targets: Vec<NamedObject>,
     /// Bytes from one element's address to the next: the element size.
     stride: usize,
+    /// Its place in the order the values were recorded.
+    recorded: u64,
+}
+
+/// Every [`AttributeReferenceValue`], by the object its attribute hangs on
+/// and the attribute's name there: one value per attribute.
+#[derive(Default)]
+pub(crate) struct AttributeReferences {
+    by_object: BTreeMap<AttrScope, BTreeMap<String, AttributeReferenceValue>>,
+    recorded: u64,
+}
+
+impl AttributeReferences {
+    /// Record that `scope`'s attribute `name` names `targets`, replacing what
+    /// it named before.
+    fn insert(&mut self, scope: AttrScope, name: &str, targets: Vec<NamedObject>, stride: usize) {
+        let recorded = self.recorded;
+        self.recorded += 1;
+        self.by_object.entry(scope).or_default().insert(
+            name.to_string(),
+            AttributeReferenceValue {
+                targets,
+                stride,
+                recorded,
+            },
+        );
+    }
+
+    fn get(&self, scope: AttrScope, name: &str) -> Option<&AttributeReferenceValue> {
+        self.by_object.get(&scope)?.get(name)
+    }
+
+    fn of(&self, scope: AttrScope) -> impl Iterator<Item = (&String, &AttributeReferenceValue)> {
+        self.by_object.get(&scope).into_iter().flatten()
+    }
+
+    fn forget(&mut self, scope: AttrScope, name: &str) {
+        if let Some(values) = self.by_object.get_mut(&scope) {
+            values.remove(name);
+            if values.is_empty() {
+                self.by_object.remove(&scope);
+            }
+        }
+    }
+
+    fn forget_object(&mut self, scope: AttrScope) {
+        self.by_object.remove(&scope);
+    }
+
+    fn in_recorded_order(&self) -> Vec<&AttributeReferenceValue> {
+        let mut values: Vec<&AttributeReferenceValue> =
+            self.by_object.values().flat_map(BTreeMap::values).collect();
+        values.sort_unstable_by_key(|v| v.recorded);
+        values
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -7234,7 +7285,7 @@ impl From<Survivor> for HardLinkTarget {
 }
 
 /// Which object's attribute list a prepared dense layout belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum AttrScope {
     Root,
     Group(usize),
@@ -7453,7 +7504,7 @@ impl Hdf5Writer {
             next_creation_seq: Slot::new(0, &epoch),
             pending_object_references: Slot::new(BTreeMap::new(), &epoch),
             pending_heap_references: Slot::new(Vec::new(), &epoch),
-            attribute_references: Slot::new(Vec::new(), &epoch),
+            attribute_references: Slot::new(AttributeReferences::default(), &epoch),
             legacy,
             symbol_tables: SymbolTables::created(classic && !track_order, &epoch),
             // A created file has no extension to carry and no ranks but the
@@ -9594,7 +9645,7 @@ impl Hdf5Writer {
             first_new_seq: creation_seq,
             pending_object_references: Slot::new(BTreeMap::new(), &epoch),
             pending_heap_references: Slot::new(Vec::new(), &epoch),
-            attribute_references: Slot::new(Vec::new(), &epoch),
+            attribute_references: Slot::new(AttributeReferences::default(), &epoch),
             legacy,
             symbol_tables,
             // The ranks the superblock or its extension declared, which every
@@ -10497,21 +10548,20 @@ impl Hdf5Writer {
                 self.collect_live_subtree(root, &mut ds, &mut gs);
             }
             gs.drain(..spared.len());
-            let promote = self
-                .hard_link_ends()
-                .into_iter()
-                .find_map(|(slot, parent, target)| match target {
-                    HardLinkTarget::Group(gi)
-                        if self.hard_link_alive(parent, target)
-                            && Self::outside(parent, &gs)
-                            && gs.contains(&gi) =>
-                    {
-                        Some((gi, Some(slot)))
-                    }
-                    HardLinkTarget::Group(_)
-                    | HardLinkTarget::Dataset(_)
-                    | HardLinkTarget::Root => None,
-                });
+            let doomed: &[usize] = &gs;
+            let promote = gs
+                .iter()
+                .flat_map(|&gi| {
+                    let target = HardLinkTarget::Group(gi);
+                    self.hard_links_to(target)
+                        .into_iter()
+                        .filter(move |&(_, parent)| {
+                            self.hard_link_alive(parent, target) && Self::outside(parent, doomed)
+                        })
+                        .map(move |(slot, _)| (slot, gi))
+                })
+                .min()
+                .map(|(slot, gi)| (gi, Some(slot)));
             let kept = promote.or_else(|| {
                 gs.iter()
                     .find(|&&gi| self.held_unnamed(HardLinkTarget::Group(gi), &gs))
@@ -10532,10 +10582,10 @@ impl Hdf5Writer {
                 spared.push(gi);
                 continue;
             }
-            let orphan = (0..self.group_count()).find(|&gi| {
+            let (unnamed_groups, unnamed_datasets) = self.unnamed_held_in(&gs);
+            let orphan = unnamed_groups.into_iter().find(|&gi| {
                 let target = HardLinkTarget::Group(gi);
                 !plan.roots.contains(&gi)
-                    && self.grp(gi).lock().life == Life::Unnamed
                     && self.named_outside(target, &gs).is_none()
                     && !self.held_unnamed(target, &gs)
             });
@@ -10543,9 +10593,7 @@ impl Hdf5Writer {
                 plan.roots.push(gi);
                 continue;
             }
-            let unnamed =
-                (0..self.dataset_count()).filter(|&di| self.ds(di).lock().life == Life::Unnamed);
-            for di in ds.into_iter().chain(unnamed) {
+            for di in ds.into_iter().chain(unnamed_datasets) {
                 let target = HardLinkTarget::Dataset(di);
                 if let Some(slot) = self.named_outside(target, &gs) {
                     plan.kept.push((Survivor::Dataset(di), Some(slot)));
@@ -10560,6 +10608,41 @@ impl Hdf5Writer {
             plan.groups = gs;
             return plan;
         }
+    }
+
+    /// The groups and the datasets no path names that a link carried in one
+    /// of the groups `gs` holds, each by index. Only these can lose their last
+    /// holder when `gs` is freed: [`unname`](Self::unname) takes an object out
+    /// of every path only while a link holds it, unseen links stay as the
+    /// reopen found them, and a carried hard link goes only once its group is
+    /// freed, which happens only here.
+    fn unnamed_held_in(&self, gs: &[usize]) -> (Vec<usize>, Vec<usize>) {
+        let addrs: HashSet<u64> = {
+            let links = self.preserved_links.lock();
+            gs.iter()
+                .flat_map(|&gi| links.in_group(Some(gi)))
+                .filter_map(|l| l.link.hard())
+                .collect()
+        };
+        if addrs.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let held = |life: Life, addr: u64| life == Life::Unnamed && addrs.contains(&addr);
+        let groups = (0..self.group_count())
+            .filter(|&gi| {
+                let grp = self.grp(gi);
+                let g = grp.lock();
+                held(g.life, g.obj_header_addr)
+            })
+            .collect();
+        let datasets = (0..self.dataset_count())
+            .filter(|&di| {
+                let ds = self.ds(di);
+                let m = ds.lock();
+                held(m.life, m.obj_header_addr)
+            })
+            .collect();
+        (groups, datasets)
     }
 
     /// Unlink group `gidx` by its own name: see
@@ -10688,6 +10771,16 @@ impl Hdf5Writer {
             let g = grp.lock();
             if let Some(why) = g.attributes.unread() {
                 return refuse(&g.name, why);
+            }
+        }
+        let reached = self.types_reached_by(release);
+        {
+            let reg = self.committed_datatypes.lock();
+            if reached
+                .iter()
+                .all(|&t| reg[t].attributes.unread().is_none())
+            {
+                return Ok(());
             }
         }
         let before = self.committed_datatype_counts_without(&Release::default());
@@ -11145,9 +11238,7 @@ impl Hdf5Writer {
     /// committed type they share, and the dense storage of `scope`, whose
     /// blocks [`read_attribute_reclaim`](Self::read_attribute_reclaim) read.
     fn forget_attributes(&self, scope: AttrScope, attrs: &AttributeSet) {
-        self.attribute_references
-            .lock()
-            .retain(|r| r.scope != scope);
+        self.attribute_references.lock().forget_object(scope);
         self.dirty_type_headers(
             attrs
                 .modelled()
@@ -12147,6 +12238,79 @@ impl Hdf5Writer {
         counts
     }
 
+    /// Every committed type whose count `release` can change: those what it
+    /// lets go of shares or names, then those their attributes share. It may
+    /// hold more, never less: each contribution
+    /// [`committed_datatype_counts_without`](Self::committed_datatype_counts_without)
+    /// leaves out for a release is reached here.
+    fn types_reached_by(&self, release: &Release<'_>) -> BTreeSet<usize> {
+        let shares = |attrs: &[AttributeEntry]| -> Vec<usize> {
+            attrs
+                .iter()
+                .filter_map(|a| self.attribute_type(a))
+                .collect()
+        };
+        let mut reached = BTreeSet::new();
+        for &i in &release.datasets {
+            let ds = self.ds(i);
+            let m = ds.lock();
+            reached.extend(m.committed_type);
+            reached.extend(shares(m.attributes.modelled()));
+        }
+        for &gi in &release.groups {
+            reached.extend(shares(self.grp(gi).lock().attributes.modelled()));
+        }
+        reached.extend(release.type_link.map(|(i, _)| i));
+        if let Some((scope, name)) = release.attribute {
+            let named = |attrs: &[AttributeEntry]| -> Vec<usize> {
+                attrs
+                    .iter()
+                    .filter(|a| a.name() == name)
+                    .filter_map(|a| self.attribute_type(a))
+                    .collect()
+            };
+            reached.extend(match scope {
+                AttrScope::Root => named(self.root_attributes.lock().modelled()),
+                AttrScope::Group(gi) => named(self.grp(gi).lock().attributes.modelled()),
+                AttrScope::Dataset(i) => named(self.ds(i).lock().attributes.modelled()),
+                AttrScope::Kept(k) => named(&self.adopted.lock()[k].attributes),
+                AttrScope::Datatype(i) => {
+                    named(self.committed_datatypes.lock()[i].attributes.modelled())
+                }
+            });
+        }
+        if !release.groups.is_empty() {
+            let held = |parent: Option<usize>| parent.is_some_and(|p| release.groups.contains(&p));
+            let addrs: Vec<u64> = {
+                let reg = self.committed_datatypes.lock();
+                reached.extend(
+                    reg.iter()
+                        .enumerate()
+                        .filter(|(_, t)| t.links.iter().any(|l| held(l.parent)))
+                        .map(|(i, _)| i),
+                );
+                reg.iter().map(CommittedDatatype::addr).collect()
+            };
+            reached.extend(
+                addrs
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &addr)| self.carried_links_to(addr).into_iter().any(held))
+                    .map(|(i, _)| i),
+            );
+        }
+        let mut pending: Vec<usize> = reached.iter().copied().collect();
+        while let Some(t) = pending.pop() {
+            let shared = shares(self.committed_datatypes.lock()[t].attributes.modelled());
+            for s in shared {
+                if reached.insert(s) {
+                    pending.push(s);
+                }
+            }
+        }
+        reached
+    }
+
     /// Append the link naming each committed datatype whose parent group is
     /// `parent`. A committed datatype is reached by an ordinary hard link —
     /// what makes it a datatype rather than a group or a dataset is the one
@@ -12917,7 +13081,7 @@ impl Hdf5Writer {
             .lock()
             .iter()
             .for_each(|p| named(p.target));
-        for r in self.attribute_references.lock().iter() {
+        for r in self.attribute_references.lock().in_recorded_order() {
             r.targets.iter().for_each(|&t| named(t));
         }
         // A version-1 prefix: libhdf5 decodes no less before it refuses.
@@ -13006,9 +13170,8 @@ impl Hdf5Writer {
         let values: Vec<(String, Vec<NamedObject>, usize)> = self
             .attribute_references
             .lock()
-            .iter()
-            .filter(|r| r.scope == scope)
-            .map(|r| (r.name.clone(), r.targets.clone(), r.stride))
+            .of(scope)
+            .map(|(name, r)| (name.clone(), r.targets.clone(), r.stride))
             .collect();
         for (name, targets, stride) in values {
             let Some(pos) = attrs.iter().position(|a| a.name() == name) else {
@@ -13090,8 +13253,7 @@ impl Hdf5Writer {
         let value = self
             .attribute_references
             .lock()
-            .iter()
-            .find(|r| r.scope == scope && r.name == name)
+            .get(scope, name)
             .map(|r| (r.targets.clone(), r.stride));
         Ok(match value {
             Some((targets, stride)) => self
@@ -13249,9 +13411,7 @@ impl Hdf5Writer {
     /// needs it: without this the string's bytes would be overwritten with
     /// addresses at finalize.
     fn forget_attribute_reference(&self, scope: AttrScope, name: &str) {
-        self.attribute_references
-            .lock()
-            .retain(|r| !(r.scope == scope && r.name == name));
+        self.attribute_references.lock().forget(scope, name);
     }
 
     /// Every queued object-reference element: its dataset, its index there
@@ -18528,15 +18688,9 @@ impl Hdf5Writer {
         };
         self.replace_attribute_value(scope, &stored, image)?;
         if let Some(targets) = references {
-            self.forget_attribute_reference(scope, name);
             self.attribute_references
                 .lock()
-                .push(AttributeReferenceValue {
-                    scope,
-                    name: name.to_string(),
-                    targets,
-                    stride,
-                });
+                .insert(scope, name, targets, stride);
         }
         Ok(())
     }
@@ -18691,14 +18845,12 @@ impl Hdf5Writer {
         // Through the same owner as every other attribute, which is also what
         // drops any value this name carried before.
         self.set_attribute(target, attr)?;
-        self.attribute_references
-            .lock()
-            .push(AttributeReferenceValue {
-                scope,
-                name: name.to_string(),
-                targets,
-                stride: self.ctx.sizeof_addr as usize,
-            });
+        self.attribute_references.lock().insert(
+            scope,
+            name,
+            targets,
+            self.ctx.sizeof_addr as usize,
+        );
         Ok(())
     }
 
@@ -19192,8 +19344,7 @@ impl Hdf5Writer {
         let registered: Option<Vec<NamedObject>> = self
             .attribute_references
             .lock()
-            .iter()
-            .find(|r| r.scope == AttrScope::Dataset(dsid) && r.name == REFERENCE_LIST)
+            .get(AttrScope::Dataset(dsid), REFERENCE_LIST)
             .map(|r| r.targets.clone());
         let mut entries = Vec::with_capacity(msg.data.len() / stride);
         for (i, elem) in msg.data.chunks_exact(stride).enumerate() {
@@ -19267,14 +19418,12 @@ impl Hdf5Writer {
             data,
         );
         self.insert_attribute(target, attr, Created)?;
-        self.attribute_references
-            .lock()
-            .push(AttributeReferenceValue {
-                scope: AttrScope::Dataset(dsid),
-                name: REFERENCE_LIST.to_string(),
-                targets: entries.iter().map(|&(target, _)| target).collect(),
-                stride,
-            });
+        self.attribute_references.lock().insert(
+            AttrScope::Dataset(dsid),
+            REFERENCE_LIST,
+            entries.iter().map(|&(target, _)| target).collect(),
+            stride,
+        );
         Ok(())
     }
 
