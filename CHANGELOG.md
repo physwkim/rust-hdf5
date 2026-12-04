@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.8.1
+
+### Added
+
+- `blosc_compress_ctx` and `blosc_decompress_ctx`, c-blosc's functions of
+  the same name: the caller chooses the destination size, so an
+  incompressible or short frame comes back stored uncompressed at
+  `nbytes + 16` where the blosc filter, sized to the chunk, refuses it,
+  and `numinternalthreads` decides who runs the blocks, 1 inline and N
+  at most N tasks on the pool.
+- `H5Dataset::write_chunks_at` and `SwmrFileWriter::write_chunks_at`
+  write a batch of chunks, filtering them in parallel on the pool and
+  storing them in order; `append_frame`'s tiles and `write_chunks_batch`
+  go through the same path, so `write_chunks_batch` now checks each
+  chunk's size.
+
+### Fixed
+
+- A zstd chunk decodes straight into the read's output instead of a
+  buffer of its own and a copy out of it, and the decoder's window is
+  capped at the output, so a frame declaring more content than fits is
+  refused at its header before anything is allocated; a frame that
+  states no content size and declares a larger window is refused, as
+  the HDF5 zstd plugin refuses it.
+
 ## 0.8.0
 
 ### Breaking changes
