@@ -3231,8 +3231,8 @@ where
 enum Unwritten<'a> {
     /// The fill value; `None` is zeros.
     Fill(Option<&'a [u8]>),
-    /// No fill: a buffer the caller gave keeps its bytes, and one allocated
-    /// for the read is zeros, as a zeroed buffer reads from libhdf5.
+    /// No fill: what [`ReadDst::background`] leaves, the caller's bytes or
+    /// zeros, as a zeroed buffer reads from libhdf5.
     Kept,
 }
 
@@ -3265,8 +3265,9 @@ impl<'a> Unwritten<'a> {
     fn lay(self, out: &mut [MaybeUninit<u8>], dst: ReadDst) {
         match self {
             Self::Fill(fill) => fill_tiled_into(out, fill),
-            Self::Kept if dst == ReadDst::Fresh => out.fill(MaybeUninit::new(0)),
-            Self::Kept => {}
+            Self::Kept => {
+                dst.background(out);
+            }
         }
     }
 }
@@ -3992,12 +3993,14 @@ struct SourceRead<F> {
 /// otherwise each taken stretch is read on its own, straight into `out`,
 /// which must already hold its pages and keeps the bytes such a read leaves.
 /// `takes` and `words` are scratch.
-fn read_placements(
-    source_read: SourceRead<impl FnMut(&[u64], &[u64], &mut [u8], ReadDst) -> IoResult<()>>,
+fn read_placements<B: Byte>(
+    source_read: SourceRead<
+        impl FnMut(&[u64], &[u64], &mut [MaybeUninit<u8>], ReadDst) -> IoResult<()>,
+    >,
     source: &ResolvedSelection,
     placements: &[Placement],
     element_size: u64,
-    out: &mut [u8],
+    out: &mut [B],
     takes: &mut Vec<(usize, Take)>,
     words: &mut Vec<u64>,
 ) -> IoResult<()> {
@@ -4058,7 +4061,9 @@ fn read_placements(
                 *s = b + l;
             }
             let mut buf = alloc_tiled_fill(bytes(span)?, None)?;
-            read_source_box(sub_start, sub, &mut buf, ReadDst::Fresh)?;
+            // SAFETY: a read stores only bytes.
+            let room = unsafe { Byte::as_uninit(&mut buf) };
+            read_source_box(sub_start, sub, room, ReadDst::Fresh)?;
             for (_, t) in group {
                 let mut to = bytes(t.to)?;
                 for_each_stretch_box(box_count, t.at, t.len, |s, c| {
@@ -4080,7 +4085,9 @@ fn read_placements(
                         *a = s + b;
                     }
                     let n = bytes(c.iter().product())?;
-                    read_source_box(abs, c, &mut out[to..to + n], ReadDst::Reused)?;
+                    // SAFETY: a read stores only bytes.
+                    let piece = unsafe { B::as_uninit(&mut out[to..to + n]) };
+                    read_source_box(abs, c, piece, ReadDst::Reused)?;
                     to += n;
                     Ok(())
                 })?;
@@ -7922,9 +7929,9 @@ impl Hdf5Reader {
                 total
             )));
         }
-        self.read_dataset_raw_into_unconverted(origin, pos, view, out, dst)?;
-        // SAFETY: the read stored to every byte of `out`.
-        Self::apply_post_filter_conversion(unsafe { Byte::written_mut(out) }, datatype)
+        Self::read_unpacked(out, datatype, dst, |out, dst| {
+            self.read_dataset_raw_into_unconverted(origin, pos, view, out, dst)
+        })
     }
 
     /// [`read_dataset_raw_into_at`](Self::read_dataset_raw_into_at) with `out`
@@ -8639,7 +8646,7 @@ impl Hdf5Reader {
         // holds, as H5Dread keeps the caller's (H5Dscatgath.c:551-553,
         // H5Dvirtual.c:3438-3439 at eeba6ab8); a buffer allocated for this
         // read holds none to keep.
-        let out = dst.held(out);
+        let out = dst.background(out);
         let fills_unmapped = info.fill != FillState::Undefined;
         let dims = view.dims(info);
         let element_size = mem.element_size() as u64;
@@ -8756,7 +8763,10 @@ impl Hdf5Reader {
             }
             read_placements(
                 SourceRead {
-                    read: |starts: &[u64], counts: &[u64], buf: &mut [u8], dst: ReadDst| {
+                    read: |starts: &[u64],
+                           counts: &[u64],
+                           buf: &mut [MaybeUninit<u8>],
+                           dst: ReadDst| {
                         let sel = SliceRead {
                             origin,
                             view: &src.view,
@@ -8765,8 +8775,6 @@ impl Hdf5Reader {
                             depth: depth + 1,
                             dst,
                         };
-                        // SAFETY: a read stores only bytes.
-                        let buf = unsafe { Byte::as_uninit(buf) };
                         src.reader
                             .read_source_box_into(src.pos, &sel, &to_memory, buf)
                     },
@@ -8821,7 +8829,7 @@ impl Hdf5Reader {
             ToMemory::Stored(Some(cast)) => cast,
         };
         let stored_len = saturating_byte_len(sel.counts, info.datatype.element_size() as u64);
-        let out = sel.dst.held(out);
+        let out = sel.dst.background(out);
         let sel = SliceRead {
             dst: ReadDst::Fresh,
             ..*sel
@@ -8850,6 +8858,23 @@ impl Hdf5Reader {
             apply_datatype_conversion(buffer, datatype)?;
         }
         Ok(())
+    }
+
+    /// `read` into `out`, a destination of kind `dst`, then the post-filter
+    /// conversion of `datatype` over it, which reads every byte it converts:
+    /// a read it follows defines them all ([`ReadDst::defined`]).
+    fn read_unpacked(
+        out: &mut [MaybeUninit<u8>],
+        datatype: &DatatypeMessage,
+        dst: ReadDst,
+        read: impl FnOnce(&mut [MaybeUninit<u8>], ReadDst) -> IoResult<()>,
+    ) -> IoResult<()> {
+        if !crate::format::nbit_scaleoffset::datatype_needs_bit_conversion(datatype) {
+            return read(out, dst);
+        }
+        read(out, dst.defined())?;
+        // SAFETY: the read defined every byte of `out`.
+        Self::apply_post_filter_conversion(unsafe { Byte::written_mut(out) }, datatype)
     }
 
     /// How many times a metadata load whose checksum fails is attempted
@@ -9387,9 +9412,9 @@ impl Hdf5Reader {
                 out_bytes
             )));
         }
-        self.read_slice_into_unconverted(pos, sel, out)?;
-        // SAFETY: the read stored to every byte of `out`.
-        Self::apply_post_filter_conversion(unsafe { Byte::written_mut(out) }, datatype)
+        Self::read_unpacked(out, datatype, sel.dst, |out, dst| {
+            self.read_slice_into_unconverted(pos, &SliceRead { dst, ..*sel }, out)
+        })
     }
 
     /// [`read_slice_into_at`](Self::read_slice_into_at) with `out` holding
@@ -9411,9 +9436,10 @@ impl Hdf5Reader {
                 out_bytes
             )));
         }
-        self.read_source_box_into(pos, sel, &ToMemory::of(info, mem)?, out)?;
-        // SAFETY: the read stored to every byte of `out`.
-        Self::apply_post_filter_conversion(unsafe { Byte::written_mut(out) }, mem)
+        let to_memory = ToMemory::of(info, mem)?;
+        Self::read_unpacked(out, mem, sel.dst, |out, dst| {
+            self.read_source_box_into(pos, &SliceRead { dst, ..*sel }, &to_memory, out)
+        })
     }
 
     /// Logical byte size of a hyperslab (`product(counts) * element_size`) with
@@ -9655,7 +9681,10 @@ impl Hdf5Reader {
         )?;
         read_placements(
             SourceRead {
-                read: |starts: &[u64], counts: &[u64], buf: &mut [u8], dst: ReadDst| {
+                read: |starts: &[u64],
+                       counts: &[u64],
+                       buf: &mut [MaybeUninit<u8>],
+                       dst: ReadDst| {
                     let sel = SliceRead {
                         origin,
                         view,
@@ -9664,8 +9693,6 @@ impl Hdf5Reader {
                         depth: 0,
                         dst,
                     };
-                    // SAFETY: a read stores only bytes.
-                    let buf = unsafe { Byte::as_uninit(buf) };
                     self.read_slice_into_unconverted(pos, &sel, buf)
                 },
                 whole: ToMemory::of(info, datatype)?.writes_whole(),
@@ -9742,19 +9769,20 @@ impl Hdf5Reader {
                 points.len() * es
             )));
         }
-        for (i, (starts, counts)) in boxes.iter().enumerate() {
-            let sel = SliceRead {
-                origin,
-                view,
-                starts,
-                counts,
-                depth: 0,
-                dst,
-            };
-            self.read_slice_into_unconverted(pos, &sel, &mut out[i * es..(i + 1) * es])?;
-        }
-        // SAFETY: the boxes, one element each, stored to every byte of `out`.
-        Self::apply_post_filter_conversion(unsafe { Byte::written_mut(out) }, datatype)
+        Self::read_unpacked(out, datatype, dst, |out, dst| {
+            for (i, (starts, counts)) in boxes.iter().enumerate() {
+                let sel = SliceRead {
+                    origin,
+                    view,
+                    starts,
+                    counts,
+                    depth: 0,
+                    dst,
+                };
+                self.read_slice_into_unconverted(pos, &sel, &mut out[i * es..(i + 1) * es])?;
+            }
+            Ok(())
+        })
     }
 
     /// Read one chunk's raw (still-filtered) bytes and its filter mask —

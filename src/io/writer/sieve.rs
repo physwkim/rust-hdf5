@@ -133,8 +133,8 @@ impl Hdf5Writer {
         out: &mut [u8],
     ) -> IoResult<()> {
         let dims = &m.dataspace.dims;
-        let read = |at: u64, into: &mut [MaybeUninit<u8>], dst: ReadDst| {
-            self.read_contiguous_bytes(index, m, at, dst.held(into))
+        let read = |at: u64, into: &mut [MaybeUninit<u8>], _: ReadDst| {
+            self.read_contiguous_bytes(index, m, at, into)
         };
         // SAFETY: a read stores only bytes.
         let out = unsafe { Byte::as_uninit(out) };

@@ -1628,8 +1628,8 @@ pub(crate) fn read_host_image(
     match byte_order_action(datatype, width) {
         ByteOrderAction::Keep => read(out, dst),
         ByteOrderAction::SwapElements => {
-            read(out, dst)?;
-            // SAFETY: the read stored to every byte of `out`.
+            read(out, dst.defined())?;
+            // SAFETY: the read defined every byte of `out`.
             for elem in unsafe { Byte::written_mut(out) }.chunks_exact_mut(width) {
                 elem.reverse();
             }
@@ -1642,7 +1642,7 @@ pub(crate) fn read_host_image(
                 Byte::copy_in(out, &stored);
                 return Ok(());
             };
-            Ok(conversion.apply(&stored, dst.held(out))?)
+            Ok(conversion.apply(&stored, dst.background(out))?)
         }
         ByteOrderAction::SoftFloat => Err(Hdf5Error::TypeMismatch(format!(
             "dataset datatype {datatype} stores floats in a layout no Rust float has, which a \

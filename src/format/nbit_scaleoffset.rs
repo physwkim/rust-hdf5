@@ -1708,6 +1708,7 @@ fn postdecompress_float<T: SoFloat, const N: usize>(
 //  Datatype conversion (H5T_convert equivalent)
 // ===========================================================================
 
+use crate::format::defined::Byte;
 use crate::format::float_conv::{self, FloatFields};
 use crate::format::messages::datatype::{
     fixed_string_content, BitPad, ByteOrder, CompoundMember, DatatypeMessage, EnumMember,
@@ -2735,41 +2736,41 @@ impl Conversion {
     }
 
     /// Convert the element `s` into `d`.
-    fn element(&self, index: usize, s: &[u8], d: &mut [u8]) -> FormatResult<()> {
+    fn element<B: Byte>(&self, index: usize, s: &[u8], d: &mut [B]) -> FormatResult<()> {
         match *self {
-            Self::Value { from, to } => to.encode(from.decode(s), d),
+            Self::Value { from, to } => to.encode(from.decode(s), B::init(d)),
             Self::Float { from, to } => {
-                float_conv::store(Self::float_bits(index, s, from, &to.0)?, to.1, d)
+                float_conv::store(Self::float_bits(index, s, from, &to.0)?, to.1, B::init(d))
             }
             Self::FloatInt { from, to } => {
                 let bits = float_conv::to_int(float_conv::load(s, from.1), &from.0, &to)
                     .ok_or_else(|| msb_set(index))?;
-                to.put(bits, d);
+                to.put(bits, B::init(d));
             }
             Self::IntFloat { from, to } => {
                 let bits = float_conv::from_int(from.load(s), &from, &to.0)
                     .ok_or_else(|| msb_set_from_int(index))?;
-                float_conv::store(bits, to.1, d);
+                float_conv::store(bits, to.1, B::init(d));
             }
             Self::Swap(_) => {
-                d.copy_from_slice(s);
+                B::copy_in(d, s);
                 d.reverse();
             }
             Self::Enum { ref values, .. } => {
                 match values.binary_search_by(|(value, _)| value.as_slice().cmp(s)) {
-                    Ok(i) => d.copy_from_slice(&values[i].1),
-                    Err(_) => d.fill(0xff),
+                    Ok(i) => B::copy_in(d, &values[i].1),
+                    Err(_) => d.fill(B::of(0xff)),
                 }
             }
             Self::Struct {
                 copy: Some(copy), ..
-            } => d[..copy].copy_from_slice(&s[..copy]),
+            } => B::copy_in(&mut d[..copy], &s[..copy]),
             Self::Struct { ref members, .. } => {
                 for m in members {
                     let (s, d) = (&s[m.from.clone()], &mut d[m.to.clone()]);
                     match &m.conversion {
                         Some(conversion) => conversion.element(index, s, d)?,
-                        None => d.copy_from_slice(s),
+                        None => B::copy_in(d, s),
                     }
                 }
             }
@@ -2789,6 +2790,7 @@ impl Conversion {
                         "datatype conversion: a string of padding {from_pad}"
                     ))
                 })?;
+                let d = B::init(d);
                 let n = text.len().min(d.len());
                 d[..n].copy_from_slice(&text[..n]);
                 d[n..].fill(if to_pad == 2 { b' ' } else { 0 });
@@ -2802,8 +2804,9 @@ impl Conversion {
 
     /// Convert the elements of `src` into `dst`, which holds as many: the
     /// destination's elements as they are, its background, which a compound
-    /// keeps where it writes no member ([`writes_whole`](Self::writes_whole)).
-    pub(crate) fn apply(&self, src: &[u8], dst: &mut [u8]) -> FormatResult<()> {
+    /// keeps where it writes no member ([`writes_whole`](Self::writes_whole)),
+    /// storing to those bytes nothing and reading none of them.
+    pub(crate) fn apply<B: Byte>(&self, src: &[u8], dst: &mut [B]) -> FormatResult<()> {
         let (n, m) = self.sizes();
         if !src.len().is_multiple_of(n) || dst.len() != src.len() / n * m {
             return Err(FormatError::InvalidData(format!(

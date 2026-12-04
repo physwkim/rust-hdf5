@@ -265,40 +265,51 @@ impl std::ops::Deref for LockedMap {
 /// workload lost 7.7%, which this ceiling gives back.
 ///
 /// The ceiling only prices the cold row of the table. A read whose
-/// destination the caller keeps — [`ReadDst::Reused`], asserted by the
-/// public `*_into` dataset reads — is the warm row, where the map wins at
+/// destination the caller keeps — [`ReadDst::Reused`] or
+/// [`ReadDst::Rewritten`], asserted by the public `*_into` dataset reads —
+/// is the warm row, where the map wins at
 /// every size, so it is served from the map with no ceiling at all.
 #[cfg(feature = "mmap")]
 const MAP_MAX_READ: usize = 8 << 10;
 
 /// Where a read's bytes land: the read's own allocation, or a buffer the
 /// caller holds. The table on [`MAP_MAX_READ`] is priced by this fact:
-/// `Fresh` is its cold row (faulted in as it fills), `Reused` its warm row
-/// (already faulted). Callers state the fact; [`ReadSource::map_for`] alone
-/// turns it into a choice, and [`ReadDst::held`] alone reads what the
-/// destination holds.
+/// `Fresh` is its cold row (faulted in as it fills), a caller's buffer its
+/// warm row (already faulted). Callers state the fact; [`ReadSource::map_for`]
+/// alone turns it into a choice, and [`ReadDst::background`] alone decides
+/// what the bytes a read writes no value to hold.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ReadDst {
     /// The destination was allocated for this read, and may hold nothing
-    /// yet.
+    /// yet; the read defines every byte of it.
     Fresh,
-    /// The destination is a buffer the caller reuses across reads, holding
-    /// the caller's bytes.
+    /// The destination is a buffer the caller reuses across reads. A byte
+    /// the read writes no value to keeps what the caller left there, as
+    /// `H5Dread` keeps it, and is never read: a struct's padding holds no
+    /// value.
     Reused,
+    /// A buffer the caller reuses, of which the read defines every byte, as
+    /// of a fresh one: for a read whose bytes are converted in place after.
+    Rewritten,
 }
 
 impl ReadDst {
-    /// `out`, a destination of this kind, as the bytes it holds: the
-    /// caller's in a reused one, zeros stored now in a fresh one. For a read
-    /// that converts over the bytes it does not write, as `H5Dread` keeps
-    /// the caller's.
-    pub(crate) fn held(self, out: &mut [MaybeUninit<u8>]) -> &mut [u8] {
+    /// This destination, for a read that must define every byte of it.
+    pub(crate) fn defined(self) -> Self {
         match self {
-            ReadDst::Fresh => Byte::init(out),
-            // SAFETY: a reused destination is a buffer of the caller's,
-            // every byte of which holds a value.
-            ReadDst::Reused => unsafe { Byte::written_mut(out) },
+            ReadDst::Reused => ReadDst::Rewritten,
+            dst => dst,
         }
+    }
+
+    /// `out`, a destination of this kind, ready for a read that writes no
+    /// value to some of its bytes: zeroed now, unless those keep the
+    /// caller's.
+    pub(crate) fn background(self, out: &mut [MaybeUninit<u8>]) -> &mut [MaybeUninit<u8>] {
+        if self != ReadDst::Reused {
+            out.fill(MaybeUninit::new(0));
+        }
+        out
     }
 }
 
@@ -354,7 +365,7 @@ impl ReadSource {
     #[cfg(feature = "mmap")]
     fn map_for(&self, len: usize, dst: ReadDst) -> Option<&LockedMap> {
         match self {
-            ReadSource::Mapped(map) if dst == ReadDst::Reused || len <= MAP_MAX_READ => Some(map),
+            ReadSource::Mapped(map) if dst != ReadDst::Fresh || len <= MAP_MAX_READ => Some(map),
             _ => None,
         }
     }

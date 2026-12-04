@@ -17211,22 +17211,22 @@ impl Hdf5Writer {
     /// read side of [`write_contiguous_bytes`](Self::write_contiguous_bytes).
     /// Storage in this file that nothing has written yet reads as zeros; an
     /// external file must exist.
-    fn read_contiguous_bytes(
+    fn read_contiguous_bytes<B: crate::format::defined::Byte>(
         &self,
         index: usize,
         m: &DatasetInfo,
         off: u64,
-        out: &mut [u8],
+        out: &mut [B],
     ) -> IoResult<()> {
         match m.contiguous_target() {
             Some(ContiguousTarget::Local(addr)) => {
                 let got = self.handle.read_at_most(addr + off, out.len() as u64)?;
-                out[..got.len()].copy_from_slice(&got);
-                out[got.len()..].fill(0);
+                B::copy_in(&mut out[..got.len()], &got);
+                out[got.len()..].fill(B::of(0));
             }
             Some(ContiguousTarget::External(files)) => {
                 let prefix = self.efile_prefix(index);
-                read_external_file_bytes(&files, prefix.as_deref(), off, out)?;
+                read_external_file_bytes(&files, prefix.as_deref(), off, B::init(out))?;
             }
             Some(ContiguousTarget::Compact) => {
                 let image = m.compact.as_deref().unwrap_or_default();
@@ -17238,7 +17238,7 @@ impl Hdf5Writer {
                         image.len()
                     ))
                 })?;
-                out.copy_from_slice(src);
+                B::copy_in(out, src);
             }
             Some(ContiguousTarget::Virtual) => {
                 return Err(crate::io::IoError::InvalidState(format!(
@@ -17247,7 +17247,7 @@ impl Hdf5Writer {
                     m.name
                 )))
             }
-            Some(ContiguousTarget::Unallocated) | None => out.fill(0),
+            Some(ContiguousTarget::Unallocated) | None => out.fill(B::of(0)),
         }
         Ok(())
     }
