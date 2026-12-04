@@ -1414,9 +1414,11 @@ pub struct H5Dataset {
 
 impl Drop for H5Dataset {
     /// The last handle on a dataset closes it, and its chunk cache with it
-    /// (`H5D_close`, H5Dint.c:2045 at eeba6ab8).
+    /// (`H5D_close`, H5Dint.c:2045 at eeba6ab8). A drop cannot wait, so a
+    /// close an operation on the file or the dataset holds up is the file's
+    /// next flush's or close's.
     fn drop(&mut self) {
-        let DatasetInfo::Writer { index, .. } = &self.info else {
+        let DatasetInfo::Writer { .. } = &self.info else {
             return;
         };
         if self
@@ -1431,7 +1433,7 @@ impl Drop for H5Dataset {
             return;
         };
         if let H5FileInner::Writer(writer) = &*inner {
-            writer.close_chunk_cache(*index);
+            writer.close_ended_opens();
         }
     }
 }

@@ -1465,10 +1465,12 @@ impl Hdf5Writer {
         evicted.and(self.store_cached_entries(index, &cell, &ids))
     }
 
+    /// [`close_ended_opens`](Self::close_ended_opens), then
     /// [`flush_chunk_cache`](Self::flush_chunk_cache) of every live dataset,
     /// each whatever the others did; the first failure is returned, one a
-    /// handle's drop met before them first.
+    /// close met before them first.
     pub(crate) fn flush_chunk_caches(&mut self) -> IoResult<()> {
+        self.close_ended_opens();
         let mut flushed = self.dropped_chunks.get_mut().take().map_or(Ok(()), Err);
         for i in 0..self.dataset_count() {
             if self.ds(i).lock().life.freed() {
@@ -1553,20 +1555,32 @@ impl Hdf5Writer {
         self.store_outgoing(index)
     }
 
-    /// The last open of dataset `index` closed: store its cached chunks and
-    /// free them, as `H5D_close` destroys the cache (`H5D__chunk_dest`,
-    /// H5Dchunk.c:3781). A handle's drop has no caller to fail, so the
-    /// failure `H5Dclose` would return is kept for the file's next flush or
-    /// close; and a drop that would wait on an operation in flight on the
-    /// dataset leaves its chunks to that operation's file's next flush.
-    pub(crate) fn close_chunk_cache(&self, index: usize) {
-        let cell = self.ds(index);
-        let Some(_op) = cell.try_close_op() else {
-            return;
-        };
-        if let Err(e) = self.free_chunk_cache(index) {
-            self.dropped_chunks.lock().get_or_insert(e);
+    /// Store and free the cached chunks of each dataset whose open ended and
+    /// that no open holds again, as `H5D_close` destroys the cache
+    /// (`H5D__chunk_dest`, H5Dchunk.c:3781). A close has no caller to fail
+    /// here, so the failure `H5Dclose` would return is kept for the file's
+    /// next flush or close; and a dataset an operation holds, which a
+    /// handle's drop cannot wait on, is left to the next call.
+    pub(crate) fn close_ended_opens(&self) {
+        let mut busy = Vec::new();
+        for index in self.opens.take_ended() {
+            let cell = self.ds(index);
+            if cell.lock().life.freed()
+                || (self.opens)
+                    .live(crate::io::reader::DatasetKey::Session(index))
+                    .is_some()
+            {
+                continue;
+            }
+            let Some(_op) = cell.try_close_op() else {
+                busy.push(index);
+                continue;
+            };
+            if let Err(e) = self.free_chunk_cache(index) {
+                self.dropped_chunks.lock().get_or_insert(e);
+            }
         }
+        self.opens.end_later(busy);
     }
 
     /// The end of an operation that reached dataset `index` by name: with no
@@ -1785,6 +1799,84 @@ mod tests {
             let got = back.dataset(name).unwrap().read_raw::<i32>().unwrap();
             assert_eq!(&got[..17], &[[1; 16].as_slice(), &[0]].concat(), "{name}");
         }
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A last handle's drop that meets an operation holding the dataset or
+    /// the file leaves the open to the next flush, which closes it.
+    #[test]
+    fn a_drop_that_cannot_close_leaves_the_open_to_the_next_flush() {
+        let path = scratch("parked");
+        let file = crate::H5File::create(&path).unwrap();
+        let make = |name: &str| {
+            let ds = file
+                .new_dataset::<i32>()
+                .shape([16])
+                .chunk(&[16])
+                .create(name)
+                .unwrap();
+            ds.write_slice(&[0], &[1], &[1]).unwrap();
+            ds
+        };
+        let ds = make("op");
+        {
+            let inner = crate::file::borrow_inner(&file.inner).unwrap();
+            let crate::file::H5FileInner::Writer(w) = &*inner else {
+                panic!("a write session");
+            };
+            let cell = w.ds(0);
+            let _op = cell.read_op();
+            drop(ds);
+        }
+        let ds = make("file");
+        {
+            let _held = crate::file::borrow_inner_mut(&file.inner).unwrap();
+            drop(ds);
+        }
+        assert_eq!(cached_bytes(&file), 2 * 64);
+        file.flush().unwrap();
+        assert_eq!(cached_bytes(&file), 0);
+        file.close().unwrap();
+        let back = crate::H5File::open(&path).unwrap();
+        for name in ["op", "file"] {
+            let got = back.dataset(name).unwrap().read_raw::<i32>().unwrap();
+            assert_eq!(got[..2], [1, 0], "{name}");
+        }
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A virtual dataset's open holds the opens of the sources it read
+    /// (H5Dvirtual.c:955), so a source whose last handle went first closes
+    /// with it.
+    #[test]
+    fn a_source_a_virtual_open_held_closes_with_it() {
+        let path = scratch("vds_source");
+        let file = crate::H5File::create(&path).unwrap();
+        let src = file
+            .new_dataset::<i32>()
+            .shape([16])
+            .chunk(&[16])
+            .create("src")
+            .unwrap();
+        src.write_slice(&[0], &[1], &[1]).unwrap();
+        let v = file
+            .new_dataset::<i32>()
+            .shape([16])
+            .virtual_mapping(
+                crate::Selection::All,
+                ".",
+                "src",
+                [16u64],
+                crate::Selection::All,
+            )
+            .create("v")
+            .unwrap();
+        assert_eq!(v.read_raw::<i32>().unwrap()[..2], [1, 0]);
+        drop(src);
+        assert_eq!(cached_bytes(&file), 64);
+        drop(v);
+        assert_eq!(cached_bytes(&file), 0);
+        file.close().unwrap();
         std::fs::remove_file(&path).ok();
     }
 

@@ -2722,7 +2722,12 @@ pub(crate) enum DatasetKey {
 /// under [`DatasetAccess::default`]. A write session and every view it
 /// reads through share one.
 #[derive(Default)]
-pub(crate) struct OpenRegistry(std::sync::RwLock<Opens>);
+pub(crate) struct OpenRegistry {
+    opens: std::sync::RwLock<Opens>,
+    /// A write session's datasets whose opens ended, by index: their chunk
+    /// caches are the writer's to close.
+    ended: Option<std::sync::Arc<std::sync::Mutex<Vec<usize>>>>,
+}
 
 /// A closed open's entry is swept on a later insert, so the map holds at
 /// most twice the live opens (or [`Opens::FLOOR`]) instead of one entry per
@@ -2750,8 +2755,46 @@ impl Opens {
 }
 
 impl OpenRegistry {
+    /// A write session's registry, which keeps the datasets whose opens end.
+    pub(crate) fn of_writer() -> Self {
+        Self {
+            opens: Default::default(),
+            ended: Some(Default::default()),
+        }
+    }
+
+    /// The datasets whose opens ended since the last call, each once.
+    pub(crate) fn take_ended(&self) -> Vec<usize> {
+        let Some(ended) = &self.ended else {
+            return Vec::new();
+        };
+        let mut ended = std::mem::take(&mut *ended.lock().unwrap_or_else(|e| e.into_inner()));
+        ended.sort_unstable();
+        ended.dedup();
+        ended
+    }
+
+    /// Datasets `ended` again, for a later [`take_ended`](Self::take_ended).
+    pub(crate) fn end_later(&self, ended: Vec<usize>) {
+        if let Some(list) = &self.ended {
+            list.lock().unwrap_or_else(|e| e.into_inner()).extend(ended);
+        }
+    }
+
+    /// A new open of `key` under `access`, which, a write session's,
+    /// records its end.
+    fn new_open(&self, key: DatasetKey, access: &DatasetAccess) -> DatasetOpenToken {
+        let ended = match (key, &self.ended) {
+            (DatasetKey::Session(index), Some(list)) => {
+                Some((std::sync::Arc::downgrade(list), index))
+            }
+            _ => None,
+        };
+        DatasetOpen::ending(access.clone(), ended)
+    }
+
     pub(crate) fn live(&self, key: DatasetKey) -> Option<DatasetOpenToken> {
-        let opens = self.0.read().unwrap_or_else(|e| e.into_inner());
+        let opens = self.opens.read().unwrap_or_else(|e| e.into_inner());
         opens.get(key)
     }
 
@@ -2760,11 +2803,11 @@ impl OpenRegistry {
         if let Some(open) = self.live(key) {
             return open;
         }
-        let mut opens = self.0.write().unwrap_or_else(|e| e.into_inner());
+        let mut opens = self.opens.write().unwrap_or_else(|e| e.into_inner());
         if let Some(open) = opens.get(key) {
             return open;
         }
-        let open = DatasetOpen::new(access.clone());
+        let open = self.new_open(key, access);
         opens.insert(key, &open);
         open
     }
@@ -2780,7 +2823,7 @@ impl OpenRegistry {
         name: impl FnOnce() -> String,
     ) -> IoResult<DatasetOpenToken> {
         let prefix = |a: &DatasetAccess| resolve_extfile_prefix(a.efile_prefix_value(), source_dir);
-        let mut opens = self.0.write().unwrap_or_else(|e| e.into_inner());
+        let mut opens = self.opens.write().unwrap_or_else(|e| e.into_inner());
         if let Some(open) = opens.get(key) {
             if prefix(&open.access) == prefix(access) {
                 return Ok(open);
@@ -2788,13 +2831,13 @@ impl OpenRegistry {
             drop(opens);
             return Err(prefix_conflict(&name()));
         }
-        let open = DatasetOpen::new(access.clone());
+        let open = self.new_open(key, access);
         opens.insert(key, &open);
         Ok(open)
     }
 
     fn reset_resolved(&self) {
-        let opens = self.0.read().unwrap_or_else(|e| e.into_inner());
+        let opens = self.opens.read().unwrap_or_else(|e| e.into_inner());
         for open in opens.by_key.values().filter_map(std::sync::Weak::upgrade) {
             *lock_cache(&open.resolved) = Resolved::default();
         }
@@ -2848,16 +2891,37 @@ pub(crate) struct DatasetOpen {
     /// (H5Dvirtual.c:901-902, :955). Each is its file's live open of that
     /// dataset, so its registry, not this set, is where it is found.
     held: std::sync::RwLock<std::collections::BTreeMap<usize, DatasetOpenToken>>,
+    /// Where a write session's open records its dataset's index when it
+    /// ends, for the writer to close the dataset's chunk cache.
+    ended: Option<(std::sync::Weak<std::sync::Mutex<Vec<usize>>>, usize)>,
+}
+
+impl Drop for DatasetOpen {
+    fn drop(&mut self) {
+        if let Some((list, index)) = &self.ended {
+            if let Some(list) = list.upgrade() {
+                list.lock().unwrap_or_else(|e| e.into_inner()).push(*index);
+            }
+        }
+    }
 }
 
 impl DatasetOpen {
     pub(crate) fn new(access: DatasetAccess) -> DatasetOpenToken {
+        Self::ending(access, None)
+    }
+
+    fn ending(
+        access: DatasetAccess,
+        ended: Option<(std::sync::Weak<std::sync::Mutex<Vec<usize>>>, usize)>,
+    ) -> DatasetOpenToken {
         std::sync::Arc::new(Self {
             access,
             resolved: Default::default(),
             kept: Default::default(),
             sources: Default::default(),
             held: Default::default(),
+            ended,
         })
     }
 
@@ -12309,7 +12373,7 @@ mod open_registry_tests {
         for i in 1..10_000 {
             drop(registry.join_or_register(DatasetKey::Session(i), &access));
         }
-        let kept = registry.0.read().unwrap().by_key.len();
+        let kept = registry.opens.read().unwrap().by_key.len();
         assert!(
             kept <= Opens::FLOOR,
             "{kept} entries kept for one live open"
