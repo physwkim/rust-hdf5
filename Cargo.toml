@@ -55,7 +55,7 @@ threadsafe = []
 simd = ["dep:fearless_simd", "dep:fearless_simd_macros"]
 
 [dev-dependencies]
-criterion = { version = "0.5", features = ["html_reports"] }
+criterion = { version = "0.8", features = ["html_reports"] }
 
 # loom is only pulled in when building with `--cfg loom`, so it never enters
 # the normal build, the published crate, or `cargo install`. Run the models
