@@ -652,7 +652,14 @@ impl Selection {
             }
             SEL_HYPERSLABS => {
                 let (rank, form, consumed) = decode_hyperslab_body(body)?;
-                Ok((Self::Hyperslab { rank, form }, 4 + consumed))
+                // `H5S__hyper_deserialize` selects a stored regular hyperslab
+                // with `H5S_SELECT_SET`, which makes a zero count or block the
+                // none selection (H5Shyper.c:4430, :10041-10049 at eeba6ab8).
+                let sel = match form {
+                    Hyperslab::Regular(r) if r.selects_none() => Self::None,
+                    form => Self::Hyperslab { rank, form },
+                };
+                Ok((sel, 4 + consumed))
             }
             SEL_POINTS => {
                 let (points, consumed) = decode_points_body(body)?;
@@ -1896,6 +1903,25 @@ mod tests {
                 assert_eq!(r.block, vec![2]);
             }
             other => panic!("expected a regular hyperslab, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_stored_regular_hyperslab_with_a_zero_count_or_block_decodes_as_none() {
+        for (count, block) in [(0u64, 2u64), (3, 0)] {
+            let mut buf = vec![0x02, 0, 0, 0];
+            buf.extend_from_slice(&2u32.to_le_bytes());
+            buf.push(0x01);
+            buf.extend_from_slice(&[0u8; 4]);
+            buf.extend_from_slice(&1u32.to_le_bytes());
+            for v in [2u64, 4, count, block] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            assert_eq!(
+                Selection::decode(&buf).unwrap(),
+                (Selection::None, buf.len()),
+                "count {count}, block {block}"
+            );
         }
     }
 
