@@ -2954,7 +2954,7 @@ impl H5Dataset {
         // writes below must not interleave with a concurrent same-dataset
         // operation.
         let cell = writer.ds(index);
-        let _op = cell.write_op();
+        let _op = cell.write_op(crate::io::writer::Writes::Elements)?;
         // A buffered append tail would flush over the image at close; hand
         // it to the chunks first, the image below overwrites everything.
         writer.flush_append_buffer(index)?;
@@ -3223,7 +3223,7 @@ impl H5Dataset {
                         // One op: the slot decode and the write see the same
                         // extents.
                         let cell = writer.ds(*index);
-                        let _op = cell.write_op();
+                        let _op = cell.write_op(crate::io::writer::Writes::Elements)?;
                         writer.flush_append_buffer(*index)?;
                         match kind {
                             // All four address a chunk by its grid
@@ -3307,7 +3307,7 @@ impl H5Dataset {
                         // One op: the slot decode and the write see the same
                         // extents.
                         let cell = writer.ds(*index);
-                        let _op = cell.write_op();
+                        let _op = cell.write_op(crate::io::writer::Writes::Stored)?;
                         writer.flush_append_buffer(*index)?;
                         if kind == ChunkIndexKind::FixedArray {
                             // Fixed-array dataset: decode the index-grid slot
@@ -3447,7 +3447,7 @@ impl H5Dataset {
                 // and the extend below must not interleave with a concurrent
                 // same-dataset operation.
                 let cell = writer.ds(*index);
-                let _op = cell.write_op();
+                let op = cell.write_op(bytes.writes(false))?;
                 let dims = writer.dataset_dims(*index).to_vec();
                 // Only the indexes that can grow (v2 B-tree, v1 B-tree,
                 // extensible array) move the extent with the chunk: compute
@@ -3462,12 +3462,7 @@ impl H5Dataset {
                 // still covers. Without the cap a legal edge chunk would be
                 // written and then rejected by the extend below.
                 let mut new_dims = dims.clone();
-                if !matches!(
-                    kind,
-                    ChunkIndexKind::FixedArray
-                        | ChunkIndexKind::Implicit
-                        | ChunkIndexKind::SingleChunk
-                ) {
+                if kind.grows_with_chunks() {
                     let chunk_dims = writer.dataset_chunk_dims(*index).ok_or_else(|| {
                         Hdf5Error::InvalidState("dataset has no chunk info".into())
                     })?;
@@ -3490,9 +3485,11 @@ impl H5Dataset {
                         *new = (*new).max(needed);
                     }
                 }
+                // Refused before the chunk is stored, not by the extend after.
+                op.writes(bytes.writes(new_dims != dims))?;
                 writer.write_chunk_at_coords_inner(*index, &coords, bytes)?;
                 if new_dims != dims {
-                    writer.extend_dataset_inner(*index, &new_dims)?;
+                    writer.extend_dataset_inner(&op, &new_dims)?;
                 }
                 Ok(())
             }
@@ -3587,7 +3584,7 @@ impl H5Dataset {
                 // acquisitions that a concurrent same-dataset append must not
                 // interleave with.
                 let cell = writer.ds(ds_index);
-                let _op = cell.write_op();
+                let op = cell.write_op(crate::io::writer::Writes::Elements)?;
 
                 let chunk_dims = writer
                     .dataset_chunk_dims(ds_index)
@@ -3692,7 +3689,7 @@ impl H5Dataset {
                 // Extend dims to include all frames (buffered + new)
                 let mut new_dims: Vec<u64> = dims;
                 new_dims[0] = logical_dim0;
-                writer.extend_dataset_inner(ds_index, &new_dims)?;
+                writer.extend_dataset_inner(&op, &new_dims)?;
 
                 Ok(())
             }

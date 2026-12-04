@@ -684,6 +684,8 @@ pub(crate) type Shared<T> = std::sync::Arc<T>;
 /// allocation so they cannot fall out of step — every dataset has its op
 /// lock by construction.
 pub(crate) struct DatasetCell {
+    /// Its slot in [`Hdf5Writer::datasets`], which only grows.
+    index: usize,
     /// Serializes one *whole* logical operation on this dataset.
     ///
     /// The metadata slot below serializes each individual acquisition, but a
@@ -739,8 +741,68 @@ pub(crate) struct DatasetCell {
 /// sources were found at.
 type SourcesAt = (u64, u64);
 
+/// What an operation under [`DatasetCell::write_op`] puts in storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Writes {
+    /// Elements the pipeline encodes, as `H5Dwrite` writes them.
+    Elements,
+    /// A new extent, which writes fill where the fill time says so, as
+    /// `H5Dset_extent` sets it.
+    Extent,
+    /// Bytes already in stored form, or none: a direct chunk write, a flush.
+    Stored,
+}
+
+/// Refuse an operation on `m` as `H5Z_can_apply` refuses it on an opened
+/// dataset: an `H5Dwrite` through a mandatory filter this build cannot
+/// encode (H5Dio.c:570-579 at eeba6ab8), and an `H5Dset_extent` that would
+/// write fill through one (`H5D__check_filters`, H5Dint.c:3026-3039).
+fn can_apply(m: &DatasetInfo, writes: Writes) -> IoResult<()> {
+    let encodes = match writes {
+        Writes::Elements => true,
+        Writes::Extent => match m.fill {
+            Fill::Undefined => false,
+            Fill::Default => m.fill_time == FILL_TIME_ALLOC,
+            Fill::User(_) => matches!(m.fill_time, FILL_TIME_ALLOC | FILL_TIME_IFSET),
+        },
+        Writes::Stored => false,
+    };
+    let why = match &m.filter_pipeline {
+        Some(pipeline) if encodes => unencodable(pipeline, false),
+        _ => None,
+    };
+    match why {
+        Some(why) => Err(crate::io::IoError::Unsupported(format!(
+            "cannot write '{}': {why}",
+            m.name
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Why `H5Z_can_apply` refuses `pipeline`: a mandatory filter this build
+/// cannot encode, as `H5Z__prelude_callback` refuses one `H5Z_find` does not
+/// locate (H5Z.c:787-788 at eeba6ab8), and, at create, an optional one
+/// whose codec a cargo feature leaves out.
+fn unencodable(pipeline: &FilterPipeline, creating: bool) -> Option<String> {
+    pipeline.filters.iter().find_map(|f| {
+        let mandatory = f.flags & filter::FLAG_OPTIONAL == 0;
+        match f.missing_encoder()? {
+            filter::MissingEncoder::Feature(feature) if mandatory || creating => Some(format!(
+                "filter {} needs the cargo feature '{feature}'",
+                f.id
+            )),
+            filter::MissingEncoder::Unregistered if mandatory => {
+                Some(format!("required filter {} is not registered", f.id))
+            }
+            _ => None,
+        }
+    })
+}
+
 impl DatasetCell {
     pub(crate) fn new(
+        index: usize,
         info: DatasetInfo,
         epoch: &Epoch,
         requested_pipeline: Option<FilterPipeline>,
@@ -748,6 +810,7 @@ impl DatasetCell {
         let chunk_cache =
             chunk_cache::ChunkCache::new(info.chunk_dims(), info.datatype.element_size() as u64);
         DatasetCell {
+            index,
             op: Lock::new(()),
             info: Slot::new(info, epoch),
             version: Counter::new(),
@@ -788,12 +851,17 @@ impl DatasetCell {
 
     /// Take the operation lock for a write: the file bytes the operation
     /// changes may lie outside `info`, so the dataset's version and the
-    /// writer's epoch advance here.
-    pub(crate) fn write_op(&self) -> LockGuard<'_, ()> {
-        let op = self.op.lock();
+    /// writer's epoch advance here. An operation whose `writes` the pipeline
+    /// must encode is refused first when this build cannot encode them.
+    pub(crate) fn write_op(&self, writes: Writes) -> IoResult<WriteOp<'_>> {
+        let op = WriteOp {
+            cell: self,
+            _lock: self.op.lock(),
+        };
+        op.writes(writes)?;
         self.version.bump();
         self.info.epoch.bump();
-        op
+        Ok(op)
     }
 
     /// The operation lock for a handle's drop, which cannot wait: `None`
@@ -819,6 +887,25 @@ impl DatasetCell {
     }
 }
 
+/// The operation lock [`DatasetCell::write_op`] takes.
+pub(crate) struct WriteOp<'a> {
+    cell: &'a DatasetCell,
+    _lock: LockGuard<'a, ()>,
+}
+
+impl WriteOp<'_> {
+    /// The dataset the operation holds.
+    pub(crate) fn index(&self) -> usize {
+        self.cell.index
+    }
+
+    /// Refuse, as [`DatasetCell::write_op`] does, what the operation turns
+    /// out to write once it holds the lock.
+    pub(crate) fn writes(&self, writes: Writes) -> IoResult<()> {
+        can_apply(&self.cell.lock(), writes)
+    }
+}
+
 /// A single dataset's [`DatasetCell`], reference-counted so a writer can
 /// clone it out of the registry (releasing the registry lock) and then lock
 /// just this one dataset. Two threads writing different datasets take
@@ -832,8 +919,11 @@ pub(crate) type DatasetRef = Shared<DatasetCell>;
 struct OpCells(Vec<DatasetRef>);
 
 impl OpCells {
-    fn write(&self) -> Vec<LockGuard<'_, ()>> {
-        self.0.iter().map(|cell| cell.write_op()).collect()
+    fn write(&self) -> IoResult<Vec<WriteOp<'_>>> {
+        self.0
+            .iter()
+            .map(|cell| cell.write_op(Writes::Stored))
+            .collect()
     }
 
     fn read(&self) -> Vec<LockGuard<'_, ()>> {
@@ -2164,6 +2254,28 @@ pub(crate) enum ChunkBytes<'a> {
     /// Bytes already in their stored form, with `filter_mask` naming the
     /// filters that were skipped.
     Prefiltered { data: &'a [u8], filter_mask: u32 },
+}
+
+impl ChunkBytes<'_> {
+    /// What writing the chunk puts in storage, where the write also grows
+    /// the extent to cover it when `extends`.
+    pub(crate) fn writes(&self, extends: bool) -> Writes {
+        match self {
+            ChunkBytes::Unfiltered(_) => Writes::Elements,
+            ChunkBytes::Prefiltered { .. } if extends => Writes::Extent,
+            ChunkBytes::Prefiltered { .. } => Writes::Stored,
+        }
+    }
+}
+
+impl ChunkIndexKind {
+    /// Whether a chunk written past the extent grows the extent over it.
+    pub(crate) fn grows_with_chunks(self) -> bool {
+        !matches!(
+            self,
+            ChunkIndexKind::FixedArray | ChunkIndexKind::Implicit | ChunkIndexKind::SingleChunk
+        )
+    }
 }
 
 /// A chunk's stored bytes and filter mask, as `H5Z_pipeline` writes them.
@@ -8211,18 +8323,7 @@ impl Hdf5Writer {
             if !filters_ignored(pipeline, dataspace.class, datatype)? {
                 create.requested_pipeline = Some(pipeline.clone());
                 pipeline.set_local(datatype, chunk_dims, &Fill::Default)?;
-                for f in &pipeline.filters {
-                    let why = match f.missing_encoder() {
-                        Some(filter::MissingEncoder::Feature(feature)) => {
-                            format!("filter {} needs the cargo feature '{feature}'", f.id)
-                        }
-                        Some(filter::MissingEncoder::Unregistered)
-                            if f.flags & filter::FLAG_OPTIONAL == 0 =>
-                        {
-                            format!("required filter {} is not registered", f.id)
-                        }
-                        _ => continue,
-                    };
+                if let Some(why) = unencodable(pipeline, true) {
                     return Err(crate::io::IoError::Unsupported(format!(
                         "cannot create '{}': {why}",
                         create.name
@@ -8279,6 +8380,7 @@ impl Hdf5Writer {
             let mut reg = self.datasets.lock();
             let idx = reg.len();
             reg.push(Shared::new(DatasetCell::new(
+                idx,
                 info,
                 &self.epoch,
                 create.requested_pipeline.clone(),
@@ -9413,7 +9515,8 @@ impl Hdf5Writer {
         // only the final hand-off needs the `Shared<Slot<_>>` shape.
         let datasets = existing_datasets
             .into_iter()
-            .map(|i| Shared::new(DatasetCell::new(i, &epoch, None)))
+            .enumerate()
+            .map(|(index, i)| Shared::new(DatasetCell::new(index, i, &epoch, None)))
             .collect();
         let groups = groups
             .into_iter()
@@ -10137,7 +10240,7 @@ impl Hdf5Writer {
         // What it frees stays still from the first read below to the last
         // free, each dataset under its op lock (`create_lock` → op order).
         let cells = self.op_cells(release.datasets.iter().copied());
-        let _ops = cells.write();
+        let _ops = cells.write()?;
         // Freeing a dataset writes its cached chunks first, as its close
         // does (`H5D__chunk_dest`): a chunk that fails to write fails the
         // delete before anything below moves.
@@ -17392,7 +17495,7 @@ impl Hdf5Writer {
     /// creation time.
     pub fn write_dataset_raw(&self, index: usize, data: &[u8]) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.write_op();
+        let _op = ds.write_op(Writes::Elements)?;
         let target = {
             let mut g = ds.lock();
             let Some(target) = g.contiguous_target() else {
@@ -17428,7 +17531,7 @@ impl Hdf5Writer {
     #[cfg(test)]
     pub fn write_chunk(&self, index: usize, chunk_idx: u64, data: &[u8]) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.write_op();
+        let _op = ds.write_op(Writes::Elements)?;
         self.flush_append_buffer(index)?;
         self.write_chunk_inner(index, chunk_idx, data)
     }
@@ -18086,7 +18189,7 @@ impl Hdf5Writer {
         data: &[u8],
     ) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.write_op();
+        let _op = ds.write_op(Writes::Elements)?;
         self.write_slice_inner(index, starts, counts, data)
     }
 
@@ -19862,7 +19965,7 @@ impl Hdf5Writer {
         // extend below are separate slot acquisitions that a concurrent
         // same-dataset append must not interleave with.
         let cell = self.ds(ds_index);
-        let _op = cell.write_op();
+        let op = cell.write_op(Writes::Elements)?;
 
         // The elements about to be written are vlen references; any other
         // element type would be overwritten with them as raw bytes.
@@ -19961,7 +20064,7 @@ impl Hdf5Writer {
         // Extend dims
         let mut new_dims = dims;
         new_dims[0] = logical_dim0;
-        self.extend_dataset_inner(ds_index, &new_dims)?;
+        self.extend_dataset_inner(&op, &new_dims)?;
 
         self.close_unopened_chunk_cache(ds_index)
     }
@@ -20020,7 +20123,7 @@ impl Hdf5Writer {
         // slice write below must not interleave with a concurrent
         // same-dataset operation.
         let cell = self.ds(ds_index);
-        let _op = cell.write_op();
+        let _op = cell.write_op(Writes::Elements)?;
 
         // Snapshot what the write needs, then drop the guard: `write_slice`
         // below re-locks the same slot.
@@ -22112,7 +22215,7 @@ impl Hdf5Writer {
         data: &[u8],
     ) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.write_op();
+        let _op = ds.write_op(Writes::Elements)?;
         self.write_chunk_fixed_array_inner(index, chunk_coords, data)
     }
 
@@ -22438,7 +22541,7 @@ impl Hdf5Writer {
         data: &[u8],
     ) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.write_op();
+        let _op = ds.write_op(Writes::Elements)?;
         self.write_chunk_btree_v2_inner(index, chunk_coords, data)
     }
 
@@ -22571,7 +22674,7 @@ impl Hdf5Writer {
     /// `chunks` is a list of (chunk_idx, data) pairs for an EA-indexed dataset.
     pub fn write_chunks_batch(&self, ds_index: usize, chunks: &[(u64, &[u8])]) -> IoResult<()> {
         let ds = self.ds(ds_index);
-        let _op = ds.write_op();
+        let _op = ds.write_op(Writes::Elements)?;
         self.flush_append_buffer(ds_index)?;
         self.write_chunks_batch_inner(ds_index, chunks)
     }
@@ -22717,13 +22820,14 @@ impl Hdf5Writer {
     /// sets one: a dimension asked to shrink keeps its size.
     pub fn extend_dataset(&self, index: usize, new_dims: &[u64]) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.write_op();
-        self.extend_dataset_inner(index, new_dims)
+        let op = ds.write_op(Writes::Extent)?;
+        self.extend_dataset_inner(&op, new_dims)
     }
 
-    /// [`Self::extend_dataset`] body; the caller holds the dataset's op lock
-    /// or the writer exclusively.
-    pub(crate) fn extend_dataset_inner(&self, index: usize, new_dims: &[u64]) -> IoResult<()> {
+    /// [`Self::extend_dataset`] body, for the dataset `op` holds.
+    pub(crate) fn extend_dataset_inner(&self, op: &WriteOp<'_>, new_dims: &[u64]) -> IoResult<()> {
+        op.writes(Writes::Extent)?;
+        let index = op.index();
         let grown: Vec<u64> = {
             let ds = self.ds(index);
             let m = ds.lock();
@@ -22832,7 +22936,7 @@ impl Hdf5Writer {
     /// comes after the fill value and fill time are set.
     pub(crate) fn allocate_dataset_early(&self, index: usize) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.write_op();
+        let _op = ds.write_op(Writes::Elements)?;
         let rank = {
             let mut m = ds.lock();
             m.alloc_time = Some(ALLOC_TIME_EARLY);
@@ -22942,7 +23046,7 @@ impl Hdf5Writer {
     /// fill values rather than the stale data.
     pub fn set_dataset_extent(&self, index: usize, new_dims: &[u64]) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.write_op();
+        let _op = ds.write_op(Writes::Extent)?;
         self.set_extent_inner(index, new_dims)
     }
 
@@ -23500,7 +23604,7 @@ impl Hdf5Writer {
     /// durable — the guarantee SWMR readers and standalone callers rely on.
     pub fn flush_dataset(&self, index: usize) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.write_op();
+        let _op = ds.write_op(Writes::Stored)?;
         self.flush_chunk_cache(index)?;
         self.flush_dataset_synced(index, true)
     }

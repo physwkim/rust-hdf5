@@ -640,7 +640,7 @@ impl SwmrWriter {
             )));
         }
         let ds = self.writer.ds(ds_index);
-        let _op = ds.write_op();
+        let _op = ds.write_op(bytes.writes(false))?;
         self.writer
             .write_chunk_at_coords_inner(ds_index, chunk_coords, bytes)
     }
@@ -696,7 +696,11 @@ impl SwmrWriter {
         raw_mask: Option<u32>,
     ) -> IoResult<()> {
         let ds = writer.ds(ds_index);
-        let _op = ds.write_op();
+        let _op = ds.write_op(if raw_mask.is_some() {
+            crate::io::writer::Writes::Extent
+        } else {
+            crate::io::writer::Writes::Elements
+        })?;
         let fixed_grid = {
             let m = ds.lock();
             match m.fixed_array.as_ref() {
