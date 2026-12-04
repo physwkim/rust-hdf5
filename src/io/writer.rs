@@ -6093,7 +6093,7 @@ pub struct Hdf5Writer {
     /// What each object-reference attribute's value *means*, so
     /// [`object_attributes`](Hdf5Writer::object_attributes) can say it in
     /// addresses every time an object header is built.
-    attribute_references: Slot<Vec<AttributeReferenceValue>>,
+    attribute_references: Slot<AttributeReferences>,
     /// Set when this file is in the classic (version-0/1 superblock) format,
     /// whether it was reopened in it or created at `H5F_LIBVER_EARLIEST`.
     /// See [`LegacyFile`]; [`is_legacy`](Self::is_legacy) is the only reader
@@ -6805,14 +6805,65 @@ pub(crate) struct PendingHeapReference {
 /// the reference (`REFERENCE_LIST`'s `dimension`), which the stored image
 /// already holds.
 pub(crate) struct AttributeReferenceValue {
-    /// The object the attribute hangs on.
-    scope: AttrScope,
-    /// The attribute's name within that object.
-    name: String,
     /// The objects the elements name, in element order.
     targets: Vec<NamedObject>,
     /// Bytes from one element's address to the next: the element size.
     stride: usize,
+    /// Its place in the order the values were recorded.
+    recorded: u64,
+}
+
+/// Every [`AttributeReferenceValue`], by the object its attribute hangs on
+/// and the attribute's name there: one value per attribute.
+#[derive(Default)]
+pub(crate) struct AttributeReferences {
+    by_object: BTreeMap<AttrScope, BTreeMap<String, AttributeReferenceValue>>,
+    recorded: u64,
+}
+
+impl AttributeReferences {
+    /// Record that `scope`'s attribute `name` names `targets`, replacing what
+    /// it named before.
+    fn insert(&mut self, scope: AttrScope, name: &str, targets: Vec<NamedObject>, stride: usize) {
+        let recorded = self.recorded;
+        self.recorded += 1;
+        self.by_object.entry(scope).or_default().insert(
+            name.to_string(),
+            AttributeReferenceValue {
+                targets,
+                stride,
+                recorded,
+            },
+        );
+    }
+
+    fn get(&self, scope: AttrScope, name: &str) -> Option<&AttributeReferenceValue> {
+        self.by_object.get(&scope)?.get(name)
+    }
+
+    fn of(&self, scope: AttrScope) -> impl Iterator<Item = (&String, &AttributeReferenceValue)> {
+        self.by_object.get(&scope).into_iter().flatten()
+    }
+
+    fn forget(&mut self, scope: AttrScope, name: &str) {
+        if let Some(values) = self.by_object.get_mut(&scope) {
+            values.remove(name);
+            if values.is_empty() {
+                self.by_object.remove(&scope);
+            }
+        }
+    }
+
+    fn forget_object(&mut self, scope: AttrScope) {
+        self.by_object.remove(&scope);
+    }
+
+    fn in_recorded_order(&self) -> Vec<&AttributeReferenceValue> {
+        let mut values: Vec<&AttributeReferenceValue> =
+            self.by_object.values().flat_map(BTreeMap::values).collect();
+        values.sort_unstable_by_key(|v| v.recorded);
+        values
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -7234,7 +7285,7 @@ impl From<Survivor> for HardLinkTarget {
 }
 
 /// Which object's attribute list a prepared dense layout belongs to.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub(crate) enum AttrScope {
     Root,
     Group(usize),
@@ -7453,7 +7504,7 @@ impl Hdf5Writer {
             next_creation_seq: Slot::new(0, &epoch),
             pending_object_references: Slot::new(BTreeMap::new(), &epoch),
             pending_heap_references: Slot::new(Vec::new(), &epoch),
-            attribute_references: Slot::new(Vec::new(), &epoch),
+            attribute_references: Slot::new(AttributeReferences::default(), &epoch),
             legacy,
             symbol_tables: SymbolTables::created(classic && !track_order, &epoch),
             // A created file has no extension to carry and no ranks but the
@@ -9594,7 +9645,7 @@ impl Hdf5Writer {
             first_new_seq: creation_seq,
             pending_object_references: Slot::new(BTreeMap::new(), &epoch),
             pending_heap_references: Slot::new(Vec::new(), &epoch),
-            attribute_references: Slot::new(Vec::new(), &epoch),
+            attribute_references: Slot::new(AttributeReferences::default(), &epoch),
             legacy,
             symbol_tables,
             // The ranks the superblock or its extension declared, which every
@@ -11145,9 +11196,7 @@ impl Hdf5Writer {
     /// committed type they share, and the dense storage of `scope`, whose
     /// blocks [`read_attribute_reclaim`](Self::read_attribute_reclaim) read.
     fn forget_attributes(&self, scope: AttrScope, attrs: &AttributeSet) {
-        self.attribute_references
-            .lock()
-            .retain(|r| r.scope != scope);
+        self.attribute_references.lock().forget_object(scope);
         self.dirty_type_headers(
             attrs
                 .modelled()
@@ -12917,7 +12966,7 @@ impl Hdf5Writer {
             .lock()
             .iter()
             .for_each(|p| named(p.target));
-        for r in self.attribute_references.lock().iter() {
+        for r in self.attribute_references.lock().in_recorded_order() {
             r.targets.iter().for_each(|&t| named(t));
         }
         // A version-1 prefix: libhdf5 decodes no less before it refuses.
@@ -13006,9 +13055,8 @@ impl Hdf5Writer {
         let values: Vec<(String, Vec<NamedObject>, usize)> = self
             .attribute_references
             .lock()
-            .iter()
-            .filter(|r| r.scope == scope)
-            .map(|r| (r.name.clone(), r.targets.clone(), r.stride))
+            .of(scope)
+            .map(|(name, r)| (name.clone(), r.targets.clone(), r.stride))
             .collect();
         for (name, targets, stride) in values {
             let Some(pos) = attrs.iter().position(|a| a.name() == name) else {
@@ -13090,8 +13138,7 @@ impl Hdf5Writer {
         let value = self
             .attribute_references
             .lock()
-            .iter()
-            .find(|r| r.scope == scope && r.name == name)
+            .get(scope, name)
             .map(|r| (r.targets.clone(), r.stride));
         Ok(match value {
             Some((targets, stride)) => self
@@ -13249,9 +13296,7 @@ impl Hdf5Writer {
     /// needs it: without this the string's bytes would be overwritten with
     /// addresses at finalize.
     fn forget_attribute_reference(&self, scope: AttrScope, name: &str) {
-        self.attribute_references
-            .lock()
-            .retain(|r| !(r.scope == scope && r.name == name));
+        self.attribute_references.lock().forget(scope, name);
     }
 
     /// Every queued object-reference element: its dataset, its index there
@@ -18528,15 +18573,9 @@ impl Hdf5Writer {
         };
         self.replace_attribute_value(scope, &stored, image)?;
         if let Some(targets) = references {
-            self.forget_attribute_reference(scope, name);
             self.attribute_references
                 .lock()
-                .push(AttributeReferenceValue {
-                    scope,
-                    name: name.to_string(),
-                    targets,
-                    stride,
-                });
+                .insert(scope, name, targets, stride);
         }
         Ok(())
     }
@@ -18691,14 +18730,12 @@ impl Hdf5Writer {
         // Through the same owner as every other attribute, which is also what
         // drops any value this name carried before.
         self.set_attribute(target, attr)?;
-        self.attribute_references
-            .lock()
-            .push(AttributeReferenceValue {
-                scope,
-                name: name.to_string(),
-                targets,
-                stride: self.ctx.sizeof_addr as usize,
-            });
+        self.attribute_references.lock().insert(
+            scope,
+            name,
+            targets,
+            self.ctx.sizeof_addr as usize,
+        );
         Ok(())
     }
 
@@ -19192,8 +19229,7 @@ impl Hdf5Writer {
         let registered: Option<Vec<NamedObject>> = self
             .attribute_references
             .lock()
-            .iter()
-            .find(|r| r.scope == AttrScope::Dataset(dsid) && r.name == REFERENCE_LIST)
+            .get(AttrScope::Dataset(dsid), REFERENCE_LIST)
             .map(|r| r.targets.clone());
         let mut entries = Vec::with_capacity(msg.data.len() / stride);
         for (i, elem) in msg.data.chunks_exact(stride).enumerate() {
@@ -19267,14 +19303,12 @@ impl Hdf5Writer {
             data,
         );
         self.insert_attribute(target, attr, Created)?;
-        self.attribute_references
-            .lock()
-            .push(AttributeReferenceValue {
-                scope: AttrScope::Dataset(dsid),
-                name: REFERENCE_LIST.to_string(),
-                targets: entries.iter().map(|&(target, _)| target).collect(),
-                stride,
-            });
+        self.attribute_references.lock().insert(
+            AttrScope::Dataset(dsid),
+            REFERENCE_LIST,
+            entries.iter().map(|&(target, _)| target).collect(),
+            stride,
+        );
         Ok(())
     }
 
