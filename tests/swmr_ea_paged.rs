@@ -4,7 +4,9 @@
 //! newest frame. h5py reads the same stream live and after close, and
 //! libhdf5's own array for the same shape carries the same statistics.
 
-use std::path::{Path, PathBuf};
+pub mod common;
+
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rust_hdf5::swmr::{SwmrFileReader, SwmrFileWriter};
@@ -17,29 +19,6 @@ const FIRST_PAGED: u64 = 131_060;
 const SBLK_14: u64 = 262_132;
 /// Frames streamed: into super block 14, past its first page.
 const N: u64 = SBLK_14 + 1100;
-
-/// Interpreters tried in order when `RUST_HDF5_TEST_PYTHON` is unset, matching
-/// `h5py_cross_validation`.
-const TEST_PYTHONS: [&str; 2] = [
-    "/Users/stevek/mamba/envs/bs2026.1/bin/python",
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-];
-
-fn python() -> Option<&'static str> {
-    static PY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    PY.get_or_init(|| {
-        let candidates: Vec<String> = match std::env::var("RUST_HDF5_TEST_PYTHON") {
-            Ok(p) => vec![p],
-            Err(_) => TEST_PYTHONS.iter().map(|p| p.to_string()).collect(),
-        };
-        let found = candidates.iter().find(|c| Path::new(c).exists()).cloned();
-        if found.is_none() {
-            eprintln!("skipping the h5py checks: none of {candidates:?} present");
-        }
-        found
-    })
-    .as_deref()
-}
 
 /// Reads frame `argv[2]` of `argv[1]` through a live SWMR handle: the extent
 /// ends at it and the chunk is stored under mask `argv[3]`.
@@ -134,18 +113,10 @@ fn boundaries() -> Vec<u64> {
 }
 
 fn run_python(script: &str, args: &[String]) {
-    let Some(py) = python() else { return };
-    let out = std::process::Command::new(py)
-        .arg("-c")
-        .arg(script)
-        .args(args)
-        .output()
-        .expect("spawn python");
-    assert!(
-        out.status.success(),
-        "h5py check {args:?} failed:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    let Some(py) = common::pythons("the h5py checks").into_iter().next() else {
+        return;
+    };
+    common::run_python(&py, |c| c.arg("-c").arg(script).args(args));
 }
 
 /// Streams `N` frames, writing each through `append`, and checks after each
@@ -235,7 +206,7 @@ fn a_filtered_stream_reads_back_past_the_first_paged_data_block() {
     stream_reads_back(
         "filtered",
         |w| {
-            w.create_streaming_dataset_compressed::<u8>("frames", &[8], FilterPipeline::deflate(4))
+            w.create_streaming_dataset_compressed::<u8>("frames", &[8], FilterPipeline::shuffle())
                 .unwrap()
         },
         |w, ds, f| w.append_frame_raw(ds, f, 1).unwrap(),

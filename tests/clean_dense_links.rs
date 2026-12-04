@@ -6,7 +6,7 @@
 //! Fixture from `fixtures/gen_clean_dense_links.py`, whose expectations it
 //! checks against libhdf5 1.14.6 and 2.0.
 
-mod common;
+pub mod common;
 
 use std::path::PathBuf;
 
@@ -29,7 +29,7 @@ fn changed(label: &str, change: impl FnOnce(&H5File)) -> (PathBuf, Vec<u8>) {
 
 /// libhdf5's h5dump reads `path` whole.
 fn dumps(path: &PathBuf) {
-    if let Some(h5dump) = common::h5_tool("", "h5dump") {
+    if let Some(h5dump) = common::h5_tool("h5dump") {
         let out = std::process::Command::new(h5dump)
             .arg(path)
             .output()

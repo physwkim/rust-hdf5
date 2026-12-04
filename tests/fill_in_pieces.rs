@@ -8,7 +8,7 @@ use rust_hdf5::{DatatypeMessage, H5File, H5Type};
 #[repr(C)]
 struct Rgb([u8; 3]);
 
-impl H5Type for Rgb {
+unsafe impl H5Type for Rgb {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::array(vec![3], u8::hdf5_type())
     }

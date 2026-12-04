@@ -263,7 +263,7 @@ for ensuring no second writer attaches during streaming.
 | Deflate (gzip) | `deflate` (default) | `flate2` |
 | Shuffle | built-in | — |
 | Fletcher-32 | built-in | — |
-| LZ4 | `lz4` | `lz4_flex` |
+| LZ4 | `lz4` | — |
 | Zstandard | `zstd` | `rust-zstd` |
 
 ```toml

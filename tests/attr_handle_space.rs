@@ -6,15 +6,13 @@
 //! libhdf5 1.14.6 and 2.0, as the same writes through their `H5Awrite` leave
 //! `fixtures/gen_attr_handle_space.py`'s fixture.
 
+pub mod common;
+
 use rust_hdf5::types::VarLenUnicode;
 use rust_hdf5::H5File;
 
 const FIXTURE: &str = "tests/fixtures/attr_handle_space.h5";
 const GEN: &str = "tests/fixtures/gen_attr_handle_space.py";
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 
 struct Scratch(std::path::PathBuf);
 
@@ -35,18 +33,8 @@ impl Drop for Scratch {
     }
 }
 
-fn python(py: &str, args: &[&str]) -> String {
-    let out = std::process::Command::new("timeout")
-        .args(["15", py, "-I", GEN])
-        .args(args)
-        .output()
-        .expect("failed to spawn python");
-    assert!(
-        out.status.success(),
-        "{py} {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap()
+fn python(py: &std::path::Path, args: &[&str]) -> String {
+    common::run_python(py, |c| c.arg(GEN).args(args))
 }
 
 #[test]
@@ -94,17 +82,13 @@ fn a_handle_writes_into_its_dataspace() {
     assert!(x.attr("bad").is_err());
     drop(file);
 
-    for py in PYTHONS {
-        if !std::path::Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
+    for py in common::pythons("the libhdf5 attribute write check") {
         let theirs = Scratch::copy("theirs");
-        python(py, &["write", theirs.0.to_str().unwrap()]);
+        python(&py, &["write", theirs.0.to_str().unwrap()]);
         assert_eq!(
-            python(py, &["describe", ours.0.to_str().unwrap()]),
-            python(py, &["describe", theirs.0.to_str().unwrap()]),
-            "{py}"
+            python(&py, &["describe", ours.0.to_str().unwrap()]),
+            python(&py, &["describe", theirs.0.to_str().unwrap()]),
+            "{py:?}"
         );
     }
 }

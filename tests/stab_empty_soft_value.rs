@@ -3,12 +3,12 @@
 //! eeba6ab8), so libhdf5 1.14.6 and 2.0 open such a group r+ and add to it,
 //! and the link stays as it was (`fixtures/gen_stab_empty_soft_value.py`).
 
+pub mod common;
+
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use rust_hdf5::{H5File, H5Group, LinkClass};
-
-const PINNED_PYTHON: &str = "/home/stevek/micromamba/envs/tomo/bin/python";
 
 fn work_copy(name: &str) -> PathBuf {
     static N: AtomicUsize = AtomicUsize::new(0);
@@ -22,22 +22,12 @@ fn work_copy(name: &str) -> PathBuf {
     path
 }
 
-fn python() -> Option<String> {
-    let candidate = std::env::var("RUST_HDF5_TEST_PYTHON")
-        .or_else(|_| std::env::var("RUST_HDF5_ORACLE_PYTHON"))
-        .unwrap_or_else(|_| PINNED_PYTHON.to_string());
-    if Path::new(&candidate).exists() {
-        Some(candidate)
-    } else {
-        eprintln!("skipping the libhdf5 check: {candidate} not present");
-        None
-    }
-}
-
 /// What libhdf5 reads of `group` once `n` is added, as the generator prints
 /// it for the file libhdf5 itself added to.
 fn libhdf5_reads(path: &Path, group: &str) {
-    let Some(py) = python() else { return };
+    let Some(py) = common::pythons("the libhdf5 check").into_iter().next() else {
+        return;
+    };
     let script = format!(
         "import h5py\n\
          with h5py.File(r'{path}', 'r') as f:\n\
@@ -46,17 +36,7 @@ fn libhdf5_reads(path: &Path, group: &str) {
          assert got == (['a', 'n', 'v'], '', [1, 2]), got\n",
         path = path.display(),
     );
-    let status = std::process::Command::new(py)
-        .arg("-I")
-        .arg("-c")
-        .arg(&script)
-        .status()
-        .unwrap();
-    assert!(
-        status.success(),
-        "libhdf5 reads {group} of {}",
-        path.display()
-    );
+    common::run_python(&py, |c| c.arg("-c").arg(&script));
 }
 
 fn open_group(file: &H5File, group: &str) -> H5Group {

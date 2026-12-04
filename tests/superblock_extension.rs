@@ -13,7 +13,7 @@
 //! and a writer that lays out a fresh extension instead must reproduce what it
 //! read or the file loses declarations no other structure repeats.
 
-mod common;
+pub mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -169,32 +169,16 @@ fn append_dataset(path: &PathBuf, name: &str) {
     file.close().unwrap();
 }
 
-/// The same Python-install probe `tests/sohm_append.rs` uses.
-const TEST_PYTHONS: [&str; 2] = [
-    "/Users/stevek/mamba/envs/bs2026.1/bin/python",
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-];
-
-fn python() -> Option<&'static str> {
-    static PY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    PY.get_or_init(|| {
-        let candidates: Vec<String> = match std::env::var("RUST_HDF5_TEST_PYTHON") {
-            Ok(p) => vec![p],
-            Err(_) => TEST_PYTHONS.iter().map(|p| p.to_string()).collect(),
-        };
-        let found = candidates.iter().find(|c| Path::new(c).exists()).cloned();
-        if found.is_none() {
-            eprintln!("skipping superblock extension cross-check: none of {candidates:?} present");
-        }
-        found
-    })
-    .as_deref()
+fn python() -> Option<PathBuf> {
+    common::pythons("superblock extension cross-check")
+        .into_iter()
+        .next()
 }
 
-/// Run a libhdf5 tool (`common::h5_tool`) and return its stdout.
-/// `None` when neither is installed.
+/// Run a libhdf5 tool (`common::h5_tool`) and return its stdout, or `None`
+/// without one.
 fn tool_output(name: &str, args: &[&str]) -> Option<String> {
-    let exe = common::h5_tool(python()?, name)?;
+    let exe = common::h5_tool(name)?;
     let out = std::process::Command::new(&exe)
         .args(args)
         .output()
@@ -218,17 +202,7 @@ fn h5py_reads(path: &Path, body: &str) {
         path.display(),
         body
     );
-    let out = std::process::Command::new(py)
-        .args(["-c", &script])
-        .output()
-        .unwrap_or_else(|e| panic!("failed to spawn h5py: {e}"));
-    assert!(
-        out.status.success(),
-        "h5py read-back failed ({}):\n{}\n{}",
-        out.status,
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    common::run_python(&py, |c| c.args(["-c", &script]));
 }
 
 /// Let libhdf5 append to the file this crate wrote.
@@ -238,17 +212,7 @@ fn h5py_appends(path: &Path, name: &str) {
         "import h5py\nf = h5py.File(r'{}', 'a')\nf['{name}'] = [5, 6, 7, 8]\nf.close()\n",
         path.display()
     );
-    let out = std::process::Command::new(py)
-        .args(["-c", &script])
-        .output()
-        .unwrap_or_else(|e| panic!("failed to spawn h5py: {e}"));
-    assert!(
-        out.status.success(),
-        "h5py could not append to the file this crate wrote ({}):\n{}\n{}",
-        out.status,
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+    common::run_python(&py, |c| c.args(["-c", &script]));
 }
 
 /// The reopen replaces the superblock extension, so every message the old one

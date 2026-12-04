@@ -6,17 +6,14 @@
 //! file. Each line of `fixtures/vlen_string_slab.txt` is libhdf5's answer
 //! (1.14.6 and 2.0.0 agree); what this crate writes is read back by both.
 
+pub mod common;
+
 use std::path::{Path, PathBuf};
 
 use rust_hdf5::{DatatypeMessage, H5File};
 
 const FIXTURE: &str = "tests/fixtures/vlen_string_slab.h5";
 const PLAN: &str = include_str!("fixtures/vlen_string_slab.txt");
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
-
 fn nums(field: &str) -> Vec<u64> {
     field.split(',').map(|n| n.parse().unwrap()).collect()
 }
@@ -36,21 +33,10 @@ fn libhdf5(path: &Path, name: &str) -> Vec<String> {
     let script = "import h5py, sys\n\
          with h5py.File(sys.argv[1], 'r') as f:\n\
          \x20   print('|'.join(f[sys.argv[2]].asstr()[...].ravel().tolist()))\n";
-    PYTHONS
+    common::pythons("the libhdf5 check")
         .iter()
-        .filter(|py| Path::new(py).exists())
         .map(|py| {
-            let out = std::process::Command::new("timeout")
-                .args(["15", py, "-I", "-c", script, path.to_str().unwrap(), name])
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{py}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8(out.stdout)
-                .unwrap()
+            common::run_python(py, |c| c.args(["-c", script, path.to_str().unwrap(), name]))
                 .trim_end_matches('\n')
                 .to_string()
         })

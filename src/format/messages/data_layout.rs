@@ -211,6 +211,10 @@ pub struct SingleChunkFilter {
 pub enum DataLayoutMessage {
     /// Contiguous storage — raw data in a single block.
     Contiguous {
+        /// Message version byte, as decoded (1 to 5), or 3 for a dataset
+        /// created here, as libhdf5 2.0 creates one (H5Dcontig.c:488). One
+        /// below 3 encodes as 3.
+        version: u8,
         /// Address of raw data.  `UNDEF_ADDR` if not yet allocated.
         address: u64,
         /// Size of raw data in bytes.
@@ -218,6 +222,9 @@ pub enum DataLayoutMessage {
     },
     /// Compact storage — raw data stored within the object header.
     Compact {
+        /// Message version byte, as for [`Self::Contiguous`]
+        /// (H5Dcompact.c:201).
+        version: u8,
         /// The raw data bytes.
         data: Vec<u8>,
     },
@@ -347,7 +354,7 @@ impl DataLayoutMessage {
                 }
                 Ok(())
             }
-            Self::Compact { data } => {
+            Self::Compact { data, .. } => {
                 let expected = storage_size(dataspace, datatype, ctx)?;
                 if data.len() as u64 != expected {
                     return Err(FormatError::InvalidData(format!(
@@ -443,7 +450,7 @@ impl DataLayoutMessage {
     pub fn describe(&self) -> &'static str {
         match self {
             Self::Contiguous { .. } => "contiguous",
-            Self::Compact { .. } => "compact (version 3)",
+            Self::Compact { .. } => "compact",
             Self::ChunkedV3 { .. } => "chunked, version-1 B-tree index (layout version 3)",
             Self::ChunkedV4 { .. } => "chunked (layout version 4 or 5)",
             Self::Virtual { .. } => "virtual",
@@ -469,21 +476,26 @@ impl DataLayoutMessage {
     }
 
     /// Contiguous layout with no data allocated yet.
-    pub fn contiguous_unallocated(size: u64) -> Self {
+    pub fn contiguous_unallocated(version: u8, size: u64) -> Self {
         Self::Contiguous {
+            version,
             address: UNDEF_ADDR,
             size,
         }
     }
 
     /// Contiguous layout pointing to allocated data.
-    pub fn contiguous(address: u64, size: u64) -> Self {
-        Self::Contiguous { address, size }
+    pub fn contiguous(version: u8, address: u64, size: u64) -> Self {
+        Self::Contiguous {
+            version,
+            address,
+            size,
+        }
     }
 
     /// Compact layout with inline data.
-    pub fn compact(data: Vec<u8>) -> Self {
-        Self::Compact { data }
+    pub fn compact(version: u8, data: Vec<u8>) -> Self {
+        Self::Compact { version, data }
     }
 
     /// Version 3 chunked layout indexed by a version-1 B-tree.
@@ -643,19 +655,23 @@ impl DataLayoutMessage {
 
     pub fn encode(&self, ctx: &FormatContext) -> Vec<u8> {
         match self {
-            Self::Contiguous { address, size } => {
+            Self::Contiguous {
+                version,
+                address,
+                size,
+            } => {
                 let sa = ctx.sizeof_addr as usize;
                 let ss = ctx.sizeof_size as usize;
                 let mut buf = Vec::with_capacity(2 + sa + ss);
-                buf.push(VERSION_3);
+                buf.push((*version).max(VERSION_3));
                 buf.push(CLASS_CONTIGUOUS);
                 buf.extend_from_slice(&address.to_le_bytes()[..sa]);
                 buf.extend_from_slice(&size.to_le_bytes()[..ss]);
                 buf
             }
-            Self::Compact { data } => {
+            Self::Compact { version, data } => {
                 let mut buf = Vec::with_capacity(2 + 2 + data.len());
-                buf.push(VERSION_3);
+                buf.push((*version).max(VERSION_3));
                 buf.push(CLASS_COMPACT);
                 buf.extend_from_slice(&(data.len() as u16).to_le_bytes());
                 buf.extend_from_slice(data);
@@ -848,7 +864,14 @@ impl DataLayoutMessage {
                 pos += sa;
                 let size = read_size(&buf[pos..], ss);
                 pos += ss;
-                Ok((Self::Contiguous { address, size }, pos))
+                Ok((
+                    Self::Contiguous {
+                        version,
+                        address,
+                        size,
+                    },
+                    pos,
+                ))
             }
             CLASS_COMPACT => {
                 let mut pos = 2;
@@ -868,7 +891,7 @@ impl DataLayoutMessage {
                 }
                 let data = buf[pos..pos + compact_size].to_vec();
                 pos += compact_size;
-                Ok((Self::Compact { data }, pos))
+                Ok((Self::Compact { version, data }, pos))
             }
             CLASS_CHUNKED if version == VERSION_3 => {
                 // version(1) + class(1) + ndims(1) + b_tree_addr(sa)
@@ -1240,7 +1263,14 @@ impl DataLayoutMessage {
                 need(pos + ndims * 4)?;
                 pos += ndims * 4;
                 let size = contiguous_size(version)?;
-                Ok((Self::Contiguous { address, size }, pos))
+                Ok((
+                    Self::Contiguous {
+                        version,
+                        address,
+                        size,
+                    },
+                    pos,
+                ))
             }
             CLASS_COMPACT => {
                 need(pos + ndims * 4 + 4)?;
@@ -1250,7 +1280,7 @@ impl DataLayoutMessage {
                 pos += 4;
                 need(pos + n)?;
                 let data = buf[pos..pos + n].to_vec();
-                Ok((Self::Compact { data }, pos + n))
+                Ok((Self::Compact { version, data }, pos + n))
             }
             other => Err(FormatError::InvalidData(format!(
                 "layout class {other} in a version-{version} layout message"
@@ -1330,7 +1360,7 @@ mod tests {
 
     #[test]
     fn roundtrip_contiguous() {
-        let msg = DataLayoutMessage::contiguous(0x1000, 4096);
+        let msg = DataLayoutMessage::contiguous(VERSION_3, 0x1000, 4096);
         let encoded = msg.encode(&ctx8());
         // 2 + 8 + 8 = 18
         assert_eq!(encoded.len(), 18);
@@ -1341,7 +1371,7 @@ mod tests {
 
     #[test]
     fn roundtrip_contiguous_ctx4() {
-        let msg = DataLayoutMessage::contiguous(0x800, 256);
+        let msg = DataLayoutMessage::contiguous(VERSION_3, 0x800, 256);
         let encoded = msg.encode(&ctx4());
         // 2 + 4 + 4 = 10
         assert_eq!(encoded.len(), 10);
@@ -1352,12 +1382,12 @@ mod tests {
 
     #[test]
     fn roundtrip_contiguous_unallocated() {
-        let msg = DataLayoutMessage::contiguous_unallocated(1024);
+        let msg = DataLayoutMessage::contiguous_unallocated(VERSION_3, 1024);
         let encoded = msg.encode(&ctx8());
         let (decoded, _) = DataLayoutMessage::decode(&encoded, &ctx8()).unwrap();
         assert_eq!(decoded, msg);
         match decoded {
-            DataLayoutMessage::Contiguous { address, size } => {
+            DataLayoutMessage::Contiguous { address, size, .. } => {
                 assert_eq!(address, UNDEF_ADDR);
                 assert_eq!(size, 1024);
             }
@@ -1367,7 +1397,7 @@ mod tests {
 
     #[test]
     fn roundtrip_contiguous_undef_ctx4() {
-        let msg = DataLayoutMessage::contiguous_unallocated(512);
+        let msg = DataLayoutMessage::contiguous_unallocated(VERSION_3, 512);
         let encoded = msg.encode(&ctx4());
         let (decoded, _) = DataLayoutMessage::decode(&encoded, &ctx4()).unwrap();
         match decoded {
@@ -1381,7 +1411,7 @@ mod tests {
     #[test]
     fn roundtrip_compact() {
         let data = vec![1, 2, 3, 4, 5, 6, 7, 8];
-        let msg = DataLayoutMessage::compact(data.clone());
+        let msg = DataLayoutMessage::compact(VERSION_3, data.clone());
         let encoded = msg.encode(&ctx8());
         // 2 + 2 + 8 = 12
         assert_eq!(encoded.len(), 12);
@@ -1392,7 +1422,7 @@ mod tests {
 
     #[test]
     fn roundtrip_compact_empty() {
-        let msg = DataLayoutMessage::compact(vec![]);
+        let msg = DataLayoutMessage::compact(VERSION_3, vec![]);
         let encoded = msg.encode(&ctx8());
         assert_eq!(encoded.len(), 4); // 2 + 2 + 0
         let (decoded, consumed) = DataLayoutMessage::decode(&encoded, &ctx8()).unwrap();
@@ -1432,10 +1462,12 @@ mod tests {
             assert_eq!(
                 msg,
                 DataLayoutMessage::Contiguous {
+                    version,
                     address: 0x800,
                     size: 60
                 }
             );
+            assert_eq!(msg.encode(&ctx8())[0], VERSION_3);
         }
         let huge = DataspaceMessage::simple(&[1 << 62, 4]);
         let buf = legacy(1, 3, CLASS_CONTIGUOUS, &[0; 20]);
@@ -1466,6 +1498,7 @@ mod tests {
             DataLayoutMessage::decode(&buf, &ctx8()).unwrap(),
             (
                 DataLayoutMessage::Compact {
+                    version: 2,
                     data: vec![7, 8, 9]
                 },
                 buf.len()
@@ -1528,10 +1561,12 @@ mod tests {
             assert_eq!(
                 decoded,
                 DataLayoutMessage::Contiguous {
+                    version,
                     address: 0x800,
                     size: 64
                 }
             );
+            assert_eq!(decoded.encode(&ctx8()), contig);
 
             let payload = [1u8, 2, 3, 4];
             let mut compact = vec![version, CLASS_COMPACT];
@@ -1542,9 +1577,11 @@ mod tests {
             assert_eq!(
                 decoded,
                 DataLayoutMessage::Compact {
+                    version,
                     data: payload.to_vec()
                 }
             );
+            assert_eq!(decoded.encode(&ctx8()), compact);
         }
     }
 
@@ -1581,11 +1618,11 @@ mod tests {
 
     #[test]
     fn version_and_class_bytes() {
-        let encoded = DataLayoutMessage::contiguous(0, 0).encode(&ctx8());
+        let encoded = DataLayoutMessage::contiguous(VERSION_3, 0, 0).encode(&ctx8());
         assert_eq!(encoded[0], 3);
         assert_eq!(encoded[1], 1);
 
-        let encoded = DataLayoutMessage::compact(vec![]).encode(&ctx8());
+        let encoded = DataLayoutMessage::compact(VERSION_3, vec![]).encode(&ctx8());
         assert_eq!(encoded[0], 3);
         assert_eq!(encoded[1], 0);
     }
@@ -1891,7 +1928,7 @@ mod tests {
             .is_err());
 
         // No chunks, no rank to disagree.
-        let contiguous = DataLayoutMessage::contiguous_unallocated(96);
+        let contiguous = DataLayoutMessage::contiguous_unallocated(VERSION_3, 96);
         assert!(contiguous
             .check_against_dataset(&rank3, &i32_t, &ctx)
             .is_ok());
@@ -1947,25 +1984,25 @@ mod tests {
         let ctx = FormatContext::default_v3();
         let i32_t = DatatypeMessage::i32_type();
         let d = DataspaceMessage::simple(&[3, 4]);
-        let ok = DataLayoutMessage::compact(vec![0u8; 48]);
+        let ok = DataLayoutMessage::compact(VERSION_3, vec![0u8; 48]);
         assert!(ok.check_against_dataset(&d, &i32_t, &ctx).is_ok());
-        let short = DataLayoutMessage::compact(vec![0u8; 44]);
+        let short = DataLayoutMessage::compact(VERSION_3, vec![0u8; 44]);
         let err = short.check_against_dataset(&d, &i32_t, &ctx).unwrap_err();
         assert!(
             matches!(err, FormatError::InvalidData(ref s) if s.contains("44 bytes") && s.contains("need 48")),
             "{err}"
         );
-        let long = DataLayoutMessage::compact(vec![0u8; 52]);
+        let long = DataLayoutMessage::compact(VERSION_3, vec![0u8; 52]);
         assert!(long.check_against_dataset(&d, &i32_t, &ctx).is_err());
 
-        let one = DataLayoutMessage::compact(vec![0u8; 4]);
+        let one = DataLayoutMessage::compact(VERSION_3, vec![0u8; 4]);
         assert!(one
             .check_against_dataset(&DataspaceMessage::scalar(), &i32_t, &ctx)
             .is_ok());
         assert!(one
             .check_against_dataset(&DataspaceMessage::null(), &i32_t, &ctx)
             .is_err());
-        let none = DataLayoutMessage::compact(vec![]);
+        let none = DataLayoutMessage::compact(VERSION_3, vec![]);
         assert!(none
             .check_against_dataset(&DataspaceMessage::null(), &i32_t, &ctx)
             .is_ok());
@@ -1979,7 +2016,7 @@ mod tests {
             sizeof_addr: 4,
             sizeof_size: 4,
         };
-        let refs = DataLayoutMessage::compact(vec![0u8; 2 * 12]);
+        let refs = DataLayoutMessage::compact(VERSION_3, vec![0u8; 2 * 12]);
         assert!(refs
             .check_against_dataset(&DataspaceMessage::simple(&[2]), &vlen, &small_ctx)
             .is_ok());
@@ -2000,7 +2037,7 @@ mod tests {
         let ctx = FormatContext::default_v3();
         let i32_t = DatatypeMessage::i32_type();
         let d = DataspaceMessage::simple(&[100]);
-        let at = DataLayoutMessage::contiguous(0x800, 400);
+        let at = DataLayoutMessage::contiguous(VERSION_3, 0x800, 400);
         let check = |l: &DataLayoutMessage, d: &DataspaceMessage, eoa| {
             l.check_at_open(d, &i32_t, &ctx, None, eoa)
         };
@@ -2012,11 +2049,16 @@ mod tests {
             &DataspaceMessage::simple(&[0]),
             u64::MAX
         )));
-        let wraps = DataLayoutMessage::contiguous(u64::MAX - 0xff, 400);
+        let wraps = DataLayoutMessage::contiguous(VERSION_3, u64::MAX - 0xff, 400);
         assert!(refused(check(&wraps, &d, u64::MAX)));
-        let unallocated = DataLayoutMessage::contiguous_unallocated(400);
+        let unallocated = DataLayoutMessage::contiguous_unallocated(VERSION_3, 400);
         assert!(check(&unallocated, &d, 0).is_ok());
-        assert!(check(&DataLayoutMessage::compact(vec![0u8; 400]), &d, 0).is_ok());
+        assert!(check(
+            &DataLayoutMessage::compact(VERSION_3, vec![0u8; 400]),
+            &d,
+            0
+        )
+        .is_ok());
 
         let huge = DataspaceMessage::simple(&[u64::MAX / 2]);
         let err = unallocated
@@ -2046,10 +2088,13 @@ mod tests {
         };
         let check =
             |l: &DataLayoutMessage, size| l.check_at_open(&d, &i32_t, &ctx, Some(&list(size)), 0);
-        let unallocated = DataLayoutMessage::contiguous_unallocated(400);
+        let unallocated = DataLayoutMessage::contiguous_unallocated(VERSION_3, 400);
         assert!(check(&unallocated, 400).is_ok());
         assert!(check(&unallocated, UNLIMITED).is_ok());
-        for layout in [unallocated, DataLayoutMessage::compact(vec![0u8; 400])] {
+        for layout in [
+            unallocated,
+            DataLayoutMessage::compact(VERSION_3, vec![0u8; 400]),
+        ] {
             assert!(matches!(
                 check(&layout, 399),
                 Err(FormatError::InvalidData(ref s)) if s == "dataspace size exceeds external storage size"
@@ -2077,7 +2122,7 @@ mod tests {
                 size: 400,
             }],
         };
-        let short = DataLayoutMessage::compact(vec![0u8; 4]);
+        let short = DataLayoutMessage::compact(VERSION_3, vec![0u8; 4]);
         let wrong_elem = DataLayoutMessage::chunked_v3_btree_v1(vec![10, 8], UNDEF_ADDR);
         let wrong_rank = DataLayoutMessage::chunked_v3_btree_v1(vec![10, 1, 4], UNDEF_ADDR);
         for l in [&short, &wrong_elem, &wrong_rank] {

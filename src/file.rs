@@ -33,7 +33,7 @@ use crate::format::messages::filter::FilterPipeline;
 use crate::format::messages::shared::MessageStorage;
 use crate::format::LibverBound;
 use crate::group::H5Group;
-use crate::types::H5Type;
+use crate::types::{described_image, H5Type};
 
 // ---------------------------------------------------------------------------
 // Thread-safety: choose between Rc<RefCell<>> and Arc<RwLock<>> based on
@@ -54,6 +54,10 @@ mod sync {
 
     pub(crate) fn read<T>(lock: &StateLock<T>) -> StateRef<'_, T> {
         lock.borrow()
+    }
+
+    pub(crate) fn try_read<T>(lock: &StateLock<T>) -> Option<StateRef<'_, T>> {
+        lock.try_borrow().ok()
     }
 
     pub(crate) fn write<T>(lock: &StateLock<T>) -> StateMut<'_, T> {
@@ -81,6 +85,14 @@ mod sync {
     pub(crate) fn read<T>(lock: &StateLock<T>) -> StateRef<'_, T> {
         lock.read()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    pub(crate) fn try_read<T>(lock: &StateLock<T>) -> Option<StateRef<'_, T>> {
+        match lock.try_read() {
+            Ok(state) => Some(state),
+            Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => None,
+        }
     }
 
     pub(crate) fn write<T>(lock: &StateLock<T>) -> StateMut<'_, T> {
@@ -147,6 +159,14 @@ fn hold<G: std::ops::Deref<Target = H5FileInner>>(state: G) -> Result<Held<G>> {
 #[track_caller]
 pub(crate) fn borrow_inner(inner: &SharedInner) -> Result<Held<sync::StateRef<'_, H5FileInner>>> {
     hold(sync::read(&inner.state))
+}
+
+/// [`borrow_inner`] for a drop, which must not wait: `None` while an
+/// operation holds the state exclusively, or once the writer has failed.
+pub(crate) fn try_borrow_inner(
+    inner: &SharedInner,
+) -> Option<Held<sync::StateRef<'_, H5FileInner>>> {
+    hold(sync::try_read(&inner.state)?).ok()
 }
 
 /// Hold the state exclusively. Required by paths that mutate shared writer
@@ -736,9 +756,11 @@ impl H5File {
     /// Add a numeric attribute to the file (root group).
     pub fn set_attr_numeric<T: crate::types::H5Type>(&self, name: &str, value: &T) -> Result<()> {
         use crate::format::messages::attribute::AttributeMessage;
-        let es = T::element_size();
-        let raw = unsafe { std::slice::from_raw_parts(value as *const T as *const u8, es) };
-        let attr = AttributeMessage::scalar_numeric(name, T::hdf5_type(), raw.to_vec());
+        let attr = AttributeMessage::scalar_numeric(
+            name,
+            T::hdf5_type(),
+            described_image(std::slice::from_ref(value))?.into_owned(),
+        );
         let inner = borrow_inner(&self.inner)?;
         match &*inner {
             H5FileInner::Writer(writer) => {
@@ -828,12 +850,13 @@ impl H5File {
                 values.len()
             )));
         }
-        let es = T::element_size();
-        // Safety: `T: H5Type` is a `Copy` POD numeric whose byte width is `es`.
-        let raw =
-            unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, values.len() * es) };
         let dims: Vec<u64> = shape.to_vec();
-        let attr = AttributeMessage::array_numeric(name, T::hdf5_type(), &dims, raw.to_vec());
+        let attr = AttributeMessage::array_numeric(
+            name,
+            T::hdf5_type(),
+            &dims,
+            described_image(values)?.into_owned(),
+        );
         let mut inner = borrow_inner_mut(&self.inner)?;
         match &mut *inner {
             H5FileInner::Writer(writer) => {
@@ -893,10 +916,11 @@ impl H5File {
     /// Add (or replace) an object-reference attribute on the file (root group)
     /// — h5py's `f.attrs['entry'] = f['/data'].ref`.
     ///
-    /// `path` names a dataset or a group (`/` is the root group) and must
-    /// already exist. The attribute takes the scalar shape h5py gives a single
-    /// reference; [`set_attr_object_references`](Self::set_attr_object_references)
-    /// is the array form. What reaches the file is the target's object header
+    /// `path` names a dataset, a group (`/` is the root group) or a committed
+    /// datatype and must already exist. The attribute takes the scalar shape
+    /// h5py gives a single reference;
+    /// [`set_attr_object_references`](Self::set_attr_object_references) is
+    /// the array form. What reaches the file is the target's object header
     /// address, which is assigned when the file is finalized.
     pub fn set_attr_object_reference(&self, name: &str, path: &str) -> Result<()> {
         self.set_root_reference_attr(name, &[path], &[])
@@ -1635,7 +1659,11 @@ impl H5File {
     pub fn flush(&self) -> Result<()> {
         let mut inner = borrow_inner_mut(&self.inner)?;
         match &mut *inner {
-            H5FileInner::Writer(writer) => Ok(writer.handle().flush()?),
+            H5FileInner::Writer(writer) => {
+                let cached = writer.flush_chunk_caches();
+                writer.handle().flush()?;
+                Ok(cached?)
+            }
             H5FileInner::Reader(_) => Ok(()),
             H5FileInner::Closed => Ok(()),
         }

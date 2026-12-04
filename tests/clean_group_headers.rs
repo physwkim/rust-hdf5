@@ -6,7 +6,7 @@
 //! `fixtures/gen_clean_group_headers.py`, whose expectations it checks
 //! against libhdf5 1.14.6 and 2.0.
 
-mod common;
+pub mod common;
 
 use std::path::PathBuf;
 
@@ -32,7 +32,7 @@ fn changed(fixture: &str, label: &str, change: impl FnOnce(&H5File)) -> (PathBuf
 
 /// libhdf5's h5dump reads `path` whole, or the objects `args` names.
 fn dumps(path: &PathBuf, args: &[&str]) {
-    if let Some(h5dump) = common::h5_tool("", "h5dump") {
+    if let Some(h5dump) = common::h5_tool("h5dump") {
         let out = std::process::Command::new(h5dump)
             .args(args)
             .arg(path)

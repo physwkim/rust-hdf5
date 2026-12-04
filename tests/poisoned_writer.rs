@@ -13,12 +13,12 @@ use rust_hdf5::{DatatypeMessage, H5File, H5Type};
 #[derive(Clone, Copy)]
 struct NoType;
 
-impl H5Type for NoType {
+unsafe impl H5Type for NoType {
     fn hdf5_type() -> DatatypeMessage {
         panic!("NoType has no datatype")
     }
     fn element_size() -> usize {
-        4
+        0
     }
 }
 

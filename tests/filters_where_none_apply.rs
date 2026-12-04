@@ -10,6 +10,8 @@
 
 #![cfg(feature = "deflate")]
 
+pub mod common;
+
 use rust_hdf5::format::messages::datatype::DatatypeMessage;
 use rust_hdf5::format::messages::filter::{
     Filter, FilterPipeline, FILTER_FLETCHER32, FLAG_MANDATORY,
@@ -18,10 +20,6 @@ use rust_hdf5::swmr::SwmrFileWriter;
 use rust_hdf5::{H5Dataset, H5File, Selection};
 
 const FIXTURE: &str = "tests/fixtures/filters_where_none_apply.h5";
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 
 #[derive(Clone, Copy)]
 enum Filt {
@@ -124,19 +122,10 @@ with h5py.File(sys.argv[1], "r") as f:
 print(json.dumps(out, sort_keys=True))
 "#;
 
-fn describe(py: &str, path: &str) -> String {
-    let mut args = vec!["-I", "-c", DESCRIBE, path];
+fn describe(py: &std::path::Path, path: &str) -> String {
+    let mut args = vec!["-c", DESCRIBE, path];
     args.extend(DATASETS.map(|d| d.0));
-    let out = std::process::Command::new(py)
-        .args(&args)
-        .output()
-        .expect("failed to spawn python");
-    assert!(
-        out.status.success(),
-        "{py} on {path}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap()
+    common::run_python(py, |c| c.args(&args))
 }
 
 #[test]
@@ -155,18 +144,11 @@ fn an_optional_filter_is_set_aside_as_libhdf5_sets_it_aside() {
     }
     file.close().unwrap();
 
-    let found: Vec<_> = PYTHONS
-        .iter()
-        .filter(|p| std::path::Path::new(p).exists())
-        .collect();
-    if found.is_empty() {
-        eprintln!("skipping the libhdf5 comparison: no pinned python present");
-    }
-    for py in found {
+    for py in common::pythons("the libhdf5 comparison") {
         assert_eq!(
-            describe(py, ours.0.to_str().unwrap()),
-            describe(py, FIXTURE),
-            "{py}"
+            describe(&py, ours.0.to_str().unwrap()),
+            describe(&py, FIXTURE),
+            "{py:?}"
         );
     }
 }

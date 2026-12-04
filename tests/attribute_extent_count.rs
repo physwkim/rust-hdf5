@@ -7,16 +7,13 @@
 //! and 2.0 read them. Fixtures from `fixtures/gen_attribute_extent_count.py`;
 //! the h5py read-back skips without an interpreter.
 
+pub mod common;
+
 use rust_hdf5::H5File;
 
 const FIXTURES: [&str; 2] = [
     "tests/fixtures/attribute_extent_count_v1.h5",
     "tests/fixtures/attribute_extent_count_v2.h5",
-];
-
-const TEST_PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
 ];
 
 fn sorted(mut names: Vec<String>) -> Vec<String> {
@@ -63,19 +60,7 @@ for p in sys.argv[1:]:
 
 #[test]
 fn libhdf5_reads_the_same_attributes() {
-    for py in TEST_PYTHONS {
-        if !std::path::Path::new(py).exists() {
-            continue;
-        }
-        let out = std::process::Command::new(py)
-            .args(["-I", "-c", LIBHDF5_READS])
-            .args(FIXTURES)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    for py in common::pythons("the libhdf5 read-back") {
+        common::run_python(&py, |c| c.args(["-c", LIBHDF5_READS]).args(FIXTURES));
     }
 }

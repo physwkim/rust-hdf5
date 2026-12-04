@@ -63,6 +63,7 @@
 
 use crate::format::messages::dataspace::MAX_RANK;
 use crate::format::{FormatError, FormatResult, LibverBound};
+use std::rc::Rc;
 
 /// Sentinel marking a hyperslab `count` or `block` value as
 /// unlimited/growable (`H5S_UNLIMITED`, numerically `HSIZE_UNDEF` —
@@ -651,7 +652,14 @@ impl Selection {
             }
             SEL_HYPERSLABS => {
                 let (rank, form, consumed) = decode_hyperslab_body(body)?;
-                Ok((Self::Hyperslab { rank, form }, 4 + consumed))
+                // `H5S__hyper_deserialize` selects a stored regular hyperslab
+                // with `H5S_SELECT_SET`, which makes a zero count or block the
+                // none selection (H5Shyper.c:4430, :10041-10049 at eeba6ab8).
+                let sel = match form {
+                    Hyperslab::Regular(r) if r.selects_none() => Self::None,
+                    form => Self::Hyperslab { rank, form },
+                };
+                Ok((sel, 4 + consumed))
             }
             SEL_POINTS => {
                 let (points, consumed) = decode_points_body(body)?;
@@ -669,7 +677,8 @@ impl Selection {
     /// extent for [`Selection::All`] and must match a hyperslab's `rank`;
     /// it is not otherwise consulted (coordinates are absolute, so this
     /// does not clip an out-of-range block against `dims` — a caller that
-    /// needs that validates it itself).
+    /// needs that validates it itself). A block list's boxes are the blocks
+    /// of its union, however its own blocks overlap.
     ///
     /// `Err` for a regular hyperslab whose `count` or `block` holds
     /// [`UNLIMITED`]: an unbounded dimension cannot become a finite box
@@ -709,26 +718,7 @@ impl Selection {
                     )));
                 }
                 match form {
-                    Hyperslab::Blocks(blocks) => blocks
-                        .iter()
-                        .map(|b| {
-                            let count = b
-                                .start
-                                .iter()
-                                .zip(&b.end)
-                                .map(|(&s, &e)| {
-                                    e.checked_sub(s).and_then(|d| d.checked_add(1)).ok_or_else(
-                                        || {
-                                            FormatError::InvalidData(
-                                                "hyperslab block end precedes its start".into(),
-                                            )
-                                        },
-                                    )
-                                })
-                                .collect::<FormatResult<Vec<u64>>>()?;
-                            Ok((b.start.clone(), count))
-                        })
-                        .collect(),
+                    Hyperslab::Blocks(blocks) => block_list_boxes(*rank, blocks),
                     Hyperslab::Regular(r) => regular_hyperslab_to_boxes(r),
                 }
             }
@@ -1248,6 +1238,204 @@ fn regular_hyperslab_to_boxes(r: &RegularHyperslab) -> FormatResult<Vec<(Vec<u64
     Ok(boxes)
 }
 
+/// One span of the tree `H5S_select_hyperslab` builds of a hyperslab
+/// selection (`H5S_hyper_span_t`): elements `low..=high` of one dimension,
+/// each holding the spans `down` in the dimensions after it, which other
+/// spans may share.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Span {
+    low: u64,
+    high: u64,
+    down: Option<Rc<Vec<Span>>>,
+}
+
+/// The span tree of the union of `blocks[i]` for each `i` of `members` from
+/// dimension `dim` on.
+/// The blocks that share a side in `dim` make one span over the union of
+/// their later sides. Those spans are ORed as `H5S__fill_in_new_space` ORs
+/// each block in (H5Shyper.c:9308 at eeba6ab8), but pairwise, so no tree is
+/// merged more than about log2 n times.
+fn union_spans(blocks: &[HyperslabBlock], members: &[usize], dim: usize, rank: usize) -> Vec<Span> {
+    let side = |i: usize| (blocks[i].start[dim], blocks[i].end[dim]);
+    if dim + 1 == rank {
+        // With no later dimension every piece holds the same (no) spans, so
+        // the pieces join into the union's maximal intervals.
+        let mut sides: Vec<(u64, u64)> = members.iter().map(|&i| side(i)).collect();
+        sides.sort_unstable();
+        let mut spans: Vec<Span> = Vec::new();
+        for (low, high) in sides {
+            match spans.last_mut() {
+                Some(prev) if prev.high.checked_add(1).is_none_or(|next| low <= next) => {
+                    prev.high = prev.high.max(high);
+                }
+                _ => spans.push(Span {
+                    low,
+                    high,
+                    down: None,
+                }),
+            }
+        }
+        return spans;
+    }
+    let mut sides: Vec<(u64, u64, usize)> = members
+        .iter()
+        .map(|&i| {
+            let (start, end) = side(i);
+            (start, end, i)
+        })
+        .collect();
+    sides.sort_unstable();
+    let mut trees: Vec<Vec<Span>> = sides
+        .chunk_by(|a, b| (a.0, a.1) == (b.0, b.1))
+        .map(|group| {
+            let below: Vec<usize> = group.iter().map(|&(_, _, i)| i).collect();
+            vec![Span {
+                low: group[0].0,
+                high: group[0].1,
+                down: Some(Rc::new(union_spans(blocks, &below, dim + 1, rank))),
+            }]
+        })
+        .collect();
+    while trees.len() > 1 {
+        let mut pending = trees.into_iter();
+        let mut ored = Vec::new();
+        while let Some(a) = pending.next() {
+            ored.push(match pending.next() {
+                Some(b) => or_spans(&a, &b),
+                None => a,
+            });
+        }
+        trees = ored;
+    }
+    trees.pop().unwrap_or_default()
+}
+
+/// The span tree of the union of two span trees of one dimension.
+fn or_spans(a: &[Span], b: &[Span]) -> Vec<Span> {
+    let mut spans = Vec::with_capacity(a.len() + b.len());
+    let (mut i, mut j) = (0, 0);
+    // Where the part of `a[i]` and of `b[j]` not yet taken starts.
+    let mut a_low = a.first().map_or(0, |x| x.low);
+    let mut b_low = b.first().map_or(0, |y| y.low);
+    while let (Some(x), Some(y)) = (a.get(i), b.get(j)) {
+        if x.high < b_low {
+            append_span(&mut spans, a_low, x.high, x.down.clone());
+            i += 1;
+            a_low = a.get(i).map_or(0, |x| x.low);
+        } else if y.high < a_low {
+            append_span(&mut spans, b_low, y.high, y.down.clone());
+            j += 1;
+            b_low = b.get(j).map_or(0, |y| y.low);
+        } else if a_low < b_low {
+            append_span(&mut spans, a_low, b_low - 1, x.down.clone());
+            a_low = b_low;
+        } else if b_low < a_low {
+            append_span(&mut spans, b_low, a_low - 1, y.down.clone());
+            b_low = a_low;
+        } else {
+            let high = x.high.min(y.high);
+            let down = match (&x.down, &y.down) {
+                (Some(p), Some(q)) if !Rc::ptr_eq(p, q) => Some(Rc::new(or_spans(p, q))),
+                _ => x.down.clone(),
+            };
+            append_span(&mut spans, a_low, high, down);
+            if x.high == high {
+                i += 1;
+                a_low = a.get(i).map_or(0, |x| x.low);
+            } else {
+                a_low = high + 1;
+            }
+            if y.high == high {
+                j += 1;
+                b_low = b.get(j).map_or(0, |y| y.low);
+            } else {
+                b_low = high + 1;
+            }
+        }
+    }
+    for (rest, low) in [(&a[i..], a_low), (&b[j..], b_low)] {
+        if let Some((first, later)) = rest.split_first() {
+            append_span(&mut spans, low, first.high, first.down.clone());
+            spans.extend_from_slice(later);
+        }
+    }
+    spans
+}
+
+/// Appends `low..=high` holding `down`, joining the last span when the two
+/// touch and hold the same spans, as `H5S__hyper_append_span` does
+/// (H5Shyper.c:7320 at eeba6ab8).
+fn append_span(spans: &mut Vec<Span>, low: u64, high: u64, down: Option<Rc<Vec<Span>>>) {
+    match spans.last_mut() {
+        Some(prev) if prev.high.checked_add(1) == Some(low) && prev.down == down => {
+            prev.high = high;
+        }
+        _ => spans.push(Span { low, high, down }),
+    }
+}
+
+/// The `(start, count)` boxes of the union of a block list: the blocks of
+/// the span tree libhdf5 ORs them into (`H5S__hyper_deserialize`,
+/// H5Shyper.c:4517-4524 at eeba6ab8), in the order
+/// `H5S__hyper_span_blocklist` lists them. They do not overlap, so their
+/// sizes add up to `H5S_GET_SELECT_NPOINTS`.
+pub(crate) fn block_list_boxes(
+    rank: usize,
+    blocks: &[HyperslabBlock],
+) -> FormatResult<Vec<(Vec<u64>, Vec<u64>)>> {
+    check_rank(rank, "hyperslab")?;
+    for b in blocks {
+        if b.start.len() != rank || b.end.len() != rank {
+            return Err(FormatError::InvalidData(format!(
+                "hyperslab block coordinate length does not match rank {rank}"
+            )));
+        }
+        if b.start.iter().zip(&b.end).any(|(s, e)| e < s) {
+            return Err(FormatError::InvalidData(
+                "hyperslab block end precedes its start".into(),
+            ));
+        }
+    }
+    let members: Vec<usize> = (0..blocks.len()).collect();
+    let spans = union_spans(blocks, &members, 0, rank);
+    let mut boxes = Vec::with_capacity(span_leaves(&spans));
+    push_span_boxes(
+        &spans,
+        &mut Vec::with_capacity(rank),
+        &mut Vec::with_capacity(rank),
+        &mut boxes,
+    )?;
+    Ok(boxes)
+}
+
+fn span_leaves(spans: &[Span]) -> usize {
+    spans
+        .iter()
+        .map(|span| span.down.as_deref().map_or(1, |down| span_leaves(down)))
+        .sum()
+}
+
+fn push_span_boxes(
+    spans: &[Span],
+    start: &mut Vec<u64>,
+    count: &mut Vec<u64>,
+    boxes: &mut Vec<(Vec<u64>, Vec<u64>)>,
+) -> FormatResult<()> {
+    for span in spans {
+        start.push(span.low);
+        count.push((span.high - span.low).checked_add(1).ok_or_else(|| {
+            FormatError::InvalidData("hyperslab block holds more elements than u64 counts".into())
+        })?);
+        match &span.down {
+            None => boxes.push((start.clone(), count.clone())),
+            Some(down) => push_span_boxes(down, start, count, boxes)?,
+        }
+        start.pop();
+        count.pop();
+    }
+    Ok(())
+}
+
 fn decode_all_none_body(buf: &[u8]) -> FormatResult<usize> {
     if buf.len() < 4 + 8 {
         return Err(FormatError::BufferTooShort {
@@ -1715,6 +1903,25 @@ mod tests {
                 assert_eq!(r.block, vec![2]);
             }
             other => panic!("expected a regular hyperslab, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_stored_regular_hyperslab_with_a_zero_count_or_block_decodes_as_none() {
+        for (count, block) in [(0u64, 2u64), (3, 0)] {
+            let mut buf = vec![0x02, 0, 0, 0];
+            buf.extend_from_slice(&2u32.to_le_bytes());
+            buf.push(0x01);
+            buf.extend_from_slice(&[0u8; 4]);
+            buf.extend_from_slice(&1u32.to_le_bytes());
+            for v in [2u64, 4, count, block] {
+                buf.extend_from_slice(&v.to_le_bytes());
+            }
+            assert_eq!(
+                Selection::decode(&buf).unwrap(),
+                (Selection::None, buf.len()),
+                "count {count}, block {block}"
+            );
         }
     }
 

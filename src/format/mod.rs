@@ -9,6 +9,7 @@ pub(crate) mod bytes;
 pub mod checksum;
 pub mod chunk_index;
 pub mod creation_order;
+pub(crate) mod defined;
 pub mod dense_attr;
 pub mod dense_link;
 pub(crate) mod float_conv;

@@ -6,6 +6,7 @@
 //! Supports both legacy (v0/v1 superblock, v1 object headers, symbol tables)
 //! and modern (v2/v3 superblock, v2 object headers, link messages) formats.
 
+use std::mem::MaybeUninit;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
@@ -13,6 +14,7 @@ use crate::dataset::{DatasetAccess, VirtualView};
 use crate::format::btree_v1::BTreeV1Config;
 use crate::format::bytes::read_le_uint as read_uint;
 use crate::format::creation_order::CreationOrder;
+use crate::format::defined::Byte;
 use crate::format::global_heap::{
     decode_vlen_reference, vlen_reference_size, GlobalHeapCollection, GCOL_MIN_SIZE,
 };
@@ -35,7 +37,7 @@ use crate::format::messages::superblock_ext::{
     BtreeKMessage, DriverInfoMessage, FileSpaceInfoMessage, SharedMessageTableMessage,
 };
 use crate::format::messages::virtual_mapping::{
-    parse_source_name, VirtualMapping, VirtualMappingList,
+    parse_source_name, MinDims, VirtualMapping, VirtualMappingList, VIRTUAL_MIN_DIMS,
 };
 use crate::format::messages::*;
 use crate::format::nbit_scaleoffset::Conversion;
@@ -58,8 +60,8 @@ use crate::io::chunk_grid;
 use crate::io::chunk_lookup::{self, BlockCache, ChunkIndexView, IndexKind};
 use crate::io::file_handle::{FileHandle, ReadDst};
 use crate::io::hyperslab::{
-    compute_strides, fill_strides, for_each_contiguous_run, for_each_dual_run,
-    for_each_stretch_box, stretch_bounds,
+    copy_row, fill_strides, for_each_contiguous_row, for_each_contiguous_run, for_each_dual_row,
+    for_each_dual_run, for_each_stretch_box, stretch_bounds, RunRow,
 };
 use crate::io::symbol_table_io::{entry_link, StabTree};
 use crate::io::writer::MemberKind;
@@ -84,22 +86,19 @@ enum ChunkTarget<'a> {
 
 impl<'a> ChunkTarget<'a> {
     /// Per dimension, the chunk-grid positions whose chunks intersect the
-    /// target inside the extent `dims`: every chunk for `Full`; for a `Slice`
+    /// target: every chunk of the extent `dims` for `Full`; for a `Slice`
     /// those whose span `[origin, origin + chunk)` meets the selection span
-    /// `[start, start + count)`. `chunk_dims` holds no zero (the index grid
-    /// refuses one).
+    /// `[start, start + count)`, which a virtual source's read runs past the
+    /// extent. `chunk_dims` holds no zero (the index grid refuses one).
     fn chunk_ranges(&self, dims: &[u64], chunk_dims: &[u64]) -> Vec<std::ops::Range<u64>> {
         dims.iter()
             .zip(chunk_dims)
             .enumerate()
-            .map(|(d, (&n, &cd))| {
-                let end = n.div_ceil(cd);
-                match self {
-                    ChunkTarget::Full => 0..end,
-                    ChunkTarget::Slice { starts, counts } if counts[d] == 0 => 0..0,
-                    ChunkTarget::Slice { starts, counts } => {
-                        starts[d] / cd..starts[d].saturating_add(counts[d]).div_ceil(cd).min(end)
-                    }
+            .map(|(d, (&n, &cd))| match self {
+                ChunkTarget::Full => 0..n.div_ceil(cd),
+                ChunkTarget::Slice { counts, .. } if counts[d] == 0 => 0..0,
+                ChunkTarget::Slice { starts, counts } => {
+                    starts[d] / cd..starts[d].saturating_add(counts[d]).div_ceil(cd)
                 }
             })
             .collect()
@@ -128,9 +127,36 @@ struct ChunkReadRequest<'a> {
     dst: ReadDst,
 }
 
+/// A write session's raw-data chunk cache, as the session's own reads go
+/// through it: `H5D__chunk_read` locks every chunk the cache can hold
+/// (H5Dchunk.c:3129-3141 and :2863-2868 at eeba6ab8). A read calls these
+/// for its chunks in row-major order, the order libhdf5 meets them in.
+pub(crate) trait SessionChunks: Send + Sync {
+    /// Whether the cache holds any chunk.
+    fn holds_any(&self) -> bool;
+    /// Whether the cache holds chunk `scaled`, written or not.
+    fn holds(&self, scaled: &[u64]) -> bool;
+    /// A read of `naccessed` bytes of chunk `scaled`, the extent being
+    /// `dims`, served by the cache: `read` gets the chunk's image. `None`
+    /// when the cache does not hold the chunk.
+    fn read_cached(
+        &self,
+        scaled: &[u64],
+        naccessed: u64,
+        dims: &[u64],
+        read: &mut dyn FnMut(&[u8]) -> IoResult<()>,
+    ) -> Option<IoResult<()>>;
+    /// A read of `naccessed` bytes of chunk `scaled`, stored and not held:
+    /// the cache makes room for it, and [`Self::loaded`] hands it the image.
+    fn admit(&self, scaled: &[u64], naccessed: u64, dims: &[u64]);
+    /// The image of a chunk [`Self::admit`] made room for, or `None` when it
+    /// could not be read whole.
+    fn loaded(&self, scaled: &[u64], image: Option<Vec<u8>>);
+}
+
 /// The dataset extent, chunk shape and element size a chunk-placement call
 /// reads through — constant across every chunk of one read, so
-/// [`for_each_chunk_run`] and the two sinks built on it take this once instead
+/// [`for_each_chunk_row`] and the two sinks built on it take this once instead
 /// of the three fields separately, leaving only what actually varies per chunk
 /// (its data and grid coordinates) as their own parameters.
 #[derive(Clone, Copy)]
@@ -174,8 +200,7 @@ impl ChunkOutputGeometry<'_> {
     /// Bytes the chunk at `coords` holds that the dataset extent reaches:
     /// [`image_bytes`](Self::image_bytes), except at an edge where the extent
     /// cuts the chunk short. A read covering all of them has taken everything
-    /// that chunk has to give, which is the same clip
-    /// [`ChunkOverlap::of`] applies.
+    /// a read inside the extent can want of that chunk.
     fn resident_bytes(&self, coords: &[u64]) -> u64 {
         let mut elems = 1u64;
         for (d, &c) in coords.iter().enumerate().take(self.dims.len()) {
@@ -207,10 +232,10 @@ impl<'a> ChunkPlacement<'a> {
     /// decoded image worth keeping.
     ///
     /// What the chunk has to give is the chunk clipped to the dataset extent,
-    /// the same clip [`ChunkOverlap::of`] applies and not the chunk image: an
-    /// edge chunk the extent cuts short is fully consumed by a read that takes
-    /// what is inside the extent. So a whole-dataset read leaves nothing,
-    /// whatever the extent does at the edges.
+    /// not the chunk image: an edge chunk the extent cuts short is fully
+    /// consumed by a read that takes what is inside the extent. So a
+    /// whole-dataset read leaves nothing, whatever the extent does at the
+    /// edges.
     fn leaves_chunk_unconsumed(&self, coords: &[u64]) -> bool {
         match ChunkOverlap::of(self, coords) {
             Some(overlap) => overlap.bytes(self.geo.element_size) < self.geo.resident_bytes(coords),
@@ -360,6 +385,8 @@ pub struct DatasetReadInfo {
     /// names a mapping list (`heap_index != 0`); `None` for every other
     /// layout, and for a virtual dataset that has no mappings yet.
     pub virtual_mappings: Option<VirtualMappingList>,
+    /// The extent `virtual_mappings` needs, gathered once from them.
+    pub(crate) virtual_min_dims: MinDims,
 }
 
 /// What one virtual-dataset mapping is clipped to under one extent of its
@@ -1666,6 +1693,13 @@ impl<'a> Located<'a> {
         &self.owner.datasets[self.pos]
     }
 
+    /// [`info`](Self::info), for a use by name that `H5Dopen` stands
+    /// behind: refused where the open is.
+    pub(crate) fn opened_info(&self) -> IoResult<&'a DatasetReadInfo> {
+        self.owner.open_in_force(self.pos)?;
+        Ok(self.info())
+    }
+
     pub(crate) fn read_view(&self) -> IoResult<ReadView> {
         self.owner.read_view(self.root, self.pos)
     }
@@ -1677,7 +1711,7 @@ impl<'a> Located<'a> {
     pub(crate) fn read_raw_into(
         &self,
         view: &ReadView,
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
         dst: ReadDst,
     ) -> IoResult<()> {
         self.owner
@@ -1699,7 +1733,7 @@ impl<'a> Located<'a> {
         view: &ReadView,
         starts: &[u64],
         counts: &[u64],
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
         dst: ReadDst,
     ) -> IoResult<()> {
         let sel = SliceRead {
@@ -1719,7 +1753,7 @@ impl<'a> Located<'a> {
         &self,
         view: &ReadView,
         mem: &DatatypeMessage,
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
     ) -> IoResult<()> {
         self.owner
             .read_dataset_raw_into_as_at(self.root, self.pos, view, mem, out)
@@ -1733,7 +1767,7 @@ impl<'a> Located<'a> {
         starts: &[u64],
         counts: &[u64],
         mem: &DatatypeMessage,
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
     ) -> IoResult<()> {
         let sel = SliceRead {
             origin: self.root,
@@ -1750,7 +1784,7 @@ impl<'a> Located<'a> {
         &self,
         view: &ReadView,
         hyperslab: &RegularHyperslab,
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
     ) -> IoResult<()> {
         self.owner
             .read_hyperslab_into_at(self.root, self.pos, view, hyperslab, out)
@@ -1760,7 +1794,7 @@ impl<'a> Located<'a> {
         &self,
         view: &ReadView,
         points: &[Vec<u64>],
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
         dst: ReadDst,
     ) -> IoResult<()> {
         self.owner
@@ -1980,7 +2014,8 @@ pub(crate) type HeldChunkCache = (u64, std::sync::Arc<ChunkIndexCache>);
 
 mod dataset_table {
     use super::{
-        ChunkIndexCache, DatasetKey, DatasetReadInfo, HeldChunkCache, ObjectAttributes, VirtualPlan,
+        ChunkIndexCache, DatasetKey, DatasetReadInfo, HeldChunkCache, ObjectAttributes,
+        SessionChunks, VirtualPlan,
     };
     use crate::io::IoResult;
     use std::sync::{Arc, Mutex};
@@ -2015,6 +2050,9 @@ mod dataset_table {
         chunk_cache: Mutex<Option<HeldChunkCache>>,
         virtual_plan: Mutex<Option<Arc<VirtualPlan>>>,
         virtual_grows: std::sync::OnceLock<bool>,
+        /// The write session's cache of the entry's chunks, which its reads
+        /// go through.
+        session: Option<Arc<dyn SessionChunks>>,
     }
 
     impl DatasetTable {
@@ -2042,6 +2080,7 @@ mod dataset_table {
             info: DatasetReadInfo,
             cache: Option<HeldChunkCache>,
             aliases: Vec<String>,
+            session: Option<Arc<dyn SessionChunks>>,
         ) -> usize {
             let i = self.list.len();
             self.by_name.entry(info.name.clone()).or_insert(i);
@@ -2052,9 +2091,14 @@ mod dataset_table {
             self.keys.push(key);
             self.derived.push(Derived {
                 chunk_cache: Mutex::new(cache),
+                session,
                 ..Derived::default()
             });
             i
+        }
+
+        pub(super) fn session_chunks(&self, i: usize) -> Option<&dyn SessionChunks> {
+            self.derived[i].session.as_deref()
         }
 
         pub(super) fn into_chunk_caches(self) -> Vec<Option<HeldChunkCache>> {
@@ -2678,7 +2722,12 @@ pub(crate) enum DatasetKey {
 /// under [`DatasetAccess::default`]. A write session and every view it
 /// reads through share one.
 #[derive(Default)]
-pub(crate) struct OpenRegistry(std::sync::RwLock<Opens>);
+pub(crate) struct OpenRegistry {
+    opens: std::sync::RwLock<Opens>,
+    /// A write session's datasets whose opens ended, by index: their chunk
+    /// caches are the writer's to close.
+    ended: Option<std::sync::Arc<std::sync::Mutex<Vec<usize>>>>,
+}
 
 /// A closed open's entry is swept on a later insert, so the map holds at
 /// most twice the live opens (or [`Opens::FLOOR`]) instead of one entry per
@@ -2706,8 +2755,46 @@ impl Opens {
 }
 
 impl OpenRegistry {
+    /// A write session's registry, which keeps the datasets whose opens end.
+    pub(crate) fn of_writer() -> Self {
+        Self {
+            opens: Default::default(),
+            ended: Some(Default::default()),
+        }
+    }
+
+    /// The datasets whose opens ended since the last call, each once.
+    pub(crate) fn take_ended(&self) -> Vec<usize> {
+        let Some(ended) = &self.ended else {
+            return Vec::new();
+        };
+        let mut ended = std::mem::take(&mut *ended.lock().unwrap_or_else(|e| e.into_inner()));
+        ended.sort_unstable();
+        ended.dedup();
+        ended
+    }
+
+    /// Datasets `ended` again, for a later [`take_ended`](Self::take_ended).
+    pub(crate) fn end_later(&self, ended: Vec<usize>) {
+        if let Some(list) = &self.ended {
+            list.lock().unwrap_or_else(|e| e.into_inner()).extend(ended);
+        }
+    }
+
+    /// A new open of `key` under `access`, which, a write session's,
+    /// records its end.
+    fn new_open(&self, key: DatasetKey, access: &DatasetAccess) -> DatasetOpenToken {
+        let ended = match (key, &self.ended) {
+            (DatasetKey::Session(index), Some(list)) => {
+                Some((std::sync::Arc::downgrade(list), index))
+            }
+            _ => None,
+        };
+        DatasetOpen::ending(access.clone(), ended)
+    }
+
     pub(crate) fn live(&self, key: DatasetKey) -> Option<DatasetOpenToken> {
-        let opens = self.0.read().unwrap_or_else(|e| e.into_inner());
+        let opens = self.opens.read().unwrap_or_else(|e| e.into_inner());
         opens.get(key)
     }
 
@@ -2716,11 +2803,11 @@ impl OpenRegistry {
         if let Some(open) = self.live(key) {
             return open;
         }
-        let mut opens = self.0.write().unwrap_or_else(|e| e.into_inner());
+        let mut opens = self.opens.write().unwrap_or_else(|e| e.into_inner());
         if let Some(open) = opens.get(key) {
             return open;
         }
-        let open = DatasetOpen::new(access.clone());
+        let open = self.new_open(key, access);
         opens.insert(key, &open);
         open
     }
@@ -2736,7 +2823,7 @@ impl OpenRegistry {
         name: impl FnOnce() -> String,
     ) -> IoResult<DatasetOpenToken> {
         let prefix = |a: &DatasetAccess| resolve_extfile_prefix(a.efile_prefix_value(), source_dir);
-        let mut opens = self.0.write().unwrap_or_else(|e| e.into_inner());
+        let mut opens = self.opens.write().unwrap_or_else(|e| e.into_inner());
         if let Some(open) = opens.get(key) {
             if prefix(&open.access) == prefix(access) {
                 return Ok(open);
@@ -2744,13 +2831,13 @@ impl OpenRegistry {
             drop(opens);
             return Err(prefix_conflict(&name()));
         }
-        let open = DatasetOpen::new(access.clone());
+        let open = self.new_open(key, access);
         opens.insert(key, &open);
         Ok(open)
     }
 
     fn reset_resolved(&self) {
-        let opens = self.0.read().unwrap_or_else(|e| e.into_inner());
+        let opens = self.opens.read().unwrap_or_else(|e| e.into_inner());
         for open in opens.by_key.values().filter_map(std::sync::Weak::upgrade) {
             *lock_cache(&open.resolved) = Resolved::default();
         }
@@ -2764,6 +2851,24 @@ fn prefix_conflict(name: &str) -> crate::io::IoError {
         "dataset {name:?} is already open under a different external file prefix, and \
          libhdf5 refuses to join an open that disagrees about one"
     ))
+}
+
+/// `H5D__virtual_init` failing the open of a virtual dataset whose extent
+/// `dims` does not hold its mappings' bounded dimensions
+/// (H5Dvirtual.c:2722-2726 at eeba6ab8). Only an open fails: the dataset
+/// is listed, linked and deleted as any other.
+pub(crate) fn check_virtual_open(name: &str, min_dims: &MinDims, dims: &[u64]) -> IoResult<()> {
+    if min_dims.fit(dims) {
+        return Ok(());
+    }
+    Err(crate::io::IoError::InvalidState(format!(
+        "unable to open dataset {name:?}: {VIRTUAL_MIN_DIMS}"
+    )))
+}
+
+/// [`check_virtual_open`] of a dataset this reader catalogued.
+fn check_open(info: &DatasetReadInfo) -> IoResult<()> {
+    check_virtual_open(&info.name, &info.virtual_min_dims, &info.dataspace.dims)
 }
 
 /// What one open of a dataset settles and resolves — libhdf5's shared
@@ -2786,16 +2891,37 @@ pub(crate) struct DatasetOpen {
     /// (H5Dvirtual.c:901-902, :955). Each is its file's live open of that
     /// dataset, so its registry, not this set, is where it is found.
     held: std::sync::RwLock<std::collections::BTreeMap<usize, DatasetOpenToken>>,
+    /// Where a write session's open records its dataset's index when it
+    /// ends, for the writer to close the dataset's chunk cache.
+    ended: Option<(std::sync::Weak<std::sync::Mutex<Vec<usize>>>, usize)>,
+}
+
+impl Drop for DatasetOpen {
+    fn drop(&mut self) {
+        if let Some((list, index)) = &self.ended {
+            if let Some(list) = list.upgrade() {
+                list.lock().unwrap_or_else(|e| e.into_inner()).push(*index);
+            }
+        }
+    }
 }
 
 impl DatasetOpen {
     pub(crate) fn new(access: DatasetAccess) -> DatasetOpenToken {
+        Self::ending(access, None)
+    }
+
+    fn ending(
+        access: DatasetAccess,
+        ended: Option<(std::sync::Weak<std::sync::Mutex<Vec<usize>>>, usize)>,
+    ) -> DatasetOpenToken {
         std::sync::Arc::new(Self {
             access,
             resolved: Default::default(),
             kept: Default::default(),
             sources: Default::default(),
             held: Default::default(),
+            ended,
         })
     }
 
@@ -3098,12 +3224,12 @@ pub(crate) fn check_hyperslab_read(dims: &[u64], hyperslab: &RegularHyperslab) -
 /// Build a `Vec<T>` of `count` elements out of the bytes `define` writes.
 ///
 /// `define` receives the vector's whole byte image — `count *
-/// size_of::<T>()` bytes — and **must define every one of them** before it
-/// returns `Ok`; only then are the elements claimed. That contract is what
-/// lets a full-image read land in its destination directly: the buffer a read
-/// fills is already the buffer the caller keeps, so a 128 MiB image is
-/// touched once by the read instead of once to zero it, once to read it and
-/// once to copy it into a typed vector.
+/// size_of::<T>()` bytes nothing has stored to — and **must store to every
+/// one of them** before it returns `Ok`; only then are the elements claimed.
+/// That contract is what lets a full-image read land in its destination
+/// directly: the buffer a read fills is already the buffer the caller keeps,
+/// so a 128 MiB image is touched once by the read instead of once to zero
+/// it, once to read it and once to copy it into a typed vector.
 ///
 /// [`Hdf5Reader::read_dataset_raw_into_unconverted`] is the read side of that
 /// contract — it is the single owner of read-destination semantics precisely
@@ -3116,7 +3242,7 @@ pub(crate) fn check_hyperslab_read(dims: &[u64], hyperslab: &RegularHyperslab) -
 pub(crate) fn read_image_into_new<T, E, F>(count: usize, define: F) -> Result<Vec<T>, E>
 where
     T: crate::types::H5Type,
-    F: FnOnce(&mut [u8]) -> Result<(), E>,
+    F: FnOnce(&mut [MaybeUninit<u8>]) -> Result<(), E>,
     E: From<crate::io::IoError>,
 {
     // Safety: every byte pattern is a valid `T`, the same property of
@@ -3136,7 +3262,7 @@ pub(crate) unsafe fn read_image_into_new_unchecked<T, E, F>(
 ) -> Result<Vec<T>, E>
 where
     T: Copy,
-    F: FnOnce(&mut [u8]) -> Result<(), E>,
+    F: FnOnce(&mut [MaybeUninit<u8>]) -> Result<(), E>,
     E: From<crate::io::IoError>,
 {
     let too_big = || {
@@ -3151,19 +3277,14 @@ where
         .ok_or_else(too_big)?;
     let mut out: Vec<T> = Vec::new();
     out.try_reserve_exact(count).map_err(|_| too_big())?;
-
-    // Safety: `try_reserve_exact` succeeded, so the allocation holds `bytes`
-    // contiguous bytes aligned for `T`, and `as_mut_ptr` is non-null (a
-    // dangling-but-aligned pointer with `bytes == 0`, which an empty slice
-    // permits). The slice is the only live reference to that memory while
-    // `define` runs. `define` writes every byte before returning `Ok` — its
-    // documented contract — so the elements are initialized by the time
-    // `set_len` claims them, and every byte pattern is a valid `T`, as the
-    // caller guarantees. A `define` that fails returns before
-    // `set_len`, so the vector drops empty and nothing reads the bytes it
-    // left undefined.
-    let image = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), bytes) };
+    let room = out.spare_capacity_mut();
+    // SAFETY: the `count` elements of room `try_reserve_exact` made are
+    // `bytes` bytes, and a `MaybeUninit<u8>` asks nothing of its byte.
+    let image = unsafe { std::slice::from_raw_parts_mut(room.as_mut_ptr().cast(), bytes) };
     define(image)?;
+    // SAFETY: `define` stored to every byte before returning `Ok`, its
+    // contract, and every byte pattern is a `T`, the caller's. A `define`
+    // that fails returns above, and the vector drops empty.
     unsafe { out.set_len(count) };
     Ok(out)
 }
@@ -3174,8 +3295,8 @@ where
 enum Unwritten<'a> {
     /// The fill value; `None` is zeros.
     Fill(Option<&'a [u8]>),
-    /// No fill: a buffer the caller gave keeps its bytes, and one allocated
-    /// for the read is zeros, as a zeroed buffer reads from libhdf5.
+    /// No fill: what [`ReadDst::background`] leaves, the caller's bytes or
+    /// zeros, as a zeroed buffer reads from libhdf5.
     Kept,
 }
 
@@ -3205,13 +3326,89 @@ impl<'a> Unwritten<'a> {
     }
 
     /// Lay it over `out`, a destination of kind `dst`.
-    fn lay(self, out: &mut [u8], dst: ReadDst) {
+    fn lay(self, out: &mut [MaybeUninit<u8>], dst: ReadDst) {
         match self {
             Self::Fill(fill) => fill_tiled_into(out, fill),
-            Self::Kept if dst == ReadDst::Fresh => out.fill(0),
-            Self::Kept => {}
+            Self::Kept => {
+                dst.background(out);
+            }
         }
     }
+}
+
+/// Whether the dataset has storage allocated: a contiguous block, a chunk
+/// index, an external file list, compact data, or a virtual mapping list.
+fn storage_allocated(info: &DatasetReadInfo) -> bool {
+    match &info.layout {
+        _ if !info.external_files.is_empty() => true,
+        DataLayoutMessage::Contiguous { address, .. } => *address != UNDEF_ADDR,
+        DataLayoutMessage::ChunkedV3 { b_tree_address, .. } => *b_tree_address != UNDEF_ADDR,
+        DataLayoutMessage::ChunkedV4 { index_address, .. } => *index_address != UNDEF_ADDR,
+        DataLayoutMessage::Compact { .. } | DataLayoutMessage::Virtual { .. } => true,
+    }
+}
+
+/// Refuse the box `starts`/`counts` a virtual dataset reads of its source
+/// `info`, at extent `dims`, where the source's storage holds no element of
+/// it. `H5D__virtual_read_one_src` reads the source selection where the
+/// mapping puts it, under the source's current extent, through the source's
+/// own storage (H5Dvirtual.c:1453-1457, 3286-3302 at eeba6ab8). A chunked
+/// source answers past its extent from its index
+/// ([`chunk_lookup::find_stored`]); one with no storage and a virtual one
+/// read as unwritten there. External files place an element at its
+/// row-major offset in the extent and read up to the end of their slots
+/// (H5Defl.c:314-315), so a box runs past the slowest dimension as far as
+/// they reach, and past any other would read another element's bytes. A
+/// contiguous or compact block ends at the extent; libhdf5 reads the bytes
+/// after it, which no element holds, and the box is refused.
+fn check_source_box(
+    info: &DatasetReadInfo,
+    dims: &[u64],
+    starts: &[u64],
+    counts: &[u64],
+) -> IoResult<()> {
+    let unbounded = || vec![u64::MAX; dims.len()];
+    if !storage_allocated(info) {
+        return Ok(check_box(&unbounded(), starts, counts)?);
+    }
+    if !info.external_files.is_empty() {
+        let mut reach = dims.to_vec();
+        if let Some(rows) = reach.first_mut() {
+            *rows = u64::MAX;
+        }
+        check_box(&reach, starts, counts)?;
+        if counts.contains(&0) {
+            return Ok(());
+        }
+        // The box's last element lies furthest into the files.
+        let last = (0..dims.len()).try_fold(0u64, |at, d| {
+            at.checked_mul(dims[d])?
+                .checked_add(starts[d] + counts[d] - 1)
+        });
+        let held = (info.external_files.iter()).fold(0u64, |a, s| a.saturating_add(s.size));
+        let end = last.and_then(|l| {
+            l.checked_add(1)?
+                .checked_mul(info.datatype.element_size() as u64)
+        });
+        if end.is_none_or(|end| end > held) {
+            return Err(external_past_end());
+        }
+        return Ok(());
+    }
+    match info.layout {
+        DataLayoutMessage::ChunkedV3 { .. }
+        | DataLayoutMessage::ChunkedV4 { .. }
+        | DataLayoutMessage::Virtual { .. } => Ok(check_box(&unbounded(), starts, counts)?),
+        DataLayoutMessage::Contiguous { .. } | DataLayoutMessage::Compact { .. } => {
+            Ok(check_box(dims, starts, counts)?)
+        }
+    }
+}
+
+/// `H5D__efl_read` reading past the slots of an external file list
+/// (H5Defl.c:314-315 at eeba6ab8).
+fn external_past_end() -> crate::io::IoError {
+    crate::io::IoError::InvalidState("read past the logical end of the external file list".into())
 }
 
 /// `H5D__read`'s early exit for a dataset with no storage allocated (no
@@ -3219,15 +3416,12 @@ impl<'a> Unwritten<'a> {
 /// [`Unwritten::unallocated`], and `true` says nothing is left to read. A
 /// dataset with no fill value defined and a fill time other than never has
 /// no data at all, and libhdf5 refuses the read.
-fn read_unallocated(info: &DatasetReadInfo, out: &mut [u8], dst: ReadDst) -> IoResult<bool> {
-    let allocated = match &info.layout {
-        _ if !info.external_files.is_empty() => true,
-        DataLayoutMessage::Contiguous { address, .. } => *address != UNDEF_ADDR,
-        DataLayoutMessage::ChunkedV3 { b_tree_address, .. } => *b_tree_address != UNDEF_ADDR,
-        DataLayoutMessage::ChunkedV4 { index_address, .. } => *index_address != UNDEF_ADDR,
-        DataLayoutMessage::Compact { .. } | DataLayoutMessage::Virtual { .. } => true,
-    };
-    if allocated {
+fn read_unallocated(
+    info: &DatasetReadInfo,
+    out: &mut [MaybeUninit<u8>],
+    dst: ReadDst,
+) -> IoResult<bool> {
+    if storage_allocated(info) {
         return Ok(false);
     }
     if out.is_empty() {
@@ -3251,15 +3445,15 @@ fn read_unallocated(info: &DatasetReadInfo, out: &mut [u8], dst: ReadDst) -> IoR
 /// and a caller-provided read-into buffer (whose prior contents are arbitrary)
 /// — so any region a chunked read leaves untouched reads back as the fill
 /// value rather than stale bytes.
-fn fill_tiled_into(out: &mut [u8], fill_value: Option<&[u8]>) {
+fn fill_tiled_into<B: Byte>(out: &mut [B], fill_value: Option<&[u8]>) {
     const TILE: usize = 1 << 16;
     let fv = match fill_value {
         Some(fv) if fv.iter().any(|&b| b != 0) => fv,
-        _ => return out.fill(0),
+        _ => return out.fill(B::of(0)),
     };
     let len = out.len();
     let mut done = len.min(fv.len());
-    out[..done].copy_from_slice(&fv[..done]);
+    B::copy_in(&mut out[..done], &fv[..done]);
     while done < len && done < TILE {
         let n = done.min(len - done);
         out.copy_within(..n, done);
@@ -3399,27 +3593,23 @@ pub(crate) fn external_file_address(name: &[u8], offset: u64, skip: u64) -> IoRe
 /// One slot's bytes as `H5D__efl_read` reads them (H5Defl.c:322-359): seek
 /// to `at`, which fails where the file system cannot place it, then read,
 /// zeroing whatever lies past the end of the file.
-pub(crate) fn read_external_span(mut file: std::fs::File, at: u64, dst: &mut [u8]) -> IoResult<()> {
-    use std::io::{Read, Seek, SeekFrom};
+pub(crate) fn read_external_span<B: Byte>(
+    mut file: std::fs::File,
+    at: u64,
+    dst: &mut [B],
+) -> IoResult<()> {
+    use std::io::{Seek, SeekFrom};
     file.seek(SeekFrom::Start(at)).map_err(|e| {
         crate::io::IoError::InvalidState(format!(
             "unable to seek to {at} in external raw data file: {e}"
         ))
     })?;
-    let mut got = 0;
-    while got < dst.len() {
-        match file.read(&mut dst[got..]) {
-            Ok(0) => break,
-            Ok(n) => got += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => {
-                return Err(crate::io::IoError::InvalidState(format!(
-                    "read error in external raw data file: {e}"
-                )))
-            }
-        }
-    }
-    dst[got..].fill(0);
+    // SAFETY: a read stores only bytes.
+    let dst = unsafe { B::as_uninit(dst) };
+    let got = crate::io::file_handle::pread_upto(&file, at, dst).map_err(|e| {
+        crate::io::IoError::InvalidState(format!("read error in external raw data file: {e}"))
+    })?;
+    dst[got..].fill(MaybeUninit::new(0));
     Ok(())
 }
 
@@ -3441,7 +3631,7 @@ fn read_external_file_bytes(
     external_files: &[ExternalSlot],
     extfile_prefix: Option<&Path>,
     mut skip: u64,
-    out: &mut [u8],
+    out: &mut [MaybeUninit<u8>],
 ) -> IoResult<()> {
     let mut slot_idx = 0usize;
     while slot_idx < external_files.len() && skip >= external_files[slot_idx].size {
@@ -3452,9 +3642,7 @@ fn read_external_file_bytes(
     let mut written = 0usize;
     while written < out.len() {
         let Some(slot) = external_files.get(slot_idx) else {
-            return Err(crate::io::IoError::InvalidState(
-                "read past the logical end of the external file list".into(),
-            ));
+            return Err(external_past_end());
         };
         let at = external_file_address(&slot.name, slot.offset, skip)?;
         let full_path = combine_prefixed_path(extfile_prefix, &slot.name)?;
@@ -3633,16 +3821,25 @@ impl VirtualPlan {
 
     /// Mapping `i`'s source selection resolved against the source extent
     /// `dims`; the resolution against the first extent a read saw is kept.
+    /// The selection stays where the mapping puts it when the source is
+    /// smaller (`H5S_extent_copy`, H5Dvirtual.c:1453-1457 at eeba6ab8), so
+    /// it is resolved in the extent that holds both.
     fn source_selection(
         &self,
         i: usize,
         dims: &[u64],
     ) -> Result<std::borrow::Cow<'_, ResolvedSelection>, String> {
         let resolve = || {
-            self.mappings[i]
-                .source_selection
-                .resolve(dims)
-                .map_err(|e| e.to_string())
+            let sel = &self.mappings[i].source_selection;
+            let holding: Vec<u64> = match sel.bounds() {
+                Some((_, hi)) if hi.len() == dims.len() => dims
+                    .iter()
+                    .zip(&hi)
+                    .map(|(&d, &h)| d.max(h.saturating_add(1)))
+                    .collect(),
+                _ => dims.to_vec(),
+            };
+            sel.resolve(&holding).map_err(|e| e.to_string())
         };
         let (held_dims, held) = self.source_resolved[i].get_or_init(|| (dims.to_vec(), resolve()));
         if held_dims == dims {
@@ -3860,12 +4057,14 @@ struct SourceRead<F> {
 /// otherwise each taken stretch is read on its own, straight into `out`,
 /// which must already hold its pages and keeps the bytes such a read leaves.
 /// `takes` and `words` are scratch.
-fn read_placements(
-    source_read: SourceRead<impl FnMut(&[u64], &[u64], &mut [u8], ReadDst) -> IoResult<()>>,
+fn read_placements<B: Byte>(
+    source_read: SourceRead<
+        impl FnMut(&[u64], &[u64], &mut [MaybeUninit<u8>], ReadDst) -> IoResult<()>,
+    >,
     source: &ResolvedSelection,
     placements: &[Placement],
     element_size: u64,
-    out: &mut [u8],
+    out: &mut [B],
     takes: &mut Vec<(usize, Take)>,
     words: &mut Vec<u64>,
 ) -> IoResult<()> {
@@ -3926,18 +4125,17 @@ fn read_placements(
                 *s = b + l;
             }
             let mut buf = alloc_tiled_fill(bytes(span)?, None)?;
-            read_source_box(sub_start, sub, &mut buf, ReadDst::Fresh)?;
+            // SAFETY: a read stores only bytes.
+            let room = unsafe { Byte::as_uninit(&mut buf) };
+            read_source_box(sub_start, sub, room, ReadDst::Fresh)?;
             for (_, t) in group {
                 let mut to = bytes(t.to)?;
                 for_each_stretch_box(box_count, t.at, t.len, |s, c| {
                     for (r, (s, l)) in rel.iter_mut().zip(s.iter().zip(&*lo)) {
                         *r = s - l;
                     }
-                    for_each_dual_run(sub, rel, c, zeros, c, element_size, |from, dense, n| {
-                        let from = crate::format::bytes::to_usize(from)?;
-                        let dense = to + crate::format::bytes::to_usize(dense)?;
-                        out[dense..dense + n].copy_from_slice(&buf[from..from + n]);
-                        Ok(())
+                    for_each_dual_row(c, zeros, sub, rel, c, element_size, |row| {
+                        copy_row(&mut out[to..], &buf, &row)
                     })?;
                     to += bytes(c.iter().product())?;
                     Ok(())
@@ -3951,7 +4149,9 @@ fn read_placements(
                         *a = s + b;
                     }
                     let n = bytes(c.iter().product())?;
-                    read_source_box(abs, c, &mut out[to..to + n], ReadDst::Reused)?;
+                    // SAFETY: a read stores only bytes.
+                    let piece = unsafe { B::as_uninit(&mut out[to..to + n]) };
+                    read_source_box(abs, c, piece, ReadDst::Reused)?;
                     to += n;
                     Ok(())
                 })?;
@@ -3997,6 +4197,22 @@ pub(crate) fn read_heap_collection_from(
     Ok((coll, declared))
 }
 
+/// The chunks a read made room for in a session's cache and has yet to
+/// hand an image: dropped with some left, by a read that failed, the cache
+/// is told each could not be read.
+struct Admitted<'a> {
+    session: &'a dyn SessionChunks,
+    coords: std::collections::VecDeque<Vec<u64>>,
+}
+
+impl Drop for Admitted<'_> {
+    fn drop(&mut self) {
+        for at in self.coords.drain(..) {
+            self.session.loaded(&at, None);
+        }
+    }
+}
+
 /// One chunk's on-disk read request, built by a read path before any I/O.
 struct ChunkReadJob {
     /// Byte offset of the chunk's stored bytes.
@@ -4013,16 +4229,36 @@ fn read_job_bytes(handle: &FileHandle, j: &ChunkReadJob) -> IoResult<Vec<u8>> {
     Ok(handle.read_at(j.addr, j.len as u64)?)
 }
 
-/// Memory traffic one positioned read is worth: a `pread` costs about what
-/// copying this many bytes costs. It is the exchange rate
-/// [`read_chunk_runs_into`] weighs when a chunk's selected runs could each be
-/// read on their own instead of reading the chunk whole and copying them out.
-const PREAD_COST_BYTES: u64 = 16 * 1024;
+/// What one positioned read costs, in bytes a [`Sieve`] read takes in for
+/// nothing. A run joins the read that spans its neighbours when its gap plus
+/// half its length is under this: the gap is read for nothing, and the run's
+/// own bytes are only copied out once more. Measured on Linux 6.14 with the
+/// file in the page cache, as the time of 2048 runs of `L` bytes `G` apart
+/// read through 64 KiB sieve reads over the time of reading each on its own:
+///
+/// ```text
+/// L \ G   1024  2048  3072  4096  6144  8192  16384
+/// 8       0.24  0.57  0.77  0.95  1.33  1.69   2.91
+/// 1024    0.62  0.78  0.91  1.09  1.39  1.68   2.60
+/// 2048    0.74  0.87  0.97  1.16  1.37  1.62   2.52
+/// 4096    0.89  0.99  1.05  1.23  1.35  1.60   2.42
+/// 8192    1.05  1.11  1.15  1.27  1.36  1.54   2.10
+/// ```
+const PREAD_COST_BYTES: u64 = 4 * 1024;
+
+/// Whether a run of `len` bytes `gap` bytes past what a sieve read holds
+/// costs less read with it than on its own ([`PREAD_COST_BYTES`]).
+fn worth_joining(gap: u64, len: u64) -> bool {
+    gap + len / 2 < PREAD_COST_BYTES
+}
 
 /// One chunk's intersection with the read box, in global dataset indices.
+/// The box alone bounds it: a box inside the extent keeps it there, and a
+/// virtual source's box past the extent takes the chunk as stored, as
+/// `H5D__chunk_read` reads a chunk whole (H5Dchunk.c:2891 at eeba6ab8).
 ///
-/// The single derivation of chunk ∩ selection ∩ extent:
-/// [`for_each_chunk_run`] decomposes this box into contiguous runs and
+/// The single derivation of chunk ∩ selection:
+/// [`for_each_chunk_row`] decomposes this box into contiguous runs and
 /// [`ChunkOverlap::bytes`] measures it, so what a plan is measured to cover
 /// and what the same plan places can never disagree.
 struct ChunkOverlap {
@@ -4050,7 +4286,7 @@ impl ChunkOverlap {
         let mut hi = vec![0u64; ndims];
         for d in 0..ndims {
             let origin = chunk_coords[d].saturating_mul(chunk_dims[d]);
-            let chunk_end = origin.saturating_add(chunk_dims[d]).min(dims[d]);
+            let chunk_end = origin.saturating_add(chunk_dims[d]);
             let sel_end = starts[d].saturating_add(counts[d]);
             lo[d] = origin.max(starts[d]);
             hi[d] = chunk_end.min(sel_end);
@@ -4062,7 +4298,7 @@ impl ChunkOverlap {
     }
 
     /// Output bytes this overlap covers — exactly the summed length of the
-    /// runs [`for_each_chunk_run`] yields for the same chunk.
+    /// runs [`for_each_chunk_row`] yields for the same chunk.
     fn bytes(&self, element_size: u64) -> u64 {
         self.lo
             .iter()
@@ -4104,70 +4340,84 @@ fn planned_coverage(place: &ChunkPlacement, jobs: &[Option<ChunkReadJob>], coord
 }
 
 /// Walk the contiguous byte runs of one chunk's intersection with the read box
-/// `[starts, starts + counts)`, as `(offset in the chunk image, offset in the
-/// output, run length in bytes)`.
+/// `[starts, starts + counts)`, a [`RunRow`] at a time, `dst` the offset in the
+/// output and `src` the offset in the chunk image.
 ///
-/// The last axis is innermost in both the chunk and the output, so the
-/// intersection box decomposes into one contiguous run per setting of the
-/// outer axes — no per-element loop. The single owner of chunk placement
-/// geometry: [`copy_chunk_runs`] copies these runs out of a decoded chunk
-/// image and [`read_chunk_runs_into`] reads the same runs straight out of the
-/// file, so the two cannot place a byte differently. A full read passes the
-/// whole extent as the box, which is why it needs no placement path of its
-/// own.
-fn for_each_chunk_run(
+/// The rows are [`for_each_dual_row`]'s over the chunk and the output, so a
+/// trailing dimension the box spans in both joins the run, as
+/// `H5S__hyper_iter_init` flattens it (H5Shyper.c:609-618 at eeba6ab8). The
+/// single owner of chunk placement geometry: [`copy_chunk_runs`] copies these
+/// runs out of a decoded chunk image and [`read_chunk_runs_into`] reads the
+/// same runs straight out of the file, so the two cannot place a byte
+/// differently. A full read passes the whole extent as the box, which is why
+/// it needs no placement path of its own.
+///
+/// A row reaching past the first `image` bytes of the chunk comes a run at a
+/// time, and a run reaching past them is cut after the last whole last-axis
+/// row of the box those bytes hold, so a chunk read short places those rows;
+/// the callers skip the rest of the run.
+fn for_each_chunk_row(
     place: &ChunkPlacement,
     chunk_coords: &[u64],
-    mut f: impl FnMut(u64, u64, usize),
-) {
+    image: u64,
+    mut f: impl FnMut(RunRow) -> IoResult<()>,
+) -> IoResult<()> {
     let ChunkPlacement {
         geo:
             ChunkOutputGeometry {
-                dims,
                 chunk_dims,
                 element_size,
+                ..
             },
         starts,
         counts,
     } = *place;
-    let ndims = dims.len();
-    // Global intersection box [lo, hi) of chunk ∩ selection ∩ dataset; `None`
-    // covers the rank-0 case the indexing below could not survive.
+    // Global intersection box [lo, hi) of chunk ∩ selection; `None`
+    // covers the rank-0 case.
     let Some(ChunkOverlap { lo, hi }) = ChunkOverlap::of(place, chunk_coords) else {
-        return;
+        return Ok(());
     };
-
-    let chunk_strides = compute_strides(chunk_dims, element_size);
-    let out_strides = compute_strides(counts, element_size);
-    let last = ndims - 1;
-    // A run past `usize` is past any buffer it could land in; the callers'
-    // bounds checks send it to their not-placed path.
-    let run_bytes =
-        crate::format::bytes::to_usize((hi[last] - lo[last]) * element_size).unwrap_or(usize::MAX);
-
-    // Iterate the outer box dimensions [0, last); each position places one
-    // contiguous last-axis run.
-    let outer_extent: Vec<u64> = (0..last).map(|d| hi[d] - lo[d]).collect();
-    let n_outer: u64 = outer_extent.iter().product(); // empty product == 1
-    let mut oc = vec![0u64; last];
-    for _ in 0..n_outer {
-        let mut src_off = 0u64;
-        let mut dst_off = 0u64;
-        for d in 0..ndims {
-            let g = if d < last { lo[d] + oc[d] } else { lo[last] };
-            let origin = chunk_coords[d].saturating_mul(chunk_dims[d]);
-            src_off += (g - origin) * chunk_strides[d];
-            dst_off += (g - starts[d]) * out_strides[d];
-        }
-        f(src_off, dst_off, run_bytes);
-        for d in (0..last).rev() {
-            oc[d] += 1;
-            if oc[d] < outer_extent[d] {
-                break;
+    let in_output: Vec<u64> = lo.iter().zip(starts).map(|(l, s)| l - s).collect();
+    let in_chunk: Vec<u64> = lo
+        .iter()
+        .zip(chunk_coords.iter().zip(chunk_dims))
+        .map(|(l, (c, k))| l - c.saturating_mul(*k))
+        .collect();
+    let extent: Vec<u64> = lo.iter().zip(&hi).map(|(l, h)| h - l).collect();
+    let row_bytes = extent[extent.len() - 1] * element_size;
+    for_each_dual_row(
+        counts,
+        &in_output,
+        chunk_dims,
+        &in_chunk,
+        &extent,
+        element_size,
+        |row| {
+            if row.src_end() <= image {
+                return f(row);
             }
-            oc[d] = 0;
-        }
-    }
+            for k in 0..row.n {
+                let (dst, src) = row.run(k);
+                let len = row.len;
+                let held = image
+                    .saturating_sub(src)
+                    .checked_div(row_bytes)
+                    .map_or(0, |rows| rows * row_bytes);
+                match usize::try_from(held) {
+                    Ok(held) if held > 0 && held < len => {
+                        f(RunRow::single(dst, src, held))?;
+                        f(RunRow::single(
+                            dst + held as u64,
+                            src + held as u64,
+                            len - held,
+                        ))?;
+                    }
+                    _ => f(RunRow::single(dst, src, len))?,
+                }
+            }
+            Ok(())
+        },
+    )
 }
 
 /// Copy one decoded chunk image's intersection with the read box into
@@ -4179,20 +4429,24 @@ fn for_each_chunk_run(
 /// [`place_chunk_jobs`] fills with the fill value.
 fn copy_chunk_runs(
     chunk_data: &[u8],
-    output: &mut [u8],
+    output: &mut [MaybeUninit<u8>],
     place: &ChunkPlacement,
     chunk_coords: &[u64],
     skipped: &mut Vec<(usize, usize)>,
-) {
-    for_each_chunk_run(place, chunk_coords, |src, dst, len| {
-        let s = crate::format::bytes::to_usize(src).unwrap_or(usize::MAX);
-        let d = crate::format::bytes::to_usize(dst).unwrap_or(usize::MAX);
-        if s.saturating_add(len) <= chunk_data.len() && d.saturating_add(len) <= output.len() {
-            output[d..d + len].copy_from_slice(&chunk_data[s..s + len]);
-        } else {
-            push_skipped(skipped, output.len(), d, len);
+) -> IoResult<()> {
+    for_each_chunk_row(place, chunk_coords, chunk_data.len() as u64, |row| {
+        if copy_row(output, chunk_data, &row).is_ok() {
+            return Ok(());
         }
-    });
+        for k in 0..row.n {
+            let one = row.sub(k, 1);
+            if copy_row(output, chunk_data, &one).is_err() {
+                let d = crate::format::bytes::to_usize(one.dst).unwrap_or(usize::MAX);
+                push_skipped(skipped, output.len(), d, one.len);
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Record the output range `[dst, dst + len)` as one nothing wrote, clamped to
@@ -4207,79 +4461,259 @@ fn push_skipped(skipped: &mut Vec<(usize, usize)>, out_len: usize, dst: usize, l
 }
 
 /// Read one unfiltered chunk's intersection with the read box straight from
-/// the file into `output`, never materializing the chunk.
+/// the file into the sieve's output, never materializing the chunk.
 ///
 /// An unfiltered chunk's stored bytes are the dataset's bytes in the dataset's
-/// own order, so every run of the intersection is one positioned read — the
-/// byte ranges libhdf5 reads for the same selection instead of the whole chunk
-/// (`H5D__chunk_read`, H5Dchunk.c). Adjacent runs coalesce into one read.
-/// `job.len` is how many bytes of the chunk the whole-chunk read would have
-/// held, so the runs placed here are exactly the runs
-/// [`copy_chunk_runs`] would have placed out of that image.
+/// own order, so its runs read through the [`Sieve`] as a contiguous
+/// dataset's do: the byte ranges libhdf5 reads for the same selection, never
+/// more than the whole chunk (`H5D__chunk_read`, H5Dchunk.c:2891 at
+/// eeba6ab8). The sieve's offsets are file addresses. `job.len` is how many
+/// bytes of the chunk the whole-chunk read would have held, so the runs placed
+/// here are exactly the runs [`copy_chunk_runs`] would have placed out of that
+/// image.
 ///
-/// Returns whether the chunk's bytes landed in `output`; `false` means the
+/// Returns whether the chunk's bytes landed in the output; `false` means the
 /// caller must still read the chunk whole, and the `skipped` ranges this call
 /// appended are the caller's to discard (the whole-chunk path records its
-/// own). That happens when the runs are too
-/// small for a read each to beat one whole-chunk read plus the copy out of it,
-/// and when a read fails — the whole-chunk path owns both the error and the
-/// short read a truncated file gives, and re-places any run already placed
-/// here from the same file offsets, so a fallback never leaves a half-written
-/// output.
-fn read_chunk_runs_into(
-    handle: &FileHandle,
+/// own). That happens when no run of the chunk can be read, and when a read
+/// fails — the whole-chunk path owns both the error and the short read a
+/// truncated file gives, and re-places any run already placed here from the
+/// same file offsets, so a fallback never leaves a half-written output.
+fn read_chunk_runs_into<R: FnMut(u64, &mut [MaybeUninit<u8>], ReadDst) -> IoResult<()>>(
     job: &ChunkReadJob,
     place: &ChunkPlacement,
     chunk_coords: &[u64],
-    output: &mut [u8],
+    sieve: &mut Sieve<'_, '_, R>,
     skipped: &mut Vec<(usize, usize)>,
-    dst: ReadDst,
 ) -> bool {
-    let (addr, image_len) = (job.addr, job.len);
-    // (file offset, offset in output, length), coalesced as they are planned.
-    let mut runs: Vec<(u64, usize, usize)> = Vec::new();
-    let mut selected = 0u64;
-    let out_len = output.len();
-    for_each_chunk_run(place, chunk_coords, |src, out_off, len| {
-        let s = crate::format::bytes::to_usize(src).unwrap_or(usize::MAX);
-        let d = crate::format::bytes::to_usize(out_off).unwrap_or(usize::MAX);
-        if s.saturating_add(len) > image_len || d.saturating_add(len) > out_len {
-            push_skipped(skipped, out_len, d, len);
-            return;
+    let (addr, image_len) = (job.addr, job.len as u64);
+    // A chunk the index places past the end of the address space is left to
+    // the whole-chunk read, which fails on it.
+    if addr.checked_add(image_len).is_none() {
+        return false;
+    }
+    let out_len = sieve.io.out.len() as u64;
+    let mut placed = false;
+    let planned = for_each_chunk_row(place, chunk_coords, image_len, |row| {
+        let stored = |row: RunRow| RunRow {
+            src: addr + row.src,
+            ..row
+        };
+        if row.src_end() <= image_len && row.dst_end() <= out_len {
+            placed = true;
+            return sieve.push(stored(row));
         }
-        selected += len as u64;
-        // `addr` is the index's claim: a run end that does not fit in a u64
-        // simply does not coalesce, and the read at that address fails on
-        // its own terms.
-        let at = addr.saturating_add(src);
-        if let Some(last) = runs.last_mut() {
-            if last.0.checked_add(last.2 as u64) == Some(at) && last.1 + last.2 == d {
-                last.2 += len;
-                return;
+        for k in 0..row.n {
+            let one = row.sub(k, 1);
+            if one.src_end() <= image_len && one.dst_end() <= out_len {
+                placed = true;
+                sieve.push(stored(one))?;
+            } else {
+                let d = crate::format::bytes::to_usize(one.dst).unwrap_or(usize::MAX);
+                push_skipped(skipped, out_len as usize, d, one.len);
             }
         }
-        runs.push((at, d, len));
+        Ok(())
     });
-    if runs.is_empty() {
-        // Nothing to place, which only a chunk outside the extent or a short
-        // image produces: leave it to the whole-chunk path so a chunk that
-        // cannot be read at all still fails there.
-        return false;
+    // Nothing to place, which only a chunk outside the extent or a short
+    // image produces, is left to the whole-chunk path so a chunk that cannot
+    // be read at all still fails there.
+    let done = placed && planned.is_ok() && sieve.flush().is_ok();
+    if !done {
+        sieve.spans.rows.clear();
     }
-    // One read per run pays off while the extra syscalls cost less than the
-    // whole-chunk read and the copy out of it they replace.
-    if (runs.len() as u64 - 1).saturating_mul(PREAD_COST_BYTES) > image_len as u64 + selected {
-        return false;
-    }
-    for (offset, at, len) in runs {
-        if handle
-            .read_exact_at_into(offset, &mut output[at..at + len], dst)
-            .is_err()
-        {
-            return false;
+    done
+}
+
+/// Runs of a selection in increasing order of their stored offset `src`,
+/// gathered into spans of stored bytes as libhdf5's sieve buffer gathers them
+/// (`H5D__contig_readvv_sieve_cb` and `H5D__contig_writevv_sieve_cb`,
+/// H5Dcontig.c:1034 and :1293 at eeba6ab8): runs that lie close together
+/// share one span, of at most [`SIEVE_BYTES`], moved by one I/O; a run long
+/// enough to repay an I/O of its own, or too far from its neighbours to share
+/// one, moves on its own ([`worth_joining`]).
+#[derive(Default)]
+pub(crate) struct Spans {
+    /// The stored bytes the rows waiting in `rows` span.
+    start: u64,
+    end: u64,
+    rows: Vec<RunRow>,
+}
+
+/// What moves the runs of a [`Spans`] between the file and memory.
+pub(crate) trait SpanIo {
+    /// Move the one run of `run` on its own.
+    fn run(&mut self, run: &RunRow) -> IoResult<()>;
+    /// Move the runs of `rows` through one I/O of the stored bytes
+    /// `start..end` they span.
+    fn span(&mut self, start: u64, end: u64, rows: &[RunRow]) -> IoResult<()>;
+}
+
+impl Spans {
+    /// Move the runs of `row`, or hold them for the span the next rows share.
+    pub(crate) fn push(&mut self, mut row: RunRow, io: &mut impl SpanIo) -> IoResult<()> {
+        let len = row.len as u64;
+        let long = !worth_joining(0, len);
+        let sparse = long || !worth_joining(row.src_step.saturating_sub(len), len);
+        loop {
+            let joins = !self.rows.is_empty()
+                && !long
+                && row.src >= self.end
+                && worth_joining(row.src - self.end, len)
+                && row.src + len - self.start <= SIEVE_BYTES;
+            if !joins {
+                self.flush(io)?;
+            }
+            // A run no span shares, nor its row's next run, moves on its own;
+            // only a row's last short run waits for the next row.
+            if !joins && sparse && (row.n > 1 || long) {
+                io.run(&row.sub(0, 1))?;
+                if row.n == 1 {
+                    return Ok(());
+                }
+                row = row.sub(1, row.n - 1);
+                continue;
+            }
+            if self.rows.is_empty() {
+                self.start = row.src;
+            }
+            let room = SIEVE_BYTES - (row.src + len - self.start);
+            let take = match row.n > 1 && !sparse && row.src_step > 0 {
+                true => (room / row.src_step + 1).min(row.n),
+                false => 1,
+            };
+            let head = row.sub(0, take);
+            self.end = head.src_end();
+            self.rows.push(head);
+            if take == row.n {
+                return Ok(());
+            }
+            row = row.sub(take, row.n - take);
+            self.flush(io)?;
         }
     }
-    true
+
+    /// Move what the held rows span. The rows are let go whether or not
+    /// that succeeds.
+    pub(crate) fn flush(&mut self, io: &mut impl SpanIo) -> IoResult<()> {
+        let moved = match self.rows[..] {
+            [] => Ok(()),
+            [one] if one.n == 1 => io.run(&one),
+            _ => io.span(self.start, self.end, &self.rows),
+        };
+        self.rows.clear();
+        moved
+    }
+}
+
+/// Reads the runs of a selection out of one stored stretch of bytes into
+/// `out` through [`Spans`]: a span is read into `buf` and its runs copied out
+/// of it, and a run on its own is read straight into `out`. Runs whose bytes
+/// the file's map holds are copied straight out of it ([`Lender`]), with no
+/// read to share. Rows come in increasing order of `src`, the offset `read`
+/// takes, and land at `dst` in `out`.
+pub(crate) struct Sieve<'a, 'h, R> {
+    lender: Option<Lender<'h>>,
+    io: SieveRead<'a, R>,
+    spans: Spans,
+}
+
+/// The reads a [`Sieve`] moves its runs by.
+struct SieveRead<'a, R> {
+    read: R,
+    out: &'a mut [MaybeUninit<u8>],
+    buf: Vec<u8>,
+    dst: ReadDst,
+}
+
+/// The most bytes one read of a [`Sieve`] takes in, the size of libhdf5's
+/// default sieve buffer (`H5F_ACS_SIEVE_BUF_SIZE_DEF`, H5Pfapl.c:121 at
+/// eeba6ab8).
+const SIEVE_BYTES: u64 = 64 * 1024;
+
+/// The stored bytes a [`Sieve`] reads, from `base` in `handle`'s file, as
+/// far as the handle can hand them over in place ([`FileHandle::lend_at`]).
+#[derive(Clone, Copy)]
+pub(crate) struct Lender<'h> {
+    handle: &'h FileHandle,
+    base: u64,
+}
+
+impl<'a, 'h, R: FnMut(u64, &mut [MaybeUninit<u8>], ReadDst) -> IoResult<()>> Sieve<'a, 'h, R> {
+    pub(crate) fn new(
+        read: R,
+        lender: Option<Lender<'h>>,
+        out: &'a mut [MaybeUninit<u8>],
+        dst: ReadDst,
+    ) -> Self {
+        Self {
+            lender,
+            io: SieveRead {
+                read,
+                out,
+                buf: Vec::new(),
+                dst,
+            },
+            spans: Spans::default(),
+        }
+    }
+
+    /// Read the runs of `row`, or hold them for the read the next rows share.
+    /// A run reaching past `out` fails.
+    pub(crate) fn push(&mut self, row: RunRow) -> IoResult<()> {
+        if row.dst_end() > self.io.out.len() as u64 {
+            return Err(crate::io::IoError::InvalidState(format!(
+                "a run at {} of {} bytes reaches past the {}-byte read",
+                row.dst,
+                row.len,
+                self.io.out.len()
+            )));
+        }
+        if let Some(bytes) = self.lent(&row) {
+            return copy_row(self.io.out, bytes, &RunRow { src: 0, ..row });
+        }
+        self.spans.push(row, &mut self.io)
+    }
+
+    /// The bytes `row` spans, where the file's map holds them.
+    fn lent(&self, row: &RunRow) -> Option<&'h [u8]> {
+        let lender = self.lender?;
+        let at = lender.base.checked_add(row.src)?;
+        lender
+            .handle
+            .lend_at(at, row.src_end() - row.src, row.len, self.io.dst)
+    }
+
+    /// Read what the held rows span and place their runs. The rows are let
+    /// go whether or not the read succeeds.
+    pub(crate) fn flush(&mut self) -> IoResult<()> {
+        self.spans.flush(&mut self.io)
+    }
+}
+
+impl<R: FnMut(u64, &mut [MaybeUninit<u8>], ReadDst) -> IoResult<()>> SpanIo for SieveRead<'_, R> {
+    fn run(&mut self, run: &RunRow) -> IoResult<()> {
+        let d = run.dst as usize;
+        (self.read)(run.src, &mut self.out[d..d + run.len], self.dst)
+    }
+
+    fn span(&mut self, start: u64, end: u64, rows: &[RunRow]) -> IoResult<()> {
+        let span = (end - start) as usize;
+        if self.buf.len() < span {
+            self.buf = vec![0; span];
+        }
+        let buf = &mut self.buf[..span];
+        // SAFETY: a read stores only bytes.
+        (self.read)(start, unsafe { Byte::as_uninit(buf) }, ReadDst::Reused)?;
+        for row in rows {
+            let row = RunRow {
+                src: row.src - start,
+                ..*row
+            };
+            copy_row(self.out, buf, &row)?;
+        }
+        Ok(())
+    }
 }
 
 /// Place every chunk a chunked read planned into `output`.
@@ -4317,7 +4751,7 @@ fn place_chunk_jobs(
     req: ChunkReadRequest,
     geo: &ChunkOutputGeometry,
     cache: Option<&ChunkImageCache>,
-    output: &mut [u8],
+    output: &mut [MaybeUninit<u8>],
 ) -> IoResult<()> {
     let ChunkReadRequest {
         pipeline,
@@ -4339,12 +4773,17 @@ fn place_chunk_jobs(
     }
     let mut skipped: Vec<(usize, usize)> = Vec::new();
 
+    let read = |at: u64, into: &mut [MaybeUninit<u8>], dst: ReadDst| -> IoResult<()> {
+        Ok(handle.read_exact_at_into(at, into, dst)?)
+    };
+    let lender = Lender { handle, base: 0 };
+    let mut sieve = Sieve::new(read, Some(lender), output, dst);
     for (i, job) in jobs.iter_mut().enumerate() {
         let Some(j) = job.as_ref().filter(|j| j.filter_mask.is_none()) else {
             continue;
         };
         let mark = skipped.len();
-        if read_chunk_runs_into(handle, j, &place, at(i), output, &mut skipped, dst) {
+        if read_chunk_runs_into(j, &place, at(i), &mut sieve, &mut skipped) {
             *job = None;
         } else {
             // The whole-chunk path re-places this chunk and records what
@@ -4353,6 +4792,7 @@ fn place_chunk_jobs(
             skipped.truncate(mark);
         }
     }
+    drop(sieve);
 
     // A filtered chunk this read only partly consumes is worth an image: the
     // next slice of it pays a copy instead of a second inflate. `hits[i]` is
@@ -4386,7 +4826,7 @@ fn place_chunk_jobs(
         }
         for (i, image) in hits.iter().enumerate() {
             if let Some(image) = image {
-                copy_chunk_runs(image, output, &place, at(i), &mut skipped);
+                copy_chunk_runs(image, output, &place, at(i), &mut skipped)?;
             }
         }
     }
@@ -4411,16 +4851,18 @@ fn place_chunk_jobs(
                     match keys.get_mut(i).and_then(Option::take).zip(cache) {
                         Some((key, cache)) => {
                             let image = cache.keep(key, data);
-                            copy_chunk_runs(&image, output, &place, at(i), &mut skipped)
+                            copy_chunk_runs(&image, output, &place, at(i), &mut skipped)?
                         }
-                        None => copy_chunk_runs(&data, output, &place, at(i), &mut skipped),
+                        None => copy_chunk_runs(&data, output, &place, at(i), &mut skipped)?,
                     }
                 }
-                // An unfiltered chunk the file ends inside placed no usable
-                // run — the verdict `copy_chunk_runs` passes on a run reaching
-                // past a short image — so the whole stretch reverts to fill.
+                // An unfiltered chunk the file ends inside keeps the whole
+                // last-axis rows its image holds, as `copy_chunk_runs` would
+                // have placed them, and the rest reverts to fill.
                 ChunkDecoded::InPlace { dst, len, bytes } if bytes < len => {
-                    fill_tiled_into(&mut output[dst..dst + len], fill.element()?)
+                    let row = geo.chunk_dims[rank - 1] * geo.element_size;
+                    let held = (bytes as u64).checked_div(row).map_or(0, |rows| rows * row);
+                    fill_tiled_into(&mut output[dst + held as usize..dst + len], fill.element()?)
                 }
                 ChunkDecoded::InPlace { .. } => {}
             }
@@ -4439,7 +4881,10 @@ enum ChunkSink<'a> {
     /// The chunk's whole image is this stretch of the read's output, starting
     /// at output offset `dst`: the decoder writes it in place and nothing is
     /// copied afterwards.
-    Direct { dst: usize, out: &'a mut [u8] },
+    Direct {
+        dst: usize,
+        out: &'a mut [MaybeUninit<u8>],
+    },
     /// The image has no contiguous home in the output; it is materialized and
     /// then placed run by run.
     Staged,
@@ -4468,7 +4913,7 @@ enum ChunkDecoded {
 /// A chunk's image *is* the output's own bytes exactly when its intersection
 /// with the read box is a single run that starts at the image's first byte and
 /// carries the image's whole length — the whole chunk, laid down contiguously.
-/// The runs come from [`for_each_chunk_run`], the same walk that would have
+/// The runs come from [`for_each_chunk_row`], the same walk that would have
 /// copied the image out, so a stretch handed out here is byte-for-byte the
 /// stretch the copy would have written.
 ///
@@ -4476,7 +4921,7 @@ enum ChunkDecoded {
 /// stretches never overlap; a corrupt index naming one slot twice would break
 /// that, so a stretch overlapping one already handed out is staged instead.
 fn carve_sinks<'a>(
-    output: &'a mut [u8],
+    output: &'a mut [MaybeUninit<u8>],
     jobs: &[Option<ChunkReadJob>],
     coords: &[u64],
     place: &ChunkPlacement,
@@ -4508,27 +4953,34 @@ fn carve_sinks<'a>(
         if job.is_none() {
             continue;
         }
-        let mut runs = 0usize;
-        let mut first = (0u64, 0u64, 0usize);
-        for_each_chunk_run(place, &coords[i * rank..(i + 1) * rank], |src, dst, len| {
-            if runs == 0 {
-                first = (src, dst, len);
-            }
-            runs += 1;
-        });
-        let (src, dst, len) = first;
-        if runs == 1
-            && src == 0
-            && len as u64 == image_bytes
-            && dst.saturating_add(len as u64) <= out_len as u64
+        let mut rows = 0usize;
+        let mut first = RunRow::single(0, 0, 0);
+        let planned = for_each_chunk_row(
+            place,
+            &coords[i * rank..(i + 1) * rank],
+            image_bytes,
+            |row| {
+                if rows == 0 {
+                    first = row;
+                }
+                rows += 1;
+                Ok(())
+            },
+        );
+        if planned.is_ok()
+            && rows == 1
+            && first.n == 1
+            && first.src == 0
+            && first.len as u64 == image_bytes
+            && first.dst_end() <= out_len as u64
         {
-            wanted.push((dst as usize, i));
+            wanted.push((first.dst as usize, i));
         }
     }
     wanted.sort_unstable();
 
     let len = image_bytes as usize;
-    let mut rest: &'a mut [u8] = output;
+    let mut rest: &'a mut [MaybeUninit<u8>] = output;
     let mut base = 0usize;
     for (dst, i) in wanted {
         if dst < base {
@@ -4553,13 +5005,15 @@ fn carve_sinks<'a>(
 fn decompress_chunk_into(
     filters: Option<(&FilterPipeline, u32)>,
     raw: &[u8],
-    out: &mut [u8],
+    out: &mut [MaybeUninit<u8>],
 ) -> IoResult<usize> {
     match filters {
-        Some((pl, mask)) => Ok(filter::reverse_filters_masked_into(pl, raw, mask, out)?),
+        Some((pl, mask)) => Ok(filter::reverse_filters_masked_into_room(
+            pl, raw, mask, out,
+        )?),
         None => {
             let n = raw.len().min(out.len());
-            out[..n].copy_from_slice(&raw[..n]);
+            Byte::copy_in(&mut out[..n], &raw[..n]);
             Ok(raw.len())
         }
     }
@@ -4678,14 +5132,17 @@ fn read_and_decompress_chunks(
         // Run on rust-hdf5's private half-cores pool, not rayon's global pool;
         // fall back to serial if the pool could not be built, and for a batch
         // too small to repay entering it.
-        let pool = crate::parallel::io_pool().filter(|_| worth_parallel(&jobs));
-        let work: Vec<_> = jobs.into_iter().zip(sinks).collect();
-        match pool {
-            Some(pool) => pool.install(|| {
-                work.into_par_iter()
+        let parallel = worth_parallel(&jobs);
+        let mut work: Vec<_> = jobs.into_iter().zip(sinks).collect();
+        let pooled = parallel.then(|| {
+            crate::parallel::install(|| {
+                work.par_drain(..)
                     .map(&decode)
                     .collect::<IoResult<Vec<_>>>()
-            }),
+            })
+        });
+        match pooled.flatten() {
+            Some(decoded) => decoded,
             None => work.into_iter().map(decode).collect::<IoResult<Vec<_>>>(),
         }
     }
@@ -4710,15 +5167,18 @@ fn read_and_decompress_chunks(
                     None => Ok(ChunkDecoded::Absent),
                 }
             };
-        let work: Vec<_> = raws.into_iter().zip(sinks).collect();
+        let mut work: Vec<_> = raws.into_iter().zip(sinks).collect();
         // Fall back to serial if the private pool could not be built, and for
         // a batch too small to repay entering it.
-        match crate::parallel::io_pool().filter(|_| parallel) {
-            Some(pool) => pool.install(|| {
-                work.into_par_iter()
+        let pooled = parallel.then(|| {
+            crate::parallel::install(|| {
+                work.par_drain(..)
                     .map(&decode)
                     .collect::<IoResult<Vec<_>>>()
-            }),
+            })
+        });
+        match pooled.flatten() {
+            Some(decoded) => decoded,
             None => work.into_iter().map(decode).collect::<IoResult<Vec<_>>>(),
         }
     }
@@ -4936,10 +5396,11 @@ impl Hdf5Reader {
         messages: DatasetMessages,
         cache: Option<HeldChunkCache>,
         aliases: Vec<String>,
+        session: Option<std::sync::Arc<dyn SessionChunks>>,
     ) -> Option<usize> {
         let path = messages.name.clone();
         match Self::dataset_read_info(&self.handle, &self.meta.ctx, messages) {
-            Ok(info) => Some(self.datasets.push(key, info, cache, aliases)),
+            Ok(info) => Some(self.datasets.push(key, info, cache, aliases, session)),
             Err(why) => {
                 self.unreadable.insert(path, why);
                 None
@@ -5006,7 +5467,7 @@ impl Hdf5Reader {
         std::sync::Arc::make_mut(&mut self.group_aliases).extend(catalog.group_aliases);
         for ds in catalog.datasets {
             let key = DatasetKey::Header(ds.object_header_address);
-            self.datasets.push(key, ds, None, Vec::new());
+            self.datasets.push(key, ds, None, Vec::new(), None);
         }
         self.unreadable.extend(catalog.unreadable);
         self.unloaded.extend(catalog.unloaded);
@@ -5649,6 +6110,8 @@ impl Hdf5Reader {
             ),
             _ => None,
         };
+        let virtual_min_dims = (virtual_mappings.as_ref())
+            .map_or_else(MinDims::default, |list| MinDims::of(&list.mappings));
         Ok(DatasetReadInfo {
             name,
             object_header_address,
@@ -5662,6 +6125,7 @@ impl Hdf5Reader {
             alloc_time: fill.alloc_time,
             external_files,
             virtual_mappings,
+            virtual_min_dims,
         })
     }
 
@@ -6701,6 +7165,7 @@ impl Hdf5Reader {
             return Err(crate::io::IoError::NotFound(name.to_string()));
         };
         if let Some(info) = self.datasets.get(&path) {
+            check_open(info)?;
             return Ok(info);
         }
         if let Some(why) = self.unreadable.get(&path) {
@@ -7401,7 +7866,7 @@ impl Hdf5Reader {
         if !owner.datasets.virtual_grows(pos) {
             return Ok(found.read_view()?.dims(found.info()).to_vec());
         }
-        let open = owner.open_in_force(pos);
+        let open = owner.open_in_force(pos)?;
         Ok(owner.refresh_extent(self, pos, &open)?.dims.clone())
     }
 
@@ -7496,10 +7961,11 @@ impl Hdf5Reader {
     /// under `view`, in a read that began at `origin`.
     fn read_dataset_raw_at(&self, origin: &Self, pos: usize, view: &ReadView) -> IoResult<Vec<u8>> {
         let (datatype, total) = self.raw_size_and_datatype(pos, view);
-        read_image_into_new(crate::format::bytes::to_usize(total)?, |data| {
-            self.read_dataset_raw_into_unconverted(origin, pos, view, data, ReadDst::Fresh)?;
-            Self::apply_post_filter_conversion(data, datatype)
-        })
+        let mut data = read_image_into_new(crate::format::bytes::to_usize(total)?, |data| {
+            self.read_dataset_raw_into_unconverted(origin, pos, view, data, ReadDst::Fresh)
+        })?;
+        Self::apply_post_filter_conversion(&mut data, datatype)?;
+        Ok(data)
     }
 
     /// Read the full raw image of the dataset at `pos` into a caller-provided
@@ -7516,7 +7982,7 @@ impl Hdf5Reader {
         origin: &Self,
         pos: usize,
         view: &ReadView,
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
         dst: ReadDst,
     ) -> IoResult<()> {
         let (datatype, total) = self.raw_size_and_datatype(pos, view);
@@ -7527,9 +7993,9 @@ impl Hdf5Reader {
                 total
             )));
         }
-        self.read_dataset_raw_into_unconverted(origin, pos, view, out, dst)?;
-        Self::apply_post_filter_conversion(out, datatype)?;
-        Ok(())
+        Self::read_unpacked(out, datatype, dst, |out, dst| {
+            self.read_dataset_raw_into_unconverted(origin, pos, view, out, dst)
+        })
     }
 
     /// [`read_dataset_raw_into_at`](Self::read_dataset_raw_into_at) with `out`
@@ -7540,7 +8006,7 @@ impl Hdf5Reader {
         pos: usize,
         view: &ReadView,
         mem: &DatatypeMessage,
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
     ) -> IoResult<()> {
         let info = &self.datasets[pos];
         let dims = view.dims(info);
@@ -7560,7 +8026,8 @@ impl Hdf5Reader {
             dst: ReadDst::Fresh,
         };
         self.read_source_box_into(pos, &sel, &ToMemory::of(info, mem)?, out)?;
-        Self::apply_post_filter_conversion(out, mem)
+        // SAFETY: the read stored to every byte of `out`.
+        Self::apply_post_filter_conversion(unsafe { Byte::written_mut(out) }, mem)
     }
 
     /// What a write session stamps into the elements of the dataset at
@@ -7579,7 +8046,7 @@ impl Hdf5Reader {
         name: &str,
         base: u64,
         src_off: u64,
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
         dst: ReadDst,
         stamps: Option<&Stamps>,
     ) -> IoResult<()> {
@@ -7614,11 +8081,11 @@ impl Hdf5Reader {
         origin: &Self,
         pos: usize,
         view: &ReadView,
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
         dst: ReadDst,
     ) -> IoResult<()> {
         let info = &self.datasets[pos];
-        if read_unallocated(info, out, dst)? {
+        if !self.data_cached(pos) && read_unallocated(info, out, dst)? {
             return Ok(());
         }
 
@@ -7642,9 +8109,9 @@ impl Hdf5Reader {
                     self.dataset_stamps(pos),
                 )?;
             }
-            DataLayoutMessage::Compact { data } => {
+            DataLayoutMessage::Compact { data, .. } => {
                 let n = out.len().min(data.len());
-                out[..n].copy_from_slice(&data[..n]);
+                Byte::copy_in(&mut out[..n], &data[..n]);
                 if n < out.len() {
                     fill_tiled_into(&mut out[n..], fill.element()?);
                 }
@@ -7682,10 +8149,12 @@ impl Hdf5Reader {
 
     /// The live open of the dataset at `pos`, or — when it has none — one
     /// for this use alone under libhdf5's defaults, which nothing keeps.
-    fn open_in_force(&self, pos: usize) -> DatasetOpenToken {
-        self.opens
-            .live(self.datasets.key(pos))
-            .unwrap_or_else(|| DatasetOpen::new(DatasetAccess::default()))
+    fn open_in_force(&self, pos: usize) -> IoResult<DatasetOpenToken> {
+        if let Some(open) = self.opens.live(self.datasets.key(pos)) {
+            return Ok(open);
+        }
+        check_open(&self.datasets[pos])?;
+        Ok(DatasetOpen::new(DatasetAccess::default()))
     }
 
     /// Open `name` under `access`: put a new open in force, or — when the
@@ -7750,7 +8219,7 @@ impl Hdf5Reader {
     /// not resolve a virtual dataset's extent again; an open that holds none
     /// makes the space query h5py makes before its first read.
     fn read_view(&self, origin: &Self, pos: usize) -> IoResult<ReadView> {
-        let open = self.open_in_force(pos);
+        let open = self.open_in_force(pos)?;
         let extent = match open.extent() {
             None if self.datasets.virtual_grows(pos) => {
                 Some(self.refresh_extent(origin, pos, &open)?)
@@ -8158,6 +8627,11 @@ impl Hdf5Reader {
         let Some(pos) = reader.datasets.position(&path) else {
             return Ok(None);
         };
+        // A source whose open fails reads as missing in libhdf5 1.14.6
+        // (H5Dvirtual.c:900-910 at hdf5_1.14.6); 2.0 fails the read.
+        if check_open(&reader.datasets[pos]).is_err() {
+            return Ok(None);
+        }
         let view = reader.source_view(pos, outer)?;
         Ok(Some(OpenSource { reader, pos, view }))
     }
@@ -8209,7 +8683,7 @@ impl Hdf5Reader {
         pos: usize,
         sel: &SliceRead,
         mem: &DatatypeMessage,
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
     ) -> IoResult<()> {
         let &SliceRead {
             origin,
@@ -8236,9 +8710,7 @@ impl Hdf5Reader {
         // holds, as H5Dread keeps the caller's (H5Dscatgath.c:551-553,
         // H5Dvirtual.c:3438-3439 at eeba6ab8); a buffer allocated for this
         // read holds none to keep.
-        if dst == ReadDst::Fresh {
-            out.fill(0);
-        }
+        let out = dst.background(out);
         let fills_unmapped = info.fill != FillState::Undefined;
         let dims = view.dims(info);
         let element_size = mem.element_size() as u64;
@@ -8355,7 +8827,10 @@ impl Hdf5Reader {
             }
             read_placements(
                 SourceRead {
-                    read: |starts: &[u64], counts: &[u64], buf: &mut [u8], dst: ReadDst| {
+                    read: |starts: &[u64],
+                           counts: &[u64],
+                           buf: &mut [MaybeUninit<u8>],
+                           dst: ReadDst| {
                         let sel = SliceRead {
                             origin,
                             view: &src.view,
@@ -8408,28 +8883,25 @@ impl Hdf5Reader {
         pos: usize,
         sel: &SliceRead,
         to_memory: &ToMemory,
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
     ) -> IoResult<()> {
         let info = &self.datasets[pos];
+        check_source_box(info, sel.view.dims(info), sel.starts, sel.counts)?;
         let cast = match to_memory {
-            ToMemory::Virtual(mem) => {
-                check_box(sel.view.dims(info), sel.starts, sel.counts)?;
-                return self.read_virtual_into(pos, sel, mem, out);
-            }
-            ToMemory::Stored(None) => return self.read_slice_into_unconverted(pos, sel, out),
+            ToMemory::Virtual(mem) => return self.read_virtual_into(pos, sel, mem, out),
+            ToMemory::Stored(None) => return self.read_box_into_unconverted(pos, sel, out),
             ToMemory::Stored(Some(cast)) => cast,
         };
-        check_box(sel.view.dims(info), sel.starts, sel.counts)?;
         let stored_len = saturating_byte_len(sel.counts, info.datatype.element_size() as u64);
-        let mut stored = alloc_tiled_fill(crate::format::bytes::to_usize(stored_len)?, None)?;
-        if sel.dst == ReadDst::Fresh && !cast.writes_whole() {
-            out.fill(0);
-        }
+        let out = sel.dst.background(out);
         let sel = SliceRead {
             dst: ReadDst::Fresh,
             ..*sel
         };
-        self.read_slice_into_unconverted(pos, &sel, &mut stored)?;
+        let stored = read_image_into_new::<u8, _, _>(
+            crate::format::bytes::to_usize(stored_len)?,
+            |stored| self.read_box_into_unconverted(pos, &sel, stored),
+        )?;
         Ok(cast.apply(&stored, out)?)
     }
 
@@ -8450,6 +8922,23 @@ impl Hdf5Reader {
             apply_datatype_conversion(buffer, datatype)?;
         }
         Ok(())
+    }
+
+    /// `read` into `out`, a destination of kind `dst`, then the post-filter
+    /// conversion of `datatype` over it, which reads every byte it converts:
+    /// a read it follows defines them all ([`ReadDst::defined`]).
+    fn read_unpacked(
+        out: &mut [MaybeUninit<u8>],
+        datatype: &DatatypeMessage,
+        dst: ReadDst,
+        read: impl FnOnce(&mut [MaybeUninit<u8>], ReadDst) -> IoResult<()>,
+    ) -> IoResult<()> {
+        if !crate::format::nbit_scaleoffset::datatype_needs_bit_conversion(datatype) {
+            return read(out, dst);
+        }
+        read(out, dst.defined())?;
+        // SAFETY: the read defined every byte of `out`.
+        Self::apply_post_filter_conversion(unsafe { Byte::written_mut(out) }, datatype)
     }
 
     /// How many times a metadata load whose checksum fails is attempted
@@ -8561,7 +9050,12 @@ impl Hdf5Reader {
     /// to the target extent. Every byte of it is defined before this returns
     /// `Ok`: what no chunk covers is what a chunk not in the index reads as,
     /// laid by [`place_chunk_jobs`].
-    fn read_chunked(&self, pos: usize, req: ChunkReadRequest, output: &mut [u8]) -> IoResult<()> {
+    fn read_chunked(
+        &self,
+        pos: usize,
+        req: ChunkReadRequest,
+        output: &mut [MaybeUninit<u8>],
+    ) -> IoResult<()> {
         let view = self.chunk_index_view(pos)?.ok_or_else(|| {
             let name = &self.datasets[pos].name;
             crate::io::IoError::InvalidState(format!("dataset '{name}' is not chunked"))
@@ -8584,6 +9078,9 @@ impl Hdf5Reader {
             chunk_dims: view.chunk_dims(),
             element_size,
         };
+        if let Some(session) = self.datasets.session_chunks(pos) {
+            return self.read_session_chunks(pos, session, &view, req, &geo, output);
+        }
         if view.index_address() == UNDEF_ADDR || output.is_empty() {
             // Nothing stored or nothing wanted: the empty plan makes the
             // whole output fill.
@@ -8600,7 +9097,8 @@ impl Hdf5Reader {
                 // read would meet them in the file.
                 let mut at: Vec<u64> = ranges.iter().map(|r| r.start).collect();
                 'chunks: loop {
-                    if let Some(rec) = chunk_lookup::find(&self.handle, &view, blocks, &at)? {
+                    if let Some(rec) = chunk_lookup::find_stored(&self.handle, &view, blocks, &at)?
+                    {
                         let filtered = chunk_grid::chunk_pipeline(
                             req.pipeline,
                             skip_edges,
@@ -8636,6 +9134,140 @@ impl Hdf5Reader {
             Some(&cache.images),
             output,
         )
+    }
+
+    /// Whether the write session's cache holds chunks of the dataset at
+    /// `pos`, which `H5D__read` reads through though no storage is allocated
+    /// (`H5D__chunk_is_data_cached`, H5Dio.c:245-249 at eeba6ab8).
+    fn data_cached(&self, pos: usize) -> bool {
+        self.datasets
+            .session_chunks(pos)
+            .is_some_and(SessionChunks::holds_any)
+    }
+
+    /// [`Self::read_chunked`] of a write session's dataset through the
+    /// session's chunk cache, `session`: each chunk the read touches is served
+    /// by the cache, or, when it is stored, read whole and handed to the cache,
+    /// in row-major order, as `H5D__chunk_read` locks each chunk
+    /// (H5Dchunk.c:3129-3166 at eeba6ab8). A chunk neither held nor stored
+    /// reads as one not in the index, and is not cached.
+    fn read_session_chunks(
+        &self,
+        pos: usize,
+        session: &dyn SessionChunks,
+        view: &ChunkIndexView,
+        req: ChunkReadRequest,
+        geo: &ChunkOutputGeometry,
+        output: &mut [MaybeUninit<u8>],
+    ) -> IoResult<()> {
+        let ChunkReadRequest {
+            pipeline,
+            target,
+            fill,
+            fill_time,
+            dst,
+        } = req;
+        let dims = geo.dims;
+        let rank = dims.len();
+        let ranges = target.chunk_ranges(dims, geo.chunk_dims);
+        if output.is_empty() || ranges.iter().any(|r| r.is_empty()) {
+            return Ok(());
+        }
+        let skip_edges = self.datasets[pos].layout.dont_filter_partial_bound_chunks();
+        let zeros = vec![0u64; rank];
+        let place = ChunkPlacement::resolve(geo, target, &zeros);
+
+        let mut touched: Vec<(Vec<u64>, Option<ChunkReadJob>)> = Vec::new();
+        let mut gaps = false;
+        let index = (view.index_address() != UNDEF_ADDR)
+            .then(|| self.datasets.chunk_cache(pos, view.index_address()));
+        let mut at: Vec<u64> = ranges.iter().map(|r| r.start).collect();
+        'chunks: loop {
+            let rec = match &index {
+                Some(index) => index.with_blocks(|blocks| {
+                    chunk_lookup::find_stored(&self.handle, view, blocks, &at)
+                })?,
+                None => None,
+            };
+            let job = match rec {
+                Some(rec) => {
+                    let filtered = chunk_grid::chunk_pipeline(
+                        pipeline,
+                        skip_edges,
+                        dims,
+                        view.chunk_dims(),
+                        &at,
+                    )
+                    .is_some();
+                    Some(ChunkReadJob {
+                        addr: rec.addr,
+                        len: rec.read_len(filtered, view.chunk_bytes())?,
+                        filter_mask: filtered.then_some(rec.mask),
+                    })
+                }
+                None => {
+                    gaps |= !session.holds(&at);
+                    None
+                }
+            };
+            touched.push((at.clone(), job));
+            for d in (0..rank).rev() {
+                at[d] += 1;
+                if at[d] < ranges[d].end {
+                    continue 'chunks;
+                }
+                at[d] = ranges[d].start;
+            }
+            break;
+        }
+        // A chunk the cache lets go during the read is written, or was
+        // stored already, so only a chunk neither held nor stored leaves the
+        // fill showing.
+        if gaps {
+            Unwritten::missing_chunk(fill, fill_time)?.lay(output, dst);
+        }
+
+        let mut skipped: Vec<(usize, usize)> = Vec::new();
+        let mut jobs = Vec::new();
+        let mut admitted = Admitted {
+            session,
+            coords: std::collections::VecDeque::new(),
+        };
+        for (at, job) in touched {
+            let naccessed = ChunkOverlap::of(&place, &at).map_or(0, |o| o.bytes(geo.element_size));
+            let mut copy = |image: &[u8]| copy_chunk_runs(image, output, &place, &at, &mut skipped);
+            match session.read_cached(&at, naccessed, dims, &mut copy) {
+                Some(copied) => copied?,
+                None => {
+                    if let Some(job) = job {
+                        session.admit(&at, naccessed, dims);
+                        admitted.coords.push_back(at);
+                        jobs.push(Some(job));
+                    }
+                }
+            }
+        }
+        if !jobs.is_empty() {
+            let sinks = std::iter::repeat_with(|| ChunkSink::Staged)
+                .take(jobs.len())
+                .collect();
+            let decoded =
+                read_and_decompress_chunks(&self.handle, pipeline, jobs, sinks, geo.image_bytes())?;
+            let image_bytes = geo.image_bytes().unwrap_or(0);
+            for chunk in decoded {
+                let (ChunkDecoded::Image(image), Some(at)) = (chunk, admitted.coords.pop_front())
+                else {
+                    unreachable!("every admitted chunk is staged");
+                };
+                let copied = copy_chunk_runs(&image, output, &place, &at, &mut skipped);
+                session.loaded(&at, (image.len() as u64 == image_bytes).then_some(image));
+                copied?;
+            }
+        }
+        for (dst, len) in skipped {
+            fill_tiled_into(&mut output[dst..dst + len], fill.element()?);
+        }
+        Ok(())
     }
 
     /// The chunk index of the dataset at `pos`, as its catalog entry describes
@@ -8705,10 +9337,10 @@ impl Hdf5Reader {
 
         let raw = match &info.layout {
             _ if !external_files.is_empty() => self.read_dataset_raw_at(origin, pos, view)?,
-            DataLayoutMessage::Contiguous { address, size } if *address != UNDEF_ADDR => {
+            DataLayoutMessage::Contiguous { address, size, .. } if *address != UNDEF_ADDR => {
                 self.handle.read_at(*address, *size)?
             }
-            DataLayoutMessage::Compact { data } => data.clone(),
+            DataLayoutMessage::Compact { data, .. } => data.clone(),
             // Chunked storage, or a block never written, which reads as the
             // fill value.
             _ => self.read_dataset_raw_at(origin, pos, view)?,
@@ -8814,10 +9446,12 @@ impl Hdf5Reader {
         // The selection lands in the vector this returns:
         // `read_slice_into_unconverted` defines every byte of the buffer it is
         // handed, so there is nothing to zero first and nothing to copy after.
-        read_image_into_new::<u8, _, _>(crate::format::bytes::to_usize(out_bytes)?, |image| {
-            self.read_slice_into_unconverted(pos, &sel, image)?;
-            Self::apply_post_filter_conversion(image, datatype)
-        })
+        let mut image =
+            read_image_into_new::<u8, _, _>(crate::format::bytes::to_usize(out_bytes)?, |image| {
+                self.read_slice_into_unconverted(pos, &sel, image)
+            })?;
+        Self::apply_post_filter_conversion(&mut image, datatype)?;
+        Ok(image)
     }
 
     /// Read a hyperslab of the dataset at `pos` straight into a
@@ -8828,7 +9462,12 @@ impl Hdf5Reader {
     /// [`read_slice`](Self::read_slice) and the zero-copy entry point for
     /// reading a selection directly into a pinned/registered host buffer for an
     /// H2D transfer. `sel.dst` is the caller's destination fact ([`ReadDst`]).
-    fn read_slice_into_at(&self, pos: usize, sel: &SliceRead, out: &mut [u8]) -> IoResult<()> {
+    fn read_slice_into_at(
+        &self,
+        pos: usize,
+        sel: &SliceRead,
+        out: &mut [MaybeUninit<u8>],
+    ) -> IoResult<()> {
         let (datatype, out_bytes) = self.slice_size_and_datatype(pos, sel)?;
         if out.len() as u64 != out_bytes {
             return Err(crate::io::IoError::InvalidState(format!(
@@ -8837,9 +9476,9 @@ impl Hdf5Reader {
                 out_bytes
             )));
         }
-        self.read_slice_into_unconverted(pos, sel, out)?;
-        Self::apply_post_filter_conversion(out, datatype)?;
-        Ok(())
+        Self::read_unpacked(out, datatype, sel.dst, |out, dst| {
+            self.read_slice_into_unconverted(pos, &SliceRead { dst, ..*sel }, out)
+        })
     }
 
     /// [`read_slice_into_at`](Self::read_slice_into_at) with `out` holding
@@ -8849,7 +9488,7 @@ impl Hdf5Reader {
         pos: usize,
         sel: &SliceRead,
         mem: &DatatypeMessage,
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
     ) -> IoResult<()> {
         let info = &self.datasets[pos];
         check_hyperslab(sel.view.dims(info), sel.starts, sel.counts)?;
@@ -8861,8 +9500,10 @@ impl Hdf5Reader {
                 out_bytes
             )));
         }
-        self.read_source_box_into(pos, sel, &ToMemory::of(info, mem)?, out)?;
-        Self::apply_post_filter_conversion(out, mem)
+        let to_memory = ToMemory::of(info, mem)?;
+        Self::read_unpacked(out, mem, sel.dst, |out, dst| {
+            self.read_source_box_into(pos, &SliceRead { dst, ..*sel }, &to_memory, out)
+        })
     }
 
     /// Logical byte size of a hyperslab (`product(counts) * element_size`) with
@@ -8901,7 +9542,20 @@ impl Hdf5Reader {
         &self,
         pos: usize,
         sel: &SliceRead,
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
+    ) -> IoResult<()> {
+        let info = &self.datasets[pos];
+        check_box(sel.view.dims(info), sel.starts, sel.counts)?;
+        self.read_box_into_unconverted(pos, sel, out)
+    }
+
+    /// [`read_slice_into_unconverted`](Self::read_slice_into_unconverted)
+    /// of a box the caller has checked.
+    fn read_box_into_unconverted(
+        &self,
+        pos: usize,
+        sel: &SliceRead,
+        out: &mut [MaybeUninit<u8>],
     ) -> IoResult<()> {
         let &SliceRead {
             view,
@@ -8916,8 +9570,7 @@ impl Hdf5Reader {
         let fill = &info.fill;
         let external_files = &info.external_files;
 
-        check_box(dims, starts, counts)?;
-        if read_unallocated(info, out, dst)? {
+        if !self.data_cached(pos) && read_unallocated(info, out, dst)? {
             return Ok(());
         }
 
@@ -8945,45 +9598,31 @@ impl Hdf5Reader {
                 )?;
             }
             DataLayoutMessage::Contiguous { address, .. } => {
-                // Read each maximal contiguous run straight into `out`.
-                // Trailing full-selected dimensions coalesce, so a slice
-                // like `[:, r0:r1, :]` of `[nproj, nz, nx]` becomes `nproj`
-                // reads of `(r1-r0)*nx` elements instead of `nproj*(r1-r0)`
-                // per-`nx`-row reads. The 1-D case folds to a single run.
-                // The runs cover the whole selection, so every byte of `out`
-                // is written.
+                // Read the selection's maximal contiguous runs through a
+                // sieve. Trailing full-selected dimensions coalesce, so a
+                // slice like `[:, r0:r1, :]` of `[nproj, nz, nx]` becomes
+                // `nproj` runs of `(r1-r0)*nx` elements instead of
+                // `nproj*(r1-r0)` per-`nx`-row runs. The 1-D case folds to a
+                // single run. The runs cover the whole selection, so every
+                // byte of `out` is written.
                 let stamps = self.dataset_stamps(pos);
-                for_each_contiguous_run(
-                    dims,
-                    starts,
-                    counts,
-                    element_size,
-                    |src_off, out_off, len| {
-                        self.read_contiguous_run(
-                            &info.name,
-                            *address,
-                            src_off,
-                            &mut out[out_off..out_off + len],
-                            dst,
-                            stamps,
-                        )
-                    },
-                )?;
+                let read = |at: u64, into: &mut [MaybeUninit<u8>], dst: ReadDst| {
+                    self.read_contiguous_run(&info.name, *address, at, into, dst, stamps)
+                };
+                let lender = stamps.is_none().then_some(Lender {
+                    handle: &self.handle,
+                    base: *address,
+                });
+                let mut sieve = Sieve::new(read, lender, out, dst);
+                for_each_contiguous_row(dims, starts, counts, element_size, |row| sieve.push(row))?;
+                sieve.flush()?;
             }
-            DataLayoutMessage::Compact { data } => {
+            DataLayoutMessage::Compact { data, .. } => {
                 // Same coalesced geometry, copying from the in-memory full
                 // dataset instead of reading from the file.
-                for_each_contiguous_run(
-                    dims,
-                    starts,
-                    counts,
-                    element_size,
-                    |src_off, out_off, len| {
-                        let src = crate::format::bytes::to_usize(src_off)?;
-                        out[out_off..out_off + len].copy_from_slice(&data[src..src + len]);
-                        Ok(())
-                    },
-                )?;
+                for_each_contiguous_row(dims, starts, counts, element_size, |row| {
+                    copy_row(out, data, &row)
+                })?;
             }
             DataLayoutMessage::ChunkedV3 { .. } | DataLayoutMessage::ChunkedV4 { .. } => {
                 // Only the chunks overlapping the selection are looked up and
@@ -9043,7 +9682,7 @@ impl Hdf5Reader {
         pos: usize,
         view: &ReadView,
         hyperslab: &RegularHyperslab,
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
     ) -> IoResult<()> {
         let RegularHyperslab { count, block, .. } = hyperslab;
         let info = &self.datasets[pos];
@@ -9094,7 +9733,7 @@ impl Hdf5Reader {
         // target selection may legitimately leave elements untouched, so it
         // carries no whole-output guarantee of its own: zero first, exactly
         // as the allocating form always did.
-        fill_tiled_into(out, None);
+        let out = Byte::init(out);
         let (mut placements, mut words) = (Vec::new(), Vec::new());
         place_in_region(
             &dst_sel.resolve(&out_dims)?,
@@ -9106,7 +9745,10 @@ impl Hdf5Reader {
         )?;
         read_placements(
             SourceRead {
-                read: |starts: &[u64], counts: &[u64], buf: &mut [u8], dst: ReadDst| {
+                read: |starts: &[u64],
+                       counts: &[u64],
+                       buf: &mut [MaybeUninit<u8>],
+                       dst: ReadDst| {
                     let sel = SliceRead {
                         origin,
                         view,
@@ -9157,7 +9799,7 @@ impl Hdf5Reader {
         pos: usize,
         view: &ReadView,
         points: &[Vec<u64>],
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
         dst: ReadDst,
     ) -> IoResult<()> {
         let info = &self.datasets[pos];
@@ -9191,18 +9833,20 @@ impl Hdf5Reader {
                 points.len() * es
             )));
         }
-        for (i, (starts, counts)) in boxes.iter().enumerate() {
-            let sel = SliceRead {
-                origin,
-                view,
-                starts,
-                counts,
-                depth: 0,
-                dst,
-            };
-            self.read_slice_into_unconverted(pos, &sel, &mut out[i * es..(i + 1) * es])?;
-        }
-        Self::apply_post_filter_conversion(out, datatype)
+        Self::read_unpacked(out, datatype, dst, |out, dst| {
+            for (i, (starts, counts)) in boxes.iter().enumerate() {
+                let sel = SliceRead {
+                    origin,
+                    view,
+                    starts,
+                    counts,
+                    depth: 0,
+                    dst,
+                };
+                self.read_slice_into_unconverted(pos, &sel, &mut out[i * es..(i + 1) * es])?;
+            }
+            Ok(())
+        })
     }
 
     /// Read one chunk's raw (still-filtered) bytes and its filter mask —
@@ -9232,7 +9876,9 @@ impl Hdf5Reader {
         name: &str,
         chunk_coords: &[u64],
     ) -> IoResult<Option<(Vec<u8>, u32)>> {
-        let Located { owner, pos, .. } = self.locate(name)?;
+        let found = self.locate(name)?;
+        found.opened_info()?;
+        let Located { owner, pos, .. } = found;
         let view = owner.chunk_index_view(pos)?.ok_or_else(|| {
             crate::io::IoError::InvalidState(format!("dataset '{name}' is not chunked"))
         })?;
@@ -9700,7 +10346,7 @@ fn stamp(bytes: &mut [u8], stamps: &Stamps) -> IoResult<()> {
 
 /// Lay the part of each stamp that falls in `run`, which holds the image's
 /// bytes from `src_off`, over it.
-fn stamp_run(run: &mut [u8], src_off: u64, stamps: &Stamps) -> IoResult<()> {
+fn stamp_run(run: &mut [MaybeUninit<u8>], src_off: u64, stamps: &Stamps) -> IoResult<()> {
     let patches = stamps
         .as_ref()
         .map_err(|reason| crate::io::IoError::InvalidState(reason.clone()))?;
@@ -9710,8 +10356,10 @@ fn stamp_run(run: &mut [u8], src_off: u64, stamps: &Stamps) -> IoResult<()> {
         let to = (*at + image.len() as u64).min(end);
         if from < to {
             use crate::format::bytes::to_usize;
-            run[to_usize(from - src_off)?..to_usize(to - src_off)?]
-                .copy_from_slice(&image[to_usize(from - at)?..to_usize(to - at)?]);
+            Byte::copy_in(
+                &mut run[to_usize(from - src_off)?..to_usize(to - src_off)?],
+                &image[to_usize(from - at)?..to_usize(to - at)?],
+            );
         }
     }
     Ok(())
@@ -10208,11 +10856,9 @@ mod tests {
         /// with it: its stored bytes are the dataset's bytes, so a partial
         /// read has nothing to inflate and nothing to save by inflating once.
         ///
-        /// A single-column selection is the case that bites. Its runs are one
-        /// element each, far too many for a positioned read apiece, so
-        /// `read_chunk_runs_into` declines and every chunk really is read and
-        /// materialized whole — leaving an image the cache would take if it
-        /// were offered one.
+        /// A single-column selection is the case that would bite: it leaves
+        /// every chunk it touches partly unconsumed, which is what makes a
+        /// filtered chunk's image worth keeping.
         #[test]
         fn an_unfiltered_partial_read_keeps_nothing() {
             let path = dataset_2d("images_plain", 256, 256, [64, 64], false);
@@ -10377,7 +11023,8 @@ mod tests {
                 },
                 &geo,
                 None,
-                &mut out,
+                // SAFETY: a read stores only bytes.
+                unsafe { Byte::as_uninit(&mut out) },
             )
             .unwrap();
             (path, out)
@@ -10457,7 +11104,7 @@ mod tests {
                 chunk_dims: &chunks,
                 element_size: 1,
             };
-            let run = |out: &mut [u8]| {
+            let run = |out: &mut [MaybeUninit<u8>]| {
                 place_chunk_jobs(
                     &handle,
                     vec![job(0, 4), job(u64::MAX - 1, 4)],
@@ -10474,7 +11121,7 @@ mod tests {
                     out,
                 )
             };
-            let mut out = vec![0xAAu8; 8];
+            let mut out = vec![MaybeUninit::new(0xAA); 8];
             run(&mut out).expect_err("a read at u64::MAX - 1 cannot succeed");
             let _ = std::fs::remove_file(path);
         }
@@ -11125,6 +11772,46 @@ mod tests {
             "unexpected error: {err}"
         );
     }
+
+    /// A [`Sieve`] shares a read between runs only where that costs less
+    /// than reading each ([`worth_joining`]): runs just inside the line come
+    /// in one read, runs on it in one read each, and both land where they go.
+    #[test]
+    fn a_sieve_shares_a_read_only_inside_the_pread_cost() {
+        let file: Vec<u8> = (0..1u32 << 20).map(|i| (i * 7 + i / 251) as u8).collect();
+        for (gap, shared) in [(PREAD_COST_BYTES - 5, true), (PREAD_COST_BYTES - 4, false)] {
+            let row = RunRow {
+                dst: 0,
+                src: 3,
+                len: 8,
+                n: 16,
+                dst_step: 8,
+                src_step: 8 + gap,
+            };
+            let mut reads = Vec::new();
+            let mut out = vec![0u8; 128];
+            let read = |at: u64, into: &mut [MaybeUninit<u8>], _: ReadDst| {
+                reads.push(into.len());
+                let at = at as usize;
+                Byte::copy_in(into, &file[at..at + into.len()]);
+                Ok(())
+            };
+            // SAFETY: a read stores only bytes.
+            let room = unsafe { Byte::as_uninit(&mut out) };
+            let mut sieve = Sieve::new(read, None, room, ReadDst::Fresh);
+            sieve.push(row).unwrap();
+            sieve.flush().unwrap();
+            drop(sieve);
+            let want: Vec<u8> = (0..16)
+                .flat_map(|k| {
+                    let at = (3 + k * (8 + gap)) as usize;
+                    file[at..at + 8].to_vec()
+                })
+                .collect();
+            assert_eq!(out, want, "gap {gap}");
+            assert_eq!(reads.len(), if shared { 1 } else { 16 }, "gap {gap}");
+        }
+    }
 }
 
 #[cfg(test)]
@@ -11236,8 +11923,6 @@ mod h5py_debug_tests {
     // still runs in environments without it.
     // ====================================================================
 
-    const TEST_PYTHON: &str = "/Users/stevek/mamba/envs/bs2026.1/bin/python";
-
     /// Per-call unique temp path (PID + atomic counter) to avoid collisions
     /// across concurrent test runs.
     fn temp_path(name: &str) -> std::path::PathBuf {
@@ -11255,14 +11940,14 @@ mod h5py_debug_tests {
     /// Run a Python snippet to generate a fixture; returns false if Python
     /// is unavailable so the caller can skip the test.
     fn gen_fixture(script: &str) -> bool {
-        if !std::path::Path::new(TEST_PYTHON).exists() {
+        let Some(py) = crate::test_python::pythons("the h5py fixture")
+            .into_iter()
+            .next()
+        else {
             return false;
-        }
-        let status = std::process::Command::new(TEST_PYTHON)
-            .arg("-c")
-            .arg(script)
-            .status();
-        matches!(status, Ok(s) if s.success())
+        };
+        crate::test_python::run_python(&py, &["-c".as_ref(), script.as_ref()]);
+        true
     }
 
     #[test]
@@ -11686,7 +12371,7 @@ mod open_registry_tests {
         for i in 1..10_000 {
             drop(registry.join_or_register(DatasetKey::Session(i), &access));
         }
-        let kept = registry.0.read().unwrap().by_key.len();
+        let kept = registry.opens.read().unwrap().by_key.len();
         assert!(
             kept <= Opens::FLOOR,
             "{kept} entries kept for one live open"

@@ -8,29 +8,14 @@
 //! and 2.0 both have it. Fixtures from `fixtures/gen_zero_axis_extent.py`;
 //! the h5py read-backs skip without an interpreter.
 
+pub mod common;
+
 use rust_hdf5::swmr::SwmrFileWriter;
 use rust_hdf5::H5File;
 
 const FIXTURE: &str = "tests/fixtures/zero_axis_extent.h5";
 const FIXTURE_LATEST: &str = "tests/fixtures/zero_axis_extent_latest.h5";
 const G: u64 = 1 << 32;
-
-const TEST_PYTHONS: [&str; 3] = [
-    "/Users/stevek/mamba/envs/bs2026.1/bin/python",
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
-
-fn pythons() -> Vec<String> {
-    let candidates: Vec<String> = match std::env::var("RUST_HDF5_TEST_PYTHON") {
-        Ok(p) => vec![p],
-        Err(_) => TEST_PYTHONS.iter().map(|p| p.to_string()).collect(),
-    };
-    candidates
-        .into_iter()
-        .filter(|c| std::path::Path::new(c).exists())
-        .collect()
-}
 
 fn scratch(test: &str) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -51,7 +36,7 @@ fn h5py_reads_empty(path: &std::path::Path, datasets: &[(&str, &[u64])]) {
             format!("('{n}', ({},))", dims.join(", "))
         })
         .collect();
-    for py in pythons() {
+    for py in common::pythons("the h5py zero-axis read-back") {
         let script = format!(
             "import h5py, numpy as np\n\
              with h5py.File(r'{}', 'r') as f:\n\
@@ -63,15 +48,7 @@ fn h5py_reads_empty(path: &std::path::Path, datasets: &[(&str, &[u64])]) {
             path.display(),
             expected.join(", ")
         );
-        let out = std::process::Command::new(&py)
-            .args(["-I", "-c", &script])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        common::run_python(&py, |c| c.args(["-c", &script]));
     }
 }
 

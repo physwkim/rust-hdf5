@@ -5,7 +5,7 @@
 //! so one type's free can free the next. libhdf5 1.14.6 and 2.0 leave "t"
 //! with 2 links. Fixtures from `fixtures/gen_type_free.py`.
 
-mod common;
+pub mod common;
 
 use std::path::{Path, PathBuf};
 
@@ -28,7 +28,7 @@ fn copy(fixture: &str, label: &str) -> PathBuf {
 
 /// The link count libhdf5's h5ls reads for `name`.
 fn links(path: &Path, name: &str) -> Option<String> {
-    let h5ls = common::h5_tool("", "h5ls")?;
+    let h5ls = common::h5_tool("h5ls")?;
     let out = std::process::Command::new(h5ls)
         .arg("-v")
         .arg(format!("{}/{name}", path.display()))
@@ -36,9 +36,9 @@ fn links(path: &Path, name: &str) -> Option<String> {
         .unwrap();
     let text = String::from_utf8_lossy(&out.stdout);
     assert!(out.status.success(), "{name}: {text}");
-    text.lines()
-        .find_map(|l| l.trim().strip_prefix("Links:"))
-        .map(|n| n.trim().to_string())
+    let count = text.lines().find_map(|l| l.trim().strip_prefix("Links:"));
+    let count = count.unwrap_or_else(|| panic!("{name}: {text}"));
+    Some(count.trim().to_string())
 }
 
 /// A session on a copy of `fixture` deleting `names`: the copy, the free

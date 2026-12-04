@@ -8,13 +8,11 @@
 //! it and as its object header stores it, before and after a read-write
 //! reopen.
 
+pub mod common;
+
 use rust_hdf5::{H5Dataset, H5File, Selection};
 
 const FIXTURE: &str = "tests/fixtures/null_dataspace_layouts.h5";
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 const LAYOUTS: [&str; 4] = ["contiguous", "compact", "external", "virtual"];
 
 struct Scratch(std::path::PathBuf);
@@ -86,19 +84,8 @@ with h5py.File(sys.argv[1], "r") as f:
 print(json.dumps(out, sort_keys=True))
 "#;
 
-fn describe(py: &str, path: &str) -> String {
-    let mut args = vec!["-I", "-c", DESCRIBE, path];
-    args.extend(LAYOUTS);
-    let out = std::process::Command::new(py)
-        .args(&args)
-        .output()
-        .expect("failed to spawn python");
-    assert!(
-        out.status.success(),
-        "{py} on {path}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap()
+fn describe(py: &std::path::Path, path: &str) -> String {
+    common::run_python(py, |c| c.args(["-c", DESCRIBE, path]).args(LAYOUTS))
 }
 
 fn reads_as_null(file: &H5File, name: &str) {
@@ -158,17 +145,10 @@ fn the_builder_gives_a_null_dataspace_each_layout_libhdf5_does() {
 
     let ours_reopened = reopened(ours.path(), "ours_reopened");
     let theirs_reopened = reopened(FIXTURE, "theirs_reopened");
-    let found: Vec<_> = PYTHONS
-        .iter()
-        .filter(|p| std::path::Path::new(p).exists())
-        .collect();
-    if found.is_empty() {
-        eprintln!("skipping the libhdf5 comparison: no pinned python present");
-    }
-    for py in found {
-        let theirs = describe(py, FIXTURE);
+    for py in common::pythons("the libhdf5 comparison") {
+        let theirs = describe(&py, FIXTURE);
         for path in [ours.path(), ours_reopened.path(), theirs_reopened.path()] {
-            assert_eq!(describe(py, path), theirs, "{py} on {path}");
+            assert_eq!(describe(&py, path), theirs, "{} on {path}", py.display());
         }
     }
 }

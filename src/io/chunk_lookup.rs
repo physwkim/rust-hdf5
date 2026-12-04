@@ -208,18 +208,57 @@ pub(crate) fn find(
     blocks: &mut BlockCache,
     coords: &[u64],
 ) -> IoResult<Option<ChunkRecord>> {
-    if let IndexKind::SingleChunk(_) = view.kind {
-        chunk_grid::check_rank(view.grid.len(), coords)?;
-        if coords.iter().any(|&c| c != 0) {
-            return Err(IoError::InvalidState(format!(
-                "chunk coordinates {coords:?} are outside the chunk grid (0..1): this \
-                 dataset has a single-chunk index"
-            )));
-        }
-    } else {
-        chunk_grid::check_coords(&view.grid, view.max_dims.as_deref(), coords)?;
+    check_slot(view, coords)?;
+    chunk_grid::check_coords(&view.grid, view.max_dims.as_deref(), coords)?;
+    if !view.within_extent(coords) {
+        return Ok(None);
     }
-    if view.addr == UNDEF_ADDR || !view.within_extent(coords) {
+    lookup(handle, view, blocks, coords)
+}
+
+/// The chunk the index records at grid `coords`, wherever the extent ends,
+/// as `H5D__chunk_lookup` answers a read (H5Dchunk.c:4054 at eeba6ab8).
+///
+/// `Err` where the index has no slot to answer from: a single-chunk index
+/// off its one chunk, an array index past its grid along a bounded
+/// dimension, where libhdf5 reads another chunk's slot or past the index. A
+/// B-tree is keyed by coordinates and holds no chunk there.
+pub(crate) fn find_stored(
+    handle: &FileHandle,
+    view: &ChunkIndexView,
+    blocks: &mut BlockCache,
+    coords: &[u64],
+) -> IoResult<Option<ChunkRecord>> {
+    check_slot(view, coords)?;
+    lookup(handle, view, blocks, coords)
+}
+
+fn check_slot(view: &ChunkIndexView, coords: &[u64]) -> IoResult<()> {
+    match view.kind {
+        IndexKind::SingleChunk(_) => {
+            chunk_grid::check_rank(view.grid.len(), coords)?;
+            if coords.iter().any(|&c| c != 0) {
+                return Err(IoError::InvalidState(format!(
+                    "chunk coordinates {coords:?} are outside the chunk grid (0..1): this \
+                     dataset has a single-chunk index"
+                )));
+            }
+            Ok(())
+        }
+        IndexKind::BTreeV1 | IndexKind::BTreeV2 => chunk_grid::check_rank(view.grid.len(), coords),
+        IndexKind::Implicit | IndexKind::FixedArray | IndexKind::ExtensibleArray => {
+            chunk_grid::check_coords(&view.grid, view.max_dims.as_deref(), coords)
+        }
+    }
+}
+
+fn lookup(
+    handle: &FileHandle,
+    view: &ChunkIndexView,
+    blocks: &mut BlockCache,
+    coords: &[u64],
+) -> IoResult<Option<ChunkRecord>> {
+    if view.addr == UNDEF_ADDR {
         return Ok(None);
     }
     let record = handle.load_metadata(|| match &view.kind {

@@ -42,7 +42,7 @@ macro_rules! image_type {
         #[repr(transparent)]
         struct $name([u8; $size]);
 
-        impl H5Type for $name {
+        unsafe impl H5Type for $name {
             fn hdf5_type() -> DatatypeMessage {
                 $type
             }
@@ -159,6 +159,29 @@ fn a_virtual_source_converts_to_the_virtual_array_as_libhdf5_does() {
     }
 }
 
+/// What a typed write stores for `name`: libhdf5's bytes, except where
+/// `H5T__conv_struct`'s subset copy (H5Tconv_compound.c:823-833 at eeba6ab8)
+/// carries the caller's `xy` padding, 0xaa, into 4..8 of each `xyz` written.
+/// The crate reads no byte `T::hdf5_type()` leaves undescribed, so it stores
+/// zeros there.
+fn written(fx: &H5File, name: &str) -> Vec<u8> {
+    let mut want = fx.dataset(name).unwrap().read_raw_bytes().unwrap();
+    if name.ends_with("_xy_2_as_xyz_c2") {
+        let from = if name.starts_with("s_") { 2 } else { 0 };
+        for xyz in want
+            .as_chunks_mut::<48>()
+            .0
+            .iter_mut()
+            .skip(from)
+            .flat_map(|e| e.as_chunks_mut::<24>().0)
+        {
+            assert_eq!(xyz[4..8], [0xaa; 4], "{name}");
+            xyz[4..8].fill(0);
+        }
+    }
+    want
+}
+
 #[test]
 fn a_typed_write_converts_into_the_stored_array_as_libhdf5_does() {
     let fx = H5File::open(FIXTURE).unwrap();
@@ -174,7 +197,7 @@ fn a_typed_write_converts_into_the_stored_array_as_libhdf5_does() {
             let name = format!("{p}_{s}_as_{d}");
             assert_eq!(
                 out.dataset(&name).unwrap().read_raw_bytes().unwrap(),
-                fx.dataset(&name).unwrap().read_raw_bytes().unwrap(),
+                written(&fx, &name),
                 "{name}"
             );
         }

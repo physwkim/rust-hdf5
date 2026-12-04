@@ -7,13 +7,11 @@
 //! open them and as their fill messages are stored, before and after a
 //! read-write reopen.
 
+pub mod common;
+
 use rust_hdf5::dataset::{FillTime, FillValue};
 use rust_hdf5::{H5File, LibverBound, Selection};
 
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 const LAYOUTS: [&str; 4] = ["contiguous", "compact", "external", "virtual"];
 const FILLS: [&str; 4] = ["value", "alloc", "never", "value_never"];
 const BOUNDS: [(&str, LibverBound); 2] = [
@@ -93,19 +91,9 @@ with h5py.File(sys.argv[1], "r") as f:
               isinstance(f[name][()], h5py.Empty))
 "#;
 
-fn describe(py: &str, path: &str) -> String {
+fn describe(py: &std::path::Path, path: &str) -> String {
     let names: Vec<String> = names().map(|(n, _)| n).collect();
-    let out = std::process::Command::new(py)
-        .args(["-I", "-c", DESCRIBE, path])
-        .args(&names)
-        .output()
-        .expect("failed to spawn python");
-    assert!(
-        out.status.success(),
-        "{py} on {path}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap()
+    common::run_python(py, |c| c.args(["-c", DESCRIBE, path]).args(&names))
 }
 
 /// A read-write copy of `path`, opened and closed by the crate.
@@ -177,17 +165,10 @@ fn the_builder_gives_a_null_dataspace_the_fill_libhdf5_does() {
         let theirs = fixture(bound);
         let ours_reopened = reopened(ours.path(), &format!("{bound}_ours_reopened"));
         let theirs_reopened = reopened(&theirs, &format!("{bound}_theirs_reopened"));
-        let found: Vec<_> = PYTHONS
-            .iter()
-            .filter(|p| std::path::Path::new(p).exists())
-            .collect();
-        if found.is_empty() {
-            eprintln!("skipping the libhdf5 comparison: no pinned python present");
-        }
-        for py in found {
-            let expected = describe(py, &theirs);
+        for py in common::pythons("the libhdf5 comparison") {
+            let expected = describe(&py, &theirs);
             for path in [ours.path(), ours_reopened.path(), theirs_reopened.path()] {
-                assert_eq!(describe(py, path), expected, "{py} on {path}");
+                assert_eq!(describe(&py, path), expected, "{} on {path}", py.display());
             }
         }
     }

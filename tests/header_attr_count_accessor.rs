@@ -8,6 +8,8 @@
 //! named-datatype case is read-only in this crate's writer, so it goes
 //! through an h5py fixture like the crate's other read-parity tests.
 
+pub mod common;
+
 use std::path::PathBuf;
 
 use rust_hdf5::H5File;
@@ -140,40 +142,17 @@ fn empty_group_header_attr_count_is_zero() {
 // fixture, matching the idiom `tests/catalog_read_parity.rs` uses for the
 // same reason.
 
-const PINNED_PYTHON: &str = "/home/stevek/micromamba/envs/tomo/bin/python";
-
-fn python() -> Option<&'static str> {
-    static PY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    PY.get_or_init(|| {
-        let candidate = std::env::var("RUST_HDF5_TEST_PYTHON")
-            .or_else(|_| std::env::var("RUST_HDF5_ORACLE_PYTHON"))
-            .unwrap_or_else(|_| PINNED_PYTHON.to_string());
-        if std::path::Path::new(&candidate).exists() {
-            Some(candidate)
-        } else {
-            eprintln!("skipping h5py fixture test: {candidate} not present");
-            None
-        }
-    })
-    .as_deref()
+fn python() -> Option<PathBuf> {
+    common::pythons("h5py fixture test").into_iter().next()
 }
 
-fn h5py_write(py: &str, path: &std::path::Path, body: &str) {
+fn h5py_write(py: &std::path::Path, path: &std::path::Path, body: &str) {
     let script = format!(
         "import h5py, numpy as np\nPATH = r'{}'\n{}\n",
         path.display(),
         body
     );
-    let status = std::process::Command::new(py)
-        .arg("-c")
-        .arg(&script)
-        .status()
-        .expect("failed to spawn python");
-    assert!(
-        status.success(),
-        "h5py fixture generation failed for {}",
-        path.display()
-    );
+    common::run_python(py, |c| c.arg("-c").arg(&script));
 }
 
 #[test]
@@ -181,7 +160,7 @@ fn named_datatype_header_attr_count_matches_the_listing() {
     let Some(py) = python() else { return };
     let path = unique_tmp("named_datatype");
     h5py_write(
-        py,
+        &py,
         &path,
         "with h5py.File(PATH, 'w') as f:\n\
          \x20   f['t'] = np.dtype('<f8')\n\
@@ -202,7 +181,7 @@ fn named_datatype_header_attr_count_matches_the_listing_when_dense() {
     let Some(py) = python() else { return };
     let path = unique_tmp("named_datatype_dense");
     h5py_write(
-        py,
+        &py,
         &path,
         "with h5py.File(PATH, 'w', libver='latest') as f:\n\
          \x20   f['t'] = np.dtype('<i4')\n\

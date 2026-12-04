@@ -4,7 +4,7 @@
 //! in the parent block or the heap header (`tests/fixtures/gen_filtered_links.c`).
 #![cfg(feature = "deflate")]
 
-mod common;
+pub mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -19,21 +19,6 @@ use rust_hdf5::format::{BlockReader, FormatContext, FormatResult};
 use rust_hdf5::{H5File, LinkClass};
 
 const FIXTURE: &[u8] = include_bytes!("fixtures/filtered_links.h5");
-
-const TEST_PYTHONS: [&str; 2] = [
-    "/Users/stevek/mamba/envs/bs2026.1/bin/python",
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-];
-
-fn python() -> Option<String> {
-    match std::env::var("RUST_HDF5_TEST_PYTHON") {
-        Ok(p) => Some(p),
-        Err(_) => TEST_PYTHONS
-            .iter()
-            .find(|p| Path::new(p).exists())
-            .map(|p| p.to_string()),
-    }
-}
 
 fn fixture_copy(label: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -143,8 +128,8 @@ fn a_read_write_session_keeps_filtered_groups_readable() {
     add_item_040(&path);
     assert_fixture_links(&H5File::open(&path).unwrap(), &items(41));
 
-    if let Some(py) = python() {
-        if let Some(h5dump) = common::h5_tool(&py, "h5dump") {
+    if let Some(py) = common::pythons("h5py cross-check").into_iter().next() {
+        if let Some(h5dump) = common::h5_tool("h5dump") {
             let out = std::process::Command::new(h5dump)
                 .args(["-H", path.to_str().unwrap()])
                 .output()
@@ -162,15 +147,7 @@ fn a_read_write_session_keeps_filtered_groups_readable() {
              assert f['huge'].get('long', getlink=True).path == '/' + 'a' * 4999\n",
             path.display()
         );
-        let out = std::process::Command::new(&py)
-            .args(["-c", &script])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        common::run_python(&py, |c| c.args(["-c", &script]));
     }
     std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
 }

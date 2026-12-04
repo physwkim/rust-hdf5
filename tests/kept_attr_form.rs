@@ -5,15 +5,11 @@
 //! attributes plus one stay compact. Fixture from
 //! `fixtures/gen_kept_attr_form.py`, whose report this reads.
 
+pub mod common;
+
 use std::path::Path;
 
 use rust_hdf5::H5File;
-
-/// libhdf5 1.14.6, then 2.0; one that is absent is skipped.
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 
 #[test]
 fn a_kept_set_its_header_does_not_count_stays_compact_past_max_compact() {
@@ -33,27 +29,13 @@ fn a_kept_set_its_header_does_not_count_stays_compact_past_max_compact() {
     drop(n);
     f.close().unwrap();
     let script = root.join("tests/fixtures/gen_kept_attr_form.py");
-    for py in PYTHONS {
-        if !Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
-        let out = std::process::Command::new("timeout")
-            .args(["15", py, "-I"])
-            .arg(&script)
-            .arg(&work)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    for py in common::pythons("the libhdf5 report") {
         assert_eq!(
-            String::from_utf8(out.stdout).unwrap(),
+            common::run_python(&py, |c| c.arg(&script).arg(&work)),
             "k/n8 9 compact [('a0', 0), ('a1', 1), ('a2', 2), ('a3', 3), ('a4', 4), \
              ('a5', 5), ('a6', 6), ('a7', 7), ('new', 9)]\n",
-            "{py}"
+            "{}",
+            py.display()
         );
     }
     std::fs::remove_file(&work).unwrap();

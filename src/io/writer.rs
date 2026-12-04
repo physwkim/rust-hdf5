@@ -3,7 +3,7 @@
 //! Produces a valid HDF5 file with superblock v3, a root group object header,
 //! and datasets with contiguous or chunked storage. The output is readable by `h5dump`.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::dataset::DatasetAccess;
@@ -60,7 +60,7 @@ use crate::format::messages::superblock_ext::{
     DEFAULT_FILE_SPACE_PAGE_SIZE, FS_ADDR_COUNT_V1, PAGE_SIZE_MAX, PAGE_SIZE_MIN,
 };
 use crate::format::messages::virtual_mapping::{
-    parse_source_name, VirtualMapping, VirtualMappingList,
+    parse_source_name, MinDims, VirtualMapping, VirtualMappingList, VIRTUAL_MIN_DIMS,
 };
 use crate::format::messages::*;
 use crate::format::object_header::{
@@ -89,7 +89,7 @@ use crate::io::allocator::{FileAllocator, FreeBlock};
 use crate::io::chunk_lookup::ChunkRecord;
 use crate::io::file_handle::FileHandle;
 use crate::io::hyperslab::{
-    for_each_contiguous_run, for_each_dual_run, for_each_touched_chunk, ChunkPart,
+    copy_row, for_each_dual_row, for_each_touched_chunk, ChunkPart, RunRow,
 };
 use crate::io::object_header_io::{message_shares, HeldShare};
 use crate::io::reader::{
@@ -98,6 +98,9 @@ use crate::io::reader::{
 };
 use crate::io::symbol_table_io::{free_stab, write_stab, Stab, StabContents, StabLink, StabTarget};
 use crate::io::{FileMeta, IoResult};
+
+mod chunk_cache;
+mod sieve;
 
 /// On-disk size in bytes of a fixed-array data block, for the layout (paged or
 /// flat) implied by `hdr`.
@@ -488,6 +491,9 @@ impl<T> Lock<T> {
     pub(crate) fn lock(&self) -> LockGuard<'_, T> {
         self.0.borrow_mut()
     }
+    pub(crate) fn try_lock(&self) -> Option<LockGuard<'_, T>> {
+        self.0.try_borrow_mut().ok()
+    }
     pub(crate) fn get_mut(&mut self) -> &mut T {
         self.0.get_mut()
     }
@@ -505,6 +511,9 @@ impl<T> Lock<T> {
     }
     pub(crate) fn lock(&self) -> LockGuard<'_, T> {
         self.0.lock().unwrap()
+    }
+    pub(crate) fn try_lock(&self) -> Option<LockGuard<'_, T>> {
+        self.0.try_lock().ok()
     }
     pub(crate) fn get_mut(&mut self) -> &mut T {
         self.0.get_mut().unwrap()
@@ -675,6 +684,8 @@ pub(crate) type Shared<T> = std::sync::Arc<T>;
 /// allocation so they cannot fall out of step — every dataset has its op
 /// lock by construction.
 pub(crate) struct DatasetCell {
+    /// Its slot in [`Hdf5Writer::datasets`], which only grows.
+    index: usize,
     /// Serializes one *whole* logical operation on this dataset.
     ///
     /// The metadata slot below serializes each individual acquisition, but a
@@ -720,19 +731,86 @@ pub(crate) struct DatasetCell {
     /// may not take its own output (bitshuffle moves the caller's values up
     /// each time), so a fill value set after create localizes this again.
     requested_pipeline: Option<FilterPipeline>,
+    /// The raw-data chunk cache every write and session read of the
+    /// dataset's chunks goes through: taken only under [`Self::op`], and
+    /// never held across a chunk store. Shared with the session's read view.
+    chunk_cache: std::sync::Arc<std::sync::Mutex<chunk_cache::ChunkCache>>,
 }
 
 /// The [`Hdf5Writer::names`] generation and the printf gap a dataset's
 /// sources were found at.
 type SourcesAt = (u64, u64);
 
+/// What an operation under [`DatasetCell::write_op`] puts in storage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Writes {
+    /// Elements the pipeline encodes, as `H5Dwrite` writes them.
+    Elements,
+    /// A new extent, which writes fill where the fill time says so, as
+    /// `H5Dset_extent` sets it.
+    Extent,
+    /// Bytes already in stored form, or none: a direct chunk write, a flush.
+    Stored,
+}
+
+/// Refuse an operation on `m` as `H5Z_can_apply` refuses it on an opened
+/// dataset: an `H5Dwrite` through a mandatory filter this build cannot
+/// encode (H5Dio.c:570-579 at eeba6ab8), and an `H5Dset_extent` that would
+/// write fill through one (`H5D__check_filters`, H5Dint.c:3026-3039).
+fn can_apply(m: &DatasetInfo, writes: Writes) -> IoResult<()> {
+    let encodes = match writes {
+        Writes::Elements => true,
+        Writes::Extent => match m.fill {
+            Fill::Undefined => false,
+            Fill::Default => m.fill_time == FILL_TIME_ALLOC,
+            Fill::User(_) => matches!(m.fill_time, FILL_TIME_ALLOC | FILL_TIME_IFSET),
+        },
+        Writes::Stored => false,
+    };
+    let why = match &m.filter_pipeline {
+        Some(pipeline) if encodes => unencodable(pipeline, false),
+        _ => None,
+    };
+    match why {
+        Some(why) => Err(crate::io::IoError::Unsupported(format!(
+            "cannot write '{}': {why}",
+            m.name
+        ))),
+        None => Ok(()),
+    }
+}
+
+/// Why `H5Z_can_apply` refuses `pipeline`: a mandatory filter this build
+/// cannot encode, as `H5Z__prelude_callback` refuses one `H5Z_find` does not
+/// locate (H5Z.c:787-788 at eeba6ab8), and, at create, an optional one
+/// whose codec a cargo feature leaves out.
+fn unencodable(pipeline: &FilterPipeline, creating: bool) -> Option<String> {
+    pipeline.filters.iter().find_map(|f| {
+        let mandatory = f.flags & filter::FLAG_OPTIONAL == 0;
+        match f.missing_encoder()? {
+            filter::MissingEncoder::Feature(feature) if mandatory || creating => Some(format!(
+                "filter {} needs the cargo feature '{feature}'",
+                f.id
+            )),
+            filter::MissingEncoder::Unregistered if mandatory => {
+                Some(format!("required filter {} is not registered", f.id))
+            }
+            _ => None,
+        }
+    })
+}
+
 impl DatasetCell {
     pub(crate) fn new(
+        index: usize,
         info: DatasetInfo,
         epoch: &Epoch,
         requested_pipeline: Option<FilterPipeline>,
     ) -> Self {
+        let chunk_cache =
+            chunk_cache::ChunkCache::new(info.chunk_dims(), info.datatype.element_size() as u64);
         DatasetCell {
+            index,
             op: Lock::new(()),
             info: Slot::new(info, epoch),
             version: Counter::new(),
@@ -740,6 +818,7 @@ impl DatasetCell {
             sources: Lock::new(None),
             stores: Counter::new(),
             requested_pipeline,
+            chunk_cache: std::sync::Arc::new(std::sync::Mutex::new(chunk_cache)),
         }
     }
 
@@ -772,12 +851,30 @@ impl DatasetCell {
 
     /// Take the operation lock for a write: the file bytes the operation
     /// changes may lie outside `info`, so the dataset's version and the
-    /// writer's epoch advance here.
-    pub(crate) fn write_op(&self) -> LockGuard<'_, ()> {
-        let op = self.op.lock();
+    /// writer's epoch advance here. An operation whose `writes` the pipeline
+    /// must encode is refused first when this build cannot encode them.
+    pub(crate) fn write_op(&self, writes: Writes) -> IoResult<WriteOp<'_>> {
+        let op = WriteOp {
+            cell: self,
+            _lock: self.op.lock(),
+        };
+        op.writes(writes)?;
         self.version.bump();
         self.info.epoch.bump();
-        op
+        Ok(op)
+    }
+
+    /// The operation lock for a handle's drop, which cannot wait: `None`
+    /// when an operation holds it. The generations advance as
+    /// [`Self::write_op`] advances them only when the chunk cache, the one
+    /// thing the drop writes, holds chunks.
+    pub(crate) fn try_close_op(&self) -> Option<LockGuard<'_, ()>> {
+        let op = self.op.try_lock()?;
+        if !self.cache().is_empty() {
+            self.version.bump();
+            self.info.epoch.bump();
+        }
+        Some(op)
     }
 
     /// Take the operation lock for a read, which changes nothing.
@@ -790,6 +887,25 @@ impl DatasetCell {
     }
 }
 
+/// The operation lock [`DatasetCell::write_op`] takes.
+pub(crate) struct WriteOp<'a> {
+    cell: &'a DatasetCell,
+    _lock: LockGuard<'a, ()>,
+}
+
+impl WriteOp<'_> {
+    /// The dataset the operation holds.
+    pub(crate) fn index(&self) -> usize {
+        self.cell.index
+    }
+
+    /// Refuse, as [`DatasetCell::write_op`] does, what the operation turns
+    /// out to write once it holds the lock.
+    pub(crate) fn writes(&self, writes: Writes) -> IoResult<()> {
+        can_apply(&self.cell.lock(), writes)
+    }
+}
+
 /// A single dataset's [`DatasetCell`], reference-counted so a writer can
 /// clone it out of the registry (releasing the registry lock) and then lock
 /// just this one dataset. Two threads writing different datasets take
@@ -797,6 +913,23 @@ impl DatasetCell {
 /// serialize, which is required because one chunk index is not concurrently
 /// mutable.
 pub(crate) type DatasetRef = Shared<DatasetCell>;
+
+/// Datasets whose op locks are held together: taken in ascending index
+/// order, each once, so two holders of several never wait on each other.
+struct OpCells(Vec<DatasetRef>);
+
+impl OpCells {
+    fn write(&self) -> IoResult<Vec<WriteOp<'_>>> {
+        self.0
+            .iter()
+            .map(|cell| cell.write_op(Writes::Stored))
+            .collect()
+    }
+
+    fn read(&self) -> Vec<LockGuard<'_, ()>> {
+        self.0.iter().map(|cell| cell.read_op()).collect()
+    }
+}
 
 /// A single group's metadata behind its own [`Slot`], reference-counted like
 /// [`DatasetRef`].
@@ -933,6 +1066,19 @@ pub struct VirtualStorage {
     /// The mappings themselves, in the order they were declared — which is
     /// the order libhdf5 resolves overlapping ones in.
     pub mappings: Vec<VirtualMapping>,
+    /// The extent `mappings` needs, gathered once from them.
+    pub(crate) min_dims: MinDims,
+}
+
+impl VirtualStorage {
+    fn new(heap_addr: u64, heap_index: u32, mappings: Vec<VirtualMapping>) -> Self {
+        Self {
+            heap_addr,
+            heap_index,
+            min_dims: MinDims::of(&mappings),
+            mappings,
+        }
+    }
 }
 
 /// Where a contiguous dataset's raw bytes live, read off its registry entry
@@ -1099,10 +1245,6 @@ fn check_virtual_mapping(
     Ok(())
 }
 
-const VIRTUAL_MIN_DIMS: &str =
-    "virtual dataset dimensions not large enough to contain all limited dimensions in all \
-     selections";
-
 /// `H5S_GET_SELECT_NPOINTS` of `sel` in a dataspace of `extent_npoints`
 /// elements: [`UNLIMITED`](crate::format::selection::UNLIMITED) for an
 /// unlimited hyperslab, `None` when the count overflows.
@@ -1127,17 +1269,12 @@ fn select_npoints(sel: &Selection, extent_npoints: Option<u64>) -> Option<u64> {
             }
         }
         Selection::Hyperslab {
+            rank,
             form: Hyperslab::Blocks(blocks),
-            ..
-        } => blocks.iter().try_fold(0u64, |n, b| {
-            let sides: Vec<u64> = b
-                .start
-                .iter()
-                .zip(&b.end)
-                .map(|(s, e)| e.checked_sub(*s)?.checked_add(1))
-                .collect::<Option<_>>()?;
-            n.checked_add(element_count(&sides)?)
-        }),
+        } => crate::format::selection::block_list_boxes(*rank, blocks)
+            .ok()?
+            .iter()
+            .try_fold(0u64, |n, (_, count)| n.checked_add(element_count(count)?)),
     }
 }
 
@@ -1322,11 +1459,11 @@ pub struct DatasetInfo {
     /// The allocation time the dataset declares; `None` is its storage
     /// class's default.
     pub alloc_time: Option<u8>,
-    /// Layout message version for chunked storage: 4, or 5 when the chunk
+    /// Layout message version: for chunked storage 4, or 5 when the chunk
     /// index encodes stored chunk sizes in a fixed `sizeof_size` field
-    /// (libhdf5 2.0). Chosen at create by `Hdf5Writer::chunk_layout_version`,
-    /// preserved from the file on reopen, and emitted verbatim at finalize.
-    /// Contiguous datasets ignore it.
+    /// (libhdf5 2.0), chosen at create by `Hdf5Writer::chunk_layout_version`;
+    /// 3 for a new contiguous or compact dataset. Preserved from the file on
+    /// reopen, and emitted verbatim at finalize.
     pub layout_version: u8,
     /// `H5Pset_chunk_opts(H5D_CHUNK_DONT_FILTER_PARTIAL_CHUNKS)`: a partial
     /// edge chunk is stored without the filter pipeline. Set at create by
@@ -1639,7 +1776,7 @@ impl DatasetInfo {
             // chunk is written.
             DataLayoutMessage::chunked_v3_btree_v1(layout_dims(&bt1.chunk_dims), bt1.root_addr)
         } else if let Some(ref image) = self.compact {
-            DataLayoutMessage::compact(image.clone())
+            DataLayoutMessage::compact(self.layout_version, image.clone())
         } else if let Some(ref virt) = self.virtual_storage {
             // Created at version 4: the virtual layout class did not exist
             // before it, so `H5Pset_virtual` raises any lower one to it
@@ -1648,7 +1785,7 @@ impl DatasetInfo {
             // reopened one keeps the version it was read at.
             DataLayoutMessage::virtual_layout(self.layout_version, virt.heap_addr, virt.heap_index)
         } else {
-            DataLayoutMessage::contiguous(self.data_addr, self.data_size)
+            DataLayoutMessage::contiguous(self.layout_version, self.data_addr, self.data_size)
         }
     }
 }
@@ -2117,6 +2254,28 @@ pub(crate) enum ChunkBytes<'a> {
     /// Bytes already in their stored form, with `filter_mask` naming the
     /// filters that were skipped.
     Prefiltered { data: &'a [u8], filter_mask: u32 },
+}
+
+impl ChunkBytes<'_> {
+    /// What writing the chunk puts in storage, where the write also grows
+    /// the extent to cover it when `extends`.
+    pub(crate) fn writes(&self, extends: bool) -> Writes {
+        match self {
+            ChunkBytes::Unfiltered(_) => Writes::Elements,
+            ChunkBytes::Prefiltered { .. } if extends => Writes::Extent,
+            ChunkBytes::Prefiltered { .. } => Writes::Stored,
+        }
+    }
+}
+
+impl ChunkIndexKind {
+    /// Whether a chunk written past the extent grows the extent over it.
+    pub(crate) fn grows_with_chunks(self) -> bool {
+        !matches!(
+            self,
+            ChunkIndexKind::FixedArray | ChunkIndexKind::Implicit | ChunkIndexKind::SingleChunk
+        )
+    }
 }
 
 /// A chunk's stored bytes and filter mask, as `H5Z_pipeline` writes them.
@@ -2725,39 +2884,37 @@ fn refill_chunk_beyond_extent(
     element_size: usize,
 ) -> IoResult<Vec<u8>> {
     use crate::format::bytes::to_usize;
-    let ndims = chunk_dims.len();
-    let keep: Vec<usize> = (0..ndims)
-        .map(|d| {
-            let origin = coords[d] * chunk_dims[d];
-            to_usize(chunk_dims[d].min(extent[d].saturating_sub(origin)))
-        })
-        .collect::<Result<_, _>>()?;
-    // Row-major walk: for every row (all dimensions but the last),
-    // overwrite the whole row when its prefix is outside the keep box,
-    // else only the row's out-of-extent tail.
-    let row_elems = to_usize(chunk_dims[ndims - 1])?;
-    let keep_last = keep[ndims - 1];
-    let nrows: u64 = chunk_dims[..ndims - 1].iter().product();
+    let keep: Vec<u64> = (0..chunk_dims.len())
+        .map(|d| chunk_dims[d].min(extent[d].saturating_sub(coords[d] * chunk_dims[d])))
+        .collect();
+    // What lies beyond the keep box is, for each dimension `d`, the box
+    // inside it before `d`, past it in `d` and whole after `d`.
     let mut replaced = Vec::new();
-    for r in 0..nrows {
-        let mut rem = r;
-        let mut in_keep = true;
-        for d in (0..ndims - 1).rev() {
-            let c = rem % chunk_dims[d];
-            rem /= chunk_dims[d];
-            if c >= keep[d] as u64 {
-                in_keep = false;
-            }
-        }
-        let start = if in_keep { keep_last } else { 0 };
-        if start == row_elems {
-            continue;
-        }
-        let r = to_usize(r)?;
-        let a = (r * row_elems + start) * element_size;
-        let b = (r + 1) * row_elems * element_size;
-        replaced.extend_from_slice(&data[a..b]);
-        data[a..b].copy_from_slice(&fill[a..b]);
+    for d in 0..chunk_dims.len() {
+        let mut start = vec![0; chunk_dims.len()];
+        start[d] = keep[d];
+        let mut count = keep.clone();
+        count[d] = chunk_dims[d] - keep[d];
+        count[d + 1..].copy_from_slice(&chunk_dims[d + 1..]);
+        for_each_dual_row(
+            chunk_dims,
+            &start,
+            chunk_dims,
+            &start,
+            &count,
+            element_size as u64,
+            |row| {
+                let at = replaced.len();
+                replaced.resize(at + to_usize(row.n)? * row.len, 0);
+                let kept = RunRow {
+                    dst: at as u64,
+                    dst_step: row.len as u64,
+                    ..row
+                };
+                copy_row(&mut replaced, data, &kept)?;
+                copy_row(data, fill, &row)
+            },
+        )?;
     }
     Ok(replaced)
 }
@@ -3205,6 +3362,18 @@ pub enum HardLinkTarget {
     Group(usize),
     /// The root group, which the superblock names.
     Root,
+}
+
+/// What a path names: an object a [`HardLink`] records, or a committed
+/// datatype, whose names are its own `links`. A reference holds one from
+/// the call that writes it, as `H5Rcreate_object` holds the token its name
+/// led to (H5R.c:132-147 at eeba6ab8): a later rename, relink or delete
+/// does not move it.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum NamedObject {
+    Object(HardLinkTarget),
+    /// Index into the writer's `committed_datatypes`.
+    Datatype(usize),
 }
 
 /// A user-created hard link: an additional name, in some group, for an
@@ -4657,15 +4826,16 @@ fn rebuild_dataset(
             // version-4 gate, and re-encoding it any higher would name an
             // index the message cannot carry.
             DataLayoutMessage::ChunkedV3 { .. } => LAYOUT_VERSION_DEFAULT,
-            DataLayoutMessage::Virtual { version, .. } => *version,
-            _ => 4,
+            DataLayoutMessage::Virtual { version, .. }
+            | DataLayoutMessage::Contiguous { version, .. }
+            | DataLayoutMessage::Compact { version, .. } => *version,
         },
         times,
     };
 
     // Reconstruct storage-specific metadata
     match &dl {
-        DataLayoutMessage::Contiguous { address, size } => {
+        DataLayoutMessage::Contiguous { address, size, .. } => {
             info.data_addr = *address;
             info.data_size = *size;
         }
@@ -4674,7 +4844,7 @@ fn rebuild_dataset(
         // stale rewrites the layout message from `compact`, and a rebuild
         // that left it empty would rewrite the dataset as an unallocated
         // contiguous one — dropping every byte.
-        DataLayoutMessage::Compact { data } => {
+        DataLayoutMessage::Compact { data, .. } => {
             info.compact = Some(data.clone());
         }
         // The classic chunk index, reconstructed into the same
@@ -5117,11 +5287,7 @@ fn rebuild_dataset(
                 )?
                 .mappings
             };
-            info.virtual_storage = Some(VirtualStorage {
-                heap_addr: *heap_address,
-                heap_index: *heap_index,
-                mappings,
-            });
+            info.virtual_storage = Some(VirtualStorage::new(*heap_address, *heap_index, mappings));
         }
     }
 
@@ -5734,6 +5900,10 @@ pub struct Hdf5Writer {
     /// them, which close never moves; see
     /// [`record_loaded_header`](Self::record_loaded_header).
     opened_kept_headers: Lock<HashSet<u64>>,
+    /// The first failure a handle's drop met storing the chunks it closed,
+    /// which `H5Dclose` would have returned; the file's next flush or close
+    /// returns it.
+    dropped_chunks: Lock<Option<crate::io::IoError>>,
     /// The low `H5Pset_libver_bounds` bound the *caller named*, or `None`
     /// when none was: the oldest libhdf5 the objects this writer creates must
     /// stay readable by. It is the one switch the version-bearing messages
@@ -5912,9 +6082,11 @@ pub struct Hdf5Writer {
     root_found_format: Option<ObjectFormat>,
     /// Hands out the creation sequence numbers that order a group's links.
     next_creation_seq: Slot<u64>,
-    /// Object-reference elements waiting for their target's object header
-    /// address, which only exists once finalize has placed every header.
-    pending_object_references: Slot<Vec<PendingObjectReference>>,
+    /// The object each object-reference element names, by dataset and then
+    /// element, until finalize has placed every header and
+    /// [`write_object_reference_values`](Hdf5Writer::write_object_reference_values)
+    /// can put its address down. A later write to an element replaces it.
+    pending_object_references: Slot<BTreeMap<usize, BTreeMap<u64, NamedObject>>>,
     /// Heap-backed reference objects waiting for the same address — the
     /// pre-1.12 region form and every 1.12 form whose element is a blob id.
     pending_heap_references: Slot<Vec<PendingHeapReference>>,
@@ -6593,21 +6765,6 @@ impl SharedMessageConfig {
     }
 }
 
-/// One object-reference element written before its value could be known.
-///
-/// An `H5R_OBJECT1` element is the target's object header address, and
-/// addresses are assigned during finalize, so a write records the target by
-/// path here and [`Hdf5Writer::write_object_reference_values`] puts the address
-/// down once every header has one.
-pub(crate) struct PendingObjectReference {
-    /// Dataset holding the element.
-    dataset: usize,
-    /// Element index within that dataset.
-    element: u64,
-    /// Path of the object the element names; `/` is the root group.
-    target: String,
-}
-
 /// One heap-backed reference object written before its target's address could
 /// be known.
 ///
@@ -6625,20 +6782,8 @@ pub(crate) struct PendingHeapReference {
     /// form leads with it (`H5R__encode_token_region_compat`); every 1.12 form
     /// puts the token's length byte first (`H5R__encode_obj_token`).
     token_offset: usize,
-    /// What the reference names, and how strictly its path must resolve.
-    target: PendingHeapTarget,
-}
-
-/// What the path of a heap-backed reference must resolve to.
-///
-/// The two rules `H5R` applies: a region reference names a *dataset*, since
-/// `H5Rcreate_region` takes one dataset's dataspace and every reader
-/// dereferences it as one, while an attribute reference names the attribute's
-/// owner, which `H5Rcreate_attr` lets be any object.
-#[derive(Debug, Clone)]
-pub(crate) enum PendingHeapTarget {
-    Dataset(String),
-    Object(String),
+    /// The object the reference names.
+    target: NamedObject,
 }
 
 /// The value of an attribute whose elements are object references, kept as
@@ -6646,7 +6791,7 @@ pub(crate) enum PendingHeapTarget {
 ///
 /// An attribute's value is part of its object header message, so it cannot be
 /// stamped after the fact the way a dataset element can — the header is one
-/// block, written once. What is stored instead is the paths, and
+/// block, written once. What is stored instead is the objects, and
 /// [`Hdf5Writer::object_attributes`] turns them into addresses every time the
 /// attribute set is built: the measuring pass reads the zeros of objects that
 /// have no address yet, the content pass reads the addresses the file will
@@ -6664,9 +6809,8 @@ pub(crate) struct AttributeReferenceValue {
     scope: AttrScope,
     /// The attribute's name within that object.
     name: String,
-    /// Paths of the objects the elements name, in element order; `/` is the
-    /// root group.
-    targets: Vec<String>,
+    /// The objects the elements name, in element order.
+    targets: Vec<NamedObject>,
     /// Bytes from one element's address to the next: the element size.
     stride: usize,
 }
@@ -7040,6 +7184,23 @@ struct Release<'a> {
     attribute: Option<(AttrScope, &'a str)>,
 }
 
+/// A collection removing heap objects changes: its address, its declared
+/// size, and its new image with its free space, or none when it is freed.
+type HeapRewrite = (u64, usize, Option<(Vec<u8>, Option<usize>)>);
+
+/// The storage a [`Release`] returns to the file, read in full before any
+/// object is marked freed, so a read that fails fails the change before it
+/// moves anything: the blocks the allocator takes back and the global heap
+/// objects removed, by collection. Of the heap objects libhdf5 frees only a
+/// virtual dataset's mapping list; the vlen objects elements and attribute
+/// values name it leaves, so they are collected as far as they read and
+/// freed by [`Hdf5Writer::remove_or_leak_heap_objects`].
+#[derive(Default)]
+struct Reclaim {
+    blocks: Vec<(u64, u64, FreeSpaceClass)>,
+    heap_objects: std::collections::BTreeMap<u64, Vec<u16>>,
+}
+
 /// What unlinking a group by its own name does; see
 /// [`Hdf5Writer::freed_by_group`].
 #[derive(Default)]
@@ -7255,6 +7416,7 @@ impl Hdf5Writer {
             root_attributes: Slot::new(AttributeSet::default(), &epoch),
             create_lock: Lock::new(()),
             opened_kept_headers: Lock::new(HashSet::new()),
+            dropped_chunks: Lock::new(None),
             libver,
             closed: false,
             swmr_active: false,
@@ -7289,7 +7451,7 @@ impl Hdf5Writer {
             root_times: created_times(track_times),
             root_found_format: None,
             next_creation_seq: Slot::new(0, &epoch),
-            pending_object_references: Slot::new(Vec::new(), &epoch),
+            pending_object_references: Slot::new(BTreeMap::new(), &epoch),
             pending_heap_references: Slot::new(Vec::new(), &epoch),
             attribute_references: Slot::new(Vec::new(), &epoch),
             legacy,
@@ -7317,7 +7479,7 @@ impl Hdf5Writer {
             }),
             source_dir: source_dir_of(path)?,
             elink_prefix: None,
-            opens: Default::default(),
+            opens: std::sync::Arc::new(crate::io::reader::OpenRegistry::of_writer()),
             path: path.to_path_buf(),
             epoch,
             link_epoch,
@@ -8093,6 +8255,14 @@ impl Hdf5Writer {
         Shared::clone(&self.datasets.lock()[index])
     }
 
+    /// The only way to hold more than one dataset's op lock.
+    fn op_cells(&self, indices: impl IntoIterator<Item = usize>) -> OpCells {
+        let mut indices: Vec<usize> = indices.into_iter().collect();
+        indices.sort_unstable();
+        indices.dedup();
+        OpCells(indices.into_iter().map(|i| self.ds(i)).collect())
+    }
+
     /// Number of group slots in the registry (including soft-deleted ones).
     pub(crate) fn group_count(&self) -> usize {
         self.groups.lock().len()
@@ -8159,6 +8329,12 @@ impl Hdf5Writer {
             if !filters_ignored(pipeline, dataspace.class, datatype)? {
                 create.requested_pipeline = Some(pipeline.clone());
                 pipeline.set_local(datatype, chunk_dims, &Fill::Default)?;
+                if let Some(why) = unencodable(pipeline, true) {
+                    return Err(crate::io::IoError::Unsupported(format!(
+                        "cannot create '{}': {why}",
+                        create.name
+                    )));
+                }
             }
         }
         Ok(create)
@@ -8210,6 +8386,7 @@ impl Hdf5Writer {
             let mut reg = self.datasets.lock();
             let idx = reg.len();
             reg.push(Shared::new(DatasetCell::new(
+                idx,
                 info,
                 &self.epoch,
                 create.requested_pipeline.clone(),
@@ -9344,7 +9521,8 @@ impl Hdf5Writer {
         // only the final hand-off needs the `Shared<Slot<_>>` shape.
         let datasets = existing_datasets
             .into_iter()
-            .map(|i| Shared::new(DatasetCell::new(i, &epoch, None)))
+            .enumerate()
+            .map(|(index, i)| Shared::new(DatasetCell::new(index, i, &epoch, None)))
             .collect();
         let groups = groups
             .into_iter()
@@ -9373,6 +9551,7 @@ impl Hdf5Writer {
             root_attributes: Slot::new(root_attributes, &epoch),
             create_lock: Lock::new(()),
             opened_kept_headers: Lock::new(HashSet::new()),
+            dropped_chunks: Lock::new(None),
             // A reopen names no bound, so the session appends at the same
             // default a create uses. `set_libver_bound` is where a caller
             // names one, exactly as `H5Fopen` takes a fapl.
@@ -9413,7 +9592,7 @@ impl Hdf5Writer {
             next_creation_seq: Slot::new(creation_seq, &epoch),
             stored_order,
             first_new_seq: creation_seq,
-            pending_object_references: Slot::new(Vec::new(), &epoch),
+            pending_object_references: Slot::new(BTreeMap::new(), &epoch),
             pending_heap_references: Slot::new(Vec::new(), &epoch),
             attribute_references: Slot::new(Vec::new(), &epoch),
             legacy,
@@ -9429,7 +9608,7 @@ impl Hdf5Writer {
             sohm,
             source_dir: source_dir_of(path)?,
             elink_prefix: None,
-            opens: Default::default(),
+            opens: std::sync::Arc::new(crate::io::reader::OpenRegistry::of_writer()),
             path: path.to_path_buf(),
             epoch,
             link_epoch,
@@ -9619,8 +9798,10 @@ impl Hdf5Writer {
 
     fn dataset_at(&self, path: &str) -> Option<usize> {
         match self.resolve_object(path) {
-            Some(HardLinkTarget::Dataset(i)) => Some(i),
-            Some(HardLinkTarget::Group(_) | HardLinkTarget::Root) | None => None,
+            Some(NamedObject::Object(HardLinkTarget::Dataset(i))) => Some(i),
+            Some(NamedObject::Object(HardLinkTarget::Group(_) | HardLinkTarget::Root))
+            | Some(NamedObject::Datatype(_))
+            | None => None,
         }
     }
 
@@ -9666,12 +9847,25 @@ impl Hdf5Writer {
         index: usize,
         access: &DatasetAccess,
     ) -> IoResult<crate::io::reader::DatasetOpenToken> {
+        self.check_dataset_open(index)?;
         self.opens.open(
             crate::io::reader::DatasetKey::Session(index),
             access,
             &self.source_dir,
             || self.ds(index).lock().name.clone(),
         )
+    }
+
+    /// Refuse an open of dataset `index` that `H5D__virtual_init` refuses.
+    pub(crate) fn check_dataset_open(&self, index: usize) -> IoResult<()> {
+        let ds = self.ds(index);
+        let m = ds.lock();
+        match &m.virtual_storage {
+            Some(v) => {
+                crate::io::reader::check_virtual_open(&m.name, &v.min_dims, &m.dataspace.dims)
+            }
+            None => Ok(()),
+        }
     }
 
     /// The expanded external file prefix of the open in force:
@@ -10050,6 +10244,16 @@ impl Hdf5Writer {
     fn unlink(&self, name: &str, held: Held) -> IoResult<()> {
         let release = self.released_by(&held);
         self.refuse_freeing_unread(&release, &format!("delete '/{name}'"))?;
+        // What it frees stays still from the first read below to the last
+        // free, each dataset under its op lock (`create_lock` → op order).
+        let cells = self.op_cells(release.datasets.iter().copied());
+        let _ops = cells.write()?;
+        // Freeing a dataset writes its cached chunks first, as its close
+        // does (`H5D__chunk_dest`): a chunk that fails to write fails the
+        // delete before anything below moves.
+        for &i in &release.datasets {
+            self.flush_chunk_cache(i)?;
+        }
         let (parent, leaf) = self.split_parent(name)?;
         let (scope, order) = match parent {
             None => (LinkScope::Root, self.root_track_order.links),
@@ -10074,7 +10278,14 @@ impl Hdf5Writer {
             }
         };
         let dense = self.links_dense(scope, tally.count, !tally.oversized.is_empty());
+        // Every block it frees is read before anything moves; the link goes
+        // next, and the heap objects then go where they can.
+        let reclaim = self.read_reclaim(&release)?;
         self.remove_held(name, held, &release)?;
+        self.remove_or_leak_heap_objects(reclaim.heap_objects);
+        for (addr, len, class) in reclaim.blocks {
+            self.allocator.free(addr, len, class);
+        }
         self.relink(scope);
         // A delete takes exactly the one link out of its group: a surviving
         // hard link to the object takes its place in its own group.
@@ -10097,6 +10308,18 @@ impl Hdf5Writer {
         tally.epoch = self.epoch.get();
         *self.delete_tally.lock() = Some(tally);
         Ok(())
+    }
+
+    /// Read what `release` returns to the file, changing nothing.
+    fn read_reclaim(&self, release: &Release<'_>) -> IoResult<Reclaim> {
+        let mut reclaim = Reclaim::default();
+        for &i in &release.datasets {
+            self.read_dataset_reclaim(i, &mut reclaim)?;
+        }
+        for &gi in &release.groups {
+            self.read_group_reclaim(gi, &mut reclaim)?;
+        }
+        Ok(reclaim)
     }
 
     /// What removing the link `held` lets go of: the dataset it names, when
@@ -10198,9 +10421,8 @@ impl Hdf5Writer {
             grp.lock().child_datasets.retain(|&di| di != idx);
         }
         self.purge_dead_links();
-        let ds = self.ds(idx);
-        let _op = ds.write_op();
-        self.release_dataset_storage(idx)
+        self.release_dataset_storage(idx);
+        Ok(())
     }
 
     /// Soft-delete a group and all its child datasets and sub-groups,
@@ -10398,12 +10620,10 @@ impl Hdf5Writer {
         }
         self.purge_dead_links();
         for di in plan.datasets {
-            let ds = self.ds(di);
-            let _op = ds.write_op();
-            self.release_dataset_storage(di)?;
+            self.release_dataset_storage(di);
         }
         for gi in plan.groups {
-            self.release_group_storage(gi)?;
+            self.release_group_storage(gi);
         }
         Ok(())
     }
@@ -10691,24 +10911,20 @@ impl Hdf5Writer {
         }
     }
 
-    /// Free everything a soft-deleted dataset owned. The single owner of
-    /// delete-time reclamation, called only from the two delete paths with
-    /// the dataset already marked deleted and its op lock held.
-    ///
-    /// A deleted dataset contributes nothing to finalize (the header,
-    /// index-flush and append-flush loops all skip it), so nothing in the
-    /// finalized file can reference the blocks freed here. Never runs under
-    /// SWMR — the delete entry points refuse first.
-    fn release_dataset_storage(&self, index: usize) -> IoResult<()> {
+    /// Read what freeing dataset `index` returns to the file into `out`,
+    /// changing nothing: its contiguous block, or each chunk block and its
+    /// chunk index; its dense attribute storage and header blocks; and the
+    /// heap objects its elements, mapping list and attributes name. The
+    /// caller holds the dataset's op lock and has written its cached chunks.
+    fn read_dataset_reclaim(&self, index: usize, out: &mut Reclaim) -> IoResult<()> {
         use crate::format::messages::datatype::DatatypeMessage;
-        let (indexed, ndims, contiguous, vlen_refs, attrs, header_blocks, mapping_list) = {
+        let (is_vlen, indexed, contiguous, attr_refs, header) = {
             let ds = self.ds(index);
-            let mut m = ds.lock();
+            let m = ds.lock();
             let is_vlen = matches!(
                 m.datatype,
                 DatatypeMessage::VarLenString { .. } | DatatypeMessage::VarLenSequence { .. }
             );
-            let mut vlen_refs = Vec::new();
             // Deleting reads no external file, as libhdf5's delete reads none:
             // what one holds stays referenced, as libhdf5 leaves every vlen
             // object a deleted dataset referenced.
@@ -10718,15 +10934,95 @@ impl Hdf5Writer {
                     Some(ContiguousTarget::Local(_) | ContiguousTarget::Compact)
                 )
             {
-                vlen_refs = vec![0u8; crate::format::bytes::to_usize(m.contiguous_size())?];
-                self.read_contiguous_bytes(index, &m, 0, &mut vlen_refs)?;
+                if let Ok(size) = crate::format::bytes::to_usize(m.contiguous_size()) {
+                    let mut refs = vec![0u8; size];
+                    if self.read_contiguous_bytes(index, &m, 0, &mut refs).is_ok() {
+                        let _ = self.vlen_heap_objects(&refs, &mut out.heap_objects);
+                    }
+                }
             }
-            // Buffered rows were never written to a chunk; they die with
-            // the dataset instead of being flushed at close.
-            m.append = None;
+            // The mapping list is this file's own metadata, so unlike the
+            // external files above it *is* freed — `H5D__virtual_delete`
+            // removes the heap object. The source datasets it named are
+            // another file's and are left alone.
+            if let Some(v) = m.virtual_storage.as_ref().filter(|v| v.heap_index != 0) {
+                crate::io::reader::read_heap_collection_from(&self.handle, &self.ctx, v.heap_addr)?;
+                if let Ok(i) = u16::try_from(v.heap_index) {
+                    out.heap_objects.entry(v.heap_addr).or_default().push(i);
+                }
+            }
             let indexed = m.is_chunked();
             let contiguous = (!indexed && m.data_addr != UNDEF_ADDR && m.data_size > 0)
                 .then_some((m.data_addr, m.data_size));
+            let attr_refs: Vec<Vec<u8>> = m
+                .attributes
+                .modelled()
+                .iter()
+                .filter_map(|a| self.attr_heap_refs(a).map(<[u8]>::to_vec))
+                .collect();
+            let header = self
+                .on_disk
+                .lock()
+                .get(&m.obj_header_addr)
+                .map(|h| h.blocks.clone())
+                .unwrap_or_default();
+            (is_vlen, indexed, contiguous, attr_refs, header)
+        };
+        if indexed {
+            // Every chunk goes, and with a vlen dataset's chunks the heap
+            // objects their elements name.
+            let geo = is_vlen.then(|| self.chunk_geometry(index).ok()).flatten();
+            let pipeline = self.ds(index).lock().filter_pipeline.clone();
+            for (coords, block) in self.indexed_chunks(index)? {
+                if let Some(geo) = &geo {
+                    let pipeline = geo.chunk_pipeline(pipeline.as_ref(), &coords);
+                    if let Ok(refs) = self.read_chunk_block(pipeline, block, geo.chunk_bytes()) {
+                        let _ = self.vlen_heap_objects(&refs, &mut out.heap_objects);
+                    }
+                }
+                out.blocks
+                    .push((block.addr, block.nbytes, FreeSpaceClass::RawData));
+            }
+            self.chunk_index_blocks(index, &mut out.blocks)?;
+        } else if let Some((addr, size)) = contiguous {
+            out.blocks.push((addr, size, FreeSpaceClass::RawData));
+        }
+        for refs in &attr_refs {
+            let _ = self.vlen_heap_objects(refs, &mut out.heap_objects);
+        }
+        let scope = AttrScope::Dataset(index);
+        out.blocks.extend(
+            self.dense_attr_blocks(scope)?
+                .into_iter()
+                .map(|(addr, len)| (addr, len, FreeSpaceClass::Metadata)),
+        );
+        out.blocks.extend(
+            header
+                .into_iter()
+                .map(|(addr, len)| (addr, len, FreeSpaceClass::Metadata)),
+        );
+        Ok(())
+    }
+
+    /// Drop what freed dataset `index` held from the model, once
+    /// [`read_dataset_reclaim`](Self::read_dataset_reclaim) read the storage
+    /// its caller frees. Called only from the two delete paths, with the
+    /// dataset already marked freed and its op lock held.
+    ///
+    /// A deleted dataset contributes nothing to finalize (the header,
+    /// index-flush and append-flush loops all skip it), so nothing in the
+    /// finalized file can reference the blocks freed. Never runs under
+    /// SWMR — the delete entry points refuse first.
+    fn release_dataset_storage(&self, index: usize) {
+        self.ds(index).cache().clear();
+        // Its elements go with it, and the references queued for them.
+        self.pending_object_references.lock().remove(&index);
+        let (attrs, shared) = {
+            let ds = self.ds(index);
+            let mut m = ds.lock();
+            // Buffered rows were never written to a chunk; they die with
+            // the dataset instead of being flushed at close.
+            m.append = None;
             m.data_addr = UNDEF_ADDR;
             m.data_size = 0;
             // The external files themselves are the application's, not this
@@ -10735,65 +11031,69 @@ impl Hdf5Writer {
             // behind too. Dropping the list is what stops a deleted dataset
             // still claiming storage.
             m.external = None;
-            // The mapping list is this file's own metadata, so unlike the
-            // external files above it *is* freed — `H5D__virtual_delete`
-            // removes the heap object. The source datasets it named are
-            // another file's and are left alone.
-            let mapping_list = m
-                .virtual_storage
-                .take()
-                .filter(|v| v.heap_index != 0)
-                .and_then(|v| u16::try_from(v.heap_index).ok().map(|i| (v.heap_addr, i)));
-            let attrs = std::mem::take(&mut m.attributes);
-            let header_blocks = self
-                .on_disk
-                .lock()
-                .remove(&m.obj_header_addr)
-                .map(|h| h.blocks)
-                .unwrap_or_default();
-            (
-                indexed,
-                m.dataspace.dims.len(),
-                contiguous,
-                vlen_refs,
-                attrs,
-                header_blocks,
-                mapping_list,
-            )
+            m.virtual_storage = None;
+            m.chunked = None;
+            m.fixed_array = None;
+            m.btree_v2 = None;
+            m.implicit = None;
+            m.single_chunk = None;
+            m.btree_v1 = None;
+            self.on_disk.lock().remove(&m.obj_header_addr);
+            (std::mem::take(&mut m.attributes), m.committed_type)
         };
-        if let Some((addr, idx)) = mapping_list {
-            self.remove_heap_objects([(addr, vec![idx])].into_iter().collect())?;
-        }
-        self.release_vlen_references(&vlen_refs)?;
-        if indexed {
-            // Prune to a zero extent: every stored chunk is entirely beyond
-            // it, so the walk frees each chunk block and collects the vlen
-            // references its bytes held (released inside).
-            self.prune_chunks_beyond(index, &vec![0; ndims])?;
-            self.free_chunk_index(index)?;
-        } else if let Some((addr, size)) = contiguous {
-            self.allocator.free(addr, size, FreeSpaceClass::RawData);
-        }
-        self.release_attributes(AttrScope::Dataset(index), &attrs)?;
-        let shared = self.ds(index).lock().committed_type;
+        self.forget_attributes(AttrScope::Dataset(index), &attrs);
         self.dirty_type_headers(shared);
-        for (addr, size) in header_blocks {
-            self.allocator.free(addr, size, FreeSpaceClass::Metadata);
+    }
+
+    /// Read what freeing group `gidx` returns to the file into `out`,
+    /// changing nothing: its dense attribute and link storage, its header
+    /// blocks and the heap objects its attributes name.
+    fn read_group_reclaim(&self, gidx: usize, out: &mut Reclaim) -> IoResult<()> {
+        let (attr_refs, addr) = {
+            let grp = self.grp(gidx);
+            let g = grp.lock();
+            let refs: Vec<Vec<u8>> = g
+                .attributes
+                .modelled()
+                .iter()
+                .filter_map(|a| self.attr_heap_refs(a).map(<[u8]>::to_vec))
+                .collect();
+            (refs, g.obj_header_addr)
+        };
+        for refs in &attr_refs {
+            let _ = self.vlen_heap_objects(refs, &mut out.heap_objects);
         }
+        let dense = [
+            self.dense_attr_blocks(AttrScope::Group(gidx))?,
+            self.dense_link_blocks(LinkScope::Group(gidx))?,
+        ];
+        let header = self
+            .on_disk
+            .lock()
+            .get(&addr)
+            .map(|h| h.blocks.clone())
+            .unwrap_or_default();
+        out.blocks.extend(
+            dense
+                .into_iter()
+                .flatten()
+                .chain(header)
+                .map(|(addr, len)| (addr, len, FreeSpaceClass::Metadata)),
+        );
         Ok(())
     }
 
-    /// Free a deleted group's file space: its attributes' global-heap
-    /// objects and, on a reopened file, the on-disk header block. The
-    /// group counterpart of
+    /// Drop what freed group `gidx` held from the model, once
+    /// [`read_group_reclaim`](Self::read_group_reclaim) read the storage its
+    /// caller frees. The group counterpart of
     /// [`release_dataset_storage`](Self::release_dataset_storage).
-    fn release_group_storage(&self, gidx: usize) -> IoResult<()> {
+    fn release_group_storage(&self, gidx: usize) {
         let (attrs, addr) = {
             let grp = self.grp(gidx);
             let mut g = grp.lock();
             (std::mem::take(&mut g.attributes), g.obj_header_addr)
         };
-        self.release_attributes(AttrScope::Group(gidx), &attrs)?;
+        self.forget_attributes(AttrScope::Group(gidx), &attrs);
         let named: Vec<usize> = self
             .committed_datatypes
             .lock()
@@ -10803,7 +11103,7 @@ impl Hdf5Writer {
             .map(|(i, _)| i)
             .collect();
         self.dirty_type_headers(named);
-        self.release_dense_links(LinkScope::Group(gidx))?;
+        self.dense_links.lock().remove(&LinkScope::Group(gidx));
         // `H5G__stab_delete` (H5Gstab.c:417 at eeba6ab8) frees a deleted
         // group's B-tree and heap with its header.
         let table = self
@@ -10814,71 +11114,99 @@ impl Hdf5Writer {
         if let Some(table) = table {
             free_stab(&self.allocator, &self.stab_meta(), &table);
         }
-        let header = self.on_disk.lock().remove(&addr);
-        for (addr, size) in header.map(|h| h.blocks).unwrap_or_default() {
-            self.allocator.free(addr, size, FreeSpaceClass::Metadata);
+        self.on_disk.lock().remove(&addr);
+    }
+
+    /// Read what the attributes `attrs` of freed `scope` hold in the file
+    /// into `out`, changing nothing: the heap objects their values name and
+    /// `scope`'s dense storage blocks.
+    fn read_attribute_reclaim(
+        &self,
+        scope: AttrScope,
+        attrs: &AttributeSet,
+        out: &mut Reclaim,
+    ) -> IoResult<()> {
+        for attr in attrs.modelled() {
+            if let Some(refs) = self.attr_heap_refs(attr) {
+                let _ = self.vlen_heap_objects(refs, &mut out.heap_objects);
+            }
         }
+        out.blocks.extend(
+            self.dense_attr_blocks(scope)?
+                .into_iter()
+                .map(|(addr, len)| (addr, len, FreeSpaceClass::Metadata)),
+        );
         Ok(())
     }
 
-    /// Release what the attributes `attrs` of a freed object held, as
-    /// `H5O__delete_mesg` (H5Omessage.c:1914 at eeba6ab8) does for each of
-    /// its messages: their global-heap objects, the count of each committed
-    /// type they share, and the dense storage of `scope`.
-    fn release_attributes(&self, scope: AttrScope, attrs: &AttributeSet) -> IoResult<()> {
-        for attr in attrs.modelled() {
-            self.release_attr_vlen(attr)?;
-        }
+    /// Drop the attributes `attrs` of a freed object from the model, as
+    /// `H5O__delete_mesg` (H5Omessage.c:1914 at eeba6ab8) lets go of each of
+    /// its messages: the references stamped into them, the count of each
+    /// committed type they share, and the dense storage of `scope`, whose
+    /// blocks [`read_attribute_reclaim`](Self::read_attribute_reclaim) read.
+    fn forget_attributes(&self, scope: AttrScope, attrs: &AttributeSet) {
+        self.attribute_references
+            .lock()
+            .retain(|r| r.scope != scope);
         self.dirty_type_headers(
             attrs
                 .modelled()
                 .iter()
                 .filter_map(|a| self.attribute_type(a)),
         );
-        self.release_dense_attrs(scope)
+        self.dense_attributes.lock().remove(&scope);
     }
 
     /// Free every committed datatype nothing reaches any more, as
     /// `H5O_delete` (H5Oint.c:1505 at eeba6ab8) frees an object whose count
-    /// reaches zero: its attributes, through
-    /// [`release_attributes`](Self::release_attributes), and its header.
-    /// Before any count is checked or written, as each free lowers the count
-    /// of every type its attributes share.
-    fn free_unreached_types(&mut self) -> IoResult<()> {
+    /// reaches zero: its attributes and its header. Before any count is
+    /// checked or written, as each free lowers the count of every type its
+    /// attributes share. Every read comes first, so one that fails leaves
+    /// each type as it was. Returns the types it freed.
+    fn free_unreached_types(&mut self) -> IoResult<Vec<usize>> {
         let counts = self.committed_datatype_counts_without(&Release::default());
-        for (i, _) in counts.iter().enumerate().filter(|&(_, &rc)| rc == 0) {
+        let freed: Vec<usize> = (0..counts.len()).filter(|&t| counts[t] == 0).collect();
+        let mut reclaim = Reclaim::default();
+        for &i in &freed {
+            let reg = self.committed_datatypes.lock();
+            self.read_attribute_reclaim(AttrScope::Datatype(i), &reg[i].attributes, &mut reclaim)?;
+        }
+        self.remove_or_leak_heap_objects(std::mem::take(&mut reclaim.heap_objects));
+        for &i in &freed {
             let (attrs, addr) = {
                 let mut reg = self.committed_datatypes.lock();
                 (std::mem::take(&mut reg[i].attributes), reg[i].addr())
             };
-            self.release_attributes(AttrScope::Datatype(i), &attrs)?;
+            self.forget_attributes(AttrScope::Datatype(i), &attrs);
             let held = self.on_disk.get_mut().remove(&addr);
             if let (Some(held), false) = (held, self.swmr_active) {
-                for (addr, len) in held.blocks {
-                    self.allocator.free(addr, len, FreeSpaceClass::Metadata);
-                }
+                reclaim.blocks.extend(
+                    held.blocks
+                        .into_iter()
+                        .map(|(addr, len)| (addr, len, FreeSpaceClass::Metadata)),
+                );
             }
         }
-        Ok(())
+        for (addr, len, class) in reclaim.blocks {
+            self.allocator.free(addr, len, class);
+        }
+        Ok(freed)
     }
 
-    /// Take the dense attribute storage `scope`'s header names out of
-    /// [`dense_attributes`](Self::dense_attributes) and free its blocks,
-    /// once, when this session stops naming it — because the header is being
-    /// written around fresh storage, or because the object was deleted.
-    ///
-    /// The single owner of that transition: nothing else removes an entry
-    /// from `dense_attributes`, and this removes it as it frees, so no heap
-    /// is freed twice or left half freed. An object whose storage is compact
-    /// has no entry and nothing happens.
-    ///
-    /// Never freed under SWMR: a live reader may still be walking the
-    /// storage the published headers name, the same rule the
+    /// The blocks of `scope`'s dense attribute storage, read without changing
+    /// anything: none for an object whose storage is compact, and none under
+    /// SWMR, where they are never freed, as a live reader may still be
+    /// walking the storage the published headers name — the rule the
     /// superseded-header and relocated-chunk paths follow.
-    fn release_dense_attrs(&self, scope: AttrScope) -> IoResult<()> {
-        match self.dense_attributes.lock().remove(&scope) {
-            Some(ainfo) => self.free_dense_attrs(&ainfo),
-            None => Ok(()),
+    fn dense_attr_blocks(&self, scope: AttrScope) -> IoResult<Vec<(u64, u64)>> {
+        let ainfo = self.dense_attributes.lock().get(&scope).cloned();
+        match ainfo {
+            Some(a) if !self.swmr_active => self.dense_storage_blocks(
+                a.fractal_heap_address,
+                a.name_btree_address,
+                a.creation_order_btree_address,
+            ),
+            _ => Ok(Vec::new()),
         }
     }
 
@@ -10894,27 +11222,47 @@ impl Hdf5Writer {
         )
     }
 
-    /// Take the dense link storage `scope`'s header names out of
-    /// [`dense_links`](Self::dense_links) and free its blocks — kept, under
-    /// the SWMR rule of
-    /// [`release_dense_attrs`](Self::release_dense_attrs), while a reader may
-    /// still follow the published header to them.
-    fn release_dense_links(&self, scope: LinkScope) -> IoResult<()> {
-        let taken = self.dense_links.lock().remove(&scope);
-        let Some(linfo) = taken else {
-            return Ok(());
-        };
-        if self.swmr_active {
-            return Ok(());
+    /// The blocks of `scope`'s dense link storage, under the rule of
+    /// [`dense_attr_blocks`](Self::dense_attr_blocks).
+    fn dense_link_blocks(&self, scope: LinkScope) -> IoResult<Vec<(u64, u64)>> {
+        let linfo = self.dense_links.lock().get(&scope).cloned();
+        match linfo {
+            Some(l) if !self.swmr_active => self.dense_storage_blocks(
+                l.fractal_heap_address,
+                l.name_btree_address,
+                l.creation_order_btree_address,
+            ),
+            _ => Ok(Vec::new()),
         }
-        self.release_dense_storage(
-            linfo.fractal_heap_address,
-            linfo.name_btree_address,
-            linfo.creation_order_btree_address,
-        )
     }
 
-    /// Return one dense storage's file space to the allocator: the fractal
+    /// Take the dense link storage `scope`'s header names out of
+    /// [`dense_links`](Self::dense_links) and free its blocks, read first so
+    /// a walk that fails leaves the entry in place.
+    fn release_dense_links(&self, scope: LinkScope) -> IoResult<()> {
+        let blocks = self.dense_link_blocks(scope)?;
+        self.dense_links.lock().remove(&scope);
+        for (addr, len) in blocks {
+            self.allocator.free(addr, len, FreeSpaceClass::Metadata);
+        }
+        Ok(())
+    }
+
+    /// Return one dense storage's file space to the allocator, as
+    /// [`dense_storage_blocks`](Self::dense_storage_blocks) finds it.
+    fn release_dense_storage(
+        &self,
+        heap_addr: u64,
+        name_bt2_addr: u64,
+        corder_bt2_addr: Option<u64>,
+    ) -> IoResult<()> {
+        for (addr, len) in self.dense_storage_blocks(heap_addr, name_bt2_addr, corder_bt2_addr)? {
+            self.allocator.free(addr, len, FreeSpaceClass::Metadata);
+        }
+        Ok(())
+    }
+
+    /// One dense storage's blocks: the fractal
     /// heap in full, its name index, and the creation-order index when the
     /// object had one.
     ///
@@ -10925,12 +11273,12 @@ impl Hdf5Writer {
     /// attribute out of this heap through the same index — so a failure means
     /// the file changed underneath us, and surfacing it beats freeing a
     /// partial extent list.
-    fn release_dense_storage(
+    fn dense_storage_blocks(
         &self,
         heap_addr: u64,
         name_bt2_addr: u64,
         corder_bt2_addr: Option<u64>,
-    ) -> IoResult<()> {
+    ) -> IoResult<Vec<(u64, u64)>> {
         use crate::format::chunk_index::btree_v2::collect_btree_v2_extents;
         use crate::format::fractal_heap::collect_heap_extents;
 
@@ -10951,31 +11299,130 @@ impl Hdf5Writer {
             }
             Ok::<_, crate::format::FormatError>(extents)
         })?;
-        for (addr, len) in extents {
-            self.allocator.free(addr, len, FreeSpaceClass::Metadata);
-        }
-        Ok(())
+        Ok(extents)
     }
 
-    /// Free a deleted dataset's chunk-index structures, after the chunks
-    /// themselves were freed by a zero-extent prune. Takes the index info
-    /// out of the slot, so the dataset no longer claims chunked storage.
+    /// Every chunk dataset `index`'s index records as stored, with its grid
+    /// coordinates, read without changing the index.
+    fn indexed_chunks(&self, index: usize) -> IoResult<Vec<(Vec<u64>, ChunkRecord)>> {
+        let geo = self.chunk_geometry(index)?;
+        let coords_of = |lidx: u64| {
+            crate::io::chunk_grid::coords_of(
+                &geo.dims,
+                geo.max_dims.as_deref(),
+                &geo.chunk_dims,
+                lidx,
+            )
+        };
+        let mut found = Vec::new();
+        let mut push = |lidx: u64, record: ChunkRecord| -> IoResult<()> {
+            if let Some(record) = record.stored() {
+                found.push((coords_of(lidx)?, record));
+            }
+            Ok(())
+        };
+        let ds = self.ds(index);
+        let mut m = ds.lock();
+        let chunk_bytes = geo.chunk_bytes();
+        let is_filtered = m.filter_pipeline.is_some();
+        if let Some(c) = m.chunked.as_mut().and_then(IndexState::allocated_mut) {
+            let k = EaCodec::new(c, geo.element_size)?;
+            let entry =
+                |e: FilteredChunkEntry| ChunkRecord::from((e.addr, e.nbytes, e.filter_mask));
+            let max_idx = c.ea_header.max_idx_set;
+            let mut slot = 0u64;
+            while slot < max_idx {
+                match self.ea_slot(c, &k, slot, false)? {
+                    EaSlot::Index(elem) => {
+                        let e = match &c.filt_iblk {
+                            Some(fiblk) => fiblk.elements[elem],
+                            None => k.unfiltered_entry(c.ea_iblk.elements[elem]),
+                        };
+                        push(slot, entry(e))?;
+                        slot += 1;
+                    }
+                    EaSlot::Absent { end } => slot = end,
+                    EaSlot::Block {
+                        addr,
+                        block,
+                        nelmts,
+                        offset,
+                    } => {
+                        let first = slot - offset as u64;
+                        let end = (first + nelmts as u64).min(max_idx);
+                        let entries = self.read_ea_entries(c, &k, addr, block, nelmts)?;
+                        for s in slot..end {
+                            push(
+                                s,
+                                entry(entries[crate::format::bytes::to_usize(s - first)?]),
+                            )?;
+                        }
+                        slot = end;
+                    }
+                }
+            }
+        } else if let Some(fa) = m.fixed_array.as_ref().and_then(IndexState::allocated) {
+            if is_filtered {
+                for (lidx, e) in fa.fa_dblk.filtered_elements.iter().enumerate() {
+                    push(
+                        lidx as u64,
+                        ChunkRecord::from((e.address, e.chunk_size, e.filter_mask)),
+                    )?;
+                }
+            } else {
+                for (lidx, &addr) in fa.fa_dblk.elements.iter().enumerate() {
+                    push(lidx as u64, ChunkRecord::from((addr, chunk_bytes, 0)))?;
+                }
+            }
+        } else if let Some(bt2) = m.btree_v2.as_ref().and_then(IndexState::allocated) {
+            for r in &bt2.index.filtered_records {
+                if let Some(record) =
+                    ChunkRecord::from((r.chunk_address, r.chunk_size, r.filter_mask)).stored()
+                {
+                    found.push((r.scaled_offsets.clone(), record));
+                }
+            }
+            for r in &bt2.index.records {
+                if let Some(record) = ChunkRecord::from((r.chunk_address, chunk_bytes, 0)).stored()
+                {
+                    found.push((r.scaled_offsets.clone(), record));
+                }
+            }
+        } else if let Some(bt1) = &m.btree_v1 {
+            for r in &bt1.records {
+                if let Some(record) =
+                    ChunkRecord::from((r.address, r.nbytes as u64, r.filter_mask)).stored()
+                {
+                    found.push((r.scaled.clone(), record));
+                }
+            }
+        }
+        Ok(found)
+    }
+
+    /// Push the blocks of dataset `index`'s chunk-index structures to `out`,
+    /// changing nothing: what a delete frees besides the chunks
+    /// [`indexed_chunks`](Self::indexed_chunks) lists.
     ///
     /// Every block's size is recovered the way its allocation computed it:
     /// re-encoding the in-memory copy (EA header and index block, FA
     /// header and data block, BT2 header) or from the array geometry (EA
     /// super and data blocks, [`EaGeometry::sblk_size`] and
     /// [`EaGeometry::dblk_size`]; BT2 nodes are all `node_size`).
-    fn free_chunk_index(&self, index: usize) -> IoResult<()> {
+    fn chunk_index_blocks(
+        &self,
+        index: usize,
+        out: &mut Vec<(u64, u64, FreeSpaceClass)>,
+    ) -> IoResult<()> {
         let ds = self.ds(index);
-        let mut m = ds.lock();
+        let m = ds.lock();
         let is_filtered = m.filter_pipeline.is_some();
         // An index the file never got has nothing to free.
-        if let Some(c) = m.chunked.take() {
+        if let Some(c) = &m.chunked {
             let IndexState::Allocated(c) = c else {
                 return Ok(());
             };
-            let k = EaCodec::new(&c, m.datatype.element_size() as u64)?;
+            let k = EaCodec::new(c, m.datatype.element_size() as u64)?;
             let (sa, bits) = (self.ctx.sizeof_addr, k.max_nelmts_bits);
             let dblk_size = |u: usize| -> u64 { k.geo.dblk_size(u, sa, bits, k.raw_elmt_size(sa)) };
             let iblk_size = match &c.filt_iblk {
@@ -10994,8 +11441,7 @@ impl Hdf5Writer {
                     };
                     g += 1;
                     if a != UNDEF_ADDR {
-                        self.allocator
-                            .free(a, dblk_size(u), FreeSpaceClass::Metadata);
+                        out.push((a, dblk_size(u), FreeSpaceClass::Metadata));
                     }
                 }
             }
@@ -11016,52 +11462,50 @@ impl Hdf5Writer {
                 };
                 for &da in &sb.dblk_addrs {
                     if da != UNDEF_ADDR {
-                        self.allocator
-                            .free(da, dblk_size(u), FreeSpaceClass::Metadata);
+                        out.push((da, dblk_size(u), FreeSpaceClass::Metadata));
                     }
                 }
-                self.allocator.free(
+                out.push((
                     sa_addr,
                     k.geo.sblk_size(u, sa, bits),
                     FreeSpaceClass::Metadata,
-                );
+                ));
             }
             if c.ea_header.idx_blk_addr != UNDEF_ADDR {
-                self.allocator.free(
+                out.push((
                     c.ea_header.idx_blk_addr,
                     iblk_size,
                     FreeSpaceClass::Metadata,
-                );
+                ));
             }
-            self.allocator.free(
+            out.push((
                 c.ea_header_addr,
                 c.ea_header.encoded_size(&self.ctx) as u64,
                 FreeSpaceClass::Metadata,
-            );
+            ));
             return Ok(());
         }
-        if let Some(fa) = m.fixed_array.take() {
+        if let Some(fa) = &m.fixed_array {
             let IndexState::Allocated(fa) = fa else {
                 return Ok(());
             };
-            self.allocator.free(
+            out.push((
                 fa.fa_dblk_addr,
                 fixed_array_dblk_disk_size(&self.ctx, &fa.fa_header)?,
                 FreeSpaceClass::Metadata,
-            );
-            self.allocator.free(
+            ));
+            out.push((
                 fa.fa_header_addr,
                 fa.fa_header.encode(&self.ctx).len() as u64,
                 FreeSpaceClass::Metadata,
-            );
+            ));
             return Ok(());
         }
         // The implicit index has no structure to free, only the one run of
         // chunk space it was given at create — which is the whole of its
         // storage, so nothing else can be leaked or double-freed here.
-        if let Some(imp) = m.implicit.take() {
-            self.allocator
-                .free(imp.data_addr, imp.data_size, FreeSpaceClass::RawData);
+        if let Some(imp) = &m.implicit {
+            out.push((imp.data_addr, imp.data_size, FreeSpaceClass::RawData));
             return Ok(());
         }
         // The single-chunk index has no structure of its own either: its one
@@ -11070,42 +11514,39 @@ impl Hdf5Writer {
         // "chunks already freed by a zero-extent prune" applies to — so
         // freeing it here, if it was ever allocated, is the only place it
         // happens.
-        if let Some(sc) = m.single_chunk.take() {
+        if let Some(sc) = &m.single_chunk {
             if sc.data_addr != UNDEF_ADDR {
                 let len = if is_filtered { sc.nbytes } else { sc.data_size };
-                self.allocator
-                    .free(sc.data_addr, len, FreeSpaceClass::RawData);
+                out.push((sc.data_addr, len, FreeSpaceClass::RawData));
             }
             return Ok(());
         }
         // The version-1 B-tree owns nothing but its node blocks: the header
         // every other index has is, here, the root pointer inside the layout
         // message.
-        if let Some(bt1) = m.btree_v1.take() {
+        if let Some(bt1) = &m.btree_v1 {
             let element_size = m.datatype.element_size() as u64;
             let node_size = bt1
                 .build_tree(element_size, self.ctx.sizeof_addr as usize)
                 .node_size();
             for &a in &bt1.node_addrs {
-                self.allocator
-                    .free(a, node_size as u64, FreeSpaceClass::Metadata);
+                out.push((a, node_size as u64, FreeSpaceClass::Metadata));
             }
             return Ok(());
         }
-        if let Some(bt2) = m.btree_v2.take() {
+        if let Some(bt2) = &m.btree_v2 {
             let IndexState::Allocated(bt2) = bt2 else {
                 return Ok(());
             };
             let tree = bt2.index.build_tree(&self.ctx);
             for node in &bt2.nodes {
-                self.allocator
-                    .free(node.addr, tree.node_size as u64, FreeSpaceClass::Metadata);
+                out.push((node.addr, tree.node_size as u64, FreeSpaceClass::Metadata));
             }
-            self.allocator.free(
+            out.push((
                 bt2.bt2_header_addr,
                 tree.header(UNDEF_ADDR).encode(&self.ctx).len() as u64,
                 FreeSpaceClass::Metadata,
-            );
+            ));
         }
         Ok(())
     }
@@ -11276,8 +11717,8 @@ impl Hdf5Writer {
     ///   link (`"/"` for the root group).
     /// * `link_name` — the new link's name, walked from that group as any
     ///   path is.
-    /// * `target_path` — full path of an existing dataset or group, with or
-    ///   without a leading `/`.
+    /// * `target_path` — full path of an existing dataset, group or committed
+    ///   datatype, with or without a leading `/`.
     pub fn create_hard_link(
         &self,
         parent_group_path: &str,
@@ -11303,22 +11744,32 @@ impl Hdf5Writer {
         })?;
 
         // Reject a name already taken in the parent group.
-        self.ensure_name_free(&self.link_full_path(parent, &link_name))?;
+        let full = self.link_full_path(parent, &link_name);
+        self.ensure_name_free(&full)?;
 
         let seq = self.take_creation_seq();
-        let slot = self.hard_links.lock().push(HardLink {
-            parent,
-            name: link_name.to_string(),
-            target,
-            creation_seq: seq,
-        });
-        self.register_name(
-            parent,
-            &self.link_full_path(parent, &link_name),
-            NameHit::HardLink(slot),
-            seq,
-        );
-        self.dirty_header(self.object_header_addr(target));
+        let (hit, addr) = match target {
+            NamedObject::Object(target) => {
+                let slot = self.hard_links.lock().push(HardLink {
+                    parent,
+                    name: link_name.to_string(),
+                    target,
+                    creation_seq: seq,
+                });
+                (NameHit::HardLink(slot), self.object_header_addr(target))
+            }
+            NamedObject::Datatype(t) => {
+                let mut types = self.committed_datatypes.lock();
+                types[t].links.push(DatatypeLink {
+                    name: link_name.to_string(),
+                    parent,
+                    creation_seq: seq,
+                });
+                (NameHit::Datatype(t), types[t].addr())
+            }
+        };
+        self.register_name(parent, &full, hit, seq);
+        self.dirty_header(addr);
         Ok(())
     }
 
@@ -12018,19 +12469,24 @@ impl Hdf5Writer {
     /// object references must agree on what a path means, including that a
     /// path may itself be a user hard link — links have no chain (each points
     /// straight at the object header, as in libhdf5), so the existing link's
-    /// target is the answer.
-    pub(crate) fn resolve_object(&self, path: &str) -> Option<HardLinkTarget> {
+    /// target is the answer. A committed datatype is an object like the rest
+    /// (`H5G_loc_find`, H5VLnative_object.c:370 at eeba6ab8).
+    pub(crate) fn resolve_object(&self, path: &str) -> Option<NamedObject> {
         if path.is_empty() {
-            return Some(HardLinkTarget::Root);
+            return Some(NamedObject::Object(HardLinkTarget::Root));
         }
         let hits = self.name_hits(path);
         if let Some(idx) = self.live_dataset_in(&hits, path) {
-            return Some(HardLinkTarget::Dataset(idx));
+            return Some(NamedObject::Object(HardLinkTarget::Dataset(idx)));
         }
         if let Some(idx) = self.live_group_in(&hits, path) {
-            return Some(HardLinkTarget::Group(idx));
+            return Some(NamedObject::Object(HardLinkTarget::Group(idx)));
         }
-        self.hard_link_at(&hits, path).map(|(_, l)| l.target)
+        if let Some(t) = self.live_datatype_in(&hits, path) {
+            return Some(NamedObject::Datatype(t));
+        }
+        self.hard_link_at(&hits, path)
+            .map(|(_, l)| NamedObject::Object(l.target))
     }
 
     /// The address of dataset `index`'s own contiguous block, for the two
@@ -12081,8 +12537,9 @@ impl Hdf5Writer {
     /// `index` starting at `start`.
     ///
     /// The value of an `H5R_OBJECT1` element is its target's object header
-    /// address, which finalize assigns, so what lands here is the target path;
-    /// [`Self::write_object_reference_values`] writes the addresses. Elements
+    /// address, which finalize assigns, so what lands here is the object each
+    /// path names now; [`Self::write_object_reference_values`] writes the
+    /// addresses. Elements
     /// never written keep the zero image libhdf5 reads back as a null
     /// reference.
     pub fn write_object_references(
@@ -12123,39 +12580,26 @@ impl Hdf5Writer {
         // Refused here as well as at fixup time, so a dataset whose storage
         // cannot hold stamped elements is reported at the call that chose it.
         self.local_element_block(index, "object references")?;
-        // Resolve now as well as at fixup time, so a path that names nothing
-        // is reported at the call that got it wrong.
-        for path in paths {
-            self.object_reference_target(path)?;
-        }
-        self.queue_object_references(
-            index,
-            paths
-                .iter()
-                .enumerate()
-                .map(|(i, path)| (start + i as u64, (*path).to_string()))
-                .collect(),
-        );
+        let targets = paths
+            .iter()
+            .map(|path| self.object_reference_target(path))
+            .collect::<IoResult<Vec<_>>>()?;
+        self.queue_object_references(index, (start..).zip(targets).collect());
         Ok(())
     }
 
     /// Queue object references for finalize to stamp into dataset `index`
     /// once their targets have header addresses. They are the dataset's
     /// elements from here on, as a write's are.
-    fn queue_object_references(&self, index: usize, refs: Vec<(u64, String)>) {
+    fn queue_object_references(&self, index: usize, refs: Vec<(u64, NamedObject)>) {
         if refs.is_empty() {
             return;
         }
         self.pending_object_references
             .lock()
-            .extend(
-                refs.into_iter()
-                    .map(|(element, target)| PendingObjectReference {
-                        dataset: index,
-                        element,
-                        target,
-                    }),
-            );
+            .entry(index)
+            .or_default()
+            .extend(refs);
         self.ds(index).stores.bump();
     }
 
@@ -12364,16 +12808,17 @@ impl Hdf5Writer {
         capacity
     }
 
-    /// The object an object reference's path names, as a hard-link target.
-    fn object_reference_target(&self, path: &str) -> IoResult<HardLinkTarget> {
+    /// The object an object reference's path names.
+    fn object_reference_target(&self, path: &str) -> IoResult<NamedObject> {
         crate::path::require_name(path)?;
         let rel = self.resolve_path(path.trim_end_matches('/'))?;
         self.resolve_object(&rel)
             .ok_or_else(|| self.absent(&rel, || format!("reference target '{path}'")))
     }
 
-    /// The object header address an object reference's `path` names, or zero
-    /// when that object has not been given one yet.
+    /// The object header address a reference to `target` holds, or zero when
+    /// that object has not been given one yet. A deleted object keeps the
+    /// one it had, so the reference dangles as libhdf5 leaves it.
     ///
     /// Zero is where the superblock sits, so it is never an object header's
     /// address. It is what every object reads as before
@@ -12381,24 +12826,133 @@ impl Hdf5Writer {
     /// is what lets the pass that measures a header stand in for the pass that
     /// writes it: an address is a fixed-width field, so the placeholder is the
     /// same size as the answer.
-    fn object_reference_address(&self, path: &str) -> IoResult<u64> {
-        Ok(match self.object_reference_target(path)? {
-            HardLinkTarget::Dataset(i) => self.ds(i).lock().obj_header_addr,
-            HardLinkTarget::Group(i) => self.grp(i).lock().obj_header_addr,
-            HardLinkTarget::Root => self.root_group_addr.unwrap_or(0),
-        })
+    fn reference_address(&self, target: NamedObject) -> u64 {
+        match target {
+            NamedObject::Object(HardLinkTarget::Dataset(i)) => self.ds(i).lock().obj_header_addr,
+            NamedObject::Object(HardLinkTarget::Group(i)) => self.grp(i).lock().obj_header_addr,
+            NamedObject::Object(HardLinkTarget::Root) => self.root_group_addr.unwrap_or(0),
+            NamedObject::Datatype(t) => self.committed_datatypes.lock()[t].addr(),
+        }
     }
 
-    /// `None` for an object created this session: its header is written at
-    /// close.
-    fn written_header_address(&self, path: &str) -> IoResult<Option<u64>> {
-        Ok(match self.object_reference_target(path)? {
-            HardLinkTarget::Dataset(i) => self.header_on_disk(self.ds(i).lock().obj_header_addr),
-            HardLinkTarget::Group(i) => {
-                self.header_on_disk(self.scope_header_addr(LinkScope::Group(i)))
+    /// The address close will give a reference to `target`, when it is known
+    /// now: `None` for a live object created this session, whose header is
+    /// written at close.
+    fn written_reference_address(&self, target: NamedObject) -> Option<u64> {
+        let (freed, addr) = match target {
+            NamedObject::Object(HardLinkTarget::Dataset(i)) => {
+                let ds = self.ds(i);
+                let m = ds.lock();
+                (m.life.freed(), m.obj_header_addr)
             }
-            HardLinkTarget::Root => self.header_on_disk(self.scope_header_addr(LinkScope::Root)),
-        })
+            NamedObject::Object(HardLinkTarget::Group(i)) => {
+                let grp = self.grp(i);
+                let g = grp.lock();
+                (g.life.freed(), g.obj_header_addr)
+            }
+            NamedObject::Object(HardLinkTarget::Root) => {
+                (false, self.scope_header_addr(LinkScope::Root))
+            }
+            NamedObject::Datatype(t) => (false, self.committed_datatypes.lock()[t].addr()),
+        };
+        if freed {
+            // Zero until close gives it a block of its own; see
+            // `place_dangling_targets`.
+            (addr != 0).then_some(addr)
+        } else {
+            self.header_on_disk(addr)
+        }
+    }
+
+    /// Give every deleted object a reference still names, and that never had
+    /// an object header, a zeroed block for the reference to hold.
+    ///
+    /// libhdf5 allocates a header when it creates an object and frees it
+    /// with the last link (`H5O_delete`, H5Oint.c:1505 at eeba6ab8), so a
+    /// reference made before then holds an address where no header is: one
+    /// that reads as a reference, not a null one, and fails to dereference
+    /// ("bad object header version number"). This writer places headers only
+    /// at close, so the object has no address of its own; zero would read
+    /// as a null reference. Runs once the deleted committed datatypes,
+    /// `freed_types`, are known and before any header is placed.
+    fn place_dangling_targets(&mut self, freed_types: &[usize]) -> IoResult<()> {
+        let mut headerless: HashSet<NamedObject> = HashSet::new();
+        for (i, ds) in self.dataset_refs().iter().enumerate() {
+            let m = ds.lock();
+            if m.life.freed() && m.obj_header_addr == 0 {
+                headerless.insert(NamedObject::Object(HardLinkTarget::Dataset(i)));
+            }
+        }
+        for (i, grp) in self.group_refs().iter().enumerate() {
+            let g = grp.lock();
+            if g.life.freed() && g.obj_header_addr == 0 {
+                headerless.insert(NamedObject::Object(HardLinkTarget::Group(i)));
+            }
+        }
+        {
+            let reg = self.committed_datatypes.lock();
+            headerless.extend(
+                freed_types
+                    .iter()
+                    .filter(|&&t| reg[t].addr() == 0)
+                    .map(|&t| NamedObject::Datatype(t)),
+            );
+        }
+        if headerless.is_empty() {
+            return Ok(());
+        }
+        // Each in the order the references first name it.
+        let mut targets: Vec<NamedObject> = Vec::new();
+        let mut named = |t: NamedObject| {
+            if headerless.remove(&t) {
+                targets.push(t);
+            }
+        };
+        self.pending_object_references
+            .lock()
+            .values()
+            .flat_map(BTreeMap::values)
+            .for_each(|&t| named(t));
+        self.pending_heap_references
+            .lock()
+            .iter()
+            .for_each(|p| named(p.target));
+        for r in self.attribute_references.lock().iter() {
+            r.targets.iter().for_each(|&t| named(t));
+        }
+        // A version-1 prefix: libhdf5 decodes no less before it refuses.
+        const BLOCK: u64 = 16;
+        for target in targets {
+            let addr = self.allocator.allocate(BLOCK, FreeSpaceClass::Metadata);
+            self.handle.write_at(addr, &[0; BLOCK as usize])?;
+            match target {
+                NamedObject::Object(HardLinkTarget::Dataset(i)) => {
+                    self.ds(i).lock().obj_header_addr = addr;
+                }
+                NamedObject::Object(HardLinkTarget::Group(i)) => {
+                    self.grp(i).lock().obj_header_addr = addr;
+                }
+                NamedObject::Object(HardLinkTarget::Root) => {}
+                NamedObject::Datatype(t) => {
+                    self.committed_datatypes.lock()[t].header_addr = addr;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// `target`'s path, for a message.
+    fn reference_target_name(&self, target: NamedObject) -> String {
+        match target {
+            NamedObject::Object(HardLinkTarget::Dataset(i)) => {
+                format!("/{}", self.ds(i).lock().name)
+            }
+            NamedObject::Object(HardLinkTarget::Group(i)) => {
+                format!("/{}", self.grp(i).lock().name.trim_start_matches('/'))
+            }
+            NamedObject::Object(HardLinkTarget::Root) => "/".to_string(),
+            NamedObject::Datatype(t) => self.committed_datatype_path(t),
+        }
     }
 
     /// `addr`, when the file holds an object header there.
@@ -12448,8 +13002,8 @@ impl Hdf5Writer {
                 .modelled()
                 .to_vec(),
         };
-        // Snapshot first: resolving a path locks group and dataset slots.
-        let values: Vec<(String, Vec<String>, usize)> = self
+        // Snapshot first: a target's address is read under its own slot lock.
+        let values: Vec<(String, Vec<NamedObject>, usize)> = self
             .attribute_references
             .lock()
             .iter()
@@ -12473,7 +13027,7 @@ impl Hdf5Writer {
     fn stamped_entry(
         &self,
         entry: &AttributeEntry,
-        targets: &[String],
+        targets: &[NamedObject],
         stride: usize,
         addresses: ReferenceAddresses,
     ) -> IoResult<Option<AttributeEntry>> {
@@ -12484,7 +13038,7 @@ impl Hdf5Writer {
         let mut msg = msg.clone();
         let width = self.ctx.sizeof_addr as usize;
         let mut unwritten = None;
-        for (i, target) in targets.iter().enumerate() {
+        for (i, &target) in targets.iter().enumerate() {
             let at = i * stride;
             let held = msg.data.len();
             let slot = msg.data.get_mut(at..at + width).ok_or_else(|| {
@@ -12493,8 +13047,8 @@ impl Hdf5Writer {
                 ))
             })?;
             let address = match addresses {
-                ReferenceAddresses::Assigned => self.object_reference_address(target)?,
-                ReferenceAddresses::Written => match self.written_header_address(target)? {
+                ReferenceAddresses::Assigned => self.reference_address(target),
+                ReferenceAddresses::Written => match self.written_reference_address(target) {
                     Some(address) => address,
                     None => {
                         unwritten = Some(target);
@@ -12512,8 +13066,9 @@ impl Hdf5Writer {
                     name,
                     self.encode_attribute(&stamped),
                     format!(
-                        "it holds a reference to {target}, an object this write session \
-                         created, whose address is written when the file is closed"
+                        "it holds a reference to {}, an object this write session \
+                         created, whose address is written when the file is closed",
+                        self.reference_target_name(target)
                     ),
                 ),
             }
@@ -12699,38 +13254,37 @@ impl Hdf5Writer {
             .retain(|r| !(r.scope == scope && r.name == name));
     }
 
+    /// Every queued object-reference element: its dataset, its index there
+    /// and the object it names.
+    fn queued_object_references(&self) -> Vec<(usize, u64, NamedObject)> {
+        self.pending_object_references
+            .lock()
+            .iter()
+            .flat_map(|(&dataset, elements)| {
+                elements
+                    .iter()
+                    .map(move |(&element, &target)| (dataset, element, target))
+            })
+            .collect()
+    }
+
     /// Write every pending object reference element as its target's object
     /// header address.
     ///
     /// INVARIANT: a reference element on disk holds its target's header
     /// address. Reached through [`write_reference_values`](Self::write_reference_values),
-    /// which places it after every header has an address; a target that no
-    /// longer resolves fails the finalize rather than leaving a placeholder
-    /// behind.
+    /// which places it after every header has an address.
     fn write_object_reference_values(&mut self) -> IoResult<()> {
         // Snapshot rather than drain: a SWMR session finalizes twice, and the
         // close-time finalize rebuilds every header at a fresh address, so the
         // elements must be stamped again with the addresses that survive.
-        let pending: Vec<(usize, u64, String)> = self
-            .pending_object_references
-            .lock()
-            .iter()
-            .map(|p| (p.dataset, p.element, p.target.clone()))
-            .collect();
-        for (dataset, element, target) in &pending {
-            let addr = match self.object_reference_target(target)? {
-                HardLinkTarget::Dataset(i) => self.ds(i).lock().obj_header_addr,
-                HardLinkTarget::Group(i) => self.grp(i).lock().obj_header_addr,
-                HardLinkTarget::Root => self.root_group_addr.ok_or_else(|| {
-                    crate::io::IoError::InvalidState(
-                        "root group header address is not assigned yet".into(),
-                    )
-                })?,
-            };
-            let image = self.object_reference_image(*dataset, addr)?;
-            let data_addr = self.local_element_block(*dataset, "object references")?;
-            self.write_contiguous_bytes(
-                *dataset,
+        let pending = self.queued_object_references();
+        for &(dataset, element, target) in &pending {
+            let addr = self.reference_address(target);
+            let image = self.object_reference_image(dataset, addr)?;
+            let data_addr = self.local_element_block(dataset, "object references")?;
+            self.store_contiguous_bytes(
+                dataset,
                 &ContiguousTarget::Local(data_addr),
                 element * image.len() as u64,
                 &image,
@@ -12816,8 +13370,11 @@ impl Hdf5Writer {
         // call that got it wrong rather than after half the batch is on disk.
         let sa = self.ctx.sizeof_addr as usize;
         let mut blobs = Vec::with_capacity(targets.len());
+        let mut objects = Vec::with_capacity(targets.len());
         for (path, selection) in targets {
-            self.region_reference_target(path)?;
+            objects.push(NamedObject::Object(HardLinkTarget::Dataset(
+                self.region_reference_target(path)?,
+            )));
             validate_region_selection(selection, path)?;
             let mut blob = vec![0u8; sa];
             blob.extend_from_slice(&selection.encode_at(self.encoding_libver()).map_err(|e| {
@@ -12847,7 +13404,7 @@ impl Hdf5Writer {
                 collection,
                 index: obj_index,
                 token_offset: 0,
-                target: PendingHeapTarget::Dataset(targets[i].0.to_string()),
+                target: objects[i],
             });
         }
         Ok(())
@@ -12905,8 +13462,8 @@ impl Hdf5Writer {
         // a selection an extent does not admit or an attribute that does not
         // exist is reported at the call that got it wrong rather than after
         // half the batch is on disk.
-        let mut blobs: Vec<(u64, ReferenceKind, PendingHeapTarget, Vec<u8>)> = Vec::new();
-        let mut inline: Vec<(u64, String)> = Vec::new();
+        let mut blobs: Vec<(u64, ReferenceKind, NamedObject, Vec<u8>)> = Vec::new();
+        let mut inline: Vec<(u64, NamedObject)> = Vec::new();
         for (i, (path, target)) in targets.iter().enumerate() {
             let element = start + i as u64;
             // The rank of the extent the selection is over, which only a region
@@ -12914,8 +13471,7 @@ impl Hdf5Writer {
             let mut extent_rank = 0;
             let (kind, pending) = match target {
                 ReferenceTarget::Object => {
-                    self.object_reference_target(path)?;
-                    inline.push((element, (*path).to_string()));
+                    inline.push((element, self.object_reference_target(path)?));
                     continue;
                 }
                 ReferenceTarget::Region(selection) => {
@@ -12928,15 +13484,17 @@ impl Hdf5Writer {
                     };
                     (
                         ReferenceKind::DatasetRegion2,
-                        PendingHeapTarget::Dataset((*path).to_string()),
+                        NamedObject::Object(HardLinkTarget::Dataset(ds)),
                     )
                 }
                 ReferenceTarget::Attribute(name) => {
                     crate::path::require_name(name)?;
-                    let scope = match self.object_reference_target(path)? {
-                        HardLinkTarget::Dataset(i) => AttrScope::Dataset(i),
-                        HardLinkTarget::Group(i) => AttrScope::Group(i),
-                        HardLinkTarget::Root => AttrScope::Root,
+                    let object = self.object_reference_target(path)?;
+                    let scope = match object {
+                        NamedObject::Object(HardLinkTarget::Dataset(i)) => AttrScope::Dataset(i),
+                        NamedObject::Object(HardLinkTarget::Group(i)) => AttrScope::Group(i),
+                        NamedObject::Object(HardLinkTarget::Root) => AttrScope::Root,
+                        NamedObject::Datatype(t) => AttrScope::Datatype(t),
                     };
                     if !self
                         .object_attributes(scope)?
@@ -12947,10 +13505,7 @@ impl Hdf5Writer {
                             "attribute '{name}' of reference target '{path}'"
                         )));
                     }
-                    (
-                        ReferenceKind::Attr,
-                        PendingHeapTarget::Object((*path).to_string()),
-                    )
+                    (ReferenceKind::Attr, object)
                 }
             };
             blobs.push((
@@ -12997,7 +13552,7 @@ impl Hdf5Writer {
                 collection,
                 index: obj_index,
                 token_offset: REVISED_BLOB_TOKEN_OFFSET,
-                target: target.clone(),
+                target: *target,
             });
         }
         drop(pending);
@@ -13015,12 +13570,11 @@ impl Hdf5Writer {
     /// as a reference nothing can dereference.
     fn region_reference_target(&self, path: &str) -> IoResult<usize> {
         match self.object_reference_target(path)? {
-            HardLinkTarget::Dataset(i) => Ok(i),
-            HardLinkTarget::Group(_) | HardLinkTarget::Root => {
-                Err(crate::io::IoError::InvalidState(format!(
-                    "region reference target '{path}' is not a dataset"
-                )))
-            }
+            NamedObject::Object(HardLinkTarget::Dataset(i)) => Ok(i),
+            NamedObject::Object(HardLinkTarget::Group(_) | HardLinkTarget::Root)
+            | NamedObject::Datatype(_) => Err(crate::io::IoError::InvalidState(format!(
+                "region reference target '{path}' is not a dataset"
+            ))),
         }
     }
 
@@ -13039,11 +13593,11 @@ impl Hdf5Writer {
         // Snapshot rather than drain, for the same reason the object-reference
         // pass does: a SWMR session finalizes twice and the close-time finalize
         // rebuilds every header at a fresh address.
-        let pending: Vec<(u64, u16, usize, PendingHeapTarget)> = self
+        let pending: Vec<(u64, u16, usize, NamedObject)> = self
             .pending_heap_references
             .lock()
             .iter()
-            .map(|p| (p.collection, p.index, p.token_offset, p.target.clone()))
+            .map(|p| (p.collection, p.index, p.token_offset, p.target))
             .collect();
         if pending.is_empty() {
             return Ok(());
@@ -13053,18 +13607,12 @@ impl Hdf5Writer {
         // rewritten once.
         let mut per_collection: std::collections::BTreeMap<u64, Vec<(u16, usize, u64)>> =
             Default::default();
-        for (collection, index, token_offset, target) in &pending {
-            let addr = match target {
-                PendingHeapTarget::Dataset(path) => {
-                    let ds = self.region_reference_target(path)?;
-                    self.ds(ds).lock().obj_header_addr
-                }
-                PendingHeapTarget::Object(path) => self.object_reference_address(path)?,
-            };
-            per_collection
-                .entry(*collection)
-                .or_default()
-                .push((*index, *token_offset, addr));
+        for &(collection, index, token_offset, target) in &pending {
+            per_collection.entry(collection).or_default().push((
+                index,
+                token_offset,
+                self.reference_address(target),
+            ));
         }
         for (collection, patches) in per_collection {
             let (mut gcol, declared) =
@@ -13185,6 +13733,7 @@ impl Hdf5Writer {
             .dataset_at(&path)
             .ok_or_else(|| self.absent(&path, || name.to_string()))?;
         self.record_dataset_open(index);
+        self.check_dataset_open(index)?;
         Ok(index)
     }
 
@@ -16232,7 +16781,7 @@ impl Hdf5Writer {
                 fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
                 alloc_time: None,
-                layout_version: 4,
+                layout_version: LAYOUT_VERSION_DEFAULT,
                 dont_filter_partial_bound_chunks: false,
                 times: self.created_object_times(),
             },
@@ -16437,7 +16986,7 @@ impl Hdf5Writer {
                 fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
                 alloc_time: None,
-                layout_version: 4,
+                layout_version: LAYOUT_VERSION_DEFAULT,
                 dont_filter_partial_bound_chunks: false,
                 times: self.created_object_times(),
             },
@@ -16505,11 +17054,7 @@ impl Hdf5Writer {
                 datatype,
                 committed_type: None,
                 external: None,
-                virtual_storage: Some(VirtualStorage {
-                    heap_addr,
-                    heap_index: heap_index as u32,
-                    mappings,
-                }),
+                virtual_storage: Some(VirtualStorage::new(heap_addr, heap_index as u32, mappings)),
                 dataspace,
                 reopened: None,
                 obj_header_addr: 0, // set during finalize
@@ -16600,7 +17145,7 @@ impl Hdf5Writer {
                 fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
                 alloc_time: None,
-                layout_version: 4,
+                layout_version: LAYOUT_VERSION_DEFAULT,
                 dont_filter_partial_bound_chunks: false,
                 times: self.created_object_times(),
             },
@@ -16650,7 +17195,7 @@ impl Hdf5Writer {
                 fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
                 alloc_time: None,
-                layout_version: 4,
+                layout_version: LAYOUT_VERSION_DEFAULT,
                 dont_filter_partial_bound_chunks: false,
                 times: self.created_object_times(),
             },
@@ -16793,22 +17338,22 @@ impl Hdf5Writer {
     /// read side of [`write_contiguous_bytes`](Self::write_contiguous_bytes).
     /// Storage in this file that nothing has written yet reads as zeros; an
     /// external file must exist.
-    fn read_contiguous_bytes(
+    fn read_contiguous_bytes<B: crate::format::defined::Byte>(
         &self,
         index: usize,
         m: &DatasetInfo,
         off: u64,
-        out: &mut [u8],
+        out: &mut [B],
     ) -> IoResult<()> {
         match m.contiguous_target() {
             Some(ContiguousTarget::Local(addr)) => {
                 let got = self.handle.read_at_most(addr + off, out.len() as u64)?;
-                out[..got.len()].copy_from_slice(&got);
-                out[got.len()..].fill(0);
+                B::copy_in(&mut out[..got.len()], &got);
+                out[got.len()..].fill(B::of(0));
             }
             Some(ContiguousTarget::External(files)) => {
                 let prefix = self.efile_prefix(index);
-                read_external_file_bytes(&files, prefix.as_deref(), off, out)?;
+                read_external_file_bytes(&files, prefix.as_deref(), off, B::init(out))?;
             }
             Some(ContiguousTarget::Compact) => {
                 let image = m.compact.as_deref().unwrap_or_default();
@@ -16820,7 +17365,7 @@ impl Hdf5Writer {
                         image.len()
                     ))
                 })?;
-                out.copy_from_slice(src);
+                B::copy_in(out, src);
             }
             Some(ContiguousTarget::Virtual) => {
                 return Err(crate::io::IoError::InvalidState(format!(
@@ -16829,7 +17374,7 @@ impl Hdf5Writer {
                     m.name
                 )))
             }
-            Some(ContiguousTarget::Unallocated) | None => out.fill(0),
+            Some(ContiguousTarget::Unallocated) | None => out.fill(B::of(0)),
         }
         Ok(())
     }
@@ -16862,6 +17407,41 @@ impl Hdf5Writer {
     }
 
     /// Write `data` into a contiguous dataset's raw storage at *dataset-
+    /// relative* byte offset `off`, in place of the object references queued
+    /// for the elements it covers, as an `H5Dwrite` over them replaces them.
+    fn write_contiguous_bytes(
+        &self,
+        index: usize,
+        target: &ContiguousTarget,
+        off: u64,
+        data: &[u8],
+    ) -> IoResult<()> {
+        self.drop_queued_references(index, off, data.len() as u64);
+        self.store_contiguous_bytes(index, target, off, data)
+    }
+
+    /// Drop the object references queued for the elements of dataset `index`
+    /// that the `len` bytes at `off` cover.
+    fn drop_queued_references(&self, index: usize, off: u64, len: u64) {
+        if len == 0 || !self.pending_object_references.lock().contains_key(&index) {
+            return;
+        }
+        let width = u64::from(self.ds(index).lock().datatype.element_size_ctx(&self.ctx));
+        let covered = off / width..off.saturating_add(len).div_ceil(width);
+        let mut queue = self.pending_object_references.lock();
+        let Some(elements) = queue.get_mut(&index) else {
+            return;
+        };
+        let gone: Vec<u64> = elements.range(covered).map(|(&e, _)| e).collect();
+        for e in gone {
+            elements.remove(&e);
+        }
+        if elements.is_empty() {
+            queue.remove(&index);
+        }
+    }
+
+    /// Store `data` in a contiguous dataset's raw storage at *dataset-
     /// relative* byte offset `off`.
     ///
     /// The single owner of a contiguous raw-data write. Which storage that is
@@ -16871,7 +17451,7 @@ impl Hdf5Writer {
     ///
     /// It takes the registry lock, and for a compact target the dataset's slot
     /// lock, so the caller must not hold the slot lock.
-    fn write_contiguous_bytes(
+    fn store_contiguous_bytes(
         &self,
         index: usize,
         target: &ContiguousTarget,
@@ -16922,7 +17502,7 @@ impl Hdf5Writer {
     /// creation time.
     pub fn write_dataset_raw(&self, index: usize, data: &[u8]) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.write_op();
+        let _op = ds.write_op(Writes::Elements)?;
         let target = {
             let mut g = ds.lock();
             let Some(target) = g.contiguous_target() else {
@@ -16958,7 +17538,7 @@ impl Hdf5Writer {
     #[cfg(test)]
     pub fn write_chunk(&self, index: usize, chunk_idx: u64, data: &[u8]) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.write_op();
+        let _op = ds.write_op(Writes::Elements)?;
         self.flush_append_buffer(index)?;
         self.write_chunk_inner(index, chunk_idx, data)
     }
@@ -17590,7 +18170,14 @@ impl Hdf5Writer {
         if chunk_idx + 1 > c.ea_header.max_idx_set {
             c.ea_header.max_idx_set = chunk_idx + 1;
         }
-        Ok(())
+        ds.supersede_cached_chunk(|| {
+            crate::io::chunk_grid::coords_of(
+                &m.dataspace.dims,
+                m.dataspace.max_dims.as_deref(),
+                m.chunk_dims().unwrap_or_default(),
+                chunk_idx,
+            )
+        })
     }
 
     /// Write a slice (hyperslab) of data to a dataset, contiguous or chunked.
@@ -17609,7 +18196,7 @@ impl Hdf5Writer {
         data: &[u8],
     ) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.write_op();
+        let _op = ds.write_op(Writes::Elements)?;
         self.write_slice_inner(index, starts, counts, data)
     }
 
@@ -17644,9 +18231,6 @@ impl Hdf5Writer {
             return Ok(());
         }
 
-        // `dims` borrows the dataset slot; collect what the writers below need
-        // so the guard can be dropped before they re-lock it.
-        let dims = dims.clone();
         let Some(target) = ds.contiguous_target() else {
             drop(ds);
             // Rows the append buffer holds are not in the chunks yet; writing
@@ -17659,28 +18243,16 @@ impl Hdf5Writer {
         let target = self.place_contiguous(&mut ds, target, full_overwrite)?;
         drop(ds);
 
-        // Write each maximal contiguous run in one write. Trailing
-        // full-selected dimensions coalesce, mirroring the read path: a slice
-        // with a full last axis becomes one write per outer index instead of
-        // one write per last-axis row.
-        for_each_contiguous_run(
-            &dims,
-            starts,
-            counts,
-            element_size,
-            |dst_off, src_off, len| {
-                self.write_contiguous_bytes(index, &target, dst_off, &data[src_off..src_off + len])
-            },
-        )?;
-
-        Ok(())
+        self.write_contiguous_selection(index, &target, starts, counts, element_size, data)
     }
 
     /// Write a hyperslab into a chunked dataset, one chunk at a time.
     ///
     /// The selection is already validated by [`write_slice`](Self::write_slice).
     /// For each chunk the selection touches, the chunk's share of `data` is
-    /// scattered into a whole-chunk buffer and the chunk is rewritten:
+    /// scattered into its image in the dataset's chunk cache
+    /// ([`write_cached_part`](Self::write_cached_part)); the images the cache
+    /// let go meanwhile are stored before the write returns:
     ///
     /// - a chunk the selection covers completely is built from `data` alone —
     ///   nothing needs reading back (libhdf5 takes the same shortcut with the
@@ -17705,8 +18277,30 @@ impl Hdf5Writer {
         let chunk_bytes = crate::format::bytes::to_usize(geo.chunk_bytes()).map_err(|_| {
             crate::io::IoError::InvalidState("chunk too big to fit in size_t".into())
         })?;
+        // An append writes past the extent, so the selection alone does not
+        // keep a chunk the index cannot hold out of the cache.
+        let last: Vec<u64> = (starts.iter().zip(counts).zip(&geo.chunk_dims))
+            .map(|((&s, &c), &k)| s.saturating_add(c - 1) / k)
+            .collect();
+        let grid =
+            crate::io::chunk_grid::index_grid(&geo.dims, geo.max_dims.as_deref(), &geo.chunk_dims)?;
+        crate::io::chunk_grid::check_coords(&grid, geo.max_dims.as_deref(), &last)?;
+        self.alloc_chunk_index(index)?;
+        let call = chunk_cache::WriteCall::new(
+            data,
+            starts,
+            counts,
+            &geo.chunk_dims,
+            geo.element_size,
+            chunk_bytes,
+        )?;
+        let cell = self.ds(index);
+        let lending = chunk_cache::Lending {
+            cell: &cell,
+            call: &call,
+        };
 
-        for_each_touched_chunk(&geo.chunk_dims, starts, counts, |part| {
+        let written = for_each_touched_chunk(&geo.chunk_dims, starts, counts, |part| {
             let ChunkPart {
                 coords,
                 in_chunk,
@@ -17714,41 +18308,29 @@ impl Hdf5Writer {
                 extent,
             } = part;
             let covers_whole_chunk = in_chunk.iter().all(|&o| o == 0) && extent == &geo.chunk_dims;
-            let mut buf = if covers_whole_chunk {
-                // Every byte is overwritten below.
-                vec![0u8; chunk_bytes]
-            } else {
-                match self.read_chunk_at_coords(index, coords)? {
-                    Some(existing) => {
-                        if existing.len() != chunk_bytes {
-                            return Err(crate::io::IoError::InvalidState(format!(
-                                "stored chunk at {coords:?} is {} bytes but the chunk shape \
-                                 needs {chunk_bytes}",
-                                existing.len()
-                            )));
-                        }
-                        existing
-                    }
-                    None => self.new_write_chunk_buffer(index, chunk_bytes),
-                }
+            let patch = |buf: &mut [u8]| {
+                for_each_dual_row(
+                    &geo.chunk_dims,
+                    in_chunk,
+                    counts,
+                    in_data,
+                    extent,
+                    geo.element_size,
+                    |row| copy_row(buf, data, &row),
+                )
             };
-
-            for_each_dual_run(
-                &geo.chunk_dims,
-                in_chunk,
-                counts,
-                in_data,
-                extent,
-                geo.element_size,
-                |dst_off, src_off, len| {
-                    let dst = crate::format::bytes::to_usize(dst_off)?;
-                    let src = crate::format::bytes::to_usize(src_off)?;
-                    buf[dst..dst + len].copy_from_slice(&data[src..src + len]);
-                    Ok(())
-                },
-            )?;
-            self.write_chunk_at_coords(index, coords, &buf)
-        })
+            let naccessed = extent.iter().product::<u64>() * geo.element_size;
+            self.write_cached_part(index, &call, coords, covers_whole_chunk, naccessed, patch)
+        });
+        // What the call evicted goes out before it returns, whatever else
+        // it did: a later call never meets it waiting.
+        let drained = self.store_waiting(index, Some(&call));
+        let written = written.and(drained);
+        if written.is_ok() {
+            self.pack_lent(index, &call);
+        }
+        drop(lending);
+        written
     }
 
     /// The chunk geometry a hyperslab is walked over, refused when the chunk
@@ -17897,10 +18479,10 @@ impl Hdf5Writer {
             attrs.push(entry);
             Ok(None)
         })??;
-        match old {
-            Some(old) => self.release_attr_vlen(&old),
-            None => Ok(()),
+        if let Some(old) = old {
+            self.release_attr_vlen_or_leak(&old);
         }
+        Ok(())
     }
 
     /// Write a value into `target`'s attribute `name` in place, as
@@ -17923,7 +18505,11 @@ impl Hdf5Writer {
             AttrValue::VlenStrings(values) => {
                 // `H5T__vlen_disk_write` frees each element's old heap object
                 // before it puts the new one (H5Tvlen.c:870-880 at eeba6ab8);
-                // the attribute holds null references in between.
+                // the attribute holds null references in between. A heap that
+                // does not read fails the write before the value changes, as
+                // `H5T_convert` fails before `H5O__attr_write` (H5Aint.c:904-906,
+                // :930).
+                self.check_attr_vlen_release(&AttributeEntry::from(stored.clone()))?;
                 let old =
                     self.replace_attribute_value(scope, &stored, vec![0; stored.data.len()])?;
                 self.release_attr_vlen(&AttributeEntry::from(AttributeMessage {
@@ -17933,21 +18519,22 @@ impl Hdf5Writer {
                 (self.vlen_string_image(values)?, None)
             }
             AttrValue::ObjectReferences(paths) => {
-                for path in paths {
-                    self.object_reference_target(path)?;
-                }
-                (vec![0; paths.len() * stride], Some(paths))
+                let targets = paths
+                    .iter()
+                    .map(|path| self.object_reference_target(path))
+                    .collect::<IoResult<Vec<_>>>()?;
+                (vec![0; paths.len() * stride], Some(targets))
             }
         };
         self.replace_attribute_value(scope, &stored, image)?;
-        if let Some(paths) = references {
+        if let Some(targets) = references {
             self.forget_attribute_reference(scope, name);
             self.attribute_references
                 .lock()
                 .push(AttributeReferenceValue {
                     scope,
                     name: name.to_string(),
-                    targets: paths.iter().map(|p| (*p).to_string()).collect(),
+                    targets,
                     stride,
                 });
         }
@@ -18062,12 +18649,12 @@ impl Hdf5Writer {
     ///
     /// `dims` is the attribute's dataspace: empty for the scalar shape a
     /// single reference takes, `&[n]` for an array of them. Each path names a
-    /// dataset or a group (`/` is the root group) and must already exist. What
-    /// reaches the file is each target's object header address, which finalize
-    /// assigns — so the paths are what is stored, and the attribute's message
-    /// is built from them every time an object header is
-    /// ([`object_attributes`](Self::object_attributes)). The message carries a
-    /// zero image of the final width until then.
+    /// dataset, a group (`/` is the root group) or a committed datatype and
+    /// must already exist. What reaches the file is each target's object
+    /// header address, which finalize assigns — so the paths are what is
+    /// stored, and the attribute's message is built from them every time an
+    /// object header is ([`object_attributes`](Self::object_attributes)). The
+    /// message carries a zero image of the final width until then.
     pub fn set_object_reference_attribute(
         &self,
         target: AttrTarget<'_>,
@@ -18090,11 +18677,10 @@ impl Hdf5Writer {
                 paths.len()
             )));
         }
-        // Resolve now as well as at finalize, so a path that names nothing is
-        // reported at the call that got it wrong.
-        for path in paths {
-            self.object_reference_target(path)?;
-        }
+        let targets = paths
+            .iter()
+            .map(|path| self.object_reference_target(path))
+            .collect::<IoResult<Vec<_>>>()?;
         let datatype = DatatypeMessage::object_reference(&self.ctx);
         let image = vec![0u8; paths.len() * datatype.element_size() as usize];
         let attr = if dims.is_empty() {
@@ -18110,7 +18696,7 @@ impl Hdf5Writer {
             .push(AttributeReferenceValue {
                 scope,
                 name: name.to_string(),
-                targets: paths.iter().map(|p| (*p).to_string()).collect(),
+                targets,
                 stride: self.ctx.sizeof_addr as usize,
             });
         Ok(())
@@ -18211,14 +18797,18 @@ impl Hdf5Writer {
                 lists.len()
             )));
         }
-        if lists[idx].contains(&scale_path) {
+        let scale = NamedObject::Object(HardLinkTarget::Dataset(dsid));
+        if lists[idx].contains(&scale) {
             return Ok(());
         }
-        lists[idx].push(scale_path);
+        lists[idx].push(scale);
         self.write_dimension_list(did, &lists)?;
 
         let mut entries = self.reference_list(dsid)?;
-        entries.push((data_path, idx as u32));
+        entries.push((
+            NamedObject::Object(HardLinkTarget::Dataset(did)),
+            idx as u32,
+        ));
         self.write_reference_list(dsid, &entries)?;
 
         if !self.is_dimension_scale(dsid)? {
@@ -18374,20 +18964,20 @@ impl Hdf5Writer {
         })
     }
 
-    /// The path of the object whose header is at `addr` in the file as it
-    /// was opened — what an object reference read back from an append
-    /// session's existing attributes names.
-    fn path_of_header_address(&self, addr: u64) -> IoResult<String> {
-        for ds in self.dataset_refs() {
+    /// The object whose header is at `addr` in the file as it was opened —
+    /// what an object reference read back from an append session's existing
+    /// attributes names.
+    fn object_at_header_address(&self, addr: u64) -> IoResult<NamedObject> {
+        for (i, ds) in self.dataset_refs().into_iter().enumerate() {
             let m = ds.lock();
             if m.life.named() && m.obj_header_addr == addr && self.header_on_disk(addr).is_some() {
-                return Ok(m.name.clone());
+                return Ok(NamedObject::Object(HardLinkTarget::Dataset(i)));
             }
         }
-        for grp in self.group_refs() {
+        for (i, grp) in self.group_refs().into_iter().enumerate() {
             let g = grp.lock();
             if g.life.named() && g.obj_header_addr == addr && self.header_on_disk(addr).is_some() {
-                return Ok(g.name.clone());
+                return Ok(NamedObject::Object(HardLinkTarget::Group(i)));
             }
         }
         Err(crate::io::IoError::InvalidState(format!(
@@ -18395,16 +18985,16 @@ impl Hdf5Writer {
         )))
     }
 
-    /// The path a reference slot inside a global heap object names: the one
-    /// registered for stamping when this session wrote the slot, else the
+    /// The object a reference slot inside a global heap object names: the
+    /// one registered for stamping when this session wrote the slot, else the
     /// one the address on disk resolves to.
-    fn heap_reference_path(
+    fn heap_reference_target(
         &self,
         collection: u64,
         index: u16,
         token_offset: usize,
         on_disk: &[u8],
-    ) -> IoResult<String> {
+    ) -> IoResult<NamedObject> {
         let registered = self
             .pending_heap_references
             .lock()
@@ -18412,20 +19002,18 @@ impl Hdf5Writer {
             .find(|p| {
                 p.collection == collection && p.index == index && p.token_offset == token_offset
             })
-            .map(|p| match &p.target {
-                PendingHeapTarget::Dataset(path) | PendingHeapTarget::Object(path) => path.clone(),
-            });
-        if let Some(path) = registered {
-            return Ok(path);
+            .map(|p| p.target);
+        if let Some(target) = registered {
+            return Ok(target);
         }
         let mut raw = [0u8; 8];
         raw[..on_disk.len()].copy_from_slice(on_disk);
-        self.path_of_header_address(u64::from_le_bytes(raw))
+        self.object_at_header_address(u64::from_le_bytes(raw))
     }
 
-    /// Dataset `did`'s `DIMENSION_LIST` as the paths of the scales on each
-    /// axis, or `None` when it has no such attribute.
-    fn dimension_list(&self, did: usize) -> IoResult<Option<Vec<Vec<String>>>> {
+    /// Dataset `did`'s `DIMENSION_LIST` as the scales on each axis, or
+    /// `None` when it has no such attribute.
+    fn dimension_list(&self, did: usize) -> IoResult<Option<Vec<Vec<NamedObject>>>> {
         use crate::format::global_heap::{decode_vlen_reference, vlen_reference_size};
 
         let Some(entry) = self.dataset_attribute(did, DIMENSION_LIST)? else {
@@ -18461,7 +19049,7 @@ impl Hdf5Writer {
         for elem in msg.data.chunks_exact(ref_size) {
             let (seq_len, addr, obj_idx) = decode_vlen_reference(elem, &self.ctx)?;
             let seq_len = seq_len as usize;
-            let mut paths = Vec::with_capacity(seq_len);
+            let mut scales = Vec::with_capacity(seq_len);
             if seq_len > 0 {
                 let index = u16::try_from(obj_idx).map_err(|_| {
                     crate::io::IoError::InvalidState(format!(
@@ -18477,7 +19065,7 @@ impl Hdf5Writer {
                     )));
                 }
                 for k in 0..seq_len {
-                    paths.push(self.heap_reference_path(
+                    scales.push(self.heap_reference_target(
                         addr,
                         index,
                         k * sa,
@@ -18485,7 +19073,7 @@ impl Hdf5Writer {
                     )?);
                 }
             }
-            lists.push(paths);
+            lists.push(scales);
         }
         Ok(Some(lists))
     }
@@ -18499,7 +19087,7 @@ impl Hdf5Writer {
     /// an axis with no scale is an empty heap object, as libhdf5's
     /// `H5VL__native_blob_put` stores an empty sequence. The attribute's
     /// value is the vlen reference to each object, final at write time.
-    fn write_dimension_list(&self, did: usize, lists: &[Vec<String>]) -> IoResult<()> {
+    fn write_dimension_list(&self, did: usize, lists: &[Vec<NamedObject>]) -> IoResult<()> {
         use crate::format::global_heap::{
             encode_vlen_reference, vlen_reference_size, vlen_seq_len,
         };
@@ -18520,12 +19108,12 @@ impl Hdf5Writer {
             let mut data = Vec::with_capacity(lists.len() * vlen_reference_size(&self.ctx));
             let mut pending = self.pending_heap_references.lock();
             for (axis, &(collection, index)) in placements.iter().enumerate() {
-                for (k, path) in lists[axis].iter().enumerate() {
+                for (k, &target) in lists[axis].iter().enumerate() {
                     pending.push(PendingHeapReference {
                         collection,
                         index,
                         token_offset: k * sa,
-                        target: PendingHeapTarget::Object(path.clone()),
+                        target,
                     });
                 }
                 data.extend_from_slice(&encode_vlen_reference(
@@ -18547,9 +19135,9 @@ impl Hdf5Writer {
         })
     }
 
-    /// Scale `dsid`'s `REFERENCE_LIST` as (dataset path, axis) pairs; empty
-    /// when it has no such attribute.
-    fn reference_list(&self, dsid: usize) -> IoResult<Vec<(String, u32)>> {
+    /// Scale `dsid`'s `REFERENCE_LIST` as (dataset, axis) pairs; empty when
+    /// it has no such attribute.
+    fn reference_list(&self, dsid: usize) -> IoResult<Vec<(NamedObject, u32)>> {
         let Some(entry) = self.dataset_attribute(dsid, REFERENCE_LIST)? else {
             return Ok(Vec::new());
         };
@@ -18601,7 +19189,7 @@ impl Hdf5Writer {
             ));
         };
         let stride = *size as usize;
-        let registered: Option<Vec<String>> = self
+        let registered: Option<Vec<NamedObject>> = self
             .attribute_references
             .lock()
             .iter()
@@ -18613,8 +19201,8 @@ impl Hdf5Writer {
                 elem.get(offset as usize..offset as usize + len)
                     .ok_or_else(|| unsupported(format!("element {i} is too short for its members")))
             };
-            let path = match &registered {
-                Some(targets) => targets.get(i).cloned().ok_or_else(|| {
+            let target = match &registered {
+                Some(targets) => targets.get(i).copied().ok_or_else(|| {
                     crate::io::IoError::InvalidState(format!(
                         "REFERENCE_LIST of '{}' entry {i} has no registered target",
                         name()
@@ -18623,7 +19211,7 @@ impl Hdf5Writer {
                 None => {
                     let mut raw = [0u8; 8];
                     raw[..sa].copy_from_slice(at(dataset.offset, sa)?);
-                    self.path_of_header_address(u64::from_le_bytes(raw))?
+                    self.object_at_header_address(u64::from_le_bytes(raw))?
                 }
             };
             let dim: [u8; 4] = at(dimension.offset, 4)?.try_into().expect("4 bytes");
@@ -18632,7 +19220,7 @@ impl Hdf5Writer {
             } else {
                 u32::from_le_bytes(dim)
             };
-            entries.push((path, dim));
+            entries.push((target, dim));
         }
         Ok(entries)
     }
@@ -18646,7 +19234,7 @@ impl Hdf5Writer {
     /// trailing padding — 16 bytes over 8-byte addresses. The addresses are
     /// stamped at finalize through [`object_attributes`](Self::object_attributes)
     /// like any reference attribute's; the `dimension` fields are final here.
-    fn write_reference_list(&self, dsid: usize, entries: &[(String, u32)]) -> IoResult<()> {
+    fn write_reference_list(&self, dsid: usize, entries: &[(NamedObject, u32)]) -> IoResult<()> {
         use crate::format::messages::datatype::CompoundMember;
 
         let target = AttrTarget::Dataset(dsid);
@@ -18684,7 +19272,7 @@ impl Hdf5Writer {
             .push(AttributeReferenceValue {
                 scope: AttrScope::Dataset(dsid),
                 name: REFERENCE_LIST.to_string(),
-                targets: entries.iter().map(|(p, _)| p.clone()).collect(),
+                targets: entries.iter().map(|&(target, _)| target).collect(),
                 stride,
             });
         Ok(())
@@ -18775,7 +19363,7 @@ impl Hdf5Writer {
             return Ok(Created);
         };
         let origin = Rewritten(old.creation_index());
-        self.release_attr_vlen(&old)?;
+        self.release_attr_vlen_or_leak(&old);
         Ok(origin)
     }
 
@@ -18789,23 +19377,49 @@ impl Hdf5Writer {
     /// intact. Under SWMR nothing is released: a streaming reader may hold
     /// the references (the same rule `swmr_active` sets for chunks).
     fn release_attr_vlen(&self, old: &AttributeEntry) -> IoResult<()> {
-        use crate::format::messages::datatype::DatatypeMessage;
-        if self.swmr_active {
-            return Ok(());
+        match self.attr_heap_refs(old) {
+            Some(refs) => self.release_vlen_references(refs),
+            None => Ok(()),
         }
-        // An attribute whose message this crate could not decode keeps
-        // whatever heap space it references: releasing objects named by bytes
-        // we cannot interpret would free storage that is still live.
-        let Some(old) = old.readable() else {
+    }
+
+    /// Fail where [`release_attr_vlen`](Self::release_attr_vlen) of `old`
+    /// would fail before it changes anything, changing nothing.
+    fn check_attr_vlen_release(&self, old: &AttributeEntry) -> IoResult<()> {
+        let Some(refs) = self.attr_heap_refs(old) else {
             return Ok(());
         };
-        if matches!(
-            old.datatype,
-            DatatypeMessage::VarLenString { .. } | DatatypeMessage::VarLenSequence { .. }
-        ) {
-            self.release_vlen_references(&old.data)?;
+        let mut per_collection = std::collections::BTreeMap::new();
+        self.vlen_heap_objects(refs, &mut per_collection)?;
+        let _cwfs = self.cwfs.lock();
+        self.heap_removal(&per_collection).map(drop)
+    }
+
+    /// [`release_vlen_references_or_leak`](Self::release_vlen_references_or_leak)
+    /// of what a deleted or replaced attribute `old` names: libhdf5's
+    /// `H5Adelete` frees none of it.
+    fn release_attr_vlen_or_leak(&self, old: &AttributeEntry) {
+        if let Some(refs) = self.attr_heap_refs(old) {
+            self.release_vlen_references_or_leak(refs);
         }
-        Ok(())
+    }
+
+    /// The vlen references attribute `entry`'s value holds, which
+    /// [`release_attr_vlen`](Self::release_attr_vlen) releases: none under
+    /// SWMR, and none for an attribute whose message this crate could not
+    /// decode, as releasing objects named by bytes it cannot interpret would
+    /// free storage that is still live.
+    fn attr_heap_refs<'e>(&self, entry: &'e AttributeEntry) -> Option<&'e [u8]> {
+        use crate::format::messages::datatype::DatatypeMessage;
+        if self.swmr_active {
+            return None;
+        }
+        let attr = entry.readable()?;
+        matches!(
+            attr.datatype,
+            DatatypeMessage::VarLenString { .. } | DatatypeMessage::VarLenSequence { .. }
+        )
+        .then_some(attr.data.as_slice())
     }
 
     /// Run `f` on the attribute list of `scope`, which
@@ -19154,7 +19768,7 @@ impl Hdf5Writer {
                 fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
                 alloc_time: None,
-                layout_version: 4,
+                layout_version: LAYOUT_VERSION_DEFAULT,
                 dont_filter_partial_bound_chunks: false,
                 times: self.created_object_times(),
                 chunked: None,
@@ -19269,7 +19883,7 @@ impl Hdf5Writer {
                 fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
                 alloc_time: None,
-                layout_version: 4,
+                layout_version: LAYOUT_VERSION_DEFAULT,
                 dont_filter_partial_bound_chunks: false,
                 times: self.created_object_times(),
                 chunked: None,
@@ -19358,7 +19972,7 @@ impl Hdf5Writer {
         // extend below are separate slot acquisitions that a concurrent
         // same-dataset append must not interleave with.
         let cell = self.ds(ds_index);
-        let _op = cell.write_op();
+        let op = cell.write_op(Writes::Elements)?;
 
         // The elements about to be written are vlen references; any other
         // element type would be overwritten with them as raw bytes.
@@ -19457,9 +20071,9 @@ impl Hdf5Writer {
         // Extend dims
         let mut new_dims = dims;
         new_dims[0] = logical_dim0;
-        self.extend_dataset_inner(ds_index, &new_dims)?;
+        self.extend_dataset_inner(&op, &new_dims)?;
 
-        Ok(())
+        self.close_unopened_chunk_cache(ds_index)
     }
 
     /// Replace elements `start .. start + strings.len()` of a 1-D
@@ -19516,7 +20130,7 @@ impl Hdf5Writer {
         // slice write below must not interleave with a concurrent
         // same-dataset operation.
         let cell = self.ds(ds_index);
-        let _op = cell.write_op();
+        let _op = cell.write_op(Writes::Elements)?;
 
         // Snapshot what the write needs, then drop the guard: `write_slice`
         // below re-locks the same slot.
@@ -19624,20 +20238,13 @@ impl Hdf5Writer {
             let ds = self.ds(ds_index);
             let m = ds.lock();
             if !m.is_chunked() {
-                let dims = m.dataspace.dims.clone();
-                for_each_contiguous_run(
-                    &dims,
+                self.read_contiguous_selection(
+                    ds_index,
+                    &m,
                     starts,
                     counts,
                     element_size as u64,
-                    |src_off, out_off, len| {
-                        self.read_contiguous_bytes(
-                            ds_index,
-                            &m,
-                            src_off,
-                            &mut out[out_off..out_off + len],
-                        )
-                    },
+                    &mut out,
                 )?;
                 return Ok(out);
             }
@@ -19649,25 +20256,22 @@ impl Hdf5Writer {
             let Some(chunk) = self.read_chunk_at_coords(ds_index, &part.coords)? else {
                 return Ok(());
             };
-            for_each_dual_run(
-                &geo.chunk_dims,
-                &part.in_chunk,
+            for_each_dual_row(
                 counts,
                 &part.in_data,
+                &geo.chunk_dims,
+                &part.in_chunk,
                 &part.extent,
                 element_size as u64,
-                |chunk_off, out_off, len| {
-                    let src = to_usize(chunk_off)?;
-                    let dst = to_usize(out_off)?;
-                    let bytes = chunk.get(src..src + len).ok_or_else(|| {
-                        crate::io::IoError::InvalidState(format!(
+                |row| {
+                    if row.src_end() > chunk.len() as u64 {
+                        return Err(crate::io::IoError::InvalidState(format!(
                             "chunk {:?} is {} bytes, too short for the elements it holds",
                             part.coords,
                             chunk.len()
-                        ))
-                    })?;
-                    out[dst..dst + len].copy_from_slice(bytes);
-                    Ok(())
+                        )));
+                    }
+                    copy_row(&mut out, &chunk, &row)
                 },
             )
         })?;
@@ -19712,16 +20316,25 @@ impl Hdf5Writer {
     /// be following those references, the same reason `place_chunk` keeps a
     /// relocated chunk's old block.
     fn release_vlen_references(&self, refs: &[u8]) -> IoResult<()> {
+        let mut per_collection = std::collections::BTreeMap::new();
+        self.vlen_heap_objects(refs, &mut per_collection)?;
+        self.remove_heap_objects(per_collection)
+    }
+
+    /// Add the global heap objects the vlen references `refs` name to `out`,
+    /// grouped by collection, so one holding several is read, rewritten and
+    /// judged empty exactly once.
+    fn vlen_heap_objects(
+        &self,
+        refs: &[u8],
+        out: &mut std::collections::BTreeMap<u64, Vec<u16>>,
+    ) -> IoResult<()> {
         use crate::format::global_heap::{decode_vlen_reference, vlen_reference_size};
 
         let ref_size = vlen_reference_size(&self.ctx);
         if ref_size == 0 || refs.len() < ref_size {
             return Ok(());
         }
-
-        // Group by collection so one holding several replaced objects is read,
-        // rewritten and judged empty exactly once.
-        let mut per_collection: std::collections::BTreeMap<u64, Vec<u16>> = Default::default();
         for r in refs.chunks_exact(ref_size) {
             let (_seq_len, addr, obj_idx) = decode_vlen_reference(r, &self.ctx)?;
             if addr == 0 || addr == UNDEF_ADDR {
@@ -19732,9 +20345,65 @@ impl Hdf5Writer {
                     "global heap object index {obj_idx} does not fit the 16-bit on-disk field"
                 )));
             };
-            per_collection.entry(addr).or_default().push(idx);
+            out.entry(addr).or_default().push(idx);
         }
-        self.remove_heap_objects(per_collection)
+        Ok(())
+    }
+
+    /// Remove the heap objects a delete lets go of, after its link is gone,
+    /// each collection on its own: one that does not read or write keeps
+    /// its objects, as libhdf5's delete keeps every vlen object
+    /// (`H5O__attr_delete`, H5Oattr.c:580-584 at eeba6ab8, frees none).
+    fn remove_or_leak_heap_objects(
+        &self,
+        per_collection: std::collections::BTreeMap<u64, Vec<u16>>,
+    ) {
+        for (addr, indices) in per_collection {
+            let _ = self.remove_heap_objects(std::collections::BTreeMap::from([(addr, indices)]));
+        }
+    }
+
+    /// [`remove_or_leak_heap_objects`](Self::remove_or_leak_heap_objects)
+    /// of the objects the vlen references `refs` name.
+    fn release_vlen_references_or_leak(&self, refs: &[u8]) {
+        let mut per_collection = std::collections::BTreeMap::new();
+        let _ = self.vlen_heap_objects(refs, &mut per_collection);
+        self.remove_or_leak_heap_objects(per_collection);
+    }
+
+    /// Read and re-encode each collection `per_collection` names without its
+    /// objects, changing nothing: the address, declared size and, unless it
+    /// is left empty, the new image and free space of each one removing them
+    /// changes. The caller holds `cwfs`.
+    fn heap_removal(
+        &self,
+        per_collection: &std::collections::BTreeMap<u64, Vec<u16>>,
+    ) -> IoResult<Vec<HeapRewrite>> {
+        let mut changed = Vec::new();
+        for (addr, indices) in per_collection {
+            let (mut gcol, declared) =
+                crate::io::reader::read_heap_collection_from(&self.handle, &self.ctx, *addr)?;
+            let mut removed_any = false;
+            for &idx in indices {
+                removed_any |= gcol.remove_object(idx);
+            }
+            // Every index already gone (a stale or duplicate reference):
+            // leave the image alone. Rewriting is not just wasted I/O — a
+            // 100%-full collection written by libhdf5 has no free-space
+            // marker, so re-encoding it at its declared size cannot fit one
+            // and the whole element update would fail.
+            if !removed_any {
+                continue;
+            }
+            let rewritten = if gcol.is_empty() {
+                None
+            } else {
+                let image = gcol.encode_at_size(&self.ctx, declared)?;
+                Some((image, gcol.free_space_at(&self.ctx, declared)))
+            };
+            changed.push((*addr, declared, rewritten));
+        }
+        Ok(changed)
     }
 
     /// Remove global heap objects — `H5HG_remove` — given the object indices
@@ -19755,6 +20424,16 @@ impl Hdf5Writer {
             return Ok(());
         }
 
+        // Every collection is read and re-encoded before any is written or
+        // freed, so one that does not read leaves them all as they were. The
+        // `cwfs` lock is held across the sweep: it serializes these
+        // collection-block rewrites (and frees) against
+        // `insert_vlen_objects`, which may be packing new objects into the
+        // same blocks.
+        let objhdr = GlobalHeapCollection::object_disk_size(&self.ctx, 0);
+        let mut cwfs = self.cwfs.lock();
+        let changed = self.heap_removal(&per_collection)?;
+
         // An object on its way out can hold no stamp: a reference this
         // session wrote into it would otherwise be stamped into whatever a
         // later insert puts at the same index. Pruned here, by the one owner
@@ -19766,41 +20445,23 @@ impl Hdf5Writer {
                 .is_some_and(|indices| indices.contains(&p.index))
         });
 
-        // The `cwfs` lock is held across the sweep: it serializes these
-        // collection-block rewrites (and frees) against
-        // `insert_vlen_objects`, which may be packing new objects into the
-        // same blocks.
-        let objhdr = GlobalHeapCollection::object_disk_size(&self.ctx, 0);
-        let mut cwfs = self.cwfs.lock();
-        for (addr, indices) in per_collection {
-            let (mut gcol, declared) =
-                crate::io::reader::read_heap_collection_from(&self.handle, &self.ctx, addr)?;
-            let mut removed_any = false;
-            for idx in indices {
-                removed_any |= gcol.remove_object(idx);
-            }
-            // Every index already gone (a stale or duplicate reference):
-            // leave the image alone. Rewriting is not just wasted I/O — a
-            // 100%-full collection written by libhdf5 has no free-space
-            // marker, so re-encoding it at its declared size cannot fit one
-            // and the whole element update would fail.
-            if !removed_any {
-                continue;
-            }
-            if gcol.is_empty() {
-                self.allocator
-                    .free(addr, declared as u64, FreeSpaceClass::RawData);
-                // The block is gone; a lingering entry would let an insert
-                // pack into space the allocator can hand to anything.
-                cwfs.retain(|e| e.addr != addr);
-            } else {
-                let rewritten = gcol.encode_at_size(&self.ctx, declared)?;
-                self.handle.write_at(addr, &rewritten)?;
-                // The recovered bytes are packable now — list them, the way
-                // libhdf5's `H5HG_remove` adds the heap to `cwfs`.
-                if let Some(free) = gcol.free_space_at(&self.ctx, declared) {
-                    if free >= 2 * objhdr {
-                        cwfs_note(&mut cwfs, addr, declared, free);
+        for (addr, declared, rewritten) in changed {
+            match rewritten {
+                None => {
+                    self.allocator
+                        .free(addr, declared as u64, FreeSpaceClass::RawData);
+                    // The block is gone; a lingering entry would let an insert
+                    // pack into space the allocator can hand to anything.
+                    cwfs.retain(|e| e.addr != addr);
+                }
+                Some((image, free)) => {
+                    self.handle.write_at(addr, &image)?;
+                    // The recovered bytes are packable now — list them, the
+                    // way libhdf5's `H5HG_remove` adds the heap to `cwfs`.
+                    if let Some(free) = free {
+                        if free >= 2 * objhdr {
+                            cwfs_note(&mut cwfs, addr, declared, free);
+                        }
                     }
                 }
             }
@@ -20089,9 +20750,9 @@ impl Hdf5Writer {
     /// hyperslab — rows `base_frame .. base_frame + n_frames` over the full
     /// row shape — so the write goes through
     /// [`write_slice_chunked`](Self::write_slice_chunked), the same engine
-    /// `write_slice` uses: a chunk the span covers completely is written
-    /// straight through, a partial one is read-modify-write on top of what
-    /// is stored (or the fill value), and a chunk row narrower or wider
+    /// `write_slice` uses: a chunk the span covers completely needs nothing
+    /// read, a partial one is patched on top of what is stored (or the fill
+    /// value), and a chunk row narrower or wider
     /// than the frame row is scattered at the chunk stride. The previous
     /// owner required the extensible-array index and packed rows at the
     /// frame stride, so appends to a fixed-array or v2 B-tree dataset
@@ -20245,6 +20906,9 @@ impl Hdf5Writer {
         ds_index: usize,
         chunk_coords: &[u64],
     ) -> IoResult<Option<Vec<u8>>> {
+        if let Some(cached) = self.cached_chunk_image(ds_index, chunk_coords)? {
+            return Ok(Some(cached));
+        }
         let geo = self.chunk_geometry(ds_index)?;
         let Some(b) = self.locate_chunk(ds_index, &geo, chunk_coords)? else {
             return Ok(None);
@@ -20266,6 +20930,7 @@ impl Hdf5Writer {
         geo: &ChunkGeometry,
         chunk_coords: &[u64],
     ) -> IoResult<Option<ChunkRecord>> {
+        self.flush_cached_chunk(ds_index, chunk_coords)?;
         // Only the linearly-addressed indexes compute a slot; a v2 B-tree is
         // keyed by the coordinates themselves (and may hold unlimited inner
         // dimensions, which have no linear slot).
@@ -20555,7 +21220,7 @@ impl Hdf5Writer {
             Err(i) => bt1.records.insert(i, record),
         }
         bt1.chunks_written += 1;
-        Ok(())
+        ds.supersede_cached_chunk(|| Ok(chunk_coords.to_vec()))
     }
 
     /// Write one whole chunk of an implicitly indexed dataset into the slot
@@ -20583,7 +21248,9 @@ impl Hdf5Writer {
             )));
         }
         let (grid, offset) = self.implicit_chunk_slot(ds_index, &geo, chunk_coords)?;
-        self.write_contiguous_bytes(ds_index, &ContiguousTarget::Local(grid), offset, data)
+        self.write_contiguous_bytes(ds_index, &ContiguousTarget::Local(grid), offset, data)?;
+        self.ds(ds_index)
+            .supersede_cached_chunk(|| Ok(chunk_coords.to_vec()))
     }
 
     /// Snapshot the geometry needed to address a chunked dataset's grid.
@@ -21445,6 +22112,23 @@ impl Hdf5Writer {
             )
     }
 
+    /// Create dataset `index`'s chunk index if the file holds none yet, as
+    /// `H5D__write` does through `H5D__alloc_storage` before a write that
+    /// selects elements (H5Dio.c:694-726 at eeba6ab8), so the index exists
+    /// before any chunk of the write waits in the cache.
+    fn alloc_chunk_index(&self, index: usize) -> IoResult<()> {
+        let ds = self.ds(index);
+        let mut m = ds.lock();
+        if matches!(m.chunked, Some(IndexState::Unallocated(_))) {
+            self.ea_index(&mut m)?;
+        } else if matches!(m.fixed_array, Some(IndexState::Unallocated(_))) {
+            self.fa_index(&mut m)?;
+        } else if matches!(m.btree_v2, Some(IndexState::Unallocated(_))) {
+            self.bt2_index(&mut m)?;
+        }
+        Ok(())
+    }
+
     /// The v2-B-tree index of `m`, created in the file if this is the
     /// dataset's first chunk.
     fn bt2_index<'m>(&self, m: &'m mut DatasetInfo) -> IoResult<&'m mut Bt2DatasetInfo> {
@@ -21538,7 +22222,7 @@ impl Hdf5Writer {
         data: &[u8],
     ) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.write_op();
+        let _op = ds.write_op(Writes::Elements)?;
         self.write_chunk_fixed_array_inner(index, chunk_coords, data)
     }
 
@@ -21710,7 +22394,7 @@ impl Hdf5Writer {
             }
         }
 
-        Ok(())
+        ds.supersede_cached_chunk(|| Ok(chunk_coords.to_vec()))
     }
 
     /// Write the one chunk of a single-chunk indexed dataset.
@@ -21843,7 +22527,7 @@ impl Hdf5Writer {
         if m.layout_message() != layout {
             self.dirty_header(m.obj_header_addr);
         }
-        Ok(())
+        ds.supersede_cached_chunk(|| Ok(vec![0; m.dataspace.dims.len()]))
     }
 
     /// Write a chunk to a B-tree v2 indexed dataset.
@@ -21864,7 +22548,7 @@ impl Hdf5Writer {
         data: &[u8],
     ) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.write_op();
+        let _op = ds.write_op(Writes::Elements)?;
         self.write_chunk_btree_v2_inner(index, chunk_coords, data)
     }
 
@@ -21989,7 +22673,7 @@ impl Hdf5Writer {
         }
         bt2.chunks_written += 1;
 
-        Ok(())
+        ds.supersede_cached_chunk(|| Ok(chunk_coords.to_vec()))
     }
 
     /// Write multiple chunks in a batch, optionally compressing in parallel.
@@ -21997,7 +22681,7 @@ impl Hdf5Writer {
     /// `chunks` is a list of (chunk_idx, data) pairs for an EA-indexed dataset.
     pub fn write_chunks_batch(&self, ds_index: usize, chunks: &[(u64, &[u8])]) -> IoResult<()> {
         let ds = self.ds(ds_index);
-        let _op = ds.write_op();
+        let _op = ds.write_op(Writes::Elements)?;
         self.flush_append_buffer(ds_index)?;
         self.write_chunks_batch_inner(ds_index, chunks)
     }
@@ -22143,13 +22827,14 @@ impl Hdf5Writer {
     /// sets one: a dimension asked to shrink keeps its size.
     pub fn extend_dataset(&self, index: usize, new_dims: &[u64]) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.write_op();
-        self.extend_dataset_inner(index, new_dims)
+        let op = ds.write_op(Writes::Extent)?;
+        self.extend_dataset_inner(&op, new_dims)
     }
 
-    /// [`Self::extend_dataset`] body; the caller holds the dataset's op lock
-    /// or the writer exclusively.
-    pub(crate) fn extend_dataset_inner(&self, index: usize, new_dims: &[u64]) -> IoResult<()> {
+    /// [`Self::extend_dataset`] body, for the dataset `op` holds.
+    pub(crate) fn extend_dataset_inner(&self, op: &WriteOp<'_>, new_dims: &[u64]) -> IoResult<()> {
+        op.writes(Writes::Extent)?;
+        let index = op.index();
         let grown: Vec<u64> = {
             let ds = self.ds(index);
             let m = ds.lock();
@@ -22178,6 +22863,7 @@ impl Hdf5Writer {
         // dataset (H5Dint.c:2326, :2399 at eeba6ab8).
         let early = m.alloc_time == Some(ALLOC_TIME_EARLY) && m.is_chunked();
         drop(m);
+        self.move_chunk_cache_extent(index, &ds, new_dims)?;
         self.restore_flipped_edge_chunks(index, &old_dims)?;
         if early {
             self.allocate_chunks(index, &old_dims)?;
@@ -22257,7 +22943,7 @@ impl Hdf5Writer {
     /// comes after the fill value and fill time are set.
     pub(crate) fn allocate_dataset_early(&self, index: usize) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.write_op();
+        let _op = ds.write_op(Writes::Elements)?;
         let rank = {
             let mut m = ds.lock();
             m.alloc_time = Some(ALLOC_TIME_EARLY);
@@ -22367,7 +23053,7 @@ impl Hdf5Writer {
     /// fill values rather than the stale data.
     pub fn set_dataset_extent(&self, index: usize, new_dims: &[u64]) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.write_op();
+        let _op = ds.write_op(Writes::Extent)?;
         self.set_extent_inner(index, new_dims)
     }
 
@@ -22375,7 +23061,7 @@ impl Hdf5Writer {
     /// lock or the writer exclusively.
     fn set_extent_inner(&self, index: usize, new_dims: &[u64]) -> IoResult<()> {
         let ds = self.ds(index);
-        let (old_dims, chunked) = {
+        let (old_dims, chunked, edges_flip, vlen) = {
             let m = ds.lock();
             // `H5D__set_extent` (H5Dint.c:3077-3080 at eeba6ab8).
             if m.compact.is_some() {
@@ -22415,19 +23101,37 @@ impl Hdf5Writer {
             }
             check_scaled_extent(m.chunk_dims(), new_dims)?;
             if let Some(v) = &m.virtual_storage {
-                if !v.mappings.iter().all(|vm| vm.fits(new_dims)) {
+                if !v.min_dims.fit(new_dims) {
                     return Err(crate::io::IoError::InvalidState(VIRTUAL_MIN_DIMS.into()));
                 }
             }
-            (m.dataspace.dims.clone(), m.is_chunked())
+            (
+                m.dataspace.dims.clone(),
+                m.is_chunked(),
+                m.dont_filter_partial_bound_chunks && m.filter_pipeline.is_some(),
+                matches!(
+                    m.datatype,
+                    DatatypeMessage::VarLenString { .. } | DatatypeMessage::VarLenSequence { .. }
+                ),
+            )
         };
         self.flush_append_buffer_for_extent(index, new_dims)?;
+        let shrink = chunked && new_dims.iter().zip(&old_dims).any(|(&n, &o)| n < o);
+        // A cached chunk takes its stored form from the extent it is written
+        // under; the walks below rewrite stored chunks for the new extent
+        // from the form the old one gave them, and find the heap objects a
+        // pruned vlen chunk names in its stored bytes.
+        if (edges_flip && new_dims != old_dims) || (shrink && vlen) {
+            self.empty_chunk_cache(index)?;
+        }
         // A shrink strands chunks; prune them (and refill the straddlers)
         // *before* the dims update — chunk addressing uses the
         // maximum-extent grid, which the update does not change, and the
         // helpers re-lock the slot themselves.
-        if chunked && new_dims.iter().zip(&old_dims).any(|(&n, &o)| n < o) {
-            self.prune_chunks_beyond(index, new_dims)?;
+        if shrink {
+            let pruned = self.prune_chunks_beyond(index, new_dims);
+            let stored = self.store_outgoing(index);
+            pruned.and(stored)?;
         }
         self.move_extent(index, new_dims)
     }
@@ -22443,13 +23147,16 @@ impl Hdf5Writer {
     /// comes from the maximum extent, which a shrink never changes, so every
     /// stored entry still resolves. The caller holds the dataset's op lock.
     fn prune_chunks_beyond(&self, index: usize, new_dims: &[u64]) -> IoResult<()> {
+        let held = self.drop_cached_chunks_beyond(index, new_dims);
         let geo = self.chunk_geometry(index)?;
         // A vlen dataset's elements are global-heap IDs: the pruned chunks
         // still reference live heap objects, so the walkers read each dead
         // chunk's bytes before freeing its block and the heap objects are
         // released here — otherwise every shrink strands its strings in the
-        // file. `release_vlen_references` is a SWMR no-op, so the reads are
-        // skipped under SWMR too.
+        // file. libhdf5 frees none of them and reads no dead chunk
+        // (`H5D__chunk_prune_by_extent`, H5Dchunk.c:6551-6560 at eeba6ab8),
+        // so a chunk or heap that does not read keeps its objects. Heap
+        // removal is a SWMR no-op, so the reads are skipped under SWMR too.
         let collect_refs = !self.swmr_active && {
             let ds = self.ds(index);
             let m = ds.lock();
@@ -22458,7 +23165,7 @@ impl Hdf5Writer {
                 DatatypeMessage::VarLenString { .. } | DatatypeMessage::VarLenSequence { .. }
             )
         };
-        let (straddlers, dead_refs) = match geo.kind {
+        let (mut straddlers, dead_refs) = match geo.kind {
             ChunkIndexKind::ExtensibleArray => {
                 self.prune_ea_chunks(index, &geo, new_dims, collect_refs)?
             }
@@ -22484,18 +23191,52 @@ impl Hdf5Writer {
             }
         };
         if !dead_refs.is_empty() {
-            self.release_vlen_references(&dead_refs)?;
+            self.release_vlen_references_or_leak(&dead_refs);
         }
         // Whole-chunk read-modify-write per straddler: an unfiltered chunk
         // rewrites in place, a filtered one re-places through `place_chunk`.
         let chunk_bytes = crate::format::bytes::to_usize(geo.chunk_bytes()).map_err(|_| {
             crate::io::IoError::InvalidState("chunk too big to fit in size_t".into())
         })?;
+        // A straddler is filled where the cache holds it, unless its stored
+        // form turns on the extent being changed.
+        let cached = self.chunks_enter_cache(index) && {
+            let ds = self.ds(index);
+            let m = ds.lock();
+            !(m.dont_filter_partial_bound_chunks && m.filter_pipeline.is_some())
+        };
+        if !held.is_empty() {
+            straddlers.extend(held);
+            straddlers.sort_unstable();
+            straddlers.dedup();
+        }
         for coords in straddlers {
+            let fill = self.new_chunk_buffer(index, chunk_bytes);
+            if cached {
+                let keep: u64 = (0..geo.chunk_dims.len())
+                    .map(|d| geo.chunk_dims[d].min(new_dims[d] - coords[d] * geo.chunk_dims[d]))
+                    .product();
+                let naccessed = chunk_bytes as u64 - keep * geo.element_size;
+                let mut replaced = Vec::new();
+                self.fill_cached_chunk(index, &coords, naccessed, |data| {
+                    replaced = refill_chunk_beyond_extent(
+                        data,
+                        &fill,
+                        &coords,
+                        &geo.chunk_dims,
+                        new_dims,
+                        geo.element_size as usize,
+                    )?;
+                    Ok(())
+                })?;
+                if collect_refs && !replaced.is_empty() {
+                    self.release_vlen_references_or_leak(&replaced);
+                }
+                continue;
+            }
             let Some(mut data) = self.read_chunk_at_coords(index, &coords)? else {
                 continue;
             };
-            let fill = self.new_chunk_buffer(index, chunk_bytes);
             let replaced = refill_chunk_beyond_extent(
                 &mut data,
                 &fill,
@@ -22508,7 +23249,7 @@ impl Hdf5Writer {
             // its block, and freed heap space must be visible to that
             // allocation (free-before-alloc, as everywhere else).
             if collect_refs && !replaced.is_empty() {
-                self.release_vlen_references(&replaced)?;
+                self.release_vlen_references_or_leak(&replaced);
             }
             self.write_chunk_at_coords(index, &coords, &data)?;
         }
@@ -22544,18 +23285,19 @@ impl Hdf5Writer {
         let mut dead_refs = Vec::new();
 
         // Collect (when asked) and free the chunk a defined entry names.
-        let release = |e: FilteredChunkEntry, at: &[u64], refs: &mut Vec<u8>| -> IoResult<()> {
+        let release = |e: FilteredChunkEntry, at: &[u64], refs: &mut Vec<u8>| {
             if collect_refs {
                 if let Some(b) = ChunkRecord::from((e.addr, e.nbytes, e.filter_mask)).stored() {
                     let pipeline = geo.chunk_pipeline(pipeline.as_ref(), at);
-                    refs.extend(self.read_chunk_block(pipeline, b, chunk_bytes)?);
+                    if let Ok(bytes) = self.read_chunk_block(pipeline, b, chunk_bytes) {
+                        refs.extend(bytes);
+                    }
                 }
             }
             if !self.swmr_active {
                 self.allocator
                     .free(e.addr, e.nbytes, FreeSpaceClass::RawData);
             }
-            Ok(())
         };
         let coords_of = |slot: u64| {
             crate::io::chunk_grid::coords_of(
@@ -22582,13 +23324,13 @@ impl Hdf5Writer {
                         let fiblk = c.filt_iblk.as_mut().unwrap();
                         let e = fiblk.elements[elem];
                         if e.addr != UNDEF_ADDR {
-                            release(e, &coords, &mut dead_refs)?;
+                            release(e, &coords, &mut dead_refs);
                             fiblk.elements[elem] = FilteredChunkEntry::undef();
                         }
                     } else {
                         let a = c.ea_iblk.elements[elem];
                         if a != UNDEF_ADDR {
-                            release(k.unfiltered_entry(a), &coords, &mut dead_refs)?;
+                            release(k.unfiltered_entry(a), &coords, &mut dead_refs);
                             c.ea_iblk.elements[elem] = UNDEF_ADDR;
                         }
                     }
@@ -22619,7 +23361,7 @@ impl Hdf5Writer {
                         }
                         let e = &mut entries[crate::format::bytes::to_usize(s - first)?];
                         if e.addr != UNDEF_ADDR {
-                            release(*e, &coords, &mut dead_refs)?;
+                            release(*e, &coords, &mut dead_refs);
                             *e = FilteredChunkEntry::undef();
                             dirty = true;
                         }
@@ -22679,11 +23421,10 @@ impl Hdf5Writer {
             if chunk_outside_extent(&coords, &geo.chunk_dims, new_dims) {
                 if collect_refs {
                     if let Some(b) = ChunkRecord::from((addr, stored, mask)).stored() {
-                        dead_refs.extend(self.read_chunk_block(
-                            geo.chunk_pipeline(pipeline.as_ref(), &coords),
-                            b,
-                            chunk_bytes,
-                        )?);
+                        let pipeline = geo.chunk_pipeline(pipeline.as_ref(), &coords);
+                        if let Ok(bytes) = self.read_chunk_block(pipeline, b, chunk_bytes) {
+                            dead_refs.extend(bytes);
+                        }
                     }
                 }
                 if !self.swmr_active {
@@ -22768,8 +23509,9 @@ impl Hdf5Writer {
                         let block = (r.chunk_address, r.chunk_size, r.filter_mask);
                         if let Some(b) = ChunkRecord::from(block).stored() {
                             let pipeline = geo.chunk_pipeline(pipeline.as_ref(), &r.scaled_offsets);
-                            let bytes = self.read_chunk_block(pipeline, b, chunk_bytes)?;
-                            dead_refs.extend(bytes);
+                            if let Ok(bytes) = self.read_chunk_block(pipeline, b, chunk_bytes) {
+                                dead_refs.extend(bytes);
+                            }
                         }
                     }
                     if !swmr {
@@ -22794,8 +23536,9 @@ impl Hdf5Writer {
                             ChunkRecord::from((r.chunk_address, chunk_bytes, 0)).stored()
                         {
                             let pipeline = geo.chunk_pipeline(pipeline.as_ref(), &r.scaled_offsets);
-                            let bytes = self.read_chunk_block(pipeline, b, chunk_bytes)?;
-                            dead_refs.extend(bytes);
+                            if let Ok(bytes) = self.read_chunk_block(pipeline, b, chunk_bytes) {
+                                dead_refs.extend(bytes);
+                            }
                         }
                     }
                     if !swmr {
@@ -22841,12 +23584,10 @@ impl Hdf5Writer {
                     if let Some(b) =
                         ChunkRecord::from((r.address, r.nbytes as u64, r.filter_mask)).stored()
                     {
-                        let bytes = self.read_chunk_block(
-                            geo.chunk_pipeline(pipeline.as_ref(), &r.scaled),
-                            b,
-                            geo.chunk_bytes(),
-                        )?;
-                        dead_refs.extend(bytes);
+                        let pipeline = geo.chunk_pipeline(pipeline.as_ref(), &r.scaled);
+                        if let Ok(bytes) = self.read_chunk_block(pipeline, b, geo.chunk_bytes()) {
+                            dead_refs.extend(bytes);
+                        }
                     }
                 }
                 if !swmr {
@@ -22870,7 +23611,8 @@ impl Hdf5Writer {
     /// durable — the guarantee SWMR readers and standalone callers rely on.
     pub fn flush_dataset(&self, index: usize) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.write_op();
+        let _op = ds.write_op(Writes::Stored)?;
+        self.flush_chunk_cache(index)?;
         self.flush_dataset_synced(index, true)
     }
 
@@ -23159,8 +23901,8 @@ impl Hdf5Writer {
         };
         let mut members = self.live_read_members(from);
         loop {
-            let cells: Vec<DatasetRef> = members.iter().map(|&i| self.ds(i)).collect();
-            let _ops: Vec<_> = cells.iter().map(|cell| cell.read_op()).collect();
+            let cells = self.op_cells(members.iter().copied());
+            let _ops = cells.read();
 
             let placed: Vec<usize> = members
                 .iter()
@@ -23201,6 +23943,16 @@ impl Hdf5Writer {
             };
             let run = view.reader.take_run();
             self.record_run_loads(&run);
+            // What the read's chunks evicted from the caches goes out before
+            // the op locks are let go, as libhdf5 stores each as it leaves.
+            let mut drained = Ok(());
+            for &i in &placed {
+                let stored = self.store_outgoing(i);
+                drained = drained.and(stored);
+            }
+            if let Err(e) = drained {
+                return result.and(Err(e.into()));
+            }
             if self.give_names(view, &run) {
                 continue;
             }
@@ -23363,9 +24115,13 @@ impl Hdf5Writer {
                 .map(|(_, cache)| cache);
             let key = crate::io::reader::DatasetKey::Session(i);
             let aliases = view.links.dataset_aliases.get(&i).cloned();
-            let position =
-                view.reader
-                    .place_dataset(key, messages, cache, aliases.unwrap_or_default());
+            let position = view.reader.place_dataset(
+                key,
+                messages,
+                cache,
+                aliases.unwrap_or_default(),
+                self.ds(i).session_chunks(),
+            );
             view.datasets.insert(i, PlacedDataset { version, position });
         }
         Ok(())
@@ -23784,54 +24540,42 @@ impl Hdf5Writer {
             }
         }
 
-        let objects: Vec<(usize, u64, String)> = self
-            .pending_object_references
-            .lock()
-            .iter()
-            .map(|p| (p.dataset, p.element, p.target.clone()))
-            .collect();
+        let objects = self.queued_object_references();
         let mut stamps = ReferenceStamps::default();
         for (dataset, element, target) in objects {
-            let stamp = self.written_header_address(&target).and_then(|addr| {
-                addr.map(|addr| {
+            let stamp = self
+                .written_reference_address(target)
+                .map(|addr| {
                     let image = self.object_reference_image(dataset, addr)?;
                     Ok((element * image.len() as u64, image))
                 })
-                .transpose()
-            });
+                .transpose();
             let name = self.ds(dataset).lock().name.clone();
             record(
                 stamps.datasets.entry(name).or_insert(Ok(Vec::new())),
-                &target,
+                &self.reference_target_name(target),
                 stamp,
             );
         }
 
-        let heap: Vec<(u64, u16, usize, PendingHeapTarget)> = self
+        let heap: Vec<(u64, u16, usize, NamedObject)> = self
             .pending_heap_references
             .lock()
             .iter()
-            .map(|p| (p.collection, p.index, p.token_offset, p.target.clone()))
+            .map(|p| (p.collection, p.index, p.token_offset, p.target))
             .collect();
         let sa = self.ctx.sizeof_addr as usize;
         for (collection, index, token_offset, target) in heap {
-            let (path, addr) = match &target {
-                PendingHeapTarget::Dataset(path) => (
-                    path,
-                    self.region_reference_target(path)
-                        .map(|ds| self.header_on_disk(self.ds(ds).lock().obj_header_addr)),
-                ),
-                PendingHeapTarget::Object(path) => (path, self.written_header_address(path)),
-            };
-            let stamp = addr
-                .map(|addr| addr.map(|a| (token_offset as u64, a.to_le_bytes()[..sa].to_vec())));
+            let stamp = self
+                .written_reference_address(target)
+                .map(|a| (token_offset as u64, a.to_le_bytes()[..sa].to_vec()));
             record(
                 stamps
                     .heap
                     .entry((collection, index))
                     .or_insert(Ok(Vec::new())),
-                path,
-                stamp,
+                &self.reference_target_name(target),
+                Ok(stamp),
             );
         }
         stamps
@@ -24180,7 +24924,8 @@ impl Hdf5Writer {
         // Before any dataset header: a sharing dataset's header names the
         // committed type's address, so a dataset sharing a type that moved
         // is rewritten; a group naming one is relinked.
-        self.free_unreached_types()?;
+        let freed_types = self.free_unreached_types()?;
+        self.place_dangling_targets(&freed_types)?;
         self.check_counts_marked();
         let PlacedTypes {
             moved: moved_types,
@@ -24274,6 +25019,10 @@ impl Hdf5Writer {
     fn finalize(&mut self, sync: bool) -> IoResult<()> {
         // Flush any partial append buffers before finalizing
         self.flush_append_buffers()?;
+        // A chunk that does not store is reported once the file is whole,
+        // as `H5F__flush_phase1` and `H5D__chunk_dest` go on past it
+        // (H5Fint.c:2305-2307, H5Dchunk.c:3803).
+        let cached = self.flush_chunk_caches();
 
         // A SWMR session (`finalize_for_swmr` already ran, so
         // `root_group_addr` is `Some`) is closed by the same full finalize as
@@ -24314,7 +25063,8 @@ impl Hdf5Writer {
         // type and the group naming it both store its address. They are
         // measured before the shared-message phase opens, so a committed type
         // and its attributes reach the file as themselves.
-        self.free_unreached_types()?;
+        let freed_types = self.free_unreached_types()?;
+        self.place_dangling_targets(&freed_types)?;
         self.check_counts_marked();
         let PlacedTypes {
             moved: moved_types,
@@ -24367,7 +25117,7 @@ impl Hdf5Writer {
         if sync {
             self.handle.sync_all()?;
         }
-        Ok(())
+        cached
     }
 
     /// The live datasets whose headers this finalize writes: every one
@@ -28450,7 +29200,7 @@ mod tests {
                 &[0],
                 &[u64::MAX],
                 &[u32::MAX as u64],
-                FilterPipeline::deflate(4),
+                FilterPipeline::shuffle(),
             )
             .unwrap();
         assert_eq!(writer.ds(at_limit).lock().layout_version, 4);
@@ -28461,7 +29211,7 @@ mod tests {
                 &[0],
                 &[u64::MAX],
                 &[u32::MAX as u64 + 1],
-                FilterPipeline::deflate(4),
+                FilterPipeline::shuffle(),
             )
             .unwrap_err();
         assert!(err.to_string().contains("less than 2^32"), "{err}");
@@ -28603,6 +29353,46 @@ mod tests {
             assert_eq!(version, bound.superblock_version(), "{bound:?}");
             std::fs::remove_file(&path).ok();
         }
+    }
+
+    /// A reference to an object deleted before the SWMR publish names the
+    /// block the publish gave it, and the close names the same one, so the
+    /// reference dangles as libhdf5 leaves one (`H5O_delete`, H5Oint.c:1505
+    /// at eeba6ab8): not null, and no object behind it.
+    #[test]
+    fn a_reference_to_a_target_deleted_before_an_swmr_publish_dangles_through_close() {
+        let path = temp_path("swmr_dangling_target");
+        let mut writer = Hdf5Writer::create(&path).unwrap();
+        let a = writer
+            .create_dataset("a", DatatypeMessage::i64_type(), &[1])
+            .unwrap();
+        writer.write_dataset_raw(a, &1i64.to_le_bytes()).unwrap();
+        let datatype = DatatypeMessage::object_reference(&writer.ctx);
+        let o = writer.create_dataset("o", datatype, &[1]).unwrap();
+        writer.write_object_references(o, 0, &["/a"]).unwrap();
+        writer.delete_dataset("a").unwrap();
+        let at = writer.ds(o).lock().data_addr as usize;
+        let element = || std::fs::read(&path).unwrap()[at..at + 8].to_vec();
+
+        writer.finalize_for_swmr().unwrap();
+        let published = element();
+        writer.close().unwrap();
+        assert_ne!(published, [0; 8]);
+        assert_eq!(element(), published);
+
+        let script = "import sys\n\
+             sys.dont_write_bytecode = True\n\
+             sys.path.insert(0, 'tests/fixtures')\n\
+             from gen_reference_identity import describe\n\
+             print('\\n'.join(describe(sys.argv[1])))\n";
+        for py in crate::test_python::pythons("the libhdf5 read of the dangling reference") {
+            let out = crate::test_python::run_python(
+                &py,
+                &["-c".as_ref(), script.as_ref(), path.as_os_str()],
+            );
+            assert_eq!(out, "/o[0] ERR\n", "{}", py.display());
+        }
+        std::fs::remove_file(&path).ok();
     }
 
     /// A dataset header the SWMR publish could not fit into the chunk 0 it

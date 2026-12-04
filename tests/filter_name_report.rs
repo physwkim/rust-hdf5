@@ -6,29 +6,18 @@
 //! fixtures (`fixtures/gen_plugin_filter_names.py`) and of
 //! `fixtures/gen_filter_name_report.py`'s patched copies.
 
+pub mod common;
+
 use rust_hdf5::H5File;
 
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
-const PLUGINS: &str =
-    "/home/stevek/micromamba/envs/tomo/lib/python3.12/site-packages/hdf5plugin/plugins";
 const DATASETS: [&str; 7] = ["gzip", "bzip2", "lzf", "blosc", "lz4", "bshuf", "zstd"];
 
-fn python(py: &str, script: &str, args: &[&str]) -> String {
-    let out = std::process::Command::new(py)
-        .args(["-I", "-c", script])
-        .args(args)
-        .env("HDF5PLUGIN_PLUGINS", PLUGINS)
-        .output()
-        .expect("failed to spawn python");
-    assert!(
-        out.status.success(),
-        "{py}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap()
+fn python(py: &std::path::Path, plugins: &std::path::Path, script: &str, args: &[&str]) -> String {
+    common::run_python(py, |c| {
+        c.args(["-c", script])
+            .args(args)
+            .env("HDF5PLUGIN_PLUGINS", plugins)
+    })
 }
 
 /// Each dataset's filter names as `H5Pget_filter2` gives them, or why
@@ -81,12 +70,13 @@ fn filters_are_named_as_libhdf5_names_them() {
         assert!(!ours.contains("refused"), "{path}: {ours}");
         let mut args = vec![path];
         args.extend(DATASETS);
-        for py in PYTHONS {
-            if !std::path::Path::new(py).exists() {
-                eprintln!("skipping {py}: not present");
-                continue;
-            }
-            assert_eq!(ours, python(py, REPORTED, &args), "{py} {path}");
+        for (py, plugins) in common::hdf5plugin_pythons("the libhdf5 check") {
+            assert_eq!(
+                ours,
+                python(&py, &plugins, REPORTED, &args),
+                "{} {path}",
+                py.display()
+            );
         }
     }
     let renamed = crate_reports("tests/fixtures/plugin_filter_names_renamed.h5");
@@ -108,22 +98,24 @@ fn a_filter_name_no_nul_ends_is_refused() {
     }
     let mut args = vec![PATH];
     args.extend(DATASETS);
-    for py in PYTHONS {
-        if !std::path::Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
-        let theirs = python(py, REPORTED, &args);
+    for (py, plugins) in common::hdf5plugin_pythons("the libhdf5 check") {
+        let theirs = python(&py, &plugins, REPORTED, &args);
         for (a, b) in ours.lines().zip(theirs.lines()) {
             if a.starts_with("bshuf") {
                 assert!(
                     b.starts_with("bshuf refused") && b.contains(SAYS),
-                    "{py}: {b}"
+                    "{}: {b}",
+                    py.display()
                 );
             } else {
-                assert_eq!(a, b, "{py}");
+                assert_eq!(a, b, "{}", py.display());
             }
         }
-        assert_eq!(ours.lines().count(), theirs.lines().count(), "{py}");
+        assert_eq!(
+            ours.lines().count(),
+            theirs.lines().count(),
+            "{}",
+            py.display()
+        );
     }
 }

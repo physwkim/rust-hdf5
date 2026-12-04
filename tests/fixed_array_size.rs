@@ -40,7 +40,7 @@ fn a_fixed_array_too_large_to_build_is_refused_at_its_first_write() {
         .new_dataset::<u8>()
         .shape([1u64 << 59])
         .chunk(&[1])
-        .deflate(1)
+        .shuffle()
         .create("filtered")
         .unwrap();
     let err = filtered.write_slice(&[0], &[1], &[1u8]).unwrap_err();

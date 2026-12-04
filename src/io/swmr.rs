@@ -12,6 +12,7 @@ use std::path::Path;
 use crate::format::messages::datatype::DatatypeMessage;
 use crate::format::superblock::{FLAG_SWMR_WRITE, FLAG_WRITE_ACCESS};
 
+use crate::io::hyperslab::{copy_row, for_each_dual_row};
 use crate::io::writer::{ChunkBytes, ChunkCreateProps, Entered, Hdf5Writer};
 use crate::io::IoResult;
 
@@ -122,6 +123,7 @@ impl SwmrWriter {
         let index = self.writer.dataset_index(name)?;
         if let Some(i) = index {
             self.writer.record_dataset_open(i);
+            self.writer.check_dataset_open(i)?;
         }
         Ok(index)
     }
@@ -638,7 +640,7 @@ impl SwmrWriter {
             )));
         }
         let ds = self.writer.ds(ds_index);
-        let _op = ds.write_op();
+        let _op = ds.write_op(bytes.writes(false))?;
         self.writer
             .write_chunk_at_coords_inner(ds_index, chunk_coords, bytes)
     }
@@ -694,7 +696,11 @@ impl SwmrWriter {
         raw_mask: Option<u32>,
     ) -> IoResult<()> {
         let ds = writer.ds(ds_index);
-        let _op = ds.write_op();
+        let _op = ds.write_op(if raw_mask.is_some() {
+            crate::io::writer::Writes::Extent
+        } else {
+            crate::io::writer::Writes::Elements
+        })?;
         let fixed_grid = {
             let m = ds.lock();
             match m.fixed_array.as_ref() {
@@ -871,6 +877,9 @@ impl SwmrWriter {
         // filling is written zero-padded first, and kept, so the frames a
         // reader is told about are frames it can read.
         self.write_band_buffers(Tail::Write)?;
+        // A chunk that does not store leaves the metadata to be written,
+        // as `H5F__flush_phase1` goes on past it (H5Fint.c:2305-2307).
+        let cached = self.writer.flush_chunk_caches();
 
         // Step 1: Flush chunk index structures for all chunked datasets —
         // extensible array (streaming), fixed array (fixed grid), and v2
@@ -908,7 +917,7 @@ impl SwmrWriter {
             self.writer.handle().sync_data()?;
         }
 
-        Ok(())
+        cached
     }
 
     /// Provide access to the underlying writer for creating non-streaming datasets.
@@ -1015,15 +1024,6 @@ fn validate_frame_chunk(frame_dims: &[u64], frame_chunk: &[u64]) -> IoResult<()>
     Ok(())
 }
 
-/// Row-major linear element offset of `coords` within an array of `dims`.
-fn lin_offset(coords: &[u64], dims: &[u64]) -> u64 {
-    let mut off = 0u64;
-    for d in 0..dims.len() {
-        off = off * dims[d] + coords[d];
-    }
-    off
-}
-
 /// Split a row-major frame buffer into its chunk tiles, in row-major chunk
 /// grid order. A frame dimension that is not a whole multiple of the tile
 /// dimension produces partial edge tiles, which are zero-padded to a full
@@ -1036,53 +1036,37 @@ fn split_frame_into_tiles(
 ) -> IoResult<Vec<Vec<u8>>> {
     use crate::format::bytes::to_usize;
     let k = frame_dims.len();
-    // A scalar frame has no last axis to run along: it is its own one tile.
-    let Some(last) = k.checked_sub(1) else {
+    if k == 0 {
         return Ok(vec![frame.to_vec()]);
-    };
+    }
     let grid: Vec<u64> = (0..k)
         .map(|d| frame_dims[d].div_ceil(tile_dims[d].max(1)))
         .collect();
     let n_tiles = crate::io::chunk_grid::chunk_count(&grid)?;
     let tile_elems: u64 = tile_dims.iter().product();
-    // Number of "rows" within a tile: every axis but the last.
-    let tile_rows: u64 = tile_dims[..last].iter().product();
-    let run = to_usize(tile_dims[last])?; // contiguous run length along the last axis
-
+    let zeros = vec![0u64; k];
     let mut tiles = Vec::with_capacity(to_usize(n_tiles)?);
     for t in 0..n_tiles {
-        // Grid coordinates of tile `t`.
-        let mut tg = vec![0u64; k];
+        // Where tile `t` starts in the frame, and how much of the frame it holds.
+        let mut origin = vec![0u64; k];
         let mut rem = t;
         for d in (0..k).rev() {
-            tg[d] = rem % grid[d];
+            origin[d] = rem % grid[d] * tile_dims[d];
             rem /= grid[d];
         }
+        let extent: Vec<u64> = (0..k)
+            .map(|d| tile_dims[d].min(frame_dims[d] - origin[d]))
+            .collect();
         let mut tile = vec![0u8; to_usize(tile_elems)? * elem_size];
-        for row in 0..tile_rows {
-            // Within-tile coordinates for axes 0..last.
-            let mut src = vec![0u64; k];
-            let mut r = row;
-            let mut oob = false;
-            for d in (0..last).rev() {
-                let tc = r % tile_dims[d];
-                r /= tile_dims[d];
-                src[d] = tg[d] * tile_dims[d] + tc;
-                if src[d] >= frame_dims[d] {
-                    oob = true;
-                }
-            }
-            let last_base = tg[last] * tile_dims[last];
-            if oob || last_base >= frame_dims[last] {
-                continue;
-            }
-            src[last] = last_base;
-            let copy = to_usize((frame_dims[last] - last_base).min(tile_dims[last]))?;
-            let src_off = to_usize(lin_offset(&src, frame_dims))? * elem_size;
-            let dst_off = to_usize(row)? * run * elem_size;
-            tile[dst_off..dst_off + copy * elem_size]
-                .copy_from_slice(&frame[src_off..src_off + copy * elem_size]);
-        }
+        for_each_dual_row(
+            tile_dims,
+            &zeros,
+            frame_dims,
+            &origin,
+            &extent,
+            elem_size as u64,
+            |row| copy_row(&mut tile, frame, &row),
+        )?;
         tiles.push(tile);
     }
     Ok(tiles)

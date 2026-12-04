@@ -3,20 +3,17 @@
 //! scalar, which share an empty shape. The fixture's answers are libhdf5's,
 //! 1.14.6 and 2.0 alike (`fixtures/gen_attribute_shape.py`).
 
+pub mod common;
+
 use rust_hdf5::{H5Attribute, H5File};
 
 const FIXTURE: &str = "tests/fixtures/attribute_shape.h5";
-const PINNED_PYTHON: &str = "/home/stevek/micromamba/envs/tomo/bin/python";
 
 /// What libhdf5 reads of the attributes the crate wrote to `d` of `path`.
 fn libhdf5_reads(path: &std::path::Path) {
-    let py = std::env::var("RUST_HDF5_TEST_PYTHON")
-        .or_else(|_| std::env::var("RUST_HDF5_ORACLE_PYTHON"))
-        .unwrap_or_else(|_| PINNED_PYTHON.to_string());
-    if !std::path::Path::new(&py).exists() {
-        eprintln!("skipping the libhdf5 check: {py} not present");
+    let Some(py) = common::pythons("the libhdf5 check").into_iter().next() else {
         return;
-    }
+    };
     let script = format!(
         "import h5py\n\
          with h5py.File(r'{}', 'r') as f:\n\
@@ -25,13 +22,7 @@ fn libhdf5_reads(path: &std::path::Path) {
          assert got == ((2, 3), [[0, 1, 2], [3, 4, 5]], (), 1.5), got\n",
         path.display()
     );
-    let status = std::process::Command::new(py)
-        .arg("-I")
-        .arg("-c")
-        .arg(&script)
-        .status()
-        .unwrap();
-    assert!(status.success(), "libhdf5 reads {}", path.display());
+    common::run_python(&py, |c| c.arg("-c").arg(&script));
 }
 
 const EXPECTED: [(&str, &[u64], bool); 8] = [

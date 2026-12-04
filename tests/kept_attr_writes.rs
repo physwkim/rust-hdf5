@@ -7,15 +7,11 @@
 //! Fixtures from `fixtures/gen_kept_attr_writes.py`,
 //! `fixtures/gen_kept_dataset_reads.py` and `fixtures/gen_kept_shared_attr.py`.
 
+pub mod common;
+
 use std::path::{Path, PathBuf};
 
 use rust_hdf5::{DatatypeMessage, H5File};
-
-/// libhdf5 1.14.6, then 2.0; one that is absent is skipped.
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 
 const LISTING: &str = r#"
 import sys, h5py, numpy as np
@@ -52,28 +48,10 @@ fn libhdf5_lists(path: &Path, objects: &[&str], want: &[String]) {
 
 /// What `script` prints for `path` and `objects` in each libhdf5 is `want`.
 fn libhdf5_prints(script: &str, path: &Path, objects: &[&str], want: &[String]) {
-    for py in PYTHONS {
-        if !Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
-        let out = std::process::Command::new("timeout")
-            .args(["15", py, "-I", "-c", script])
-            .arg(path)
-            .args(objects)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let got: Vec<String> = String::from_utf8(out.stdout)
-            .unwrap()
-            .lines()
-            .map(str::to_string)
-            .collect();
-        assert_eq!(got, want, "{py}");
+    for py in common::pythons("the libhdf5 check") {
+        let out = common::run_python(&py, |c| c.args(["-c", script]).arg(path).args(objects));
+        let got: Vec<String> = out.lines().map(str::to_string).collect();
+        assert_eq!(got, want, "{}", py.display());
     }
 }
 

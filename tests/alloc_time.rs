@@ -9,6 +9,8 @@
 //! dataset this crate creates). [`H5Dataset::alloc_time`] exists to read that
 //! declared byte back.
 
+pub mod common;
+
 use rust_hdf5::{AllocTime, FillValue, H5File, Selection};
 
 fn tmp(name: &str) -> std::path::PathBuf {
@@ -229,37 +231,13 @@ fn an_early_single_chunk_dataset_stays_early_across_a_reopen_rewrite() {
     std::fs::remove_file(&path).ok();
 }
 
-const PINNED_PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-];
-
-fn python() -> Option<String> {
-    let found = std::env::var("RUST_HDF5_TEST_PYTHON").ok().or_else(|| {
-        PINNED_PYTHONS
-            .iter()
-            .find(|p| std::path::Path::new(p).exists())
-            .map(|p| p.to_string())
-    });
-    if found.is_none() {
-        eprintln!("skipping h5py fixture test: no pinned python present");
-    }
-    found
-}
-
-fn py_run(py: &str, dir: &std::path::Path, body: &str) {
+fn py_run(py: &std::path::Path, dir: &std::path::Path, body: &str) {
     let script = format!(
         "import h5py, numpy as np\nORIG = r'{}'\nWORK = r'{}'\n{LAYOUT}{body}\n",
         dir.join("orig.h5").display(),
         dir.join("work.h5").display(),
     );
-    let status = std::process::Command::new(py)
-        .arg("-I")
-        .arg("-c")
-        .arg(&script)
-        .status()
-        .expect("failed to spawn python");
-    assert!(status.success(), "python step failed");
+    common::run_python(py, |c| c.arg("-c").arg(&script));
 }
 
 /// The flags and body of an object's layout message, read out of its
@@ -294,7 +272,9 @@ def layout(path, name):\n\
 /// contiguous storage, each declaring a time other than its class default.
 #[test]
 fn a_header_rewrite_keeps_a_libhdf5_dataset_s_declared_alloc_time() {
-    let Some(py) = python() else { return };
+    let Some(py) = common::pythons("the h5py fixture test").into_iter().next() else {
+        return;
+    };
     let dir = tmp("libhdf5").with_extension("");
     std::fs::create_dir_all(&dir).unwrap();
     py_run(
@@ -361,7 +341,9 @@ fn a_header_rewrite_keeps_a_libhdf5_dataset_s_declared_alloc_time() {
 /// message's value allocated late, or no value at the layout's default time.
 #[test]
 fn a_dataset_without_a_fill_value_message_opens_as_libhdf5_opens_it() {
-    let Some(py) = python() else { return };
+    let Some(py) = common::pythons("the h5py fixture test").into_iter().next() else {
+        return;
+    };
     let dir = tmp("no_fill_msg").with_extension("");
     std::fs::create_dir_all(&dir).unwrap();
     py_run(
@@ -463,7 +445,9 @@ fn a_dataset_without_a_fill_value_message_opens_as_libhdf5_opens_it() {
 #[cfg(feature = "deflate")]
 fn early_allocation_stores_every_chunk_of_every_index() {
     use rust_hdf5::LibverBound;
-    let Some(py) = python() else { return };
+    let Some(py) = common::pythons("the h5py fixture test").into_iter().next() else {
+        return;
+    };
     let dir = tmp("early_chunks").with_extension("");
     std::fs::create_dir_all(&dir).unwrap();
     {

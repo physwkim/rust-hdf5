@@ -8,16 +8,13 @@
 //! `fixtures/gen_region_selection_bounds.py`'s hold, and libhdf5 1.14.6 and
 //! 2.0 dereference them alike.
 
+pub mod common;
+
 use rust_hdf5::{
     H5File, Hyperslab, LibverBound, PointSelection, Reference, RegularHyperslab, Selection,
 };
 
 const UNLIMITED: u64 = u64::MAX;
-
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 
 struct Scratch(std::path::PathBuf);
 
@@ -86,17 +83,8 @@ for ds in ["r1", "r2"]:
 print("v", vds_block(path, "v"))
 "#;
 
-fn describe(py: &str, path: &str) -> String {
-    let out = std::process::Command::new(py)
-        .args(["-I", "-c", DESCRIBE, path])
-        .output()
-        .expect("failed to spawn python");
-    assert!(
-        out.status.success(),
-        "{py} {path}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap()
+fn describe(py: &std::path::Path, path: &str) -> String {
+    common::run_python(py, |c| c.args(["-c", DESCRIBE, path]))
 }
 
 #[test]
@@ -158,15 +146,12 @@ fn region_selections_are_stored_as_libhdf5_stores_them() {
         drop(back);
 
         let fixture = format!("tests/fixtures/region_selection_bounds_{bound}.h5");
-        for py in PYTHONS {
-            if !std::path::Path::new(py).exists() {
-                eprintln!("skipping {py}: not present");
-                continue;
-            }
+        for py in common::pythons("the libhdf5 check") {
             assert_eq!(
-                describe(py, ours.0.to_str().unwrap()),
-                describe(py, &fixture),
-                "{py} {bound}"
+                describe(&py, ours.0.to_str().unwrap()),
+                describe(&py, &fixture),
+                "{} {bound}",
+                py.display()
             );
         }
     }

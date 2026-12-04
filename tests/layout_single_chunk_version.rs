@@ -6,13 +6,13 @@
 
 #![cfg(feature = "deflate")]
 
+pub mod common;
+
 use rust_hdf5::{H5File, LibverBound};
 
 const TWIN: &str = "tests/fixtures/layout_single_chunk_v200.h5";
 const LAYOUTS: &str = "tests/fixtures/layout_messages.py";
 const NAMES: [&str; 2] = ["single", "single_n"];
-/// libhdf5 2.0's h5py: the only libhdf5 that reads a version-5 layout.
-const H5PY_2_0: &str = "/home/stevek/micromamba/envs/h5py316/bin/python";
 
 struct Scratch(std::path::PathBuf);
 
@@ -54,41 +54,41 @@ fn create(path: &std::path::Path, data: Option<&[i32]>) {
     file.close().unwrap();
 }
 
-fn python(py: &str, args: &[&str]) -> String {
-    let out = std::process::Command::new(py)
-        .arg("-I")
-        .args(args)
-        .output()
-        .expect("failed to spawn python");
-    assert!(
-        out.status.success(),
-        "{py}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap()
+fn python(py: &std::path::Path, args: &[&str]) -> String {
+    common::run_python(py, |c| c.args(args))
+}
+
+/// The first test interpreter on libhdf5 2.0: the only libhdf5 that reads a
+/// version-5 layout.
+fn h5py_2_0() -> Option<std::path::PathBuf> {
+    let found = common::pythons("the libhdf5 2.0 layout check")
+        .into_iter()
+        .find(|py| common::libhdf5_version(py).starts_with("2."));
+    if found.is_none() {
+        eprintln!("skipping: no libhdf5 2.0 python present");
+    }
+    found
 }
 
 #[test]
 fn a_single_chunk_layout_is_written_at_its_created_version() {
-    if !std::path::Path::new(H5PY_2_0).exists() {
-        eprintln!("skipping: no libhdf5 2.0 python present");
+    let Some(h5py_2_0) = h5py_2_0() else {
         return;
-    }
+    };
     let copy = Scratch::new("layout");
     create(&copy.0, None);
     let mut ours = vec![LAYOUTS, copy.0.to_str().unwrap()];
     ours.extend(NAMES);
     let mut twin = vec![LAYOUTS, TWIN];
     twin.extend(NAMES);
-    assert_eq!(python(H5PY_2_0, &ours), python(H5PY_2_0, &twin));
+    assert_eq!(python(&h5py_2_0, &ours), python(&h5py_2_0, &twin));
 }
 
 #[test]
 fn libhdf5_2_0_reads_the_written_single_chunks() {
-    if !std::path::Path::new(H5PY_2_0).exists() {
-        eprintln!("skipping: no libhdf5 2.0 python present");
+    let Some(h5py_2_0) = h5py_2_0() else {
         return;
-    }
+    };
     let copy = Scratch::new("read");
     let data: Vec<i32> = (0..12).collect();
     create(&copy.0, Some(&data));
@@ -98,5 +98,5 @@ with h5py.File(sys.argv[1], "r") as f:
     for name in ("single", "single_n"):
         assert f[name][...].ravel().tolist() == list(range(12)), name
 "#;
-    python(H5PY_2_0, &["-c", check, copy.0.to_str().unwrap()]);
+    python(&h5py_2_0, &["-c", check, copy.0.to_str().unwrap()]);
 }

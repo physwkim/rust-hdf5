@@ -24,7 +24,6 @@ flate2 = { version = "1", optional = true }
 zlib-rs = { version = "0.6", default-features = false, features = [
     "std",
 ], optional = true }
-lz4_flex = { version = "0.11", optional = true }
 bzip2 = { version = "0.6", optional = true }
 rust-zstd = { version = "0.4.1", default-features = false, optional = true }
 snap = { version = "1", optional = true }
@@ -37,12 +36,17 @@ memmap2 = { version = "0.9", optional = true }
 fearless_simd = { version = "1.0", optional = true }
 fearless_simd_macros = { version = "0.1", optional = true }
 
+# A positioned read into memory nothing has stored to yet, which std reads
+# only into initialized bytes.
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
 [features]
 default = ["deflate", "simd"]
 deflate = ["flate2", "dep:zlib-rs"]
-lz4 = ["lz4_flex"]
+lz4 = []
 bzip2 = ["dep:bzip2"]
-blosc = ["lz4_flex", "dep:snap"]
+blosc = ["dep:snap"]
 zstd = ["rust-zstd"]
 all_filters = ["deflate", "lz4", "bzip2", "blosc", "zstd"]
 parallel = ["rayon", "deflate"]

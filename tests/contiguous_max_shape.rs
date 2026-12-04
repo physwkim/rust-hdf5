@@ -4,14 +4,12 @@
 //! exempt. A maximum equal to the shape is stored as libhdf5 stores it, in
 //! the twin from `fixtures/gen_contiguous_max_shape.py`.
 
+pub mod common;
+
 use rust_hdf5::format::messages::external_file_list::UNLIMITED;
 use rust_hdf5::{H5File, LibverBound};
 
 const FIXTURE: &str = "tests/fixtures/contiguous_max_shape.h5";
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 
 struct Scratch(std::path::PathBuf);
 
@@ -87,27 +85,13 @@ fn a_fixed_maximum_is_stored_as_libhdf5_stores_it() {
     }
     file.close().unwrap();
 
-    for py in PYTHONS {
-        if !std::path::Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
-        let describe = |path: &str| {
-            let out = std::process::Command::new(py)
-                .args(["-I", "-c", DESCRIBE, path])
-                .output()
-                .expect("failed to spawn python");
-            assert!(
-                out.status.success(),
-                "{py} on {path}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8(out.stdout).unwrap()
-        };
+    for py in common::pythons("the libhdf5 check") {
+        let describe = |path: &str| common::run_python(&py, |c| c.args(["-c", DESCRIBE, path]));
         assert_eq!(
             describe(ours.0.to_str().unwrap()),
             describe(FIXTURE),
-            "{py}"
+            "{}",
+            py.display()
         );
     }
 }

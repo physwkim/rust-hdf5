@@ -1,10 +1,11 @@
 //! A chunk write skips an optional filter that fails and records the skip in
 //! the chunk's filter mask, as `H5Z_pipeline` (H5Z.c) does; a mandatory one
 //! that fails fails the write. Filter 32013 is registered nowhere, so it
-//! fails on every chunk; fletcher32 after it still runs.
+//! fails on every chunk; fletcher32 after it still runs. A mandatory 32013
+//! is refused at create, as `H5Z_can_apply` refuses it.
 
 use rust_hdf5::format::messages::filter::{
-    Filter, FilterPipeline, FILTER_BLOSC, FILTER_FLETCHER32, FILTER_LZF, FILTER_SZIP,
+    Filter, FilterPipeline, ScaleType, FILTER_BLOSC, FILTER_FLETCHER32, FILTER_LZF, FILTER_SZIP,
     FLAG_MANDATORY, FLAG_OPTIONAL,
 };
 use rust_hdf5::{ChunkIndex, H5File, LibverBound};
@@ -162,19 +163,51 @@ fn early_allocated_chunks_record_the_skipped_filter() {
     std::fs::remove_file(&path).ok();
 }
 
+/// libhdf5 1.14.6 and 2.0 fail the create: "required filter 32013 is not
+/// registered" (`H5Z_find`, H5Z.c:1339 at eeba6ab8).
 #[test]
-fn a_failing_mandatory_filter_fails_the_write() {
+fn a_mandatory_unregistered_filter_is_refused_at_create() {
     let path = tmp("mandatory");
     let file = H5File::create(&path).unwrap();
-    let written = file
+    let err = file
         .new_dataset::<i32>()
         .shape([16])
         .chunk(&[8])
         .filter_pipeline(pipeline(FLAG_MANDATORY))
         .create("d")
-        .and_then(|ds| ds.write_raw(&[0i32; 16]));
-    assert!(written.is_err());
-    drop(file);
+        .err()
+        .unwrap();
+    assert!(
+        err.to_string()
+            .contains("required filter 32013 is not registered"),
+        "{err}"
+    );
+    assert!(file.dataset("d").is_err());
+    file.close().unwrap();
+    std::fs::remove_file(&path).ok();
+}
+
+/// Scale-offset refuses E-scale on every chunk (H5Zscaleoffset.c:1178-1179
+/// at eeba6ab8). The written chunks wait in the chunk cache, so the filter
+/// fails when the cache stores them, as `H5D__chunk_flush_entry` fails in
+/// `H5Dflush` on libhdf5 1.14.6 and 2.0.
+#[test]
+fn a_failing_mandatory_filter_fails_the_flush() {
+    let path = tmp("escale");
+    let mut escale = FilterPipeline::scaleoffset(ScaleType::FloatEScale, 2).unwrap();
+    escale.filters[0].flags = FLAG_MANDATORY;
+    let file = H5File::create(&path).unwrap();
+    let ds = file
+        .new_dataset::<f32>()
+        .shape([16])
+        .chunk(&[8])
+        .filter_pipeline(escale)
+        .create("d")
+        .unwrap();
+    ds.write_raw(&[1.5f32; 16]).unwrap();
+    assert!(ds.flush().is_err());
+    assert!(file.close().is_err());
+    drop(ds);
     std::fs::remove_file(&path).ok();
 }
 
@@ -212,13 +245,14 @@ fn an_optional_compressor_skips_a_chunk_it_cannot_shrink() {
             let path = tmp(name);
             let write = |flags| {
                 let file = H5File::create(&path).unwrap();
-                file.new_dataset::<i32>()
+                let ds = file
+                    .new_dataset::<i32>()
                     .shape([2048])
                     .chunk(&[1024])
                     .filter_pipeline(pipeline(flags))
-                    .create("d")
-                    .and_then(|ds| ds.write_raw(data))
-                    .and_then(|()| file.close())
+                    .create("d")?;
+                ds.write_raw(data)?;
+                file.close()
             };
             assert_eq!(write(FLAG_MANDATORY).is_ok(), mask == 0, "{name} mandatory");
             write(FLAG_OPTIONAL).unwrap();

@@ -27,7 +27,7 @@ macro_rules! enum_type {
         #[repr(transparent)]
         struct $name($int);
 
-        impl H5Type for $name {
+        unsafe impl H5Type for $name {
             fn hdf5_type() -> DatatypeMessage {
                 DatatypeMessage::Enum {
                     base: Box::new($base),

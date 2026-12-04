@@ -7,16 +7,14 @@
 //! answer of that libhdf5 (1.14.6 and 2.0.0 agree, reasons included);
 //! fixtures from `fixtures/gen_virtual_mapping_checks.py`.
 
+pub mod common;
+
 use rust_hdf5::format::selection::UNLIMITED;
 use rust_hdf5::{H5File, Hyperslab, PointSelection, RegularHyperslab, Selection};
 
 const ANSWERS: [&str; 2] = [
     "tests/fixtures/virtual_mapping_checks-1.14.6.txt",
     "tests/fixtures/virtual_mapping_checks-2.0.0.txt",
-];
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
 ];
 
 struct Scratch(std::path::PathBuf);
@@ -190,14 +188,9 @@ fn every_dataset_the_crate_takes_opens_in_libhdf5() {
         .map(|case| case.name.clone())
         .collect();
     file.close().unwrap();
-    for py in PYTHONS {
-        if !std::path::Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
-        let out = std::process::Command::new(py)
-            .args([
-                "-I",
+    for py in common::pythons("the libhdf5 check") {
+        common::run_python(&py, |c| {
+            c.args([
                 "-c",
                 "import sys, h5py\n\
                  f = h5py.File(sys.argv[1], 'r')\n\
@@ -206,13 +199,7 @@ fn every_dataset_the_crate_takes_opens_in_libhdf5() {
             ])
             .arg(&ours.0)
             .args(&taken)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        });
     }
 }
 

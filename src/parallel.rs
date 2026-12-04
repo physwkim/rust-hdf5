@@ -38,13 +38,13 @@ fn thread_count() -> usize {
 /// The shared, lazily-built I/O thread pool, or `None` if the OS refused to
 /// spawn its worker threads (e.g. `RLIMIT_NPROC` exhaustion, a very large
 /// `RUST_HDF5_IO_THREADS`). Every rust-hdf5 rayon section runs inside
-/// `io_pool().install(...)` when the pool is present, capping the crate's
+/// [`install`] when the pool is present, capping the crate's
 /// parallelism at [`thread_count`] threads regardless of the global rayon pool;
 /// when it is `None` the caller falls back to serial execution, so a pool-build
 /// failure degrades performance instead of panicking across the library
 /// boundary. The `None` decision is cached — the build is not retried, and the
 /// crate runs serially for the rest of the process.
-pub(crate) fn io_pool() -> Option<&'static ThreadPool> {
+fn io_pool() -> Option<&'static ThreadPool> {
     static POOL: OnceLock<Option<ThreadPool>> = OnceLock::new();
     POOL.get_or_init(|| {
         rayon::ThreadPoolBuilder::new()
@@ -54,6 +54,29 @@ pub(crate) fn io_pool() -> Option<&'static ThreadPool> {
             .ok()
     })
     .as_ref()
+}
+
+/// `op` run on [`io_pool`], the calling thread waiting for it without
+/// running other work; `None` when there is no pool or no thread to wait
+/// on, and `op` has not run.
+///
+/// A rayon worker of another pool would wait by running its own pool's
+/// queued jobs (`ThreadPool::install` from a foreign worker), and such a job
+/// may wait on a lock the caller holds; that caller leaves the wait to a
+/// thread of its own. The pool's own workers wait by running its queued
+/// jobs, so `op` must take no lock a caller of this function may hold.
+pub(crate) fn install<R: Send>(op: impl FnOnce() -> R + Send) -> Option<R> {
+    let pool = io_pool()?;
+    if pool.current_thread_index().is_some() || rayon::current_thread_index().is_none() {
+        return Some(pool.install(op));
+    }
+    std::thread::scope(|s| {
+        let waiter = std::thread::Builder::new().spawn_scoped(s, || pool.install(op));
+        match waiter.ok()?.join() {
+            Ok(r) => Some(r),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
 }
 
 #[cfg(test)]

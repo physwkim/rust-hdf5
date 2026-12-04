@@ -1,12 +1,49 @@
 //! Mapping from Rust types to HDF5 datatype messages.
 
+use std::borrow::Cow;
+use std::ops::Range;
+
 use crate::format::messages::datatype::DatatypeMessage;
 
 /// Trait for Rust types that have a corresponding HDF5 datatype.
 ///
-/// Implement this for any `Copy + 'static` type that can be stored in an HDF5
-/// dataset. The library provides implementations for all standard numeric types.
-pub trait H5Type: Sized + Copy + 'static {
+/// The library provides implementations for all standard numeric types,
+/// [`HBool`], [`Complex32`] and [`Complex64`]. A typed read copies the stored
+/// bytes straight into a `[Self]`, checking only that their sizes match, so
+/// implementing it for another type is `unsafe`; a safe impl is refused:
+///
+/// ```compile_fail,E0200
+/// use rust_hdf5::{DatatypeMessage, H5Type};
+///
+/// #[derive(Clone, Copy)]
+/// #[repr(transparent)]
+/// struct Celsius(f32);
+///
+/// impl H5Type for Celsius {
+///     fn hdf5_type() -> DatatypeMessage {
+///         DatatypeMessage::f32_type()
+///     }
+///     fn element_size() -> usize {
+///         4
+///     }
+/// }
+/// ```
+///
+/// `element_size()` must return `size_of::<Self>()`, and `hdf5_type()` must
+/// describe `Self`'s in-memory layout, every member at the offset and in the
+/// byte order `Self` holds it. The crate refuses a size or a datatype that
+/// does not fit in `Self`; a description wrong otherwise reads and writes
+/// wrong values.
+///
+/// # Safety
+///
+/// - Any `size_of::<Self>()` bytes form a valid `Self`, so `Self` has no
+///   `bool`, enum, `char` or reference fields.
+/// - Every byte `hdf5_type()` describes is initialized in every `Self`, since
+///   a typed write reads it: a field's byte, never padding, and never part of
+///   a `MaybeUninit` or union field, so not `struct Lazy(MaybeUninit<u64>)`
+///   described as a `u64`.
+pub unsafe trait H5Type: Sized + Copy + 'static {
     /// Return the HDF5 datatype message describing this type.
     fn hdf5_type() -> DatatypeMessage;
 
@@ -14,7 +51,114 @@ pub trait H5Type: Sized + Copy + 'static {
     fn element_size() -> usize;
 }
 
-impl H5Type for u8 {
+/// `size_of::<T>()`, refused when `T::element_size()` claims another width;
+/// every byte view over a `[T]` is sized by the former.
+pub(crate) fn element_width<T: H5Type>() -> crate::Result<usize> {
+    let width = size_of::<T>();
+    match T::element_size() {
+        claimed if claimed == width => Ok(width),
+        claimed => Err(crate::Hdf5Error::TypeMismatch(format!(
+            "{} claims {claimed}-byte elements but is {width} bytes",
+            std::any::type_name::<T>()
+        ))),
+    }
+}
+
+/// The image of `values` as `T::hdf5_type()` elements: their own bytes when
+/// the datatype describes every byte of `T`, otherwise each described byte
+/// over zeros, since a byte no member describes is padding and holds no value.
+/// Refuses a `T` whose `element_size()` or datatype does not fit in it.
+pub(crate) fn described_image<T: H5Type>(values: &[T]) -> crate::Result<Cow<'_, [u8]>> {
+    let size = element_width::<T>()?;
+    let datatype = T::hdf5_type();
+    let described = match described_ranges(&datatype) {
+        Some(ranges) if datatype.element_size() as usize == size => ranges,
+        _ => {
+            return Err(crate::Hdf5Error::TypeMismatch(format!(
+                "{} is {size} bytes, which its datatype {datatype} does not fit",
+                std::any::type_name::<T>()
+            )))
+        }
+    };
+    let base = values.as_ptr().cast::<u8>();
+    if covers(&described, size) {
+        // SAFETY: every byte of `T` is described, so each is initialized
+        // (`H5Type`'s contract); the extent is the slice's own.
+        let bytes = unsafe { std::slice::from_raw_parts(base, size_of_val(values)) };
+        return Ok(Cow::Borrowed(bytes));
+    }
+    let mut image = vec![0; size_of_val(values)];
+    for (i, element) in image.chunks_exact_mut(size).enumerate() {
+        for range in &described {
+            // SAFETY: a described range ends within `size`, as checked above,
+            // so it is inside element `i` of `values`, and its bytes are
+            // initialized (`H5Type`'s contract).
+            let bytes = unsafe {
+                std::slice::from_raw_parts(base.add(i * size + range.start), range.len())
+            };
+            element[range.clone()].copy_from_slice(bytes);
+        }
+    }
+    Ok(Cow::Owned(image))
+}
+
+/// The bytes of one `datatype` element that its members, or its base,
+/// describe, sorted and merged; `None` when one reaches past the element.
+fn described_ranges(datatype: &DatatypeMessage) -> Option<Vec<Range<usize>>> {
+    let size = datatype.element_size() as usize;
+    let mut ranges: Vec<Range<usize>> = match datatype {
+        DatatypeMessage::Compound { members, .. } => {
+            let mut ranges = Vec::new();
+            for m in members {
+                let at = m.offset as usize;
+                for r in described_ranges(&m.datatype)? {
+                    ranges.push(at.checked_add(r.start)?..at.checked_add(r.end)?);
+                }
+            }
+            ranges
+        }
+        DatatypeMessage::Array { dims, base } => {
+            let width = base.element_size() as usize;
+            let count = dims
+                .iter()
+                .try_fold(1usize, |n, &d| n.checked_mul(d as usize))?;
+            let all = count.checked_mul(width)?;
+            let each = described_ranges(base)?;
+            if covers(&each, width) {
+                std::iter::once(0..all).collect()
+            } else if all > size {
+                return None;
+            } else {
+                (0..count)
+                    .flat_map(|i| {
+                        each.iter()
+                            .map(move |r| r.start + i * width..r.end + i * width)
+                    })
+                    .collect()
+            }
+        }
+        _ => std::iter::once(0..size).collect(),
+    };
+    if ranges.iter().any(|r| r.end > size) {
+        return None;
+    }
+    ranges.sort_by_key(|r| r.start);
+    let mut merged: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
+    for r in ranges.into_iter().filter(|r| !r.is_empty()) {
+        match merged.last_mut() {
+            Some(last) if r.start <= last.end => last.end = last.end.max(r.end),
+            _ => merged.push(r),
+        }
+    }
+    Some(merged)
+}
+
+/// Whether sorted, merged `ranges` cover all `width` bytes.
+fn covers(ranges: &[Range<usize>], width: usize) -> bool {
+    width == 0 || matches!(ranges, [r] if r.start == 0 && r.end == width)
+}
+
+unsafe impl H5Type for u8 {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::u8_type()
     }
@@ -23,7 +167,7 @@ impl H5Type for u8 {
     }
 }
 
-impl H5Type for i8 {
+unsafe impl H5Type for i8 {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::i8_type()
     }
@@ -32,7 +176,7 @@ impl H5Type for i8 {
     }
 }
 
-impl H5Type for u16 {
+unsafe impl H5Type for u16 {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::u16_type()
     }
@@ -41,7 +185,7 @@ impl H5Type for u16 {
     }
 }
 
-impl H5Type for i16 {
+unsafe impl H5Type for i16 {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::i16_type()
     }
@@ -50,7 +194,7 @@ impl H5Type for i16 {
     }
 }
 
-impl H5Type for u32 {
+unsafe impl H5Type for u32 {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::u32_type()
     }
@@ -59,7 +203,7 @@ impl H5Type for u32 {
     }
 }
 
-impl H5Type for i32 {
+unsafe impl H5Type for i32 {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::i32_type()
     }
@@ -68,7 +212,7 @@ impl H5Type for i32 {
     }
 }
 
-impl H5Type for u64 {
+unsafe impl H5Type for u64 {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::u64_type()
     }
@@ -77,7 +221,7 @@ impl H5Type for u64 {
     }
 }
 
-impl H5Type for i64 {
+unsafe impl H5Type for i64 {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::i64_type()
     }
@@ -86,7 +230,7 @@ impl H5Type for i64 {
     }
 }
 
-impl H5Type for f32 {
+unsafe impl H5Type for f32 {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::f32_type()
     }
@@ -95,7 +239,7 @@ impl H5Type for f32 {
     }
 }
 
-impl H5Type for f64 {
+unsafe impl H5Type for f64 {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::f64_type()
     }
@@ -128,7 +272,7 @@ impl From<HBool> for bool {
     }
 }
 
-impl H5Type for HBool {
+unsafe impl H5Type for HBool {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::bool_type()
     }
@@ -145,7 +289,7 @@ pub struct Complex32 {
     pub im: f32,
 }
 
-impl H5Type for Complex32 {
+unsafe impl H5Type for Complex32 {
     fn hdf5_type() -> DatatypeMessage {
         use crate::format::messages::datatype::CompoundMember;
         DatatypeMessage::Compound {
@@ -177,7 +321,7 @@ pub struct Complex64 {
     pub im: f64,
 }
 
-impl H5Type for Complex64 {
+unsafe impl H5Type for Complex64 {
     fn hdf5_type() -> DatatypeMessage {
         use crate::format::messages::datatype::CompoundMember;
         DatatypeMessage::Compound {

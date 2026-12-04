@@ -9,13 +9,11 @@
 //! (`fixtures/gen_hyperslab_select_order.py`), and libhdf5 1.14.6 and 2.0
 //! answer each case alike.
 
+pub mod common;
+
 use rust_hdf5::{H5File, Hyperslab, RegularHyperslab, Selection};
 
 const FIXTURE: &str = "tests/fixtures/hyperslab_select_order.h5";
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 const U: u64 = u64::MAX;
 
 type Case = (&'static str, [[u64; 2]; 4], Option<&'static str>);
@@ -128,19 +126,8 @@ fn selection(h: &RegularHyperslab) -> Selection {
     }
 }
 
-fn python(py: &str, script: &str, args: &[&str]) -> Vec<String> {
-    let out = std::process::Command::new(py)
-        .args(["-I", "-c", script])
-        .args(args)
-        .output()
-        .expect("failed to spawn python");
-    assert!(
-        out.status.success(),
-        "{py}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout)
-        .unwrap()
+fn python(py: &std::path::Path, script: &str, args: &[&str]) -> Vec<String> {
+    common::run_python(py, |c| c.args(["-c", script]).args(args))
         .lines()
         .map(str::to_owned)
         .collect()
@@ -198,21 +185,17 @@ fn a_callers_hyperslab_is_checked_dimension_by_dimension() {
         })
         .collect();
     let cases = format!("[{}]", cases.join(", "));
-    for py in PYTHONS {
-        if !std::path::Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
+    for py in common::pythons("the libhdf5 hyperslab check") {
         let theirs = scratch("caller_libhdf5");
-        let seen = python(py, LIBHDF5_CALLER, &[&cases, theirs.0.to_str().unwrap()]);
-        assert_eq!(seen.len(), CALLER.len(), "{py}: {seen:?}");
+        let seen = python(&py, LIBHDF5_CALLER, &[&cases, theirs.0.to_str().unwrap()]);
+        assert_eq!(seen.len(), CALLER.len(), "{py:?}: {seen:?}");
         for ((name, _, refusal), line) in CALLER.iter().zip(&seen) {
             match refusal {
                 Some(says) => assert!(
                     line.starts_with(&format!("{name} refused")) && line.contains(says),
-                    "{py}: {line}"
+                    "{py:?}: {line}"
                 ),
-                None => assert_eq!(line, &format!("{name} type 0 []"), "{py}"),
+                None => assert_eq!(line, &format!("{name} type 0 []"), "{py:?}"),
             }
         }
     }
@@ -260,19 +243,15 @@ fn a_stored_hyperslab_is_checked_dimension_by_dimension() {
     }
 
     let names: Vec<&str> = STORED.iter().map(|(name, _)| *name).collect();
-    for py in PYTHONS {
-        if !std::path::Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
+    for py in common::pythons("the libhdf5 hyperslab check") {
         let mut args = vec![FIXTURE];
         args.extend(&names);
-        let seen = python(py, LIBHDF5_STORED, &args);
+        let seen = python(&py, LIBHDF5_STORED, &args);
         for ((name, refusal), line) in STORED.iter().zip(&seen) {
             match refusal {
                 Some(says) => assert!(
                     line.starts_with(&format!("{name} get_region")) && line.contains(says),
-                    "{py}: {line}"
+                    "{py:?}: {line}"
                 ),
                 None => {
                     let expected = if *name == "plain" {
@@ -280,7 +259,7 @@ fn a_stored_hyperslab_is_checked_dimension_by_dimension() {
                     } else {
                         "[]"
                     };
-                    assert_eq!(line, &format!("{name} read {expected}"), "{py}");
+                    assert_eq!(line, &format!("{name} read {expected}"), "{py:?}");
                 }
             }
         }

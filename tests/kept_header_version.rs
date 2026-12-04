@@ -7,15 +7,11 @@
 //! Fixture from `fixtures/gen_kept_header_version.py`, whose report this
 //! reads.
 
+pub mod common;
+
 use std::path::Path;
 
 use rust_hdf5::H5File;
-
-/// libhdf5 1.14.6, then 2.0; one that is absent is skipped.
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 
 #[test]
 fn a_version_2_header_in_a_classic_file_keeps_its_version_and_its_changes() {
@@ -46,27 +42,12 @@ fn a_version_2_header_in_a_classic_file_keeps_its_version_and_its_changes() {
         .unwrap();
     f.close().unwrap();
     let script = root.join("tests/fixtures/gen_kept_header_version.py");
-    for py in PYTHONS {
-        if !Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
-        let out = std::process::Command::new("timeout")
-            .args(["15", py, "-I"])
-            .arg(&script)
-            .arg(&work)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    for py in common::pythons("the libhdf5 header report") {
         assert_eq!(
-            String::from_utf8(out.stdout).unwrap(),
+            common::run_python(&py, |c| c.arg(&script).arg(&work)),
             "g v2 0x30 [True, True, True, True] (6, 4) ['e', 'x'] [('a', 1), ('b', 2)]\n\
              g/e v2 0x21 [True, True, True, True] (8, 6) - [('c', 3)]\n",
-            "{py}"
+            "{py:?}"
         );
     }
     std::fs::remove_file(&work).ok();

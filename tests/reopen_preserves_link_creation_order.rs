@@ -7,30 +7,15 @@
 //! order, or a session that changes nothing still reorders the group.
 //!
 //! The file is written by h5py/libhdf5 (the case that matters: files this
-//! writer did not create), so the test needs an interpreter with h5py, found as
-//! in `h5py_cross_validation.rs`: `RUST_HDF5_TEST_PYTHON`, else the pinned
-//! paths. Without one it skips (passes).
+//! writer did not create), so the test needs an interpreter with h5py, found
+//! by `common::pythons`. Without one it skips (passes).
+
+pub mod common;
 
 use rust_hdf5::H5File;
 
-const TEST_PYTHONS: [&str; 2] = [
-    "/Users/stevek/mamba/envs/bs2026.1/bin/python",
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-];
-
-fn python() -> Option<String> {
-    let candidates: Vec<String> = match std::env::var("RUST_HDF5_TEST_PYTHON") {
-        Ok(p) => vec![p],
-        Err(_) => TEST_PYTHONS.iter().map(|p| p.to_string()).collect(),
-    };
-    let found = candidates
-        .iter()
-        .find(|c| std::path::Path::new(c).exists())
-        .cloned();
-    if found.is_none() {
-        eprintln!("skipping h5py cross-check: none of {candidates:?} present");
-    }
-    found
+fn python() -> Option<std::path::PathBuf> {
+    common::pythons("h5py cross-check").into_iter().next()
 }
 
 fn tmp(name: &str) -> std::path::PathBuf {
@@ -41,18 +26,8 @@ fn tmp(name: &str) -> std::path::PathBuf {
     ))
 }
 
-fn run_python(py: &str, script: &str) {
-    let out = std::process::Command::new(py)
-        .arg("-c")
-        .arg(script)
-        .output()
-        .expect("run python");
-    assert!(
-        out.status.success(),
-        "python failed:\nstdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&out.stdout),
-        String::from_utf8_lossy(&out.stderr)
-    );
+fn run_python(py: &std::path::Path, script: &str) {
+    common::run_python(py, |c| c.arg("-c").arg(script));
 }
 
 /// Names deliberately out of alphabetical order. With `grp` the root holds 7

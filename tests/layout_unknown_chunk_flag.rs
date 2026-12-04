@@ -7,13 +7,11 @@
 
 #![cfg(feature = "deflate")]
 
+pub mod common;
+
 use rust_hdf5::H5File;
 
 const FIXTURE: &str = "tests/fixtures/layout_unknown_chunk_flag.h5";
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 
 /// libhdf5 lists both datasets, reads "ok" and refuses to open "d".
 const CHECK: &str = r#"
@@ -30,24 +28,8 @@ with h5py.File(sys.argv[1], "r") as f:
 "#;
 
 fn libhdf5_refuses_d(path: &std::path::Path) {
-    let found: Vec<_> = PYTHONS
-        .iter()
-        .filter(|p| std::path::Path::new(p).exists())
-        .collect();
-    if found.is_empty() {
-        eprintln!("skipping the libhdf5 read-back: no pinned python present");
-    }
-    for py in found {
-        let out = std::process::Command::new(py)
-            .args(["-I", "-c", CHECK])
-            .arg(path)
-            .output()
-            .expect("failed to spawn python");
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    for py in common::pythons("the libhdf5 read-back") {
+        common::run_python(&py, |c| c.args(["-c", CHECK]).arg(path));
     }
 }
 

@@ -4,6 +4,8 @@
 //! changes its load made, and one it did not open keeps its bytes. Fixture
 //! from `fixtures/gen_swmr_start_write_back.py`.
 
+pub mod common;
+
 use std::path::Path;
 
 use rust_hdf5::swmr::SwmrFileWriter;
@@ -37,12 +39,6 @@ fn starting_swmr_writes_back_the_dataset_it_opened_and_leaves_the_rest() {
     std::fs::remove_file(&path).unwrap();
 }
 
-/// libhdf5 1.14.6, then 2.0; one that is absent is skipped.
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
-
 /// A dataset left in place at the start goes on growing in its own header.
 #[test]
 fn a_dataset_the_start_left_in_place_takes_appends() {
@@ -60,30 +56,21 @@ fn a_dataset_the_start_left_in_place_takes_appends() {
     w.append_frame(u, &6i32.to_le_bytes()).unwrap();
     w.close().unwrap();
 
-    for py in PYTHONS {
-        if !Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
-        let out = std::process::Command::new("timeout")
-            .args(["15", py, "-I", "-c"])
-            .arg(
-                "import h5py, sys\n\
-                 with h5py.File(sys.argv[1], 'r') as f:\n\
-                 \x20   print([f[n][:].tolist() for n in ['e', 'u', 'g/d']])",
-            )
-            .arg(&path)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    for py in common::pythons("the libhdf5 check") {
+        let out = common::run_python(&py, |c| {
+            c.arg("-c")
+                .arg(
+                    "import h5py, sys\n\
+                     with h5py.File(sys.argv[1], 'r') as f:\n\
+                     \x20   print([f[n][:].tolist() for n in ['e', 'u', 'g/d']])",
+                )
+                .arg(&path)
+        });
         assert_eq!(
-            String::from_utf8(out.stdout).unwrap(),
+            out,
             "[[0, 1, 2, 3], [0, 1, 2, 3, 5, 6], [0, 1, 2, 3]]\n",
-            "{py}"
+            "{}",
+            py.display()
         );
     }
     std::fs::remove_file(&path).unwrap();

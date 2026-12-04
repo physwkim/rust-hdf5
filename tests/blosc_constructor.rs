@@ -3,6 +3,8 @@
 //! libhdf5 1.14.6 and 2.0 store through `Blosc` and blosc's set_local
 //! (`fixtures/gen_blosc_constructor.py`); each reads the other's values.
 
+pub mod common;
+
 use rust_hdf5::{BloscCompressor, BloscShuffle, FilterPipeline};
 
 #[test]
@@ -40,12 +42,6 @@ mod twins {
     const SHUFFLES: [BloscShuffle; 3] = [BloscShuffle::None, BloscShuffle::Byte, BloscShuffle::Bit];
 
     const FIXTURE: &str = "tests/fixtures/blosc_constructor.h5";
-    const PYTHONS: [&str; 2] = [
-        "/home/stevek/micromamba/envs/tomo/bin/python",
-        "/home/stevek/micromamba/envs/h5py316/bin/python",
-    ];
-    const PLUGINS: &str =
-        "/home/stevek/micromamba/envs/tomo/lib/python3.12/site-packages/hdf5plugin/plugins";
 
     struct Scratch(std::path::PathBuf);
 
@@ -153,31 +149,20 @@ with h5py.File(sys.argv[1], "r") as f:
         drop(fixture);
 
         let names = names();
-        for py in PYTHONS {
-            if !std::path::Path::new(py).exists() {
-                eprintln!("skipping {py}: not present");
-                continue;
-            }
+        for (py, plugins) in common::hdf5plugin_pythons("the libhdf5 blosc read-back") {
             let describe = |path: &str| {
-                let out = std::process::Command::new(py)
-                    .args(["-I", "-c", DESCRIBE, path])
-                    .args(&names)
-                    .env("HDF5PLUGIN_PLUGINS", PLUGINS)
-                    .output()
-                    .expect("failed to spawn python");
-                assert!(
-                    out.status.success(),
-                    "{py} {path}: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                String::from_utf8(out.stdout).unwrap()
+                common::run_python(&py, |c| {
+                    c.args(["-c", DESCRIBE, path])
+                        .args(&names)
+                        .env("HDF5PLUGIN_PLUGINS", &plugins)
+                })
             };
             let (ours, theirs) = (describe(ours.0.to_str().unwrap()), describe(FIXTURE));
             for (a, b) in ours.lines().zip(theirs.lines()) {
-                assert_eq!(a, b, "{py}");
+                assert_eq!(a, b, "{py:?}");
             }
-            assert_eq!(ours.lines().count(), names.len(), "{py}");
-            assert_eq!(theirs.lines().count(), names.len(), "{py}");
+            assert_eq!(ours.lines().count(), names.len(), "{py:?}");
+            assert_eq!(theirs.lines().count(), names.len(), "{py:?}");
         }
     }
 }

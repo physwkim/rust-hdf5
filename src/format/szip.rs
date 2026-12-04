@@ -86,22 +86,38 @@ fn bits_to_bytes(bits: u32) -> u32 {
 // ---------------------------------------------------------------------------
 // SZIP interleaving (for 32/64-bit samples)
 // ---------------------------------------------------------------------------
+use crate::format::defined::{append_defined, Byte};
 use crate::format::messages::datatype::{ByteOrder, DatatypeMessage};
 use crate::format::shuffle::{trans_byte_elem, untrans_byte_elem};
+use std::convert::Infallible;
 
 fn interleave_buffer(src: &[u8], wordsize: usize) -> Vec<u8> {
     let n = src.len();
     let count = n / wordsize;
-    let mut dest = vec![0u8; n];
-    trans_byte_elem(src, &mut dest, count, wordsize);
+    let mut dest = Vec::new();
+    // SAFETY: the transpose writes the whole words, the fill a ragged tail.
+    let Ok(_) = unsafe {
+        append_defined(&mut dest, n, |w| {
+            trans_byte_elem(src, w, count, wordsize);
+            w[count * wordsize..].fill(Byte::of(0));
+            Ok::<_, Infallible>(n)
+        })
+    };
     dest
 }
 
 fn deinterleave_buffer(src: &[u8], wordsize: usize) -> Vec<u8> {
     let n = src.len();
     let count = n / wordsize;
-    let mut dest = vec![0u8; n];
-    untrans_byte_elem(src, &mut dest, count, wordsize);
+    let mut dest = Vec::new();
+    // SAFETY: the transpose writes the whole words, the fill a ragged tail.
+    let Ok(_) = unsafe {
+        append_defined(&mut dest, n, |w| {
+            untrans_byte_elem(src, w, count, wordsize);
+            w[count * wordsize..].fill(Byte::of(0));
+            Ok::<_, Infallible>(n)
+        })
+    };
     dest
 }
 
@@ -117,13 +133,11 @@ fn add_padding(
 ) -> Vec<u8> {
     let padded_line = line_size + padding_size;
     let num_lines = src.len().div_ceil(line_size);
-    let mut dest = vec![0u8; num_lines * padded_line];
+    let mut dest = Vec::with_capacity(num_lines * padded_line);
     let mut si = 0;
-    let mut di = 0;
     while si < src.len() {
         let ls = std::cmp::min(src.len() - si, line_size);
-        dest[di..di + ls].copy_from_slice(&src[si..si + ls]);
-        di += ls;
+        dest.extend_from_slice(&src[si..si + ls]);
         si += ls;
         let pad_pixels = padded_line - ls;
         let pixel: &[u8] = if pp && si >= pixel_size {
@@ -133,11 +147,9 @@ fn add_padding(
         };
         for k in (0..pad_pixels).step_by(pixel_size) {
             let end = std::cmp::min(k + pixel_size, pad_pixels);
-            dest[di + k..di + end].copy_from_slice(&pixel[..end - k]);
+            dest.extend_from_slice(&pixel[..end - k]);
         }
-        di += pad_pixels;
     }
-    dest.truncate(di);
     dest
 }
 
@@ -271,60 +283,60 @@ impl BitWriter {
 
 fn preprocess_unsigned(raw: &[u32], xmax: u32) -> Vec<u32> {
     let n = raw.len();
-    let mut d = vec![0u32; n];
-    d[0] = 0; // placeholder for ref sample
+    let mut d = Vec::with_capacity(n);
+    d.push(0); // placeholder for ref sample
     for i in 0..n - 1 {
-        if raw[i + 1] >= raw[i] {
+        d.push(if raw[i + 1] >= raw[i] {
             let diff = raw[i + 1] - raw[i];
             if diff <= raw[i] {
-                d[i + 1] = 2 * diff;
+                2 * diff
             } else {
-                d[i + 1] = raw[i + 1];
+                raw[i + 1]
             }
         } else {
             let diff = raw[i] - raw[i + 1];
             if diff <= xmax - raw[i] {
-                d[i + 1] = 2 * diff - 1;
+                2 * diff - 1
             } else {
-                d[i + 1] = xmax - raw[i + 1];
+                xmax - raw[i + 1]
             }
-        }
+        });
     }
     d
 }
 
 fn preprocess_signed(raw: &[u32], bits_per_sample: u32, xmax: u32) -> Vec<u32> {
     let n = raw.len();
-    let mut d = vec![0u32; n];
+    let mut d = Vec::with_capacity(n);
     let m = 1u32 << (bits_per_sample - 1);
 
     // Sign-extend all samples into i32 values, then compute deltas
-    let mut sx = vec![0i32; n];
-    for i in 0..n {
-        sx[i] = ((raw[i] ^ m).wrapping_sub(m)) as i32;
-    }
+    let sx: Vec<i32> = raw
+        .iter()
+        .map(|&r| ((r ^ m).wrapping_sub(m)) as i32)
+        .collect();
 
-    d[0] = 0;
+    d.push(0);
     for i in 0..n - 1 {
         let cur = sx[i];
         let nxt = sx[i + 1];
-        if nxt < cur {
+        d.push(if nxt < cur {
             let diff = (cur as u32).wrapping_sub(nxt as u32);
             if diff <= xmax.wrapping_add((cur as u32).wrapping_add(1)) {
                 // half_d style: 2*D - 1
-                d[i + 1] = 2u32.wrapping_mul(diff).wrapping_sub(1);
+                2u32.wrapping_mul(diff).wrapping_sub(1)
             } else {
-                d[i + 1] = xmax.wrapping_sub(nxt as u32);
+                xmax.wrapping_sub(nxt as u32)
             }
         } else {
             let diff = (nxt as u32).wrapping_sub(cur as u32);
             let xmin_val = (!xmax) as i32; // ~xmax gives xmin for signed
             if diff <= (cur as u32).wrapping_sub(xmin_val as u32) {
-                d[i + 1] = 2u32.wrapping_mul(diff);
+                2u32.wrapping_mul(diff)
             } else {
-                d[i + 1] = (nxt as u32).wrapping_sub(xmin_val as u32);
+                (nxt as u32).wrapping_sub(xmin_val as u32)
             }
-        }
+        });
     }
     d
 }
@@ -842,13 +854,12 @@ fn postprocess_unsigned(rsi_buf: &[u32], xmax: u32) -> Vec<u32> {
     if n == 0 {
         return vec![];
     }
-    let mut out = vec![0u32; n];
-    out[0] = rsi_buf[0]; // reference sample
+    let mut out = Vec::with_capacity(n);
+    out.push(rsi_buf[0]); // reference sample
     let med = xmax / 2 + 1;
 
-    let mut data = out[0];
-    for i in 1..n {
-        let d = rsi_buf[i];
+    let mut data = rsi_buf[0];
+    for &d in &rsi_buf[1..] {
         let half_d = (d >> 1) + (d & 1);
         let mask = if data >= med { xmax } else { 0 };
 
@@ -857,7 +868,7 @@ fn postprocess_unsigned(rsi_buf: &[u32], xmax: u32) -> Vec<u32> {
         } else {
             data = mask ^ d;
         }
-        out[i] = data;
+        out.push(data);
     }
     out
 }
@@ -867,15 +878,14 @@ fn postprocess_signed(rsi_buf: &[u32], bits_per_sample: u32, xmax: u32) -> Vec<u
     if n == 0 {
         return vec![];
     }
-    let mut out = vec![0u32; n];
+    let mut out = Vec::with_capacity(n);
     let m = 1u32 << (bits_per_sample - 1);
     // Sign-extend the reference sample
     let ref_val = (rsi_buf[0] ^ m).wrapping_sub(m);
-    out[0] = ref_val;
+    out.push(ref_val);
 
     let mut data = ref_val;
-    for i in 1..n {
-        let d = rsi_buf[i];
+    for &d in &rsi_buf[1..] {
         let half_d = (d >> 1) + (d & 1);
 
         if (data as i32) < 0 {
@@ -891,7 +901,7 @@ fn postprocess_signed(rsi_buf: &[u32], bits_per_sample: u32, xmax: u32) -> Vec<u
                 data = xmax.wrapping_sub(d);
             }
         }
-        out[i] = data;
+        out.push(data);
     }
     out
 }

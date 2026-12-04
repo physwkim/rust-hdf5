@@ -5,14 +5,12 @@
 //! again by the builder, and compared as both libhdf5 versions read them and
 //! as their fill value messages are stored.
 
+pub mod common;
+
 use rust_hdf5::dataset::AllocTime;
 use rust_hdf5::{H5File, LibverBound, Selection};
 
 const FIXTURE: &str = "tests/fixtures/virtual_early_allocation.h5";
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 const NAMES: [&str; 4] = ["vds", "vds_scalar", "vds_null", "vds_late"];
 
 struct Scratch(std::path::PathBuf);
@@ -105,28 +103,13 @@ fn the_builder_records_early_allocation_on_a_virtual_dataset() {
     file.close().unwrap();
     reads_as_libhdf5_does(&H5File::open(&ours.0).unwrap());
 
-    for py in PYTHONS {
-        if !std::path::Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
-        let describe = |path: &str| {
-            let out = std::process::Command::new(py)
-                .args(["-I", "-c", DESCRIBE, path])
-                .args(NAMES)
-                .output()
-                .expect("failed to spawn python");
-            assert!(
-                out.status.success(),
-                "{py} on {path}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8(out.stdout).unwrap()
-        };
+    for py in common::pythons("the libhdf5 virtual dataset read-back") {
+        let describe =
+            |path: &str| common::run_python(&py, |c| c.args(["-c", DESCRIBE, path]).args(NAMES));
         assert_eq!(
             describe(ours.0.to_str().unwrap()),
             describe(FIXTURE),
-            "{py}"
+            "{py:?}"
         );
     }
 }

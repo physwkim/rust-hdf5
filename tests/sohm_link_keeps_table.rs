@@ -7,15 +7,11 @@
 //! from `fixtures/gen_sohm.c`; `fixtures/gen_sohm_link_keeps_table.py`
 //! replays the session through libhdf5 and reads the result back.
 
+pub mod common;
+
 use std::path::Path;
 
 use rust_hdf5::H5File;
-
-/// libhdf5 1.14.6, then 2.0; one that is absent is skipped.
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 
 /// The master table, its list index, the index heap's header and its one
 /// direct block, as the fixture holds them.
@@ -52,23 +48,9 @@ fn a_link_to_a_holder_of_shared_messages_leaves_the_table() {
         );
     }
     let script = root.join("tests/fixtures/gen_sohm_link_keeps_table.py");
-    for py in PYTHONS {
-        if !Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
-        let out = std::process::Command::new("timeout")
-            .args(["15", py, "-I"])
-            .arg(&script)
-            .arg(&work)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(String::from_utf8(out.stdout).unwrap(), EXPECTED, "{py}");
+    for py in common::pythons("the libhdf5 check") {
+        let out = common::run_python(&py, |c| c.arg(&script).arg(&work));
+        assert_eq!(out, EXPECTED, "{}", py.display());
     }
     std::fs::remove_file(&work).ok();
 }

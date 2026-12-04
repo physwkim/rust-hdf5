@@ -32,12 +32,14 @@
 //!   [if num_cd_values is odd: 4 bytes padding]
 //! ```
 
+use crate::format::defined::{append_defined, Byte};
 use crate::format::messages::datatype::DatatypeMessage;
 use crate::format::shuffle::{
     bitshuffle_block_into, bitunshuffle_block_into, trans_byte_elem, untrans_byte_elem,
     BitshuffleScratch,
 };
 use crate::format::{FormatError, FormatResult};
+use std::convert::Infallible;
 
 /// Well-known filter IDs.
 pub const FILTER_DEFLATE: u16 = 1;
@@ -141,6 +143,34 @@ pub enum BloscShuffle {
     Bit = 2,
 }
 
+/// The compressor of [`FilterPipeline::blosc2`] — hdf5plugin's `Blosc2`
+/// `cname` (src/hdf5plugin/_filters.py:251-257, hdf5plugin v6.0.0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blosc2Compressor {
+    BloscLz = 0,
+    Lz4 = 1,
+    Lz4Hc = 2,
+    Zlib = 4,
+    Zstd = 5,
+}
+
+/// The pre-compression filter of [`FilterPipeline::blosc2`] — hdf5plugin's
+/// `Blosc2` `filters` (src/hdf5plugin/_filters.py:233-246, hdf5plugin
+/// v6.0.0).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Blosc2Filter {
+    None = 0,
+    /// Byte shuffle.
+    Shuffle = 1,
+    /// Bit shuffle.
+    BitShuffle = 2,
+    /// Each block XORed with the chunk's first.
+    Delta = 3,
+    /// Mantissa truncation with c-blosc2's precision 0, which it refuses:
+    /// every chunk is then stored unfiltered, as the filter is optional.
+    TruncPrec = 4,
+}
+
 /// The scale type of [`FilterPipeline::scaleoffset`] —
 /// `H5Z_SO_scale_type_t` (H5Zpublic.h).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,7 +178,7 @@ pub enum ScaleType {
     /// `H5Z_SO_FLOAT_DSCALE`: a float, keeping `scale_factor` decimal digits.
     FloatDScale = 0,
     /// `H5Z_SO_FLOAT_ESCALE`: a float scaled by exponent, which the filter
-    /// refuses to run (H5Zscaleoffset.c:1177), so an optional one is
+    /// refuses to run (H5Zscaleoffset.c:1178-1179), so an optional one is
     /// skipped on every chunk.
     FloatEScale = 1,
     /// `H5Z_SO_INT`: an integer, packed to `scale_factor` bits (0: as few
@@ -201,6 +231,46 @@ impl Filter {
         let name = self.name.as_deref().or_else(|| registered_name(self.id))?;
         name.split('\0').next()
     }
+
+    /// What this build lacks to compress through the filter, with the
+    /// parameters set_local leaves it.
+    pub(crate) fn missing_encoder(&self) -> Option<MissingEncoder> {
+        const DEFLATE: (&str, bool) = ("deflate", cfg!(feature = "deflate"));
+        const LZ4: (&str, bool) = ("lz4", cfg!(feature = "lz4"));
+        const ZSTD: (&str, bool) = ("zstd", cfg!(feature = "zstd"));
+        const BZIP2: (&str, bool) = ("bzip2", cfg!(feature = "bzip2"));
+        const BLOSC: (&str, bool) = ("blosc", cfg!(feature = "blosc"));
+        let (feature, built) = match self.id {
+            FILTER_DEFLATE => DEFLATE,
+            FILTER_LZ4 => LZ4,
+            FILTER_ZSTD => ZSTD,
+            FILTER_BZIP2 => BZIP2,
+            FILTER_BLOSC | FILTER_BLOSC2 if !BLOSC.1 => BLOSC,
+            FILTER_BLOSC | FILTER_BLOSC2 => match self.cd_values.get(6) {
+                Some(&c) if c == BloscCompressor::Zlib as u32 => DEFLATE,
+                Some(&c) if c == BloscCompressor::Zstd as u32 => ZSTD,
+                _ => return None,
+            },
+            FILTER_BSHUF => match BshufCodec::of(self) {
+                BshufCodec::Plain => return None,
+                BshufCodec::Lz4 => LZ4,
+                BshufCodec::Zstd(_) => ZSTD,
+            },
+            FILTER_SHUFFLE | FILTER_FLETCHER32 | FILTER_SZIP | FILTER_NBIT | FILTER_SCALEOFFSET
+            | FILTER_LZF | FILTER_BITGROOM | FILTER_BITROUND => return None,
+            _ => return Some(MissingEncoder::Unregistered),
+        };
+        (!built).then_some(MissingEncoder::Feature(feature))
+    }
+}
+
+/// What a build lacks to compress through a filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MissingEncoder {
+    /// The cargo feature building its codec.
+    Feature(&'static str),
+    /// No build has it: libhdf5 without its plugin finds it unregistered.
+    Unregistered,
 }
 
 impl FilterPipeline {
@@ -285,6 +355,22 @@ impl FilterPipeline {
                 FILTER_BLOSC,
                 FLAG_OPTIONAL,
                 vec![0, 0, 0, 0, level, shuffle as u32, compressor as u32],
+            )],
+        })
+    }
+
+    /// Create a pipeline with a single Blosc2 filter (registered filter
+    /// 32026): what `hdf5plugin.Blosc2(cname, clevel, filters)` appends
+    /// (src/hdf5plugin/_filters.py:259-272, hdf5plugin v6.0.0). The type
+    /// size, the chunk's bytes and an N-D chunk's shape are filled in when
+    /// the dataset is created. `None` for a `level` past 9, which `Blosc2`
+    /// refuses.
+    pub fn blosc2(compressor: Blosc2Compressor, level: u32, filter: Blosc2Filter) -> Option<Self> {
+        (level <= 9).then(|| Self {
+            filters: vec![Filter::registered(
+                FILTER_BLOSC2,
+                FLAG_OPTIONAL,
+                vec![0, 0, 0, 0, level, filter as u32, compressor as u32],
             )],
         })
     }
@@ -1006,6 +1092,17 @@ pub fn reverse_filters_masked_into(
     filter_mask: u32,
     out: &mut [u8],
 ) -> FormatResult<usize> {
+    reverse_filters_masked_into_room(pipeline, data, filter_mask, out)
+}
+
+/// [`reverse_filters_masked_into`] into room a fresh buffer offers, every
+/// byte of which an `Ok` has stored to.
+pub(crate) fn reverse_filters_masked_into_room<B: Byte>(
+    pipeline: &FilterPipeline,
+    data: &[u8],
+    filter_mask: u32,
+    out: &mut [B],
+) -> FormatResult<usize> {
     // The last stage to run is the lowest-numbered filter still in play; it is
     // the one whose output is the image, so it is the one that writes to `out`.
     let produced = match (0..pipeline.filters.len()).find(|i| !is_masked(filter_mask, *i)) {
@@ -1095,9 +1192,9 @@ fn reverse_single_filter(filter: &Filter, data: &[u8], limit: usize) -> FormatRe
 
 /// Copy an already-decoded image into a caller's destination, returning the
 /// image's own length so a short image is visible to the caller as one.
-fn copy_image_into(image: &[u8], out: &mut [u8]) -> usize {
+fn copy_image_into<B: Byte>(image: &[u8], out: &mut [B]) -> usize {
     let n = image.len().min(out.len());
-    out[..n].copy_from_slice(&image[..n]);
+    B::copy_in(&mut out[..n], &image[..n]);
     image.len()
 }
 
@@ -1107,7 +1204,11 @@ fn copy_image_into(image: &[u8], out: &mut [u8]) -> usize {
 /// Only the inflate and blosc have decoders that can be pointed at a caller's
 /// buffer; every other filter builds its image and copies it, which is what
 /// the caller would have done with it anyway.
-fn reverse_single_filter_into(filter: &Filter, data: &[u8], out: &mut [u8]) -> FormatResult<usize> {
+fn reverse_single_filter_into<B: Byte>(
+    filter: &Filter,
+    data: &[u8],
+    out: &mut [B],
+) -> FormatResult<usize> {
     #[cfg(feature = "deflate")]
     if filter.id == FILTER_DEFLATE {
         return inflate_zlib_into(&mut zlib_rs::Inflate::new(true, 15), data, out);
@@ -1133,12 +1234,16 @@ fn shuffle(data: &[u8], bytesoftype: usize) -> Vec<u8> {
     }
     let numofelements = data.len() / bytesoftype;
     let total = numofelements * bytesoftype;
-    let mut dest = vec![0u8; data.len()];
-    trans_byte_elem(data, &mut dest, numofelements, bytesoftype);
-    // Copy any leftover bytes unchanged
-    if data.len() > total {
-        dest[total..].copy_from_slice(&data[total..]);
-    }
+    let mut dest = Vec::new();
+    // SAFETY: the transpose writes the first `total` bytes, the copy the rest.
+    let Ok(_) = unsafe {
+        append_defined(&mut dest, data.len(), |w| {
+            trans_byte_elem(data, w, numofelements, bytesoftype);
+            // Copy any leftover bytes unchanged
+            Byte::copy_in(&mut w[total..], &data[total..]);
+            Ok::<_, Infallible>(data.len())
+        })
+    };
     dest
 }
 
@@ -1149,11 +1254,15 @@ fn unshuffle(data: &[u8], bytesoftype: usize) -> Vec<u8> {
     }
     let numofelements = data.len() / bytesoftype;
     let total = numofelements * bytesoftype;
-    let mut dest = vec![0u8; data.len()];
-    untrans_byte_elem(data, &mut dest, numofelements, bytesoftype);
-    if data.len() > total {
-        dest[total..].copy_from_slice(&data[total..]);
-    }
+    let mut dest = Vec::new();
+    // SAFETY: the transpose writes the first `total` bytes, the copy the rest.
+    let Ok(_) = unsafe {
+        append_defined(&mut dest, data.len(), |w| {
+            untrans_byte_elem(data, w, numofelements, bytesoftype);
+            Byte::copy_in(&mut w[total..], &data[total..]);
+            Ok::<_, Infallible>(data.len())
+        })
+    };
     dest
 }
 
@@ -1168,28 +1277,36 @@ fn decode_growing(
     what: &str,
     start: usize,
     limit: usize,
-    mut step: impl FnMut(&mut [u8]) -> FormatResult<(usize, bool)>,
+    mut step: impl FnMut(&mut [std::mem::MaybeUninit<u8>]) -> FormatResult<(usize, bool)>,
 ) -> FormatResult<Vec<u8>> {
     let room = limit.saturating_add(1);
-    let mut out = vec![0u8; start.clamp(1, room)];
-    let mut filled = 0;
+    let mut size = start.clamp(1, room);
+    let mut out = Vec::new();
     loop {
-        if filled == out.len() {
-            if filled == room {
+        if out.len() == size {
+            if size == room {
                 return Err(past_limit(what, limit));
             }
-            out.resize(out.len().saturating_mul(2).min(room), 0);
+            size = size.saturating_mul(2).min(room);
         }
-        let (made, ended) = step(&mut out[filled..])?;
-        filled += made;
+        let mut ended = false;
+        let window = size - out.len();
+        // SAFETY: each step returns the bytes its decoder stored at the front
+        // of the window, as zlib-rs, rust-zstd and bzip2 count them.
+        unsafe {
+            append_defined(&mut out, window, |window| {
+                let (made, end) = step(window)?;
+                ended = end;
+                Ok::<_, FormatError>(made)
+            })
+        }?;
         if ended {
             break;
         }
     }
-    if filled > limit {
+    if out.len() > limit {
         return Err(past_limit(what, limit));
     }
-    out.truncate(filled);
     Ok(out)
 }
 
@@ -1226,7 +1343,7 @@ fn inflate_zlib(data: &[u8], limit: usize) -> FormatResult<Vec<u8>> {
         let consumed = inflate.total_in() as usize;
         let before = inflate.total_out();
         let status = inflate
-            .decompress(&data[consumed..], window, InflateFlush::NoFlush)
+            .decompress_uninit(&data[consumed..], window, InflateFlush::NoFlush)
             .map_err(|e| err(e.as_str()))?;
         let made = (inflate.total_out() - before) as usize;
         let ended = status == Status::StreamEnd;
@@ -1254,16 +1371,19 @@ fn inflate_zlib(data: &[u8], limit: usize) -> FormatResult<Vec<u8>> {
 ///
 /// `inflate` is reset first, so one decoder serves stream after stream.
 #[cfg(feature = "deflate")]
-fn inflate_zlib_into(
+fn inflate_zlib_into<B: Byte>(
     inflate: &mut zlib_rs::Inflate,
     data: &[u8],
-    out: &mut [u8],
+    out: &mut [B],
 ) -> FormatResult<usize> {
     use zlib_rs::{InflateFlush, Status};
 
     let err = |what: &str| FormatError::InvalidData(format!("deflate decompress error: {what}"));
+    // SAFETY: zlib-rs stores only decoded bytes, as its own `decompress`
+    // relies on in passing an initialized slice the same way.
+    let out = unsafe { B::as_uninit(out) };
     inflate.reset(true);
-    let mut probe = [0u8; 1];
+    let mut probe = [std::mem::MaybeUninit::uninit(); 1];
     let mut filled = 0usize;
     loop {
         let consumed = inflate.total_in() as usize;
@@ -1274,7 +1394,7 @@ fn inflate_zlib_into(
             &mut probe[..]
         };
         let status = inflate
-            .decompress(&data[consumed..], window, InflateFlush::NoFlush)
+            .decompress_uninit(&data[consumed..], window, InflateFlush::NoFlush)
             .map_err(|e| err(e.as_str()))?;
         let made = (inflate.total_out() - before) as usize;
         filled += made;
@@ -1305,6 +1425,7 @@ fn zstd_decompress(data: &[u8], limit: usize) -> FormatResult<Vec<u8>> {
     let mut ip = 0;
     let start = data.len().max(4096).next_power_of_two();
     decode_growing("zstd", start, limit, |window| {
+        let window = Byte::init(window);
         let mut op = 0;
         let hint = zstd
             .decompress_stream(data, &mut ip, window, &mut op)
@@ -1358,7 +1479,7 @@ fn bzip2_decompress(data: &[u8], limit: usize) -> FormatResult<Vec<u8>> {
         let consumed = bz.total_in() as usize;
         let before = bz.total_out();
         let status = bz
-            .decompress(&data[consumed..], window)
+            .decompress_uninit(&data[consumed..], window)
             .map_err(|e| err(&e))?;
         let made = (bz.total_out() - before) as usize;
         let ended = status == bzip2::Status::StreamEnd;
@@ -1553,7 +1674,9 @@ fn apply_single_filter(filter: &Filter, data: &[u8], pass: Pass) -> FormatResult
                         block_size
                     };
 
-                    let mut out = Vec::with_capacity(12 + data.len());
+                    // maxDestSize (H5Zlz4.c:154), taken once and never zeroed.
+                    let nblocks = data.len().div_ceil(block_size.max(1));
+                    let mut out = Vec::with_capacity(12 + nblocks * (4 + lz4::bound(block_size)));
                     out.extend_from_slice(&orig_size.to_be_bytes());
                     out.extend_from_slice(&(block_size as u32).to_be_bytes());
 
@@ -1561,15 +1684,22 @@ fn apply_single_filter(filter: &Filter, data: &[u8], pass: Pass) -> FormatResult
                     while pos < data.len() {
                         let end = std::cmp::min(pos + block_size, data.len());
                         let block = &data[pos..end];
-                        let compressed = lz4_flex::compress(block);
-                        if compressed.len() >= block.len() {
-                            // Incompressible block: store uncompressed
-                            out.extend_from_slice(&(block.len() as u32).to_be_bytes());
-                            out.extend_from_slice(block);
-                        } else {
-                            out.extend_from_slice(&(compressed.len() as u32).to_be_bytes());
-                            out.extend_from_slice(&compressed);
+                        let at = out.len() + 4;
+                        out.extend_from_slice(&[0; 4]);
+                        let mut n = lz4::compress_to(1, block, &mut out);
+                        if n == 0 {
+                            return Err(FormatError::InvalidData(format!(
+                                "LZ4: a block of {} bytes is past LZ4_MAX_INPUT_SIZE",
+                                block.len()
+                            )));
                         }
+                        if n >= block.len() {
+                            // Incompressible block: store uncompressed
+                            n = block.len();
+                            out.truncate(at);
+                            out.extend_from_slice(block);
+                        }
+                        out[at - 4..at].copy_from_slice(&(n as u32).to_be_bytes());
                         pos = end;
                     }
                     Ok(out)
@@ -1619,11 +1749,22 @@ fn apply_single_filter(filter: &Filter, data: &[u8], pass: Pass) -> FormatResult
                             // Uncompressed block
                             output.extend_from_slice(block);
                         } else {
-                            let decompressed =
-                                lz4_flex::decompress(block, cur_block).map_err(|e| {
-                                    FormatError::InvalidData(format!("LZ4 decompress: {}", e))
-                                })?;
-                            output.extend_from_slice(&decompressed);
+                            // SAFETY: `decompress_safe` stores every byte it counts.
+                            let n = unsafe {
+                                append_defined(&mut output, cur_block, |w| {
+                                    lz4::decompress_safe(block, w)
+                                })
+                            }
+                            .map_err(|at| {
+                                FormatError::InvalidData(format!(
+                                    "LZ4: corrupt block at its byte {at}"
+                                ))
+                            })?;
+                            if n != cur_block {
+                                return Err(FormatError::InvalidData(format!(
+                                    "LZ4: a block decoded to {n} bytes, expected {cur_block}"
+                                )));
+                            }
                         }
                         rpos += comp_size;
                     }
@@ -1672,7 +1813,7 @@ fn apply_single_filter(filter: &Filter, data: &[u8], pass: Pass) -> FormatResult
         },
         #[cfg(not(feature = "bzip2"))]
         FILTER_BZIP2 => Err(FormatError::UnsupportedFeature(
-            "BZIP2 requires 'bzip2_filter' feature".into(),
+            "BZIP2 requires the 'bzip2' feature".into(),
         )),
 
         // =====================================================================
@@ -1735,6 +1876,19 @@ fn apply_single_filter(filter: &Filter, data: &[u8], pass: Pass) -> FormatResult
         #[cfg(not(feature = "blosc"))]
         FILTER_BLOSC => Err(FormatError::UnsupportedFeature(
             "BLOSC requires 'blosc' feature".into(),
+        )),
+
+        // =====================================================================
+        // BLOSC2 (32026) — c-blosc2 frames
+        // =====================================================================
+        #[cfg(feature = "blosc")]
+        FILTER_BLOSC2 => match pass {
+            Pass::Forward => blosc2::compress(data, &filter.cd_values),
+            Pass::Reverse { limit } => blosc2::decompress(data, &filter.cd_values, limit),
+        },
+        #[cfg(not(feature = "blosc"))]
+        FILTER_BLOSC2 => Err(FormatError::UnsupportedFeature(
+            "BLOSC2 requires 'blosc' feature".into(),
         )),
 
         other => Err(FormatError::UnsupportedFeature(format!(
@@ -1882,18 +2036,18 @@ pub fn apply_filters_parallel(
     use rayon::prelude::*;
     // Run on rust-hdf5's private half-cores pool, not rayon's global pool; fall
     // back to serial if the pool could not be built.
-    match crate::parallel::io_pool() {
-        Some(pool) => pool.install(|| {
-            chunks
-                .par_iter()
-                .map(|chunk| apply_filters_masked(pipeline, chunk))
-                .collect()
-        }),
-        None => chunks
+    crate::parallel::install(|| {
+        chunks
+            .par_iter()
+            .map(|chunk| apply_filters_masked(pipeline, chunk))
+            .collect()
+    })
+    .unwrap_or_else(|| {
+        chunks
             .iter()
             .map(|chunk| apply_filters_masked(pipeline, chunk))
-            .collect(),
-    }
+            .collect()
+    })
 }
 
 /// Decompress multiple chunks in parallel using rayon.
@@ -1910,18 +2064,18 @@ pub fn reverse_filters_parallel(
     use rayon::prelude::*;
     // Run on rust-hdf5's private half-cores pool, not rayon's global pool; fall
     // back to serial if the pool could not be built.
-    match crate::parallel::io_pool() {
-        Some(pool) => pool.install(|| {
-            chunks
-                .par_iter()
-                .map(|chunk| reverse_filters(pipeline, chunk))
-                .collect()
-        }),
-        None => chunks
+    crate::parallel::install(|| {
+        chunks
+            .par_iter()
+            .map(|chunk| reverse_filters(pipeline, chunk))
+            .collect()
+    })
+    .unwrap_or_else(|| {
+        chunks
             .iter()
             .map(|chunk| reverse_filters(pipeline, chunk))
-            .collect(),
-    }
+            .collect()
+    })
 }
 
 // =========================================================================
@@ -2153,13 +2307,18 @@ fn push_bitshuffled(
     elem_size: usize,
     inverse: bool,
 ) {
-    let pos = out.len();
-    out.resize(pos + block.len(), 0);
-    if inverse {
-        bitunshuffle_block_into(block, scratch, &mut out[pos..], elem_size);
-    } else {
-        bitshuffle_block_into(block, scratch, &mut out[pos..], elem_size);
-    }
+    // SAFETY: a planned block is whole octets of elements, every byte of
+    // which the transpose writes.
+    let Ok(_) = unsafe {
+        append_defined(out, block.len(), |w| {
+            if inverse {
+                bitunshuffle_block_into(block, scratch, w, elem_size);
+            } else {
+                bitshuffle_block_into(block, scratch, w, elem_size);
+            }
+            Ok::<_, Infallible>(block.len())
+        })
+    };
 }
 
 /// What `bshuf_h5_filter` makes of `cd_values[4]` (lib/bitshuffle/src/
@@ -2205,7 +2364,7 @@ type BshufPack = Box<dyn FnMut(&[u8], &mut Vec<u8>)>;
 /// `bshuf_decompress_lz4_block` and `bshuf_decompress_zstd_block`
 /// (bitshuffle.c:83-119, :169-204, hdf5plugin v6.0.0).
 #[cfg(any(feature = "lz4", feature = "zstd"))]
-type BshufUnpack = Box<dyn FnMut(&[u8], &mut [u8]) -> FormatResult<usize>>;
+type BshufUnpack = Box<dyn FnMut(&[u8], &mut [std::mem::MaybeUninit<u8>]) -> FormatResult<usize>>;
 
 fn bitshuffle_compress(
     data: &[u8],
@@ -2219,7 +2378,7 @@ fn bitshuffle_compress(
     let n_elems = data.len() / elem_size;
     let block_elems = bshuf_resolve_block_elems(block_size, elem_size);
     let blocks = bshuf_block_plan(n_elems, block_elems);
-    let mut scratch = BitshuffleScratch::new(block_elems * elem_size);
+    let mut scratch = BitshuffleScratch::default();
 
     if codec == BshufCodec::Plain {
         // Bitshuffle only, no compression, no header. Each planned block is
@@ -2245,9 +2404,9 @@ fn bitshuffle_compress(
     {
         let mut pack: BshufPack = match codec {
             #[cfg(feature = "lz4")]
-            BshufCodec::Lz4 => {
-                Box::new(|block, out| out.extend_from_slice(&lz4_flex::compress(block)))
-            }
+            BshufCodec::Lz4 => Box::new(|block, out| {
+                lz4::compress_to(1, block, out);
+            }),
             #[cfg(feature = "zstd")]
             BshufCodec::Zstd(level) => {
                 let mut zstd = rust_zstd::Compressor::new(rust_zstd::CompressOptions {
@@ -2267,13 +2426,15 @@ fn bitshuffle_compress(
         // Each planned block: BE u32 compressed size, then the LZ4 block or
         // zstd frame of the bit-transposed data. Trailing `n_elems % 8`
         // elements are copied raw with no length prefix.
-        let mut shuffled = vec![0u8; block_elems * elem_size];
+        let mut room = crate::format::defined::Room::default();
         let mut elem_pos = 0;
         for &block in &blocks {
             let start = elem_pos * elem_size;
             let end = start + block * elem_size;
-            let shuffled = &mut shuffled[..end - start];
+            let shuffled = room.get(end - start);
             bitshuffle_block_into(&data[start..end], &mut scratch, shuffled, elem_size);
+            // SAFETY: the transpose stores to every byte of its block.
+            let shuffled = unsafe { room.written(end - start) };
             let at = out.len();
             out.extend_from_slice(&[0; 4]);
             pack(shuffled, &mut out);
@@ -2307,7 +2468,7 @@ fn bitshuffle_decompress(
         let n_elems = data.len() / elem_size;
         let block_elems = bshuf_resolve_block_elems(block_size, elem_size);
         let blocks = bshuf_block_plan(n_elems, block_elems);
-        let mut scratch = BitshuffleScratch::new(block_elems * elem_size);
+        let mut scratch = BitshuffleScratch::default();
         let mut out = Vec::with_capacity(data.len());
         let mut elem_pos = 0;
         for &block in &blocks {
@@ -2330,13 +2491,14 @@ fn bitshuffle_decompress(
         let mut unpack: BshufUnpack = match codec {
             #[cfg(feature = "lz4")]
             BshufCodec::Lz4 => Box::new(|src, dst| {
-                lz4_flex::block::decompress_into(src, dst)
-                    .map_err(|e| FormatError::InvalidData(format!("bshuf LZ4: {e}")))
+                lz4::decompress_safe(src, dst).map_err(|at| {
+                    FormatError::InvalidData(format!("bshuf LZ4: corrupt block at its byte {at}"))
+                })
             }),
             #[cfg(feature = "zstd")]
             BshufCodec::Zstd(_) => {
                 let mut zstd = rust_zstd::Decompressor::new();
-                Box::new(move |src, dst| zstd_decompress_into(&mut zstd, src, dst))
+                Box::new(move |src, dst| zstd_decompress_into(&mut zstd, src, Byte::init(dst)))
             }
             _ => return Err(codec.unbuilt()),
         };
@@ -2373,10 +2535,8 @@ fn bitshuffle_decompress(
         let mut rpos = 12;
 
         let n_elems = orig_size / elem_size;
-        // No block holds more than the chunk, whatever the header's size.
-        let block_room = block_bytes.min(orig_size);
-        let mut scratch = BitshuffleScratch::new(block_room);
-        let mut decompressed = vec![0u8; block_room];
+        let mut scratch = BitshuffleScratch::default();
+        let mut room = crate::format::defined::Room::default();
         // Every block (full or final) is length-prefixed; only the
         // `n_elems % 8` trailing elements are stored raw.
         for &block in &bshuf_block_plan(n_elems, block_elems) {
@@ -2392,13 +2552,14 @@ fn bitshuffle_decompress(
             let stream = crate::format::bytes::bytes_at(data, rpos, comp_size)
                 .map_err(|_| FormatError::InvalidData("bitshuffle: truncated block data".into()))?;
             let exp_size = block * elem_size;
-            let decompressed = &mut decompressed[..exp_size];
-            let got = unpack(stream, decompressed)?;
+            let got = unpack(stream, room.get(exp_size))?;
             if got != exp_size {
                 return Err(FormatError::InvalidData(format!(
                     "bitshuffle: block decompressed to {got} bytes, expected {exp_size}"
                 )));
             }
+            // SAFETY: `unpack` stores to the bytes it reports.
+            let decompressed = unsafe { room.written(exp_size) };
             push_bitshuffled(&mut output, decompressed, &mut scratch, elem_size, true);
             rpos += comp_size;
         }
@@ -2612,15 +2773,25 @@ fn frexp_f64(x: f64) -> (f64, i32) {
 }
 
 // =========================================================================
-// BLOSC (32001) — the c-blosc 1.x frame (blosc.c 1.12.0, format version 2)
+// BLOSC (32001) — the c-blosc 1.x frame (format version 2), written as
+// c-blosc 1.21.6 writes it (blosc.c, hdf5plugin 6.0.0)
 //
 // A frame is a 16-byte header, one u32 offset per block (bstarts), then the
-// blocks. A block is shuffled whole, cut into `typesize` streams (BloscLZ
-// and Snappy only) or kept as one, and each stream is stored as a u32
+// blocks. A block is shuffled whole, cut into `typesize` streams (every
+// codec but zstd) or kept as one, and each stream is stored as a u32
 // length followed by the codec's output — or by the raw bytes when that
 // length equals the stream's own. A MEMCPYED frame holds the input verbatim
 // after the header. The codec of a frame is in its flags, bits 5-7.
 // =========================================================================
+
+#[cfg(feature = "blosc")]
+mod blosc2;
+#[cfg(feature = "blosc")]
+mod blosclz;
+#[cfg(any(feature = "blosc", feature = "lz4"))]
+mod lz4;
+#[cfg(feature = "blosc")]
+mod lz4hc;
 
 /// Blosc compressor codes (`cd_values[6]`).
 #[cfg(feature = "blosc")]
@@ -2716,18 +2887,23 @@ fn blosc_blocksize(compcode: u32, clevel: u32, typesize: usize, nbytes: usize) -
     }
     let mut blocksize = nbytes;
     if nbytes >= BLOSC_L1 {
-        // The high-ratio codecs get blocks twice as large.
+        // The high-ratio codecs get blocks twice as large, four times at 9.
         let hcr = matches!(compcode, BLOSC_LZ4HC | BLOSC_ZLIB | BLOSC_ZSTD);
         let base = if hcr { 2 * BLOSC_L1 } else { BLOSC_L1 };
         blocksize = match clevel {
             0 => base / 4,
-            1..=3 => base / 2,
-            4 | 5 => base,
-            6 => base * 2,
-            7 => base * 4,
-            8 => base * 8,
-            _ => base * 16,
+            1 => base / 2,
+            2 => base,
+            3 => base * 2,
+            4 | 5 => base * 4,
+            6..=8 => base * 8,
+            _ if hcr => base * 16,
+            _ => base * 8,
         };
+    }
+    // A split block holds up to 256 KiB a stream, 64 KiB to 1 MiB in all.
+    if clevel > 0 && blosc_split_block(compcode, typesize, blocksize) {
+        blocksize = (blocksize.min(1 << 18) * typesize).clamp(1 << 16, 1 << 20);
     }
     blocksize = blocksize.min(nbytes);
     if blocksize > typesize {
@@ -2736,11 +2912,12 @@ fn blosc_blocksize(compcode: u32, clevel: u32, typesize: usize, nbytes: usize) -
     blocksize
 }
 
-/// `split_block`: whether the compressor cuts each block into `typesize`
-/// streams. c-blosc measured LZ4 faster unsplit.
+/// `split_block` in its default `BLOSC_FORWARD_COMPAT_SPLIT` mode: whether
+/// the compressor cuts each block into `typesize` streams. zstd came with
+/// the split flag and is never split.
 #[cfg(feature = "blosc")]
 fn blosc_split_block(compcode: u32, typesize: usize, blocksize: usize) -> bool {
-    matches!(compcode, BLOSC_BLOSCLZ | BLOSC_SNAPPY)
+    compcode != BLOSC_ZSTD
         && typesize <= BLOSC_MAX_SPLITS
         && blocksize / typesize >= BLOSC_MIN_BUFFERSIZE
 }
@@ -2822,14 +2999,14 @@ impl BloscFrame {
 /// c-blosc `shuffle` (`inverse`: `unshuffle`) of one block: the byte
 /// transpose of its whole elements, a ragged tail copied as it is.
 #[cfg(feature = "blosc")]
-fn blosc_shuffle_block(typesize: usize, src: &[u8], dst: &mut [u8], inverse: bool) {
+fn blosc_shuffle_block<B: Byte>(typesize: usize, src: &[u8], dst: &mut [B], inverse: bool) {
     let n = src.len() / typesize;
     if inverse {
         untrans_byte_elem(src, dst, n, typesize);
     } else {
         trans_byte_elem(src, dst, n, typesize);
     }
-    dst[n * typesize..].copy_from_slice(&src[n * typesize..]);
+    B::copy_in(&mut dst[n * typesize..], &src[n * typesize..]);
 }
 
 /// c-blosc `bitshuffle` (`inverse`: `bitunshuffle`) of one block. A block
@@ -2837,16 +3014,16 @@ fn blosc_shuffle_block(typesize: usize, src: &[u8], dst: &mut [u8], inverse: boo
 /// leaves a ragged tail past the last whole element unwritten; it is copied
 /// here.
 #[cfg(feature = "blosc")]
-fn blosc_bitshuffle_block(
+fn blosc_bitshuffle_block<B: Byte>(
     typesize: usize,
     src: &[u8],
-    dst: &mut [u8],
+    dst: &mut [B],
     scratch: &mut BitshuffleScratch,
     inverse: bool,
 ) {
     let n = src.len() / typesize;
     if !n.is_multiple_of(8) {
-        dst.copy_from_slice(src);
+        B::copy_in(dst, src);
         return;
     }
     let whole = n * typesize;
@@ -2855,7 +3032,7 @@ fn blosc_bitshuffle_block(
     } else {
         bitshuffle_block_into(&src[..whole], scratch, dst, typesize);
     }
-    dst[whole..].copy_from_slice(&src[whole..]);
+    B::copy_in(&mut dst[whole..], &src[whole..]);
 }
 
 /// The room a stream of `neblock` bytes may take before the frame's room
@@ -2906,7 +3083,7 @@ fn zstd_workspace(level: i32, len: usize) -> usize {
 struct BloscScratch {
     /// A block shuffled before it is compressed, or decoded before it is
     /// unshuffled.
-    tmp: Vec<u8>,
+    tmp: crate::format::defined::Room,
     bitshuffle: BitshuffleScratch,
     codecs: BloscCodecs,
     /// The pool's blocks a wave has no room for in the frame.
@@ -2918,10 +3095,12 @@ struct BloscScratch {
 #[cfg(feature = "blosc")]
 #[derive(Default)]
 struct BloscCodecs {
-    /// LZ4 and zstd write only into room for their worst case.
+    /// zstd writes only into room for its worst case.
+    #[cfg(feature = "zstd")]
     staging: Vec<u8>,
     /// BloscLZ's hash table.
-    blosclz: Vec<u16>,
+    blosclz: Vec<u32>,
+    lz4hc: lz4hc::Lz4HcState,
     snappy: Option<snap::raw::Encoder>,
     /// With the clevel it compresses at.
     #[cfg(feature = "deflate")]
@@ -2945,8 +3124,19 @@ thread_local! {
 /// bytes.
 #[cfg(feature = "blosc")]
 fn with_blosc_scratch<R>(block: usize, f: impl FnOnce(&mut BloscScratch) -> R) -> R {
+    with_blosc_scratch_or(block, &mut BloscScratch::default(), f)
+}
+
+/// [`with_blosc_scratch`], with `spare` serving a block larger than a
+/// thread keeps, so that a caller reuses it across the chunks of a frame.
+#[cfg(feature = "blosc")]
+fn with_blosc_scratch_or<R>(
+    block: usize,
+    spare: &mut BloscScratch,
+    f: impl FnOnce(&mut BloscScratch) -> R,
+) -> R {
     if block > BLOSC_MAX_KEPT_BLOCK {
-        return f(&mut BloscScratch::default());
+        return f(spare);
     }
     let mut scratch = BLOSC_SCRATCH.take().unwrap_or_default();
     let r = f(&mut scratch);
@@ -2954,35 +3144,35 @@ fn with_blosc_scratch<R>(block: usize, f: impl FnOnce(&mut BloscScratch) -> R) -
     r
 }
 
+/// The library whose codecs compress a frame's streams: their BloscLZ
+/// differs, the streams' format does not.
+#[cfg(feature = "blosc")]
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BloscRelease {
+    /// c-blosc 1.21.6, the blosc filter's.
+    C1,
+    /// c-blosc2 2.21.2, the Blosc2 filter's.
+    C2,
+}
+
 /// One frame's `blosc_c` parameters.
 #[cfg(feature = "blosc")]
 #[derive(Clone, Copy)]
 struct BloscParams {
+    release: BloscRelease,
     frame: BloscFrame,
     clevel: u32,
     compcode: u32,
-    /// `get_accel`; only BloscLZ honours it here.
-    accel: u32,
 }
 
 #[cfg(feature = "blosc")]
 impl BloscParams {
-    fn new(frame: BloscFrame, clevel: u32, compcode: u32) -> Self {
-        let typesize = frame.typesize;
-        let accel = if clevel == 9 {
-            1
-        } else if compcode == BLOSC_BLOSCLZ && typesize.is_power_of_two() && typesize < 32 {
-            32
-        } else if compcode == BLOSC_LZ4 {
-            10 - clevel
-        } else {
-            1
-        };
+    fn new(release: BloscRelease, frame: BloscFrame, clevel: u32, compcode: u32) -> Self {
         Self {
+            release,
             frame,
             clevel,
             compcode,
-            accel,
         }
     }
 }
@@ -2992,12 +3182,12 @@ impl BloscScratch {
     /// `blosc_c`: shuffle and compress block `j` into `dest`, the frame's
     /// room left, returning the bytes written or 0 when the block does not
     /// fit — the frame is then stored MEMCPYED.
-    fn compress_block(
+    fn compress_block<B: Byte>(
         &mut self,
         p: &BloscParams,
         j: usize,
         src: &[u8],
-        dest: &mut [u8],
+        dest: &mut [B],
     ) -> FormatResult<usize> {
         let BloscScratch {
             tmp,
@@ -3007,16 +3197,13 @@ impl BloscScratch {
         } = self;
         let frame = p.frame;
         let bsize = src.len();
-        if (frame.byte_shuffled() || frame.bit_shuffled()) && tmp.len() < bsize {
-            tmp.resize(bsize, 0);
-        }
+        // SAFETY, for each shuffle: it stores to all `bsize` bytes of `tmp`.
         let src = if frame.byte_shuffled() {
-            blosc_shuffle_block(frame.typesize, src, &mut tmp[..bsize], false);
-            &tmp[..bsize]
+            blosc_shuffle_block(frame.typesize, src, tmp.get(bsize), false);
+            unsafe { tmp.written(bsize) }
         } else if frame.bit_shuffled() {
-            bitshuffle.grow(bsize);
-            blosc_bitshuffle_block(frame.typesize, src, &mut tmp[..bsize], bitshuffle, false);
-            &tmp[..bsize]
+            blosc_bitshuffle_block(frame.typesize, src, tmp.get(bsize), bitshuffle, false);
+            unsafe { tmp.written(bsize) }
         } else {
             src
         };
@@ -3039,10 +3226,10 @@ impl BloscScratch {
                 if pos + neblock > dest.len() {
                     return Ok(0);
                 }
-                dest[pos..pos + neblock].copy_from_slice(split);
+                B::copy_in(&mut dest[pos..pos + neblock], split);
                 cbytes = neblock;
             }
-            dest[pos - 4..pos].copy_from_slice(&(cbytes as u32).to_le_bytes());
+            B::copy_in(&mut dest[pos - 4..pos], &(cbytes as u32).to_le_bytes());
             pos += cbytes;
         }
         Ok(pos)
@@ -3050,12 +3237,12 @@ impl BloscScratch {
 
     /// `blosc_d`: decode block `j` of the frame `src` into `dest`, which is
     /// exactly the block's length.
-    fn decompress_block(
+    fn decompress_block<B: Byte>(
         &mut self,
         frame: &BloscFrame,
         j: usize,
         src: &[u8],
-        dest: &mut [u8],
+        dest: &mut [B],
     ) -> FormatResult<()> {
         let BloscScratch {
             tmp,
@@ -3071,16 +3258,25 @@ impl BloscScratch {
             return Err(bad("is not a whole number of streams"));
         }
         let shuffled = frame.byte_shuffled() || frame.bit_shuffled();
-        if shuffled && tmp.len() < bsize {
-            tmp.resize(bsize, 0);
+        let pos = u32::from_le_bytes(src[16 + 4 * j..20 + 4 * j].try_into().unwrap()) as usize;
+        let compformat = frame.flags >> 5;
+        if shuffled {
+            streams(codecs, compformat, j, src, pos, tmp.get(bsize), neblock)?;
+        } else {
+            streams(codecs, compformat, j, src, pos, dest, neblock)?;
         }
-        let mut pos = u32::from_le_bytes(src[16 + 4 * j..20 + 4 * j].try_into().unwrap()) as usize;
-        {
-            let target = if shuffled {
-                &mut tmp[..bsize]
-            } else {
-                &mut *dest
-            };
+        /// `blosc_d`'s streams of block `j`, from `pos` in the frame `src`,
+        /// into `target`, `neblock` bytes each.
+        fn streams<B: Byte>(
+            codecs: &mut BloscCodecs,
+            compformat: u8,
+            j: usize,
+            src: &[u8],
+            mut pos: usize,
+            target: &mut [B],
+            neblock: usize,
+        ) -> FormatResult<()> {
+            let bad = |what: &str| FormatError::InvalidData(format!("blosc: block {j} {what}"));
             for part in target.chunks_exact_mut(neblock) {
                 let csize = src
                     .get(pos..pos + 4)
@@ -3093,41 +3289,41 @@ impl BloscScratch {
                     .get(pos..pos + csize)
                     .ok_or_else(|| bad("runs past the frame"))?;
                 if csize == neblock {
-                    part.copy_from_slice(stream);
+                    B::copy_in(part, stream);
                 } else {
-                    codecs.decompress(frame.flags >> 5, stream, part)?;
+                    codecs.decompress(compformat, stream, part)?;
                 }
                 pos += csize;
             }
+            Ok(())
         }
+        // SAFETY: the streams stored to all `bsize` bytes of `tmp`.
         if frame.byte_shuffled() {
-            blosc_shuffle_block(frame.typesize, &tmp[..bsize], dest, true);
+            blosc_shuffle_block(frame.typesize, unsafe { tmp.written(bsize) }, dest, true);
         } else if frame.bit_shuffled() {
-            bitshuffle.grow(bsize);
-            blosc_bitshuffle_block(frame.typesize, &tmp[..bsize], dest, bitshuffle, true);
+            let tmp = unsafe { tmp.written(bsize) };
+            blosc_bitshuffle_block(frame.typesize, tmp, dest, bitshuffle, true);
         }
         Ok(())
     }
 
     /// Decode the one stream of a frame rust-hdf5 0.7.8 wrote into `dest`,
     /// its nbytes long, unshuffling it as 0.7.8's `unshuffle` did.
-    fn decompress_078(
+    fn decompress_078<B: Byte>(
         &mut self,
         frame: &BloscFrame,
         compformat: u8,
         stream: &[u8],
-        dest: &mut [u8],
+        dest: &mut [B],
     ) -> FormatResult<()> {
         let BloscScratch { tmp, codecs, .. } = self;
         if !frame.byte_shuffled() {
             return codecs.decompress(compformat, stream, dest);
         }
         let n = dest.len();
-        if tmp.len() < n {
-            tmp.resize(n, 0);
-        }
-        codecs.decompress(compformat, stream, &mut tmp[..n])?;
-        blosc_shuffle_block(frame.typesize, &tmp[..n], dest, true);
+        codecs.decompress(compformat, stream, tmp.get(n))?;
+        // SAFETY: `decompress` fails unless it stored to all `n` bytes.
+        blosc_shuffle_block(frame.typesize, unsafe { tmp.written(n) }, dest, true);
         Ok(())
     }
 }
@@ -3136,36 +3332,42 @@ impl BloscScratch {
 impl BloscCodecs {
     /// Compress one stream into `dst`, returning its length, or 0 when it
     /// does not fit — c-blosc's `*_wrap_compress` with `maxout = dst.len()`.
-    fn compress(&mut self, p: &BloscParams, src: &[u8], dst: &mut [u8]) -> FormatResult<usize> {
-        let fit = |out: &[u8], dst: &mut [u8]| {
-            if out.len() <= dst.len() {
-                dst[..out.len()].copy_from_slice(out);
-                out.len()
-            } else {
-                0
-            }
-        };
+    fn compress<B: Byte>(
+        &mut self,
+        p: &BloscParams,
+        src: &[u8],
+        dst: &mut [B],
+    ) -> FormatResult<usize> {
         match p.compcode {
-            BLOSC_BLOSCLZ => Ok(blosclz_compress(
-                p.clevel,
-                src,
-                dst,
-                p.accel,
-                &mut self.blosclz,
-            )),
-            // LZ4HC streams are LZ4 streams; the LZ4 encoder writes them.
-            BLOSC_LZ4 | BLOSC_LZ4HC => {
-                let staging = &mut self.staging;
-                staging.resize(lz4_flex::block::get_maximum_output_size(src.len()), 0);
-                let n = lz4_flex::block::compress_into(src, staging)
-                    .map_err(|e| FormatError::InvalidData(format!("blosc lz4 compress: {e}")))?;
-                Ok(fit(&staging[..n], dst))
+            BLOSC_BLOSCLZ => {
+                let version = match p.release {
+                    BloscRelease::C1 => blosclz::Version::V251 {
+                        split: p.frame.flags & BLOSC_DONT_SPLIT == 0,
+                    },
+                    BloscRelease::C2 => blosclz::Version::V253,
+                };
+                Ok(blosclz::compress(
+                    version,
+                    p.clevel,
+                    src,
+                    dst,
+                    &mut self.blosclz,
+                ))
+            }
+            BLOSC_LZ4HC => Ok(lz4hc::compress(p.clevel, src, dst, &mut self.lz4hc)),
+            BLOSC_LZ4 => {
+                // get_accel; c-blosc2's lz4_wrap_compress sets it back to 1.
+                let accel = match p.release {
+                    BloscRelease::C1 => 10 - p.clevel,
+                    BloscRelease::C2 => 1,
+                };
+                Ok(lz4::compress(accel, src, dst))
             }
             // Like snappy-c, refuses a destination short of the worst case.
             BLOSC_SNAPPY => Ok(self
                 .snappy
                 .get_or_insert_with(snap::raw::Encoder::new)
-                .compress(src, dst)
+                .compress(src, B::init(dst))
                 .unwrap_or(0)),
             #[cfg(feature = "deflate")]
             BLOSC_ZLIB => {
@@ -3178,7 +3380,7 @@ impl BloscCodecs {
                     }
                 };
                 z.reset();
-                match z.compress(src, dst, FlushCompress::Finish) {
+                match z.compress(src, B::init(dst), FlushCompress::Finish) {
                     Ok(Status::StreamEnd) => Ok(z.total_out() as usize),
                     _ => Ok(0),
                 }
@@ -3208,7 +3410,11 @@ impl BloscCodecs {
                 };
                 self.staging.clear();
                 z.compress(src, &mut self.staging);
-                Ok(fit(&self.staging, dst))
+                let n = self.staging.len();
+                Ok(dst.get_mut(..n).map_or(0, |d| {
+                    B::copy_in(d, &self.staging);
+                    n
+                }))
             }
             other => blosc_compformat(other).map(|_| 0),
         }
@@ -3216,7 +3422,12 @@ impl BloscCodecs {
 
     /// Decode one stream into all of `dst` — c-blosc's `*_wrap_decompress`
     /// with `maxout = dst.len()`, which `blosc_d` requires to come out full.
-    fn decompress(&mut self, compformat: u8, src: &[u8], dst: &mut [u8]) -> FormatResult<()> {
+    fn decompress<B: Byte>(
+        &mut self,
+        compformat: u8,
+        src: &[u8],
+        dst: &mut [B],
+    ) -> FormatResult<()> {
         let bad = |codec: &str, e: &dyn std::fmt::Display| {
             FormatError::InvalidData(format!("blosc {codec} decompress: {e}"))
         };
@@ -3224,11 +3435,10 @@ impl BloscCodecs {
             BLOSC_BLOSCLZ_FORMAT => {
                 blosclz_decompress(src, dst).ok_or_else(|| bad("blosclz", &"corrupt stream"))?
             }
-            BLOSC_LZ4_FORMAT => {
-                lz4_flex::block::decompress_into(src, dst).map_err(|e| bad("lz4", &e))?
-            }
+            BLOSC_LZ4_FORMAT => lz4::decompress_safe(src, dst)
+                .map_err(|at| bad("lz4", &format!("corrupt stream at its byte {at}")))?,
             BLOSC_SNAPPY_FORMAT => snap::raw::Decoder::new()
-                .decompress(src, dst)
+                .decompress(src, B::init(dst))
                 .map_err(|e| bad("snappy", &e))?,
             #[cfg(feature = "deflate")]
             BLOSC_ZLIB_FORMAT => {
@@ -3240,7 +3450,7 @@ impl BloscCodecs {
             #[cfg(feature = "zstd")]
             BLOSC_ZSTD_FORMAT => {
                 let zstd = self.unzstd.get_or_insert_with(rust_zstd::Decompressor::new);
-                zstd_decompress_into(zstd, src, dst)?
+                zstd_decompress_into(zstd, src, B::init(dst))?
             }
             #[cfg(not(feature = "deflate"))]
             BLOSC_ZLIB_FORMAT => {
@@ -3275,16 +3485,25 @@ impl BloscCodecs {
 /// it fails the filter, for the pipeline to store an optional blosc's chunk
 /// unfiltered.
 #[cfg(feature = "blosc")]
-fn blosc_filter_compress_into(data: &[u8], filter: &Filter, out: &mut [u8]) -> FormatResult<usize> {
+fn blosc_filter_compress_into<B: Byte>(
+    data: &[u8],
+    filter: &Filter,
+    out: &mut [B],
+) -> FormatResult<usize> {
     let room = out.len().min(data.len());
     blosc_compress_into(data, filter, &mut out[..room])
 }
 
 #[cfg(feature = "blosc")]
 fn blosc_compress(data: &[u8], filter: &Filter) -> FormatResult<Vec<u8>> {
-    let mut out = vec![0u8; data.len()];
-    let n = blosc_filter_compress_into(data, filter, &mut out)?;
-    out.truncate(n);
+    let mut out = Vec::new();
+    // SAFETY: the frame's header, bstarts and streams are stored to up to
+    // the length it returns, each stream's by the codec that reports it.
+    unsafe {
+        append_defined(&mut out, data.len(), |w| {
+            blosc_filter_compress_into(data, filter, w)
+        })
+    }?;
     Ok(out)
 }
 
@@ -3292,7 +3511,11 @@ fn blosc_compress(data: &[u8], filter: &Filter) -> FormatResult<Vec<u8>> {
 /// returning the frame's length. Where C returns 0 — the frame, compressed
 /// or MEMCPYED, does not fit — this is an error; `nbytes` + 16 always fits.
 #[cfg(feature = "blosc")]
-fn blosc_compress_into(data: &[u8], filter: &Filter, out: &mut [u8]) -> FormatResult<usize> {
+fn blosc_compress_into<B: Byte>(
+    data: &[u8],
+    filter: &Filter,
+    out: &mut [B],
+) -> FormatResult<usize> {
     let cd = &filter.cd_values;
     // Slot 2 is the type size; clevel, shuffle and compressor are optional.
     let typesize = cd.get(2).copied().unwrap_or(1) as usize;
@@ -3345,7 +3568,8 @@ fn blosc_compress_into(data: &[u8], filter: &Filter, out: &mut [u8]) -> FormatRe
     }
     let mut ntbytes = 0;
     if flags & BLOSC_MEMCPYED == 0 {
-        ntbytes = blosc_compress_blocks(BloscParams::new(frame, clevel, compcode), data, out)?;
+        let p = BloscParams::new(BloscRelease::C1, frame, clevel, compcode);
+        ntbytes = blosc_compress_blocks(p, data, out)?;
         if ntbytes == 0 {
             flags |= BLOSC_MEMCPYED;
         }
@@ -3354,23 +3578,32 @@ fn blosc_compress_into(data: &[u8], filter: &Filter, out: &mut [u8]) -> FormatRe
         let body = out
             .get_mut(BLOSC_MAX_OVERHEAD..BLOSC_MAX_OVERHEAD + nbytes)
             .ok_or(too_short)?;
-        body.copy_from_slice(data);
+        B::copy_in(body, data);
         ntbytes = BLOSC_MAX_OVERHEAD + nbytes;
     }
-    out[0] = BLOSC_VERSION_FORMAT;
-    out[1] = BLOSC_CODEC_VERSION_FORMAT;
-    out[2] = flags;
-    out[3] = typesize as u8;
-    out[4..8].copy_from_slice(&(nbytes as u32).to_le_bytes());
-    out[8..12].copy_from_slice(&(blocksize as u32).to_le_bytes());
-    out[12..16].copy_from_slice(&(ntbytes as u32).to_le_bytes());
+    B::copy_in(
+        &mut out[..4],
+        &[
+            BLOSC_VERSION_FORMAT,
+            BLOSC_CODEC_VERSION_FORMAT,
+            flags,
+            typesize as u8,
+        ],
+    );
+    B::copy_in(&mut out[4..8], &(nbytes as u32).to_le_bytes());
+    B::copy_in(&mut out[8..12], &(blocksize as u32).to_le_bytes());
+    B::copy_in(&mut out[12..16], &(ntbytes as u32).to_le_bytes());
     Ok(ntbytes)
 }
 
 /// `serial_blosc` compressing: bstarts and every block into `out`,
 /// returning the frame's length, or 0 when it does not fit in `out`.
 #[cfg(feature = "blosc")]
-fn blosc_compress_blocks(p: BloscParams, data: &[u8], out: &mut [u8]) -> FormatResult<usize> {
+fn blosc_compress_blocks<B: Byte>(
+    p: BloscParams,
+    data: &[u8],
+    out: &mut [B],
+) -> FormatResult<usize> {
     let frame = p.frame;
     let ntbytes = BLOSC_MAX_OVERHEAD + 4 * frame.nblocks;
     if ntbytes > out.len() {
@@ -3386,10 +3619,10 @@ fn blosc_compress_blocks(p: BloscParams, data: &[u8], out: &mut [u8]) -> FormatR
 /// The blocks from `first` on, one after another into `out` from `ntbytes`:
 /// the frame's length, or 0 when it does not fit.
 #[cfg(feature = "blosc")]
-fn blosc_compress_serial(
+fn blosc_compress_serial<B: Byte>(
     p: &BloscParams,
     data: &[u8],
-    out: &mut [u8],
+    out: &mut [B],
     first: usize,
     mut ntbytes: usize,
 ) -> FormatResult<usize> {
@@ -3397,7 +3630,7 @@ fn blosc_compress_serial(
     with_blosc_scratch(frame.blocksize, |scratch| {
         for j in first..frame.nblocks {
             let at = BLOSC_MAX_OVERHEAD + 4 * j;
-            out[at..at + 4].copy_from_slice(&(ntbytes as u32).to_le_bytes());
+            B::copy_in(&mut out[at..at + 4], &(ntbytes as u32).to_le_bytes());
             let block = frame.block_of(data, j);
             let cbytes = scratch.compress_block(p, j, block, &mut out[ntbytes..])?;
             if cbytes == 0 {
@@ -3427,20 +3660,19 @@ const BLOSC_SPILL_BLOCKS: usize = 4;
 /// spilled block is placed only where it would not be trimmed. Returns the
 /// first block left to the serial loop and where it starts.
 #[cfg(all(feature = "blosc", feature = "parallel"))]
-fn blosc_compress_pooled(
+fn blosc_compress_pooled<B: Byte>(
     p: &BloscParams,
     data: &[u8],
-    out: &mut [u8],
+    out: &mut [B],
     mut ntbytes: usize,
 ) -> FormatResult<(usize, usize)> {
     use rayon::prelude::*;
     let frame = p.frame;
-    let pool = match crate::parallel::io_pool() {
-        Some(pool) if frame.nblocks > 1 && frame.nbytes >= BLOSC_POOL_MIN_ENCODE => pool,
-        _ => return Ok((0, ntbytes)),
-    };
+    if frame.nblocks < 2 || frame.nbytes < BLOSC_POOL_MIN_ENCODE {
+        return Ok((0, ntbytes));
+    }
     let room = frame.worst_case(p.compcode, 0);
-    pool.install(|| {
+    let pooled = crate::parallel::install(|| {
         // A wave that fails drops the spill with it.
         let mut spill = with_blosc_scratch(frame.blocksize, |s| std::mem::take(&mut s.spill));
         let mut j = 0;
@@ -3455,13 +3687,15 @@ fn blosc_compress_pooled(
             }
             let base = ntbytes;
             let (head, tail) = out.split_at_mut(base);
+            // SAFETY: a block's compress stores only initialized bytes.
+            let spill_room = unsafe { B::room(&mut spill[..spilled * room]) };
             // Until the slide, a block's bstart holds its length.
             head[BLOSC_MAX_OVERHEAD + 4 * j..][..4 * (n + spilled)]
                 .par_chunks_mut(4)
                 .zip(
                     tail[..n * room]
                         .par_chunks_mut(room)
-                        .chain(spill[..spilled * room].par_chunks_mut(room)),
+                        .chain(spill_room.par_chunks_mut(room)),
                 )
                 .enumerate()
                 .try_for_each(|(k, (start, dest))| -> FormatResult<()> {
@@ -3469,30 +3703,36 @@ fn blosc_compress_pooled(
                     let cbytes = with_blosc_scratch(frame.blocksize, |scratch| {
                         scratch.compress_block(p, j + k, block, dest)
                     })?;
-                    start.copy_from_slice(&(cbytes as u32).to_le_bytes());
+                    B::copy_in(start, &(cbytes as u32).to_le_bytes());
                     Ok(())
                 })?;
             for k in 0..n + spilled {
                 let at = BLOSC_MAX_OVERHEAD + 4 * (j + k);
-                let cbytes = u32::from_le_bytes(out[at..at + 4].try_into().unwrap()) as usize;
+                // SAFETY: the wave stored every one of its bstarts.
+                let start = unsafe { B::written(&out[at..at + 4]) };
+                let cbytes = u32::from_le_bytes(start.try_into().unwrap()) as usize;
                 if k < n {
                     let from = base + k * room;
                     out.copy_within(from..from + cbytes, ntbytes);
                 } else if ntbytes + room <= out.len() {
                     let from = (k - n) * room;
-                    out[ntbytes..ntbytes + cbytes].copy_from_slice(&spill[from..from + cbytes]);
+                    B::copy_in(
+                        &mut out[ntbytes..ntbytes + cbytes],
+                        &spill[from..from + cbytes],
+                    );
                 } else {
                     j += k;
                     break 'waves;
                 }
-                out[at..at + 4].copy_from_slice(&(ntbytes as u32).to_le_bytes());
+                B::copy_in(&mut out[at..at + 4], &(ntbytes as u32).to_le_bytes());
                 ntbytes += cbytes;
             }
             j += n + spilled;
         }
         with_blosc_scratch(frame.blocksize, |s| s.spill = spill);
         Ok((j, ntbytes))
-    })
+    });
+    pooled.unwrap_or(Ok((0, ntbytes)))
 }
 
 /// A stored blosc chunk, as [`blosc_frame`] reads its header.
@@ -3580,7 +3820,11 @@ fn blosc_frame(src: &[u8], cd_values: &[u32]) -> FormatResult<BloscStored> {
 /// uncompressed length; a frame whose nbytes `out` cannot hold fails, as
 /// `blosc_decompress_ctx` refuses a short `destsize`.
 #[cfg(feature = "blosc")]
-fn blosc_decompress_into(src: &[u8], cd_values: &[u32], out: &mut [u8]) -> FormatResult<usize> {
+fn blosc_decompress_into<B: Byte>(
+    src: &[u8],
+    cd_values: &[u32],
+    out: &mut [B],
+) -> FormatResult<usize> {
     let stored = blosc_frame(src, cd_values)?;
     let frame = stored.frame();
     if frame.nbytes > out.len() {
@@ -3595,7 +3839,10 @@ fn blosc_decompress_into(src: &[u8], cd_values: &[u32], out: &mut [u8]) -> Forma
         return Ok(frame.nbytes);
     }
     if frame.flags & BLOSC_MEMCPYED != 0 {
-        out.copy_from_slice(&src[BLOSC_MAX_OVERHEAD..BLOSC_MAX_OVERHEAD + frame.nbytes]);
+        B::copy_in(
+            out,
+            &src[BLOSC_MAX_OVERHEAD..BLOSC_MAX_OVERHEAD + frame.nbytes],
+        );
         return Ok(frame.nbytes);
     }
     #[cfg(feature = "parallel")]
@@ -3615,13 +3862,16 @@ fn blosc_decompress_into(src: &[u8], cd_values: &[u32], out: &mut [u8]) -> Forma
 /// The pool's share of [`blosc_decompress_into`]: every block of the frame,
 /// `out`, decoded in place. Returns the first block left to the serial loop.
 #[cfg(all(feature = "blosc", feature = "parallel"))]
-fn blosc_decompress_pooled(frame: &BloscFrame, src: &[u8], out: &mut [u8]) -> FormatResult<usize> {
+fn blosc_decompress_pooled<B: Byte>(
+    frame: &BloscFrame,
+    src: &[u8],
+    out: &mut [B],
+) -> FormatResult<usize> {
     use rayon::prelude::*;
-    let pool = match crate::parallel::io_pool() {
-        Some(pool) if frame.nblocks > 1 && frame.nbytes >= BLOSC_POOL_MIN_DECODE => pool,
-        _ => return Ok(0),
-    };
-    pool.install(|| {
+    if frame.nblocks < 2 || frame.nbytes < BLOSC_POOL_MIN_DECODE {
+        return Ok(0);
+    }
+    let pooled = crate::parallel::install(|| {
         out.par_chunks_mut(frame.blocksize)
             .enumerate()
             .try_for_each(|(j, dest)| {
@@ -3629,8 +3879,11 @@ fn blosc_decompress_pooled(frame: &BloscFrame, src: &[u8], out: &mut [u8]) -> Fo
                     scratch.decompress_block(frame, j, src, dest)
                 })
             })
-    })?;
-    Ok(frame.nblocks)
+    });
+    match pooled {
+        Some(decoded) => decoded.map(|()| frame.nblocks),
+        None => Ok(0),
+    }
 }
 
 /// `blosc_decompress` into a buffer of the length the header records, which
@@ -3641,259 +3894,76 @@ fn blosc_decompress(data: &[u8], cd_values: &[u32], limit: usize) -> FormatResul
     if nbytes > limit {
         return Err(past_limit("blosc", limit));
     }
-    let mut out = vec![0u8; nbytes];
-    blosc_decompress_into(data, cd_values, &mut out)?;
+    let mut out = Vec::new();
+    // SAFETY: every block is stored to whole, by a copy or by a decoder
+    // whose count must equal the block's length.
+    unsafe {
+        append_defined(&mut out, nbytes, |w| {
+            blosc_decompress_into(data, cd_values, w)
+        })
+    }?;
     Ok(out)
 }
 
 // =========================================================================
-// BloscLZ 1.0.5 (blosclz.c of c-blosc 1.12.0), FastLZ-derived LZ77
+// BloscLZ decoding (blosclz.c), one stream format for every c-blosc release
 // =========================================================================
 
 #[cfg(feature = "blosc")]
-const BLOSCLZ_MAX_COPY: usize = 32;
-#[cfg(feature = "blosc")]
 const BLOSCLZ_MAX_DISTANCE: usize = 8191;
+
+/// For a period `p` below 16, the largest multiple of it in 16.
 #[cfg(feature = "blosc")]
-const BLOSCLZ_MAX_FARDISTANCE: usize = 65535 + BLOSCLZ_MAX_DISTANCE - 1;
+const BLOSCLZ_STEP: [usize; 16] = {
+    let mut t = [0; 16];
+    let mut p = 1;
+    while p < 16 {
+        t[p] = 16 - 16 % p;
+        p += 1;
+    }
+    t
+};
 
-/// `HASH_FUNCTION` over the 3 bytes at `p`.
+/// For a period `p` below 16, where in it each of 16 bytes falls.
 #[cfg(feature = "blosc")]
-fn blosclz_hash(input: &[u8], p: usize, hash_log: u32) -> usize {
-    let v = u16::from_le_bytes([input[p], input[p + 1]]) as u32;
-    let v = v ^ u16::from_le_bytes([input[p + 1], input[p + 2]]) as u32 ^ (v >> (16 - hash_log));
-    (v & ((1 << hash_log) - 1)) as usize
-}
+const BLOSCLZ_PHASE: [[u8; 16]; 16] = {
+    let mut t = [[0; 16]; 16];
+    let mut p = 1;
+    while p < 16 {
+        let mut i = 0;
+        while i < 16 {
+            t[p][i] = (i % p) as u8;
+            i += 1;
+        }
+        p += 1;
+    }
+    t
+};
 
-/// `blosclz_compress(opt_level, input, length, output, maxout = output.len(),
-/// accel)`: the stream's length, or 0 when it would not come in under
-/// `maxlength_[opt_level]` of the input. The match extension compares
-/// 8 bytes at a time and, where a whole word matches up to the bound, takes
-/// no byte-wise tail — the x86 build (no `BLOSCLZ_STRICT_ALIGN`) — so the
-/// output is byte for byte what c-blosc writes there. `htab` holds the hash
-/// table, zeroed here as C callocs it.
+/// `s`, 1 to 15 bytes, repeated to fill 16.
 #[cfg(feature = "blosc")]
-fn blosclz_compress(
-    opt_level: u32,
-    input: &[u8],
-    output: &mut [u8],
-    accel: u32,
-    htab: &mut Vec<u16>,
-) -> usize {
-    const HASH_LOG: [u32; 10] = [0, 11, 11, 11, 12, 13, 13, 13, 13, 13];
-    const MAXLENGTH: [f64; 10] = [-1.0, 0.1, 0.15, 0.2, 0.3, 0.45, 0.6, 0.75, 0.9, 1.0];
-    const IP_BOUNDARY: usize = 2;
-    let opt = opt_level.min(9) as usize;
-    let length = input.len();
-    let maxlength = ((length as f64 * MAXLENGTH[opt]) as usize).min(output.len());
-    if opt == 0 || maxlength < 66 || length < 4 {
-        return 0;
-    }
-    let op_limit = maxlength;
-    let ip_bound = length - IP_BOUNDARY;
-    let hash_log = HASH_LOG[opt];
-    let accel = accel.max(1) - 1;
-    // Positions are kept as u16, as C does: past 64 KiB a hit points at the
-    // wrong place and the byte compare rejects or accepts it on its merits.
-    htab.clear();
-    htab.resize(1 << hash_log, 0);
-
-    let mut op = 0usize;
-    let mut copy: usize = 2;
-    output[op] = (BLOSCLZ_MAX_COPY - 1) as u8;
-    output[op + 1] = input[0];
-    output[op + 2] = input[1];
-    op += 3;
-    let mut ip = 2usize;
-
-    while ip + 12 < length {
-        let anchor = ip;
-        let mut len = 3usize;
-        let mut rf: usize;
-        let mut distance: usize;
-        let mut literal = false;
-
-        if input[ip] == input[ip - 1] && input[ip - 1..ip + 1] == input[ip + 1..ip + 3] {
-            // a run
-            distance = 1;
-            rf = anchor + 2;
-        } else {
-            let hval = blosclz_hash(input, ip, hash_log);
-            rf = htab[hval] as usize;
-            distance = anchor - rf;
-            if distance & accel as usize == 0 {
-                htab[hval] = anchor as u16;
-            }
-            if distance == 0
-                || distance >= BLOSCLZ_MAX_FARDISTANCE
-                || input[rf..rf + 3] != input[ip..ip + 3]
-            {
-                literal = true;
-            } else if opt_level >= 5 && distance >= BLOSCLZ_MAX_DISTANCE {
-                // far, needs at least 5 bytes
-                if input[rf + 3..rf + 5] != input[ip + 3..ip + 5] {
-                    literal = true;
-                } else {
-                    len += 2;
-                }
-            }
-            rf += len;
+#[inline(always)]
+fn said_over(s: &[u8]) -> [u8; 16] {
+    let twice = |v: u64| (u128::from(v) * (1 + (1 << 64))).to_ne_bytes();
+    match *s {
+        [a] => [a; 16],
+        [a, b] => twice(u64::from(u16::from_ne_bytes([a, b])) * 0x0001_0001_0001_0001),
+        [a, b, c, d] => {
+            let x = u64::from(u32::from_ne_bytes([a, b, c, d]));
+            twice(x | x << 32)
         }
-
-        if literal {
-            if op + 2 > op_limit {
-                return 0;
-            }
-            output[op] = input[anchor];
-            op += 1;
-            ip = anchor + 1;
-            copy += 1;
-            if copy == BLOSCLZ_MAX_COPY {
-                copy = 0;
-                output[op] = (BLOSCLZ_MAX_COPY - 1) as u8;
-                op += 1;
-            }
-            continue;
-        }
-
-        // last matched byte
-        ip = anchor + len;
-        distance -= 1;
-
-        if distance == 0 {
-            // a run: compare against the repeated byte
-            let x = input[ip - 1];
-            while ip + 8 < length {
-                if input[rf..rf + 8].iter().any(|&b| b != x) {
-                    while ip < ip_bound {
-                        let b = input[rf];
-                        rf += 1;
-                        if b != x {
-                            break;
-                        }
-                        ip += 1;
-                    }
-                    break;
-                }
-                ip += 8;
-                rf += 8;
-            }
-        } else {
-            while ip + 8 < length {
-                if input[rf..rf + 8] != input[ip..ip + 8] {
-                    while ip < ip_bound {
-                        let (a, b) = (input[rf], input[ip]);
-                        rf += 1;
-                        ip += 1;
-                        if a != b {
-                            break;
-                        }
-                    }
-                    break;
-                }
-                ip += 8;
-                rf += 8;
-            }
-        }
-        ip = ip.min(ip_bound);
-
-        // close the literal run, or take back its unused count byte
-        if copy > 0 {
-            output[op - copy - 1] = (copy - 1) as u8;
-        } else {
-            op -= 1;
-        }
-        copy = 0;
-
-        // length is biased, '1' means a match of 3 bytes
-        ip -= 3;
-        let mut len = ip - anchor;
-        if op + len / 255 + 6 > op_limit {
-            return 0;
-        }
-
-        if distance < BLOSCLZ_MAX_DISTANCE {
-            if len < 7 {
-                output[op] = ((len << 5) + (distance >> 8)) as u8;
-                output[op + 1] = (distance & 255) as u8;
-                op += 2;
-            } else {
-                output[op] = ((7 << 5) + (distance >> 8)) as u8;
-                op += 1;
-                len -= 7;
-                while len >= 255 {
-                    output[op] = 255;
-                    op += 1;
-                    len -= 255;
-                }
-                output[op] = len as u8;
-                output[op + 1] = (distance & 255) as u8;
-                op += 2;
-            }
-        } else {
-            distance -= BLOSCLZ_MAX_DISTANCE;
-            if len < 7 {
-                output[op] = ((len << 5) + 31) as u8;
-                op += 1;
-            } else {
-                output[op] = (7 << 5) + 31;
-                op += 1;
-                len -= 7;
-                while len >= 255 {
-                    output[op] = 255;
-                    op += 1;
-                    len -= 255;
-                }
-                output[op] = len as u8;
-                op += 1;
-            }
-            output[op] = 255;
-            output[op + 1] = (distance >> 8) as u8;
-            output[op + 2] = (distance & 255) as u8;
-            op += 3;
-        }
-
-        // update the hash at the match boundary
-        htab[blosclz_hash(input, ip, hash_log)] = ip as u16;
-        ip += 1;
-        htab[blosclz_hash(input, ip, hash_log)] = ip as u16;
-        ip += 1;
-
-        // assuming literal copy
-        output[op] = (BLOSCLZ_MAX_COPY - 1) as u8;
-        op += 1;
-    }
-
-    // left-over as literal copy
-    while ip < length {
-        if op + 2 > op_limit {
-            return 0;
-        }
-        output[op] = input[ip];
-        op += 1;
-        ip += 1;
-        copy += 1;
-        if copy == BLOSCLZ_MAX_COPY {
-            copy = 0;
-            output[op] = (BLOSCLZ_MAX_COPY - 1) as u8;
-            op += 1;
+        [a, b, c, d, e, f, g, h] => twice(u64::from_ne_bytes([a, b, c, d, e, f, g, h])),
+        _ => {
+            let phase = &BLOSCLZ_PHASE[s.len()];
+            std::array::from_fn(|i| s[phase[i] as usize])
         }
     }
-    if copy > 0 {
-        output[op - copy - 1] = (copy - 1) as u8;
-    } else {
-        op -= 1;
-    }
-
-    // marker for blosclz
-    output[0] |= 1 << 5;
-    op
 }
 
 /// `blosclz_decompress(input, length, output, maxout = output.len())`: the
-/// bytes written, or `None` where C returns 0 or would read past `input`.
+/// bytes written, or `None` where C returns 0.
 #[cfg(feature = "blosc")]
-fn blosclz_decompress(input: &[u8], output: &mut [u8]) -> Option<usize> {
+fn blosclz_decompress<B: Byte>(input: &[u8], output: &mut [B]) -> Option<usize> {
     let mut ip = 0usize;
     let mut op = 0usize;
     // the first byte is a literal run, its top bits the BloscLZ marker
@@ -3901,35 +3971,65 @@ fn blosclz_decompress(input: &[u8], output: &mut [u8]) -> Option<usize> {
     ip += 1;
     loop {
         if ctrl >= 32 {
+            // C reads no byte of a match without another after it
             let mut len = (ctrl >> 5) - 1;
             let ofs = (ctrl & 31) << 8;
             if len == 7 - 1 {
                 loop {
-                    let code = *input.get(ip)? as usize;
+                    if ip + 1 >= input.len() {
+                        return None;
+                    }
+                    let code = input[ip] as usize;
                     ip += 1;
                     len = len.saturating_add(code);
                     if code != 255 {
                         break;
                     }
                 }
+            } else if ip + 1 >= input.len() {
+                return None;
             }
-            let code = *input.get(ip)? as usize;
+            let code = input[ip] as usize;
             ip += 1;
             // distance back to the byte before the match source
             let mut back = ofs + code;
             if code == 255 && ofs == 31 << 8 {
                 // match from a 16-bit distance
-                let far = ((*input.get(ip)? as usize) << 8) + *input.get(ip + 1)? as usize;
+                if ip + 1 >= input.len() {
+                    return None;
+                }
+                back = ((input[ip] as usize) << 8) + input[ip + 1] as usize + BLOSCLZ_MAX_DISTANCE;
                 ip += 2;
-                back = far + BLOSCLZ_MAX_DISTANCE;
             }
             let len = len.saturating_add(3);
             if len > output.len() - op || back + 1 > op {
                 return None;
             }
+            // C stops before copying a match that ends the stream
+            if ip >= input.len() {
+                return Some(op);
+            }
             let from = op - back - 1;
             let period = back + 1;
-            if period >= len {
+            let end = op + len;
+            if period >= len && len <= 16 && output.len() - op >= 16 {
+                // what follows stores over its bytes past `end`
+                output.copy_within(from..from + 16, op);
+            } else if period < len && period < 16 && output.len() - end >= 16 {
+                // the period repeated to fill 16 bytes, stored `step` apart
+                // so that no store reads another; the last passes `end`
+                // SAFETY: every byte before `op` has been stored to.
+                let pat = said_over(unsafe { B::written(&output[from..op]) });
+                let step = BLOSCLZ_STEP[period];
+                let mut at = op;
+                loop {
+                    B::copy_in(&mut output[at..at + 16], &pat);
+                    at += step;
+                    if at >= end {
+                        break;
+                    }
+                }
+            } else if period >= len {
                 output.copy_within(from..from + len, op);
             } else {
                 // overlapping: the source repeats with `period`; copy whole
@@ -3944,10 +4044,16 @@ fn blosclz_decompress(input: &[u8], output: &mut [u8]) -> Option<usize> {
             op += len;
         } else {
             let n = ctrl + 1;
-            if op + n > output.len() || ip + n > input.len() {
-                return None;
+            match (output.get_mut(op..op + 32), input.get(ip..ip + 32)) {
+                // what follows stores over its bytes past the run
+                (Some(to), Some(from)) => B::copy_in(to, from),
+                _ => {
+                    if op + n > output.len() || ip + n > input.len() {
+                        return None;
+                    }
+                    B::copy_in(&mut output[op..op + n], &input[ip..ip + n]);
+                }
             }
-            output[op..op + n].copy_from_slice(&input[ip..ip + n]);
             op += n;
             ip += n;
         }
@@ -5561,13 +5667,65 @@ mod tests {
         assert_eq!(blosclz_decompress(&input, &mut [0; 64]), None);
     }
 
+    /// Every match copy decodes as a byte at a time does: periods 1 to 40,
+    /// lengths up to 300, with the output ending 1 to 40 bytes past it.
+    #[cfg(feature = "blosc")]
+    #[test]
+    fn blosclz_matches_decode_as_a_byte_at_a_time() {
+        fn literals(stream: &mut Vec<u8>, bytes: &[u8]) {
+            for run in bytes.chunks(32) {
+                stream.push(run.len() as u8 - 1);
+                stream.extend(run);
+            }
+        }
+        let lens = (3..=40).chain([100, 300]);
+        for period in 1..=40usize {
+            for len in lens.clone() {
+                for tail in [1usize, 8, 15, 16, 17, 40] {
+                    let head: Vec<u8> = (0..period).map(|i| (i * 37 + 11) as u8).collect();
+                    let ends: Vec<u8> = (0..tail).map(|i| (i * 53 + 7) as u8).collect();
+                    let mut stream = Vec::new();
+                    literals(&mut stream, &head);
+                    let back = period - 1;
+                    if len < 9 {
+                        stream.push(((len - 2) << 5 | back >> 8) as u8);
+                    } else {
+                        stream.push((7 << 5 | back >> 8) as u8);
+                        stream.extend(std::iter::repeat_n(255, (len - 9) / 255));
+                        stream.push(((len - 9) % 255) as u8);
+                    }
+                    stream.push(back as u8);
+                    literals(&mut stream, &ends);
+                    let mut want = head.clone();
+                    for _ in 0..len {
+                        want.push(want[want.len() - period]);
+                    }
+                    want.extend(&ends);
+                    let n = want.len();
+                    let mut got = vec![0xA5; n];
+                    assert_eq!(blosclz_decompress(&stream, &mut got), Some(n));
+                    assert!(got == want, "period {period} len {len} tail {tail}");
+                    let mut fresh = vec![std::mem::MaybeUninit::uninit(); n];
+                    assert_eq!(blosclz_decompress(&stream, &mut fresh), Some(n));
+                    // SAFETY: the decoder stored every byte it counted.
+                    let fresh: Vec<u8> = fresh.iter().map(|b| unsafe { b.assume_init() }).collect();
+                    assert!(
+                        fresh == want,
+                        "fresh: period {period} len {len} tail {tail}"
+                    );
+                }
+            }
+        }
+    }
+
     // --- BloscLZ pure roundtrip (no shuffle) ---
     #[cfg(feature = "blosc")]
     #[test]
     fn blosclz_pure_roundtrip() {
         let data: Vec<u8> = (0..4096).map(|i| (i % 256) as u8).collect();
         let mut compressed = vec![0u8; data.len()];
-        let n = blosclz_compress(5, &data, &mut compressed, 1, &mut Vec::new());
+        let v = blosclz::Version::V251 { split: true };
+        let n = blosclz::compress(v, 5, &data, &mut compressed, &mut Vec::new());
         assert!(n > 0);
         let mut decompressed = vec![0u8; data.len()];
         assert_eq!(
@@ -5583,7 +5741,8 @@ mod tests {
     fn blosclz_repeated_data() {
         let data = vec![42u8; 8192];
         let mut compressed = vec![0u8; data.len()];
-        let n = blosclz_compress(5, &data, &mut compressed, 1, &mut Vec::new());
+        let v = blosclz::Version::V251 { split: true };
+        let n = blosclz::compress(v, 5, &data, &mut compressed, &mut Vec::new());
         assert!(n > 0 && n < data.len());
         let mut decompressed = vec![0u8; data.len()];
         assert_eq!(
@@ -5718,10 +5877,9 @@ mod tests {
         records
     }
 
-    /// Every c-blosc frame decodes, whole and into a short window; BloscLZ
-    /// frames, and every MEMCPYED frame, are what this crate writes too with
-    /// the generator's `nbytes` + 16 bytes of room. A MEMCPYED frame does not
-    /// shrink the chunk, so the filter fails it.
+    /// Every c-blosc 1.12.0 frame decodes, whole and into a short window,
+    /// and so does this crate's frame of the same input. A MEMCPYED frame
+    /// does not shrink the chunk, so the filter fails it.
     #[cfg(feature = "blosc")]
     #[test]
     fn blosc_frames_from_c_blosc_1_12() {
@@ -5760,9 +5918,6 @@ mod tests {
             let mut room = vec![0u8; nbytes + BLOSC_MAX_OVERHEAD];
             let n = blosc_compress_into(&input, &pipeline.filters[0], &mut room).unwrap();
             let ours = &room[..n];
-            if compcode == BLOSC_BLOSCLZ || frame[2] & BLOSC_MEMCPYED != 0 {
-                assert_eq!(ours, frame, "{ctx} encode");
-            }
             if frame[2] & BLOSC_MEMCPYED != 0 {
                 assert!(apply_filters(&pipeline, &input).is_err(), "{ctx} filter");
             }
@@ -5832,7 +5987,7 @@ mod tests {
                 let frame = BloscFrame::new(ours[2] & !BLOSC_MEMCPYED, 4, nbytes, blocksize);
                 let mut serial = vec![0u8; nbytes + BLOSC_MAX_OVERHEAD];
                 let start = BLOSC_MAX_OVERHEAD + 4 * frame.nblocks;
-                let p = BloscParams::new(frame, 5, compcode);
+                let p = BloscParams::new(BloscRelease::C1, frame, 5, compcode);
                 let n = blosc_compress_serial(&p, input, &mut serial, 0, start).unwrap();
                 let ctx = format!("compcode {compcode} {name}");
                 if n == 0 {
@@ -6000,6 +6155,27 @@ mod tests {
             let encoded = pipeline.encode();
             let (decoded, _) = FilterPipeline::decode(&encoded).unwrap();
             assert_eq!(decoded.filters[0].id, id);
+        }
+    }
+
+    #[test]
+    fn missing_encoder_calls_unregistered_what_the_encoder_has_no_arm_for() {
+        for id in 0..=u16::MAX {
+            let filter = Filter {
+                id,
+                flags: FLAG_MANDATORY,
+                cd_values: vec![],
+                name: None,
+            };
+            let no_arm = matches!(
+                apply_single_filter(&filter, &[0; 8], Pass::Forward),
+                Err(FormatError::UnsupportedFeature(m)) if m == format!("filter id {id}")
+            );
+            assert_eq!(
+                filter.missing_encoder() == Some(MissingEncoder::Unregistered),
+                no_arm,
+                "filter {id}"
+            );
         }
     }
 }

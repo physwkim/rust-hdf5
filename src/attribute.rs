@@ -19,6 +19,7 @@
 use std::marker::PhantomData;
 use std::sync::{Mutex, PoisonError};
 
+use crate::format::defined::Byte;
 use crate::format::messages::attribute::{AttributeEntry, AttributeMessage};
 use crate::format::messages::dataspace::DataspaceMessage;
 use crate::format::messages::datatype::DatatypeMessage;
@@ -313,12 +314,13 @@ impl H5Attribute {
     ///
     /// `paths` holds one path per element of the attribute's dataspace
     /// ([`AttrBuilder::shape`] or the attribute's own), in row-major order.
-    /// Each path
-    /// names a dataset or a group (`/` is the root group) and must already
-    /// exist; on a group's attribute it starts at that group unless it begins
-    /// with `/`, as [`H5Group::set_attr_object_references`](crate::H5Group::set_attr_object_references)
-    /// does. What reaches the file is the target's object header address,
-    /// which is assigned when the file is finalized.
+    /// Each path names a dataset, a group (`/` is the root group) or a
+    /// committed datatype and must already exist; it starts at the object
+    /// the attribute belongs to unless it begins with `/`, as
+    /// `H5Rcreate_object` starts at its `loc_id`. A dataset or committed
+    /// datatype holds no links, so on its attribute `.` names it and no other
+    /// relative path names anything. What reaches the file is the target's
+    /// object header address, which is assigned when the file is finalized.
     ///
     /// ```no_run
     /// # use rust_hdf5::H5File;
@@ -330,13 +332,13 @@ impl H5Attribute {
     pub fn write_object_references(&self, paths: &[&str]) -> Result<()> {
         self.write_with(paths, "references", |writer, target, held, paths| {
             let joined = match &self.owner {
-                Owner::Group(group) => paths
-                    .iter()
-                    .map(|p| crate::path::join(group, p))
-                    .collect::<crate::io::IoResult<Vec<_>>>()?,
-                Owner::Dataset(_) | Owner::Datatype(_) | Owner::Unmodelled(_) => {
-                    paths.iter().map(|p| p.to_string()).collect()
+                Owner::Dataset(index) => {
+                    crate::dataset::names_at_dataset(writer, *index, paths.iter().copied())?
                 }
+                Owner::Group(path) | Owner::Datatype(path) | Owner::Unmodelled(path) => paths
+                    .iter()
+                    .map(|p| crate::path::join(path, p))
+                    .collect::<crate::io::IoResult<Vec<_>>>()?,
             };
             let paths: Vec<&str> = joined.iter().map(String::as_str).collect();
             match held {
@@ -397,18 +399,12 @@ impl H5Attribute {
     /// ```
     pub fn write_array<T: crate::types::H5Type>(&self, values: &[T]) -> Result<()> {
         self.write_with(values, "elements", |writer, target, held, values| {
-            let es = T::element_size();
-            // Safety: `T: H5Type` is a `Copy` numeric primitive with a defined
-            // byte representation; `element_size()` matches `size_of::<T>()`. The
-            // slice borrows `values` only for this call.
-            let raw = unsafe {
-                std::slice::from_raw_parts(values.as_ptr() as *const u8, values.len() * es)
-            };
+            let raw = crate::types::described_image(values)?;
             match held {
                 Held::Entry(_) => writer.write_attribute_value(target, &self.name, |stored| {
                     let image = crate::dataset::converted_image(
                         &T::hdf5_type(),
-                        raw,
+                        &raw,
                         values.len(),
                         &stored.datatype,
                         || Ok(stored.data.clone()),
@@ -422,7 +418,7 @@ impl H5Attribute {
                         cset: 0,
                         datatype: T::hdf5_type(),
                         dataspace: self.dataspace.clone(),
-                        data: raw.to_vec(),
+                        data: raw.into_owned(),
                     },
                 )?),
             }
@@ -455,7 +451,7 @@ impl H5Attribute {
             )));
         }
         let data = &attr.data;
-        let es = T::element_size();
+        let es = crate::types::element_width::<T>()?;
         if data.len() < es {
             return Err(Hdf5Error::TypeMismatch(format!(
                 "attribute data {} bytes, need {} for type",
@@ -463,6 +459,8 @@ impl H5Attribute {
                 es
             )));
         }
+        // Safety: `es` is `size_of::<T>()`, `data` holds that many bytes, and
+        // any `size_of::<T>()` bytes are a valid `T`.
         unsafe {
             let mut val = std::mem::MaybeUninit::<T>::uninit();
             std::ptr::copy_nonoverlapping(data.as_ptr(), val.as_mut_ptr() as *mut u8, es);
@@ -487,7 +485,9 @@ impl H5Attribute {
         // `attr.data` is the stored image, which a dataset read gets from
         // the reader already unpacked; `classify` describes the unpacked one.
         crate::dataset::numeric::read(kind, attr.data.len(), |image| {
-            image.copy_from_slice(&attr.data);
+            Byte::copy_in(image, &attr.data);
+            // SAFETY: every byte was just stored to.
+            let image = unsafe { Byte::written_mut(image) };
             Ok(crate::format::nbit_scaleoffset::apply_datatype_conversion(
                 image,
                 &attr.datatype,

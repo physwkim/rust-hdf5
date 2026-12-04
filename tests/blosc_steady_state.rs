@@ -1,8 +1,7 @@
 //! A blosc frame compressed or decoded again at the same size allocates
 //! nothing: block temporaries come from per-thread scratch kept across
-//! calls. Two codecs allocate inside their own crates on every stream and
-//! are held to that count: lz4_flex's `compress_into` builds a hash table,
-//! rust-zstd's `Compressor::compress` collects its job list.
+//! calls. zstd allocates inside its crate on every stream and is held to
+//! that count: rust-zstd's `Compressor::compress` collects its job list.
 //!
 //! The pool runs one worker, so every block lands on a thread a warm-up
 //! frame already served. rayon allocates a block of its injector queue once
@@ -82,8 +81,8 @@ fn a_second_same_size_frame_allocates_nothing() {
     // (compressor code, name, allocations its crate makes per stream)
     let mut codecs = vec![
         (0, "blosclz", 0),
-        (1, "lz4", 1),
-        (2, "lz4hc", 1),
+        (1, "lz4", 0),
+        (2, "lz4hc", 0),
         (3, "snappy", 0),
     ];
     if cfg!(feature = "deflate") {
@@ -121,9 +120,15 @@ fn a_second_same_size_frame_allocates_nothing() {
                         d = d.min(b);
                     }
                 }
-                // Neither codec splits a block, so a block is a stream.
+                // A split block is a stream per byte of the type; the
+                // leftover block and an unsplit block are one stream.
                 let word = |at: usize| u32::from_le_bytes(out[at..at + 4].try_into().unwrap());
-                let streams = (word(4) as usize).div_ceil(word(8) as usize);
+                let (total, block) = (word(4) as usize, word(8) as usize);
+                let streams = if out[2] & 0x10 == 0 {
+                    total / block * out[3] as usize + usize::from(total % block != 0)
+                } else {
+                    total.div_ceil(block)
+                };
                 if c > per_stream * streams || d > 0 {
                     failed.push(format!(
                         "{name} shuffle {shuffle}, {nbytes} bytes: compress {c} allocations \

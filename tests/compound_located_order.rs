@@ -10,15 +10,13 @@
 //! that copy to change it, leaves each stored type as stored, as libhdf5,
 //! which never encodes a stored type again, leaves it.
 
+pub mod common;
+
 use rust_hdf5::format::messages::datatype::{CompoundMember, DatatypeMessage, ReferenceKind};
 use rust_hdf5::{H5File, LibverBound};
 
 const FIXTURE: &str = "tests/fixtures/compound_located_order.h5";
 const UNSORTED: &str = "tests/fixtures/compound_located_order_unsorted.h5";
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 const DATASETS: [&str; 5] = ["vl", "ref", "nested_vl", "plain", "ds_ct"];
 
 struct Scratch(std::path::PathBuf);
@@ -101,18 +99,8 @@ fn types() -> Vec<(&'static str, DatatypeMessage)> {
     ]
 }
 
-fn python(py: &str, script: &str, args: &[&str]) -> String {
-    let out = std::process::Command::new(py)
-        .args(["-I", "-c", script])
-        .args(args)
-        .output()
-        .expect("failed to spawn python");
-    assert!(
-        out.status.success(),
-        "{py} {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap()
+fn python(py: &std::path::Path, script: &str, args: &[&str]) -> String {
+    common::run_python(py, |c| c.args(["-c", script]).args(args))
 }
 
 /// Each named object's stored datatype message, as hex.
@@ -203,23 +191,19 @@ fn the_crate_stores_a_compound_as_libhdf5_locates_it() {
 
     let ours = ours.0.to_str().unwrap();
     let stored = ["vl", "ref", "nested_vl", "plain", "ct_vl"];
-    for py in PYTHONS {
-        if !std::path::Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
+    for py in common::pythons("the libhdf5 compound order check") {
         let describe = |path: &str| {
             let mut args = vec![path];
             args.extend(stored);
-            python(py, STORED, &args)
+            python(&py, STORED, &args)
         };
-        assert_eq!(describe(ours), describe(FIXTURE), "{py}");
+        assert_eq!(describe(ours), describe(FIXTURE), "{py:?}");
         let report = |path: &str| {
             let mut args = vec![path];
             args.extend(DATASETS);
-            python(py, REPORTED, &args)
+            python(&py, REPORTED, &args)
         };
-        assert_eq!(report(ours), crate_reports(ours, false), "{py}");
+        assert_eq!(report(ours), crate_reports(ours, false), "{py:?}");
     }
 }
 
@@ -228,14 +212,10 @@ fn the_crate_reads_a_compound_in_the_order_libhdf5_reports() {
     for path in [FIXTURE, UNSORTED] {
         let ours = crate_reports(path, true);
         let mut seen = 0;
-        for py in PYTHONS {
-            if !std::path::Path::new(py).exists() {
-                eprintln!("skipping {py}: not present");
-                continue;
-            }
+        for py in common::pythons("the libhdf5 compound order check") {
             let mut args = vec![path];
             args.extend(DATASETS);
-            assert_eq!(python(py, REPORTED, &args), ours, "{py} on {path}");
+            assert_eq!(python(&py, REPORTED, &args), ours, "{py:?} on {path}");
             seen += 1;
         }
         if seen == 0 {
@@ -307,23 +287,19 @@ fn a_reopened_compound_keeps_the_order_it_stores() {
         crate_reports(UNSORTED, true)
     );
 
-    for py in PYTHONS {
-        if !std::path::Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
+    for py in common::pythons("the libhdf5 compound order check") {
         let theirs = copy("theirs");
         let theirs = theirs.0.to_str().unwrap();
-        python(py, CHANGE, &[theirs]);
-        let changed = |path: &str| python(py, CHANGED, &[path]);
-        let stored = python(py, STORED, &[UNSORTED, "vl", "ct_vl"]);
+        python(&py, CHANGE, &[theirs]);
+        let changed = |path: &str| python(&py, CHANGED, &[path]);
+        let stored = python(&py, STORED, &[UNSORTED, "vl", "ct_vl"]);
         for line in stored.lines() {
             let (name, hex) = line.split_once(' ').unwrap();
             assert!(
                 changed(theirs).contains(&format!("{name} 3 {hex}")),
-                "{py}: {line}"
+                "{py:?}: {line}"
             );
         }
-        assert_eq!(changed(ours.0.to_str().unwrap()), changed(theirs), "{py}");
+        assert_eq!(changed(ours.0.to_str().unwrap()), changed(theirs), "{py:?}");
     }
 }

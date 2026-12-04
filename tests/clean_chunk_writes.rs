@@ -7,33 +7,14 @@
 //! Fixture from `fixtures/gen_clean_chunk_writes.py`, whose replay of the
 //! same writes shows both on libhdf5 1.14.6 and 2.0.
 
+pub mod common;
+
 use std::path::{Path, PathBuf};
 
 use rust_hdf5::H5File;
 
-const TEST_PYTHONS: [&str; 3] = [
-    "/Users/stevek/mamba/envs/bs2026.1/bin/python",
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
-
-fn pythons() -> Vec<String> {
-    let candidates: Vec<String> = match std::env::var("RUST_HDF5_TEST_PYTHON") {
-        Ok(p) => vec![p],
-        Err(_) => TEST_PYTHONS.iter().map(|p| p.to_string()).collect(),
-    };
-    candidates
-        .into_iter()
-        .filter(|c| Path::new(c).exists())
-        .collect()
-}
-
 /// Runs `check`, a Python body with `f` open read-only on `path`.
 fn libhdf5_reads(path: &Path, check: &str) {
-    let pythons = pythons();
-    if pythons.is_empty() {
-        eprintln!("skipping the libhdf5 check: no python with h5py");
-    }
     let script = format!(
         "import h5py, numpy as np, sys\n\
          with h5py.File(sys.argv[1], 'r') as f:\n{}",
@@ -42,17 +23,8 @@ fn libhdf5_reads(path: &Path, check: &str) {
             .map(|l| format!("\x20   {l}\n"))
             .collect::<String>()
     );
-    for py in pythons {
-        let out = std::process::Command::new(&py)
-            .args(["-I", "-c", &script])
-            .arg(path)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    for py in common::pythons("the libhdf5 check") {
+        common::run_python(&py, |c| c.args(["-c", &script]).arg(path));
     }
 }
 

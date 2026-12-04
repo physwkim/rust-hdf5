@@ -6,14 +6,12 @@
 //! writes through their `H5Awrite` leave it
 //! (`fixtures/gen_attr_handle_max_dims.py`).
 
+pub mod common;
+
 use rust_hdf5::H5File;
 
 const FIXTURE: &str = "tests/fixtures/attr_handle_max_dims.h5";
 const GEN: &str = "tests/fixtures/gen_attr_handle_max_dims.py";
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 
 struct Scratch(std::path::PathBuf);
 
@@ -34,18 +32,8 @@ impl Drop for Scratch {
     }
 }
 
-fn python(py: &str, args: &[&str]) -> String {
-    let out = std::process::Command::new("timeout")
-        .args(["15", py, "-I", GEN])
-        .args(args)
-        .output()
-        .expect("failed to spawn python");
-    assert!(
-        out.status.success(),
-        "{py} {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap()
+fn python(py: &std::path::Path, args: &[&str]) -> String {
+    common::run_python(py, |c| c.arg(GEN).args(args))
 }
 
 #[test]
@@ -68,14 +56,10 @@ fn a_handle_write_keeps_the_maximum_dimensions() {
     x.attr("n").unwrap().write_array(&[1i32, 2]).unwrap();
     file.close().unwrap();
 
-    for py in PYTHONS {
-        if !std::path::Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
+    for py in common::pythons("the libhdf5 write comparison") {
         let theirs = Scratch::copy("theirs");
-        python(py, &["write", theirs.0.to_str().unwrap()]);
-        let describe = |path: &Scratch| python(py, &["describe", path.0.to_str().unwrap()]);
-        assert_eq!(describe(&ours), describe(&theirs), "{py}");
+        python(&py, &["write", theirs.0.to_str().unwrap()]);
+        let describe = |path: &Scratch| python(&py, &["describe", path.0.to_str().unwrap()]);
+        assert_eq!(describe(&ours), describe(&theirs), "{}", py.display());
     }
 }

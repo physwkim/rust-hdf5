@@ -7,32 +7,11 @@
 
 #![cfg(feature = "deflate")]
 
+pub mod common;
+
 use std::path::{Path, PathBuf};
 
 use rust_hdf5::H5File;
-
-/// Interpreters tried in order when `RUST_HDF5_TEST_PYTHON` is unset, matching
-/// `h5py_cross_validation`.
-const TEST_PYTHONS: [&str; 2] = [
-    "/Users/stevek/mamba/envs/bs2026.1/bin/python",
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-];
-
-fn python() -> Option<&'static str> {
-    static PY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    PY.get_or_init(|| {
-        let candidates: Vec<String> = match std::env::var("RUST_HDF5_TEST_PYTHON") {
-            Ok(p) => vec![p],
-            Err(_) => TEST_PYTHONS.iter().map(|p| p.to_string()).collect(),
-        };
-        let found = candidates.iter().find(|c| Path::new(c).exists()).cloned();
-        if found.is_none() {
-            eprintln!("skipping chunk lookup cross-check: none of {candidates:?} present");
-        }
-        found
-    })
-    .as_deref()
-}
 
 /// Writes `latest.h5` (fixed array, extensible array, v2 B-tree) and
 /// `earliest.h5` (v1 B-tree) into `argv[1]`, and per dataset `<name>.decoded`
@@ -161,19 +140,14 @@ fn mismatches(dir: &Path, file: &str, name: &str) -> Vec<String> {
 
 #[test]
 fn every_index_shape_reads_as_h5py_reads_it() {
-    let Some(py) = python() else { return };
+    let Some(py) = common::pythons("chunk lookup cross-check")
+        .into_iter()
+        .next()
+    else {
+        return;
+    };
     let dir = tmp_dir();
-    let out = std::process::Command::new(py)
-        .arg("-c")
-        .arg(GENERATE)
-        .arg(&dir)
-        .output()
-        .expect("spawn python");
-    assert!(
-        out.status.success(),
-        "h5py generation failed:\n{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+    common::run_python(&py, |c| c.arg("-c").arg(GENERATE).arg(&dir));
     let bad: Vec<String> = [
         ("latest.h5", "fa_paged"),
         ("latest.h5", "ea_paged"),

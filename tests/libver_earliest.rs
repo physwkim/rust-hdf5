@@ -21,9 +21,8 @@
 //! `h5clear`, which is the check that the structures are not merely present
 //! but correct.
 
-mod common;
+pub mod common;
 
-use common::h5_tool;
 use rust_hdf5::format::btree_v1::{BTreeV1Config, BTreeV1Node};
 use rust_hdf5::format::local_heap::{local_heap_get_string, LocalHeapHeader};
 use rust_hdf5::format::messages::data_layout::{ChunkIndexType, DataLayoutMessage};
@@ -38,31 +37,10 @@ use rust_hdf5::format::symbol_table::SymbolTableNode;
 use rust_hdf5::format::FormatContext;
 use rust_hdf5::{FillValue, H5File, LibverBound, LinkStorage};
 
-/// Interpreters tried in order when `RUST_HDF5_TEST_PYTHON` is unset,
-/// matching `legacy_append`. `h5dump` and `h5clear` are taken from the same
-/// directory: they are the tools of the libhdf5 that h5py is linked against.
-const TEST_PYTHONS: [&str; 2] = [
-    "/Users/stevek/mamba/envs/bs2026.1/bin/python",
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-];
-
-fn python() -> Option<&'static str> {
-    static PY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    PY.get_or_init(|| {
-        let candidates: Vec<String> = match std::env::var("RUST_HDF5_TEST_PYTHON") {
-            Ok(p) => vec![p],
-            Err(_) => TEST_PYTHONS.iter().map(|p| p.to_string()).collect(),
-        };
-        let found = candidates
-            .iter()
-            .find(|c| std::path::Path::new(c).exists())
-            .cloned();
-        if found.is_none() {
-            eprintln!("skipping earliest-bound cross-check: none of {candidates:?} present");
-        }
-        found
-    })
-    .as_deref()
+fn python() -> Option<std::path::PathBuf> {
+    common::pythons("earliest-bound cross-check")
+        .into_iter()
+        .next()
 }
 
 fn tmp(name: &str) -> std::path::PathBuf {
@@ -85,13 +63,13 @@ fn earliest(path: &std::path::Path) -> H5File {
 }
 
 /// Read `path` back with h5py; `body` runs with the file open as `f`.
-fn read_with_h5py(py: &str, path: &std::path::Path, body: &str) {
+fn read_with_h5py(py: &std::path::Path, path: &std::path::Path, body: &str) {
     let script = format!(
         "import h5py, numpy as np\nf = h5py.File(r'{}', 'r')\n{}\n",
         path.display(),
         body
     );
-    run(py, &["-c", &script], "h5py read-back");
+    common::run_python(py, |c| c.args(["-c", &script]));
 }
 
 fn run(program: impl AsRef<std::ffi::OsStr>, args: &[&str], what: &str) {
@@ -111,12 +89,12 @@ fn run(program: impl AsRef<std::ffi::OsStr>, args: &[&str], what: &str) {
 /// Hand the file to the two libhdf5 tools that judge a whole file rather than
 /// one object: `h5dump` walks every object header and `h5clear -s` reads the
 /// superblock's consistency flags.
-fn libhdf5_tools_accept(py: &str, path: &std::path::Path) {
+fn libhdf5_tools_accept(path: &std::path::Path) {
     let path = path.to_str().unwrap();
-    if let Some(h5dump) = h5_tool(py, "h5dump") {
+    if let Some(h5dump) = common::h5_tool("h5dump") {
         run(h5dump, &["-pBH", path], "h5dump");
     }
-    if let Some(h5clear) = h5_tool(py, "h5clear") {
+    if let Some(h5clear) = common::h5_tool("h5clear") {
         run(h5clear, &["-s", path], "h5clear -s");
     }
 }
@@ -219,7 +197,7 @@ fn a_file_created_at_earliest_is_the_classic_generation() {
 /// cannot make — a version-1 header has no signature to look for.
 #[test]
 fn libhdf5_reads_a_file_created_at_earliest() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("libhdf5_reads");
     let file = earliest(&path);
     file.new_dataset::<i32>()
@@ -258,7 +236,7 @@ fn libhdf5_reads_a_file_created_at_earliest() {
          \x20   v = h5py.h5o.get_info(f[path].id).hdr.version\n\
          \x20   assert v == 1, (path, v)\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -269,7 +247,7 @@ fn libhdf5_reads_a_file_created_at_earliest() {
 /// stops libhdf5 finding a name rather than stopping it opening the file.
 #[test]
 fn every_group_created_at_earliest_stores_its_links_in_a_symbol_table() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("symtab_groups");
     let file = earliest(&path);
     let wide = file.create_group("wide").unwrap();
@@ -299,7 +277,7 @@ fn every_group_created_at_earliest_stores_its_links_in_a_symbol_table() {
          \x20   v = h5py.h5o.get_info(f[path].id).hdr.version\n\
          \x20   assert v == 1, (path, v)\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -315,7 +293,7 @@ fn every_group_created_at_earliest_stores_its_links_in_a_symbol_table() {
 /// symbol-table root here pin.
 #[test]
 fn a_group_holding_an_external_link_converts_to_link_messages() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let dir = tmp("external_link").with_extension("d");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("f.h5");
@@ -391,7 +369,7 @@ fn a_group_holding_an_external_link_converts_to_link_messages() {
          assert list(f['crossing/shortcut'][...]) == [0, 1, 2, 3]\n\
          assert list(f['plain/beta'][...]) == [7, 8]\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
 
     // And this crate reads its own file back the same way.
     let reopened = H5File::open(&path).unwrap();
@@ -425,7 +403,7 @@ fn a_group_holding_an_external_link_converts_to_link_messages() {
 /// and would not complain about a wrong one.
 #[test]
 fn a_group_holding_a_non_ascii_name_converts_to_link_messages() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("nonascii_names");
     let file = earliest(&path);
     file.new_dataset::<i32>()
@@ -501,7 +479,7 @@ fn a_group_holding_a_non_ascii_name_converts_to_link_messages() {
          assert list(f['그룹/inner'][...]) == [7, 8]\n\
          assert list(f['ascii_only/inner'][...]) == [7, 8]\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
 
     let reopened = H5File::open(&path).unwrap();
     let mut names = reopened.root_group().link_names().unwrap();
@@ -561,7 +539,7 @@ fn a_converted_group_stays_in_link_messages_after_the_link_is_deleted() {
             );
         }
         drop(file);
-        if let Some(py) = python() {
+        if let Some(py) = &python() {
             read_with_h5py(
                 py,
                 p,
@@ -589,7 +567,7 @@ fn a_converted_group_stays_in_link_messages_after_the_link_is_deleted() {
 /// node.
 #[test]
 fn a_chunked_dataset_created_at_earliest_uses_the_version_1_btree() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("chunked");
     let file = earliest(&path);
     let line: Vec<i32> = (0..64).collect();
@@ -634,7 +612,7 @@ fn a_chunked_dataset_created_at_earliest_uses_the_version_1_btree() {
          for name in ('chunky', 'plane', 'wide'):\n\
          \x20   assert f[name].id.get_create_plist().get_layout() == h5py.h5d.CHUNKED\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
 
     let back = H5File::open(&path).unwrap();
     assert_eq!(
@@ -653,7 +631,7 @@ fn a_chunked_dataset_created_at_earliest_uses_the_version_1_btree() {
 #[test]
 #[cfg(feature = "deflate")]
 fn a_filtered_dataset_created_at_earliest_gets_a_version_1_pipeline() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("filtered");
     let file = earliest(&path);
     let ramp: Vec<i32> = (0..64).collect();
@@ -709,7 +687,7 @@ fn a_filtered_dataset_created_at_earliest_gets_a_version_1_pipeline() {
          assert f['sh'].shuffle is True and f['sh'].compression is None\n\
          assert f['shgz'].compression == 'gzip' and f['shgz'].shuffle is True\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
 
     let back = H5File::open(&path).unwrap();
     assert_eq!(
@@ -726,7 +704,7 @@ fn a_filtered_dataset_created_at_earliest_gets_a_version_1_pipeline() {
 /// tree takes keys past the extent it was created with.
 #[test]
 fn an_unlimited_dataset_created_at_earliest_stays_on_the_version_1_btree() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("unlimited");
     let file = earliest(&path);
     let ds = file
@@ -750,7 +728,7 @@ fn an_unlimited_dataset_created_at_earliest_stays_on_the_version_1_btree() {
          assert f['growing'].maxshape == (None,), f['growing'].maxshape\n\
          assert list(f['growing'][...]) == list(range(16)), list(f['growing'][...])\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -1053,7 +1031,7 @@ fn a_classic_dual_fill_message_dataset_reads_back_one_user_fill_value() {
     );
     file.close().unwrap();
 
-    if let Some(py) = python() {
+    if let Some(py) = &python() {
         read_with_h5py(
             py,
             &path,
@@ -1162,11 +1140,10 @@ fn a_one_chunk_shape_created_at_earliest_takes_the_btree_not_the_single_chunk_in
 /// otherwise select the single-chunk index.
 #[test]
 fn a_one_chunk_shape_appended_to_a_classic_file_takes_the_btree() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("one_chunk_append");
-    run(
-        py,
-        &[
+    common::run_python(py, |c| {
+        c.args([
             "-c",
             &format!(
                 "import h5py, numpy as np\n\
@@ -1174,9 +1151,8 @@ fn a_one_chunk_shape_appended_to_a_classic_file_takes_the_btree() {
                  \x20   f['seed'] = np.arange(4, dtype='<i4')\n",
                 path.to_str().unwrap()
             ),
-        ],
-        "h5py seed file",
-    );
+        ])
+    });
     assert_eq!(superblock_version(&path), 0);
 
     let vals: Vec<i32> = (0..16).collect();
@@ -1208,7 +1184,7 @@ fn a_one_chunk_shape_appended_to_a_classic_file_takes_the_btree() {
          assert list(f['one'][...]) == list(range(16)), list(f['one'][...])\n\
          assert list(f['seed'][...]) == [0, 1, 2, 3]\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -1217,7 +1193,7 @@ fn a_one_chunk_shape_appended_to_a_classic_file_takes_the_btree() {
 /// version-0 one at the end of the block.
 #[test]
 fn a_userblock_holds_a_file_created_at_earliest() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("userblock");
     let file = H5File::options()
         .libver(LibverBound::Earliest)
@@ -1240,7 +1216,7 @@ fn a_userblock_holds_a_file_created_at_earliest() {
         "assert list(f['alpha'][...]) == [1, 2, 3, 4]\n\
          assert f.userblock_size == 512, f.userblock_size\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -1249,7 +1225,7 @@ fn a_userblock_holds_a_file_created_at_earliest() {
 /// and comes back a version-0 file after two more sessions.
 #[test]
 fn a_file_created_at_earliest_reopens_and_takes_appends() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("reopen");
     let file = earliest(&path);
     file.new_dataset::<i32>()
@@ -1290,7 +1266,7 @@ fn a_file_created_at_earliest_reopens_and_takes_appends() {
          assert list(f['beta'][...]) == [4, 5]\n\
          assert list(f['later/gamma'][...]) == list(range(8))\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -1316,7 +1292,7 @@ fn shared_messages_raise_only_the_superblock_of_a_file_asking_for_earliest() {
     use rust_hdf5::format::messages::{MSG_ATTRIBUTE, MSG_DATASPACE, MSG_DATATYPE};
     use rust_hdf5::format::sohm::type_flag;
 
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("sohm");
     let types = type_flag(MSG_DATATYPE).unwrap()
         | type_flag(MSG_DATASPACE).unwrap()
@@ -1403,7 +1379,7 @@ fn shared_messages_raise_only_the_superblock_of_a_file_asking_for_earliest() {
          \x20   present = h5py.h5o.get_info(f[p].id).hdr.mesg.present\n\
          \x20   assert present & (1 << 0x11), p\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -1506,7 +1482,7 @@ fn a_creation_order_object_at_earliest_keeps_version_1_attributes() {
         }
     }
 
-    if let Some(py) = python() {
+    if let Some(py) = &python() {
         read_with_h5py(
             py,
             &path,
@@ -1517,7 +1493,7 @@ fn a_creation_order_object_at_earliest_keeps_version_1_attributes() {
              \x20   assert list(d.attrs) == ['%s%d' % (n, i) for i in range(k)], list(d.attrs)\n\
              \x20   assert [int(v) for v in d.attrs.values()] == list(range(k))\n",
         );
-        libhdf5_tools_accept(py, &path);
+        libhdf5_tools_accept(&path);
     }
     let _ = std::fs::remove_file(&path);
 }
@@ -1565,14 +1541,14 @@ fn an_attribute_sharing_its_fields_at_earliest_is_version_2() {
             "{label}: {versions:?}"
         );
 
-        if let Some(py) = python() {
+        if let Some(py) = &python() {
             read_with_h5py(
                 py,
                 &path,
                 "for n in ('alpha', 'beta'):\n\
                  \x20   assert list(f[n].attrs['gain']) == [0.5, 1.5, 2.5], n\n",
             );
-            libhdf5_tools_accept(py, &path);
+            libhdf5_tools_accept(&path);
         }
         let _ = std::fs::remove_file(&path);
     }
@@ -1594,7 +1570,7 @@ fn a_virtual_dataset_in_a_file_created_at_earliest_raises_only_its_layout_messag
     use rust_hdf5::format::messages::data_layout::DataLayoutMessage;
     use rust_hdf5::Selection;
 
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let dir = tmp("virtual").with_extension("d");
     std::fs::create_dir_all(&dir).unwrap();
     let path = dir.join("f.h5");
@@ -1661,7 +1637,7 @@ fn a_virtual_dataset_in_a_file_created_at_earliest_raises_only_its_layout_messag
          \x20   v = h5py.h5o.get_info(f[path].id).hdr.version\n\
          \x20   assert v == 1, (path, v)\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

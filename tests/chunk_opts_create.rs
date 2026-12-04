@@ -10,11 +10,11 @@
 
 #![cfg(feature = "deflate")]
 
+pub mod common;
+
 use rust_hdf5::{H5File, LibverBound};
 
 const LAYOUTS: &str = "tests/fixtures/layout_messages.py";
-const H5PY_1_14: &str = "/home/stevek/micromamba/envs/tomo/bin/python";
-const H5PY_2_0: &str = "/home/stevek/micromamba/envs/h5py316/bin/python";
 
 /// Each low bound, the twin libhdf5 made at it, and whether libhdf5 1.14.6
 /// reads it (2.0's latest row stores a filtered layout at version 5).
@@ -82,30 +82,18 @@ fn create(path: &std::path::Path, bound: LibverBound, write: bool) {
     file.close().unwrap();
 }
 
-fn python(py: &str, args: &[&str]) -> String {
-    let out = std::process::Command::new(py)
-        .arg("-I")
-        .args(args)
-        .output()
-        .expect("failed to spawn python");
-    assert!(
-        out.status.success(),
-        "{py}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap()
+fn python(py: &std::path::Path, args: &[&str]) -> String {
+    common::run_python(py, |c| c.args(args))
 }
 
-fn present(py: &str) -> bool {
-    let here = std::path::Path::new(py).exists();
-    if !here {
-        eprintln!("skipping {py}: not present");
-    }
-    here
+/// Whether `py`'s h5py runs on libhdf5 1.x, which cannot read the version-5
+/// layout message 2.0's latest row stores.
+fn on_libhdf5_1(py: &std::path::Path) -> bool {
+    common::libhdf5_version(py).starts_with("1.")
 }
 
 /// Each dataset's layout message as hex, its index address zeroed.
-fn layouts(py: &str, path: &str) -> Vec<(String, String)> {
+fn layouts(py: &std::path::Path, path: &str) -> Vec<(String, String)> {
     let mut args = vec![LAYOUTS, path];
     args.extend(DATASETS.map(|d| d.0));
     let json = python(py, &args);
@@ -137,7 +125,12 @@ fn layouts(py: &str, path: &str) -> Vec<(String, String)> {
 
 #[test]
 fn each_layout_matches_its_libhdf5_twin() {
-    let Some(py) = [H5PY_2_0, H5PY_1_14].into_iter().find(|p| present(p)) else {
+    let pythons = common::pythons("the libhdf5 twin comparison");
+    let Some(py) = pythons
+        .iter()
+        .find(|py| !on_libhdf5_1(py))
+        .or(pythons.first())
+    else {
         return;
     };
     for (bound, twin, _) in BOUNDS {
@@ -177,12 +170,18 @@ fn libhdf5_reads_what_the_builder_wrote() {
     let expect = DATASETS
         .map(|(name, _, _, deflate, _)| format!("\"{name}\": [{}]", deflate as u8))
         .join(", ");
+    let readers: Vec<_> = common::pythons("the libhdf5 read-back")
+        .into_iter()
+        .map(|py| {
+            let old = on_libhdf5_1(&py);
+            (py, old)
+        })
+        .collect();
     for (bound, _, old_reads) in BOUNDS {
         let ours = Scratch::new(&format!("read_{bound:?}"));
         create(&ours.0, bound, true);
-        let readers = [(H5PY_1_14, old_reads), (H5PY_2_0, true)];
-        for (py, reads) in readers {
-            if reads && present(py) {
+        for (py, old) in &readers {
+            if old_reads || !old {
                 python(
                     py,
                     &[
@@ -221,10 +220,8 @@ with h5py.File(sys.argv[1], "w") as f:
 #[test]
 fn a_layout_that_is_not_chunked_is_refused() {
     let ours = Scratch::new("refused");
-    for py in [H5PY_1_14, H5PY_2_0] {
-        if present(py) {
-            python(py, &["-c", NO_SCALAR_CHUNK_OPTS, ours.0.to_str().unwrap()]);
-        }
+    for py in common::pythons("the libhdf5 chunk-options check") {
+        python(&py, &["-c", NO_SCALAR_CHUNK_OPTS, ours.0.to_str().unwrap()]);
     }
     let file = H5File::create(&ours.0).unwrap();
     let contiguous = file

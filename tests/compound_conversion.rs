@@ -38,7 +38,7 @@ struct Xy {
     y: f64,
 }
 
-impl H5Type for Xy {
+unsafe impl H5Type for Xy {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::Compound {
             size: 16,
@@ -61,7 +61,7 @@ struct Xyz {
     pad: [u8; 6],
 }
 
-impl H5Type for Xyz {
+unsafe impl H5Type for Xyz {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::Compound {
             size: 24,
@@ -85,7 +85,7 @@ struct Outer {
     pad: [u8; 6],
 }
 
-impl H5Type for Outer {
+unsafe impl H5Type for Outer {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::Compound {
             size: 24,
@@ -179,6 +179,25 @@ fn a_virtual_source_converts_to_the_virtual_compound_as_libhdf5_does() {
     }
 }
 
+/// What a typed write stores for `name`: libhdf5's bytes, except where
+/// libhdf5 copies the caller's `pad`, 0xaa, into 4..8 of each element
+/// written, whole on its no-op path (H5Dio.c:1105 at eeba6ab8) or in
+/// `H5T__conv_struct`'s subset copy (H5Tconv_compound.c:823-833). The crate
+/// reads no byte `T::hdf5_type()` leaves undescribed, so it stores zeros there.
+fn written(fx: &H5File, name: &str) -> Vec<u8> {
+    let ds = fx.dataset(name).unwrap();
+    let mut want = ds.read_raw_bytes().unwrap();
+    let (prefix, pair) = name.split_once('_').unwrap();
+    if ["xy_as_xy_decl", "xy_as_xyz", "xyz_as_xy"].contains(&pair) {
+        let from = if prefix == "s" { 2 } else { 0 };
+        for element in want.chunks_exact_mut(ds.element_size()).skip(from) {
+            assert_eq!(element[4..8], [0xaa; 4], "{name}");
+            element[4..8].fill(0);
+        }
+    }
+    want
+}
+
 #[test]
 fn a_typed_write_converts_into_the_stored_compound_as_libhdf5_does() {
     let fx = H5File::open(FIXTURE).unwrap();
@@ -197,7 +216,7 @@ fn a_typed_write_converts_into_the_stored_compound_as_libhdf5_does() {
     for name in names {
         assert_eq!(
             out.dataset(&name).unwrap().read_raw_bytes().unwrap(),
-            fx.dataset(&name).unwrap().read_raw_bytes().unwrap(),
+            written(&fx, &name),
             "{name}"
         );
     }

@@ -17,7 +17,7 @@ const FIXTURE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/be_co
 #[repr(transparent)]
 struct Element<const N: usize>([u8; N]);
 
-impl<const N: usize> H5Type for Element<N> {
+unsafe impl<const N: usize> H5Type for Element<N> {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::Opaque {
             size: N as u32,

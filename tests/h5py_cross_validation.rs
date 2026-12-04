@@ -1,9 +1,13 @@
 //! Cross-validation against h5py / libhdf5.
 //!
 //! Each test writes a file with rust-hdf5's public API and reads it back with
-//! h5py to confirm the bytes are standard-tool readable. The interpreter comes
-//! from `RUST_HDF5_TEST_PYTHON`, falling back to the pinned path; the tests
-//! skip (pass) when neither is present, so CI without h5py is green.
+//! h5py to confirm the bytes are standard-tool readable. The interpreter is
+//! the first `common::pythons` finds; the tests skip (pass) when none is
+//! present, so CI without h5py is green.
+
+pub mod common;
+
+use std::path::{Path, PathBuf};
 
 use rust_hdf5::types::VarLenUnicode;
 use rust_hdf5::{
@@ -11,32 +15,8 @@ use rust_hdf5::{
     PointSelection, Reference, RegularHyperslab, Selection,
 };
 
-/// Interpreters tried in order when `RUST_HDF5_TEST_PYTHON` is unset. The
-/// second is the same environment the parity oracle pins
-/// (`oracle/run.py::DEFAULT_PYTHON`), so a checkout that can run the oracle can
-/// run these cross-checks too.
-const TEST_PYTHONS: [&str; 2] = [
-    "/Users/stevek/mamba/envs/bs2026.1/bin/python",
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-];
-
-fn python() -> Option<&'static str> {
-    static PY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    PY.get_or_init(|| {
-        let candidates: Vec<String> = match std::env::var("RUST_HDF5_TEST_PYTHON") {
-            Ok(p) => vec![p],
-            Err(_) => TEST_PYTHONS.iter().map(|p| p.to_string()).collect(),
-        };
-        let found = candidates
-            .iter()
-            .find(|c| std::path::Path::new(c).exists())
-            .cloned();
-        if found.is_none() {
-            eprintln!("skipping h5py cross-check: none of {candidates:?} present");
-        }
-        found
-    })
-    .as_deref()
+fn python() -> Option<PathBuf> {
+    common::pythons("h5py cross-check").into_iter().next()
 }
 
 fn tmp(name: &str) -> std::path::PathBuf {
@@ -54,52 +34,34 @@ fn tmp(name: &str) -> std::path::PathBuf {
 /// Run `body` (top-level python statements) with the file already opened as
 /// `f` in read mode. A non-zero exit (e.g. a failed `assert`) fails the test;
 /// python's traceback is inherited to the test's stderr.
-fn read_back_with_h5py(py: &str, path: &std::path::Path, body: &str) {
+fn read_back_with_h5py(py: &Path, path: &std::path::Path, body: &str) {
     let script = format!(
         "import h5py, numpy as np, sys\nf = h5py.File(r'{}', 'r')\n{}",
         path.display(),
         body
     );
-    let status = std::process::Command::new(py)
-        .arg("-c")
-        .arg(&script)
-        .status()
-        .expect("failed to spawn python");
-    assert!(
-        status.success(),
-        "h5py cross-check failed for {}",
-        path.display()
-    );
+    common::run_python(py, |c| c.arg("-c").arg(&script));
 }
 
 /// `read_back_with_h5py`, but returning `body`'s stdout instead of only
 /// checking the exit status — for a check that needs h5py's own computed
 /// answer (a stepped slice, a fancy-indexed pick, `read_direct_chunk`) rather
 /// than one a Rust-side formula can stand in for.
-fn capture_from_h5py(py: &str, path: &std::path::Path, body: &str) -> String {
+fn capture_from_h5py(py: &Path, path: &std::path::Path, body: &str) -> String {
     let script = format!(
         "import h5py, numpy as np, sys\nf = h5py.File(r'{}', 'r')\n{}",
         path.display(),
         body
     );
-    let out = std::process::Command::new(py)
-        .arg("-c")
-        .arg(&script)
-        .output()
-        .expect("failed to spawn python");
-    assert!(
-        out.status.success(),
-        "h5py cross-check failed for {}: {}",
-        path.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
+    common::run_python(py, |c| c.arg("-c").arg(&script))
+        .trim()
+        .to_string()
 }
 
 /// Run `body` (top-level python statements) with a fresh file opened as `f` in
 /// write mode. The body should populate `f` and is followed by `f.close()`. A
 /// non-zero exit fails the test.
-fn write_with_h5py(py: &str, path: &std::path::Path, body: &str) {
+fn write_with_h5py(py: &Path, path: &std::path::Path, body: &str) {
     write_with_h5py_libver(py, path, None, body);
 }
 
@@ -109,7 +71,7 @@ fn write_with_h5py(py: &str, path: &std::path::Path, body: &str) {
 /// attribute storage only exists there, and h5py's default lower bound is
 /// `earliest`, which pins the header to version 1.
 fn write_with_h5py_libver(
-    py: &str,
+    py: &Path,
     path: &std::path::Path,
     libver: Option<&str>,
     body: &str,
@@ -124,25 +86,16 @@ fn write_with_h5py_libver(
         libver_arg,
         body
     );
-    let out = std::process::Command::new(py)
-        .arg("-c")
-        .arg(&script)
-        .output()
-        .expect("failed to spawn python");
-    assert!(
-        out.status.success(),
-        "h5py write failed for {}: {}",
-        path.display(),
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8_lossy(&out.stdout).trim().to_string()
+    common::run_python(py, |c| c.arg("-c").arg(&script))
+        .trim()
+        .to_string()
 }
 
 /// F1: a vlen-string dataset created via the group helper returns a handle, so
 /// attributes attach to it; the dataset and its attributes are h5py-readable.
 #[test]
 fn f1_vlen_dataset_with_attrs_readable_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("f1_vlen_attr");
     {
         let file = H5File::create(&path).unwrap();
@@ -189,7 +142,7 @@ fn f1_vlen_dataset_with_attrs_readable_by_h5py() {
 /// shape reads back as a 2-D array.
 #[test]
 fn f1b_vlen_string_scalar_and_2d_readable_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("f1b_vlen_nd");
     {
         let file = H5File::create(&path).unwrap();
@@ -219,7 +172,7 @@ fn f1b_vlen_string_scalar_and_2d_readable_by_h5py() {
 #[test]
 fn f2_runtime_compound_readable_by_h5py() {
     use rust_hdf5::types::{CompoundType, H5Type};
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("f2_compound");
     // 12-byte packed compound: {id: i32 @0, val: f64 @4}. No matching Rust
     // primitive carrier exists, so this exercises the carrier-agnostic path.
@@ -264,7 +217,7 @@ fn f2_runtime_compound_readable_by_h5py() {
 /// h5py as a vlen `uint8` dataset, element for element.
 #[test]
 fn f3_vlen_bytes_written_by_rust_read_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("f3_bytes_rw");
     let items: [&[u8]; 4] = [b"abc", b"", &[0u8, 1, 2, 255], b"hi"];
     {
@@ -287,7 +240,7 @@ fn f3_vlen_bytes_written_by_rust_read_by_h5py() {
 /// rust-hdf5's `read_vlen_bytes`, element for element.
 #[test]
 fn f3_vlen_bytes_written_by_h5py_read_by_rust() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("f3_bytes_wr");
     write_with_h5py(
         py,
@@ -312,7 +265,7 @@ fn f3_vlen_bytes_written_by_h5py_read_by_rust() {
 /// on a dataset, a group, and the root group.
 #[test]
 fn c_vlen_string_attrs_readable_as_str_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("c_vlen_attrs");
     {
         let file = H5File::create(&path).unwrap();
@@ -354,7 +307,7 @@ fn c_vlen_string_attrs_readable_as_str_by_h5py() {
 /// ones — on the root group, a sub-group, and a dataset.
 #[test]
 fn arr_string_and_numeric_array_attrs_readable_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("arr_array_attrs");
     {
         let file = H5File::create(&path).unwrap();
@@ -408,7 +361,7 @@ fn arr_string_and_numeric_array_attrs_readable_by_h5py() {
 /// numpy arrays with the exact multi-dimensional shape and row-major values.
 #[test]
 fn nd_numeric_array_attrs_readable_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("nd_array_attrs");
     {
         let file = H5File::create(&path).unwrap();
@@ -451,7 +404,7 @@ fn nd_numeric_array_attrs_readable_by_h5py() {
 /// shape, row-major `str` values, and a vlen-string dtype.
 #[test]
 fn nd_string_array_attrs_readable_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("nd_string_array_attrs");
     {
         let file = H5File::create(&path).unwrap();
@@ -502,7 +455,7 @@ fn nd_string_array_attrs_readable_by_h5py() {
 #[cfg(feature = "deflate")]
 #[test]
 fn a_autochunk_deflate_readable_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("a_autochunk");
     let data: Vec<i32> = (0..8).collect();
     {
@@ -533,7 +486,7 @@ fn a_autochunk_deflate_readable_by_h5py() {
 #[cfg(feature = "deflate")]
 #[test]
 fn b_multichunk_deflate_readable_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("b_multichunk");
     let data: Vec<i32> = (0..35).collect(); // 7 x 5 row-major
     {
@@ -565,7 +518,7 @@ fn b_multichunk_deflate_readable_by_h5py() {
 /// chunks it never touches, which must come back as the fill value.
 #[test]
 fn cs1_chunked_write_slice_readable_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("cs1_chunk_slice");
     {
         let file = H5File::create(&path).unwrap();
@@ -605,7 +558,7 @@ fn cs1_chunked_write_slice_readable_by_h5py() {
 #[cfg(feature = "deflate")]
 #[test]
 fn cs2_filtered_chunked_write_slice_readable_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("cs2_filtered_slice");
     // Incompressible patch: a scrambled sequence, not a run of small ints.
     let noise: Vec<i32> = (0..4u32)
@@ -653,7 +606,7 @@ fn cs2_filtered_chunked_write_slice_readable_by_h5py() {
 /// chunk. With records left in insertion order, h5py reads back mostly fill.
 #[test]
 fn bt2_1_out_of_order_chunk_writes_readable_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("bt2_order");
     let chunk = |vals: [i32; 6]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
     {
@@ -695,7 +648,7 @@ fn bt2_1_out_of_order_chunk_writes_readable_by_h5py() {
 #[cfg(feature = "deflate")]
 #[test]
 fn bt2_2_compressed_multi_unlimited_readable_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("bt2_filtered");
     {
         let file = H5File::create(&path).unwrap();
@@ -741,7 +694,7 @@ fn bt2_5_direct_chunk_write_mask_honored_by_h5py() {
     use flate2::{write::ZlibEncoder, Compression};
     use std::io::Write;
 
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("bt2_direct");
     let bytes = |vals: [i32; 4]| -> Vec<u8> { vals.iter().flat_map(|v| v.to_le_bytes()).collect() };
     let deflate = |raw: &[u8]| -> Vec<u8> {
@@ -793,7 +746,7 @@ fn bt2_5_direct_chunk_write_mask_honored_by_h5py() {
 /// lose every record beyond the first.
 #[test]
 fn bt2_3_multi_node_tree_readable_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("bt2_multinode");
     // 24-byte records, so a leaf holds (2048 - 10) / 24 = 84. A 20x20 extent in
     // 2x2 chunks is 100 of them.
@@ -834,7 +787,7 @@ fn bt2_3_multi_node_tree_readable_by_h5py() {
 /// misparses every pointer after the first.
 #[test]
 fn bt2_4_depth_two_tree_readable_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("bt2_depth2");
     // 1x1 chunks: 73 * 73 = 5329 records, past the 61 + 62 * 84 = 5269 a
     // depth-1 tree holds.
@@ -881,7 +834,7 @@ fn bt2_4_depth_two_tree_readable_by_h5py() {
 /// value written before and after the extends.
 #[test]
 fn fa_growable_max_shape_readable_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("fa_growable_max");
     {
         let file = H5File::create(&path).unwrap();
@@ -922,7 +875,7 @@ fn fa_growable_max_shape_readable_by_h5py() {
 /// 4096 bytes and the one that forced the extension.
 #[test]
 fn extended_vlen_collection_readable_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("extended_gcol");
     let big = "x".repeat(5000);
     {
@@ -947,7 +900,7 @@ fn extended_vlen_collection_readable_by_h5py() {
 /// `open_append` — reads back exactly through h5py.
 #[test]
 fn fa_paged_reopened_write_readable_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("fa_paged_reopen");
     let n = 1200usize;
     {
@@ -988,7 +941,7 @@ fn fa_paged_reopened_write_readable_by_h5py() {
 /// values read back, page-1 elements read as fill.
 #[test]
 fn fa_paged_written_by_h5py_readable_by_rust() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("fa_paged_from_h5py");
     write_with_h5py(
         py,
@@ -1014,7 +967,7 @@ fn fa_paged_written_by_h5py_readable_by_rust() {
 /// the remaining chunks, and h5py reads the completed array back.
 #[test]
 fn fa_paged_written_by_h5py_completed_by_rust() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("fa_paged_complete");
     write_with_h5py(
         py,
@@ -1056,7 +1009,7 @@ fn fa_paged_written_by_h5py_completed_by_rust() {
 #[cfg(feature = "deflate")]
 #[test]
 fn libver_latest_v5_layout_write_and_hdf5_1x_rejection() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let data: Vec<i32> = (0..35).collect(); // 7 x 5 row-major
     let path_v4 = tmp("layout_default_v4");
     let path_v5 = tmp("layout_optin_v5");
@@ -1106,12 +1059,7 @@ fn libver_latest_v5_layout_write_and_hdf5_1x_rejection() {
          assert np.array_equal(v, np.arange(35).reshape(7, 5)), v\n",
         path_v5.display()
     );
-    let status = std::process::Command::new(py)
-        .arg("-c")
-        .arg(&script)
-        .status()
-        .expect("failed to spawn python");
-    assert!(status.success(), "v5 layout check failed for {path_v5:?}");
+    common::run_python(py, |c| c.arg("-c").arg(&script));
 
     std::fs::remove_file(&path_v4).ok();
     std::fs::remove_file(&path_v5).ok();
@@ -1122,7 +1070,7 @@ fn libver_latest_v5_layout_write_and_hdf5_1x_rejection() {
 /// rust-hdf5 converts on read, including the checked-overflow error path.
 #[test]
 fn numeric_conversion_reads_from_h5py_written_file() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("numeric_conv");
     write_with_h5py(
         py,
@@ -1179,7 +1127,7 @@ fn numeric_conversion_reads_from_h5py_written_file() {
 /// `f16`, so `read_numeric_as` is the typed path.
 #[test]
 fn float16_from_h5py_reads_as_f32() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("float16");
     write_with_h5py(
         py,
@@ -1219,7 +1167,7 @@ fn float16_from_h5py_reads_as_f32() {
 fn v4_datatype_message_from_h5py_is_readable() {
     use rust_hdf5::format::messages::datatype::DatatypeMessage;
 
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("dtype_v4");
     write_with_h5py(
         py,
@@ -1270,7 +1218,7 @@ fn v4_datatype_message_from_h5py_is_readable() {
 fn opaque_and_bitfield_from_h5py_are_readable() {
     use rust_hdf5::format::messages::datatype::{BitPad, ByteOrder, DatatypeMessage};
 
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("opaque_bitfield");
     write_with_h5py(
         py,
@@ -1333,7 +1281,7 @@ fn opaque_and_bitfield_from_h5py_are_readable() {
 fn v2_compound_from_h5py_decodes_member_offsets() {
     use rust_hdf5::format::messages::datatype::DatatypeMessage;
 
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("v2_compound");
     write_with_h5py(
         py,
@@ -1389,7 +1337,7 @@ fn v2_compound_from_h5py_decodes_member_offsets() {
 /// strict), refuse a big-endian one, and `read_numeric_as` must convert it.
 #[test]
 fn attr_numeric_reads_from_h5py_written_file() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("attr_numeric");
     write_with_h5py(
         py,
@@ -1416,7 +1364,7 @@ fn attr_numeric_reads_from_h5py_written_file() {
 /// libhdf5 accepts.
 #[test]
 fn shrunk_and_regrown_dataset_reads_fill_via_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("shrink_prune");
     {
         let file = H5File::create(&path).unwrap();
@@ -1451,7 +1399,7 @@ fn shrunk_and_regrown_dataset_reads_fill_via_h5py() {
 /// per-element collection address is all it needs.
 #[test]
 fn spilled_vlen_batch_readable_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("vlen_spill");
     {
         let file = H5File::create(&path).unwrap();
@@ -1477,7 +1425,7 @@ fn spilled_vlen_batch_readable_by_h5py() {
 /// block.
 #[test]
 fn packed_shared_collection_readable_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("vlen_packed");
     {
         let file = H5File::create(&path).unwrap();
@@ -1511,7 +1459,7 @@ fn packed_shared_collection_readable_by_h5py() {
 /// bounds.
 #[test]
 fn dense_attributes_written_by_h5py_read_by_rust() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("attrs_dense");
     write_with_h5py_libver(
         py,
@@ -1561,7 +1509,7 @@ fn dense_attributes_written_by_h5py_read_by_rust() {
 /// than the small dense attributes above.
 #[test]
 fn huge_dense_attribute_written_by_h5py_read_by_rust() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("attr_huge");
     write_with_h5py_libver(
         py,
@@ -1592,7 +1540,7 @@ fn huge_dense_attribute_written_by_h5py_read_by_rust() {
 /// asked to change.
 #[test]
 fn rust_append_preserves_h5py_dense_attributes() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("dense_append");
     write_with_h5py_libver(
         py,
@@ -1637,7 +1585,7 @@ fn rust_append_preserves_h5py_dense_attributes() {
 /// which libhdf5 asserts (`ainfo.nattrs > 0`) whenever the message is present.
 #[test]
 fn object_header_attribute_count_matches_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("nattrs_hdr");
     {
         let file = H5File::create(&path).unwrap();
@@ -1687,7 +1635,7 @@ fn object_header_attribute_count_matches_h5py() {
 /// to it.
 #[test]
 fn ainfo_survives_a_dirty_rewrite() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("ainfo_dirty_rewrite");
     write_with_h5py_libver(
         py,
@@ -1818,7 +1766,7 @@ fn now_seconds() -> u32 {
 /// compact storage.
 #[test]
 fn an_oversized_attribute_spills_the_object_to_dense_storage() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("attr_oversized");
     let big: Vec<i32> = (0..25600).collect();
     {
@@ -1875,7 +1823,7 @@ fn an_oversized_attribute_spills_the_object_to_dense_storage() {
 /// and the root group carries the same rule.
 #[test]
 fn past_max_compact_the_link_set_goes_dense() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("links_dense_count");
     {
         let file = H5File::create(&path).unwrap();
@@ -1949,7 +1897,7 @@ fn past_max_compact_the_link_set_goes_dense() {
 /// something tries to open it.
 #[test]
 fn soft_links_read_back_through_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("link_soft");
     {
         let file = H5File::create(&path).unwrap();
@@ -2013,7 +1961,7 @@ fn soft_links_read_back_through_h5py() {
 /// is normalized on the way in, the way `H5Lcreate_external` normalizes it.
 #[test]
 fn external_links_read_back_through_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("link_external");
     let target = path.with_file_name(format!(
         "{}_ext.h5",
@@ -2099,7 +2047,7 @@ fn external_links_read_back_through_h5py() {
 /// value intact.
 #[test]
 fn soft_links_take_part_in_the_dense_phase_change() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("link_soft_dense");
     {
         let file = H5File::create(&path).unwrap();
@@ -2152,7 +2100,7 @@ fn soft_links_take_part_in_the_dense_phase_change() {
 /// one name and two datasets on it is `rc == 3`.
 #[test]
 fn committed_datatypes_read_back_through_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("named_datatype");
     {
         let file = H5File::create(&path).unwrap();
@@ -2233,7 +2181,7 @@ fn committed_datatypes_read_back_through_h5py() {
 /// counted, and a reopen counts the links it carried in.
 #[test]
 fn hard_link_reference_counts_read_back_through_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("hard_link_rc");
     {
         let file = H5File::create(&path).unwrap();
@@ -2283,7 +2231,7 @@ fn hard_link_reference_counts_read_back_through_h5py() {
 #[test]
 fn a_classic_index_appended_into_a_v110_file_reads_back_in_h5py() {
     use rust_hdf5::{ChunkIndex, LibverBound};
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("earliest_in_v110");
     {
         let file = H5File::options()
@@ -2351,7 +2299,7 @@ fn a_classic_index_appended_into_a_v110_file_reads_back_in_h5py() {
 #[test]
 fn a_committed_datatype_takes_the_header_version_its_file_calls_for() {
     use rust_hdf5::LibverBound;
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     for (bound, version, nmesgs) in [
         (LibverBound::Earliest, 1u32, 1u32),
         (LibverBound::V112, 2, 2),
@@ -2395,7 +2343,7 @@ fn a_committed_datatype_takes_the_header_version_its_file_calls_for() {
 #[test]
 fn h5py_shares_a_committed_datatype_this_crate_wrote_unshared() {
     use rust_hdf5::LibverBound;
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     for bound in [LibverBound::Earliest, LibverBound::V18] {
         let path = tmp(&format!("committed_unshared_{bound:?}"));
         {
@@ -2414,12 +2362,7 @@ fn h5py_shares_a_committed_datatype_this_crate_wrote_unshared() {
              \x20   assert f['d'][()].tolist() == [0, 1]\n",
             p = path.display()
         );
-        let status = std::process::Command::new(py)
-            .arg("-c")
-            .arg(&script)
-            .status()
-            .expect("failed to spawn python");
-        assert!(status.success(), "{bound:?}: h5py sharing the type");
+        common::run_python(py, |c| c.arg("-c").arg(&script));
         let file = H5File::open(&path).unwrap();
         assert_eq!(
             file.dataset("d").unwrap().read_raw::<i32>().unwrap(),
@@ -2444,7 +2387,7 @@ fn h5py_shares_a_committed_datatype_this_crate_wrote_unshared() {
 #[test]
 fn where_an_object_records_its_times_is_its_header_version_s_business() {
     use rust_hdf5::LibverBound;
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     // (bound, tracking, root/group/type `ctime`, dataset `ctime`, any `btime`)
     for (bound, track, other_ctime, dataset_ctime, btime) in [
         (LibverBound::Earliest, true, false, true, false),
@@ -2503,7 +2446,7 @@ fn where_an_object_records_its_times_is_its_header_version_s_business() {
 /// H5Opkg.h:74) where h5py's own API turns it off.
 #[test]
 fn a_classic_dataset_keeps_its_modification_time_through_a_rewrite() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("mtime_rewrite");
     write_with_h5py(
         py,
@@ -2552,7 +2495,7 @@ fn a_classic_dataset_keeps_its_modification_time_through_a_rewrite() {
 /// crate's — is name order.
 #[test]
 fn committed_datatype_attrs_list_in_name_order() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("named_datatype_attr_order");
     write_with_h5py(
         py,
@@ -2573,7 +2516,7 @@ fn committed_datatype_attrs_list_in_name_order() {
 /// string read resolves there and not in the file the link is in.
 #[test]
 fn a_committed_datatype_attribute_reads_from_the_file_a_link_reaches() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let tgt = tmp("named_datatype_attr_tgt");
     write_with_h5py(
         py,
@@ -2605,7 +2548,7 @@ fn a_committed_datatype_attribute_reads_from_the_file_a_link_reaches() {
 /// creation property list.
 #[test]
 fn a_path_like_dataset_name_lands_in_the_group_it_names() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("path_like_names");
     {
         let file = H5File::create(&path).unwrap();
@@ -2695,7 +2638,7 @@ fn a_path_like_dataset_name_lands_in_the_group_it_names() {
 /// still under `max_man_size`, so none of them escapes to huge storage.
 #[test]
 fn a_dense_attribute_set_past_the_direct_rows_is_readable_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("heap_indirect_blocks");
     {
         let file = H5File::create(&path).unwrap();
@@ -2745,7 +2688,7 @@ fn a_dense_attribute_set_past_the_direct_rows_is_readable_by_h5py() {
 /// this crate created them rather than alphabetically.
 #[test]
 fn creation_order_tracking_is_captured_per_object() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("track_order_per_object");
     {
         let file = H5FileOptions::new()
@@ -2798,7 +2741,7 @@ fn creation_order_tracking_is_captured_per_object() {
 /// is stamped as the newest attribute and moves to the end of the order.
 #[test]
 fn overwriting_an_attribute_keeps_its_creation_index() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("attr_overwrite_corder");
     {
         let file = H5FileOptions::new()
@@ -2837,7 +2780,7 @@ fn overwriting_an_attribute_keeps_its_creation_index() {
 /// libhdf5 still iterates the twelve links in creation order.
 #[test]
 fn a_tracked_group_keeps_creation_order_through_the_phase_change() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("track_order_dense");
     {
         let file = H5FileOptions::new()
@@ -2900,7 +2843,7 @@ fn a_tracked_group_keeps_creation_order_through_the_phase_change() {
 /// stays compact, so the object next to it pins the boundary.
 #[test]
 fn past_max_compact_the_attribute_set_goes_dense() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("attr_dense_count");
     {
         let file = H5File::create(&path).unwrap();
@@ -2963,7 +2906,7 @@ fn past_max_compact_the_attribute_set_goes_dense() {
 /// touches the file, and the whole 100 KiB attribute has to survive it.
 #[test]
 fn reopen_carries_a_libhdf5_dense_root_attribute_back_out_dense() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("attr_oversized_reopen");
     write_with_h5py_libver(
         py,
@@ -3012,7 +2955,7 @@ fn reopen_carries_a_libhdf5_dense_root_attribute_back_out_dense() {
 /// reading the whole set back after each one.
 #[test]
 fn reopening_libhdf5_dense_attributes_reuses_the_heap_it_replaces() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let size_after = |sessions: usize| {
         let path = tmp(&format!("attr_dense_libhdf5_reopen_{sessions}"));
         write_with_h5py_libver(
@@ -3057,7 +3000,7 @@ fn reopening_libhdf5_dense_attributes_reuses_the_heap_it_replaces() {
 /// heap and name index it wrote, adds to it, and lays a fresh one down.
 #[test]
 fn rust_written_dense_attributes_survive_a_rust_reopen() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("attr_dense_rust_reopen");
     {
         let file = H5File::create(&path).unwrap();
@@ -3102,7 +3045,7 @@ fn rust_written_dense_attributes_survive_a_rust_reopen() {
 /// session that never mentions the group at all.
 #[test]
 fn reopen_carries_a_libhdf5_dense_group_attribute_back_out_dense() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("attr_dense_group_reopen");
     write_with_h5py_libver(
         py,
@@ -3147,7 +3090,7 @@ fn reopen_carries_a_libhdf5_dense_group_attribute_back_out_dense() {
 /// the spill to dense storage has to fire for the reopened set as well.
 #[test]
 fn attributes_set_on_a_reopened_dataset_reach_the_file() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("attr_reopen_dataset");
     write_with_h5py_libver(
         py,
@@ -3263,7 +3206,7 @@ fn retype_floats_as_time(path: &std::path::Path, expected: usize) {
 
 #[test]
 fn undecodable_attribute_is_listed_with_a_reason() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("attr_undecodable");
     write_with_h5py_libver(
         py,
@@ -3360,7 +3303,7 @@ fn undecodable_attribute_is_listed_with_a_reason() {
 /// reopen carries the set as stored.
 #[test]
 fn an_unreadable_dense_attribute_set_is_reported_on_the_object() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("attr_dense_corrupt");
     // Ten attributes on `g` cross `max_compact` (8), so libhdf5 moves them to
     // dense storage; the dataset and the root group stay compact.
@@ -3476,17 +3419,8 @@ fn an_unreadable_dense_attribute_set_is_reported_on_the_object() {
 
 /// Run `script` as-is. Needed where the file has to be created through the
 /// low-level property lists, which `h5py.File` cannot express.
-fn run_python(py: &str, script: &str) {
-    let out = std::process::Command::new(py)
-        .arg("-c")
-        .arg(script)
-        .output()
-        .expect("failed to spawn python");
-    assert!(
-        out.status.success(),
-        "python failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
+fn run_python(py: &Path, script: &str) {
+    common::run_python(py, |c| c.arg("-c").arg(script));
 }
 
 /// The creation-order policy `path`'s group at `group_path` declares on disk,
@@ -3552,7 +3486,7 @@ fn on_disk_creation_order(
 #[test]
 fn each_creation_order_subsystem_survives_a_reopen_rewrite_on_its_own() {
     use rust_hdf5::format::creation_order::CreationOrder;
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
 
     for &(name, links, attrs) in &[
         ("none", false, false),
@@ -3676,7 +3610,7 @@ fn each_creation_order_subsystem_survives_a_reopen_rewrite_on_its_own() {
 /// non-space byte.
 #[test]
 fn space_padded_string_attribute_from_h5py_reads_trimmed() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("attr_spacepad");
     write_with_h5py(
         py,
@@ -3708,7 +3642,7 @@ fn space_padded_string_attribute_from_h5py_reads_trimmed() {
 fn vlen_string_pad_from_h5py_is_decoded() {
     use rust_hdf5::format::messages::datatype::DatatypeMessage;
 
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("vstr_pad");
     write_with_h5py(
         py,
@@ -3741,7 +3675,7 @@ fn vlen_string_pad_from_h5py_is_decoded() {
 /// the image on its own.
 #[test]
 fn big_endian_datasets_from_h5py_read_as_values() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("big_endian");
     write_with_h5py(
         py,
@@ -3792,7 +3726,7 @@ fn big_endian_datasets_from_h5py_read_as_values() {
 /// layout with host-order members; its raw image stays the stored one.
 #[test]
 fn big_endian_compound_from_h5py_reads_member_by_member() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("big_endian_compound");
     write_with_h5py(
         py,
@@ -3823,7 +3757,7 @@ fn big_endian_compound_from_h5py_reads_member_by_member() {
 /// big-endian.
 #[test]
 fn big_endian_datasets_written_by_rust_read_as_values() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("big_endian_write");
     let be_i32 = DatatypeMessage::FixedPoint {
         size: 4,
@@ -3964,7 +3898,7 @@ fn big_endian_compound_is_refused_by_typed_writes() {
 /// reference, which h5py's `zeros` produces) reads back as null.
 #[test]
 fn object_references_written_by_h5py_resolve_to_paths() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("ref_object_read");
     write_with_h5py(
         py,
@@ -4008,7 +3942,7 @@ fn object_references_written_by_h5py_resolve_to_paths() {
 /// `H5Sget_select_bounds` reports for the same selection.
 #[test]
 fn region_references_written_by_h5py_report_their_bounds() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("ref_region_read");
     write_with_h5py(
         py,
@@ -4056,7 +3990,7 @@ fn region_references_written_by_h5py_report_their_bounds() {
 /// group and one to an object created after the reference was stored.
 #[test]
 fn object_references_written_by_rust_dereference_in_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("ref_object_write");
     let file = H5File::create(&path).unwrap();
     let target = file
@@ -4072,7 +4006,7 @@ fn object_references_written_by_rust_dereference_in_h5py() {
         .shape([5])
         .create("refs")
         .unwrap();
-    refs.write_object_references(&["/target", "grp", "/"])
+    refs.write_object_references(&["/target", "/grp", "/"])
         .unwrap();
     // A dataset created after the reference was stored still resolves: the
     // address is stamped in at close.
@@ -4111,7 +4045,7 @@ fn object_references_written_by_rust_dereference_in_h5py() {
 /// created after the attribute was set resolves for the same reason.
 #[test]
 fn object_reference_attributes_written_by_rust_dereference_in_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("attr_ref_object_write");
     let file = H5File::create(&path).unwrap();
     let data = file.new_dataset::<i32>().shape([4]).create("data").unwrap();
@@ -4191,7 +4125,7 @@ fn replacing_a_reference_attribute_drops_the_value_it_held() {
 /// selection the heap object carries, for a hyperslab and for a point list.
 #[test]
 fn region_references_written_by_rust_dereference_in_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("ref_region_write");
     let file = H5File::create(&path).unwrap();
     let target = file
@@ -4218,7 +4152,7 @@ fn region_references_written_by_rust_dereference_in_h5py() {
     };
     refs.write_region_references(&[
         ("/target", block(vec![0], vec![2])),
-        ("matrix", block(vec![1, 2], vec![2, 4])),
+        ("/matrix", block(vec![1, 2], vec![2, 4])),
         (
             "/matrix",
             Selection::Points(PointSelection {
@@ -4411,7 +4345,7 @@ fn the_libver_bound_picks_the_datatype_message_version() {
         }
 
         // And libhdf5 reads every one of them back.
-        if let Some(py) = python() {
+        if let Some(py) = &python() {
             read_back_with_h5py(
                 py,
                 &path,
@@ -4468,7 +4402,7 @@ fn a_dense_attribute_takes_the_datatype_version_its_file_calls_for() {
     assert_eq!(occurrences(&dt.encode_at(&ctx, LibverBound::V18)), 10);
     assert_eq!(occurrences(&dt.encode_at(&ctx, LibverBound::Earliest)), 0);
 
-    if let Some(py) = python() {
+    if let Some(py) = &python() {
         read_back_with_h5py(
             py,
             &path,
@@ -4486,7 +4420,7 @@ fn a_dense_attribute_takes_the_datatype_version_its_file_calls_for() {
 /// heap object holds the base type's own byte order.
 #[test]
 fn vlen_numeric_written_by_rust_read_typed_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
 
     let path = tmp("vlen_i32_rw");
     let a: &[i32] = &[1, 2, 3];
@@ -4534,7 +4468,7 @@ fn vlen_numeric_written_by_rust_read_typed_by_h5py() {
 /// anyone else opens.
 #[test]
 fn scaleoffset_written_by_rust_read_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     use rust_hdf5::format::messages::filter::FilterPipeline;
 
     let values: Vec<i32> = (0..64).map(|i| 1000 + (i * 37) % 500).collect();
@@ -4586,7 +4520,7 @@ fn scaleoffset_written_by_rust_read_by_h5py() {
 /// null-dataspace marker) and an `Empty` value, not a 1-element scalar.
 #[test]
 fn null_dataspace_written_by_rust_read_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("null_rw");
     {
         let file = H5File::create(&path).unwrap();
@@ -4610,7 +4544,7 @@ fn null_dataspace_written_by_rust_read_by_h5py() {
 /// AND an empty raw byte image (0 elements, not 1 as a scalar would be).
 #[test]
 fn null_dataspace_written_by_h5py_read_by_rust() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("null_wr");
     write_with_h5py(py, &path, "f['data'] = h5py.Empty('<i4')\n");
     let file = H5File::open(&path).unwrap();
@@ -4631,7 +4565,7 @@ fn null_dataspace_written_by_h5py_read_by_rust() {
 /// selection spanning multiple chunks.
 #[test]
 fn chunk_index_implicit_written_by_h5py_read_by_rust() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("chunkidx_implicit");
     write_with_h5py(
         py,
@@ -4670,7 +4604,7 @@ fn chunk_index_implicit_written_by_h5py_read_by_rust() {
 /// test.
 #[test]
 fn external_file_list_written_by_h5py_read_by_rust() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("efl_wr");
     let raw_path = path.with_extension("raw");
     let raw_bytes: Vec<u8> = (0..16i32).flat_map(|v| v.to_le_bytes()).collect();
@@ -4705,7 +4639,7 @@ fn external_file_list_written_by_h5py_read_by_rust() {
 /// a slot boundary rather than always landing in the first.
 #[test]
 fn external_file_list_written_by_rust_read_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("efl_w");
     let raw_a = path.with_extension("a.raw");
     let raw_b = path.with_extension("b.raw");
@@ -4767,7 +4701,7 @@ fn external_file_list_written_by_rust_read_by_h5py() {
 /// dataset's extent and by what the raw file physically holds.
 #[test]
 fn external_file_list_with_an_unlimited_slot_written_by_h5py_read_by_rust() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("efl_unlim");
     let raw = path.with_extension("raw");
     write_with_h5py(
@@ -4802,7 +4736,7 @@ fn external_file_list_with_an_unlimited_slot_written_by_h5py_read_by_rust() {
 /// `slot.size`), and libhdf5 must read the same bytes back out of both files.
 #[test]
 fn external_file_list_with_an_unlimited_slot_written_by_rust_read_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     use rust_hdf5::format::messages::external_file_list::UNLIMITED;
     let path = tmp("efl_unlim_w");
     let raw_a = path.with_extension("a.raw");
@@ -4860,7 +4794,7 @@ fn external_file_list_with_an_unlimited_slot_written_by_rust_read_by_h5py() {
 /// the fill value with no error at all.
 #[test]
 fn external_file_list_survives_a_header_rewrite() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("efl_reopen");
     let raw = path.with_extension("raw");
     {
@@ -4913,7 +4847,7 @@ fn external_file_list_survives_a_header_rewrite() {
 /// not by this test.
 #[test]
 fn vds_full_extent_cross_file_mapping_readable_by_rust() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("vds_full");
     let src_path = path.with_file_name(format!(
         "{}_src.h5",
@@ -4955,7 +4889,7 @@ fn vds_full_extent_cross_file_mapping_readable_by_rust() {
 /// wire form (see `src/format/selection.rs`), not the REGULAR-flag form.
 #[test]
 fn vds_partial_hyperslab_mapping_with_fill_value_readable_by_rust() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("vds_partial");
     let src_path = path.with_file_name(format!(
         "{}_src.h5",
@@ -5004,7 +4938,7 @@ fn vds_partial_hyperslab_mapping_with_fill_value_readable_by_rust() {
 /// libhdf5 reads it without complaint, so the crate must too.
 #[test]
 fn vds_mapping_whose_sides_decompose_differently_readable_by_rust() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("vds_split");
     let src_path = path.with_file_name(format!(
         "{}_src.h5",
@@ -5058,7 +4992,7 @@ fn vds_mapping_whose_sides_decompose_differently_readable_by_rust() {
 /// rather than the source one.
 #[test]
 fn vds_mapping_whose_source_has_the_extra_boxes_readable_by_rust() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("vds_split_src");
     let src_path = path.with_file_name(format!(
         "{}_src.h5",
@@ -5108,7 +5042,7 @@ fn vds_mapping_whose_source_has_the_extra_boxes_readable_by_rust() {
 /// instead of opening a nested reader.
 #[test]
 fn vds_same_file_mapping_readable_by_rust() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("vds_samefile");
     write_with_h5py(
         py,
@@ -5142,7 +5076,7 @@ fn vds_same_file_mapping_readable_by_rust() {
 /// list is a list rather than a single mapping written twice.
 #[test]
 fn vds_written_by_rust_read_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("vds_w");
     let src_a = path.with_extension("a.h5");
     let src_b = path.with_extension("b.h5");
@@ -5227,7 +5161,7 @@ fn vds_written_by_rust_read_by_h5py() {
 /// the same extent before any shape query or read sees the dataset.
 #[test]
 fn vds_unlimited_mapping_readable_by_rust() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("vds_unlim");
     let src_path = path.with_extension("src.h5");
     write_with_h5py(
@@ -5271,7 +5205,7 @@ fn vds_unlimited_mapping_readable_by_rust() {
 /// reject the mapping.
 #[test]
 fn vds_unlimited_mapping_written_by_rust_read_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("vds_unlim_w");
     let src_path = path.with_extension("src.h5");
     {
@@ -5340,7 +5274,7 @@ fn vds_unlimited_mapping_written_by_rust_read_by_h5py() {
 /// because the extra leading dimension is flat.
 #[test]
 fn vds_printf_source_name_readable_by_rust() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("vds_printf");
     let dir = path.parent().unwrap().to_path_buf();
     let stem = path.file_stem().unwrap().to_str().unwrap().to_string();
@@ -5392,7 +5326,7 @@ fn vds_printf_source_name_readable_by_rust() {
 /// file name — and stitch the same rows out of it.
 #[test]
 fn vds_printf_source_name_written_by_rust_read_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("vds_printf_w");
     let dir = path.parent().unwrap().to_path_buf();
     let stem = path.file_stem().unwrap().to_str().unwrap().to_string();
@@ -5466,7 +5400,7 @@ fn vds_printf_source_name_written_by_rust_read_by_h5py() {
 /// heap object the new file does not have.
 #[test]
 fn a_rust_written_vds_survives_a_reopen() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("vds_reopen");
     let src = path.with_extension("src.h5");
     {
@@ -5530,7 +5464,7 @@ fn a_rust_written_vds_survives_a_reopen() {
 /// `H5Ldelete` then frees the storage of while a name still points at it.
 #[test]
 fn a_link_change_on_a_reopened_dataset_rewrites_its_reference_count() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("reopen_refcount");
     write_with_h5py_libver(
         py,
@@ -5576,7 +5510,7 @@ fn a_link_change_on_a_reopened_dataset_rewrites_its_reference_count() {
 /// `ds[1:5:2, 2:8:3]` itself.
 #[test]
 fn h5py_written_dataset_readable_by_strided_hyperslab_read() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("hyperslab_read");
     write_with_h5py(
         py,
@@ -5606,7 +5540,7 @@ fn h5py_written_dataset_readable_by_strided_hyperslab_read() {
 /// cannot express — `ds[1:5:2, 2:8:3]` above only ever has `block == 1`.
 #[test]
 fn h5py_written_dataset_readable_by_hyperslab_read_with_block_greater_than_one() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("hyperslab_block");
     write_with_h5py(
         py,
@@ -5644,7 +5578,7 @@ fn h5py_written_dataset_readable_by_hyperslab_read_with_block_greater_than_one()
 /// a coordinate list, matching `Selection::Points`.
 #[test]
 fn h5py_written_dataset_readable_by_point_selection_read() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("points_read");
     write_with_h5py(
         py,
@@ -5680,7 +5614,7 @@ fn h5py_written_dataset_readable_by_point_selection_read() {
 #[cfg(feature = "deflate")]
 #[test]
 fn h5py_written_deflated_chunk_matches_h5py_read_direct_chunk() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("chunk_read_deflate");
     write_with_h5py(
         py,
@@ -5724,7 +5658,7 @@ fn h5py_written_deflated_chunk_matches_h5py_read_direct_chunk() {
 /// scale already on the axis adds nothing.
 #[test]
 fn dimension_scales_attached_by_rust_resolve_in_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("dimension_scales_write");
     let file = H5File::create(&path).unwrap();
     let data = file
@@ -5792,12 +5726,7 @@ fn dimension_scales_attached_by_rust_resolve_in_h5py() {
          f.close()\n",
         p = path.display()
     );
-    let status = std::process::Command::new(py)
-        .arg("-c")
-        .arg(&script)
-        .status()
-        .expect("failed to spawn python");
-    assert!(status.success(), "h5py detach/attach on {}", path.display());
+    common::run_python(py, |c| c.arg("-c").arg(&script));
     std::fs::remove_file(&path).ok();
 }
 
@@ -5806,7 +5735,7 @@ fn dimension_scales_attached_by_rust_resolve_in_h5py() {
 /// stamped with the address its target's rewritten header ends up at.
 #[test]
 fn dimension_scales_attached_in_append_session_resolve_in_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("dimension_scales_append");
     {
         let file = H5File::create(&path).unwrap();
@@ -5867,7 +5796,7 @@ fn dimension_scales_attached_in_append_session_resolve_in_h5py() {
 /// both back.
 #[test]
 fn dimension_scales_attached_by_h5py_are_extended_by_rust() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("dimension_scales_extend_h5py");
     write_with_h5py(
         py,
@@ -6010,7 +5939,7 @@ fn create_referenced_objects(path: &std::path::Path, libver: Option<rust_hdf5::L
 /// address the object is still at.
 #[test]
 fn rewritten_headers_keep_the_addresses_h5py_references_hold() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("kept_headers");
     create_referenced_objects(&path, None);
     run_python(
@@ -6050,7 +5979,7 @@ fn rewritten_headers_keep_the_addresses_h5py_references_hold() {
 /// padded with a NIL message, both of which libhdf5 has to read back.
 #[test]
 fn rewritten_legacy_headers_keep_the_addresses_h5py_references_hold() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("kept_legacy_headers");
     create_referenced_objects(&path, Some(rust_hdf5::LibverBound::Earliest));
     run_python(
@@ -6070,7 +5999,7 @@ fn rewritten_legacy_headers_keep_the_addresses_h5py_references_hold() {
 /// holding any of these addresses, so neither may move a header.
 #[test]
 fn swmr_sessions_keep_the_addresses_h5py_references_hold() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("kept_swmr_headers");
     create_referenced_objects(&path, Some(rust_hdf5::LibverBound::V110));
     run_python(
@@ -6126,7 +6055,7 @@ assert f['frames'][1].tolist() == [[5, 6], [7, 8]]
 #[test]
 #[cfg(feature = "deflate")]
 fn swmr_append_frame_raw_reads_in_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("swmr_append_frame_raw");
     let pipeline = rust_hdf5::FilterPipeline::deflate(4);
     let frame = |s: u16| -> Vec<u8> { (0..6u16).flat_map(|i| (i + s).to_le_bytes()).collect() };
@@ -6161,7 +6090,7 @@ assert mask == 1 and len(raw) == 12, (mask, len(raw))
 /// libhdf5 reports and the value it reads for a chunk never written.
 #[test]
 fn fill_value_bytes_on_nbit_type_reads_in_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("fill_value_bytes_nbit");
     let be12 = DatatypeMessage::FixedPoint {
         size: 2,
@@ -6204,7 +6133,7 @@ assert d[:].tolist() == [1, 2, 3, 4, 0xabc, 0xabc, 0xabc, 0xabc], d[:].tolist()
 /// libhdf5 with the narrowed precision and the filter it records.
 #[test]
 fn swmr_with_datatype_nbit_reads_in_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("swmr_with_datatype_nbit");
     let u12 = DatatypeMessage::FixedPoint {
         size: 2,
@@ -6253,7 +6182,7 @@ assert d[1].tolist() == [[4000, 4001, 4002], [4003, 4004, 4005]]
 #[test]
 #[cfg(feature = "deflate")]
 fn swmr_write_chunk_raw_at_grid_reads_in_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("swmr_write_chunk_raw_at_grid");
     let pipeline = rust_hdf5::FilterPipeline::deflate(4);
     let frame = |s: u16| -> Vec<u8> { (0..6u16).flat_map(|i| (i + s).to_le_bytes()).collect() };
@@ -6297,7 +6226,7 @@ assert mask == 1 and len(raw) == 12, (mask, len(raw))
 /// h5py reads chunks placed after `start_swmr` both live and after close.
 #[test]
 fn swmr_unlimited_grids_read_in_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("swmr_unlimited_grids");
     let u16t = DatatypeMessage::FixedPoint {
         size: 2,
@@ -6331,15 +6260,12 @@ assert p[:].tolist() == [[0, 0, 0, 30, 31], [0, 0, 0, 33, 34], [20, 21, 22, 0, 0
     w.write_chunk_at(plane, &[0, 1], &chunk(30)).unwrap();
     w.set_extent(plane, &[3, 5]).unwrap();
     w.flush().unwrap();
-    let live = std::process::Command::new(py)
-        .arg("-c")
-        .arg(format!(
+    common::run_python(py, |c| {
+        c.arg("-c").arg(format!(
             "import h5py\nf = h5py.File(r'{}', 'r', swmr=True)\n{check}",
             path.display()
         ))
-        .status()
-        .expect("failed to spawn python");
-    assert!(live.success(), "live SWMR read failed");
+    });
     w.close().unwrap();
     read_back_with_h5py(py, &path, check);
     std::fs::remove_file(&path).ok();
@@ -6350,7 +6276,7 @@ assert p[:].tolist() == [[0, 0, 0, 30, 31], [0, 0, 0, 33, 34], [20, 21, 22, 0, 0
 #[test]
 #[cfg(feature = "deflate")]
 fn swmr_unlimited_compressed_grid_reads_in_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("swmr_unlimited_compressed_grid");
     let pipeline = rust_hdf5::FilterPipeline::deflate(4);
     let chunk = |s: u16| -> Vec<u8> { (0..6u16).flat_map(|i| (i + s).to_le_bytes()).collect() };
@@ -6402,7 +6328,7 @@ assert mask == 1 and len(raw) == 12, (mask, len(raw))
 #[test]
 #[cfg(feature = "deflate")]
 fn swmr_write_slice_patches_shared_chunks_in_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("swmr_write_slice");
     let u16t = DatatypeMessage::FixedPoint {
         size: 2,
@@ -6450,15 +6376,12 @@ assert f['bt2'].maxshape == (None, None) and f['z'].compression == 'gzip'
         w.write_slice(ds, &[2, 0], &[1, 3], &row(20)).unwrap();
     }
     w.flush().unwrap();
-    let live = std::process::Command::new(py)
-        .arg("-c")
-        .arg(format!(
+    common::run_python(py, |c| {
+        c.arg("-c").arg(format!(
             "import h5py\nf = h5py.File(r'{}', 'r', swmr=True)\n{check}",
             path.display()
         ))
-        .status()
-        .expect("failed to spawn python");
-    assert!(live.success(), "live SWMR read failed");
+    });
     w.close().unwrap();
     read_back_with_h5py(py, &path, &check);
     std::fs::remove_file(&path).ok();
@@ -6469,7 +6392,7 @@ assert f['bt2'].maxshape == (None, None) and f['z'].compression == 'gzip'
 /// attribute dataset in a Single file); one never written reads its fill.
 #[test]
 fn swmr_contiguous_dataset_written_after_start_reads_in_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("swmr_contiguous_after_start");
     let f64t = DatatypeMessage::f64_type();
     let check = "\
@@ -6485,15 +6408,12 @@ assert v[()] == 2.5 and u[()] == 7.0, (v[()], u[()])
     w.start_swmr().unwrap();
     w.write_dataset_raw(v, &2.5f64.to_le_bytes()).unwrap();
     w.flush().unwrap();
-    let live = std::process::Command::new(py)
-        .arg("-c")
-        .arg(format!(
+    common::run_python(py, |c| {
+        c.arg("-c").arg(format!(
             "import h5py\nf = h5py.File(r'{}', 'r', swmr=True)\n{check}",
             path.display()
         ))
-        .status()
-        .expect("failed to spawn python");
-    assert!(live.success(), "live SWMR read failed");
+    });
     w.close().unwrap();
     read_back_with_h5py(py, &path, check);
     std::fs::remove_file(&path).ok();
@@ -6503,7 +6423,7 @@ assert v[()] == 2.5 and u[()] == 7.0, (v[()], u[()])
 /// grid is the fill libhdf5 reports and reads at unwritten positions.
 #[test]
 fn swmr_fill_value_bytes_reads_in_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("swmr_fill_value_bytes");
     let be12 = DatatypeMessage::FixedPoint {
         size: 2,
@@ -6562,7 +6482,7 @@ fn c_s1_nullterm(s: &str) -> (DatatypeMessage, Vec<u8>) {
 /// must have a type `H5Tequal` to the C_S1 type sized and padded as above, a
 /// scalar dataspace and the value.
 fn assert_c_s1_nullterm_attrs_with_h5py(
-    py: &str,
+    py: &Path,
     path: &std::path::Path,
     attrs: &[(&str, &str, &str)],
 ) {
@@ -6594,7 +6514,7 @@ fn assert_c_s1_nullterm_attrs_with_h5py(
 /// type libhdf5 holds equal to that one.
 #[test]
 fn typed_fixed_string_attributes_equal_libhdf5_c_s1() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("typed_c_s1");
     {
         let file = H5File::create(&path).unwrap();
@@ -6628,7 +6548,7 @@ fn swmr_typed_fixed_string_attributes_equal_libhdf5_c_s1() {
     use rust_hdf5::swmr::SwmrFileWriter;
     use rust_hdf5::FileLocking;
 
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("swmr_typed_c_s1");
     {
         let mut w = SwmrFileWriter::create_with_locking(&path, FileLocking::Disabled).unwrap();
@@ -6670,7 +6590,7 @@ fn swmr_typed_dataset_writes_a_c_s1_constant() {
     use rust_hdf5::swmr::SwmrFileWriter;
     use rust_hdf5::FileLocking;
 
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("swmr_typed_dset");
     {
         let mut w = SwmrFileWriter::create_with_locking(&path, FileLocking::Disabled).unwrap();
@@ -6760,7 +6680,7 @@ fn swmr_group_array_attributes_read_back_with_h5py() {
     use rust_hdf5::swmr::SwmrFileWriter;
     use rust_hdf5::FileLocking;
 
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("swmr_group_array");
     {
         let mut w = SwmrFileWriter::create_with_locking(&path, FileLocking::Disabled).unwrap();
@@ -6805,7 +6725,7 @@ fn swmr_bounded_stream_and_grid_extent_read_in_h5py() {
     use rust_hdf5::swmr::SwmrFileWriter;
     use rust_hdf5::{FileLocking, H5Type};
 
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("swmr_bounded");
     let frame =
         |s: u16| -> Vec<u8> { (0..6u16).flat_map(|i| (10 * s + i).to_le_bytes()).collect() };
@@ -6873,7 +6793,7 @@ fn swmr_attributes_after_start_swmr_read_back_with_h5py() {
     use rust_hdf5::swmr::SwmrFileWriter;
     use rust_hdf5::FileLocking;
 
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("swmr_late_attrs");
     {
         let mut w = SwmrFileWriter::create_with_locking(&path, FileLocking::Disabled).unwrap();
@@ -6934,7 +6854,7 @@ fn swmr_attributes_after_start_swmr_read_back_with_h5py() {
 /// libhdf5 opens it with no storage.
 #[test]
 fn zero_extent_readable_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("zero_extent");
     {
         const H: u64 = 1 << 32;
@@ -6967,7 +6887,7 @@ fn zero_extent_readable_by_h5py() {
 /// header, and filled where the write did not reach.
 #[test]
 fn late_allocated_writes_readable_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("late_alloc");
     std::fs::copy(
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/late_alloc.h5"),
@@ -7013,7 +6933,7 @@ fn late_allocated_writes_readable_by_h5py() {
 /// over zero bytes ("invalid dataset size, likely file corruption").
 #[test]
 fn empty_vlen_datasets_readable_by_h5py() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("empty_vlen");
     {
         let file = H5File::create(&path).unwrap();

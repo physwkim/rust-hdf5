@@ -2,7 +2,7 @@
 //! frames: `fixtures/blosc_rs078.h5`, from `fixtures/gen_blosc_rs078.rs`.
 #![cfg(feature = "blosc")]
 
-use rust_hdf5::format::messages::filter::{apply_filters, reverse_filters, FILTER_BLOSC};
+use rust_hdf5::format::messages::filter::{reverse_filters, FILTER_BLOSC};
 use rust_hdf5::{Filter, FilterPipeline, H5File};
 
 const FIXTURE: &str = "tests/fixtures/blosc_rs078.h5";
@@ -105,7 +105,14 @@ fn a_frame_valid_in_both_layouts_is_read_as_0_7_8s() {
             name: None,
         }],
     };
-    let frame = apply_filters(&pipeline, &input).unwrap();
+    // Fixed bytes: 0.7.8's reading below was recorded from this frame.
+    let frame: [u8; 103] = [
+        2, 1, 0, 1, 128, 0, 0, 0, 128, 0, 0, 0, 103, 0, 0, 0, 20, 0, 0, 0, 79, 0, 0, 0, 34, 0, 98,
+        0, 224, 1, 0, 3, 218, 0, 0, 3, 224, 2, 14, 2, 121, 0, 229, 32, 13, 0, 89, 32, 3, 64, 0, 1,
+        138, 127, 96, 6, 224, 3, 0, 0, 51, 128, 13, 0, 140, 128, 6, 0, 40, 128, 6, 32, 0, 0, 8, 64,
+        4, 0, 213, 64, 4, 96, 0, 0, 126, 128, 6, 3, 0, 199, 0, 93, 32, 5, 224, 0, 0, 4, 254, 0, 0,
+        0, 0,
+    ];
     assert_eq!(frame[16..20], 20u32.to_le_bytes());
     assert_eq!(reverse_filters(&pipeline, &frame).unwrap(), input);
     let mut padded = frame[..20].to_vec();

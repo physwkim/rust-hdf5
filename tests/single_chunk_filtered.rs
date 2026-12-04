@@ -90,7 +90,8 @@ fn single_chunk_filter_mask0_reverses_the_filter() {
 
 /// The stored size of a filtered single chunk sits in a field as wide as the
 /// file's lengths. libhdf5 1.14.6 and 2.0.0 cut a larger size to that width;
-/// develop refuses it (`H5D_CHUNK_ENCODE_SIZE_CHECK`, H5Dchunk.c).
+/// develop refuses it (`H5D_CHUNK_ENCODE_SIZE_CHECK`, H5Dchunk.c) when the
+/// chunk cache stores the chunk, and the entry stays dirty.
 #[test]
 fn a_filtered_single_chunk_larger_than_the_files_lengths_is_refused() {
     let path = write_temp("sizes2", SIZES2);
@@ -106,7 +107,8 @@ fn a_filtered_single_chunk_larger_than_the_files_lengths_is_refused() {
     {
         let file = H5File::open_rw(&path).unwrap();
         let d = file.dataset_writer("d").unwrap();
-        let err = d.write_raw(&noise).unwrap_err();
+        d.write_raw(&noise).unwrap();
+        let err = d.flush().unwrap_err();
         assert!(err.to_string().contains("does not fit"), "{err}");
         d.write_raw(&vec![7u8; 90_000]).unwrap();
         drop(d);

@@ -13,7 +13,7 @@ const INTS: [&str; 8] = ["i8", "u8", "i16", "u16", "i32", "u32", "i64", "u64"];
 #[repr(transparent)]
 struct F16(u16);
 
-impl H5Type for F16 {
+unsafe impl H5Type for F16 {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::f16_type()
     }

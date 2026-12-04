@@ -13,7 +13,7 @@
 //! reference count is the number of pointers that actually name it, and a
 //! second reopen works on the file the first one wrote.
 
-mod common;
+pub mod common;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -723,29 +723,10 @@ fn nested_attribute_census(path: &PathBuf) -> Vec<(u32, Vec<u32>)> {
 
 // ------------------------------------------------------------ libhdf5 tools
 
-/// The same Python-install probe `tests/libver_earliest.rs` uses.
-const TEST_PYTHONS: [&str; 2] = [
-    "/Users/stevek/mamba/envs/bs2026.1/bin/python",
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-];
-
-fn python() -> Option<&'static str> {
-    static PY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    PY.get_or_init(|| {
-        let candidates: Vec<String> = match std::env::var("RUST_HDF5_TEST_PYTHON") {
-            Ok(p) => vec![p],
-            Err(_) => TEST_PYTHONS.iter().map(|p| p.to_string()).collect(),
-        };
-        let found = candidates
-            .iter()
-            .find(|c| std::path::Path::new(c).exists())
-            .cloned();
-        if found.is_none() {
-            eprintln!("skipping SOHM append cross-check: none of {candidates:?} present");
-        }
-        found
-    })
-    .as_deref()
+fn python() -> Option<PathBuf> {
+    common::pythons("SOHM append cross-check")
+        .into_iter()
+        .next()
 }
 
 fn run(program: impl AsRef<std::ffi::OsStr>, args: &[&str], what: &str) {
@@ -766,10 +747,10 @@ fn run(program: impl AsRef<std::ffi::OsStr>, args: &[&str], what: &str) {
 /// header, the second reads the superblock's consistency flags, the third
 /// answers what the objects are.
 fn libhdf5_reads_back(path: &Path, body: &str) {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let text = path.to_str().unwrap();
     for tool in ["h5dump", "h5clear"] {
-        let Some(exe) = common::h5_tool(py, tool) else {
+        let Some(exe) = common::h5_tool(tool) else {
             continue;
         };
         let args = if tool == "h5dump" {
@@ -784,7 +765,7 @@ fn libhdf5_reads_back(path: &Path, body: &str) {
         path.display(),
         body
     );
-    run(py, &["-c", &script], "h5py read-back");
+    common::run_python(py, |c| c.args(["-c", &script]));
 }
 
 /// What h5py must be able to say about an appended `gen_sohm.c` file. The
@@ -1483,7 +1464,7 @@ fn a_committed_type_holding_a_heap_pointer_keeps_it_through_a_table_change() {
 /// the table, so the heap objects either form names stay where they are.
 #[test]
 fn a_committed_type_with_shared_dense_attributes_keeps_them_through_a_table_change() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     for (label, mask) in [("fields", 0x0002 | 0x0008), ("records", 0x1000)] {
         let path = unique_tmp(&format!("dense_named_{label}"));
         let script = format!(
@@ -1513,12 +1494,11 @@ fn a_committed_type_with_shared_dense_attributes_keeps_them_through_a_table_chan
              \x20       f['t'].attrs['a%d' % i] = np.array([i, 1, 2], dtype='<i4')\n",
             p = path.display()
         );
-        run(
-            py,
-            &["-c", &script],
-            "libhdf5 committed datatype with dense attributes",
-        );
+        common::run_python(py, |c| c.args(["-c", &script]));
         if !path.exists() {
+            eprintln!(
+                "skipping the libhdf5 C API check: no libhdf5 shared library in {py:?}'s install"
+            );
             return;
         }
         let bytes = std::fs::read(&path).unwrap();
@@ -1587,12 +1567,12 @@ fn a_preserved_group_with_an_unwalked_subtree_survives_a_table_change() {
     let bytes = std::fs::read(&path).unwrap();
 
     a_shared_message_change_goes_into_the_table(&path, &bytes);
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let script = format!(
         "import h5py\nf = h5py.File(r'{}', 'r')\nassert int(f.attrs['added']) == 7\n",
         path.display()
     );
-    run(py, &["-c", &script], "h5py read-back");
+    common::run_python(py, |c| c.args(["-c", &script]));
     cleanup(&path);
 }
 
@@ -1666,7 +1646,7 @@ fn a_file_without_shared_messages_still_opens_for_appending() {
 /// append, and libhdf5 reads every value back.
 #[test]
 fn a_dense_attribute_set_with_shared_fields_reads_and_appends() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = unique_tmp("dense_shared_fields");
     let script = format!(
         "import ctypes, glob, os, sys, h5py, numpy as np\n\
@@ -1695,12 +1675,11 @@ fn a_dense_attribute_set_with_shared_fields_reads_and_appends() {
          \x20       g.attrs['a%d' % i] = np.arange(4, dtype='<i8') + i\n",
         p = path.display()
     );
-    run(
-        py,
-        &["-c", &script],
-        "libhdf5 dense attributes with shared fields",
-    );
+    common::run_python(py, |c| c.args(["-c", &script]));
     if !path.exists() {
+        eprintln!(
+            "skipping the libhdf5 C API check: no libhdf5 shared library in {py:?}'s install"
+        );
         return;
     }
     let check = |file: &H5File, extra: &[&str]| {
@@ -1881,44 +1860,22 @@ fn a_committed_type_with_shared_attribute_parts_takes_a_session(name: &str) {
 
     let script = fixture("gen_sohm_type_attr.py");
     let script = script.to_str().unwrap();
-    let pythons: Vec<String> = match std::env::var("RUST_HDF5_TEST_PYTHON") {
-        Ok(p) => vec![p],
-        Err(_) => [
-            "/home/stevek/micromamba/envs/tomo/bin/python",
-            "/home/stevek/micromamba/envs/h5py316/bin/python",
-        ]
-        .iter()
-        .map(|p| p.to_string())
-        .collect(),
+    let report = |py: &Path, file: &Path| {
+        common::run_python(py, |c| c.args([script, "report", file.to_str().unwrap()]))
     };
-    let report = |py: &str, file: &Path| {
-        let out = std::process::Command::new(py)
-            .args(["-I", script, "report", file.to_str().unwrap()])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        String::from_utf8(out.stdout).unwrap()
-    };
-    for py in pythons.iter().filter(|p| Path::new(p).exists()) {
+    for py in common::pythons("the libhdf5 replay") {
         let theirs = unique_tmp("typeattr_libhdf5");
         let src = fixture(name);
-        run(
-            py,
-            &[
-                "-I",
+        common::run_python(&py, |c| {
+            c.args([
                 script,
                 "replay",
                 src.to_str().unwrap(),
                 theirs.to_str().unwrap(),
-            ],
-            "libhdf5 replay",
-        );
-        assert_eq!(report(py, &path), report(py, &theirs), "{py}");
-        assert_eq!(table_census(&path), table_census(&theirs), "{py}");
+            ])
+        });
+        assert_eq!(report(&py, &path), report(&py, &theirs), "{py:?}");
+        assert_eq!(table_census(&path), table_census(&theirs), "{py:?}");
         cleanup(&theirs);
     }
     cleanup(&path);

@@ -5,6 +5,8 @@
 //! libhdf5 1.14.6 and 2.0 read the crate's chunks as the crate reads theirs
 //! (`fixtures/gen_bitshuffle_zstd.py`).
 
+pub mod common;
+
 use rust_hdf5::{Filter, FilterPipeline};
 
 /// What `bshuf_zstd` and the twins' datasets store, as `Bitshuffle`
@@ -44,12 +46,6 @@ mod twins {
     use rust_hdf5::{H5File, H5Type, LibverBound};
 
     const FIXTURE: &str = "tests/fixtures/bitshuffle_zstd.h5";
-    const PYTHONS: [&str; 2] = [
-        "/home/stevek/micromamba/envs/tomo/bin/python",
-        "/home/stevek/micromamba/envs/h5py316/bin/python",
-    ];
-    const PLUGINS: &str =
-        "/home/stevek/micromamba/envs/tomo/lib/python3.12/site-packages/hdf5plugin/plugins";
     const NAMES: [&str; 8] = ["l1", "l3", "l22", "blocks16", "u1", "i2", "f8", "big"];
 
     struct Scratch(std::path::PathBuf);
@@ -141,34 +137,23 @@ with h5py.File(sys.argv[1], "r") as f:
             assert_eq!(read("big").read_raw::<u16>().unwrap(), big, "{path}");
         }
 
-        for py in PYTHONS {
-            if !std::path::Path::new(py).exists() {
-                eprintln!("skipping {py}: not present");
-                continue;
-            }
+        for (py, plugins) in crate::common::hdf5plugin_pythons("the libhdf5 bitshuffle read-back") {
             let describe = |path: &str| {
-                let out = std::process::Command::new(py)
-                    .args(["-I", "-c", DESCRIBE, path])
-                    .args(NAMES)
-                    .env("HDF5PLUGIN_PLUGINS", PLUGINS)
-                    .output()
-                    .expect("failed to spawn python");
-                assert!(
-                    out.status.success(),
-                    "{py} {path}: {}",
-                    String::from_utf8_lossy(&out.stderr)
-                );
-                String::from_utf8(out.stdout).unwrap()
+                crate::common::run_python(&py, |c| {
+                    c.args(["-c", DESCRIBE, path])
+                        .args(NAMES)
+                        .env("HDF5PLUGIN_PLUGINS", &plugins)
+                })
             };
             let (ours, theirs) = (describe(ours.0.to_str().unwrap()), describe(FIXTURE));
             for (a, b) in ours.lines().zip(theirs.lines()) {
-                assert_eq!(a, b, "{py}");
+                assert_eq!(a, b, "{py:?}");
                 // The filter applied (mask 0), its first block a zstd frame.
                 let fields: Vec<&str> = a.split(' ').collect();
-                assert_eq!((fields[2], fields[4]), ("0", "28b52ffd"), "{py} {a}");
+                assert_eq!((fields[2], fields[4]), ("0", "28b52ffd"), "{py:?} {a}");
             }
-            assert_eq!(ours.lines().count(), NAMES.len(), "{py}");
-            assert_eq!(theirs.lines().count(), NAMES.len(), "{py}");
+            assert_eq!(ours.lines().count(), NAMES.len(), "{py:?}");
+            assert_eq!(theirs.lines().count(), NAMES.len(), "{py:?}");
         }
     }
 }

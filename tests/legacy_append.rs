@@ -11,42 +11,18 @@
 //! The invariant they share: the file comes back in the format it went in, so
 //! a reader that could open it before the append can open it after.
 
+pub mod common;
+
 #[cfg(feature = "deflate")]
 use rust_hdf5::Selection;
 use rust_hdf5::{H5File, LibverBound};
 
-/// Interpreters tried in order when `RUST_HDF5_TEST_PYTHON` is unset, matching
-/// `h5py_cross_validation`. `h5dump` and `h5clear` are taken from the same
-/// directory: they are the tools of the libhdf5 that h5py is linked against.
-const TEST_PYTHONS: [&str; 2] = [
-    "/Users/stevek/mamba/envs/bs2026.1/bin/python",
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-];
-
-fn python() -> Option<&'static str> {
-    static PY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    PY.get_or_init(|| {
-        let candidates: Vec<String> = match std::env::var("RUST_HDF5_TEST_PYTHON") {
-            Ok(p) => vec![p],
-            Err(_) => TEST_PYTHONS.iter().map(|p| p.to_string()).collect(),
-        };
-        let found = candidates
-            .iter()
-            .find(|c| std::path::Path::new(c).exists())
-            .cloned();
-        if found.is_none() {
-            eprintln!("skipping classic-append cross-check: none of {candidates:?} present");
-        }
-        found
-    })
-    .as_deref()
-}
-
-/// A libhdf5 command-line tool from the same install as `py`, or `None` when
-/// that install ships without it.
-fn h5_tool(py: &str, name: &str) -> Option<std::path::PathBuf> {
-    let tool = std::path::Path::new(py).parent()?.join(name);
-    tool.exists().then_some(tool)
+/// The first test interpreter; `h5dump` and `h5clear` come from its install
+/// (`common::h5_tool`).
+fn python() -> Option<std::path::PathBuf> {
+    common::pythons("classic-append cross-check")
+        .into_iter()
+        .next()
 }
 
 fn tmp(name: &str) -> std::path::PathBuf {
@@ -63,23 +39,23 @@ fn tmp(name: &str) -> std::path::PathBuf {
 
 /// Write `path` with h5py at its default bounds — the whole point of these
 /// tests, so the call takes no `libver` argument at all.
-fn write_default_h5py(py: &str, path: &std::path::Path, body: &str) {
+fn write_default_h5py(py: &std::path::Path, path: &std::path::Path, body: &str) {
     let script = format!(
         "import h5py, numpy as np\nf = h5py.File(r'{}', 'w')\n{}\nf.close()\n",
         path.display(),
         body
     );
-    run(py, &["-c", &script], "h5py write");
+    common::run_python(py, |c| c.args(["-c", &script]));
 }
 
 /// Read `path` back with h5py; `body` runs with the file open as `f`.
-fn read_with_h5py(py: &str, path: &std::path::Path, body: &str) {
+fn read_with_h5py(py: &std::path::Path, path: &std::path::Path, body: &str) {
     let script = format!(
         "import h5py, numpy as np\nf = h5py.File(r'{}', 'r')\n{}\n",
         path.display(),
         body
     );
-    run(py, &["-c", &script], "h5py read-back");
+    common::run_python(py, |c| c.args(["-c", &script]));
 }
 
 fn run(program: impl AsRef<std::ffi::OsStr>, args: &[&str], what: &str) {
@@ -107,12 +83,12 @@ fn superblock_version(path: &std::path::Path) -> u8 {
 /// Hand the file to the two libhdf5 tools that judge a whole file rather than
 /// one object: `h5dump` walks every object header and `h5clear -s` reads the
 /// superblock's consistency flags, which is where a half-finished write shows.
-fn libhdf5_tools_accept(py: &str, path: &std::path::Path) {
+fn libhdf5_tools_accept(path: &std::path::Path) {
     let path = path.to_str().unwrap();
-    if let Some(h5dump) = h5_tool(py, "h5dump") {
+    if let Some(h5dump) = common::h5_tool("h5dump") {
         run(h5dump, &["-pBH", path], "h5dump");
     }
-    if let Some(h5clear) = h5_tool(py, "h5clear") {
+    if let Some(h5clear) = common::h5_tool("h5clear") {
         run(h5clear, &["-s", path], "h5clear -s");
     }
 }
@@ -125,7 +101,7 @@ fn libhdf5_tools_accept(py: &str, path: &std::path::Path) {
 /// superblock) HDF5 format" and wrote nothing.
 #[test]
 fn a_default_h5py_file_takes_a_dataset_and_a_root_attribute() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("default");
     write_default_h5py(
         py,
@@ -159,7 +135,7 @@ fn a_default_h5py_file_takes_a_dataset_and_a_root_attribute() {
          assert f.attrs['made_by'] == 'h5py', dict(f.attrs)\n\
          assert f.attrs['stamped'] == 42, dict(f.attrs)\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -170,7 +146,7 @@ fn a_default_h5py_file_takes_a_dataset_and_a_root_attribute() {
 /// the registry rather than edited in place.)
 #[test]
 fn untouched_datasets_keep_their_bytes_through_a_classic_append() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("untouched");
     write_default_h5py(
         py,
@@ -210,7 +186,7 @@ fn untouched_datasets_keep_their_bytes_through_a_classic_append() {
         before.display(),
         path.display()
     );
-    run(py, &["-c", &script], "header identity");
+    common::run_python(py, |c| c.args(["-c", &script]));
 
     read_with_h5py(
         py,
@@ -219,7 +195,7 @@ fn untouched_datasets_keep_their_bytes_through_a_classic_append() {
          assert f['grp'].attrs['units'] == 'mm'\n\
          assert list(f['added'][...]) == [1, 2]\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
     let _ = std::fs::remove_file(&before);
 }
@@ -229,7 +205,7 @@ fn untouched_datasets_keep_their_bytes_through_a_classic_append() {
 /// pair, so a stale cache there is what `H5G__stab_lookup` would follow.
 #[test]
 fn a_subgroup_of_a_classic_file_takes_a_new_dataset() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("subgroup");
     write_default_h5py(
         py,
@@ -257,7 +233,7 @@ fn a_subgroup_of_a_classic_file_takes_a_new_dataset() {
          assert list(f['outer/inner/late'][...]) == [5, 6]\n\
          assert list(f['outer/inner/beta'][...]) == [0, 1, 2, 3]\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -269,7 +245,7 @@ fn a_subgroup_of_a_classic_file_takes_a_new_dataset() {
 /// i.e. a two-level tree.
 #[test]
 fn a_classic_group_grows_past_one_node_and_past_one_level() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("split");
     write_default_h5py(py, &path, "f['seed'] = np.arange(2, dtype='<i4')\n");
 
@@ -295,7 +271,7 @@ fn a_classic_group_grows_past_one_node_and_past_one_level() {
          \x20   assert list(f['ds%04d' % i][...]) == [i], i\n\
          assert list(f['seed'][...]) == [0, 1]\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -305,7 +281,7 @@ fn a_classic_group_grows_past_one_node_and_past_one_level() {
 /// and written back into the next.
 #[test]
 fn a_soft_link_survives_a_classic_append() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("softlink");
     write_default_h5py(
         py,
@@ -332,7 +308,7 @@ fn a_soft_link_survives_a_classic_append() {
          assert link.path == '/alpha', link.path\n\
          assert list(f['shortcut'][...]) == [0, 1, 2]\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -342,7 +318,7 @@ fn a_soft_link_survives_a_classic_append() {
 /// version). `H5Oget_info().rc` is that prefix field.
 #[test]
 fn a_hard_link_in_a_classic_file_counts_in_the_header_prefix() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("hardlink");
     write_default_h5py(py, &path, "f['alpha'] = np.arange(3, dtype='<i4')\n");
 
@@ -361,7 +337,7 @@ fn a_hard_link_in_a_classic_file_counts_in_the_header_prefix() {
          assert info.hdr.version == 1, info.hdr.version\n\
          assert list(f['twin'][...]) == [0, 1, 2]\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -372,7 +348,7 @@ fn a_hard_link_in_a_classic_file_counts_in_the_header_prefix() {
 /// attribute in its header however many there are.
 #[test]
 fn attributes_on_a_classic_object_stay_in_its_header() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("attrs");
     write_default_h5py(py, &path, "f['seed'] = np.arange(2, dtype='<i4')\n");
 
@@ -406,7 +382,7 @@ fn attributes_on_a_classic_object_stay_in_its_header() {
          assert info.hdr.version == 1, info.hdr.version\n\
          assert info.num_attrs == 12, info.num_attrs\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -418,7 +394,7 @@ fn attributes_on_a_classic_object_stay_in_its_header() {
 /// creation order the file was written to keep.
 #[test]
 fn a_creation_order_group_in_a_classic_file_keeps_its_link_messages() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("mixed");
     // `track_order` is a `File` argument, so this one does not go through the
     // default-bounds helper; the bounds are still h5py's defaults.
@@ -431,7 +407,7 @@ fn a_creation_order_group_in_a_classic_file_keeps_its_link_messages() {
          \x20   g['q'] = np.arange(2, dtype='<i4')\n",
         path.display()
     );
-    run(py, &["-c", &script], "h5py track_order write");
+    common::run_python(py, |c| c.args(["-c", &script]));
     assert_eq!(superblock_version(&path), 0);
 
     let file = H5File::open_rw(&path).unwrap();
@@ -453,7 +429,7 @@ fn a_creation_order_group_in_a_classic_file_keeps_its_link_messages() {
          assert h5py.h5o.get_info(f.id).hdr.version == 2\n\
          assert h5py.h5o.get_info(f['ordered'].id).hdr.version == 2\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -464,7 +440,7 @@ fn a_creation_order_group_in_a_classic_file_keeps_its_link_messages() {
 /// bound are easiest to get wrong.
 #[test]
 fn a_classic_file_takes_a_chunked_dataset() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("chunked");
     write_default_h5py(py, &path, "f['alpha'] = np.arange(6, dtype='<i4')\n");
     let before = std::fs::read(&path).unwrap();
@@ -508,7 +484,7 @@ fn a_classic_file_takes_a_chunked_dataset() {
          assert (f['plane'][...] == np.arange(70).reshape(10, 7)).all(), f['plane'][...]\n\
          assert f['chunky'].id.get_create_plist().get_layout() == h5py.h5d.CHUNKED\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
 
     // This crate's own reader walks the same tree it just wrote.
     let back = H5File::open(&path).unwrap();
@@ -541,7 +517,7 @@ fn a_classic_file_takes_a_chunked_dataset() {
          assert (f['plane'][...] == np.arange(70).reshape(10, 7)).all(), f['plane'][...]\n\
          assert list(f['later'][...]) == [7]\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -554,7 +530,7 @@ fn a_classic_file_takes_a_chunked_dataset() {
 /// expects.
 #[test]
 fn a_classic_chunk_tree_grows_past_one_node_and_past_its_extent() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("chunk_tree");
     write_default_h5py(py, &path, "f['alpha'] = np.arange(3, dtype='<i4')\n");
 
@@ -599,7 +575,7 @@ fn a_classic_chunk_tree_grows_past_one_node_and_past_its_extent() {
          assert f['growing'].maxshape == (None,), f['growing'].maxshape\n\
          assert list(f['growing'][...]) == list(range(16)), list(f['growing'][...])\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -615,7 +591,7 @@ fn a_classic_chunk_tree_grows_past_one_node_and_past_its_extent() {
 #[test]
 #[cfg(feature = "deflate")]
 fn a_classic_file_takes_every_layout() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("storage_matrix");
     write_default_h5py(py, &path, "f['alpha'] = np.arange(6, dtype='<i4')\n");
 
@@ -707,7 +683,7 @@ fn a_classic_file_takes_every_layout() {
          assert f['sh'].shuffle is True\n\
          assert f['shgz'].compression == 'gzip' and f['shgz'].shuffle is True\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -724,7 +700,7 @@ fn a_classic_file_takes_every_layout() {
 #[test]
 #[cfg(feature = "deflate")]
 fn a_filtered_dataset_in_a_classic_file_gets_a_version_1_pipeline() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("pline_v1");
     write_default_h5py(
         py,
@@ -780,7 +756,7 @@ fn a_filtered_dataset_in_a_classic_file_gets_a_version_1_pipeline() {
          assert f['mine'].compression == 'gzip', f['mine'].compression\n\
          assert f['mine'].compression_opts == 6, f['mine'].compression_opts\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -790,7 +766,7 @@ fn a_filtered_dataset_in_a_classic_file_gets_a_version_1_pipeline() {
 /// append cannot produce.
 #[test]
 fn raising_the_libver_bound_on_a_classic_file_is_refused() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("libver");
     write_default_h5py(py, &path, "f['alpha'] = np.arange(3, dtype='<i4')\n");
 
@@ -816,7 +792,7 @@ fn raising_the_libver_bound_on_a_classic_file_is_refused() {
 /// bounds fails here rather than staying latent.
 #[test]
 fn a_classic_file_survives_two_appends_in_a_row() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("twice");
     write_default_h5py(py, &path, "f['alpha'] = np.arange(3, dtype='<i4')\n");
 
@@ -842,7 +818,7 @@ fn a_classic_file_survives_two_appends_in_a_row() {
          assert list(f['r1_5'][...]) == [15]\n\
          assert list(f['alpha'][...]) == [0, 1, 2]\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -854,7 +830,7 @@ fn a_classic_file_survives_two_appends_in_a_row() {
 /// and implicit indexes, which return before it.
 #[test]
 fn a_classic_edge_chunk_written_by_coordinates_keeps_the_extent() {
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     let path = tmp("edge_chunk");
     write_default_h5py(py, &path, "f['alpha'] = np.arange(3, dtype='<i4')\n");
 
@@ -884,6 +860,6 @@ fn a_classic_edge_chunk_written_by_coordinates_keeps_the_extent() {
          info = h5py.h5o.get_info(d.id)\n\
          assert info.hdr.version == 1, info.hdr.version\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }

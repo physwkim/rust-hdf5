@@ -5,12 +5,14 @@
 //! the [`H5Dataset`] handle can read or write raw typed data.
 
 use std::borrow::Cow;
+use std::mem::MaybeUninit;
 
 use crate::attribute::AttrBuilder;
 use crate::error::{Hdf5Error, Result};
 use crate::file::{
     borrow_inner, clone_inner, land_parent, route, same_inner, H5FileInner, SharedInner,
 };
+use crate::format::defined::Byte;
 use crate::format::messages::dataspace::DataspaceMessage;
 use crate::format::messages::datatype::{ByteOrder, DatatypeMessage};
 use crate::format::messages::fill_value::{negative_size, FillState};
@@ -26,7 +28,7 @@ use crate::io::reader::{
     check_hyperslab_read, read_image_into_new, DatasetReadInfo, ExternalFileSegment, Hdf5Reader,
 };
 use crate::io::writer::{ChunkBytes, ChunkCreateProps, ChunkIndexKind};
-use crate::types::H5Type;
+use crate::types::{element_width, H5Type};
 
 // ---------------------------------------------------------------------------
 // DatasetBuilder
@@ -889,7 +891,7 @@ impl<T: H5Type> DatasetBuilder<T> {
             self.datatype_override.clone().unwrap_or_else(T::hdf5_type)
         };
         // Size one element from the on-disk datatype, not the carrier `T`. For
-        // the default path this equals `T::element_size()`; when a `datatype()`
+        // the default path this is `T::hdf5_type()`'s size; when a `datatype()`
         // override is set (N-bit, or a runtime `CompoundType`), the stored type
         // — not `T` — defines the element width, so the dataspace, the raw
         // allocation, and the `write_raw` length check all agree with the bytes
@@ -1405,9 +1407,52 @@ pub struct H5Dataset {
     /// shared-info count (H5Dint.c:1496-1500). `None` only for a read-mode
     /// name no dataset in the file answers to.
     ///
-    /// Held, never read: its whole job is to keep the `Weak` on it
-    /// upgradable until this handle goes away.
+    /// Held, and read only by the drop: its whole job is to keep the `Weak`
+    /// on it upgradable until this handle goes away.
     _open: Option<crate::io::reader::DatasetOpenToken>,
+}
+
+impl Drop for H5Dataset {
+    /// The last handle on a dataset closes it, and its chunk cache with it
+    /// (`H5D_close`, H5Dint.c:2045 at eeba6ab8). A drop cannot wait, so a
+    /// close an operation on the file or the dataset holds up is the file's
+    /// next flush's or close's.
+    fn drop(&mut self) {
+        let DatasetInfo::Writer { .. } = &self.info else {
+            return;
+        };
+        if self
+            ._open
+            .take()
+            .and_then(std::sync::Arc::into_inner)
+            .is_none()
+        {
+            return;
+        }
+        let Some(inner) = crate::file::try_borrow_inner(&self.file_inner) else {
+            return;
+        };
+        if let H5FileInner::Writer(writer) = &*inner {
+            writer.close_ended_opens();
+        }
+    }
+}
+
+/// `names` as a reference written through dataset `index` resolves them:
+/// from the dataset, as `H5Rcreate_object` and its siblings resolve a name
+/// from their `loc_id` (H5R.c:133 at eeba6ab8). A dataset holds no links, so
+/// an absolute name stays as it is, `.` is the dataset itself, and no other
+/// relative name names anything.
+pub(crate) fn names_at_dataset<'a>(
+    writer: &crate::io::writer::Hdf5Writer,
+    index: usize,
+    names: impl IntoIterator<Item = &'a str>,
+) -> crate::io::IoResult<Vec<String>> {
+    let base = writer.ds(index).lock().name.clone();
+    names
+        .into_iter()
+        .map(|name| crate::path::join(&base, name))
+        .collect()
 }
 
 /// Why a write session refuses a write through `path`, a path it holds no
@@ -1574,34 +1619,32 @@ pub(crate) fn stored_image_mismatch(
 /// [`H5Dataset::read_raw_bytes`] hands over the image for the caller to
 /// decode member by member.
 ///
-/// `width` is the element size, already checked equal to `T::element_size()`.
+/// `width` is the element size, already checked equal to `size_of::<T>()`.
 pub(crate) fn read_host_image(
-    out: &mut [u8],
+    out: &mut [MaybeUninit<u8>],
     datatype: &DatatypeMessage,
     width: usize,
     dst: ReadDst,
-    read: impl FnOnce(&mut [u8], ReadDst) -> Result<()>,
+    read: impl FnOnce(&mut [MaybeUninit<u8>], ReadDst) -> Result<()>,
 ) -> Result<()> {
     match byte_order_action(datatype, width) {
         ByteOrderAction::Keep => read(out, dst),
         ByteOrderAction::SwapElements => {
-            read(out, dst)?;
-            for elem in out.chunks_exact_mut(width) {
+            read(out, dst.defined())?;
+            // SAFETY: the read defined every byte of `out`.
+            for elem in unsafe { Byte::written_mut(out) }.chunks_exact_mut(width) {
                 elem.reverse();
             }
             Ok(())
         }
         ByteOrderAction::Members(host) => {
-            let mut stored = vec![0; out.len()];
-            read(&mut stored, ReadDst::Fresh)?;
+            let stored =
+                read_image_into_new::<u8, _, _>(out.len(), |buf| read(buf, ReadDst::Fresh))?;
             let Some(conversion) = Conversion::between(datatype, &host)? else {
-                out.copy_from_slice(&stored);
+                Byte::copy_in(out, &stored);
                 return Ok(());
             };
-            if dst == ReadDst::Fresh {
-                out.fill(0);
-            }
-            Ok(conversion.apply(&stored, out)?)
+            Ok(conversion.apply(&stored, dst.background(out))?)
         }
         ByteOrderAction::SoftFloat => Err(Hdf5Error::TypeMismatch(format!(
             "dataset datatype {datatype} stores floats in a layout no Rust float has, which a \
@@ -1627,19 +1670,33 @@ pub(crate) fn vlen_sequence_images<'a, T: H5Type>(
     items: &'a [&'a [T]],
 ) -> Result<Vec<std::borrow::Cow<'a, [u8]>>> {
     let base = T::hdf5_type();
+    let width = element_width::<T>()?;
     items
         .iter()
         .map(|item| {
-            // Safety: the same contract `write_raw` relies on — `T: Copy +
-            // 'static` is a numeric primitive whose byte image is its value —
-            // and the extent comes from the slice itself, so it cannot name
-            // memory past it. The result borrows `items` and outlives nothing.
-            let host = unsafe {
-                std::slice::from_raw_parts(item.as_ptr() as *const u8, std::mem::size_of_val(*item))
-            };
-            to_stored_byte_order(host, &base, T::element_size())
+            through(crate::types::described_image(item)?, |host| {
+                to_stored_byte_order(host, &base, width)
+            })
         })
         .collect()
+}
+
+/// `step` of a host image, which keeps its own bytes where `step` returns
+/// them unchanged.
+fn through<'a>(
+    host: Cow<'a, [u8]>,
+    step: impl for<'b> FnOnce(&'b [u8]) -> Result<Cow<'b, [u8]>>,
+) -> Result<Cow<'a, [u8]>> {
+    match host {
+        Cow::Borrowed(host) => step(host),
+        Cow::Owned(host) => {
+            let changed = match step(&host)? {
+                Cow::Owned(changed) => Some(changed),
+                Cow::Borrowed(_) => None,
+            };
+            Ok(Cow::Owned(changed.unwrap_or(host)))
+        }
+    }
 }
 
 /// What a [`DatasetBuilder`]'s fill value was given as.
@@ -1651,10 +1708,11 @@ enum FillSource<T> {
 }
 
 /// The stored image of `values` in the dataset datatype `stored`, as
-/// `H5Dwrite` makes it from a buffer of `T`'s own datatype: the host bytes
-/// themselves when the two are one datatype, each element converted on the
-/// path `H5T_path_find` takes between them otherwise, with its rounding,
-/// clamping and refusals (H5Dio.c:1078-1096 at eeba6ab8).
+/// `H5Dwrite` makes it from a buffer of `T`'s own datatype: the described
+/// bytes of `values`, zero where `T` is padding, when the two are one
+/// datatype, each element converted on the path `H5T_path_find` takes between
+/// them otherwise, with its rounding, clamping and refusals (H5Dio.c:1078-1096
+/// at eeba6ab8).
 ///
 /// The one place every typed write — `write_raw`, `write_slice`, `append`,
 /// the builder's [`fill_value`](DatasetBuilder::fill_value) and
@@ -1671,13 +1729,11 @@ pub(crate) fn stored_image<'a, T: H5Type>(
     stored: &DatatypeMessage,
     background: impl FnOnce() -> Result<Vec<u8>>,
 ) -> Result<Cow<'a, [u8]>> {
-    // Safety: `T: H5Type` is a `Copy` type whose byte image is its value of
-    // `T::hdf5_type()`; the extent comes from the slice itself, and the
-    // result borrows `values`.
-    let host = unsafe {
-        std::slice::from_raw_parts(values.as_ptr() as *const u8, std::mem::size_of_val(values))
-    };
-    converted_image(&T::hdf5_type(), host, values.len(), stored, background).map_err(|e| match e {
+    let mem = T::hdf5_type();
+    through(crate::types::described_image(values)?, |host| {
+        converted_image(&mem, host, values.len(), stored, background)
+    })
+    .map_err(|e| match e {
         Hdf5Error::TypeMismatch(e) => {
             Hdf5Error::TypeMismatch(format!("{e}; write_raw_bytes() takes the stored image"))
         }
@@ -2889,8 +2945,10 @@ impl H5Dataset {
     /// — it is how [`write_raw`](Self::write_raw) and
     /// [`write_raw_bytes`](Self::write_raw_bytes) populate a chunked dataset
     /// (including the single auto-chunk created when a filter is set without
-    /// explicit chunk dimensions). Edge chunks are zero-padded to the full
-    /// chunk footprint, exactly as libhdf5 stores them.
+    /// explicit chunk dimensions). Chunks that fit the dataset's chunk cache
+    /// go through it, as libhdf5's `H5Dwrite` of the whole extent locks each
+    /// (H5Dchunk.c:3360-3404 at eeba6ab8); larger ones are stored at once,
+    /// edge chunks zero-padded to the full chunk footprint.
     fn write_full_image_chunked(
         &self,
         index: usize,
@@ -2911,10 +2969,14 @@ impl H5Dataset {
         // writes below must not interleave with a concurrent same-dataset
         // operation.
         let cell = writer.ds(index);
-        let _op = cell.write_op();
+        let _op = cell.write_op(crate::io::writer::Writes::Elements)?;
         // A buffered append tail would flush over the image at close; hand
         // it to the chunks first, the image below overwrites everything.
         writer.flush_append_buffer(index)?;
+        if writer.chunks_enter_cache(index) {
+            let dims = writer.dataset_dims(index).to_vec();
+            return Ok(writer.write_slice_inner(index, &vec![0; dims.len()], &dims, bytes)?);
+        }
         let chunk_dims = writer
             .dataset_chunk_dims(index)
             .ok_or_else(|| Hdf5Error::InvalidState("dataset has no chunk info".into()))?
@@ -3099,7 +3161,6 @@ impl H5Dataset {
         element_size: usize,
         chunk_bytes: usize,
     ) -> Result<()> {
-        use crate::format::bytes::to_usize;
         let rank = dims.len();
         if rank == 0 {
             // Scalar dataset: a single element, no chunking dimension.
@@ -3133,44 +3194,16 @@ impl H5Dataset {
             return Ok(()); // nothing of the dataset falls in this chunk
         }
 
-        // Row-major strides (in elements) for the source (over `dims`) and the
-        // destination chunk buffer (over `chunk_dims`).
-        let mut src_stride = vec![1u64; rank];
-        let mut dst_stride = vec![1u64; rank];
-        for d in (0..rank - 1).rev() {
-            src_stride[d] = src_stride[d + 1] * dims[d + 1];
-            dst_stride[d] = dst_stride[d + 1] * chunk_dims[d + 1];
-        }
-
-        // Copy one contiguous run along the last axis per outer multi-index.
-        let last = rank - 1;
-        let run = to_usize(extent[last])? * element_size;
-        let outer: u64 = extent[..last].iter().product::<u64>().max(1);
-        let mut idx = vec![0u64; rank]; // local indices within the chunk extent
-        for _ in 0..outer {
-            let mut src_off = 0u64;
-            let mut dst_off = 0u64;
-            for d in 0..rank {
-                let global = coords[d] * chunk_dims[d] + idx[d];
-                src_off += global * src_stride[d];
-                dst_off += idx[d] * dst_stride[d];
-            }
-            let s = to_usize(src_off)? * element_size;
-            let dpos = to_usize(dst_off)? * element_size;
-            out[dpos..dpos + run].copy_from_slice(&source[s..s + run]);
-
-            // Advance the multi-index over axes [0..last); the last axis is the
-            // contiguous run handled above.
-            let mut d = last;
-            while d > 0 {
-                d -= 1;
-                idx[d] += 1;
-                if idx[d] < extent[d] {
-                    break;
-                }
-                idx[d] = 0;
-            }
-        }
+        let origin: Vec<u64> = coords.iter().zip(chunk_dims).map(|(c, k)| c * k).collect();
+        crate::io::hyperslab::for_each_dual_row(
+            chunk_dims,
+            &vec![0; rank],
+            dims,
+            &origin,
+            &extent,
+            element_size as u64,
+            |row| crate::io::hyperslab::copy_row(out, source, &row),
+        )?;
         Ok(())
     }
 
@@ -3205,7 +3238,7 @@ impl H5Dataset {
                         // One op: the slot decode and the write see the same
                         // extents.
                         let cell = writer.ds(*index);
-                        let _op = cell.write_op();
+                        let _op = cell.write_op(crate::io::writer::Writes::Elements)?;
                         writer.flush_append_buffer(*index)?;
                         match kind {
                             // All four address a chunk by its grid
@@ -3289,7 +3322,7 @@ impl H5Dataset {
                         // One op: the slot decode and the write see the same
                         // extents.
                         let cell = writer.ds(*index);
-                        let _op = cell.write_op();
+                        let _op = cell.write_op(crate::io::writer::Writes::Stored)?;
                         writer.flush_append_buffer(*index)?;
                         if kind == ChunkIndexKind::FixedArray {
                             // Fixed-array dataset: decode the index-grid slot
@@ -3429,7 +3462,7 @@ impl H5Dataset {
                 // and the extend below must not interleave with a concurrent
                 // same-dataset operation.
                 let cell = writer.ds(*index);
-                let _op = cell.write_op();
+                let op = cell.write_op(bytes.writes(false))?;
                 let dims = writer.dataset_dims(*index).to_vec();
                 // Only the indexes that can grow (v2 B-tree, v1 B-tree,
                 // extensible array) move the extent with the chunk: compute
@@ -3444,12 +3477,7 @@ impl H5Dataset {
                 // still covers. Without the cap a legal edge chunk would be
                 // written and then rejected by the extend below.
                 let mut new_dims = dims.clone();
-                if !matches!(
-                    kind,
-                    ChunkIndexKind::FixedArray
-                        | ChunkIndexKind::Implicit
-                        | ChunkIndexKind::SingleChunk
-                ) {
+                if kind.grows_with_chunks() {
                     let chunk_dims = writer.dataset_chunk_dims(*index).ok_or_else(|| {
                         Hdf5Error::InvalidState("dataset has no chunk info".into())
                     })?;
@@ -3472,9 +3500,11 @@ impl H5Dataset {
                         *new = (*new).max(needed);
                     }
                 }
+                // Refused before the chunk is stored, not by the extend after.
+                op.writes(bytes.writes(new_dims != dims))?;
                 writer.write_chunk_at_coords_inner(*index, &coords, bytes)?;
                 if new_dims != dims {
-                    writer.extend_dataset_inner(*index, &new_dims)?;
+                    writer.extend_dataset_inner(&op, &new_dims)?;
                 }
                 Ok(())
             }
@@ -3569,7 +3599,7 @@ impl H5Dataset {
                 // acquisitions that a concurrent same-dataset append must not
                 // interleave with.
                 let cell = writer.ds(ds_index);
-                let _op = cell.write_op();
+                let op = cell.write_op(crate::io::writer::Writes::Elements)?;
 
                 let chunk_dims = writer
                     .dataset_chunk_dims(ds_index)
@@ -3674,7 +3704,7 @@ impl H5Dataset {
                 // Extend dims to include all frames (buffered + new)
                 let mut new_dims: Vec<u64> = dims;
                 new_dims[0] = logical_dim0;
-                writer.extend_dataset_inner(ds_index, &new_dims)?;
+                writer.extend_dataset_inner(&op, &new_dims)?;
 
                 Ok(())
             }
@@ -3761,12 +3791,11 @@ impl H5Dataset {
     /// `starts` and `counts` define the N-dimensional selection:
     /// `starts[d]` = first index along dim d, `counts[d]` = how many elements.
     pub fn read_slice<T: H5Type>(&self, starts: &[u64], counts: &[u64]) -> Result<Vec<T>> {
+        let width = element_width::<T>()?;
         let element_size = self.element_size();
-        if T::element_size() != element_size {
+        if width != element_size {
             return Err(Hdf5Error::TypeMismatch(format!(
-                "read type has element size {} but dataset has element size {}",
-                T::element_size(),
-                element_size,
+                "read type has element size {width} but dataset has element size {element_size}",
             )));
         }
         let starts_u64: Vec<u64> = starts.to_vec();
@@ -3784,15 +3813,9 @@ impl H5Dataset {
             // are touched once instead of being read into a byte buffer and
             // copied into a second one of the same size.
             read_image_into_new(count, |image| {
-                read_host_image(
-                    image,
-                    &info.datatype,
-                    T::element_size(),
-                    ReadDst::Fresh,
-                    |buf, dst| {
-                        Ok(found.read_slice_into(&view, &starts_u64, &counts_u64, buf, dst)?)
-                    },
-                )
+                read_host_image(image, &info.datatype, width, ReadDst::Fresh, |buf, dst| {
+                    Ok(found.read_slice_into(&view, &starts_u64, &counts_u64, buf, dst)?)
+                })
             })
         })
     }
@@ -3822,12 +3845,11 @@ impl H5Dataset {
         count: &[u64],
         block: &[u64],
     ) -> Result<Vec<T>> {
+        let width = element_width::<T>()?;
         let element_size = self.element_size();
-        if T::element_size() != element_size {
+        if width != element_size {
             return Err(Hdf5Error::TypeMismatch(format!(
-                "read type has element size {} but dataset has element size {}",
-                T::element_size(),
-                element_size,
+                "read type has element size {width} but dataset has element size {element_size}",
             )));
         }
         let hyperslab = crate::RegularHyperslab {
@@ -3852,7 +3874,7 @@ impl H5Dataset {
                 read_host_image(
                     image,
                     &found.info().datatype,
-                    T::element_size(),
+                    width,
                     ReadDst::Fresh,
                     |buf, _| Ok(found.read_hyperslab_into(&view, &hyperslab, buf)?),
                 )
@@ -3875,12 +3897,11 @@ impl H5Dataset {
     /// let picked: Vec<f64> = ds.read_points(&[vec![0, 0], vec![3, 4], vec![9, 9]]).unwrap();
     /// ```
     pub fn read_points<T: H5Type>(&self, points: &[Vec<u64>]) -> Result<Vec<T>> {
+        let width = element_width::<T>()?;
         let element_size = self.element_size();
-        if T::element_size() != element_size {
+        if width != element_size {
             return Err(Hdf5Error::TypeMismatch(format!(
-                "read type has element size {} but dataset has element size {}",
-                T::element_size(),
-                element_size,
+                "read type has element size {width} but dataset has element size {element_size}",
             )));
         }
         let points_u64: Vec<Vec<u64>> = points.iter().map(|p| p.to_vec()).collect();
@@ -3891,7 +3912,7 @@ impl H5Dataset {
                 read_host_image(
                     image,
                     &found.info().datatype,
-                    T::element_size(),
+                    width,
                     ReadDst::Fresh,
                     |buf, dst| Ok(found.read_points_into(&view, &points_u64, buf, dst)?),
                 )
@@ -3922,6 +3943,11 @@ impl H5Dataset {
     /// ```
     pub fn read_chunk_raw_at(&self, chunk_coords: &[u64]) -> Result<(Vec<u8>, u32)> {
         let coords_u64: Vec<u64> = chunk_coords.to_vec();
+        if let DatasetInfo::Writer { index, .. } = &self.info {
+            if let H5FileInner::Writer(writer) = &*borrow_inner(&self.file_inner)? {
+                writer.evict_cached_chunk(*index, &coords_u64)?;
+            }
+        }
         self.read_with(|reader, name| Ok(reader.read_chunk_raw_at(name, &coords_u64)?))
     }
 
@@ -3932,9 +3958,13 @@ impl H5Dataset {
     ///
     /// Works for both contiguous and chunked datasets. For a chunked dataset
     /// only the chunks the selection touches are rewritten — a partially
-    /// covered chunk is read back, patched, and written again, so updating one
-    /// row of an appendable dataset costs the chunks that row crosses rather
-    /// than the whole dataset. Elements of a touched chunk that the selection
+    /// covered chunk is read back once and patched in the dataset's chunk
+    /// cache, as libhdf5's is, so updating one row of an appendable dataset
+    /// costs the chunks that row crosses rather than the whole dataset. The
+    /// cache writes a chunk when it needs the room, when the last handle on
+    /// the dataset is dropped, and when the file or dataset is flushed or
+    /// closed; an error encoding the chunk is reported there. Elements of a
+    /// touched chunk that the selection
     /// does not cover keep their stored value, or the dataset's fill value if
     /// the chunk did not exist yet. Each `T` is converted into the dataset's
     /// datatype as [`write_raw`](Self::write_raw) converts it.
@@ -4084,17 +4114,22 @@ impl H5Dataset {
     ///
     /// The dataset must have been created with
     /// [`object_references`](DatasetBuilder::object_references). A path names
-    /// a dataset or a group (`/` is the root group) and must already exist;
-    /// what reaches the file is the target's object header address, which is
-    /// assigned when the file is finalized. Elements left unwritten read back
-    /// as null references.
+    /// a dataset, a group (`/` is the root group) or a committed datatype
+    /// and must already exist; it starts at this dataset unless it begins
+    /// with `/`, as `H5Rcreate_object` starts at its `loc_id`, so `.` is this
+    /// dataset and no other relative path names anything. What reaches the
+    /// file is the target's object header address, which is assigned when
+    /// the file is finalized. Elements left unwritten read back as null
+    /// references.
     pub fn write_object_references(&self, paths: &[&str]) -> Result<()> {
         match &self.info {
             DatasetInfo::Writer { index, .. } => {
                 let inner = borrow_inner(&self.file_inner)?;
                 match &*inner {
                     H5FileInner::Writer(writer) => {
-                        writer.write_object_references(*index, 0, paths)?;
+                        let paths = names_at_dataset(writer, *index, paths.iter().copied())?;
+                        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+                        writer.write_object_references(*index, 0, &paths)?;
                         Ok(())
                     }
                     _ => Err(Hdf5Error::InvalidState(
@@ -4184,7 +4219,9 @@ impl H5Dataset {
     ///
     /// The dataset must have been created with
     /// [`region_references`](DatasetBuilder::region_references). Each target is
-    /// the path of an existing *dataset* and a [`Selection`] over it, which
+    /// the path of an existing *dataset*, starting at this one as in
+    /// [`write_object_references`](Self::write_object_references), and a
+    /// [`Selection`] over it, which
     /// must fit that dataset's extent — the rule `H5Rcreate` applies. What
     /// reaches the file is a global-heap object holding the target's object
     /// header address (assigned when the file is finalized) and the serialized
@@ -4212,7 +4249,13 @@ impl H5Dataset {
                 let inner = borrow_inner(&self.file_inner)?;
                 match &*inner {
                     H5FileInner::Writer(writer) => {
-                        writer.write_region_references(*index, 0, targets)?;
+                        let paths = names_at_dataset(writer, *index, targets.iter().map(|t| t.0))?;
+                        let targets: Vec<(&str, Selection)> = paths
+                            .iter()
+                            .zip(targets)
+                            .map(|(path, (_, selection))| (path.as_str(), selection.clone()))
+                            .collect();
+                        writer.write_region_references(*index, 0, &targets)?;
                         Ok(())
                     }
                     _ => Err(Hdf5Error::InvalidState(
@@ -4231,7 +4274,9 @@ impl H5Dataset {
     /// The dataset must have been created with
     /// [`std_region_references`](DatasetBuilder::std_region_references) or one
     /// of its two siblings, which make the same datatype. Each target is the
-    /// path of an existing *dataset* and a [`Selection`] over it, which must
+    /// path of an existing *dataset*, starting at this one as in
+    /// [`write_object_references`](Self::write_object_references), and a
+    /// [`Selection`] over it, which must
     /// fit that dataset's extent. What reaches the file is a global-heap blob
     /// holding the target's object header address (assigned when the file is
     /// finalized) and the serialized selection, and an element carrying the
@@ -4249,7 +4294,9 @@ impl H5Dataset {
     /// `0..targets.len()` — `H5Rcreate_attr` plus `H5Dwrite` of an
     /// `H5T_STD_REF` dataset.
     ///
-    /// Each target is the path of an existing object — a dataset, a group, or
+    /// Each target is the path of an existing object, starting at this
+    /// dataset as in [`write_object_references`](Self::write_object_references)
+    /// — a dataset, a group, or
     /// `/` for the root group — and the name of an attribute it already
     /// carries. There is no pre-1.12 form of this reference kind, so the
     /// dataset must have been created with
@@ -4264,14 +4311,21 @@ impl H5Dataset {
     }
 
     /// Store `targets` as 1.12 reference elements, whatever mix of kinds they
-    /// are: the one path both revised-reference writers take.
+    /// are: the one path both revised-reference writers take. Each path
+    /// starts at this dataset ([`names_at_dataset`]).
     fn write_revised_references(&self, targets: &[(&str, ReferenceTarget)]) -> Result<()> {
         match &self.info {
             DatasetInfo::Writer { index, .. } => {
                 let inner = borrow_inner(&self.file_inner)?;
                 match &*inner {
                     H5FileInner::Writer(writer) => {
-                        writer.write_revised_references(*index, 0, targets)?;
+                        let paths = names_at_dataset(writer, *index, targets.iter().map(|t| t.0))?;
+                        let targets: Vec<(&str, ReferenceTarget)> = paths
+                            .iter()
+                            .zip(targets)
+                            .map(|(path, (_, target))| (path.as_str(), target.clone()))
+                            .collect();
+                        writer.write_revised_references(*index, 0, &targets)?;
                         Ok(())
                     }
                     _ => Err(Hdf5Error::InvalidState(
@@ -4403,14 +4457,15 @@ impl H5Dataset {
     /// # Errors
     ///
     /// Returns an error if:
-    /// - The raw data size is not a multiple of `T::element_size()`.
+    /// - `T::element_size()` is not `size_of::<T>()`, or that is not the
+    ///   dataset's element size.
+    /// - The raw data size is not a multiple of `size_of::<T>()`.
     pub fn read_raw<T: H5Type>(&self) -> Result<Vec<T>> {
+        let width = element_width::<T>()?;
         let element_size = self.element_size();
-        if T::element_size() != element_size {
+        if width != element_size {
             return Err(Hdf5Error::TypeMismatch(format!(
-                "read type has element size {} but dataset has element size {}",
-                T::element_size(),
-                element_size,
+                "read type has element size {width} but dataset has element size {element_size}",
             )));
         }
         self.read_with(|reader, name| {
@@ -4420,24 +4475,20 @@ impl H5Dataset {
             let view = found.read_view()?;
             let total =
                 crate::format::bytes::to_usize(Hdf5Reader::raw_size_of(info, view.dims(info)))?;
-            if !total.is_multiple_of(T::element_size()) {
+            if !total.is_multiple_of(width) {
                 return Err(Hdf5Error::TypeMismatch(format!(
                     "raw data size {total} is not a multiple of element size {}",
-                    T::element_size(),
+                    width,
                 )));
             }
 
             // The image is read into the vector this returns, so the
             // bytes are touched once rather than being zeroed, read, and
             // then copied into a second buffer of the same size.
-            read_image_into_new(total / T::element_size(), |image| {
-                read_host_image(
-                    image,
-                    datatype,
-                    T::element_size(),
-                    ReadDst::Fresh,
-                    |buf, dst| Ok(found.read_raw_into(&view, buf, dst)?),
-                )
+            read_image_into_new(total / width, |image| {
+                read_host_image(image, datatype, width, ReadDst::Fresh, |buf, dst| {
+                    Ok(found.read_raw_into(&view, buf, dst)?)
+                })
             })
         })
     }
@@ -4658,9 +4709,10 @@ impl H5Dataset {
     /// Read the whole dataset into a caller-provided buffer, with no allocation.
     ///
     /// `out` must have exactly `product(dims)` elements (the dataset's element
-    /// count) and `T::element_size()` must match the dataset's on-disk element
-    /// size, otherwise an error is returned and `out` is left unspecified. The
-    /// zero-copy counterpart of [`read_raw`](Self::read_raw): the bytes are read
+    /// count) and `size_of::<T>()`, which `T::element_size()` must equal, must
+    /// match the dataset's on-disk element size, otherwise an error is returned
+    /// and `out` is left unspecified. The zero-copy counterpart of
+    /// [`read_raw`](Self::read_raw): the bytes are read
     /// straight into `out` rather than into a fresh `Vec`, so a pinned /
     /// page-locked host buffer can be filled in one pass and DMA'd to a GPU
     /// without the extra staging copy a `read_raw` + copy-into-pinned would
@@ -4677,29 +4729,27 @@ impl H5Dataset {
     /// ds.read_raw_into(&mut buf).unwrap();
     /// ```
     pub fn read_raw_into<T: H5Type>(&self, out: &mut [T]) -> Result<()> {
+        let width = element_width::<T>()?;
         let element_size = self.element_size();
-        if T::element_size() != element_size {
+        if width != element_size {
             return Err(Hdf5Error::TypeMismatch(format!(
-                "read type has element size {} but dataset has element size {}",
-                T::element_size(),
-                element_size,
+                "read type has element size {width} but dataset has element size {element_size}",
             )));
         }
-        // Safety: `T: H5Type` is a `Copy` POD numeric with a defined
-        // byte representation; every bit pattern the read writes is a
-        // valid `T`. The byte view borrows `out` exclusively for this
-        // call, and `out.len() * element_size` cannot overflow because
-        // it is the byte length of an existing slice (<= isize::MAX).
-        let byte_len = out.len() * T::element_size();
-        let bytes =
-            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, byte_len) };
+        // Safety: any `size_of::<T>()` bytes are a valid `T` (`H5Type`'s
+        // contract), so whatever the read stores leaves `out` valid. The
+        // view is `out`'s own extent and borrows it exclusively for this call.
+        let byte_len = size_of_val(out);
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut MaybeUninit<u8>, byte_len)
+        };
         self.read_with(|reader, name| {
             let found = reader.locate(name)?;
             let view = found.read_view()?;
             read_host_image(
                 bytes,
                 &found.info().datatype,
-                T::element_size(),
+                width,
                 ReadDst::Reused,
                 |buf, dst| Ok(found.read_raw_into(&view, buf, dst)?),
             )
@@ -4709,8 +4759,9 @@ impl H5Dataset {
     /// Read a hyperslab into a caller-provided buffer, with no allocation.
     ///
     /// `out` must have exactly `product(counts)` elements and
-    /// `T::element_size()` must match the dataset's element size. The zero-copy
-    /// counterpart of [`read_slice`](Self::read_slice) and the slice analogue of
+    /// `size_of::<T>()`, which `T::element_size()` must equal, must match the
+    /// dataset's element size. The zero-copy counterpart of
+    /// [`read_slice`](Self::read_slice) and the slice analogue of
     /// [`read_raw_into`](Self::read_raw_into): only chunks overlapping the
     /// selection are read, and the selected bytes land directly in `out` — the
     /// entry point for reading one frame / block straight into a pinned host
@@ -4731,28 +4782,27 @@ impl H5Dataset {
         starts: &[u64],
         counts: &[u64],
     ) -> Result<()> {
+        let width = element_width::<T>()?;
         let element_size = self.element_size();
-        if T::element_size() != element_size {
+        if width != element_size {
             return Err(Hdf5Error::TypeMismatch(format!(
-                "read type has element size {} but dataset has element size {}",
-                T::element_size(),
-                element_size,
+                "read type has element size {width} but dataset has element size {element_size}",
             )));
         }
         let starts_u64: Vec<u64> = starts.to_vec();
         let counts_u64: Vec<u64> = counts.to_vec();
-        // Safety: see `read_raw_into` — `T: H5Type` POD, exclusive
-        // borrow of `out`, byte length within bounds.
-        let byte_len = out.len() * T::element_size();
-        let bytes =
-            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, byte_len) };
+        // Safety: as `read_raw_into`'s.
+        let byte_len = size_of_val(out);
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut MaybeUninit<u8>, byte_len)
+        };
         self.read_with(|reader, name| {
             let found = reader.locate(name)?;
             let view = found.read_view()?;
             read_host_image(
                 bytes,
                 &found.info().datatype,
-                T::element_size(),
+                width,
                 ReadDst::Reused,
                 |buf, dst| Ok(found.read_slice_into(&view, &starts_u64, &counts_u64, buf, dst)?),
             )
@@ -4784,6 +4834,7 @@ pub(crate) mod numeric {
         byte_swapped, native_float, native_float_type, Conversion, IntLayout,
     };
     use crate::io::reader::{read_image_into_new, read_image_into_new_unchecked};
+    use std::mem::MaybeUninit;
 
     /// The on-disk element shape `classify` accepted.
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5101,7 +5152,7 @@ pub(crate) mod numeric {
     pub fn read<T, F>(kind: SourceKind, bytes: usize, define: F) -> Result<Vec<T>>
     where
         T: Sealed,
-        F: FnOnce(&mut [u8]) -> Result<()>,
+        F: FnOnce(&mut [MaybeUninit<u8>]) -> Result<()>,
     {
         let count = elements(kind, bytes)?;
         if T::NATIVE == Some(kind) {
@@ -8530,12 +8581,15 @@ mod tests {
     #[test]
     fn read_host_image_converts_scalars_and_composites() {
         use crate::dataset::{read_host_image, FOREIGN_BYTE_ORDER, HOST_BYTE_ORDER};
+        use crate::format::defined::Byte;
         use crate::io::file_handle::ReadDst;
 
         let foreign = FOREIGN_BYTE_ORDER;
         let host = |stored: &[u8], dt: &DatatypeMessage, width, out: &mut [u8], dst| {
+            // SAFETY: the read stores only bytes.
+            let out = unsafe { Byte::as_uninit(out) };
             read_host_image(out, dt, width, dst, |buf, _| {
-                buf.copy_from_slice(stored);
+                Byte::copy_in(buf, stored);
                 Ok(())
             })
         };
@@ -9716,7 +9770,7 @@ mod tests {
             raw: &[u8],
         ) -> crate::error::Result<Vec<T>> {
             numeric::read(kind, raw.len(), |image| {
-                image.copy_from_slice(raw);
+                crate::format::defined::Byte::copy_in(image, raw);
                 Ok(())
             })
         }
@@ -10057,7 +10111,7 @@ mod tests {
         use crate::format::messages::data_layout::DataLayoutMessage;
         let reader = crate::io::reader::Hdf5Reader::open(path).unwrap();
         match &reader.dataset_info(name).unwrap().layout {
-            DataLayoutMessage::Compact { data } => Some(data.clone()),
+            DataLayoutMessage::Compact { data, .. } => Some(data.clone()),
             other => panic!("{name}: expected a compact layout, got {other:?}"),
         }
     }
@@ -11376,6 +11430,7 @@ mod tests {
     /// [`H5Dataset::filters`] reports the stored pipeline in order — and
     /// the negative case: an unfiltered dataset reports an empty pipeline,
     /// not an error.
+    #[cfg(feature = "deflate")]
     #[test]
     fn filters_reports_the_stored_pipeline() {
         use crate::format::messages::filter::{FILTER_DEFLATE, FILTER_SHUFFLE, FLAG_OPTIONAL};

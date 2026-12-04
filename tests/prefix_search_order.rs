@@ -67,6 +67,29 @@ impl Drop for EnvVarGuard {
     }
 }
 
+/// Moves the process into a directory and back to the one it left when
+/// dropped, a panic included. The current directory is process-global like
+/// the environment, so it is taken under [`env_lock`] too.
+struct CwdGuard(PathBuf);
+
+impl CwdGuard {
+    fn enter(dir: &Path) -> Self {
+        let prior = std::env::current_dir().unwrap();
+        std::env::set_current_dir(dir).unwrap();
+        Self(prior)
+    }
+}
+
+impl Drop for CwdGuard {
+    fn drop(&mut self) {
+        if let Err(e) = std::env::set_current_dir(&self.0) {
+            if !std::thread::panicking() {
+                panic!("cannot return to {}: {e}", self.0.display());
+            }
+        }
+    }
+}
+
 /// Per-test unique root, so no two tests resolve into each other's files.
 fn root(label: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -658,9 +681,7 @@ fn an_efile_prefix_expands_origin_and_treats_dot_as_no_prefix() {
         "the expansion keeps whatever follows ${{ORIGIN}}"
     );
 
-    // nextest runs each test in its own process, so moving the current
-    // directory here cannot reach another test.
-    std::env::set_current_dir(root.join("cwd")).unwrap();
+    let cwd = CwdGuard::enter(&root.join("cwd"));
     assert_eq!(
         efl_reads(&ext, DatasetAccess::new().efile_prefix(".")),
         Some(5),
@@ -671,7 +692,7 @@ fn an_efile_prefix_expands_origin_and_treats_dot_as_no_prefix() {
         Some(5),
         "naming no prefix resolves the same way"
     );
-    std::env::set_current_dir("/").unwrap();
+    drop(cwd);
     std::fs::remove_dir_all(&root).ok();
 }
 
@@ -854,7 +875,7 @@ fn written(dir: &Path) -> Option<i32> {
 fn an_efile_prefix_decides_where_a_write_creates_its_raw_data_file() {
     let _env = env_lock();
     let root = root("efile_write_prop");
-    std::env::set_current_dir(root.join("cwd")).unwrap();
+    let cwd = CwdGuard::enter(&root.join("cwd"));
     let ext = external_file_written(&root, Some(&dir_str(&root, "far")), 1);
 
     assert_eq!(written(&root.join("far")), Some(1));
@@ -876,7 +897,7 @@ fn an_efile_prefix_decides_where_a_write_creates_its_raw_data_file() {
         Some(1),
         "a read naming the same prefix finds what the write left"
     );
-    std::env::set_current_dir("/").unwrap();
+    drop(cwd);
     std::fs::remove_dir_all(&root).ok();
 }
 
@@ -1017,9 +1038,7 @@ fn a_prefix_variable_set_while_running_reaches_only_the_virtual_search() {
 fn a_written_efile_prefix_expands_origin_and_treats_dot_as_no_prefix() {
     let _env = env_lock();
     let root = root("efile_write_origin");
-    // nextest runs each test in its own process, so moving the current
-    // directory here cannot reach another test.
-    std::env::set_current_dir(root.join("cwd")).unwrap();
+    let cwd = CwdGuard::enter(&root.join("cwd"));
 
     external_file_written(&root, Some("${ORIGIN}"), 9);
     assert_eq!(written(&root.join("home")), Some(9));
@@ -1042,7 +1061,7 @@ fn a_written_efile_prefix_expands_origin_and_treats_dot_as_no_prefix() {
         "naming no prefix resolves the same way"
     );
 
-    std::env::set_current_dir("/").unwrap();
+    drop(cwd);
     std::fs::remove_dir_all(&root).ok();
 }
 
@@ -1132,7 +1151,7 @@ fn a_second_write_open_of_an_internal_dataset_may_not_disagree_about_the_efile_p
 fn a_reopened_external_dataset_is_written_under_the_prefix_its_open_names() {
     let _env = env_lock();
     let root = root("efile_write_reopen");
-    std::env::set_current_dir(root.join("cwd")).unwrap();
+    let cwd = CwdGuard::enter(&root.join("cwd"));
     let path = root.join("home").join("ext.h5");
     let file = H5File::create(&path).unwrap();
     file.new_dataset::<i32>()
@@ -1163,7 +1182,7 @@ fn a_reopened_external_dataset_is_written_under_the_prefix_its_open_names() {
         None,
         "the reopen's own prefix answers, not the default the create had"
     );
-    std::env::set_current_dir("/").unwrap();
+    drop(cwd);
     std::fs::remove_dir_all(&root).ok();
 }
 
@@ -1293,7 +1312,7 @@ fn a_virtual_source_takes_no_efile_prefix_from_the_dataset_reading_it() {
     let _env = env_lock();
     let root = root("vds_source_efile");
     raw(&root.join("far"), 7);
-    std::env::set_current_dir(root.join("cwd")).unwrap();
+    let cwd = CwdGuard::enter(&root.join("cwd"));
     let path = root.join("home").join("top.h5");
     let file = H5File::create(&path).unwrap();
     file.new_dataset::<i32>()
@@ -1320,6 +1339,6 @@ fn a_virtual_source_takes_no_efile_prefix_from_the_dataset_reading_it() {
     let e = file.dataset_with("e", far()).unwrap();
     assert_eq!(e.read_raw::<i32>().unwrap(), vec![7; 4]);
     drop((e, file));
-    std::env::set_current_dir("/").unwrap();
+    drop(cwd);
     std::fs::remove_dir_all(&root).ok();
 }

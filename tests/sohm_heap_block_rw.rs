@@ -5,6 +5,8 @@
 //! A session that changes the table goes into it around that block. Fixture
 //! from `fixtures/gen_sohm_heap_block.py`.
 
+pub mod common;
+
 use rust_hdf5::{H5File, Hdf5Error};
 
 type Attrs = Vec<(&'static str, Vec<i64>)>;
@@ -103,29 +105,11 @@ fn a_session_that_changes_the_table_goes_around_the_block_that_does_not_read() {
             }
         })
         .collect();
-    let pythons: Vec<String> = match std::env::var("RUST_HDF5_TEST_PYTHON") {
-        Ok(p) => vec![p],
-        Err(_) => [
-            "/home/stevek/micromamba/envs/tomo/bin/python",
-            "/home/stevek/micromamba/envs/h5py316/bin/python",
-        ]
-        .iter()
-        .map(|p| p.to_string())
-        .collect(),
-    };
-    for py in pythons.iter().filter(|p| std::path::Path::new(p).exists()) {
-        let out = std::process::Command::new(py)
-            .arg("-I")
-            .arg("tests/fixtures/gen_sohm_heap_block.py")
-            .arg(&path)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(String::from_utf8_lossy(&out.stdout), report, "{py}");
+    for py in common::pythons("the libhdf5 check") {
+        let out = common::run_python(&py, |c| {
+            c.arg("tests/fixtures/gen_sohm_heap_block.py").arg(&path)
+        });
+        assert_eq!(out, report, "{}", py.display());
     }
     std::fs::remove_file(&path).ok();
 }

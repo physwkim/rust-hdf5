@@ -8,6 +8,8 @@
 
 #![cfg(feature = "deflate")]
 
+pub mod common;
+
 use rust_hdf5::format::messages::datatype::{
     ByteOrder, CompoundMember, DatatypeMessage, EnumMember,
 };
@@ -17,10 +19,6 @@ use rust_hdf5::format::messages::filter::{
 use rust_hdf5::{BitPad, FilterPipeline, FloatNormalization, H5File, LibverBound, ScaleType};
 
 const FIXTURE: &str = "tests/fixtures/filter_set_local.h5";
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 
 struct Scratch(std::path::PathBuf);
 
@@ -512,24 +510,10 @@ fn the_builder_fills_in_what_libhdf5_set_local_does() {
     file.close().unwrap();
 
     let names: Vec<&str> = cases.iter().map(|c| c.0).collect();
-    for py in PYTHONS {
-        if !std::path::Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
-        let describe = |path: &str| {
-            let out = std::process::Command::new(py)
-                .args(["-I", "-c", DESCRIBE, path])
-                .args(&names)
-                .output()
-                .expect("failed to spawn python");
-            assert!(
-                out.status.success(),
-                "{py} on {path}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8(out.stdout).unwrap()
-        };
+    for py in common::pythons("the libhdf5 check") {
+        let describe =
+            |path: &str| common::run_python(&py, |c| c.args(["-c", DESCRIBE, path]).args(&names));
+        let py = py.display();
         let (got, want) = (describe(ours.0.to_str().unwrap()), describe(FIXTURE));
         for (g, w) in got.lines().zip(want.lines()) {
             assert_eq!(g, w, "{py}");

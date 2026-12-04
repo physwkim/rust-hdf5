@@ -1,10 +1,12 @@
 use std::fs::{File, OpenOptions};
+use std::mem::MaybeUninit;
 use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::{Mutex, PoisonError, RwLock};
 
+use crate::format::defined::Byte;
 use crate::io::locking::{self, FileLocking, LockMode};
 
 // The `threadsafe` writer's safety rests on positioned I/O: concurrent
@@ -263,24 +265,52 @@ impl std::ops::Deref for LockedMap {
 /// workload lost 7.7%, which this ceiling gives back.
 ///
 /// The ceiling only prices the cold row of the table. A read whose
-/// destination the caller keeps — [`ReadDst::Reused`], asserted by the
-/// public `*_into` dataset reads — is the warm row, where the map wins at
+/// destination the caller keeps — [`ReadDst::Reused`] or
+/// [`ReadDst::Rewritten`], asserted by the public `*_into` dataset reads —
+/// is the warm row, where the map wins at
 /// every size, so it is served from the map with no ceiling at all.
 #[cfg(feature = "mmap")]
 const MAP_MAX_READ: usize = 8 << 10;
 
-/// Where a read's bytes land, as far as the fault cost of the destination
-/// is concerned. The table on [`MAP_MAX_READ`] is priced by this fact:
-/// `Fresh` is its cold row (the read's own allocation, faulted in as it
-/// fills), `Reused` its warm row (a buffer the caller holds across calls,
-/// already faulted). Callers state the fact; [`ReadSource::map_for`] alone
-/// turns it into a choice.
+/// Where a read's bytes land: the read's own allocation, or a buffer the
+/// caller holds. The table on [`MAP_MAX_READ`] is priced by this fact:
+/// `Fresh` is its cold row (faulted in as it fills), a caller's buffer its
+/// warm row (already faulted). Callers state the fact; [`ReadSource::map_for`]
+/// alone turns it into a choice, and [`ReadDst::background`] alone decides
+/// what the bytes a read writes no value to hold.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ReadDst {
-    /// The destination was allocated for this read.
+    /// The destination was allocated for this read, and may hold nothing
+    /// yet; the read defines every byte of it.
     Fresh,
-    /// The destination is a buffer the caller reuses across reads.
+    /// The destination is a buffer the caller reuses across reads. A byte
+    /// the read writes no value to keeps what the caller left there, as
+    /// `H5Dread` keeps it, and is never read: a struct's padding holds no
+    /// value.
     Reused,
+    /// A buffer the caller reuses, of which the read defines every byte, as
+    /// of a fresh one: for a read whose bytes are converted in place after.
+    Rewritten,
+}
+
+impl ReadDst {
+    /// This destination, for a read that must define every byte of it.
+    pub(crate) fn defined(self) -> Self {
+        match self {
+            ReadDst::Reused => ReadDst::Rewritten,
+            dst => dst,
+        }
+    }
+
+    /// `out`, a destination of this kind, ready for a read that writes no
+    /// value to some of its bytes: zeroed now, unless those keep the
+    /// caller's.
+    pub(crate) fn background(self, out: &mut [MaybeUninit<u8>]) -> &mut [MaybeUninit<u8>] {
+        if self != ReadDst::Reused {
+            out.fill(MaybeUninit::new(0));
+        }
+        out
+    }
 }
 
 impl ReadSource {
@@ -335,7 +365,7 @@ impl ReadSource {
     #[cfg(feature = "mmap")]
     fn map_for(&self, len: usize, dst: ReadDst) -> Option<&LockedMap> {
         match self {
-            ReadSource::Mapped(map) if dst == ReadDst::Reused || len <= MAP_MAX_READ => Some(map),
+            ReadSource::Mapped(map) if dst != ReadDst::Fresh || len <= MAP_MAX_READ => Some(map),
             _ => None,
         }
     }
@@ -352,25 +382,11 @@ impl ReadSource {
     /// Exactly `len` bytes at absolute offset `at`, in a fresh `Vec`, with
     /// zeros past the file's last byte when `zeros` and `UnexpectedEof`
     /// there otherwise.
-    ///
-    /// The map gets its own copy rather than the `pread` path's
-    /// zero-then-fill: the bytes are already there to be copied, and zeroing
-    /// a buffer that is about to be overwritten is a second pass over it.
     fn read_vec(&self, file: &File, at: u64, len: usize, zeros: bool) -> std::io::Result<Vec<u8>> {
-        #[cfg(feature = "mmap")]
-        if let Some(bytes) = self
-            .map_for(len, ReadDst::Fresh)
-            .and_then(|map| mapped_range(map, at, len))
-        {
-            return Ok(bytes.to_vec());
-        }
-        let mut buf = zeroed(len)?;
-        if zeros {
-            pread_upto(file, at, &mut buf)?;
-        } else {
-            pread_exact(file, at, &mut buf)?;
-        }
-        Ok(buf)
+        read_new(len, |buf| {
+            self.read_exact_into(file, at, buf, ReadDst::Fresh, zeros)?;
+            Ok(len)
+        })
     }
 
     /// Up to `max_len` bytes at absolute offset `at`, stopping at the end of
@@ -383,48 +399,70 @@ impl ReadSource {
         max_len: usize,
         zeros: bool,
     ) -> std::io::Result<Vec<u8>> {
-        #[cfg(feature = "mmap")]
-        if let Some(bytes) = self
-            .map_for(max_len, ReadDst::Fresh)
-            .and_then(|map| mapped_range(map, at, max_len))
-        {
-            return Ok(bytes.to_vec());
-        }
-        let mut buf = zeroed(max_len)?;
-        let total = pread_upto(file, at, &mut buf)?;
-        if !zeros {
-            buf.truncate(total);
-        }
-        Ok(buf)
+        read_new(max_len, |buf| {
+            self.read_into(file, at, buf, ReadDst::Fresh, zeros)
+        })
     }
 
     /// Exactly `buf.len()` bytes at absolute offset `at`, straight into
     /// `buf`. Past the file's last byte: zeros when `zeros`, as in
-    /// [`read_vec`](Self::read_vec), and otherwise the `UnexpectedEof` a
-    /// short `pread` reports.
+    /// [`read_vec`](Self::read_vec), and otherwise `UnexpectedEof`.
     fn read_exact_into(
         &self,
         file: &File,
         at: u64,
-        buf: &mut [u8],
+        buf: &mut [MaybeUninit<u8>],
         dst: ReadDst,
         zeros: bool,
     ) -> std::io::Result<()> {
+        if self.read_into(file, at, buf, dst, zeros)? < buf.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "failed to fill whole buffer",
+            ));
+        }
+        Ok(())
+    }
+
+    /// The one read of the file: up to `buf.len()` bytes at absolute offset
+    /// `at`, straight into `buf`, from the map or the descriptor as
+    /// [`map_for`](Self::map_for) decides; how many it stored, from the
+    /// front. Past the file's last byte: zeros when `zeros`, filling `buf`.
+    fn read_into(
+        &self,
+        file: &File,
+        at: u64,
+        buf: &mut [MaybeUninit<u8>],
+        dst: ReadDst,
+        zeros: bool,
+    ) -> std::io::Result<usize> {
         #[cfg(feature = "mmap")]
         if let Some(bytes) = self
             .map_for(buf.len(), dst)
             .and_then(|map| mapped_range(map, at, buf.len()))
         {
-            buf.copy_from_slice(bytes);
-            return Ok(());
+            Byte::copy_in(buf, bytes);
+            return Ok(buf.len());
         }
         let _ = dst;
-        if zeros {
-            let read = pread_upto(file, at, buf)?;
-            buf[read..].fill(0);
-            return Ok(());
+        let read = pread_upto(file, at, buf)?;
+        if !zeros {
+            return Ok(read);
         }
-        pread_exact(file, at, buf)
+        buf[read..].fill(MaybeUninit::new(0));
+        Ok(buf.len())
+    }
+
+    /// The `len` bytes at absolute offset `at` in the map, where
+    /// [`read_exact_into`](Self::read_exact_into) would serve `piece`-byte
+    /// parts of them into `dst` from it.
+    fn lend(&self, at: u64, len: u64, piece: usize, dst: ReadDst) -> Option<&[u8]> {
+        #[cfg(feature = "mmap")]
+        if let Some(map) = self.map_for(piece, dst) {
+            return mapped_range(map, at, usize::try_from(len).ok()?);
+        }
+        let _ = (at, len, piece, dst);
+        None
     }
 }
 
@@ -500,27 +538,26 @@ fn mapped_range(map: &memmap2::Mmap, at: u64, len: usize) -> Option<&[u8]> {
     map.get(usize::try_from(at).ok()?..usize::try_from(end).ok()?)
 }
 
-/// `len` zero bytes, or an error where `vec![0; len]` would abort: a length
-/// the file supplies is bounded by no end of allocation under SWMR read.
-fn zeroed(len: usize) -> std::io::Result<Vec<u8>> {
-    if len == 0 {
-        return Ok(Vec::new());
-    }
-    let refused = || {
+/// A new buffer of the first bytes `read` stores to in `len` bytes of room,
+/// as many as it reports, or an error where `vec![0; len]` would abort: a
+/// length the file supplies is bounded by no end of allocation under SWMR
+/// read. `read` may report only bytes it stored to, from the front.
+fn read_new(
+    len: usize,
+    read: impl FnOnce(&mut [MaybeUninit<u8>]) -> std::io::Result<usize>,
+) -> std::io::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(len).map_err(|_| {
         std::io::Error::new(
             std::io::ErrorKind::OutOfMemory,
             format!("cannot allocate {len} bytes for a read (file may be corrupt)"),
         )
-    };
-    let layout = std::alloc::Layout::array::<u8>(len).map_err(|_| refused())?;
-    // SAFETY: `layout` is not zero-sized.
-    let ptr = unsafe { std::alloc::alloc_zeroed(layout) };
-    if ptr.is_null() {
-        return Err(refused());
-    }
-    // SAFETY: the global allocator returned `ptr` for `layout`, the layout of
-    // `len` bytes, and every one of them is initialized to zero.
-    Ok(unsafe { Vec::from_raw_parts(ptr, len, len) })
+    })?;
+    let n = read(&mut buf.spare_capacity_mut()[..len])?;
+    assert!(n <= len, "{n} bytes read into {len}");
+    // SAFETY: `read`'s contract: it stored to the first `n` bytes.
+    unsafe { buf.set_len(n) };
+    Ok(buf)
 }
 
 /// Upper bound on the buffered range, as `H5F_ACCUM_MAX_SIZE` bounds
@@ -619,10 +656,10 @@ impl Accum {
     /// the bytes the file already holds there.
     fn write_out(&mut self, file: &File) -> std::io::Result<()> {
         if !self.gaps.is_empty() {
-            // Zeroed, so the tail of a run that reaches past the end of the
-            // file keeps the zeros a hole reads as.
-            let mut on_disk = vec![0u8; self.buf.len()];
-            pread_upto(file, self.start, &mut on_disk)?;
+            // The tail of a run that reaches past the end of the file reads
+            // as the zeros a hole holds.
+            let on_disk =
+                ReadSource::Pread.read_vec_upto(file, self.start, self.buf.len(), true)?;
             for gap in std::mem::take(&mut self.gaps) {
                 self.buf[gap.clone()].copy_from_slice(&on_disk[gap]);
             }
@@ -987,8 +1024,10 @@ impl FileHandle {
         let mut addr = 0u64;
         loop {
             if addr + HDF5_SIGNATURE.len() as u64 <= file_len {
+                // SAFETY: a read stores only bytes.
+                let room = unsafe { Byte::as_uninit(&mut buf) };
                 self.source
-                    .read_exact_into(&self.file, addr, &mut buf, ReadDst::Fresh, false)?;
+                    .read_exact_into(&self.file, addr, room, ReadDst::Fresh, false)?;
                 if buf == HDF5_SIGNATURE {
                     return Ok(Some(addr));
                 }
@@ -1153,12 +1192,17 @@ impl FileHandle {
     /// a reused buffer lets a mapped handle serve the read from its map at
     /// any size. The fact is a required argument, not a defaulted wrapper,
     /// so no call site can leave it unstated.
-    pub fn read_exact_at_into(
+    ///
+    /// `buf` may be room nothing has stored to yet; on `Ok` every byte of it
+    /// is stored to.
+    pub(crate) fn read_exact_at_into<B: Byte>(
         &self,
         offset: u64,
-        buf: &mut [u8],
+        buf: &mut [B],
         dst: ReadDst,
     ) -> std::io::Result<()> {
+        // SAFETY: a read stores only bytes.
+        let buf = unsafe { B::as_uninit(buf) };
         self.flush()?;
         let at = self.abs(offset)?;
         if let Some(eoa) = self.alloc.reads() {
@@ -1166,6 +1210,26 @@ impl FileHandle {
         }
         self.source
             .read_exact_into(&self.file, at, buf, dst, self.alloc.zero_fills())
+    }
+
+    /// The `len` bytes at `offset` in place, where this handle would serve
+    /// [`read_exact_at_into`](Self::read_exact_at_into) reads of
+    /// `piece`-byte parts of them into `dst` out of its map, and the map
+    /// holds them all. A caller that copies runs out of a stretch takes them
+    /// from here with no read at all. `None` where those reads go to the
+    /// descriptor, or would fail; reading the runs says why.
+    pub(crate) fn lend_at(
+        &self,
+        offset: u64,
+        len: u64,
+        piece: usize,
+        dst: ReadDst,
+    ) -> Option<&[u8]> {
+        let at = self.abs(offset).ok()?;
+        if let Some(eoa) = self.alloc.reads() {
+            within_eoa(at, len, eoa).ok()?;
+        }
+        self.source.lend(at, len, piece, dst)
     }
 
     /// Read up to `max_len` bytes starting at the given byte offset, as
@@ -1517,36 +1581,69 @@ fn pwrite_all(file: &File, offset: u64, data: &[u8]) -> std::io::Result<()> {
     f.write_all(data)
 }
 
-/// Positioned read of up to `buf.len()` bytes from `file` at `offset`,
-/// returning the number of bytes read (may be short). Does not move the seek
-/// cursor; safe to issue concurrently with positioned writes at other offsets.
+/// Positioned read of up to `buf.len()` bytes from `file` at `offset` into
+/// `buf`, storing to the bytes it counts and no others; how many (may be
+/// short). Does not move the seek cursor; safe to issue concurrently with
+/// positioned writes at other offsets.
 #[cfg(unix)]
-fn pread(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
-    use std::os::unix::fs::FileExt;
-    file.read_at(buf, offset)
+fn pread(file: &File, offset: u64, buf: &mut [MaybeUninit<u8>]) -> std::io::Result<usize> {
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    use libc::{off64_t as Offset, pread64 as pread_raw};
+    #[cfg(not(any(target_os = "linux", target_os = "android")))]
+    use libc::{off_t as Offset, pread as pread_raw};
+    use std::os::fd::AsRawFd;
+    // The most one call takes, as std's `read_at` caps it.
+    const MAX: usize = if cfg!(target_vendor = "apple") {
+        i32::MAX as usize - 1
+    } else {
+        isize::MAX as usize
+    };
+    let offset = Offset::try_from(offset).map_err(|_| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("read offset {offset} is past what the platform addresses"),
+        )
+    })?;
+    let len = buf.len().min(MAX);
+    // SAFETY: `buf` is valid for `len` bytes of stores, and `pread` stores
+    // only bytes, as many as it returns.
+    let n = unsafe { pread_raw(file.as_raw_fd(), buf.as_mut_ptr().cast(), len, offset) };
+    if n < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(n as usize)
 }
 
-#[cfg(windows)]
-fn pread(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
-    use std::os::windows::fs::FileExt;
-    file.seek_read(buf, offset)
+/// [`pread`] where std reads only into initialized bytes: `buf` is zeroed
+/// first.
+#[cfg(not(unix))]
+fn pread(file: &File, offset: u64, buf: &mut [MaybeUninit<u8>]) -> std::io::Result<usize> {
+    let buf = <MaybeUninit<u8> as Byte>::init(buf);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        file.seek_read(buf, offset)
+    }
+    #[cfg(not(windows))]
+    {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut f = file;
+        f.seek(SeekFrom::Start(offset))?;
+        f.read(buf)
+    }
 }
 
-#[cfg(not(any(unix, windows)))]
-fn pread(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = file;
-    f.seek(SeekFrom::Start(offset))?;
-    f.read(buf)
-}
-
-/// Positioned read of as much of `buf` as the file holds at `offset`, leaving
-/// the bytes past the end of the file untouched; how many it read.
+/// Positioned read of as much of `buf` as the file holds at `offset`; how
+/// many bytes it stored, from the front, leaving the rest as they were.
 ///
 /// The accumulator reads a run's gaps back through this before flushing, and a
 /// run may reach past the end of the file — where a plain `pread_exact` would
 /// fail on bytes that a `pwrite` is about to create as a zero-filled hole.
-fn pread_upto(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<usize> {
+pub(crate) fn pread_upto(
+    file: &File,
+    offset: u64,
+    buf: &mut [MaybeUninit<u8>],
+) -> std::io::Result<usize> {
     let mut total = 0;
     while total < buf.len() {
         match pread(file, offset + total as u64, &mut buf[total..]) {
@@ -1557,45 +1654,6 @@ fn pread_upto(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<usize
         }
     }
     Ok(total)
-}
-
-/// Positioned read of exactly `buf.len()` bytes from `file` at `offset`,
-/// failing with `UnexpectedEof` if the file is too short.
-#[cfg(unix)]
-fn pread_exact(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
-    use std::os::unix::fs::FileExt;
-    file.read_exact_at(buf, offset)
-}
-
-#[cfg(windows)]
-fn pread_exact(file: &File, mut offset: u64, mut buf: &mut [u8]) -> std::io::Result<()> {
-    use std::os::windows::fs::FileExt;
-    while !buf.is_empty() {
-        match file.seek_read(buf, offset) {
-            Ok(0) => {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::UnexpectedEof,
-                    "failed to fill whole buffer",
-                ));
-            }
-            Ok(n) => {
-                let tmp = buf;
-                buf = &mut tmp[n..];
-                offset += n as u64;
-            }
-            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => return Err(e),
-        }
-    }
-    Ok(())
-}
-
-#[cfg(not(any(unix, windows)))]
-fn pread_exact(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
-    use std::io::{Read, Seek, SeekFrom};
-    let mut f = file;
-    f.seek(SeekFrom::Start(offset))?;
-    f.read_exact(buf)
 }
 
 #[cfg(test)]
@@ -2007,6 +2065,34 @@ mod read_source_tests {
         assert_eq!(handle.file_size().unwrap(), 8192);
         assert_eq!(handle.read_at(4096, 4096).unwrap(), vec![2u8; 4096]);
         assert_eq!(handle.read_at(0, 4096).unwrap(), vec![1u8; 4096]);
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    /// A handle lends a stretch in place exactly where it would serve reads
+    /// of its pieces out of the map. A stretch the map does not hold, and a
+    /// piece too large to copy from it into a fresh buffer, go to the read.
+    #[test]
+    fn a_map_lends_what_its_reads_would_copy() {
+        let d = dir("lend");
+        let path = d.join("f.bin");
+        let bytes: Vec<u8> = (0..16384u32).map(|i| (i % 251) as u8).collect();
+        std::fs::write(&path, &bytes).unwrap();
+
+        let handle = FileHandle::open_read(&path).unwrap();
+        let mapped = handle.is_mapped();
+        let lent = handle.lend_at(100, 1000, 8, ReadDst::Fresh);
+        assert_eq!(lent, mapped.then_some(&bytes[100..1100]));
+        assert_eq!(handle.lend_at(16000, 1000, 8, ReadDst::Fresh), None);
+        if mapped {
+            assert_eq!(handle.lend_at(0, 16384, 16384, ReadDst::Fresh), None);
+            let whole = handle.lend_at(0, 16384, 16384, ReadDst::Reused);
+            assert_eq!(whole, Some(&bytes[..]));
+        }
+        drop(handle);
+
+        let writable =
+            FileHandle::open_readwrite_with_locking(&path, FileLocking::Disabled).unwrap();
+        assert_eq!(writable.lend_at(0, 8, 8, ReadDst::Fresh), None);
         let _ = std::fs::remove_dir_all(&d);
     }
 

@@ -14,6 +14,8 @@
 //! two paths are one function by construction and the kernels are tested
 //! against the loops on every level the host offers.
 
+use crate::format::defined::{Byte, Room};
+
 /// 8x8 bit-matrix transpose of a quadword, little-endian convention
 /// (library macro `TRANS_BIT_8X8`, bitshuffle_core.c:89).
 #[inline]
@@ -52,9 +54,9 @@ macro_rules! dispatch {
 /// shuffle, szip's interleave and the library's `bshuf_trans_byte_elem_scal`
 /// (bitshuffle_core.c:174). Only the first `size * elem_size` bytes of
 /// either slice are touched.
-pub(crate) fn trans_byte_elem(input: &[u8], out: &mut [u8], size: usize, elem_size: usize) {
+pub(crate) fn trans_byte_elem<B: Byte>(input: &[u8], out: &mut [B], size: usize, elem_size: usize) {
     if elem_size == 1 {
-        out[..size].copy_from_slice(&input[..size]);
+        B::copy_in(&mut out[..size], &input[..size]);
         return;
     }
     #[cfg(feature = "simd")]
@@ -65,13 +67,19 @@ pub(crate) fn trans_byte_elem(input: &[u8], out: &mut [u8], size: usize, elem_si
 }
 
 /// The element loops of [`trans_byte_elem`] from element `from`, a
-/// multiple of 8.
-fn trans_byte_elem_from(from: usize, input: &[u8], out: &mut [u8], size: usize, elem_size: usize) {
+/// multiple of 8 or `size`.
+fn trans_byte_elem_from<B: Byte>(
+    from: usize,
+    input: &[u8],
+    out: &mut [B],
+    size: usize,
+    elem_size: usize,
+) {
     let mut ii = from;
     while ii + 7 < size {
         for jj in 0..elem_size {
             for kk in 0..8 {
-                out[jj * size + ii + kk] = input[ii * elem_size + kk * elem_size + jj];
+                out[jj * size + ii + kk] = B::of(input[ii * elem_size + kk * elem_size + jj]);
             }
         }
         ii += 8;
@@ -79,7 +87,7 @@ fn trans_byte_elem_from(from: usize, input: &[u8], out: &mut [u8], size: usize, 
     let mut ii = ii.max(size - size % 8);
     while ii < size {
         for jj in 0..elem_size {
-            out[jj * size + ii] = input[ii * elem_size + jj];
+            out[jj * size + ii] = B::of(input[ii * elem_size + jj]);
         }
         ii += 1;
     }
@@ -88,9 +96,14 @@ fn trans_byte_elem_from(from: usize, input: &[u8], out: &mut [u8], size: usize, 
 /// The inverse of [`trans_byte_elem`]: `out[i * elem_size + k] =
 /// input[k * size + i]`. The HDF5 unshuffle, blosc unshuffle and szip
 /// deinterleave.
-pub(crate) fn untrans_byte_elem(input: &[u8], out: &mut [u8], size: usize, elem_size: usize) {
+pub(crate) fn untrans_byte_elem<B: Byte>(
+    input: &[u8],
+    out: &mut [B],
+    size: usize,
+    elem_size: usize,
+) {
     if elem_size == 1 {
-        out[..size].copy_from_slice(&input[..size]);
+        B::copy_in(&mut out[..size], &input[..size]);
         return;
     }
     #[cfg(feature = "simd")]
@@ -101,17 +114,17 @@ pub(crate) fn untrans_byte_elem(input: &[u8], out: &mut [u8], size: usize, elem_
 }
 
 /// The element loop of [`untrans_byte_elem`] from element `from`.
-fn untrans_byte_elem_from(
+fn untrans_byte_elem_from<B: Byte>(
     from: usize,
     input: &[u8],
-    out: &mut [u8],
+    out: &mut [B],
     size: usize,
     elem_size: usize,
 ) {
     for jj in 0..elem_size {
         let plane = &input[jj * size..(jj + 1) * size];
         for ii in from..size {
-            out[ii * elem_size + jj] = plane[ii];
+            out[ii * elem_size + jj] = B::of(plane[ii]);
         }
     }
 }
@@ -123,7 +136,7 @@ fn untrans_byte_elem_from(
 /// Transpose bits within bytes (library `bshuf_trans_bit_byte_scal`,
 /// bitshuffle_core.c:219, little-endian path): bit `r` of every input byte
 /// lands in bit row `r`, `nbyte / 8` bytes long.
-fn trans_bit_byte(input: &[u8], out: &mut [u8], nbyte: usize) {
+fn trans_bit_byte<B: Byte>(input: &[u8], out: &mut [B], nbyte: usize) {
     #[cfg(feature = "simd")]
     let done = dispatch!(s => simd::trans_bit_byte(s, input, out, nbyte));
     #[cfg(not(feature = "simd"))]
@@ -133,12 +146,12 @@ fn trans_bit_byte(input: &[u8], out: &mut [u8], nbyte: usize) {
 
 /// The quadword loop of [`trans_bit_byte`] from byte `from`, a multiple of
 /// 8.
-fn trans_bit_byte_from(from: usize, input: &[u8], out: &mut [u8], nbyte: usize) {
+fn trans_bit_byte_from<B: Byte>(from: usize, input: &[u8], out: &mut [B], nbyte: usize) {
     let nbyte_bitrow = nbyte / 8;
     for ii in from / 8..nbyte_bitrow {
         let mut x = trans_bit_8x8(read_u64_le(input, ii * 8));
         for kk in 0..8 {
-            out[kk * nbyte_bitrow + ii] = x as u8;
+            out[kk * nbyte_bitrow + ii] = B::of(x as u8);
             x >>= 8;
         }
     }
@@ -146,20 +159,23 @@ fn trans_bit_byte_from(from: usize, input: &[u8], out: &mut [u8], nbyte: usize) 
 
 /// Transpose rows of shuffled bits within groups of eight (library
 /// `bshuf_trans_bitrow_eight` -> `bshuf_trans_elem`, lda=8, ldb=elem_size).
-fn trans_bitrow_eight(input: &[u8], out: &mut [u8], size: usize, elem_size: usize) {
+fn trans_bitrow_eight<B: Byte>(input: &[u8], out: &mut [B], size: usize, elem_size: usize) {
     let nbyte_bitrow = size / 8;
     for ii in 0..8 {
         for jj in 0..elem_size {
             let src = (ii * elem_size + jj) * nbyte_bitrow;
             let dst = (jj * 8 + ii) * nbyte_bitrow;
-            out[dst..dst + nbyte_bitrow].copy_from_slice(&input[src..src + nbyte_bitrow]);
+            B::copy_in(
+                &mut out[dst..dst + nbyte_bitrow],
+                &input[src..src + nbyte_bitrow],
+            );
         }
     }
 }
 
 /// Transpose bytes for data organized as one row per bit (library
 /// `bshuf_trans_byte_bitrow_scal`, bitshuffle_core.c:281).
-fn trans_byte_bitrow(input: &[u8], out: &mut [u8], size: usize, elem_size: usize) {
+fn trans_byte_bitrow<B: Byte>(input: &[u8], out: &mut [B], size: usize, elem_size: usize) {
     #[cfg(feature = "simd")]
     let done = dispatch!(s => simd::trans_byte_bitrow(s, input, out, size, elem_size));
     #[cfg(not(feature = "simd"))]
@@ -168,10 +184,10 @@ fn trans_byte_bitrow(input: &[u8], out: &mut [u8], size: usize, elem_size: usize
 }
 
 /// The column loops of [`trans_byte_bitrow`] from column `from`.
-fn trans_byte_bitrow_from(
+fn trans_byte_bitrow_from<B: Byte>(
     from: usize,
     input: &[u8],
-    out: &mut [u8],
+    out: &mut [B],
     size: usize,
     elem_size: usize,
 ) {
@@ -179,7 +195,8 @@ fn trans_byte_bitrow_from(
     for jj in 0..elem_size {
         for ii in from..nbyte_row {
             for kk in 0..8 {
-                out[ii * 8 * elem_size + jj * 8 + kk] = input[(jj * 8 + kk) * nbyte_row + ii];
+                out[ii * 8 * elem_size + jj * 8 + kk] =
+                    B::of(input[(jj * 8 + kk) * nbyte_row + ii]);
             }
         }
     }
@@ -187,7 +204,7 @@ fn trans_byte_bitrow_from(
 
 /// Shuffle bits within the bytes of eight-element groups (library
 /// `bshuf_shuffle_bit_eightelem_scal`, bitshuffle_core.c:308, LE path).
-fn shuffle_bit_eightelem(input: &[u8], out: &mut [u8], nbyte: usize, elem_size: usize) {
+fn shuffle_bit_eightelem<B: Byte>(input: &[u8], out: &mut [B], nbyte: usize, elem_size: usize) {
     #[cfg(feature = "simd")]
     let done = dispatch!(s => simd::shuffle_bit_eightelem(s, input, out, nbyte, elem_size));
     #[cfg(not(feature = "simd"))]
@@ -198,10 +215,10 @@ fn shuffle_bit_eightelem(input: &[u8], out: &mut [u8], nbyte: usize, elem_size: 
 /// The quadword loop of [`shuffle_bit_eightelem`] from byte `from`, a
 /// multiple of 8: the library walks the quadwords group-column first, this
 /// walks them in address order, and every quadword lands in the same place.
-fn shuffle_bit_eightelem_from(
+fn shuffle_bit_eightelem_from<B: Byte>(
     from: usize,
     input: &[u8],
-    out: &mut [u8],
+    out: &mut [B],
     nbyte: usize,
     elem_size: usize,
 ) {
@@ -211,38 +228,19 @@ fn shuffle_bit_eightelem_from(
         let mut x = trans_bit_8x8(read_u64_le(input, p));
         let base = p / group * group + p % group / 8;
         for kk in 0..8 {
-            out[base + kk * elem_size] = x as u8;
+            out[base + kk * elem_size] = B::of(x as u8);
             x >>= 8;
         }
         p += 8;
     }
 }
 
-/// The stage buffers of one block's transposes, sized for the largest block
+/// The stage buffers of one block's transposes, grown to the largest block
 /// of a stream and reused across its blocks.
 #[derive(Default)]
 pub(crate) struct BitshuffleScratch {
-    a: Vec<u8>,
-    b: Vec<u8>,
-}
-
-impl BitshuffleScratch {
-    /// Scratch for blocks of up to `nbyte` bytes.
-    pub(crate) fn new(nbyte: usize) -> Self {
-        Self {
-            a: vec![0u8; nbyte],
-            b: vec![0u8; nbyte],
-        }
-    }
-
-    /// Make room for blocks of up to `nbyte` bytes; the buffers only grow.
-    #[cfg(feature = "blosc")]
-    pub(crate) fn grow(&mut self, nbyte: usize) {
-        if self.a.len() < nbyte {
-            self.a.resize(nbyte, 0);
-            self.b.resize(nbyte, 0);
-        }
-    }
+    a: Room,
+    b: Room,
 }
 
 /// Bit-transpose one block of `input.len() / elem_size` elements, a
@@ -250,34 +248,40 @@ impl BitshuffleScratch {
 /// (bitshuffle_core.c:256): byte transpose, bit-within-byte transpose, then
 /// bit-row transpose. Bit plane `q` of an element is `byte * 8 + bit`
 /// (LSB first) and within a plane the elements pack LSB first.
-pub(crate) fn bitshuffle_block_into(
+pub(crate) fn bitshuffle_block_into<B: Byte>(
     input: &[u8],
     scratch: &mut BitshuffleScratch,
-    out: &mut [u8],
+    out: &mut [B],
     elem_size: usize,
 ) {
     let size = input.len() / elem_size;
     debug_assert_eq!(size % 8, 0);
     let nbyte = size * elem_size;
-    let (a, b) = (&mut scratch.a[..nbyte], &mut scratch.b[..nbyte]);
-    trans_byte_elem(input, a, size, elem_size);
-    trans_bit_byte(a, b, nbyte);
+    trans_byte_elem(input, scratch.a.get(nbyte), size, elem_size);
+    // SAFETY: each transpose stores to all `nbyte` bytes of its output.
+    trans_bit_byte(
+        unsafe { scratch.a.written(nbyte) },
+        scratch.b.get(nbyte),
+        nbyte,
+    );
+    let b = unsafe { scratch.b.written(nbyte) };
     trans_bitrow_eight(b, &mut out[..nbyte], size, elem_size);
 }
 
 /// The inverse of [`bitshuffle_block_into`] — library
 /// `bshuf_untrans_bit_elem_scal` (bitshuffle_core.c:349).
-pub(crate) fn bitunshuffle_block_into(
+pub(crate) fn bitunshuffle_block_into<B: Byte>(
     input: &[u8],
     scratch: &mut BitshuffleScratch,
-    out: &mut [u8],
+    out: &mut [B],
     elem_size: usize,
 ) {
     let size = input.len() / elem_size;
     debug_assert_eq!(size % 8, 0);
     let nbyte = size * elem_size;
-    let tmp = &mut scratch.b[..nbyte];
-    trans_byte_bitrow(input, tmp, size, elem_size);
+    trans_byte_bitrow(input, scratch.b.get(nbyte), size, elem_size);
+    // SAFETY: the transpose stores to all `nbyte` bytes of its output.
+    let tmp = unsafe { scratch.b.written(nbyte) };
     shuffle_bit_eightelem(tmp, &mut out[..nbyte], nbyte, elem_size);
 }
 
@@ -286,6 +290,7 @@ pub(crate) fn bitunshuffle_block_into(
 /// scalar loop after it finishes the rest.
 #[cfg(feature = "simd")]
 mod simd {
+    use crate::format::defined::Byte;
     use fearless_simd::{prelude::*, Simd};
     use fearless_simd_macros::simd;
 
@@ -315,47 +320,131 @@ mod simd {
         S::u8s::from_fn(simd, |i| (8 * (i % q) + i / q) as u8)
     }
 
+    /// The steps of `step` bytes into `out` before the first aligned to
+    /// `width`, the vector, where a kernel's aligned run begins: vector
+    /// stores across two cache lines measured up to 3.5 times as slow. 0 if
+    /// none is.
+    #[inline(always)]
+    fn aligned_start<B>(out: &[B], step: usize, width: usize) -> usize {
+        let gap = out.as_ptr().addr().wrapping_neg() % width;
+        if gap.is_multiple_of(step) {
+            gap / step
+        } else {
+            0
+        }
+    }
+
+    /// `$step` at every `$n`-wide step that covers `0..$len`, `$n <= $len`:
+    /// once at 0, then from `$from`, at most `$n`, on by `$n`, and once
+    /// pulled back to end at `$len`, each overlapping the one before it;
+    /// `$ii` is the step's start. Given the kernel's contiguous side `$side`,
+    /// `$w` bytes an element, `$c` is the step's `$n * $w` of it, cut by
+    /// `$chunks`, which spares the steps their bounds check on it; the bit
+    /// shuffle ran 12% slower cut so and takes the plain form. A macro: a
+    /// closure loses the kernel's target features.
+    macro_rules! cover {
+        ($len:expr, $n:expr, $from:expr, |$ii:ident| $step:block) => {{
+            let (len, n, from): (usize, usize, usize) = ($len, $n, $from);
+            if from > 0 {
+                let $ii = 0;
+                $step
+            }
+            let mut at = from;
+            while at + n <= len {
+                let $ii = at;
+                $step
+                at += n;
+            }
+            if at < len {
+                let $ii = len - n;
+                $step
+            }
+        }};
+        ($len:expr, $n:expr, $from:expr, $side:ident.$chunks:ident($w:expr),
+         |$ii:ident, $c:ident| $step:block) => {{
+            let (len, n, from, w): (usize, usize, usize, usize) = ($len, $n, $from, $w);
+            let end = from + (len - from) / n * n;
+            if from > 0 {
+                for $c in $side[..n * w].$chunks(n * w) {
+                    let $ii = 0;
+                    $step
+                }
+            }
+            let mut at = from;
+            for $c in $side[from * w..end * w].$chunks(n * w) {
+                let $ii = at;
+                $step
+                at += n;
+            }
+            if end < len {
+                for $c in $side[(len - n) * w..len * w].$chunks(n * w) {
+                    let $ii = len - n;
+                    $step
+                }
+            }
+        }};
+    }
+
     /// [`super::trans_byte_elem`] for 2-, 4- and 8-byte elements: the
     /// vector's worth of elements is `elem_size` byte vectors, and each
     /// deinterleave level halves the byte stride, so after `log2(elem_size)`
     /// levels vector `k` holds byte `k` of every element. Returns the
     /// elements done, 0 for any other element size.
     #[simd]
-    pub(super) fn trans_byte_elem<S: Simd>(
+    pub(super) fn trans_byte_elem<S: Simd, B: Byte>(
         simd: S,
         input: &[u8],
-        out: &mut [u8],
+        out: &mut [B],
         size: usize,
         elem_size: usize,
     ) -> usize {
-        if !matches!(elem_size, 2 | 4 | 8) {
+        match elem_size {
+            2 => trans_elems::<S, B, 2>(simd, input, out, size),
+            4 => trans_elems::<S, B, 4>(simd, input, out, size),
+            8 => trans_elems::<S, B, 8>(simd, input, out, size),
+            _ => 0,
+        }
+    }
+
+    /// [`trans_byte_elem`] for `E`-byte elements. `E` is a constant so the
+    /// levels unroll: a run-time element size measured 1.5 to 1.7 times
+    /// slower.
+    #[inline(always)]
+    fn trans_elems<S: Simd, B: Byte, const E: usize>(
+        simd: S,
+        input: &[u8],
+        out: &mut [B],
+        size: usize,
+    ) -> usize {
+        let n = S::u8s::LEN;
+        if size < n {
             return 0;
         }
-        let n = S::u8s::LEN;
-        let mut v = [S::u8s::splat(simd, 0); 8];
-        let mut ii = 0;
-        while ii + n <= size {
-            let chunk = &input[ii * elem_size..(ii + n) * elem_size];
-            for (k, x) in v[..elem_size].iter_mut().enumerate() {
-                *x = S::u8s::from_slice(simd, &chunk[k * n..(k + 1) * n]);
-            }
-            let mut stride = elem_size;
-            while stride > 1 {
-                let mut next = v;
-                for k in 0..elem_size / 2 {
-                    let (lo, hi) = v[2 * k].deinterleave(v[2 * k + 1]);
-                    next[k] = lo;
-                    next[elem_size / 2 + k] = hi;
+        cover!(
+            size,
+            n,
+            aligned_start(out, 1, n),
+            input.chunks_exact(E),
+            |ii, chunk| {
+                let mut v: [S::u8s; E] =
+                    std::array::from_fn(|k| S::u8s::from_slice(simd, &chunk[k * n..(k + 1) * n]));
+                let mut stride = E;
+                while stride > 1 {
+                    let mut next = v;
+                    for k in 0..E / 2 {
+                        let (lo, hi) = v[2 * k].deinterleave(v[2 * k + 1]);
+                        next[k] = lo;
+                        next[E / 2 + k] = hi;
+                    }
+                    v = next;
+                    stride /= 2;
                 }
-                v = next;
-                stride /= 2;
+                for (k, x) in v.iter().enumerate() {
+                    B::copy_in(&mut out[k * size + ii..k * size + ii + n], x.as_slice());
+                }
             }
-            for (k, x) in v[..elem_size].iter().enumerate() {
-                x.store_slice(&mut out[k * size + ii..k * size + ii + n]);
-            }
-            ii += n;
-        }
-        ii
+        );
+        size
     }
 
     /// [`super::untrans_byte_elem`] for 2-, 4- and 8-byte elements: the
@@ -365,51 +454,70 @@ mod simd {
     /// elem_size ..` in element order. Returns the elements done, 0 for any
     /// other element size.
     #[simd]
-    pub(super) fn untrans_byte_elem<S: Simd>(
+    pub(super) fn untrans_byte_elem<S: Simd, B: Byte>(
         simd: S,
         input: &[u8],
-        out: &mut [u8],
+        out: &mut [B],
         size: usize,
         elem_size: usize,
     ) -> usize {
-        if !matches!(elem_size, 2 | 4 | 8) {
+        match elem_size {
+            2 => untrans_elems::<S, B, 2>(simd, input, out, size),
+            4 => untrans_elems::<S, B, 4>(simd, input, out, size),
+            8 => untrans_elems::<S, B, 8>(simd, input, out, size),
+            _ => 0,
+        }
+    }
+
+    /// [`untrans_byte_elem`] for `E`-byte elements, a constant for the
+    /// reason [`trans_elems`] gives.
+    #[inline(always)]
+    fn untrans_elems<S: Simd, B: Byte, const E: usize>(
+        simd: S,
+        input: &[u8],
+        out: &mut [B],
+        size: usize,
+    ) -> usize {
+        let n = S::u8s::LEN;
+        if size < n {
             return 0;
         }
-        let n = S::u8s::LEN;
-        let mut v = [S::u8s::splat(simd, 0); 8];
-        let mut ii = 0;
-        while ii + n <= size {
-            for (k, x) in v[..elem_size].iter_mut().enumerate() {
-                *x = S::u8s::from_slice(simd, &input[k * size + ii..k * size + ii + n]);
-            }
-            let mut stride = 1;
-            while stride < elem_size {
-                let mut prev = v;
-                for k in 0..elem_size / 2 {
-                    let (lo, hi) = v[k].interleave(v[elem_size / 2 + k]);
-                    prev[2 * k] = lo;
-                    prev[2 * k + 1] = hi;
+        cover!(
+            size,
+            n,
+            aligned_start(out, E, n),
+            out.chunks_exact_mut(E),
+            |ii, chunk| {
+                let mut v: [S::u8s; E] = std::array::from_fn(|k| {
+                    S::u8s::from_slice(simd, &input[k * size + ii..k * size + ii + n])
+                });
+                let mut stride = 1;
+                while stride < E {
+                    let mut prev = v;
+                    for k in 0..E / 2 {
+                        let (lo, hi) = v[k].interleave(v[E / 2 + k]);
+                        prev[2 * k] = lo;
+                        prev[2 * k + 1] = hi;
+                    }
+                    v = prev;
+                    stride *= 2;
                 }
-                v = prev;
-                stride *= 2;
+                for (k, x) in v.iter().enumerate() {
+                    B::copy_in(&mut chunk[k * n..(k + 1) * n], x.as_slice());
+                }
             }
-            let chunk = &mut out[ii * elem_size..(ii + n) * elem_size];
-            for (k, x) in v[..elem_size].iter().enumerate() {
-                x.store_slice(&mut chunk[k * n..(k + 1) * n]);
-            }
-            ii += n;
-        }
-        ii
+        );
+        size
     }
 
     /// [`super::trans_bit_byte`]: a vector of bytes at a time, its bit rows
     /// stored as `LEN / 8` bytes into the eight output rows. Returns the
     /// bytes done.
     #[simd]
-    pub(super) fn trans_bit_byte<S: Simd>(
+    pub(super) fn trans_bit_byte<S: Simd, B: Byte>(
         simd: S,
         input: &[u8],
-        out: &mut [u8],
+        out: &mut [B],
         nbyte: usize,
     ) -> usize {
         let n = S::u8s::LEN;
@@ -422,7 +530,7 @@ mod simd {
                 .swizzle_dyn(order);
             for (r, bytes) in rows.as_slice().chunks_exact(q).enumerate() {
                 let o = r * nbyte_bitrow + ii / 8;
-                out[o..o + q].copy_from_slice(bytes);
+                B::copy_in(&mut out[o..o + q], bytes);
             }
             ii += n;
         }
@@ -487,10 +595,10 @@ mod simd {
     /// vector; the vectors then go out column by column, row group by row
     /// group. Returns the columns done.
     #[simd]
-    pub(super) fn trans_byte_bitrow<S: Simd>(
+    pub(super) fn trans_byte_bitrow<S: Simd, B: Byte>(
         simd: S,
         input: &[u8],
-        out: &mut [u8],
+        out: &mut [B],
         size: usize,
         elem_size: usize,
     ) -> usize {
@@ -529,7 +637,7 @@ mod simd {
             for j in 0..c {
                 for rg in 0..g {
                     let o = ii * nrows + (j * g + rg) * n;
-                    src[rg * c + j].store_slice(&mut out[o..o + n]);
+                    B::copy_in(&mut out[o..o + n], src[rg * c + j].as_slice());
                 }
             }
             ii += n;
@@ -545,46 +653,46 @@ mod simd {
     /// one another, so an element size that leaves a vector straddling a
     /// group boundary returns 0. Returns the bytes done.
     #[simd]
-    pub(super) fn shuffle_bit_eightelem<S: Simd>(
+    pub(super) fn shuffle_bit_eightelem<S: Simd, B: Byte>(
         simd: S,
         input: &[u8],
-        out: &mut [u8],
+        out: &mut [B],
         nbyte: usize,
         elem_size: usize,
     ) -> usize {
         let n = S::u8s::LEN;
         let q = n / 8;
         let group = 8 * elem_size;
-        if group % n != 0 && n % group != 0 {
+        let unit = group.min(n);
+        let len = nbyte / unit * unit;
+        if (group % n != 0 && n % group != 0) || len < n {
             return 0;
         }
-        let mut ii = 0;
+        let from = aligned_start(out, unit, n) * unit;
         if group >= n {
             let order = row_order(simd);
-            while ii + n <= nbyte {
+            cover!(len, n, from, |ii| {
                 let rows = bit_transposed(simd, S::u8s::from_slice(simd, &input[ii..ii + n]))
                     .swizzle_dyn(order);
                 let base = ii / group * group + ii % group / 8;
                 for (r, bytes) in rows.as_slice().chunks_exact(q).enumerate() {
                     let o = base + r * elem_size;
-                    out[o..o + q].copy_from_slice(bytes);
+                    B::copy_in(&mut out[o..o + q], bytes);
                 }
-                ii += n;
-            }
+            });
         } else {
             let order = S::u8s::from_fn(simd, |i| {
                 let (t, rem) = (i / group, i % group);
                 let (r, e) = (rem / elem_size, rem % elem_size);
                 (8 * (t * elem_size + e) + r) as u8
             });
-            while ii + n <= nbyte {
-                bit_transposed(simd, S::u8s::from_slice(simd, &input[ii..ii + n]))
-                    .swizzle_dyn(order)
-                    .store_slice(&mut out[ii..ii + n]);
-                ii += n;
-            }
+            cover!(len, n, from, |ii| {
+                let v = bit_transposed(simd, S::u8s::from_slice(simd, &input[ii..ii + n]))
+                    .swizzle_dyn(order);
+                B::copy_in(&mut out[ii..ii + n], v.as_slice());
+            });
         }
-        ii
+        len
     }
 }
 
@@ -633,7 +741,7 @@ mod tests {
             for size in SIZES {
                 let input = pattern(size * elem_size);
                 let mut got = vec![0u8; input.len()];
-                let mut scratch = BitshuffleScratch::new(input.len());
+                let mut scratch = BitshuffleScratch::default();
                 bitshuffle_block_into(&input, &mut scratch, &mut got, elem_size);
                 assert_eq!(
                     got,
@@ -663,12 +771,9 @@ mod tests {
         }
     }
 
-    /// Every kernel, finished by its scalar tail, against the scalar loops
-    /// alone, on every level the host offers, for the element sizes the
-    /// kernels take and sizes that leave every kind of tail.
+    /// The levels the host offers.
     #[cfg(feature = "simd")]
-    #[test]
-    fn kernels_match_the_scalar_loops_on_every_level() {
+    fn levels() -> Vec<fearless_simd::Level> {
         use fearless_simd::Level;
         let top = crate::simd::level();
         let mut levels = vec![top, Level::baseline()];
@@ -678,6 +783,100 @@ mod tests {
             levels.extend(top.as_sse4_2().map(Level::Sse4_2));
             levels.extend(top.as_sse2().map(Level::Sse2));
         }
+        levels
+    }
+
+    /// Kernel `k` of the three that align their stores to `out`, finished by
+    /// its scalar tail.
+    #[cfg(feature = "simd")]
+    fn aligned_kernel<B: Byte>(
+        k: usize,
+        level: fearless_simd::Level,
+        input: &[u8],
+        out: &mut [B],
+        size: usize,
+        elem_size: usize,
+    ) {
+        let nbyte = size * elem_size;
+        match k {
+            0 => {
+                let done = fearless_simd::dispatch!(level, s => simd::trans_byte_elem(s, input, &mut *out, size, elem_size));
+                trans_byte_elem_from(done, input, out, size, elem_size);
+            }
+            1 => {
+                let done = fearless_simd::dispatch!(level, s => simd::untrans_byte_elem(s, input, &mut *out, size, elem_size));
+                untrans_byte_elem_from(done, input, out, size, elem_size);
+            }
+            _ => {
+                let done = fearless_simd::dispatch!(level, s => simd::shuffle_bit_eightelem(s, input, &mut *out, nbyte, elem_size));
+                shuffle_bit_eightelem_from(done, input, out, nbyte, elem_size);
+            }
+        }
+    }
+
+    /// The kernels that align their stores to `out` against the scalar
+    /// loops at every alignment of `out`, for outputs shorter than a vector
+    /// and longer, into written and unwritten bytes, leaving the bytes past
+    /// the data alone.
+    #[cfg(feature = "simd")]
+    #[test]
+    fn kernels_match_the_scalar_loops_at_every_output_alignment() {
+        use std::mem::MaybeUninit;
+        const NAMES: [&str; 3] = [
+            "trans_byte_elem",
+            "untrans_byte_elem",
+            "shuffle_bit_eightelem",
+        ];
+        for level in levels() {
+            for elem_size in [1usize, 2, 3, 4, 8] {
+                for size in [8usize, 24, 72, 1032] {
+                    let nbyte = size * elem_size;
+                    let input = pattern(nbyte);
+                    let mut want = [vec![0u8; nbyte], vec![0u8; nbyte], vec![0u8; nbyte]];
+                    trans_byte_elem_from(0, &input, &mut want[0], size, elem_size);
+                    untrans_byte_elem_from(0, &input, &mut want[1], size, elem_size);
+                    shuffle_bit_eightelem_from(0, &input, &mut want[2], nbyte, elem_size);
+                    for off in 0..64 {
+                        for slack in [0usize, 70] {
+                            let len = off + nbyte + slack;
+                            for (k, want) in want.iter().enumerate() {
+                                let what = format!(
+                                    "{level:?} {} elem_size={elem_size} size={size} off={off} slack={slack}",
+                                    NAMES[k]
+                                );
+                                let mut buf = vec![0xA5u8; len];
+                                aligned_kernel(k, level, &input, &mut buf[off..], size, elem_size);
+                                assert_eq!(&buf[off..off + nbyte], &want[..], "{what}");
+                                assert!(
+                                    buf[off + nbyte..].iter().all(|&b| b == 0xA5),
+                                    "{what} past the data"
+                                );
+
+                                let mut fresh = Vec::<u8>::with_capacity(len);
+                                let spare = &mut fresh.spare_capacity_mut()[off..len];
+                                aligned_kernel(k, level, &input, &mut *spare, size, elem_size);
+                                // SAFETY: the kernel and its tail store every byte of the
+                                // data; Miri reports one they miss.
+                                let got: Vec<u8> = spare[..nbyte]
+                                    .iter()
+                                    .map(|b: &MaybeUninit<u8>| unsafe { b.assume_init() })
+                                    .collect();
+                                assert_eq!(got, *want, "{what} unwritten");
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Every kernel, finished by its scalar tail, against the scalar loops
+    /// alone, on every level the host offers, for the element sizes the
+    /// kernels take and sizes that leave every kind of tail.
+    #[cfg(feature = "simd")]
+    #[test]
+    fn kernels_match_the_scalar_loops_on_every_level() {
+        let levels = levels();
         for elem_size in [1usize, 2, 3, 4, 8, 16] {
             for size in SIZES {
                 let nbyte = size * elem_size;
@@ -690,7 +889,10 @@ mod tests {
                     trans_byte_elem_from(0, &input, &mut want, size, elem_size);
                     got.fill(0);
                     let done = fearless_simd::dispatch!(level, s => simd::trans_byte_elem(s, &input, &mut got, size, elem_size));
-                    assert_eq!(done % 8, 0, "{what} trans_byte_elem done");
+                    assert!(
+                        done.is_multiple_of(8) || done == size,
+                        "{what} trans_byte_elem done"
+                    );
                     trans_byte_elem_from(done, &input, &mut got, size, elem_size);
                     assert_eq!(got, want, "{what} trans_byte_elem");
 

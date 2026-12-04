@@ -23,6 +23,8 @@
 //! opened file *is* the proof that nothing in it asked for the v1.10
 //! generation.
 
+pub mod common;
+
 use rust_hdf5::format::messages::data_layout::{ChunkIndexType, DataLayoutMessage};
 use rust_hdf5::format::messages::link::{LinkMessage, LinkTarget};
 use rust_hdf5::format::messages::{MSG_DATA_LAYOUT, MSG_LINK};
@@ -30,38 +32,6 @@ use rust_hdf5::format::object_header::ObjectHeader;
 use rust_hdf5::format::superblock::SuperblockV2V3;
 use rust_hdf5::format::FormatContext;
 use rust_hdf5::{H5File, LibverBound};
-
-/// Interpreters tried in order when `RUST_HDF5_TEST_PYTHON` is unset,
-/// matching `libver_earliest`. `h5dump` and `h5clear` are taken from the same
-/// directory: they are the tools of the libhdf5 that h5py is linked against.
-const TEST_PYTHONS: [&str; 2] = [
-    "/Users/stevek/mamba/envs/bs2026.1/bin/python",
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-];
-
-fn python() -> Option<&'static str> {
-    static PY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    PY.get_or_init(|| {
-        let candidates: Vec<String> = match std::env::var("RUST_HDF5_TEST_PYTHON") {
-            Ok(p) => vec![p],
-            Err(_) => TEST_PYTHONS.iter().map(|p| p.to_string()).collect(),
-        };
-        let found = candidates
-            .iter()
-            .find(|c| std::path::Path::new(c).exists())
-            .cloned();
-        if found.is_none() {
-            eprintln!("skipping v1.8-bound cross-check: none of {candidates:?} present");
-        }
-        found
-    })
-    .as_deref()
-}
-
-fn h5_tool(py: &str, name: &str) -> Option<std::path::PathBuf> {
-    let tool = std::path::Path::new(py).parent()?.join(name);
-    tool.exists().then_some(tool)
-}
 
 fn tmp(name: &str) -> std::path::PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -104,24 +74,24 @@ fn run(program: impl AsRef<std::ffi::OsStr>, args: &[&str], what: &str) {
 /// superblock a v1.10 chunk index used to drag in ("superblock version exceeds
 /// high bound", observed on libhdf5 1.14.6). A file that opens here is a file
 /// nothing in which asked for the newer generation.
-fn read_at_v108(py: &str, path: &std::path::Path, body: &str) {
+fn read_at_v108(py: &std::path::Path, path: &std::path::Path, body: &str) {
     let script = format!(
         "import h5py, numpy as np\nf = h5py.File(r'{}', 'r', libver=('v108', 'v108'))\n{}\n",
         path.display(),
         body
     );
-    run(py, &["-c", &script], "h5py read-back at libver v108");
+    common::run_python(py, |c| c.args(["-c", &script]));
 }
 
 /// `h5dump` walks every object header and `h5clear -s` reads the superblock's
 /// consistency flags: between them they judge the whole file rather than one
 /// object.
-fn libhdf5_tools_accept(py: &str, path: &std::path::Path) {
+fn libhdf5_tools_accept(path: &std::path::Path) {
     let path = path.to_str().unwrap();
-    if let Some(h5dump) = h5_tool(py, "h5dump") {
+    if let Some(h5dump) = common::h5_tool("h5dump") {
         run(h5dump, &["-pBH", path], "h5dump");
     }
-    if let Some(h5clear) = h5_tool(py, "h5clear") {
+    if let Some(h5clear) = common::h5_tool("h5clear") {
         run(h5clear, &["-s", path], "h5clear -s");
     }
 }
@@ -341,7 +311,9 @@ fn every_shape_takes_the_btree_at_v18() {
 /// generation it asked for.
 #[test]
 fn h5py_reads_a_v18_file_back_at_the_same_bound() {
-    let Some(py) = python() else { return };
+    let Some(py) = common::pythons("v1.8-bound cross-check").into_iter().next() else {
+        return;
+    };
     let path = tmp("h5py");
     let file = v18(&path);
     file.new_dataset::<i32>()
@@ -363,7 +335,7 @@ fn h5py_reads_a_v18_file_back_at_the_same_bound() {
     file.close().unwrap();
 
     read_at_v108(
-        py,
+        &py,
         &path,
         "expected = np.arange(16, dtype='<i4')\n\
          for name in ('one', 'many'):\n\
@@ -373,7 +345,7 @@ fn h5py_reads_a_v18_file_back_at_the_same_bound() {
          assert 'outer' in f, list(f)\n\
          assert f.attrs['made_by'] == 'rust-hdf5', dict(f.attrs)\n",
     );
-    libhdf5_tools_accept(py, &path);
+    libhdf5_tools_accept(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -448,9 +420,9 @@ fn a_virtual_dataset_at_v18_raises_only_its_own_layout_message() {
         );
     }
 
-    if let Some(py) = python() {
+    if let Some(py) = common::pythons("v1.8-bound cross-check").into_iter().next() {
         read_at_v108(
-            py,
+            &py,
             &path,
             "expected = np.arange(16, dtype='<i4')\n\
              assert f['mapped'].is_virtual\n\
@@ -460,7 +432,7 @@ fn a_virtual_dataset_at_v18_raises_only_its_own_layout_message() {
              assert dname == 'src', dname\n\
              assert np.array_equal(f['grid'][...], expected), f['grid'][...]\n",
         );
-        libhdf5_tools_accept(py, &path);
+        libhdf5_tools_accept(&path);
     }
     let _ = std::fs::remove_dir_all(&dir);
 }

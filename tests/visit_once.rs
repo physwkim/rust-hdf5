@@ -5,16 +5,13 @@
 //! H5Gint.c:1236 at eeba6ab8). Fixtures from `fixtures/gen_visit_once.py`;
 //! libhdf5 1.14.6 and 2.0 visit both alike.
 
+pub mod common;
+
 use rust_hdf5::swmr::SwmrFileReader;
 use rust_hdf5::H5File;
 
 const LATEST: &str = "tests/fixtures/visit_once.h5";
 const STAB: &str = "tests/fixtures/visit_once_stab.h5";
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
-
 /// `(datasets, groups, named datatypes)` as `H5Ovisit` with
 /// `H5_INDEX_CRT_ORDER` lists them.
 type Visit = (Vec<String>, Vec<String>, Vec<String>);
@@ -40,20 +37,10 @@ fn libhdf5(path: &std::path::Path) -> Vec<Visit> {
          \x20                  idx_type=h5py.h5.INDEX_CRT_ORDER, info=True)\n\
          for paths in out:\n\
          \x20   print('\\t'.join(paths))\n";
-    PYTHONS
-        .iter()
-        .filter(|py| std::path::Path::new(py).exists())
+    common::pythons("the libhdf5 visit")
+        .into_iter()
         .map(|py| {
-            let out = std::process::Command::new(py)
-                .args(["-I", "-c", script, path.to_str().unwrap()])
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{py}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let text = String::from_utf8(out.stdout).unwrap();
+            let text = common::run_python(&py, |c| c.args(["-c", script, path.to_str().unwrap()]));
             let mut lists = text.split('\n').map(|line| {
                 line.split('\t')
                     .filter(|s| !s.is_empty())

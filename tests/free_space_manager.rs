@@ -8,36 +8,12 @@
 //! it, and ask libhdf5 itself — `h5stat -S`, `h5clear -s`, h5py — whether the
 //! account still adds up.
 
-mod common;
+pub mod common;
 
-use common::h5_tool;
 use rust_hdf5::{FileSpaceStrategy, H5File};
 
-/// Interpreters tried in order when `RUST_HDF5_TEST_PYTHON` is unset, matching
-/// `h5py_cross_validation`. `h5stat` and `h5clear` come from its install
-/// (`common::h5_tool`).
-const TEST_PYTHONS: [&str; 2] = [
-    "/Users/stevek/mamba/envs/bs2026.1/bin/python",
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-];
-
-fn python() -> Option<&'static str> {
-    static PY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    PY.get_or_init(|| {
-        let candidates: Vec<String> = match std::env::var("RUST_HDF5_TEST_PYTHON") {
-            Ok(p) => vec![p],
-            Err(_) => TEST_PYTHONS.iter().map(|p| p.to_string()).collect(),
-        };
-        let found = candidates
-            .iter()
-            .find(|c| std::path::Path::new(c).exists())
-            .cloned();
-        if found.is_none() {
-            eprintln!("skipping free-space cross-check: none of {candidates:?} present");
-        }
-        found
-    })
-    .as_deref()
+fn python() -> Option<std::path::PathBuf> {
+    common::pythons("free-space cross-check").into_iter().next()
 }
 
 fn tmp(name: &str) -> std::path::PathBuf {
@@ -83,8 +59,8 @@ struct SpaceAccount {
     total: u64,
 }
 
-fn h5stat_space(py: &str, path: &std::path::Path) -> SpaceAccount {
-    let tool = h5_tool(py, "h5stat").expect("h5stat ships with this libhdf5");
+fn h5stat_space(path: &std::path::Path) -> SpaceAccount {
+    let tool = common::h5_tool("h5stat").expect("h5stat ships with this libhdf5");
     let out = run(tool, &["-S", path.to_str().unwrap()], "h5stat -S");
     let number = |label: &str| -> u64 {
         let line = out
@@ -102,19 +78,19 @@ fn h5stat_space(py: &str, path: &std::path::Path) -> SpaceAccount {
     }
 }
 
-fn h5clear_accepts(py: &str, path: &std::path::Path) {
-    let tool = h5_tool(py, "h5clear").expect("h5clear ships with this libhdf5");
+fn h5clear_accepts(path: &std::path::Path) {
+    let tool = common::h5_tool("h5clear").expect("h5clear ships with this libhdf5");
     run(tool, &["-s", path.to_str().unwrap()], "h5clear -s");
 }
 
 /// Write a file with the managers this is about: `fsm` strategy, persisted,
 /// and a threshold of one byte so every freed block is recorded.
-fn write_persisting_file(py: &str, path: &std::path::Path) {
+fn write_persisting_file(py: &std::path::Path, path: &std::path::Path) {
     write_persisting_file_with(py, path, "fsm")
 }
 
 /// [`write_persisting_file`] under a named strategy — `fsm` or `page`.
-fn write_persisting_file_with(py: &str, path: &std::path::Path, strategy: &str) {
+fn write_persisting_file_with(py: &std::path::Path, path: &std::path::Path, strategy: &str) {
     let script = format!(
         "import h5py, numpy as np\n\
          f = h5py.File(r'{}', 'w', fs_strategy='{strategy}', fs_persist=True, fs_threshold=1)\n\
@@ -125,11 +101,11 @@ fn write_persisting_file_with(py: &str, path: &std::path::Path, strategy: &str) 
          f.close()\n",
         path.display()
     );
-    run(py, &["-c", &script], "h5py write");
+    common::run_python(py, |c| c.args(["-c", &script]));
 }
 
 /// Read every dataset back and add one, all through libhdf5.
-fn h5py_reads_and_appends(py: &str, path: &std::path::Path, name: &str) {
+fn h5py_reads_and_appends(py: &std::path::Path, path: &std::path::Path, name: &str) {
     let script = format!(
         "import h5py, numpy as np\n\
          f = h5py.File(r'{}', 'r+')\n\
@@ -139,7 +115,7 @@ fn h5py_reads_and_appends(py: &str, path: &std::path::Path, name: &str) {
          f.close()\n",
         path.display()
     );
-    run(py, &["-c", &script], "h5py read-back and append");
+    common::run_python(py, |c| c.args(["-c", &script]));
 }
 
 /// One small dataset through the public API, the smallest append that still
@@ -163,9 +139,9 @@ fn crate_appends(path: &std::path::Path, name: &str) {
 fn a_crate_append_spends_and_rewrites_the_persisted_managers() {
     let Some(py) = python() else { return };
     let path = tmp("append");
-    write_persisting_file(py, &path);
+    write_persisting_file(&py, &path);
 
-    let before = h5stat_space(py, &path);
+    let before = h5stat_space(&path);
     assert!(before.tracked > 0, "{before:?} has nothing to reuse");
     assert_eq!(
         before.unaccounted, 0,
@@ -173,7 +149,7 @@ fn a_crate_append_spends_and_rewrites_the_persisted_managers() {
     );
 
     crate_appends(&path, "added");
-    let after = h5stat_space(py, &path);
+    let after = h5stat_space(&path);
     // Most of the append comes out of the space the managers named. What it
     // cannot take is the raw-data manager's sections for a metadata block:
     // `H5MF_alloc` asks `fs_man[fs_type]` and no other, so metadata that
@@ -193,8 +169,8 @@ fn a_crate_append_spends_and_rewrites_the_persisted_managers() {
         "the append left space no manager records: {after:?}"
     );
 
-    h5clear_accepts(py, &path);
-    h5py_reads_and_appends(py, &path, "by_libhdf5");
+    h5clear_accepts(&path);
+    h5py_reads_and_appends(&py, &path, "by_libhdf5");
 
     let file = H5File::open(&path).unwrap();
     let mut names = file.dataset_names().unwrap();
@@ -224,19 +200,19 @@ fn a_crate_append_spends_and_rewrites_the_persisted_managers() {
 fn an_append_leaves_no_byte_outside_the_account() {
     let Some(py) = python() else { return };
     let path = tmp("accounted");
-    write_persisting_file(py, &path);
-    assert_eq!(h5stat_space(py, &path).unaccounted, 0);
+    write_persisting_file(&py, &path);
+    assert_eq!(h5stat_space(&path).unaccounted, 0);
 
     crate_appends(&path, "added");
-    let once = h5stat_space(py, &path);
+    let once = h5stat_space(&path);
     assert_eq!(once.unaccounted, 0, "{once:?}");
 
     // Again, so the second append reads back the managers the first wrote.
     crate_appends(&path, "again");
-    let twice = h5stat_space(py, &path);
+    let twice = h5stat_space(&path);
     assert_eq!(twice.unaccounted, 0, "{twice:?}");
 
-    h5clear_accepts(py, &path);
+    h5clear_accepts(&path);
     let _ = std::fs::remove_file(&path);
 }
 
@@ -247,7 +223,7 @@ fn an_append_leaves_no_byte_outside_the_account() {
 fn the_managers_the_crate_wrote_are_readable_by_both_libraries() {
     let Some(py) = python() else { return };
     let path = tmp("twice");
-    write_persisting_file(py, &path);
+    write_persisting_file(&py, &path);
 
     crate_appends(&path, "first");
     let once = H5File::open(&path)
@@ -258,10 +234,10 @@ fn the_managers_the_crate_wrote_are_readable_by_both_libraries() {
     assert_ne!(once.fs_addr[0], u64::MAX, "no manager was written");
 
     crate_appends(&path, "second");
-    let twice = h5stat_space(py, &path);
+    let twice = h5stat_space(&path);
     assert!(twice.tracked > 0, "{twice:?}");
-    h5clear_accepts(py, &path);
-    h5py_reads_and_appends(py, &path, "by_libhdf5");
+    h5clear_accepts(&path);
+    h5py_reads_and_appends(&py, &path, "by_libhdf5");
 
     let file = H5File::open(&path).unwrap();
     let mut names = file.dataset_names().unwrap();
@@ -309,7 +285,7 @@ fn a_crate_created_persisting_file_is_one_libhdf5_accepts() {
         file.close().unwrap();
     }
 
-    let created = h5stat_space(py, &path);
+    let created = h5stat_space(&path);
     // Whatever the creation freed — at most the fragment before an aligned
     // contiguous block — the managers record, so nothing in the file is
     // unaccounted for even before anything is deleted.
@@ -329,13 +305,13 @@ fn a_crate_created_persisting_file_is_one_libhdf5_accepts() {
     // file over their blocks. The sections they recorded that were not at the
     // end become libhdf5's own unaccounted space, so the append below is
     // measured against what libhdf5 left, not against zero.
-    h5clear_accepts(py, &path);
-    let cleared = h5stat_space(py, &path);
+    h5clear_accepts(&path);
+    let cleared = h5stat_space(&path);
 
     // The append supersedes the root header and the extension; that is the
     // first free space this file has, and the managers are where it goes.
     crate_appends(&path, "added");
-    let appended = h5stat_space(py, &path);
+    let appended = h5stat_space(&path);
     assert!(
         appended.tracked > cleared.tracked,
         "the append recorded nothing: {appended:?}"
@@ -344,8 +320,8 @@ fn a_crate_created_persisting_file_is_one_libhdf5_accepts() {
         appended.unaccounted, cleared.unaccounted,
         "the append leaked space on top of the {cleared:?} libhdf5 left"
     );
-    h5clear_accepts(py, &path);
-    h5py_reads_and_appends(py, &path, "by_libhdf5");
+    h5clear_accepts(&path);
+    h5py_reads_and_appends(&py, &path, "by_libhdf5");
 
     let file = H5File::open(&path).unwrap();
     let mut names = file.dataset_names().unwrap();
@@ -411,14 +387,14 @@ fn a_delete_fills_both_of_the_managers_the_dichotomy_defines() {
     }
 
     // The two libraries agree on what those managers hold.
-    let space = h5stat_space(py, &path);
+    let space = h5stat_space(&path);
     assert_eq!(
         H5File::open(&path).unwrap().tracked_free_space().unwrap(),
         space.tracked,
         "the crate and h5stat disagree about the tracked free space: {space:?}"
     );
     assert!(space.tracked > 0, "nothing was recorded: {space:?}");
-    h5clear_accepts(py, &path);
+    h5clear_accepts(&path);
     let script = format!(
         "import h5py, numpy as np\n\
          f = h5py.File(r'{}', 'r+')\n\
@@ -428,7 +404,7 @@ fn a_delete_fills_both_of_the_managers_the_dichotomy_defines() {
          f.close()\n",
         path.display()
     );
-    run(py, &["-c", &script], "h5py read-back after the delete");
+    common::run_python(&py, |c| c.args(["-c", &script]));
     let _ = std::fs::remove_file(&path);
 }
 
@@ -450,11 +426,11 @@ fn the_paged_fixture_persists_no_manager_to_rewrite() {
         .expect("the paged fixture declares a strategy");
     assert_eq!(info.strategy, FileSpaceStrategy::Page);
     assert!(!info.persist, "the fixture would have managers to read");
-    let before = h5stat_space(py, &path);
+    let before = h5stat_space(&path);
     assert_eq!(before.tracked, 0);
 
     crate_appends(&path, "added");
-    let after = h5stat_space(py, &path);
+    let after = h5stat_space(&path);
     assert_eq!(
         after.tracked, 0,
         "a file that persists nothing came back with a manager"
@@ -470,7 +446,7 @@ fn the_paged_fixture_persists_no_manager_to_rewrite() {
     // same two pages and leaves the root header at the same address.
     assert_eq!(after.total % info.page_size, 0, "{after:?}");
     assert_eq!(after.total, before.total + 2 * info.page_size, "{after:?}");
-    h5clear_accepts(py, &path);
+    h5clear_accepts(&path);
     // The fixture's own datasets, not the ones the persisting file has.
     let script = format!(
         "import h5py, numpy as np\n\
@@ -482,7 +458,7 @@ fn the_paged_fixture_persists_no_manager_to_rewrite() {
          f.close()\n",
         path.display()
     );
-    run(py, &["-c", &script], "h5py read-back and append");
+    common::run_python(&py, |c| c.args(["-c", &script]));
     let _ = std::fs::remove_file(&path);
 }
 
@@ -615,7 +591,7 @@ fn an_append_leaves_a_version_zero_file_space_message_at_version_zero() {
     // Managers first, so the version-0 message the surgery leaves behind names
     // real ones and the reopen below has something to read out of them.
     crate_appends(&path, "before_downgrade");
-    let v1 = h5stat_space(py, &path);
+    let v1 = h5stat_space(&path);
     assert!(
         v1.tracked > 0,
         "nothing to carry into the older message: {v1:?}"
@@ -653,7 +629,7 @@ fn an_append_leaves_a_version_zero_file_space_message_at_version_zero() {
             u64::MAX,
             "round {round} left the file with no metadata manager"
         );
-        let after = h5stat_space(py, &path);
+        let after = h5stat_space(&path);
         assert!(
             after.tracked > 0,
             "round {round} recorded nothing: {after:?}"
@@ -662,7 +638,7 @@ fn an_append_leaves_a_version_zero_file_space_message_at_version_zero() {
 
     // libhdf5's turn: it reads the version-0 message, and its own read-write
     // open rewrites it as version 1 — the upgrade this crate declines to make.
-    h5clear_accepts(py, &path);
+    h5clear_accepts(&path);
     let script = format!(
         "import h5py, numpy as np\n\
          f = h5py.File(r'{}', 'r+')\n\
@@ -673,7 +649,7 @@ sorted(f.keys())\n\
          f.close()\n",
         path.display()
     );
-    run(py, &["-c", &script], "h5py read-back and append");
+    common::run_python(&py, |c| c.args(["-c", &script]));
     let upgraded = H5File::open(&path)
         .unwrap()
         .superblock_extension()
@@ -700,9 +676,9 @@ sorted(f.keys())\n\
 fn a_crate_append_rewrites_a_paged_files_managers() {
     let Some(py) = python() else { return };
     let path = tmp("paged_append");
-    write_persisting_file_with(py, &path, "page");
+    write_persisting_file_with(&py, &path, "page");
 
-    let before = h5stat_space(py, &path);
+    let before = h5stat_space(&path);
     assert!(before.tracked > 0, "{before:?} has nothing to reuse");
     assert_eq!(before.unaccounted, 0, "libhdf5 left the file accounted for");
     let info = H5File::open(&path)
@@ -713,7 +689,7 @@ fn a_crate_append_rewrites_a_paged_files_managers() {
     assert_eq!(info.strategy, FileSpaceStrategy::Page);
 
     crate_appends(&path, "added");
-    let after = h5stat_space(py, &path);
+    let after = h5stat_space(&path);
     assert_eq!(
         after.unaccounted, 0,
         "the append left space no manager records: {after:?}"
@@ -728,8 +704,8 @@ fn a_crate_append_rewrites_a_paged_files_managers() {
         "the append left the file off its page grid: {after:?}"
     );
 
-    h5clear_accepts(py, &path);
-    h5py_reads_and_appends(py, &path, "by_libhdf5");
+    h5clear_accepts(&path);
+    h5py_reads_and_appends(&py, &path, "by_libhdf5");
 
     let file = H5File::open(&path).unwrap();
     let mut names = file.dataset_names().unwrap();
@@ -778,7 +754,7 @@ fn a_crate_created_paged_file_keeps_a_non_default_page_size() {
         file.close().unwrap();
     }
 
-    let created = h5stat_space(py, &path);
+    let created = h5stat_space(&path);
     assert_eq!(
         created.unaccounted, 0,
         "the created file leaks space: {created:?}"
@@ -794,7 +770,7 @@ fn a_crate_created_paged_file_keeps_a_non_default_page_size() {
         .file_space_info
         .expect("the created file declares its strategy");
     assert_eq!(info.page_size, PAGE);
-    h5clear_accepts(py, &path);
+    h5clear_accepts(&path);
 
     let script = format!(
         "import h5py\n\
@@ -806,9 +782,9 @@ fn a_crate_created_paged_file_keeps_a_non_default_page_size() {
          f.close()\n",
         path.display()
     );
-    run(py, &["-c", &script], "h5py page-size read-back");
+    common::run_python(&py, |c| c.args(["-c", &script]));
 
-    h5py_reads_and_appends(py, &path, "by_libhdf5");
+    h5py_reads_and_appends(&py, &path, "by_libhdf5");
     let file = H5File::open(&path).unwrap();
     let mut names = file.dataset_names().unwrap();
     names.sort();
@@ -868,7 +844,7 @@ fn a_crate_created_paged_file_is_one_libhdf5_accepts() {
         file.close().unwrap();
     }
 
-    let created = h5stat_space(py, &path);
+    let created = h5stat_space(&path);
     assert_eq!(
         created.unaccounted, 0,
         "the created paged file leaks space: {created:?}"
@@ -888,17 +864,17 @@ fn a_crate_created_paged_file_is_one_libhdf5_accepts() {
     // As in `a_crate_created_persisting_file_is_one_libhdf5_accepts`, libhdf5's
     // own close drops the managers of a file it did not modify, so the append
     // is measured against what `h5clear -s` left rather than against zero.
-    h5clear_accepts(py, &path);
-    let cleared = h5stat_space(py, &path);
+    h5clear_accepts(&path);
+    let cleared = h5stat_space(&path);
 
     crate_appends(&path, "added");
-    let appended = h5stat_space(py, &path);
+    let appended = h5stat_space(&path);
     assert_eq!(
         appended.unaccounted, cleared.unaccounted,
         "the append leaked space on top of the {cleared:?} libhdf5 left"
     );
-    h5clear_accepts(py, &path);
-    h5py_reads_and_appends(py, &path, "by_libhdf5");
+    h5clear_accepts(&path);
+    h5py_reads_and_appends(&py, &path, "by_libhdf5");
 
     let file = H5File::open(&path).unwrap();
     let mut names = file.dataset_names().unwrap();
@@ -923,7 +899,7 @@ fn the_recorded_eoa_is_the_end_of_the_finished_file() {
     let Some(py) = python() else { return };
     for strategy in ["fsm", "page"] {
         let reference = tmp(&format!("eoa_ref_{strategy}"));
-        write_persisting_file_with(py, &reference, strategy);
+        write_persisting_file_with(&py, &reference, strategy);
         let twin = H5File::open(&reference)
             .unwrap()
             .superblock_extension()
@@ -1002,7 +978,7 @@ fn the_recorded_eoa_is_the_end_of_the_finished_file() {
                 "the {round} {strategy} file recorded an EOA from before its \
                  managers were placed"
             );
-            let space = h5stat_space(py, &path);
+            let space = h5stat_space(&path);
             assert_eq!(
                 space.unaccounted, 0,
                 "the {round} {strategy} file leaks space: {space:?}"
@@ -1011,7 +987,7 @@ fn the_recorded_eoa_is_the_end_of_the_finished_file() {
                 crate_appends(&path, "added");
             }
         }
-        h5clear_accepts(py, &path);
+        h5clear_accepts(&path);
         let _ = std::fs::remove_file(&path);
     }
 }

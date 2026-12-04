@@ -30,7 +30,7 @@ use crate::format::messages::link::LinkTarget;
 use crate::format::storage_kind::{AttributeStorage, LinkStorage};
 use crate::io::reader::LinkClass;
 use crate::io::writer::MemberKind;
-use crate::types::H5Type;
+use crate::types::{described_image, H5Type};
 
 /// A handle to an HDF5 group.
 ///
@@ -113,7 +113,7 @@ impl H5Group {
     ///
     /// No data is copied — the link and its target share one object, just
     /// as `h5py` / libhdf5 hard links do. `target_path` must name an existing
-    /// dataset or group; as in `H5Lcreate_hard`, it starts at this group
+    /// dataset, group or committed datatype; as in `H5Lcreate_hard`, it starts at this group
     /// unless it begins with `/`, and so does `link_name`.
     /// This is the NeXus-style way to expose a dataset at a second
     /// canonical location (e.g. `/entry/data/data`) without duplicating it.
@@ -726,14 +726,10 @@ impl H5Group {
 
     /// Add (or replace) a numeric scalar attribute on this group.
     pub fn set_attr_numeric<T: H5Type>(&self, name: &str, value: &T) -> Result<()> {
-        let es = T::element_size();
-        // Safety: `T: H5Type` is a `Copy` numeric primitive whose byte
-        // representation is exactly `element_size()` wide.
-        let raw = unsafe { std::slice::from_raw_parts(value as *const T as *const u8, es) };
         self.add_attr(AttributeMessage::scalar_numeric(
             name,
             T::hdf5_type(),
-            raw.to_vec(),
+            described_image(std::slice::from_ref(value))?.into_owned(),
         ))
     }
 
@@ -784,16 +780,12 @@ impl H5Group {
                 values.len()
             )));
         }
-        let es = T::element_size();
-        // Safety: `T: H5Type` is a `Copy` POD numeric whose byte width is `es`.
-        let raw =
-            unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, values.len() * es) };
         let dims: Vec<u64> = shape.to_vec();
         self.add_attr(AttributeMessage::array_numeric(
             name,
             T::hdf5_type(),
             &dims,
-            raw.to_vec(),
+            described_image(values)?.into_owned(),
         ))
     }
 
@@ -848,10 +840,10 @@ impl H5Group {
     /// Add (or replace) an object-reference attribute on this group — h5py's
     /// `g.attrs['owner'] = f['/data'].ref`.
     ///
-    /// `path` names a dataset or a group and must already exist; as in
-    /// `H5Rcreate_object`, it starts at this group unless it begins with `/`
-    /// (`.` is this group, `/` the root group). The attribute takes the
-    /// scalar shape h5py gives a single reference;
+    /// `path` names a dataset, a group or a committed datatype and must
+    /// already exist; as in `H5Rcreate_object`, it starts at this group
+    /// unless it begins with `/` (`.` is this group, `/` the root group). The
+    /// attribute takes the scalar shape h5py gives a single reference;
     /// [`set_attr_object_references`](Self::set_attr_object_references) is
     /// the array form. What reaches the file is the target's object header
     /// address, which is assigned when the file is finalized.

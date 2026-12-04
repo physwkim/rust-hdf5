@@ -7,11 +7,11 @@
 //! reads of both files. From `fixtures/gen_name_bytes_refs.py` and
 //! `fixtures/gen_name_bytes_held.py`.
 
+pub mod common;
+
 use std::path::{Path, PathBuf};
 
 use rust_hdf5::H5File;
-
-const PINNED_PYTHON: &str = "/home/stevek/micromamba/envs/tomo/bin/python";
 
 fn fixture(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/{name}.h5"))
@@ -22,11 +22,9 @@ fn fixture(name: &str) -> PathBuf {
 /// count, address and value of what it names, the visit, and the name of
 /// each reference.
 fn libhdf5_reads_as_its_own_delete(fixture: &Path, written: &Path, ops: &[&str]) {
-    let py = std::env::var("RUST_HDF5_TEST_PYTHON").unwrap_or_else(|_| PINNED_PYTHON.to_string());
-    if !Path::new(&py).exists() {
-        eprintln!("skipping the libhdf5 check: {py} not present");
+    let Some(py) = common::pythons("the libhdf5 check").into_iter().next() else {
         return;
-    }
+    };
     let own = written.with_extension("own.h5");
     let script = "import shutil, sys, h5py\n\
          fixture, written, own, *ops = sys.argv[1:]\n\
@@ -70,22 +68,15 @@ fn libhdf5_reads_as_its_own_delete(fixture: &Path, written: &Path, ops: &[&str])
          \x20       return paths(f), seen, objects, refs\n\
          got, want = answers(written), answers(own)\n\
          assert got == want, (got, want)\n";
-    let status = std::process::Command::new(&py)
-        .arg("-I")
-        .arg("-c")
-        .arg(script)
-        .arg(fixture)
-        .arg(written)
-        .arg(&own)
-        .args(ops)
-        .status()
-        .unwrap();
+    common::run_python(&py, |c| {
+        c.arg("-c")
+            .arg(script)
+            .arg(fixture)
+            .arg(written)
+            .arg(&own)
+            .args(ops)
+    });
     std::fs::remove_file(&own).ok();
-    assert!(
-        status.success(),
-        "libhdf5 reads {} as its own delete of {ops:?}",
-        written.display()
-    );
 }
 
 /// Delete each of `ops` from a copy of `name` in a write session, then

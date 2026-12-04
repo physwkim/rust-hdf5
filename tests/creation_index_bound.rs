@@ -5,14 +5,11 @@
 //! `fixtures/creation_index_bound.txt` is libhdf5's answer (1.14.6 and 2.0.0
 //! agree); fixture from `fixtures/gen_creation_index_bound.py`.
 
+pub mod common;
+
 use rust_hdf5::H5File;
 
 const FIXTURE: &str = "tests/fixtures/creation_index_bound.h5";
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
-
 fn work_copy(tag: &str) -> std::path::PathBuf {
     let path = std::env::temp_dir().join(format!(
         "rust_hdf5_creation_index_bound_{tag}_{}.h5",
@@ -124,20 +121,9 @@ fn a_create_refused_on_a_full_compact_set_keeps_every_attribute() {
             .join(",")
     };
     let want = format!("eight {}\nseven {}", want(8), want(7));
-    for py in PYTHONS
-        .iter()
-        .filter(|py| std::path::Path::new(py).exists())
-    {
-        let out = std::process::Command::new("timeout")
-            .args(["15", py, "-I", "-c", script, path.to_str().unwrap()])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(String::from_utf8(out.stdout).unwrap().trim(), want, "{py}");
+    for py in common::pythons("the libhdf5 creation-order read-back") {
+        let out = common::run_python(&py, |c| c.args(["-c", script, path.to_str().unwrap()]));
+        assert_eq!(out.trim(), want, "{}", py.display());
     }
     std::fs::remove_file(&path).ok();
 }

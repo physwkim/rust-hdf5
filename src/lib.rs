@@ -109,6 +109,8 @@ pub mod mapped;
 pub mod named_datatype;
 pub(crate) mod path;
 pub mod swmr;
+#[cfg(test)]
+mod test_python;
 pub mod types;
 
 pub use attribute::{AttrShape, H5Attribute};
@@ -121,7 +123,8 @@ pub use file::{H5File, H5FileOptions};
 pub use format::creation_order::CreationOrder;
 pub use format::messages::datatype::{BitPad, ByteOrder, DatatypeMessage, FloatNormalization};
 pub use format::messages::filter::{
-    BloscCompressor, BloscShuffle, Filter, FilterPipeline, ScaleType,
+    Blosc2Compressor, Blosc2Filter, BloscCompressor, BloscShuffle, Filter, FilterPipeline,
+    ScaleType,
 };
 pub use format::messages::superblock_ext::{
     BtreeKMessage, DriverInfoMessage, FileSpaceInfoMessage, FileSpaceStrategy,

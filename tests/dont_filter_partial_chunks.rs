@@ -9,14 +9,12 @@
 
 #![cfg(feature = "deflate")]
 
+pub mod common;
+
 use rust_hdf5::H5File;
 
 const FIXTURE: &str = "tests/fixtures/dont_filter_partial.h5";
 const INDEXED: [&str; 3] = ["fa", "ea", "bt2"];
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 
 /// The fixture's `arange(70)` as 10x7, seen through extent `dims`: 0, the
 /// fill value, past the rows and columns it was written with.
@@ -102,25 +100,10 @@ fn libhdf5_reads(path: &std::path::Path, expect: &[(&str, Vec<u64>, String)]) {
         .map(|(name, dims, data)| format!("\"{name}\": [{dims:?}, {data}]"))
         .collect::<Vec<_>>()
         .join(", ");
-    let found: Vec<_> = PYTHONS
-        .iter()
-        .filter(|p| std::path::Path::new(p).exists())
-        .collect();
-    if found.is_empty() {
-        eprintln!("skipping the libhdf5 read-back: no pinned python present");
-    }
-    for py in found {
-        let out = std::process::Command::new(py)
-            .args(["-I", "-c", CHECK])
-            .arg(path)
-            .arg(format!("{{{json}}}"))
-            .output()
-            .expect("failed to spawn python");
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    for py in common::pythons("the libhdf5 read-back") {
+        common::run_python(&py, |c| {
+            c.args(["-c", CHECK]).arg(path).arg(format!("{{{json}}}"))
+        });
     }
 }
 
