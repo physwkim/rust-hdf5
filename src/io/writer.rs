@@ -2278,6 +2278,47 @@ impl ChunkIndexKind {
     }
 }
 
+/// One unfiltered chunk as its index's write decides it before any filter
+/// runs: its size checked, the pipeline that filters it and where it is
+/// recorded. [`Hdf5Writer::store_planned`] stores it.
+pub(crate) struct ChunkPlan<'a> {
+    data: &'a [u8],
+    pipeline: Option<FilterPipeline>,
+    at: ChunkAt<'a>,
+}
+
+/// Where a [`ChunkPlan`] is recorded, by the dataset's chunk index.
+enum ChunkAt<'a> {
+    /// An extensible array's index-grid slot.
+    Ea(u64),
+    FixedArray(&'a [u64]),
+    BtreeV2(&'a [u64]),
+    BtreeV1(&'a [u64]),
+    Single,
+    Implicit(&'a [u64]),
+}
+
+/// Each plan's stored bytes and filter mask, as [`stored_chunk`] makes
+/// them, on the crate's pool when two or more plans run a pipeline.
+fn stored_chunks<'a>(
+    plans: &[ChunkPlan<'a>],
+) -> crate::format::FormatResult<Vec<(std::borrow::Cow<'a, [u8]>, u32)>> {
+    let store = |p: &ChunkPlan<'a>| stored_chunk(p.pipeline.as_ref(), p.data);
+    #[cfg(feature = "parallel")]
+    if plans
+        .iter()
+        .filter(|p| p.pipeline.is_some())
+        .nth(1)
+        .is_some()
+    {
+        use rayon::prelude::*;
+        if let Some(stored) = crate::parallel::install(|| plans.par_iter().map(store).collect()) {
+            return stored;
+        }
+    }
+    plans.iter().map(store).collect()
+}
+
 /// A chunk's stored bytes and filter mask, as `H5Z_pipeline` writes them.
 fn stored_chunk<'a>(
     pipeline: Option<&FilterPipeline>,
@@ -17711,6 +17752,17 @@ impl Hdf5Writer {
         chunk_idx: u64,
         data: &[u8],
     ) -> IoResult<()> {
+        self.store_planned(index, &[self.plan_ea_chunk(index, chunk_idx, data)?])
+    }
+
+    /// The [`ChunkPlan`] of an extensible array's chunk at index-grid slot
+    /// `chunk_idx`.
+    pub(crate) fn plan_ea_chunk<'a>(
+        &self,
+        index: usize,
+        chunk_idx: u64,
+        data: &'a [u8],
+    ) -> IoResult<ChunkPlan<'a>> {
         let ds = self.ds(index);
         // Read the chunk geometry and filter pipeline under one brief lock,
         // then drop it: compression runs *outside* the lock, and
@@ -17736,9 +17788,11 @@ impl Hdf5Writer {
                 data.len()
             )));
         }
-
-        let (stored, filter_mask) = stored_chunk(pipeline.as_ref(), data)?;
-        self.record_ea_chunk(index, chunk_idx, &stored, filter_mask)
+        Ok(ChunkPlan {
+            data,
+            pipeline,
+            at: ChunkAt::Ea(chunk_idx),
+        })
     }
 
     /// Decide where a chunk's bytes belong and put them there, returning the
@@ -21247,6 +21301,20 @@ impl Hdf5Writer {
         chunk_coords: &[u64],
         data: &[u8],
     ) -> IoResult<()> {
+        self.store_planned(
+            ds_index,
+            &[self.plan_btree_v1_chunk(ds_index, chunk_coords, data)?],
+        )
+    }
+
+    /// The [`ChunkPlan`] of a version-1 B-tree's chunk at grid
+    /// `chunk_coords`.
+    fn plan_btree_v1_chunk<'a>(
+        &self,
+        ds_index: usize,
+        chunk_coords: &'a [u64],
+        data: &'a [u8],
+    ) -> IoResult<ChunkPlan<'a>> {
         // Read what the write needs under a brief guard, then filter OUTSIDE
         // the lock, as every other index's write path does.
         let ds = self.ds(ds_index);
@@ -21268,9 +21336,11 @@ impl Hdf5Writer {
                 data.len()
             )));
         }
-
-        let (stored, filter_mask) = stored_chunk(pipeline.as_ref(), data)?;
-        self.record_btree_v1_chunk(ds_index, chunk_coords, &stored, filter_mask)
+        Ok(ChunkPlan {
+            data,
+            pipeline,
+            at: ChunkAt::BtreeV1(chunk_coords),
+        })
     }
 
     /// Write a pre-filtered chunk verbatim to a version-1 B-tree dataset,
@@ -21387,8 +21457,21 @@ impl Hdf5Writer {
         chunk_coords: &[u64],
         data: &[u8],
     ) -> IoResult<()> {
-        let geo = self.chunk_geometry(ds_index)?;
-        let chunk_bytes = geo.chunk_bytes();
+        self.store_planned(
+            ds_index,
+            &[self.plan_implicit_chunk(ds_index, chunk_coords, data)?],
+        )
+    }
+
+    /// The [`ChunkPlan`] of an implicitly indexed dataset's chunk at grid
+    /// `chunk_coords`, which no filter runs on.
+    fn plan_implicit_chunk<'a>(
+        &self,
+        ds_index: usize,
+        chunk_coords: &'a [u64],
+        data: &'a [u8],
+    ) -> IoResult<ChunkPlan<'a>> {
+        let chunk_bytes = self.chunk_geometry(ds_index)?.chunk_bytes();
         if data.len() as u64 != chunk_bytes {
             return Err(crate::io::IoError::InvalidState(format!(
                 "chunk data size mismatch: expected {} bytes, got {}",
@@ -21396,6 +21479,22 @@ impl Hdf5Writer {
                 data.len()
             )));
         }
+        Ok(ChunkPlan {
+            data,
+            pipeline: None,
+            at: ChunkAt::Implicit(chunk_coords),
+        })
+    }
+
+    /// Store an implicitly indexed chunk at its place in the dataset's one
+    /// allocation.
+    fn record_implicit_chunk(
+        &self,
+        ds_index: usize,
+        chunk_coords: &[u64],
+        data: &[u8],
+    ) -> IoResult<()> {
+        let geo = self.chunk_geometry(ds_index)?;
         let (grid, offset) = self.implicit_chunk_slot(ds_index, &geo, chunk_coords)?;
         self.write_contiguous_bytes(ds_index, &ContiguousTarget::Local(grid), offset, data)?;
         self.ds(ds_index)
@@ -21433,6 +21532,70 @@ impl Hdf5Writer {
         })
     }
 
+    /// Store `plans` as each one's own write stores it: every chunk filtered
+    /// first, on the crate's pool when two or more have a pipeline, then all
+    /// recorded in order. A filter that fails records none of them.
+    pub(crate) fn store_planned(&self, index: usize, plans: &[ChunkPlan<'_>]) -> IoResult<()> {
+        let stored = stored_chunks(plans)?;
+        for (plan, (bytes, mask)) in plans.iter().zip(stored) {
+            match plan.at {
+                ChunkAt::Ea(slot) => self.record_ea_chunk(index, slot, &bytes, mask),
+                ChunkAt::FixedArray(c) => self.record_fixed_array_chunk(index, c, &bytes, mask),
+                ChunkAt::BtreeV2(c) => self.record_btree_v2_chunk(index, c, &bytes, mask),
+                ChunkAt::BtreeV1(c) => self.record_btree_v1_chunk(index, c, &bytes, mask),
+                ChunkAt::Single => self.record_single_chunk(index, &bytes, mask),
+                ChunkAt::Implicit(c) => self.record_implicit_chunk(index, c, &bytes),
+            }?;
+        }
+        Ok(())
+    }
+
+    /// The [`ChunkPlan`] of an unfiltered chunk at grid `coords` through
+    /// index `kind`.
+    fn plan_chunk<'a>(
+        &self,
+        index: usize,
+        kind: ChunkIndexKind,
+        coords: &'a [u64],
+        data: &'a [u8],
+    ) -> IoResult<ChunkPlan<'a>> {
+        match kind {
+            ChunkIndexKind::ExtensibleArray => {
+                self.plan_ea_chunk(index, self.chunk_slot(index, coords)?, data)
+            }
+            ChunkIndexKind::FixedArray => self.plan_fixed_array_chunk(index, coords, data),
+            ChunkIndexKind::BtreeV2 => self.plan_btree_v2_chunk(index, coords, data),
+            ChunkIndexKind::BtreeV1 => self.plan_btree_v1_chunk(index, coords, data),
+            ChunkIndexKind::SingleChunk => self.plan_single_chunk(index, coords, data),
+            ChunkIndexKind::Implicit => self.plan_implicit_chunk(index, coords, data),
+        }
+    }
+
+    /// Record unfiltered `chunks` at their chunk-grid coordinates, each as
+    /// [`write_chunk_at_coords_inner`](Self::write_chunk_at_coords_inner)
+    /// records one, through [`store_planned`](Self::store_planned). The
+    /// extent is the caller's to move; the caller holds the dataset's op
+    /// lock or the writer exclusively.
+    pub(crate) fn write_chunks_at_coords_inner(
+        &self,
+        index: usize,
+        chunks: &[(&[u64], &[u8])],
+    ) -> IoResult<()> {
+        let mut kind = None;
+        for &(coords, _) in chunks {
+            kind = Some(self.coords_chunk_index(index, coords)?);
+        }
+        let Some(kind) = kind else {
+            return Ok(());
+        };
+        self.flush_append_buffer(index)?;
+        let plans = chunks
+            .iter()
+            .map(|&(coords, data)| self.plan_chunk(index, kind, coords, data))
+            .collect::<IoResult<Vec<_>>>()?;
+        self.store_planned(index, &plans)
+    }
+
     /// Record one chunk at chunk-grid `coords` through whichever index the
     /// dataset has. The extent is the caller's to move; the caller holds the
     /// dataset's op lock or the writer exclusively.
@@ -21442,6 +21605,14 @@ impl Hdf5Writer {
         coords: &[u64],
         bytes: ChunkBytes<'_>,
     ) -> IoResult<()> {
+        let kind = self.coords_chunk_index(index, coords)?;
+        self.flush_append_buffer(index)?;
+        self.index_chunk(index, kind, coords, bytes)
+    }
+
+    /// The chunk index a chunk at grid `coords` goes through, refusing
+    /// coordinates or a chunk shape of another rank than the dataspace's.
+    fn coords_chunk_index(&self, index: usize, coords: &[u64]) -> IoResult<ChunkIndexKind> {
         let chunk_rank = self
             .dataset_chunk_dims(index)
             .ok_or_else(|| crate::io::IoError::InvalidState("dataset is not chunked".into()))?
@@ -21463,8 +21634,7 @@ impl Hdf5Writer {
                 "dataset chunk shape has {chunk_rank} dimensions but the dataspace has {rank}"
             )));
         }
-        self.flush_append_buffer(index)?;
-        self.index_chunk(index, kind, coords, bytes)
+        Ok(kind)
     }
 
     /// Store one chunk through index `kind`, past the checks and the append
@@ -21479,14 +21649,11 @@ impl Hdf5Writer {
     ) -> IoResult<()> {
         use ChunkBytes::{Prefiltered, Unfiltered};
         match (kind, bytes) {
-            (ChunkIndexKind::FixedArray, Unfiltered(data)) => {
-                self.write_chunk_fixed_array_inner(index, coords, data)
+            (kind, Unfiltered(data)) => {
+                self.store_planned(index, &[self.plan_chunk(index, kind, coords, data)?])
             }
             (ChunkIndexKind::FixedArray, Prefiltered { data, filter_mask }) => {
                 self.write_compressed_chunk_fixed_array_inner(index, coords, data, filter_mask)
-            }
-            (ChunkIndexKind::Implicit, Unfiltered(data)) => {
-                self.write_chunk_implicit_inner(index, coords, data)
             }
             (ChunkIndexKind::Implicit, Prefiltered { .. }) => {
                 Err(crate::io::IoError::InvalidState(
@@ -21496,29 +21663,17 @@ impl Hdf5Writer {
                         .into(),
                 ))
             }
-            (ChunkIndexKind::SingleChunk, Unfiltered(data)) => {
-                self.write_chunk_single_chunk_inner(index, coords, data)
-            }
             (ChunkIndexKind::SingleChunk, Prefiltered { data, filter_mask }) => {
                 self.write_compressed_chunk_single_chunk_inner(index, coords, data, filter_mask)
             }
-            (ChunkIndexKind::BtreeV2, Unfiltered(data)) => {
-                self.write_chunk_btree_v2_inner(index, coords, data)
-            }
             (ChunkIndexKind::BtreeV2, Prefiltered { data, filter_mask }) => {
                 self.write_compressed_chunk_btree_v2_inner(index, coords, data, filter_mask)
-            }
-            (ChunkIndexKind::BtreeV1, Unfiltered(data)) => {
-                self.write_chunk_btree_v1_inner(index, coords, data)
             }
             (ChunkIndexKind::BtreeV1, Prefiltered { data, filter_mask }) => {
                 self.write_compressed_chunk_btree_v1_inner(index, coords, data, filter_mask)
             }
             // Extensible array: the chunk's index-grid slot (row-major
             // against the maximum extent).
-            (ChunkIndexKind::ExtensibleArray, Unfiltered(data)) => {
-                self.write_chunk_inner(index, self.chunk_slot(index, coords)?, data)
-            }
             (ChunkIndexKind::ExtensibleArray, Prefiltered { data, filter_mask }) => self
                 .write_compressed_chunk_inner(
                     index,
@@ -22383,6 +22538,19 @@ impl Hdf5Writer {
         chunk_coords: &[u64],
         data: &[u8],
     ) -> IoResult<()> {
+        self.store_planned(
+            index,
+            &[self.plan_fixed_array_chunk(index, chunk_coords, data)?],
+        )
+    }
+
+    /// The [`ChunkPlan`] of a fixed array's chunk at grid `chunk_coords`.
+    pub(crate) fn plan_fixed_array_chunk<'a>(
+        &self,
+        index: usize,
+        chunk_coords: &'a [u64],
+        data: &'a [u8],
+    ) -> IoResult<ChunkPlan<'a>> {
         // Read what we need under one brief slot guard, then compress
         // OUTSIDE the lock: `record_fixed_array_chunk` re-locks the same slot,
         // so the guard must be dropped before it (and before apply_filters).
@@ -22406,8 +22574,11 @@ impl Hdf5Writer {
                 data.len()
             )));
         }
-        let (stored, filter_mask) = stored_chunk(pipeline.as_ref(), data)?;
-        self.record_fixed_array_chunk(index, chunk_coords, &stored, filter_mask)
+        Ok(ChunkPlan {
+            data,
+            pipeline,
+            at: ChunkAt::FixedArray(chunk_coords),
+        })
     }
 
     /// Write a pre-filtered chunk verbatim to a fixed-array dataset, recording
@@ -22562,6 +22733,17 @@ impl Hdf5Writer {
         chunk_coords: &[u64],
         data: &[u8],
     ) -> IoResult<()> {
+        self.store_planned(index, &[self.plan_single_chunk(index, chunk_coords, data)?])
+    }
+
+    /// The [`ChunkPlan`] of a single-chunk dataset's chunk at grid
+    /// `chunk_coords`.
+    fn plan_single_chunk<'a>(
+        &self,
+        index: usize,
+        chunk_coords: &[u64],
+        data: &'a [u8],
+    ) -> IoResult<ChunkPlan<'a>> {
         let geo = self.chunk_geometry(index)?;
         geo.linear_index(chunk_coords)?;
         let chunk_bytes = geo.chunk_bytes();
@@ -22573,8 +22755,11 @@ impl Hdf5Writer {
             )));
         }
         let pipeline = self.ds(index).lock().chunk_pipeline(chunk_coords).cloned();
-        let (stored, filter_mask) = stored_chunk(pipeline.as_ref(), data)?;
-        self.record_single_chunk(index, &stored, filter_mask)
+        Ok(ChunkPlan {
+            data,
+            pipeline,
+            at: ChunkAt::Single,
+        })
     }
 
     /// Write a pre-filtered chunk verbatim to a single-chunk dataset,
@@ -22709,6 +22894,19 @@ impl Hdf5Writer {
         chunk_coords: &[u64],
         data: &[u8],
     ) -> IoResult<()> {
+        self.store_planned(
+            index,
+            &[self.plan_btree_v2_chunk(index, chunk_coords, data)?],
+        )
+    }
+
+    /// The [`ChunkPlan`] of a v2 B-tree's chunk at grid `chunk_coords`.
+    fn plan_btree_v2_chunk<'a>(
+        &self,
+        index: usize,
+        chunk_coords: &'a [u64],
+        data: &'a [u8],
+    ) -> IoResult<ChunkPlan<'a>> {
         // Read what the write needs under a brief guard, then compress OUTSIDE
         // the lock — filtering a chunk must not hold the dataset slot.
         let ds = self.ds(index);
@@ -22731,9 +22929,11 @@ impl Hdf5Writer {
                 data.len()
             )));
         }
-
-        let (stored, filter_mask) = stored_chunk(pipeline.as_ref(), data)?;
-        self.record_btree_v2_chunk(index, chunk_coords, &stored, filter_mask)
+        Ok(ChunkPlan {
+            data,
+            pipeline,
+            at: ChunkAt::BtreeV2(chunk_coords),
+        })
     }
 
     /// Write a pre-filtered chunk verbatim to a BT2-indexed dataset, recording
@@ -22842,101 +23042,26 @@ impl Hdf5Writer {
         ds_index: usize,
         chunks: &[(u64, &[u8])],
     ) -> IoResult<()> {
-        #[cfg(feature = "parallel")]
-        {
-            // If filter pipeline is set, compress the chunks it applies to in
-            // parallel.
-            // Clone the pipeline out under a brief slot guard so the parallel
-            // compression below runs off the lock.
-            let (pipeline, filtered) = {
-                let ds = self.ds(ds_index);
-                let m = ds.lock();
-                let filtered = chunks
-                    .iter()
-                    .map(|&(idx, _)| m.slot_pipeline(idx).map(|p| p.is_some()))
-                    .collect::<IoResult<Vec<bool>>>()?;
-                (m.filter_pipeline.clone(), filtered)
-            };
-            if let Some(ref pipeline) = pipeline {
-                let chunk_data: Vec<&[u8]> = chunks
-                    .iter()
-                    .zip(&filtered)
-                    .filter(|(_, f)| **f)
-                    .map(|(&(_, d), _)| d)
-                    .collect();
-                let mut stored = filter::apply_filters_parallel(pipeline, &chunk_data)?.into_iter();
-                for (&(idx, data), &f) in chunks.iter().zip(&filtered) {
-                    match if f { stored.next() } else { None } {
-                        Some((data, filter_mask)) => {
-                            self.write_compressed_chunk_inner(ds_index, idx, &data, filter_mask)?
-                        }
-                        None => self.write_chunk_inner(ds_index, idx, data)?,
-                    }
-                }
-                return Ok(());
-            }
-        }
-        // Fallback: sequential
-        for (idx, data) in chunks {
-            self.write_chunk_inner(ds_index, *idx, data)?;
-        }
-        Ok(())
+        let plans = chunks
+            .iter()
+            .map(|&(idx, data)| self.plan_ea_chunk(ds_index, idx, data))
+            .collect::<IoResult<Vec<_>>>()?;
+        self.store_planned(ds_index, &plans)
     }
 
-    /// Write multiple fixed-array chunks in a batch, compressing them in
-    /// parallel when a filter pipeline is set and the `parallel` feature is on.
-    ///
-    /// The fixed-array analogue of [`write_chunks_batch`](Self::write_chunks_batch):
-    /// chunks are addressed by grid coordinates rather than a linear index.
-    /// `record_fixed_array_chunk` writes already-compressed bytes verbatim, so
-    /// the parallel compressor is the only place a filter runs. Falls back to
-    /// per-chunk [`write_chunk_fixed_array_inner`](Self::write_chunk_fixed_array_inner) when
-    /// unfiltered or when `parallel` is off.
-    ///
-    /// The caller holds the dataset's op lock or the writer exclusively.
+    /// [`write_chunks_batch`](Self::write_chunks_batch) for a fixed array,
+    /// its chunks addressed by grid coordinates. The caller holds the
+    /// dataset's op lock or the writer exclusively.
     pub(crate) fn write_chunks_fixed_array_batch_inner(
         &self,
         ds_index: usize,
         chunks: &[(&[u64], &[u8])],
     ) -> IoResult<()> {
-        #[cfg(feature = "parallel")]
-        {
-            // Clone the pipeline out under a brief slot guard so the parallel
-            // compression below runs off the lock.
-            let (pipeline, filtered) = {
-                let ds = self.ds(ds_index);
-                let m = ds.lock();
-                let filtered: Vec<bool> = chunks
-                    .iter()
-                    .map(|&(coords, _)| m.chunk_pipeline(coords).is_some())
-                    .collect();
-                (m.filter_pipeline.clone(), filtered)
-            };
-            if let Some(ref pipeline) = pipeline {
-                let chunk_data: Vec<&[u8]> = chunks
-                    .iter()
-                    .zip(&filtered)
-                    .filter(|(_, f)| **f)
-                    .map(|(&(_, d), _)| d)
-                    .collect();
-                let mut stored = filter::apply_filters_parallel(pipeline, &chunk_data)?.into_iter();
-                for (&(coords, data), &f) in chunks.iter().zip(&filtered) {
-                    match if f { stored.next() } else { None } {
-                        Some((data, filter_mask)) => {
-                            self.record_fixed_array_chunk(ds_index, coords, &data, filter_mask)?
-                        }
-                        None => self.write_chunk_fixed_array_inner(ds_index, coords, data)?,
-                    }
-                }
-                return Ok(());
-            }
-        }
-        // Fallback: sequential (write_chunk_fixed_array_inner compresses per
-        // chunk).
-        for (coords, data) in chunks {
-            self.write_chunk_fixed_array_inner(ds_index, coords, data)?;
-        }
-        Ok(())
+        let plans = chunks
+            .iter()
+            .map(|&(coords, data)| self.plan_fixed_array_chunk(ds_index, coords, data))
+            .collect::<IoResult<Vec<_>>>()?;
+        self.store_planned(ds_index, &plans)
     }
 
     /// Write a pre-filtered chunk verbatim to an EA-indexed dataset, recording
