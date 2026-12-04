@@ -6,6 +6,7 @@
 //! Supports both legacy (v0/v1 superblock, v1 object headers, symbol tables)
 //! and modern (v2/v3 superblock, v2 object headers, link messages) formats.
 
+use std::mem::MaybeUninit;
 use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
@@ -13,6 +14,7 @@ use crate::dataset::{DatasetAccess, VirtualView};
 use crate::format::btree_v1::BTreeV1Config;
 use crate::format::bytes::read_le_uint as read_uint;
 use crate::format::creation_order::CreationOrder;
+use crate::format::defined::Byte;
 use crate::format::global_heap::{
     decode_vlen_reference, vlen_reference_size, GlobalHeapCollection, GCOL_MIN_SIZE,
 };
@@ -1709,7 +1711,7 @@ impl<'a> Located<'a> {
     pub(crate) fn read_raw_into(
         &self,
         view: &ReadView,
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
         dst: ReadDst,
     ) -> IoResult<()> {
         self.owner
@@ -1731,7 +1733,7 @@ impl<'a> Located<'a> {
         view: &ReadView,
         starts: &[u64],
         counts: &[u64],
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
         dst: ReadDst,
     ) -> IoResult<()> {
         let sel = SliceRead {
@@ -1751,7 +1753,7 @@ impl<'a> Located<'a> {
         &self,
         view: &ReadView,
         mem: &DatatypeMessage,
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
     ) -> IoResult<()> {
         self.owner
             .read_dataset_raw_into_as_at(self.root, self.pos, view, mem, out)
@@ -1765,7 +1767,7 @@ impl<'a> Located<'a> {
         starts: &[u64],
         counts: &[u64],
         mem: &DatatypeMessage,
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
     ) -> IoResult<()> {
         let sel = SliceRead {
             origin: self.root,
@@ -1782,7 +1784,7 @@ impl<'a> Located<'a> {
         &self,
         view: &ReadView,
         hyperslab: &RegularHyperslab,
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
     ) -> IoResult<()> {
         self.owner
             .read_hyperslab_into_at(self.root, self.pos, view, hyperslab, out)
@@ -1792,7 +1794,7 @@ impl<'a> Located<'a> {
         &self,
         view: &ReadView,
         points: &[Vec<u64>],
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
         dst: ReadDst,
     ) -> IoResult<()> {
         self.owner
@@ -3158,12 +3160,12 @@ pub(crate) fn check_hyperslab_read(dims: &[u64], hyperslab: &RegularHyperslab) -
 /// Build a `Vec<T>` of `count` elements out of the bytes `define` writes.
 ///
 /// `define` receives the vector's whole byte image — `count *
-/// size_of::<T>()` bytes — and **must define every one of them** before it
-/// returns `Ok`; only then are the elements claimed. That contract is what
-/// lets a full-image read land in its destination directly: the buffer a read
-/// fills is already the buffer the caller keeps, so a 128 MiB image is
-/// touched once by the read instead of once to zero it, once to read it and
-/// once to copy it into a typed vector.
+/// size_of::<T>()` bytes nothing has stored to — and **must store to every
+/// one of them** before it returns `Ok`; only then are the elements claimed.
+/// That contract is what lets a full-image read land in its destination
+/// directly: the buffer a read fills is already the buffer the caller keeps,
+/// so a 128 MiB image is touched once by the read instead of once to zero
+/// it, once to read it and once to copy it into a typed vector.
 ///
 /// [`Hdf5Reader::read_dataset_raw_into_unconverted`] is the read side of that
 /// contract — it is the single owner of read-destination semantics precisely
@@ -3176,7 +3178,7 @@ pub(crate) fn check_hyperslab_read(dims: &[u64], hyperslab: &RegularHyperslab) -
 pub(crate) fn read_image_into_new<T, E, F>(count: usize, define: F) -> Result<Vec<T>, E>
 where
     T: crate::types::H5Type,
-    F: FnOnce(&mut [u8]) -> Result<(), E>,
+    F: FnOnce(&mut [MaybeUninit<u8>]) -> Result<(), E>,
     E: From<crate::io::IoError>,
 {
     // Safety: every byte pattern is a valid `T`, the same property of
@@ -3196,7 +3198,7 @@ pub(crate) unsafe fn read_image_into_new_unchecked<T, E, F>(
 ) -> Result<Vec<T>, E>
 where
     T: Copy,
-    F: FnOnce(&mut [u8]) -> Result<(), E>,
+    F: FnOnce(&mut [MaybeUninit<u8>]) -> Result<(), E>,
     E: From<crate::io::IoError>,
 {
     let too_big = || {
@@ -3211,19 +3213,14 @@ where
         .ok_or_else(too_big)?;
     let mut out: Vec<T> = Vec::new();
     out.try_reserve_exact(count).map_err(|_| too_big())?;
-
-    // Safety: `try_reserve_exact` succeeded, so the allocation holds `bytes`
-    // contiguous bytes aligned for `T`, and `as_mut_ptr` is non-null (a
-    // dangling-but-aligned pointer with `bytes == 0`, which an empty slice
-    // permits). The slice is the only live reference to that memory while
-    // `define` runs. `define` writes every byte before returning `Ok` — its
-    // documented contract — so the elements are initialized by the time
-    // `set_len` claims them, and every byte pattern is a valid `T`, as the
-    // caller guarantees. A `define` that fails returns before
-    // `set_len`, so the vector drops empty and nothing reads the bytes it
-    // left undefined.
-    let image = unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<u8>(), bytes) };
+    let room = out.spare_capacity_mut();
+    // SAFETY: the `count` elements of room `try_reserve_exact` made are
+    // `bytes` bytes, and a `MaybeUninit<u8>` asks nothing of its byte.
+    let image = unsafe { std::slice::from_raw_parts_mut(room.as_mut_ptr().cast(), bytes) };
     define(image)?;
+    // SAFETY: `define` stored to every byte before returning `Ok`, its
+    // contract, and every byte pattern is a `T`, the caller's. A `define`
+    // that fails returns above, and the vector drops empty.
     unsafe { out.set_len(count) };
     Ok(out)
 }
@@ -3265,10 +3262,10 @@ impl<'a> Unwritten<'a> {
     }
 
     /// Lay it over `out`, a destination of kind `dst`.
-    fn lay(self, out: &mut [u8], dst: ReadDst) {
+    fn lay(self, out: &mut [MaybeUninit<u8>], dst: ReadDst) {
         match self {
             Self::Fill(fill) => fill_tiled_into(out, fill),
-            Self::Kept if dst == ReadDst::Fresh => out.fill(0),
+            Self::Kept if dst == ReadDst::Fresh => out.fill(MaybeUninit::new(0)),
             Self::Kept => {}
         }
     }
@@ -3354,7 +3351,11 @@ fn external_past_end() -> crate::io::IoError {
 /// [`Unwritten::unallocated`], and `true` says nothing is left to read. A
 /// dataset with no fill value defined and a fill time other than never has
 /// no data at all, and libhdf5 refuses the read.
-fn read_unallocated(info: &DatasetReadInfo, out: &mut [u8], dst: ReadDst) -> IoResult<bool> {
+fn read_unallocated(
+    info: &DatasetReadInfo,
+    out: &mut [MaybeUninit<u8>],
+    dst: ReadDst,
+) -> IoResult<bool> {
     if storage_allocated(info) {
         return Ok(false);
     }
@@ -3379,15 +3380,15 @@ fn read_unallocated(info: &DatasetReadInfo, out: &mut [u8], dst: ReadDst) -> IoR
 /// and a caller-provided read-into buffer (whose prior contents are arbitrary)
 /// — so any region a chunked read leaves untouched reads back as the fill
 /// value rather than stale bytes.
-fn fill_tiled_into(out: &mut [u8], fill_value: Option<&[u8]>) {
+fn fill_tiled_into<B: Byte>(out: &mut [B], fill_value: Option<&[u8]>) {
     const TILE: usize = 1 << 16;
     let fv = match fill_value {
         Some(fv) if fv.iter().any(|&b| b != 0) => fv,
-        _ => return out.fill(0),
+        _ => return out.fill(B::of(0)),
     };
     let len = out.len();
     let mut done = len.min(fv.len());
-    out[..done].copy_from_slice(&fv[..done]);
+    B::copy_in(&mut out[..done], &fv[..done]);
     while done < len && done < TILE {
         let n = done.min(len - done);
         out.copy_within(..n, done);
@@ -3527,27 +3528,23 @@ pub(crate) fn external_file_address(name: &[u8], offset: u64, skip: u64) -> IoRe
 /// One slot's bytes as `H5D__efl_read` reads them (H5Defl.c:322-359): seek
 /// to `at`, which fails where the file system cannot place it, then read,
 /// zeroing whatever lies past the end of the file.
-pub(crate) fn read_external_span(mut file: std::fs::File, at: u64, dst: &mut [u8]) -> IoResult<()> {
-    use std::io::{Read, Seek, SeekFrom};
+pub(crate) fn read_external_span<B: Byte>(
+    mut file: std::fs::File,
+    at: u64,
+    dst: &mut [B],
+) -> IoResult<()> {
+    use std::io::{Seek, SeekFrom};
     file.seek(SeekFrom::Start(at)).map_err(|e| {
         crate::io::IoError::InvalidState(format!(
             "unable to seek to {at} in external raw data file: {e}"
         ))
     })?;
-    let mut got = 0;
-    while got < dst.len() {
-        match file.read(&mut dst[got..]) {
-            Ok(0) => break,
-            Ok(n) => got += n,
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-            Err(e) => {
-                return Err(crate::io::IoError::InvalidState(format!(
-                    "read error in external raw data file: {e}"
-                )))
-            }
-        }
-    }
-    dst[got..].fill(0);
+    // SAFETY: a read stores only bytes.
+    let dst = unsafe { B::as_uninit(dst) };
+    let got = crate::io::file_handle::pread_upto(&file, at, dst).map_err(|e| {
+        crate::io::IoError::InvalidState(format!("read error in external raw data file: {e}"))
+    })?;
+    dst[got..].fill(MaybeUninit::new(0));
     Ok(())
 }
 
@@ -3569,7 +3566,7 @@ fn read_external_file_bytes(
     external_files: &[ExternalSlot],
     extfile_prefix: Option<&Path>,
     mut skip: u64,
-    out: &mut [u8],
+    out: &mut [MaybeUninit<u8>],
 ) -> IoResult<()> {
     let mut slot_idx = 0usize;
     while slot_idx < external_files.len() && skip >= external_files[slot_idx].size {
@@ -4361,7 +4358,7 @@ fn for_each_chunk_row(
 /// [`place_chunk_jobs`] fills with the fill value.
 fn copy_chunk_runs(
     chunk_data: &[u8],
-    output: &mut [u8],
+    output: &mut [MaybeUninit<u8>],
     place: &ChunkPlacement,
     chunk_coords: &[u64],
     skipped: &mut Vec<(usize, usize)>,
@@ -4411,7 +4408,7 @@ fn push_skipped(skipped: &mut Vec<(usize, usize)>, out_len: usize, dst: usize, l
 /// fails — the whole-chunk path owns both the error and the short read a
 /// truncated file gives, and re-places any run already placed here from the
 /// same file offsets, so a fallback never leaves a half-written output.
-fn read_chunk_runs_into<R: FnMut(u64, &mut [u8], ReadDst) -> IoResult<()>>(
+fn read_chunk_runs_into<R: FnMut(u64, &mut [MaybeUninit<u8>], ReadDst) -> IoResult<()>>(
     job: &ChunkReadJob,
     place: &ChunkPlacement,
     chunk_coords: &[u64],
@@ -4553,7 +4550,7 @@ pub(crate) struct Sieve<'a, 'h, R> {
 /// The reads a [`Sieve`] moves its runs by.
 struct SieveRead<'a, R> {
     read: R,
-    out: &'a mut [u8],
+    out: &'a mut [MaybeUninit<u8>],
     buf: Vec<u8>,
     dst: ReadDst,
 }
@@ -4571,11 +4568,11 @@ pub(crate) struct Lender<'h> {
     base: u64,
 }
 
-impl<'a, 'h, R: FnMut(u64, &mut [u8], ReadDst) -> IoResult<()>> Sieve<'a, 'h, R> {
+impl<'a, 'h, R: FnMut(u64, &mut [MaybeUninit<u8>], ReadDst) -> IoResult<()>> Sieve<'a, 'h, R> {
     pub(crate) fn new(
         read: R,
         lender: Option<Lender<'h>>,
-        out: &'a mut [u8],
+        out: &'a mut [MaybeUninit<u8>],
         dst: ReadDst,
     ) -> Self {
         Self {
@@ -4623,7 +4620,7 @@ impl<'a, 'h, R: FnMut(u64, &mut [u8], ReadDst) -> IoResult<()>> Sieve<'a, 'h, R>
     }
 }
 
-impl<R: FnMut(u64, &mut [u8], ReadDst) -> IoResult<()>> SpanIo for SieveRead<'_, R> {
+impl<R: FnMut(u64, &mut [MaybeUninit<u8>], ReadDst) -> IoResult<()>> SpanIo for SieveRead<'_, R> {
     fn run(&mut self, run: &RunRow) -> IoResult<()> {
         let d = run.dst as usize;
         (self.read)(run.src, &mut self.out[d..d + run.len], self.dst)
@@ -4635,7 +4632,8 @@ impl<R: FnMut(u64, &mut [u8], ReadDst) -> IoResult<()>> SpanIo for SieveRead<'_,
             self.buf = vec![0; span];
         }
         let buf = &mut self.buf[..span];
-        (self.read)(start, buf, ReadDst::Reused)?;
+        // SAFETY: a read stores only bytes.
+        (self.read)(start, unsafe { Byte::as_uninit(buf) }, ReadDst::Reused)?;
         for row in rows {
             let row = RunRow {
                 src: row.src - start,
@@ -4682,7 +4680,7 @@ fn place_chunk_jobs(
     req: ChunkReadRequest,
     geo: &ChunkOutputGeometry,
     cache: Option<&ChunkImageCache>,
-    output: &mut [u8],
+    output: &mut [MaybeUninit<u8>],
 ) -> IoResult<()> {
     let ChunkReadRequest {
         pipeline,
@@ -4704,7 +4702,7 @@ fn place_chunk_jobs(
     }
     let mut skipped: Vec<(usize, usize)> = Vec::new();
 
-    let read = |at: u64, into: &mut [u8], dst: ReadDst| -> IoResult<()> {
+    let read = |at: u64, into: &mut [MaybeUninit<u8>], dst: ReadDst| -> IoResult<()> {
         Ok(handle.read_exact_at_into(at, into, dst)?)
     };
     let lender = Lender { handle, base: 0 };
@@ -4812,7 +4810,10 @@ enum ChunkSink<'a> {
     /// The chunk's whole image is this stretch of the read's output, starting
     /// at output offset `dst`: the decoder writes it in place and nothing is
     /// copied afterwards.
-    Direct { dst: usize, out: &'a mut [u8] },
+    Direct {
+        dst: usize,
+        out: &'a mut [MaybeUninit<u8>],
+    },
     /// The image has no contiguous home in the output; it is materialized and
     /// then placed run by run.
     Staged,
@@ -4849,7 +4850,7 @@ enum ChunkDecoded {
 /// stretches never overlap; a corrupt index naming one slot twice would break
 /// that, so a stretch overlapping one already handed out is staged instead.
 fn carve_sinks<'a>(
-    output: &'a mut [u8],
+    output: &'a mut [MaybeUninit<u8>],
     jobs: &[Option<ChunkReadJob>],
     coords: &[u64],
     place: &ChunkPlacement,
@@ -4908,7 +4909,7 @@ fn carve_sinks<'a>(
     wanted.sort_unstable();
 
     let len = image_bytes as usize;
-    let mut rest: &'a mut [u8] = output;
+    let mut rest: &'a mut [MaybeUninit<u8>] = output;
     let mut base = 0usize;
     for (dst, i) in wanted {
         if dst < base {
@@ -4933,13 +4934,15 @@ fn carve_sinks<'a>(
 fn decompress_chunk_into(
     filters: Option<(&FilterPipeline, u32)>,
     raw: &[u8],
-    out: &mut [u8],
+    out: &mut [MaybeUninit<u8>],
 ) -> IoResult<usize> {
     match filters {
-        Some((pl, mask)) => Ok(filter::reverse_filters_masked_into(pl, raw, mask, out)?),
+        Some((pl, mask)) => Ok(filter::reverse_filters_masked_into_room(
+            pl, raw, mask, out,
+        )?),
         None => {
             let n = raw.len().min(out.len());
-            out[..n].copy_from_slice(&raw[..n]);
+            Byte::copy_in(&mut out[..n], &raw[..n]);
             Ok(raw.len())
         }
     }
@@ -7887,10 +7890,11 @@ impl Hdf5Reader {
     /// under `view`, in a read that began at `origin`.
     fn read_dataset_raw_at(&self, origin: &Self, pos: usize, view: &ReadView) -> IoResult<Vec<u8>> {
         let (datatype, total) = self.raw_size_and_datatype(pos, view);
-        read_image_into_new(crate::format::bytes::to_usize(total)?, |data| {
-            self.read_dataset_raw_into_unconverted(origin, pos, view, data, ReadDst::Fresh)?;
-            Self::apply_post_filter_conversion(data, datatype)
-        })
+        let mut data = read_image_into_new(crate::format::bytes::to_usize(total)?, |data| {
+            self.read_dataset_raw_into_unconverted(origin, pos, view, data, ReadDst::Fresh)
+        })?;
+        Self::apply_post_filter_conversion(&mut data, datatype)?;
+        Ok(data)
     }
 
     /// Read the full raw image of the dataset at `pos` into a caller-provided
@@ -7907,7 +7911,7 @@ impl Hdf5Reader {
         origin: &Self,
         pos: usize,
         view: &ReadView,
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
         dst: ReadDst,
     ) -> IoResult<()> {
         let (datatype, total) = self.raw_size_and_datatype(pos, view);
@@ -7919,8 +7923,8 @@ impl Hdf5Reader {
             )));
         }
         self.read_dataset_raw_into_unconverted(origin, pos, view, out, dst)?;
-        Self::apply_post_filter_conversion(out, datatype)?;
-        Ok(())
+        // SAFETY: the read stored to every byte of `out`.
+        Self::apply_post_filter_conversion(unsafe { Byte::written_mut(out) }, datatype)
     }
 
     /// [`read_dataset_raw_into_at`](Self::read_dataset_raw_into_at) with `out`
@@ -7931,7 +7935,7 @@ impl Hdf5Reader {
         pos: usize,
         view: &ReadView,
         mem: &DatatypeMessage,
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
     ) -> IoResult<()> {
         let info = &self.datasets[pos];
         let dims = view.dims(info);
@@ -7951,7 +7955,8 @@ impl Hdf5Reader {
             dst: ReadDst::Fresh,
         };
         self.read_source_box_into(pos, &sel, &ToMemory::of(info, mem)?, out)?;
-        Self::apply_post_filter_conversion(out, mem)
+        // SAFETY: the read stored to every byte of `out`.
+        Self::apply_post_filter_conversion(unsafe { Byte::written_mut(out) }, mem)
     }
 
     /// What a write session stamps into the elements of the dataset at
@@ -7970,7 +7975,7 @@ impl Hdf5Reader {
         name: &str,
         base: u64,
         src_off: u64,
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
         dst: ReadDst,
         stamps: Option<&Stamps>,
     ) -> IoResult<()> {
@@ -8005,7 +8010,7 @@ impl Hdf5Reader {
         origin: &Self,
         pos: usize,
         view: &ReadView,
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
         dst: ReadDst,
     ) -> IoResult<()> {
         let info = &self.datasets[pos];
@@ -8035,7 +8040,7 @@ impl Hdf5Reader {
             }
             DataLayoutMessage::Compact { data } => {
                 let n = out.len().min(data.len());
-                out[..n].copy_from_slice(&data[..n]);
+                Byte::copy_in(&mut out[..n], &data[..n]);
                 if n < out.len() {
                     fill_tiled_into(&mut out[n..], fill.element()?);
                 }
@@ -8607,7 +8612,7 @@ impl Hdf5Reader {
         pos: usize,
         sel: &SliceRead,
         mem: &DatatypeMessage,
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
     ) -> IoResult<()> {
         let &SliceRead {
             origin,
@@ -8634,9 +8639,7 @@ impl Hdf5Reader {
         // holds, as H5Dread keeps the caller's (H5Dscatgath.c:551-553,
         // H5Dvirtual.c:3438-3439 at eeba6ab8); a buffer allocated for this
         // read holds none to keep.
-        if dst == ReadDst::Fresh {
-            out.fill(0);
-        }
+        let out = dst.held(out);
         let fills_unmapped = info.fill != FillState::Undefined;
         let dims = view.dims(info);
         let element_size = mem.element_size() as u64;
@@ -8762,6 +8765,8 @@ impl Hdf5Reader {
                             depth: depth + 1,
                             dst,
                         };
+                        // SAFETY: a read stores only bytes.
+                        let buf = unsafe { Byte::as_uninit(buf) };
                         src.reader
                             .read_source_box_into(src.pos, &sel, &to_memory, buf)
                     },
@@ -8806,7 +8811,7 @@ impl Hdf5Reader {
         pos: usize,
         sel: &SliceRead,
         to_memory: &ToMemory,
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
     ) -> IoResult<()> {
         let info = &self.datasets[pos];
         check_source_box(info, sel.view.dims(info), sel.starts, sel.counts)?;
@@ -8816,15 +8821,15 @@ impl Hdf5Reader {
             ToMemory::Stored(Some(cast)) => cast,
         };
         let stored_len = saturating_byte_len(sel.counts, info.datatype.element_size() as u64);
-        let mut stored = alloc_tiled_fill(crate::format::bytes::to_usize(stored_len)?, None)?;
-        if sel.dst == ReadDst::Fresh && !cast.writes_whole() {
-            out.fill(0);
-        }
+        let out = sel.dst.held(out);
         let sel = SliceRead {
             dst: ReadDst::Fresh,
             ..*sel
         };
-        self.read_box_into_unconverted(pos, &sel, &mut stored)?;
+        let stored = read_image_into_new::<u8, _, _>(
+            crate::format::bytes::to_usize(stored_len)?,
+            |stored| self.read_box_into_unconverted(pos, &sel, stored),
+        )?;
         Ok(cast.apply(&stored, out)?)
     }
 
@@ -8956,7 +8961,12 @@ impl Hdf5Reader {
     /// to the target extent. Every byte of it is defined before this returns
     /// `Ok`: what no chunk covers is what a chunk not in the index reads as,
     /// laid by [`place_chunk_jobs`].
-    fn read_chunked(&self, pos: usize, req: ChunkReadRequest, output: &mut [u8]) -> IoResult<()> {
+    fn read_chunked(
+        &self,
+        pos: usize,
+        req: ChunkReadRequest,
+        output: &mut [MaybeUninit<u8>],
+    ) -> IoResult<()> {
         let view = self.chunk_index_view(pos)?.ok_or_else(|| {
             let name = &self.datasets[pos].name;
             crate::io::IoError::InvalidState(format!("dataset '{name}' is not chunked"))
@@ -9059,7 +9069,7 @@ impl Hdf5Reader {
         view: &ChunkIndexView,
         req: ChunkReadRequest,
         geo: &ChunkOutputGeometry,
-        output: &mut [u8],
+        output: &mut [MaybeUninit<u8>],
     ) -> IoResult<()> {
         let ChunkReadRequest {
             pipeline,
@@ -9347,10 +9357,12 @@ impl Hdf5Reader {
         // The selection lands in the vector this returns:
         // `read_slice_into_unconverted` defines every byte of the buffer it is
         // handed, so there is nothing to zero first and nothing to copy after.
-        read_image_into_new::<u8, _, _>(crate::format::bytes::to_usize(out_bytes)?, |image| {
-            self.read_slice_into_unconverted(pos, &sel, image)?;
-            Self::apply_post_filter_conversion(image, datatype)
-        })
+        let mut image =
+            read_image_into_new::<u8, _, _>(crate::format::bytes::to_usize(out_bytes)?, |image| {
+                self.read_slice_into_unconverted(pos, &sel, image)
+            })?;
+        Self::apply_post_filter_conversion(&mut image, datatype)?;
+        Ok(image)
     }
 
     /// Read a hyperslab of the dataset at `pos` straight into a
@@ -9361,7 +9373,12 @@ impl Hdf5Reader {
     /// [`read_slice`](Self::read_slice) and the zero-copy entry point for
     /// reading a selection directly into a pinned/registered host buffer for an
     /// H2D transfer. `sel.dst` is the caller's destination fact ([`ReadDst`]).
-    fn read_slice_into_at(&self, pos: usize, sel: &SliceRead, out: &mut [u8]) -> IoResult<()> {
+    fn read_slice_into_at(
+        &self,
+        pos: usize,
+        sel: &SliceRead,
+        out: &mut [MaybeUninit<u8>],
+    ) -> IoResult<()> {
         let (datatype, out_bytes) = self.slice_size_and_datatype(pos, sel)?;
         if out.len() as u64 != out_bytes {
             return Err(crate::io::IoError::InvalidState(format!(
@@ -9371,8 +9388,8 @@ impl Hdf5Reader {
             )));
         }
         self.read_slice_into_unconverted(pos, sel, out)?;
-        Self::apply_post_filter_conversion(out, datatype)?;
-        Ok(())
+        // SAFETY: the read stored to every byte of `out`.
+        Self::apply_post_filter_conversion(unsafe { Byte::written_mut(out) }, datatype)
     }
 
     /// [`read_slice_into_at`](Self::read_slice_into_at) with `out` holding
@@ -9382,7 +9399,7 @@ impl Hdf5Reader {
         pos: usize,
         sel: &SliceRead,
         mem: &DatatypeMessage,
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
     ) -> IoResult<()> {
         let info = &self.datasets[pos];
         check_hyperslab(sel.view.dims(info), sel.starts, sel.counts)?;
@@ -9395,7 +9412,8 @@ impl Hdf5Reader {
             )));
         }
         self.read_source_box_into(pos, sel, &ToMemory::of(info, mem)?, out)?;
-        Self::apply_post_filter_conversion(out, mem)
+        // SAFETY: the read stored to every byte of `out`.
+        Self::apply_post_filter_conversion(unsafe { Byte::written_mut(out) }, mem)
     }
 
     /// Logical byte size of a hyperslab (`product(counts) * element_size`) with
@@ -9434,7 +9452,7 @@ impl Hdf5Reader {
         &self,
         pos: usize,
         sel: &SliceRead,
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
     ) -> IoResult<()> {
         let info = &self.datasets[pos];
         check_box(sel.view.dims(info), sel.starts, sel.counts)?;
@@ -9447,7 +9465,7 @@ impl Hdf5Reader {
         &self,
         pos: usize,
         sel: &SliceRead,
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
     ) -> IoResult<()> {
         let &SliceRead {
             view,
@@ -9498,7 +9516,7 @@ impl Hdf5Reader {
                 // single run. The runs cover the whole selection, so every
                 // byte of `out` is written.
                 let stamps = self.dataset_stamps(pos);
-                let read = |at: u64, into: &mut [u8], dst: ReadDst| {
+                let read = |at: u64, into: &mut [MaybeUninit<u8>], dst: ReadDst| {
                     self.read_contiguous_run(&info.name, *address, at, into, dst, stamps)
                 };
                 let lender = stamps.is_none().then_some(Lender {
@@ -9574,7 +9592,7 @@ impl Hdf5Reader {
         pos: usize,
         view: &ReadView,
         hyperslab: &RegularHyperslab,
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
     ) -> IoResult<()> {
         let RegularHyperslab { count, block, .. } = hyperslab;
         let info = &self.datasets[pos];
@@ -9625,7 +9643,7 @@ impl Hdf5Reader {
         // target selection may legitimately leave elements untouched, so it
         // carries no whole-output guarantee of its own: zero first, exactly
         // as the allocating form always did.
-        fill_tiled_into(out, None);
+        let out = Byte::init(out);
         let (mut placements, mut words) = (Vec::new(), Vec::new());
         place_in_region(
             &dst_sel.resolve(&out_dims)?,
@@ -9646,6 +9664,8 @@ impl Hdf5Reader {
                         depth: 0,
                         dst,
                     };
+                    // SAFETY: a read stores only bytes.
+                    let buf = unsafe { Byte::as_uninit(buf) };
                     self.read_slice_into_unconverted(pos, &sel, buf)
                 },
                 whole: ToMemory::of(info, datatype)?.writes_whole(),
@@ -9688,7 +9708,7 @@ impl Hdf5Reader {
         pos: usize,
         view: &ReadView,
         points: &[Vec<u64>],
-        out: &mut [u8],
+        out: &mut [MaybeUninit<u8>],
         dst: ReadDst,
     ) -> IoResult<()> {
         let info = &self.datasets[pos];
@@ -9733,7 +9753,8 @@ impl Hdf5Reader {
             };
             self.read_slice_into_unconverted(pos, &sel, &mut out[i * es..(i + 1) * es])?;
         }
-        Self::apply_post_filter_conversion(out, datatype)
+        // SAFETY: the boxes, one element each, stored to every byte of `out`.
+        Self::apply_post_filter_conversion(unsafe { Byte::written_mut(out) }, datatype)
     }
 
     /// Read one chunk's raw (still-filtered) bytes and its filter mask —
@@ -10233,7 +10254,7 @@ fn stamp(bytes: &mut [u8], stamps: &Stamps) -> IoResult<()> {
 
 /// Lay the part of each stamp that falls in `run`, which holds the image's
 /// bytes from `src_off`, over it.
-fn stamp_run(run: &mut [u8], src_off: u64, stamps: &Stamps) -> IoResult<()> {
+fn stamp_run(run: &mut [MaybeUninit<u8>], src_off: u64, stamps: &Stamps) -> IoResult<()> {
     let patches = stamps
         .as_ref()
         .map_err(|reason| crate::io::IoError::InvalidState(reason.clone()))?;
@@ -10243,8 +10264,10 @@ fn stamp_run(run: &mut [u8], src_off: u64, stamps: &Stamps) -> IoResult<()> {
         let to = (*at + image.len() as u64).min(end);
         if from < to {
             use crate::format::bytes::to_usize;
-            run[to_usize(from - src_off)?..to_usize(to - src_off)?]
-                .copy_from_slice(&image[to_usize(from - at)?..to_usize(to - at)?]);
+            Byte::copy_in(
+                &mut run[to_usize(from - src_off)?..to_usize(to - src_off)?],
+                &image[to_usize(from - at)?..to_usize(to - at)?],
+            );
         }
     }
     Ok(())
@@ -10908,7 +10931,8 @@ mod tests {
                 },
                 &geo,
                 None,
-                &mut out,
+                // SAFETY: a read stores only bytes.
+                unsafe { Byte::as_uninit(&mut out) },
             )
             .unwrap();
             (path, out)
@@ -10988,7 +11012,7 @@ mod tests {
                 chunk_dims: &chunks,
                 element_size: 1,
             };
-            let run = |out: &mut [u8]| {
+            let run = |out: &mut [MaybeUninit<u8>]| {
                 place_chunk_jobs(
                     &handle,
                     vec![job(0, 4), job(u64::MAX - 1, 4)],
@@ -11005,7 +11029,7 @@ mod tests {
                     out,
                 )
             };
-            let mut out = vec![0xAAu8; 8];
+            let mut out = vec![MaybeUninit::new(0xAA); 8];
             run(&mut out).expect_err("a read at u64::MAX - 1 cannot succeed");
             let _ = std::fs::remove_file(path);
         }
@@ -11674,13 +11698,15 @@ mod tests {
             };
             let mut reads = Vec::new();
             let mut out = vec![0u8; 128];
-            let read = |at: u64, into: &mut [u8], _: ReadDst| {
+            let read = |at: u64, into: &mut [MaybeUninit<u8>], _: ReadDst| {
                 reads.push(into.len());
                 let at = at as usize;
-                into.copy_from_slice(&file[at..at + into.len()]);
+                Byte::copy_in(into, &file[at..at + into.len()]);
                 Ok(())
             };
-            let mut sieve = Sieve::new(read, None, &mut out, ReadDst::Fresh);
+            // SAFETY: a read stores only bytes.
+            let room = unsafe { Byte::as_uninit(&mut out) };
+            let mut sieve = Sieve::new(read, None, room, ReadDst::Fresh);
             sieve.push(row).unwrap();
             sieve.flush().unwrap();
             drop(sieve);

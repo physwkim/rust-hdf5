@@ -14,7 +14,6 @@ pub(crate) trait Byte: Copy + Send + Sync {
 
     /// `dst` as bytes, for a writer that takes only initialized ones: fresh
     /// ones are zeroed first.
-    #[cfg(any(feature = "blosc", feature = "zstd"))]
     fn init(dst: &mut [Self]) -> &mut [u8];
 
     /// `s` as the bytes stored to it.
@@ -30,7 +29,6 @@ pub(crate) trait Byte: Copy + Send + Sync {
     /// # Safety
     ///
     /// Every byte of `s` has been stored to.
-    #[cfg(feature = "blosc")]
     unsafe fn written_mut(s: &mut [Self]) -> &mut [u8];
 
     /// `dst` as room for a writer that stores to fresh bytes.
@@ -38,7 +36,6 @@ pub(crate) trait Byte: Copy + Send + Sync {
     /// # Safety
     ///
     /// Nothing but initialized bytes is stored through the result.
-    #[cfg(feature = "deflate")]
     unsafe fn as_uninit(dst: &mut [Self]) -> &mut [MaybeUninit<u8>];
 
     /// `buf` as room of this kind.
@@ -61,7 +58,6 @@ impl Byte for u8 {
         dst.copy_from_slice(src);
     }
 
-    #[cfg(any(feature = "blosc", feature = "zstd"))]
     #[inline(always)]
     fn init(dst: &mut [Self]) -> &mut [u8] {
         dst
@@ -73,13 +69,11 @@ impl Byte for u8 {
         s
     }
 
-    #[cfg(feature = "blosc")]
     #[inline(always)]
     unsafe fn written_mut(s: &mut [Self]) -> &mut [u8] {
         s
     }
 
-    #[cfg(feature = "deflate")]
     #[inline(always)]
     unsafe fn as_uninit(dst: &mut [Self]) -> &mut [MaybeUninit<u8>] {
         // SAFETY: same layout; the caller stores only initialized bytes.
@@ -105,7 +99,6 @@ impl Byte for MaybeUninit<u8> {
         dst.copy_from_slice(unsafe { &*(src as *const [u8] as *const [MaybeUninit<u8>]) });
     }
 
-    #[cfg(any(feature = "blosc", feature = "zstd"))]
     #[inline(always)]
     fn init(dst: &mut [Self]) -> &mut [u8] {
         dst.fill(MaybeUninit::new(0));
@@ -120,14 +113,12 @@ impl Byte for MaybeUninit<u8> {
         unsafe { &*(s as *const [MaybeUninit<u8>] as *const [u8]) }
     }
 
-    #[cfg(feature = "blosc")]
     #[inline(always)]
     unsafe fn written_mut(s: &mut [Self]) -> &mut [u8] {
         // SAFETY: the caller's contract.
         unsafe { &mut *(s as *mut [MaybeUninit<u8>] as *mut [u8]) }
     }
 
-    #[cfg(feature = "deflate")]
     #[inline(always)]
     unsafe fn as_uninit(dst: &mut [Self]) -> &mut [MaybeUninit<u8>] {
         dst

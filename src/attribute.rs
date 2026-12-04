@@ -19,6 +19,7 @@
 use std::marker::PhantomData;
 use std::sync::{Mutex, PoisonError};
 
+use crate::format::defined::Byte;
 use crate::format::messages::attribute::{AttributeEntry, AttributeMessage};
 use crate::format::messages::dataspace::DataspaceMessage;
 use crate::format::messages::datatype::DatatypeMessage;
@@ -488,7 +489,9 @@ impl H5Attribute {
         // `attr.data` is the stored image, which a dataset read gets from
         // the reader already unpacked; `classify` describes the unpacked one.
         crate::dataset::numeric::read(kind, attr.data.len(), |image| {
-            image.copy_from_slice(&attr.data);
+            Byte::copy_in(image, &attr.data);
+            // SAFETY: every byte was just stored to.
+            let image = unsafe { Byte::written_mut(image) };
             Ok(crate::format::nbit_scaleoffset::apply_datatype_conversion(
                 image,
                 &attr.datatype,

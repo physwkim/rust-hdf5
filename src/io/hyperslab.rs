@@ -10,6 +10,7 @@
 //! [`for_each_contiguous_run`] is the special case where the second array *is*
 //! the selection.
 
+use crate::format::defined::Byte;
 use crate::format::messages::dataspace::MAX_RANK;
 use crate::io::IoResult;
 
@@ -288,7 +289,7 @@ pub(crate) fn for_each_dual_row(
 
 /// Copy every run of `row` from `src` into `dst`, or nothing when one of them
 /// reaches past either.
-pub(crate) fn copy_row(dst: &mut [u8], src: &[u8], row: &RunRow) -> IoResult<()> {
+pub(crate) fn copy_row<B: Byte>(dst: &mut [B], src: &[u8], row: &RunRow) -> IoResult<()> {
     if row.dst_end() > dst.len() as u64 || row.src_end() > src.len() as u64 {
         return Err(crate::io::IoError::InvalidState(format!(
             "{} runs of {} bytes reach past a copy of {} bytes into {}",
@@ -302,15 +303,15 @@ pub(crate) fn copy_row(dst: &mut [u8], src: &[u8], row: &RunRow) -> IoResult<()>
     let at = (row.dst as usize, row.src as usize);
     let step = (row.dst_step as usize, row.src_step as usize);
     match row.len {
-        1 => copy_runs::<1>(dst, src, at, step, row.n),
-        2 => copy_runs::<2>(dst, src, at, step, row.n),
-        4 => copy_runs::<4>(dst, src, at, step, row.n),
-        8 => copy_runs::<8>(dst, src, at, step, row.n),
-        16 => copy_runs::<16>(dst, src, at, step, row.n),
+        1 => copy_runs::<1, B>(dst, src, at, step, row.n),
+        2 => copy_runs::<2, B>(dst, src, at, step, row.n),
+        4 => copy_runs::<4, B>(dst, src, at, step, row.n),
+        8 => copy_runs::<8, B>(dst, src, at, step, row.n),
+        16 => copy_runs::<16, B>(dst, src, at, step, row.n),
         len => {
             let (mut d, mut s) = at;
             for _ in 0..row.n {
-                dst[d..d + len].copy_from_slice(&src[s..s + len]);
+                B::copy_in(&mut dst[d..d + len], &src[s..s + len]);
                 d += step.0;
                 s += step.1;
             }
@@ -321,15 +322,15 @@ pub(crate) fn copy_row(dst: &mut [u8], src: &[u8], row: &RunRow) -> IoResult<()>
 
 /// [`copy_row`]'s loop for a run length known at compile time, which copies a
 /// run as one move instead of a call.
-fn copy_runs<const N: usize>(
-    dst: &mut [u8],
+fn copy_runs<const N: usize, B: Byte>(
+    dst: &mut [B],
     src: &[u8],
     (mut d, mut s): (usize, usize),
     (dst_step, src_step): (usize, usize),
     n: u64,
 ) {
     for _ in 0..n {
-        dst[d..d + N].copy_from_slice(&src[s..s + N]);
+        B::copy_in(&mut dst[d..d + N], &src[s..s + N]);
         d += dst_step;
         s += src_step;
     }

@@ -6,10 +6,12 @@
 
 use super::{ContiguousTarget, DatasetInfo, Hdf5Writer};
 use crate::format::bytes::to_usize;
+use crate::format::defined::Byte;
 use crate::io::file_handle::ReadDst;
 use crate::io::hyperslab::{copy_row, for_each_contiguous_row, RunRow};
 use crate::io::reader::{Sieve, SpanIo, Spans};
 use crate::io::IoResult;
+use std::mem::MaybeUninit;
 
 /// Writes the runs of a selection, whose bytes `data` holds at each run's
 /// `dst`, to the stored bytes of contiguous dataset `index` at its `src`.
@@ -131,8 +133,11 @@ impl Hdf5Writer {
         out: &mut [u8],
     ) -> IoResult<()> {
         let dims = &m.dataspace.dims;
-        let read =
-            |at: u64, into: &mut [u8], _: ReadDst| self.read_contiguous_bytes(index, m, at, into);
+        let read = |at: u64, into: &mut [MaybeUninit<u8>], dst: ReadDst| {
+            self.read_contiguous_bytes(index, m, at, dst.held(into))
+        };
+        // SAFETY: a read stores only bytes.
+        let out = unsafe { Byte::as_uninit(out) };
         if !m.contiguous_target().as_ref().is_some_and(sieves) {
             return for_each_contiguous_row(dims, starts, counts, element_size, |row| {
                 (0..row.n).try_for_each(|k| {

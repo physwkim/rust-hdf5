@@ -5,12 +5,14 @@
 //! the [`H5Dataset`] handle can read or write raw typed data.
 
 use std::borrow::Cow;
+use std::mem::MaybeUninit;
 
 use crate::attribute::AttrBuilder;
 use crate::error::{Hdf5Error, Result};
 use crate::file::{
     borrow_inner, clone_inner, land_parent, route, same_inner, H5FileInner, SharedInner,
 };
+use crate::format::defined::Byte;
 use crate::format::messages::dataspace::DataspaceMessage;
 use crate::format::messages::datatype::{ByteOrder, DatatypeMessage};
 use crate::format::messages::fill_value::{negative_size, FillState};
@@ -1617,32 +1619,30 @@ pub(crate) fn stored_image_mismatch(
 ///
 /// `width` is the element size, already checked equal to `T::element_size()`.
 pub(crate) fn read_host_image(
-    out: &mut [u8],
+    out: &mut [MaybeUninit<u8>],
     datatype: &DatatypeMessage,
     width: usize,
     dst: ReadDst,
-    read: impl FnOnce(&mut [u8], ReadDst) -> Result<()>,
+    read: impl FnOnce(&mut [MaybeUninit<u8>], ReadDst) -> Result<()>,
 ) -> Result<()> {
     match byte_order_action(datatype, width) {
         ByteOrderAction::Keep => read(out, dst),
         ByteOrderAction::SwapElements => {
             read(out, dst)?;
-            for elem in out.chunks_exact_mut(width) {
+            // SAFETY: the read stored to every byte of `out`.
+            for elem in unsafe { Byte::written_mut(out) }.chunks_exact_mut(width) {
                 elem.reverse();
             }
             Ok(())
         }
         ByteOrderAction::Members(host) => {
-            let mut stored = vec![0; out.len()];
-            read(&mut stored, ReadDst::Fresh)?;
+            let stored =
+                read_image_into_new::<u8, _, _>(out.len(), |buf| read(buf, ReadDst::Fresh))?;
             let Some(conversion) = Conversion::between(datatype, &host)? else {
-                out.copy_from_slice(&stored);
+                Byte::copy_in(out, &stored);
                 return Ok(());
             };
-            if dst == ReadDst::Fresh {
-                out.fill(0);
-            }
-            Ok(conversion.apply(&stored, out)?)
+            Ok(conversion.apply(&stored, dst.held(out))?)
         }
         ByteOrderAction::SoftFloat => Err(Hdf5Error::TypeMismatch(format!(
             "dataset datatype {datatype} stores floats in a layout no Rust float has, which a \
@@ -4742,8 +4742,9 @@ impl H5Dataset {
         // call, and `out.len() * element_size` cannot overflow because
         // it is the byte length of an existing slice (<= isize::MAX).
         let byte_len = out.len() * T::element_size();
-        let bytes =
-            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, byte_len) };
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut MaybeUninit<u8>, byte_len)
+        };
         self.read_with(|reader, name| {
             let found = reader.locate(name)?;
             let view = found.read_view()?;
@@ -4795,8 +4796,9 @@ impl H5Dataset {
         // Safety: see `read_raw_into` — `T: H5Type` POD, exclusive
         // borrow of `out`, byte length within bounds.
         let byte_len = out.len() * T::element_size();
-        let bytes =
-            unsafe { std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut u8, byte_len) };
+        let bytes = unsafe {
+            std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut MaybeUninit<u8>, byte_len)
+        };
         self.read_with(|reader, name| {
             let found = reader.locate(name)?;
             let view = found.read_view()?;
@@ -4835,6 +4837,7 @@ pub(crate) mod numeric {
         byte_swapped, native_float, native_float_type, Conversion, IntLayout,
     };
     use crate::io::reader::{read_image_into_new, read_image_into_new_unchecked};
+    use std::mem::MaybeUninit;
 
     /// The on-disk element shape `classify` accepted.
     #[derive(Clone, Copy, PartialEq, Eq)]
@@ -5152,7 +5155,7 @@ pub(crate) mod numeric {
     pub fn read<T, F>(kind: SourceKind, bytes: usize, define: F) -> Result<Vec<T>>
     where
         T: Sealed,
-        F: FnOnce(&mut [u8]) -> Result<()>,
+        F: FnOnce(&mut [MaybeUninit<u8>]) -> Result<()>,
     {
         let count = elements(kind, bytes)?;
         if T::NATIVE == Some(kind) {
@@ -8581,12 +8584,15 @@ mod tests {
     #[test]
     fn read_host_image_converts_scalars_and_composites() {
         use crate::dataset::{read_host_image, FOREIGN_BYTE_ORDER, HOST_BYTE_ORDER};
+        use crate::format::defined::Byte;
         use crate::io::file_handle::ReadDst;
 
         let foreign = FOREIGN_BYTE_ORDER;
         let host = |stored: &[u8], dt: &DatatypeMessage, width, out: &mut [u8], dst| {
+            // SAFETY: the read stores only bytes.
+            let out = unsafe { Byte::as_uninit(out) };
             read_host_image(out, dt, width, dst, |buf, _| {
-                buf.copy_from_slice(stored);
+                Byte::copy_in(buf, stored);
                 Ok(())
             })
         };
@@ -9767,7 +9773,7 @@ mod tests {
             raw: &[u8],
         ) -> crate::error::Result<Vec<T>> {
             numeric::read(kind, raw.len(), |image| {
-                image.copy_from_slice(raw);
+                crate::format::defined::Byte::copy_in(image, raw);
                 Ok(())
             })
         }

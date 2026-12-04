@@ -1052,6 +1052,17 @@ pub fn reverse_filters_masked_into(
     filter_mask: u32,
     out: &mut [u8],
 ) -> FormatResult<usize> {
+    reverse_filters_masked_into_room(pipeline, data, filter_mask, out)
+}
+
+/// [`reverse_filters_masked_into`] into room a fresh buffer offers, every
+/// byte of which an `Ok` has stored to.
+pub(crate) fn reverse_filters_masked_into_room<B: Byte>(
+    pipeline: &FilterPipeline,
+    data: &[u8],
+    filter_mask: u32,
+    out: &mut [B],
+) -> FormatResult<usize> {
     // The last stage to run is the lowest-numbered filter still in play; it is
     // the one whose output is the image, so it is the one that writes to `out`.
     let produced = match (0..pipeline.filters.len()).find(|i| !is_masked(filter_mask, *i)) {
@@ -1141,9 +1152,9 @@ fn reverse_single_filter(filter: &Filter, data: &[u8], limit: usize) -> FormatRe
 
 /// Copy an already-decoded image into a caller's destination, returning the
 /// image's own length so a short image is visible to the caller as one.
-fn copy_image_into(image: &[u8], out: &mut [u8]) -> usize {
+fn copy_image_into<B: Byte>(image: &[u8], out: &mut [B]) -> usize {
     let n = image.len().min(out.len());
-    out[..n].copy_from_slice(&image[..n]);
+    B::copy_in(&mut out[..n], &image[..n]);
     image.len()
 }
 
@@ -1153,7 +1164,11 @@ fn copy_image_into(image: &[u8], out: &mut [u8]) -> usize {
 /// Only the inflate and blosc have decoders that can be pointed at a caller's
 /// buffer; every other filter builds its image and copies it, which is what
 /// the caller would have done with it anyway.
-fn reverse_single_filter_into(filter: &Filter, data: &[u8], out: &mut [u8]) -> FormatResult<usize> {
+fn reverse_single_filter_into<B: Byte>(
+    filter: &Filter,
+    data: &[u8],
+    out: &mut [B],
+) -> FormatResult<usize> {
     #[cfg(feature = "deflate")]
     if filter.id == FILTER_DEFLATE {
         return inflate_zlib_into(&mut zlib_rs::Inflate::new(true, 15), data, out);

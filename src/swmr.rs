@@ -1280,7 +1280,7 @@ fn bytes_to_typed<T: H5Type>(raw: Vec<u8>, datatype: &DatatypeMessage) -> Result
             es,
             crate::io::file_handle::ReadDst::Fresh,
             |buf, _| {
-                buf.copy_from_slice(&raw);
+                crate::format::defined::Byte::copy_in(buf, &raw);
                 Ok(())
             },
         )
