@@ -100,15 +100,11 @@ fn cratio(b: &[u8], htab: &mut [u32], hashlog: u32, shift: usize) -> f64 {
     let mut copy = 4usize;
     // LITERAL2
     let literal = |ip: &mut usize, anchor: usize, oc: &mut i64, copy: &mut usize| {
-        *oc += 1;
         *ip = anchor + 1;
-        *copy += 1;
-        if *copy == MAX_COPY {
-            *copy = 0;
-            *oc += 1;
-        }
+        *copy = (*copy + 1) % MAX_COPY;
+        *oc += 1 + i64::from(*copy == 0);
     };
-    while ip + 12 < limit {
+    while ip < limit.saturating_sub(12) {
         let anchor = ip;
         let seq = read_u32(b, ip);
         let hval = hash(seq, hashlog);
@@ -192,16 +188,17 @@ pub(super) fn compress<B: Byte>(
     op += 5;
     let mut ip = 4usize;
     let mut copy = 4usize;
-    while ip + 12 < length {
+    while ip < length - 12 {
         let anchor = ip;
-        let seq = read_u32(input, ip);
+        // `rf < anchor` is C's `distance != 0`, and makes the check on
+        // `seen` bound both reads
+        let seen = &input[..ip + 4];
+        let seq = read_u32(seen, ip);
         let hval = hash(seq, hashlog);
         let rf = htab[hval] as usize;
-        let mut distance = anchor - rf;
         htab[hval] = anchor as u32;
-        let mut matched = distance != 0
-            && distance < MAX_FARDISTANCE
-            && read_u32(input, rf) == read_u32(input, ip);
+        let mut distance = anchor.wrapping_sub(rf);
+        let mut matched = rf < anchor && distance < MAX_FARDISTANCE && read_u32(seen, rf) == seq;
         let mut len = 0;
         if matched {
             distance -= 1;
