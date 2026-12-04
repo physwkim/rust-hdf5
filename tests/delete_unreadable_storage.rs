@@ -7,7 +7,7 @@
 //! close; they delete the vlen dataset and the attribute, as their delete
 //! reads no heap object.
 
-mod common;
+pub mod common;
 
 use std::path::{Path, PathBuf};
 
@@ -45,13 +45,11 @@ fn broken_collection(path: &Path) -> Vec<u8> {
 /// libhdf5's view of `name`'s readable chunks in the closed file.
 fn libhdf5_readable_part(path: &Path, name: &str) -> Option<String> {
     let h5dump = common::h5_tool("h5dump")?;
-    let out = std::process::Command::new("timeout")
-        .arg("15")
-        .arg(h5dump)
-        .args(["-y", "-w", "0", "-d", name, "-s", "0", "-c", "36"])
-        .arg(path)
-        .output()
-        .unwrap();
+    let out = common::run_with_limit(
+        std::process::Command::new(h5dump)
+            .args(["-y", "-w", "0", "-d", name, "-s", "0", "-c", "36"])
+            .arg(path),
+    );
     assert!(
         out.status.success(),
         "h5dump {name}: {}",
@@ -171,13 +169,11 @@ fn a_vlen_attribute_whose_heap_does_not_read_is_written_again() {
         broken_collection(Path::new(FIXTURE))
     );
     if let Some(h5dump) = common::h5_tool("h5dump") {
-        let out = std::process::Command::new("timeout")
-            .arg("15")
-            .arg(h5dump)
-            .args(["-a", "/t"])
-            .arg(&path)
-            .output()
-            .unwrap();
+        let out = common::run_with_limit(
+            std::process::Command::new(h5dump)
+                .args(["-a", "/t"])
+                .arg(&path),
+        );
         let text = String::from_utf8_lossy(&out.stdout);
         assert!(out.status.success() && text.contains("\"new\""), "{text}");
     }

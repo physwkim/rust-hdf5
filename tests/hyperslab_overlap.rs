@@ -6,13 +6,11 @@
 //! the caller's as a bad request and the file's
 //! (`fixtures/gen_hyperslab_overlap.py`) as invalid data.
 
+pub mod common;
+
 use rust_hdf5::{H5File, Hdf5Error, Hyperslab, RegularHyperslab, Selection};
 
 const FIXTURE: &str = "tests/fixtures/hyperslab_overlap.h5";
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 const OVERLAP: &str = "hyperslab blocks overlap";
 
 /// `(stride, count, block)` over a start of 0: an overlap, then a stride
@@ -73,21 +71,9 @@ fn a_hyperslab_read_refuses_overlapping_blocks_as_libhdf5_does() {
     let got: Vec<String> = CASES.iter().map(|&(s, c, b)| ours(s, c, b)).collect();
     assert!(got[0].contains(OVERLAP), "{}", got[0]);
     assert_eq!(got[1..], ["[0, 1, 2, 3]", "[0, 1]"]);
-    for py in PYTHONS {
-        if !std::path::Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
-        let out = std::process::Command::new(py)
-            .args(["-I", "-c", LIBHDF5, FIXTURE])
-            .output()
-            .expect("failed to spawn python");
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let seen = String::from_utf8(out.stdout).unwrap();
+    for py in common::pythons("the libhdf5 check") {
+        let seen = common::run_python(&py, |c| c.args(["-c", LIBHDF5, FIXTURE]));
+        let py = py.display();
         let seen: Vec<&str> = seen.lines().collect();
         assert!(seen[0].contains(OVERLAP), "{py}: {}", seen[0]);
         assert_eq!(seen[1..3], got[1..], "{py}");

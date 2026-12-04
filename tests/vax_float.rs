@@ -9,6 +9,8 @@
 //! of `f32` or `f64` stores the words libhdf5 1.14.6 converts it to; 2.0
 //! reorders only half of each (fixtures/gen_vax_float_write.py).
 
+pub mod common;
+
 use std::path::{Path, PathBuf};
 
 use rust_hdf5::format::messages::datatype::DatatypeMessage;
@@ -18,11 +20,6 @@ use rust_hdf5::{
 };
 
 const WRITE_FIXTURE: &str = "tests/fixtures/vax_float_write.h5";
-
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 
 const VALS: [f64; 6] = [1.0, -2.5, 0.15625, 3.0e30, 0.0, -0.0];
 
@@ -181,22 +178,12 @@ fn vax_floats_are_created_as_libhdf5_reads_them() {
         assert_eq!(bits64(&got), bits64(&f4), "{libver:?}");
         let got = f.dataset("f8").unwrap().read_numeric_as::<f64>().unwrap();
         assert_eq!(bits64(&got), bits64(&VALS), "{libver:?}");
-        for py in PYTHONS {
-            if !Path::new(py).exists() {
-                eprintln!("skipping {py}: not present");
-                continue;
-            }
-            let out = std::process::Command::new(py)
-                .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures"))
-                .args(["-I", "gen_vax_float.py", "check"])
-                .arg(&path)
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{py} {libver:?}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
+        for py in common::pythons("the libhdf5 check") {
+            common::run_python(&py, |c| {
+                c.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures"))
+                    .args(["gen_vax_float.py", "check"])
+                    .arg(&path)
+            });
         }
         std::fs::remove_file(&path).unwrap();
     }
@@ -353,22 +340,12 @@ fn typed_writes_store_the_words_libhdf5_1_14_6_converts_to() {
         let want = fx.dataset(like).unwrap().read_raw_bytes().unwrap();
         assert_eq!(got, want, "{name}");
     }
-    for py in PYTHONS {
-        if !Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
-        let out = std::process::Command::new(py)
-            .current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures"))
-            .args(["-I", "gen_vax_float_write.py", "check"])
-            .arg(&path)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    for py in common::pythons("the libhdf5 check") {
+        common::run_python(&py, |c| {
+            c.current_dir(Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures"))
+                .args(["gen_vax_float_write.py", "check"])
+                .arg(&path)
+        });
     }
     drop(f);
     std::fs::remove_file(&path).unwrap();

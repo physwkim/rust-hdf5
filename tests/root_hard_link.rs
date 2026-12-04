@@ -6,24 +6,13 @@
 //! which must see the count and links their own change gives
 //! (`fixtures/gen_root_hard_link.py`).
 
+pub mod common;
+
 use std::path::{Path, PathBuf};
 
 use rust_hdf5::H5File;
 
 const EXPECTED: &str = include_str!("fixtures/root_hard_link.txt");
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
-
-/// Whether `py` is here to run its libhdf5 check; stderr says when it is not.
-fn present(py: &str) -> bool {
-    let here = std::path::Path::new(py).exists();
-    if !here {
-        eprintln!("skipping {py}: not present");
-    }
-    here
-}
 
 /// The root's count and the root links that reach it, as libhdf5 reads
 /// `path`: one `"<rc> <links>"` line per installed version.
@@ -35,20 +24,12 @@ fn libhdf5(path: &Path) -> Vec<String> {
          \x20            if p in f and h5py.h5o.get_info(f[p].id).addr == root]\n\
          \x20   assert f['top/g/up/d'][...].tolist() == [0, 1, 2] if 'top/g/up' in f else True\n\
          \x20   print(h5py.h5o.get_info(f.id).rc, ','.join(links))\n";
-    PYTHONS
+    common::pythons("the libhdf5 read-back")
         .iter()
-        .filter(|py| present(py))
         .map(|py| {
-            let out = std::process::Command::new("timeout")
-                .args(["15", py, "-I", "-c", script, path.to_str().unwrap()])
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{py}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8(out.stdout).unwrap().trim().to_string()
+            common::run_python(py, |c| c.args(["-c", script, path.to_str().unwrap()]))
+                .trim()
+                .to_string()
         })
         .collect()
 }

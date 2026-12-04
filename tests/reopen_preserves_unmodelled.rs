@@ -8,22 +8,10 @@
 //! group whose links or attributes were in a fractal heap came back empty.
 //! Fixtures come from h5py, as in `catalog_read_parity`.
 
-const PINNED_PYTHON: &str = "/home/stevek/micromamba/envs/tomo/bin/python";
+pub mod common;
 
-fn python() -> Option<&'static str> {
-    static PY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    PY.get_or_init(|| {
-        let candidate = std::env::var("RUST_HDF5_TEST_PYTHON")
-            .or_else(|_| std::env::var("RUST_HDF5_ORACLE_PYTHON"))
-            .unwrap_or_else(|_| PINNED_PYTHON.to_string());
-        if std::path::Path::new(&candidate).exists() {
-            Some(candidate)
-        } else {
-            eprintln!("skipping h5py fixture test: {candidate} not present");
-            None
-        }
-    })
-    .as_deref()
+fn python() -> Option<std::path::PathBuf> {
+    common::pythons("h5py fixture test").into_iter().next()
 }
 
 /// A fresh directory per case: each holds the fixture and the copy the writer
@@ -45,19 +33,14 @@ fn tmp_dir(name: &str) -> std::path::PathBuf {
 /// Run `body` with `ORIG` and `WORK` bound to the two file paths. A failed
 /// `assert` inside the script fails the test, and python's traceback reaches
 /// test stderr.
-fn py_run(py: &str, orig: &std::path::Path, work: &std::path::Path, body: &str) {
+fn py_run(py: &std::path::Path, orig: &std::path::Path, work: &std::path::Path, body: &str) {
     let script = format!(
         "import h5py, numpy as np\nORIG = r'{}'\nWORK = r'{}'\n{}\n",
         orig.display(),
         work.display(),
         body
     );
-    let status = std::process::Command::new(py)
-        .arg("-c")
-        .arg(&script)
-        .status()
-        .expect("failed to spawn python");
-    assert!(status.success(), "python step failed");
+    common::run_python(py, |c| c.arg("-c").arg(&script));
 }
 
 /// The helper the comparisons share: every object named must be at the same
@@ -102,7 +85,7 @@ fn an_object_the_writer_cannot_model_keeps_its_bytes_through_a_reopen() {
     let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
 
     py_run(
-        py,
+        &py,
         &orig,
         &work,
         "from h5py import h5d, h5s\n\
@@ -120,7 +103,7 @@ fn an_object_the_writer_cannot_model_keeps_its_bytes_through_a_reopen() {
     reopen_and_add(&work);
 
     py_run(
-        py,
+        &py,
         &orig,
         &work,
         &format!(
@@ -156,7 +139,7 @@ fn a_group_whose_links_are_dense_keeps_its_children_through_a_reopen() {
     let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
 
     py_run(
-        py,
+        &py,
         &orig,
         &work,
         "with h5py.File(ORIG, 'w', libver='latest') as f:\n\
@@ -169,7 +152,7 @@ fn a_group_whose_links_are_dense_keeps_its_children_through_a_reopen() {
     reopen_and_add(&work);
 
     py_run(
-        py,
+        &py,
         &orig,
         &work,
         &format!(
@@ -198,7 +181,7 @@ fn a_group_whose_attributes_are_dense_keeps_them_through_a_reopen() {
     let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
 
     py_run(
-        py,
+        &py,
         &orig,
         &work,
         "with h5py.File(ORIG, 'w', libver='latest') as f:\n\
@@ -212,7 +195,7 @@ fn a_group_whose_attributes_are_dense_keeps_them_through_a_reopen() {
     reopen_and_add(&work);
 
     py_run(
-        py,
+        &py,
         &orig,
         &work,
         &format!(
@@ -241,7 +224,7 @@ fn tracked_creation_order_is_not_dense_storage() {
     let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
 
     py_run(
-        py,
+        &py,
         &orig,
         &work,
         "with h5py.File(ORIG, 'w', libver='latest', track_order=True) as f:\n\
@@ -254,7 +237,7 @@ fn tracked_creation_order_is_not_dense_storage() {
     reopen_and_add(&work);
 
     py_run(
-        py,
+        &py,
         &orig,
         &work,
         "with h5py.File(WORK, 'r') as f:\n\
@@ -282,7 +265,7 @@ fn a_root_group_whose_attributes_do_not_read_takes_an_append() {
     let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
 
     py_run(
-        py,
+        &py,
         &orig,
         &work,
         "with h5py.File(ORIG, 'w', libver='latest') as f:\n\
@@ -329,7 +312,7 @@ fn a_root_group_whose_attributes_do_not_read_takes_an_append() {
     file.close().unwrap();
 
     py_run(
-        py,
+        &py,
         &orig,
         &work,
         "with h5py.File(WORK, 'r') as f:\n\
@@ -355,7 +338,7 @@ fn dense_root_attributes_survive_a_reopen() {
     let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
 
     py_run(
-        py,
+        &py,
         &orig,
         &work,
         "with h5py.File(ORIG, 'w', libver='latest') as f:\n\
@@ -367,7 +350,7 @@ fn dense_root_attributes_survive_a_reopen() {
     reopen_and_add(&work);
 
     py_run(
-        py,
+        &py,
         &orig,
         &work,
         "with h5py.File(WORK, 'r') as f:\n\
@@ -411,7 +394,7 @@ fn a_chunk_index_that_does_not_read_back_keeps_its_chunks_through_a_reopen() {
     // maxshape with exactly one unlimited dimension is what makes libhdf5
     // index the chunks with an extensible array.
     py_run(
-        py,
+        &py,
         &orig,
         &work,
         "with h5py.File(ORIG, 'w', libver='latest') as f:\n\
@@ -440,7 +423,7 @@ fn a_chunk_index_that_does_not_read_back_keeps_its_chunks_through_a_reopen() {
     file.close().expect("close");
 
     py_run(
-        py,
+        &py,
         &orig,
         &work,
         &format!(
@@ -474,7 +457,7 @@ fn a_mapping_list_that_does_not_read_back_keeps_its_virtual_dataset_through_a_re
     let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
 
     py_run(
-        py,
+        &py,
         &orig,
         &work,
         "with h5py.File(ORIG, 'w', libver='latest') as f:\n\
@@ -506,7 +489,7 @@ fn a_mapping_list_that_does_not_read_back_keeps_its_virtual_dataset_through_a_re
     file.close().expect("close");
 
     py_run(
-        py,
+        &py,
         &orig,
         &work,
         // Opening `v` loads its mapping list, so libhdf5 cannot open it
@@ -616,7 +599,7 @@ fn link_creation_order_values_survive_a_reopen() {
     // Creation order deliberately unlike name order, so the two are telling
     // apart at all.
     py_run(
-        py,
+        &py,
         &orig,
         &work,
         "with h5py.File(ORIG, 'w', libver='latest', track_order=True) as f:\n\
@@ -628,7 +611,7 @@ fn link_creation_order_values_survive_a_reopen() {
     reopen_and_add(&work);
 
     py_run(
-        py,
+        &py,
         &orig,
         &work,
         "with h5py.File(WORK, 'r') as f:\n\
@@ -655,7 +638,7 @@ fn dense_attribute_creation_order_values_survive_a_reopen() {
 
     let created = "['a%02d' % i for i in (7, 3, 11, 0, 5, 9, 1, 8, 4, 10, 2, 6)]";
     py_run(
-        py,
+        &py,
         &orig,
         &work,
         &format!(
@@ -671,7 +654,7 @@ fn dense_attribute_creation_order_values_survive_a_reopen() {
     reopen_and_add(&work);
 
     py_run(
-        py,
+        &py,
         &orig,
         &work,
         &format!(
@@ -712,7 +695,7 @@ fn a_preserved_object_is_named_by_the_writer_rather_than_reported_absent() {
     let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
 
     py_run(
-        py,
+        &py,
         &orig,
         &work,
         "with h5py.File(ORIG, 'w', libver='latest') as f:\n\
@@ -770,7 +753,7 @@ fn a_version_3_chunked_dataset_rebuilds_and_keeps_its_data_through_a_reopen() {
     let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
 
     py_run(
-        py,
+        &py,
         &orig,
         &work,
         "from h5py import h5d, h5s, h5p, h5t\n\
@@ -787,7 +770,7 @@ fn a_version_3_chunked_dataset_rebuilds_and_keeps_its_data_through_a_reopen() {
     reopen_touch_and_add(&work);
 
     py_run(
-        py,
+        &py,
         &orig,
         &work,
         &format!(
@@ -848,7 +831,7 @@ fn a_reopened_committed_datatype_is_named_in_write_mode() {
     let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
 
     py_run(
-        py,
+        &py,
         &orig,
         &work,
         "with h5py.File(ORIG, 'w', libver='latest') as f:\n\
@@ -911,7 +894,7 @@ fn a_reopened_committed_datatype_is_named_in_write_mode() {
 
     // And the two carried types are still exactly where they were.
     py_run(
-        py,
+        &py,
         &orig,
         &work,
         &format!(
@@ -938,7 +921,7 @@ fn a_reopened_committed_datatype_counts_its_sharers() {
         let dir = tmp_dir(&format!("type_count_{libver}"));
         let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
         py_run(
-            py,
+            &py,
             &orig,
             &work,
             &format!(
@@ -967,7 +950,7 @@ fn a_reopened_committed_datatype_counts_its_sharers() {
         file.close().unwrap();
 
         py_run(
-            py,
+            &py,
             &orig,
             &work,
             "def type_info(path, name):\n\
@@ -998,7 +981,7 @@ fn a_reopened_committed_datatype_counts_its_sharers() {
         file.close().unwrap();
 
         py_run(
-            py,
+            &py,
             &orig,
             &work,
             "with h5py.File(WORK, 'r') as f:\n\
@@ -1023,7 +1006,7 @@ fn a_reopened_committed_datatype_counts_the_attributes_built_on_it() {
         let dir = tmp_dir(&format!("type_attr_count_{libver}"));
         let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
         py_run(
-            py,
+            &py,
             &orig,
             &work,
             &format!(
@@ -1055,7 +1038,7 @@ fn a_reopened_committed_datatype_counts_the_attributes_built_on_it() {
         file.close().unwrap();
 
         py_run(
-            py,
+            &py,
             &orig,
             &work,
             "def attr_types(path):\n\
@@ -1083,7 +1066,7 @@ fn a_reopened_committed_datatype_counts_the_attributes_built_on_it() {
         file.close().unwrap();
 
         py_run(
-            py,
+            &py,
             &orig,
             &work,
             "with h5py.File(WORK, 'r') as f:\n\
@@ -1106,7 +1089,7 @@ fn an_attribute_keeps_its_name_character_set_through_a_reopen() {
         let dir = tmp_dir(&format!("attr_cset_{libver}"));
         let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
         py_run(
-            py,
+            &py,
             &orig,
             &work,
             &format!(
@@ -1149,7 +1132,7 @@ fn an_attribute_keeps_its_name_character_set_through_a_reopen() {
         file.close().unwrap();
 
         py_run(
-            py,
+            &py,
             &orig,
             &work,
             "with h5py.File(WORK, 'r') as f:\n\
@@ -1178,17 +1161,14 @@ fn a_committed_datatype_its_first_sharer_outgrows_keeps_its_address() {
         .unwrap();
     file.close().unwrap();
     let addr = python().map(|py| {
-        let out = std::process::Command::new(py)
-            .arg("-c")
-            .arg(format!(
+        let out = common::run_python(&py, |c| {
+            c.arg("-c").arg(format!(
                 "import h5py\nwith h5py.File(r'{}', 'r') as f:\n    \
                  print(h5py.h5o.get_info(f['t'].id).addr)",
                 path.display()
             ))
-            .output()
-            .expect("failed to spawn python");
-        assert!(out.status.success(), "python step failed");
-        String::from_utf8(out.stdout).unwrap().trim().to_string()
+        });
+        out.trim().to_string()
     });
 
     let file = rust_hdf5::H5File::open_rw(&path).unwrap();
@@ -1209,7 +1189,7 @@ fn a_committed_datatype_its_first_sharer_outgrows_keeps_its_address() {
     drop(file);
     if let (Some(py), Some(addr)) = (python(), addr) {
         py_run(
-            py,
+            &py,
             &path,
             &path,
             &format!(
@@ -1283,7 +1263,7 @@ fn a_link_to_the_root_still_names_the_root_after_a_reopen() {
         let dir = tmp_dir("root_link");
         let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
         py_run(
-            py,
+            &py,
             &orig,
             &work,
             &format!(
@@ -1307,7 +1287,7 @@ fn a_link_to_the_root_still_names_the_root_after_a_reopen() {
             file.close().unwrap();
         }
         py_run(
-            py,
+            &py,
             &orig,
             &work,
             "def addr(path, name):\n\
@@ -1332,7 +1312,11 @@ fn a_link_to_the_root_still_names_the_root_after_a_reopen() {
 /// `d` and group `kid`, each also linked from inside `pres`, a group whose
 /// header gets a version this crate does not read, so the reopen keeps it by
 /// its bytes. Nothing reading `d` or `kid` goes through it.
-fn kept_group_fixture(py: &str, dir: &std::path::Path, libver: &str) -> std::path::PathBuf {
+fn kept_group_fixture(
+    py: &std::path::Path,
+    dir: &std::path::Path,
+    libver: &str,
+) -> std::path::PathBuf {
     let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
     py_run(
         py,
@@ -1366,7 +1350,7 @@ fn links_inside_a_group_kept_by_its_bytes_stay_counted() {
     let Some(py) = python() else { return };
     for libver in ["earliest", "latest"] {
         let dir = tmp_dir("unseen_links");
-        let work = kept_group_fixture(py, &dir, libver);
+        let work = kept_group_fixture(&py, &dir, libver);
         let orig = dir.join("orig.h5");
         {
             let file = rust_hdf5::H5File::open_rw(&work).expect("open_rw");
@@ -1386,7 +1370,7 @@ fn links_inside_a_group_kept_by_its_bytes_stay_counted() {
             file.close().unwrap();
         }
         py_run(
-            py,
+            &py,
             &orig,
             &work,
             "with h5py.File(WORK, 'r') as f:\n\
@@ -1409,10 +1393,10 @@ fn a_delete_keeps_an_object_a_kept_group_links() {
     let Some(py) = python() else { return };
     for libver in ["earliest", "latest"] {
         let dir = tmp_dir("unseen_delete");
-        let work = kept_group_fixture(py, &dir, libver);
+        let work = kept_group_fixture(&py, &dir, libver);
         let orig = dir.join("orig.h5");
         py_run(
-            py,
+            &py,
             &orig,
             &work,
             "for path in (ORIG, WORK):\n\
@@ -1429,7 +1413,7 @@ fn a_delete_keeps_an_object_a_kept_group_links() {
             file.close().unwrap();
         }
         py_run(
-            py,
+            &py,
             &orig,
             &work,
             "with h5py.File(ORIG, 'r+') as f:\n\
@@ -1458,7 +1442,7 @@ fn a_path_into_a_kept_group_is_refused_as_kept_not_reported_absent() {
     let Some(py) = python() else { return };
     for libver in ["earliest", "latest"] {
         let dir = tmp_dir("kept_paths");
-        let work = kept_group_fixture(py, &dir, libver);
+        let work = kept_group_fixture(&py, &dir, libver);
         let orig = dir.join("orig.h5");
         {
             let file = rust_hdf5::H5File::open_rw(&work).expect("open_rw");
@@ -1503,7 +1487,7 @@ fn a_path_into_a_kept_group_is_refused_as_kept_not_reported_absent() {
             file.close().unwrap();
         }
         py_run(
-            py,
+            &py,
             &orig,
             &work,
             "with h5py.File(WORK, 'r') as f:\n\
@@ -1525,7 +1509,7 @@ fn attribute_phase_change_values_survive_a_reopen() {
         let dir = tmp_dir("attr_phase_change");
         let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
         py_run(
-            py,
+            &py,
             &orig,
             &work,
             &format!(
@@ -1575,7 +1559,7 @@ fn attribute_phase_change_values_survive_a_reopen() {
             file.close().unwrap();
         }
         py_run(
-            py,
+            &py,
             &orig,
             &work,
             "with h5py.File(WORK, 'r+') as f:\n\
@@ -1607,7 +1591,7 @@ fn group_info_values_survive_a_reopen() {
         let dir = tmp_dir("group_info");
         let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
         py_run(
-            py,
+            &py,
             &orig,
             &work,
             &format!(
@@ -1640,7 +1624,8 @@ fn group_info_values_survive_a_reopen() {
         );
         if !orig.exists() {
             eprintln!(
-                "skipping the libhdf5 C API check: no libhdf5 shared library in {py}'s install"
+                "skipping the libhdf5 C API check: no libhdf5 shared library in {}'s install",
+                py.display()
             );
             return;
         }
@@ -1664,7 +1649,7 @@ fn group_info_values_survive_a_reopen() {
             file.close().unwrap();
         }
         py_run(
-            py,
+            &py,
             &orig,
             &work,
             "import ctypes, glob, os, sys\n\
@@ -1698,7 +1683,7 @@ fn group_info_values_survive_a_reopen() {
 /// each with an attribute that does not decode, a dataset and a committed
 /// type: every way the reopen keeps an object by its bytes, and two it does
 /// not.
-fn kept_objects_fixture(py: &str, libver: &str) -> std::path::PathBuf {
+fn kept_objects_fixture(py: &std::path::Path, libver: &str) -> std::path::PathBuf {
     let dir = tmp_dir("kept_objects");
     let (orig, work) = (dir.join("orig.h5"), dir.join("work.h5"));
     py_run(
@@ -1739,7 +1724,7 @@ fn kept_objects_fixture(py: &str, libver: &str) -> std::path::PathBuf {
 fn a_write_session_lists_objects_kept_by_their_bytes() {
     let Some(py) = python() else { return };
     for libver in ["earliest", "latest"] {
-        let work = kept_objects_fixture(py, libver);
+        let work = kept_objects_fixture(&py, libver);
         let listing = |f: &rust_hdf5::H5File| {
             let root = f.root_group();
             let mut datasets = root.dataset_names().unwrap();
@@ -1773,7 +1758,7 @@ fn a_write_session_lists_objects_kept_by_their_bytes() {
 fn a_listed_dataset_that_does_not_open_says_why() {
     let Some(py) = python() else { return };
     for libver in ["earliest", "latest"] {
-        let work = kept_objects_fixture(py, libver);
+        let work = kept_objects_fixture(&py, libver);
         for rw in [false, true] {
             let file = if rw {
                 rust_hdf5::H5File::open_rw(&work).unwrap()

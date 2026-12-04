@@ -3,17 +3,14 @@
 //! is `H5T_NATIVE_UCHAR`, as libhdf5 makes it
 //! (`tests/fixtures/gen_vlen_string_c_read.py`).
 
+pub mod common;
+
 use std::path::{Path, PathBuf};
 
 use rust_hdf5::types::VarLenUnicode;
 use rust_hdf5::{DatatypeMessage, H5File};
 
 const FIXTURE: &str = "tests/fixtures/vlen_string_c_read.h5";
-
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 
 const STRINGS: [&str; 4] = ["alpha", "beta", "", "gamma delta"];
 
@@ -26,22 +23,12 @@ fn scratch(what: &str) -> PathBuf {
 
 fn read_through_the_c_api(made: &Path) {
     let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    for python in PYTHONS {
-        if !Path::new(python).exists() {
-            eprintln!("skipping {python}: not present");
-            continue;
-        }
-        let out = std::process::Command::new("timeout")
-            .args(["60", python, "-I", "gen_vlen_string_c_read.py", "check"])
-            .arg(made)
-            .current_dir(&dir)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{python}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    for python in common::pythons("the libhdf5 C API read") {
+        common::run_python(&python, |c| {
+            c.args(["gen_vlen_string_c_read.py", "check"])
+                .arg(made)
+                .current_dir(&dir)
+        });
     }
 }
 

@@ -5,6 +5,8 @@
 //! crate answers that the search failed, saying why; every other answer is
 //! libhdf5 1.14.6's and 2.0's. From `fixtures/gen_name_bytes_refs.py`.
 
+pub mod common;
+
 use std::path::{Path, PathBuf};
 
 use rust_hdf5::{H5File, TargetPath};
@@ -85,17 +87,13 @@ fn a_dense_group_names_by_the_first_path_in_index_order() {
     check("name_bytes_refs_dense", [F, "/zz", F, F, F, "/g/x", "/g"]);
 }
 
-const PINNED_PYTHON: &str = "/home/stevek/micromamba/envs/tomo/bin/python";
-
 /// What libhdf5 reads of `written` is what it reads of `fixture` after its
 /// own append of `n`: the root's links, each reference's name, the visit,
 /// the link counts and the values.
 fn libhdf5_reads_as_its_own_append(fixture: &Path, written: &Path) {
-    let py = std::env::var("RUST_HDF5_TEST_PYTHON").unwrap_or_else(|_| PINNED_PYTHON.to_string());
-    if !Path::new(&py).exists() {
-        eprintln!("skipping the libhdf5 check: {py} not present");
+    let Some(py) = common::pythons("the libhdf5 check").into_iter().next() else {
         return;
-    }
+    };
     let own = written.with_extension("own.h5");
     let script = "import shutil, sys, h5py, numpy as np\n\
          fixture, written, own = sys.argv[1:]\n\
@@ -114,17 +112,10 @@ fn libhdf5_reads_as_its_own_append(fixture: &Path, written: &Path) {
          \x20               [f[n][()].tolist() for n in (b'a', b'zz', b'n')])\n\
          got, want = answers(written), answers(own)\n\
          assert got == want, (got, want)\n";
-    let status = std::process::Command::new(&py)
-        .arg("-I")
-        .arg("-c")
-        .arg(script)
-        .arg(fixture)
-        .arg(written)
-        .arg(&own)
-        .status()
-        .unwrap();
+    common::run_python(&py, |c| {
+        c.arg("-c").arg(script).arg(fixture).arg(written).arg(&own)
+    });
     std::fs::remove_file(&own).ok();
-    assert!(status.success(), "libhdf5 reads {}", written.display());
 }
 
 /// A write session of a file whose root holds links not named in UTF-8

@@ -4,7 +4,7 @@
 //! Miri with `MIRIFLAGS="-Zmiri-recursive-validation -Zmiri-disable-isolation"
 //! cargo miri test --test write_padded`.
 
-mod common;
+pub mod common;
 
 use std::path::{Path, PathBuf};
 

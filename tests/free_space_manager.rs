@@ -8,35 +8,12 @@
 //! it, and ask libhdf5 itself — `h5stat -S`, `h5clear -s`, h5py — whether the
 //! account still adds up.
 
-mod common;
+pub mod common;
 
 use rust_hdf5::{FileSpaceStrategy, H5File};
 
-/// Interpreters tried in order when `RUST_HDF5_TEST_PYTHON` is unset, matching
-/// `h5py_cross_validation`. `h5stat` and `h5clear` come from its install
-/// (`common::h5_tool`).
-const TEST_PYTHONS: [&str; 2] = [
-    "/Users/stevek/mamba/envs/bs2026.1/bin/python",
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-];
-
-fn python() -> Option<&'static str> {
-    static PY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    PY.get_or_init(|| {
-        let candidates: Vec<String> = match std::env::var("RUST_HDF5_TEST_PYTHON") {
-            Ok(p) => vec![p],
-            Err(_) => TEST_PYTHONS.iter().map(|p| p.to_string()).collect(),
-        };
-        let found = candidates
-            .iter()
-            .find(|c| std::path::Path::new(c).exists())
-            .cloned();
-        if found.is_none() {
-            eprintln!("skipping free-space cross-check: none of {candidates:?} present");
-        }
-        found
-    })
-    .as_deref()
+fn python() -> Option<std::path::PathBuf> {
+    common::pythons("free-space cross-check").into_iter().next()
 }
 
 fn tmp(name: &str) -> std::path::PathBuf {
@@ -108,12 +85,12 @@ fn h5clear_accepts(path: &std::path::Path) {
 
 /// Write a file with the managers this is about: `fsm` strategy, persisted,
 /// and a threshold of one byte so every freed block is recorded.
-fn write_persisting_file(py: &str, path: &std::path::Path) {
+fn write_persisting_file(py: &std::path::Path, path: &std::path::Path) {
     write_persisting_file_with(py, path, "fsm")
 }
 
 /// [`write_persisting_file`] under a named strategy — `fsm` or `page`.
-fn write_persisting_file_with(py: &str, path: &std::path::Path, strategy: &str) {
+fn write_persisting_file_with(py: &std::path::Path, path: &std::path::Path, strategy: &str) {
     let script = format!(
         "import h5py, numpy as np\n\
          f = h5py.File(r'{}', 'w', fs_strategy='{strategy}', fs_persist=True, fs_threshold=1)\n\
@@ -124,11 +101,11 @@ fn write_persisting_file_with(py: &str, path: &std::path::Path, strategy: &str) 
          f.close()\n",
         path.display()
     );
-    run(py, &["-c", &script], "h5py write");
+    common::run_python(py, |c| c.args(["-c", &script]));
 }
 
 /// Read every dataset back and add one, all through libhdf5.
-fn h5py_reads_and_appends(py: &str, path: &std::path::Path, name: &str) {
+fn h5py_reads_and_appends(py: &std::path::Path, path: &std::path::Path, name: &str) {
     let script = format!(
         "import h5py, numpy as np\n\
          f = h5py.File(r'{}', 'r+')\n\
@@ -138,7 +115,7 @@ fn h5py_reads_and_appends(py: &str, path: &std::path::Path, name: &str) {
          f.close()\n",
         path.display()
     );
-    run(py, &["-c", &script], "h5py read-back and append");
+    common::run_python(py, |c| c.args(["-c", &script]));
 }
 
 /// One small dataset through the public API, the smallest append that still
@@ -162,7 +139,7 @@ fn crate_appends(path: &std::path::Path, name: &str) {
 fn a_crate_append_spends_and_rewrites_the_persisted_managers() {
     let Some(py) = python() else { return };
     let path = tmp("append");
-    write_persisting_file(py, &path);
+    write_persisting_file(&py, &path);
 
     let before = h5stat_space(&path);
     assert!(before.tracked > 0, "{before:?} has nothing to reuse");
@@ -193,7 +170,7 @@ fn a_crate_append_spends_and_rewrites_the_persisted_managers() {
     );
 
     h5clear_accepts(&path);
-    h5py_reads_and_appends(py, &path, "by_libhdf5");
+    h5py_reads_and_appends(&py, &path, "by_libhdf5");
 
     let file = H5File::open(&path).unwrap();
     let mut names = file.dataset_names().unwrap();
@@ -223,7 +200,7 @@ fn a_crate_append_spends_and_rewrites_the_persisted_managers() {
 fn an_append_leaves_no_byte_outside_the_account() {
     let Some(py) = python() else { return };
     let path = tmp("accounted");
-    write_persisting_file(py, &path);
+    write_persisting_file(&py, &path);
     assert_eq!(h5stat_space(&path).unaccounted, 0);
 
     crate_appends(&path, "added");
@@ -246,7 +223,7 @@ fn an_append_leaves_no_byte_outside_the_account() {
 fn the_managers_the_crate_wrote_are_readable_by_both_libraries() {
     let Some(py) = python() else { return };
     let path = tmp("twice");
-    write_persisting_file(py, &path);
+    write_persisting_file(&py, &path);
 
     crate_appends(&path, "first");
     let once = H5File::open(&path)
@@ -260,7 +237,7 @@ fn the_managers_the_crate_wrote_are_readable_by_both_libraries() {
     let twice = h5stat_space(&path);
     assert!(twice.tracked > 0, "{twice:?}");
     h5clear_accepts(&path);
-    h5py_reads_and_appends(py, &path, "by_libhdf5");
+    h5py_reads_and_appends(&py, &path, "by_libhdf5");
 
     let file = H5File::open(&path).unwrap();
     let mut names = file.dataset_names().unwrap();
@@ -344,7 +321,7 @@ fn a_crate_created_persisting_file_is_one_libhdf5_accepts() {
         "the append leaked space on top of the {cleared:?} libhdf5 left"
     );
     h5clear_accepts(&path);
-    h5py_reads_and_appends(py, &path, "by_libhdf5");
+    h5py_reads_and_appends(&py, &path, "by_libhdf5");
 
     let file = H5File::open(&path).unwrap();
     let mut names = file.dataset_names().unwrap();
@@ -427,7 +404,7 @@ fn a_delete_fills_both_of_the_managers_the_dichotomy_defines() {
          f.close()\n",
         path.display()
     );
-    run(py, &["-c", &script], "h5py read-back after the delete");
+    common::run_python(&py, |c| c.args(["-c", &script]));
     let _ = std::fs::remove_file(&path);
 }
 
@@ -481,7 +458,7 @@ fn the_paged_fixture_persists_no_manager_to_rewrite() {
          f.close()\n",
         path.display()
     );
-    run(py, &["-c", &script], "h5py read-back and append");
+    common::run_python(&py, |c| c.args(["-c", &script]));
     let _ = std::fs::remove_file(&path);
 }
 
@@ -672,7 +649,7 @@ sorted(f.keys())\n\
          f.close()\n",
         path.display()
     );
-    run(py, &["-c", &script], "h5py read-back and append");
+    common::run_python(&py, |c| c.args(["-c", &script]));
     let upgraded = H5File::open(&path)
         .unwrap()
         .superblock_extension()
@@ -699,7 +676,7 @@ sorted(f.keys())\n\
 fn a_crate_append_rewrites_a_paged_files_managers() {
     let Some(py) = python() else { return };
     let path = tmp("paged_append");
-    write_persisting_file_with(py, &path, "page");
+    write_persisting_file_with(&py, &path, "page");
 
     let before = h5stat_space(&path);
     assert!(before.tracked > 0, "{before:?} has nothing to reuse");
@@ -728,7 +705,7 @@ fn a_crate_append_rewrites_a_paged_files_managers() {
     );
 
     h5clear_accepts(&path);
-    h5py_reads_and_appends(py, &path, "by_libhdf5");
+    h5py_reads_and_appends(&py, &path, "by_libhdf5");
 
     let file = H5File::open(&path).unwrap();
     let mut names = file.dataset_names().unwrap();
@@ -805,9 +782,9 @@ fn a_crate_created_paged_file_keeps_a_non_default_page_size() {
          f.close()\n",
         path.display()
     );
-    run(py, &["-c", &script], "h5py page-size read-back");
+    common::run_python(&py, |c| c.args(["-c", &script]));
 
-    h5py_reads_and_appends(py, &path, "by_libhdf5");
+    h5py_reads_and_appends(&py, &path, "by_libhdf5");
     let file = H5File::open(&path).unwrap();
     let mut names = file.dataset_names().unwrap();
     names.sort();
@@ -897,7 +874,7 @@ fn a_crate_created_paged_file_is_one_libhdf5_accepts() {
         "the append leaked space on top of the {cleared:?} libhdf5 left"
     );
     h5clear_accepts(&path);
-    h5py_reads_and_appends(py, &path, "by_libhdf5");
+    h5py_reads_and_appends(&py, &path, "by_libhdf5");
 
     let file = H5File::open(&path).unwrap();
     let mut names = file.dataset_names().unwrap();
@@ -922,7 +899,7 @@ fn the_recorded_eoa_is_the_end_of_the_finished_file() {
     let Some(py) = python() else { return };
     for strategy in ["fsm", "page"] {
         let reference = tmp(&format!("eoa_ref_{strategy}"));
-        write_persisting_file_with(py, &reference, strategy);
+        write_persisting_file_with(&py, &reference, strategy);
         let twin = H5File::open(&reference)
             .unwrap()
             .superblock_extension()

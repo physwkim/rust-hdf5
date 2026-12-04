@@ -6,28 +6,16 @@
 //! h5py register, byte for byte what libhdf5 1.14.6 and 2.0 write with
 //! those plugins loaded (`fixtures/gen_plugin_filter_names.py`).
 
+pub mod common;
+
 use rust_hdf5::{Filter, FilterPipeline, H5File};
 
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
-const PLUGINS: &str =
-    "/home/stevek/micromamba/envs/tomo/lib/python3.12/site-packages/hdf5plugin/plugins";
-
-fn python(py: &str, script: &str, args: &[&str]) -> String {
-    let out = std::process::Command::new(py)
-        .args(["-I", "-c", script])
-        .args(args)
-        .env("HDF5PLUGIN_PLUGINS", PLUGINS)
-        .output()
-        .expect("failed to spawn python");
-    assert!(
-        out.status.success(),
-        "{py}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap()
+fn python(py: &std::path::Path, plugins: &std::path::Path, script: &str, args: &[&str]) -> String {
+    common::run_python(py, |c| {
+        c.args(["-c", script])
+            .args(args)
+            .env("HDF5PLUGIN_PLUGINS", plugins)
+    })
 }
 
 /// The id and registered name of each plugin library an hdf5plugin install
@@ -45,12 +33,13 @@ for so in sorted(os.listdir(root)):
 
 #[test]
 fn every_hdf5plugin_filter_is_named_as_it_registers() {
-    let py = PYTHONS[0];
-    if !std::path::Path::new(py).exists() || !std::path::Path::new(PLUGINS).exists() {
-        eprintln!("skipping: {py} or {PLUGINS} not present");
+    let Some((py, plugins)) = common::hdf5plugin_pythons("the registered-name check")
+        .into_iter()
+        .next()
+    else {
         return;
-    }
-    let seen = python(py, REGISTERED, &[PLUGINS]);
+    };
+    let seen = python(&py, &plugins, REGISTERED, &[plugins.to_str().unwrap()]);
     assert_eq!(seen.lines().count(), 11, "{seen}");
     for line in seen.lines() {
         let (id, name) = line.split_once(' ').unwrap();
@@ -154,19 +143,16 @@ fn plugin_filters_are_named_as_libhdf5_names_them() {
         file.close().unwrap();
 
         let fixture = format!("tests/fixtures/plugin_filter_names_{bound}.h5");
-        for py in PYTHONS {
-            if !std::path::Path::new(py).exists() {
-                eprintln!("skipping {py}: not present");
-                continue;
-            }
+        for (py, plugins) in common::hdf5plugin_pythons("the libhdf5 pipeline read-back") {
             let mut ours_args = vec![ours.0.to_str().unwrap()];
             ours_args.extend(&names);
             let mut theirs_args = vec![fixture.as_str()];
             theirs_args.extend(&names);
             assert_eq!(
-                python(py, DESCRIBE, &ours_args),
-                python(py, DESCRIBE, &theirs_args),
-                "{py} {bound}"
+                python(&py, &plugins, DESCRIBE, &ours_args),
+                python(&py, &plugins, DESCRIBE, &theirs_args),
+                "{} {bound}",
+                py.display()
             );
         }
     }
@@ -205,14 +191,15 @@ fn a_reopened_pipeline_keeps_the_names_it_stores() {
         .unwrap();
     file.close().unwrap();
 
-    for py in PYTHONS {
-        if !std::path::Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
+    for (py, plugins) in common::hdf5plugin_pythons("the libhdf5 pipeline read-back") {
         let theirs = scratch("theirs");
-        python(py, ADD_ATTRIBUTE, &[theirs.0.to_str().unwrap()]);
-        let seen = python(py, DESCRIBE, &[ours.0.to_str().unwrap(), "bshuf"]);
+        python(&py, &plugins, ADD_ATTRIBUTE, &[theirs.0.to_str().unwrap()]);
+        let seen = python(
+            &py,
+            &plugins,
+            DESCRIBE,
+            &[ours.0.to_str().unwrap(), "bshuf"],
+        );
         let pipeline = seen.split(' ').nth(1).unwrap();
         assert!(
             pipeline.contains(
@@ -221,12 +208,19 @@ fn a_reopened_pipeline_keeps_the_names_it_stores() {
                     .map(|b| format!("{b:02x}"))
                     .collect::<String>()
             ),
-            "{py}: {seen}"
+            "{}: {seen}",
+            py.display()
         );
         assert_eq!(
             seen,
-            python(py, DESCRIBE, &[theirs.0.to_str().unwrap(), "bshuf"]),
-            "{py}"
+            python(
+                &py,
+                &plugins,
+                DESCRIBE,
+                &[theirs.0.to_str().unwrap(), "bshuf"]
+            ),
+            "{}",
+            py.display()
         );
     }
 }

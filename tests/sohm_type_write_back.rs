@@ -7,24 +7,11 @@
 //! `fixtures/gen_sohm_type_write_back.py`; libhdf5 1.14.6 and 2.0 write back
 //! the same bytes of "t".
 
+pub mod common;
+
 use std::path::Path;
 
 use rust_hdf5::H5File;
-
-const TEST_PYTHONS: [&str; 3] = [
-    "/Users/stevek/mamba/envs/bs2026.1/bin/python",
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
-
-/// Whether `py` is here to run its libhdf5 check; stderr says when it is not.
-fn present(py: &str) -> bool {
-    let here = std::path::Path::new(py).exists();
-    if !here {
-        eprintln!("skipping {py}: not present");
-    }
-    here
-}
 
 const TYPE_BLOCKS: [(usize, usize); 2] = [(266, 49), (583, 142)];
 
@@ -48,10 +35,9 @@ fn a_loaded_type_is_written_back_while_the_shared_table_is_laid_out_afresh() {
     for (at, len) in TYPE_BLOCKS {
         assert_eq!(ours[at..at + len], libhdf5[at..at + len], "t @{at}");
     }
-    for py in TEST_PYTHONS.iter().filter(|p| present(p)) {
-        let out = std::process::Command::new(py)
-            .args([
-                "-I",
+    for py in common::pythons("the libhdf5 check") {
+        common::run_python(&py, |c| {
+            c.args([
                 "-c",
                 "import h5py, sys\n\
                  with h5py.File(sys.argv[1], 'r') as f:\n\
@@ -59,13 +45,7 @@ fn a_loaded_type_is_written_back_while_the_shared_table_is_laid_out_afresh() {
                  \x20   assert f['d'].id.get_type().committed()",
             ])
             .arg(&path)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        });
     }
     std::fs::remove_file(&path).unwrap();
 }

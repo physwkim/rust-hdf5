@@ -7,6 +7,8 @@
 //! result. Fixtures from `fixtures/gen_unallocated_chunk_index.py`; the h5py
 //! read-backs skip without an interpreter.
 
+pub mod common;
+
 use std::path::{Path, PathBuf};
 
 use rust_hdf5::swmr::SwmrFileWriter;
@@ -17,29 +19,6 @@ const GZ: &str = "tests/fixtures/unallocated_chunk_index_gz.h5";
 const EARLY: &str = "tests/fixtures/unallocated_chunk_index_early.h5";
 const V1: &str = "tests/fixtures/unallocated_chunk_index_v1.h5";
 const INDEX_MAGIC: [&[u8; 4]; 3] = [b"EAHD", b"FAHD", b"BTHD"];
-
-const TEST_PYTHONS: [&str; 3] = [
-    "/Users/stevek/mamba/envs/bs2026.1/bin/python",
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
-
-/// Whether `py` is here to run its libhdf5 check; stderr says when it is not.
-fn present(py: &str) -> bool {
-    let here = std::path::Path::new(py).exists();
-    if !here {
-        eprintln!("skipping {py}: not present");
-    }
-    here
-}
-
-fn pythons() -> Vec<String> {
-    let candidates: Vec<String> = match std::env::var("RUST_HDF5_TEST_PYTHON") {
-        Ok(p) => vec![p],
-        Err(_) => TEST_PYTHONS.iter().map(|p| p.to_string()).collect(),
-    };
-    candidates.into_iter().filter(|c| present(c)).collect()
-}
 
 fn copy(fixture: &str, test: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!(
@@ -64,7 +43,7 @@ fn h5py_reads(path: &Path, datasets: &[(&str, &[i32], Option<u64>)]) {
             format!("('{n}', [{}], {storage})", vals.join(", "))
         })
         .collect();
-    for py in pythons() {
+    for py in common::pythons("the h5py read-back") {
         let script = format!(
             "import h5py, numpy as np\n\
              with h5py.File(r'{}', 'r') as f:\n\
@@ -79,16 +58,7 @@ fn h5py_reads(path: &Path, datasets: &[(&str, &[i32], Option<u64>)]) {
             path.display(),
             expected.join(", ")
         );
-        let out = std::process::Command::new(&py)
-            .args(["-I", "-c", &script])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{py} on {}: {}",
-            path.display(),
-            String::from_utf8_lossy(&out.stderr)
-        );
+        common::run_python(&py, |c| c.args(["-c", &script]));
     }
 }
 

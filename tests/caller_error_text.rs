@@ -5,13 +5,11 @@
 //! with a format specifier other than `%b` is refused as `H5Pset_virtual` does
 //! ("invalid format specifier", H5Dvirtual.c:1691 at eeba6ab8).
 
+pub mod common;
+
 use rust_hdf5::{H5File, Hdf5Error, Selection};
 
 const FIXTURE: &str = "tests/fixtures/caller_error_text.h5";
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 const BLAMES_FILE: [&str; 2] = ["corrupt", "invalid data"];
 
 /// `(count, block)` over a start of 0 and a stride of 1.
@@ -75,31 +73,18 @@ fn a_strided_read_past_the_extent_is_a_bad_request() {
         d.read_hyperslab::<i32>(&[0], &[2], &[4], &[1]).unwrap(),
         [0, 2, 4, 6]
     );
-    for py in PYTHONS {
-        if !std::path::Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
-        let out = std::process::Command::new(py)
-            .args(["-I", "-c", LIBHDF5, FIXTURE])
-            .output()
-            .expect("failed to spawn python");
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let seen = String::from_utf8(out.stdout).unwrap();
+    for py in common::pythons("the libhdf5 refusal check") {
+        let seen = common::run_python(&py, |c| c.args(["-c", LIBHDF5, FIXTURE]));
         let seen: Vec<&str> = seen.lines().collect();
         for line in &seen[..3] {
-            assert!(line.contains("not within extent"), "{py}: {line}");
+            assert!(line.contains("not within extent"), "{py:?}: {line}");
         }
         assert!(
             seen[3].contains("invalid format specifier"),
-            "{py}: {}",
+            "{py:?}: {}",
             seen[3]
         );
-        assert_eq!(seen[4], "set", "{py}");
+        assert_eq!(seen[4], "set", "{py:?}");
     }
 }
 

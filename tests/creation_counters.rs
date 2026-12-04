@@ -5,37 +5,18 @@
 //! theirs. Fixture from `fixtures/gen_creation_counters.py`, whose
 //! expectations it checks against libhdf5 1.14.6 and 2.0.
 
+pub mod common;
+
 use std::path::{Path, PathBuf};
 
 use rust_hdf5::H5File;
-
-const TEST_PYTHONS: [&str; 3] = [
-    "/Users/stevek/mamba/envs/bs2026.1/bin/python",
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
-
-fn pythons() -> Vec<String> {
-    let candidates: Vec<String> = match std::env::var("RUST_HDF5_TEST_PYTHON") {
-        Ok(p) => vec![p],
-        Err(_) => TEST_PYTHONS.iter().map(|p| p.to_string()).collect(),
-    };
-    candidates
-        .into_iter()
-        .filter(|c| Path::new(c).exists())
-        .collect()
-}
 
 /// libhdf5's link and attribute creation indices, checked by `check`, a
 /// Python body with `f` open read-write on a copy of `path` and `corders(g)`
 /// giving `(links, attributes)` of group `g` by name. Each interpreter gets
 /// its own copy, since `check` may change the file.
 fn libhdf5_says(path: &Path, check: &str) {
-    let pythons = pythons();
-    if pythons.is_empty() {
-        eprintln!("skipping the libhdf5 check: no python with h5py");
-    }
-    for (i, py) in pythons.iter().enumerate() {
+    for (i, py) in common::pythons("the libhdf5 check").iter().enumerate() {
         let copy = path.with_extension(format!("py{i}.h5"));
         std::fs::copy(path, &copy).unwrap();
         let script = format!(
@@ -53,16 +34,8 @@ fn libhdf5_says(path: &Path, check: &str) {
                 .map(|l| format!("\x20   {l}\n"))
                 .collect::<String>()
         );
-        let out = std::process::Command::new(py)
-            .args(["-I", "-c", &script])
-            .output()
-            .unwrap();
+        common::run_python(py, |c| c.args(["-c", &script]));
         std::fs::remove_file(&copy).unwrap();
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
     }
 }
 

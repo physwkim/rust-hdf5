@@ -4,27 +4,9 @@
 //! `H5D__alloc_storage` (H5Dint.c) does. Checked against h5py's
 //! `get_storage_size` and `get_offset`; without an interpreter it skips.
 
+pub mod common;
+
 use rust_hdf5::{AllocTime, H5File};
-
-const TEST_PYTHONS: [&str; 2] = [
-    "/Users/stevek/mamba/envs/bs2026.1/bin/python",
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-];
-
-fn python() -> Option<String> {
-    let candidates: Vec<String> = match std::env::var("RUST_HDF5_TEST_PYTHON") {
-        Ok(p) => vec![p],
-        Err(_) => TEST_PYTHONS.iter().map(|p| p.to_string()).collect(),
-    };
-    let found = candidates
-        .iter()
-        .find(|c| std::path::Path::new(c).exists())
-        .cloned();
-    if found.is_none() {
-        eprintln!("skipping h5py cross-check: none of {candidates:?} present");
-    }
-    found
-}
 
 fn tmp(name: &str) -> std::path::PathBuf {
     std::env::temp_dir().join(format!(
@@ -35,24 +17,15 @@ fn tmp(name: &str) -> std::path::PathBuf {
 }
 
 /// `(storage size, allocated, alloc time)` as h5py reports them.
-fn h5py_storage(py: &str, path: &std::path::Path) -> (u64, bool, u8) {
-    let out = std::process::Command::new(py)
-        .arg("-I")
-        .arg("-c")
-        .arg(format!(
+fn h5py_storage(py: &std::path::Path, path: &std::path::Path) -> (u64, bool, u8) {
+    let text = common::run_python(py, |c| {
+        c.arg("-c").arg(format!(
             "import h5py\nwith h5py.File(r'{}','r') as f:\n  d=f['d'].id\n  \
              print(d.get_storage_size(), d.get_offset() is not None, \
              d.get_create_plist().get_alloc_time())",
             path.display()
         ))
-        .output()
-        .unwrap();
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let text = String::from_utf8(out.stdout).unwrap();
+    });
     let mut it = text.split_whitespace();
     (
         it.next().unwrap().parse().unwrap(),
@@ -81,7 +54,9 @@ struct Case {
 
 #[test]
 fn contiguous_storage_is_allocated_when_its_alloc_time_says() {
-    let Some(py) = python() else { return };
+    let Some(py) = common::pythons("h5py cross-check").into_iter().next() else {
+        return;
+    };
     let cases = [
         Case {
             name: "unwritten",

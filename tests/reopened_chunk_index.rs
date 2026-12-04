@@ -8,14 +8,12 @@
 
 #![cfg(feature = "deflate")]
 
+pub mod common;
+
 use rust_hdf5::{FilterPipeline, H5File};
 
 const BASE: &str = "tests/fixtures/reopened_chunk_index_base.h5";
 const FIXTURE: &str = "tests/fixtures/reopened_chunk_index.h5";
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 const NAMES: [&str; 5] = ["q", "qz", "c1", "c2", "cf"];
 
 struct Scratch(std::path::PathBuf);
@@ -45,18 +43,8 @@ with h5py.File(sys.argv[1], "r") as f:
         print(name, layout.hex(), m[0x01].hex(), f[name][()].tolist())
 "#;
 
-fn describe(py: &str, path: &str) -> String {
-    let out = std::process::Command::new(py)
-        .args(["-I", "-c", DESCRIBE, path])
-        .args(NAMES)
-        .output()
-        .expect("failed to spawn python");
-    assert!(
-        out.status.success(),
-        "{py} {path}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap()
+fn describe(py: &std::path::Path, path: &str) -> String {
+    common::run_python(py, |c| c.args(["-c", DESCRIBE, path]).args(NAMES))
 }
 
 #[test]
@@ -97,15 +85,12 @@ fn chunked_datasets_added_to_an_earliest_file_take_the_v1_btree() {
         .unwrap();
     file.close().unwrap();
 
-    for py in PYTHONS {
-        if !std::path::Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
+    for py in common::pythons("the libhdf5 read-back") {
         assert_eq!(
-            describe(py, ours.0.to_str().unwrap()),
-            describe(py, FIXTURE),
-            "{py}"
+            describe(&py, ours.0.to_str().unwrap()),
+            describe(&py, FIXTURE),
+            "{}",
+            py.display()
         );
     }
 }

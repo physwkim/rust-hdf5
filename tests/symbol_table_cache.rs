@@ -4,31 +4,13 @@
 //! `H5G__stab_lookup_cb` take the header's. Here each cache points at another
 //! group's table, and the listing does not change.
 
+pub mod common;
+
 use rust_hdf5::format::btree_v1::{BTreeV1Config, BTreeV1Node};
 use rust_hdf5::format::local_heap::{local_heap_get_string, LocalHeapHeader};
 use rust_hdf5::format::superblock::SuperblockV0V1;
 use rust_hdf5::format::symbol_table::SymbolTableNode;
 use rust_hdf5::{H5File, LibverBound};
-
-const TEST_PYTHONS: [&str; 2] = [
-    "/Users/stevek/mamba/envs/bs2026.1/bin/python",
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-];
-
-fn python() -> Option<String> {
-    let candidates: Vec<String> = match std::env::var("RUST_HDF5_TEST_PYTHON") {
-        Ok(p) => vec![p],
-        Err(_) => TEST_PYTHONS.iter().map(|p| p.to_string()).collect(),
-    };
-    let found = candidates
-        .iter()
-        .find(|c| std::path::Path::new(c).exists())
-        .cloned();
-    if found.is_none() {
-        eprintln!("skipping h5py cross-check: none of {candidates:?} present");
-    }
-    found
-}
 
 fn pair_bytes((btree, heap): (u64, u64)) -> [u8; 16] {
     let mut out = [0; 16];
@@ -123,26 +105,15 @@ fn a_stale_cached_symbol_table_does_not_change_a_listing() {
     assert_eq!(datasets, ["a", "g/c", "h/d", "h/e"]);
     drop(f);
 
-    if let Some(py) = python() {
-        let out = std::process::Command::new(py)
-            .arg("-I")
-            .arg("-c")
-            .arg(format!(
+    if let Some(py) = common::pythons("h5py cross-check").into_iter().next() {
+        let out = common::run_python(&py, |c| {
+            c.arg("-c").arg(format!(
                 "import h5py\nwith h5py.File(r'{}','r') as f:\n  \
                  print(sorted(f), sorted(f['g']), sorted(f['h']))",
                 path.display()
             ))
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(
-            String::from_utf8(out.stdout).unwrap().trim(),
-            "['a', 'g', 'h'] ['c'] ['d', 'e']"
-        );
+        });
+        assert_eq!(out.trim(), "['a', 'g', 'h'] ['c'] ['d', 'e']");
     }
     std::fs::remove_file(&path).ok();
 }

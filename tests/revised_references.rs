@@ -22,7 +22,7 @@
 //! prints the file name and `UNKNOWN`, because the name is used verbatim
 //! against the working directory.
 
-mod common;
+pub mod common;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};

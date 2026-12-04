@@ -22,25 +22,10 @@
 
 #![cfg(feature = "threadsafe")]
 
+pub mod common;
+
 use rust_hdf5::types::VarLenUnicode;
 use rust_hdf5::H5File;
-
-const TEST_PYTHON: &str = "/Users/stevek/mamba/envs/bs2026.1/bin/python";
-
-fn python() -> Option<&'static str> {
-    static PY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    PY.get_or_init(|| {
-        let candidate =
-            std::env::var("RUST_HDF5_TEST_PYTHON").unwrap_or_else(|_| TEST_PYTHON.to_string());
-        if std::path::Path::new(&candidate).exists() {
-            Some(candidate)
-        } else {
-            eprintln!("skipping h5py cross-check: {candidate} not present");
-            None
-        }
-    })
-    .as_deref()
-}
 
 fn tmp(name: &str) -> std::path::PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -143,7 +128,7 @@ fn concurrent_create_append_metadata_distinct_datasets() {
         // the first iteration: confirms standard-tool readability, not merely
         // round-trippability by our own reader.
         if iter == 0 {
-            if let Some(py) = python() {
+            if let Some(py) = common::pythons("h5py cross-check").into_iter().next() {
                 let script = format!(
                     "import h5py, numpy as np\n\
                      f = h5py.File(r'{}', 'r')\n\
@@ -157,12 +142,7 @@ fn concurrent_create_append_metadata_distinct_datasets() {
                      f.close()\n",
                     path.display()
                 );
-                let status = std::process::Command::new(py)
-                    .arg("-c")
-                    .arg(&script)
-                    .status()
-                    .expect("failed to spawn python");
-                assert!(status.success(), "h5py cross-check failed for {path:?}");
+                common::run_python(&py, |c| c.arg("-c").arg(&script));
             }
         }
 

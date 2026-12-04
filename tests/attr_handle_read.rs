@@ -6,15 +6,13 @@
 //! Each read matches what libhdf5 1.14.6 and 2.0 read through their own
 //! handles (`fixtures/gen_attr_handle_read.py`).
 
+pub mod common;
+
 use rust_hdf5::types::VarLenUnicode;
 use rust_hdf5::H5File;
 
 const FIXTURE: &str = "tests/fixtures/attr_handle_read.h5";
 const GEN: &str = "tests/fixtures/gen_attr_handle_read.py";
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 
 struct Scratch(std::path::PathBuf);
 
@@ -96,23 +94,10 @@ fn a_handle_reads_what_it_wrote() {
     reads += &line("bref", paths(&bref));
     file.close().unwrap();
 
-    for py in PYTHONS {
-        if !std::path::Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
+    for py in common::pythons("the libhdf5 check") {
         let theirs = Scratch::copy("theirs");
-        let out = std::process::Command::new("timeout")
-            .args(["15", py, "-I", GEN, "probe"])
-            .arg(&theirs.0)
-            .output()
-            .expect("failed to spawn python");
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(reads, String::from_utf8(out.stdout).unwrap(), "{py}");
+        let out = common::run_python(&py, |c| c.args([GEN, "probe"]).arg(&theirs.0));
+        assert_eq!(reads, out, "{}", py.display());
     }
 }
 

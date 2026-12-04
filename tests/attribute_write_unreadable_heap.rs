@@ -6,7 +6,7 @@
 //! (:930) changes the stored value. Replacing it, as h5py's `attrs['t'] = 5`
 //! deletes and creates it, reads no heap and succeeds in both.
 
-mod common;
+pub mod common;
 
 use std::path::{Path, PathBuf};
 
@@ -34,13 +34,11 @@ fn broken_collection(path: &Path) -> Vec<u8> {
 /// `h5dump -a /t` of the closed file: its output, or its error.
 fn libhdf5_t(path: &Path) -> Option<Result<String, String>> {
     let h5dump = common::h5_tool("h5dump")?;
-    let out = std::process::Command::new("timeout")
-        .arg("15")
-        .arg(h5dump)
-        .args(["-a", "/t"])
-        .arg(path)
-        .output()
-        .unwrap();
+    let out = common::run_with_limit(
+        std::process::Command::new(h5dump)
+            .args(["-a", "/t"])
+            .arg(path),
+    );
     let text = String::from_utf8_lossy(&out.stdout).into_owned();
     Some(if out.status.success() {
         Ok(text)

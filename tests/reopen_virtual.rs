@@ -1,6 +1,8 @@
 //! A virtual dataset an `open_rw` finds is read, rewritten and deleted as one
 //! the session created is.
 
+pub mod common;
+
 use std::path::{Path, PathBuf};
 
 use rust_hdf5::{H5File, Hyperslab, RegularHyperslab, Selection};
@@ -140,37 +142,13 @@ fn deleting_a_reopened_virtual_dataset_leaves_the_rest_of_its_heap_collection() 
     assert_eq!(read(&f, "data"), [1, 2, 3, 4]);
 }
 
-const PINNED_PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-];
-
-fn python() -> Option<String> {
-    let found = std::env::var("RUST_HDF5_TEST_PYTHON").ok().or_else(|| {
-        PINNED_PYTHONS
-            .iter()
-            .find(|p| Path::new(p).exists())
-            .map(|p| p.to_string())
-    });
-    if found.is_none() {
-        eprintln!("skipping h5py fixture test: no pinned python present");
-    }
-    found
-}
-
-fn py_run(py: &str, dir: &Path, body: &str) {
+fn py_run(py: &Path, dir: &Path, body: &str) {
     let script = format!(
         "import h5py, numpy as np\nORIG = r'{}'\nWORK = r'{}'\n{LAYOUT}{body}\n",
         dir.join("orig.h5").display(),
         dir.join("work.h5").display(),
     );
-    let status = std::process::Command::new(py)
-        .arg("-I")
-        .arg("-c")
-        .arg(&script)
-        .status()
-        .expect("failed to spawn python");
-    assert!(status.success(), "python step failed");
+    common::run_python(py, |c| c.arg("-c").arg(&script));
 }
 
 /// The body of an object's layout message, read out of its version-2 header.
@@ -201,7 +179,9 @@ def layout_body(path, name):\n\
 
 #[test]
 fn a_header_rewrite_keeps_a_libhdf5_virtual_dataset_s_layout() {
-    let Some(py) = python() else { return };
+    let Some(py) = common::pythons("h5py fixture test").into_iter().next() else {
+        return;
+    };
     let dir = tmp_dir("libhdf5");
     py_run(
         &py,

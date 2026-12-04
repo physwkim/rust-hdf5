@@ -4,24 +4,12 @@
 //! and deletes here and in h5py, and h5py reports whether each file stores
 //! the set dense (`meta_size.*.heap_size`, nonzero only for a fractal heap).
 
+pub mod common;
+
 use rust_hdf5::H5File;
 
-const PINNED_PYTHON: &str = "/home/stevek/micromamba/envs/tomo/bin/python";
-
-fn python() -> Option<&'static str> {
-    static PY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    PY.get_or_init(|| {
-        let candidate = std::env::var("RUST_HDF5_TEST_PYTHON")
-            .or_else(|_| std::env::var("RUST_HDF5_ORACLE_PYTHON"))
-            .unwrap_or_else(|_| PINNED_PYTHON.to_string());
-        if std::path::Path::new(&candidate).exists() {
-            Some(candidate)
-        } else {
-            eprintln!("skipping h5py fixture test: {candidate} not present");
-            None
-        }
-    })
-    .as_deref()
+fn python() -> Option<std::path::PathBuf> {
+    common::pythons("h5py fixture test").into_iter().next()
 }
 
 fn tmp_dir(name: &str) -> std::path::PathBuf {
@@ -37,22 +25,17 @@ fn tmp_dir(name: &str) -> std::path::PathBuf {
     dir
 }
 
-fn py(py: &str, body: &str) -> String {
-    let out = std::process::Command::new(py)
-        .arg("-c")
-        .arg(format!("import h5py, numpy as np\n{body}\n"))
-        .output()
-        .expect("failed to spawn python");
-    assert!(
-        out.status.success(),
-        "python step failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap().trim().to_string()
+fn py(py: &std::path::Path, body: &str) -> String {
+    common::run_python(py, |c| {
+        c.arg("-c")
+            .arg(format!("import h5py, numpy as np\n{body}\n"))
+    })
+    .trim()
+    .to_string()
 }
 
 /// Whether `g`'s links and its attributes are dense in the file at `path`.
-fn dense(interp: &str, path: &std::path::Path) -> (bool, bool) {
+fn dense(interp: &std::path::Path, path: &std::path::Path) -> (bool, bool) {
     let out = py(
         interp,
         &format!(
@@ -106,6 +89,7 @@ fn dels(r: std::ops::Range<usize>) -> Vec<Op> {
 #[test]
 fn deleted_links_go_back_to_the_header_only_below_min_dense() {
     let Some(interp) = python() else { return };
+    let interp = interp.as_path();
     let cases: [(&str, Vec<Op>, bool); 5] = [
         ("left_max_compact", [adds(0..9), dels(0..1)].concat(), true),
         ("left_min_dense", [adds(0..9), dels(0..3)].concat(), true),
@@ -147,6 +131,7 @@ fn deleted_links_go_back_to_the_header_only_below_min_dense() {
 #[test]
 fn a_reopened_dense_group_keeps_its_links_dense_down_to_min_dense() {
     let Some(interp) = python() else { return };
+    let interp = interp.as_path();
     let cases: [(&str, Vec<Op>, bool); 3] = [
         ("create", adds(9..10), true),
         ("to_min_dense", dels(2..3), true),
@@ -191,6 +176,7 @@ fn a_reopened_dense_group_keeps_its_links_dense_down_to_min_dense() {
 #[test]
 fn a_reopened_dense_attribute_set_stays_dense() {
     let Some(interp) = python() else { return };
+    let interp = interp.as_path();
     let dir = tmp_dir("attrs");
     let (ours, theirs) = (dir.join("ours.h5"), dir.join("theirs.h5"));
     py(

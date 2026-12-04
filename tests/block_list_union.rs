@@ -6,14 +6,12 @@
 //! a stored mapping (`fixtures/gen_block_list_union.py`) and the boxes of a
 //! region all see the union; libhdf5 1.14.6 and 2.0 answer each case alike.
 
+pub mod common;
+
 use rust_hdf5::{H5File, Hyperslab, HyperslabBlock, RegularHyperslab, Selection};
 
 const FIXTURE: &str = "tests/fixtures/block_list_union.h5";
 const SOURCE: &str = "tests/fixtures/block_list_union_src.h5";
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 
 struct Scratch(std::path::PathBuf);
 
@@ -193,32 +191,17 @@ fn a_block_list_selects_the_union_of_its_blocks() {
     );
     drop(back);
 
-    for py in PYTHONS {
-        if !std::path::Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
-        let out = std::process::Command::new(py)
-            .args([
-                "-I",
+    for py in common::pythons("the libhdf5 union check") {
+        let out = common::run_python(&py, |c| {
+            c.args([
                 "-c",
                 LIBHDF5,
                 FIXTURE,
                 vds.0.to_str().unwrap(),
                 regions.0.to_str().unwrap(),
             ])
-            .output()
-            .expect("failed to spawn python");
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let seen: Vec<String> = String::from_utf8(out.stdout)
-            .unwrap()
-            .lines()
-            .map(str::to_owned)
-            .collect();
+        });
+        let seen: Vec<String> = out.lines().map(str::to_owned).collect();
         let mut expected = vec![
             format!("fixture {expected_read:?}"),
             "map 6 set".to_owned(),
@@ -228,6 +211,6 @@ fn a_block_list_selects_the_union_of_its_blocks() {
             format!("vds {expected_read:?}"),
         ];
         expected.extend(ours.iter().cloned());
-        assert_eq!(seen, expected, "{py}");
+        assert_eq!(seen, expected, "{}", py.display());
     }
 }

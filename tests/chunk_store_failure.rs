@@ -7,6 +7,8 @@
 //! libhdf5's file for the same writes (`gen_chunk_store_failure.py`); 1.14.6
 //! and 2.0 agree on it.
 
+pub mod common;
+
 use std::path::{Path, PathBuf};
 
 use rust_hdf5::format::messages::filter::{Filter, FilterPipeline, FILTER_LZF};
@@ -14,10 +16,6 @@ use rust_hdf5::H5File;
 
 const FIXTURE: &str = "tests/fixtures/chunk_store_failure.h5";
 const READ_FIXTURE: &str = "tests/fixtures/chunk_store_failure_read.h5";
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 
 fn tmp(label: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
@@ -28,20 +26,12 @@ fn tmp(label: &str) -> PathBuf {
 
 /// What `script` prints for `path` under each installed libhdf5.
 fn libhdf5(path: &Path, script: &str) -> Vec<String> {
-    PYTHONS
+    common::pythons("the libhdf5 check")
         .iter()
-        .filter(|py| Path::new(py).exists())
         .map(|py| {
-            let out = std::process::Command::new("timeout")
-                .args(["15", py, "-I", "-c", script, path.to_str().unwrap()])
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{py}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8(out.stdout).unwrap().trim().to_string()
+            common::run_python(py, |c| c.args(["-c", script, path.to_str().unwrap()]))
+                .trim()
+                .to_string()
         })
         .collect()
 }

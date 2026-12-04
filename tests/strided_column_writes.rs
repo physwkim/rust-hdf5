@@ -8,16 +8,14 @@
 //! (`fixtures/gen_strided_column_writes.py` times libhdf5's). Every file is
 //! read back by libhdf5 1.14.6 and 2.0 where they are installed.
 
+pub mod common;
+
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use rust_hdf5::H5File;
 
 const FIXTURE: &str = "tests/fixtures/strided_column_reads.h5";
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 
 /// Temporary files, removed when it drops, a failed run's too.
 struct Scratch(Vec<PathBuf>);
@@ -70,20 +68,12 @@ fn libhdf5_sums(path: &Path) -> Vec<String> {
     const SCRIPT: &str = "import h5py, sys\n\
         with h5py.File(sys.argv[1], 'r') as f:\n\
         \x20   print(';'.join(f'{k}={float(f[k][...].sum())},{float(f[k][..., 1].sum())}' for k in sorted(f)))\n";
-    PYTHONS
+    common::pythons("the libhdf5 read-back")
         .iter()
-        .filter(|py| Path::new(py).exists())
         .map(|py| {
-            let out = std::process::Command::new("timeout")
-                .args(["15", py, "-I", "-c", SCRIPT, path.to_str().unwrap()])
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{py}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8(out.stdout).unwrap().trim().to_string()
+            common::run_python(py, |c| c.args(["-c", SCRIPT, path.to_str().unwrap()]))
+                .trim()
+                .to_string()
         })
         .collect()
 }

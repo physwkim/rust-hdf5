@@ -3,6 +3,8 @@
 //! with gzip; both libhdf5 1.14.6 and 2.0 read each pair as equal.
 #![cfg(all(feature = "blosc", feature = "deflate", feature = "zstd"))]
 
+pub mod common;
+
 use rust_hdf5::H5File;
 
 const FIXTURE: &str = "tests/fixtures/blosc2.h5";
@@ -71,12 +73,6 @@ mod written {
     };
     use rust_hdf5::{Blosc2Compressor, Blosc2Filter, FilterPipeline, H5File, LibverBound};
 
-    const PYTHONS: [&str; 2] = [
-        "/home/stevek/micromamba/envs/tomo/bin/python",
-        "/home/stevek/micromamba/envs/h5py316/bin/python",
-    ];
-    const PLUGINS: &str =
-        "/home/stevek/micromamba/envs/tomo/lib/python3.12/site-packages/hdf5plugin/plugins";
     const COMPRESSORS: [(&str, Blosc2Compressor); 5] = [
         ("blosclz", Blosc2Compressor::BloscLz),
         ("lz4", Blosc2Compressor::Lz4),
@@ -165,26 +161,18 @@ with h5py.File(sys.argv[1], "r") as f:
     }
 
     /// [`CHECK`]'s lines for `names` in `path`, under each Python present.
-    fn plugin_check(path: &std::path::Path, names: &[String]) -> Vec<(&'static str, Vec<String>)> {
+    fn plugin_check(path: &std::path::Path, names: &[String]) -> Vec<(String, Vec<String>)> {
         let mut all = Vec::new();
-        for py in PYTHONS {
-            if !std::path::Path::new(py).exists() {
-                eprintln!("skipping {py}: not present");
-                continue;
-            }
-            let out = std::process::Command::new(py)
-                .args(["-I", "-c", CHECK, path.to_str().unwrap()])
-                .args(names)
-                .env("HDF5PLUGIN_PLUGINS", PLUGINS)
-                .output()
-                .expect("failed to spawn python");
-            assert!(
-                out.status.success(),
-                "{py}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let out = String::from_utf8(out.stdout).unwrap();
-            all.push((py, out.lines().map(String::from).collect()));
+        for (py, plugins) in crate::common::hdf5plugin_pythons("the hdf5plugin read-back") {
+            let out = crate::common::run_python(&py, |c| {
+                c.args(["-c", CHECK, path.to_str().unwrap()])
+                    .args(names)
+                    .env("HDF5PLUGIN_PLUGINS", &plugins)
+            });
+            all.push((
+                py.display().to_string(),
+                out.lines().map(String::from).collect(),
+            ));
         }
         all
     }

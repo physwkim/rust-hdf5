@@ -5,15 +5,11 @@
 //! v6.0.0). The crate reads `fixtures/gen_bitshuffle_unknown_compression.py`'s
 //! datasets and writes the chunks and options libhdf5 1.14.6 and 2.0 write.
 
+pub mod common;
+
 use rust_hdf5::{Filter, FilterPipeline, H5File};
 
 const FIXTURE: &str = "tests/fixtures/bitshuffle_unknown_compression.h5";
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
-const PLUGINS: &str =
-    "/home/stevek/micromamba/envs/tomo/lib/python3.12/site-packages/hdf5plugin/plugins";
 const CODES: [u32; 6] = [0, 1, 4, 5, 255, 1 << 31];
 
 struct Scratch(std::path::PathBuf);
@@ -80,29 +76,19 @@ fn an_unknown_bitshuffle_compression_writes_the_plain_shuffle() {
     file.close().unwrap();
 
     let names: Vec<String> = CODES.iter().map(|c| format!("c{c}")).collect();
-    for py in PYTHONS {
-        if !std::path::Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
+    for (py, plugins) in common::hdf5plugin_pythons("the libhdf5 check") {
         let describe = |path: &str| {
-            let out = std::process::Command::new(py)
-                .args(["-I", "-c", DESCRIBE, path])
-                .args(&names)
-                .env("HDF5PLUGIN_PLUGINS", PLUGINS)
-                .output()
-                .expect("failed to spawn python");
-            assert!(
-                out.status.success(),
-                "{py} {path}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8(out.stdout).unwrap()
+            common::run_python(&py, |c| {
+                c.args(["-c", DESCRIBE, path])
+                    .args(&names)
+                    .env("HDF5PLUGIN_PLUGINS", &plugins)
+            })
         };
         assert_eq!(
             describe(ours.0.to_str().unwrap()),
             describe(FIXTURE),
-            "{py}"
+            "{}",
+            py.display()
         );
     }
 }

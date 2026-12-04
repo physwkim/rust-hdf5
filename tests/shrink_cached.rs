@@ -6,15 +6,13 @@
 //! close. `fixtures/shrink_cached.h5` is libhdf5's file for the same calls
 //! (`gen_shrink_cached.py`); 1.14.6 and 2.0 agree on it.
 
+pub mod common;
+
 use std::path::{Path, PathBuf};
 
 use rust_hdf5::H5File;
 
 const FIXTURE: &str = "tests/fixtures/shrink_cached.h5";
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 
 /// Each dataset's values, the storage blocks in address order, and the
 /// stored bytes of the chunk the shrink cut.
@@ -34,20 +32,12 @@ const LAYOUT: &str = "import h5py, sys\n\
 
 /// What `script` prints for `path` under each installed libhdf5.
 fn libhdf5(path: &Path, script: &str) -> Vec<String> {
-    PYTHONS
+    common::pythons("the libhdf5 check")
         .iter()
-        .filter(|py| Path::new(py).exists())
         .map(|py| {
-            let out = std::process::Command::new("timeout")
-                .args(["15", py, "-I", "-c", script, path.to_str().unwrap()])
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{py}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8(out.stdout).unwrap().trim().to_string()
+            common::run_python(py, |c| c.args(["-c", script, path.to_str().unwrap()]))
+                .trim()
+                .to_string()
         })
         .collect()
 }

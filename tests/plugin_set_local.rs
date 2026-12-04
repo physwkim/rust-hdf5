@@ -7,6 +7,8 @@
 //! same stored pipeline message and read the same values. The options
 //! bitshuffle's set_local refuses are refused.
 
+pub mod common;
+
 use rust_hdf5::format::messages::datatype::{ByteOrder, CompoundMember, DatatypeMessage};
 use rust_hdf5::format::messages::filter::{
     Filter, FILTER_BLOSC, FILTER_BLOSC2, FILTER_BSHUF, FILTER_LZF, FLAG_OPTIONAL,
@@ -14,14 +16,6 @@ use rust_hdf5::format::messages::filter::{
 use rust_hdf5::{FilterPipeline, H5File, LibverBound};
 
 const FIXTURE: &str = "tests/fixtures/plugin_set_local.h5";
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
-/// The hdf5plugin install whose filters libhdf5 2.0 borrows
-/// (`fixtures/plugin_filters.py`).
-const PLUGINS: &str =
-    "/home/stevek/micromamba/envs/tomo/lib/python3.12/site-packages/hdf5plugin/plugins";
 
 struct Scratch(std::path::PathBuf);
 
@@ -350,25 +344,15 @@ fn the_builder_fills_in_what_plugin_set_local_does() {
     file.close().unwrap();
 
     let names: Vec<&str> = cases.iter().filter(|c| coded(&c.3)).map(|c| c.0).collect();
-    for py in PYTHONS {
-        if !std::path::Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
+    for (py, plugins) in common::hdf5plugin_pythons("the libhdf5 check") {
         let describe = |path: &str| {
-            let out = std::process::Command::new(py)
-                .args(["-I", "-c", DESCRIBE, path])
-                .args(&names)
-                .env("HDF5PLUGIN_PLUGINS", PLUGINS)
-                .output()
-                .expect("failed to spawn python");
-            assert!(
-                out.status.success(),
-                "{py} on {path}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8(out.stdout).unwrap()
+            common::run_python(&py, |c| {
+                c.args(["-c", DESCRIBE, path])
+                    .args(&names)
+                    .env("HDF5PLUGIN_PLUGINS", &plugins)
+            })
         };
+        let py = py.display();
         let (got, want) = (describe(ours.0.to_str().unwrap()), describe(FIXTURE));
         assert_eq!(got.lines().count(), names.len(), "{py}");
         for (g, w) in got.lines().zip(want.lines()) {

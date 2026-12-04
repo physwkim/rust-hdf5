@@ -8,7 +8,7 @@
 //! from `fixtures/gen_kept_dataset_reads.py` and
 //! `fixtures/gen_kept_attr_writes.py`.
 
-mod common;
+pub mod common;
 
 use rust_hdf5::H5File;
 

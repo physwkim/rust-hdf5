@@ -11923,8 +11923,6 @@ mod h5py_debug_tests {
     // still runs in environments without it.
     // ====================================================================
 
-    const TEST_PYTHON: &str = "/Users/stevek/mamba/envs/bs2026.1/bin/python";
-
     /// Per-call unique temp path (PID + atomic counter) to avoid collisions
     /// across concurrent test runs.
     fn temp_path(name: &str) -> std::path::PathBuf {
@@ -11942,14 +11940,14 @@ mod h5py_debug_tests {
     /// Run a Python snippet to generate a fixture; returns false if Python
     /// is unavailable so the caller can skip the test.
     fn gen_fixture(script: &str) -> bool {
-        if !std::path::Path::new(TEST_PYTHON).exists() {
+        let Some(py) = crate::test_python::pythons("the h5py fixture")
+            .into_iter()
+            .next()
+        else {
             return false;
-        }
-        let status = std::process::Command::new(TEST_PYTHON)
-            .arg("-c")
-            .arg(script)
-            .status();
-        matches!(status, Ok(s) if s.success())
+        };
+        crate::test_python::run_python(&py, &["-c".as_ref(), script.as_ref()]);
+        true
     }
 
     #[test]

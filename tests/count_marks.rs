@@ -5,26 +5,11 @@
 //! the fixture from `fixtures/gen_count_marks.py`, whose replay of the same
 //! sessions gives the counts checked here on libhdf5 1.14.6 and 2.0.
 
+pub mod common;
+
 use std::path::{Path, PathBuf};
 
 use rust_hdf5::H5File;
-
-const TEST_PYTHONS: [&str; 3] = [
-    "/Users/stevek/mamba/envs/bs2026.1/bin/python",
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
-
-fn pythons() -> Vec<String> {
-    let candidates: Vec<String> = match std::env::var("RUST_HDF5_TEST_PYTHON") {
-        Ok(p) => vec![p],
-        Err(_) => TEST_PYTHONS.iter().map(|p| p.to_string()).collect(),
-    };
-    candidates
-        .into_iter()
-        .filter(|c| Path::new(c).exists())
-        .collect()
-}
 
 /// The fixture, copied and changed by `change` in one session.
 fn session(label: &str, change: impl FnOnce(&H5File)) -> PathBuf {
@@ -42,10 +27,6 @@ fn session(label: &str, change: impl FnOnce(&H5File)) -> PathBuf {
 /// libhdf5 reads `counts`, by object name; "t" is read through "s" once
 /// its own name is gone.
 fn libhdf5_counts(path: &Path, counts: &str) {
-    let pythons = pythons();
-    if pythons.is_empty() {
-        eprintln!("skipping the libhdf5 check: no python with h5py");
-    }
     let script = format!(
         "import h5py, sys\n\
          with h5py.File(sys.argv[1], 'r') as f:\n\
@@ -56,17 +37,8 @@ fn libhdf5_counts(path: &Path, counts: &str) {
          \x20   got = {{n: rc(n) for n in want}}\n\
          \x20   assert got == want, got"
     );
-    for py in pythons {
-        let out = std::process::Command::new(&py)
-            .args(["-I", "-c", &script])
-            .arg(path)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    for py in common::pythons("the libhdf5 check") {
+        common::run_python(&py, |c| c.args(["-c", &script]).arg(path));
     }
     std::fs::remove_file(path).unwrap();
 }

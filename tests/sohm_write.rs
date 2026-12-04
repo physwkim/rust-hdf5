@@ -11,7 +11,7 @@
 //! `tests/sohm_append.rs` covers reopening a file that already has a
 //! shared-message table.
 
-mod common;
+pub mod common;
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -495,9 +495,12 @@ fn libhdf5_writes_the_same_single_use_record(record: &[u8]) {
         theirs.display(),
         theirs.display(),
     );
-    run(py, &["-c", &script], "libhdf5 single-use shared dataspace");
+    common::run_python(&py, |c| c.args(["-c", &script]));
     if !theirs.exists() {
-        eprintln!("skipping the libhdf5 C API check: no libhdf5 shared library in {py}'s install");
+        eprintln!(
+            "skipping the libhdf5 C API check: no libhdf5 shared library in {}'s install",
+            py.display()
+        );
         return;
     }
 
@@ -604,18 +607,17 @@ fn a_body_an_attribute_sent_to_the_heap_is_a_pointer_in_a_later_header() {
         ours = path.display(),
         theirs = theirs.display(),
     );
-    run(
-        py,
-        &["-c", &script],
-        "libhdf5 attribute-first shared dataspace",
-    );
+    common::run_python(&py, |c| c.args(["-c", &script]));
     if theirs.exists() {
         let theirs_bytes = std::fs::read(&theirs).unwrap();
         assert_eq!(dataspace_flags(&theirs_bytes), dataspace_flags(&ours));
         assert_eq!(list_records(&theirs), records);
         cleanup(&theirs);
     } else {
-        eprintln!("skipping the libhdf5 C API check: no libhdf5 shared library in {py}'s install");
+        eprintln!(
+            "skipping the libhdf5 C API check: no libhdf5 shared library in {}'s install",
+            py.display()
+        );
     }
     cleanup(&path);
 }
@@ -928,7 +930,7 @@ fn libhdf5_reads_the_dense_file_as_its_twin(path: &std::path::Path, twin: &str) 
          \x20       assert list(d.attrs['a%d' % i]) == [i, 1, 2], (name, i)\n",
         path.display()
     );
-    run(py, &["-c", &script], "h5py read-back of the dense file");
+    common::run_python(&py, |c| c.args(["-c", &script]));
     if let Some(h5diff) = common::h5_tool("h5diff") {
         run(
             &h5diff,
@@ -1073,7 +1075,7 @@ fn assert_oversized_attr(
         },
         if shared { "True" } else { "False" },
     );
-    run(py, &["-c", &script], &format!("libhdf5's view of {label}"));
+    common::run_python(&py, |c| c.args(["-c", &script]));
 }
 
 /// The other side of that rule: a datatype no predefined type matches is
@@ -1116,30 +1118,8 @@ fn a_datatype_no_predefined_type_matches_is_still_shared() {
 
 // -------------------------------------------------------------- libhdf5
 
-/// The same Python-install probe the other cross-check suites use: the tools
-/// beside it belong to the libhdf5 h5py is linked against.
-const TEST_PYTHONS: [&str; 2] = [
-    "/Users/stevek/mamba/envs/bs2026.1/bin/python",
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-];
-
-fn python() -> Option<&'static str> {
-    static PY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    PY.get_or_init(|| {
-        let candidates: Vec<String> = match std::env::var("RUST_HDF5_TEST_PYTHON") {
-            Ok(p) => vec![p],
-            Err(_) => TEST_PYTHONS.iter().map(|p| p.to_string()).collect(),
-        };
-        let found = candidates
-            .iter()
-            .find(|c| std::path::Path::new(c).exists())
-            .cloned();
-        if found.is_none() {
-            eprintln!("skipping SOHM write cross-check: none of {candidates:?} present");
-        }
-        found
-    })
-    .as_deref()
+fn python() -> Option<std::path::PathBuf> {
+    common::pythons("SOHM write cross-check").into_iter().next()
 }
 
 fn run(program: impl AsRef<std::ffi::OsStr>, args: &[&str], what: &str) {
@@ -1183,7 +1163,7 @@ fn libhdf5_reads_the_file_and_diffs_it_clean_against_its_twin() {
          assert f['uses_named'].id.get_type().committed()\n",
         path.display()
     );
-    run(py, &["-c", &script], "h5py read-back of the nested file");
+    common::run_python(&py, |c| c.args(["-c", &script]));
 
     if let Some(h5diff) = common::h5_tool("h5diff") {
         // `-c` also reports an object that is in one file and not the
@@ -1240,7 +1220,7 @@ fn h5py_sees_the_predefined_datatype_left_out_of_the_index() {
         path.display(),
         fixture("sohm_list.h5").display(),
     );
-    run(py, &["-c", &script], "h5py shared-message mask check");
+    common::run_python(&py, |c| c.args(["-c", &script]));
     cleanup(&path);
 }
 

@@ -6,7 +6,7 @@
 //! Fixture from `fixtures/gen_stored_link_order.py`, whose expectations it
 //! checks against libhdf5 1.14.6 and 2.0.
 
-mod common;
+pub mod common;
 
 use std::collections::VecDeque;
 use std::path::PathBuf;

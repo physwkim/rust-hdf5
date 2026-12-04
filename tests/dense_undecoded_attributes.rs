@@ -7,7 +7,7 @@
 //! and fails; libhdf5 has removed the attribute by then, this crate refuses
 //! first. Fixture from `fixtures/gen_dense_undecoded_attributes.py`.
 
-mod common;
+pub mod common;
 
 use rust_hdf5::{DatatypeMessage, H5File};
 

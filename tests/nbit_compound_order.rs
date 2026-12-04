@@ -7,14 +7,12 @@
 
 #![cfg(feature = "deflate")]
 
+pub mod common;
+
 use rust_hdf5::format::messages::datatype::{CompoundMember, DatatypeMessage, ReferenceKind};
 use rust_hdf5::{FilterPipeline, H5File, LibverBound};
 
 const FIXTURE: &str = "tests/fixtures/nbit_compound_order.h5";
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 const WRITTEN: [&str; 3] = ["vl", "plain", "nested_vl"];
 
 struct Scratch(std::path::PathBuf);
@@ -128,19 +126,8 @@ fn cases() -> Vec<(&'static str, DatatypeMessage)> {
     ]
 }
 
-fn python(py: &str, script: &str, args: &[&str]) -> String {
-    let out = std::process::Command::new(py)
-        .args(["-I", "-c", script])
-        .args(args)
-        .output()
-        .expect("failed to spawn python");
-    assert!(
-        out.status.success(),
-        "{py} {args:?}: {:?} {}",
-        out.status,
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap()
+fn python(py: &std::path::Path, script: &str, args: &[&str]) -> String {
+    common::run_python(py, |c| c.args(["-c", script]).args(args))
 }
 
 /// Each dataset's stored filter pipeline message, as hex.
@@ -187,31 +174,27 @@ fn nbit_walks_a_compound_in_the_order_libhdf5_locates_it() {
     file.close().unwrap();
 
     let names: Vec<&str> = cases.iter().map(|c| c.0).collect();
-    for py in PYTHONS {
-        if !std::path::Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
+    for py in common::pythons("the libhdf5 nbit check") {
         let describe = |path: &str| {
             let mut args = vec![path];
             args.extend(&names);
-            python(py, DESCRIBE, &args)
+            python(&py, DESCRIBE, &args)
         };
         assert_eq!(
             describe(ours.0.to_str().unwrap()),
             describe(FIXTURE),
-            "{py}"
+            "{py:?}"
         );
 
         let target = Scratch::new("written");
         std::fs::copy(&ours.0, &target.0).unwrap();
         let mut args = vec![FIXTURE, target.0.to_str().unwrap()];
         args.extend(WRITTEN);
-        let read_back = python(py, COPY_ROWS, &args);
+        let read_back = python(&py, COPY_ROWS, &args);
         for name in WRITTEN {
             assert!(
                 read_back.lines().any(|l| l == format!("{name} True")),
-                "{py}: {read_back}"
+                "{py:?}: {read_back}"
             );
         }
     }

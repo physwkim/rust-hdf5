@@ -6,14 +6,12 @@
 //! (`fixtures/gen_fill_value_after_storage.py`, libhdf5 1.14.6 and 2.0), or
 //! it placed them at create, and libhdf5 reads back the elements as written.
 
+pub mod common;
+
 use rust_hdf5::swmr::SwmrFileWriter;
 use rust_hdf5::{FileLocking, FilterPipeline, H5File, ScaleType};
 
 const FIXTURE: &str = "tests/fixtures/fill_value_after_storage.h5";
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 
 struct Scratch(std::path::PathBuf);
 
@@ -39,21 +37,11 @@ fn libhdf5_reads(path: &std::path::Path, name: &str) -> Vec<String> {
                   \x20   d = f[sys.argv[2]]\n\
                   \x20   print(d[()].ravel().tolist(), d.fillvalue)\n";
     let mut seen = Vec::new();
-    for py in PYTHONS {
-        if !std::path::Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
-        let out = std::process::Command::new(py)
-            .args(["-I", "-c", script, path.to_str().unwrap(), name])
-            .output()
-            .expect("failed to spawn python");
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        seen.push(String::from_utf8(out.stdout).unwrap().trim().to_string());
+    for py in common::pythons("the libhdf5 read-back") {
+        let out = common::run_python(&py, |c| {
+            c.args(["-c", script, path.to_str().unwrap(), name])
+        });
+        seen.push(out.trim().to_string());
     }
     seen
 }
@@ -133,24 +121,11 @@ fn a_fill_value_after_strings_stored_at_create_is_refused() {
     let script = "import sys, h5py\n\
                   with h5py.File(sys.argv[1], 'r') as f:\n\
                   \x20   print(f['s'][()].tolist())\n";
-    for py in PYTHONS {
-        if !std::path::Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
-        let out = std::process::Command::new(py)
-            .args(["-I", "-c", script, path.0.to_str().unwrap()])
-            .output()
-            .expect("failed to spawn python");
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    for py in common::pythons("the libhdf5 read-back") {
         assert_eq!(
-            String::from_utf8_lossy(&out.stdout).trim(),
+            common::run_python(&py, |c| c.args(["-c", script, path.0.to_str().unwrap()])).trim(),
             "[b'alpha', b'beta']",
-            "{py}"
+            "{py:?}"
         );
     }
 }

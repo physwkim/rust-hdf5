@@ -29384,28 +29384,12 @@ mod tests {
              sys.path.insert(0, 'tests/fixtures')\n\
              from gen_reference_identity import describe\n\
              print('\\n'.join(describe(sys.argv[1])))\n";
-        for py in [
-            "/home/stevek/micromamba/envs/tomo/bin/python",
-            "/home/stevek/micromamba/envs/h5py316/bin/python",
-        ] {
-            if !std::path::Path::new(py).exists() {
-                continue;
-            }
-            let out = std::process::Command::new("timeout")
-                .args(["15", py, "-I", "-c", script])
-                .arg(&path)
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{py}: {}",
-                String::from_utf8_lossy(&out.stderr)
+        for py in crate::test_python::pythons("the libhdf5 read of the dangling reference") {
+            let out = crate::test_python::run_python(
+                &py,
+                &["-c".as_ref(), script.as_ref(), path.as_os_str()],
             );
-            assert_eq!(
-                String::from_utf8(out.stdout).unwrap(),
-                "/o[0] ERR\n",
-                "{py}"
-            );
+            assert_eq!(out, "/o[0] ERR\n", "{}", py.display());
         }
         std::fs::remove_file(&path).ok();
     }

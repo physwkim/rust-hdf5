@@ -6,15 +6,13 @@
 //! (`fixtures/gen_cache_retake.py`, run into a scratch path) and place every
 //! chunk in the order this crate does.
 
-use std::path::{Path, PathBuf};
+pub mod common;
+
+use std::path::PathBuf;
 
 use rust_hdf5::H5File;
 
 const GEN: &str = "tests/fixtures/gen_cache_retake.py";
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 
 fn tmp(label: &str) -> PathBuf {
     std::env::temp_dir().join(format!(
@@ -78,21 +76,9 @@ fn a_write_meeting_a_chunk_it_evicted_places_chunks_as_libhdf5_does() {
     drop(ds);
     file.close().unwrap();
 
-    for py in PYTHONS.iter().filter(|py| Path::new(py).exists()) {
+    for py in common::pythons("the libhdf5 check") {
         let theirs = tmp("libhdf5");
-        let run = |args: &[&std::ffi::OsStr]| {
-            let out = std::process::Command::new("timeout")
-                .args(["120", py, "-I"])
-                .args(args)
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{py}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8(out.stdout).unwrap()
-        };
+        let run = |args: &[&std::ffi::OsStr]| common::run_python(&py, |c| c.args(args));
         run(&[GEN.as_ref(), theirs.as_os_str()]);
         let got = run(&[
             "-c".as_ref(),
@@ -100,7 +86,12 @@ fn a_write_meeting_a_chunk_it_evicted_places_chunks_as_libhdf5_does() {
             path.as_os_str(),
             theirs.as_os_str(),
         ]);
-        assert_eq!(got.trim(), "bt2=True;ea=True;fa=True;retake=True", "{py}");
+        assert_eq!(
+            got.trim(),
+            "bt2=True;ea=True;fa=True;retake=True",
+            "{}",
+            py.display()
+        );
         std::fs::remove_file(&theirs).ok();
     }
     std::fs::remove_file(&path).ok();

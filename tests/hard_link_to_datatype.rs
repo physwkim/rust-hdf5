@@ -4,6 +4,8 @@
 //! `H5G_obj_insert` adds the link to its count (H5Gobj.c:583-592). Fixtures
 //! and the expected reads from `fixtures/gen_hard_link_to_datatype.py`.
 
+pub mod common;
+
 use std::path::{Path, PathBuf};
 
 use rust_hdf5::format::messages::datatype::DatatypeMessage;
@@ -33,12 +35,6 @@ with h5py.File(sys.argv[1], "r") as f:
            if a in f and b in f], f["d"][:].tolist(), f["d"].dtype)
 "#;
 
-/// libhdf5 1.14.6, then 2.0; one that is absent is skipped.
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
-
 fn copy(stem: &str, tag: &str) -> PathBuf {
     let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("tests/fixtures/{stem}.h5"));
     let path = std::env::temp_dir().join(format!(
@@ -50,25 +46,12 @@ fn copy(stem: &str, tag: &str) -> PathBuf {
 }
 
 fn assert_libhdf5_reads(path: &Path, expected: &str) {
-    for py in PYTHONS {
-        if !Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
-        let out = std::process::Command::new("timeout")
-            .args(["15", py, "-I", "-c", STATE])
-            .arg(path)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    for py in common::pythons("the libhdf5 read-back") {
         assert_eq!(
-            String::from_utf8(out.stdout).unwrap(),
+            common::run_python(&py, |c| c.args(["-c", STATE]).arg(path)),
             expected,
-            "{py} {path:?}"
+            "{} {path:?}",
+            py.display()
         );
     }
 }

@@ -15,27 +15,15 @@
 //! one. What these cases check is that the dataset is writable through the
 //! reopen and that libhdf5 still reads every element afterwards.
 
+pub mod common;
+
 use rust_hdf5::{ChunkIndex, H5File, LibverBound};
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-const PINNED_PYTHON: &str = "/home/stevek/micromamba/envs/tomo/bin/python";
-
-fn python() -> Option<&'static str> {
-    static PY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    PY.get_or_init(|| {
-        let candidate = std::env::var("RUST_HDF5_TEST_PYTHON")
-            .or_else(|_| std::env::var("RUST_HDF5_ORACLE_PYTHON"))
-            .unwrap_or_else(|_| PINNED_PYTHON.to_string());
-        if std::path::Path::new(&candidate).exists() {
-            Some(candidate)
-        } else {
-            eprintln!("skipping h5py cross-check: {candidate} not present");
-            None
-        }
-    })
-    .as_deref()
+fn python() -> Option<PathBuf> {
+    common::pythons("h5py cross-check").into_iter().next()
 }
 
 fn tmp(label: &str) -> PathBuf {
@@ -69,18 +57,13 @@ fn superblock_version(path: &Path) -> u8 {
 
 /// Read `path` back through libhdf5 and run `body`, with `f` bound to the open
 /// file. A failed assert inside the script fails the test.
-fn read_with_h5py(py: &str, path: &Path, body: &str) {
+fn read_with_h5py(py: &Path, path: &Path, body: &str) {
     let script = format!(
         "import h5py, numpy as np\nwith h5py.File(r'{}', 'r') as f:\n{}",
         path.display(),
         body
     );
-    let status = std::process::Command::new(py)
-        .arg("-c")
-        .arg(&script)
-        .status()
-        .expect("failed to spawn python");
-    assert!(status.success(), "python readback failed");
+    common::run_python(py, |c| c.arg("-c").arg(&script));
 }
 
 /// One fixed-shape chunked dataset and one unlimited one, created under
@@ -152,7 +135,7 @@ fn assert_survived(path: &Path, expect_sb: u8) {
             (0..16).collect::<Vec<i32>>()
         );
     }
-    let Some(py) = python() else { return };
+    let Some(py) = &python() else { return };
     read_with_h5py(
         py,
         path,
@@ -281,7 +264,7 @@ fn a_chunked_dataset_appended_on_a_reopen_survives_a_second_reopen() {
             (0..8).collect::<Vec<i32>>()
         );
     }
-    if let Some(py) = python() {
+    if let Some(py) = &python() {
         read_with_h5py(
             py,
             &path,

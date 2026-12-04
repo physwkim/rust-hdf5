@@ -8,33 +8,12 @@
 //! `fixtures/gen_attribute_nattrs.py`, whose replay of each case passes on
 //! libhdf5 1.14.6 and 2.0.
 
+pub mod common;
+
 use std::path::{Path, PathBuf};
 
 use rust_hdf5::format::storage_kind::AttributeStorage;
 use rust_hdf5::H5File;
-
-const TEST_PYTHONS: [&str; 3] = [
-    "/Users/stevek/mamba/envs/bs2026.1/bin/python",
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
-
-/// Whether `py` is here to run its libhdf5 check; stderr says when it is not.
-fn present(py: &str) -> bool {
-    let here = std::path::Path::new(py).exists();
-    if !here {
-        eprintln!("skipping {py}: not present");
-    }
-    here
-}
-
-fn pythons() -> Vec<String> {
-    let candidates: Vec<String> = match std::env::var("RUST_HDF5_TEST_PYTHON") {
-        Ok(p) => vec![p],
-        Err(_) => TEST_PYTHONS.iter().map(|p| p.to_string()).collect(),
-    };
-    candidates.into_iter().filter(|c| present(c)).collect()
-}
 
 /// `(num_attrs, storage, attributes listed)` of each object in `expect`, as
 /// every libhdf5 under test reads `path`.
@@ -54,16 +33,8 @@ fn libhdf5_reads(path: &Path, expect: &[(&str, u64, &str, usize)]) {
          {checks}",
         path.display()
     );
-    for py in pythons() {
-        let out = std::process::Command::new(&py)
-            .args(["-I", "-c", &script])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    for py in common::pythons("the libhdf5 attribute count check") {
+        common::run_python(&py, |c| c.args(["-c", &script]));
     }
 }
 

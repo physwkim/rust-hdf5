@@ -6,7 +6,7 @@
 //! (H5Adense.c). Fixture from `fixtures/gen_clean_dense_attrs.py`, whose
 //! expectations it checks against libhdf5 1.14.6 and 2.0.
 
-mod common;
+pub mod common;
 
 use std::path::PathBuf;
 

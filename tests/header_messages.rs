@@ -4,24 +4,12 @@
 //! h5py file whose version-1 header gets a message spliced into the NIL space
 //! libhdf5 left at its end.
 
+pub mod common;
+
 use rust_hdf5::H5File;
 
-const PINNED_PYTHON: &str = "/home/stevek/micromamba/envs/tomo/bin/python";
-
-fn python() -> Option<&'static str> {
-    static PY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    PY.get_or_init(|| {
-        let candidate = std::env::var("RUST_HDF5_TEST_PYTHON")
-            .or_else(|_| std::env::var("RUST_HDF5_ORACLE_PYTHON"))
-            .unwrap_or_else(|_| PINNED_PYTHON.to_string());
-        if std::path::Path::new(&candidate).exists() {
-            Some(candidate)
-        } else {
-            eprintln!("skipping h5py fixture test: {candidate} not present");
-            None
-        }
-    })
-    .as_deref()
+fn python() -> Option<std::path::PathBuf> {
+    common::pythons("h5py fixture test").into_iter().next()
 }
 
 fn tmp_dir(name: &str) -> std::path::PathBuf {
@@ -37,19 +25,13 @@ fn tmp_dir(name: &str) -> std::path::PathBuf {
     dir
 }
 
-fn py(py: &str, body: &str) -> String {
-    let out = std::process::Command::new(py)
-        .arg("-I")
-        .arg("-c")
-        .arg(format!("import h5py, numpy as np, struct\n{body}\n"))
-        .output()
-        .expect("failed to spawn python");
-    assert!(
-        out.status.success(),
-        "python step failed: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap().trim().to_string()
+fn py(py: &std::path::Path, body: &str) -> String {
+    common::run_python(py, |c| {
+        c.arg("-c")
+            .arg(format!("import h5py, numpy as np, struct\n{body}\n"))
+    })
+    .trim()
+    .to_string()
 }
 
 /// `splice(path, name, msg_type, flags, body)`: put one message into the
@@ -109,7 +91,7 @@ def messages(path, name):
 
 /// A dataset `d` of four `<i4` whose header carries, after its own datatype
 /// message, a second one saying `<i2`.
-fn with_second_datatype(interp: &str, path: &std::path::Path) {
+fn with_second_datatype(interp: &std::path::Path, path: &std::path::Path) {
     py(
         interp,
         &format!(
@@ -125,7 +107,7 @@ fn with_second_datatype(interp: &str, path: &std::path::Path) {
     );
 }
 
-fn h5py_view(interp: &str, path: &std::path::Path) -> String {
+fn h5py_view(interp: &std::path::Path, path: &std::path::Path) -> String {
     py(
         interp,
         &format!(
@@ -138,7 +120,7 @@ fn h5py_view(interp: &str, path: &std::path::Path) -> String {
 
 #[test]
 fn a_second_datatype_message_is_never_read() {
-    let Some(interp) = python() else { return };
+    let Some(interp) = &python() else { return };
     let dir = tmp_dir("read");
     let path = dir.join("dup.h5");
     with_second_datatype(interp, &path);
@@ -152,7 +134,7 @@ fn a_second_datatype_message_is_never_read() {
 
 #[test]
 fn a_rewrite_models_the_first_datatype_message() {
-    let Some(interp) = python() else { return };
+    let Some(interp) = &python() else { return };
     let dir = tmp_dir("rewrite");
     let path = dir.join("dup.h5");
     with_second_datatype(interp, &path);
@@ -185,7 +167,7 @@ fn a_rewrite_models_the_first_datatype_message() {
 
 #[test]
 fn a_second_datatype_message_that_does_not_resolve_is_never_followed() {
-    let Some(interp) = python() else { return };
+    let Some(interp) = &python() else { return };
     let dir = tmp_dir("shared");
     let path = dir.join("dup.h5");
     py(
@@ -212,7 +194,7 @@ fn a_second_datatype_message_that_does_not_resolve_is_never_followed() {
 /// A group `g` holding `x` and attribute `keep`, whose version-1 header
 /// carries, after its own symbol table message, a second one naming a B-tree
 /// and heap past the end of the file.
-fn with_second_symbol_table(interp: &str, path: &std::path::Path) {
+fn with_second_symbol_table(interp: &std::path::Path, path: &std::path::Path) {
     py(
         interp,
         &format!(
@@ -233,7 +215,7 @@ fn with_second_symbol_table(interp: &str, path: &std::path::Path) {
 
 #[test]
 fn a_rewrite_models_the_first_symbol_table_message() {
-    let Some(interp) = python() else { return };
+    let Some(interp) = &python() else { return };
     let dir = tmp_dir("stab");
     let path = dir.join("dup.h5");
     with_second_symbol_table(interp, &path);
@@ -263,7 +245,7 @@ fn a_rewrite_models_the_first_symbol_table_message() {
 
 #[test]
 fn a_rewrite_keeps_the_comments_of_the_root_a_group_and_a_dataset() {
-    let Some(interp) = python() else { return };
+    let Some(interp) = &python() else { return };
     let dir = tmp_dir("comment");
     let path = dir.join("comment.h5");
     py(
@@ -309,7 +291,7 @@ fn a_rewrite_keeps_the_comments_of_the_root_a_group_and_a_dataset() {
 
 #[test]
 fn a_rewrite_keeps_a_message_type_libhdf5_does_not_know() {
-    let Some(interp) = python() else { return };
+    let Some(interp) = &python() else { return };
     let dir = tmp_dir("unknown");
     let path = dir.join("unknown.h5");
     py(
@@ -358,7 +340,7 @@ fn a_rewrite_keeps_a_message_type_libhdf5_does_not_know() {
 /// libhdf5 to report.
 #[test]
 fn a_rewrite_writes_one_modification_time() {
-    let Some(interp) = python() else { return };
+    let Some(interp) = &python() else { return };
     let dir = tmp_dir("mtime");
     let path = dir.join("mtime.h5");
     py(
@@ -406,7 +388,7 @@ fn a_rewrite_writes_one_modification_time() {
 /// counts it in, so its object is kept by its bytes.
 #[test]
 fn a_later_shared_copy_keeps_its_object_by_its_bytes() {
-    let Some(interp) = python() else { return };
+    let Some(interp) = &python() else { return };
     let dir = tmp_dir("later_shared");
     let path = dir.join("later_shared.h5");
     py(
@@ -503,7 +485,7 @@ fn splice_v2(bytes: &mut [u8], addr: usize, msg_type: u8, flags: u8, body: &[u8]
 /// keeps the last; a rewrite keeps the count that one records.
 #[test]
 fn a_rewrite_keeps_the_last_reference_count() {
-    let Some(interp) = python() else { return };
+    let Some(interp) = &python() else { return };
     let dir = tmp_dir("refcount");
     let path = dir.join("refcount.h5");
     let addr: usize = py(
@@ -550,7 +532,7 @@ fn a_rewrite_keeps_the_last_reference_count() {
 
 /// `(atime, mtime, ctime, btime)` as `H5Oget_info` reports them for each of
 /// `names`, one line each.
-fn h5o_times(interp: &str, path: &std::path::Path, names: &[&str]) -> String {
+fn h5o_times(interp: &std::path::Path, path: &std::path::Path, names: &[&str]) -> String {
     py(
         interp,
         &format!(
@@ -598,7 +580,7 @@ const NEW_MTIME: [u8; 8] = [1, 0, 0, 0, 0xe8, 0x03, 0, 0];
 /// A version-2 file whose dataset `d` tracks times and `e` does not, each
 /// with an `H5O_MTIME` and then an `H5O_MTIME_NEW` message (time 1000)
 /// spliced into chunk 0; the addresses of `d` and `e`.
-fn v2_with_time_messages(interp: &str, path: &std::path::Path) -> (usize, usize) {
+fn v2_with_time_messages(interp: &std::path::Path, path: &std::path::Path) -> (usize, usize) {
     let addrs = py(
         interp,
         &format!(
@@ -626,7 +608,7 @@ fn v2_with_time_messages(interp: &str, path: &std::path::Path) -> (usize, usize)
 /// does not track times however many time messages it holds.
 #[test]
 fn the_recorded_times_are_the_ones_h5oget_info_reports() {
-    let Some(interp) = python() else { return };
+    let Some(interp) = &python() else { return };
     let dir = tmp_dir("recorded_times");
     let v1 = dir.join("v1.h5");
     let v1_addr: usize = py(
@@ -677,7 +659,7 @@ fn the_recorded_times_are_the_ones_h5oget_info_reports() {
 /// both; a rewrite does the same.
 #[test]
 fn a_rewrite_keeps_the_time_messages_of_a_version_2_header() {
-    let Some(interp) = python() else { return };
+    let Some(interp) = &python() else { return };
     let dir = tmp_dir("v2_mtime");
     let ours = dir.join("ours.h5");
     let theirs = dir.join("theirs.h5");
@@ -784,7 +766,11 @@ def msg_flags(path, name, t):
 /// `d` of its own file, then read, read in a file open for writing, and given
 /// an attribute, by the crate and by libhdf5: the crate's line and libhdf5's
 /// for each case, each followed by what libhdf5 reads back after the attribute.
-fn flag_cases(interp: &str, dir: &std::path::Path, cases: &[(u8, u16, u8)]) -> Vec<[String; 2]> {
+fn flag_cases(
+    interp: &std::path::Path,
+    dir: &std::path::Path,
+    cases: &[(u8, u16, u8)],
+) -> Vec<[String; 2]> {
     let base = |&(v, t, fl): &(u8, u16, u8)| dir.join(format!("c{v}_{t:x}_{fl:x}.h5"));
     let mut make = String::from(SPLICE);
     for case @ &(v, t, fl) in cases {
@@ -893,7 +879,7 @@ fn flag_cases(interp: &str, dir: &std::path::Path, cases: &[(u8, u16, u8)]) -> V
 /// a message it does not know.
 #[test]
 fn a_header_loads_by_libhdf5s_message_flag_rules() {
-    let Some(interp) = python() else { return };
+    let Some(interp) = &python() else { return };
     let dir = tmp_dir("flags");
     let unknown_v1 = [
         0x00, 0x01, 0x06, 0x08, 0x10, 0x18, 0x20, 0x28, 0x30, 0x38, 0x40, 0x80, 0x90,
@@ -916,7 +902,7 @@ fn a_header_loads_by_libhdf5s_message_flag_rules() {
 /// never the class its low byte names.
 #[test]
 fn a_version_1_message_type_keeps_its_high_byte() {
-    let Some(interp) = python() else { return };
+    let Some(interp) = &python() else { return };
     let dir = tmp_dir("wide_type");
     let cases = [
         (1, 0x103, 0x00),
@@ -936,7 +922,7 @@ fn a_version_1_message_type_keeps_its_high_byte() {
 /// refuses one in a version-1 header, which keeps its count in the prefix.
 #[test]
 fn a_reference_count_message_loads_only_in_version_2_and_only_if_it_decodes() {
-    let Some(interp) = python() else { return };
+    let Some(interp) = &python() else { return };
     let dir = tmp_dir("refcount_load");
     let cases = [(1, 0x16, 0x00), (2, 0x16, 0x00)];
     let (ours, theirs): (Vec<_>, Vec<_>) = flag_cases(interp, &dir, &cases)
@@ -953,7 +939,7 @@ fn a_reference_count_message_loads_only_in_version_2_and_only_if_it_decodes() {
 /// crate keeps 1.14.6's reading.
 #[test]
 fn only_a_sharable_class_flagged_shared_holds_a_pointer() {
-    let Some(interp) = python() else { return };
+    let Some(interp) = &python() else { return };
     let dir = tmp_dir("shared_flag");
     let cases = [(1, 0x7f, 0x02), (2, 0x7f, 0x02), (1, 0x0d, 0x02)];
     let v2 = py(
@@ -973,7 +959,7 @@ fn only_a_sharable_class_flagged_shared_holds_a_pointer() {
 
 /// The flags and body of each old fill value message (type 0x04) in chunk 0
 /// of `d`'s header.
-fn old_fill_messages(interp: &str, path: &std::path::Path) -> Vec<(u8, Vec<u8>)> {
+fn old_fill_messages(interp: &std::path::Path, path: &std::path::Path) -> Vec<(u8, Vec<u8>)> {
     let addr: usize = py(
         interp,
         &format!(
@@ -998,7 +984,7 @@ fn old_fill_messages(interp: &str, path: &std::path::Path) -> Vec<(u8, Vec<u8>)>
 /// dataset's format or the new message beside it say; a rewrite does the same.
 #[test]
 fn a_rewrite_keeps_the_old_fill_value_message_it_found() {
-    let Some(interp) = python() else { return };
+    let Some(interp) = &python() else { return };
     let dir = tmp_dir("fill_old");
     let spliced: (u8, Vec<u8>) = (0, vec![4, 0, 0, 0, 9, 0, 0, 0]);
     let made_by_libhdf5: (u8, Vec<u8>) = (1, vec![4, 0, 0, 0, 7, 0, 0, 0]);
@@ -1112,7 +1098,7 @@ def retype(path, name, old, new):
     raise SystemExit('no such message')
 "#;
 
-fn h5py_class(interp: &str, path: &std::path::Path, name: &str) -> String {
+fn h5py_class(interp: &std::path::Path, path: &std::path::Path, name: &str) -> String {
     py(
         interp,
         &format!(
@@ -1132,7 +1118,7 @@ fn h5py_class(interp: &str, path: &std::path::Path, name: &str) -> String {
 /// appended to alike.
 #[test]
 fn a_header_with_group_storage_is_a_group_whatever_else_it_holds() {
-    let Some(interp) = python() else { return };
+    let Some(interp) = &python() else { return };
     let dir = tmp_dir("hybrid");
     let path = dir.join("hybrid.h5");
     py(
@@ -1173,7 +1159,7 @@ fn a_header_with_group_storage_is_a_group_whatever_else_it_holds() {
 /// nothing, and a rewrite of the file keeps it as it was.
 #[test]
 fn a_header_libhdf5_cannot_type_is_listed_but_opens_as_nothing() {
-    let Some(interp) = python() else { return };
+    let Some(interp) = &python() else { return };
     let dir = tmp_dir("untyped");
     let path = dir.join("untyped.h5");
     py(
@@ -1215,7 +1201,7 @@ fn a_header_libhdf5_cannot_type_is_listed_but_opens_as_nothing() {
 /// read, in a file being read and one being appended to alike.
 #[test]
 fn a_group_reads_its_links_from_the_store_its_link_info_names() {
-    let Some(interp) = python() else { return };
+    let Some(interp) = &python() else { return };
     let dir = tmp_dir("link_store");
     let path = dir.join("link_store.h5");
     py(
@@ -1301,7 +1287,7 @@ fn a_group_reads_its_links_from_the_store_its_link_info_names() {
 /// messages only otherwise.
 #[test]
 fn a_header_with_dense_attributes_reads_only_its_heap() {
-    let Some(interp) = python() else { return };
+    let Some(interp) = &python() else { return };
     let dir = tmp_dir("attr_dense_store");
     let path = dir.join("attr_dense_store.h5");
     let addr: usize = py(
@@ -1374,7 +1360,7 @@ fn a_header_with_dense_attributes_reads_only_its_heap() {
 /// not this object's to free.
 #[test]
 fn a_version_1_header_never_reads_attribute_info() {
-    let Some(interp) = python() else { return };
+    let Some(interp) = &python() else { return };
     let dir = tmp_dir("attr_v1_ainfo");
     let path = dir.join("attr_v1_ainfo.h5");
     py(
@@ -1464,7 +1450,7 @@ fn a_version_1_header_never_reads_attribute_info() {
 /// listing but not the object: libhdf5 opens the dataset and reads its data.
 #[test]
 fn an_attribute_whose_committed_type_does_not_resolve_fails_only_the_attributes() {
-    let Some(interp) = python() else { return };
+    let Some(interp) = &python() else { return };
     let dir = tmp_dir("attr_bad_committed");
     let path = dir.join("attr_bad_committed.h5");
     let view = py(
@@ -1514,7 +1500,7 @@ fn an_attribute_whose_committed_type_does_not_resolve_fails_only_the_attributes(
 /// type's header in its heap record, as a compact one does in its message.
 #[test]
 fn a_dense_attribute_reads_its_committed_type() {
-    let Some(interp) = python() else { return };
+    let Some(interp) = &python() else { return };
     let dir = tmp_dir("attr_dense_committed");
     let path = dir.join("attr_dense_committed.h5");
     py(

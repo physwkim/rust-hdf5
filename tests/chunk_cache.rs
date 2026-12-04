@@ -6,6 +6,8 @@
 //! also checks the flush-time error in 1.14.6 and 2.0); everything this
 //! crate writes is read back by both.
 
+pub mod common;
+
 use std::path::{Path, PathBuf};
 
 use rust_hdf5::format::messages::filter::{Filter, FilterPipeline, FILTER_LZF};
@@ -14,10 +16,6 @@ use rust_hdf5::{FileLocking, H5File};
 
 const FIXTURE: &str = "tests/fixtures/chunk_cache.h5";
 const VLEN_FIXTURE: &str = "tests/fixtures/vlen_string_slab.h5";
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 
 fn tmp(label: &str) -> PathBuf {
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -32,20 +30,12 @@ fn tmp(label: &str) -> PathBuf {
 /// What `script` prints for `path` under each installed libhdf5, one line
 /// per interpreter.
 fn libhdf5(path: &Path, script: &str) -> Vec<String> {
-    PYTHONS
+    common::pythons("the libhdf5 check")
         .iter()
-        .filter(|py| Path::new(py).exists())
         .map(|py| {
-            let out = std::process::Command::new("timeout")
-                .args(["15", py, "-I", "-c", script, path.to_str().unwrap()])
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{py}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8(out.stdout).unwrap().trim().to_string()
+            common::run_python(py, |c| c.args(["-c", script, path.to_str().unwrap()]))
+                .trim()
+                .to_string()
         })
         .collect()
 }
@@ -207,19 +197,11 @@ fn a_write_larger_than_the_cache_places_its_chunks_as_libhdf5_does() {
         .unwrap();
     file.close().unwrap();
 
-    for py in PYTHONS.iter().filter(|py| Path::new(py).exists()) {
-        let out = std::process::Command::new("timeout")
-            .args(["60", py, "-I", "-c", SAME_AS_ONE_WRITE])
-            .args([&path, &theirs])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let got = String::from_utf8(out.stdout).unwrap();
-        assert_eq!(got.trim(), "big1d=True;big2d=True", "{py}");
+    for py in common::pythons("the libhdf5 check") {
+        let got = common::run_python(&py, |c| {
+            c.args(["-c", SAME_AS_ONE_WRITE]).args([&path, &theirs])
+        });
+        assert_eq!(got.trim(), "big1d=True;big2d=True", "{}", py.display());
     }
     std::fs::remove_file(&path).ok();
     std::fs::remove_file(&theirs).ok();

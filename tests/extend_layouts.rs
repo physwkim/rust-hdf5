@@ -7,26 +7,14 @@
 //! and by libhdf5 1.14.6 and 2.0, which must hold what libhdf5's own change
 //! leaves (`fixtures/gen_extend_layouts.py`).
 
+pub mod common;
+
 use std::path::{Path, PathBuf};
 
 use rust_hdf5::format::messages::external_file_list::UNLIMITED;
 use rust_hdf5::H5File;
 
 const EXPECTED: &str = include_str!("fixtures/extend_layouts.txt");
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
-
-/// Whether `py` is here to run its libhdf5 check; stderr says when it is not.
-fn present(py: &str) -> bool {
-    let here = std::path::Path::new(py).exists();
-    if !here {
-        eprintln!("skipping {py}: not present");
-    }
-    here
-}
-
 /// libhdf5's answer for `case`: whether the call succeeds, and the shape and
 /// the values the closed file holds.
 fn expected(case: &str) -> (bool, String) {
@@ -65,20 +53,14 @@ fn libhdf5_held(path: &Path, name: &str) -> Vec<String> {
          with h5py.File(sys.argv[1], 'r') as f:\n\
          \x20   d = f[sys.argv[2]]\n\
          \x20   print('x'.join(map(str, d.shape)), ','.join(map(str, d[...].ravel().tolist())))\n";
-    PYTHONS
-        .iter()
-        .filter(|py| present(py))
+    common::pythons("the libhdf5 read-back")
+        .into_iter()
         .map(|py| {
-            let out = std::process::Command::new("timeout")
-                .args(["15", py, "-I", "-c", script, path.to_str().unwrap(), name])
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{py}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            String::from_utf8(out.stdout).unwrap().trim().to_string()
+            common::run_python(&py, |c| {
+                c.args(["-c", script, path.to_str().unwrap(), name])
+            })
+            .trim()
+            .to_string()
         })
         .collect()
 }

@@ -109,6 +109,8 @@ pub mod mapped;
 pub mod named_datatype;
 pub(crate) mod path;
 pub mod swmr;
+#[cfg(test)]
+mod test_python;
 pub mod types;
 
 pub use attribute::{AttrShape, H5Attribute};

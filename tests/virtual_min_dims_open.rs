@@ -11,13 +11,11 @@
 //! crate reads as 1.14.6. Fixture from
 //! `fixtures/gen_virtual_min_dims_open.py`.
 
+pub mod common;
+
 use rust_hdf5::H5File;
 
 const FIXTURE: &str = "tests/fixtures/virtual_min_dims_open.h5";
-const PINNED_PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-];
 
 struct Scratch(std::path::PathBuf);
 
@@ -146,14 +144,7 @@ fn a_virtual_extent_short_of_a_bounded_mapping_does_not_open() {
     reads_rows(&file, "after read-write");
     drop(file);
 
-    let py = std::env::var("RUST_HDF5_TEST_PYTHON").ok().or_else(|| {
-        PINNED_PYTHONS
-            .iter()
-            .find(|p| std::path::Path::new(p).exists())
-            .map(|p| p.to_string())
-    });
-    let Some(py) = py else {
-        eprintln!("skipping the libhdf5 read-back: no pinned python present");
+    let Some(py) = common::pythons("the libhdf5 read-back").into_iter().next() else {
         return;
     };
     let script = format!(
@@ -170,14 +161,5 @@ fn a_virtual_extent_short_of_a_bounded_mapping_does_not_open() {
          \x20   assert f['rows'][6, 10] == 610\n",
         copy.0.display()
     );
-    let status = std::process::Command::new(&py)
-        .arg("-I")
-        .arg("-c")
-        .arg(&script)
-        .status()
-        .expect("failed to spawn python");
-    assert!(
-        status.success(),
-        "libhdf5 read-back of the closed copy failed"
-    );
+    common::run_python(&py, |c| c.arg("-c").arg(&script));
 }

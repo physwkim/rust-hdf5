@@ -8,27 +8,14 @@
 //! `fixtures/reference_holders.txt` holds, both from
 //! `fixtures/gen_reference_holders.py`; 1.14.6 and 2.0 agree.
 
+pub mod common;
+
 use std::path::{Path, PathBuf};
 
 use rust_hdf5::format::messages::datatype::DatatypeMessage;
 use rust_hdf5::{H5Dataset, H5File, Hyperslab, Reference, RegularHyperslab, Selection};
 
 const PLAN: &str = include_str!("fixtures/reference_holders.txt");
-
-/// libhdf5 1.14.6, then 2.0; one that is absent is skipped.
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
-
-/// Whether `py` is here to run its libhdf5 check; stderr says when it is not.
-fn present(py: &str) -> bool {
-    let here = std::path::Path::new(py).exists();
-    if !here {
-        eprintln!("skipping {py}: not present");
-    }
-    here
-}
 
 fn plan(case: &str) -> Vec<&'static str> {
     let prefix = format!("{case}: ");
@@ -162,28 +149,20 @@ fn build(case: &str, path: &Path) {
 }
 
 /// `describe(path)` of the generator under each installed libhdf5.
-fn describe(path: &Path) -> Vec<(&'static str, Vec<String>)> {
+fn describe(path: &Path) -> Vec<(String, Vec<String>)> {
     let script = "import sys\n\
          sys.dont_write_bytecode = True\n\
          sys.path.insert(0, 'tests/fixtures')\n\
          from gen_reference_holders import describe\n\
          print('\\n'.join(describe(sys.argv[1])))\n";
-    PYTHONS
+    common::pythons("the libhdf5 reference check")
         .iter()
-        .filter(|py| present(py))
-        .map(|&py| {
-            let out = std::process::Command::new("timeout")
-                .args(["15", py, "-I", "-c", script])
-                .arg(path)
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{py}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let lines = String::from_utf8(out.stdout).unwrap();
-            (py, lines.lines().map(str::to_string).collect())
+        .map(|py| {
+            let lines = common::run_python(py, |c| c.args(["-c", script]).arg(path));
+            (
+                py.display().to_string(),
+                lines.lines().map(str::to_string).collect(),
+            )
         })
         .collect()
 }

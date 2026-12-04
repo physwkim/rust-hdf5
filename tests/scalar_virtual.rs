@@ -6,13 +6,11 @@
 //! read-only, read-write and from a file the builder makes, and libhdf5
 //! 1.14.6 and 2.0 read the crate's files the same.
 
+pub mod common;
+
 use rust_hdf5::{H5File, Hyperslab, RegularHyperslab, Selection};
 
 const FIXTURE: &str = "tests/fixtures/scalar_virtual.h5";
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 const EXPECTED: [(&str, &[i32]); 7] = [
     ("vds", &[7]),
     ("vds_cast", &[-3]),
@@ -68,23 +66,9 @@ fn libhdf5_reads(path: &std::path::Path) {
             .collect::<Vec<_>>()
             .join(", ")
     );
-    for py in PYTHONS {
-        if !std::path::Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
-        let out = std::process::Command::new(py)
-            .args(["-I", "-c", script])
-            .arg(path)
-            .args(&names)
-            .output()
-            .expect("failed to spawn python");
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert_eq!(String::from_utf8(out.stdout).unwrap(), want, "{py}");
+    for py in common::pythons("the libhdf5 read-back") {
+        let out = common::run_python(&py, |c| c.args(["-c", script]).arg(path).args(&names));
+        assert_eq!(out, want, "{}", py.display());
     }
 }
 

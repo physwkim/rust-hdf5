@@ -4,13 +4,11 @@
 //! empty (`fixtures/gen_point_selection_empty.py`). The crate refuses the
 //! caller's as a bad request and reads the stored one as libhdf5 does.
 
+pub mod common;
+
 use rust_hdf5::{H5File, Hdf5Error, PointSelection, Selection};
 
 const FIXTURE: &str = "tests/fixtures/point_selection_empty.h5";
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 const REFUSAL: &str = "elements not specified";
 
 struct Scratch(std::path::PathBuf);
@@ -56,21 +54,9 @@ fn a_point_read_of_no_points_is_refused_as_libhdf5_does() {
         other => panic!("{other:?}"),
     }
     assert_eq!(d.read_points::<i32>(&[vec![3]]).unwrap(), [3]);
-    for py in PYTHONS {
-        if !std::path::Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
-        let out = std::process::Command::new(py)
-            .args(["-I", "-c", LIBHDF5, FIXTURE])
-            .output()
-            .expect("failed to spawn python");
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let seen = String::from_utf8(out.stdout).unwrap();
+    for py in common::pythons("the libhdf5 check") {
+        let seen = common::run_python(&py, |c| c.args(["-c", LIBHDF5, FIXTURE]));
+        let py = py.display();
         let seen: Vec<&str> = seen.lines().collect();
         assert!(
             seen[0].to_lowercase().contains(REFUSAL),

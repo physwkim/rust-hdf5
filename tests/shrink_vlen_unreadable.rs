@@ -7,14 +7,12 @@
 //! (`fixtures/gen_shrink_vlen_unreadable.py`) hold one dataset per chunk
 //! index; libhdf5 1.14.6 and 2.0 shrink each of them.
 
+pub mod common;
+
 use std::path::{Path, PathBuf};
 
 use rust_hdf5::H5File;
 
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 const NAMES: [&str; 4] = ["v1", "ea", "fa", "bt2"];
 
 /// `bt2` is 4 x 16; the others are 16 long. Every shrink is of the last
@@ -80,23 +78,16 @@ fn shrink(fixture: &str, steps: &[u64]) -> PathBuf {
         assert_eq!(read_row(&file, name, 6, 10), [""; 10], "{name}");
     }
     file.close().unwrap();
-    for py in PYTHONS.iter().filter(|py| Path::new(py).exists()) {
+    for py in common::pythons("the libhdf5 shrink read-back") {
         const SCRIPT: &str = "import h5py, sys\n\
             with h5py.File(sys.argv[1], 'r') as f:\n\
             \x20   print(' '.join(f'{k}={f[k].shape[-1]}:{sorted(set(f[k][..., 6:].ravel().tolist()))}' for k in ('v1', 'ea', 'fa', 'bt2')))\n";
-        let out = std::process::Command::new("timeout")
-            .args(["15", py, "-I", "-c", SCRIPT, path.to_str().unwrap()])
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+        let out = common::run_python(&py, |c| c.args(["-c", SCRIPT, path.to_str().unwrap()]));
         assert_eq!(
-            String::from_utf8(out.stdout).unwrap().trim(),
+            out.trim(),
             "v1=16:[b''] ea=16:[b''] fa=16:[b''] bt2=16:[b'']",
-            "{py}"
+            "{}",
+            py.display()
         );
     }
     path

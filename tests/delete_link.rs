@@ -3,28 +3,16 @@
 //! reopen kept by its bytes — it is removed without being followed.
 //! Fixtures and checks come from h5py, as in `reopen_preserves_unmodelled`.
 
+pub mod common;
+
 use rust_hdf5::format::checksum::checksum_metadata;
 use rust_hdf5::format::messages::MSG_LINK;
 use rust_hdf5::format::object_header::ObjectHeader;
 use rust_hdf5::format::superblock::SuperblockV2V3;
 use rust_hdf5::{DatatypeMessage, H5File, LibverBound};
 
-const PINNED_PYTHON: &str = "/home/stevek/micromamba/envs/tomo/bin/python";
-
-fn python() -> Option<&'static str> {
-    static PY: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
-    PY.get_or_init(|| {
-        let candidate = std::env::var("RUST_HDF5_TEST_PYTHON")
-            .or_else(|_| std::env::var("RUST_HDF5_ORACLE_PYTHON"))
-            .unwrap_or_else(|_| PINNED_PYTHON.to_string());
-        if std::path::Path::new(&candidate).exists() {
-            Some(candidate)
-        } else {
-            eprintln!("skipping h5py fixture test: {candidate} not present");
-            None
-        }
-    })
-    .as_deref()
+fn python() -> Option<std::path::PathBuf> {
+    common::pythons("h5py fixture test").into_iter().next()
 }
 
 fn tmp_dir(name: &str) -> std::path::PathBuf {
@@ -40,18 +28,13 @@ fn tmp_dir(name: &str) -> std::path::PathBuf {
     dir
 }
 
-fn py_run(py: &str, file: &std::path::Path, body: &str) {
+fn py_run(py: &std::path::Path, file: &std::path::Path, body: &str) {
     let script = format!(
         "import h5py, numpy as np\nFILE = r'{}'\n{}\n",
         file.display(),
         body
     );
-    let status = std::process::Command::new(py)
-        .arg("-c")
-        .arg(&script)
-        .status()
-        .expect("failed to spawn python");
-    assert!(status.success(), "python step failed");
+    common::run_python(py, |c| c.arg("-c").arg(&script));
 }
 
 /// A committed datatype's last name takes the type with it, unless a dataset
@@ -86,7 +69,7 @@ fn a_committed_datatype_name_is_deleted() {
             file.close().unwrap();
         }
         py_run(
-            py,
+            &py,
             &path,
             "with h5py.File(FILE, 'r') as f:\n\
              \x20   assert sorted(f) == ['d'], sorted(f)\n\
@@ -113,7 +96,7 @@ fn every_kind_of_reopened_link_is_deleted() {
         let dir = tmp_dir(&format!("reopened_{libver}"));
         let path = dir.join("f.h5");
         py_run(
-            py,
+            &py,
             &path,
             &format!(
                 "with h5py.File(FILE, 'w', libver='{libver}') as f:\n\
@@ -138,7 +121,7 @@ fn every_kind_of_reopened_link_is_deleted() {
             file.close().unwrap();
         }
         py_run(
-            py,
+            &py,
             &path,
             "with h5py.File(FILE, 'r') as f:\n\
              \x20   assert sorted(f) == ['d'], sorted(f)\n\
@@ -188,7 +171,7 @@ fn a_link_made_this_session_is_deleted() {
         file.close().unwrap();
     }
     py_run(
-        py,
+        &py,
         &path,
         "with h5py.File(FILE, 'r') as f:\n\
          \x20   assert sorted(f) == ['d'], sorted(f)\n\
@@ -239,7 +222,7 @@ fn a_kept_link_is_deleted_only_when_its_bytes_are_all_it_holds() {
     let dir = tmp_dir("kept");
     let path = dir.join("f.h5");
     py_run(
-        py,
+        &py,
         &path,
         "with h5py.File(FILE, 'w', libver='latest') as f:\n\
          \x20   f['ud'] = h5py.ExternalLink('elsewhere.h5', '/x')\n\
@@ -266,7 +249,7 @@ fn a_kept_link_is_deleted_only_when_its_bytes_are_all_it_holds() {
         file.close().unwrap();
     }
     py_run(
-        py,
+        &py,
         &path,
         "with h5py.File(FILE, 'r') as f:\n\
          \x20   assert sorted(f) == ['g', 'pres', 'ud'], sorted(f)\n\
@@ -287,7 +270,7 @@ fn links_libhdf5_deleted_from_dense_storage_stay_deleted() {
     let dir = tmp_dir("dense_deleted");
     let path = dir.join("f.h5");
     py_run(
-        py,
+        &py,
         &path,
         "with h5py.File(FILE, 'w', libver='latest') as f:\n\
          \x20   g = f.create_group('g')\n\
@@ -307,7 +290,7 @@ fn links_libhdf5_deleted_from_dense_storage_stay_deleted() {
         file.close().unwrap();
     }
     py_run(
-        py,
+        &py,
         &path,
         "with h5py.File(FILE, 'r') as f:\n\
          \x20   names = sorted(f['g'])\n\

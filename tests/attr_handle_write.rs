@@ -8,14 +8,14 @@
 //! libhdf5 1.14.6 and 2.0, as the same writes through their `H5Awrite`
 //! leave it (`fixtures/gen_attr_handle_write.py`).
 
+pub mod common;
+
+use std::path::{Path, PathBuf};
+
 use rust_hdf5::H5File;
 
 const FIXTURE: &str = "tests/fixtures/attr_handle_write.h5";
 const GEN: &str = "tests/fixtures/gen_attr_handle_write.py";
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 
 struct Scratch(std::path::PathBuf);
 
@@ -37,36 +37,27 @@ impl Drop for Scratch {
     }
 }
 
-fn python(py: &str, args: &[&str]) -> String {
-    let out = std::process::Command::new("timeout")
-        .args(["15", py, "-I", GEN])
-        .args(args)
-        .output()
-        .expect("failed to spawn python");
-    assert!(
-        out.status.success(),
-        "{py} {args:?}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap()
+fn python(py: &Path, args: &[&str]) -> String {
+    common::run_python(py, |c| c.arg(GEN).args(args))
 }
 
 /// `ours`'s `objects` read under each libhdf5 as its own `write` leaves a
 /// copy of `fixture`.
 fn twins(fixture: &str, write: &str, ours: &Scratch, objects: &[&str]) {
-    for py in PYTHONS {
-        if !std::path::Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
+    for py in common::pythons("the libhdf5 check") {
         let theirs = Scratch::copy(fixture, "theirs");
-        python(py, &[write, theirs.0.to_str().unwrap()]);
+        python(&py, &[write, theirs.0.to_str().unwrap()]);
         let describe = |path: &Scratch| {
             let mut args = vec!["describe", path.0.to_str().unwrap()];
             args.extend(objects);
-            python(py, &args)
+            python(&py, &args)
         };
-        assert_eq!(describe(ours), describe(&theirs), "{py} {fixture}");
+        assert_eq!(
+            describe(ours),
+            describe(&theirs),
+            "{} {fixture}",
+            py.display()
+        );
     }
 }
 
@@ -202,30 +193,35 @@ fn a_handle_write_converts_into_a_vax_float() {
         }
         drop(file);
 
-        let [v1_14, v2_0] = PYTHONS;
-        if !std::path::Path::new(v1_14).exists() {
-            eprintln!("skipping {v1_14}: not present");
+        let pythons: Vec<(PathBuf, String)> = common::pythons("the libhdf5 check")
+            .into_iter()
+            .map(|py| {
+                let version = common::libhdf5_version(&py);
+                (py, version)
+            })
+            .collect();
+        let Some((v1_14, _)) = pythons.iter().find(|(_, v)| v.starts_with("1.14.")) else {
+            eprintln!("skipping the VAX write check: no libhdf5 1.14 interpreter");
             continue;
-        }
+        };
         let theirs = Scratch::copy(fixture, "theirs");
         python(v1_14, &["write-vax", theirs.0.to_str().unwrap()]);
-        for py in PYTHONS {
-            if !std::path::Path::new(py).exists() {
-                eprintln!("skipping {py}: not present");
-                continue;
-            }
+        for (py, _) in &pythons {
             let describe =
                 |path: &Scratch| python(py, &["describe", path.0.to_str().unwrap(), "host"]);
-            assert_eq!(describe(&ours), describe(&theirs), "{py} {fixture}");
+            assert_eq!(
+                describe(&ours),
+                describe(&theirs),
+                "{} {fixture}",
+                py.display()
+            );
         }
-        if std::path::Path::new(v2_0).exists() {
+        for (v2_0, _) in pythons.iter().filter(|(_, v)| v.starts_with("2.")) {
             let theirs = Scratch::copy(fixture, "theirs_2_0");
             python(v2_0, &["write-vax", theirs.0.to_str().unwrap()]);
             let describe =
                 |path: &Scratch| python(v2_0, &["describe", path.0.to_str().unwrap(), "host"]);
             assert_ne!(describe(&ours), describe(&theirs), "{fixture}");
-        } else {
-            eprintln!("skipping {v2_0}: not present");
         }
     }
 }

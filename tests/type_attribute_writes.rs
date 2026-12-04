@@ -5,7 +5,7 @@
 //! file as libhdf5's own session leaves it. Fixtures from
 //! `fixtures/gen_type_attribute_writes.py`.
 
-mod common;
+pub mod common;
 
 use std::path::{Path, PathBuf};
 

@@ -10,13 +10,11 @@
 
 #![cfg(feature = "deflate")]
 
+pub mod common;
+
 use rust_hdf5::swmr::SwmrFileWriter;
 use rust_hdf5::{FileLocking, FilterPipeline, H5File, LibverBound};
 
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 const STRINGS: [&str; 5] = ["a", "bb", "c", "dd", "e"];
 const NAMES: [&str; 5] = ["five", "one", "empty", "app", "app_z"];
 
@@ -80,37 +78,25 @@ for name in sys.argv[2:]:
         print(name, type(e).__name__, e)
 "#;
 
-fn python(py: &str, script: &str, path: &str, names: &[&str]) -> String {
-    let out = std::process::Command::new(py)
-        .args(["-I", "-c", script, path])
-        .args(names)
-        .output()
-        .expect("failed to spawn python");
-    assert!(
-        out.status.success(),
-        "{py} {path}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap()
+fn python(py: &std::path::Path, script: &str, path: &str, names: &[&str]) -> String {
+    common::run_python(py, |c| c.args(["-c", script, path]).args(names))
 }
 
 /// `ours` stores what `fixture` stores and every present libhdf5 reads the
 /// two alike.
 fn assert_twins(ours: &str, fixture: &str, names: &[&str]) {
-    for py in PYTHONS {
-        if !std::path::Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
+    for py in common::pythons("the libhdf5 check") {
         assert_eq!(
-            python(py, DESCRIBE, ours, names),
-            python(py, DESCRIBE, fixture, names),
-            "{py} on {fixture}"
+            python(&py, DESCRIBE, ours, names),
+            python(&py, DESCRIBE, fixture, names),
+            "{} on {fixture}",
+            py.display()
         );
         assert_eq!(
-            python(py, READ, ours, names).replace(ours, fixture),
-            python(py, READ, fixture, names),
-            "{py} on {fixture}"
+            python(&py, READ, ours, names).replace(ours, fixture),
+            python(&py, READ, fixture, names),
+            "{} on {fixture}",
+            py.display()
         );
     }
 }

@@ -9,14 +9,12 @@
 
 #![cfg(feature = "deflate")]
 
+pub mod common;
+
 use rust_hdf5::format::messages::datatype::DatatypeMessage;
 use rust_hdf5::{H5File, LibverBound};
 
 const FIXTURE: &str = "tests/fixtures/set_aside_shuffle.h5";
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 const NAMES: [&str; 4] = ["vstr", "vstr_deflate", "vbytes", "i4"];
 const STRINGS: [&str; 4] = ["a", "bb", "ccc", "dddd"];
 
@@ -45,18 +43,8 @@ with h5py.File(sys.argv[1], "r") as f:
         print(name, pline.hex(), masks, [x.tolist() if hasattr(x, "tolist") else x for x in d[()]])
 "#;
 
-fn describe(py: &str, path: &str) -> String {
-    let out = std::process::Command::new(py)
-        .args(["-I", "-c", DESCRIBE, path])
-        .args(NAMES)
-        .output()
-        .expect("failed to spawn python");
-    assert!(
-        out.status.success(),
-        "{py} on {path}: {}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    String::from_utf8(out.stdout).unwrap()
+fn describe(py: &std::path::Path, path: &str) -> String {
+    common::run_python(py, |c| c.args(["-c", DESCRIBE, path]).args(NAMES))
 }
 
 #[test]
@@ -104,15 +92,12 @@ fn a_set_aside_shuffle_is_stored_as_libhdf5_stores_it() {
     }
     drop(file);
 
-    for py in PYTHONS {
-        if !std::path::Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
+    for py in common::pythons("the libhdf5 check") {
         assert_eq!(
-            describe(py, ours.0.to_str().unwrap()),
-            describe(py, FIXTURE),
-            "{py}"
+            describe(&py, ours.0.to_str().unwrap()),
+            describe(&py, FIXTURE),
+            "{}",
+            py.display()
         );
     }
 }

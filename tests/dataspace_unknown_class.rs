@@ -8,16 +8,13 @@
 //! and again after a read-write session; the h5py read-back skips without an
 //! interpreter.
 
+pub mod common;
+
 use std::path::{Path, PathBuf};
 
 use rust_hdf5::{H5File, Hdf5Error};
 
 const FIXTURE: &str = "tests/fixtures/dataspace_unknown_class.h5";
-
-const TEST_PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 
 fn sorted(mut names: Vec<String>) -> Vec<String> {
     names.sort();
@@ -88,22 +85,8 @@ with h5py.File(sys.argv[1], "r") as f:
 "#;
 
 fn libhdf5_reads(path: &Path, added: &[&str]) {
-    for py in TEST_PYTHONS {
-        if !Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
-        let out = std::process::Command::new(py)
-            .args(["-I", "-c", LIBHDF5_READS])
-            .arg(path)
-            .args(added)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    for py in common::pythons("the h5py read-back") {
+        common::run_python(&py, |c| c.args(["-c", LIBHDF5_READS]).arg(path).args(added));
     }
 }
 

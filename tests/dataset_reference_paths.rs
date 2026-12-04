@@ -8,25 +8,14 @@
 //! rest is how libhdf5 reads `fixtures/dataset_reference_paths.h5`; both
 //! from `fixtures/gen_dataset_reference_paths.py`.
 
+pub mod common;
+
 use std::path::{Path, PathBuf};
 
 use rust_hdf5::{H5Dataset, H5File, Hdf5Error, Hyperslab, RegularHyperslab, Selection};
 
 const FIXTURE: &str = "tests/fixtures/dataset_reference_paths.h5";
 const PLAN: &str = include_str!("fixtures/dataset_reference_paths.txt");
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
-
-/// Whether `py` is here to run its libhdf5 check; stderr says when it is not.
-fn present(py: &str) -> bool {
-    let here = std::path::Path::new(py).exists();
-    if !here {
-        eprintln!("skipping {py}: not present");
-    }
-    here
-}
 
 /// The names libhdf5 tried for `kind`, each with whether it resolved.
 fn plan(kind: &str) -> Vec<(&'static str, bool)> {
@@ -174,28 +163,20 @@ fn layout(path: &Path) -> (H5File, Vec<(&'static str, H5Dataset)>) {
 }
 
 /// `describe(path)` of the generator under each installed libhdf5.
-fn describe(path: &Path) -> Vec<(&'static str, Vec<String>)> {
+fn describe(path: &Path) -> Vec<(String, Vec<String>)> {
     let script = "import sys\n\
          sys.dont_write_bytecode = True\n\
          sys.path.insert(0, 'tests/fixtures')\n\
          from gen_dataset_reference_paths import describe\n\
          print('\\n'.join(describe(sys.argv[1])))\n";
-    PYTHONS
-        .iter()
-        .filter(|py| present(py))
-        .map(|&py| {
-            let out = std::process::Command::new("timeout")
-                .args(["15", py, "-I", "-c", script])
-                .arg(path)
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{py}: {}",
-                String::from_utf8_lossy(&out.stderr)
-            );
-            let lines = String::from_utf8(out.stdout).unwrap();
-            (py, lines.lines().map(str::to_string).collect())
+    common::pythons("the libhdf5 check")
+        .into_iter()
+        .map(|py| {
+            let lines = common::run_python(&py, |c| c.args(["-c", script]).arg(path));
+            (
+                py.display().to_string(),
+                lines.lines().map(str::to_string).collect(),
+            )
         })
         .collect()
 }

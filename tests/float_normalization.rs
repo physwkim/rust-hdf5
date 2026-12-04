@@ -3,16 +3,13 @@
 //! both through a read-write session, read as libhdf5 1.14.6 and 2.0 convert
 //! them, and a typed write converts to them as libhdf5 does.
 
+pub mod common;
+
 use std::path::{Path, PathBuf};
 
 use rust_hdf5::{BitPad, DatatypeMessage, FloatNormalization, H5File};
 
 const FIXTURE: &str = "tests/fixtures/float_normalization.h5";
-
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
 
 const FLOATS: [&str; 4] = ["none4", "none8", "padded4", "padded_none4"];
 
@@ -52,22 +49,12 @@ fn bits(v: &[f64]) -> Vec<u64> {
 
 fn check_with_libhdf5(made: &Path) {
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures");
-    for python in PYTHONS {
-        if !Path::new(python).exists() {
-            eprintln!("skipping {python}: not present");
-            continue;
-        }
-        let out = std::process::Command::new("timeout")
-            .args(["60", python, "-I", "gen_float_normalization.py", "check"])
-            .arg(made)
-            .current_dir(&script)
-            .output()
-            .unwrap();
-        assert!(
-            out.status.success(),
-            "{python}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
+    for python in common::pythons("the libhdf5 check") {
+        common::run_python(&python, |c| {
+            c.args(["gen_float_normalization.py", "check"])
+                .arg(made)
+                .current_dir(&script)
+        });
     }
 }
 

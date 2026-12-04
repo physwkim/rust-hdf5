@@ -6,15 +6,11 @@
 //! 1.14.6 and 2.0 read the crate's values back through hdf5plugin's filter.
 #![cfg(all(feature = "blosc", feature = "deflate", feature = "zstd"))]
 
+pub mod common;
+
 use rust_hdf5::{BloscCompressor, BloscShuffle, FilterPipeline, H5File, LibverBound};
 
 const FIXTURE: &str = "tests/fixtures/blosc_codec_bytes.h5";
-const PYTHONS: [&str; 2] = [
-    "/home/stevek/micromamba/envs/tomo/bin/python",
-    "/home/stevek/micromamba/envs/h5py316/bin/python",
-];
-const PLUGINS: &str =
-    "/home/stevek/micromamba/envs/tomo/lib/python3.12/site-packages/hdf5plugin/plugins";
 
 /// Each dataset of the crate's file against the fixture's, by value.
 const CHECK: &str = r#"
@@ -113,23 +109,13 @@ fn blosc_compresses_as_c_blosc_1_21_6() {
     }
     drop(ours_file);
 
-    for py in PYTHONS {
-        if !std::path::Path::new(py).exists() {
-            eprintln!("skipping {py}: not present");
-            continue;
-        }
-        let out = std::process::Command::new(py)
-            .args(["-I", "-c", CHECK, ours.0.to_str().unwrap(), FIXTURE])
-            .args(&names)
-            .env("HDF5PLUGIN_PLUGINS", PLUGINS)
-            .output()
-            .expect("failed to spawn python");
-        assert!(
-            out.status.success(),
-            "{py}: {}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let out = String::from_utf8(out.stdout).unwrap();
+    for (py, plugins) in common::hdf5plugin_pythons("the libhdf5 check") {
+        let out = common::run_python(&py, |c| {
+            c.args(["-c", CHECK, ours.0.to_str().unwrap(), FIXTURE])
+                .args(&names)
+                .env("HDF5PLUGIN_PLUGINS", &plugins)
+        });
+        let py = py.display();
         let lines: Vec<&str> = out.lines().collect();
         assert_eq!(lines.len(), names.len(), "{py}");
         for (line, name) in lines.iter().zip(&names) {
