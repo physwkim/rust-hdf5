@@ -28,7 +28,7 @@ use crate::io::reader::{
     check_hyperslab_read, read_image_into_new, DatasetReadInfo, ExternalFileSegment, Hdf5Reader,
 };
 use crate::io::writer::{ChunkBytes, ChunkCreateProps, ChunkIndexKind};
-use crate::types::H5Type;
+use crate::types::{element_width, H5Type};
 
 // ---------------------------------------------------------------------------
 // DatasetBuilder
@@ -891,7 +891,7 @@ impl<T: H5Type> DatasetBuilder<T> {
             self.datatype_override.clone().unwrap_or_else(T::hdf5_type)
         };
         // Size one element from the on-disk datatype, not the carrier `T`. For
-        // the default path this equals `T::element_size()`; when a `datatype()`
+        // the default path this is `T::hdf5_type()`'s size; when a `datatype()`
         // override is set (N-bit, or a runtime `CompoundType`), the stored type
         // — not `T` — defines the element width, so the dataspace, the raw
         // allocation, and the `write_raw` length check all agree with the bytes
@@ -1617,7 +1617,7 @@ pub(crate) fn stored_image_mismatch(
 /// [`H5Dataset::read_raw_bytes`] hands over the image for the caller to
 /// decode member by member.
 ///
-/// `width` is the element size, already checked equal to `T::element_size()`.
+/// `width` is the element size, already checked equal to `size_of::<T>()`.
 pub(crate) fn read_host_image(
     out: &mut [MaybeUninit<u8>],
     datatype: &DatatypeMessage,
@@ -1668,6 +1668,7 @@ pub(crate) fn vlen_sequence_images<'a, T: H5Type>(
     items: &'a [&'a [T]],
 ) -> Result<Vec<std::borrow::Cow<'a, [u8]>>> {
     let base = T::hdf5_type();
+    let width = element_width::<T>()?;
     items
         .iter()
         .map(|item| {
@@ -1678,7 +1679,7 @@ pub(crate) fn vlen_sequence_images<'a, T: H5Type>(
             let host = unsafe {
                 std::slice::from_raw_parts(item.as_ptr() as *const u8, std::mem::size_of_val(*item))
             };
-            to_stored_byte_order(host, &base, T::element_size())
+            to_stored_byte_order(host, &base, width)
         })
         .collect()
 }
@@ -3776,12 +3777,11 @@ impl H5Dataset {
     /// `starts` and `counts` define the N-dimensional selection:
     /// `starts[d]` = first index along dim d, `counts[d]` = how many elements.
     pub fn read_slice<T: H5Type>(&self, starts: &[u64], counts: &[u64]) -> Result<Vec<T>> {
+        let width = element_width::<T>()?;
         let element_size = self.element_size();
-        if T::element_size() != element_size {
+        if width != element_size {
             return Err(Hdf5Error::TypeMismatch(format!(
-                "read type has element size {} but dataset has element size {}",
-                T::element_size(),
-                element_size,
+                "read type has element size {width} but dataset has element size {element_size}",
             )));
         }
         let starts_u64: Vec<u64> = starts.to_vec();
@@ -3799,15 +3799,9 @@ impl H5Dataset {
             // are touched once instead of being read into a byte buffer and
             // copied into a second one of the same size.
             read_image_into_new(count, |image| {
-                read_host_image(
-                    image,
-                    &info.datatype,
-                    T::element_size(),
-                    ReadDst::Fresh,
-                    |buf, dst| {
-                        Ok(found.read_slice_into(&view, &starts_u64, &counts_u64, buf, dst)?)
-                    },
-                )
+                read_host_image(image, &info.datatype, width, ReadDst::Fresh, |buf, dst| {
+                    Ok(found.read_slice_into(&view, &starts_u64, &counts_u64, buf, dst)?)
+                })
             })
         })
     }
@@ -3837,12 +3831,11 @@ impl H5Dataset {
         count: &[u64],
         block: &[u64],
     ) -> Result<Vec<T>> {
+        let width = element_width::<T>()?;
         let element_size = self.element_size();
-        if T::element_size() != element_size {
+        if width != element_size {
             return Err(Hdf5Error::TypeMismatch(format!(
-                "read type has element size {} but dataset has element size {}",
-                T::element_size(),
-                element_size,
+                "read type has element size {width} but dataset has element size {element_size}",
             )));
         }
         let hyperslab = crate::RegularHyperslab {
@@ -3867,7 +3860,7 @@ impl H5Dataset {
                 read_host_image(
                     image,
                     &found.info().datatype,
-                    T::element_size(),
+                    width,
                     ReadDst::Fresh,
                     |buf, _| Ok(found.read_hyperslab_into(&view, &hyperslab, buf)?),
                 )
@@ -3890,12 +3883,11 @@ impl H5Dataset {
     /// let picked: Vec<f64> = ds.read_points(&[vec![0, 0], vec![3, 4], vec![9, 9]]).unwrap();
     /// ```
     pub fn read_points<T: H5Type>(&self, points: &[Vec<u64>]) -> Result<Vec<T>> {
+        let width = element_width::<T>()?;
         let element_size = self.element_size();
-        if T::element_size() != element_size {
+        if width != element_size {
             return Err(Hdf5Error::TypeMismatch(format!(
-                "read type has element size {} but dataset has element size {}",
-                T::element_size(),
-                element_size,
+                "read type has element size {width} but dataset has element size {element_size}",
             )));
         }
         let points_u64: Vec<Vec<u64>> = points.iter().map(|p| p.to_vec()).collect();
@@ -3906,7 +3898,7 @@ impl H5Dataset {
                 read_host_image(
                     image,
                     &found.info().datatype,
-                    T::element_size(),
+                    width,
                     ReadDst::Fresh,
                     |buf, dst| Ok(found.read_points_into(&view, &points_u64, buf, dst)?),
                 )
@@ -4451,14 +4443,15 @@ impl H5Dataset {
     /// # Errors
     ///
     /// Returns an error if:
-    /// - The raw data size is not a multiple of `T::element_size()`.
+    /// - `T::element_size()` is not `size_of::<T>()`, or that is not the
+    ///   dataset's element size.
+    /// - The raw data size is not a multiple of `size_of::<T>()`.
     pub fn read_raw<T: H5Type>(&self) -> Result<Vec<T>> {
+        let width = element_width::<T>()?;
         let element_size = self.element_size();
-        if T::element_size() != element_size {
+        if width != element_size {
             return Err(Hdf5Error::TypeMismatch(format!(
-                "read type has element size {} but dataset has element size {}",
-                T::element_size(),
-                element_size,
+                "read type has element size {width} but dataset has element size {element_size}",
             )));
         }
         self.read_with(|reader, name| {
@@ -4468,24 +4461,20 @@ impl H5Dataset {
             let view = found.read_view()?;
             let total =
                 crate::format::bytes::to_usize(Hdf5Reader::raw_size_of(info, view.dims(info)))?;
-            if !total.is_multiple_of(T::element_size()) {
+            if !total.is_multiple_of(width) {
                 return Err(Hdf5Error::TypeMismatch(format!(
                     "raw data size {total} is not a multiple of element size {}",
-                    T::element_size(),
+                    width,
                 )));
             }
 
             // The image is read into the vector this returns, so the
             // bytes are touched once rather than being zeroed, read, and
             // then copied into a second buffer of the same size.
-            read_image_into_new(total / T::element_size(), |image| {
-                read_host_image(
-                    image,
-                    datatype,
-                    T::element_size(),
-                    ReadDst::Fresh,
-                    |buf, dst| Ok(found.read_raw_into(&view, buf, dst)?),
-                )
+            read_image_into_new(total / width, |image| {
+                read_host_image(image, datatype, width, ReadDst::Fresh, |buf, dst| {
+                    Ok(found.read_raw_into(&view, buf, dst)?)
+                })
             })
         })
     }
@@ -4706,9 +4695,10 @@ impl H5Dataset {
     /// Read the whole dataset into a caller-provided buffer, with no allocation.
     ///
     /// `out` must have exactly `product(dims)` elements (the dataset's element
-    /// count) and `T::element_size()` must match the dataset's on-disk element
-    /// size, otherwise an error is returned and `out` is left unspecified. The
-    /// zero-copy counterpart of [`read_raw`](Self::read_raw): the bytes are read
+    /// count) and `size_of::<T>()`, which `T::element_size()` must equal, must
+    /// match the dataset's on-disk element size, otherwise an error is returned
+    /// and `out` is left unspecified. The zero-copy counterpart of
+    /// [`read_raw`](Self::read_raw): the bytes are read
     /// straight into `out` rather than into a fresh `Vec`, so a pinned /
     /// page-locked host buffer can be filled in one pass and DMA'd to a GPU
     /// without the extra staging copy a `read_raw` + copy-into-pinned would
@@ -4725,20 +4715,17 @@ impl H5Dataset {
     /// ds.read_raw_into(&mut buf).unwrap();
     /// ```
     pub fn read_raw_into<T: H5Type>(&self, out: &mut [T]) -> Result<()> {
+        let width = element_width::<T>()?;
         let element_size = self.element_size();
-        if T::element_size() != element_size {
+        if width != element_size {
             return Err(Hdf5Error::TypeMismatch(format!(
-                "read type has element size {} but dataset has element size {}",
-                T::element_size(),
-                element_size,
+                "read type has element size {width} but dataset has element size {element_size}",
             )));
         }
-        // Safety: `T: H5Type` is a `Copy` POD numeric with a defined
-        // byte representation; every bit pattern the read writes is a
-        // valid `T`. The byte view borrows `out` exclusively for this
-        // call, and `out.len() * element_size` cannot overflow because
-        // it is the byte length of an existing slice (<= isize::MAX).
-        let byte_len = out.len() * T::element_size();
+        // Safety: any `size_of::<T>()` bytes are a valid `T` (`H5Type`'s
+        // contract), so whatever the read stores leaves `out` valid. The
+        // view is `out`'s own extent and borrows it exclusively for this call.
+        let byte_len = size_of_val(out);
         let bytes = unsafe {
             std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut MaybeUninit<u8>, byte_len)
         };
@@ -4748,7 +4735,7 @@ impl H5Dataset {
             read_host_image(
                 bytes,
                 &found.info().datatype,
-                T::element_size(),
+                width,
                 ReadDst::Reused,
                 |buf, dst| Ok(found.read_raw_into(&view, buf, dst)?),
             )
@@ -4758,8 +4745,9 @@ impl H5Dataset {
     /// Read a hyperslab into a caller-provided buffer, with no allocation.
     ///
     /// `out` must have exactly `product(counts)` elements and
-    /// `T::element_size()` must match the dataset's element size. The zero-copy
-    /// counterpart of [`read_slice`](Self::read_slice) and the slice analogue of
+    /// `size_of::<T>()`, which `T::element_size()` must equal, must match the
+    /// dataset's element size. The zero-copy counterpart of
+    /// [`read_slice`](Self::read_slice) and the slice analogue of
     /// [`read_raw_into`](Self::read_raw_into): only chunks overlapping the
     /// selection are read, and the selected bytes land directly in `out` — the
     /// entry point for reading one frame / block straight into a pinned host
@@ -4780,19 +4768,17 @@ impl H5Dataset {
         starts: &[u64],
         counts: &[u64],
     ) -> Result<()> {
+        let width = element_width::<T>()?;
         let element_size = self.element_size();
-        if T::element_size() != element_size {
+        if width != element_size {
             return Err(Hdf5Error::TypeMismatch(format!(
-                "read type has element size {} but dataset has element size {}",
-                T::element_size(),
-                element_size,
+                "read type has element size {width} but dataset has element size {element_size}",
             )));
         }
         let starts_u64: Vec<u64> = starts.to_vec();
         let counts_u64: Vec<u64> = counts.to_vec();
-        // Safety: see `read_raw_into` — `T: H5Type` POD, exclusive
-        // borrow of `out`, byte length within bounds.
-        let byte_len = out.len() * T::element_size();
+        // Safety: as `read_raw_into`'s.
+        let byte_len = size_of_val(out);
         let bytes = unsafe {
             std::slice::from_raw_parts_mut(out.as_mut_ptr() as *mut MaybeUninit<u8>, byte_len)
         };
@@ -4802,7 +4788,7 @@ impl H5Dataset {
             read_host_image(
                 bytes,
                 &found.info().datatype,
-                T::element_size(),
+                width,
                 ReadDst::Reused,
                 |buf, dst| Ok(found.read_slice_into(&view, &starts_u64, &counts_u64, buf, dst)?),
             )

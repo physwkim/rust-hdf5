@@ -24,7 +24,7 @@ const READS: [(&str, &[u64], &[u64]); 4] = [
 #[repr(transparent)]
 struct Xyz([u8; 24]);
 
-impl H5Type for Xyz {
+unsafe impl H5Type for Xyz {
     fn hdf5_type() -> DatatypeMessage {
         let member = |name: &str, offset, datatype| CompoundMember {
             name: name.into(),

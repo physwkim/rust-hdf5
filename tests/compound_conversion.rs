@@ -38,7 +38,7 @@ struct Xy {
     y: f64,
 }
 
-impl H5Type for Xy {
+unsafe impl H5Type for Xy {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::Compound {
             size: 16,
@@ -61,7 +61,7 @@ struct Xyz {
     pad: [u8; 6],
 }
 
-impl H5Type for Xyz {
+unsafe impl H5Type for Xyz {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::Compound {
             size: 24,
@@ -85,7 +85,7 @@ struct Outer {
     pad: [u8; 6],
 }
 
-impl H5Type for Outer {
+unsafe impl H5Type for Outer {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::Compound {
             size: 24,

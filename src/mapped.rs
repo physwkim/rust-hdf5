@@ -46,7 +46,7 @@ pub enum ViewRefusal {
     /// `T` is not as wide as the stored element, so a `&[T]` over the stored
     /// bytes would not be this dataset's elements.
     ElementSize {
-        /// `T::element_size()`.
+        /// `size_of::<T>()`.
         view: usize,
         /// The width the datatype message declares.
         stored: usize,
@@ -140,6 +140,7 @@ pub(crate) fn view<T: H5Type>(
     if let ViewRange::Slab { starts, counts } = range {
         crate::format::selection::check_hyperslab(&src.dims, starts, counts)?;
     }
+    crate::types::element_width::<T>()?;
     weigh(src, range).map_err(crate::Hdf5Error::NotViewable)
 }
 
@@ -156,7 +157,7 @@ fn weigh<T: H5Type>(
         ViewStorage::Elsewhere(what) => return Err(ViewRefusal::Layout(what)),
     };
 
-    let width = T::element_size();
+    let width = size_of::<T>();
     let stored = src.datatype.element_size() as usize;
     if width != stored {
         return Err(ViewRefusal::ElementSize {

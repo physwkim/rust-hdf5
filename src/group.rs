@@ -726,10 +726,10 @@ impl H5Group {
 
     /// Add (or replace) a numeric scalar attribute on this group.
     pub fn set_attr_numeric<T: H5Type>(&self, name: &str, value: &T) -> Result<()> {
-        let es = T::element_size();
-        // Safety: `T: H5Type` is a `Copy` numeric primitive whose byte
-        // representation is exactly `element_size()` wide.
-        let raw = unsafe { std::slice::from_raw_parts(value as *const T as *const u8, es) };
+        // Safety: `T: H5Type` is a `Copy` numeric primitive; the view is
+        // `value`'s own extent.
+        let raw =
+            unsafe { std::slice::from_raw_parts(value as *const T as *const u8, size_of::<T>()) };
         self.add_attr(AttributeMessage::scalar_numeric(
             name,
             T::hdf5_type(),
@@ -784,10 +784,11 @@ impl H5Group {
                 values.len()
             )));
         }
-        let es = T::element_size();
-        // Safety: `T: H5Type` is a `Copy` POD numeric whose byte width is `es`.
-        let raw =
-            unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, values.len() * es) };
+        // Safety: `T: H5Type` is a `Copy` POD numeric; the view is `values`'
+        // own extent.
+        let raw = unsafe {
+            std::slice::from_raw_parts(values.as_ptr() as *const u8, size_of_val(values))
+        };
         let dims: Vec<u64> = shape.to_vec();
         self.add_attr(AttributeMessage::array_numeric(
             name,

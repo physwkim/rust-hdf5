@@ -46,7 +46,7 @@ struct Be {
     e: u8,
 }
 
-impl H5Type for Be {
+unsafe impl H5Type for Be {
     fn hdf5_type() -> DatatypeMessage {
         compound(
             24,
@@ -106,7 +106,7 @@ struct Xyz {
     z: i16,
 }
 
-impl H5Type for Xyz {
+unsafe impl H5Type for Xyz {
     fn hdf5_type() -> DatatypeMessage {
         compound(
             24,
@@ -151,7 +151,7 @@ struct Xy {
     y: f64,
 }
 
-impl H5Type for Xy {
+unsafe impl H5Type for Xy {
     fn hdf5_type() -> DatatypeMessage {
         compound(
             16,

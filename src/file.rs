@@ -756,8 +756,8 @@ impl H5File {
     /// Add a numeric attribute to the file (root group).
     pub fn set_attr_numeric<T: crate::types::H5Type>(&self, name: &str, value: &T) -> Result<()> {
         use crate::format::messages::attribute::AttributeMessage;
-        let es = T::element_size();
-        let raw = unsafe { std::slice::from_raw_parts(value as *const T as *const u8, es) };
+        let raw =
+            unsafe { std::slice::from_raw_parts(value as *const T as *const u8, size_of::<T>()) };
         let attr = AttributeMessage::scalar_numeric(name, T::hdf5_type(), raw.to_vec());
         let inner = borrow_inner(&self.inner)?;
         match &*inner {
@@ -848,10 +848,11 @@ impl H5File {
                 values.len()
             )));
         }
-        let es = T::element_size();
-        // Safety: `T: H5Type` is a `Copy` POD numeric whose byte width is `es`.
-        let raw =
-            unsafe { std::slice::from_raw_parts(values.as_ptr() as *const u8, values.len() * es) };
+        // Safety: `T: H5Type` is a `Copy` POD numeric; the view is `values`'
+        // own extent.
+        let raw = unsafe {
+            std::slice::from_raw_parts(values.as_ptr() as *const u8, size_of_val(values))
+        };
         let dims: Vec<u64> = shape.to_vec();
         let attr = AttributeMessage::array_numeric(name, T::hdf5_type(), &dims, raw.to_vec());
         let mut inner = borrow_inner_mut(&self.inner)?;

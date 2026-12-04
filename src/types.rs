@@ -4,9 +4,38 @@ use crate::format::messages::datatype::DatatypeMessage;
 
 /// Trait for Rust types that have a corresponding HDF5 datatype.
 ///
-/// Implement this for any `Copy + 'static` type that can be stored in an HDF5
-/// dataset. The library provides implementations for all standard numeric types.
-pub trait H5Type: Sized + Copy + 'static {
+/// The library provides implementations for all standard numeric types,
+/// [`HBool`], [`Complex32`] and [`Complex64`]. A typed read copies the stored
+/// bytes straight into a `[Self]`, checking only that their sizes match, so
+/// implementing it for another type is `unsafe`; a safe impl is refused:
+///
+/// ```compile_fail,E0200
+/// use rust_hdf5::{DatatypeMessage, H5Type};
+///
+/// #[derive(Clone, Copy)]
+/// #[repr(transparent)]
+/// struct Celsius(f32);
+///
+/// impl H5Type for Celsius {
+///     fn hdf5_type() -> DatatypeMessage {
+///         DatatypeMessage::f32_type()
+///     }
+///     fn element_size() -> usize {
+///         4
+///     }
+/// }
+/// ```
+///
+/// `element_size()` must return `size_of::<Self>()`, which the crate checks,
+/// and `hdf5_type()` must describe `Self`'s in-memory layout, every member at
+/// the offset and in the byte order `Self` holds it; a wrong description
+/// reads and writes wrong values.
+///
+/// # Safety
+///
+/// Any `size_of::<Self>()` bytes form a valid `Self`, so `Self` has no
+/// `bool`, enum, `char` or reference fields.
+pub unsafe trait H5Type: Sized + Copy + 'static {
     /// Return the HDF5 datatype message describing this type.
     fn hdf5_type() -> DatatypeMessage;
 
@@ -14,7 +43,20 @@ pub trait H5Type: Sized + Copy + 'static {
     fn element_size() -> usize;
 }
 
-impl H5Type for u8 {
+/// `size_of::<T>()`, refused when `T::element_size()` claims another width;
+/// every byte view over a `[T]` is sized by the former.
+pub(crate) fn element_width<T: H5Type>() -> crate::Result<usize> {
+    let width = size_of::<T>();
+    match T::element_size() {
+        claimed if claimed == width => Ok(width),
+        claimed => Err(crate::Hdf5Error::TypeMismatch(format!(
+            "{} claims {claimed}-byte elements but is {width} bytes",
+            std::any::type_name::<T>()
+        ))),
+    }
+}
+
+unsafe impl H5Type for u8 {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::u8_type()
     }
@@ -23,7 +65,7 @@ impl H5Type for u8 {
     }
 }
 
-impl H5Type for i8 {
+unsafe impl H5Type for i8 {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::i8_type()
     }
@@ -32,7 +74,7 @@ impl H5Type for i8 {
     }
 }
 
-impl H5Type for u16 {
+unsafe impl H5Type for u16 {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::u16_type()
     }
@@ -41,7 +83,7 @@ impl H5Type for u16 {
     }
 }
 
-impl H5Type for i16 {
+unsafe impl H5Type for i16 {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::i16_type()
     }
@@ -50,7 +92,7 @@ impl H5Type for i16 {
     }
 }
 
-impl H5Type for u32 {
+unsafe impl H5Type for u32 {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::u32_type()
     }
@@ -59,7 +101,7 @@ impl H5Type for u32 {
     }
 }
 
-impl H5Type for i32 {
+unsafe impl H5Type for i32 {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::i32_type()
     }
@@ -68,7 +110,7 @@ impl H5Type for i32 {
     }
 }
 
-impl H5Type for u64 {
+unsafe impl H5Type for u64 {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::u64_type()
     }
@@ -77,7 +119,7 @@ impl H5Type for u64 {
     }
 }
 
-impl H5Type for i64 {
+unsafe impl H5Type for i64 {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::i64_type()
     }
@@ -86,7 +128,7 @@ impl H5Type for i64 {
     }
 }
 
-impl H5Type for f32 {
+unsafe impl H5Type for f32 {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::f32_type()
     }
@@ -95,7 +137,7 @@ impl H5Type for f32 {
     }
 }
 
-impl H5Type for f64 {
+unsafe impl H5Type for f64 {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::f64_type()
     }
@@ -128,7 +170,7 @@ impl From<HBool> for bool {
     }
 }
 
-impl H5Type for HBool {
+unsafe impl H5Type for HBool {
     fn hdf5_type() -> DatatypeMessage {
         DatatypeMessage::bool_type()
     }
@@ -145,7 +187,7 @@ pub struct Complex32 {
     pub im: f32,
 }
 
-impl H5Type for Complex32 {
+unsafe impl H5Type for Complex32 {
     fn hdf5_type() -> DatatypeMessage {
         use crate::format::messages::datatype::CompoundMember;
         DatatypeMessage::Compound {
@@ -177,7 +219,7 @@ pub struct Complex64 {
     pub im: f64,
 }
 
-impl H5Type for Complex64 {
+unsafe impl H5Type for Complex64 {
     fn hdf5_type() -> DatatypeMessage {
         use crate::format::messages::datatype::CompoundMember;
         DatatypeMessage::Compound {

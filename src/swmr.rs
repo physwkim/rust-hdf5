@@ -1086,8 +1086,7 @@ impl SwmrFileReader {
     pub fn read_dataset<T: H5Type>(&mut self, name: &str) -> Result<Vec<T>> {
         let found = self.reader.locate(name)?;
         let info = found.opened_info()?;
-        check_element_width::<T>(info)?;
-        let es = T::element_size();
+        let es = check_element_width::<T>(info)?;
         let view = found.read_view()?;
         let total = crate::format::bytes::to_usize(Hdf5Reader::raw_size_of(info, view.dims(info)))?;
         if es == 0 || !total.is_multiple_of(es) {
@@ -1250,15 +1249,15 @@ fn group_attr_target(group_path: &str) -> crate::io::IoResult<crate::io::writer:
 /// The width gate for the typed reads: without it, reinterpreting the raw
 /// bytes splits or merges elements — an f64 dataset read as `i32` passed the
 /// divisibility check and silently returned twice as many garbage values.
-fn check_element_width<T: H5Type>(info: &DatasetReadInfo) -> Result<()> {
+fn check_element_width<T: H5Type>(info: &DatasetReadInfo) -> Result<usize> {
+    let width = crate::types::element_width::<T>()?;
     let stored = info.datatype.element_size() as usize;
-    if T::element_size() != stored {
+    if width != stored {
         return Err(crate::error::Hdf5Error::TypeMismatch(format!(
-            "read type has element size {} but dataset has element size {stored}",
-            T::element_size(),
+            "read type has element size {width} but dataset has element size {stored}",
         )));
     }
-    Ok(())
+    Ok(width)
 }
 
 /// Reinterpret a raw byte buffer as a typed vector. The buffer length must
@@ -1266,7 +1265,7 @@ fn check_element_width<T: H5Type>(info: &DatasetReadInfo) -> Result<()> {
 /// converted to the host's first ([`read_host_image`](crate::dataset::read_host_image))
 /// — reinterpretation is only the stored value when the two agree.
 fn bytes_to_typed<T: H5Type>(raw: Vec<u8>, datatype: &DatatypeMessage) -> Result<Vec<T>> {
-    let es = T::element_size();
+    let es = crate::types::element_width::<T>()?;
     if es == 0 || !raw.len().is_multiple_of(es) {
         return Err(crate::error::Hdf5Error::TypeMismatch(format!(
             "raw data size {} is not a multiple of element size {es}",
@@ -1307,10 +1306,9 @@ fn array_attr<T: H5Type>(name: &str, dims: &[u64], values: &[T]) -> Result<Attri
 
 /// Raw bytes of one `H5Type` scalar.
 fn scalar_to_bytes<T: H5Type>(value: &T) -> Vec<u8> {
-    let es = T::element_size();
-    // Safety: `T: H5Type` is a `Copy` POD primitive exactly `element_size()`
-    // bytes wide.
-    unsafe { std::slice::from_raw_parts(value as *const T as *const u8, es) }.to_vec()
+    // Safety: `T: H5Type` is a `Copy` POD primitive; the view is `value`'s
+    // own extent.
+    unsafe { std::slice::from_raw_parts(value as *const T as *const u8, size_of::<T>()) }.to_vec()
 }
 
 /// Raw bytes of an `H5Type` slice, in element order.

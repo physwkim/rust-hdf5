@@ -42,7 +42,7 @@ macro_rules! image_type {
         #[repr(transparent)]
         struct $name([u8; $size]);
 
-        impl H5Type for $name {
+        unsafe impl H5Type for $name {
             fn hdf5_type() -> DatatypeMessage {
                 $type
             }

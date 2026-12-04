@@ -399,12 +399,11 @@ impl H5Attribute {
     /// ```
     pub fn write_array<T: crate::types::H5Type>(&self, values: &[T]) -> Result<()> {
         self.write_with(values, "elements", |writer, target, held, values| {
-            let es = T::element_size();
             // Safety: `T: H5Type` is a `Copy` numeric primitive with a defined
-            // byte representation; `element_size()` matches `size_of::<T>()`. The
-            // slice borrows `values` only for this call.
+            // byte representation. The slice is `values`' own extent and
+            // borrows it only for this call.
             let raw = unsafe {
-                std::slice::from_raw_parts(values.as_ptr() as *const u8, values.len() * es)
+                std::slice::from_raw_parts(values.as_ptr() as *const u8, size_of_val(values))
             };
             match held {
                 Held::Entry(_) => writer.write_attribute_value(target, &self.name, |stored| {
@@ -457,7 +456,7 @@ impl H5Attribute {
             )));
         }
         let data = &attr.data;
-        let es = T::element_size();
+        let es = crate::types::element_width::<T>()?;
         if data.len() < es {
             return Err(Hdf5Error::TypeMismatch(format!(
                 "attribute data {} bytes, need {} for type",
@@ -465,6 +464,8 @@ impl H5Attribute {
                 es
             )));
         }
+        // Safety: `es` is `size_of::<T>()`, `data` holds that many bytes, and
+        // any `size_of::<T>()` bytes are a valid `T`.
         unsafe {
             let mut val = std::mem::MaybeUninit::<T>::uninit();
             std::ptr::copy_nonoverlapping(data.as_ptr(), val.as_mut_ptr() as *mut u8, es);
