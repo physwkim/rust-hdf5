@@ -3855,6 +3855,54 @@ fn blosc_decompress(data: &[u8], cd_values: &[u32], limit: usize) -> FormatResul
 #[cfg(feature = "blosc")]
 const BLOSCLZ_MAX_DISTANCE: usize = 8191;
 
+/// For a period `p` below 16, the largest multiple of it in 16.
+#[cfg(feature = "blosc")]
+const BLOSCLZ_STEP: [usize; 16] = {
+    let mut t = [0; 16];
+    let mut p = 1;
+    while p < 16 {
+        t[p] = 16 - 16 % p;
+        p += 1;
+    }
+    t
+};
+
+/// For a period `p` below 16, where in it each of 16 bytes falls.
+#[cfg(feature = "blosc")]
+const BLOSCLZ_PHASE: [[u8; 16]; 16] = {
+    let mut t = [[0; 16]; 16];
+    let mut p = 1;
+    while p < 16 {
+        let mut i = 0;
+        while i < 16 {
+            t[p][i] = (i % p) as u8;
+            i += 1;
+        }
+        p += 1;
+    }
+    t
+};
+
+/// `s`, 1 to 15 bytes, repeated to fill 16.
+#[cfg(feature = "blosc")]
+#[inline(always)]
+fn said_over(s: &[u8]) -> [u8; 16] {
+    let twice = |v: u64| (u128::from(v) * (1 + (1 << 64))).to_ne_bytes();
+    match *s {
+        [a] => [a; 16],
+        [a, b] => twice(u64::from(u16::from_ne_bytes([a, b])) * 0x0001_0001_0001_0001),
+        [a, b, c, d] => {
+            let x = u64::from(u32::from_ne_bytes([a, b, c, d]));
+            twice(x | x << 32)
+        }
+        [a, b, c, d, e, f, g, h] => twice(u64::from_ne_bytes([a, b, c, d, e, f, g, h])),
+        _ => {
+            let phase = &BLOSCLZ_PHASE[s.len()];
+            std::array::from_fn(|i| s[phase[i] as usize])
+        }
+    }
+}
+
 /// `blosclz_decompress(input, length, output, maxout = output.len())`: the
 /// bytes written, or `None` where C returns 0.
 #[cfg(feature = "blosc")]
@@ -3906,7 +3954,25 @@ fn blosclz_decompress<B: Byte>(input: &[u8], output: &mut [B]) -> Option<usize> 
             }
             let from = op - back - 1;
             let period = back + 1;
-            if period >= len {
+            let end = op + len;
+            if period >= len && len <= 16 && output.len() - op >= 16 {
+                // what follows stores over its bytes past `end`
+                output.copy_within(from..from + 16, op);
+            } else if period < len && period < 16 && output.len() - end >= 16 {
+                // the period repeated to fill 16 bytes, stored `step` apart
+                // so that no store reads another; the last passes `end`
+                // SAFETY: every byte before `op` has been stored to.
+                let pat = said_over(unsafe { B::written(&output[from..op]) });
+                let step = BLOSCLZ_STEP[period];
+                let mut at = op;
+                loop {
+                    B::copy_in(&mut output[at..at + 16], &pat);
+                    at += step;
+                    if at >= end {
+                        break;
+                    }
+                }
+            } else if period >= len {
                 output.copy_within(from..from + len, op);
             } else {
                 // overlapping: the source repeats with `period`; copy whole
@@ -3921,10 +3987,16 @@ fn blosclz_decompress<B: Byte>(input: &[u8], output: &mut [B]) -> Option<usize> 
             op += len;
         } else {
             let n = ctrl + 1;
-            if op + n > output.len() || ip + n > input.len() {
-                return None;
+            match (output.get_mut(op..op + 32), input.get(ip..ip + 32)) {
+                // what follows stores over its bytes past the run
+                (Some(to), Some(from)) => B::copy_in(to, from),
+                _ => {
+                    if op + n > output.len() || ip + n > input.len() {
+                        return None;
+                    }
+                    B::copy_in(&mut output[op..op + n], &input[ip..ip + n]);
+                }
             }
-            B::copy_in(&mut output[op..op + n], &input[ip..ip + n]);
             op += n;
             ip += n;
         }
@@ -5536,6 +5608,57 @@ mod tests {
         input.resize(input.len() + u32::MAX as usize / 255 + 1, 255);
         input.extend([0, 0]);
         assert_eq!(blosclz_decompress(&input, &mut [0; 64]), None);
+    }
+
+    /// Every match copy decodes as a byte at a time does: periods 1 to 40,
+    /// lengths up to 300, with the output ending 1 to 40 bytes past it.
+    #[cfg(feature = "blosc")]
+    #[test]
+    fn blosclz_matches_decode_as_a_byte_at_a_time() {
+        fn literals(stream: &mut Vec<u8>, bytes: &[u8]) {
+            for run in bytes.chunks(32) {
+                stream.push(run.len() as u8 - 1);
+                stream.extend(run);
+            }
+        }
+        let lens = (3..=40).chain([100, 300]);
+        for period in 1..=40usize {
+            for len in lens.clone() {
+                for tail in [1usize, 8, 15, 16, 17, 40] {
+                    let head: Vec<u8> = (0..period).map(|i| (i * 37 + 11) as u8).collect();
+                    let ends: Vec<u8> = (0..tail).map(|i| (i * 53 + 7) as u8).collect();
+                    let mut stream = Vec::new();
+                    literals(&mut stream, &head);
+                    let back = period - 1;
+                    if len < 9 {
+                        stream.push(((len - 2) << 5 | back >> 8) as u8);
+                    } else {
+                        stream.push((7 << 5 | back >> 8) as u8);
+                        stream.extend(std::iter::repeat_n(255, (len - 9) / 255));
+                        stream.push(((len - 9) % 255) as u8);
+                    }
+                    stream.push(back as u8);
+                    literals(&mut stream, &ends);
+                    let mut want = head.clone();
+                    for _ in 0..len {
+                        want.push(want[want.len() - period]);
+                    }
+                    want.extend(&ends);
+                    let n = want.len();
+                    let mut got = vec![0xA5; n];
+                    assert_eq!(blosclz_decompress(&stream, &mut got), Some(n));
+                    assert!(got == want, "period {period} len {len} tail {tail}");
+                    let mut fresh = vec![std::mem::MaybeUninit::uninit(); n];
+                    assert_eq!(blosclz_decompress(&stream, &mut fresh), Some(n));
+                    // SAFETY: the decoder stored every byte it counted.
+                    let fresh: Vec<u8> = fresh.iter().map(|b| unsafe { b.assume_init() }).collect();
+                    assert!(
+                        fresh == want,
+                        "fresh: period {period} len {len} tail {tail}"
+                    );
+                }
+            }
+        }
     }
 
     // --- BloscLZ pure roundtrip (no shuffle) ---
