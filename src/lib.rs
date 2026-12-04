@@ -122,6 +122,8 @@ pub use error::{Hdf5Error, Result};
 pub use file::{H5File, H5FileOptions};
 pub use format::creation_order::CreationOrder;
 pub use format::messages::datatype::{BitPad, ByteOrder, DatatypeMessage, FloatNormalization};
+#[cfg(feature = "blosc")]
+pub use format::messages::filter::{blosc_compress_ctx, blosc_decompress_ctx};
 pub use format::messages::filter::{
     Blosc2Compressor, Blosc2Filter, BloscCompressor, BloscShuffle, Filter, FilterPipeline,
     ScaleType,
