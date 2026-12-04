@@ -1459,11 +1459,11 @@ pub struct DatasetInfo {
     /// The allocation time the dataset declares; `None` is its storage
     /// class's default.
     pub alloc_time: Option<u8>,
-    /// Layout message version for chunked storage: 4, or 5 when the chunk
+    /// Layout message version: for chunked storage 4, or 5 when the chunk
     /// index encodes stored chunk sizes in a fixed `sizeof_size` field
-    /// (libhdf5 2.0). Chosen at create by `Hdf5Writer::chunk_layout_version`,
-    /// preserved from the file on reopen, and emitted verbatim at finalize.
-    /// Contiguous datasets ignore it.
+    /// (libhdf5 2.0), chosen at create by `Hdf5Writer::chunk_layout_version`;
+    /// 3 for a new contiguous or compact dataset. Preserved from the file on
+    /// reopen, and emitted verbatim at finalize.
     pub layout_version: u8,
     /// `H5Pset_chunk_opts(H5D_CHUNK_DONT_FILTER_PARTIAL_CHUNKS)`: a partial
     /// edge chunk is stored without the filter pipeline. Set at create by
@@ -1776,7 +1776,7 @@ impl DatasetInfo {
             // chunk is written.
             DataLayoutMessage::chunked_v3_btree_v1(layout_dims(&bt1.chunk_dims), bt1.root_addr)
         } else if let Some(ref image) = self.compact {
-            DataLayoutMessage::compact(image.clone())
+            DataLayoutMessage::compact(self.layout_version, image.clone())
         } else if let Some(ref virt) = self.virtual_storage {
             // Created at version 4: the virtual layout class did not exist
             // before it, so `H5Pset_virtual` raises any lower one to it
@@ -1785,7 +1785,7 @@ impl DatasetInfo {
             // reopened one keeps the version it was read at.
             DataLayoutMessage::virtual_layout(self.layout_version, virt.heap_addr, virt.heap_index)
         } else {
-            DataLayoutMessage::contiguous(self.data_addr, self.data_size)
+            DataLayoutMessage::contiguous(self.layout_version, self.data_addr, self.data_size)
         }
     }
 }
@@ -4826,15 +4826,16 @@ fn rebuild_dataset(
             // version-4 gate, and re-encoding it any higher would name an
             // index the message cannot carry.
             DataLayoutMessage::ChunkedV3 { .. } => LAYOUT_VERSION_DEFAULT,
-            DataLayoutMessage::Virtual { version, .. } => *version,
-            _ => 4,
+            DataLayoutMessage::Virtual { version, .. }
+            | DataLayoutMessage::Contiguous { version, .. }
+            | DataLayoutMessage::Compact { version, .. } => *version,
         },
         times,
     };
 
     // Reconstruct storage-specific metadata
     match &dl {
-        DataLayoutMessage::Contiguous { address, size } => {
+        DataLayoutMessage::Contiguous { address, size, .. } => {
             info.data_addr = *address;
             info.data_size = *size;
         }
@@ -4843,7 +4844,7 @@ fn rebuild_dataset(
         // stale rewrites the layout message from `compact`, and a rebuild
         // that left it empty would rewrite the dataset as an unallocated
         // contiguous one — dropping every byte.
-        DataLayoutMessage::Compact { data } => {
+        DataLayoutMessage::Compact { data, .. } => {
             info.compact = Some(data.clone());
         }
         // The classic chunk index, reconstructed into the same
@@ -16780,7 +16781,7 @@ impl Hdf5Writer {
                 fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
                 alloc_time: None,
-                layout_version: 4,
+                layout_version: LAYOUT_VERSION_DEFAULT,
                 dont_filter_partial_bound_chunks: false,
                 times: self.created_object_times(),
             },
@@ -16985,7 +16986,7 @@ impl Hdf5Writer {
                 fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
                 alloc_time: None,
-                layout_version: 4,
+                layout_version: LAYOUT_VERSION_DEFAULT,
                 dont_filter_partial_bound_chunks: false,
                 times: self.created_object_times(),
             },
@@ -17144,7 +17145,7 @@ impl Hdf5Writer {
                 fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
                 alloc_time: None,
-                layout_version: 4,
+                layout_version: LAYOUT_VERSION_DEFAULT,
                 dont_filter_partial_bound_chunks: false,
                 times: self.created_object_times(),
             },
@@ -17194,7 +17195,7 @@ impl Hdf5Writer {
                 fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
                 alloc_time: None,
-                layout_version: 4,
+                layout_version: LAYOUT_VERSION_DEFAULT,
                 dont_filter_partial_bound_chunks: false,
                 times: self.created_object_times(),
             },
@@ -19767,7 +19768,7 @@ impl Hdf5Writer {
                 fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
                 alloc_time: None,
-                layout_version: 4,
+                layout_version: LAYOUT_VERSION_DEFAULT,
                 dont_filter_partial_bound_chunks: false,
                 times: self.created_object_times(),
                 chunked: None,
@@ -19882,7 +19883,7 @@ impl Hdf5Writer {
                 fill: Fill::Default,
                 fill_time: FILL_TIME_IFSET,
                 alloc_time: None,
-                layout_version: 4,
+                layout_version: LAYOUT_VERSION_DEFAULT,
                 dont_filter_partial_bound_chunks: false,
                 times: self.created_object_times(),
                 chunked: None,

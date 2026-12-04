@@ -8109,7 +8109,7 @@ impl Hdf5Reader {
                     self.dataset_stamps(pos),
                 )?;
             }
-            DataLayoutMessage::Compact { data } => {
+            DataLayoutMessage::Compact { data, .. } => {
                 let n = out.len().min(data.len());
                 Byte::copy_in(&mut out[..n], &data[..n]);
                 if n < out.len() {
@@ -9337,10 +9337,10 @@ impl Hdf5Reader {
 
         let raw = match &info.layout {
             _ if !external_files.is_empty() => self.read_dataset_raw_at(origin, pos, view)?,
-            DataLayoutMessage::Contiguous { address, size } if *address != UNDEF_ADDR => {
+            DataLayoutMessage::Contiguous { address, size, .. } if *address != UNDEF_ADDR => {
                 self.handle.read_at(*address, *size)?
             }
-            DataLayoutMessage::Compact { data } => data.clone(),
+            DataLayoutMessage::Compact { data, .. } => data.clone(),
             // Chunked storage, or a block never written, which reads as the
             // fill value.
             _ => self.read_dataset_raw_at(origin, pos, view)?,
@@ -9617,7 +9617,7 @@ impl Hdf5Reader {
                 for_each_contiguous_row(dims, starts, counts, element_size, |row| sieve.push(row))?;
                 sieve.flush()?;
             }
-            DataLayoutMessage::Compact { data } => {
+            DataLayoutMessage::Compact { data, .. } => {
                 // Same coalesced geometry, copying from the in-memory full
                 // dataset instead of reading from the file.
                 for_each_contiguous_row(dims, starts, counts, element_size, |row| {

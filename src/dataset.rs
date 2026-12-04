@@ -10111,7 +10111,7 @@ mod tests {
         use crate::format::messages::data_layout::DataLayoutMessage;
         let reader = crate::io::reader::Hdf5Reader::open(path).unwrap();
         match &reader.dataset_info(name).unwrap().layout {
-            DataLayoutMessage::Compact { data } => Some(data.clone()),
+            DataLayoutMessage::Compact { data, .. } => Some(data.clone()),
             other => panic!("{name}: expected a compact layout, got {other:?}"),
         }
     }

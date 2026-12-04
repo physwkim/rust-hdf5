@@ -745,6 +745,7 @@ mod tests {
     #[test]
     fn an_old_message_of_size_zero_is_undefined_and_a_wrong_size_is_refused() {
         let layout = super::super::data_layout::DataLayoutMessage::Contiguous {
+            version: 3,
             address: crate::format::UNDEF_ADDR,
             size: 4,
         };
