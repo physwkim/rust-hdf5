@@ -129,6 +129,37 @@ fn a_chunk_that_does_not_store_fails_the_close_and_the_file_is_still_written() {
     std::fs::remove_file(&path).ok();
 }
 
+/// A handle's drop has no caller to fail, so a chunk the drop does not
+/// store stays cached, and the file's close returns the failure.
+#[test]
+fn a_chunk_a_dropped_handle_does_not_store_fails_the_close() {
+    let path = tmp("drop");
+    let file = H5File::create(&path).unwrap();
+    let bad = file
+        .new_dataset::<i32>()
+        .shape([16])
+        .chunk(&[8])
+        .filter_pipeline(lzf())
+        .create("bad")
+        .unwrap();
+    let noise = noise(8, 2);
+    bad.write_slice(&[0], &[4], &noise[..4]).unwrap();
+    bad.write_slice(&[4], &[4], &noise[4..]).unwrap();
+    bad.write_slice(&[8], &[4], &[7; 4]).unwrap();
+    drop(bad);
+    let err = file.close().unwrap_err().to_string();
+    assert!(err.contains("LZF"), "{err}");
+
+    let got = H5File::open(&path)
+        .unwrap()
+        .dataset("bad")
+        .unwrap()
+        .read_raw::<i32>()
+        .unwrap();
+    assert_eq!(got, [[0; 8], [7, 7, 7, 7, 0, 0, 0, 0]].concat());
+    std::fs::remove_file(&path).ok();
+}
+
 /// A chunk that does not store as it leaves the cache fails the write that
 /// evicted it and is gone: the next write, whose chunk leaves cleanly, is
 /// not refused for it. The default cache holds sixteen 512 KiB chunks, so

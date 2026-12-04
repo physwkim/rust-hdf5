@@ -5899,6 +5899,10 @@ pub struct Hdf5Writer {
     /// them, which close never moves; see
     /// [`record_loaded_header`](Self::record_loaded_header).
     opened_kept_headers: Lock<HashSet<u64>>,
+    /// The first failure a handle's drop met storing the chunks it closed,
+    /// which `H5Dclose` would have returned; the file's next flush or close
+    /// returns it.
+    dropped_chunks: Lock<Option<crate::io::IoError>>,
     /// The low `H5Pset_libver_bounds` bound the *caller named*, or `None`
     /// when none was: the oldest libhdf5 the objects this writer creates must
     /// stay readable by. It is the one switch the version-bearing messages
@@ -7411,6 +7415,7 @@ impl Hdf5Writer {
             root_attributes: Slot::new(AttributeSet::default(), &epoch),
             create_lock: Lock::new(()),
             opened_kept_headers: Lock::new(HashSet::new()),
+            dropped_chunks: Lock::new(None),
             libver,
             closed: false,
             swmr_active: false,
@@ -9545,6 +9550,7 @@ impl Hdf5Writer {
             root_attributes: Slot::new(root_attributes, &epoch),
             create_lock: Lock::new(()),
             opened_kept_headers: Lock::new(HashSet::new()),
+            dropped_chunks: Lock::new(None),
             // A reopen names no bound, so the session appends at the same
             // default a create uses. `set_libver_bound` is where a caller
             // names one, exactly as `H5Fopen` takes a fapl.

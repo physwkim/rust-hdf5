@@ -1466,9 +1466,10 @@ impl Hdf5Writer {
     }
 
     /// [`flush_chunk_cache`](Self::flush_chunk_cache) of every live dataset,
-    /// each whatever the others did; the first failure is returned.
+    /// each whatever the others did; the first failure is returned, one a
+    /// handle's drop met before them first.
     pub(crate) fn flush_chunk_caches(&mut self) -> IoResult<()> {
-        let mut flushed = Ok(());
+        let mut flushed = self.dropped_chunks.get_mut().take().map_or(Ok(()), Err);
         for i in 0..self.dataset_count() {
             if self.ds(i).lock().life.freed() {
                 continue;
@@ -1555,16 +1556,16 @@ impl Hdf5Writer {
     /// The last open of dataset `index` closed: store its cached chunks and
     /// free them, as `H5D_close` destroys the cache (`H5D__chunk_dest`,
     /// H5Dchunk.c:3781). A handle's drop has no caller to fail, so the
-    /// failure `H5Dclose` would return is printed, as the writer's own drop
-    /// prints one; and a drop that would wait on an operation in flight on
-    /// the dataset leaves its chunks to that operation's file's next flush.
+    /// failure `H5Dclose` would return is kept for the file's next flush or
+    /// close; and a drop that would wait on an operation in flight on the
+    /// dataset leaves its chunks to that operation's file's next flush.
     pub(crate) fn close_chunk_cache(&self, index: usize) {
         let cell = self.ds(index);
         let Some(_op) = cell.try_close_op() else {
             return;
         };
         if let Err(e) = self.free_chunk_cache(index) {
-            eprintln!("rust-hdf5: closing a dataset dropped chunks it could not store: {e}");
+            self.dropped_chunks.lock().get_or_insert(e);
         }
     }
 

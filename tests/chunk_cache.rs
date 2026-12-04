@@ -286,7 +286,8 @@ fn a_delete_that_cannot_write_a_cached_chunk_changes_nothing() {
 
 /// The last handle's drop stores the chunks it can and drops the one it
 /// cannot, as `H5Dclose` evicts every entry (`H5D__chunk_dest`): a later
-/// handle's partial write of that chunk starts from the fill value.
+/// handle's partial write of that chunk starts from the fill value. The
+/// failure `H5Dclose` would return is the file's next flush's, once.
 #[test]
 fn a_chunk_the_last_handle_fails_to_write_is_dropped() {
     let path = tmp("drop_error");
@@ -297,6 +298,8 @@ fn a_chunk_the_last_handle_fails_to_write_is_dropped() {
     drop(ds);
     let ds = file.dataset_writer("z").unwrap();
     ds.write_slice(&[0, 0], &[3, 64], &[2u8; 192]).unwrap();
+    let err = file.flush().unwrap_err().to_string();
+    assert!(err.contains("LZF"), "{err}");
     file.close().unwrap();
     drop(ds);
 
