@@ -3856,7 +3856,7 @@ fn blosc_decompress(data: &[u8], cd_values: &[u32], limit: usize) -> FormatResul
 const BLOSCLZ_MAX_DISTANCE: usize = 8191;
 
 /// `blosclz_decompress(input, length, output, maxout = output.len())`: the
-/// bytes written, or `None` where C returns 0 or would read past `input`.
+/// bytes written, or `None` where C returns 0.
 #[cfg(feature = "blosc")]
 fn blosclz_decompress<B: Byte>(input: &[u8], output: &mut [B]) -> Option<usize> {
     let mut ip = 0usize;
@@ -3866,31 +3866,43 @@ fn blosclz_decompress<B: Byte>(input: &[u8], output: &mut [B]) -> Option<usize> 
     ip += 1;
     loop {
         if ctrl >= 32 {
+            // C reads no byte of a match without another after it
             let mut len = (ctrl >> 5) - 1;
             let ofs = (ctrl & 31) << 8;
             if len == 7 - 1 {
                 loop {
-                    let code = *input.get(ip)? as usize;
+                    if ip + 1 >= input.len() {
+                        return None;
+                    }
+                    let code = input[ip] as usize;
                     ip += 1;
                     len = len.saturating_add(code);
                     if code != 255 {
                         break;
                     }
                 }
+            } else if ip + 1 >= input.len() {
+                return None;
             }
-            let code = *input.get(ip)? as usize;
+            let code = input[ip] as usize;
             ip += 1;
             // distance back to the byte before the match source
             let mut back = ofs + code;
             if code == 255 && ofs == 31 << 8 {
                 // match from a 16-bit distance
-                let far = ((*input.get(ip)? as usize) << 8) + *input.get(ip + 1)? as usize;
+                if ip + 1 >= input.len() {
+                    return None;
+                }
+                back = ((input[ip] as usize) << 8) + input[ip + 1] as usize + BLOSCLZ_MAX_DISTANCE;
                 ip += 2;
-                back = far + BLOSCLZ_MAX_DISTANCE;
             }
             let len = len.saturating_add(3);
             if len > output.len() - op || back + 1 > op {
                 return None;
+            }
+            // C stops before copying a match that ends the stream
+            if ip >= input.len() {
+                return Some(op);
             }
             let from = op - back - 1;
             let period = back + 1;
