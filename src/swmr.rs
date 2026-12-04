@@ -951,6 +951,16 @@ impl SwmrFileWriter {
         Ok(())
     }
 
+    /// [`write_chunk_at`](Self::write_chunk_at) of several chunks, each a
+    /// `(chunk_coords, data)` pair stored as `write_chunk_at` stores it. The
+    /// filter pipeline runs over the whole batch first, in parallel on the
+    /// crate's pool, and then the chunks are stored in order; a chunk whose
+    /// filter fails stores none of them.
+    pub fn write_chunks_at(&mut self, ds_index: usize, chunks: &[(&[u64], &[u8])]) -> Result<()> {
+        self.op_mut()?.write_chunks_at(ds_index, chunks)?;
+        Ok(())
+    }
+
     /// Write a hyperslab (`starts`, `counts`, in elements) of a grid dataset
     /// inside its extent. A chunk the selection covers only in part keeps
     /// its other elements, or their fill if it was never written, so frames

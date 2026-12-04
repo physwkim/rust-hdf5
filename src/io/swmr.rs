@@ -547,9 +547,7 @@ impl SwmrWriter {
                         "the {n} chunk tiles of frame {frame_idx} run past a 64-bit chunk index"
                     ))
                 })?;
-            for (i, tile) in tiles.iter().enumerate() {
-                Self::write_stream_chunk(&self.writer, ds_index, base + i as u64, tile, None)?;
-            }
+            Self::write_stream_tiles(&self.writer, ds_index, base, &tiles)?;
         }
 
         // 2. Extend dimensions.
@@ -626,6 +624,25 @@ impl SwmrWriter {
         self.write_chunk_at_coords(ds_index, chunk_coords, ChunkBytes::Unfiltered(data))
     }
 
+    /// [`write_chunk_at`](Self::write_chunk_at) of several chunks: each
+    /// chunk stored as `write_chunk_at` stores it, the batch filtered first,
+    /// in parallel on the crate's pool, and then recorded in order.
+    pub fn write_chunks_at(&mut self, ds_index: usize, chunks: &[(&[u64], &[u8])]) -> IoResult<()> {
+        self.refuse_banded(ds_index)?;
+        let ds = self.writer.ds(ds_index);
+        let _op = ds.write_op(crate::io::writer::Writes::Elements)?;
+        self.writer.write_chunks_at_coords_inner(ds_index, chunks)
+    }
+
+    fn refuse_banded(&self, ds_index: usize) -> IoResult<()> {
+        if self.band_buffers.contains_key(&ds_index) {
+            return Err(crate::io::IoError::InvalidState(format!(
+                "dataset {ds_index} buffers multi-frame chunk bands, which own its chunks"
+            )));
+        }
+        Ok(())
+    }
+
     /// A multi-frame-chunk stream is refused: its band buffer owns the
     /// chunks of its frame axis.
     fn write_chunk_at_coords(
@@ -634,11 +651,7 @@ impl SwmrWriter {
         chunk_coords: &[u64],
         bytes: ChunkBytes<'_>,
     ) -> IoResult<()> {
-        if self.band_buffers.contains_key(&ds_index) {
-            return Err(crate::io::IoError::InvalidState(format!(
-                "dataset {ds_index} buffers multi-frame chunk bands, which own its chunks"
-            )));
-        }
+        self.refuse_banded(ds_index)?;
         let ds = self.writer.ds(ds_index);
         let _op = ds.write_op(bytes.writes(false))?;
         self.writer
@@ -695,42 +708,69 @@ impl SwmrWriter {
         data: &[u8],
         raw_mask: Option<u32>,
     ) -> IoResult<()> {
+        let Some(mask) = raw_mask else {
+            return Self::write_stream_tiles(writer, ds_index, linear, &[data]);
+        };
         let ds = writer.ds(ds_index);
-        let _op = ds.write_op(if raw_mask.is_some() {
-            crate::io::writer::Writes::Extent
-        } else {
-            crate::io::writer::Writes::Elements
-        })?;
-        let fixed_grid = {
-            let m = ds.lock();
-            match m.fixed_array.as_ref() {
-                Some(fa) => Some(crate::io::chunk_grid::index_grid(
+        let _op = ds.write_op(crate::io::writer::Writes::Extent)?;
+        match Self::fixed_array_grid(writer, ds_index)? {
+            None => writer.write_compressed_chunk_inner(ds_index, linear, data, mask),
+            Some(grid) => writer.write_compressed_chunk_fixed_array_inner(
+                ds_index,
+                &grid_coords(&grid, linear),
+                data,
+                mask,
+            ),
+        }
+    }
+
+    /// [`write_stream_chunk`](Self::write_stream_chunk) of unfiltered
+    /// `tiles` at the row-major positions from `first` on, filtered as one
+    /// batch: in parallel on the crate's pool, then recorded in order.
+    fn write_stream_tiles<T: AsRef<[u8]>>(
+        writer: &Hdf5Writer,
+        ds_index: usize,
+        first: u64,
+        tiles: &[T],
+    ) -> IoResult<()> {
+        let ds = writer.ds(ds_index);
+        let _op = ds.write_op(crate::io::writer::Writes::Elements)?;
+        let positions = (0..tiles.len() as u64).map(|i| first + i);
+        match Self::fixed_array_grid(writer, ds_index)? {
+            None => {
+                let plans = positions
+                    .zip(tiles)
+                    .map(|(linear, tile)| writer.plan_ea_chunk(ds_index, linear, tile.as_ref()))
+                    .collect::<IoResult<Vec<_>>>()?;
+                writer.store_planned(ds_index, &plans)
+            }
+            Some(grid) => {
+                let coords: Vec<Vec<u64>> = positions.map(|l| grid_coords(&grid, l)).collect();
+                let plans = coords
+                    .iter()
+                    .zip(tiles)
+                    .map(|(c, tile)| writer.plan_fixed_array_chunk(ds_index, c, tile.as_ref()))
+                    .collect::<IoResult<Vec<_>>>()?;
+                writer.store_planned(ds_index, &plans)
+            }
+        }
+    }
+
+    /// The index grid of a stream recorded in a fixed array, or `None` for
+    /// one in an extensible array.
+    fn fixed_array_grid(writer: &Hdf5Writer, ds_index: usize) -> IoResult<Option<Vec<u64>>> {
+        let ds = writer.ds(ds_index);
+        let m = ds.lock();
+        m.fixed_array
+            .as_ref()
+            .map(|fa| {
+                crate::io::chunk_grid::index_grid(
                     &m.dataspace.dims,
                     m.dataspace.max_dims.as_deref(),
                     fa.chunk_dims(),
-                )?),
-                None => None,
-            }
-        };
-        let Some(grid) = fixed_grid else {
-            return match raw_mask {
-                None => writer.write_chunk_inner(ds_index, linear, data),
-                Some(mask) => writer.write_compressed_chunk_inner(ds_index, linear, data, mask),
-            };
-        };
-        let mut coords = vec![0u64; grid.len()];
-        let mut rest = linear;
-        for d in (1..grid.len()).rev() {
-            coords[d] = rest % grid[d];
-            rest /= grid[d];
-        }
-        coords[0] = rest;
-        match raw_mask {
-            None => writer.write_chunk_fixed_array_inner(ds_index, &coords, data),
-            Some(mask) => {
-                writer.write_compressed_chunk_fixed_array_inner(ds_index, &coords, data, mask)
-            }
-        }
+                )
+            })
+            .transpose()
     }
 
     /// `append_frame` for a dataset whose chunk spans `chunk[0] > 1` frames:
@@ -1022,6 +1062,18 @@ fn validate_frame_chunk(frame_dims: &[u64], frame_chunk: &[u64]) -> IoResult<()>
         ));
     }
     Ok(())
+}
+
+/// The grid coordinates of the chunk at row-major position `linear` in
+/// `grid`, the frame axis slowest.
+fn grid_coords(grid: &[u64], mut linear: u64) -> Vec<u64> {
+    let mut coords = vec![0u64; grid.len()];
+    for d in (1..grid.len()).rev() {
+        coords[d] = linear % grid[d];
+        linear /= grid[d];
+    }
+    coords[0] = linear;
+    coords
 }
 
 /// Split a row-major frame buffer into its chunk tiles, in row-major chunk

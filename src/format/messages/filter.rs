@@ -1201,9 +1201,9 @@ fn copy_image_into<B: Byte>(image: &[u8], out: &mut [B]) -> usize {
 /// Reverse one filter into `out`, returning the length of the image it
 /// produced, which `out` holds.
 ///
-/// Only inflate, blosc and blosc2 have decoders that can be pointed at a
-/// caller's buffer; every other filter builds its image and copies it, which
-/// is what the caller would have done with it anyway.
+/// Only inflate, zstd, blosc and blosc2 have decoders that can be pointed at
+/// a caller's buffer; every other filter builds its image and copies it,
+/// which is what the caller would have done with it anyway.
 fn reverse_single_filter_into<B: Byte>(
     filter: &Filter,
     data: &[u8],
@@ -1215,11 +1215,15 @@ fn reverse_single_filter_into<B: Byte>(
     }
     #[cfg(feature = "blosc")]
     if filter.id == FILTER_BLOSC {
-        return blosc_decompress_into(data, &filter.cd_values, out);
+        return blosc_decompress_into(data, &filter.cd_values, out, BloscThreads::Pool);
     }
     #[cfg(feature = "blosc")]
     if filter.id == FILTER_BLOSC2 {
         return blosc2::decompress_into(data, &filter.cd_values, out);
+    }
+    #[cfg(feature = "zstd")]
+    if filter.id == FILTER_ZSTD {
+        return zstd_decompress_into(&mut rust_zstd::Decompressor::new(), data, B::init(out));
     }
     Ok(copy_image_into(
         &reverse_single_filter(filter, data, out.len())?,
@@ -1455,6 +1459,11 @@ fn zstd_decompress_into(
 ) -> FormatResult<usize> {
     let err = |e: String| FormatError::InvalidData(format!("zstd decompress: {e}"));
     zstd.reset();
+    // A frame's window is allocated before its content proves too long for
+    // `dst`. One that declares a content size `dst` holds decodes past the
+    // limit; one that declares none, which H5Z zstd cannot size, does not.
+    let room = dst.len().max(1).next_power_of_two().trailing_zeros();
+    zstd.set_window_log_max(room.clamp(10, if usize::BITS == 32 { 30 } else { 31 }));
     let (mut ip, mut op) = (0, 0);
     loop {
         let hint = zstd
@@ -2841,12 +2850,46 @@ const BLOSC_MAX_SPLITS: usize = 16;
 #[cfg(feature = "blosc")]
 const BLOSC_L1: usize = 32 * 1024;
 
-/// The smallest frames whose blocks go to the pool: below these, entering it
-/// cost more than it saved (blosclz/lz4/zstd, 4 and 24 threads).
-#[cfg(all(feature = "blosc", feature = "parallel"))]
+/// The smallest frames whose blocks the filter gives the pool: below these,
+/// entering it cost more than it saved (blosclz/lz4/zstd, 4 and 24 threads).
+#[cfg(feature = "blosc")]
 const BLOSC_POOL_MIN_ENCODE: usize = 512 * 1024;
-#[cfg(all(feature = "blosc", feature = "parallel"))]
+#[cfg(feature = "blosc")]
 const BLOSC_POOL_MIN_DECODE: usize = 1024 * 1024;
+
+/// Who runs a frame's blocks.
+#[cfg(feature = "blosc")]
+#[derive(Clone, Copy)]
+enum BloscThreads {
+    /// The filter's: the crate's pool, for a frame of at least the
+    /// `BLOSC_POOL_MIN_*` bytes that pays for entering it.
+    Pool,
+    /// A `_ctx` call's `numinternalthreads`, at least 1.
+    Ctx(usize),
+}
+
+#[cfg(feature = "blosc")]
+impl BloscThreads {
+    fn ctx(numinternalthreads: usize) -> FormatResult<Self> {
+        match numinternalthreads {
+            0 => Err(FormatError::InvalidData(
+                "blosc: numinternalthreads 0".into(),
+            )),
+            n => Ok(Self::Ctx(n)),
+        }
+    }
+
+    /// How many pool tasks `frame`'s blocks may run as at once, or `None`
+    /// when they run on the calling thread: one block, `Ctx(1)`, or the
+    /// filter's frame under `pool_min` bytes.
+    fn pool_tasks(self, frame: &BloscFrame, pool_min: usize) -> Option<usize> {
+        match self {
+            _ if frame.nblocks < 2 => None,
+            Self::Pool => (frame.nbytes >= pool_min).then_some(usize::MAX),
+            Self::Ctx(n) => (n > 1).then_some(n),
+        }
+    }
+}
 
 #[cfg(feature = "blosc")]
 const BLOSC_DOSHUFFLE: u8 = 0x1;
@@ -2955,7 +2998,6 @@ impl BloscFrame {
 
     /// The most block `j` can take compressed with `compcode`; in a room this
     /// large no stream's maxout is trimmed.
-    #[cfg(feature = "parallel")]
     fn worst_case(&self, compcode: u32, j: usize) -> usize {
         let nsplits = self.nsplits(j);
         nsplits * (4 + blosc_maxout(compcode, self.block_len(j) / nsplits))
@@ -3178,6 +3220,20 @@ impl BloscParams {
             clevel,
             compcode,
         }
+    }
+
+    /// The longest frame compressing with these parameters writes: the
+    /// MEMCPYED copy, or every block's bstart and streams at their maxout.
+    fn max_frame_len(&self) -> usize {
+        let f = self.frame;
+        BLOSC_MAX_OVERHEAD
+            + if f.flags & BLOSC_MEMCPYED != 0 {
+                f.nbytes
+            } else {
+                (0..f.nblocks)
+                    .map(|j| 4 + f.worst_case(self.compcode, j))
+                    .sum()
+            }
     }
 }
 
@@ -3511,6 +3567,130 @@ fn blosc_compress(data: &[u8], filter: &Filter) -> FormatResult<Vec<u8>> {
     Ok(out)
 }
 
+/// What `blosc_compress_ctx` is given besides its buffers.
+#[cfg(feature = "blosc")]
+struct BloscCompress {
+    clevel: u32,
+    doshuffle: u32,
+    typesize: usize,
+    compcode: u32,
+}
+
+#[cfg(feature = "blosc")]
+impl BloscCompress {
+    /// The blosc filter's: slot 2 is the type size; clevel, shuffle and
+    /// compressor are optional.
+    fn of(filter: &Filter) -> Self {
+        let cd = &filter.cd_values;
+        Self {
+            clevel: cd.get(4).copied().unwrap_or(5),
+            doshuffle: cd.get(5).copied().unwrap_or(1),
+            typesize: cd.get(2).copied().unwrap_or(1) as usize,
+            compcode: cd.get(6).copied().unwrap_or(BLOSC_BLOSCLZ),
+        }
+    }
+
+    /// The frame `blosc_compress_ctx` lays out for `nbytes` bytes, or why
+    /// it refuses these parameters.
+    fn params(&self, nbytes: usize) -> FormatResult<BloscParams> {
+        let Self {
+            clevel,
+            doshuffle,
+            typesize,
+            compcode,
+        } = *self;
+        let compformat = blosc_compformat(compcode)?;
+        let bad = |what: String| FormatError::InvalidData(format!("blosc compress: {what}"));
+        if clevel > 9 {
+            return Err(bad(format!("clevel {clevel} is not 0..9")));
+        }
+        if doshuffle > 2 {
+            return Err(bad(format!("shuffle {doshuffle} is not 0, 1 or 2")));
+        }
+        if typesize == 0 {
+            return Err(bad("typesize 0".into()));
+        }
+        if nbytes > BLOSC_MAX_BUFFERSIZE {
+            return Err(bad(format!("{nbytes} bytes exceed BLOSC_MAX_BUFFERSIZE")));
+        }
+        // A wider type is compressed as a stream of bytes.
+        let typesize = if typesize > BLOSC_MAX_TYPESIZE {
+            1
+        } else {
+            typesize
+        };
+        let blocksize = blosc_blocksize(compcode, clevel, typesize, nbytes);
+        let mut flags = compformat << 5;
+        if clevel == 0 || nbytes < BLOSC_MIN_BUFFERSIZE {
+            flags |= BLOSC_MEMCPYED;
+        }
+        flags |= match doshuffle {
+            1 => BLOSC_DOSHUFFLE,
+            2 => BLOSC_DOBITSHUFFLE,
+            _ => 0,
+        };
+        if !blosc_split_block(compcode, typesize, blocksize) {
+            flags |= BLOSC_DONT_SPLIT;
+        }
+        let frame = BloscFrame::new(flags, typesize, nbytes, blocksize);
+        Ok(BloscParams::new(BloscRelease::C1, frame, clevel, compcode))
+    }
+}
+
+/// c-blosc 1.x's `blosc_compress_ctx`, the block size computed: `src` as a
+/// blosc frame of at most `destsize` bytes, its blocks on the calling thread
+/// for one `numinternalthreads` and, under the `parallel` feature, split
+/// over at most that many of the crate's pool threads for more. Where C
+/// returns 0, the frame fitting nowhere in `destsize`, this is an error, as
+/// are bad parameters and 0 threads. The MEMCPYED copy fits `src.len()` + 16.
+///
+/// The blosc filter offers c-blosc only the chunk's size, so a frame that
+/// does not shrink the chunk fails the filter. A caller that gives C its
+/// room for the copy, as areaDetector's NDPluginCodec does, calls this.
+#[cfg(feature = "blosc")]
+pub fn blosc_compress_ctx(
+    clevel: u32,
+    shuffle: BloscShuffle,
+    typesize: usize,
+    src: &[u8],
+    destsize: usize,
+    compressor: BloscCompressor,
+    numinternalthreads: usize,
+) -> crate::Result<Vec<u8>> {
+    let threads = BloscThreads::ctx(numinternalthreads)?;
+    let p = BloscCompress {
+        clevel,
+        doshuffle: shuffle as u32,
+        typesize,
+        compcode: compressor as u32,
+    }
+    .params(src.len())?;
+    let mut out = Vec::new();
+    // SAFETY: the frame's header, bstarts and streams are stored to up to
+    // the length it returns, each stream's by the codec that reports it.
+    unsafe {
+        append_defined(&mut out, destsize.min(p.max_frame_len()), |w| {
+            blosc_compress_frame_into(p, threads, src, w)
+        })
+    }?;
+    Ok(out)
+}
+
+/// c-blosc 1.x's `blosc_decompress_ctx`, `destsize` being `dest.len()`: the
+/// frame `src` decoded into the front of `dest`, its blocks run as
+/// [`blosc_compress_ctx`] runs them, returning its nbytes. Where C returns
+/// a negative count, a frame it cannot read or nbytes past `destsize`, this
+/// is an error, as are 0 threads.
+#[cfg(feature = "blosc")]
+pub fn blosc_decompress_ctx(
+    src: &[u8],
+    dest: &mut [u8],
+    numinternalthreads: usize,
+) -> crate::Result<usize> {
+    let threads = BloscThreads::ctx(numinternalthreads)?;
+    Ok(blosc_decompress_into(src, &[], dest, threads)?)
+}
+
 /// `blosc_compress_ctx` into `out` (its `destsize` is `out.len()`),
 /// returning the frame's length. Where C returns 0 — the frame, compressed
 /// or MEMCPYED, does not fit — this is an error; `nbytes` + 16 always fits.
@@ -3520,47 +3700,20 @@ fn blosc_compress_into<B: Byte>(
     filter: &Filter,
     out: &mut [B],
 ) -> FormatResult<usize> {
-    let cd = &filter.cd_values;
-    // Slot 2 is the type size; clevel, shuffle and compressor are optional.
-    let typesize = cd.get(2).copied().unwrap_or(1) as usize;
-    let clevel = cd.get(4).copied().unwrap_or(5);
-    let doshuffle = cd.get(5).copied().unwrap_or(1);
-    let compcode = cd.get(6).copied().unwrap_or(BLOSC_BLOSCLZ);
-    let compformat = blosc_compformat(compcode)?;
-    let bad = |what: String| FormatError::InvalidData(format!("blosc compress: {what}"));
-    if clevel > 9 {
-        return Err(bad(format!("clevel {clevel} is not 0..9")));
-    }
-    if doshuffle > 2 {
-        return Err(bad(format!("shuffle {doshuffle} is not 0, 1 or 2")));
-    }
-    if typesize == 0 {
-        return Err(bad("typesize 0".into()));
-    }
-    let nbytes = data.len();
-    if nbytes > BLOSC_MAX_BUFFERSIZE {
-        return Err(bad(format!("{nbytes} bytes exceed BLOSC_MAX_BUFFERSIZE")));
-    }
-    // A wider type is compressed as a stream of bytes.
-    let typesize = if typesize > BLOSC_MAX_TYPESIZE {
-        1
-    } else {
-        typesize
-    };
-    let blocksize = blosc_blocksize(compcode, clevel, typesize, nbytes);
-    let mut flags = compformat << 5;
-    if clevel == 0 || nbytes < BLOSC_MIN_BUFFERSIZE {
-        flags |= BLOSC_MEMCPYED;
-    }
-    flags |= match doshuffle {
-        1 => BLOSC_DOSHUFFLE,
-        2 => BLOSC_DOBITSHUFFLE,
-        _ => 0,
-    };
-    if !blosc_split_block(compcode, typesize, blocksize) {
-        flags |= BLOSC_DONT_SPLIT;
-    }
-    let frame = BloscFrame::new(flags, typesize, nbytes, blocksize);
+    let p = BloscCompress::of(filter).params(data.len())?;
+    blosc_compress_frame_into(p, BloscThreads::Pool, data, out)
+}
+
+/// [`blosc_compress_into`] of the frame `p` lays out.
+#[cfg(feature = "blosc")]
+fn blosc_compress_frame_into<B: Byte>(
+    p: BloscParams,
+    threads: BloscThreads,
+    data: &[u8],
+    out: &mut [B],
+) -> FormatResult<usize> {
+    let frame = p.frame;
+    let (nbytes, mut flags) = (frame.nbytes, frame.flags);
 
     let too_short = FormatError::BufferTooShort {
         needed: nbytes + BLOSC_MAX_OVERHEAD,
@@ -3572,8 +3725,7 @@ fn blosc_compress_into<B: Byte>(
     }
     let mut ntbytes = 0;
     if flags & BLOSC_MEMCPYED == 0 {
-        let p = BloscParams::new(BloscRelease::C1, frame, clevel, compcode);
-        ntbytes = blosc_compress_blocks(p, data, out)?;
+        ntbytes = blosc_compress_blocks(p, threads, data, out)?;
         if ntbytes == 0 {
             flags |= BLOSC_MEMCPYED;
         }
@@ -3591,11 +3743,11 @@ fn blosc_compress_into<B: Byte>(
             BLOSC_VERSION_FORMAT,
             BLOSC_CODEC_VERSION_FORMAT,
             flags,
-            typesize as u8,
+            frame.typesize as u8,
         ],
     );
     B::copy_in(&mut out[4..8], &(nbytes as u32).to_le_bytes());
-    B::copy_in(&mut out[8..12], &(blocksize as u32).to_le_bytes());
+    B::copy_in(&mut out[8..12], &(frame.blocksize as u32).to_le_bytes());
     B::copy_in(&mut out[12..16], &(ntbytes as u32).to_le_bytes());
     Ok(ntbytes)
 }
@@ -3605,6 +3757,7 @@ fn blosc_compress_into<B: Byte>(
 #[cfg(feature = "blosc")]
 fn blosc_compress_blocks<B: Byte>(
     p: BloscParams,
+    threads: BloscThreads,
     data: &[u8],
     out: &mut [B],
 ) -> FormatResult<usize> {
@@ -3613,10 +3766,11 @@ fn blosc_compress_blocks<B: Byte>(
     if ntbytes > out.len() {
         return Ok(0);
     }
-    #[cfg(feature = "parallel")]
-    let (first, ntbytes) = blosc_compress_pooled(&p, data, out, ntbytes)?;
-    #[cfg(not(feature = "parallel"))]
-    let first = 0;
+    let (first, ntbytes) = match threads.pool_tasks(&frame, BLOSC_POOL_MIN_ENCODE) {
+        #[cfg(feature = "parallel")]
+        Some(tasks) => blosc_compress_pooled(&p, tasks, data, out, ntbytes)?,
+        _ => (0, ntbytes),
+    };
     blosc_compress_serial(&p, data, out, first, ntbytes)
 }
 
@@ -3661,20 +3815,19 @@ const BLOSC_SPILL_BLOCKS: usize = 4;
 /// slides down to `ntbytes` in block order. A block given its worst case
 /// compresses to what the serial loop writes wherever the room left holds
 /// that worst case: no block from `out` lands past the room it had, and a
-/// spilled block is placed only where it would not be trimmed. Returns the
-/// first block left to the serial loop and where it starts.
+/// spilled block is placed only where it would not be trimmed. A wave runs
+/// as at most `tasks` pool tasks. Returns the first block left to the
+/// serial loop and where it starts.
 #[cfg(all(feature = "blosc", feature = "parallel"))]
 fn blosc_compress_pooled<B: Byte>(
     p: &BloscParams,
+    tasks: usize,
     data: &[u8],
     out: &mut [B],
     mut ntbytes: usize,
 ) -> FormatResult<(usize, usize)> {
     use rayon::prelude::*;
     let frame = p.frame;
-    if frame.nblocks < 2 || frame.nbytes < BLOSC_POOL_MIN_ENCODE {
-        return Ok((0, ntbytes));
-    }
     let room = frame.worst_case(p.compcode, 0);
     let pooled = crate::parallel::install(|| {
         // A wave that fails drops the spill with it.
@@ -3702,6 +3855,7 @@ fn blosc_compress_pooled<B: Byte>(
                         .chain(spill_room.par_chunks_mut(room)),
                 )
                 .enumerate()
+                .with_min_len((n + spilled).div_ceil(tasks))
                 .try_for_each(|(k, (start, dest))| -> FormatResult<()> {
                     let block = frame.block_of(data, j + k);
                     let cbytes = with_blosc_scratch(frame.blocksize, |scratch| {
@@ -3828,6 +3982,7 @@ fn blosc_decompress_into<B: Byte>(
     src: &[u8],
     cd_values: &[u32],
     out: &mut [B],
+    threads: BloscThreads,
 ) -> FormatResult<usize> {
     let stored = blosc_frame(src, cd_values)?;
     let frame = stored.frame();
@@ -3849,10 +4004,11 @@ fn blosc_decompress_into<B: Byte>(
         );
         return Ok(frame.nbytes);
     }
-    #[cfg(feature = "parallel")]
-    let first = blosc_decompress_pooled(frame, src, out)?;
-    #[cfg(not(feature = "parallel"))]
-    let first = 0;
+    let first = match threads.pool_tasks(frame, BLOSC_POOL_MIN_DECODE) {
+        #[cfg(feature = "parallel")]
+        Some(tasks) => blosc_decompress_pooled(frame, tasks, src, out)?,
+        _ => 0,
+    };
     // A header's blocksize past nbytes makes one short block.
     with_blosc_scratch(frame.blocksize.min(frame.nbytes), |scratch| {
         for j in first..frame.nblocks {
@@ -3864,20 +4020,20 @@ fn blosc_decompress_into<B: Byte>(
 }
 
 /// The pool's share of [`blosc_decompress_into`]: every block of the frame,
-/// `out`, decoded in place. Returns the first block left to the serial loop.
+/// `out`, decoded in place, as at most `tasks` pool tasks. Returns the first
+/// block left to the serial loop.
 #[cfg(all(feature = "blosc", feature = "parallel"))]
 fn blosc_decompress_pooled<B: Byte>(
     frame: &BloscFrame,
+    tasks: usize,
     src: &[u8],
     out: &mut [B],
 ) -> FormatResult<usize> {
     use rayon::prelude::*;
-    if frame.nblocks < 2 || frame.nbytes < BLOSC_POOL_MIN_DECODE {
-        return Ok(0);
-    }
     let pooled = crate::parallel::install(|| {
         out.par_chunks_mut(frame.blocksize)
             .enumerate()
+            .with_min_len(frame.nblocks.div_ceil(tasks))
             .try_for_each(|(j, dest)| {
                 with_blosc_scratch(frame.blocksize, |scratch| {
                     scratch.decompress_block(frame, j, src, dest)
@@ -3903,7 +4059,7 @@ fn blosc_decompress(data: &[u8], cd_values: &[u32], limit: usize) -> FormatResul
     // whose count must equal the block's length.
     unsafe {
         append_defined(&mut out, nbytes, |w| {
-            blosc_decompress_into(data, cd_values, w)
+            blosc_decompress_into(data, cd_values, w, BloscThreads::Pool)
         })
     }?;
     Ok(out)
@@ -5946,6 +6102,185 @@ mod tests {
         assert_eq!(decoded[5], 37);
     }
 
+    /// With C's `nbytes + 16` room, `blosc_compress_ctx` writes c-blosc
+    /// 1.12.0's MEMCPYED frame for an input under 128 bytes, one at clevel 0
+    /// and noise, which the filter refuses as not shrinking the chunk; a
+    /// byte less room is C's 0. The header may differ in DONT_SPLIT alone:
+    /// 1.12.0 splits only BloscLZ and Snappy blocks, 1.21.6, whose rule this
+    /// crate follows, all but zstd's, and a MEMCPYED frame's reader ignores it.
+    #[cfg(feature = "blosc")]
+    #[test]
+    fn blosc_compress_ctx_writes_c_blosc_memcpyed_frames() {
+        use std::collections::BTreeSet;
+        let blob = include_bytes!("../../../tests/fixtures/blosc_c1120.bin");
+        let compressors = [
+            BloscCompressor::BloscLz,
+            BloscCompressor::Lz4,
+            BloscCompressor::Lz4Hc,
+            BloscCompressor::Snappy,
+            BloscCompressor::Zlib,
+            BloscCompressor::Zstd,
+        ];
+        let shuffles = [BloscShuffle::None, BloscShuffle::Byte, BloscShuffle::Bit];
+        let header = |frame: &[u8]| {
+            let mut h = frame[..BLOSC_MAX_OVERHEAD].to_vec();
+            h[2] &= !BLOSC_DONT_SPLIT;
+            h
+        };
+        let mut cases = BTreeSet::new();
+        let mut codes = BTreeSet::new();
+        for (cd, kind, nbytes, frame) in blosc_fixture_records(blob) {
+            if blosc_compformat(cd[6]).is_err() {
+                continue;
+            }
+            codes.insert(cd[6]);
+            let case = match (nbytes < BLOSC_MIN_BUFFERSIZE, cd[4], kind) {
+                (true, _, _) => "small",
+                (_, 0, _) => "clevel 0",
+                (_, _, 1) => "noise",
+                _ => continue,
+            };
+            let ctx = format!("cd {cd:?} {case}");
+            let input = blosc_fixture_input(kind, nbytes, cd[2] as usize);
+            let compress = |destsize| {
+                blosc_compress_ctx(
+                    cd[4],
+                    shuffles[cd[5] as usize],
+                    cd[2] as usize,
+                    &input,
+                    destsize,
+                    compressors[cd[6] as usize],
+                    1,
+                )
+            };
+            let ours = compress(nbytes + BLOSC_MAX_OVERHEAD).unwrap();
+            assert!(frame[2] & BLOSC_MEMCPYED != 0, "{ctx}");
+            assert_eq!(ours.len(), nbytes + BLOSC_MAX_OVERHEAD, "{ctx}");
+            assert_eq!(header(&ours), header(frame), "{ctx}");
+            assert!(
+                ours[BLOSC_MAX_OVERHEAD..] == frame[BLOSC_MAX_OVERHEAD..],
+                "{ctx}"
+            );
+            assert!(compress(nbytes + BLOSC_MAX_OVERHEAD - 1).is_err(), "{ctx}");
+            let pipeline = FilterPipeline {
+                filters: vec![Filter {
+                    id: FILTER_BLOSC,
+                    flags: 0,
+                    cd_values: cd.clone(),
+                    name: None,
+                }],
+            };
+            assert!(apply_filters(&pipeline, &input).is_err(), "{ctx} filter");
+            cases.insert((cd[6], case));
+        }
+        let want: BTreeSet<_> = codes
+            .iter()
+            .flat_map(|&c| ["small", "clevel 0", "noise"].map(|case| (c, case)))
+            .collect();
+        assert_eq!(cases, want);
+    }
+
+    /// `numinternalthreads` changes who runs the blocks, never the bytes:
+    /// every codec, zstd included, writes one frame on 1, 2, 3 or 8 threads,
+    /// and `blosc_decompress_ctx` reads it back, and every c-blosc 1.12.0
+    /// frame, on any of them. Zero threads, or a `dest` short of nbytes, is
+    /// an error.
+    #[cfg(feature = "blosc")]
+    #[test]
+    fn blosc_ctx_threads_change_no_byte() {
+        let compressors = [
+            BloscCompressor::BloscLz,
+            BloscCompressor::Lz4,
+            BloscCompressor::Lz4Hc,
+            BloscCompressor::Snappy,
+            BloscCompressor::Zlib,
+            BloscCompressor::Zstd,
+        ];
+        let nbytes = 1_050_000;
+        let input = blosc_fixture_input(2, nbytes, 4);
+        let mut tested = Vec::new();
+        for compressor in compressors {
+            if blosc_compformat(compressor as u32).is_err() {
+                continue;
+            }
+            let ctx = format!("{compressor:?}");
+            let compress = |threads| {
+                blosc_compress_ctx(
+                    1,
+                    BloscShuffle::Byte,
+                    4,
+                    &input,
+                    nbytes + BLOSC_MAX_OVERHEAD,
+                    compressor,
+                    threads,
+                )
+            };
+            let frame = compress(1).unwrap();
+            assert!(frame.len() < nbytes, "{ctx} compresses");
+            assert!(
+                blosc_frame(&frame, &[]).unwrap().frame().nblocks > 3,
+                "{ctx}"
+            );
+            for threads in [2, 3, 8] {
+                assert!(compress(threads).unwrap() == frame, "{ctx} {threads}");
+            }
+            assert!(compress(0).is_err(), "{ctx}");
+            for threads in [1, 2, 8] {
+                let mut out = vec![0u8; nbytes + 1];
+                assert_eq!(
+                    blosc_decompress_ctx(&frame, &mut out, threads).unwrap(),
+                    nbytes,
+                    "{ctx} {threads}"
+                );
+                assert!(out[..nbytes] == input[..], "{ctx} {threads}");
+            }
+            let mut short = vec![0u8; nbytes - 1];
+            assert!(
+                blosc_decompress_ctx(&frame, &mut short, 1).is_err(),
+                "{ctx}"
+            );
+            let mut out = vec![0u8; nbytes];
+            assert!(blosc_decompress_ctx(&frame, &mut out, 0).is_err(), "{ctx}");
+            tested.push(compressor);
+        }
+        #[cfg(feature = "zstd")]
+        assert!(tested.contains(&BloscCompressor::Zstd));
+
+        let blob = include_bytes!("../../../tests/fixtures/blosc_c1120.bin");
+        for (cd, kind, nbytes, frame) in blosc_fixture_records(blob) {
+            if blosc_compformat(cd[6]).is_err() {
+                continue;
+            }
+            let input = blosc_fixture_input(kind, nbytes, cd[2] as usize);
+            for threads in [1, 4] {
+                let mut out = vec![0u8; nbytes];
+                let n = blosc_decompress_ctx(frame, &mut out, threads).unwrap();
+                assert_eq!((n, &out), (nbytes, &input), "cd {cd:?} {threads}");
+            }
+        }
+    }
+
+    /// One thread, or one block, runs inline; `n` threads cap the pool's
+    /// tasks at `n` whatever the frame's size; the filter keeps its size
+    /// threshold and the whole pool.
+    #[cfg(feature = "blosc")]
+    #[test]
+    fn blosc_threads_pick_inline_or_capped_pool() {
+        let frame = |nbytes| BloscFrame::new(0, 4, nbytes, 64 * 1024);
+        let (small, big) = (frame(256 * 1024), frame(BLOSC_POOL_MIN_ENCODE));
+        let ctx = |n| BloscThreads::ctx(n).unwrap();
+        assert!(BloscThreads::ctx(0).is_err());
+        assert_eq!(ctx(1).pool_tasks(&big, BLOSC_POOL_MIN_ENCODE), None);
+        assert_eq!(ctx(3).pool_tasks(&small, BLOSC_POOL_MIN_ENCODE), Some(3));
+        assert_eq!(ctx(3).pool_tasks(&frame(1000), BLOSC_POOL_MIN_ENCODE), None);
+        let pool = BloscThreads::Pool;
+        assert_eq!(pool.pool_tasks(&small, BLOSC_POOL_MIN_ENCODE), None);
+        assert_eq!(
+            pool.pool_tasks(&big, BLOSC_POOL_MIN_ENCODE),
+            Some(usize::MAX)
+        );
+    }
+
     /// The pool's waves write the frame the serial loop writes: from
     /// compressible blocks; from blocks stored raw until the room left is
     /// short of a worst case and the serial loop fits the compressible last
@@ -6094,7 +6429,8 @@ mod tests {
             for cut in [0, 15, 16, 17, frame.len() / 2] {
                 let cut = cut.min(frame.len() - 1);
                 assert!(
-                    blosc_decompress_into(&frame[..cut], &cd, &mut out).is_err(),
+                    blosc_decompress_into(&frame[..cut], &cd, &mut out, BloscThreads::Pool)
+                        .is_err(),
                     "cut {cut}"
                 );
             }
@@ -6104,7 +6440,7 @@ mod tests {
             let mut bad = frame.to_vec();
             for at in 16..bad.len().min(16 + 4 * 8 + 32) {
                 bad[at] ^= 0x5A;
-                let _ = blosc_decompress_into(&bad, &cd, &mut out);
+                let _ = blosc_decompress_into(&bad, &cd, &mut out, BloscThreads::Pool);
                 bad[at] ^= 0x5A;
             }
         }

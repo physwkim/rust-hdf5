@@ -27,7 +27,7 @@ use crate::io::file_handle::ReadDst;
 use crate::io::reader::{
     check_hyperslab_read, read_image_into_new, DatasetReadInfo, ExternalFileSegment, Hdf5Reader,
 };
-use crate::io::writer::{ChunkBytes, ChunkCreateProps, ChunkIndexKind};
+use crate::io::writer::{ChunkBytes, ChunkCreateProps, ChunkIndexKind, Hdf5Writer, Writes};
 use crate::types::{element_width, H5Type};
 
 // ---------------------------------------------------------------------------
@@ -3398,6 +3398,22 @@ impl H5Dataset {
         self.write_chunk_at_inner(chunk_coords, ChunkBytes::Unfiltered(data), "write_chunk_at")
     }
 
+    /// [`write_chunk_at`](Self::write_chunk_at) of several chunks, each a
+    /// `(chunk_coords, data)` pair stored as `write_chunk_at` stores it. The
+    /// filter pipeline runs over the whole batch first, in parallel on the
+    /// crate's pool, and then the chunks are stored in order; a chunk whose
+    /// filter fails stores none of them. The dataspace grows once, to cover
+    /// every chunk.
+    pub fn write_chunks_at(&self, chunks: &[(&[u64], &[u8])]) -> Result<()> {
+        let coords: Vec<&[u64]> = chunks.iter().map(|&(c, _)| c).collect();
+        self.write_chunks_at_inner(
+            &coords,
+            |_| Writes::Elements,
+            "write_chunks_at",
+            |writer, index| writer.write_chunks_at_coords_inner(index, chunks),
+        )
+    }
+
     /// Write an already-filtered chunk **verbatim** to a chunked dataset,
     /// addressed by its chunk-grid coordinates.
     ///
@@ -3439,6 +3455,24 @@ impl H5Dataset {
         bytes: ChunkBytes<'_>,
         what: &str,
     ) -> Result<()> {
+        self.write_chunks_at_inner(
+            &[chunk_coords],
+            |extends| bytes.writes(extends),
+            what,
+            |writer, index| writer.write_chunk_at_coords_inner(index, chunk_coords, bytes),
+        )
+    }
+
+    /// The extent half of a coordinate-addressed write of the chunks at
+    /// `chunk_coords`, which `store` writes: `writes` says what storing
+    /// them puts in storage, given whether they grow the extent.
+    fn write_chunks_at_inner(
+        &self,
+        chunk_coords: &[&[u64]],
+        writes: impl Fn(bool) -> Writes,
+        what: &str,
+        store: impl FnOnce(&Hdf5Writer, usize) -> crate::io::IoResult<()>,
+    ) -> Result<()> {
         match &self.info {
             DatasetInfo::Writer {
                 index, chunk_index, ..
@@ -3448,7 +3482,6 @@ impl H5Dataset {
                         "{what} is only for chunked datasets"
                     )));
                 };
-                let coords: Vec<u64> = chunk_coords.to_vec();
                 let inner = borrow_inner(&self.file_inner)?;
                 let writer = match &*inner {
                     H5FileInner::Writer(w) => w,
@@ -3462,10 +3495,10 @@ impl H5Dataset {
                 // and the extend below must not interleave with a concurrent
                 // same-dataset operation.
                 let cell = writer.ds(*index);
-                let op = cell.write_op(bytes.writes(false))?;
+                let op = cell.write_op(writes(false))?;
                 let dims = writer.dataset_dims(*index).to_vec();
                 // Only the indexes that can grow (v2 B-tree, v1 B-tree,
-                // extensible array) move the extent with the chunk: compute
+                // extensible array) move the extent with the chunks: compute
                 // the grown dimensions up-front, before any chunk is written,
                 // so an overflowing coordinate cannot leave an orphaned chunk
                 // in the file. The writer refuses a coordinate list of the
@@ -3482,27 +3515,29 @@ impl H5Dataset {
                         Hdf5Error::InvalidState("dataset has no chunk info".into())
                     })?;
                     let max_dims = writer.dataset_max_dims(*index);
-                    for (d, new) in new_dims.iter_mut().enumerate() {
-                        let (Some(&c), Some(&cd), Some(&max)) =
-                            (coords.get(d), chunk_dims.get(d), max_dims.get(d))
-                        else {
-                            break;
-                        };
-                        let needed = c
-                            .checked_add(1)
-                            .and_then(|c| c.checked_mul(cd))
-                            .ok_or_else(|| {
-                                Hdf5Error::InvalidState(format!(
-                                    "chunk coordinate {c} in dimension {d} is too large"
-                                ))
-                            })?
-                            .min(max);
-                        *new = (*new).max(needed);
+                    for coords in chunk_coords {
+                        for (d, new) in new_dims.iter_mut().enumerate() {
+                            let (Some(&c), Some(&cd), Some(&max)) =
+                                (coords.get(d), chunk_dims.get(d), max_dims.get(d))
+                            else {
+                                break;
+                            };
+                            let needed = c
+                                .checked_add(1)
+                                .and_then(|c| c.checked_mul(cd))
+                                .ok_or_else(|| {
+                                    Hdf5Error::InvalidState(format!(
+                                        "chunk coordinate {c} in dimension {d} is too large"
+                                    ))
+                                })?
+                                .min(max);
+                            *new = (*new).max(needed);
+                        }
                     }
                 }
-                // Refused before the chunk is stored, not by the extend after.
-                op.writes(bytes.writes(new_dims != dims))?;
-                writer.write_chunk_at_coords_inner(*index, &coords, bytes)?;
+                // Refused before the chunks are stored, not by the extend after.
+                op.writes(writes(new_dims != dims))?;
+                store(writer, *index)?;
                 if new_dims != dims {
                     writer.extend_dataset_inner(&op, &new_dims)?;
                 }
