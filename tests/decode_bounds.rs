@@ -476,3 +476,41 @@ fn image_one_byte_past_the_bound_fails() {
     }
     assert!(decoded.is_empty(), "{decoded:#?}");
 }
+
+/// A zstd chunk decodes straight into the image it is read into: a frame
+/// of four times the image fails allocating less than the image, and a
+/// frame of the image peaks at least the image below the bounded decode,
+/// which builds one, and gives that decode's bytes.
+#[test]
+#[cfg(feature = "zstd")]
+fn zstd_decodes_into_the_image_with_no_buffer_of_its_own() {
+    let serial = serial();
+    let p = pipeline(&[(FILTER_ZSTD, &[3])]);
+    let content = |n: usize| -> Vec<u8> { (0..n).map(|i| (i / 3 % 251) as u8).collect() };
+    let mut out = vec![0u8; IMAGE];
+
+    let over = apply_filters(&p, &content(4 * IMAGE)).unwrap();
+    let (refused, peak) = peak_during(&serial, || {
+        reverse_filters_masked_into(&p, &over, 0, &mut out)
+    });
+    assert!(
+        refused.is_err() && peak < IMAGE,
+        "{refused:?} at a peak of {peak}"
+    );
+
+    let want = content(IMAGE);
+    let stored = apply_filters(&p, &want).unwrap();
+    let (bounded, bounded_peak) = peak_during(&serial, || {
+        reverse_filters_masked_bounded(&p, &stored, 0, IMAGE)
+    });
+    let (decoded, peak) = peak_during(&serial, || {
+        reverse_filters_masked_into(&p, &stored, 0, &mut out)
+    });
+    assert!(
+        peak + IMAGE <= bounded_peak,
+        "into the image at a peak of {peak}, bounded at {bounded_peak}"
+    );
+    assert_eq!(decoded.ok(), Some(IMAGE));
+    assert_eq!(out, bounded.unwrap());
+    assert_eq!(out, want);
+}

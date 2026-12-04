@@ -1201,9 +1201,9 @@ fn copy_image_into<B: Byte>(image: &[u8], out: &mut [B]) -> usize {
 /// Reverse one filter into `out`, returning the length of the image it
 /// produced, which `out` holds.
 ///
-/// Only inflate, blosc and blosc2 have decoders that can be pointed at a
-/// caller's buffer; every other filter builds its image and copies it, which
-/// is what the caller would have done with it anyway.
+/// Only inflate, zstd, blosc and blosc2 have decoders that can be pointed at
+/// a caller's buffer; every other filter builds its image and copies it,
+/// which is what the caller would have done with it anyway.
 fn reverse_single_filter_into<B: Byte>(
     filter: &Filter,
     data: &[u8],
@@ -1220,6 +1220,10 @@ fn reverse_single_filter_into<B: Byte>(
     #[cfg(feature = "blosc")]
     if filter.id == FILTER_BLOSC2 {
         return blosc2::decompress_into(data, &filter.cd_values, out);
+    }
+    #[cfg(feature = "zstd")]
+    if filter.id == FILTER_ZSTD {
+        return zstd_decompress_into(&mut rust_zstd::Decompressor::new(), data, B::init(out));
     }
     Ok(copy_image_into(
         &reverse_single_filter(filter, data, out.len())?,
@@ -1455,6 +1459,11 @@ fn zstd_decompress_into(
 ) -> FormatResult<usize> {
     let err = |e: String| FormatError::InvalidData(format!("zstd decompress: {e}"));
     zstd.reset();
+    // A frame's window is allocated before its content proves too long for
+    // `dst`. One that declares a content size `dst` holds decodes past the
+    // limit; one that declares none, which H5Z zstd cannot size, does not.
+    let room = dst.len().max(1).next_power_of_two().trailing_zeros();
+    zstd.set_window_log_max(room.clamp(10, if usize::BITS == 32 { 30 } else { 31 }));
     let (mut ip, mut op) = (0, 0);
     loop {
         let hint = zstd
