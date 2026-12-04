@@ -10548,21 +10548,20 @@ impl Hdf5Writer {
                 self.collect_live_subtree(root, &mut ds, &mut gs);
             }
             gs.drain(..spared.len());
-            let promote = self
-                .hard_link_ends()
-                .into_iter()
-                .find_map(|(slot, parent, target)| match target {
-                    HardLinkTarget::Group(gi)
-                        if self.hard_link_alive(parent, target)
-                            && Self::outside(parent, &gs)
-                            && gs.contains(&gi) =>
-                    {
-                        Some((gi, Some(slot)))
-                    }
-                    HardLinkTarget::Group(_)
-                    | HardLinkTarget::Dataset(_)
-                    | HardLinkTarget::Root => None,
-                });
+            let doomed: &[usize] = &gs;
+            let promote = gs
+                .iter()
+                .flat_map(|&gi| {
+                    let target = HardLinkTarget::Group(gi);
+                    self.hard_links_to(target)
+                        .into_iter()
+                        .filter(move |&(_, parent)| {
+                            self.hard_link_alive(parent, target) && Self::outside(parent, doomed)
+                        })
+                        .map(move |(slot, _)| (slot, gi))
+                })
+                .min()
+                .map(|(slot, gi)| (gi, Some(slot)));
             let kept = promote.or_else(|| {
                 gs.iter()
                     .find(|&&gi| self.held_unnamed(HardLinkTarget::Group(gi), &gs))
@@ -10583,10 +10582,10 @@ impl Hdf5Writer {
                 spared.push(gi);
                 continue;
             }
-            let orphan = (0..self.group_count()).find(|&gi| {
+            let (unnamed_groups, unnamed_datasets) = self.unnamed_held_in(&gs);
+            let orphan = unnamed_groups.into_iter().find(|&gi| {
                 let target = HardLinkTarget::Group(gi);
                 !plan.roots.contains(&gi)
-                    && self.grp(gi).lock().life == Life::Unnamed
                     && self.named_outside(target, &gs).is_none()
                     && !self.held_unnamed(target, &gs)
             });
@@ -10594,9 +10593,7 @@ impl Hdf5Writer {
                 plan.roots.push(gi);
                 continue;
             }
-            let unnamed =
-                (0..self.dataset_count()).filter(|&di| self.ds(di).lock().life == Life::Unnamed);
-            for di in ds.into_iter().chain(unnamed) {
+            for di in ds.into_iter().chain(unnamed_datasets) {
                 let target = HardLinkTarget::Dataset(di);
                 if let Some(slot) = self.named_outside(target, &gs) {
                     plan.kept.push((Survivor::Dataset(di), Some(slot)));
@@ -10611,6 +10608,41 @@ impl Hdf5Writer {
             plan.groups = gs;
             return plan;
         }
+    }
+
+    /// The groups and the datasets no path names that a link carried in one
+    /// of the groups `gs` holds, each by index. Only these can lose their last
+    /// holder when `gs` is freed: [`unname`](Self::unname) takes an object out
+    /// of every path only while a link holds it, unseen links stay as the
+    /// reopen found them, and a carried hard link goes only once its group is
+    /// freed, which happens only here.
+    fn unnamed_held_in(&self, gs: &[usize]) -> (Vec<usize>, Vec<usize>) {
+        let addrs: HashSet<u64> = {
+            let links = self.preserved_links.lock();
+            gs.iter()
+                .flat_map(|&gi| links.in_group(Some(gi)))
+                .filter_map(|l| l.link.hard())
+                .collect()
+        };
+        if addrs.is_empty() {
+            return (Vec::new(), Vec::new());
+        }
+        let held = |life: Life, addr: u64| life == Life::Unnamed && addrs.contains(&addr);
+        let groups = (0..self.group_count())
+            .filter(|&gi| {
+                let grp = self.grp(gi);
+                let g = grp.lock();
+                held(g.life, g.obj_header_addr)
+            })
+            .collect();
+        let datasets = (0..self.dataset_count())
+            .filter(|&di| {
+                let ds = self.ds(di);
+                let m = ds.lock();
+                held(m.life, m.obj_header_addr)
+            })
+            .collect();
+        (groups, datasets)
     }
 
     /// Unlink group `gidx` by its own name: see

@@ -173,12 +173,47 @@ fn deleting_a_name_keeps_an_object_another_group_names_not_in_utf8() {
     }
 }
 
+/// The length of a copy of `name` once a write session deletes each of
+/// `ops` and then writes a dataset the size of `m`.
+fn length_with_new_dataset(name: &str, ops: &[&str]) -> u64 {
+    let path = std::env::temp_dir().join(format!(
+        "rust_hdf5_name_bytes_reuse_{}_{name}_{}.h5",
+        std::process::id(),
+        ops.join("+")
+    ));
+    std::fs::copy(fixture(name), &path).unwrap();
+    let rw = H5File::open_rw(&path).unwrap();
+    for op in ops {
+        rw.delete_link(op).unwrap();
+    }
+    rw.new_dataset::<i64>()
+        .shape([2])
+        .create("n")
+        .unwrap()
+        .write_raw(&[0i64, 1])
+        .unwrap();
+    rw.close().unwrap();
+    let len = std::fs::metadata(&path).unwrap().len();
+    std::fs::remove_file(&path).ok();
+    len
+}
+
 /// An object only a link not named in UTF-8 holds is freed with the group
-/// that holds that link, and a group so freed takes what it holds along.
+/// that holds that link, and a group so freed takes what it holds along:
+/// a dataset written after takes the space they give back, so the file ends
+/// before where it does when the session frees only the group.
 #[test]
 fn an_unnamed_object_is_freed_with_the_group_holding_its_last_link() {
     for name in HELD {
         delete(name, &["m", "h2"], &["d", "k/x"]);
         delete(name, &["d", "k", "h"], &["m"]);
+        assert!(
+            length_with_new_dataset(name, &["m", "h2"]) < length_with_new_dataset(name, &["h2"]),
+            "{name}"
+        );
+        assert!(
+            length_with_new_dataset(name, &["k", "h"]) < length_with_new_dataset(name, &["h"]),
+            "{name}"
+        );
     }
 }
