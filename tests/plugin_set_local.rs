@@ -1,11 +1,11 @@
 //! At create the bitshuffle, blosc and blosc2 filters of hdf5plugin 6.0.0
 //! and h5py's LZF filter fill in parameters from the dataset's type and
 //! chunk through their set_local callbacks. The builder makes every dataset
-//! of `fixtures/gen_plugin_set_local.py` again from the options h5py passed
-//! to `H5Pset_filter`, writes the fixture's elements where this build
-//! encodes the filter, and libhdf5 1.14.6 and 2.0 find the same stored
-//! pipeline message and read the same values. The options bitshuffle's
-//! set_local refuses are refused.
+//! of `fixtures/gen_plugin_set_local.py` whose codec this build has again
+//! from the options h5py passed to `H5Pset_filter`, and refuses the others;
+//! it writes the fixture's elements, and libhdf5 1.14.6 and 2.0 find the
+//! same stored pipeline message and read the same values. The options
+//! bitshuffle's set_local refuses are refused.
 
 use rust_hdf5::format::messages::datatype::{ByteOrder, CompoundMember, DatatypeMessage};
 use rust_hdf5::format::messages::filter::{
@@ -262,8 +262,9 @@ const UNWRITTEN: [&str; 6] = [
 /// Whether this build decodes and encodes every filter of `pipeline`.
 fn coded(pipeline: &FilterPipeline) -> bool {
     pipeline.filters.iter().all(|f| match f.id {
-        FILTER_BLOSC => cfg!(feature = "blosc"),
+        FILTER_BLOSC | FILTER_BLOSC2 => cfg!(feature = "blosc"),
         FILTER_BSHUF if f.cd_values.get(1) == Some(&2) => cfg!(feature = "lz4"),
+        FILTER_BSHUF if f.cd_values.get(1) == Some(&3) => cfg!(feature = "zstd"),
         _ => true,
     })
 }
@@ -324,8 +325,13 @@ fn the_builder_fills_in_what_plugin_set_local_does() {
         if *name == FILL.0 {
             b = b.fill_value_bytes(&FILL.1.to_le_bytes());
         }
-        let d = b.create(name).unwrap_or_else(|e| panic!("{name}: {e}"));
-        if !UNWRITTEN.contains(name) && coded(pipeline) {
+        let made = b.create(name);
+        if !coded(pipeline) {
+            assert!(made.is_err(), "{name} was created without its codec");
+            continue;
+        }
+        let d = made.unwrap_or_else(|e| panic!("{name}: {e}"));
+        if !UNWRITTEN.contains(name) {
             let image = fixture.dataset(name).unwrap().read_raw_bytes().unwrap();
             d.write_raw_bytes(&image)
                 .unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -343,7 +349,7 @@ fn the_builder_fills_in_what_plugin_set_local_does() {
     assert!(file.dataset("bs_block12").is_err());
     file.close().unwrap();
 
-    let names: Vec<&str> = cases.iter().map(|c| c.0).collect();
+    let names: Vec<&str> = cases.iter().filter(|c| coded(&c.3)).map(|c| c.0).collect();
     for py in PYTHONS {
         if !std::path::Path::new(py).exists() {
             eprintln!("skipping {py}: not present");

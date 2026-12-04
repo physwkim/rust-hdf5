@@ -11433,6 +11433,7 @@ mod tests {
     /// [`H5Dataset::filters`] reports the stored pipeline in order — and
     /// the negative case: an unfiltered dataset reports an empty pipeline,
     /// not an error.
+    #[cfg(feature = "deflate")]
     #[test]
     fn filters_reports_the_stored_pipeline() {
         use crate::format::messages::filter::{FILTER_DEFLATE, FILTER_SHUFFLE, FLAG_OPTIONAL};

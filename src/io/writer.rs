@@ -8211,6 +8211,23 @@ impl Hdf5Writer {
             if !filters_ignored(pipeline, dataspace.class, datatype)? {
                 create.requested_pipeline = Some(pipeline.clone());
                 pipeline.set_local(datatype, chunk_dims, &Fill::Default)?;
+                for f in &pipeline.filters {
+                    let why = match f.missing_encoder() {
+                        Some(filter::MissingEncoder::Feature(feature)) => {
+                            format!("filter {} needs the cargo feature '{feature}'", f.id)
+                        }
+                        Some(filter::MissingEncoder::Unregistered)
+                            if f.flags & filter::FLAG_OPTIONAL == 0 =>
+                        {
+                            format!("required filter {} is not registered", f.id)
+                        }
+                        _ => continue,
+                    };
+                    return Err(crate::io::IoError::Unsupported(format!(
+                        "cannot create '{}': {why}",
+                        create.name
+                    )));
+                }
             }
         }
         Ok(create)
@@ -29072,7 +29089,7 @@ mod tests {
                 &[0],
                 &[u64::MAX],
                 &[u32::MAX as u64],
-                FilterPipeline::deflate(4),
+                FilterPipeline::shuffle(),
             )
             .unwrap();
         assert_eq!(writer.ds(at_limit).lock().layout_version, 4);
@@ -29083,7 +29100,7 @@ mod tests {
                 &[0],
                 &[u64::MAX],
                 &[u32::MAX as u64 + 1],
-                FilterPipeline::deflate(4),
+                FilterPipeline::shuffle(),
             )
             .unwrap_err();
         assert!(err.to_string().contains("less than 2^32"), "{err}");

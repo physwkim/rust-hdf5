@@ -235,7 +235,7 @@ fn a_filtered_stream_reads_back_past_the_first_paged_data_block() {
     stream_reads_back(
         "filtered",
         |w| {
-            w.create_streaming_dataset_compressed::<u8>("frames", &[8], FilterPipeline::deflate(4))
+            w.create_streaming_dataset_compressed::<u8>("frames", &[8], FilterPipeline::shuffle())
                 .unwrap()
         },
         |w, ds, f| w.append_frame_raw(ds, f, 1).unwrap(),

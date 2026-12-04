@@ -178,7 +178,7 @@ pub enum ScaleType {
     /// `H5Z_SO_FLOAT_DSCALE`: a float, keeping `scale_factor` decimal digits.
     FloatDScale = 0,
     /// `H5Z_SO_FLOAT_ESCALE`: a float scaled by exponent, which the filter
-    /// refuses to run (H5Zscaleoffset.c:1177), so an optional one is
+    /// refuses to run (H5Zscaleoffset.c:1178-1179), so an optional one is
     /// skipped on every chunk.
     FloatEScale = 1,
     /// `H5Z_SO_INT`: an integer, packed to `scale_factor` bits (0: as few
@@ -231,6 +231,46 @@ impl Filter {
         let name = self.name.as_deref().or_else(|| registered_name(self.id))?;
         name.split('\0').next()
     }
+
+    /// What this build lacks to compress through the filter, with the
+    /// parameters set_local leaves it.
+    pub(crate) fn missing_encoder(&self) -> Option<MissingEncoder> {
+        const DEFLATE: (&str, bool) = ("deflate", cfg!(feature = "deflate"));
+        const LZ4: (&str, bool) = ("lz4", cfg!(feature = "lz4"));
+        const ZSTD: (&str, bool) = ("zstd", cfg!(feature = "zstd"));
+        const BZIP2: (&str, bool) = ("bzip2", cfg!(feature = "bzip2"));
+        const BLOSC: (&str, bool) = ("blosc", cfg!(feature = "blosc"));
+        let (feature, built) = match self.id {
+            FILTER_DEFLATE => DEFLATE,
+            FILTER_LZ4 => LZ4,
+            FILTER_ZSTD => ZSTD,
+            FILTER_BZIP2 => BZIP2,
+            FILTER_BLOSC | FILTER_BLOSC2 if !BLOSC.1 => BLOSC,
+            FILTER_BLOSC | FILTER_BLOSC2 => match self.cd_values.get(6) {
+                Some(&c) if c == BloscCompressor::Zlib as u32 => DEFLATE,
+                Some(&c) if c == BloscCompressor::Zstd as u32 => ZSTD,
+                _ => return None,
+            },
+            FILTER_BSHUF => match BshufCodec::of(self) {
+                BshufCodec::Plain => return None,
+                BshufCodec::Lz4 => LZ4,
+                BshufCodec::Zstd(_) => ZSTD,
+            },
+            FILTER_SHUFFLE | FILTER_FLETCHER32 | FILTER_SZIP | FILTER_NBIT | FILTER_SCALEOFFSET
+            | FILTER_LZF | FILTER_BITGROOM | FILTER_BITROUND => return None,
+            _ => return Some(MissingEncoder::Unregistered),
+        };
+        (!built).then_some(MissingEncoder::Feature(feature))
+    }
+}
+
+/// What a build lacks to compress through a filter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MissingEncoder {
+    /// The cargo feature building its codec.
+    Feature(&'static str),
+    /// No build has it: libhdf5 without its plugin finds it unregistered.
+    Unregistered,
 }
 
 impl FilterPipeline {
@@ -1773,7 +1813,7 @@ fn apply_single_filter(filter: &Filter, data: &[u8], pass: Pass) -> FormatResult
         },
         #[cfg(not(feature = "bzip2"))]
         FILTER_BZIP2 => Err(FormatError::UnsupportedFeature(
-            "BZIP2 requires 'bzip2_filter' feature".into(),
+            "BZIP2 requires the 'bzip2' feature".into(),
         )),
 
         // =====================================================================
@@ -6115,6 +6155,27 @@ mod tests {
             let encoded = pipeline.encode();
             let (decoded, _) = FilterPipeline::decode(&encoded).unwrap();
             assert_eq!(decoded.filters[0].id, id);
+        }
+    }
+
+    #[test]
+    fn missing_encoder_calls_unregistered_what_the_encoder_has_no_arm_for() {
+        for id in 0..=u16::MAX {
+            let filter = Filter {
+                id,
+                flags: FLAG_MANDATORY,
+                cd_values: vec![],
+                name: None,
+            };
+            let no_arm = matches!(
+                apply_single_filter(&filter, &[0; 8], Pass::Forward),
+                Err(FormatError::UnsupportedFeature(m)) if m == format!("filter id {id}")
+            );
+            assert_eq!(
+                filter.missing_encoder() == Some(MissingEncoder::Unregistered),
+                no_arm,
+                "filter {id}"
+            );
         }
     }
 }
