@@ -10741,6 +10741,16 @@ impl Hdf5Writer {
                 return refuse(&g.name, why);
             }
         }
+        let reached = self.types_reached_by(release);
+        {
+            let reg = self.committed_datatypes.lock();
+            if reached
+                .iter()
+                .all(|&t| reg[t].attributes.unread().is_none())
+            {
+                return Ok(());
+            }
+        }
         let before = self.committed_datatype_counts_without(&Release::default());
         let after = self.committed_datatype_counts_without(release);
         for (i, _) in before
@@ -12194,6 +12204,79 @@ impl Hdf5Writer {
             }
         }
         counts
+    }
+
+    /// Every committed type whose count `release` can change: those what it
+    /// lets go of shares or names, then those their attributes share. It may
+    /// hold more, never less: each contribution
+    /// [`committed_datatype_counts_without`](Self::committed_datatype_counts_without)
+    /// leaves out for a release is reached here.
+    fn types_reached_by(&self, release: &Release<'_>) -> BTreeSet<usize> {
+        let shares = |attrs: &[AttributeEntry]| -> Vec<usize> {
+            attrs
+                .iter()
+                .filter_map(|a| self.attribute_type(a))
+                .collect()
+        };
+        let mut reached = BTreeSet::new();
+        for &i in &release.datasets {
+            let ds = self.ds(i);
+            let m = ds.lock();
+            reached.extend(m.committed_type);
+            reached.extend(shares(m.attributes.modelled()));
+        }
+        for &gi in &release.groups {
+            reached.extend(shares(self.grp(gi).lock().attributes.modelled()));
+        }
+        reached.extend(release.type_link.map(|(i, _)| i));
+        if let Some((scope, name)) = release.attribute {
+            let named = |attrs: &[AttributeEntry]| -> Vec<usize> {
+                attrs
+                    .iter()
+                    .filter(|a| a.name() == name)
+                    .filter_map(|a| self.attribute_type(a))
+                    .collect()
+            };
+            reached.extend(match scope {
+                AttrScope::Root => named(self.root_attributes.lock().modelled()),
+                AttrScope::Group(gi) => named(self.grp(gi).lock().attributes.modelled()),
+                AttrScope::Dataset(i) => named(self.ds(i).lock().attributes.modelled()),
+                AttrScope::Kept(k) => named(&self.adopted.lock()[k].attributes),
+                AttrScope::Datatype(i) => {
+                    named(self.committed_datatypes.lock()[i].attributes.modelled())
+                }
+            });
+        }
+        if !release.groups.is_empty() {
+            let held = |parent: Option<usize>| parent.is_some_and(|p| release.groups.contains(&p));
+            let addrs: Vec<u64> = {
+                let reg = self.committed_datatypes.lock();
+                reached.extend(
+                    reg.iter()
+                        .enumerate()
+                        .filter(|(_, t)| t.links.iter().any(|l| held(l.parent)))
+                        .map(|(i, _)| i),
+                );
+                reg.iter().map(CommittedDatatype::addr).collect()
+            };
+            reached.extend(
+                addrs
+                    .iter()
+                    .enumerate()
+                    .filter(|&(_, &addr)| self.carried_links_to(addr).into_iter().any(held))
+                    .map(|(i, _)| i),
+            );
+        }
+        let mut pending: Vec<usize> = reached.iter().copied().collect();
+        while let Some(t) = pending.pop() {
+            let shared = shares(self.committed_datatypes.lock()[t].attributes.modelled());
+            for s in shared {
+                if reached.insert(s) {
+                    pending.push(s);
+                }
+            }
+        }
+        reached
     }
 
     /// Append the link naming each committed datatype whose parent group is
