@@ -25,7 +25,7 @@ zlib-rs = { version = "0.6", default-features = false, features = [
     "std",
 ], optional = true }
 bzip2 = { version = "0.6", optional = true }
-rust-zstd = { version = "0.4.1", default-features = false, optional = true }
+rust-zstd = { version = "0.4.2", default-features = false, optional = true }
 snap = { version = "1", optional = true }
 rayon = { version = "1", optional = true }
 memmap2 = { version = "0.9", optional = true }

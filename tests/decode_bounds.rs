@@ -514,3 +514,54 @@ fn zstd_decodes_into_the_image_with_no_buffer_of_its_own() {
     assert_eq!(out, bounded.unwrap());
     assert_eq!(out, want);
 }
+
+/// A zstd frame of `len` sevens in RLE blocks of at most `block` bytes,
+/// under window descriptor `window`, declaring `len` as its content size
+/// when `fcs`.
+#[cfg(feature = "zstd")]
+fn zstd_sevens(len: usize, block: usize, window: u8, fcs: bool) -> Vec<u8> {
+    let mut z = vec![
+        0x28,
+        0xB5,
+        0x2F,
+        0xFD,
+        if fcs { 0x80 } else { 0x00 },
+        window,
+    ];
+    if fcs {
+        z.extend_from_slice(&(len as u32).to_le_bytes());
+    }
+    let mut left = len;
+    while left > 0 {
+        let n = left.min(block);
+        left -= n;
+        let header = (n << 3) | (1 << 1) | usize::from(left == 0);
+        z.extend_from_slice(&header.to_le_bytes()[..3]);
+        z.push(7);
+    }
+    z
+}
+
+/// A zstd frame whose content size is more than the image fails at its
+/// header and writes nothing, though its 32 KiB window fits; a 1 MiB
+/// window, past the image, is refused only in a frame that declares no
+/// content size.
+#[test]
+#[cfg(feature = "zstd")]
+fn zstd_refuses_by_content_size_first_and_by_window_without_one() {
+    let _serial = serial();
+    let p = pipeline(&[(FILTER_ZSTD, &[])]);
+    let mut out = vec![0xAAu8; IMAGE];
+
+    let over = zstd_sevens(IMAGE + 1, 32 * 1024, 5 << 3, true);
+    assert!(reverse_filters_masked_into(&p, &over, 0, &mut out).is_err());
+    assert!(out.iter().all(|&b| b == 0xAA));
+
+    let sized = zstd_sevens(IMAGE, IMAGE, 10 << 3, true);
+    let got = reverse_filters_masked_into(&p, &sized, 0, &mut out);
+    assert_eq!(got.as_ref().ok(), Some(&IMAGE), "{got:?}");
+    assert!(out.iter().all(|&b| b == 7));
+
+    let no_size = zstd_sevens(IMAGE, IMAGE, 10 << 3, false);
+    assert!(reverse_filters_masked_into(&p, &no_size, 0, &mut out).is_err());
+}
