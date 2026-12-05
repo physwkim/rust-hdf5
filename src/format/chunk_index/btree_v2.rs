@@ -732,6 +732,84 @@ pub fn walk_btree_v2<R: BlockReader>(
     read_btree_v2_nodes(header, ctx, reader).whole()
 }
 
+/// The record `compare` finds equal in the v2 B-tree `header` heads,
+/// searched as [`Bt2Node::find`] searches, reading only the nodes the
+/// search passes through: `H5B2_find` reads no other. `compare` orders the
+/// sought key against a record's bytes, reading through `reader`.
+pub fn find_record<R: BlockReader, E: From<FormatError>>(
+    header: &Bt2Header,
+    ctx: &FormatContext,
+    reader: &mut R,
+    mut compare: impl FnMut(&mut R, &[u8]) -> Result<std::cmp::Ordering, E>,
+) -> Result<Option<Vec<u8>>, E> {
+    use std::cmp::Ordering;
+    if header.root_node_addr == UNDEF_ADDR || header.total_num_records == 0 {
+        return Ok(None);
+    }
+    let geo = Bt2Geometry::new(
+        header.node_size,
+        header.record_size,
+        header.depth,
+        ctx.sizeof_addr,
+    );
+    let rec = usize::from(header.record_size);
+    let (mut addr, mut depth, mut nrec) = (
+        header.root_node_addr,
+        header.depth,
+        header.num_records_in_root,
+    );
+    let mut walked = WalkedBlocks::default();
+    loop {
+        walked.enter(addr, "v2 B-tree node")?;
+        let buf = reader.read_block(addr, u64::from(header.node_size))?;
+        let (records, children) = if depth == 0 {
+            let leaf = Bt2LeafNode::decode(&buf, nrec, header.record_size)?;
+            (leaf.record_data, Vec::new())
+        } else {
+            let node = Bt2InternalNode::decode(
+                &buf,
+                ctx,
+                depth,
+                nrec,
+                header.record_size,
+                geo.max_nrec_size,
+                geo.child_total_size(depth),
+            )?;
+            let children: Vec<(u64, u16)> = node
+                .child_addrs
+                .iter()
+                .copied()
+                .zip(node.child_nrecords.iter().copied())
+                .collect();
+            (node.record_data, children)
+        };
+        let record = |i: usize| records.get(i * rec..(i + 1) * rec).unwrap_or_default();
+        let (mut lo, mut hi, mut idx) = (0, usize::from(nrec), 0);
+        let mut cmp = Ordering::Less;
+        while lo < hi && cmp != Ordering::Equal {
+            idx = (lo + hi) / 2;
+            cmp = compare(reader, record(idx))?;
+            if cmp == Ordering::Less {
+                hi = idx;
+            } else {
+                lo = idx + 1;
+            }
+        }
+        if cmp == Ordering::Equal {
+            return Ok(Some(record(idx).to_vec()));
+        }
+        let child = if cmp == Ordering::Greater {
+            idx + 1
+        } else {
+            idx
+        };
+        let Some(&(child_addr, child_nrec)) = children.get(child) else {
+            return Ok(None);
+        };
+        (addr, depth, nrec) = (child_addr, depth - 1, child_nrec);
+    }
+}
+
 /// One node of a v2 B-tree, as a search descends it.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Bt2Node {

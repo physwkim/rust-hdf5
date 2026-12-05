@@ -64,7 +64,7 @@ use crate::io::hyperslab::{
     copy_row, fill_strides, for_each_contiguous_row, for_each_contiguous_run, for_each_dual_row,
     for_each_dual_run, for_each_stretch_box, stretch_bounds, RunRow,
 };
-use crate::io::symbol_table_io::{entry_link, StabTree};
+use crate::io::symbol_table_io::{entry_link, find_entry, load_local_heap, StabTree};
 use crate::io::writer::MemberKind;
 use crate::io::{FileMeta, IoResult};
 
@@ -871,25 +871,29 @@ enum Source {
 /// What a reader of the file itself keeps beside the catalog it fills.
 ///
 /// Every entry of the catalog is read when a lookup first needs it and is
-/// then fixed until [`Hdf5Reader::refresh`]: a group's links when a path
-/// crosses it, an object when a path names it. A group reached by several
-/// hard links is held by the path the search for names reaches it by
-/// first ([`Disk::first_path`]), so each group has one path whichever
-/// lookup reads it first.
+/// then fixed until [`Hdf5Reader::refresh`]: a link when a path names it,
+/// every link of a group when a listing asks or a lookup of a name does
+/// not find it whole, an object when a path names it. A group reached by
+/// several hard links is held by the path the search for names reaches it
+/// by first ([`Hdf5Reader::first_group_path`]), so each group has one path
+/// whichever lookup reads it first.
 struct Disk {
     root: u64,
     /// Held across each read into the catalog, so a group or object is read
     /// once and what one read adds is whole before a lookup looks at it.
     load: std::sync::Mutex<()>,
-    /// The groups whose links are in the catalog, by canonical path.
+    /// The groups every link of which is in the catalog, by canonical path.
     loaded: FrozenMap<()>,
-    /// Each hard link of those groups the catalog holds, by full path, with
-    /// the header it names.
+    /// Each hard link the catalog holds, by full path, with the header it
+    /// names.
     hard: FrozenMap<u64>,
     /// The hard links whose object is in the catalog.
     classified: FrozenMap<()>,
     /// The canonical path of each group header in the catalog.
     groups: std::sync::RwLock<std::collections::HashMap<u64, String>>,
+    /// How a lookup finds a name in each group the catalog holds, by its
+    /// canonical path.
+    lookups: FrozenMap<Lookup>,
     /// Whether every group the file reaches is in the catalog.
     whole: std::sync::OnceLock<()>,
     /// `H5G_get_name_by_addr`'s search of the file, run once when asked.
@@ -897,7 +901,9 @@ struct Disk {
 }
 
 impl Disk {
-    fn new(root: u64) -> Self {
+    /// The source of a file whose root group's header, at `root`, says to
+    /// look its links up by `lookup`.
+    fn new(root: u64, lookup: Lookup) -> Self {
         Self {
             root,
             load: Default::default(),
@@ -905,6 +911,7 @@ impl Disk {
             hard: Default::default(),
             classified: Default::default(),
             groups: std::sync::RwLock::new([(root, String::new())].into()),
+            lookups: [(String::new(), lookup)].into_iter().collect(),
             whole: Default::default(),
             names: Default::default(),
         }
@@ -1319,32 +1326,24 @@ impl<'a> CatalogWalk<'a> {
                 };
                 let hard = value.is_none().then_some(entry.obj_header_addr);
                 let catalogued = match std::str::from_utf8(prefix) {
-                    Ok(prefix) => {
-                        let target = match value {
-                            None => Ok(LinkTarget::Hard {
-                                address: entry.obj_header_addr,
-                            }),
-                            Some(value) => soft_target(value.to_vec()),
-                        };
-                        match StoredLink::entry(name.to_vec(), target).utf8() {
-                            Ok(LinkMessage { name, target, .. }) => {
-                                let full_name = join_path(prefix, &name);
-                                self.catalog
-                                    .members
-                                    .entry(prefix.to_string())
-                                    .or_default()
-                                    .push(Listed {
-                                        path: full_name.clone(),
-                                        object: hard,
-                                    });
-                                Some((full_name, target))
-                            }
-                            Err(link) => {
-                                self.unnamed(prefix, &link);
-                                None
-                            }
+                    Ok(prefix) => match stab_link(name, value, entry.obj_header_addr) {
+                        Ok(LinkMessage { name, target, .. }) => {
+                            let full_name = join_path(prefix, &name);
+                            self.catalog
+                                .members
+                                .entry(prefix.to_string())
+                                .or_default()
+                                .push(Listed {
+                                    path: full_name.clone(),
+                                    object: hard,
+                                });
+                            Some((full_name, target))
                         }
-                    }
+                        Err(link) => {
+                            self.unnamed(prefix, &link);
+                            None
+                        }
+                    },
                     Err(_) => None,
                 };
                 if !tree.finds(leaf, i, name) {
@@ -1360,24 +1359,42 @@ impl<'a> CatalogWalk<'a> {
                     continue;
                 }
                 match (catalogued, hard) {
-                    (Some((full_name, LinkTarget::Soft { target })), _) => {
-                        self.catalog
-                            .links
-                            .insert(full_name, LinkClass::Soft { path: target });
-                    }
-                    (Some((full_name, _)), Some(addr)) => {
-                        self.catalog
-                            .links
-                            .insert(full_name.clone(), LinkClass::Hard);
-                        self.child(full_name, addr, depth);
+                    (Some((full_name, target)), hard) => {
+                        self.stab_found(full_name, target, hard, depth);
                     }
                     (None, Some(addr)) => self.search_child(join_bytes(prefix, name), addr, depth),
-                    _ => {}
+                    (None, None) => {}
                 }
             }
         }
         let why = tree.why()?;
         Some(Unread::Stab { tree, why })
+    }
+
+    /// Record the link at `full_name` of a symbol-table entry its own lookup
+    /// finds: its `target`, and `hard`, the header it names when it is a hard
+    /// link.
+    fn stab_found(
+        &mut self,
+        full_name: String,
+        target: LinkTarget,
+        hard: Option<u64>,
+        depth: usize,
+    ) {
+        match (target, hard) {
+            (LinkTarget::Soft { target }, _) => {
+                self.catalog
+                    .links
+                    .insert(full_name, LinkClass::Soft { path: target });
+            }
+            (_, Some(addr)) => {
+                self.catalog
+                    .links
+                    .insert(full_name.clone(), LinkClass::Hard);
+                self.child(full_name, addr, depth);
+            }
+            _ => {}
+        }
     }
 
     /// Record one child of a group and, when it is itself a group, descend.
@@ -1626,6 +1643,59 @@ impl LinkForm {
             Self::Compact(info)
         })
     }
+}
+
+/// How a lookup finds one name among a group's links, as its header says
+/// (`H5G__obj_lookup`, H5Gobj.c:1056-1090 at eeba6ab8).
+enum Lookup {
+    /// By reading every link: link messages, which a lookup scans in order
+    /// (`H5G__compact_lookup`), or a store whose header does not read.
+    Whole,
+    /// Down a symbol table's B-tree, whose names are in the local heap at
+    /// `heap_addr`, read at the first lookup (`H5G__stab_lookup`).
+    Stab {
+        btree: u64,
+        heap_addr: u64,
+        heap: std::sync::OnceLock<Option<Vec<u8>>>,
+    },
+    /// Down a dense store's name index, opened at the first lookup
+    /// (`H5G__dense_lookup`).
+    Dense {
+        linfo: LinkInfoMessage,
+        index: std::sync::OnceLock<Option<Box<crate::format::dense_link::DenseNameIndex>>>,
+    },
+}
+
+impl Lookup {
+    fn of(header: &ObjectHeader, ctx: &FormatContext) -> Self {
+        match LinkForm::of(header, ctx) {
+            Ok(LinkForm::SymbolTable) => match Hdf5Reader::stab_from_header(header, ctx) {
+                (btree, heap_addr) if btree != UNDEF_ADDR && heap_addr != UNDEF_ADDR => {
+                    Self::Stab {
+                        btree,
+                        heap_addr,
+                        heap: Default::default(),
+                    }
+                }
+                _ => Self::Whole,
+            },
+            Ok(LinkForm::Dense(linfo)) => Self::Dense {
+                linfo,
+                index: Default::default(),
+            },
+            Ok(LinkForm::Compact(_)) | Err(_) => Self::Whole,
+        }
+    }
+}
+
+/// The link a symbol-table entry named `name` stands for, its soft link
+/// value `value` or its object header address `addr`.
+fn stab_link(name: &[u8], value: Option<&[u8]>, addr: u64) -> Result<LinkMessage, NotUtf8> {
+    let target = match value {
+        None => Ok(LinkTarget::Hard { address: addr }),
+        Some(value) => soft_target(value.to_vec()),
+    };
+    StoredLink::entry(name.to_vec(), target).utf8()
 }
 
 /// How many hard links the object whose header is at `addr` records it has
@@ -5679,13 +5749,14 @@ impl Hdf5Reader {
         let root_attributes =
             collect_object_attributes(&handle, &meta, root_header, root_format, root_addr);
         let root_link_storage = describe_link_storage(root_header, &meta.ctx);
+        let root_lookup = Lookup::of(root_header, &meta.ctx);
         Self {
             handle,
             meta,
             ext,
             intent: origin.intent,
             superblock_version,
-            source: Source::Disk(Box::new(Disk::new(root_addr))),
+            source: Source::Disk(Box::new(Disk::new(root_addr, root_lookup))),
             datasets: DatasetTable::default(),
             unreadable: Default::default(),
             unloaded: Default::default(),
@@ -6644,8 +6715,8 @@ impl Hdf5Reader {
         } else {
             (self, self.canonical_path(&dir))
         };
-        owner.read_group(&dir);
         let path = join_path(&dir, leaf);
+        owner.read_link(&dir, &path);
         if let Some(class) = owner.link_info(&path)? {
             return Ok(Some(class));
         }
@@ -6672,11 +6743,11 @@ impl Hdf5Reader {
     }
 
     /// Puts in the catalog what [`longest_rewrite`](Self::longest_rewrite)
-    /// and [`unread_on`](Self::unread_on) ask of the canonical `name`: the
-    /// links of each group on it the catalog holds by that path, and the
-    /// object each of those links names on it. A key of the catalog is a
-    /// link of such a group, so nothing past the first link that is not
-    /// one can be.
+    /// and [`unread_on`](Self::unread_on) ask of the canonical `name`: each
+    /// link on it of a group the catalog holds by that path, found as
+    /// [`find_link`](Self::find_link) finds it, and the object each of those
+    /// links names. A key of the catalog is a link of such a group, so
+    /// nothing past the first link that is not one can be.
     fn prepare(&self, name: &str) {
         let Some(disk) = self.disk() else {
             return;
@@ -6691,9 +6762,7 @@ impl Hdf5Reader {
             .collect();
         let (mut group, mut next) = (0, 0);
         while next < ends.len() {
-            if !self.read_links(disk, &name[..group]) {
-                return;
-            }
+            self.find_link(disk, &name[..group], &name[..ends[next]]);
             let Some(j) = (next..ends.len())
                 .rev()
                 .find(|&j| self.links.contains_key(&name[..ends[j]]))
@@ -6724,6 +6793,124 @@ impl Hdf5Reader {
         if group.is_empty() || self.holds_group(group) {
             self.read_links(disk, group);
         }
+    }
+
+    /// Puts the link at `path` of the group the catalog holds by the
+    /// canonical `group` in the catalog, as [`find_link`](Self::find_link)
+    /// finds it.
+    fn read_link(&self, group: &str, path: &str) {
+        let Some(disk) = self.disk() else {
+            return;
+        };
+        self.prepare(group);
+        if group.is_empty() || self.holds_group(group) {
+            self.find_link(disk, group, path);
+        }
+    }
+
+    /// Whether the catalog holds `link`, a link of the group it holds by
+    /// the canonical `group`: looked up by its name in the group's index, as
+    /// `H5G__obj_lookup` finds a name, and where that lookup does not find
+    /// it whole, with every link of the group read, which also leaves what
+    /// [`unread_on`](Self::unread_on) asks of the group.
+    fn find_link(&self, disk: &Disk, group: &str, link: &str) -> bool {
+        if self.links.contains_key(link) {
+            return true;
+        }
+        if disk.loaded.contains_key(group) {
+            return false;
+        }
+        {
+            let _load = lock_cache(&disk.load);
+            if self.links.contains_key(link) {
+                return true;
+            }
+            if !disk.loaded.contains_key(group) && self.search_link(disk, group, link) {
+                return true;
+            }
+        }
+        self.read_links(disk, group) && self.links.contains_key(link)
+    }
+
+    /// Whether a lookup of `link`'s name in the index of the group at
+    /// `group` finds a link whole, putting it in the catalog as a read of
+    /// every link of the group puts it there ([`CatalogWalk::stab_found`],
+    /// [`CatalogWalk::link`]). Held under [`Disk::load`].
+    fn search_link(&self, disk: &Disk, group: &str, link: &str) -> bool {
+        let Some(name) = link.strip_prefix(group) else {
+            return false;
+        };
+        let name = name.trim_start_matches('/').as_bytes();
+        let Some(lookup) = disk.lookups.get(group) else {
+            return false;
+        };
+        let ctx = &self.meta.ctx;
+        let mut walk = CatalogWalk {
+            handle: &self.handle,
+            meta: &self.meta,
+            catalog: Catalog::default(),
+            visited: Default::default(),
+            mode: WalkMode::Links,
+        };
+        let depth = crate::path::components(group).count();
+        match lookup {
+            Lookup::Whole => return false,
+            Lookup::Stab {
+                btree,
+                heap_addr,
+                heap,
+            } => {
+                let heap = heap.get_or_init(|| {
+                    load_local_heap(&self.handle, ctx, *heap_addr)
+                        .ok()
+                        .map(|(_, heap)| heap)
+                });
+                let Some(heap) = heap else {
+                    return false;
+                };
+                let Ok(Some(entry)) = find_entry(&self.handle, &self.meta, *btree, heap, name)
+                else {
+                    return false;
+                };
+                let Ok((name, value)) = entry_link(heap, &entry) else {
+                    return false;
+                };
+                let hard = value.is_none().then_some(entry.obj_header_addr);
+                let Ok(found) = stab_link(name, value, entry.obj_header_addr) else {
+                    return false;
+                };
+                walk.stab_found(join_path(group, &found.name), found.target, hard, depth);
+            }
+            Lookup::Dense { linfo, index } => {
+                let mut br = HandleBlockReader {
+                    handle: &self.handle,
+                };
+                let index = index.get_or_init(|| {
+                    crate::format::dense_link::DenseNameIndex::open(linfo, ctx, &mut br)
+                        .ok()
+                        .flatten()
+                        .map(Box::new)
+                });
+                let Some(index) = index else {
+                    return false;
+                };
+                let Ok(Some(found)) = index.find(name, ctx, &mut br) else {
+                    return false;
+                };
+                let Ok(found) = found.utf8() else {
+                    return false;
+                };
+                walk.link(found, group, depth);
+            }
+        }
+        let catalog = walk.finish();
+        if !catalog.links.contains_key(link) {
+            return false;
+        }
+        self.links.absorb(catalog.links);
+        self.link_info_errors.absorb(catalog.link_info_errors);
+        disk.hard.absorb(catalog.hard);
+        true
     }
 
     /// Puts the object the link at `path` names in the catalog, the link
@@ -6811,6 +6998,9 @@ impl Hdf5Reader {
             let path = self.first_group_path(disk, link, addr, &header, format);
             if path != link {
                 self.group_aliases.insert(link.to_string(), path);
+            } else {
+                disk.lookups
+                    .insert(link.to_string(), Lookup::of(&header, &self.meta.ctx));
             }
             self.group_paths.insert(link.to_string(), ());
         }
@@ -9417,7 +9607,10 @@ impl Hdf5Reader {
         // as the writer has left it.
         self.meta = meta;
         self.ext = ext;
-        self.source = Source::Disk(Box::new(Disk::new(sb.root_group_object_header_address)));
+        self.source = Source::Disk(Box::new(Disk::new(
+            sb.root_group_object_header_address,
+            Lookup::of(&root_header, &self.meta.ctx),
+        )));
         self.datasets = DatasetTable::default();
         self.unreadable = Default::default();
         self.unloaded = Default::default();

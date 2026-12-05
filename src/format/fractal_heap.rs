@@ -1070,6 +1070,83 @@ pub fn read_heap_object<R: BlockReader>(
     }
 }
 
+/// Read the object `id` names through only the indirect blocks above it
+/// and the direct block holding it, as `H5HF__man_dblock_locate` reads a
+/// managed object (H5HFdblock.c:495-557 at eeba6ab8); a huge or tiny object
+/// as [`read_heap_object`] reads it.
+pub fn read_object<R: BlockReader>(
+    id: &HeapId,
+    header: &FractalHeapHeader,
+    ctx: &FormatContext,
+    reader: &mut R,
+) -> FormatResult<Vec<u8>> {
+    let HeapId::Managed { offset, .. } = *id else {
+        return read_heap_object(id, header, ctx, &[], reader);
+    };
+    let block = direct_block_at(header, ctx, reader, offset)?;
+    read_heap_object(id, header, ctx, block.as_slice(), reader)
+}
+
+/// The direct block whose heap space holds `offset`, found down the
+/// doubling table as `H5HF__dtable_lookup` places an offset in a row and
+/// column; `None` when no block there holds it.
+fn direct_block_at<R: BlockReader>(
+    header: &FractalHeapHeader,
+    ctx: &FormatContext,
+    reader: &mut R,
+    offset: u64,
+) -> FormatResult<Option<ManagedBlock>> {
+    if header.table_addr == UNDEF_ADDR {
+        return Ok(None);
+    }
+    if header.curr_root_rows == 0 {
+        let size = header.start_block_size;
+        let stored = header
+            .io_filters
+            .as_ref()
+            .map_or((size, 0), |f| (f.root_direct_size, f.root_filter_mask));
+        return read_direct(header, ctx, reader, header.table_addr, size, stored);
+    }
+    let width = u64::from(header.table_width);
+    let (mut addr, mut nrows, mut rel) =
+        (header.table_addr, u32::from(header.curr_root_rows), offset);
+    let mut walked = WalkedBlocks::default();
+    loop {
+        walked.enter(addr, "fractal heap indirect block")?;
+        let block = IndirectBlock::read(header, ctx, reader, addr, nrows)?;
+        let Some(row) = (0..nrows as usize)
+            .rev()
+            .find(|&r| header.row_block_off.get(r).is_some_and(|&off| off <= rel))
+        else {
+            return Ok(None);
+        };
+        let size = header.row_block_size[row];
+        let col = (rel - header.row_block_off[row]) / size.max(1);
+        let entry = usize::try_from(col)
+            .ok()
+            .filter(|_| col < width)
+            .and_then(|col| block.entries.get(row * width as usize + col));
+        let Some(&(child, stored)) = entry else {
+            return Ok(None);
+        };
+        if child == UNDEF_ADDR || child == 0 {
+            return Ok(None);
+        }
+        if row < header.max_direct_rows as usize {
+            return read_direct(
+                header,
+                ctx,
+                reader,
+                child,
+                size,
+                stored.unwrap_or((size, 0)),
+            );
+        }
+        rel -= header.row_block_off[row] + col * size;
+        (addr, nrows) = (child, indirect_nrows(header, size));
+    }
+}
+
 /// Where a "huge" object is stored, and how.
 pub(crate) struct HugeObject {
     pub(crate) address: u64,
@@ -1208,79 +1285,17 @@ impl<R: BlockReader> DoublingTableWalker<'_, R> {
         self.budget -= 1;
 
         let header = self.header;
-        let ctx = self.ctx;
-        let sa = ctx.sizeof_addr as usize;
         let width = header.table_width as usize;
+        self.walk
+            .extents
+            .push((addr, IndirectBlock::len(header, self.ctx, nrows)));
+        let IndirectBlock {
+            block_offset,
+            entries,
+        } = IndirectBlock::read(header, self.ctx, self.reader, addr, nrows)?;
 
-        // Indirect-block size: prefix(sig+ver) + heap_addr + block_off
-        //   + per-entry child addresses (+ filter info on direct rows if filtered)
-        //   + checksum.
-        let dir_rows = nrows.min(header.max_direct_rows);
-        let dir_entries = u64::from(dir_rows) * u64::from(header.table_width);
-        let filtered = header.io_filters.is_some();
-        let per_dir_entry = if filtered {
-            sa + ctx.sizeof_size as usize + 4
-        } else {
-            sa
-        };
-        let indir_entries = u64::from(nrows - dir_rows) * u64::from(header.table_width);
-        let block_len = (4 + 1 + sa + header.heap_off_size as usize + 4) as u64
-            + dir_entries * per_dir_entry as u64
-            + indir_entries * sa as u64;
-        self.walk.extents.push((addr, block_len));
-
-        let buf = self.reader.read_block(addr, block_len)?;
-        let block_len = to_usize(block_len)?;
-        need(&buf, 0, block_len)?;
-        let n_entries = to_usize(u64::from(nrows) * u64::from(header.table_width))?;
-
-        if buf[0..4] != FHIB_SIGNATURE {
-            return Err(FormatError::InvalidSignature);
-        }
-        if buf[4] != 0 {
-            return Err(FormatError::InvalidVersion(buf[4]));
-        }
-
-        // Verify checksum.
-        let csum_off = block_len - 4;
-        let stored = u32::from_le_bytes([
-            buf[csum_off],
-            buf[csum_off + 1],
-            buf[csum_off + 2],
-            buf[csum_off + 3],
-        ]);
-        let computed = checksum_metadata(&buf[..csum_off]);
-        if stored != computed {
-            return Err(FormatError::ChecksumMismatch {
-                expected: stored,
-                computed,
-            });
-        }
-
-        // Skip prefix: signature(4) + version(1) + heap header address(sa)
-        //              + block offset(heap_off_size).
-        let block_offset = read_uint(&buf[4 + 1 + sa..], header.heap_off_size as usize);
-        let mut pos = 4 + 1 + sa + header.heap_off_size as usize;
-
-        let ss = ctx.sizeof_size as usize;
-        for entry in 0..n_entries {
+        for (entry, (child_addr, stored)) in entries.into_iter().enumerate() {
             let row = entry / width;
-            let child_addr = read_uint(&buf[pos..], sa);
-            pos += sa;
-            let stored = if filtered && row < header.max_direct_rows as usize {
-                let len = read_uint(&buf[pos..], ss);
-                let mask = u32::from_le_bytes([
-                    buf[pos + ss],
-                    buf[pos + ss + 1],
-                    buf[pos + ss + 2],
-                    buf[pos + ss + 3],
-                ]);
-                pos += ss + 4;
-                Some((len, mask))
-            } else {
-                None
-            };
-
             if child_addr == u64::MAX || child_addr == 0 {
                 continue;
             }
@@ -1353,88 +1368,205 @@ impl<R: BlockReader> DoublingTableWalker<'_, R> {
             ));
         }
         self.budget -= 1;
-
-        let header = self.header;
-        let ctx = self.ctx;
-        let sa = ctx.sizeof_addr as usize;
         self.walk.extents.push((addr, len));
-        let buf = match &header.io_filters {
-            Some(filters) => {
-                let raw = self.reader.read_block(addr, len)?;
-                need(&raw, 0, to_usize(len)?)?;
-                let size = to_usize(size)?;
-                let image = filters.reverse(&raw, mask, size)?;
-                if image.len() != size {
-                    return Err(FormatError::InvalidData(format!(
-                        "filtered direct block at {addr:#x} unfilters to {} bytes, not its {size}",
-                        image.len()
-                    )));
-                }
-                image
-            }
-            None => self.reader.read_block(addr, len)?,
-        };
-
-        let prefix_min = 4 + 1 + sa + header.heap_off_size as usize;
-        if buf.len() < prefix_min {
-            return Ok(());
+        if let Some(block) =
+            read_direct(self.header, self.ctx, self.reader, addr, size, (len, mask))?
+        {
+            self.walk.blocks.push(block);
         }
-        if buf[0..4] != FHDB_SIGNATURE {
+        Ok(())
+    }
+}
+
+/// The child entries of one indirect block, and the heap-space offset it
+/// covers from.
+struct IndirectBlock {
+    block_offset: u64,
+    /// Each entry's child address and, on a direct row of a filtered heap,
+    /// the child's stored length and filter mask.
+    entries: Vec<(u64, Option<(u64, u32)>)>,
+}
+
+impl IndirectBlock {
+    /// Bytes an indirect block of `nrows` rows takes: prefix (signature,
+    /// version, heap address, block offset), each entry's child address and,
+    /// on a direct row of a filtered heap, its stored size and mask, then the
+    /// checksum.
+    fn len(header: &FractalHeapHeader, ctx: &FormatContext, nrows: u32) -> u64 {
+        let sa = ctx.sizeof_addr as usize;
+        let dir_rows = nrows.min(header.max_direct_rows);
+        let dir_entries = u64::from(dir_rows) * u64::from(header.table_width);
+        let per_dir_entry = if header.io_filters.is_some() {
+            sa + ctx.sizeof_size as usize + 4
+        } else {
+            sa
+        };
+        let indir_entries = u64::from(nrows - dir_rows) * u64::from(header.table_width);
+        (4 + 1 + sa + header.heap_off_size as usize + 4) as u64
+            + dir_entries * per_dir_entry as u64
+            + indir_entries * sa as u64
+    }
+
+    /// Read the indirect block of `nrows` rows at `addr`.
+    fn read<R: BlockReader>(
+        header: &FractalHeapHeader,
+        ctx: &FormatContext,
+        reader: &mut R,
+        addr: u64,
+        nrows: u32,
+    ) -> FormatResult<Self> {
+        let sa = ctx.sizeof_addr as usize;
+        let width = header.table_width as usize;
+        let filtered = header.io_filters.is_some();
+        let block_len = Self::len(header, ctx, nrows);
+        let buf = reader.read_block(addr, block_len)?;
+        let block_len = to_usize(block_len)?;
+        need(&buf, 0, block_len)?;
+        let n_entries = to_usize(u64::from(nrows) * u64::from(header.table_width))?;
+
+        if buf[0..4] != FHIB_SIGNATURE {
             return Err(FormatError::InvalidSignature);
         }
         if buf[4] != 0 {
             return Err(FormatError::InvalidVersion(buf[4]));
         }
 
-        // prefix: signature(4) + version(1) + heap header address(sa)
-        //         + block offset(heap_off_size) + optional checksum(4)
-        let mut payload_start = prefix_min;
-        if header.checksum_dblocks {
-            // Verify the direct-block checksum.
-            //
-            // libhdf5 (`H5HF__cache_dblock_verify_chksum` / `_pre_serialize` in
-            // H5HFcache.c) computes the Jenkins `H5_checksum_metadata` over the
-            // *entire* direct-block image (`dblock->size` bytes) with the 4-byte
-            // checksum field cleared to zero. The checksum field sits at
-            // `H5HF_MAN_ABS_DIRECT_OVERHEAD(hdr) - H5HF_SIZEOF_CHKSUM`, i.e.
-            // immediately after signature(4) + version(1) + heap-header
-            // address(sizeof_addr) + block offset(heap_off_size) = `prefix_min`.
-            // A filtered block's checksum covers its unfiltered image.
-            let chk_off = prefix_min;
-            if buf.len() >= chk_off + 4 {
-                let stored = u32::from_le_bytes([
-                    buf[chk_off],
-                    buf[chk_off + 1],
-                    buf[chk_off + 2],
-                    buf[chk_off + 3],
+        // Verify checksum.
+        let csum_off = block_len - 4;
+        let stored = u32::from_le_bytes([
+            buf[csum_off],
+            buf[csum_off + 1],
+            buf[csum_off + 2],
+            buf[csum_off + 3],
+        ]);
+        let computed = checksum_metadata(&buf[..csum_off]);
+        if stored != computed {
+            return Err(FormatError::ChecksumMismatch {
+                expected: stored,
+                computed,
+            });
+        }
+
+        // Skip prefix: signature(4) + version(1) + heap header address(sa)
+        //              + block offset(heap_off_size).
+        let block_offset = read_uint(&buf[4 + 1 + sa..], header.heap_off_size as usize);
+        let mut pos = 4 + 1 + sa + header.heap_off_size as usize;
+
+        let ss = ctx.sizeof_size as usize;
+        let mut entries = Vec::with_capacity(n_entries);
+        for entry in 0..n_entries {
+            let row = entry / width;
+            let child_addr = read_uint(&buf[pos..], sa);
+            pos += sa;
+            let stored = if filtered && row < header.max_direct_rows as usize {
+                let len = read_uint(&buf[pos..], ss);
+                let mask = u32::from_le_bytes([
+                    buf[pos + ss],
+                    buf[pos + ss + 1],
+                    buf[pos + ss + 2],
+                    buf[pos + ss + 3],
                 ]);
-                let mut image = buf.clone();
-                image[chk_off..chk_off + 4].fill(0);
-                let computed = checksum_metadata(&image);
-                if stored != computed {
-                    return Err(FormatError::ChecksumMismatch {
-                        expected: stored,
-                        computed,
-                    });
-                }
-            }
-            payload_start += 4;
+                pos += ss + 4;
+                Some((len, mask))
+            } else {
+                None
+            };
+            entries.push((child_addr, stored));
         }
-        if payload_start >= buf.len() {
-            return Ok(());
-        }
-
-        // The block's own offset in the heap address space, from its prefix: this
-        // is what a managed heap ID is relative to.
-        let heap_offset = read_uint(&buf[4 + 1 + sa..], header.heap_off_size as usize);
-
-        self.walk.blocks.push(ManagedBlock {
-            heap_offset,
-            payload_start,
-            image: buf,
-        });
-        Ok(())
+        Ok(Self {
+            block_offset,
+            entries,
+        })
     }
+}
+
+/// Read the direct block of `size` heap bytes at `addr`, stored as `len`
+/// bytes with filter mask `mask`; `None` for a block too short to hold an
+/// object.
+fn read_direct<R: BlockReader>(
+    header: &FractalHeapHeader,
+    ctx: &FormatContext,
+    reader: &mut R,
+    addr: u64,
+    size: u64,
+    (len, mask): (u64, u32),
+) -> FormatResult<Option<ManagedBlock>> {
+    let sa = ctx.sizeof_addr as usize;
+    let buf = match &header.io_filters {
+        Some(filters) => {
+            let raw = reader.read_block(addr, len)?;
+            need(&raw, 0, to_usize(len)?)?;
+            let size = to_usize(size)?;
+            let image = filters.reverse(&raw, mask, size)?;
+            if image.len() != size {
+                return Err(FormatError::InvalidData(format!(
+                    "filtered direct block at {addr:#x} unfilters to {} bytes, not its {size}",
+                    image.len()
+                )));
+            }
+            image
+        }
+        None => reader.read_block(addr, len)?,
+    };
+
+    let prefix_min = 4 + 1 + sa + header.heap_off_size as usize;
+    if buf.len() < prefix_min {
+        return Ok(None);
+    }
+    if buf[0..4] != FHDB_SIGNATURE {
+        return Err(FormatError::InvalidSignature);
+    }
+    if buf[4] != 0 {
+        return Err(FormatError::InvalidVersion(buf[4]));
+    }
+
+    // prefix: signature(4) + version(1) + heap header address(sa)
+    //         + block offset(heap_off_size) + optional checksum(4)
+    let mut payload_start = prefix_min;
+    if header.checksum_dblocks {
+        // Verify the direct-block checksum.
+        //
+        // libhdf5 (`H5HF__cache_dblock_verify_chksum` / `_pre_serialize` in
+        // H5HFcache.c) computes the Jenkins `H5_checksum_metadata` over the
+        // *entire* direct-block image (`dblock->size` bytes) with the 4-byte
+        // checksum field cleared to zero. The checksum field sits at
+        // `H5HF_MAN_ABS_DIRECT_OVERHEAD(hdr) - H5HF_SIZEOF_CHKSUM`, i.e.
+        // immediately after signature(4) + version(1) + heap-header
+        // address(sizeof_addr) + block offset(heap_off_size) = `prefix_min`.
+        // A filtered block's checksum covers its unfiltered image.
+        let chk_off = prefix_min;
+        if buf.len() >= chk_off + 4 {
+            let stored = u32::from_le_bytes([
+                buf[chk_off],
+                buf[chk_off + 1],
+                buf[chk_off + 2],
+                buf[chk_off + 3],
+            ]);
+            let mut image = buf.clone();
+            image[chk_off..chk_off + 4].fill(0);
+            let computed = checksum_metadata(&image);
+            if stored != computed {
+                return Err(FormatError::ChecksumMismatch {
+                    expected: stored,
+                    computed,
+                });
+            }
+        }
+        payload_start += 4;
+    }
+    if payload_start >= buf.len() {
+        return Ok(None);
+    }
+
+    // The block's own offset in the heap address space, from its prefix: this
+    // is what a managed heap ID is relative to.
+    let heap_offset = read_uint(&buf[4 + 1 + sa..], header.heap_off_size as usize);
+
+    Ok(Some(ManagedBlock {
+        heap_offset,
+        payload_start,
+        image: buf,
+    }))
 }
 
 #[cfg(test)]
