@@ -7,6 +7,7 @@
 //! never reallocated, and an entry is only ever added, never replaced, while
 //! the container is shared.
 
+use std::collections::hash_map::Entry;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -142,24 +143,37 @@ impl<V> FrozenMap<V> {
     /// Adds `value` under `key` unless the map holds the key already; the
     /// value the map holds under it afterwards.
     pub(crate) fn insert(&self, key: String, value: V) -> &V {
-        if let Some(held) = self.get(&key) {
+        if let Some(held) = self.base.get(&key) {
             return held;
         }
-        let mut index = write(&self.index);
-        if let Some(&slot) = index.get(&key) {
-            drop(index);
-            return &self.added.get(slot).expect("an indexed slot is filled").1;
-        }
-        let slot = self.added.push((key.clone(), value));
-        index.insert(key, slot);
-        drop(index);
-        &self.added.get(slot).expect("a pushed slot is filled").1
+        let slot = self.add(&mut write(&self.index), key, value);
+        &self.added.get(slot).expect("an indexed slot is filled").1
     }
 
     /// Adds each entry the map does not hold yet.
     pub(crate) fn absorb(&self, entries: impl IntoIterator<Item = (String, V)>) {
+        let mut entries = entries.into_iter().peekable();
+        if entries.peek().is_none() {
+            return;
+        }
+        let mut index = write(&self.index);
         for (key, value) in entries {
-            self.insert(key, value);
+            if !self.base.contains_key(&key) {
+                self.add(&mut index, key, value);
+            }
+        }
+    }
+
+    /// The slot `key` is indexed at, filled with `value` first if the index
+    /// does not name it yet.
+    fn add(&self, index: &mut HashMap<String, usize>, key: String, value: V) -> usize {
+        match index.entry(key) {
+            Entry::Occupied(held) => *held.get(),
+            Entry::Vacant(slot) => {
+                let at = self.added.push((slot.key().clone(), value));
+                slot.insert(at);
+                at
+            }
         }
     }
 
