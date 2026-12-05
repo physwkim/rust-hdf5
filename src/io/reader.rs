@@ -6862,6 +6862,9 @@ impl Hdf5Reader {
         let Some(disk) = self.disk() else {
             return;
         };
+        if disk.held(group).is_some_and(HeldGroup::loaded) {
+            return;
+        }
         self.prepare(group);
         self.read_links(disk, group);
     }
