@@ -645,6 +645,9 @@ struct Catalog {
     /// Each group's links by full path, keyed like `unread`, in the order
     /// the group lists them ([`listing_order`]).
     members: std::collections::HashMap<String, Vec<Listed>>,
+    /// Of a [`WalkMode::Links`] walk, each catalogued hard link by full path
+    /// and the header it names.
+    hard: Vec<(String, u64)>,
 }
 
 /// How the search reached an object: in which order, as `H5G__visit_cb`
@@ -856,14 +859,82 @@ struct CatalogSearch {
     stop: Option<SearchStop>,
 }
 
-/// How `H5G_get_name_by_addr` answers in a file.
-enum Naming {
-    /// By the catalog the open walked, which names each object by the first
-    /// path it reached it by, the search failing past where it stops.
-    Catalog(CatalogSearch),
-    /// By the write session the view is of, whose catalog is no such walk:
-    /// the names it gives once a read meets a reference, `None` until then.
-    Session(Option<SessionNames>),
+/// Where the catalog's entries come from.
+enum Source {
+    /// The file, read as lookups reach each group and object, the way
+    /// `H5G_traverse` reads it.
+    Disk(Box<Disk>),
+    /// A write session, which places each object a read needs.
+    Session(Session),
+}
+
+/// What a reader of the file itself keeps beside the catalog it fills.
+///
+/// Every entry of the catalog is read when a lookup first needs it and is
+/// then fixed until [`Hdf5Reader::refresh`]: a group's links when a path
+/// crosses it, an object when a path names it. A group reached by several
+/// hard links is held by the path the search for names reaches it by
+/// first ([`Disk::first_path`]), so each group has one path whichever
+/// lookup reads it first.
+struct Disk {
+    root: u64,
+    /// Held across each read into the catalog, so a group or object is read
+    /// once and what one read adds is whole before a lookup looks at it.
+    load: std::sync::Mutex<()>,
+    /// The groups whose links are in the catalog, by canonical path.
+    loaded: FrozenMap<()>,
+    /// Each hard link of those groups the catalog holds, by full path, with
+    /// the header it names.
+    hard: FrozenMap<u64>,
+    /// The hard links whose object is in the catalog.
+    classified: FrozenMap<()>,
+    /// The canonical path of each group header in the catalog.
+    groups: std::sync::RwLock<std::collections::HashMap<u64, String>>,
+    /// Whether every group the file reaches is in the catalog.
+    whole: std::sync::OnceLock<()>,
+    /// `H5G_get_name_by_addr`'s search of the file, run once when asked.
+    names: std::sync::OnceLock<NameSearch>,
+}
+
+impl Disk {
+    fn new(root: u64) -> Self {
+        Self {
+            root,
+            load: Default::default(),
+            loaded: Default::default(),
+            hard: Default::default(),
+            classified: Default::default(),
+            groups: std::sync::RwLock::new([(root, String::new())].into()),
+            whole: Default::default(),
+            names: Default::default(),
+        }
+    }
+
+    fn group_path(&self, addr: u64) -> Option<String> {
+        self.groups
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&addr)
+            .cloned()
+    }
+}
+
+/// What `H5G_get_name_by_addr`'s search of a file answers: the path the
+/// catalog holds each object it reaches by (see [`Catalog::object_paths`]),
+/// and where its answer is not that path.
+struct NameSearch {
+    paths: std::collections::HashMap<u64, String>,
+    search: CatalogSearch,
+}
+
+/// What a write session's view keeps beside the catalog the session places.
+struct Session {
+    /// Object header address → absolute path, of each object the session
+    /// names.
+    object_paths: std::collections::HashMap<u64, String>,
+    /// The names the session's search gives once a read meets a reference,
+    /// `None` until then.
+    names: Option<SessionNames>,
 }
 
 /// What the search answers in the file a write session will close: the
@@ -910,8 +981,19 @@ struct CatalogWalk<'a> {
     /// recorded in `group_aliases` so lookups resolve through it instead of
     /// walking (and cycling) a second time.
     visited: std::collections::HashMap<u64, String>,
-    /// Whether the walk lists a group's children without going into them.
-    shallow: bool,
+    mode: WalkMode,
+}
+
+/// How far a [`CatalogWalk`] goes from the group it starts at.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum WalkMode {
+    /// Into every group it reaches, cataloguing each object.
+    Whole,
+    /// That group's links, reaching each object without reading it.
+    Shallow,
+    /// That group's links, cataloguing each and noting the header each hard
+    /// link names, reading none: what a lookup reads of one group.
+    Links,
 }
 
 impl<'a> CatalogWalk<'a> {
@@ -937,7 +1019,7 @@ impl<'a> CatalogWalk<'a> {
             meta,
             catalog,
             visited,
-            shallow: false,
+            mode: WalkMode::Whole,
         }
     }
 
@@ -1303,14 +1385,42 @@ impl<'a> CatalogWalk<'a> {
     /// Both storages end here, so a child is classified, catalogued and
     /// cycle-guarded the same way whichever way its name was found.
     fn child(&mut self, full_name: String, addr: u64, depth: usize) {
+        if self.mode == WalkMode::Links {
+            self.catalog.hard.push((full_name, addr));
+            return;
+        }
         // The entry names an object, so the object is in the listing whatever
         // comes of reading it: a header that does not decode (a stale link
         // left by a deletion, say) is reported against this name, never
         // dropped from it.
         let first = self.reach(addr, full_name.as_bytes());
-        if self.shallow {
+        if self.mode == WalkMode::Shallow {
             return;
         }
+        let Some((header, _)) = self.object(&full_name, addr, first) else {
+            return;
+        };
+        // Descend at most once per object header (cycle guard); a second path
+        // to it is a group hard link — record the alias for lookups instead.
+        if let Some(first) = self.visited.get(&addr) {
+            let first = first.clone();
+            self.catalog.group_aliases.insert(full_name, first);
+            return;
+        }
+        self.visited.insert(addr, full_name.clone());
+        self.group(&header, full_name.as_bytes(), depth + 1);
+    }
+
+    /// Read and catalog the object at `addr` that `full_name` names; its
+    /// header when it is a group. `first` is whether the search reached it
+    /// first here.
+    fn object(
+        &mut self,
+        full_name: &str,
+        addr: u64,
+        first: bool,
+    ) -> Option<(ObjectHeader, ObjectFormat)> {
+        let full_name = full_name.to_string();
         let (header, format) =
             match Hdf5Reader::read_object_header_full(self.handle, self.meta, addr) {
                 Ok(h) => h,
@@ -1322,7 +1432,7 @@ impl<'a> CatalogWalk<'a> {
                     self.catalog
                         .unloaded
                         .insert(full_name, format!("its object header does not decode: {e}"));
-                    return;
+                    return None;
                 }
             };
         match Hdf5Reader::classify_object(self.handle, &header, format, self.meta, &full_name, addr)
@@ -1330,20 +1440,20 @@ impl<'a> CatalogWalk<'a> {
             ObjectKind::Dataset(info) => {
                 self.alias_if_named(&full_name, addr);
                 self.catalog.datasets.push(*info);
-                return;
+                return None;
             }
             ObjectKind::UnreadableDataset(why) => {
                 self.catalog.unreadable.insert(full_name, why);
-                return;
+                return None;
             }
             // A committed (named) datatype is neither a group nor a dataset,
             // so it must not be recorded as either; the link record above
             // already carries its name.
             ObjectKind::CommittedDatatype(info) => {
                 self.catalog.datatypes.insert(full_name, *info);
-                return;
+                return None;
             }
-            ObjectKind::Unknown => return,
+            ObjectKind::Unknown => return None,
             ObjectKind::Group => {}
         }
 
@@ -1365,20 +1475,10 @@ impl<'a> CatalogWalk<'a> {
         // Same unconditional recording for link storage and link
         // creation-order: this group's own header answers both whether or
         // not it descends any further.
-        self.catalog.group_link_storage.insert(
-            full_name.clone(),
-            describe_link_storage(&header, &self.meta.ctx),
-        );
-
-        // Descend at most once per object header (cycle guard); a second path
-        // to it is a group hard link — record the alias for lookups instead.
-        if let Some(first) = self.visited.get(&addr) {
-            let first = first.clone();
-            self.catalog.group_aliases.insert(full_name, first);
-            return;
-        }
-        self.visited.insert(addr, full_name.clone());
-        self.group(&header, full_name.as_bytes(), depth + 1);
+        self.catalog
+            .group_link_storage
+            .insert(full_name, describe_link_storage(&header, &self.meta.ctx));
+        Some((header, format))
     }
 
     /// A step of the search by `path`, which holds a name that is not UTF-8
@@ -1386,7 +1486,10 @@ impl<'a> CatalogWalk<'a> {
     /// first time, loaded, and a group's links visited, as `H5G__visit_cb`
     /// does (H5Gint.c:1048-1124 at eeba6ab8).
     fn search_child(&mut self, path: Vec<u8>, addr: u64, depth: usize) {
-        if !self.reach(addr, &path) || self.shallow {
+        if self.mode == WalkMode::Links
+            || !self.reach(addr, &path)
+            || self.mode == WalkMode::Shallow
+        {
             return;
         }
         match Hdf5Reader::read_object_header_full(self.handle, self.meta, addr) {
@@ -1522,6 +1625,30 @@ impl LinkForm {
         } else {
             Self::Compact(info)
         })
+    }
+}
+
+/// How many hard links the object whose header is at `addr` records it has
+/// (`H5O_t.nlink`): the version-1 prefix's count, or a version-2 header's
+/// reference count message, absent when it is one. `None` when that does
+/// not read.
+fn header_nlink(
+    handle: &FileHandle,
+    addr: u64,
+    header: &ObjectHeader,
+    format: ObjectFormat,
+) -> Option<u32> {
+    let count = |bytes: &[u8]| Some(u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?));
+    match format {
+        ObjectFormat::Legacy => count(&handle.read_at(addr.checked_add(4)?, 4).ok()?),
+        ObjectFormat::Modern => match header
+            .messages
+            .iter()
+            .find(|m| m.msg_type == MSG_OBJ_REF_COUNT)
+        {
+            Some(m) => count(m.data.get(1..)?),
+            None => Some(1),
+        },
     }
 }
 
@@ -2619,12 +2746,9 @@ pub struct Hdf5Reader {
     external_resolved: std::sync::Mutex<std::collections::BTreeMap<String, PathBuf>>,
     /// Committed (named) datatype objects, keyed by path (no leading `/`).
     datatypes: FrozenMap<CommittedDatatypeInfo>,
-    /// Object header address → absolute path, for every group and dataset the
-    /// discovery walk reached plus the root group. This is what turns the
-    /// address an object reference stores back into a name.
-    object_paths: std::collections::HashMap<u64, String>,
-    /// How `H5G_get_name_by_addr` answers in this file.
-    naming: Naming,
+    /// Where the catalog's entries come from, and how
+    /// `H5G_get_name_by_addr` answers in this file.
+    source: Source,
     opens: std::sync::Arc<OpenRegistry>,
     peers: std::sync::Arc<Peers>,
     stamps: ReferenceStamps,
@@ -5318,8 +5442,10 @@ impl Hdf5Reader {
             ext: SuperblockExtension::default(),
             intent: ReadIntent::Read,
             superblock_version: file.superblock_version,
-            object_paths: file.object_paths,
-            naming: Naming::Session(None),
+            source: Source::Session(Session {
+                object_paths: file.object_paths,
+                names: None,
+            }),
             datasets: DatasetTable::new(Vec::new()),
             unreadable: Default::default(),
             unloaded: Default::default(),
@@ -5378,8 +5504,7 @@ impl Hdf5Reader {
             external,
             external_resolved,
             datatypes: _,
-            object_paths: _,
-            naming: _,
+            source: _,
             opens: _,
             peers,
             stamps: _,
@@ -5455,25 +5580,19 @@ impl Hdf5Reader {
             handle: &self.handle,
             meta: &self.meta,
             catalog: Catalog::default(),
-            visited: self
-                .object_paths
-                .iter()
-                .map(|(&addr, path)| (addr, path.trim_start_matches('/').to_string()))
-                .collect(),
-            shallow: false,
+            visited: self.object_paths().into_iter().collect(),
+            mode: WalkMode::Whole,
         };
         for (path, addr) in roots {
             walk.child(path.clone(), *addr, path.matches('/').count());
         }
         let catalog = walk.finish();
-        let root = self
-            .object_paths
-            .iter()
-            .find_map(|(&addr, path)| (path == "/").then_some(addr))
-            .unwrap_or(UNDEF_ADDR);
-        for (addr, path) in catalog.object_paths(root) {
-            if addr != root {
-                self.object_paths.entry(addr).or_insert(path);
+        let root = self.root_addr().unwrap_or(UNDEF_ADDR);
+        if let Source::Session(session) = &mut self.source {
+            for (addr, path) in catalog.object_paths(root) {
+                if addr != root {
+                    session.object_paths.entry(addr).or_insert(path);
+                }
             }
         }
         self.group_aliases.extend(catalog.group_aliases);
@@ -5501,9 +5620,8 @@ impl Hdf5Reader {
         if let Some(attrs) = self.datasets.attributes_mut(DatasetKey::Header(addr)) {
             *attrs = attributes;
         } else if let Some(attrs) = self
-            .object_paths
-            .get(&addr)
-            .and_then(|path| self.group_attributes.get_mut(path.trim_start_matches('/')))
+            .group_path_of(addr)
+            .and_then(|path| self.group_attributes.get_mut(&path))
         {
             *attrs = attributes;
         }
@@ -5534,49 +5652,55 @@ impl Hdf5Reader {
         let (root_header, root_format) =
             Self::read_object_header_full(&handle, &meta, sb.root_group_object_header_address)?;
 
-        // Walk the root group to discover datasets, group attributes, and
-        // every group path that exists, from whichever storage each group's
-        // own header declares.
-        let catalog = Self::build_catalog(
-            &handle,
-            &meta,
-            &root_header,
-            sb.root_group_object_header_address,
-        );
-
         // Collect root group attributes
-        let root_attributes = collect_object_attributes(
-            &handle,
-            &meta,
-            &root_header,
-            root_format,
+        Ok(Self::on_disk(
+            handle,
+            meta,
+            ext,
+            origin,
+            sb.version,
             sb.root_group_object_header_address,
-        );
-        let root_link_storage = describe_link_storage(&root_header, &ctx);
+            (&root_header, root_format),
+        ))
+    }
 
-        Ok(Self {
+    /// A reader of the file `handle` reads, whose catalog holds nothing yet:
+    /// each lookup reads what it reaches, starting at the root group whose
+    /// header is at `root_addr`.
+    fn on_disk(
+        handle: FileHandle,
+        meta: FileMeta,
+        ext: SuperblockExtension,
+        origin: Origin,
+        superblock_version: u8,
+        root_addr: u64,
+        (root_header, root_format): (&ObjectHeader, ObjectFormat),
+    ) -> Self {
+        let root_attributes =
+            collect_object_attributes(&handle, &meta, root_header, root_format, root_addr);
+        let root_link_storage = describe_link_storage(root_header, &meta.ctx);
+        Self {
             handle,
             meta,
             ext,
             intent: origin.intent,
-            superblock_version: sb.version,
-            object_paths: catalog.object_paths(sb.root_group_object_header_address),
-            naming: Naming::Catalog(catalog.search()),
-            datasets: DatasetTable::new(catalog.datasets),
-            unreadable: catalog.unreadable.into_iter().collect(),
-            unloaded: catalog.unloaded.into_iter().collect(),
+            superblock_version,
+            source: Source::Disk(Box::new(Disk::new(root_addr))),
+            datasets: DatasetTable::default(),
+            unreadable: Default::default(),
+            unloaded: Default::default(),
             root_attributes,
             root_link_storage,
-            group_attributes: catalog.group_attributes.into_iter().collect(),
-            group_link_storage: catalog.group_link_storage.into_iter().collect(),
-            group_paths: catalog.group_paths.into_iter().map(|p| (p, ())).collect(),
-            group_aliases: catalog.group_aliases.into_iter().collect(),
-            links: catalog.links.into_iter().collect(),
-            unread: catalog.unread.into_iter().collect(),
-            unnamed: catalog.unnamed.into_iter().collect(),
-            link_info_errors: catalog.link_info_errors.into_iter().collect(),
-            members: catalog.members.into_iter().collect(),
-            datatypes: catalog.datatypes.into_iter().collect(),
+            group_attributes: Default::default(),
+            group_link_storage: Default::default(),
+            group_paths: Default::default(),
+            group_aliases: Default::default(),
+            links: Default::default(),
+            unread: Default::default(),
+            unnamed: Default::default(),
+            link_info_errors: Default::default(),
+            members: Default::default(),
+            datatypes: Default::default(),
             path: origin.path,
             locking: origin.locking,
             elink_prefix: None,
@@ -5588,7 +5712,7 @@ impl Hdf5Reader {
             source_dir: PathBuf::new(),
             stamps: ReferenceStamps::default(),
             run: None,
-        })
+        }
     }
 
     /// Open a file with v0/v1 superblock (legacy format).
@@ -5626,46 +5750,15 @@ impl Hdf5Reader {
         let root_obj_addr = sb.root_symbol_table_entry.obj_header_addr;
         let (root_header, root_format) =
             Self::read_object_header_full(&handle, &meta, root_obj_addr)?;
-        let root_attributes =
-            collect_object_attributes(&handle, &meta, &root_header, root_format, root_obj_addr);
-        let root_link_storage = describe_link_storage(&root_header, &ctx);
-        let catalog = Self::build_catalog(&handle, &meta, &root_header, root_obj_addr);
-
-        Ok(Self {
+        Ok(Self::on_disk(
             handle,
             meta,
             ext,
-            intent: origin.intent,
-            superblock_version: sb.version,
-            object_paths: catalog.object_paths(root_obj_addr),
-            naming: Naming::Catalog(catalog.search()),
-            datasets: DatasetTable::new(catalog.datasets),
-            unreadable: catalog.unreadable.into_iter().collect(),
-            unloaded: catalog.unloaded.into_iter().collect(),
-            root_attributes,
-            root_link_storage,
-            group_attributes: catalog.group_attributes.into_iter().collect(),
-            group_link_storage: catalog.group_link_storage.into_iter().collect(),
-            group_paths: catalog.group_paths.into_iter().map(|p| (p, ())).collect(),
-            group_aliases: catalog.group_aliases.into_iter().collect(),
-            links: catalog.links.into_iter().collect(),
-            unread: catalog.unread.into_iter().collect(),
-            unnamed: catalog.unnamed.into_iter().collect(),
-            link_info_errors: catalog.link_info_errors.into_iter().collect(),
-            members: catalog.members.into_iter().collect(),
-            datatypes: catalog.datatypes.into_iter().collect(),
-            path: origin.path,
-            locking: origin.locking,
-            elink_prefix: None,
-            external: Default::default(),
-            external_resolved: Default::default(),
-            opens: Default::default(),
-            peers: Default::default(),
-            // Overwritten by `open_with_locking` once this returns.
-            source_dir: PathBuf::new(),
-            stamps: ReferenceStamps::default(),
-            run: None,
-        })
+            origin,
+            sb.version,
+            root_obj_addr,
+            (&root_header, root_format),
+        ))
     }
 
     /// Read the superblock extension object header at `ext_addr` (if any) and
@@ -5810,16 +5903,26 @@ impl Hdf5Reader {
         (UNDEF_ADDR, UNDEF_ADDR)
     }
 
-    /// Build the file catalog for a whole file, starting at its root group.
-    fn build_catalog(
-        handle: &FileHandle,
-        meta: &FileMeta,
-        root_header: &ObjectHeader,
-        root_addr: u64,
-    ) -> Catalog {
-        let mut walk = CatalogWalk::new(handle, meta, root_addr);
-        walk.group(root_header, b"", 0);
-        walk.finish()
+    /// `H5G_get_name_by_addr`'s search of the whole file, from the root
+    /// group whose header is at `root_addr`: the walk the catalog of a whole
+    /// file is read by, of which only what it reached is kept.
+    fn search_names(handle: &FileHandle, meta: &FileMeta, root_addr: u64) -> NameSearch {
+        let catalog = match Self::read_object_header_full(handle, meta, root_addr) {
+            Ok((root_header, _)) => {
+                let mut walk = CatalogWalk::new(handle, meta, root_addr);
+                walk.group(&root_header, b"", 0);
+                walk.finish()
+            }
+            Err(e) => {
+                let mut walk = CatalogWalk::new(handle, meta, root_addr);
+                walk.stop_at(1, &e);
+                walk.finish()
+            }
+        };
+        NameSearch {
+            paths: catalog.object_paths(root_addr),
+            search: catalog.search(),
+        }
     }
 
     /// Read every link a group keeps in dense storage, by its name index: the
@@ -6241,11 +6344,7 @@ impl Hdf5Reader {
                     .ok()
                     .map(|d| d.object_header_address)
                     .or_else(|| self.datatypes.get(at).map(|t| t.addr))
-                    .or_else(|| {
-                        self.object_paths
-                            .iter()
-                            .find_map(|(&a, p)| (p.trim_start_matches('/') == at).then_some(a))
-                    })?;
+                    .or_else(|| self.named_header(at))?;
                 Some((at.to_string(), addr))
             })
             .collect()
@@ -6264,10 +6363,7 @@ impl Hdf5Reader {
     /// entered once. Each path comes with the one the catalog stores the
     /// object under.
     fn visit(&self) -> Vec<(String, &str)> {
-        let root = self
-            .object_paths
-            .iter()
-            .find_map(|(addr, path)| (path == "/").then_some(*addr));
+        let root = self.root_addr();
         let mut seen: std::collections::HashSet<u64> = root.into_iter().collect();
         let mut out = Vec::new();
         let mut stack = vec![(String::new(), 0, self.members("").iter())];
@@ -6284,9 +6380,8 @@ impl Hdf5Reader {
                 continue;
             }
             if self.member_kind(&link.path) == MemberKind::Group {
-                if let Some(first) = self.object_paths.get(&addr) {
-                    let first = first.trim_start_matches('/');
-                    stack.push((path.clone(), first.len(), self.members(first).iter()));
+                if let Some(first) = self.group_path_of(addr) {
+                    stack.push((path.clone(), first.len(), self.members(&first).iter()));
                 }
             }
             out.push((path, link.path.as_str()));
@@ -6304,11 +6399,10 @@ impl Hdf5Reader {
     /// Each group's listing by its header's address: every link's leaf
     /// name, kind and, for a hard link, the header it names.
     pub(crate) fn group_listings(&self) -> GroupListings {
-        self.object_paths
-            .iter()
-            .filter_map(|(&addr, path)| {
-                let group = path.trim_start_matches('/');
-                let links = self.members.get(group)?;
+        self.object_paths()
+            .into_iter()
+            .filter_map(|(addr, group)| {
+                let links = self.members.get(&group)?;
                 let listing = links
                     .iter()
                     .map(|l| {
@@ -6321,6 +6415,82 @@ impl Hdf5Reader {
             .collect()
     }
 
+    /// The header address of the root group.
+    fn root_addr(&self) -> Option<u64> {
+        match &self.source {
+            Source::Disk(disk) => Some(disk.root),
+            Source::Session(session) => session
+                .object_paths
+                .iter()
+                .find_map(|(addr, path)| (path == "/").then_some(*addr)),
+        }
+    }
+
+    /// The path (no leading `/`) the catalog holds the group whose header is
+    /// at `addr` by, once it holds that group.
+    fn group_path_of(&self, addr: u64) -> Option<String> {
+        match &self.source {
+            Source::Disk(disk) => disk.group_path(addr),
+            Source::Session(session) => session
+                .object_paths
+                .get(&addr)
+                .map(|p| p.trim_start_matches('/').to_string()),
+        }
+    }
+
+    /// Each object's header address and the path (no leading `/`) the
+    /// catalog holds it by: of a file, every group it reaches; of a write
+    /// session, every object the session names.
+    fn object_paths(&self) -> Vec<(u64, String)> {
+        match &self.source {
+            Source::Disk(disk) => {
+                self.read_whole();
+                let groups = disk.groups.read().unwrap_or_else(|e| e.into_inner());
+                groups.iter().map(|(&a, p)| (a, p.clone())).collect()
+            }
+            Source::Session(session) => session
+                .object_paths
+                .iter()
+                .map(|(&a, p)| (a, p.trim_start_matches('/').to_string()))
+                .collect(),
+        }
+    }
+
+    /// The header address of the object the canonical `path` is the first
+    /// path of, as `H5G_get_name_by_addr`'s search reaches objects: a group
+    /// by the path the catalog holds it by, anything else when it has no
+    /// other hard link or the search reaches it by `path` first.
+    fn named_header(&self, path: &str) -> Option<u64> {
+        let disk = match &self.source {
+            Source::Disk(disk) => disk,
+            Source::Session(session) => {
+                let want = absolute_path(path);
+                return session
+                    .object_paths
+                    .iter()
+                    .find_map(|(&addr, p)| (*p == want).then_some(addr));
+            }
+        };
+        if path.is_empty() {
+            return Some(disk.root);
+        }
+        let &addr = disk.hard.get(path)?;
+        if self.holds_group(path) {
+            return Some(addr);
+        }
+        let only = Self::read_object_header_full(&self.handle, &self.meta, addr)
+            .ok()
+            .and_then(|(header, format)| header_nlink(&self.handle, addr, &header, format))
+            == Some(1);
+        let first = || {
+            self.names(disk)
+                .paths
+                .get(&addr)
+                .is_some_and(|p| p.trim_start_matches('/') == path)
+        };
+        (only || first()).then_some(addr)
+    }
+
     /// Every group below the root, in [`Self::visit`] order.
     pub(crate) fn visit_groups(&self) -> Vec<String> {
         self.visit_kind(MemberKind::Group)
@@ -6329,12 +6499,14 @@ impl Hdf5Reader {
     /// The links of the group at `group_path` (no leading `/`, after
     /// traversal), in the order it lists them.
     fn members(&self, group_path: &str) -> &[Listed] {
+        self.read_group(group_path);
         self.members.get(group_path).map_or(&[], Vec::as_slice)
     }
 
     /// What the link at `path` names, as far as a listing tells the kinds
     /// apart.
     fn member_kind(&self, path: &str) -> MemberKind {
+        self.read_member(path);
         if self.unloaded.contains_key(path) {
             MemberKind::Unloaded
         } else if self.datasets.position(path).is_some() || self.unreadable.contains_key(path) {
@@ -6384,6 +6556,7 @@ impl Hdf5Reader {
 
     /// Every link record in the file, keyed by full path (no leading `/`).
     pub fn links(&self) -> Vec<(&str, &LinkClass)> {
+        self.read_whole();
         self.links.iter()
     }
 
@@ -6471,6 +6644,7 @@ impl Hdf5Reader {
         } else {
             (self, self.canonical_path(&dir))
         };
+        owner.read_group(&dir);
         let path = join_path(&dir, leaf);
         if let Some(class) = owner.link_info(&path)? {
             return Ok(Some(class));
@@ -6490,6 +6664,219 @@ impl Hdf5Reader {
         }
     }
 
+    fn disk(&self) -> Option<&Disk> {
+        match &self.source {
+            Source::Disk(disk) => Some(disk),
+            Source::Session(_) => None,
+        }
+    }
+
+    /// Puts in the catalog what [`longest_rewrite`](Self::longest_rewrite)
+    /// and [`unread_on`](Self::unread_on) ask of the canonical `name`: the
+    /// links of each group on it the catalog holds by that path, and the
+    /// object each of those links names on it. A key of the catalog is a
+    /// link of such a group, so nothing past the first link that is not
+    /// one can be.
+    fn prepare(&self, name: &str) {
+        let Some(disk) = self.disk() else {
+            return;
+        };
+        if name.is_empty() {
+            return;
+        }
+        let ends: Vec<usize> = name
+            .match_indices('/')
+            .map(|(i, _)| i)
+            .chain([name.len()])
+            .collect();
+        let (mut group, mut next) = (0, 0);
+        while next < ends.len() {
+            if !self.read_links(disk, &name[..group]) {
+                return;
+            }
+            let Some(j) = (next..ends.len())
+                .rev()
+                .find(|&j| self.links.contains_key(&name[..ends[j]]))
+            else {
+                return;
+            };
+            let link = &name[..ends[j]];
+            if !self.read_object(disk, link) || !self.holds_group(link) {
+                return;
+            }
+            (group, next) = (ends[j], j + 1);
+        }
+    }
+
+    /// Whether the catalog holds a group by `path` itself, not as an alias
+    /// of another of its paths.
+    fn holds_group(&self, path: &str) -> bool {
+        self.group_paths.contains_key(path) && !self.group_aliases.contains_key(path)
+    }
+
+    /// Puts the links of the group the catalog holds by the canonical
+    /// `group` in the catalog.
+    fn read_group(&self, group: &str) {
+        let Some(disk) = self.disk() else {
+            return;
+        };
+        self.prepare(group);
+        if group.is_empty() || self.holds_group(group) {
+            self.read_links(disk, group);
+        }
+    }
+
+    /// Puts the object the link at `path` names in the catalog, the link
+    /// being one of a group whose links are in it.
+    fn read_member(&self, path: &str) {
+        if let Some(disk) = self.disk() {
+            self.read_object(disk, path);
+        }
+    }
+
+    /// Whether the links of the group the catalog holds by `group` are in
+    /// it, reading them if they are not and it holds such a group.
+    fn read_links(&self, disk: &Disk, group: &str) -> bool {
+        if disk.loaded.contains_key(group) {
+            return true;
+        }
+        let _load = lock_cache(&disk.load);
+        if disk.loaded.contains_key(group) {
+            return true;
+        }
+        let addr = match disk.hard.get(group) {
+            _ if group.is_empty() => disk.root,
+            Some(&addr) if self.holds_group(group) => addr,
+            _ => return false,
+        };
+        let mut walk = CatalogWalk {
+            handle: &self.handle,
+            meta: &self.meta,
+            catalog: Catalog::default(),
+            visited: Default::default(),
+            mode: WalkMode::Links,
+        };
+        let depth = crate::path::components(group).count();
+        match Self::read_object_header_full(&self.handle, &self.meta, addr) {
+            Ok((header, _)) => walk.group(&header, group.as_bytes(), depth),
+            Err(e) => {
+                walk.catalog
+                    .unread
+                    .insert(group.to_string(), Unread::All(e.to_string()));
+            }
+        }
+        let catalog = walk.finish();
+        self.links.absorb(catalog.links);
+        self.link_info_errors.absorb(catalog.link_info_errors);
+        self.members.absorb(catalog.members);
+        self.unread.absorb(catalog.unread);
+        self.unnamed.absorb(catalog.unnamed);
+        disk.hard.absorb(catalog.hard);
+        disk.loaded.insert(group.to_string(), ());
+        true
+    }
+
+    /// Whether `link` is a hard link of a group whose links are in the
+    /// catalog, putting the object it names in the catalog if it is not.
+    fn read_object(&self, disk: &Disk, link: &str) -> bool {
+        if disk.classified.contains_key(link) {
+            return true;
+        }
+        let Some(&addr) = disk.hard.get(link) else {
+            return false;
+        };
+        let _load = lock_cache(&disk.load);
+        if disk.classified.contains_key(link) {
+            return true;
+        }
+        let mut walk = CatalogWalk {
+            handle: &self.handle,
+            meta: &self.meta,
+            catalog: Catalog::default(),
+            visited: Default::default(),
+            mode: WalkMode::Links,
+        };
+        let group = walk.object(link, addr, false);
+        let catalog = walk.finish();
+        for ds in catalog.datasets {
+            let key = DatasetKey::Header(ds.object_header_address);
+            self.datasets.push(key, ds, None, Vec::new(), None);
+        }
+        self.unreadable.absorb(catalog.unreadable);
+        self.unloaded.absorb(catalog.unloaded);
+        self.datatypes.absorb(catalog.datatypes);
+        self.group_attributes.absorb(catalog.group_attributes);
+        self.group_link_storage.absorb(catalog.group_link_storage);
+        if let Some((header, format)) = group {
+            let path = self.first_group_path(disk, link, addr, &header, format);
+            if path != link {
+                self.group_aliases.insert(link.to_string(), path);
+            }
+            self.group_paths.insert(link.to_string(), ());
+        }
+        disk.classified.insert(link.to_string(), ());
+        true
+    }
+
+    /// The path the catalog holds the group whose header is at `addr` by:
+    /// the first path the search for names reaches it by, as a walk of the
+    /// whole file holds it ([`CatalogWalk::child`]). A group with one hard
+    /// link has no other path than `link`, which reached it.
+    fn first_group_path(
+        &self,
+        disk: &Disk,
+        link: &str,
+        addr: u64,
+        header: &ObjectHeader,
+        format: ObjectFormat,
+    ) -> String {
+        if let Some(path) = disk.group_path(addr) {
+            return path;
+        }
+        let path = if header_nlink(&self.handle, addr, header, format) == Some(1) {
+            link.to_string()
+        } else {
+            self.names(disk)
+                .paths
+                .get(&addr)
+                .map_or(link, |p| p.trim_start_matches('/'))
+                .to_string()
+        };
+        disk.groups
+            .write()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(addr, path.clone());
+        path
+    }
+
+    /// Puts every group the file reaches, and every object their links
+    /// name, in the catalog.
+    fn read_whole(&self) {
+        let Some(disk) = self.disk() else {
+            return;
+        };
+        if disk.whole.get().is_some() {
+            return;
+        }
+        let mut groups = vec![String::new()];
+        while let Some(group) = groups.pop() {
+            if !self.read_links(disk, &group) {
+                continue;
+            }
+            for link in self.members.get(&group).map_or(&[][..], Vec::as_slice) {
+                if self.read_object(disk, &link.path) && self.holds_group(&link.path) {
+                    groups.push(link.path.clone());
+                }
+            }
+        }
+        let _ = disk.whole.set(());
+    }
+
+    fn names<'d>(&self, disk: &'d Disk) -> &'d NameSearch {
+        disk.names
+            .get_or_init(|| Self::search_names(&self.handle, &self.meta, disk.root))
+    }
+
     /// Follow a path (no leading `/`) the way `H5Dopen` / `H5Gopen` do:
     /// rewrite each component that is a group hard-link alias or a soft link
     /// until nothing changes, bounded so a link cycle cannot loop forever.
@@ -6503,7 +6890,11 @@ impl Hdf5Reader {
         const MAX_TRAVERSALS: usize = 64;
         let mut name = crate::path::canonical(name);
         let mut via = None;
-        for _ in 0..MAX_TRAVERSALS {
+        for step in 0..=MAX_TRAVERSALS {
+            self.prepare(&name);
+            if step == MAX_TRAVERSALS {
+                break;
+            }
             let Some((prefix, rewrite)) = self.longest_rewrite(&name) else {
                 break;
             };
@@ -6578,6 +6969,7 @@ impl Hdf5Reader {
     /// path, whose listing that tells each link's kind fails
     /// ([`Self::require_kinds`]).
     pub(crate) fn require_visit(&self) -> IoResult<()> {
+        self.read_whole();
         fn parent(path: &str) -> &str {
             path.rsplit_once('/').map_or("", |(dir, _)| dir)
         }
@@ -6629,6 +7021,7 @@ impl Hdf5Reader {
         if !self.links.contains_key(&link.path) {
             return Some("is not found by name".to_string());
         }
+        self.read_member(&link.path);
         let why = self.unloaded.get(&link.path)?;
         Some(format!("names an object whose header does not load: {why}"))
     }
@@ -6637,6 +7030,7 @@ impl Hdf5Reader {
     /// cannot be listed, as an error; `Ok` when its links read whole.
     pub(crate) fn require_listing(&self, group_path: &str) -> IoResult<()> {
         let group_path = group_path.trim_start_matches('/');
+        self.read_group(group_path);
         if let Some(unread) = self.unread.get(group_path) {
             return Err(unread_error(group_path, unread.why()));
         }
@@ -7454,6 +7848,7 @@ impl Hdf5Reader {
     /// may pass through group hard links). The empty string denotes the
     /// root group, which always exists.
     pub fn has_group(&self, group_path: &str) -> IoResult<bool> {
+        self.prepare(&crate::path::canonical(group_path));
         if group_path.is_empty() || self.group_paths.contains_key(group_path) {
             return Ok(true);
         }
@@ -7527,22 +7922,17 @@ impl Hdf5Reader {
         Ok(String::from_utf8_lossy(obj).to_string())
     }
 
-    /// The absolute path the catalog holds the object whose header sits at
-    /// `addr` by, or `None` when no path of UTF-8 names the discovery walk
-    /// took reaches it (a reference into a file region the walk never
-    /// traversed, or a stale one).
-    pub fn path_for_object(&self, addr: u64) -> Option<&str> {
-        self.object_paths.get(&addr).map(String::as_str)
-    }
-
     /// What `H5G_get_name_by_addr` answers for the object whose header is at
     /// `addr`: the root by name, anything else by the search, which fails
     /// for what it would reach only past where it stops.
     fn target_path(&self, addr: u64) -> crate::format::reference::TargetPath {
         use crate::format::reference::TargetPath;
-        let search = match &self.naming {
-            Naming::Catalog(search) => search,
-            Naming::Session(Some(session)) => {
+        let disk = match &self.source {
+            Source::Disk(disk) => disk,
+            Source::Session(Session {
+                names: Some(session),
+                ..
+            }) => {
                 let (answer, loaded) = match (session.names.get(&addr), &session.stop) {
                     (Some((path, before)), _) => (searched_name(path), *before),
                     (None, Some(why)) => {
@@ -7558,14 +7948,18 @@ impl Hdf5Reader {
                 }
                 return answer;
             }
-            Naming::Session(None) => {
+            Source::Session(Session { names: None, .. }) => {
                 if let Some(run) = &self.run {
                     lock_cache(run).named = true;
                 }
                 return TargetPath::Unnamed;
             }
         };
-        match (self.path_for_object(addr), &search.stop) {
+        // The path the walk of the whole file holds each object by, or
+        // `None` when no path of UTF-8 names reaches it (a reference into a
+        // file region the walk never traversed, or a stale one).
+        let NameSearch { paths, search } = self.names(disk);
+        match (paths.get(&addr).map(String::as_str), &search.stop) {
             (Some("/"), _) => TargetPath::Named("/".to_string()),
             (_, Some(stop)) if !stop.reached.contains(&addr) => {
                 TargetPath::SearchFailed(stop.why.clone())
@@ -7580,7 +7974,9 @@ impl Hdf5Reader {
 
     /// Gives a write session's view the names the session's search gives.
     pub(crate) fn set_session_names(&mut self, names: SessionNames) {
-        self.naming = Naming::Session(Some(names));
+        if let Source::Session(session) = &mut self.source {
+            session.names = Some(names);
+        }
     }
 
     /// What `H5G_get_name_by_addr`'s search meets at the object whose header
@@ -7601,7 +7997,7 @@ impl Hdf5Reader {
             meta: &self.meta,
             catalog: Catalog::default(),
             visited: Default::default(),
-            shallow: true,
+            mode: WalkMode::Shallow,
         };
         walk.group(&header, b"", 0);
         let catalog = walk.finish();
@@ -7682,11 +8078,7 @@ impl Hdf5Reader {
         if let Some(info) = self.datatypes.get(&canonical) {
             return Ok(info.addr);
         }
-        let want = absolute_path(&canonical);
-        self.object_paths
-            .iter()
-            .find(|(_, p)| **p == want)
-            .map(|(addr, _)| *addr)
+        self.named_header(&canonical)
             .ok_or_else(|| crate::io::IoError::NotFound(path.to_string()))
     }
 
@@ -9019,33 +9411,27 @@ impl Hdf5Reader {
             sb.root_group_object_header_address,
         )?;
 
-        // Re-scan datasets, group attributes, group paths, and link records.
-        let catalog = Self::build_catalog(
-            &self.handle,
-            &meta,
-            &root_header,
-            sb.root_group_object_header_address,
-        );
         let root_link_storage = describe_link_storage(&root_header, &meta.ctx);
 
+        // Every entry read before goes: a lookup from here on reads the file
+        // as the writer has left it.
         self.meta = meta;
         self.ext = ext;
-        self.object_paths = catalog.object_paths(sb.root_group_object_header_address);
-        self.naming = Naming::Catalog(catalog.search());
-        self.datasets = DatasetTable::new(catalog.datasets);
-        self.unreadable = catalog.unreadable.into_iter().collect();
-        self.unloaded = catalog.unloaded.into_iter().collect();
+        self.source = Source::Disk(Box::new(Disk::new(sb.root_group_object_header_address)));
+        self.datasets = DatasetTable::default();
+        self.unreadable = Default::default();
+        self.unloaded = Default::default();
         self.root_link_storage = root_link_storage;
-        self.group_attributes = catalog.group_attributes.into_iter().collect();
-        self.group_link_storage = catalog.group_link_storage.into_iter().collect();
-        self.group_paths = catalog.group_paths.into_iter().map(|p| (p, ())).collect();
-        self.group_aliases = catalog.group_aliases.into_iter().collect();
-        self.links = catalog.links.into_iter().collect();
-        self.unread = catalog.unread.into_iter().collect();
-        self.unnamed = catalog.unnamed.into_iter().collect();
-        self.link_info_errors = catalog.link_info_errors.into_iter().collect();
-        self.members = catalog.members.into_iter().collect();
-        self.datatypes = catalog.datatypes.into_iter().collect();
+        self.group_attributes = Default::default();
+        self.group_link_storage = Default::default();
+        self.group_paths = Default::default();
+        self.group_aliases = Default::default();
+        self.links = Default::default();
+        self.unread = Default::default();
+        self.unnamed = Default::default();
+        self.link_info_errors = Default::default();
+        self.members = Default::default();
+        self.datatypes = Default::default();
         // Every open resolves its virtual dataset's extent afresh against
         // the new catalog: `H5D__refresh` reloads the dataset's metadata,
         // and with it the layout that held the extent (H5Dint.c:3981).
