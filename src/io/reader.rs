@@ -6978,10 +6978,20 @@ impl Hdf5Reader {
         if !catalog.links.contains_key(link) {
             return false;
         }
-        self.links.absorb(catalog.links);
-        self.link_info_errors.absorb(catalog.link_info_errors);
-        disk.hard.absorb(Self::hard_links(catalog.hard));
+        self.publish_links(disk, catalog);
         true
+    }
+
+    /// Puts what a read of links found in the catalog, its links last: a
+    /// lookup outside [`Disk::load`] takes a key of `links` as the sign that
+    /// all the read found with it is in.
+    fn publish_links(&self, disk: &Disk, catalog: Catalog) {
+        self.link_info_errors.absorb(catalog.link_info_errors);
+        self.members.absorb(catalog.members);
+        self.unread.absorb(catalog.unread);
+        self.unnamed.absorb(catalog.unnamed);
+        disk.hard.absorb(Self::hard_links(catalog.hard));
+        self.links.absorb(catalog.links);
     }
 
     fn hard_links(hard: Vec<(String, u64)>) -> impl Iterator<Item = (String, HardLink)> {
@@ -7019,13 +7029,7 @@ impl Hdf5Reader {
         };
         let depth = crate::path::components(group).count();
         walk.links_at(&held.place, group.as_bytes(), depth);
-        let catalog = walk.finish();
-        self.links.absorb(catalog.links);
-        self.link_info_errors.absorb(catalog.link_info_errors);
-        self.members.absorb(catalog.members);
-        self.unread.absorb(catalog.unread);
-        self.unnamed.absorb(catalog.unnamed);
-        disk.hard.absorb(Self::hard_links(catalog.hard));
+        self.publish_links(disk, walk.finish());
         let _ = held.loaded.set(());
         true
     }
