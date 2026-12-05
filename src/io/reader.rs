@@ -2413,8 +2413,8 @@ mod dataset_table {
         }
 
         pub(super) fn attributes_mut(&mut self, key: DatasetKey) -> Option<&mut ObjectAttributes> {
-            let i = (0..self.list.len()).find(|&i| self.entry(i).key == key)?;
-            Some(&mut self.list.get_mut(i)?.info.attributes)
+            let entry = self.list.iter_mut().find(|entry| entry.key == key)?;
+            Some(&mut entry.info.attributes)
         }
 
         /// Whether entry `i` is a virtual dataset with a mapping whose virtual

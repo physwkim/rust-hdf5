@@ -28,16 +28,22 @@ type Chunks<T> = [OnceLock<Box<[OnceLock<T>]>>; CHUNKS];
 /// Values by position, each set once. The chunk table is allocated at the
 /// first push: a reader holds many of these, most of them empty, and moves
 /// them as it is built.
+///
+/// A value is published by its own cell alone, so a position is only ever
+/// learnt from the push that filled it; no count of filled cells is kept for
+/// a reader to run ahead of.
 pub(crate) struct Slots<T> {
     chunks: OnceLock<Box<Chunks<T>>>,
-    len: AtomicUsize,
+    /// The next position a push claims. Only its atomicity matters: it
+    /// hands each push a position of its own.
+    claimed: AtomicUsize,
 }
 
 impl<T> Default for Slots<T> {
     fn default() -> Self {
         Self {
             chunks: OnceLock::new(),
-            len: AtomicUsize::new(0),
+            claimed: AtomicUsize::new(0),
         }
     }
 }
@@ -53,7 +59,7 @@ impl<T> Slots<T> {
 
     /// Puts `value` in the next cell; its position.
     pub(crate) fn push(&self, value: T) -> usize {
-        let slot = self.len.fetch_add(1, Ordering::Relaxed);
+        let slot = self.claimed.fetch_add(1, Ordering::Relaxed);
         if self.cell(slot).set(value).is_err() {
             unreachable!("slot {slot} is handed out once");
         }
@@ -75,9 +81,15 @@ impl<T> Slots<T> {
             .get_mut()
     }
 
-    /// How many cells were handed out.
-    pub(crate) fn len(&self) -> usize {
-        self.len.load(Ordering::Acquire)
+    /// Every value, in position order.
+    pub(crate) fn iter_mut(&mut self) -> impl Iterator<Item = &mut T> {
+        self.chunks
+            .get_mut()
+            .into_iter()
+            .flat_map(|chunks| chunks.iter_mut())
+            .filter_map(OnceLock::get_mut)
+            .flat_map(|chunk| chunk.iter_mut())
+            .filter_map(OnceLock::get_mut)
     }
 
     pub(crate) fn into_values(self) -> impl Iterator<Item = T> {
@@ -151,7 +163,7 @@ impl<V> FrozenMap<V> {
     }
 
     pub(crate) fn is_empty(&self) -> bool {
-        self.base.is_empty() && self.added.len() == 0
+        self.base.is_empty() && read(&self.index).is_empty()
     }
 
     /// Adds `value` under `key` unless the map holds the key already; the
@@ -309,7 +321,6 @@ mod tests {
             .iter()
             .enumerate()
             .all(|(i, &s)| slots.get(s) == Some(&(i * 3))));
-        assert_eq!(slots.len(), 100);
         assert_eq!(slots.into_values().collect::<Vec<_>>().len(), 100);
     }
 }
