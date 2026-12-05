@@ -882,10 +882,10 @@ struct Disk {
     /// Held across each read into the catalog, so a group or object is read
     /// once and what one read adds is whole before a lookup looks at it.
     load: std::sync::Mutex<()>,
+    /// The root group.
+    root_group: HeldGroup,
     /// Each hard link the catalog holds, by full path.
     hard: FrozenMap<HardLink>,
-    /// Each group the catalog holds by its canonical path.
-    held: FrozenMap<HeldGroup>,
     /// The canonical path of each group header in the catalog.
     groups: std::sync::RwLock<std::collections::HashMap<u64, String>>,
     /// Whether every group the file reaches is in the catalog.
@@ -901,13 +901,19 @@ impl Disk {
         Self {
             root,
             load: Default::default(),
+            root_group: HeldGroup::new(header, ctx),
             hard: Default::default(),
-            held: [(String::new(), HeldGroup::new(header, ctx))]
-                .into_iter()
-                .collect(),
             groups: std::sync::RwLock::new([(root, String::new())].into()),
             whole: Default::default(),
             names: Default::default(),
+        }
+    }
+
+    /// The group the catalog holds by the canonical `path`.
+    fn held(&self, path: &str) -> Option<&HeldGroup> {
+        match path {
+            "" => Some(&self.root_group),
+            _ => self.hard.get(path)?.group(),
         }
     }
 
@@ -925,23 +931,39 @@ struct HardLink {
     /// The header it names.
     addr: u64,
     /// Set once the object there is in the catalog.
-    classified: std::sync::OnceLock<()>,
+    object: std::sync::OnceLock<Classified>,
+}
+
+/// What the catalog holds of the object a hard link names.
+enum Classified {
+    /// The group the catalog holds by the link's path.
+    Group(HeldGroup),
+    /// Any other object, or a group the catalog holds by another path.
+    Other,
 }
 
 impl HardLink {
     fn new(addr: u64) -> Self {
         Self {
             addr,
-            classified: Default::default(),
+            object: Default::default(),
         }
     }
 
     fn classified(&self) -> bool {
-        self.classified.get().is_some()
+        self.object.get().is_some()
+    }
+
+    fn group(&self) -> Option<&HeldGroup> {
+        match self.object.get()? {
+            Classified::Group(group) => Some(group),
+            Classified::Other => None,
+        }
     }
 }
 
-/// A group the catalog holds by its canonical path.
+/// A group the catalog holds by its canonical path: the root, or one of
+/// whose hard links that path is.
 struct HeldGroup {
     /// Where its links are, as the header read where the group was reached
     /// says.
@@ -6597,8 +6619,9 @@ impl Hdf5Reader {
         if path.is_empty() {
             return Some(disk.root);
         }
-        let addr = disk.hard.get(path)?.addr;
-        if disk.held.contains_key(path) {
+        let hard = disk.hard.get(path)?;
+        let addr = hard.addr;
+        if hard.group().is_some() {
             return Some(addr);
         }
         let only = Self::read_object_header_full(&self.handle, &self.meta, addr)
@@ -6823,7 +6846,10 @@ impl Hdf5Reader {
                 return;
             };
             let link = &name[..ends[j]];
-            if !self.read_object(disk, link) || !disk.held.contains_key(link) {
+            if self
+                .read_object(disk, link)
+                .is_none_or(|hard| hard.group().is_none())
+            {
                 return;
             }
             (group, next) = (ends[j], j + 1);
@@ -6860,7 +6886,7 @@ impl Hdf5Reader {
         if self.links.contains_key(link) {
             return true;
         }
-        let Some(held) = disk.held.get(group) else {
+        let Some(held) = disk.held(group) else {
             return false;
         };
         if held.loaded() {
@@ -6971,7 +6997,7 @@ impl Hdf5Reader {
     /// Whether the links of the group the catalog holds by `group` are in
     /// it, reading them if they are not and it holds such a group.
     fn read_links(&self, disk: &Disk, group: &str) -> bool {
-        let Some(held) = disk.held.get(group) else {
+        let Some(held) = disk.held(group) else {
             return false;
         };
         if held.loaded() {
@@ -7001,18 +7027,16 @@ impl Hdf5Reader {
         true
     }
 
-    /// Whether `link` is a hard link of a group whose links are in the
-    /// catalog, putting the object it names in the catalog if it is not.
-    fn read_object(&self, disk: &Disk, link: &str) -> bool {
-        let Some(hard) = disk.hard.get(link) else {
-            return false;
-        };
+    /// `link`, if it is a hard link of a group whose links are in the
+    /// catalog, with the object it names put in the catalog if it is not.
+    fn read_object<'d>(&self, disk: &'d Disk, link: &str) -> Option<&'d HardLink> {
+        let hard = disk.hard.get(link)?;
         if hard.classified() {
-            return true;
+            return Some(hard);
         }
         let _load = lock_cache(&disk.load);
         if hard.classified() {
-            return true;
+            return Some(hard);
         }
         let addr = hard.addr;
         let mut walk = CatalogWalk {
@@ -7033,18 +7057,18 @@ impl Hdf5Reader {
         self.datatypes.absorb(catalog.datatypes);
         self.group_attributes.absorb(catalog.group_attributes);
         self.group_link_storage.absorb(catalog.group_link_storage);
+        let mut object = Classified::Other;
         if let Some((header, format)) = group {
             let path = self.first_group_path(disk, link, addr, &header, format);
             if path != link {
                 self.group_aliases.insert(link.to_string(), path);
             } else {
-                disk.held
-                    .insert(link.to_string(), HeldGroup::new(&header, &self.meta.ctx));
+                object = Classified::Group(HeldGroup::new(&header, &self.meta.ctx));
             }
             self.group_paths.insert(link.to_string(), ());
         }
-        let _ = hard.classified.set(());
-        true
+        let _ = hard.object.set(object);
+        Some(hard)
     }
 
     /// The path the catalog holds the group whose header is at `addr` by:
@@ -7093,7 +7117,10 @@ impl Hdf5Reader {
                 continue;
             }
             for link in self.members.get(&group).map_or(&[][..], Vec::as_slice) {
-                if self.read_object(disk, &link.path) && disk.held.contains_key(&link.path) {
+                if self
+                    .read_object(disk, &link.path)
+                    .is_some_and(|hard| hard.group().is_some())
+                {
                     groups.push(link.path.clone());
                 }
             }
