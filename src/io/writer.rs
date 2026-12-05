@@ -10711,30 +10711,32 @@ impl Hdf5Writer {
         let plan = self.freed_by_group(gidx);
         debug_assert!(plan.datasets == release.datasets && plan.groups == release.groups);
         for (survivor, slot) in plan.kept {
-            match (survivor, slot) {
-                (Survivor::Group(gi), Some(slot)) => {
-                    let old_name = (gi != gidx).then(|| {
-                        let grp = self.grp(gi);
-                        let g = grp.lock();
-                        HardLink {
-                            parent: g.parent,
-                            name: g.name.rsplit('/').next().unwrap_or_default().to_string(),
-                            target: HardLinkTarget::Group(gi),
-                            creation_seq: g.creation_seq,
-                        }
-                    });
-                    self.promote_group_to_link(gi, slot);
-                    // The name it leaves is still a link: one inside the
-                    // subtree dies with it, but the subtree survives when
-                    // `gidx` is kept further on, and then that link stays, as
-                    // libhdf5 removes only the one link named
-                    // (H5L__delete_cb, H5Lint.c:1175 at eeba6ab8).
-                    if let Some(link) = old_name {
-                        self.hard_links.lock().push(link);
-                    }
+            let old_name = match survivor {
+                Survivor::Group(gi) if gi != gidx => {
+                    let grp = self.grp(gi);
+                    let g = grp.lock();
+                    g.life.tree_linked().then(|| HardLink {
+                        parent: g.parent,
+                        name: g.name.rsplit('/').next().unwrap_or_default().to_string(),
+                        target: HardLinkTarget::Group(gi),
+                        creation_seq: g.creation_seq,
+                    })
                 }
+                _ => None,
+            };
+            match (survivor, slot) {
+                (Survivor::Group(gi), Some(slot)) => self.promote_group_to_link(gi, slot),
                 (Survivor::Dataset(di), Some(slot)) => self.promote_dataset_to_link(di, slot),
                 (survivor, None) => self.unname(survivor),
+            }
+            // The name a group inside the subtree leaves is still a link, in
+            // a group that may outlive this delete: libhdf5 removes only the
+            // one link named (H5L__delete_cb, H5Lint.c:1175 at eeba6ab8) and
+            // lowers what a group's links name only as it frees the group
+            // (`H5O_link_delete`, H5Olink.c:598), so the link goes only with
+            // a group freed here.
+            if let Some(link) = old_name {
+                self.hard_links.lock().push(link);
             }
             if survivor == Survivor::Group(gidx) {
                 return Ok(());
@@ -10786,7 +10788,12 @@ impl Hdf5Writer {
                     grp.lock().child_groups.retain(|&g| g != gi);
                 }
                 self.set_subtree_life(gi, Life::Hidden);
-                self.grp(gi).lock().life = Life::Unnamed;
+                {
+                    let grp = self.grp(gi);
+                    let mut g = grp.lock();
+                    g.life = Life::Unnamed;
+                    g.parent = None;
+                }
                 self.forget_name_index();
             }
         }
