@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.8.4
+
+### Changed
+
+- The optional `zstd` filter uses rust-zstd 0.5, which runs on
+  fearless_simd 1.3, so a build with it no longer carries fearless_simd
+  0.3 next to the 1.x of the `simd` feature. Frames and speed are
+  unchanged.
+
 ## 0.8.3
 
 ### Changed
