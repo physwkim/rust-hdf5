@@ -7,7 +7,7 @@ Read and write HDF5 files with contiguous, chunked, and compressed datasets, hie
 ## Why rust-hdf5?
 
 - **Zero C dependencies** — no `libhdf5`, no `h5cc`, no system packages. Works anywhere Rust compiles.
-- **Memory safe** — Rust's type system prevents buffer overflows, use-after-free, and data races. `unsafe` is confined to viewing typed buffers as bytes, decoding into buffers that are not zeroed first, the LZ4 decoder's copy loops, and the optional memory map.
+- **Memory safe** — Rust's type system prevents buffer overflows, use-after-free, and data races. `unsafe` is confined to viewing typed buffers as bytes, decoding into buffers that are not zeroed first, faulting in a large read buffer before the read fills it, the LZ4 decoder's copy loops, and the optional memory map.
 - **Simple API** — fluent builder pattern instead of C-style opaque handles (`h5d_*`, `h5g_*`, ...)
 - **Batteries included** — every filter codec (deflate, LZ4, Zstandard, BZIP2, Blosc, Blosc2, bitshuffle, SZIP, LZF and the rest) is Rust code in this crate or a Rust dependency. No plugin system needed.
 - **Easy cross-compilation** — all dependencies are pure Rust. No cross-compile toolchain for C libraries required.

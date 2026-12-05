@@ -384,6 +384,7 @@ impl ReadSource {
     /// there otherwise.
     fn read_vec(&self, file: &File, at: u64, len: usize, zeros: bool) -> std::io::Result<Vec<u8>> {
         read_new(len, |buf| {
+            populate(buf);
             self.read_exact_into(file, at, buf, ReadDst::Fresh, zeros)?;
             Ok(len)
         })
@@ -559,6 +560,43 @@ fn read_new(
     unsafe { buf.set_len(n) };
     Ok(buf)
 }
+
+/// Below this a new buffer may be one the allocator recycled with its pages
+/// still present, where populating them costs more than the faults it saves;
+/// glibc serves a request this large from a fresh `mmap` whatever it freed
+/// before (`DEFAULT_MMAP_THRESHOLD_MAX`).
+#[cfg(target_os = "linux")]
+const POPULATE_MIN: usize = 32 << 20;
+
+/// Fault in the pages of `buf`, a buffer just allocated for a read to fill,
+/// before the read stores to it: one `madvise` instead of a page fault per
+/// page inside the kernel's copy.
+#[cfg(target_os = "linux")]
+pub(crate) fn populate(buf: &mut [MaybeUninit<u8>]) {
+    // The largest page arm64 and ppc64 use, so both ends are page boundaries
+    // under any of their page sizes.
+    const ALIGN: usize = 64 << 10;
+    if buf.len() < POPULATE_MIN {
+        return;
+    }
+    let addr = buf.as_mut_ptr() as usize;
+    let start = addr.next_multiple_of(ALIGN);
+    let end = (addr + buf.len()) & !(ALIGN - 1);
+    // SAFETY: `start..end` lies inside `buf`, and MADV_POPULATE_WRITE only
+    // faults its pages in, loading and storing no byte the program sees; a
+    // failure, such as EINVAL from a kernel before 5.14, leaves them as they
+    // were.
+    unsafe {
+        libc::madvise(
+            start as *mut libc::c_void,
+            end - start,
+            libc::MADV_POPULATE_WRITE,
+        )
+    };
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn populate(_: &mut [MaybeUninit<u8>]) {}
 
 /// Upper bound on the buffered range, as `H5F_ACCUM_MAX_SIZE` bounds
 /// libhdf5's accumulator.
