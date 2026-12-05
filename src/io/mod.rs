@@ -9,6 +9,7 @@ pub(crate) mod chunk_grid;
 pub(crate) mod chunk_lookup;
 pub mod file_handle;
 pub(crate) mod free_space_io;
+pub(crate) mod frozen;
 pub(crate) mod hyperslab;
 pub mod locking;
 pub(crate) mod object_header_io;

@@ -88,7 +88,7 @@ enum Image {
     Dirty(Vec<u8>),
     Clean(Vec<u8>),
     /// Written whole by the write call in progress, whose buffer holds the
-    /// bytes until the call packs them ([`Hdf5Writer::pack_lent`]) or
+    /// bytes until the call packs them ([`Hdf5Writer::end_write_call`]) or
     /// [`Lending`] copies them, as it returns.
     Lent,
     /// [`Image::Dirty`] in the stored form the pipeline gave it while the
@@ -222,6 +222,12 @@ struct Outgoing {
 
 /// An image's stored bytes and filter mask, as its pipeline encoded it.
 type Encoded = (Vec<u8>, u32);
+
+/// What `encode_chunk_images` encoded: each image's, and the pack's.
+type Wave = (
+    Vec<Option<IoResult<Encoded>>>,
+    Option<Vec<IoResult<Encoded>>>,
+);
 
 /// One dataset's cache. Every method is a step of `H5D__chunk_lock`,
 /// `H5D__chunk_unlock`, `H5D__chunk_cache_prune` or
@@ -1049,6 +1055,23 @@ impl Drop for Lending<'_, '_> {
     }
 }
 
+/// The chunks a write call lent `cell`'s cache that its pipeline filters,
+/// and that pipeline: what [`Hdf5Writer::end_write_call`] packs.
+fn lent_to_pack(cell: &DatasetCell) -> (Vec<(usize, Scaled)>, Option<Arc<FilterPipeline>>) {
+    let m = cell.lock();
+    let Some(pipeline) = &m.filter_pipeline else {
+        return (Vec::new(), None);
+    };
+    let cache = cell.cache();
+    let lent = (cache.ids().into_iter())
+        .map(|id| (id, cache.entry(id)))
+        .filter(|(_, e)| matches!(e.image, Image::Lent))
+        .filter(|(_, e)| m.chunk_pipeline(&e.scaled) == Some(pipeline))
+        .map(|(id, e)| (id, e.scaled))
+        .collect();
+    (lent, Some(Arc::new(pipeline.clone())))
+}
+
 /// Patch chunk `coords` where `cell`'s cache holds it, `naccessed` bytes of
 /// it written, as `H5D__chunk_lock` finds it there and `H5D__chunk_unlock`
 /// lets it go dirty (H5Dchunk.c:4729-4742, :5114); `patch` back, unused,
@@ -1074,25 +1097,36 @@ fn patch_held<F: FnOnce(&mut [u8]) -> IoResult<()>>(
 /// The stored form of each of `images` that `pipeline` encodes (`filtered`),
 /// made as [`Hdf5Writer::write_chunks_batch_inner`] makes a batch's; `None`
 /// for a packed image, for an image stored raw, and for all of them when
-/// fewer than two are encoded.
+/// fewer than two are encoded. Each of `pack` is encoded too, in the same
+/// wave, when the wave encodes one of `images`; `None` for them otherwise.
 #[cfg(feature = "parallel")]
 fn encode_chunk_images<'a>(
     images: &[(&[u64], Stored<'a>)],
     pipeline: Option<&FilterPipeline>,
     filtered: &[bool],
-) -> Vec<Option<IoResult<Encoded>>> {
+    pack: &[&[u8]],
+) -> Wave {
     let encoded = |(image, &f): (&(&[u64], Stored<'a>), &bool)| match image.1 {
         Stored::Image(image) if f => Some(image),
         _ => None,
     };
-    let encode: Vec<&[u8]> = images.iter().zip(filtered).filter_map(encoded).collect();
-    let Some(pipeline) = pipeline.filter(|_| encode.len() > 1) else {
-        return images.iter().map(|_| None).collect();
+    let none = || images.iter().map(|_| None).collect();
+    let Some(pipeline) = pipeline else {
+        return (none(), None);
     };
-    let mut stored = encode_each(pipeline, &encode).into_iter();
-    (images.iter().zip(filtered))
+    let mut encode: Vec<&[u8]> = images.iter().zip(filtered).filter_map(encoded).collect();
+    let n = encode.len();
+    if n == 0 || n + pack.len() < 2 {
+        return (none(), None);
+    }
+    encode.extend_from_slice(pack);
+    let mut stored = encode_each(pipeline, &encode);
+    let packed = stored.split_off(n);
+    let mut stored = stored.into_iter();
+    let stored = (images.iter().zip(filtered))
         .map(|i| encoded(i).and_then(|_| stored.next()))
-        .collect()
+        .collect();
+    (stored, Some(packed))
 }
 
 #[cfg(not(feature = "parallel"))]
@@ -1100,8 +1134,9 @@ fn encode_chunk_images(
     images: &[(&[u64], Stored<'_>)],
     _pipeline: Option<&FilterPipeline>,
     _filtered: &[bool],
-) -> Vec<Option<IoResult<Encoded>>> {
-    images.iter().map(|_| None).collect()
+    _pack: &[&[u8]],
+) -> Wave {
+    (images.iter().map(|_| None).collect(), None)
 }
 
 /// Each of `images` encoded through `pipeline`, each on its own; in parallel
@@ -1254,11 +1289,48 @@ impl Hdf5Writer {
     /// [`store_outgoing`](Self::store_outgoing) within write call `call`,
     /// whose lent images are stored from its buffer.
     pub(super) fn store_waiting(&self, index: usize, call: Option<&WriteCall<'_>>) -> IoResult<()> {
+        self.drain_outgoing(index, call, false)
+    }
+
+    /// The end of write call `call`: what it evicted is stored as
+    /// [`store_waiting`](Self::store_waiting) stores it and, when `pack`,
+    /// each chunk it lent the cache that a pipeline filters is packed from
+    /// `call`'s buffer, in the same encode wave: the stored form
+    /// [`store_chunk_images`](Self::store_chunk_images) would make when the
+    /// chunk leaves, placed then as it would place it. A chunk stays lent,
+    /// for [`Lending`] to copy, when its pack fails or an evicted image
+    /// fails to store.
+    ///
+    /// The caller holds the dataset's op lock or the writer exclusively.
+    pub(super) fn end_write_call(
+        &self,
+        index: usize,
+        call: &WriteCall<'_>,
+        pack: bool,
+    ) -> IoResult<()> {
+        self.drain_outgoing(index, Some(call), pack)
+    }
+
+    fn drain_outgoing(
+        &self,
+        index: usize,
+        call: Option<&WriteCall<'_>>,
+        pack: bool,
+    ) -> IoResult<()> {
         let cell = self.ds(index);
         let batch = std::mem::take(&mut cell.cache().outgoing);
-        if batch.is_empty() {
+        let pack = call.filter(|_| pack);
+        let (to_pack, pipeline) = match pack {
+            Some(_) => lent_to_pack(&cell),
+            None => (Vec::new(), None),
+        };
+        if batch.is_empty() && to_pack.is_empty() {
             return Ok(());
         }
+        let pack_bytes: Vec<Cow<'_, [u8]>> = match pack {
+            Some(pack) => to_pack.iter().map(|(_, s)| pack.bytes(s)).collect(),
+            None => Vec::new(),
+        };
         let lent: Vec<Option<Cow<'_, [u8]>>> = batch
             .iter()
             .map(|o| match (&o.image, call) {
@@ -1276,9 +1348,11 @@ impl Hdf5Writer {
                 (&*o.scaled, stored)
             })
             .collect();
-        let stored = self.store_chunk_images(index, &cell, &images);
+        let pack_images: Vec<&[u8]> = pack_bytes.iter().map(|b| &**b).collect();
+        let (stored, packed) = self.store_chunk_images(index, &cell, &images, &pack_images);
         drop(images);
-        for b in lent.into_iter().flatten() {
+        drop(pack_images);
+        for b in lent.into_iter().flatten().chain(pack_bytes) {
             if let Cow::Owned(b) = b {
                 free_block(b);
             }
@@ -1286,6 +1360,18 @@ impl Hdf5Writer {
         let mut cache = cell.cache();
         for (gone, stored) in batch.into_iter().zip(&stored) {
             cache.settle(&gone.scaled, gone.image, stored.is_ok());
+        }
+        if let Some(pipeline) = pipeline.filter(|_| stored.iter().all(Result::is_ok)) {
+            for ((id, _), packed) in to_pack.into_iter().zip(packed) {
+                if let Ok((stored, mask)) = packed {
+                    debug_assert!(matches!(cache.entry(id).image, Image::Lent));
+                    cache.entry_mut(id).image = Image::DirtyPacked(Packed {
+                        stored,
+                        mask,
+                        pipeline: Arc::clone(&pipeline),
+                    });
+                }
+            }
         }
         drop(cache);
         stored.into_iter().collect()
@@ -1321,7 +1407,7 @@ impl Hdf5Writer {
                 (coords.as_slice(), stored)
             })
             .collect();
-        let stored = self.store_chunk_images(index, cell, &images);
+        let (stored, _) = self.store_chunk_images(index, cell, &images, &[]);
         drop(images);
         let mut cache = cell.cache();
         for ((id, _, image), stored) in batch.into_iter().zip(&stored) {
@@ -1338,12 +1424,16 @@ impl Hdf5Writer {
     /// it was packed while the chunk's pipeline is the one that packed it, and
     /// opened and stored as an image otherwise. Each is stored or fails on
     /// its own, as `H5D__chunk_flush` flushes each entry (:3697-3701).
+    /// Returns, too, each of `pack` encoded, stored nowhere: in the wave that
+    /// encodes `images` when one does, and otherwise after they are placed,
+    /// where its buffers reuse the ones their encodes let go.
     fn store_chunk_images(
         &self,
         index: usize,
         cell: &DatasetCell,
         images: &[(&[u64], Stored<'_>)],
-    ) -> Vec<IoResult<()>> {
+        pack: &[&[u8]],
+    ) -> (Vec<IoResult<()>>, Vec<IoResult<Encoded>>) {
         let (kind, pipeline, filtered, chunk_bytes) = {
             let m = cell.lock();
             let filtered: Vec<bool> = images
@@ -1354,7 +1444,8 @@ impl Hdf5Writer {
             let pipeline = m.filter_pipeline.clone();
             (m.chunk_index_kind(), pipeline, filtered, chunk_bytes)
         };
-        let mut encoded = encode_chunk_images(images, pipeline.as_ref(), &filtered).into_iter();
+        let (encoded, packed) = encode_chunk_images(images, pipeline.as_ref(), &filtered, pack);
+        let mut encoded = encoded.into_iter();
         let mut results = Vec::with_capacity(images.len());
         for (&(coords, image), &filtered) in images.iter().zip(&filtered) {
             let encoded = encoded.next().flatten();
@@ -1393,57 +1484,10 @@ impl Hdf5Writer {
             cell.cache().storing = false;
             results.push(stored);
         }
-        results
-    }
-
-    /// Pack each chunk call `call` lent to dataset `index`'s cache that a
-    /// pipeline filters, from `call`'s buffer while the call still has it at
-    /// hand: the stored form is the one [`store_chunk_images`] would make
-    /// when the chunk leaves, and is placed then as it would place it. One
-    /// that does not pack stays lent, for [`Lending`] to copy.
-    ///
-    /// The caller holds the dataset's op lock or the writer exclusively.
-    ///
-    /// [`store_chunk_images`]: Self::store_chunk_images
-    pub(super) fn pack_lent(&self, index: usize, call: &WriteCall<'_>) {
-        let cell = self.ds(index);
-        let (lent, pipeline) = {
-            let m = cell.lock();
-            let Some(pipeline) = &m.filter_pipeline else {
-                return;
-            };
-            let cache = cell.cache();
-            let lent: Vec<(usize, Scaled)> = (cache.ids().into_iter())
-                .map(|id| (id, cache.entry(id)))
-                .filter(|(_, e)| matches!(e.image, Image::Lent))
-                .filter(|(_, e)| m.chunk_pipeline(&e.scaled) == Some(pipeline))
-                .map(|(id, e)| (id, e.scaled))
-                .collect();
-            (lent, Arc::new(pipeline.clone()))
-        };
-        if lent.is_empty() {
-            return;
-        }
-        let bytes: Vec<Cow<'_, [u8]>> = lent.iter().map(|(_, scaled)| call.bytes(scaled)).collect();
-        let images: Vec<&[u8]> = bytes.iter().map(|b| &**b).collect();
-        let packed = encode_each(&pipeline, &images);
-        drop(images);
-        for b in bytes {
-            if let Cow::Owned(b) = b {
-                free_block(b);
-            }
-        }
-        let mut cache = cell.cache();
-        for ((id, _), packed) in lent.into_iter().zip(packed) {
-            if let Ok((stored, mask)) = packed {
-                debug_assert!(matches!(cache.entry(id).image, Image::Lent));
-                cache.entry_mut(id).image = Image::DirtyPacked(Packed {
-                    stored,
-                    mask,
-                    pipeline: Arc::clone(&pipeline),
-                });
-            }
-        }
+        let packed = packed.unwrap_or_else(|| {
+            pipeline.map_or_else(Vec::new, |pipeline| encode_each(&pipeline, pack))
+        });
+        (results, packed)
     }
 
     /// Store every image of dataset `index`'s cache that is written: those

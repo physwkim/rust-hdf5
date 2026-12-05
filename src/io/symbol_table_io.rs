@@ -319,6 +319,52 @@ impl StabTree {
     }
 }
 
+/// The entry a lookup of `name` finds in the B-tree at `btree_addr`, whose
+/// keys and names are offsets into `heap`: [`StabTree::lookup`] reading only
+/// the nodes its search passes through, as `H5B_find` reads no other.
+pub(crate) fn find_entry(
+    handle: &FileHandle,
+    meta: &FileMeta,
+    btree_addr: u64,
+    heap: &[u8],
+    name: &[u8],
+) -> Result<Option<SymbolTableEntry>, String> {
+    let mut walked = WalkedBlocks::default();
+    let (mut addr, mut expected) = (btree_addr, None);
+    loop {
+        let node = StabNode::read_one(handle, meta, addr, expected, &mut walked)
+            .map_err(|e| e.to_string())?;
+        let Some(idx) = child_for(heap, &node.keys, node.children.len(), name) else {
+            return Ok(None);
+        };
+        let child = node.children[idx];
+        if node.level > 0 {
+            (addr, expected) = (child, Some(node.level - 1));
+            continue;
+        }
+        let leaf = StabLeaf::read(handle, meta, child, &mut walked).map_err(|e| e.to_string())?;
+        return Ok(leaf.search(heap, name)?.map(|i| leaf.entries[i].clone()));
+    }
+}
+
+/// `H5B_find_helper`'s bisection (H5B.c:356-395 at eeba6ab8): the child of
+/// `nchildren` whose key range `H5G__node_cmp3` puts `name` in, `None` when
+/// the halving ends on none.
+fn child_for(heap: &[u8], keys: &[u64], nchildren: usize, name: &[u8]) -> Option<usize> {
+    let (mut lt, mut rt) = (0, nchildren);
+    let (mut idx, mut cmp) = (0, Ordering::Greater);
+    while lt < rt && cmp != Ordering::Equal {
+        idx = (lt + rt) / 2;
+        cmp = cmp3(heap, keys[idx], name, keys[idx + 1]);
+        if cmp == Ordering::Less {
+            rt = idx;
+        } else {
+            lt = idx + 1;
+        }
+    }
+    (cmp == Ordering::Equal).then_some(idx)
+}
+
 impl StabNode {
     /// Read the node at `addr` and everything below it; `expected` is its
     /// level as its parent puts it, `None` at the root.
@@ -329,16 +375,7 @@ impl StabNode {
         expected: Option<u8>,
         walked: &mut WalkedBlocks,
     ) -> IoResult<Self> {
-        let sa = meta.ctx.sizeof_addr as usize;
-        let ss = meta.ctx.sizeof_size as usize;
-        // A v1 B-tree node is a fixed-size record whose length follows from
-        // the file's K values; reading exactly that much also bounds what a
-        // corrupt address can pull in.
-        let node_size = meta.btree.snode_btree_node_size(sa, ss);
-        let buf = handle.read_at(addr, node_size as u64)?;
-        let node = BTreeV1Node::decode(&buf, sa, ss, meta.btree.snode_max_entries())?;
-        check_child_level(node.level, expected)?;
-        walked.enter(addr, "symbol table B-tree node")?;
+        let node = Self::read_one(handle, meta, addr, expected, walked)?;
         let children = node
             .children
             .iter()
@@ -357,6 +394,28 @@ impl StabNode {
             keys: node.keys,
             children,
         })
+    }
+
+    /// Read the node at `addr` alone; `expected` is its level as its parent
+    /// puts it, `None` at the root.
+    fn read_one(
+        handle: &FileHandle,
+        meta: &FileMeta,
+        addr: u64,
+        expected: Option<u8>,
+        walked: &mut WalkedBlocks,
+    ) -> IoResult<BTreeV1Node> {
+        let sa = meta.ctx.sizeof_addr as usize;
+        let ss = meta.ctx.sizeof_size as usize;
+        // A v1 B-tree node is a fixed-size record whose length follows from
+        // the file's K values; reading exactly that much also bounds what a
+        // corrupt address can pull in.
+        let node_size = meta.btree.snode_btree_node_size(sa, ss);
+        let buf = handle.read_at(addr, node_size as u64)?;
+        let node = BTreeV1Node::decode(&buf, sa, ss, meta.btree.snode_max_entries())?;
+        check_child_level(node.level, expected)?;
+        walked.enter(addr, "symbol table B-tree node")?;
+        Ok(node)
     }
 
     fn leaves<'t>(&'t self, out: &mut Vec<Result<&'t StabLeaf, &'t str>>) {
@@ -378,24 +437,12 @@ impl StabNode {
         }
     }
 
-    /// `H5B_find_helper` (H5B.c:356-395 at eeba6ab8): the child whose key
-    /// range `H5G__node_cmp3` puts `name` in, searched by halves; `None`
-    /// when the halving ends on none.
+    /// `H5B_find_helper` (H5B.c:356-395 at eeba6ab8): the child
+    /// [`child_for`] picks; `None` when it picks none.
     fn find<'t>(&'t self, heap: &[u8], name: &[u8]) -> Result<Option<&'t StabLeaf>, &'t str> {
-        let (mut lt, mut rt) = (0, self.children.len());
-        let (mut idx, mut cmp) = (0, Ordering::Greater);
-        while lt < rt && cmp != Ordering::Equal {
-            idx = (lt + rt) / 2;
-            cmp = cmp3(heap, self.keys[idx], name, self.keys[idx + 1]);
-            if cmp == Ordering::Less {
-                rt = idx;
-            } else {
-                lt = idx + 1;
-            }
-        }
-        if cmp != Ordering::Equal {
+        let Some(idx) = child_for(heap, &self.keys, self.children.len(), name) else {
             return Ok(None);
-        }
+        };
         match &self.children[idx] {
             Ok(StabChild::Node(node)) => node.find(heap, name),
             Ok(StabChild::Leaf(leaf)) => Ok(Some(leaf)),

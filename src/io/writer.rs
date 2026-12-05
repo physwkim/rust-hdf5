@@ -2225,7 +2225,7 @@ struct LiveView {
 
 struct LiveLinks {
     /// Each group hard link's path → its group's path.
-    group_aliases: std::sync::Arc<HashMap<String, String>>,
+    group_aliases: std::sync::Arc<std::collections::BTreeMap<String, String>>,
     /// Each soft, external and carried link by path.
     links: std::sync::Arc<std::collections::BTreeMap<String, crate::io::reader::LinkClass>>,
     /// [`Hdf5Writer::link_info_errors`].
@@ -6072,8 +6072,8 @@ pub struct Hdf5Writer {
     /// delete leaves fewer than `min_dense` (`H5G__obj_remove_update_linfo`).
     /// Set from the reopened headers, then only by [`unlink`](Self::unlink).
     dense_kept_links: Slot<HashSet<LinkScope>>,
-    /// The group the last delete was in, counted; see [`LinkTally`].
-    delete_tally: Lock<Option<LinkTally>>,
+    /// Each group's links as a delete counts them; see [`LinkCensus`].
+    link_census: Lock<HashMap<LinkScope, LinkCensus>>,
     /// Each group's link creation orders; see [`LinkOrders`]. Filled by a
     /// reopen; after it only [`order_link`](Self::order_link) adds one.
     link_orders: Slot<HashMap<LinkScope, LinkOrders>>,
@@ -7157,12 +7157,16 @@ fn validate_region_selection(selection: &Selection, path: &str) -> IoResult<()> 
     })
 }
 
-/// A group's links as a delete needs them, kept for the next delete while
-/// the writer's epoch stays where this one left it, so a run of deletes in
-/// one group counts the group once rather than once per delete.
-struct LinkTally {
-    scope: LinkScope,
-    epoch: u64,
+/// A group's links as a delete needs them, kept as a Link Info message
+/// keeps `nlinks` (`H5G_obj_insert`, H5Gobj.c:577, and
+/// `H5G__obj_remove_update_linfo`, H5Gobj.c:828 at eeba6ab8):
+/// counted from [`Hdf5Writer::group_links`] at the first delete in the
+/// group, then moved by [`Hdf5Writer::register_name`] for each link that
+/// goes in and [`Hdf5Writer::unlink`] for each that goes out, and dropped
+/// by [`Hdf5Writer::assign_dataset_to_group`], whose move is counted again.
+struct LinkCensus {
+    /// Whether the group's links carry a creation order, which sizes each.
+    order: CreationOrder,
     count: usize,
     /// The names of the links too large for a header message.
     oversized: Vec<Vec<u8>>,
@@ -7489,6 +7493,13 @@ impl Hdf5Writer {
         // and moves the end of the file to `superblock_size`, which is what
         // reserving it did.
         let allocator = FileAllocator::with_policy(0, policy);
+        // `H5F_FSPACE_STRATEGY_NONE` turns the aggregators off
+        // (H5MFaggr.c:178-180), and a paged file draws through
+        // `H5MF__alloc_pagefs` instead.
+        let allocator = match file_space.strategy {
+            FileSpaceStrategy::FsmAggr | FileSpaceStrategy::Aggr => allocator.with_meta_block(),
+            _ => allocator,
+        };
         allocator.allocate(superblock_size as u64, FreeSpaceClass::Metadata);
 
         let epoch = new_epoch();
@@ -7529,7 +7540,7 @@ impl Hdf5Writer {
             dense_links: Slot::new(HashMap::new(), &epoch),
             relinked: Lock::new(HashSet::new()),
             dense_kept_links: Slot::new(HashSet::new(), &epoch),
-            delete_tally: Lock::new(None),
+            link_census: Lock::new(HashMap::new()),
             link_orders: Slot::new(HashMap::new(), &epoch),
             attr_info: Slot::new(HashMap::new(), &epoch),
             adopted: Slot::new(Vec::new(), &epoch),
@@ -9670,7 +9681,7 @@ impl Hdf5Writer {
             dense_links: Slot::new(dense_links, &epoch),
             relinked: Lock::new(HashSet::new()),
             dense_kept_links: Slot::new(dense_kept_links, &epoch),
-            delete_tally: Lock::new(None),
+            link_census: Lock::new(HashMap::new()),
             link_orders: Slot::new(HashMap::new(), &epoch),
             attr_info: Slot::new(attr_infos, &epoch),
             adopted: Slot::new(Vec::new(), &epoch),
@@ -10223,7 +10234,8 @@ impl Hdf5Writer {
     /// way a new name enters the index, called from every push that gives a
     /// registry entry a name.
     fn register_name(&self, parent: Option<usize>, name: &str, hit: NameHit, seq: u64) {
-        self.order_link(parent.map_or(LinkScope::Root, LinkScope::Group), seq);
+        let scope = parent.map_or(LinkScope::Root, LinkScope::Group);
+        self.order_link(scope, seq);
         let leaf = name.rsplit('/').next().unwrap_or(name);
         let symbolic = match hit {
             NameHit::SymbolicLink(slot) => self
@@ -10233,10 +10245,17 @@ impl Hdf5Writer {
                 .map(SymbolicLink::message),
             _ => None,
         };
-        self.link_inserted(
-            parent,
-            &symbolic.unwrap_or_else(|| LinkMessage::hard(leaf, UNDEF_ADDR)),
-        );
+        let mut link = symbolic.unwrap_or_else(|| LinkMessage::hard(leaf, UNDEF_ADDR));
+        self.link_inserted(parent, &link);
+        if let Some(census) = self.link_census.lock().get_mut(&scope) {
+            census.count += 1;
+            if census.order.is_tracked() {
+                link.creation_order = Some(0);
+            }
+            if link.encode(&self.ctx).len() > MAX_MESSAGE_SIZE {
+                census.oversized.push(link.name.into_bytes());
+            }
+        }
         self.index_name(name, hit);
     }
 
@@ -10351,44 +10370,30 @@ impl Hdf5Writer {
             None => (LinkScope::Root, self.root_track_order.links),
             Some(gi) => (LinkScope::Group(gi), self.grp(gi).lock().track_order.links),
         };
-        let epoch = self.epoch.get();
-        let cached = self.delete_tally.lock().take();
-        let mut tally = match cached {
-            Some(t) if t.scope == scope && t.epoch == epoch => t,
-            _ => {
-                let links = self.group_links(scope, order);
-                LinkTally {
-                    scope,
-                    epoch,
-                    count: links.len(),
-                    oversized: links
-                        .into_iter()
-                        .filter(|l| l.encoded.len() > MAX_MESSAGE_SIZE)
-                        .map(|l| l.link.name)
-                        .collect(),
-                }
-            }
-        };
-        let dense = self.links_dense(scope, tally.count, !tally.oversized.is_empty());
+        let (count, oversized) = self.census_of(scope, order);
+        let dense = self.links_dense(scope, count, oversized);
         // Every block it frees is read before anything moves; the link goes
         // next, and the heap objects then go where they can.
         let reclaim = self.read_reclaim(&release)?;
         self.remove_held(name, held, &release)?;
+        // A delete takes exactly the one link out of its group: a surviving
+        // hard link to the object takes its place in its own group.
+        let count = count - 1;
+        if let Some(census) = self.link_census.lock().get_mut(&scope) {
+            census.count = count;
+            census.oversized.retain(|n| n != leaf.as_bytes());
+        }
         self.remove_or_leak_heap_objects(reclaim.heap_objects);
         for (addr, len, class) in reclaim.blocks {
             self.allocator.free(addr, len, class);
         }
         self.relink(scope);
-        // A delete takes exactly the one link out of its group: a surviving
-        // hard link to the object takes its place in its own group.
-        tally.count -= 1;
-        tally.oversized.retain(|n| n != leaf.as_bytes());
-        debug_assert_eq!(tally.count, self.group_links(scope, order).len());
-        if tally.count == 0 {
+        debug_assert_eq!(count, self.group_links(scope, order).len());
+        if count == 0 {
             self.link_orders.lock().remove(&scope);
         }
         let (_, min_dense) = self.group_info(scope).phase_change();
-        let keep = dense && tally.count > 0 && tally.count >= usize::from(min_dense);
+        let keep = dense && count > 0 && count >= usize::from(min_dense);
         {
             let mut kept = self.dense_kept_links.lock();
             if keep {
@@ -10397,9 +10402,29 @@ impl Hdf5Writer {
                 kept.remove(&scope);
             }
         }
-        tally.epoch = self.epoch.get();
-        *self.delete_tally.lock() = Some(tally);
         Ok(())
+    }
+
+    /// How many links `scope` holds and whether one of them is too large for
+    /// a header message, from its [`LinkCensus`], which the first delete in
+    /// it counts.
+    fn census_of(&self, scope: LinkScope, order: CreationOrder) -> (usize, bool) {
+        if let Some(census) = self.link_census.lock().get(&scope) {
+            return (census.count, !census.oversized.is_empty());
+        }
+        let links = self.group_links(scope, order);
+        let census = LinkCensus {
+            order,
+            count: links.len(),
+            oversized: links
+                .into_iter()
+                .filter(|l| l.encoded.len() > MAX_MESSAGE_SIZE)
+                .map(|l| l.link.name)
+                .collect(),
+        };
+        let counted = (census.count, !census.oversized.is_empty());
+        self.link_census.lock().insert(scope, census);
+        counted
     }
 
     /// Read what `release` returns to the file, changing nothing.
@@ -10693,30 +10718,32 @@ impl Hdf5Writer {
         let plan = self.freed_by_group(gidx);
         debug_assert!(plan.datasets == release.datasets && plan.groups == release.groups);
         for (survivor, slot) in plan.kept {
-            match (survivor, slot) {
-                (Survivor::Group(gi), Some(slot)) => {
-                    let old_name = (gi != gidx).then(|| {
-                        let grp = self.grp(gi);
-                        let g = grp.lock();
-                        HardLink {
-                            parent: g.parent,
-                            name: g.name.rsplit('/').next().unwrap_or_default().to_string(),
-                            target: HardLinkTarget::Group(gi),
-                            creation_seq: g.creation_seq,
-                        }
-                    });
-                    self.promote_group_to_link(gi, slot);
-                    // The name it leaves is still a link: one inside the
-                    // subtree dies with it, but the subtree survives when
-                    // `gidx` is kept further on, and then that link stays, as
-                    // libhdf5 removes only the one link named
-                    // (H5L__delete_cb, H5Lint.c:1175 at eeba6ab8).
-                    if let Some(link) = old_name {
-                        self.hard_links.lock().push(link);
-                    }
+            let old_name = match survivor {
+                Survivor::Group(gi) if gi != gidx => {
+                    let grp = self.grp(gi);
+                    let g = grp.lock();
+                    g.life.tree_linked().then(|| HardLink {
+                        parent: g.parent,
+                        name: g.name.rsplit('/').next().unwrap_or_default().to_string(),
+                        target: HardLinkTarget::Group(gi),
+                        creation_seq: g.creation_seq,
+                    })
                 }
+                _ => None,
+            };
+            match (survivor, slot) {
+                (Survivor::Group(gi), Some(slot)) => self.promote_group_to_link(gi, slot),
                 (Survivor::Dataset(di), Some(slot)) => self.promote_dataset_to_link(di, slot),
                 (survivor, None) => self.unname(survivor),
+            }
+            // The name a group inside the subtree leaves is still a link, in
+            // a group that may outlive this delete: libhdf5 removes only the
+            // one link named (H5L__delete_cb, H5Lint.c:1175 at eeba6ab8) and
+            // lowers what a group's links name only as it frees the group
+            // (`H5O_link_delete`, H5Olink.c:598), so the link goes only with
+            // a group freed here.
+            if let Some(link) = old_name {
+                self.hard_links.lock().push(link);
             }
             if survivor == Survivor::Group(gidx) {
                 return Ok(());
@@ -10768,7 +10795,12 @@ impl Hdf5Writer {
                     grp.lock().child_groups.retain(|&g| g != gi);
                 }
                 self.set_subtree_life(gi, Life::Hidden);
-                self.grp(gi).lock().life = Life::Unnamed;
+                {
+                    let grp = self.grp(gi);
+                    let mut g = grp.lock();
+                    g.life = Life::Unnamed;
+                    g.parent = None;
+                }
                 self.forget_name_index();
             }
         }
@@ -11836,6 +11868,9 @@ impl Hdf5Writer {
         let name = self.ds(ds_index).lock().name.clone();
         let leaf = name.rsplit('/').next().unwrap_or(&name);
         self.link_inserted(Some(group_idx), &LinkMessage::hard(leaf, UNDEF_ADDR));
+        let mut census = self.link_census.lock();
+        census.remove(&from);
+        census.remove(&LinkScope::Group(group_idx));
         Ok(())
     }
 
@@ -14369,7 +14404,7 @@ impl Hdf5Writer {
             Ok::<_, crate::io::IoError>(
                 reader
                     .links()
-                    .iter()
+                    .into_iter()
                     .filter(|(_, class)| matches!(class, LinkClass::Hard))
                     .filter(|(member, _)| {
                         let parent = member.rsplit_once('/').map_or("", |(p, _)| p);
@@ -14790,6 +14825,13 @@ impl Hdf5Writer {
     /// each holds (see [`LinkOrders`]) when the group tracks it.
     fn group_links(&self, scope: LinkScope, order: CreationOrder) -> Vec<GroupLink> {
         let members = self.group_members(scope);
+        debug_assert!(
+            self.link_census
+                .lock()
+                .get(&scope)
+                .is_none_or(|census| census.count == members.len()),
+            "{scope:?}"
+        );
         let orders = self.link_orders.lock();
         let orders = orders.get(&scope);
         members
@@ -18538,11 +18580,8 @@ impl Hdf5Writer {
         });
         // What the call evicted goes out before it returns, whatever else
         // it did: a later call never meets it waiting.
-        let drained = self.store_waiting(index, Some(&call));
+        let drained = self.end_write_call(index, &call, written.is_ok());
         let written = written.and(drained);
-        if written.is_ok() {
-            self.pack_lent(index, &call);
-        }
         drop(lending);
         written
     }
@@ -24443,7 +24482,7 @@ impl Hdf5Writer {
                 return links.clone();
             }
         }
-        let mut group_aliases = HashMap::new();
+        let mut group_aliases = std::collections::BTreeMap::new();
         let mut dataset_aliases: HashMap<usize, Vec<String>> = HashMap::new();
         for l in self.hard_links_vec() {
             if !self.parent_named(l.parent) {
@@ -30081,6 +30120,48 @@ mod tests {
             // that has no managers, so both keep the library defaults.
             assert!(!info.persist);
             assert_eq!(info.threshold, 1);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// A created file's first raw block of 2048 bytes or more starts past
+    /// the first metadata block under the strategies that aggregate, as in
+    /// libhdf5; `H5F_FSPACE_STRATEGY_NONE` has no such block.
+    #[test]
+    fn a_large_first_raw_block_starts_past_the_first_metadata_block() {
+        for (strategy, past) in [
+            (FileSpaceStrategy::FsmAggr, true),
+            (FileSpaceStrategy::Aggr, true),
+            (FileSpaceStrategy::None, false),
+        ] {
+            let path = temp_path("meta_block");
+            {
+                let w = Hdf5Writer::create_with_options(
+                    &path,
+                    FileCreateOptions {
+                        file_space: FileSpaceConfig::new(strategy, false, 1),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let d = w
+                    .create_dataset("d", DatatypeMessage::f64_type(), &[256])
+                    .unwrap();
+                w.write_dataset_raw(d, &[7; 2048]).unwrap();
+                w.close().unwrap();
+            }
+            let r = Hdf5Reader::open(&path).unwrap();
+            let DataLayoutMessage::Contiguous { address, .. } = r.dataset_info("d").unwrap().layout
+            else {
+                panic!("not contiguous");
+            };
+            assert_eq!(
+                address == 2048,
+                past,
+                "{strategy:?} put the data at {address}"
+            );
+            assert!(address <= 2048, "{strategy:?} put the data at {address}");
+            drop(r);
             let _ = std::fs::remove_file(&path);
         }
     }

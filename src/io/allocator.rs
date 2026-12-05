@@ -1,7 +1,13 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 use crate::format::free_space::{FreeSpaceClass, FreeSpaceManager, SpacePolicy};
+
+/// `H5F_META_BLOCK_SIZE_DEF` and `H5F_SDATA_BLOCK_SIZE_DEF`
+/// (H5Fprivate.h:349-351): the metadata and small-data aggregators' block
+/// sizes.
+const META_BLOCK: u64 = 2048;
+const SDATA_BLOCK: u64 = 2048;
 
 /// One released, reusable region of the file, and the free-space manager that
 /// records it.
@@ -29,10 +35,10 @@ pub(crate) struct FreeBlock {
 /// and is safe to call concurrently: two threads allocating at once each get
 /// a distinct, non-overlapping offset. This is the lock-free
 /// foundation that lets the `threadsafe` writer hand out chunk space without
-/// a global lock (see `docs/threadsafe-fine-grained-locking.md`). A writer
-/// that never calls [`free`](Self::free) never touches the free list, and
-/// [`allocate`](Self::allocate) skips its lock entirely while the list is
-/// empty, so the streaming path keeps that lock-free fast path.
+/// a global lock (see `docs/threadsafe-fine-grained-locking.md`).
+/// [`allocate`](Self::allocate) skips the free list's lock entirely while
+/// the manager it would draw from holds no section, so the streaming path
+/// keeps that lock-free fast path.
 ///
 /// [`free`](Self::free) returns a block for reuse — the counterpart of
 /// libhdf5's `H5MF_xfree`, called when a rewritten chunk no longer fits its
@@ -57,6 +63,9 @@ pub struct FileAllocator {
     /// How the file's strategy maps requests onto managers and pages. Fixed
     /// for the allocator's life: it is a file creation property.
     policy: SpacePolicy,
+    /// End of a created file's first metadata block, zero when there is
+    /// none; see [`with_meta_block`](Self::with_meta_block).
+    meta_block: u64,
     /// Free regions of the file, sorted by address with adjacent regions
     /// merged: blocks this session released, and — for a persisting file —
     /// the sections it opened holding.
@@ -66,9 +75,10 @@ pub struct FileAllocator {
     /// `concurrent_allocations_are_disjoint`), and this lock is only ever
     /// taken on the rare free/reuse path.
     free_list: Mutex<Vec<FreeBlock>>,
-    /// `free_list.len()`, readable without taking the lock so the common
-    /// never-freed case costs one relaxed load.
-    free_count: AtomicU64,
+    /// One bit per [`FreeSpaceManager`] holding a section of `free_list`,
+    /// readable without the lock, so a request whose manager holds nothing
+    /// costs one load.
+    free_managers: AtomicU8,
 }
 
 impl FileAllocator {
@@ -85,8 +95,22 @@ impl FileAllocator {
         Self {
             eof: AtomicU64::new(initial_eof),
             policy,
+            meta_block: 0,
             free_list: Mutex::new(Vec::new()),
-            free_count: AtomicU64::new(0),
+            free_managers: AtomicU8::new(0),
+        }
+    }
+
+    /// Start a created file's large raw-data draws past its first
+    /// `H5F_META_BLOCK_SIZE_DEF` bytes, the metadata aggregator's first
+    /// block: libhdf5 serves a raw-data request of at least
+    /// `H5F_SDATA_BLOCK_SIZE_DEF` from the end of the file
+    /// (`H5MF__aggr_alloc`, H5MFaggr.c:218-255), which that block has
+    /// already moved past.
+    pub(crate) fn with_meta_block(self) -> Self {
+        Self {
+            meta_block: META_BLOCK,
+            ..self
         }
     }
 
@@ -177,14 +201,21 @@ impl FileAllocator {
     /// they go on the free list under the class of the allocation that
     /// displaced them. That is `H5MF__aggr_alloc`'s own alignment fragment,
     /// which it hands to `H5MF_xfree(f, alloc_type, eoa_frag_addr,
-    /// eoa_frag_size)` (H5MFaggr.c:339-341).
+    /// eoa_frag_size)` (H5MFaggr.c:339-341). The rest of the first metadata
+    /// block a large raw-data request skips stays metadata, as that block's
+    /// unused tail does when `H5MF__aggr_free` releases it.
     fn allocate_aggr(&self, size: u64, class: FreeSpaceClass, align: u64) -> u64 {
         if let Some(addr) = self.take_free(size, self.policy.manager(class, size), align) {
             return addr;
         }
+        let floor = if class == FreeSpaceClass::RawData && size >= SDATA_BLOCK {
+            self.meta_block
+        } else {
+            0
+        };
         let mut cur = self.eof.load(Ordering::Acquire);
         let aligned = loop {
-            let aligned = cur.next_multiple_of(align);
+            let aligned = cur.max(floor).next_multiple_of(align);
             match self.eof.compare_exchange_weak(
                 cur,
                 aligned + size,
@@ -195,9 +226,9 @@ impl FileAllocator {
                 Err(actual) => cur = actual,
             }
         };
-        if aligned > cur {
-            self.free(cur, aligned - cur, class);
-        }
+        let meta_tail = cur.max(floor);
+        self.free(cur, meta_tail - cur, FreeSpaceClass::Metadata);
+        self.free(meta_tail, aligned - meta_tail, class);
         aligned
     }
 
@@ -290,7 +321,18 @@ impl FileAllocator {
         }
         let mut list = self.free_list.lock().unwrap();
         self.insert_section(&mut list, FreeBlock { addr, len, manager });
-        self.free_count.store(list.len() as u64, Ordering::Release);
+        self.publish(&list);
+    }
+
+    /// Record which managers `list` holds sections of.
+    fn publish(&self, list: &[FreeBlock]) {
+        let held = list.iter().fold(0, |held, b| held | 1 << b.manager as u8);
+        self.free_managers.store(held, Ordering::Release);
+    }
+
+    /// Whether `manager` may hold a section, read without the lock.
+    fn may_hold(&self, manager: FreeSpaceManager) -> bool {
+        self.free_managers.load(Ordering::Acquire) & 1 << manager as u8 != 0
     }
 
     /// Whether `a` and the section that follows it merge into one.
@@ -408,7 +450,7 @@ impl FileAllocator {
     /// hand those bytes back to its own manager when it released them, and the
     /// two accounts would drift a block apart on every reuse.
     fn take_free(&self, size: u64, manager: FreeSpaceManager, align: u64) -> Option<u64> {
-        if size == 0 || self.free_count.load(Ordering::Acquire) == 0 {
+        if size == 0 || !self.may_hold(manager) {
             return None;
         }
         let mut list = self.free_list.lock().unwrap();
@@ -441,7 +483,7 @@ impl FileAllocator {
                 list.insert(pos, b);
             }
         }
-        self.free_count.store(list.len() as u64, Ordering::Release);
+        self.publish(&list);
         Some(addr)
     }
 
@@ -509,7 +551,7 @@ impl FileAllocator {
             }
         }
 
-        if self.free_count.load(Ordering::Acquire) == 0 {
+        if !self.may_hold(manager) {
             return false;
         }
         let mut list = self.free_list.lock().unwrap();
@@ -531,7 +573,7 @@ impl FileAllocator {
         } else {
             list.remove(pos);
         }
-        self.free_count.store(list.len() as u64, Ordering::Release);
+        self.publish(&list);
         true
     }
 
@@ -579,7 +621,7 @@ impl FileAllocator {
         for &block in blocks.iter().filter(|b| b.len > 0) {
             self.insert_section(&mut list, block);
         }
-        self.free_count.store(list.len() as u64, Ordering::Release);
+        self.publish(&list);
     }
 }
 
@@ -736,7 +778,30 @@ mod tests {
         }
         assert_eq!(alloc.eof(), end);
         assert!(free_blocks(&alloc).is_empty());
-        assert_eq!(alloc.free_count.load(Ordering::Relaxed), 0);
+        assert_eq!(alloc.free_managers.load(Ordering::Relaxed), 0);
+    }
+
+    /// A raw-data draw of 2048 bytes or more starts past a created file's
+    /// first metadata block while the end is inside it, and what it skipped
+    /// serves metadata; a smaller draw, a draw once the end is past the
+    /// block, and a file without the block take the end of the file.
+    #[test]
+    fn a_large_raw_draw_skips_the_first_metadata_block() {
+        let alloc = FileAllocator::new(48).with_meta_block();
+        assert_eq!(alloc.allocate(2047, RAW), 48);
+        assert_eq!(alloc.allocate(2048, RAW), 2095);
+        assert!(free_blocks(&alloc).is_empty());
+
+        let alloc = FileAllocator::new(48).with_meta_block();
+        assert_eq!(alloc.allocate(2048, RAW), 2048);
+        assert_eq!(free_blocks(&alloc), [(48, 2000)]);
+        assert!(!alloc.may_hold(FreeSpaceManager::RawData));
+        assert_eq!(alloc.allocate(64, RAW), 4096);
+        assert_eq!(alloc.allocate(64, META), 48);
+        assert_eq!(alloc.allocate(4096, RAW), 4160);
+
+        let alloc = FileAllocator::new(48);
+        assert_eq!(alloc.allocate(2048, RAW), 48);
     }
 
     #[test]

@@ -207,6 +207,33 @@ fn a_write_larger_than_the_cache_places_its_chunks_as_libhdf5_does() {
     std::fs::remove_file(&theirs).ok();
 }
 
+/// One filtered write of twelve 1 MiB chunks into the 8 MiB cache encodes
+/// the four it evicts and the eight it leaves cached in one wave; each
+/// chunk keeps its own bytes.
+#[test]
+fn a_filtered_write_larger_than_the_cache_keeps_each_chunks_bytes() {
+    let path = tmp("filtered_one_write");
+    let a: Vec<i32> = (0..12 * 256 * 1024).map(|i: i32| i ^ (i >> 7)).collect();
+    let file = H5File::create(&path).unwrap();
+    file.new_dataset::<i32>()
+        .shape([12u64, 256 * 1024])
+        .chunk(&[1, 256 * 1024])
+        .shuffle()
+        .create("s")
+        .unwrap()
+        .write_raw(&a)
+        .unwrap();
+    file.close().unwrap();
+    let got: Vec<i32> = H5File::open(&path)
+        .unwrap()
+        .dataset("s")
+        .unwrap()
+        .read_raw()
+        .unwrap();
+    assert!(got == a);
+    std::fs::remove_file(&path).ok();
+}
+
 /// A chunk the filter cannot encode is refused when it is flushed, not when
 /// the partial write patches it, and its entry stays dirty: a later write
 /// that makes it encodable is flushed in its place, as `H5Fflush` fails and

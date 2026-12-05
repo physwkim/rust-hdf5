@@ -1,13 +1,13 @@
 # Where a contiguous dataset's raw data lands, and what it costs
 
 `perf/run.py contig-write` — create a file, create one 16Mi-element `f64`
-contiguous dataset, write it, close, delete — has sat at 1.04–1.07x of
-libhdf5 1.14.6 while every other write workload is at or below 1.0x. This
-records what that residual is, because it is not something the write path
-can be made to stop doing.
+contiguous dataset, write it, close, delete — is one `pwrite` of the data,
+and its speed depends on where in the file that data starts. This records
+which offset is fast, the libhdf5 rule that puts the data there, and why a
+read does not mind the same offset.
 
-All numbers below are minima of interleaved runs pinned with
-`taskset -c 20`, on `/dev/shm` unless a line says ext4.
+All numbers below are minima of interleaved runs pinned to one core, on
+`/dev/shm` unless a line says ext4.
 
 ## The write path spends no measurable CPU
 
@@ -15,7 +15,7 @@ All numbers below are minima of interleaved runs pinned with
 which returns `Cow::Borrowed` for a native-order type, and the borrowed
 slice goes straight to one `pwrite`. There is no staging buffer, no
 conversion pass, and no second allocation — `strace` shows three writes per
-rep (128 MiB of data at 48, a 157-byte object header at the end, a 48-byte
+rep (128 MiB of data at 2048, a 157-byte object header below it, a 48-byte
 superblock at 0) against libhdf5's four, and in-process phase timing of the
 best rep splits as:
 
@@ -30,14 +30,17 @@ best rep splits as:
 The library's own CPU is 30 µs out of a 38.8 ms rep — 0.08%. The rep is one
 `pwrite` and one `unlink`.
 
-## The residual is the destination file offset
+## The write wants the data at 2048
 
-This crate allocates the raw-data block immediately after the 48-byte
-version-3 superblock, so the 128 MiB `pwrite` lands at file offset 48.
-libhdf5 carves metadata out of 2048-byte blocks (`H5F_ACC_DEF_META_BLOCK_SIZE`),
-so its raw data lands at 2048. That offset, and nothing else about the two
-call sequences, is the gap. Randomised 20-round comparison of the two
-syscall shapes with no library under them:
+libhdf5 serves a raw-data request of 2048 bytes or more from the end of the
+file, which in a created file is already past the metadata aggregator's
+first 2048-byte block (`H5MF__aggr_alloc`, H5MFaggr.c:218-255 at eeba6ab8),
+so its data lands at 2048. `FileAllocator::with_meta_block` gives a file
+this crate creates the same rule, and the metadata fills the bytes below.
+Placed right after the 48-byte superblock instead, the same write is
+slower, and the offset is the only difference between the call sequences.
+Randomised 20-round comparison of the syscall shapes with no library under
+them:
 
 | shape | min |
 | --- | --- |
@@ -63,12 +66,13 @@ offset with a userblock (`H5Pset_userblock`), same library, same data:
 So this is a property of `copy_from_user` into the page cache on this
 machine, not of either library's write path.
 
-## Read and write want opposite offsets
+## A read wants its buffer faulted in first
 
 The cost depends on the page-offset relationship between the caller's buffer
-and the file offset, and it inverts between the two directions. Bare 128 MiB
-`pwrite`/`pread`, user buffer at page offset 16 (what a large `malloc` gives),
-each offset measured with a freshly written file, randomised, 12 rounds:
+and the file offset. Bare 128 MiB `pwrite`/`pread`, user buffer at page
+offset 16 (what a large `malloc` gives), the read into a buffer it has just
+allocated, each offset measured with a freshly written file, randomised,
+12 rounds:
 
 | data offset | write | read |
 | --- | --- | --- |
@@ -80,31 +84,26 @@ each offset measured with a freshly written file, randomised, 12 rounds:
 | 3072 | 31.70 ms | 71.55 ms |
 | 4048 | 32.73 ms | 71.60 ms |
 
-Writing prefers an in-page offset of 1024 or more; reading prefers 256 or
-less. Minor-fault counts are identical (32769) across all of them, so this is
-copy cost on both sides, not fault accounting. Offset 48 is the read
-optimum, 2048 is the write optimum, and there is no offset that is both.
+Writing prefers an in-page offset of 1024 or more; the read prefers 256 or
+less only because it takes a page fault per page inside the kernel's copy.
+Faulting the buffer in first with one `madvise(MADV_POPULATE_WRITE)` takes
+those faults out of the copy: the read gets faster, and at 2048 it is no
+slower than at 48 (table below). A positioned read into fresh room of
+32 MiB or more does that first, on the thread that reads
+(`file_handle::populate`); below that the allocator may hand back pages that
+are already present. A parallel decode leaves each worker to fault in the
+part of the output it writes, which measured faster than populating it.
 
-That is exactly where the two libraries sit in the perf matrix: this crate is
-1.05x on `contig-write` and 0.97x on `contig-read`; libhdf5 is the mirror
-image. Summed over the pair the two are within 0.2% of each other.
+## Against libhdf5
 
-## What aligning raw data would buy, and cost
+A 512 MiB `u16` dataset written to and read back from `/dev/shm`, one core,
+median of 6 interleaved rounds (range in brackets), kernel cycles to back
+the wall time; libhdf5 1.14.6 puts its data at 2048 and reads into an
+unpopulated buffer:
 
-Rounding raw-data allocations of at least 64 KiB up to 2048 puts this crate's
-data block at 2048 and closes `contig-write` — measured as an interleaved
-before/after of the same probe:
-
-| workload | ratio after |
-| --- | --- |
-| contig-write | 0.956 |
-| chunked-write | 0.943 |
-| chunked-read | 0.974 |
-| deflate-write | 0.987 |
-| small-write | 1.042 |
-| **contig-read** | **1.080** |
-
-Against libhdf5 that moves `contig-write` from 1.05x to 0.99x and
-`contig-read` from 0.97x to about 1.05x. It is a trade between the two
-directions of the same 128 MiB, not a saving, and it changes the byte layout
-of every file holding a large dataset.
+| | data at | write | read | read faults |
+| --- | --- | --- | --- | --- |
+| this crate, data at 48, no populate | 48 | 155.7 ms (155.0–253.2), 637 M cycles | 258.9 ms (254.1–259.9), 1061 M | 131110 |
+| this crate, data at 48 | 48 | 155.6 ms (154.5–167.1), 635 M | 228.3 ms (221.9–229.6), 936 M | 54 |
+| this crate | 2048 | 148.4 ms (148.2–278.5), 607 M | 222.8 ms (221.3–224.1), 913 M | 56 |
+| libhdf5 | 2048 | 149.1 ms (148.5–158.5), 608 M | 272.6 ms (270.9–275.0), 1115 M | 131344 |

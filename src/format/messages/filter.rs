@@ -1469,34 +1469,21 @@ fn zstd_decompress(data: &[u8], limit: usize) -> FormatResult<Vec<u8>> {
 }
 
 /// Decode the zstd frames of `src` straight into `dst`, returning their
-/// length; content past `dst` fails. `zstd` is reset first.
+/// length: a frame whose content size is more than `dst` has left fails at
+/// its header, and one that declares none where it runs past `dst`. Bytes
+/// of `dst` past the content may be written.
 #[cfg(feature = "zstd")]
 fn zstd_decompress_into(
     zstd: &mut rust_zstd::Decompressor,
     src: &[u8],
     dst: &mut [u8],
 ) -> FormatResult<usize> {
-    let err = |e: String| FormatError::InvalidData(format!("zstd decompress: {e}"));
-    zstd.reset();
-    // A frame's window is allocated before its content proves too long for
-    // `dst`. One that declares a content size `dst` holds decodes past the
-    // limit; one that declares none, which H5Z zstd cannot size, does not.
+    // A frame that declares no content size, which H5Z zstd cannot size, is
+    // refused when its window is larger than `dst`.
     let room = dst.len().max(1).next_power_of_two().trailing_zeros();
     zstd.set_window_log_max(room.clamp(10, if usize::BITS == 32 { 30 } else { 31 }));
-    let (mut ip, mut op) = (0, 0);
-    loop {
-        let hint = zstd
-            .decompress_stream(src, &mut ip, dst, &mut op)
-            .map_err(err)?;
-        if hint == 0 && ip < src.len() {
-            continue;
-        }
-        if hint != 0 && op == dst.len() {
-            return Err(past_limit("zstd", dst.len()));
-        }
-        zstd.finish().map_err(err)?;
-        return Ok(op);
-    }
+    zstd.decompress_to_slice(src, dst)
+        .map_err(|e| FormatError::InvalidData(format!("zstd decompress: {e}")))
 }
 
 /// Decode one bzip2 stream of at most `limit` bytes, as `H5Z_filter_bzip2`

@@ -18,12 +18,12 @@
 
 use crate::format::checksum::checksum_metadata;
 use crate::format::chunk_index::btree_v2::{
-    read_btree_v2_nodes, Bt2Header, Bt2Nodes, Bt2Tree, BT2_SPLIT_PERCENT, BT2_TYPE_GRP_CORDER,
-    BT2_TYPE_GRP_NAME,
+    find_record, read_btree_v2_nodes, Bt2Header, Bt2Nodes, Bt2Tree, BT2_SPLIT_PERCENT,
+    BT2_TYPE_GRP_CORDER, BT2_TYPE_GRP_NAME,
 };
 use crate::format::creation_order::CreationOrder;
 use crate::format::fractal_heap::{
-    collect_readable_blocks, FractalHeapHeader, HeapFilters, HeapId, HeapParams,
+    collect_readable_blocks, read_object, FractalHeapHeader, HeapFilters, HeapId, HeapParams,
 };
 use crate::format::fractal_heap_write::{build_heap, HeapBlock};
 use crate::format::messages::link::{decode_link, LinkMessage, StoredLink};
@@ -146,32 +146,10 @@ pub(crate) fn read_dense_link_records<R: BlockReader>(
     ctx: &FormatContext,
     reader: &mut R,
 ) -> FormatResult<DenseLinkRecords> {
-    if linfo.fractal_heap_address == UNDEF_ADDR {
+    let Some(DenseNameIndex { heap, bt2 }) = DenseNameIndex::open(linfo, ctx, reader)? else {
         return Ok(DenseLinkRecords::default());
-    }
-    if linfo.name_btree_address == UNDEF_ADDR {
-        return Err(FormatError::InvalidData(
-            "dense link storage without a name index B-tree".into(),
-        ));
-    }
-
-    let heap = FractalHeapHeader::read(linfo.fractal_heap_address, ctx, reader)?;
+    };
     let blocks = collect_readable_blocks(&heap, ctx, reader);
-
-    let bt2_buf = reader.read_block(linfo.name_btree_address, Bt2Header::disk_size(ctx) as u64)?;
-    let bt2 = Bt2Header::decode(&bt2_buf, ctx)?;
-    if bt2.record_type != BT2_TYPE_GRP_NAME {
-        return Err(FormatError::InvalidData(format!(
-            "link name index has B-tree record type {}, expected {}",
-            bt2.record_type, BT2_TYPE_GRP_NAME
-        )));
-    }
-    if (bt2.record_size as usize) < NAME_RECORD_LEN {
-        return Err(FormatError::InvalidData(format!(
-            "link name index record is {} bytes, expected at least {}",
-            bt2.record_size, NAME_RECORD_LEN
-        )));
-    }
 
     let mut index = read_btree_v2_nodes(&bt2, ctx, reader);
     let records = std::mem::take(&mut index.records)
@@ -189,6 +167,83 @@ pub(crate) fn read_dense_link_records<R: BlockReader>(
         index,
         torn: blocks.checksum_mismatch(),
     })
+}
+
+/// The heap and name index a group's dense storage keeps its links in, as
+/// `H5G__dense_lookup` opens both before it searches (H5Gdense.c:490-505 at
+/// eeba6ab8).
+#[derive(Debug, Clone)]
+pub(crate) struct DenseNameIndex {
+    heap: FractalHeapHeader,
+    bt2: Bt2Header,
+}
+
+impl DenseNameIndex {
+    /// The heap and index `linfo` names; `None` when it names no heap, so
+    /// the group holds no link.
+    pub(crate) fn open<R: BlockReader>(
+        linfo: &LinkInfoMessage,
+        ctx: &FormatContext,
+        reader: &mut R,
+    ) -> FormatResult<Option<Self>> {
+        if linfo.fractal_heap_address == UNDEF_ADDR {
+            return Ok(None);
+        }
+        if linfo.name_btree_address == UNDEF_ADDR {
+            return Err(FormatError::InvalidData(
+                "dense link storage without a name index B-tree".into(),
+            ));
+        }
+        let heap = FractalHeapHeader::read(linfo.fractal_heap_address, ctx, reader)?;
+        let bt2_buf =
+            reader.read_block(linfo.name_btree_address, Bt2Header::disk_size(ctx) as u64)?;
+        let bt2 = Bt2Header::decode(&bt2_buf, ctx)?;
+        if bt2.record_type != BT2_TYPE_GRP_NAME {
+            return Err(FormatError::InvalidData(format!(
+                "link name index has B-tree record type {}, expected {}",
+                bt2.record_type, BT2_TYPE_GRP_NAME
+            )));
+        }
+        if (bt2.record_size as usize) < NAME_RECORD_LEN {
+            return Err(FormatError::InvalidData(format!(
+                "link name index record is {} bytes, expected at least {}",
+                bt2.record_size, NAME_RECORD_LEN
+            )));
+        }
+        Ok(Some(Self { heap, bt2 }))
+    }
+
+    /// The link a lookup of `name` finds: the index searched by name hash,
+    /// and a record of that hash compared by the name its heap object holds
+    /// (H5Gbtree2.c:219-240 at eeba6ab8), reading only the index nodes and
+    /// heap blocks the search passes through.
+    pub(crate) fn find<R: BlockReader>(
+        &self,
+        name: &[u8],
+        ctx: &FormatContext,
+        reader: &mut R,
+    ) -> FormatResult<Option<StoredLink>> {
+        let hash = name_hash(name);
+        let mut found = None;
+        find_record(&self.bt2, ctx, reader, |reader, record| {
+            let (Some(record_hash), Some(id)) = (record.get(..4), record.get(4..NAME_RECORD_LEN))
+            else {
+                return Err(FormatError::InvalidData(
+                    "link name index record is short".into(),
+                ));
+            };
+            let record_hash = u32::from_le_bytes(record_hash.try_into().unwrap_or_default());
+            if hash != record_hash {
+                return Ok(hash.cmp(&record_hash));
+            }
+            let id = HeapId::parse(id, &self.heap, ctx)?;
+            let link = decode_link(&read_object(&id, &self.heap, ctx, reader)?, ctx)?.0;
+            let order = name.cmp(&link.name);
+            found = Some(link);
+            Ok(order)
+        })?
+        .map_or(Ok(None), |_| Ok(found))
+    }
 }
 
 /// Dense storage laid out for a group: what its header must say, and what must

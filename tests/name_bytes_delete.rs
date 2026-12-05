@@ -4,8 +4,8 @@
 //! such a link still names survives with its count lowered, at its address,
 //! and a group freed with such a link in it lowers its target's count.
 //! Each case runs the same deletes through libhdf5 and compares what it
-//! reads of both files. From `fixtures/gen_name_bytes_refs.py` and
-//! `fixtures/gen_name_bytes_held.py`.
+//! reads of both files. From `fixtures/gen_name_bytes_refs.py`,
+//! `fixtures/gen_name_bytes_held.py` and `fixtures/gen_name_bytes_cycle.py`.
 
 pub mod common;
 
@@ -170,6 +170,20 @@ fn deleting_a_name_keeps_an_object_another_group_names_not_in_utf8() {
     for name in HELD {
         delete(name, &["k"], &["d", "m"]);
         delete(name, &["d", "t", "m"], &["k/x"]);
+    }
+}
+
+const CYCLE: [&str; 2] = ["name_bytes_cycle_latest", "name_bytes_cycle"];
+
+/// `p` and `q` outlive `a` and `b`, named by `up` and `q\xfe` from inside
+/// `g` and `r`, which only links not in UTF-8 in `k` hold, and each keeps
+/// its link to them: libhdf5 lowers what a group's links name only as it
+/// frees the group (`H5O_link_delete`, H5Olink.c:598 at eeba6ab8).
+#[test]
+fn a_group_that_outlives_a_delete_keeps_its_link_to_an_unnamed_group() {
+    for name in CYCLE {
+        delete(name, &["a/p/z", "a"], &[]);
+        delete(name, &["b/q/z", "b"], &[]);
     }
 }
 
