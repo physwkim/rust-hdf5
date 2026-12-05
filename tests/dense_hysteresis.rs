@@ -53,6 +53,13 @@ fn dense(interp: &std::path::Path, path: &std::path::Path) -> (bool, bool) {
 enum Op {
     Add(usize),
     Del(usize),
+    /// A soft link `long` whose message is past what a header message holds.
+    AddLong,
+    DelLong,
+}
+
+fn long_target() -> String {
+    format!("/{}", "b".repeat(65_529))
 }
 
 fn run_ops(file: &H5File, ops: &[Op]) {
@@ -62,6 +69,13 @@ fn run_ops(file: &H5File, ops: &[Op]) {
                 file.create_group(&format!("g/c{i}")).unwrap();
             }
             Op::Del(i) => file.delete_link(&format!("g/c{i}")).unwrap(),
+            Op::AddLong => file
+                .root_group()
+                .group("g")
+                .unwrap()
+                .create_soft_link("long", &long_target())
+                .unwrap(),
+            Op::DelLong => file.delete_link("g/long").unwrap(),
         }
     }
 }
@@ -71,6 +85,8 @@ fn py_ops(ops: &[Op]) -> String {
         .map(|op| match *op {
             Op::Add(i) => format!("    f['g'].create_group('c{i}')\n"),
             Op::Del(i) => format!("    del f['g']['c{i}']\n"),
+            Op::AddLong => format!("    f['g']['long'] = h5py.SoftLink('{}')\n", long_target()),
+            Op::DelLong => "    del f['g']['long']\n".to_string(),
         })
         .collect()
 }
@@ -85,12 +101,14 @@ fn dels(r: std::ops::Range<usize>) -> Vec<Op> {
 
 /// One case per boundary of the rule: a delete leaving `max_compact`, leaving
 /// exactly `min_dense`, leaving one fewer, leaving none, and a set that went
-/// back to compact before creates brought it back above `min_dense`.
+/// back to compact before creates brought it back above `min_dense`; and
+/// links made after a delete, counted by the next, one of them too large for
+/// a header message, which moves the set dense.
 #[test]
 fn deleted_links_go_back_to_the_header_only_below_min_dense() {
     let Some(interp) = python() else { return };
     let interp = interp.as_path();
-    let cases: [(&str, Vec<Op>, bool); 5] = [
+    let cases: [(&str, Vec<Op>, bool); 7] = [
         ("left_max_compact", [adds(0..9), dels(0..1)].concat(), true),
         ("left_min_dense", [adds(0..9), dels(0..3)].concat(), true),
         ("below_min_dense", [adds(0..9), dels(0..4)].concat(), false),
@@ -99,6 +117,24 @@ fn deleted_links_go_back_to_the_header_only_below_min_dense() {
             "dip_then_rise",
             [adds(0..9), dels(0..4), adds(9..11)].concat(),
             false,
+        ),
+        (
+            "rise_after_delete",
+            [adds(0..9), dels(0..2), adds(9..11), dels(2..5)].concat(),
+            true,
+        ),
+        (
+            "long_after_delete",
+            [
+                adds(0..6),
+                dels(0..1),
+                vec![Op::AddLong],
+                adds(6..8),
+                dels(1..2),
+                vec![Op::DelLong],
+            ]
+            .concat(),
+            true,
         ),
     ];
     for (label, ops, expect) in cases {
