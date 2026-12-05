@@ -14,6 +14,35 @@ use crate::format::defined::Byte;
 use crate::format::messages::dataspace::MAX_RANK;
 use crate::io::IoResult;
 
+#[cfg(test)]
+thread_local! {
+    static CALLS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+    static RUNS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The calls the walks of this module have made into their closures on this
+/// thread.
+#[cfg(test)]
+pub(crate) fn walk_calls() -> u64 {
+    CALLS.with(std::cell::Cell::get)
+}
+
+/// The runs the walks of this module have handed out on this thread, a row
+/// counting each of its runs.
+#[cfg(test)]
+pub(crate) fn walk_runs() -> u64 {
+    RUNS.with(std::cell::Cell::get)
+}
+
+fn count_call(runs: u64) {
+    #[cfg(test)]
+    {
+        CALLS.with(|c| c.set(c.get() + 1));
+        RUNS.with(|c| c.set(c.get() + runs));
+    }
+    let _ = runs;
+}
+
 /// The row-major byte strides of an array of shape `dims`, into `strides`,
 /// which is as long as `dims`.
 pub(crate) fn fill_strides(strides: &mut [u64], dims: &[u64], element_size: u64) {
@@ -139,6 +168,7 @@ pub(crate) fn for_each_dual_run(
         |row| {
             for k in 0..row.n {
                 let (dst, src) = row.run(k);
+                count_call(0);
                 f(dst, src, row.len)?;
             }
             Ok(())
@@ -229,6 +259,7 @@ pub(crate) fn for_each_dual_row(
     }
     if ndims == 0 {
         // A rank-0 box is a scalar's one element.
+        count_call(1);
         return f(RunRow::single(
             0,
             0,
@@ -268,6 +299,7 @@ pub(crate) fn for_each_dual_row(
             dst += coords[d] * dst_strides[d];
             src += coords[d] * src_strides[d];
         }
+        count_call(n);
         f(RunRow {
             dst,
             src,
@@ -774,5 +806,70 @@ mod tests {
             })
             .unwrap();
         }
+    }
+
+    /// A chunk whose innermost rows are short copies in runs that take every
+    /// trailing dimension whole on both sides, as `H5S__hyper_iter_init`
+    /// flattens them (H5Shyper.c:609-618 at eeba6ab8): in no more runs and
+    /// walk calls than its twin, which holds the same bytes in rows as wide
+    /// as its chunk rows (`tests/fixtures/gen_short_row_chunks.py`).
+    #[test]
+    fn short_rows_copy_in_as_few_runs_as_wide_rows() {
+        let fixture = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/short_row_chunks.h5");
+        fn calls<T>(op: impl FnOnce() -> T) -> (T, [u64; 2]) {
+            let before = [walk_calls(), walk_runs()];
+            let out = op();
+            (out, [walk_calls() - before[0], walk_runs() - before[1]])
+        }
+        let like_twin = |what: &str, [calls, runs]: [u64; 2], [twin_calls, twin_runs]: [u64; 2]| {
+            assert!(
+                (1..=twin_calls).contains(&calls) && runs <= twin_runs,
+                "{what}: {calls} walk calls and {runs} runs, its twin {twin_calls} and {twin_runs}"
+            )
+        };
+        let f = crate::H5File::open(&fixture).unwrap();
+        for (short, twin) in [("rgb", "rgb_twin"), ("xyz", "xyz_twin")] {
+            let (s, t) = (f.dataset(short).unwrap(), f.dataset(twin).unwrap());
+            let (a, x) = calls(|| s.read_raw_bytes().unwrap());
+            let (b, y) = calls(|| t.read_raw_bytes().unwrap());
+            assert_eq!(a, b);
+            like_twin(&format!("read {short}"), x, y);
+        }
+        let (s, t) = (f.dataset("rgb").unwrap(), f.dataset("rgb_twin").unwrap());
+        let (a, x) = calls(|| s.read_slice::<u8>(&[10, 20, 0], &[100, 200, 3]).unwrap());
+        let (b, y) = calls(|| t.read_slice::<u8>(&[10, 60], &[100, 600]).unwrap());
+        assert_eq!(a, b);
+        like_twin("read_slice rgb", x, y);
+
+        let bytes = s.read_raw_bytes().unwrap();
+        drop(f);
+        let path = std::env::temp_dir().join(format!(
+            "rust_hdf5_short_row_chunks_{}.h5",
+            std::process::id()
+        ));
+        let f = crate::H5File::create(&path).unwrap();
+        let create = |name: &str, shape: &[u64], chunk: &[u64]| {
+            f.new_dataset::<u8>()
+                .shape(shape)
+                .chunk(chunk)
+                .create(name)
+                .unwrap()
+        };
+        let (s, t) = (
+            create("rgb", &[128, 256, 3], &[64, 64, 3]),
+            create("rgb_twin", &[128, 768], &[64, 192]),
+        );
+        let ((), x) = calls(|| s.write_raw(&bytes).unwrap());
+        let ((), y) = calls(|| t.write_raw(&bytes).unwrap());
+        like_twin("write rgb", x, y);
+        f.close().unwrap();
+        let back = crate::H5File::open(&path).unwrap();
+        assert_eq!(
+            back.dataset("rgb").unwrap().read_raw_bytes().unwrap(),
+            bytes
+        );
+        drop(back);
+        let _ = std::fs::remove_file(&path);
     }
 }

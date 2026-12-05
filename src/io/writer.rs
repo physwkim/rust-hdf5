@@ -30919,4 +30919,52 @@ mod tests {
         assert_eq!(std::fs::read(&path).unwrap(), on_disk);
         std::fs::remove_file(&path).ok();
     }
+
+    /// A column one element wide writes through sieve windows of contiguous
+    /// storage and is patched into whole chunks, as libhdf5 does
+    /// (H5Dcontig.c:1293, H5Dchunk.c:3234 at eeba6ab8): a write, a read or a
+    /// call per window, chunk or row of the selection, rows of 64 elements
+    /// or more here, never one per element.
+    #[test]
+    fn a_column_writes_without_per_element_work() {
+        use crate::io::hyperslab::walk_calls;
+        let path = fixture_copy("strided_column_reads.h5", "column_writes");
+        let writer = Hdf5Writer::open_append(&path).unwrap();
+        let rgb: Vec<u8> = (0..128 * 128 * 3).map(|i| (i % 251) as u8).collect();
+        let contig = writer
+            .create_dataset("rgb_contig", DatatypeMessage::u8_type(), &[128, 128, 3])
+            .unwrap();
+        writer
+            .write_slice(contig, &[0, 0, 0], &[128, 128, 3], &rgb)
+            .unwrap();
+        let column: Vec<u8> = (0..6144)
+            .flat_map(|i| (-(i as f64)).to_le_bytes())
+            .collect();
+        let channel: Vec<u8> = (0..128 * 128).map(|i| (i % 7) as u8).collect();
+        for (name, starts, counts, data) in [
+            ("xyz", &[0, 1][..], &[6144, 1][..], &column),
+            ("xyz_contig", &[0, 1], &[6144, 1], &column),
+            ("rgb", &[0, 0, 1], &[128, 128, 1], &channel),
+            ("rgb_contig", &[0, 0, 1], &[128, 128, 1], &channel),
+        ] {
+            let index = writer.dataset_index(name).unwrap().unwrap();
+            let elements: u64 = counts.iter().product();
+            let (writes, reads, calls) =
+                (writer.handle.writes(), writer.handle.reads(), walk_calls());
+            writer.write_slice(index, starts, counts, data).unwrap();
+            let (writes, reads, calls) = (
+                writer.handle.writes() - writes,
+                writer.handle.reads() - reads,
+                walk_calls() - calls,
+            );
+            assert!(
+                writes <= elements / 8
+                    && reads <= elements / 8
+                    && (1..=elements / 8).contains(&calls),
+                "{name}: {writes} writes, {reads} reads and {calls} calls for {elements} elements"
+            );
+        }
+        writer.close().unwrap();
+        std::fs::remove_file(&path).ok();
+    }
 }
