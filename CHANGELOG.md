@@ -1,5 +1,20 @@
 # Changelog
 
+## 0.8.2
+
+### Added
+
+- `BloscCompressCtx`, `blosc_compress_ctx` with c-blosc's `blocksize`
+  argument, and `FilterPipeline::blosc_with_blocksize`, the blosc filter
+  writing each chunk with that block size. A forced size is clamped,
+  split-enlarged, cut to the buffer and rounded to whole elements as
+  c-blosc 1.21.6's `compute_blocksize` treats it; 0 keeps the size it
+  chooses, so frames written without one are unchanged. The filter keeps
+  the size in cd slot 7, which hdf5plugin's filter preserves and never
+  reads.
+- `SwmrFileWriter::close_no_sync`, closing as `H5File::close_no_sync`
+  does: the file is finalized whole, without the closing fsync.
+
 ## 0.8.1
 
 ### Added

@@ -316,6 +316,46 @@ fn a_dropped_writer_writes_its_partial_band() {
     cleanup(&path);
 }
 
+/// `close_no_sync` finalizes as `close` does, partial band included: the
+/// file reads back whole, only without the closing fsync.
+#[test]
+fn a_writer_closed_without_sync_reads_back() {
+    let path = unique_tmp("close_no_sync");
+    {
+        let mut w = SwmrFileWriter::create_with_locking(&path, NO_LOCK).unwrap();
+        let ds = w
+            .create_streaming_dataset_chunked::<u8>("frames", &[2, 2], &[3, 2, 2])
+            .unwrap();
+        w.write_dataset::<i32>("axis", &[3], &[10, 20, 30]).unwrap();
+        w.start_swmr().unwrap();
+        for f in 0..4u8 {
+            let v = 4 * f + 1;
+            w.append_frame(ds, &[v, v + 1, v + 2, v + 3]).unwrap();
+        }
+        w.close_no_sync().unwrap();
+    }
+
+    let file = rust_hdf5::H5File::open(&path).unwrap();
+    let frames = file.dataset("frames").unwrap();
+    assert_eq!(frames.shape().unwrap(), vec![4, 2, 2]);
+    assert_eq!(
+        frames.read_raw::<u8>().unwrap(),
+        (1u8..=16).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        file.dataset("axis").unwrap().read_raw::<i32>().unwrap(),
+        [10, 20, 30]
+    );
+    drop(file);
+    let mut r = SwmrFileReader::open_with_locking(&path, NO_LOCK).unwrap();
+    assert_eq!(
+        r.read_dataset::<u8>("frames").unwrap(),
+        (1u8..=16).collect::<Vec<_>>()
+    );
+
+    cleanup(&path);
+}
+
 /// A flush publishes the frames of a band still filling, not just the
 /// extent that counts them: a reader opened after each flush sees every
 /// appended frame, through the band completing and the next one starting.
