@@ -977,7 +977,19 @@ impl SwmrWriter {
     /// Any partially filled multi-frame chunk band is written (zero-padded)
     /// before the file is finalized.
     #[track_caller]
-    pub fn close(mut self) -> IoResult<()> {
+    pub fn close(self) -> IoResult<()> {
+        self.close_with(true)
+    }
+
+    /// [`close`](Self::close) without the final `fsync`, as
+    /// [`Hdf5Writer::close_no_sync`] closes.
+    #[track_caller]
+    pub fn close_no_sync(self) -> IoResult<()> {
+        self.close_with(false)
+    }
+
+    #[track_caller]
+    fn close_with(mut self, sync: bool) -> IoResult<()> {
         let _op = self.writer.enter()?;
         let drained = self.write_band_buffers(Tail::Write);
         // A band the drain could not write is lost with the error returned
@@ -987,7 +999,7 @@ impl SwmrWriter {
         // The file is finalized whatever the drain did, and marked closed by
         // it, so that `Drop` does not finalize it a second time and print
         // over the error returned here.
-        let closed = self.writer.close_in_place();
+        let closed = self.writer.close_in_place(sync);
         match (drained, closed) {
             (Ok(()), Ok(())) => Ok(()),
             (Err(e), Ok(())) | (Ok(()), Err(e)) => Err(e),

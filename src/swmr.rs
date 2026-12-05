@@ -997,6 +997,16 @@ impl SwmrFileWriter {
         self.inner.close()?;
         Ok(())
     }
+
+    /// Close and finalize the file without the final `fsync`, as
+    /// [`H5File::close_no_sync`](crate::H5File::close_no_sync) does: on
+    /// return the file is complete and readable, but not durable against
+    /// power loss or an OS crash until the OS writes its page cache back.
+    /// Dropping the writer finalizes durably.
+    pub fn close_no_sync(self) -> Result<()> {
+        self.inner.close_no_sync()?;
+        Ok(())
+    }
 }
 
 /// SWMR reader for monitoring a streaming HDF5 file.

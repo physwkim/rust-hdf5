@@ -24861,7 +24861,7 @@ impl Hdf5Writer {
     /// superblock. After this call the file is a valid HDF5 file.
     #[track_caller]
     pub fn close(mut self) -> IoResult<()> {
-        self.close_in_place()
+        self.close_in_place(true)
     }
 
     /// Enter one operation, or refuse it with the panic that interrupted an
@@ -24879,13 +24879,14 @@ impl Hdf5Writer {
         }
     }
 
-    /// [`close`](Self::close) for a holder that cannot give the writer up by
-    /// value because it has a `Drop` of its own ([`SwmrWriter`]): the same
+    /// [`close`](Self::close), or [`close_no_sync`](Self::close_no_sync)
+    /// without `sync`, for a holder that cannot give the writer up by value
+    /// because it has a `Drop` of its own ([`SwmrWriter`]): the same
     /// one-shot commit, after which this writer's `Drop` is a no-op.
     ///
     /// [`SwmrWriter`]: crate::io::swmr::SwmrWriter
     #[track_caller]
-    pub(crate) fn close_in_place(&mut self) -> IoResult<()> {
+    pub(crate) fn close_in_place(&mut self, sync: bool) -> IoResult<()> {
         let _op = self.enter()?;
         self.forget_live_view();
         // Mark closed BEFORE finalizing: finalize writes external truth
@@ -24897,7 +24898,7 @@ impl Hdf5Writer {
         // `Drop` (the only other finalize site) a no-op regardless of outcome,
         // so the error is reported exactly once via this `Result`.
         self.closed = true;
-        self.finalize(true)
+        self.finalize(sync)
     }
 
     /// Finalize and close the file without a final `fsync`.
@@ -24917,11 +24918,7 @@ impl Hdf5Writer {
     /// finalized this way must reach `close_no_sync` explicitly.
     #[track_caller]
     pub fn close_no_sync(mut self) -> IoResult<()> {
-        let _op = self.enter()?;
-        // Same close-once discipline as `close`: commit to the close path
-        // before finalizing so `Drop` cannot re-run `finalize` on failure.
-        self.closed = true;
-        self.finalize(false)
+        self.close_in_place(false)
     }
 
     /// Provide mutable access to the underlying file handle.
