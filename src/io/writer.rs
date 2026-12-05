@@ -7493,6 +7493,13 @@ impl Hdf5Writer {
         // and moves the end of the file to `superblock_size`, which is what
         // reserving it did.
         let allocator = FileAllocator::with_policy(0, policy);
+        // `H5F_FSPACE_STRATEGY_NONE` turns the aggregators off
+        // (H5MFaggr.c:178-180), and a paged file draws through
+        // `H5MF__alloc_pagefs` instead.
+        let allocator = match file_space.strategy {
+            FileSpaceStrategy::FsmAggr | FileSpaceStrategy::Aggr => allocator.with_meta_block(),
+            _ => allocator,
+        };
         allocator.allocate(superblock_size as u64, FreeSpaceClass::Metadata);
 
         let epoch = new_epoch();
@@ -30116,6 +30123,48 @@ mod tests {
             // that has no managers, so both keep the library defaults.
             assert!(!info.persist);
             assert_eq!(info.threshold, 1);
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// A created file's first raw block of 2048 bytes or more starts past
+    /// the first metadata block under the strategies that aggregate, as in
+    /// libhdf5; `H5F_FSPACE_STRATEGY_NONE` has no such block.
+    #[test]
+    fn a_large_first_raw_block_starts_past_the_first_metadata_block() {
+        for (strategy, past) in [
+            (FileSpaceStrategy::FsmAggr, true),
+            (FileSpaceStrategy::Aggr, true),
+            (FileSpaceStrategy::None, false),
+        ] {
+            let path = temp_path("meta_block");
+            {
+                let w = Hdf5Writer::create_with_options(
+                    &path,
+                    FileCreateOptions {
+                        file_space: FileSpaceConfig::new(strategy, false, 1),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+                let d = w
+                    .create_dataset("d", DatatypeMessage::f64_type(), &[256])
+                    .unwrap();
+                w.write_dataset_raw(d, &[7; 2048]).unwrap();
+                w.close().unwrap();
+            }
+            let r = Hdf5Reader::open(&path).unwrap();
+            let DataLayoutMessage::Contiguous { address, .. } = r.dataset_info("d").unwrap().layout
+            else {
+                panic!("not contiguous");
+            };
+            assert_eq!(
+                address == 2048,
+                past,
+                "{strategy:?} put the data at {address}"
+            );
+            assert!(address <= 2048, "{strategy:?} put the data at {address}");
+            drop(r);
             let _ = std::fs::remove_file(&path);
         }
     }
