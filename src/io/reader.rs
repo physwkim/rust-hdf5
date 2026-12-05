@@ -53,6 +53,7 @@ use crate::format::sohm::SohmMasterTable;
 use crate::format::storage_kind::{AttributeStorage, LinkStorage};
 use crate::format::superblock::{detect_superblock_version, SuperblockV0V1, SuperblockV2V3};
 use crate::format::{BlockReader, FormatContext, ObjectFormat, UNDEF_ADDR};
+use crate::io::frozen::FrozenMap;
 
 use crate::format::selection::{check_box, check_hyperslab, HyperslabError};
 use crate::io::box_tree::{BoxEntry, BoxTree};
@@ -2017,28 +2018,35 @@ mod dataset_table {
         ChunkIndexCache, DatasetKey, DatasetReadInfo, HeldChunkCache, ObjectAttributes,
         SessionChunks, VirtualPlan,
     };
+    use crate::io::frozen::Slots;
     use crate::io::IoResult;
-    use std::sync::{Arc, Mutex};
+    use std::sync::{Arc, Mutex, RwLock};
 
-    /// The datasets the discovery walk found, in the order it found them, with
-    /// an index from canonical path to position.
+    /// The datasets the catalog holds, in the order it took them in, with an
+    /// index from canonical path to position.
     ///
     /// Every open and every read resolves a dataset by name, so a plain `Vec` a
     /// lookup scans made each of them cost a pass over the whole catalog — a file
-    /// holding thousands of datasets paid that per access. The index is derived
-    /// in [`DatasetTable::new`], which is the only way to build one, so it cannot
-    /// fall out of step with the list it indexes.
+    /// holding thousands of datasets paid that per access. The index is kept
+    /// in [`DatasetTable::push`], which is the only way to add an entry, so it
+    /// cannot fall out of step with the list it indexes. An entry never moves
+    /// once added, so a lookup may add one while others hold borrows.
+    #[derive(Default)]
     pub(super) struct DatasetTable {
-        list: Vec<DatasetReadInfo>,
+        list: Slots<Entry>,
         /// Canonical path (no leading `/`), and in a write session's view each
-        /// other hard link's path, → position in `list`. A name the walk
-        /// recorded twice keeps its first position, which is the entry a scan
-        /// from the front would have found.
-        by_name: std::collections::HashMap<String, usize>,
-        /// Per entry, the dataset it names. Parallel to `list`.
-        keys: Vec<DatasetKey>,
-        /// Per entry, what reads derive from it. Parallel to `list`.
-        derived: Vec<Derived>,
+        /// other hard link's path, → position in `list`. A name recorded twice
+        /// keeps its first position, which is the entry a scan from the front
+        /// would have found.
+        by_name: RwLock<std::collections::HashMap<String, usize>>,
+    }
+
+    struct Entry {
+        info: DatasetReadInfo,
+        /// The dataset it names.
+        key: DatasetKey,
+        /// What reads derive from it.
+        derived: Derived,
     }
 
     /// The index address one entry's chunk-index cache was read through and
@@ -2057,81 +2065,84 @@ mod dataset_table {
 
     impl DatasetTable {
         pub(super) fn new(list: Vec<DatasetReadInfo>) -> Self {
-            let mut by_name = std::collections::HashMap::with_capacity(list.len());
-            for (i, ds) in list.iter().enumerate() {
-                by_name.entry(ds.name.clone()).or_insert(i);
+            let table = Self::default();
+            for ds in list {
+                let key = DatasetKey::Header(ds.object_header_address);
+                table.push(key, ds, None, Vec::new(), None);
             }
-            let keys = list
-                .iter()
-                .map(|ds| DatasetKey::Header(ds.object_header_address))
-                .collect();
-            let derived = list.iter().map(|_| Derived::default()).collect();
-            Self {
-                list,
-                by_name,
-                keys,
-                derived,
-            }
+            table
+        }
+
+        fn entry(&self, i: usize) -> &Entry {
+            self.list.get(i).expect("a position the table gave out")
         }
 
         pub(super) fn push(
-            &mut self,
+            &self,
             key: DatasetKey,
             info: DatasetReadInfo,
             cache: Option<HeldChunkCache>,
             aliases: Vec<String>,
             session: Option<Arc<dyn SessionChunks>>,
         ) -> usize {
-            let i = self.list.len();
-            self.by_name.entry(info.name.clone()).or_insert(i);
-            for alias in aliases {
-                self.by_name.entry(alias).or_insert(i);
-            }
-            self.list.push(info);
-            self.keys.push(key);
-            self.derived.push(Derived {
-                chunk_cache: Mutex::new(cache),
-                session,
-                ..Derived::default()
+            let name = info.name.clone();
+            let i = self.list.push(Entry {
+                info,
+                key,
+                derived: Derived {
+                    chunk_cache: Mutex::new(cache),
+                    session,
+                    ..Derived::default()
+                },
             });
+            let mut by_name = self.by_name.write().unwrap_or_else(|e| e.into_inner());
+            by_name.entry(name).or_insert(i);
+            for alias in aliases {
+                by_name.entry(alias).or_insert(i);
+            }
             i
         }
 
         pub(super) fn session_chunks(&self, i: usize) -> Option<&dyn SessionChunks> {
-            self.derived[i].session.as_deref()
+            self.entry(i).derived.session.as_deref()
         }
 
         pub(super) fn into_chunk_caches(self) -> Vec<Option<HeldChunkCache>> {
-            self.derived
-                .into_iter()
-                .map(|d| d.chunk_cache.into_inner().ok().flatten())
+            self.list
+                .into_values()
+                .map(|e| e.derived.chunk_cache.into_inner().ok().flatten())
                 .collect()
         }
 
         /// Where the dataset named `name` sits in the list, or `None` when the
         /// catalog holds no such name.
         pub(super) fn position(&self, name: &str) -> Option<usize> {
-            self.by_name.get(name).copied()
+            self.by_name
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(name)
+                .copied()
         }
 
         pub(super) fn get(&self, name: &str) -> Option<&DatasetReadInfo> {
-            self.list.get(self.position(name)?)
+            Some(&self.entry(self.position(name)?).info)
         }
 
         pub(super) fn key(&self, i: usize) -> DatasetKey {
-            self.keys[i]
+            self.entry(i).key
         }
 
         pub(super) fn attributes_mut(&mut self, key: DatasetKey) -> Option<&mut ObjectAttributes> {
-            let i = self.keys.iter().position(|&k| k == key)?;
-            Some(&mut self.list[i].attributes)
+            let i = (0..self.list.len()).find(|&i| self.entry(i).key == key)?;
+            Some(&mut self.list.get_mut(i)?.info.attributes)
         }
 
         /// Whether entry `i` is a virtual dataset with a mapping whose virtual
         /// selection is unlimited, so that its extent comes from its sources.
         pub(super) fn virtual_grows(&self, i: usize) -> bool {
-            *self.derived[i].virtual_grows.get_or_init(|| {
-                self.list[i].virtual_mappings.as_ref().is_some_and(|list| {
+            let entry = self.entry(i);
+            *entry.derived.virtual_grows.get_or_init(|| {
+                entry.info.virtual_mappings.as_ref().is_some_and(|list| {
                     list.mappings
                         .iter()
                         .any(|m| m.virtual_selection.unlim_dim().is_some())
@@ -2146,7 +2157,7 @@ mod dataset_table {
             i: usize,
             build: impl FnOnce() -> IoResult<VirtualPlan>,
         ) -> IoResult<Arc<VirtualPlan>> {
-            let Ok(mut slot) = self.derived[i].virtual_plan.lock() else {
+            let Ok(mut slot) = self.entry(i).derived.virtual_plan.lock() else {
                 return build().map(Arc::new);
             };
             if let Some(plan) = &*slot {
@@ -2163,7 +2174,7 @@ mod dataset_table {
         /// was held for the old one goes. A poisoned slot hands out an empty
         /// cache it does not keep.
         pub(super) fn chunk_cache(&self, i: usize, index_address: u64) -> Arc<ChunkIndexCache> {
-            let Ok(mut slot) = self.derived[i].chunk_cache.lock() else {
+            let Ok(mut slot) = self.entry(i).derived.chunk_cache.lock() else {
                 return Arc::default();
             };
             match &*slot {
@@ -2178,7 +2189,7 @@ mod dataset_table {
 
         #[cfg(test)]
         pub(super) fn held_at(&self, i: usize) -> Option<HeldChunkCache> {
-            self.derived.get(i)?.chunk_cache.lock().ok()?.clone()
+            self.list.get(i)?.derived.chunk_cache.lock().ok()?.clone()
         }
 
         /// Entry `i`'s chunk-index cache, if one is held for `index_address`.
@@ -2188,7 +2199,7 @@ mod dataset_table {
             i: usize,
             index_address: u64,
         ) -> Option<Arc<ChunkIndexCache>> {
-            match &*self.derived.get(i)?.chunk_cache.lock().ok()? {
+            match &*self.list.get(i)?.derived.chunk_cache.lock().ok()? {
                 Some((addr, cache)) if *addr == index_address => Some(Arc::clone(cache)),
                 _ => None,
             }
@@ -2199,7 +2210,7 @@ mod dataset_table {
         type Output = DatasetReadInfo;
 
         fn index(&self, i: usize) -> &DatasetReadInfo {
-            &self.list[i]
+            &self.entry(i).info
         }
     }
 }
@@ -2520,48 +2531,48 @@ pub struct Hdf5Reader {
     /// leading `/`), the value naming what stopped it. They are listed with
     /// the readable datasets and refuse typed access with that reason: an
     /// object the file contains is never reported as one it does not.
-    unreadable: std::collections::BTreeMap<String, String>,
+    unreadable: FrozenMap<String>,
     /// Objects whose header does not load, keyed by path (no leading `/`);
     /// see `Catalog::unloaded`.
-    unloaded: std::collections::BTreeMap<String, String>,
+    unloaded: FrozenMap<String>,
     /// Attributes on the root group (file-level attributes).
     root_attributes: ObjectAttributes,
     /// Link storage kind and link creation-order policy of the root group.
     root_link_storage: (LinkStorage, CreationOrder),
     /// Attributes on non-root groups, keyed by group path (no leading `/`).
-    group_attributes: std::collections::HashMap<String, ObjectAttributes>,
+    group_attributes: FrozenMap<ObjectAttributes>,
     /// Link storage kind and link creation-order policy of non-root groups,
     /// keyed by group path (no leading `/`).
-    group_link_storage: std::collections::HashMap<String, (LinkStorage, CreationOrder)>,
+    group_link_storage: FrozenMap<(LinkStorage, CreationOrder)>,
     /// Every non-root group path the discovery walk traversed into (no
     /// leading `/`), regardless of whether the group has datasets or
     /// attributes. Built from actual link records, so empty groups,
     /// attribute-only groups, and subgroup-only groups are all included.
-    group_paths: std::collections::BTreeSet<String>,
+    group_paths: FrozenMap<()>,
     /// Group hard links: alias path → the first-walked path of the same
     /// group object header (both without a leading `/`). The walk
     /// descends each header once, so objects under the alias are stored
     /// under the first path; lookups resolve alias prefixes through this
     /// map, as HDF5 path traversal does.
-    group_aliases: std::sync::Arc<std::collections::HashMap<String, String>>,
+    group_aliases: FrozenMap<String>,
     /// Every link record in the file, keyed by full path (no leading `/`).
     /// A listing is a listing of links, so this holds soft and external
     /// links as well as the hard links that name the objects above.
-    links: std::sync::Arc<std::collections::BTreeMap<String, LinkClass>>,
+    links: FrozenMap<LinkClass>,
     /// Groups whose links the walk could not read whole, keyed by group path
     /// (no leading `/`, the root `""`): their listing fails, and so does a
     /// lookup that reaches what did not read ([`Self::traverse`]).
-    unread: std::collections::HashMap<String, Unread>,
+    unread: FrozenMap<Unread>,
     /// Groups holding links this crate cannot name, keyed by group path:
     /// their listing fails, and so does a lookup of such a link.
-    unnamed: std::collections::HashMap<String, Unnamed>,
+    unnamed: FrozenMap<Unnamed>,
     /// The links in `links` whose info does not build, with why: they exist
     /// and traversal meets them, but their class and their group's listing
     /// fail, as `H5Lget_info` and `H5Literate` do.
-    link_info_errors: std::collections::BTreeMap<String, &'static str>,
+    link_info_errors: FrozenMap<&'static str>,
     /// Each group's links by full path, keyed like `unread`, in the order
     /// the group lists them: what every listing is read from.
-    members: std::collections::HashMap<String, Vec<Listed>>,
+    members: FrozenMap<Vec<Listed>>,
     /// The path this file was opened with. An external link resolves its
     /// target relative to the directory holding it (libhdf5 keeps the same
     /// thing as `H5F_EXTPATH`), so the reader has to remember where it came
@@ -2607,7 +2618,7 @@ pub struct Hdf5Reader {
     /// it already holds once the target has been renamed or unlinked.
     external_resolved: std::sync::Mutex<std::collections::BTreeMap<String, PathBuf>>,
     /// Committed (named) datatype objects, keyed by path (no leading `/`).
-    datatypes: std::collections::BTreeMap<String, CommittedDatatypeInfo>,
+    datatypes: FrozenMap<CommittedDatatypeInfo>,
     /// Object header address → absolute path, for every group and dataset the
     /// discovery walk reached plus the root group. This is what turns the
     /// address an object reference stores back into a name.
@@ -2688,7 +2699,7 @@ pub(crate) struct LiveFile {
     pub(crate) object_paths: std::collections::HashMap<u64, String>,
     pub(crate) stamps: ReferenceStamps,
     pub(crate) opens: std::sync::Arc<OpenRegistry>,
-    pub(crate) group_aliases: std::sync::Arc<std::collections::HashMap<String, String>>,
+    pub(crate) group_aliases: std::sync::Arc<std::collections::BTreeMap<String, String>>,
     pub(crate) links: std::sync::Arc<std::collections::BTreeMap<String, LinkClass>>,
     pub(crate) link_info_errors: std::collections::BTreeMap<String, &'static str>,
     /// The links of the session's groups this crate cannot name, by group
@@ -5317,11 +5328,11 @@ impl Hdf5Reader {
             group_attributes: Default::default(),
             group_link_storage: Default::default(),
             group_paths: Default::default(),
-            group_aliases: file.group_aliases,
-            links: file.links,
+            group_aliases: FrozenMap::shared(file.group_aliases),
+            links: FrozenMap::shared(file.links),
             unread: Default::default(),
-            unnamed,
-            link_info_errors: file.link_info_errors,
+            unnamed: unnamed.into_iter().collect(),
+            link_info_errors: file.link_info_errors.into_iter().collect(),
             members: Default::default(),
             datatypes: Default::default(),
             path: file.path,
@@ -5403,7 +5414,7 @@ impl Hdf5Reader {
         match Self::dataset_read_info(&self.handle, &self.meta.ctx, messages) {
             Ok(info) => Some(self.datasets.push(key, info, cache, aliases, session)),
             Err(why) => {
-                self.unreadable.insert(path, why);
+                self.unreadable.set(path, why);
                 None
             }
         }
@@ -5425,13 +5436,13 @@ impl Hdf5Reader {
         attributes: ObjectAttributes,
         link_storage: (LinkStorage, CreationOrder),
     ) {
-        self.group_attributes.insert(path.clone(), attributes);
-        self.group_link_storage.insert(path, link_storage);
+        self.group_attributes.set(path.clone(), attributes);
+        self.group_link_storage.set(path, link_storage);
     }
 
     /// `path` as the reader's catalogs key it: no leading `/`.
     pub(crate) fn place_datatype(&mut self, path: String, info: CommittedDatatypeInfo) {
-        self.datatypes.insert(path, info);
+        self.datatypes.set(path, info);
     }
 
     /// Catalogs the objects a write session keeps by their bytes, and what is
@@ -5465,22 +5476,23 @@ impl Hdf5Reader {
                 self.object_paths.entry(addr).or_insert(path);
             }
         }
-        std::sync::Arc::make_mut(&mut self.group_aliases).extend(catalog.group_aliases);
+        self.group_aliases.extend(catalog.group_aliases);
         for ds in catalog.datasets {
             let key = DatasetKey::Header(ds.object_header_address);
             self.datasets.push(key, ds, None, Vec::new(), None);
         }
         self.unreadable.extend(catalog.unreadable);
         self.unloaded.extend(catalog.unloaded);
-        self.unread.extend(catalog.unread);
-        self.unnamed.extend(catalog.unnamed);
+        self.unread.absorb(catalog.unread);
+        self.unnamed.absorb(catalog.unnamed);
         self.link_info_errors.extend(catalog.link_info_errors);
         self.group_attributes.extend(catalog.group_attributes);
         self.group_link_storage.extend(catalog.group_link_storage);
-        self.group_paths.extend(catalog.group_paths);
+        self.group_paths
+            .extend(catalog.group_paths.into_iter().map(|p| (p, ())));
         self.datatypes.extend(catalog.datatypes);
-        self.members.extend(catalog.members);
-        std::sync::Arc::make_mut(&mut self.links).extend(catalog.links);
+        self.members.absorb(catalog.members);
+        self.links.extend(catalog.links);
     }
 
     /// Gives the object at `addr`, which [`place_kept`](Self::place_kept)
@@ -5551,20 +5563,20 @@ impl Hdf5Reader {
             object_paths: catalog.object_paths(sb.root_group_object_header_address),
             naming: Naming::Catalog(catalog.search()),
             datasets: DatasetTable::new(catalog.datasets),
-            unreadable: catalog.unreadable,
-            unloaded: catalog.unloaded,
+            unreadable: catalog.unreadable.into_iter().collect(),
+            unloaded: catalog.unloaded.into_iter().collect(),
             root_attributes,
             root_link_storage,
-            group_attributes: catalog.group_attributes,
-            group_link_storage: catalog.group_link_storage,
-            group_paths: catalog.group_paths,
-            group_aliases: std::sync::Arc::new(catalog.group_aliases),
-            links: std::sync::Arc::new(catalog.links),
-            unread: catalog.unread,
-            unnamed: catalog.unnamed,
-            link_info_errors: catalog.link_info_errors,
-            members: catalog.members,
-            datatypes: catalog.datatypes,
+            group_attributes: catalog.group_attributes.into_iter().collect(),
+            group_link_storage: catalog.group_link_storage.into_iter().collect(),
+            group_paths: catalog.group_paths.into_iter().map(|p| (p, ())).collect(),
+            group_aliases: catalog.group_aliases.into_iter().collect(),
+            links: catalog.links.into_iter().collect(),
+            unread: catalog.unread.into_iter().collect(),
+            unnamed: catalog.unnamed.into_iter().collect(),
+            link_info_errors: catalog.link_info_errors.into_iter().collect(),
+            members: catalog.members.into_iter().collect(),
+            datatypes: catalog.datatypes.into_iter().collect(),
             path: origin.path,
             locking: origin.locking,
             elink_prefix: None,
@@ -5628,20 +5640,20 @@ impl Hdf5Reader {
             object_paths: catalog.object_paths(root_obj_addr),
             naming: Naming::Catalog(catalog.search()),
             datasets: DatasetTable::new(catalog.datasets),
-            unreadable: catalog.unreadable,
-            unloaded: catalog.unloaded,
+            unreadable: catalog.unreadable.into_iter().collect(),
+            unloaded: catalog.unloaded.into_iter().collect(),
             root_attributes,
             root_link_storage,
-            group_attributes: catalog.group_attributes,
-            group_link_storage: catalog.group_link_storage,
-            group_paths: catalog.group_paths,
-            group_aliases: std::sync::Arc::new(catalog.group_aliases),
-            links: std::sync::Arc::new(catalog.links),
-            unread: catalog.unread,
-            unnamed: catalog.unnamed,
-            link_info_errors: catalog.link_info_errors,
-            members: catalog.members,
-            datatypes: catalog.datatypes,
+            group_attributes: catalog.group_attributes.into_iter().collect(),
+            group_link_storage: catalog.group_link_storage.into_iter().collect(),
+            group_paths: catalog.group_paths.into_iter().map(|p| (p, ())).collect(),
+            group_aliases: catalog.group_aliases.into_iter().collect(),
+            links: catalog.links.into_iter().collect(),
+            unread: catalog.unread.into_iter().collect(),
+            unnamed: catalog.unnamed.into_iter().collect(),
+            link_info_errors: catalog.link_info_errors.into_iter().collect(),
+            members: catalog.members.into_iter().collect(),
+            datatypes: catalog.datatypes.into_iter().collect(),
             path: origin.path,
             locking: origin.locking,
             elink_prefix: None,
@@ -6327,7 +6339,7 @@ impl Hdf5Reader {
             MemberKind::Unloaded
         } else if self.datasets.position(path).is_some() || self.unreadable.contains_key(path) {
             MemberKind::Dataset
-        } else if self.group_paths.contains(path) {
+        } else if self.group_paths.contains_key(path) {
             MemberKind::Group
         } else if self.datatypes.contains_key(path) {
             MemberKind::Datatype
@@ -6371,8 +6383,8 @@ impl Hdf5Reader {
     }
 
     /// Every link record in the file, keyed by full path (no leading `/`).
-    pub fn links(&self) -> &std::collections::BTreeMap<String, LinkClass> {
-        &self.links
+    pub fn links(&self) -> Vec<(&str, &LinkClass)> {
+        self.links.iter()
     }
 
     /// The paths of every committed (named) datatype object in this file.
@@ -6566,19 +6578,22 @@ impl Hdf5Reader {
     /// path, whose listing that tells each link's kind fails
     /// ([`Self::require_kinds`]).
     pub(crate) fn require_visit(&self) -> IoResult<()> {
-        let parent = |path: &String| path.rsplit_once('/').map_or("", |(dir, _)| dir).to_owned();
-        let groups = self.unread.keys().chain(self.unnamed.keys()).cloned();
+        fn parent(path: &str) -> &str {
+            path.rsplit_once('/').map_or("", |(dir, _)| dir)
+        }
+        let groups = self.unread.keys().into_iter().chain(self.unnamed.keys());
         let untold = self
             .members
             .iter()
+            .into_iter()
             .filter(|(_, links)| links.iter().any(|l| self.untold(l).is_some()))
-            .map(|(group, _)| group.clone());
+            .map(|(group, _)| group);
         match groups
-            .chain(self.link_info_errors.keys().map(parent))
+            .chain(self.link_info_errors.keys().into_iter().map(parent))
             .chain(untold)
             .min()
         {
-            Some(group) => self.require_kinds(&group),
+            Some(group) => self.require_kinds(group),
             None => Ok(()),
         }
     }
@@ -6634,11 +6649,11 @@ impl Hdf5Reader {
         }
         // A listing builds the info of every link it passes
         // (`H5G__iterate_cb`, H5Gint.c:876).
-        let in_group =
-            |path: &&String| path.rsplit_once('/').map_or("", |(dir, _)| dir) == group_path;
+        let in_group = |path: &str| path.rsplit_once('/').map_or("", |(dir, _)| dir) == group_path;
         match self
             .link_info_errors
             .iter()
+            .into_iter()
             .find(|(path, _)| in_group(path))
         {
             Some((path, why)) => Err(link_info_error(path, why)),
@@ -6662,17 +6677,15 @@ impl Hdf5Reader {
         loop {
             let candidate = &path[..end];
             if let Some((alias, first)) = self.group_aliases.get_key_value(candidate) {
-                return Some((alias.as_str(), Rewrite::Alias(first)));
+                return Some((alias, Rewrite::Alias(first)));
             }
             match self.links.get_key_value(candidate) {
-                Some((link, LinkClass::Soft { path })) => {
-                    return Some((link.as_str(), Rewrite::Soft(path)))
-                }
+                Some((link, LinkClass::Soft { path })) => return Some((link, Rewrite::Soft(path))),
                 Some((link, LinkClass::External { file, path })) => {
-                    return Some((link.as_str(), Rewrite::External { file, path }))
+                    return Some((link, Rewrite::External { file, path }))
                 }
                 Some((link, LinkClass::UserDefined { link_type })) => {
-                    return Some((link.as_str(), Rewrite::UserDefined(*link_type)))
+                    return Some((link, Rewrite::UserDefined(*link_type)))
                 }
                 // A hard link rewrites nothing, and a shorter prefix of the
                 // path may still rewrite it.
@@ -7441,14 +7454,14 @@ impl Hdf5Reader {
     /// may pass through group hard links). The empty string denotes the
     /// root group, which always exists.
     pub fn has_group(&self, group_path: &str) -> IoResult<bool> {
-        if group_path.is_empty() || self.group_paths.contains(group_path) {
+        if group_path.is_empty() || self.group_paths.contains_key(group_path) {
             return Ok(true);
         }
         // A lookup that reaches links that did not read, or a link it cannot
         // follow, fails rather than answering absent.
         self.external_edge(group_path)?;
         let canon = self.canonical_path(group_path);
-        Ok(canon.is_empty() || self.group_paths.contains(&canon))
+        Ok(canon.is_empty() || self.group_paths.contains_key(&canon))
     }
 
     /// Read and decode the global-heap collection at `addr`, applying the
@@ -9020,19 +9033,19 @@ impl Hdf5Reader {
         self.object_paths = catalog.object_paths(sb.root_group_object_header_address);
         self.naming = Naming::Catalog(catalog.search());
         self.datasets = DatasetTable::new(catalog.datasets);
-        self.unreadable = catalog.unreadable;
-        self.unloaded = catalog.unloaded;
+        self.unreadable = catalog.unreadable.into_iter().collect();
+        self.unloaded = catalog.unloaded.into_iter().collect();
         self.root_link_storage = root_link_storage;
-        self.group_attributes = catalog.group_attributes;
-        self.group_link_storage = catalog.group_link_storage;
-        self.group_paths = catalog.group_paths;
-        self.group_aliases = std::sync::Arc::new(catalog.group_aliases);
-        self.links = std::sync::Arc::new(catalog.links);
-        self.unread = catalog.unread;
-        self.unnamed = catalog.unnamed;
-        self.link_info_errors = catalog.link_info_errors;
-        self.members = catalog.members;
-        self.datatypes = catalog.datatypes;
+        self.group_attributes = catalog.group_attributes.into_iter().collect();
+        self.group_link_storage = catalog.group_link_storage.into_iter().collect();
+        self.group_paths = catalog.group_paths.into_iter().map(|p| (p, ())).collect();
+        self.group_aliases = catalog.group_aliases.into_iter().collect();
+        self.links = catalog.links.into_iter().collect();
+        self.unread = catalog.unread.into_iter().collect();
+        self.unnamed = catalog.unnamed.into_iter().collect();
+        self.link_info_errors = catalog.link_info_errors.into_iter().collect();
+        self.members = catalog.members.into_iter().collect();
+        self.datatypes = catalog.datatypes.into_iter().collect();
         // Every open resolves its virtual dataset's extent afresh against
         // the new catalog: `H5D__refresh` reloads the dataset's metadata,
         // and with it the layout that held the extent (H5Dint.c:3981).

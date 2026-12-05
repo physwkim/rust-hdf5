@@ -2225,7 +2225,7 @@ struct LiveView {
 
 struct LiveLinks {
     /// Each group hard link's path → its group's path.
-    group_aliases: std::sync::Arc<HashMap<String, String>>,
+    group_aliases: std::sync::Arc<std::collections::BTreeMap<String, String>>,
     /// Each soft, external and carried link by path.
     links: std::sync::Arc<std::collections::BTreeMap<String, crate::io::reader::LinkClass>>,
     /// [`Hdf5Writer::link_info_errors`].
@@ -14404,7 +14404,7 @@ impl Hdf5Writer {
             Ok::<_, crate::io::IoError>(
                 reader
                     .links()
-                    .iter()
+                    .into_iter()
                     .filter(|(_, class)| matches!(class, LinkClass::Hard))
                     .filter(|(member, _)| {
                         let parent = member.rsplit_once('/').map_or("", |(p, _)| p);
@@ -24482,7 +24482,7 @@ impl Hdf5Writer {
                 return links.clone();
             }
         }
-        let mut group_aliases = HashMap::new();
+        let mut group_aliases = std::collections::BTreeMap::new();
         let mut dataset_aliases: HashMap<usize, Vec<String>> = HashMap::new();
         for l in self.hard_links_vec() {
             if !self.parent_named(l.parent) {
