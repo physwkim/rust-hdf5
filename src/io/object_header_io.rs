@@ -390,42 +390,67 @@ pub(crate) fn read_stored_header(
     })
 }
 
-/// The hard link count `header`, read at `addr`, records: the version-1
-/// prefix field, or a version-2 header's Object Reference Count message,
-/// which `H5O__link_oh` writes only for a count above one. Loading the header
-/// decodes every such message and keeps the last (`H5O__chunk_deserialize`).
+/// The hard link count `header`, read at `addr`, records, with the format
+/// its prefix says it is in.
 pub(crate) fn stored_link_count(
     handle: &FileHandle,
     header: &ObjectHeader,
     addr: u64,
 ) -> IoResult<(crate::format::ObjectFormat, u32)> {
-    use crate::format::messages::MSG_OBJ_REF_COUNT;
     use crate::format::object_header::OHDR_SIGNATURE;
     use crate::format::ObjectFormat;
-    let prefix = handle.read_at(addr, 8)?;
-    Ok(if prefix[..4] == OHDR_SIGNATURE {
-        let mut nlink = 1;
-        for m in header
-            .messages
-            .iter()
-            .filter(|m| m.msg_type == MSG_OBJ_REF_COUNT)
-        {
-            nlink = match m.data.get(..5) {
-                Some(&[0, a, b, c, d]) => u32::from_le_bytes([a, b, c, d]),
-                _ => {
-                    return Err(FormatError::InvalidData(format!(
-                        "the object header at {addr:#x} has a reference count message \
-                         that does not decode"
-                    ))
-                    .into())
-                }
-            };
-        }
-        (ObjectFormat::Modern, nlink)
+    let format = if handle.read_at(addr, 4)?[..] == OHDR_SIGNATURE {
+        ObjectFormat::Modern
     } else {
-        let nlink = u32::from_le_bytes([prefix[4], prefix[5], prefix[6], prefix[7]]);
-        (ObjectFormat::Legacy, nlink)
-    })
+        ObjectFormat::Legacy
+    };
+    Ok((format, link_count(handle, header, format, addr)?))
+}
+
+/// The hard link count `header`, read at `addr` in `format`, records: the
+/// version-1 prefix field, or a version-2 header's Object Reference Count
+/// message, which `H5O__link_oh` writes only for a count above one. Loading
+/// the header decodes every such message and keeps the last
+/// (`H5O__chunk_deserialize`, H5Ocache.c:1452 at eeba6ab8).
+pub(crate) fn link_count(
+    handle: &FileHandle,
+    header: &ObjectHeader,
+    format: crate::format::ObjectFormat,
+    addr: u64,
+) -> IoResult<u32> {
+    use crate::format::messages::MSG_OBJ_REF_COUNT;
+    use crate::format::ObjectFormat;
+    match format {
+        ObjectFormat::Legacy => {
+            let at = addr.checked_add(4).ok_or_else(|| {
+                FormatError::InvalidData(format!(
+                    "the object header at {addr:#x} has no room for its link count"
+                ))
+            })?;
+            let field = handle.read_at(at, 4)?;
+            Ok(u32::from_le_bytes([field[0], field[1], field[2], field[3]]))
+        }
+        ObjectFormat::Modern => {
+            let mut nlink = 1;
+            for m in header
+                .messages
+                .iter()
+                .filter(|m| m.msg_type == MSG_OBJ_REF_COUNT)
+            {
+                nlink = match m.data.get(..5) {
+                    Some(&[0, a, b, c, d]) => u32::from_le_bytes([a, b, c, d]),
+                    _ => {
+                        return Err(FormatError::InvalidData(format!(
+                            "the object header at {addr:#x} has a reference count message \
+                             that does not decode"
+                        ))
+                        .into())
+                    }
+                };
+            }
+            Ok(nlink)
+        }
+    }
 }
 
 /// What the object at `addr` holds of the file's shared-message table.
@@ -1007,5 +1032,28 @@ fn datatype_decoded_in(
             Ok(resolve_shared_body(handle, meta, MSG_DATATYPE, &msg.data, here, 0)?.1)
         }
         _ => Ok(format),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::link_count;
+    use crate::format::messages::MSG_OBJ_REF_COUNT;
+    use crate::format::object_header::ObjectHeader;
+    use crate::format::ObjectFormat;
+    use crate::io::file_handle::FileHandle;
+
+    #[test]
+    fn the_last_reference_count_message_is_the_link_count() {
+        let path =
+            std::env::temp_dir().join(format!("rust_hdf5_link_count_{}", std::process::id()));
+        let handle = FileHandle::create(&path).unwrap();
+        let mut header = ObjectHeader::new();
+        header.add_message(MSG_OBJ_REF_COUNT, 0, vec![0, 1, 0, 0, 0]);
+        header.add_message(MSG_OBJ_REF_COUNT, 0, vec![0, 2, 0, 0, 0]);
+        let nlink = link_count(&handle, &header, ObjectFormat::Modern, 0).unwrap();
+        drop(handle);
+        std::fs::remove_file(&path).ok();
+        assert_eq!(nlink, 2);
     }
 }

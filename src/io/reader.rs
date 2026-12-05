@@ -1805,30 +1805,6 @@ fn stab_link(name: &[u8], value: Option<&[u8]>, addr: u64) -> Result<LinkMessage
     StoredLink::entry(name.to_vec(), target).utf8()
 }
 
-/// How many hard links the object whose header is at `addr` records it has
-/// (`H5O_t.nlink`): the version-1 prefix's count, or a version-2 header's
-/// reference count message, absent when it is one. `None` when that does
-/// not read.
-fn header_nlink(
-    handle: &FileHandle,
-    addr: u64,
-    header: &ObjectHeader,
-    format: ObjectFormat,
-) -> Option<u32> {
-    let count = |bytes: &[u8]| Some(u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?));
-    match format {
-        ObjectFormat::Legacy => count(&handle.read_at(addr.checked_add(4)?, 4).ok()?),
-        ObjectFormat::Modern => match header
-            .messages
-            .iter()
-            .find(|m| m.msg_type == MSG_OBJ_REF_COUNT)
-        {
-            Some(m) => count(m.data.get(1..)?),
-            None => Some(1),
-        },
-    }
-}
-
 /// A group's own link storage kind and link creation-order policy — h5py's
 /// `link_storage_str` and `get_link_creation_order()`, computed together
 /// because both read the same `Link Info` message.
@@ -6647,7 +6623,9 @@ impl Hdf5Reader {
         }
         let only = Self::read_object_header_full(&self.handle, &self.meta, addr)
             .ok()
-            .and_then(|(header, format)| header_nlink(&self.handle, addr, &header, format))
+            .and_then(|(header, format)| {
+                crate::io::object_header_io::link_count(&self.handle, &header, format, addr).ok()
+            })
             == Some(1);
         let first = || {
             self.names(disk)
@@ -7143,7 +7121,8 @@ impl Hdf5Reader {
         if let Some(path) = disk.group_path(addr) {
             return path;
         }
-        let path = if header_nlink(&self.handle, addr, header, format) == Some(1) {
+        let nlink = crate::io::object_header_io::link_count(&self.handle, header, format, addr);
+        let path = if nlink.ok() == Some(1) {
             link.to_string()
         } else {
             self.names(disk)
