@@ -283,6 +283,25 @@ mod tests {
     }
 
     #[test]
+    fn a_key_is_found_while_other_threads_grow_the_index() {
+        let map = FrozenMap::default();
+        std::thread::scope(|s| {
+            for t in 0..4 {
+                let map = &map;
+                s.spawn(move || {
+                    for i in 0..2000 {
+                        let key = format!("{t}/{i}");
+                        map.insert(key.clone(), i);
+                        assert_eq!(map.get(&key), Some(&i));
+                        assert_eq!(map.get(&format!("{t}/{}", i / 2)), Some(&(i / 2)));
+                    }
+                });
+            }
+        });
+        assert_eq!(map.keys().len(), 8000);
+    }
+
+    #[test]
     fn slots_give_back_what_was_pushed() {
         let slots = Slots::default();
         let at: Vec<usize> = (0..100).map(|i| slots.push(i * 3)).collect();
