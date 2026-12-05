@@ -359,6 +359,25 @@ impl FilterPipeline {
         })
     }
 
+    /// [`blosc`](Self::blosc) compressing each chunk with c-blosc's forced
+    /// `blocksize`, as `BloscCompressCtx::blocksize` does; 0 is
+    /// [`blosc`](Self::blosc) itself. The size goes in cd slot 7, which
+    /// hdf5plugin's filter neither sets nor reads (blosc_filter.c:163-181):
+    /// it only steers this crate's writes, and every frame records the block
+    /// size it was written with.
+    pub fn blosc_with_blocksize(
+        compressor: BloscCompressor,
+        level: u32,
+        shuffle: BloscShuffle,
+        blocksize: u32,
+    ) -> Option<Self> {
+        let mut pipeline = Self::blosc(compressor, level, shuffle)?;
+        if blocksize != 0 {
+            pipeline.filters[0].cd_values.push(blocksize);
+        }
+        Some(pipeline)
+    }
+
     /// Create a pipeline with a single Blosc2 filter (registered filter
     /// 32026): what `hdf5plugin.Blosc2(cname, clevel, filters)` appends
     /// (src/hdf5plugin/_filters.py:259-272, hdf5plugin v6.0.0). The type
@@ -2849,6 +2868,9 @@ const BLOSC_MIN_BUFFERSIZE: usize = 128;
 const BLOSC_MAX_SPLITS: usize = 16;
 #[cfg(feature = "blosc")]
 const BLOSC_L1: usize = 32 * 1024;
+/// The largest block a forced size is clamped to (blosc.h:47).
+#[cfg(feature = "blosc")]
+const BLOSC_MAX_BLOCKSIZE: usize = (i32::MAX as usize - BLOSC_MAX_TYPESIZE * 4) / 3;
 
 /// The smallest frames whose blocks the filter gives the pool: below these,
 /// entering it cost more than it saved (blosclz/lz4/zstd, 4 and 24 threads).
@@ -2926,14 +2948,24 @@ fn blosc_compformat(compcode: u32) -> FormatResult<u8> {
     }
 }
 
-/// `compute_blocksize` without a forced block size.
+/// `compute_blocksize`, `forced` 0 choosing the size: a forced one is
+/// clamped to 128 B..`BLOSC_MAX_BLOCKSIZE` and then split, capped and
+/// rounded as a chosen one is.
 #[cfg(feature = "blosc")]
-fn blosc_blocksize(compcode: u32, clevel: u32, typesize: usize, nbytes: usize) -> usize {
+fn blosc_blocksize(
+    compcode: u32,
+    clevel: u32,
+    typesize: usize,
+    nbytes: usize,
+    forced: usize,
+) -> usize {
     if nbytes < typesize {
         return 1;
     }
     let mut blocksize = nbytes;
-    if nbytes >= BLOSC_L1 {
+    if forced != 0 {
+        blocksize = forced.clamp(BLOSC_MIN_BUFFERSIZE, BLOSC_MAX_BLOCKSIZE);
+    } else if nbytes >= BLOSC_L1 {
         // The high-ratio codecs get blocks twice as large, four times at 9.
         let hcr = matches!(compcode, BLOSC_LZ4HC | BLOSC_ZLIB | BLOSC_ZSTD);
         let base = if hcr { 2 * BLOSC_L1 } else { BLOSC_L1 };
@@ -3574,12 +3606,16 @@ struct BloscCompress {
     doshuffle: u32,
     typesize: usize,
     compcode: u32,
+    /// `blocksize`: 0 lets the frame choose it.
+    forced_blocksize: usize,
 }
 
 #[cfg(feature = "blosc")]
 impl BloscCompress {
     /// The blosc filter's: slot 2 is the type size; clevel, shuffle and
-    /// compressor are optional.
+    /// compressor are optional, and so is the forced block size in slot 7,
+    /// which this crate's [`FilterPipeline::blosc_with_blocksize`] writes
+    /// and blosc_filter.c, reading up to slot 6, never sees.
     fn of(filter: &Filter) -> Self {
         let cd = &filter.cd_values;
         Self {
@@ -3587,6 +3623,7 @@ impl BloscCompress {
             doshuffle: cd.get(5).copied().unwrap_or(1),
             typesize: cd.get(2).copied().unwrap_or(1) as usize,
             compcode: cd.get(6).copied().unwrap_or(BLOSC_BLOSCLZ),
+            forced_blocksize: cd.get(7).copied().unwrap_or(0) as usize,
         }
     }
 
@@ -3598,6 +3635,7 @@ impl BloscCompress {
             doshuffle,
             typesize,
             compcode,
+            forced_blocksize,
         } = *self;
         let compformat = blosc_compformat(compcode)?;
         let bad = |what: String| FormatError::InvalidData(format!("blosc compress: {what}"));
@@ -3619,7 +3657,7 @@ impl BloscCompress {
         } else {
             typesize
         };
-        let blocksize = blosc_blocksize(compcode, clevel, typesize, nbytes);
+        let blocksize = blosc_blocksize(compcode, clevel, typesize, nbytes, forced_blocksize);
         let mut flags = compformat << 5;
         if clevel == 0 || nbytes < BLOSC_MIN_BUFFERSIZE {
             flags |= BLOSC_MEMCPYED;
@@ -3657,23 +3695,59 @@ pub fn blosc_compress_ctx(
     compressor: BloscCompressor,
     numinternalthreads: usize,
 ) -> crate::Result<Vec<u8>> {
-    let threads = BloscThreads::ctx(numinternalthreads)?;
-    let p = BloscCompress {
+    BloscCompressCtx {
         clevel,
-        doshuffle: shuffle as u32,
+        shuffle,
         typesize,
-        compcode: compressor as u32,
+        compressor,
+        blocksize: 0,
+        numinternalthreads,
     }
-    .params(src.len())?;
-    let mut out = Vec::new();
-    // SAFETY: the frame's header, bstarts and streams are stored to up to
-    // the length it returns, each stream's by the codec that reports it.
-    unsafe {
-        append_defined(&mut out, destsize.min(p.max_frame_len()), |w| {
-            blosc_compress_frame_into(p, threads, src, w)
-        })
-    }?;
-    Ok(out)
+    .compress(src, destsize)
+}
+
+/// The arguments of c-blosc 1.x's `blosc_compress_ctx` besides its buffers,
+/// `blocksize` included, which [`blosc_compress_ctx`] leaves 0.
+#[cfg(feature = "blosc")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BloscCompressCtx {
+    pub clevel: u32,
+    pub shuffle: BloscShuffle,
+    pub typesize: usize,
+    pub compressor: BloscCompressor,
+    /// 0 chooses the block size as [`blosc_compress_ctx`] does; any other is
+    /// clamped to 128 B up to `BLOSC_MAX_BLOCKSIZE`, then enlarged for a
+    /// codec that splits its blocks, cut to the buffer and rounded down to
+    /// whole elements, as `compute_blocksize` treats a forced size
+    /// (blosc.c:978-1059, c-blosc 1.21.6).
+    pub blocksize: usize,
+    pub numinternalthreads: usize,
+}
+
+#[cfg(feature = "blosc")]
+impl BloscCompressCtx {
+    /// `blosc_compress_ctx`: `src` as a frame of at most `destsize` bytes,
+    /// with the errors [`blosc_compress_ctx`] returns.
+    pub fn compress(&self, src: &[u8], destsize: usize) -> crate::Result<Vec<u8>> {
+        let threads = BloscThreads::ctx(self.numinternalthreads)?;
+        let p = BloscCompress {
+            clevel: self.clevel,
+            doshuffle: self.shuffle as u32,
+            typesize: self.typesize,
+            compcode: self.compressor as u32,
+            forced_blocksize: self.blocksize,
+        }
+        .params(src.len())?;
+        let mut out = Vec::new();
+        // SAFETY: the frame's header, bstarts and streams are stored to up to
+        // the length it returns, each stream's by the codec that reports it.
+        unsafe {
+            append_defined(&mut out, destsize.min(p.max_frame_len()), |w| {
+                blosc_compress_frame_into(p, threads, src, w)
+            })
+        }?;
+        Ok(out)
+    }
 }
 
 /// c-blosc 1.x's `blosc_decompress_ctx`, `destsize` being `dest.len()`: the
