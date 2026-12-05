@@ -12492,6 +12492,41 @@ mod tests {
             assert_eq!(reads.len(), if shared { 1 } else { 16 }, "gap {gap}");
         }
     }
+
+    /// A column one element wide is gathered out of whole chunks and sieve
+    /// windows, as libhdf5 gathers it (H5Dchunk.c:2891, H5Dcontig.c:1034 at
+    /// eeba6ab8): a read or a call per window or row of the selection, rows of
+    /// 64 elements or more here, never one per element
+    /// (`tests/fixtures/gen_strided_column_reads.py`).
+    #[test]
+    fn a_column_reads_without_per_element_work() {
+        use crate::io::hyperslab::walk_calls;
+        let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures/strided_column_reads.h5");
+        let r = Hdf5Reader::open(&path).unwrap();
+        let xyz: Vec<u8> = (0..6144u64)
+            .flat_map(|i| ((3 * i + 1) as f64).to_le_bytes())
+            .collect();
+        let rgb: Vec<u8> = (0..128 * 128u64)
+            .map(|i| ((3 * i + 1) % 251) as u8)
+            .collect();
+        for (name, starts, counts, want) in [
+            ("xyz", &[0, 1][..], &[6144, 1][..], &xyz),
+            ("xyz_contig", &[0, 1], &[6144, 1], &xyz),
+            ("rgb", &[0, 0, 1], &[128, 128, 1], &rgb),
+        ] {
+            let elements: u64 = counts.iter().product();
+            let (reads, calls) = (r.handle.reads(), walk_calls());
+            let column = r.read_slice(name, starts, counts).unwrap();
+            let (reads, calls) = (r.handle.reads() - reads, walk_calls() - calls);
+            assert_eq!(&column, want, "{name}");
+            let gathered = 1..=elements / 8;
+            assert!(
+                gathered.contains(&reads) && gathered.contains(&calls),
+                "{name}: {reads} reads and {calls} calls for {elements} elements"
+            );
+        }
+    }
 }
 
 #[cfg(test)]

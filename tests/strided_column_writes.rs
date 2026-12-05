@@ -1,17 +1,12 @@
-//! A column one element wide writes through sieve windows of contiguous
-//! storage and is patched into whole chunks, as libhdf5 does
-//! (H5Dcontig.c:1293, H5Dchunk.c:3234 at eeba6ab8), not by a write or a call
-//! per element. Each column write is timed against reading the whole
-//! dataset, putting the column in and writing it all back, which moves the
-//! same stored bytes and copies the same elements; a write per element makes
-//! the contiguous column writes nine to twelve times slower than that
-//! (`fixtures/gen_strided_column_writes.py` times libhdf5's). Every file is
-//! read back by libhdf5 1.14.6 and 2.0 where they are installed.
+//! A column one element wide written into every layout lands where writing
+//! the whole dataset with the column put in would put it, and libhdf5 1.14.6
+//! and 2.0 read every file back where they are installed. That the write
+//! does no per-element work is counted by
+//! `a_column_writes_without_per_element_work` in `src/io/writer.rs`.
 
 pub mod common;
 
 use std::path::{Path, PathBuf};
-use std::time::Instant;
 
 use rust_hdf5::H5File;
 
@@ -37,29 +32,6 @@ impl Drop for Scratch {
             let _ = std::fs::remove_file(path);
         }
     }
-}
-
-/// The best of 15 alternating runs of `column` and of `whole`, in seconds.
-fn best_pair(mut column: impl FnMut(), mut whole: impl FnMut()) -> (f64, f64) {
-    let (mut c, mut w) = (f64::MAX, f64::MAX);
-    for _ in 0..15 {
-        let at = Instant::now();
-        column();
-        c = c.min(at.elapsed().as_secs_f64());
-        let at = Instant::now();
-        whole();
-        w = w.min(at.elapsed().as_secs_f64());
-    }
-    (c, w)
-}
-
-fn assert_like_whole(what: &str, (column, whole): (f64, f64)) {
-    assert!(
-        column <= 3.0 * whole,
-        "{what}: {:.3} ms, the whole read, patch and write {:.3} ms",
-        column * 1e3,
-        whole * 1e3
-    );
 }
 
 /// Each dataset's sum and the sum of its column or channel 1, as libhdf5
@@ -88,7 +60,7 @@ fn with_column<T: Copy>(whole: &[T], column: &[T]) -> Vec<T> {
 }
 
 #[test]
-fn a_column_writes_like_the_whole_dataset() {
+fn a_column_writes_into_every_layout() {
     let mut scratch = Scratch(Vec::new());
     let path = scratch.path("file", "h5");
     std::fs::copy(FIXTURE, &path).unwrap();
@@ -121,20 +93,8 @@ fn a_column_writes_like_the_whole_dataset() {
 
     for name in ["xyz", "xyz_contig", "xyz_external"] {
         let ds = f.dataset(name).unwrap();
-        let write_column = || ds.write_slice::<f64>(&[0, 1], &[6144, 1], &column).unwrap();
-        let patch_whole = || {
-            let stored = ds.read_raw::<f64>().unwrap();
-            ds.write_raw(&with_column(&stored, &column)).unwrap()
-        };
         ds.write_raw(&whole).unwrap();
-        if name != "xyz_external" {
-            assert_like_whole(
-                &format!("{name} [:, 1:2]"),
-                best_pair(write_column, patch_whole),
-            );
-        }
-        ds.write_raw(&whole).unwrap();
-        write_column();
+        ds.write_slice::<f64>(&[0, 1], &[6144, 1], &column).unwrap();
         assert_eq!(
             ds.read_raw::<f64>().unwrap(),
             with_column(&whole, &column),
@@ -151,20 +111,9 @@ fn a_column_writes_like_the_whole_dataset() {
     );
     for name in ["rgb", "rgb_contig"] {
         let ds = f.dataset(name).unwrap();
-        let write_channel = || {
-            ds.write_slice::<u8>(&[0, 0, 1], &[128, 128, 1], &channel)
-                .unwrap()
-        };
-        let patch_whole = || {
-            let stored = ds.read_raw::<u8>().unwrap();
-            ds.write_raw(&with_column(&stored, &channel)).unwrap()
-        };
-        assert_like_whole(
-            &format!("{name} [:, :, 1:2]"),
-            best_pair(write_channel, patch_whole),
-        );
         ds.write_raw(&rgb).unwrap();
-        write_channel();
+        ds.write_slice::<u8>(&[0, 0, 1], &[128, 128, 1], &channel)
+            .unwrap();
         assert_eq!(
             ds.read_raw::<u8>().unwrap(),
             with_column(&rgb, &channel),

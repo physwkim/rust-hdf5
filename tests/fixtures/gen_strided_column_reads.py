@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Generate the fixture of `tests/strided_column_reads.rs`: datasets whose
-selected columns are one element wide, so every run of a column read is one
-element, which libhdf5 gathers out of whole chunks and sieve windows
-(H5Dchunk.c:2891, H5Dcontig.c:1034 at eeba6ab8).
+"""Generate the fixture of `a_column_reads_without_per_element_work` in
+`src/io/reader.rs`: datasets whose selected columns are one element wide, so
+every run of a column read is one element, which libhdf5 gathers out of whole
+chunks and sieve windows (H5Dchunk.c:2891, H5Dcontig.c:1034 at eeba6ab8).
 
   strided_column_reads.h5 (made by libhdf5, no filter):
     xyz         f8 (6144, 3),     chunks (1024, 3),  element i holds i

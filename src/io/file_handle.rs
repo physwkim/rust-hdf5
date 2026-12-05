@@ -171,6 +171,9 @@ pub struct FileHandle {
     read_attempts: std::sync::atomic::AtomicU32,
     #[cfg(test)]
     writes: std::sync::atomic::AtomicU64,
+    /// Reads issued and lends served.
+    #[cfg(test)]
+    reads: std::sync::atomic::AtomicU64,
 }
 
 /// Where a [`FileHandle`]'s bytes come from — the one place that decides, so
@@ -825,12 +828,19 @@ impl FileHandle {
             read_attempts: NonZeroU32::MIN.get().into(),
             #[cfg(test)]
             writes: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            reads: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
     #[cfg(test)]
     pub(crate) fn writes(&self) -> u64 {
         self.writes.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reads(&self) -> u64 {
+        self.reads.load(Ordering::Relaxed)
     }
 
     /// Holds no lock of its own (this handle's outlives it) and reads by
@@ -1067,6 +1077,8 @@ impl FileHandle {
             if addr + HDF5_SIGNATURE.len() as u64 <= file_len {
                 // SAFETY: a read stores only bytes.
                 let room = unsafe { Byte::as_uninit(&mut buf) };
+                #[cfg(test)]
+                self.reads.fetch_add(1, Ordering::Relaxed);
                 self.source
                     .read_exact_into(&self.file, addr, room, ReadDst::Fresh, false)?;
                 if buf == HDF5_SIGNATURE {
@@ -1211,6 +1223,8 @@ impl FileHandle {
                 }
             }
         }
+        #[cfg(test)]
+        self.reads.fetch_add(1, Ordering::Relaxed);
         self.source
             .read_vec(&self.file, start, buf_len, self.alloc.zero_fills())
     }
@@ -1249,6 +1263,8 @@ impl FileHandle {
         if let Some(eoa) = self.alloc.reads() {
             within_eoa(at, buf.len() as u64, eoa)?;
         }
+        #[cfg(test)]
+        self.reads.fetch_add(1, Ordering::Relaxed);
         self.source
             .read_exact_into(&self.file, at, buf, dst, self.alloc.zero_fills())
     }
@@ -1270,7 +1286,12 @@ impl FileHandle {
         if let Some(eoa) = self.alloc.reads() {
             within_eoa(at, len, eoa).ok()?;
         }
-        self.source.lend(at, len, piece, dst)
+        let lent = self.source.lend(at, len, piece, dst);
+        #[cfg(test)]
+        if lent.is_some() {
+            self.reads.fetch_add(1, Ordering::Relaxed);
+        }
+        lent
     }
 
     /// Read up to `max_len` bytes starting at the given byte offset, as
@@ -1293,6 +1314,8 @@ impl FileHandle {
             Allocation::Unbound => Some(self.source.len(&self.file)?),
         };
         let len = end.map_or(max_len, |end| max_len.min(end.saturating_sub(start)));
+        #[cfg(test)]
+        self.reads.fetch_add(1, Ordering::Relaxed);
         self.source
             .read_vec_upto(&self.file, start, buffer_len(len)?, self.alloc.zero_fills())
     }
@@ -1331,6 +1354,8 @@ impl FileHandle {
             None => self.source.len(&self.file)?,
         };
         let len = (initial as u64).min(end.saturating_sub(start)) as usize;
+        #[cfg(test)]
+        self.reads.fetch_add(1, Ordering::Relaxed);
         let mut image =
             self.source
                 .read_vec_upto(&self.file, start, len, self.alloc.zero_fills())?;

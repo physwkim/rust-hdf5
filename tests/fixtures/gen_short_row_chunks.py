@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Generate the fixture of `tests/short_row_chunks.rs`: chunked datasets whose
-innermost rows are short, each beside a twin holding the same bytes in rows
-as wide as the short one's chunk rows, so a chunk of either copies to and
-from a buffer as the same runs once trailing dimensions whole in both join
-(H5Shyper.c:609-618 at eeba6ab8).
+"""Generate the fixture of `short_rows_copy_in_as_few_runs_as_wide_rows` in
+`src/io/hyperslab.rs`: chunked datasets whose innermost rows are short, each
+beside a twin holding the same bytes in rows as wide as the short one's chunk
+rows, so a chunk of either copies to and from a buffer as the same runs once
+trailing dimensions whole in both join (H5Shyper.c:609-618 at eeba6ab8).
 
   short_row_chunks.h5 (made by libhdf5, no filter):
     rgb       u8 (128, 256, 3), chunks (64, 64, 3), element i holds i % 251
