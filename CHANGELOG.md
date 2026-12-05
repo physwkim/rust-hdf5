@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.8.3
+
+### Changed
+
+- Opening a file reads no groups. A path reads the groups it crosses
+  when it first reaches them, finding each name in its group's
+  symbol-table B-tree or dense name index, as libhdf5's `H5G_traverse`
+  and `H5G__obj_lookup` do; listings, whole-file walks and
+  reference-name lookups still read what they cover. Opening a
+  10,000-group file and reading one dataset takes 24 µs instead of
+  67 ms.
+- A SWMR reader reads a dataset's header when a path first reaches it,
+  so a dataset first opened after the writer extended it reports the
+  extended shape without `refresh`, as `H5Dopen` does; 0.8.2 reported
+  the shape the file had when it was opened.
+- Raw data of 2048 bytes or more starts past the file's first 2048-byte
+  metadata block, where libhdf5's metadata aggregator leaves it, instead
+  of right after the superblock, and a 512 MiB contiguous write is 5%
+  faster there. New files are laid out differently from 0.8.2's; both
+  versions and libhdf5 read either.
+- Deleting a group or dataset updates its parent's link count instead
+  of listing the parent again: deleting 10,000 groups takes 0.17 s
+  instead of 21 s.
+- A chunked, filtered `write_raw` or `write_slice` encodes the chunks
+  it leaves cached in the same parallel wave as the ones it evicts, so
+  its last chunk no longer encodes alone: 16 threads write 8 MiB
+  shuffle+deflate chunks in 259 ms instead of 365 ms.
+- On Linux, a read of 32 MiB or more into fresh memory faults its pages
+  in before the read fills them, which cuts a 512 MiB contiguous read
+  by 12%.
+- zstd chunks (the zstd, bitshuffle-zstd and Blosc zstd filters) decode
+  with rust-zstd 0.4.2's `Decompressor::decompress_to_slice`, which
+  writes the output directly rather than through the decoder's window,
+  so a one-core zstd read is 7% faster. rust-zstd 0.4.2 is now the
+  minimum.
+
+### Fixed
+
+- Deleting a group no longer drops a link of a subgroup that stays
+  reachable through a link not named in UTF-8, and closing such a file
+  in the earliest format no longer loops forever. libhdf5 removes a
+  group's links only when it frees that group (`H5O_link_delete`).
+
 ## 0.8.2
 
 ### Added
