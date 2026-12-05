@@ -384,7 +384,6 @@ impl ReadSource {
     /// there otherwise.
     fn read_vec(&self, file: &File, at: u64, len: usize, zeros: bool) -> std::io::Result<Vec<u8>> {
         read_new(len, |buf| {
-            populate(buf);
             self.read_exact_into(file, at, buf, ReadDst::Fresh, zeros)?;
             Ok(len)
         })
@@ -445,7 +444,9 @@ impl ReadSource {
             Byte::copy_in(buf, bytes);
             return Ok(buf.len());
         }
-        let _ = dst;
+        if dst == ReadDst::Fresh {
+            populate(buf);
+        }
         let read = pread_upto(file, at, buf)?;
         if !zeros {
             return Ok(read);
@@ -568,11 +569,13 @@ fn read_new(
 #[cfg(target_os = "linux")]
 const POPULATE_MIN: usize = 32 << 20;
 
-/// Fault in the pages of `buf`, a buffer just allocated for a read to fill,
-/// before the read stores to it: one `madvise` instead of a page fault per
-/// page inside the kernel's copy.
+/// Fault in the pages of `buf`, fresh room this thread's read is about to
+/// fill, before the read stores to it: one `madvise` instead of a page fault
+/// per page inside the kernel's copy. Only the filler of a region may do it:
+/// populating a whole image from the calling thread serializes the faults
+/// that parallel decode workers otherwise take side by side.
 #[cfg(target_os = "linux")]
-pub(crate) fn populate(buf: &mut [MaybeUninit<u8>]) {
+fn populate(buf: &mut [MaybeUninit<u8>]) {
     // The largest page arm64 and ppc64 use, so both ends are page boundaries
     // under any of their page sizes.
     const ALIGN: usize = 64 << 10;
@@ -596,7 +599,7 @@ pub(crate) fn populate(buf: &mut [MaybeUninit<u8>]) {
 }
 
 #[cfg(not(target_os = "linux"))]
-pub(crate) fn populate(_: &mut [MaybeUninit<u8>]) {}
+fn populate(_: &mut [MaybeUninit<u8>]) {}
 
 /// Upper bound on the buffered range, as `H5F_ACCUM_MAX_SIZE` bounds
 /// libhdf5's accumulator.

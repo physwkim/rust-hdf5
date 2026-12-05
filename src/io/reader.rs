@@ -3559,7 +3559,6 @@ where
     // SAFETY: the `count` elements of room `try_reserve_exact` made are
     // `bytes` bytes, and a `MaybeUninit<u8>` asks nothing of its byte.
     let image = unsafe { std::slice::from_raw_parts_mut(room.as_mut_ptr().cast(), bytes) };
-    crate::io::file_handle::populate(image);
     define(image)?;
     // SAFETY: `define` stored to every byte before returning `Ok`, its
     // contract, and every byte pattern is a `T`, the caller's. A `define`

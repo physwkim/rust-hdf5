@@ -88,9 +88,11 @@ Writing prefers an in-page offset of 1024 or more; the read prefers 256 or
 less only because it takes a page fault per page inside the kernel's copy.
 Faulting the buffer in first with one `madvise(MADV_POPULATE_WRITE)` takes
 those faults out of the copy: the read gets faster, and at 2048 it is no
-slower than at 48 (table below). `file_handle::populate` does that for a new
-read buffer of 32 MiB or more, below which the allocator may hand back
-pages that are already present.
+slower than at 48 (table below). A positioned read into fresh room of
+32 MiB or more does that first, on the thread that reads
+(`file_handle::populate`); below that the allocator may hand back pages that
+are already present. A parallel decode leaves each worker to fault in the
+part of the output it writes, which measured faster than populating it.
 
 ## Against libhdf5
 
