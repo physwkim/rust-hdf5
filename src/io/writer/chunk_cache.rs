@@ -223,6 +223,12 @@ struct Outgoing {
 /// An image's stored bytes and filter mask, as its pipeline encoded it.
 type Encoded = (Vec<u8>, u32);
 
+/// What `encode_chunk_images` encoded: each image's, and the pack's.
+type Wave = (
+    Vec<Option<IoResult<Encoded>>>,
+    Option<Vec<IoResult<Encoded>>>,
+);
+
 /// One dataset's cache. Every method is a step of `H5D__chunk_lock`,
 /// `H5D__chunk_unlock`, `H5D__chunk_cache_prune` or
 /// `H5D__chunk_update_cache`; none writes the file.
@@ -1092,26 +1098,26 @@ fn patch_held<F: FnOnce(&mut [u8]) -> IoResult<()>>(
 /// made as [`Hdf5Writer::write_chunks_batch_inner`] makes a batch's; `None`
 /// for a packed image, for an image stored raw, and for all of them when
 /// fewer than two are encoded. Each of `pack` is encoded too, in the same
-/// wave: one wave on the pool, however the images split between the two.
+/// wave, when the wave encodes one of `images`; `None` for them otherwise.
 #[cfg(feature = "parallel")]
 fn encode_chunk_images<'a>(
     images: &[(&[u64], Stored<'a>)],
     pipeline: Option<&FilterPipeline>,
     filtered: &[bool],
     pack: &[&[u8]],
-) -> (Vec<Option<IoResult<Encoded>>>, Vec<IoResult<Encoded>>) {
+) -> Wave {
     let encoded = |(image, &f): (&(&[u64], Stored<'a>), &bool)| match image.1 {
         Stored::Image(image) if f => Some(image),
         _ => None,
     };
     let none = || images.iter().map(|_| None).collect();
     let Some(pipeline) = pipeline else {
-        return (none(), Vec::new());
+        return (none(), None);
     };
     let mut encode: Vec<&[u8]> = images.iter().zip(filtered).filter_map(encoded).collect();
     let n = encode.len();
-    if n + pack.len() < 2 {
-        return (none(), encode_each(pipeline, pack));
+    if n == 0 || n + pack.len() < 2 {
+        return (none(), None);
     }
     encode.extend_from_slice(pack);
     let mut stored = encode_each(pipeline, &encode);
@@ -1120,18 +1126,17 @@ fn encode_chunk_images<'a>(
     let stored = (images.iter().zip(filtered))
         .map(|i| encoded(i).and_then(|_| stored.next()))
         .collect();
-    (stored, packed)
+    (stored, Some(packed))
 }
 
 #[cfg(not(feature = "parallel"))]
 fn encode_chunk_images(
     images: &[(&[u64], Stored<'_>)],
-    pipeline: Option<&FilterPipeline>,
+    _pipeline: Option<&FilterPipeline>,
     _filtered: &[bool],
-    pack: &[&[u8]],
-) -> (Vec<Option<IoResult<Encoded>>>, Vec<IoResult<Encoded>>) {
-    let packed = pipeline.map_or_else(Vec::new, |p| encode_each(p, pack));
-    (images.iter().map(|_| None).collect(), packed)
+    _pack: &[&[u8]],
+) -> Wave {
+    (images.iter().map(|_| None).collect(), None)
 }
 
 /// Each of `images` encoded through `pipeline`, each on its own; in parallel
@@ -1419,7 +1424,9 @@ impl Hdf5Writer {
     /// it was packed while the chunk's pipeline is the one that packed it, and
     /// opened and stored as an image otherwise. Each is stored or fails on
     /// its own, as `H5D__chunk_flush` flushes each entry (:3697-3701).
-    /// Returns, too, each of `pack` encoded in the same wave, stored nowhere.
+    /// Returns, too, each of `pack` encoded, stored nowhere: in the wave that
+    /// encodes `images` when one does, and otherwise after they are placed,
+    /// where its buffers reuse the ones their encodes let go.
     fn store_chunk_images(
         &self,
         index: usize,
@@ -1477,6 +1484,9 @@ impl Hdf5Writer {
             cell.cache().storing = false;
             results.push(stored);
         }
+        let packed = packed.unwrap_or_else(|| {
+            pipeline.map_or_else(Vec::new, |pipeline| encode_each(&pipeline, pack))
+        });
         (results, packed)
     }
 
