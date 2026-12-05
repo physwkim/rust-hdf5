@@ -23,16 +23,20 @@ fn locate(slot: usize) -> (usize, usize) {
     (k, slot - FIRST * ((1 << k) - 1))
 }
 
-/// Values by position, each set once.
+type Chunks<T> = [OnceLock<Box<[OnceLock<T>]>>; CHUNKS];
+
+/// Values by position, each set once. The chunk table is allocated at the
+/// first push: a reader holds many of these, most of them empty, and moves
+/// them as it is built.
 pub(crate) struct Slots<T> {
-    chunks: [OnceLock<Box<[OnceLock<T>]>>; CHUNKS],
+    chunks: OnceLock<Box<Chunks<T>>>,
     len: AtomicUsize,
 }
 
 impl<T> Default for Slots<T> {
     fn default() -> Self {
         Self {
-            chunks: std::array::from_fn(|_| OnceLock::new()),
+            chunks: OnceLock::new(),
             len: AtomicUsize::new(0),
         }
     }
@@ -41,7 +45,10 @@ impl<T> Default for Slots<T> {
 impl<T> Slots<T> {
     fn cell(&self, slot: usize) -> &OnceLock<T> {
         let (k, i) = locate(slot);
-        &self.chunks[k].get_or_init(|| (0..FIRST << k).map(|_| OnceLock::new()).collect())[i]
+        let chunks = self
+            .chunks
+            .get_or_init(|| Box::new(std::array::from_fn(|_| OnceLock::new())));
+        &chunks[k].get_or_init(|| (0..FIRST << k).map(|_| OnceLock::new()).collect())[i]
     }
 
     /// Puts `value` in the next cell; its position.
@@ -55,12 +62,17 @@ impl<T> Slots<T> {
 
     pub(crate) fn get(&self, slot: usize) -> Option<&T> {
         let (k, i) = locate(slot);
-        self.chunks.get(k)?.get()?.get(i)?.get()
+        self.chunks.get()?.get(k)?.get()?.get(i)?.get()
     }
 
     pub(crate) fn get_mut(&mut self, slot: usize) -> Option<&mut T> {
         let (k, i) = locate(slot);
-        self.chunks.get_mut(k)?.get_mut()?.get_mut(i)?.get_mut()
+        self.chunks
+            .get_mut()?
+            .get_mut(k)?
+            .get_mut()?
+            .get_mut(i)?
+            .get_mut()
     }
 
     /// How many cells were handed out.
@@ -70,7 +82,9 @@ impl<T> Slots<T> {
 
     pub(crate) fn into_values(self) -> impl Iterator<Item = T> {
         self.chunks
+            .into_inner()
             .into_iter()
+            .flat_map(|chunks| *chunks)
             .filter_map(OnceLock::into_inner)
             .flat_map(|chunk| {
                 chunk
