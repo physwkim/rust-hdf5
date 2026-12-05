@@ -18580,11 +18580,8 @@ impl Hdf5Writer {
         });
         // What the call evicted goes out before it returns, whatever else
         // it did: a later call never meets it waiting.
-        let drained = self.store_waiting(index, Some(&call));
+        let drained = self.end_write_call(index, &call, written.is_ok());
         let written = written.and(drained);
-        if written.is_ok() {
-            self.pack_lent(index, &call);
-        }
         drop(lending);
         written
     }
