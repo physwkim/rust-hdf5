@@ -3563,16 +3563,29 @@ impl BloscCodecs {
 /// The blosc filter's compress (blosc_filter.c): `blosc_compress_ctx` with
 /// room for the chunk's size alone, so a frame that does not shrink the
 /// chunk fails it. C fails a mandatory one's write, a defect not copied: it
-/// stores the MEMCPYED copy. More room would change frames C writes, as
-/// Snappy refuses a stream short of its worst case.
+/// stores the MEMCPYED copy. The room shapes the frame, as Snappy refuses a
+/// stream short of its worst case, so it is C's whatever `out` holds: a
+/// shorter `out` takes the frame compressed apart.
 #[cfg(feature = "blosc")]
 fn blosc_filter_compress_into<B: Byte>(
     data: &[u8],
     filter: &Filter,
     out: &mut [B],
 ) -> FormatResult<usize> {
+    let room = data.len();
+    if out.len() < room {
+        let frame = blosc_compress(data, filter)?;
+        let available = out.len();
+        let dst = out
+            .get_mut(..frame.len())
+            .ok_or(FormatError::BufferTooShort {
+                needed: frame.len(),
+                available,
+            })?;
+        B::copy_in(dst, &frame);
+        return Ok(frame.len());
+    }
     let mut p = BloscCompress::of(filter).params(data.len())?;
-    let room = out.len().min(data.len());
     match blosc_compress_frame_into(p, BloscThreads::Pool, data, &mut out[..room]) {
         Err(FormatError::BufferTooShort { .. }) if filter.flags & FLAG_OPTIONAL == 0 => {
             p.frame.flags |= BLOSC_MEMCPYED;
@@ -6470,9 +6483,9 @@ mod tests {
         }
     }
 
-    /// `apply_filters_into` writes what `apply_filters` returns into a
-    /// destination with room to spare and refuses one a byte short of it,
-    /// blosc last or not.
+    /// `apply_filters_into` writes what `apply_filters` returns into any
+    /// destination that holds it, one of its length or with room to spare,
+    /// and refuses one a byte short, blosc last or not.
     #[cfg(feature = "blosc")]
     #[test]
     fn apply_filters_into_matches_apply_filters() {
@@ -6506,6 +6519,9 @@ mod tests {
                 };
                 let n = apply_filters_into(&pipeline, &input, &mut out).unwrap();
                 assert_eq!(&out[..n], &want[..], "cd {cd:?}");
+                let mut exact = vec![0u8; want.len()];
+                let n = apply_filters_into(&pipeline, &input, &mut exact).unwrap();
+                assert_eq!((n, &exact), (want.len(), &want), "cd {cd:?} exact");
                 let mut short = vec![0u8; want.len() - 1];
                 assert!(
                     matches!(
