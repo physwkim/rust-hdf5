@@ -77,10 +77,7 @@ fn corrupt_streams_return_stored_bytes() {
     }
     let mut x = 0x1234_5678u32;
     for p in &pipelines {
-        // Blosc1 BloscLZ does not shrink this input and refuses to grow it.
-        let Ok(c) = apply_filters(p, &d) else {
-            continue;
-        };
+        let c = apply_filters(p, &d).unwrap();
         let mut cases: Vec<Vec<u8>> = (0..c.len().min(40)).map(|l| c[..l].to_vec()).collect();
         for l in [c.len() - 1, c.len() / 2, c.len() * 3 / 4] {
             cases.push(c[..l].to_vec());
