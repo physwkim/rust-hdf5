@@ -979,7 +979,8 @@ pub fn apply_filters_masked(
 /// written — [`apply_filters`] with the last stage writing where the caller
 /// wants the chunk. Output that does not fit `out` is
 /// [`FormatError::BufferTooShort`], as `blosc_compress_ctx` refuses a short
-/// `destsize`; a blosc frame past `data.len()` fails as in [`apply_filters`].
+/// `destsize`; an optional blosc's frame past `data.len()` fails as in
+/// [`apply_filters`].
 pub fn apply_filters_into(
     pipeline: &FilterPipeline,
     data: &[u8],
@@ -3560,17 +3561,38 @@ impl BloscCodecs {
 }
 
 /// The blosc filter's compress (blosc_filter.c): `blosc_compress_ctx` with
-/// a destination no longer than the chunk, so a frame that does not shrink
-/// it fails the filter, for the pipeline to store an optional blosc's chunk
-/// unfiltered.
+/// room for the chunk's size alone, so a frame that does not shrink the
+/// chunk fails it. C fails a mandatory one's write, a defect not copied: it
+/// stores the MEMCPYED copy. The room shapes the frame, as Snappy refuses a
+/// stream short of its worst case, so it is C's whatever `out` holds: a
+/// shorter `out` takes the frame compressed apart.
 #[cfg(feature = "blosc")]
 fn blosc_filter_compress_into<B: Byte>(
     data: &[u8],
     filter: &Filter,
     out: &mut [B],
 ) -> FormatResult<usize> {
-    let room = out.len().min(data.len());
-    blosc_compress_into(data, filter, &mut out[..room])
+    let room = data.len();
+    if out.len() < room {
+        let frame = blosc_compress(data, filter)?;
+        let available = out.len();
+        let dst = out
+            .get_mut(..frame.len())
+            .ok_or(FormatError::BufferTooShort {
+                needed: frame.len(),
+                available,
+            })?;
+        B::copy_in(dst, &frame);
+        return Ok(frame.len());
+    }
+    let mut p = BloscCompress::of(filter).params(data.len())?;
+    match blosc_compress_frame_into(p, BloscThreads::Pool, data, &mut out[..room]) {
+        Err(FormatError::BufferTooShort { .. }) if filter.flags & FLAG_OPTIONAL == 0 => {
+            p.frame.flags |= BLOSC_MEMCPYED;
+            blosc_compress_frame_into(p, BloscThreads::Pool, data, out)
+        }
+        r => r,
+    }
 }
 
 #[cfg(feature = "blosc")]
@@ -3579,7 +3601,7 @@ fn blosc_compress(data: &[u8], filter: &Filter) -> FormatResult<Vec<u8>> {
     // SAFETY: the frame's header, bstarts and streams are stored to up to
     // the length it returns, each stream's by the codec that reports it.
     unsafe {
-        append_defined(&mut out, data.len(), |w| {
+        append_defined(&mut out, data.len() + BLOSC_MAX_OVERHEAD, |w| {
             blosc_filter_compress_into(data, filter, w)
         })
     }?;
@@ -3755,7 +3777,7 @@ pub fn blosc_decompress_ctx(
 /// `blosc_compress_ctx` into `out` (its `destsize` is `out.len()`),
 /// returning the frame's length. Where C returns 0 — the frame, compressed
 /// or MEMCPYED, does not fit — this is an error; `nbytes` + 16 always fits.
-#[cfg(feature = "blosc")]
+#[cfg(all(feature = "blosc", test))]
 fn blosc_compress_into<B: Byte>(
     data: &[u8],
     filter: &Filter,
@@ -6100,7 +6122,7 @@ mod tests {
 
     /// Every c-blosc 1.12.0 frame decodes, whole and into a short window,
     /// and so does this crate's frame of the same input. A MEMCPYED frame
-    /// does not shrink the chunk, so the filter fails it.
+    /// does not shrink the chunk, so a mandatory filter writes the copy.
     #[cfg(feature = "blosc")]
     #[test]
     fn blosc_frames_from_c_blosc_1_12() {
@@ -6140,7 +6162,11 @@ mod tests {
             let n = blosc_compress_into(&input, &pipeline.filters[0], &mut room).unwrap();
             let ours = &room[..n];
             if frame[2] & BLOSC_MEMCPYED != 0 {
-                assert!(apply_filters(&pipeline, &input).is_err(), "{ctx} filter");
+                assert_eq!(
+                    apply_filters(&pipeline, &input).unwrap(),
+                    ours,
+                    "{ctx} filter"
+                );
             }
             for f in [frame, ours] {
                 assert!(
@@ -6165,10 +6191,11 @@ mod tests {
 
     /// With C's `nbytes + 16` room, `blosc_compress_ctx` writes c-blosc
     /// 1.12.0's MEMCPYED frame for an input under 128 bytes, one at clevel 0
-    /// and noise, which the filter refuses as not shrinking the chunk; a
-    /// byte less room is C's 0. The header may differ in DONT_SPLIT alone:
-    /// 1.12.0 splits only BloscLZ and Snappy blocks, 1.21.6, whose rule this
-    /// crate follows, all but zstd's, and a MEMCPYED frame's reader ignores it.
+    /// and noise, which a mandatory filter writes and an optional one
+    /// refuses as not shrinking the chunk; a byte less room is C's 0. The
+    /// header may differ in DONT_SPLIT alone: 1.12.0 splits only BloscLZ
+    /// and Snappy blocks, 1.21.6, whose rule this crate follows, all but
+    /// zstd's, and a MEMCPYED frame's reader ignores it.
     #[cfg(feature = "blosc")]
     #[test]
     fn blosc_compress_ctx_writes_c_blosc_memcpyed_frames() {
@@ -6223,15 +6250,23 @@ mod tests {
                 "{ctx}"
             );
             assert!(compress(nbytes + BLOSC_MAX_OVERHEAD - 1).is_err(), "{ctx}");
-            let pipeline = FilterPipeline {
+            let pipeline = |flags| FilterPipeline {
                 filters: vec![Filter {
                     id: FILTER_BLOSC,
-                    flags: 0,
+                    flags,
                     cd_values: cd.clone(),
                     name: None,
                 }],
             };
-            assert!(apply_filters(&pipeline, &input).is_err(), "{ctx} filter");
+            assert_eq!(
+                apply_filters(&pipeline(FLAG_MANDATORY), &input).unwrap(),
+                ours,
+                "{ctx} mandatory filter"
+            );
+            assert!(
+                apply_filters(&pipeline(FLAG_OPTIONAL), &input).is_err(),
+                "{ctx} optional filter"
+            );
             cases.insert((cd[6], case));
         }
         let want: BTreeSet<_> = codes
@@ -6239,6 +6274,51 @@ mod tests {
             .flat_map(|&c| ["small", "clevel 0", "noise"].map(|case| (c, case)))
             .collect();
         assert_eq!(cases, want);
+    }
+
+    /// A mandatory blosc writes the frame an optional one does, C's, and the
+    /// MEMCPYED copy only where that fails. The sweep moves the room left
+    /// for Snappy's last stream across its worst case, where `nbytes + 16`
+    /// room would compress a stream C stores raw.
+    #[cfg(feature = "blosc")]
+    #[test]
+    fn a_mandatory_blosc_writes_c_frames() {
+        let nbytes = 16384;
+        let noise = blosc_fixture_input(1, nbytes, 4);
+        let smooth = blosc_fixture_input(0, nbytes, 4);
+        let filter = |flags| Filter {
+            id: FILTER_BLOSC,
+            flags,
+            cd_values: vec![2, 2, 4, nbytes as u32, 5, 0, BLOSC_SNAPPY],
+            name: None,
+        };
+        let pipeline = |flags| FilterPipeline {
+            filters: vec![filter(flags)],
+        };
+        let (mut kept, mut copied, mut wider) = (0, 0, 0);
+        for x in 0..4096 {
+            let mut input = noise[..8192].to_vec();
+            input.extend_from_slice(&smooth[8192..8192 + x]);
+            input.extend_from_slice(&noise[8192 + x..12288]);
+            input.extend_from_slice(&smooth[12288..]);
+            let got = apply_filters(&pipeline(FLAG_MANDATORY), &input).unwrap();
+            let Ok(c) = apply_filters(&pipeline(FLAG_OPTIONAL), &input) else {
+                assert_eq!(got.len(), nbytes + BLOSC_MAX_OVERHEAD, "x {x}");
+                assert_eq!(got[2] & BLOSC_MEMCPYED, BLOSC_MEMCPYED, "x {x}");
+                assert!(got[BLOSC_MAX_OVERHEAD..] == input[..], "x {x}");
+                copied += 1;
+                continue;
+            };
+            assert!(got == c, "x {x}");
+            kept += 1;
+            let mut room = vec![0u8; nbytes + BLOSC_MAX_OVERHEAD];
+            let n = blosc_compress_into(&input, &filter(FLAG_MANDATORY), &mut room).unwrap();
+            wider += usize::from(room[..n] != c[..]);
+        }
+        assert!(
+            kept > 0 && copied > 0 && wider > 0,
+            "{kept} {copied} {wider}"
+        );
     }
 
     /// `numinternalthreads` changes who runs the blocks, never the bytes:
@@ -6403,8 +6483,9 @@ mod tests {
         }
     }
 
-    /// `apply_filters_into` writes what `apply_filters` returns and refuses a
-    /// destination one byte short of it, blosc last or not.
+    /// `apply_filters_into` writes what `apply_filters` returns into any
+    /// destination that holds it, one of its length or with room to spare,
+    /// and refuses one a byte short, blosc last or not.
     #[cfg(feature = "blosc")]
     #[test]
     fn apply_filters_into_matches_apply_filters() {
@@ -6428,7 +6509,7 @@ mod tests {
             };
             for filters in [vec![blosc.clone()], vec![shuffle.clone(), blosc.clone()]] {
                 let pipeline = FilterPipeline { filters };
-                let mut out = vec![0u8; nbytes + 16];
+                let mut out = vec![0u8; 2 * nbytes + 16];
                 let Ok(want) = apply_filters(&pipeline, &input) else {
                     assert!(
                         apply_filters_into(&pipeline, &input, &mut out).is_err(),
@@ -6438,6 +6519,9 @@ mod tests {
                 };
                 let n = apply_filters_into(&pipeline, &input, &mut out).unwrap();
                 assert_eq!(&out[..n], &want[..], "cd {cd:?}");
+                let mut exact = vec![0u8; want.len()];
+                let n = apply_filters_into(&pipeline, &input, &mut exact).unwrap();
+                assert_eq!((n, &exact), (want.len(), &want), "cd {cd:?} exact");
                 let mut short = vec![0u8; want.len() - 1];
                 assert!(
                     matches!(
@@ -6448,17 +6532,39 @@ mod tests {
                 );
             }
         }
-        // A frame that does not shrink the chunk fails, whatever `out` holds.
-        let pipeline = FilterPipeline {
-            filters: vec![Filter {
-                id: FILTER_BLOSC,
-                flags: 0,
-                cd_values: vec![2, 2, 4, 4096, 5, 1, BLOSC_BLOSCLZ],
-                name: None,
-            }],
-        };
+        // A frame that does not shrink the chunk fails an optional filter
+        // and is stored MEMCPYED by a mandatory one, however large `out` is.
         let noise = blosc_fixture_input(1, 4096, 4);
-        assert!(apply_filters_into(&pipeline, &noise, &mut [0u8; 4096 + 16]).is_err());
+        let mut out = [0u8; 3 * 4096];
+        for compcode in 0..6 {
+            if blosc_compformat(compcode).is_err() {
+                continue;
+            }
+            for shuffle in 0..3 {
+                let pipeline = |flags| FilterPipeline {
+                    filters: vec![Filter {
+                        id: FILTER_BLOSC,
+                        flags,
+                        cd_values: vec![2, 2, 4, 4096, 5, shuffle, compcode],
+                        name: None,
+                    }],
+                };
+                let ctx = format!("compcode {compcode} shuffle {shuffle}");
+                assert!(
+                    apply_filters_into(&pipeline(FLAG_OPTIONAL), &noise, &mut out).is_err(),
+                    "{ctx}"
+                );
+                let want = apply_filters(&pipeline(FLAG_MANDATORY), &noise).unwrap();
+                let n = apply_filters_into(&pipeline(FLAG_MANDATORY), &noise, &mut out).unwrap();
+                assert_eq!(&out[..n], &want[..], "{ctx}");
+                assert_eq!(
+                    (n, out[2] & BLOSC_MEMCPYED),
+                    (4096 + 16, BLOSC_MEMCPYED),
+                    "{ctx}"
+                );
+                assert!(out[16..n] == noise[..], "{ctx}");
+            }
+        }
 
         // A last stage without its own encoder-into is copied in whole.
         let pipeline = FilterPipeline {

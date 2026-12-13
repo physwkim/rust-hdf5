@@ -213,7 +213,8 @@ fn a_failing_mandatory_filter_fails_the_flush() {
 
 /// The lzf, szip and blosc filters offer their compressor only the chunk's
 /// own size, so a chunk that does not shrink fails them; libhdf5 with
-/// hdf5plugin stores it raw under an optional one.
+/// hdf5plugin stores it raw under an optional one. A mandatory blosc, whose
+/// write libhdf5 fails, stores the MEMCPYED copy.
 #[test]
 fn an_optional_compressor_skips_a_chunk_it_cannot_shrink() {
     let mut x = 0x9E37_79B9u32;
@@ -226,13 +227,13 @@ fn an_optional_compressor_skips_a_chunk_it_cannot_shrink() {
         })
         .collect();
     let mut compressors = vec![
-        ("lzf", FILTER_LZF, vec![4, 261, 4096]),
-        ("szip", FILTER_SZIP, vec![169, 8, 32, 1024]),
+        ("lzf", FILTER_LZF, vec![4, 261, 4096], false),
+        ("szip", FILTER_SZIP, vec![169, 8, 32, 1024], false),
     ];
     if cfg!(feature = "blosc") {
-        compressors.push(("blosc", FILTER_BLOSC, vec![2, 2, 4, 4096, 5, 1, 0]));
+        compressors.push(("blosc", FILTER_BLOSC, vec![2, 2, 4, 4096, 5, 1, 0], true));
     }
-    for (name, id, cd_values) in compressors {
+    for (name, id, cd_values, mandatory_grows) in compressors {
         let pipeline = |flags| FilterPipeline {
             filters: vec![Filter {
                 id,
@@ -254,7 +255,11 @@ fn an_optional_compressor_skips_a_chunk_it_cannot_shrink() {
                 ds.write_raw(data)?;
                 file.close()
             };
-            assert_eq!(write(FLAG_MANDATORY).is_ok(), mask == 0, "{name} mandatory");
+            assert_eq!(
+                write(FLAG_MANDATORY).is_ok(),
+                mask == 0 || mandatory_grows,
+                "{name} mandatory"
+            );
             write(FLAG_OPTIONAL).unwrap();
             let file = H5File::open(&path).unwrap();
             let ds = file.dataset("d").unwrap();
