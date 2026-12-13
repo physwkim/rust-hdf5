@@ -125,11 +125,9 @@ fn layouts(py: &std::path::Path, path: &str) -> Vec<(String, String)> {
 
 #[test]
 fn each_layout_matches_its_libhdf5_twin() {
-    let pythons = common::pythons("the libhdf5 twin comparison");
-    let Some(py) = pythons
-        .iter()
-        .find(|py| !on_libhdf5_1(py))
-        .or(pythons.first())
+    let Some(py) = common::pythons("the libhdf5 twin comparison")
+        .into_iter()
+        .next()
     else {
         return;
     };
@@ -137,8 +135,8 @@ fn each_layout_matches_its_libhdf5_twin() {
         let ours = Scratch::new(&format!("layout_{bound:?}"));
         create(&ours.0, bound, false);
         assert_eq!(
-            layouts(py, ours.0.to_str().unwrap()),
-            layouts(py, &format!("tests/fixtures/{twin}")),
+            layouts(&py, ours.0.to_str().unwrap()),
+            layouts(&py, &format!("tests/fixtures/{twin}")),
             "{bound:?}"
         );
     }

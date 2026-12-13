@@ -55,7 +55,7 @@ def messages(buf, addr, sizeof_addr=8, sizeof_size=8):
 
 def layout(path, name):
     with h5py.File(path, "r") as f:
-        addr = h5py.h5o.get_info(f.id, name.encode()).addr
+        addr = f.id.links.get_info(name.encode()).u
     buf = open(path, "rb").read()
     found = [body for kind, body in messages(buf, addr) if kind == LAYOUT]
     assert len(found) == 1, (path, name, len(found))

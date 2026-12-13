@@ -140,7 +140,7 @@ from layout_messages import messages
 buf = open(sys.argv[1], "rb").read()
 with h5py.File(sys.argv[1], "r") as f:
     for name in sys.argv[2:]:
-        print(name, dict(messages(buf, h5py.h5o.get_info(f.id, name.encode()).addr))[0x0B].hex())
+        print(name, dict(messages(buf, f.id.links.get_info(name.encode()).u))[0x0B].hex())
 "#;
 
 /// Write the fixture's rows into argv[2], then say whether each reads back.

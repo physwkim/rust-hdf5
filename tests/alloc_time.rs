@@ -245,7 +245,7 @@ fn py_run(py: &std::path::Path, dir: &std::path::Path, body: &str) {
 const LAYOUT: &str = "\
 def layout(path, name):\n\
 \x20   with h5py.File(path, 'r') as f:\n\
-\x20       addr = h5py.h5o.get_info(f[name].id).addr\n\
+\x20       addr = f.id.links.get_info(name.encode()).u\n\
 \x20   data = open(path, 'rb').read()\n\
 \x20   assert data[addr:addr + 4] == b'OHDR'\n\
 \x20   flags = data[addr + 5]\n\
