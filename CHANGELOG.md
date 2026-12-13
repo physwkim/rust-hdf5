@@ -1,5 +1,22 @@
 # Changelog
 
+## 0.8.5
+
+### Fixed
+
+- A mandatory Blosc filter was offered only the chunk's size, so a chunk it
+  could not compress (noise, a chunk under 128 bytes, clevel 0) failed the
+  write. Where that room fails it now stores Blosc's memcpy'd frame, which
+  rust-hdf5 and HDF5 with hdf5plugin read back bit-exact; a chunk C
+  compresses keeps C's bytes.
+
+### Changed
+
+- `SwmrWriter::flush` writes only the fixed-array index pages and band rows
+  that changed, and no longer fdatasyncs, as `H5Dflush` does not; close
+  still syncs. A bounded NDFileHDF5 stream had taken about 300 ms a frame
+  to flush.
+
 ## 0.8.4
 
 ### Changed
