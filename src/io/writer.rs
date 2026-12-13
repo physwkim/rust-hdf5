@@ -100,7 +100,10 @@ use crate::io::symbol_table_io::{free_stab, write_stab, Stab, StabContents, Stab
 use crate::io::{FileMeta, IoResult};
 
 mod chunk_cache;
+mod fa_block;
 mod sieve;
+
+use fa_block::FaBlock;
 
 /// On-disk size in bytes of a fixed-array data block, for the layout (paged or
 /// flat) implied by `hdr`.
@@ -333,85 +336,29 @@ impl<'a> BtreeV1Walk<'a> {
     }
 }
 
-/// Encode a fixed-array data block for the layout implied by `hdr`, using the
-/// chunk addresses held in `dblk.elements` (unfiltered) or the filtered chunk
-/// entries in `dblk.filtered_elements` (filtered, `client_id == 1`).
-///
-/// For the paged layout (`hdr.is_paged()`), emits the `FADB` prefix with a
-/// page-init bitmap followed by `npages` checksummed element pages. A page is
-/// marked initialized iff at least one of its chunk addresses is defined,
-/// mirroring libhdf5's lazy `H5FA__dblk_page_create`. Uninitialized pages are
-/// still written (all `UNDEF_ADDR`, valid checksum) so the file contains no
-/// uninitialized bytes; the reader skips them via the bitmap.
+/// A fixed-array data block as one image, for the layout `hdr` implies: the
+/// unpaged block, or the paged prefix and every page, a page created iff it
+/// holds a defined entry. The writer puts a block down piecewise instead
+/// ([`FaBlock`]), never writing a page it has not created, as libhdf5 does.
+#[cfg(test)]
 fn encode_fixed_array_dblk(
     ctx: &FormatContext,
     hdr: &FixedArrayHeader,
     dblk: &FixedArrayDataBlock,
 ) -> Vec<u8> {
-    let is_filtered = hdr.client_id == FA_CLIENT_FILT_CHUNK;
-    let sa = ctx.sizeof_addr as usize;
-    // chunk_size_len for filtered entries = element_size - sizeof_addr - 4.
-    // libhdf5 carries element_size = sizeof_addr + chunk_size_len + 4.
-    let chunk_size_len = (hdr.element_size as usize).saturating_sub(sa + 4);
-
     if !hdr.is_paged() {
-        return if is_filtered {
-            dblk.encode_filtered(ctx, chunk_size_len)
+        return if hdr.client_id == FA_CLIENT_FILT_CHUNK {
+            let sa = ctx.sizeof_addr as usize;
+            dblk.encode_filtered(ctx, (hdr.element_size as usize).saturating_sub(sa + 4))
         } else {
             dblk.encode_unfiltered(ctx)
         };
     }
-
-    let npages = hdr.npages() as usize;
-    let dblk_page_nelmts = hdr.dblk_page_nelmts() as usize;
-
-    // Build the page-init bitmap (MSB-first): a page is initialized iff any of
-    // its elements points at a defined address.
-    let mut bitmap = vec![0u8; npages.div_ceil(8)];
-    let nelmts = if is_filtered {
-        dblk.filtered_elements.len()
-    } else {
-        dblk.elements.len()
-    };
-    for p in 0..npages {
-        let start = p * dblk_page_nelmts;
-        let end = ((p + 1) * dblk_page_nelmts).min(nelmts);
-        let initialized = if is_filtered {
-            dblk.filtered_elements[start..end]
-                .iter()
-                .any(|e| e.address != UNDEF_ADDR)
-        } else {
-            dblk.elements[start..end].iter().any(|&a| a != UNDEF_ADDR)
-        };
-        if initialized {
-            bitmap[p / 8] |= 0x80u8 >> (p % 8);
-        }
-    }
-
-    let prefix = FixedArrayPagedPrefix {
-        client_id: hdr.client_id,
-        header_addr: dblk.header_addr,
-        page_init_bitmap: bitmap,
-        prefix_size: 4 + 1 + 1 + sa + npages.div_ceil(8) + 4,
-    };
-
-    let mut buf = prefix.encode(ctx);
-    debug_assert_eq!(buf.len(), prefix.prefix_size);
-
-    // Append each page: all pages use the full `dblk_page_nelmts` stride;
-    // only the last page holds fewer elements (libhdf5 H5FA.c).
-    for p in 0..npages {
-        let start = p * dblk_page_nelmts;
-        let end = ((p + 1) * dblk_page_nelmts).min(nelmts);
-        if is_filtered {
-            buf.extend_from_slice(&encode_filtered_page(
-                &dblk.filtered_elements[start..end],
-                ctx,
-                chunk_size_len,
-            ));
-        } else {
-            buf.extend_from_slice(&encode_unfiltered_page(&dblk.elements[start..end], ctx));
-        }
+    let created = fa_block::defined_pages(hdr, dblk);
+    let mut buf = fa_block::encode_prefix(ctx, hdr, dblk.header_addr, &created);
+    for p in 0..hdr.npages() as usize {
+        debug_assert_eq!(buf.len() as u64, fa_block::page_offset(ctx, hdr, p));
+        buf.extend_from_slice(&fa_block::encode_page(ctx, hdr, dblk, p));
     }
     buf
 }
@@ -721,8 +668,10 @@ pub(crate) struct DatasetCell {
     /// Bumped each time elements land in the dataset's storage, by its
     /// owners: [`Hdf5Writer::write_contiguous_bytes`] for a contiguous block,
     /// a compact image, external files or an implicit chunk grid,
-    /// [`Hdf5Writer::place_chunk`] for a chunk of any other index, and
-    /// [`Hdf5Writer::queue_object_references`] for elements finalize stamps.
+    /// [`Hdf5Writer::place_chunk`] for a chunk of any other index,
+    /// [`Hdf5Writer::write_into_stored_chunk`] for rows added to a stored
+    /// one, and [`Hdf5Writer::queue_object_references`] for elements
+    /// finalize stamps.
     /// A fill tile in the first group is not counted: the fill setter tiles
     /// it again.
     stores: Counter,
@@ -1657,7 +1606,7 @@ impl DatasetInfo {
             .or(self
                 .fixed_array
                 .as_ref()
-                .map(|f| f.allocated().is_some_and(|f| f.unflushed)))
+                .map(|f| f.allocated().is_some_and(|f| f.fa_dblk.is_due())))
             .or(self
                 .btree_v2
                 .as_ref()
@@ -3148,15 +3097,13 @@ pub struct FixedArrayDatasetInfo {
     pub fa_dblk_addr: u64,
     /// In-memory copy of the FA header.
     pub fa_header: FixedArrayHeader,
-    /// In-memory copy of the FA data block.
-    pub fa_dblk: FixedArrayDataBlock,
+    /// The FA data block's entries, and those the file lacks.
+    pub fa_dblk: FaBlock,
     /// The layout message's copy of the creation parameters, which only
     /// creation reads.
     pub farray_params: FixedArrayParams,
     /// Number of chunks written so far.
     pub chunks_written: u64,
-    /// Set by every index change; cleared only by [`Hdf5Writer::flush_dataset_synced`].
-    pub unflushed: bool,
 }
 
 /// Runtime metadata for an implicitly indexed chunked dataset — the index
@@ -5133,15 +5080,14 @@ fn rebuild_dataset(
                         chunk_dims: real_chunk_dims,
                         fa_header_addr: *index_address,
                         fa_dblk_addr: fa_header.data_blk_addr,
+                        fa_dblk: FaBlock::loaded(&fa_header, fa_dblk),
                         fa_header,
-                        fa_dblk,
                         farray_params: farray_params
                             .clone()
                             .unwrap_or_else(FixedArrayParams::default_params),
                         // Chunks written this session, matching the
                         // EA reconstruction above.
                         chunks_written: 0,
-                        unflushed: false,
                     }));
                 }
             } else if *index_type == crate::format::messages::data_layout::ChunkIndexType::BTreeV2 {
@@ -11527,14 +11473,14 @@ impl Hdf5Writer {
             }
         } else if let Some(fa) = m.fixed_array.as_ref().and_then(IndexState::allocated) {
             if is_filtered {
-                for (lidx, e) in fa.fa_dblk.filtered_elements.iter().enumerate() {
+                for (lidx, e) in fa.fa_dblk.filtered_elements().iter().enumerate() {
                     push(
                         lidx as u64,
                         ChunkRecord::from((e.address, e.chunk_size, e.filter_mask)),
                     )?;
                 }
             } else {
-                for (lidx, &addr) in fa.fa_dblk.elements.iter().enumerate() {
+                for (lidx, &addr) in fa.fa_dblk.elements().iter().enumerate() {
                     push(lidx as u64, ChunkRecord::from((addr, chunk_bytes, 0)))?;
                 }
             }
@@ -21189,12 +21135,12 @@ impl Hdf5Writer {
                 };
                 if m.filter_pipeline.is_some() {
                     fa.fa_dblk
-                        .filtered_elements
+                        .filtered_elements()
                         .get(lidx)
                         .map(|e| (e.address, e.chunk_size, e.filter_mask))
                 } else {
                     fa.fa_dblk
-                        .elements
+                        .elements()
                         .get(lidx)
                         .map(|&a| (a, geo.chunk_bytes(), 0))
                 }
@@ -21571,6 +21517,45 @@ impl Hdf5Writer {
         })
     }
 
+    /// Write `bytes` at byte `offset` of the stored chunk at `chunk_coords`
+    /// of an unfiltered dataset, in place: the rows a band buffer adds to a
+    /// band it stored. The caller holds the dataset's op lock.
+    pub(crate) fn write_into_stored_chunk(
+        &self,
+        index: usize,
+        chunk_coords: &[u64],
+        offset: u64,
+        bytes: &[u8],
+    ) -> IoResult<()> {
+        let geo = self.chunk_geometry(index)?;
+        let ds = self.ds(index);
+        if ds.lock().filter_pipeline.is_some() {
+            return Err(crate::io::IoError::InvalidState(format!(
+                "dataset {index} is filtered: its chunks are written whole"
+            )));
+        }
+        offset
+            .checked_add(bytes.len() as u64)
+            .filter(|&end| end <= geo.chunk_bytes())
+            .ok_or_else(|| {
+                crate::io::IoError::InvalidState(format!(
+                    "{} bytes at {offset} run past a chunk of {}",
+                    bytes.len(),
+                    geo.chunk_bytes()
+                ))
+            })?;
+        let block = self
+            .locate_chunk(index, &geo, chunk_coords)?
+            .ok_or_else(|| {
+                crate::io::IoError::InvalidState(format!(
+                    "dataset {index} stores no chunk at {chunk_coords:?}"
+                ))
+            })?;
+        self.handle.write_at(block.addr + offset, bytes)?;
+        ds.stores.bump();
+        ds.supersede_cached_chunk(|| Ok(chunk_coords.to_vec()))
+    }
+
     /// Store `plans` as each one's own write stores it: every chunk filtered
     /// first, on the crate's pool when two or more have a pipeline, then all
     /// recorded in order. A filter that fails records none of them.
@@ -21892,33 +21877,26 @@ impl Hdf5Writer {
             None => FixedArrayHeader::new_for_chunks(&self.ctx, num_chunks),
         };
         let dblk_size = fixed_array_dblk_disk_size(&self.ctx, &fa_header)?;
-        let mut fa_dblk =
-            FixedArrayDataBlock::try_empty(&fa_header, UNDEF_ADDR).ok_or_else(|| {
-                crate::io::IoError::InvalidState(format!(
-                    "cannot allocate a fixed array index of {num_chunks} chunks"
-                ))
-            })?;
         let fa_header_addr = self.allocator.allocate(
             fa_header.encode(&self.ctx).len() as u64,
             FreeSpaceClass::Metadata,
         );
+        let mut fa_dblk = FaBlock::empty(&fa_header, fa_header_addr).ok_or_else(|| {
+            crate::io::IoError::InvalidState(format!(
+                "cannot allocate a fixed array index of {num_chunks} chunks"
+            ))
+        })?;
 
         // libhdf5 switches to a paged layout once num_elmts exceeds
         // dblk_page_nelmts; both layouts allocate space for `num_chunks`
         // entries up front, but the paged layout also reserves the page-init
         // bitmap and a per-page checksum.
-        fa_dblk.header_addr = fa_header_addr;
         let fa_dblk_addr = self.allocator.allocate(dblk_size, FreeSpaceClass::Metadata);
         fa_header.data_blk_addr = fa_dblk_addr;
 
-        // The data block's entries are written by the flush, once chunks
-        // have been recorded; both are written here so the file is
-        // structurally consistent.
         self.handle
             .write_at(fa_header_addr, &fa_header.encode(&self.ctx))?;
-        let dblk_encoded = encode_fixed_array_dblk(&self.ctx, &fa_header, &fa_dblk);
-        debug_assert_eq!(dblk_encoded.len() as u64, dblk_size);
-        self.handle.write_at(fa_dblk_addr, &dblk_encoded)?;
+        fa_dblk.store(&self.handle, &self.ctx, &fa_header, fa_dblk_addr)?;
         Ok(FixedArrayDatasetInfo {
             chunk_dims: plan.chunk_dims.clone(),
             fa_header_addr,
@@ -21927,7 +21905,6 @@ impl Hdf5Writer {
             fa_dblk,
             farray_params: plan.farray_params.clone(),
             chunks_written: 0,
-            unflushed: true,
         })
     }
 
@@ -22686,7 +22663,6 @@ impl Hdf5Writer {
         // Update the fixed array data block. The slot is read before the bytes
         // are placed so a rewrite can stay where it is (see `place_chunk`).
         let fa = self.fa_index(&mut m)?;
-        fa.unflushed = true;
         let lidx = crate::format::bytes::to_usize(linear_idx)?;
         if is_filtered {
             // Filtered FA: store address + stored size + filter mask. A
@@ -22709,22 +22685,25 @@ impl Hdf5Writer {
                      {chunk_size_len}-byte fixed-array chunk-size field"
                 )));
             }
-            if lidx < fa.fa_dblk.filtered_elements.len() {
-                let old = &fa.fa_dblk.filtered_elements[lidx];
+            if lidx < fa.fa_dblk.filtered_elements().len() {
+                let old = &fa.fa_dblk.filtered_elements()[lidx];
                 let chunk_addr =
                     self.place_chunk(&ds, Some((old.address, old.chunk_size)), stored_size as u64);
                 self.handle.write_at(chunk_addr, final_bytes)?;
-                fa.fa_dblk.filtered_elements[lidx] = FixedArrayFilteredChunkElement {
-                    address: chunk_addr,
-                    chunk_size: stored_size as u64,
-                    filter_mask,
-                };
+                fa.fa_dblk.set_filtered(
+                    lidx,
+                    FixedArrayFilteredChunkElement {
+                        address: chunk_addr,
+                        chunk_size: stored_size as u64,
+                        filter_mask,
+                    },
+                );
                 fa.chunks_written += 1;
             } else {
                 return Err(crate::io::IoError::InvalidState(format!(
                     "chunk index {} out of range (max {})",
                     linear_idx,
-                    fa.fa_dblk.filtered_elements.len()
+                    fa.fa_dblk.filtered_elements().len()
                 )));
             }
         } else {
@@ -22735,20 +22714,20 @@ impl Hdf5Writer {
                     "filter_mask is non-zero but the dataset is unfiltered".into(),
                 ));
             }
-            if lidx < fa.fa_dblk.elements.len() {
+            if lidx < fa.fa_dblk.elements().len() {
                 // Unfiltered: the stored size is fixed by the chunk shape, so
                 // a rewrite always fits its old block.
-                let old = fa.fa_dblk.elements[lidx];
+                let old = fa.fa_dblk.elements()[lidx];
                 let len = final_bytes.len() as u64;
                 let chunk_addr = self.place_chunk(&ds, Some((old, len)), len);
                 self.handle.write_at(chunk_addr, final_bytes)?;
-                fa.fa_dblk.elements[lidx] = chunk_addr;
+                fa.fa_dblk.set(lidx, chunk_addr);
                 fa.chunks_written += 1;
             } else {
                 return Err(crate::io::IoError::InvalidState(format!(
                     "chunk index {} out of range (max {})",
                     linear_idx,
-                    fa.fa_dblk.elements.len()
+                    fa.fa_dblk.elements().len()
                 )));
             }
         }
@@ -23709,18 +23688,17 @@ impl Hdf5Writer {
         let Some(fa) = m.fixed_array.as_mut().and_then(IndexState::allocated_mut) else {
             return Ok((straddlers, dead_refs));
         };
-        fa.unflushed = true;
         let nslots = if is_filtered {
-            fa.fa_dblk.filtered_elements.len()
+            fa.fa_dblk.filtered_elements().len()
         } else {
-            fa.fa_dblk.elements.len()
+            fa.fa_dblk.elements().len()
         };
         for lidx in 0..nslots {
             let (addr, stored, mask) = if is_filtered {
-                let e = &fa.fa_dblk.filtered_elements[lidx];
+                let e = &fa.fa_dblk.filtered_elements()[lidx];
                 (e.address, e.chunk_size, e.filter_mask)
             } else {
-                (fa.fa_dblk.elements[lidx], chunk_bytes, 0)
+                (fa.fa_dblk.elements()[lidx], chunk_bytes, 0)
             };
             if addr == UNDEF_ADDR {
                 continue;
@@ -23744,13 +23722,16 @@ impl Hdf5Writer {
                     self.allocator.free(addr, stored, FreeSpaceClass::RawData);
                 }
                 if is_filtered {
-                    fa.fa_dblk.filtered_elements[lidx] = FixedArrayFilteredChunkElement {
-                        address: UNDEF_ADDR,
-                        chunk_size: 0,
-                        filter_mask: 0,
-                    };
+                    fa.fa_dblk.set_filtered(
+                        lidx,
+                        FixedArrayFilteredChunkElement {
+                            address: UNDEF_ADDR,
+                            chunk_size: 0,
+                            filter_mask: 0,
+                        },
+                    );
                 } else {
-                    fa.fa_dblk.elements[lidx] = UNDEF_ADDR;
+                    fa.fa_dblk.set(lidx, UNDEF_ADDR);
                 }
             } else if chunk_straddles_extent(&coords, &geo.chunk_dims, new_dims) {
                 straddlers.push(coords);
@@ -23921,12 +23902,25 @@ impl Hdf5Writer {
     /// Flush a chunked dataset's index structures to disk (durable).
     ///
     /// Writes the index blocks and issues an `fdatasync` so the data is
-    /// durable — the guarantee SWMR readers and standalone callers rely on.
+    /// durable. The SWMR flush skips the sync, as `H5Dflush` does: its
+    /// readers need the writes in order, not on disk.
     pub fn flush_dataset(&self, index: usize) -> IoResult<()> {
+        self.flush_dataset_with(index, true)
+    }
+
+    /// [`flush_dataset`](Self::flush_dataset) without the `fdatasync`, as
+    /// `H5Dflush` flushes (H5D.c:932-954 at 1.14; the sec2 driver has no
+    /// flush callback): the bytes are in the file, for a reader on this
+    /// host, but not yet durable.
+    pub(crate) fn flush_dataset_no_sync(&self, index: usize) -> IoResult<()> {
+        self.flush_dataset_with(index, false)
+    }
+
+    fn flush_dataset_with(&self, index: usize, sync: bool) -> IoResult<()> {
         let ds = self.ds(index);
         let _op = ds.write_op(Writes::Stored)?;
         self.flush_chunk_cache(index)?;
-        self.flush_dataset_synced(index, true)
+        self.flush_dataset_synced(index, sync)
     }
 
     /// Flush a chunked dataset's index structures, syncing only if `sync`.
@@ -23980,11 +23974,8 @@ impl Hdf5Writer {
 
         // Fixed-array-indexed dataset
         if let Some(IndexState::Allocated(ref mut fa)) = m.fixed_array {
-            let dblk_encoded = encode_fixed_array_dblk(&self.ctx, &fa.fa_header, &fa.fa_dblk);
-            self.handle.write_at(fa.fa_dblk_addr, &dblk_encoded)?;
-            let hdr_encoded = fa.fa_header.encode(&self.ctx);
-            self.handle.write_at(fa.fa_header_addr, &hdr_encoded)?;
-            fa.unflushed = false;
+            fa.fa_dblk
+                .store(&self.handle, &self.ctx, &fa.fa_header, fa.fa_dblk_addr)?;
             if sync {
                 self.handle.sync_data()?;
             }
@@ -29595,9 +29586,8 @@ mod tests {
     /// A reader holds the fixed-array header `finalize_for_swmr` published,
     /// so the data block it names is live from then on: an entry in it must
     /// not reach the file ahead of the chunk it names. The flush writes the
-    /// block first, before the header, and a block this wide is too large to
-    /// stage; the file is looked at right after that write, where a reader
-    /// can look too.
+    /// page holding the entry first, before the prefix; the file is looked
+    /// at right after that write, where a reader can look too.
     #[test]
     fn a_swmr_index_write_never_lands_ahead_of_the_chunk_it_names() {
         let path = temp_path("swmr_write_through");
@@ -29614,8 +29604,11 @@ mod tests {
             let ds = writer.ds(idx);
             let m = ds.lock();
             let fa = m.fixed_array.as_ref().unwrap().allocated().unwrap();
-            let dblk = encode_fixed_array_dblk(&writer.ctx, &fa.fa_header, &fa.fa_dblk);
-            (fa.fa_dblk_addr, dblk, fa.fa_dblk.elements[7])
+            let (offset, page) = fa
+                .fa_dblk
+                .due_writes(&writer.ctx, &fa.fa_header)
+                .swap_remove(0);
+            (fa.fa_dblk_addr + offset, page, fa.fa_dblk.elements()[7])
         };
         writer.handle.write_at(dblk_addr, &dblk).unwrap();
 
@@ -29628,6 +29621,75 @@ mod tests {
              does not hold yet"
         );
         writer.close().unwrap();
+        std::fs::remove_file(&path).ok();
+    }
+
+    /// A fixed array's flush writes the pages set since the last one, and the
+    /// prefix only when one of them is new; the array's creation writes the
+    /// prefix alone. A page never set is never written (`H5FA_set`,
+    /// H5FA.c:385-415 at 1.10).
+    #[test]
+    fn a_fixed_array_flush_writes_only_the_pages_set() {
+        let path = temp_path("fa_dirty_pages");
+        let mut writer = Hdf5Writer::create(&path).unwrap();
+        let idx = writer
+            .create_fixed_array_dataset("grid", DatatypeMessage::i32_type(), &[1 << 20], &[1])
+            .unwrap();
+        writer.finalize_for_swmr().unwrap();
+        let page = 1024 * 8 + 4;
+        let prefix = 4 + 1 + 1 + 8 + 1024 / 8 + 4;
+        let value = |i: u64| (i as i32 * 3).to_le_bytes();
+        let flushed = |writer: &mut Hdf5Writer, chunks: &[u64]| {
+            for &i in chunks {
+                writer
+                    .write_chunk_fixed_array(idx, &[i], &value(i))
+                    .unwrap();
+            }
+            let before = writer.handle.written();
+            writer.flush_dataset(idx).unwrap();
+            writer.handle.written() - before
+        };
+
+        let before = writer.handle.written();
+        writer
+            .write_chunk_fixed_array(idx, &[7], &value(7))
+            .unwrap();
+        let created = writer.handle.written() - before;
+        assert!(created < page, "creating the array wrote {created} bytes");
+        let flush = |w: &mut Hdf5Writer| flushed(w, &[]);
+        assert_eq!(flush(&mut writer), page + prefix, "page 0 is new");
+        assert_eq!(flushed(&mut writer, &[8, 9]), page, "page 0 again");
+        assert_eq!(
+            flushed(&mut writer, &[5 * 1024]),
+            page + prefix,
+            "page 5 is new"
+        );
+        assert_eq!(flush(&mut writer), 0, "nothing set");
+
+        let dblk_addr = {
+            let ds = writer.ds(idx);
+            let m = ds.lock();
+            m.fixed_array
+                .as_ref()
+                .unwrap()
+                .allocated()
+                .unwrap()
+                .fa_dblk_addr
+        };
+        writer.close().unwrap();
+
+        let file = std::fs::read(&path).unwrap();
+        let page1 = (dblk_addr + prefix + page) as usize;
+        assert!(
+            file[page1..page1 + page as usize].iter().all(|&b| b == 0),
+            "page 1 was never set, yet the file holds it"
+        );
+        let reader = Hdf5Reader::open(&path).unwrap();
+        let raw = reader.read_dataset_raw("grid").unwrap();
+        for i in [7u64, 8, 9, 5 * 1024] {
+            let at = i as usize * 4;
+            assert_eq!(raw[at..at + 4], value(i), "element {i}");
+        }
         std::fs::remove_file(&path).ok();
     }
 
