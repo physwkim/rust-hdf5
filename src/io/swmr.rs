@@ -1,10 +1,14 @@
 //! SWMR (single-writer / multi-reader) protocol.
 //!
-//! Implements ordered flush semantics:
-//! 1. Write chunk data -> fsync
-//! 2. Update extensible array (new chunk address) -> fsync
-//! 3. Update dataset object header (new dataspace dims) -> fsync
-//! 4. Update superblock (new EOF) -> fsync
+//! Implements ordered flush semantics, each write in the file before the
+//! next is issued:
+//! 1. Write chunk data
+//! 2. Update the chunk index (new chunk address)
+//! 3. Update dataset object header (new dataspace dims)
+//! 4. Update superblock (new EOF)
+//!
+//! As libhdf5's `H5Dflush`, a flush does not sync: a reader on the same host
+//! sees the writes in this order, and the close makes them durable.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -932,12 +936,14 @@ impl SwmrWriter {
         Ok(())
     }
 
-    /// Flush with ordered semantics for SWMR safety.
+    /// Flush with ordered semantics for SWMR safety, in this order:
+    /// 1. Flush the chunk index structures
+    /// 2. Re-write dataset object headers in place (updated dataspace)
+    /// 3. Re-write superblock (updated EOF)
     ///
-    /// Performs ordered fsyncs:
-    /// 1. Flush EA index structures -> fsync
-    /// 2. Re-write dataset object headers in place (updated dataspace) -> fsync
-    /// 3. Re-write superblock (updated EOF) -> fsync
+    /// Nothing is synced: like `H5Dflush`, the flush makes the writes
+    /// visible to a reader on this host, in order, and leaves durability to
+    /// [`close`](Self::close).
     ///
     /// A deleted dataset is skipped by both loops, the rule both finalize
     /// paths already follow: `release_dataset_storage` returned that dataset's
@@ -974,10 +980,13 @@ impl SwmrWriter {
                     && (m.chunked.is_some() || m.fixed_array.is_some() || m.btree_v2.is_some())
             };
             if is_indexed {
-                self.writer.flush_dataset(i)?;
+                self.writer.flush_dataset_no_sync(i)?;
             }
         }
-        self.writer.handle().sync_data()?;
+        // Before `start_swmr` the handle accumulates writes; from it on every
+        // write is in the file before the next is issued, the order a reader
+        // on this host sees.
+        self.writer.handle().flush()?;
 
         if self.swmr_active {
             // Step 2: Re-write dataset object headers in place with updated dims.
@@ -991,12 +1000,10 @@ impl SwmrWriter {
                     self.writer.write_dataset_header_inplace(i)?;
                 }
             }
-            self.writer.handle().sync_data()?;
 
             // Step 3: Re-write superblock with updated EOF.
             self.writer
                 .write_superblock(FLAG_WRITE_ACCESS | FLAG_SWMR_WRITE)?;
-            self.writer.handle().sync_data()?;
         }
 
         cached
@@ -1340,6 +1347,46 @@ mod swmr_hardlink_tests {
         let r = Hdf5Reader::open(&dir.file()).unwrap();
         let want: Vec<u8> = (0..total).flat_map(frame).collect();
         assert_eq!(r.read_dataset_raw("plain").unwrap(), want);
+    }
+
+    /// A flush syncs nothing, as `H5Dflush`; the close syncs, and
+    /// `close_no_sync` does not.
+    #[test]
+    fn only_the_close_syncs() {
+        use crate::io::file_handle::SYNCS;
+        let syncs = || SYNCS.with(|n| n.get());
+        for durable in [true, false] {
+            let dir = TmpDir::new("syncs");
+            let mut w = SwmrWriter::create(&dir.file()).unwrap();
+            let frames = w
+                .create_streaming_dataset("frames", DatatypeMessage::u8_type(), &[4])
+                .unwrap();
+            let banded = w
+                .create_streaming_dataset_chunked("banded", DatatypeMessage::u8_type(), &[], &[4])
+                .unwrap();
+            w.start_swmr().unwrap();
+            let before = syncs();
+            for i in 0..6u8 {
+                w.append_frame(frames, &[i; 4]).unwrap();
+                w.append_frame(banded, &[i]).unwrap();
+                w.flush().unwrap();
+            }
+            assert_eq!(syncs(), before, "six flushes synced");
+            if durable {
+                w.close().unwrap();
+                assert!(syncs() > before, "the close did not sync");
+            } else {
+                w.close_no_sync().unwrap();
+                assert_eq!(syncs(), before, "close_no_sync synced");
+            }
+            let r = Hdf5Reader::open(&dir.file()).unwrap();
+            let want: Vec<u8> = (0..6u8).flat_map(|i| [i; 4]).collect();
+            assert_eq!(r.read_dataset_raw("frames").unwrap(), want);
+            assert_eq!(
+                r.read_dataset_raw("banded").unwrap(),
+                (0..6u8).collect::<Vec<_>>()
+            );
+        }
     }
 
     /// Rank-0 frames, one scalar per append, on the band path (`chunk[0] >

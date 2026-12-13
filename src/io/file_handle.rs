@@ -99,6 +99,12 @@ impl Failure {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The syncs this thread asked any handle for.
+    pub(crate) static SYNCS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 /// Wraps `std::fs::File` with positioned (pread / pwrite) I/O convenience
 /// methods.
 ///
@@ -1539,12 +1545,16 @@ impl FileHandle {
 
     /// Flush file data (not necessarily metadata) to disk.
     pub fn sync_data(&self) -> std::io::Result<()> {
+        #[cfg(test)]
+        SYNCS.with(|n| n.set(n.get() + 1));
         self.flush()?;
         self.file.sync_data()
     }
 
     /// Flush both file data and metadata to disk.
     pub fn sync_all(&self) -> std::io::Result<()> {
+        #[cfg(test)]
+        SYNCS.with(|n| n.set(n.get() + 1));
         self.flush()?;
         self.file.sync_all()
     }

@@ -23902,12 +23902,25 @@ impl Hdf5Writer {
     /// Flush a chunked dataset's index structures to disk (durable).
     ///
     /// Writes the index blocks and issues an `fdatasync` so the data is
-    /// durable — the guarantee SWMR readers and standalone callers rely on.
+    /// durable. The SWMR flush skips the sync, as `H5Dflush` does: its
+    /// readers need the writes in order, not on disk.
     pub fn flush_dataset(&self, index: usize) -> IoResult<()> {
+        self.flush_dataset_with(index, true)
+    }
+
+    /// [`flush_dataset`](Self::flush_dataset) without the `fdatasync`, as
+    /// `H5Dflush` flushes (H5D.c:932-954 at 1.14; the sec2 driver has no
+    /// flush callback): the bytes are in the file, for a reader on this
+    /// host, but not yet durable.
+    pub(crate) fn flush_dataset_no_sync(&self, index: usize) -> IoResult<()> {
+        self.flush_dataset_with(index, false)
+    }
+
+    fn flush_dataset_with(&self, index: usize, sync: bool) -> IoResult<()> {
         let ds = self.ds(index);
         let _op = ds.write_op(Writes::Stored)?;
         self.flush_chunk_cache(index)?;
-        self.flush_dataset_synced(index, true)
+        self.flush_dataset_synced(index, sync)
     }
 
     /// Flush a chunked dataset's index structures, syncing only if `sync`.
