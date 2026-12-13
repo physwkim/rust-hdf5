@@ -171,6 +171,8 @@ pub struct FileHandle {
     read_attempts: std::sync::atomic::AtomicU32,
     #[cfg(test)]
     writes: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    written: std::sync::atomic::AtomicU64,
     /// Reads issued and lends served.
     #[cfg(test)]
     reads: std::sync::atomic::AtomicU64,
@@ -829,6 +831,8 @@ impl FileHandle {
             #[cfg(test)]
             writes: std::sync::atomic::AtomicU64::new(0),
             #[cfg(test)]
+            written: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
             reads: std::sync::atomic::AtomicU64::new(0),
         }
     }
@@ -836,6 +840,11 @@ impl FileHandle {
     #[cfg(test)]
     pub(crate) fn writes(&self) -> u64 {
         self.writes.load(Ordering::Relaxed)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn written(&self) -> u64 {
+        self.written.load(Ordering::Relaxed)
     }
 
     #[cfg(test)]
@@ -1136,7 +1145,10 @@ impl FileHandle {
     /// write concurrently. Takes `&self` for exactly that reason.
     pub fn write_at(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
         #[cfg(test)]
-        self.writes.fetch_add(1, Ordering::Relaxed);
+        {
+            self.writes.fetch_add(1, Ordering::Relaxed);
+            self.written.fetch_add(data.len() as u64, Ordering::Relaxed);
+        }
         if !self.writable {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::PermissionDenied,
