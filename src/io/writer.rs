@@ -668,8 +668,10 @@ pub(crate) struct DatasetCell {
     /// Bumped each time elements land in the dataset's storage, by its
     /// owners: [`Hdf5Writer::write_contiguous_bytes`] for a contiguous block,
     /// a compact image, external files or an implicit chunk grid,
-    /// [`Hdf5Writer::place_chunk`] for a chunk of any other index, and
-    /// [`Hdf5Writer::queue_object_references`] for elements finalize stamps.
+    /// [`Hdf5Writer::place_chunk`] for a chunk of any other index,
+    /// [`Hdf5Writer::write_into_stored_chunk`] for rows added to a stored
+    /// one, and [`Hdf5Writer::queue_object_references`] for elements
+    /// finalize stamps.
     /// A fill tile in the first group is not counted: the fill setter tiles
     /// it again.
     stores: Counter,
@@ -21513,6 +21515,45 @@ impl Hdf5Writer {
             element_size: m.datatype.element_size() as u64,
             skip_partial_edges: m.dont_filter_partial_bound_chunks,
         })
+    }
+
+    /// Write `bytes` at byte `offset` of the stored chunk at `chunk_coords`
+    /// of an unfiltered dataset, in place: the rows a band buffer adds to a
+    /// band it stored. The caller holds the dataset's op lock.
+    pub(crate) fn write_into_stored_chunk(
+        &self,
+        index: usize,
+        chunk_coords: &[u64],
+        offset: u64,
+        bytes: &[u8],
+    ) -> IoResult<()> {
+        let geo = self.chunk_geometry(index)?;
+        let ds = self.ds(index);
+        if ds.lock().filter_pipeline.is_some() {
+            return Err(crate::io::IoError::InvalidState(format!(
+                "dataset {index} is filtered: its chunks are written whole"
+            )));
+        }
+        offset
+            .checked_add(bytes.len() as u64)
+            .filter(|&end| end <= geo.chunk_bytes())
+            .ok_or_else(|| {
+                crate::io::IoError::InvalidState(format!(
+                    "{} bytes at {offset} run past a chunk of {}",
+                    bytes.len(),
+                    geo.chunk_bytes()
+                ))
+            })?;
+        let block = self
+            .locate_chunk(index, &geo, chunk_coords)?
+            .ok_or_else(|| {
+                crate::io::IoError::InvalidState(format!(
+                    "dataset {index} stores no chunk at {chunk_coords:?}"
+                ))
+            })?;
+        self.handle.write_at(block.addr + offset, bytes)?;
+        ds.stores.bump();
+        ds.supersede_cached_chunk(|| Ok(chunk_coords.to_vec()))
     }
 
     /// Store `plans` as each one's own write stores it: every chunk filtered
