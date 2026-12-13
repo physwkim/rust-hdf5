@@ -61,7 +61,7 @@ fn python(py: &std::path::Path, args: &[&str]) -> String {
 /// The first test interpreter on libhdf5 2.0: the only libhdf5 that reads a
 /// version-5 layout.
 fn h5py_2_0() -> Option<std::path::PathBuf> {
-    let found = common::pythons("the libhdf5 2.0 layout check")
+    let found = common::pythons("the libhdf5 2.0 read-back")
         .into_iter()
         .find(|py| common::libhdf5_version(py).starts_with("2."));
     if found.is_none() {
@@ -72,7 +72,10 @@ fn h5py_2_0() -> Option<std::path::PathBuf> {
 
 #[test]
 fn a_single_chunk_layout_is_written_at_its_created_version() {
-    let Some(h5py_2_0) = h5py_2_0() else {
+    let Some(py) = common::pythons("the single-chunk layout comparison")
+        .into_iter()
+        .next()
+    else {
         return;
     };
     let copy = Scratch::new("layout");
@@ -81,7 +84,7 @@ fn a_single_chunk_layout_is_written_at_its_created_version() {
     ours.extend(NAMES);
     let mut twin = vec![LAYOUTS, TWIN];
     twin.extend(NAMES);
-    assert_eq!(python(&h5py_2_0, &ours), python(&h5py_2_0, &twin));
+    assert_eq!(python(&py, &ours), python(&py, &twin));
 }
 
 #[test]
