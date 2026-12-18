@@ -499,8 +499,14 @@ impl Counter {
     fn new() -> Self {
         Counter(std::cell::Cell::new(0))
     }
+    fn at(value: u64) -> Self {
+        Counter(std::cell::Cell::new(value))
+    }
     pub(crate) fn get(&self) -> u64 {
         self.0.get()
+    }
+    fn set(&self, value: u64) {
+        self.0.set(value);
     }
     fn bump(&self) {
         self.0.set(self.0.get() + 1);
@@ -515,8 +521,14 @@ impl Counter {
     fn new() -> Self {
         Counter(std::sync::atomic::AtomicU64::new(0))
     }
+    fn at(value: u64) -> Self {
+        Counter(std::sync::atomic::AtomicU64::new(value))
+    }
     pub(crate) fn get(&self) -> u64 {
         self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+    fn set(&self, value: u64) {
+        self.0.store(value, std::sync::atomic::Ordering::Release);
     }
     fn bump(&self) {
         self.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -675,6 +687,9 @@ pub(crate) struct DatasetCell {
     /// A fill tile in the first group is not counted: the fill setter tiles
     /// it again.
     stores: Counter,
+    /// [`Self::generation`] when a flush last wrote the chunk cache and the
+    /// chunk index back.
+    written_back: Counter,
     /// The filter pipeline as its creator gave it, before `set_local` filled
     /// in the stored one; `None` where `set_local` did not run. A callback
     /// may not take its own output (bitshuffle moves the caller's values up
@@ -766,6 +781,7 @@ impl DatasetCell {
             reached_sources: Lock::new(Vec::new()),
             sources: Lock::new(None),
             stores: Counter::new(),
+            written_back: Counter::at(u64::MAX),
             requested_pipeline,
             chunk_cache: std::sync::Arc::new(std::sync::Mutex::new(chunk_cache)),
         }
@@ -788,6 +804,23 @@ impl DatasetCell {
     /// Whether elements have landed in the dataset's storage this session.
     pub(crate) fn holds_elements(&self) -> bool {
         self.stores.get() > 0
+    }
+
+    /// Moves with everything that can leave the chunk cache or the chunk
+    /// index something to write: `version` with the metadata, `stores` with
+    /// the elements written into the cache. Both only advance.
+    fn generation(&self) -> u64 {
+        self.version.get() + self.stores.get()
+    }
+
+    /// Whether a flush wrote the chunk cache and the chunk index back since
+    /// anything reached them.
+    fn written_back(&self) -> bool {
+        self.written_back.get() == self.generation()
+    }
+
+    fn mark_written_back(&self) {
+        self.written_back.set(self.generation());
     }
 
     /// Borrow the metadata slot (a single acquisition; see
@@ -5949,7 +5982,9 @@ pub struct Hdf5Writer {
     /// included, as `H5O__link_oh` marks it (H5Oint.c:816 at eeba6ab8). Close
     /// leaves a clean header where it is, so a change that misses it is not
     /// deferred but lost; [`check_counts_marked`](Self::check_counts_marked)
-    /// catches a count change that did.
+    /// catches a count change that did. It turns
+    /// [`Published`](HeaderState::Published) only through
+    /// [`write_dataset_header_inplace`](Self::write_dataset_header_inplace).
     on_disk: Lock<HashMap<u64, OnDiskHeader>>,
     /// What each reopened object's stored count holds beyond the links the
     /// reopen registered: links inside objects kept by their bytes.
@@ -6923,6 +6958,9 @@ enum HeaderState {
     Clean { loaded: bool },
     /// Re-encoded over its chunk 0.
     Dirty,
+    /// Re-encoded over its chunk 0, the change already written in place by
+    /// a SWMR flush, which writes back only a `Dirty` one.
+    Published,
 }
 
 /// One object header the file holds: the blocks it occupies, chunk 0 first,
@@ -6932,6 +6970,9 @@ struct OnDiskHeader {
     blocks: crate::io::object_header_io::HeaderBlocks,
     nlink: u32,
     state: HeaderState,
+    /// The dataset whose header it is: what a SWMR flush finds the dataset
+    /// headers it rewrites by.
+    dataset: Option<usize>,
 }
 
 impl OnDiskHeader {
@@ -6940,6 +6981,7 @@ impl OnDiskHeader {
             blocks,
             nlink,
             state: HeaderState::Clean { loaded: false },
+            dataset: None,
         }
     }
 
@@ -6948,7 +6990,7 @@ impl OnDiskHeader {
     fn take_loaded(&mut self) -> bool {
         match &mut self.state {
             HeaderState::Clean { loaded } => std::mem::take(loaded),
-            HeaderState::Dirty => false,
+            HeaderState::Dirty | HeaderState::Published => false,
         }
     }
 }
@@ -9095,6 +9137,10 @@ impl Hdf5Writer {
                     }
                     carried_by_object
                         .insert(AttrScope::Dataset(existing_datasets.len()), dataset_carried);
+                    let held = OnDiskHeader {
+                        dataset: Some(existing_datasets.len()),
+                        ..held
+                    };
                     dataset_headers.push((obj_addr, held));
                     existing_datasets.push(info);
                 }
@@ -13144,6 +13190,18 @@ impl Hdf5Writer {
     /// `addr`, when the file holds an object header there.
     pub(crate) fn header_on_disk(&self, addr: u64) -> Option<u64> {
         self.on_disk.lock().contains_key(&addr).then_some(addr)
+    }
+
+    /// Set `into` to the datasets whose header the file holds and a change
+    /// reached since it was last written there, in index order.
+    pub(crate) fn dirty_dataset_headers(&self, into: &mut Vec<usize>) {
+        into.clear();
+        into.extend(
+            (self.on_disk.lock().values())
+                .filter(|h| h.state == HeaderState::Dirty)
+                .filter_map(|h| h.dataset),
+        );
+        into.sort_unstable();
     }
 
     /// `scope`'s attributes as this finalize will write them: the stored set,
@@ -23916,6 +23974,27 @@ impl Hdf5Writer {
         self.flush_dataset_with(index, false)
     }
 
+    /// Set `into` to the datasets a change reached since a flush last wrote
+    /// back their chunk cache and chunk index, in index order.
+    pub(crate) fn datasets_not_written_back(&self, into: &mut Vec<usize>) {
+        into.clear();
+        into.extend(
+            (self.datasets.lock().iter().enumerate())
+                .filter(|(_, cell)| !cell.written_back())
+                .map(|(i, _)| i),
+        );
+    }
+
+    /// Record that the chunk caches and chunk indexes of `datasets` hold
+    /// nothing to write: the caller wrote each back since it last changed,
+    /// holding the writer throughout.
+    pub(crate) fn mark_written_back(&mut self, datasets: &[usize]) {
+        let reg = self.datasets.lock();
+        for &i in datasets {
+            reg[i].mark_written_back();
+        }
+    }
+
     fn flush_dataset_with(&self, index: usize, sync: bool) -> IoResult<()> {
         let ds = self.ds(index);
         let _op = ds.write_op(Writes::Stored)?;
@@ -25189,6 +25268,9 @@ impl Hdf5Writer {
         // describing the header the file still holds.
         if let Some(held) = self.on_disk.get_mut().get_mut(&addr) {
             held.nlink = nlink;
+            if held.state == HeaderState::Dirty {
+                held.state = HeaderState::Published;
+            }
         }
         Ok(())
     }
@@ -25813,21 +25895,28 @@ impl Hdf5Writer {
         for &(i, placement) in &layout.types {
             let rc = self.committed_datatype_refcount(i);
             let (header, format) = self.committed_datatype_header(i, rc)?;
-            self.write_header_in(&header, rc, format, &placement, "a committed datatype")?;
+            self.write_header_in(
+                &header,
+                rc,
+                format,
+                &placement,
+                "a committed datatype",
+                None,
+            )?;
         }
         for &(i, placement) in &layout.datasets {
             let rc = self.object_link_count(HardLinkTarget::Dataset(i));
             let header = self.build_dataset_header(i)?;
             let format = self.dataset_header_format(i);
             let what = format!("dataset '{}'", self.ds(i).lock().name);
-            self.write_header_in(&header, rc, format, &placement, &what)?;
+            self.write_header_in(&header, rc, format, &placement, &what, Some(i))?;
         }
         for &(gi, placement) in &layout.groups {
             let rc = self.object_link_count(HardLinkTarget::Group(gi));
             let header = self.build_group_header(gi)?;
             let format = self.group_header_format(gi);
             let what = format!("group '{}'", self.grp(gi).lock().name);
-            self.write_header_in(&header, rc, format, &placement, &what)?;
+            self.write_header_in(&header, rc, format, &placement, &what, None)?;
         }
         for &(k, placement) in &layout.adopted {
             let header = self.build_adopted_header(k)?;
@@ -25836,7 +25925,7 @@ impl Hdf5Writer {
                 (a.addr, a.format, a.nlink)
             };
             let what = format!("the object at {addr:#x}");
-            self.write_header_in(&header, rc, format, &placement, &what)?;
+            self.write_header_in(&header, rc, format, &placement, &what, None)?;
             self.adopted.lock()[k].blocks = placement.blocks();
         }
         let Some(placement) = layout.root else {
@@ -25845,11 +25934,12 @@ impl Hdf5Writer {
         let header = self.build_root_group_header()?;
         let format = self.root_header_format();
         let rc = self.object_link_count(HardLinkTarget::Root);
-        self.write_header_in(&header, rc, format, &placement, "the root group")
+        self.write_header_in(&header, rc, format, &placement, "the root group", None)
     }
 
     /// Encode `header` into `placement` and write it, after checking each
-    /// image against the block reserved for it.
+    /// image against the block reserved for it; `dataset` is the dataset
+    /// whose header it is.
     fn write_header_in(
         &mut self,
         header: &ObjectHeader,
@@ -25857,6 +25947,7 @@ impl Hdf5Writer {
         format: ObjectFormat,
         placement: &HeaderPlacement,
         what: &str,
+        dataset: Option<usize>,
     ) -> IoResult<()> {
         let images = self.encode_header_in(header, rc, format, placement)?;
         let reserved =
@@ -25867,9 +25958,11 @@ impl Hdf5Writer {
         self.write_header_images(&images)?;
         // Only after the bytes are down: a failed write leaves no entry
         // claiming a header the file does not hold.
-        self.on_disk
-            .get_mut()
-            .insert(placement.addr, OnDiskHeader::clean(placement.blocks(), rc));
+        let held = OnDiskHeader {
+            dataset,
+            ..OnDiskHeader::clean(placement.blocks(), rc)
+        };
+        self.on_disk.get_mut().insert(placement.addr, held);
         Ok(())
     }
 

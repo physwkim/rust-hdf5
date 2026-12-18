@@ -986,9 +986,10 @@ impl SwmrFileWriter {
         Ok(())
     }
 
-    /// Write every dataset's index, header and the superblock with SWMR
-    /// ordering, so a reader sees the frames written so far. As `H5Dflush`,
-    /// without an `fsync`: [`close`](Self::close) makes the file durable.
+    /// Write every changed dataset's index and header, then the superblock,
+    /// with SWMR ordering, so a reader sees the frames written so far. As
+    /// `H5Dflush`, without an `fsync`: [`close`](Self::close) makes the file
+    /// durable.
     pub fn flush(&mut self) -> Result<()> {
         self.op_mut()?.flush()?;
         Ok(())

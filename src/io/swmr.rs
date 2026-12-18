@@ -76,6 +76,9 @@ pub struct SwmrWriter {
     /// Band buffers keyed by dataset index, for streaming datasets created
     /// with `chunk[0] > 1`.
     band_buffers: HashMap<usize, BandBuffer>,
+    /// The datasets a step of [`flush`](Self::flush) visits, kept from one
+    /// flush to the next for its allocation.
+    visit: Vec<usize>,
 }
 
 impl SwmrWriter {
@@ -87,6 +90,7 @@ impl SwmrWriter {
             writer,
             swmr_active: false,
             band_buffers: HashMap::new(),
+            visit: Vec::new(),
         })
     }
 
@@ -103,6 +107,7 @@ impl SwmrWriter {
             writer,
             swmr_active: false,
             band_buffers: HashMap::new(),
+            visit: Vec::new(),
         })
     }
 
@@ -119,6 +124,7 @@ impl SwmrWriter {
             writer,
             swmr_active: false,
             band_buffers: HashMap::new(),
+            visit: Vec::new(),
         })
     }
 
@@ -133,6 +139,7 @@ impl SwmrWriter {
             writer,
             swmr_active: false,
             band_buffers: HashMap::new(),
+            visit: Vec::new(),
         })
     }
 
@@ -937,9 +944,14 @@ impl SwmrWriter {
     }
 
     /// Flush with ordered semantics for SWMR safety, in this order:
-    /// 1. Flush the chunk index structures
-    /// 2. Re-write dataset object headers in place (updated dataspace)
+    /// 1. Flush the chunk cache, then the chunk index structures, of each
+    ///    dataset a change reached since a flush last wrote them back
+    /// 2. Re-write in place each dataset object header a change reached
+    ///    since its last write (updated dataspace)
     /// 3. Re-write superblock (updated EOF)
+    ///
+    /// A dataset nothing reached costs no step, as `H5Fflush` writes back
+    /// only dirty cache entries.
     ///
     /// Nothing is synced: like `H5Dflush`, the flush makes the writes
     /// visible to a reader on this host, in order, and leaves durability to
@@ -965,14 +977,16 @@ impl SwmrWriter {
         // filling is written zero-padded first, and kept, so the frames a
         // reader is told about are frames it can read.
         self.write_band_buffers(Tail::Write)?;
+        self.writer.close_ended_opens();
+        self.writer.datasets_not_written_back(&mut self.visit);
         // A chunk that does not store leaves the metadata to be written,
         // as `H5F__flush_phase1` goes on past it (H5Fint.c:2305-2307).
-        let cached = self.writer.flush_chunk_caches();
+        let cached = self.writer.store_chunk_caches(self.visit.iter().copied());
 
-        // Step 1: Flush chunk index structures for all chunked datasets —
-        // extensible array (streaming), fixed array (fixed grid), and v2
-        // B-tree alike, matching finalize_for_swmr.
-        for i in 0..self.writer.dataset_count() {
+        // Step 1: Flush the chunk index structures of each changed chunked
+        // dataset — extensible array (streaming), fixed array (fixed grid),
+        // and v2 B-tree alike, matching finalize_for_swmr.
+        for &i in &self.visit {
             let is_indexed = {
                 let ds = self.writer.ds(i);
                 let m = ds.lock();
@@ -987,16 +1001,15 @@ impl SwmrWriter {
         // write is in the file before the next is issued, the order a reader
         // on this host sees.
         self.writer.handle().flush()?;
+        if cached.is_ok() {
+            self.writer.mark_written_back(&self.visit);
+        }
 
         if self.swmr_active {
-            // Step 2: Re-write dataset object headers in place with updated dims.
-            for i in 0..self.writer.dataset_count() {
-                let rewrite = {
-                    let ds = self.writer.ds(i);
-                    let m = ds.lock();
-                    !m.life.freed() && self.writer.header_on_disk(m.obj_header_addr).is_some()
-                };
-                if rewrite {
+            // Step 2: Re-write changed dataset object headers in place.
+            self.writer.dirty_dataset_headers(&mut self.visit);
+            for &i in &self.visit {
+                if !self.writer.ds(i).lock().life.freed() {
                     self.writer.write_dataset_header_inplace(i)?;
                 }
             }
@@ -1387,6 +1400,117 @@ mod swmr_hardlink_tests {
                 (0..6u8).collect::<Vec<_>>()
             );
         }
+    }
+
+    /// A flush writes back only the headers a change reached, as `H5Fflush`
+    /// writes only dirty cache entries: the header of a dataset nothing was
+    /// appended to keeps its bytes, modification time included.
+    #[test]
+    fn a_flush_leaves_an_unchanged_header_alone() {
+        let dir = TmpDir::new("unchanged_header");
+        let path = dir.file();
+        let mut w = SwmrWriter::create(&path).unwrap();
+        w.writer_mut().set_track_times(true);
+        let written = w
+            .create_streaming_dataset("written", DatatypeMessage::u8_type(), &[4])
+            .unwrap();
+        let idle = w
+            .create_streaming_dataset("idle", DatatypeMessage::u8_type(), &[4])
+            .unwrap();
+        w.start_swmr().unwrap();
+        let chunk0 = |w: &SwmrWriter, i: usize| {
+            let (addr, size) = w
+                .writer
+                .held_header_blocks(w.writer.ds(i).lock().obj_header_addr)
+                .unwrap()[0];
+            std::fs::read(&path).unwrap()[addr as usize..(addr + size) as usize].to_vec()
+        };
+        let (written_before, idle_before) = (chunk0(&w, written), chunk0(&w, idle));
+        let secs = || {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_secs()
+        };
+        let start = secs();
+        while secs() == start {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        w.append_frame(written, &[1; 4]).unwrap();
+        w.flush().unwrap();
+        assert_ne!(chunk0(&w, written), written_before);
+        assert_eq!(
+            chunk0(&w, idle),
+            idle_before,
+            "the flush rewrote the header of a dataset nothing changed"
+        );
+        w.close().unwrap();
+    }
+
+    /// A dataset a flush found with nothing to write, written after it,
+    /// reaches a reader at the next flush.
+    #[test]
+    fn a_write_after_an_idle_flush_reaches_the_reader() {
+        let dir = TmpDir::new("idle_then_written");
+        let path = dir.file();
+        let mut w = SwmrWriter::create(&path).unwrap();
+        let first = w
+            .create_streaming_dataset("first", DatatypeMessage::u8_type(), &[4])
+            .unwrap();
+        let later = w
+            .create_streaming_dataset("later", DatatypeMessage::u8_type(), &[4])
+            .unwrap();
+        w.start_swmr().unwrap();
+        for i in 0..2u8 {
+            w.append_frame(first, &[i; 4]).unwrap();
+            w.flush().unwrap();
+        }
+        w.append_frame(later, &[7; 4]).unwrap();
+        w.flush().unwrap();
+        let r =
+            Hdf5Reader::open_swmr_with_locking(&path, crate::io::locking::FileLocking::Disabled)
+                .unwrap();
+        assert_eq!(r.dataset_shape("later").unwrap(), vec![1, 4]);
+        assert_eq!(r.read_dataset_raw("later").unwrap(), vec![7; 4]);
+        assert_eq!(r.dataset_shape("first").unwrap(), vec![2, 4]);
+        w.close().unwrap();
+    }
+
+    /// A hard link made to a dataset nothing else changed reaches its
+    /// header's link count at the next flush. The dataset has a second name
+    /// before `start_swmr`, so its header already holds a count and the
+    /// third name changes it in place.
+    #[test]
+    fn a_flush_writes_a_link_count_change() {
+        let dir = TmpDir::new("link_count");
+        let path = dir.file();
+        let mut w = SwmrWriter::create(&path).unwrap();
+        let written = w
+            .create_streaming_dataset("written", DatatypeMessage::u8_type(), &[4])
+            .unwrap();
+        let linked = w
+            .create_streaming_dataset("linked", DatatypeMessage::u8_type(), &[4])
+            .unwrap();
+        w.writer_mut()
+            .create_hard_link("/", "second", "linked")
+            .unwrap();
+        w.start_swmr().unwrap();
+        w.append_frame(written, &[1; 4]).unwrap();
+        w.flush().unwrap();
+        let chunk0 = |w: &SwmrWriter| {
+            let (addr, size) = w
+                .writer
+                .held_header_blocks(w.writer.ds(linked).lock().obj_header_addr)
+                .unwrap()[0];
+            std::fs::read(&path).unwrap()[addr as usize..(addr + size) as usize].to_vec()
+        };
+        let before = chunk0(&w);
+        w.writer_mut()
+            .create_hard_link("/", "third", "linked")
+            .unwrap();
+        w.flush().unwrap();
+        assert_ne!(chunk0(&w), before, "the flush left the new link count out");
+        w.close().unwrap();
     }
 
     /// Rank-0 frames, one scalar per append, on the band path (`chunk[0] >
