@@ -1510,13 +1510,21 @@ impl Hdf5Writer {
     }
 
     /// [`close_ended_opens`](Self::close_ended_opens), then
-    /// [`flush_chunk_cache`](Self::flush_chunk_cache) of every live dataset,
-    /// each whatever the others did; the first failure is returned, one a
-    /// close met before them first.
+    /// [`store_chunk_caches`](Self::store_chunk_caches) of every dataset.
     pub(crate) fn flush_chunk_caches(&mut self) -> IoResult<()> {
         self.close_ended_opens();
+        self.store_chunk_caches(0..self.dataset_count())
+    }
+
+    /// [`flush_chunk_cache`](Self::flush_chunk_cache) of each live one of
+    /// `datasets`, each whatever the others did; the first failure is
+    /// returned, one a close met before them first.
+    pub(crate) fn store_chunk_caches(
+        &mut self,
+        datasets: impl IntoIterator<Item = usize>,
+    ) -> IoResult<()> {
         let mut flushed = self.dropped_chunks.get_mut().take().map_or(Ok(()), Err);
-        for i in 0..self.dataset_count() {
+        for i in datasets {
             if self.ds(i).lock().life.freed() {
                 continue;
             }
