@@ -7036,31 +7036,9 @@ impl HeaderPlacement {
 
     /// The placement as the registry records a written header: chunk 0's
     /// block, then the continuation block when there is one.
-    fn blocks(&self) -> crate::io::object_header_io::HeaderBlocks {
+    fn blocks(&self) -> impl Iterator<Item = (u64, u64)> {
         std::iter::once((self.addr, self.size as u64))
             .chain(self.continuation.map(|(a, s)| (a, s as u64)))
-            .collect()
-    }
-
-    /// The placement a written header's recorded blocks describe, to write
-    /// it back over: chunk 0 held to its block, and the continuation chunk,
-    /// if it has one, to its own.
-    fn over(blocks: &[(u64, u64)]) -> Option<Self> {
-        match blocks {
-            [(addr, size)] => Some(Self {
-                addr: *addr,
-                size: *size as usize,
-                kept: true,
-                continuation: None,
-            }),
-            [(addr, size), (cont, cont_size)] => Some(Self {
-                addr: *addr,
-                size: *size as usize,
-                kept: true,
-                continuation: Some((*cont, *cont_size as usize)),
-            }),
-            _ => None,
-        }
     }
 }
 
@@ -12897,12 +12875,25 @@ impl Hdf5Writer {
         } else {
             header.plan_chunks(format, self.chunk0_capacity(header, format), &self.ctx)?
         };
+        self.encode_header_planned(header, rc, format, placement, &plan)
+    }
+
+    /// [`encode_header_in`](Self::encode_header_in) divided as `plan`
+    /// divides it.
+    fn encode_header_planned(
+        &self,
+        header: &ObjectHeader,
+        rc: u32,
+        format: ObjectFormat,
+        placement: &HeaderPlacement,
+        plan: &crate::format::object_header::ChunkPlan,
+    ) -> IoResult<Vec<(u64, Vec<u8>)>> {
         let continuation_addr = match placement.continuation {
             Some((addr, _)) => addr,
             None => placement.addr + plan.chunk0_size as u64,
         };
         let (mut chunk0, continuation) =
-            header.encode_chunked(&plan, format, &self.ctx, continuation_addr, rc)?;
+            header.encode_chunked(plan, format, &self.ctx, continuation_addr, rc)?;
         match (placement.continuation, continuation) {
             (Some((addr, _)), Some(image)) => Ok(vec![(placement.addr, chunk0), (addr, image)]),
             (None, Some(image)) => {
@@ -12972,6 +12963,48 @@ impl Hdf5Writer {
             .allocator
             .allocate(size as u64, FreeSpaceClass::Metadata);
         Ok(HeaderPlacement::fresh(addr, size))
+    }
+
+    /// The blocks a SWMR rewrite of the written header `held` describes puts
+    /// `header` over, and how it divides between them. Chunk 0 keeps its
+    /// block, whose address a reader holds, and what no longer fits it goes
+    /// to a continuation block: the one the header has when it is its only
+    /// one and already that size, else a fresh one, as `H5O__alloc_chunk`
+    /// (H5Oalloc.c:845 at 1.14.6) gives a header that outgrew its chunks a
+    /// new one. A block the header stops naming stays allocated, since a
+    /// reader may still be walking it.
+    fn place_header_over(
+        &self,
+        header: &ObjectHeader,
+        format: ObjectFormat,
+        held: &[(u64, u64)],
+    ) -> IoResult<(HeaderPlacement, crate::format::object_header::ChunkPlan)> {
+        let &[(addr, len), ref rest @ ..] = held else {
+            return Err(crate::io::IoError::InvalidState(
+                "an object header with no chunk 0".into(),
+            ));
+        };
+        let size = usize::try_from(len).map_err(|_| {
+            crate::io::IoError::InvalidState(format!("a {len}-byte object header chunk 0"))
+        })?;
+        let plan = header.plan_chunks_in(format, size, &self.ctx)?;
+        let continuation = (plan.continuation_size > 0).then(|| match *rest {
+            [(cont, cont_len)] if cont_len == plan.continuation_size as u64 => {
+                (cont, plan.continuation_size)
+            }
+            _ => (
+                self.allocator
+                    .allocate(plan.continuation_size as u64, FreeSpaceClass::Metadata),
+                plan.continuation_size,
+            ),
+        });
+        let placement = HeaderPlacement {
+            addr,
+            size,
+            kept: true,
+            continuation,
+        };
+        Ok((placement, plan))
     }
 
     /// How many bytes of messages `header`'s chunk 0 holds before the rest
@@ -25224,21 +25257,16 @@ impl Hdf5Writer {
     /// Re-write a dataset's object header in place (SWMR update).
     ///
     /// The header must be one the file holds once `finalize_for_swmr` ran,
-    /// written there or left in place, and goes back over the same blocks: chunk 0 held to its block and the
-    /// continuation chunk, when it has one, to its own. Only the dataspace
-    /// dimensions are meant to change — attributes are the published set —
-    /// and a header that no longer fits is refused rather than moved, since
-    /// a reader holds its address.
+    /// written there or left in place, and goes back over the blocks
+    /// [`place_header_over`](Self::place_header_over) gives it. Attributes
+    /// are the published set.
     pub fn write_dataset_header_inplace(&mut self, index: usize) -> IoResult<()> {
         self.forget_live_view();
         // Scope the slot guard: `build_dataset_header` re-locks the same slot.
         let addr = self.ds(index).lock().obj_header_addr;
-        let placement = self
-            .held_header_blocks(addr)
-            .and_then(|blocks| HeaderPlacement::over(&blocks))
-            .ok_or_else(|| {
-                crate::io::IoError::InvalidState("dataset header not yet written".into())
-            })?;
+        let held = self.held_header_blocks(addr).ok_or_else(|| {
+            crate::io::IoError::InvalidState("dataset header not yet written".into())
+        })?;
 
         let published = self
             .swmr_published_attrs
@@ -25251,24 +25279,14 @@ impl Hdf5Writer {
         let header = self.build_dataset_header_with(index, published)?;
         let nlink = self.object_link_count(HardLinkTarget::Dataset(index));
         let format = self.dataset_header_format(index);
-        let images = self.encode_header_in(&header, nlink, format, &placement)?;
-        let reserved = placement.blocks();
-        let fits = images.len() == reserved.len()
-            && images
-                .iter()
-                .zip(&reserved)
-                .all(|((_, image), &(_, size))| image.len() as u64 == size);
-        if !fits {
-            return Err(crate::io::IoError::InvalidState(format!(
-                "dataset header grew from {} to {} bytes; cannot rewrite in place",
-                reserved.iter().map(|&(_, size)| size).sum::<u64>(),
-                images.iter().map(|(_, image)| image.len()).sum::<usize>()
-            )));
-        }
+        let (placement, plan) = self.place_header_over(&header, format, &held)?;
+        let images = self.encode_header_planned(&header, nlink, format, &placement, &plan)?;
         self.write_header_images(&images)?;
         // Only after the bytes are down: a failed write leaves the entry
         // describing the header the file still holds.
         if let Some(held) = self.on_disk.get_mut().get_mut(&addr) {
+            held.blocks.clear();
+            held.blocks.extend(placement.blocks());
             held.nlink = nlink;
             if held.state == HeaderState::Dirty {
                 held.state = HeaderState::Published;
@@ -25928,7 +25946,7 @@ impl Hdf5Writer {
             };
             let what = format!("the object at {addr:#x}");
             self.write_header_in(&header, rc, format, &placement, &what, None)?;
-            self.adopted.lock()[k].blocks = placement.blocks();
+            self.adopted.lock()[k].blocks = placement.blocks().collect();
         }
         let Some(placement) = layout.root else {
             return Ok(());
@@ -25962,7 +25980,7 @@ impl Hdf5Writer {
         // claiming a header the file does not hold.
         let held = OnDiskHeader {
             dataset,
-            ..OnDiskHeader::clean(placement.blocks(), rc)
+            ..OnDiskHeader::clean(placement.blocks().collect(), rc)
         };
         self.on_disk.get_mut().insert(placement.addr, held);
         Ok(())
@@ -29973,11 +29991,10 @@ mod tests {
     /// The next reopen sets the links it finds against it, so the three
     /// writers — `finalize`, `finalize_for_swmr` and
     /// `write_dataset_header_inplace` — all record it. This walks the SWMR
-    /// sequence, where the in-place writer is the one that could drift, and
-    /// pins why it does not:
-    /// a name added after the publish grows the header past the block it was
-    /// published into, so the rewrite is refused rather than half-applied and
-    /// the count on disk stays the one the registry names.
+    /// sequence, where the in-place writer is the one that could drift: a
+    /// name added after the publish grows the header past the block it was
+    /// published into, and the rewrite records the count with the
+    /// continuation block it spilled into.
     #[test]
     fn every_dataset_header_write_records_its_link_count() {
         let path = temp_path("header_write_records_nlink");
@@ -29999,19 +30016,10 @@ mod tests {
         // adds does not fit the published block.
         writer.create_hard_link("/", "alias", "d").unwrap();
         assert_eq!(writer.object_link_count(HardLinkTarget::Dataset(idx)), 2);
-        let grew = writer
-            .write_dataset_header_inplace(idx)
-            .unwrap_err()
-            .to_string();
-        assert!(
-            grew.contains("cannot rewrite in place"),
-            "a header that outgrew its block must be refused: {grew}"
-        );
-        assert_eq!(
-            held_nlink(&writer, idx),
-            1,
-            "a refused rewrite leaves the registry describing the header the file holds"
-        );
+        writer.write_dataset_header_inplace(idx).unwrap();
+        assert_eq!(held_nlink(&writer, idx), 2);
+        let addr = writer.ds(idx).lock().obj_header_addr;
+        assert_eq!(writer.held_header_blocks(addr).unwrap().len(), 2);
 
         // The close-time finalize is the writer that commits the second name,
         // and a reopen reads the same count back off the link graph.

@@ -1513,6 +1513,42 @@ mod swmr_hardlink_tests {
         w.close().unwrap();
     }
 
+    /// A first link made while streaming adds a reference-count message
+    /// chunk 0 has no room for: chunk 0 stays where a reader found it, the
+    /// message goes to a continuation block, and later rewrites go back over
+    /// the same two blocks rather than taking a new one per flush.
+    #[test]
+    fn a_header_that_outgrows_chunk_0_keeps_one_continuation_block() {
+        let dir = TmpDir::new("spill");
+        let path = dir.file();
+        let mut w = SwmrWriter::create(&path).unwrap();
+        let frames = w
+            .create_streaming_dataset("frames", DatatypeMessage::u8_type(), &[4])
+            .unwrap();
+        w.start_swmr().unwrap();
+        w.append_frame(frames, &[1; 4]).unwrap();
+        w.flush().unwrap();
+        let addr = w.writer.ds(frames).lock().obj_header_addr;
+        let blocks = |w: &SwmrWriter| w.writer.held_header_blocks(addr).unwrap().to_vec();
+        let published = blocks(&w);
+        w.writer_mut()
+            .create_hard_link("/", "alias", "frames")
+            .unwrap();
+        w.append_frame(frames, &[2; 4]).unwrap();
+        w.flush().unwrap();
+        let spilled = blocks(&w);
+        assert_eq!(spilled.len(), 2, "{spilled:?}");
+        assert_eq!(spilled[0], published[0]);
+        let cont = spilled[1].0 as usize;
+        assert_eq!(&std::fs::read(&path).unwrap()[cont..cont + 4], b"OCHK");
+        for row in 3..6 {
+            w.append_frame(frames, &[row; 4]).unwrap();
+            w.flush().unwrap();
+            assert_eq!(blocks(&w), spilled);
+        }
+        w.close().unwrap();
+    }
+
     /// Rank-0 frames, one scalar per append, on the band path (`chunk[0] >
     /// 1`) and the one-frame-per-chunk path, through a flush with a band
     /// still filling and a close with another.
