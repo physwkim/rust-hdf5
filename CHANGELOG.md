@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.8.6
+
+### Fixed
+
+- `SwmrFileWriter::flush` wrote back every dataset's chunk cache, index and
+  header on each call, so idle datasets cost as much as the one written and
+  had their header times renewed. It now visits only datasets that changed,
+  as `H5Fflush` does: an NDFileHDF5 SWMR file with `data`, `data_white` and
+  `data_dark` had flushed each frame at twice the cost of a one-dataset file.
+
 ## 0.8.5
 
 ### Fixed
