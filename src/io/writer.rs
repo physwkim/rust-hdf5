@@ -364,7 +364,7 @@ fn encode_fixed_array_dblk(
 }
 
 /// Decode a fixed-array data block for the layout implied by `hdr` — the
-/// inverse of [`encode_fixed_array_dblk`], and the single decode dispatch
+/// inverse of what [`FaBlock`] writes, and the single decode dispatch
 /// over non-paged/paged × unfiltered/filtered.
 ///
 /// For the paged layout, pages whose bitmap bit is clear are skipped, not
@@ -6009,8 +6009,10 @@ pub struct Hdf5Writer {
     ///
     /// INVARIANT: an entry exists here only while every block of that
     /// storage is on disk. Only a reopen, [`adopt_kept`](Self::adopt_kept)
-    /// and `prepare_dense_attributes` add one; [`release_dense_attrs`](Self::release_dense_attrs) removes it,
-    /// freeing its blocks. `emit_attributes` reads it and never builds — a
+    /// and `prepare_dense_attributes` add one;
+    /// [`supersede_headers`](Self::supersede_headers) and
+    /// [`forget_attributes`](Self::forget_attributes) remove it before its
+    /// blocks are freed. `emit_attributes` reads it and never builds — a
     /// header is sized and then written by two separate `build_*_header`
     /// calls, so a build that allocated would allocate twice and leave the
     /// sized-for blocks stranded.
@@ -7694,14 +7696,13 @@ impl Hdf5Writer {
     /// Whether this finalize replaces the file's shared-message table.
     ///
     /// It does whenever the file has indexes and holds no table: every
-    /// finalize of a file created with them until one is published, and a
-    /// finalize after a reopen that
-    /// [`settle_shared_message_table`](Self::settle_shared_message_table)
-    /// decided must replace the one found. `build_shared_messages` lays a
-    /// table out whole from the whole message set rather than inserting into
-    /// an existing one, so a reopen's table is *replaced*: every heap ID in
-    /// the file is reassigned, which makes every object header that holds one
-    /// stale however little else about it changed. A second finalize (a SWMR
+    /// finalize of a file created with them until one is published. A
+    /// reopen's table is never replaced but changed record by record
+    /// ([`update_found_table`](Self::update_found_table)).
+    /// `build_shared_messages` lays a table out whole from the whole message
+    /// set rather than inserting into an existing one, so every heap ID in
+    /// the file is assigned afresh, which makes every object header that
+    /// holds one stale however little else about it changed. A second finalize (a SWMR
     /// close) keeps the table the first published and answers `false`.
     fn rebuilds_shared_messages(&self) -> bool {
         self.sohm
@@ -17790,8 +17791,9 @@ impl Hdf5Writer {
         self.write_chunk_inner(index, chunk_idx, data)
     }
 
-    /// [`Self::write_chunk`] body; the caller holds the dataset's op lock or
-    /// the writer exclusively.
+    /// The extensible-array body of
+    /// [`H5Dataset::write_chunk`](crate::dataset::H5Dataset::write_chunk);
+    /// the caller holds the dataset's op lock or the writer exclusively.
     pub(crate) fn write_chunk_inner(
         &self,
         index: usize,
