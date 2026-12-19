@@ -3787,7 +3787,7 @@ fn blosc_compress_into<B: Byte>(
     blosc_compress_frame_into(p, BloscThreads::Pool, data, out)
 }
 
-/// [`blosc_compress_into`] of the frame `p` lays out.
+/// [`blosc_filter_compress_into`] of the frame `p` lays out.
 #[cfg(feature = "blosc")]
 fn blosc_compress_frame_into<B: Byte>(
     p: BloscParams,

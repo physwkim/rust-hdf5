@@ -284,11 +284,14 @@ impl std::ops::Deref for LockedMap {
 const MAP_MAX_READ: usize = 8 << 10;
 
 /// Where a read's bytes land: the read's own allocation, or a buffer the
-/// caller holds. The table on [`MAP_MAX_READ`] is priced by this fact:
-/// `Fresh` is its cold row (faulted in as it fills), a caller's buffer its
-/// warm row (already faulted). Callers state the fact; [`ReadSource::map_for`]
-/// alone turns it into a choice, and [`ReadDst::background`] alone decides
-/// what the bytes a read writes no value to hold.
+/// caller holds. Callers state the fact, and [`ReadDst::background`] alone
+/// decides what the bytes a read writes no value to hold.
+#[cfg_attr(
+    feature = "mmap",
+    doc = "The table on [`MAP_MAX_READ`] is priced by the destination: `Fresh` is its cold row \
+           (faulted in as it fills), a caller's buffer its warm row (already \
+           faulted), and [`ReadSource::map_for`] alone turns it into a choice."
+)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ReadDst {
     /// The destination was allocated for this read, and may hold nothing
@@ -436,9 +439,12 @@ impl ReadSource {
     }
 
     /// The one read of the file: up to `buf.len()` bytes at absolute offset
-    /// `at`, straight into `buf`, from the map or the descriptor as
-    /// [`map_for`](Self::map_for) decides; how many it stored, from the
-    /// front. Past the file's last byte: zeros when `zeros`, filling `buf`.
+    /// `at`, straight into `buf`; how many it stored, from the front. Past
+    /// the file's last byte: zeros when `zeros`, filling `buf`.
+    #[cfg_attr(
+        feature = "mmap",
+        doc = "From the map or the descriptor, as [`map_for`](Self::map_for) decides."
+    )]
     fn read_into(
         &self,
         file: &File,
@@ -1121,10 +1127,13 @@ impl FileHandle {
     /// also doesn't enforce reader/writer separation purely through
     /// OS locks during SWMR streaming.
     ///
-    /// A read-only handle is refused: its shared lock is the map's and every
-    /// live share of the map's ([`LockedMap`]), and releasing it here would
-    /// release it under them too. Nothing needs to attach behind a reader in
-    /// any case; the release is the SWMR writer's downgrade.
+    /// A read-only handle is refused: nothing needs to attach behind a
+    /// reader, the release being the SWMR writer's downgrade.
+    #[cfg_attr(
+        feature = "mmap",
+        doc = "Its shared lock is also the map's and every live share of the map's \
+               ([`LockedMap`]), and releasing it here would release it under them too."
+    )]
     pub fn release_lock(&mut self) -> std::io::Result<()> {
         if !self.writable {
             return Err(std::io::Error::new(
