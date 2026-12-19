@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.7
+
+### Fixed
+
+- A SWMR flush failed with "header grew; cannot rewrite in place" when a
+  dataset header outgrew the blocks it was read from: a first hard link
+  added during SWMR, or a libhdf5 file whose header spans more than two
+  chunks. The header now keeps chunk 0 and continues in a new block written
+  before it, as `H5O__alloc_chunk` does.
+- `cargo doc --document-private-items` refused nine intra-doc links; they
+  now resolve.
+
 ## 0.8.6
 
 ### Fixed
