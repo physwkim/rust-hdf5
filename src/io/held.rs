@@ -25,6 +25,8 @@ pub(super) struct Held {
 
 struct Part {
     order: u64,
+    /// The dataset it is held for by itself.
+    dataset: Option<usize>,
     bytes: Vec<u8>,
 }
 
@@ -54,6 +56,16 @@ impl Held {
 
     /// Hold `data`, bound for `at`.
     pub(super) fn put(&mut self, at: u64, data: &[u8]) -> std::io::Result<()> {
+        self.put_for(None, at, data)
+    }
+
+    /// [`put`](Self::put), for [`drop_for`](Self::drop_for) to give up.
+    pub(super) fn put_for(
+        &mut self,
+        dataset: Option<usize>,
+        at: u64,
+        data: &[u8],
+    ) -> std::io::Result<()> {
         if data.is_empty() {
             return Ok(());
         }
@@ -62,9 +74,18 @@ impl Held {
         bytes.extend_from_slice(data);
         self.cut(at, at + data.len() as u64)?;
         self.writes += 1;
-        let order = self.writes;
-        self.parts.insert(at, Part { order, bytes });
+        let part = Part {
+            order: self.writes,
+            dataset,
+            bytes,
+        };
+        self.parts.insert(at, part);
         Ok(())
+    }
+
+    /// Give up what is held for `dataset`.
+    pub(super) fn drop_for(&mut self, dataset: usize) {
+        self.parts.retain(|_, part| part.dataset != Some(dataset));
     }
 
     /// Give up what is held of `at .. end`.
@@ -93,8 +114,8 @@ impl Held {
         bytes.try_reserve_exact(part.bytes.len() - keep)?;
         bytes.extend_from_slice(&part.bytes[keep..]);
         part.bytes.truncate(keep);
-        let order = part.order;
-        self.parts.insert(at, Part { order, bytes });
+        let rest = Part { bytes, ..*part };
+        self.parts.insert(at, rest);
         Ok(())
     }
 
@@ -214,6 +235,16 @@ mod tests {
         held.written(false);
         assert!(held.is_empty());
         assert_eq!(held.end(), 0);
+    }
+
+    #[test]
+    fn what_is_held_for_a_dataset_is_given_up_with_it() {
+        let mut held = Held::default();
+        held.put_for(Some(1), 0, &[1; 12]).unwrap();
+        held.put_for(Some(2), 20, &[2; 4]).unwrap();
+        held.put(4, &[3; 4]).unwrap();
+        held.drop_for(1);
+        assert_eq!(parts(&mut held, false), [(20, vec![2; 4]), (4, vec![3; 4])]);
     }
 
     #[test]

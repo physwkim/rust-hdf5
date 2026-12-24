@@ -1810,8 +1810,8 @@ mod tests {
             for (i, piece) in got.iter().enumerate() {
                 let new = after.and_then(|a| a.get(i));
                 let known = [before.get(i), new].contains(&Some(piece));
-                let unwritten =
-                    (before.get(i).is_none() || new.is_none()) && piece.iter().all(|&b| b == 0);
+                let zeros = |piece: &Vec<u8>| piece.iter().all(|&b| b == 0);
+                let unwritten = (before.get(i).is_none_or(zeros) || new.is_none()) && zeros(piece);
                 assert!(known || unwritten, "{when}: piece {i} of {name}");
             }
         }
@@ -1856,10 +1856,10 @@ mod tests {
             if !refused.is_empty() && room % 4 != 0 {
                 continue;
             }
-            // The old strings are freed before the new ones are written.
+            // What these had goes before the new is written.
             let mut before = before.clone();
             if !refused.is_empty() {
-                before.remove("strings");
+                before.retain(|name, _| name != "strings" && !name.ends_with(" cut"));
             }
             let check = |when: &str| {
                 let got = contents(&dir.file(), when);
@@ -2180,5 +2180,213 @@ mod tests {
         });
         names(&mut session, "bt1");
         check_closes("classic", classic, made, session);
+    }
+
+    /// A chunk at the edge that is filtered once it is whole, or no longer
+    /// once it is partial, takes the form the extent in the file asks for.
+    #[test]
+    fn a_refused_close_leaves_the_chunks_at_the_edge_in_their_form() {
+        for headers_grow in [true, false] {
+            let (made, session) = edge_files(headers_grow);
+            check_closes("edge", latest, made, session);
+        }
+    }
+
+    /// Space the file has but the disk does not, below the end the headers in
+    /// the file know: a chunk or an index block that goes there can be
+    /// refused after all, so it is down before anything names it.
+    #[test]
+    fn a_refused_close_leaves_nothing_named_in_a_hole() {
+        for headers_grow in [true, false] {
+            let (mut made, mut session) = edge_files(headers_grow);
+            made.add("create", |w| {
+                w.create_dataset("deleted data", u8_type(), &[1 << 14])?;
+                let max = [MAX, MAX];
+                w.create_btree_v2_dataset("deleted index", u8_type(), &[400, 4], &max, &[1, 4])?;
+                (0..400).try_for_each(|c| {
+                    let i = at(w, "deleted index");
+                    w.write_chunk_at_coords(i, &[c, 0], &[7; 4])
+                })
+            });
+            let delete = |w: &Hdf5Writer| {
+                w.delete_dataset("deleted data")?;
+                w.delete_dataset("deleted index")?;
+                for (at, len) in w.free_blocks() {
+                    punch(at..at + len);
+                }
+                Ok(())
+            };
+            let step = ("make a hole".into(), Box::new(delete) as _);
+            session.0.insert(0, step);
+            check_closes("hole", latest, made, session);
+        }
+    }
+
+    /// What waited for the headers of a file is in it once a SWMR session
+    /// has begun, and nothing written later waits.
+    #[test]
+    fn no_index_waits_once_a_swmr_session_has_begun() {
+        let dir = TmpDir::new("edge-swmr");
+        let (made, session) = edge_files(false);
+        let w = latest(&dir.file());
+        made.0.iter().for_each(|(_, step)| step(&w).unwrap());
+        w.close().unwrap();
+        let mut w = Hdf5Writer::open_append(&dir.file()).unwrap();
+        session.0.iter().for_each(|(_, step)| step(&w).unwrap());
+        w.finalize_for_swmr().unwrap();
+        let new = vec![5; 96];
+        let names = w.dataset_names();
+        for name in &names {
+            let i = at(&w, name);
+            let coords = [0, 0];
+            let rank = w.dataset_dims(i).len();
+            w.write_chunk_at_coords(i, &coords[..rank], &new).unwrap();
+            w.flush_dataset(i).unwrap();
+        }
+        let read = contents(&dir.file(), "live");
+        w.close().unwrap();
+        for name in &names {
+            assert_eq!(read[name].concat()[..96], new, "{name}");
+        }
+        assert_eq!(read, contents(&dir.file(), "closed"));
+    }
+
+    /// An index that waits for the headers and is refused at the last close,
+    /// whole or in part, keeps its dataset at the extent it had, and the
+    /// others get theirs.
+    #[test]
+    fn a_close_writes_the_headers_of_the_indexes_that_fit() {
+        const SETS: [&str; 3] = ["a", "edge", "c"];
+        // An extensible array goes on from one data block to the next: the
+        // first is written over, and the second is what the disk refuses.
+        for (kind, whole, chunks) in [("btree v2", 3, 4), ("extensible array", 5, 21)] {
+            let dir = TmpDir::new("waiting");
+            let made = dir.0.join("made.h5");
+            let rank = if kind == "btree v2" { 2 } else { 1 };
+            let w = latest(&made);
+            for name in SETS {
+                let (dims, max, chunk) = ([96 * whole + 40, 1], [MAX, MAX], [96, 1]);
+                let (dims, max, chunk) = (&dims[..rank], &max[..rank], &chunk[..rank]);
+                let (u8s, filter) = (u8_type(), deflate());
+                let i = if kind == "btree v2" {
+                    w.create_btree_v2_dataset_with_pipeline(name, u8s, dims, max, chunk, filter)
+                } else {
+                    w.create_chunked_dataset_with_pipeline(name, u8s, dims, max, chunk, filter)
+                }
+                .unwrap();
+                if name == "edge" {
+                    w.set_dont_filter_partial_chunks(i);
+                }
+                for c in 0..=whole {
+                    w.write_chunk_at_coords(i, &[c, 0][..rank], &noise(c, 96))
+                        .unwrap();
+                }
+            }
+            w.close().unwrap();
+            let before = contents(&made, "made");
+            let run = |room: usize| {
+                unlimited();
+                std::fs::copy(&made, dir.file()).unwrap();
+                let mut w = Hdf5Writer::open_append(&dir.file()).unwrap();
+                // From here on it tells what the file writes from what it
+                // only reaches past.
+                leave(1 << 20);
+                write_direct();
+                for name in SETS {
+                    w.set_dataset_extent(at(&w, name), &[96 * chunks, 1][..rank])
+                        .unwrap();
+                }
+                w.write_chunk_at_coords(at(&w, "edge"), &[chunks - 1, 0][..rank], &noise(9, 96))
+                    .unwrap();
+                w.handle().flush().unwrap();
+                leave(room);
+                w.close()
+            };
+            run(1 << 20).unwrap();
+            let after = contents(&dir.file(), "whole");
+            let mut kept = 0;
+            for room in 0.. {
+                let closed = run(room);
+                let when = format!("{kind}, room for {room} blocks");
+                let got = contents(&dir.file(), &when);
+                if closed.is_ok() {
+                    assert!(got == after, "{when}");
+                    break;
+                }
+                assert!(got["edge"] == before["edge"], "{when}");
+                kept += usize::from(got["a"] == after["a"] && got["c"] == after["c"]);
+            }
+            assert!(kept > 0, "{kind}");
+        }
+    }
+
+    /// Datasets whose partial edge chunks go unfiltered, and a session that
+    /// moves the edge. Unless its `headers_grow`, only what it writes and the
+    /// indexes take room.
+    fn edge_files(headers_grow: bool) -> (Steps, Steps) {
+        let (mut made, mut session) = (Steps::default(), Steps::default());
+        // With the chunk written once the edge has moved.
+        let ways: [(&str, &[u64], u64); 5] = [
+            ("grown", &[96 * 4], 1),
+            ("shrunk", &[200], 1),
+            ("absent", &[96 * 4], 3),
+            ("cut", &[96 * 3, 96 * 4], 3),
+            ("far", &[96 * 8], 6),
+        ];
+        for (kind, (way, extents, next)) in ["ea", "fixed", "bt2"]
+            .into_iter()
+            .flat_map(|kind| ways.map(|way| (kind, way)))
+        {
+            let name = format!("{kind} {way}");
+            let rank = if kind == "bt2" { 2 } else { 1 };
+            let created = name.clone();
+            made.add("create", move |w| {
+                let name = created.as_str();
+                let (dims, chunk) = (&[96 * 3 + 40, 1][..rank], &[96, 1][..rank]);
+                let (u8s, filter) = (u8_type(), deflate());
+                let i = if kind == "fixed" {
+                    let (max, filter) = ([96 * 8], Some(filter));
+                    w.create_fixed_array_dataset_with_max(name, u8s, dims, &max, chunk, filter)?
+                } else if kind == "ea" {
+                    w.create_chunked_dataset_with_pipeline(name, u8s, dims, &[MAX], chunk, filter)?
+                } else {
+                    let max = [MAX, MAX];
+                    w.create_btree_v2_dataset_with_pipeline(name, u8s, dims, &max, chunk, filter)?
+                };
+                w.set_dont_filter_partial_chunks(i);
+                for c in 0..if way == "absent" { 3 } else { 4 } {
+                    w.write_chunk_at_coords(i, &[c, 0][..rank], &noise(c, 96))?;
+                }
+                Ok(())
+            });
+            let write = move |w: &Hdf5Writer, name: &str, c: u64, seed: u64| {
+                let i = at(w, name);
+                w.write_chunk_at_coords(i, &[c, 0][..rank], &noise(seed, 96))?;
+                match headers_grow {
+                    true => w.flush_dataset(i),
+                    false => Ok(()),
+                }
+            };
+            let written = name.clone();
+            session.add("write", move |w| write(w, &written, 0, 7));
+            let moved = name.clone();
+            session.add("move the edge", move |w| {
+                extents
+                    .iter()
+                    .try_for_each(|&n| w.set_dataset_extent(at(w, &moved), &[n, 1][..rank]))
+            });
+            let named = name.clone();
+            session.add("write on", move |w| write(w, &name, next, 8));
+            if !headers_grow {
+                continue;
+            }
+            session.add("name attributes", move |w| {
+                (0..20).try_for_each(|i| {
+                    let attribute = number(&format!("attribute {i}"), i);
+                    w.add_dataset_attribute(at(w, &named), attribute)
+                })
+            });
+        }
+        (made, session)
     }
 }

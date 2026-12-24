@@ -1312,6 +1312,26 @@ impl FileHandle {
         self.pending.with(|w| w.held.start(fresh));
     }
 
+    /// Hold back this write, whatever becomes of others, until the next
+    /// [`write_held`](Self::write_held) or [`drop_held_for`](Self::drop_held_for)
+    /// its `dataset`.
+    pub(crate) fn hold_write(
+        &self,
+        dataset: usize,
+        offset: u64,
+        data: &[u8],
+    ) -> std::io::Result<()> {
+        let _admitted = self.failure.admit()?;
+        let at = self.abs(offset)?;
+        self.pending
+            .with(|w| w.held.put_for(Some(dataset), at, data))
+    }
+
+    /// Give up the writes held back for `dataset`.
+    pub(crate) fn drop_held_for(&self, dataset: usize) {
+        self.pending.with(|w| w.held.drop_for(dataset));
+    }
+
     /// Let writes reach the file again. What is held stays held, for
     /// [`write_held`](Self::write_held).
     pub(crate) fn release_held(&self) {
