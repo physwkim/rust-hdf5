@@ -97,6 +97,8 @@ fn a_chunk_that_does_not_store_fails_the_close_and_the_file_is_still_written() {
     }
     let err = file.close().unwrap_err().to_string();
     assert!(err.contains("LZF"), "{err}");
+    // `bad` lives on: the closed file is not locked for it.
+    drop(H5File::open_rw(&path).unwrap());
     drop(bad);
 
     let want: Vec<i32> = (0..32)

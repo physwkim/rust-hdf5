@@ -25,7 +25,7 @@ use crate::io::file_handle::FileId;
 use crate::io::locking::FileLocking;
 use crate::io::reader::{ExternalEdge, SuperblockExtension};
 use crate::io::writer::{Entered, FileSpaceConfig, SharedMessageConfig};
-use crate::io::{Hdf5Reader, Hdf5Writer};
+use crate::io::{Hdf5Reader, Hdf5Writer, IoResult};
 
 use crate::dataset::{DatasetAccess, DatasetBuilder, H5Dataset};
 use crate::error::{Hdf5Error, Result};
@@ -1617,18 +1617,21 @@ impl H5File {
     /// The file is also auto-finalized on drop, but calling `close()` lets
     /// you handle errors.
     pub fn close(self) -> Result<()> {
-        let old = {
-            let mut inner = borrow_inner_to_close(&self.inner)?;
-            std::mem::replace(&mut *inner, H5FileInner::Closed)
-        };
-        match old {
-            H5FileInner::Writer(writer) => {
-                writer.close()?;
-                Ok(())
+        self.close_through(|writer| writer.close_in_place(true))
+    }
+
+    /// Close the file for every handle into it. One that failed for good
+    /// stays, for the next close to give its error again.
+    fn close_through(&self, close: impl FnOnce(&mut Hdf5Writer) -> IoResult<()>) -> Result<()> {
+        let mut inner = borrow_inner_to_close(&self.inner)?;
+        if let H5FileInner::Writer(writer) = &mut *inner {
+            let closed = close(writer);
+            if !writer.is_closed() {
+                return Ok(closed?);
             }
-            H5FileInner::Reader(_) => Ok(()),
-            H5FileInner::Closed => Ok(()),
         }
+        *inner = H5FileInner::Closed;
+        Ok(())
     }
 
     /// [`close`](Self::close) that can be called again after it failed, for
@@ -1637,27 +1640,22 @@ impl H5File {
     /// `close` gives up what the file does not take. Here, if data does not
     /// fit, the file stays open as it was. If only the metadata does not fit,
     /// the data is written, and the file takes nothing but another
-    /// `try_close` or `close`. Dropping the file tries once more. Until one
-    /// succeeds, a file that existed before can be read with the metadata it
-    /// had, except for what was deleted since and variable-length attribute
-    /// values that were replaced; a new one cannot be read at all.
+    /// `try_close` or `close`.
     ///
-    /// Not kept for the next call: a chunk an earlier operation reported as
-    /// not written, and anything once the operating system reports that it
-    /// lost data it had accepted (a failed `fsync`), which closes the file.
+    /// Dropping the last handle into the file tries once more. The disk still
+    /// full, a dataset is then cut to an extent that shows no data the file
+    /// did not take. If the metadata does not fit, a file that existed before
+    /// can be read as it was, except for what was deleted since, and a new one
+    /// not at all. Until that drop, either may be unreadable.
+    ///
+    /// A failed `fsync`, after which the operating system may have lost data
+    /// it had accepted, closes the file for good; each later call returns the
+    /// same error.
     ///
     /// Once it succeeds, every handle into the file is closed, as after
     /// `close`.
     pub fn try_close(&self) -> Result<()> {
-        let mut inner = borrow_inner_to_close(&self.inner)?;
-        let (closed, done) = match &mut *inner {
-            H5FileInner::Writer(writer) => (writer.try_close(true), writer.is_closed()),
-            H5FileInner::Reader(_) | H5FileInner::Closed => (Ok(()), true),
-        };
-        if done {
-            *inner = H5FileInner::Closed;
-        }
-        Ok(closed?)
+        self.close_through(|writer| writer.try_close(true))
     }
 
     /// Close the file without a final `fsync` (write mode only).
@@ -1676,18 +1674,7 @@ impl H5File {
     /// For a reader or an already-closed file this is a no-op, matching
     /// [`close`](Self::close).
     pub fn close_no_sync(self) -> Result<()> {
-        let old = {
-            let mut inner = borrow_inner_to_close(&self.inner)?;
-            std::mem::replace(&mut *inner, H5FileInner::Closed)
-        };
-        match old {
-            H5FileInner::Writer(writer) => {
-                writer.close_no_sync()?;
-                Ok(())
-            }
-            H5FileInner::Reader(_) => Ok(()),
-            H5FileInner::Closed => Ok(()),
-        }
+        self.close_through(|writer| writer.close_in_place(false))
     }
 
     /// Hand every byte written so far to the operating system. Only

@@ -27,6 +27,7 @@ thread_local! {
     static DIRECT: Cell<bool> = const { Cell::new(false) };
     static UNCACHED: Cell<bool> = const { Cell::new(false) };
     static READS: Cell<Option<usize>> = const { Cell::new(None) };
+    static SYNCS: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 /// Leave this thread's writes `blocks` more blocks than the files it writes
@@ -95,10 +96,26 @@ pub(super) fn admit_read() -> std::io::Result<()> {
     }
 }
 
+/// This thread's `fsync` after the next `syncs` fails, and those after it
+/// do not, as the kernel tells of dropped pages once.
+fn fail_sync_after(syncs: usize) {
+    SYNCS.set(Some(syncs));
+}
+
+pub(super) fn admit_sync() -> std::io::Result<()> {
+    let left = SYNCS.get();
+    SYNCS.set(left.and_then(|n| n.checked_sub(1)));
+    match left {
+        Some(0) => Err(Error::other("the fsync failed (test)")),
+        _ => Ok(()),
+    }
+}
+
 /// End the limit.
 pub(crate) fn unlimited() {
     DISK.set(None);
     READS.set(None);
+    SYNCS.set(None);
     DIRECT.set(false);
     UNCACHED.set(false);
 }
@@ -1464,6 +1481,154 @@ mod tests {
             }
         }
         assert!(refused > 0);
+    }
+
+    /// The kernel tells of a failed `fsync` once. The writer tells of it at
+    /// every close from then on, whenever in the session it came, and the file
+    /// is the next writer's.
+    #[test]
+    fn a_failed_fsync_fails_every_later_close() {
+        let dir = TmpDir::new("fsync");
+        for live in [false, true] {
+            let mut failed = 0;
+            for syncs in 0.. {
+                let when = format!("live {live}, {syncs} syncs");
+                unlimited();
+                let mut w = SwmrWriter::create(&dir.file()).unwrap();
+                w.create_streaming_dataset("d", u8_type(), &[40]).unwrap();
+                w.append_frame(0, &[1; 40]).unwrap();
+                fail_sync_after(syncs);
+                let mut session = || {
+                    if live {
+                        w.start_swmr()?;
+                    }
+                    w.append_frame(0, &[2; 40])?;
+                    w.flush()?;
+                    w.append_frame(0, &[3; 40])
+                };
+                let told = session();
+                let closed = w.try_close();
+                if SYNCS.get().is_some() {
+                    told.and(closed).unwrap();
+                    break;
+                }
+                failed += 1;
+                let next = H5File::open_rw(dir.file()).unwrap();
+                let d = next
+                    .new_dataset::<u8>()
+                    .shape([500])
+                    .create("next")
+                    .unwrap();
+                d.write_raw(&[7u8; 500]).unwrap();
+                drop(d);
+                next.close().unwrap();
+                let left = std::fs::read(dir.file()).unwrap();
+                for closed in [closed, w.try_close(), w.start_swmr(), w.try_close()] {
+                    let e = closed.expect_err(&when).to_string();
+                    assert!(e.contains("the fsync failed"), "{when}: {e}");
+                }
+                assert!(w.enter().is_err(), "{when}");
+                drop(w);
+                assert!(std::fs::read(dir.file()).unwrap() == left, "{when}");
+                let frames = read(&dir.file(), "d");
+                assert!(frames[..40] == [1; 40], "{when}");
+                assert!(frames[40..] == [[2; 40], [3; 40]].concat()[..frames.len() - 40]);
+                assert_eq!(read(&dir.file(), "next"), [7; 500]);
+            }
+            assert!(failed > usize::from(live), "live {live}: {failed}");
+        }
+    }
+
+    /// A dataset handle alive over a refused close does not keep the file: the
+    /// next writer has it, and what the first still held stays out of it.
+    #[test]
+    fn a_refused_close_lets_the_file_go_with_a_handle_alive() {
+        let dir = TmpDir::new("handle");
+        let closes: [fn(H5File) -> crate::Result<()>; 2] = [H5File::close, H5File::close_no_sync];
+        for (existed, close) in [false, true]
+            .into_iter()
+            .flat_map(|e| closes.map(|c| (e, c)))
+        {
+            let mut refused = 0;
+            for room in 0.. {
+                let when = format!("existed {existed}, room {room}");
+                unlimited();
+                let _ = std::fs::remove_file(dir.file());
+                if existed {
+                    let f = H5File::create(dir.file()).unwrap();
+                    let d = f.new_dataset::<u8>().shape([40]).create("old").unwrap();
+                    d.write_raw(&[7u8; 40]).unwrap();
+                    f.close().unwrap();
+                }
+                let f = match existed {
+                    true => H5File::open_rw(dir.file()),
+                    false => H5File::create(dir.file()),
+                }
+                .unwrap();
+                let d = f
+                    .new_dataset::<u8>()
+                    .shape([0, 100])
+                    .chunk(&[8, 100])
+                    .max_shape(&[None, Some(100)])
+                    .create("d")
+                    .unwrap();
+                d.extend(&[10, 100]).unwrap();
+                leave(room);
+                let told = d.write_slice(&[0, 0], &[10, 100], &[5u8; 1000]);
+                let closed = close(f);
+                unlimited();
+                match (told, closed) {
+                    (Ok(()), Ok(())) => break,
+                    // What the write was refused, the close does not owe.
+                    (Err(_), Ok(())) => continue,
+                    (_, Err(_)) => refused += 1,
+                }
+                let locked =
+                    |e: crate::Hdf5Error| assert!(!e.to_string().contains("lock"), "{when}: {e}");
+                let _ = H5File::open(dir.file()).map_err(locked);
+                match H5File::open_rw(dir.file()) {
+                    Ok(_) => {}
+                    Err(e) if existed => panic!("{when}: {e}"),
+                    Err(e) => locked(e),
+                }
+                let next = H5File::create(dir.file()).unwrap_or_else(|e| panic!("{when}: {e}"));
+                let n = next
+                    .new_dataset::<u8>()
+                    .shape([9000])
+                    .create("next")
+                    .unwrap();
+                n.write_raw(&[9u8; 9000]).unwrap();
+                next.close().unwrap();
+                let left = std::fs::read(dir.file()).unwrap();
+                assert!(
+                    d.write_slice(&[0, 0], &[1, 100], &[6u8; 100]).is_err(),
+                    "{when}"
+                );
+                drop(d);
+                assert!(std::fs::read(dir.file()).unwrap() == left, "{when}");
+            }
+            assert!(refused > 20, "existed {existed}: {refused}");
+        }
+    }
+
+    /// A writer that has closed its file leaves it alone, to the next one.
+    #[test]
+    fn a_closed_writer_starts_no_swmr() {
+        let dir = TmpDir::new("closed");
+        let mut w = SwmrWriter::create(&dir.file()).unwrap();
+        w.create_streaming_dataset("d", u8_type(), &[40]).unwrap();
+        w.append_frame(0, &[1; 40]).unwrap();
+        w.try_close().unwrap();
+        let next = Hdf5Writer::open_append(&dir.file()).unwrap();
+        let i = next.create_dataset("next", u8_type(), &[9000]).unwrap();
+        next.write_dataset_raw(i, &noise(1, 9000)).unwrap();
+        next.close().unwrap();
+        let left = std::fs::read(dir.file()).unwrap();
+        w.start_swmr().unwrap_err();
+        w.writer_mut().finalize_for_swmr().unwrap_err();
+        w.try_close().unwrap();
+        drop(w);
+        assert!(std::fs::read(dir.file()).unwrap() == left);
     }
 
     /// Replacing the strings of a file over and over keeps it at the size of

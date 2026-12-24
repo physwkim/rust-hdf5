@@ -1132,7 +1132,7 @@ impl SwmrWriter {
     }
 
     /// [`close`](Self::close) without the final `fsync`, as
-    /// [`Hdf5Writer::close_no_sync`] closes.
+    /// [`H5File::close_no_sync`](crate::H5File::close_no_sync) closes.
     #[track_caller]
     pub fn close_no_sync(self) -> IoResult<()> {
         self.close_with(false)

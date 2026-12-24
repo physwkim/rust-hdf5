@@ -3011,7 +3011,6 @@ struct Replaced {
 }
 
 /// How far a writer's one close has come.
-#[derive(Clone, Copy, PartialEq, Eq)]
 enum Closing {
     /// Not begun: the file is open.
     Open,
@@ -3020,8 +3019,9 @@ enum Closing {
     Starting,
     /// Those of a close are.
     Held,
-    /// Done, or failed for good.
-    Done,
+    Closed,
+    /// It failed for good, with an error each later close gives again.
+    Failed(crate::io::IoError),
 }
 
 /// The blocks taken for one structure while it is written: what no
@@ -25404,7 +25404,7 @@ impl Hdf5Writer {
     /// Flush a chunked dataset's index structures, syncing only if `sync`.
     ///
     /// `finalize` threads its own durability choice here so that a
-    /// [`close_no_sync`](Self::close_no_sync) skips this per-dataset
+    /// [`close_in_place`](Self::close_in_place) without `sync` skips this per-dataset
     /// `sync_data` too — otherwise gating only the final `sync_all` would
     /// leave one `fdatasync` per indexed dataset and defeat the fast close.
     fn flush_dataset_synced(&self, index: usize, sync: bool) -> IoResult<()> {
@@ -26403,12 +26403,9 @@ impl Hdf5Writer {
         Ok(stamps)
     }
 
-    /// Finalize and close the file.
-    ///
-    /// Writes the dataset object headers, root group object header, and
-    /// superblock. After this call the file is a valid HDF5 file.
+    #[cfg(test)]
     #[track_caller]
-    pub fn close(mut self) -> IoResult<()> {
+    pub(crate) fn close(mut self) -> IoResult<()> {
         self.close_in_place(true)
     }
 
@@ -26417,13 +26414,18 @@ impl Hdf5Writer {
     /// the returned [`Entered`] until it is done.
     #[track_caller]
     pub(crate) fn enter(&self) -> IoResult<Entered> {
-        let why = match self.closing {
+        let why = match &self.closing {
             Closing::Open => return self.enter_close(),
             Closing::Starting => {
                 "start_swmr failed: only another start_swmr or a close can follow it"
             }
             Closing::Held => "a close failed: only another close can follow it",
-            Closing::Done => "the file is closed",
+            Closing::Closed => "the file is closed",
+            Closing::Failed(why) => {
+                return Err(crate::io::IoError::InvalidState(format!(
+                    "the file is closed, and closing it failed: {why}"
+                )))
+            }
         };
         Err(crate::io::IoError::InvalidState(why.into()))
     }
@@ -26444,20 +26446,38 @@ impl Hdf5Writer {
 
     /// Whether no close has begun: the file takes operations.
     pub(crate) fn is_open(&self) -> bool {
-        self.closing == Closing::Open
+        matches!(self.closing, Closing::Open)
     }
 
-    /// Whether a close is done, or failed for good.
+    /// Whether a close is done.
     pub(crate) fn is_closed(&self) -> bool {
-        self.closing == Closing::Done
+        matches!(self.closing, Closing::Closed)
     }
 
-    /// [`close`](Self::close), or [`close_no_sync`](Self::close_no_sync)
-    /// without `sync`, for a holder that cannot give the writer up by value
-    /// because it has a `Drop` of its own ([`SwmrWriter`]): the same
-    /// one-shot commit, after which this writer's `Drop` is a no-op.
+    /// What the last close came to, once there is nothing left to close.
+    fn ended(&self) -> Option<IoResult<()>> {
+        match &self.closing {
+            Closing::Open | Closing::Starting | Closing::Held => None,
+            Closing::Closed => Some(Ok(())),
+            Closing::Failed(why) => Some(Err(why.again())),
+        }
+    }
+
+    /// Have `why` end the writer, with the file left to whoever opens it next.
+    fn fail(&mut self, why: crate::io::IoError) -> crate::io::IoError {
+        if self.ended().is_none() {
+            self.leave_as_named();
+            self.handle.abandon();
+            self.closing = Closing::Failed(why.again());
+        }
+        why
+    }
+
+    /// Write what the file still lacks and close it. A failure is final:
+    /// every later close gives it again, and `Drop` does nothing more.
     ///
-    /// [`SwmrWriter`]: crate::io::swmr::SwmrWriter
+    /// Without `sync` the bytes are handed to the operating system, for any
+    /// process to read, but may not survive its crash. `Drop` syncs.
     #[track_caller]
     pub(crate) fn close_in_place(&mut self, sync: bool) -> IoResult<()> {
         let _op = self.enter_close()?;
@@ -26472,38 +26492,25 @@ impl Hdf5Writer {
     #[track_caller]
     pub(crate) fn try_close(&mut self, sync: bool) -> IoResult<()> {
         let _op = self.enter_close()?;
+        if let Some(ended) = self.ended() {
+            return ended;
+        }
         self.forget_live_view();
-        if self.closing == Closing::Open {
-            self.store_content(sync)?;
-        }
-        let closed = self.close_content(sync);
-        if self.closing != Closing::Done {
-            return closed;
-        }
-        if closed.is_err() {
-            self.leave_as_named();
-        }
-        closed.and(self.handle.release_lock().map_err(Into::into))
+        let stored = match self.is_open() {
+            true => self.store_content(sync),
+            false => Ok(()),
+        };
+        let closed = stored.and_then(|()| self.close_content(sync));
+        closed.map_err(|e| self.refuse_close(e))
     }
 
-    /// Finalize and close the file without a final `fsync`.
-    ///
-    /// Identical to [`close`](Self::close) — the same object headers and
-    /// superblock are written, so on return the file is a complete, valid HDF5
-    /// file readable by any process — except that the trailing `sync_all`
-    /// (fsync) is skipped. The bytes are handed to the OS but are not
-    /// guaranteed durable against power loss or an OS crash until the OS
-    /// flushes its page cache; a normal process exit or a same-machine reader
-    /// sees the full file regardless.
-    ///
-    /// This trades durability for speed: `sync_all` typically dominates close
-    /// latency, so bulk writers that do not need crash durability (the file can
-    /// be regenerated) can use this to avoid that cost. Use [`close`](Self::close)
-    /// when durability matters. `Drop` always finalizes durably, so a writer
-    /// finalized this way must reach `close_no_sync` explicitly.
-    #[track_caller]
-    pub fn close_no_sync(mut self) -> IoResult<()> {
-        self.close_in_place(false)
+    /// Why a close failed. Where no later one can succeed it was the last,
+    /// which writes all it can.
+    fn refuse_close(&mut self, why: crate::io::IoError) -> crate::io::IoError {
+        match self.handle.unsynced() {
+            Some(_) => self.finalize(true).err().unwrap_or(why),
+            None => why,
+        }
     }
 
     /// The space the next block may be taken from ahead of the file's end.
@@ -26759,17 +26766,19 @@ impl Hdf5Writer {
     /// called again, or the file closed.
     pub fn finalize_for_swmr(&mut self) -> IoResult<()> {
         self.forget_live_view();
-        let held = match self.closing {
-            Closing::Open => self.hold_headers_for_swmr(),
-            Closing::Starting => Ok(()),
-            Closing::Held | Closing::Done => self.enter().map(drop),
-        };
-        if let Err(e) = held.and_then(|()| self.commit_headers(true)) {
-            if self.closing == Closing::Done {
-                self.leave_as_named();
+        let started = self.write_for_swmr();
+        started.map_err(|e| self.refuse_close(e))
+    }
+
+    fn write_for_swmr(&mut self) -> IoResult<()> {
+        match self.closing {
+            Closing::Open => self.hold_headers_for_swmr()?,
+            Closing::Starting => {}
+            Closing::Held | Closing::Closed | Closing::Failed(_) => {
+                self.enter()?;
             }
-            return Err(e);
         }
+        self.commit_headers(true)?;
         self.closing = Closing::Open;
 
         // The write that lets a reader in, so from it on, writes reach the
@@ -26884,37 +26893,38 @@ impl Hdf5Writer {
     /// durable against power loss / OS crash before returning. `sync == false`
     /// skips that fsync: the file is still fully written to the OS and readable
     /// by any process, but durability is left to the OS page-cache flush. This
-    /// is the only difference between [`close`](Self::close) (durable) and
-    /// [`close_no_sync`](Self::close_no_sync) (fast).
+    /// is the only difference between a durable close and a fast one
+    /// ([`close_in_place`](Self::close_in_place)).
     fn finalize(&mut self, sync: bool) -> IoResult<()> {
         // What does not store is reported once the file is whole, as
         // `H5F__flush_phase1` and `H5D__chunk_dest` go on past a chunk
         // (H5Fint.c:2305-2307, H5Dchunk.c:3803).
-        let stored = match self.closing {
-            Closing::Open => self.store_content(sync),
-            Closing::Starting | Closing::Held | Closing::Done => Ok(()),
-        };
-        let closed = self.close_content(sync);
-        if closed.is_err() {
-            self.closing = Closing::Done;
-            self.leave_as_named();
+        if let Some(ended) = self.ended() {
+            return ended;
         }
-        stored.and(closed)
+        let stored = match self.is_open() {
+            true => self.store_content(sync),
+            false => Ok(()),
+        };
+        let closed = self.close_content(sync).map_err(|e| self.fail(e));
+        let ended = stored.and(closed);
+        if let Err(why) = &ended {
+            self.closing = Closing::Failed(why.again());
+        }
+        ended
     }
 
     /// Everything after [`store_content`](Self::store_content): lay the
     /// headers out, unless a close before this one has, and have the file
     /// take them.
     fn close_content(&mut self, sync: bool) -> IoResult<()> {
-        if self.closing == Closing::Starting {
+        if matches!(self.closing, Closing::Starting) {
             // Without what a close adds to them: the superblock extension.
             self.commit_headers(sync)?;
             self.closing = Closing::Open;
         }
-        match self.closing {
-            Closing::Open => self.hold_headers(Closing::Held, Self::write_headers)?,
-            Closing::Starting | Closing::Held => {}
-            Closing::Done => return Ok(()),
+        if self.is_open() {
+            self.hold_headers(Closing::Held, Self::write_headers)?;
         }
         self.commit_headers(sync)?;
         // Durability is opt-in per call: `close` passes `true`, `close_no_sync`
@@ -26923,6 +26933,9 @@ impl Hdf5Writer {
         if sync {
             self.handle.sync_all()?;
         }
+        // A handle into the file can keep this writer after its close.
+        self.handle.release_lock()?;
+        self.closing = Closing::Closed;
         Ok(())
     }
 
@@ -26934,7 +26947,12 @@ impl Hdf5Writer {
         held: Closing,
         write: impl FnOnce(&mut Self) -> IoResult<()>,
     ) -> IoResult<()> {
-        self.closing = Closing::Done;
+        self.lay_headers(write).map_err(|e| self.fail(e))?;
+        self.closing = held;
+        Ok(())
+    }
+
+    fn lay_headers(&mut self, write: impl FnOnce(&mut Self) -> IoResult<()>) -> IoResult<()> {
         // A header may be laid over a block an earlier delete gave up, which
         // the file need not have taken when it was written past.
         let named = self.named_end.get();
@@ -26979,9 +26997,7 @@ impl Hdf5Writer {
         }
         let objects = std::mem::take(&mut *self.replaced_attribute_objects.lock());
         self.remove_or_leak_heap_objects(objects);
-        write(self)?;
-        self.closing = held;
-        Ok(())
+        write(self)
     }
 
     /// Give the file the headers held back: first what goes to fresh space,
@@ -26997,11 +27013,9 @@ impl Hdf5Writer {
         self.handle.forget(eof, u64::MAX);
         self.handle.write_held(true)?;
         self.handle.extend_to(eof)?;
-        let held = std::mem::replace(&mut self.closing, Closing::Done);
         if sync && self.headers_end > 0 {
             self.handle.sync_data()?;
         }
-        self.closing = held;
         self.named_end.raise(eof);
         self.handle.write_held(false)?;
         // End the file where its address space ends (`H5FD_truncate`, which
@@ -27017,7 +27031,6 @@ impl Hdf5Writer {
                 m.index_wait_mut().and_then(Option::take);
             }
         }
-        self.closing = Closing::Done;
         Ok(())
     }
 
@@ -27092,6 +27105,9 @@ impl Hdf5Writer {
     /// the others did; the first failure is returned.
     fn store_content(&mut self, sync: bool) -> IoResult<()> {
         self.close_ended_opens();
+        // An index is synced ahead of what names it, which a file without
+        // headers does not have.
+        let sync = sync && self.headers_end > 0;
         let mut stored = self.dropped_chunks.get_mut().take().map_or(Ok(()), Err);
         for i in 0..self.dataset_count() {
             if !self.ds(i).lock().life.freed() {
@@ -28135,7 +28151,7 @@ impl Hdf5Writer {
 
 impl Drop for Hdf5Writer {
     fn drop(&mut self) {
-        if self.closing != Closing::Done {
+        if self.ended().is_none() {
             if let Ok(_op) = self.enter_close() {
                 // Best-effort finalize on drop. Drop cannot return a Result,
                 // so a failure here is otherwise invisible: it would leave a
@@ -32259,7 +32275,7 @@ mod tests {
     /// file lock instead of finalizing and rewriting what is being inspected.
     fn read_only_append(path: &std::path::Path) -> Hdf5Writer {
         let mut w = Hdf5Writer::open_append(path).unwrap();
-        w.closing = Closing::Done;
+        w.closing = Closing::Closed;
         w
     }
 
@@ -32377,7 +32393,7 @@ mod tests {
             w.write_dataset_raw(i, &[0u8; 32]).unwrap();
             w.finalize(true).unwrap();
             let blocks = w.allocator.free_extents();
-            w.closing = Closing::Done;
+            w.closing = Closing::Closed;
             blocks
         };
         assert!(!internal.is_empty(), "the append freed nothing");
@@ -32409,7 +32425,7 @@ mod tests {
             w.write_dataset_raw(i, &[0u8; 32]).unwrap();
             w.finalize(true).unwrap();
             let blocks = w.allocator.free_extents();
-            w.closing = Closing::Done;
+            w.closing = Closing::Closed;
             blocks
         };
         assert!(!internal.is_empty(), "the append freed nothing");

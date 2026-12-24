@@ -4,13 +4,14 @@ use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::sync::{Mutex, PoisonError, RwLock};
+use std::sync::{Mutex, OnceLock, PoisonError, RwLock};
 
 use crate::format::alloc::append;
 use crate::format::defined::Byte;
 #[cfg(all(test, unix, feature = "deflate"))]
 use crate::io::full_disk;
 use crate::io::held::Held;
+use crate::io::io_error_again;
 use crate::io::locking::{self, FileLocking, LockMode};
 
 // The `threadsafe` writer's safety rests on positioned I/O: concurrent
@@ -175,6 +176,9 @@ pub struct FileHandle {
     lock_policy: FileLocking,
     /// True if a lock is currently held on the underlying file.
     lock_held: bool,
+    /// Why an `fsync` failed. The kernel tells it once and may have dropped
+    /// the pages, so no later `fsync` can vouch for them.
+    unsynced: OnceLock<std::io::Error>,
     /// Byte offset of the HDF5 address space within the file: 0 unless the
     /// file has a userblock. Every offset passed to this handle is relative to
     /// it, which is what `H5FD_set_base_addr` does for the C library's
@@ -923,6 +927,7 @@ impl FileHandle {
             failure: Arc::default(),
             lock_policy,
             lock_held,
+            unsynced: OnceLock::new(),
             base: 0,
             alloc: Allocation::Unbound,
             read_attempts: NonZeroU32::MIN.get().into(),
@@ -1236,6 +1241,16 @@ impl FileHandle {
         locking::release(&self.file)?;
         self.lock_held = false;
         Ok(())
+    }
+
+    /// Leave the file to whoever opens it next. The bytes still buffered that
+    /// it does not take are given up: a later flush would write them into a
+    /// file that is another's by then.
+    pub(crate) fn abandon(&mut self) {
+        if let Ok(_admitted) = self.failure.admit() {
+            self.pending.with(|w| w.accum.give_up(&self.file));
+        }
+        let _ = self.release_lock();
     }
 
     /// Write `data` at the given byte offset.
@@ -1788,18 +1803,33 @@ impl FileHandle {
 
     /// Flush file data (not necessarily metadata) to disk.
     pub fn sync_data(&self) -> std::io::Result<()> {
-        #[cfg(test)]
-        SYNCS.with(|n| n.set(n.get() + 1));
-        self.flush()?;
-        self.file.sync_data()
+        self.sync(File::sync_data)
     }
 
     /// Flush both file data and metadata to disk.
     pub fn sync_all(&self) -> std::io::Result<()> {
+        self.sync(File::sync_all)
+    }
+
+    /// Why no `fsync` can succeed any more.
+    pub(crate) fn unsynced(&self) -> Option<std::io::Error> {
+        self.unsynced.get().map(io_error_again)
+    }
+
+    fn sync(&self, sync: fn(&File) -> std::io::Result<()>) -> std::io::Result<()> {
+        if let Some(e) = self.unsynced() {
+            return Err(e);
+        }
+        self.flush()?;
         #[cfg(test)]
         SYNCS.with(|n| n.set(n.get() + 1));
-        self.flush()?;
-        self.file.sync_all()
+        #[cfg(all(test, unix, feature = "deflate"))]
+        let sync = |file: &File| super::full_disk::admit_sync().and_then(|()| sync(file));
+        sync(&self.file).map_err(|e| {
+            let again = io_error_again(&e);
+            let _ = self.unsynced.set(e);
+            again
+        })
     }
 
     /// Return the current file size, in the same address space as every offset

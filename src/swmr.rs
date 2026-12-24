@@ -1007,8 +1007,9 @@ impl SwmrFileWriter {
     }
 
     /// [`close`](Self::close) that can be called again after it failed, as
-    /// [`H5File::try_close`](crate::H5File::try_close). Once it succeeds, the
-    /// writer refuses every operation.
+    /// [`H5File::try_close`](crate::H5File::try_close): dropping the writer
+    /// tries once more, and a failed `fsync` closes the file for good. Once it
+    /// succeeds, the writer refuses every operation.
     pub fn try_close(&mut self) -> Result<()> {
         self.inner.try_close()?;
         Ok(())
