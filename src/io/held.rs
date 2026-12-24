@@ -99,10 +99,15 @@ impl Held {
     }
 
     /// Give up what is held of `at .. end`.
+    #[inline]
     pub(super) fn cut(&mut self, at: u64, end: u64) -> std::io::Result<()> {
-        if self.parts.is_empty() || at >= end {
-            return Ok(());
+        match self.parts.is_empty() || at >= end {
+            true => Ok(()),
+            false => self.cut_parts(at, end),
         }
+    }
+
+    fn cut_parts(&mut self, at: u64, end: u64) -> std::io::Result<()> {
         self.split(at)?;
         self.split(end)?;
         while let Some((&start, _)) = self.parts.range(at..end).next() {

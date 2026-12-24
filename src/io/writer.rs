@@ -3048,6 +3048,27 @@ enum Closing {
     Failed(crate::io::IoError),
 }
 
+impl Closing {
+    /// Why a file no longer [`Open`](Self::Open) takes no operation.
+    #[cold]
+    fn refusal(&self) -> crate::io::IoError {
+        let why = match self {
+            Closing::Open => unreachable!("an open file takes operations"),
+            Closing::Starting => {
+                "start_swmr failed: only another start_swmr or a close can follow it"
+            }
+            Closing::Held => "a close failed: only another close can follow it",
+            Closing::Closed => "the file is closed",
+            Closing::Failed(why) => {
+                return crate::io::IoError::InvalidState(format!(
+                    "the file is closed, and closing it failed: {why}"
+                ))
+            }
+        };
+        crate::io::IoError::InvalidState(why.into())
+    }
+}
+
 /// The blocks taken for one structure while it is written: what no
 /// [`keep`](Self::keep) claims goes back, so a refused write takes no space.
 struct Room<'a> {
@@ -18528,14 +18549,14 @@ impl Hdf5Writer {
         });
     }
 
-    /// Write the index of dataset `index` when the chunk blocks waiting for it
+    /// Write the index of dataset `ds` when the chunk blocks waiting for it
     /// come to a sixteenth of the file, so that rewriting a file's chunks does
     /// not double it.
-    fn bound_replaced(&self, index: usize) {
-        let bytes = self.ds(index).replaced.lock().bytes;
+    fn bound_replaced(&self, ds: &DatasetCell) {
+        let bytes = ds.replaced.lock().bytes;
         if bytes > self.most_replaced() {
             // Refused, the index is begun, and the next operation reports it.
-            let _ = self.write_whole_index(index, false);
+            let _ = self.write_whole_index(ds.index, false);
         }
     }
 
@@ -19126,13 +19147,12 @@ impl Hdf5Writer {
     /// this is a rewrite that can stay put.
     fn record_ea_chunk(
         &self,
-        index: usize,
+        ds: &DatasetCell,
         chunk_idx: u64,
         body: ChunkBody<'_>,
         filter_mask: u32,
     ) -> IoResult<()> {
         let compressed_size = body.len();
-        let ds = self.ds(index);
         // Hold one slot guard for the whole method: every dataset-state access
         // below goes through `m`, while `self.handle`/`self.allocator`/`self.ctx`
         // are disjoint fields safe to touch with the guard held.
@@ -19166,7 +19186,7 @@ impl Hdf5Writer {
                     if let Some(ref mut fiblk) = c.filt_iblk {
                         let old = fiblk.elements[elem];
                         let chunk_addr =
-                            self.store_chunk(&ds, Some((old.addr, old.nbytes)), body)?;
+                            self.store_chunk(ds, Some((old.addr, old.nbytes)), body)?;
                         fiblk.elements[elem] = FilteredChunkEntry {
                             addr: chunk_addr,
                             nbytes: compressed_size,
@@ -19177,7 +19197,7 @@ impl Hdf5Writer {
                     // An unfiltered chunk's stored size is fixed by the chunk
                     // shape, so a rewrite always fits where it already is.
                     let old = c.ea_iblk.elements[elem];
-                    let chunk_addr = self.store_chunk(&ds, Some((old, compressed_size)), body)?;
+                    let chunk_addr = self.store_chunk(ds, Some((old, compressed_size)), body)?;
                     c.ea_iblk.elements[elem] = chunk_addr;
                 }
                 if c.ea_header.num_elmts_realized < idx_blk_elmts {
@@ -19195,7 +19215,7 @@ impl Hdf5Writer {
                 // A block `ea_slot` just created holds only undefined
                 // entries, which read here as "no previous chunk".
                 let old = img.entry(&k, offset, sa);
-                let chunk_addr = self.store_chunk(&ds, Some((old.addr, old.nbytes)), body)?;
+                let chunk_addr = self.store_chunk(ds, Some((old.addr, old.nbytes)), body)?;
                 let new = FilteredChunkEntry {
                     addr: chunk_addr,
                     nbytes: compressed_size,
@@ -19236,20 +19256,20 @@ impl Hdf5Writer {
     ) -> IoResult<()> {
         let ds = self.ds(index);
         let _op = self.write_op(&ds, Writes::Elements)?;
-        self.write_slice_inner(index, starts, counts, data)
+        self.write_slice_inner(&ds, starts, counts, data)
     }
 
     /// [`Self::write_slice`] body; the caller holds the dataset's op lock or
     /// the writer exclusively.
     pub(crate) fn write_slice_inner(
         &self,
-        index: usize,
+        cell: &DatasetCell,
         starts: &[u64],
         counts: &[u64],
         data: &[u8],
     ) -> IoResult<()> {
-        let ds_ref = self.ds(index);
-        let mut ds = ds_ref.lock();
+        let index = cell.index;
+        let mut ds = cell.lock();
 
         let dims = &ds.dataspace.dims;
         let element_size = ds.datatype.element_size() as u64;
@@ -19276,19 +19296,19 @@ impl Hdf5Writer {
             // them there anyway would be undone when the buffer flushes at
             // close. Hand them to the chunks first.
             self.flush_append_buffer_if_intersecting(index, starts[0], starts[0] + counts[0])?;
-            return self.write_slice_chunked(index, starts, counts, data, Refusal::Stops);
+            return self.write_slice_chunked(cell, starts, counts, data, Refusal::Stops);
         };
         let full_overwrite = expected == ds.contiguous_size();
         let first = matches!(target, ContiguousTarget::Unallocated);
         let target = self.place_contiguous(&mut ds, target, full_overwrite)?;
         drop(ds);
 
-        self.write_contiguous_selection(index, &target, starts, counts, element_size, data)
-            .inspect_err(|_| {
-                if first {
-                    self.unplace_contiguous(index);
-                }
-            })
+        let written =
+            self.write_contiguous_selection(index, &target, starts, counts, element_size, data);
+        if first && written.is_err() {
+            self.unplace_contiguous(index);
+        }
+        written
     }
 
     /// Write a hyperslab into a chunked dataset, one chunk at a time.
@@ -19313,7 +19333,7 @@ impl Hdf5Writer {
     /// it are written.
     fn write_slice_chunked(
         &self,
-        index: usize,
+        cell: &DatasetCell,
         starts: &[u64],
         counts: &[u64],
         data: &[u8],
@@ -19322,6 +19342,7 @@ impl Hdf5Writer {
         if counts.contains(&0) {
             return Ok(());
         }
+        let index = cell.index;
         let geo = self.slab_chunk_geometry(index)?;
         let chunk_bytes = crate::format::bytes::to_usize(geo.chunk_bytes()).map_err(|_| {
             crate::io::IoError::InvalidState("chunk too big to fit in size_t".into())
@@ -19344,11 +19365,7 @@ impl Hdf5Writer {
             chunk_bytes,
             refusal,
         )?;
-        let cell = self.ds(index);
-        let lending = chunk_cache::Lending {
-            cell: &cell,
-            call: &call,
-        };
+        let lending = chunk_cache::Lending { cell, call: &call };
 
         let mut passed = None;
         let written = for_each_touched_chunk(&geo.chunk_dims, starts, counts, |part| {
@@ -19384,7 +19401,7 @@ impl Hdf5Writer {
         let written = passed.map_or(written, Err);
         // What the call evicted goes out before it returns, whatever else
         // it did; a later call meets only what was refused.
-        let drained = self.end_write_call(index, &call, written.is_ok());
+        let drained = self.end_write_call(cell, &call, written.is_ok());
         let ended = lending.end().map_err(Into::into);
         written.and(drained).and(ended)
     }
@@ -21335,7 +21352,7 @@ impl Hdf5Writer {
         let placements = self.insert_replacing(&items, !old.is_empty())?;
         let refs = self.vlen_references(&placements, strings.iter().map(|s| s.len()))?;
         let stores = cell.cache().stores;
-        let written = self.write_slice_inner(ds_index, starts, counts, &refs);
+        let written = self.write_slice_inner(&cell, starts, counts, &refs);
         let placed = placements.keep();
         match &written {
             Ok(()) => self.owe_objects(&cell, &superseded),
@@ -21373,7 +21390,7 @@ impl Hdf5Writer {
         if !self.chunks_enter_cache(index) {
             // A write in place may have ended within a reference. How far
             // this one gets, the elements tell.
-            let _ = self.write_slice_inner(index, starts, counts, old);
+            let _ = self.write_slice_inner(cell, starts, counts, old);
         }
         let size = crate::format::global_heap::vlen_reference_size(&self.ctx);
         // Of elements that do not read, no object goes.
@@ -21988,7 +22005,7 @@ impl Hdf5Writer {
                 frames.len()
             )));
         }
-        self.write_slice_chunked(ds_index, &starts, &counts, frames, refusal)
+        self.write_slice_chunked(&self.ds(ds_index), &starts, &counts, frames, refusal)
     }
 
     /// Write the dataset's append buffer (if any) into its chunks and clear
@@ -22383,7 +22400,12 @@ impl Hdf5Writer {
                     .into(),
             ));
         }
-        self.record_chunk(ds_index, ChunkAt::BtreeV1(chunk_coords), data, filter_mask)
+        self.record_chunk(
+            &self.ds(ds_index),
+            ChunkAt::BtreeV1(chunk_coords),
+            data,
+            filter_mask,
+        )
     }
 
     /// Place a chunk's already-final bytes in the file and record them in the
@@ -22394,7 +22416,7 @@ impl Hdf5Writer {
     /// at flush walks them in that order and a lookup bisects them.
     fn record_btree_v1_chunk(
         &self,
-        ds_index: usize,
+        ds: &DatasetCell,
         chunk_coords: &[u64],
         body: ChunkBody<'_>,
         filter_mask: u32,
@@ -22408,7 +22430,6 @@ impl Hdf5Writer {
                  field of a version-1 B-tree chunk key"
             )));
         };
-        let ds = self.ds(ds_index);
         let mut m = ds.lock();
         let bt1 = m.btree_v1.as_ref().ok_or_else(|| {
             crate::io::IoError::InvalidState("not a version-1 B-tree dataset".into())
@@ -22443,7 +22464,7 @@ impl Hdf5Writer {
         });
         // A rewrite whose stored size is unchanged stays where it is (always
         // so when unfiltered), one that no longer fits moves. See `store_chunk`.
-        let address = self.store_chunk(&ds, old, body)?;
+        let address = self.store_chunk(ds, old, body)?;
 
         let bt1 = m.btree_v1.as_mut().unwrap();
         bt1.unflushed = true;
@@ -22509,15 +22530,14 @@ impl Hdf5Writer {
     /// allocation.
     fn record_implicit_chunk(
         &self,
-        ds_index: usize,
+        ds: &DatasetCell,
         chunk_coords: &[u64],
         data: &[u8],
     ) -> IoResult<()> {
-        let geo = self.chunk_geometry(ds_index)?;
-        let (grid, offset) = self.implicit_chunk_slot(ds_index, &geo, chunk_coords)?;
-        self.write_contiguous_bytes(ds_index, &ContiguousTarget::Local(grid), offset, data)?;
-        self.ds(ds_index)
-            .supersede_cached_chunk(|| Ok(chunk_coords.to_vec()))
+        let geo = self.chunk_geometry(ds.index)?;
+        let (grid, offset) = self.implicit_chunk_slot(ds.index, &geo, chunk_coords)?;
+        self.write_contiguous_bytes(ds.index, &ContiguousTarget::Local(grid), offset, data)?;
+        ds.supersede_cached_chunk(|| Ok(chunk_coords.to_vec()))
     }
 
     /// Snapshot the geometry needed to address a chunked dataset's grid.
@@ -22595,32 +22615,33 @@ impl Hdf5Writer {
     /// recorded in order. A filter that fails records none of them.
     pub(crate) fn store_planned(&self, index: usize, plans: &[ChunkPlan<'_>]) -> IoResult<()> {
         let stored = stored_chunks(plans)?;
+        let ds = self.ds(index);
         for (plan, (bytes, mask)) in plans.iter().zip(stored) {
-            self.record_chunk(index, plan.at, &bytes, mask)?;
+            self.record_chunk(&ds, plan.at, &bytes, mask)?;
         }
         Ok(())
     }
 
     /// Store a chunk's final bytes and record them in the dataset's index.
-    fn record_chunk(&self, index: usize, at: ChunkAt, bytes: &[u8], mask: u32) -> IoResult<()> {
-        self.bound_replaced(index);
-        self.record_body(index, at, ChunkBody::Bytes(bytes), mask)
+    fn record_chunk(&self, ds: &DatasetCell, at: ChunkAt, bytes: &[u8], mask: u32) -> IoResult<()> {
+        self.bound_replaced(ds);
+        self.record_body(ds, at, ChunkBody::Bytes(bytes), mask)
     }
 
     fn record_body(
         &self,
-        index: usize,
+        ds: &DatasetCell,
         at: ChunkAt,
         body: ChunkBody<'_>,
         mask: u32,
     ) -> IoResult<()> {
         match (at, body) {
-            (ChunkAt::Ea(slot), _) => self.record_ea_chunk(index, slot, body, mask),
-            (ChunkAt::FixedArray(c), _) => self.record_fixed_array_chunk(index, c, body, mask),
-            (ChunkAt::BtreeV2(c), _) => self.record_btree_v2_chunk(index, c, body, mask),
-            (ChunkAt::BtreeV1(c), _) => self.record_btree_v1_chunk(index, c, body, mask),
-            (ChunkAt::Single, _) => self.record_single_chunk(index, body, mask),
-            (ChunkAt::Implicit(c), ChunkBody::Bytes(b)) => self.record_implicit_chunk(index, c, b),
+            (ChunkAt::Ea(slot), _) => self.record_ea_chunk(ds, slot, body, mask),
+            (ChunkAt::FixedArray(c), _) => self.record_fixed_array_chunk(ds, c, body, mask),
+            (ChunkAt::BtreeV2(c), _) => self.record_btree_v2_chunk(ds, c, body, mask),
+            (ChunkAt::BtreeV1(c), _) => self.record_btree_v1_chunk(ds, c, body, mask),
+            (ChunkAt::Single, _) => self.record_single_chunk(ds, body, mask),
+            (ChunkAt::Implicit(c), ChunkBody::Bytes(b)) => self.record_implicit_chunk(ds, c, b),
             (ChunkAt::Implicit(_), ChunkBody::Block(_)) => Err(crate::io::IoError::InvalidState(
                 "an implicitly indexed chunk has one place".into(),
             )),
@@ -22690,14 +22711,13 @@ impl Hdf5Writer {
     /// The chunk index a chunk at grid `coords` goes through, refusing
     /// coordinates or a chunk shape of another rank than the dataspace's.
     fn coords_chunk_index(&self, index: usize, coords: &[u64]) -> IoResult<ChunkIndexKind> {
-        let chunk_rank = self
-            .dataset_chunk_dims(index)
-            .ok_or_else(|| crate::io::IoError::InvalidState("dataset is not chunked".into()))?
-            .len();
-        let (kind, rank) = {
+        let (chunk_rank, kind, rank) = {
             let ds = self.ds(index);
             let m = ds.lock();
-            (m.chunk_index_kind(), m.dataspace.dims.len())
+            let chunk_rank = (m.chunk_dims())
+                .ok_or_else(|| crate::io::IoError::InvalidState("dataset is not chunked".into()))?
+                .len();
+            (chunk_rank, m.chunk_index_kind(), m.dataspace.dims.len())
         };
         let kind = kind.expect("a dataset with chunk dims has a chunk index");
         if coords.len() != rank {
@@ -22764,7 +22784,12 @@ impl Hdf5Writer {
     /// Index-grid slot of the chunk at grid `coords` (see
     /// [`crate::io::chunk_grid`]).
     pub(crate) fn chunk_slot(&self, ds_index: usize, coords: &[u64]) -> IoResult<u64> {
-        self.chunk_geometry(ds_index)?.linear_index(coords)
+        let ds = self.ds(ds_index);
+        let m = ds.lock();
+        let chunk_dims = (m.chunk_dims())
+            .ok_or_else(|| crate::io::IoError::InvalidState("not a chunked dataset".into()))?;
+        let max_dims = m.dataspace.max_dims.as_deref();
+        crate::io::chunk_grid::linear_index(&m.dataspace.dims, max_dims, chunk_dims, coords)
     }
 
     /// Grid coordinates of the chunk recorded under index-grid slot `linear`
@@ -23688,7 +23713,12 @@ impl Hdf5Writer {
                     .into(),
             ));
         }
-        self.record_chunk(index, ChunkAt::FixedArray(chunk_coords), data, filter_mask)
+        self.record_chunk(
+            &self.ds(index),
+            ChunkAt::FixedArray(chunk_coords),
+            data,
+            filter_mask,
+        )
     }
 
     /// Place an already-final chunk (`body` is whatever goes to disk —
@@ -23698,14 +23728,13 @@ impl Hdf5Writer {
     /// and [`write_compressed_chunk_fixed_array_inner`](Self::write_compressed_chunk_fixed_array_inner).
     fn record_fixed_array_chunk(
         &self,
-        index: usize,
+        ds: &DatasetCell,
         chunk_coords: &[u64],
         body: ChunkBody<'_>,
         filter_mask: u32,
     ) -> IoResult<()> {
         // Hold one slot guard for the whole method; `self.allocator`/`self.handle`/
         // `self.ctx` below touch disjoint fields safe to use with the guard held.
-        let ds = self.ds(index);
         let mut m = ds.lock();
         let is_filtered = m.filter_pipeline.is_some();
         let fa = m
@@ -23749,8 +23778,7 @@ impl Hdf5Writer {
             }
             if lidx < fa.fa_dblk.filtered_elements().len() {
                 let old = &fa.fa_dblk.filtered_elements()[lidx];
-                let chunk_addr =
-                    self.store_chunk(&ds, Some((old.address, old.chunk_size)), body)?;
+                let chunk_addr = self.store_chunk(ds, Some((old.address, old.chunk_size)), body)?;
                 fa.fa_dblk.set_filtered(
                     lidx,
                     FixedArrayFilteredChunkElement {
@@ -23780,7 +23808,7 @@ impl Hdf5Writer {
                 // a rewrite always fits its old block.
                 let old = fa.fa_dblk.elements()[lidx];
                 let len = body.len();
-                let chunk_addr = self.store_chunk(&ds, Some((old, len)), body)?;
+                let chunk_addr = self.store_chunk(ds, Some((old, len)), body)?;
                 fa.fa_dblk.set(lidx, chunk_addr);
                 fa.chunks_written += 1;
             } else {
@@ -23871,7 +23899,7 @@ impl Hdf5Writer {
         }
         let geo = self.chunk_geometry(index)?;
         geo.linear_index(chunk_coords)?;
-        self.record_chunk(index, ChunkAt::Single, data, filter_mask)
+        self.record_chunk(&self.ds(index), ChunkAt::Single, data, filter_mask)
     }
 
     /// Place an already-final chunk (`body` is whatever goes to disk —
@@ -23889,11 +23917,10 @@ impl Hdf5Writer {
     /// every other index's rewrite path.
     fn record_single_chunk(
         &self,
-        index: usize,
+        ds: &DatasetCell,
         body: ChunkBody<'_>,
         filter_mask: u32,
     ) -> IoResult<()> {
-        let ds = self.ds(index);
         let mut m = ds.lock();
         let is_filtered = m.filter_pipeline.is_some();
         if !is_filtered && filter_mask != 0 {
@@ -23925,7 +23952,7 @@ impl Hdf5Writer {
             )));
         }
         // The dataset's header holds the record.
-        let addr = self.store_chunk_named(&ds, old, self.headers_end, body)?;
+        let addr = self.store_chunk_named(ds, old, self.headers_end, body)?;
 
         let layout = m.layout_message();
         let sc = m.single_chunk.as_mut().unwrap();
@@ -24039,7 +24066,12 @@ impl Hdf5Writer {
                     .into(),
             ));
         }
-        self.record_chunk(index, ChunkAt::BtreeV2(chunk_coords), data, filter_mask)
+        self.record_chunk(
+            &self.ds(index),
+            ChunkAt::BtreeV2(chunk_coords),
+            data,
+            filter_mask,
+        )
     }
 
     /// Place a chunk's already-final bytes (filtered if the dataset is
@@ -24051,13 +24083,12 @@ impl Hdf5Writer {
     /// so both reach the index through one placement rule.
     fn record_btree_v2_chunk(
         &self,
-        index: usize,
+        ds: &DatasetCell,
         chunk_coords: &[u64],
         body: ChunkBody<'_>,
         filter_mask: u32,
     ) -> IoResult<()> {
         let stored_len = body.len();
-        let ds = self.ds(index);
         let mut m = ds.lock();
         let element_size = m.datatype.element_size() as u64;
         let bt2 = self.bt2_index(&mut m)?;
@@ -24088,7 +24119,7 @@ impl Hdf5Writer {
                 .lookup(chunk_coords)
                 .map(|r| (r.chunk_address, chunk_bytes))
         };
-        let chunk_addr = self.store_chunk(&ds, old, body)?;
+        let chunk_addr = self.store_chunk(ds, old, body)?;
 
         bt2.unflushed = true;
         if bt2.index.filtered {
@@ -24169,7 +24200,12 @@ impl Hdf5Writer {
                     .into(),
             ));
         }
-        self.record_chunk(index, ChunkAt::Ea(chunk_idx), compressed_data, filter_mask)
+        self.record_chunk(
+            &self.ds(index),
+            ChunkAt::Ea(chunk_idx),
+            compressed_data,
+            filter_mask,
+        )
     }
 
     /// Raise each dimension to the larger of its current size and
@@ -24185,9 +24221,8 @@ impl Hdf5Writer {
     /// [`Self::extend_dataset`] body, for the dataset `op` holds.
     pub(crate) fn extend_dataset_inner(&self, op: &WriteOp<'_>, new_dims: &[u64]) -> IoResult<()> {
         op.writes(Writes::Extent)?;
-        let index = op.index();
+        let ds = op.cell;
         let grown: Vec<u64> = {
-            let ds = self.ds(index);
             let m = ds.lock();
             check_extent_rank(&m.dataspace.dims, new_dims)?;
             new_dims
@@ -24196,14 +24231,13 @@ impl Hdf5Writer {
                 .map(|(&new, &cur)| new.max(cur))
                 .collect()
         };
-        self.set_extent_inner(index, &grown)
+        self.set_extent_inner(ds, &grown)
     }
 
     /// Set the extent the checks before it allowed, and store the chunks it
     /// newly covers when the dataset allocates early (`H5D__set_extent`,
     /// H5Dint.c:3216). A refused move leaves the extent where it was.
-    fn move_extent(&self, index: usize, new_dims: &[u64]) -> IoResult<()> {
-        let ds = self.ds(index);
+    fn move_extent(&self, ds: &DatasetCell, new_dims: &[u64]) -> IoResult<()> {
         let mut m = ds.lock();
         let old_dims = std::mem::replace(&mut m.dataspace.dims, new_dims.to_vec());
         self.dirty_header(m.obj_header_addr);
@@ -24215,16 +24249,16 @@ impl Hdf5Writer {
         let early = m.alloc_time == Some(ALLOC_TIME_EARLY);
         let edges_flip = m.dont_filter_partial_bound_chunks && m.filter_pipeline.is_some();
         drop(m);
-        let moved = self
-            .move_chunk_cache_extent(index, &ds, new_dims)
-            .and_then(|()| match early || edges_flip {
-                true => self.store_moved_extent(&ds, &old_dims, early),
-                false => Ok(()),
-            });
+        let moved =
+            self.move_chunk_cache_extent(ds, new_dims)
+                .and_then(|()| match early || edges_flip {
+                    true => self.store_moved_extent(ds, &old_dims, early),
+                    false => Ok(()),
+                });
         if moved.is_err() {
             ds.lock().dataspace.dims.clone_from(&old_dims);
             ds.move_cache_extent(&old_dims);
-            self.undo_refused(&ds);
+            self.undo_refused(ds);
             ds.chunks_wait();
         }
         moved
@@ -24405,7 +24439,7 @@ impl Hdf5Writer {
             ChunkIndexKind::SingleChunk => ChunkAt::Single,
             ChunkIndexKind::Implicit => ChunkAt::Implicit(coords),
         };
-        self.record_body(index, at, ChunkBody::Block(block), block.mask)
+        self.record_body(&self.ds(index), at, ChunkBody::Block(block), block.mask)
     }
 
     /// Where the space ends that the chunk records in the file may name.
@@ -24544,13 +24578,13 @@ impl Hdf5Writer {
     pub fn set_dataset_extent(&self, index: usize, new_dims: &[u64]) -> IoResult<()> {
         let ds = self.ds(index);
         let _op = self.write_op(&ds, Writes::Extent)?;
-        self.set_extent_inner(index, new_dims)
+        self.set_extent_inner(&ds, new_dims)
     }
 
     /// [`Self::set_dataset_extent`] body; the caller holds the dataset's op
     /// lock or the writer exclusively.
-    fn set_extent_inner(&self, index: usize, new_dims: &[u64]) -> IoResult<()> {
-        let ds = self.ds(index);
+    fn set_extent_inner(&self, ds: &DatasetCell, new_dims: &[u64]) -> IoResult<()> {
+        let index = ds.index;
         let (old_dims, chunked, edges_flip, vlen) = {
             let m = ds.lock();
             // `H5D__set_extent` (H5Dint.c:3077-3080 at eeba6ab8).
@@ -24621,7 +24655,7 @@ impl Hdf5Writer {
             self.have_index_wait(index, &mut ds.lock(), new_dims);
         }
         if !shrink {
-            return self.move_extent(index, new_dims);
+            return self.move_extent(ds, new_dims);
         }
         // The chunks a shrink drops do not come back, so the extent leaves
         // them first: down to the edge of the last chunk to stay, where no
@@ -24647,7 +24681,7 @@ impl Hdf5Writer {
             split: None,
         };
         ds.begin(Begun::Shrink(shrink.clone()));
-        self.end_shrink(&ds, shrink, new_dims)
+        self.end_shrink(ds, shrink, new_dims)
     }
 
     /// Go through a shrink of dataset `index` to `new_dims` without changing
@@ -24823,9 +24857,9 @@ impl Hdf5Writer {
         let len = byte_len(counts, u64::from(width), "selection")?;
         let nulls = zeroed(crate::format::bytes::to_usize(len)?)?;
         if !chunked {
-            return self.write_slice_inner(index, starts, counts, &nulls);
+            return self.write_slice_inner(cell, starts, counts, &nulls);
         }
-        self.write_slice_chunked(index, starts, counts, &nulls, Refusal::Passed)?;
+        self.write_slice_chunked(cell, starts, counts, &nulls, Refusal::Passed)?;
         self.flush_chunk_cache(index)?;
         // The extent of a refused append does not reach them.
         self.drop_cached_chunks_beyond(index, &dims);
@@ -24856,14 +24890,14 @@ impl Hdf5Writer {
             }
         }
         if cell.lock().dataspace.dims != new_dims {
-            self.move_extent(index, new_dims)?;
+            self.move_extent(cell, new_dims)?;
         }
         let geo = self.chunk_geometry(index)?;
         let mut refilled = Ok(());
         for coords in shrink.split.iter().flatten() {
             refilled = refilled.and(self.refill_split_chunk(index, &geo, coords, release));
         }
-        let stored = self.store_outgoing(index).into_result();
+        let stored = self.store_outgoing(cell).into_result();
         if refilled.is_ok() {
             cell.finished();
         }
@@ -26441,26 +26475,18 @@ impl Hdf5Writer {
     /// Enter one operation, or refuse it with the panic that interrupted an
     /// earlier one. A caller that reaches the writer for an operation holds
     /// the returned [`Entered`] until it is done.
+    #[inline]
     #[track_caller]
     pub(crate) fn enter(&self) -> IoResult<Entered> {
-        let why = match &self.closing {
-            Closing::Open => return self.enter_close(),
-            Closing::Starting => {
-                "start_swmr failed: only another start_swmr or a close can follow it"
-            }
-            Closing::Held => "a close failed: only another close can follow it",
-            Closing::Closed => "the file is closed",
-            Closing::Failed(why) => {
-                return Err(crate::io::IoError::InvalidState(format!(
-                    "the file is closed, and closing it failed: {why}"
-                )))
-            }
-        };
-        Err(crate::io::IoError::InvalidState(why.into()))
+        match &self.closing {
+            Closing::Open => self.enter_close(),
+            closing => Err(closing.refusal()),
+        }
     }
 
     /// [`enter`](Self::enter) for a close, or a `start_swmr`, which can go on
     /// from one the file refused.
+    #[inline]
     #[track_caller]
     pub(crate) fn enter_close(&self) -> IoResult<Entered> {
         match self.handle.failure().get() {

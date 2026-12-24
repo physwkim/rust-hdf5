@@ -2980,7 +2980,7 @@ impl H5Dataset {
         writer.flush_append_buffer(index)?;
         if writer.chunks_enter_cache(index) {
             let dims = writer.dataset_dims(index).to_vec();
-            return Ok(writer.write_slice_inner(index, &vec![0; dims.len()], &dims, bytes)?);
+            return Ok(writer.write_slice_inner(&cell, &vec![0; dims.len()], &dims, bytes)?);
         }
         let chunk_dims = writer
             .dataset_chunk_dims(index)
