@@ -1,6 +1,6 @@
 """Replays the writes a crash-safe file got and reads it after each one.
 
-usage: crash_replay.py JOURNAL SCRATCH.h5 [power]
+usage: crash_replay.py JOURNAL SCRATCH.h5 AGAIN [power]
 
 A state is every prefix of the writes, and every write cut at a page boundary.
 With "power", also what a power cut leaves: the synced
@@ -8,12 +8,13 @@ writes with any one of the later ones alone, or all of them but one.
 Between two commits each object must read as it did at one of them.
 """
 import itertools
+import os
 import sys
 import h5py
 
 PAGE = 4096
-journal, out = sys.argv[1:3]
-power = sys.argv[3:] == ["power"]
+journal, out, again = sys.argv[1:4]
+power = sys.argv[4:] == ["power"]
 ops = []
 for line in open(journal):
     kind, *rest = line.split()
@@ -156,4 +157,43 @@ for label, large, commit, state in itertools.chain(states(), cuts):
         broken += 1
         if broken <= 5:
             print(f"after commit {commit}, {label}: {type(e).__name__}: {str(e)[:200]}")
+
+
+def written_again():
+    """The states written to again: they still read as before, plus that."""
+    commit = -1
+    for k, op in enumerate(ops):
+        if op[0] == "C":
+            commit += 1
+            continue
+        path = os.path.join(again, f"{k}.h5")
+        if not os.path.exists(path):
+            continue
+        failed = os.path.join(again, f"{k}.failed")
+        yield k, commit, path, open(failed).read() if os.path.exists(failed) else None
+
+
+reopened = 0
+for k, commit, path, failed in written_again():
+    count += 1
+    reopened += 1
+    old = commits[commit]
+    new = commits[min(commit + 1, len(commits) - 1)]
+    try:
+        assert failed is None, f"not written: {failed}"
+        with open(path, "rb") as f:
+            found = read(f.read())
+        wrong = [
+            key
+            for key in old.keys() | new.keys() | found.keys()
+            if "after_kill" not in key
+            and found.get(key) != old.get(key)
+            and found.get(key) != new.get(key)
+        ]
+        assert not wrong, f"{wrong[0]} is {str(found.get(wrong[0]))[:80]}"
+    except Exception as e:
+        broken += 1
+        if broken <= 5:
+            print(f"after commit {commit}, op {k} then written again: {type(e).__name__}: {str(e)[:200]}")
+print(f"written again {reopened}")
 print(f"states {count} broken {broken} torn-in-a-large-index-block {torn_large}")

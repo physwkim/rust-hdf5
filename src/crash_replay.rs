@@ -34,7 +34,8 @@ fn replay(name: &str, workload: impl FnOnce(&Path)) -> usize {
     workload(&dir.join("run.h5"));
     let log = dir.join("journal");
     let mut out = std::io::BufWriter::new(std::fs::File::create(&log).unwrap());
-    for op in journal::take() {
+    let ops = journal::take();
+    for op in &ops {
         match op {
             Op::Write(at, data) => {
                 let hex: String = data.iter().map(|b| format!("{b:02x}")).collect();
@@ -46,12 +47,15 @@ fn replay(name: &str, workload: impl FnOnce(&Path)) -> usize {
         }
     }
     out.flush().unwrap();
+    let again = dir.join("again");
+    std::fs::create_dir_all(&again).unwrap();
+    written_again(&ops, &again);
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/crash_replay.py");
     let mut torn_large = 0;
     for py in pythons {
         let run = std::process::Command::new(&py)
             .arg("-I")
-            .args([&script, &log, &dir.join("state.h5")])
+            .args([&script, &log, &dir.join("state.h5"), &again])
             .args(POWER.get().then_some("power"))
             .output()
             .unwrap();
@@ -67,6 +71,55 @@ fn replay(name: &str, workload: impl FnOnce(&Path)) -> usize {
     }
     std::fs::remove_dir_all(&dir).ok();
     torn_large
+}
+
+/// Take each state a kill after the first commit can leave, and write to it in
+/// two more sessions, as the next writer of the file does.
+fn written_again(ops: &[Op], dir: &Path) {
+    let mut image = Vec::new();
+    let mut committed = false;
+    for (k, op) in ops.iter().enumerate() {
+        match op {
+            Op::Write(at, data) => {
+                let (at, end) = (*at as usize, *at as usize + data.len());
+                if image.len() < end {
+                    image.resize(end, 0);
+                }
+                image[at..end].copy_from_slice(data);
+            }
+            Op::Len(len) => image.resize(*len as usize, 0),
+            Op::Commit(_) => {
+                committed = true;
+                continue;
+            }
+            Op::Sync => continue,
+        }
+        // A file marked as being written is opened by nothing but a SWMR
+        // reader until `h5clear -s`.
+        if !committed || image.get(11).is_none_or(|&marks| marks != 0) {
+            continue;
+        }
+        let path = dir.join(format!("{k}.h5"));
+        std::fs::write(&path, &image).unwrap();
+        for session in 0..2 {
+            let write = || -> crate::Result<()> {
+                let file = options().open_rw(&path)?;
+                let root = file.root_group();
+                root.set_attr_numeric("after_kill", &(session as i64))?;
+                root.create_group(&format!("after_kill{session}"))?
+                    .new_dataset::<i64>()
+                    .shape([600])
+                    .create("fill")?
+                    .write_raw(&[-1i64; 600])?;
+                file.close()
+            };
+            if let Err(e) = write() {
+                // The script counts a state left here unwritten.
+                std::fs::write(dir.join(format!("{k}.failed")), e.to_string()).unwrap();
+                break;
+            }
+        }
+    }
 }
 
 /// Create the file, commit, then `sessions` reopenings that each commit.
