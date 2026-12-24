@@ -10,7 +10,7 @@ use crate::format::alloc::append;
 use crate::format::defined::Byte;
 #[cfg(all(test, unix, feature = "deflate"))]
 use crate::io::full_disk;
-use crate::io::held::Held;
+use crate::io::held::{Held, Which};
 use crate::io::io_error_again;
 use crate::io::locking::{self, FileLocking, LockMode};
 
@@ -1358,14 +1358,13 @@ impl FileHandle {
         self.pending.with(|w| w.held = Held::default());
     }
 
-    /// Write out the accumulator, then what is held, in the order it was
-    /// written, or only what of it goes to fresh space. Refused, all of that
-    /// stays held.
-    pub(crate) fn write_held(&self, only_fresh: bool) -> std::io::Result<()> {
+    /// Write out the accumulator, then `which` of what is held, in the order
+    /// it was written. Refused, all of that stays held.
+    pub(crate) fn write_held(&self, which: Which) -> std::io::Result<()> {
         let _admitted = self.failure.admit()?;
         self.pending.with(|Writes { accum, held }| {
             accum.flush(&self.file)?;
-            held.each(only_fresh, |at, data| {
+            held.each(which, |at, data| {
                 let end = at + data.len() as u64;
                 if self.stages(data.len()) {
                     return accum.stage(&self.file, at, end, data);
@@ -1374,7 +1373,7 @@ impl FileHandle {
                 pwrite_all(&self.file, at, data)
             })?;
             accum.flush(&self.file)?;
-            held.written(only_fresh);
+            held.written(which);
             Ok(())
         })
     }

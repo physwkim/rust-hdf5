@@ -206,6 +206,8 @@ impl std::ops::Deref for Scaled {
 struct Entry {
     scaled: Scaled,
     image: Image,
+    /// Its filter refused the image it has.
+    unfit: bool,
     /// `H5D_rdcc_ent_t::rd_count` and `wr_count`: chunk bytes no read, and
     /// no write, has reached since the entry was made.
     unread: u64,
@@ -215,6 +217,15 @@ struct Entry {
     slot: Option<u64>,
     prev: Option<usize>,
     next: Option<usize>,
+}
+
+impl Entry {
+    fn unstored(&self) -> bool {
+        matches!(
+            self.image,
+            Image::Dirty(_) | Image::DirtyPacked(_) | Image::Lent | Image::Storing
+        )
+    }
 }
 
 /// A written chunk's image, [`Image::Dirty`], [`Image::DirtyPacked`] or
@@ -517,6 +528,7 @@ impl ChunkCache {
     /// Write into an entry's image, which is dirty from then on.
     fn patch<R>(&mut self, id: usize, patch: impl FnOnce(&mut [u8]) -> R) -> R {
         let e = self.entry_mut(id);
+        e.unfit = false;
         if let Image::Clean(image) = &mut e.image {
             e.image = Image::Dirty(std::mem::take(image));
         }
@@ -641,6 +653,7 @@ impl ChunkCache {
         let entry = Entry {
             scaled: Scaled::new(scaled),
             image,
+            unfit: false,
             unread: self.chunk_bytes,
             unwritten: self.chunk_bytes,
             slot: Some(slot),
@@ -683,9 +696,11 @@ impl ChunkCache {
     }
 
     /// Take back the image [`begin_write`](Self::begin_write) handed out:
-    /// clean when its store succeeded, still dirty when it did not.
+    /// clean when its store succeeded, still dirty when its filter refused it.
     fn end_write(&mut self, id: usize, image: Image, stored: bool) {
-        self.entry_mut(id).image = match (image, stored) {
+        let e = self.entry_mut(id);
+        e.unfit = !stored;
+        e.image = match (image, stored) {
             (Image::Dirty(b), true) => Image::Clean(b),
             (Image::DirtyPacked(p), true) => Image::CleanPacked(p),
             (image, _) => image,
@@ -701,13 +716,19 @@ impl ChunkCache {
 
     /// Whether the file has every image that was written.
     pub(super) fn all_stored(&self) -> bool {
-        let written = |e: &Entry| {
-            matches!(
-                e.image,
-                Image::Dirty(_) | Image::DirtyPacked(_) | Image::Lent | Image::Storing
-            )
-        };
-        !self.storing && self.outgoing.is_empty() && !self.entries.iter().flatten().any(written)
+        !self.storing
+            && self.outgoing.is_empty()
+            && !self.entries.iter().flatten().any(Entry::unstored)
+    }
+
+    /// The grid coordinates of the images written that the file has yet to
+    /// take. One its filter refuses it never will.
+    pub(super) fn unstored(&self) -> Vec<Vec<u64>> {
+        let entries = (self.entries.iter().flatten()).filter(|e| e.unstored() && !e.unfit);
+        let outgoing = self.outgoing.iter().map(|out| &out.scaled);
+        (entries.map(|e| &e.scaled).chain(outgoing))
+            .map(|scaled| scaled.at[..scaled.rank].to_vec())
+            .collect()
     }
 
     /// Unlink an entry and hand it back: `H5D__chunk_cache_evict`'s list and
@@ -782,7 +803,10 @@ impl ChunkCache {
         };
         let image = self.take_outgoing(at).image;
         match self.find(scaled) {
-            Some(id) => self.entry_mut(id).image = image,
+            Some(id) => {
+                let e = self.entry_mut(id);
+                (e.image, e.unfit) = (image, false);
+            }
             None => {
                 self.admit(scaled, image, dims);
             }
@@ -1058,7 +1082,7 @@ impl DatasetCell {
     }
 
     /// How many chunks the cache holds as entries and how many out of them.
-    #[cfg(test)]
+    #[cfg(all(test, unix, feature = "deflate"))]
     pub(crate) fn cached_chunks(&self) -> (usize, usize) {
         let cache = self.cache();
         (cache.nused, cache.outgoing.len())

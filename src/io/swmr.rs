@@ -1049,8 +1049,13 @@ impl SwmrWriter {
         self.writer.datasets_not_written_back(&mut self.visit);
         // A chunk that does not store leaves the metadata to be written,
         // as `H5F__flush_phase1` goes on past it (H5Fint.c:2305-2307).
+        // Its header then counts it as little as one refused below.
         let cached = self.writer.store_chunk_caches(self.visit.iter().copied());
         let all_stored = refused.keep(cached);
+        if !all_stored {
+            let waits = |&&i: &&usize| !self.writer.chunks_stored(i);
+            refused.datasets.extend(self.visit.iter().filter(waits));
+        }
 
         // Step 1: Flush the chunk index structures of each changed chunked
         // dataset — extensible array (streaming), fixed array (fixed grid),
@@ -1141,15 +1146,7 @@ impl SwmrWriter {
     #[track_caller]
     fn close_with(mut self, sync: bool) -> IoResult<()> {
         let _op = self.writer.enter_close()?;
-        let drained = if self.writer.is_open() {
-            self.write_band_buffers(Tail::Write).into_result()
-        } else {
-            Ok(())
-        };
-        // A band the drain could not write is lost with the error returned
-        // here; left in the buffer, `Drop` would retry the same write and
-        // print over the error the caller is already handling.
-        self.band_buffers.clear();
+        let drained = self.drain_bands();
         // The file is finalized whatever the drain did, and marked closed by
         // it, so that `Drop` does not finalize it a second time and print
         // over the error returned here.
@@ -1168,20 +1165,35 @@ impl SwmrWriter {
     }
 }
 
+impl SwmrWriter {
+    /// Write the bands ahead of the last close, and have the headers it
+    /// writes count nothing from the first frame of a refused one on.
+    fn drain_bands(&mut self) -> IoResult<()> {
+        if !self.writer.is_open() {
+            return Ok(());
+        }
+        let refused = self.write_band_buffers(Tail::Write);
+        for index in &refused.datasets {
+            self.writer
+                .refuse_last_rows(*index, self.band_buffers[index].frames.len());
+        }
+        self.band_buffers.clear();
+        refused.into_result()
+    }
+}
+
 impl Drop for SwmrWriter {
     fn drop(&mut self) {
         // The band buffers are this type's, not the writer's, so the writer's
-        // own finalizer cannot see them: every frame in one has already been
-        // counted into its dataset's extent, and would read back as fill if
-        // the file were finalized around it. Drain them here, ahead of the
-        // field drop that finalizes the file; after `close` they are empty.
+        // own finalizer cannot see them. Drain them here, ahead of the field
+        // drop that finalizes the file; after `close` they are empty.
         let Ok(_op) = self.writer.enter() else {
             return;
         };
-        if let Err(e) = self.write_band_buffers(Tail::Write).into_result() {
+        if let Err(e) = self.drain_bands() {
             eprintln!(
                 "rust-hdf5: failed to write the buffered frames of a multi-frame-chunk \
-                 dataset on drop: {e}. Those frames read back as fill; call \
+                 dataset on drop: {e}. Those frames are lost; call \
                  SwmrWriter::close() to handle this error explicitly."
             );
         }

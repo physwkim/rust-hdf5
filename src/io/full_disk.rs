@@ -196,6 +196,7 @@ mod tests {
     use crate::io::swmr::SwmrWriter;
     use crate::io::writer::{AttrTarget, FileCreateOptions, FileSpaceConfig, Hdf5Writer, Writes};
     use crate::io::IoResult;
+    use crate::swmr::SwmrFileWriter;
     use std::path::{Path, PathBuf};
 
     struct TmpDir(PathBuf);
@@ -309,8 +310,8 @@ mod tests {
         leave(200);
         w.close().unwrap_err();
         for (_, name, frame) in sets {
-            let want = if name == "big" { 0 } else { 7 };
-            assert_eq!(read(&dir.file(), name), vec![want; frame], "{name}");
+            let want = vec![7; if name == "big" { 0 } else { frame }];
+            assert_eq!(read(&dir.file(), name), want, "{name}");
         }
     }
 
@@ -334,15 +335,15 @@ mod tests {
         leave(200);
         file.close().unwrap_err();
         for (name, row) in sets {
-            let want = if name == "big" { 0 } else { 7 };
-            assert_eq!(read(&dir.file(), name), vec![want; row as usize], "{name}");
+            let want = vec![7; if name == "big" { 0 } else { row as usize }];
+            assert_eq!(read(&dir.file(), name), want, "{name}");
         }
     }
 
     /// Rows over chunks too large for the cache go to the file as the close
-    /// writes them out, and one it refuses does not keep the next from it.
+    /// writes them out, and a row it refuses a chunk of is not counted.
     #[test]
-    fn a_close_writes_the_chunks_of_a_row_that_fit() {
+    fn a_close_counts_no_row_it_wrote_in_part() {
         const WIDTH: usize = 9 << 20;
         let dir = TmpDir::new("wide");
         let file = H5File::create(dir.file()).unwrap();
@@ -359,9 +360,196 @@ mod tests {
             .unwrap();
         leave(2000);
         file.close().unwrap_err();
-        let got = read(&dir.file(), "wide");
-        assert!(got[..WIDTH].iter().all(|&b| b == 0));
-        assert!(got[WIDTH..].iter().all(|&b| b == 7));
+        assert_eq!(read(&dir.file(), "wide"), []);
+    }
+
+    /// A dataset keeps the extent a close gave it, whatever a later one
+    /// refuses: a program goes on writing to it.
+    #[test]
+    fn a_refused_close_leaves_a_dataset_its_extent() {
+        let mut refused = 0;
+        for libver in [LibverBound::Earliest, LibverBound::V114] {
+            for blocks in 0.. {
+                let dir = TmpDir::new("extent");
+                let path = dir.file();
+                let file = H5File::options().libver(libver).create(&path).unwrap();
+                let new = file.new_dataset::<u8>().shape([9, 220]).chunk(&[2, 110]);
+                new.create("d").unwrap();
+                file.close_no_sync().unwrap();
+                let write = |row: u64, v: u8| {
+                    let file = H5File::open_rw(&path).unwrap();
+                    let d = file.dataset_writer("d").unwrap();
+                    assert_eq!(d.shape().unwrap(), [9, 220], "{blocks} blocks");
+                    d.write_slice(&[row, 0], &[1, 220], &[v; 220]).unwrap();
+                    drop(d);
+                    file
+                };
+                let file = write(1, 7);
+                leave(blocks);
+                let closed = file.close_no_sync();
+                unlimited();
+                write(5, 8).close_no_sync().unwrap();
+                let got = read(&path, "d");
+                assert!(got[5 * 220..6 * 220].iter().all(|&v| v == 8));
+                assert_eq!(got.len(), 9 * 220);
+                if closed.is_ok() {
+                    assert!(got[220..440].iter().all(|&v| v == 7));
+                    break;
+                }
+                refused += 1;
+            }
+        }
+        assert!(refused > 0);
+    }
+
+    /// Grow the dataset `d` of `rows` rows to eight chunks and write the new
+    /// ones, then chunks of `again` with what does not compress. Returns the
+    /// refused closes that showed each number of rows, the rows of old chunks
+    /// having been read back each time as they were or as written.
+    fn rows_after_refused_closes(
+        case: &str,
+        rows: usize,
+        partial: bool,
+        swmr: bool,
+        again: &[usize],
+    ) -> HashMap<u64, usize> {
+        const C: usize = 1 << 15;
+        let dir = TmpDir::new(case);
+        let made = dir.0.join("made.h5");
+        let file = H5File::options().libver(LibverBound::V114).create(&made);
+        let file = file.unwrap();
+        let old = noise(1, rows);
+        let new = file.new_dataset::<u8>().shape([rows as u64]);
+        let new = new.chunk(&[C as u64]).max_shape(&[None]).deflate(1);
+        let new = if partial {
+            new.dont_filter_partial_chunks()
+        } else {
+            new
+        };
+        new.create("d").unwrap().write_raw(&old).unwrap();
+        file.close().unwrap();
+        let (c, len) = (C as u64, 8 * C as u64);
+        let from = rows.next_multiple_of(C);
+        let mut whole = old.clone();
+        whole.resize(from, 0);
+        whole.resize(8 * C, 7);
+        let fresh = noise(4, C);
+        let mut written = whole.clone();
+        for &i in again {
+            written[i * C..][..C].copy_from_slice(&fresh);
+        }
+        let mut shown = HashMap::new();
+        for blocks in (0..).step_by(5) {
+            std::fs::copy(&made, dir.file()).unwrap();
+            let closed = if swmr {
+                let mut w = SwmrFileWriter::open_append(dir.file()).unwrap();
+                let i = w.dataset_index("d").unwrap().unwrap();
+                w.start_swmr().unwrap();
+                w.set_extent(i, &[len]).unwrap();
+                let at = from as u64;
+                w.write_slice(i, &[at], &[len - at], &whole[from..])
+                    .unwrap();
+                for &chunk in again {
+                    w.write_slice(i, &[chunk as u64 * c], &[c], &fresh).unwrap();
+                }
+                leave(blocks);
+                w.close()
+            } else {
+                let file = H5File::open_rw(dir.file()).unwrap();
+                let d = file.dataset_writer("d").unwrap();
+                d.extend(&[len]).unwrap();
+                let at = from as u64;
+                d.write_slice(&[at], &[len - at], &whole[from..]).unwrap();
+                file.flush().unwrap();
+                leave(blocks);
+                for &chunk in again {
+                    d.write_slice(&[chunk as u64 * c], &[c], &fresh).unwrap();
+                }
+                drop(d);
+                file.close()
+            };
+            unlimited();
+            let r = Hdf5Reader::open(&dir.file()).unwrap();
+            let got = r.read_dataset_raw("d");
+            let got = got.unwrap_or_else(|e| panic!("{case}, {blocks} blocks: {e}"));
+            assert!(got.len() >= rows, "{case}, {blocks} blocks: {}", got.len());
+            for (i, got) in got.chunks(C).enumerate() {
+                let is = |of: &[u8]| of[i * C..][..got.len()] == *got;
+                assert!(is(&whole) || is(&written), "{case}, {blocks}: chunk {i}");
+            }
+            if closed.is_ok() {
+                assert_eq!(got, written, "{case}");
+                return shown;
+            }
+            *shown.entry(got.len() as u64 / c).or_default() += 1;
+        }
+        unreachable!()
+    }
+
+    /// The rewrite of a chunk the file showed already hides no new row when
+    /// the disk refuses it, and that of a new chunk only those from it on.
+    #[test]
+    fn a_refused_rewrite_hides_no_row_the_file_has() {
+        const C: usize = 1 << 15;
+        for (case, again, most) in [("old", &[0][..], 8), ("old-new", &[0, 7], 7)] {
+            for (partial, swmr) in [(false, false), (true, false), (true, true)] {
+                let rows = if partial { 3 * C + 1000 } else { 4 * C };
+                let case = format!("rewrite-{case}-{partial}-{swmr}");
+                let shown = rows_after_refused_closes(&case, rows, partial, swmr, again);
+                assert!(shown.get(&most) > Some(&0), "{case}: {shown:?}");
+            }
+        }
+    }
+
+    /// A chunk on the edge of the extent, stored anew as the extent goes past
+    /// it, is read in the form the index in the file has it in, whichever the
+    /// extent a refused close leaves.
+    #[test]
+    fn a_refused_edge_chunk_is_read_in_its_form() {
+        const C: usize = 1 << 15;
+        for swmr in [false, true] {
+            let case = format!("edge-form-{swmr}");
+            let shown = rows_after_refused_closes(&case, 3 * C + 1000, true, swmr, &[3]);
+            assert!(shown.get(&3) > Some(&0), "{case}: {shown:?}");
+        }
+    }
+
+    /// Rows across whole chunks and one row of a grid: neither the refused
+    /// rewrite of an old chunk nor that of a new one hides the rows between.
+    #[test]
+    fn a_refused_rewrite_hides_no_row_of_a_grid() {
+        const C: usize = 1 << 15;
+        let c = C as u64;
+        let dir = TmpDir::new("rewrite-grid");
+        let made = dir.0.join("made.h5");
+        let file = H5File::options().libver(LibverBound::V114).create(&made);
+        let file = file.unwrap();
+        let new = file.new_dataset::<u8>().shape([4, c]).chunk(&[1, c]);
+        let new = new.max_shape(&[None, Some(c)]).deflate(1);
+        new.create("d")
+            .unwrap()
+            .write_raw(&vec![3u8; 4 * C])
+            .unwrap();
+        file.close().unwrap();
+        for (again, rows) in [(&[0][..], 8), (&[0, 7], 7)] {
+            std::fs::copy(&made, dir.file()).unwrap();
+            let file = H5File::open_rw(dir.file()).unwrap();
+            let d = file.dataset_writer("d").unwrap();
+            d.extend(&[8, c]).unwrap();
+            d.write_slice(&[4, 0], &[4, c], &vec![7u8; 4 * C]).unwrap();
+            file.flush().unwrap();
+            leave(40);
+            for &row in again {
+                d.write_slice(&[row, 0], &[1, c], &noise(4, C)).unwrap();
+            }
+            drop(d);
+            file.close().unwrap_err();
+            unlimited();
+            let got = read(&dir.file(), "d");
+            assert_eq!(got.len(), rows * C, "{again:?}");
+            assert!(got[..4 * C].iter().all(|&v| v == 3), "{again:?}");
+            assert!(got[4 * C..].iter().all(|&v| v == 7), "{again:?}");
+        }
     }
 
     /// A chunk index the file refuses at the close leaves the other datasets
@@ -386,9 +574,8 @@ mod tests {
         leave(200);
         w.close().unwrap_err();
         for (name, chunks) in sets {
-            if name != "big" {
-                assert_eq!(read(&dir.file(), name), vec![7; chunks as usize * 4]);
-            }
+            let chunks = if name == "big" { 0 } else { chunks as usize };
+            assert_eq!(read(&dir.file(), name), vec![7; chunks * 4], "{name}");
         }
     }
 
@@ -1631,6 +1818,155 @@ mod tests {
         assert!(std::fs::read(dir.file()).unwrap() == left);
     }
 
+    /// The chunks an index in the file names stay where they are until it is
+    /// written again, also when no header names that index before the close
+    /// that refuses its next copy.
+    #[test]
+    fn a_refused_index_names_no_chunk_of_another_dataset() {
+        let define = |w: &mut Hdf5Writer, name: &str| {
+            let (dims, chunk) = ([40, 96], [1, 96]);
+            w.create_btree_v2_dataset_with_pipeline(
+                name,
+                u8_type(),
+                &dims,
+                &[MAX, MAX],
+                &chunk,
+                deflate(),
+            )
+        };
+        let mut refused = 0;
+        for room in (0..60).step_by(4) {
+            let dir = TmpDir::new("index-foreign");
+            let path = dir.file();
+            let mut w = latest(&path);
+            for name in ["d", "other"] {
+                define(&mut w, name).unwrap();
+            }
+            w.close().unwrap();
+
+            write_direct();
+            write_uncached();
+            let mut w = Hdf5Writer::open_append(&path).unwrap();
+            let (d, other) = (at(&w, "d"), at(&w, "other"));
+            for c in 0..40 {
+                w.write_chunk_at_coords(d, &[c, 0], &noise(1, 96)).unwrap();
+            }
+            w.flush_dataset(d).unwrap();
+            w.set_dataset_extent(d, &[20, 96]).unwrap();
+            for c in 0..40 {
+                // As long as the first ones of "d".
+                w.write_chunk_at_coords(other, &[c, 0], &noise(6, 96))
+                    .unwrap();
+            }
+            // The index takes more nodes than it has.
+            w.set_dataset_extent(d, &[400, 96]).unwrap();
+            for c in 40..400 {
+                w.write_chunk_at_coords(d, &[c, 0], &noise(1, 96)).unwrap();
+            }
+            leave(room);
+            refused += usize::from(w.close_in_place(false).is_err());
+            drop(w);
+            unlimited();
+
+            let own = [vec![0; 96], noise(1, 96)];
+            let rows = read(&path, "d");
+            assert!(rows.chunks(96).all(|row| own.contains(&row.to_vec())));
+        }
+        assert!(refused > 0);
+    }
+
+    /// Where the disk refuses the index that names the chunks a session wrote
+    /// anew, the file still names the old ones: no later session takes their
+    /// place.
+    #[test]
+    fn a_refused_index_leaves_the_chunks_it_replaces_to_nobody() {
+        // Of another stored size each time, so that none is written in place.
+        let bytes = |c: u64, session: u64| {
+            let mut bytes = noise(2 * c + session, 96);
+            bytes[(8 + (c * 13 + session * 29) % 80) as usize..].fill(7);
+            bytes
+        };
+        let create = |path: &Path| {
+            let options = FileCreateOptions {
+                file_space: FileSpaceConfig::new(FileSpaceStrategy::FsmAggr, true, 1),
+                ..Default::default()
+            };
+            Hdf5Writer::create_with_options(path, options).unwrap()
+        };
+        let defines: [(&str, Define); 3] = [
+            ("extensible array", |w| {
+                w.create_chunked_dataset_with_pipeline(
+                    "d",
+                    u8_type(),
+                    &[40, 96],
+                    &[MAX, 96],
+                    &[1, 96],
+                    deflate(),
+                )
+            }),
+            ("fixed array", |w| {
+                w.create_fixed_array_dataset_with_pipeline(
+                    "d",
+                    u8_type(),
+                    &[40, 96],
+                    &[1, 96],
+                    deflate(),
+                )
+            }),
+            ("btree v2", |w| {
+                w.create_btree_v2_dataset_with_pipeline(
+                    "d",
+                    u8_type(),
+                    &[40, 96],
+                    &[MAX, MAX],
+                    &[1, 96],
+                    deflate(),
+                )
+            }),
+        ];
+        for (kind, define) in defines {
+            for room in 0.. {
+                let what = format!("{kind}, {room} blocks");
+                let dir = TmpDir::new("replaced");
+                unlimited();
+                let w = create(&dir.file());
+                let i = define(&w).unwrap();
+                for c in 0..40 {
+                    w.write_chunk_at_coords(i, &[c, 0], &bytes(c, 0)).unwrap();
+                }
+                w.close().unwrap();
+                let mut w = Hdf5Writer::open_append(&dir.file()).unwrap();
+                for c in 0..30 {
+                    w.write_chunk_at_coords(i, &[c, 0], &bytes(c, 1)).unwrap();
+                }
+                leave(room);
+                write_direct();
+                let closed = w.close_in_place(false);
+                drop(w);
+                unlimited();
+                let w = Hdf5Writer::open_append(&dir.file()).unwrap();
+                for k in 0..60 {
+                    let i = w
+                        .create_dataset(&format!("later {k}"), u8_type(), &[60])
+                        .unwrap();
+                    w.write_dataset_raw(i, &[77; 60]).unwrap();
+                }
+                w.close().unwrap();
+                let got = read(&dir.file(), "d");
+                assert_eq!(got.len(), 40 * 96, "{what}");
+                for (c, got) in (0..).zip(got.chunks(96)) {
+                    let new = c < 30 && got == bytes(c, 1);
+                    let old = (c >= 30 || closed.is_err()) && got == bytes(c, 0);
+                    assert!(new || old, "{what}, {closed:?}: chunk {c}");
+                }
+                if closed.is_ok() {
+                    assert!(room > 0, "{what}");
+                    break;
+                }
+            }
+        }
+    }
+
     /// Replacing the strings of a file over and over keeps it at the size of
     /// three generations of them, with more of them than a collection has
     /// indices for, and with no flush in between.
@@ -1934,6 +2270,146 @@ mod tests {
     #[test]
     fn a_refused_chunk_waits_for_room_btree_v1() {
         check_waits_for_room("btree v1", LibverBound::Earliest, [None, Some(WIDE)]);
+    }
+
+    /// The value the test writes last at row `r`, column `c`, and before.
+    fn cell(r: u64, c: u64, session: bool) -> u8 {
+        (1 + (r * 31 + c * 7) % 120 + 120 * u64::from(session)) as u8
+    }
+
+    /// Close a file at every point the disk can fill up in: a reader is shown
+    /// no less than before, and beyond that only what was written.
+    fn check_no_row_reads_as_fill(kind: &str, libver: LibverBound, max: [Option<u64>; 2]) {
+        const OLD: u64 = 10;
+        const ALL: u64 = 30;
+        // Chunks smaller than the index, and larger than it and the headers.
+        for (wide, step) in [(40, 1), (2000, 23)] {
+            let max = [max[0], max[1].and(Some(wide))];
+            let one = kind == "single chunk";
+            let chunk = if one { [ALL, wide] } else { [4, wide / 2] };
+            let rows = |from: u64, to: u64, session| -> Vec<u8> {
+                let cells = (from..to).flat_map(|r| (0..wide).map(move |c| (r, c)));
+                cells.map(|(r, c)| cell(r, c, session)).collect()
+            };
+            for case in 0..16 {
+                let (filtered, reopened) = (case % 2 == 1, case / 2 % 2 == 1);
+                let way = ["wait", "stored", "again", "open"][case / 4];
+                let label =
+                    format!("{kind}, {wide} wide, deflate {filtered}, reopened {reopened}, {way}");
+                // A dataset of fixed size has its extent from the start.
+                let first = max[0].unwrap_or(OLD);
+                let before = |path: &Path| {
+                    let file = H5File::options().libver(libver).create(path).unwrap();
+                    let new = file.new_dataset::<u8>().shape([first, wide]);
+                    let new = new.chunk(&chunk).max_shape(&max);
+                    let new = if filtered { new.deflate(1) } else { new };
+                    let d = new.create("d").unwrap();
+                    d.write_slice(&[0, 0], &[OLD, wide], &rows(0, OLD, false))
+                        .unwrap();
+                    drop(d);
+                    file
+                };
+                let mut blocks = 0;
+                loop {
+                    unlimited();
+                    let dir = TmpDir::new("fill");
+                    let mut file = before(&dir.file());
+                    if reopened {
+                        file.close_no_sync().unwrap();
+                        file = H5File::open_rw(dir.file()).unwrap();
+                    }
+                    let d = file.dataset_writer("d").unwrap();
+                    if max[0].is_none() {
+                        d.extend(&[ALL, wide]).unwrap();
+                    }
+                    // The last of them do not fill their chunks.
+                    let from = if way == "again" { 5 } else { OLD };
+                    d.write_slice(
+                        &[from, 0],
+                        &[ALL - 1 - from, wide],
+                        &rows(from, ALL - 1, true),
+                    )
+                    .unwrap();
+                    // With the chunks in the cache still, or handed on.
+                    let d = (way == "open").then_some(d);
+                    if way == "stored" {
+                        file.flush().unwrap();
+                    }
+                    leave(blocks);
+                    write_direct();
+                    let closed = file.close_no_sync();
+                    drop(d);
+                    unlimited();
+                    let label = format!("{label}, {blocks} blocks");
+                    match Hdf5Reader::open(&dir.file()) {
+                        Ok(r) if r.dataset_shape("d").is_ok() => {
+                            let shape = r.dataset_shape("d").unwrap();
+                            let got = r.read_dataset_raw("d");
+                            let got = got.unwrap_or_else(|e| panic!("{label}: {e}"));
+                            if reopened {
+                                assert!(
+                                    shape[0] >= first && shape[1] == wide,
+                                    "{label}: {shape:?}"
+                                );
+                            }
+                            for (i, &got) in got.iter().enumerate() {
+                                let (r, c) = (i as u64 / shape[1], i as u64 % shape[1]);
+                                let old = if r < OLD { cell(r, c, false) } else { 0 };
+                                let new = if r < from || r == ALL - 1 {
+                                    old
+                                } else {
+                                    cell(r, c, true)
+                                };
+                                // As it was written, or in what the file showed.
+                                let had = reopened && r < first.max(OLD.next_multiple_of(chunk[0]));
+                                assert!(
+                                    got == new || had && got == old,
+                                    "{label}, {closed:?}, {shape:?}: {got} at {r}, {c}"
+                                );
+                            }
+                            if closed.is_ok() {
+                                assert_eq!(shape, [ALL, wide], "{label}");
+                            }
+                        }
+                        Ok(_) | Err(_) => assert!(!reopened && closed.is_err(), "{label}"),
+                    }
+                    if closed.is_ok() {
+                        break;
+                    }
+                    blocks += step;
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_row_reads_as_fill_after_a_refused_close_single_chunk() {
+        check_no_row_reads_as_fill("single chunk", LibverBound::V114, [Some(30), Some(40)]);
+    }
+
+    #[test]
+    fn no_row_reads_as_fill_after_a_refused_close_fixed_array() {
+        check_no_row_reads_as_fill("fixed array", LibverBound::V114, [Some(30), Some(40)]);
+    }
+
+    #[test]
+    fn no_row_reads_as_fill_after_a_refused_close_extensible_array() {
+        check_no_row_reads_as_fill("extensible array", LibverBound::V114, [None, Some(40)]);
+    }
+
+    #[test]
+    fn no_row_reads_as_fill_after_a_refused_close_btree_v2() {
+        check_no_row_reads_as_fill("btree v2", LibverBound::V114, [None, None]);
+    }
+
+    #[test]
+    fn no_row_reads_as_fill_after_a_refused_close_btree_v1() {
+        check_no_row_reads_as_fill("btree v1", LibverBound::Earliest, [None, Some(40)]);
+        check_no_row_reads_as_fill(
+            "btree v1, fixed",
+            LibverBound::Earliest,
+            [Some(30), Some(40)],
+        );
     }
 
     /// What waits for room does not grow with the writes refused after it.
@@ -2444,11 +2920,16 @@ mod tests {
                 assert!(after.is_none(), "{when}: no {name}");
                 continue;
             };
-            assert!(got.len() >= before.len().min(after.map_or(0, Vec::len)));
+            let zeros = |piece: &Vec<u8>| piece.iter().all(|&b| b == 0);
+            let had = before.iter().rposition(|piece| !zeros(piece));
+            let had = had.map_or(0, |last| last + 1);
+            assert!(
+                got.len() >= had.min(after.map_or(0, Vec::len)),
+                "{when}: {name}"
+            );
             for (i, piece) in got.iter().enumerate() {
                 let new = after.and_then(|a| a.get(i));
                 let known = [before.get(i), new].contains(&Some(piece));
-                let zeros = |piece: &Vec<u8>| piece.iter().all(|&b| b == 0);
                 let unwritten = (before.get(i).is_none_or(zeros) || new.is_none()) && zeros(piece);
                 assert!(known || unwritten, "{when}: piece {i} of {name}");
             }
@@ -2857,6 +3338,70 @@ mod tests {
             let step = ("make a hole".into(), Box::new(delete) as _);
             session.0.insert(0, step);
             check_closes("hole", latest, made, session);
+        }
+    }
+
+    /// A SWMR flush gives the file the index of a dataset whose edge chunks
+    /// change form together with its extent, and one a full disk refuses
+    /// leaves both as they were.
+    #[test]
+    fn a_swmr_flush_writes_the_extent_with_the_form_of_its_chunks() {
+        const C: usize = 1 << 15;
+        let c = C as u64;
+        let rows = noise(1, 6 * C);
+        let extensible = (vec![], vec![None]);
+        let fixed = (vec![], vec![Some(8 * c)]);
+        let btree = (vec![1], vec![None, None]);
+        for (row, max) in [extensible, fixed, btree] {
+            let shape = |rows: usize| [&[rows as u64], &row[..]].concat();
+            let dir = TmpDir::new("swmr-form");
+            let file = H5File::options()
+                .libver(LibverBound::V114)
+                .create(dir.file())
+                .unwrap();
+            let new = file.new_dataset::<u8>().shape(shape(C + 1000));
+            let new = new.chunk(&shape(C)).max_shape(&max).deflate(1);
+            let new = new.dont_filter_partial_chunks().create("d").unwrap();
+            new.write_raw(&rows[..C + 1000]).unwrap();
+            drop(new);
+            file.close().unwrap();
+            let mut w = SwmrFileWriter::open_append(dir.file()).unwrap();
+            let i = w.dataset_index("d").unwrap().unwrap();
+            w.start_swmr().unwrap();
+            let live = || {
+                let r = Hdf5Reader::open_swmr(&dir.file()).unwrap();
+                r.read_dataset_raw("d").unwrap()
+            };
+            let at = |at: usize| [&[at as u64], &vec![0; row.len()][..]].concat();
+            let mut dims = C + 1000;
+            for to in [2 * C, 4 * C + 7, 3 * C + 9, 6 * C, 5 * C + 1] {
+                w.set_extent(i, &shape(to)).unwrap();
+                assert_eq!(live(), rows[..dims], "{max:?}: {dims} to {to}");
+                if to > dims {
+                    w.write_slice(i, &at(dims), &shape(to - dims), &rows[dims..to])
+                        .unwrap();
+                    leave(0);
+                    w.flush().unwrap_err();
+                    unlimited();
+                    assert_eq!(live(), rows[..dims], "{max:?}: {dims} to {to}");
+                }
+                w.flush().unwrap();
+                assert_eq!(live(), rows[..to], "{max:?}: {dims} to {to}");
+                dims = to;
+            }
+            w.set_extent(i, &shape(4 * C)).unwrap();
+            w.write_slice(i, &at(0), &shape(C), &noise(4, C)).unwrap();
+            leave(0);
+            w.close().unwrap_err();
+            unlimited();
+            // As it was, where the headers found no room either.
+            let got = read(&dir.file(), "d");
+            assert!(
+                [4 * C, 5 * C + 1].contains(&got.len()),
+                "{max:?}: {}",
+                got.len()
+            );
+            assert_eq!(got, rows[..got.len()], "{max:?}");
         }
     }
 

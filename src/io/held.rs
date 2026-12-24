@@ -23,6 +23,16 @@ pub(super) struct Held {
     writes: u64,
 }
 
+/// Which of the parts held.
+#[derive(Clone, Copy)]
+pub(crate) enum Which {
+    All,
+    /// Those that go where nothing in the file leads.
+    Fresh,
+    /// Those held for one dataset by itself.
+    For(usize),
+}
+
 struct Part {
     order: u64,
     /// The dataset it is held for by itself.
@@ -119,15 +129,22 @@ impl Held {
         Ok(())
     }
 
-    /// Hand every part to `write`, in the order written, or only what of them
-    /// goes where nothing in the file leads. They stay held: see
-    /// [`written`](Self::written).
+    fn is(fresh: &[(u64, u64)], which: Which, at: u64, part: &Part) -> bool {
+        match which {
+            Which::All => true,
+            Which::Fresh => Self::is_fresh(fresh, at),
+            Which::For(dataset) => part.dataset == Some(dataset),
+        }
+    }
+
+    /// Hand the parts `which` names to `write`, in the order written. They
+    /// stay held: see [`written`](Self::written).
     pub(super) fn each(
         &mut self,
-        only_fresh: bool,
+        which: Which,
         mut write: impl FnMut(u64, &[u8]) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
-        if only_fresh {
+        if let Which::Fresh = which {
             for i in 0..self.fresh.len() {
                 let (start, end) = self.fresh[i];
                 self.split(start)?;
@@ -135,7 +152,7 @@ impl Held {
             }
         }
         let mut parts: Vec<_> = self.parts.iter().collect();
-        parts.retain(|(&at, _)| !only_fresh || Self::is_fresh(&self.fresh, at));
+        parts.retain(|&(&at, part)| Self::is(&self.fresh, which, at, part));
         parts.sort_unstable_by_key(|(&at, part)| (part.order, at));
         for (&at, part) in parts {
             write(at, &part.bytes)?;
@@ -144,10 +161,10 @@ impl Held {
     }
 
     /// The file has the parts [`each`](Self::each) went through.
-    pub(super) fn written(&mut self, only_fresh: bool) {
+    pub(super) fn written(&mut self, which: Which) {
         let fresh = &self.fresh;
         self.parts
-            .retain(|&at, _| only_fresh && !Self::is_fresh(fresh, at));
+            .retain(|&at, part| !Self::is(fresh, which, at, part));
     }
 
     /// As `Accum::lay_over`, for what is held.
@@ -175,9 +192,9 @@ impl Held {
 mod tests {
     use super::*;
 
-    fn parts(held: &mut Held, only_fresh: bool) -> Vec<(u64, Vec<u8>)> {
+    fn parts(held: &mut Held, which: Which) -> Vec<(u64, Vec<u8>)> {
         let mut got = Vec::new();
-        held.each(only_fresh, |at, bytes| {
+        held.each(which, |at, bytes| {
             got.push((at, bytes.to_vec()));
             Ok(())
         })
@@ -204,7 +221,7 @@ mod tests {
         held.put(40, &[2; 4]).unwrap();
         held.put(13, &[3; 4]).unwrap();
         assert_eq!(
-            parts(&mut held, false),
+            parts(&mut held, Which::All),
             [
                 (10, vec![1; 3]),
                 (17, vec![1; 3]),
@@ -213,7 +230,7 @@ mod tests {
             ]
         );
         held.put(8, &[4; 40]).unwrap();
-        assert_eq!(parts(&mut held, false), [(8, vec![4; 40])]);
+        assert_eq!(parts(&mut held, Which::All), [(8, vec![4; 40])]);
         assert_eq!(held.end(), 48);
     }
 
@@ -224,15 +241,15 @@ mod tests {
         held.put(20, &[2; 4]).unwrap();
         held.put(6, &[1; 8]).unwrap();
         assert_eq!(
-            parts(&mut held, true),
+            parts(&mut held, Which::Fresh),
             [(22, vec![2; 2]), (8, vec![1; 2]), (12, vec![1; 2])]
         );
-        held.written(true);
+        held.written(Which::Fresh);
         assert_eq!(
-            parts(&mut held, false),
+            parts(&mut held, Which::All),
             [(20, vec![2; 2]), (6, vec![1; 2]), (10, vec![1; 2])]
         );
-        held.written(false);
+        held.written(Which::All);
         assert!(held.is_empty());
         assert_eq!(held.end(), 0);
     }
@@ -244,7 +261,10 @@ mod tests {
         held.put_for(Some(2), 20, &[2; 4]).unwrap();
         held.put(4, &[3; 4]).unwrap();
         held.drop_for(1);
-        assert_eq!(parts(&mut held, false), [(20, vec![2; 4]), (4, vec![3; 4])]);
+        assert_eq!(
+            parts(&mut held, Which::All),
+            [(20, vec![2; 4]), (4, vec![3; 4])]
+        );
     }
 
     #[test]
