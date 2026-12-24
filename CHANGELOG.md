@@ -10,6 +10,8 @@
 
 ### Fixed
 
+- A SWMR writer killed between the two writes of an array index block left
+  every chunk the block indexes unreadable.
 - A write refused by a full disk, or for a chunk too large for memory, kept
   the file space it had taken, and a close gave up at the first dataset it
   could not write. The space is given back, a close writes every dataset it

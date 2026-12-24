@@ -19616,7 +19616,9 @@ impl Hdf5Writer {
     }
 
     /// Write the entries set in `c`'s held data block since the file last got
-    /// them, then the block's checksum.
+    /// them, then the block's checksum. A SWMR reader, or one after a kill,
+    /// takes no block whose checksum is behind its entries: then one write runs
+    /// through both.
     fn flush_ea_block(&self, ds: &DatasetCell, c: &mut ChunkedDatasetInfo) -> IoResult<()> {
         let Some(img) = c.ea_cache.block.as_mut() else {
             return Ok(());
@@ -19632,7 +19634,7 @@ impl Hdf5Writer {
             false
         } else {
             let len = img.bytes.len();
-            let parts = match dirty.end >= ck {
+            let parts = match dirty.end >= ck || self.swmr_active {
                 true => [dirty.start..len, len..len],
                 false => [dirty, ck..len],
             };
@@ -33676,6 +33678,35 @@ mod tests {
                     && (1..=elements / 8).contains(&calls),
                 "{name}: {writes} writes, {reads} reads and {calls} calls for {elements} elements"
             );
+        }
+        writer.close().unwrap();
+        std::fs::remove_file(&path).ok();
+    }
+
+    #[test]
+    fn a_data_block_and_its_checksum_are_one_write() {
+        let path = temp_path("ea_block_one_write");
+        let mut writer = Hdf5Writer::create(&path).unwrap();
+        writer.swmr_active = true;
+        let idx = writer
+            .create_chunked_dataset("d", DatatypeMessage::i32_type(), &[0], &[u64::MAX], &[1])
+            .unwrap();
+        for i in 0..12u64 {
+            writer.write_chunk(idx, i, &1i32.to_le_bytes()).unwrap();
+        }
+        writer.flush_dataset(idx).unwrap();
+        writer.write_chunk(idx, 12, &1i32.to_le_bytes()).unwrap();
+        {
+            let ds = writer.ds(idx);
+            let mut m = ds.lock();
+            let c = writer.ea_index(&mut m).unwrap();
+            let img = c.ea_cache.block.as_ref().unwrap();
+            // An entry inside the block, so the checksum is not next to it.
+            let entry_end = img.dirty.clone().unwrap().end;
+            assert!(entry_end < img.bytes.len() - 4);
+            let before = writer.handle.writes();
+            writer.flush_ea_block(&ds, c).unwrap();
+            assert_eq!(writer.handle.writes() - before, 1);
         }
         writer.close().unwrap();
         std::fs::remove_file(&path).ok();
