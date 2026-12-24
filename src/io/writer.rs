@@ -24501,15 +24501,11 @@ impl Hdf5Writer {
             ChunkIndexKind::FixedArray => self.prune_fa_chunks(index, geo, cut, collect_refs),
             ChunkIndexKind::BtreeV2 => self.prune_bt2_chunks(index, geo, cut, collect_refs),
             ChunkIndexKind::BtreeV1 => self.prune_btree_v1_chunks(index, geo, cut, collect_refs),
+            ChunkIndexKind::SingleChunk => self.prune_single_chunk(index, geo, cut, collect_refs),
             // Removing a chunk from the implicit index is
             // `H5D__none_idx_remove`: a no-op, because the chunk's space is
-            // the dataset's space and stays allocated either way. A
-            // single-chunk index has no per-chunk remove either — its one
-            // chunk's address lives in the layout message, and a shrink only
-            // ever straddles that one chunk (`H5D__single_idx_remove`).
-            ChunkIndexKind::Implicit | ChunkIndexKind::SingleChunk => {
-                Ok((self.implicit_straddlers(geo, cut)?, Vec::new()))
-            }
+            // the dataset's space and stays allocated either way.
+            ChunkIndexKind::Implicit => Ok((self.implicit_straddlers(geo, cut)?, Vec::new())),
         }
     }
 
@@ -24750,6 +24746,52 @@ impl Hdf5Writer {
             }
         }
         Ok((straddlers, dead_refs))
+    }
+
+    /// Single-chunk half of [`cut_chunks`](Self::cut_chunks): the layout
+    /// message, in the dataset's header, is what names the chunk.
+    fn prune_single_chunk(
+        &self,
+        index: usize,
+        geo: &ChunkGeometry,
+        cut: &Cut<'_>,
+        collect_refs: bool,
+    ) -> IoResult<(Vec<Vec<u64>>, Vec<u8>)> {
+        let ds = self.ds(index);
+        let mut m = ds.lock();
+        let pipeline = m.filter_pipeline.clone();
+        let coords = vec![0; geo.dims.len()];
+        let Some(sc) = m
+            .single_chunk
+            .as_mut()
+            .filter(|c| c.data_addr != UNDEF_ADDR)
+        else {
+            return Ok((Vec::new(), Vec::new()));
+        };
+        if !cut.drops(geo, &coords) || cut.is_trial() {
+            let split = cut.splits(geo, &coords).then_some(coords);
+            return Ok((split.into_iter().collect(), Vec::new()));
+        }
+        let stored = match pipeline {
+            Some(_) => sc.nbytes,
+            None => sc.data_size,
+        };
+        let mut dead_refs = Vec::new();
+        if collect_refs {
+            let block = ChunkRecord::from((sc.data_addr, stored, sc.filter_mask));
+            if let Some(b) = block.stored() {
+                let pipeline = geo.chunk_pipeline(pipeline.as_ref(), &coords);
+                if let Ok(bytes) = self.read_chunk_block(pipeline, b, geo.chunk_bytes()) {
+                    let _ = append(&mut dead_refs, &bytes);
+                }
+            }
+        }
+        self.free_chunk(&ds, sc.data_addr, stored, self.headers_end);
+        sc.data_addr = UNDEF_ADDR;
+        sc.nbytes = 0;
+        sc.filter_mask = 0;
+        self.dirty_header(m.obj_header_addr);
+        Ok((Vec::new(), dead_refs))
     }
 
     /// Implicit half of [`cut_chunks`](Self::cut_chunks): the grid
