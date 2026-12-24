@@ -3596,6 +3596,47 @@ pub struct ImplicitDatasetInfo {
     pub data_addr: u64,
     /// Byte length of the whole chunk run: `nchunks * chunk_bytes`.
     pub data_size: u64,
+    /// The chunks of the run that are the dataset's.
+    held: HeldChunks,
+}
+
+/// The chunks an implicit index holds, which the file does not record: a
+/// chunk past the extent has its place, and in it what a shrink left there.
+struct HeldChunks {
+    /// Every chunk of this extent is held.
+    extent: Vec<u64>,
+    /// The ones past it that were written since the file was opened.
+    past: HashSet<Vec<u64>>,
+}
+
+impl HeldChunks {
+    fn of_extent(extent: &[u64]) -> Self {
+        Self {
+            extent: extent.to_vec(),
+            past: HashSet::new(),
+        }
+    }
+
+    fn contains(&self, chunk_dims: &[u64], coords: &[u64]) -> bool {
+        !chunk_outside_extent(coords, chunk_dims, &self.extent) || self.past.contains(coords)
+    }
+
+    /// The chunks of `extent` are held, all of them.
+    fn grow_to(&mut self, chunk_dims: &[u64], extent: &[u64]) {
+        self.extent = extent.to_vec();
+        (self.past).retain(|c| chunk_outside_extent(c, chunk_dims, extent));
+    }
+
+    fn cut(&mut self, chunk_dims: &[u64], cut: &Cut<'_>) {
+        match cut {
+            Cut::Past(extent) => {
+                clip(&mut self.extent, extent);
+                (self.past).retain(|c| !chunk_outside_extent(c, chunk_dims, extent));
+            }
+            Cut::Chunks(chunks) => self.past.retain(|c| !chunks.contains(c)),
+            Cut::Trial(_) => {}
+        }
+    }
 }
 
 /// Runtime metadata for a single-chunk indexed dataset (`H5Dsingle.c`): a
@@ -5717,6 +5758,7 @@ fn rebuild_dataset(
                     chunk_dims: real_chunk_dims,
                     data_addr: *index_address,
                     data_size,
+                    held: HeldChunks::of_extent(&info.dataspace.dims),
                 });
             } else if *index_type
                 == crate::format::messages::data_layout::ChunkIndexType::SingleChunk
@@ -22216,13 +22258,18 @@ impl Hdf5Writer {
                         .map(|r| (r.chunk_address, geo.chunk_bytes(), 0))
                 }
             }
-            // Every chunk of an implicitly indexed dataset exists from the
-            // moment the dataset does, so there is no "never written" answer
-            // to give: an untouched chunk reads back as the fill value the
-            // create wrote there.
+            // An untouched chunk of the extent reads back as the fill value
+            // the create or the grow wrote there.
             ChunkIndexKind::Implicit => {
                 let (grid, offset) = self.implicit_chunk_slot(ds_index, geo, chunk_coords)?;
-                Some((grid + offset, geo.chunk_bytes(), 0))
+                let ds = self.ds(ds_index);
+                let m = ds.lock();
+                let imp = m.implicit.as_ref().unwrap();
+                (imp.held.contains(&imp.chunk_dims, chunk_coords)).then_some((
+                    grid + offset,
+                    geo.chunk_bytes(),
+                    0,
+                ))
             }
             // Unlike Implicit, `UNDEF_ADDR` here is a real "never written".
             ChunkIndexKind::SingleChunk => {
@@ -22537,6 +22584,11 @@ impl Hdf5Writer {
         let geo = self.chunk_geometry(ds.index)?;
         let (grid, offset) = self.implicit_chunk_slot(ds.index, &geo, chunk_coords)?;
         self.write_contiguous_bytes(ds.index, &ContiguousTarget::Local(grid), offset, data)?;
+        if let Some(imp) = &mut ds.lock().implicit {
+            if !imp.held.contains(&imp.chunk_dims, chunk_coords) {
+                imp.held.past.insert(chunk_coords.to_vec());
+            }
+        }
         ds.supersede_cached_chunk(|| Ok(chunk_coords.to_vec()))
     }
 
@@ -23073,6 +23125,7 @@ impl Hdf5Writer {
                     chunk_dims: chunk_dims.to_vec(),
                     data_addr,
                     data_size,
+                    held: HeldChunks::of_extent(dims),
                 }),
                 single_chunk: None,
                 btree_v1: None,
@@ -24246,7 +24299,8 @@ impl Hdf5Writer {
         if !m.is_chunked() {
             return Ok(());
         }
-        let early = m.alloc_time == Some(ALLOC_TIME_EARLY);
+        // The implicit index is one of an early allocation.
+        let early = m.alloc_time == Some(ALLOC_TIME_EARLY) || m.implicit.is_some();
         let edges_flip = m.dont_filter_partial_bound_chunks && m.filter_pipeline.is_some();
         drop(m);
         let moved =
@@ -24284,6 +24338,9 @@ impl Hdf5Writer {
                 ds.growing(|grow| grow.allocated.extend([coords.to_vec()]));
             };
             self.allocate_chunks(index, old_dims, &geo, Some(allocated))?;
+            if let Some(imp) = &mut ds.lock().implicit {
+                imp.held.grow_to(&imp.chunk_dims, &geo.dims);
+            }
         }
         if !flips.is_empty() {
             // The file has the blocks before a record names one: from here on
@@ -24466,6 +24523,10 @@ impl Hdf5Writer {
                 self.place_contiguous(&mut m, target, false)?;
                 return Ok(());
             }
+            // The create filled its run.
+            if m.implicit.is_some() {
+                return Ok(());
+            }
             m.dataspace.dims.len()
         };
         let geo = self.chunk_geometry(index)?;
@@ -24485,7 +24546,14 @@ impl Hdf5Writer {
         geo: &ChunkGeometry,
         mut allocated: Option<impl FnMut(&[u64])>,
     ) -> IoResult<()> {
-        if geo.kind == ChunkIndexKind::Implicit || geo.dims.contains(&0) {
+        if geo.dims.contains(&0) {
+            return Ok(());
+        }
+        // Without a fill value to write, a chunk of the implicit index is
+        // allocated as it is: its place is the dataset's already.
+        if geo.kind == ChunkIndexKind::Implicit
+            && self.ds(index).lock().fill_time == FILL_TIME_NEVER
+        {
             return Ok(());
         }
         let chunk_bytes = usize::try_from(geo.chunk_bytes()).map_err(|_| {
@@ -24977,9 +25045,16 @@ impl Hdf5Writer {
             ChunkIndexKind::BtreeV1 => self.prune_btree_v1_chunks(index, geo, cut, collect_refs),
             ChunkIndexKind::SingleChunk => self.prune_single_chunk(index, geo, cut, collect_refs),
             // Removing a chunk from the implicit index is
-            // `H5D__none_idx_remove`: a no-op, because the chunk's space is
-            // the dataset's space and stays allocated either way.
-            ChunkIndexKind::Implicit => Ok((self.implicit_straddlers(geo, cut)?, Vec::new())),
+            // `H5D__none_idx_remove`: a no-op in the file, because the
+            // chunk's space is the dataset's space and stays allocated either
+            // way. The grow that covers it again fills it.
+            ChunkIndexKind::Implicit => {
+                let straddlers = self.implicit_straddlers(geo, cut)?;
+                if let Some(imp) = &mut self.ds(index).lock().implicit {
+                    imp.held.cut(&imp.chunk_dims, cut);
+                }
+                Ok((straddlers, Vec::new()))
+            }
         }
     }
 
@@ -25271,9 +25346,8 @@ impl Hdf5Writer {
     /// coordinates of the chunks `cut` splits. Nothing is freed or cleared —
     /// this index has no per-chunk state to clear and no per-chunk block to
     /// free — so the chunks wholly beyond the extent keep their bytes, exactly
-    /// as `H5D__none_idx_remove` leaves them. That also means their elements
-    /// stay reachable, so a variable-length dataset's heap objects must *not*
-    /// be released here.
+    /// as `H5D__none_idx_remove` leaves them, and a variable-length dataset's
+    /// heap objects, which those bytes still name, are not released.
     fn implicit_straddlers(&self, geo: &ChunkGeometry, cut: &Cut<'_>) -> IoResult<Vec<Vec<u64>>> {
         let nchunks = crate::io::chunk_grid::chunk_count(&crate::io::chunk_grid::index_grid(
             &geo.dims,

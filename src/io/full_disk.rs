@@ -1217,6 +1217,11 @@ mod tests {
     type Create = fn(&Path) -> Hdf5Writer;
     type Define = fn(&Hdf5Writer) -> IoResult<usize>;
 
+    /// The same nine chunks under the index that drops none.
+    const IMPLICIT: (&str, Create, Define) = ("implicit", latest, |w| {
+        w.create_implicit_dataset("d", u8_type(), &[90, 90], &[30, 30])
+    });
+
     /// A 90 by 90 dataset "d" of nine chunks under each index that drops some.
     fn nine_chunks() -> [(&'static str, Create, Define); 4] {
         [
@@ -1271,9 +1276,9 @@ mod tests {
     #[test]
     fn a_refused_shrink_shows_no_row_it_cut() {
         let mut refused = 0;
-        for (kind, create, define) in nine_chunks() {
+        for (kind, create, define) in nine_chunks().into_iter().chain([IMPLICIT]) {
             for skip_partial in [true, false] {
-                if skip_partial && kind == "btree v1" {
+                if skip_partial && ["btree v1", "implicit"].contains(&kind) {
                     continue;
                 }
                 for to in [[45, 90], [45, 45], [90, 20], [60, 70]] {
@@ -1332,9 +1337,9 @@ mod tests {
             Reopen,
         }
         let mut refused = 0;
-        let kinds = nine_chunks().into_iter();
+        let kinds = nine_chunks().into_iter().chain([IMPLICIT]);
         for ((kind, create, define), skip_partial) in kinds.flat_map(|k| [(k, false), (k, true)]) {
-            if skip_partial && kind == "btree v1" {
+            if skip_partial && ["btree v1", "implicit"].contains(&kind) {
                 continue;
             }
             for to in [[45, 90], [60, 90], [90, 20]] {
@@ -1414,11 +1419,11 @@ mod tests {
         }
         let mut refused = 0;
         let forms = [(false, true), (true, false), (true, true)];
-        let kinds = nine_chunks().into_iter();
+        let kinds = nine_chunks().into_iter().chain([IMPLICIT]);
         for ((kind, create, define), (skip_partial, early)) in
             kinds.flat_map(|k| forms.map(|form| (k, form)))
         {
-            if skip_partial && kind == "btree v1" {
+            if skip_partial && ["btree v1", "implicit"].contains(&kind) {
                 continue;
             }
             for next in [Next::Again, Next::Less, Next::Chunk, Next::Reopen] {

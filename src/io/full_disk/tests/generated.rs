@@ -74,6 +74,9 @@ struct Element<T> {
     /// `was` holds after an accepted write too: the file as last closed has
     /// this element, or it was cut since.
     stays: bool,
+    /// What a chunk written whole left past the extent of the last close: a
+    /// grow of that file shows it.
+    past: BTreeSet<T>,
 }
 
 impl<T: Ord + Clone> Element<T> {
@@ -83,6 +86,7 @@ impl<T: Ord + Clone> Element<T> {
             now,
             wrote: BTreeSet::new(),
             stays: false,
+            past: BTreeSet::new(),
         }
     }
 
@@ -115,6 +119,10 @@ impl<T: Ord + Clone> Element<T> {
         self.was = self.now.clone();
         self.wrote.clear();
         self.stays = inside;
+        self.past = match inside {
+            true => BTreeSet::new(),
+            false => self.now.clone(),
+        };
     }
 }
 
@@ -159,12 +167,7 @@ impl Set {
     }
 
     fn cut(&mut self, at: usize, accepted: bool) {
-        let cell = &mut self.cells[at];
-        cell.cut(self.fill, accepted);
-        if self.kind == Kind::Implicit {
-            // The implicit index leaves what is cut where it is.
-            cell.now = cell.ever();
-        }
+        self.cells[at].cut(self.fill, accepted);
         self.kept.remove(&at);
     }
 
@@ -373,8 +376,8 @@ impl World {
                     s.cells[at].write(v, ok);
                 }
             }
-            4..7 if kind == Kind::Extensible && dims[0] < SIDE && dims[1] > 0 => {
-                let rows = self.rng.below((SIDE - dims[0]).min(12)) + 1;
+            4..7 if dims[0] < max[0] && dims[1] > 0 => {
+                let rows = self.rng.below((max[0] - dims[0]).min(12)) + 1;
                 let data = self.data(rows * dims[1]);
                 self.note(format!("{name} append {rows} rows = {}..", data[0]));
                 let r = d.append(&data);
@@ -536,9 +539,11 @@ impl World {
                 assert!(inside(at, dims), "{name}: {dims:?} lost {}", place(at));
             }
             for at in 0..s.cells.len() {
-                s.cells[at].now = s.cells[at].ever();
+                let cell = &mut s.cells[at];
+                cell.now = cell.ever();
                 if !inside(at, dims) {
-                    s.cells[at].now.insert(s.fill);
+                    cell.now.insert(s.fill);
+                    cell.now.append(&mut cell.past);
                 }
             }
             s.dims = dims;
