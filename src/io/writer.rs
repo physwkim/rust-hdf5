@@ -3222,6 +3222,8 @@ enum Begun {
         counts: Vec<u64>,
         objects: Vec<(u64, u16)>,
     },
+    /// The chunks the storage refused, which wait in the chunk cache.
+    Chunks,
     /// The index as it is in memory.
     Index,
 }
@@ -6295,6 +6297,10 @@ pub struct Hdf5Writer {
     /// which `H5Dclose` would have returned; the file's next flush or close
     /// returns it.
     dropped_chunks: Lock<Option<crate::io::IoError>>,
+    /// The closed datasets whose chunks wait for room, and whether there is
+    /// one ([`finish_closed`](Self::finish_closed)).
+    closed_waiting: Lock<Vec<usize>>,
+    closed_wait: std::sync::atomic::AtomicBool,
     /// The low `H5Pset_libver_bounds` bound the *caller named*, or `None`
     /// when none was: the oldest libhdf5 the objects this writer creates must
     /// stay readable by. It is the one switch the version-bearing messages
@@ -7880,6 +7886,8 @@ impl Hdf5Writer {
             create_lock: Lock::new(()),
             opened_kept_headers: Lock::new(HashSet::new()),
             dropped_chunks: Lock::new(None),
+            closed_waiting: Lock::new(Vec::new()),
+            closed_wait: std::sync::atomic::AtomicBool::new(false),
             libver,
             closing: Closing::Open,
             swmr_active: false,
@@ -10022,6 +10030,8 @@ impl Hdf5Writer {
             create_lock: Lock::new(()),
             opened_kept_headers: Lock::new(HashSet::new()),
             dropped_chunks: Lock::new(None),
+            closed_waiting: Lock::new(Vec::new()),
+            closed_wait: std::sync::atomic::AtomicBool::new(false),
             // A reopen names no bound, so the session appends at the same
             // default a create uses. `set_libver_bound` is where a caller
             // names one, exactly as `H5Fopen` takes a fapl.
@@ -10734,7 +10744,8 @@ impl Hdf5Writer {
         // does (`H5D__chunk_dest`): a chunk that fails to write fails the
         // delete before anything below moves.
         for &i in &release.datasets {
-            self.flush_chunk_cache(i)?;
+            // One the storage refuses goes with its dataset.
+            self.store_cache(i).failed()?;
         }
         let (parent, leaf) = self.split_parent(name)?;
         let (scope, order) = match parent {
@@ -11559,7 +11570,7 @@ impl Hdf5Writer {
     /// finalized file can reference the blocks freed. Never runs under
     /// SWMR — the delete entry points refuse first.
     fn release_dataset_storage(&self, index: usize) {
-        self.ds(index).cache().clear();
+        self.ds(index).cache().discard();
         // Its elements go with it, and the references queued for them.
         self.pending_object_references.lock().remove(&index);
         let (attrs, shared) = {
@@ -19169,6 +19180,7 @@ impl Hdf5Writer {
             &geo.chunk_dims,
             geo.element_size,
             chunk_bytes,
+            refusal,
         )?;
         let cell = self.ds(index);
         let lending = chunk_cache::Lending {
@@ -19209,7 +19221,7 @@ impl Hdf5Writer {
         });
         let written = passed.map_or(written, Err);
         // What the call evicted goes out before it returns, whatever else
-        // it did: a later call never meets it waiting.
+        // it did; a later call meets only what was refused.
         let drained = self.end_write_call(index, &call, written.is_ok());
         let ended = lending.end().map_err(Into::into);
         written.and(drained).and(ended)
@@ -23977,6 +23989,7 @@ impl Hdf5Writer {
             ds.lock().dataspace.dims.clone_from(&old_dims);
             ds.move_cache_extent(&old_dims);
             self.undo_refused(&ds);
+            ds.chunks_wait();
         }
         moved
     }
@@ -24396,9 +24409,7 @@ impl Hdf5Writer {
             split: None,
         };
         ds.begin(Begun::Shrink(shrink.clone()));
-        self.end_shrink(&ds, shrink, new_dims)?;
-        ds.finished();
-        Ok(())
+        self.end_shrink(&ds, shrink, new_dims)
     }
 
     /// Go through a shrink of dataset `index` to `new_dims` without changing
@@ -24462,6 +24473,9 @@ impl Hdf5Writer {
     ) -> IoResult<WriteOp<'a>> {
         let op = cell.write_op(writes)?;
         self.finish_begun(cell)?;
+        if self.closed_wait.load(std::sync::atomic::Ordering::Relaxed) {
+            self.finish_closed(cell)?;
+        }
         Ok(op)
     }
 
@@ -24486,6 +24500,19 @@ impl Hdf5Writer {
         Ok(())
     }
 
+    /// Finish the changes begun in dataset `cell` that its chunks take part
+    /// in, not the store of the chunks and the index they end in: what a
+    /// read needs, and what comes before every chunk is stored.
+    ///
+    /// The caller holds the dataset's op lock or the writer exclusively.
+    pub(super) fn finish_steps(&self, cell: &DatasetCell) -> IoResult<()> {
+        let step = |begun: &Begun| !matches!(begun, Begun::Chunks | Begun::Index);
+        while cell.unfinished.lock().last().is_some_and(step) {
+            self.finish_last(cell)?;
+        }
+        Ok(())
+    }
+
     /// Finish the change begun last in dataset `cell`; refused, it stays
     /// begun.
     fn finish_last(&self, cell: &DatasetCell) -> IoResult<()> {
@@ -24493,7 +24520,7 @@ impl Hdf5Writer {
         match change {
             Some(Begun::Shrink(shrink)) => {
                 let dims = cell.lock().dataspace.dims.clone();
-                self.end_shrink(cell, shrink, &dims)?;
+                return self.end_shrink(cell, shrink, &dims);
             }
             Some(Begun::Grow(grow)) => self.take_back(cell, &grow)?,
             Some(Begun::Nulls {
@@ -24504,6 +24531,7 @@ impl Hdf5Writer {
                 self.write_nulls(cell, &starts, &counts)?;
                 self.remove_or_leak_heap_objects(by_collection(&objects));
             }
+            Some(Begun::Chunks) => self.store_refused_chunks(cell.index)?,
             Some(Begun::Index) => self.flush_dataset_synced(cell.index, false)?,
             None => return Ok(()),
         }
@@ -24567,7 +24595,8 @@ impl Hdf5Writer {
     /// The rest of `shrink`, begun last in `cell`: drop the chunks past
     /// `new_dims`, move the extent there and refill the chunks it cuts
     /// through. What [`try_shrink`](Self::try_shrink) went through is refused
-    /// by nothing but the storage: the next operation does what is left.
+    /// by nothing but the storage: the next operation does what is left. It
+    /// is finished once only chunks that wait are.
     fn end_shrink(&self, cell: &DatasetCell, mut shrink: Shrink, new_dims: &[u64]) -> IoResult<()> {
         let index = cell.index;
         let vlen = cell.lock().elements_are_vlen();
@@ -24594,7 +24623,11 @@ impl Hdf5Writer {
         for coords in shrink.split.iter().flatten() {
             refilled = refilled.and(self.refill_split_chunk(index, &geo, coords, release));
         }
-        self.store_outgoing(index).and(refilled)
+        let stored = self.store_outgoing(index).into_result();
+        if refilled.is_ok() {
+            cell.finished();
+        }
+        stored.and(refilled)
     }
 
     /// Have the index of `m`, dataset `index`, whose extent goes on to
@@ -25147,9 +25180,11 @@ impl Hdf5Writer {
 
     fn flush_dataset_with(&self, index: usize, sync: bool) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = self.write_op(&ds, Writes::Stored)?;
+        let _op = ds.write_op(Writes::Stored)?;
+        self.finish_steps(&ds)?;
         self.flush_chunk_cache(index)?;
-        self.flush_dataset_synced(index, sync)
+        self.flush_dataset_synced(index, sync)?;
+        self.finish_begun(&ds)
     }
 
     /// Flush a chunked dataset's index structures, syncing only if `sync`.
@@ -25478,7 +25513,7 @@ impl Hdf5Writer {
                 .filter(|&i| !self.ds(i).lock().life.freed())
                 .collect();
             for &i in &placed {
-                self.finish_begun(&self.ds(i))?;
+                self.finish_steps(&self.ds(i))?;
                 self.flush_append_buffer(i)?;
                 self.flush_dataset_synced(i, false)?;
             }
@@ -25516,8 +25551,7 @@ impl Hdf5Writer {
             // the op locks are let go, as libhdf5 stores each as it leaves.
             let mut drained = Ok(());
             for &i in &placed {
-                let stored = self.store_outgoing(i);
-                drained = drained.and(stored);
+                drained = drained.and(self.end_read(i));
             }
             if let Err(e) = drained {
                 return result.and(Err(e.into()));
@@ -26849,15 +26883,16 @@ impl Hdf5Writer {
     /// rows and cached chunks that fit, then the index naming them.
     fn store_dataset(&mut self, index: usize, sync: bool) -> IoResult<()> {
         let ds = self.ds(index);
-        self.finish_begun(&ds)?;
+        self.finish_steps(&ds)?;
         let chunks = (self.flush_append_buffer(index)).and(self.flush_chunk_cache(index));
         // A clean index is not synced on its own: the closing `sync_all`
         // covers it.
         let unflushed = ds.lock().index_unflushed() == Some(true);
-        chunks.and(match unflushed {
+        let stored = chunks.and(match unflushed {
             true => self.flush_dataset_synced(index, sync),
             false => Ok(()),
-        })
+        });
+        stored.and_then(|()| self.finish_begun(&ds))
     }
 
     fn write_headers(&mut self) -> IoResult<()> {

@@ -7,7 +7,9 @@
 //! INVARIANT: while the cache holds chunk X, its entry is X's only authority,
 //! and once a written X is evicted, its outgoing image is, until it is
 //! stored: an entry a read makes for X meanwhile holds none of it
-//! ([`Image::Leaving`]). Both reach the file only through [`Hdf5Writer::store_chunk_images`],
+//! ([`Image::Leaving`]). One the storage refuses waits there, and the next
+//! operation that writes the dataset stores it first
+//! ([`Hdf5Writer::store_refused_chunks`]). Both reach the file only through [`Hdf5Writer::store_chunk_images`],
 //! before anything reads X's stored bytes or index entry: reads in the
 //! session go through the cache ([`SessionChunks`],
 //! [`Hdf5Writer::cached_chunk_image`]), a lookup of X's stored block stores X
@@ -20,9 +22,10 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::hash::{BuildHasherDefault, Hasher};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::{DatasetCell, Hdf5Writer};
+use super::{Begun, DatasetCell, Hdf5Writer, Refusal};
 use crate::format::alloc::{copied, zeroed, NoRoom};
 use crate::format::messages::dataspace::MAX_RANK;
 use crate::format::messages::filter::{self, FilterPipeline};
@@ -104,7 +107,7 @@ enum Image {
     Loading,
     /// Met by a read while its evicted image waits to be stored: the image
     /// stays the chunk's one copy, and the entry takes it, clean, once it
-    /// is stored, or goes when its store fails ([`ChunkCache::settle`]).
+    /// is stored, or goes with it ([`ChunkCache::settle`]).
     Leaving,
 }
 
@@ -258,6 +261,8 @@ pub(crate) struct ChunkCache {
     nbytes_used: u64,
     /// Written images evicted and not yet stored, in the order they left.
     outgoing: Vec<Outgoing>,
+    /// How many of them, at the front, the storage refused already.
+    waits: usize,
     /// Whether the cache is storing one of its own images: a chunk stored
     /// whole now is that image, and supersedes nothing.
     storing: bool,
@@ -333,6 +338,7 @@ impl ChunkCache {
             nused: 0,
             nbytes_used: 0,
             outgoing: Vec::new(),
+            waits: 0,
             storing: false,
             chunk_dims,
         }
@@ -611,6 +617,7 @@ impl ChunkCache {
                 Image::CleanPacked(_) | Image::Loading | Image::Leaving => {}
                 Image::Storing => unreachable!("no store is in flight while a chunk enters"),
                 image @ (Image::Dirty(_) | Image::DirtyPacked(_) | Image::Lent) => {
+                    debug_assert!(self.outgoing_at(&scaled).is_none());
                     self.outgoing.push(Outgoing { scaled, image })
                 }
             }
@@ -727,8 +734,43 @@ impl ChunkCache {
             }
         }
         if let Some(at) = self.outgoing_at(scaled) {
-            if let Image::Dirty(image) = self.outgoing.remove(at).image {
+            if let Image::Dirty(image) = self.take_outgoing(at).image {
                 free_block(image);
+            }
+        }
+    }
+
+    fn take_outgoing(&mut self, at: usize) -> Outgoing {
+        self.waits -= usize::from(at < self.waits);
+        self.outgoing.remove(at)
+    }
+
+    /// The first `limit` outgoing images, to be stored.
+    fn take_batch(&mut self, limit: usize) -> Vec<Outgoing> {
+        let rest = self.outgoing.split_off(limit.min(self.outgoing.len()));
+        let batch = std::mem::replace(&mut self.outgoing, rest);
+        self.waits = self.waits.saturating_sub(batch.len());
+        batch
+    }
+
+    /// Keep `images`, which the storage refused, before those it has not met.
+    fn wait(&mut self, mut images: Vec<Outgoing>) {
+        self.waits += images.len();
+        images.append(&mut self.outgoing);
+        self.outgoing = images;
+    }
+
+    /// Put the image of chunk `scaled` that waits back into its entry, the
+    /// extent being `dims`: a write goes there.
+    fn reclaim(&mut self, scaled: &[u64], dims: &[u64]) {
+        let Some(at) = self.outgoing_at(scaled) else {
+            return;
+        };
+        let image = self.take_outgoing(at).image;
+        match self.find(scaled) {
+            Some(id) => self.entry_mut(id).image = image,
+            None => {
+                self.admit(scaled, image, dims);
             }
         }
     }
@@ -749,8 +791,10 @@ impl ChunkCache {
         for scaled in gone {
             self.drop_chunk(&scaled);
         }
+        let waiting = (self.outgoing.iter()).filter(|o| self.find(&o.scaled).is_none());
         (self.ids().into_iter())
             .map(|id| self.entry(id).scaled.to_vec())
+            .chain(waiting.map(|o| o.scaled.to_vec()))
             .filter(|s| super::chunk_straddles_extent(s, &self.chunk_dims, dims))
             .collect()
     }
@@ -771,6 +815,7 @@ impl ChunkCache {
         (self.ids().into_iter())
             .filter(|&id| self.is_dirty(id))
             .map(|id| self.entry(id).scaled.to_vec())
+            .chain(self.outgoing.iter().map(|o| o.scaled.to_vec()))
             .filter(|s| !super::chunk_outside_extent(s, &self.chunk_dims, dims))
             .collect()
     }
@@ -794,10 +839,20 @@ impl ChunkCache {
         self.nbytes_used = 0;
     }
 
+    /// The dataset is deleted: let every chunk go unstored.
+    pub(super) fn discard(&mut self) {
+        for id in self.ids() {
+            self.remove(id);
+        }
+        self.outgoing = Vec::new();
+        self.waits = 0;
+        self.clear();
+    }
+
     /// The dataset closed, every entry evicted: forget the storage that held
     /// them, and that its extent moved, which the next open counts afresh.
     fn close(&mut self) {
-        debug_assert!(self.is_empty());
+        debug_assert_eq!(self.nused, 0);
         self.clear();
         self.moved = false;
     }
@@ -931,9 +986,68 @@ impl SessionChunks for Mutex<ChunkCache> {
     }
 }
 
+/// What came of storing written chunks: the first failure of each kind.
+#[derive(Default)]
+pub(super) struct Stores {
+    /// A chunk that does not store as it is: its filter refuses it.
+    failed: Option<crate::io::IoError>,
+    /// A chunk the storage refused, which waits.
+    refused: Option<crate::io::IoError>,
+}
+
+impl Stores {
+    fn note(&mut self, stored: IoResult<()>) {
+        match stored {
+            Ok(()) => {}
+            Err(e @ crate::io::IoError::Io(_)) => {
+                self.refused.get_or_insert(e);
+            }
+            Err(e) => {
+                self.failed.get_or_insert(e);
+            }
+        }
+    }
+
+    fn and(self, later: Stores) -> Stores {
+        Stores {
+            failed: self.failed.or(later.failed),
+            refused: self.refused.or(later.refused),
+        }
+    }
+
+    /// The failure of a chunk that is gone; one that waits is not told.
+    pub(super) fn failed(self) -> IoResult<()> {
+        self.failed.map_or(Ok(()), Err)
+    }
+
+    pub(super) fn into_result(self) -> IoResult<()> {
+        self.failed.or(self.refused).map_or(Ok(()), Err)
+    }
+}
+
 impl DatasetCell {
+    /// Have the next operation that writes the dataset store first the images
+    /// its cache was left with, if any.
+    pub(super) fn chunks_wait(&self) {
+        if self.cache().outgoing.is_empty() {
+            return;
+        }
+        let mut unfinished = self.unfinished.lock();
+        if !unfinished.iter().any(|b| matches!(b, Begun::Chunks)) {
+            let at = usize::from(matches!(unfinished.first(), Some(Begun::Index)));
+            unfinished.insert(at, Begun::Chunks);
+        }
+    }
+
     pub(super) fn cache(&self) -> MutexGuard<'_, ChunkCache> {
         lock(&self.chunk_cache)
+    }
+
+    /// How many chunks the cache holds as entries and how many out of them.
+    #[cfg(test)]
+    pub(crate) fn cached_chunks(&self) -> (usize, usize) {
+        let cache = self.cache();
+        (cache.nused, cache.outgoing.len())
     }
 
     /// Rehash the cache for the extent `dims` and have what lost its slot
@@ -982,6 +1096,7 @@ pub(super) struct WriteCall<'a> {
     chunk_dims: &'a [u64],
     element_size: u64,
     chunk_bytes: usize,
+    refusal: Refusal,
 }
 
 impl<'a> WriteCall<'a> {
@@ -993,6 +1108,7 @@ impl<'a> WriteCall<'a> {
         chunk_dims: &'a [u64],
         element_size: u64,
         chunk_bytes: usize,
+        refusal: Refusal,
     ) -> IoResult<Self> {
         let selected = counts
             .iter()
@@ -1010,7 +1126,17 @@ impl<'a> WriteCall<'a> {
             chunk_dims,
             element_size,
             chunk_bytes,
+            refusal,
         })
+    }
+
+    /// What `stores`, made within the call, are to it: a call that goes on
+    /// past a refused chunk leaves its own waiting too.
+    fn outcome(&self, stores: Stores) -> IoResult<()> {
+        match self.refusal {
+            Refusal::Stops => stores.into_result(),
+            Refusal::Passed => stores.failed(),
+        }
     }
 
     /// Where whole chunk `coords` starts in the selection.
@@ -1134,6 +1260,12 @@ fn patch_held<F: FnOnce(&mut [u8]) -> IoResult<()>>(
     patch: F,
 ) -> Result<IoResult<()>, F> {
     let mut cache = cell.cache();
+    if cache.waits > 0 && cache.outgoing_at(coords).is_some_and(|at| at < cache.waits) {
+        drop(cache);
+        let m = cell.lock();
+        cache = cell.cache();
+        cache.reclaim(coords, &m.dataspace.dims);
+    }
     let Some(id) = cache.find(coords) else {
         return Err(patch);
     };
@@ -1228,7 +1360,7 @@ impl Hdf5Writer {
         patch: impl FnOnce(&mut [u8]) -> IoResult<()>,
     ) -> IoResult<()> {
         let cell = self.ds(index);
-        let patch = match patch_held(&cell, coords, naccessed, patch) {
+        let mut patch = match patch_held(&cell, coords, naccessed, patch) {
             Ok(patched) => return patched,
             Err(patch) => patch,
         };
@@ -1237,7 +1369,11 @@ impl Hdf5Writer {
         let waiting = cache.outgoing_at(coords).is_some();
         drop(cache);
         if waiting {
-            self.store_waiting(index, Some(call))?;
+            self.store_waiting(index, call)?;
+            patch = match patch_held(&cell, coords, naccessed, patch) {
+                Ok(patched) => return patched,
+                Err(patch) => patch,
+            };
         }
         let start = match whole {
             true => None,
@@ -1272,11 +1408,11 @@ impl Hdf5Writer {
             let mut cache = cell.cache();
             let id = cache.admit(coords, image, &m.dataspace.dims);
             cache.unlock(id, true, naccessed);
-            cache.outgoing.len() >= OUTGOING_BATCH
+            cache.outgoing.len() >= cache.waits + OUTGOING_BATCH
         };
         cell.stores.bump();
         if full {
-            self.store_waiting(index, Some(call))?;
+            self.store_waiting(index, call)?;
         }
         Ok(())
     }
@@ -1297,6 +1433,10 @@ impl Hdf5Writer {
         fill: impl FnOnce(&mut [u8]) -> IoResult<()>,
     ) -> IoResult<()> {
         let cell = self.ds(index);
+        {
+            let m = cell.lock();
+            cell.cache().reclaim(coords, &m.dataspace.dims);
+        }
         let fill = match patch_held(&cell, coords, naccessed, fill) {
             Ok(filled) => return filled,
             Err(fill) => fill,
@@ -1328,19 +1468,38 @@ impl Hdf5Writer {
 
     /// Store the images evicted from dataset `index`'s cache, in the order
     /// they left it, as `H5D__chunk_cache_evict` flushes each as it goes
-    /// (H5Dchunk.c:4405). One that does not store is dropped, as the evict
-    /// frees it past the point of no return (:4283, :4384), and the rest are
-    /// stored; the first failure is returned.
+    /// (H5Dchunk.c:4405), whatever became of the others. One its filter
+    /// refuses is dropped, as the evict frees it past the point of no return
+    /// (:4283, :4384); one the storage refuses waits.
     ///
     /// The caller holds the dataset's op lock or the writer exclusively.
-    pub(super) fn store_outgoing(&self, index: usize) -> IoResult<()> {
-        self.store_waiting(index, None)
+    pub(super) fn store_outgoing(&self, index: usize) -> Stores {
+        let batch = self.ds(index).cache().take_batch(usize::MAX);
+        self.store_batch(index, batch, None, false)
+    }
+
+    /// Store the images of dataset `index` that wait, a full disk being met
+    /// with one of them.
+    ///
+    /// The caller holds the dataset's op lock or the writer exclusively.
+    pub(super) fn store_refused_chunks(&self, index: usize) -> IoResult<()> {
+        let cell = self.ds(index);
+        let mut limit = 1;
+        loop {
+            let batch = cell.cache().take_batch(limit);
+            if batch.is_empty() {
+                return Ok(());
+            }
+            self.store_batch(index, batch, None, false).into_result()?;
+            limit = (limit * 2).min(OUTGOING_BATCH);
+        }
     }
 
     /// [`store_outgoing`](Self::store_outgoing) within write call `call`,
     /// whose lent images are stored from its buffer.
-    pub(super) fn store_waiting(&self, index: usize, call: Option<&WriteCall<'_>>) -> IoResult<()> {
-        self.drain_outgoing(index, call, false)
+    fn store_waiting(&self, index: usize, call: &WriteCall<'_>) -> IoResult<()> {
+        let batch = self.ds(index).cache().take_batch(usize::MAX);
+        call.outcome(self.store_batch(index, batch, Some(call), false))
     }
 
     /// The end of write call `call`: what it evicted is stored as
@@ -1359,24 +1518,26 @@ impl Hdf5Writer {
         call: &WriteCall<'_>,
         pack: bool,
     ) -> IoResult<()> {
-        self.drain_outgoing(index, Some(call), pack)
+        let batch = self.ds(index).cache().take_batch(usize::MAX);
+        call.outcome(self.store_batch(index, batch, Some(call), pack))
     }
 
-    fn drain_outgoing(
+    /// Store `batch`, taken from what left the cache of dataset `index`.
+    fn store_batch(
         &self,
         index: usize,
+        batch: Vec<Outgoing>,
         call: Option<&WriteCall<'_>>,
         pack: bool,
-    ) -> IoResult<()> {
+    ) -> Stores {
         let cell = self.ds(index);
-        let batch = std::mem::take(&mut cell.cache().outgoing);
         let pack = call.filter(|_| pack);
         let (mut to_pack, pipeline) = match pack {
             Some(_) => lent_to_pack(&cell),
             None => (Vec::new(), None),
         };
         if batch.is_empty() && to_pack.is_empty() {
-            return Ok(());
+            return Stores::default();
         }
         let mut pack_bytes: Vec<Cow<'_, [u8]>> = Vec::with_capacity(to_pack.len());
         if let Some(pack) = pack {
@@ -1422,11 +1583,35 @@ impl Hdf5Writer {
                 free_block(b);
             }
         }
+        let all = stored.iter().all(Result::is_ok);
+        let mut stores = Stores::default();
+        let mut refused = Vec::new();
         let mut cache = cell.cache();
-        for (gone, stored) in batch.into_iter().zip(&stored) {
-            cache.settle(&gone.scaled, gone.image, stored.is_ok());
+        for (mut gone, stored) in batch.into_iter().zip(stored) {
+            // A lent image goes with the call it belongs to, unless that goes on.
+            if let (Err(crate::io::IoError::Io(_)), Image::Lent, Some(call)) =
+                (&stored, &gone.image, call)
+            {
+                if call.refusal == Refusal::Passed {
+                    match call.owned(&gone.scaled) {
+                        Ok(image) => gone.image = Image::Dirty(image),
+                        Err(e) => {
+                            stores.failed.get_or_insert(e.into());
+                        }
+                    }
+                }
+            }
+            match (&stored, &gone.image) {
+                (Err(crate::io::IoError::Io(_)), Image::Dirty(_) | Image::DirtyPacked(_)) => {
+                    refused.push(gone)
+                }
+                _ => cache.settle(&gone.scaled, gone.image, stored.is_ok()),
+            }
+            stores.note(stored);
         }
-        if let Some(pipeline) = pipeline.filter(|_| stored.iter().all(Result::is_ok)) {
+        let wait = !refused.is_empty();
+        cache.wait(refused);
+        if let Some(pipeline) = pipeline.filter(|_| all) {
             for ((id, _), packed) in to_pack.into_iter().zip(packed) {
                 if let Ok((stored, mask)) = packed {
                     debug_assert!(matches!(cache.entry(id).image, Image::Lent));
@@ -1439,18 +1624,17 @@ impl Hdf5Writer {
             }
         }
         drop(cache);
-        stored.into_iter().collect()
+        if wait {
+            cell.chunks_wait();
+        }
+        stores
     }
 
     /// Store the dirty ones of entries `ids`, which stay: clean, or dirty
-    /// when their store failed, as `H5D__chunk_flush_entry` marks clean only
-    /// an entry it stored (H5Dchunk.c:4355). Returns the first failure.
-    fn store_cached_entries(
-        &self,
-        index: usize,
-        cell: &DatasetCell,
-        ids: &[usize],
-    ) -> IoResult<()> {
+    /// when their filter refuses them, as `H5D__chunk_flush_entry` marks
+    /// clean only an entry it stored (H5Dchunk.c:4355). One the storage
+    /// refuses waits with those the cache let go.
+    fn store_cached_entries(&self, index: usize, cell: &DatasetCell, ids: &[usize]) -> Stores {
         let batch: Vec<(usize, Vec<u64>, Image)> = {
             let mut cache = cell.cache();
             ids.iter()
@@ -1461,7 +1645,7 @@ impl Hdf5Writer {
                 .collect()
         };
         if batch.is_empty() {
-            return Ok(());
+            return Stores::default();
         }
         let images: Vec<(&[u64], Stored<'_>)> = batch
             .iter()
@@ -1475,10 +1659,25 @@ impl Hdf5Writer {
         let (stored, _) = self.store_chunk_images(index, cell, &images, &[]);
         drop(images);
         let mut cache = cell.cache();
-        for ((id, _, image), stored) in batch.into_iter().zip(&stored) {
-            cache.end_write(id, image, stored.is_ok());
+        let mut stores = Stores::default();
+        let mut refused = Vec::new();
+        for ((id, _, image), stored) in batch.into_iter().zip(stored) {
+            match &stored {
+                Err(crate::io::IoError::Io(_)) => {
+                    let scaled = cache.remove(id).scaled;
+                    refused.push(Outgoing { scaled, image });
+                }
+                _ => cache.end_write(id, image, stored.is_ok()),
+            }
+            stores.note(stored);
         }
-        stored.into_iter().collect()
+        let wait = !refused.is_empty();
+        cache.wait(refused);
+        drop(cache);
+        if wait {
+            cell.chunks_wait();
+        }
+        stores
     }
 
     /// The single owner of a cached image's way to the file
@@ -1562,15 +1761,18 @@ impl Hdf5Writer {
     ///
     /// The caller holds the dataset's op lock or the writer exclusively.
     pub(super) fn flush_chunk_cache(&self, index: usize) -> IoResult<()> {
+        self.store_cache(index).into_result()
+    }
+
+    /// [`flush_chunk_cache`](Self::flush_chunk_cache), telling the chunks
+    /// that wait from those that are gone.
+    pub(super) fn store_cache(&self, index: usize) -> Stores {
         let cell = self.ds(index);
-        let ids = {
-            let cache = cell.cache();
-            if cache.is_empty() {
-                return Ok(());
-            }
-            cache.ids()
-        };
+        if cell.cache().is_empty() {
+            return Stores::default();
+        }
         let evicted = self.store_outgoing(index);
+        let ids = cell.cache().ids();
         evicted.and(self.store_cached_entries(index, &cell, &ids))
     }
 
@@ -1594,8 +1796,10 @@ impl Hdf5Writer {
             if cell.lock().life.freed() {
                 continue;
             }
-            let begun = self.finish_begun(&cell);
-            flushed = flushed.and(begun.and_then(|()| self.flush_chunk_cache(i)));
+            let stored = (self.finish_steps(&cell))
+                .and_then(|()| self.flush_chunk_cache(i))
+                .and_then(|()| self.finish_begun(&cell));
+            flushed = flushed.and(stored);
         }
         flushed
     }
@@ -1624,19 +1828,27 @@ impl Hdf5Writer {
     /// Store chunk `coords` if the cache holds it written, so its stored
     /// block and index entry are current, as `H5D__chunk_direct_read`
     /// flushes it (H5Dchunk.c:560-583). An evicted image is stored with
-    /// those that left before it.
+    /// those that left before it, and one that waits by itself.
     pub(super) fn flush_cached_chunk(&self, index: usize, coords: &[u64]) -> IoResult<()> {
         let cell = self.ds(index);
-        let (waiting, id) = {
-            let cache = cell.cache();
-            (cache.outgoing_at(coords).is_some(), cache.find(coords))
+        let batch = {
+            let mut cache = cell.cache();
+            match cache.outgoing_at(coords) {
+                None => Vec::new(),
+                Some(at) if at < cache.waits => vec![cache.take_outgoing(at)],
+                Some(_) => cache.take_batch(usize::MAX),
+            }
         };
-        if waiting {
-            self.store_outgoing(index)?;
-        }
-        match id {
-            Some(id) => self.store_cached_entries(index, &cell, &[id]),
-            None => Ok(()),
+        let left = self.store_batch(index, batch, None, false);
+        let id = cell.cache().find(coords);
+        let stores = match id {
+            Some(id) => left.and(self.store_cached_entries(index, &cell, &[id])),
+            None => left,
+        };
+        let waits = cell.cache().outgoing_at(coords).is_some();
+        match waits {
+            true => stores.into_result(),
+            false => stores.failed(),
         }
     }
 
@@ -1646,6 +1858,7 @@ impl Hdf5Writer {
     pub(crate) fn evict_cached_chunk(&self, index: usize, coords: &[u64]) -> IoResult<()> {
         let cell = self.ds(index);
         let _op = cell.read_op();
+        self.finish_steps(&cell)?;
         self.flush_cached_chunk(index, coords)?;
         let mut cache = cell.cache();
         if let Some(id) = cache.find(coords) {
@@ -1667,7 +1880,22 @@ impl Hdf5Writer {
         dims: &[u64],
     ) -> IoResult<()> {
         cell.move_cache_extent(dims);
-        self.store_outgoing(index)
+        self.store_outgoing(index).into_result()
+    }
+
+    /// The end of a read of dataset `index`: what its chunks evicted goes
+    /// out, as libhdf5 stores each as it leaves. What the storage refuses is
+    /// no failure of the read, and waits; while a change is unfinished
+    /// nothing is tried.
+    ///
+    /// The caller holds the dataset's op lock.
+    pub(super) fn end_read(&self, index: usize) -> IoResult<()> {
+        let cell = self.ds(index);
+        if cell.unfinished.lock().is_empty() {
+            return self.store_outgoing(index).failed();
+        }
+        cell.chunks_wait();
+        Ok(())
     }
 
     /// Store and free the cached chunks of each dataset whose open ended and
@@ -1687,7 +1915,8 @@ impl Hdf5Writer {
                 busy.push(index);
                 continue;
             };
-            if let Err(e) = self.free_chunk_cache(index) {
+            // A chunk that waits is told by the operation that meets it.
+            if let Err(e) = self.free_chunk_cache(index).failed() {
                 self.dropped_chunks.lock().get_or_insert(e);
             }
         }
@@ -1703,7 +1932,7 @@ impl Hdf5Writer {
         if self.dataset_is_open(index) {
             return Ok(());
         }
-        self.free_chunk_cache(index)
+        self.free_chunk_cache(index).into_result()
     }
 
     /// Whether an open of dataset `index` is alive.
@@ -1718,21 +1947,67 @@ impl Hdf5Writer {
     }
 
     /// Store every written chunk of dataset `index`, then evict every entry,
-    /// storing again what is still written and dropping what does not store,
-    /// as `H5D_close` flushes the dataset and `H5D__chunk_dest` evicts each
-    /// entry whatever the others did (H5Dint.c:1957, H5Dchunk.c:3803). Returns
-    /// the first failure.
-    pub(super) fn free_chunk_cache(&self, index: usize) -> IoResult<()> {
-        let flushed = self.flush_chunk_cache(index);
+    /// storing again what is still written and dropping what its filter
+    /// refuses, as `H5D_close` flushes the dataset and `H5D__chunk_dest`
+    /// evicts each entry whatever the others did (H5Dint.c:1957,
+    /// H5Dchunk.c:3803). What the storage refuses waits; while a change is
+    /// unfinished nothing is tried.
+    pub(super) fn free_chunk_cache(&self, index: usize) -> Stores {
         let cell = self.ds(index);
+        let tries = cell.unfinished.lock().is_empty();
+        let mut stores = match tries {
+            true => self.store_cache(index),
+            false => Stores::default(),
+        };
         {
             let mut cache = cell.cache();
             let ids = cache.ids();
             cache.evict(&ids);
         }
-        let evicted = self.store_outgoing(index);
-        cell.cache().close();
-        flushed.and(evicted)
+        if tries && stores.refused.is_none() {
+            stores = stores.and(self.store_outgoing(index));
+        }
+        let waits = {
+            let mut cache = cell.cache();
+            cache.close();
+            !cache.is_empty()
+        };
+        if waits {
+            cell.chunks_wait();
+            let mut closed = self.closed_waiting.lock();
+            closed.push(index);
+            self.closed_wait.store(true, Ordering::Relaxed);
+        }
+        stores
+    }
+
+    /// Store what closed datasets were left with, before dataset `cell`,
+    /// whose op lock the caller holds, takes in more: refused chunks are
+    /// never more than the caches of the datasets open together hold.
+    #[cold]
+    pub(super) fn finish_closed(&self, cell: &DatasetCell) -> IoResult<()> {
+        let mut closed = std::mem::take(&mut *self.closed_waiting.lock());
+        closed.sort_unstable();
+        closed.dedup();
+        let mut finished = Ok(());
+        closed.retain(|&index| {
+            let other = self.ds(index);
+            if index == cell.index || other.lock().life.freed() {
+                return false;
+            }
+            if finished.is_ok() {
+                // One an operation holds is finished by that.
+                if let Some(_op) = other.try_close_op() {
+                    finished = self.finish_begun(&other);
+                    return finished.is_err();
+                }
+            }
+            true
+        });
+        let mut waiting = self.closed_waiting.lock();
+        waiting.append(&mut closed);
+        (self.closed_wait).store(!waiting.is_empty(), Ordering::Relaxed);
+        finished
     }
 }
 

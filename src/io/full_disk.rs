@@ -1521,6 +1521,172 @@ mod tests {
         }
     }
 
+    /// A row that fills an eighth of the chunk cache.
+    const WIDE: u64 = 1 << 20;
+
+    /// A chunk the full disk refuses, whatever has it leave the cache, is
+    /// read as written, fails each flush, and is stored once there is room.
+    fn check_waits_for_room(kind: &str, libver: LibverBound, max: [Option<u64>; 2]) {
+        const ROW: usize = WIDE as usize;
+        for (filtered, way) in [
+            (false, "read"),
+            (false, "slice"),
+            (false, "drop"),
+            (false, "flush"),
+            (true, "drop"),
+        ] {
+            let label = format!("{kind}, deflate {filtered}, {way}");
+            let dir = TmpDir::new("waits");
+            unlimited();
+            let file = H5File::options().libver(libver).create(dir.file()).unwrap();
+            let new = file.new_dataset::<u8>().shape([12, WIDE]);
+            let new = new.chunk(&[1, WIDE]).max_shape(&max);
+            let new = if filtered { new.deflate(1) } else { new };
+            let d = new.create("d").unwrap();
+            let mut rows = noise(1, 10 * ROW);
+            d.write_slice(&[0, 0], &[10, WIDE], &rows).unwrap();
+            drop(d);
+            file.close().unwrap();
+            // Opened again, the file knows no free space of its own.
+            let file = H5File::open_rw(dir.file()).unwrap();
+            let d = file.dataset_writer("d").unwrap();
+
+            leave(0);
+            write_direct();
+            let session = noise(2, 2 * ROW);
+            d.write_slice(&[10, 0], &[2, WIDE], &session).unwrap();
+            rows.extend(&session);
+            rows.resize(12 * ROW, 0);
+            let live = |when: &str| {
+                let got = file.dataset("d").unwrap().read_raw::<u8>();
+                let got = got.unwrap_or_else(|e| panic!("{label}, {when}: {e}"));
+                // What a refused slice stored of its rows is not fixed.
+                let kept = 8 * ROW;
+                assert!(got[kept..] == rows[kept..], "{label}, {when}");
+            };
+            // As much as the cache holds.
+            let other = noise(3, 8 * ROW);
+            let slice = || {
+                let d = file.dataset_writer("d").unwrap();
+                d.write_slice(&[0, 0], &[8, WIDE], &other)
+            };
+            match way {
+                "read" => live("full"),
+                "slice" => assert!(slice().is_err(), "{label}"),
+                "drop" => drop(d),
+                _ => {}
+            }
+            for _ in 0..2 {
+                assert!(file.flush().is_err(), "{label}");
+                live("refused");
+            }
+            assert!(slice().is_err(), "{label}: taken in on a full disk");
+
+            unlimited();
+            slice().unwrap_or_else(|e| panic!("{label}: {e}"));
+            rows[..other.len()].copy_from_slice(&other);
+            file.close().unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert!(read(&dir.file(), "d") == rows, "{label}: after the close");
+        }
+    }
+
+    #[test]
+    fn a_refused_chunk_waits_for_room_extensible_array() {
+        check_waits_for_room("extensible array", LibverBound::V114, [None, Some(WIDE)]);
+    }
+
+    #[test]
+    fn a_refused_chunk_waits_for_room_fixed_array() {
+        check_waits_for_room("fixed array", LibverBound::V114, [Some(12), Some(WIDE)]);
+    }
+
+    #[test]
+    fn a_refused_chunk_waits_for_room_btree_v2() {
+        check_waits_for_room("btree v2", LibverBound::V114, [None, None]);
+    }
+
+    #[test]
+    fn a_refused_chunk_waits_for_room_btree_v1() {
+        check_waits_for_room("btree v1", LibverBound::Earliest, [None, Some(WIDE)]);
+    }
+
+    /// What waits for room does not grow with the writes refused after it.
+    #[test]
+    fn ten_thousand_refused_writes_keep_nothing() {
+        const FRAME: usize = 2048;
+        const FRAMES: u64 = 11_000;
+        for (kind, create) in [
+            ("extensible array", latest as Create),
+            ("btree v1", classic as Create),
+        ] {
+            let dir = TmpDir::new("refused-writes");
+            unlimited();
+            let w = create(&dir.file());
+            let wide = FRAME as u64;
+            let (dims, max, chunk) = ([FRAMES, wide], [MAX, wide], [1, wide]);
+            let i = match kind {
+                "btree v1" => w.create_btree_v1_dataset("d", u8_type(), &dims, &max, &chunk, None),
+                _ => w.create_chunked_dataset("d", u8_type(), &dims, &max, &chunk),
+            }
+            .unwrap();
+            leave(0);
+            write_direct();
+            let frame = |n: u64| noise(n + 1, FRAME);
+            let write = |n: u64| w.write_slice(i, &[n, 0], &[1, wide], &frame(n));
+            let taken = (0..FRAMES).find(|&n| write(n).is_err()).unwrap();
+            let kept = w.ds(i).cached_chunks();
+            for n in 0..10_000 {
+                assert!(write(taken + n % 1000).is_err(), "{kind}: {n}");
+            }
+            assert_eq!(w.ds(i).cached_chunks(), kept, "{kind}");
+            unlimited();
+            w.close().unwrap();
+            let got = read(&dir.file(), "d");
+            for n in 0..taken {
+                let at = n as usize * FRAME;
+                assert!(got[at..][..FRAME] == frame(n), "{kind}: frame {n}");
+            }
+        }
+    }
+
+    /// Datasets closed on a full disk do not add up in memory: no other takes
+    /// data in while the chunks of one wait. A deleted one takes its along.
+    #[test]
+    fn chunks_of_a_closed_dataset_wait_before_another_takes_any() {
+        let dir = TmpDir::new("closed-wait");
+        let file = H5File::create(dir.file()).unwrap();
+        let name = |k: usize| format!("d{k}");
+        for k in 0..20 {
+            let new = file.new_dataset::<u8>().shape([4, 100]).chunk(&[2, 100]);
+            let d = new.create(&name(k)).unwrap();
+            d.write_slice(&[0, 0], &[2, 100], &[1; 200]).unwrap();
+        }
+        file.close().unwrap();
+        // Opened again, the file knows no free space of its own.
+        let file = H5File::open_rw(dir.file()).unwrap();
+        leave(0);
+        write_direct();
+        let half = |k: usize| noise(k as u64 + 1, 200);
+        let write = |k: usize| {
+            let d = file.dataset_writer(&name(k)).unwrap();
+            d.write_slice(&[2, 0], &[2, 100], &half(k)).is_ok()
+        };
+        let taken: Vec<usize> = (0..20).filter(|&k| write(k)).collect();
+        assert_eq!(taken, [0]);
+        file.delete_dataset(&name(0)).unwrap();
+        // The deleted one leaves room for one chunk.
+        let taken: Vec<usize> = (1..20).filter(|&k| write(k)).collect();
+        assert_eq!(taken, [1, 2]);
+        unlimited();
+        assert!(write(3));
+        file.close().unwrap();
+        for k in 1..5 {
+            let mut want = vec![1; 200];
+            want.extend(if k < 4 { half(k) } else { vec![0; 200] });
+            assert_eq!(read(&dir.file(), &name(k)), want, "{k}");
+        }
+    }
+
     /// Of the chunks a shrink drops, only those stored cost it time.
     #[test]
     fn a_shrink_of_a_sparse_extent_visits_only_the_chunks_that_stay() {
