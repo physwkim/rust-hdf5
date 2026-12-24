@@ -24,6 +24,7 @@
 //! ```
 //! Total vlen reference size = 4 + sizeof_addr + 4 bytes.
 
+use crate::format::alloc::{copied, push, with_room};
 use crate::format::bytes::{read_le_uint as read_size, to_usize};
 use crate::format::{FormatContext, FormatError, FormatResult};
 
@@ -199,7 +200,7 @@ impl GlobalHeapCollection {
         // (includes the free marker's own header in the "free space")
         let free_space = collection_size - header_size - objects_size;
 
-        let mut buf = Vec::with_capacity(collection_size);
+        let mut buf = with_room(collection_size)?;
 
         // Header
         buf.extend_from_slice(&GCOL_SIGNATURE);
@@ -349,15 +350,16 @@ impl GlobalHeapCollection {
                     ))
                 })?;
 
-            let data = buf[pos..obj_end].to_vec();
+            let data = copied(&buf[pos..obj_end])?;
             let padded = pad_to_8(size);
             pos += padded;
 
-            objects.push(GlobalHeapObject {
+            let object = GlobalHeapObject {
                 index,
                 ref_count,
                 data,
-            });
+            };
+            push(&mut objects, object)?;
         }
 
         Ok((Self { objects }, collection_size))

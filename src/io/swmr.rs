@@ -13,6 +13,7 @@
 use std::collections::HashMap;
 use std::path::Path;
 
+use crate::format::alloc::{copied, reserve, try_collected, with_room, zeroed};
 use crate::format::messages::datatype::DatatypeMessage;
 use crate::format::superblock::{FLAG_SWMR_WRITE, FLAG_WRITE_ACCESS};
 
@@ -860,15 +861,17 @@ impl SwmrWriter {
 
         // The extent counts every buffered frame, so it grows before the
         // frame is buffered: an extent that cannot grow leaves the buffer as
-        // it was.
-        let mut new_dims = self.writer.ds(ds_index).lock().dataspace.dims.clone();
-        new_dims[0] = crate::io::writer::appended_dim0(new_dims[0], 1)?;
-        self.writer.extend_dataset(ds_index, &new_dims)?;
+        // it was. What can be refused after it had grown is claimed first.
+        let frame = copied(data)?;
         let bb = self
             .band_buffers
             .get_mut(&ds_index)
             .expect("band buffer present");
-        bb.frames.push(data.to_vec());
+        reserve(&mut bb.frames, 1)?;
+        let mut new_dims = self.writer.ds(ds_index).lock().dataspace.dims.clone();
+        new_dims[0] = crate::io::writer::appended_dim0(new_dims[0], 1)?;
+        self.writer.extend_dataset(ds_index, &new_dims)?;
+        bb.frames.push(frame);
 
         // A band that completed is written now: one ends past the first
         // buffered frame. Not only at this frame: a write that failed left
@@ -895,7 +898,7 @@ impl SwmrWriter {
     /// bytes down again: a frame's position is the extent's, not the
     /// buffer's, and the rewrite is idempotent.
     ///
-    /// A chunk the file refuses does not keep the others from it.
+    /// A chunk that is refused does not keep the others from the file.
     fn write_band(&mut self, ds_index: usize, tail: Tail) -> IoResult<()> {
         let bb = self
             .band_buffers
@@ -929,39 +932,46 @@ impl SwmrWriter {
                 break;
             }
             // Each frame's tiles, in row-major cell order.
-            let tiles: Vec<Vec<Vec<u8>>> = bb.frames[done..done + take]
-                .iter()
-                .map(|f| split_frame_into_tiles(f, &bb.frame_dims, &bb.tile_dims, bb.elem_size))
-                .collect::<IoResult<_>>()?;
-            for cell in 0..cells {
+            let tiles = try_collected(
+                take,
+                bb.frames[done..done + take].iter().map(|f| {
+                    split_frame_into_tiles(f, &bb.frame_dims, &bb.tile_dims, bb.elem_size)
+                }),
+            );
+            done += take;
+            let tiles = match tiles {
+                Ok(tiles) => tiles,
+                Err(e) => {
+                    written = written.and(Err(e));
+                    continue;
+                }
+            };
+            let write_cell = |cell: usize| -> IoResult<()> {
                 let linear = band * cells as u64 + cell as u64;
                 if slot == 0 {
-                    let mut chunk = vec![0u8; n * tile_bytes];
+                    let mut chunk = zeroed(n * tile_bytes)?;
                     for (s, frame_tiles) in tiles.iter().enumerate() {
                         chunk[s * tile_bytes..(s + 1) * tile_bytes]
                             .copy_from_slice(&frame_tiles[cell]);
                     }
-                    written = written.and(Self::write_stream_chunk(
-                        &self.writer,
-                        ds_index,
-                        linear,
-                        &chunk,
-                        None,
-                    ));
-                } else {
-                    let rows: Vec<u8> =
-                        tiles.iter().flat_map(|t| t[cell].iter().copied()).collect();
-                    let ds = self.writer.ds(ds_index);
-                    let _op = ds.write_op(crate::io::writer::Writes::Elements)?;
-                    written = written.and(self.writer.write_into_stored_chunk(
-                        ds_index,
-                        &grid_coords(&grid, linear),
-                        (slot * tile_bytes) as u64,
-                        &rows,
-                    ));
+                    return Self::write_stream_chunk(&self.writer, ds_index, linear, &chunk, None);
                 }
+                let mut rows = with_room(take * tile_bytes)?;
+                for frame_tiles in &tiles {
+                    rows.extend_from_slice(&frame_tiles[cell]);
+                }
+                let ds = self.writer.ds(ds_index);
+                let _op = ds.write_op(crate::io::writer::Writes::Elements)?;
+                self.writer.write_into_stored_chunk(
+                    ds_index,
+                    &grid_coords(&grid, linear),
+                    (slot * tile_bytes) as u64,
+                    &rows,
+                )
+            };
+            for cell in 0..cells {
+                written = written.and(write_cell(cell));
             }
-            done += take;
         }
         written?;
         let leaving = match bb.partial {
@@ -1245,7 +1255,7 @@ fn split_frame_into_tiles(
     use crate::format::bytes::to_usize;
     let k = frame_dims.len();
     if k == 0 {
-        return Ok(vec![frame.to_vec()]);
+        return Ok(vec![copied(frame)?]);
     }
     let grid: Vec<u64> = (0..k)
         .map(|d| frame_dims[d].div_ceil(tile_dims[d].max(1)))
@@ -1253,7 +1263,7 @@ fn split_frame_into_tiles(
     let n_tiles = crate::io::chunk_grid::chunk_count(&grid)?;
     let tile_elems: u64 = tile_dims.iter().product();
     let zeros = vec![0u64; k];
-    let mut tiles = Vec::with_capacity(to_usize(n_tiles)?);
+    let mut tiles = with_room(to_usize(n_tiles)?)?;
     for t in 0..n_tiles {
         // Where tile `t` starts in the frame, and how much of the frame it holds.
         let mut origin = vec![0u64; k];
@@ -1265,7 +1275,7 @@ fn split_frame_into_tiles(
         let extent: Vec<u64> = (0..k)
             .map(|d| tile_dims[d].min(frame_dims[d] - origin[d]))
             .collect();
-        let mut tile = vec![0u8; to_usize(tile_elems)? * elem_size];
+        let mut tile = zeroed(to_usize(tile_elems)? * elem_size)?;
         for_each_dual_row(
             tile_dims,
             &zeros,

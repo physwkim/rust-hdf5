@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::dataset::DatasetAccess;
+use crate::format::alloc::{append, collected, copied, push, reserve, with_room, zeroed, NoRoom};
 use crate::format::btree_v1::{
     check_child_level, BTreeV1Config, ChunkBTreeV1Node, ChunkBTreeV1Tree, ChunkKey,
 };
@@ -394,12 +395,11 @@ fn decode_fixed_array_dblk(
     let dblk_page_nelmts = crate::format::bytes::to_usize(hdr.dblk_page_nelmts())?;
     let prefix = FixedArrayPagedPrefix::decode(buf, ctx, npages as u64)?;
 
-    let mut dblk = if is_filtered {
-        FixedArrayDataBlock::new_filtered(prefix.header_addr, num_elmts)
-    } else {
-        FixedArrayDataBlock::new_unfiltered(prefix.header_addr, num_elmts)
-    };
-    dblk.client_id = hdr.client_id;
+    let mut dblk = FixedArrayDataBlock::try_empty(hdr, prefix.header_addr).ok_or_else(|| {
+        crate::format::FormatError::InvalidData(format!(
+            "cannot allocate a fixed array data block of {num_elmts} entries"
+        ))
+    })?;
 
     // Pages follow the prefix back to back; every page spans the full
     // `dblk_page_nelmts` stride except the last, which holds the remainder.
@@ -3075,7 +3075,8 @@ fn refill_chunk_beyond_extent(
         .collect();
     // What lies beyond the keep box is, for each dimension `d`, the box
     // inside it before `d`, past it in `d` and whole after `d`.
-    let mut replaced = Vec::new();
+    let kept = to_usize(keep.iter().product())? * element_size;
+    let mut replaced = with_room(data.len() - kept)?;
     for d in 0..chunk_dims.len() {
         let mut start = vec![0; chunk_dims.len()];
         start[d] = keep[d];
@@ -7597,7 +7598,7 @@ impl Hdf5Writer {
             // the HDF5 address space that begins where it ends. libhdf5 zeroes
             // it the same way (`H5F__super_init`), leaving a file whose first
             // `userblock` bytes are the application's to overwrite.
-            handle.write_at(0, &vec![0u8; userblock as usize])?;
+            handle.write_at(0, &zeroed(userblock as usize)?)?;
             handle.set_base(userblock);
         }
         let ctx = FormatContext::default_v3();
@@ -11270,7 +11271,7 @@ impl Hdf5Writer {
                 )
             {
                 if let Ok(size) = crate::format::bytes::to_usize(m.contiguous_size()) {
-                    let mut refs = vec![0u8; size];
+                    let mut refs = zeroed(size)?;
                     if self.read_contiguous_bytes(index, &m, 0, &mut refs).is_ok() {
                         let _ = self.vlen_heap_objects(&refs, &mut out.heap_objects);
                     }
@@ -12970,11 +12971,11 @@ impl Hdf5Writer {
         // Refused here as well as at fixup time, so a dataset whose storage
         // cannot hold stamped elements is reported at the call that chose it.
         self.local_element_block(index, "object references")?;
-        let targets = paths
-            .iter()
-            .map(|path| self.object_reference_target(path))
-            .collect::<IoResult<Vec<_>>>()?;
-        self.queue_object_references(index, (start..).zip(targets).collect());
+        let mut refs = with_room(paths.len())?;
+        for (element, path) in (start..).zip(paths) {
+            refs.push((element, self.object_reference_target(path)?));
+        }
+        self.queue_object_references(index, refs);
         Ok(())
     }
 
@@ -13711,16 +13712,14 @@ impl Hdf5Writer {
 
     /// Every queued object-reference element: its dataset, its index there
     /// and the object it names.
-    fn queued_object_references(&self) -> Vec<(usize, u64, NamedObject)> {
-        self.pending_object_references
-            .lock()
-            .iter()
-            .flat_map(|(&dataset, elements)| {
-                elements
-                    .iter()
-                    .map(move |(&element, &target)| (dataset, element, target))
-            })
-            .collect()
+    fn queued_object_references(&self) -> Result<Vec<(usize, u64, NamedObject)>, NoRoom> {
+        let queued = self.pending_object_references.lock();
+        let all = queued.iter().flat_map(|(&dataset, elements)| {
+            elements
+                .iter()
+                .map(move |(&element, &target)| (dataset, element, target))
+        });
+        collected(queued.values().map(BTreeMap::len).sum(), all)
     }
 
     /// Write every pending object reference element as its target's object
@@ -13733,7 +13732,7 @@ impl Hdf5Writer {
         // Snapshot rather than drain: a SWMR session finalizes twice, and the
         // close-time finalize rebuilds every header at a fresh address, so the
         // elements must be stamped again with the addresses that survive.
-        let pending = self.queued_object_references();
+        let pending = self.queued_object_references()?;
         for &(dataset, element, target) in &pending {
             let addr = self.reference_address(target);
             let image = self.object_reference_image(dataset, addr)?;
@@ -13824,27 +13823,29 @@ impl Hdf5Writer {
         // dataset, or a selection its extent does not admit, is reported at the
         // call that got it wrong rather than after half the batch is on disk.
         let sa = self.ctx.sizeof_addr as usize;
-        let mut blobs = Vec::with_capacity(targets.len());
-        let mut objects = Vec::with_capacity(targets.len());
+        let mut blobs = with_room(targets.len())?;
+        let mut objects = with_room(targets.len())?;
         for (path, selection) in targets {
             objects.push(NamedObject::Object(HardLinkTarget::Dataset(
                 self.region_reference_target(path)?,
             )));
             validate_region_selection(selection, path)?;
             let mut blob = vec![0u8; sa];
-            blob.extend_from_slice(&selection.encode_at(self.encoding_libver()).map_err(|e| {
+            let encoded = selection.encode_at(self.encoding_libver()).map_err(|e| {
                 crate::io::IoError::InvalidState(format!(
                     "region reference over '{path}': {}",
                     e.reason()
                 ))
-            })?);
+            })?;
+            append(&mut blob, &encoded)?;
             blobs.push(blob);
         }
-        let items: Vec<&[u8]> = blobs.iter().map(Vec::as_slice).collect();
+        let items = collected(blobs.len(), blobs.iter().map(Vec::as_slice))?;
         let mut objects_placed = self.insert_vlen_objects(&items)?;
 
         let width = (sa + 4) as u64;
         let mut pending = self.pending_heap_references.lock();
+        reserve(&mut pending, items.len())?;
         for i in 0..items.len() {
             let (collection, obj_index) = objects_placed[i];
             let mut elem = Vec::with_capacity(width as usize);
@@ -13928,7 +13929,7 @@ impl Hdf5Writer {
             let mut extent_rank = 0;
             let (kind, pending) = match target {
                 ReferenceTarget::Object => {
-                    inline.push((element, self.object_reference_target(path)?));
+                    push(&mut inline, (element, self.object_reference_target(path)?))?;
                     continue;
                 }
                 ReferenceTarget::Region(selection) => {
@@ -13965,24 +13966,22 @@ impl Hdf5Writer {
                     (ReferenceKind::Attr, object)
                 }
             };
-            blobs.push((
-                element,
-                kind,
-                pending,
+            let blob =
                 encode_revised_blob(0, target, extent_rank, self.encoding_libver(), &self.ctx)
                     .map_err(|e| {
                         crate::io::IoError::InvalidState(format!(
                             "reference to '{path}': {}",
                             e.reason()
                         ))
-                    })?,
-            ));
+                    })?;
+            push(&mut blobs, (element, kind, pending, blob))?;
         }
 
-        let items: Vec<&[u8]> = blobs.iter().map(|(_, _, _, b)| b.as_slice()).collect();
+        let items = collected(blobs.len(), blobs.iter().map(|(_, _, _, b)| b.as_slice()))?;
         let mut objects = self.insert_vlen_objects(&items)?;
 
         let mut pending = self.pending_heap_references.lock();
+        reserve(&mut pending, items.len())?;
         for (i, (element, kind, target, blob)) in blobs.iter().enumerate() {
             let (collection, obj_index) = objects[i];
             // The size the element declares is the heap object's own byte
@@ -17169,7 +17168,7 @@ impl Hdf5Writer {
         let buf = crate::format::messages::fill_value::tiled_fill(
             usize::try_from(len).map_or(piece, |len| len.min(piece)),
             element,
-        );
+        )?;
         let mut done = 0u64;
         while done < len {
             let n = usize::try_from(len - done).map_or(buf.len(), |rest| rest.min(buf.len()));
@@ -18943,9 +18942,8 @@ impl Hdf5Writer {
         // What the call evicted goes out before it returns, whatever else
         // it did: a later call never meets it waiting.
         let drained = self.end_write_call(index, &call, written.is_ok());
-        let written = written.and(drained);
-        drop(lending);
-        written
+        let ended = lending.end().map_err(Into::into);
+        written.and(drained).and(ended)
     }
 
     /// The chunk geometry a hyperslab is walked over, refused when the chunk
@@ -19564,11 +19562,12 @@ impl Hdf5Writer {
     fn read_heap_object(&self, collection: u64, index: u16) -> IoResult<Vec<u8>> {
         let (gcol, _) =
             crate::io::reader::read_heap_collection_from(&self.handle, &self.ctx, collection)?;
-        gcol.get_object(index).map(<[u8]>::to_vec).ok_or_else(|| {
+        let object = gcol.get_object(index).ok_or_else(|| {
             crate::io::IoError::InvalidState(format!(
                 "global heap collection {collection:#x} has no object {index}"
             ))
-        })
+        })?;
+        Ok(copied(object)?)
     }
 
     /// The object whose header is at `addr` in the file as it was opened —
@@ -20125,11 +20124,33 @@ impl Hdf5Writer {
     fn insert_vlen_objects(&self, items: &[&[u8]]) -> IoResult<HeapObjects<'_>> {
         let mut objects = HeapObjects {
             writer: self,
-            placed: Vec::with_capacity(items.len()),
+            placed: with_room(items.len())?,
             kept: 0,
         };
         self.place_vlen_objects(items, &mut objects.placed)?;
         Ok(objects)
+    }
+
+    /// The elements naming `objects`, of `lens` base elements each, in order.
+    fn vlen_references(
+        &self,
+        objects: &[(u64, u16)],
+        lens: impl Iterator<Item = usize>,
+    ) -> IoResult<Vec<u8>> {
+        use crate::format::global_heap::{
+            encode_vlen_reference, vlen_reference_size, vlen_seq_len,
+        };
+
+        let mut refs = with_room(objects.len() * vlen_reference_size(&self.ctx))?;
+        for (&(collection, index), len) in objects.iter().zip(lens) {
+            refs.extend_from_slice(&encode_vlen_reference(
+                vlen_seq_len(len)?,
+                collection,
+                u32::from(index),
+                &self.ctx,
+            ));
+        }
+        Ok(refs)
     }
 
     fn place_vlen_objects(
@@ -20172,11 +20193,12 @@ impl Hdf5Writer {
                         break;
                     }
                     next_idx += 1;
-                    gcol.objects.push(GlobalHeapObject {
+                    let object = GlobalHeapObject {
                         index: next_idx,
                         ref_count: 0,
-                        data: items[i].to_vec(),
-                    });
+                        data: copied(items[i])?,
+                    };
+                    push(&mut gcol.objects, object)?;
                     free -= need;
                     i += 1;
                 }
@@ -20212,14 +20234,15 @@ impl Hdf5Writer {
             let mut next_idx: u16 = 0;
             while i < items.len() && next_idx < u16::MAX {
                 next_idx += 1;
-                gcol.objects.push(GlobalHeapObject {
+                let object = GlobalHeapObject {
                     index: next_idx,
                     ref_count: 0,
-                    data: items[i].to_vec(),
-                });
+                    data: copied(items[i])?,
+                };
+                push(&mut gcol.objects, object)?;
                 i += 1;
             }
-            let encoded = gcol.encode(&self.ctx);
+            let encoded = gcol.encode_at_size(&self.ctx, gcol.encoded_size(&self.ctx))?;
             let mut room = self.room();
             let addr = room.take(encoded.len() as u64, FreeSpaceClass::RawData);
             self.handle.write_at(addr, &encoded)?;
@@ -20330,7 +20353,6 @@ impl Hdf5Writer {
         dims: &[u64],
         charset: u8,
     ) -> IoResult<usize> {
-        use crate::format::global_heap::encode_vlen_reference;
         use crate::format::messages::datatype::DatatypeMessage;
 
         let n = crate::format::messages::dataspace::element_count(dims).ok_or_else(|| {
@@ -20356,22 +20378,11 @@ impl Hdf5Writer {
 
         // Store the strings as heap objects; a batch that fits an earlier
         // collection's free space shares its block.
-        let items: Vec<&[u8]> = strings.iter().map(|s| s.as_bytes()).collect();
+        let items = collected(strings.len(), strings.iter().map(|s| s.as_bytes()))?;
         let placements = self.insert_vlen_objects(&items)?;
 
         // Build raw data: vlen references
-        let ref_size = crate::format::global_heap::vlen_reference_size(&self.ctx);
-        let data_size = strings.len() * ref_size;
-        let mut raw_data = Vec::with_capacity(data_size);
-        for (i, &(gcol_addr, obj_idx)) in placements.iter().enumerate() {
-            let seq_len = crate::format::global_heap::vlen_seq_len(strings[i].len())?;
-            raw_data.extend_from_slice(&encode_vlen_reference(
-                seq_len,
-                gcol_addr,
-                obj_idx as u32,
-                &self.ctx,
-            ));
-        }
+        let raw_data = self.vlen_references(&placements, strings.iter().map(|s| s.len()))?;
 
         let (data_addr, room) = self.store_new_contiguous(&raw_data)?;
         let idx = self.push_dataset(
@@ -20386,7 +20397,7 @@ impl Hdf5Writer {
                 reopened: None,
                 obj_header_addr: 0,
                 data_addr,
-                data_size: data_size as u64,
+                data_size: raw_data.len() as u64,
                 compact: None,
                 attributes: AttributeSet::default(),
                 filter_pipeline: None,
@@ -20447,7 +20458,6 @@ impl Hdf5Writer {
         base: DatatypeMessage,
         items: &[&[u8]],
     ) -> IoResult<usize> {
-        use crate::format::global_heap::encode_vlen_reference;
         use crate::format::messages::datatype::DatatypeMessage;
 
         let elem_size = base.element_size() as usize;
@@ -20478,18 +20488,8 @@ impl Hdf5Writer {
         let placements = self.insert_vlen_objects(items)?;
 
         // Build raw data: one vlen reference per item.
-        let ref_size = crate::format::global_heap::vlen_reference_size(&self.ctx);
-        let data_size = items.len() * ref_size;
-        let mut raw_data = Vec::with_capacity(data_size);
-        for (i, &(gcol_addr, obj_idx)) in placements.iter().enumerate() {
-            let seq_len = crate::format::global_heap::vlen_seq_len(items[i].len() / elem_size)?;
-            raw_data.extend_from_slice(&encode_vlen_reference(
-                seq_len,
-                gcol_addr,
-                obj_idx as u32,
-                &self.ctx,
-            ));
-        }
+        let lens = items.iter().map(|item| item.len() / elem_size);
+        let raw_data = self.vlen_references(&placements, lens)?;
 
         let (data_addr, room) = self.store_new_contiguous(&raw_data)?;
         let idx = self.push_dataset(
@@ -20504,7 +20504,7 @@ impl Hdf5Writer {
                 reopened: None,
                 obj_header_addr: 0,
                 data_addr,
-                data_size: data_size as u64,
+                data_size: raw_data.len() as u64,
                 compact: None,
                 attributes: AttributeSet::default(),
                 filter_pipeline: None,
@@ -20601,7 +20601,6 @@ impl Hdf5Writer {
     /// Creates a new global heap collection for the strings, builds vlen
     /// references, and appends them as new chunks to the dataset.
     pub fn append_vlen_strings(&self, ds_index: usize, strings: &[&str]) -> IoResult<()> {
-        use crate::format::global_heap::encode_vlen_reference;
         use crate::format::messages::datatype::DatatypeMessage;
 
         if strings.is_empty() {
@@ -20643,21 +20642,11 @@ impl Hdf5Writer {
 
         // Store the batch's strings as heap objects; a batch that fits an
         // earlier collection's free space shares its block.
-        let items: Vec<&[u8]> = strings.iter().map(|s| s.as_bytes()).collect();
+        let items = collected(strings.len(), strings.iter().map(|s| s.as_bytes()))?;
         let placements = self.insert_vlen_objects(&items)?;
 
         // Build raw vlen reference bytes
-        let ref_size = crate::format::global_heap::vlen_reference_size(&self.ctx);
-        let mut raw = Vec::with_capacity(strings.len() * ref_size);
-        for (i, &(gcol_addr, obj_idx)) in placements.iter().enumerate() {
-            let seq_len = crate::format::global_heap::vlen_seq_len(strings[i].len())?;
-            raw.extend_from_slice(&encode_vlen_reference(
-                seq_len,
-                gcol_addr,
-                obj_idx as u32,
-                &self.ctx,
-            ));
-        }
+        let raw = self.vlen_references(&placements, strings.iter().map(|s| s.len()))?;
 
         // With no open to hold the cache past this append, what it wrote is
         // stored before its rows count.
@@ -20667,9 +20656,15 @@ impl Hdf5Writer {
             placements.keep();
         } else {
             let (starts, counts) = ([dims[0]], [strings.len() as u64]);
-            let nulls = vec![0; raw.len()];
-            let _ =
-                self.write_append_frames(ds_index, starts[0], counts[0], &nulls, Refusal::Passed);
+            if let Ok(nulls) = zeroed(raw.len()) {
+                let _ = self.write_append_frames(
+                    ds_index,
+                    starts[0],
+                    counts[0],
+                    &nulls,
+                    Refusal::Passed,
+                );
+            }
             let _ = self.flush_chunk_cache(ds_index);
             self.drop_cached_chunks_beyond(ds_index, &dims);
             self.keep_named_objects(placements, &raw, ds_index, &starts, &counts);
@@ -20736,14 +20731,16 @@ impl Hdf5Writer {
             bytes: Vec::new(),
         });
         let held = bytes.len();
-        bytes.extend_from_slice(rows);
         let total = frames + n_rows as u64;
         let tail = (dims[0] % chunk_dim0).min(total);
         let whole = total - tail;
-        let split = bytes.len() / total as usize * whole as usize;
+        let split = (held + rows.len()) / total as usize * whole as usize;
 
-        let appended = self
-            .write_append_frames(index, base, whole, &bytes[..split], Refusal::Stops)
+        let appended = append(&mut bytes, rows)
+            .map_err(crate::io::IoError::from)
+            .and_then(|()| {
+                self.write_append_frames(index, base, whole, &bytes[..split], Refusal::Stops)
+            })
             .and_then(|()| match store {
                 true => self.flush_chunk_cache(index),
                 false => Ok(()),
@@ -20877,7 +20874,7 @@ impl Hdf5Writer {
         // buffer (`H5D__scatgath_write` gathers the file's current elements
         // when `need_bkg` is set) and hands them to `H5T__vlen_disk_write`,
         // which deletes them before storing the new reference.
-        let superseded = self.current_element_bytes(ds_index, starts, counts, ref_size)?;
+        let mut superseded = self.current_element_bytes(ds_index, starts, counts, ref_size)?;
 
         // Free the superseded objects *before* allocating the replacement,
         // the order `H5T__vlen_disk_write` uses. The freed block satisfies
@@ -20893,8 +20890,8 @@ impl Hdf5Writer {
         // listed in `cwfs` — can satisfy this batch.
         self.replace_vlen_strings(ds_index, starts, counts, strings)
             .inspect_err(|_| {
-                let nulls = vec![0; strings.len() * ref_size];
-                let _ = self.write_slice_inner(ds_index, starts, counts, &nulls);
+                superseded.fill(0);
+                let _ = self.write_slice_inner(ds_index, starts, counts, &superseded);
             })
     }
 
@@ -20907,20 +20904,9 @@ impl Hdf5Writer {
         counts: &[u64],
         strings: &[&str],
     ) -> IoResult<()> {
-        use crate::format::global_heap::{encode_vlen_reference, vlen_seq_len};
-
-        let items: Vec<&[u8]> = strings.iter().map(|s| s.as_bytes()).collect();
+        let items = collected(strings.len(), strings.iter().map(|s| s.as_bytes()))?;
         let placements = self.insert_vlen_objects(&items)?;
-
-        let mut refs = Vec::new();
-        for (i, &(gcol_addr, obj_idx)) in placements.iter().enumerate() {
-            refs.extend_from_slice(&encode_vlen_reference(
-                vlen_seq_len(strings[i].len())?,
-                gcol_addr,
-                obj_idx as u32,
-                &self.ctx,
-            ));
-        }
+        let refs = self.vlen_references(&placements, strings.iter().map(|s| s.len()))?;
         if let Err(e) = self.write_slice_inner(ds_index, starts, counts, &refs) {
             self.keep_named_objects(placements, &refs, ds_index, starts, counts);
             return Err(e);
@@ -20942,7 +20928,11 @@ impl Hdf5Writer {
         element_size: usize,
     ) -> IoResult<Vec<u8>> {
         use crate::format::bytes::to_usize;
-        let mut out = vec![0u8; to_usize(byte_len(counts, element_size as u64, "selection")?)?];
+        let mut out = zeroed(to_usize(byte_len(
+            counts,
+            element_size as u64,
+            "selection",
+        )?)?)?;
         if out.is_empty() {
             return Ok(out);
         }
@@ -21268,20 +21258,9 @@ impl Hdf5Writer {
     /// The image of `values` as variable-length strings: each stored as an
     /// object of the global heap, and referenced in row-major order.
     fn vlen_string_image(&self, values: &[&str]) -> IoResult<Vec<u8>> {
-        use crate::format::global_heap::encode_vlen_reference;
-
-        let items: Vec<&[u8]> = values.iter().map(|v| v.as_bytes()).collect();
+        let items = collected(values.len(), values.iter().map(|v| v.as_bytes()))?;
         let placements = self.insert_vlen_objects(&items)?;
-
-        let mut data = Vec::with_capacity(values.len() * 16);
-        for (i, &(gcol_addr, obj_idx)) in placements.iter().enumerate() {
-            data.extend_from_slice(&encode_vlen_reference(
-                crate::format::global_heap::vlen_seq_len(values[i].len())?,
-                gcol_addr,
-                obj_idx as u32,
-                &self.ctx,
-            ));
-        }
+        let data = self.vlen_references(&placements, values.iter().map(|v| v.len()))?;
         placements.keep();
         Ok(data)
     }
@@ -21350,7 +21329,7 @@ impl Hdf5Writer {
                 ds.compact = Some(crate::format::messages::fill_value::tiled_fill(
                     len,
                     Some(&bytes),
-                ));
+                )?);
             } else {
                 // An implicit index's chunk grid is filled as one run, the
                 // same way a contiguous block is, and storage this file did
@@ -21433,7 +21412,11 @@ impl Hdf5Writer {
     /// regardless of the fill-time policy. [`new_write_chunk_buffer`](Self::new_write_chunk_buffer)
     /// is the gated counterpart for a chunk touched for the first time
     /// during a write, where the policy does apply.
-    pub(crate) fn new_chunk_buffer(&self, ds_index: usize, chunk_bytes: usize) -> Vec<u8> {
+    pub(crate) fn new_chunk_buffer(
+        &self,
+        ds_index: usize,
+        chunk_bytes: usize,
+    ) -> Result<Vec<u8>, NoRoom> {
         let ds = self.ds(ds_index);
         let m = ds.lock();
         crate::format::messages::fill_value::tiled_fill(chunk_bytes, m.fill.element())
@@ -21445,14 +21428,18 @@ impl Hdf5Writer {
     /// `IFSET` with a fill value defined; `NEVER` leaves it as the zeros a
     /// fresh buffer already has. Everything else about the buffer is
     /// [`new_chunk_buffer`](Self::new_chunk_buffer)'s.
-    fn new_write_chunk_buffer(&self, ds_index: usize, chunk_bytes: usize) -> Vec<u8> {
+    fn new_write_chunk_buffer(
+        &self,
+        ds_index: usize,
+        chunk_bytes: usize,
+    ) -> Result<Vec<u8>, NoRoom> {
         let never = {
             let ds = self.ds(ds_index);
             let m = ds.lock();
             m.fill_time == FILL_TIME_NEVER
         };
         if never {
-            vec![0u8; chunk_bytes]
+            zeroed(chunk_bytes)
         } else {
             self.new_chunk_buffer(ds_index, chunk_bytes)
         }
@@ -21606,7 +21593,7 @@ impl Hdf5Writer {
                         "chunk image size is not addressable".into(),
                     )
                 })?;
-                let mut out = vec![0u8; image];
+                let mut out = zeroed(image)?;
                 filter::reverse_filters_masked_into(pl, &raw, block.mask, &mut out)?;
                 Ok(out)
             }
@@ -23834,7 +23821,7 @@ impl Hdf5Writer {
         let chunk_bytes = usize::try_from(geo.chunk_bytes()).map_err(|_| {
             crate::io::IoError::InvalidState("chunk size is not addressable".into())
         })?;
-        let fill = self.new_write_chunk_buffer(index, chunk_bytes);
+        let fill = self.new_write_chunk_buffer(index, chunk_bytes)?;
         let pipeline = self.ds(index).lock().filter_pipeline.clone();
         let stored = match &pipeline {
             Some(p) => Some(filter::apply_filters_masked(p, &fill)?),
@@ -24075,7 +24062,7 @@ impl Hdf5Writer {
             straddlers.dedup();
         }
         for coords in straddlers {
-            let fill = self.new_chunk_buffer(index, chunk_bytes);
+            let fill = self.new_chunk_buffer(index, chunk_bytes)?;
             if cached {
                 let keep: u64 = (0..geo.chunk_dims.len())
                     .map(|d| geo.chunk_dims[d].min(new_dims[d] - coords[d] * geo.chunk_dims[d]))
@@ -24154,7 +24141,7 @@ impl Hdf5Writer {
                 if let Some(b) = ChunkRecord::from((e.addr, e.nbytes, e.filter_mask)).stored() {
                     let pipeline = geo.chunk_pipeline(pipeline.as_ref(), at);
                     if let Ok(bytes) = self.read_chunk_block(pipeline, b, chunk_bytes) {
-                        refs.extend(bytes);
+                        let _ = append(refs, &bytes);
                     }
                 }
             }
@@ -24288,7 +24275,7 @@ impl Hdf5Writer {
                     if let Some(b) = ChunkRecord::from((addr, stored, mask)).stored() {
                         let pipeline = geo.chunk_pipeline(pipeline.as_ref(), &coords);
                         if let Ok(bytes) = self.read_chunk_block(pipeline, b, chunk_bytes) {
-                            dead_refs.extend(bytes);
+                            let _ = append(&mut dead_refs, &bytes);
                         }
                     }
                 }
@@ -24376,7 +24363,7 @@ impl Hdf5Writer {
                         if let Some(b) = ChunkRecord::from(block).stored() {
                             let pipeline = geo.chunk_pipeline(pipeline.as_ref(), &r.scaled_offsets);
                             if let Ok(bytes) = self.read_chunk_block(pipeline, b, chunk_bytes) {
-                                dead_refs.extend(bytes);
+                                let _ = append(&mut dead_refs, &bytes);
                             }
                         }
                     }
@@ -24400,7 +24387,7 @@ impl Hdf5Writer {
                         {
                             let pipeline = geo.chunk_pipeline(pipeline.as_ref(), &r.scaled_offsets);
                             if let Ok(bytes) = self.read_chunk_block(pipeline, b, chunk_bytes) {
-                                dead_refs.extend(bytes);
+                                let _ = append(&mut dead_refs, &bytes);
                             }
                         }
                     }
@@ -24446,7 +24433,7 @@ impl Hdf5Writer {
                     {
                         let pipeline = geo.chunk_pipeline(pipeline.as_ref(), &r.scaled);
                         if let Ok(bytes) = self.read_chunk_block(pipeline, b, geo.chunk_bytes()) {
-                            dead_refs.extend(bytes);
+                            let _ = append(&mut dead_refs, &bytes);
                         }
                     }
                 }
@@ -24990,7 +24977,7 @@ impl Hdf5Writer {
             .read_only_view(eof)
             .map_err(crate::io::IoError::from)?;
         let links = self.live_links();
-        let mut reader = Hdf5Reader::live_view(handle, self.live_file(&links));
+        let mut reader = Hdf5Reader::live_view(handle, self.live_file(&links)?);
         let mut spare = HashMap::new();
         if let Some(old) = slot.take() {
             let caches = reader.carry_from(old.reader);
@@ -25125,21 +25112,21 @@ impl Hdf5Writer {
         links
     }
 
-    fn live_file(&self, links: &LiveLinks) -> LiveFile {
-        LiveFile {
+    fn live_file(&self, links: &LiveLinks) -> Result<LiveFile, NoRoom> {
+        Ok(LiveFile {
             path: self.path.clone(),
             source_dir: self.source_dir.clone(),
             locking: self.handle.lock_policy(),
             meta: self.stab_meta(),
             superblock_version: self.superblock_version_for(0),
             object_paths: self.written_object_paths(),
-            stamps: self.live_reference_stamps(),
+            stamps: self.live_reference_stamps()?,
             opens: self.opens.clone(),
             group_aliases: links.group_aliases.clone(),
             links: links.links.clone(),
             link_info_errors: links.link_info_errors.clone(),
             unnamed: links.unnamed.clone(),
-        }
+        })
     }
 
     /// The attributes of the group `scope` names as a read sees them: from
@@ -25441,7 +25428,7 @@ impl Hdf5Writer {
 
     /// What close will stamp into this session's reference values, said in
     /// the addresses their targets have on disk now.
-    fn live_reference_stamps(&self) -> ReferenceStamps {
+    fn live_reference_stamps(&self) -> Result<ReferenceStamps, NoRoom> {
         fn record(entry: &mut Stamps, target: &str, stamp: IoResult<Option<(u64, Vec<u8>)>>) {
             let Ok(patches) = entry else { return };
             match stamp {
@@ -25456,7 +25443,7 @@ impl Hdf5Writer {
             }
         }
 
-        let objects = self.queued_object_references();
+        let objects = self.queued_object_references()?;
         let mut stamps = ReferenceStamps::default();
         for (dataset, element, target) in objects {
             let stamp = self
@@ -25494,7 +25481,7 @@ impl Hdf5Writer {
                 Ok(stamp),
             );
         }
-        stamps
+        Ok(stamps)
     }
 
     /// Finalize and close the file.

@@ -20,6 +20,7 @@
 
 use std::cmp::Ordering;
 
+use crate::format::alloc::{copied, resize};
 use crate::format::btree_v1::{check_child_level, BTreeV1Node};
 use crate::format::free_space::FreeSpaceClass;
 use crate::format::local_heap::{
@@ -151,7 +152,7 @@ pub(crate) fn load_local_heap(
         )?;
     let header = LocalHeapHeader::decode(&image, sa, ss)?;
     let data = match joined(&header) {
-        Some(end) => image[prefix..end].to_vec(),
+        Some(end) => copied(&image[prefix..end])?,
         None => handle.read_at(header.data_addr, header.data_size)?,
     };
     check_free_list(header.free_list_offset, &data, ss)?;
@@ -628,7 +629,7 @@ pub(crate) fn write_stab(
     let mut blocks = StabBlocks::new(allocator, over);
 
     // The heap comes first so the tree's keys can name offsets in it.
-    let mut heap_bytes = heap.as_bytes().to_vec();
+    let mut heap_bytes = copied(heap.as_bytes())?;
     let heap_addr = blocks.heap_prefix(local_heap_header_size(sa, ss) as u64);
     let (heap_data_addr, heap_data_size) = blocks.heap_data(heap_bytes.len() as u64);
     // A rebuilt heap holds its objects from the start; whatever its block has
@@ -636,7 +637,11 @@ pub(crate) fn write_stab(
     // (`H5HL_SIZEOF_FREE`), and otherwise space no list names, as libhdf5
     // leaves a remainder too small to describe.
     let used = heap_bytes.len() as u64;
-    heap_bytes.resize(crate::format::bytes::to_usize(heap_data_size)?, 0);
+    resize(
+        &mut heap_bytes,
+        crate::format::bytes::to_usize(heap_data_size)?,
+        0,
+    )?;
     let free_list_offset = if heap_data_size - used >= 2 * ss as u64 {
         let at = used as usize;
         heap_bytes[at..at + ss].copy_from_slice(&LOCAL_HEAP_FREE_NULL.to_le_bytes()[..ss]);

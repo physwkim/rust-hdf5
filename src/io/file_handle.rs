@@ -6,6 +6,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::sync::{Mutex, PoisonError, RwLock};
 
+use crate::format::alloc::append;
 use crate::format::defined::Byte;
 #[cfg(all(test, unix, feature = "deflate"))]
 use crate::io::full_disk;
@@ -1612,7 +1613,7 @@ impl FileHandle {
                 }
             }
             let rest = self.read_at(offset + image.len() as u64, (actual - image.len()) as u64)?;
-            image.extend_from_slice(&rest);
+            append(&mut image, &rest)?;
         }
         Ok(image)
     }

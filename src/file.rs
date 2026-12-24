@@ -19,6 +19,7 @@
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::format::alloc::{collected, owned};
 use crate::format::messages::superblock_ext::FileSpaceStrategy;
 use crate::io::file_handle::FileId;
 use crate::io::locking::FileLocking;
@@ -866,7 +867,7 @@ impl H5File {
             name,
             T::hdf5_type(),
             &dims,
-            described_image(values)?.into_owned(),
+            owned(described_image(values)?)?,
         );
         let mut inner = borrow_inner_mut(&self.inner)?;
         match &mut *inner {
@@ -1240,7 +1241,7 @@ impl H5File {
     /// ```
     pub fn write_vlen_numeric<T: H5Type>(&self, name: &str, items: &[&[T]]) -> Result<H5Dataset> {
         let images = crate::dataset::vlen_sequence_images(items)?;
-        let images: Vec<&[u8]> = images.iter().map(|c| c.as_ref()).collect();
+        let images = collected(images.len(), images.iter().map(|c| c.as_ref()))?;
         let datatype = T::hdf5_type();
         let landing = land_parent(&self.inner, name)?;
         let opened_by = landing.name_from("/", name);

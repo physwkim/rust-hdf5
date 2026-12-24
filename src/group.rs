@@ -23,6 +23,7 @@ use crate::file::{
     borrow_inner, borrow_inner_mut, clone_inner, land, land_parent, route, route_parent,
     same_inner, H5FileInner, SharedInner,
 };
+use crate::format::alloc::{collected, owned};
 use crate::format::creation_order::CreationOrder;
 use crate::format::messages::attribute::AttributeMessage;
 use crate::format::messages::filter::FilterPipeline;
@@ -450,7 +451,7 @@ impl H5Group {
     /// [`H5File::write_vlen_numeric`](crate::H5File::write_vlen_numeric).
     pub fn write_vlen_numeric<T: H5Type>(&self, name: &str, items: &[&[T]]) -> Result<H5Dataset> {
         let images = crate::dataset::vlen_sequence_images(items)?;
-        let images: Vec<&[u8]> = images.iter().map(|c| c.as_ref()).collect();
+        let images = collected(images.len(), images.iter().map(|c| c.as_ref()))?;
         let full_name = crate::path::join(&self.path, name)?;
 
         let datatype = T::hdf5_type();
@@ -785,7 +786,7 @@ impl H5Group {
             name,
             T::hdf5_type(),
             &dims,
-            described_image(values)?.into_owned(),
+            owned(described_image(values)?)?,
         ))
     }
 

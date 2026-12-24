@@ -6,6 +6,7 @@
 use std::num::NonZeroU32;
 use std::path::Path;
 
+use crate::format::alloc::owned;
 use crate::format::messages::attribute::AttributeMessage;
 use crate::format::messages::datatype::DatatypeMessage;
 use crate::format::messages::filter::Filter;
@@ -1342,7 +1343,7 @@ fn array_attr<T: H5Type>(name: &str, dims: &[u64], values: &[T]) -> Result<Attri
         name,
         T::hdf5_type(),
         dims,
-        described_image(values)?.into_owned(),
+        owned(described_image(values)?)?,
     ))
 }
 

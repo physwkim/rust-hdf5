@@ -23,6 +23,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::{DatasetCell, Hdf5Writer};
+use crate::format::alloc::{copied, zeroed, NoRoom};
 use crate::format::messages::dataspace::MAX_RANK;
 use crate::format::messages::filter::{self, FilterPipeline};
 use crate::io::reader::SessionChunks;
@@ -56,14 +57,14 @@ thread_local! {
 
 /// A `len`-byte buffer for a chunk image, its bytes whatever they are: one an
 /// image let go, or a new one.
-fn take_block(len: usize) -> Vec<u8> {
+fn take_block(len: usize) -> Result<Vec<u8>, NoRoom> {
     let kept = FREE_BLOCKS.with(|f| {
         let (lists, bytes) = &mut *f.borrow_mut();
         let block = lists.iter_mut().find(|(l, _)| *l == len)?.1.pop()?;
         *bytes -= len;
         Some(block)
     });
-    kept.unwrap_or_else(|| vec![0; len])
+    kept.map_or_else(|| zeroed(len), Ok)
 }
 
 /// Keep `image`'s buffer for a later image while the kept ones stay within
@@ -125,7 +126,7 @@ pub(super) struct Packed {
 impl Packed {
     /// The image packed here, of `len` bytes.
     fn unpack(&self, len: usize) -> IoResult<Vec<u8>> {
-        let mut image = take_block(len);
+        let mut image = take_block(len)?;
         let got = filter::reverse_filters_masked_into(
             &self.pipeline,
             &self.stored,
@@ -404,7 +405,7 @@ impl ChunkCache {
         if let Some(id) = self.find(scaled) {
             if !matches!(self.entry(id).image, Image::Leaving) {
                 self.open(id)?;
-                return Ok(self.image(id).map(<[u8]>::to_vec));
+                return Ok(self.image(id).map(copied).transpose()?);
             }
         }
         let Some(at) = self.outgoing_at(scaled) else {
@@ -412,7 +413,7 @@ impl ChunkCache {
         };
         match &self.outgoing[at].image {
             Image::DirtyPacked(p) => self.unpack(p).map(Some),
-            image => Ok(image.bytes().map(<[u8]>::to_vec)),
+            image => Ok(image.bytes().map(copied).transpose()?),
         }
     }
 
@@ -1000,21 +1001,21 @@ impl<'a> WriteCall<'a> {
 
     /// Whole chunk `coords`'s bytes: a span of `data` when the chunk is one
     /// run of it, gathered otherwise.
-    fn bytes(&self, coords: &[u64]) -> Cow<'a, [u8]> {
+    fn bytes(&self, coords: &[u64]) -> Result<Cow<'a, [u8]>, NoRoom> {
         let rank = self.counts.len();
         let first = self.chunk_dims.iter().position(|&k| k > 1).unwrap_or(0);
         if (first + 1..rank).any(|d| self.chunk_dims[d] != self.counts[d]) {
-            return Cow::Owned(self.owned(coords));
+            return self.owned(coords).map(Cow::Owned);
         }
         let at = (self.origin(coords).iter().zip(self.counts)).fold(0, |at, (&o, &c)| at * c + o)
             * self.element_size;
         let at = at as usize;
-        Cow::Borrowed(&self.data[at..at + self.chunk_bytes])
+        Ok(Cow::Borrowed(&self.data[at..at + self.chunk_bytes]))
     }
 
     /// Whole chunk `coords`'s bytes, in a buffer of their own.
-    fn owned(&self, coords: &[u64]) -> Vec<u8> {
-        let mut image = take_block(self.chunk_bytes);
+    fn owned(&self, coords: &[u64]) -> Result<Vec<u8>, NoRoom> {
+        let mut image = take_block(self.chunk_bytes)?;
         let rank = self.counts.len();
         crate::io::hyperslab::for_each_dual_row(
             self.chunk_dims,
@@ -1026,7 +1027,7 @@ impl<'a> WriteCall<'a> {
             |row| crate::io::hyperslab::copy_row(&mut image, self.data, &row),
         )
         .expect("WriteCall::new checked that data holds every chunk the call covers");
-        image
+        Ok(image)
     }
 }
 
@@ -1037,21 +1038,50 @@ pub(super) struct Lending<'w, 'a> {
     pub(super) call: &'w WriteCall<'a>,
 }
 
-impl Drop for Lending<'_, '_> {
-    fn drop(&mut self) {
+impl Lending<'_, '_> {
+    /// End the call's lending. A chunk whose buffer is refused leaves the
+    /// cache unwritten, as a chunk that does not store leaves it; the first
+    /// refusal is returned.
+    pub(super) fn end(self) -> Result<(), NoRoom> {
+        let ended = self.copy_lent();
+        std::mem::forget(self);
+        ended
+    }
+
+    fn copy_lent(&self) -> Result<(), NoRoom> {
         let call = self.call;
+        let mut copied = Ok(());
         let mut cache = self.cell.cache();
         for id in cache.ids() {
             if matches!(cache.entry(id).image, Image::Lent) {
-                let image = call.owned(&cache.entry(id).scaled);
-                cache.entry_mut(id).image = Image::Dirty(image);
+                match call.owned(&cache.entry(id).scaled) {
+                    Ok(image) => cache.entry_mut(id).image = Image::Dirty(image),
+                    Err(e) => {
+                        cache.remove(id);
+                        copied = copied.and(Err(e));
+                    }
+                }
             }
         }
-        for o in &mut cache.outgoing {
+        cache.outgoing.retain_mut(|o| {
             if matches!(o.image, Image::Lent) {
-                o.image = Image::Dirty(call.owned(&o.scaled));
+                match call.owned(&o.scaled) {
+                    Ok(image) => o.image = Image::Dirty(image),
+                    Err(e) => {
+                        copied = copied.and(Err(e));
+                        return false;
+                    }
+                }
             }
-        }
+            true
+        });
+        copied
+    }
+}
+
+impl Drop for Lending<'_, '_> {
+    fn drop(&mut self) {
+        let _ = self.copy_lent();
     }
 }
 
@@ -1200,7 +1230,7 @@ impl Hdf5Writer {
                         call.chunk_bytes
                     )))
                 }
-                None => self.new_write_chunk_buffer(index, call.chunk_bytes),
+                None => self.new_write_chunk_buffer(index, call.chunk_bytes)?,
             }),
         };
         let image = match start {
@@ -1213,7 +1243,7 @@ impl Hdf5Writer {
         if !admits {
             return match image {
                 Image::Dirty(image) => self.write_chunk_at_coords(index, coords, &image),
-                _ => self.write_chunk_at_coords(index, coords, &call.bytes(coords)),
+                _ => self.write_chunk_at_coords(index, coords, &call.bytes(coords)?),
             };
         }
         let full = {
@@ -1320,18 +1350,18 @@ impl Hdf5Writer {
         let cell = self.ds(index);
         let batch = std::mem::take(&mut cell.cache().outgoing);
         let pack = call.filter(|_| pack);
-        let (to_pack, pipeline) = match pack {
+        let (mut to_pack, pipeline) = match pack {
             Some(_) => lent_to_pack(&cell),
             None => (Vec::new(), None),
         };
         if batch.is_empty() && to_pack.is_empty() {
             return Ok(());
         }
-        let pack_bytes: Vec<Cow<'_, [u8]>> = match pack {
-            Some(pack) => to_pack.iter().map(|(_, s)| pack.bytes(s)).collect(),
-            None => Vec::new(),
-        };
-        let lent: Vec<Option<Cow<'_, [u8]>>> = batch
+        let mut pack_bytes: Vec<Cow<'_, [u8]>> = Vec::with_capacity(to_pack.len());
+        if let Some(pack) = pack {
+            to_pack.retain(|(_, s)| pack.bytes(s).map(|b| pack_bytes.push(b)).is_ok());
+        }
+        let lent: Vec<Option<Result<Cow<'_, [u8]>, NoRoom>>> = batch
             .iter()
             .map(|o| match (&o.image, call) {
                 (Image::Lent, Some(call)) => Some(call.bytes(&o.scaled)),
@@ -1341,18 +1371,32 @@ impl Hdf5Writer {
         let images: Vec<(&[u64], Stored<'_>)> = batch
             .iter()
             .zip(&lent)
-            .map(|(o, lent)| {
-                let stored = (o.image.stored())
-                    .or(lent.as_deref().map(Stored::Image))
-                    .expect("an outgoing image is written, and lent only within its call");
-                (&*o.scaled, stored)
+            .filter_map(|(o, lent)| {
+                let stored = match lent {
+                    Some(lent) => Stored::Image(lent.as_deref().ok()?),
+                    None => (o.image.stored())
+                        .expect("an outgoing image is written, and lent only within its call"),
+                };
+                Some((&*o.scaled, stored))
             })
             .collect();
         let pack_images: Vec<&[u8]> = pack_bytes.iter().map(|b| &**b).collect();
         let (stored, packed) = self.store_chunk_images(index, &cell, &images, &pack_images);
         drop(images);
         drop(pack_images);
-        for b in lent.into_iter().flatten().chain(pack_bytes) {
+        let mut placed = stored.into_iter();
+        let mut stored: Vec<IoResult<()>> = Vec::with_capacity(batch.len());
+        for lent in lent {
+            let bytes = lent.transpose();
+            stored.push(match &bytes {
+                Err(e) => Err((*e).into()),
+                Ok(_) => placed.next().expect("each image given has its result"),
+            });
+            if let Ok(Some(Cow::Owned(b))) = bytes {
+                free_block(b);
+            }
+        }
+        for b in pack_bytes {
             if let Cow::Owned(b) = b {
                 free_block(b);
             }
@@ -1725,7 +1769,7 @@ mod tests {
         let at = image.as_ptr();
         c.admit(&[0], Image::Clean(image), &[4099]);
         c.clear();
-        let next = take_block(4099);
+        let next = take_block(4099).unwrap();
         assert_eq!(next.as_ptr(), at);
     }
 

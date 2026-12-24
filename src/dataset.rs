@@ -12,10 +12,11 @@ use crate::error::{Hdf5Error, Result};
 use crate::file::{
     borrow_inner, clone_inner, land_parent, route, same_inner, H5FileInner, SharedInner,
 };
+use crate::format::alloc::{collected, copied, lossy_string, resize, try_collected, zeroed};
 use crate::format::defined::Byte;
 use crate::format::messages::dataspace::DataspaceMessage;
 use crate::format::messages::datatype::{ByteOrder, DatatypeMessage};
-use crate::format::messages::fill_value::{negative_size, FillState};
+use crate::format::messages::fill_value::{negative_size, tiled_fill, FillState};
 use crate::format::messages::filter::Filter;
 use crate::format::messages::virtual_mapping::VirtualMapping;
 use crate::format::nbit_scaleoffset::Conversion;
@@ -903,7 +904,7 @@ impl<T: H5Type> DatasetBuilder<T> {
         let fill_value = match &self.fill_value {
             Some(FillSource::Value(value)) => Some(
                 stored_image(std::slice::from_ref(value), &datatype, || {
-                    Ok(vec![0; element_size])
+                    Ok(zeroed(element_size)?)
                 })?
                 .into_owned(),
             ),
@@ -1446,13 +1447,14 @@ impl Drop for H5Dataset {
 pub(crate) fn names_at_dataset<'a>(
     writer: &crate::io::writer::Hdf5Writer,
     index: usize,
-    names: impl IntoIterator<Item = &'a str>,
+    names: impl IntoIterator<Item = &'a str, IntoIter: ExactSizeIterator>,
 ) -> crate::io::IoResult<Vec<String>> {
     let base = writer.ds(index).lock().name.clone();
-    names
-        .into_iter()
-        .map(|name| crate::path::join(&base, name))
-        .collect()
+    let names = names.into_iter();
+    try_collected(
+        names.len(),
+        names.map(|name| crate::path::join(&base, name)),
+    )
 }
 
 /// Why a write session refuses a write through `path`, a path it holds no
@@ -1671,14 +1673,12 @@ pub(crate) fn vlen_sequence_images<'a, T: H5Type>(
 ) -> Result<Vec<std::borrow::Cow<'a, [u8]>>> {
     let base = T::hdf5_type();
     let width = element_width::<T>()?;
-    items
-        .iter()
-        .map(|item| {
-            through(crate::types::described_image(item)?, |host| {
-                to_stored_byte_order(host, &base, width)
-            })
+    let image = |item: &&'a [T]| {
+        through(crate::types::described_image(item)?, |host| {
+            to_stored_byte_order(host, &base, width)
         })
-        .collect()
+    };
+    try_collected(items.len(), items.iter().map(image))
 }
 
 /// `step` of a host image, which keeps its own bytes where `step` returns
@@ -1757,7 +1757,7 @@ pub(crate) fn converted_image<'a>(
     };
     let len = count * stored.element_size() as usize;
     let mut image = if conversion.writes_whole() {
-        vec![0; len]
+        zeroed(len)?
     } else {
         background()?
     };
@@ -1792,7 +1792,7 @@ pub(crate) fn to_stored_byte_order<'a>(
     match byte_order_action(datatype, width) {
         ByteOrderAction::Keep => Ok(std::borrow::Cow::Borrowed(bytes)),
         ByteOrderAction::SwapElements => {
-            let mut owned = bytes.to_vec();
+            let mut owned = copied(bytes)?;
             for elem in owned.chunks_exact_mut(width) {
                 elem.reverse();
             }
@@ -1816,7 +1816,7 @@ pub(crate) fn to_stored_byte_order<'a>(
             else {
                 return Err(unconvertible());
             };
-            let mut owned = vec![0; bytes.len()];
+            let mut owned = zeroed(bytes.len())?;
             for (e, host) in owned.chunks_exact_mut(width).zip(bytes.chunks_exact(width)) {
                 let mut image = [0; 8];
                 image[..width].copy_from_slice(host);
@@ -1832,7 +1832,7 @@ pub(crate) fn to_stored_byte_order<'a>(
             Ok(std::borrow::Cow::Owned(owned))
         }
         ByteOrderAction::Members(host) => {
-            let mut stored = vec![0; bytes.len()];
+            let mut stored = zeroed(bytes.len())?;
             match Conversion::between(&host, datatype)? {
                 Some(conversion) => conversion.apply(bytes, &mut stored)?,
                 None => stored.copy_from_slice(bytes),
@@ -1874,11 +1874,16 @@ pub(crate) fn decode_strings(
     fixed: impl FnOnce() -> Result<Vec<u8>>,
 ) -> Result<Vec<String>> {
     match *datatype {
-        DatatypeMessage::VarLenString { charset, .. } => vlen()?
-            .iter()
-            .enumerate()
-            .map(|(i, bytes)| decode_string(bytes, charset, lossy, i))
-            .collect(),
+        DatatypeMessage::VarLenString { charset, .. } => {
+            let objects = vlen()?;
+            try_collected(
+                objects.len(),
+                objects
+                    .iter()
+                    .enumerate()
+                    .map(|(i, bytes)| decode_string(bytes, charset, lossy, i)),
+            )
+        }
         DatatypeMessage::FixedString {
             size,
             padding,
@@ -1893,13 +1898,13 @@ pub(crate) fn decode_strings(
             }
             // A dataset's image is `product(dims) * width` bytes, and an
             // attribute's value as many, so `chunks_exact` leaves no remainder.
-            fixed()?
-                .chunks_exact(width)
-                .enumerate()
-                .map(|(i, elem)| {
+            let image = fixed()?;
+            try_collected(
+                image.len() / width,
+                image.chunks_exact(width).enumerate().map(|(i, elem)| {
                     decode_string(trim_fixed_string(elem, padding, i)?, charset, lossy, i)
-                })
-                .collect()
+                }),
+            )
         }
         ref other => Err(Hdf5Error::InvalidState(format!(
             "read_strings is only for string {what}, this one is {other:?}"
@@ -1913,18 +1918,18 @@ pub(crate) fn decode_strings(
 /// `index` names the element in the error otherwise.
 fn decode_string(bytes: &[u8], charset: u8, lossy: bool, index: usize) -> Result<String> {
     if lossy {
-        return Ok(String::from_utf8_lossy(bytes).into_owned());
+        return Ok(lossy_string(bytes)?);
     }
     match charset {
         // ASCII. Bytes are 7-bit, which makes them UTF-8 as well.
         0 => match bytes.iter().position(|&b| b >= 0x80) {
-            None => Ok(String::from_utf8_lossy(bytes).into_owned()),
+            None => Ok(lossy_string(bytes)?),
             Some(at) => Err(Hdf5Error::InvalidState(format!(
                 "string {index} declares the ASCII character set but byte {at} is {:#04x}",
                 bytes[at]
             ))),
         },
-        1 => String::from_utf8(bytes.to_vec()).map_err(|e| {
+        1 => String::from_utf8(copied(bytes)?).map_err(|e| {
             Hdf5Error::InvalidState(format!(
                 "string {index} declares UTF-8 but is not valid UTF-8: {e}"
             ))
@@ -3165,7 +3170,7 @@ impl H5Dataset {
         if rank == 0 {
             // Scalar dataset: a single element, no chunking dimension.
             out.clear();
-            out.resize(chunk_bytes, 0);
+            resize(out, chunk_bytes, 0)?;
             if source.len() >= element_size {
                 out[..element_size].copy_from_slice(&source[..element_size]);
             }
@@ -3186,7 +3191,7 @@ impl H5Dataset {
         // reused buffer still holds the previous chunk's bytes.
         if out.len() != chunk_bytes {
             out.clear();
-            out.resize(chunk_bytes, 0);
+            resize(out, chunk_bytes, 0)?;
         } else if extent != chunk_dims {
             out.fill(0);
         }
@@ -3668,13 +3673,9 @@ impl H5Dataset {
                 // The new frames lie past the extent, where the file holds
                 // the fill value.
                 let raw = stored_image(data, &datatype, || {
-                    let fill = writer
-                        .ds(ds_index)
-                        .lock()
-                        .fill
-                        .element()
-                        .map(<[u8]>::to_vec);
-                    Ok(fill.map_or_else(|| vec![0; data.len() * es], |e| e.repeat(data.len())))
+                    let ds = writer.ds(ds_index);
+                    let m = ds.lock();
+                    Ok(tiled_fill(data.len() * es, m.fill.element())?)
                 })?;
 
                 writer.append_rows(&op, &dims, chunk_dims[0], n_new_frames, &raw, false)?;
@@ -4101,7 +4102,7 @@ impl H5Dataset {
                 match &*inner {
                     H5FileInner::Writer(writer) => {
                         let paths = names_at_dataset(writer, *index, paths.iter().copied())?;
-                        let paths: Vec<&str> = paths.iter().map(String::as_str).collect();
+                        let paths = collected(paths.len(), paths.iter().map(String::as_str))?;
                         writer.write_object_references(*index, 0, &paths)?;
                         Ok(())
                     }
@@ -4223,11 +4224,13 @@ impl H5Dataset {
                 match &*inner {
                     H5FileInner::Writer(writer) => {
                         let paths = names_at_dataset(writer, *index, targets.iter().map(|t| t.0))?;
-                        let targets: Vec<(&str, Selection)> = paths
-                            .iter()
-                            .zip(targets)
-                            .map(|(path, (_, selection))| (path.as_str(), selection.clone()))
-                            .collect();
+                        let targets = collected(
+                            targets.len(),
+                            paths
+                                .iter()
+                                .zip(targets)
+                                .map(|(path, (_, selection))| (path.as_str(), selection.clone())),
+                        )?;
                         writer.write_region_references(*index, 0, &targets)?;
                         Ok(())
                     }
@@ -4256,10 +4259,12 @@ impl H5Dataset {
     /// blob's id and its byte count. Elements left unwritten read back as null
     /// references.
     pub fn write_std_region_references(&self, targets: &[(&str, Selection)]) -> Result<()> {
-        let targets: Vec<(&str, ReferenceTarget)> = targets
-            .iter()
-            .map(|(path, selection)| (*path, ReferenceTarget::Region(selection.clone())))
-            .collect();
+        let targets = collected(
+            targets.len(),
+            targets
+                .iter()
+                .map(|(path, selection)| (*path, ReferenceTarget::Region(selection.clone()))),
+        )?;
         self.write_revised_references(&targets)
     }
 
@@ -4276,10 +4281,12 @@ impl H5Dataset {
     /// [`attribute_references`](DatasetBuilder::attribute_references) or one of
     /// its two siblings. Elements left unwritten read back as null references.
     pub fn write_attribute_references(&self, targets: &[(&str, &str)]) -> Result<()> {
-        let targets: Vec<(&str, ReferenceTarget)> = targets
-            .iter()
-            .map(|(path, name)| (*path, ReferenceTarget::Attribute((*name).to_string())))
-            .collect();
+        let targets = collected(
+            targets.len(),
+            targets
+                .iter()
+                .map(|(path, name)| (*path, ReferenceTarget::Attribute((*name).to_string()))),
+        )?;
         self.write_revised_references(&targets)
     }
 
@@ -4293,11 +4300,13 @@ impl H5Dataset {
                 match &*inner {
                     H5FileInner::Writer(writer) => {
                         let paths = names_at_dataset(writer, *index, targets.iter().map(|t| t.0))?;
-                        let targets: Vec<(&str, ReferenceTarget)> = paths
-                            .iter()
-                            .zip(targets)
-                            .map(|(path, (_, target))| (path.as_str(), target.clone()))
-                            .collect();
+                        let targets = collected(
+                            targets.len(),
+                            paths
+                                .iter()
+                                .zip(targets)
+                                .map(|(path, (_, target))| (path.as_str(), target.clone())),
+                        )?;
                         writer.write_revised_references(*index, 0, &targets)?;
                         Ok(())
                     }
@@ -4801,6 +4810,7 @@ pub(crate) mod numeric {
     //! attribute counterpart `H5Attribute::read_numeric_as`).
 
     use crate::error::{Hdf5Error, Result};
+    use crate::format::alloc::zeroed_of;
     use crate::format::float_conv::{self, FloatFields};
     use crate::format::messages::datatype::{BitPad, ByteOrder, DatatypeMessage, IeeeFormat};
     use crate::format::nbit_scaleoffset::{
@@ -4940,7 +4950,9 @@ pub(crate) mod numeric {
     /// one is found. An empty input converts to an empty vector whatever
     /// the classes.
     pub fn convert<T: Sealed>(kind: SourceKind, raw: &[u8]) -> Result<Vec<T>> {
-        let mut out = vec![T::default(); elements(kind, raw.len())?];
+        // SAFETY: `Sealed` types are the primitive numbers, whose zero bytes
+        // are a zero.
+        let mut out = unsafe { zeroed_of::<T>(elements(kind, raw.len())?) }?;
         match kind {
             SourceKind::Int {
                 size,
