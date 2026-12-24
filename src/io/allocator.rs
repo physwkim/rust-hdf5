@@ -314,6 +314,14 @@ impl FileAllocator {
         self.record(addr, len, self.policy.manager(class, len));
     }
 
+    /// Room for one structure, given back unless it is kept.
+    pub(crate) fn room(&self) -> Room<'_> {
+        Room {
+            allocator: self,
+            blocks: Vec::new(),
+        }
+    }
+
     /// Put one section into `manager`, merging it with what is already there.
     fn record(&self, addr: u64, len: u64, manager: FreeSpaceManager) {
         if len == 0 {
@@ -622,6 +630,39 @@ impl FileAllocator {
             self.insert_section(&mut list, block);
         }
         self.publish(&list);
+    }
+}
+
+/// The blocks taken for one structure while it is written: what no
+/// [`keep`](Self::keep) claims goes back, so a refused write takes no space.
+pub(crate) struct Room<'a> {
+    allocator: &'a FileAllocator,
+    blocks: Vec<(u64, u64, FreeSpaceClass)>,
+}
+
+impl Room<'_> {
+    pub(crate) fn take(&mut self, size: u64, class: FreeSpaceClass) -> u64 {
+        let addr = self.allocator.allocate(size, class);
+        self.hold(addr, size, class);
+        addr
+    }
+
+    /// Count in a block taken otherwise.
+    pub(crate) fn hold(&mut self, addr: u64, len: u64, class: FreeSpaceClass) {
+        self.blocks.push((addr, len, class));
+    }
+
+    /// The structure is written; its blocks are its own.
+    pub(crate) fn keep(mut self) {
+        self.blocks.clear();
+    }
+}
+
+impl Drop for Room<'_> {
+    fn drop(&mut self) {
+        for (addr, len, class) in self.blocks.drain(..) {
+            self.allocator.free(addr, len, class);
+        }
     }
 }
 

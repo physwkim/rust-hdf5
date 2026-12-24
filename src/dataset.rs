@@ -3664,19 +3664,6 @@ impl H5Dataset {
                 }
 
                 let n_new_frames = data.len() / frame_elems;
-                let current_dim0 = dims[0];
-                let logical_dim0 =
-                    crate::io::writer::appended_dim0(current_dim0, n_new_frames as u64)?;
-
-                // Chunk size along first dimension
-                let chunk_dim0 = chunk_dims[0];
-                let frame_bytes = frame_elems.checked_mul(es).ok_or_else(|| {
-                    Hdf5Error::InvalidState(format!(
-                        "a frame of {:?} elements of {es} bytes has more bytes than usize",
-                        &dims[1..]
-                    ))
-                })?;
-
                 let datatype = writer.dataset_datatype(ds_index);
                 // The new frames lie past the extent, where the file holds
                 // the fill value.
@@ -3690,56 +3677,7 @@ impl H5Dataset {
                     Ok(fill.map_or_else(|| vec![0; data.len() * es], |e| e.repeat(data.len())))
                 })?;
 
-                // Merge the buffer with the new frames when it is the
-                // dataset's tail; a buffer left mid-extent (the extent moved
-                // past it) keeps its recorded place — flush it and start
-                // fresh at the current end.
-                let taken = { writer.ds(ds_index).lock().append.take() };
-                let (base_dim0, buffered_frames, mut combined) = match taken {
-                    Some(b) if b.base + b.frames == current_dim0 => {
-                        (b.base, crate::format::bytes::to_usize(b.frames)?, b.bytes)
-                    }
-                    Some(b) => {
-                        writer.write_append_frames(ds_index, b.base, b.frames, &b.bytes)?;
-                        (current_dim0, 0, Vec::new())
-                    }
-                    None => (current_dim0, 0, Vec::new()),
-                };
-                combined.extend_from_slice(&raw);
-
-                let total_frames = buffered_frames + n_new_frames;
-
-                // Rows up to the last chunk boundary are written now; the
-                // tail that does not complete a chunk goes back in the
-                // buffer for the next append (or the flush at close). The
-                // boundary can precede `base_dim0` — a reopened file's
-                // flushed partial chunk leaves the base mid-chunk — in
-                // which case everything is tail.
-                let tail_frames = usize::try_from(logical_dim0 % chunk_dim0)
-                    .map_or(total_frames, |r| r.min(total_frames));
-                let write_frames = total_frames - tail_frames;
-                if write_frames > 0 {
-                    writer.write_append_frames(
-                        ds_index,
-                        base_dim0,
-                        write_frames as u64,
-                        &combined[..write_frames * frame_bytes],
-                    )?;
-                }
-                if tail_frames > 0 {
-                    let ds = writer.ds(ds_index);
-                    let mut m = ds.lock();
-                    m.append = Some(crate::io::writer::AppendBuffer {
-                        base: base_dim0 + write_frames as u64,
-                        frames: tail_frames as u64,
-                        bytes: combined[write_frames * frame_bytes..].to_vec(),
-                    });
-                }
-
-                // Extend dims to include all frames (buffered + new)
-                let mut new_dims: Vec<u64> = dims;
-                new_dims[0] = logical_dim0;
-                writer.extend_dataset_inner(&op, &new_dims)?;
+                writer.append_rows(&op, &dims, chunk_dims[0], n_new_frames, &raw, false)?;
 
                 Ok(())
             }

@@ -1617,11 +1617,7 @@ impl Hdf5Writer {
         let mut busy = Vec::new();
         for index in self.opens.take_ended() {
             let cell = self.ds(index);
-            if cell.lock().life.freed()
-                || (self.opens)
-                    .live(crate::io::reader::DatasetKey::Session(index))
-                    .is_some()
-            {
+            if cell.lock().life.freed() || self.dataset_is_open(index) {
                 continue;
             }
             let Some(_op) = cell.try_close_op() else {
@@ -1641,14 +1637,16 @@ impl Hdf5Writer {
     ///
     /// The caller holds the dataset's op lock or the writer exclusively.
     pub(super) fn close_unopened_chunk_cache(&self, index: usize) -> IoResult<()> {
-        if self
-            .opens
-            .live(crate::io::reader::DatasetKey::Session(index))
-            .is_some()
-        {
+        if self.dataset_is_open(index) {
             return Ok(());
         }
         self.free_chunk_cache(index)
+    }
+
+    /// Whether an open of dataset `index` is alive.
+    pub(super) fn dataset_is_open(&self, index: usize) -> bool {
+        let key = crate::io::reader::DatasetKey::Session(index);
+        self.opens.live(key).is_some()
     }
 
     /// Whether dataset `index`'s chunks enter its cache.
