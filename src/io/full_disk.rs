@@ -893,6 +893,15 @@ mod tests {
             .collect()
     }
 
+    /// Strings that do not fit where [`strings`] were.
+    fn longer(seed: u64, n: usize) -> Vec<String> {
+        let mut strings = strings(seed, n);
+        for s in &mut strings {
+            s.push_str(&"y".repeat(100));
+        }
+        strings
+    }
+
     fn strs(strings: &[String]) -> Vec<&str> {
         strings.iter().map(String::as_str).collect()
     }
@@ -1280,7 +1289,7 @@ mod tests {
     fn a_refused_write_of_strings_names_no_string_it_removed() {
         let old = strings(1, 200);
         let new = strings(2, 100);
-        let (mut refused, mut empty) = (0, 0);
+        let (mut refused, mut taken) = (0, 0);
         for (uncached, append) in [(true, false), (false, false), (false, true)] {
             for room in 0.. {
                 let what = format!("uncached {uncached}, append {append}, {room} blocks");
@@ -1319,15 +1328,167 @@ mod tests {
                 want.resize(got.len(), String::new());
                 for (at, got) in got.iter().enumerate() {
                     let replaced = !append && (50..150).contains(&at);
-                    empty += usize::from(replaced && got.is_empty());
-                    assert!(
-                        *got == want[at] || replaced && got.is_empty(),
-                        "{what}: {at} is {got}"
-                    );
+                    let new = replaced && *got == new[at - 50];
+                    taken += usize::from(new);
+                    assert!(*got == want[at] || new, "{what}: {at} is {got:?}");
                 }
             }
         }
-        assert!(refused > 0 && empty > 0);
+        assert!(refused > 0, "{taken}");
+    }
+
+    /// The objects a refused write of strings left are nobody else's: what is
+    /// written after it stays, and so do the strings.
+    #[test]
+    fn a_write_after_a_refused_one_of_strings_takes_no_place_in_use() {
+        let mut refused = 0;
+        for uncached in [true, false] {
+            for room in 0.. {
+                let what = format!("uncached {uncached}, {room} blocks");
+                let dir = TmpDir::new("strings-again");
+                unlimited();
+                write_direct();
+                if uncached {
+                    write_uncached();
+                }
+                let (a, b, c) = (strings(1, 100), longer(2, 50), longer(3, 50));
+                let w = latest(&dir.file());
+                let make = |name| {
+                    let i = (w.create_appendable_vlen_string_dataset(name, 64, Some(deflate())))
+                        .unwrap();
+                    w.append_vlen_strings(i, &strs(&a)).unwrap();
+                    w.flush_dataset(i).unwrap();
+                    i
+                };
+                let (d, e) = (make("d"), make("e"));
+                leave(room);
+                let wrote = w.write_vlen_strings_slice(d, 25, &strs(&b));
+                DISK.set(None);
+                w.write_vlen_strings_slice(e, 0, &strs(&c)).unwrap();
+                w.write_vlen_strings_slice(d, 25, &strs(&c)).unwrap();
+                w.write_vlen_strings_slice(d, 50, &strs(&b)).unwrap();
+                w.write_vlen_strings_slice(e, 50, &strs(&b)).unwrap();
+                w.close().unwrap();
+                let r = Hdf5Reader::open(&dir.file()).unwrap();
+                let read =
+                    |name| (r.read_vlen_strings(name)).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let want = [&a[..25], &c[..25], &b[..]].concat();
+                assert!(read("d") == want, "{what}");
+                assert!(read("e") == [&c[..], &b[..]].concat(), "{what}");
+                if wrote.is_ok() {
+                    break;
+                }
+                refused += 1;
+            }
+        }
+        assert!(refused > 0);
+    }
+
+    /// Strings a session replaces, in a dataset or an attribute, read as the
+    /// old ones or the new ones after a close the disk refuses.
+    #[test]
+    fn a_refused_close_leaves_replaced_strings_readable() {
+        let (old, new) = (strings(1, 90), longer(2, 90));
+        let mut refused = 0;
+        for (kind, create) in [("classic", classic as Create), ("latest", latest)] {
+            for contiguous in [false, true] {
+                for flush in [false, true] {
+                    for room in 0.. {
+                        let what = format!("{kind} {contiguous} {flush}, {room} blocks");
+                        let dir = TmpDir::new("strings-close");
+                        unlimited();
+                        write_direct();
+                        let mut w = create(&dir.file());
+                        if contiguous {
+                            w.create_vlen_string_dataset("d", &strs(&old), &[90], 1)
+                                .unwrap();
+                        } else {
+                            let i =
+                                (w.create_appendable_vlen_string_dataset("d", 64, Some(deflate())))
+                                    .unwrap();
+                            w.append_vlen_strings(i, &strs(&old)).unwrap();
+                        }
+                        w.set_vlen_string_attribute(AttrTarget::Root, "a", &old[0])
+                            .unwrap();
+                        w.set_vlen_string_attribute(AttrTarget::Root, "gone", &old[1])
+                            .unwrap();
+                        w.set_vlen_string_attribute(AttrTarget::Root, "text", &old[2])
+                            .unwrap();
+                        w.close_in_place(false).unwrap();
+                        drop(w);
+
+                        let mut w = Hdf5Writer::open_append(&dir.file()).unwrap();
+                        let i = at(&w, "d");
+                        leave(room);
+                        let wrote = w
+                            .write_vlen_strings_slice(i, 0, &strs(&new))
+                            .and(w.set_vlen_string_attribute(AttrTarget::Root, "a", &new[0]))
+                            .and(w.set_vlen_string_attribute(AttrTarget::Root, "gone", &new[1]))
+                            .and(w.set_attribute(AttrTarget::Root, number("text", 5)))
+                            .and(if flush { w.flush_dataset(i) } else { Ok(()) });
+                        let closed = wrote.and(w.close_in_place(false));
+                        drop(w);
+                        DISK.set(None);
+                        let r = Hdf5Reader::open(&dir.file()).unwrap();
+                        let got = r
+                            .read_vlen_strings("d")
+                            .unwrap_or_else(|e| panic!("{what}: {e}"));
+                        let attr = |name| {
+                            let a = (r.root_attr(name))
+                                .unwrap_or_else(|e| panic!("{what}: {name}: {e}"));
+                            a.string_value()
+                                .unwrap_or_else(|e| panic!("{what}: {name}: {e}"))
+                        };
+                        let (a, gone) = (attr("a"), attr("gone"));
+                        let text = r.root_attr("text").unwrap();
+                        if text.message().data[..] != [5] {
+                            assert!(closed.is_err(), "{what}");
+                            assert_eq!(attr("text"), old[2], "{what}");
+                        }
+                        if closed.is_ok() {
+                            assert!(got == new && a == new[0] && gone == new[1], "{what}");
+                            break;
+                        }
+                        refused += 1;
+                        assert_eq!(got.len(), 90, "{what}");
+                        for (at, got) in got.iter().enumerate() {
+                            assert!(
+                                *got == old[at] || *got == new[at],
+                                "{what}: {at} is {got:?}"
+                            );
+                        }
+                        assert!(a == old[0] || a == new[0], "{what}: {a}");
+                        assert!(gone == old[1] || gone == new[1], "{what}: {gone}");
+                    }
+                }
+            }
+        }
+        assert!(refused > 0);
+    }
+
+    /// Replacing the strings of a file over and over keeps it at the size of
+    /// three generations of them, with more of them than a collection has
+    /// indices for, and with no flush in between.
+    #[test]
+    fn strings_replaced_over_and_over_keep_the_file_flat() {
+        for (count, rounds) in [(300usize, 200), (40_000, 6)] {
+            let dir = TmpDir::new("strings-flat");
+            unlimited();
+            let w = latest(&dir.file());
+            let i = (w.create_appendable_vlen_string_dataset("d", 4096, None)).unwrap();
+            w.append_vlen_strings(i, &strs(&strings(1, count))).unwrap();
+            w.flush_dataset(i).unwrap();
+            let once: usize = strings(1, count).iter().map(|s| s.len() + 40).sum();
+            for round in 0..rounds {
+                w.write_vlen_strings_slice(i, 0, &strs(&strings(round, count)))
+                    .unwrap();
+            }
+            w.close().unwrap();
+            let size = std::fs::metadata(dir.file()).unwrap().len() as usize;
+            assert!(size < 4 * once + (256 << 10), "{count}: {size} for {once}");
+            let r = Hdf5Reader::open(&dir.file()).unwrap();
+            assert!(r.read_vlen_strings("d").unwrap() == strings(rounds - 1, count));
+        }
     }
 
     /// A read that fails refuses the shrink with nothing changed, or breaks it
@@ -1938,6 +2099,8 @@ mod tests {
         w.set_dataset_extent(i, &[9]).unwrap_err();
         DISK.set(None);
         w.set_dataset_extent(i, &[9]).unwrap();
+        // The index in the file names the chunks cut until it is written.
+        w.flush_dataset(i).unwrap();
         let kept = refs.len() / 40 * 9;
         assert_eq!(heap_objects(&mut w, &refs[..kept]).len(), 9);
         assert_eq!(heap_objects(&mut w, &refs[kept..]), []);

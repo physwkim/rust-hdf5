@@ -263,6 +263,8 @@ pub(crate) struct ChunkCache {
     outgoing: Vec<Outgoing>,
     /// How many of them, at the front, the storage refused already.
     waits: usize,
+    /// How many times images were handed over to be stored.
+    pub(super) stores: u64,
     /// Whether the cache is storing one of its own images: a chunk stored
     /// whole now is that image, and supersedes nothing.
     storing: bool,
@@ -339,6 +341,7 @@ impl ChunkCache {
             nbytes_used: 0,
             outgoing: Vec::new(),
             waits: 0,
+            stores: 0,
             storing: false,
             chunk_dims,
         }
@@ -694,6 +697,17 @@ impl ChunkCache {
             self.entry(id).image,
             Image::Dirty(_) | Image::DirtyPacked(_) | Image::Lent
         )
+    }
+
+    /// Whether the file has every image that was written.
+    pub(super) fn all_stored(&self) -> bool {
+        let written = |e: &Entry| {
+            matches!(
+                e.image,
+                Image::Dirty(_) | Image::DirtyPacked(_) | Image::Lent | Image::Storing
+            )
+        };
+        !self.storing && self.outgoing.is_empty() && !self.entries.iter().flatten().any(written)
     }
 
     /// Unlink an entry and hand it back: `H5D__chunk_cache_evict`'s list and
@@ -1586,6 +1600,7 @@ impl Hdf5Writer {
         let all = stored.iter().all(Result::is_ok);
         let mut stores = Stores::default();
         let mut refused = Vec::new();
+        let mut dropped = false;
         let mut cache = cell.cache();
         for (mut gone, stored) in batch.into_iter().zip(stored) {
             // A lent image goes with the call it belongs to, unless that goes on.
@@ -1605,7 +1620,10 @@ impl Hdf5Writer {
                 (Err(crate::io::IoError::Io(_)), Image::Dirty(_) | Image::DirtyPacked(_)) => {
                     refused.push(gone)
                 }
-                _ => cache.settle(&gone.scaled, gone.image, stored.is_ok()),
+                _ => {
+                    dropped |= stored.is_err();
+                    cache.settle(&gone.scaled, gone.image, stored.is_ok())
+                }
             }
             stores.note(stored);
         }
@@ -1624,6 +1642,10 @@ impl Hdf5Writer {
             }
         }
         drop(cache);
+        if dropped {
+            // The chunk reads as the file has it, with the objects it names.
+            cell.replaced.lock().objects.clear();
+        }
         if wait {
             cell.chunks_wait();
         }
@@ -1704,7 +1726,11 @@ impl Hdf5Writer {
                 .iter()
                 .map(|(coords, _)| m.chunk_pipeline(coords).is_some())
                 .collect();
-            let chunk_bytes = cell.cache().chunk_bytes as usize;
+            let chunk_bytes = {
+                let mut cache = cell.cache();
+                cache.stores += 1;
+                cache.chunk_bytes as usize
+            };
             let pipeline = m.filter_pipeline.clone();
             (m.chunk_index_kind(), pipeline, filtered, chunk_bytes)
         };

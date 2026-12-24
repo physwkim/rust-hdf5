@@ -4468,7 +4468,7 @@ pub(crate) fn read_heap_collection_from(
              below the 4096-byte minimum"
         )));
     }
-    let (coll, _) = GlobalHeapCollection::decode(&image[..declared], ctx)?;
+    let (coll, _) = GlobalHeapCollection::try_decode(&image[..declared], ctx)?;
     Ok((coll, declared))
 }
 

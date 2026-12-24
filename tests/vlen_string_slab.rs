@@ -108,8 +108,8 @@ fn a_slab_writes_as_libhdf5_writes_it() {
     }
 }
 
-/// Rewriting one slab again and again frees what each rewrite replaces,
-/// so the file ends the size one rewrite leaves.
+/// Rewriting one slab again and again frees what each rewrite replaces once
+/// the new strings are in the file, so it ends the size two rewrites leave.
 #[test]
 fn rewriting_a_slab_frees_what_it_replaces() {
     let size_after = |rounds: usize| {
@@ -145,7 +145,7 @@ fn rewriting_a_slab_frees_what_it_replaces() {
         std::fs::remove_file(&path).ok();
         size
     };
-    assert_eq!(size_after(6), size_after(1));
+    assert_eq!(size_after(6), size_after(2));
 }
 
 /// A dataset this crate makes, grown a slab at a time.
