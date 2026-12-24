@@ -99,6 +99,16 @@ impl Failure {
             None => Ok(held),
         }
     }
+
+    /// Wait for the writes under way and let none start while the returned
+    /// guard lives.
+    fn hold_writes(&self) -> std::io::Result<impl Sized + '_> {
+        let held = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        match &*held {
+            Some(why) => Err(std::io::Error::other(why.clone())),
+            None => Ok(held),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -742,6 +752,20 @@ impl Accum {
         self.buf.extend_from_slice(data);
         self.start = at;
         Ok(())
+    }
+
+    /// Drop what the run holds of `at .. end`, bytes nothing is to read any
+    /// more, where the run ends in them.
+    fn forget(&mut self, at: u64, end: u64) {
+        if self.buf.is_empty() || end < self.end() || at >= self.end() {
+            return;
+        }
+        let mut len = at.saturating_sub(self.start) as usize;
+        while let Some(gap) = self.gaps.last().filter(|g| g.end >= len) {
+            len = len.min(gap.start);
+            self.gaps.pop();
+        }
+        self.buf.truncate(len);
     }
 
     /// Drop `written` out of the recorded gaps: those bytes now carry a value
@@ -1691,6 +1715,31 @@ impl FileHandle {
         let want = eof + self.base;
         if self.file.metadata()?.len() != want {
             set_len(&self.file, want)?;
+        }
+        Ok(())
+    }
+
+    /// Drop what waits to be written of the `len` bytes at `offset`, a block
+    /// that goes back to the allocator: a run the file refuses for them would
+    /// hold up the writes before them.
+    pub(crate) fn forget(&self, offset: u64, len: u64) {
+        if self.pending.is_empty() {
+            return;
+        }
+        if let Ok(at) = self.abs(offset) {
+            self.pending
+                .with(|accum| accum.forget(at, at.saturating_add(len)));
+        }
+    }
+
+    /// End the file at `end` if it goes on past it. `end` is asked for with
+    /// no write under way and none starting, so where each write is to space
+    /// allocated before, the end of allocation is past every byte written.
+    pub(crate) fn cut_past(&self, end: impl FnOnce() -> u64) -> std::io::Result<()> {
+        let _held = self.failure.hold_writes()?;
+        let end = self.abs(end())?;
+        if self.file.metadata()?.len() > end {
+            set_len(&self.file, end)?;
         }
         Ok(())
     }

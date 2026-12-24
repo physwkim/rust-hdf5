@@ -108,6 +108,7 @@ pub(super) fn full() -> Error {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::file::H5File;
     use crate::format::messages::dataspace::DataspaceMessage;
     use crate::format::messages::datatype::DatatypeMessage;
     use crate::format::messages::filter::FilterPipeline;
@@ -212,6 +213,147 @@ mod tests {
         leave(2);
         drop(h);
         assert_eq!(std::fs::read(dir.file()).unwrap(), [5; 100]);
+    }
+
+    /// The band of the first dataset does not fit; that of the second does.
+    #[test]
+    fn a_close_writes_the_bands_that_fit() {
+        let dir = TmpDir::new("bands");
+        let mut w = SwmrWriter::create(&dir.file()).unwrap();
+        let u8_type = DatatypeMessage::u8_type;
+        let mut sets = Vec::new();
+        for (name, frame) in [("a", 4), ("big", 8192), ("c", 4), ("d", 4)] {
+            let i = w
+                .create_streaming_dataset_chunked(name, u8_type(), &[frame], &[2, frame])
+                .unwrap();
+            sets.push((i, name, frame as usize));
+        }
+        for &(i, _, frame) in &sets {
+            w.append_frame(i, &vec![7; frame]).unwrap();
+        }
+        leave(200);
+        w.close().unwrap_err();
+        for (_, name, frame) in sets {
+            let want = if name == "big" { 0 } else { 7 };
+            assert_eq!(read(&dir.file(), name), vec![want; frame], "{name}");
+        }
+    }
+
+    /// Appended rows that do not fill a chunk are written at the close, each
+    /// dataset's whatever the file refuses of the others.
+    #[test]
+    fn a_close_writes_the_appended_rows_that_fit() {
+        let dir = TmpDir::new("rows");
+        let sets = [("a", 4), ("big", 8192), ("c", 4), ("d", 4)];
+        let file = H5File::create(dir.file()).unwrap();
+        for (name, row) in sets {
+            file.new_dataset::<u8>()
+                .shape([0, row])
+                .chunk(&[2, row])
+                .resizable()
+                .create(name)
+                .unwrap()
+                .append(&vec![7u8; row as usize])
+                .unwrap();
+        }
+        leave(200);
+        file.close().unwrap_err();
+        for (name, row) in sets {
+            let want = if name == "big" { 0 } else { 7 };
+            assert_eq!(read(&dir.file(), name), vec![want; row as usize], "{name}");
+        }
+    }
+
+    /// Rows over chunks too large for the cache go to the file as the close
+    /// writes them out, and one it refuses does not keep the next from it.
+    #[test]
+    fn a_close_writes_the_chunks_of_a_row_that_fit() {
+        const WIDTH: usize = 9 << 20;
+        let dir = TmpDir::new("wide");
+        let file = H5File::create(dir.file()).unwrap();
+        let mut row = noise(1, WIDTH);
+        row.resize(2 * WIDTH, 7);
+        file.new_dataset::<u8>()
+            .shape([0, 2 * WIDTH as u64])
+            .chunk(&[2, WIDTH as u64])
+            .resizable()
+            .deflate(1)
+            .create("wide")
+            .unwrap()
+            .append(&row)
+            .unwrap();
+        leave(2000);
+        file.close().unwrap_err();
+        let got = read(&dir.file(), "wide");
+        assert!(got[..WIDTH].iter().all(|&b| b == 0));
+        assert!(got[WIDTH..].iter().all(|&b| b == 7));
+    }
+
+    /// A chunk index the file refuses at the close leaves the other datasets
+    /// with theirs.
+    #[test]
+    fn a_close_writes_the_indexes_that_fit() {
+        let dir = TmpDir::new("indexes");
+        let mut w = latest(&dir.file());
+        let sets = [("a", 4), ("big", 4096), ("c", 4), ("d", 4)];
+        for (name, chunks) in sets {
+            // Two dimensions without end: a version-2 B-tree, which takes its
+            // nodes as it is written.
+            let i = w
+                .create_btree_v2_dataset(name, u8_type(), &[chunks, 4], &[MAX, MAX], &[1, 4])
+                .unwrap();
+            for c in 0..chunks {
+                w.write_chunk_at_coords(i, &[c, 0], &[7; 4]).unwrap();
+            }
+        }
+        w.flush_chunk_caches().unwrap();
+        w.handle().flush().unwrap();
+        leave(200);
+        w.close().unwrap_err();
+        for (name, chunks) in sets {
+            if name != "big" {
+                assert_eq!(read(&dir.file(), name), vec![7; chunks as usize * 4]);
+            }
+        }
+    }
+
+    /// A live flush publishes the datasets the file takes. Of the one it
+    /// refuses a reader sees no more than before, until a flush writes it.
+    #[test]
+    fn a_live_flush_publishes_the_datasets_that_fit() {
+        let dir = TmpDir::new("live");
+        let mut w = SwmrWriter::create(&dir.file()).unwrap();
+        let sets = [("a", 4), ("big", 8192), ("c", 4)];
+        for (name, frame) in sets {
+            w.create_streaming_dataset_chunked(name, u8_type(), &[frame], &[2, frame])
+                .unwrap();
+        }
+        w.start_swmr().unwrap();
+        let check = |frames: [u64; 3]| {
+            let r = Hdf5Reader::open_swmr(&dir.file()).unwrap();
+            for ((name, frame), n) in sets.into_iter().zip(frames) {
+                assert_eq!(r.dataset_shape(name).unwrap(), [n, frame], "{name}");
+                let want = vec![7; (n * frame) as usize];
+                assert!(r.read_dataset_raw(name).unwrap() == want, "{name}");
+            }
+        };
+        for (i, (_, frame)) in sets.into_iter().enumerate() {
+            w.append_frame(i, &vec![7; frame as usize]).unwrap();
+        }
+        for _ in 0..2 {
+            leave(200);
+            w.flush().unwrap_err();
+            check([1, 0, 1]);
+        }
+        w.append_frame(0, &[7; 4]).unwrap();
+        w.append_frame(1, &[7; 8192]).unwrap_err();
+        w.flush().unwrap_err();
+        check([2, 0, 1]);
+        unlimited();
+        w.flush().unwrap();
+        check([2, 2, 1]);
+        w.close().unwrap();
+        check([2, 2, 1]);
     }
 
     /// A chunk the disk refuses takes no room in the file.

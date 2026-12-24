@@ -1659,7 +1659,7 @@ impl Hdf5Writer {
     /// as `H5D_close` flushes the dataset and `H5D__chunk_dest` evicts each
     /// entry whatever the others did (H5Dint.c:1957, H5Dchunk.c:3803). Returns
     /// the first failure.
-    fn free_chunk_cache(&self, index: usize) -> IoResult<()> {
+    pub(super) fn free_chunk_cache(&self, index: usize) -> IoResult<()> {
         let flushed = self.flush_chunk_cache(index);
         let cell = self.ds(index);
         {

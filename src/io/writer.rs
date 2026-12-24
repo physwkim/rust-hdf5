@@ -2825,6 +2825,58 @@ struct CwfsEntry {
     free: usize,
 }
 
+/// What a write of several chunks does once the file refuses one.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Refusal {
+    /// Ends there, as `H5Dwrite` does.
+    Stops,
+    /// Goes on: the caller has no later chance to write the others.
+    Passed,
+}
+
+/// The blocks taken for one structure while it is written: what no
+/// [`keep`](Self::keep) claims goes back, so a refused write takes no space.
+struct Room<'a> {
+    writer: &'a Hdf5Writer,
+    blocks: Vec<(u64, u64, FreeSpaceClass)>,
+}
+
+impl Room<'_> {
+    fn take(&mut self, size: u64, class: FreeSpaceClass) -> u64 {
+        let addr = self.writer.allocator.allocate(size, class);
+        self.hold(addr, size, class);
+        addr
+    }
+
+    /// Count in a block taken otherwise.
+    fn hold(&mut self, addr: u64, len: u64, class: FreeSpaceClass) {
+        self.blocks.push((addr, len, class));
+    }
+
+    /// The structure is written; its blocks are its own.
+    fn keep(mut self) {
+        self.blocks.clear();
+    }
+
+    /// [`keep`](Self::keep) once the file has taken the writes to them: for
+    /// blocks that something already in the file is to name next.
+    fn keep_in_file(self) -> IoResult<()> {
+        if !self.blocks.is_empty() {
+            self.writer.handle.flush()?;
+        }
+        self.keep();
+        Ok(())
+    }
+}
+
+impl Drop for Room<'_> {
+    fn drop(&mut self) {
+        if !self.blocks.is_empty() {
+            self.writer.give_back(&self.blocks);
+        }
+    }
+}
+
 /// Global heap objects just inserted, `(collection, index)` in the order of
 /// the items they hold. Those not kept when this drops are removed: nothing
 /// that reached the file names them.
@@ -6012,6 +6064,9 @@ pub struct Hdf5Writer {
     /// libhdf5's `H5D__chunk_file_alloc`, which skips `H5MF_xfree` under
     /// `H5F_ACC_SWMR_WRITE`.
     swmr_active: bool,
+    /// The end the superblock on disk gives the file, zero while there is
+    /// none: a file cut shorter does not open.
+    named_end: u64,
     /// Collections with free space — libhdf5's `f->shared->cwfs` list. A
     /// vlen insert fills these partially-filled collection blocks before
     /// creating a new one, so many small writes share 4096-byte blocks
@@ -7548,6 +7603,7 @@ impl Hdf5Writer {
             libver,
             closed: false,
             swmr_active: false,
+            named_end: 0,
             cwfs: Slot::new(Vec::new(), &epoch),
             root_group_addr: None,
             on_disk: Lock::new(HashMap::new()),
@@ -9689,6 +9745,7 @@ impl Hdf5Writer {
             libver: None,
             closed: false,
             swmr_active: false,
+            named_end: eoa,
             cwfs: Slot::new(Vec::new(), &epoch),
             root_group_addr: Some(root_addr),
             on_disk: Lock::new(on_disk),
@@ -13246,7 +13303,7 @@ impl Hdf5Writer {
         // A version-1 prefix: libhdf5 decodes no less before it refuses.
         const BLOCK: u64 = 16;
         for target in targets {
-            let mut room = self.allocator.room();
+            let mut room = self.room();
             let addr = room.take(BLOCK, FreeSpaceClass::Metadata);
             self.handle.write_at(addr, &[0; BLOCK as usize])?;
             room.keep();
@@ -15139,7 +15196,7 @@ impl Hdf5Writer {
                 .and_then(|c| c.iter().find(|m| m.msg_type == MSG_FILTER_PIPELINE))
                 .map(|m| HeapFilters::new(m.data.clone()))
                 .transpose()?;
-            let mut room = self.allocator.room();
+            let mut room = self.room();
             let dense = build_counted_dense_links(
                 &links,
                 filters,
@@ -15751,7 +15808,7 @@ impl Hdf5Writer {
                 creation_index: r.creation_index,
                 body: DenseAttributeBody::Literal(r.raw.clone()),
             }));
-            let mut room = self.allocator.room();
+            let mut room = self.room();
             let dense = build_dense_attribute_bodies(
                 &items,
                 &self.ctx,
@@ -16472,7 +16529,7 @@ impl Hdf5Writer {
         let mut writes = Vec::new();
         let mut frees = Vec::new();
         let mut changed = false;
-        let mut room = self.allocator.room();
+        let mut room = self.room();
         for (i, slot) in indexes.into_iter().enumerate() {
             let Some(index) = slot else {
                 continue;
@@ -16609,7 +16666,7 @@ impl Hdf5Writer {
             .zip(collector.messages)
             .map(|(&spec, messages)| SohmIndexContent { spec, messages })
             .collect();
-        let mut room = self.allocator.room();
+        let mut room = self.room();
         let built = build_shared_messages(&indexes, &self.ctx, &mut |len| {
             room.take(len, FreeSpaceClass::Metadata)
         })?;
@@ -17256,7 +17313,7 @@ impl Hdf5Writer {
         let sa = self.ctx.sizeof_addr as usize;
         let ss = self.ctx.sizeof_size as usize;
         let heap_bytes = heap.as_bytes().to_vec();
-        let mut room = self.allocator.room();
+        let mut room = self.room();
         let heap_addr = room.take(
             local_heap_header_size(sa, ss) as u64,
             FreeSpaceClass::Metadata,
@@ -17615,7 +17672,7 @@ impl Hdf5Writer {
         ea_header.data_blk_min_elmts = p.data_blk_min_elmts;
         ea_header.sup_blk_min_data_ptrs = p.sup_blk_min_data_ptrs;
         ea_header.max_dblk_page_nelmts_bits = p.max_dblk_page_nelmts_bits;
-        let mut room = self.allocator.room();
+        let mut room = self.room();
         let ea_header_addr = room.take(
             ea_header.encode(&self.ctx).len() as u64,
             FreeSpaceClass::Metadata,
@@ -17720,7 +17777,7 @@ impl Hdf5Writer {
             && (fv.fill_write_time == FILL_TIME_ALLOC
                 || (fv.fill_write_time == FILL_TIME_IFSET && matches!(m.fill, Fill::User(_))));
         let addr = self.allocate_contiguous(m.data_size);
-        let mut room = self.allocator.room();
+        let mut room = self.room();
         room.hold(addr, m.data_size, FreeSpaceClass::RawData);
         if fill {
             self.write_fill_run(addr, m.data_size, m.fill.element())?;
@@ -17732,9 +17789,9 @@ impl Hdf5Writer {
     }
 
     /// The block of a new contiguous dataset holding `data`, given back
-    /// unless the returned [`Room`](crate::io::allocator::Room) is kept.
-    fn store_new_contiguous(&self, data: &[u8]) -> IoResult<(u64, crate::io::allocator::Room<'_>)> {
-        let mut room = self.allocator.room();
+    /// unless the returned [`Room`] is kept.
+    fn store_new_contiguous(&self, data: &[u8]) -> IoResult<(u64, Room<'_>)> {
+        let mut room = self.room();
         let addr = self.allocate_contiguous(data.len() as u64);
         if addr != UNDEF_ADDR {
             room.hold(addr, data.len() as u64, FreeSpaceClass::RawData);
@@ -17951,6 +18008,27 @@ impl Hdf5Writer {
         })
     }
 
+    fn room(&self) -> Room<'_> {
+        Room {
+            writer: self,
+            blocks: Vec::new(),
+        }
+    }
+
+    /// Free blocks a refused write was to fill, and cut off what it left past
+    /// the end of the file: on a full disk that is the room the next write
+    /// needs.
+    fn give_back(&self, blocks: &[(u64, u64, FreeSpaceClass)]) {
+        for &(addr, len, class) in blocks.iter().rev() {
+            self.handle.forget(addr, len);
+            self.allocator.free(addr, len, class);
+        }
+        // The caller has the error that matters; the close cuts again.
+        let _ = self
+            .handle
+            .cut_past(|| self.allocator.eof().max(self.named_end));
+    }
+
     /// Put a chunk's bytes where they belong, returning the address to record
     /// in the index.
     ///
@@ -17983,7 +18061,7 @@ impl Hdf5Writer {
         }
         let addr = self.allocator.allocate(new_len, FreeSpaceClass::RawData);
         if let Err(e) = self.handle.write_at(addr, bytes) {
-            self.allocator.free(addr, new_len, FreeSpaceClass::RawData);
+            self.give_back(&[(addr, new_len, FreeSpaceClass::RawData)]);
             return Err(e.into());
         }
         // Under SWMR a reader may still hold an index that points at the old
@@ -18178,7 +18256,7 @@ impl Hdf5Writer {
             ea_alloc_usize("data block", size, s.dblk_nelmts)?
         };
         let image = self.new_ea_image(k, EaEntryBlock::Dblk { block_offset }, nelmts)?;
-        let mut room = self.allocator.room();
+        let mut room = self.room();
         let addr = room.take(size, FreeSpaceClass::Metadata);
         self.hold_new_ea_block(c, addr, image)?;
         room.keep();
@@ -18619,7 +18697,7 @@ impl Hdf5Writer {
             // them there anyway would be undone when the buffer flushes at
             // close. Hand them to the chunks first.
             self.flush_append_buffer_if_intersecting(index, starts[0], starts[0] + counts[0])?;
-            return self.write_slice_chunked(index, starts, counts, data);
+            return self.write_slice_chunked(index, starts, counts, data, Refusal::Stops);
         };
         let full_overwrite = expected == ds.contiguous_size();
         let first = matches!(target, ContiguousTarget::Unallocated);
@@ -18651,12 +18729,16 @@ impl Hdf5Writer {
     ///
     /// An edge chunk that hangs past the dataset extent is always the partial
     /// case, so the region beyond the extent keeps its fill value.
+    ///
+    /// The first failure is returned; `refusal` says whether the chunks after
+    /// it are written.
     fn write_slice_chunked(
         &self,
         index: usize,
         starts: &[u64],
         counts: &[u64],
         data: &[u8],
+        refusal: Refusal,
     ) -> IoResult<()> {
         if counts.contains(&0) {
             return Ok(());
@@ -18688,6 +18770,7 @@ impl Hdf5Writer {
             call: &call,
         };
 
+        let mut passed = None;
         let written = for_each_touched_chunk(&geo.chunk_dims, starts, counts, |part| {
             let ChunkPart {
                 coords,
@@ -18708,8 +18791,17 @@ impl Hdf5Writer {
                 )
             };
             let naccessed = extent.iter().product::<u64>() * geo.element_size;
-            self.write_cached_part(index, &call, coords, covers_whole_chunk, naccessed, patch)
+            let part =
+                self.write_cached_part(index, &call, coords, covers_whole_chunk, naccessed, patch);
+            match (refusal, part) {
+                (Refusal::Passed, Err(e)) => {
+                    passed.get_or_insert(e);
+                    Ok(())
+                }
+                (_, part) => part,
+            }
         });
+        let written = passed.map_or(written, Err);
         // What the call evicted goes out before it returns, whatever else
         // it did: a later call never meets it waiting.
         let drained = self.end_write_call(index, &call, written.is_ok());
@@ -19990,7 +20082,7 @@ impl Hdf5Writer {
                 i += 1;
             }
             let encoded = gcol.encode(&self.ctx);
-            let mut room = self.allocator.room();
+            let mut room = self.room();
             let addr = room.take(encoded.len() as u64, FreeSpaceClass::RawData);
             self.handle.write_at(addr, &encoded)?;
             room.keep();
@@ -20062,7 +20154,7 @@ impl Hdf5Writer {
                 pos += 1;
                 continue;
             }
-            let mut room = self.allocator.room();
+            let mut room = self.room();
             room.hold(addr + size as u64, new_need as u64, FreeSpaceClass::RawData);
             let new_size = size + new_need;
             let rewritten = gcol.encode_at_size(&self.ctx, new_size)?;
@@ -20329,6 +20421,10 @@ impl Hdf5Writer {
             },
         )?;
         if let Err(e) = self.write_vlen_strings_slice(idx, 0, strings) {
+            // A chunk that does not store would keep the dataset.
+            if let Ok(_op) = self.ds(idx).write_op(Writes::Elements) {
+                let _ = self.free_chunk_cache(idx);
+            }
             let _ = self.delete_dataset(name);
             return Err(e);
         }
@@ -20430,7 +20526,8 @@ impl Hdf5Writer {
         } else {
             let (starts, counts) = ([dims[0]], [strings.len() as u64]);
             let nulls = vec![0; raw.len()];
-            let _ = self.write_append_frames(ds_index, starts[0], counts[0], &nulls);
+            let _ =
+                self.write_append_frames(ds_index, starts[0], counts[0], &nulls, Refusal::Passed);
             let _ = self.flush_chunk_cache(ds_index);
             self.drop_cached_chunks_beyond(ds_index, &dims);
             self.keep_named_objects(placements, &raw, ds_index, &starts, &counts);
@@ -20504,7 +20601,7 @@ impl Hdf5Writer {
         let split = bytes.len() / total as usize * whole as usize;
 
         let appended = self
-            .write_append_frames(index, base, whole, &bytes[..split])
+            .write_append_frames(index, base, whole, &bytes[..split], Refusal::Stops)
             .and_then(|()| match store {
                 true => self.flush_chunk_cache(index),
                 false => Ok(()),
@@ -21235,12 +21332,13 @@ impl Hdf5Writer {
     /// failed at close and lost the buffered rows.
     ///
     /// The caller holds the dataset's op lock or the writer exclusively.
-    pub(crate) fn write_append_frames(
+    fn write_append_frames(
         &self,
         ds_index: usize,
         base_frame: u64,
         n_frames: u64,
         frames: &[u8],
+        refusal: Refusal,
     ) -> IoResult<()> {
         if n_frames == 0 {
             return Ok(());
@@ -21257,7 +21355,7 @@ impl Hdf5Writer {
                 frames.len()
             )));
         }
-        self.write_slice_chunked(ds_index, &starts, &counts, frames)
+        self.write_slice_chunked(ds_index, &starts, &counts, frames, refusal)
     }
 
     /// Write the dataset's append buffer (if any) into its chunks and clear
@@ -21280,7 +21378,8 @@ impl Hdf5Writer {
         let Some(b) = taken else {
             return Ok(());
         };
-        let written = self.write_append_frames(ds_index, b.base, b.frames, &b.bytes);
+        let written =
+            self.write_append_frames(ds_index, b.base, b.frames, &b.bytes, Refusal::Passed);
         if written.is_err() {
             ds.lock().append = Some(b);
         }
@@ -22168,7 +22267,7 @@ impl Hdf5Writer {
             None => FixedArrayHeader::new_for_chunks(&self.ctx, num_chunks),
         };
         let dblk_size = fixed_array_dblk_disk_size(&self.ctx, &fa_header)?;
-        let mut room = self.allocator.room();
+        let mut room = self.room();
         let fa_header_addr = room.take(
             fa_header.encode(&self.ctx).len() as u64,
             FreeSpaceClass::Metadata,
@@ -22244,7 +22343,7 @@ impl Hdf5Writer {
         let data_addr = if num_chunks == 0 {
             UNDEF_ADDR
         } else {
-            let mut room = self.allocator.room();
+            let mut room = self.room();
             let data_addr = room.take(data_size, FreeSpaceClass::RawData);
             self.write_fill_run(data_addr, data_size, None)?;
             room.keep();
@@ -22670,7 +22769,7 @@ impl Hdf5Writer {
             .build_tree(&self.ctx)
             .header(UNDEF_ADDR)
             .encode(&self.ctx);
-        let mut room = self.allocator.room();
+        let mut room = self.room();
         let bt2_header_addr = room.take(hdr_encoded.len() as u64, FreeSpaceClass::Metadata);
         self.handle.write_at(bt2_header_addr, &hdr_encoded)?;
         room.keep();
@@ -24301,13 +24400,13 @@ impl Hdf5Writer {
             };
             // A header can come without its index block, which
             // `H5EA__lookup_elmt` creates on the array's first set.
-            let mut room = self.allocator.room();
+            let mut room = self.room();
             let iblk_addr = match chunked.ea_header.idx_blk_addr {
                 UNDEF_ADDR => room.take(iblk_encoded.len() as u64, FreeSpaceClass::Metadata),
                 addr => addr,
             };
             self.handle.write_at(iblk_addr, &iblk_encoded)?;
-            room.keep();
+            room.keep_in_file()?;
             chunked.ea_header.idx_blk_addr = iblk_addr;
             let hdr_encoded = chunked.ea_header.encode(&self.ctx);
             self.handle.write_at(chunked.ea_header_addr, &hdr_encoded)?;
@@ -24336,7 +24435,7 @@ impl Hdf5Writer {
             // walks an intact tree throughout.
             let tree = bt2.index.build_tree(&self.ctx);
             let node_size = tree.node_size as u64;
-            let mut room = self.allocator.room();
+            let mut room = self.room();
             let placed = tree.place(&self.ctx, &bt2.nodes, &mut || {
                 room.take(node_size, FreeSpaceClass::Metadata)
             });
@@ -24344,7 +24443,7 @@ impl Hdf5Writer {
                 let node = &placed.nodes[i];
                 self.handle.write_at(node.addr, &node.image)?;
             }
-            room.keep();
+            room.keep_in_file()?;
 
             // The root is the last node the bulk load emits.
             let root_addr = placed.nodes.last().map_or(UNDEF_ADDR, |n| n.addr);
@@ -24381,7 +24480,7 @@ impl Hdf5Writer {
             let tree = bt1.build_tree(element_size, self.ctx.sizeof_addr as usize);
             let node_size = tree.node_size() as u64;
             let mut node_addrs = bt1.node_addrs.clone();
-            let mut room = self.allocator.room();
+            let mut room = self.room();
             while node_addrs.len() < tree.node_count() {
                 node_addrs.push(room.take(node_size, FreeSpaceClass::Metadata));
             }
@@ -24393,7 +24492,7 @@ impl Hdf5Writer {
             for (image, &addr) in tree.encode(&node_addrs)?.iter().zip(&node_addrs) {
                 self.handle.write_at(addr, image)?;
             }
-            room.keep();
+            room.keep_in_file()?;
             for addr in surplus {
                 self.allocator
                     .free(addr, node_size, FreeSpaceClass::Metadata);
@@ -25419,6 +25518,7 @@ impl Hdf5Writer {
         // the file truncated when `eof + base_addr < stored_eof` (:573). The
         // allocator counts in the based space, so the userblock is added back.
         let eof = self.allocator.eof() + base;
+        self.named_end = self.named_end.max(self.allocator.eof());
         let version = self.superblock_version_for(flags);
         // Which of the two images is written follows the version, not the
         // generation: a classic file carrying shared messages is a version-2
@@ -25626,14 +25726,16 @@ impl Hdf5Writer {
     /// through [`flush_append_buffer`](Self::flush_append_buffer): frames
     /// already in the chunk survive, and the rest of it reads back as the
     /// dataset's fill value (zeros when none is defined).
+    ///
+    /// Each dataset's, whatever the others did; the first failure is returned.
     fn flush_append_buffers(&mut self) -> IoResult<()> {
+        let mut flushed = Ok(());
         for i in 0..self.dataset_count() {
-            if self.ds(i).lock().life.freed() {
-                continue;
+            if !self.ds(i).lock().life.freed() {
+                flushed = flushed.and(self.flush_append_buffer(i));
             }
-            self.flush_append_buffer(i)?;
         }
-        Ok(())
+        flushed
     }
 
     /// Write all object headers and the superblock, producing a complete,
@@ -25646,12 +25748,12 @@ impl Hdf5Writer {
     /// is the only difference between [`close`](Self::close) (durable) and
     /// [`close_no_sync`](Self::close_no_sync) (fast).
     fn finalize(&mut self, sync: bool) -> IoResult<()> {
-        // Flush any partial append buffers before finalizing
-        self.flush_append_buffers()?;
-        // A chunk that does not store is reported once the file is whole,
-        // as `H5F__flush_phase1` and `H5D__chunk_dest` go on past it
-        // (H5Fint.c:2305-2307, H5Dchunk.c:3803).
-        let cached = self.flush_chunk_caches();
+        // Flush any partial append buffers before finalizing. What does not
+        // store is reported once the file is whole, as `H5F__flush_phase1`
+        // and `H5D__chunk_dest` go on past a chunk (H5Fint.c:2305-2307,
+        // H5Dchunk.c:3803).
+        let mut stored = self.flush_append_buffers();
+        stored = stored.and(self.flush_chunk_caches());
 
         // A SWMR session (`finalize_for_swmr` already ran, so
         // `root_group_addr` is `Some`) is closed by the same full finalize as
@@ -25675,7 +25777,7 @@ impl Hdf5Writer {
                 !m.life.freed() && m.index_unflushed() == Some(true)
             };
             if unflushed {
-                self.flush_dataset_synced(i, sync)?;
+                stored = stored.and(self.flush_dataset_synced(i, sync));
             }
         }
 
@@ -25746,7 +25848,7 @@ impl Hdf5Writer {
         if sync {
             self.handle.sync_all()?;
         }
-        cached
+        stored
     }
 
     /// The live datasets whose headers this finalize writes: every one
@@ -29645,7 +29747,9 @@ mod tests {
             .iter()
             .flat_map(|v| v.to_le_bytes())
             .collect();
-        writer.write_append_frames(idx, 0, 2, &frames).unwrap();
+        writer
+            .write_append_frames(idx, 0, 2, &frames, Refusal::Stops)
+            .unwrap();
         writer.extend_dataset(idx, &[2, 2]).unwrap();
         writer.close().unwrap();
 
