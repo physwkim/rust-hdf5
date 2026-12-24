@@ -341,6 +341,10 @@ impl ChunkCache {
     /// Whether a chunk of this dataset may enter: `H5D__chunk_lock` caches
     /// one no larger than the cache (H5Dchunk.c:4925).
     pub(super) fn admits_chunks(&self) -> bool {
+        #[cfg(all(test, unix, feature = "deflate"))]
+        if crate::io::full_disk::uncached() {
+            return false;
+        }
         !self.chunk_dims.is_empty() && self.chunk_bytes <= NBYTES_MAX
     }
 
@@ -760,6 +764,15 @@ impl ChunkCache {
             at = self.entry(id).next;
         }
         out
+    }
+
+    /// The written chunks that keep elements under the extent `dims`.
+    pub(super) fn written_within(&self, dims: &[u64]) -> Vec<Vec<u64>> {
+        (self.ids().into_iter())
+            .filter(|&id| self.is_dirty(id))
+            .map(|id| self.entry(id).scaled.to_vec())
+            .filter(|s| !super::chunk_outside_extent(s, &self.chunk_dims, dims))
+            .collect()
     }
 
     /// Forget every entry, and the storage that held them. The caller has

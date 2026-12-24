@@ -2030,6 +2030,8 @@ pub(crate) fn pread_upto(
     offset: u64,
     buf: &mut [MaybeUninit<u8>],
 ) -> std::io::Result<usize> {
+    #[cfg(all(test, unix, feature = "deflate"))]
+    full_disk::admit_read()?;
     let mut total = 0;
     while total < buf.len() {
         match pread(file, offset + total as u64, &mut buf[total..]) {

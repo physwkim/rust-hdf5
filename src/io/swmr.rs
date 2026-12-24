@@ -700,7 +700,9 @@ impl SwmrWriter {
     pub fn write_chunks_at(&mut self, ds_index: usize, chunks: &[(&[u64], &[u8])]) -> IoResult<()> {
         self.refuse_banded(ds_index)?;
         let ds = self.writer.ds(ds_index);
-        let _op = ds.write_op(crate::io::writer::Writes::Elements)?;
+        let _op = self
+            .writer
+            .write_op(&ds, crate::io::writer::Writes::Elements)?;
         self.writer.write_chunks_at_coords_inner(ds_index, chunks)
     }
 
@@ -723,7 +725,7 @@ impl SwmrWriter {
     ) -> IoResult<()> {
         self.refuse_banded(ds_index)?;
         let ds = self.writer.ds(ds_index);
-        let _op = ds.write_op(bytes.writes(false))?;
+        let _op = self.writer.write_op(&ds, bytes.writes(false))?;
         self.writer
             .write_chunk_at_coords_inner(ds_index, chunk_coords, bytes)
     }
@@ -782,7 +784,7 @@ impl SwmrWriter {
             return Self::write_stream_tiles(writer, ds_index, linear, &[data]);
         };
         let ds = writer.ds(ds_index);
-        let _op = ds.write_op(crate::io::writer::Writes::Extent)?;
+        let _op = writer.write_op(&ds, crate::io::writer::Writes::Extent)?;
         match Self::fixed_array_grid(writer, ds_index)? {
             None => writer.write_compressed_chunk_inner(ds_index, linear, data, mask),
             Some(grid) => writer.write_compressed_chunk_fixed_array_inner(
@@ -804,7 +806,7 @@ impl SwmrWriter {
         tiles: &[T],
     ) -> IoResult<()> {
         let ds = writer.ds(ds_index);
-        let _op = ds.write_op(crate::io::writer::Writes::Elements)?;
+        let _op = writer.write_op(&ds, crate::io::writer::Writes::Elements)?;
         let positions = (0..tiles.len() as u64).map(|i| first + i);
         match Self::fixed_array_grid(writer, ds_index)? {
             None => {
@@ -961,7 +963,9 @@ impl SwmrWriter {
                     rows.extend_from_slice(&frame_tiles[cell]);
                 }
                 let ds = self.writer.ds(ds_index);
-                let _op = ds.write_op(crate::io::writer::Writes::Elements)?;
+                let _op = self
+                    .writer
+                    .write_op(&ds, crate::io::writer::Writes::Elements)?;
                 self.writer.write_into_stored_chunk(
                     ds_index,
                     &grid_coords(&grid, linear),

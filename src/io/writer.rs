@@ -676,6 +676,12 @@ pub(crate) struct DatasetCell {
     /// takes `create_lock`, so the order is acyclic.
     op: Lock<()>,
     info: Slot<DatasetInfo>,
+    /// A shrink the storage refused to finish: stored chunks may hold elements
+    /// past the present extent.
+    /// [`Hdf5Writer::write_op`] finishes it before anything else is written, so
+    /// nothing written later is taken for what the shrink left. Read and set
+    /// under `op`, like the extent.
+    unfinished: Lock<Option<Shrink>>,
     /// Advances with every write operation and every mutable borrow of
     /// `info`: what a read view keeps about this dataset is current while
     /// this has not moved.
@@ -788,6 +794,7 @@ impl DatasetCell {
             index,
             op: Lock::new(()),
             info: Slot::new(info, epoch),
+            unfinished: Lock::new(None),
             version: Counter::new(),
             reached_sources: Lock::new(Vec::new()),
             replaced: Lock::new(Replaced::default()),
@@ -847,7 +854,9 @@ impl DatasetCell {
     /// changes may lie outside `info`, so the dataset's version and the
     /// writer's epoch advance here. An operation whose `writes` the pipeline
     /// must encode is refused first when this build cannot encode them.
-    pub(crate) fn write_op(&self, writes: Writes) -> IoResult<WriteOp<'_>> {
+    /// [`Hdf5Writer::write_op`] takes it for whatever stores elements or moves
+    /// the extent.
+    fn write_op(&self, writes: Writes) -> IoResult<WriteOp<'_>> {
         let op = WriteOp {
             cell: self,
             _lock: self.op.lock(),
@@ -1470,6 +1479,14 @@ pub struct DatasetInfo {
 }
 
 impl DatasetInfo {
+    /// Whether each element is a reference to a heap object of its own.
+    fn elements_are_vlen(&self) -> bool {
+        matches!(
+            self.datatype,
+            DatatypeMessage::VarLenString { .. } | DatatypeMessage::VarLenSequence { .. }
+        )
+    }
+
     /// Which chunk index this dataset uses, `None` for storage that is not
     /// chunked — the one place the index-carrying fields are turned into an
     /// answer.
@@ -2293,6 +2310,31 @@ enum ChunkAt<'a> {
     Implicit(&'a [u64]),
 }
 
+/// What a chunk's record is to name: bytes still to be placed, or the block
+/// that holds them already.
+#[derive(Clone, Copy)]
+enum ChunkBody<'a> {
+    Bytes(&'a [u8]),
+    Block(ChunkRecord),
+}
+
+impl ChunkBody<'_> {
+    fn len(self) -> u64 {
+        match self {
+            ChunkBody::Bytes(b) => b.len() as u64,
+            ChunkBody::Block(b) => b.nbytes,
+        }
+    }
+}
+
+/// A chunk whose form changes with the extent: the block its record names,
+/// and the one that holds it in its new form.
+struct Flip {
+    coords: Vec<u64>,
+    old: ChunkRecord,
+    new: ChunkRecord,
+}
+
 /// Each plan's stored bytes and filter mask, as [`stored_chunk`] makes
 /// them, on the crate's pool when two or more plans run a pipeline.
 fn stored_chunks<'a>(
@@ -3053,6 +3095,50 @@ fn chunk_straddles_extent(coords: &[u64], chunk_dims: &[u64], extent: &[u64]) ->
             .zip(chunk_dims)
             .zip(extent)
             .any(|((&c, &cd), &e)| (c + 1).saturating_mul(cd) > e)
+}
+
+/// The chunks a walk over a chunk index is to drop from it.
+enum Cut<'a> {
+    /// Those wholly past this extent.
+    Past(&'a [u64]),
+    /// The same ones, but they stay: the walk reads what `Past` would change.
+    Trial(&'a [u64]),
+    /// Those at these grid coordinates.
+    Chunks(&'a HashSet<Vec<u64>>),
+}
+
+impl Cut<'_> {
+    fn drops(&self, geo: &ChunkGeometry, coords: &[u64]) -> bool {
+        match self {
+            Cut::Past(extent) | Cut::Trial(extent) => {
+                chunk_outside_extent(coords, &geo.chunk_dims, extent)
+            }
+            Cut::Chunks(chunks) => chunks.contains(coords),
+        }
+    }
+
+    /// Whether the cut goes through the chunk at grid `coords`.
+    fn splits(&self, geo: &ChunkGeometry, coords: &[u64]) -> bool {
+        match self {
+            Cut::Past(extent) | Cut::Trial(extent) => {
+                chunk_straddles_extent(coords, &geo.chunk_dims, extent)
+            }
+            Cut::Chunks(_) => false,
+        }
+    }
+
+    fn is_trial(&self) -> bool {
+        matches!(self, Cut::Trial(_))
+    }
+}
+
+/// A shrink that lowered a dataset's extent.
+struct Shrink {
+    /// The extent it started from.
+    from: Vec<u64>,
+    /// The chunks it cuts through, once those past it are dropped. Until then
+    /// the ones still there are filed and stored as `from` has them.
+    split: Option<Vec<Vec<u64>>>,
 }
 
 /// Overwrite, in `data` (one whole chunk, unfiltered, row-major), every
@@ -17972,7 +18058,7 @@ impl Hdf5Writer {
     /// creation time.
     pub fn write_dataset_raw(&self, index: usize, data: &[u8]) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.write_op(Writes::Elements)?;
+        let _op = self.write_op(&ds, Writes::Elements)?;
         let first;
         let target = {
             let mut g = ds.lock();
@@ -18015,7 +18101,7 @@ impl Hdf5Writer {
     #[cfg(test)]
     pub fn write_chunk(&self, index: usize, chunk_idx: u64, data: &[u8]) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.write_op(Writes::Elements)?;
+        let _op = self.write_op(&ds, Writes::Elements)?;
         self.flush_append_buffer(index)?;
         self.write_chunk_inner(index, chunk_idx, data)
     }
@@ -18132,14 +18218,15 @@ impl Hdf5Writer {
     ///
     /// The old block goes only once the new one holds the bytes, where
     /// libhdf5 frees it first: a refused write leaves the index naming the
-    /// chunk it named, and no space taken.
+    /// chunk it named, and no space taken. For a body in its block already
+    /// the caller frees the old one.
     fn store_chunk(
         &self,
         ds: &DatasetCell,
         old: Option<(u64, u64)>,
-        bytes: &[u8],
+        body: ChunkBody<'_>,
     ) -> IoResult<u64> {
-        self.store_chunk_named(ds, old, self.named_end.get(), bytes)
+        self.store_chunk_named(ds, old, self.named_end.get(), body)
     }
 
     /// [`store_chunk`](Self::store_chunk) for a chunk whose record in the
@@ -18149,9 +18236,13 @@ impl Hdf5Writer {
         ds: &DatasetCell,
         old: Option<(u64, u64)>,
         named_end: u64,
-        bytes: &[u8],
+        body: ChunkBody<'_>,
     ) -> IoResult<u64> {
         ds.stores.bump();
+        let bytes = match body {
+            ChunkBody::Bytes(bytes) => bytes,
+            ChunkBody::Block(b) => return Ok(b.addr),
+        };
         let old = old.filter(|&(addr, _)| addr != UNDEF_ADDR);
         let new_len = bytes.len() as u64;
         // Same stored size: overwrite in place. This is every unfiltered
@@ -18672,8 +18763,8 @@ impl Hdf5Writer {
         Ok(c.ea_cache.block.as_mut().unwrap())
     }
 
-    /// Place a chunk's already-final bytes (filtered if the dataset is
-    /// filtered) in the file and record them in the extensible-array index —
+    /// Place a chunk's already-final body (filtered if the dataset is
+    /// filtered) in the file and record it in the extensible-array index —
     /// in the index block, a data block, or a super block per the EA geometry.
     /// Shared by write_chunk and write_compressed_chunk.
     ///
@@ -18684,10 +18775,10 @@ impl Hdf5Writer {
         &self,
         index: usize,
         chunk_idx: u64,
-        final_bytes: &[u8],
+        body: ChunkBody<'_>,
         filter_mask: u32,
     ) -> IoResult<()> {
-        let compressed_size = final_bytes.len() as u64;
+        let compressed_size = body.len();
         let ds = self.ds(index);
         // Hold one slot guard for the whole method: every dataset-state access
         // below goes through `m`, while `self.handle`/`self.allocator`/`self.ctx`
@@ -18722,7 +18813,7 @@ impl Hdf5Writer {
                     if let Some(ref mut fiblk) = c.filt_iblk {
                         let old = fiblk.elements[elem];
                         let chunk_addr =
-                            self.store_chunk(&ds, Some((old.addr, old.nbytes)), final_bytes)?;
+                            self.store_chunk(&ds, Some((old.addr, old.nbytes)), body)?;
                         fiblk.elements[elem] = FilteredChunkEntry {
                             addr: chunk_addr,
                             nbytes: compressed_size,
@@ -18733,8 +18824,7 @@ impl Hdf5Writer {
                     // An unfiltered chunk's stored size is fixed by the chunk
                     // shape, so a rewrite always fits where it already is.
                     let old = c.ea_iblk.elements[elem];
-                    let chunk_addr =
-                        self.store_chunk(&ds, Some((old, compressed_size)), final_bytes)?;
+                    let chunk_addr = self.store_chunk(&ds, Some((old, compressed_size)), body)?;
                     c.ea_iblk.elements[elem] = chunk_addr;
                 }
                 if c.ea_header.num_elmts_realized < idx_blk_elmts {
@@ -18752,8 +18842,7 @@ impl Hdf5Writer {
                 // A block `ea_slot` just created holds only undefined
                 // entries, which read here as "no previous chunk".
                 let old = img.entry(&k, offset, sa);
-                let chunk_addr =
-                    self.store_chunk(&ds, Some((old.addr, old.nbytes)), final_bytes)?;
+                let chunk_addr = self.store_chunk(&ds, Some((old.addr, old.nbytes)), body)?;
                 let new = FilteredChunkEntry {
                     addr: chunk_addr,
                     nbytes: compressed_size,
@@ -18793,7 +18882,7 @@ impl Hdf5Writer {
         data: &[u8],
     ) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.write_op(Writes::Elements)?;
+        let _op = self.write_op(&ds, Writes::Elements)?;
         self.write_slice_inner(index, starts, counts, data)
     }
 
@@ -20564,7 +20653,7 @@ impl Hdf5Writer {
         )?;
         if let Err(e) = self.write_vlen_strings_slice(idx, 0, strings) {
             // A chunk that does not store would keep the dataset.
-            if let Ok(_op) = self.ds(idx).write_op(Writes::Elements) {
+            if let Ok(_op) = self.write_op(&self.ds(idx), Writes::Elements) {
                 let _ = self.free_chunk_cache(idx);
             }
             let _ = self.delete_dataset(name);
@@ -20611,7 +20700,7 @@ impl Hdf5Writer {
         // extend below are separate slot acquisitions that a concurrent
         // same-dataset append must not interleave with.
         let cell = self.ds(ds_index);
-        let op = cell.write_op(Writes::Elements)?;
+        let op = self.write_op(&cell, Writes::Elements)?;
 
         // The elements about to be written are vlen references; any other
         // element type would be overwritten with them as raw bytes.
@@ -20820,7 +20909,7 @@ impl Hdf5Writer {
         // slice write below must not interleave with a concurrent
         // same-dataset operation.
         let cell = self.ds(ds_index);
-        let _op = cell.write_op(Writes::Elements)?;
+        let _op = self.write_op(&cell, Writes::Elements)?;
 
         // Snapshot what the write needs, then drop the guard: `write_slice`
         // below re-locks the same slot.
@@ -21639,6 +21728,17 @@ impl Hdf5Writer {
         chunk_coords: &[u64],
     ) -> IoResult<Option<ChunkRecord>> {
         self.flush_cached_chunk(ds_index, chunk_coords)?;
+        self.indexed_chunk(ds_index, geo, chunk_coords)
+    }
+
+    /// The block the index names for the chunk at `chunk_coords`, which the
+    /// chunk cache may hold a later image of.
+    fn indexed_chunk(
+        &self,
+        ds_index: usize,
+        geo: &ChunkGeometry,
+        chunk_coords: &[u64],
+    ) -> IoResult<Option<ChunkRecord>> {
         // Only the linearly-addressed indexes compute a slot; a v2 B-tree is
         // keyed by the coordinates themselves (and may hold unlimited inner
         // dimensions, which have no linear slot).
@@ -21881,10 +21981,10 @@ impl Hdf5Writer {
         &self,
         ds_index: usize,
         chunk_coords: &[u64],
-        final_bytes: &[u8],
+        body: ChunkBody<'_>,
         filter_mask: u32,
     ) -> IoResult<()> {
-        let stored_len = final_bytes.len() as u64;
+        let stored_len = body.len();
         // The key's size field is 32 bits wide (`H5D_btree_key_t::nbytes`),
         // which is also libhdf5's limit on a chunk in this index.
         let Ok(nbytes) = u32::try_from(stored_len) else {
@@ -21928,7 +22028,7 @@ impl Hdf5Writer {
         });
         // A rewrite whose stored size is unchanged stays where it is (always
         // so when unfiltered), one that no longer fits moves. See `store_chunk`.
-        let address = self.store_chunk(&ds, old, final_bytes)?;
+        let address = self.store_chunk(&ds, old, body)?;
 
         let bt1 = m.btree_v1.as_mut().unwrap();
         bt1.unflushed = true;
@@ -22089,13 +22189,26 @@ impl Hdf5Writer {
     /// Store a chunk's final bytes and record them in the dataset's index.
     fn record_chunk(&self, index: usize, at: ChunkAt, bytes: &[u8], mask: u32) -> IoResult<()> {
         self.bound_replaced(index);
-        match at {
-            ChunkAt::Ea(slot) => self.record_ea_chunk(index, slot, bytes, mask),
-            ChunkAt::FixedArray(c) => self.record_fixed_array_chunk(index, c, bytes, mask),
-            ChunkAt::BtreeV2(c) => self.record_btree_v2_chunk(index, c, bytes, mask),
-            ChunkAt::BtreeV1(c) => self.record_btree_v1_chunk(index, c, bytes, mask),
-            ChunkAt::Single => self.record_single_chunk(index, bytes, mask),
-            ChunkAt::Implicit(c) => self.record_implicit_chunk(index, c, bytes),
+        self.record_body(index, at, ChunkBody::Bytes(bytes), mask)
+    }
+
+    fn record_body(
+        &self,
+        index: usize,
+        at: ChunkAt,
+        body: ChunkBody<'_>,
+        mask: u32,
+    ) -> IoResult<()> {
+        match (at, body) {
+            (ChunkAt::Ea(slot), _) => self.record_ea_chunk(index, slot, body, mask),
+            (ChunkAt::FixedArray(c), _) => self.record_fixed_array_chunk(index, c, body, mask),
+            (ChunkAt::BtreeV2(c), _) => self.record_btree_v2_chunk(index, c, body, mask),
+            (ChunkAt::BtreeV1(c), _) => self.record_btree_v1_chunk(index, c, body, mask),
+            (ChunkAt::Single, _) => self.record_single_chunk(index, body, mask),
+            (ChunkAt::Implicit(c), ChunkBody::Bytes(b)) => self.record_implicit_chunk(index, c, b),
+            (ChunkAt::Implicit(_), ChunkBody::Block(_)) => Err(crate::io::IoError::InvalidState(
+                "an implicitly indexed chunk has one place".into(),
+            )),
         }
     }
 
@@ -23072,7 +23185,7 @@ impl Hdf5Writer {
         data: &[u8],
     ) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.write_op(Writes::Elements)?;
+        let _op = self.write_op(&ds, Writes::Elements)?;
         self.write_chunk_fixed_array_inner(index, chunk_coords, data)
     }
 
@@ -23159,7 +23272,7 @@ impl Hdf5Writer {
         self.record_chunk(index, ChunkAt::FixedArray(chunk_coords), data, filter_mask)
     }
 
-    /// Place an already-final chunk (`final_bytes` is whatever goes to disk —
+    /// Place an already-final chunk (`body` is whatever goes to disk —
     /// filtered if the dataset is filtered, raw otherwise) into a fixed-array
     /// dataset's data block, recording the caller-supplied `filter_mask`.
     /// Shared by [`write_chunk_fixed_array_inner`](Self::write_chunk_fixed_array_inner)
@@ -23168,7 +23281,7 @@ impl Hdf5Writer {
         &self,
         index: usize,
         chunk_coords: &[u64],
-        final_bytes: &[u8],
+        body: ChunkBody<'_>,
         filter_mask: u32,
     ) -> IoResult<()> {
         // Hold one slot guard for the whole method; `self.allocator`/`self.handle`/
@@ -23197,7 +23310,7 @@ impl Hdf5Writer {
         if is_filtered {
             // Filtered FA: store address + stored size + filter mask. A
             // non-zero mask bit means "filter i was skipped for this chunk".
-            let stored_size = final_bytes.len();
+            let stored_size = body.len();
             // The stored size is encoded in the FA header's `chunk_size_len`-byte
             // field; libhdf5 errors if it does not fit (H5D_CHUNK_ENCODE_SIZE_CHECK)
             // rather than truncating silently. element_size = sizeof_addr +
@@ -23209,7 +23322,7 @@ impl Hdf5Writer {
                         "filtered fixed-array element size is too small".into(),
                     )
                 })?;
-            if !crate::format::bytes::fits_in_bytes(stored_size as u64, chunk_size_len) {
+            if !crate::format::bytes::fits_in_bytes(stored_size, chunk_size_len) {
                 return Err(crate::io::IoError::InvalidState(format!(
                     "compressed chunk size {stored_size} does not fit in the \
                      {chunk_size_len}-byte fixed-array chunk-size field"
@@ -23218,12 +23331,12 @@ impl Hdf5Writer {
             if lidx < fa.fa_dblk.filtered_elements().len() {
                 let old = &fa.fa_dblk.filtered_elements()[lidx];
                 let chunk_addr =
-                    self.store_chunk(&ds, Some((old.address, old.chunk_size)), final_bytes)?;
+                    self.store_chunk(&ds, Some((old.address, old.chunk_size)), body)?;
                 fa.fa_dblk.set_filtered(
                     lidx,
                     FixedArrayFilteredChunkElement {
                         address: chunk_addr,
-                        chunk_size: stored_size as u64,
+                        chunk_size: stored_size,
                         filter_mask,
                     },
                 );
@@ -23247,8 +23360,8 @@ impl Hdf5Writer {
                 // Unfiltered: the stored size is fixed by the chunk shape, so
                 // a rewrite always fits its old block.
                 let old = fa.fa_dblk.elements()[lidx];
-                let len = final_bytes.len() as u64;
-                let chunk_addr = self.store_chunk(&ds, Some((old, len)), final_bytes)?;
+                let len = body.len();
+                let chunk_addr = self.store_chunk(&ds, Some((old, len)), body)?;
                 fa.fa_dblk.set(lidx, chunk_addr);
                 fa.chunks_written += 1;
             } else {
@@ -23342,7 +23455,7 @@ impl Hdf5Writer {
         self.record_chunk(index, ChunkAt::Single, data, filter_mask)
     }
 
-    /// Place an already-final chunk (`final_bytes` is whatever goes to disk —
+    /// Place an already-final chunk (`body` is whatever goes to disk —
     /// filtered if the dataset is filtered, raw otherwise) into a single-chunk
     /// dataset's layout message fields, recording the caller-supplied
     /// `filter_mask`. Shared by
@@ -23358,7 +23471,7 @@ impl Hdf5Writer {
     fn record_single_chunk(
         &self,
         index: usize,
-        final_bytes: &[u8],
+        body: ChunkBody<'_>,
         filter_mask: u32,
     ) -> IoResult<()> {
         let ds = self.ds(index);
@@ -23384,7 +23497,7 @@ impl Hdf5Writer {
                 if is_filtered { sc.nbytes } else { sc.data_size },
             ))
         };
-        let stored_size = final_bytes.len() as u64;
+        let stored_size = body.len();
         let ss = usize::from(self.ctx.sizeof_size);
         if is_filtered && !crate::format::bytes::fits_in_bytes(stored_size, ss) {
             return Err(crate::io::IoError::InvalidState(format!(
@@ -23393,7 +23506,7 @@ impl Hdf5Writer {
             )));
         }
         // The dataset's header holds the record.
-        let addr = self.store_chunk_named(&ds, old, self.headers_end, final_bytes)?;
+        let addr = self.store_chunk_named(&ds, old, self.headers_end, body)?;
 
         let layout = m.layout_message();
         let sc = m.single_chunk.as_mut().unwrap();
@@ -23428,7 +23541,7 @@ impl Hdf5Writer {
         data: &[u8],
     ) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.write_op(Writes::Elements)?;
+        let _op = self.write_op(&ds, Writes::Elements)?;
         self.write_chunk_btree_v2_inner(index, chunk_coords, data)
     }
 
@@ -23521,10 +23634,10 @@ impl Hdf5Writer {
         &self,
         index: usize,
         chunk_coords: &[u64],
-        final_bytes: &[u8],
+        body: ChunkBody<'_>,
         filter_mask: u32,
     ) -> IoResult<()> {
-        let stored_len = final_bytes.len() as u64;
+        let stored_len = body.len();
         let ds = self.ds(index);
         let mut m = ds.lock();
         let element_size = m.datatype.element_size() as u64;
@@ -23556,7 +23669,7 @@ impl Hdf5Writer {
                 .lookup(chunk_coords)
                 .map(|r| (r.chunk_address, chunk_bytes))
         };
-        let chunk_addr = self.store_chunk(&ds, old, final_bytes)?;
+        let chunk_addr = self.store_chunk(&ds, old, body)?;
 
         bt2.unflushed = true;
         if bt2.index.filtered {
@@ -23575,7 +23688,7 @@ impl Hdf5Writer {
     /// `chunks` is a list of (chunk_idx, data) pairs for an EA-indexed dataset.
     pub fn write_chunks_batch(&self, ds_index: usize, chunks: &[(u64, &[u8])]) -> IoResult<()> {
         let ds = self.ds(ds_index);
-        let _op = ds.write_op(Writes::Elements)?;
+        let _op = self.write_op(&ds, Writes::Elements)?;
         self.flush_append_buffer(ds_index)?;
         self.write_chunks_batch_inner(ds_index, chunks)
     }
@@ -23646,7 +23759,7 @@ impl Hdf5Writer {
     /// sets one: a dimension asked to shrink keeps its size.
     pub fn extend_dataset(&self, index: usize, new_dims: &[u64]) -> IoResult<()> {
         let ds = self.ds(index);
-        let op = ds.write_op(Writes::Extent)?;
+        let op = self.write_op(&ds, Writes::Extent)?;
         self.extend_dataset_inner(&op, new_dims)
     }
 
@@ -23673,54 +23786,67 @@ impl Hdf5Writer {
     fn move_extent(&self, index: usize, new_dims: &[u64]) -> IoResult<()> {
         let ds = self.ds(index);
         let mut m = ds.lock();
-        if m.dataspace.dims == new_dims {
-            return Ok(());
-        }
         let old_dims = std::mem::replace(&mut m.dataspace.dims, new_dims.to_vec());
         self.dirty_header(m.obj_header_addr);
         // `H5D__alloc_storage` allocates nothing for an external or virtual
         // dataset (H5Dint.c:2326, :2399 at eeba6ab8).
-        let early = m.alloc_time == Some(ALLOC_TIME_EARLY) && m.is_chunked();
+        if !m.is_chunked() {
+            return Ok(());
+        }
+        let early = m.alloc_time == Some(ALLOC_TIME_EARLY);
         drop(m);
-        let mut flipped = Vec::new();
+        let (mut room, mut allocated) = (self.room(), Vec::new());
         let moved = (self.move_chunk_cache_extent(index, &ds, new_dims))
-            .and_then(|()| self.restore_flipped_edge_chunks(index, &old_dims, &mut flipped))
-            .and_then(|()| match early {
-                true => self.allocate_chunks(index, &old_dims),
-                false => Ok(()),
+            .and_then(|()| self.chunk_geometry(index))
+            .and_then(|geo| {
+                let flips =
+                    self.place_flipped_edge_chunks(index, &old_dims, &geo, Some(&mut room))?;
+                if early {
+                    self.allocate_chunks(index, &old_dims, &geo, Some(&mut allocated))?;
+                }
+                self.record_flipped(index, &flips)
             });
-        if moved.is_err() {
-            ds.lock().dataspace.dims.clone_from(&old_dims);
-            let _ = self.move_chunk_cache_extent(index, &ds, &old_dims);
-            for coords in flipped {
-                let _ = self.restore_flipped_chunk(index, new_dims, &coords);
+        match moved {
+            Ok(()) => room.keep(),
+            Err(_) => {
+                if !allocated.is_empty() {
+                    let cut = allocated.into_iter().collect();
+                    let _ = (self.chunk_geometry(index))
+                        .and_then(|geo| self.cut_chunks(index, &geo, &Cut::Chunks(&cut), false));
+                }
+                ds.lock().dataspace.dims.clone_from(&old_dims);
+                let _ = self.move_chunk_cache_extent(index, &ds, &old_dims);
             }
         }
         moved
     }
 
-    /// Re-store each stored chunk the move from `old_dims` turned from a
-    /// partial edge chunk into a whole one or back, so it is filtered exactly
-    /// when it is whole: `H5D__chunk_update_old_edge_chunks` after a grow and
+    /// Store anew, in `room`, each stored chunk the move from `old_dims` to the
+    /// extent of `geo` turns from a partial edge chunk into a whole one or
+    /// back, so it is filtered exactly when it is whole; without `room`, only
+    /// read and encode it. [`record_flipped`](Self::record_flipped) has
+    /// the index name them, once nothing can refuse the move any more. This is
+    /// `H5D__chunk_update_old_edge_chunks` after a grow and
     /// `H5D__chunk_prune_fill` after a shrink (H5Dint.c:3214-3224,
     /// H5Dchunk.c:6508). A chunk is whole in dimension `d` exactly when
     /// `c[d] < dims[d] / k[d]`, so only one inside the band between the old
-    /// and the new quotient of some dimension can flip. Each re-stored is
-    /// added to `flipped`.
-    fn restore_flipped_edge_chunks(
+    /// and the new quotient of some dimension can flip; one past the new
+    /// extent is not stored anew.
+    fn place_flipped_edge_chunks(
         &self,
         index: usize,
         old_dims: &[u64],
-        flipped: &mut Vec<Vec<u64>>,
-    ) -> IoResult<()> {
+        geo: &ChunkGeometry,
+        mut room: Option<&mut Room<'_>>,
+    ) -> IoResult<Vec<Flip>> {
+        let mut flips = Vec::new();
         let ds = self.ds(index);
         {
             let m = ds.lock();
             if m.filter_pipeline.is_none() || !m.dont_filter_partial_bound_chunks {
-                return Ok(());
+                return Ok(flips);
             }
         }
-        let geo = self.chunk_geometry(index)?;
         let k = &geo.chunk_dims;
         let rank = k.len();
         let band: Vec<(u64, u64)> = (0..rank)
@@ -23729,15 +23855,19 @@ impl Hdf5Writer {
                 (was.min(now), was.max(now))
             })
             .collect();
-        let span: Vec<u64> = (0..rank)
-            .map(|d| old_dims[d].max(geo.dims[d]).div_ceil(k[d]))
-            .collect();
+        let span: Vec<u64> = (0..rank).map(|d| geo.dims[d].div_ceil(k[d])).collect();
         for op in 0..rank {
             let lo: Vec<u64> = (0..rank)
                 .map(|d| if d == op { band[d].0 } else { 0 })
                 .collect();
             let hi: Vec<u64> = (0..rank)
-                .map(|d| if d == op { band[d].1 } else { span[d] })
+                .map(|d| {
+                    if d == op {
+                        band[d].1.min(span[d])
+                    } else {
+                        span[d]
+                    }
+                })
                 .collect();
             if lo.iter().zip(&hi).any(|(l, h)| l >= h) {
                 continue;
@@ -23745,10 +23875,9 @@ impl Hdf5Writer {
             let mut c = lo.clone();
             loop {
                 // A chunk inside an earlier dimension's band was visited there.
-                if !(0..op).any(|d| (band[d].0..band[d].1).contains(&c[d]))
-                    && self.restore_flipped_chunk(index, old_dims, &c)?
-                {
-                    flipped.push(c.clone());
+                if !(0..op).any(|d| (band[d].0..band[d].1).contains(&c[d])) {
+                    let room = room.as_deref_mut();
+                    flips.extend(self.place_flipped_chunk(index, geo, old_dims, &c, room)?);
                 }
                 let Some(d) = (0..rank).rev().find(|&d| c[d] + 1 < hi[d]) else {
                     break;
@@ -23757,35 +23886,87 @@ impl Hdf5Writer {
                 c[d + 1..].copy_from_slice(&lo[d + 1..]);
             }
         }
-        Ok(())
+        Ok(flips)
     }
 
-    /// Re-store chunk `coords`, stored in its form under the extent
-    /// `old_dims`, if its form under the present one is another.
-    fn restore_flipped_chunk(
+    /// Store chunk `coords`, held in its form under the extent `old_dims`, in
+    /// a block of `room` if its form under that of `geo` is another.
+    fn place_flipped_chunk(
         &self,
         index: usize,
+        geo: &ChunkGeometry,
         old_dims: &[u64],
         coords: &[u64],
-    ) -> IoResult<bool> {
+        room: Option<&mut Room<'_>>,
+    ) -> IoResult<Option<Flip>> {
         let (was, now) = {
             let ds = self.ds(index);
             let m = ds.lock();
             (
                 m.chunk_pipeline_at(old_dims, coords).cloned(),
-                m.chunk_pipeline(coords).is_some(),
+                m.chunk_pipeline_at(&geo.dims, coords).cloned(),
             )
         };
-        if was.is_some() == now {
-            return Ok(false);
+        if was.is_some() == now.is_some() {
+            return Ok(None);
         }
-        let geo = self.chunk_geometry(index)?;
-        let Some(block) = self.locate_chunk(index, &geo, coords)? else {
-            return Ok(false);
+        let Some(old) = self.locate_chunk(index, geo, coords)? else {
+            return Ok(None);
         };
-        let image = self.read_chunk_block(was.as_ref(), block, geo.chunk_bytes())?;
-        self.write_chunk_at_coords(index, coords, &image)?;
-        Ok(true)
+        let image = self.read_chunk_block(was.as_ref(), old, geo.chunk_bytes())?;
+        let (bytes, mask) = stored_chunk(now.as_ref(), &image)?;
+        let Some(room) = room else {
+            return Ok(None);
+        };
+        let nbytes = bytes.len() as u64;
+        let addr = room.take(nbytes, FreeSpaceClass::RawData);
+        self.handle.write_at(addr, &bytes)?;
+        Ok(Some(Flip {
+            coords: coords.to_vec(),
+            old,
+            new: ChunkRecord { addr, nbytes, mask },
+        }))
+    }
+
+    /// Have the index name the new block of each of `flips` and give up the
+    /// old ones; on an error it names every old one.
+    fn record_flipped(&self, index: usize, flips: &[Flip]) -> IoResult<()> {
+        if flips.is_empty() {
+            return Ok(());
+        }
+        // The file has the blocks before a record names one: from here on an
+        // index block is only written in place.
+        self.handle.flush()?;
+        let geo = self.chunk_geometry(index)?;
+        let name = |coords: &[u64], block: ChunkRecord| {
+            let at = match geo.kind {
+                ChunkIndexKind::ExtensibleArray => ChunkAt::Ea(geo.linear_index(coords)?),
+                ChunkIndexKind::FixedArray => ChunkAt::FixedArray(coords),
+                ChunkIndexKind::BtreeV2 => ChunkAt::BtreeV2(coords),
+                ChunkIndexKind::BtreeV1 => ChunkAt::BtreeV1(coords),
+                ChunkIndexKind::SingleChunk => ChunkAt::Single,
+                ChunkIndexKind::Implicit => ChunkAt::Implicit(coords),
+            };
+            self.record_body(index, at, ChunkBody::Block(block), block.mask)
+        };
+        for (i, f) in flips.iter().enumerate() {
+            if let Err(e) = name(&f.coords, f.new) {
+                for f in &flips[..i] {
+                    let _ = name(&f.coords, f.old);
+                }
+                return Err(e);
+            }
+        }
+        let ds = self.ds(index);
+        let named_end = match geo.kind {
+            // The dataset's header holds the record.
+            ChunkIndexKind::SingleChunk => self.headers_end,
+            _ => self.named_end.get(),
+        };
+        for f in flips {
+            self.free_chunk(&ds, f.old.addr, f.old.nbytes, named_end);
+        }
+        Ok(())
     }
 
     /// Declare dataset `index` early-allocated and store its contiguous block
@@ -23794,7 +23975,7 @@ impl Hdf5Writer {
     /// comes after the fill value and fill time are set.
     pub(crate) fn allocate_dataset_early(&self, index: usize) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.write_op(Writes::Elements)?;
+        let _op = self.write_op(&ds, Writes::Elements)?;
         let rank = {
             let mut m = ds.lock();
             m.alloc_time = Some(ALLOC_TIME_EARLY);
@@ -23805,16 +23986,23 @@ impl Hdf5Writer {
             }
             m.dataspace.dims.len()
         };
-        self.allocate_chunks(index, &vec![0; rank])
+        let geo = self.chunk_geometry(index)?;
+        self.allocate_chunks(index, &vec![0; rank], &geo, Some(&mut Vec::new()))
     }
 
     /// `H5D__chunk_allocate` (H5Dchunk.c:5904): store each chunk of the
-    /// extent past `old_dims` that the index does not hold, holding the fill
-    /// value, filtered once for all of them. Chunks written ahead of the
-    /// extent are kept. The caller holds the dataset's op lock or the writer
-    /// exclusively.
-    fn allocate_chunks(&self, index: usize, old_dims: &[u64]) -> IoResult<()> {
-        let geo = self.chunk_geometry(index)?;
+    /// extent of `geo` past `old_dims` that the index does not hold, holding
+    /// the fill value, filtered once for all of them. Chunks written ahead of
+    /// the extent are kept; each one stored is added to `allocated`, without
+    /// which they are only looked for. The caller holds the dataset's op lock
+    /// or the writer exclusively.
+    fn allocate_chunks(
+        &self,
+        index: usize,
+        old_dims: &[u64],
+        geo: &ChunkGeometry,
+        mut allocated: Option<&mut Vec<Vec<u64>>>,
+    ) -> IoResult<()> {
         if geo.kind == ChunkIndexKind::Implicit || geo.dims.contains(&0) {
             return Ok(());
         }
@@ -23852,12 +24040,14 @@ impl Hdf5Writer {
             if lo.iter().zip(&hi).all(|(l, h)| l < h) {
                 let mut c = lo.clone();
                 loop {
-                    if self.locate_chunk(index, &geo, &c)?.is_none() {
+                    let missing = self.locate_chunk(index, geo, &c)?.is_none();
+                    if let (true, Some(allocated)) = (missing, &mut allocated) {
                         let bytes = match self.ds(index).lock().chunk_pipeline(&c) {
                             Some(_) => bytes,
                             None => ChunkBytes::Unfiltered(&fill),
                         };
                         self.index_chunk(index, geo.kind, &c, bytes)?;
+                        allocated.push(c.clone());
                     }
                     let Some(d) = (0..rank).rev().find(|&d| c[d] + 1 < hi[d]) else {
                         break;
@@ -23901,10 +24091,11 @@ impl Hdf5Writer {
     /// address — the rule `H5Dearray.c` applies in `idx_remove`), and a
     /// chunk the new extent cuts through has its out-of-extent region
     /// overwritten with the fill value, so growing the extent back exposes
-    /// fill values rather than the stale data.
+    /// fill values rather than the stale data. A shrink that a damaged chunk
+    /// or index refuses changes nothing.
     pub fn set_dataset_extent(&self, index: usize, new_dims: &[u64]) -> IoResult<()> {
         let ds = self.ds(index);
-        let _op = ds.write_op(Writes::Extent)?;
+        let _op = self.write_op(&ds, Writes::Extent)?;
         self.set_extent_inner(index, new_dims)
     }
 
@@ -23960,163 +24151,287 @@ impl Hdf5Writer {
                 m.dataspace.dims.clone(),
                 m.is_chunked(),
                 m.dont_filter_partial_bound_chunks && m.filter_pipeline.is_some(),
-                matches!(
-                    m.datatype,
-                    DatatypeMessage::VarLenString { .. } | DatatypeMessage::VarLenSequence { .. }
-                ),
+                m.elements_are_vlen(),
             )
         };
         self.flush_append_buffer_for_extent(index, new_dims)?;
+        if new_dims == old_dims {
+            return Ok(());
+        }
         let shrink = chunked && new_dims.iter().zip(&old_dims).any(|(&n, &o)| n < o);
         // A cached chunk takes its stored form from the extent it is written
         // under; the walks below rewrite stored chunks for the new extent
         // from the form the old one gave them, and find the heap objects a
         // pruned vlen chunk names in its stored bytes.
-        if (edges_flip && new_dims != old_dims) || (shrink && vlen) {
+        if edges_flip || (shrink && vlen) {
             self.empty_chunk_cache(index)?;
         }
-        // A shrink strands chunks; prune them (and refill the straddlers)
-        // *before* the dims update — chunk addressing uses the
-        // maximum-extent grid, which the update does not change, and the
-        // helpers re-lock the slot themselves.
         if shrink {
-            let pruned = self.prune_chunks_beyond(index, new_dims);
-            let stored = self.store_outgoing(index);
-            pruned.and(stored)?;
+            self.try_shrink(index, new_dims)?;
         }
-        self.move_extent(index, new_dims)
+        if !shrink {
+            return self.move_extent(index, new_dims);
+        }
+        // The chunks a shrink drops do not come back, so the extent leaves
+        // them first: down to the edge of the last chunk to stay, where no
+        // chunk that stays changes its form. The rest of the move, which a
+        // full disk can refuse, starts from there, and the chunks it goes
+        // through lose what lies past it once it is made.
+        let geo = self.chunk_geometry(index)?;
+        {
+            let mut m = ds.lock();
+            for ((dim, &new), &chunk) in
+                (m.dataspace.dims.iter_mut().zip(new_dims)).zip(&geo.chunk_dims)
+            {
+                if new < *dim {
+                    *dim = new.div_ceil(chunk).saturating_mul(chunk).min(*dim);
+                }
+            }
+            self.dirty_header(m.obj_header_addr);
+        }
+        let shrink = Shrink {
+            from: geo.dims,
+            split: None,
+        };
+        self.end_shrink(&ds, shrink, new_dims)
     }
 
-    /// Remove and refill the chunks a shrink to `new_dims` strands — the
-    /// libhdf5 `H5D__chunk_prune_by_extent` behavior. A chunk entirely
-    /// beyond the new extent leaves the index and its block is freed (kept
-    /// under SWMR, where a live reader may still hold its address); a chunk
-    /// the extent cuts through gets its out-of-extent region refilled with
-    /// the fill value, so a later regrow reads fill, not stale elements.
+    /// Go through a shrink of dataset `index` to `new_dims` without changing
+    /// anything: read the index blocks it would change, and read and encode
+    /// what it would store anew. A damaged chunk or index and a filter without
+    /// encoder refuse it here, where every chunk is still there.
+    fn try_shrink(&self, index: usize, new_dims: &[u64]) -> IoResult<()> {
+        let old = self.chunk_geometry(index)?;
+        let new = ChunkGeometry {
+            dims: new_dims.to_vec(),
+            ..self.chunk_geometry(index)?
+        };
+        let (split, _) = self.cut_chunks(index, &old, &Cut::Trial(new_dims), false)?;
+        let fill = match split.is_empty() {
+            true => Vec::new(),
+            false => {
+                let chunk_bytes = crate::format::bytes::to_usize(new.chunk_bytes())?;
+                self.new_chunk_buffer(index, chunk_bytes)?
+            }
+        };
+        let ds = self.ds(index);
+        for coords in &split {
+            if let Some(mut data) = self.read_chunk_at_coords(index, coords)? {
+                refill_chunk_beyond_extent(
+                    &mut data,
+                    &fill,
+                    coords,
+                    &new.chunk_dims,
+                    new_dims,
+                    new.element_size as usize,
+                )?;
+                let pipeline = ds.lock().chunk_pipeline_at(new_dims, coords).cloned();
+                stored_chunk(pipeline.as_ref(), &data)?;
+            }
+        }
+        // The cache may have to let one that stays go on the way.
+        let written = ds.cache().written_within(new_dims);
+        for coords in &written {
+            self.indexed_chunk(index, &old, coords)?;
+            if let Some(image) = self.cached_chunk_image(index, coords)? {
+                let pipeline = ds.lock().chunk_pipeline(coords).cloned();
+                stored_chunk(pipeline.as_ref(), &image)?;
+            }
+        }
+        self.place_flipped_edge_chunks(index, &old.dims, &new, None)?;
+        let early = ds.lock().alloc_time == Some(ALLOC_TIME_EARLY);
+        if early {
+            self.allocate_chunks(index, &old.dims, &new, None)?;
+        }
+        Ok(())
+    }
+
+    /// Take the operation lock of dataset `cell` as
+    /// [`DatasetCell::write_op`] does, and finish the shrink an earlier
+    /// operation left unfinished; the operation is refused while that is.
+    #[inline]
+    pub(crate) fn write_op<'a>(
+        &self,
+        cell: &'a DatasetCell,
+        writes: Writes,
+    ) -> IoResult<WriteOp<'a>> {
+        let op = cell.write_op(writes)?;
+        self.finish_shrink(cell)?;
+        Ok(op)
+    }
+
+    /// Finish the shrink dataset `cell` was left with
+    /// ([`DatasetCell::unfinished`]), if there is one.
     ///
-    /// Runs *before* the dims update: the index grid chunks are addressed in
-    /// comes from the maximum extent, which a shrink never changes, so every
-    /// stored entry still resolves. The caller holds the dataset's op lock.
-    fn prune_chunks_beyond(&self, index: usize, new_dims: &[u64]) -> IoResult<()> {
+    /// The caller holds the dataset's op lock or the writer exclusively.
+    #[inline]
+    fn finish_shrink(&self, cell: &DatasetCell) -> IoResult<()> {
+        let unfinished = cell.unfinished.lock().take();
+        match unfinished {
+            Some(shrink) => self.resume_shrink(cell, shrink),
+            None => Ok(()),
+        }
+    }
+
+    #[cold]
+    fn resume_shrink(&self, cell: &DatasetCell, shrink: Shrink) -> IoResult<()> {
+        let dims = cell.lock().dataspace.dims.clone();
+        self.end_shrink(cell, shrink, &dims)
+    }
+
+    /// The rest of `shrink`: drop the chunks past `new_dims`, move the extent
+    /// there and refill the chunks it cuts through. What
+    /// [`try_shrink`](Self::try_shrink) went through is refused by nothing but
+    /// the storage: [`finish_shrink`](Self::finish_shrink) does what is left.
+    fn end_shrink(&self, cell: &DatasetCell, mut shrink: Shrink, new_dims: &[u64]) -> IoResult<()> {
+        let index = cell.index;
+        let vlen = cell.lock().elements_are_vlen();
+        // Heap removal is a SWMR no-op.
+        let release = vlen && !self.swmr_active;
+        let ended = (|| {
+            if vlen {
+                self.empty_chunk_cache(index)?;
+            }
+            if shrink.split.is_none() {
+                let geo = ChunkGeometry {
+                    dims: shrink.from.clone(),
+                    ..self.chunk_geometry(index)?
+                };
+                shrink.split = Some(self.prune_chunks_beyond(index, &geo, new_dims, release)?);
+            }
+            if cell.lock().dataspace.dims != new_dims {
+                self.move_extent(index, new_dims)?;
+            }
+            let geo = self.chunk_geometry(index)?;
+            let mut refilled = Ok(());
+            for coords in shrink.split.iter().flatten() {
+                refilled = refilled.and(self.refill_split_chunk(index, &geo, coords, release));
+            }
+            self.store_outgoing(index).and(refilled)
+        })();
+        if ended.is_err() {
+            *cell.unfinished.lock() = Some(shrink);
+        }
+        ended
+    }
+
+    /// Remove the chunks wholly beyond `new_dims`, and return the grid
+    /// coordinates of those it cuts through — the walk of libhdf5's
+    /// `H5D__chunk_prune_by_extent`. A removed chunk's block is freed, but
+    /// kept under SWMR, where a live reader may still hold its address.
+    ///
+    /// `geo` is the geometry of the extent the chunks were stored under. The
+    /// caller holds the dataset's op lock.
+    fn prune_chunks_beyond(
+        &self,
+        index: usize,
+        geo: &ChunkGeometry,
+        new_dims: &[u64],
+        release: bool,
+    ) -> IoResult<Vec<Vec<u64>>> {
         let held = self.drop_cached_chunks_beyond(index, new_dims);
-        let geo = self.chunk_geometry(index)?;
         // A vlen dataset's elements are global-heap IDs: the pruned chunks
         // still reference live heap objects, so the walkers read each dead
         // chunk's bytes before freeing its block and the heap objects are
         // released here — otherwise every shrink strands its strings in the
         // file. libhdf5 frees none of them and reads no dead chunk
         // (`H5D__chunk_prune_by_extent`, H5Dchunk.c:6551-6560 at eeba6ab8),
-        // so a chunk or heap that does not read keeps its objects. Heap
-        // removal is a SWMR no-op, so the reads are skipped under SWMR too.
-        let collect_refs = !self.swmr_active && {
-            let ds = self.ds(index);
-            let m = ds.lock();
-            matches!(
-                m.datatype,
-                DatatypeMessage::VarLenString { .. } | DatatypeMessage::VarLenSequence { .. }
-            )
-        };
-        let (mut straddlers, dead_refs) = match geo.kind {
-            ChunkIndexKind::ExtensibleArray => {
-                self.prune_ea_chunks(index, &geo, new_dims, collect_refs)?
-            }
-            ChunkIndexKind::FixedArray => {
-                self.prune_fa_chunks(index, &geo, new_dims, collect_refs)?
-            }
-            ChunkIndexKind::BtreeV2 => {
-                self.prune_bt2_chunks(index, &geo, new_dims, collect_refs)?
-            }
-            // Removing a chunk from the implicit index is
-            // `H5D__none_idx_remove`: a no-op, because the chunk's space is
-            // the dataset's space and stays allocated either way. Only the
-            // straddlers matter, and they are refilled by the caller.
-            ChunkIndexKind::Implicit => (self.implicit_straddlers(&geo, new_dims)?, Vec::new()),
-            // A single-chunk index has no per-chunk remove either — its one
-            // chunk's address lives in the layout message, not an index
-            // structure, and stays exactly where it is; a shrink only ever
-            // straddles that one chunk (`H5D__single_idx_remove` is likewise
-            // a no-op).
-            ChunkIndexKind::SingleChunk => (self.implicit_straddlers(&geo, new_dims)?, Vec::new()),
-            ChunkIndexKind::BtreeV1 => {
-                self.prune_btree_v1_chunks(index, &geo, new_dims, collect_refs)?
-            }
-        };
+        // so a chunk or heap that does not read keeps its objects.
+        let (mut split, dead_refs) = self.cut_chunks(index, geo, &Cut::Past(new_dims), release)?;
         if !dead_refs.is_empty() {
             self.release_vlen_references_or_leak(&dead_refs);
         }
-        // Whole-chunk read-modify-write per straddler: an unfiltered chunk
-        // rewrites in place, a filtered one re-places through `store_chunk`.
+        if !held.is_empty() {
+            split.extend(held);
+            split.sort_unstable();
+            split.dedup();
+        }
+        Ok(split)
+    }
+
+    /// Drop the chunks `cut` names from the index and free their blocks.
+    /// Returns the grid coordinates of the chunks it splits and, when
+    /// `collect_refs`, the elements the dropped ones held.
+    fn cut_chunks(
+        &self,
+        index: usize,
+        geo: &ChunkGeometry,
+        cut: &Cut<'_>,
+        collect_refs: bool,
+    ) -> IoResult<(Vec<Vec<u64>>, Vec<u8>)> {
+        match geo.kind {
+            ChunkIndexKind::ExtensibleArray => self.prune_ea_chunks(index, geo, cut, collect_refs),
+            ChunkIndexKind::FixedArray => self.prune_fa_chunks(index, geo, cut, collect_refs),
+            ChunkIndexKind::BtreeV2 => self.prune_bt2_chunks(index, geo, cut, collect_refs),
+            ChunkIndexKind::BtreeV1 => self.prune_btree_v1_chunks(index, geo, cut, collect_refs),
+            // Removing a chunk from the implicit index is
+            // `H5D__none_idx_remove`: a no-op, because the chunk's space is
+            // the dataset's space and stays allocated either way. A
+            // single-chunk index has no per-chunk remove either — its one
+            // chunk's address lives in the layout message, and a shrink only
+            // ever straddles that one chunk (`H5D__single_idx_remove`).
+            ChunkIndexKind::Implicit | ChunkIndexKind::SingleChunk => {
+                Ok((self.implicit_straddlers(geo, cut)?, Vec::new()))
+            }
+        }
+    }
+
+    /// Overwrite what the chunk at `coords` holds past the extent with the
+    /// fill value, so a later regrow reads fill, not stale elements
+    /// (`H5D__chunk_prune_fill`, H5Dchunk.c:6135-6175). With `release`, the
+    /// heap objects the overwritten elements named are freed. The chunk is then
+    /// stored first, past the cache, which the caller emptied: an evicted image
+    /// that does not store would leave the chunk naming freed objects.
+    fn refill_split_chunk(
+        &self,
+        index: usize,
+        geo: &ChunkGeometry,
+        coords: &[u64],
+        release: bool,
+    ) -> IoResult<()> {
         let chunk_bytes = crate::format::bytes::to_usize(geo.chunk_bytes()).map_err(|_| {
             crate::io::IoError::InvalidState("chunk too big to fit in size_t".into())
         })?;
-        // A straddler is filled where the cache holds it, unless its stored
-        // form turns on the extent being changed.
-        let cached = self.chunks_enter_cache(index) && {
-            let ds = self.ds(index);
-            let m = ds.lock();
-            !(m.dont_filter_partial_bound_chunks && m.filter_pipeline.is_some())
-        };
-        if !held.is_empty() {
-            straddlers.extend(held);
-            straddlers.sort_unstable();
-            straddlers.dedup();
-        }
-        for coords in straddlers {
-            let fill = self.new_chunk_buffer(index, chunk_bytes)?;
-            if cached {
-                let keep: u64 = (0..geo.chunk_dims.len())
-                    .map(|d| geo.chunk_dims[d].min(new_dims[d] - coords[d] * geo.chunk_dims[d]))
-                    .product();
-                let naccessed = chunk_bytes as u64 - keep * geo.element_size;
-                let mut replaced = Vec::new();
-                self.fill_cached_chunk(index, &coords, naccessed, |data| {
-                    replaced = refill_chunk_beyond_extent(
-                        data,
-                        &fill,
-                        &coords,
-                        &geo.chunk_dims,
-                        new_dims,
-                        geo.element_size as usize,
-                    )?;
-                    Ok(())
-                })?;
-                if collect_refs && !replaced.is_empty() {
-                    self.release_vlen_references_or_leak(&replaced);
-                }
-                continue;
-            }
-            let Some(mut data) = self.read_chunk_at_coords(index, &coords)? else {
-                continue;
-            };
-            let replaced = refill_chunk_beyond_extent(
-                &mut data,
+        let fill = self.new_chunk_buffer(index, chunk_bytes)?;
+        let mut replaced = Vec::new();
+        let mut refill = |data: &mut [u8]| {
+            replaced = refill_chunk_beyond_extent(
+                data,
                 &fill,
-                &coords,
+                coords,
                 &geo.chunk_dims,
-                new_dims,
+                &geo.dims,
                 geo.element_size as usize,
             )?;
-            // Release before the write-back: a filtered straddler re-places
-            // its block, and freed heap space must be visible to that
-            // allocation (free-before-alloc, as everywhere else).
-            if collect_refs && !replaced.is_empty() {
-                self.release_vlen_references_or_leak(&replaced);
-            }
-            self.write_chunk_at_coords(index, &coords, &data)?;
+            Ok(())
+        };
+        if !release && self.chunks_enter_cache(index) {
+            let keep: u64 = (geo.chunk_dims.iter().zip(&geo.dims).zip(coords))
+                .map(|((&k, &d), &c)| k.min(d - c * k))
+                .product();
+            let naccessed = chunk_bytes as u64 - keep * geo.element_size;
+            self.fill_cached_chunk(index, coords, naccessed, refill)?;
+        } else {
+            let Some(mut data) = self.read_chunk_at_coords(index, coords)? else {
+                return Ok(());
+            };
+            refill(&mut data)?;
+            self.write_chunk_at_coords(index, coords, &data)?;
+        }
+        if release && !replaced.is_empty() {
+            self.release_vlen_references_or_leak(&replaced);
         }
         Ok(())
     }
 
-    /// Extensible-array half of [`prune_chunks_beyond`](Self::prune_chunks_beyond):
-    /// walk every slot the array has ever set, free and clear the entries of
-    /// chunks entirely beyond `new_dims`, and return the grid coordinates of
-    /// the chunks that straddle it, plus — when `collect_refs` — the dead
-    /// chunks' element bytes so the caller can release their heap objects.
+    /// Extensible-array half of [`cut_chunks`](Self::cut_chunks): walk every
+    /// slot the array has ever set, and free and clear the entries of the
+    /// chunks `cut` drops.
     fn prune_ea_chunks(
         &self,
         index: usize,
         geo: &ChunkGeometry,
-        new_dims: &[u64],
+        cut: &Cut<'_>,
         collect_refs: bool,
     ) -> IoResult<(Vec<Vec<u64>>, Vec<u8>)> {
         let ds = self.ds(index);
@@ -24129,7 +24444,7 @@ impl Hdf5Writer {
         let Some(c) = m.chunked.as_mut().and_then(IndexState::allocated_mut) else {
             return Ok((Vec::new(), Vec::new()));
         };
-        c.unflushed = true;
+        c.unflushed |= !cut.is_trial();
         let k = EaCodec::new(c, geo.element_size)?;
         let max_idx = c.ea_header.max_idx_set;
         let mut straddlers = Vec::new();
@@ -24161,14 +24476,15 @@ impl Hdf5Writer {
         let mut slot = 0u64;
         while slot < max_idx {
             let coords = coords_of(slot)?;
-            if !chunk_outside_extent(&coords, &geo.chunk_dims, new_dims) {
-                if chunk_straddles_extent(&coords, &geo.chunk_dims, new_dims) {
+            if !cut.drops(geo, &coords) {
+                if cut.splits(geo, &coords) {
                     straddlers.push(coords);
                 }
                 slot += 1;
                 continue;
             }
             match self.ea_slot(c, &k, slot, false)? {
+                EaSlot::Index(_) if cut.is_trial() => slot += 1,
                 EaSlot::Index(elem) => {
                     if k.filtered {
                         let fiblk = c.filt_iblk.as_mut().unwrap();
@@ -24206,14 +24522,14 @@ impl Hdf5Writer {
                     let mut cleared = Vec::new();
                     for s in slot..end {
                         let coords = coords_of(s)?;
-                        if !chunk_outside_extent(&coords, &geo.chunk_dims, new_dims) {
-                            if chunk_straddles_extent(&coords, &geo.chunk_dims, new_dims) {
+                        if !cut.drops(geo, &coords) {
+                            if cut.splits(geo, &coords) {
                                 straddlers.push(coords);
                             }
                             continue;
                         }
                         let e = &mut entries[crate::format::bytes::to_usize(s - first)?];
-                        if e.addr != UNDEF_ADDR {
+                        if e.addr != UNDEF_ADDR && !cut.is_trial() {
                             collect(*e, &coords, &mut dead_refs);
                             cleared.push(std::mem::replace(e, FilteredChunkEntry::undef()));
                         }
@@ -24229,14 +24545,14 @@ impl Hdf5Writer {
         Ok((straddlers, dead_refs))
     }
 
-    /// Fixed-array half of [`prune_chunks_beyond`](Self::prune_chunks_beyond):
-    /// the whole element array is in memory and flushed at close, so
-    /// clearing an entry is pure bookkeeping.
+    /// Fixed-array half of [`cut_chunks`](Self::cut_chunks): the whole
+    /// element array is in memory and flushed at close, so clearing an entry
+    /// is pure bookkeeping.
     fn prune_fa_chunks(
         &self,
         index: usize,
         geo: &ChunkGeometry,
-        new_dims: &[u64],
+        cut: &Cut<'_>,
         collect_refs: bool,
     ) -> IoResult<(Vec<Vec<u64>>, Vec<u8>)> {
         let ds = self.ds(index);
@@ -24270,7 +24586,7 @@ impl Hdf5Writer {
                 &geo.chunk_dims,
                 lidx as u64,
             )?;
-            if chunk_outside_extent(&coords, &geo.chunk_dims, new_dims) {
+            if cut.drops(geo, &coords) && !cut.is_trial() {
                 if collect_refs {
                     if let Some(b) = ChunkRecord::from((addr, stored, mask)).stored() {
                         let pipeline = geo.chunk_pipeline(pipeline.as_ref(), &coords);
@@ -24292,25 +24608,21 @@ impl Hdf5Writer {
                 } else {
                     fa.fa_dblk.set(lidx, UNDEF_ADDR);
                 }
-            } else if chunk_straddles_extent(&coords, &geo.chunk_dims, new_dims) {
+            } else if cut.splits(geo, &coords) {
                 straddlers.push(coords);
             }
         }
         Ok((straddlers, dead_refs))
     }
 
-    /// Implicit half of [`prune_chunks_beyond`](Self::prune_chunks_beyond):
-    /// the grid coordinates of the chunks a shrink to `new_dims` cuts
-    /// through. Nothing is freed or cleared — this index has no per-chunk
-    /// state to clear and no per-chunk block to free — so the chunks wholly
-    /// beyond the extent keep their bytes, exactly as `H5D__none_idx_remove`
-    /// leaves them. That also means their elements stay reachable, so a
-    /// variable-length dataset's heap objects must *not* be released here.
-    fn implicit_straddlers(
-        &self,
-        geo: &ChunkGeometry,
-        new_dims: &[u64],
-    ) -> IoResult<Vec<Vec<u64>>> {
+    /// Implicit half of [`cut_chunks`](Self::cut_chunks): the grid
+    /// coordinates of the chunks `cut` splits. Nothing is freed or cleared —
+    /// this index has no per-chunk state to clear and no per-chunk block to
+    /// free — so the chunks wholly beyond the extent keep their bytes, exactly
+    /// as `H5D__none_idx_remove` leaves them. That also means their elements
+    /// stay reachable, so a variable-length dataset's heap objects must *not*
+    /// be released here.
+    fn implicit_straddlers(&self, geo: &ChunkGeometry, cut: &Cut<'_>) -> IoResult<Vec<Vec<u64>>> {
         let nchunks = crate::io::chunk_grid::chunk_count(&crate::io::chunk_grid::index_grid(
             &geo.dims,
             geo.max_dims.as_deref(),
@@ -24324,22 +24636,21 @@ impl Hdf5Writer {
                 &geo.chunk_dims,
                 lidx,
             )?;
-            if chunk_straddles_extent(&coords, &geo.chunk_dims, new_dims) {
+            if cut.splits(geo, &coords) {
                 straddlers.push(coords);
             }
         }
         Ok(straddlers)
     }
 
-    /// V2-B-tree half of [`prune_chunks_beyond`](Self::prune_chunks_beyond):
-    /// drop the records of chunks beyond the extent — the next flush
-    /// re-serializes the smaller tree over the node pool and releases the
-    /// surplus node blocks.
+    /// V2-B-tree half of [`cut_chunks`](Self::cut_chunks): drop the records
+    /// of the chunks — the next flush re-serializes the smaller tree over the
+    /// node pool and releases the surplus node blocks.
     fn prune_bt2_chunks(
         &self,
         index: usize,
         geo: &ChunkGeometry,
-        new_dims: &[u64],
+        cut: &Cut<'_>,
         collect_refs: bool,
     ) -> IoResult<(Vec<Vec<u64>>, Vec<u8>)> {
         let ds = self.ds(index);
@@ -24352,12 +24663,12 @@ impl Hdf5Writer {
         let Some(bt2) = m.btree_v2.as_mut().and_then(IndexState::allocated_mut) else {
             return Ok((straddlers, dead_refs));
         };
-        bt2.unflushed = true;
+        bt2.unflushed |= !cut.is_trial();
         if bt2.index.filtered {
             let records = std::mem::take(&mut bt2.index.filtered_records);
             let mut kept = Vec::with_capacity(records.len());
             for r in records {
-                if chunk_outside_extent(&r.scaled_offsets, &geo.chunk_dims, new_dims) {
+                if cut.drops(geo, &r.scaled_offsets) && !cut.is_trial() {
                     if collect_refs {
                         let block = (r.chunk_address, r.chunk_size, r.filter_mask);
                         if let Some(b) = ChunkRecord::from(block).stored() {
@@ -24369,7 +24680,7 @@ impl Hdf5Writer {
                     }
                     self.free_chunk(&ds, r.chunk_address, r.chunk_size, named);
                 } else {
-                    if chunk_straddles_extent(&r.scaled_offsets, &geo.chunk_dims, new_dims) {
+                    if cut.splits(geo, &r.scaled_offsets) {
                         straddlers.push(r.scaled_offsets.clone());
                     }
                     kept.push(r);
@@ -24380,7 +24691,7 @@ impl Hdf5Writer {
             let records = std::mem::take(&mut bt2.index.records);
             let mut kept = Vec::with_capacity(records.len());
             for r in records {
-                if chunk_outside_extent(&r.scaled_offsets, &geo.chunk_dims, new_dims) {
+                if cut.drops(geo, &r.scaled_offsets) && !cut.is_trial() {
                     if collect_refs {
                         if let Some(b) =
                             ChunkRecord::from((r.chunk_address, chunk_bytes, 0)).stored()
@@ -24393,7 +24704,7 @@ impl Hdf5Writer {
                     }
                     self.free_chunk(&ds, r.chunk_address, chunk_bytes, named);
                 } else {
-                    if chunk_straddles_extent(&r.scaled_offsets, &geo.chunk_dims, new_dims) {
+                    if cut.splits(geo, &r.scaled_offsets) {
                         straddlers.push(r.scaled_offsets.clone());
                     }
                     kept.push(r);
@@ -24404,15 +24715,14 @@ impl Hdf5Writer {
         Ok((straddlers, dead_refs))
     }
 
-    /// Version-1-B-tree half of [`prune_chunks_beyond`](Self::prune_chunks_beyond):
-    /// drop the records of chunks beyond the extent — the next flush
-    /// re-serializes the smaller tree over the node pool and releases the
-    /// surplus node blocks.
+    /// Version-1-B-tree half of [`cut_chunks`](Self::cut_chunks): drop the
+    /// records of the chunks — the next flush re-serializes the smaller tree
+    /// over the node pool and releases the surplus node blocks.
     fn prune_btree_v1_chunks(
         &self,
         index: usize,
         geo: &ChunkGeometry,
-        new_dims: &[u64],
+        cut: &Cut<'_>,
         collect_refs: bool,
     ) -> IoResult<(Vec<Vec<u64>>, Vec<u8>)> {
         let ds = self.ds(index);
@@ -24422,11 +24732,11 @@ impl Hdf5Writer {
         let mut straddlers = Vec::new();
         let mut dead_refs = Vec::new();
         let bt1 = m.btree_v1.as_mut().unwrap();
-        bt1.unflushed = true;
+        bt1.unflushed |= !cut.is_trial();
         let records = std::mem::take(&mut bt1.records);
         let mut kept = Vec::with_capacity(records.len());
         for r in records {
-            if chunk_outside_extent(&r.scaled, &geo.chunk_dims, new_dims) {
+            if cut.drops(geo, &r.scaled) && !cut.is_trial() {
                 if collect_refs {
                     if let Some(b) =
                         ChunkRecord::from((r.address, r.nbytes as u64, r.filter_mask)).stored()
@@ -24439,7 +24749,7 @@ impl Hdf5Writer {
                 }
                 self.free_chunk(&ds, r.address, r.nbytes as u64, named);
             } else {
-                if chunk_straddles_extent(&r.scaled, &geo.chunk_dims, new_dims) {
+                if cut.splits(geo, &r.scaled) {
                     straddlers.push(r.scaled.clone());
                 }
                 kept.push(r);
@@ -26164,6 +26474,11 @@ impl Hdf5Writer {
     fn store_content(&mut self, sync: bool) -> IoResult<()> {
         // Flush any partial append buffers before finalizing.
         let mut stored = self.flush_append_buffers();
+        for i in 0..self.dataset_count() {
+            if !self.ds(i).lock().life.freed() {
+                stored = stored.and(self.finish_shrink(&self.ds(i)));
+            }
+        }
         stored = stored.and(self.flush_chunk_caches());
 
         // A SWMR session (`finalize_for_swmr` already ran, so

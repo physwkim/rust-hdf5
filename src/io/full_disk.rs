@@ -16,6 +16,8 @@ const BLOCK: u64 = 64;
 
 struct Disk {
     free: usize,
+    /// Where a file not written yet has none: see [`punch`].
+    holes: Vec<std::ops::Range<u64>>,
     /// By device and inode.
     files: HashMap<(u64, u64), HashSet<u64>>,
 }
@@ -23,6 +25,8 @@ struct Disk {
 thread_local! {
     static DISK: RefCell<Option<Disk>> = const { RefCell::new(None) };
     static DIRECT: Cell<bool> = const { Cell::new(false) };
+    static UNCACHED: Cell<bool> = const { Cell::new(false) };
+    static READS: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 /// Leave this thread's writes `blocks` more blocks than the files it writes
@@ -34,8 +38,23 @@ pub(crate) fn leave(blocks: usize) {
         None => {
             *d = Some(Disk {
                 free: blocks,
+                holes: Vec::new(),
                 files: HashMap::new(),
             })
+        }
+    });
+}
+
+/// The files have no blocks in `hole`, as if it had been written past and
+/// never written.
+fn punch(hole: std::ops::Range<u64>) {
+    let hole = hole.start.div_ceil(BLOCK)..hole.end / BLOCK;
+    DISK.with_borrow_mut(|d| {
+        if let Some(d) = d {
+            for held in d.files.values_mut() {
+                held.retain(|b| !hole.contains(b));
+            }
+            d.holes.push(hole);
         }
     });
 }
@@ -50,10 +69,38 @@ pub(super) fn direct() -> bool {
     DIRECT.get()
 }
 
+/// Until [`unlimited`], no chunk this thread writes is small enough for the
+/// chunk cache.
+fn write_uncached() {
+    UNCACHED.set(true);
+}
+
+pub(super) fn uncached() -> bool {
+    UNCACHED.get()
+}
+
+/// Of this thread's next reads all but the first `reads` fail, with an error
+/// that says nothing of the file.
+fn leave_reads(reads: usize) {
+    READS.set(Some(reads));
+}
+
+pub(super) fn admit_read() -> std::io::Result<()> {
+    match READS.get() {
+        Some(0) => Err(Error::other("the read failed (test)")),
+        left => {
+            READS.set(left.map(|n| n - 1));
+            Ok(())
+        }
+    }
+}
+
 /// End the limit.
 pub(crate) fn unlimited() {
     DISK.set(None);
+    READS.set(None);
     DIRECT.set(false);
+    UNCACHED.set(false);
 }
 
 fn blocks_of<'d>(disk: &'d mut Disk, file: &File) -> std::io::Result<&'d mut HashSet<u64>> {
@@ -61,7 +108,12 @@ fn blocks_of<'d>(disk: &'d mut Disk, file: &File) -> std::io::Result<&'d mut Has
     Ok(disk
         .files
         .entry((meta.dev(), meta.ino()))
-        .or_insert_with(|| (0..meta.len().div_ceil(BLOCK)).collect()))
+        .or_insert_with(|| {
+            let blocks = 0..meta.len().div_ceil(BLOCK);
+            blocks
+                .filter(|b| !disk.holes.iter().any(|hole| hole.contains(b)))
+                .collect()
+        }))
 }
 
 /// How many of the `len` bytes at `offset` the disk takes.
@@ -109,10 +161,13 @@ pub(super) fn full() -> Error {
 mod tests {
     use super::*;
     use crate::file::H5File;
+    use crate::format::checksum::checksum_metadata;
+    use crate::format::global_heap::{decode_vlen_reference, vlen_reference_size};
     use crate::format::messages::attribute::AttributeMessage;
     use crate::format::messages::dataspace::DataspaceMessage;
     use crate::format::messages::datatype::DatatypeMessage;
-    use crate::format::messages::filter::FilterPipeline;
+    use crate::format::messages::fill_value::ALLOC_TIME_EARLY;
+    use crate::format::messages::filter::{apply_filters, FilterPipeline};
     use crate::format::messages::superblock_ext::FileSpaceStrategy;
     use crate::format::messages::virtual_mapping::VirtualMapping;
     use crate::format::reference::ReferenceTarget;
@@ -120,9 +175,9 @@ mod tests {
     use crate::format::LibverBound;
     #[cfg(not(feature = "threadsafe"))]
     use crate::io::file_handle::FileHandle;
-    use crate::io::reader::{FileAttr, Hdf5Reader};
+    use crate::io::reader::{read_heap_collection_from, FileAttr, Hdf5Reader};
     use crate::io::swmr::SwmrWriter;
-    use crate::io::writer::{AttrTarget, FileCreateOptions, FileSpaceConfig, Hdf5Writer};
+    use crate::io::writer::{AttrTarget, FileCreateOptions, FileSpaceConfig, Hdf5Writer, Writes};
     use crate::io::IoResult;
     use std::path::{Path, PathBuf};
 
@@ -909,20 +964,720 @@ mod tests {
                 w.write_chunk_at_coords(at(w, "edge"), &c, &noise(c[0] * 2 + c[1], 900))
             });
         }
+        steps.add("create early edge", |w| {
+            let (dims, max, chunk) = ([40, 40], [MAX, 400], [30, 30]);
+            let kind = u8_type();
+            let i = w.create_chunked_dataset_with_pipeline(
+                "early edge",
+                kind,
+                &dims,
+                &max,
+                &chunk,
+                deflate(),
+            )?;
+            w.set_dont_filter_partial_chunks(i);
+            Ok(())
+        });
+        steps.add("allocate early edge", |w| {
+            w.allocate_dataset_early(at(w, "early edge"))
+        });
         for to in [700, 150, 400] {
             steps.add(&format!("early to {to}"), move |w| {
                 w.set_dataset_extent(at(w, "early"), &[to])
             });
         }
         for to in [[60, 60], [70, 45], [30, 60], [90, 90]] {
-            steps.add(&format!("edge to {to:?}"), move |w| {
-                w.set_dataset_extent(at(w, "edge"), &to)
-            });
+            for name in ["edge", "early edge"] {
+                steps.add(&format!("{name} to {to:?}"), move |w| {
+                    w.set_dataset_extent(at(w, name), &to)
+                });
+            }
         }
         // The order in which chunks take a hole may differ.
         check_steps_by("extent", latest, steps, |path| {
-            ["early", "edge"].map(|name| read(path, name))
+            ["early", "edge", "early edge"].map(|name| read(path, name))
         });
+    }
+
+    type Create = fn(&Path) -> Hdf5Writer;
+    type Define = fn(&Hdf5Writer) -> IoResult<usize>;
+
+    /// A 90 by 90 dataset "d" of nine chunks under each index that drops some.
+    fn nine_chunks() -> [(&'static str, Create, Define); 4] {
+        [
+            ("extensible array", latest, |w| {
+                let (dims, max, chunk) = ([90, 90], [MAX, 90], [30, 30]);
+                w.create_chunked_dataset_with_pipeline(
+                    "d",
+                    u8_type(),
+                    &dims,
+                    &max,
+                    &chunk,
+                    deflate(),
+                )
+            }),
+            ("fixed array", latest, |w| {
+                let (dims, chunk) = ([90, 90], [30, 30]);
+                w.create_fixed_array_dataset_with_pipeline("d", u8_type(), &dims, &chunk, deflate())
+            }),
+            ("btree v2", latest, |w| {
+                let (dims, max, chunk) = ([90, 90], [MAX, MAX], [30, 30]);
+                w.create_btree_v2_dataset_with_pipeline(
+                    "d",
+                    u8_type(),
+                    &dims,
+                    &max,
+                    &chunk,
+                    deflate(),
+                )
+            }),
+            ("btree v1", classic, |w| {
+                let (dims, max, chunk) = ([90, 90], [MAX, 90], [30, 30]);
+                w.create_btree_v1_dataset("d", u8_type(), &dims, &max, &chunk, Some(deflate()))
+            }),
+        ]
+    }
+
+    /// What [`fill_nine_chunks`] writes at row `r`, column `c`.
+    fn chunk_value(r: u64, c: u64) -> u8 {
+        (r / 30 * 3 + c / 30 + 1) as u8
+    }
+
+    fn fill_nine_chunks(w: &Hdf5Writer, i: usize) {
+        for (r, c) in (0..3).flat_map(|r| (0..3).map(move |c| (r, c))) {
+            w.write_chunk_at_coords(i, &[r, c], &[chunk_value(r * 30, c * 30); 900])
+                .unwrap();
+        }
+        w.flush_dataset(i).unwrap();
+    }
+
+    /// A shrink answered with an error shows each row the extent keeps as it
+    /// was, not as fill, and made again it cuts what it was to cut.
+    #[test]
+    fn a_refused_shrink_shows_no_row_it_cut() {
+        let mut refused = 0;
+        for (kind, create, define) in nine_chunks() {
+            for skip_partial in [true, false] {
+                if skip_partial && kind == "btree v1" {
+                    continue;
+                }
+                for to in [[45, 90], [45, 45], [90, 20], [60, 70]] {
+                    for again in [false, true] {
+                        for room in 0.. {
+                            let what = format!(
+                                "{kind}, {skip_partial}, to {to:?} with {room} blocks, {again}"
+                            );
+                            let dir = TmpDir::new("shrink");
+                            let w = create(&dir.file());
+                            let i = define(&w).unwrap();
+                            if skip_partial {
+                                w.set_dont_filter_partial_chunks(i);
+                            }
+                            fill_nine_chunks(&w, i);
+                            write_direct();
+                            leave(room);
+                            let shrunk = w.set_dataset_extent(i, &to);
+                            unlimited();
+                            if again {
+                                w.set_dataset_extent(i, &to).unwrap();
+                                w.set_dataset_extent(i, &[90, 90]).unwrap();
+                            }
+                            w.close().unwrap();
+                            let r = Hdf5Reader::open(&dir.file()).unwrap();
+                            let dims = r.dataset_shape("d").unwrap();
+                            let got = r.read_dataset_raw("d").unwrap();
+                            for (at, &v) in got.iter().enumerate() {
+                                let (r, c) = (at as u64 / dims[1], at as u64 % dims[1]);
+                                let cut = again && (r >= to[0] || c >= to[1]);
+                                let want = if cut { 0 } else { chunk_value(r, c) };
+                                assert_eq!(v, want, "{what}: row {r}, column {c} of {dims:?}");
+                            }
+                            if shrunk.is_ok() {
+                                assert_eq!(dims, if again { [90, 90] } else { to }, "{what}");
+                                break;
+                            }
+                            refused += 1;
+                        }
+                    }
+                }
+            }
+        }
+        assert!(refused > 0);
+    }
+
+    /// What a refused shrink left in the chunks past the extent is gone before
+    /// the extent, or a chunk written past it, gets there again.
+    #[test]
+    fn a_refused_shrink_is_finished_before_the_extent_grows() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Next {
+            Again,
+            Grow,
+            Chunk,
+            Reopen,
+        }
+        let mut refused = 0;
+        let kinds = nine_chunks().into_iter();
+        for ((kind, create, define), skip_partial) in kinds.flat_map(|k| [(k, false), (k, true)]) {
+            if skip_partial && kind == "btree v1" {
+                continue;
+            }
+            for to in [[45, 90], [60, 90], [90, 20]] {
+                for next in [Next::Again, Next::Grow, Next::Chunk, Next::Reopen] {
+                    for room in 0.. {
+                        let what = format!(
+                            "{kind}, {skip_partial}, to {to:?} with {room} blocks, then {next:?}"
+                        );
+                        let dir = TmpDir::new("unfinished");
+                        write_direct();
+                        write_uncached();
+                        let mut w = create(&dir.file());
+                        let mut i = define(&w).unwrap();
+                        if skip_partial {
+                            w.set_dont_filter_partial_chunks(i);
+                        }
+                        fill_nine_chunks(&w, i);
+                        leave(room);
+                        // Every block is written anew.
+                        punch(0..u64::MAX);
+                        let shrunk = w.set_dataset_extent(i, &to);
+                        DISK.set(None);
+                        let mut kept = w.dataset_dims(i);
+                        match next {
+                            Next::Again => {
+                                w.set_dataset_extent(i, &to).unwrap();
+                                kept = to.to_vec();
+                            }
+                            Next::Grow => {}
+                            Next::Chunk => {
+                                let cell = w.ds(i);
+                                let op = w.write_op(&cell, Writes::Elements).unwrap();
+                                w.write_chunk_at_coords(i, &[2, 1], &[99; 900]).unwrap();
+                                w.extend_dataset_inner(&op, &[90, 90]).unwrap();
+                            }
+                            Next::Reopen => {
+                                w.close().unwrap();
+                                w = Hdf5Writer::open_append(&dir.file()).unwrap();
+                                i = at(&w, "d");
+                            }
+                        }
+                        w.set_dataset_extent(i, &[90, 90]).unwrap();
+                        w.close().unwrap();
+                        let got = read(&dir.file(), "d");
+                        for (at, &v) in got.iter().enumerate() {
+                            let (r, c) = (at as u64 / 90, at as u64 % 90);
+                            let want = if next == Next::Chunk && r >= 60 && (30..60).contains(&c) {
+                                99
+                            } else if r < kept[0] && c < kept[1] {
+                                chunk_value(r, c)
+                            } else {
+                                0
+                            };
+                            assert_eq!(v, want, "{what}: row {r}, column {c}");
+                        }
+                        if shrunk.is_ok() {
+                            break;
+                        }
+                        refused += 1;
+                    }
+                }
+            }
+        }
+        assert!(refused > 0);
+    }
+
+    /// A read that fails refuses the shrink with nothing changed, or breaks it
+    /// off, and it is finished as one the disk had no room for.
+    #[test]
+    fn a_shrink_a_read_failed_is_finished_before_the_extent_grows() {
+        for uncached in [false, true] {
+            for (kind, create, define) in nine_chunks() {
+                let (mut refused, mut broken) = (0, 0);
+                for reads in 0.. {
+                    let what = format!("{kind}, uncached: {uncached}, {reads} reads");
+                    let dir = TmpDir::new("failed-read");
+                    write_direct();
+                    let mut w = create(&dir.file());
+                    let mut i = define(&w).unwrap();
+                    fill_nine_chunks(&w, i);
+                    w.close().unwrap();
+                    if uncached {
+                        write_uncached();
+                    }
+                    w = Hdf5Writer::open_append(&dir.file()).unwrap();
+                    i = at(&w, "d");
+                    leave_reads(reads);
+                    let shrunk = w.set_dataset_extent(i, &[45, 90]);
+                    let kept = w.dataset_dims(i)[0];
+                    if shrunk.is_err() {
+                        let again = w.set_dataset_extent(i, &[90, 90]);
+                        assert_eq!(again.is_ok(), kept == 90, "{what}");
+                    }
+                    READS.set(None);
+                    w.set_dataset_extent(i, &[90, 90]).unwrap();
+                    w.close().unwrap();
+                    for (at, &v) in read(&dir.file(), "d").iter().enumerate() {
+                        let (r, c) = (at as u64 / 90, at as u64 % 90);
+                        let want = if r < kept { chunk_value(r, c) } else { 0 };
+                        assert_eq!(v, want, "{what}: row {r}, column {c}");
+                    }
+                    if shrunk.is_ok() {
+                        break;
+                    }
+                    refused += usize::from(kept == 90);
+                    broken += usize::from(kept < 90);
+                }
+                assert!(refused > 0 && broken > 0, "{kind}: {refused} {broken}");
+            }
+        }
+    }
+
+    /// Has the first bytes of the stored block of `value` not decode.
+    fn damage_chunk(w: &mut Hdf5Writer, path: &Path, value: u8) {
+        let stored = apply_filters(&deflate(), &[value; 900]).unwrap();
+        let file = std::fs::read(path).unwrap();
+        let addr = file.windows(stored.len()).position(|b| b == stored);
+        w.handle().write_at(addr.unwrap() as u64, &[0; 8]).unwrap();
+    }
+
+    /// A chunk that does not decode does not refuse the shrink that drops it.
+    #[test]
+    fn a_shrink_past_an_unreadable_chunk_drops_it() {
+        for (kind, create, define) in nine_chunks() {
+            let dir = TmpDir::new("unreadable-past");
+            write_uncached();
+            let mut w = create(&dir.file());
+            let i = define(&w).unwrap();
+            if kind != "btree v1" {
+                w.set_dont_filter_partial_chunks(i);
+            }
+            fill_nine_chunks(&w, i);
+            damage_chunk(&mut w, &dir.file(), chunk_value(60, 0));
+            w.set_dataset_extent(i, &[60, 90])
+                .unwrap_or_else(|e| panic!("{kind}: {e}"));
+            w.close().unwrap();
+            let got = read(&dir.file(), "d");
+            assert_eq!(got.len(), 60 * 90, "{kind}");
+            assert_eq!(got[59 * 90 + 89], chunk_value(59, 89), "{kind}");
+        }
+    }
+
+    /// A chunk that does not decode refuses the shrink that goes through it
+    /// with nothing changed, and nothing after that.
+    #[test]
+    fn a_shrink_through_an_unreadable_chunk_changes_nothing() {
+        let kinds = nine_chunks().into_iter();
+        for ((kind, create, define), skip_partial) in kinds.flat_map(|k| [(k, false), (k, true)]) {
+            if skip_partial && kind == "btree v1" {
+                continue;
+            }
+            for bad in [0, 1] {
+                let what = format!("{kind}, {skip_partial}, chunk {bad}");
+                let dir = TmpDir::new("unreadable");
+                write_uncached();
+                let mut w = create(&dir.file());
+                let i = define(&w).unwrap();
+                if skip_partial {
+                    w.set_dont_filter_partial_chunks(i);
+                }
+                fill_nine_chunks(&w, i);
+                damage_chunk(&mut w, &dir.file(), chunk_value(30, bad * 30));
+                w.set_dataset_extent(i, &[45, 90]).unwrap_err();
+                assert_eq!(w.dataset_dims(i), [90, 90], "{what}");
+                for (chunk, value) in [([0, 0], 7), ([1, bad], 8)] {
+                    let cell = w.ds(i);
+                    let _op = w.write_op(&cell, Writes::Elements).unwrap();
+                    w.write_chunk_at_coords(i, &chunk, &[value; 900]).unwrap();
+                }
+                w.close().unwrap_or_else(|e| panic!("{what}: {e}"));
+                for (at, &v) in read(&dir.file(), "d").iter().enumerate() {
+                    let (r, c) = (at as u64 / 90, at as u64 % 90);
+                    let want = match [r / 30, c / 30] {
+                        [0, 0] => 7,
+                        chunk if chunk == [1, bad] => 8,
+                        _ => chunk_value(r, c),
+                    };
+                    assert_eq!(v, want, "{what}: row {r}, column {c}");
+                }
+            }
+        }
+    }
+
+    fn without_encoder() -> FilterPipeline {
+        let mut unknown = deflate();
+        unknown.filters[0].id = 40000;
+        unknown.filters[0].flags = 0;
+        unknown
+    }
+
+    /// A cached chunk that stays, whose index block is damaged, refuses the
+    /// shrink that needs its room in the cache before a chunk is dropped.
+    #[test]
+    fn a_shrink_that_evicts_past_a_damaged_index_changes_nothing() {
+        // Two of them are more than the cache holds.
+        const CHUNK: u64 = 600_000;
+        const CHUNKS: u64 = 41;
+        let dir = TmpDir::new("damaged-evict");
+        let w = latest(&dir.file());
+        let i = w
+            .create_chunked_dataset_with_pipeline(
+                "d",
+                u8_type(),
+                &[CHUNK * CHUNKS],
+                &[MAX],
+                &[CHUNK],
+                deflate(),
+            )
+            .unwrap();
+        for c in 0..CHUNKS {
+            w.write_chunk_at_coords(i, &[c], &vec![c as u8 + 1; CHUNK as usize])
+                .unwrap();
+        }
+        w.close().unwrap();
+        // The first data block names chunks 4 to 19.
+        let mut file = std::fs::read(dir.file()).unwrap();
+        let block = file.windows(4).position(|b| b == b"EADB").unwrap();
+        file[block + 20] ^= 1;
+        std::fs::write(dir.file(), file).unwrap();
+        let w = Hdf5Writer::open_append(&dir.file()).unwrap();
+        let i = at(&w, "d");
+        w.write_slice(i, &[10 * CHUNK], &[CHUNK], &vec![99; CHUNK as usize])
+            .unwrap();
+        w.set_dataset_extent(i, &[25 * CHUNK + 1]).unwrap_err();
+        assert_eq!(w.dataset_dims(i), [CHUNK * CHUNKS]);
+        for (c, value) in [(10, 99), (25, 26), (40, 41)] {
+            let got = w.read_chunk_at_coords(i, &[c]).unwrap().unwrap();
+            assert!(got.iter().all(|&v| v == value), "chunk {c}");
+        }
+    }
+
+    /// A shrink makes room for a cached chunk the full disk does not take.
+    #[test]
+    fn a_shrink_goes_on_with_a_cached_chunk_the_disk_has_no_room_for() {
+        for (kind, create, define) in nine_chunks() {
+            let dir = TmpDir::new("shrink-room");
+            unlimited();
+            let w = create(&dir.file());
+            let i = define(&w).unwrap();
+            fill_nine_chunks(&w, i);
+            w.flush_dataset(i).unwrap();
+            let new = noise(3, 900);
+            w.write_slice(i, &[0, 0], &[30, 30], &new).unwrap();
+            leave(0);
+            w.set_dataset_extent(i, &[30, 90])
+                .unwrap_or_else(|e| panic!("{kind}: {e}"));
+            unlimited();
+            w.close().unwrap();
+            let got = read(&dir.file(), "d");
+            assert_eq!(got.len(), 30 * 90, "{kind}");
+            for r in 0..30 {
+                assert_eq!(got[r * 90..][..30], new[r * 30..][..30], "{kind}: row {r}");
+                assert_eq!(got[r * 90 + 30], chunk_value(r as u64, 30), "{kind}");
+            }
+        }
+    }
+
+    /// Of the chunks a shrink drops, only those stored cost it time.
+    #[test]
+    fn a_shrink_of_a_sparse_extent_visits_only_the_chunks_that_stay() {
+        let dir = TmpDir::new("sparse");
+        let (kind, create, define) = nine_chunks()[2];
+        assert_eq!(kind, "btree v2");
+        let w = create(&dir.file());
+        let i = define(&w).unwrap();
+        w.set_dont_filter_partial_chunks(i);
+        w.write_chunk_at_coords(i, &[0, 0], &[5; 900]).unwrap();
+        w.ds(i).lock().dataspace.dims = vec![30_000_000; 2];
+        w.set_dataset_extent(i, &[30, 20]).unwrap();
+        w.close().unwrap();
+        assert_eq!(read(&dir.file(), "d"), [5; 600]);
+    }
+
+    /// A filter this build has no encoder for refuses the shrink that has to
+    /// store through it, a chunk it cuts through or the fill of an early
+    /// allocation, with nothing changed, and nothing after that.
+    #[test]
+    fn a_shrink_without_an_encoder_changes_nothing() {
+        for (to, early) in [([45, 90], false), ([60, 90], true)] {
+            let dir = TmpDir::new("encoder");
+            write_uncached();
+            let (kind, create, define) = nine_chunks()[2];
+            assert_eq!(kind, "btree v2");
+            let w = create(&dir.file());
+            let i = define(&w).unwrap();
+            w.ds(i).lock().filter_pipeline = Some(without_encoder());
+            if early {
+                w.ds(i).lock().alloc_time = Some(ALLOC_TIME_EARLY);
+            }
+            let write = |coords: [u64; 2], value: u8| {
+                let cell = w.ds(i);
+                let _op = w.write_op(&cell, Writes::Stored)?;
+                w.write_compressed_chunk_btree_v2_inner(i, &coords, &[value; 900], 1)
+            };
+            for r in 0..3 {
+                write([r, 0], r as u8 + 1).unwrap();
+            }
+            w.set_dataset_extent(i, &to).unwrap_err();
+            write([0, 0], 7).unwrap();
+            w.close().unwrap();
+            let got = read(&dir.file(), "d");
+            let row = |r: usize| got[r * 90];
+            let rows = (got.len(), row(0), row(59), row(89));
+            assert_eq!(rows, (90 * 90, 7, 2, 3), "to {to:?}");
+        }
+    }
+
+    /// The same for a chunk that stays, written in the chunk cache.
+    #[test]
+    fn a_shrink_with_a_cached_chunk_without_an_encoder_changes_nothing() {
+        let dir = TmpDir::new("encoder-cached");
+        let (_, create, define) = nine_chunks()[2];
+        let w = create(&dir.file());
+        let i = define(&w).unwrap();
+        fill_nine_chunks(&w, i);
+        w.flush_dataset(i).unwrap();
+        w.write_slice(i, &[0, 0], &[30, 30], &[7; 900]).unwrap();
+        let pipeline = w.ds(i).lock().filter_pipeline.replace(without_encoder());
+        w.set_dataset_extent(i, &[60, 90]).unwrap_err();
+        w.ds(i).lock().filter_pipeline = pipeline;
+        w.close().unwrap();
+        let got = read(&dir.file(), "d");
+        assert_eq!((got.len(), got[0]), (90 * 90, 7));
+        assert_eq!(got[89 * 90], chunk_value(89, 0));
+    }
+
+    /// The same for a chunk that another dimension, growing, fills up.
+    #[test]
+    fn a_shrink_that_fills_up_a_chunk_without_an_encoder_changes_nothing() {
+        let dir = TmpDir::new("encoder-edge");
+        write_uncached();
+        let (kind, create, define) = nine_chunks()[2];
+        assert_eq!(kind, "btree v2");
+        let w = create(&dir.file());
+        let i = define(&w).unwrap();
+        w.set_dont_filter_partial_chunks(i);
+        w.set_dataset_extent(i, &[90, 80]).unwrap();
+        w.write_chunk_at_coords(i, &[0, 2], &[5; 900]).unwrap();
+        w.ds(i).lock().filter_pipeline = Some(without_encoder());
+        w.set_dataset_extent(i, &[60, 90]).unwrap_err();
+        assert_eq!(w.dataset_dims(i), [90, 80]);
+        w.write_op(&w.ds(i), Writes::Stored).map(drop).unwrap();
+        w.close().unwrap();
+        let got = read(&dir.file(), "d");
+        assert_eq!(got.len(), 90 * 80);
+        assert_eq!(got.iter().filter(|&&v| v == 5).count(), 30 * 20);
+    }
+
+    /// A damaged index block refuses the shrink that goes through it with
+    /// nothing changed, in the file or in the chunk cache, and nothing after
+    /// that.
+    #[test]
+    fn a_shrink_through_a_damaged_index_changes_nothing() {
+        // The index block names chunks 0 to 3, its first data block 4 to 19.
+        const CHUNKS: u64 = 41;
+        for (skip_partial, dirty) in [(false, 30), (true, 30), (false, 10), (true, 10)] {
+            let what = format!("skip partial: {skip_partial}, dirty: {dirty}");
+            let dir = TmpDir::new("damaged-index");
+            let w = latest(&dir.file());
+            let (dims, u8s) = ([96 * CHUNKS - 56], u8_type());
+            let i = w
+                .create_chunked_dataset_with_pipeline("d", u8s, &dims, &[MAX], &[96], deflate())
+                .unwrap();
+            if skip_partial {
+                w.set_dont_filter_partial_chunks(i);
+            }
+            for c in 0..CHUNKS {
+                w.write_chunk_at_coords(i, &[c], &noise(c, 96)).unwrap();
+            }
+            w.close().unwrap();
+            let mut before = read(&dir.file(), "d");
+            let flip = || {
+                let mut file = std::fs::read(dir.file()).unwrap();
+                let block = file.windows(4).position(|b| b == b"EADB").unwrap();
+                file[block + 20] ^= 1;
+                std::fs::write(dir.file(), file).unwrap();
+            };
+            flip();
+            let w = Hdf5Writer::open_append(&dir.file()).unwrap();
+            let i = at(&w, "d");
+            // In the cache: two chunks the walk drops before it gets to the
+            // damaged block, one of them stored, and one in or behind it.
+            for c in [1, 2, dirty] {
+                let new = noise(c + 50, 96);
+                w.write_slice(i, &[c * 96], &[96], &new).unwrap();
+                if c == 1 {
+                    w.flush_dataset(i).unwrap();
+                }
+                if c != 10 {
+                    before[c as usize * 96..][..96].copy_from_slice(&new);
+                }
+            }
+            w.set_dataset_extent(i, &[50]).unwrap_err();
+            assert_eq!(w.dataset_dims(i), dims, "{what}");
+            for c in [1, 2] {
+                let got = w.read_chunk_at_coords(i, &[c]).unwrap().unwrap();
+                assert_eq!(got, before[c as usize * 96..][..96], "{what}: chunk {c}");
+            }
+            for value in [7, 8] {
+                let cell = w.ds(i);
+                let _op = w.write_op(&cell, Writes::Elements).unwrap();
+                w.write_chunk_at_coords(i, &[0], &[value; 96]).unwrap();
+            }
+            assert_eq!(w.close().is_ok(), dirty != 10, "{what}");
+            flip();
+            before[..96].fill(8);
+            let got = read(&dir.file(), "d");
+            for (c, (got, want)) in got.chunks(96).zip(before.chunks(96)).enumerate() {
+                assert_eq!(got, want, "{what}: chunk {c}");
+            }
+        }
+    }
+
+    /// A chunk that names no place in the file refuses the shrink that goes
+    /// through it with nothing changed: the other chunks at the edge keep
+    /// their rows and their form.
+    #[test]
+    fn a_shrink_through_a_misplaced_edge_chunk_changes_nothing() {
+        let dir = TmpDir::new("edge-form");
+        let made = dir.0.join("made.h5");
+        let w = latest(&made);
+        let (dims, max, chunk) = ([60, 50], [MAX, 50], [30, 30]);
+        let i = w
+            .create_chunked_dataset_with_pipeline("d", u8_type(), &dims, &max, &chunk, deflate())
+            .unwrap();
+        w.set_dont_filter_partial_chunks(i);
+        for (r, c) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+            let value = chunk_value(30 * r, 30 * c);
+            w.write_chunk_at_coords(i, &[r, c], &[value; 900]).unwrap();
+        }
+        w.close().unwrap();
+        // The last chunk, partial under either extent, goes past the file: its
+        // address in the index block, before three bytes of size and a mask.
+        let mut file = std::fs::read(&made).unwrap();
+        let block = file.windows(4).position(|b| b == b"EAIB").unwrap();
+        let sum = |file: &[u8], end: usize| checksum_metadata(&file[block..end]).to_le_bytes();
+        let entry = block + 14 + 3 * 15;
+        let end = (entry..)
+            .find(|&end| file[end..end + 4] == sum(&file, end))
+            .unwrap();
+        assert_eq!(file[entry + 8..entry + 15], [0x84, 3, 0, 0, 0, 0, 0]);
+        file[entry + 5] = 1;
+        let new = sum(&file, end);
+        file[end..end + 4].copy_from_slice(&new);
+        std::fs::write(&made, file).unwrap();
+
+        for (write_next, cached) in [(true, false), (false, false), (true, true), (false, true)] {
+            let what = format!("write next: {write_next}, cached: {cached}");
+            unlimited();
+            std::fs::copy(&made, dir.file()).unwrap();
+            let w = Hdf5Writer::open_append(&dir.file()).unwrap();
+            let i = at(&w, "d");
+            if !cached {
+                write_uncached();
+            }
+            w.set_dataset_extent(i, &[45, 50]).unwrap_err();
+            assert_eq!(w.dataset_dims(i), dims, "{what}");
+            if write_next {
+                w.write_op(&w.ds(i), Writes::Elements).map(drop).unwrap();
+            }
+            w.close().unwrap_or_else(|e| panic!("{what}: {e}"));
+            let r = Hdf5Reader::open(&dir.file()).unwrap();
+            assert_eq!(r.dataset_shape("d").unwrap(), dims, "{what}");
+            let got = r.read_slice("d", &[0, 0], &[60, 30]).unwrap();
+            assert_eq!(got[..900], [chunk_value(0, 0); 900], "{what}");
+            assert_eq!(got[900..], [chunk_value(30, 0); 900], "{what}");
+        }
+    }
+
+    /// The heap objects the variable-length elements of `chunk` name that
+    /// are there.
+    fn heap_objects(w: &mut Hdf5Writer, chunk: &[u8]) -> Vec<(u64, u16)> {
+        let ctx = *w.ctx();
+        let size = vlen_reference_size(&ctx);
+        let named = chunk.chunks_exact(size).filter_map(|r| {
+            let (_, addr, index) = decode_vlen_reference(r, &ctx).unwrap();
+            (addr != 0).then_some((addr, index as u16))
+        });
+        let handle = w.handle();
+        let there = |&(addr, index): &(u64, u16)| {
+            let heap = read_heap_collection_from(handle, &ctx, addr).unwrap();
+            heap.0.get_object(index).is_some()
+        };
+        named.filter(there).collect()
+    }
+
+    /// Finished later, a shrink frees the strings of the chunks it drops,
+    /// which are filtered as they were under the extent it started from.
+    #[test]
+    fn a_shrink_finished_later_frees_the_strings_it_cuts() {
+        let dir = TmpDir::new("cut-strings");
+        write_direct();
+        let mut w = latest(&dir.file());
+        let i = (w.create_appendable_vlen_string_dataset("d", 2, Some(deflate()))).unwrap();
+        w.set_dont_filter_partial_chunks(i);
+        let all: Vec<String> = (0..40).map(|n| format!("string {n}")).collect();
+        w.append_vlen_strings(i, &strs(&all)).unwrap();
+        w.flush_dataset(i).unwrap();
+        let mut refs = Vec::new();
+        for c in 0..20 {
+            refs.extend(w.read_chunk_at_coords(i, &[c]).unwrap().unwrap());
+        }
+        assert_eq!(heap_objects(&mut w, &refs).len(), 40);
+        leave(0);
+        punch(0..u64::MAX);
+        w.set_dataset_extent(i, &[9]).unwrap_err();
+        DISK.set(None);
+        w.set_dataset_extent(i, &[9]).unwrap();
+        let kept = refs.len() / 40 * 9;
+        assert_eq!(heap_objects(&mut w, &refs[..kept]).len(), 9);
+        assert_eq!(heap_objects(&mut w, &refs[kept..]), []);
+        w.append_vlen_strings(i, &["another"]).unwrap();
+        w.close().unwrap();
+        let mut want = all[..9].to_vec();
+        want.push("another".into());
+        let r = Hdf5Reader::open(&dir.file()).unwrap();
+        assert_eq!(r.read_vlen_strings("d").unwrap(), want);
+    }
+
+    /// A shrink frees a cut string only once no stored chunk names it, so
+    /// that finishing it later frees no string that took its place.
+    #[test]
+    fn a_shrink_finished_later_frees_no_other_string() {
+        const CHUNK: u64 = 1 << 15;
+        const CHUNKS: u64 = 12;
+        let dir = TmpDir::new("other-strings");
+        write_direct();
+        let w = latest(&dir.file());
+        // More than the chunk cache holds, and the last string of the heap, whose
+        // place the next one takes, in the chunk it evicts first.
+        let dims = [2, CHUNKS * CHUNK];
+        let kind = DatatypeMessage::vlen_string_utf8();
+        let i = (w.create_chunked_dataset("d", kind, &dims, &[MAX, dims[1]], &[2, CHUNK])).unwrap();
+        for c in (0..CHUNKS).rev() {
+            for row in 0..2 {
+                let string = format!("row {row} of {c}");
+                w.write_vlen_strings_slice_nd(i, &[row, c * CHUNK], &[1, 1], &[&string])
+                    .unwrap();
+            }
+        }
+        w.flush_dataset(i).unwrap();
+        // Room to write the heap anew, but no chunk.
+        leave(1000);
+        punch(0..u64::MAX);
+        w.set_dataset_extent(i, &[1, dims[1]]).unwrap_err();
+        DISK.set(None);
+        let others: Vec<String> = (0..CHUNKS).map(|c| format!("other {c}")).collect();
+        w.create_vlen_string_dataset("others", &strs(&others), &[CHUNKS], 1)
+            .unwrap();
+        w.set_dataset_extent(i, &dims).unwrap();
+        w.close().unwrap();
+        let r = Hdf5Reader::open(&dir.file()).unwrap();
+        assert_eq!(r.read_vlen_strings("others").unwrap(), others);
+        let got = r.read_vlen_strings("d").unwrap();
+        for c in 0..CHUNKS {
+            assert_eq!(got[(c * CHUNK) as usize], format!("row 0 of {c}"));
+            assert_eq!(got[(dims[1] + c * CHUNK) as usize], "");
+        }
     }
 
     /// A create that writes elements leaves no dataset when it is refused.
