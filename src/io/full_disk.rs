@@ -199,6 +199,8 @@ mod tests {
     use crate::swmr::SwmrFileWriter;
     use std::path::{Path, PathBuf};
 
+    mod generated;
+
     struct TmpDir(PathBuf);
 
     impl TmpDir {
