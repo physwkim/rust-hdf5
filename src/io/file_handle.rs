@@ -165,6 +165,8 @@ pub struct FileHandle {
     /// empties `pending`, and never set again: so that stays empty from then
     /// on, and every write is in the file before the next is issued.
     accumulate: bool,
+    /// Set by [`order_writes`](Self::order_writes).
+    order: Option<Mutex<Order>>,
     /// False for files opened read-only; [`write_at`](Self::write_at) then
     /// errors instead of attempting a write.
     writable: bool,
@@ -1004,6 +1006,7 @@ impl FileHandle {
             source: ReadSource::Pread,
             pending: Arc::new(Pending::new()),
             accumulate: true,
+            order: None,
             writable,
             failure: Arc::default(),
             lock_policy,
@@ -1203,9 +1206,97 @@ impl FileHandle {
     /// but only together with taking the SWMR flag back off the superblock,
     /// which this crate's writer never does.
     pub fn start_swmr_write(&mut self) -> std::io::Result<()> {
+        self.write_in_order()?;
+        self.set_metadata_read_attempts(crate::io::reader::SWMR_METADATA_READ_ATTEMPTS);
+        Ok(())
+    }
+
+    /// From here on every write is in the file before the next is issued.
+    pub(crate) fn write_in_order(&mut self) -> std::io::Result<()> {
         self.flush()?;
         self.accumulate = false;
-        self.set_metadata_read_attempts(crate::io::reader::SWMR_METADATA_READ_ATTEMPTS);
+        Ok(())
+    }
+
+    /// From here on, a write over bytes a sync has covered is issued only
+    /// once everything written before it is on disk.
+    pub(crate) fn order_writes(&mut self) -> std::io::Result<()> {
+        if self.order.is_some() {
+            return Ok(());
+        }
+        self.write_in_order()?;
+        self.fsync(File::sync_data)?;
+        let len = self.file.metadata()?.len();
+        self.order = Some(Mutex::new(Order {
+            synced: len,
+            high: len,
+            unsynced: false,
+        }));
+        Ok(())
+    }
+
+    /// Put what [`order_writes`](Self::order_writes) holds unsynced on disk.
+    pub(crate) fn barrier(&self) -> std::io::Result<()> {
+        match &self.order {
+            Some(order) => self.sync_ordered(&mut order.lock().unwrap_or_else(|e| e.into_inner())),
+            None => Ok(()),
+        }
+    }
+
+    fn sync_ordered(&self, order: &mut Order) -> std::io::Result<()> {
+        if let Some(e) = self.unsynced() {
+            return Err(e);
+        }
+        if order.unsynced {
+            self.fsync(File::sync_data)?;
+            order.synced = order.high;
+            order.unsynced = false;
+        }
+        Ok(())
+    }
+
+    /// Every `fsync` of the file. One that fails may have dropped what it was
+    /// to write, so no later one can succeed.
+    fn fsync(&self, sync: fn(&File) -> std::io::Result<()>) -> std::io::Result<()> {
+        #[cfg(all(test, unix, feature = "deflate"))]
+        let sync = |file: &File| super::full_disk::admit_sync().and_then(|()| sync(file));
+        sync(&self.file).map_err(|e| self.lost(e))?;
+        #[cfg(test)]
+        journal::record(|| journal::Op::Sync);
+        Ok(())
+    }
+
+    /// Every write that does not go through the accumulator.
+    fn put(&self, at: u64, data: &[u8]) -> std::io::Result<()> {
+        let Some(order) = &self.order else {
+            return pwrite_all(&self.file, at, data);
+        };
+        let mut order = order.lock().unwrap_or_else(|e| e.into_inner());
+        // The superblock's page is always ordered: a new file has no synced
+        // bytes yet for its first superblock to be told apart by.
+        if at < order.synced.max(self.base + crate::io::allocator::PAGE) {
+            self.sync_ordered(&mut order)?;
+        }
+        order.unsynced = true;
+        order.high = order.high.max(at + data.len() as u64);
+        pwrite_all(&self.file, at, data)
+    }
+
+    /// Every change of the file's length.
+    fn resize(&self, len: u64) -> std::io::Result<()> {
+        let Some(order) = &self.order else {
+            return set_len(&self.file, len);
+        };
+        let mut order = order.lock().unwrap_or_else(|e| e.into_inner());
+        // A shrink that reached the disk before the superblock naming the new
+        // end would leave the file shorter than the old one says.
+        if len < self.file.metadata()?.len() {
+            self.sync_ordered(&mut order)?;
+        }
+        order.unsynced = true;
+        set_len(&self.file, len)?;
+        order.high = order.high.min(len);
+        order.synced = order.synced.min(len);
         Ok(())
     }
 
@@ -1375,9 +1466,9 @@ impl FileHandle {
         let _admitted = self.failure.admit()?;
         let end = at + data.len() as u64;
         (self.pending).with(|w| w.accum.make_way_for_write(&self.file, at, end))?;
-        pwrite_all(&self.file, at, data).inspect_err(|_| {
+        self.put(at, data).inspect_err(|_| {
             // Refused where that was at once, so is this one.
-            let _ = pwrite_all(&self.file, at, &had);
+            let _ = self.put(at, &had);
         })
     }
 
@@ -1474,7 +1565,7 @@ impl FileHandle {
                 return Ok(());
             }
         }
-        pwrite_all(&self.file, at, data)
+        self.put(at, data)
     }
 
     /// Whether a write of `len` bytes waits in the accumulator.
@@ -1546,7 +1637,7 @@ impl FileHandle {
                     return accum.stage(&self.file, at, end, data);
                 }
                 accum.make_way_for_write(&self.file, at, end)?;
-                pwrite_all(&self.file, at, data)
+                self.put(at, data)
             })
             .and_then(|()| accum.flush(&self.file))
             .inspect_err(|_| accum.clear())?;
@@ -1999,9 +2090,7 @@ impl FileHandle {
         self.flush()?;
         #[cfg(test)]
         SYNCS.with(|n| n.set(n.get() + 1));
-        #[cfg(all(test, unix, feature = "deflate"))]
-        let sync = |file: &File| super::full_disk::admit_sync().and_then(|()| sync(file));
-        sync(&self.file).map_err(|e| self.lost(e))
+        self.fsync(sync)
     }
 
     /// Make the file `eof` long at least, and have the disk keep it so,
@@ -2067,7 +2156,7 @@ impl FileHandle {
         self.write_out_accum()?;
         let want = eof + self.base;
         if self.file.metadata()?.len() != want {
-            set_len(&self.file, want)?;
+            self.resize(want)?;
         }
         Ok(())
     }
@@ -2082,7 +2171,7 @@ impl FileHandle {
         // Asked again: a write that has made it longer since would be cut off.
         let _held = self.failure.hold_writes()?;
         if short()? {
-            set_len(&self.file, want)?;
+            self.resize(want)?;
         }
         Ok(())
     }
@@ -2123,7 +2212,7 @@ impl FileHandle {
         let end = end();
         let want = self.abs(end)?;
         if self.file.metadata()?.len() > want {
-            set_len(&self.file, want)?;
+            self.resize(want)?;
         }
         Ok(end)
     }
@@ -2178,7 +2267,13 @@ fn pwrite_all(file: &File, offset: u64, data: &[u8]) -> std::io::Result<()> {
 fn append_synced(file: &File) -> std::io::Result<()> {
     #[cfg(all(test, unix, feature = "deflate"))]
     full_disk::append_synced(file)?;
-    append_synced_raw(file)
+    append_synced_raw(file)?;
+    #[cfg(test)]
+    if journal::recording() {
+        let len = file.metadata()?.len();
+        journal::record(|| journal::Op::Len(len));
+    }
+    Ok(())
 }
 
 /// By number: a C library may be older than the call.
@@ -2211,21 +2306,77 @@ fn append_synced_raw(_: &File) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
-/// End the file at `len`.
+/// Every write and length change this thread made, for the replay that stands
+/// in for a kill after each of them.
+#[cfg(test)]
+pub(crate) mod journal {
+    use std::cell::RefCell;
+
+    pub(crate) enum Op {
+        Write(u64, Vec<u8>),
+        Len(u64),
+        /// A commit the caller made: its number.
+        Commit(usize),
+        Sync,
+    }
+
+    thread_local!(static OPS: RefCell<Option<Vec<Op>>> = const { RefCell::new(None) });
+
+    pub(crate) fn start() {
+        OPS.with(|ops| *ops.borrow_mut() = Some(Vec::new()));
+    }
+
+    pub(crate) fn recording() -> bool {
+        OPS.with(|ops| ops.borrow().is_some())
+    }
+
+    pub(crate) fn take() -> Vec<Op> {
+        OPS.with(|ops| ops.borrow_mut().take()).unwrap_or_default()
+    }
+
+    pub(crate) fn record(op: impl FnOnce() -> Op) {
+        OPS.with(|ops| {
+            if let Some(ops) = ops.borrow_mut().as_mut() {
+                ops.push(op());
+            }
+        });
+    }
+}
+
+/// What [`FileHandle::order_writes`] keeps, in absolute offsets.
+struct Order {
+    /// The end of the bytes written when the last barrier ran.
+    synced: u64,
+    /// The end of the bytes written now.
+    high: u64,
+    unsynced: bool,
+}
+
+/// The one way this handle changes a file's length.
 fn set_len(file: &File, len: u64) -> std::io::Result<()> {
     #[cfg(all(test, unix, feature = "deflate"))]
     full_disk::cut(file, len)?;
-    file.set_len(len)
+    file.set_len(len)?;
+    #[cfg(test)]
+    journal::record(|| journal::Op::Len(len));
+    Ok(())
+}
+
+fn put_all(file: &File, offset: u64, data: &[u8]) -> std::io::Result<()> {
+    put_raw(file, offset, data)?;
+    #[cfg(test)]
+    journal::record(|| journal::Op::Write(offset, data.to_vec()));
+    Ok(())
 }
 
 #[cfg(unix)]
-fn put_all(file: &File, offset: u64, data: &[u8]) -> std::io::Result<()> {
+fn put_raw(file: &File, offset: u64, data: &[u8]) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
     file.write_all_at(data, offset)
 }
 
 #[cfg(windows)]
-fn put_all(file: &File, mut offset: u64, mut data: &[u8]) -> std::io::Result<()> {
+fn put_raw(file: &File, mut offset: u64, mut data: &[u8]) -> std::io::Result<()> {
     use std::os::windows::fs::FileExt;
     // `seek_write` is positioned but may write fewer bytes than requested, so
     // loop until the whole buffer lands.
@@ -2249,7 +2400,7 @@ fn put_all(file: &File, mut offset: u64, mut data: &[u8]) -> std::io::Result<()>
 }
 
 #[cfg(not(any(unix, windows)))]
-fn put_all(file: &File, offset: u64, data: &[u8]) -> std::io::Result<()> {
+fn put_raw(file: &File, offset: u64, data: &[u8]) -> std::io::Result<()> {
     use std::io::{Seek, SeekFrom, Write};
     // No positioned-write API on this platform; fall back to seek+write on a
     // shared `&File`. This moves the shared cursor and is therefore NOT

@@ -184,6 +184,8 @@ impl Hdf5Writer {
             || lists_holes
             || self.allocator.policy() != SpacePolicy::Aggr
             || !self.allocator.left_holes()
+            // It writes over blocks this session let go of.
+            || self.crash_safe
         {
             return Ok(());
         }

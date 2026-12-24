@@ -1,0 +1,402 @@
+//! What `H5FileOptions::crash_safe` promises, checked by replaying every write
+//! a workload makes and reading the file with libhdf5 after each one.
+
+use std::io::Write;
+use std::path::{Path, PathBuf};
+
+use crate::format::messages::filter::FilterPipeline;
+use crate::io::file_handle::journal::{self, Op};
+use crate::{H5File, H5FileOptions};
+
+thread_local! {
+    static POWER: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn options() -> H5FileOptions {
+    H5File::options().crash_safe(true).sync_ordered(POWER.get())
+}
+
+fn commit() {
+    static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    journal::record(|| Op::Commit(NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)));
+}
+
+/// Run `workload` on a new path and hold each state it went through to the
+/// promise. The workload calls [`commit`] after each call that commits.
+fn replay(name: &str, workload: impl FnOnce(&Path)) -> usize {
+    let pythons = crate::test_python::pythons(name);
+    if pythons.is_empty() {
+        return 0;
+    }
+    let dir: PathBuf = std::env::temp_dir().join(format!("crash-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    journal::start();
+    workload(&dir.join("run.h5"));
+    let log = dir.join("journal");
+    let mut out = std::io::BufWriter::new(std::fs::File::create(&log).unwrap());
+    for op in journal::take() {
+        match op {
+            Op::Write(at, data) => {
+                let hex: String = data.iter().map(|b| format!("{b:02x}")).collect();
+                writeln!(out, "W {at} {hex}").unwrap();
+            }
+            Op::Len(len) => writeln!(out, "L {len}").unwrap(),
+            Op::Commit(n) => writeln!(out, "C {n}").unwrap(),
+            Op::Sync => writeln!(out, "S 0").unwrap(),
+        }
+    }
+    out.flush().unwrap();
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/crash_replay.py");
+    let mut torn_large = 0;
+    for py in pythons {
+        let run = std::process::Command::new(&py)
+            .arg("-I")
+            .args([&script, &log, &dir.join("state.h5")])
+            .args(POWER.get().then_some("power"))
+            .output()
+            .unwrap();
+        let said = String::from_utf8_lossy(&run.stdout);
+        eprintln!("{name}: {said}");
+        assert!(
+            run.status.success() && said.contains(" broken 0 "),
+            "{said}{}",
+            String::from_utf8_lossy(&run.stderr)
+        );
+        let count = said.split_whitespace().last().unwrap();
+        torn_large = count.parse().unwrap();
+    }
+    std::fs::remove_dir_all(&dir).ok();
+    torn_large
+}
+
+/// Create the file, commit, then `sessions` reopenings that each commit.
+fn sessions(
+    path: &Path,
+    first: impl FnOnce(&H5File),
+    sessions: usize,
+    then: impl Fn(&H5File, usize),
+) {
+    let file = options().create(path).unwrap();
+    commit();
+    first(&file);
+    file.close().unwrap();
+    commit();
+    for n in 0..sessions {
+        let file = options().open_rw(path).unwrap();
+        then(&file, n);
+        file.close().unwrap();
+        commit();
+    }
+}
+
+fn appended(file: &H5File, name: &str, pipeline: Option<FilterPipeline>) {
+    let builder = file.new_dataset::<i32>().shape([0]).chunk(&[8]).resizable();
+    let builder = match pipeline {
+        Some(_) => builder.deflate(4),
+        None => builder,
+    };
+    builder.create(name).unwrap();
+}
+
+fn append(file: &H5File, name: &str, from: usize, count: usize) {
+    let values: Vec<i32> = (from as i32..(from + count) as i32).collect();
+    file.dataset(name).unwrap().append(&values).unwrap();
+}
+
+#[test]
+fn appends_survive_a_kill_anywhere() {
+    replay("appends", |path| {
+        sessions(
+            path,
+            |file| appended(file, "seq", None),
+            40,
+            |file, n| append(file, "seq", n * 3, 3),
+        )
+    });
+}
+
+#[test]
+#[cfg(feature = "deflate")]
+fn compressed_chunks_survive_a_kill_anywhere() {
+    replay("compressed", |path| {
+        sessions(
+            path,
+            |file| appended(file, "z", Some(FilterPipeline::deflate(4))),
+            40,
+            |file, n| append(file, "z", n * 3, 3),
+        )
+    });
+}
+
+#[test]
+fn variable_length_strings_survive_a_kill_anywhere() {
+    replay("strings", |path| {
+        sessions(
+            path,
+            |file| {
+                file.create_appendable_vlen_dataset("label", 8, None)
+                    .unwrap();
+            },
+            40,
+            |file, n| {
+                file.append_vlen_strings("label", &[&format!("row {n}"), "x"])
+                    .unwrap();
+            },
+        )
+    });
+}
+
+#[test]
+fn attributes_added_and_grown_survive_a_kill_anywhere() {
+    replay("attributes", |path| {
+        sessions(
+            path,
+            |file| appended(file, "seq", None),
+            40,
+            |file, n| {
+                let root = file.root_group();
+                root.set_attr_string("grown", &"ab".repeat(n * 20)).unwrap();
+                root.set_attr_numeric("count", &(n as i64)).unwrap();
+                root.set_attr_string(&format!("mark{n}"), &format!("value {n}"))
+                    .unwrap();
+                let data = file.dataset("seq").unwrap();
+                data.new_attr::<crate::types::VarLenUnicode>()
+                    .shape(())
+                    .create(&format!("note{n}"))
+                    .unwrap()
+                    .write_string(&format!("note {n}"))
+                    .unwrap();
+                append(file, "seq", n, 1);
+            },
+        )
+    });
+}
+
+#[test]
+fn many_groups_survive_a_kill_anywhere() {
+    replay("groups", |path| {
+        sessions(
+            path,
+            |file| {
+                file.create_group("g").unwrap();
+            },
+            30,
+            |file, n| {
+                let group = file.root_group().group("g").unwrap();
+                for k in 0..4 {
+                    let child = group.create_group(&format!("run{n}_{k}")).unwrap();
+                    child.set_attr_string("kind", "image").unwrap();
+                    child
+                        .new_dataset::<i32>()
+                        .shape([3])
+                        .create("d")
+                        .unwrap()
+                        .write_raw(&[n as i32, k, 7])
+                        .unwrap();
+                }
+            },
+        )
+    });
+}
+
+#[test]
+fn a_swmr_writer_survives_a_kill_anywhere() {
+    replay("swmr", |path| {
+        let mut writer = options().create_swmr(path).unwrap();
+        commit();
+        let plain = writer
+            .create_streaming_dataset::<u16>("frames", &[16])
+            .unwrap();
+        let text = writer.write_string_dataset("kinds", &["a", "b"]).unwrap();
+        let _ = text;
+        writer.start_swmr().unwrap();
+        commit();
+        for n in 0..60u16 {
+            let frame: Vec<u8> = (n..n + 16).flat_map(u16::to_le_bytes).collect();
+            writer.append_frame(plain, &frame).unwrap();
+            if n % 3 == 0 {
+                writer.flush().unwrap();
+                commit();
+            }
+        }
+        writer.close().unwrap();
+        commit();
+    });
+}
+
+#[test]
+fn a_header_larger_than_a_page_survives_a_kill_anywhere() {
+    replay("big-header", |path| {
+        sessions(
+            path,
+            |file| {
+                appended(file, "seq", None);
+                let data = file.dataset("seq").unwrap();
+                for k in 0..7 {
+                    data.new_attr::<crate::types::VarLenUnicode>()
+                        .shape([100])
+                        .create(&format!("wide{k}"))
+                        .unwrap()
+                        .write_string_array(&["x"; 100])
+                        .unwrap();
+                }
+            },
+            20,
+            |file, n| {
+                append(file, "seq", n, 1);
+                file.root_group()
+                    .set_attr_numeric("count", &(n as i64))
+                    .unwrap();
+            },
+        )
+    });
+}
+
+#[test]
+fn dense_attributes_and_links_survive_a_kill_anywhere() {
+    replay("dense", |path| {
+        let make = || options().libver(crate::format::LibverBound::V200);
+        let file = make().create(path).unwrap();
+        commit();
+        appended(&file, "seq", None);
+        file.close().unwrap();
+        commit();
+        for n in 0..40 {
+            let file = options().open_rw(path).unwrap();
+            let root = file.root_group();
+            root.set_attr_string(&format!("mark{n}"), &format!("value {n}"))
+                .unwrap();
+            root.set_attr_string("grown", &"ab".repeat(n * 5)).unwrap();
+            root.create_group(&format!("group{n}")).unwrap();
+            append(&file, "seq", n, 1);
+            file.close().unwrap();
+            commit();
+        }
+    });
+}
+
+#[test]
+fn many_chunks_survive_a_kill_anywhere() {
+    replay("chunks", |path| {
+        sessions(
+            path,
+            |file| {
+                for (name, z) in [("raw", false), ("z", true)] {
+                    let builder = file.new_dataset::<i32>().shape([0]).chunk(&[1]).resizable();
+                    let builder = if z { builder.deflate(4) } else { builder };
+                    builder.create(name).unwrap();
+                    append(file, name, 0, 1500);
+                }
+            },
+            12,
+            |file, n| {
+                append(file, "raw", 1500 + n * 40, 40);
+                append(file, "z", 1500 + n * 40, 40);
+            },
+        )
+    });
+}
+
+/// Past 8180 raw chunks an index data block is larger than a page, and a kill
+/// between the pages of its rewrite is outside the promise; every other state
+/// is held to it.
+#[test]
+fn an_index_block_larger_than_a_page_is_the_one_exception() {
+    let torn = replay("large-block", |path| {
+        let file = options().create(path).unwrap();
+        appended(&file, "other", None);
+        append(&file, "other", 0, 8);
+        file.new_dataset::<i32>()
+            .shape([0])
+            .chunk(&[1])
+            .resizable()
+            .create("many")
+            .unwrap();
+        append(&file, "many", 0, 8200);
+        file.close().unwrap();
+        commit();
+        for n in 0..3 {
+            let file = options().open_rw(path).unwrap();
+            append(&file, "many", 8200 + n * 5, 5);
+            file.close().unwrap();
+            commit();
+        }
+    });
+    assert!(torn > 0 || crate::test_python::pythons("large-block").is_empty());
+}
+
+#[test]
+fn a_file_first_written_without_the_option_survives_a_kill_anywhere() {
+    replay("reopened", |path| {
+        let file = H5File::create(path).unwrap();
+        appended(&file, "seq", None);
+        file.create_appendable_vlen_dataset("label", 8, None)
+            .unwrap();
+        file.root_group().set_attr_string("mark", "a").unwrap();
+        file.close().unwrap();
+        // The replay starts from an empty file, so this write is in it.
+        commit();
+        for n in 0..30 {
+            let file = options().open_rw(path).unwrap();
+            append(&file, "seq", n * 3, 3);
+            file.append_vlen_strings("label", &[&format!("row {n}")])
+                .unwrap();
+            file.root_group()
+                .set_attr_string("mark", &"a".repeat(n + 2))
+                .unwrap();
+            file.create_group(&format!("g{n}")).unwrap();
+            file.close().unwrap();
+            commit();
+        }
+    });
+}
+
+/// A power cut keeps what was synced and any part of what was not: with
+/// ordered syncs, those states read as one commit or the next, too.
+#[test]
+fn appends_survive_a_power_cut_with_ordered_syncs() {
+    POWER.set(true);
+    replay("power", |path| {
+        sessions(
+            path,
+            |file| {
+                appended(file, "seq", None);
+                file.create_appendable_vlen_dataset("label", 8, None)
+                    .unwrap();
+            },
+            20,
+            |file, n| {
+                append(file, "seq", n * 3, 3);
+                file.append_vlen_strings("label", &[&format!("row {n}")])
+                    .unwrap();
+                file.root_group()
+                    .set_attr_string("mark", &"a".repeat(n + 1))
+                    .unwrap();
+            },
+        )
+    });
+}
+
+#[test]
+fn a_swmr_writer_survives_a_power_cut_with_ordered_syncs() {
+    POWER.set(true);
+    replay("power-swmr", |path| {
+        let mut writer = options().create_swmr(path).unwrap();
+        commit();
+        let plain = writer
+            .create_streaming_dataset::<u16>("frames", &[16])
+            .unwrap();
+        writer.start_swmr().unwrap();
+        commit();
+        for n in 0..40u16 {
+            let frame: Vec<u8> = (n..n + 16).flat_map(u16::to_le_bytes).collect();
+            writer.append_frame(plain, &frame).unwrap();
+            if n % 3 == 0 {
+                writer.flush().unwrap();
+                commit();
+            }
+        }
+        writer.close().unwrap();
+        commit();
+    });
+}
