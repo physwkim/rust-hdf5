@@ -936,6 +936,14 @@ impl DatasetCell {
         lock(&self.chunk_cache)
     }
 
+    /// Rehash the cache for the extent `dims` and have what lost its slot
+    /// leave.
+    pub(super) fn move_cache_extent(&self, dims: &[u64]) {
+        let mut cache = self.cache();
+        let displaced = cache.move_extent(dims);
+        cache.evict(&displaced);
+    }
+
     /// The cache as the session's reads of this dataset go through it, when
     /// its chunks may enter.
     pub(super) fn session_chunks(&self) -> Option<std::sync::Arc<dyn SessionChunks>> {
@@ -1582,10 +1590,12 @@ impl Hdf5Writer {
     ) -> IoResult<()> {
         let mut flushed = self.dropped_chunks.get_mut().take().map_or(Ok(()), Err);
         for i in datasets {
-            if self.ds(i).lock().life.freed() {
+            let cell = self.ds(i);
+            if cell.lock().life.freed() {
                 continue;
             }
-            flushed = flushed.and(self.flush_chunk_cache(i));
+            let begun = self.finish_begun(&cell);
+            flushed = flushed.and(begun.and_then(|()| self.flush_chunk_cache(i)));
         }
         flushed
     }
@@ -1656,11 +1666,7 @@ impl Hdf5Writer {
         cell: &DatasetCell,
         dims: &[u64],
     ) -> IoResult<()> {
-        {
-            let mut cache = cell.cache();
-            let displaced = cache.move_extent(dims);
-            cache.evict(&displaced);
-        }
+        cell.move_cache_extent(dims);
         self.store_outgoing(index)
     }
 

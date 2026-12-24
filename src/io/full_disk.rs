@@ -1186,6 +1186,150 @@ mod tests {
         assert!(refused > 0);
     }
 
+    /// A grow the disk refuses takes back the chunks it stored, though it may
+    /// first have the room for that in a later operation, or in the close.
+    #[test]
+    fn a_refused_grow_is_taken_back_before_anything_else() {
+        #[derive(Clone, Copy, Debug, PartialEq)]
+        enum Next {
+            Again,
+            Less,
+            Chunk,
+            Reopen,
+        }
+        let mut refused = 0;
+        let forms = [(false, true), (true, false), (true, true)];
+        let kinds = nine_chunks().into_iter();
+        for ((kind, create, define), (skip_partial, early)) in
+            kinds.flat_map(|k| forms.map(|form| (k, form)))
+        {
+            if skip_partial && kind == "btree v1" {
+                continue;
+            }
+            for next in [Next::Again, Next::Less, Next::Chunk, Next::Reopen] {
+                for room in 0.. {
+                    let what = format!(
+                        "{kind}, skip partial {skip_partial}, early {early}, {room} blocks, \
+                         then {next:?}"
+                    );
+                    let dir = TmpDir::new("grow");
+                    write_direct();
+                    write_uncached();
+                    let mut w = create(&dir.file());
+                    let mut i = define(&w).unwrap();
+                    if skip_partial {
+                        w.set_dont_filter_partial_chunks(i);
+                    }
+                    fill_nine_chunks(&w, i);
+                    w.set_dataset_extent(i, &[45, 90]).unwrap();
+                    if early {
+                        w.allocate_dataset_early(i).unwrap();
+                    }
+                    w.flush_dataset(i).unwrap();
+                    leave(room);
+                    punch(0..u64::MAX);
+                    let grown = w.set_dataset_extent(i, &[90, 90]);
+                    DISK.set(None);
+                    let kept = if grown.is_ok() { 90 } else { 45 };
+                    assert_eq!(w.dataset_dims(i), [kept, 90], "{what}");
+                    match next {
+                        Next::Again => w.set_dataset_extent(i, &[90, 90]).unwrap(),
+                        Next::Less => w.set_dataset_extent(i, &[75, 90]).unwrap(),
+                        Next::Chunk => {
+                            let cell = w.ds(i);
+                            let op = w.write_op(&cell, Writes::Elements).unwrap();
+                            w.write_chunk_at_coords(i, &[1, 1], &[99; 900]).unwrap();
+                            w.extend_dataset_inner(&op, &[90, 90]).unwrap();
+                        }
+                        Next::Reopen => {
+                            w.close().unwrap();
+                            w = Hdf5Writer::open_append(&dir.file()).unwrap();
+                            i = at(&w, "d");
+                            w.set_dataset_extent(i, &[90, 90]).unwrap();
+                        }
+                    }
+                    w.close().unwrap();
+                    for (at, &v) in read(&dir.file(), "d").iter().enumerate() {
+                        let (r, c) = (at as u64 / 90, at as u64 % 90);
+                        let want = if next == Next::Chunk
+                            && (30..60).contains(&r)
+                            && (30..60).contains(&c)
+                        {
+                            99
+                        } else if r < 45 {
+                            chunk_value(r, c)
+                        } else {
+                            0
+                        };
+                        assert_eq!(v, want, "{what}: row {r}, column {c}");
+                    }
+                    if grown.is_ok() {
+                        break;
+                    }
+                    refused += 1;
+                }
+            }
+        }
+        assert!(refused > 0);
+    }
+
+    /// Strings a refused write took out of the heap read as empty, never as
+    /// an object that is gone, though the nulls may first have the room for
+    /// that in the close: of a chunk no cache holds, and of an append.
+    #[test]
+    fn a_refused_write_of_strings_names_no_string_it_removed() {
+        let old = strings(1, 200);
+        let new = strings(2, 100);
+        let (mut refused, mut empty) = (0, 0);
+        for (uncached, append) in [(true, false), (false, false), (false, true)] {
+            for room in 0.. {
+                let what = format!("uncached {uncached}, append {append}, {room} blocks");
+                let dir = TmpDir::new("strings");
+                unlimited();
+                write_direct();
+                if uncached {
+                    write_uncached();
+                }
+                let w = latest(&dir.file());
+                let i =
+                    (w.create_appendable_vlen_string_dataset("d", 64, Some(deflate()))).unwrap();
+                w.append_vlen_strings(i, &strs(&old)).unwrap();
+                w.flush_dataset(i).unwrap();
+                leave(room);
+                let wrote = if append {
+                    w.append_vlen_strings(i, &strs(&new))
+                } else {
+                    w.write_vlen_strings_slice(i, 50, &strs(&new))
+                };
+                DISK.set(None);
+                w.close().unwrap();
+                let r = Hdf5Reader::open(&dir.file()).unwrap();
+                let got = (r.read_vlen_strings("d")).unwrap_or_else(|e| panic!("{what}: {e}"));
+                let mut want = old.clone();
+                if wrote.is_ok() {
+                    if append {
+                        want.extend(new.clone());
+                    } else {
+                        want.splice(50..150, new.clone());
+                    }
+                    assert!(got == want, "{what}");
+                    break;
+                }
+                refused += 1;
+                want.resize(got.len(), String::new());
+                for (at, got) in got.iter().enumerate() {
+                    let replaced = !append && (50..150).contains(&at);
+                    empty += usize::from(replaced && got.is_empty());
+                    assert!(
+                        *got == want[at] || replaced && got.is_empty(),
+                        "{what}: {at} is {got}"
+                    );
+                }
+            }
+        }
+        assert!(refused > 0 && empty > 0);
+    }
+
     /// A read that fails refuses the shrink with nothing changed, or breaks it
     /// off, and it is finished as one the disk had no room for.
     #[test]
