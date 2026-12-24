@@ -9,6 +9,7 @@ use std::sync::{Mutex, PoisonError, RwLock};
 use crate::format::defined::Byte;
 #[cfg(all(test, unix, feature = "deflate"))]
 use crate::io::full_disk;
+use crate::io::held::Held;
 use crate::io::locking::{self, FileLocking, LockMode};
 
 // The `threadsafe` writer's safety rests on positioned I/O: concurrent
@@ -679,6 +680,33 @@ impl Accum {
         result
     }
 
+    /// Write out what the file takes of the run, and empty it. A bridged gap
+    /// can be a hole, which a full disk has no room for where it has the
+    /// writes around it.
+    fn give_up(&mut self, file: &File) {
+        if self.flush(file).is_ok() {
+            return;
+        }
+        let mut from = 0;
+        let ends = (self.gaps.iter().map(|g| (g.start, g.end)))
+            .chain(std::iter::once((self.buf.len(), self.buf.len())));
+        for (end, next) in ends {
+            let _ = pwrite_all(file, self.start + from as u64, &self.buf[from..end]);
+            from = next;
+        }
+        self.buf.clear();
+        self.gaps.clear();
+        self.refused = false;
+    }
+
+    /// Write the run out if it shares a byte with `at .. end`.
+    fn make_way(&mut self, file: &File, at: u64, end: u64) -> std::io::Result<()> {
+        if at < self.end() && end > self.start {
+            self.flush(file)?;
+        }
+        Ok(())
+    }
+
     /// Lay the run over `out`, whose first `read` bytes the file gave from
     /// absolute offset `at` on; how many `out` holds then. What the file
     /// lacks before the run reads as the zeros of a hole.
@@ -716,8 +744,8 @@ impl Accum {
             let on_disk = read_new(self.buf.len(), |buf| {
                 ReadSource::Pread.read_into(file, self.start, buf, ReadDst::Fresh, true)
             })?;
-            for gap in std::mem::take(&mut self.gaps) {
-                self.buf[gap.clone()].copy_from_slice(&on_disk[gap]);
+            for gap in &self.gaps {
+                self.buf[gap.clone()].copy_from_slice(&on_disk[gap.clone()]);
             }
         }
         pwrite_all(file, self.start, &self.buf)
@@ -795,19 +823,29 @@ impl Accum {
 /// The writes a [`FileHandle`] has answered as done and its file does not
 /// have yet.
 struct Pending {
-    accum: Mutex<Accum>,
-    /// Whether `accum` holds anything, kept outside the mutex so that a read,
-    /// or a write large enough to go straight out, can tell there is nothing
-    /// to flush without taking it. That matters under `threadsafe`, where many
-    /// threads issue positioned writes at once and must not queue behind one
-    /// another on a lock they have no bytes in.
+    writes: Mutex<Writes>,
+    /// Whether `writes` holds anything or is to hold the next write, kept
+    /// outside the mutex so that a read, or a write large enough to go
+    /// straight out, can tell there is nothing to flush without taking it.
+    /// That matters under `threadsafe`, where many threads issue positioned
+    /// writes at once and must not queue behind one another on a lock they
+    /// have no bytes in.
     dirty: AtomicBool,
+}
+
+/// INVARIANT: where both hold a byte, `held` has the newer one.
+struct Writes {
+    accum: Accum,
+    held: Held,
 }
 
 impl Pending {
     fn new() -> Self {
         Self {
-            accum: Mutex::new(Accum::new()),
+            writes: Mutex::new(Writes {
+                accum: Accum::new(),
+                held: Held::default(),
+            }),
             dirty: AtomicBool::new(false),
         }
     }
@@ -816,11 +854,13 @@ impl Pending {
         !self.dirty.load(Ordering::Acquire)
     }
 
-    /// Run `f` on the accumulator, and keep `dirty` true to it.
-    fn with<T>(&self, f: impl FnOnce(&mut Accum) -> T) -> T {
-        let mut accum = self.accum.lock().unwrap();
-        let result = f(&mut accum);
-        self.dirty.store(!accum.buf.is_empty(), Ordering::Release);
+    /// Run `f` on the writes, and keep `dirty` true to them.
+    fn with<T>(&self, f: impl FnOnce(&mut Writes) -> T) -> T {
+        let mut writes = self.writes.lock().unwrap();
+        let result = f(&mut writes);
+        let Writes { accum, held } = &*writes;
+        let dirty = !accum.buf.is_empty() || held.holding || !held.is_empty();
+        self.dirty.store(dirty, Ordering::Release);
         result
     }
 }
@@ -1225,27 +1265,82 @@ impl FileHandle {
                 ),
             )
         })?;
-        let accumulate = self.accumulate;
-        #[cfg(all(test, unix, feature = "deflate"))]
-        let accumulate = accumulate && !full_disk::direct();
-        if !(accumulate && stageable(data.len())) {
-            // Buffered bytes under this write are older than it, so they have
-            // to reach the file first or the flush would undo it. The write
-            // itself then goes out with no lock held, which is what keeps
-            // concurrent positioned writes at distinct offsets overlapping.
-            if !self.pending.is_empty() {
-                self.pending.with(|accum| {
-                    if at < accum.end() && end > accum.start {
-                        accum.flush(&self.file)
-                    } else {
-                        Ok(())
-                    }
-                })?;
-            }
-            return pwrite_all(&self.file, at, data);
+        if self.stages(data.len()) {
+            return self.pending.with(|w| {
+                if w.held.holding {
+                    return w.held.put(at, data);
+                }
+                w.held.cut(at, end)?;
+                w.accum.stage(&self.file, at, end, data)
+            });
         }
-        self.pending
-            .with(|accum| accum.stage(&self.file, at, end, data))
+        // Buffered bytes under this write are older than it, so they have
+        // to reach the file first or the flush would undo it. The write
+        // itself then goes out with no lock held, which is what keeps
+        // concurrent positioned writes at distinct offsets overlapping.
+        if !self.pending.is_empty() {
+            let held = self.pending.with(|w| {
+                if w.held.holding {
+                    return w.held.put(at, data).map(|()| true);
+                }
+                w.held.cut(at, end)?;
+                w.accum.make_way(&self.file, at, end).map(|()| false)
+            })?;
+            if held {
+                return Ok(());
+            }
+        }
+        pwrite_all(&self.file, at, data)
+    }
+
+    /// Whether a write of `len` bytes waits in the accumulator.
+    fn stages(&self, len: usize) -> bool {
+        #[cfg(all(test, unix, feature = "deflate"))]
+        if full_disk::direct() {
+            return false;
+        }
+        self.accumulate && stageable(len)
+    }
+
+    /// Hold every write from here on back from the file, until
+    /// [`release_held`](Self::release_held). `fresh` is the space nothing in
+    /// the file leads to, as starts and ends in order and apart.
+    pub(crate) fn hold(&self, fresh: impl Iterator<Item = (u64, u64)>) {
+        let at = |a: u64| a.saturating_add(self.base);
+        let fresh = fresh.map(|(start, end)| (at(start), at(end))).collect();
+        self.pending.with(|w| w.held.start(fresh));
+    }
+
+    /// Let writes reach the file again. What is held stays held, for
+    /// [`write_held`](Self::write_held).
+    pub(crate) fn release_held(&self) {
+        self.pending.with(|w| w.held.holding = false);
+    }
+
+    /// Give up every write held back, and hold no more.
+    pub(crate) fn drop_held(&self) {
+        self.pending.with(|w| w.held = Held::default());
+    }
+
+    /// Write out the accumulator, then what is held, in the order it was
+    /// written, or only what of it goes to fresh space. Refused, all of that
+    /// stays held.
+    pub(crate) fn write_held(&self, only_fresh: bool) -> std::io::Result<()> {
+        let _admitted = self.failure.admit()?;
+        self.pending.with(|Writes { accum, held }| {
+            accum.flush(&self.file)?;
+            held.each(only_fresh, |at, data| {
+                let end = at + data.len() as u64;
+                if self.stages(data.len()) {
+                    return accum.stage(&self.file, at, end, data);
+                }
+                accum.make_way(&self.file, at, end)?;
+                pwrite_all(&self.file, at, data)
+            })?;
+            accum.flush(&self.file)?;
+            held.written(only_fresh);
+            Ok(())
+        })
     }
 
     /// Write out everything the accumulator holds.
@@ -1266,7 +1361,7 @@ impl FileHandle {
     /// hold of [`Failure`] can wait forever behind a recording queued between
     /// the two.
     fn write_out_accum(&self) -> std::io::Result<()> {
-        self.pending.with(|accum| accum.flush(&self.file))
+        self.pending.with(|w| w.accum.flush(&self.file))
     }
 
     /// [`flush`](Self::flush) ahead of a read. What the file refuses fails no
@@ -1277,7 +1372,7 @@ impl FileHandle {
             return Ok(());
         }
         let _admitted = self.failure.admit()?;
-        self.pending.with(|accum| {
+        self.pending.with(|Writes { accum, .. }| {
             let refused = accum.refused;
             if accum.flush(&self.file).is_err() {
                 accum.refused = refused;
@@ -1300,9 +1395,10 @@ impl FileHandle {
         }
         // Held over the read: a flush between the two would leave neither
         // with the bytes.
-        let accum = self.pending.accum.lock().unwrap();
+        let writes = self.pending.writes.lock().unwrap();
         let read = self.source.read_into(&self.file, at, buf, dst, zeros)?;
-        Ok(accum.lay_over(at, buf, read))
+        let read = writes.accum.lay_over(at, buf, read);
+        Ok(writes.held.lay_over(at, buf, read))
     }
 
     /// Exactly `buf.len()` bytes at absolute offset `at`, straight into
@@ -1344,8 +1440,9 @@ impl FileHandle {
         if self.pending.is_empty() {
             return Ok(len);
         }
-        let accum = self.pending.accum.lock().unwrap();
-        Ok(self.source.len(&self.file)?.max(accum.end()))
+        let writes = self.pending.writes.lock().unwrap();
+        let pending = writes.accum.end().max(writes.held.end());
+        Ok(self.source.len(&self.file)?.max(pending))
     }
 
     /// The failure record of this handle's writer.
@@ -1719,6 +1816,22 @@ impl FileHandle {
         Ok(())
     }
 
+    /// Make the file reach `eof` if it ends before it.
+    pub(crate) fn extend_to(&self, eof: u64) -> std::io::Result<()> {
+        let _admitted = self.failure.admit()?;
+        let want = self.abs(eof)?;
+        if self.file.metadata()?.len() < want {
+            set_len(&self.file, want)?;
+        }
+        Ok(())
+    }
+
+    /// Write out the accumulator, and how far the file then reaches.
+    pub(crate) fn reach(&self) -> std::io::Result<u64> {
+        self.flush()?;
+        Ok(self.file.metadata()?.len().saturating_sub(self.base))
+    }
+
     /// Drop what waits to be written of the `len` bytes at `offset`, a block
     /// that goes back to the allocator: a run the file refuses for them would
     /// hold up the writes before them.
@@ -1727,9 +1840,24 @@ impl FileHandle {
             return;
         }
         if let Ok(at) = self.abs(offset) {
-            self.pending
-                .with(|accum| accum.forget(at, at.saturating_add(len)));
+            let end = at.saturating_add(len);
+            self.pending.with(|w| {
+                w.accum.forget(at, end);
+                // Refused memory, it keeps bytes no write leads to.
+                let _ = w.held.cut(at, end);
+            });
         }
+    }
+
+    /// End the file at `end`, giving up what waits to be written past it and
+    /// what the file refuses before it.
+    pub(crate) fn end_at(&self, end: u64) -> std::io::Result<()> {
+        self.forget(end, u64::MAX);
+        {
+            let _admitted = self.failure.admit()?;
+            self.pending.with(|w| w.accum.give_up(&self.file));
+        }
+        self.set_eof(end)
     }
 
     /// End the file at `end` if it goes on past it. `end` is asked for with
@@ -1758,7 +1886,7 @@ impl Drop for FileHandle {
         if self.failure.get().is_some() {
             return;
         }
-        let told = self.pending.accum.lock().unwrap().refused;
+        let told = self.pending.writes.lock().unwrap().accum.refused;
         match self.flush() {
             Err(e) if !told => eprintln!(
                 "rust-hdf5: failed to flush buffered file writes on drop: {e}. \

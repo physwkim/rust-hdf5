@@ -12,6 +12,7 @@ pub(crate) mod free_space_io;
 pub(crate) mod frozen;
 #[cfg(all(test, unix, feature = "deflate"))]
 pub(crate) mod full_disk;
+pub(crate) mod held;
 pub(crate) mod hyperslab;
 pub mod locking;
 pub(crate) mod object_header_io;

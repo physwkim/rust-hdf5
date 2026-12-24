@@ -109,17 +109,20 @@ pub(super) fn full() -> Error {
 mod tests {
     use super::*;
     use crate::file::H5File;
+    use crate::format::messages::attribute::AttributeMessage;
     use crate::format::messages::dataspace::DataspaceMessage;
     use crate::format::messages::datatype::DatatypeMessage;
     use crate::format::messages::filter::FilterPipeline;
+    use crate::format::messages::superblock_ext::FileSpaceStrategy;
+    use crate::format::messages::virtual_mapping::VirtualMapping;
     use crate::format::reference::ReferenceTarget;
     use crate::format::selection::Selection;
     use crate::format::LibverBound;
     #[cfg(not(feature = "threadsafe"))]
     use crate::io::file_handle::FileHandle;
-    use crate::io::reader::Hdf5Reader;
+    use crate::io::reader::{FileAttr, Hdf5Reader};
     use crate::io::swmr::SwmrWriter;
-    use crate::io::writer::{AttrTarget, FileCreateOptions, Hdf5Writer};
+    use crate::io::writer::{AttrTarget, FileCreateOptions, FileSpaceConfig, Hdf5Writer};
     use crate::io::IoResult;
     use std::path::{Path, PathBuf};
 
@@ -354,6 +357,174 @@ mod tests {
         check([2, 2, 1]);
         w.close().unwrap();
         check([2, 2, 1]);
+    }
+
+    /// A streaming session with frames buffered, before and after its start.
+    #[test]
+    fn a_refused_swmr_start_or_close_can_be_made_again() {
+        const SETS: [(&str, u64); 3] = [("a", 4), ("big", 300), ("c", 40)];
+        let dir = TmpDir::new("restart");
+        let append = |w: &mut SwmrWriter, frame: u8| {
+            for (i, (_, len)) in SETS.into_iter().enumerate() {
+                w.append_frame(i, &vec![frame; len as usize])?;
+            }
+            IoResult::Ok(())
+        };
+        let check = |frames: u8, when: &str| {
+            let r = Hdf5Reader::open_swmr(&dir.file()).unwrap_or_else(|e| panic!("{when}: {e}"));
+            for (name, len) in SETS {
+                let want: Vec<u8> = (1..=frames).flat_map(|f| vec![f; len as usize]).collect();
+                assert!(
+                    r.read_dataset_raw(name).unwrap() == want,
+                    "{when}: {name} of {frames}"
+                );
+            }
+        };
+        let create = || {
+            unlimited();
+            let mut w = SwmrWriter::create(&dir.file()).unwrap();
+            for (name, len) in SETS {
+                w.create_streaming_dataset_chunked(name, u8_type(), &[len], &[2, len])
+                    .unwrap();
+            }
+            for frame in 1..=3 {
+                append(&mut w, frame).unwrap();
+            }
+            w
+        };
+        for room in 0.. {
+            let when = format!("room for {room} blocks to start");
+            let mut w = create();
+            leave(room);
+            let started = w.start_swmr();
+            unlimited();
+            if started.is_err() {
+                w.start_swmr().unwrap_or_else(|e| panic!("{when}: {e}"));
+            }
+            check(3, &when);
+            append(&mut w, 4).unwrap();
+            append(&mut w, 5).unwrap();
+            w.flush().unwrap();
+            check(5, &when);
+            w.close().unwrap();
+            check(5, &when);
+            if started.is_ok() {
+                break;
+            }
+
+            let mut w = create();
+            leave(room);
+            w.start_swmr().unwrap_err();
+            unlimited();
+            w.close().unwrap_or_else(|e| panic!("{when}, closed: {e}"));
+            check(3, &when);
+        }
+        for room in 0.. {
+            let when = format!("room for {room} blocks to close");
+            let live = || {
+                let mut w = create();
+                w.start_swmr().unwrap();
+                append(&mut w, 4).unwrap();
+                w.flush().unwrap();
+                w.writer_mut()
+                    .add_dataset_attribute(0, number("added", 1))
+                    .unwrap();
+                leave(room);
+                let appended = append(&mut w, 5);
+                (w, appended.is_ok())
+            };
+            let (mut w, appended) = live();
+            if w.try_close().is_ok() {
+                assert!(appended, "{when}");
+                check(5, &when);
+                break;
+            }
+            unlimited();
+            w.try_close().unwrap_or_else(|e| panic!("{when}: {e}"));
+            if appended {
+                check(5, &when);
+            }
+
+            let (w, _) = live();
+            w.close().unwrap_err();
+            unlimited();
+            let r = Hdf5Reader::open(&dir.file()).unwrap_or_else(|e| panic!("{when}: {e}"));
+            for (name, len) in SETS {
+                let got = r.read_dataset_raw(name).unwrap();
+                let frames: Vec<_> = got.chunks(len as usize).map(|f| f[0]).collect();
+                assert!(got
+                    .chunks(len as usize)
+                    .all(|f| f.iter().all(|&b| b == f[0])));
+                // The last one not stored is there as the fill value.
+                let known: [&[u8]; 3] = [&[1, 2, 3, 4], &[1, 2, 3, 4, 0], &[1, 2, 3, 4, 5]];
+                assert!(known.contains(&&frames[..]), "{when}: {name}: {frames:?}");
+            }
+        }
+    }
+
+    /// A file that was readable stays so when the session that reopened it
+    /// cannot start SWMR, and is given up or starts it later.
+    #[test]
+    fn a_refused_swmr_start_leaves_a_reopened_file_readable() {
+        const FRAME: usize = 40;
+        let dir = TmpDir::new("reopened");
+        let made = dir.0.join("made");
+        let mut w = SwmrWriter::create(&made).unwrap();
+        for name in ["a", "b"] {
+            w.create_streaming_dataset(name, u8_type(), &[FRAME as u64])
+                .unwrap();
+        }
+        let append = |w: &mut SwmrWriter, frame: u8| {
+            (0..2).for_each(|i| w.append_frame(i, &[frame; FRAME]).unwrap());
+        };
+        (1..=20).for_each(|frame| append(&mut w, frame));
+        w.close().unwrap();
+
+        let check = |known: &[u8], when: &str| {
+            let r = Hdf5Reader::open_swmr(&dir.file()).unwrap_or_else(|e| panic!("{when}: {e}"));
+            for name in ["a", "b"] {
+                let got = r
+                    .read_dataset_raw(name)
+                    .unwrap_or_else(|e| panic!("{when}: {name}: {e}"));
+                let frames = (got.len() / FRAME) as u8;
+                assert!(known.contains(&frames), "{when}: {frames} of {name}");
+                let want: Vec<u8> = (1..=frames).flat_map(|f| [f; FRAME]).collect();
+                assert!(got == want, "{when}: {name}");
+            }
+        };
+        for room in 0.. {
+            let when = format!("room for {room} blocks");
+            let reopen = || {
+                unlimited();
+                std::fs::copy(&made, dir.file()).unwrap();
+                let mut w = SwmrWriter::open_append(&dir.file()).unwrap();
+                (21..=60).for_each(|frame| append(&mut w, frame));
+                w.writer_mut()
+                    .add_dataset_attribute(0, number("added", 1))
+                    .unwrap();
+                leave(room);
+                let started = w.start_swmr();
+                (w, started)
+            };
+            let (mut w, started) = reopen();
+            unlimited();
+            if started.is_err() {
+                w.start_swmr().unwrap_or_else(|e| panic!("{when}: {e}"));
+            }
+            check(&[60], &when);
+            append(&mut w, 61);
+            w.close().unwrap();
+            check(&[61], &when);
+            if started.is_ok() {
+                assert!(room > 0);
+                break;
+            }
+
+            let (w, _) = reopen();
+            drop(w);
+            unlimited();
+            check(&[20, 60], &when);
+        }
     }
 
     /// A chunk the disk refuses takes no room in the file.
@@ -808,5 +979,451 @@ mod tests {
             let r = Hdf5Reader::open(path).unwrap();
             ["regions", "revised"].map(|name| r.read_references(name).unwrap())
         });
+    }
+
+    /// Every group, attribute value and dataset's bytes, and the elements of
+    /// `strings`; of a dataset `deleted` and a string `replaced` only that
+    /// they are there, as something else may have taken their space.
+    fn contents(path: &Path, when: &str) -> HashMap<String, Vec<Vec<u8>>> {
+        let r = Hdf5Reader::open(path).unwrap_or_else(|e| panic!("{when}: {e}"));
+        let mut all = HashMap::new();
+        let mut attribute = |of: &str, name: &str, value: IoResult<FileAttr<'_>>| {
+            let value = value.unwrap_or_else(|e| panic!("{when}: {name} of {of}: {e}"));
+            let data = match &value.message().datatype {
+                DatatypeMessage::VarLenString { .. } if name.contains("replaced") => Vec::new(),
+                DatatypeMessage::VarLenString { .. } => {
+                    let text = value.string_value();
+                    let text = text.unwrap_or_else(|e| panic!("{when}: {name} of {of}: {e}"));
+                    text.into_bytes()
+                }
+                _ => value.message().data.clone(),
+            };
+            all.insert(format!("{of}@{name}"), vec![data]);
+        };
+        for name in r.root_attr_names().unwrap() {
+            attribute("/", &name, r.root_attr(&name));
+        }
+        for group in r.visit_groups() {
+            for name in r.group_attr_names(&group).unwrap() {
+                attribute(&group, &name, r.group_attr(&group, &name));
+            }
+        }
+        for dataset in r.dataset_names() {
+            // One without its mapping lists no attribute.
+            if dataset == "deleted map" {
+                continue;
+            }
+            for name in r.dataset_attr_names(&dataset).unwrap() {
+                attribute(&dataset, &name, r.dataset_attr(&dataset, &name));
+            }
+        }
+        for group in r.visit_groups() {
+            all.insert(format!("{group}/"), Vec::new());
+        }
+        for name in r.dataset_names() {
+            let pieces = if name.contains("deleted") {
+                Vec::new()
+            } else if name == "strings" {
+                let strings = r.read_vlen_strings(&name).unwrap();
+                strings.into_iter().map(String::into_bytes).collect()
+            } else {
+                let data = r.read_dataset_raw(&name);
+                let data = data.unwrap_or_else(|e| panic!("{when}: {name}: {e}"));
+                data.chunks(96).map(<[u8]>::to_vec).collect()
+            };
+            all.insert(name, pieces);
+        }
+        all
+    }
+
+    /// Every piece `before` a session has is there as it was, or as `after`
+    /// it; one only the session has may be unwritten too, and what it deleted
+    /// be gone.
+    fn assert_readable(
+        got: &HashMap<String, Vec<Vec<u8>>>,
+        before: &HashMap<String, Vec<Vec<u8>>>,
+        after: &HashMap<String, Vec<Vec<u8>>>,
+        when: &str,
+    ) {
+        for (name, before) in before {
+            let after = after.get(name);
+            let Some(got) = got.get(name) else {
+                assert!(after.is_none(), "{when}: no {name}");
+                continue;
+            };
+            assert!(got.len() >= before.len().min(after.map_or(0, Vec::len)));
+            for (i, piece) in got.iter().enumerate() {
+                let new = after.and_then(|a| a.get(i));
+                let known = [before.get(i), new].contains(&Some(piece));
+                let unwritten =
+                    (before.get(i).is_none() || new.is_none()) && piece.iter().all(|&b| b == 0);
+                assert!(known || unwritten, "{when}: piece {i} of {name}");
+            }
+        }
+    }
+
+    /// A close the disk refuses, whichever of its writes, leaves what the
+    /// file had before the session readable, for later sessions too; closed
+    /// again on a roomier disk, it has all the session wrote.
+    ///
+    /// `made` are the steps that make the file, `session` those of the
+    /// session on it.
+    fn check_closes(label: &str, create: fn(&Path) -> Hdf5Writer, made: Steps, session: Steps) {
+        let dir = TmpDir::new(label);
+        let made_path = dir.0.join("made.h5");
+        let w = create(&made_path);
+        for (name, step) in made.0 {
+            step(&w).unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+        w.close().unwrap();
+        let before = contents(&made_path, "made");
+        let run = |room: Option<usize>| {
+            unlimited();
+            std::fs::copy(&made_path, dir.file()).unwrap();
+            let w = Hdf5Writer::open_append(&dir.file()).unwrap();
+            if let Some(room) = room {
+                leave(room);
+            }
+            let mut refused = Vec::new();
+            for (i, (_, step)) in session.0.iter().enumerate() {
+                if step(&w).is_err() {
+                    refused.push(i);
+                }
+            }
+            (w, refused)
+        };
+        run(None).0.close().unwrap();
+        let after = contents(&dir.file(), "whole");
+        let mut closes = 0;
+        for room in 0.. {
+            let when = format!("{label}, room for {room} blocks");
+            let (mut w, refused) = run(Some(room));
+            if !refused.is_empty() && room % 4 != 0 {
+                continue;
+            }
+            // The old strings are freed before the new ones are written.
+            let mut before = before.clone();
+            if !refused.is_empty() {
+                before.remove("strings");
+            }
+            let check = |when: &str| {
+                let got = contents(&dir.file(), when);
+                assert_readable(&got, &before, &after, when);
+                got == after
+            };
+            if w.try_close(true).is_ok() {
+                drop(w);
+                assert_eq!(check(&when), refused.is_empty(), "{when}");
+                if refused.is_empty() {
+                    break;
+                }
+                continue;
+            }
+            closes += usize::from(refused.is_empty());
+
+            // Closed again with room for what was refused.
+            leave(1 << 20);
+            let all = w.is_open();
+            for i in refused {
+                if all {
+                    let (name, step) = &session.0[i];
+                    step(&w).unwrap_or_else(|e| panic!("{when}: {name}: {e}"));
+                }
+            }
+            w.try_close(true).unwrap_or_else(|e| panic!("{when}: {e}"));
+            drop(w);
+            let same = check(&when);
+            assert!(same || !all, "{when}: some of the session is lost");
+
+            // Given up, by a close that may not be made again or by none.
+            let (mut w, _) = run(Some(room));
+            if room % 2 == 0 {
+                w.try_close(true).unwrap_err();
+                drop(w);
+            } else {
+                w.close().unwrap_err();
+            }
+            unlimited();
+            check(&format!("{when}, given up"));
+            let w = Hdf5Writer::open_append(&dir.file()).unwrap();
+            for name in ["later", "latest"] {
+                w.create_dataset(name, u8_type(), &[4096])
+                    .and_then(|i| w.write_dataset_raw(i, &noise(4, 4096)))
+                    .unwrap();
+            }
+            w.close().unwrap();
+            check(&format!("{when}, written again"));
+        }
+        assert!(closes > 20, "{label}: {closes} closes were refused");
+    }
+
+    fn number(name: &str, value: u8) -> AttributeMessage {
+        AttributeMessage::scalar_numeric(name, u8_type(), vec![value])
+    }
+
+    /// Links and attributes enough for storage outside the headers.
+    fn names(steps: &mut Steps, dataset: &'static str) {
+        for i in 0..10u8 {
+            steps.add("name a group", move |w| {
+                w.create_group("/", &format!("group {i}")).map(drop)
+            });
+            steps.add("name attributes", move |w| {
+                let attribute = number(&format!("attribute {i}"), i);
+                w.add_root_attribute(attribute.clone())?;
+                w.add_dataset_attribute(at(w, dataset), attribute)
+            });
+        }
+    }
+
+    fn latest_files() -> (Steps, Steps) {
+        let (mut made, mut session) = (Steps::default(), Steps::default());
+        made.add("create", |w| {
+            let (n, c) = ([96 * 12], [96]);
+            for name in ["ea", "eaf", "shrunk"] {
+                if name == "eaf" {
+                    w.create_chunked_dataset_with_pipeline(
+                        name,
+                        u8_type(),
+                        &n,
+                        &[MAX],
+                        &c,
+                        deflate(),
+                    )?;
+                } else {
+                    w.create_chunked_dataset(name, u8_type(), &n, &[MAX], &c)?;
+                }
+            }
+            w.create_fixed_array_dataset_with_pipeline("fa", u8_type(), &n, &c, deflate())?;
+            w.create_btree_v2_dataset_with_pipeline(
+                "bt2",
+                u8_type(),
+                &[12, 96],
+                &[MAX, MAX],
+                &[1, 96],
+                deflate(),
+            )?;
+            w.create_implicit_dataset("implicit", u8_type(), &n, &c)?;
+            w.create_single_chunk_dataset_with_pipeline("single", u8_type(), &n, &n, deflate())?;
+            w.create_single_chunk_dataset_with_pipeline("unwritten", u8_type(), &n, &n, deflate())?;
+            w.create_dataset("contiguous", u8_type(), &n)?;
+            w.create_vlen_string_dataset("strings", &strs(&strings(1, 40)), &[40], 1)?;
+            Ok(())
+        });
+        // Of `fa` only half: the session writes chunks between them.
+        for (seed, c) in (0..12).enumerate() {
+            let data = move || noise(seed as u64, 96);
+            made.add("write a chunk", move |w| {
+                for name in ["ea", "eaf", "shrunk", "implicit"] {
+                    w.write_chunk_at_coords(at(w, name), &[c], &data())?;
+                }
+                if c % 2 == 0 {
+                    w.write_chunk_at_coords(at(w, "fa"), &[c], &data())?;
+                }
+                w.write_chunk_at_coords(at(w, "bt2"), &[c, 0], &data())
+            });
+        }
+        made.add("write a block", |w| {
+            w.write_chunk_at_coords(at(w, "single"), &[0], &noise(2, 96 * 12))?;
+            w.write_dataset_raw(at(w, "contiguous"), &noise(3, 96 * 12))
+        });
+
+        for c in (0..30u64).step_by(3) {
+            for name in ["ea", "eaf", "bt2", "fa"] {
+                session.add(&format!("chunk {c} of {name}"), move |w| {
+                    let i = at(w, name);
+                    let (to, coords): (&[u64], &[u64]) = match name {
+                        "bt2" => (&[30, 96], &[c, 0]),
+                        _ => (&[96 * 30], &[c]),
+                    };
+                    match name {
+                        "fa" if c >= 12 => return Ok(()),
+                        "fa" => {}
+                        _ => w.extend_dataset(i, to)?,
+                    }
+                    w.write_chunk_at_coords(i, coords, &noise(c + 50, 96))
+                });
+            }
+        }
+        session.add("write a block", |w| {
+            for name in ["single", "unwritten"] {
+                w.write_chunk_at_coords(at(w, name), &[0], &noise(4, 96 * 12))?;
+            }
+            w.write_dataset_raw(at(w, "contiguous"), &noise(5, 96 * 12))
+        });
+        session.add("write strings", |w| {
+            w.write_vlen_strings_slice(at(w, "strings"), 5, &strs(&strings(2, 10)))
+        });
+        session.add("shrink", |w| {
+            w.set_dataset_extent(at(w, "shrunk"), &[96 * 5])
+        });
+        (made, session)
+    }
+
+    /// A file with links and attributes in storage of their own, and a session
+    /// that changes and deletes some of each.
+    fn named_objects() -> (Steps, Steps) {
+        let (mut made, mut session) = (Steps::default(), Steps::default());
+        made.add("create", |w| {
+            for name in ["kept", "deleted", "deleted later"] {
+                w.create_dataset(name, u8_type(), &[96])
+                    .and_then(|i| w.write_dataset_raw(i, &noise(1, 96)))?;
+            }
+            for i in 0..12 {
+                w.create_group("/", &format!("group {i}"))?;
+            }
+            for i in 0..12 {
+                for parent in ["/group 0", "/group 1"] {
+                    w.create_group(parent, &format!("member {i}"))?;
+                }
+            }
+            w.create_dataset("group 0/deleted too", u8_type(), &[10])?;
+            w.create_vlen_string_dataset("deleted strings", &strs(&strings(4, 9)), &[9], 1)?;
+            let source = VirtualMapping {
+                source_file_name: ".".into(),
+                source_dset_name: "kept".into(),
+                source_selection: Selection::All,
+                virtual_selection: Selection::All,
+            };
+            let extent = DataspaceMessage::simple(&[96]);
+            let mappings = [(source, vec![96])];
+            for name in ["mapped", "deleted map"] {
+                w.create_virtual_dataset(name, u8_type(), extent.clone(), &mappings)?;
+            }
+            for name in ["text", "replaced text"] {
+                w.set_vlen_string_attribute(AttrTarget::Root, name, name)?;
+                w.set_vlen_string_attribute(AttrTarget::Group("group 1"), name, name)?;
+            }
+            for i in 0..12 {
+                let attribute = || number(&format!("attribute {i}"), i);
+                w.add_root_attribute(attribute())?;
+                for name in ["kept", "deleted"] {
+                    w.add_dataset_attribute(at(w, name), attribute())?;
+                }
+                for name in ["group 0", "group 1"] {
+                    w.set_attribute(AttrTarget::Group(name), attribute())?;
+                }
+            }
+            Ok(())
+        });
+        for (name, len) in [("new", 500), ("newer", 4000)] {
+            session.add("delete", move |w| match name {
+                "new" => {
+                    w.delete_dataset("deleted map")?;
+                    w.delete_dataset("deleted strings")?;
+                    w.delete_dataset("deleted")
+                }
+                _ => {
+                    w.delete_dataset("deleted later")?;
+                    w.delete_group("group 0")
+                }
+            });
+            // What the delete gives up is taken at once.
+            session.add("create", move |w| {
+                let i = w.create_dataset(name, u8_type(), &[len])?;
+                w.write_dataset_raw(i, &noise(2, len as usize))
+            });
+        }
+        session.add("change attributes", |w| {
+            for i in 0..80 {
+                let attribute = || number(&format!("attribute {i}"), 100 + i);
+                w.add_root_attribute(attribute())?;
+                w.add_dataset_attribute(at(w, "kept"), attribute())?;
+                w.set_attribute(AttrTarget::Group("group 1"), attribute())?;
+            }
+            for target in [AttrTarget::Root, AttrTarget::Group("group 1")] {
+                w.set_vlen_string_attribute(target, "replaced text", "another")?;
+            }
+            Ok(())
+        });
+        session.add("change links", |w| {
+            w.delete_group("group 1/member 3")?;
+            w.create_group("/group 1", "another member")?;
+            w.delete_group("group 5")?;
+            w.create_group("/", "another group").map(drop)
+        });
+        (made, session)
+    }
+
+    #[test]
+    fn a_refused_close_leaves_the_names_as_they_were() {
+        let (made, session) = named_objects();
+        check_closes("names", latest, made, session);
+    }
+
+    #[test]
+    fn a_refused_close_leaves_the_symbol_tables_as_they_were() {
+        let (made, session) = named_objects();
+        check_closes("tables", classic, made, session);
+    }
+
+    #[test]
+    fn a_refused_close_leaves_the_file_as_it_was() {
+        let (made, mut session) = latest_files();
+        names(&mut session, "ea");
+        check_closes("close", latest, made, session);
+    }
+
+    /// Its superblock extension lists the free space, which the session
+    /// takes from.
+    #[test]
+    fn a_refused_close_leaves_a_file_with_a_free_list_as_it_was() {
+        let create = |path: &Path| {
+            let file_space = FileSpaceConfig::new(FileSpaceStrategy::FsmAggr, true, 1);
+            let options = FileCreateOptions {
+                file_space,
+                ..Default::default()
+            };
+            let mut w = Hdf5Writer::create_with_options(path, options).unwrap();
+            w.set_track_times(false);
+            w
+        };
+        let (mut made, session) = latest_files();
+        made.add("free", |w| {
+            let i = w.create_dataset("freed", u8_type(), &[3000])?;
+            w.write_dataset_raw(i, &noise(4, 3000))?;
+            w.create_dataset("last", u8_type(), &[10])
+                .and_then(|i| w.write_dataset_raw(i, &[1; 10]))?;
+            w.delete_dataset("freed")
+        });
+        check_closes("list", create, made, session);
+    }
+
+    #[test]
+    fn a_refused_close_leaves_a_classic_file_as_it_was() {
+        let (mut made, mut session) = (Steps::default(), Steps::default());
+        for name in ["bt1", "bt1f", "emptied", "shrunk"] {
+            made.add("create", move |w| {
+                let filter = (name != "bt1").then(deflate);
+                let n = [96 * 40];
+                w.create_btree_v1_dataset(name, u8_type(), &n, &[MAX], &[96], filter)
+                    .map(drop)
+            });
+            for c in 0..40 {
+                made.add("write a chunk", move |w| {
+                    w.write_chunk_at_coords(at(w, name), &[c], &noise(c, 96))
+                });
+            }
+        }
+        made.add("create a block", |w| {
+            let i = w.create_dataset("contiguous", u8_type(), &[96])?;
+            w.write_dataset_raw(i, &noise(3, 96))
+        });
+        for c in (0..150u64).step_by(4) {
+            for name in ["bt1", "bt1f"] {
+                session.add(&format!("chunk {c} of {name}"), move |w| {
+                    let i = at(w, name);
+                    w.extend_dataset(i, &[96 * 150])?;
+                    w.write_chunk_at_coords(i, &[c], &noise(c + 50, 96))
+                });
+            }
+        }
+        for (name, to) in [("emptied", 0), ("shrunk", 96 * 3)] {
+            session.add("shrink", move |w| w.set_dataset_extent(at(w, name), &[to]));
+        }
+        session.add("write a block", |w| {
+            w.write_dataset_raw(at(w, "contiguous"), &noise(5, 96))
+        });
+        names(&mut session, "bt1");
+        check_closes("classic", classic, made, session);
     }
 }

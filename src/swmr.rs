@@ -873,8 +873,12 @@ impl SwmrFileWriter {
     }
 
     /// Signal the start of SWMR mode.
+    ///
+    /// If the disk is too full for it, it can be called again once there is
+    /// room.
     pub fn start_swmr(&mut self) -> Result<()> {
-        self.op_mut()?.start_swmr()?;
+        let _op = self.inner.enter_close()?;
+        self.inner.start_swmr()?;
         Ok(())
     }
 
@@ -998,6 +1002,14 @@ impl SwmrFileWriter {
     /// Close and finalize the file.
     pub fn close(self) -> Result<()> {
         self.inner.close()?;
+        Ok(())
+    }
+
+    /// [`close`](Self::close) that can be called again after it failed, as
+    /// [`H5File::try_close`](crate::H5File::try_close). Once it succeeds, the
+    /// writer refuses every operation.
+    pub fn try_close(&mut self) -> Result<()> {
+        self.inner.try_close()?;
         Ok(())
     }
 

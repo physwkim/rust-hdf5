@@ -526,7 +526,10 @@ impl SwmrWriter {
     /// dataset has buffered, so the bands those frames sit in are written
     /// first, zero-padded, as `flush` writes them.
     pub fn start_swmr(&mut self) -> IoResult<()> {
-        self.write_band_buffers(Tail::Write).into_result()?;
+        // One that failed on the headers has written the bands.
+        if self.writer.is_open() {
+            self.write_band_buffers(Tail::Write).into_result()?;
+        }
         // Releases the writer's lock too, so nothing keeps a second writer
         // out from here on: the SWMR protocol assumes a single writer.
         self.writer.finalize_for_swmr()?;
@@ -1088,6 +1091,23 @@ impl SwmrWriter {
         self.writer.enter()
     }
 
+    /// [`Hdf5Writer::enter_close`].
+    #[track_caller]
+    pub(crate) fn enter_close(&self) -> IoResult<Entered> {
+        self.writer.enter_close()
+    }
+
+    /// [`close`](Self::close) that can be called again after it failed:
+    /// [`Hdf5Writer::try_close`]. A band the file refuses stays buffered.
+    #[track_caller]
+    pub(crate) fn try_close(&mut self) -> IoResult<()> {
+        let _op = self.writer.enter_close()?;
+        if self.writer.is_open() {
+            self.write_band_buffers(Tail::Write).into_result()?;
+        }
+        self.writer.try_close(true)
+    }
+
     /// Close and finalize the file.
     ///
     /// Any partially filled multi-frame chunk band is written (zero-padded)
@@ -1106,8 +1126,12 @@ impl SwmrWriter {
 
     #[track_caller]
     fn close_with(mut self, sync: bool) -> IoResult<()> {
-        let _op = self.writer.enter()?;
-        let drained = self.write_band_buffers(Tail::Write).into_result();
+        let _op = self.writer.enter_close()?;
+        let drained = if self.writer.is_open() {
+            self.write_band_buffers(Tail::Write).into_result()
+        } else {
+            Ok(())
+        };
         // A band the drain could not write is lost with the error returned
         // here; left in the buffer, `Drop` would retry the same write and
         // print over the error the caller is already handling.
