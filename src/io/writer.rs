@@ -10954,7 +10954,7 @@ impl Hdf5Writer {
         }
         self.remove_or_leak_heap_objects(reclaim.heap_objects);
         for (addr, len, class) in reclaim.blocks {
-            self.allocator.free(addr, len, class);
+            self.release_block(addr, len, class);
         }
         self.unlinked.lock().extend(reclaim.headers);
         for &i in &release.datasets {
@@ -11913,7 +11913,7 @@ impl Hdf5Writer {
             }
         }
         for (addr, len) in reclaim.headers {
-            self.allocator.free(addr, len, FreeSpaceClass::Metadata);
+            self.release_block(addr, len, FreeSpaceClass::Metadata);
         }
         Ok(freed)
     }
@@ -11968,7 +11968,7 @@ impl Hdf5Writer {
         let blocks = self.dense_link_blocks(scope)?;
         self.dense_links.lock().remove(&scope);
         for (addr, len) in blocks {
-            self.allocator.free(addr, len, FreeSpaceClass::Metadata);
+            self.release_block(addr, len, FreeSpaceClass::Metadata);
         }
         Ok(())
     }
@@ -11982,7 +11982,7 @@ impl Hdf5Writer {
         corder_bt2_addr: Option<u64>,
     ) -> IoResult<()> {
         for (addr, len) in self.dense_storage_blocks(heap_addr, name_bt2_addr, corder_bt2_addr)? {
-            self.allocator.free(addr, len, FreeSpaceClass::Metadata);
+            self.release_block(addr, len, FreeSpaceClass::Metadata);
         }
         Ok(())
     }
@@ -13543,7 +13543,7 @@ impl Hdf5Writer {
                 // A block a SWMR reader may be walking stays allocated, as
                 // everywhere else under `swmr_active`.
                 None if !self.swmr_active => {
-                    self.allocator.free(addr, len, FreeSpaceClass::Metadata);
+                    self.release_block(addr, len, FreeSpaceClass::Metadata);
                 }
                 None => {}
             }
@@ -17036,7 +17036,7 @@ impl Hdf5Writer {
         // Under SWMR a reader may still be walking the blocks given up.
         if !self.swmr_active {
             for (addr, len) in frees {
-                self.allocator.free(addr, len, FreeSpaceClass::Metadata);
+                self.release_block(addr, len, FreeSpaceClass::Metadata);
             }
         }
         if let Some(found) = sohm.found.lock().as_deref_mut() {
@@ -17211,7 +17211,7 @@ impl Hdf5Writer {
         // old manager occupied is free space the new one records, and the new
         // one may be laid out in it.
         for &(addr, len) in &fs.superseded {
-            self.allocator.free(addr, len, FreeSpaceClass::Metadata);
+            self.release_block(addr, len, FreeSpaceClass::Metadata);
         }
 
         let hdr_size = FreeSpaceHeader::encoded_size(&self.ctx) as u64;
@@ -17385,8 +17385,7 @@ impl Hdf5Writer {
                 for p in &mut placed {
                     let needed = size_of(sections_of(p.manager));
                     if needed > p.sect_size {
-                        self.allocator
-                            .free(p.sect_addr, p.sect_size, FreeSpaceClass::Metadata);
+                        self.release_block(p.sect_addr, p.sect_size, FreeSpaceClass::Metadata);
                         p.sect_size = needed;
                         p.sect_addr = self.allocator.allocate(needed, FreeSpaceClass::Metadata);
                         changed = true;
@@ -17507,7 +17506,7 @@ impl Hdf5Writer {
         // superseded structure follows.
         if let Some(held) = self.extension.held.lock().take() {
             for (addr, len) in held.blocks {
-                self.allocator.free(addr, len, FreeSpaceClass::Metadata);
+                self.release_block(addr, len, FreeSpaceClass::Metadata);
             }
         }
         let addr = self
@@ -18283,8 +18282,9 @@ impl Hdf5Writer {
         let mut m = ds.lock();
         if matches!(m.contiguous_target(), Some(ContiguousTarget::Local(_))) {
             let addr = std::mem::replace(&mut m.data_addr, UNDEF_ADDR);
-            self.allocator
-                .free(addr, m.data_size, FreeSpaceClass::RawData);
+            let block = (addr, m.data_size, FreeSpaceClass::RawData);
+            drop(m);
+            self.give_back(&[block]);
         }
     }
 
@@ -18496,10 +18496,14 @@ impl Hdf5Writer {
     /// needs.
     fn give_back(&self, blocks: &[(u64, u64, FreeSpaceClass)]) {
         for &(addr, len, class) in blocks.iter().rev() {
-            self.handle.forget(addr, len);
-            self.allocator.free(addr, len, class);
+            self.release_block(addr, len, class);
         }
         self.cut_unnamed();
+    }
+
+    /// Free a block nothing leads to any more.
+    fn release_block(&self, addr: u64, len: u64, class: FreeSpaceClass) {
+        self.allocator.release(&self.handle, addr, len, len, class);
     }
 
     /// End the file past what it needs, where nothing names its blocks.
@@ -18679,8 +18683,8 @@ impl Hdf5Writer {
             if undo.iter().all(has) {
                 for part in taken {
                     let len = part.end - part.start;
-                    self.handle.forget(part.start, len);
-                    self.allocator.free_part(part.start, len, new_len, CLASS);
+                    self.allocator
+                        .release(&self.handle, part.start, len, new_len, CLASS);
                 }
                 self.cut_unnamed();
             }
@@ -18688,7 +18692,8 @@ impl Hdf5Writer {
         }
         for part in outside(&was, &new) {
             let len = part.end - part.start;
-            (self.allocator).free_part(part.start, len, old.nbytes, CLASS);
+            self.allocator
+                .release(&self.handle, part.start, len, old.nbytes, CLASS);
         }
         Ok((addr, record))
     }
@@ -18704,7 +18709,7 @@ impl Hdf5Writer {
             return;
         }
         if addr >= self.named_end.get() {
-            self.allocator.free(addr, len, FreeSpaceClass::RawData);
+            self.release_block(addr, len, FreeSpaceClass::RawData);
             return;
         }
         let mut replaced = ds.replaced.lock();
@@ -18719,7 +18724,7 @@ impl Hdf5Writer {
             let mut replaced = ds.replaced.lock();
             replaced.blocks.push((addr, len, FreeSpaceClass::Metadata));
         } else {
-            self.allocator.free(addr, len, FreeSpaceClass::Metadata);
+            self.release_block(addr, len, FreeSpaceClass::Metadata);
         }
     }
 
@@ -18730,7 +18735,7 @@ impl Hdf5Writer {
         replaced.bytes = 0;
         replaced.blocks.retain(|&(addr, len, class)| {
             if addr >= named_end {
-                self.allocator.free(addr, len, class);
+                self.release_block(addr, len, class);
             }
             addr < named_end
         });
@@ -21914,8 +21919,7 @@ impl Hdf5Writer {
         for (addr, declared, rewritten) in changed {
             match rewritten {
                 None => {
-                    self.allocator
-                        .free(addr, declared as u64, FreeSpaceClass::RawData);
+                    self.release_block(addr, declared as u64, FreeSpaceClass::RawData);
                     // The block is gone; a lingering entry would let an insert
                     // pack into space the allocator can hand to anything.
                     cwfs.retain(|e| e.addr != addr);
@@ -27309,7 +27313,7 @@ impl Hdf5Writer {
         );
         // What replaces them in the headers is held back until it all fits.
         for (addr, len) in std::mem::take(&mut *self.unlinked.lock()) {
-            self.allocator.free(addr, len, FreeSpaceClass::Metadata);
+            self.release_block(addr, len, FreeSpaceClass::Metadata);
         }
         for index in 0..self.dataset_count() {
             let named_end = self.settle_extent(index)?;
@@ -27330,8 +27334,7 @@ impl Hdf5Writer {
             if let Some(bt1) = m.btree_v1.as_mut().filter(rootless) {
                 let node_size = bt1.build_tree(element_size, sizeof_addr).node_size() as u64;
                 for addr in bt1.node_addrs.drain(..) {
-                    self.allocator
-                        .free(addr, node_size, FreeSpaceClass::Metadata);
+                    self.release_block(addr, node_size, FreeSpaceClass::Metadata);
                 }
             }
         }
@@ -27826,7 +27829,7 @@ impl Hdf5Writer {
         let chunk0 = blocks.next().expect("a written header has a chunk 0");
         if !self.swmr_active {
             for (addr, len) in blocks {
-                self.allocator.free(addr, len, FreeSpaceClass::Metadata);
+                self.release_block(addr, len, FreeSpaceClass::Metadata);
             }
         }
         chunk0

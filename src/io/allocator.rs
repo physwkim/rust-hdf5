@@ -2,6 +2,7 @@ use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 use crate::format::free_space::{FreeSpaceClass, FreeSpaceManager, SpacePolicy};
+use crate::io::file_handle::FileHandle;
 
 /// `H5F_META_BLOCK_SIZE_DEF` and `H5F_SDATA_BLOCK_SIZE_DEF`
 /// (H5Fprivate.h:349-351): the metadata and small-data aggregators' block
@@ -577,9 +578,18 @@ impl FileAllocator {
         true
     }
 
-    /// Release `len` bytes at `addr`, part of a block of `of` bytes, to the
-    /// manager the whole block belongs to.
-    pub(crate) fn free_part(&self, addr: u64, len: u64, of: u64, class: FreeSpaceClass) {
+    /// Free `len` bytes at `addr`, all or part of a block of `of` bytes, and
+    /// drop what `handle` has yet to write there, as `H5MF__xfree` does by
+    /// `H5F__accum_free`: a full disk would refuse it, and what waits with it.
+    pub(crate) fn release(
+        &self,
+        handle: &FileHandle,
+        addr: u64,
+        len: u64,
+        of: u64,
+        class: FreeSpaceClass,
+    ) {
+        handle.forget(addr, len);
         self.record(addr, len, self.policy.manager(class, of));
     }
 
@@ -771,7 +781,11 @@ mod tests {
                             let (end, old_end) = (addr + len, old + old_len);
                             for (from, to) in [(old, old_end.min(addr)), (old.max(end), old_end)] {
                                 if from < to {
-                                    alloc.free_part(from, to - from, old_len, RAW);
+                                    alloc.record(
+                                        from,
+                                        to - from,
+                                        alloc.policy.manager(RAW, old_len),
+                                    );
                                 }
                             }
                         }

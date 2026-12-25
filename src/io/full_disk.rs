@@ -210,6 +210,7 @@ mod tests {
     use crate::swmr::SwmrFileWriter;
     use std::path::{Path, PathBuf};
 
+    mod freed;
     mod generated;
     mod rewrites;
 

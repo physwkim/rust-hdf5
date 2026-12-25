@@ -626,7 +626,7 @@ pub(crate) fn write_stab(
     let node_size = cfg.snode_btree_node_size(sa, ss);
     let leaf_capacity = cfg.sym_leaf_max_entries() as usize;
     let node_capacity = cfg.snode_max_entries() as usize;
-    let mut blocks = StabBlocks::new(allocator, over);
+    let mut blocks = StabBlocks::new(handle, allocator, over);
 
     // The heap comes first so the tree's keys can name offsets in it.
     let mut heap_bytes = copied(heap.as_bytes())?;
@@ -758,6 +758,7 @@ pub(crate) fn write_stab(
 /// the table it replaces held, while there is one, and from the allocator
 /// past that.
 struct StabBlocks<'a> {
+    handle: &'a FileHandle,
     allocator: &'a FileAllocator,
     over: Option<(Stab, (u64, u64))>,
     nodes: std::vec::IntoIter<u64>,
@@ -765,11 +766,16 @@ struct StabBlocks<'a> {
 }
 
 impl<'a> StabBlocks<'a> {
-    fn new(allocator: &'a FileAllocator, over: Option<&StabContents>) -> Self {
+    fn new(
+        handle: &'a FileHandle,
+        allocator: &'a FileAllocator,
+        over: Option<&StabContents>,
+    ) -> Self {
         let (nodes, snods) = over.map_or_else(Default::default, |o| {
             (o.extents.nodes.clone(), o.extents.snods.clone())
         });
         Self {
+            handle,
             allocator,
             over: over.map(|o| (o.stab, o.extents.heap_data)),
             nodes: nodes.into_iter(),
@@ -807,7 +813,7 @@ impl<'a> StabBlocks<'a> {
         {
             return (addr, grown);
         }
-        self.allocator.free(addr, size, FreeSpaceClass::Metadata);
+        self.release(addr, size);
         (self.fresh(grown), grown)
     }
 
@@ -824,15 +830,18 @@ impl<'a> StabBlocks<'a> {
         self.snods.next().unwrap_or_else(|| self.fresh(size))
     }
 
+    fn release(&self, addr: u64, size: u64) {
+        let class = FreeSpaceClass::Metadata;
+        self.allocator.release(self.handle, addr, size, size, class);
+    }
+
     /// Free the replaced table's blocks the new one did not need.
-    fn release_unused(self, snod_size: u64, node_size: u64) {
-        for addr in self.snods {
-            self.allocator
-                .free(addr, snod_size, FreeSpaceClass::Metadata);
+    fn release_unused(mut self, snod_size: u64, node_size: u64) {
+        while let Some(addr) = self.snods.next() {
+            self.release(addr, snod_size);
         }
-        for addr in self.nodes {
-            self.allocator
-                .free(addr, node_size, FreeSpaceClass::Metadata);
+        while let Some(addr) = self.nodes.next() {
+            self.release(addr, node_size);
         }
     }
 }
