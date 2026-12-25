@@ -25,9 +25,11 @@
 - User instructions per 2 KiB frame against 0.8.7: cached append 85 to 88 %
   fewer, banded SWMR append 25 to 28 % fewer, chunked writes 5 to 7 %
   fewer; plain SWMR append 3 to 5 % more, contiguous writes 3 to 5 % more,
-  `write_chunk` 11 % more.
-- On a reopened file a close makes one more fdatasync, and a string append
-  takes 9 % more instructions. A partial rewrite of a compressed chunk
+  `write_chunk` 10 % more.
+- On a reopened file a close makes one more fdatasync, two more where it
+  moves chunks or headers, and up to 14 in all after a synced flush of a
+  dataset whose chunks move.
+- A string append takes 9 % more instructions. A partial rewrite of a compressed chunk
   takes 3 % more with 64 KiB chunks and up to 36 % more with 200-byte ones:
   its index record is now corrected in the file at once.
 - A whole compressed chunk rewritten to another length has a page of its
@@ -63,6 +65,9 @@
   libhdf5 does too, so an append can lose chunks stored before it: seen with
   a fixed array and a version-1 B-tree on 4 KiB blocks, and with every index
   on smaller ones.
+- A power cut while a file is open for writing can leave its superblock with
+  the end up to 256 KiB ahead and the file not that long yet. It does not
+  open then until it is made that long (`truncate -s`); with 0.8.7 it did.
 - While chunks of a dataset closed on a full disk wait for room, a shrink of
   another dataset is refused too, so it cannot make that room.
 - Large compressed chunks (128 KiB) rewritten at changing lengths over many
