@@ -12227,10 +12227,11 @@ impl Hdf5Writer {
             return Ok(());
         }
         // The implicit index has no structure to free, only the one run of
-        // chunk space it was given at create — which is the whole of its
-        // storage, so nothing else can be leaked or double-freed here.
-        if let Some(imp) = &m.implicit {
-            out.push((imp.data_addr, imp.data_size, FreeSpaceClass::RawData));
+        // chunk space it was given at create, if any — which is the whole of
+        // its storage, so nothing else can be leaked or double-freed here.
+        if m.implicit.is_some() {
+            let grid = m.implicit_grid();
+            out.extend(grid.map(|(addr, len)| (addr, len, FreeSpaceClass::RawData)));
             return Ok(());
         }
         // The single-chunk index has no structure of its own either: its one

@@ -15,6 +15,7 @@ use rust_hdf5::H5File;
 
 const FIXTURE: &str = "tests/fixtures/zero_axis_extent.h5";
 const FIXTURE_LATEST: &str = "tests/fixtures/zero_axis_extent_latest.h5";
+const FIXTURE_EARLY: &str = "tests/fixtures/zero_axis_extent_early.h5";
 const G: u64 = 1 << 32;
 
 fn scratch(test: &str) -> std::path::PathBuf {
@@ -141,6 +142,31 @@ fn a_libhdf5_implicit_grid_with_a_zero_axis_reopens_writable() {
     drop(f);
 
     h5py_reads_empty(&path, &[("implicit", &[1, G, 0])]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The grid has the size of its maximum extent, but no address: a delete has
+/// no block to give back for the next dataset to be put in.
+#[test]
+fn deleting_an_early_dataset_with_no_elements_frees_nothing() {
+    let dir = scratch("delete");
+    let path = dir.join("early.h5");
+    std::fs::copy(FIXTURE_EARLY, &path).unwrap();
+    let f = H5File::open_rw(&path).unwrap();
+    f.delete_dataset("early").unwrap();
+    let data: Vec<i32> = (0..8).collect();
+    f.new_dataset::<i32>()
+        .shape([8])
+        .chunk(&[4])
+        .create("d")
+        .unwrap()
+        .write_raw(&data)
+        .unwrap();
+    f.close().unwrap();
+
+    let f = H5File::open(&path).unwrap();
+    assert_eq!(f.dataset("d").unwrap().read_raw::<i32>().unwrap(), data);
+    drop(f);
     std::fs::remove_dir_all(&dir).ok();
 }
 

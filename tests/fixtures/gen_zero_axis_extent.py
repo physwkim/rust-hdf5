@@ -12,6 +12,9 @@ elements.
                                (1, 1, 1): "implicit", early allocation (no
                                storage is allocated for an extent with no
                                elements); "fa", the fixed-array index.
+  zero_axis_extent_early.h5  : libver latest, "early" (0,) of at most (8,) in
+                               chunks of (4,), early allocation: an implicit
+                               grid of two chunks with no address.
 
 Regenerate with:  python3 gen_zero_axis_extent.py  (from this dir)
 Requires h5py (libhdf5).
@@ -35,3 +38,10 @@ with h5py.File("zero_axis_extent_latest.h5", "w", libver="latest") as f:
         dcpl.set_alloc_time(alloc_time)
         h5py.h5d.create(f.id, name.encode(), h5py.h5t.STD_I32LE,
                         h5py.h5s.create_simple((G, G, 0)), dcpl=dcpl)
+
+with h5py.File("zero_axis_extent_early.h5", "w", libver="latest") as f:
+    dcpl = h5py.h5p.create(h5py.h5p.DATASET_CREATE)
+    dcpl.set_chunk((4,))
+    dcpl.set_alloc_time(h5py.h5d.ALLOC_TIME_EARLY)
+    h5py.h5d.create(f.id, b"early", h5py.h5t.STD_I32LE,
+                    h5py.h5s.create_simple((0,), (8,)), dcpl=dcpl)
