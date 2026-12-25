@@ -1499,6 +1499,12 @@ impl FileHandle {
         self.pending.with(|w| w.held.put_for(dataset, at, data))
     }
 
+    /// Give up the write held back for `dataset` at `offset`, if there is one.
+    pub(crate) fn take_held_for(&self, dataset: usize, offset: u64) -> bool {
+        let at = offset.saturating_add(self.base);
+        self.pending.with(|w| w.held.take_for(dataset, at))
+    }
+
     /// Give up the writes held back for `dataset`.
     pub(crate) fn drop_held_for(&self, dataset: usize) {
         self.pending.with(|w| w.held.drop_for(dataset));

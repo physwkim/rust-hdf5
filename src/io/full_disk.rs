@@ -364,6 +364,10 @@ mod tests {
     mod file_length;
     mod freed;
     mod generated;
+    // Under `threadsafe` the entries of a block and its checksum go out in two
+    // writes, and a kill between them loses the block whoever wrote it.
+    #[cfg(not(feature = "threadsafe"))]
+    mod index_left;
     mod power_cut;
     mod refused_place;
     mod rewrites;

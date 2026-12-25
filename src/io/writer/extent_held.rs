@@ -172,12 +172,14 @@ impl Hdf5Writer {
         } else {
             let held = ds.index_wait.lock().take();
             let named_end = held.unwrap_or(u64::MAX);
-            if held.is_some() {
-                self.handle.drop_held_for(index);
-            }
             if m.single_chunk.is_some() {
                 self.take_layout_record(&mut m)?;
             }
+            drop(m);
+            // Of what is held too, before the file is read without it.
+            let chunks = self.indexed_chunks(index);
+            self.handle.drop_held_for(index);
+            m = ds.lock();
             let whole = ds.index_dims.lock().clone();
             let view = ChunkIndexView::new(
                 &m.layout_message(),
@@ -188,7 +190,7 @@ impl Hdf5Writer {
                 self.handle.file_size()?,
             )?;
             drop(m);
-            lost.extend(self.not_in_file(index, &whole, &chunk_dims, view));
+            lost.extend(self.not_in_file(chunks, &whole, &chunk_dims, view));
             m = ds.lock();
             // Under a held index a shrink took nothing from the file yet.
             let mut kept = if held.is_some() { kept } else { still };
@@ -203,16 +205,16 @@ impl Hdf5Writer {
         Ok(named_end)
     }
 
-    /// The chunks of dataset `index` inside `dims` that `view`, its index in
-    /// the file, leads to other blocks than the one in memory, or to none.
+    /// Those of `chunks`, what the index in memory names, inside `dims` that
+    /// `view`, the one in the file, leads to other blocks or to none.
     fn not_in_file(
         &self,
-        index: usize,
+        chunks: IoResult<Vec<(Vec<u64>, ChunkRecord)>>,
         dims: &[u64],
         chunk_dims: &[u64],
         view: Option<ChunkIndexView>,
     ) -> Vec<Region> {
-        let Ok(chunks) = self.indexed_chunks(index) else {
+        let Ok(chunks) = chunks else {
             // Of a damaged index only what the header shows is known.
             return vec![Region::rows(0, dims)];
         };

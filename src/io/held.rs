@@ -111,6 +111,13 @@ impl Held {
         Ok(())
     }
 
+    /// Give up the part held for `dataset` at `at`, if there is one.
+    pub(super) fn take_for(&mut self, dataset: usize, at: u64) -> bool {
+        let part = self.parts.get(&at);
+        let is = part.is_some_and(|part| part.dataset == Some(dataset));
+        is && self.parts.remove(&at).is_some()
+    }
+
     /// Give up what is held for `dataset`.
     pub(super) fn drop_for(&mut self, dataset: usize) {
         self.parts.retain(|_, part| part.dataset != Some(dataset));

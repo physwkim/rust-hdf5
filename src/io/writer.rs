@@ -708,6 +708,9 @@ pub(crate) struct DatasetCell {
     /// it is stored. A chunk a version-1 B-tree indexes is stored alike either
     /// way.
     index_wait: Lock<Option<u64>>,
+    /// How many blocks [`write_ea_over`](Hdf5Writer::write_ea_over) left to
+    /// the next flush of the index.
+    index_left: Counter,
     /// The chunks the close may move down: see
     /// [`note_apart`](Hdf5Writer::note_apart).
     apart: Lock<move_down::Apart>,
@@ -836,6 +839,7 @@ impl DatasetCell {
             op: Lock::new(()),
             index_dims: Lock::new(info.dataspace.dims.clone()),
             index_wait: Lock::new(None),
+            index_left: Counter::new(),
             apart: Lock::new(Default::default()),
             cut_to: Lock::new(None),
             refused_rows: Lock::new(None),
@@ -2109,8 +2113,8 @@ impl EaImage {
 /// reach the file with the index block, at flush, so neither a read-back
 /// nor a whole-block checksum is paid per chunk.
 ///
-/// INVARIANT: a held block is what the file holds at its address, except
-/// for the held data block's `dirty` bytes and a held super block that is
+/// INVARIANT: a held block is what a read of its address gives, except for
+/// the held data block's `dirty` bytes and a held super block that is
 /// `dirty`. A block [`Hdf5Writer::ea_slot`] creates is held as `new`, so its
 /// first write is of the whole block, with the entry it was created for. Data
 /// blocks and pages are written only by [`Hdf5Writer::write_ea_entries`]
@@ -2126,6 +2130,10 @@ struct EaCache {
     sblk: Option<HeldSblk>,
     block: Option<EaImage>,
 }
+
+/// The blocks of an extensible array left to the flush of its index, at most:
+/// an append leaves the data block it goes on from and its super block.
+const EA_BLOCKS_LEFT: u64 = 8;
 
 /// An extensible-array super block as [`EaCache`] holds it.
 struct HeldSblk {
@@ -18633,11 +18641,11 @@ impl Hdf5Writer {
     /// to name: on a full disk the write of an index in place would go
     /// through where that of its new chunk did not.
     fn settle_new_blocks(&self) -> IoResult<()> {
-        let eof = self.allocator.eof();
-        let written = self.new_blocks.get();
-        if eof <= self.named_end.get() && written == self.settled_blocks.get() {
+        if self.new_blocks_settled() {
             return Ok(());
         }
+        let eof = self.allocator.eof();
+        let written = self.new_blocks.get();
         // Under SWMR no write of a new block waits: each is in the file by now.
         if !self.swmr_active {
             self.handle.flush()?;
@@ -18645,6 +18653,11 @@ impl Hdf5Writer {
         self.raise_named_end(eof)?;
         self.settled_blocks.raise(written);
         Ok(())
+    }
+
+    fn new_blocks_settled(&self) -> bool {
+        self.allocator.eof() <= self.named_end.get()
+            && self.new_blocks.get() == self.settled_blocks.get()
     }
 
     /// Let what is in the file name blocks up to `end`, and any the file had
@@ -18682,6 +18695,64 @@ impl Hdf5Writer {
             return Ok(self.handle.hold_write(ds.index, addr, bytes)?);
         }
         self.write_over(addr, bytes)
+    }
+
+    /// Write `parts` of `image`, a block of the extensible array of `ds`, over
+    /// what the file has of it at `addr`. Where the superblock would first have
+    /// to state a new end for what they name, the block is left to
+    /// [`flush_index`](Self::flush_index): an append goes on from few of them.
+    /// It is whole, to go out in one write with its checksum. Whether it was
+    /// left: what is left is not cached too, for
+    /// [`take_index_left`](Self::take_index_left) to have it back.
+    fn write_ea_over(
+        &self,
+        ds: &DatasetCell,
+        addr: u64,
+        image: &[u8],
+        parts: &[std::ops::Range<usize>],
+    ) -> IoResult<bool> {
+        let waits = ds.index_waits();
+        if waits.is_some_and(|end| addr < end) {
+            self.handle.hold_write(ds.index, addr, image)?;
+            return Ok(false);
+        }
+        let unnamed =
+            !self.swmr_active && addr < self.named_end.get() && !self.new_blocks_settled();
+        if waits.is_none() && unnamed && ds.index_left.get() < EA_BLOCKS_LEFT {
+            self.handle.hold_write(ds.index, addr, image)?;
+            ds.index_left.bump();
+            return Ok(true);
+        }
+        self.write_index_left(ds)?;
+        for part in parts.iter().filter(|part| !part.is_empty()) {
+            self.write_over(addr + part.start as u64, &image[part.clone()])?;
+        }
+        Ok(false)
+    }
+
+    /// Have the block at `addr`, just read to be cached, no longer left.
+    /// Whether it was: the file does not have it as it was read.
+    fn take_index_left(&self, ds: &DatasetCell, addr: u64) -> bool {
+        let left = ds.index_left.get();
+        let taken =
+            left > 0 && ds.index_waits().is_none() && self.handle.take_held_for(ds.index, addr);
+        if taken {
+            ds.index_left.set(left - 1);
+        }
+        taken
+    }
+
+    /// Write what [`write_ea_over`](Self::write_ea_over) left, unless it is to
+    /// wait with the rest of the index by now.
+    fn write_index_left(&self, ds: &DatasetCell) -> IoResult<()> {
+        if ds.index_left.get() > 0 {
+            if ds.index_waits().is_none() {
+                self.settle_new_blocks()?;
+                self.handle.write_held(Which::For(ds.index))?;
+            }
+            ds.index_left.set(0);
+        }
+        Ok(())
     }
 
     /// Put a chunk's bytes where they belong, returning the address to record
@@ -19187,7 +19258,7 @@ impl Hdf5Writer {
                             HeldSblk {
                                 addr: sblk_addr,
                                 sb: self.read_ea_sblk(k, u, sblk_addr)?,
-                                dirty: false,
+                                dirty: self.take_index_left(ds, sblk_addr),
                                 new: false,
                             }
                         }
@@ -19500,18 +19571,22 @@ impl Hdf5Writer {
         let ck = img.bytes.len() - 4;
         let sum = crate::format::checksum::checksum_metadata(&img.bytes[..ck]).to_le_bytes();
         img.bytes[ck..].copy_from_slice(&sum);
-        if img.new {
+        let left = if img.new {
             self.write_new(img.addr, &img.bytes)?;
-        } else if dirty.end >= ck {
-            let at = img.addr + dirty.start as u64;
-            self.write_index(ds, at, &img.bytes[dirty.start..])?;
+            false
         } else {
-            let at = img.addr + dirty.start as u64;
-            self.write_index(ds, at, &img.bytes[dirty])?;
-            self.write_index(ds, img.addr + ck as u64, &sum)?;
-        }
+            let len = img.bytes.len();
+            let parts = match dirty.end >= ck {
+                true => [dirty.start..len, len..len],
+                false => [dirty, ck..len],
+            };
+            self.write_ea_over(ds, img.addr, &img.bytes, &parts)?
+        };
         img.dirty = None;
         img.new = false;
+        if left {
+            c.ea_cache.block = None;
+        }
         Ok(())
     }
 
@@ -19524,12 +19599,21 @@ impl Hdf5Writer {
             let image = h.sb.try_encode(&self.ctx, bits).ok_or_else(|| {
                 ea_alloc_refused("super block", h.sb.encoded_size(&self.ctx, bits) as u64)
             })?;
-            match h.new {
-                true => self.write_new(h.addr, &image)?,
-                false => self.write_index(ds, h.addr, &image)?,
-            }
+            let left = match h.new {
+                true => {
+                    self.write_new(h.addr, &image)?;
+                    false
+                }
+                false => {
+                    let whole = 0..image.len();
+                    self.write_ea_over(ds, h.addr, &image, std::slice::from_ref(&whole))?
+                }
+            };
             h.dirty = false;
             h.new = false;
+            if left {
+                c.ea_cache.sblk = None;
+            }
         }
         Ok(())
     }
@@ -19558,11 +19642,12 @@ impl Hdf5Writer {
                 self.decode_ea_entries(k, &bytes, block, nelmts)?;
                 Ok::<_, crate::io::IoError>(bytes)
             })?;
+            let left = self.take_index_left(ds, addr);
             c.ea_cache.block = Some(EaImage {
                 addr,
                 entries_at,
+                dirty: left.then_some(0..bytes.len()),
                 bytes,
-                dirty: None,
                 new: false,
             });
         }
@@ -26008,6 +26093,7 @@ impl Hdf5Writer {
             // Children before parents: the data block's entries and the
             // super block before the index block that leads a reader to them.
             self.flush_ea(&ds, chunked)?;
+            self.write_index_left(&ds)?;
             let iblk_encoded = match &chunked.filt_iblk {
                 Some(fiblk) => fiblk.encode(&self.ctx, chunked.chunk_size_len),
                 None => chunked.ea_iblk.encode(&self.ctx),
