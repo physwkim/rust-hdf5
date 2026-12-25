@@ -413,10 +413,7 @@ impl Hdf5Writer {
             }
         }
         if copied.is_err() && to == To::End {
-            copies
-                .iter()
-                .flatten()
-                .for_each(|copy| self.drop_copy(copy));
+            self.drop_copies(copies.iter().flatten());
             return copied;
         }
         let (left, named) = self.name_copies(chunks, copies, turns);
@@ -443,7 +440,7 @@ impl Hdf5Writer {
         match self.write_new(addr, &bytes) {
             Ok(()) => Ok(Some(copy)),
             Err(e) => {
-                self.drop_copy(&copy);
+                self.drop_copies([&copy]);
                 Err(e)
             }
         }
@@ -458,6 +455,7 @@ impl Hdf5Writer {
         turns: &mut Turns,
     ) -> (Vec<Range<u64>>, IoResult<()>) {
         let mut left = Vec::with_capacity(chunks.len());
+        let mut unnamed = Vec::new();
         let mut named = match copies.iter().any(Option::is_some) {
             true => self.names_next(turns),
             false => Ok(()),
@@ -465,7 +463,7 @@ impl Hdf5Writer {
         for (chunk, copy) in chunks.iter_mut().zip(copies) {
             let Some(copy) = copy else { continue };
             if named.is_err() {
-                self.drop_copy(&copy);
+                unnamed.push(copy);
                 continue;
             }
             let record = copy.block;
@@ -482,6 +480,9 @@ impl Hdf5Writer {
                 Err(e) => named = Err(e),
             }
         }
+        if named.is_err() {
+            self.drop_copies(&unnamed);
+        }
         (left, named)
     }
 
@@ -491,10 +492,12 @@ impl Hdf5Writer {
         turns.before(&self.handle, Wrote::Name)
     }
 
-    /// Give back a copy nothing names.
-    fn drop_copy(&self, copy: &Copied) {
-        let ChunkRecord { addr, nbytes, .. } = copy.block;
-        self.give_back(&[(addr, nbytes, FreeSpaceClass::RawData)]);
+    /// Give back copies nothing names, in one go: those still to be written
+    /// are dropped from the last on, or a full disk would refuse them later.
+    fn drop_copies<'c>(&self, copies: impl IntoIterator<Item = &'c Copied>) {
+        let block = |copy: &Copied| (copy.block.addr, copy.block.nbytes, FreeSpaceClass::RawData);
+        let blocks: Vec<_> = copies.into_iter().map(block).collect();
+        self.give_back(&blocks);
     }
 
     /// Free the block a chunk had.

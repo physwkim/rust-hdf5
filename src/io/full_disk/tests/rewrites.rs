@@ -525,6 +525,53 @@ fn a_refused_move_leaves_the_chunks_readable() {
     }
 }
 
+/// A close whose file has everything does not fail for want of room to move
+/// its chunks.
+#[test]
+fn a_close_with_no_room_to_move_chunks_is_no_failure() {
+    const N: u64 = 40;
+    let chunk = |c: u64, kept: usize| {
+        let mut bytes = noise(c + 1, C as usize);
+        bytes[kept..].fill(0);
+        bytes
+    };
+    for kind in &KINDS[1..] {
+        for sync in [false, true] {
+            for room in [0, 1, 2, 3, 5, 8, 13, 21, 34] {
+                let when = format!("{kind}, synced {sync}, {room} blocks");
+                let dir = TmpDir::new("no-room");
+                unlimited();
+                let w = create(kind, &dir.file());
+                define(&w, kind, C * N).unwrap();
+                put(&w, kind, 0, &chunk(0, 900)).unwrap();
+                w.close().unwrap();
+                let w = Hdf5Writer::open_append(&dir.file()).unwrap();
+                let i = at(&w, "d");
+                (0..N).for_each(|c| put(&w, kind, c, &chunk(c, 900)).unwrap());
+                w.flush_dataset_no_sync(i).unwrap();
+                // Each over the block it had, with a hole behind it.
+                let kept = |c: u64| 400 + (c as usize % 7) * 9;
+                (0..N).for_each(|c| put(&w, kind, c, &chunk(c, kept(c))).unwrap());
+                match sync {
+                    true => w.flush_dataset(i).unwrap(),
+                    false => w.flush_dataset_no_sync(i).unwrap(),
+                }
+                leave(room);
+                let closed = w.close();
+                unlimited();
+                closed.unwrap_or_else(|e| panic!("{when}: {e}"));
+                let r = Hdf5Reader::open(&dir.file()).unwrap();
+                for c in 0..N {
+                    let (from, count) = ([c * C, 0], [C, 1]);
+                    let got = r.read_slice("d", &from[..rank(kind)], &count[..rank(kind)]);
+                    let got = got.unwrap_or_else(|e| panic!("{when}, chunk {c}: {e}"));
+                    assert!(got == chunk(c, kept(c)), "{when}: chunk {c}");
+                }
+            }
+        }
+    }
+}
+
 /// Where the disk refuses the index a session changed, the file keeps the one
 /// it had, with the extent and the form of the last chunk that go with it,
 /// also where the space of another dataset would have room for the new one.
