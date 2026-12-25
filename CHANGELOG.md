@@ -1,5 +1,57 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `H5File::try_close` and `SwmrFileWriter::try_close`: a close that a full
+  disk refuses keeps the file open, so it can be finished once there is
+  room.
+
+### Fixed
+
+- A write refused by a full disk, or for a chunk too large for memory, kept
+  the file space it had taken, and a close gave up at the first dataset it
+  could not write. The space is given back, a close writes every dataset it
+  can and returns the first error, and what the file held before a refused
+  close can still be read.
+- Growing a dataset again after a shrink showed the old data, not the fill
+  value, with an implicit chunk index or a single chunk.
+- Shrinking a dataset whose file stores no maximum shape, as releases up to
+  0.4.1 wrote it, mixed up its chunks.
+
+### Changed
+
+- User instructions per 2 KiB frame against 0.8.7: cached append 85 to 88 %
+  fewer, banded SWMR append 25 to 28 % fewer, chunked writes 7 to 9 %
+  fewer; plain SWMR append 2 to 4 % more, contiguous writes 3 to 5 % more,
+  `write_chunk` 7 to 8 % more.
+- On a reopened file a close makes one more fdatasync and a string append
+  takes 10 % more instructions. A partial rewrite of a compressed chunk
+  takes 3 % more with 64 KiB chunks and up to 34 % more with 200-byte ones:
+  its index record is now corrected in the file at once.
+- A shrink takes about twice the instructions, since it checks every chunk
+  before it drops one. The next write after it writes the chunk index.
+
+### Known limits
+
+- With `dont_filter_partial_chunks`, each chunk that an append crosses on a
+  reopened file takes its unfiltered size once: 1000 sessions appending
+  640 KB in all leave 899 KiB with an extensible array, 275 KiB with 0.8.7.
+  Rewriting a chunk adds nothing.
+- Deleting a dataset frees its blocks at once, so after a refused close the
+  old name may read data written later.
+- A band of a SWMR append refused half-way may leave its bytes past the
+  extent, where a later grow without a write shows them.
+- On a full disk a dataset with a version-2 B-tree index needs a few KiB
+  free before a shrink gives its room back.
+- A chunk rewritten at its old length goes straight over the old bytes, as
+  before, so a refused write can tear it in a sparse or reflinked file. On
+  a copy-on-write file system, putting back the old bytes of a chunk that
+  changed length can be refused too.
+- Under a file-size limit, where the file cannot grow at all, a file may
+  not open after a refused close, as before.
+
 ## 0.8.7
 
 ### Fixed
