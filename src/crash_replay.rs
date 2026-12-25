@@ -696,6 +696,21 @@ fn appends_survive_a_power_cut_with_ordered_syncs() {
     });
 }
 
+/// The indexes of several columns are synced together, ahead of the headers.
+#[test]
+fn columns_survive_a_power_cut_with_ordered_syncs() {
+    POWER.set(true);
+    let columns = ["a", "b", "c", "d", "e", "f"];
+    replay("power-columns", |path| {
+        sessions(
+            path,
+            |file| columns.iter().for_each(|c| appended(file, c, None)),
+            8,
+            |file, n| columns.iter().for_each(|c| append(file, c, n * 3, 3)),
+        )
+    });
+}
+
 #[test]
 fn a_swmr_writer_survives_a_power_cut_with_ordered_syncs() {
     POWER.set(true);
