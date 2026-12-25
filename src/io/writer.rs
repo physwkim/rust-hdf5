@@ -768,6 +768,16 @@ pub(crate) enum Writes {
     Stored,
 }
 
+/// Where the extent decides whether a chunk is filtered, the header and the
+/// chunk cannot change in one write, so a kill between them would leave the
+/// chunk read in the wrong form.
+fn unfiltered_edges_refused(dataset: &str) -> crate::io::IoError {
+    crate::io::IoError::InvalidState(format!(
+        "a crash-safe session cannot hold a filtered dataset with \
+         dont_filter_partial_chunks: {dataset}"
+    ))
+}
+
 /// Refuse an operation on `m` as `H5Z_can_apply` refuses it on an opened
 /// dataset: an `H5Dwrite` through a mandatory filter this build cannot
 /// encode (H5Dio.c:570-579 at eeba6ab8), and an `H5Dset_extent` that would
@@ -8906,6 +8916,9 @@ impl Hdf5Writer {
             early_allocation,
             chunk_opts,
         } = props;
+        if self.crash_safe && chunk_opts && pipeline.is_some() {
+            return Err(unfiltered_edges_refused(name));
+        }
         if !self.uses_v110_chunk_indexing(chunk_opts, chunk_bytes) {
             return self
                 .create_btree_v1_dataset(name, datatype, dims, max_dims, chunk_dims, pipeline);
@@ -17795,6 +17808,13 @@ impl Hdf5Writer {
                 self.handle.base()
             )));
         }
+        for index in 0..self.dataset_count() {
+            let ds = self.ds(index);
+            let m = ds.lock();
+            if m.dont_filter_partial_bound_chunks && m.filter_pipeline.is_some() {
+                return Err(unfiltered_edges_refused(&m.name));
+            }
+        }
         if classic || paged {
             return Err(crate::io::IoError::InvalidState(format!(
                 "a crash-safe session needs a version-2 or -3 superblock and unpaged \
@@ -25583,9 +25603,7 @@ impl Hdf5Writer {
         }
         if shrink {
             self.try_shrink(index, new_dims)?;
-            // Where the extent decides a chunk's form, the header cannot go
-            // ahead of the chunks.
-            if self.crash_safe && !edges_flip {
+            if self.crash_safe {
                 self.publish_shrunk_extent(index, new_dims)?;
             }
         }

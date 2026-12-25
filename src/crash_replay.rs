@@ -712,6 +712,41 @@ fn columns_survive_a_power_cut_with_ordered_syncs() {
 }
 
 #[test]
+fn filtered_datasets_with_unfiltered_edges_are_refused() {
+    let path = std::env::temp_dir().join(format!("edges-{}", std::process::id()));
+    let create = |file: &H5File| {
+        let builder = file
+            .new_dataset::<i32>()
+            .shape([10])
+            .chunk(&[8])
+            .resizable();
+        builder
+            .deflate(4)
+            .dont_filter_partial_chunks()
+            .create("edges")
+    };
+    let refused = |result: crate::Result<()>| {
+        let said = result.unwrap_err().to_string();
+        assert!(
+            said.contains("with dont_filter_partial_chunks:") && said.ends_with("edges"),
+            "{said}"
+        );
+    };
+
+    let file = options().create(&path).unwrap();
+    refused(create(&file).map(drop));
+    file.close().unwrap();
+
+    let file = H5File::create(&path).unwrap();
+    create(&file).unwrap();
+    file.close().unwrap();
+    let before = std::fs::read(&path).unwrap();
+    refused(options().open_rw(&path).map(drop));
+    assert!(std::fs::read(&path).unwrap() == before);
+    std::fs::remove_file(&path).ok();
+}
+
+#[test]
 fn a_swmr_writer_survives_a_power_cut_with_ordered_syncs() {
     POWER.set(true);
     replay("power-swmr", |path| {

@@ -1797,8 +1797,10 @@ impl H5FileOptions {
     ///   [`sync_ordered`](Self::sync_ordered).
     /// - On a network file system, only what that file system keeps.
     ///
-    /// A file with a version 0 or 1 superblock, with paged file space, or with
-    /// a userblock that is not a multiple of 4096 bytes is refused.
+    /// A file with a version 0 or 1 superblock, with paged file space, with a
+    /// userblock that is not a multiple of 4096 bytes, or holding a filtered
+    /// dataset with `dont_filter_partial_chunks` is refused, as is the creation
+    /// of such a dataset.
     pub fn crash_safe(mut self, crash_safe: bool) -> Self {
         self.crash_safe = crash_safe;
         self
