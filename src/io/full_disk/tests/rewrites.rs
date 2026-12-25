@@ -524,6 +524,37 @@ fn a_refused_move_leaves_the_chunks_readable() {
     }
 }
 
+/// A chunk stored in no bytes has none for the close to move.
+#[test]
+fn a_chunk_of_no_bytes_stays_out_of_the_way() {
+    for kind in &KINDS[1..] {
+        let dir = TmpDir::new("empty");
+        let w = create(kind, &dir.file());
+        define(&w, kind, C * 8).unwrap();
+        (0..8).for_each(|c| put(&w, kind, c, &bytes(c, 0)).unwrap());
+        w.close().unwrap();
+        let file = H5File::open_rw(dir.file()).unwrap();
+        let d = file.dataset_writer("d").unwrap();
+        let at = |c: u64| [c, 0];
+        for c in 0..4 {
+            let whole = noise(c + 90, C as usize);
+            d.write_chunk_at(&at(c)[..rank(kind)], &whole).unwrap();
+        }
+        d.write_chunk_raw_at(&at(7)[..rank(kind)], &[], 0).unwrap();
+        file.close().unwrap();
+        let r = Hdf5Reader::open(&dir.file()).unwrap();
+        for c in 0..7 {
+            let (from, count) = ([c * C, 0], [C, 1]);
+            let got = r.read_slice("d", &from[..rank(kind)], &count[..rank(kind)]);
+            let want = match c {
+                0..4 => noise(c + 90, C as usize),
+                _ => bytes(c, 0),
+            };
+            assert!(got.unwrap() == want, "{kind}: chunk {c}");
+        }
+    }
+}
+
 /// Where the disk writes a block over by taking a new one, any write may be
 /// the refused one, also that of the superblock. A later session takes no
 /// block for free that the file names.

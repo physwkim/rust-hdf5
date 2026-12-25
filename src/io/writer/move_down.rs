@@ -77,7 +77,7 @@ impl Hdf5Writer {
     /// Note the chunk at `at`, stored in `len` bytes at `addr`, for the close
     /// to move.
     pub(super) fn note_apart(&self, ds: &DatasetCell, at: ChunkAt<'_>, addr: u64, len: u64) {
-        if self.swmr_active {
+        if self.swmr_active || len == 0 {
             return;
         }
         if let ChunkAt::Ea(slot) = at {
