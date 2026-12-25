@@ -1762,6 +1762,11 @@ impl H5FileOptions {
     /// A file still marked as open for SWMR writing is refused by a plain open
     /// of libhdf5 until `h5clear -s` clears the mark; a SWMR reader opens it.
     ///
+    /// The file opens from the moment it is created, before it holds anything.
+    /// A reader that opens it and finds an object missing has to close the
+    /// file and open it again: a handle that stays open may go on showing the
+    /// file as it first read it.
+    ///
     /// To that end a block given up in a session is not handed out again in
     /// it, the file may end up to 1 MiB past its content until it is closed,
     /// and a created file records its free space for the next session.
