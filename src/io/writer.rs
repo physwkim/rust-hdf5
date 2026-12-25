@@ -27191,6 +27191,7 @@ impl Hdf5Writer {
         self.handle.start_swmr_write()?;
         self.write_superblock(FLAG_WRITE_ACCESS | FLAG_SWMR_WRITE)?;
         self.handle.sync_all()?;
+        self.file_end.cut(&self.handle)?;
         // Readers can now be following this file, so a chunk that moves must
         // leave its old block intact for whoever is still holding the previous
         // index (see `swmr_active`).
@@ -27339,6 +27340,7 @@ impl Hdf5Writer {
         if sync {
             self.handle.sync_all()?;
         }
+        self.file_end.cut(&self.handle)?;
         // A handle into the file can keep this writer after its close.
         self.handle.release_lock()?;
         self.closing = Closing::Closed;
@@ -27424,12 +27426,6 @@ impl Hdf5Writer {
         self.handle.write_held(Which::All)?;
         self.file_end.set(eof);
         self.named_end.set(eof);
-        // End the file where its address space ends (`H5FD_truncate`, which
-        // `H5F__dest` calls on every close). Allocated-but-unwritten space at
-        // the end would otherwise leave the file shorter than the end-of-file
-        // address the superblock just recorded, which libhdf5 reads as a
-        // truncated file.
-        self.handle.set_eof(eof)?;
         for ds in self.datasets.lock().iter() {
             ds.header_written();
         }
@@ -27452,7 +27448,9 @@ impl Hdf5Writer {
             .end_at(self.file_end.kept())
             .map_err(Into::into)
             .and_then(|()| self.drop_free_list(end))
-            .and_then(|()| self.file_end.lower(&self.handle, end, true));
+            .and_then(|()| self.file_end.lower(&self.handle, end, true))
+            .and_then(|()| Ok(self.handle.sync_data()?))
+            .and_then(|()| self.file_end.cut(&self.handle));
     }
 
     /// Have the superblock extension in the file name the free-space managers

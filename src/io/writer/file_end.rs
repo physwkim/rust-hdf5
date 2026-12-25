@@ -13,7 +13,8 @@ const AHEAD: u64 = 256 << 10;
 pub(super) struct FileEnd {
     /// What the superblock states, zero while the file has none.
     stated: Counter,
-    /// What it states or is about to: the file is not cut below.
+    /// The highest end one that may still reach the disk states: the file is
+    /// not cut below.
     kept: Counter,
     stating: Lock<()>,
 }
@@ -37,8 +38,8 @@ impl FileEnd {
 
     /// The superblock in the file states `end` by now.
     pub(super) fn set(&self, end: u64) {
+        self.kept.raise(end);
         self.stated.set(end);
-        self.kept.set(end);
     }
 
     /// Have the superblock, if the file has one, state `end` or more.
@@ -65,12 +66,21 @@ impl FileEnd {
         raise(end.saturating_add(AHEAD)).or_else(|_: crate::io::IoError| raise(end))
     }
 
-    /// Have the superblock state `end`, and the file end there. `closed` says
+    /// Have the superblock state `end`, which the file reaches. `closed` says
     /// that no writer has it open.
     pub(super) fn lower(&self, handle: &FileHandle, end: u64, closed: bool) -> IoResult<()> {
         write_end(handle, end, closed)?;
         self.set(end);
-        Ok(handle.set_eof(end)?)
+        Ok(())
+    }
+
+    /// End the file where its superblock says, as `H5F__dest` does on every
+    /// close. That one is on the disk by now, if the caller wants it there at
+    /// all: a power cut may leave the file longer, not shorter.
+    pub(super) fn cut(&self, handle: &FileHandle) -> IoResult<()> {
+        handle.set_eof(self.stated())?;
+        self.kept.set(self.stated());
+        Ok(())
     }
 }
 

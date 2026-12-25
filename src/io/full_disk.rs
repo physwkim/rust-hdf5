@@ -26,7 +26,29 @@ struct Disk {
 /// not written since: it has none there.
 type Extended = HashMap<(u64, u64), Vec<std::ops::Range<u64>>>;
 
+/// What was done to a file.
+enum Did {
+    Wrote(u64, Vec<u8>),
+    Cut(u64),
+    Synced,
+}
+
+impl Did {
+    fn to(&self, file: &mut Vec<u8>) {
+        match self {
+            Did::Wrote(at, bytes) => {
+                let (at, end) = (*at as usize, *at as usize + bytes.len());
+                file.resize(file.len().max(end), 0);
+                file[at..end].copy_from_slice(bytes);
+            }
+            Did::Cut(len) => file.resize(*len as usize, 0),
+            Did::Synced => {}
+        }
+    }
+}
+
 thread_local! {
+    static DID: RefCell<Option<Vec<Did>>> = const { RefCell::new(None) };
     static DISK: RefCell<Option<Disk>> = const { RefCell::new(None) };
     static EXTENDED: RefCell<Option<Extended>> = const { RefCell::new(None) };
     static DIRECT: Cell<bool> = const { Cell::new(false) };
@@ -118,7 +140,10 @@ pub(super) fn admit_sync() -> std::io::Result<()> {
     SYNCS.set(left.and_then(|n| n.checked_sub(1)));
     match left {
         Some(0) => Err(Error::other("the fsync failed (test)")),
-        _ => Ok(()),
+        _ => {
+            did(|| Did::Synced);
+            Ok(())
+        }
     }
 }
 
@@ -130,6 +155,47 @@ pub(crate) fn unlimited() {
     BAD.set((0, 0));
     DIRECT.set(false);
     UNCACHED.set(false);
+}
+
+fn did(what: impl FnOnce() -> Did) {
+    DID.with_borrow_mut(|did| {
+        if let Some(did) = did {
+            did.push(what());
+        }
+    });
+}
+
+/// Remember what this thread does from now on to the one file it writes, for
+/// [`power_cuts`].
+fn remember() {
+    DID.set(Some(Vec::new()));
+}
+
+/// The files a power cut can leave where what was done since
+/// [`remember`] started from `had`: of what lies between two syncs, any one
+/// thing alone, or all the others. The file is made longer at once.
+fn power_cuts(mut had: Vec<u8>, mut left: impl FnMut(&[u8])) {
+    let did = DID.take().unwrap_or_default();
+    for window in did.split_inclusive(|did| matches!(did, Did::Synced)) {
+        let mut longer = had.clone();
+        for (i, one) in window.iter().enumerate() {
+            let grows = matches!(one, Did::Cut(len) if *len > longer.len() as u64);
+            if grows {
+                one.to(&mut longer);
+            }
+            let mut file = longer.clone();
+            one.to(&mut file);
+            left(&file);
+            if !grows {
+                let mut file = had.clone();
+                let others = window.iter().enumerate().filter(|(j, _)| *j != i);
+                others.for_each(|(_, did)| did.to(&mut file));
+                left(&file);
+            }
+        }
+        window.iter().for_each(|did| did.to(&mut had));
+        left(&had);
+    }
 }
 
 fn blocks_of<'d>(disk: &'d mut Disk, file: &File) -> std::io::Result<&'d mut HashSet<u64>> {
@@ -177,8 +243,9 @@ fn no_hole(file: &File, written: std::ops::Range<u64>) -> std::io::Result<()> {
     })
 }
 
-/// How many of the `len` bytes at `offset` the disk takes.
-pub(super) fn admit(file: &File, offset: u64, len: usize) -> std::io::Result<usize> {
+/// How many of `bytes` the disk takes at `offset`.
+pub(super) fn admit(file: &File, offset: u64, bytes: &[u8]) -> std::io::Result<usize> {
+    let len = bytes.len();
     let (bad, good) = BAD.get();
     if offset < good && offset + len as u64 > bad {
         return Err(Error::other("the write failed (test)"));
@@ -205,12 +272,14 @@ pub(super) fn admit(file: &File, offset: u64, len: usize) -> std::io::Result<usi
     })?;
     if fits > 0 {
         no_hole(file, offset / BLOCK..(offset + fits as u64).div_ceil(BLOCK))?;
+        did(|| Did::Wrote(offset, bytes[..fits].to_vec()));
     }
     Ok(fits)
 }
 
 /// The file now ends at `len`: the blocks past it are free again.
 pub(super) fn cut(file: &File, len: u64) -> std::io::Result<()> {
+    did(|| Did::Cut(len));
     let meta = file.metadata()?;
     no_hole(file, len.div_ceil(BLOCK)..u64::MAX)?;
     if meta.len() < len {
@@ -262,6 +331,7 @@ mod tests {
 
     mod freed;
     mod generated;
+    mod power_cut;
     mod rewrites;
 
     struct TmpDir(PathBuf);

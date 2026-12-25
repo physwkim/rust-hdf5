@@ -2014,7 +2014,7 @@ impl Drop for FileHandle {
 fn pwrite_all(file: &File, offset: u64, data: &[u8]) -> std::io::Result<()> {
     #[cfg(all(test, unix, feature = "deflate"))]
     {
-        let fits = full_disk::admit(file, offset, data.len())?;
+        let fits = full_disk::admit(file, offset, data)?;
         if fits < data.len() {
             put_all(file, offset, &data[..fits])?;
             return Err(full_disk::full());

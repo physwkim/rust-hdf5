@@ -2,19 +2,19 @@
 
 use super::*;
 
-const C: u64 = 1024;
+pub(super) const C: u64 = 1024;
 
 /// Chunks of one column, compressed, in each index that records a length.
-const KINDS: [&str; 5] = ["one", "fixed", "ea", "bt2", "bt1"];
+pub(super) const KINDS: [&str; 5] = ["one", "fixed", "ea", "bt2", "bt1"];
 
-fn create(kind: &str, path: &Path) -> Hdf5Writer {
+pub(super) fn create(kind: &str, path: &Path) -> Hdf5Writer {
     match kind {
         "bt1" => classic(path),
         _ => latest(path),
     }
 }
 
-fn rank(kind: &str) -> usize {
+pub(super) fn rank(kind: &str) -> usize {
     if kind == "bt2" {
         2
     } else {
@@ -23,7 +23,7 @@ fn rank(kind: &str) -> usize {
 }
 
 /// The dataset `d` of `rows` rows, which can grow unless it is of one chunk.
-fn define(w: &Hdf5Writer, kind: &str, rows: u64) -> IoResult<usize> {
+pub(super) fn define(w: &Hdf5Writer, kind: &str, rows: u64) -> IoResult<usize> {
     let (u8s, filter) = (u8_type(), deflate());
     let (dims, max) = (&[rows, 1][..rank(kind)], &[MAX, MAX][..rank(kind)]);
     let chunk = &[C, 1][..rank(kind)];
@@ -44,7 +44,7 @@ fn bytes(c: u64, s: u64) -> Vec<u8> {
     noise(c * 7 + s, C as usize)
 }
 
-fn put(w: &Hdf5Writer, kind: &str, c: u64, bytes: &[u8]) -> IoResult<()> {
+pub(super) fn put(w: &Hdf5Writer, kind: &str, c: u64, bytes: &[u8]) -> IoResult<()> {
     w.write_chunk_at_coords(at(w, "d"), &[c, 0][..rank(kind)], bytes)
 }
 
