@@ -24,23 +24,31 @@
 
 - User instructions per 2 KiB frame against 0.8.7: cached append 85 to 88 %
   fewer, banded SWMR append 25 to 28 % fewer, chunked writes 5 to 7 %
-  fewer; plain SWMR append 3 to 5 % more, contiguous writes 3 to 5 % more,
-  `write_chunk` 10 % more.
+  fewer; plain SWMR append 4 to 6 % more, contiguous writes 3 to 5 % more,
+  `write_chunk` 11 % more.
 - On a reopened file a close makes one more fdatasync, two more where it
-  moves chunks or headers, and up to 14 in all after a synced flush of a
+  moves chunks or headers, and up to 13 in all after a synced flush of a
   dataset whose chunks move.
-- A string append takes 9 % more instructions. A partial rewrite of a compressed chunk
-  takes 3 % more with 64 KiB chunks and up to 36 % more with 200-byte ones:
-  its index record is now corrected in the file at once.
+- Before the superblock states a longer file, the file is made that long by
+  one byte written with a sync (Linux; fdatasync elsewhere and where the
+  file system refuses it), so that a power cut leaves a file that opens. An
+  append makes none before its close. A session that rewrites compressed
+  chunks at another length made 12 at most, whatever the number of chunks,
+  and makes one for each 16 MiB the file grows.
+- A string append takes 8 % more instructions. A partial rewrite of a
+  compressed chunk takes 3 % more with 64 KiB chunks and up to 36 % more
+  with 200-byte ones: its index record is now corrected in the file at once.
 - A whole compressed chunk rewritten to another length has a page of its
   index read, checked and written at once too: with 256-byte chunks up to
   3 times the instructions in a fixed array, 2 times in a B-tree and 1.3
-  times in an extensible array, with 64 KiB chunks at most 2 % more.
+  times in an extensible array. With 4 KiB chunks it is 40 % more in a
+  fixed array, 18 and 15 % in a B-tree of version 1 and 2 and 4 % in an
+  extensible array, with 64 KiB chunks at most 2 % more.
 - A shrink takes about twice the instructions, since it checks every chunk
   before it drops one. The next write after it writes the chunk index.
-- While a file is open for writing it may be up to 256 KiB longer than what
-  it holds, as a sparse end: the superblock states its end ahead of the
-  blocks to come. A close cuts it; a killed process leaves it.
+- A session that rewrites compressed chunks or flushes datasets keeps the
+  file longer than what it holds from the fourth new end on, by 512 KiB to
+  32 MiB of sparse end. A close cuts it; a killed process leaves it.
 - A close moves chunks from the end of the file into holes below, at most
   8 bytes for each byte it saves, or 64 KiB.
 
@@ -65,13 +73,20 @@
   libhdf5 does too, so an append can lose chunks stored before it: seen with
   a fixed array and a version-1 B-tree on 4 KiB blocks, and with every index
   on smaller ones.
-- A power cut while a file is open for writing can leave its superblock with
-  the end up to 256 KiB ahead and the file not that long yet. It does not
-  open then until it is made that long (`truncate -s`); with 0.8.7 it did.
+- A power cut can still lose chunks, as with 0.8.7: in 22 % of simulated
+  cuts, 43 % with 0.8.7. One in a close that gives up the header at the end
+  of the file can leave a file that does not open, as before. Otherwise
+  that it opens rests on a synced write making the file's length durable;
+  btrfs without `no-holes` may not.
+- On xfs an unsynced close may first write out what the system still holds,
+  after a session that rewrote compressed chunks and lengthened the file:
+  a few seconds with 4 GiB.
 - While chunks of a dataset closed on a full disk wait for room, a shrink of
   another dataset is refused too, so it cannot make that room.
-- Large compressed chunks (128 KiB) rewritten at changing lengths over many
-  sessions can still grow the file, in all about half as much as with 0.8.7.
+- Compressed 128 KiB chunks rewritten at changing lengths still grow the file
+  with every session: 185 MB after 2,000 of them, 240 MB with 0.8.7.
+- A file whose attributes are rewritten in every session settles 10 KiB
+  larger than with 0.8.7.
 - Under a file-size limit, where the file cannot grow at all, a file may
   not open after a refused close, as before.
 
