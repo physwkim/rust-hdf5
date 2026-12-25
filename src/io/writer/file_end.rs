@@ -10,7 +10,8 @@
 //! session that states one end after the other: it is cut at the close, and
 //! xfs writes a file cut shorter out as soon as it is closed. A power cut can
 //! leave the superblock without the length, so that is on the disk first, but
-//! for a close that does not sync.
+//! for a close that does not sync and a SWMR session, which syncs nothing
+//! before its close.
 
 use super::*;
 

@@ -1004,6 +1004,9 @@ impl SwmrWriter {
     ///    since its last write (updated dataspace)
     /// 3. Re-write superblock (updated EOF)
     ///
+    /// Where a chunk or an index block lies past the end the superblock
+    /// states, that end is written before an index names the block.
+    ///
     /// A dataset nothing reached costs no step, as `H5Fflush` writes back
     /// only dirty cache entries.
     ///

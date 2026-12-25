@@ -29,7 +29,7 @@
   fewer, banded SWMR append 25 to 28 % fewer, chunked writes 5 to 7 %
   fewer; plain SWMR append 4 to 6 % more, with a flush after every frame 5
   to 8 %; contiguous writes 3 to 5 % more, `write_chunk` 11 % more.
-- On a reopened file a synced close makes up to two more fdatasyncs, one for
+- On a reopened file a synced close makes up to three more fdatasyncs, one for
   each longer end it states, and, those aside, up to 13 in all after a synced
   flush of a dataset whose chunks move.
 - Before the superblock states a longer file, a synced close syncs it, and
