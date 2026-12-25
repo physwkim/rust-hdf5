@@ -3,7 +3,7 @@
 
 use super::rewrites::{create, define, put, C};
 use super::*;
-use crate::format::superblock::SuperblockV2V3;
+use crate::format::superblock::{detect_superblock_version, SuperblockV0V1, SuperblockV2V3};
 use crate::io::file_handle::FileHandle;
 
 /// What a session of `chunks` more chunks, flushed after every hundred, does to
@@ -32,9 +32,11 @@ fn session(chunks: u64) -> (Vec<Did>, Vec<u8>) {
     (did, std::fs::read(dir.file()).unwrap())
 }
 
-fn end(superblock: &[u8]) -> u64 {
-    let sb = SuperblockV2V3::decode(superblock).unwrap();
-    sb.end_of_file_address
+pub(super) fn end(superblock: &[u8]) -> u64 {
+    match detect_superblock_version(superblock).unwrap() {
+        0 | 1 => (SuperblockV0V1::decode(superblock).unwrap()).end_of_file_address,
+        _ => (SuperblockV2V3::decode(superblock).unwrap()).end_of_file_address,
+    }
 }
 
 /// The ends stated in `did`: the place there, the end, and the bytes written

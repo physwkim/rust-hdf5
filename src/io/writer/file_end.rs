@@ -120,8 +120,13 @@ impl FileEnd {
         match ahead.session {
             Session::Open => {}
             Session::Closing { sync } => {
+                // It writes all of it out in any case, and a byte past the end
+                // would have to be cut off: on xfs the blocks of the next
+                // session then lie apart from those of this one.
                 if sync && end > ahead.synced {
-                    Self::sync(handle, &mut ahead, end)?;
+                    handle.extend_to(end)?;
+                    handle.sync_data()?;
+                    ahead.synced = end;
                 }
                 return self.raise(handle, end);
             }

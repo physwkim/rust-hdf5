@@ -128,7 +128,7 @@ fn refused_it_is_not_missed() {
                 assert!(synced(&did) > 0, "{when}");
                 refused += 1;
             }
-            assert!(refused > (puts.len() > 1) as usize, "{kind}: {refused}");
+            assert!(refused > 1 || puts.len() == 1, "{kind}: {refused}");
         }
     }
 }
@@ -169,4 +169,60 @@ fn a_session_syncs_once_a_step_and_only_for_what_it_rewrites() {
     };
     let (kept, synced, _) = count(&flushed);
     assert_eq!((kept, synced), (5, 20));
+}
+
+/// Cut off again, it would cost the next session a new extent on xfs.
+#[test]
+fn a_close_gets_none() {
+    for &kind in &KINDS[1..] {
+        let dir = TmpDir::new("synced-end");
+        let base = dir.0.join("made.h5");
+        made(kind, &base);
+        let run = |sync: bool, fails: usize| {
+            unlimited();
+            std::fs::copy(&base, dir.file()).unwrap();
+            let mut w = Hdf5Writer::open_append(&dir.file()).unwrap();
+            for c in N..2 * N {
+                put(&w, kind, c, &chunk(c, 2)).unwrap();
+            }
+            remember();
+            fail_sync_after(fails);
+            let closed = w.try_close(sync);
+            drop(w);
+            let did = DID.take().unwrap();
+            unlimited();
+            (closed.is_ok(), did)
+        };
+        let (done, did) = run(true, usize::MAX);
+        assert!(done && kept(&did) == 0, "{kind}");
+        eprintln!(
+            "SEQ {kind} {}",
+            did.iter()
+                .map(|d| match d {
+                    Did::Wrote(at, b) => format!("w{at}+{}", b.len()),
+                    Did::Cut(l) => format!("T{l}"),
+                    Did::Synced => "F".into(),
+                    Did::Kept(l) => format!("K{l}"),
+                })
+                .collect::<Vec<_>>()
+                .join(" ")
+        );
+        let mut long = 0;
+        for did in &did {
+            match did {
+                Did::Wrote(at, bytes) => long = long.max(at + bytes.len() as u64),
+                Did::Cut(len) => eprintln!("SEQ cut {long} {len}"),
+                _ => {}
+            }
+        }
+        check(kind, &dir.file(), &[APPEND], kind);
+        for fails in 0..synced(&did) {
+            let when = format!("{kind}, sync {fails}");
+            assert!(!run(true, fails).0, "{when}");
+            check(kind, &dir.file(), &[&[], APPEND], &when);
+        }
+        let (done, did) = run(false, 0);
+        assert!(done && kept(&did) + synced(&did) == 0, "{kind}");
+        check(kind, &dir.file(), &[APPEND], kind);
+    }
 }

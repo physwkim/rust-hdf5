@@ -27,14 +27,15 @@
   fewer; plain SWMR append 4 to 6 % more, contiguous writes 3 to 5 % more,
   `write_chunk` 11 % more.
 - On a reopened file a close makes one more fdatasync, two more where it
-  moves chunks or headers, and up to 13 in all after a synced flush of a
-  dataset whose chunks move.
-- Before the superblock states a longer file, the file is made that long by
-  one byte written with a sync (Linux; fdatasync elsewhere and where the
-  file system refuses it), so that a power cut leaves a file that opens. An
-  append makes none before its close. A session that rewrites compressed
-  chunks at another length made 12 at most, whatever the number of chunks,
-  and makes one for each 16 MiB the file grows.
+  moves chunks or headers, one for each longer end it states, and, those
+  aside, up to 13 in all after a synced flush of a dataset whose chunks
+  move.
+- Before the superblock states a longer file, a synced close syncs it, and
+  an open session makes it that long by one byte written with a sync (Linux;
+  fdatasync elsewhere and where the file system refuses it), so that a power
+  cut leaves a file that opens. An append makes no such byte. A session that
+  rewrites compressed chunks at another length made 12 at most, whatever the
+  number of chunks, and makes one for each 16 MiB the file grows.
 - A string append takes 8 % more instructions. A partial rewrite of a
   compressed chunk takes 3 % more with 64 KiB chunks and up to 36 % more
   with 200-byte ones: its index record is now corrected in the file at once.

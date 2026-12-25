@@ -1,5 +1,6 @@
 //! Chunks written again at another stored length, over the blocks they had.
 
+use super::file_length::end;
 use super::*;
 
 pub(super) const C: u64 = 1024;
@@ -518,8 +519,17 @@ fn a_refused_move_leaves_the_chunks_readable() {
         let did = DID.take().unwrap();
         let ends = did.iter().filter(|d| matches!(d, Did::Kept(_))).count();
         let whole = did.iter().filter(|d| matches!(d, Did::Synced)).count();
-        // One more where the chunks move to what the headers gave back.
-        let expect = 2 + usize::from(moves) + usize::from(moves && refill);
+        // One more where the chunks move to what the headers gave back, and
+        // one for each end the close states.
+        let mut stated = end(&std::fs::read(&made).unwrap());
+        let mut raises = 0;
+        for did in did.windows(2) {
+            if let [before, Did::Wrote(0, superblock)] = did {
+                let was = std::mem::replace(&mut stated, end(superblock));
+                raises += usize::from(stated > was && matches!(before, Did::Synced));
+            }
+        }
+        let expect = 2 + raises + usize::from(moves) + usize::from(moves && refill);
         assert_eq!(whole, expect, "{kind}, refilled {refill}");
         let mut failed = 0;
         while run(1 << 20, Some(failed)).is_err() {
