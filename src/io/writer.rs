@@ -6144,6 +6144,27 @@ struct FileSpaceState {
     /// replacements out, the rule every other superseded structure follows.
     /// Empty for a created file, which supersedes nothing.
     superseded: Vec<(u64, u64)>,
+    list: Lock<FreeList>,
+}
+
+/// The message as the file has it, and as the close leaves it.
+///
+/// INVARIANT: while the message in the file names a list, no record in the
+/// file names a block of it: the next session takes its space from there.
+struct FreeList {
+    /// Whether the message in the file names one.
+    in_file: bool,
+    /// The extension that names the list of this close, and where it goes.
+    next: Option<(u64, Vec<u8>)>,
+}
+
+impl FreeList {
+    fn new(in_file: bool) -> Lock<Self> {
+        Lock::new(Self {
+            in_file,
+            next: None,
+        })
+    }
 }
 
 impl FileSpaceState {
@@ -6157,6 +6178,14 @@ impl FileSpaceState {
                 self.info.strategy,
                 FileSpaceStrategy::FsmAggr | FileSpaceStrategy::Page
             )
+    }
+
+    /// The message of a file that ends at `end` and names no list.
+    fn unlisted(&self, end: u64) -> FileSpaceInfoMessage {
+        let mut info = self.info.clone();
+        info.fs_addr = vec![UNDEF_ADDR; info.fs_addr.len()];
+        info.eoa_pre_fsm_fsalloc = end;
+        info
     }
 }
 
@@ -8094,6 +8123,7 @@ impl Hdf5Writer {
                 Box::new(FileSpaceState {
                     info: file_space.message(),
                     superseded: Vec::new(),
+                    list: FreeList::new(false),
                 })
             }),
             sohm: (!shared_messages.specs().is_empty()).then(|| {
@@ -9243,6 +9273,7 @@ impl Hdf5Writer {
             state: Some(Box::new(FileSpaceState {
                 info: info.clone(),
                 superseded: found.blocks,
+                list: FreeList::new(true),
             })),
             sections: found.sections,
         })
@@ -17486,9 +17517,11 @@ impl Hdf5Writer {
         // Every block of this file now has an address, so the allocator holds
         // exactly the file's free space: settle the free-space managers over
         // it and say in this extension where they went.
-        let image = match self.write_free_space_managers()? {
-            None => image,
-            Some(body) => {
+        let image = match (
+            self.free_space.as_deref(),
+            self.write_free_space_managers()?,
+        ) {
+            (Some(fs), Some(body)) => {
                 let msg = messages
                     .iter_mut()
                     .find(|m| m.msg_type == MSG_FILE_SPACE_INFO)
@@ -17507,9 +17540,24 @@ impl Hdf5Writer {
                         body.len()
                     )));
                 }
+                let unlisted = fs.unlisted(self.allocator.eof()).encode(&self.ctx)?;
                 msg.body = body;
-                encode(&messages)?
+                let listed = encode(&messages)?;
+                match fs.records_free_space() {
+                    true => {
+                        fs.list.lock().next = Some((addr, listed));
+                        let mut messages = messages.clone();
+                        for msg in &mut messages {
+                            if msg.msg_type == MSG_FILE_SPACE_INFO {
+                                msg.body.clone_from(&unlisted);
+                            }
+                        }
+                        encode(&messages)?
+                    }
+                    false => listed,
+                }
             }
+            _ => image,
         };
         self.handle.write_at(addr, &image)?;
         *self.extension.held.lock() = Some(HeldExtension {
@@ -18501,8 +18549,10 @@ impl Hdf5Writer {
         Ok(())
     }
 
-    /// Let what is in the file name blocks up to `end`.
+    /// Let what is in the file name blocks up to `end`, and any the file had
+    /// listed as free.
     fn raise_named_end(&self, end: u64) -> IoResult<()> {
+        self.drop_free_list(end)?;
         self.file_end.cover(&self.handle, end)?;
         self.named_end.raise(end);
         Ok(())
@@ -27304,6 +27354,7 @@ impl Hdf5Writer {
         held: Closing,
         write: impl FnOnce(&mut Self) -> IoResult<()>,
     ) -> IoResult<()> {
+        self.drop_free_list(self.named_end.get())?;
         self.lay_headers(write).map_err(|e| self.fail(e))?;
         self.closing = held;
         Ok(())
@@ -27382,7 +27433,7 @@ impl Hdf5Writer {
         for ds in self.datasets.lock().iter() {
             ds.header_written();
         }
-        Ok(())
+        self.write_free_list()
     }
 
     /// After a close that failed for good, end the file past every block the
@@ -27404,13 +27455,34 @@ impl Hdf5Writer {
             .and_then(|()| self.file_end.lower(&self.handle, end, true));
     }
 
-    /// Have the superblock extension in the file name no free-space manager.
+    /// Have the superblock extension in the file name the free-space managers
+    /// of this close: last, once nothing in the file names what they list.
+    fn write_free_list(&self) -> IoResult<()> {
+        let Some(fs) = self.free_space.as_deref() else {
+            return Ok(());
+        };
+        let mut list = fs.list.lock();
+        let FreeList { in_file, next } = &mut *list;
+        if let Some((addr, image)) = next {
+            *in_file = true;
+            self.handle.write_under_held(*addr, image)?;
+            *next = None;
+        }
+        Ok(())
+    }
+
+    /// Have the superblock extension in the file, if it names free-space
+    /// managers, name none.
     fn drop_free_list(&self, end: u64) -> IoResult<()> {
         let Some(fs) = self.free_space.as_deref() else {
             return Ok(());
         };
+        let mut list = fs.list.lock();
+        if !list.in_file || !fs.records_free_space() {
+            return Ok(());
+        }
         let buf = self.handle.read_at_most(0, 256)?;
-        if !fs.records_free_space() || detect_superblock_version(&buf)? < SUPERBLOCK_V2 {
+        if detect_superblock_version(&buf)? < SUPERBLOCK_V2 {
             return Ok(());
         }
         let extension = SuperblockV2V3::decode(&buf)?.superblock_extension_address;
@@ -27422,10 +27494,7 @@ impl Hdf5Writer {
             &self.stab_meta(),
             extension,
         )?;
-        let mut info = fs.info.clone();
-        info.fs_addr = vec![UNDEF_ADDR; info.fs_addr.len()];
-        info.eoa_pre_fsm_fsalloc = end;
-        let info = info.encode(&self.ctx)?;
+        let info = fs.unlisted(end).encode(&self.ctx)?;
         let found = messages
             .iter()
             .find(|m| m.msg_type == MSG_FILE_SPACE_INFO && m.body.len() >= info.len());
@@ -27446,8 +27515,9 @@ impl Hdf5Writer {
                 let sum = crate::format::checksum::checksum_metadata(&block[..end]);
                 block[end..].copy_from_slice(&sum.to_le_bytes());
             }
-            self.handle.write_at(addr, &block)?;
+            self.handle.write_under_held(addr, &block)?;
         }
+        list.in_file = false;
         Ok(())
     }
 

@@ -525,14 +525,22 @@ fn a_refused_move_leaves_the_chunks_readable() {
 }
 
 /// Where the disk writes a block over by taking a new one, any write may be
-/// the refused one, also that of the superblock.
+/// the refused one, also that of the superblock. A later session takes no
+/// block for free that the file names.
 #[test]
 fn a_full_copy_on_write_disk_leaves_the_chunks_readable() {
-    for kind in KINDS {
+    let options = || FileCreateOptions {
+        file_space: FileSpaceConfig::new(FileSpaceStrategy::FsmAggr, true, 1),
+        ..Default::default()
+    };
+    for (kind, persist) in KINDS.iter().flat_map(|&kind| [(kind, false), (kind, true)]) {
         let dir = TmpDir::new("cow");
         let made = dir.0.join("made.h5");
         let n = if kind == "one" { 1 } else { 9 };
-        let w = create(kind, &made);
+        let w = match persist {
+            true => Hdf5Writer::create_with_options(&made, options()).unwrap(),
+            false => create(kind, &made),
+        };
         let gone = w.create_dataset("gone", u8_type(), &[3000]).unwrap();
         w.write_dataset_raw(gone, &noise(1, 3000)).unwrap();
         define(&w, kind, C * n).unwrap();
@@ -543,7 +551,7 @@ fn a_full_copy_on_write_disk_leaves_the_chunks_readable() {
         w.close().unwrap();
         for s in 1..3 {
             for room in 0.. {
-                let when = format!("{kind}, rewrite {s}, {room} blocks");
+                let when = format!("{kind}, persist {persist}, rewrite {s}, {room} blocks");
                 std::fs::copy(&made, dir.file()).unwrap();
                 let w = Hdf5Writer::open_append(&dir.file()).unwrap();
                 leave(room);

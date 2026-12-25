@@ -2060,9 +2060,12 @@ mod tests {
                 )
             }),
         ];
-        for (kind, define) in defines {
+        for (kind, define, anew) in defines
+            .iter()
+            .flat_map(|&(k, d)| [(k, d, false), (k, d, true)])
+        {
             for room in 0.. {
-                let what = format!("{kind}, {room} blocks");
+                let what = format!("{kind}, each block anew: {anew}, {room} blocks");
                 let dir = TmpDir::new("replaced");
                 unlimited();
                 let w = create(&dir.file());
@@ -2076,6 +2079,9 @@ mod tests {
                     w.write_chunk_at_coords(i, &[c, 0], &bytes(c, 1)).unwrap();
                 }
                 leave(room);
+                if anew {
+                    punch(0..u64::MAX);
+                }
                 write_direct();
                 let closed = w.close_in_place(false);
                 drop(w);
