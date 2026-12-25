@@ -518,7 +518,8 @@ fn a_refused_move_leaves_the_chunks_readable() {
         }
         assert_eq!(
             failed,
-            3 + usize::from(moves),
+            // One more where the chunks move to what the headers gave back.
+            3 + usize::from(moves) + usize::from(moves && refill),
             "{kind}, refilled {refill}: a failed sync is told of"
         );
     }

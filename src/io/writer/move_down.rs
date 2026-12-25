@@ -186,7 +186,7 @@ impl Hdf5Writer {
         let promised = (0..self.dataset_count()).any(|i| self.ds(i).apart.lock().promised);
         let mut turns = Turns {
             ordered: sync && promised,
-            last: None,
+            last: (sync && self.headers_freed).then_some(Wrote::Name),
         };
         loop {
             let end = self.allocator.eof();

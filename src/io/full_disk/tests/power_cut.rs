@@ -82,3 +82,50 @@ fn a_power_cut_in_a_close_leaves_what_a_flush_promised() {
         });
     }
 }
+
+/// Chunks move where headers lay, once the file has those that replace them.
+#[test]
+fn a_power_cut_in_a_close_leaves_a_header_that_moved() {
+    // Not in the old format: it writes a group's names and its entries over,
+    // each in its place.
+    for kind in ["fixed", "ea", "bt2"] {
+        let dir = TmpDir::new("power");
+        let path = dir.file();
+        let grow = |w: &Hdf5Writer, dataset: &str, name: &str, len: usize| {
+            let attribute = number(&name.repeat(len), 1);
+            w.add_dataset_attribute(at(w, dataset), attribute).unwrap();
+        };
+        let w = create(kind, &path);
+        for name in ["moves", "gone"] {
+            let i = w.create_dataset(name, u8_type(), &[8]).unwrap();
+            w.write_dataset_raw(i, &[1; 8]).unwrap();
+        }
+        grow(&w, "gone", "a", 1500);
+        define(&w, kind, C * N).unwrap();
+        put(&w, kind, 0, &chunk(0, 0)).unwrap();
+        w.close().unwrap();
+        let w = Hdf5Writer::open_append(&path).unwrap();
+        grow(&w, "moves", "a", 600);
+        w.close().unwrap();
+        // Room for what "moves" gets next, in a hole no header leads to.
+        let w = Hdf5Writer::open_append(&path).unwrap();
+        w.delete_dataset("gone").unwrap();
+        w.close().unwrap();
+
+        let w = Hdf5Writer::open_append(&path).unwrap();
+        put(&w, kind, 1, &chunk(1, 0)).unwrap();
+        grow(&w, "moves", "b", 600);
+        let had = std::fs::read(&path).unwrap();
+        remember();
+        w.close().unwrap();
+        let left = dir.0.join("left.h5");
+        let mut cuts = 0;
+        power_cuts(had, |file| {
+            cuts += 1;
+            std::fs::write(&left, file).unwrap();
+            let read = Hdf5Reader::open(&left).and_then(|r| r.read_dataset_raw("moves"));
+            let read = read.unwrap_or_else(|e| panic!("{kind}, cut {cuts}: {e}"));
+            assert_eq!(read, [1; 8], "{kind}, cut {cuts}");
+        });
+    }
+}

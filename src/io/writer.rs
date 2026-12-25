@@ -6542,6 +6542,8 @@ pub struct Hdf5Writer {
     /// before, one of them would fail every reopen of a file whose close
     /// failed.
     unlinked: Lock<Vec<(u64, u64)>>,
+    /// Whether a hole has what the headers led to before this close wrote them.
+    headers_freed: bool,
     /// Collections with free space — libhdf5's `f->shared->cwfs` list. A
     /// vlen insert fills these partially-filled collection blocks before
     /// creating a new one, so many small writes share 4096-byte blocks
@@ -8092,6 +8094,7 @@ impl Hdf5Writer {
             settled_blocks: Counter::new(),
             file_end: file_end::FileEnd::at(0),
             unlinked: Lock::new(Vec::new()),
+            headers_freed: false,
             cwfs: Slot::new(Vec::new(), &epoch),
             root_group_addr: None,
             on_disk: Lock::new(HashMap::new()),
@@ -10246,6 +10249,7 @@ impl Hdf5Writer {
             settled_blocks: Counter::new(),
             file_end: file_end::FileEnd::at(eoa),
             unlinked: Lock::new(Vec::new()),
+            headers_freed: false,
             cwfs: Slot::new(Vec::new(), &epoch),
             root_group_addr: Some(root_addr),
             on_disk: Lock::new(on_disk),
@@ -27442,7 +27446,15 @@ impl Hdf5Writer {
         }
         let objects = std::mem::take(&mut *self.replaced_attribute_objects.lock());
         self.remove_or_leak_heap_objects(objects);
-        write(self)
+        write(self)?;
+        let end = |b: &FreeBlock| b.addr + b.len;
+        let was_free = |b: &FreeBlock| {
+            let i = free.partition_point(|f| f.addr <= b.addr);
+            i > 0 && end(&free[i - 1]) >= end(b)
+        };
+        let holes = self.allocator.free_extents();
+        self.headers_freed |= (holes.iter()).any(|b| b.addr < named && !was_free(b));
+        Ok(())
     }
 
     /// Give the file the headers held back: first what goes to fresh space,
