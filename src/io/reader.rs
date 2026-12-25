@@ -7844,7 +7844,7 @@ impl Hdf5Reader {
                 // The name is absent in the target file, which makes the link
                 // that pointed there dangling — not the caller's path absent.
                 Err(crate::io::IoError::NotFound(_)) => {
-                    Err(edge.map_or_else(|| crate::io::IoError::NotFound(path), |e| e.dangling()))
+                    Err(edge.map_or(crate::io::IoError::NotFound(path), |e| e.dangling()))
                 }
                 other => other.map(|info| (open, info)),
             };
