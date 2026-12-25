@@ -661,6 +661,8 @@ pub(crate) type Shared<T> = std::sync::Arc<T>;
 pub(crate) struct DatasetCell {
     /// Its slot in [`Hdf5Writer::datasets`], which only grows.
     index: usize,
+    /// Whether its elements name heap objects.
+    vlen: bool,
     /// Serializes one *whole* logical operation on this dataset.
     ///
     /// The metadata slot below serializes each individual acquisition, but a
@@ -836,6 +838,7 @@ impl DatasetCell {
             chunk_cache::ChunkCache::new(info.chunk_dims(), info.datatype.element_size() as u64);
         DatasetCell {
             index,
+            vlen: info.elements_are_vlen(),
             op: Lock::new(()),
             index_dims: Lock::new(info.dataspace.dims.clone()),
             index_wait: Lock::new(None),
@@ -3071,17 +3074,30 @@ struct Replaced {
     /// The length of those the next write of the index may free.
     bytes: u64,
     /// The heap objects no element names any more, where the file may still
-    /// hold one that does.
-    objects: BTreeMap<u64, Vec<u16>>,
-    /// The heap space of those the next store of the chunks and the index may
-    /// free.
-    object_bytes: u64,
+    /// hold one that does. What only the headers let go takes no bytes.
+    named: GivenUp,
     /// The objects elements took in place of others since the chunk cache had
     /// stored `fresh_at` times: nothing in the file names one.
     fresh: BTreeSet<(u64, u16)>,
     fresh_at: u64,
     /// The objects neither an element nor anything in the file names.
     unnamed: BTreeMap<u64, Vec<u16>>,
+}
+
+/// Heap objects given up, with the heap space they take until they go.
+#[derive(Default)]
+struct GivenUp {
+    objects: BTreeMap<u64, Vec<u16>>,
+    bytes: u64,
+}
+
+impl GivenUp {
+    /// Take those in the collections from `end` on. The rest goes with the
+    /// headers alone, so it counts for nothing any more.
+    fn take_from(&mut self, end: u64) -> BTreeMap<u64, Vec<u16>> {
+        self.bytes = 0;
+        self.objects.split_off(&end)
+    }
 }
 
 /// How far a writer's one close has come.
@@ -11102,7 +11118,7 @@ impl Hdf5Writer {
         for &i in &release.datasets {
             let ds = self.ds(i);
             ds.unfinished.lock().clear();
-            ds.replaced.lock().objects.clear();
+            ds.replaced.lock().named = GivenUp::default();
             self.free_replaced(&ds, 0);
             *ds.apart.lock() = Default::default();
         }
@@ -11809,7 +11825,7 @@ impl Hdf5Writer {
                     self.vlen_heap_objects(refs, &mut out.heap_objects)?;
                 }
             }
-            for (addr, indices) in &ds.replaced.lock().objects {
+            for (addr, indices) in &ds.replaced.lock().named.objects {
                 (out.heap_objects.entry(*addr).or_default()).extend(indices);
             }
             let m = ds.lock();
@@ -18844,8 +18860,14 @@ impl Hdf5Writer {
         // Same stored size: overwrite in place. This is every unfiltered
         // rewrite (the stored size is fixed by the chunk shape) and every
         // filtered rewrite that compressed to the same length.
-        let stays =
-            |old: &ChunkRecord| old.nbytes == new_len && (old.mask == mask || self.swmr_active);
+        // But where the file's copy of an index that waits leads to it, no
+        // element is to name an object that can go before the headers. Under
+        // SWMR none goes.
+        let kept =
+            |old: &ChunkRecord| ds.vlen && ds.index_waits().is_some_and(|end| old.addr < end);
+        let stays = |old: &ChunkRecord| {
+            old.nbytes == new_len && (self.swmr_active || (old.mask == mask && !kept(old)))
+        };
         if let Some(old) = old.filter(stays) {
             self.handle.write_at(old.addr, bytes)?;
             return Ok((old.addr, None));
@@ -19075,8 +19097,8 @@ impl Hdf5Writer {
             let given_up = match replaced.fresh.remove(&(addr, index)) {
                 true => &mut replaced.unnamed,
                 false => {
-                    replaced.object_bytes += self.heap_bytes(r);
-                    &mut replaced.objects
+                    replaced.named.bytes += self.heap_bytes(r);
+                    &mut replaced.named.objects
                 }
             };
             given_up.entry(addr).or_default().push(index);
@@ -19085,7 +19107,8 @@ impl Hdf5Writer {
 
     /// Remove the heap objects `ds` has given up, unless the file may name
     /// one: while a chunk written is not stored, or the index in the file
-    /// names a block that is replaced.
+    /// names a block that is replaced. The file's copy of an index that waits
+    /// names none of a collection past the end it waits with.
     fn remove_replaced_objects(&self, ds: &DatasetCell) -> IoResult<()> {
         let stored = ds.cache().all_stored();
         self.remove_given_up(ds, stored)
@@ -19097,11 +19120,12 @@ impl Hdf5Writer {
         let objects = {
             let mut replaced = ds.replaced.lock();
             let mut objects = std::mem::take(&mut replaced.unnamed);
-            if stored {
-                replaced.object_bytes = 0;
-                if replaced.blocks.is_empty() {
-                    add_objects(&mut objects, std::mem::take(&mut replaced.objects));
-                }
+            let end = match ds.index_waits() {
+                None => replaced.blocks.is_empty().then_some(0),
+                wait => wait,
+            };
+            if let Some(end) = end.filter(|_| stored) {
+                add_objects(&mut objects, replaced.named.take_from(end));
             }
             objects
         };
@@ -19134,7 +19158,7 @@ impl Hdf5Writer {
     fn settle_objects(&self, ds: &DatasetCell) -> IoResult<()> {
         {
             let replaced = ds.replaced.lock();
-            if replaced.objects.is_empty() && replaced.unnamed.is_empty() {
+            if replaced.named.objects.is_empty() && replaced.unnamed.is_empty() {
                 return Ok(());
             }
         }
@@ -19149,7 +19173,7 @@ impl Hdf5Writer {
     /// a sixteenth of the file.
     fn bound_objects(&self, ds: &DatasetCell) -> IoResult<()> {
         self.settle_objects(ds)?;
-        if ds.replaced.lock().object_bytes > self.most_replaced() {
+        if ds.replaced.lock().named.bytes > self.most_replaced() {
             self.free_objects(ds)?;
         }
         Ok(())
@@ -19178,7 +19202,7 @@ impl Hdf5Writer {
     fn reuse_objects(&self, ds: &DatasetCell, items: &[&[u8]]) -> IoResult<()> {
         use crate::format::global_heap::{GlobalHeapCollection, GCOL_MIN_SIZE};
 
-        let given_up = ds.replaced.lock().object_bytes;
+        let given_up = ds.replaced.lock().named.bytes;
         if given_up < GCOL_MIN_SIZE as u64 {
             return Ok(());
         }

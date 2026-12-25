@@ -25,7 +25,7 @@ use std::hash::{BuildHasherDefault, Hasher};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use super::{Begun, DatasetCell, Hdf5Writer, Refusal};
+use super::{Begun, DatasetCell, GivenUp, Hdf5Writer, Refusal};
 use crate::format::alloc::{copied, zeroed, NoRoom};
 use crate::format::messages::dataspace::MAX_RANK;
 use crate::format::messages::filter::{self, FilterPipeline};
@@ -1114,7 +1114,7 @@ impl DatasetCell {
     /// A written chunk was given up: it reads as the file has it, with the
     /// objects it names.
     fn chunk_dropped(&self) {
-        self.replaced.lock().objects.clear();
+        self.replaced.lock().named = GivenUp::default();
     }
 
     pub(super) fn cache(&self) -> MutexGuard<'_, ChunkCache> {

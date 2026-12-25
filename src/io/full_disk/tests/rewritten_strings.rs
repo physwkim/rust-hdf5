@@ -66,6 +66,92 @@ fn sessions_that_rewrite_strings_keep_the_file_flat() {
     }
 }
 
+/// A chunked dataset of strings to empty and fill again: `partial` for chunks
+/// the extent cuts through to stay as they are, unfiltered.
+fn define_log(w: &Hdf5Writer, filter: FilterPipeline, partial: bool) {
+    let made: Vec<_> = (0..N).map(|at| string(at, 0)).collect();
+    let i = (w.create_appendable_vlen_string_dataset("d", 16, Some(filter))).unwrap();
+    if partial {
+        w.set_dont_filter_partial_chunks(i);
+    }
+    w.append_vlen_strings(i, &strs(&made)).unwrap();
+}
+
+/// One session empties the dataset, or cuts it to its first rows, and fills it
+/// again, over and over: the file stays small while it is open too.
+#[test]
+fn strings_given_up_by_one_session_keep_the_file_small() {
+    unlimited();
+    for (kind, partial) in [("ea", false), ("ea", true), ("bt1", false)] {
+        for kept in [0, 53] {
+            let dir = TmpDir::new("strings-given-up");
+            let w = create(kind, &dir.file());
+            define_log(&w, deflate(), partial);
+            w.close().unwrap();
+            let w = Hdf5Writer::open_append(&dir.file()).unwrap();
+            let i = at(&w, "d");
+            for s in 1..=200 {
+                w.set_dataset_extent(i, &[kept as u64]).unwrap();
+                let new: Vec<_> = (kept..N).map(|at| string(at, s)).collect();
+                w.append_vlen_strings(i, &strs(&new)).unwrap();
+            }
+            let open = std::fs::metadata(dir.file()).unwrap().len();
+            w.close().unwrap();
+            assert!(open < 1 << 20, "{kind}, {partial}, {kept}: {open} bytes");
+            let got = Hdf5Reader::open(&dir.file()).unwrap();
+            for (e, got) in got.read_vlen_strings("d").unwrap().iter().enumerate() {
+                let s = if e < kept { 0 } else { 200 };
+                assert_eq!(*got, string(e, s), "{kind}, {partial}, {kept}: {e}");
+            }
+        }
+    }
+}
+
+/// Whichever write of its close is refused, such a session leaves each element
+/// a string it had, or none where it cut the element away.
+#[test]
+fn a_refused_close_leaves_strings_given_up_readable() {
+    let cases =
+        [FilterPipeline::shuffle(), deflate()].map(|f| [0, 53, 96].map(|kept| (f.clone(), kept)));
+    for (filter, kept) in cases.into_iter().flatten() {
+        let dir = TmpDir::new("strings-refused");
+        unlimited();
+        let w = latest(&dir.file());
+        define_log(&w, filter, true);
+        w.close().unwrap();
+        let had = std::fs::read(dir.file()).unwrap();
+        for writes in 0.. {
+            std::fs::write(dir.file(), &had).unwrap();
+            let w = Hdf5Writer::open_append(&dir.file()).unwrap();
+            let i = at(&w, "d");
+            for s in 1..5 {
+                w.set_dataset_extent(i, &[kept as u64]).unwrap();
+                let new: Vec<_> = (kept..N).map(|at| string(at, s)).collect();
+                w.append_vlen_strings(i, &strs(&new)).unwrap();
+                let new: Vec<_> = (0..N).map(|at| string(at, s + 8)).collect();
+                w.write_vlen_strings_slice(i, 0, &strs(&new)).unwrap();
+            }
+            spoil_after(writes);
+            let closed = w.close();
+            let refused = SOUND.get().is_none();
+            unlimited();
+            let when = format!("{kept} kept, write {writes}, {closed:?}");
+            let r = Hdf5Reader::open(&dir.file()).unwrap_or_else(|e| panic!("{when}: {e}"));
+            let got = r.read_vlen_strings("d");
+            let got = got.unwrap_or_else(|e| panic!("{when}: {e}"));
+            for (e, got) in got.iter().enumerate() {
+                let had = (0..13).any(|s| *got == string(e, s));
+                let cut = e >= kept && got.is_empty();
+                assert!(had || cut, "{when}: {e} is {got:?}");
+            }
+            if !refused {
+                closed.unwrap();
+                break;
+            }
+        }
+    }
+}
+
 /// A process killed at any write leaves each element a string it had: none is
 /// removed while the file names it.
 #[test]
