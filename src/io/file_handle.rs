@@ -1470,7 +1470,8 @@ impl FileHandle {
     }
 
     /// Write out the accumulator, then `which` of what is held, in the order
-    /// it was written. Refused, all of that stays held.
+    /// it was written. Refused, all of that stays held, and there alone: to be
+    /// given up it is not to go out with a later run.
     pub(crate) fn write_held(&self, which: Which) -> std::io::Result<()> {
         let _admitted = self.failure.admit()?;
         self.pending.with(|Writes { accum, held }| {
@@ -1482,8 +1483,9 @@ impl FileHandle {
                 }
                 accum.make_way(&self.file, at, end)?;
                 pwrite_all(&self.file, at, data)
-            })?;
-            accum.flush(&self.file)?;
+            })
+            .and_then(|()| accum.flush(&self.file))
+            .inspect_err(|_| accum.clear())?;
             held.written(which);
             Ok(())
         })
@@ -2421,6 +2423,33 @@ mod tests {
         unlimited();
         flushed.unwrap();
         assert_eq!(std::fs::read(&path).unwrap()[10 << 10..][..64], [3; 64]);
+    }
+
+    /// Writes held back that the file refused are not written once they are
+    /// given up, not even those it would have taken.
+    #[cfg(all(unix, feature = "deflate"))]
+    #[test]
+    fn a_refused_held_write_waits_as_held_alone() {
+        use crate::io::full_disk::{leave, punch, unlimited};
+        let path = tmp("held_alone");
+        let handle = FileHandle::create(&path).unwrap();
+        handle.write_at(0, &[7; 1024]).unwrap();
+        handle.flush().unwrap();
+        leave(0);
+        punch(0..64);
+        handle.hold(std::iter::empty());
+        handle.write_at(0, &[8; 32]).unwrap();
+        handle.write_at(512, &[8; 32]).unwrap();
+        let written = handle.write_held(Which::All);
+        let read = handle.read_at(512, 32);
+        handle.drop_held();
+        let flushed = handle.flush();
+        unlimited();
+        written.unwrap_err();
+        assert_eq!(read.unwrap(), [8; 32]);
+        flushed.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), [7; 1024]);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 
     /// The reason a bridge is safe: whatever the file already holds under the
