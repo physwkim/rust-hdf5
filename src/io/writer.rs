@@ -25583,6 +25583,11 @@ impl Hdf5Writer {
         }
         if shrink {
             self.try_shrink(index, new_dims)?;
+            // Where the extent decides a chunk's form, the header cannot go
+            // ahead of the chunks.
+            if self.crash_safe && !edges_flip {
+                self.publish_shrunk_extent(index, new_dims)?;
+            }
         }
         if edges_flip {
             self.have_index_wait(ds, new_dims);
@@ -25624,6 +25629,30 @@ impl Hdf5Writer {
         };
         ds.begin(Begun::Shrink(shrink.clone()));
         self.end_shrink(ds, shrink, new_dims)
+    }
+
+    /// Lower the extent in the dataset's stored header to `new_dims`, ahead
+    /// of a shrink taking chunks out of what the header reaches: a kill then
+    /// cannot leave the old extent over entries already cleared.
+    fn publish_shrunk_extent(&self, index: usize, new_dims: &[u64]) -> IoResult<()> {
+        let addr = self.ds(index).lock().obj_header_addr;
+        let Some(blocks) = self.held_header_blocks(addr) else {
+            return Ok(());
+        };
+        let chunks = blocks
+            .iter()
+            .map(|&(at, len)| self.handle.read_at(at, len))
+            .collect::<std::io::Result<Vec<_>>>()?;
+        let patch = crate::format::object_header::shrunk_dataspace(&chunks, &self.ctx, new_dims)?;
+        if let Some((chunk, offset, bytes)) = patch {
+            let at = blocks[chunk].0 + offset as u64;
+            // A write two pages hold can be cut between the extent and the
+            // checksum, which loses the header: worse than the old extent.
+            if !straddles_page(at, bytes.len() as u64) {
+                self.handle.write_at(at, &bytes)?;
+            }
+        }
+        Ok(())
     }
 
     /// Go through a shrink of dataset `index` to `new_dims` without changing

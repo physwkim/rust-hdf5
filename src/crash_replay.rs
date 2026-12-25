@@ -352,6 +352,8 @@ fn replay_from_here(path: &Path) {
     let image = std::fs::read(path).unwrap();
     journal::start();
     journal::record(|| Op::Write(0, image));
+    // A closed file is on disk as far as this replay is concerned.
+    journal::record(|| Op::Sync);
     commit();
 }
 
@@ -363,6 +365,87 @@ fn chunk_per_value(file: &H5File, name: &str, values: usize) {
         .create(name)
         .unwrap();
     append(file, name, 0, values);
+}
+
+/// A dataset of each kind of chunk index, all of 100 values, then a session
+/// that shrinks each: the entries leave the index in place, so the shorter
+/// extent has to be in the header first.
+fn shrinks(path: &Path) {
+    let values: Vec<i32> = (0..100).collect();
+    let file = options().create(path).unwrap();
+    chunk_per_value(&file, "extensible", 100);
+    appended(&file, "straddled", None);
+    append(&file, "straddled", 0, 100);
+    let new = || file.new_dataset::<i32>();
+    new()
+        .shape([100])
+        .chunk(&[1])
+        .max_shape(&[Some(100)])
+        .create("fixed")
+        .unwrap()
+        .write_raw(&values)
+        .unwrap();
+    new()
+        .shape([100])
+        .chunk(&[8])
+        .max_shape(&[Some(100)])
+        .early_allocation()
+        .create("implicit")
+        .unwrap()
+        .write_raw(&values)
+        .unwrap();
+    new()
+        .shape([20, 5])
+        .chunk(&[1, 1])
+        .max_shape(&[None, None])
+        .create("tree")
+        .unwrap()
+        .write_raw(&values)
+        .unwrap();
+    file.create_appendable_vlen_dataset("words", 8, None)
+        .unwrap();
+    let words: Vec<String> = (0..100).map(|n| format!("row {n}")).collect();
+    let words: Vec<&str> = words.iter().map(String::as_str).collect();
+    file.append_vlen_strings("words", &words).unwrap();
+    file.close().unwrap();
+    replay_from_here(path);
+    let file = options().open_rw(path).unwrap();
+    for name in ["extensible", "straddled", "fixed", "implicit", "words"] {
+        file.dataset(name).unwrap().set_extent(&[50]).unwrap();
+    }
+    file.dataset("tree").unwrap().set_extent(&[10, 3]).unwrap();
+    file.close().unwrap();
+    commit();
+}
+
+#[test]
+fn a_shrink_survives_a_kill_anywhere() {
+    replay("shrink", shrinks);
+}
+
+#[test]
+fn a_shrink_survives_a_power_cut_with_ordered_syncs() {
+    POWER.set(true);
+    replay("shrink-power", shrinks);
+}
+
+#[test]
+fn a_swmr_shrink_survives_a_kill_anywhere() {
+    replay("swmr-shrink", |path| {
+        let mut writer = options().create_swmr(path).unwrap();
+        let frames = writer
+            .create_streaming_dataset::<u16>("frames", &[1])
+            .unwrap();
+        writer.start_swmr().unwrap();
+        for n in 0..100u16 {
+            writer.append_frame(frames, &n.to_le_bytes()).unwrap();
+        }
+        writer.flush().unwrap();
+        replay_from_here(path);
+        writer.set_extent(frames, &[50, 1]).unwrap();
+        writer.close().unwrap();
+        commit();
+    });
 }
 
 /// Past 8180 raw chunks a data block is larger than a page, so no write over

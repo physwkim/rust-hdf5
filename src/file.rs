@@ -1777,12 +1777,16 @@ impl H5FileOptions {
     ///   places. The file holds both, which past 8180 chunks in a dataset
     ///   with one unlimited dimension, or 510 where the shape is fixed, is
     ///   about as much again as the index past that point.
-    /// - A shrink that removes chunks can be cut between the index and the
-    ///   extent: the old shape then reads the fill value where they were.
-    /// - Under SWMR a header stays where a reader found it, so one larger than
-    ///   a page is open to the same.
-    /// - So is a block of a file reopened with the option that an earlier
-    ///   session wrote across a page boundary without it.
+    /// - A shrink takes effect at once, whether or not a commit follows: the
+    ///   shorter extent is written before any chunk leaves the index. After a
+    ///   kill the chunks past it may still be indexed, so growing the dataset
+    ///   again can show their old values rather than the fill value. A header
+    ///   with a page boundary between its extent and its checksum keeps the
+    ///   old extent, over the fill value where chunks were.
+    /// - Under SWMR a header stays where a reader found it, so a kill can tear
+    ///   one larger than a page.
+    /// - It can also tear a block of a file reopened with the option that an
+    ///   earlier session wrote across a page boundary without it.
     /// - Values written over in place (not appended) may be left half new.
     /// - A power cut or a kernel crash is another matter, and takes
     ///   [`sync_ordered`](Self::sync_ordered).
