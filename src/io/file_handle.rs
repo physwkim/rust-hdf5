@@ -624,13 +624,14 @@ fn stageable(_len: usize) -> bool {
     false
 }
 
-/// Widest gap the accumulator will bridge to keep one run going.
+/// The accumulator bridges a gap narrower than this to keep one run going,
+/// and to write it with one `pwrite`.
 ///
 /// Blocks one flush writes need not be adjacent: between two of them can lie
 /// bytes the flush does not rewrite, a block written earlier or one released.
 /// Bridging that slack keeps one run going where breaking it would cost a
-/// `pwrite` per block; a page bounds how much of the file a bridge can pull
-/// into the run.
+/// `pwrite` per block. No page lies whole in a gap narrower than one, so a
+/// write along it asks the disk for no room its two sides do not need.
 const ACCUM_MAX_GAP: u64 = 4096;
 
 /// The write accumulator: one contiguous run of bytes waiting for a single
@@ -639,10 +640,11 @@ const ACCUM_MAX_GAP: u64 = 4096;
 ///
 /// INVARIANT: `buf` holds the bytes the file must end up with over
 /// `start .. start + buf.len()`, and `gaps` names every sub-range of it that
-/// no write filled. A gap is a placeholder, never a value: [`Accum::flush`]
-/// reads each one back off the file and writes it out unchanged, so joining a
-/// run across a gap cannot change a byte of the file — no matter what the
-/// gap held, and whether or not it lies past the end of the file.
+/// holds none: no write filled it, or the block there was given back. A gap
+/// is a placeholder, never a value: [`Accum::flush`] either passes over it or
+/// writes it along, one no write filled read back off the file before. So
+/// joining a run across a gap puts no byte in the file that no write put in
+/// the run, whatever in the file still names a block given back.
 ///
 /// A run the file refuses stays: every write in it was answered as done. The
 /// next flush tries it again, and a read finds it here.
@@ -650,10 +652,19 @@ struct Accum {
     /// Absolute file offset of `buf[0]`. Meaningless while `buf` is empty.
     start: u64,
     buf: Vec<u8>,
-    /// Bridged gaps, as offsets into `buf`. Disjoint and ascending.
-    gaps: Vec<std::ops::Range<usize>>,
+    /// Disjoint and ascending, and none at the end of the run.
+    gaps: Vec<Gap>,
     /// The file refused the run as it stands, and a caller has the error.
     refused: bool,
+}
+
+/// A part of the run that holds no value, as offsets into its `buf`.
+#[derive(Clone, Debug, PartialEq)]
+struct Gap {
+    at: std::ops::Range<usize>,
+    /// `buf` has there what a write put, in a block given back since. Else it
+    /// has nothing, and the file's bytes are to stay.
+    written: bool,
 }
 
 impl Accum {
@@ -677,19 +688,26 @@ impl Accum {
             return Ok(());
         }
         let result = self.write_out(file);
-        self.refused = result.is_err();
-        if result.is_ok() {
-            self.buf.clear();
-            self.gaps.clear();
+        match result {
+            Ok(()) => self.clear(),
+            Err(_) => self.refused = true,
         }
         result
     }
 
+    fn clear(&mut self) {
+        self.buf.clear();
+        self.gaps.clear();
+        self.refused = false;
+    }
+
     /// What the run holds between its gaps.
     fn pieces(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
-        let from = std::iter::once(0).chain(self.gaps.iter().map(|g| g.end));
-        let to = (self.gaps.iter().map(|g| g.start)).chain(std::iter::once(self.buf.len()));
-        from.zip(to).map(|(from, to)| from..to)
+        let from = std::iter::once(0).chain(self.gaps.iter().map(|g| g.at.end));
+        let to = self.gaps.iter().map(|g| g.at.start);
+        from.zip(to.chain(std::iter::once(self.buf.len())))
+            .map(|(from, to)| from..to)
+            .filter(|piece| !piece.is_empty())
     }
 
     /// Write out what the file takes of the run, and empty it.
@@ -698,11 +716,9 @@ impl Accum {
             return;
         }
         for piece in self.pieces() {
-            let _ = pwrite_all(file, self.start + piece.start as u64, &self.buf[piece]);
+            let _ = self.write_piece(file, piece);
         }
-        self.buf.clear();
-        self.gaps.clear();
-        self.refused = false;
+        self.clear();
     }
 
     /// Write the run out if it shares a byte with `at .. end`.
@@ -737,27 +753,52 @@ impl Accum {
         holds
     }
 
-    /// One `pwrite` of the whole run, after every bridged gap is put back to
-    /// the bytes the file already holds there. A gap can be a hole, which a
-    /// full disk has no room for where it has the pieces around it.
+    /// Write the run out along its narrow gaps, and where that is refused each
+    /// piece by itself: a gap can be a hole, which a full disk has no room for
+    /// where it has the pieces around it, or a sector gone bad.
     fn write_out(&mut self, file: &File) -> std::io::Result<()> {
-        if !self.gaps.is_empty() {
-            // The tail of a run that reaches past the end of the file reads
-            // as the zeros a hole holds.
-            let on_disk = read_new(self.buf.len(), |buf| {
-                ReadSource::Pread.read_into(file, self.start, buf, ReadDst::Fresh, true)
-            })?;
-            for gap in &self.gaps {
-                self.buf[gap.clone()].copy_from_slice(&on_disk[gap.clone()]);
+        if self.gaps.is_empty() {
+            return pwrite_all(file, self.start, &self.buf);
+        }
+        self.read_back(file)
+            .and_then(|()| self.write_pieces(file, ACCUM_MAX_GAP as usize))
+            .or_else(|_| self.write_pieces(file, 0))
+    }
+
+    /// Put every gap no write filled to the bytes the file holds there.
+    fn read_back(&mut self, file: &File) -> std::io::Result<()> {
+        if self.gaps.iter().all(|gap| gap.written) {
+            return Ok(());
+        }
+        // The tail of a run that reaches past the end of the file reads
+        // as the zeros a hole holds.
+        let on_disk = read_new(self.buf.len(), |buf| {
+            ReadSource::Pread.read_into(file, self.start, buf, ReadDst::Fresh, true)
+        })?;
+        for gap in self.gaps.iter().filter(|gap| !gap.written) {
+            self.buf[gap.at.clone()].copy_from_slice(&on_disk[gap.at.clone()]);
+        }
+        Ok(())
+    }
+
+    /// Write the pieces, one `pwrite` for those less than `gap` apart.
+    fn write_pieces(&self, file: &File, gap: usize) -> std::io::Result<()> {
+        let mut pieces = self.pieces();
+        let Some(mut joined) = pieces.next() else {
+            return Ok(());
+        };
+        for piece in pieces {
+            if piece.start - joined.end < gap {
+                joined.end = piece.end;
+            } else {
+                self.write_piece(file, std::mem::replace(&mut joined, piece))?;
             }
         }
-        let whole = pwrite_all(file, self.start, &self.buf);
-        if whole.is_ok() || self.gaps.is_empty() {
-            return whole;
-        }
-        self.pieces().try_for_each(|piece| {
-            pwrite_all(file, self.start + piece.start as u64, &self.buf[piece])
-        })
+        self.write_piece(file, joined)
+    }
+
+    fn write_piece(&self, file: &File, piece: std::ops::Range<usize>) -> std::io::Result<()> {
+        pwrite_all(file, self.start + piece.start as u64, &self.buf[piece])
     }
 
     /// Put `data` at absolute file offset `at` into the run, breaking the run
@@ -777,11 +818,12 @@ impl Accum {
             }
             // Sits a short way past the run: bridge the untouched bytes in
             // between rather than pay a syscall to break the run here.
-            if at > self.end() && at - self.end() <= ACCUM_MAX_GAP {
-                let gap = self.buf.len()..(at - self.start) as usize;
-                self.buf.resize(gap.end, 0);
+            if at > self.end() && at - self.end() < ACCUM_MAX_GAP {
+                let at = self.buf.len()..(at - self.start) as usize;
+                self.buf.resize(at.end, 0);
                 self.buf.extend_from_slice(data);
-                self.gaps.push(gap);
+                let written = false;
+                self.gaps.push(Gap { at, written });
                 return Ok(());
             }
         }
@@ -792,50 +834,44 @@ impl Accum {
     }
 
     /// Drop what the run holds of `at .. end`, bytes nothing is to read any
-    /// more. Short of the end of the run they become a gap, where the file has
-    /// refused it: else they cost less written than read back.
+    /// more.
     fn forget(&mut self, at: u64, end: u64) {
-        if self.buf.is_empty() || end <= self.start || at >= self.end() {
-            return;
-        }
-        let mut len = at.saturating_sub(self.start) as usize;
-        if end < self.end() {
-            if self.refused {
-                let gap = len..(end - self.start) as usize;
-                self.fill_gaps(gap.clone());
-                let i = self.gaps.partition_point(|g| g.start < gap.start);
-                self.gaps.insert(i, gap);
+        let within = |offset: u64| (offset.clamp(self.start, self.end()) - self.start) as usize;
+        let (mut from, to) = (within(at), within(end));
+        let mut i = self.gaps.partition_point(|gap| gap.at.end <= from);
+        while from < to {
+            let next = self.gaps.get(i).map_or(to, |gap| gap.at.start.min(to));
+            if from < next {
+                let (at, written) = (from..next, true);
+                self.gaps.insert(i, Gap { at, written });
+                i += 1;
             }
-            return;
+            from = self.gaps.get(i).map_or(to, |gap| gap.at.end);
+            i += 1;
         }
-        while let Some(gap) = self.gaps.last().filter(|g| g.end >= len) {
-            len = len.min(gap.start);
-            self.gaps.pop();
+        while let Some(gap) = self.gaps.pop_if(|gap| gap.at.end == self.buf.len()) {
+            self.buf.truncate(gap.at.start);
         }
-        self.buf.truncate(len);
     }
 
-    /// Drop `written` out of the recorded gaps: those bytes now carry a value
-    /// the flush must keep, not a placeholder for what the file holds.
-    fn fill_gaps(&mut self, written: std::ops::Range<usize>) {
-        match self.gaps.last() {
-            Some(last) if written.start < last.end => {}
-            _ => return,
-        }
-        let mut kept = Vec::with_capacity(self.gaps.len() + 1);
-        for gap in self.gaps.drain(..) {
-            if written.end <= gap.start || written.start >= gap.end {
-                kept.push(gap);
-                continue;
-            }
-            if gap.start < written.start {
-                kept.push(gap.start..written.start);
-            }
-            if written.end < gap.end {
-                kept.push(written.end..gap.end);
-            }
-        }
-        self.gaps = kept;
+    /// Take `range` out of the gaps: a write has filled it.
+    fn fill_gaps(&mut self, range: std::ops::Range<usize>) {
+        let from = self.gaps.partition_point(|gap| gap.at.end <= range.start);
+        let met = self.gaps[from..].partition_point(|gap| gap.at.start < range.end);
+        let met = from..from + met;
+        let rest = |gap: &Gap, at: std::ops::Range<usize>| {
+            let written = gap.written;
+            (!at.is_empty()).then_some(Gap { at, written })
+        };
+        let cut = &self.gaps[met.clone()];
+        let (Some(first), Some(last)) = (cut.first(), cut.last()) else {
+            return;
+        };
+        let left = [
+            rest(first, first.at.start..range.start),
+            rest(last, range.end..last.at.end),
+        ];
+        self.gaps.splice(met, left.into_iter().flatten());
     }
 }
 
@@ -2224,10 +2260,14 @@ mod tests {
         stage(&mut accum, &file, 100, &[1u8; 10]);
         stage(&mut accum, &file, 116, &[2u8; 10]);
         assert_eq!(accum.start, 100);
-        assert_eq!(accum.gaps, vec![10..16]);
+        let bridged = Gap {
+            at: 10..16,
+            written: false,
+        };
+        assert_eq!(accum.gaps, [bridged]);
         // Beyond the bridge width the run breaks instead.
-        stage(&mut accum, &file, 116 + 10 + ACCUM_MAX_GAP + 1, &[3u8; 10]);
-        assert_eq!(accum.start, 116 + 10 + ACCUM_MAX_GAP + 1);
+        stage(&mut accum, &file, 116 + 10 + ACCUM_MAX_GAP, &[3u8; 10]);
+        assert_eq!(accum.start, 116 + 10 + ACCUM_MAX_GAP);
         assert!(accum.gaps.is_empty());
     }
 
@@ -2262,6 +2302,125 @@ mod tests {
             assert_eq!(kept[4000..4090], [1; 90], "{order:?}");
             assert_eq!(kept[8600..8690], [3; 90], "{order:?}");
         }
+    }
+
+    /// On a full disk a run goes out just when each block its live bytes lie in
+    /// is there, whenever blocks in it are given back; what it holds reads as
+    /// written; and no byte gets into the file but by a write.
+    #[cfg(all(unix, feature = "deflate"))]
+    #[test]
+    fn a_run_is_refused_for_its_live_bytes_alone() {
+        use crate::io::full_disk::{leave, punch, unlimited};
+        const LEN: usize = 24 << 10;
+        #[derive(Clone, Copy, PartialEq)]
+        enum Is {
+            InFile(u8),
+            Live(u8),
+            Dead,
+        }
+        for seed in 1..=300u64 {
+            let mut state = seed.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let mut below = |n: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state >> 11) as usize % n
+            };
+            let (path, file) = scratch();
+            file.set_len(LEN as u64).unwrap();
+            let mut hole = vec![false; LEN];
+            leave(0);
+            for _ in 0..1 + below(4) {
+                let from = below(LEN / 64) * 64;
+                let to = LEN.min(from + 64 * (1 + below(100)));
+                punch(from as u64..to as u64);
+                hole[from..to].fill(true);
+            }
+            let mut model: Vec<Is> = vec![Is::InFile(0); LEN];
+            for at in (0..LEN).step_by(64).filter(|&at| !hole[at]) {
+                pwrite_all(&file, at as u64, &[0xEE; 64]).unwrap();
+                model[at..at + 64].fill(Is::InFile(0xEE));
+            }
+            // The bytes it had, and of each the steps that wrote it.
+            let had = std::fs::read(&path).unwrap();
+            let mut wrote = vec![0u64; LEN];
+            let mut accum = Accum::new();
+            let mut blocks: Vec<std::ops::Range<usize>> = Vec::new();
+            for step in 1..=60 {
+                let fits = |model: &[Is]| {
+                    let mut bytes = model.iter().zip(&hole);
+                    !bytes.any(|(is, &hole)| hole && matches!(is, Is::Live(_)))
+                };
+                let what = format!("seed {seed}, step {step}");
+                match below(8) {
+                    0 => assert_eq!(accum.flush(&file).is_ok(), fits(&model), "{what}"),
+                    given @ 1..=3 if !blocks.is_empty() => {
+                        let mut block = blocks.swap_remove(below(blocks.len()));
+                        if given == 1 {
+                            block.start = block.start.saturating_sub(below(900));
+                            block.end = LEN.min(block.end + below(900));
+                        }
+                        accum.forget(block.start as u64, block.end as u64);
+                        model[block].fill(Is::Dead);
+                    }
+                    _ => {
+                        let at = below(LEN - 1);
+                        let most = [80, 700, 6000][below(3)];
+                        let end = LEN.min(at + 1 + below(most));
+                        let data = vec![step as u8; end - at];
+                        wrote[at..end].iter_mut().for_each(|w| *w |= 1 << step);
+                        let staged = accum.stage(&file, at as u64, end as u64, &data);
+                        assert!(staged.is_ok() || !fits(&model), "{what}");
+                        if staged.is_ok() {
+                            model[at..end].fill(Is::Live(step as u8));
+                            blocks.push(at..end);
+                        }
+                    }
+                }
+                let mut read = std::fs::read(&path).unwrap();
+                for (at, &byte) in read.iter().enumerate() {
+                    let written = byte < 64 && wrote[at] >> byte & 1 == 1;
+                    assert!(byte == had[at] || written, "{what}, byte {at}: {byte}");
+                }
+                let bytes = read.as_mut_ptr().cast::<MaybeUninit<u8>>();
+                // SAFETY: `lay_over` writes initialized bytes alone.
+                let out = unsafe { std::slice::from_raw_parts_mut(bytes, LEN) };
+                assert_eq!(accum.lay_over(0, out, LEN), LEN);
+                for (at, is) in model.iter().enumerate() {
+                    if let Is::InFile(byte) | Is::Live(byte) = *is {
+                        assert_eq!(read[at], byte, "{what}, byte {at}");
+                    }
+                }
+            }
+            unlimited();
+            accum.flush(&file).unwrap();
+            let file = std::fs::read(&path).unwrap();
+            for (at, is) in model.iter().enumerate() {
+                if let Is::InFile(byte) | Is::Live(byte) = *is {
+                    assert_eq!(file[at], byte, "seed {seed}, byte {at}");
+                }
+            }
+        }
+    }
+
+    /// Blocks given back take none of the room a full disk has left.
+    #[cfg(all(unix, feature = "deflate"))]
+    #[test]
+    fn a_block_given_back_takes_no_room() {
+        use crate::io::full_disk::{leave, punch, unlimited};
+        let (path, file) = scratch();
+        file.set_len(20 << 10).unwrap();
+        leave(1);
+        punch(1024..16 << 10);
+        let mut accum = Accum::new();
+        stage(&mut accum, &file, 0, &[1; 1024]);
+        stage(&mut accum, &file, 1024, &[2; 9 << 10]);
+        stage(&mut accum, &file, 10 << 10, &[3; 64]);
+        accum.forget(1024, 10 << 10);
+        let flushed = accum.flush(&file);
+        unlimited();
+        flushed.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap()[10 << 10..][..64], [3; 64]);
     }
 
     /// The reason a bridge is safe: whatever the file already holds under the
