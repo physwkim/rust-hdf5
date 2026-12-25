@@ -19473,12 +19473,11 @@ impl Hdf5Writer {
                     };
                     let old = ChunkRecord::from(&fiblk.elements[elem]);
                     let at = c.ea_header.idx_blk_addr;
-                    let waits = ds.index_waits().is_some();
                     let size_len = usize::from(c.chunk_size_len);
                     let place = fiblk.place(&self.ctx, c.chunk_size_len, elem);
-                    let on_file = |old| match waits {
-                        true => OnFile::Unknown,
-                        false => self.array_record(old, at, place, size_len),
+                    let on_file = |old| match ds.index_waits() {
+                        Some(_) => OnFile::Unknown,
+                        None => self.array_record(old, at, place, size_len),
                     };
                     let chunk_addr = self.store_chunk(ds, Some(old), body, filter_mask, on_file)?;
                     fiblk.elements[elem] = FilteredChunkEntry {
@@ -19508,7 +19507,6 @@ impl Hdf5Writer {
                 offset,
             } => {
                 let sa = self.ctx.sizeof_addr;
-                let waits = ds.index_waits().is_some();
                 let size_len = usize::from(c.chunk_size_len);
                 let img = self.hold_ea_block(ds, c, &k, addr, block, nelmts)?;
                 // A block `ea_slot` just created holds only undefined
@@ -19516,10 +19514,10 @@ impl Hdf5Writer {
                 let old = ChunkRecord::from(&img.entry(&k, offset, sa));
                 let entry = img.entries_at + offset * k.raw_elmt_size(sa);
                 let (len, new) = (img.bytes.len(), img.new);
-                let on_file = |old| match (waits, new) {
-                    (true, _) => OnFile::Unknown,
-                    (_, true) => OnFile::Nothing,
-                    _ => self.array_record(old, addr, (len, entry), size_len),
+                let on_file = |old| match (ds.index_waits(), new) {
+                    (Some(_), _) => OnFile::Unknown,
+                    (None, true) => OnFile::Nothing,
+                    (None, false) => self.array_record(old, addr, (len, entry), size_len),
                 };
                 let chunk_addr = self.store_chunk(ds, Some(old), body, filter_mask, on_file)?;
                 let new = FilteredChunkEntry {

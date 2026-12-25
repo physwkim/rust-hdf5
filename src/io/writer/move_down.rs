@@ -13,7 +13,8 @@ const MOVED_PER_HOLE: u64 = 8;
 /// How many bytes of chunks a close moves for a hole of any size.
 const MOVED_FOR_ANY: u64 = 64 << 10;
 
-/// How many chunks of a dataset are kept in mind for that at least.
+/// How many chunks of a dataset, or runs of them, are kept in mind for that at
+/// least.
 const MOST_NOTED: usize = 1024;
 
 /// Whether `holes` bytes are worth moving `moved` bytes of chunks.
@@ -25,8 +26,38 @@ fn pays(moved: u64, holes: u64) -> bool {
 /// have been stored anew or are gone.
 #[derive(Default)]
 pub(super) struct Apart {
-    chunks: VecDeque<(Noted, Range<u64>)>,
+    runs: VecDeque<Run>,
     bytes: u64,
+}
+
+/// `count` chunks of `len` bytes each, stored one after the other from `addr`
+/// on: `first` and, of an extensible array, the slots after it.
+struct Run {
+    first: Noted,
+    count: u64,
+    addr: u64,
+    len: u64,
+}
+
+impl Run {
+    /// Whether the chunk of `slot`, stored in `len` bytes at `addr`, is next.
+    fn goes_on(&self, slot: u64, addr: u64, len: u64) -> bool {
+        matches!(self.first, Noted::EaSlot(first) if first + self.count == slot)
+            && self.len == len
+            && self.addr + self.count * len == addr
+    }
+
+    /// Its chunks and their blocks, the last one first.
+    fn into_chunks(self) -> impl Iterator<Item = (Noted, Range<u64>)> {
+        (0..self.count).rev().map(move |i| {
+            let addr = self.addr + i * self.len;
+            let chunk = match &self.first {
+                Noted::EaSlot(first) => Noted::EaSlot(first + i),
+                Noted::Coords(coords) => Noted::Coords(coords.clone()),
+            };
+            (chunk, addr..addr + self.len)
+        })
+    }
 }
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -46,7 +77,18 @@ impl Hdf5Writer {
     /// Note the chunk at `at`, stored in `len` bytes at `addr`, for the close
     /// to move.
     pub(super) fn note_apart(&self, ds: &DatasetCell, at: ChunkAt<'_>, addr: u64, len: u64) {
-        let chunk = match at {
+        if self.swmr_active {
+            return;
+        }
+        if let ChunkAt::Ea(slot) = at {
+            let mut apart = ds.apart.lock();
+            if let Some(run) = (apart.runs.back_mut()).filter(|run| run.goes_on(slot, addr, len)) {
+                run.count += 1;
+                apart.bytes += len;
+                return;
+            }
+        }
+        let first = match at {
             ChunkAt::Ea(slot) => Noted::EaSlot(slot),
             ChunkAt::FixedArray(c) | ChunkAt::BtreeV2(c) | ChunkAt::BtreeV1(c) => {
                 Noted::Coords(c.to_vec())
@@ -55,14 +97,19 @@ impl Hdf5Writer {
             ChunkAt::Implicit(_) => return,
         };
         let mut apart = ds.apart.lock();
-        apart.chunks.push_back((chunk, addr..addr + len));
+        apart.runs.push_back(Run {
+            first,
+            count: 1,
+            addr,
+            len,
+        });
         apart.bytes += len;
         // What is kept becomes holes, that the last chunks may move into.
-        while apart.chunks.len() > MOST_NOTED && !pays(apart.bytes, ds.replaced.lock().bytes) {
-            let Some((_, block)) = apart.chunks.pop_front() else {
+        while apart.runs.len() > MOST_NOTED && !pays(apart.bytes, ds.replaced.lock().bytes) {
+            let Some(run) = apart.runs.pop_front() else {
                 break;
             };
-            apart.bytes -= block.end - block.start;
+            apart.bytes -= run.count * run.len;
         }
     }
 
@@ -112,10 +159,20 @@ impl Hdf5Writer {
     /// The chunks noted, by where they lie: no two at the same place, but some
     /// may be gone.
     fn chunks_apart(&self) -> IoResult<Vec<Movable>> {
+        let holes = self.allocator.hole_ranges();
+        let holes = holes.iter().map(|hole| hole.end - hole.start).sum();
         let mut found = Vec::new();
         for dataset in 0..self.dataset_count() {
             let noted = std::mem::take(&mut *self.ds(dataset).apart.lock());
-            let mut noted: Vec<_> = noted.chunks.into_iter().rev().collect();
+            let (mut count, mut bytes) = (0, 0);
+            let mut noted: Vec<_> = (noted.runs.into_iter().rev())
+                .flat_map(Run::into_chunks)
+                .take_while(|(_, block)| {
+                    count += 1;
+                    bytes += block.end - block.start;
+                    count <= MOST_NOTED || pays(bytes, holes)
+                })
+                .collect();
             noted.sort_by(|a, b| a.0.cmp(&b.0));
             noted.dedup_by(|a, b| a.0 == b.0);
             found.extend(noted.into_iter().map(|(chunk, block)| Movable {
