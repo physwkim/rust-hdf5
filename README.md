@@ -383,7 +383,7 @@ Benchmarks cover contiguous read/write, chunked write, compressed read/write and
 cargo test --all-features
 ```
 
-Tests cover format codec, I/O roundtrips, compression, groups, attributes, SWMR, slice I/O, append mode with dataset resize and scalar datasets. Many also check the files against libhdf5 through h5py: set `RUST_HDF5_TEST_PYTHON` to a path list of Python interpreters with h5py (and hdf5plugin, for the plugin filters), and `RUST_HDF5_TEST_BINDIR` to the folder holding `h5dump`, `h5ls` and `h5diff` when they are not beside the interpreter or on `PATH`. Without them those checks are skipped, with a note on stderr.
+Tests cover format codec, I/O roundtrips, compression, groups, attributes, SWMR, slice I/O, append mode with dataset resize and scalar datasets. Many also check the files against libhdf5 through h5py: set `RUST_HDF5_TEST_PYTHON` to a path list of Python interpreters with h5py (and hdf5plugin, for the plugin filters), and `RUST_HDF5_TEST_BINDIR` to the folder holding `h5dump`, `h5ls` and `h5diff` when they are not beside the interpreter or on `PATH`. Without them those checks are skipped, with a note on stderr. The full-disk tests mount a tmpfs of 1 MiB in a user namespace; where that is not allowed, set `RUST_HDF5_SMALL_DISK` to an empty folder on such a disk.
 
 ## License
 

@@ -4,9 +4,14 @@ use std::num::NonZeroU32;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::sync::{Mutex, PoisonError, RwLock};
+use std::sync::{Mutex, OnceLock, PoisonError, RwLock};
 
+use crate::format::alloc::append;
 use crate::format::defined::Byte;
+#[cfg(all(test, unix, feature = "deflate"))]
+use crate::io::full_disk;
+use crate::io::held::{Held, Which};
+use crate::io::io_error_again;
 use crate::io::locking::{self, FileLocking, LockMode};
 
 // The `threadsafe` writer's safety rests on positioned I/O: concurrent
@@ -97,6 +102,16 @@ impl Failure {
             None => Ok(held),
         }
     }
+
+    /// Wait for the writes under way and let none start while the returned
+    /// guard lives.
+    fn hold_writes(&self) -> std::io::Result<impl Sized + '_> {
+        let held = self.0.write().unwrap_or_else(PoisonError::into_inner);
+        match &*held {
+            Some(why) => Err(std::io::Error::other(why.clone())),
+            None => Ok(held),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -139,19 +154,15 @@ pub struct FileHandle {
     /// through it; `file` is private, so no caller can reach the descriptor
     /// around it.
     source: ReadSource,
-    /// The write accumulator. Only [`write_at`](Self::write_at) puts bytes in
-    /// it and only [`flush`](Self::flush) takes them out; `file` is private, so
-    /// no caller can reach the descriptor around it.
-    accum: Mutex<Accum>,
-    /// Whether `accum` holds anything, kept outside the mutex so that a read,
-    /// or a write large enough to go straight out, can tell there is nothing
-    /// to flush without taking it. That matters under `threadsafe`, where many
-    /// threads issue positioned writes at once and must not queue behind one
-    /// another on a lock they have no bytes in.
-    accum_dirty: AtomicBool,
-    /// Whether [`write_at`](Self::write_at) may stage a write in `accum`.
+    /// The writes taken and not yet in the file, shared with this handle's
+    /// [`read_only_view`]s. Only [`write_at`](Self::write_at) puts bytes in
+    /// it; `file` is private, so no caller can reach the descriptor around it.
+    ///
+    /// [`read_only_view`]: Self::read_only_view
+    pending: Arc<Pending>,
+    /// Whether [`write_at`](Self::write_at) may stage a write in `pending`.
     /// Cleared only by [`start_swmr_write`](Self::start_swmr_write), after it
-    /// empties `accum`, and never set again: so `accum` stays empty from then
+    /// empties `pending`, and never set again: so that stays empty from then
     /// on, and every write is in the file before the next is issued.
     accumulate: bool,
     /// False for files opened read-only; [`write_at`](Self::write_at) then
@@ -165,6 +176,9 @@ pub struct FileHandle {
     lock_policy: FileLocking,
     /// True if a lock is currently held on the underlying file.
     lock_held: bool,
+    /// Why an `fsync` failed. The kernel tells it once and may have dropped
+    /// the pages, so no later `fsync` can vouch for them.
+    unsynced: OnceLock<std::io::Error>,
     /// Byte offset of the HDF5 address space within the file: 0 unless the
     /// file has a userblock. Every offset passed to this handle is relative to
     /// it, which is what `H5FD_set_base_addr` does for the C library's
@@ -393,51 +407,6 @@ impl ReadSource {
         }
     }
 
-    /// Exactly `len` bytes at absolute offset `at`, in a fresh `Vec`, with
-    /// zeros past the file's last byte when `zeros` and `UnexpectedEof`
-    /// there otherwise.
-    fn read_vec(&self, file: &File, at: u64, len: usize, zeros: bool) -> std::io::Result<Vec<u8>> {
-        read_new(len, |buf| {
-            self.read_exact_into(file, at, buf, ReadDst::Fresh, zeros)?;
-            Ok(len)
-        })
-    }
-
-    /// Up to `max_len` bytes at absolute offset `at`, stopping at the end of
-    /// what the source holds, or, when `zeros`, filling out to `max_len`
-    /// with zeros.
-    fn read_vec_upto(
-        &self,
-        file: &File,
-        at: u64,
-        max_len: usize,
-        zeros: bool,
-    ) -> std::io::Result<Vec<u8>> {
-        read_new(max_len, |buf| {
-            self.read_into(file, at, buf, ReadDst::Fresh, zeros)
-        })
-    }
-
-    /// Exactly `buf.len()` bytes at absolute offset `at`, straight into
-    /// `buf`. Past the file's last byte: zeros when `zeros`, as in
-    /// [`read_vec`](Self::read_vec), and otherwise `UnexpectedEof`.
-    fn read_exact_into(
-        &self,
-        file: &File,
-        at: u64,
-        buf: &mut [MaybeUninit<u8>],
-        dst: ReadDst,
-        zeros: bool,
-    ) -> std::io::Result<()> {
-        if self.read_into(file, at, buf, dst, zeros)? < buf.len() {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::UnexpectedEof,
-                "failed to fill whole buffer",
-            ));
-        }
-        Ok(())
-    }
-
     /// The one read of the file: up to `buf.len()` bytes at absolute offset
     /// `at`, straight into `buf`; how many it stored, from the front. Past
     /// the file's last byte: zeros when `zeros`, filling `buf`.
@@ -473,7 +442,7 @@ impl ReadSource {
     }
 
     /// The `len` bytes at absolute offset `at` in the map, where
-    /// [`read_exact_into`](Self::read_exact_into) would serve `piece`-byte
+    /// [`read_into`](Self::read_into) would serve `piece`-byte
     /// parts of them into `dst` from it.
     fn lend(&self, at: u64, len: u64, piece: usize, dst: ReadDst) -> Option<&[u8]> {
         #[cfg(feature = "mmap")]
@@ -674,12 +643,17 @@ const ACCUM_MAX_GAP: u64 = 4096;
 /// reads each one back off the file and writes it out unchanged, so joining a
 /// run across a gap cannot change a byte of the file — no matter what the
 /// gap held, and whether or not it lies past the end of the file.
+///
+/// A run the file refuses stays: every write in it was answered as done. The
+/// next flush tries it again, and a read finds it here.
 struct Accum {
     /// Absolute file offset of `buf[0]`. Meaningless while `buf` is empty.
     start: u64,
     buf: Vec<u8>,
     /// Bridged gaps, as offsets into `buf`. Disjoint and ascending.
     gaps: Vec<std::ops::Range<usize>>,
+    /// The file refused the run as it stands, and a caller has the error.
+    refused: bool,
 }
 
 impl Accum {
@@ -688,6 +662,7 @@ impl Accum {
             start: 0,
             buf: Vec::new(),
             gaps: Vec::new(),
+            refused: false,
         }
     }
 
@@ -702,12 +677,67 @@ impl Accum {
             return Ok(());
         }
         let result = self.write_out(file);
-        // Empty the run whatever happened: a failed write has already been
-        // reported to the caller, and retrying it from `Drop` would only
-        // report it a second time.
+        self.refused = result.is_err();
+        if result.is_ok() {
+            self.buf.clear();
+            self.gaps.clear();
+        }
+        result
+    }
+
+    /// Write out what the file takes of the run, and empty it. A bridged gap
+    /// can be a hole, which a full disk has no room for where it has the
+    /// writes around it.
+    fn give_up(&mut self, file: &File) {
+        if self.flush(file).is_ok() {
+            return;
+        }
+        let mut from = 0;
+        let ends = (self.gaps.iter().map(|g| (g.start, g.end)))
+            .chain(std::iter::once((self.buf.len(), self.buf.len())));
+        for (end, next) in ends {
+            let _ = pwrite_all(file, self.start + from as u64, &self.buf[from..end]);
+            from = next;
+        }
         self.buf.clear();
         self.gaps.clear();
-        result
+        self.refused = false;
+    }
+
+    /// Write the run out if it shares a byte with `at .. end`.
+    fn make_way(&mut self, file: &File, at: u64, end: u64) -> std::io::Result<()> {
+        if at < self.end() && end > self.start {
+            self.flush(file)?;
+        }
+        Ok(())
+    }
+
+    /// Lay the run over `out`, whose first `read` bytes the file gave from
+    /// absolute offset `at` on; how many `out` holds then. What the file
+    /// lacks before the run reads as the zeros of a hole.
+    fn lay_over(&self, at: u64, out: &mut [MaybeUninit<u8>], read: usize) -> usize {
+        let room = out.len() as u64;
+        let within = |offset: u64| offset.saturating_sub(at).min(room) as usize;
+        if self.buf.is_empty() || within(self.end()) == 0 {
+            return read;
+        }
+        let holds = within(self.end()).max(read);
+        out[read..holds].fill(MaybeUninit::new(0));
+        let mut from = 0;
+        let ends = (self.gaps.iter().map(|g| (g.start, g.end)))
+            .chain(std::iter::once((self.buf.len(), self.buf.len())));
+        for (end, next) in ends {
+            let (a, b) = (
+                within(self.start + from as u64),
+                within(self.start + end as u64),
+            );
+            if a < b {
+                let skip = (at + a as u64 - self.start) as usize;
+                Byte::copy_in(&mut out[a..b], &self.buf[skip..skip + (b - a)]);
+            }
+            from = next;
+        }
+        holds
     }
 
     /// One `pwrite` of the whole run, after every bridged gap is put back to
@@ -716,10 +746,11 @@ impl Accum {
         if !self.gaps.is_empty() {
             // The tail of a run that reaches past the end of the file reads
             // as the zeros a hole holds.
-            let on_disk =
-                ReadSource::Pread.read_vec_upto(file, self.start, self.buf.len(), true)?;
-            for gap in std::mem::take(&mut self.gaps) {
-                self.buf[gap.clone()].copy_from_slice(&on_disk[gap]);
+            let on_disk = read_new(self.buf.len(), |buf| {
+                ReadSource::Pread.read_into(file, self.start, buf, ReadDst::Fresh, true)
+            })?;
+            for gap in &self.gaps {
+                self.buf[gap.clone()].copy_from_slice(&on_disk[gap.clone()]);
             }
         }
         pwrite_all(file, self.start, &self.buf)
@@ -728,6 +759,7 @@ impl Accum {
     /// Put `data` at absolute file offset `at` into the run, breaking the run
     /// and starting a new one where it cannot join.
     fn stage(&mut self, file: &File, at: u64, end: u64, data: &[u8]) -> std::io::Result<()> {
+        self.refused = false;
         if !self.buf.is_empty() && end.saturating_sub(self.start) as usize <= ACCUM_MAX {
             // Overwrites part of the run, or extends it: splice in place.
             if at >= self.start && at <= self.end() {
@@ -755,6 +787,20 @@ impl Accum {
         Ok(())
     }
 
+    /// Drop what the run holds of `at .. end`, bytes nothing is to read any
+    /// more, where the run ends in them.
+    fn forget(&mut self, at: u64, end: u64) {
+        if self.buf.is_empty() || end < self.end() || at >= self.end() {
+            return;
+        }
+        let mut len = at.saturating_sub(self.start) as usize;
+        while let Some(gap) = self.gaps.last().filter(|g| g.end >= len) {
+            len = len.min(gap.start);
+            self.gaps.pop();
+        }
+        self.buf.truncate(len);
+    }
+
     /// Drop `written` out of the recorded gaps: those bytes now carry a value
     /// the flush must keep, not a placeholder for what the file holds.
     fn fill_gaps(&mut self, written: std::ops::Range<usize>) {
@@ -776,6 +822,51 @@ impl Accum {
             }
         }
         self.gaps = kept;
+    }
+}
+
+/// The writes a [`FileHandle`] has answered as done and its file does not
+/// have yet.
+struct Pending {
+    writes: Mutex<Writes>,
+    /// Whether `writes` holds anything or is to hold the next write, kept
+    /// outside the mutex so that a read, or a write large enough to go
+    /// straight out, can tell there is nothing to flush without taking it.
+    /// That matters under `threadsafe`, where many threads issue positioned
+    /// writes at once and must not queue behind one another on a lock they
+    /// have no bytes in.
+    dirty: AtomicBool,
+}
+
+/// INVARIANT: where both hold a byte, `held` has the newer one.
+struct Writes {
+    accum: Accum,
+    held: Held,
+}
+
+impl Pending {
+    fn new() -> Self {
+        Self {
+            writes: Mutex::new(Writes {
+                accum: Accum::new(),
+                held: Held::default(),
+            }),
+            dirty: AtomicBool::new(false),
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        !self.dirty.load(Ordering::Acquire)
+    }
+
+    /// Run `f` on the writes, and keep `dirty` true to them.
+    fn with<T>(&self, f: impl FnOnce(&mut Writes) -> T) -> T {
+        let mut writes = self.writes.lock().unwrap();
+        let result = f(&mut writes);
+        let Writes { accum, held } = &*writes;
+        let dirty = !accum.buf.is_empty() || held.holding || !held.is_empty();
+        self.dirty.store(dirty, Ordering::Release);
+        result
     }
 }
 
@@ -830,13 +921,13 @@ impl FileHandle {
         Self {
             file,
             source: ReadSource::Pread,
-            accum: Mutex::new(Accum::new()),
-            accum_dirty: AtomicBool::new(false),
+            pending: Arc::new(Pending::new()),
             accumulate: true,
             writable,
             failure: Arc::default(),
             lock_policy,
             lock_held,
+            unsynced: OnceLock::new(),
             base: 0,
             alloc: Allocation::Unbound,
             read_attempts: NonZeroU32::MIN.get().into(),
@@ -867,10 +958,10 @@ impl FileHandle {
     /// Holds no lock of its own (this handle's outlives it) and reads by
     /// `pread`, never a map, since the file keeps growing. `eoa` is the end of
     /// the space allocated so far, which reads as zeros where it is not yet
-    /// written.
+    /// written, and what this handle holds back reads as it was written.
     pub(crate) fn read_only_view(&self, eoa: u64) -> std::io::Result<Self> {
-        self.flush()?;
         let mut view = Self::new(Arc::clone(&self.file), false, self.lock_policy, false);
+        view.pending = Arc::clone(&self.pending);
         view.alloc = Allocation::Reads(self.abs(eoa)?);
         view.base = self.base;
         view.set_metadata_read_attempts(self.metadata_read_attempts());
@@ -939,7 +1030,7 @@ impl FileHandle {
         // into an implicit writeback of everything written since (~330 ms for
         // a 512^3 f32 dataset) and silently defeats `close_no_sync`.
         if file.metadata()?.len() > 0 {
-            file.set_len(0)?;
+            set_len(&file, 0)?;
         }
         Ok(Self::new(Arc::new(file), true, policy, lock_held))
     }
@@ -1090,8 +1181,8 @@ impl FileHandle {
     /// offsets.
     pub fn locate_signature(&self) -> std::io::Result<Option<u64>> {
         use crate::format::superblock::HDF5_SIGNATURE;
-        self.flush()?;
-        let file_len = self.source.len(&self.file)?;
+        self.settle()?;
+        let file_len = self.len()?;
         let mut buf = [0u8; HDF5_SIGNATURE.len()];
         let mut addr = 0u64;
         loop {
@@ -1100,8 +1191,7 @@ impl FileHandle {
                 let room = unsafe { Byte::as_uninit(&mut buf) };
                 #[cfg(test)]
                 self.reads.fetch_add(1, Ordering::Relaxed);
-                self.source
-                    .read_exact_into(&self.file, addr, room, ReadDst::Fresh, false)?;
+                self.read_exact_into(addr, room, ReadDst::Fresh)?;
                 if buf == HDF5_SIGNATURE {
                     return Ok(Some(addr));
                 }
@@ -1153,6 +1243,16 @@ impl FileHandle {
         Ok(())
     }
 
+    /// Leave the file to whoever opens it next. The bytes still buffered that
+    /// it does not take are given up: a later flush would write them into a
+    /// file that is another's by then.
+    pub(crate) fn abandon(&mut self) {
+        if let Ok(_admitted) = self.failure.admit() {
+            self.pending.with(|w| w.accum.give_up(&self.file));
+        }
+        let _ = self.release_lock();
+    }
+
     /// Write `data` at the given byte offset.
     ///
     /// Uses a positioned write (`pwrite`) that neither moves nor depends on the
@@ -1181,36 +1281,111 @@ impl FileHandle {
                 ),
             )
         })?;
-        if !(self.accumulate && stageable(data.len())) {
-            // Buffered bytes under this write are older than it, so they have
-            // to reach the file first or the flush would undo it. The write
-            // itself then goes out with no lock held, which is what keeps
-            // concurrent positioned writes at distinct offsets overlapping.
-            if self.accum_dirty.load(Ordering::Acquire) {
-                let mut accum = self.accum.lock().unwrap();
-                if at < accum.end() && end > accum.start {
-                    let result = accum.flush(&self.file);
-                    self.accum_dirty.store(false, Ordering::Release);
-                    result?;
+        if self.stages(data.len()) {
+            return self.pending.with(|w| {
+                if w.held.holding {
+                    return w.held.put(at, data);
                 }
-            }
-            return pwrite_all(&self.file, at, data);
+                w.held.cut(at, end)?;
+                w.accum.stage(&self.file, at, end, data)
+            });
         }
-        let mut accum = self.accum.lock().unwrap();
-        let result = accum.stage(&self.file, at, end, data);
-        self.accum_dirty
-            .store(!accum.buf.is_empty(), Ordering::Release);
-        result
+        // Buffered bytes under this write are older than it, so they have
+        // to reach the file first or the flush would undo it. The write
+        // itself then goes out with no lock held, which is what keeps
+        // concurrent positioned writes at distinct offsets overlapping.
+        if !self.pending.is_empty() {
+            let held = self.pending.with(|w| {
+                if w.held.holding {
+                    return w.held.put(at, data).map(|()| true);
+                }
+                w.held.cut(at, end)?;
+                w.accum.make_way(&self.file, at, end).map(|()| false)
+            })?;
+            if held {
+                return Ok(());
+            }
+        }
+        pwrite_all(&self.file, at, data)
+    }
+
+    /// Whether a write of `len` bytes waits in the accumulator.
+    fn stages(&self, len: usize) -> bool {
+        #[cfg(all(test, unix, feature = "deflate"))]
+        if full_disk::direct() {
+            return false;
+        }
+        self.accumulate && stageable(len)
+    }
+
+    /// Hold every write from here on back from the file, until
+    /// [`release_held`](Self::release_held). `fresh` is the space nothing in
+    /// the file leads to, as starts and ends in order and apart.
+    pub(crate) fn hold(&self, fresh: impl Iterator<Item = (u64, u64)>) {
+        let at = |a: u64| a.saturating_add(self.base);
+        let fresh = fresh.map(|(start, end)| (at(start), at(end))).collect();
+        self.pending.with(|w| w.held.start(fresh));
+    }
+
+    /// Hold back this write, whatever becomes of others, until the next
+    /// [`write_held`](Self::write_held) or [`drop_held_for`](Self::drop_held_for)
+    /// its `dataset`.
+    pub(crate) fn hold_write(
+        &self,
+        dataset: usize,
+        offset: u64,
+        data: &[u8],
+    ) -> std::io::Result<()> {
+        let _admitted = self.failure.admit()?;
+        let at = self.abs(offset)?;
+        self.pending
+            .with(|w| w.held.put_for(Some(dataset), at, data))
+    }
+
+    /// Give up the writes held back for `dataset`.
+    pub(crate) fn drop_held_for(&self, dataset: usize) {
+        self.pending.with(|w| w.held.drop_for(dataset));
+    }
+
+    /// Let writes reach the file again. What is held stays held, for
+    /// [`write_held`](Self::write_held).
+    pub(crate) fn release_held(&self) {
+        self.pending.with(|w| w.held.holding = false);
+    }
+
+    /// Give up every write held back, and hold no more.
+    pub(crate) fn drop_held(&self) {
+        self.pending.with(|w| w.held = Held::default());
+    }
+
+    /// Write out the accumulator, then `which` of what is held, in the order
+    /// it was written. Refused, all of that stays held.
+    pub(crate) fn write_held(&self, which: Which) -> std::io::Result<()> {
+        let _admitted = self.failure.admit()?;
+        self.pending.with(|Writes { accum, held }| {
+            accum.flush(&self.file)?;
+            held.each(which, |at, data| {
+                let end = at + data.len() as u64;
+                if self.stages(data.len()) {
+                    return accum.stage(&self.file, at, end, data);
+                }
+                accum.make_way(&self.file, at, end)?;
+                pwrite_all(&self.file, at, data)
+            })?;
+            accum.flush(&self.file)?;
+            held.written(which);
+            Ok(())
+        })
     }
 
     /// Write out everything the accumulator holds.
     ///
-    /// The one finalizer: every read, every look at the file's length, every
-    /// `fsync`, the lock release SWMR opens its window with, and `Drop` all
-    /// come through here, so no exit leaves buffered bytes unwritten and no
-    /// observer sees a file the accumulator is still holding bytes back from.
+    /// The one finalizer: every `fsync`, the lock release SWMR opens its
+    /// window with, and `Drop` come through here, so no exit leaves buffered
+    /// bytes unwritten.
     pub fn flush(&self) -> std::io::Result<()> {
-        if !self.accum_dirty.load(Ordering::Acquire) {
+        // A view's pending writes are its writer's to write.
+        if self.pending.is_empty() || !self.writable {
             return Ok(());
         }
         let _admitted = self.failure.admit()?;
@@ -1221,10 +1396,88 @@ impl FileHandle {
     /// hold of [`Failure`] can wait forever behind a recording queued between
     /// the two.
     fn write_out_accum(&self) -> std::io::Result<()> {
-        let mut accum = self.accum.lock().unwrap();
-        let result = accum.flush(&self.file);
-        self.accum_dirty.store(false, Ordering::Release);
-        result
+        self.pending.with(|w| w.accum.flush(&self.file))
+    }
+
+    /// [`flush`](Self::flush) ahead of a read. What the file refuses fails no
+    /// read, which finds it in the accumulator: the next write, flush or
+    /// close reports it.
+    pub(crate) fn settle(&self) -> std::io::Result<()> {
+        if self.pending.is_empty() || !self.writable {
+            return Ok(());
+        }
+        let _admitted = self.failure.admit()?;
+        self.pending.with(|Writes { accum, .. }| {
+            let refused = accum.refused;
+            if accum.flush(&self.file).is_err() {
+                accum.refused = refused;
+            }
+        });
+        Ok(())
+    }
+
+    /// The one read of the file and of what it still lacks: as
+    /// [`ReadSource::read_into`], with every pending write over it.
+    fn read_into(
+        &self,
+        at: u64,
+        buf: &mut [MaybeUninit<u8>],
+        dst: ReadDst,
+    ) -> std::io::Result<usize> {
+        let zeros = self.alloc.zero_fills();
+        if self.pending.is_empty() {
+            return self.source.read_into(&self.file, at, buf, dst, zeros);
+        }
+        // Held over the read: a flush between the two would leave neither
+        // with the bytes.
+        let writes = self.pending.writes.lock().unwrap();
+        let read = self.source.read_into(&self.file, at, buf, dst, zeros)?;
+        let read = writes.accum.lay_over(at, buf, read);
+        Ok(writes.held.lay_over(at, buf, read))
+    }
+
+    /// Exactly `buf.len()` bytes at absolute offset `at`, straight into
+    /// `buf`. Past the end of the file: zeros where this handle knows an end
+    /// of allocation, and otherwise `UnexpectedEof`.
+    fn read_exact_into(
+        &self,
+        at: u64,
+        buf: &mut [MaybeUninit<u8>],
+        dst: ReadDst,
+    ) -> std::io::Result<()> {
+        if self.read_into(at, buf, dst)? < buf.len() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "failed to fill whole buffer",
+            ));
+        }
+        Ok(())
+    }
+
+    /// Exactly `len` bytes at absolute offset `at`, in a fresh `Vec`, as
+    /// [`read_exact_into`](Self::read_exact_into) reads them.
+    fn read_vec(&self, at: u64, len: usize) -> std::io::Result<Vec<u8>> {
+        read_new(len, |buf| {
+            self.read_exact_into(at, buf, ReadDst::Fresh)?;
+            Ok(len)
+        })
+    }
+
+    /// Up to `max_len` bytes at absolute offset `at`, stopping where the file
+    /// does, unless what lies past it reads as zeros.
+    fn read_vec_upto(&self, at: u64, max_len: usize) -> std::io::Result<Vec<u8>> {
+        read_new(max_len, |buf| self.read_into(at, buf, ReadDst::Fresh))
+    }
+
+    /// The file's length, counting every pending write in.
+    fn len(&self) -> std::io::Result<u64> {
+        let len = self.source.len(&self.file)?;
+        if self.pending.is_empty() {
+            return Ok(len);
+        }
+        let writes = self.pending.writes.lock().unwrap();
+        let pending = writes.accum.end().max(writes.held.end());
+        Ok(self.source.len(&self.file)?.max(pending))
     }
 
     /// The failure record of this handle's writer.
@@ -1235,13 +1488,13 @@ impl FileHandle {
     /// Read exactly `len` bytes starting at the given byte offset.
     pub fn read_at(&self, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
         let buf_len = buffer_len(len)?;
-        self.flush()?;
+        self.settle()?;
         let start = self.abs(offset)?;
         match self.alloc {
             Allocation::Reads(eoa) => within_eoa(start, len, eoa)?,
             Allocation::Loads(_) => {}
             Allocation::Unbound => {
-                let file_len = self.source.len(&self.file)?;
+                let file_len = self.len()?;
                 if start.checked_add(len).is_none_or(|e| e > file_len) {
                     return Err(std::io::Error::new(
                         std::io::ErrorKind::UnexpectedEof,
@@ -1252,8 +1505,7 @@ impl FileHandle {
         }
         #[cfg(test)]
         self.reads.fetch_add(1, Ordering::Relaxed);
-        self.source
-            .read_vec(&self.file, start, buf_len, self.alloc.zero_fills())
+        self.read_vec(start, buf_len)
     }
 
     /// Read exactly `buf.len()` bytes at `offset` directly into `buf`.
@@ -1285,15 +1537,14 @@ impl FileHandle {
     ) -> std::io::Result<()> {
         // SAFETY: a read stores only bytes.
         let buf = unsafe { B::as_uninit(buf) };
-        self.flush()?;
+        self.settle()?;
         let at = self.abs(offset)?;
         if let Some(eoa) = self.alloc.reads() {
             within_eoa(at, buf.len() as u64, eoa)?;
         }
         #[cfg(test)]
         self.reads.fetch_add(1, Ordering::Relaxed);
-        self.source
-            .read_exact_into(&self.file, at, buf, dst, self.alloc.zero_fills())
+        self.read_exact_into(at, buf, dst)
     }
 
     /// The `len` bytes at `offset` in place, where this handle would serve
@@ -1328,7 +1579,7 @@ impl FileHandle {
     ///
     /// [`read_at`]: Self::read_at
     pub fn read_at_most(&self, offset: u64, max_len: u64) -> std::io::Result<Vec<u8>> {
-        self.flush()?;
+        self.settle()?;
         let start = self.abs(offset)?;
         let end = match self.alloc {
             Allocation::Reads(eoa) => {
@@ -1338,13 +1589,12 @@ impl FileHandle {
                 Some(eoa)
             }
             Allocation::Loads(_) => None,
-            Allocation::Unbound => Some(self.source.len(&self.file)?),
+            Allocation::Unbound => Some(self.len()?),
         };
         let len = end.map_or(max_len, |end| max_len.min(end.saturating_sub(start)));
         #[cfg(test)]
         self.reads.fetch_add(1, Ordering::Relaxed);
-        self.source
-            .read_vec_upto(&self.file, start, buffer_len(len)?, self.alloc.zero_fills())
+        self.read_vec_upto(start, buffer_len(len)?)
     }
 
     /// Load the metadata object at `offset` as libhdf5 loads one it cannot
@@ -1362,7 +1612,7 @@ impl FileHandle {
         initial: usize,
         final_len: impl FnOnce(&[u8]) -> usize,
     ) -> std::io::Result<Vec<u8>> {
-        self.flush()?;
+        self.settle()?;
         let start = self.abs(offset)?;
         let eoa = self.alloc.loads();
         let end = match eoa {
@@ -1378,14 +1628,12 @@ impl FileHandle {
                 ));
             }
             Some(eoa) => eoa,
-            None => self.source.len(&self.file)?,
+            None => self.len()?,
         };
         let len = (initial as u64).min(end.saturating_sub(start)) as usize;
         #[cfg(test)]
         self.reads.fetch_add(1, Ordering::Relaxed);
-        let mut image =
-            self.source
-                .read_vec_upto(&self.file, start, len, self.alloc.zero_fills())?;
+        let mut image = self.read_vec_upto(start, len)?;
         let actual = final_len(&image);
         if actual > image.len() {
             if let Some(eoa) = eoa {
@@ -1399,7 +1647,7 @@ impl FileHandle {
                 }
             }
             let rest = self.read_at(offset + image.len() as u64, (actual - image.len()) as u64)?;
-            image.extend_from_slice(&rest);
+            append(&mut image, &rest)?;
         }
         Ok(image)
     }
@@ -1433,8 +1681,8 @@ impl FileHandle {
         let eoa = match self.alloc.loads() {
             Some(eoa) => eoa,
             None => {
-                self.flush()?;
-                self.source.len(&self.file)?
+                self.settle()?;
+                self.len()?
             }
         };
         Ok(eoa.wrapping_sub(self.base))
@@ -1465,8 +1713,8 @@ impl FileHandle {
     /// allocation its superblock records, in `H5F__super_read`'s words
     /// (H5Fsuper.c:568-577).
     pub(crate) fn check_not_truncated(&self, eoa: u64) -> std::io::Result<()> {
-        self.flush()?;
-        let len = self.source.len(&self.file)?;
+        self.settle()?;
+        let len = self.len()?;
         if len < eoa {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::UnexpectedEof,
@@ -1554,18 +1802,33 @@ impl FileHandle {
 
     /// Flush file data (not necessarily metadata) to disk.
     pub fn sync_data(&self) -> std::io::Result<()> {
-        #[cfg(test)]
-        SYNCS.with(|n| n.set(n.get() + 1));
-        self.flush()?;
-        self.file.sync_data()
+        self.sync(File::sync_data)
     }
 
     /// Flush both file data and metadata to disk.
     pub fn sync_all(&self) -> std::io::Result<()> {
+        self.sync(File::sync_all)
+    }
+
+    /// Why no `fsync` can succeed any more.
+    pub(crate) fn unsynced(&self) -> Option<std::io::Error> {
+        self.unsynced.get().map(io_error_again)
+    }
+
+    fn sync(&self, sync: fn(&File) -> std::io::Result<()>) -> std::io::Result<()> {
+        if let Some(e) = self.unsynced() {
+            return Err(e);
+        }
+        self.flush()?;
         #[cfg(test)]
         SYNCS.with(|n| n.set(n.get() + 1));
-        self.flush()?;
-        self.file.sync_all()
+        #[cfg(all(test, unix, feature = "deflate"))]
+        let sync = |file: &File| super::full_disk::admit_sync().and_then(|()| sync(file));
+        sync(&self.file).map_err(|e| {
+            let again = io_error_again(&e);
+            let _ = self.unsynced.set(e);
+            again
+        })
     }
 
     /// Return the current file size, in the same address space as every offset
@@ -1576,11 +1839,8 @@ impl FileHandle {
     /// A handle with an end of allocation past the file's last byte reads
     /// the bytes between as zeros, so for it the file runs that far.
     pub fn file_size(&self) -> std::io::Result<u64> {
-        self.flush()?;
-        let len = self
-            .source
-            .len(&self.file)?
-            .max(self.alloc.loads().unwrap_or(0));
+        self.settle()?;
+        let len = self.len()?.max(self.alloc.loads().unwrap_or(0));
         Ok(len.saturating_sub(self.base))
     }
 
@@ -1601,7 +1861,63 @@ impl FileHandle {
         self.write_out_accum()?;
         let want = eof + self.base;
         if self.file.metadata()?.len() != want {
-            self.file.set_len(want)?;
+            set_len(&self.file, want)?;
+        }
+        Ok(())
+    }
+
+    /// Make the file reach `eof` if it ends before it.
+    pub(crate) fn extend_to(&self, eof: u64) -> std::io::Result<()> {
+        let _admitted = self.failure.admit()?;
+        let want = self.abs(eof)?;
+        if self.file.metadata()?.len() < want {
+            set_len(&self.file, want)?;
+        }
+        Ok(())
+    }
+
+    /// Write out the accumulator, and how far the file then reaches.
+    pub(crate) fn reach(&self) -> std::io::Result<u64> {
+        self.flush()?;
+        Ok(self.file.metadata()?.len().saturating_sub(self.base))
+    }
+
+    /// Drop what waits to be written of the `len` bytes at `offset`, a block
+    /// that goes back to the allocator: a run the file refuses for them would
+    /// hold up the writes before them.
+    pub(crate) fn forget(&self, offset: u64, len: u64) {
+        if self.pending.is_empty() {
+            return;
+        }
+        if let Ok(at) = self.abs(offset) {
+            let end = at.saturating_add(len);
+            self.pending.with(|w| {
+                w.accum.forget(at, end);
+                // Refused memory, it keeps bytes no write leads to.
+                let _ = w.held.cut(at, end);
+            });
+        }
+    }
+
+    /// End the file at `end`, giving up what waits to be written past it and
+    /// what the file refuses before it.
+    pub(crate) fn end_at(&self, end: u64) -> std::io::Result<()> {
+        self.forget(end, u64::MAX);
+        {
+            let _admitted = self.failure.admit()?;
+            self.pending.with(|w| w.accum.give_up(&self.file));
+        }
+        self.set_eof(end)
+    }
+
+    /// End the file at `end` if it goes on past it. `end` is asked for with
+    /// no write under way and none starting, so where each write is to space
+    /// allocated before, the end of allocation is past every byte written.
+    pub(crate) fn cut_past(&self, end: impl FnOnce() -> u64) -> std::io::Result<()> {
+        let _held = self.failure.hold_writes()?;
+        let end = self.abs(end())?;
+        if self.file.metadata()?.len() > end {
+            set_len(&self.file, end)?;
         }
         Ok(())
     }
@@ -1610,21 +1926,24 @@ impl FileHandle {
 impl Drop for FileHandle {
     fn drop(&mut self) {
         // Backstop. Every ordinary exit — close, `sync_data`/`sync_all`,
-        // `set_eof`, `release_lock`, any read — has already been through
-        // `flush` and returned its error to a caller who could act on it.
+        // `set_eof`, `release_lock` — has already been through `flush` and
+        // returned its error to a caller who could act on it.
         // Reaching here with bytes still buffered means the handle was
         // abandoned without one of those, so report rather than swallow, the
-        // way `Hdf5Writer::drop` reports a failed finalize. A failed writer's
-        // handle has nothing it may write.
+        // way `Hdf5Writer::drop` reports a failed finalize. A run refused
+        // before is tried once more, its error already told. A failed
+        // writer's handle has nothing it may write.
         if self.failure.get().is_some() {
             return;
         }
-        if let Err(e) = self.flush() {
-            eprintln!(
+        let told = self.pending.writes.lock().unwrap().accum.refused;
+        match self.flush() {
+            Err(e) if !told => eprintln!(
                 "rust-hdf5: failed to flush buffered file writes on drop: {e}. \
                  The file may be incomplete or corrupt; call H5File::close() \
                  to handle this error explicitly."
-            );
+            ),
+            _ => {}
         }
     }
 }
@@ -1637,14 +1956,33 @@ impl Drop for FileHandle {
 /// `&File` do not race — the property the `threadsafe` fine-grained writer
 /// relies on to write chunk data without holding a global lock (see
 /// `docs/threadsafe-fine-grained-locking.md`).
-#[cfg(unix)]
 fn pwrite_all(file: &File, offset: u64, data: &[u8]) -> std::io::Result<()> {
+    #[cfg(all(test, unix, feature = "deflate"))]
+    {
+        let fits = full_disk::admit(file, offset, data.len())?;
+        if fits < data.len() {
+            put_all(file, offset, &data[..fits])?;
+            return Err(full_disk::full());
+        }
+    }
+    put_all(file, offset, data)
+}
+
+/// End the file at `len`.
+fn set_len(file: &File, len: u64) -> std::io::Result<()> {
+    #[cfg(all(test, unix, feature = "deflate"))]
+    full_disk::cut(file, len)?;
+    file.set_len(len)
+}
+
+#[cfg(unix)]
+fn put_all(file: &File, offset: u64, data: &[u8]) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
     file.write_all_at(data, offset)
 }
 
 #[cfg(windows)]
-fn pwrite_all(file: &File, mut offset: u64, mut data: &[u8]) -> std::io::Result<()> {
+fn put_all(file: &File, mut offset: u64, mut data: &[u8]) -> std::io::Result<()> {
     use std::os::windows::fs::FileExt;
     // `seek_write` is positioned but may write fewer bytes than requested, so
     // loop until the whole buffer lands.
@@ -1668,7 +2006,7 @@ fn pwrite_all(file: &File, mut offset: u64, mut data: &[u8]) -> std::io::Result<
 }
 
 #[cfg(not(any(unix, windows)))]
-fn pwrite_all(file: &File, offset: u64, data: &[u8]) -> std::io::Result<()> {
+fn put_all(file: &File, offset: u64, data: &[u8]) -> std::io::Result<()> {
     use std::io::{Seek, SeekFrom, Write};
     // No positioned-write API on this platform; fall back to seek+write on a
     // shared `&File`. This moves the shared cursor and is therefore NOT
@@ -1741,6 +2079,8 @@ pub(crate) fn pread_upto(
     offset: u64,
     buf: &mut [MaybeUninit<u8>],
 ) -> std::io::Result<usize> {
+    #[cfg(all(test, unix, feature = "deflate"))]
+    full_disk::admit_read()?;
     let mut total = 0;
     while total < buf.len() {
         match pread(file, offset + total as u64, &mut buf[total..]) {

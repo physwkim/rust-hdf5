@@ -5,6 +5,7 @@
 //! `H5Zscaleoffset.c`. The bit-packing helpers mirror the C routines
 //! line-for-line so that crate-decoded chunks match libhdf5 element-exact.
 
+use crate::format::alloc::{copied, zeroed};
 use crate::format::{FormatError, FormatResult};
 
 // ===========================================================================
@@ -819,7 +820,7 @@ pub fn apply_nbit(data: &[u8], cd_values: &[u32], compress: bool) -> FormatResul
     // stores no datatype parameters at all, only the count, this flag and
     // the element count.
     if need_not_compress != 0 {
-        return Ok(data.to_vec());
+        return Ok(copied(data)?);
     }
     if cd_values.len() < NBIT_HEADER_NPARMS {
         return Err(too_short());
@@ -843,7 +844,7 @@ pub fn apply_nbit(data: &[u8], cd_values: &[u32], compress: bool) -> FormatResul
             )));
         }
         // Worst case the packed buffer is the same size as the unpacked one.
-        let mut buffer = vec![0u8; data.len() + 1];
+        let mut buffer = zeroed(data.len() + 1)?;
         let mut w = BitWriter::new(&mut buffer);
         match cd_values[3] {
             NBIT_ATOMIC => {
@@ -888,10 +889,7 @@ pub fn apply_nbit(data: &[u8], cd_values: &[u32], compress: bool) -> FormatResul
             ))
         };
         let unpacked_size = usize::try_from(unpacked_size).map_err(|_| cannot_allocate())?;
-        let mut out = Vec::new();
-        out.try_reserve_exact(unpacked_size)
-            .map_err(|_| cannot_allocate())?;
-        out.resize(unpacked_size, 0);
+        let mut out = zeroed(unpacked_size).map_err(|_| cannot_allocate())?;
         let mut r = BitReader::new(data, NBIT_SHORT);
         match cd_values[3] {
             NBIT_ATOMIC => {
@@ -1141,11 +1139,11 @@ pub fn reverse_scaleoffset(data: &[u8], cd_values: &[u32]) -> FormatResult<Vec<u
     // The elements stored raw at the front of `bytes`; a count past `usize`
     // is past any buffer, so it is short on every width.
     let raw = |bytes: &[u8]| {
-        usize::try_from(p.nbytes)
+        let stored = usize::try_from(p.nbytes)
             .ok()
             .and_then(|n| bytes.get(..n))
-            .map(<[u8]>::to_vec)
-            .ok_or_else(|| FormatError::InvalidData(SO_SHORT.into()))
+            .ok_or_else(|| FormatError::InvalidData(SO_SHORT.into()))?;
+        Ok(copied(stored)?)
     };
 
     if p.is_noop() {
@@ -1188,7 +1186,7 @@ pub fn reverse_scaleoffset(data: &[u8], cd_values: &[u32]) -> FormatResult<Vec<u
             p.nbytes
         ))
     })?;
-    let mut out = vec![0u8; size_out];
+    let mut out = zeroed(size_out)?;
 
     if minbits != 0 {
         if data.len() < SO_BUF_OFFSET {
@@ -1303,7 +1301,7 @@ pub fn forward_scaleoffset(data: &[u8], cd_values: &[u32]) -> FormatResult<Vec<u
         )));
     }
     if p.is_noop() {
-        return Ok(data.to_vec());
+        return Ok(copied(data)?);
     }
     if p.dtype_class == SO_CLS_INTEGER && p.scale_factor as usize > p.size * 8 {
         return Err(FormatError::InvalidData(
@@ -1314,7 +1312,7 @@ pub fn forward_scaleoffset(data: &[u8], cd_values: &[u32]) -> FormatResult<Vec<u
     // Preprocess: rewrite every element as its offset from the chunk minimum
     // (fill values become the all-ones sentinel), and settle the bit count
     // that offset needs.
-    let mut buf = data.to_vec();
+    let mut buf = copied(data)?;
     let (minbits, minval) = if p.dtype_class == SO_CLS_INTEGER {
         by_width!(p.size, precompress_int(&mut buf, &p))
     } else {
@@ -1326,7 +1324,7 @@ pub fn forward_scaleoffset(data: &[u8], cd_values: &[u32]) -> FormatResult<Vec<u
     // the packed bits occupy, which is what a reader finds stored.
     let packed = (nbytes as u64 * u64::from(minbits) / (p.size as u64 * 8)) as usize;
     let size_out = SO_BUF_OFFSET + packed + 1;
-    let mut out = vec![0u8; size_out];
+    let mut out = zeroed(size_out)?;
     out[..4].copy_from_slice(&minbits.to_le_bytes());
     // libhdf5 stores `sizeof(unsigned long long)` here and the reader takes
     // the smaller of that and its own, so the count of minval bytes that

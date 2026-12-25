@@ -9,6 +9,7 @@ use super::{
     BLOSC_DOBITSHUFFLE, BLOSC_DONT_SPLIT, BLOSC_DOSHUFFLE, BLOSC_LZ4, BLOSC_LZ4HC, BLOSC_MEMCPYED,
     BLOSC_SNAPPY_FORMAT, BLOSC_ZLIB, BLOSC_ZSTD,
 };
+use crate::format::alloc::{with_room, zeroed, NoRoom};
 use crate::format::defined::{append_defined, Byte, Room};
 use crate::format::shuffle::{bitshuffle_block_into, bitunshuffle_block_into, BitshuffleScratch};
 use crate::format::{FormatError, FormatResult};
@@ -456,7 +457,8 @@ impl<'a> ChunkReader<'a> {
         } else {
             if delta && !self.head {
                 let len = h.block_len(0);
-                self.chunk.block(scratch, 0, self.bufs.head.get(len), &[])?;
+                self.chunk
+                    .block(scratch, 0, self.bufs.head.get(len)?, &[])?;
                 self.head = true;
             }
             if delta && j == 0 {
@@ -470,7 +472,7 @@ impl<'a> ChunkReader<'a> {
                     &[]
                 };
                 self.chunk
-                    .block(scratch, j, self.bufs.block.get(len), head)?;
+                    .block(scratch, j, self.bufs.block.get(len)?, head)?;
                 Source::Block
             }
         };
@@ -559,7 +561,7 @@ fn decode_block<B: Byte>(
             src,
             j,
             pos,
-            &mut tmp.get(2 * bsize)[..bsize],
+            &mut tmp.get(2 * bsize)?[..bsize],
             neblock,
         )?;
     }
@@ -623,15 +625,15 @@ fn decode_block<B: Byte>(
     }
     let n = pipeline.unshuffles.len();
     for (k, &f) in pipeline.unshuffles.iter().enumerate() {
-        let (a, b) = tmp.get(2 * bsize).split_at_mut(bsize);
+        let (a, b) = tmp.get(2 * bsize)?.split_at_mut(bsize);
         let (from, to) = if k % 2 == 0 { (a, b) } else { (b, a) };
         // SAFETY: the streams, or the unshuffle before this one, stored to
         // all of `from`.
         let from = unsafe { Byte::written(&*from) };
         if k + 1 == n {
-            unfilter(h, f, from, out, bitshuffle);
+            unfilter(h, f, from, out, bitshuffle)?;
         } else {
-            unfilter(h, f, from, to, bitshuffle);
+            unfilter(h, f, from, to, bitshuffle)?;
         }
     }
     /// Undo the shuffle `f` of `from` into `to`.
@@ -641,11 +643,12 @@ fn decode_block<B: Byte>(
         from: &[u8],
         to: &mut [B],
         bitshuffle: &mut BitshuffleScratch,
-    ) {
+    ) -> Result<(), NoRoom> {
         if f == SHUFFLE {
             blosc_shuffle_block(h.typesize, from, to, true);
+            Ok(())
         } else {
-            bitunshuffle(h.typesize, from, to, bitshuffle, h.version);
+            bitunshuffle(h.typesize, from, to, bitshuffle, h.version)
         }
     }
     if pipeline.delta {
@@ -666,15 +669,16 @@ fn bitunshuffle<B: Byte>(
     dst: &mut [B],
     scratch: &mut BitshuffleScratch,
     version: u8,
-) {
+) -> Result<(), NoRoom> {
     let n = src.len() / typesize;
     if version == VERSION_FORMAT_BLOSC1 && !n.is_multiple_of(8) {
         B::copy_in(dst, src);
-        return;
+        return Ok(());
     }
     let whole = (n - n % 8) * typesize;
-    bitunshuffle_block_into(&src[..whole], scratch, dst, typesize);
+    bitunshuffle_block_into(&src[..whole], scratch, dst, typesize)?;
     B::copy_in(&mut dst[whole..], &src[whole..]);
+    Ok(())
 }
 
 /// The word `delta_encoder`/`delta_decoder` work in for `typesize`.
@@ -1172,8 +1176,8 @@ pub(super) fn decompress(data: &[u8], cd: &[u32], limit: usize) -> FormatResult<
     let mut out = Vec::new();
     let image = &mut out;
     let n = decode(data, cd, limit, move |n| {
-        image.reserve(n);
-        &mut { image }.spare_capacity_mut()[..n]
+        *image = with_room(n)?;
+        Ok(&mut { image }.spare_capacity_mut()[..n])
     })?;
     // SAFETY: `decode` stored to every byte of the room it took.
     unsafe { out.set_len(n) };
@@ -1187,7 +1191,7 @@ pub(super) fn decompress_into<B: Byte>(
     cd: &[u32],
     out: &mut [B],
 ) -> FormatResult<usize> {
-    decode(data, cd, out.len(), move |n| &mut { out }[..n])
+    decode(data, cd, out.len(), move |n| Ok(&mut { out }[..n]))
 }
 
 /// The frame `data` decoded into `room(n)`, where `n`, the bytes it
@@ -1197,7 +1201,7 @@ fn decode<'o, B: Byte + 'o>(
     data: &[u8],
     cd: &[u32],
     limit: usize,
-    room: impl FnOnce(usize) -> &'o mut [B],
+    room: impl FnOnce(usize) -> FormatResult<&'o mut [B]>,
 ) -> FormatResult<usize> {
     let opts = Options::new(cd)?;
     let mut frame = Frame::parse(data)?;
@@ -1212,7 +1216,7 @@ fn decode<'o, B: Byte + 'o>(
     }
     // A chunk's blocks are stored to whole, by a copy, a fill or a decoder
     // whose count must equal the stream's length.
-    let n = decompress_chunk(src, room(nbytes))?;
+    let n = decompress_chunk(src, room(nbytes)?)?;
     if n == 0 {
         return Err(bad("chunk decodes to no bytes"));
     }
@@ -1231,7 +1235,7 @@ fn decompress_b2nd<'o, B: Byte + 'o>(
     a: &B2nd,
     opts: &Options,
     limit: usize,
-    room: impl FnOnce(usize) -> &'o mut [B],
+    room: impl FnOnce(usize) -> FormatResult<&'o mut [B]>,
 ) -> FormatResult<usize> {
     let ndim = a.shape.len();
     if let Some(cs) = &opts.chunkshape {
@@ -1280,7 +1284,7 @@ fn decompress_b2nd<'o, B: Byte + 'o>(
         .ok_or_else(too_big)?;
     let nblocks = prod(&blocks_in).ok_or_else(too_big)?;
     let whole = a.one_chunk_in_c_order();
-    let out = room(size);
+    let out = room(size)?;
     if !whole {
         out.fill(B::of(0));
     }
@@ -1611,19 +1615,19 @@ fn compress_block<B: Byte>(
     let filtered: &[u8] = match filter {
         NOFILTER => block,
         SHUFFLE => {
-            blosc_shuffle_block(typesize, block, tmp.get(bsize), false);
+            blosc_shuffle_block(typesize, block, tmp.get(bsize)?, false);
             unsafe { tmp.written(bsize) }
         }
         BITSHUFFLE => {
             let n = bsize / typesize;
             let whole = (n - n % 8) * typesize;
-            let room = tmp.get(bsize);
-            bitshuffle_block_into(&block[..whole], bitshuffle, &mut room[..whole], typesize);
+            let room = tmp.get(bsize)?;
+            bitshuffle_block_into(&block[..whole], bitshuffle, &mut room[..whole], typesize)?;
             Byte::copy_in(&mut room[whole..], &block[whole..]);
             unsafe { tmp.written(bsize) }
         }
         DELTA => {
-            delta_encode(src, offset, typesize, block, tmp.get(bsize));
+            delta_encode(src, offset, typesize, block, tmp.get(bsize)?);
             unsafe { tmp.written(bsize) }
         }
         // truncate_precision with the filter's meta 0 zeroes every bit of
@@ -1750,7 +1754,7 @@ pub(super) fn compress(data: &[u8], cd: &[u32]) -> FormatResult<Vec<u8>> {
         }
     }
     let c = compress_chunk(&cp, data)?;
-    Ok(write_frame(&cp, &c, data.len(), None))
+    write_frame(&cp, &c, data.len(), None)
 }
 
 /// The B2ND branch: `b2nd_from_cbuffer` of the chunk as an array of one
@@ -1803,7 +1807,7 @@ fn compress_b2nd(
         data
     } else {
         let blocks_in: Vec<usize> = (0..ndim).map(|i| extchunk[i] / blockshape[i]).collect();
-        let mut buf = vec![0u8; data_nbytes];
+        let mut buf = zeroed(data_nbytes)?;
         let mut idx = vec![0usize; ndim];
         for nblock in 0..blocks_in.iter().product() {
             unravel(nblock, &blocks_in, &mut idx);
@@ -1828,7 +1832,7 @@ fn compress_b2nd(
     };
     let c = compress_chunk(&cp, chunk)?;
     let meta = b2nd_meta(chunkshape, &blockshape, ts);
-    Ok(write_frame(&cp, &c, chunk.len(), Some(("b2nd", &meta))))
+    write_frame(&cp, &c, chunk.len(), Some(("b2nd", &meta)))
 }
 
 /// `compute_blosc2_blocksize` (blosc2_filter.c:186): the block size
@@ -1917,14 +1921,14 @@ fn write_frame(
     c: &Compressed,
     nbytes: usize,
     meta: Option<(&str, &[u8])>,
-) -> Vec<u8> {
+) -> FormatResult<Vec<u8>> {
     let zero = (c.chunk[31] >> 4) & 0x7 == SPECIAL_ZERO;
     let (stored, offset): (&[u8], u64) = if zero {
         (&[], 1 << 63 | u64::from(SPECIAL_ZERO) << 56)
     } else {
         (&c.chunk, 0)
     };
-    let mut f = Vec::with_capacity(FRAME_HEADER_MINLEN + 256 + stored.len());
+    let mut f = with_room(FRAME_HEADER_MINLEN + 512 + stored.len())?;
     f.extend_from_slice(&[0x9e, 0xa8]);
     f.extend_from_slice(b"b2frame\0");
     f.extend_from_slice(&[0xd2, 0, 0, 0, 0, 0xcf, 0, 0, 0, 0, 0, 0, 0, 0]);
@@ -1987,7 +1991,7 @@ fn write_frame(
     f.extend_from_slice(&[0; 16]);
     let len = f.len() as u64;
     f[16..24].copy_from_slice(&len.to_be_bytes());
-    f
+    Ok(f)
 }
 
 #[cfg(test)]

@@ -61,6 +61,7 @@
 //! single regular block; see the test
 //! `h5py_single_block_selection_is_version_one`).
 
+use crate::format::alloc::{push, reserve, with_room, NoRoom};
 use crate::format::messages::dataspace::MAX_RANK;
 use crate::format::{FormatError, FormatResult, LibverBound};
 use std::rc::Rc;
@@ -551,13 +552,13 @@ fn push_box_runs(
     if rank == 0 {
         // A scalar dataspace holds exactly one element and admits only the
         // all/none selections, so its one box is one run of one element.
-        runs.push(SelectionRun {
+        let run = SelectionRun {
             box_index,
             offset_in_box: 0,
             offset_in_extent: 0,
             len: 1,
-        });
-        return Ok(());
+        };
+        return Ok(push(runs, run)?);
     }
     let box_strides = row_major_strides(count)?;
     let run_len = count[rank - 1];
@@ -581,12 +582,15 @@ fn push_box_runs(
             {
                 prev.len += run_len;
             }
-            _ => runs.push(SelectionRun {
-                box_index,
-                offset_in_box,
-                offset_in_extent,
-                len: run_len,
-            }),
+            _ => {
+                let run = SelectionRun {
+                    box_index,
+                    offset_in_box,
+                    offset_in_extent,
+                    len: run_len,
+                };
+                push(runs, run)?;
+            }
         }
         for d in (0..rank - 1).rev() {
             coords[d] += 1;
@@ -703,11 +707,9 @@ impl Selection {
                 // Each point is its own 1-element box in every dimension —
                 // the only axis-aligned decomposition that holds in
                 // general for an arbitrary scatter of coordinates.
-                Ok(ps
-                    .points
-                    .iter()
-                    .map(|p| (p.clone(), vec![1u64; ps.rank]))
-                    .collect())
+                let mut boxes = with_room(ps.points.len())?;
+                boxes.extend(ps.points.iter().map(|p| (p.clone(), vec![1u64; ps.rank])));
+                Ok(boxes)
             }
             Self::Hyperslab { rank, form } => {
                 if *rank != dims.len() {
@@ -867,7 +869,7 @@ impl Selection {
                 .zip(&count)
                 .map(|(&s, &c)| s + c - 1)
                 .collect::<Vec<u64>>();
-            blocks.push(HyperslabBlock { start, end });
+            push(&mut blocks, HyperslabBlock { start, end })?;
         }
         if blocks.is_empty() {
             return Ok(Self::None);
@@ -1014,6 +1016,7 @@ fn encode_points(ps: &PointSelection, low: LibverBound) -> FormatResult<Vec<u8>>
     };
     buf.extend_from_slice(&(ps.rank as u32).to_le_bytes());
     push_field(&mut buf, ps.points.len() as u64, enc);
+    reserve(&mut buf, enc * ps.rank * ps.points.len())?;
     for p in &ps.points {
         for &c in p {
             buf.extend_from_slice(&c.to_le_bytes()[..enc]);
@@ -1058,28 +1061,28 @@ fn check_regular_rank(rank: usize, r: &RegularHyperslab) -> FormatResult<()> {
 
 /// The blocks of a bounded regular hyperslab, in row-major order.
 fn regular_blocks(r: &RegularHyperslab) -> FormatResult<Vec<HyperslabBlock>> {
-    regular_hyperslab_to_boxes(r)?
-        .into_iter()
-        .map(|(start, count)| {
-            let end = start
-                .iter()
-                .zip(&count)
-                .map(|(&s, &c)| {
-                    s.checked_add(c - 1).ok_or_else(|| {
-                        FormatError::InvalidData("hyperslab box coordinate overflows".into())
-                    })
+    let boxes = regular_hyperslab_to_boxes(r)?;
+    let mut blocks = with_room(boxes.len())?;
+    for (start, count) in boxes {
+        let end = start
+            .iter()
+            .zip(&count)
+            .map(|(&s, &c)| {
+                s.checked_add(c - 1).ok_or_else(|| {
+                    FormatError::InvalidData("hyperslab box coordinate overflows".into())
                 })
-                .collect::<FormatResult<Vec<u64>>>()?;
-            Ok(HyperslabBlock { start, end })
-        })
-        .collect()
+            })
+            .collect::<FormatResult<Vec<u64>>>()?;
+        blocks.push(HyperslabBlock { start, end });
+    }
+    Ok(blocks)
 }
 
 /// The version-1 block-list wire form, 4-byte fields; chosen only when the
 /// block count and every coordinate fit them.
-fn encode_blocks_v1(rank: usize, blocks: &[HyperslabBlock]) -> Vec<u8> {
+fn encode_blocks_v1(rank: usize, blocks: &[HyperslabBlock]) -> Result<Vec<u8>, NoRoom> {
     let len = 8 + 8 * rank * blocks.len();
-    let mut buf = Vec::with_capacity(16 + len);
+    let mut buf = with_room(16 + len)?;
     buf.extend_from_slice(&SEL_HYPERSLABS.to_le_bytes());
     buf.extend_from_slice(&HYPER_VERSION_1.to_le_bytes());
     buf.extend_from_slice(&0u32.to_le_bytes());
@@ -1091,7 +1094,7 @@ fn encode_blocks_v1(rank: usize, blocks: &[HyperslabBlock]) -> Vec<u8> {
             buf.extend_from_slice(&(c as u32).to_le_bytes());
         }
     }
-    buf
+    Ok(buf)
 }
 
 fn encode_hyperslab_blocks(
@@ -1109,7 +1112,7 @@ fn encode_hyperslab_blocks(
     let count = blocks.len() as u64;
     let wide = count > u64::from(u32::MAX) || max_end > u64::from(u32::MAX);
     if low < LibverBound::V112 && !wide {
-        return Ok(encode_blocks_v1(rank, &blocks));
+        return Ok(encode_blocks_v1(rank, &blocks)?);
     }
     let enc = enc_size_for(count.max(max_end));
     let mut buf = Vec::new();
@@ -1119,6 +1122,7 @@ fn encode_hyperslab_blocks(
     buf.push(enc as u8);
     buf.extend_from_slice(&(rank as u32).to_le_bytes());
     buf.extend_from_slice(&count.to_le_bytes()[..enc]);
+    reserve(&mut buf, enc * 2 * rank * blocks.len())?;
     for b in &blocks {
         for &c in b.start.iter().chain(&b.end) {
             buf.extend_from_slice(&c.to_le_bytes()[..enc]);
@@ -1164,7 +1168,7 @@ fn encode_regular_hyperslab(
     buf.extend_from_slice(&SEL_HYPERSLABS.to_le_bytes());
     buf.extend_from_slice(&version.to_le_bytes());
     let enc = match version {
-        HYPER_VERSION_1 => return Ok(encode_blocks_v1(rank, &regular_blocks(&r)?)),
+        HYPER_VERSION_1 => return Ok(encode_blocks_v1(rank, &regular_blocks(&r)?)?),
         HYPER_VERSION_2 => {
             buf.push(HYPER_REGULAR_FLAG);
             buf.extend_from_slice(&(4 + 32 * rank as u32).to_le_bytes());
@@ -1220,7 +1224,7 @@ fn regular_hyperslab_to_boxes(r: &RegularHyperslab) -> FormatResult<Vec<(Vec<u64
         )));
     }
 
-    let mut boxes = Vec::with_capacity(crate::format::bytes::to_usize(total_boxes)?);
+    let mut boxes = with_room(crate::format::bytes::to_usize(total_boxes)?)?;
     let mut idx = vec![0u64; rank];
     for _ in 0..total_boxes {
         let start: Vec<u64> = (0..rank)
@@ -1255,12 +1259,18 @@ struct Span {
 /// their later sides. Those spans are ORed as `H5S__fill_in_new_space` ORs
 /// each block in (H5Shyper.c:9308 at eeba6ab8), but pairwise, so no tree is
 /// merged more than about log2 n times.
-fn union_spans(blocks: &[HyperslabBlock], members: &[usize], dim: usize, rank: usize) -> Vec<Span> {
+fn union_spans(
+    blocks: &[HyperslabBlock],
+    members: &[usize],
+    dim: usize,
+    rank: usize,
+) -> Result<Vec<Span>, NoRoom> {
     let side = |i: usize| (blocks[i].start[dim], blocks[i].end[dim]);
     if dim + 1 == rank {
         // With no later dimension every piece holds the same (no) spans, so
         // the pieces join into the union's maximal intervals.
-        let mut sides: Vec<(u64, u64)> = members.iter().map(|&i| side(i)).collect();
+        let mut sides: Vec<(u64, u64)> = with_room(members.len())?;
+        sides.extend(members.iter().map(|&i| side(i)));
         sides.sort_unstable();
         let mut spans: Vec<Span> = Vec::new();
         for (low, high) in sides {
@@ -1268,77 +1278,74 @@ fn union_spans(blocks: &[HyperslabBlock], members: &[usize], dim: usize, rank: u
                 Some(prev) if prev.high.checked_add(1).is_none_or(|next| low <= next) => {
                     prev.high = prev.high.max(high);
                 }
-                _ => spans.push(Span {
-                    low,
-                    high,
-                    down: None,
-                }),
+                _ => {
+                    let down = None;
+                    push(&mut spans, Span { low, high, down })?;
+                }
             }
         }
-        return spans;
+        return Ok(spans);
     }
-    let mut sides: Vec<(u64, u64, usize)> = members
-        .iter()
-        .map(|&i| {
-            let (start, end) = side(i);
-            (start, end, i)
-        })
-        .collect();
+    let mut sides: Vec<(u64, u64, usize)> = with_room(members.len())?;
+    sides.extend(members.iter().map(|&i| {
+        let (start, end) = side(i);
+        (start, end, i)
+    }));
     sides.sort_unstable();
-    let mut trees: Vec<Vec<Span>> = sides
-        .chunk_by(|a, b| (a.0, a.1) == (b.0, b.1))
-        .map(|group| {
-            let below: Vec<usize> = group.iter().map(|&(_, _, i)| i).collect();
-            vec![Span {
-                low: group[0].0,
-                high: group[0].1,
-                down: Some(Rc::new(union_spans(blocks, &below, dim + 1, rank))),
-            }]
-        })
-        .collect();
+    let mut trees: Vec<Vec<Span>> = Vec::new();
+    for group in sides.chunk_by(|a, b| (a.0, a.1) == (b.0, b.1)) {
+        let mut below = with_room(group.len())?;
+        below.extend(group.iter().map(|&(_, _, i)| i));
+        let tree = vec![Span {
+            low: group[0].0,
+            high: group[0].1,
+            down: Some(Rc::new(union_spans(blocks, &below, dim + 1, rank)?)),
+        }];
+        push(&mut trees, tree)?;
+    }
     while trees.len() > 1 {
+        let mut ored = with_room(trees.len().div_ceil(2))?;
         let mut pending = trees.into_iter();
-        let mut ored = Vec::new();
         while let Some(a) = pending.next() {
             ored.push(match pending.next() {
-                Some(b) => or_spans(&a, &b),
+                Some(b) => or_spans(&a, &b)?,
                 None => a,
             });
         }
         trees = ored;
     }
-    trees.pop().unwrap_or_default()
+    Ok(trees.pop().unwrap_or_default())
 }
 
 /// The span tree of the union of two span trees of one dimension.
-fn or_spans(a: &[Span], b: &[Span]) -> Vec<Span> {
-    let mut spans = Vec::with_capacity(a.len() + b.len());
+fn or_spans(a: &[Span], b: &[Span]) -> Result<Vec<Span>, NoRoom> {
+    let mut spans = with_room(a.len() + b.len())?;
     let (mut i, mut j) = (0, 0);
     // Where the part of `a[i]` and of `b[j]` not yet taken starts.
     let mut a_low = a.first().map_or(0, |x| x.low);
     let mut b_low = b.first().map_or(0, |y| y.low);
     while let (Some(x), Some(y)) = (a.get(i), b.get(j)) {
         if x.high < b_low {
-            append_span(&mut spans, a_low, x.high, x.down.clone());
+            append_span(&mut spans, a_low, x.high, x.down.clone())?;
             i += 1;
             a_low = a.get(i).map_or(0, |x| x.low);
         } else if y.high < a_low {
-            append_span(&mut spans, b_low, y.high, y.down.clone());
+            append_span(&mut spans, b_low, y.high, y.down.clone())?;
             j += 1;
             b_low = b.get(j).map_or(0, |y| y.low);
         } else if a_low < b_low {
-            append_span(&mut spans, a_low, b_low - 1, x.down.clone());
+            append_span(&mut spans, a_low, b_low - 1, x.down.clone())?;
             a_low = b_low;
         } else if b_low < a_low {
-            append_span(&mut spans, b_low, a_low - 1, y.down.clone());
+            append_span(&mut spans, b_low, a_low - 1, y.down.clone())?;
             b_low = a_low;
         } else {
             let high = x.high.min(y.high);
             let down = match (&x.down, &y.down) {
-                (Some(p), Some(q)) if !Rc::ptr_eq(p, q) => Some(Rc::new(or_spans(p, q))),
+                (Some(p), Some(q)) if !Rc::ptr_eq(p, q) => Some(Rc::new(or_spans(p, q)?)),
                 _ => x.down.clone(),
             };
-            append_span(&mut spans, a_low, high, down);
+            append_span(&mut spans, a_low, high, down)?;
             if x.high == high {
                 i += 1;
                 a_low = a.get(i).map_or(0, |x| x.low);
@@ -1355,22 +1362,29 @@ fn or_spans(a: &[Span], b: &[Span]) -> Vec<Span> {
     }
     for (rest, low) in [(&a[i..], a_low), (&b[j..], b_low)] {
         if let Some((first, later)) = rest.split_first() {
-            append_span(&mut spans, low, first.high, first.down.clone());
+            append_span(&mut spans, low, first.high, first.down.clone())?;
+            reserve(&mut spans, later.len())?;
             spans.extend_from_slice(later);
         }
     }
-    spans
+    Ok(spans)
 }
 
 /// Appends `low..=high` holding `down`, joining the last span when the two
 /// touch and hold the same spans, as `H5S__hyper_append_span` does
 /// (H5Shyper.c:7320 at eeba6ab8).
-fn append_span(spans: &mut Vec<Span>, low: u64, high: u64, down: Option<Rc<Vec<Span>>>) {
+fn append_span(
+    spans: &mut Vec<Span>,
+    low: u64,
+    high: u64,
+    down: Option<Rc<Vec<Span>>>,
+) -> Result<(), NoRoom> {
     match spans.last_mut() {
         Some(prev) if prev.high.checked_add(1) == Some(low) && prev.down == down => {
             prev.high = high;
+            Ok(())
         }
-        _ => spans.push(Span { low, high, down }),
+        _ => push(spans, Span { low, high, down }),
     }
 }
 
@@ -1396,9 +1410,10 @@ pub(crate) fn block_list_boxes(
             ));
         }
     }
-    let members: Vec<usize> = (0..blocks.len()).collect();
-    let spans = union_spans(blocks, &members, 0, rank);
-    let mut boxes = Vec::with_capacity(span_leaves(&spans));
+    let mut members = with_room(blocks.len())?;
+    members.extend(0..blocks.len());
+    let spans = union_spans(blocks, &members, 0, rank)?;
+    let mut boxes = with_room(span_leaves(&spans))?;
     push_span_boxes(
         &spans,
         &mut Vec::with_capacity(rank),
@@ -1604,7 +1619,7 @@ fn decode_hyperslab_body(buf: &[u8]) -> FormatResult<(usize, Hyperslab, usize)> 
                 end.push(read_plain(&buf[pos..], enc_size));
                 pos += enc_size;
             }
-            blocks.push(HyperslabBlock { start, end });
+            push(&mut blocks, HyperslabBlock { start, end })?;
         }
         Ok((rank, Hyperslab::Blocks(blocks), pos))
     }
@@ -1705,7 +1720,7 @@ fn decode_points_body(buf: &[u8]) -> FormatResult<(PointSelection, usize)> {
         });
     }
 
-    let mut points = Vec::with_capacity(crate::format::bytes::to_usize(num_points)?);
+    let mut points = with_room(crate::format::bytes::to_usize(num_points)?)?;
     for _ in 0..num_points {
         let mut coord = Vec::with_capacity(rank);
         for _ in 0..rank {

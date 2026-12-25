@@ -5,6 +5,7 @@
 //! it, patches it and writes it back whole.
 
 use super::{ContiguousTarget, DatasetInfo, Hdf5Writer};
+use crate::format::alloc::zeroed;
 use crate::format::bytes::to_usize;
 use crate::format::defined::Byte;
 use crate::io::file_handle::ReadDst;
@@ -50,12 +51,12 @@ impl SpanIo for SpanWrite<'_> {
     }
 
     fn span(&mut self, start: u64, end: u64, rows: &[RunRow]) -> IoResult<()> {
-        for row in rows {
-            self.drop_queued_references(row);
-        }
         let len = to_usize(end - start)?;
         if self.buf.len() < len {
-            self.buf = vec![0; len];
+            self.buf = zeroed(len)?;
+        }
+        for row in rows {
+            self.drop_queued_references(row);
         }
         let buf = &mut self.buf[..len];
         let ds = self.writer.ds(self.index);

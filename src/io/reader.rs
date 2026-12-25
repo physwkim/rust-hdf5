@@ -11,6 +11,9 @@ use std::num::NonZeroU32;
 use std::path::{Path, PathBuf};
 
 use crate::dataset::{DatasetAccess, VirtualView};
+use crate::format::alloc::{
+    collected, copied, lossy_string, map_of, push, try_collected, with_room, zeroed,
+};
 use crate::format::btree_v1::BTreeV1Config;
 use crate::format::bytes::read_le_uint as read_uint;
 use crate::format::creation_order::CreationOrder;
@@ -26,7 +29,7 @@ use crate::format::messages::dataspace::DataspaceMessage;
 use crate::format::messages::datatype::{DatatypeMessage, OldReferenceKind, ReferenceEncoding};
 use crate::format::messages::external_file_list::ExternalFileListMessage;
 use crate::format::messages::fill_value::{
-    try_tiled_fill, DecodedFill, FillState, FILL_TIME_IFSET, FILL_TIME_NEVER,
+    tiled_fill, DecodedFill, FillState, FILL_TIME_IFSET, FILL_TIME_NEVER,
 };
 use crate::format::messages::filter::{self, FilterPipeline};
 use crate::format::messages::link::LinkTarget;
@@ -3459,7 +3462,7 @@ pub(crate) fn fixed_string_attr_value(attr: &AttributeMessage) -> IoResult<Strin
 /// a crafted file declaring an absurd dataset size would otherwise abort the
 /// process when `vec![0u8; total]` fails to allocate.
 fn alloc_tiled_fill(total: usize, fill_value: Option<&[u8]>) -> IoResult<Vec<u8>> {
-    try_tiled_fill(total, fill_value).map_err(|_| {
+    tiled_fill(total, fill_value).map_err(|_| {
         crate::io::IoError::InvalidState(format!(
             "cannot allocate {total} bytes for dataset buffer (file may be corrupt)"
         ))
@@ -3717,7 +3720,7 @@ fn read_unallocated(
 }
 
 /// Fill an existing buffer in place with the dataset's tiled fill value (or
-/// zero when no fill value is set), matching [`try_tiled_fill`]'s tiling.
+/// zero when no fill value is set), matching [`tiled_fill`]'s tiling.
 ///
 /// Used to initialize a read destination — both an internally-allocated `Vec`
 /// and a caller-provided read-into buffer (whose prior contents are arbitrary)
@@ -4256,11 +4259,14 @@ fn place_in_region(
     let mut pos = 0u64;
     if starts.iter().all(|&s| s == 0) && counts == dims {
         for r in &target.runs {
-            placed.push(Placement {
-                pos,
-                to: r.offset_in_extent,
-                len: r.len,
-            });
+            push(
+                placed,
+                Placement {
+                    pos,
+                    to: r.offset_in_extent,
+                    len: r.len,
+                },
+            )?;
             pos += r.len;
         }
         return Ok(());
@@ -4288,12 +4294,9 @@ fn place_in_region(
                 (at[d], n[d], rel[d]) = (lo, hi - lo, lo - starts[d]);
             }
             for_each_dual_run(counts, rel, dims, at, n, 1, |to, in_extent, len| {
-                placed.push(Placement {
-                    pos: run_pos + (in_extent - r.offset_in_extent),
-                    to,
-                    len: len as u64,
-                });
-                Ok(())
+                let pos = run_pos + (in_extent - r.offset_in_extent);
+                let len = len as u64;
+                Ok(push(placed, Placement { pos, to, len })?)
             })
         })?;
     }
@@ -4367,18 +4370,12 @@ fn read_placements<B: Byte>(
             }
             let k = pos - run_pos;
             let n = (r.len - k).min(len);
-            takes.push((
-                r.box_index,
-                Take {
-                    at: r.offset_in_box + k,
-                    to,
-                    len: n,
-                },
-            ));
+            let at = r.offset_in_box + k;
+            push(takes, (r.box_index, Take { at, to, len: n }))?;
             (pos, to, len) = (pos + n, to + n, len - n);
         }
     }
-    takes.sort_by_key(|&(b, _)| b);
+    takes.sort_unstable_by_key(|&(b, t)| (b, t.at));
 
     let bytes = |n: u64| crate::format::bytes::to_usize(n * element_size);
     for group in takes.chunk_by(|a, b| a.0 == b.0) {
@@ -4471,7 +4468,7 @@ pub(crate) fn read_heap_collection_from(
              below the 4096-byte minimum"
         )));
     }
-    let (coll, _) = GlobalHeapCollection::decode(&image[..declared], ctx)?;
+    let (coll, _) = GlobalHeapCollection::try_decode(&image[..declared], ctx)?;
     Ok((coll, declared))
 }
 
@@ -4978,7 +4975,7 @@ impl<R: FnMut(u64, &mut [MaybeUninit<u8>], ReadDst) -> IoResult<()>> SpanIo for 
     fn span(&mut self, start: u64, end: u64, rows: &[RunRow]) -> IoResult<()> {
         let span = (end - start) as usize;
         if self.buf.len() < span {
-            self.buf = vec![0; span];
+            self.buf = zeroed(span)?;
         }
         let buf = &mut self.buf[..span];
         // SAFETY: a read stores only bytes.
@@ -5321,7 +5318,7 @@ fn decompress_chunk(
         )
         .into());
     };
-    let mut image = vec![0u8; image_bytes];
+    let mut image = zeroed(image_bytes)?;
     filter::reverse_filters_masked_into(pl, &raw, mask, &mut image)?;
     Ok(image)
 }
@@ -7847,7 +7844,7 @@ impl Hdf5Reader {
                 // The name is absent in the target file, which makes the link
                 // that pointed there dangling — not the caller's path absent.
                 Err(crate::io::IoError::NotFound(_)) => {
-                    Err(edge.map_or_else(|| crate::io::IoError::NotFound(path), |e| e.dangling()))
+                    Err(edge.map_or(crate::io::IoError::NotFound(path), |e| e.dangling()))
                 }
                 other => other.map(|info| (open, info)),
             };
@@ -8392,11 +8389,12 @@ impl Hdf5Reader {
         // References written by one call share one heap collection, so read
         // each collection once rather than per element.
         let mut heaps = std::collections::HashMap::new();
-        let mut out = Vec::with_capacity(bytes.len() / size);
-        for elem in bytes.chunks_exact(size) {
-            out.push(self.decode_reference_element(root, elem, encoding, &mut heaps)?);
-        }
-        Ok(out)
+        try_collected(
+            bytes.len() / size,
+            bytes
+                .chunks_exact(size)
+                .map(|elem| self.decode_reference_element(root, elem, encoding, &mut heaps)),
+        )
     }
 
     /// One reference element, resolved against the file.
@@ -8443,7 +8441,7 @@ impl Hdf5Reader {
             ReferenceEncoding::Revised => {
                 let (kind, external, body) = match decode_revised_element(elem, &self.meta.ctx)? {
                     RevisedElement::Null => return Ok(Reference::Null),
-                    RevisedElement::Inline { kind, body } => (kind, false, body.to_vec()),
+                    RevisedElement::Inline { kind, body } => (kind, false, copied(body)?),
                     RevisedElement::Heap {
                         kind,
                         external,
@@ -8452,7 +8450,7 @@ impl Hdf5Reader {
                     } => (
                         kind,
                         external,
-                        self.heap_object(collection, index, heaps)?.to_vec(),
+                        copied(self.heap_object(collection, index, heaps)?)?,
                     ),
                 };
                 match decode_revised_body(kind, external, &body, &self.meta.ctx)? {
@@ -9406,11 +9404,11 @@ impl Hdf5Reader {
             };
             Ok(Some(match Conversion::between(&info.datatype, mem)? {
                 Some(cast) => {
-                    let mut element = vec![0; mem.element_size() as usize];
+                    let mut element = zeroed(mem.element_size() as usize)?;
                     cast.apply(value, &mut element)?;
                     element
                 }
-                None => value.to_vec(),
+                None => copied(value)?,
             }))
         };
         let Some(list) = &info.virtual_mappings else {
@@ -9974,11 +9972,11 @@ impl Hdf5Reader {
     pub fn read_vlen_strings(&self, name: &str) -> IoResult<Vec<String>> {
         // A vlen string is a vlen sequence of `u8` reinterpreted as UTF-8.
         // The global-heap walk is identical; decode the raw object bytes.
-        Ok(self
-            .read_vlen_objects(name)?
-            .into_iter()
-            .map(|bytes| String::from_utf8_lossy(&bytes).to_string())
-            .collect())
+        let objects = self.read_vlen_objects(name)?;
+        try_collected(
+            objects.len(),
+            objects.into_iter().map(|bytes| Ok(lossy_string(&bytes)?)),
+        )
     }
 
     /// Read a 1-D variable-length byte-array dataset (vlen sequence of `u8`).
@@ -10036,7 +10034,7 @@ impl Hdf5Reader {
         let ref_size = vlen_reference_size(&self.meta.ctx);
         // The extent is the file's claim; the loop below stops at the image
         // it actually read, so the reservation is bounded by that image.
-        let mut items: Vec<Vec<u8>> = Vec::with_capacity(count.min(raw.len() / ref_size));
+        let mut items: Vec<Vec<u8>> = with_room(count.min(raw.len() / ref_size))?;
 
         // Cache global heap collections to avoid re-reading.
         // Store as (collection, index→offset lookup) for O(1) object access.
@@ -10063,12 +10061,7 @@ impl Hdf5Reader {
             if let std::collections::hash_map::Entry::Vacant(e) = heap_cache.entry(collection_addr)
             {
                 let coll = self.read_heap_collection(collection_addr)?;
-                let lookup: std::collections::HashMap<u16, usize> = coll
-                    .objects
-                    .iter()
-                    .enumerate()
-                    .map(|(i, o)| (o.index, i))
-                    .collect();
+                let lookup = map_of(coll.objects.iter().enumerate().map(|(i, o)| (o.index, i)))?;
                 e.insert((coll, lookup));
             }
 
@@ -10085,7 +10078,7 @@ impl Hdf5Reader {
                      {collection_addr:#x} (element {i} of \"{owner}\")"
                 ))
             })?;
-            items.push(coll.objects[oi].data.clone());
+            items.push(copied(&coll.objects[oi].data)?);
         }
 
         Ok(items)
@@ -10495,7 +10488,7 @@ impl Hdf5Reader {
         }
         let sel = PointSelection {
             rank,
-            points: points.to_vec(),
+            points: collected(points.len(), points.iter().cloned())?,
         };
         sel.check()?;
         let one = vec![1; rank];

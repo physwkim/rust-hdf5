@@ -10,6 +10,9 @@ pub(crate) mod chunk_lookup;
 pub mod file_handle;
 pub(crate) mod free_space_io;
 pub(crate) mod frozen;
+#[cfg(all(test, unix, feature = "deflate"))]
+pub(crate) mod full_disk;
+pub(crate) mod held;
 pub(crate) mod hyperslab;
 pub mod locking;
 pub(crate) mod object_header_io;
@@ -90,6 +93,24 @@ impl From<crate::format::FormatError> for IoError {
 impl From<crate::format::selection::HyperslabError> for IoError {
     fn from(e: crate::format::selection::HyperslabError) -> Self {
         Self::InvalidState(e.to_string())
+    }
+}
+
+pub(crate) fn io_error_again(e: &std::io::Error) -> std::io::Error {
+    match e.raw_os_error() {
+        Some(code) => std::io::Error::from_raw_os_error(code),
+        None => std::io::Error::new(e.kind(), e.to_string()),
+    }
+}
+
+impl IoError {
+    /// This error once more, for a second caller to be told of it.
+    pub(crate) fn again(&self) -> Self {
+        match self {
+            Self::Io(e) => Self::Io(io_error_again(e)),
+            Self::InvalidState(why) => Self::InvalidState(why.clone()),
+            other => Self::InvalidState(other.to_string()),
+        }
     }
 }
 

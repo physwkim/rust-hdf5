@@ -4,6 +4,7 @@
 //! (superblock, object headers, messages, chunk indices) without performing
 //! any file I/O. It is used by `hdf5-io` and `hdf5` crates.
 
+pub(crate) mod alloc;
 pub mod btree_v1;
 pub(crate) mod bytes;
 pub mod checksum;

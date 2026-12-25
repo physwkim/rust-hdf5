@@ -14,6 +14,7 @@
 //! two paths are one function by construction and the kernels are tested
 //! against the loops on every level the host offers.
 
+use crate::format::alloc::NoRoom;
 use crate::format::defined::{Byte, Room};
 
 /// 8x8 bit-matrix transpose of a quadword, little-endian convention
@@ -253,19 +254,20 @@ pub(crate) fn bitshuffle_block_into<B: Byte>(
     scratch: &mut BitshuffleScratch,
     out: &mut [B],
     elem_size: usize,
-) {
+) -> Result<(), NoRoom> {
     let size = input.len() / elem_size;
     debug_assert_eq!(size % 8, 0);
     let nbyte = size * elem_size;
-    trans_byte_elem(input, scratch.a.get(nbyte), size, elem_size);
+    trans_byte_elem(input, scratch.a.get(nbyte)?, size, elem_size);
     // SAFETY: each transpose stores to all `nbyte` bytes of its output.
     trans_bit_byte(
         unsafe { scratch.a.written(nbyte) },
-        scratch.b.get(nbyte),
+        scratch.b.get(nbyte)?,
         nbyte,
     );
     let b = unsafe { scratch.b.written(nbyte) };
     trans_bitrow_eight(b, &mut out[..nbyte], size, elem_size);
+    Ok(())
 }
 
 /// The inverse of [`bitshuffle_block_into`] — library
@@ -275,14 +277,15 @@ pub(crate) fn bitunshuffle_block_into<B: Byte>(
     scratch: &mut BitshuffleScratch,
     out: &mut [B],
     elem_size: usize,
-) {
+) -> Result<(), NoRoom> {
     let size = input.len() / elem_size;
     debug_assert_eq!(size % 8, 0);
     let nbyte = size * elem_size;
-    trans_byte_bitrow(input, scratch.b.get(nbyte), size, elem_size);
+    trans_byte_bitrow(input, scratch.b.get(nbyte)?, size, elem_size);
     // SAFETY: the transpose stores to all `nbyte` bytes of its output.
     let tmp = unsafe { scratch.b.written(nbyte) };
     shuffle_bit_eightelem(tmp, &mut out[..nbyte], nbyte, elem_size);
+    Ok(())
 }
 
 /// The transposes on `fearless_simd` lanes. Each kernel covers the
@@ -742,14 +745,14 @@ mod tests {
                 let input = pattern(size * elem_size);
                 let mut got = vec![0u8; input.len()];
                 let mut scratch = BitshuffleScratch::default();
-                bitshuffle_block_into(&input, &mut scratch, &mut got, elem_size);
+                bitshuffle_block_into(&input, &mut scratch, &mut got, elem_size).unwrap();
                 assert_eq!(
                     got,
                     bitshuffle_reference(&input, elem_size),
                     "elem_size={elem_size} size={size}"
                 );
                 let mut back = vec![0u8; input.len()];
-                bitunshuffle_block_into(&got, &mut scratch, &mut back, elem_size);
+                bitunshuffle_block_into(&got, &mut scratch, &mut back, elem_size).unwrap();
                 assert_eq!(back, input, "inverse elem_size={elem_size} size={size}");
             }
         }

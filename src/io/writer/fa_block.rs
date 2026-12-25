@@ -14,7 +14,6 @@ use crate::format::chunk_index::fixed_array::{
     FixedArrayFilteredChunkElement, FixedArrayHeader, FixedArrayPagedPrefix, FA_CLIENT_FILT_CHUNK,
 };
 use crate::format::{FormatContext, UNDEF_ADDR};
-use crate::io::file_handle::FileHandle;
 use crate::io::IoResult;
 
 pub(crate) struct FaBlock {
@@ -85,16 +84,16 @@ impl FaBlock {
         }
     }
 
-    /// Give the file, the block at `addr`, every change it lacks.
+    /// Hand `write` every change the file lacks, at offsets from the block's
+    /// address.
     pub(crate) fn store(
         &mut self,
-        handle: &FileHandle,
         ctx: &FormatContext,
         hdr: &FixedArrayHeader,
-        addr: u64,
+        mut write: impl FnMut(u64, &[u8]) -> IoResult<()>,
     ) -> IoResult<()> {
         for (offset, bytes) in self.due_writes(ctx, hdr) {
-            handle.write_at(addr + offset, &bytes)?;
+            write(offset, &bytes)?;
         }
         self.written();
         Ok(())
