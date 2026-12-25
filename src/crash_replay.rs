@@ -448,6 +448,75 @@ fn a_swmr_shrink_survives_a_kill_anywhere() {
     });
 }
 
+/// A session on a disk that runs out after `room` blocks, its closes refused
+/// and then either given up or retried with room. A kill may come anywhere in
+/// all of it.
+#[cfg(all(unix, feature = "deflate"))]
+fn full_disk_session(path: &Path, room: usize, n: usize) {
+    use crate::io::full_disk::{leave, unlimited};
+    let file = options().open_rw(path).unwrap();
+    leave(room);
+    // Refused, any of these is left as far as it got.
+    let values: Vec<i32> = (n as i32 * 20..n as i32 * 20 + 20).collect();
+    for name in ["seq", "packed"] {
+        let _ = file.dataset(name).unwrap().append(&values);
+    }
+    let _ = file.append_vlen_strings("words", &["refused", "or not"]);
+    let _ = file
+        .root_group()
+        .set_attr_numeric(&format!("a{n}"), &(n as i64));
+    let _ = file
+        .new_dataset::<i64>()
+        .shape([40])
+        .create(&format!("new{n}"))
+        .and_then(|d| d.write_raw(&[n as i64; 40]));
+    let _ = file.flush();
+    let mut closed = file.try_close().is_ok();
+    for more in [room / 2 + 1, room] {
+        if !closed {
+            leave(more);
+            closed = file.try_close().is_ok();
+        }
+    }
+    // Every other refused close is given up with the disk still full.
+    if !closed && n.is_multiple_of(2) {
+        leave(1 << 20);
+        file.try_close().unwrap();
+    }
+    drop(file);
+    unlimited();
+    commit();
+}
+
+#[cfg(all(unix, feature = "deflate"))]
+fn full_disk(path: &Path) {
+    let file = options().create(path).unwrap();
+    commit();
+    appended(&file, "seq", None);
+    appended(&file, "packed", Some(FilterPipeline::deflate(4)));
+    file.create_appendable_vlen_dataset("words", 4, None)
+        .unwrap();
+    file.close().unwrap();
+    commit();
+    let rooms = [0, 2, 4, 8, 16, 32, 64, 96];
+    for (n, room) in rooms.into_iter().enumerate() {
+        full_disk_session(path, room, n);
+    }
+}
+
+#[cfg(all(unix, feature = "deflate"))]
+#[test]
+fn a_full_disk_survives_a_kill_anywhere() {
+    replay("full-disk", full_disk);
+}
+
+#[cfg(all(unix, feature = "deflate"))]
+#[test]
+fn a_full_disk_survives_a_power_cut_with_ordered_syncs() {
+    POWER.set(true);
+    replay("full-disk-power", full_disk);
+}
+
 /// Past 8180 raw chunks a data block is larger than a page, so no write over
 /// it is safe from a kill: appends and the step into the next block.
 #[test]

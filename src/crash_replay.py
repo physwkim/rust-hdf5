@@ -19,7 +19,7 @@ ops = []
 for line in open(journal):
     kind, *rest = line.split()
     if kind == "W":
-        ops.append(("W", int(rest[0]), bytes.fromhex(rest[1])))
+        ops.append(("W", int(rest[0]), bytes.fromhex("".join(rest[1:]))))
     else:
         ops.append((kind, int(rest[0]), None))
 
