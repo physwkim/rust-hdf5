@@ -1771,12 +1771,14 @@ impl H5FileOptions {
     /// - A block rewritten in place is kept inside one 4096-byte page. Linux
     ///   takes a kill between two page copies of a write, not within one; no
     ///   standard promises that.
-    /// - A block larger than a page cannot be kept in one. Object headers move
-    ///   instead. The blocks of a chunk index do not: from 8180 chunks (2036
-    ///   where the dataset is compressed and its chunks are 64 KiB or more)
-    ///   in a dataset with one unlimited dimension, or 510 where the shape is
-    ///   fixed, a kill between the two pages of a write to one of them loses
-    ///   the chunks that block holds, and no other dataset.
+    /// - A block larger than a page cannot be kept in one, so it is written
+    ///   beside the old one and its parent pointed there: an object header
+    ///   that moves, and a chunk index block that takes turns between two
+    ///   places. The file holds both, which past 8180 chunks in a dataset
+    ///   with one unlimited dimension, or 510 where the shape is fixed, is
+    ///   about as much again as the index past that point.
+    /// - A shrink that removes chunks can be cut between the index and the
+    ///   extent: the old shape then reads the fill value where they were.
     /// - Under SWMR a header stays where a reader found it, so one larger than
     ///   a page is open to the same.
     /// - So is a block of a file reopened with the option that an earlier

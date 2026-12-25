@@ -80,15 +80,8 @@ for op in ops:
         commits.append(read(image) if len(image) > 48 else {})
 
 
-def in_large_index_block(image, at, length):
-    """Whether the write lies in an index block, or a page of one, that no
-    single 4096-byte page holds."""
-    start = max(image.rfind(magic, 0, at + 4) for magic in (b"EADB", b"FADB"))
-    return start >= 0 and PAGE < at + length - start <= 3 * PAGE
-
-
 def states():
-    """(label, torn inside a large index block, commit, image)"""
+    """(label, commit, image)"""
     image = bytearray()
     commit = -1
     for k, op in enumerate(ops):
@@ -100,13 +93,12 @@ def states():
             for cut in range(PAGE - at % PAGE, len(data), PAGE):
                 torn = bytearray(image)
                 put(torn, at, data[:cut])
-                large = in_large_index_block(torn, at, len(data))
-                yield f"op {k} at {at} cut at {cut} of {len(data)} {data[:4]}", large, commit, torn
+                yield f"op {k} at {at} cut at {cut} of {len(data)} {data[:4]}", commit, torn
         apply(image, op)
         if kind == "S":
             continue
         if commit >= 0:
-            yield f"op {k} {kind} at {at} {data[:4] if data else ''}", False, commit, image
+            yield f"op {k} {kind} at {at} {data[:4] if data else ''}", commit, image
 
 
 def power_cuts():
@@ -124,21 +116,21 @@ def power_cuts():
             for n, (at_op, lone) in enumerate(pending if commit >= 0 else []):
                 state = bytearray(durable)
                 apply(state, lone)
-                yield f"power cut keeping only op {at_op} at {lone[1]}", False, commit, state
+                yield f"power cut keeping only op {at_op} at {lone[1]}", commit, state
                 state = bytearray(durable)
                 for m, (_, other) in enumerate(pending):
                     if m != n:
                         apply(state, other)
-                yield f"power cut losing only op {at_op} at {lone[1]}", False, commit, state
+                yield f"power cut losing only op {at_op} at {lone[1]}", commit, state
             for _, other in pending:
                 apply(durable, other)
             pending = []
 
 
-count = torn_large = 0
+count = 0
 broken = 0
 cuts = power_cuts() if power else []
-for label, large, commit, state in itertools.chain(states(), cuts):
+for label, commit, state in itertools.chain(states(), cuts):
     count += 1
     old = commits[commit]
     new = commits[min(commit + 1, len(commits) - 1)]
@@ -149,9 +141,6 @@ for label, large, commit, state in itertools.chain(states(), cuts):
             for key in old.keys() | new.keys() | found.keys()
             if found.get(key) != old.get(key) and found.get(key) != new.get(key)
         ]
-        if large and len(wrong) == 1 and found[wrong[0]].startswith("unreadable"):
-            torn_large += 1
-            continue
         assert not wrong, f"{wrong[0]} is {str(found.get(wrong[0]))[:80]}"
     except Exception as e:
         broken += 1
@@ -196,4 +185,4 @@ for k, commit, path, failed in written_again():
         if broken <= 5:
             print(f"after commit {commit}, op {k} then written again: {type(e).__name__}: {str(e)[:200]}")
 print(f"written again {reopened}")
-print(f"states {count} broken {broken} torn-in-a-large-index-block {torn_large}")
+print(f"states {count} broken {broken}")

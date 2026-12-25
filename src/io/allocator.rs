@@ -20,6 +20,11 @@ enum Pick {
 /// The page a kill is not taken in the middle of copying into.
 pub(crate) const PAGE: u64 = 4096;
 
+/// Whether a write of the `len` bytes at `addr` can be cut between two pages.
+pub(crate) fn straddles_page(addr: u64, len: u64) -> bool {
+    addr / PAGE != (addr + len.saturating_sub(1)) / PAGE
+}
+
 /// One released, reusable region of the file, and the free-space manager that
 /// records it.
 ///

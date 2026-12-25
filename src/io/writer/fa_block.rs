@@ -116,6 +116,25 @@ impl FaBlock {
         }
     }
 
+    /// Count the whole block, every page created so far, as what the file
+    /// lacks: it is about to go to an address that has none of it.
+    pub(crate) fn touch_all(&mut self) {
+        match &mut self.pages {
+            Pages::Unpaged { changed } => *changed = true,
+            Pages::Paged {
+                created,
+                changed,
+                prefix,
+                ..
+            } => {
+                changed.extend(
+                    (0..created.len() * 8).filter(|p| created[p / 8] & (0x80 >> (p % 8)) != 0),
+                );
+                *prefix = true;
+            }
+        }
+    }
+
     /// Hand `write` every change the file lacks, at offsets from the block's
     /// address.
     pub(crate) fn store(

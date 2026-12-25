@@ -23,10 +23,10 @@ fn commit() {
 
 /// Run `workload` on a new path and hold each state it went through to the
 /// promise. The workload calls [`commit`] after each call that commits.
-fn replay(name: &str, workload: impl FnOnce(&Path)) -> usize {
+fn replay(name: &str, workload: impl FnOnce(&Path)) {
     let pythons = crate::test_python::pythons(name);
     if pythons.is_empty() {
-        return 0;
+        return;
     }
     let dir: PathBuf = std::env::temp_dir().join(format!("crash-{name}-{}", std::process::id()));
     std::fs::create_dir_all(&dir).unwrap();
@@ -51,7 +51,6 @@ fn replay(name: &str, workload: impl FnOnce(&Path)) -> usize {
     std::fs::create_dir_all(&again).unwrap();
     written_again(&ops, &again);
     let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/crash_replay.py");
-    let mut torn_large = 0;
     for py in pythons {
         let run = std::process::Command::new(&py)
             .arg("-I")
@@ -62,15 +61,12 @@ fn replay(name: &str, workload: impl FnOnce(&Path)) -> usize {
         let said = String::from_utf8_lossy(&run.stdout);
         eprintln!("{name}: {said}");
         assert!(
-            run.status.success() && said.contains(" broken 0 "),
+            run.status.success() && said.trim_end().ends_with(" broken 0"),
             "{said}{}",
             String::from_utf8_lossy(&run.stderr)
         );
-        let count = said.split_whitespace().last().unwrap();
-        torn_large = count.parse().unwrap();
     }
     std::fs::remove_dir_all(&dir).ok();
-    torn_large
 }
 
 /// Take each state a kill after the first commit can leave, and write to it in
@@ -350,32 +346,150 @@ fn many_chunks_survive_a_kill_anywhere() {
     });
 }
 
-/// Past 8180 raw chunks an index data block is larger than a page, and a kill
-/// between the pages of its rewrite is outside the promise; every other state
-/// is held to it.
+/// Count what `path` holds as the replay's first commit, and journal only what
+/// follows: for a workload whose start is too long to replay.
+fn replay_from_here(path: &Path) {
+    let image = std::fs::read(path).unwrap();
+    journal::start();
+    journal::record(|| Op::Write(0, image));
+    commit();
+}
+
+fn chunk_per_value(file: &H5File, name: &str, values: usize) {
+    file.new_dataset::<i32>()
+        .shape([0])
+        .chunk(&[1])
+        .resizable()
+        .create(name)
+        .unwrap();
+    append(file, name, 0, values);
+}
+
+/// Past 8180 raw chunks a data block is larger than a page, so no write over
+/// it is safe from a kill: appends and the step into the next block.
 #[test]
-fn an_index_block_larger_than_a_page_is_the_one_exception() {
-    let torn = replay("large-block", |path| {
+fn a_data_block_larger_than_a_page_survives_a_kill_anywhere() {
+    replay("large-block", |path| {
         let file = options().create(path).unwrap();
         appended(&file, "other", None);
         append(&file, "other", 0, 8);
-        file.new_dataset::<i32>()
-            .shape([0])
-            .chunk(&[1])
-            .resizable()
-            .create("many")
-            .unwrap();
-        append(&file, "many", 0, 8200);
+        chunk_per_value(&file, "many", 8680);
         file.close().unwrap();
-        commit();
-        for n in 0..3 {
+        replay_from_here(path);
+        for n in 0..5 {
             let file = options().open_rw(path).unwrap();
-            append(&file, "many", 8200 + n * 5, 5);
+            append(&file, "many", 8680 + n * 6, 6);
             file.close().unwrap();
             commit();
         }
     });
-    assert!(torn > 0 || crate::test_python::pythons("large-block").is_empty());
+}
+
+/// A shrink writes to blocks that have moved, and a delete gives them up.
+#[test]
+fn moved_index_blocks_are_shrunk_and_deleted() {
+    let dir = std::env::temp_dir().join(format!("crash-moved-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("run.h5");
+    let file = options().create(&path).unwrap();
+    chunk_per_value(&file, "kept", 8600);
+    chunk_per_value(&file, "gone", 8600);
+    file.close().unwrap();
+    let file = options().open_rw(&path).unwrap();
+    for name in ["kept", "gone"] {
+        append(&file, name, 8600, 10);
+    }
+    file.flush().unwrap();
+    for name in ["kept", "gone"] {
+        append(&file, name, 8610, 10);
+    }
+    let kept = file.dataset("kept").unwrap();
+    kept.set_extent(&[8400]).unwrap();
+    kept.set_extent(&[8620]).unwrap();
+    file.delete_dataset("gone").unwrap();
+    file.close().unwrap();
+    let file = options().open_rw(&path).unwrap();
+    let values: Vec<i32> = file.dataset("kept").unwrap().read_raw().unwrap();
+    let expected: Vec<i32> = (0..8620).map(|n| if n < 8400 { n } else { 0 }).collect();
+    assert_eq!(values, expected);
+    assert!(file.dataset("gone").is_err());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_swmr_writer_past_a_page_of_index_survives_a_kill_anywhere() {
+    replay("large-swmr", |path| {
+        let mut writer = options().create_swmr(path).unwrap();
+        let frames = writer
+            .create_streaming_dataset::<u16>("frames", &[1])
+            .unwrap();
+        writer.start_swmr().unwrap();
+        for n in 0..8300u16 {
+            writer.append_frame(frames, &n.to_le_bytes()).unwrap();
+        }
+        writer.flush().unwrap();
+        replay_from_here(path);
+        for n in 8300..8330u16 {
+            writer.append_frame(frames, &n.to_le_bytes()).unwrap();
+            if n % 3 == 0 {
+                writer.flush().unwrap();
+                commit();
+            }
+        }
+        writer.close().unwrap();
+        commit();
+    });
+}
+
+/// Past 131,060 raw chunks a data block is paged, and it moves with every page
+/// it has.
+#[test]
+fn a_paged_data_block_survives_a_kill_anywhere() {
+    replay("paged-block", |path| {
+        let file = options().create(path).unwrap();
+        chunk_per_value(&file, "many", 132_000);
+        file.close().unwrap();
+        replay_from_here(path);
+        for n in 0..2 {
+            let file = options().open_rw(path).unwrap();
+            append(&file, "many", 132_000 + n * 6, 6);
+            file.close().unwrap();
+            commit();
+        }
+    });
+}
+
+/// A fixed shape keeps one data block for all its chunks, here one unpaged and
+/// one paged, both larger than a page.
+#[test]
+fn a_fixed_array_larger_than_a_page_survives_a_kill_anywhere() {
+    replay("large-fixed", |path| {
+        let file = options().create(path).unwrap();
+        for (name, chunks) in [("flat", 900), ("paged", 2500)] {
+            let dataset = file
+                .new_dataset::<i32>()
+                .shape([chunks])
+                .chunk(&[1])
+                .create(name)
+                .unwrap();
+            for n in 0..chunks / 2 {
+                dataset.write_chunk(n, &1i32.to_le_bytes()).unwrap();
+            }
+        }
+        file.close().unwrap();
+        replay_from_here(path);
+        for n in 0..5usize {
+            let file = options().open_rw(path).unwrap();
+            for (name, chunks) in [("flat", 900), ("paged", 2500)] {
+                let dataset = file.dataset(name).unwrap();
+                for at in [chunks / 2 + n, chunks - 1 - n] {
+                    dataset.write_chunk(at as u64, &2i32.to_le_bytes()).unwrap();
+                }
+            }
+            file.close().unwrap();
+            commit();
+        }
+    });
 }
 
 #[test]

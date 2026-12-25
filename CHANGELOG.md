@@ -6,7 +6,9 @@
 
 - `H5FileOptions::crash_safe`: the file opens in libhdf5 wherever the process
   is killed or the disk fills, with what was committed before. Off by default,
-  and off the bytes written are those without it. The limits are in its docs.
+  and off the bytes written are those without it. A chunk index block larger
+  than a page is written beside the old one and then switched to. The limits
+  are in its docs.
 - `H5FileOptions::sync_ordered`: the same through a power cut, at a sync for
   nearly every block rewritten in place.
 - `H5FileOptions::create_swmr` and `open_swmr`.
