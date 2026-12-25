@@ -85,7 +85,7 @@ pub(crate) fn leave(blocks: usize) {
 
 /// The files have no blocks in `hole`, as if it had been written past and
 /// never written.
-fn punch(hole: std::ops::Range<u64>) {
+pub(crate) fn punch(hole: std::ops::Range<u64>) {
     let hole = hole.start.div_ceil(BLOCK)..hole.end / BLOCK;
     DISK.with_borrow_mut(|d| {
         if let Some(d) = d {

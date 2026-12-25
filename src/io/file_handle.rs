@@ -685,19 +685,20 @@ impl Accum {
         result
     }
 
-    /// Write out what the file takes of the run, and empty it. A bridged gap
-    /// can be a hole, which a full disk has no room for where it has the
-    /// writes around it.
+    /// What the run holds between its gaps.
+    fn pieces(&self) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        let from = std::iter::once(0).chain(self.gaps.iter().map(|g| g.end));
+        let to = (self.gaps.iter().map(|g| g.start)).chain(std::iter::once(self.buf.len()));
+        from.zip(to).map(|(from, to)| from..to)
+    }
+
+    /// Write out what the file takes of the run, and empty it.
     fn give_up(&mut self, file: &File) {
         if self.flush(file).is_ok() {
             return;
         }
-        let mut from = 0;
-        let ends = (self.gaps.iter().map(|g| (g.start, g.end)))
-            .chain(std::iter::once((self.buf.len(), self.buf.len())));
-        for (end, next) in ends {
-            let _ = pwrite_all(file, self.start + from as u64, &self.buf[from..end]);
-            from = next;
+        for piece in self.pieces() {
+            let _ = pwrite_all(file, self.start + piece.start as u64, &self.buf[piece]);
         }
         self.buf.clear();
         self.gaps.clear();
@@ -723,25 +724,22 @@ impl Accum {
         }
         let holds = within(self.end()).max(read);
         out[read..holds].fill(MaybeUninit::new(0));
-        let mut from = 0;
-        let ends = (self.gaps.iter().map(|g| (g.start, g.end)))
-            .chain(std::iter::once((self.buf.len(), self.buf.len())));
-        for (end, next) in ends {
+        for piece in self.pieces() {
             let (a, b) = (
-                within(self.start + from as u64),
-                within(self.start + end as u64),
+                within(self.start + piece.start as u64),
+                within(self.start + piece.end as u64),
             );
             if a < b {
                 let skip = (at + a as u64 - self.start) as usize;
                 Byte::copy_in(&mut out[a..b], &self.buf[skip..skip + (b - a)]);
             }
-            from = next;
         }
         holds
     }
 
     /// One `pwrite` of the whole run, after every bridged gap is put back to
-    /// the bytes the file already holds there.
+    /// the bytes the file already holds there. A gap can be a hole, which a
+    /// full disk has no room for where it has the pieces around it.
     fn write_out(&mut self, file: &File) -> std::io::Result<()> {
         if !self.gaps.is_empty() {
             // The tail of a run that reaches past the end of the file reads
@@ -753,7 +751,13 @@ impl Accum {
                 self.buf[gap.clone()].copy_from_slice(&on_disk[gap.clone()]);
             }
         }
-        pwrite_all(file, self.start, &self.buf)
+        let whole = pwrite_all(file, self.start, &self.buf);
+        if whole.is_ok() || self.gaps.is_empty() {
+            return whole;
+        }
+        self.pieces().try_for_each(|piece| {
+            pwrite_all(file, self.start + piece.start as u64, &self.buf[piece])
+        })
     }
 
     /// Put `data` at absolute file offset `at` into the run, breaking the run
@@ -788,12 +792,22 @@ impl Accum {
     }
 
     /// Drop what the run holds of `at .. end`, bytes nothing is to read any
-    /// more, where the run ends in them.
+    /// more. Short of the end of the run they become a gap, where the file has
+    /// refused it: else they cost less written than read back.
     fn forget(&mut self, at: u64, end: u64) {
-        if self.buf.is_empty() || end < self.end() || at >= self.end() {
+        if self.buf.is_empty() || end <= self.start || at >= self.end() {
             return;
         }
         let mut len = at.saturating_sub(self.start) as usize;
+        if end < self.end() {
+            if self.refused {
+                let gap = len..(end - self.start) as usize;
+                self.fill_gaps(gap.clone());
+                let i = self.gaps.partition_point(|g| g.start < gap.start);
+                self.gaps.insert(i, gap);
+            }
+            return;
+        }
         while let Some(gap) = self.gaps.last().filter(|g| g.end >= len) {
             len = len.min(gap.start);
             self.gaps.pop();
@@ -2215,6 +2229,39 @@ mod tests {
         stage(&mut accum, &file, 116 + 10 + ACCUM_MAX_GAP + 1, &[3u8; 10]);
         assert_eq!(accum.start, 116 + 10 + ACCUM_MAX_GAP + 1);
         assert!(accum.gaps.is_empty());
+    }
+
+    /// What a refused run holds of blocks given back is not asked of the file
+    /// again, in whatever order they are, nor are the holes between them.
+    #[cfg(all(unix, feature = "deflate"))]
+    #[test]
+    fn a_refused_run_forgets_blocks_in_any_order() {
+        use crate::io::full_disk::{leave, punch, unlimited};
+        let blocks = [(4400u64, 300usize), (8000, 300), (4800, 3100)];
+        #[rustfmt::skip]
+        let orders = [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]];
+        for order in orders {
+            let (path, file) = scratch();
+            file.set_len(9000).unwrap();
+            leave(0);
+            punch(4096..8512);
+            let mut accum = Accum::new();
+            stage(&mut accum, &file, 4000, &[1; 90]);
+            for (at, len) in blocks {
+                stage(&mut accum, &file, at, &vec![2; len]);
+            }
+            stage(&mut accum, &file, 8600, &[3; 90]);
+            accum.flush(&file).unwrap_err();
+            for (at, len) in order.map(|i: usize| blocks[i]) {
+                accum.forget(at, at + len as u64);
+            }
+            let flushed = accum.flush(&file);
+            unlimited();
+            flushed.unwrap_or_else(|e| panic!("{order:?}: {e}"));
+            let kept = std::fs::read(&path).unwrap();
+            assert_eq!(kept[4000..4090], [1; 90], "{order:?}");
+            assert_eq!(kept[8600..8690], [3; 90], "{order:?}");
+        }
     }
 
     /// The reason a bridge is safe: whatever the file already holds under the
