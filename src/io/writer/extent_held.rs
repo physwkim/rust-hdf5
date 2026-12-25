@@ -167,14 +167,16 @@ impl Hdf5Writer {
             && lost.iter().all(|r| {
                 within(&r.to, &still) || r.from.iter().zip(&dims).any(|(from, dim)| from >= dim)
             });
-        let (dims, named_end) = if !refused && (m.index_wait().is_none() || in_form) {
+        let (dims, named_end) = if !refused && (ds.index_waits().is_none() || in_form) {
             (dims, 0)
         } else {
-            let held = m.index_wait_mut().and_then(Option::take);
-            let mut named_end = u64::MAX;
-            if let Some(wait) = &held {
-                self.handle.drop_held_for(wait.dataset);
-                named_end = wait.end;
+            let held = ds.index_wait.lock().take();
+            let named_end = held.unwrap_or(u64::MAX);
+            if held.is_some() {
+                self.handle.drop_held_for(index);
+            }
+            if m.single_chunk.is_some() {
+                self.take_layout_record(&mut m)?;
             }
             let whole = ds.index_dims.lock().clone();
             let view = ChunkIndexView::new(

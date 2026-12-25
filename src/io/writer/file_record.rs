@@ -6,7 +6,9 @@ use super::*;
 use crate::format::bytes::{read_le_addr, read_le_uint};
 use crate::format::checksum::checksum_metadata;
 use crate::format::chunk_index::btree_v2::{find_record_place, Bt2Header};
+use crate::format::object_header::find_message;
 use crate::format::{BlockReader, FormatError, FormatResult};
+use crate::io::object_header_io::read_object_header_with_blocks;
 
 /// A chunk's record, with the part of the index the file has it in.
 pub(super) struct FileRecord {
@@ -16,6 +18,12 @@ pub(super) struct FileRecord {
     /// Whether `bytes` ends with the checksum of what is before it.
     summed: bool,
     addr: usize,
+    /// `None` where every chunk has the same length and no filter.
+    stored: Option<StoredForm>,
+}
+
+/// Where in a record the stored size and the filter mask are.
+struct StoredForm {
     size: usize,
     size_len: usize,
     mask: usize,
@@ -39,9 +47,9 @@ impl OnFile {
         };
         match read {
             Some(record) => match record.block(sizeof_addr) {
-                (addr, len) if (addr, len) == (chunk.addr, chunk.nbytes) => OnFile::Record(record),
-                (addr, _) if addr == chunk.addr => OnFile::Unknown,
-                _ => OnFile::Nothing,
+                (addr, _) if addr != chunk.addr => OnFile::Nothing,
+                (_, len) if len.is_none_or(|len| len == chunk.nbytes) => OnFile::Record(record),
+                _ => OnFile::Unknown,
             },
             None => OnFile::Nothing,
         }
@@ -65,16 +73,24 @@ impl FileRecord {
             bytes,
             summed: true,
             addr: entry,
-            size,
-            size_len,
-            mask: size + size_len,
+            stored: Some(StoredForm {
+                size,
+                size_len,
+                mask: size + size_len,
+            }),
         }
     }
 
-    /// The address and the length of the block it names.
-    fn block(&self, sizeof_addr: u8) -> (u64, u64) {
+    /// The address and, where it has it, the length of the block it names.
+    fn block(&self, sizeof_addr: u8) -> (u64, Option<u64>) {
         let addr = read_le_addr(&self.bytes[self.addr..], usize::from(sizeof_addr));
-        (addr, read_le_uint(&self.bytes[self.size..], self.size_len))
+        let len = |form: &StoredForm| read_le_uint(&self.bytes[form.size..], form.size_len);
+        (addr, self.stored.as_ref().map(len))
+    }
+
+    fn mask(&self) -> u32 {
+        let mask = |form: &StoredForm| read_le_uint(&self.bytes[form.mask..], 4) as u32;
+        self.stored.as_ref().map_or(0, mask)
     }
 
     /// Have it name the `len` bytes at `addr`, stored under `mask`. Returns
@@ -89,12 +105,16 @@ impl FileRecord {
         let mut put = |at: usize, bytes: &[u8]| {
             self.bytes[at..at + bytes.len()].copy_from_slice(bytes);
         };
-        put(self.addr, &addr.to_le_bytes()[..usize::from(sizeof_addr)]);
-        put(self.size, &len.to_le_bytes()[..self.size_len]);
-        put(self.mask, &mask.to_le_bytes());
-        let from = self.addr.min(self.size);
+        let sa = usize::from(sizeof_addr);
+        put(self.addr, &addr.to_le_bytes()[..sa]);
+        let (mut from, mut to) = (self.addr, self.addr + sa);
+        if let Some(form) = &self.stored {
+            put(form.size, &len.to_le_bytes()[..form.size_len]);
+            put(form.mask, &mask.to_le_bytes());
+            (from, to) = (from.min(form.size), to.max(form.mask + 4));
+        }
         if !self.summed {
-            return from..(self.addr + usize::from(sizeof_addr)).max(self.mask + 4);
+            return from..to;
         }
         let sum_at = self.bytes.len() - 4;
         let sum = checksum_metadata(&self.bytes[..sum_at]);
@@ -211,9 +231,11 @@ impl Hdf5Writer {
                     bytes: bytes[key..key + key_size + sa].to_vec(),
                     summed: false,
                     addr: key_size,
-                    size: 0,
-                    size_len: 4,
-                    mask: 4,
+                    stored: Some(StoredForm {
+                        size: 0,
+                        size_len: 4,
+                        mask: 4,
+                    }),
                 }));
             }
             Ok(None)
@@ -221,57 +243,108 @@ impl Hdf5Writer {
         OnFile::of(chunk, self.ctx.sizeof_addr, find())
     }
 
-    /// The record of the filtered single chunk `chunk` in the layout message
-    /// of the object header at `header`; `layout` is that message as of now.
-    pub(super) fn layout_record(
-        &self,
-        chunk: ChunkRecord,
-        header: u64,
-        layout: &DataLayoutMessage,
-    ) -> OnFile {
+    /// What the layout message in the file's header of the single-chunk
+    /// dataset `m` says of the block `chunk`.
+    pub(super) fn layout_record(&self, chunk: ChunkRecord, m: &DatasetInfo) -> OnFile {
+        OnFile::of(chunk, self.ctx.sizeof_addr, self.layout_in_file(m))
+    }
+
+    /// The record of its chunk in the layout message of the header the file
+    /// has of the single-chunk dataset `m`; `None` where it has no header.
+    fn layout_in_file(&self, m: &DatasetInfo) -> IoResult<Option<FileRecord>> {
+        let header = m.obj_header_addr;
         let blocks = self.on_disk.lock().get(&header).map(|h| h.blocks.clone());
-        let Some(blocks) = blocks else {
-            // One the reopen left as it was has a record nobody kept a place of.
-            return match self.opened_kept_headers.lock().contains(&header) {
-                true => OnFile::Unknown,
-                false => OnFile::Nothing,
-            };
+        let blocks = match blocks {
+            Some(blocks) => blocks,
+            // One the reopen left as it was.
+            None if self.opened_kept_headers.lock().contains(&header) => {
+                let meta = self.stab_meta();
+                read_object_header_with_blocks(&self.handle, &meta, header)?.1
+            }
+            None => return Ok(None),
         };
+        let mut chunks = (blocks.iter())
+            .map(|&(at, len)| self.handle.read_on_file(at, len))
+            .collect::<Result<Vec<_>, _>>()?;
         let sa = usize::from(self.ctx.sizeof_addr);
         let ss = usize::from(self.ctx.sizeof_size);
-        // The message ends with the stored size, the mask and the address.
-        let mut head = layout.encode(&self.ctx);
-        let record_len = ss + 4 + sa;
-        head.truncate(head.len() - record_len);
-        let mut found = None;
-        for (at, len) in blocks {
-            let Ok(bytes) = self.handle.read_on_file(at, len) else {
-                return OnFile::Unknown;
-            };
-            let mut places = (bytes.windows(head.len() + record_len).enumerate())
-                .filter(|(_, bytes)| bytes.starts_with(&head))
-                .map(|(place, _)| place + head.len());
-            let Some(size) = places.next() else {
-                continue;
-            };
-            // Which of two is the message cannot be told by its bytes.
-            if places.next().is_some() || found.is_some() {
-                return OnFile::Unknown;
-            }
-            found = Some(FileRecord {
-                at,
-                summed: has_checksum(&bytes),
-                bytes,
-                addr: size + ss + 4,
-                size,
+        // The message ends with the chunk's record: the stored size and the
+        // mask of a filtered one, and the address.
+        let form_len = m.filter_pipeline.as_ref().map_or(0, |_| ss + 4);
+        let head = m.layout_message().encode(&self.ctx);
+        let head = &head[..head.len() - form_len - sa];
+        let place = find_message(&chunks, MSG_DATA_LAYOUT)
+            .filter(|(chunk, body)| chunks[*chunk][body.clone()].starts_with(head));
+        let Some((chunk, body)) = place else {
+            return Err(crate::io::IoError::InvalidState(format!(
+                "the header at {header} has another layout message"
+            )));
+        };
+        let bytes = chunks.swap_remove(chunk);
+        let record = body.start + head.len();
+        if body.end < record + form_len + sa {
+            return Err(FormatError::InvalidData("layout message cut short".into()).into());
+        }
+        Ok(Some(FileRecord {
+            at: blocks[chunk].0,
+            summed: has_checksum(&bytes),
+            bytes,
+            addr: record + form_len,
+            stored: (form_len > 0).then_some(StoredForm {
+                size: record,
                 size_len: ss,
-                mask: size + ss,
-            });
+                mask: record + ss,
+            }),
+        }))
+    }
+
+    /// Have the single-chunk dataset `m` name the block its header in the file
+    /// names, as the one laid out next then does.
+    pub(super) fn take_layout_record(&self, m: &mut DatasetInfo) -> IoResult<()> {
+        let record = self.layout_in_file(m)?;
+        let Some(sc) = &mut m.single_chunk else {
+            return Ok(());
+        };
+        let (addr, len, mask) = match &record {
+            Some(record) => {
+                let (addr, len) = record.block(self.ctx.sizeof_addr);
+                (addr, len.unwrap_or(sc.data_size), record.mask())
+            }
+            None => (UNDEF_ADDR, 0, 0),
+        };
+        (sc.data_addr, sc.nbytes, sc.filter_mask) = (addr, len, mask);
+        self.dirty_header(m.obj_header_addr);
+        Ok(())
+    }
+
+    /// Have the header the file has of `ds` name the block the single chunk
+    /// has now. Returns whether nothing in the file names another.
+    pub(super) fn set_layout_record(&self, ds: &DatasetCell) -> bool {
+        let m = ds.lock();
+        let Some(sc) = &m.single_chunk else {
+            return true;
+        };
+        let sa = self.ctx.sizeof_addr;
+        let mut record = match self.layout_in_file(&m) {
+            Ok(Some(record)) => record,
+            Ok(None) => return true,
+            Err(_) => return false,
+        };
+        if record.block(sa).0 == sc.data_addr {
+            return true;
         }
-        match found {
-            Some(record) => OnFile::of(chunk, self.ctx.sizeof_addr, Ok(Some(record))),
-            None => OnFile::Unknown,
+        if sc.data_addr != UNDEF_ADDR && self.settle_new_blocks().is_err() {
+            return false;
         }
+        let had = record.bytes.clone();
+        let set = record.set(sc.data_addr, sc.nbytes, sc.filter_mask, sa);
+        let at = record.at + set.start as u64;
+        let written = self.handle.write_through(at, &record.bytes[set.clone()]);
+        if written.is_err() {
+            // Refused at once, so is this one.
+            let _ = self.handle.write_through(at, &had[set]);
+        }
+        written.is_ok()
     }
 }
 

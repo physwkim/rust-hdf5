@@ -432,6 +432,60 @@ fn walk_chunk(
     Ok((messages, rewritten))
 }
 
+/// Where the header whose chunks are `chunks`, chunk 0 first, has the body of
+/// its message of type `msg_type`: the chunk, and the bytes in it. `None`
+/// unless it has exactly one.
+pub(crate) fn find_message(
+    chunks: &[Vec<u8>],
+    msg_type: u16,
+) -> Option<(usize, std::ops::Range<usize>)> {
+    let first = chunks.first()?;
+    let v2 = first.starts_with(&OHDR_SIGNATURE);
+    let flags = if v2 { *first.get(5)? } else { 0 };
+    let envelope = match v2 {
+        false => V1_MSG_HEADER_SIZE,
+        true if flags & FLAG_ATTR_CREATION_ORDER_TRACKED != 0 => 6,
+        true => 4,
+    };
+    let mut found = None;
+    for (i, chunk) in chunks.iter().enumerate() {
+        let (mut pos, end) = match (v2, i) {
+            (false, 0) => (V1_PREFIX_SIZE, chunk.len()),
+            (false, _) => (0, chunk.len()),
+            (true, 0) => {
+                let times = if flags & FLAG_STORE_TIMESTAMPS != 0 {
+                    16
+                } else {
+                    0
+                };
+                let phase = usize::from(flags & FLAG_NON_DEFAULT_ATTR_THRESHOLDS != 0) * 4;
+                let prefix = 6 + times + phase + ObjectHeader::size_field_width(flags);
+                (prefix, chunk.len().checked_sub(4)?)
+            }
+            (true, _) => (4, chunk.len().checked_sub(4)?),
+        };
+        while pos + envelope <= end {
+            let head = &chunk[pos..pos + envelope];
+            let (id, size) = match v2 {
+                false => (
+                    u16::from_le_bytes([head[0], head[1]]),
+                    u16::from_le_bytes([head[2], head[3]]),
+                ),
+                true => (u16::from(head[0]), u16::from_le_bytes([head[1], head[2]])),
+            };
+            let body = pos + envelope..pos + envelope + usize::from(size);
+            if body.end > end {
+                return None;
+            }
+            pos = body.end;
+            if id == msg_type && found.replace((i, body)).is_some() {
+                return None;
+            }
+        }
+    }
+    found
+}
+
 /// The chunks of a header that loading it with the file open for writing
 /// changes, each with the image libhdf5 writes back over it when the file
 /// closes (H5Ocache.c:1541-1549 at eeba6ab8). `chunks` are the header's

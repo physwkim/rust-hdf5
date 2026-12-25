@@ -373,3 +373,153 @@ fn chunks_a_refused_shrink_dropped_make_room_too() {
     let cut = read(&dir.file(), "cut");
     assert!(cut[..two.len()] == two && cut.len() == 9 * ROW as usize);
 }
+
+/// The one chunk of a dataset, filtered only where the extent fills it, is
+/// left in the form the extent in the file gives it.
+#[test]
+fn a_refused_close_leaves_a_single_chunk_in_its_form() {
+    let dir = TmpDir::new("single-form");
+    let made = dir.0.join("made.h5");
+    let mut mixed = 0;
+    for (from, extents) in [(400, &[C][..]), (C, &[400]), (400, &[C, 400, C])] {
+        unlimited();
+        let w = latest(&made);
+        let i = define(&w, "one", C).unwrap();
+        w.set_dont_filter_partial_chunks(i);
+        w.set_dataset_extent(i, &[from]).unwrap();
+        let old = bytes(0, 4);
+        w.write_slice(i, &[0], &[from], &old[..from as usize])
+            .unwrap();
+        w.close().unwrap();
+        for room in 0.. {
+            std::fs::copy(&made, dir.file()).unwrap();
+            let w = Hdf5Writer::open_append(&dir.file()).unwrap();
+            leave(room);
+            let mut had = vec![old[..from as usize].to_vec()];
+            let mut session = || -> IoResult<()> {
+                let i = at(&w, "d");
+                for (s, &to) in (1..).zip(extents) {
+                    w.set_dataset_extent(i, &[to])?;
+                    let last = had.last().unwrap();
+                    had.push(
+                        (0..to as usize)
+                            .map(|at| last.get(at).map_or(0, |&b| b))
+                            .collect(),
+                    );
+                    let new = bytes(0, s * 5 + 4)[..to as usize].to_vec();
+                    w.write_slice(i, &[0], &[to], &new)?;
+                    had.push(new);
+                }
+                Ok(())
+            };
+            let made = session();
+            let closed = made.and(w.close());
+            unlimited();
+            let got = read(&dir.file(), "d");
+            let when = format!("{from} to {extents:?}, {room} blocks, {closed:?}");
+            let shown = |had: &Vec<u8>| had.starts_with(&got) || got.starts_with(had);
+            assert!(
+                had.iter().any(shown),
+                "{when}: {} rows of none it had",
+                got.len()
+            );
+            if closed.is_ok() {
+                assert_eq!(&got, had.last().unwrap());
+                break;
+            }
+            mixed += 1;
+        }
+    }
+    assert!(mixed > 0);
+}
+
+/// What the close moves down is found where the file it leaves says, whichever
+/// of the writes for that the disk refuses.
+#[test]
+fn a_refused_move_leaves_the_chunks_readable() {
+    const N: u64 = 16;
+    // Lengths that grow leave holes, smaller than any chunk; a refilled
+    // dataset lies above the space it had.
+    let grown = |c: u64, s: u64| (s * (3 + c % 5)).min(40) as usize;
+    let chunk = |c: u64, s: u64| {
+        let mut bytes = noise(c + 1, C as usize);
+        bytes[500 + grown(c, s)..].fill(0);
+        bytes
+    };
+    for (kind, refill) in (KINDS[1..].iter()).flat_map(|&kind| [(kind, false), (kind, true)]) {
+        let dir = TmpDir::new("moved");
+        let made = dir.0.join("made.h5");
+        unlimited();
+        let w = create(kind, &made);
+        let i = define(&w, kind, C * N).unwrap();
+        w.set_dont_filter_partial_chunks(i);
+        put(&w, kind, 0, &chunk(0, 0)).unwrap();
+        w.close().unwrap();
+        // The others above the headers.
+        let w = Hdf5Writer::open_append(&made).unwrap();
+        (1..N).for_each(|c| put(&w, kind, c, &chunk(c, 0)).unwrap());
+        w.close().unwrap();
+        let run = |room: usize, sync: Option<usize>| {
+            unlimited();
+            std::fs::copy(&made, dir.file()).unwrap();
+            let mut w = Hdf5Writer::open_append(&dir.file()).unwrap();
+            leave(room);
+            punch(0..u64::MAX);
+            let i = at(&w, "d");
+            let made = if refill {
+                w.set_dataset_extent(i, &[0, 1][..rank(kind)])
+                    .and_then(|()| w.set_dataset_extent(i, &[C * N, 1][..rank(kind)]))
+                    .and_then(|()| (0..N).try_for_each(|c| put(&w, kind, c, &chunk(c, 1))))
+            } else {
+                (0..N).try_for_each(|c| put(&w, kind, c, &chunk(c, 1)))
+            };
+            if let Some(syncs) = sync {
+                fail_sync_after(syncs);
+            }
+            let closed = made.and(w.try_close(sync.is_some()));
+            unlimited();
+            closed
+        };
+        let check = |when: &str, refused: bool| {
+            let r = Hdf5Reader::open(&dir.file()).unwrap_or_else(|e| panic!("{when}: {e}"));
+            for c in 0..N {
+                let (from, count) = ([c * C, 0], [C, 1]);
+                let got = r.read_slice("d", &from[..rank(kind)], &count[..rank(kind)]);
+                let got = got.unwrap_or_else(|e| panic!("{when}: chunk {c}: {e}"));
+                assert!(
+                    got == chunk(c, 1) || refused && got == chunk(c, 0),
+                    "{when}: chunk {c}"
+                );
+            }
+        };
+        run(1 << 20, None).unwrap();
+        check(kind, false);
+        let whole = size(&dir.file());
+        let mut sizes = std::collections::BTreeSet::new();
+        for room in 0.. {
+            if run(room, None).is_err() {
+                continue;
+            }
+            check(&format!("{kind}, refilled {refill}, {room} blocks"), false);
+            if size(&dir.file()) == whole {
+                break;
+            }
+            sizes.insert(size(&dir.file()));
+        }
+        let moves = !sizes.is_empty();
+        assert!(
+            refill || moves,
+            "{kind}, refilled {refill}: {sizes:?} {whole}"
+        );
+        let mut failed = 0;
+        while run(1 << 20, Some(failed)).is_err() {
+            check(&format!("{kind}, refilled {refill}, sync {failed}"), true);
+            failed += 1;
+        }
+        assert_eq!(
+            failed,
+            3 + usize::from(moves),
+            "{kind}, refilled {refill}: a failed sync is told of"
+        );
+    }
+}

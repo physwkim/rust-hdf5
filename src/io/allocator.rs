@@ -1,4 +1,4 @@
-use std::sync::atomic::{AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Mutex;
 
 use crate::format::free_space::{FreeSpaceClass, FreeSpaceManager, SpacePolicy};
@@ -9,6 +9,14 @@ use crate::io::file_handle::FileHandle;
 /// sizes.
 const META_BLOCK: u64 = 2048;
 const SDATA_BLOCK: u64 = 2048;
+
+/// Which of the free blocks that fit is taken.
+#[derive(Clone, Copy)]
+enum Pick {
+    /// So that a large region stays for a large chunk.
+    Smallest,
+    Lowest,
+}
 
 /// One released, reusable region of the file, and the free-space manager that
 /// records it.
@@ -64,6 +72,10 @@ pub struct FileAllocator {
     /// How the file's strategy maps requests onto managers and pages. Fixed
     /// for the allocator's life: it is a file creation property.
     policy: SpacePolicy,
+    /// Whether [`join_holes`](Self::join_holes) has made the holes one kind.
+    joined: bool,
+    /// Whether [`release`](Self::release) has freed a block that was in use.
+    released: AtomicBool,
     /// End of a created file's first metadata block, zero when there is
     /// none; see [`with_meta_block`](Self::with_meta_block).
     meta_block: u64,
@@ -96,6 +108,8 @@ impl FileAllocator {
         Self {
             eof: AtomicU64::new(initial_eof),
             policy,
+            joined: false,
+            released: AtomicBool::new(false),
             meta_block: 0,
             free_list: Mutex::new(Vec::new()),
             free_managers: AtomicU8::new(0),
@@ -206,7 +220,7 @@ impl FileAllocator {
     /// block a large raw-data request skips stays metadata, as that block's
     /// unused tail does when `H5MF__aggr_free` releases it.
     fn allocate_aggr(&self, size: u64, class: FreeSpaceClass, align: u64) -> u64 {
-        if let Some(addr) = self.take_free(size, self.policy.manager(class, size), align) {
+        if let Some(addr) = self.take_free(size, self.manager(class, size), align, Pick::Smallest) {
             return addr;
         }
         let floor = if class == FreeSpaceClass::RawData && size >= SDATA_BLOCK {
@@ -249,8 +263,8 @@ impl FileAllocator {
         if size == 0 {
             return self.eof.load(Ordering::Acquire);
         }
-        let manager = self.policy.manager(class, size);
-        if let Some(addr) = self.take_free(size, manager, align) {
+        let manager = self.manager(class, size);
+        if let Some(addr) = self.take_free(size, manager, align, Pick::Smallest) {
             return addr;
         }
         if manager != FreeSpaceManager::Large {
@@ -312,7 +326,7 @@ impl FileAllocator {
         if len == 0 {
             return;
         }
-        self.record(addr, len, self.policy.manager(class, len));
+        self.record(addr, len, self.manager(class, len));
     }
 
     /// Put one section into `manager`, merging it with what is already there.
@@ -450,7 +464,13 @@ impl FileAllocator {
     /// of the bytes: a request served out of another manager's section would
     /// hand those bytes back to its own manager when it released them, and the
     /// two accounts would drift a block apart on every reuse.
-    fn take_free(&self, size: u64, manager: FreeSpaceManager, align: u64) -> Option<u64> {
+    fn take_free(
+        &self,
+        size: u64,
+        manager: FreeSpaceManager,
+        align: u64,
+        pick: Pick,
+    ) -> Option<u64> {
         if size == 0 || !self.may_hold(manager) {
             return None;
         }
@@ -462,14 +482,15 @@ impl FileAllocator {
             b.len
                 .saturating_sub(b.addr.next_multiple_of(align) - b.addr)
         };
-        // Best fit: the smallest sufficient block, so a large released region
-        // stays available for a large chunk.
         let pos = list
             .iter()
             .enumerate()
             .filter(|(_, b)| b.manager == manager)
             .filter(|(_, b)| usable(b) >= size)
-            .min_by_key(|(_, b)| usable(b))
+            .min_by_key(|(_, b)| match pick {
+                Pick::Smallest => usable(b),
+                Pick::Lowest => b.addr,
+            })
             .map(|(i, _)| i)?;
         let (addr, [head, tail]) =
             Self::carve(list[pos], size, align).expect("`usable` measured the fit");
@@ -513,7 +534,7 @@ impl FileAllocator {
         // stand: `H5MF_try_extend` maps `size`, not `size + extra_requested`
         // (H5MF.c:1304), so a small block grows within the small manager and
         // never becomes a large one by growing.
-        let manager = self.policy.manager(class, len);
+        let manager = self.manager(class, len);
         if let SpacePolicy::Paged { page } = self.policy {
             // A small block lives inside one page, so it can only grow while
             // it stays there (H5MF.c:1285-1289); growing across the boundary
@@ -590,7 +611,8 @@ impl FileAllocator {
         class: FreeSpaceClass,
     ) {
         handle.forget(addr, len);
-        self.record(addr, len, self.policy.manager(class, of));
+        self.released.store(true, Ordering::Relaxed);
+        self.record(addr, len, self.manager(class, of));
     }
 
     /// Where the block `[addr, addr + len)` goes when it is to hold `new_len`
@@ -598,8 +620,8 @@ impl FileAllocator {
     /// counted as free. The new block is the caller's, and so is what the old
     /// one has outside it, to release once nothing leads there.
     pub(crate) fn replace(&self, addr: u64, len: u64, new_len: u64, class: FreeSpaceClass) -> u64 {
-        let manager = self.policy.manager(class, len);
-        if new_len == 0 || self.policy.manager(class, new_len) != manager {
+        let manager = self.manager(class, len);
+        if new_len == 0 || self.manager(class, new_len) != manager {
             return self.allocate(new_len, class);
         }
         let align = self.draw_alignment(manager, 1);
@@ -664,6 +686,60 @@ impl FileAllocator {
     /// Return the current end-of-file offset.
     pub fn eof(&self) -> u64 {
         self.eof.load(Ordering::Acquire)
+    }
+
+    /// End the file at `end` or later, whatever lies before it.
+    pub(crate) fn raise_eof(&self, end: u64) {
+        self.eof.fetch_max(end, Ordering::AcqRel);
+    }
+
+    /// Count all holes as one kind from here on, for a file that keeps no list
+    /// of them and is about to be closed.
+    pub(crate) fn join_holes(&mut self) {
+        self.joined = true;
+        let holes = std::mem::take(self.free_list.get_mut().unwrap());
+        for hole in holes {
+            self.record(hole.addr, hole.len, FreeSpaceManager::RawData);
+        }
+    }
+
+    /// The manager of a block of `size` bytes for `class`.
+    fn manager(&self, class: FreeSpaceClass, size: u64) -> FreeSpaceManager {
+        match self.joined {
+            true => FreeSpaceManager::RawData,
+            false => self.policy.manager(class, size),
+        }
+    }
+
+    /// Whether the file has holes, and blocks in use have left some.
+    pub(crate) fn left_holes(&self) -> bool {
+        self.released.load(Ordering::Relaxed) && self.free_managers.load(Ordering::Acquire) != 0
+    }
+
+    /// The holes in the file, by address.
+    pub(crate) fn hole_ranges(&self) -> Vec<std::ops::Range<u64>> {
+        let list = self.free_list.lock().unwrap();
+        list.iter().map(|b| b.addr..b.addr + b.len).collect()
+    }
+
+    /// [`allocate`](Self::allocate) at the end of a file with no page
+    /// structure, whatever holes it has.
+    pub(crate) fn allocate_end(&self, size: u64) -> u64 {
+        self.eof.fetch_add(size, Ordering::AcqRel)
+    }
+
+    /// [`allocate`](Self::allocate) from the lowest hole that fits, if any
+    /// does.
+    pub(crate) fn allocate_hole(&self, size: u64, class: FreeSpaceClass) -> Option<u64> {
+        self.take_free(size, self.manager(class, size), 1, Pick::Lowest)
+    }
+
+    /// How many blocks of `len` bytes the holes in the file have room for.
+    pub(crate) fn holes_for(&self, len: u64, class: FreeSpaceClass) -> usize {
+        let manager = self.manager(class, len);
+        let list = self.free_list.lock().unwrap();
+        let holes = list.iter().filter(|b| b.manager == manager);
+        holes.map(|b| (b.len / len) as usize).sum()
     }
 
     /// Snapshot of the free list, as `(addr, len)` sorted by address with

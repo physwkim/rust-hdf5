@@ -937,7 +937,8 @@ mod tests {
         check_steps_by(label, create, steps, |path| std::fs::read(path).unwrap());
     }
 
-    /// [`check_steps`], but the files are the same when `view` says so.
+    /// [`check_steps`], but the files are the same when `view` says so and no
+    /// refusal makes them longer.
     fn check_steps_by<T: PartialEq>(
         label: &str,
         create: fn(&Path) -> Hdf5Writer,
@@ -976,9 +977,9 @@ mod tests {
         for (s, (name, _)) in steps.iter().enumerate() {
             for room in 0.. {
                 let (held, len, got) = run(Some((s, room)));
-                assert_eq!(
-                    len, want_len,
-                    "{label}: {name} refused after {room} blocks changes the file's length"
+                assert!(
+                    len <= want_len,
+                    "{label}: {name} refused after {room} blocks: {len} bytes, not {want_len}"
                 );
                 assert!(
                     got == want,
@@ -2976,7 +2977,13 @@ mod tests {
             w.create_vlen_string_dataset_compressed("filtered", &strs(&all), 16, deflate())
                 .map(drop)
         });
-        check_steps("filtered", latest, steps);
+        // The space a refused create gave back lets the close move the rest.
+        check_steps_by("filtered", latest, steps, |path| {
+            Hdf5Reader::open(path)
+                .unwrap()
+                .read_vlen_strings("filtered")
+                .unwrap()
+        });
     }
 
     /// References store what they lead to in the file's global heap, and an
@@ -3102,7 +3109,13 @@ mod tests {
             );
             for (i, piece) in got.iter().enumerate() {
                 let new = after.and_then(|a| a.get(i));
-                let known = [before.get(i), new].contains(&Some(piece));
+                // The extent may be the one of the other: it cuts the piece,
+                // or shows nothing written after it.
+                let shows = |of: &Vec<u8>| {
+                    let (same, past) = piece.split_at(piece.len().min(of.len()));
+                    of.starts_with(same) && past.iter().all(|&b| b == 0)
+                };
+                let known = before.get(i).is_some_and(shows) || new.is_some_and(shows);
                 let unwritten = (before.get(i).is_none_or(zeros) || new.is_none()) && zeros(piece);
                 assert!(known || unwritten, "{when}: piece {i} of {name}");
             }
@@ -3601,10 +3614,16 @@ mod tests {
         }
         let read = contents(&dir.file(), "live");
         w.close().unwrap();
+        let closed = contents(&dir.file(), "closed");
         for name in &names {
-            assert_eq!(read[name].concat()[..96], new, "{name}");
+            let rows = closed[name].concat();
+            assert!(rows.iter().take(96).all(|&row| row == 5), "{name}");
+            // The record of a single chunk is in the header, for the close.
+            assert!(
+                name.starts_with("one ") || read[name] == closed[name],
+                "{name}"
+            );
         }
-        assert_eq!(read, contents(&dir.file(), "closed"));
     }
 
     /// An index that waits for the headers and is refused at the last close,
@@ -3689,10 +3708,15 @@ mod tests {
             ("cut", &[96 * 3, 96 * 4], 3),
             ("far", &[96 * 8], 6),
         ];
-        for (kind, (way, extents, next)) in ["ea", "fixed", "bt2"]
+        let one: [(&str, &[u64], u64); 3] = [
+            ("grown", &[96], 0),
+            ("shrunk", &[40], 0),
+            ("grown twice", &[96, 40, 96], 0),
+        ];
+        let several = ["ea", "fixed", "bt2"]
             .into_iter()
-            .flat_map(|kind| ways.map(|way| (kind, way)))
-        {
+            .flat_map(|kind| ways.map(|way| (kind, way)));
+        for (kind, (way, extents, next)) in one.map(|way| ("one", way)).into_iter().chain(several) {
             let name = format!("{kind} {way}");
             let rank = if kind == "bt2" { 2 } else { 1 };
             let created = name.clone();
@@ -3700,7 +3724,16 @@ mod tests {
                 let name = created.as_str();
                 let (dims, chunk) = (&[96 * 3 + 40, 1][..rank], &[96, 1][..rank]);
                 let (u8s, filter) = (u8_type(), deflate());
-                let i = if kind == "fixed" {
+                let i = if kind == "one" {
+                    let i = w.create_single_chunk_dataset_with_pipeline(
+                        name, u8s, chunk, chunk, filter,
+                    )?;
+                    w.set_dont_filter_partial_chunks(i);
+                    if way != "shrunk" {
+                        w.set_dataset_extent(i, &[40])?;
+                    }
+                    return w.write_chunk_at_coords(i, &[0], &noise(0, 96));
+                } else if kind == "fixed" {
                     let (max, filter) = ([96 * 8], Some(filter));
                     w.create_fixed_array_dataset_with_max(name, u8s, dims, &max, chunk, filter)?
                 } else if kind == "ea" {
@@ -3717,7 +3750,12 @@ mod tests {
             });
             let write = move |w: &Hdf5Writer, name: &str, c: u64, seed: u64| {
                 let i = at(w, name);
-                w.write_chunk_at_coords(i, &[c, 0][..rank], &noise(seed, 96))?;
+                let mut rows = noise(seed, 96);
+                if kind == "one" {
+                    // Zeros from 40 on, which is what a cut to there leaves.
+                    rows[40..].fill(0);
+                }
+                w.write_chunk_at_coords(i, &[c, 0][..rank], &rows)?;
                 match headers_grow {
                     true => w.flush_dataset(i),
                     false => Ok(()),
@@ -3732,7 +3770,9 @@ mod tests {
                     .try_for_each(|&n| w.set_dataset_extent(at(w, &moved), &[n, 1][..rank]))
             });
             let named = name.clone();
-            session.add("write on", move |w| write(w, &name, next, 8));
+            // What is written twice is the same: either is in the file.
+            let seed = if kind == "one" { 7 } else { 8 };
+            session.add("write on", move |w| write(w, &name, next, seed));
             if !headers_grow {
                 continue;
             }
