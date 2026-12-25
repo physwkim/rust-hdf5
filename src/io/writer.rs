@@ -703,10 +703,10 @@ pub(crate) struct DatasetCell {
     index_dims: Lock<Vec<u64>>,
     /// Set while the file's copy of the chunk index stays as it is until the
     /// object headers go out: the end of the space in which it lies with all
-    /// it names. It does once the extent moved a chunk between whole and
-    /// partial: which of the two it is under the extent in the header says how
-    /// it is stored. A chunk a version-1 B-tree indexes is stored alike either
-    /// way.
+    /// it names, or 0 where the file has none. It does once the extent moved a
+    /// chunk between whole and partial: which of the two it is under the extent
+    /// in the header says how it is stored. A chunk a version-1 B-tree indexes
+    /// is stored alike either way.
     index_wait: Lock<Option<u64>>,
     /// How many blocks [`write_ea_over`](Hdf5Writer::write_ea_over) left to
     /// the next flush of the index.
@@ -1781,6 +1781,28 @@ impl DatasetInfo {
             .or(self.btree_v1.as_ref().map(|b| b.unflushed))
     }
 
+    /// Name no index, as before the first chunk was stored.
+    fn unallocate_index(&mut self) {
+        if let Some(chunked) = &mut self.chunked {
+            chunked.unallocate(|c| EaPlan {
+                chunk_dims: c.chunk_dims.clone(),
+                earray_params: c.earray_params.clone(),
+            });
+        }
+        if let Some(fa) = &mut self.fixed_array {
+            fa.unallocate(|f| FaPlan {
+                chunk_dims: f.chunk_dims.clone(),
+                farray_params: f.farray_params.clone(),
+            });
+        }
+        if let Some(bt2) = &mut self.btree_v2 {
+            bt2.unallocate(|b| Bt2Plan {
+                chunk_dims: b.chunk_dims.clone(),
+                params: b.params(),
+            });
+        }
+    }
+
     pub(crate) fn fill_value_message(&self) -> FillValueMessage {
         let alloc_time = self
             .alloc_time
@@ -1847,14 +1869,7 @@ impl DatasetInfo {
         } else if let Some(ref bt2) = self.btree_v2 {
             let (params, addr) = match bt2 {
                 IndexState::Unallocated(p) => (p.params.clone(), UNDEF_ADDR),
-                IndexState::Allocated(b) => (
-                    Bt2Params {
-                        node_size: b.index.node_size,
-                        split_percent: b.index.split_percent,
-                        merge_percent: b.index.merge_percent,
-                    },
-                    b.bt2_header_addr,
-                ),
+                IndexState::Allocated(b) => (b.params(), b.bt2_header_addr),
             };
             DataLayoutMessage::chunked_v4_btree_v2(
                 self.layout_version,
@@ -1939,6 +1954,13 @@ impl<P, T> IndexState<P, T> {
         match self {
             Self::Allocated(t) => Some(t),
             Self::Unallocated(_) => None,
+        }
+    }
+
+    /// Back to the plan the structure is created from.
+    fn unallocate(&mut self, plan: impl FnOnce(&T) -> P) {
+        if let Self::Allocated(t) = self {
+            *self = Self::Unallocated(plan(t));
         }
     }
 
@@ -3913,6 +3935,16 @@ pub struct Bt2DatasetInfo {
     pub chunks_written: u64,
     /// Set by every index change; cleared only by [`Hdf5Writer::flush_dataset_synced`].
     pub unflushed: bool,
+}
+
+impl Bt2DatasetInfo {
+    fn params(&self) -> Bt2Params {
+        Bt2Params {
+            node_size: self.index.node_size,
+            split_percent: self.index.split_percent,
+            merge_percent: self.index.merge_percent,
+        }
+    }
 }
 
 /// Metadata for a group being written.
@@ -25499,7 +25531,24 @@ impl Hdf5Writer {
         let same = dims.zip(m.chunk_dims().unwrap_or_default()).all(grown);
         let alike = m.btree_v1.is_some();
         if !same && !alike && self.header_on_disk(m.obj_header_addr).is_some() {
-            let end = self.named_end.get();
+            let named_end = self.named_end.get();
+            let index = [
+                m.chunked
+                    .as_ref()
+                    .map(|c| c.allocated().map(|c| c.ea_header_addr)),
+                m.fixed_array
+                    .as_ref()
+                    .map(|f| f.allocated().map(|f| f.fa_header_addr)),
+                m.btree_v2
+                    .as_ref()
+                    .map(|b| b.allocated().map(|b| b.bt2_header_addr)),
+            ];
+            // What the file names begins below `named_end`.
+            let none = |addr: Option<u64>| addr.is_none_or(|addr| addr >= named_end);
+            let end = match index.into_iter().flatten().any(none) {
+                true => 0,
+                false => named_end,
+            };
             ds.index_wait.lock().get_or_insert(end);
         }
     }
@@ -27674,7 +27723,6 @@ impl Hdf5Writer {
             let _ = self.remove_replaced_objects(&ds);
             ds.replaced.lock().fresh.clear();
             if named_end > 0 {
-                *ds.apart.lock() = move_down::Apart::default();
                 continue;
             }
             let mut m = ds.lock();

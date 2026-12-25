@@ -434,6 +434,72 @@ fn a_refused_close_leaves_a_single_chunk_in_its_form() {
     assert!(mixed > 0);
 }
 
+/// A dataset the file has no chunk of, whose extent then gives chunks another
+/// form more than once, reads after any refusal: the index such a session
+/// makes is not named with an extent it is not for.
+#[test]
+fn a_refused_close_names_no_index_of_another_extent() {
+    const HALF: u64 = C / 2;
+    let paths = [
+        [C + HALF, C * 2, C * 9 + 1],
+        [C * 2, C + HALF, C * 9],
+        [C + HALF, C * 2, C + HALF],
+        [C * 9, C * 2 + HALF, C * 9],
+    ];
+    let cases = (KINDS[1..].iter()).flat_map(|k| paths.iter().map(move |p| (*k, *p)));
+    for (kind, [from, first, second]) in cases {
+        let dir = TmpDir::new("other-extent");
+        let made = dir.0.join("made.h5");
+        unlimited();
+        let w = create(kind, &made);
+        let i = define(&w, kind, from).unwrap();
+        w.set_dont_filter_partial_chunks(i);
+        w.close().unwrap();
+        for room in 0.. {
+            std::fs::copy(&made, dir.file()).unwrap();
+            let w = Hdf5Writer::open_append(&dir.file()).unwrap();
+            // The rows after each step.
+            let mut had = vec![vec![0; from as usize]];
+            let mut go_on = |to: u64, s: u64| {
+                w.set_dataset_extent(at(&w, "d"), &[to, 1][..rank(kind)])?;
+                let mut now = had.last().unwrap().clone();
+                now.resize(to as usize, 0);
+                for c in 0..to.div_ceil(C) {
+                    let mut new = bytes(c, s * 5);
+                    new[C.min(to - c * C) as usize..].fill(0);
+                    put(&w, kind, c, &new)?;
+                    let rows = now[(c * C) as usize..].iter_mut();
+                    rows.zip(new).for_each(|(row, new)| *row = new);
+                    had.push(now.clone());
+                }
+                w.flush_dataset(at(&w, "d"))
+            };
+            go_on(first, 1).unwrap();
+            leave(room);
+            let closed = go_on(second, 2).and(w.close());
+            unlimited();
+            let when = format!("{kind}, {from} to {first} to {second}, {room} blocks");
+            let r = Hdf5Reader::open(&dir.file()).unwrap_or_else(|e| panic!("{when}: {e}"));
+            let rows = r.dataset_shape("d").unwrap()[0];
+            let (start, count) = ([0, 0], [rows, 1]);
+            let got = r.read_slice("d", &start[..rank(kind)], &count[..rank(kind)]);
+            let got: Vec<u8> = got.unwrap_or_else(|e| panic!("{when}: {rows} rows: {e}"));
+            if closed.is_ok() {
+                assert_eq!(&got, had.last().unwrap(), "{when}");
+                assert!(room > 0, "{when}");
+                break;
+            }
+            for (c, got) in got.chunks(C as usize).enumerate() {
+                let of = |had: &Vec<u8>| {
+                    let had = had.iter().skip(c * C as usize).chain(std::iter::repeat(&0));
+                    got.iter().eq(had.take(got.len()))
+                };
+                assert!(had.iter().any(of), "{when}: chunk {c} of {rows} rows");
+            }
+        }
+    }
+}
+
 /// What the close moves down is found where the file it leaves says, whichever
 /// of the writes for that the disk refuses.
 #[test]

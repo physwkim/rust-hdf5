@@ -172,6 +172,7 @@ impl Hdf5Writer {
         } else {
             let held = ds.index_wait.lock().take();
             let named_end = held.unwrap_or(u64::MAX);
+            *ds.apart.lock() = Default::default();
             if m.single_chunk.is_some() {
                 self.take_layout_record(&mut m)?;
             }
@@ -180,6 +181,9 @@ impl Hdf5Writer {
             let chunks = self.indexed_chunks(index);
             self.handle.drop_held_for(index);
             m = ds.lock();
+            if named_end == 0 {
+                m.unallocate_index();
+            }
             let whole = ds.index_dims.lock().clone();
             let view = ChunkIndexView::new(
                 &m.layout_message(),
