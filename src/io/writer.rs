@@ -24747,6 +24747,14 @@ impl Hdf5Writer {
                 &edge,
             );
             drop(cut_to);
+            if matches!(
+                geo.kind,
+                ChunkIndexKind::FixedArray | ChunkIndexKind::Implicit
+            ) {
+                // The maximum numbers the chunks, and is the extent where the
+                // file stores none.
+                m.dataspace.max_dims.get_or_insert_with(|| old_dims.clone());
+            }
             clip(&mut m.dataspace.dims, &edge);
             self.dirty_header(m.obj_header_addr);
         }
@@ -28356,6 +28364,60 @@ mod tests {
             tag,
             n
         ))
+    }
+
+    /// Without a stored maximum shape, which this crate left out up to 0.4.1,
+    /// the extent numbers the chunks of a fixed array or an implicit index.
+    #[test]
+    fn a_shrink_keeps_the_chunks_of_a_dataset_without_a_maximum() {
+        let path = temp_path("no_maximum");
+        let values: Vec<i32> = (1..=64).collect();
+        let shapes = [[8, 4], [8, 2], [7, 7], [3, 8], [3, 2], [4, 4], [0, 8]];
+        for (early, to) in [false, true]
+            .into_iter()
+            .flat_map(|e| shapes.map(|s| (e, s)))
+        {
+            let file = crate::H5File::create(&path).unwrap();
+            let mut b = file.new_dataset::<i32>().shape([8, 8]).chunk(&[4, 4]);
+            if early {
+                b = b.early_allocation();
+            }
+            b.create("d").unwrap().write_raw(&values).unwrap();
+            file.close().unwrap();
+            let writer = Hdf5Writer::open_append(&path).unwrap();
+            {
+                let ds = writer.ds(0);
+                let mut m = ds.lock();
+                assert_eq!(m.implicit.is_some(), early);
+                m.dataspace.max_dims = None;
+                writer.dirty_header(m.obj_header_addr);
+            }
+            writer.close().unwrap();
+
+            let writer = Hdf5Writer::open_append(&path).unwrap();
+            assert_eq!(writer.ds(0).lock().dataspace.max_dims, None);
+            writer.set_dataset_extent(0, &to.map(|n| n as u64)).unwrap();
+            writer.close().unwrap();
+            let read = || {
+                let file = crate::H5File::open(&path).unwrap();
+                file.dataset("d").unwrap().read_raw::<i32>().unwrap()
+            };
+            let cut = |shape: [usize; 2]| -> Vec<i32> {
+                let at = |i: usize| (i / shape[1], i % shape[1]);
+                let kept = |(row, col)| match row < to[0] && col < to[1] {
+                    true => values[row * 8 + col],
+                    false => 0,
+                };
+                (0..shape[0] * shape[1]).map(|i| kept(at(i))).collect()
+            };
+            assert_eq!(read(), cut(to), "early {early}, {to:?}");
+
+            let writer = Hdf5Writer::open_append(&path).unwrap();
+            writer.set_dataset_extent(0, &[8, 8]).unwrap();
+            writer.close().unwrap();
+            assert_eq!(read(), cut([8, 8]), "early {early}, {to:?}, grown again");
+        }
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]
