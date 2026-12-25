@@ -41,6 +41,33 @@ fn a_power_cut_in_a_close_leaves_a_file_that_opens() {
     }
 }
 
+/// The superblock may state an end the file does not have yet.
+#[test]
+fn a_power_cut_in_a_session_leaves_a_file_that_opens() {
+    for &kind in &KINDS[1..] {
+        let dir = TmpDir::new("power");
+        let path = dir.file();
+        let w = create(kind, &path);
+        define(&w, kind, C * N).unwrap();
+        (0..N).for_each(|c| put(&w, kind, c, &chunk(c, 0)).unwrap());
+        w.close().unwrap();
+
+        let had = std::fs::read(&path).unwrap();
+        remember();
+        let w = Hdf5Writer::open_append(&path).unwrap();
+        for s in 1..4 {
+            (0..N).for_each(|c| put(&w, kind, c, &chunk(c, s)).unwrap());
+        }
+        let left = dir.0.join("left.h5");
+        power_cuts(had, |file| {
+            std::fs::write(&left, file).unwrap();
+            let opened = Hdf5Reader::open(&left).map(|_| ());
+            opened.unwrap_or_else(|e| panic!("{kind}, {} bytes: {e}", file.len()));
+        });
+        w.close().unwrap();
+    }
+}
+
 /// A close has the chunks a flush has synced lie elsewhere, and the headers.
 #[test]
 fn a_power_cut_in_a_close_leaves_what_a_flush_promised() {

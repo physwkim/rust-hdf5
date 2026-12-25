@@ -6,14 +6,21 @@
 //!
 //! libhdf5 asks for the length first and reads the superblock after it, so a
 //! file that takes both between the two is refused as truncated. The file is
-//! therefore made longer well before the superblock says so. A power cut can
-//! do the same, so a close that syncs has the length on the disk first.
+//! therefore made longer well before the superblock says so, but only in a
+//! session that states one end after the other: it is cut at the close, and
+//! xfs writes a file cut shorter out as soon as it is closed. A power cut can
+//! leave the superblock without the length, so that is on the disk first, but
+//! for a close that does not sync.
 
 use super::*;
 
 /// How far the blocks written go between two times the file is made longer: as
 /// far as the file has come, within these.
 const STEP: std::ops::RangeInclusive<u64> = 256 << 10..=16 << 20;
+
+/// The ends a session states before it makes the file longer for the next: for
+/// a few chunks rewritten the cut at the close would cost more.
+const FEW: u32 = 3;
 
 pub(super) struct FileEnd {
     /// What the superblock states, zero while the file has none.
@@ -31,8 +38,10 @@ struct Ahead {
     now: u64,
     /// The length it had until then, for a step at least.
     before: u64,
-    /// What a sync since has put on the disk of that.
+    /// How long the disk has it at least.
     synced: u64,
+    /// The ends stated so far, up to `FEW`.
+    raised: u32,
     session: Session,
 }
 
@@ -54,11 +63,12 @@ impl FileEnd {
         FileEnd {
             stated: Counter::at(stated),
             kept: Counter::at(stated),
-            due: Counter::at(stated),
+            due: Counter::at(u64::MAX),
             ahead: Lock::new(Ahead {
                 now: stated,
                 before: stated,
                 synced: 0,
+                raised: 0,
                 session: Session::Open,
             }),
         }
@@ -81,15 +91,15 @@ impl FileEnd {
     /// A new block that ends at `end` is about to be written.
     pub(super) fn make_room(&self, handle: &FileHandle, end: u64) {
         if self.stated() > 0 && end > self.due.get() {
-            self.lengthen(handle, &mut self.ahead.lock(), end);
+            let mut ahead = self.ahead.lock();
+            if end > self.due.get() {
+                self.lengthen(handle, &mut ahead, end);
+            }
         }
     }
 
     /// Refused, the file is made as long as it must be when that is stated.
     fn lengthen(&self, handle: &FileHandle, ahead: &mut Ahead, end: u64) {
-        if end <= self.due.get() {
-            return;
-        }
         let step = end.clamp(*STEP.start(), *STEP.end());
         let now = end.saturating_add(2 * step);
         if handle.extend_to(now).is_ok() {
@@ -120,8 +130,20 @@ impl FileEnd {
                 return Ok(());
             }
         }
-        self.lengthen(handle, &mut ahead, end);
-        let long = [ahead.before, ahead.now].into_iter().find(|&l| end <= l);
+        // Before the file is made longer too: xfs writes out all there is past
+        // the length the disk has.
+        if end > ahead.synced {
+            Self::sync(handle, &mut ahead, end)?;
+        }
+        if ahead.raised < FEW {
+            ahead.raised += 1;
+        } else if end > ahead.now {
+            self.lengthen(handle, &mut ahead, end);
+            if ahead.now > ahead.synced {
+                Self::sync(handle, &mut ahead, end)?;
+            }
+        }
+        let long = [ahead.before, ahead.synced].into_iter().find(|&l| end <= l);
         self.raise(handle, long.unwrap_or(end))
             .or_else(|_| self.raise(handle, end))
     }
@@ -129,16 +151,17 @@ impl FileEnd {
     pub(super) fn enter(&self, session: Session) {
         let mut ahead = self.ahead.lock();
         ahead.session = session;
-        if session == Session::Swmr {
-            self.due.set(u64::MAX);
-        }
+        self.due.set(match session {
+            Session::Open if ahead.raised == FEW => ahead.now,
+            _ => u64::MAX,
+        });
     }
 
-    /// Have what was written on the disk, and the file as long as it was made.
+    /// Have the disk keep the file as long as it was made.
     fn sync(handle: &FileHandle, ahead: &mut Ahead, end: u64) -> IoResult<()> {
-        handle.extend_to(end.max(ahead.now))?;
-        handle.sync_data()?;
-        ahead.synced = end.max(ahead.now);
+        let long = end.max(ahead.now);
+        handle.sync_len(long)?;
+        ahead.synced = long;
         Ok(())
     }
 
@@ -187,7 +210,9 @@ impl FileEnd {
     fn ends_at(&self, ahead: &mut Ahead, end: u64) {
         (ahead.now, ahead.before) = (end, end);
         ahead.synced = ahead.synced.min(end);
-        self.due.set(end);
+        if self.due.get() < u64::MAX {
+            self.due.set(end);
+        }
     }
 }
 
@@ -233,11 +258,12 @@ mod tests {
         let mut had = in_file();
         w.handle.hold(std::iter::empty());
         w.put_superblock(FLAG_WRITE_ACCESS, 1).unwrap();
-        w.file_end
-            .cover(&w.handle, had.end_of_file_address + 1)
-            .unwrap();
-        had.end_of_file_address += 1 + 2 * STEP.start();
-        assert_eq!(in_file().encode(), had.encode());
+        for ahead in [0, 0, 0, 2 * STEP.start()] {
+            let end = had.end_of_file_address + 1;
+            w.file_end.cover(&w.handle, end).unwrap();
+            had.end_of_file_address = end + ahead;
+            assert_eq!(in_file().encode(), had.encode());
+        }
         w.handle.drop_held();
         drop(w);
         std::fs::remove_file(&path).ok();

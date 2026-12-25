@@ -8,7 +8,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Error, ErrorKind};
-use std::os::unix::fs::MetadataExt;
+use std::os::unix::fs::{FileExt, MetadataExt};
 
 /// Small, so that a test which steps the room block by block refuses every
 /// write of a close in turn.
@@ -31,6 +31,8 @@ enum Did {
     Wrote(u64, Vec<u8>),
     Cut(u64),
     Synced,
+    /// The disk keeps the file this long at least.
+    Kept(u64),
 }
 
 impl Did {
@@ -52,6 +54,7 @@ impl Did {
             }
             Did::Cut(len) => file.resize(*len as usize, 0),
             Did::Synced => {}
+            Did::Kept(len) => file.resize(file.len().max(*len as usize), 0),
         }
     }
 }
@@ -64,6 +67,9 @@ thread_local! {
     static UNCACHED: Cell<bool> = const { Cell::new(false) };
     static READS: Cell<Option<usize>> = const { Cell::new(None) };
     static SYNCS: Cell<Option<usize>> = const { Cell::new(None) };
+    /// What a synced byte is refused with after so many more, and whether the
+    /// disk is full from then on.
+    static NO_SYNCED_BYTE: Cell<Option<(usize, ErrorKind, bool)>> = const { Cell::new(None) };
     static BAD: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
     static SOUND: Cell<Option<usize>> = const { Cell::new(None) };
 }
@@ -152,15 +158,41 @@ fn fail_sync_after(syncs: usize) {
 }
 
 pub(super) fn admit_sync() -> std::io::Result<()> {
+    admit_sync_of(Did::Synced)
+}
+
+fn admit_sync_of(what: Did) -> std::io::Result<()> {
     let left = SYNCS.get();
     SYNCS.set(left.and_then(|n| n.checked_sub(1)));
     match left {
         Some(0) => Err(Error::other("the fsync failed (test)")),
         _ => {
-            did(|| Did::Synced);
+            did(|| what);
             Ok(())
         }
     }
+}
+
+/// `file` gets a synced byte after its last one.
+pub(super) fn append_synced(file: &File) -> std::io::Result<()> {
+    match NO_SYNCED_BYTE.take() {
+        Some((0, why, full)) => {
+            if full {
+                leave(0);
+            }
+            return Err(why.into());
+        }
+        left => NO_SYNCED_BYTE.set(left.map(|(n, why, full)| (n - 1, why, full))),
+    }
+    let len = file.metadata()?.len();
+    if admit(file, len, &[0])? == 0 {
+        return Err(full());
+    }
+    if let Err(e) = admit_sync_of(Did::Kept(len + 1)) {
+        file.write_at(&[0], len)?;
+        return Err(e);
+    }
+    Ok(())
 }
 
 /// End the limit.
@@ -168,6 +200,7 @@ pub(crate) fn unlimited() {
     DISK.set(None);
     READS.set(None);
     SYNCS.set(None);
+    NO_SYNCED_BYTE.set(None);
     BAD.set((0, 0));
     SOUND.set(None);
     DIRECT.set(false);
@@ -190,26 +223,25 @@ fn remember() {
 
 /// The files a power cut can leave where what was done since
 /// [`remember`] started from `had`: of what lies between two syncs, any one
-/// thing alone, or all the others. The file is made longer at once, and writes
-/// over the same bytes are one thing: the disk is given what they left.
+/// thing alone, or all the others. Alone it comes with the file made longer
+/// before it, and writes over the same bytes are one thing: the disk is given
+/// what they left.
 fn power_cuts(mut had: Vec<u8>, mut left: impl FnMut(&[u8])) {
     let did = DID.take().unwrap_or_default();
     for window in did.split_inclusive(|did| matches!(did, Did::Synced)) {
         let mut longer = had.clone();
         for (i, one) in window.iter().enumerate() {
             let grows = matches!(one, Did::Cut(len) if *len > longer.len() as u64);
-            if grows {
+            if grows || matches!(one, Did::Kept(_)) {
                 one.to(&mut longer);
             }
             let same = |did: &Did| std::ptr::eq(did, one) || did.overlaps(one);
             let mut file = longer.clone();
             (window[..=i].iter().filter(|did| same(did))).for_each(|did| did.to(&mut file));
             left(&file);
-            if !grows {
-                let mut file = had.clone();
-                (window.iter().filter(|did| !same(did))).for_each(|did| did.to(&mut file));
-                left(&file);
-            }
+            let mut file = had.clone();
+            (window.iter().filter(|did| !same(did))).for_each(|did| did.to(&mut file));
+            left(&file);
         }
         window.iter().for_each(|did| did.to(&mut had));
         left(&had);
@@ -372,6 +404,7 @@ mod tests {
     mod refused_place;
     mod rewrites;
     mod rewritten_strings;
+    mod synced_end;
     mod tree_in_place;
 
     struct TmpDir(PathBuf);

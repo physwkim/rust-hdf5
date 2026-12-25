@@ -179,6 +179,8 @@ pub struct FileHandle {
     /// Why an `fsync` failed. The kernel tells it once and may have dropped
     /// the pages, so no later `fsync` can vouch for them.
     unsynced: OnceLock<std::io::Error>,
+    /// The file refused [`sync_len`](Self::sync_len) its byte once.
+    syncs_whole: AtomicBool,
     /// Byte offset of the HDF5 address space within the file: 0 unless the
     /// file has a userblock. Every offset passed to this handle is relative to
     /// it, which is what `H5FD_set_base_addr` does for the C library's
@@ -1007,6 +1009,7 @@ impl FileHandle {
             lock_policy,
             lock_held,
             unsynced: OnceLock::new(),
+            syncs_whole: AtomicBool::new(false),
             base: 0,
             alloc: Allocation::Unbound,
             read_attempts: NonZeroU32::MIN.get().into(),
@@ -1991,11 +1994,40 @@ impl FileHandle {
         SYNCS.with(|n| n.set(n.get() + 1));
         #[cfg(all(test, unix, feature = "deflate"))]
         let sync = |file: &File| super::full_disk::admit_sync().and_then(|()| sync(file));
-        sync(&self.file).map_err(|e| {
-            let again = io_error_again(&e);
-            let _ = self.unsynced.set(e);
-            again
-        })
+        sync(&self.file).map_err(|e| self.lost(e))
+    }
+
+    /// Make the file `eof` long at least, and have the disk keep it so,
+    /// without the wait for all the file has yet to write.
+    ///
+    /// A byte goes after the last one, over none by that, and what comes later
+    /// goes over it. Synced, it takes the length along. Where the file refuses
+    /// it, for want of a block or of such a write, it is synced as a whole, now
+    /// and from then on.
+    pub(crate) fn sync_len(&self, eof: u64) -> std::io::Result<()> {
+        self.extend_to(eof)?;
+        if !self.syncs_whole.load(Ordering::Relaxed) {
+            if let Some(e) = self.unsynced() {
+                return Err(e);
+            }
+            // None but this byte makes the file longer now: an error after it
+            // did is the sync's, which the kernel tells once.
+            let _held = self.failure.hold_writes()?;
+            let len = self.file.metadata()?.len();
+            match append_synced(&self.file) {
+                Ok(()) => return Ok(()),
+                Err(e) if self.file.metadata()?.len() > len => return Err(self.lost(e)),
+                Err(_) => self.syncs_whole.store(true, Ordering::Relaxed),
+            }
+        }
+        self.sync_data()
+    }
+
+    /// A sync failed with `e`.
+    fn lost(&self, e: std::io::Error) -> std::io::Error {
+        let again = io_error_again(&e);
+        let _ = self.unsynced.set(e);
+        again
     }
 
     /// Return the current file size, in the same address space as every offset
@@ -2133,6 +2165,43 @@ fn pwrite_all(file: &File, offset: u64, data: &[u8]) -> std::io::Result<()> {
         }
     }
     put_all(file, offset, data)
+}
+
+/// Write a byte after the last one of `file`, and sync no more than that.
+fn append_synced(file: &File) -> std::io::Result<()> {
+    #[cfg(all(test, unix, feature = "deflate"))]
+    full_disk::append_synced(file)?;
+    append_synced_raw(file)
+}
+
+/// By number: a C library may be older than the call.
+#[cfg(target_os = "linux")]
+fn append_synced_raw(file: &File) -> std::io::Result<()> {
+    use std::os::fd::AsRawFd;
+    let byte = std::io::IoSlice::new(&[0]);
+    let (nowhere, flags) = (0 as libc::c_long, libc::RWF_APPEND | libc::RWF_DSYNC);
+    // SAFETY: an `IoSlice` is laid out as an `iovec`, and one is passed.
+    let wrote = unsafe {
+        libc::syscall(
+            libc::SYS_pwritev2,
+            file.as_raw_fd(),
+            &byte,
+            1,
+            nowhere,
+            nowhere,
+            flags,
+        )
+    };
+    match wrote {
+        1 => Ok(()),
+        0 => Err(std::io::ErrorKind::WriteZero.into()),
+        _ => Err(std::io::Error::last_os_error()),
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+fn append_synced_raw(_: &File) -> std::io::Result<()> {
+    Err(std::io::ErrorKind::Unsupported.into())
 }
 
 /// End the file at `len`.

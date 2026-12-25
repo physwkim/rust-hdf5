@@ -55,41 +55,60 @@ fn stated(did: &[Did]) -> Vec<(usize, u64, u64)> {
                 written += bytes.len() as u64;
             }
             Did::Cut(len) => long = *len,
-            Did::Synced => {}
+            Did::Synced | Did::Kept(_) => {}
         }
         lens.push((long, written));
     }
     ends
 }
 
+/// But for the first few ends, before which only the disk has the length first.
 #[test]
 fn a_session_makes_the_file_longer_well_before_it_says_so() {
     let (did, left) = session(4000);
     let stated = stated(&did);
     let raised: Vec<_> = (stated.windows(2).filter(|w| w[0].1 < w[1].1)).collect();
-    assert!(raised.len() > 3, "{stated:?}");
-    for w in raised {
+    assert!(raised.len() > 4, "{stated:?}");
+    for w in &raised[3..] {
         let (i, end, since) = w[1];
         assert!(since >= 200 << 10, "write {i} states {end}: {stated:?}");
+    }
+    for w in &raised[..3] {
+        let (i, end, _) = w[1];
+        let kept = |did: &Did| matches!(did, Did::Kept(len) if *len >= end);
+        assert!(did[..i].iter().any(kept), "write {i} states {end}");
     }
     assert_eq!(end(&left), left.len() as u64);
 }
 
-/// It has no end to lower that a reader could have read just before the file
-/// is cut there, and each is on the disk before it is stated.
+/// A file cut shorter is one xfs writes out when it is closed.
 #[test]
-fn a_short_session_states_no_end_but_the_last() {
-    let (did, left) = session(6);
-    assert_eq!(end(&left), left.len() as u64);
-    for (i, stated, _) in stated(&did) {
-        assert!(stated <= left.len() as u64, "{stated} of {}", left.len());
-        let synced = did[..i].iter().rposition(|did| matches!(did, Did::Synced));
-        let long = did[..synced.unwrap_or(0)].iter().any(|did| match did {
-            Did::Wrote(at, bytes) => at + bytes.len() as u64 >= stated,
-            Did::Cut(len) => *len >= stated,
-            Did::Synced => false,
-        });
-        assert!(long, "write {i} states {stated} before a sync");
+fn a_session_that_appends_leaves_the_file_no_longer_than_its_blocks() {
+    for kind in ["fixed", "ea", "bt1"] {
+        let dir = TmpDir::new("length-append");
+        let w = create(kind, &dir.file());
+        define(&w, kind, C * 3000).unwrap();
+        (0..30).for_each(|c| put(&w, kind, c, &noise(c, C as usize)).unwrap());
+        w.close().unwrap();
+        let mut w = Hdf5Writer::open_append(&dir.file()).unwrap();
+        remember();
+        (30..3000).for_each(|c| put(&w, kind, c, &noise(c, C as usize)).unwrap());
+        w.try_close(false).unwrap();
+        let did = DID.take().unwrap();
+        let mut long = 0;
+        for did in did {
+            match did {
+                Did::Wrote(at, bytes) => long = long.max(at + bytes.len() as u64),
+                Did::Cut(len) => assert!(len >= long, "{kind}: {long} cut to {len}"),
+                Did::Kept(_) | Did::Synced => {}
+            }
+        }
+        let left = std::fs::read(dir.file()).unwrap();
+        let end = SuperblockV2V3::decode(&left).map(|sb| sb.end_of_file_address);
+        assert!(
+            end.map_or(kind == "bt1", |end| end == left.len() as u64),
+            "{kind}"
+        );
     }
 }
 
@@ -122,11 +141,30 @@ fn a_swmr_session_states_an_end_once_a_flush() {
             }
             Did::Wrote(at, bytes) => long = long.max(at + bytes.len() as u64),
             Did::Cut(len) => panic!("made {len} long"),
-            Did::Synced => panic!("synced"),
+            Did::Kept(_) | Did::Synced => panic!("synced"),
         }
     }
     assert_eq!(ends, 20);
     w.close().unwrap();
+}
+
+/// It has no end to lower that a reader could have read just before the file
+/// is cut there, and each is on the disk before it is stated.
+#[test]
+fn a_short_session_states_no_end_but_the_last() {
+    let (did, left) = session(6);
+    assert_eq!(end(&left), left.len() as u64);
+    for (i, stated, _) in stated(&did) {
+        assert!(stated <= left.len() as u64, "{stated} of {}", left.len());
+        let synced = did[..i].iter().rposition(|did| matches!(did, Did::Synced));
+        let long = did[..i].iter().enumerate().any(|(j, did)| match did {
+            Did::Wrote(at, bytes) => Some(j) < synced && at + bytes.len() as u64 >= stated,
+            Did::Cut(len) => Some(j) < synced && *len >= stated,
+            Did::Kept(len) => *len >= stated,
+            Did::Synced => false,
+        });
+        assert!(long, "write {i} states {stated} before a sync");
+    }
 }
 
 /// Blocks `write` puts past the end of the file, by threads of their own,

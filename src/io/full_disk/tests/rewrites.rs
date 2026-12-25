@@ -465,6 +465,9 @@ fn a_refused_move_leaves_the_chunks_readable() {
             let mut w = Hdf5Writer::open_append(&dir.file()).unwrap();
             leave(room);
             punch(0..u64::MAX);
+            if let Some(syncs) = sync {
+                fail_sync_after(syncs);
+            }
             let i = at(&w, "d");
             let made = if refill {
                 w.set_dataset_extent(i, &[0, 1][..rank(kind)])
@@ -473,9 +476,6 @@ fn a_refused_move_leaves_the_chunks_readable() {
             } else {
                 (0..N).try_for_each(|c| put(&w, kind, c, &chunk(c, 1)))
             };
-            if let Some(syncs) = sync {
-                fail_sync_after(syncs);
-            }
             let closed = made.and(w.try_close(sync.is_some()));
             unlimited();
             closed
@@ -513,17 +513,21 @@ fn a_refused_move_leaves_the_chunks_readable() {
             refill || moves,
             "{kind}, refilled {refill}: {sizes:?} {whole}"
         );
+        remember();
+        run(1 << 20, Some(usize::MAX)).unwrap();
+        let did = DID.take().unwrap();
+        let ends = did.iter().filter(|d| matches!(d, Did::Kept(_))).count();
+        let whole = did.iter().filter(|d| matches!(d, Did::Synced)).count();
+        // One more where the chunks move to what the headers gave back.
+        let expect = 2 + usize::from(moves) + usize::from(moves && refill);
+        assert_eq!(whole, expect, "{kind}, refilled {refill}");
         let mut failed = 0;
         while run(1 << 20, Some(failed)).is_err() {
             check(&format!("{kind}, refilled {refill}, sync {failed}"), true);
             failed += 1;
         }
-        assert_eq!(
-            failed,
-            // One more where the chunks move to what the headers gave back.
-            3 + usize::from(moves) + usize::from(moves && refill),
-            "{kind}, refilled {refill}: a failed sync is told of"
-        );
+        let told = "a failed sync is told of";
+        assert_eq!(failed, ends + whole, "{kind}, refilled {refill}: {told}");
     }
 }
 
