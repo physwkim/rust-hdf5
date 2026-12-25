@@ -1259,6 +1259,36 @@ impl FileHandle {
     /// file's seek cursor, so distinct, non-overlapping offsets are safe to
     /// write concurrently. Takes `&self` for exactly that reason.
     pub fn write_at(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        self.write(offset, data, true)
+    }
+
+    /// [`write_at`](Self::write_at) whose answer is the file's: it has the
+    /// bytes, unless every write is held back from it.
+    pub(crate) fn write_through(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        self.write(offset, data, false)
+    }
+
+    /// Read `len` bytes at `offset` as the file has them, once what waits to
+    /// be written there is written. Where a write is held back they cannot
+    /// be told, which is an error.
+    pub(crate) fn read_on_file(&self, offset: u64, len: u64) -> std::io::Result<Vec<u8>> {
+        if !self.pending.is_empty() {
+            let _admitted = self.failure.admit()?;
+            let at = self.abs(offset)?;
+            let end = at.saturating_add(len);
+            self.pending.with(|w| {
+                if w.held.keeps(at, end) {
+                    return Err(std::io::ErrorKind::WouldBlock.into());
+                }
+                w.accum.make_way(&self.file, at, end)
+            })?;
+        }
+        self.read_at(offset, len)
+    }
+
+    /// Write `data` at `offset`; whether it may wait in the accumulator is
+    /// `waits`.
+    fn write(&self, offset: u64, data: &[u8], waits: bool) -> std::io::Result<()> {
         #[cfg(test)]
         {
             self.writes.fetch_add(1, Ordering::Relaxed);
@@ -1281,7 +1311,7 @@ impl FileHandle {
                 ),
             )
         })?;
-        if self.stages(data.len()) {
+        if waits && self.stages(data.len()) {
             return self.pending.with(|w| {
                 if w.held.holding {
                     return w.held.put(at, data);
@@ -1310,7 +1340,7 @@ impl FileHandle {
     }
 
     /// Whether a write of `len` bytes waits in the accumulator.
-    fn stages(&self, len: usize) -> bool {
+    pub(crate) fn stages(&self, len: usize) -> bool {
         #[cfg(all(test, unix, feature = "deflate"))]
         if full_disk::direct() {
             return false;

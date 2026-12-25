@@ -1,0 +1,375 @@
+//! Chunks written again at another stored length, over the blocks they had.
+
+use super::*;
+
+const C: u64 = 1024;
+
+/// Chunks of one column, compressed, in each index that records a length.
+const KINDS: [&str; 5] = ["one", "fixed", "ea", "bt2", "bt1"];
+
+fn create(kind: &str, path: &Path) -> Hdf5Writer {
+    match kind {
+        "bt1" => classic(path),
+        _ => latest(path),
+    }
+}
+
+fn rank(kind: &str) -> usize {
+    if kind == "bt2" {
+        2
+    } else {
+        1
+    }
+}
+
+/// The dataset `d` of `rows` rows, which can grow unless it is of one chunk.
+fn define(w: &Hdf5Writer, kind: &str, rows: u64) -> IoResult<usize> {
+    let (u8s, filter) = (u8_type(), deflate());
+    let (dims, max) = (&[rows, 1][..rank(kind)], &[MAX, MAX][..rank(kind)]);
+    let chunk = &[C, 1][..rank(kind)];
+    match kind {
+        "one" => w.create_single_chunk_dataset_with_pipeline("d", u8s, dims, dims, filter),
+        "fixed" => {
+            let max = [C * 3000];
+            w.create_fixed_array_dataset_with_max("d", u8s, dims, &max, chunk, Some(filter))
+        }
+        "ea" => w.create_chunked_dataset_with_pipeline("d", u8s, dims, max, chunk, filter),
+        "bt2" => w.create_btree_v2_dataset_with_pipeline("d", u8s, dims, max, chunk, filter),
+        _ => w.create_btree_v1_dataset("d", u8s, dims, max, chunk, Some(filter)),
+    }
+}
+
+/// Chunk `c` as session `s` writes it: of another stored length each time.
+fn bytes(c: u64, s: u64) -> Vec<u8> {
+    noise(c * 7 + s, C as usize)
+}
+
+fn put(w: &Hdf5Writer, kind: &str, c: u64, bytes: &[u8]) -> IoResult<()> {
+    w.write_chunk_at_coords(at(w, "d"), &[c, 0][..rank(kind)], bytes)
+}
+
+fn size(path: &Path) -> u64 {
+    std::fs::metadata(path).unwrap().len()
+}
+
+/// Sessions on end that write chunks again, or cut some off and write them
+/// anew, use the space of the old ones: the file grows by less than a quarter
+/// of what they write, for the holes between chunks a close forgets.
+#[test]
+fn sessions_that_rewrite_chunks_use_their_space_again() {
+    unlimited();
+    const SESSIONS: u64 = 60;
+    for kind in KINDS {
+        let n = if kind == "one" { 1 } else { 40 };
+        for cut in [false, true] {
+            if cut && kind == "one" {
+                continue;
+            }
+            let dir = TmpDir::new("flat");
+            let made = |s: u64| {
+                let w = create(kind, &dir.file());
+                define(&w, kind, C * n).unwrap();
+                (0..n).for_each(|c| put(&w, kind, c, &bytes(c, s)).unwrap());
+                w.close().unwrap();
+                size(&dir.file())
+            };
+            let once = (0..5).map(made).max().unwrap();
+            let mut have = vec![4; n as usize];
+            for s in 0..SESSIONS {
+                let w = Hdf5Writer::open_append(&dir.file()).unwrap();
+                if cut {
+                    for rows in [C * n / 2, C * n] {
+                        let i = at(&w, "d");
+                        w.set_dataset_extent(i, &[rows, 1][..rank(kind)]).unwrap();
+                    }
+                }
+                for c in if cut { n / 2 } else { 0 }..n {
+                    put(&w, kind, c, &bytes(c, s)).unwrap();
+                    have[c as usize] = s;
+                }
+                w.close().unwrap();
+            }
+            let got = read(&dir.file(), "d");
+            for (c, got) in got.chunks(C as usize).enumerate() {
+                assert!(got == bytes(c as u64, have[c]), "{kind}, {cut}: chunk {c}");
+            }
+            let end = size(&dir.file());
+            let most = once + SESSIONS * once / 4;
+            assert!(end < most, "{kind}, {cut}: {end}, {once} at once");
+        }
+    }
+}
+
+/// So do sessions that append less than a chunk each. A chunk filled up costs
+/// its unfiltered size once where partial chunks go unfiltered, and the leaf
+/// of a v2 B-tree that names the next one.
+#[test]
+fn sessions_that_append_keep_the_file_flat() {
+    unlimited();
+    const SESSIONS: u64 = 120;
+    const ROWS: u64 = C / 8 + 1;
+    for (kind, partial) in ["fixed", "ea", "bt2", "bt1"]
+        .into_iter()
+        .flat_map(|kind| [(kind, false), (kind, true)])
+        .filter(|&case| case != ("bt1", true))
+    {
+        let dir = TmpDir::new("append");
+        let whole = noise(4, (SESSIONS * ROWS) as usize);
+        let extent = |rows: u64| [rows, 1][..rank(kind)].to_vec();
+        let append = |w: &Hdf5Writer, from: u64, rows: u64| {
+            let i = at(w, "d");
+            w.set_dataset_extent(i, &extent(from + rows)).unwrap();
+            let (start, count) = (&[from, 0][..rank(kind)], extent(rows));
+            let new = &whole[from as usize..][..rows as usize];
+            w.write_slice(i, start, &count, new).unwrap();
+        };
+        let start = || {
+            let w = create(kind, &dir.file());
+            let i = define(&w, kind, 0).unwrap();
+            if partial {
+                w.set_dont_filter_partial_chunks(i);
+            }
+            w
+        };
+        let w = start();
+        append(&w, 0, SESSIONS * ROWS);
+        w.close().unwrap();
+        let once = size(&dir.file());
+
+        start().close().unwrap();
+        for s in 0..SESSIONS {
+            let w = Hdf5Writer::open_append(&dir.file()).unwrap();
+            append(&w, s * ROWS, ROWS);
+            w.close().unwrap();
+        }
+        assert!(read(&dir.file(), "d") == whole, "{kind}, {partial}");
+        let end = size(&dir.file());
+        let unfiltered = if partial { C } else { 0 };
+        let leaf = if kind == "bt2" { 2048 } else { 0 };
+        let most = once * 5 / 4 + SESSIONS * ROWS / C * (unfiltered + leaf);
+        assert!(end < most, "{kind}, {partial}: {end}, {once} at once");
+
+        for s in 0..SESSIONS {
+            let w = Hdf5Writer::open_append(&dir.file()).unwrap();
+            let last = SESSIONS * ROWS - 1;
+            let start = &[last, 0][..rank(kind)];
+            w.write_slice(at(&w, "d"), start, &extent(1), &[s as u8])
+                .unwrap();
+            w.close().unwrap();
+        }
+        let again = size(&dir.file());
+        assert!(again <= end + 64, "{kind}, {partial}: {end}, then {again}");
+    }
+}
+
+/// Chunks whose records lie in every sort of block an index has: the header
+/// and each block it leads to, paged ones too, and more than one leaf.
+fn places(kind: &str) -> Vec<u64> {
+    match kind {
+        "one" => vec![0],
+        "fixed" => vec![0, 1, 1023, 1024, 2047, 2048, 2999],
+        "ea" => vec![0, 3, 4, 19, 20, 52, 1000, 5000, 40_000, 140_000],
+        _ => (0..300).collect(),
+    }
+}
+
+/// A chunk written again is found in the file a refused close leaves, as it
+/// was or as written, wherever its record is.
+#[test]
+fn a_refused_close_leaves_rewritten_chunks_readable() {
+    for kind in KINDS {
+        let dir = TmpDir::new("rewritten");
+        let made = dir.0.join("made.h5");
+        unlimited();
+        let places = places(kind);
+        let rows = C * (places.last().unwrap() + 1);
+        let w = create(kind, &made);
+        define(&w, kind, rows).unwrap();
+        for &c in &places {
+            put(&w, kind, c, &bytes(c, 0)).unwrap();
+        }
+        w.close().unwrap();
+        let (mut refused, mut changed) = (0, 0);
+        let step = if places.len() > 100 { 7 } else { 3 };
+        for room in (0..).step_by(step) {
+            std::fs::copy(&made, dir.file()).unwrap();
+            let w = Hdf5Writer::open_append(&dir.file()).unwrap();
+            leave(room);
+            write_uncached();
+            let mut have: HashMap<u64, Vec<u64>> = places.iter().map(|&c| (c, vec![0])).collect();
+            for (s, step) in [(1, 1), (3, 2), (2, 3)] {
+                for &c in places.iter().step_by(step) {
+                    if put(&w, kind, c, &bytes(c, s)).is_ok() {
+                        have.get_mut(&c).unwrap().push(s);
+                    }
+                }
+            }
+            // Its headers need room.
+            let more = (0..40).try_for_each(|i| {
+                let value = number(&format!("a long name for attribute {i}"), i);
+                w.add_dataset_attribute(at(&w, "d"), value)
+            });
+            let closed = more.and(w.close());
+            unlimited();
+            let when = format!("{kind}, {room} blocks");
+            let r = Hdf5Reader::open(&dir.file()).unwrap_or_else(|e| panic!("{when}: {e}"));
+            for &c in &places {
+                let (from, count) = ([c * C, 0], [C, 1]);
+                let got = r.read_slice("d", &from[..rank(kind)], &count[..rank(kind)]);
+                let got = got.unwrap_or_else(|e| panic!("{when}: chunk {c}: {e}"));
+                let s = have[&c].iter().find(|&&s| got == bytes(c, s));
+                let s = s.unwrap_or_else(|| panic!("{when}: chunk {c} is none it was"));
+                changed += usize::from(*s != 0 && closed.is_err());
+            }
+            if closed.is_ok() {
+                break;
+            }
+            refused += 1;
+        }
+        assert!(refused > 0 && changed > 0, "{kind}: {refused}, {changed}");
+    }
+}
+
+/// A block the disk takes no write over any more, as one shared with a copy
+/// of the file, keeps its chunk.
+#[test]
+fn a_refused_overwrite_leaves_the_chunk_as_it_was() {
+    for kind in KINDS {
+        for s in 1..5 {
+            let mut refused = 0;
+            for room in 0.. {
+                let dir = TmpDir::new("overwrite");
+                unlimited();
+                write_direct();
+                write_uncached();
+                let n = if kind == "one" { 1 } else { 9 };
+                let w = create(kind, &dir.file());
+                define(&w, kind, C * n).unwrap();
+                (0..n).for_each(|c| put(&w, kind, c, &bytes(c, 0)).unwrap());
+                w.close().unwrap();
+                let w = Hdf5Writer::open_append(&dir.file()).unwrap();
+                leave(room);
+                punch(0..u64::MAX);
+                let written = put(&w, kind, n / 2, &bytes(n / 2, s));
+                leave(1 << 20);
+                let check = |s: u64, when: &str| {
+                    let copy = dir.0.join("copy.h5");
+                    std::fs::copy(dir.file(), &copy).unwrap();
+                    let got = read(&copy, "d");
+                    for (c, got) in (0..).zip(got.chunks(C as usize)) {
+                        let s = if c == n / 2 { s } else { 0 };
+                        assert!(got == bytes(c, s), "{kind}, {s}, {room}, {when}: chunk {c}");
+                    }
+                };
+                if written.is_ok() {
+                    w.close().unwrap();
+                    check(s, "written");
+                    break;
+                }
+                refused += 1;
+                check(0, "refused");
+                put(&w, kind, n / 2, &bytes(n / 2, s)).unwrap();
+                w.close().unwrap();
+                check(s, "written later");
+            }
+            assert!(refused > 0, "{kind}, {s}");
+        }
+    }
+}
+
+/// What needs room next lands where the chunks a run of shrinks dropped lay,
+/// and the shrinks themselves write nothing.
+#[test]
+fn chunks_a_shrink_dropped_make_room_for_what_comes_next() {
+    const ROW: usize = 4000;
+    const ROW64: u64 = ROW as u64;
+    for next in ["chunks", "cached", "early", "new"] {
+        let dir = TmpDir::new("dropped");
+        unlimited();
+        let w = latest(&dir.file());
+        for (name, rows, written) in [("cut", 8, 8), ("chunks", 6, 1), ("early", 0, 0)] {
+            // An extensible array drops an element where it lies.
+            let (dims, max) = ([rows, ROW64], [MAX, MAX]);
+            let i = w.create_btree_v2_dataset(name, u8_type(), &dims, &max, &[1, ROW64]);
+            let i = i.unwrap();
+            if name == "early" {
+                w.allocate_dataset_early(i).unwrap();
+            }
+            let data = vec![1; written as usize * ROW];
+            w.write_slice(i, &[0, 0], &[written, ROW64], &data).unwrap();
+        }
+        w.close().unwrap();
+        let before = std::fs::read(dir.file()).unwrap();
+
+        let mut w = Hdf5Writer::open_append(&dir.file()).unwrap();
+        write_direct();
+        let (cut, chunks, early) = (at(&w, "cut"), at(&w, "chunks"), at(&w, "early"));
+        let (six, rows) = (vec![2; 6 * ROW], [6, ROW64]);
+        if next == "cached" {
+            w.write_slice(chunks, &[0, 0], &rows, &six).unwrap();
+        }
+        for rows in (1..8).rev() {
+            w.set_dataset_extent(cut, &[rows, ROW64]).unwrap();
+        }
+        assert!(std::fs::read(dir.file()).unwrap() == before, "{next}");
+        match next {
+            "chunks" => {
+                write_uncached();
+                w.write_slice(chunks, &[0, 0], &rows, &six).unwrap();
+            }
+            "cached" => w.flush_chunk_caches().unwrap(),
+            "early" => w.set_dataset_extent(early, &rows).unwrap(),
+            _ => {
+                let new = w.create_implicit_dataset(next, u8_type(), &rows, &[1, ROW64]);
+                new.unwrap();
+            }
+        }
+        w.close().unwrap();
+        // Two nodes of an index are new at most.
+        let most = before.len() + 2 * 2048;
+        let len = std::fs::metadata(dir.file()).unwrap().len() as usize;
+        assert!(len <= most, "{next}: {} to {len}", before.len());
+        assert_eq!(read(&dir.file(), "cut"), [1; ROW], "{next}");
+        match next {
+            "chunks" | "cached" => assert_eq!(read(&dir.file(), "chunks"), six),
+            _ => assert_eq!(read(&dir.file(), next), [0; 6 * ROW]),
+        }
+    }
+}
+
+/// A shrink refused for the cached chunk it pushes out leaves the room of
+/// those it dropped to another dataset.
+#[test]
+fn chunks_a_refused_shrink_dropped_make_room_too() {
+    // Two chunks fill the cache.
+    const ROW: u64 = 1_500_000;
+    let dir = TmpDir::new("refused-shrink");
+    unlimited();
+    let w = latest(&dir.file());
+    let (chunk, one) = ([2, ROW], vec![1; 2 * ROW as usize]);
+    for (name, rows) in [("cut", 20), ("other", 2)] {
+        let (dims, max) = ([rows, ROW], [MAX, MAX]);
+        let i = w.create_btree_v2_dataset(name, u8_type(), &dims, &max, &chunk);
+        for row in (4..rows).step_by(2) {
+            w.write_slice(*i.as_ref().unwrap(), &[row, 0], &chunk, &one)
+                .unwrap();
+        }
+    }
+    w.close().unwrap();
+    let w = Hdf5Writer::open_append(&dir.file()).unwrap();
+    let (cut, other) = (at(&w, "cut"), at(&w, "other"));
+    write_direct();
+    leave(0);
+    let two = vec![2; 4 * ROW as usize];
+    w.write_slice(cut, &[0, 0], &[4, ROW], &two).unwrap();
+    let full = w.set_dataset_extent(cut, &[9, ROW]).unwrap_err();
+    assert!(full.to_string().contains("No space left"), "{full}");
+    // For the nodes of the two indexes.
+    leave(128);
+    write_uncached();
+    w.write_slice(other, &[0, 0], &chunk, &one).unwrap();
+    w.close().unwrap();
+    assert_eq!(read(&dir.file(), "other"), one);
+    let cut = read(&dir.file(), "cut");
+    assert!(cut[..two.len()] == two && cut.len() == 9 * ROW as usize);
+}

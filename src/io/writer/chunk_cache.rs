@@ -1869,6 +1869,7 @@ impl Hdf5Writer {
         &mut self,
         datasets: impl IntoIterator<Item = usize>,
     ) -> IoResult<()> {
+        self.room_of_dropped(None);
         let mut flushed = self.dropped_chunks.get_mut().take().map_or(Ok(()), Err);
         for i in datasets {
             let cell = self.ds(i);

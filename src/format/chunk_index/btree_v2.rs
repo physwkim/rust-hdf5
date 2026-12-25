@@ -740,8 +740,29 @@ pub fn find_record<R: BlockReader, E: From<FormatError>>(
     header: &Bt2Header,
     ctx: &FormatContext,
     reader: &mut R,
-    mut compare: impl FnMut(&mut R, &[u8]) -> Result<std::cmp::Ordering, E>,
+    compare: impl FnMut(&mut R, &[u8]) -> Result<std::cmp::Ordering, E>,
 ) -> Result<Option<Vec<u8>>, E> {
+    Ok(find_record_place(header, ctx, reader, compare)?.map(|found| found.record))
+}
+
+/// A record of a v2 B-tree, and where the file has it.
+pub(crate) struct Bt2RecordPlace {
+    pub(crate) record: Vec<u8>,
+    /// Address of the node that holds it.
+    pub(crate) node: u64,
+    /// Where in the node it starts.
+    pub(crate) at: usize,
+    /// How much of the node's block is in use, its checksum last.
+    pub(crate) used: usize,
+}
+
+/// [`find_record`], and where the record is.
+pub(crate) fn find_record_place<R: BlockReader, E: From<FormatError>>(
+    header: &Bt2Header,
+    ctx: &FormatContext,
+    reader: &mut R,
+    mut compare: impl FnMut(&mut R, &[u8]) -> Result<std::cmp::Ordering, E>,
+) -> Result<Option<Bt2RecordPlace>, E> {
     use std::cmp::Ordering;
     if header.root_node_addr == UNDEF_ADDR || header.total_num_records == 0 {
         return Ok(None);
@@ -796,7 +817,23 @@ pub fn find_record<R: BlockReader, E: From<FormatError>>(
             }
         }
         if cmp == Ordering::Equal {
-            return Ok(Some(record(idx).to_vec()));
+            let used = match depth {
+                0 => 10 + records.len(),
+                _ => Bt2InternalNode::encoded_size(
+                    ctx,
+                    depth,
+                    nrec,
+                    header.record_size,
+                    geo.max_nrec_size,
+                    geo.child_total_size(depth),
+                ),
+            };
+            return Ok(Some(Bt2RecordPlace {
+                record: record(idx).to_vec(),
+                node: addr,
+                at: 6 + idx * rec,
+                used,
+            }));
         }
         let child = if cmp == Ordering::Greater {
             idx + 1

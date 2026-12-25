@@ -577,6 +577,80 @@ impl FileAllocator {
         true
     }
 
+    /// Release `len` bytes at `addr`, part of a block of `of` bytes, to the
+    /// manager the whole block belongs to.
+    pub(crate) fn free_part(&self, addr: u64, len: u64, of: u64, class: FreeSpaceClass) {
+        self.record(addr, len, self.policy.manager(class, of));
+    }
+
+    /// Where the block `[addr, addr + len)` goes when it is to hold `new_len`
+    /// bytes: to the smallest space that fits, that of the block itself
+    /// counted as free. The new block is the caller's, and so is what the old
+    /// one has outside it, to release once nothing leads there.
+    pub(crate) fn replace(&self, addr: u64, len: u64, new_len: u64, class: FreeSpaceClass) -> u64 {
+        let manager = self.policy.manager(class, len);
+        if new_len == 0 || self.policy.manager(class, new_len) != manager {
+            return self.allocate(new_len, class);
+        }
+        let align = self.draw_alignment(manager, 1);
+        let start_in = |b: &FreeBlock| b.addr.next_multiple_of(align);
+        let usable = |b: &FreeBlock| (b.addr + b.len).saturating_sub(start_in(b));
+
+        let mut list = self.free_list.lock().unwrap();
+        let at = list.partition_point(|b| b.addr < addr);
+        let mut hole = FreeBlock { addr, len, manager };
+        let mut joined = at..at;
+        if at > 0 && self.joins(&list[at - 1], &hole) {
+            joined.start = at - 1;
+            hole.addr = list[at - 1].addr;
+            hole.len += list[at - 1].len;
+        }
+        if at < list.len() && self.joins(&hole, &list[at]) {
+            joined.end = at + 1;
+            hole.len += list[at].len;
+        }
+        let hole_end = hole.addr + hole.len;
+        let start = start_in(&hole);
+        let end = start + new_len;
+        let last = hole_end == self.eof()
+            && (self.policy == SpacePolicy::Aggr || manager == FreeSpaceManager::Large);
+        let spare = (list.iter().enumerate())
+            .filter(|(i, b)| b.manager == manager && !joined.contains(i))
+            .map(|(_, b)| usable(b))
+            .filter(|&room| room >= new_len)
+            .min();
+        let here = match spare {
+            Some(room) => !last && usable(&hole) >= new_len && usable(&hole) < room,
+            None => last || usable(&hole) >= new_len,
+        };
+        // How far the space around the block goes once the file has grown.
+        let to = match self.policy {
+            SpacePolicy::Paged { page } if end > hole_end => end.next_multiple_of(page),
+            _ => end.max(hole_end),
+        };
+        let grown = |from: u64| {
+            let moved = (self.eof).compare_exchange(from, to, Ordering::AcqRel, Ordering::Acquire);
+            moved.is_ok()
+        };
+        if !here || (to > hole_end && !grown(hole_end)) {
+            drop(list);
+            return self.allocate(new_len, class);
+        }
+        // What is free around the old block and stays so around the new one.
+        let left = [(hole.addr, addr), (addr + len, to)]
+            .into_iter()
+            .flat_map(|(a, b)| [(a, b.min(start)), (a.max(end), b)])
+            .filter(|(a, b)| a < b)
+            .map(|(a, b)| FreeBlock {
+                addr: a,
+                len: b - a,
+                manager,
+            });
+        list.splice(joined, left);
+        self.publish(&list);
+        start
+    }
+
     /// Return the current end-of-file offset.
     pub fn eof(&self) -> u64 {
         self.eof.load(Ordering::Acquire)
@@ -639,6 +713,79 @@ mod tests {
             addr,
             len,
             manager: FreeSpaceManager::Metadata,
+        }
+    }
+
+    #[test]
+    fn a_replaced_block_goes_to_the_smallest_space_that_fits() {
+        let replace = |free: &[(u64, u64)], new_len| {
+            let alloc = FileAllocator::new(1000);
+            for &(addr, len) in free {
+                alloc.free(addr, len, RAW);
+            }
+            let addr = alloc.replace(500, 100, new_len, RAW);
+            (addr, alloc.free_blocks(), alloc.eof())
+        };
+        // Its own, whole or in part.
+        assert_eq!(replace(&[], 60), (500, vec![], 1000));
+        assert_eq!(replace(&[(100, 200)], 60), (500, vec![(100, 200)], 1000));
+        // Its own with a hole beside it.
+        assert_eq!(replace(&[(600, 50)], 130), (500, vec![(630, 20)], 1000));
+        assert_eq!(replace(&[(450, 50)], 130), (450, vec![], 1000));
+        // A smaller one.
+        assert_eq!(replace(&[(100, 70)], 60), (100, vec![(160, 10)], 1000));
+        // None is large enough.
+        assert_eq!(replace(&[(450, 50)], 160), (1000, vec![(450, 50)], 1160));
+
+        // At the end of the file it grows there.
+        let alloc = FileAllocator::new(600);
+        assert_eq!(alloc.replace(500, 100, 160, RAW), 500);
+        assert_eq!((alloc.free_blocks(), alloc.eof()), (vec![], 660));
+    }
+
+    /// Every byte is of one block or free, whatever was replaced.
+    #[test]
+    fn replaced_blocks_share_no_space() {
+        for policy in [SpacePolicy::Aggr, SpacePolicy::Paged { page: 512 }] {
+            for seed in 1..200 {
+                let alloc = FileAllocator::with_policy(1024, policy);
+                let mut x: u64 = seed;
+                let mut next = |n: u64| {
+                    x = x.wrapping_mul(6364136223846793005).wrapping_add(1);
+                    (x >> 33) % n
+                };
+                let mut live: Vec<(u64, u64)> = Vec::new();
+                for step in 0..80 {
+                    let most = if next(5) == 0 { 1500 } else { 200 };
+                    let len = 1 + next(most);
+                    if live.len() < 4 || next(3) == 0 {
+                        live.push((alloc.allocate(len, RAW), len));
+                    } else {
+                        let at = next(live.len() as u64) as usize;
+                        let (old, old_len) = live.swap_remove(at);
+                        if next(3) == 0 {
+                            alloc.free(old, old_len, RAW);
+                        } else {
+                            let addr = alloc.replace(old, old_len, len, RAW);
+                            live.push((addr, len));
+                            let (end, old_end) = (addr + len, old + old_len);
+                            for (from, to) in [(old, old_end.min(addr)), (old.max(end), old_end)] {
+                                if from < to {
+                                    alloc.free_part(from, to - from, old_len, RAW);
+                                }
+                            }
+                        }
+                    }
+                    let mut all = alloc.free_blocks();
+                    all.extend(&live);
+                    all.sort_unstable();
+                    let end = all.iter().fold(1024, |end, &(addr, len)| {
+                        assert_eq!(addr, end, "{policy:?}, seed {seed}, step {step}");
+                        addr + len
+                    });
+                    assert_eq!(end, alloc.eof(), "{policy:?}, seed {seed}, step {step}");
+                }
+            }
         }
     }
 

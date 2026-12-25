@@ -74,6 +74,38 @@ impl FaBlock {
         self.pages.touch(idx);
     }
 
+    /// Where entry `idx` is: the offset from the block's address and the
+    /// length of the image it shares a checksum with, and where in that image
+    /// the entry starts. `None` in a page not created yet.
+    pub(crate) fn place(
+        &self,
+        ctx: &FormatContext,
+        hdr: &FixedArrayHeader,
+        idx: usize,
+    ) -> Option<(u64, usize, usize)> {
+        let nelmts = self.filtered_elements().len().max(self.elements().len());
+        let size = usize::from(hdr.element_size);
+        match &self.pages {
+            Pages::Unpaged { .. } => {
+                let prefix = 6 + usize::from(ctx.sizeof_addr);
+                Some((0, prefix + nelmts * size + 4, prefix + idx * size))
+            }
+            Pages::Paged {
+                page_nelmts,
+                created,
+                ..
+            } => {
+                let page = idx / page_nelmts;
+                if created[page / 8] & (0x80 >> (page % 8)) == 0 {
+                    return None;
+                }
+                let first = page * page_nelmts;
+                let len = (nelmts - first).min(*page_nelmts) * size + 4;
+                Some((page_offset(ctx, hdr, page), len, (idx - first) * size))
+            }
+        }
+    }
+
     /// Whether the file lacks a change.
     pub(crate) fn is_due(&self) -> bool {
         match &self.pages {

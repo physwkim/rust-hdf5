@@ -200,6 +200,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     mod generated;
+    mod rewrites;
 
     struct TmpDir(PathBuf);
 
@@ -405,7 +406,8 @@ mod tests {
     }
 
     /// Grow the dataset `d` of `rows` rows to eight chunks and write the new
-    /// ones, then chunks of `again` with what does not compress. Returns the
+    /// ones, then chunks of `again` with what does not compress, over old ones
+    /// that nearly do not. Returns the
     /// refused closes that showed each number of rows, the rows of old chunks
     /// having been read back each time as they were or as written.
     fn rows_after_refused_closes(
@@ -420,7 +422,11 @@ mod tests {
         let made = dir.0.join("made.h5");
         let file = H5File::options().libver(LibverBound::V114).create(&made);
         let file = file.unwrap();
-        let old = noise(1, rows);
+        let mut old = noise(1, rows);
+        for chunk in old.chunks_mut(C) {
+            let n = chunk.len();
+            chunk[..n / 4].fill(1);
+        }
         let new = file.new_dataset::<u8>().shape([rows as u64]);
         let new = new.chunk(&[C as u64]).max_shape(&[None]).deflate(1);
         let new = if partial {

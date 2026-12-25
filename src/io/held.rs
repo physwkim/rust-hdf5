@@ -51,6 +51,13 @@ impl Held {
         last.map_or(0, |(at, part)| at + part.bytes.len() as u64)
     }
 
+    /// Whether what the file has in `at .. end` is not to be told: some of it
+    /// is held here, or the next write to it will be.
+    pub(super) fn keeps(&self, at: u64, end: u64) -> bool {
+        let last = self.parts.range(..end).next_back();
+        self.holding || last.is_some_and(|(start, part)| start + part.bytes.len() as u64 > at)
+    }
+
     /// Hold the writes from here on. Nothing in the file leads to any of
     /// `fresh`, parts of it in order and apart.
     pub(super) fn start(&mut self, fresh: Vec<(u64, u64)>) {

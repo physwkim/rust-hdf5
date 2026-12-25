@@ -20,7 +20,7 @@ use crate::format::chunk_index::btree_v2::{
 };
 use crate::format::chunk_index::extensible_array::{
     self as ea, EaDblkPath, EaGeometry, EaLoc, ExtensibleArrayDataBlock, ExtensibleArrayHeader,
-    ExtensibleArrayIndexBlock, ExtensibleArraySuperBlock,
+    ExtensibleArrayIndexBlock, ExtensibleArraySuperBlock, FilteredChunkEntry,
 };
 use crate::format::chunk_index::fixed_array::{
     self as fa, FixedArrayDataBlock, FixedArrayHeader, FixedArrayPagedPrefix,
@@ -47,7 +47,18 @@ impl From<(u64, u64, u32)> for ChunkRecord {
     }
 }
 
+impl From<&FilteredChunkEntry> for ChunkRecord {
+    fn from(entry: &FilteredChunkEntry) -> Self {
+        Self::from((entry.addr, entry.nbytes, entry.filter_mask))
+    }
+}
+
 impl ChunkRecord {
+    /// The record of an unfiltered chunk.
+    pub(crate) fn unfiltered(addr: u64, nbytes: u64) -> Self {
+        Self::from((addr, nbytes, 0))
+    }
+
     /// `None` for an entry at no address: a chunk is stored by its address
     /// alone, whatever size the index records with it.
     pub(crate) fn stored(self) -> Option<Self> {
