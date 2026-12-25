@@ -77,7 +77,11 @@ impl Hdf5Writer {
     /// Note the chunk at `at`, stored in `len` bytes at `addr`, for the close
     /// to move.
     pub(super) fn note_apart(&self, ds: &DatasetCell, at: ChunkAt<'_>, addr: u64, len: u64) {
-        if self.swmr_active || len == 0 {
+        // An array records an unfiltered chunk by its address alone, which is
+        // never changed in place.
+        let fixed = matches!(at, ChunkAt::Ea(_) | ChunkAt::FixedArray(_))
+            && ds.lock().filter_pipeline.is_none();
+        if self.swmr_active || len == 0 || fixed {
             return;
         }
         if let ChunkAt::Ea(slot) = at {
