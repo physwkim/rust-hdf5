@@ -25924,6 +25924,7 @@ impl Hdf5Writer {
                 }
             }
             bt2.unflushed = false;
+            ds.apart.lock().tree = true;
 
             if sync {
                 self.handle.sync_data()?;
@@ -27382,6 +27383,7 @@ impl Hdf5Writer {
             // go without the headers.
             let _ = self.remove_replaced_objects(&ds);
             if named_end > 0 {
+                *ds.apart.lock() = move_down::Apart::default();
                 continue;
             }
             let mut m = ds.lock();

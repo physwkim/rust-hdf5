@@ -22,12 +22,15 @@ fn pays(moved: u64, holes: u64) -> bool {
     moved <= MOVED_FOR_ANY.max(MOVED_PER_HOLE.saturating_mul(holes))
 }
 
-/// The chunks a close may move: the last ones that were stored, with some that
-/// have been stored anew or are gone.
+/// What a close may move of a dataset, whose index in the file is the one in
+/// memory: the chunks that were stored last, with some that have been stored
+/// anew or are gone, and the nodes of a v2 B-tree.
 #[derive(Default)]
 pub(super) struct Apart {
     runs: VecDeque<Run>,
     bytes: u64,
+    /// Whether this session laid the tree.
+    pub(super) tree: bool,
 }
 
 /// `count` chunks of `len` bytes each, stored one after the other from `addr`
@@ -167,9 +170,13 @@ impl Hdf5Writer {
         let holes = holes.iter().map(|hole| hole.end - hole.start).sum();
         let mut found = Vec::new();
         for dataset in 0..self.dataset_count() {
-            let noted = std::mem::take(&mut *self.ds(dataset).apart.lock());
+            let ds = self.ds(dataset);
+            let mut apart = ds.apart.lock();
+            let runs = std::mem::take(&mut apart.runs);
+            apart.bytes = 0;
+            drop(apart);
             let (mut count, mut bytes) = (0, 0);
-            let mut noted: Vec<_> = (noted.runs.into_iter().rev())
+            let mut noted: Vec<_> = (runs.into_iter().rev())
                 .flat_map(Run::into_chunks)
                 .take_while(|(_, block)| {
                     count += 1;
@@ -350,6 +357,9 @@ impl Hdf5Writer {
         let mut nodes = BTreeMap::new();
         for dataset in 0..self.dataset_count() {
             let ds = self.ds(dataset);
+            if !ds.apart.lock().tree {
+                continue;
+            }
             let m = ds.lock();
             if let Some(bt2) = m.btree_v2.as_ref().and_then(IndexState::allocated) {
                 let len = u64::from(bt2.index.node_size);
@@ -369,6 +379,9 @@ impl Hdf5Writer {
     /// has holes for, and return the bytes it lays.
     fn mark_nodes(&self, dataset: usize, from: u64, holes: Option<&FileAllocator>) -> u64 {
         let ds = self.ds(dataset);
+        if !ds.apart.lock().tree {
+            return 0;
+        }
         let mut m = ds.lock();
         let Some(bt2) = m.btree_v2.as_mut().and_then(IndexState::allocated_mut) else {
             return 0;

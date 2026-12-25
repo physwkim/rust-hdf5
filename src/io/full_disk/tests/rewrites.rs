@@ -524,6 +524,68 @@ fn a_refused_move_leaves_the_chunks_readable() {
     }
 }
 
+/// Where the disk refuses the index a session changed, the file keeps the one
+/// it had, with the extent and the form of the last chunk that go with it,
+/// also where the space of another dataset would have room for the new one.
+#[test]
+fn a_refused_index_is_not_written_by_a_move() {
+    const N: u64 = 40;
+    for kind in &KINDS[1..] {
+        let dir = TmpDir::new("stays");
+        let made = dir.0.join("made.h5");
+        unlimited();
+        let w = create(kind, &made);
+        let big = w.create_dataset("big", u8_type(), &[1 << 15]).unwrap();
+        w.write_dataset_raw(big, &noise(5, 1 << 15)).unwrap();
+        let i = define(&w, kind, C * N + C / 2).unwrap();
+        w.set_dont_filter_partial_chunks(i);
+        w.close().unwrap();
+        // The chunks, and the index of them all, above the headers.
+        let w = Hdf5Writer::open_append(&made).unwrap();
+        (0..=N).for_each(|c| put(&w, kind, c, &bytes(c, 0)).unwrap());
+        w.close().unwrap();
+        let mut kept = 0;
+        for room in 0.. {
+            std::fs::copy(&made, dir.file()).unwrap();
+            let w = Hdf5Writer::open_append(&dir.file()).unwrap();
+            leave(room);
+            w.delete_dataset("big").unwrap();
+            let grown = [C * (N + 8), 1];
+            let _ = w.set_dataset_extent(at(&w, "d"), &grown[..rank(kind)]);
+            let stored: Vec<bool> = (0..N + 8)
+                .map(|c| c % 9 == 0 && put(&w, kind, c, &bytes(c, 1)).is_ok())
+                .collect();
+            let closed = w.close();
+            unlimited();
+            let when = format!("{kind}, {room} blocks");
+            let r = Hdf5Reader::open(&dir.file()).unwrap_or_else(|e| panic!("{when}: {e}"));
+            let rows = r.dataset_shape("d").unwrap()[0];
+            kept += usize::from(rows == C * N + C / 2);
+            for c in 0..rows.div_ceil(C) {
+                let n = C.min(rows - c * C);
+                let (from, count) = ([c * C, 0], [n, 1]);
+                let got = r.read_slice("d", &from[..rank(kind)], &count[..rank(kind)]);
+                let got: Vec<u8> = got.unwrap_or_else(|e| panic!("{when}: chunk {c}: {e}"));
+                let is = |want: Vec<u8>, n: u64| got[..n as usize] == want[..n as usize];
+                let old = match c.cmp(&N) {
+                    std::cmp::Ordering::Less => is(bytes(c, 0), n),
+                    std::cmp::Ordering::Equal => is(bytes(c, 0), C / 2),
+                    std::cmp::Ordering::Greater => is(vec![0; C as usize], n),
+                };
+                assert!(
+                    old || stored[c as usize] && is(bytes(c, 1), n),
+                    "{when}: chunk {c} of {rows} rows"
+                );
+            }
+            if closed.is_ok() {
+                break;
+            }
+        }
+        // Only a v2 B-tree is laid anew.
+        assert_eq!(kept > 0, *kind == "bt2", "{kind}");
+    }
+}
+
 /// A chunk stored in no bytes has none for the close to move.
 #[test]
 fn a_chunk_of_no_bytes_stays_out_of_the_way() {
