@@ -129,3 +129,50 @@ fn a_power_cut_in_a_close_leaves_a_header_that_moved() {
         });
     }
 }
+
+/// The last header of the file goes, which ends it lower and leaves no hole:
+/// no chunk moves there before the file has the headers that do without it.
+#[test]
+fn a_power_cut_in_a_close_leaves_a_file_whose_last_header_went() {
+    let chunk = |c: u64, kept: usize| {
+        let mut bytes = noise(c + 1, C as usize);
+        bytes[kept..].fill(0);
+        bytes
+    };
+    for (kind, synced) in (KINDS[1..].iter()).flat_map(|&kind| [(kind, false), (kind, true)]) {
+        let dir = TmpDir::new("power");
+        let path = dir.file();
+        let w = create(kind, &path);
+        define(&w, kind, C * N).unwrap();
+        put(&w, kind, 0, &chunk(0, 900)).unwrap();
+        w.close().unwrap();
+        let w = Hdf5Writer::open_append(&path).unwrap();
+        (1..N).for_each(|c| put(&w, kind, c, &chunk(c, 900)).unwrap());
+        w.create_dataset("last", u8_type(), &[8]).unwrap();
+        w.close().unwrap();
+
+        let mut w = Hdf5Writer::open_append(&path).unwrap();
+        (4..N).for_each(|c| put(&w, kind, c, &chunk(c, 700)).unwrap());
+        match synced {
+            true => w.flush_dataset(at(&w, "d")).unwrap(),
+            false => w.flush_dataset_no_sync(at(&w, "d")).unwrap(),
+        }
+        w.delete_dataset("last").unwrap();
+        w.handle().flush().unwrap();
+        let had = std::fs::read(&path).unwrap();
+        remember();
+        w.close().unwrap();
+        let left = dir.0.join("left.h5");
+        let mut cuts = 0;
+        power_cuts(had, |file| {
+            cuts += 1;
+            let when = format!("{kind}, synced {synced}, cut {cuts}");
+            std::fs::write(&left, file).unwrap();
+            // The superblock with the lower end may come before the root that
+            // does without the header, as ever: only that.
+            if let Err(e) = Hdf5Reader::open(&left) {
+                assert!(e.to_string().contains("addr overflow"), "{when}: {e}");
+            }
+        });
+    }
+}

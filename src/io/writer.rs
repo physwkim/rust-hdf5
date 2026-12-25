@@ -27408,6 +27408,7 @@ impl Hdf5Writer {
         // A header may be laid over a block an earlier delete gave up, which
         // the file need not have taken when it was written past.
         let named = self.named_end.get();
+        let used = named.min(self.allocator.eof());
         let mut free = self.allocator.free_extents();
         free.retain(|b| b.addr < named);
         free.sort_unstable_by_key(|b| b.addr);
@@ -27453,7 +27454,9 @@ impl Hdf5Writer {
             i > 0 && end(&free[i - 1]) >= end(b)
         };
         let holes = self.allocator.free_extents();
-        self.headers_freed |= (holes.iter()).any(|b| b.addr < named && !was_free(b));
+        // What was freed at the end is no hole, but ends the file lower.
+        self.headers_freed |=
+            self.allocator.eof() < used || (holes.iter()).any(|b| b.addr < named && !was_free(b));
         Ok(())
     }
 
