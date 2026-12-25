@@ -523,3 +523,55 @@ fn a_refused_move_leaves_the_chunks_readable() {
         );
     }
 }
+
+/// Where the disk writes a block over by taking a new one, any write may be
+/// the refused one, also that of the superblock.
+#[test]
+fn a_full_copy_on_write_disk_leaves_the_chunks_readable() {
+    for kind in KINDS {
+        let dir = TmpDir::new("cow");
+        let made = dir.0.join("made.h5");
+        let n = if kind == "one" { 1 } else { 9 };
+        let w = create(kind, &made);
+        let gone = w.create_dataset("gone", u8_type(), &[3000]).unwrap();
+        w.write_dataset_raw(gone, &noise(1, 3000)).unwrap();
+        define(&w, kind, C * n).unwrap();
+        (0..n).for_each(|c| put(&w, kind, c, &bytes(c, 0)).unwrap());
+        w.close().unwrap();
+        let w = Hdf5Writer::open_append(&made).unwrap();
+        w.delete_dataset("gone").unwrap();
+        w.close().unwrap();
+        for s in 1..3 {
+            for room in 0.. {
+                let when = format!("{kind}, rewrite {s}, {room} blocks");
+                std::fs::copy(&made, dir.file()).unwrap();
+                let w = Hdf5Writer::open_append(&dir.file()).unwrap();
+                leave(room);
+                punch(0..u64::MAX);
+                write_uncached();
+                let told: Vec<bool> = (0..n)
+                    .map(|c| put(&w, kind, c, &bytes(c, s)).is_err())
+                    .collect();
+                let closed = w.close();
+                unlimited();
+                let w =
+                    Hdf5Writer::open_append(&dir.file()).unwrap_or_else(|e| panic!("{when}: {e}"));
+                let later = w.create_dataset("later", u8_type(), &[700]).unwrap();
+                w.write_dataset_raw(later, &[77; 700]).unwrap();
+                w.close().unwrap();
+                let r = Hdf5Reader::open(&dir.file()).unwrap();
+                for c in 0..n {
+                    let (from, count) = ([c * C, 0], [C, 1]);
+                    let got = r
+                        .read_slice("d", &from[..rank(kind)], &count[..rank(kind)])
+                        .unwrap_or_else(|e| panic!("{when}: chunk {c}: {e}"));
+                    let old = (closed.is_err() || told[c as usize]) && got == bytes(c, 0);
+                    assert!(old || got == bytes(c, s), "{when}: chunk {c} is lost");
+                }
+                if closed.is_ok() && !told.contains(&true) {
+                    break;
+                }
+            }
+        }
+    }
+}

@@ -106,6 +106,7 @@ use crate::io::{FileMeta, IoResult};
 mod chunk_cache;
 mod extent_held;
 mod fa_block;
+mod file_end;
 mod file_record;
 mod move_down;
 mod sieve;
@@ -3011,38 +3012,6 @@ enum Refusal {
     Stops,
     /// Goes on: the caller has no later chance to write the others.
     Passed,
-}
-
-/// Have the superblock in the file end it at `end` of where it does, and with
-/// `closed` say that no writer has it open.
-fn set_superblock_end(
-    handle: &FileHandle,
-    closed: bool,
-    end: impl FnOnce(u64) -> u64,
-) -> IoResult<()> {
-    let base = handle.base();
-    let end = |at: u64| end(at.saturating_sub(base)) + base;
-    let buf = handle.read_at_most(0, 256)?;
-    let image = if detect_superblock_version(&buf)? < SUPERBLOCK_V2 {
-        let mut sb = SuperblockV0V1::decode(&buf)?;
-        sb.end_of_file_address = end(sb.end_of_file_address);
-        if closed {
-            sb.file_consistency_flags = 0;
-        }
-        sb.encode()
-    } else {
-        let mut sb = SuperblockV2V3::decode(&buf)?;
-        sb.end_of_file_address = end(sb.end_of_file_address);
-        if closed {
-            sb.file_consistency_flags = 0;
-        }
-        sb.encode()
-    };
-    if !buf.starts_with(&image) {
-        handle.write_at(0, &image)?;
-        handle.flush()?;
-    }
-    Ok(())
 }
 
 /// The file space of chunks replaced or removed since their index was last
@@ -6518,9 +6487,9 @@ pub struct Hdf5Writer {
     new_blocks: Counter,
     /// How many of `new_blocks` the file is known to have.
     settled_blocks: Counter,
-    /// The end of what the object headers in the file name, zero while it has
-    /// none: `named_end` as the last header phase left it.
-    headers_end: u64,
+    /// What the superblock in the file states as its end, never below
+    /// `named_end` once the file has one.
+    file_end: file_end::FileEnd,
     /// Headers, links and attributes of deleted objects, which a link in the
     /// file leads to until the headers are laid out without it: overwritten
     /// before, one of them would fail every reopen of a file whose close
@@ -8074,7 +8043,7 @@ impl Hdf5Writer {
             named_end: Counter::at(superblock_size as u64),
             new_blocks: Counter::new(),
             settled_blocks: Counter::new(),
-            headers_end: 0,
+            file_end: file_end::FileEnd::at(0),
             unlinked: Lock::new(Vec::new()),
             cwfs: Slot::new(Vec::new(), &epoch),
             root_group_addr: None,
@@ -10226,7 +10195,7 @@ impl Hdf5Writer {
             named_end: Counter::at(eoa),
             new_blocks: Counter::new(),
             settled_blocks: Counter::new(),
-            headers_end: eoa,
+            file_end: file_end::FileEnd::at(eoa),
             unlinked: Lock::new(Vec::new()),
             cwfs: Slot::new(Vec::new(), &epoch),
             root_group_addr: Some(root_addr),
@@ -18510,9 +18479,8 @@ impl Hdf5Writer {
     /// End the file past what it needs, where nothing names its blocks.
     fn cut_unnamed(&self) {
         // The caller has the error that matters; the close cuts again.
-        let _ = self
-            .handle
-            .cut_past(|| self.allocator.eof().max(self.named_end.get()));
+        let needed = || (self.allocator.eof()).max(self.named_end.get());
+        let _ = (self.handle).cut_past(|| needed().max(self.file_end.kept()));
     }
 
     /// Have the file take every block written so far, for index blocks in it
@@ -18525,13 +18493,18 @@ impl Hdf5Writer {
             return Ok(());
         }
         // Under SWMR no write of a new block waits: each is in the file by now.
-        let settled = match self.swmr_active {
-            true => eof,
-            // A block taken but not written yet can lie past the file's end.
-            false => eof.min(self.handle.reach()?),
-        };
-        self.named_end.raise(settled);
+        if !self.swmr_active {
+            self.handle.flush()?;
+        }
+        self.raise_named_end(eof)?;
         self.settled_blocks.raise(written);
+        Ok(())
+    }
+
+    /// Let what is in the file name blocks up to `end`.
+    fn raise_named_end(&self, end: u64) -> IoResult<()> {
+        self.file_end.cover(&self.handle, end)?;
+        self.named_end.raise(end);
         Ok(())
     }
 
@@ -18900,7 +18873,7 @@ impl Hdf5Writer {
                 return Ok(());
             }
         }
-        if self.headers_end > 0 && ds.lock().compact.is_some() {
+        if self.file_end.stated() > 0 && ds.lock().compact.is_some() {
             ds.replaced.lock().object_bytes = 0;
             return Ok(());
         }
@@ -21033,7 +21006,7 @@ impl Hdf5Writer {
             }
         }
         // For elements in place to name.
-        if self.headers_end > 0 {
+        if self.file_end.stated() > 0 {
             self.settle_new_blocks()?;
         }
         Ok(())
@@ -27006,12 +26979,13 @@ impl Hdf5Writer {
     /// Requires that the root group has already been written (via `finalize`
     /// or `finalize_for_swmr`).
     pub fn write_superblock(&mut self, flags: u8) -> IoResult<()> {
-        self.put_superblock(flags)?;
-        self.named_end.raise(self.allocator.eof());
-        Ok(())
+        let eof = self.allocator.eof();
+        self.raise_named_end(eof)?;
+        self.put_superblock(flags, eof.max(self.file_end.stated()))
     }
 
-    fn put_superblock(&mut self, flags: u8) -> IoResult<()> {
+    /// Write the superblock, with `eof` as the end it states.
+    fn put_superblock(&mut self, flags: u8, eof: u64) -> IoResult<()> {
         self.forget_live_view();
         let root_addr = self
             .root_group_addr
@@ -27026,7 +27000,7 @@ impl Hdf5Writer {
         // sets the EOA to `stored_eof - base_addr` (H5Fsuper.c:635) and calls
         // the file truncated when `eof + base_addr < stored_eof` (:573). The
         // allocator counts in the based space, so the userblock is added back.
-        let eof = self.allocator.eof() + base;
+        let eof = eof + base;
         let version = self.superblock_version_for(flags);
         // Which of the two images is written follows the version, not the
         // generation: a classic file carrying shared messages is a version-2
@@ -27260,7 +27234,7 @@ impl Hdf5Writer {
 
         // 4. A superblock, for a close to be all the file needs if this is as
         // far as it gets.
-        self.put_superblock(0)
+        self.put_superblock(0, self.allocator.eof())
     }
 
     // ------------------------------------------------------------------
@@ -27391,19 +27365,20 @@ impl Hdf5Writer {
         // Of a block given up since it was written, past the end by now.
         self.handle.forget(eof, u64::MAX);
         self.handle.write_held(Which::Fresh)?;
+        self.raise_named_end(eof)?;
         self.handle.extend_to(eof)?;
-        if sync && self.headers_end > 0 {
+        if sync && self.file_end.stated() > 0 {
             self.handle.sync_data()?;
         }
-        self.named_end.raise(eof);
         self.handle.write_held(Which::All)?;
+        self.file_end.set(eof);
+        self.named_end.set(eof);
         // End the file where its address space ends (`H5FD_truncate`, which
         // `H5F__dest` calls on every close). Allocated-but-unwritten space at
         // the end would otherwise leave the file shorter than the end-of-file
         // address the superblock just recorded, which libhdf5 reads as a
         // truncated file.
         self.handle.set_eof(eof)?;
-        self.headers_end = eof;
         for ds in self.datasets.lock().iter() {
             ds.header_written();
         }
@@ -27416,17 +27391,17 @@ impl Hdf5Writer {
     /// list of free space goes: the session has written to some of it.
     fn leave_as_named(&mut self) {
         self.handle.drop_held();
-        if self.headers_end == 0 {
+        if self.file_end.stated() == 0 {
             return;
         }
         let end = self.named_end.get();
         // The close has its error; there is no second one to report.
         let _ = self
             .handle
-            .end_at(end)
+            .end_at(self.file_end.kept())
             .map_err(Into::into)
             .and_then(|()| self.drop_free_list(end))
-            .and_then(|()| set_superblock_end(&self.handle, true, |at| at.max(end)));
+            .and_then(|()| self.file_end.lower(&self.handle, end, true));
     }
 
     /// Have the superblock extension in the file name no free-space manager.
@@ -27482,7 +27457,7 @@ impl Hdf5Writer {
         self.close_ended_opens();
         // An index is synced ahead of what names it, which a file without
         // headers does not have.
-        let sync = sync && self.headers_end > 0;
+        let sync = sync && self.file_end.stated() > 0;
         let mut stored = self.dropped_chunks.get_mut().take().map_or(Ok(()), Err);
         for i in 0..self.dataset_count() {
             if !self.ds(i).lock().life.freed() {
@@ -27562,7 +27537,7 @@ impl Hdf5Writer {
         self.write_object_headers(&layout)?;
 
         // 5. Write superblock at offset 0.
-        self.put_superblock(0)
+        self.put_superblock(0, self.allocator.eof())
     }
 
     /// The live datasets whose headers this finalize writes: every one

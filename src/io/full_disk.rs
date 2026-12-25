@@ -22,8 +22,13 @@ struct Disk {
     files: HashMap<(u64, u64), HashSet<u64>>,
 }
 
+/// By device and inode, the blocks a file was made longer by and that were
+/// not written since: it has none there.
+type Extended = HashMap<(u64, u64), Vec<std::ops::Range<u64>>>;
+
 thread_local! {
     static DISK: RefCell<Option<Disk>> = const { RefCell::new(None) };
+    static EXTENDED: RefCell<Option<Extended>> = const { RefCell::new(None) };
     static DIRECT: Cell<bool> = const { Cell::new(false) };
     static UNCACHED: Cell<bool> = const { Cell::new(false) };
     static READS: Cell<Option<usize>> = const { Cell::new(None) };
@@ -33,7 +38,7 @@ thread_local! {
 
 /// Leave this thread's writes `blocks` more blocks than the files it writes
 /// already take. A file is known from the first write on, with a block
-/// everywhere below its end.
+/// everywhere below its end but where this thread only extended it.
 pub(crate) fn leave(blocks: usize) {
     DISK.with_borrow_mut(|d| match d {
         Some(d) => d.free = blocks,
@@ -129,15 +134,47 @@ pub(crate) fn unlimited() {
 
 fn blocks_of<'d>(disk: &'d mut Disk, file: &File) -> std::io::Result<&'d mut HashSet<u64>> {
     let meta = file.metadata()?;
-    Ok(disk
-        .files
-        .entry((meta.dev(), meta.ino()))
-        .or_insert_with(|| {
-            let blocks = 0..meta.len().div_ceil(BLOCK);
-            blocks
-                .filter(|b| !disk.holes.iter().any(|hole| hole.contains(b)))
-                .collect()
-        }))
+    let id = (meta.dev(), meta.ino());
+    Ok(disk.files.entry(id).or_insert_with(|| {
+        let mut holes = disk.holes.clone();
+        EXTENDED
+            .with_borrow(|e| holes.extend(e.iter().flat_map(|e| e.get(&id)).flatten().cloned()));
+        let blocks = 0..meta.len().div_ceil(BLOCK);
+        blocks
+            .filter(|b| !holes.iter().any(|hole| hole.contains(b)))
+            .collect()
+    }))
+}
+
+/// A writer opened `file`, which may be another one than had its inode.
+pub(super) fn opened(file: &File) {
+    EXTENDED.with_borrow_mut(|extended| {
+        if let (Some(extended), Ok(meta)) = (extended, file.metadata()) {
+            extended.remove(&(meta.dev(), meta.ino()));
+        }
+    });
+}
+
+/// `file` has blocks in `written` now, or none past its end.
+fn no_hole(file: &File, written: std::ops::Range<u64>) -> std::io::Result<()> {
+    EXTENDED.with_borrow_mut(|extended| {
+        let Some(extended) = extended else {
+            return Ok(());
+        };
+        let meta = file.metadata()?;
+        if let Some(holes) = extended.get_mut(&(meta.dev(), meta.ino())) {
+            let left = |hole: &std::ops::Range<u64>| {
+                let below = hole.start..hole.end.min(written.start);
+                [below, hole.start.max(written.end)..hole.end]
+            };
+            *holes = holes
+                .iter()
+                .flat_map(left)
+                .filter(|h| !h.is_empty())
+                .collect();
+        }
+        Ok(())
+    })
 }
 
 /// How many of the `len` bytes at `offset` the disk takes.
@@ -146,7 +183,7 @@ pub(super) fn admit(file: &File, offset: u64, len: usize) -> std::io::Result<usi
     if offset < good && offset + len as u64 > bad {
         return Err(Error::other("the write failed (test)"));
     }
-    DISK.with_borrow_mut(|disk| {
+    let fits = DISK.with_borrow_mut(|disk| {
         let Some(disk) = disk else { return Ok(len) };
         let end = offset + len as u64;
         let mut free = disk.free;
@@ -164,12 +201,25 @@ pub(super) fn admit(file: &File, offset: u64, len: usize) -> std::io::Result<usi
             held.insert(block);
         }
         disk.free = free;
-        Ok(fits)
-    })
+        Ok::<_, Error>(fits)
+    })?;
+    if fits > 0 {
+        no_hole(file, offset / BLOCK..(offset + fits as u64).div_ceil(BLOCK))?;
+    }
+    Ok(fits)
 }
 
 /// The file now ends at `len`: the blocks past it are free again.
 pub(super) fn cut(file: &File, len: u64) -> std::io::Result<()> {
+    let meta = file.metadata()?;
+    no_hole(file, len.div_ceil(BLOCK)..u64::MAX)?;
+    if meta.len() < len {
+        EXTENDED.with_borrow_mut(|extended| {
+            let holes = extended.get_or_insert_default();
+            let holes = holes.entry((meta.dev(), meta.ino())).or_default();
+            holes.push(meta.len().div_ceil(BLOCK)..len.div_ceil(BLOCK));
+        });
+    }
     DISK.with_borrow_mut(|disk| {
         let Some(disk) = disk else { return Ok(()) };
         let held = blocks_of(disk, file)?;

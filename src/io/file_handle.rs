@@ -918,6 +918,10 @@ impl FileHandle {
     /// Wrap an already-opened file. Every constructor goes through here, so
     /// every handle starts with an empty accumulator over its own descriptor.
     fn new(file: Arc<File>, writable: bool, lock_policy: FileLocking, lock_held: bool) -> Self {
+        #[cfg(all(test, unix, feature = "deflate"))]
+        if writable {
+            full_disk::opened(&file);
+        }
         Self {
             file,
             source: ReadSource::Pread,
@@ -1266,6 +1270,33 @@ impl FileHandle {
     /// bytes, unless every write is held back from it.
     pub(crate) fn write_through(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
         self.write(offset, data, false)
+    }
+
+    /// Write `data` over what the file has at `offset`, or refused, leave it as
+    /// it was; what is held back to go there stays held.
+    pub(crate) fn write_under_held(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        let had = self.read_under_held(offset, data.len())?;
+        let at = self.abs(offset)?;
+        let _admitted = self.failure.admit()?;
+        pwrite_all(&self.file, at, data).inspect_err(|_| {
+            // Refused where that was at once, so is this one.
+            let _ = pwrite_all(&self.file, at, &had);
+        })
+    }
+
+    /// Up to `max_len` bytes at `offset` as the file has them, whatever is held
+    /// back to go over them.
+    pub(crate) fn read_under_held(&self, offset: u64, max_len: usize) -> std::io::Result<Vec<u8>> {
+        let at = self.abs(offset)?;
+        {
+            let _admitted = self.failure.admit()?;
+            let end = at.saturating_add(max_len as u64);
+            (self.pending).with(|w| w.accum.make_way(&self.file, at, end))?;
+        }
+        let zeros = self.alloc.zero_fills();
+        read_new(max_len, |buf| {
+            (self.source).read_into(&self.file, at, buf, ReadDst::Fresh, zeros)
+        })
     }
 
     /// Read `len` bytes at `offset` as the file has them, once what waits to
@@ -1904,12 +1935,6 @@ impl FileHandle {
             set_len(&self.file, want)?;
         }
         Ok(())
-    }
-
-    /// Write out the accumulator, and how far the file then reaches.
-    pub(crate) fn reach(&self) -> std::io::Result<u64> {
-        self.flush()?;
-        Ok(self.file.metadata()?.len().saturating_sub(self.base))
     }
 
     /// Drop what waits to be written of the `len` bytes at `offset`, a block

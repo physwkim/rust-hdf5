@@ -93,7 +93,7 @@ impl Hdf5Writer {
             }
         }
         let end = self.allocator.eof();
-        if end >= self.headers_end {
+        if end >= self.file_end.stated() {
             return Ok(());
         }
         // The superblock may not end the file below a block a record in it
@@ -102,13 +102,11 @@ impl Hdf5Writer {
             true => self.handle.sync_data(),
             false => self.handle.flush(),
         };
-        if settled.is_err() || set_superblock_end(&self.handle, true, |_| end).is_err() {
-            self.allocator.raise_eof(self.headers_end);
-            return Ok(settled?);
+        if settled.is_err() || self.file_end.lower(&self.handle, end, false).is_err() {
+            self.allocator.raise_eof(self.file_end.stated());
         }
-        self.handle.set_eof(end)?;
-        self.headers_end = end;
-        Ok(())
+        self.named_end.set(self.file_end.stated());
+        Ok(settled?)
     }
 
     /// The chunks noted, by where they lie: no two at the same place, but some
@@ -171,28 +169,23 @@ impl Hdf5Writer {
     /// so do the nodes.
     fn slide_chunks(&mut self, chunks: &mut Vec<Movable>) -> IoResult<()> {
         let nodes = self.last_nodes();
-        let (lowest, room) = loop {
+        let lowest = loop {
             let (lowest, gains) = self.slide_from(chunks, &nodes);
             if !gains {
                 return Ok(());
             }
-            let mut room = 0;
             let mut gone = None;
             for (i, chunk) in chunks.iter().enumerate().skip(lowest) {
                 if self.where_indexed(chunk)?.is_none() {
                     gone = Some(i);
                     break;
                 }
-                room = room.max(chunk.block.end - chunk.block.start);
             }
             match gone {
                 Some(i) => drop(chunks.remove(i)),
-                None => break (lowest, room),
+                None => break lowest,
             }
         };
-        if room > 0 {
-            self.raise_end(room)?;
-        }
         for chunk in &mut chunks[lowest..] {
             if self.move_chunk(chunk, To::End)? && self.holes_for(chunk) > 0 {
                 self.move_chunk(chunk, To::Hole)?;
@@ -200,9 +193,7 @@ impl Hdf5Writer {
         }
         chunks.sort_unstable_by_key(|chunk| chunk.block.start);
         for dataset in 0..self.dataset_count() {
-            let moving = self.mark_nodes(dataset, nodes.start, None);
-            if moving > 0 {
-                self.raise_end(moving)?;
+            if self.mark_nodes(dataset, nodes.start, None) > 0 {
                 self.flush_index(dataset, false)?;
             }
         }
@@ -235,15 +226,6 @@ impl Hdf5Writer {
                 return (lowest, gains);
             }
         }
-    }
-
-    /// Let the superblock end the file `room` bytes above its blocks: a record
-    /// in the file may name them only once it does.
-    fn raise_end(&mut self, room: u64) -> IoResult<()> {
-        let end = self.headers_end.max(self.allocator.eof() + room);
-        set_superblock_end(&self.handle, true, |at| at.max(end))?;
-        self.headers_end = end;
-        Ok(())
     }
 
     /// How many chunks of the size of `chunk` the holes have room for.
