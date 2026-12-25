@@ -537,6 +537,46 @@ pub(crate) fn load_superblock_v2v3(handle: &FileHandle) -> IoResult<SuperblockV2
     handle.load_metadata(|| Ok(SuperblockV2V3::decode(&handle.read_at_most(0, 256)?)?))
 }
 
+/// The superblock `load` reads, with `handle` held to the end of allocation
+/// it states: its version, `end_of_file_address` and `base_address` are what
+/// `end` gives.
+///
+/// A writer that closes the file states a lower end and cuts the file there
+/// next, so a file shorter than the end read is truncated only if its
+/// superblock still states that end.
+fn load_bound<S>(
+    handle: &mut FileHandle,
+    intent: ReadIntent,
+    load: impl Fn(&FileHandle) -> IoResult<S>,
+    end: impl Fn(&S) -> (u8, u64, u64),
+) -> IoResult<S> {
+    let mut refused = None;
+    loop {
+        let sb = load(handle)?;
+        let (version, end_of_file, base) = end(&sb);
+        let eoa = handle.stored_eoa(end_of_file, base);
+        match intent.bind(handle, version, eoa) {
+            Ok(()) => return Ok(sb),
+            Err(e) if refused == Some(eoa) => return Err(e),
+            Err(_) => refused = Some(eoa),
+        }
+        handle.refresh_read_source();
+    }
+}
+
+fn load_bound_v2v3(handle: &mut FileHandle, intent: ReadIntent) -> IoResult<SuperblockV2V3> {
+    load_bound(handle, intent, load_superblock_v2v3, |sb| {
+        (sb.version, sb.end_of_file_address, sb.base_address)
+    })
+}
+
+fn load_bound_v0v1(handle: &mut FileHandle, intent: ReadIntent) -> IoResult<SuperblockV0V1> {
+    let load = |handle: &FileHandle| Ok(SuperblockV0V1::decode(&handle.read_at_most(0, 1024)?)?);
+    load_bound(handle, intent, load, |sb| {
+        (sb.version, sb.end_of_file_address, sb.base_address)
+    })
+}
+
 /// A virtual dataset's source opened for a read
 /// ([`Hdf5Reader::open_source`]): the reader holding it, its place in that
 /// reader's catalog, and the view it is read through.
@@ -5550,7 +5590,7 @@ impl Hdf5Reader {
             intent,
         };
         let mut reader = match version {
-            0 | 1 => Self::open_v0v1(handle, &sb_buf, origin)?,
+            0 | 1 => Self::open_v0v1(handle, origin)?,
             2 | 3 => Self::open_v2v3(handle, origin)?,
             v => {
                 return Err(crate::io::IoError::Format(
@@ -5769,9 +5809,7 @@ impl Hdf5Reader {
 
     /// Open a file with v2/v3 superblock (existing code path).
     fn open_v2v3(mut handle: FileHandle, origin: Origin) -> IoResult<Self> {
-        let sb = load_superblock_v2v3(&handle)?;
-        let eoa = handle.stored_eoa(sb.end_of_file_address, sb.base_address);
-        origin.intent.bind(&mut handle, sb.version, eoa)?;
+        let sb = load_bound_v2v3(&mut handle, origin.intent)?;
 
         let ctx = FormatContext {
             sizeof_addr: sb.sizeof_offsets,
@@ -5854,10 +5892,8 @@ impl Hdf5Reader {
     }
 
     /// Open a file with v0/v1 superblock (legacy format).
-    fn open_v0v1(mut handle: FileHandle, sb_buf: &[u8], origin: Origin) -> IoResult<Self> {
-        let sb = SuperblockV0V1::decode(sb_buf)?;
-        let eoa = handle.stored_eoa(sb.end_of_file_address, sb.base_address);
-        origin.intent.bind(&mut handle, sb.version, eoa)?;
+    fn open_v0v1(mut handle: FileHandle, origin: Origin) -> IoResult<Self> {
+        let sb = load_bound_v0v1(&mut handle, origin.intent)?;
 
         let ctx = FormatContext {
             sizeof_addr: sb.sizeof_offsets,
@@ -9660,11 +9696,7 @@ impl Hdf5Reader {
 
         // Re-read superblock to get latest EOF and root group address.
         // Only v2/v3 superblocks support SWMR refresh.
-        let sb = load_superblock_v2v3(&self.handle)?;
-        let eoa = self
-            .handle
-            .stored_eoa(sb.end_of_file_address, sb.base_address);
-        self.intent.bind(&mut self.handle, sb.version, eoa)?;
+        let sb = load_bound_v2v3(&mut self.handle, self.intent)?;
 
         let ctx = FormatContext {
             sizeof_addr: sb.sizeof_offsets,
@@ -11265,6 +11297,26 @@ fn metadata_block_read_failed(offset: u64, e: std::io::Error) -> crate::format::
 mod tests {
     use super::*;
     use std::io::Write;
+
+    /// A close states a lower end, then cuts the file there: a superblock read
+    /// before that is read again, and only one that still states an end past
+    /// the file is of a truncated one.
+    #[test]
+    fn a_superblock_read_before_the_file_is_cut_is_read_again() {
+        let path = std::env::temp_dir().join(format!("hdf5_bound_{}.h5", std::process::id()));
+        std::fs::write(&path, [0; 1000]).unwrap();
+        let open = |ends: &[u64]| {
+            let mut handle = FileHandle::open_read(&path).unwrap();
+            let left = std::cell::RefCell::new(ends.iter());
+            let load = |_: &FileHandle| Ok(*left.borrow_mut().next().expect("no read more"));
+            load_bound(&mut handle, ReadIntent::Read, load, |&end| (2, end, 0))
+        };
+        assert_eq!(open(&[1000]).unwrap(), 1000);
+        assert_eq!(open(&[3000, 1000]).unwrap(), 1000);
+        assert_eq!(open(&[3000, 2000, 1000]).unwrap(), 1000);
+        assert!(open(&[3000, 3000]).is_err());
+        std::fs::remove_file(&path).unwrap();
+    }
 
     #[test]
     fn a_tiled_fill_repeats_the_fill_value_and_truncates_the_last_copy() {

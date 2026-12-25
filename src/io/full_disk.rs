@@ -361,6 +361,7 @@ mod tests {
     use crate::swmr::SwmrFileWriter;
     use std::path::{Path, PathBuf};
 
+    mod file_length;
     mod freed;
     mod generated;
     mod power_cut;

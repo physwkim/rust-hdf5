@@ -113,6 +113,7 @@ mod sieve;
 
 use extent_held::clip;
 use fa_block::FaBlock;
+use file_end::Session;
 use file_record::{has_checksum, outside, FileRecord, OnFile};
 
 /// On-disk size in bytes of a fixed-array data block, for the layout (paged or
@@ -18624,9 +18625,8 @@ impl Hdf5Writer {
 
     /// End the file past what it needs, where nothing names its blocks.
     fn cut_unnamed(&self) {
-        // The caller has the error that matters; the close cuts again.
         let needed = || (self.allocator.eof()).max(self.named_end.get());
-        let _ = (self.handle).cut_past(|| needed().max(self.file_end.kept()));
+        self.file_end.cut_past(&self.handle, needed);
     }
 
     /// Have the file take every block written so far, for index blocks in it
@@ -18658,6 +18658,8 @@ impl Hdf5Writer {
 
     /// Write `bytes` over a block just taken, which nothing names yet.
     fn write_new(&self, addr: u64, bytes: &[u8]) -> IoResult<()> {
+        let end = addr + bytes.len() as u64;
+        self.file_end.make_room(&self.handle, end);
         self.handle.write_at(addr, bytes)?;
         self.new_blocks.bump();
         Ok(())
@@ -25957,11 +25959,6 @@ impl Hdf5Writer {
     }
 
     /// Flush a chunked dataset's index structures, syncing only if `sync`.
-    ///
-    /// `finalize` threads its own durability choice here so that a
-    /// [`close_in_place`](Self::close_in_place) without `sync` skips this per-dataset
-    /// `sync_data` too — otherwise gating only the final `sync_all` would
-    /// leave one `fdatasync` per indexed dataset and defeat the fast close.
     fn flush_dataset_synced(&self, index: usize, sync: bool) -> IoResult<()> {
         self.write_whole_index(index, sync)?;
         self.settle_objects(&self.ds(index))
@@ -27087,10 +27084,14 @@ impl Hdf5Writer {
             return ended;
         }
         self.forget_live_view();
+        self.file_end.enter(Session::Closing { sync });
         let stored = match self.is_open() {
-            true => self.store_content(sync),
+            true => self.store_content(),
             false => Ok(()),
         };
+        if stored.is_err() {
+            self.file_end.enter(Session::Open);
+        }
         let closed = stored.and_then(|()| self.close_content(sync));
         closed.map_err(|e| self.refuse_close(e))
     }
@@ -27225,7 +27226,10 @@ impl Hdf5Writer {
     pub fn write_superblock(&mut self, flags: u8) -> IoResult<()> {
         let eof = self.allocator.eof();
         self.raise_named_end(eof)?;
-        self.put_superblock(flags, eof.max(self.file_end.stated()))
+        let end = eof.max(self.file_end.stated());
+        self.put_superblock(flags, end)?;
+        self.file_end.set(end);
+        Ok(())
     }
 
     /// Write the superblock, with `eof` as the end it states.
@@ -27391,6 +27395,7 @@ impl Hdf5Writer {
         // index (see `swmr_active`).
         self.swmr_active = true;
         self.file_end.cut(&self.handle)?;
+        self.file_end.enter(Session::Swmr);
         // Last, as `H5F__start_swmr_write` unlocks last: a reader the lock
         // let in finds the SWMR superblock. Released, not downgraded: a
         // shared `LockFileEx` lock would refuse this writer's own writes.
@@ -27503,8 +27508,9 @@ impl Hdf5Writer {
         if let Some(ended) = self.ended() {
             return ended;
         }
+        self.file_end.enter(Session::Closing { sync });
         let stored = match self.is_open() {
-            true => self.store_content(sync),
+            true => self.store_content(),
             false => Ok(()),
         };
         let closed = self.close_content(sync).map_err(|e| self.fail(e));
@@ -27625,8 +27631,10 @@ impl Hdf5Writer {
         // Of a block given up since it was written, past the end by now.
         self.handle.forget(eof, u64::MAX);
         self.handle.write_held(Which::Fresh)?;
-        self.raise_named_end(eof)?;
+        self.drop_free_list(eof)?;
         self.handle.extend_to(eof)?;
+        self.file_end.cover(&self.handle, eof)?;
+        self.named_end.raise(eof);
         if sync && self.file_end.stated() > 0 {
             self.handle.sync_data()?;
         }
@@ -27728,15 +27736,12 @@ impl Hdf5Writer {
 
     /// Write out what the session holds of its datasets. Each one's, whatever
     /// the others did; the first failure is returned.
-    fn store_content(&mut self, sync: bool) -> IoResult<()> {
+    fn store_content(&mut self) -> IoResult<()> {
         self.close_ended_opens();
-        // An index is synced ahead of what names it, which a file without
-        // headers does not have.
-        let sync = sync && self.file_end.stated() > 0;
         let mut stored = self.dropped_chunks.get_mut().take().map_or(Ok(()), Err);
         for i in 0..self.dataset_count() {
             if !self.ds(i).lock().life.freed() {
-                stored = stored.and(self.store_dataset(i, sync));
+                stored = stored.and(self.store_dataset(i));
             }
         }
         stored.and(self.handle.flush().map_err(Into::into))
@@ -27745,15 +27750,14 @@ impl Hdf5Writer {
     /// Write out what the session holds of dataset `index`: a change begun
     /// and refused, without which its chunks have no place, then the appended
     /// rows and cached chunks that fit, then the index naming them.
-    fn store_dataset(&mut self, index: usize, sync: bool) -> IoResult<()> {
+    fn store_dataset(&mut self, index: usize) -> IoResult<()> {
         let ds = self.ds(index);
         self.finish_steps(&ds)?;
         let chunks = (self.flush_append_buffer(index)).and(self.flush_chunk_cache(index));
-        // A clean index is not synced on its own: the closing `sync_all`
-        // covers it.
+        // The headers naming it wait for a sync of their own.
         let unflushed = ds.lock().index_unflushed() == Some(true);
         let stored = chunks.and(match unflushed {
-            true => self.flush_dataset_synced(index, sync),
+            true => self.flush_dataset_synced(index, false),
             false => Ok(()),
         });
         stored.and_then(|()| self.finish_begun(&ds))

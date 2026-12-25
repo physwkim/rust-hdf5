@@ -486,8 +486,10 @@ fn a_refused_move_leaves_the_chunks_readable() {
                 let (from, count) = ([c * C, 0], [C, 1]);
                 let got = r.read_slice("d", &from[..rank(kind)], &count[..rank(kind)]);
                 let got = got.unwrap_or_else(|e| panic!("{when}: chunk {c}: {e}"));
+                // What is refilled was cut off before.
+                let gone = refill && got.iter().all(|&b| b == 0);
                 assert!(
-                    got == chunk(c, 1) || refused && got == chunk(c, 0),
+                    got == chunk(c, 1) || refused && (gone || got == chunk(c, 0)),
                     "{when}: chunk {c}"
                 );
             }

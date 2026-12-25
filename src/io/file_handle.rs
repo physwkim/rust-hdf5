@@ -2068,13 +2068,14 @@ impl FileHandle {
     /// End the file at `end` if it goes on past it. `end` is asked for with
     /// no write under way and none starting, so where each write is to space
     /// allocated before, the end of allocation is past every byte written.
-    pub(crate) fn cut_past(&self, end: impl FnOnce() -> u64) -> std::io::Result<()> {
+    pub(crate) fn cut_past(&self, end: impl FnOnce() -> u64) -> std::io::Result<u64> {
         let _held = self.failure.hold_writes()?;
-        let end = self.abs(end())?;
-        if self.file.metadata()?.len() > end {
-            set_len(&self.file, end)?;
+        let end = end();
+        let want = self.abs(end)?;
+        if self.file.metadata()?.len() > want {
+            set_len(&self.file, want)?;
         }
-        Ok(())
+        Ok(end)
     }
 }
 

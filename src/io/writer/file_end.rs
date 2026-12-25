@@ -3,12 +3,17 @@
 //! a block past it, the file is made longer and the superblock says so: where
 //! the disk writes the superblock over by taking a new block, a later write of
 //! it may be refused.
+//!
+//! libhdf5 asks for the length first and reads the superblock after it, so a
+//! file that takes both between the two is refused as truncated. The file is
+//! therefore made longer well before the superblock says so. A power cut can
+//! do the same, so a close that syncs has the length on the disk first.
 
 use super::*;
 
-/// How far past what is needed the end is stated, for the blocks to come. The
-/// close states where the file ends.
-const AHEAD: u64 = 256 << 10;
+/// How far the blocks written go between two times the file is made longer: as
+/// far as the file has come, within these.
+const STEP: std::ops::RangeInclusive<u64> = 256 << 10..=16 << 20;
 
 pub(super) struct FileEnd {
     /// What the superblock states, zero while the file has none.
@@ -16,7 +21,32 @@ pub(super) struct FileEnd {
     /// The highest end one that may still reach the disk states: the file is
     /// not cut below.
     kept: Counter,
-    stating: Lock<()>,
+    /// The file is made longer before a block that ends past this is written.
+    due: Counter,
+    ahead: Lock<Ahead>,
+}
+
+/// How long the file was made for blocks to come.
+struct Ahead {
+    now: u64,
+    /// The length it had until then, for a step at least.
+    before: u64,
+    /// What a sync since has put on the disk of that.
+    synced: u64,
+    session: Session,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Session {
+    Open,
+    /// No blocks come but those of the close: no end is stated that it has to
+    /// lower again, for a reader to see just before the file is cut there.
+    Closing {
+        sync: bool,
+    },
+    /// Its readers follow addresses past the end, so only what they are to
+    /// find is written, in the order issued: `write_superblock` states it.
+    Swmr,
 }
 
 impl FileEnd {
@@ -24,7 +54,13 @@ impl FileEnd {
         FileEnd {
             stated: Counter::at(stated),
             kept: Counter::at(stated),
-            stating: Lock::new(()),
+            due: Counter::at(stated),
+            ahead: Lock::new(Ahead {
+                now: stated,
+                before: stated,
+                synced: 0,
+                session: Session::Open,
+            }),
         }
     }
 
@@ -42,28 +78,81 @@ impl FileEnd {
         self.stated.set(end);
     }
 
+    /// A new block that ends at `end` is about to be written.
+    pub(super) fn make_room(&self, handle: &FileHandle, end: u64) {
+        if self.stated() > 0 && end > self.due.get() {
+            self.lengthen(handle, &mut self.ahead.lock(), end);
+        }
+    }
+
+    /// Refused, the file is made as long as it must be when that is stated.
+    fn lengthen(&self, handle: &FileHandle, ahead: &mut Ahead, end: u64) {
+        if end <= self.due.get() {
+            return;
+        }
+        let step = end.clamp(*STEP.start(), *STEP.end());
+        let now = end.saturating_add(2 * step);
+        if handle.extend_to(now).is_ok() {
+            ahead.before = std::mem::replace(&mut ahead.now, now);
+        }
+        self.due.set(end.saturating_add(step));
+    }
+
     /// Have the superblock, if the file has one, state `end` or more.
     pub(super) fn cover(&self, handle: &FileHandle, end: u64) -> IoResult<()> {
         if self.stated() == 0 || end <= self.stated() {
             return Ok(());
         }
-        let _stating = self.stating.lock();
+        let mut ahead = self.ahead.lock();
         if end <= self.stated() {
             return Ok(());
         }
-        let raise = |to: u64| {
-            let kept = self.kept();
-            self.kept.raise(to);
-            if let Err(refused) = handle.extend_to(to) {
-                self.kept.set(kept);
-                return Err(refused.into());
+        match ahead.session {
+            Session::Open => {}
+            Session::Closing { sync } => {
+                if sync && end > ahead.synced {
+                    Self::sync(handle, &mut ahead, end)?;
+                }
+                return self.raise(handle, end);
             }
-            // Refused, it may still have reached the file in part.
-            write_end(handle, to, false)?;
-            self.stated.raise(to);
-            Ok(())
-        };
-        raise(end.saturating_add(AHEAD)).or_else(|_: crate::io::IoError| raise(end))
+            Session::Swmr => {
+                self.kept.raise(end);
+                return Ok(());
+            }
+        }
+        self.lengthen(handle, &mut ahead, end);
+        let long = [ahead.before, ahead.now].into_iter().find(|&l| end <= l);
+        self.raise(handle, long.unwrap_or(end))
+            .or_else(|_| self.raise(handle, end))
+    }
+
+    pub(super) fn enter(&self, session: Session) {
+        let mut ahead = self.ahead.lock();
+        ahead.session = session;
+        if session == Session::Swmr {
+            self.due.set(u64::MAX);
+        }
+    }
+
+    /// Have what was written on the disk, and the file as long as it was made.
+    fn sync(handle: &FileHandle, ahead: &mut Ahead, end: u64) -> IoResult<()> {
+        handle.extend_to(end.max(ahead.now))?;
+        handle.sync_data()?;
+        ahead.synced = end.max(ahead.now);
+        Ok(())
+    }
+
+    fn raise(&self, handle: &FileHandle, to: u64) -> IoResult<()> {
+        let kept = self.kept();
+        self.kept.raise(to);
+        if let Err(refused) = handle.extend_to(to) {
+            self.kept.set(kept);
+            return Err(refused.into());
+        }
+        // Refused, it may still have reached the file in part.
+        write_end(handle, to, false)?;
+        self.stated.raise(to);
+        Ok(())
     }
 
     /// Have the superblock state `end`, which the file reaches. `closed` says
@@ -78,9 +167,27 @@ impl FileEnd {
     /// close. That one is on the disk by now, if the caller wants it there at
     /// all: a power cut may leave the file longer, not shorter.
     pub(super) fn cut(&self, handle: &FileHandle) -> IoResult<()> {
+        let mut ahead = self.ahead.lock();
         handle.set_eof(self.stated())?;
         self.kept.set(self.stated());
+        self.ends_at(&mut ahead, self.stated());
         Ok(())
+    }
+
+    /// End the file past what it needs, which `needed` is asked for with no
+    /// write under way.
+    pub(super) fn cut_past(&self, handle: &FileHandle, needed: impl Fn() -> u64) {
+        let mut ahead = self.ahead.lock();
+        // The caller has the error that matters; the close cuts again.
+        if let Ok(end) = handle.cut_past(|| needed().max(self.kept())) {
+            self.ends_at(&mut ahead, end);
+        }
+    }
+
+    fn ends_at(&self, ahead: &mut Ahead, end: u64) {
+        (ahead.now, ahead.before) = (end, end);
+        ahead.synced = ahead.synced.min(end);
+        self.due.set(end);
     }
 }
 
@@ -129,7 +236,7 @@ mod tests {
         w.file_end
             .cover(&w.handle, had.end_of_file_address + 1)
             .unwrap();
-        had.end_of_file_address += 1 + AHEAD;
+        had.end_of_file_address += 1 + 2 * STEP.start();
         assert_eq!(in_file().encode(), had.encode());
         w.handle.drop_held();
         drop(w);
