@@ -116,11 +116,15 @@ impl FileRecord {
         if !self.summed {
             return from..to;
         }
-        let sum_at = self.bytes.len() - 4;
-        let sum = checksum_metadata(&self.bytes[..sum_at]);
-        self.bytes[sum_at..].copy_from_slice(&sum.to_le_bytes());
+        set_checksum(&mut self.bytes);
         from..self.bytes.len()
     }
+}
+
+/// End `block` with the checksum of what is before that.
+fn set_checksum(block: &mut [u8]) {
+    let (summed, sum) = block.split_at_mut(block.len() - 4);
+    sum.copy_from_slice(&checksum_metadata(summed).to_le_bytes());
 }
 
 /// Reads what the file has, as [`FileHandle::read_on_file`] does.
@@ -252,6 +256,34 @@ impl Hdf5Writer {
     /// The record of its chunk in the layout message of the header the file
     /// has of the single-chunk dataset `m`; `None` where it has no header.
     fn layout_in_file(&self, m: &DatasetInfo) -> IoResult<Option<FileRecord>> {
+        let sa = usize::from(self.ctx.sizeof_addr);
+        let ss = usize::from(self.ctx.sizeof_size);
+        // The stored size and the mask of a filtered one, and the address.
+        let form_len = m.filter_pipeline.as_ref().map_or(0, |_| ss + 4);
+        let Some((at, bytes, record)) = self.layout_end_in_file(m, form_len + sa)? else {
+            return Ok(None);
+        };
+        Ok(Some(FileRecord {
+            at,
+            summed: has_checksum(&bytes),
+            bytes,
+            addr: record + form_len,
+            stored: (form_len > 0).then_some(StoredForm {
+                size: record,
+                size_len: ss,
+                mask: record + ss,
+            }),
+        }))
+    }
+
+    /// The block of the header the file has of `m` with its layout message:
+    /// where it is, its bytes, and where in them the last `len` bytes of the
+    /// message are; `None` where the file has no header of it.
+    fn layout_end_in_file(
+        &self,
+        m: &DatasetInfo,
+        len: usize,
+    ) -> IoResult<Option<(u64, Vec<u8>, usize)>> {
         let header = m.obj_header_addr;
         let blocks = self.on_disk.lock().get(&header).map(|h| h.blocks.clone());
         let blocks = match blocks {
@@ -266,13 +298,8 @@ impl Hdf5Writer {
         let mut chunks = (blocks.iter())
             .map(|&(at, len)| self.handle.read_on_file(at, len))
             .collect::<Result<Vec<_>, _>>()?;
-        let sa = usize::from(self.ctx.sizeof_addr);
-        let ss = usize::from(self.ctx.sizeof_size);
-        // The message ends with the chunk's record: the stored size and the
-        // mask of a filtered one, and the address.
-        let form_len = m.filter_pipeline.as_ref().map_or(0, |_| ss + 4);
         let head = m.layout_message().encode(&self.ctx);
-        let head = &head[..head.len() - form_len - sa];
+        let head = &head[..head.len() - len];
         let place = find_message(&chunks, MSG_DATA_LAYOUT)
             .filter(|(chunk, body)| chunks[*chunk][body.clone()].starts_with(head));
         let Some((chunk, body)) = place else {
@@ -280,22 +307,44 @@ impl Hdf5Writer {
                 "the header at {header} has another layout message"
             )));
         };
-        let bytes = chunks.swap_remove(chunk);
-        let record = body.start + head.len();
-        if body.end < record + form_len + sa {
+        let end = body.start + head.len();
+        if body.end < end + len {
             return Err(FormatError::InvalidData("layout message cut short".into()).into());
         }
-        Ok(Some(FileRecord {
-            at: blocks[chunk].0,
-            summed: has_checksum(&bytes),
-            bytes,
-            addr: record + form_len,
-            stored: (form_len > 0).then_some(StoredForm {
-                size: record,
-                size_len: ss,
-                mask: record + ss,
-            }),
-        }))
+        Ok(Some((blocks[chunk].0, chunks.swap_remove(chunk), end)))
+    }
+
+    /// Have the header the file has of the compact dataset `ds` hold the
+    /// elements as they are now. Returns whether nothing in the file holds
+    /// others.
+    pub(super) fn store_compact(&self, ds: &DatasetCell) -> bool {
+        let m = ds.lock();
+        let Some(elements) = &m.compact else {
+            return true;
+        };
+        let (at, mut bytes, start) = match self.layout_end_in_file(&m, elements.len()) {
+            Ok(Some(found)) => found,
+            Ok(None) => return true,
+            Err(_) => return false,
+        };
+        if self.settle_new_blocks().is_err() {
+            return false;
+        }
+        let had = bytes[start..].to_vec();
+        let mut end = start + elements.len();
+        bytes[start..end].copy_from_slice(elements);
+        if has_checksum(&bytes) {
+            end = bytes.len();
+            set_checksum(&mut bytes);
+        }
+        let at = at + start as u64;
+        self.handle.fence();
+        let written = self.handle.write_through(at, &bytes[start..end]);
+        if written.is_err() {
+            // Refused at once, so is this one.
+            let _ = self.handle.write_through(at, &had[..end - start]);
+        }
+        written.is_ok()
     }
 
     /// Have the single-chunk dataset `m` name the block its header in the file

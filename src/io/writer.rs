@@ -18907,6 +18907,12 @@ impl Hdf5Writer {
     /// names a block that is replaced.
     fn remove_replaced_objects(&self, ds: &DatasetCell) -> IoResult<()> {
         let stored = ds.cache().all_stored();
+        self.remove_given_up(ds, stored)
+    }
+
+    /// Remove the heap objects `ds` has given up: those nothing in the file
+    /// ever named, and where all its elements are `stored`, the others.
+    fn remove_given_up(&self, ds: &DatasetCell, stored: bool) -> IoResult<()> {
         let objects = {
             let mut replaced = ds.replaced.lock();
             let mut objects = std::mem::take(&mut replaced.unnamed);
@@ -18951,11 +18957,10 @@ impl Hdf5Writer {
                 return Ok(());
             }
         }
-        if self.file_end.stated() > 0 && ds.lock().compact.is_some() {
-            ds.replaced.lock().object_bytes = 0;
-            return Ok(());
+        match self.file_end.stated() > 0 && ds.lock().compact.is_some() {
+            true => self.remove_given_up(ds, false),
+            false => self.remove_replaced_objects(ds),
         }
-        self.remove_replaced_objects(ds)
     }
 
     /// Remove the heap objects `ds` has given up where they can go, and have
@@ -18964,12 +18969,48 @@ impl Hdf5Writer {
     fn bound_objects(&self, ds: &DatasetCell) -> IoResult<()> {
         self.settle_objects(ds)?;
         if ds.replaced.lock().object_bytes > self.most_replaced() {
-            // A chunk refused waits; the index is as in `bound_replaced`.
-            self.store_cache(ds.index).failed()?;
-            let _ = self.write_whole_index(ds.index, false);
-            self.settle_objects(ds)?;
+            self.free_objects(ds)?;
         }
         Ok(())
+    }
+
+    /// Write the chunks and the index that hold back the heap objects `ds` has
+    /// given up, and remove those.
+    fn free_objects(&self, ds: &DatasetCell) -> IoResult<()> {
+        if ds.lock().compact.is_some() {
+            if !self.store_compact(ds) {
+                return Ok(());
+            }
+            ds.replaced.lock().fresh.clear();
+            return self.remove_given_up(ds, true);
+        }
+        // A chunk refused waits; the index is as in `bound_replaced`.
+        self.store_cache(ds.index).failed()?;
+        let _ = self.write_whole_index(ds.index, false);
+        self.settle_objects(ds)
+    }
+
+    /// Where the listed collections have no room for `items`, give them that
+    /// of the objects `ds` has given up before the heap takes more of the
+    /// file: a collection left empty at the close is a hole no later session
+    /// knows. An index is written for no less than a byte to each chunk in it.
+    fn reuse_objects(&self, ds: &DatasetCell, items: &[&[u8]]) -> IoResult<()> {
+        use crate::format::global_heap::{GlobalHeapCollection, GCOL_MIN_SIZE};
+
+        let given_up = ds.replaced.lock().object_bytes;
+        if given_up < GCOL_MIN_SIZE as u64 {
+            return Ok(());
+        }
+        let size = |len| GlobalHeapCollection::object_disk_size(&self.ctx, len);
+        let largest = items.iter().map(|item| size(item.len())).max();
+        let largest = largest.unwrap_or(0) + size(0);
+        let need: usize = items.iter().map(|item| size(item.len())).sum::<usize>() + size(0);
+        let free = |e: &CwfsEntry| (e.free >= largest).then_some(e.free);
+        let room: usize = self.cwfs.lock().iter().filter_map(free).sum();
+        if room >= need || given_up < self.chunks_indexed(ds.index) {
+            return Ok(());
+        }
+        self.free_objects(ds)
     }
 
     /// Resolve where extensible-array entry `idx` lives, the way
@@ -21683,6 +21724,7 @@ impl Hdf5Writer {
         self.vlen_heap_objects(&superseded, &mut old)?;
         self.list_collections(old.keys())?;
         let items = collected(strings.len(), strings.iter().map(|s| s.as_bytes()))?;
+        self.reuse_objects(&cell, &items)?;
         let placements = self.insert_replacing(&items, !old.is_empty())?;
         let refs = self.vlen_references(&placements, strings.iter().map(|s| s.len()))?;
         let stores = cell.cache().stores;
@@ -21694,7 +21736,8 @@ impl Hdf5Writer {
             Ok(()) => self.owe_objects(&cell, &superseded),
             Err(_) => self.owe_unnamed(&cell, starts, counts, &superseded, &refs),
         }
-        if !old.is_empty() && self.chunks_enter_cache(ds_index) && cell.cache().stores == stores {
+        let held = self.chunks_enter_cache(ds_index) || cell.lock().compact.is_some();
+        if !old.is_empty() && held && cell.cache().stores == stores {
             let mut replaced = cell.replaced.lock();
             replaced.fresh_at = stores;
             replaced.fresh.extend(placed);
@@ -22915,6 +22958,15 @@ impl Hdf5Writer {
             element_size: m.datatype.element_size() as u64,
             skip_partial_edges: m.dont_filter_partial_bound_chunks,
         })
+    }
+
+    /// How many chunks dataset `ds_index` has at its extent.
+    fn chunks_indexed(&self, ds_index: usize) -> u64 {
+        let Ok(geo) = self.chunk_geometry(ds_index) else {
+            return 0;
+        };
+        let along = geo.dims.iter().zip(&geo.chunk_dims);
+        along.fold(1, |n, (&d, &c)| n.saturating_mul(d.div_ceil(c)))
     }
 
     /// Write `bytes` at byte `offset` of the stored chunk at `chunk_coords`
@@ -27430,6 +27482,7 @@ impl Hdf5Writer {
             // Refused, they stay in the heap: space alone, and no reason to
             // go without the headers.
             let _ = self.remove_replaced_objects(&ds);
+            ds.replaced.lock().fresh.clear();
             if named_end > 0 {
                 *ds.apart.lock() = move_down::Apart::default();
                 continue;

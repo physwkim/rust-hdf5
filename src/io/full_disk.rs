@@ -216,6 +216,15 @@ fn power_cuts(mut had: Vec<u8>, mut left: impl FnMut(&[u8])) {
     }
 }
 
+/// The files a kill can leave where what was done since [`remember`] started
+/// from `had`, each with how many writes it has.
+fn kills(mut had: Vec<u8>, mut left: impl FnMut(usize, &[u8])) {
+    for (n, did) in DID.take().unwrap_or_default().iter().enumerate() {
+        left(n, &had);
+        did.to(&mut had);
+    }
+}
+
 fn blocks_of<'d>(disk: &'d mut Disk, file: &File) -> std::io::Result<&'d mut HashSet<u64>> {
     let meta = file.metadata()?;
     let id = (meta.dev(), meta.ino());
@@ -357,6 +366,7 @@ mod tests {
     mod power_cut;
     mod refused_place;
     mod rewrites;
+    mod rewritten_strings;
 
     struct TmpDir(PathBuf);
 
