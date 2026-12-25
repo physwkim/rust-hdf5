@@ -2029,9 +2029,14 @@ impl FileHandle {
 
     /// Make the file reach `eof` if it ends before it.
     pub(crate) fn extend_to(&self, eof: u64) -> std::io::Result<()> {
-        let _admitted = self.failure.admit()?;
         let want = self.abs(eof)?;
-        if self.file.metadata()?.len() < want {
+        let short = || Ok::<_, std::io::Error>(self.file.metadata()?.len() < want);
+        if !short()? {
+            return self.failure.admit().map(drop);
+        }
+        // Asked again: a write that has made it longer since would be cut off.
+        let _held = self.failure.hold_writes()?;
+        if short()? {
             set_len(&self.file, want)?;
         }
         Ok(())

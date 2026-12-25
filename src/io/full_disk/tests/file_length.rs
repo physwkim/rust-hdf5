@@ -4,6 +4,7 @@
 use super::rewrites::{create, define, put, C};
 use super::*;
 use crate::format::superblock::SuperblockV2V3;
+use crate::io::file_handle::FileHandle;
 
 /// What a session of `chunks` more chunks, flushed after every hundred, does to
 /// the file, and what is left.
@@ -126,4 +127,50 @@ fn a_swmr_session_states_an_end_once_a_flush() {
     }
     assert_eq!(ends, 20);
     w.close().unwrap();
+}
+
+/// Blocks `write` puts past the end of the file, by threads of their own,
+/// while `meanwhile` is done over and over with the number of those begun.
+pub(super) fn written_meanwhile(
+    block: usize,
+    blocks: u64,
+    write: impl Fn(&FileHandle, &std::fs::File, u64, &[u8]) + Sync,
+    meanwhile: impl Fn(&FileHandle, u64),
+) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    let dir = TmpDir::new("length-threads");
+    let h = FileHandle::create(&dir.file()).unwrap();
+    let file = std::fs::OpenOptions::new().write(true).open(dir.file());
+    let (file, next) = (file.unwrap(), AtomicU64::new(0));
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| loop {
+                let n = next.fetch_add(1, Ordering::Relaxed);
+                if n >= blocks {
+                    break;
+                }
+                write(&h, &file, n * block as u64, &vec![n as u8 | 1; block]);
+            });
+        }
+        while next.load(Ordering::Relaxed) < blocks {
+            meanwhile(&h, next.load(Ordering::Relaxed));
+        }
+    });
+    h.flush().unwrap();
+    let left = std::fs::read(dir.file()).unwrap();
+    let left = left.chunks_exact(block).take(blocks as usize);
+    assert_eq!(left.len() as u64, blocks);
+    for (n, left) in left.enumerate() {
+        assert!(left.iter().all(|&b| b == n as u8 | 1), "block {n}");
+    }
+}
+
+#[test]
+fn a_file_made_longer_loses_no_block_written_meanwhile() {
+    const BLOCK: usize = 70_000;
+    let write =
+        |h: &FileHandle, _: &std::fs::File, at, block: &[u8]| h.write_at(at, block).unwrap();
+    written_meanwhile(BLOCK, 4000, write, |h, n| {
+        h.extend_to(n * BLOCK as u64).unwrap();
+    });
 }
