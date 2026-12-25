@@ -615,9 +615,69 @@ mod tests {
         check([2, 0, 1]);
         unlimited();
         w.flush().unwrap();
-        check([2, 2, 1]);
+        check([2, 1, 1]);
         w.close().unwrap();
-        check([2, 2, 1]);
+        check([2, 1, 1]);
+    }
+
+    /// The frame that completes a band is written with it, and where the file
+    /// refuses it the frame is neither kept nor counted, however often it is
+    /// tried: before the band's first write and after one, in place and
+    /// encoded whole.
+    #[test]
+    fn a_refused_append_keeps_no_frame_of_a_band() {
+        const FRAME: usize = 8192;
+        for (filtered, flushed) in [(false, false), (false, true), (true, false), (true, true)] {
+            let dir = TmpDir::new("band_append");
+            let mut w = SwmrWriter::create(&dir.file()).unwrap();
+            let shape = [FRAME as u64 / 2];
+            let chunk = [3, FRAME as u64 / 2];
+            let u16_type = DatatypeMessage::u16_type();
+            let i = match filtered {
+                true => w.create_streaming_dataset_chunked_compressed(
+                    "d",
+                    u16_type,
+                    &shape,
+                    &chunk,
+                    deflate(),
+                ),
+                false => w.create_streaming_dataset_chunked("d", u16_type, &shape, &chunk),
+            }
+            .unwrap();
+            w.start_swmr().unwrap();
+            let mut want = Vec::new();
+            let mut append = |w: &mut SwmrWriter, seed: u64, taken: bool| {
+                let frame = noise(seed, FRAME);
+                assert_eq!(w.append_frame(i, &frame).is_ok(), taken, "frame {seed}");
+                if taken {
+                    want.extend(frame);
+                }
+                want.clone()
+            };
+            let label = format!("filtered {filtered}, flushed {flushed}");
+            for seed in 0..5 {
+                append(&mut w, seed, true);
+            }
+            if flushed {
+                w.flush().unwrap();
+            }
+            leave(0);
+            punch(0..u64::MAX);
+            for seed in 5..25 {
+                append(&mut w, seed, false);
+            }
+            unlimited();
+            append(&mut w, 25, true);
+            let taken = append(&mut w, 26, true);
+            w.flush().unwrap();
+            let live = Hdf5Reader::open_swmr(&dir.file()).unwrap();
+            assert!(
+                live.read_dataset_raw("d").unwrap() == taken,
+                "{label}: live"
+            );
+            w.close().unwrap();
+            assert!(read(&dir.file(), "d") == taken, "{label}: closed");
+        }
     }
 
     /// A streaming session with frames buffered, before and after its start.

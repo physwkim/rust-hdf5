@@ -1042,6 +1042,35 @@ fn check_scaled_extent(chunk_dims: Option<&[u64]>, new_dims: &[u64]) -> IoResult
     Ok(())
 }
 
+/// Refuse an extent past the maximum shape.
+pub(crate) fn check_extent_max(dataspace: &DataspaceMessage, new_dims: &[u64]) -> IoResult<()> {
+    // An absent maximum shape means the shape is fixed (libhdf5
+    // defaults maxdims to dims at creation), so growth is bounded by
+    // the extent.
+    match dataspace.max_dims {
+        Some(ref max) => {
+            for (d, (&new, &mx)) in new_dims.iter().zip(max).enumerate() {
+                if new > mx {
+                    return Err(crate::io::IoError::InvalidState(format!(
+                        "set_extent dimension {d} ({new}) exceeds the maximum {mx}"
+                    )));
+                }
+            }
+        }
+        None => {
+            for (d, (&new, &cur)) in new_dims.iter().zip(&dataspace.dims).enumerate() {
+                if new > cur {
+                    return Err(crate::io::IoError::InvalidState(format!(
+                        "set_extent dimension {d} ({new}) exceeds the maximum {cur}: \
+                         a dataset without a stored maximum shape is fixed at its extent"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn check_extent_rank(dims: &[u64], new_dims: &[u64]) -> IoResult<()> {
     if new_dims.len() != dims.len() {
         return Err(crate::io::IoError::InvalidState(format!(
@@ -24667,30 +24696,7 @@ impl Hdf5Writer {
                 ));
             }
             check_extent_rank(&m.dataspace.dims, new_dims)?;
-            // An absent maximum shape means the shape is fixed (libhdf5
-            // defaults maxdims to dims at creation), so growth is bounded by
-            // the extent.
-            match m.dataspace.max_dims {
-                Some(ref max) => {
-                    for (d, (&new, &mx)) in new_dims.iter().zip(max).enumerate() {
-                        if new > mx {
-                            return Err(crate::io::IoError::InvalidState(format!(
-                                "set_extent dimension {d} ({new}) exceeds the maximum {mx}"
-                            )));
-                        }
-                    }
-                }
-                None => {
-                    for (d, (&new, &cur)) in new_dims.iter().zip(&m.dataspace.dims).enumerate() {
-                        if new > cur {
-                            return Err(crate::io::IoError::InvalidState(format!(
-                                "set_extent dimension {d} ({new}) exceeds the maximum {cur}: \
-                                 a dataset without a stored maximum shape is fixed at its extent"
-                            )));
-                        }
-                    }
-                }
-            }
+            check_extent_max(&m.dataspace, new_dims)?;
             check_scaled_extent(m.chunk_dims(), new_dims)?;
             if let Some(v) = &m.virtual_storage {
                 if !v.min_dims.fit(new_dims) {

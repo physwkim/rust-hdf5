@@ -34,10 +34,9 @@ struct BandBuffer {
     /// Element size in bytes.
     elem_size: usize,
     partial: Partial,
-    /// Whole frames the extent already counts that are not on disk yet,
-    /// oldest first: zero or more complete bands' worth, the last band
-    /// possibly still filling. They start on a band boundary unless the
-    /// band they start in was stored with the frames before them
+    /// Whole frames the extent counts that are not on disk yet, oldest
+    /// first, all of the band still filling. They start on the band's
+    /// boundary unless it was stored with the frames before them
     /// ([`Partial::InPlace`]).
     frames: Vec<Vec<u8>>,
 }
@@ -529,7 +528,7 @@ impl SwmrWriter {
     pub fn start_swmr(&mut self) -> IoResult<()> {
         // One that failed on the headers has written the bands.
         if self.writer.is_open() {
-            self.write_band_buffers(Tail::Write).into_result()?;
+            self.write_band_buffers().into_result()?;
         }
         // Releases the writer's lock too, so nothing keeps a second writer
         // out from here on: the SWMR protocol assumes a single writer.
@@ -846,13 +845,13 @@ impl SwmrWriter {
     }
 
     /// `append_frame` for a dataset whose chunk spans `chunk[0] > 1` frames:
-    /// buffer the frame, grow the logical extent by exactly one, and write
-    /// the band's chunks once `frames_per_chunk` frames have accumulated.
+    /// buffer the frame, write the band's chunks if it completes them, and
+    /// count it. A frame whose write or count is refused is not kept, as one
+    /// of a dataset with one frame per chunk is not.
     fn append_frame_banded(&mut self, ds_index: usize, data: &[u8]) -> IoResult<()> {
-        let (frame_bytes, frames_per_chunk) = {
+        let frame_bytes = {
             let bb = &self.band_buffers[&ds_index];
-            let bytes = crate::io::writer::byte_len(&bb.frame_dims, bb.elem_size as u64, "frame")?;
-            (bytes, bb.frames_per_chunk)
+            crate::io::writer::byte_len(&bb.frame_dims, bb.elem_size as u64, "frame")?
         };
         if data.len() as u64 != frame_bytes {
             return Err(crate::io::IoError::InvalidState(format!(
@@ -861,129 +860,117 @@ impl SwmrWriter {
             )));
         }
 
-        // The extent counts every buffered frame, so it grows before the
-        // frame is buffered: an extent that cannot grow leaves the buffer as
-        // it was. What can be refused after it had grown is claimed first.
+        // Checked before the write: a frame past the maximum can lie in a
+        // chunk the dataset has, which would take it.
+        let new_dims = {
+            let ds = self.writer.ds(ds_index);
+            let m = ds.lock();
+            let mut dims = m.dataspace.dims.clone();
+            dims[0] = crate::io::writer::appended_dim0(dims[0], 1)?;
+            crate::io::writer::check_extent_max(&m.dataspace, &dims)?;
+            dims
+        };
         let frame = copied(data)?;
-        let bb = self
-            .band_buffers
-            .get_mut(&ds_index)
-            .expect("band buffer present");
+        let bb = self.band_mut(ds_index);
         reserve(&mut bb.frames, 1)?;
-        let mut new_dims = self.writer.ds(ds_index).lock().dataspace.dims.clone();
-        new_dims[0] = crate::io::writer::appended_dim0(new_dims[0], 1)?;
-        self.writer.extend_dataset(ds_index, &new_dims)?;
         bb.frames.push(frame);
-
-        // A band that completed is written now: one ends past the first
-        // buffered frame. Not only at this frame: a write that failed left
-        // its band in the buffer, and the next append retries it along with
-        // whatever completed since.
-        let start = new_dims[0] - bb.frames.len() as u64;
-        if start / frames_per_chunk < new_dims[0] / frames_per_chunk {
-            self.write_band(ds_index, Tail::Leave)?;
+        let appended = self
+            .write_band(ds_index, new_dims[0], Tail::Leave)
+            .and_then(|written| {
+                self.writer.extend_dataset(ds_index, &new_dims)?;
+                Ok(written)
+            });
+        let bb = self.band_mut(ds_index);
+        match appended {
+            Ok(written) => {
+                bb.frames.drain(..written);
+                Ok(())
+            }
+            Err(e) => {
+                bb.frames.pop();
+                Err(e)
+            }
         }
-        Ok(())
     }
 
-    /// Write the frames a multi-frame-chunk dataset's buffer holds, band by
-    /// band: each complete band, and the one still filling when `tail` says
-    /// so. A band's first write stores its chunks whole, zero-padded past
-    /// its frames; a later one, of an [`Partial::InPlace`] band, writes only
-    /// the frames added since into them. The dataset's logical extent is not
-    /// changed.
+    fn band_mut(&mut self, ds_index: usize) -> &mut BandBuffer {
+        self.band_buffers
+            .get_mut(&ds_index)
+            .expect("band buffer present")
+    }
+
+    /// Write the frames a multi-frame-chunk dataset's buffer holds, the last
+    /// of them row `rows - 1`: those of a complete band, and of one still
+    /// filling when `tail` says so. A band's first write stores its chunks
+    /// whole, zero-padded past its frames; a later one, of an
+    /// [`Partial::InPlace`] band, writes only the frames added since into
+    /// them.
     ///
-    /// Frames leave the buffer once every chunk of the write is down, all of
-    /// them for [`Partial::InPlace`], the complete bands' for
-    /// [`Partial::Whole`]. A write that fails leaves the buffer as it was,
-    /// so the next write, from an append, a flush or close, puts the same
-    /// bytes down again: a frame's position is the extent's, not the
-    /// buffer's, and the rewrite is idempotent.
+    /// Returns how many of the first frames can leave the buffer: all that
+    /// were written for [`Partial::InPlace`], a complete band's for
+    /// [`Partial::Whole`]. After a write that fails they stay, and the next
+    /// one puts the same bytes down again.
     ///
     /// A chunk that is refused does not keep the others from the file.
-    fn write_band(&mut self, ds_index: usize, tail: Tail) -> IoResult<()> {
-        let bb = self
-            .band_buffers
-            .get_mut(&ds_index)
-            .expect("band buffer present");
-        if bb.frames.is_empty() {
-            return Ok(());
-        }
-        let n = crate::format::bytes::to_usize(bb.frames_per_chunk)?;
+    fn write_band(&mut self, ds_index: usize, rows: u64, tail: Tail) -> IoResult<usize> {
+        use crate::format::bytes::to_usize;
+        let bb = &self.band_buffers[&ds_index];
+        let n = to_usize(bb.frames_per_chunk)?;
         let count = bb.frames.len();
-        // The extent counts every buffered frame, so the buffer starts at
-        // `dim0 - count`.
-        let dim0 = self.writer.ds(ds_index).lock().dataspace.dims[0];
-        let start = dim0 - count as u64;
+        let start = rows - count as u64;
+        let band = start / bb.frames_per_chunk;
+        let slot = to_usize(start % bb.frames_per_chunk)?;
+        let complete = slot + count == n;
+        if count == 0 || (tail == Tail::Leave && !complete) {
+            return Ok(0);
+        }
 
         let k = bb.frame_dims.len();
         let mut grid = vec![0u64];
         grid.extend((0..k).map(|d| bb.frame_dims[d].div_ceil(bb.tile_dims[d])));
-        let cells = crate::format::bytes::to_usize(grid[1..].iter().product::<u64>())?;
-        let tile_bytes =
-            crate::format::bytes::to_usize(bb.tile_dims.iter().product::<u64>())? * bb.elem_size;
+        let cells = to_usize(grid[1..].iter().product::<u64>())?;
+        let tile_bytes = to_usize(bb.tile_dims.iter().product::<u64>())? * bb.elem_size;
 
+        // Each frame's tiles, in row-major cell order.
+        let tiles = try_collected(
+            count,
+            bb.frames
+                .iter()
+                .map(|f| split_frame_into_tiles(f, &bb.frame_dims, &bb.tile_dims, bb.elem_size)),
+        )?;
+        let write_cell = |cell: usize| -> IoResult<()> {
+            let linear = band * cells as u64 + cell as u64;
+            if slot == 0 {
+                let mut chunk = zeroed(n * tile_bytes)?;
+                for (s, frame_tiles) in tiles.iter().enumerate() {
+                    chunk[s * tile_bytes..(s + 1) * tile_bytes].copy_from_slice(&frame_tiles[cell]);
+                }
+                return Self::write_stream_chunk(&self.writer, ds_index, linear, &chunk, None);
+            }
+            let mut rows = with_room(count * tile_bytes)?;
+            for frame_tiles in &tiles {
+                rows.extend_from_slice(&frame_tiles[cell]);
+            }
+            let ds = self.writer.ds(ds_index);
+            let _op = self
+                .writer
+                .write_op(&ds, crate::io::writer::Writes::Elements)?;
+            self.writer.write_into_stored_chunk(
+                ds_index,
+                &grid_coords(&grid, linear),
+                (slot * tile_bytes) as u64,
+                &rows,
+            )
+        };
         let mut written = Ok(());
-        let mut done = 0;
-        while done < count {
-            let at = start + done as u64;
-            let band = at / bb.frames_per_chunk;
-            let slot = crate::format::bytes::to_usize(at % bb.frames_per_chunk)?;
-            let take = (n - slot).min(count - done);
-            if slot + take < n && tail == Tail::Leave {
-                break;
-            }
-            // Each frame's tiles, in row-major cell order.
-            let tiles = try_collected(
-                take,
-                bb.frames[done..done + take].iter().map(|f| {
-                    split_frame_into_tiles(f, &bb.frame_dims, &bb.tile_dims, bb.elem_size)
-                }),
-            );
-            done += take;
-            let tiles = match tiles {
-                Ok(tiles) => tiles,
-                Err(e) => {
-                    written = written.and(Err(e));
-                    continue;
-                }
-            };
-            let write_cell = |cell: usize| -> IoResult<()> {
-                let linear = band * cells as u64 + cell as u64;
-                if slot == 0 {
-                    let mut chunk = zeroed(n * tile_bytes)?;
-                    for (s, frame_tiles) in tiles.iter().enumerate() {
-                        chunk[s * tile_bytes..(s + 1) * tile_bytes]
-                            .copy_from_slice(&frame_tiles[cell]);
-                    }
-                    return Self::write_stream_chunk(&self.writer, ds_index, linear, &chunk, None);
-                }
-                let mut rows = with_room(take * tile_bytes)?;
-                for frame_tiles in &tiles {
-                    rows.extend_from_slice(&frame_tiles[cell]);
-                }
-                let ds = self.writer.ds(ds_index);
-                let _op = self
-                    .writer
-                    .write_op(&ds, crate::io::writer::Writes::Elements)?;
-                self.writer.write_into_stored_chunk(
-                    ds_index,
-                    &grid_coords(&grid, linear),
-                    (slot * tile_bytes) as u64,
-                    &rows,
-                )
-            };
-            for cell in 0..cells {
-                written = written.and(write_cell(cell));
-            }
+        for cell in 0..cells {
+            written = written.and(write_cell(cell));
         }
         written?;
-        let leaving = match bb.partial {
-            Partial::InPlace => done,
-            Partial::Whole => done - done % n,
-        };
-        bb.frames.drain(..leaving);
-        Ok(())
+        Ok(match bb.partial {
+            Partial::Whole if !complete => 0,
+            _ => count,
+        })
     }
 
     /// [`write_band`](Self::write_band) for every multi-frame-chunk dataset,
@@ -992,7 +979,7 @@ impl SwmrWriter {
     /// A deleted dataset is skipped, the rule `flush` applies to its header
     /// and index, and its buffer goes with it: the frames have nowhere to go,
     /// and a buffer left behind would fail every later write here.
-    fn write_band_buffers(&mut self, tail: Tail) -> Refused {
+    fn write_band_buffers(&mut self) -> Refused {
         let mut refused = Refused::default();
         let mut indices: Vec<usize> = self.band_buffers.keys().copied().collect();
         indices.sort_unstable();
@@ -1001,7 +988,12 @@ impl SwmrWriter {
                 self.band_buffers.remove(&ds_index);
                 continue;
             }
-            refused.note(ds_index, self.write_band(ds_index, tail));
+            let rows = self.writer.ds(ds_index).lock().dataspace.dims[0];
+            let written = self.write_band(ds_index, rows, Tail::Write);
+            refused.note(
+                ds_index,
+                written.map(|n| drop(self.band_mut(ds_index).frames.drain(..n))),
+            );
         }
         refused
     }
@@ -1044,7 +1036,7 @@ impl SwmrWriter {
         // and the headers written below publish that extent; a band still
         // filling is written zero-padded first, and kept, so the frames a
         // reader is told about are frames it can read.
-        let mut refused = self.write_band_buffers(Tail::Write);
+        let mut refused = self.write_band_buffers();
         self.writer.close_ended_opens();
         self.writer.datasets_not_written_back(&mut self.visit);
         // A chunk that does not store leaves the metadata to be written,
@@ -1122,7 +1114,7 @@ impl SwmrWriter {
     pub(crate) fn try_close(&mut self) -> IoResult<()> {
         let _op = self.writer.enter_close()?;
         if self.writer.is_open() {
-            self.write_band_buffers(Tail::Write).into_result()?;
+            self.write_band_buffers().into_result()?;
         }
         self.writer.try_close(true)
     }
@@ -1172,7 +1164,7 @@ impl SwmrWriter {
         if !self.writer.is_open() {
             return Ok(());
         }
-        let refused = self.write_band_buffers(Tail::Write);
+        let refused = self.write_band_buffers();
         for index in &refused.datasets {
             self.writer
                 .refuse_last_rows(*index, self.band_buffers[index].frames.len());
@@ -1367,60 +1359,6 @@ mod swmr_hardlink_tests {
         );
         assert_eq!(r.read_dataset_raw("frames").unwrap(), vec![1u8, 2, 3, 4]);
         assert_eq!(r.read_dataset_raw("alias").unwrap(), vec![1u8, 2, 3, 4]);
-    }
-
-    /// A buffer holding more than a band, which is what a band write that
-    /// failed leaves behind: the next write puts down every complete band
-    /// whole and, from a flush, the band still filling padded, and the
-    /// buffer empties; the frames that complete that band go into it in
-    /// place.
-    #[test]
-    fn a_buffer_holding_more_than_a_band_writes_every_band() {
-        let dir = TmpDir::new("bands");
-        let path = dir.file();
-        let frame = |f: u8| vec![4 * f + 1, 4 * f + 2, 4 * f + 3, 4 * f + 4];
-        let frames = |n: u8| -> Vec<u8> { (0..n).flat_map(frame).collect() };
-        {
-            let mut w = SwmrWriter::create(&path).unwrap();
-            let idx = w
-                .create_streaming_dataset_chunked(
-                    "frames",
-                    DatatypeMessage::u8_type(),
-                    &[2, 2],
-                    &[3, 2, 2],
-                )
-                .unwrap();
-            w.start_swmr().unwrap();
-            w.append_frame(idx, &frame(0)).unwrap();
-            w.append_frame(idx, &frame(1)).unwrap();
-            // The state a failed completing write leaves: frames 2 and 3
-            // counted into the extent and buffered, nothing written.
-            for f in 2..4 {
-                let mut dims = w.writer.ds(idx).lock().dataspace.dims.clone();
-                dims[0] += 1;
-                w.writer.extend_dataset(idx, &dims).unwrap();
-                w.band_buffers.get_mut(&idx).unwrap().frames.push(frame(f));
-            }
-            assert_eq!(w.band_buffers[&idx].frames.len(), 4);
-
-            w.flush().unwrap();
-            assert!(w.band_buffers[&idx].frames.is_empty());
-            let r = Hdf5Reader::open_swmr_with_locking(
-                &path,
-                crate::io::locking::FileLocking::Disabled,
-            )
-            .unwrap();
-            assert_eq!(r.read_dataset_raw("frames").unwrap(), frames(4));
-
-            // Completing the second band writes it whole and empties the
-            // buffer.
-            w.append_frame(idx, &frame(4)).unwrap();
-            w.append_frame(idx, &frame(5)).unwrap();
-            assert!(w.band_buffers[&idx].frames.is_empty());
-            w.close().unwrap();
-        }
-        let r = Hdf5Reader::open(&path).unwrap();
-        assert_eq!(r.read_dataset_raw("frames").unwrap(), frames(6));
     }
 
     /// A flush puts down the frames an unfiltered band gained since the last
