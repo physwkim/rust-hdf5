@@ -27234,11 +27234,11 @@ impl Hdf5Writer {
         self.handle.start_swmr_write()?;
         self.write_superblock(FLAG_WRITE_ACCESS | FLAG_SWMR_WRITE)?;
         self.handle.sync_all()?;
-        self.file_end.cut(&self.handle)?;
         // Readers can now be following this file, so a chunk that moves must
         // leave its old block intact for whoever is still holding the previous
         // index (see `swmr_active`).
         self.swmr_active = true;
+        self.file_end.cut(&self.handle)?;
         // Last, as `H5F__start_swmr_write` unlocks last: a reader the lock
         // let in finds the SWMR superblock. Released, not downgraded: a
         // shared `LockFileEx` lock would refuse this writer's own writes.
