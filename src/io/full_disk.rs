@@ -65,6 +65,7 @@ thread_local! {
     static READS: Cell<Option<usize>> = const { Cell::new(None) };
     static SYNCS: Cell<Option<usize>> = const { Cell::new(None) };
     static BAD: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
+    static SOUND: Cell<Option<usize>> = const { Cell::new(None) };
 }
 
 /// Leave this thread's writes `blocks` more blocks than the files it writes
@@ -122,6 +123,12 @@ fn spoil(bad: std::ops::Range<u64>) {
     BAD.set((bad.start, bad.end));
 }
 
+/// The place of this thread's write after the next `writes` fails that write
+/// and every later one.
+fn spoil_after(writes: usize) {
+    SOUND.set(Some(writes));
+}
+
 /// Of this thread's next reads all but the first `reads` fail, with an error
 /// that says nothing of the file.
 fn leave_reads(reads: usize) {
@@ -162,6 +169,7 @@ pub(crate) fn unlimited() {
     READS.set(None);
     SYNCS.set(None);
     BAD.set((0, 0));
+    SOUND.set(None);
     DIRECT.set(false);
     UNCACHED.set(false);
 }
@@ -256,6 +264,11 @@ fn no_hole(file: &File, written: std::ops::Range<u64>) -> std::io::Result<()> {
 /// How many of `bytes` the disk takes at `offset`.
 pub(super) fn admit(file: &File, offset: u64, bytes: &[u8]) -> std::io::Result<usize> {
     let len = bytes.len();
+    let sound = SOUND.get();
+    SOUND.set(sound.and_then(|n| n.checked_sub(1)));
+    if sound == Some(0) {
+        spoil(offset..offset + len as u64);
+    }
     let (bad, good) = BAD.get();
     if offset < good && offset + len as u64 > bad {
         return Err(Error::other("the write failed (test)"));
@@ -342,6 +355,7 @@ mod tests {
     mod freed;
     mod generated;
     mod power_cut;
+    mod refused_place;
     mod rewrites;
 
     struct TmpDir(PathBuf);
@@ -3515,7 +3529,11 @@ mod tests {
             });
             // What the delete gives up is taken at once.
             session.add("create", move |w| {
-                let i = w.create_dataset(name, u8_type(), &[len])?;
+                let there = w.dataset_names().iter().any(|n| n == name);
+                let i = match there {
+                    true => at(w, name),
+                    false => w.create_dataset(name, u8_type(), &[len])?,
+                };
                 w.write_dataset_raw(i, &noise(2, len as usize))
             });
         }

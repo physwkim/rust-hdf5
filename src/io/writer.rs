@@ -21686,6 +21686,8 @@ impl Hdf5Writer {
         let placements = self.insert_replacing(&items, !old.is_empty())?;
         let refs = self.vlen_references(&placements, strings.iter().map(|s| s.len()))?;
         let stores = cell.cache().stores;
+        // The elements are not to name strings the file refuses.
+        self.handle.fence();
         let written = self.write_slice_inner(&cell, starts, counts, &refs);
         let placed = placements.keep();
         match &written {
@@ -22001,7 +22003,7 @@ impl Hdf5Writer {
                     cwfs.retain(|e| e.addr != addr);
                 }
                 Some((image, free)) => {
-                    self.handle.write_at(addr, &image)?;
+                    self.handle.write_last(addr, &image)?;
                     // The recovered bytes are packable now — list them, the
                     // way libhdf5's `H5HG_remove` adds the heap to `cwfs`.
                     if let Some(free) = free {

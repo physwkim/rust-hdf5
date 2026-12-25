@@ -602,6 +602,8 @@ impl FileAllocator {
     /// Free `len` bytes at `addr`, all or part of a block of `of` bytes, and
     /// drop what `handle` has yet to write there, as `H5MF__xfree` does by
     /// `H5F__accum_free`: a full disk would refuse it, and what waits with it.
+    /// The block is not written to again before the file has the write that
+    /// left nothing to name it.
     pub(crate) fn release(
         &self,
         handle: &FileHandle,
@@ -611,6 +613,7 @@ impl FileAllocator {
         class: FreeSpaceClass,
     ) {
         handle.forget(addr, len);
+        handle.fence();
         self.released.store(true, Ordering::Relaxed);
         self.record(addr, len, self.manager(class, of));
     }

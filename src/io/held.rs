@@ -34,7 +34,8 @@ pub(crate) enum Which {
 }
 
 struct Part {
-    order: u64,
+    /// Whether it goes after all others, and when it was written.
+    order: (bool, u64),
     /// The dataset it is held for by itself.
     dataset: Option<usize>,
     bytes: Vec<u8>,
@@ -73,13 +74,23 @@ impl Held {
 
     /// Hold `data`, bound for `at`.
     pub(super) fn put(&mut self, at: u64, data: &[u8]) -> std::io::Result<()> {
-        self.put_for(None, at, data)
+        self.insert(None, false, at, data)
+    }
+
+    /// [`put`](Self::put) that goes after all others.
+    pub(super) fn put_last(&mut self, at: u64, data: &[u8]) -> std::io::Result<()> {
+        self.insert(None, true, at, data)
     }
 
     /// [`put`](Self::put), for [`drop_for`](Self::drop_for) to give up.
-    pub(super) fn put_for(
+    pub(super) fn put_for(&mut self, dataset: usize, at: u64, data: &[u8]) -> std::io::Result<()> {
+        self.insert(Some(dataset), false, at, data)
+    }
+
+    fn insert(
         &mut self,
         dataset: Option<usize>,
+        last: bool,
         at: u64,
         data: &[u8],
     ) -> std::io::Result<()> {
@@ -92,7 +103,7 @@ impl Held {
         self.cut(at, at + data.len() as u64)?;
         self.writes += 1;
         let part = Part {
-            order: self.writes,
+            order: (last, self.writes),
             dataset,
             bytes,
         };
@@ -149,12 +160,13 @@ impl Held {
         }
     }
 
-    /// Hand the parts `which` names to `write`, in the order written. They
-    /// stay held: see [`written`](Self::written).
+    /// Hand the parts `which` names to `write`, in the order written, and
+    /// whether each is of those that go last. They stay held: see
+    /// [`written`](Self::written).
     pub(super) fn each(
         &mut self,
         which: Which,
-        mut write: impl FnMut(u64, &[u8]) -> std::io::Result<()>,
+        mut write: impl FnMut(u64, &[u8], bool) -> std::io::Result<()>,
     ) -> std::io::Result<()> {
         if let Which::Fresh = which {
             for i in 0..self.fresh.len() {
@@ -167,7 +179,7 @@ impl Held {
         parts.retain(|&(&at, part)| Self::is(&self.fresh, which, at, part));
         parts.sort_unstable_by_key(|(&at, part)| (part.order, at));
         for (&at, part) in parts {
-            write(at, &part.bytes)?;
+            write(at, &part.bytes, part.order.0)?;
         }
         Ok(())
     }
@@ -206,7 +218,7 @@ mod tests {
 
     fn parts(held: &mut Held, which: Which) -> Vec<(u64, Vec<u8>)> {
         let mut got = Vec::new();
-        held.each(which, |at, bytes| {
+        held.each(which, |at, bytes, _| {
             got.push((at, bytes.to_vec()));
             Ok(())
         })
@@ -244,6 +256,17 @@ mod tests {
         held.put(8, &[4; 40]).unwrap();
         assert_eq!(parts(&mut held, Which::All), [(8, vec![4; 40])]);
         assert_eq!(held.end(), 48);
+        held.put_last(20, &[5; 2]).unwrap();
+        held.put(60, &[6; 2]).unwrap();
+        assert_eq!(
+            parts(&mut held, Which::All),
+            [
+                (8, vec![4; 12]),
+                (22, vec![4; 26]),
+                (60, vec![6; 2]),
+                (20, vec![5; 2]),
+            ]
+        );
     }
 
     #[test]
@@ -269,8 +292,8 @@ mod tests {
     #[test]
     fn what_is_held_for_a_dataset_is_given_up_with_it() {
         let mut held = Held::default();
-        held.put_for(Some(1), 0, &[1; 12]).unwrap();
-        held.put_for(Some(2), 20, &[2; 4]).unwrap();
+        held.put_for(1, 0, &[1; 12]).unwrap();
+        held.put_for(2, 20, &[2; 4]).unwrap();
         held.put(4, &[3; 4]).unwrap();
         held.drop_for(1);
         assert_eq!(

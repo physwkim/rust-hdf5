@@ -656,6 +656,9 @@ struct Accum {
     gaps: Vec<Gap>,
     /// The file refused the run as it stands, and a caller has the error.
     refused: bool,
+    /// The next write is to find the run in the file: see
+    /// [`FileHandle::fence`].
+    fenced: bool,
 }
 
 /// A part of the run that holds no value, as offsets into its `buf`.
@@ -674,6 +677,7 @@ impl Accum {
             buf: Vec::new(),
             gaps: Vec::new(),
             refused: false,
+            fenced: false,
         }
     }
 
@@ -699,6 +703,7 @@ impl Accum {
         self.buf.clear();
         self.gaps.clear();
         self.refused = false;
+        self.fenced = false;
     }
 
     /// What the run holds between its gaps.
@@ -727,6 +732,14 @@ impl Accum {
             self.flush(file)?;
         }
         Ok(())
+    }
+
+    /// Write the run out if it is to go before a write to `at .. end`.
+    fn make_way_for_write(&mut self, file: &File, at: u64, end: u64) -> std::io::Result<()> {
+        if self.fenced {
+            self.flush(file)?;
+        }
+        self.make_way(file, at, end)
     }
 
     /// Lay the run over `out`, whose first `read` bytes the file gave from
@@ -805,7 +818,8 @@ impl Accum {
     /// and starting a new one where it cannot join.
     fn stage(&mut self, file: &File, at: u64, end: u64, data: &[u8]) -> std::io::Result<()> {
         self.refused = false;
-        if !self.buf.is_empty() && end.saturating_sub(self.start) as usize <= ACCUM_MAX {
+        let joins = !self.buf.is_empty() && !self.fenced;
+        if joins && end.saturating_sub(self.start) as usize <= ACCUM_MAX {
             // Overwrites part of the run, or extends it: splice in place.
             if at >= self.start && at <= self.end() {
                 let off = (at - self.start) as usize;
@@ -873,6 +887,17 @@ impl Accum {
         ];
         self.gaps.splice(met, left.into_iter().flatten());
     }
+}
+
+/// When a write reaches the file.
+#[derive(Clone, Copy, PartialEq)]
+enum Goes {
+    /// At once.
+    Now,
+    /// With others: it may wait in the accumulator.
+    Later,
+    /// So, and after every other that is held back.
+    Last,
 }
 
 /// The writes a [`FileHandle`] has answered as done and its file does not
@@ -1313,13 +1338,30 @@ impl FileHandle {
     /// file's seek cursor, so distinct, non-overlapping offsets are safe to
     /// write concurrently. Takes `&self` for exactly that reason.
     pub fn write_at(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
-        self.write(offset, data, true)
+        self.write(offset, data, Goes::Later)
     }
 
     /// [`write_at`](Self::write_at) whose answer is the file's: it has the
     /// bytes, unless every write is held back from it.
     pub(crate) fn write_through(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
-        self.write(offset, data, false)
+        self.write(offset, data, Goes::Now)
+    }
+
+    /// Have every write from here on find those before it in the file, or be
+    /// refused with them: for a block to be given back that one of them has
+    /// the file name no more. Writes held back keep the order they have.
+    pub(crate) fn fence(&self) {
+        if !self.pending.is_empty() {
+            (self.pending).with(|w| w.accum.fenced = !w.accum.buf.is_empty());
+        }
+    }
+
+    /// Write `data` over bytes that nothing is to name any more once all other
+    /// writes are in the file: after those before it, and where writes are
+    /// held back, after those still to come.
+    pub(crate) fn write_last(&self, offset: u64, data: &[u8]) -> std::io::Result<()> {
+        self.fence();
+        self.write(offset, data, Goes::Last)
     }
 
     /// Write `data` over what the file has at `offset`, or refused, leave it as
@@ -1328,6 +1370,8 @@ impl FileHandle {
         let had = self.read_under_held(offset, data.len())?;
         let at = self.abs(offset)?;
         let _admitted = self.failure.admit()?;
+        let end = at + data.len() as u64;
+        (self.pending).with(|w| w.accum.make_way_for_write(&self.file, at, end))?;
         pwrite_all(&self.file, at, data).inspect_err(|_| {
             // Refused where that was at once, so is this one.
             let _ = pwrite_all(&self.file, at, &had);
@@ -1367,9 +1411,8 @@ impl FileHandle {
         self.read_at(offset, len)
     }
 
-    /// Write `data` at `offset`; whether it may wait in the accumulator is
-    /// `waits`.
-    fn write(&self, offset: u64, data: &[u8], waits: bool) -> std::io::Result<()> {
+    /// Write `data` at `offset`.
+    fn write(&self, offset: u64, data: &[u8], goes: Goes) -> std::io::Result<()> {
         #[cfg(test)]
         {
             self.writes.fetch_add(1, Ordering::Relaxed);
@@ -1392,10 +1435,14 @@ impl FileHandle {
                 ),
             )
         })?;
-        if waits && self.stages(data.len()) {
+        let put = |held: &mut Held| match goes {
+            Goes::Last => held.put_last(at, data),
+            Goes::Later | Goes::Now => held.put(at, data),
+        };
+        if goes != Goes::Now && self.stages(data.len()) {
             return self.pending.with(|w| {
                 if w.held.holding {
-                    return w.held.put(at, data);
+                    return put(&mut w.held);
                 }
                 w.held.cut(at, end)?;
                 w.accum.stage(&self.file, at, end, data)
@@ -1408,10 +1455,10 @@ impl FileHandle {
         if !self.pending.is_empty() {
             let held = self.pending.with(|w| {
                 if w.held.holding {
-                    return w.held.put(at, data).map(|()| true);
+                    return put(&mut w.held).map(|()| true);
                 }
                 w.held.cut(at, end)?;
-                w.accum.make_way(&self.file, at, end).map(|()| false)
+                (w.accum.make_way_for_write(&self.file, at, end)).map(|()| false)
             })?;
             if held {
                 return Ok(());
@@ -1449,8 +1496,7 @@ impl FileHandle {
     ) -> std::io::Result<()> {
         let _admitted = self.failure.admit()?;
         let at = self.abs(offset)?;
-        self.pending
-            .with(|w| w.held.put_for(Some(dataset), at, data))
+        self.pending.with(|w| w.held.put_for(dataset, at, data))
     }
 
     /// Give up the writes held back for `dataset`.
@@ -1476,12 +1522,14 @@ impl FileHandle {
         let _admitted = self.failure.admit()?;
         self.pending.with(|Writes { accum, held }| {
             accum.flush(&self.file)?;
-            held.each(which, |at, data| {
+            let mut lasts = false;
+            held.each(which, |at, data, last| {
+                accum.fenced |= last && !std::mem::replace(&mut lasts, last);
                 let end = at + data.len() as u64;
                 if self.stages(data.len()) {
                     return accum.stage(&self.file, at, end, data);
                 }
-                accum.make_way(&self.file, at, end)?;
+                accum.make_way_for_write(&self.file, at, end)?;
                 pwrite_all(&self.file, at, data)
             })
             .and_then(|()| accum.flush(&self.file))
@@ -2251,6 +2299,20 @@ mod tests {
         assert_eq!(file.metadata().unwrap().len(), 0, "nothing written yet");
         accum.flush(&file).unwrap();
         assert_eq!(file.metadata().unwrap().len(), 130);
+    }
+
+    /// What waits when a block is given back is in the file before what is
+    /// written next, whether that waits as well or not.
+    #[test]
+    fn a_fence_has_the_run_in_the_file_before_the_next_write() {
+        for next in [10, ACCUM_MAX * 2] {
+            let path = tmp("fence");
+            let handle = FileHandle::create(&path).unwrap();
+            handle.write_at(0, &[1; 10]).unwrap();
+            handle.fence();
+            handle.write_at(10, &vec![2; next]).unwrap();
+            assert_eq!(std::fs::read(&path).unwrap()[..10], [1; 10]);
+        }
     }
 
     /// A short hop past the run is bridged rather than breaking it, and the
