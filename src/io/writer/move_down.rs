@@ -22,9 +22,17 @@ fn pays(moved: u64, holes: u64) -> bool {
     moved <= MOVED_FOR_ANY.max(MOVED_PER_HOLE.saturating_mul(holes))
 }
 
+/// The version-1 B-tree of a dataset, and its nodes but for the root, which the
+/// dataset's header names.
+fn movable_v1(m: &DatasetInfo) -> Option<(&BtreeV1DatasetInfo, &[u64])> {
+    let bt1 = m.btree_v1.as_ref()?;
+    let (_, others) = bt1.node_addrs.split_last()?;
+    Some((bt1, others))
+}
+
 /// What a close may move of a dataset, whose index in the file is the one in
 /// memory: the chunks that were stored last, with some that have been stored
-/// anew or are gone, and the nodes of a v2 B-tree.
+/// anew or are gone, and the nodes of a B-tree.
 #[derive(Default)]
 pub(super) struct Apart {
     runs: VecDeque<Run>,
@@ -166,7 +174,7 @@ impl Hdf5Writer {
         }
     }
 
-    /// Move chunks and v2 B-tree nodes from the end of the file, which has
+    /// Move chunks and B-tree nodes from the end of the file, which has
     /// its headers, into the holes below, and end it where they ended. Each
     /// move leaves a whole file, so a refused one is the last and no error; a
     /// failed sync is one, which the kernel tells of once.
@@ -303,7 +311,7 @@ impl Hdf5Writer {
     }
 
     /// Move the holes between those of `chunks` that end the file, or end where
-    /// the v2 B-tree nodes that do begin, to its end: each chunk above one goes
+    /// the B-tree nodes that do begin, to its end: each chunk above one goes
     /// to the end and from there into the hole that has its old block too, and
     /// so do the nodes.
     fn slide_chunks(&self, chunks: &mut Vec<Movable>, turns: &mut Turns) -> IoResult<()> {
@@ -506,7 +514,7 @@ impl Hdf5Writer {
         self.release_block(block.start, len, FreeSpaceClass::RawData);
     }
 
-    /// Lay the v2 B-tree nodes that end the file, with those above them in
+    /// Lay the B-tree nodes that end the file, with those above them in
     /// their trees, in the holes below.
     fn lower_nodes(&self, turns: &mut Turns) -> IoResult<()> {
         let from = self.last_nodes().start;
@@ -525,11 +533,11 @@ impl Hdf5Writer {
         let mut m = ds.lock();
         match m.btree_v2.as_mut().and_then(IndexState::allocated_mut) {
             Some(bt2) => self.lay_tree(&ds, bt2, || self.names_next(turns)),
-            None => Ok(()),
+            None => self.lay_tree_v1(&ds, &mut m, || self.names_next(turns)),
         }
     }
 
-    /// Where the v2 B-tree nodes that end the file lie.
+    /// Where the B-tree nodes that end the file lie.
     fn last_nodes(&self) -> Range<u64> {
         let mut nodes = BTreeMap::new();
         for dataset in 0..self.dataset_count() {
@@ -542,6 +550,10 @@ impl Hdf5Writer {
                 let len = u64::from(bt2.index.node_size);
                 nodes.extend(bt2.nodes.iter().map(|node| (node.addr + len, node.addr)));
             }
+            if let Some((bt1, others)) = movable_v1(&m) {
+                let len = bt1.node_size(self.ctx.sizeof_addr);
+                nodes.extend(others.iter().map(|&addr| (addr + len, addr)));
+            }
         }
         let end = self.allocator.eof();
         let mut start = end;
@@ -551,15 +563,29 @@ impl Hdf5Writer {
         start..end
     }
 
-    /// Have the next flush of dataset `dataset`'s v2 B-tree give the nodes
-    /// from `from` on another place, the last ones first and as many as `holes`
-    /// has holes for, and return the bytes it lays.
+    /// Have the next flush of dataset `dataset`'s B-tree give the nodes from
+    /// `from` on another place, the last ones first and as many as `holes` has
+    /// holes for, and return the bytes it lays. Of a version-1 B-tree all nodes
+    /// move but the root, or none.
     fn mark_nodes(&self, dataset: usize, from: u64, holes: Option<&FileAllocator>) -> u64 {
         let ds = self.ds(dataset);
         if !ds.apart.lock().tree {
             return 0;
         }
         let mut m = ds.lock();
+        let holes_for = |node_size| {
+            holes.map_or(usize::MAX, |holes| {
+                holes.holes_for(node_size, FreeSpaceClass::Metadata)
+            })
+        };
+        if let Some((bt1, others)) = movable_v1(&m) {
+            let node_size = bt1.node_size(self.ctx.sizeof_addr);
+            let moves = others.iter().any(|&addr| addr >= from);
+            return match moves && holes_for(node_size) >= others.len() {
+                true => others.len() as u64 * node_size,
+                false => 0,
+            };
+        }
         let Some(bt2) = m.btree_v2.as_mut().and_then(IndexState::allocated_mut) else {
             return 0;
         };
@@ -567,9 +593,7 @@ impl Hdf5Writer {
         let mut last: Vec<usize> = (0..bt2.nodes.len())
             .filter(|&i| bt2.nodes[i].addr >= from)
             .collect();
-        let holes = holes.map_or(usize::MAX, |holes| {
-            holes.holes_for(node_size, FreeSpaceClass::Metadata)
-        });
+        let holes = holes_for(node_size);
         if last.is_empty() || holes == 0 {
             return 0;
         }

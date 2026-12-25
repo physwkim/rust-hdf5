@@ -147,6 +147,22 @@ fn a_refused_place_costs_no_row(kind: &str, sets: &[Rows]) {
     }
 }
 
+/// So does the version-1 B-tree, whose entries go from leaf to leaf: a kill at
+/// any write of a session costs none.
+fn a_kill_costs_no_row(kind: &str, sets: &[Rows]) {
+    unlimited();
+    let dir = TmpDir::new(&format!("kill-{kind}-{}", sets.len()));
+    let path = &dir.file();
+    create(path, kind, sets);
+    let had = std::fs::read(path).unwrap();
+    remember();
+    session(path, sets).close().unwrap();
+    kills(had, |n, file| {
+        std::fs::write(path, file).unwrap();
+        kept(path, sets, &format!("{kind}, {n} writes"));
+    });
+}
+
 macro_rules! kinds {
     ($($kind:ident)*) => {$(
         mod $kind {
@@ -156,6 +172,12 @@ macro_rules! kinds {
             fn a_refused_place_costs_no_row() {
                 super::a_refused_place_costs_no_row(stringify!($kind), &few_large_rows());
                 super::a_refused_place_costs_no_row(stringify!($kind), &many_rows());
+            }
+
+            #[test]
+            fn a_kill_costs_no_row() {
+                super::a_kill_costs_no_row(stringify!($kind), &few_large_rows());
+                super::a_kill_costs_no_row(stringify!($kind), &many_rows());
             }
         }
     )*};

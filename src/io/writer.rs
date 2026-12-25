@@ -3716,9 +3716,8 @@ pub struct BtreeV1DatasetInfo {
     pub config: BTreeV1Config,
     /// The chunks, in key order (`scaled` ascending, lexicographically).
     pub records: Vec<BtreeV1ChunkRecord>,
-    /// Pool of node-size blocks holding the tree's nodes: a flush
-    /// re-serializes the whole bulk-loaded tree over them and allocates only
-    /// the shortfall, so no flush can orphan a block it replaced.
+    /// The blocks of the tree's nodes, the root last: a flush writes the others
+    /// anew, then the root over, and frees those it had.
     pub node_addrs: Vec<u64>,
     /// Address of the tree's root node — what the version-3 data layout
     /// message carries. `UNDEF_ADDR` until a flush puts a node in the file,
@@ -3764,10 +3763,15 @@ impl BtreeV1DatasetInfo {
         node.encode(tree.node_size(), usize::from(sizeof_addr))
     }
 
-    /// Bulk-load the tree this index's records describe.
-    fn build_tree(&self, element_size: u64, sizeof_addr: usize) -> ChunkBTreeV1Tree {
+    fn node_size(&self, sizeof_addr: u8) -> u64 {
+        let rank = self.chunk_dims.len();
+        (self.config).chunk_btree_node_size(usize::from(sizeof_addr), rank) as u64
+    }
+
+    /// The chunks as the entries of a tree, and the key that closes it.
+    fn entries(&self, element_size: u64) -> (Vec<(ChunkKey, u64)>, ChunkKey) {
         let dims = self.key_dims(element_size);
-        let entries: Vec<(ChunkKey, u64)> = self
+        let entries = self
             .records
             .iter()
             .map(|r| {
@@ -3783,12 +3787,87 @@ impl BtreeV1DatasetInfo {
             .records
             .last()
             .map_or_else(|| vec![0; self.chunk_dims.len()], |r| r.scaled.clone());
-        ChunkBTreeV1Tree::build(
-            &entries,
-            ChunkKey::right_bound(&last, &dims),
-            &self.config,
-            sizeof_addr,
-        )
+        (entries, ChunkKey::right_bound(&last, &dims))
+    }
+
+    /// Bulk-load the tree this index's records describe.
+    fn build_tree(&self, element_size: u64, sizeof_addr: usize) -> ChunkBTreeV1Tree {
+        let (entries, end_key) = self.entries(element_size);
+        ChunkBTreeV1Tree::build(&entries, end_key, &self.config, sizeof_addr)
+    }
+
+    /// The tree of the chunks there are in the nodes the file has, and where
+    /// those are: each chunk is in the leaf whose bounds it is within, and a
+    /// node left with none goes. `None` where a leaf has not the room.
+    fn tree_in_place(
+        &self,
+        handle: &FileHandle,
+        element_size: u64,
+        sizeof_addr: usize,
+    ) -> IoResult<Option<(ChunkBTreeV1Tree, Vec<u64>)>> {
+        let rank = self.chunk_dims.len();
+        let node_size = self.node_size(sizeof_addr as u8);
+        let cap = self.config.chunk_max_entries();
+        let Some(&root) = self.node_addrs.last() else {
+            return Ok(None);
+        };
+        let mut levels = Vec::new();
+        let mut level = vec![root];
+        while !level.is_empty() {
+            let mut nodes = Vec::with_capacity(level.len());
+            let mut below = Vec::new();
+            for &addr in &level {
+                let image = handle.read_at(addr, node_size)?;
+                let node = ChunkBTreeV1Node::decode(&image, sizeof_addr, rank, cap)?;
+                if node.level > 0 {
+                    below.extend(&node.children);
+                }
+                nodes.push((addr, node));
+            }
+            levels.push(nodes);
+            level = below;
+        }
+
+        let (entries, end_key) = self.entries(element_size);
+        let mut fills: Vec<Vec<usize>> = Vec::new();
+        let mut addrs = Vec::new();
+        // Which nodes of the level below stay.
+        let mut stay: Vec<bool> = Vec::new();
+        for nodes in levels.iter().rev() {
+            let mut start = 0;
+            let mut fill = Vec::with_capacity(nodes.len());
+            for (i, (_, node)) in nodes.iter().enumerate() {
+                let end = match nodes.get(i + 1) {
+                    _ if node.level > 0 => start + node.children.len(),
+                    Some((_, next)) => {
+                        entries.partition_point(|(key, _)| key.offsets < next.keys[0].offsets)
+                    }
+                    None => entries.len(),
+                };
+                fill.push(match node.level {
+                    0 => end - start,
+                    _ => stay[start..end].iter().filter(|&&stays| stays).count(),
+                });
+                start = end;
+            }
+            if fill.iter().any(|&n| n > usize::from(cap)) {
+                return Ok(None);
+            }
+            stay = fill.iter().map(|&n| n > 0).collect();
+            let kept = nodes.iter().zip(&stay).filter(|(_, &stays)| stays);
+            let kept: Vec<u64> = kept.map(|((addr, _), _)| *addr).collect();
+            fill.retain(|&n| n > 0);
+            fills.push(fill);
+            if kept.len() == 1 {
+                break;
+            }
+            addrs.extend(kept);
+        }
+        // Whatever level comes down to one node, that is the root.
+        addrs.push(root);
+        let fill = |level: u8, _| std::mem::take(&mut fills[usize::from(level)]);
+        let tree = ChunkBTreeV1Tree::with_fill(&entries, end_key, &self.config, sizeof_addr, fill);
+        Ok(Some((tree, addrs)))
     }
 
     /// Where `scaled` sits in [`records`](Self::records): `Ok` at its record,
@@ -5411,7 +5490,7 @@ fn rebuild_dataset(
                 mut node_addrs,
                 ..
             } = walk;
-            // The walk starts at the root, which the pool keeps last.
+            // The walk starts at the root, which goes last.
             if !node_addrs.is_empty() {
                 node_addrs.rotate_left(1);
             }
@@ -12274,12 +12353,9 @@ impl Hdf5Writer {
         // every other index has is, here, the root pointer inside the layout
         // message.
         if let Some(bt1) = &m.btree_v1 {
-            let element_size = m.datatype.element_size() as u64;
-            let node_size = bt1
-                .build_tree(element_size, self.ctx.sizeof_addr as usize)
-                .node_size();
+            let node_size = bt1.node_size(self.ctx.sizeof_addr);
             for &a in &bt1.node_addrs {
-                out.push((a, node_size as u64, FreeSpaceClass::Metadata));
+                out.push((a, node_size, FreeSpaceClass::Metadata));
             }
             return Ok(());
         }
@@ -25788,8 +25864,8 @@ impl Hdf5Writer {
     }
 
     /// Version-1-B-tree half of [`cut_chunks`](Self::cut_chunks): drop the
-    /// records of the chunks — the next flush re-serializes the smaller tree
-    /// over the node pool and releases the surplus node blocks.
+    /// records of the chunks — the next flush writes the smaller tree and
+    /// releases the nodes it had.
     fn prune_btree_v1_chunks(
         &self,
         index: usize,
@@ -25983,62 +26059,9 @@ impl Hdf5Writer {
         }
 
         // Version-1-B-tree-indexed dataset
-        if let Some(ref bt1) = m.btree_v1 {
-            // Bulk-loaded over a block pool: every node of a v1 tree is the
-            // width its "K" value gives, so a block stays usable however the
-            // tree reshapes, and only the shortfall is ever allocated.
-            let element_size = m.datatype.element_size() as u64;
-            let tree = bt1.build_tree(element_size, self.ctx.sizeof_addr as usize);
-            let node_size = tree.node_size() as u64;
-            // The root keeps its block, which the dataset's header names.
-            let mut node_addrs = bt1.node_addrs.clone();
-            let mut room = self.room();
-            let mut taken = HashSet::new();
-            while node_addrs.len() < tree.node_count() {
-                let addr = room.take(node_size, FreeSpaceClass::Metadata);
-                taken.insert(addr);
-                node_addrs.insert(node_addrs.len().saturating_sub(1), addr);
-            }
-            // An empty tree keeps its blocks for the root to come, or for the
-            // close to free.
-            let surplus = match tree.node_count() {
-                0 => 0,
-                nodes => node_addrs.len() - nodes,
-            };
-            let surplus: Vec<u64> = node_addrs.drain(..surplus).collect();
-            // Rewritten in place and the surplus released right after, where
-            // the v2 B-tree goes copy-on-write for a live SWMR reader: this
-            // index lives only in a classic file, which `start_swmr` refuses
-            // outright (and upstream says the same in `H5D_COPS_BTREE`).
-            // The new nodes first, for those in place to name.
-            let images = tree.encode(&node_addrs)?;
-            let nodes = images.iter().zip(&node_addrs);
-            let (new, in_place): (Vec<_>, Vec<_>) =
-                nodes.partition(|&(_, addr)| taken.contains(addr));
-            for (image, &addr) in new {
-                self.write_new(addr, image)?;
-            }
-            room.keep_in_file()?;
-            for (image, &addr) in in_place {
-                self.write_index(&ds, addr, image)?;
-            }
-            if let (0, Some(&root)) = (tree.node_count(), node_addrs.last()) {
-                // The header in the file names the root until it is rewritten.
-                let image = bt1.empty_root(element_size, &tree, self.ctx.sizeof_addr)?;
-                self.write_index(&ds, root, &image)?;
-            }
-            for addr in surplus {
-                self.free_node(&ds, addr, node_size);
-            }
-            // The root is the last node the bulk load emits, and is undefined
-            // while the dataset has no chunks — what the version-3 data
-            // layout message then carries, exactly as libhdf5 leaves it.
-            let root_addr = tree.root_address(&node_addrs);
+        if m.btree_v1.is_some() {
             let layout = m.layout_message();
-            let bt1 = m.btree_v1.as_mut().unwrap();
-            bt1.node_addrs = node_addrs;
-            bt1.root_addr = root_addr;
-            bt1.unflushed = false;
+            self.lay_tree_v1(&ds, &mut m, || Ok(()))?;
             if m.layout_message() != layout {
                 self.dirty_header(m.obj_header_addr);
             }
@@ -26095,6 +26118,81 @@ impl Hdf5Writer {
             }
         }
         bt2.unflushed = false;
+        ds.apart.lock().tree = true;
+        Ok(())
+    }
+
+    /// Write the version-1 B-tree of `ds`, if it has one. Its nodes filled anew,
+    /// one can lose chunks to its neighbour, so all but the root go to fresh
+    /// blocks, and the root, which the dataset's header names, is written over
+    /// last, after `between`. Where the file refuses those blocks, each chunk
+    /// stays in the leaf it is in, and the nodes are written over.
+    fn lay_tree_v1(
+        &self,
+        ds: &DatasetCell,
+        m: &mut DatasetInfo,
+        between: impl FnOnce() -> IoResult<()>,
+    ) -> IoResult<()> {
+        let element_size = m.datatype.element_size() as u64;
+        let sizeof_addr = usize::from(self.ctx.sizeof_addr);
+        let Some(bt1) = m.btree_v1.as_mut() else {
+            return Ok(());
+        };
+        let mut tree = bt1.build_tree(element_size, sizeof_addr);
+        let node_size = tree.node_size() as u64;
+        let had_root = bt1.node_addrs.last().copied();
+        if tree.node_count() == 0 {
+            if let Some(root) = had_root {
+                // The header in the file names the root until it is rewritten.
+                let image = bt1.empty_root(element_size, &tree, self.ctx.sizeof_addr)?;
+                self.write_index(ds, root, &image)?;
+            }
+            // The blocks stay for the root to come, or for the close to free.
+            bt1.root_addr = UNDEF_ADDR;
+            bt1.unflushed = false;
+            ds.apart.lock().tree = true;
+            return Ok(());
+        }
+
+        let mut room = self.room();
+        let mut take = || room.take(node_size, FreeSpaceClass::Metadata);
+        let mut node_addrs: Vec<u64> = (1..tree.node_count()).map(|_| take()).collect();
+        node_addrs.push(had_root.unwrap_or_else(take));
+        let mut images = tree.encode(&node_addrs)?;
+        let mut fresh = images.len() - usize::from(had_root.is_some());
+        let laid = (images[..fresh].iter().zip(&node_addrs))
+            .try_for_each(|(image, &addr)| self.write_new(addr, image));
+        if let Err(refused) = laid.and_then(|()| room.keep_in_file()) {
+            if had_root.is_none() || !bt1.unflushed {
+                return Err(refused);
+            }
+            let Ok(Some(in_place)) = bt1.tree_in_place(&self.handle, element_size, sizeof_addr)
+            else {
+                return Err(refused);
+            };
+            (tree, node_addrs) = in_place;
+            images = tree.encode(&node_addrs)?;
+            fresh = 0;
+        }
+        let stay: HashSet<u64> = node_addrs.iter().copied().collect();
+        let mut superseded = bt1.node_addrs.clone();
+        superseded.retain(|addr| !stay.contains(addr));
+        // Refused from here on, the root may name either: the next tree that
+        // goes out gives back the nodes of both.
+        bt1.node_addrs = [&superseded[..], &node_addrs[..]].concat();
+        between()?;
+        for (image, &addr) in images.iter().zip(&node_addrs).skip(fresh) {
+            self.write_index(ds, addr, image)?;
+        }
+        for addr in superseded {
+            self.free_node(ds, addr, node_size);
+        }
+        // The root is the last node the bulk load emits, and is undefined
+        // while the dataset has no chunks — what the version-3 data layout
+        // message then carries, exactly as libhdf5 leaves it.
+        bt1.root_addr = tree.root_address(&node_addrs);
+        bt1.node_addrs = node_addrs;
+        bt1.unflushed = false;
         ds.apart.lock().tree = true;
         Ok(())
     }

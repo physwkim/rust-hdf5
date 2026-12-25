@@ -630,14 +630,26 @@ impl ChunkBTreeV1Tree {
         config: &BTreeV1Config,
         sizeof_addr: usize,
     ) -> Self {
+        let cap = (config.chunk_max_entries() as usize).max(1);
+        Self::with_fill(entries, end_key, config, sizeof_addr, |_, n| spread(n, cap))
+    }
+
+    /// [`build`](Self::build), with the `n` children of a level spread over
+    /// its nodes as `fill(level, n)` says.
+    pub(crate) fn with_fill(
+        entries: &[(ChunkKey, u64)],
+        end_key: ChunkKey,
+        config: &BTreeV1Config,
+        sizeof_addr: usize,
+        mut fill: impl FnMut(u8, usize) -> Vec<usize>,
+    ) -> Self {
         let rank = end_key.offsets.len().saturating_sub(1);
         let node_size = config.chunk_btree_node_size(sizeof_addr, rank);
-        let cap = (config.chunk_max_entries() as usize).max(1);
         let mut nodes: Vec<TreeNode> = Vec::new();
 
         if !entries.is_empty() {
             // Level 0: the chunks themselves.
-            let mut level_range = spread(entries.len(), cap)
+            let mut level_range = fill(0, entries.len())
                 .into_iter()
                 .scan(0usize, |start, m| {
                     let range = *start..*start + m;
@@ -679,7 +691,7 @@ impl ChunkBTreeV1Tree {
                 let children: Vec<usize> = (base..base + count).collect();
                 level += 1;
                 let mut start = 0usize;
-                level_range = spread(count, cap)
+                level_range = fill(level, count)
                     .into_iter()
                     .map(|m| {
                         let run = &children[start..start + m];

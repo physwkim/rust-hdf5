@@ -367,6 +367,7 @@ mod tests {
     mod refused_place;
     mod rewrites;
     mod rewritten_strings;
+    mod tree_in_place;
 
     struct TmpDir(PathBuf);
 
