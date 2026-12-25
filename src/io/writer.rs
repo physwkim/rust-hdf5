@@ -515,9 +515,6 @@ impl Counter {
     fn set(&self, value: u64) {
         self.0.set(value);
     }
-    fn take(&self) -> u64 {
-        self.0.take()
-    }
     fn bump(&self) {
         self.0.set(self.0.get() + 1);
     }
@@ -542,9 +539,6 @@ impl Counter {
     }
     fn set(&self, value: u64) {
         self.0.store(value, std::sync::atomic::Ordering::Release);
-    }
-    fn take(&self) -> u64 {
-        self.0.swap(0, std::sync::atomic::Ordering::AcqRel)
     }
     fn bump(&self) {
         self.0.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
@@ -6520,10 +6514,10 @@ pub struct Hdf5Writer {
     /// INVARIANT: a write below it names no block past it
     /// ([`write_index`](Self::write_index)).
     named_end: Counter,
-    /// Nonzero once a block was taken below `named_end` and written, until
-    /// the file has taken that write: see
-    /// [`settle_new_blocks`](Self::settle_new_blocks).
-    reused: Counter,
+    /// How many blocks [`write_new`](Self::write_new) wrote.
+    new_blocks: Counter,
+    /// How many of `new_blocks` the file is known to have.
+    settled_blocks: Counter,
     /// The end of what the object headers in the file name, zero while it has
     /// none: `named_end` as the last header phase left it.
     headers_end: u64,
@@ -8078,7 +8072,8 @@ impl Hdf5Writer {
             closing: Closing::Open,
             swmr_active: false,
             named_end: Counter::at(superblock_size as u64),
-            reused: Counter::new(),
+            new_blocks: Counter::new(),
+            settled_blocks: Counter::new(),
             headers_end: 0,
             unlinked: Lock::new(Vec::new()),
             cwfs: Slot::new(Vec::new(), &epoch),
@@ -10229,7 +10224,8 @@ impl Hdf5Writer {
             closing: Closing::Open,
             swmr_active: false,
             named_end: Counter::at(eoa),
-            reused: Counter::new(),
+            new_blocks: Counter::new(),
+            settled_blocks: Counter::new(),
             headers_end: eoa,
             unlinked: Lock::new(Vec::new()),
             cwfs: Slot::new(Vec::new(), &epoch),
@@ -18518,30 +18514,25 @@ impl Hdf5Writer {
     /// through where that of its new chunk did not.
     fn settle_new_blocks(&self) -> IoResult<()> {
         let eof = self.allocator.eof();
-        let reused = self.reused.take();
-        if eof <= self.named_end.get() && reused == 0 {
+        let written = self.new_blocks.get();
+        if eof <= self.named_end.get() && written == self.settled_blocks.get() {
             return Ok(());
         }
         // Under SWMR no write of a new block waits: each is in the file by now.
         let settled = match self.swmr_active {
             true => eof,
             // A block taken but not written yet can lie past the file's end.
-            false => eof.min(self.handle.reach().inspect_err(|_| {
-                if reused != 0 {
-                    self.reused.set(reused);
-                }
-            })?),
+            false => eof.min(self.handle.reach()?),
         };
         self.named_end.raise(settled);
+        self.settled_blocks.raise(written);
         Ok(())
     }
 
     /// Write `bytes` over a block just taken, which nothing names yet.
     fn write_new(&self, addr: u64, bytes: &[u8]) -> IoResult<()> {
         self.handle.write_at(addr, bytes)?;
-        if addr < self.named_end.get() {
-            self.reused.set(1);
-        }
+        self.new_blocks.bump();
         Ok(())
     }
 
