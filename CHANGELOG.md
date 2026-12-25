@@ -62,6 +62,10 @@
   reopened file takes its unfiltered size once: 1000 sessions appending
   640 KB in all leave 347 KiB with an extensible array, 275 KiB with 0.8.7.
   Rewriting a chunk adds nothing.
+- With `dont_filter_partial_chunks`, a refused close of a session that gave an
+  edge chunk its other form leaves the dataset as before the session, also
+  what a dataset flush had written. 0.8.7 kept all of it in 33 of 198 such
+  closes, and left 117 of the files unreadable.
 - Deleting a dataset frees its blocks at once, so after a refused close the
   old name may read data written later.
 - A band of a SWMR append refused half-way may leave its bytes past the
