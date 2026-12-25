@@ -114,39 +114,74 @@ fn a_session_that_appends_leaves_the_file_no_longer_than_its_blocks() {
     }
 }
 
-/// What its readers follow lies in the file, in that order: the blocks, then
-/// one superblock a flush, and nothing for blocks to come.
+/// Each once, before anything in the file names a block past the last one, and
+/// when the file is that long and no longer.
 #[test]
-fn a_swmr_session_states_an_end_once_a_flush() {
+fn a_swmr_session_states_an_end_before_it_names_a_block_past_the_last() {
+    const N: u64 = 40;
     let dir = TmpDir::new("length-swmr");
     let mut w = SwmrWriter::create(&dir.file()).unwrap();
-    let u8_type = DatatypeMessage::u8_type();
-    let i = w
-        .create_streaming_dataset("frames", u8_type, &[4096])
+    let u8_type = || DatatypeMessage::u8_type();
+    let hole = w
+        .create_grid_dataset("hole", u8_type(), &[1, 60000], &[1, 60000])
         .unwrap();
+    let deflate = || FilterPipeline::deflate(1);
+    let grid = w
+        .create_grid_dataset_compressed("grid", u8_type(), &[N, C], &[1, C], deflate())
+        .unwrap();
+    let frames = w
+        .create_streaming_dataset("frames", u8_type(), &[4096])
+        .unwrap();
+    w.write_chunk_at(hole, &[0, 0], &noise(0, 60000)).unwrap();
+    // Room below the end the superblock states.
+    w.writer_mut().delete_dataset("hole").unwrap();
     w.start_swmr().unwrap();
-    remember();
-    for frame in 0..200 {
-        w.append_frame(i, &noise(frame, 4096)).unwrap();
-        if frame % 10 == 9 {
-            w.flush().unwrap();
+    let mut file = std::fs::read(dir.file()).unwrap();
+    let chunk = |c: u64, turn: u64| {
+        let mut chunk = noise(turn * N + c, C as usize);
+        chunk[(C / 2 + turn * 20) as usize..].fill(7);
+        chunk
+    };
+    let read = |bytes: &[u8], when: &str| {
+        std::fs::write(dir.0.join("then.h5"), bytes).unwrap();
+        let r = Hdf5Reader::open(&dir.0.join("then.h5"));
+        r.unwrap_or_else(|e| panic!("{when}: {e}"))
+    };
+    for turn in 1..=10 {
+        remember();
+        for c in 0..N {
+            w.write_chunk_at(grid, &[c, 0], &chunk(c, turn)).unwrap();
         }
-    }
-    let did = DID.take().unwrap();
-    let mut long = 0;
-    let mut ends = 0;
-    for did in did {
-        match did {
-            Did::Wrote(0, superblock) => {
-                assert!(end(&superblock) <= long, "{ends}");
-                ends += 1;
+        w.append_frame(frames, &noise(turn, 4096)).unwrap();
+        w.flush().unwrap();
+        let mut stated = end(&file);
+        for (i, did) in DID.take().unwrap().into_iter().enumerate() {
+            let when = format!("turn {turn}, write {i}");
+            match did {
+                Did::Wrote(at, bytes) => {
+                    if at == 0 {
+                        assert!(end(&bytes) > stated, "{when}: {stated} again");
+                        stated = end(&bytes);
+                    }
+                    let to = at as usize + bytes.len();
+                    file.resize(file.len().max(to), 0);
+                    file[at as usize..to].copy_from_slice(&bytes);
+                }
+                Did::Cut(len) => file.resize(len as usize, 0),
+                Did::Kept(_) | Did::Synced => panic!("{when}: synced"),
             }
-            Did::Wrote(at, bytes) => long = long.max(at + bytes.len() as u64),
-            Did::Cut(len) => panic!("made {len} long"),
-            Did::Kept(_) | Did::Synced => panic!("synced"),
+            assert!(stated <= file.len() as u64, "{when}: {stated}");
+            let r = read(&file, &when);
+            for c in 0..N {
+                let got = r.read_slice("grid", &[c, 0], &[1, C]);
+                let got: Vec<u8> = got.unwrap_or_else(|e| panic!("{when}, chunk {c}: {e}"));
+                let had = [chunk(c, turn - 1), chunk(c, turn)];
+                assert!(turn == 1 || had.contains(&got), "{when}, chunk {c}");
+            }
         }
+        assert_eq!(stated, file.len() as u64, "turn {turn}");
+        assert_eq!(file, std::fs::read(dir.file()).unwrap(), "turn {turn}");
     }
-    assert_eq!(ends, 20);
     w.close().unwrap();
 }
 

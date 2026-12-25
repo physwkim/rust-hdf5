@@ -15,7 +15,6 @@ use std::path::Path;
 
 use crate::format::alloc::{copied, reserve, try_collected, with_room, zeroed};
 use crate::format::messages::datatype::DatatypeMessage;
-use crate::format::superblock::{FLAG_SWMR_WRITE, FLAG_WRITE_ACCESS};
 
 use crate::io::hyperslab::{copy_row, for_each_dual_row};
 use crate::io::writer::{ChunkBytes, ChunkCreateProps, Entered, Hdf5Writer};
@@ -1080,11 +1079,9 @@ impl SwmrWriter {
                 }
             }
 
-            // Step 3: Re-write superblock with updated EOF.
-            refused.keep(
-                self.writer
-                    .write_superblock(FLAG_WRITE_ACCESS | FLAG_SWMR_WRITE),
-            );
+            // Step 3: Have the superblock state the EOF, where nothing written
+            // above had to.
+            refused.keep(self.writer.state_end());
         }
 
         refused.into_result()

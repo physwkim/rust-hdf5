@@ -53,8 +53,8 @@ pub(super) enum Session {
     Closing {
         sync: bool,
     },
-    /// Its readers follow addresses past the end, so only what they are to
-    /// find is written, in the order issued: `write_superblock` states it.
+    /// Its readers find no longer file than the blocks need, and no write is
+    /// synced.
     Swmr,
 }
 
@@ -130,10 +130,7 @@ impl FileEnd {
                 }
                 return self.raise(handle, end);
             }
-            Session::Swmr => {
-                self.kept.raise(end);
-                return Ok(());
-            }
+            Session::Swmr => return self.raise(handle, end),
         }
         // Before the file is made longer too: xfs writes out all there is past
         // the length the disk has.

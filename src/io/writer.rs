@@ -27367,6 +27367,12 @@ impl Hdf5Writer {
         Ok(())
     }
 
+    /// Have the superblock in the file state an end past every block, which is
+    /// all of it that a SWMR session changes.
+    pub(crate) fn state_end(&self) -> IoResult<()> {
+        self.raise_named_end(self.allocator.eof())
+    }
+
     /// Write the superblock, with `eof` as the end it states.
     fn put_superblock(&mut self, flags: u8, eof: u64) -> IoResult<()> {
         self.forget_live_view();
