@@ -724,3 +724,28 @@ fn a_full_copy_on_write_disk_leaves_the_chunks_readable() {
         }
     }
 }
+
+/// The nodes of a version-2 B-tree move down with no chunk to move.
+#[test]
+fn a_close_moves_the_nodes_alone() {
+    let (rows, width) = (120, 3000);
+    let dir = TmpDir::new("nodes-alone");
+    let f = H5File::options().libver(LibverBound::V110);
+    let f = f.create(dir.file()).unwrap();
+    let d = (f.new_dataset::<u8>().shape([rows, width]))
+        .chunk(&[1, width])
+        .max_shape(&[None, None])
+        .create("d")
+        .unwrap();
+    let values = noise(4, (rows * width) as usize);
+    d.write_raw(&values).unwrap();
+    f.close().unwrap();
+    let f = H5File::open_rw(dir.file()).unwrap();
+    let d = f.dataset_writer("d").unwrap();
+    d.set_extent(&[rows - 1, width]).unwrap();
+    d.flush().unwrap();
+    f.close().unwrap();
+    let f = H5File::open(dir.file()).unwrap();
+    let got = f.dataset("d").unwrap().read_raw::<u8>().unwrap();
+    assert!(got == values[..((rows - 1) * width) as usize]);
+}

@@ -327,7 +327,7 @@ impl Hdf5Writer {
         };
         // A sync for all of them, not for each.
         let together = match turns.ordered {
-            true => chunks.len(),
+            true => chunks.len().max(1),
             false => 1,
         };
         for chunks in chunks[lowest..].chunks_mut(together) {
