@@ -2419,27 +2419,45 @@ enum ChunkAt<'a> {
 #[derive(Clone, Copy)]
 enum ChunkBody<'a> {
     Bytes(&'a [u8]),
-    /// The bytes the chunk's block has, to go to another one.
-    Move(&'a [u8], To),
+    /// A copy of the chunk's block, for its record in the file to name.
+    Copy(ChunkRecord),
     Block(ChunkRecord),
 }
 
 impl ChunkBody<'_> {
     fn len(self) -> u64 {
         match self {
-            ChunkBody::Bytes(b) | ChunkBody::Move(b, _) => b.len() as u64,
-            ChunkBody::Block(b) => b.nbytes,
+            ChunkBody::Bytes(b) => b.len() as u64,
+            ChunkBody::Copy(b) | ChunkBody::Block(b) => b.nbytes,
         }
     }
 }
 
-/// Where a close moves a chunk.
-#[derive(Clone, Copy, PartialEq)]
-enum To {
-    /// The lowest hole that fits, if any does.
-    Hole,
-    /// The end of the file, whatever holes there are.
-    End,
+/// Writes over what the file has, to take back together.
+struct Overwrites<'a> {
+    handle: &'a FileHandle,
+    had: Vec<(u64, Option<Vec<u8>>)>,
+}
+
+impl Overwrites<'_> {
+    fn write(&mut self, at: u64, bytes: &[u8]) -> std::io::Result<()> {
+        let had = self.handle.read_at(at, bytes.len() as u64).ok();
+        self.had.push((at, had));
+        self.handle.write_through(at, bytes)
+    }
+
+    /// Put back what the file had, and tell whether it has it.
+    fn take_back(self) -> bool {
+        for (at, had) in self.had.iter().rev() {
+            // Where the write was refused at once, so is this one.
+            let _ = (had.as_ref()).map(|had| self.handle.write_through(*at, had));
+        }
+        self.had.iter().all(|(at, had)| {
+            had.as_ref().is_some_and(|had| {
+                (self.handle.read_at(*at, had.len() as u64)).is_ok_and(|now| now == *had)
+            })
+        })
+    }
 }
 
 /// A chunk whose form changes with the extent: the block its record names,
@@ -18625,32 +18643,29 @@ impl Hdf5Writer {
     ) -> IoResult<(u64, Option<FileRecord>)> {
         const CLASS: FreeSpaceClass = FreeSpaceClass::RawData;
         ds.stores.bump();
-        let (bytes, moves) = match body {
-            ChunkBody::Bytes(bytes) => (bytes, None),
-            ChunkBody::Move(bytes, to) => (bytes, Some(to)),
+        let old = old.filter(|old| old.addr != UNDEF_ADDR);
+        let on_file = || match old {
+            // Under SWMR a reader may hold an index the file no longer has.
+            _ if self.swmr_active => OnFile::Unknown,
+            Some(old) if old.addr < self.named_end.get() => on_file(old),
+            _ => OnFile::Nothing,
+        };
+        let bytes = match body {
+            ChunkBody::Bytes(bytes) => bytes,
+            ChunkBody::Copy(copy) => return self.name_copy(old, copy, on_file().record()),
             ChunkBody::Block(b) => return Ok((b.addr, None)),
         };
         let new_len = bytes.len() as u64;
-        let old = old.filter(|old| old.addr != UNDEF_ADDR);
         // Same stored size: overwrite in place. This is every unfiltered
         // rewrite (the stored size is fixed by the chunk shape) and every
         // filtered rewrite that compressed to the same length.
         let stays =
             |old: &ChunkRecord| old.nbytes == new_len && (old.mask == mask || self.swmr_active);
-        if let Some(old) = old.filter(|old| moves.is_none() && stays(old)) {
+        if let Some(old) = old.filter(stays) {
             self.handle.write_at(old.addr, bytes)?;
             return Ok((old.addr, None));
         }
-        let named_end = self.named_end.get();
-        let on_file = match old {
-            // Under SWMR a reader may hold an index the file no longer has.
-            _ if self.swmr_active => OnFile::Unknown,
-            Some(old) if old.addr < named_end => on_file(old),
-            _ => OnFile::Nothing,
-        };
-        if moves.is_some() && !matches!(on_file, OnFile::Record(_)) {
-            return Ok((old.map_or(UNDEF_ADDR, |old| old.addr), None));
-        }
+        let on_file = on_file();
         let (Some(old), false) = (old, matches!(on_file, OnFile::Unknown)) else {
             let addr = self.allocator.allocate(new_len, CLASS);
             if let Err(e) = self.write_new(addr, bytes) {
@@ -18664,25 +18679,16 @@ impl Hdf5Writer {
         };
         let mut record = on_file.record();
 
-        let addr = match moves {
-            Some(To::Hole) => match self.allocator.allocate_hole(new_len, CLASS) {
-                Some(addr) => addr,
-                None => return Ok((old.addr, None)),
-            },
-            Some(To::End) => self.allocator.allocate_end(new_len),
-            None => (self.allocator).replace(old.addr, old.nbytes, new_len, CLASS),
-        };
+        let addr = (self.allocator).replace(old.addr, old.nbytes, new_len, CLASS);
         let new = addr..addr + new_len;
         let was = old.addr..old.addr + old.nbytes;
         let of = |part: &std::ops::Range<u64>| {
             &bytes[(part.start - addr) as usize..(part.end - addr) as usize]
         };
         let taken = outside(&new, &was);
-        // What the file had where it is written over, to put back.
-        let mut undo = Vec::new();
-        let mut overwrite = |at: u64, bytes: &[u8]| {
-            undo.push((at, self.handle.read_at(at, bytes.len() as u64).ok()));
-            self.handle.write_through(at, bytes)
+        let mut over = Overwrites {
+            handle: &self.handle,
+            had: Vec::new(),
         };
         let settled = (taken.iter())
             .try_for_each(|part| self.write_new(part.start, of(part)))
@@ -18691,36 +18697,26 @@ impl Hdf5Writer {
                 false => Ok(()),
             })
             .and_then(|()| {
-                let over = new.start.max(was.start)..new.end.min(was.end);
-                if over.is_empty() {
+                let both = new.start.max(was.start)..new.end.min(was.end);
+                if both.is_empty() {
                     return Ok(());
                 }
-                let bytes = of(&over);
+                let bytes = of(&both);
                 match record.is_none() && self.handle.stages(bytes.len()) {
-                    true => self.write_new(over.start, bytes),
-                    false => Ok(overwrite(over.start, bytes)?),
+                    true => self.write_new(both.start, bytes),
+                    false => Ok(over.write(both.start, bytes)?),
                 }
             })
             .and_then(|()| match &mut record {
                 Some(record) => {
                     let set = record.set(addr, new_len, mask, self.ctx.sizeof_addr);
-                    Ok(overwrite(record.at + set.start as u64, &record.bytes[set])?)
+                    Ok(over.write(record.at + set.start as u64, &record.bytes[set])?)
                 }
                 None => Ok(()),
             });
         if let Err(e) = settled {
-            for (at, had) in undo.iter().rev() {
-                // Where the write was refused at once, so is this one.
-                let _ = (had.as_ref()).map(|had| self.handle.write_through(*at, had));
-            }
-            let has = |(at, had): &(u64, Option<Vec<u8>>)| {
-                let had = had.as_ref();
-                had.is_some_and(|had| {
-                    (self.handle.read_at(*at, had.len() as u64)).is_ok_and(|now| now == *had)
-                })
-            };
             // Otherwise the record may name the new block.
-            if undo.iter().all(has) {
+            if over.take_back() {
                 for part in taken {
                     let len = part.end - part.start;
                     self.allocator
@@ -18736,6 +18732,34 @@ impl Hdf5Writer {
                 .release(&self.handle, part.start, len, old.nbytes, CLASS);
         }
         Ok((addr, record))
+    }
+
+    /// Have `record`, which the file has of the chunk at `old`, name the copy
+    /// of it. Without one the chunk stays, and the copy is given back. Refused,
+    /// it is too, unless the record may name it.
+    fn name_copy(
+        &self,
+        old: Option<ChunkRecord>,
+        copy: ChunkRecord,
+        record: Option<FileRecord>,
+    ) -> IoResult<(u64, Option<FileRecord>)> {
+        let give_back = || self.give_back(&[(copy.addr, copy.nbytes, FreeSpaceClass::RawData)]);
+        let Some(mut record) = record else {
+            give_back();
+            return Ok((old.map_or(UNDEF_ADDR, |old| old.addr), None));
+        };
+        let mut over = Overwrites {
+            handle: &self.handle,
+            had: Vec::new(),
+        };
+        let set = record.set(copy.addr, copy.nbytes, copy.mask, self.ctx.sizeof_addr);
+        if let Err(e) = over.write(record.at + set.start as u64, &record.bytes[set]) {
+            if over.take_back() {
+                give_back();
+            }
+            return Err(e.into());
+        }
+        Ok((copy.addr, Some(record)))
     }
 
     /// Give up a chunk's block. One the index in the file may name stays as it
@@ -22962,7 +22986,7 @@ impl Hdf5Writer {
             (ChunkAt::BtreeV1(c), _) => self.record_btree_v1_chunk(ds, c, body, mask),
             (ChunkAt::Single, _) => self.record_single_chunk(ds, body, mask),
             (ChunkAt::Implicit(c), ChunkBody::Bytes(b)) => self.record_implicit_chunk(ds, c, b),
-            (ChunkAt::Implicit(_), ChunkBody::Move(..) | ChunkBody::Block(_)) => {
+            (ChunkAt::Implicit(_), ChunkBody::Copy(_) | ChunkBody::Block(_)) => {
                 Err(crate::io::IoError::InvalidState(
                     "an implicitly indexed chunk has one place".into(),
                 ))
@@ -25792,6 +25816,9 @@ impl Hdf5Writer {
         self.finish_steps(&ds)?;
         self.flush_chunk_cache(index)?;
         self.flush_dataset_synced(index, sync)?;
+        if sync {
+            ds.apart.lock().promised = true;
+        }
         self.finish_begun(&ds)
     }
 
@@ -25890,42 +25917,7 @@ impl Hdf5Writer {
 
         // BT2-indexed dataset
         if let Some(IndexState::Allocated(ref mut bt2)) = m.btree_v2 {
-            // Bulk-load the index and lay it out copy-on-write: unchanged
-            // nodes keep their blocks, changed ones go to fresh blocks, and the
-            // header is written last, so a reader holding the previous header
-            // walks an intact tree throughout.
-            let tree = bt2.index.build_tree(&self.ctx);
-            let node_size = tree.node_size as u64;
-            let mut room = self.room();
-            let placed = tree.place(&self.ctx, &bt2.nodes, &mut || {
-                room.take(node_size, FreeSpaceClass::Metadata)
-            });
-            for &i in &placed.writes {
-                let node = &placed.nodes[i];
-                self.write_new(node.addr, &node.image)?;
-            }
-            room.keep_in_file()?;
-
-            // The root is the last node the bulk load emits.
-            let root_addr = placed.nodes.last().map_or(UNDEF_ADDR, |n| n.addr);
-            let hdr_encoded = tree.header(root_addr).encode(&self.ctx);
-            bt2.nodes = placed.nodes;
-            bt2.superseded.extend(placed.superseded);
-            self.write_index(&ds, bt2.bt2_header_addr, &hdr_encoded)?;
-
-            // Under SWMR a reader may still be walking the tree the previous
-            // header named, so its blocks stay out of the free list — as in
-            // libhdf5, whose shadowed nodes are never freed
-            // (`H5B2__shadow_leaf`) — the same rule `store_chunk` applies to
-            // a relocated chunk.
-            for addr in std::mem::take(&mut bt2.superseded) {
-                if !self.swmr_active {
-                    self.free_node(&ds, addr, node_size);
-                }
-            }
-            bt2.unflushed = false;
-            ds.apart.lock().tree = true;
-
+            self.lay_tree(&ds, bt2, || Ok(()))?;
             if sync {
                 self.handle.sync_data()?;
             }
@@ -25999,6 +25991,53 @@ impl Hdf5Writer {
             return Ok(());
         }
 
+        Ok(())
+    }
+
+    /// Write the v2 B-tree `bt2` of `ds`, with `between` once the file has its
+    /// new nodes and before its header names them.
+    fn lay_tree(
+        &self,
+        ds: &DatasetCell,
+        bt2: &mut Bt2DatasetInfo,
+        between: impl FnOnce() -> IoResult<()>,
+    ) -> IoResult<()> {
+        // Bulk-load the index and lay it out copy-on-write: unchanged
+        // nodes keep their blocks, changed ones go to fresh blocks, and the
+        // header is written last, so a reader holding the previous header
+        // walks an intact tree throughout.
+        let tree = bt2.index.build_tree(&self.ctx);
+        let node_size = tree.node_size as u64;
+        let mut room = self.room();
+        let placed = tree.place(&self.ctx, &bt2.nodes, &mut || {
+            room.take(node_size, FreeSpaceClass::Metadata)
+        });
+        for &i in &placed.writes {
+            let node = &placed.nodes[i];
+            self.write_new(node.addr, &node.image)?;
+        }
+        room.keep_in_file()?;
+
+        // The root is the last node the bulk load emits.
+        let root_addr = placed.nodes.last().map_or(UNDEF_ADDR, |n| n.addr);
+        let hdr_encoded = tree.header(root_addr).encode(&self.ctx);
+        bt2.nodes = placed.nodes;
+        bt2.superseded.extend(placed.superseded);
+        between()?;
+        self.write_index(ds, bt2.bt2_header_addr, &hdr_encoded)?;
+
+        // Under SWMR a reader may still be walking the tree the previous
+        // header named, so its blocks stay out of the free list — as in
+        // libhdf5, whose shadowed nodes are never freed
+        // (`H5B2__shadow_leaf`) — the same rule `store_chunk` applies to
+        // a relocated chunk.
+        for addr in std::mem::take(&mut bt2.superseded) {
+            if !self.swmr_active {
+                self.free_node(ds, addr, node_size);
+            }
+        }
+        bt2.unflushed = false;
+        ds.apart.lock().tree = true;
         Ok(())
     }
 

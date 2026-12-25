@@ -31,6 +31,8 @@ pub(super) struct Apart {
     bytes: u64,
     /// Whether this session laid the tree.
     pub(super) tree: bool,
+    /// Whether a sync the caller asked for has promised any of it.
+    pub(super) promised: bool,
 }
 
 /// `count` chunks of `len` bytes each, stored one after the other from `addr`
@@ -74,6 +76,50 @@ struct Movable {
     dataset: usize,
     chunk: Noted,
     block: Range<u64>,
+}
+
+/// Where a close moves a chunk.
+#[derive(Clone, Copy, PartialEq)]
+enum To {
+    /// The lowest hole that fits, if any does.
+    Hole,
+    /// The end of the file, whatever holes there are.
+    End,
+}
+
+/// Another block with the bytes of a chunk, which the index at `at` is to name.
+struct Copied {
+    geo: ChunkGeometry,
+    at: Vec<u64>,
+    block: ChunkRecord,
+}
+
+/// The order in which a move reaches the disk: a name after the copy it names,
+/// a copy after the names its block had. Without it a power cut in the close
+/// can leave neither block of a chunk, though a sync had promised the chunk.
+struct Turns {
+    ordered: bool,
+    /// What a sync has to follow before the other is written.
+    last: Option<Wrote>,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Wrote {
+    Copy,
+    Name,
+}
+
+impl Turns {
+    fn before(&mut self, handle: &FileHandle, next: Wrote) -> IoResult<()> {
+        if self.last.is_some_and(|last| last != next) {
+            handle.sync_data()?;
+            self.last = None;
+        }
+        if self.ordered {
+            self.last = Some(next);
+        }
+        Ok(())
+    }
 }
 
 impl Hdf5Writer {
@@ -137,11 +183,16 @@ impl Hdf5Writer {
         let Ok(mut chunks) = self.chunks_apart() else {
             return Ok(());
         };
+        let promised = (0..self.dataset_count()).any(|i| self.ds(i).apart.lock().promised);
+        let mut turns = Turns {
+            ordered: sync && promised,
+            last: None,
+        };
         loop {
             let end = self.allocator.eof();
-            let moved = (self.lower_chunks(&mut chunks))
-                .and_then(|()| self.lower_nodes())
-                .and_then(|()| self.slide_chunks(&mut chunks));
+            let moved = (self.lower_chunks(&mut chunks, &mut turns))
+                .and_then(|()| self.lower_nodes(&mut turns))
+                .and_then(|()| self.slide_chunks(&mut chunks, &mut turns));
             if moved.is_err() || self.allocator.eof() >= end {
                 break;
             }
@@ -213,29 +264,49 @@ impl Hdf5Writer {
     }
 
     /// Move the last of `chunks` down for as long as it ends the file.
-    fn lower_chunks(&self, chunks: &mut Vec<Movable>) -> IoResult<()> {
-        while let Some(last) = chunks.last_mut() {
-            let end = self.allocator.eof();
-            if last.block.end > end {
-                chunks.pop();
-                continue;
-            }
-            if last.block.end < end || self.holes_for(last) == 0 {
+    fn lower_chunks(&self, chunks: &mut Vec<Movable>, turns: &mut Turns) -> IoResult<()> {
+        let (mut moving, mut copies) = (Vec::new(), Vec::new());
+        let mut copied = Ok(());
+        while let Some(last) = chunks.last() {
+            let eof = self.allocator.eof();
+            if last.block.end < eof || (last.block.end == eof && self.holes_for(last) == 0) {
                 break;
             }
-            match self.move_chunk(last, To::Hole)? {
-                true => chunks.sort_unstable_by_key(|chunk| chunk.block.start),
-                false => drop(chunks.pop()),
+            let copy = match last.block.end == eof {
+                true => self.copy_chunk(last, To::Hole, turns),
+                false => Ok(None),
+            };
+            match copy {
+                Ok(copy) => {
+                    let Some(last) = chunks.pop() else { break };
+                    if let Some(copy) = copy {
+                        // At the end of the file, which no copy goes to here,
+                        // it is not taken again before the index is set.
+                        self.release_chunk(&last.block);
+                        moving.push(last);
+                        copies.push(Some(copy));
+                    }
+                }
+                Err(e) => {
+                    copied = Err(e);
+                    break;
+                }
             }
         }
-        Ok(())
+        let named = self.name_copies(&mut moving, copies, turns).1;
+        // One that could not move has its old block.
+        let ends = moving.iter().map(|chunk| chunk.block.end);
+        self.allocator.raise_eof(ends.max().unwrap_or(0));
+        chunks.append(&mut moving);
+        chunks.sort_unstable_by_key(|chunk| chunk.block.start);
+        copied.and(named)
     }
 
     /// Move the holes between those of `chunks` that end the file, or end where
     /// the v2 B-tree nodes that do begin, to its end: each chunk above one goes
     /// to the end and from there into the hole that has its old block too, and
     /// so do the nodes.
-    fn slide_chunks(&mut self, chunks: &mut Vec<Movable>) -> IoResult<()> {
+    fn slide_chunks(&self, chunks: &mut Vec<Movable>, turns: &mut Turns) -> IoResult<()> {
         let nodes = self.last_nodes();
         let lowest = loop {
             let (lowest, gains) = self.slide_from(chunks, &nodes);
@@ -254,18 +325,22 @@ impl Hdf5Writer {
                 None => break lowest,
             }
         };
-        for chunk in &mut chunks[lowest..] {
-            if self.move_chunk(chunk, To::End)? && self.holes_for(chunk) > 0 {
-                self.move_chunk(chunk, To::Hole)?;
-            }
+        // A sync for all of them, not for each.
+        let together = match turns.ordered {
+            true => chunks.len(),
+            false => 1,
+        };
+        for chunks in chunks[lowest..].chunks_mut(together) {
+            self.move_chunks(chunks, To::End, turns)?;
+            self.move_chunks(chunks, To::Hole, turns)?;
         }
         chunks.sort_unstable_by_key(|chunk| chunk.block.start);
         for dataset in 0..self.dataset_count() {
             if self.mark_nodes(dataset, nodes.start, None) > 0 {
-                self.flush_index(dataset, false)?;
+                self.lay_nodes(dataset, turns)?;
             }
         }
-        self.lower_nodes()
+        self.lower_nodes(turns)
     }
 
     /// The first of `chunks` that [`slide_chunks`](Self::slide_chunks) has to
@@ -324,32 +399,131 @@ impl Hdf5Writer {
         Ok(here.map(|record| (geo, coords, record)))
     }
 
-    /// Move `chunk`, and tell whether it did: not one that is gone.
-    fn move_chunk(&self, chunk: &mut Movable, to: To) -> IoResult<bool> {
-        let Some((geo, coords, record)) = self.where_indexed(chunk)? else {
-            return Ok(false);
+    /// Move `chunks`, without those that are gone and those no hole fits.
+    fn move_chunks(&self, chunks: &mut [Movable], to: To, turns: &mut Turns) -> IoResult<()> {
+        let mut copies = Vec::with_capacity(chunks.len());
+        let mut copied = Ok(());
+        for chunk in chunks.iter() {
+            match self.copy_chunk(chunk, to, turns) {
+                Ok(copy) => copies.push(copy),
+                Err(e) => {
+                    copied = Err(e);
+                    break;
+                }
+            }
+        }
+        if copied.is_err() && to == To::End {
+            copies
+                .iter()
+                .flatten()
+                .for_each(|copy| self.drop_copy(copy));
+            return copied;
+        }
+        let (left, named) = self.name_copies(chunks, copies, turns);
+        left.iter().for_each(|block| self.release_chunk(block));
+        copied.and(named)
+    }
+
+    /// Copy `chunk`, unless it is gone or no hole fits.
+    fn copy_chunk(&self, chunk: &Movable, to: To, turns: &mut Turns) -> IoResult<Option<Copied>> {
+        let Some((geo, at, record)) = self.where_indexed(chunk)? else {
+            return Ok(None);
         };
         let bytes = self.handle.read_at(record.addr, record.nbytes)?;
-        let addr = self.record_body(
-            &self.ds(chunk.dataset),
-            geo.place(&coords)?,
-            ChunkBody::Move(&bytes, to),
-            record.mask,
-        )?;
-        chunk.block = addr..addr + record.nbytes;
-        Ok(addr != record.addr)
+        turns.before(&self.handle, Wrote::Copy)?;
+        let addr = match to {
+            To::End => Some(self.allocator.allocate_end(record.nbytes)),
+            To::Hole => (self.allocator).allocate_hole(record.nbytes, FreeSpaceClass::RawData),
+        };
+        let Some(addr) = addr else {
+            return Ok(None);
+        };
+        let block = ChunkRecord { addr, ..record };
+        let copy = Copied { geo, at, block };
+        match self.write_new(addr, &bytes) {
+            Ok(()) => Ok(Some(copy)),
+            Err(e) => {
+                self.drop_copy(&copy);
+                Err(e)
+            }
+        }
+    }
+
+    /// Have the index name the copies of `chunks`, up to the first one it
+    /// cannot, and return the blocks they had.
+    fn name_copies(
+        &self,
+        chunks: &mut [Movable],
+        copies: Vec<Option<Copied>>,
+        turns: &mut Turns,
+    ) -> (Vec<Range<u64>>, IoResult<()>) {
+        let mut left = Vec::with_capacity(chunks.len());
+        let mut named = match copies.iter().any(Option::is_some) {
+            true => self.names_next(turns),
+            false => Ok(()),
+        };
+        for (chunk, copy) in chunks.iter_mut().zip(copies) {
+            let Some(copy) = copy else { continue };
+            if named.is_err() {
+                self.drop_copy(&copy);
+                continue;
+            }
+            let record = copy.block;
+            let set = (copy.geo.place(&copy.at)).and_then(|at| {
+                let ds = self.ds(chunk.dataset);
+                self.record_body(&ds, at, ChunkBody::Copy(record), record.mask)
+            });
+            match set {
+                Ok(addr) if addr == record.addr => {
+                    let block = addr..addr + record.nbytes;
+                    left.push(std::mem::replace(&mut chunk.block, block));
+                }
+                Ok(_) => {}
+                Err(e) => named = Err(e),
+            }
+        }
+        (left, named)
+    }
+
+    /// Have the file ready to name what was copied.
+    fn names_next(&self, turns: &mut Turns) -> IoResult<()> {
+        self.settle_new_blocks()?;
+        turns.before(&self.handle, Wrote::Name)
+    }
+
+    /// Give back a copy nothing names.
+    fn drop_copy(&self, copy: &Copied) {
+        let ChunkRecord { addr, nbytes, .. } = copy.block;
+        self.give_back(&[(addr, nbytes, FreeSpaceClass::RawData)]);
+    }
+
+    /// Free the block a chunk had.
+    fn release_chunk(&self, block: &Range<u64>) {
+        let len = block.end - block.start;
+        self.release_block(block.start, len, FreeSpaceClass::RawData);
     }
 
     /// Lay the v2 B-tree nodes that end the file, with those above them in
     /// their trees, in the holes below.
-    fn lower_nodes(&self) -> IoResult<()> {
+    fn lower_nodes(&self, turns: &mut Turns) -> IoResult<()> {
         let from = self.last_nodes().start;
         for dataset in 0..self.dataset_count() {
             if self.mark_nodes(dataset, from, Some(&self.allocator)) > 0 {
-                self.flush_index(dataset, false)?;
+                self.lay_nodes(dataset, turns)?;
             }
         }
         Ok(())
+    }
+
+    /// Write the nodes [`mark_nodes`](Self::mark_nodes) marked.
+    fn lay_nodes(&self, dataset: usize, turns: &mut Turns) -> IoResult<()> {
+        turns.before(&self.handle, Wrote::Copy)?;
+        let ds = self.ds(dataset);
+        let mut m = ds.lock();
+        match m.btree_v2.as_mut().and_then(IndexState::allocated_mut) {
+            Some(bt2) => self.lay_tree(&ds, bt2, || self.names_next(turns)),
+            None => Ok(()),
+        }
     }
 
     /// Where the v2 B-tree nodes that end the file lie.

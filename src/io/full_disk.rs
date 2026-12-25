@@ -34,6 +34,15 @@ enum Did {
 }
 
 impl Did {
+    fn overlaps(&self, other: &Did) -> bool {
+        match (self, other) {
+            (Did::Wrote(at, bytes), Did::Wrote(from, others)) => {
+                *at < from + others.len() as u64 && *from < at + bytes.len() as u64
+            }
+            _ => false,
+        }
+    }
+
     fn to(&self, file: &mut Vec<u8>) {
         match self {
             Did::Wrote(at, bytes) => {
@@ -173,7 +182,8 @@ fn remember() {
 
 /// The files a power cut can leave where what was done since
 /// [`remember`] started from `had`: of what lies between two syncs, any one
-/// thing alone, or all the others. The file is made longer at once.
+/// thing alone, or all the others. The file is made longer at once, and writes
+/// over the same bytes are one thing: the disk is given what they left.
 fn power_cuts(mut had: Vec<u8>, mut left: impl FnMut(&[u8])) {
     let did = DID.take().unwrap_or_default();
     for window in did.split_inclusive(|did| matches!(did, Did::Synced)) {
@@ -183,13 +193,13 @@ fn power_cuts(mut had: Vec<u8>, mut left: impl FnMut(&[u8])) {
             if grows {
                 one.to(&mut longer);
             }
+            let same = |did: &Did| std::ptr::eq(did, one) || did.overlaps(one);
             let mut file = longer.clone();
-            one.to(&mut file);
+            (window[..=i].iter().filter(|did| same(did))).for_each(|did| did.to(&mut file));
             left(&file);
             if !grows {
                 let mut file = had.clone();
-                let others = window.iter().enumerate().filter(|(j, _)| *j != i);
-                others.for_each(|(_, did)| did.to(&mut file));
+                (window.iter().filter(|did| !same(did))).for_each(|did| did.to(&mut file));
                 left(&file);
             }
         }
