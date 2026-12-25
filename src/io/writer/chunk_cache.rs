@@ -7,7 +7,7 @@
 //! INVARIANT: while the cache holds chunk X, its entry is X's only authority,
 //! and once a written X is evicted, its outgoing image is, until it is
 //! stored: an entry a read makes for X meanwhile holds none of it
-//! ([`Image::Leaving`]). One the storage refuses waits there, and the next
+//! ([`Image::Leaving`]). One the storage has no room for waits there, and the next
 //! operation that writes the dataset stores it first
 //! ([`Hdf5Writer::store_refused_chunks`]). Both reach the file only through [`Hdf5Writer::store_chunk_images`],
 //! before anything reads X's stored bytes or index entry: reads in the
@@ -206,7 +206,7 @@ impl std::ops::Deref for Scaled {
 struct Entry {
     scaled: Scaled,
     image: Image,
-    /// Its filter refused the image it has.
+    /// The image it has did not store, a full disk aside.
     unfit: bool,
     /// `H5D_rdcc_ent_t::rd_count` and `wr_count`: chunk bytes no read, and
     /// no write, has reached since the entry was made.
@@ -274,7 +274,7 @@ pub(crate) struct ChunkCache {
     lent: usize,
     /// Written images evicted and not yet stored, in the order they left.
     outgoing: Vec<Outgoing>,
-    /// How many of them, at the front, the storage refused already.
+    /// How many of them, at the front, found the disk full already.
     waits: usize,
     /// How many times images were handed over to be stored.
     pub(super) stores: u64,
@@ -700,7 +700,7 @@ impl ChunkCache {
     }
 
     /// Take back the image [`begin_write`](Self::begin_write) handed out:
-    /// clean when its store succeeded, still dirty when its filter refused it.
+    /// clean when its store succeeded, still dirty when it failed.
     fn end_write(&mut self, id: usize, image: Image, stored: bool) {
         let e = self.entry_mut(id);
         e.unfit = !stored;
@@ -726,7 +726,7 @@ impl ChunkCache {
     }
 
     /// The grid coordinates of the images written that the file has yet to
-    /// take. One its filter refuses it never will.
+    /// take. One that failed for another reason than a full disk is told.
     pub(super) fn unstored(&self) -> Vec<Vec<u64>> {
         let entries = (self.entries.iter().flatten()).filter(|e| e.unstored() && !e.unfit);
         let outgoing = self.outgoing.iter().map(|out| &out.scaled);
@@ -793,7 +793,7 @@ impl ChunkCache {
         batch
     }
 
-    /// Keep `images`, which the storage refused, before those it has not met.
+    /// Keep `images`, which met a full disk, before those that have not.
     fn wait(&mut self, mut images: Vec<Outgoing>) {
         self.waits += images.len();
         images.append(&mut self.outgoing);
@@ -1055,9 +1055,10 @@ impl SessionChunks for Mutex<ChunkCache> {
 /// What came of storing written chunks: the first failure of each kind.
 #[derive(Default)]
 pub(super) struct Stores {
-    /// A chunk that does not store as it is: its filter refuses it.
+    /// A chunk that does not store, whatever room there is: its filter
+    /// refuses it, or the storage fails.
     failed: Option<crate::io::IoError>,
-    /// A chunk the storage refused, which waits.
+    /// A chunk the storage has no room for, which waits.
     refused: Option<crate::io::IoError>,
 }
 
@@ -1065,7 +1066,7 @@ impl Stores {
     fn note(&mut self, stored: IoResult<()>) {
         match stored {
             Ok(()) => {}
-            Err(e @ crate::io::IoError::Io(_)) => {
+            Err(e) if e.storage_full() => {
                 self.refused.get_or_insert(e);
             }
             Err(e) => {
@@ -1086,6 +1087,11 @@ impl Stores {
         self.failed.map_or(Ok(()), Err)
     }
 
+    /// Whether a chunk waits.
+    pub(super) fn waits(&self) -> bool {
+        self.refused.is_some()
+    }
+
     pub(super) fn into_result(self) -> IoResult<()> {
         self.failed.or(self.refused).map_or(Ok(()), Err)
     }
@@ -1103,6 +1109,12 @@ impl DatasetCell {
             let at = usize::from(matches!(unfinished.first(), Some(Begun::Index)));
             unfinished.insert(at, Begun::Chunks);
         }
+    }
+
+    /// A written chunk was given up: it reads as the file has it, with the
+    /// objects it names.
+    fn chunk_dropped(&self) {
+        self.replaced.lock().objects.clear();
     }
 
     pub(super) fn cache(&self) -> MutexGuard<'_, ChunkCache> {
@@ -1532,9 +1544,9 @@ impl Hdf5Writer {
 
     /// Store the images evicted from dataset `cell`'s cache, in the order
     /// they left it, as `H5D__chunk_cache_evict` flushes each as it goes
-    /// (H5Dchunk.c:4405), whatever became of the others. One its filter
-    /// refuses is dropped, as the evict frees it past the point of no return
-    /// (:4283, :4384); one the storage refuses waits.
+    /// (H5Dchunk.c:4405), whatever became of the others. One that fails is
+    /// dropped, as the evict frees it past the point of no return (:4283,
+    /// :4384); one the storage has no room for waits.
     ///
     /// The caller holds the dataset's op lock or the writer exclusively.
     pub(super) fn store_outgoing(&self, cell: &DatasetCell) -> Stores {
@@ -1545,21 +1557,35 @@ impl Hdf5Writer {
         }
     }
 
-    /// Store the images of dataset `index` that wait, a full disk being met
+    /// Store the images of dataset `cell` that wait, a full disk being met
     /// with one of them.
     ///
     /// The caller holds the dataset's op lock or the writer exclusively.
-    pub(super) fn store_refused_chunks(&self, index: usize) -> IoResult<()> {
-        let cell = self.ds(index);
+    pub(super) fn store_refused_chunks(&self, cell: &DatasetCell) -> Stores {
+        let mut stores = Stores::default();
         let mut limit = 1;
-        loop {
+        while !stores.waits() {
             let batch = cell.cache().take_batch(limit);
             if batch.is_empty() {
-                return Ok(());
+                break;
             }
-            self.store_batch(&cell, batch, None, false).into_result()?;
+            stores = stores.and(self.store_batch(cell, batch, None, false));
             limit = (limit * 2).min(OUTGOING_BATCH);
         }
+        stores
+    }
+
+    /// What becomes of a change that ends with `stores`: a chunk that waits
+    /// leaves it begun, and one given up meanwhile is told at the next flush
+    /// or close.
+    pub(super) fn end_with(&self, stores: Stores) -> IoResult<()> {
+        if !stores.waits() {
+            return stores.failed();
+        }
+        if let Some(e) = stores.failed {
+            self.dropped_chunks.lock().get_or_insert(e);
+        }
+        stores.refused.map_or(Ok(()), Err)
     }
 
     /// [`store_outgoing`](Self::store_outgoing) within write call `call`,
@@ -1657,9 +1683,8 @@ impl Hdf5Writer {
         let mut cache = cell.cache();
         for (mut gone, stored) in batch.into_iter().zip(stored) {
             // A lent image goes with the call it belongs to, unless that goes on.
-            if let (Err(crate::io::IoError::Io(_)), Image::Lent, Some(call)) =
-                (&stored, &gone.image, call)
-            {
+            let full = stored.as_ref().is_err_and(|e| e.storage_full());
+            if let (true, Image::Lent, Some(call)) = (full, &gone.image, call) {
                 if call.refusal == Refusal::Passed {
                     match call.owned(&gone.scaled) {
                         Ok(image) => gone.image = Image::Dirty(image),
@@ -1669,10 +1694,8 @@ impl Hdf5Writer {
                     }
                 }
             }
-            match (&stored, &gone.image) {
-                (Err(crate::io::IoError::Io(_)), Image::Dirty(_) | Image::DirtyPacked(_)) => {
-                    refused.push(gone)
-                }
+            match (full, &gone.image) {
+                (true, Image::Dirty(_) | Image::DirtyPacked(_)) => refused.push(gone),
                 _ => {
                     dropped |= stored.is_err();
                     cache.settle(&gone.scaled, gone.image, stored.is_ok())
@@ -1696,8 +1719,7 @@ impl Hdf5Writer {
         }
         drop(cache);
         if dropped {
-            // The chunk reads as the file has it, with the objects it names.
-            cell.replaced.lock().objects.clear();
+            cell.chunk_dropped();
         }
         if wait {
             cell.chunks_wait();
@@ -1706,9 +1728,9 @@ impl Hdf5Writer {
     }
 
     /// Store the dirty ones of entries `ids`, which stay: clean, or dirty
-    /// when their filter refuses them, as `H5D__chunk_flush_entry` marks
-    /// clean only an entry it stored (H5Dchunk.c:4355). One the storage
-    /// refuses waits with those the cache let go.
+    /// when they fail, as `H5D__chunk_flush_entry` marks clean only an entry
+    /// it stored (H5Dchunk.c:4355). One the storage has no room for waits
+    /// with those the cache let go.
     fn store_cached_entries(&self, index: usize, cell: &DatasetCell, ids: &[usize]) -> Stores {
         let batch: Vec<(usize, Vec<u64>, Image)> = {
             let mut cache = cell.cache();
@@ -1738,7 +1760,7 @@ impl Hdf5Writer {
         let mut refused = Vec::new();
         for ((id, _, image), stored) in batch.into_iter().zip(stored) {
             match &stored {
-                Err(crate::io::IoError::Io(_)) => {
+                Err(e) if e.storage_full() => {
                     let scaled = cache.remove(id).scaled;
                     refused.push(Outgoing { scaled, image });
                 }
@@ -1959,8 +1981,8 @@ impl Hdf5Writer {
     }
 
     /// The end of a read of dataset `index`: what its chunks evicted goes
-    /// out, as libhdf5 stores each as it leaves. What the storage refuses is
-    /// no failure of the read, and waits; while a change is unfinished
+    /// out, as libhdf5 stores each as it leaves. A full disk is no failure of
+    /// the read, and what it refuses waits; while a change is unfinished
     /// nothing is tried.
     ///
     /// The caller holds the dataset's op lock.
@@ -2022,11 +2044,11 @@ impl Hdf5Writer {
     }
 
     /// Store every written chunk of dataset `index`, then evict every entry,
-    /// storing again what is still written and dropping what its filter
-    /// refuses, as `H5D_close` flushes the dataset and `H5D__chunk_dest`
-    /// evicts each entry whatever the others did (H5Dint.c:1957,
-    /// H5Dchunk.c:3803). What the storage refuses waits; while a change is
-    /// unfinished nothing is tried.
+    /// storing again what is still written and dropping what fails, as
+    /// `H5D_close` flushes the dataset and `H5D__chunk_dest` evicts each
+    /// entry whatever the others did (H5Dint.c:1957, H5Dchunk.c:3803). What
+    /// the storage has no room for waits; while a change is unfinished
+    /// nothing is tried.
     pub(super) fn free_chunk_cache(&self, index: usize) -> Stores {
         let cell = self.ds(index);
         let tries = cell.unfinished.lock().is_empty();
@@ -2039,7 +2061,7 @@ impl Hdf5Writer {
             let ids = cache.ids();
             cache.evict(&ids);
         }
-        if tries && stores.refused.is_none() {
+        if tries && !stores.waits() {
             stores = stores.and(self.store_outgoing(&cell));
         }
         let waits = {
@@ -2058,7 +2080,9 @@ impl Hdf5Writer {
 
     /// Store what closed datasets were left with, before dataset `cell`,
     /// whose op lock the caller holds, takes in more: refused chunks are
-    /// never more than the caches of the datasets open together hold.
+    /// never more than the caches of the datasets open together hold. Only a
+    /// full disk refuses `cell` its operation: what one that fails otherwise
+    /// has left is for the next flush or close, which tells the failure.
     #[cold]
     pub(super) fn finish_closed(&self, cell: &DatasetCell) -> IoResult<()> {
         let mut closed = std::mem::take(&mut *self.closed_waiting.lock());
@@ -2073,7 +2097,12 @@ impl Hdf5Writer {
             if finished.is_ok() {
                 // One an operation holds is finished by that.
                 if let Some(_op) = other.try_close_op() {
-                    finished = self.finish_begun(&other);
+                    match self.finish_begun(&other) {
+                        Err(e) if !e.storage_full() => {
+                            self.dropped_chunks.lock().get_or_insert(e);
+                        }
+                        ended => finished = ended,
+                    }
                     return finished.is_err();
                 }
             }

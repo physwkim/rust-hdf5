@@ -112,6 +112,13 @@ impl IoError {
             other => Self::InvalidState(other.to_string()),
         }
     }
+
+    /// Whether the storage has no room for a write, and may have it later.
+    pub(crate) fn storage_full(&self) -> bool {
+        use std::io::ErrorKind::{FileTooLarge, QuotaExceeded, StorageFull};
+
+        matches!(self, Self::Io(e) if matches!(e.kind(), StorageFull | QuotaExceeded | FileTooLarge))
+    }
 }
 
 impl std::fmt::Display for IoError {

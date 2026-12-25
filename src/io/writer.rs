@@ -25071,7 +25071,13 @@ impl Hdf5Writer {
                 cell.finished();
                 return self.settle_objects(cell);
             }
-            Some(Begun::Chunks) => self.store_refused_chunks(cell.index)?,
+            Some(Begun::Chunks) => {
+                let stores = self.store_refused_chunks(cell);
+                if !stores.waits() {
+                    cell.finished();
+                }
+                return self.end_with(stores);
+            }
             Some(Begun::Index) => self.flush_dataset_synced(cell.index, false)?,
             None => return Ok(()),
         }
@@ -25162,7 +25168,7 @@ impl Hdf5Writer {
         for coords in shrink.split.iter().flatten() {
             refilled = refilled.and(self.refill_split_chunk(index, &geo, coords, release));
         }
-        let stored = self.store_outgoing(cell).into_result();
+        let stored = self.end_with(self.store_outgoing(cell));
         if refilled.is_ok() {
             cell.finished();
         }

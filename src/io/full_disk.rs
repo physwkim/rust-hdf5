@@ -28,6 +28,7 @@ thread_local! {
     static UNCACHED: Cell<bool> = const { Cell::new(false) };
     static READS: Cell<Option<usize>> = const { Cell::new(None) };
     static SYNCS: Cell<Option<usize>> = const { Cell::new(None) };
+    static BAD: Cell<(u64, u64)> = const { Cell::new((0, 0)) };
 }
 
 /// Leave this thread's writes `blocks` more blocks than the files it writes
@@ -80,6 +81,11 @@ pub(super) fn uncached() -> bool {
     UNCACHED.get()
 }
 
+/// This thread's writes to a byte of `bad` fail, whatever room there is.
+fn spoil(bad: std::ops::Range<u64>) {
+    BAD.set((bad.start, bad.end));
+}
+
 /// Of this thread's next reads all but the first `reads` fail, with an error
 /// that says nothing of the file.
 fn leave_reads(reads: usize) {
@@ -116,6 +122,7 @@ pub(crate) fn unlimited() {
     DISK.set(None);
     READS.set(None);
     SYNCS.set(None);
+    BAD.set((0, 0));
     DIRECT.set(false);
     UNCACHED.set(false);
 }
@@ -135,6 +142,10 @@ fn blocks_of<'d>(disk: &'d mut Disk, file: &File) -> std::io::Result<&'d mut Has
 
 /// How many of the `len` bytes at `offset` the disk takes.
 pub(super) fn admit(file: &File, offset: u64, len: usize) -> std::io::Result<usize> {
+    let (bad, good) = BAD.get();
+    if offset < good && offset + len as u64 > bad {
+        return Err(Error::other("the write failed (test)"));
+    }
     DISK.with_borrow_mut(|disk| {
         let Some(disk) = disk else { return Ok(len) };
         let end = offset + len as u64;
@@ -2522,6 +2533,94 @@ mod tests {
                 assert!(got[at..][..FRAME] == frame(n), "{kind}: frame {n}");
             }
         }
+    }
+
+    /// Only a full disk has the chunks of a closed dataset wait, and others
+    /// wait for them. One that fails otherwise is told of once and dropped:
+    /// met at the close itself, and when it waited for room before.
+    #[test]
+    fn a_failed_chunk_of_a_closed_dataset_holds_up_no_other() {
+        use crate::error::Hdf5Error;
+
+        for full_first in [false, true] {
+            let dir = TmpDir::new("failed-chunk");
+            let old = noise(1, 600);
+            unlimited();
+            let file = H5File::create(dir.file()).unwrap();
+            for name in ["a", "b"] {
+                let new = file.new_dataset::<u8>().shape([600]).chunk(&[200]);
+                new.create(name).unwrap().write_raw(&old).unwrap();
+            }
+            file.close().unwrap();
+            let bytes = std::fs::read(dir.file()).unwrap();
+            let is_bad = |b: &[u8]| *b == old[200..400];
+            let bad = bytes.windows(200).position(is_bad).unwrap() as u64;
+            let file = H5File::open_rw(dir.file()).unwrap();
+            let write = |name: &str| {
+                let d = file.dataset_writer(name).unwrap();
+                d.write_slice(&[0], &[600], &[2u8; 600])
+            };
+            let full =
+                |e: &Hdf5Error| matches!(e, Hdf5Error::Io(e) if e.kind() == ErrorKind::StorageFull);
+            write_direct();
+            if full_first {
+                leave(0);
+                punch(0..u64::MAX);
+                write("a").unwrap();
+                assert!(full(&write("b").unwrap_err()));
+                leave(1000);
+            }
+            spoil(bad..bad + 1);
+            if !full_first {
+                write("a").unwrap();
+            }
+            write("b").unwrap();
+            let told = file.flush().unwrap_err();
+            assert!(!full(&told), "{told}");
+            file.flush().unwrap();
+            file.close().unwrap();
+            let kept = [&[2; 200], &old[200..400], &[2; 200]].concat();
+            assert_eq!(read(&dir.file(), "a"), kept, "full first {full_first}");
+            assert_eq!(read(&dir.file(), "b"), [2; 600], "full first {full_first}");
+        }
+    }
+
+    /// Where the storage fails one of the chunks a closed dataset was left
+    /// with, those behind it that a full disk refuses still wait.
+    #[test]
+    fn a_failed_chunk_of_a_closed_dataset_leaves_the_others_waiting() {
+        let dir = TmpDir::new("failed-among-waiting");
+        let old = noise(1, 600);
+        unlimited();
+        let file = H5File::create(dir.file()).unwrap();
+        for name in ["a", "b"] {
+            let new = file.new_dataset::<u8>().shape([600]).chunk(&[200]);
+            new.create(name).unwrap().write_raw(&old).unwrap();
+        }
+        file.close().unwrap();
+        let bytes = std::fs::read(dir.file()).unwrap();
+        let is_bad = |b: &[u8]| *b == old[..200];
+        let bad = bytes.windows(200).position(is_bad).unwrap() as u64;
+        let file = H5File::open_rw(dir.file()).unwrap();
+        let write = |name: &str| {
+            let d = file.dataset_writer(name).unwrap();
+            d.write_slice(&[0], &[600], &[2u8; 600])
+        };
+        write_direct();
+        leave(0);
+        punch(0..u64::MAX);
+        write("a").unwrap();
+        spoil(bad..bad + 1);
+        let full = write("b").unwrap_err();
+        assert!(full.to_string().contains("No space left"), "{full}");
+        leave(1000);
+        write("b").unwrap();
+        let told = file.flush().unwrap_err();
+        assert!(told.to_string().contains("the write failed"), "{told}");
+        file.flush().unwrap();
+        file.close().unwrap();
+        assert_eq!(read(&dir.file(), "a"), [&old[..200], &[2; 400]].concat());
+        assert_eq!(read(&dir.file(), "b"), [2; 600]);
     }
 
     /// Datasets closed on a full disk do not add up in memory: no other takes
