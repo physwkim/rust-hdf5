@@ -128,7 +128,11 @@ fn refused_it_is_not_missed() {
                 assert!(synced(&did) > 0, "{when}");
                 refused += 1;
             }
-            assert!(refused > 1 || puts.len() == 1, "{kind}: {refused}");
+            // One put is all written by the close.
+            match puts.len() {
+                1 => assert_eq!(refused, 0, "{kind}"),
+                _ => assert!(refused > 1, "{kind}: {refused}"),
+            }
         }
     }
 }
@@ -171,7 +175,8 @@ fn a_session_syncs_once_a_step_and_only_for_what_it_rewrites() {
     assert_eq!((kept, synced), (5, 20));
 }
 
-/// Cut off again, it would cost the next session a new extent on xfs.
+/// A synced close syncs the file instead: the byte, cut off again, would cost
+/// the next session a new extent on xfs.
 #[test]
 fn a_close_gets_none() {
     for &kind in &KINDS[1..] {
@@ -195,26 +200,6 @@ fn a_close_gets_none() {
         };
         let (done, did) = run(true, usize::MAX);
         assert!(done && kept(&did) == 0, "{kind}");
-        eprintln!(
-            "SEQ {kind} {}",
-            did.iter()
-                .map(|d| match d {
-                    Did::Wrote(at, b) => format!("w{at}+{}", b.len()),
-                    Did::Cut(l) => format!("T{l}"),
-                    Did::Synced => "F".into(),
-                    Did::Kept(l) => format!("K{l}"),
-                })
-                .collect::<Vec<_>>()
-                .join(" ")
-        );
-        let mut long = 0;
-        for did in &did {
-            match did {
-                Did::Wrote(at, bytes) => long = long.max(at + bytes.len() as u64),
-                Did::Cut(len) => eprintln!("SEQ cut {long} {len}"),
-                _ => {}
-            }
-        }
         check(kind, &dir.file(), &[APPEND], kind);
         for fails in 0..synced(&did) {
             let when = format!("{kind}, sync {fails}");
