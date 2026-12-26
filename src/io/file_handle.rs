@@ -149,7 +149,7 @@ pub struct FileHandle {
     /// holds one descriptor, as libhdf5's does.
     ///
     /// [`read_only_view`]: Self::read_only_view
-    file: Arc<File>,
+    file: Arc<OpenFile>,
     /// Where this handle's reads come from. Every read entry point goes
     /// through it; `file` is private, so no caller can reach the descriptor
     /// around it.
@@ -250,7 +250,7 @@ enum ReadSource {
 pub(crate) struct LockedMap {
     map: memmap2::Mmap,
     /// Declared after `map`, so the pages go before the lock does.
-    _lock: Arc<File>,
+    _lock: Arc<OpenFile>,
 }
 
 #[cfg(feature = "mmap")]
@@ -364,7 +364,7 @@ impl ReadSource {
     /// zero length), a file longer than the address space holds, a filesystem
     /// or platform that refuses `mmap` — each lands on `Pread`, which every
     /// caller already cannot tell from a map.
-    fn for_read_only(file: &Arc<File>, lock_held: bool) -> Self {
+    fn for_read_only(file: &Arc<OpenFile>, lock_held: bool) -> Self {
         #[cfg(feature = "mmap")]
         {
             let len = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -378,7 +378,7 @@ impl ReadSource {
                 // the mapped bytes as a snapshot: nothing here caches a
                 // borrowed slice, so a concurrent modification can only be
                 // seen or not seen, never half-seen.
-                if let Ok(map) = unsafe { memmap2::Mmap::map(&**file) } {
+                if let Ok(map) = unsafe { memmap2::Mmap::map(&***file) } {
                     let _lock = Arc::clone(file);
                     return ReadSource::Mapped(Arc::new(LockedMap { map, _lock }));
                 }
@@ -993,10 +993,40 @@ impl Drop for LoadDepth {
     }
 }
 
+/// The descriptor of an open file, with whatever lock was taken on it. The
+/// last holder unlocks before the close: a child forked meanwhile has the
+/// descriptor until its exec, and would keep the lock past a close.
+struct OpenFile(File);
+
+impl OpenFile {
+    fn locked(
+        file: File,
+        mode: LockMode,
+        policy: FileLocking,
+    ) -> std::io::Result<(Arc<Self>, bool)> {
+        let lock_held = locking::try_acquire(&file, mode, policy)?;
+        Ok((Arc::new(Self(file)), lock_held))
+    }
+}
+
+impl std::ops::Deref for OpenFile {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        let _ = locking::release(&self.0);
+    }
+}
+
 impl FileHandle {
     /// Wrap an already-opened file. Every constructor goes through here, so
     /// every handle starts with an empty accumulator over its own descriptor.
-    fn new(file: Arc<File>, writable: bool, lock_policy: FileLocking, lock_held: bool) -> Self {
+    fn new(file: Arc<OpenFile>, writable: bool, lock_policy: FileLocking, lock_held: bool) -> Self {
         #[cfg(all(test, unix, feature = "deflate"))]
         if writable {
             full_disk::opened(&file);
@@ -1079,8 +1109,7 @@ impl FileHandle {
     /// Wrap a file opened read-only. The only constructor that can install a
     /// map — which is what makes `Mapped` imply read-only (see
     /// [`ReadSource`]).
-    fn new_read_only(file: File, lock_policy: FileLocking, lock_held: bool) -> Self {
-        let file = Arc::new(file);
+    fn new_read_only(file: Arc<OpenFile>, lock_policy: FileLocking, lock_held: bool) -> Self {
         let source = ReadSource::for_read_only(&file, lock_held);
         let mut handle = Self::new(file, false, lock_policy, lock_held);
         handle.source = source;
@@ -1107,7 +1136,7 @@ impl FileHandle {
             .create(true)
             .truncate(false)
             .open(path)?;
-        let lock_held = locking::try_acquire(&file, LockMode::Exclusive, policy)?;
+        let (file, lock_held) = OpenFile::locked(file, LockMode::Exclusive, policy)?;
         // Now that the lock is held (or skipped per policy), truncate — but
         // only when there is something to truncate. An ftruncate-to-0, even on
         // a brand-new empty file, arms ext4's auto_da_alloc
@@ -1117,7 +1146,7 @@ impl FileHandle {
         if file.metadata()?.len() > 0 {
             set_len(&file, 0)?;
         }
-        Ok(Self::new(Arc::new(file), true, policy, lock_held))
+        Ok(Self::new(file, true, policy, lock_held))
     }
 
     /// Open a file for read/write access, creating it when it does not exist
@@ -1139,8 +1168,8 @@ impl FileHandle {
             .create(true)
             .truncate(false)
             .open(path)?;
-        let lock_held = locking::try_acquire(&file, LockMode::Exclusive, policy)?;
-        Ok(Self::new(Arc::new(file), true, policy, lock_held))
+        let (file, lock_held) = OpenFile::locked(file, LockMode::Exclusive, policy)?;
+        Ok(Self::new(file, true, policy, lock_held))
     }
 
     /// Open an existing file for read-only access with the env-var-derived
@@ -1156,7 +1185,7 @@ impl FileHandle {
         let file = OpenOptions::new().read(true).open(path)?;
         // The lock goes on before the map is taken, so the map cannot capture
         // a file another opener is in the middle of writing.
-        let lock_held = locking::try_acquire(&file, LockMode::Shared, policy)?;
+        let (file, lock_held) = OpenFile::locked(file, LockMode::Shared, policy)?;
         Ok(Self::new_read_only(file, policy, lock_held))
     }
 
@@ -1164,8 +1193,8 @@ impl FileHandle {
     /// policy. An exclusive lock is taken.
     pub fn open_readwrite_with_locking(path: &Path, policy: FileLocking) -> std::io::Result<Self> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
-        let lock_held = locking::try_acquire(&file, LockMode::Exclusive, policy)?;
-        Ok(Self::new(Arc::new(file), true, policy, lock_held))
+        let (file, lock_held) = OpenFile::locked(file, LockMode::Exclusive, policy)?;
+        Ok(Self::new(file, true, policy, lock_held))
     }
 
     /// Byte offset of the HDF5 address space within the file — the userblock
@@ -2874,6 +2903,36 @@ mod tests {
 /// Every test here runs in both builds and asserts the behaviour that must
 /// hold either way; the `mmap`-gated assertions pin what is specific to the
 /// map (that it is taken at all, and that it is a snapshot until retaken).
+#[cfg(test)]
+mod lock_release_tests {
+    use super::*;
+
+    #[test]
+    fn closing_unlocks_though_a_child_has_the_descriptor() {
+        let path = std::env::temp_dir().join(format!("rust_hdf5_unlock_{}", std::process::id()));
+        std::fs::write(&path, b"x").unwrap();
+        type Open = fn(&Path, FileLocking) -> std::io::Result<FileHandle>;
+        let opens: [(&str, Open); 4] = [
+            ("create", FileHandle::create_with_locking),
+            (
+                "open_or_create",
+                FileHandle::open_or_create_readwrite_with_locking,
+            ),
+            ("readwrite", FileHandle::open_readwrite_with_locking),
+            ("read", FileHandle::open_read_with_locking),
+        ];
+        for (name, open) in opens {
+            let handle = open(&path, FileLocking::Enabled).unwrap();
+            let child = handle.file.try_clone().unwrap();
+            drop(handle);
+            let free = File::open(&path).unwrap().try_lock();
+            assert!(free.is_ok(), "{name}: {free:?}");
+            drop(child);
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+}
+
 #[cfg(test)]
 mod read_source_tests {
     use super::*;
