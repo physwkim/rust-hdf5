@@ -21724,6 +21724,7 @@ impl Hdf5Writer {
         // Store the batch's strings as heap objects; a batch that fits an
         // earlier collection's free space shares its block.
         let items = collected(strings.len(), strings.iter().map(|s| s.as_bytes()))?;
+        self.reuse_objects(&cell, &items)?;
         let placements = self.insert_vlen_objects(&items)?;
 
         // Build raw vlen reference bytes

@@ -77,6 +77,15 @@ fn define_log(w: &Hdf5Writer, filter: FilterPipeline, partial: bool) {
     w.append_vlen_strings(i, &strs(&made)).unwrap();
 }
 
+/// Cut the dataset to its first `kept` rows and append the others, as they are
+/// after `s` writes.
+fn refill(w: &Hdf5Writer, kept: usize, s: usize) {
+    let i = at(w, "d");
+    w.set_dataset_extent(i, &[kept as u64]).unwrap();
+    let new: Vec<_> = (kept..N).map(|at| string(at, s)).collect();
+    w.append_vlen_strings(i, &strs(&new)).unwrap();
+}
+
 /// One session empties the dataset, or cuts it to its first rows, and fills it
 /// again, over and over: the file stays small while it is open too.
 #[test]
@@ -89,11 +98,8 @@ fn strings_given_up_by_one_session_keep_the_file_small() {
             define_log(&w, deflate(), partial);
             w.close().unwrap();
             let w = Hdf5Writer::open_append(&dir.file()).unwrap();
-            let i = at(&w, "d");
             for s in 1..=200 {
-                w.set_dataset_extent(i, &[kept as u64]).unwrap();
-                let new: Vec<_> = (kept..N).map(|at| string(at, s)).collect();
-                w.append_vlen_strings(i, &strs(&new)).unwrap();
+                refill(&w, kept, s);
             }
             let open = std::fs::metadata(dir.file()).unwrap().len();
             w.close().unwrap();
@@ -102,6 +108,34 @@ fn strings_given_up_by_one_session_keep_the_file_small() {
             for (e, got) in got.read_vlen_strings("d").unwrap().iter().enumerate() {
                 let s = if e < kept { 0 } else { 200 };
                 assert_eq!(*got, string(e, s), "{kind}, {partial}, {kept}: {e}");
+            }
+        }
+    }
+}
+
+/// So does each of many sessions, though none knows what the one before left
+/// empty.
+#[test]
+fn strings_given_up_by_many_sessions_keep_the_file_small() {
+    unlimited();
+    for kind in ["ea", "bt1", "plain"] {
+        for kept in [0, 53] {
+            let dir = TmpDir::new("strings-sessions");
+            let w = create(kind, &dir.file());
+            define(&w, kind);
+            w.close().unwrap();
+            let mut sizes = Vec::new();
+            for s in 1..=40 {
+                let w = Hdf5Writer::open_append(&dir.file()).unwrap();
+                refill(&w, kept, s);
+                w.close().unwrap();
+                sizes.push(std::fs::metadata(dir.file()).unwrap().len());
+            }
+            assert!(sizes[39] < 2 * sizes[0], "{kind}, {kept}: {sizes:?}");
+            let got = Hdf5Reader::open(&dir.file()).unwrap();
+            for (e, got) in got.read_vlen_strings("d").unwrap().iter().enumerate() {
+                let s = if e < kept { 0 } else { 40 };
+                assert_eq!(*got, string(e, s), "{kind}, {kept}: {e}");
             }
         }
     }
@@ -125,9 +159,7 @@ fn a_refused_close_leaves_strings_given_up_readable() {
             let w = Hdf5Writer::open_append(&dir.file()).unwrap();
             let i = at(&w, "d");
             for s in 1..5 {
-                w.set_dataset_extent(i, &[kept as u64]).unwrap();
-                let new: Vec<_> = (kept..N).map(|at| string(at, s)).collect();
-                w.append_vlen_strings(i, &strs(&new)).unwrap();
+                refill(&w, kept, s);
                 let new: Vec<_> = (0..N).map(|at| string(at, s + 8)).collect();
                 w.write_vlen_strings_slice(i, 0, &strs(&new)).unwrap();
             }
@@ -183,6 +215,44 @@ fn a_kill_leaves_rewritten_strings_readable() {
             for (e, got) in got.iter().enumerate() {
                 let had = (0..=have[e]).any(|s| *got == string(e, s));
                 assert!(had, "{kind}, {n} writes: {e} is {got:?}");
+            }
+        });
+    }
+}
+
+/// So does one killed in a session that cuts the dataset and fills it again,
+/// each string it had not cut away; the others are of one session or none. A
+/// compressed chunk that keeps some of its rows is left out: it goes over
+/// itself in the file.
+#[test]
+fn a_kill_leaves_strings_appended_after_a_cut_readable() {
+    unlimited();
+    let cases = [("ea", 0), ("ea", 48), ("bt1", 0), ("bt1", 48)];
+    for (kind, kept) in cases.into_iter().chain([("plain", 0), ("plain", 53)]) {
+        let dir = TmpDir::new("strings-refill-kill");
+        let w = create(kind, &dir.file());
+        define(&w, kind);
+        w.close().unwrap();
+        let had = std::fs::read(dir.file()).unwrap();
+        remember();
+        for s in [1, 3, 5] {
+            let w = Hdf5Writer::open_append(&dir.file()).unwrap();
+            refill(&w, kept, s);
+            refill(&w, kept, s + 1);
+            w.close().unwrap();
+        }
+        let left = dir.0.join("left.h5");
+        kills(had, |n, file| {
+            let when = format!("{kind}, {kept} kept, {n} writes");
+            std::fs::write(&left, file).unwrap();
+            let r = Hdf5Reader::open(&left).unwrap_or_else(|e| panic!("{when}: {e}"));
+            let got = r.read_vlen_strings("d");
+            let got = got.unwrap_or_else(|e| panic!("{when}: {e}"));
+            assert!(got.len() >= kept, "{when}: {} left", got.len());
+            for (e, got) in got.iter().enumerate() {
+                let had = (0..7).any(|s| *got == string(e, s));
+                let cut = e >= kept && got.is_empty();
+                assert!(had || cut, "{when}: {e} is {got:?}");
             }
         });
     }
