@@ -332,7 +332,11 @@ fn many_chunks_survive_a_kill_anywhere() {
             |file| {
                 for (name, z) in [("raw", false), ("z", true)] {
                     let builder = file.new_dataset::<i32>().shape([0]).chunk(&[1]).resizable();
-                    let builder = if z { builder.deflate(4) } else { builder };
+                    let builder = match z {
+                        false => builder,
+                        true if cfg!(feature = "deflate") => builder.deflate(4),
+                        true => builder.shuffle(),
+                    };
                     builder.create(name).unwrap();
                     append(file, name, 0, 1500);
                 }
@@ -721,7 +725,7 @@ fn filtered_datasets_with_unfiltered_edges_are_refused() {
             .chunk(&[8])
             .resizable();
         builder
-            .deflate(4)
+            .shuffle()
             .dont_filter_partial_chunks()
             .create("edges")
     };
