@@ -99,8 +99,18 @@
   against 0.9 % with appends.
 - On xfs, appends flushed on a reopened file lie in more extents: 8 to 17
   after 25 flushes, 5 with 0.8.7.
-- Strings rewritten in compressed chunks can keep a file up to 0.6 MB longer
-  while it is open, and about 0.1 MB after the close.
+- A file reopened many times grows with each session that rewrites strings
+  of 8 KB and more: the new string is now written before the old one is
+  freed, so a killed process no longer loses it. Six strings, with six
+  rewrites in each of 400 sessions, leave 2,211 KiB at 12 KB a string (919
+  with 0.8.7, 151 with libhdf5 2.0.0), 5,034 KiB at 30 KB (207 and 15,282)
+  and 10,560 KiB at 50 KB (836 and 35,827). In compressed chunks 0.8.7 grew
+  too: 9,662 KiB at 50 KB, 4,436 with 0.8.7. Strings of 5 KB stay below
+  150 KiB, unless each session also adds a dataset: 1,158 KiB, 760 with
+  0.8.7.
+- Within one session that growth stops: six 50 KB strings take up to
+  1,873 KiB while the file is open and 581 KiB after the close, 456 and
+  334 KiB with 0.8.7.
 - On xfs an unsynced close may first write out what the system still holds,
   after a session that rewrote compressed chunks and lengthened the file:
   a few seconds with 4 GiB.
