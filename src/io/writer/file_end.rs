@@ -257,15 +257,15 @@ mod tests {
         let path = std::env::temp_dir().join(name);
         Hdf5Writer::create(&path).unwrap().close().unwrap();
         let mut w = Hdf5Writer::open_append(&path).unwrap();
-        let in_file = || SuperblockV2V3::decode(&std::fs::read(&path).unwrap()).unwrap();
-        let mut had = in_file();
+        let in_file = |w: &Hdf5Writer| SuperblockV2V3::decode(&w.handle.in_file(64)).unwrap();
+        let mut had = in_file(&w);
         w.handle.hold(std::iter::empty());
         w.put_superblock(FLAG_WRITE_ACCESS, 1).unwrap();
         for ahead in [0, 0, 0, 2 * STEP.start()] {
             let end = had.end_of_file_address + 1;
             w.file_end.cover(&w.handle, end).unwrap();
             had.end_of_file_address = end + ahead;
-            assert_eq!(in_file().encode(), had.encode());
+            assert_eq!(in_file(&w).encode(), had.encode());
         }
         w.handle.drop_held();
         drop(w);

@@ -1414,6 +1414,13 @@ impl FileHandle {
         self.read_at(offset, len)
     }
 
+    /// The first `len` bytes the file has by now. No other handle may read
+    /// them on Windows, where the lock forbids it.
+    #[cfg(test)]
+    pub(crate) fn in_file(&self, len: usize) -> Vec<u8> {
+        read_new(len, |buf| pread_upto(&self.file, 0, buf)).unwrap()
+    }
+
     /// Write `data` at `offset`.
     fn write(&self, offset: u64, data: &[u8], goes: Goes) -> std::io::Result<()> {
         #[cfg(test)]
@@ -2392,7 +2399,7 @@ mod tests {
             handle.write_at(0, &[1; 10]).unwrap();
             handle.fence();
             handle.write_at(10, &vec![2; next]).unwrap();
-            assert_eq!(std::fs::read(&path).unwrap()[..10], [1; 10]);
+            assert_eq!(handle.in_file(10), [1; 10]);
         }
     }
 
