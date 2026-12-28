@@ -141,6 +141,57 @@ fn strings_given_up_by_many_sessions_keep_the_file_small() {
     }
 }
 
+/// So does each that cuts one dataset and appends to another, and where the
+/// strings cut away take less than a collection.
+#[test]
+fn strings_cut_away_make_room_for_the_next_of_any_dataset() {
+    unlimited();
+    let short = [
+        (1, 20, 50, 0),
+        (1, 20, 50, 5),
+        (2, 20, 50, 5),
+        (2, 20, 50, 0),
+    ];
+    let cases = || short.into_iter().chain([(2, N, 700, 53), (2, N, 700, 0)]);
+    for (kind, case) in ["ea", "bt1", "plain"]
+        .iter()
+        .flat_map(|kind| cases().map(move |c| (*kind, c)))
+    {
+        let (logs, rows, long, kept) = case;
+        // An emptied version-1 B-tree leaves a node of its own at the close.
+        if (kind, logs, kept) == ("bt1", 2, 0) {
+            continue;
+        }
+        let set = |rows: std::ops::Range<usize>, s| -> Vec<String> {
+            let cut = |at| string(at, s).chars().take(long).collect();
+            rows.map(cut).collect()
+        };
+        let dir = TmpDir::new("strings-in-turn");
+        let w = create(kind, &dir.file());
+        for (name, rows) in [("0", rows), ("1", kept)].into_iter().take(logs) {
+            let filter = (kind != "plain").then(deflate);
+            let i = (w.create_appendable_vlen_string_dataset(name, 16, filter)).unwrap();
+            w.append_vlen_strings(i, &strs(&set(0..rows, 0))).unwrap();
+        }
+        w.close().unwrap();
+        let mut sizes = Vec::new();
+        for s in 1..=40 {
+            let w = Hdf5Writer::open_append(&dir.file()).unwrap();
+            let [from, to] = [s - 1, s].map(|s| at(&w, &(s % logs).to_string()));
+            w.set_dataset_extent(from, &[kept as u64]).unwrap();
+            w.append_vlen_strings(to, &strs(&set(kept..rows, s)))
+                .unwrap();
+            w.close().unwrap();
+            sizes.push(std::fs::metadata(dir.file()).unwrap().len());
+        }
+        assert!(sizes[39] < 2 * sizes[0], "{kind}, {case:?}: {sizes:?}");
+        let got = Hdf5Reader::open(&dir.file()).unwrap();
+        let got = got.read_vlen_strings("0").unwrap();
+        let want = [set(0..kept, 0), set(kept..rows, 40)].concat();
+        assert!(got == want, "{kind}, {case:?}: {got:?}");
+    }
+}
+
 /// Whichever write of its close is refused, such a session leaves each element
 /// a string it had, or none where it cut the element away.
 #[test]

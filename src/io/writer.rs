@@ -19060,7 +19060,7 @@ impl Hdf5Writer {
             let waits = ds.index_waits().is_some() || ds.lock().life.freed();
             if !waits && ds.replaced.lock().bytes > 0 {
                 // Refused, as in `bound_replaced`.
-                let _ = self.write_whole_index(index, false);
+                let _ = self.flush_dataset_synced(index, false);
             }
             false
         });
@@ -21724,7 +21724,6 @@ impl Hdf5Writer {
         // Store the batch's strings as heap objects; a batch that fits an
         // earlier collection's free space shares its block.
         let items = collected(strings.len(), strings.iter().map(|s| s.as_bytes()))?;
-        self.reuse_objects(&cell, &items)?;
         let placements = self.insert_vlen_objects(&items)?;
 
         // Build raw vlen reference bytes
