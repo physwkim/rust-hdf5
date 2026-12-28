@@ -25,10 +25,16 @@
 
 ### Changed
 
-- User instructions per 2 KiB frame against 0.8.7: cached append 85 to 88 %
-  fewer, banded SWMR append 25 to 28 % fewer, chunked writes 5 to 7 %
-  fewer; plain SWMR append 4 to 6 % more, with a flush after every frame 5
-  to 8 %; contiguous writes 3 to 5 % more, `write_chunk` 11 % more.
+- Instructions per frame against 0.8.7, with the kernel's part in brackets.
+  At 2 KiB a frame `append` and `write_slice` take 85 to 88 % fewer (82 to
+  87 %), banded SWMR append 25 to 28 % (21 to 23 %), a dataset grown by
+  `extend` and `write_chunk_at` 5 to 7 % (4 to 5 %); SWMR append takes 4 to
+  6 % more (2 to 3 %), with a flush after every frame 5 to 6 % (13 %),
+  `write_chunk` into a fixed shape 11 % (2 to 6 %), a contiguous write 4 to
+  5 % (-1 to 1 %). At 1 MiB a frame banded SWMR append takes 99 % fewer (85
+  to 87 %); `append`, `write_slice`, contiguous writes and SWMR append take
+  4 to 6 % more, with a flush after every frame 7 to 8 %, `write_chunk` 11 %
+  (each -1.3 to 0.4 %).
 - On a reopened file a synced close makes up to three more fdatasyncs, one for
   each longer end it states, and, those aside, up to 13 in all after a synced
   flush of a dataset whose chunks move.
@@ -39,7 +45,9 @@
   append makes such a byte only where a dataset is flushed. A session that
   rewrites compressed chunks at another length made 12 at most, whatever the
   number of chunks, and makes one for each 16 MiB the file grows.
-- A string append takes 11 % more instructions. A partial rewrite of a
+- A string append takes 12 % more instructions, a string rewritten in a
+  contiguous dataset 6 %, and a session that opens a file, rewrites 8 of 24
+  compressed chunks and closes it 5 to 12 %. A partial rewrite of a
   compressed chunk takes 3 % more with 64 KiB chunks and up to 36 % more
   with 200-byte ones: its index record is now corrected in the file at once.
 - A whole compressed chunk rewritten to another length has a page of its
@@ -93,6 +101,9 @@
 - A SWMR flush does not sync, as before, so a power cut can leave the file
   shorter than its superblock states: 12 % of simulated cuts, 14 % with
   0.8.7. A SWMR reader opens it, libhdf5 without `swmr` calls it truncated.
+- Under `threadsafe` a kill between the two writes of an array index block
+  leaves its dataset unreadable, as before: 2 of 57 kills in sessions that
+  cut and refill compressed strings, 34 of 49 with 0.8.7.
 - A process that opens a file without a lock while another closes it can be
   told that it is truncated more often than with 0.8.7: 2 % of opens against
   0.2 % with compressed chunks rewritten in 350 sessions a second, 1.5 %
@@ -101,13 +112,15 @@
   after 25 flushes, 5 with 0.8.7.
 - A file reopened many times grows with each session that rewrites strings
   of 8 KB and more: the new string is now written before the old one is
-  freed, so a killed process no longer loses it. Six strings, with six
-  rewrites in each of 400 sessions, leave 2,211 KiB at 12 KB a string (919
-  with 0.8.7, 151 with libhdf5 2.0.0), 5,034 KiB at 30 KB (207 and 15,282)
-  and 10,560 KiB at 50 KB (836 and 35,827). In compressed chunks 0.8.7 grew
-  too: 9,662 KiB at 50 KB, 4,436 with 0.8.7. Strings of 5 KB stay below
-  150 KiB, unless each session also adds a dataset: 1,158 KiB, 760 with
-  0.8.7.
+  freed, so a killed process no longer loses it. `h5repack` gives the room
+  back. Six strings, with six rewrites at random in each of 400 sessions,
+  leave 2,211 KiB at 12 KB a string (919 with 0.8.7, 151 with libhdf5
+  2.0.0), 5,034 KiB at 30 KB (207 and 15,282) and 10,560 KiB at 50 KB (836
+  and 35,827). In compressed chunks it is more, where each session rewrites
+  all six: 39,388 KiB at 50 KB where each keeps its length (295 with 0.8.7)
+  and 31,669 KiB where it does not (3,678). Strings of 5 KB stay below
+  150 KiB, unless each session also adds a dataset: 2,859 KiB, 1,124 KiB
+  with 0.8.7.
 - Within one session that growth stops: six 50 KB strings take up to
   1,873 KiB while the file is open and 581 KiB after the close, 456 and
   334 KiB with 0.8.7.
