@@ -120,7 +120,12 @@
   all six: 39,388 KiB at 50 KB where each keeps its length (295 with 0.8.7)
   and 31,669 KiB where it does not (3,678). Strings of 5 KB stay below
   150 KiB, unless each session also adds a dataset: 2,859 KiB, 1,124 KiB
-  with 0.8.7.
+  with 0.8.7. One that rewrites 50 compressed strings of 750 bytes and
+  appends 50 more leaves 3,089 KiB after 40 sessions, 1,600 with 0.8.7.
+- So does a file with a string dataset of `dont_filter_partial_chunks`, as
+  libhdf5 can make one, that each session cuts and fills again: 20 MB after
+  400 sessions with 100 strings of 500 bytes, 54 KiB with 0.8.7. `h5repack`
+  gives the room back.
 - Within one session that growth stops: six 50 KB strings take up to
   1,873 KiB while the file is open and 581 KiB after the close, 456 and
   334 KiB with 0.8.7.
