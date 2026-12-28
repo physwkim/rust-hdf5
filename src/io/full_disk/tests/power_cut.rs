@@ -12,10 +12,11 @@ fn chunk(c: u64, s: u64) -> Vec<u8> {
     bytes
 }
 
-/// A close that moves chunks and headers ends the file lower.
+/// A close that moves chunks and headers ends the file lower: a few flushes
+/// before it leave a synced byte past the end, more a longer file.
 #[test]
 fn a_power_cut_in_a_close_leaves_a_file_that_opens() {
-    for &kind in &KINDS[1..] {
+    for (&kind, flushes) in KINDS[1..].iter().flat_map(|k| [(k, 1), (k, 6)]) {
         let dir = TmpDir::new("power");
         let path = dir.file();
         let w = create(kind, &path);
@@ -23,8 +24,10 @@ fn a_power_cut_in_a_close_leaves_a_file_that_opens() {
         put(&w, kind, 0, &chunk(0, 0)).unwrap();
         w.close().unwrap();
         let w = Hdf5Writer::open_append(&path).unwrap();
-        (0..N).for_each(|c| put(&w, kind, c, &chunk(c, 1)).unwrap());
-        w.flush_dataset(at(&w, "d")).unwrap();
+        for s in 1..=flushes {
+            (0..N).for_each(|c| put(&w, kind, c, &chunk(c, s)).unwrap());
+            w.flush_dataset(at(&w, "d")).unwrap();
+        }
 
         let had = std::fs::read(&path).unwrap();
         remember();
@@ -37,7 +40,8 @@ fn a_power_cut_in_a_close_leaves_a_file_that_opens() {
             opened.unwrap_or_else(|e| panic!("{kind}, {} bytes: {e}", file.len()));
             ends.push(file.len());
         });
-        assert!(ends[0] > ends[ends.len() - 1], "{kind}: {ends:?}");
+        let lower = ends[0] > ends[ends.len() - 1];
+        assert!(lower || flushes == 1 && !SYNCS_A_BYTE, "{kind}: {ends:?}");
     }
 }
 

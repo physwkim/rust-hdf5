@@ -82,7 +82,7 @@ fn it_goes_after_a_block_that_ends_where_the_file_does() {
         h.sync_len(len).unwrap();
         let left = std::fs::read(dir.file()).unwrap();
         assert!(left[..len as usize] == block[..], "{len}");
-        assert!(left.len() as u64 > len || cfg!(not(target_os = "linux")));
+        assert!(left.len() as u64 == len + u64::from(SYNCS_A_BYTE));
     }
 }
 
@@ -131,7 +131,8 @@ fn refused_it_is_not_missed() {
             // One put is all written by the close.
             match puts.len() {
                 1 => assert_eq!(refused, 0, "{kind}"),
-                _ => assert!(refused > 1, "{kind}: {refused}"),
+                _ if SYNCS_A_BYTE => assert!(refused > 1, "{kind}: {refused}"),
+                _ => assert_eq!(refused, 1, "{kind}"),
             }
         }
     }
@@ -158,13 +159,18 @@ fn a_session_syncs_once_a_step_and_only_for_what_it_rewrites() {
         w.close().unwrap();
         (kept(&did), synced(&did), grown)
     };
+    // With no such byte the file is synced as often instead.
+    let of = |bytes, whole| match SYNCS_A_BYTE {
+        true => (bytes, whole),
+        false => (0, bytes + whole),
+    };
     let more = |w: &Hdf5Writer| (4000..8000).for_each(|c| put(w, "ea", c, &chunk(c, 2)).unwrap());
     let (kept, synced, grown) = count(&more);
     assert_eq!((kept, synced), (0, 0));
     assert!(grown > 3 << 20, "{grown}");
     let again = |w: &Hdf5Writer| (0..4000).for_each(|c| put(w, "ea", c, &chunk(c, 2)).unwrap());
     let (kept, synced, grown) = count(&again);
-    assert_eq!((kept, synced), (6, 0), "{grown} bytes");
+    assert_eq!((kept, synced), of(6, 0), "{grown} bytes");
     let flushed = |w: &Hdf5Writer| {
         for c in 4000..4020 {
             put(w, "ea", c, &chunk(c, 2)).unwrap();
@@ -172,7 +178,7 @@ fn a_session_syncs_once_a_step_and_only_for_what_it_rewrites() {
         }
     };
     let (kept, synced, _) = count(&flushed);
-    assert_eq!((kept, synced), (5, 20));
+    assert_eq!((kept, synced), of(5, 20));
 }
 
 /// A synced close syncs the file instead: the byte, cut off again, would cost

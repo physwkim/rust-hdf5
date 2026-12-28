@@ -173,6 +173,9 @@ fn admit_sync_of(what: Did) -> std::io::Result<()> {
     }
 }
 
+/// Elsewhere the file is synced as a whole to have it keep its length.
+const SYNCS_A_BYTE: bool = cfg!(target_os = "linux");
+
 /// `file` gets a synced byte after its last one.
 pub(super) fn append_synced(file: &File) -> std::io::Result<()> {
     match NO_SYNCED_BYTE.take() {
@@ -183,6 +186,9 @@ pub(super) fn append_synced(file: &File) -> std::io::Result<()> {
             return Err(why.into());
         }
         left => NO_SYNCED_BYTE.set(left.map(|(n, why, full)| (n - 1, why, full))),
+    }
+    if !SYNCS_A_BYTE {
+        return Err(ErrorKind::Unsupported.into());
     }
     let len = file.metadata()?.len();
     if admit(file, len, &[0])? == 0 {

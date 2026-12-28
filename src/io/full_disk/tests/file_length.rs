@@ -64,6 +64,23 @@ fn stated(did: &[Did]) -> Vec<(usize, u64, u64)> {
     ends
 }
 
+/// How long the disk has the file after `did`.
+fn on_disk(did: &[Did]) -> u64 {
+    let (mut long, mut synced) = (0, 0);
+    for did in did {
+        match did {
+            Did::Wrote(at, bytes) => long = long.max(at + bytes.len() as u64),
+            Did::Cut(len) => long = *len,
+            Did::Synced => synced = long,
+            Did::Kept(len) => {
+                long = long.max(*len);
+                synced = synced.max(*len);
+            }
+        }
+    }
+    synced
+}
+
 /// But for the first few ends, before which only the disk has the length first.
 #[test]
 fn a_session_makes_the_file_longer_well_before_it_says_so() {
@@ -77,8 +94,7 @@ fn a_session_makes_the_file_longer_well_before_it_says_so() {
     }
     for w in &raised[..3] {
         let (i, end, _) = w[1];
-        let kept = |did: &Did| matches!(did, Did::Kept(len) if *len >= end);
-        assert!(did[..i].iter().any(kept), "write {i} states {end}");
+        assert!(on_disk(&did[..i]) >= end, "write {i} states {end}");
     }
     assert_eq!(end(&left), left.len() as u64);
 }
@@ -193,14 +209,8 @@ fn a_short_session_states_no_end_but_the_last() {
     assert_eq!(end(&left), left.len() as u64);
     for (i, stated, _) in stated(&did) {
         assert!(stated <= left.len() as u64, "{stated} of {}", left.len());
-        let synced = did[..i].iter().rposition(|did| matches!(did, Did::Synced));
-        let long = did[..i].iter().enumerate().any(|(j, did)| match did {
-            Did::Wrote(at, bytes) => Some(j) < synced && at + bytes.len() as u64 >= stated,
-            Did::Cut(len) => Some(j) < synced && *len >= stated,
-            Did::Kept(len) => *len >= stated,
-            Did::Synced => false,
-        });
-        assert!(long, "write {i} states {stated} before a sync");
+        let long = on_disk(&did[..i]);
+        assert!(long >= stated, "write {i} states {stated} before a sync");
     }
 }
 
