@@ -78,6 +78,10 @@
   old name may read data written later.
 - A band of a SWMR append refused half-way may leave its bytes past the
   extent, where a later grow without a write shows them.
+- If the disk refuses a write of a block of strings half-way with an I/O
+  error, the calls and the close can still report success and the file be
+  unreadable, as before: 60 of 2,405 refused writes, 115 of 1,780 with
+  0.8.7.
 - On a full disk a dataset with a version-2 B-tree index needs a few KiB
   free before a shrink gives its room back.
 - A chunk rewritten at its old length goes straight over the old bytes, as
@@ -118,10 +122,20 @@
   2.0.0), 5,034 KiB at 30 KB (207 and 15,282) and 10,560 KiB at 50 KB (836
   and 35,827). In compressed chunks it is more, where each session rewrites
   all six: 39,388 KiB at 50 KB where each keeps its length (295 with 0.8.7)
-  and 31,669 KiB where it does not (3,678). Strings of 5 KB stay below
-  150 KiB, unless each session also adds a dataset: 2,859 KiB, 1,124 KiB
-  with 0.8.7. One that rewrites 50 compressed strings of 750 bytes and
-  appends 50 more leaves 3,089 KiB after 40 sessions, 1,600 with 0.8.7.
+  and 31,669 KiB where it does not (3,678). One that rewrites 50
+  compressed strings of 750 bytes and appends 50 more leaves 3,089 KiB
+  after 40 sessions, 1,600 with 0.8.7.
+- Shorter strings grow it too, by about 8 KB a session, where each is
+  rewritten in a call of its own: after 400 sessions 100 strings of 300
+  bytes leave 3,261 KiB (61 with 0.8.7, 68 with libhdf5 1.14.6), 20 of
+  1,500 bytes 3,248 KiB (43 and 38) and six of 1,000 bytes 1,612 KiB (8 and
+  10). Rewritten in one call they do not. Where each session also adds a
+  dataset it is up to 16 KB: six of 600 bytes leave 1,677 KiB (77 and 835)
+  and six of 8,000 bytes 6,376 KiB (120 and 894).
+- A compressed string dataset cut inside a chunk and filled again by each
+  session with strings of other lengths grows as well: 96 strings of about
+  9 KB cut to 95 leave 1,634 KiB after 400 sessions, 919 with 0.8.7, and of
+  about 20 KB 3,668 KiB, 1,941 with 0.8.7.
 - So does a file with a string dataset of `dont_filter_partial_chunks`, as
   libhdf5 can make one, that each session cuts and fills again: 20 MB after
   400 sessions with 100 strings of 500 bytes, 54 KiB with 0.8.7. `h5repack`
