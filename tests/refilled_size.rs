@@ -194,7 +194,8 @@ fn sizes(kind: &str, filter: &str, seed: u64) -> (u64, u64, String) {
 }
 
 fn stays(kind: &str, filters: &[&str]) {
-    let grown: Vec<_> = (filters.iter())
+    let made = |filter: &&&str| cfg!(feature = "deflate") || **filter == "none";
+    let grown: Vec<_> = (filters.iter().filter(made))
         .flat_map(|filter| (0..SEEDS).map(|seed| sizes(kind, filter, seed)))
         .filter(|(early, late, _)| *late > early + early / 4)
         .collect();
