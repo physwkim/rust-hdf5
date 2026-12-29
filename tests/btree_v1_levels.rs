@@ -225,3 +225,43 @@ fn a_group_listing_refuses_a_symbol_table_node_two_entries_share() {
     assert_reached_twice(err);
     cleanup(&path);
 }
+
+/// libhdf5 keeps the root of a tree it took every chunk from
+/// (`H5B__remove_helper`, H5B.c), and the dataset's header goes on naming it.
+#[test]
+fn an_empty_root_outlives_a_session() {
+    let path = tmp("empty_root");
+    let file = H5File::options()
+        .libver(LibverBound::Earliest)
+        .create(&path)
+        .unwrap();
+    file.new_dataset::<i32>()
+        .shape([8])
+        .chunk(&[4])
+        .create("d")
+        .unwrap()
+        .write_raw(&[7; 8])
+        .unwrap();
+    file.close().unwrap();
+    patch(&path, |b| {
+        let leaf = |w: &[u8]| w == [b'T', b'R', b'E', b'E', CHUNK_NODE, 0];
+        let root = b.windows(6).position(leaf).unwrap();
+        b[root + 6..root + 8].fill(0);
+    });
+
+    let file = H5File::open_rw(&path).unwrap();
+    let e = file.new_dataset::<i32>().shape([2]).create("e").unwrap();
+    e.write_raw(&[5, 6]).unwrap();
+    file.close().unwrap();
+    let read = || {
+        let d = H5File::open(&path).unwrap().dataset("d").unwrap();
+        d.read_raw::<i32>().unwrap()
+    };
+    assert_eq!(read(), [0; 8]);
+    let file = H5File::open_rw(&path).unwrap();
+    let d = file.dataset("d").unwrap();
+    d.write_raw(&[1, 2, 3, 4, 5, 6, 7, 8]).unwrap();
+    file.close().unwrap();
+    assert_eq!(read(), [1, 2, 3, 4, 5, 6, 7, 8]);
+    cleanup(&path);
+}

@@ -550,3 +550,87 @@ fn vlen_shrink_then_regrow_keeps_survivors_and_reads_empty() {
         cleanup(&path);
     }
 }
+
+/// A shrink removes a single chunk it leaves outside the extent, as
+/// `H5D__single_idx_remove` does: grown again, the dataset reads the fill
+/// value and takes a new chunk, and the old block is free.
+#[test]
+fn a_single_chunk_shrunk_away_reads_fill_and_frees_its_block() {
+    use rust_hdf5::format::messages::filter::FilterPipeline;
+    use rust_hdf5::LibverBound;
+
+    let mut kinds = vec![(false, false)];
+    if cfg!(feature = "deflate") {
+        kinds.extend([(true, false), (true, true)]);
+    }
+    for ((deflate, partial_raw), early, reopened) in kinds
+        .into_iter()
+        .flat_map(|kind| [(kind, false), (kind, true)])
+        .flat_map(|(kind, early)| [(kind, early, false), (kind, early, true)])
+    {
+        let when = format!("deflate {deflate}, partial raw {partial_raw}, {early}, {reopened}");
+        let path = unique_tmp("single_regrow");
+        let run = |rounds: usize| {
+            let mut file = H5File::options()
+                .libver(LibverBound::V114)
+                .create(&path)
+                .unwrap();
+            let mut ds = file
+                .new_dataset::<u8>()
+                .shape([6u64, 4])
+                .chunk(&[6, 4])
+                .max_shape(&[Some(6), Some(4)])
+                .fill_value(3u8);
+            if deflate {
+                ds = ds.filter_pipeline(FilterPipeline::deflate(6));
+            }
+            if partial_raw {
+                ds = ds.dont_filter_partial_chunks();
+            }
+            if early {
+                ds = ds.early_allocation();
+            }
+            drop(ds.create("d").unwrap());
+            for round in 0..rounds {
+                let old = [round as u8 + 10; 24];
+                let step = |file: &H5File, dims: [u64; 2]| {
+                    let d = file.dataset_writer("d").unwrap();
+                    d.set_extent(&dims)
+                        .unwrap_or_else(|e| panic!("{when}: {dims:?}: {e}"));
+                };
+                let read = |file: &H5File| file.dataset("d").unwrap().read_raw::<u8>().unwrap();
+                step(&file, [6, 4]);
+                file.dataset_writer("d")
+                    .unwrap()
+                    .write_slice(&[0, 0], &[6, 4], &old)
+                    .unwrap();
+                step(&file, [2, 0]);
+                if reopened {
+                    file.close().unwrap();
+                    file = H5File::open_rw(&path).unwrap();
+                }
+                step(&file, [5, 4]);
+                assert_eq!(read(&file), [3; 20], "{when}");
+                step(&file, [6, 4]);
+                assert_eq!(read(&file), [3; 24], "{when}");
+                step(&file, [0, 0]);
+            }
+            step_back(&file);
+            file.close().unwrap();
+            let read = H5File::open(&path).unwrap().dataset("d").unwrap();
+            let mut want = [3; 24];
+            want[..20].fill(9);
+            assert_eq!(read.read_raw::<u8>().unwrap(), want, "{when}");
+            std::fs::metadata(&path).unwrap().len()
+        };
+        assert_eq!(run(2), run(12), "{when}");
+        cleanup(&path);
+    }
+
+    fn step_back(file: &H5File) {
+        let d = file.dataset_writer("d").unwrap();
+        d.set_extent(&[5, 4]).unwrap();
+        d.write_slice(&[0, 0], &[5, 4], &[9u8; 20]).unwrap();
+        d.set_extent(&[6, 4]).unwrap();
+    }
+}

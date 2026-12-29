@@ -20,6 +20,7 @@
 
 use std::cmp::Ordering;
 
+use crate::format::alloc::{copied, resize};
 use crate::format::btree_v1::{check_child_level, BTreeV1Node};
 use crate::format::free_space::FreeSpaceClass;
 use crate::format::local_heap::{
@@ -151,7 +152,7 @@ pub(crate) fn load_local_heap(
         )?;
     let header = LocalHeapHeader::decode(&image, sa, ss)?;
     let data = match joined(&header) {
-        Some(end) => image[prefix..end].to_vec(),
+        Some(end) => copied(&image[prefix..end])?,
         None => handle.read_at(header.data_addr, header.data_size)?,
     };
     check_free_list(header.free_list_offset, &data, ss)?;
@@ -625,10 +626,10 @@ pub(crate) fn write_stab(
     let node_size = cfg.snode_btree_node_size(sa, ss);
     let leaf_capacity = cfg.sym_leaf_max_entries() as usize;
     let node_capacity = cfg.snode_max_entries() as usize;
-    let mut blocks = StabBlocks::new(allocator, over);
+    let mut blocks = StabBlocks::new(handle, allocator, over);
 
     // The heap comes first so the tree's keys can name offsets in it.
-    let mut heap_bytes = heap.as_bytes().to_vec();
+    let mut heap_bytes = copied(heap.as_bytes())?;
     let heap_addr = blocks.heap_prefix(local_heap_header_size(sa, ss) as u64);
     let (heap_data_addr, heap_data_size) = blocks.heap_data(heap_bytes.len() as u64);
     // A rebuilt heap holds its objects from the start; whatever its block has
@@ -636,7 +637,11 @@ pub(crate) fn write_stab(
     // (`H5HL_SIZEOF_FREE`), and otherwise space no list names, as libhdf5
     // leaves a remainder too small to describe.
     let used = heap_bytes.len() as u64;
-    heap_bytes.resize(crate::format::bytes::to_usize(heap_data_size)?, 0);
+    resize(
+        &mut heap_bytes,
+        crate::format::bytes::to_usize(heap_data_size)?,
+        0,
+    )?;
     let free_list_offset = if heap_data_size - used >= 2 * ss as u64 {
         let at = used as usize;
         heap_bytes[at..at + ss].copy_from_slice(&LOCAL_HEAP_FREE_NULL.to_le_bytes()[..ss]);
@@ -753,6 +758,7 @@ pub(crate) fn write_stab(
 /// the table it replaces held, while there is one, and from the allocator
 /// past that.
 struct StabBlocks<'a> {
+    handle: &'a FileHandle,
     allocator: &'a FileAllocator,
     over: Option<(Stab, (u64, u64))>,
     nodes: std::vec::IntoIter<u64>,
@@ -760,11 +766,16 @@ struct StabBlocks<'a> {
 }
 
 impl<'a> StabBlocks<'a> {
-    fn new(allocator: &'a FileAllocator, over: Option<&StabContents>) -> Self {
+    fn new(
+        handle: &'a FileHandle,
+        allocator: &'a FileAllocator,
+        over: Option<&StabContents>,
+    ) -> Self {
         let (nodes, snods) = over.map_or_else(Default::default, |o| {
             (o.extents.nodes.clone(), o.extents.snods.clone())
         });
         Self {
+            handle,
             allocator,
             over: over.map(|o| (o.stab, o.extents.heap_data)),
             nodes: nodes.into_iter(),
@@ -802,7 +813,7 @@ impl<'a> StabBlocks<'a> {
         {
             return (addr, grown);
         }
-        self.allocator.free(addr, size, FreeSpaceClass::Metadata);
+        self.release(addr, size);
         (self.fresh(grown), grown)
     }
 
@@ -819,44 +830,47 @@ impl<'a> StabBlocks<'a> {
         self.snods.next().unwrap_or_else(|| self.fresh(size))
     }
 
+    fn release(&self, addr: u64, size: u64) {
+        let class = FreeSpaceClass::Metadata;
+        self.allocator.release(self.handle, addr, size, size, class);
+    }
+
     /// Free the replaced table's blocks the new one did not need.
-    fn release_unused(self, snod_size: u64, node_size: u64) {
-        for addr in self.snods {
-            self.allocator
-                .free(addr, snod_size, FreeSpaceClass::Metadata);
+    fn release_unused(mut self, snod_size: u64, node_size: u64) {
+        while let Some(addr) = self.snods.next() {
+            self.release(addr, snod_size);
         }
-        for addr in self.nodes {
-            self.allocator
-                .free(addr, node_size, FreeSpaceClass::Metadata);
+        while let Some(addr) = self.nodes.next() {
+            self.release(addr, node_size);
         }
     }
 }
 
-/// Return the blocks a symbol table occupies to the allocator, as
-/// `H5G__stab_delete` frees a deleted group's B-tree and heap.
+/// The blocks a symbol table occupies, which `H5G__stab_delete` frees with a
+/// deleted group: its B-tree and heap.
 ///
 /// Metadata throughout: the version-1 B-tree is `H5FD_MEM_BTREE` and the name
 /// heap `H5FD_MEM_LHEAP` (H5B.c, H5HL.c:123), both of which
 /// `H5FD_FLMAP_DICHOTOMY` sends to `H5FD_MEM_SUPER`.
-pub(crate) fn free_stab(allocator: &FileAllocator, meta: &FileMeta, table: &StabContents) {
+pub(crate) fn stab_blocks(
+    meta: &FileMeta,
+    table: &StabContents,
+) -> impl Iterator<Item = (u64, u64)> {
     let sa = meta.ctx.sizeof_addr as usize;
     let ss = meta.ctx.sizeof_size as usize;
     let node_size = meta.btree.snode_btree_node_size(sa, ss) as u64;
     let snod_size = meta.btree.symbol_table_node_size(sa, ss) as u64;
     let (data_addr, data_size) = table.extents.heap_data;
-    let blocks = [
+    let mut blocks = vec![
         (table.stab.heap_addr, local_heap_header_size(sa, ss) as u64),
         (data_addr, data_size),
         (table.stab.btree_addr, node_size),
-    ]
-    .into_iter()
-    .chain(table.extents.nodes.iter().map(|&a| (a, node_size)))
-    .chain(table.extents.snods.iter().map(|&a| (a, snod_size)));
-    for (addr, len) in blocks {
-        if addr != 0 && addr != UNDEF_ADDR && len > 0 {
-            allocator.free(addr, len, FreeSpaceClass::Metadata);
-        }
-    }
+    ];
+    blocks.extend(table.extents.nodes.iter().map(|&a| (a, node_size)));
+    blocks.extend(table.extents.snods.iter().map(|&a| (a, snod_size)));
+    blocks
+        .into_iter()
+        .filter(|&(addr, len)| addr != 0 && addr != UNDEF_ADDR && len > 0)
 }
 
 // ======================================================================= tests
@@ -1260,7 +1274,9 @@ mod tests {
             .stab;
         let before = s.allocator.eof();
         let contents = read_stab(&s.handle, &meta, first).unwrap();
-        free_stab(&s.allocator, &meta, &contents);
+        for (addr, len) in stab_blocks(&meta, &contents) {
+            s.allocator.free(addr, len, FreeSpaceClass::Metadata);
+        }
         let second = write_stab(&s.handle, &s.allocator, &meta, &links, None)
             .unwrap()
             .stab;

@@ -445,13 +445,23 @@ impl AttributeHeader {
 /// attribute happens to occupy in a list: a dense set is read back in name-hash
 /// order, so a position-derived index re-stamps the whole set with the order
 /// the hash walk took.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct AttributeEntry {
     body: AttributeBody,
     /// The index this attribute was created with, when its object tracks
     /// creation order. `None` when the object does not, which is what
     /// `H5O_MAX_CRT_ORDER_IDX` says on disk.
     creation_index: Option<u16>,
+    /// Whether the value is one read from a file, which goes on naming the
+    /// value's heap objects until the attribute's header is written again.
+    in_file: bool,
+}
+
+/// Two attributes are the same wherever their values came from.
+impl PartialEq for AttributeEntry {
+    fn eq(&self, other: &Self) -> bool {
+        self.body == other.body && self.creation_index == other.creation_index
+    }
 }
 
 /// The message an [`AttributeEntry`] carries, decoded or not.
@@ -515,6 +525,7 @@ impl AttributeEntry {
         Ok(Self {
             body,
             creation_index: None,
+            in_file: true,
         })
     }
 
@@ -523,6 +534,7 @@ impl AttributeEntry {
         Self {
             body: AttributeBody::Unreadable { name, raw, reason },
             creation_index: None,
+            in_file: false,
         }
     }
 
@@ -578,10 +590,16 @@ impl AttributeEntry {
     pub(crate) fn replace_value(&mut self, data: Vec<u8>) -> Option<Vec<u8>> {
         match &mut self.body {
             AttributeBody::Readable { message, .. } => {
+                self.in_file = false;
                 Some(std::mem::replace(&mut message.data, data))
             }
             AttributeBody::Unreadable { .. } => None,
         }
+    }
+
+    /// Whether the file names the heap objects of this value.
+    pub(crate) fn in_file(&self) -> bool {
+        self.in_file
     }
 
     /// Why this attribute cannot be read, or `None` when it can be.
@@ -627,6 +645,7 @@ impl From<AttributeMessage> for AttributeEntry {
                 named_type: None,
             },
             creation_index: None,
+            in_file: false,
         }
     }
 }

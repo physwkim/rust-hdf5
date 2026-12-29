@@ -1,5 +1,161 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- `H5File::try_close` and `SwmrFileWriter::try_close`: a close that a full
+  disk refuses keeps the file open, so it can be finished once there is
+  room.
+
+### Fixed
+
+- A write refused by a full disk, or for a chunk too large for memory, kept
+  the file space it had taken, and a close gave up at the first dataset it
+  could not write. The space is given back, a close writes every dataset it
+  can and returns the first error, and what the file held before a refused
+  close can still be read.
+- Growing a dataset again after a shrink showed the old data, not the fill
+  value, with an implicit chunk index or a single chunk.
+- Shrinking a dataset whose file stores no maximum shape, as releases up to
+  0.4.1 wrote it, mixed up its chunks.
+- A SWMR writer killed inside a flush could lose values flushed before, where
+  their chunk was rewritten: the index named its new place before the
+  superblock stated an end past it.
+
+### Changed
+
+- Instructions per frame against 0.8.7, with the kernel's part in brackets.
+  At 2 KiB a frame `append` and `write_slice` take 85 to 88 % fewer (82 to
+  87 %), banded SWMR append 25 to 28 % (21 to 23 %), a dataset grown by
+  `extend` and `write_chunk_at` 5 to 7 % (4 to 5 %); SWMR append takes 4 to
+  6 % more (2 to 3 %), with a flush after every frame 5 to 6 % (13 %),
+  `write_chunk` into a fixed shape 11 % (2 to 6 %), a contiguous write 4 to
+  5 % (-1 to 1 %). At 1 MiB a frame banded SWMR append takes 99 % fewer (85
+  to 87 %); `append`, `write_slice`, contiguous writes and SWMR append take
+  4 to 6 % more, with a flush after every frame 7 to 8 %, `write_chunk` 11 %
+  (each -1.3 to 0.4 %).
+- On a reopened file a synced close makes up to three more fdatasyncs, one for
+  each longer end it states, and, those aside, up to 13 in all after a synced
+  flush of a dataset whose chunks move.
+- Before the superblock states a longer file, a synced close syncs it, and
+  an open session other than a SWMR one makes it that long by one byte
+  written with a sync (Linux; fdatasync elsewhere and where the file system
+  refuses it), so that a power cut does not leave it shorter than stated. An
+  append makes such a byte only where a dataset is flushed. A session that
+  rewrites compressed chunks at another length made 12 at most, whatever the
+  number of chunks, and makes one for each 16 MiB the file grows.
+- A string append takes 12 % more instructions, a string rewritten in a
+  contiguous dataset 6 %, and a session that opens a file, rewrites 8 of 24
+  compressed chunks and closes it 5 to 12 %. A partial rewrite of a
+  compressed chunk takes 3 % more with 64 KiB chunks and up to 36 % more
+  with 200-byte ones: its index record is now corrected in the file at once.
+- A whole compressed chunk rewritten to another length has a page of its
+  index read, checked and written at once too: with 256-byte chunks up to
+  3 times the instructions in a fixed array, 2 times in a B-tree and 1.3
+  times in an extensible array. With 4 KiB chunks it is 40 % more in a
+  fixed array, 18 and 15 % in a B-tree of version 1 and 2 and 5 % in an
+  extensible array, with 64 KiB chunks at most 4 % more.
+- A shrink takes about twice the instructions, since it checks every chunk
+  before it drops one. The next write after it writes the chunk index.
+- A session that rewrites compressed chunks or flushes datasets keeps the
+  file longer than what it holds from the fourth new end on, by 512 KiB to
+  32 MiB of sparse end. A close cuts it; a killed process leaves it.
+- A close moves chunks from the end of the file into holes below, at most
+  8 bytes for each byte it saves, or 64 KiB.
+
+### Known limits
+
+- With `dont_filter_partial_chunks`, each chunk that an append crosses on a
+  reopened file takes its unfiltered size once: 1000 sessions appending
+  640 KB in all leave 347 KiB with an extensible array, 275 KiB with 0.8.7.
+  Rewriting a chunk adds nothing.
+- With `dont_filter_partial_chunks`, a refused close of a session that gave an
+  edge chunk its other form leaves the dataset as before the session, also
+  what a dataset flush had written. 0.8.7 kept all of it in 33 of 198 such
+  closes, and left 117 of the files unreadable.
+- Deleting a dataset frees its blocks at once, so after a refused close the
+  old name may read data written later.
+- A band of a SWMR append refused half-way may leave its bytes past the
+  extent, where a later grow without a write shows them.
+- If the disk refuses a write of a block of strings half-way with an I/O
+  error, the calls and the close can still report success and the file be
+  unreadable, as before: 60 of 2,405 refused writes, 115 of 1,780 with
+  0.8.7.
+- On a full disk a dataset with a version-2 B-tree index needs a few KiB
+  free before a shrink gives its room back.
+- A chunk rewritten at its old length goes straight over the old bytes, as
+  before, so a refused write can tear it in a sparse or reflinked file. On
+  a copy-on-write file system, putting back the old bytes of a chunk that
+  changed length can be refused too.
+- On a full copy-on-write file system (btrfs, ZFS, or xfs with a reflinked
+  file, which a plain `cp` makes) an index block or a header written over in
+  place can be refused, as with libhdf5. A session can then lose chunks,
+  attributes, strings and whole datasets it did not touch, or leave a file
+  that does not open: 20 of 1,409 refused closes on xfs, 239 of 1,504 with
+  0.8.7.
+- A power cut can still lose chunks, as with 0.8.7: in 22 % of simulated
+  cuts in sessions that rewrite compressed chunks, 43 % with 0.8.7. The file
+  opened after each of those, and after each in sessions that append or add
+  datasets and attributes, but for 2 % with a version-1 B-tree (12 % with
+  0.8.7). A close that rewrites a header in several blocks, or gives up the
+  one at the end of the file, can leave a file that does not open, less often
+  than before. That a file opens rests on a synced write making its length
+  durable; btrfs without `no-holes` may not.
+- A SWMR flush does not sync, as before, so a power cut can leave the file
+  shorter than its superblock states: 12 % of simulated cuts, 14 % with
+  0.8.7. A SWMR reader opens it, libhdf5 without `swmr` calls it truncated.
+- Under `threadsafe` a kill between the two writes of an array index block
+  leaves its dataset unreadable, as before: 2 of 57 kills in sessions that
+  cut and refill compressed strings, 34 of 49 with 0.8.7.
+- A process that opens a file without a lock while another closes it can be
+  told that it is truncated more often than with 0.8.7: 2 % of opens against
+  0.2 % with compressed chunks rewritten in 350 sessions a second, 1.5 %
+  against 0.9 % with appends.
+- On xfs, appends flushed on a reopened file lie in more extents: 8 to 17
+  after 25 flushes, 5 with 0.8.7.
+- A file reopened many times grows with each session that rewrites strings
+  of 8 KB and more: the new string is now written before the old one is
+  freed, so a killed process no longer loses it. `h5repack` gives the room
+  back. Six strings, with six rewrites at random in each of 400 sessions,
+  leave 2,211 KiB at 12 KB a string (919 with 0.8.7, 151 with libhdf5
+  2.0.0), 5,034 KiB at 30 KB (207 and 15,282) and 10,560 KiB at 50 KB (836
+  and 35,827). In compressed chunks it is more, where each session rewrites
+  all six: 39,388 KiB at 50 KB where each keeps its length (295 with 0.8.7)
+  and 31,669 KiB where it does not (3,678). One that rewrites 50
+  compressed strings of 750 bytes and appends 50 more leaves 3,089 KiB
+  after 40 sessions, 1,600 with 0.8.7.
+- Shorter strings grow it too, by about 8 KB a session, where each is
+  rewritten in a call of its own: after 400 sessions 100 strings of 300
+  bytes leave 3,261 KiB (61 with 0.8.7, 68 with libhdf5 1.14.6), 20 of
+  1,500 bytes 3,248 KiB (43 and 38) and six of 1,000 bytes 1,612 KiB (8 and
+  10). Rewritten in one call they do not. Where each session also adds a
+  dataset it is up to 16 KB: six of 600 bytes leave 1,677 KiB (77 and 835)
+  and six of 8,000 bytes 6,376 KiB (120 and 894).
+- A compressed string dataset cut inside a chunk and filled again by each
+  session with strings of other lengths grows as well: 96 strings of about
+  9 KB cut to 95 leave 1,634 KiB after 400 sessions, 919 with 0.8.7, and of
+  about 20 KB 3,668 KiB, 1,941 with 0.8.7.
+- So does a file with a string dataset of `dont_filter_partial_chunks`, as
+  libhdf5 can make one, that each session cuts and fills again: 20 MB after
+  400 sessions with 100 strings of 500 bytes, 54 KiB with 0.8.7. `h5repack`
+  gives the room back.
+- Within one session that growth stops: six 50 KB strings take up to
+  1,873 KiB while the file is open and 581 KiB after the close, 456 and
+  334 KiB with 0.8.7.
+- On xfs an unsynced close may first write out what the system still holds,
+  after a session that rewrote compressed chunks and lengthened the file:
+  a few seconds with 4 GiB.
+- While chunks of a dataset closed on a full disk wait for room, a shrink of
+  another dataset is refused too, so it cannot make that room.
+- Compressed chunks rewritten at changing lengths still grow the file with
+  every session, as with libhdf5: with 128 KiB chunks to 185 MB after 2,000
+  of them, 240 MB with 0.8.7.
+- A file whose attributes are rewritten in every session settles 10 KiB
+  larger than with 0.8.7.
+- Under a file-size limit, where the file cannot grow at all, a file may
+  not open after a refused close, as before.
+
 ## 0.8.7
 
 ### Fixed

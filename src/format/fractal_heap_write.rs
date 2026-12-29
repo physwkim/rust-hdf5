@@ -23,6 +23,7 @@
 //! (`H5HF__man_dblock_create`), `H5HFhuge.c` (`H5HF__huge_insert`),
 //! `H5HFbtree2.c` (`H5HF__huge_bt2_indir_encode`).
 
+use crate::format::alloc::zeroed;
 use crate::format::checksum::checksum_metadata;
 use crate::format::chunk_index::btree_v2::{
     Bt2Tree, BT2_SPLIT_PERCENT, BT2_TYPE_FHEAP_HUGE_FILT_INDIR, BT2_TYPE_FHEAP_HUGE_INDIR,
@@ -161,7 +162,7 @@ impl PlannedHeap {
         }
         let direct = self
             .layout
-            .direct_images(&self.ctx, self.header_addr, objects);
+            .direct_images(&self.ctx, self.header_addr, objects)?;
         let huge = self
             .layout
             .huge
@@ -199,7 +200,7 @@ pub fn build_heap(
         }
     };
     let direct = layout
-        .direct_images(ctx, header_addr, objects)
+        .direct_images(ctx, header_addr, objects)?
         .into_iter()
         .map(store)
         .collect::<FormatResult<Vec<_>>>()?;
@@ -514,12 +515,12 @@ impl Layout {
         ctx: &FormatContext,
         header_addr: u64,
         objects: &[Vec<u8>],
-    ) -> Vec<Vec<u8>> {
+    ) -> FormatResult<Vec<Vec<u8>>> {
         let mut images: Vec<Vec<u8>> = self
             .built
             .iter()
             .map(|b| direct_prefix(&self.header, ctx, header_addr, b.block_off, b.size))
-            .collect();
+            .collect::<FormatResult<_>>()?;
         for &(object, bi, off) in &self.slots {
             let start = self.overhead + off;
             images[bi][start..start + objects[object].len()].copy_from_slice(&objects[object]);
@@ -527,7 +528,7 @@ impl Layout {
         for (image, b) in images.iter_mut().zip(&self.built) {
             finish_direct_block(&self.header, ctx, image, b.size as usize);
         }
-        images
+        Ok(images)
     }
 
     /// Allocate every block at its stored length and fill in what names them:
@@ -802,16 +803,16 @@ fn direct_prefix(
     header_addr: u64,
     block_off: u64,
     size: u64,
-) -> Vec<u8> {
+) -> FormatResult<Vec<u8>> {
     let sa = ctx.sizeof_addr as usize;
-    let mut image = vec![0u8; size as usize];
+    let mut image = zeroed(size as usize)?;
     image[0..4].copy_from_slice(&FHDB_SIGNATURE);
     image[4] = 0; // version
     image[5..5 + sa].copy_from_slice(&header_addr.to_le_bytes()[..sa]);
     let off_at = 5 + sa;
     let off_size = header.heap_off_size as usize;
     image[off_at..off_at + off_size].copy_from_slice(&block_off.to_le_bytes()[..off_size]);
-    image
+    Ok(image)
 }
 
 /// Stamp a direct block's checksum, once its objects are in place.
@@ -1330,7 +1331,7 @@ impl HeapUpdate {
             for block in &self.added {
                 let block_addr = alloc(block.size);
                 let mut image =
-                    direct_prefix(&self.header, &ctx, addr, block.block_off, block.size);
+                    direct_prefix(&self.header, &ctx, addr, block.block_off, block.size)?;
                 for (at, object) in &block.objects {
                     let from = self.overhead + at;
                     image[from..from + object.len()].copy_from_slice(object);

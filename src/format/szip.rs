@@ -86,39 +86,39 @@ fn bits_to_bytes(bits: u32) -> u32 {
 // ---------------------------------------------------------------------------
 // SZIP interleaving (for 32/64-bit samples)
 // ---------------------------------------------------------------------------
+use crate::format::alloc::{copied, reserve, with_room, NoRoom};
 use crate::format::defined::{append_defined, Byte};
 use crate::format::messages::datatype::{ByteOrder, DatatypeMessage};
 use crate::format::shuffle::{trans_byte_elem, untrans_byte_elem};
-use std::convert::Infallible;
 
-fn interleave_buffer(src: &[u8], wordsize: usize) -> Vec<u8> {
+fn interleave_buffer(src: &[u8], wordsize: usize) -> Result<Vec<u8>, NoRoom> {
     let n = src.len();
     let count = n / wordsize;
     let mut dest = Vec::new();
     // SAFETY: the transpose writes the whole words, the fill a ragged tail.
-    let Ok(_) = unsafe {
+    unsafe {
         append_defined(&mut dest, n, |w| {
             trans_byte_elem(src, w, count, wordsize);
             w[count * wordsize..].fill(Byte::of(0));
-            Ok::<_, Infallible>(n)
+            Ok::<_, NoRoom>(n)
         })
-    };
-    dest
+    }?;
+    Ok(dest)
 }
 
-fn deinterleave_buffer(src: &[u8], wordsize: usize) -> Vec<u8> {
+fn deinterleave_buffer(src: &[u8], wordsize: usize) -> Result<Vec<u8>, NoRoom> {
     let n = src.len();
     let count = n / wordsize;
     let mut dest = Vec::new();
     // SAFETY: the transpose writes the whole words, the fill a ragged tail.
-    let Ok(_) = unsafe {
+    unsafe {
         append_defined(&mut dest, n, |w| {
             untrans_byte_elem(src, w, count, wordsize);
             w[count * wordsize..].fill(Byte::of(0));
-            Ok::<_, Infallible>(n)
+            Ok::<_, NoRoom>(n)
         })
-    };
-    dest
+    }?;
+    Ok(dest)
 }
 
 // ---------------------------------------------------------------------------
@@ -130,10 +130,10 @@ fn add_padding(
     padding_size: usize,
     pixel_size: usize,
     pp: bool,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, NoRoom> {
     let padded_line = line_size + padding_size;
     let num_lines = src.len().div_ceil(line_size);
-    let mut dest = Vec::with_capacity(num_lines * padded_line);
+    let mut dest = with_room(num_lines * padded_line)?;
     let mut si = 0;
     while si < src.len() {
         let ls = std::cmp::min(src.len() - si, line_size);
@@ -150,7 +150,7 @@ fn add_padding(
             dest.extend_from_slice(&pixel[..end - k]);
         }
     }
-    dest
+    Ok(dest)
 }
 
 fn remove_padding(buf: &mut Vec<u8>, line_size: usize, padding_size: usize) {
@@ -459,11 +459,11 @@ impl Encoder {
         })
     }
 
-    fn read_samples(&self, data: &[u8]) -> Vec<u32> {
+    fn read_samples(&self, data: &[u8]) -> Result<Vec<u32>, NoRoom> {
         let bps = self.bytes_per_sample as usize;
         let msb = self.flags & AEC_DATA_MSB != 0;
         let n = data.len() / bps;
-        let mut samples = Vec::with_capacity(n);
+        let mut samples = with_room(n)?;
         for i in 0..n {
             let off = i * bps;
             let s = match bps {
@@ -509,12 +509,12 @@ impl Encoder {
             };
             samples.push(s & mask);
         }
-        samples
+        Ok(samples)
     }
 
     fn encode(&self, input_data: &[u8]) -> Result<Vec<u8>, String> {
         let rsi_samples = (self.rsi * self.block_size) as usize;
-        let samples = self.read_samples(input_data);
+        let samples = self.read_samples(input_data)?;
         let total_samples = samples.len();
 
         let mut writer = BitWriter::new();
@@ -542,6 +542,16 @@ impl Encoder {
             } else {
                 self.rsi as usize
             };
+            // A block takes no more bits than its id and its samples as they
+            // are, a run of zero blocks no more than its id, the reference
+            // sample and 65 bits.
+            let block_bits = u64::from(self.block_size + 1) * u64::from(self.bits_per_sample)
+                + u64::from(self.id_len)
+                + 65;
+            reserve(
+                &mut writer.buf,
+                blocks_to_encode * block_bits.div_ceil(8) as usize + 1,
+            )?;
 
             // Preprocess
             let pp = if self.flags & AEC_DATA_PREPROCESS != 0 {
@@ -947,10 +957,7 @@ impl Decoder {
         // `output_samples` is the chunk's declared size; the stream has to
         // produce it, so a claim past what memory can hold is an error
         // here rather than an abort.
-        let mut all_output: Vec<u32> = Vec::new();
-        all_output.try_reserve_exact(output_samples).map_err(|_| {
-            format!("cannot reserve {output_samples} samples for the declared output")
-        })?;
+        let mut all_output: Vec<u32> = with_room(output_samples)?;
 
         while all_output.len() < output_samples {
             // Decode one RSI
@@ -985,19 +992,19 @@ impl Decoder {
             }
 
             // Postprocess RSI
+            let wanted = output_samples - all_output.len();
             if pp {
                 let processed = if self.flags & AEC_DATA_SIGNED != 0 {
                     postprocess_signed(&rsi_buf, self.bits_per_sample, self.xmax)
                 } else {
                     postprocess_unsigned(&rsi_buf, self.xmax)
                 };
-                all_output.extend_from_slice(&processed);
+                all_output.extend(processed.into_iter().take(wanted));
             } else {
-                all_output.extend_from_slice(&rsi_buf);
+                all_output.extend(rsi_buf.into_iter().take(wanted));
             }
         }
 
-        all_output.truncate(output_samples);
         Ok(all_output)
     }
 
@@ -1108,10 +1115,11 @@ impl Decoder {
         Ok(())
     }
 
-    fn write_samples(&self, samples: &[u32], output_size: usize) -> Vec<u8> {
+    fn write_samples(&self, samples: &[u32], output_size: usize) -> Result<Vec<u8>, NoRoom> {
         let bps = self.bytes_per_sample as usize;
         let msb = self.flags & AEC_DATA_MSB != 0;
-        let mut out = Vec::with_capacity(output_size);
+        // A last sample past `output_size` is cut off below.
+        let mut out = with_room(output_size + bps)?;
         for &s in samples {
             match bps {
                 1 => out.push(s as u8),
@@ -1155,7 +1163,7 @@ impl Decoder {
             }
         }
         out.truncate(output_size);
-        out
+        Ok(out)
     }
 }
 
@@ -1350,10 +1358,10 @@ pub fn compress(
 
     if interleave {
         bits_per_sample = 8;
-        input_buf = interleave_buffer(data, (bits_per_pixel / 8) as usize);
+        input_buf = interleave_buffer(data, (bits_per_pixel / 8) as usize)?;
     } else {
         bits_per_sample = bits_per_pixel;
-        input_buf = data.to_vec();
+        input_buf = copied(data)?;
     }
 
     let pixel_size = bits_to_bytes(bits_per_sample) as usize;
@@ -1374,7 +1382,7 @@ pub fn compress(
         padding_size,
         pixel_size,
         flags & AEC_DATA_PREPROCESS != 0,
-    );
+    )?;
 
     let encoder = Encoder::new(bits_per_sample, block_size, rsi, flags)?;
     encoder.encode(&padded_input)
@@ -1436,7 +1444,7 @@ pub fn decompress(
     let decoder = Decoder::new(bits_per_sample, block_size, rsi, flags)?;
     let output_samples = decode_output_size / pixel_size;
     let samples = decoder.decode(data, output_samples)?;
-    let mut raw_bytes = decoder.write_samples(&samples, decode_output_size);
+    let mut raw_bytes = decoder.write_samples(&samples, decode_output_size)?;
 
     if pad_scanline {
         let line_size = pixels_per_scanline as usize * pixel_size;
@@ -1447,7 +1455,7 @@ pub fn decompress(
 
     let result = if deinterleave {
         let len = std::cmp::min(raw_bytes.len(), output_size);
-        deinterleave_buffer(&raw_bytes[..len], (bits_per_pixel / 8) as usize)
+        deinterleave_buffer(&raw_bytes[..len], (bits_per_pixel / 8) as usize)?
     } else {
         raw_bytes.truncate(output_size);
         raw_bytes
@@ -1682,7 +1690,7 @@ mod tests {
         let mask = SZ_NN_OPTION_MASK | SZ_MSB_OPTION_MASK;
         let err = decompress(&[], usize::MAX >> 4, 8, 32, 256, mask).unwrap_err();
         assert!(
-            err.contains("ends after 0 of") || err.contains("cannot reserve"),
+            err.contains("ends after 0 of") || err.contains("cannot allocate"),
             "{err}"
         );
 

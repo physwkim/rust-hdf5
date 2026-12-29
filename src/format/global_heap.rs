@@ -24,6 +24,7 @@
 //! ```
 //! Total vlen reference size = 4 + sizeof_addr + 4 bytes.
 
+use crate::format::alloc::{copied, push, with_room, NoRoom};
 use crate::format::bytes::{read_le_uint as read_size, to_usize};
 use crate::format::{FormatContext, FormatError, FormatResult};
 
@@ -63,6 +64,43 @@ pub struct GlobalHeapObject {
 pub struct GlobalHeapCollection {
     /// The heap objects in this collection (index > 0).
     pub objects: Vec<GlobalHeapObject>,
+}
+
+/// Why a collection was not decoded or encoded.
+#[derive(Debug)]
+pub(crate) enum HeapError {
+    NoRoom(NoRoom),
+    Format(FormatError),
+}
+
+impl From<NoRoom> for HeapError {
+    fn from(e: NoRoom) -> Self {
+        Self::NoRoom(e)
+    }
+}
+
+impl From<FormatError> for HeapError {
+    fn from(e: FormatError) -> Self {
+        Self::Format(e)
+    }
+}
+
+impl From<HeapError> for FormatError {
+    fn from(e: HeapError) -> Self {
+        match e {
+            HeapError::NoRoom(e) => e.into(),
+            HeapError::Format(e) => e,
+        }
+    }
+}
+
+impl From<HeapError> for crate::io::IoError {
+    fn from(e: HeapError) -> Self {
+        match e {
+            HeapError::NoRoom(e) => e.into(),
+            HeapError::Format(e) => e.into(),
+        }
+    }
 }
 
 impl GlobalHeapCollection {
@@ -185,6 +223,14 @@ impl GlobalHeapCollection {
         ctx: &FormatContext,
         collection_size: usize,
     ) -> FormatResult<Vec<u8>> {
+        Ok(self.try_encode_at_size(ctx, collection_size)?)
+    }
+
+    pub(crate) fn try_encode_at_size(
+        &self,
+        ctx: &FormatContext,
+        collection_size: usize,
+    ) -> Result<Vec<u8>, HeapError> {
         let ss = ctx.sizeof_size as usize;
         let (header_size, objhdr_size, objects_size) = self.layout(ctx);
 
@@ -193,13 +239,14 @@ impl GlobalHeapCollection {
         if collection_size < content_size {
             return Err(FormatError::InvalidData(format!(
                 "global heap collection needs {content_size} bytes but was given {collection_size}"
-            )));
+            ))
+            .into());
         }
         // HDF5 convention: free marker size = collection_size - header - objects
         // (includes the free marker's own header in the "free space")
         let free_space = collection_size - header_size - objects_size;
 
-        let mut buf = Vec::with_capacity(collection_size);
+        let mut buf = with_room(collection_size)?;
 
         // Header
         buf.extend_from_slice(&GCOL_SIGNATURE);
@@ -279,6 +326,10 @@ impl GlobalHeapCollection {
     ///
     /// Returns the collection and the number of bytes consumed.
     pub fn decode(buf: &[u8], ctx: &FormatContext) -> FormatResult<(Self, usize)> {
+        Ok(Self::try_decode(buf, ctx)?)
+    }
+
+    pub(crate) fn try_decode(buf: &[u8], ctx: &FormatContext) -> Result<(Self, usize), HeapError> {
         let ss = ctx.sizeof_size as usize;
         let header_size = pad_to_8(4 + 1 + 3 + ss);
         let objhdr_size = pad_to_8(2 + 2 + 4 + ss);
@@ -287,18 +338,19 @@ impl GlobalHeapCollection {
             return Err(FormatError::BufferTooShort {
                 needed: header_size,
                 available: buf.len(),
-            });
+            }
+            .into());
         }
 
         // Signature
         if buf[0..4] != GCOL_SIGNATURE {
-            return Err(FormatError::InvalidSignature);
+            return Err(FormatError::InvalidSignature.into());
         }
 
         // Version
         let version = buf[4];
         if version != GCOL_VERSION {
-            return Err(FormatError::InvalidVersion(version));
+            return Err(FormatError::InvalidVersion(version).into());
         }
 
         // Reserved (bytes 5..8) -- skip
@@ -310,7 +362,8 @@ impl GlobalHeapCollection {
             return Err(FormatError::BufferTooShort {
                 needed: collection_size,
                 available: buf.len(),
-            });
+            }
+            .into());
         }
 
         // Parse objects
@@ -349,15 +402,16 @@ impl GlobalHeapCollection {
                     ))
                 })?;
 
-            let data = buf[pos..obj_end].to_vec();
+            let data = copied(&buf[pos..obj_end])?;
             let padded = pad_to_8(size);
             pos += padded;
 
-            objects.push(GlobalHeapObject {
+            let object = GlobalHeapObject {
                 index,
                 ref_count,
                 data,
-            });
+            };
+            push(&mut objects, object)?;
         }
 
         Ok((Self { objects }, collection_size))

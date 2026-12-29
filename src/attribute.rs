@@ -19,6 +19,7 @@
 use std::marker::PhantomData;
 use std::sync::{Mutex, PoisonError};
 
+use crate::format::alloc::{owned, zeroed};
 use crate::format::defined::Byte;
 use crate::format::messages::attribute::{AttributeEntry, AttributeMessage};
 use crate::format::messages::dataspace::DataspaceMessage;
@@ -418,7 +419,7 @@ impl H5Attribute {
                         cset: 0,
                         datatype: T::hdf5_type(),
                         dataspace: self.dataspace.clone(),
-                        data: raw.into_owned(),
+                        data: owned(raw)?,
                     },
                 )?),
             }
@@ -695,7 +696,7 @@ fn string_value<'v>(stored: &AttributeMessage, values: &'v [&'v str]) -> Result<
         return Ok(AttrValue::VlenStrings(values));
     }
     let width = values.iter().map(|v| v.len()).max().unwrap_or(0) + 1;
-    let mut host = vec![0; values.len() * width];
+    let mut host = zeroed(values.len() * width)?;
     for (slot, value) in host.chunks_exact_mut(width).zip(values) {
         slot[..value.len()].copy_from_slice(value.as_bytes());
     }

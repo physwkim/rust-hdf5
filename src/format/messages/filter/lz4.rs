@@ -5,6 +5,8 @@
 //! table with no dictionary, as `LZ4_compress_fast_extState` does, and
 //! hashes as a 64-bit build does on every target.
 
+#[cfg(feature = "lz4")]
+use crate::format::alloc::{reserve, NoRoom};
 use crate::format::defined::Byte;
 
 pub(super) const MINMATCH: usize = 4;
@@ -260,9 +262,9 @@ pub(super) fn compress<B: Byte>(accel: u32, input: &[u8], output: &mut [B]) -> u
 /// `LZ4_compress_fast` with `LZ4_compressBound` of room, appending the
 /// block to `out`: its length, or 0 for an input past `LZ4_MAX_INPUT_SIZE`.
 #[cfg(feature = "lz4")]
-pub(super) fn compress_to(accel: u32, input: &[u8], out: &mut Vec<u8>) -> usize {
-    out.reserve(bound(input.len()));
-    fast(accel, input, out, false)
+pub(super) fn compress_to(accel: u32, input: &[u8], out: &mut Vec<u8>) -> Result<usize, NoRoom> {
+    reserve(out, bound(input.len()))?;
+    Ok(fast(accel, input, out, false))
 }
 
 fn fast<S: Sink>(accel: u32, input: &[u8], mut out: S, limited: bool) -> usize {

@@ -20,6 +20,7 @@
 //! libhdf5 2.0.0 still writes version 2 for this message, so decoding must
 //! handle every version even though encoding always emits version 3.
 
+use crate::format::alloc::{zeroed, NoRoom};
 use crate::format::{FormatError, FormatResult};
 
 const VERSION: u8 = 3;
@@ -446,40 +447,12 @@ impl DecodedFill {
 /// chunked reads use it to initialize output buffers, and the writer uses
 /// it to pad partial chunks so that unwritten elements read back as the
 /// fill value rather than zero.
-pub(crate) fn tiled_fill(total: usize, fill_value: Option<&[u8]>) -> Vec<u8> {
-    match fill_value {
-        Some(fv) if !fv.is_empty() && total > 0 => {
-            let mut buf = vec![0u8; total];
-            for slot in buf.chunks_mut(fv.len()) {
-                let n = slot.len().min(fv.len());
-                slot[..n].copy_from_slice(&fv[..n]);
-            }
-            buf
-        }
-        _ => vec![0u8; total],
-    }
-}
-
-/// Fallible variant of [`tiled_fill`] for reader paths.
-///
-/// `total` on a read path is derived from untrusted file fields (dataspace
-/// dimensions, element size). A crafted file can declare an absurd dataset
-/// size; allocating it with `vec![0u8; total]` aborts the process on
-/// allocation failure. This variant uses `try_reserve_exact`, returning a
-/// `TryReserveError` the caller can surface as a clean error instead.
-pub(crate) fn try_tiled_fill(
-    total: usize,
-    fill_value: Option<&[u8]>,
-) -> Result<Vec<u8>, std::collections::TryReserveError> {
-    let mut buf: Vec<u8> = Vec::new();
-    buf.try_reserve_exact(total)?;
-    buf.resize(total, 0);
-    if let Some(fv) = fill_value {
-        if !fv.is_empty() && total > 0 {
-            for slot in buf.chunks_mut(fv.len()) {
-                let n = slot.len().min(fv.len());
-                slot[..n].copy_from_slice(&fv[..n]);
-            }
+pub(crate) fn tiled_fill(total: usize, fill_value: Option<&[u8]>) -> Result<Vec<u8>, NoRoom> {
+    let mut buf = zeroed(total)?;
+    if let Some(fv) = fill_value.filter(|fv| !fv.is_empty()) {
+        for slot in buf.chunks_mut(fv.len()) {
+            let n = slot.len().min(fv.len());
+            slot[..n].copy_from_slice(&fv[..n]);
         }
     }
     Ok(buf)
@@ -696,15 +669,15 @@ mod tests {
 
     #[test]
     fn tiled_fill_repeats_pattern() {
-        assert_eq!(tiled_fill(0, Some(&[1, 2])), Vec::<u8>::new());
-        assert_eq!(tiled_fill(6, None), vec![0u8; 6]);
-        assert_eq!(tiled_fill(6, Some(&[])), vec![0u8; 6]);
+        assert_eq!(tiled_fill(0, Some(&[1, 2])).unwrap(), Vec::<u8>::new());
+        assert_eq!(tiled_fill(6, None).unwrap(), vec![0u8; 6]);
+        assert_eq!(tiled_fill(6, Some(&[])).unwrap(), vec![0u8; 6]);
         assert_eq!(
-            tiled_fill(6, Some(&[0xAB, 0xCD])),
+            tiled_fill(6, Some(&[0xAB, 0xCD])).unwrap(),
             vec![0xAB, 0xCD, 0xAB, 0xCD, 0xAB, 0xCD]
         );
         // Partial tail when total is not a multiple of the pattern width.
-        assert_eq!(tiled_fill(5, Some(&[1, 2])), vec![1, 2, 1, 2, 1]);
+        assert_eq!(tiled_fill(5, Some(&[1, 2])).unwrap(), vec![1, 2, 1, 2, 1]);
     }
 
     /// The 8 bytes libhdf5 1.14.6 wrote for the default fill of a contiguous

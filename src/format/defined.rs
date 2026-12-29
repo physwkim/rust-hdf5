@@ -1,6 +1,7 @@
 //! Buffers whose bytes their writer defines, claimed without zeroing them
 //! first, as libhdf5's filters `H5MM_malloc` theirs.
 
+use super::alloc::{reserve, NoRoom};
 use std::mem::MaybeUninit;
 
 /// A byte of the room a writer fills: an initialized `u8`, or a
@@ -139,14 +140,15 @@ pub(crate) struct Room(Vec<MaybeUninit<u8>>);
 
 impl Room {
     /// The first `len` bytes, the room grown to hold them.
-    pub(crate) fn get(&mut self, len: usize) -> &mut [MaybeUninit<u8>] {
+    pub(crate) fn get(&mut self, len: usize) -> Result<&mut [MaybeUninit<u8>], NoRoom> {
         if self.0.len() < len {
-            self.0.reserve(len - self.0.len());
+            let more = len - self.0.len();
+            reserve(&mut self.0, more)?;
             // SAFETY: `reserve` made the room, and a `MaybeUninit<u8>`
             // needs no initializing.
             unsafe { self.0.set_len(len) };
         }
-        &mut self.0[..len]
+        Ok(&mut self.0[..len])
     }
 
     /// The first `len` bytes, as stored.
@@ -162,18 +164,19 @@ impl Room {
 }
 
 /// Append to `out` the bytes `write` stores at the front of `room` fresh
-/// ones, and return how many it reports.
+/// ones, and return how many it reports. Room the allocator refuses is an
+/// error, and `write` is not called.
 ///
 /// # Safety
 ///
 /// `write` may return `Ok(n)` only once it has stored to the first `n`
 /// bytes of its window. A `write` that fails or panics appends nothing.
-pub(crate) unsafe fn append_defined<E>(
+pub(crate) unsafe fn append_defined<E: From<NoRoom>>(
     out: &mut Vec<u8>,
     room: usize,
     write: impl FnOnce(&mut [MaybeUninit<u8>]) -> Result<usize, E>,
 ) -> Result<usize, E> {
-    out.reserve(room);
+    reserve(out, room)?;
     let n = write(&mut out.spare_capacity_mut()[..room])?;
     assert!(n <= room, "{n} bytes defined in a window of {room}");
     // SAFETY: the caller's contract: the first `n` bytes are stored to.

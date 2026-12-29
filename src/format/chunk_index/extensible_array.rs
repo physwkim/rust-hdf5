@@ -348,6 +348,24 @@ pub struct FilteredIndexBlock {
 }
 
 impl FilteredIndexBlock {
+    /// The length of the encoded block, and where in it element `idx` starts.
+    pub(crate) fn place(
+        &self,
+        ctx: &FormatContext,
+        chunk_size_len: u8,
+        idx: usize,
+    ) -> (usize, usize) {
+        let sa = usize::from(ctx.sizeof_addr);
+        let elmt_size = usize::from(FilteredChunkEntry::raw_size(
+            ctx.sizeof_addr,
+            chunk_size_len,
+        ));
+        let elements = 6 + sa;
+        let addrs = (self.dblk_addrs.len() + self.sblk_addrs.len()) * sa;
+        let len = elements + self.elements.len() * elmt_size + addrs + 4;
+        (len, elements + idx * elmt_size)
+    }
+
     pub fn new(
         header_addr: u64,
         idx_blk_elmts: u8,

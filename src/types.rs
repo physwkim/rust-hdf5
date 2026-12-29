@@ -3,6 +3,7 @@
 use std::borrow::Cow;
 use std::ops::Range;
 
+use crate::format::alloc::zeroed;
 use crate::format::messages::datatype::DatatypeMessage;
 
 /// Trait for Rust types that have a corresponding HDF5 datatype.
@@ -87,7 +88,7 @@ pub(crate) fn described_image<T: H5Type>(values: &[T]) -> crate::Result<Cow<'_, 
         let bytes = unsafe { std::slice::from_raw_parts(base, size_of_val(values)) };
         return Ok(Cow::Borrowed(bytes));
     }
-    let mut image = vec![0; size_of_val(values)];
+    let mut image = zeroed(size_of_val(values))?;
     for (i, element) in image.chunks_exact_mut(size).enumerate() {
         for range in &described {
             // SAFETY: a described range ends within `size`, as checked above,

@@ -6,6 +6,7 @@
 use std::num::NonZeroU32;
 use std::path::Path;
 
+use crate::format::alloc::owned;
 use crate::format::messages::attribute::AttributeMessage;
 use crate::format::messages::datatype::DatatypeMessage;
 use crate::format::messages::filter::Filter;
@@ -873,8 +874,12 @@ impl SwmrFileWriter {
     }
 
     /// Signal the start of SWMR mode.
+    ///
+    /// If the disk is too full for it, it can be called again once there is
+    /// room.
     pub fn start_swmr(&mut self) -> Result<()> {
-        self.op_mut()?.start_swmr()?;
+        let _op = self.inner.enter_close()?;
+        self.inner.start_swmr()?;
         Ok(())
     }
 
@@ -998,6 +1003,15 @@ impl SwmrFileWriter {
     /// Close and finalize the file.
     pub fn close(self) -> Result<()> {
         self.inner.close()?;
+        Ok(())
+    }
+
+    /// [`close`](Self::close) that can be called again after it failed, as
+    /// [`H5File::try_close`](crate::H5File::try_close): dropping the writer
+    /// tries once more, and a failed `fsync` closes the file for good. Once it
+    /// succeeds, the writer refuses every operation.
+    pub fn try_close(&mut self) -> Result<()> {
+        self.inner.try_close()?;
         Ok(())
     }
 
@@ -1330,7 +1344,7 @@ fn array_attr<T: H5Type>(name: &str, dims: &[u64], values: &[T]) -> Result<Attri
         name,
         T::hdf5_type(),
         dims,
-        described_image(values)?.into_owned(),
+        owned(described_image(values)?)?,
     ))
 }
 
