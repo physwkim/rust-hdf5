@@ -149,7 +149,7 @@ pub struct FileHandle {
     /// holds one descriptor, as libhdf5's does.
     ///
     /// [`read_only_view`]: Self::read_only_view
-    file: Arc<File>,
+    file: Arc<OpenFile>,
     /// Where this handle's reads come from. Every read entry point goes
     /// through it; `file` is private, so no caller can reach the descriptor
     /// around it.
@@ -165,6 +165,8 @@ pub struct FileHandle {
     /// empties `pending`, and never set again: so that stays empty from then
     /// on, and every write is in the file before the next is issued.
     accumulate: bool,
+    /// Set by [`order_writes`](Self::order_writes).
+    order: Option<Mutex<Order>>,
     /// False for files opened read-only; [`write_at`](Self::write_at) then
     /// errors instead of attempting a write.
     writable: bool,
@@ -248,7 +250,7 @@ enum ReadSource {
 pub(crate) struct LockedMap {
     map: memmap2::Mmap,
     /// Declared after `map`, so the pages go before the lock does.
-    _lock: Arc<File>,
+    _lock: Arc<OpenFile>,
 }
 
 #[cfg(feature = "mmap")]
@@ -362,7 +364,7 @@ impl ReadSource {
     /// zero length), a file longer than the address space holds, a filesystem
     /// or platform that refuses `mmap` — each lands on `Pread`, which every
     /// caller already cannot tell from a map.
-    fn for_read_only(file: &Arc<File>, lock_held: bool) -> Self {
+    fn for_read_only(file: &Arc<OpenFile>, lock_held: bool) -> Self {
         #[cfg(feature = "mmap")]
         {
             let len = file.metadata().map(|m| m.len()).unwrap_or(0);
@@ -376,7 +378,7 @@ impl ReadSource {
                 // the mapped bytes as a snapshot: nothing here caches a
                 // borrowed slice, so a concurrent modification can only be
                 // seen or not seen, never half-seen.
-                if let Ok(map) = unsafe { memmap2::Mmap::map(&**file) } {
+                if let Ok(map) = unsafe { memmap2::Mmap::map(&***file) } {
                     let _lock = Arc::clone(file);
                     return ReadSource::Mapped(Arc::new(LockedMap { map, _lock }));
                 }
@@ -991,10 +993,40 @@ impl Drop for LoadDepth {
     }
 }
 
+/// The descriptor of an open file, with whatever lock was taken on it. The
+/// last holder unlocks before the close: a child forked meanwhile has the
+/// descriptor until its exec, and would keep the lock past a close.
+struct OpenFile(File);
+
+impl OpenFile {
+    fn locked(
+        file: File,
+        mode: LockMode,
+        policy: FileLocking,
+    ) -> std::io::Result<(Arc<Self>, bool)> {
+        let lock_held = locking::try_acquire(&file, mode, policy)?;
+        Ok((Arc::new(Self(file)), lock_held))
+    }
+}
+
+impl std::ops::Deref for OpenFile {
+    type Target = File;
+
+    fn deref(&self) -> &File {
+        &self.0
+    }
+}
+
+impl Drop for OpenFile {
+    fn drop(&mut self) {
+        let _ = locking::release(&self.0);
+    }
+}
+
 impl FileHandle {
     /// Wrap an already-opened file. Every constructor goes through here, so
     /// every handle starts with an empty accumulator over its own descriptor.
-    fn new(file: Arc<File>, writable: bool, lock_policy: FileLocking, lock_held: bool) -> Self {
+    fn new(file: Arc<OpenFile>, writable: bool, lock_policy: FileLocking, lock_held: bool) -> Self {
         #[cfg(all(test, unix, feature = "deflate"))]
         if writable {
             full_disk::opened(&file);
@@ -1004,6 +1036,7 @@ impl FileHandle {
             source: ReadSource::Pread,
             pending: Arc::new(Pending::new()),
             accumulate: true,
+            order: None,
             writable,
             failure: Arc::default(),
             lock_policy,
@@ -1076,8 +1109,7 @@ impl FileHandle {
     /// Wrap a file opened read-only. The only constructor that can install a
     /// map — which is what makes `Mapped` imply read-only (see
     /// [`ReadSource`]).
-    fn new_read_only(file: File, lock_policy: FileLocking, lock_held: bool) -> Self {
-        let file = Arc::new(file);
+    fn new_read_only(file: Arc<OpenFile>, lock_policy: FileLocking, lock_held: bool) -> Self {
         let source = ReadSource::for_read_only(&file, lock_held);
         let mut handle = Self::new(file, false, lock_policy, lock_held);
         handle.source = source;
@@ -1104,7 +1136,7 @@ impl FileHandle {
             .create(true)
             .truncate(false)
             .open(path)?;
-        let lock_held = locking::try_acquire(&file, LockMode::Exclusive, policy)?;
+        let (file, lock_held) = OpenFile::locked(file, LockMode::Exclusive, policy)?;
         // Now that the lock is held (or skipped per policy), truncate — but
         // only when there is something to truncate. An ftruncate-to-0, even on
         // a brand-new empty file, arms ext4's auto_da_alloc
@@ -1114,7 +1146,7 @@ impl FileHandle {
         if file.metadata()?.len() > 0 {
             set_len(&file, 0)?;
         }
-        Ok(Self::new(Arc::new(file), true, policy, lock_held))
+        Ok(Self::new(file, true, policy, lock_held))
     }
 
     /// Open a file for read/write access, creating it when it does not exist
@@ -1136,8 +1168,8 @@ impl FileHandle {
             .create(true)
             .truncate(false)
             .open(path)?;
-        let lock_held = locking::try_acquire(&file, LockMode::Exclusive, policy)?;
-        Ok(Self::new(Arc::new(file), true, policy, lock_held))
+        let (file, lock_held) = OpenFile::locked(file, LockMode::Exclusive, policy)?;
+        Ok(Self::new(file, true, policy, lock_held))
     }
 
     /// Open an existing file for read-only access with the env-var-derived
@@ -1153,7 +1185,7 @@ impl FileHandle {
         let file = OpenOptions::new().read(true).open(path)?;
         // The lock goes on before the map is taken, so the map cannot capture
         // a file another opener is in the middle of writing.
-        let lock_held = locking::try_acquire(&file, LockMode::Shared, policy)?;
+        let (file, lock_held) = OpenFile::locked(file, LockMode::Shared, policy)?;
         Ok(Self::new_read_only(file, policy, lock_held))
     }
 
@@ -1161,8 +1193,8 @@ impl FileHandle {
     /// policy. An exclusive lock is taken.
     pub fn open_readwrite_with_locking(path: &Path, policy: FileLocking) -> std::io::Result<Self> {
         let file = OpenOptions::new().read(true).write(true).open(path)?;
-        let lock_held = locking::try_acquire(&file, LockMode::Exclusive, policy)?;
-        Ok(Self::new(Arc::new(file), true, policy, lock_held))
+        let (file, lock_held) = OpenFile::locked(file, LockMode::Exclusive, policy)?;
+        Ok(Self::new(file, true, policy, lock_held))
     }
 
     /// Byte offset of the HDF5 address space within the file — the userblock
@@ -1203,9 +1235,97 @@ impl FileHandle {
     /// but only together with taking the SWMR flag back off the superblock,
     /// which this crate's writer never does.
     pub fn start_swmr_write(&mut self) -> std::io::Result<()> {
+        self.write_in_order()?;
+        self.set_metadata_read_attempts(crate::io::reader::SWMR_METADATA_READ_ATTEMPTS);
+        Ok(())
+    }
+
+    /// From here on every write is in the file before the next is issued.
+    pub(crate) fn write_in_order(&mut self) -> std::io::Result<()> {
         self.flush()?;
         self.accumulate = false;
-        self.set_metadata_read_attempts(crate::io::reader::SWMR_METADATA_READ_ATTEMPTS);
+        Ok(())
+    }
+
+    /// From here on, a write over bytes a sync has covered is issued only
+    /// once everything written before it is on disk.
+    pub(crate) fn order_writes(&mut self) -> std::io::Result<()> {
+        if self.order.is_some() {
+            return Ok(());
+        }
+        self.write_in_order()?;
+        self.fsync(File::sync_data)?;
+        let len = self.file.metadata()?.len();
+        self.order = Some(Mutex::new(Order {
+            synced: len,
+            high: len,
+            unsynced: false,
+        }));
+        Ok(())
+    }
+
+    /// Put what [`order_writes`](Self::order_writes) holds unsynced on disk.
+    pub(crate) fn barrier(&self) -> std::io::Result<()> {
+        match &self.order {
+            Some(order) => self.sync_ordered(&mut order.lock().unwrap_or_else(|e| e.into_inner())),
+            None => Ok(()),
+        }
+    }
+
+    fn sync_ordered(&self, order: &mut Order) -> std::io::Result<()> {
+        if let Some(e) = self.unsynced() {
+            return Err(e);
+        }
+        if order.unsynced {
+            self.fsync(File::sync_data)?;
+            order.synced = order.high;
+            order.unsynced = false;
+        }
+        Ok(())
+    }
+
+    /// Every `fsync` of the file. One that fails may have dropped what it was
+    /// to write, so no later one can succeed.
+    fn fsync(&self, sync: fn(&File) -> std::io::Result<()>) -> std::io::Result<()> {
+        #[cfg(all(test, unix, feature = "deflate"))]
+        let sync = |file: &File| super::full_disk::admit_sync().and_then(|()| sync(file));
+        sync(&self.file).map_err(|e| self.lost(e))?;
+        #[cfg(test)]
+        journal::record(|| journal::Op::Sync);
+        Ok(())
+    }
+
+    /// Every write that does not go through the accumulator.
+    fn put(&self, at: u64, data: &[u8]) -> std::io::Result<()> {
+        let Some(order) = &self.order else {
+            return pwrite_all(&self.file, at, data);
+        };
+        let mut order = order.lock().unwrap_or_else(|e| e.into_inner());
+        // The superblock's page is always ordered: a new file has no synced
+        // bytes yet for its first superblock to be told apart by.
+        if at < order.synced.max(self.base + crate::io::allocator::PAGE) {
+            self.sync_ordered(&mut order)?;
+        }
+        order.unsynced = true;
+        order.high = order.high.max(at + data.len() as u64);
+        pwrite_all(&self.file, at, data)
+    }
+
+    /// Every change of the file's length.
+    fn resize(&self, len: u64) -> std::io::Result<()> {
+        let Some(order) = &self.order else {
+            return set_len(&self.file, len);
+        };
+        let mut order = order.lock().unwrap_or_else(|e| e.into_inner());
+        // A shrink that reached the disk before the superblock naming the new
+        // end would leave the file shorter than the old one says.
+        if len < self.file.metadata()?.len() {
+            self.sync_ordered(&mut order)?;
+        }
+        order.unsynced = true;
+        set_len(&self.file, len)?;
+        order.high = order.high.min(len);
+        order.synced = order.synced.min(len);
         Ok(())
     }
 
@@ -1375,9 +1495,9 @@ impl FileHandle {
         let _admitted = self.failure.admit()?;
         let end = at + data.len() as u64;
         (self.pending).with(|w| w.accum.make_way_for_write(&self.file, at, end))?;
-        pwrite_all(&self.file, at, data).inspect_err(|_| {
+        self.put(at, data).inspect_err(|_| {
             // Refused where that was at once, so is this one.
-            let _ = pwrite_all(&self.file, at, &had);
+            let _ = self.put(at, &had);
         })
     }
 
@@ -1474,7 +1594,7 @@ impl FileHandle {
                 return Ok(());
             }
         }
-        pwrite_all(&self.file, at, data)
+        self.put(at, data)
     }
 
     /// Whether a write of `len` bytes waits in the accumulator.
@@ -1546,7 +1666,7 @@ impl FileHandle {
                     return accum.stage(&self.file, at, end, data);
                 }
                 accum.make_way_for_write(&self.file, at, end)?;
-                pwrite_all(&self.file, at, data)
+                self.put(at, data)
             })
             .and_then(|()| accum.flush(&self.file))
             .inspect_err(|_| accum.clear())?;
@@ -1999,9 +2119,7 @@ impl FileHandle {
         self.flush()?;
         #[cfg(test)]
         SYNCS.with(|n| n.set(n.get() + 1));
-        #[cfg(all(test, unix, feature = "deflate"))]
-        let sync = |file: &File| super::full_disk::admit_sync().and_then(|()| sync(file));
-        sync(&self.file).map_err(|e| self.lost(e))
+        self.fsync(sync)
     }
 
     /// Make the file `eof` long at least, and have the disk keep it so,
@@ -2067,7 +2185,7 @@ impl FileHandle {
         self.write_out_accum()?;
         let want = eof + self.base;
         if self.file.metadata()?.len() != want {
-            set_len(&self.file, want)?;
+            self.resize(want)?;
         }
         Ok(())
     }
@@ -2082,7 +2200,7 @@ impl FileHandle {
         // Asked again: a write that has made it longer since would be cut off.
         let _held = self.failure.hold_writes()?;
         if short()? {
-            set_len(&self.file, want)?;
+            self.resize(want)?;
         }
         Ok(())
     }
@@ -2123,7 +2241,7 @@ impl FileHandle {
         let end = end();
         let want = self.abs(end)?;
         if self.file.metadata()?.len() > want {
-            set_len(&self.file, want)?;
+            self.resize(want)?;
         }
         Ok(end)
     }
@@ -2178,7 +2296,13 @@ fn pwrite_all(file: &File, offset: u64, data: &[u8]) -> std::io::Result<()> {
 fn append_synced(file: &File) -> std::io::Result<()> {
     #[cfg(all(test, unix, feature = "deflate"))]
     full_disk::append_synced(file)?;
-    append_synced_raw(file)
+    append_synced_raw(file)?;
+    #[cfg(test)]
+    if journal::recording() {
+        let len = file.metadata()?.len();
+        journal::record(|| journal::Op::Len(len));
+    }
+    Ok(())
 }
 
 /// By number: a C library may be older than the call.
@@ -2211,21 +2335,77 @@ fn append_synced_raw(_: &File) -> std::io::Result<()> {
     Err(std::io::ErrorKind::Unsupported.into())
 }
 
-/// End the file at `len`.
+/// Every write and length change this thread made, for the replay that stands
+/// in for a kill after each of them.
+#[cfg(test)]
+pub(crate) mod journal {
+    use std::cell::RefCell;
+
+    pub(crate) enum Op {
+        Write(u64, Vec<u8>),
+        Len(u64),
+        /// A commit the caller made: its number.
+        Commit(usize),
+        Sync,
+    }
+
+    thread_local!(static OPS: RefCell<Option<Vec<Op>>> = const { RefCell::new(None) });
+
+    pub(crate) fn start() {
+        OPS.with(|ops| *ops.borrow_mut() = Some(Vec::new()));
+    }
+
+    pub(crate) fn recording() -> bool {
+        OPS.with(|ops| ops.borrow().is_some())
+    }
+
+    pub(crate) fn take() -> Vec<Op> {
+        OPS.with(|ops| ops.borrow_mut().take()).unwrap_or_default()
+    }
+
+    pub(crate) fn record(op: impl FnOnce() -> Op) {
+        OPS.with(|ops| {
+            if let Some(ops) = ops.borrow_mut().as_mut() {
+                ops.push(op());
+            }
+        });
+    }
+}
+
+/// What [`FileHandle::order_writes`] keeps, in absolute offsets.
+struct Order {
+    /// The end of the bytes written when the last barrier ran.
+    synced: u64,
+    /// The end of the bytes written now.
+    high: u64,
+    unsynced: bool,
+}
+
+/// The one way this handle changes a file's length.
 fn set_len(file: &File, len: u64) -> std::io::Result<()> {
     #[cfg(all(test, unix, feature = "deflate"))]
     full_disk::cut(file, len)?;
-    file.set_len(len)
+    file.set_len(len)?;
+    #[cfg(test)]
+    journal::record(|| journal::Op::Len(len));
+    Ok(())
+}
+
+fn put_all(file: &File, offset: u64, data: &[u8]) -> std::io::Result<()> {
+    put_raw(file, offset, data)?;
+    #[cfg(test)]
+    journal::record(|| journal::Op::Write(offset, data.to_vec()));
+    Ok(())
 }
 
 #[cfg(unix)]
-fn put_all(file: &File, offset: u64, data: &[u8]) -> std::io::Result<()> {
+fn put_raw(file: &File, offset: u64, data: &[u8]) -> std::io::Result<()> {
     use std::os::unix::fs::FileExt;
     file.write_all_at(data, offset)
 }
 
 #[cfg(windows)]
-fn put_all(file: &File, mut offset: u64, mut data: &[u8]) -> std::io::Result<()> {
+fn put_raw(file: &File, mut offset: u64, mut data: &[u8]) -> std::io::Result<()> {
     use std::os::windows::fs::FileExt;
     // `seek_write` is positioned but may write fewer bytes than requested, so
     // loop until the whole buffer lands.
@@ -2249,7 +2429,7 @@ fn put_all(file: &File, mut offset: u64, mut data: &[u8]) -> std::io::Result<()>
 }
 
 #[cfg(not(any(unix, windows)))]
-fn put_all(file: &File, offset: u64, data: &[u8]) -> std::io::Result<()> {
+fn put_raw(file: &File, offset: u64, data: &[u8]) -> std::io::Result<()> {
     use std::io::{Seek, SeekFrom, Write};
     // No positioned-write API on this platform; fall back to seek+write on a
     // shared `&File`. This moves the shared cursor and is therefore NOT
@@ -2723,6 +2903,36 @@ mod tests {
 /// Every test here runs in both builds and asserts the behaviour that must
 /// hold either way; the `mmap`-gated assertions pin what is specific to the
 /// map (that it is taken at all, and that it is a snapshot until retaken).
+#[cfg(test)]
+mod lock_release_tests {
+    use super::*;
+
+    #[test]
+    fn closing_unlocks_though_a_child_has_the_descriptor() {
+        let path = std::env::temp_dir().join(format!("rust_hdf5_unlock_{}", std::process::id()));
+        std::fs::write(&path, b"x").unwrap();
+        type Open = fn(&Path, FileLocking) -> std::io::Result<FileHandle>;
+        let opens: [(&str, Open); 4] = [
+            ("create", FileHandle::create_with_locking),
+            (
+                "open_or_create",
+                FileHandle::open_or_create_readwrite_with_locking,
+            ),
+            ("readwrite", FileHandle::open_readwrite_with_locking),
+            ("read", FileHandle::open_read_with_locking),
+        ];
+        for (name, open) in opens {
+            let handle = open(&path, FileLocking::Enabled).unwrap();
+            let child = handle.file.try_clone().unwrap();
+            drop(handle);
+            let free = File::open(&path).unwrap().try_lock();
+            assert!(free.is_ok(), "{name}: {free:?}");
+            drop(child);
+        }
+        std::fs::remove_file(&path).unwrap();
+    }
+}
+
 #[cfg(test)]
 mod read_source_tests {
     use super::*;

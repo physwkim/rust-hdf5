@@ -1,6 +1,5 @@
 //! The byte that takes the length of the file to the disk.
 
-use super::file_length::written_meanwhile;
 use super::rewrites::{create, define, put, rank, C, KINDS};
 use super::*;
 use crate::io::file_handle::FileHandle;
@@ -86,8 +85,12 @@ fn it_goes_after_a_block_that_ends_where_the_file_does() {
     }
 }
 
+/// Written past the handle, so that only the append keeps them apart. Where
+/// there is none, `sync_len` relies on the handle holding every write.
+#[cfg(target_os = "linux")]
 #[test]
 fn it_goes_over_no_block_written_meanwhile() {
+    use super::file_length::written_meanwhile;
     use std::os::unix::fs::FileExt;
     let write = |_: &FileHandle, file: &std::fs::File, at, block: &[u8]| {
         file.write_all_at(block, at).unwrap();

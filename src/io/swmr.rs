@@ -114,6 +114,16 @@ pub struct SwmrWriter {
 }
 
 impl SwmrWriter {
+    /// Stream into a writer that has just created or reopened its file.
+    pub(crate) fn from_writer(writer: Hdf5Writer) -> Self {
+        Self {
+            writer,
+            swmr_active: false,
+            band_buffers: HashMap::new(),
+            visit: Vec::new(),
+        }
+    }
+
     /// Create a new HDF5 file configured for SWMR using the env-var-derived
     /// locking policy.
     pub fn create(path: &Path) -> IoResult<Self> {
@@ -1086,6 +1096,8 @@ impl SwmrWriter {
             // above had to.
             refused.keep(self.writer.state_end());
         }
+        // With ordered syncs, a flush that returned survives a power cut.
+        self.writer.handle().barrier()?;
 
         refused.into_result()
     }

@@ -486,6 +486,91 @@ pub(crate) fn find_message(
     found
 }
 
+/// The write that lowers a stored header's current dimensions to `dims`
+/// where they exceed it: the chunk, the offset in it, and the bytes, which
+/// for version 2 run through the chunk's checksum. `None` when no dimension
+/// exceeds `dims` or the dataspace is shared. `chunks` are as in
+/// [`chunks_dirtied_by_load`].
+pub(crate) fn shrunk_dataspace(
+    chunks: &[Vec<u8>],
+    ctx: &FormatContext,
+    dims: &[u64],
+) -> FormatResult<Option<(usize, usize, Vec<u8>)>> {
+    use crate::format::messages::dataspace::DataspaceMessage;
+    let Some(chunk0) = chunks.first() else {
+        return Ok(None);
+    };
+    let (header, _) = ObjectHeader::load(chunk0, true)?;
+    let (format, area0, tail, envelope) = if chunk0.starts_with(&OHDR_SIGNATURE) {
+        let tracked = chunk0[5] & FLAG_ATTR_CREATION_ORDER_TRACKED != 0;
+        let envelope = if tracked { 6 } else { 4 };
+        let area0 = header.prefix_size_under(chunk0[5]);
+        (ObjectFormat::Modern, area0, 4, envelope)
+    } else {
+        (ObjectFormat::Legacy, V1_PREFIX_SIZE, 0, V1_MSG_HEADER_SIZE)
+    };
+    for (i, chunk) in chunks.iter().enumerate() {
+        let mut at = match (i, format) {
+            (0, _) => area0,
+            (_, ObjectFormat::Modern) => OCHK_SIGNATURE.len(),
+            (_, ObjectFormat::Legacy) => 0,
+        };
+        let end = chunk.len().saturating_sub(tail);
+        while at + envelope <= end {
+            let (msg_type, size, flags) = match format {
+                ObjectFormat::Legacy => (
+                    u16::from_le_bytes([chunk[at], chunk[at + 1]]),
+                    u16::from_le_bytes([chunk[at + 2], chunk[at + 3]]),
+                    chunk[at + 4],
+                ),
+                ObjectFormat::Modern => (
+                    u16::from(chunk[at]),
+                    u16::from_le_bytes([chunk[at + 1], chunk[at + 2]]),
+                    chunk[at + 3],
+                ),
+            };
+            at += envelope;
+            let Some(body) = chunk[..end].get(at..at + usize::from(size)) else {
+                return Err(FormatError::InvalidData(
+                    "message size exceeds buffer end".into(),
+                ));
+            };
+            if msg_type != crate::format::messages::MSG_DATASPACE {
+                at += body.len();
+                continue;
+            }
+            if flags & crate::format::messages::MSG_FLAG_SHARED != 0 {
+                return Ok(None);
+            }
+            let (space, _) = DataspaceMessage::decode(body, ctx)?;
+            let prefix = if body[0] == 1 { 8 } else { 4 };
+            let width = usize::from(ctx.sizeof_size);
+            let mut image = chunk.clone();
+            let mut first = None;
+            for (d, (&old, &new)) in space.dims.iter().zip(dims).enumerate() {
+                if new < old {
+                    let from = at + prefix + d * width;
+                    image[from..from + width].copy_from_slice(&new.to_le_bytes()[..width]);
+                    first.get_or_insert(from);
+                }
+            }
+            let Some(first) = first else {
+                return Ok(None);
+            };
+            let last = match format {
+                ObjectFormat::Modern => {
+                    let sum = checksum_metadata(&image[..end]);
+                    image[end..].copy_from_slice(&sum.to_le_bytes());
+                    image.len()
+                }
+                ObjectFormat::Legacy => at + prefix + dims.len() * width,
+            };
+            return Ok(Some((i, first, image[first..last].to_vec())));
+        }
+    }
+    Ok(None)
+}
+
 /// The chunks of a header that loading it with the file open for writing
 /// changes, each with the image libhdf5 writes back over it when the file
 /// closes (H5Ocache.c:1541-1549 at eeba6ab8). `chunks` are the header's

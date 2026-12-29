@@ -1715,6 +1715,8 @@ pub struct H5FileOptions {
     file_space: Option<FileSpaceConfig>,
     file_space_page_size: Option<u64>,
     elink_prefix: Option<String>,
+    crash_safe: bool,
+    sync_ordered: bool,
 }
 
 impl H5FileOptions {
@@ -1742,6 +1744,133 @@ impl H5FileOptions {
     /// (equivalent to `HDF5_USE_FILE_LOCKING=BEST_EFFORT`).
     pub fn best_effort_locking(self) -> Self {
         self.locking(FileLocking::BestEffort)
+    }
+
+    /// Keep the file openable however the writing process ends.
+    ///
+    /// For [`create`](Self::create), [`open_rw`](Self::open_rw),
+    /// [`create_swmr`](Self::create_swmr) and [`open_swmr`](Self::open_swmr).
+    /// Off by default, and off the bytes written are unchanged.
+    ///
+    /// # What is promised
+    ///
+    /// If the process is killed, or a write fails on a full disk, the file
+    /// opens in libhdf5 and this crate without repair, and holds what the last
+    /// commit held. A commit is [`H5File::close`] and, for a SWMR writer,
+    /// `start_swmr`, `flush` and `close`; [`H5File::flush`] writes no
+    /// metadata and is not one.
+    /// A file still marked as open for SWMR writing is refused by a plain open
+    /// of libhdf5 until `h5clear -s` clears the mark; a SWMR reader opens it.
+    ///
+    /// The file opens from the moment it is created, before it holds anything.
+    /// A reader that opens it and finds an object missing has to close the
+    /// file and open it again: a handle that stays open may go on showing the
+    /// file as it first read it.
+    ///
+    /// To that end a block given up in a session is not handed out again in
+    /// it, the file may end up to 1 MiB past its content until it is closed,
+    /// and a created file records its free space for the next session.
+    ///
+    /// # What it rests on, and where it stops
+    ///
+    /// - A block rewritten in place is kept inside one 4096-byte page. Linux
+    ///   takes a kill between two page copies of a write, not within one; no
+    ///   standard promises that.
+    /// - A block larger than a page cannot be kept in one, so it is written
+    ///   beside the old one and its parent pointed there: an object header
+    ///   that moves, and a chunk index block that takes turns between two
+    ///   places. The file holds both, which past 8180 chunks in a dataset
+    ///   with one unlimited dimension, or 510 where the shape is fixed, is
+    ///   about as much again as the index past that point.
+    /// - A shrink takes effect at once, whether or not a commit follows: the
+    ///   shorter extent is written before any chunk leaves the index. After a
+    ///   kill the chunks past it may still be indexed, so growing the dataset
+    ///   again can show their old values rather than the fill value. A header
+    ///   with a page boundary between its extent and its checksum keeps the
+    ///   old extent, over the fill value where chunks were.
+    /// - Under SWMR a header stays where a reader found it, so a kill can tear
+    ///   one larger than a page.
+    /// - It can also tear a block of a file reopened with the option that an
+    ///   earlier session wrote across a page boundary without it.
+    /// - Values written over in place (not appended) may be left half new.
+    /// - A power cut or a kernel crash is another matter, and takes
+    ///   [`sync_ordered`](Self::sync_ordered).
+    /// - On a network file system, only what that file system keeps.
+    ///
+    /// A file with a version 0 or 1 superblock, with paged file space, with a
+    /// userblock that is not a multiple of 4096 bytes, or holding a filtered
+    /// dataset with `dont_filter_partial_chunks` is refused, as is the creation
+    /// of such a dataset.
+    pub fn crash_safe(mut self, crash_safe: bool) -> Self {
+        self.crash_safe = crash_safe;
+        self
+    }
+
+    /// [`crash_safe`](Self::crash_safe), with syncs ordering the writes for a
+    /// power cut: a write over bytes already on disk is issued only once
+    /// everything written before it is on disk too.
+    ///
+    /// What is then kept through a power cut is what the last
+    /// [`close`](H5File::close) or
+    /// [`SwmrFileWriter::flush`](crate::swmr::SwmrFileWriter::flush) that
+    /// returned had written. It costs a sync for nearly every block rewritten
+    /// in place. It rests further on the disk writing a 512-byte sector whole
+    /// or not at all, so the limits above hold at 512 bytes in place of a
+    /// page where a block straddles sectors. Making a new file's directory
+    /// entry durable is the caller's.
+    pub fn sync_ordered(mut self, sync_ordered: bool) -> Self {
+        self.sync_ordered = sync_ordered;
+        self
+    }
+
+    /// [`SwmrFileWriter::create`](crate::swmr::SwmrFileWriter::create) under
+    /// these options.
+    pub fn create_swmr<P: AsRef<Path>>(self, path: P) -> Result<crate::swmr::SwmrFileWriter> {
+        let writer = self.created_writer(path.as_ref())?;
+        Ok(crate::swmr::SwmrFileWriter::from_writer(writer))
+    }
+
+    /// [`SwmrFileWriter::open_append`](crate::swmr::SwmrFileWriter::open_append)
+    /// under these options.
+    pub fn open_swmr<P: AsRef<Path>>(self, path: P) -> Result<crate::swmr::SwmrFileWriter> {
+        let writer = self.reopened_writer(path.as_ref())?;
+        Ok(crate::swmr::SwmrFileWriter::from_writer(writer))
+    }
+
+    fn created_writer(self, path: &Path) -> Result<Hdf5Writer> {
+        let mut writer = Hdf5Writer::create_with_options(
+            path,
+            crate::io::writer::FileCreateOptions {
+                locking: self.resolved_locking(),
+                track_order: self.track_order,
+                track_times: self.track_times,
+                libver: self.libver,
+                userblock: self.userblock,
+                shared_messages: self.shared_messages,
+                file_space: self.resolved_file_space(),
+            },
+        )?;
+        if self.sync_ordered {
+            writer.order_syncs()?;
+        }
+        if self.crash_safe || self.sync_ordered {
+            writer.enable_crash_safe()?;
+        }
+        writer.set_elink_prefix(self.elink_prefix);
+        Ok(writer)
+    }
+
+    fn reopened_writer(self, path: &Path) -> Result<Hdf5Writer> {
+        self.refuse_create_only_options()?;
+        let mut writer = Hdf5Writer::open_append_with_locking(path, self.resolved_locking())?;
+        if self.sync_ordered {
+            writer.order_syncs()?;
+        }
+        if self.crash_safe || self.sync_ordered {
+            writer.enable_crash_safe()?;
+        }
+        writer.set_elink_prefix(self.elink_prefix);
+        Ok(writer)
     }
 
     /// `H5Pset_elink_prefix` (H5Plapl.c:923): a directory the *target file*
@@ -2011,7 +2140,14 @@ impl H5FileOptions {
     /// recorded by whether it was called, and joining them here is what keeps
     /// either call order meaning the same thing.
     fn resolved_file_space(&self) -> FileSpaceConfig {
-        let config = self.file_space.unwrap_or_default();
+        let config = match self.file_space {
+            Some(config) => config,
+            // What a session frees and cannot reuse, the next one can.
+            None if self.crash_safe || self.sync_ordered => {
+                FileSpaceConfig::new(FileSpaceStrategy::FsmAggr, true, 1)
+            }
+            None => FileSpaceConfig::default(),
+        };
         match self.file_space_page_size {
             Some(size) => config.with_page_size(size),
             None => config,
@@ -2078,19 +2214,7 @@ impl H5FileOptions {
 
     /// Create a new HDF5 file at `path` with the configured options.
     pub fn create<P: AsRef<Path>>(self, path: P) -> Result<H5File> {
-        let mut writer = Hdf5Writer::create_with_options(
-            path.as_ref(),
-            crate::io::writer::FileCreateOptions {
-                locking: self.resolved_locking(),
-                track_order: self.track_order,
-                track_times: self.track_times,
-                libver: self.libver,
-                userblock: self.userblock,
-                shared_messages: self.shared_messages,
-                file_space: self.resolved_file_space(),
-            },
-        )?;
-        writer.set_elink_prefix(self.elink_prefix);
+        let writer = self.created_writer(path.as_ref())?;
         Ok(H5File {
             inner: new_shared(H5FileInner::Writer(Box::new(writer))),
         })
@@ -2108,10 +2232,7 @@ impl H5FileOptions {
 
     /// Open an existing HDF5 file for read/write with the configured options.
     pub fn open_rw<P: AsRef<Path>>(self, path: P) -> Result<H5File> {
-        self.refuse_create_only_options()?;
-        let mut writer =
-            Hdf5Writer::open_append_with_locking(path.as_ref(), self.resolved_locking())?;
-        writer.set_elink_prefix(self.elink_prefix);
+        let writer = self.reopened_writer(path.as_ref())?;
         Ok(H5File {
             inner: new_shared(H5FileInner::Writer(Box::new(writer))),
         })

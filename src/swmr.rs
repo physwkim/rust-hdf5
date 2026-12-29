@@ -83,6 +83,12 @@ impl SwmrFileWriter {
         })
     }
 
+    pub(crate) fn from_writer(writer: crate::io::writer::Hdf5Writer) -> Self {
+        Self {
+            inner: IoSwmrWriter::from_writer(writer),
+        }
+    }
+
     /// Create a new HDF5 file for SWMR streaming using the env-var-derived
     /// locking policy.
     pub fn create<P: AsRef<Path>>(path: P) -> Result<Self> {

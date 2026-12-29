@@ -4,12 +4,23 @@
 
 ### Added
 
+- `H5FileOptions::crash_safe`: the file opens in libhdf5 wherever the process
+  is killed or the disk fills, with what was committed before. Off by default,
+  and off the bytes written are those without it. A chunk index block larger
+  than a page is written beside the old one and then switched to, and a
+  shrink writes the shorter extent before it takes chunks out of the index.
+  The limits are in its docs.
+- `H5FileOptions::sync_ordered`: the same through a power cut, at a sync for
+  nearly every block rewritten in place.
+- `H5FileOptions::create_swmr` and `open_swmr`.
 - `H5File::try_close` and `SwmrFileWriter::try_close`: a close that a full
   disk refuses keeps the file open, so it can be finished once there is
   room.
 
 ### Fixed
 
+- A SWMR writer killed between the two writes of an array index block left
+  every chunk the block indexes unreadable.
 - A write refused by a full disk, or for a chunk too large for memory, kept
   the file space it had taken, and a close gave up at the first dataset it
   could not write. The space is given back, a close writes every dataset it

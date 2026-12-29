@@ -17,6 +17,13 @@ enum Pick {
     Smallest,
     Lowest,
 }
+/// The page a kill is not taken in the middle of copying into.
+pub(crate) const PAGE: u64 = 4096;
+
+/// Whether a write of the `len` bytes at `addr` can be cut between two pages.
+pub(crate) fn straddles_page(addr: u64, len: u64) -> bool {
+    addr / PAGE != (addr + len.saturating_sub(1)) / PAGE
+}
 
 /// One released, reusable region of the file, and the free-space manager that
 /// records it.
@@ -92,6 +99,8 @@ pub struct FileAllocator {
     /// readable without the lock, so a request whose manager holds nothing
     /// costs one load.
     free_managers: AtomicU8,
+    /// Set for a crash-safe file; see [`keep_freed`](Self::keep_freed).
+    kept: Option<Mutex<Vec<FreeBlock>>>,
 }
 
 impl FileAllocator {
@@ -113,6 +122,7 @@ impl FileAllocator {
             meta_block: 0,
             free_list: Mutex::new(Vec::new()),
             free_managers: AtomicU8::new(0),
+            kept: None,
         }
     }
 
@@ -126,6 +136,25 @@ impl FileAllocator {
         Self {
             meta_block: META_BLOCK,
             ..self
+        }
+    }
+
+    /// From here on, a released block is never handed out again by this
+    /// allocator, since what is on disk may still point at it: it is only
+    /// listed in [`free_extents`](Self::free_extents), for the close to
+    /// record. Blocks of at most a [`PAGE`] are also placed inside one page,
+    /// so that one rewritten in place is one page copy.
+    pub(crate) fn keep_freed(&mut self) {
+        self.kept.get_or_insert_with(Default::default);
+    }
+
+    /// Where a `size`-byte block starting at or after `addr` goes.
+    fn placed(&self, addr: u64, size: u64, align: u64) -> u64 {
+        let at = addr.next_multiple_of(align);
+        if self.kept.is_some() && size <= PAGE && at % PAGE + size > PAGE {
+            at.next_multiple_of(PAGE.max(align))
+        } else {
+            at
         }
     }
 
@@ -154,8 +183,8 @@ impl FileAllocator {
     /// and the tail the request left are returned to stay in `block`'s
     /// manager, as `H5MF__find_sect` re-adds a remainder to the manager it
     /// carved it from.
-    fn carve(block: FreeBlock, size: u64, align: u64) -> Option<(u64, [FreeBlock; 2])> {
-        let addr = block.addr.next_multiple_of(align);
+    fn carve(&self, block: FreeBlock, size: u64, align: u64) -> Option<(u64, [FreeBlock; 2])> {
+        let addr = self.placed(block.addr, size, align);
         // Exactly `size`: what a caller is handed is what it will hand back,
         // so a block released later returns every byte drawn here. Rounding
         // the draw up to the alignment instead left the difference inside a
@@ -230,7 +259,7 @@ impl FileAllocator {
         };
         let mut cur = self.eof.load(Ordering::Acquire);
         let aligned = loop {
-            let aligned = cur.max(floor).next_multiple_of(align);
+            let aligned = self.placed(cur.max(floor), size, align);
             match self.eof.compare_exchange_weak(
                 cur,
                 aligned + size,
@@ -276,8 +305,9 @@ impl FileAllocator {
             // A page that is not a multiple of `align` can start too close
             // to its end for an aligned draw; the draw must still stay in
             // the page, so it takes the page's own start.
-            let (addr, rest) = Self::carve(new_page, size, align)
-                .or_else(|| Self::carve(new_page, size, 1))
+            let (addr, rest) = self
+                .carve(new_page, size, align)
+                .or_else(|| self.carve(new_page, size, 1))
                 .expect("a small request fits a page");
             for b in rest {
                 self.record(b.addr, b.len, manager);
@@ -326,7 +356,7 @@ impl FileAllocator {
         if len == 0 {
             return;
         }
-        self.record(addr, len, self.manager(class, len));
+        self.give_back(addr, len, self.manager(class, len));
     }
 
     /// Put one section into `manager`, merging it with what is already there.
@@ -480,7 +510,7 @@ impl FileAllocator {
         let align = self.draw_alignment(manager, align);
         let usable = |b: &FreeBlock| {
             b.len
-                .saturating_sub(b.addr.next_multiple_of(align) - b.addr)
+                .saturating_sub(self.placed(b.addr, size, align) - b.addr)
         };
         let pos = list
             .iter()
@@ -492,8 +522,9 @@ impl FileAllocator {
                 Pick::Lowest => b.addr,
             })
             .map(|(i, _)| i)?;
-        let (addr, [head, tail]) =
-            Self::carve(list[pos], size, align).expect("`usable` measured the fit");
+        let (addr, [head, tail]) = self
+            .carve(list[pos], size, align)
+            .expect("`usable` measured the fit");
         // Both remainders stay free, and stay in the manager the block was in,
         // so a large section carved below a page is still a large section. A
         // remainder too short to start an aligned allocation is kept anyway:
@@ -530,6 +561,9 @@ impl FileAllocator {
             return true;
         }
         let end = addr + len;
+        if self.kept.is_some() && len <= PAGE && addr % PAGE + len + extra > PAGE {
+            return false;
+        }
         // The manager is the one for the block as it stands, not as it will
         // stand: `H5MF_try_extend` maps `size`, not `size + extra_requested`
         // (H5MF.c:1304), so a small block grows within the small manager and
@@ -615,7 +649,15 @@ impl FileAllocator {
         handle.forget(addr, len);
         handle.fence();
         self.released.store(true, Ordering::Relaxed);
-        self.record(addr, len, self.manager(class, of));
+        self.give_back(addr, len, self.manager(class, of));
+    }
+
+    /// [`record`](Self::record), or keep a crash-safe file's block out of use.
+    fn give_back(&self, addr: u64, len: u64, manager: FreeSpaceManager) {
+        match &self.kept {
+            Some(kept) => kept.lock().unwrap().push(FreeBlock { addr, len, manager }),
+            None => self.record(addr, len, manager),
+        }
     }
 
     /// Where the block `[addr, addr + len)` goes when it is to hold `new_len`
@@ -624,7 +666,7 @@ impl FileAllocator {
     /// one has outside it, to release once nothing leads there.
     pub(crate) fn replace(&self, addr: u64, len: u64, new_len: u64, class: FreeSpaceClass) -> u64 {
         let manager = self.manager(class, len);
-        if new_len == 0 || self.manager(class, new_len) != manager {
+        if new_len == 0 || self.kept.is_some() || self.manager(class, new_len) != manager {
             return self.allocate(new_len, class);
         }
         let align = self.draw_alignment(manager, 1);
@@ -765,7 +807,19 @@ impl FileAllocator {
     /// Snapshot of the free list with each block's class, the form the close
     /// splits across the file's managers.
     pub(crate) fn free_extents(&self) -> Vec<FreeBlock> {
-        self.free_list.lock().unwrap().clone()
+        let mut blocks = self.free_list.lock().unwrap().clone();
+        if let Some(kept) = &self.kept {
+            blocks.extend_from_slice(&kept.lock().unwrap());
+            blocks.sort_unstable_by_key(|b| b.addr);
+            blocks.dedup_by(|b, a| {
+                let joins = a.addr + a.len == b.addr && self.joins(a, b);
+                if joins {
+                    a.len += b.len;
+                }
+                joins
+            });
+        }
+        blocks
     }
 
     /// Install `blocks` as the whole free list, replacing what is there.

@@ -99,6 +99,8 @@ pub(crate) mod parallel;
 pub(crate) mod simd;
 
 pub mod attribute;
+#[cfg(test)]
+mod crash_replay;
 pub mod dataset;
 pub mod error;
 pub mod file;
