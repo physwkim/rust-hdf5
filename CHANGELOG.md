@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.8
 
 ### Added
 
@@ -33,6 +33,8 @@
 - A SWMR writer killed inside a flush could lose values flushed before, where
   their chunk was rewritten: the index named its new place before the
   superblock stated an end past it.
+- A file closed while another thread was starting a child process could stay
+  locked until the child ran its program, and the next open was refused.
 
 ### Changed
 
