@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.8
 
 ### Added
 
@@ -33,6 +33,8 @@
 - A SWMR writer killed inside a flush could lose values flushed before, where
   their chunk was rewritten: the index named its new place before the
   superblock stated an end past it.
+- A file closed while another thread was starting a child process could stay
+  locked until the child ran its program, and the next open was refused.
 
 ### Changed
 
@@ -66,7 +68,9 @@
   3 times the instructions in a fixed array, 2 times in a B-tree and 1.3
   times in an extensible array. With 4 KiB chunks it is 40 % more in a
   fixed array, 18 and 15 % in a B-tree of version 1 and 2 and 5 % in an
-  extensible array, with 64 KiB chunks at most 4 % more.
+  extensible array, with 64 KiB chunks at most 4 % more. In time, on tmpfs
+  with a fixed array and deflate, 64 KiB chunks take 6 % longer with noisy
+  data and 26 % where they compress to 1.7 KiB, 4 KiB chunks 8 %.
 - A shrink takes about twice the instructions, since it checks every chunk
   before it drops one. The next write after it writes the chunk index.
 - A session that rewrites compressed chunks or flushes datasets keeps the
