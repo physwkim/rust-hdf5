@@ -1,5 +1,29 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- A file reopened many times grew with each session that rewrote strings one
+  by one. A new string now goes where the ones before it left room. After 400
+  sessions 100 compressed strings of 300 bytes leave 50 KiB (3,261 with
+  0.8.8), six of 1,000 bytes 16 KiB (1,612) and six of 50 KB 392 KiB (39,388),
+  with `crash_safe` 638 KiB (117,381).
+- A `crash_safe` session stored a compressed chunk again and again for room it
+  gets only at the close: 80,000 rewrites of 300 bytes leave 28 MB, not 41.
+
+### Changed
+
+- A string rewritten in a call of its own takes 35 % fewer to 16 % more
+  instructions than with 0.8.8, one of 5 KB among a hundred 24 to 50 % more.
+
+### Known limits
+
+- Strings rewritten at widely different lengths still grow the file, more
+  slowly: 20 compressed ones of 100 bytes to 19 KB leave 826 KiB after 320
+  sessions, 6,252 with 0.8.8 and 1,723 with libhdf5 1.14.6. A few such
+  strings can leave a file up to half as large again as 0.8.8 left it.
+
 ## 0.8.8
 
 ### Added

@@ -15,6 +15,7 @@
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use rust_hdf5::format::messages::filter::FilterPipeline;
 use rust_hdf5::H5File;
 
 fn unique_tmp(label: &str) -> PathBuf {
@@ -240,6 +241,87 @@ fn replacing_elements_reuses_the_recovered_heap_space() {
     };
 
     assert_eq!(size_after(20), size_after(2), "20 replace rounds against 2");
+}
+
+/// Strings rewritten one call each go back beside the ones they replace, also
+/// in a later session, which knows no free space but that of the collections:
+/// a file reopened again and again settles at one size.
+#[test]
+fn strings_rewritten_one_by_one_in_each_session_do_not_grow_the_file() {
+    let cases = [(100, 250, 16), (6, 1000, 2)];
+    for ((n, len, chunk), compressed) in cases.into_iter().flat_map(|c| [(c, false), (c, true)]) {
+        let of = |session: usize, i: usize| {
+            let letter = char::from(b'a' + ((session + i) % 26) as u8);
+            letter.to_string().repeat(len)
+        };
+        let path = unique_tmp(&format!("sessions_{n}_{compressed}"));
+        let file = H5File::create(&path).unwrap();
+        let filter = compressed.then(|| FilterPipeline::deflate(1));
+        file.create_appendable_vlen_dataset("notes", chunk, filter)
+            .unwrap();
+        let first: Vec<String> = (0..n).map(|i| of(0, i)).collect();
+        let first: Vec<&str> = first.iter().map(String::as_str).collect();
+        file.append_vlen_strings("notes", &first).unwrap();
+        file.close().unwrap();
+
+        let mut settled = 0;
+        for session in 1..=40 {
+            let file = H5File::open_rw(&path).unwrap();
+            for i in 0..n {
+                file.dataset_writer("notes")
+                    .unwrap()
+                    .write_vlen_strings_slice(i as u64, &[of(session, i).as_str()])
+                    .unwrap();
+            }
+            file.close().unwrap();
+            if session == 10 {
+                settled = std::fs::metadata(&path).unwrap().len();
+            }
+        }
+        let size = std::fs::metadata(&path).unwrap().len();
+        assert!(
+            size.abs_diff(settled) < 4096,
+            "{n} strings: {size} bytes after 40 sessions, {settled} after 10, {compressed}"
+        );
+
+        let file = H5File::open(&path).unwrap();
+        let got = file.dataset("notes").unwrap().read_vlen_strings().unwrap();
+        let want: Vec<String> = (0..n).map(|i| of(40, i)).collect();
+        assert!(got == want, "the strings of the last session, {compressed}");
+        drop(file);
+        cleanup(&path);
+    }
+}
+
+/// What a `crash_safe` session gives up is free at its close alone, so no
+/// chunk is stored again to have that room before.
+#[test]
+fn a_crash_safe_session_stores_no_chunk_for_room_it_does_not_get() {
+    let size_with = |filter: Option<FilterPipeline>| {
+        let path = unique_tmp(&format!("no_room_{}", filter.is_some()));
+        let file = H5File::options().crash_safe(true).create(&path).unwrap();
+        file.create_appendable_vlen_dataset("notes", 16, filter)
+            .unwrap();
+        let first = "a".repeat(250);
+        file.append_vlen_strings("notes", &[first.as_str(); 100])
+            .unwrap();
+        let notes = file.dataset_writer("notes").unwrap();
+        for i in 0..2_000 {
+            let new = char::from(b'b' + (i / 100) as u8).to_string().repeat(250);
+            notes
+                .write_vlen_strings_slice(i % 100, &[new.as_str()])
+                .unwrap();
+        }
+        file.close().unwrap();
+        let size = std::fs::metadata(&path).unwrap().len();
+        cleanup(&path);
+        size
+    };
+    let (plain, compressed) = (size_with(None), size_with(Some(FilterPipeline::deflate(1))));
+    assert!(
+        compressed <= plain + 4096,
+        "{compressed} bytes compressed, {plain} plain"
+    );
 }
 
 /// Deleting one dataset that shares a collection rewrites the block in
