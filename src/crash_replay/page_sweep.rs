@@ -9,6 +9,7 @@ use std::path::Path;
 use super::across_pages::{append_by_swmr, fill_one_swmr, reseal, set_attr};
 use super::journal::{self, Op};
 use super::{append, cleared, is_marked, options, PAGE};
+use crate::dataset::DatasetBuilder;
 use crate::format::checksum::checksum_metadata;
 use crate::format::object_header::OHDR_SIGNATURE;
 use crate::{FileSpaceStrategy, H5File, H5FileOptions, LibverBound};
@@ -19,12 +20,20 @@ fn numbers(count: usize) -> Vec<i32> {
     (0..count as i32).collect()
 }
 
+/// A filter in every build: chunks without one are written over in place.
+fn filtered(dataset: DatasetBuilder<i32>) -> DatasetBuilder<i32> {
+    match cfg!(feature = "deflate") {
+        true => dataset.deflate(4),
+        false => dataset.shuffle(),
+    }
+}
+
 /// `count` chunks of one number each, the first `written` of them written.
 fn chunks(file: &H5File, name: &str, shape: &[u64], max: &[Option<u64>], written: usize) {
     let dataset = file.new_dataset::<i32>().shape(shape).max_shape(max);
     let dataset = dataset.chunk(&vec![1; shape.len()]);
-    let dataset = match name.ends_with('z') && cfg!(feature = "deflate") {
-        true => dataset.deflate(4),
+    let dataset = match name.ends_with('z') {
+        true => filtered(dataset),
         false => dataset,
     };
     let mut count = shape.to_vec();
@@ -55,11 +64,7 @@ fn lay_out(file: &H5File) {
     chunks(file, "fixed", &[40], &[Some(40)], 20);
     chunks(file, "fixed_z", &[600], &[Some(600)], 300);
     let single = file.new_dataset::<i32>().shape([8]).chunk(&[8]);
-    let single = match cfg!(feature = "deflate") {
-        true => single.deflate(4),
-        false => single,
-    };
-    single
+    filtered(single)
         .create("single")
         .unwrap()
         .write_raw(&numbers(8))
