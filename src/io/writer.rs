@@ -11,7 +11,7 @@ use crate::format::alloc::{append, collected, copied, push, reserve, with_room, 
 use crate::format::btree_v1::{
     check_child_level, BTreeV1Config, ChunkBTreeV1Node, ChunkBTreeV1Tree, ChunkKey,
 };
-use crate::format::chunk_index::btree_v2::Bt2ChunkIndex;
+use crate::format::chunk_index::btree_v2::{Bt2ChunkIndex, Bt2Header};
 use crate::format::chunk_index::extensible_array::{
     compute_chunk_size_len, compute_ndblk_addrs, compute_nsblk_addrs, EaDblkPath, EaGeometry,
     EaLoc, ExtensibleArrayDataBlock, ExtensibleArrayHeader, ExtensibleArrayIndexBlock,
@@ -26631,6 +26631,47 @@ impl Hdf5Writer {
         self.finish_begun(&ds)
     }
 
+    /// Copy the header of `m`'s fixed array or v2 B-tree to a fresh block if a
+    /// flush [`may not write over`](Self::may_write_over) it, the fixed array's
+    /// data block, which names it, too. The dataset's header names it last.
+    fn relay_index_header(&self, m: &mut DatasetInfo) -> IoResult<()> {
+        let (old, len) = match (&m.fixed_array, &m.btree_v2) {
+            (Some(IndexState::Allocated(fa)), _) => (
+                fa.fa_header_addr,
+                FixedArrayHeader::disk_size(&self.ctx) as u64,
+            ),
+            (_, Some(IndexState::Allocated(bt2))) => {
+                (bt2.bt2_header_addr, Bt2Header::disk_size(&self.ctx) as u64)
+            }
+            _ => return Ok(()),
+        };
+        if self.may_write_over(old, len) {
+            return Ok(());
+        }
+        let mut room = self.room();
+        let to = room.take(len, FreeSpaceClass::Metadata);
+        if let Some(IndexState::Allocated(fa)) = &mut m.fixed_array {
+            let size = fixed_array_dblk_disk_size(&self.ctx, &fa.fa_header)?;
+            let block = room.take(size, FreeSpaceClass::Metadata);
+            let mut header = fa.fa_header.clone();
+            header.data_blk_addr = block;
+            self.write_new(to, &header.encode(&self.ctx))?;
+            fa.fa_dblk.touch_all(to);
+            fa.fa_dblk.store(&self.ctx, &header, |offset, bytes| {
+                self.write_new(block + offset, bytes)
+            })?;
+            self.release_block(fa.fa_dblk_addr, size, FreeSpaceClass::Metadata);
+            (fa.fa_header, fa.fa_header_addr, fa.fa_dblk_addr) = (header, to, block);
+        } else if let Some(IndexState::Allocated(bt2)) = &mut m.btree_v2 {
+            self.write_new(to, &self.handle.read_at(old, len)?)?;
+            bt2.bt2_header_addr = to;
+        }
+        room.keep();
+        self.release_block(old, len, FreeSpaceClass::Metadata);
+        self.dirty_header(m.obj_header_addr);
+        Ok(())
+    }
+
     /// Give the file `fa`'s data block. In a crash-safe session a block a
     /// page cannot hold is written whole to its spare and the header pointed
     /// there, so the one the file leads to is never written over.
@@ -26648,7 +26689,7 @@ impl Hdf5Writer {
             Some(spare) => spare,
             None => self.allocator.allocate(size, FreeSpaceClass::Metadata),
         };
-        fa.fa_dblk.touch_all();
+        fa.fa_dblk.touch_all(fa.fa_header_addr);
         fa.fa_dblk
             .store(&self.ctx, &fa.fa_header, |offset, bytes| {
                 self.write_new(addr + offset, bytes)
@@ -26657,7 +26698,7 @@ impl Hdf5Writer {
         let header = fa.fa_header.encode(&self.ctx);
         if let Err(e) = self.write_index(ds, fa.fa_header_addr, &header) {
             fa.fa_header.data_blk_addr = old;
-            fa.fa_dblk.touch_all();
+            fa.fa_dblk.touch_all(fa.fa_header_addr);
             return Err(e);
         }
         if let Some(spare) = fa.spare.replace(old).filter(|&spare| spare != addr) {
@@ -26723,7 +26764,7 @@ impl Hdf5Writer {
                 }
                 return Ok(());
             }
-            Some(true) => {}
+            Some(true) => self.relay_index_header(&mut m)?,
         }
         // From here on the file may name any chunk stored by now, by an index
         // no header names yet too: a close lays that header.

@@ -349,7 +349,11 @@ fn index_across(
 ) {
     let numbers = |count: usize| (0..count as i32).collect::<Vec<_>>();
     let room = chunks as u64 + 3;
-    let (shape, max) = (vec![room], vec![None]);
+    let (shape, max) = match sign {
+        b"BTHD" => (vec![room, 1], vec![None; 2]),
+        b"FAHD" => (vec![room], vec![Some(room)]),
+        _ => (vec![room], vec![None]),
+    };
     replay(name, |path| {
         let mut pad = 2 * PAGE;
         for laid_out in [false, true] {
@@ -451,6 +455,24 @@ fn an_extensible_array_across_a_page_survives_a_kill_anywhere() {
     across("array-header-swmr", (b"EAHD", 64), 300, |path, n| {
         fill_one_swmr(path, 300 + n)
     });
+}
+
+/// The header of a v2 B-tree counts the chunks, that of a fixed array names a
+/// data block that moves, here one larger than a page.
+#[test]
+fn an_index_header_across_a_page_survives_a_kill_anywhere() {
+    for (name, block, chunks) in [
+        ("tree-header", (&b"BTHD"[..], 32), 90),
+        ("fixed-array-header", (b"FAHD", 22), 1000),
+    ] {
+        index_across(name, LibverBound::V110, block, chunks, |path, n| {
+            fill_one(path, chunks + n)
+        });
+        let swmr = format!("{name}-swmr");
+        index_across(&swmr, LibverBound::V110, block, chunks, |path, n| {
+            fill_one_swmr(path, chunks + n)
+        });
+    }
 }
 
 /// A version 1 node has no checksum, so one cut in its write is read.

@@ -1805,11 +1805,13 @@ impl H5FileOptions {
     ///   old extent, over the fill value where chunks were.
     /// - Under SWMR a header stays where a reader found it, so a kill can tear
     ///   one larger than a page.
-    /// - The header of the chunk index of a dataset of fixed shape, or with
-    ///   several unlimited dimensions, is written over in place. Where a
-    ///   session without the option, or another library, put it across a page
-    ///   boundary, a kill can tear it, and the chunks cannot be read.
-    /// - Values written over in place (not appended) may be left half new.
+    /// - Values written over in place (not appended) may be left partly new.
+    ///   One that lies across a page end can hold bytes of both, a wrong value
+    ///   that gives no error.
+    /// - Rewriting a string writes its reference over in place. A kill can tear
+    ///   one that lies across a page end: that string, and a read that covers
+    ///   it, then fails, or it reads as another string of the same length.
+    ///   Other strings and appended ones are not touched.
     /// - A power cut or a kernel crash is another matter, and takes
     ///   [`sync_ordered`](Self::sync_ordered).
     /// - On a network file system, only what that file system keeps.
