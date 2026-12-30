@@ -26968,7 +26968,7 @@ impl Hdf5Writer {
                 }
             }
             let result = {
-                let _heap = self.cwfs.lock();
+                let _heap = self.hold_heap_for(&mut view.reader);
                 read(&view.reader, &name)
             };
             let run = view.reader.take_run();
@@ -27039,7 +27039,7 @@ impl Hdf5Writer {
         }
         loop {
             let result = {
-                let _heap = self.cwfs.lock();
+                let _heap = self.hold_heap_for(&mut view.reader);
                 read(&view.reader)
             };
             let run = view.reader.take_run();
@@ -27057,6 +27057,16 @@ impl Hdf5Writer {
                 return Err(e.into());
             }
         }
+    }
+
+    /// The lock a read in the live view `reader` is made under, and with it
+    /// the end of the file as it is from then on: another writer's string goes
+    /// into a heap collection the read may follow, past the end the view was
+    /// made with, under this lock alone.
+    fn hold_heap_for(&self, reader: &mut Hdf5Reader) -> SlotGuard<'_, Vec<CwfsEntry>> {
+        let heap = self.cwfs.lock();
+        reader.hold_live_end(self.allocator.eof());
+        heap
     }
 
     /// Whether a read in `view` reached what the reopen kept by its bytes

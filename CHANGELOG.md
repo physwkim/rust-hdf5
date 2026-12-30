@@ -28,6 +28,8 @@
   from about 290 chunks on, and one of fewer chunks or with several unlimited
   dimensions where a session without the option had put the chunk's record and
   the checksum over it on two pages.
+- With the `threadsafe` feature, reading strings while another thread wrote
+  some could fail with "actual len exceeds EOA".
 
 ### Changed
 
