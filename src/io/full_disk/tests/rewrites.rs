@@ -667,10 +667,16 @@ fn a_refused_move_leaves_the_chunks_readable() {
         let did = DID.take().unwrap();
         let ends = did.iter().filter(|d| matches!(d, Did::Kept(_))).count();
         let whole = did.iter().filter(|d| matches!(d, Did::Synced)).count();
-        // One more where the chunks move to what the headers gave back, and
-        // one for each end the close states.
+        // One more where the chunks move to what the headers gave back, one
+        // for each end stated, and one where the file is made longer before.
         let mut stated = end(&std::fs::read(&made).unwrap());
-        let mut raises = 0;
+        let longer = |did: &&[Did]| {
+            let [Did::Synced, Did::Cut(to), Did::Synced, Did::Wrote(0, superblock)] = did else {
+                return false;
+            };
+            *to == end(superblock)
+        };
+        let mut raises = did.windows(4).filter(longer).count();
         for did in did.windows(2) {
             if let [before, Did::Wrote(0, superblock)] = did {
                 let was = std::mem::replace(&mut stated, end(superblock));
