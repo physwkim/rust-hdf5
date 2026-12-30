@@ -1791,6 +1791,10 @@ impl H5FileOptions {
     ///   over in place, and a kill can tear it if bytes change on both sides of
     ///   a page end. Only a session without the option, or another library, puts
     ///   a header there.
+    /// - A dataset's only chunk is named by its header. Where that record and the
+    ///   header's checksum lie in two pages, [`H5Dataset::flush`] leaves a
+    ///   compressed chunk that took a new place to the next commit; until then
+    ///   another reader finds the old values.
     /// - A shrink takes effect at once, whether or not a commit follows: the
     ///   shorter extent is written before any chunk leaves the index. After a
     ///   kill the chunks past it may still be indexed, so growing the dataset
