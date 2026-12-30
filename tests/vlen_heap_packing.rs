@@ -16,7 +16,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use rust_hdf5::format::messages::filter::FilterPipeline;
-use rust_hdf5::H5File;
+use rust_hdf5::{H5File, H5FileOptions};
 
 fn unique_tmp(label: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -291,6 +291,78 @@ fn strings_rewritten_one_by_one_in_each_session_do_not_grow_the_file() {
         drop(file);
         cleanup(&path);
     }
+}
+
+/// Rewriting a collection across a page boundary could tear the strings in it
+/// when the process is killed, so a `crash_safe` session leaves it as it is.
+#[test]
+fn a_crash_safe_session_packs_into_no_collection_across_a_page_boundary() {
+    let path = unique_tmp("straddling");
+    let file = H5File::create(&path).unwrap();
+    file.create_appendable_vlen_dataset("notes", 4, None)
+        .unwrap();
+    let mut notes: Vec<String> = (b'a'..=b'l')
+        .map(|c| char::from(c).to_string().repeat(900))
+        .collect();
+    let all: Vec<&str> = notes.iter().map(String::as_str).collect();
+    file.append_vlen_strings("notes", &all).unwrap();
+    file.close().unwrap();
+    let mut rewrite = |options: H5FileOptions, i: usize, letter: &str| {
+        notes[i] = letter.repeat(900);
+        let file = options.open_rw(&path).unwrap();
+        file.dataset_writer("notes")
+            .unwrap()
+            .write_vlen_strings_slice(i as u64, &[&notes[i]])
+            .unwrap();
+        file.close().unwrap();
+    };
+    // Room for a string in the collection of the twelve.
+    rewrite(H5File::options(), 0, "x");
+
+    let before = std::fs::read(&path).unwrap();
+    let at = before.windows(4).position(|w| w == b"GCOL").unwrap();
+    let len = u64::from_le_bytes(before[at + 8..at + 16].try_into().unwrap()) as usize;
+    assert!(len > 4096, "a collection of {len} bytes");
+    rewrite(H5File::options().crash_safe(true), 5, "y");
+    let after = std::fs::read(&path).unwrap();
+    assert!(before[at..at + len] == after[at..at + len]);
+
+    let file = H5File::open(&path).unwrap();
+    let got = file.dataset("notes").unwrap().read_vlen_strings().unwrap();
+    assert!(got == notes);
+    drop(file);
+    cleanup(&path);
+}
+
+/// A `crash_safe` session rewrites no collection longer than a page, so it
+/// leaves no room in one for the string that will replace the one it takes.
+#[test]
+fn a_crash_safe_session_pads_no_collection_over_a_page() {
+    let path = unique_tmp("unpadded");
+    let file = H5File::create(&path).unwrap();
+    file.create_appendable_vlen_dataset("notes", 1, None)
+        .unwrap();
+    file.append_vlen_strings("notes", &["a".repeat(50_000).as_str()])
+        .unwrap();
+    file.close().unwrap();
+
+    let file = H5FileOptions::new().crash_safe(true).open_rw(&path);
+    let file = file.unwrap();
+    let notes = file.dataset_writer("notes").unwrap();
+    let new = "b".repeat(50_000);
+    notes.write_vlen_strings_slice(0, &[new.as_str()]).unwrap();
+    file.close().unwrap();
+
+    let bytes = std::fs::read(&path).unwrap();
+    for at in (0..bytes.len()).filter(|&at| bytes[at..].starts_with(b"GCOL")) {
+        let len = u64::from_le_bytes(bytes[at + 8..at + 16].try_into().unwrap());
+        assert!(len < 60_000, "a collection of {len} bytes");
+    }
+    let file = H5File::open(&path).unwrap();
+    let got = file.dataset("notes").unwrap().read_vlen_strings().unwrap();
+    assert!(got == [new]);
+    drop(file);
+    cleanup(&path);
 }
 
 /// What a `crash_safe` session gives up is free at its close alone, so no

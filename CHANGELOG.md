@@ -11,6 +11,9 @@
   with `crash_safe` 638 KiB (117,381).
 - A `crash_safe` session stored a compressed chunk again and again for room it
   gets only at the close: 80,000 rewrites of 300 bytes leave 28 MB, not 41.
+- A process killed in a `crash_safe` session that rewrote strings could leave
+  all strings of a block unreadable, and libhdf5 reading it without end, where
+  a session without the option had written that block across a page boundary.
 
 ### Changed
 

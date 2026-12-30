@@ -21629,7 +21629,10 @@ impl Hdf5Writer {
             if replacing {
                 let free = gcol.free_space_at(&self.ctx, size).unwrap_or(0);
                 let used = size - free;
-                size += (used + objhdr).saturating_sub(free);
+                let padded = size + (used + objhdr).saturating_sub(free);
+                if !self.crash_safe || padded as u64 <= PAGE {
+                    size = padded;
+                }
             }
             let encoded = gcol.encode_at_size(&self.ctx, size)?;
             let mut room = self.room();
@@ -21644,7 +21647,7 @@ impl Hdf5Writer {
             // Below two object headers not even an empty object fits.
             if !self.swmr_active {
                 if let Some(free) = gcol.free_space_at(&self.ctx, encoded.len()) {
-                    if free >= 2 * objhdr && self.packable(encoded.len()) {
+                    if free >= 2 * objhdr && self.rewritable(addr, encoded.len()) {
                         cwfs_note(&mut self.cwfs.lock(), addr, encoded.len(), free);
                     }
                 }
@@ -22444,7 +22447,7 @@ impl Hdf5Writer {
             let (gcol, size) =
                 crate::io::reader::read_heap_collection_from(&self.handle, &self.ctx, addr)?;
             if let Some(free) = gcol.free_space_at(&self.ctx, size) {
-                if free >= 2 * objhdr {
+                if free >= 2 * objhdr && self.rewritable(addr, size) {
                     cwfs_note(&mut cwfs, addr, size, free);
                 }
             }
@@ -22605,16 +22608,16 @@ impl Hdf5Writer {
         Ok(())
     }
 
-    /// Whether a collection of `len` bytes may be rewritten to take another
-    /// object: in a crash-safe session only one the allocator kept inside a
-    /// page.
-    fn packable(&self, len: usize) -> bool {
-        !self.crash_safe || len as u64 <= PAGE
+    /// Whether the collection of `len` bytes at `addr` may be rewritten: in a
+    /// crash-safe session only one inside a page, as a kill could tear the
+    /// objects still in use.
+    fn rewritable(&self, addr: u64, len: usize) -> bool {
+        !self.crash_safe || !straddles_page(addr, len as u64)
     }
 
     /// Remove the objects [`remove_heap_objects`](Self::remove_heap_objects)
-    /// put off, now that no header names them. A collection over a page stays
-    /// as it is: rewriting it could tear the objects still in use.
+    /// put off, now that no header names them, from the collections that are
+    /// [`rewritable`](Self::rewritable).
     fn apply_pending_removals(&self) -> IoResult<()> {
         let pending = std::mem::take(&mut *self.pending_removals.lock());
         if pending.is_empty() {
@@ -22622,7 +22625,7 @@ impl Hdf5Writer {
         }
         for (addr, declared, rewritten) in self.heap_removal(&pending)? {
             if let Some((image, _)) = rewritten {
-                if declared as u64 <= PAGE {
+                if self.rewritable(addr, declared) {
                     self.handle.write_at(addr, &image)?;
                 }
             }

@@ -7,6 +7,7 @@ With "power", also what a power cut leaves: the synced
 writes with any one of the later ones alone, or all of them but one.
 Between two commits each object must read as it did at one of them.
 """
+import faulthandler
 import itertools
 import os
 import sys
@@ -51,6 +52,8 @@ def read(image):
         f.write(image)
     marked = image[8] >= 2 and image[11] != 0
     found = {}
+    # libhdf5 can go round for ever in a torn heap collection.
+    faulthandler.dump_traceback_later(20, exit=True)
 
     def walk(obj, path):
         found[path] = "object"
@@ -69,6 +72,7 @@ def read(image):
 
     with h5py.File(out, "r", locking=False, libver="latest", swmr=marked) as f:
         walk(f, "/")
+    faulthandler.cancel_dump_traceback_later()
     return found
 
 
